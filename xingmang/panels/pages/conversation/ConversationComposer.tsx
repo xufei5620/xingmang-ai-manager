@@ -5,7 +5,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import type { ComposerProps } from '../home/Composer'
-import { AddMenu, ContextMenu, EffortMenu, ModelMenu, PermissionMenu, VoiceMenu } from '../home/ComposerMenus'
+import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, VoiceMenu } from '../home/ComposerMenus'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip } from '../home/composer-state'
 import type { ComposerProvider, ComposerSelection } from '../home/types'
 import '../home/home.css'
@@ -40,7 +40,7 @@ interface UsageMenuProps {
   selection: ComposerSelection
   contextThousands?: number
   excludesSubagents: boolean
-  onCompact(): void
+  onCompact?(): void
 }
 
 /** 首页那份菜单没有“不含子智能体”这半句。还没有用量时跟首页一样，直接用它的。 */
@@ -51,7 +51,7 @@ function UsageMenu({ selection: { usedPercent }, contextThousands, excludesSubag
       <div className="composer-context-title"><b>上下文窗口</b><span className="xm-number">{usedPercent}%</span></div>
       <div className="composer-context-usage">已使用 {Math.round(contextThousands * usedPercent / 100)}K，共 {formatContextSize(contextThousands)}{excludesSubagents && '，不含子智能体'}</div>
       <div className="composer-context-track"><i className={classNames(usedPercent >= 80 && 'nearly-full')} style={{ width: `${usedPercent}%` }} /></div>
-      <Button className="composer-context-action" onClick={onCompact}><Icon name="fold-vertical" size={16} />压缩上下文</Button>
+      {onCompact && <Button className="composer-context-action" onClick={onCompact}><Icon name="fold-vertical" size={16} />压缩上下文</Button>}
     </div>
   )
 }
@@ -73,7 +73,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
   const setMenu = props.onMenuChange ?? setOwnMenu
   const container = useRef<HTMLDivElement>(null)
   const anchor = useRef<HTMLButtonElement>(null)
-  const { provider, selection, openFeatures, voice, running, stopping } = props
+  const { provider, selection, openFeatures, voice, running, stopping, onUpload, onFolderChange, onCompact } = props
   const { model, efforts, effort, permission } = resolveComposer(provider, selection)
   const chips = buildComposerChips({ ...props, planMode: Boolean(selection.planMode) })
   const sendBlock = findSendBlock(provider, selection, props.attachments)
@@ -104,7 +104,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
   }
 
   function removeChip({ id, remove }: ComposerChip) {
-    if (remove === 'folder') props.onFolderChange(null)
+    if (remove === 'folder') props.onFolderChange?.(null)
     else if (remove === 'attachment') props.onRemoveAttachment(id)
     else if (remove === 'skill') props.onSkillToggle(id)
     else if (remove === 'plan-mode') props.onSelectionChange({ planMode: false })
@@ -135,7 +135,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
       <textarea ref={props.textareaRef} rows={1} value={props.text} placeholder={prompt} aria-label={prompt} onChange={(event) => props.onTextChange(event.target.value)} onKeyDown={sendOnEnter} />
       {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="conversation-composer-toolbar">
-        <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>
+        {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
         {provider.permissions.length > 0 && (
           <button {...trigger('permission')} className={classNames('composer-permission', (!permission || permission.risky) && 'risky')}>
             <Icon name={permission?.icon ?? 'hand'} size={17} /><span>{permission?.name ?? '选择权限'}</span><Icon name="chevron-down" size={14} />
@@ -169,7 +169,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
             {menu === 'model' && <ModelMenu provider={provider} selection={selection} onChange={(change) => choose(change, change.fast !== undefined)} />}
             {menu === 'effort' && <EffortMenu provider={provider} selection={selection} onChange={(change) => choose(change, true)} />}
             {menu === 'permission' && <PermissionMenu provider={provider} selection={selection} onChange={(change) => choose(change)} />}
-            {menu === 'context' && <UsageMenu selection={selection} contextThousands={model?.contextThousands} excludesSubagents={Boolean(props.usageExcludesSubagents)} onCompact={() => act(props.onCompact)} />}
+            {menu === 'context' && <UsageMenu selection={selection} contextThousands={model?.contextThousands} excludesSubagents={Boolean(props.usageExcludesSubagents)} onCompact={onCompact && (() => act(onCompact))} />}
             {menu === 'add' && (
               <AddMenu
                 openFeatures={openFeatures}
@@ -181,8 +181,8 @@ export function ConversationComposer(props: ConversationComposerProps) {
                 chosenSkillIds={props.chosenSkillIds}
                 desktopControl={props.desktopControl}
                 planMode={provider.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
-                onUpload={() => act(props.onUpload)}
-                onFolderChange={(id) => act(() => props.onFolderChange(id))}
+                onUpload={onUpload && (() => act(onUpload))}
+                onFolderChange={onFolderChange && ((id) => act(() => onFolderChange(id)))}
                 onBrowseFolder={() => act(props.onBrowseFolder)}
                 onSkillToggle={props.onSkillToggle}
                 onDesktopControl={() => act(props.onDesktopControl)}

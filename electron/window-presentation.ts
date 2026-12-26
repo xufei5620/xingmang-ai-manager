@@ -206,9 +206,10 @@ export function buildMacApplicationMenuTemplate(
       submenu: [
         { role: 'about', label: `关于${appName}` },
         // Mac 用户习惯在应用名菜单里找检查更新（深查 TR-14、决定单 D31）：跳到设置里的版本更新，跟托盘那一项去同一处。
-        { label: '检查更新…', click: () => onNavigate('updates') },
+        { id: 'open-updates', label: '检查更新…', click: () => onNavigate('updates') },
         { type: 'separator' },
         {
+          id: 'open-settings',
           label: '设置…',
           accelerator: 'CmdOrCtrl+,',
           click: () => onNavigate('settings'),

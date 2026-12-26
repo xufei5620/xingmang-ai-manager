@@ -3,7 +3,11 @@ import type { AccountWorkGate } from '../../account-work-gate'
 import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
 import type { UiBillingClient } from '../ui-services'
+import type { CustomerNotification, DesktopNotificationResult } from '../../desktop-notifications'
+import type { IpcRegistrationOptions } from '../../ipc'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
+import type { InstalledRelease } from '../../installed-release'
+import type { NativeChatService } from '../../native-chat/service'
 import type { RuntimeLogStore } from '../../runtime-log'
 import type { SystemService } from '../../system-service'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -11,9 +15,10 @@ import type { UiDomainServices } from '../../ui-bridge/domains/types'
 
 /**
  * 一段活开始时是哪个账号。活做完、写结果、发事件之前先问一句 `isCurrent()`：
- * 换了账号、正在换，或者退出了，结果就丢掉，不写进新账号。
+ * 换了人、正在换，或者退出了，结果就丢掉，不写进新账号。没换成、同一个人重新登录的，接着算。
  */
 export interface UiAccountTicket {
+  /** 还是同一个人时，里面的 `sessionRevision` 跟着最新的走：每次要用时现取，不要存着。 */
   readonly lease: UiAccountLease
   isCurrent(): boolean
 }
@@ -31,14 +36,34 @@ export interface UiDomainHostParts {
   readonly mainWindow: () => BrowserWindow | null
   readonly showMainWindow: () => void
   readonly systemService: SystemService
+  /** 首页和对话页用的那一份对话服务，不要另建。经典界面里是 null。换账号时先停它、先换它，再轮到各领域。 */
+  readonly nativeChat: NativeChatService | null
+  /** 这次打开时是哪一版、以前有没有用过。 */
+  readonly launch: {
+    readonly currentVersion: string
+    readonly hadPriorRun: boolean
+    readonly installedRelease: InstalledRelease
+  }
   /** 当前账号的客户端，换账号以后还是这一个，里面自己指到新账号。 */
   readonly accountClient: UiBillingClient
   /** 充值那一块已经建好的那一份。付款相关的领域从它拿服务，不要再建第二份。 */
   readonly billing: ReturnType<typeof createBillingAdapter>
+  /**
+   * 经典界面登记通道用的那一整份：设置改了以后的连带动作、更新、备份、诊断、剪贴板都在里面。
+   * 只在主进程里用，不能整个交给界面。
+   */
+  readonly hostOptions: IpcRegistrationOptions
+  /** 把当前登录借给一次请求（realm-account-service.ts），登录凭据不离开主进程，也不要存下来。 */
+  readonly authorizeAccountRequest: <T>(
+    call: (headers: Readonly<Record<string, string>>) => Promise<T>,
+    rejected: (result: T) => boolean,
+  ) => Promise<T>
   /** 当前账号那个站的对话、出图、密钥服务。每次用的时候现取，不要存着。 */
   readonly currentBusiness: () => ReturnType<ReturnType<typeof createRealmBusinesses>['ensureBusiness']>
-  /** 发系统通知。 */
+  /** 发固定那几句系统通知。 */
   readonly notify: HostNotifier
+  /** 标题和正文自己写的系统通知，守客户的通知开关。界面传来的字、对话内容不要原样放进去。 */
+  readonly notifyCustomer: (notice: CustomerNotification) => DesktopNotificationResult
   /** 走系统代理的普通请求。超时、大小上限、跳转、地址核对自己加（I10）。 */
   readonly sessionFetch: typeof fetch
   /** 发给中转站的请求，走哪条线路由它换。 */
@@ -61,6 +86,8 @@ export interface UiDomainAccountChange {
 export interface UiDomainActiveWork {
   readonly label: string
   readonly count: number
+  /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。 */
+  readonly mayCost?: boolean
 }
 
 export interface UiDomainRuntime<TService> {
@@ -72,6 +99,8 @@ export interface UiDomainRuntime<TService> {
   transitionSettled?(): void
   /** 断网以后又连上了。 */
   online?(): void
+  /** 电脑从睡眠里醒来，这时不一定已经联网。到点该做、睡过去了的在这里补。 */
+  resumed?(): void
   /** 缩到托盘久了，界面进程关掉了。主进程的活照常做。 */
   rendererReleased?(): void
   activeWork?(): readonly UiDomainActiveWork[]

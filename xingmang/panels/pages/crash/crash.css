@@ -1,0 +1,16 @@
+.xm-crash-brand { position: absolute; left: 18px; top: 14px; display: flex; align-items: center; pointer-events: none; }
+.xm-crash-brand img:last-child { margin-left: -1px; }
+/* Mac 的三个窗口按钮由系统画在左上角，品牌标识让到下面，跟左侧栏一样 */
+[data-platform='macos'] .xm-crash-brand { top: 40px; }
+
+.xm-crash { position: absolute; inset: 0; padding: 64px 24px 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; pointer-events: none; }
+.xm-crash :is(button, h1, p, img) { pointer-events: auto; }
+.xm-crash-picture { height: 192px; display: flex; align-items: center; justify-content: center; }
+.xm-crash-picture img { height: 190px; }
+.xm-crash-picture .qr { width: 176px; height: 176px; padding: 10px; border-radius: 18px; background: #fff; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-card); }
+.xm-crash h1 { margin-top: 20px; outline: 0; }
+.xm-crash p { margin-top: 6px; color: var(--ink-2); overflow-wrap: anywhere; }
+.xm-crash-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 26px; }
+.xm-crash .xm-button { height: 42px; padding: 0 22px; }
+.xm-crash .xm-button.quiet { padding: 0 14px; }
+.xm-crash .turning { animation: xm-spin 1.1s linear infinite; }

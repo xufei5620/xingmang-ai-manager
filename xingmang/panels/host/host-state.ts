@@ -1,54 +1,53 @@
-import type { DesktopPlatform, SidebarEntry } from '../app/types'
-import type { ComposerProvider, ComposerSelection, HeroCity, HeroPreferences, VoiceInputState } from '../pages/home/types'
-import type { ProviderLogoName } from '../ui/ProviderLogo'
+import type { DesktopPlatform } from '../app/types'
+import type { HeroPreferences } from '../pages/home/types'
 import type {
+  AccountBasicProfile,
+  AccountCapabilities,
   AccountDomainEvent,
+  AccountSessionExpiredNotice,
   AccountSessionSnapshot,
   BillingBalanceSnapshot,
   BillingDomainEvent,
-  ChatDomainEvent,
-  ChatProviderOption,
+  UiSiteId,
 } from '../../core/index'
-import type { XingmangUiBridgeApi } from './bridge'
+import type { UiRequestedPage, UiThemeChoice, XingmangUiBridgeApi } from './bridge'
+
+/**
+ * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
+ * expired：软件开着的时候过期了，原来的内容留着，等重新登录。
+ */
+export type HostAccountPhase = 'starting' | 'restoring' | 'signed-out' | 'signed-in' | 'expired'
 
 export interface HostUiState {
   readonly platform: DesktopPlatform
   readonly maximized: boolean
   readonly theme: 'light' | 'dark'
+  readonly themeChoice: UiThemeChoice
+  readonly phase: HostAccountPhase
+  readonly capabilities: AccountCapabilities | null
   readonly accountName: string
   readonly authenticated: boolean
   readonly accountUserId: number | null
+  readonly siteId: UiSiteId | null
   /** 界面现在显示的是哪一次登录。各领域的请求都带着它，跟主进程对不上就不做。 */
   readonly sessionRevision: number | null
   readonly balance: string | null
   readonly balanceLoading: boolean
-  readonly providers: readonly ComposerProvider[]
-  readonly providerId: string
-  readonly selection: ComposerSelection
+  /** 上次的登录一时连不上时要告诉客户的一句。 */
+  readonly restoringMessage: string | null
+  /** 过期的那个账号，填在登录页上。 */
+  readonly loginHint: string | null
+  /** 密码对了，还差两步验证。界面重新加载以后接着输验证码。 */
+  readonly pendingTwoFactor: boolean
 }
-
-export const defaultHostSidebarEntries: ReadonlyArray<SidebarEntry> = [
-  { id: 'home', label: '首页', icon: 'house' },
-]
 
 export const defaultHostHeroPreferences: HeroPreferences = {
   choice: 'auto',
   followTime: true,
-  followWeather: true,
+  // 还没有真的天气和城市，不能拿一个写死的让客户以为是真的。
+  followWeather: false,
   followFestivals: true,
-  city: '杭州',
-}
-
-export const defaultHostHeroCities: ReadonlyArray<HeroCity> = [
-  { name: '北京', weather: 'clear' },
-  { name: '上海', weather: 'rain' },
-  { name: '广州', weather: 'clear' },
-  { name: '深圳', weather: 'clear' },
-  { name: '杭州', weather: 'clear' },
-]
-
-export const defaultHostVoiceState: VoiceInputState = {
-  status: 'ready',
+  city: '',
 }
 
 export function initialThemeFromLocation(search: string): 'light' | 'dark' {
@@ -69,100 +68,75 @@ export function createInitialHostState(search = ''): HostUiState {
     platform: initialPlatformFromNavigator(),
     maximized: false,
     theme: initialThemeFromLocation(search),
+    themeChoice: 'auto',
+    phase: 'starting',
+    capabilities: null,
     accountName: '未登录',
     authenticated: false,
     accountUserId: null,
+    siteId: null,
     sessionRevision: null,
     balance: null,
     balanceLoading: false,
-    providers: [],
-    providerId: '',
-    selection: { usedPercent: null },
+    restoringMessage: null,
+    loginHint: null,
+    pendingTwoFactor: false,
   }
 }
 
-export function providerLogoFor(providerId: string): ProviderLogoName {
-  switch (providerId) {
-    case 'dsh':
-    case 'deepseek':
-      return 'deepseek'
-    case 'claude':
-    case 'claude-code':
-      return 'claude-code'
-    case 'codex':
-    case 'openai':
-      return 'openai'
-    case 'grok':
-      return 'grok'
-    case 'antigravity':
-      return 'antigravity'
-    default:
-      return 'openai'
-  }
+function displayNameOf(account: AccountBasicProfile): string {
+  return account.displayName?.trim() || account.username
 }
 
-export function toComposerProvider(option: ChatProviderOption): ComposerProvider {
+/** 上一个人的东西全部清掉。窗口和外观跟人没关系，留着。 */
+export function signOut(current: HostUiState, phase: 'signed-out' | 'restoring' = 'signed-out'): HostUiState {
   return {
-    id: option.id,
-    name: option.displayName,
-    logo: providerLogoFor(option.id),
-    models: [],
-    effortsByModel: {},
-    permissions: [],
-    stateLabel: option.availability === 'ready' ? undefined : option.unavailableReason ?? '暂不可用',
-    unavailable: option.availability !== 'ready',
+    ...current,
+    phase,
+    accountName: phase === 'restoring' ? '正在登录' : '未登录',
+    authenticated: false,
+    accountUserId: null,
+    siteId: null,
+    sessionRevision: null,
+    balance: null,
+    balanceLoading: false,
+    restoringMessage: null,
+    loginHint: null,
   }
 }
 
-export function applySessionSnapshot(
-  current: HostUiState,
-  session: AccountSessionSnapshot,
-): HostUiState {
-  if (!session.authenticated || !session.account) {
+/** 登录过期：名字和页面留着，等客户重新登录；这段时间什么请求都发不出去。 */
+export function expireSession(current: HostUiState, notice: AccountSessionExpiredNotice | null): HostUiState {
+  return { ...current, phase: 'expired', authenticated: false, sessionRevision: null, balanceLoading: false, loginHint: notice?.identifierHint ?? current.loginHint }
+}
+
+export function applySessionSnapshot(current: HostUiState, session: AccountSessionSnapshot): HostUiState {
+  const known: HostUiState = { ...current, capabilities: session.capabilities, pendingTwoFactor: session.pendingTwoFactor !== null }
+  if (session.authenticated && session.account) {
+    const siteId = session.lease?.siteId ?? (session.capabilities.accountKind === 'legacy' ? 'api' : 'xm')
+    const samePerson = current.accountUserId === session.account.userId && current.siteId === siteId
     return {
-      ...current,
-      accountName: '未登录',
-      authenticated: false,
-      accountUserId: null,
-      sessionRevision: null,
-      balance: null,
-      balanceLoading: false,
+      ...(samePerson ? known : signOut(known)),
+      phase: 'signed-in',
+      accountName: displayNameOf(session.account),
+      authenticated: true,
+      accountUserId: session.account.userId,
+      siteId,
+      sessionRevision: session.sessionRevision,
+      restoringMessage: null,
+      loginHint: null,
     }
   }
-  const accountName = session.account.displayName?.trim() || session.account.username
-  return {
-    ...current,
-    accountName,
-    authenticated: true,
-    accountUserId: session.account.userId,
-    sessionRevision: session.sessionRevision,
+  if (session.restoring) {
+    return { ...signOut(known, 'restoring'), restoringMessage: session.restoring.retrying ? session.restoring.customerMessage : null }
   }
+  // 软件开着的时候过期，原来的页面留着；一打开就是过期的，没有页面可留，直接到登录页。
+  if (session.expiredNotice && current.accountUserId !== null) return expireSession(known, session.expiredNotice)
+  return { ...signOut(known), loginHint: session.expiredNotice?.identifierHint ?? null }
 }
 
-export function applyBalanceSnapshot(
-  current: HostUiState,
-  balance: BillingBalanceSnapshot,
-): HostUiState {
-  return {
-    ...current,
-    balance: balance.displayAmount.toFixed(2),
-    balanceLoading: false,
-  }
-}
-
-export function resetAccountScope(current: HostUiState): HostUiState {
-  return {
-    ...current,
-    accountName: '未登录',
-    authenticated: false,
-    accountUserId: null,
-    sessionRevision: null,
-    balance: null,
-    balanceLoading: false,
-    providers: [],
-    providerId: '',
-    selection: { usedPercent: null },
-  }
+export function applyBalanceSnapshot(current: HostUiState, balance: BillingBalanceSnapshot): HostUiState {
+  return { ...current, balance: balance.displayAmount.toFixed(2), balanceLoading: false }
 }
 
 export function scheduleNextPaint(callback: () => void): () => void {
@@ -180,161 +154,175 @@ export function scheduleNextPaint(callback: () => void): () => void {
   }
 }
 
+/** 首页的左侧栏和对话要按人分开。换没换人只看这个，不看登录代次。 */
+export function ownerOf({ siteId, accountUserId }: Pick<HostUiState, 'siteId' | 'accountUserId'>): string | null {
+  return siteId === null || accountUserId === null ? null : `${siteId}:${accountUserId}`
+}
+
+/** 会跟着登录走的那几块，例如对话。 */
+export interface HostSessionFollower {
+  connect(): () => void
+  signIn(owner: string | null): void
+  catalogSettled(): Promise<void>
+  noteBalance(amount: number, label: string): void
+}
+
 export interface MountHostSessionOptions {
   readonly updateState: (updater: (current: HostUiState) => HostUiState) => void
+  readonly chat?: HostSessionFollower
+  /** 托盘、系统通知点了要打开某一页。 */
+  readonly onPageRequested?: (page: UiRequestedPage) => void
   readonly scheduleReadyFrame?: (callback: () => void) => () => void
 }
 
-/**
- * 挂载 1.0 正式壳层与主进程的通信（M1-26a 第 8 条 / 14-renderer-duties §2.1）：
- * 先挂订阅，再读初始状态；等全部首屏请求落定并完成首帧绘制后，才调用一次 window.reportReady。
- */
-export function mountHostSession(
-  bridge: XingmangUiBridgeApi,
-  options: MountHostSessionOptions,
-): () => void {
-  let disposed = false
-  let readyReported = false
-  let cancelFrame: (() => void) | null = null
-  const scheduleFrame = options.scheduleReadyFrame ?? scheduleNextPaint
+export interface HostSession {
+  /** 没读到时返回要告诉客户的一句。 */
+  reloadBalance(): Promise<string | undefined>
+  /** 登录、重新登录的结果里已经带着登录状态，不等事件。 */
+  applySession(session: AccountSessionSnapshot): void
+  dispose(): void
+}
 
-  // 按域记录是否在初始读取落定前已收到更晚的推送/重置事件，避免慢速 bootstrap 覆盖较新的订阅状态。
+const balanceTimeoutMilliseconds = 15_000
+const catalogWaitMilliseconds = 5_000
+
+function delay(milliseconds: number): { readonly done: Promise<void>; cancel(): void } {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const done = new Promise<void>((resolve) => { timer = setTimeout(resolve, milliseconds) })
+  return { done, cancel: () => clearTimeout(timer) }
+}
+
+/**
+ * 界面跟主进程的往来：先挂订阅，再读初始状态。登录状态只认账号那一块说的；
+ * 充值、对话那两块说“换登录了”，只表示要重新读，不表示换了人。
+ * 窗口状态、登录状态、AI 名单都落定并画出来以后，说一次“准备好了”；余额不等，读不到也不影响用。
+ */
+export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHostSessionOptions): HostSession {
+  let disposed = false
+  let cancelFrame: (() => void) | null = null
+  let state: Pick<HostUiState, 'phase' | 'siteId' | 'accountUserId' | 'sessionRevision'> = { phase: 'starting', siteId: null, accountUserId: null, sessionRevision: null }
   let windowUpdatedByEvent = false
   let accountUpdatedByEvent = false
-  let billingUpdatedByEvent = false
-  let chatUpdatedByEvent = false
+  let balanceRead = 0
 
-  const applyIfAlive = (updater: (current: HostUiState) => HostUiState) => {
+  function apply(updater: (current: HostUiState) => HostUiState) {
     if (!disposed) options.updateState(updater)
   }
 
-  const applyAccountScopeReset = () => {
-    accountUpdatedByEvent = true
-    billingUpdatedByEvent = true
-    chatUpdatedByEvent = true
-    applyIfAlive((current) => resetAccountScope(current))
+  /** React 晚一步才算出新状态，登录这几样在这里也算一份，好马上决定要不要清、要不要重新读。 */
+  function applyAccount(updater: (current: HostUiState) => HostUiState) {
+    if (disposed) return
+    const before = state
+    state = updater({ ...createInitialHostState(), ...before })
+    apply(updater)
+    // 过期时人没变，内容留着；真退出、换了人才清。
+    const owner = ownerOf(state)
+    if (owner !== ownerOf(before)) options.chat?.signIn(owner)
+    else if (state.phase === 'signed-in' && before.sessionRevision !== state.sessionRevision) options.chat?.signIn(owner)
+    else return
+    if (state.phase === 'signed-in') void readBalance()
+    else balanceRead += 1
+  }
+
+  function applyBalance(balance: BillingBalanceSnapshot) {
+    apply((current) => applyBalanceSnapshot(current, balance))
+    options.chat?.noteBalance(balance.displayAmount, `¥${balance.displayAmount.toFixed(2)}`)
+  }
+
+  async function readBalance(): Promise<string | undefined> {
+    const read = balanceRead += 1
+    const timeout = delay(balanceTimeoutMilliseconds)
+    apply((current) => ({ ...current, balanceLoading: true }))
+    const result = await Promise.race([bridge.billing.getBalance().catch(() => undefined), timeout.done])
+    timeout.cancel()
+    if (disposed || read !== balanceRead) return undefined
+    if (result?.ok) {
+      applyBalance(result.data)
+      return undefined
+    }
+    // 正在换登录时读不到，换完会再读，先别显示成读失败。
+    if (result?.error.code === 'ACCOUNT_SWITCHED') return undefined
+    apply((current) => ({ ...current, balanceLoading: false }))
+    return result?.error.customerMessage ?? '余额读取失败，请重试'
   }
 
   const unsubscribes = [
     bridge.window.subscribe((event) => {
-      if (event.type === 'state-changed') {
-        windowUpdatedByEvent = true
-        applyIfAlive((current) => ({
-          ...current,
-          platform: event.state.platform,
-          maximized: event.state.maximized,
-          theme: event.state.theme,
-        }))
+      if (event.type === 'page-requested') {
+        options.onPageRequested?.(event.page)
+        return
       }
+      windowUpdatedByEvent = true
+      apply((current) => ({ ...current, ...event.state }))
     }),
     bridge.account.subscribe((event: AccountDomainEvent) => {
       if (event.type === 'session-changed') {
         accountUpdatedByEvent = true
-        if (!event.session.authenticated || !event.session.account) {
-          billingUpdatedByEvent = true
-          chatUpdatedByEvent = true
-        }
-        applyIfAlive((current) => applySessionSnapshot(current, event.session))
-      } else if (event.type === 'account-scope-reset' || event.type === 'session-expired') {
-        applyAccountScopeReset()
+        applyAccount((current) => applySessionSnapshot(current, event.session))
+      } else if (event.type === 'session-expired') {
+        accountUpdatedByEvent = true
+        applyAccount((current) => current.accountUserId === null ? current : expireSession(current, event.notice))
+      } else if (event.type === 'account-scope-reset') {
+        accountUpdatedByEvent = true
+        // 登录还在的，跟着来的 session-changed 会说清是谁；同一个人续上登录不能清他的东西。
+        if (event.lease === null) applyAccount((current) => current.phase === 'expired' ? current : signOut(current))
+      } else if (event.type === 'profile-changed') {
+        apply((current) => current.accountUserId === event.profile.userId ? { ...current, accountName: displayNameOf(event.profile) } : current)
       }
     }),
     bridge.billing.subscribe((event: BillingDomainEvent) => {
+      if (state.phase !== 'signed-in') return
       if (event.type === 'balance-changed') {
-        billingUpdatedByEvent = true
-        applyIfAlive((current) => applyBalanceSnapshot(current, event.balance))
-      } else if (event.type === 'account-scope-reset') {
-        applyAccountScopeReset()
+        balanceRead += 1
+        applyBalance(event.balance)
+      } else if (event.type === 'account-scope-reset' && event.lease !== null) {
+        void readBalance()
       }
     }),
-    bridge.chat.subscribe((event: ChatDomainEvent) => {
-      if (event.type === 'providers-changed') {
-        chatUpdatedByEvent = true
-        const mapped = event.snapshot.providers.map(toComposerProvider)
-        applyIfAlive((current) => ({
-          ...current,
-          providers: mapped,
-          providerId: mapped.some(({ id }) => id === current.providerId)
-            ? current.providerId
-            : event.snapshot.defaultProviderId ?? '',
-        }))
-      } else if (event.type === 'account-scope-reset') {
-        applyAccountScopeReset()
-      }
-    }),
+    ...(options.chat ? [options.chat.connect()] : []),
   ]
 
-  async function bootstrap(): Promise<void> {
+  async function start(): Promise<void> {
     const windowRead = bridge.window.getState()
       .then((result) => {
-        if (disposed || windowUpdatedByEvent || !result.ok) return
-        const state = result.data
-        applyIfAlive((current) => ({
-          ...current,
-          platform: state.platform,
-          maximized: state.maximized,
-          theme: state.theme,
-        }))
+        if (!windowUpdatedByEvent && result.ok) apply((current) => ({ ...current, ...result.data }))
       })
       .catch(() => undefined)
-
     const sessionRead = bridge.account.getSession()
       .then((result) => {
-        if (disposed || accountUpdatedByEvent || !result.ok) return
-        const session = result.data
-        applyIfAlive((current) => applySessionSnapshot(current, session))
-      })
-      .catch(() => undefined)
-
-    const balanceRead = bridge.billing.getBalance()
-      .then((result) => {
-        if (disposed || billingUpdatedByEvent) return
-        if (result.ok) {
-          const balance = result.data
-          applyIfAlive((current) => applyBalanceSnapshot(current, balance))
-        } else {
-          applyIfAlive((current) => ({ ...current, balanceLoading: false }))
-        }
+        if (accountUpdatedByEvent) return
+        if (result.ok) applyAccount((current) => applySessionSnapshot(current, result.data))
+        else applyAccount((current) => signOut(current))
       })
       .catch(() => {
-        if (disposed || billingUpdatedByEvent) return
-        applyIfAlive((current) => ({ ...current, balanceLoading: false }))
+        if (!accountUpdatedByEvent) applyAccount((current) => signOut(current))
       })
-
-    const providersRead = bridge.chat.listProviders()
-      .then((result) => {
-        if (disposed || chatUpdatedByEvent || !result.ok) return
-        const snapshot = result.data
-        const mapped = snapshot.providers.map(toComposerProvider)
-        applyIfAlive((current) => ({
-          ...current,
-          providers: mapped,
-          providerId: snapshot.defaultProviderId ?? '',
-        }))
-      })
-      .catch(() => undefined)
-
-    await Promise.allSettled([windowRead, sessionRead, balanceRead, providersRead])
+    await Promise.all([windowRead, sessionRead])
     if (disposed) return
-
-    cancelFrame = scheduleFrame(() => {
-      if (disposed || readyReported) return
-      readyReported = true
-      void bridge.window.reportReady({ busy: false, work: [] }).catch(() => undefined)
+    if (options.chat && state.phase === 'signed-in') {
+      // 有的工具启动要好几秒，名单来得太晚就不等了：窗口已经能用。
+      const timeout = delay(catalogWaitMilliseconds)
+      await Promise.race([options.chat.catalogSettled(), timeout.done])
+      timeout.cancel()
+      if (disposed) return
+    }
+    cancelFrame = (options.scheduleReadyFrame ?? scheduleNextPaint)(() => {
+      if (!disposed) void bridge.window.reportReady({ busy: false, work: [] }).catch(() => undefined)
     })
   }
 
-  void bootstrap()
+  void start()
 
-  return () => {
-    disposed = true
-    cancelFrame?.()
-    for (const unsubscribe of unsubscribes) {
-      try {
-        unsubscribe()
-      } catch {
-        // Unmount cleanup continues even when a mocked subscription throws.
-      }
-    }
+  return {
+    reloadBalance: readBalance,
+    applySession(session) {
+      accountUpdatedByEvent = true
+      applyAccount((current) => applySessionSnapshot(current, session))
+    },
+    dispose() {
+      disposed = true
+      cancelFrame?.()
+      for (const unsubscribe of unsubscribes) unsubscribe()
+    },
   }
 }

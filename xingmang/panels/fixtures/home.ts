@@ -1,10 +1,4 @@
-import book from '../assets/covers/book.webp'
-import bug from '../assets/covers/bug.webp'
-import form from '../assets/covers/form.webp'
-import photo from '../assets/covers/photo.webp'
-import sheet from '../assets/covers/sheet.webp'
-import web from '../assets/covers/web.webp'
-import type { ComposerEffort, ComposerFolder, ComposerSkill, ComposerModel, ComposerPermission, ComposerProvider, ComposerSelection, HeroCity, HeroPreferences, QuickStartItem, RecentWork } from '../pages/home/types'
+import type { ComposerEffort, ComposerFolder, ComposerSkill, ComposerModel, ComposerPermission, ComposerProvider, ComposerSelection, HeroCity, HeroPreferences, RecentWork } from '../pages/home/types'
 
 const codexEfforts: ReadonlyArray<ComposerEffort> = [
   { id: 'low', name: '轻度', description: '响应快，适合小幅修改' },
@@ -131,11 +125,6 @@ export const composerSelections: Readonly<Record<string, ComposerSelection>> = {
   antigravity: { modelId: 'Gemini 4 Neon', effortId: 'medium', permissionId: 'ask', usedPercent: null },
 }
 
-const deepseek = { name: 'DeepSeek', logo: 'deepseek' } as const
-const claudeCode = { name: 'Claude Code', logo: 'claude-code' } as const
-const grok = { name: 'Grok', logo: 'grok' } as const
-const codex = { name: 'Codex', logo: 'openai' } as const
-
 export const composerFolders: ReadonlyArray<ComposerFolder> = [{ id: 'pottery', name: '陶艺课预约' }, { id: 'daily-report', name: '每日销售报表' }]
 
 export const composerSkills: ReadonlyArray<ComposerSkill> = [
@@ -145,15 +134,6 @@ export const composerSkills: ReadonlyArray<ComposerSkill> = [
   { id: 'find', name: '资料检索', icon: 'globe', background: '#e0f1f6', color: '#1f7690' },
   { id: 'slides', name: '演示文稿', icon: 'presentation', background: '#fdf0d8', color: '#a56a10' },
   { id: 'photos', name: '图片整理', icon: 'images', background: '#fbe5ee', color: '#b03a6c' },
-]
-
-export const quickStartItems: ReadonlyArray<QuickStartItem> = [
-  { id: 'report', title: '经营周报', icon: 'chart-column', prompt: '每周一汇总上周的订单、评价和同行价格，生成经营周报', coverUrl: sheet, helpers: [deepseek, claudeCode, grok, codex] },
-  { id: 'website', title: '制作网页', icon: 'app-window', prompt: '制作一个陶艺课预约网页，支持在线选择时间', coverUrl: web, helpers: [grok, deepseek, claudeCode, codex] },
-  { id: 'signup', title: '活动报名', icon: 'clipboard-list', prompt: '制作一份周末活动报名表，支持手机填写', coverUrl: form, helpers: [claudeCode, codex, deepseek] },
-  { id: 'ledger', title: '记账工具', icon: 'wallet', prompt: '开发一个记账工具，支持每日记录和月度汇总', coverUrl: book, helpers: [claudeCode, codex, deepseek] },
-  { id: 'photos', title: '整理照片', icon: 'images', prompt: '将相机照片按地点和时间重命名并归类', coverUrl: photo, helpers: [codex, deepseek, claudeCode] },
-  { id: 'fix', title: '修复错误', icon: 'bug', prompt: '记账工具启动时闪退，请定位原因并修复', coverUrl: bug, helpers: [claudeCode, codex] },
 ]
 
 export const recentWorks: ReadonlyArray<RecentWork> = [

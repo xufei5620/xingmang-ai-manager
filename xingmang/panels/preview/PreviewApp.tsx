@@ -5,6 +5,7 @@ import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
 import { defaultPinnedAppIds, pinnedSidebarApps, sidebarApps } from '../app/navigation'
+import { PageBoundary } from '../app/PageBoundary'
 import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
@@ -12,17 +13,19 @@ import { settingsSectionIds } from '../app/settings'
 import { SettingsDialog } from '../app/SettingsDialog'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
-import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
+import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, recentWorks } from '../fixtures/home'
 import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarEntries } from '../fixtures/shell'
 import { allFeatures } from '../fixtures/open-features'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
 import { HomePage } from '../pages/home/HomePage'
+import { quickStartItems } from '../pages/home/quick-start-items'
 import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
+import { BrokenPage } from './BrokenPage'
 import type { HomeExtras, PreviewContext } from './preview-page'
 import { findPreviewPage, findSettingsPageId, scenarios } from './scenarios'
 
@@ -91,6 +94,8 @@ export function PreviewApp() {
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
   const [pageFailed, setPageFailed] = useState(scenario.pageFailed ?? false)
+  /** 重新加载一次加一，坏掉的那一页才会整个重来。 */
+  const [visit, setVisit] = useState(0)
   const [loginError, setLoginError] = useState<string>()
   const [teamworkEnabled, setTeamworkEnabled] = useState(true)
   const [folderId, setFolderId] = useState(scenario.folderId ?? null)
@@ -99,7 +104,12 @@ export function PreviewApp() {
   const [desktopControl, setDesktopControl] = useState(scenario.desktopControl ?? 'off')
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
   const notYet = () => showToast({ text: '这一步还没做' })
+  function reloadPage() {
+    setPageFailed(false)
+    setVisit((current) => current + 1)
+  }
   function goTo(id: string, from: 'page' | 'sidebar' = 'page') {
+    if (pageFailed) reloadPage()
     const place = findPreviewPage(id)?.place
     if (place === 'over' || place === 'settings') setOverId(id)
     else if (place === 'main' || (place === undefined && searchEntries.some((entry) => entry.id === id))) {
@@ -261,7 +271,12 @@ export function PreviewApp() {
         onNoticeAction: notYet,
       }}
     >
-      {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : activeId !== 'home' ? <Fragment key={activeId}>{drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} />}</Fragment> : <HomePage
+      <PageBoundary
+        key={`${activeId}:${visit}`}
+        onFail={() => setPageFailed(true)}
+        failure={<PageError onReload={reloadPage} onHome={() => goTo('home', 'sidebar')} onSupport={notYet} />}
+      >
+        {pageFailed ? <BrokenPage /> : activeId !== 'home' ? <Fragment key={activeId}>{drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} />}</Fragment> : <HomePage
         openFeatures={openFeatures}
         dark={theme === 'dark'}
         now={now}
@@ -279,6 +294,7 @@ export function PreviewApp() {
         onMoreIdeas={notYet}
         onAllWorks={notYet}
       />}
+      </PageBoundary>
       {overId !== undefined && (settingsSection
         ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={(section) => goTo(findSettingsPageId(section))} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}

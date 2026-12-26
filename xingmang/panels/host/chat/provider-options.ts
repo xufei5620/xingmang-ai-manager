@@ -1,0 +1,207 @@
+import type { ChatInteractionMode, ChatPermissionMode, ChatProviderAvailability, ChatProviderOption, ChatReasoningEffortOption } from '../../../core/index'
+import { settleSelection } from '../../pages/home/composer-state'
+import type { ComposerEffort, ComposerModel, ComposerPermission, ComposerProvider, ComposerSelection } from '../../pages/home/types'
+import type { ProviderLogoName } from '../../ui/ProviderLogo'
+
+/**
+ * 会发出去的那一份选择，用接口的字段名存。界面用的 ComposerSelection 由它算出来，不反过来存：
+ * Claude Code 的“计划”在菜单里跟权限放在一起，存成权限就会把客户原来选的权限弄丢。
+ */
+export interface ChatChoice {
+  modelId: string | null
+  reasoningEffort: string | null
+  permissionMode: ChatPermissionMode | null
+  interactionMode: ChatInteractionMode | null
+  fastMode: boolean | null
+}
+
+export const emptyChoice: ChatChoice = { modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null }
+
+const planPermissionId = 'plan'
+
+const logos: Readonly<Record<string, ProviderLogoName>> = {
+  dsh: 'deepseek',
+  deepseek: 'deepseek',
+  codex: 'openai',
+  claude: 'claude-code',
+  'claude-code': 'claude-code',
+  grok: 'grok',
+  antigravity: 'antigravity',
+}
+
+export function resolveProviderLogo(providerId: string): ProviderLogoName {
+  return logos[providerId] ?? 'openai'
+}
+
+const stateLabels: Readonly<Record<ChatProviderAvailability, string | undefined>> = {
+  ready: undefined,
+  'not-installed': '未安装',
+  'not-configured': '暂不可用',
+  'unsupported-on-platform': '不支持此系统',
+  unavailable: '暂不可用',
+}
+
+const effortDescriptions: Readonly<Record<string, string>> = {
+  off: '不进行深度推理',
+  minimal: '响应最快，适合简单问题',
+  low: '响应快，适合小幅修改',
+  medium: '适合日常任务',
+  high: '推理更充分，耗时更长',
+  xhigh: '适合复杂任务',
+  max: '适合高难度问题',
+  ultra: '由多个子智能体协作完成',
+  persistent: '适合长时间运行的任务',
+}
+
+const permissions: Readonly<Record<ChatPermissionMode, ComposerPermission>> = {
+  ask: { id: 'ask', name: '请求批准', description: '每次操作前需要确认', icon: 'hand' },
+  'accept-edits': { id: 'accept-edits', name: '接受编辑', description: '自动修改文件，运行命令前需要确认', icon: 'file-pen-line' },
+  auto: { id: 'auto', name: '自动', description: '自动判断，有风险时需要确认', icon: 'shield-check' },
+  'full-access': { id: 'full-access', name: '完全访问', description: '可访问全部文件，且不再请求确认', icon: 'shield-alert', risky: true },
+}
+
+/** 各家自己的叫法，跟官方软件里一样，客户对得上。 */
+const permissionNames: Readonly<Record<string, Readonly<Partial<Record<ChatPermissionMode, Partial<ComposerPermission>>>>>> = {
+  dsh: { ask: { name: '每次询问' } },
+  codex: {
+    ask: { name: '请求审批', description: '联网或访问外部文件时需要确认' },
+    auto: { name: '替我审批', description: '自动审核请求，有风险时需要确认' },
+    'full-access': { name: '完全访问权限' },
+  },
+  claude: {
+    ask: { name: '手动', description: '修改文件和运行命令前需要确认' },
+    'full-access': { name: '跳过权限' },
+  },
+}
+
+const planPermission: ComposerPermission = { id: planPermissionId, name: '计划', description: '先制定计划，确认后执行', icon: 'list-checks' }
+
+function toEffort({ id, displayName }: ChatReasoningEffortOption): ComposerEffort {
+  return { id, name: displayName, description: effortDescriptions[id] ?? '' }
+}
+
+function supportsPlan({ interactionModeSupport }: ChatProviderOption): boolean {
+  return interactionModeSupport.supported && interactionModeSupport.modes.includes('plan')
+}
+
+function listPermissions(option: ChatProviderOption): ReadonlyArray<ComposerPermission> {
+  if (!option.permissionSupport.supported) return []
+  const listed = option.permissionSupport.modes.map((mode) => ({ ...permissions[mode], ...permissionNames[option.id]?.[mode] }))
+  if (option.id !== 'claude' || !supportsPlan(option)) return listed
+  // 位置照官方菜单：排在“自动”和“跳过权限”前面。
+  const before = listed.findIndex(({ id }) => id === 'auto' || id === 'full-access')
+  return before < 0 ? [...listed, planPermission] : [...listed.slice(0, before), planPermission, ...listed.slice(before)]
+}
+
+export function toComposerProvider(option: ChatProviderOption): ComposerProvider {
+  const models = option.models.map((model): ComposerModel => ({
+    id: model.id,
+    name: model.displayName,
+    acceptsImages: model.supportsImages,
+    isDefault: model.isDefault,
+    ...(model.contextWindowTokens === undefined ? {} : { contextThousands: Math.round(model.contextWindowTokens / 1000) }),
+    ...(model.defaultReasoningEffort === undefined ? {} : { defaultEffortId: model.defaultReasoningEffort }),
+  }))
+  return {
+    id: option.id,
+    name: option.displayName,
+    logo: resolveProviderLogo(option.id),
+    models,
+    effortsByModel: Object.fromEntries(option.models.map((model) => [model.id, (model.supportsReasoningEffort ? model.reasoningEfforts ?? [] : []).map(toEffort)])),
+    permissions: listPermissions(option),
+    ...(option.availability === 'ready' ? {} : { stateLabel: stateLabels[option.availability] ?? '暂不可用', unavailable: true }),
+    ...(option.fastModeSupport.supported ? { fastMode: option.id === 'codex' ? { label: '速度', style: 'segmented' as const } : { label: '快速模式', style: 'switch' as const } } : {}),
+    ...(option.id !== 'claude' && supportsPlan(option) ? { planModeLabel: '先制定计划，确认后执行' } : {}),
+  }
+}
+
+/** 对话的工具已经不在清单里时用：名字和图标照样有，但发不了。 */
+export function describeMissingProvider(providerId: string): ComposerProvider {
+  const names: Readonly<Record<string, string>> = { dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code', grok: 'Grok', antigravity: 'Antigravity' }
+  return { id: providerId, name: names[providerId] ?? 'AI', logo: resolveProviderLogo(providerId), models: [], effortsByModel: {}, permissions: [], unavailable: true, stateLabel: '暂不可用' }
+}
+
+function listsPlanAsPermission(provider: ComposerProvider): boolean {
+  return provider.permissions.some(({ id }) => id === planPermissionId)
+}
+
+/** 原来选的没有了就按界面的规矩退回，退不了就空着。列表还没读到时原样留着。 */
+export function settleChoice(provider: ComposerProvider, choice: ChatChoice): ChatChoice {
+  const settled = settleSelection(provider, {
+    modelId: choice.modelId ?? undefined,
+    effortId: choice.reasoningEffort ?? undefined,
+    permissionId: choice.permissionMode ?? undefined,
+    fast: Boolean(choice.fastMode),
+    usedPercent: null,
+  })
+  const canPlan = listsPlanAsPermission(provider) || provider.planModeLabel !== undefined
+  return {
+    modelId: settled.modelId ?? null,
+    reasoningEffort: settled.effortId ?? null,
+    permissionMode: isPermissionMode(settled.permissionId) ? settled.permissionId : null,
+    interactionMode: canPlan ? choice.interactionMode ?? 'default' : null,
+    fastMode: provider.fastMode ? settled.fast ?? false : null,
+  }
+}
+
+function isPermissionMode(id: string | undefined): id is ChatPermissionMode {
+  return id !== undefined && Object.hasOwn(permissions, id)
+}
+
+export function toSelection(provider: ComposerProvider, choice: ChatChoice, usedPercent: number | null, notice?: string): ComposerSelection {
+  const planning = choice.interactionMode === 'plan'
+  return {
+    ...(choice.modelId === null ? {} : { modelId: choice.modelId }),
+    ...(choice.reasoningEffort === null ? {} : { effortId: choice.reasoningEffort }),
+    // 权限没定时不显示“计划”：发送要的是权限，菜单看着选好了却发不出去更让人不明白。
+    ...(choice.permissionMode === null ? {} : { permissionId: planning && listsPlanAsPermission(provider) ? planPermissionId : choice.permissionMode }),
+    ...(notice === undefined ? {} : { notice }),
+    fast: Boolean(choice.fastMode),
+    planMode: planning && provider.planModeLabel !== undefined,
+    usedPercent,
+  }
+}
+
+/** 客户在菜单上点的一下，改出新的一份。换模型以后强度可能没有了，一并定好。 */
+export function applySelectionChange(provider: ComposerProvider, choice: ChatChoice, change: Partial<ComposerSelection>): ChatChoice {
+  let next = choice
+  if (change.modelId !== undefined) next = { ...next, modelId: change.modelId }
+  if (change.effortId !== undefined) next = { ...next, reasoningEffort: change.effortId }
+  if (change.fast !== undefined) next = { ...next, fastMode: change.fast }
+  if (change.planMode !== undefined) next = { ...next, interactionMode: change.planMode ? 'plan' : 'default' }
+  if (change.permissionId === planPermissionId) next = { ...next, interactionMode: 'plan' }
+  else if (isPermissionMode(change.permissionId)) next = { ...next, permissionMode: change.permissionId, ...(listsPlanAsPermission(provider) ? { interactionMode: 'default' as const } : {}) }
+  return settleChoice(provider, next)
+}
+
+export type ChoiceChanges = Partial<ChatChoice>
+
+/** 只交改过的那几项，没改的不带，免得把别处刚改的值又写回去。 */
+export function diffChoice(before: ChatChoice, after: ChatChoice): ChoiceChanges {
+  return {
+    ...(before.modelId === after.modelId ? {} : { modelId: after.modelId }),
+    ...(before.reasoningEffort === after.reasoningEffort ? {} : { reasoningEffort: after.reasoningEffort }),
+    ...(before.permissionMode === after.permissionMode ? {} : { permissionMode: after.permissionMode }),
+    ...(before.interactionMode === after.interactionMode ? {} : { interactionMode: after.interactionMode }),
+    ...(before.fastMode === after.fastMode ? {} : { fastMode: after.fastMode }),
+  }
+}
+
+export interface ExplicitOptions {
+  modelId?: string
+  reasoningEffort?: string | null
+  permissionMode?: ChatPermissionMode
+  interactionMode?: ChatInteractionMode
+  fastMode?: boolean
+}
+
+/** 建对话、发消息、改选项时带的那几项：界面显示什么就写什么，空着的不写。 */
+export function toExplicitOptions(choice: ChoiceChanges): ExplicitOptions {
+  return {
+    ...(choice.modelId ? { modelId: choice.modelId } : {}),
+    ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
+    ...(choice.permissionMode ? { permissionMode: choice.permissionMode } : {}),
+    ...(choice.interactionMode ? { interactionMode: choice.interactionMode } : {}),
+    ...(choice.fastMode === null || choice.fastMode === undefined ? {} : { fastMode: choice.fastMode }),
+  }
+}

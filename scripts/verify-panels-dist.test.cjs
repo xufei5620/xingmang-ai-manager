@@ -18,7 +18,9 @@ function temporaryDir(t, prefix = 'xingmang-panels-dist-') {
 function writeCleanDist(root) {
   fs.mkdirSync(path.join(root, 'assets'), { recursive: true })
   fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><html><script type="module" src="./assets/app.js"></script></html>\n')
+  fs.writeFileSync(path.join(root, 'crash.html'), '<!doctype html><html><script type="module" src="./assets/crash.js"></script></html>\n')
   fs.writeFileSync(path.join(root, 'assets', 'app.js'), 'console.log("xingmangUi ready")\n')
+  fs.writeFileSync(path.join(root, 'assets', 'crash.js'), 'console.log("recovery ready")\n')
   fs.writeFileSync(path.join(root, 'assets', 'app.css'), '.xm-app { color: #16243d; }\n')
 }
 
@@ -26,7 +28,7 @@ test('verifyPanelsDistDirectory accepts clean host output and rejects preview/fi
   const root = temporaryDir(t)
   writeCleanDist(root)
   const summary = verifyPanelsDistDirectory(root)
-  assert.equal(summary.fileCount, 3)
+  assert.equal(summary.fileCount, 5)
 
   const withMap = temporaryDir(t)
   writeCleanDist(withMap)
@@ -38,6 +40,11 @@ test('verifyPanelsDistDirectory accepts clean host output and rejects preview/fi
   fs.writeFileSync(path.join(withFixtureText, 'assets', 'app.js'), 'export const demo = "陶艺课预约"\n')
   assert.throws(() => verifyPanelsDistDirectory(withFixtureText), /陶艺课预约/)
 
+  const withQuickStart = temporaryDir(t)
+  writeCleanDist(withQuickStart)
+  fs.writeFileSync(path.join(withQuickStart, 'assets', 'app.js'), 'export const prompt = "制作一个陶艺课预约网页，支持在线选择时间"\n')
+  assert.doesNotThrow(() => verifyPanelsDistDirectory(withQuickStart))
+
   const withLegacyBridge = temporaryDir(t)
   writeCleanDist(withLegacyBridge)
   fs.writeFileSync(path.join(withLegacyBridge, 'assets', 'app.js'), 'window.xingmang.getSettings()\n')
@@ -48,6 +55,18 @@ test('verifyPanelsDistDirectory accepts clean host output and rejects preview/fi
   fs.mkdirSync(path.join(withPreviewPath, 'fixtures'), { recursive: true })
   fs.writeFileSync(path.join(withPreviewPath, 'fixtures', 'data.js'), 'export const ok = 1\n')
   assert.throws(() => verifyPanelsDistDirectory(withPreviewPath), /fixtures\/data\.js/)
+})
+
+test('the recovery page must ship and must not share a script with the interface it replaces', (t) => {
+  const missing = temporaryDir(t)
+  writeCleanDist(missing)
+  fs.rmSync(path.join(missing, 'crash.html'))
+  assert.throws(() => verifyPanelsDistDirectory(missing), /缺少入口文件 crash\.html/)
+
+  const shared = temporaryDir(t)
+  writeCleanDist(shared)
+  fs.writeFileSync(path.join(shared, 'crash.html'), '<!doctype html><html><script type="module" src="./assets/app.js"></script></html>\n')
+  assert.throws(() => verifyPanelsDistDirectory(shared), /不能共用脚本：assets\/app\.js/)
 })
 
 test('inspectPackagedPanelsDist forbids dist-panels in classic packages and validates it in 1.0 packages', async (t) => {
@@ -74,7 +93,7 @@ test('inspectPackagedPanelsDist forbids dist-panels in classic packages and vali
   const nextAsar = path.join(root, 'next.asar')
   await asar.createPackage(nextDir, nextAsar)
   assert.equal(inspectPackagedPanelsDist(nextAsar).enabled, true)
-  assert.equal(inspectPackagedPanelsDist(nextAsar).fileCount, 3)
+  assert.equal(inspectPackagedPanelsDist(nextAsar).fileCount, 5)
 
   const missingNextDir = path.join(root, 'missing-next-src')
   fs.mkdirSync(missingNextDir, { recursive: true })

@@ -13,7 +13,9 @@ import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { isRecord } from '../../input-guards'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
+import { ensureSafeDataDirectory } from '../../safe-local-data'
 import type { ResolvedCliCommand } from '../../tool-installation'
+import type { WindowsCliExecutionMode } from '../../windows-elevation'
 import {
   isSupportedNativeChatImageMime,
   validateTrustedAttachmentLocalPath,
@@ -25,6 +27,7 @@ import {
   clearStreamBuffers,
   createStreamBuffers,
   flushStreamBuffers,
+  releaseStreamTails,
   redactChatContentText,
   type NativeChatStreamBuffers,
 } from '../events'
@@ -142,6 +145,8 @@ export interface CodexNativeChatAdapterOptions {
   readonly userHome?: string
   readonly isPackaged?: boolean
   readonly platform?: NodeJS.Platform
+  /** With `trusted-only` this app may be elevated: nothing inherited may steer the child (I2). */
+  readonly windowsExecutionMode?: WindowsCliExecutionMode
   readonly spawnProcess?: SpawnAppServerProcess
   readonly resolveWindowsSystemExecutable?: (fileName: string) => string
   readonly detachedProcessGroup?: boolean
@@ -199,6 +204,10 @@ interface ActiveCodexTurn {
   readonly streamBuffers: NativeChatStreamBuffers
   readonly pendingApprovals: Map<string, PendingCodexApproval>
   readonly pendingQuestions: Map<string, PendingCodexQuestion>
+  /** Files and kinds of change by step. The request to approve a step does not repeat them. */
+  readonly fileChanges: Map<string, unknown>
+  readonly subagents: Map<string, { number?: number; turnId?: string }>
+  nextSubagentNumber: number
   readonly settleWaiter: Promise<void>
   readonly resolveSettle: () => void
 }
@@ -502,7 +511,8 @@ function parseCodexModelOption(row: unknown): NativeChatModelOption | null {
 function readGatewayStatusCode(err: CodexLoopbackUpstreamError): NativeChatErrorCode {
   if (err.statusCode === 401) return 'UNAUTHENTICATED'
   if (err.statusCode === 402) return 'INSUFFICIENT_BALANCE'
-  if (err.statusCode === 408) return 'NETWORK_ERROR'
+  // Our relay never got an answer. That is the line, not the site.
+  if (err.statusCode === 408 || err.code === 'NETWORK_ERROR') return 'NETWORK_ERROR'
   if (err.statusCode === 413) return 'ATTACHMENT_LIMIT_EXCEEDED'
   const codeKind = `${err.code ?? ''} ${err.kind ?? ''}`.toLowerCase()
   if (codeKind.includes('insufficient_quota') || codeKind.includes('insufficient_user_quota')) {
@@ -743,7 +753,10 @@ function createTurnState(
     settled: false,
     streamBuffers: createStreamBuffers(),
     pendingApprovals: new Map(),
+    fileChanges: new Map(),
     pendingQuestions: new Map(),
+    subagents: new Map(),
+    nextSubagentNumber: 1,
     settleWaiter,
     resolveSettle,
   }
@@ -782,12 +795,27 @@ function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
   }
 }
 
+// The contents stay out of the approval: they are not what is being asked, and
+// a long patch would otherwise count as a request that cannot be read in full.
+// They are the only thing left out. Any other field must reach the service,
+// which refuses what it does not know.
+function readFileChangeTargets(item: Record<string, unknown>): unknown {
+  const known = ['id', 'type', 'status', 'changes']
+  if (!Array.isArray(item.changes) || Object.keys(item).some((key) => !known.includes(key))) return null
+  return item.changes.map((change) => {
+    if (!isRecord(change)) return null
+    const { diff: _contents, ...target } = change
+    return target
+  })
+}
+
 export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOptions): CodexNativeChatAdapter {
   const listeners = new Set<(event: NativeChatAdapterEvent) => void>()
   const sessions = new Map<string, ActiveCodexSession>()
   const knownThreadProviders = new Map<string, string>()
 
   const platform = options.platform ?? process.platform
+  const trustedOnly = (options.windowsExecutionMode ?? 'trusted-only') === 'trusted-only'
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   const initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS
   const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
@@ -899,6 +927,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       },
     }
     const buffers = session?.activeTurn?.streamBuffers ?? createStreamBuffers()
+    if (event.type === 'action-started') {
+      releaseStreamTails(buffers, event.nativeSessionId, event.turnId, event.requestId, dispatchListenerEvent)
+    }
     const sanitized = buildWhitelistedAdapterEvent(event, buffers, ctx)
     if (!sanitized) return
     const outbound: NativeChatAdapterEvent = sanitized.type === 'disconnected'
@@ -1012,6 +1043,13 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     return !client.running
   }
 
+  // We name the directory explicitly, and then Codex exits at once if it is not
+  // there yet. That is every customer who has never opened Codex on its own.
+  function ensureCodexHome(codexHome: string): void {
+    if (fs.existsSync(codexHome)) return
+    ensureSafeDataDirectory(codexHome, 'Codex 配置目录')
+  }
+
   async function readOptions(input: NativeChatReadOptionsInput = {}): Promise<NativeChatProviderOptions> {
     if (input.signal?.aborted) {
       throw new NativeChatAdapterError('NETWORK_ERROR', NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR, { retryable: true })
@@ -1022,6 +1060,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       userHome: options.userHome,
     })
     const command = await resolveCodexExecutableOrThrow()
+    ensureCodexHome(homeCtx.codexHome)
     const modelProviderName = detectCodexModelProviderFromConfig(homeCtx.codexHome)
     const gateway = await startCodexLoopbackGateway({
       resolveUpstream: options.resolveUpstream,
@@ -1040,6 +1079,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         codexHome: homeCtx.codexHome,
         loopbackToken: gateway.token,
         platform,
+        trustedOnly,
       })
       client = new CodexAppServerClient({
         spawn: () =>
@@ -1240,6 +1280,21 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     void forceTerminateSingleSession(session).catch(() => undefined)
   }
 
+  // The session registry is for interrupts and survives parent turns. Only
+  // a receiver named by this turn (or a confirmed child) gets a display number.
+  function registerTurnSubagent(
+    session: ActiveCodexSession, senderId: string | null, senderTurnId: unknown, receiverId: string,
+  ): void {
+    const turn = session.activeTurn
+    if (!turn?.startedEmitted || turn.stopped || turn.settled || !senderId || !senderTurnId) return
+    const parent = turn.subagents.get(senderId)
+    const expectedTurnId = senderId === session.threadId ? turn.turnId : parent?.number && parent.turnId
+    if (senderTurnId !== expectedTurnId || receiverId === session.threadId) return
+    const child = turn.subagents.get(receiverId) ?? {}
+    child.number ??= turn.nextSubagentNumber++
+    turn.subagents.set(receiverId, child)
+  }
+
   function handleSessionNotification(
     session: ActiveCodexSession,
     method: string,
@@ -1270,14 +1325,17 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       && (eventThreadId === null || eventThreadId === session.threadId || session.subagentThreads.has(eventThreadId))
     ) {
       const receiverIds = Array.isArray(params.item.receiverThreadIds) ? params.item.receiverThreadIds : []
+      const senderMatches = params.item.senderThreadId === undefined || params.item.senderThreadId === eventThreadId
       for (const rawReceiver of receiverIds) {
         const subThreadId = readNonEmptyString(rawReceiver)
+        if (subThreadId && senderMatches) registerTurnSubagent(session, eventThreadId, params.turnId, subThreadId)
         if (subThreadId && subThreadId !== session.threadId && !session.subagentThreads.has(subThreadId)) {
           session.subagentThreads.set(subThreadId, null)
         }
       }
     } else if (method === 'thread/closed' && eventThreadId && eventThreadId !== session.threadId) {
       session.subagentThreads.delete(eventThreadId)
+      session.activeTurn?.subagents.delete(eventThreadId)
       return
     }
 
@@ -1297,10 +1355,15 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
                 .catch(() => undefined)
             } else {
               session.subagentThreads.set(eventThreadId, subTurnId)
+              // A child may start before the spawn item reports its receivers.
+              const children = session.activeTurn.subagents
+              children.set(eventThreadId, { ...children.get(eventThreadId), turnId: subTurnId })
             }
           }
         } else if (method === 'turn/completed') {
           session.subagentThreads.set(eventThreadId, null)
+          const child = session.activeTurn?.subagents.get(eventThreadId)
+          if (child) delete child.turnId
         }
       }
       return
@@ -1479,6 +1542,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           arguments: redactAnyForContext({ command: item.command, cwd: item.cwd }, session),
         }, session)
       } else if (itemType === 'fileChange') {
+        turn.fileChanges.set(itemId, readFileChangeTargets(item))
         emitAdapterEvent({
           type: 'action-started',
           nativeSessionId: session.nativeSessionId,
@@ -1600,8 +1664,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
       turn.pendingQuestions.clear()
 
+      if (turn.stopped) clearStreamBuffers(turn.streamBuffers)
+      else flushTurnStreamBuffers(session, turn, turnId)
+
       if (status === 'failed') {
-        clearStreamBuffers(turn.streamBuffers)
         turn.settled = true
         if (session.activeTurn === turn) {
           session.activeTurn = null
@@ -1618,12 +1684,6 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         }, session)
         turn.resolveSettle()
         return
-      }
-
-      if (!turn.stopped) {
-        flushTurnStreamBuffers(session, turn, turnId)
-      } else {
-        clearStreamBuffers(turn.streamBuffers)
       }
 
       turn.settled = true
@@ -1782,6 +1842,30 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (isRecord(params)) {
       const reqThreadId = readNonEmptyString(params.threadId)
       if (reqThreadId && reqThreadId !== session.threadId) {
+        const child = turn.subagents.get(reqThreadId)
+        const actionType =
+          method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval'
+            ? 'subagent_command_denied'
+            : method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval'
+              ? 'subagent_file_change_denied'
+              : null
+        if (
+          actionType && child?.number && child.turnId && child.turnId === params.turnId
+          && turn.turnId && turn.startedEmitted && turn.permissionVerified && !turn.settled
+        ) {
+          // Never forward a helper's command, paths or native identifiers, and
+          // never put this denial in the set of approvals the user can answer.
+          emitAdapterEvent({
+            type: 'action-completed',
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+            requestId: turn.requestId,
+            actionId: randomUUID(),
+            actionType,
+            status: 'canceled',
+            output: { subagentNumber: child.number },
+          }, session)
+        }
         return declineMethodDefault(method)
       }
       const reqTurnId = readNonEmptyString(params.turnId)
@@ -1875,12 +1959,20 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         ...(turnId ? { turnId } : {}),
         requestId: turn.requestId,
         approvalId,
+        ...(readNonEmptyString(reqRecord.itemId) ? { actionId: String(reqRecord.itemId) } : {}),
         toolName,
         summary: redactStringForContext(rawSummary, session),
         ...(method === 'mcpServer/elicitation/request' && readNonEmptyString(reqRecord.serverName)
           ? { server: redactStringForContext(String(reqRecord.serverName), session) }
           : {}),
-        ...(isRecord(params) ? { arguments: redactAnyForContext(params, session) } : {}),
+        ...(isRecord(params) ? {
+          // Known secrets are removed on the way out, but paths must stay exact:
+          // with the home directory abbreviated, nobody can tell whether this
+          // stays inside the project, and the customer could only ever refuse.
+          arguments: method === 'item/fileChange/requestApproval'
+            ? { ...params, changes: turn.fileChanges.get(readNonEmptyString(params.itemId) ?? '') ?? null }
+            : params,
+        } : {}),
         allowedDecisions: ['allow-once', 'deny'] as const,
       }, session)
     })
@@ -1915,7 +2007,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     void session.gateway.close().catch(() => undefined)
     const turn = session.activeTurn
     if (turn) {
-      clearStreamBuffers(turn.streamBuffers)
+      if (!detail.expected && !session.closing && !turn.settled && turn.turnId) {
+        flushTurnStreamBuffers(session, turn, turn.turnId)
+      } else {
+        clearStreamBuffers(turn.streamBuffers)
+      }
       for (const pending of [...turn.pendingApprovals.values()]) {
         declinePendingApprovalSync(pending)
       }
@@ -2205,6 +2301,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       userHome: options.userHome,
     })
     const command = await resolveCodexExecutableOrThrow()
+    ensureCodexHome(homeCtx.codexHome)
     const knownSensitiveValues = new Set<string>()
     const turnGate = createLoopbackTurnGate()
 
@@ -2226,6 +2323,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       codexHome: homeCtx.codexHome,
       loopbackToken: gateway.token,
       platform,
+      trustedOnly,
     })
 
     const requestedThreadId = readNonEmptyString(input.nativeSessionId)

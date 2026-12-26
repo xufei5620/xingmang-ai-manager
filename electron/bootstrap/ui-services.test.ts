@@ -334,6 +334,107 @@ describe('ui-services bootstrap host', () => {
     hostFailed.dispose()
   })
 
+  it('joins a second tray click to the switch already waiting for its confirmation (2691-10)', async () => {
+    const dir = await makeTempUserDataDir()
+    await writeUiTrialPreference(dir, '1.0')
+    let answer!: (relaunched: boolean) => void
+    const relaunchApp = vi.fn(() => new Promise<boolean>((resolve) => { answer = resolve }))
+    const { host } = createHostHarness(dir, '1.0', true, { relaunchApp })
+
+    const first = host.switchTrialUi()
+    await vi.waitFor(() => expect(relaunchApp).toHaveBeenCalledOnce())
+    const second = host.switchTrialUi()
+    // 客户在「还在回复」那一问点了等待完成。
+    answer(false)
+    expect(await Promise.all([first, second])).toEqual([false, false])
+    expect(relaunchApp).toHaveBeenCalledOnce()
+    expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+    host.dispose()
+  })
+
+  it('stops the running chat before an account change and only reopens it once the change has settled', async () => {
+    const dir = await makeTempUserDataDir()
+    let userId: number | null = 7
+    let revision = 1
+    const calls: string[] = []
+    let running = 2
+    const { host } = createHostHarness(dir, '1.0', true, {
+      accountClient: {
+        ...createFakeAccountClient(),
+        getSessionRevision: () => revision,
+        getSessionState: () => ({
+          authenticated: userId !== null,
+          account: userId === null ? null : { userId, username: 'u', group: null, role: 1, quota: 0, usedQuota: 0 },
+        }) as never,
+      },
+      accountSessionReady: Promise.resolve(),
+      chat: {
+        service: createUnsupportedChatService(),
+        getActiveTurnCount: () => running,
+        quiesce: async () => { running = 0; calls.push('quiesce') },
+        accountSwitched: async () => { calls.push(`switched:${userId}`) },
+        dispose: async () => { calls.push('dispose') },
+      },
+    })
+    expect(host.activeWork()).toEqual([{ label: '对话', count: 2, mayCost: true }])
+    // 恢复登录可能在对话服务建好之前就做完了：开机总要告诉它一次现在是谁。
+    await vi.waitFor(() => expect(calls).toEqual(['switched:7']))
+    calls.length = 0
+
+    // 静默续期、余额刷新：人和登录代次都没变，正在回复的不能断。
+    host.onAccountChanged()
+    expect(calls).toEqual([])
+
+    host.onQuiesceBeforePaymentSuspend()
+    await host.domainsQuiesced()
+    expect(host.activeWork()).toEqual([])
+    userId = 8
+    revision = 2
+    host.onAccountChanged()
+    expect(calls).toEqual(['quiesce'])
+    host.onTransitionSettledBeforePaymentResume()
+    expect(calls).toEqual(['quiesce', 'switched:8'])
+
+    // 密码输错：谁都没变，但停过了，也要放开。
+    host.onQuiesceBeforePaymentSuspend()
+    host.onTransitionSettledBeforePaymentResume()
+    expect(calls).toEqual(['quiesce', 'switched:8', 'quiesce', 'switched:8'])
+
+    // 登录过期不走切换那一段，只报账号变化。
+    userId = null
+    revision = 3
+    host.onAccountChanged()
+    expect(calls.at(-1)).toBe('switched:null')
+
+    // 退到一半没退成，对话要能接着用；没停过的不用再说。
+    await host.prepareToQuit()
+    host.resumeAfterAbortedQuit()
+    host.resumeAfterAbortedQuit()
+    expect(calls.slice(-2)).toEqual(['quiesce', 'switched:null'])
+
+    await host.prepareToQuit()
+    host.dispose()
+    expect(calls.slice(-2)).toEqual(['quiesce', 'dispose'])
+  })
+
+  it('saves the theme choice, reports it back, and never hands a link failure to the page', async () => {
+    const dir = await makeTempUserDataDir()
+    let choice: 'light' | 'dark' | 'auto' = 'light'
+    const { host } = createHostHarness(dir, '1.0', true, {
+      readThemeChoice: () => choice,
+      saveThemeChoice: async (next) => { choice = next },
+      openLink: async () => { throw new Error('https://xm.solov.cc secret detail') },
+    })
+    const events: UiWindowEvent[] = []
+    host.windowService!.subscribe((event) => events.push(event))
+    expect(await host.windowService!.setThemeChoice({ choice: 'auto' })).toEqual({ ok: true, data: { saved: true } })
+    expect(events.at(-1)).toMatchObject({ state: { theme: 'light', themeChoice: 'auto' } })
+    const opened = await host.windowService!.openLink({ target: 'support' })
+    expect(opened).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(JSON.stringify(opened)).not.toContain('solov')
+    host.dispose()
+  })
+
   it('returns UNSUPPORTED for every placeholder account and chat service method', async () => {
     const account = createUnsupportedAccountService()
     const chat = createUnsupportedChatService()
@@ -479,7 +580,7 @@ describe('ui-services bootstrap host', () => {
     const unsub = harness.host.windowService!.subscribe((event) => events.push(event))
     await expect(harness.host.windowService!.getState()).resolves.toEqual({
       ok: true,
-      data: { platform: 'windows', maximized: false, theme: 'light' },
+      data: { platform: 'windows', maximized: false, theme: 'light', themeChoice: 'light' },
     })
     await expect(harness.host.windowService!.toggleMaximize()).resolves.toEqual({ ok: true, data: { maximized: true } })
     harness.host.onThemeChanged('dark')
@@ -490,8 +591,8 @@ describe('ui-services bootstrap host', () => {
     })
     expect(harness.onRendererActivity).toHaveBeenCalledWith({ busy: false, work: [] })
     expect(events).toEqual([
-      { type: 'state-changed', state: { platform: 'windows', maximized: true, theme: 'light' } },
-      { type: 'state-changed', state: { platform: 'windows', maximized: true, theme: 'dark' } },
+      { type: 'state-changed', state: { platform: 'windows', maximized: true, theme: 'light', themeChoice: 'light' } },
+      { type: 'state-changed', state: { platform: 'windows', maximized: true, theme: 'dark', themeChoice: 'dark' } },
     ])
     unsub()
 
@@ -608,7 +709,7 @@ describe('ui-services bootstrap host', () => {
         uiBridgeEventChannels.windowEvent,
         {
           type: 'state-changed',
-          state: { platform: 'windows', maximized: false, theme: 'dark' },
+          state: { platform: 'windows', maximized: false, theme: 'dark', themeChoice: 'dark' },
         },
       )
     } finally {
@@ -626,6 +727,7 @@ describe('ui-services bootstrap host', () => {
       onAccountChanged: () => { calls.push('account-changed') },
       onTransitionSettled: () => { calls.push('settled') },
       onOnline: () => { calls.push('online') },
+      onResumed: () => { calls.push('resumed') },
       onRendererReleased: () => { calls.push('released') },
       activeWork: () => [{ label: '自动任务', count: 2 }],
       prepareToQuit: async () => { calls.push('prepare-to-quit') },
@@ -648,10 +750,11 @@ describe('ui-services bootstrap host', () => {
     host.onAccountChanged()
     host.onTransitionSettledBeforePaymentResume()
     host.onOnline()
+    host.onResumed()
     host.onRendererReleased()
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2 }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'released', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
   })
 })

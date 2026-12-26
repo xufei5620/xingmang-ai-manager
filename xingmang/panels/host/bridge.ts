@@ -11,12 +11,26 @@ export interface UiWindowState {
   readonly platform: UiPlatformId
   readonly maximized: boolean
   readonly theme: 'light' | 'dark'
+  /** 客户选的外观；theme 是现在实际显示的那一种。 */
+  readonly themeChoice: UiThemeChoice
 }
+
+export type UiThemeChoice = 'light' | 'dark' | 'auto'
+
+/** 只说要开哪一个，网址由主进程定。 */
+export type UiWindowLinkTarget = 'account-website' | 'terms' | 'privacy' | 'support'
+
+/** 托盘菜单、系统通知要界面打开的那一页。 */
+export type UiRequestedPage = 'recharge' | 'settings' | 'updates'
 
 export type UiWindowEvent =
   | {
       readonly type: 'state-changed'
       readonly state: UiWindowState
+    }
+  | {
+      readonly type: 'page-requested'
+      readonly page: UiRequestedPage
     }
 
 export interface UiWindowActivity {
@@ -29,8 +43,29 @@ export interface UiWindowService {
   minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
   toggleMaximize(): Promise<UiResult<{ readonly maximized: boolean }, 'UNAVAILABLE'>>
   close(): Promise<UiResult<{ readonly closed: true }, 'UNAVAILABLE'>>
+  setThemeChoice(input: { readonly choice: UiThemeChoice }): Promise<UiResult<{ readonly saved: true }, 'UNAVAILABLE'>>
+  openLink(input: { readonly target: UiWindowLinkTarget }): Promise<UiResult<{ readonly opened: true }, 'UNAVAILABLE'>>
   reportReady(activity: UiWindowActivity): Promise<UiResult<{ readonly recorded: true }, 'UNAVAILABLE' | 'INVALID_INPUT'>>
   subscribe(listener: (event: UiWindowEvent) => void): UiUnsubscribe
+}
+
+/** 主界面，或者整个界面画不出来时换上的那一页。 */
+export type UiRecoveryPage = 'interface' | 'crash'
+
+export interface UiRecoveryInfo {
+  /** 问不到就没有这一项，不能当成 0。 */
+  readonly runningTasks?: number
+  readonly supportQrUrl?: string
+}
+
+export interface UiRecoveryService {
+  reportFailure(input: { readonly page: UiRecoveryPage; readonly message: string }): Promise<UiResult<{ readonly recorded: true }, 'UNAVAILABLE' | 'INVALID_INPUT'>>
+  getInfo(): Promise<UiResult<UiRecoveryInfo, 'UNAVAILABLE'>>
+  reload(): Promise<UiResult<{ readonly reloading: true }, 'UNAVAILABLE'>>
+  /** 客户在保存框里点了取消，folderName 是 null。 */
+  exportReport(): Promise<UiResult<{ readonly folderName: string | null }, 'UNAVAILABLE'>>
+  openReportFolder(): Promise<UiResult<{ readonly opened: true }, 'UNAVAILABLE'>>
+  returnToClassic(): Promise<UiResult<{ readonly restarting: true }, 'UNAVAILABLE'>>
 }
 
 /** 公用部分给每个方法都加的错误码，跟 electron/ui-bridge/domains/define.ts 一样。 */
@@ -64,6 +99,7 @@ export interface XingmangUiBridgeApi {
   readonly billing: BillingDomainService
   readonly chat: ChatDomainService
   readonly window: UiWindowService
+  readonly recovery: UiRecoveryService
   readonly domains: UiDomainAccess
 }
 
