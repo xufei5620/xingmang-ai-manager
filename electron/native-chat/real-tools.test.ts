@@ -128,8 +128,9 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
   const events: ChatDomainEvent[] = []
   chat.subscribe(event => events.push(event))
   const options = take(await chat.getProviderOptions({ providerId: provider }))
-  const folder = take(await chat.selectProjectFolder()).folder!
   async function create(permissionMode: 'ask' | 'accept-edits' = 'ask') {
+    // Every choice of a folder is good for one conversation.
+    const folder = take(await chat.selectProjectFolder()).folder!
     return take(await chat.createConversation({ providerId: provider, permissionMode, projectFolderId: folder.folderId })).conversationId
   }
   let count = 0

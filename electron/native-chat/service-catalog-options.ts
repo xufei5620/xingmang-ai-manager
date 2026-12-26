@@ -87,7 +87,7 @@ function intersectModels(raw: NativeChatProviderOptions, accountModels: readonly
     const defaultEffort = efforts?.find((effort) => effort.id === requested) ?? efforts?.find((effort) => effort.isDefault)
     return {
       id: model.id, displayName: safeText(model.displayName) ? model.displayName : model.id,
-      isDefault: model === preferred, supportsImages: false,
+      isDefault: model === preferred, supportsImages: model.supportsImages === true,
       ...(typeof context === 'number' && Number.isSafeInteger(context) && context > 0 ? { contextWindowTokens: context } : {}),
       supportsReasoningEffort: Boolean(efforts?.length),
       ...(efforts?.length ? {

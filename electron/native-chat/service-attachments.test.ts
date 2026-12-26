@@ -94,6 +94,19 @@ describe('files that go with a message', () => {
     expect(await f.chat.removeAttachment({ attachmentId: existingAttachmentIds[1] })).toMatchObject({ ok: false, error: { code: 'ATTACHMENT_NOT_FOUND' } })
   })
 
+  it('warns when the chosen model cannot see pictures, and says which ones it can', async () => {
+    const f = fixture(answer, { attachments: host({ 'a.png': png, 'a.txt': '一' }) })
+    const { added } = take(await f.chat.selectAttachments())
+    const pendingAttachmentIds = added.map(item => item.attachmentId)
+    const query = { providerId: 'codex', pendingAttachmentIds }
+    expect(take(await f.chat.getProviderOptions(query))).toMatchObject({ models: [{ supportsImages: true }], attachmentWarnings: [] })
+    f.listAccountModels.mockResolvedValue(['fake-model-unreadable'])
+    await f.chat.toolsChanged()
+    expect(take(await f.chat.getProviderOptions(query))).toMatchObject({
+      models: [{ supportsImages: false }], attachmentWarnings: [{ incompatibleAttachmentIds: [pendingAttachmentIds[0]] }],
+    })
+  })
+
   it('offers nothing where no files can be picked', async () => {
     const f = fixture(answer)
     expect(take(await f.chat.getProviderOptions({ providerId: 'codex' })).attachmentLimits).toMatchObject({ maxCount: 0, allowedKinds: [] })

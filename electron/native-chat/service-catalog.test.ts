@@ -75,7 +75,7 @@ describe('native chat catalog', () => {
       .toEqual(['dsh', 'codex', 'claude'])
     for (const entry of result.data.providers.filter((item) => item.availability === 'ready')) {
       expect(entry.models.map((model) => model.id)).toEqual(['shared', 'plain'])
-      expect(entry.models[0]).toMatchObject({ isDefault: true, contextWindowTokens: 12345, supportsImages: false })
+      expect(entry.models[0]).toMatchObject({ isDefault: true, contextWindowTokens: 12345, supportsImages: true })
       expect(entry.models[1]).not.toHaveProperty('contextWindowTokens')
       expect(entry.billingSource.availableSources.map((item) => item.kind)).toEqual(['xingmang-account'])
       expect(entry.compactionSupport.supported || entry.fastModeSupport.supported || entry.skillSupport.supported).toBe(false)
