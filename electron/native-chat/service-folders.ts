@@ -1,0 +1,263 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { isRecord } from '../input-guards'
+import { redactSecretPatterns } from '../redaction-patterns'
+import { resolveRelocatedPath } from '../relocated-folders'
+import { ensureSafeDataDirectory, findReparseComponent } from '../safe-local-data'
+import type { ChatDomainService, ChatErrorCode, ChatProjectFolderRef } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
+import { nativeChatIndexLimits } from './service-index-codec'
+import type { IndexedConversation, NativeChatIndexStore } from './service-model'
+
+export interface NativeChatFolderDeps {
+  store: NativeChatIndexStore
+  getLease(): UiAccountLease | null
+  isCurrent(lease: UiAccountLease): boolean
+  /** Host-owned, account-specific full path. Never supplied by IPC. */
+  defaultProjectPath(lease: UiAccountLease): string
+  chooseFolder(): Promise<string | null>
+}
+
+interface Project {
+  projectPath: string
+  projectFolder: ChatProjectFolderRef
+}
+
+export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjectFolder'> {
+  defaultProjectFolder(lease: UiAccountLease): ChatProjectFolderRef
+  resolve(lease: UiAccountLease, folderId?: string | null, conversationId?: string): Promise<UiResult<Project, ChatErrorCode>>
+  verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
+  clear(next?: UiAccountLease | null): void
+}
+
+interface Grant extends Project {
+  fingerprint: string
+  conversationId?: string
+  createdAt: number
+}
+
+interface Scope {
+  lease: UiAccountLease
+  defaultRef: ChatProjectFolderRef
+  defaultIdentity?: string
+  choosing: boolean
+  staged: Map<string, Grant>
+  bound: Map<string, Grant>
+}
+
+const maxPending = 32
+const selectionLifetime = 30 * 60_000
+
+function failure(code: ChatErrorCode, customerMessage: string): UiResult<never, ChatErrorCode> {
+  return { ok: false, error: { code, customerMessage, retryable: false } }
+}
+
+function invalid() {
+  return failure('INVALID_INPUT', '无法使用这个项目文件夹，请重新选择。')
+}
+
+function switched() {
+  return failure('ACCOUNT_SWITCHED', '登录状态已变化，请重新选择项目文件夹。')
+}
+
+function sameLease(a: UiAccountLease, b: UiAccountLease): boolean {
+  return a.siteId === b.siteId && a.userId === b.userId && a.sessionRevision === b.sessionRevision
+}
+
+function validId(id: unknown): id is string {
+  return typeof id === 'string' && id.length <= nativeChatIndexLimits.id
+    && /^[a-z0-9][a-z0-9._-]*$/i.test(id) && !id.includes('..')
+}
+
+function selectionTarget(input: unknown): string | undefined | null {
+  if (input === undefined) return undefined
+  if (!isRecord(input) || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return null
+  const keys = Reflect.ownKeys(input)
+  if (!keys.length) return undefined
+  if (keys.length !== 1 || keys[0] !== 'conversationId') return null
+  const field = Object.getOwnPropertyDescriptor(input, 'conversationId')
+  return field && 'value' in field && (field.value === undefined || validId(field.value)) ? field.value : null
+}
+
+function defaultRef(): ChatProjectFolderRef {
+  return Object.freeze({ folderId: randomUUID(), displayName: '默认工作目录', isDefaultWorkspace: true })
+}
+
+function newScope(lease: UiAccountLease, previous?: Scope): Scope {
+  const next: Scope = {
+    lease: Object.freeze({ ...lease }), defaultRef: defaultRef(), choosing: false, staged: new Map(), bound: new Map(),
+  }
+  // Re-authenticating the same owner invalidates drafts and outstanding
+  // dialogs. Only already-bound chats can reuse a proof, after an index read.
+  if (previous && previous.lease.siteId === lease.siteId && previous.lease.userId === lease.userId) {
+    next.defaultIdentity = previous.defaultIdentity
+    for (const [id, grant] of previous.bound) {
+      if (grant.conversationId) next.bound.set(id, grant)
+    }
+  }
+  return next
+}
+
+function invalidPathPart(part: string): boolean {
+  if (part.length > 255) return true
+  return process.platform === 'win32' && (/[<>:"|?*]|[. ]$/.test(part)
+    || /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(part.split('.')[0].trim()))
+}
+
+function directoryIdentity(folder: string, create = false): string {
+  if (typeof folder !== 'string' || folder.length > nativeChatIndexLimits.projectPath
+    || !path.isAbsolute(folder) || path.resolve(folder) !== folder || folder === path.parse(folder).root
+    || /[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufffd\ud800-\udfff]/u.test(folder)
+    || /\b(?:sk-|gh[pousr]_|AKIA|Bearer\s+)/i.test(folder) || redactSecretPatterns(folder) !== folder
+    || (process.platform === 'win32' ? !/^[a-z]:\\/i.test(folder) : folder.includes('\\'))) throw new Error()
+  const name = path.basename(folder)
+  const parts = folder.slice(path.parse(folder).root.length).split(path.sep)
+  if (name.trim() !== name || /^(?:[a-z]:|file:)/i.test(name) || parts.length > 64 || parts.some(invalidPathPart)) {
+    throw new Error()
+  }
+  // Inspect the original path before ensureSafeDataDirectory can follow a
+  // same-user relocation. A project grant must never silently change targets.
+  if (findReparseComponent(folder)) throw new Error()
+  if (create) ensureSafeDataDirectory(folder, '默认工作目录')
+  const stat = fs.lstatSync(folder, { bigint: true })
+  // Win32 may canonicalize the case of an ancestor (e.g. a packaged app's
+  // TEMP root). Keep the reparse and file-identity checks above and below.
+  const canonical = fs.realpathSync.native(folder)
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !stat.ino ||
+      (process.platform === 'win32' ? path.relative(canonical, folder) !== '' : canonical !== folder)) throw new Error()
+  return [stat.dev, stat.ino, stat.birthtimeNs].join(':')
+}
+
+function sameProject(a: Project, b: Project): boolean {
+  return a.projectPath === b.projectPath && a.projectFolder.folderId === b.projectFolder.folderId
+    && a.projectFolder.displayName === b.projectFolder.displayName
+    && a.projectFolder.isDefaultWorkspace === b.projectFolder.isDefaultWorkspace
+}
+
+function remember(entries: Map<string, Grant>, grant: Grant, limit: number): void {
+  entries.set(grant.projectFolder.folderId, grant)
+  if (entries.size > limit) entries.delete(entries.keys().next().value!)
+}
+
+export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatFolders {
+  let active: Scope | undefined
+
+  function current(): Scope | undefined {
+    try {
+      const lease = deps.getLease()
+      if (lease && (lease.siteId === 'xm' || lease.siteId === 'api') && Number.isSafeInteger(lease.userId)
+        && lease.userId > 0 && Number.isSafeInteger(lease.sessionRevision) && lease.sessionRevision >= 0
+        && deps.isCurrent(lease)) {
+        if (!active || !sameLease(lease, active.lease)) active = newScope(lease, active)
+        return active
+      }
+    } catch {
+      // Host failures must not leave the last lease usable.
+    }
+    active = undefined
+  }
+
+  function workspace(scope: Scope, create: boolean): string {
+    const projectPath = deps.defaultProjectPath(scope.lease)
+    const identity = projectPath + '\0' + directoryIdentity(projectPath, create && !scope.defaultIdentity)
+    if (scope.defaultIdentity && scope.defaultIdentity !== identity) throw new Error()
+    scope.defaultIdentity = identity
+    return projectPath
+  }
+
+  async function lookup(scope: Scope, id: string) {
+    const index = await deps.store.read(scope.lease)
+    return index.conversations.find(item => item.conversationId === id)
+  }
+
+  const selectProjectFolder: ChatDomainService['selectProjectFolder'] = async input => {
+    const scope = current()
+    if (!scope) return failure('UNAUTHENTICATED', '请登录后再选择项目文件夹。')
+    if (scope.choosing) return failure('INVALID_INPUT', '请先完成上一次文件夹选择。')
+    scope.choosing = true
+    try {
+      const conversationId = selectionTarget(input)
+      if (conversationId === null) return invalid()
+      const missing = failure('CONVERSATION_NOT_FOUND', '未找到这段对话。')
+      const before = conversationId ? await lookup(scope, conversationId) : undefined
+      if (current() !== scope) return switched()
+      if (conversationId && !before) return missing
+      const chosen = await deps.chooseFolder()
+      if (current() !== scope) return switched()
+      if (chosen === null) return { ok: true, data: { canceled: true, folder: null } }
+      // Desktop or Documents may have been moved to another local drive. Settle
+      // on where it really is, then apply every check to that path unchanged.
+      // Resolving also tidies a path, which must not make an odd one acceptable.
+      const projectPath = path.resolve(chosen) === chosen ? resolveRelocatedPath(chosen) : chosen
+      const fingerprint = directoryIdentity(projectPath)
+      const saved = conversationId ? await lookup(scope, conversationId) : undefined
+      if (current() !== scope) return switched()
+      if (before && (!saved || !sameProject(before, saved))) return missing
+      if (saved && fingerprint !== directoryIdentity(projectPath)) return invalid()
+      const folder = Object.freeze({ folderId: randomUUID(), displayName: path.basename(projectPath), isDefaultWorkspace: false })
+      const grant = { projectFolder: folder, projectPath, fingerprint, conversationId, createdAt: Date.now() }
+      remember(scope.staged, grant, maxPending)
+      // A persisted path alone cannot restore consent. Only a fresh native
+      // selection of that exact project can re-authorize an existing chat.
+      if (saved && !saved.projectFolder.isDefaultWorkspace && saved.projectPath === projectPath
+        && saved.projectFolder.displayName === folder.displayName) {
+        remember(scope.bound, { ...grant, projectFolder: { ...saved.projectFolder } }, nativeChatIndexLimits.conversations)
+      }
+      return { ok: true, data: { canceled: false, folder } }
+    } catch {
+      return current() === scope ? invalid() : switched()
+    } finally {
+      scope.choosing = false
+    }
+  }
+
+  return {
+    selectProjectFolder,
+    defaultProjectFolder(lease) {
+      const scope = current()
+      return scope && sameLease(lease, scope.lease) ? scope.defaultRef : defaultRef()
+    },
+    async resolve(lease, folderId, conversationId) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return switched()
+      if (conversationId !== undefined && !validId(conversationId)) return invalid()
+      try {
+        if (folderId === undefined || folderId === null || folderId === scope.defaultRef.folderId) {
+          const projectPath = workspace(scope, true)
+          return { ok: true, data: { projectPath, projectFolder: scope.defaultRef } }
+        }
+        const grant = scope.staged.get(folderId)
+        if (!grant || (grant.conversationId && grant.conversationId !== conversationId)) return invalid()
+        scope.staged.delete(folderId)
+        const age = Date.now() - grant.createdAt
+        if (age < 0 || age >= selectionLifetime || directoryIdentity(grant.projectPath) !== grant.fingerprint) return invalid()
+        remember(scope.bound, { ...grant, conversationId }, nativeChatIndexLimits.conversations)
+        return { ok: true, data: { projectPath: grant.projectPath, projectFolder: grant.projectFolder } }
+      } catch {
+        return invalid()
+      }
+    },
+    async verify(lease, conversation) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return false
+      try {
+        const { conversationId } = conversation
+        const saved = await lookup(scope, conversationId)
+        if (current() !== scope || !saved || conversationId !== conversation.conversationId
+          || !sameProject(saved, conversation)) return false
+        if (saved.projectFolder.isDefaultWorkspace) return workspace(scope, false) === saved.projectPath
+        const grant = scope.bound.get(saved.projectFolder.folderId)
+        if (!grant || !sameProject(grant, saved) || (grant.conversationId && grant.conversationId !== conversationId)
+          || directoryIdentity(grant.projectPath) !== grant.fingerprint) return false
+        grant.conversationId = conversationId
+        return true
+      } catch {
+        return false
+      }
+    },
+    clear(next) {
+      active = next ? newScope(next, active) : undefined
+    },
+  }
+}

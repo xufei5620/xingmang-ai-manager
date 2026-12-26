@@ -15,6 +15,7 @@ import {
   type ApplicationTrayOptions,
   type ApplicationTrayRuntime,
   type ApplicationTraySnapshot,
+  type TrayUpdateEntry,
   type WindowsTrayIcons,
 } from './application-tray'
 
@@ -81,6 +82,15 @@ describe('tray update entry', () => {
     expect(resolveTrayUpdateEntry({ ...rollback, phase: 'error', error, failedStep: 'download' })).toEqual({ kind: 'failed', version: '0.2.22', rollback: true })
     // 平时的更新不带这个标记。
     expect(resolveTrayUpdateEntry({ ...base, phase: 'downloading', rollback: false })).toEqual({ kind: 'downloading', version: '0.2.12' })
+  })
+
+  it('leaves out pages the interface cannot open yet but keeps an update that is ready to install', () => {
+    const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn(), onInstallUpdate: vi.fn(), offeredPages: ['topup'] as const, offersToolLaunch: false }
+    const labels = (update: TrayUpdateEntry | null) => buildApplicationTrayMenu({ installedTools: [{ id: 'codex', label: 'Codex CLI' }], update }, actions, (action) => { void action() })
+      .flatMap((item) => item.label ? [item.label] : [])
+    expect(labels(null)).toEqual(['打开星芒AI管理工具', '未登录', '余额：—', '充值', '退出'])
+    expect(labels({ kind: 'downloading', version: '1.0.1' })).not.toContain('版本更新：正在下载新版本 1.0.1')
+    expect(labels({ kind: 'downloaded', version: '1.0.1' })).toContain('重启并安装新版本 1.0.1')
   })
 
   it('does not offer a restart once the installer already failed or a download broke', () => {

@@ -42,7 +42,11 @@ export interface DesktopNotificationControllerOptions {
   readAutoUpdate?(): boolean
 }
 
-export type DesktopNotificationResult = 'ignored' | 'unsupported' | 'duplicate' | 'requested' | 'failed'
+export type DesktopNotificationResult = 'ignored' | 'unsupported' | 'duplicate' | 'limited' | 'requested' | 'failed'
+
+/** 功能自己发的通知，十分钟里最多弹这么多条，多出来的回 limited，免得哪块出错时刷屏。 */
+const customerNoticeLimit = 10
+const customerNoticeWindowMs = 10 * 60 * 1000
 
 /** 标题和正文由主进程的功能自己写（自动任务做完、邮件汇报这类），不许把界面传来的字原样放进来。 */
 export interface CustomerNotification {
@@ -157,7 +161,21 @@ export function createDesktopNotificationController(
     record.notification.removeAllListeners()
     try { record.notification.close() } catch (error) { report(error) }
   }
-  const closeAll = () => { for (const key of active.keys()) close(key) }
+  // 功能自己发的单独记：发得再多，也不能把更新那几条挤掉、或者让它们再弹一次。
+  const customerSeen = new Set<string>()
+  const customerTimes: number[] = []
+  const customerActive = new Map<string, DesktopNotificationHandle>()
+  const closeCustomer = (key: string) => {
+    const notification = customerActive.get(key)
+    if (!notification) return
+    customerActive.delete(key)
+    notification.removeAllListeners()
+    try { notification.close() } catch (error) { report(error) }
+  }
+  const closeAll = () => {
+    for (const key of active.keys()) close(key)
+    for (const key of customerActive.keys()) closeCustomer(key)
+  }
   const readAutoUpdate = (): boolean => {
     try { return options.readAutoUpdate?.() === true } catch { return false }
   }
@@ -234,20 +252,26 @@ export function createDesktopNotificationController(
       try {
         if (!options.readEnabled()) return 'ignored'
         if (!getDesktopNotificationCapability(runtime).supported) return 'unsupported'
-        const key = `customer:${notice.key}`
-        if (!remember(key)) return 'duplicate'
-        while (active.size >= 4) close(active.keys().next().value!)
+        const key = notice.key
+        if (customerSeen.has(key)) return 'duplicate'
+        const now = Date.now()
+        while (customerTimes.length > 0 && now - customerTimes[0] >= customerNoticeWindowMs) customerTimes.shift()
+        if (customerTimes.length >= customerNoticeLimit) return 'limited'
+        while (customerActive.size >= 4) closeCustomer(customerActive.keys().next().value!)
         const notification = runtime.create({ title: notice.title.slice(0, 80), body: notice.body.slice(0, 240), silent: true, urgency: 'normal', ...(options.iconPath ? { icon: options.iconPath } : {}) })
-        active.set(key, { notification, addedKeys: [key] })
+        customerActive.set(key, notification)
+        customerSeen.add(key)
+        while (customerSeen.size > 256) customerSeen.delete(customerSeen.values().next().value!)
+        customerTimes.push(now)
         const release = (): boolean => {
-          if (active.get(key)?.notification !== notification) return false
-          active.delete(key)
+          if (customerActive.get(key) !== notification) return false
+          customerActive.delete(key)
           notification.removeAllListeners()
           return true
         }
         const failed = (error: unknown) => {
           if (!release()) return
-          seen.delete(key)
+          customerSeen.delete(key)
           report(error)
         }
         notification.on('click', () => {
@@ -257,7 +281,7 @@ export function createDesktopNotificationController(
         notification.on('close', () => { release() })
         notification.on('failed', (_event, message) => failed(new Error(typeof message === 'string' ? message.slice(0, 500) : '系统通知显示失败')))
         try { notification.show() } catch (error) { failed(error); return 'failed' }
-        return active.has(key) ? 'requested' : 'failed'
+        return customerSeen.has(key) ? 'requested' : 'failed'
       } catch (error) { report(error); return 'failed' }
     },
     dispose() {
@@ -266,6 +290,7 @@ export function createDesktopNotificationController(
       latest = null
       closeAll()
       seen.clear()
+      customerSeen.clear()
     },
   }
 }

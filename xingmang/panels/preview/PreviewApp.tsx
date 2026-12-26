@@ -14,20 +14,21 @@ import { settingsSectionIds } from '../app/settings'
 import { SettingsDialog } from '../app/SettingsDialog'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
-import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
+import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, recentWorks } from '../fixtures/home'
 import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarEntries } from '../fixtures/shell'
 import { allFeatures } from '../fixtures/open-features'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
 import { HomePage } from '../pages/home/HomePage'
+import { quickStartItems } from '../pages/home/quick-start-items'
 import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast, type ToastMessage } from '../ui/Toast'
 import { BrokenPage } from './BrokenPage'
 import type { HomeExtras, PreviewContext } from './preview-page'
-import { findPreviewPage, scenarios } from './scenarios'
+import { findPreviewPage, findSettingsPageId, scenarios } from './scenarios'
 
 interface PreviewHost extends WindowActions {
   platform: DesktopPlatform
@@ -308,7 +309,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
       />}
       </PageBoundary>
       {overId !== undefined && (settingsSection
-        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={goTo} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
+        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={(section) => goTo(findSettingsPageId(section))} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}

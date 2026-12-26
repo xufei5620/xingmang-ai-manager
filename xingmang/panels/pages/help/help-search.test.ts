@@ -1,0 +1,77 @@
+import { describe, expect, it } from 'vitest'
+import { diagnosisIssues } from '../../fixtures/help'
+import { helpArticles, helpCategories } from './help-content'
+import { findArticles, findLocalIssue, supportRequestFor } from './help-search'
+import type { DiagnosisSummary, HelpArticle } from './types'
+
+const content = { categories: helpCategories, articles: helpArticles }
+
+function search(query: string, categoryId: string | null = null): ReadonlyArray<string> {
+  return findArticles(content, { query, categoryId }).map(({ id }) => id)
+}
+
+function article(id: string): HelpArticle {
+  const found = helpArticles.find((candidate) => candidate.id === id)
+  if (!found) throw new Error(`missing article ${id}`)
+  return found
+}
+
+describe('help content', () => {
+  it('gives every article a unique id, a known category and at least one step', () => {
+    expect(new Set(helpArticles.map(({ id }) => id)).size).toBe(helpArticles.length)
+    const known = helpCategories.map(({ id }) => id)
+    for (const { categoryId, steps } of helpArticles) {
+      expect(known).toContain(categoryId)
+      expect(steps.length).toBeGreaterThan(0)
+    }
+    for (const id of known) expect(search('', id).length).toBeGreaterThan(0)
+  })
+})
+
+describe('findArticles', () => {
+  it('lists everything or one category when nothing is typed', () => {
+    expect(search('')).toHaveLength(helpArticles.length)
+    expect(search('   ', 'network')).toEqual(['offline', 'proxy'])
+  })
+
+  it('needs every word to match when an exact match exists, ignoring case', () => {
+    expect(search('API 无效')).toEqual(['api-key'])
+    expect(search('api KEY')).toEqual(search('API Key'))
+    expect(search('clash')).toEqual(['proxy'])
+  })
+
+  it('finds a casually worded sentence by its closest pieces', () => {
+    expect(search('连不上网')[0]).toBe('offline')
+  })
+
+  it('searches all categories even after one was picked', () => {
+    expect(search('clash', 'account')).toEqual(['proxy'])
+  })
+
+  it('returns nothing instead of guessing when no piece matches', () => {
+    expect(search('zzzz')).toEqual([])
+  })
+})
+
+describe('findLocalIssue', () => {
+  const diagnosis: DiagnosisSummary = { status: 'done', issues: diagnosisIssues, fixed: [] }
+
+  it('points at the problem this computer really has', () => {
+    expect(findLocalIssue(diagnosis, '连不上网')?.id).toBe('proxy')
+    expect(findLocalIssue(diagnosis, 'CODEX')?.id).toBe('key')
+  })
+
+  it('says nothing without a query, without a match, or before a finished check', () => {
+    expect(findLocalIssue(diagnosis, '')).toBeUndefined()
+    expect(findLocalIssue(diagnosis, '发票')).toBeUndefined()
+    expect(findLocalIssue({ status: 'running' }, '连不上网')).toBeUndefined()
+    expect(findLocalIssue({ status: 'done', issues: [], fixed: [] }, '连不上网')).toBeUndefined()
+  })
+})
+
+describe('supportRequestFor', () => {
+  it('files money questions under billing and the rest under problems', () => {
+    expect(supportRequestFor(article('payment'))).toEqual({ topic: 'billing', text: '已付款但余额未到账' })
+    expect(supportRequestFor(article('password')).topic).toBe('problem')
+  })
+})

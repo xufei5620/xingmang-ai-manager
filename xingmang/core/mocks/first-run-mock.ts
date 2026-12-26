@@ -12,6 +12,7 @@ import type {
   FirstRunCommitEditPendingSendInput,
   FirstRunCustomerKind,
   FirstRunDefaultToolResolution,
+  FirstRunDiskSpace,
   FirstRunDismissUpgradeNoticeInput,
   FirstRunDomainEvent,
   FirstRunDomainService,
@@ -85,7 +86,7 @@ export interface MockFirstRunController {
   setInstallState(patch: Partial<FirstRunInstallState>): void
   requireElevationBeforeInstall(reason?: string, declineImpact?: string): void
   completeInstall(): Promise<void>
-  failInstall(failureKind: FirstRunInstallFailureKind, options?: { readonly needsRestart?: boolean; readonly customerMessage?: string }): void
+  failInstall(failureKind: FirstRunInstallFailureKind, options?: { readonly needsRestart?: boolean; readonly customerMessage?: string; readonly diskSpace?: FirstRunDiskSpace }): void
   registerArtifact(
     artifact: FirstRunArtifactRef,
     options?: { readonly ownerSiteId?: UiSiteId; readonly ownerUserId?: number; readonly unsafeLink?: boolean },
@@ -1373,6 +1374,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         restartRequired: machineRestartRequired,
         retryable: !needsRestart,
         actionHint: copy.actionHint,
+        ...(options?.diskSpace && failureKind === 'disk-space' && !needsRestart ? { diskSpace: options.diskSpace } : {}),
         customerMessage:
           options?.customerMessage ??
           (needsRestart ? '运行环境主文件已安装，需要重启电脑后生效。' : copy.customerMessage),

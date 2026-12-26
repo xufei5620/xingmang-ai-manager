@@ -44,7 +44,7 @@
     "canvas:prepare": "tsc -p canvas-v2/tsconfig.json --noEmit && node scripts/build-canvas.mjs && node scripts/copy-canvas-assets.mjs",
     "codexhost:prepare": "node scripts/ensure-codexhost.cjs",
     "codexhost:build": "node scripts/build-codexhost.cjs",
-    "panels:build": "vite build -c xingmang/panels/vite.config.ts && node scripts/verify-panels-dist.cjs dist-panels",
+    "panels:build": "vite build -c xingmang/panels/vite.config.ts && vite build -c xingmang/panels/vite.crash.config.ts && node scripts/verify-panels-dist.cjs dist-panels",
     "panels:preview:build": "vite build -c xingmang/panels/vite.preview.config.ts",
     "panels:preview": "npm run panels:preview:build && electron xingmang/panels/preview/window/main.cjs",
     "panels:compare": "npm run panels:preview:build && node xingmang/panels/testing/compare-with-mockup.mjs",

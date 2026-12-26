@@ -35,7 +35,7 @@ function createBridge() {
   return { bridge, forSession, listItems }
 }
 
-const signedInState = { ...createInitialHostState(), authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
+const signedInState = { ...createInitialHostState(), phase: 'signed-in' as const, siteId: 'xm' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
 
 describe('host pages', () => {
   it('opens a page only when every domain it needs is connected', () => {

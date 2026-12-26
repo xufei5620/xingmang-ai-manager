@@ -1,17 +1,28 @@
-# 手动触发的 Windows 测试安装包构建(2026-08-10 应老板真机验证需求添加)。
+# 1.0 测试包：打出来，像客户那样装上、打开、走一遍。
 #
-# 与正式发布链路(scripts/run-release-build.cjs + RELEASING.md)完全无关:
-# XINGMANG_LOCAL_BUILD=1 + --publish never 意味着不签名、不写 publisherName、
-# 不上传更新目录——产物只挂在 Actions artifact 供人工下载安装测试。
-# 画布由根项目的 precompile 统一构建主仓 canvas-v2 并打入，测试包、
-# 正式构建和本地开发使用同一条链路。
+# v1-orca 每合进一批就跑；也可以手动点（选分支），手动点的再多跑「从 0.2.27、0.2.19 升上来 → 退回去
+# → 再升上来」。打包和安装放在同一台机器上做，包不离开那台机器，用完跟机器一起没了：不上传、不发布、
+# 不进更新目录、不用正式证书。留下来的只有截图和日志。要在真电脑上装，从写明的提交自己打一份。
+#   - Windows 不签名，跟客户拿到的一样是无签名模式。
+#   - Mac 用 runner 现场生成的一次性身份签名，绝不能发给客户。
+# 版本号是 0.9.<第几次运行>：比客户手上的 0.2.x 高、比正式的 1.0 低，装过测试包也升得上 1.0。
+#
+# 不碰线上：真开星芒之前先把正式环境的域名指回本机并逐个核过（scripts/ci-block-production-hosts.cjs），
+# 登录和对话那一遍全用假账号站。不读任何 secret，不挂 environment。
+# 检查做了什么、还没接上的步骤怎么算，见 e2e/installed-app-smoke.mjs 和 installed-app-walk.mjs 开头。
 name: test-build
 
 on:
   workflow_dispatch:
+  push:
+    branches: [v1-orca]
 
 permissions:
   contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   vendor-orca-build:
@@ -43,10 +54,10 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  windows-installer:
+  windows:
     needs: vendor-orca-build
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,21 +72,145 @@ jobs:
         with:
           path: ~/AppData/Local/electron/Cache
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/electron/package.json') }}
+      - name: Install the Electron binary the walk drives
+        timeout-minutes: 20
+        run: node scripts/ci-ensure-electron-binary.cjs
+      - name: Stamp the test version
+        shell: bash
+        run: |
+          npm pkg set "version=0.9.$GITHUB_RUN_NUMBER"
+          echo "VERSION=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-orca-main
           path: dist-orca/main
       - run: npm run compile
-      - name: Build unsigned NSIS test installer (never publishes)
+        env:
+          XINGMANG_UI: '1.0'
+      - name: Build the unsigned NSIS test installer (never publishes)
         run: npx --no-install electron-builder --config electron-builder.config.cjs --win --x64 --publish never
         env:
-          XINGMANG_LOCAL_BUILD: '1'
+          XINGMANG_LOCAL_BUILD: '0'
+          XINGMANG_UNSIGNED_RELEASE: '1'
+          XINGMANG_TESTING_BUILD: '1'
+          XINGMANG_UI: '1.0'
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - run: node scripts/verify-packaged-hardening.cjs release/win-unpacked
-      - name: Upload installer artifact
+      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面。
+      - name: Download the versions customers have
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for from in 0.2.27 0.2.19; do
+            gh release download "v$from" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$from-Setup.exe" --dir old-release
+          done
+      - name: Keep the launched client off the production servers
+        id: offline
+        run: node scripts/ci-block-production-hosts.cjs
+      # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
+      # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
+      - name: Install, open and walk the package the way a customer does
+        timeout-minutes: 25
+        shell: bash
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
+      # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
+      # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
+      - name: Upgrade from 0.2.27, go back and upgrade again
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 20
+        shell: bash
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Setup.exe" --old-version 0.2.27 --out output/installed-app/from-0.2.27
+      - name: Upgrade from 0.2.19, go back and upgrade again
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 20
+        shell: bash
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Setup.exe" --old-version 0.2.19 --out output/installed-app/from-0.2.19
+      - name: Keep the screenshots and logs
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-test-installer
-          path: release/*Setup.exe
+          name: installed-app-windows
+          path: output/installed-app
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore
+
+  macos:
+    needs: vendor-orca-build
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org/
+      - name: Restore the Electron download for this version
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/electron
+          key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
+      - name: Install the Electron binary the walk drives
+        timeout-minutes: 20
+        run: node scripts/ci-ensure-electron-binary.cjs
+      - name: Stamp the test version
+        shell: bash
+        run: |
+          npm pkg set "version=0.9.$GITHUB_RUN_NUMBER"
+          echo "VERSION=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+      # --ci-temporary-signing 不替调用方编译（见 package-for-testing.yml 同一步的说明）。
+      - run: npm run compile
+        env:
+          XINGMANG_UI: '1.0'
+      - name: Build the macOS package with a throwaway CI identity
+        timeout-minutes: 40
+        env:
+          XINGMANG_UI: '1.0'
+        run: node scripts/run-macos-free-build.cjs --ci-temporary-signing --ci-keep-package
+      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面。
+      - name: Download the versions customers have
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for from in 0.2.27 0.2.19; do
+            gh release download "v$from" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$from-Apple-Silicon-arm64.dmg" --dir old-release
+          done
+      - name: Keep the launched client off the production servers
+        id: offline
+        run: node scripts/ci-block-production-hosts.cjs
+      # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
+      # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
+      - name: Install, open and walk the package the way a customer does
+        timeout-minutes: 25
+        shell: bash
+        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
+      # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
+      # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
+      - name: Upgrade from 0.2.27, go back and upgrade again
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 20
+        shell: bash
+        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Apple-Silicon-arm64.dmg" --old-version 0.2.27 --out output/installed-app/from-0.2.27
+      - name: Upgrade from 0.2.19, go back and upgrade again
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 20
+        shell: bash
+        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Apple-Silicon-arm64.dmg" --old-version 0.2.19 --out output/installed-app/from-0.2.19
+      - name: Keep the screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installed-app-macos
+          path: output/installed-app
+          retention-days: 7
+          if-no-files-found: ignore
