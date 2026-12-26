@@ -47,9 +47,9 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
       login: clearsSkillSecrets((input) => service.login(input)),
       submitTwoFactorCode: clearsSkillSecrets((input) => service.submitTwoFactorCode(input)),
       reauthenticate: clearsSkillSecrets((input) => service.reauthenticate(input)),
-      register: clearsSkillSecrets(() => service.register()),
-      resetPassword: clearsSkillSecrets(() => service.resetPassword()),
-      switchSavedAccount: clearsSkillSecrets(() => service.switchSavedAccount()),
+      register: clearsSkillSecrets((input) => service.register(input)),
+      resetPassword: clearsSkillSecrets((input) => service.resetPassword(input)),
+      switchSavedAccount: clearsSkillSecrets((input) => service.switchSavedAccount(input)),
       async logout() {
         stopAccountWork()
         const result = await service.logout()
