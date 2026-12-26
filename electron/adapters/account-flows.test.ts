@@ -519,7 +519,7 @@ describe('account flows on the real client and account service', () => {
         return f
       }
       const left = await waiting()
-      await expect(left.adapter.cancelTwoFactorLogin()).resolves.toMatchObject({ ok: true, data: ended })
+      await expect(left.adapter.service.cancelTwoFactorLogin()).resolves.toMatchObject({ ok: true, data: ended })
       await expect(left.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED', ...ended } })
       // 同一个链接再提交一次接着用那串临时密码，不再去换。
       await expect(left.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'needs-two-factor' } })
@@ -598,7 +598,7 @@ describe('account flows on the real client and account service', () => {
       await f.service.resetPassword(resetInput)
       f.server.setRule(path => path === '/api/user/reset' ? 'lose-reply' : undefined)
       await f.service.resetPassword({ ...resetInput, resetInput: 'f'.repeat(32) })
-      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
+      await expect(f.adapter.service.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
     })
 
     it('runs one credential operation at a time', async () => {

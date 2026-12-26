@@ -1,0 +1,80 @@
+import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BrowserWindow } from 'electron'
+import { askUiCloseChoice } from '../../platform/close-choice-bridge'
+import type { UiCloseAskedEvent, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
+import { closePromptShownBudgetMs, createCloseWindowRuntime } from './close-window'
+
+function fixture(state: { minimized?: boolean; crashed?: boolean } = {}) {
+  const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false, isCrashed: () => state.crashed === true })
+  const window = { webContents: contents, isDestroyed: () => false, isMinimized: () => state.minimized === true, isVisible: () => true }
+  const showMainWindow = vi.fn()
+  const runtime = createCloseWindowRuntime({ mainWindow: () => window as unknown as BrowserWindow, showMainWindow })
+  const events: UiCloseWindowEvent[] = []
+  runtime.service.subscribe((event) => events.push(event))
+  const lastAsked = () => events.filter((event): event is UiCloseAskedEvent => event.type === 'close-asked').at(-1)!
+  return { contents, runtime, events, showMainWindow, lastAsked }
+}
+
+describe('close window domain', () => {
+  let active: ReturnType<typeof fixture>
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { active.runtime.dispose?.(); vi.useRealTimers() })
+
+  it('returns what the customer chose, and never remembers a cancel', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    const cases = [
+      { choice: 'background', remember: true, expected: { decision: 'hide', remember: true } },
+      { choice: 'quit', remember: false, expected: { decision: 'quit', remember: false } },
+      { choice: 'cancel', remember: true, expected: { decision: 'cancel', remember: false } },
+    ] as const
+    for (const { choice, remember, expected } of cases) {
+      const asked = askUiCloseChoice({ runningTaskCount: 2 })
+      const { requestId, runningTaskCount } = lastAsked()
+      expect(runningTaskCount).toBe(2)
+      expect(await runtime.service.confirmShown({ requestId })).toMatchObject({ ok: true })
+      // 客户想多久都行，画出来以后不再计时。
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(await runtime.service.answer({ requestId, choice, remember })).toMatchObject({ ok: true })
+      expect(await asked).toEqual(expected)
+      expect(await runtime.service.answer({ requestId, choice, remember })).toMatchObject({ ok: false, error: { code: 'EXPIRED' } })
+    }
+  })
+
+  it('hands the question back when the page never shows it, so the window can still be closed', async () => {
+    active = fixture()
+    const asked = askUiCloseChoice({ runningTaskCount: 0 })
+    const { requestId } = active.lastAsked()
+    await vi.advanceTimersByTimeAsync(closePromptShownBudgetMs)
+    expect(await asked).toBeNull()
+    expect(active.events.at(-1)).toEqual({ type: 'close-withdrawn', requestId })
+    expect(await active.runtime.service.confirmShown({ requestId })).toMatchObject({ ok: false, error: { code: 'EXPIRED' } })
+  })
+
+  it.each(['render-process-gone', 'did-start-loading'])('hands the question back on %s after it was shown', async (reason) => {
+    active = fixture()
+    const asked = askUiCloseChoice({ runningTaskCount: 0 })
+    await active.runtime.service.confirmShown({ requestId: active.lastAsked().requestId })
+    active.contents.emit(reason)
+    expect(await asked).toBeNull()
+    expect(active.contents.eventNames()).toEqual([])
+  })
+
+  it('does not ask a crashed page, and brings a minimized window back first', async () => {
+    active = fixture({ crashed: true })
+    expect(await askUiCloseChoice({ runningTaskCount: 0 })).toBeNull()
+    active.runtime.dispose?.()
+    active = fixture({ minimized: true })
+    void askUiCloseChoice({ runningTaskCount: 0 })
+    expect(active.showMainWindow).toHaveBeenCalledOnce()
+  })
+
+  it('leaves the native question in place once the new interface is gone', async () => {
+    active = fixture()
+    const asked = askUiCloseChoice({ runningTaskCount: 0 })
+    active.runtime.dispose?.()
+    expect(await asked).toBeNull()
+    expect(await askUiCloseChoice({ runningTaskCount: 0 })).toBeNull()
+  })
+})

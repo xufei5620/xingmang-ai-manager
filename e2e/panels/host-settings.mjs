@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -74,7 +74,7 @@ function installFakeBridge() {
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
-      list: async () => ok(setup.domains ?? ['access', 'avatars', 'deviceData', 'settings', 'updates']),
+      list: async () => ok(setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates']),
       forSession: () => ({
         deviceData: {
           getStorageUsage: async () => ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
@@ -105,6 +105,11 @@ function installFakeBridge() {
           setAvatar: record('setAvatar', async (next) => { avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
           subscribe: listen('avatars'),
         },
+        closeWindow: {
+          confirmShown: record('confirmShown', async () => ok({ shown: true })),
+          answer: record('answerClose', async () => ok({ accepted: true })),
+          subscribe: listen('closeWindow'),
+        },
         settings: {
           getSettings: async () => ok(snapshot),
           updateSettings: record('updateSettings', async (input) => {
@@ -127,7 +132,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { calls, setUpdate, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { emit, calls, setUpdate, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open }) {
@@ -279,6 +284,38 @@ export default function register({ check, open }) {
     await dialog.waitFor({ state: 'detached' })
     assert.equal((await called(page, 'copyTemporary')).length, 1)
     assert.deepEqual(await called(page, 'changePassword'), [[{ useResetTemporaryCredential: true, newPassword: 'new-password-1' }]])
+  })
+
+  const askToClose = (page, requestId) => page.evaluate((id) => window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: id, runningTaskCount: 2 }), requestId)
+
+  check('closing the window asks once, over the settings too, and passes the answer on', async (page) => {
+    await openSettings(page)
+    await askToClose(page, 'first')
+    const dialog = page.getByRole('dialog', { name: '关闭窗口' })
+    await dialog.getByText('2 个任务继续进行').waitFor()
+    assert.deepEqual(await called(page, 'confirmShown'), [[{ requestId: 'first' }]])
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await settings(page).waitFor()
+    await askToClose(page, 'second')
+    await dialog.getByRole('radio', { name: /退出星芒/ }).click()
+    await dialog.getByText('不再询问').click()
+    await dialog.getByRole('button', { name: '确定' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'answerClose'), [
+      [{ requestId: 'first', choice: 'cancel', remember: false }],
+      [{ requestId: 'second', choice: 'quit', remember: true }],
+    ])
+  })
+
+  check('a close question the system already took over goes away', async (page) => {
+    await openSettings(page)
+    await askToClose(page, 'late')
+    const dialog = page.getByRole('dialog', { name: '关闭窗口' })
+    await dialog.waitFor()
+    await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'late' }))
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'answerClose'), [])
   })
 
   check('signing out closes the settings', async (page) => {

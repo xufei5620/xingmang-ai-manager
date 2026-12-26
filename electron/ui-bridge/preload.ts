@@ -141,6 +141,9 @@ const uiDomainMethods = {
   // 设置（settings）
   settings: ['getSettings', 'updateSettings', 'saveInstructions', 'chooseWorkFolder'],
 
+  // 关闭窗口时问一次（closeWindow）
+  closeWindow: ['confirmShown', 'answer'],
+
   // 账号头像（avatars）
   avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
 

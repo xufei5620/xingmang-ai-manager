@@ -48,6 +48,9 @@
 // 设置（settings）
 export { settingsDomain as settings } from './settings'
 
+// 关闭窗口时问一次（closeWindow）
+export { closeWindowDomain as closeWindow } from './close-window'
+
 // 账号头像（avatars）
 export { accessDomain as access } from './access'
 export { avatarsDomain as avatars } from './avatars'

@@ -17,6 +17,7 @@ import {
   mountHostSession,
   type HostUiState,
 } from './host-state'
+import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
@@ -236,6 +237,7 @@ export function HostApp(props: HostAppProps) {
         onMoreIdeas={showPendingFeatureNotice}
         onAllWorks={doNothing}
       />}
+      {domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />}
       {openSettings && activeBridge && domains && hostState.authenticated && (
         <HostSettingsDialog
           pages={settingsPages}

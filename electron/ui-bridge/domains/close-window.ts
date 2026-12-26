@@ -1,0 +1,36 @@
+import type { CloseWindowDomainService, UiCloseChoice } from '../core/close-window-contract'
+import { requireBoolean, requireEnumValue, requirePlainObject } from '../validators'
+import { defineUiDomain } from './define'
+
+const choices: ReadonlySet<UiCloseChoice> = new Set(['background', 'quit', 'cancel'])
+const requestIdPattern = /^[0-9a-f-]{36}$/
+
+function readRequestId(value: unknown): string {
+  if (typeof value !== 'string' || !requestIdPattern.test(value)) throw new Error('关闭请求无效')
+  return value
+}
+
+// 登录页上也要能关窗口。
+export const closeWindowDomain = defineUiDomain<CloseWindowDomainService>()({
+  id: 'closeWindow',
+  events: 'device',
+  methods: {
+    confirmShown: {
+      log: 'quiet-success',
+      login: 'optional',
+      input: (value) => ({ requestId: readRequestId(requirePlainObject(value, ['requestId'], '关闭请求').requestId) }),
+    },
+    answer: {
+      log: 'normal',
+      login: 'optional',
+      input: (value) => {
+        const input = requirePlainObject(value, ['requestId', 'choice', 'remember'], '关闭请求')
+        return {
+          requestId: readRequestId(input.requestId),
+          choice: requireEnumValue(input.choice, choices, '关闭方式'),
+          remember: requireBoolean(input.remember, '不再询问'),
+        }
+      },
+    },
+  },
+})

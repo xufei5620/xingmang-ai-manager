@@ -31,13 +31,12 @@
 
 ## 头像
 
-接口是 [UiAvatarAdapter](../../xingmang/core/avatar-contract.ts)，实现在 [account-avatar.ts](../../electron/adapters/account-avatar.ts)。
+头像是单独的领域 `avatars`，接口是 [AvatarDomainService](../../xingmang/core/avatar-contract.ts)，建服务在 [ui-domains/avatars.ts](../../electron/bootstrap/ui-domains/avatars.ts)，存取在 [account-avatar.ts](../../electron/adapters/account-avatar.ts)。
 
 - 只存在本机的 `avatars/` 文件夹，每个账号一个文件，文件名是站点和账号的散列；不上传，退出和移除账号时不删。
 - 界面用画布把照片裁成 256 × 256 的 PNG 再交过来（这样 WebP 和手机照片的方向都不用主进程管），主进程先看文件头里的尺寸，再解开重新压一遍，存的是重新压过的那份，拍照地点之类的信息不会留下。
 - 预设的六只鸟只记编号。改回名字首字也记一条，旧头像不会再盖回来。
 - 旧界面的头像在它自己的 `localStorage` 里，键以 `xingmang-v2-avatar:` 开头。第一次打开 1.0 时把这些键和值原样交给 `importLegacyAvatars`，一次最多 64 条；坏的、别的站点的、1.0 里已经设过的都跳过，重复交没有副作用。
-- 宿主创建时注入：`directory`（管理目录下的 `avatars`）、`allowedOrigins`（这个安装包认的站点）、`currentOwner`、`listSavedOwners`、`recompress: createAvatarRecompressor(nativeImage)`。
 
 ## 宿主负责的调用
 
