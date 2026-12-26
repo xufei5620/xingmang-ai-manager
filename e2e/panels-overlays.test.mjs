@@ -39,3 +39,21 @@ test('a panel that is there from the first render is drawn, focused, and closes 
   await page.keyboard.press('Escape')
   assert.equal(await panel.count(), 0)
 })
+
+// 字体晚一步读完，或者旁边的模型名变长，都会把按钮挤到别处去，按钮自己的大小却没有变。
+test('an open menu stays with its button when something beside the button changes width', async () => {
+  await open('菜单_模型')
+  const menu = page.getByRole('menu')
+  await menu.waitFor()
+  const left = async () => (await menu.boundingBox()).x
+  const before = await left()
+  await page.locator('.composer [aria-expanded="true"]').evaluate((button) => {
+    const spacer = document.createElement('span')
+    spacer.style.cssText = 'flex: none; width: 30px'
+    button.after(spacer)
+  })
+  await page.waitForFunction((previous) => {
+    const box = document.querySelector('[role="menu"]')?.getBoundingClientRect()
+    return box !== undefined && Math.abs(previous - box.left - 30) < 0.5
+  }, before, { timeout: 2000 })
+})
