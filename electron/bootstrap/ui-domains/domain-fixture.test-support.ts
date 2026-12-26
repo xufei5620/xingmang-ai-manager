@@ -39,6 +39,8 @@ export function createDomainFixture<TService extends object>(options: {
     hostOptions: {} as never,
     authorizeAccountRequest: vi.fn(),
     billing: {} as never,
+    nativeChat: null,
+    launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
     currentBusiness: (() => ({})) as never,
     notify: vi.fn(),
     notifyCustomer: vi.fn(),

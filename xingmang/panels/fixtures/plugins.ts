@@ -22,19 +22,19 @@ import officeBundle from '../assets/plugins/bundle-office.webp'
 import shopBundle from '../assets/plugins/bundle-shop.webp'
 
 /** 预览和用例用的示例，不进正式界面。正式的推荐目录由主进程按核实过的清单给。 */
-interface Sample extends Pick<ExtensionItem, 'id' | 'name' | 'summary' | 'category' | 'abilities' | 'examples'> {
+interface Sample extends Pick<ExtensionItem, 'id' | 'name' | 'summary' | 'category' | 'abilities' | 'examples' | 'caution'> {
   art: ExtensionArt
   added?: boolean
-  /** 已经在 Codex 里了，还能加进这几个。 */
-  alsoAddsTo?: ReadonlyArray<string>
+  /** 还能加进哪几个。不写时，没加过的能加进 Codex，加过的都加全了。 */
+  addsTo?: ReadonlyArray<string>
 }
 
-function item(kind: ExtensionKind, { added, alsoAddsTo = [], ...sample }: Sample): ExtensionItem {
+function item(kind: ExtensionKind, { added, addsTo = added ? [] : ['Codex'], ...sample }: Sample): ExtensionItem {
   return {
     ...sample,
     kind,
     listed: true,
-    addsTo: added ? alsoAddsTo : ['Codex'],
+    addsTo,
     installs: added ? [{ id: `codex:${sample.id}`, toolName: 'Codex', enabled: true, canToggle: true, canRemove: true }] : [],
   }
 }
@@ -45,15 +45,15 @@ export const samplePlugins: ReadonlyArray<ExtensionItem> = [
   item('plugin', { id: 'notion', name: 'Notion', summary: '读写页面与数据库', category: 'office', art: { kind: 'logo', url: notionLogo, framed: true }, abilities: ['搜索和读取页面', '新建和编辑页面', '写入数据库记录'], examples: ['将会议记录保存到 Notion', '列出本周未完成事项'] }),
   item('plugin', { id: 'todoist', name: 'Todoist', summary: '任务创建与优先级管理', category: 'office', art: { kind: 'logo', url: todoistLogo, framed: true }, abilities: ['新建任务', '调整时间和优先级', '标记任务完成'], examples: ['将邮件内容转为待办', '列出今天最重要的三项任务'] }),
   item('plugin', { id: 'airtable', name: 'Airtable', summary: '查询与更新表格记录', category: 'office', art: { kind: 'logo', url: airtableLogo, framed: true }, abilities: ['按条件查询记录', '单条或批量更新', '新建数据表'], examples: ['将新客户添加到客户表', '筛选未回访的客户'] }),
-  item('plugin', { id: 'github', name: 'GitHub', summary: '代码、议题与合并请求', category: 'development', art: { kind: 'logo', url: githubLogo, framed: true }, abilities: ['读取仓库代码', '创建议题和评论', '创建合并请求（合并需确认）'], examples: ['分析这个议题的解决方案', '为改动创建合并请求'], added: true, alsoAddsTo: ['Claude Code'] }),
+  item('plugin', { id: 'github', name: 'GitHub', summary: '代码、议题与合并请求', category: 'development', art: { kind: 'logo', url: githubLogo, framed: true }, abilities: ['读取仓库代码', '创建议题和评论', '创建合并请求（合并需确认）'], examples: ['分析这个议题的解决方案', '为改动创建合并请求'], added: true, addsTo: ['Claude Code'] }),
   item('plugin', { id: 'gitee', name: 'Gitee', summary: '仓库与合并请求管理', category: 'development', art: { kind: 'logo', url: giteeLogo, framed: true }, abilities: ['读取仓库代码', '创建议题和评论', '创建合并请求'], examples: ['查看最近的代码变更', '为仓库编写说明文档'] }),
   item('plugin', { id: 'chrome', name: '谷歌浏览器', summary: '网页浏览、操作与截图', category: 'development', art: { kind: 'logo', url: googlechromeLogo, framed: true }, abilities: ['打开网页并预览效果', '点击按钮、填写表单', '截图和读取控制台错误'], examples: ['测试完整预约流程', '检查移动端布局'], added: true }),
   item('plugin', { id: 'supabase', name: 'Supabase', summary: '数据表管理与查询', category: 'development', art: { kind: 'logo', url: supabaseLogo, framed: true }, abilities: ['创建和修改数据表', '查询数据', '查看运行日志'], examples: ['为预约网页创建数据表', '查询昨天的预约人数'] }),
   item('plugin', { id: 'sentry', name: 'Sentry', summary: '错误追踪与定位', category: 'development', art: { kind: 'logo', url: sentryLogo, framed: true }, abilities: ['查看最近的错误', '定位出错代码', '提供修复方案'], examples: ['今天出现最多的错误是什么', '修复这个错误'] }),
   item('plugin', { id: 'linear', name: 'Linear', summary: '任务与进度管理', category: 'development', art: { kind: 'logo', url: linearLogo, framed: true }, abilities: ['查看任务和进度', '创建和分配任务', '更新任务状态'], examples: ['列出本周剩余任务', '将这个问题创建为任务'] }),
   item('plugin', { id: 'alipay', name: '支付宝', summary: '收款、订单查询与退款', category: 'commerce', art: { kind: 'logo', url: alipayLogo, framed: false }, abilities: ['创建收款链接', '查询订单支付状态', '发起退款（需逐笔确认）'], examples: ['为预约网页接入收款', '查询这笔订单的支付状态'] }),
-  item('plugin', { id: 'shopify', name: 'Shopify', summary: '商品、库存与订单管理', category: 'commerce', art: { kind: 'logo', url: shopifyLogo, framed: true }, abilities: ['上架和编辑商品', '调整库存和价格', '查询订单'], examples: ['将这 10 张图片上架为商品', '列出库存不足的商品'] }),
-  item('plugin', { id: 'wordpress', name: 'WordPress', summary: '文章发布与页面编辑', category: 'commerce', art: { kind: 'logo', url: wordpressLogo, framed: true }, abilities: ['撰写和发布文章', '编辑页面', '上传图片'], examples: ['将这篇文章发布到官网', '更换首页主图'] }),
+  item('plugin', { id: 'shopify', name: 'Shopify', summary: '商品、库存与订单管理', category: 'commerce', art: { kind: 'logo', url: shopifyLogo, framed: true }, abilities: ['上架和编辑商品', '调整库存和价格', '查询订单'], examples: ['将这 10 张图片上架为商品', '列出库存不足的商品'], caution: '会在您的电脑上运行，并能读取您登录的店铺。' }),
+  item('plugin', { id: 'wordpress', name: 'WordPress', summary: '文章发布与页面编辑', category: 'commerce', art: { kind: 'logo', url: wordpressLogo, framed: true }, abilities: ['撰写和发布文章', '编辑页面', '上传图片'], examples: ['将这篇文章发布到官网', '更换首页主图'], addsTo: [] }),
   item('plugin', { id: 'figma', name: 'Figma', summary: '读取设计稿并生成网页', category: 'design', art: { kind: 'logo', url: figmaLogo, framed: true }, abilities: ['读取设计稿尺寸和颜色', '根据设计稿生成网页', '导出图片'], examples: ['根据这一页生成网页', '导出全部图标'] }),
   item('plugin', { id: 'wecom', name: '企业微信', summary: '消息、日程与客户管理', category: 'office', art: { kind: 'logo', url: wecomLogo, framed: false }, abilities: ['向同事和群聊发送消息（需确认）', '查看日程、预约会议', '查询客户和跟进记录'], examples: ['提醒销售群提交周报', '列出今天需跟进的客户'] }),
   item('plugin', { id: 'wechat', name: '微信公众号', summary: '文章撰写、排版与草稿', category: 'content', art: { kind: 'logo', url: wechatLogo, framed: false }, abilities: ['撰写和排版文章', '保存到草稿箱', '查看阅读和关注数据'], examples: ['将这篇文章按公众号格式排版', '查看上月阅读量最高的文章'] }),

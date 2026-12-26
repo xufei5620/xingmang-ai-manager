@@ -77,7 +77,8 @@ export default function register({ check, open }) {
   })
 
   check('a transfer that gets no answer closes the dialog instead of inviting a second try', async (page) => {
-    await openInvite('邀请好友_请求没有结果')
+    await openInvite('邀请好友1_首页')
+    await page.evaluate(() => { document.documentElement.dataset.noAnswer = '' })
     await page.getByRole('button', { name: '转入余额', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '转入余额' })
     await dialog.getByRole('button', { name: '转入', exact: true }).click()
@@ -87,7 +88,8 @@ export default function register({ check, open }) {
   })
 
   check('a picture that could not be copied or saved is not called a failed picture', async (page) => {
-    await openInvite('邀请好友_请求没有结果')
+    await openInvite('邀请好友1_首页')
+    await page.evaluate(() => { document.documentElement.dataset.noAnswer = '' })
     for (const [name, text] of [['复制图片', '图片没有复制成功，请重试'], ['保存', '图片没有保存成功，请重试']]) {
       await page.getByRole('button', { name, exact: true }).click()
       await page.locator('.xm-toast', { hasText: text }).waitFor()

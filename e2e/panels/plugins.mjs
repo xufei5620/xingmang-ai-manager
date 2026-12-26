@@ -88,7 +88,7 @@ export default function register({ check, open }) {
   })
 
   check('adding a whole bundle leaves the ones that need a look for the customer', async (page) => {
-    await openPlugins('技能插件_成套添加要先看')
+    await openPlugins()
     const bundle = page.locator('.plugins-bundle', { hasText: '电商套件' })
     await button(bundle, '全部添加').click()
     await page.locator('.xm-toast', { hasText: '已添加' }).waitFor()
@@ -110,7 +110,8 @@ export default function register({ check, open }) {
   })
 
   check('a server request that gets no answer lets go of the dialog and keeps what was typed', async (page) => {
-    await openPlugins('技能插件_连接没有结果')
+    await openPlugins()
+    await page.evaluate(() => { document.documentElement.dataset.noAnswer = '' })
     await button(page, '自定义').click()
     await page.getByRole('menuitem', { name: '连接 MCP 服务' }).click()
     const dialog = page.getByRole('dialog', { name: '连接 MCP 服务' })

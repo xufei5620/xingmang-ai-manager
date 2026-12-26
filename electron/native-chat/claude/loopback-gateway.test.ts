@@ -693,6 +693,8 @@ describe('claude loopback-gateway', () => {
     relay.setHandler((_req, res) => {
       streamHits += 1
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      // Node holds the headers back until the first chunk; without this the connection timeout is racing the 45 ms interval below.
+      res.flushHeaders()
       const chunks = [
         'event: message_start\ndata: {"type":"message_start","message":{"id":"m_long","usage":{"input_tokens":5}}}\n\n',
         'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}\n\n',

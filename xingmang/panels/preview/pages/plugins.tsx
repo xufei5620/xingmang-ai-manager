@@ -2,17 +2,13 @@ import { useState } from 'react'
 import { sampleBundles, samplePlugins, sampleSkills } from '../../fixtures/plugins'
 import { PluginsPage, type PluginsPageProps } from '../../pages/plugins/PluginsPage'
 import type { ExtensionItem } from '../../pages/plugins/types'
+import { throwIfNoAnswer } from '../no-answer'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
-interface PluginsPreviewData extends Pick<PluginsPageProps, 'initialTab' | 'initialItemId'> {
-  /** 换掉几个示例里的内容，例如加上添加前要看的话。 */
-  changes?: Readonly<Record<string, Partial<ExtensionItem>>>
-  /** 连接服务的请求抛错。 */
-  connectFails?: boolean
-}
+type PluginsPreviewData = Pick<PluginsPageProps, 'initialTab' | 'initialItemId'>
 
-function PluginsPreview({ data: { changes = {}, connectFails, ...page }, context }: { data: PluginsPreviewData; context: PreviewContext }) {
-  const [items, setItems] = useState<ReadonlyArray<ExtensionItem>>(() => [...samplePlugins, ...sampleSkills].map((item) => ({ ...item, ...changes[item.id] })))
+function PluginsPreview({ data, context }: { data: PluginsPreviewData; context: PreviewContext }) {
+  const [items, setItems] = useState<ReadonlyArray<ExtensionItem>>([...samplePlugins, ...sampleSkills])
 
   function change(ids: ReadonlyArray<string>, update: (item: ExtensionItem) => ExtensionItem) {
     setItems((current) => current.map((item) => ids.includes(item.id) ? update(item) : item))
@@ -29,7 +25,7 @@ function PluginsPreview({ data: { changes = {}, connectFails, ...page }, context
 
   return (
     <PluginsPage
-      {...page}
+      {...data}
       state={{ status: 'ready', items, bundles: sampleBundles, problems: [] }}
       onReload={context.notYet}
       onAdd={(id) => add([id])}
@@ -47,7 +43,7 @@ function PluginsPreview({ data: { changes = {}, connectFails, ...page }, context
       onImportFolder={context.notYet}
       onImportArchive={context.notYet}
       onConnectServer={async () => {
-        if (connectFails) throw new Error('no reply')
+        throwIfNoAnswer()
         context.notify({ text: '已连接' })
         return null
       }}
@@ -62,8 +58,6 @@ export default definePreviewPage<PluginsPreviewData>({
   scenarios: {
     技能插件: {},
     技能插件_详情: { data: { initialItemId: 'figma' } },
-    技能插件_成套添加要先看: { data: { changes: { shopify: { caution: '会在您的电脑上运行，并能读取您登录的店铺。' }, wordpress: { addsTo: [] } } } },
-    技能插件_连接没有结果: { data: { connectFails: true } },
   },
   draw: (data, context) => <PluginsPreview data={data} context={context} />,
 })

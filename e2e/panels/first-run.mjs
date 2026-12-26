@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict'
+
+export default function register({ check, open }) {
+  check('the waiting message is edited from the keyboard and the focus comes back to the edit button', async (page) => {
+    await open('第一次打开08_安装前已发送', '.first-run-message')
+    const edit = page.getByRole('button', { name: '修改' })
+    await edit.focus()
+    await page.keyboard.press('Enter')
+    const input = page.getByRole('textbox', { name: '修改内容' })
+    assert.equal(await input.evaluate((element) => element === document.activeElement), true)
+    await page.keyboard.type('，销售额按商品分类')
+    await page.keyboard.press('Enter')
+    await page.locator('.first-run-bubble', { hasText: '销售额按商品分类' }).waitFor()
+    assert.equal(await edit.evaluate((element) => element === document.activeElement), true)
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('不要这句')
+    await page.keyboard.press('Escape')
+    await edit.waitFor()
+    assert.equal(await page.locator('.first-run-bubble', { hasText: '不要这句' }).count(), 0)
+  })
+
+  check('the upgrade notice points at its row in wide and narrow windows and blocks nothing', async (page) => {
+    const notice = page.getByRole('region', { name: '安装配置已移至 AI 智能体' })
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 960, height: 560 }]) {
+      await page.setViewportSize(viewport)
+      await open('旧版升级1_提示安装配置的新位置')
+      await notice.waitFor()
+      const box = await notice.boundingBox()
+      const row = await page.locator('.xm-nav-item.minor').boundingBox()
+      assert.ok(box.x >= row.x + row.width, 'the notice must not cover the row it points at')
+      assert.ok(box.y >= 0 && box.y + box.height <= viewport.height, 'the notice must stay inside the window')
+      assert.ok(Math.abs((box.y + box.height - 74) - (row.y + row.height / 2)) <= 2, 'the arrow must point at the middle of the row')
+      assert.equal(await notice.evaluate((element) => element.contains(document.activeElement)), false)
+    }
+    await page.keyboard.press('Control+k')
+    await page.getByRole('dialog').waitFor()
+  })
+}

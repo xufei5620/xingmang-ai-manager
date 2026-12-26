@@ -79,6 +79,7 @@ function createFixtureProject(t, {
   for (const [name, packageJson] of Object.entries(known)) installPackage(root, `node_modules/${name}`, packageJson)
   writeFile(path.join(root, 'dist', 'assets', 'index-renderer.js'), '')
   writeFile(path.join(root, 'dist-panels', 'assets', 'index-panels.js'), '')
+  writeFile(path.join(root, 'dist-panels', 'assets', 'crash-panels.js'), '')
   writeFile(path.join(root, 'dist-canvas', 'assets', 'index-canvas.js'), '')
   writeBundleManifest(root, buildBundleManifest({
     bundle: 'renderer',
@@ -94,6 +95,14 @@ function createFixtureProject(t, {
     chunks: ['assets/index-panels.js'],
     workerBuilds: 0,
     packageDirectories: panelsPackages.map((name) => path.join(root, 'node_modules', name)),
+    toolchainPackages: [],
+  }))
+  writeBundleManifest(root, buildBundleManifest({
+    bundle: 'panels-crash',
+    renderer: '1.0',
+    chunks: ['assets/crash-panels.js'],
+    workerBuilds: 0,
+    packageDirectories: [path.join(root, 'node_modules', 'react')],
     toolchainPackages: [],
   }))
   writeBundleManifest(root, buildBundleManifest({

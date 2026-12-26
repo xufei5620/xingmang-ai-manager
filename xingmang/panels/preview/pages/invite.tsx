@@ -3,26 +3,25 @@ import { historySummary, invitedSummary, justJoinedSummary, nobodyYetSummary } f
 import { InvitePage, type InvitePageProps } from '../../pages/invite/InvitePage'
 import { formatReward } from '../../pages/invite/reward'
 import type { InviteState, InviteSummary, TransferOutcome, TransferRequest } from '../../pages/invite/types'
+import { throwIfNoAnswer } from '../no-answer'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
 interface InvitePreviewData extends Pick<InvitePageProps, 'justJoined' | 'initialBackground' | 'initialText' | 'initialTransfer'> {
   summary: InviteSummary
-  /** 转入、复制、保存的请求都抛错。 */
-  requestsFail?: boolean
 }
 
-function InvitePreview({ data: { summary: initialSummary, requestsFail, ...page }, context }: { data: InvitePreviewData; context: PreviewContext }) {
+function InvitePreview({ data: { summary: initialSummary, ...page }, context }: { data: InvitePreviewData; context: PreviewContext }) {
   const [summary, setSummary] = useState(initialSummary)
   const [balance, setBalance] = useState(128.5)
   const state: InviteState = { status: 'ready', summary }
 
   async function share(done: string): Promise<void> {
-    if (requestsFail) throw new Error('no reply')
+    throwIfNoAnswer()
     context.notify({ text: done })
   }
 
   async function transfer(request: TransferRequest): Promise<TransferOutcome> {
-    if (requestsFail) throw new Error('no reply')
+    throwIfNoAnswer()
     const moved = request.kind === 'all' ? summary.availableReward : request.amount
     setSummary({ ...summary, availableReward: summary.availableReward - moved })
     setBalance(balance + moved)
@@ -63,7 +62,6 @@ export default definePreviewPage<InvitePreviewData>({
     邀请好友5_更换背景和文字: { data: { summary: invitedSummary, initialBackground: { kind: 'scene', id: 'sunset' }, initialText: '周末一起来试试' } },
     邀请好友6_转入余额: { data: { summary: invitedSummary, initialTransfer: {} } },
     邀请好友6_转入余额_超出: { data: { summary: invitedSummary, initialTransfer: { text: '99', error: '不能超过可用返利' } } },
-    邀请好友_请求没有结果: { data: { summary: invitedSummary, requestsFail: true } },
     邀请好友_深色: { theme: 'dark' },
   },
   draw: (data, context) => <InvitePreview data={data} context={context} />,
