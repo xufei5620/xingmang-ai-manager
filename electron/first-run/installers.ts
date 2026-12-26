@@ -21,18 +21,6 @@ export interface FirstRunInstaller {
   install(options: { signal: AbortSignal; onProgress(progress: FirstRunInstallProgress): void }): Promise<void>
 }
 
-/** 同意过一次就不再问；弹框还开着又来一次的，等同一个答案，不弹第二个。拒绝了不记，客户自己再点「安装」时再问。 */
-export function askUntilAccepted(ask: () => Promise<boolean>): () => Promise<boolean> {
-  let accepted = false
-  let asking: Promise<boolean> | null = null
-  return async () => {
-    if (accepted) return true
-    asking ??= ask().finally(() => { asking = null })
-    accepted = await asking
-    return accepted
-  }
-}
-
 function percentOf(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.min(100, Math.max(0, value))) : null
 }
