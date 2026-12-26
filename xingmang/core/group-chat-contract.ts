@@ -1,0 +1,307 @@
+import type { ChatBillingSourceKind, ChatInteractiveRequest, ChatInteractiveResponseInput, ChatMessageAttachmentInput } from './chat-contract'
+import type { UiAccountLease, UiDomainError, UiResult, UiUnsubscribe } from './common'
+
+/**
+ * AI 群聊（M1-12）：同一段话发给几家 AI，每家在项目的一份副本里各做一版，客户挑一版写入项目。
+ * 界面只拿编号、文件夹名字和文件夹里的相对位置，不拿本机的完整位置。
+ */
+export const GROUP_CHAT_LIMITS = {
+  folderBytes: 1024 ** 3,
+  folderFiles: 20_000,
+  textLength: 100_000,
+  members: 8,
+} as const
+
+export type GroupChatErrorCode =
+  | 'UNAUTHENTICATED'
+  | 'ACCOUNT_SWITCHED'
+  | 'INVALID_INPUT'
+  | 'GROUP_NOT_FOUND'
+  | 'MEMBER_NOT_FOUND'
+  | 'MEMBER_UNAVAILABLE'
+  /** 还在处理上一句，或者停止还没确认。 */
+  | 'MEMBER_BUSY'
+  | 'REQUEST_EXPIRED'
+  | 'VERSION_NOT_FOUND'
+  | 'FOLDER_UNAVAILABLE'
+  | 'FOLDER_TOO_LARGE'
+  | 'FOLDER_NEEDS_DOWNLOAD'
+  | 'INSUFFICIENT_SPACE'
+  /** 不知道上次发送有没有送到。不自动重发。 */
+  | 'SEND_UNCONFIRMED'
+  /** 确认以后文件又变了，要按最新的重新确认。 */
+  | 'PREVIEW_EXPIRED'
+  | 'FILE_CHANGED'
+  | 'FILE_IN_USE'
+  | 'ADOPTION_NOT_FOUND'
+  | 'STORAGE_FAILED'
+  | 'CANCELLED'
+
+export interface GroupChatMemberOption {
+  readonly providerId: string
+  readonly displayName: string
+  readonly available: boolean
+  /** 「未安装」「暂不可用」这类短词；可用时为 null。 */
+  readonly unavailableReason: string | null
+  readonly billingSource: ChatBillingSourceKind
+}
+
+/**
+ * new：写入时才真的建文件夹，名字自动取；project：项目列表里的一个，跟智能编程用同一份列表和编号；
+ * none：不用文件夹。选「其他文件夹」走对话那边现成的 selectProjectFolder，拿到编号以后算 project。
+ */
+export type GroupChatFolderInput =
+  | { readonly kind: 'new' }
+  | { readonly kind: 'project'; readonly folderId: string }
+  | { readonly kind: 'none' }
+
+export interface GroupChatFolderView {
+  readonly kind: 'new' | 'project' | 'none'
+  /** 新建的文件夹在第一次写入以前是 null。 */
+  readonly folderId: string | null
+  readonly name: string | null
+  /** 文件夹被移走或删掉了，界面写「文件夹找不到了」。群聊还在，只是写不进去。 */
+  readonly missing: boolean
+}
+
+/** 没带给 AI 的：能重新安装的依赖、版本管理记录、链接、读不了的特殊文件。 */
+export type GroupChatOmission = 'dependencies' | 'version-control' | 'links' | 'unsupported'
+
+/** 选好文件夹、还没发送时给客户看的情况。 */
+export interface GroupChatFolderInspection {
+  readonly folderId: string
+  readonly name: string
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly tooLarge: boolean
+  /** 看着像密钥的文件，默认不给 AI。 */
+  readonly secretFiles: readonly string[]
+  readonly omitted: readonly GroupChatOmission[]
+  /** 还在网盘上、没下载到本机的文件。带上它们要先下载。 */
+  readonly cloudOnlyFiles: number
+  readonly cloudOnlyBytes: number
+}
+
+export type GroupChatMemberState =
+  | 'preparing'
+  | 'running'
+  /** 要客户批准或回答，见 pendingRequest。 */
+  | 'awaiting'
+  | 'stopping'
+  | 'ready'
+  | 'failed'
+  | 'stopped'
+  /** 星芒退出过，或者不知道上次发送有没有送到。不自动接着跑。 */
+  | 'interrupted'
+
+export interface GroupChatVersionView {
+  /** 从 1 开始。存好以后不再变。 */
+  readonly number: number
+  /** 这一版是照哪句话改的；第一版是 null。 */
+  readonly request: string | null
+  readonly createdAt: string
+  readonly added: number
+  readonly modified: number
+  readonly deleted: number
+}
+
+export interface GroupChatMemberView {
+  readonly providerId: string
+  readonly displayName: string
+  readonly state: GroupChatMemberState
+  /** 准备文件的进度，0 到 100。 */
+  readonly preparePercent: number
+  /** 正在做的那一步，没有就空着。 */
+  readonly activity: string | null
+  readonly versions: readonly GroupChatVersionView[]
+  readonly currentVersion: number | null
+  /** 最近一次回复。重启以后先是 null，由 readAnswers 从工具自己的记录里读。 */
+  readonly answer: string | null
+  readonly failure: UiDomainError | null
+  /** 停下之前做过事没有。做过就给「继续」，没做过给「重试」。 */
+  readonly hasProgress: boolean
+  /** 点了停止，但没等到工具确认。 */
+  readonly stopUnconfirmed: boolean
+  readonly pendingRequest: ChatInteractiveRequest | null
+}
+
+export interface GroupChatAdoptionView {
+  readonly providerId: string
+  readonly version: number
+}
+
+export interface GroupChatView {
+  readonly groupId: string
+  readonly title: string
+  readonly requestText: string
+  readonly folder: GroupChatFolderView
+  readonly omitted: readonly GroupChatOmission[]
+  /** answers：几家都只回了话，按普通群聊排；versions：有成品，并排摆出来挑。 */
+  readonly presentation: 'versions' | 'answers'
+  readonly members: readonly GroupChatMemberView[]
+  /** 现在写在项目里的是哪一版。撤销以后回到再上一次写入的，没有就是 null。 */
+  readonly adoption: GroupChatAdoptionView | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface GroupChatSnapshot {
+  readonly lease: UiAccountLease | null
+  /** 最近更新的在前。 */
+  readonly groups: readonly GroupChatView[]
+  /** 读不出来的群聊有几个。文件还留着，不当作没有。 */
+  readonly unreadable: number
+}
+
+export interface GroupChatStartInput {
+  readonly clientRequestId: string
+  readonly text: string
+  readonly providerIds: readonly string[]
+  readonly folder: GroupChatFolderInput
+  /** 客户点过「仍要提供」。 */
+  readonly includeSecretFiles?: boolean
+  /** 客户同意先把网盘上的文件下载下来。 */
+  readonly downloadCloudFiles?: boolean
+  readonly attachments?: readonly ChatMessageAttachmentInput[]
+}
+
+export interface GroupChatVersionRef {
+  readonly providerId: string
+  readonly version: number
+}
+
+export interface GroupChatFollowUpInput {
+  readonly groupId: string
+  readonly clientRequestId: string
+  readonly text: string
+  /** 可以带上原来不在群里的，它从项目开始那一刻的样子做起。 */
+  readonly providerIds: readonly string[]
+  /** 参考别家的哪一版。只把那一版复制过去，不开放别家的文件夹。 */
+  readonly references?: readonly GroupChatVersionRef[]
+  readonly attachments?: readonly ChatMessageAttachmentInput[]
+}
+
+export interface GroupChatResumeInput {
+  readonly groupId: string
+  readonly providerId: string
+  readonly clientRequestId: string
+}
+
+export interface GroupChatStopInput {
+  readonly groupId: string
+  /** 不写就是全部停止。 */
+  readonly providerId?: string
+}
+
+export interface GroupChatStopResult {
+  readonly stopped: readonly string[]
+  /** 没等到确认的，可能还在运行。 */
+  readonly unconfirmed: readonly string[]
+  readonly group: GroupChatView
+}
+
+export interface GroupChatRespondInput {
+  readonly groupId: string
+  readonly providerId: string
+  readonly response: ChatInteractiveResponseInput
+}
+
+export interface GroupChatVersionInput extends GroupChatVersionRef {
+  readonly groupId: string
+}
+
+export interface GroupChatVersionFile {
+  readonly path: string
+  readonly change: 'added' | 'modified' | 'deleted'
+  readonly sizeBytes: number | null
+}
+
+export interface GroupChatVersionDetail extends GroupChatVersionRef {
+  readonly files: readonly GroupChatVersionFile[]
+  /** 能预览的网页，首页在前；空的就按文件清单显示。 */
+  readonly pages: readonly string[]
+}
+
+export interface GroupChatPreviewAdoptionInput extends GroupChatVersionInput {
+  /** 「不使用文件夹」的群聊在写入时才问放到哪里，别的群聊不用写。 */
+  readonly destination?: Exclude<GroupChatFolderInput, { readonly kind: 'none' }>
+}
+
+export type GroupChatConflictChoice = 'both' | 'new' | 'mine'
+
+export interface GroupChatConflict {
+  readonly path: string
+  /** edited：客户改过；exists：客户那边已有同名文件；removed：客户已经删了。 */
+  readonly reason: 'edited' | 'exists' | 'removed'
+  readonly modifiedAt: string | null
+  /** 选「保留两份」时这一版存成什么名字。 */
+  readonly copyName: string
+}
+
+export interface GroupChatDeletion {
+  readonly path: string
+  /** 这一版没有它了，可客户后来又改过。 */
+  readonly editedByCustomer: boolean
+}
+
+export interface GroupChatAdoptionPreview extends GroupChatVersionRef {
+  readonly previewId: string
+  readonly groupId: string
+  readonly folderName: string
+  readonly added: readonly string[]
+  readonly modified: readonly string[]
+  readonly conflicts: readonly GroupChatConflict[]
+  readonly deletions: readonly GroupChatDeletion[]
+}
+
+export interface GroupChatAdoptInput {
+  readonly previewId: string
+  /** 没写的按「保留两份」。 */
+  readonly conflictChoices?: Readonly<Record<string, GroupChatConflictChoice>>
+  /** 客户勾了「同时删除」的。没写的一律不删。 */
+  readonly deletePaths?: readonly string[]
+}
+
+export interface GroupChatUndoResult {
+  readonly restored: number
+  /** 写入以后又被改过，没动。 */
+  readonly kept: readonly string[]
+  readonly group: GroupChatView
+}
+
+export interface GroupChatDeletionPreview {
+  readonly groupId: string
+  readonly totalBytes: number
+  /** 没写进项目的版本，删了就找不回来。 */
+  readonly unusedVersions: readonly GroupChatVersionRef[]
+}
+
+export type GroupChatEvent =
+  | { readonly type: 'group-updated'; readonly group: GroupChatView }
+  | { readonly type: 'group-removed'; readonly groupId: string }
+  | { readonly type: 'account-scope-reset'; readonly snapshot: GroupChatSnapshot }
+
+export interface GroupChatDomainService {
+  getSnapshot(): Promise<UiResult<GroupChatSnapshot, GroupChatErrorCode>>
+  listMembers(): Promise<UiResult<readonly GroupChatMemberOption[], GroupChatErrorCode>>
+  inspectFolder(folderId: string): Promise<UiResult<GroupChatFolderInspection, GroupChatErrorCode>>
+  /** 同一个 clientRequestId 重复到达只算一次，返回同一个群聊。 */
+  start(input: GroupChatStartInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  /** 准备文件时点「取消」。还没有一家发出去就整个撤掉，已经发出去的按停止处理。 */
+  cancelStart(groupId: string): Promise<UiResult<{ readonly removed: boolean }, GroupChatErrorCode>>
+  followUp(input: GroupChatFollowUpInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  /** 客户点「继续」或「重试」。主进程按 hasProgress 决定发哪一种。 */
+  resume(input: GroupChatResumeInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  stop(input: GroupChatStopInput): Promise<UiResult<GroupChatStopResult, GroupChatErrorCode>>
+  respond(input: GroupChatRespondInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  readAnswers(groupId: string): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  /** 换到旧的一版。下一次修改从这一版接着改。 */
+  selectVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  describeVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatVersionDetail, GroupChatErrorCode>>
+  previewAdoption(input: GroupChatPreviewAdoptionInput): Promise<UiResult<GroupChatAdoptionPreview, GroupChatErrorCode>>
+  adopt(input: GroupChatAdoptInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  undoAdoption(groupId: string): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
+  previewDeletion(groupId: string): Promise<UiResult<GroupChatDeletionPreview, GroupChatErrorCode>>
+  deleteGroup(groupId: string): Promise<UiResult<{ readonly groupId: string }, GroupChatErrorCode>>
+  subscribe(listener: (event: GroupChatEvent) => void): UiUnsubscribe
+}

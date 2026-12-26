@@ -1,0 +1,106 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { isCloudOnlyFile, scanFolder } from './folder-scan'
+import { captureVersion, createBase, fillWorkFolder, readBaseIndex, readVersionDelta, writeBaseIndex } from './workspace'
+
+let root: string
+let source: string
+
+beforeEach(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'group-work-')))
+  source = path.join(root, 'project')
+  fs.mkdirSync(path.join(source, 'img'), { recursive: true })
+  fs.writeFileSync(path.join(source, 'index.html'), 'page')
+  fs.writeFileSync(path.join(source, 'img', 'a.png'), 'png')
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+async function copyProject() {
+  const { files } = await scanFolder(source)
+  const baseRoot = path.join(root, 'base')
+  const base = await createBase(source, files, baseRoot)
+  const workRoot = path.join(root, 'work')
+  const stamps = await fillWorkFolder(base, (file) => path.join(baseRoot, file.path), workRoot)
+  return { base, workRoot, stamps }
+}
+
+describe('scanFolder', () => {
+  it('calls a folder too large by size and by count', async () => {
+    expect((await scanFolder(source, { maximumBytes: 6 })).tooLarge).toBe(true)
+    expect((await scanFolder(source, { maximumFiles: 1 })).tooLarge).toBe(true)
+    expect(await scanFolder(source, { maximumBytes: 7, maximumFiles: 2 })).toMatchObject({ tooLarge: false, fileCount: 2, totalBytes: 7 })
+  })
+
+  it('skips links and hard links and says so', async () => {
+    fs.symlinkSync(root, path.join(source, 'up'), 'junction')
+    fs.linkSync(path.join(source, 'index.html'), path.join(root, 'twin'))
+    const scan = await scanFolder(source)
+    expect(scan.files.map((file) => file.path)).toEqual(['img/a.png'])
+    expect(scan.omitted).toEqual(['links'])
+  })
+
+  it('stops when cancelled', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    await expect(scanFolder(source, { signal: controller.signal })).rejects.toMatchObject({ code: 'CANCELLED' })
+  })
+
+  it('recognises files that are still in the cloud', () => {
+    expect(isCloudOnlyFile({ size: 5_000_000, blocks: 0 })).toBe(true)
+    expect(isCloudOnlyFile({ size: 5_000_000, blocks: 9800 })).toBe(false)
+    expect(isCloudOnlyFile({ size: 20, blocks: 0 })).toBe(false)
+  })
+})
+
+describe('copies and versions', () => {
+  it('refuses a source file that changes while being copied', async () => {
+    const { files } = await scanFolder(source)
+    const copy = fs.promises.copyFile
+    vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to, mode) => {
+      await copy(from, to, mode)
+      fs.appendFileSync(String(from), 'more')
+    })
+    await expect(createBase(source, files, path.join(root, 'base'))).rejects.toThrow()
+  })
+
+  it('stores only what changed, and reads it back', async () => {
+    const { base, workRoot, stamps } = await copyProject()
+    fs.writeFileSync(path.join(workRoot, 'index.html'), 'edit')
+    fs.rmSync(path.join(workRoot, 'img', 'a.png'))
+    fs.mkdirSync(path.join(workRoot, '_xingmang_reference', 'claude-1'), { recursive: true })
+    fs.writeFileSync(path.join(workRoot, '_xingmang_reference', 'claude-1', 'x'), 'x')
+    const versionRoot = path.join(root, 'version')
+    const delta = await captureVersion(workRoot, base, versionRoot, stamps)
+    expect(delta.files.map((file) => file.path)).toEqual(['index.html'])
+    expect(delta.deleted).toEqual(['img/a.png'])
+    expect(await readVersionDelta(versionRoot)).toEqual(delta)
+    expect(fs.readdirSync(path.join(versionRoot, 'files'))).toEqual(['index.html'])
+  })
+
+  it('notices an edit that puts the old modification time back', async () => {
+    const { base, workRoot, stamps } = await copyProject()
+    const file = path.join(workRoot, 'index.html')
+    const { atime, mtime } = fs.statSync(file)
+    fs.writeFileSync(file, 'diff')
+    fs.utimesSync(file, atime, mtime)
+    expect((await captureVersion(workRoot, base, path.join(root, 'version'), stamps)).files).toHaveLength(1)
+  })
+
+  it('refuses to capture through a folder swapped for a link', async () => {
+    const { base, workRoot, stamps } = await copyProject()
+    fs.rmSync(workRoot, { recursive: true })
+    fs.symlinkSync(source, workRoot, 'junction')
+    await expect(captureVersion(workRoot, base, path.join(root, 'version'), stamps)).rejects.toThrow()
+  })
+
+  it('refuses an index naming files outside', async () => {
+    await writeBaseIndex(root, new Map([['x', { path: '../x', size: 1, sha256: 'a'.repeat(64) }]]))
+    await expect(readBaseIndex(root)).rejects.toThrow()
+  })
+})

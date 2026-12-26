@@ -1,0 +1,186 @@
+import type { ChatMessageAttachmentInput } from '../native-chat/types'
+import { isSafeRelativePath } from './file-rules'
+import { isGroupId, isProviderId } from './store'
+import {
+  GroupChatError,
+  groupChatLimits,
+  type GroupChatAdoptInput,
+  type GroupChatConflictChoice,
+  type GroupChatFolderInput,
+  type GroupChatFollowUpInput,
+  type GroupChatPreviewAdoptionInput,
+  type GroupChatRespondInput,
+  type GroupChatResumeInput,
+  type GroupChatStartInput,
+  type GroupChatStopInput,
+  type GroupChatVersionInput,
+  type GroupChatVersionRef,
+} from './types'
+
+/** 界面来的一律当外人的东西看（I5）：只取认识的字段，不认识的不往下传。 */
+
+const maximumAttachments = 20
+const maximumPaths = groupChatLimits.folderFiles * 2
+
+function fail(): never {
+  throw new GroupChatError('INVALID_INPUT')
+}
+
+function record(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return fail()
+  return value as Record<string, unknown>
+}
+
+function requestId(value: unknown): string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(value) ? value : fail()
+}
+
+/** 文件夹编号归项目列表管，这里只挡明显不对的。 */
+function folderId(value: unknown): string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : fail()
+}
+
+function text(value: unknown): string {
+  if (typeof value !== 'string' || value.length > groupChatLimits.textLength || value.trim() === '' || value.includes('\0')) return fail()
+  return value
+}
+
+function flag(value: unknown): boolean {
+  return value === undefined || typeof value === 'boolean' ? value === true : fail()
+}
+
+function providerId(value: unknown): string {
+  return isProviderId(value) ? value : fail()
+}
+
+function providerIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > groupChatLimits.members) return fail()
+  const ids = value.map(providerId)
+  return new Set(ids).size === ids.length ? ids : fail()
+}
+
+function versionNumber(value: unknown): number {
+  return Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : fail()
+}
+
+function folder(value: unknown): GroupChatFolderInput {
+  const input = record(value)
+  if (input.kind === 'new' || input.kind === 'none') return { kind: input.kind }
+  return input.kind === 'project' ? { kind: 'project', folderId: folderId(input.folderId) } : fail()
+}
+
+function attachment(value: unknown): ChatMessageAttachmentInput {
+  const { attachmentId, name, kind, mimeType, sizeBytes } = record(value)
+  if (
+    typeof attachmentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(attachmentId)
+    || typeof name !== 'string' || name.length === 0 || name.length > 255
+    || (kind !== 'image' && kind !== 'text' && kind !== 'file')
+    || !(mimeType === undefined || (typeof mimeType === 'string' && mimeType.length <= 255))
+    || !Number.isSafeInteger(sizeBytes) || Number(sizeBytes) < 0
+  ) return fail()
+  return { attachmentId, name, kind, sizeBytes: Number(sizeBytes), ...(mimeType === undefined ? {} : { mimeType }) }
+}
+
+function attachments(value: unknown): ChatMessageAttachmentInput[] {
+  if (value === undefined) return []
+  return Array.isArray(value) && value.length <= maximumAttachments ? value.map(attachment) : fail()
+}
+
+function references(value: unknown): GroupChatVersionRef[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > groupChatLimits.members) return fail()
+  return value.map((entry) => {
+    const input = record(entry)
+    return { providerId: providerId(input.providerId), version: versionNumber(input.version) }
+  })
+}
+
+export function parseGroupId(value: unknown): string {
+  return isGroupId(value) ? value : fail()
+}
+
+export function parseFolderId(value: unknown): string {
+  return folderId(value)
+}
+
+export function parseStartInput(value: unknown): Required<GroupChatStartInput> {
+  const input = record(value)
+  return {
+    clientRequestId: requestId(input.clientRequestId),
+    text: text(input.text),
+    providerIds: providerIds(input.providerIds),
+    folder: folder(input.folder),
+    includeSecretFiles: flag(input.includeSecretFiles),
+    downloadCloudFiles: flag(input.downloadCloudFiles),
+    attachments: attachments(input.attachments),
+  }
+}
+
+export function parseFollowUpInput(value: unknown): Required<GroupChatFollowUpInput> {
+  const input = record(value)
+  return {
+    groupId: parseGroupId(input.groupId),
+    clientRequestId: requestId(input.clientRequestId),
+    text: text(input.text),
+    providerIds: providerIds(input.providerIds),
+    references: references(input.references),
+    attachments: attachments(input.attachments),
+  }
+}
+
+export function parseResumeInput(value: unknown): GroupChatResumeInput {
+  const input = record(value)
+  return { groupId: parseGroupId(input.groupId), providerId: providerId(input.providerId), clientRequestId: requestId(input.clientRequestId) }
+}
+
+export function parseStopInput(value: unknown): GroupChatStopInput {
+  const input = record(value)
+  return { groupId: parseGroupId(input.groupId), ...(input.providerId === undefined ? {} : { providerId: providerId(input.providerId) }) }
+}
+
+/** 批准的内容由对话服务自己校验，那边知道这次问的是什么。这里只核对编号。 */
+export function parseRespondInput(value: unknown): GroupChatRespondInput {
+  const input = record(value)
+  const response = record(input.response)
+  const { kind, requestId: id, conversationId } = response
+  if ((kind !== 'permission' && kind !== 'question' && kind !== 'plan') || typeof id !== 'string' || typeof conversationId !== 'string') return fail()
+  // 命令和删除每次都问，群聊里没有「以后都允许」。
+  if (kind === 'permission' && response.decision !== 'allow-once' && response.decision !== 'deny') return fail()
+  return {
+    groupId: parseGroupId(input.groupId),
+    providerId: providerId(input.providerId),
+    response: { ...response, kind, requestId: id, conversationId },
+  }
+}
+
+export function parseVersionInput(value: unknown): GroupChatVersionInput {
+  const input = record(value)
+  return { groupId: parseGroupId(input.groupId), providerId: providerId(input.providerId), version: versionNumber(input.version) }
+}
+
+export function parsePreviewAdoptionInput(value: unknown): GroupChatPreviewAdoptionInput {
+  const input = record(value)
+  const version = parseVersionInput(value)
+  if (input.destination === undefined) return version
+  const destination = folder(input.destination)
+  return destination.kind === 'none' ? fail() : { ...version, destination }
+}
+
+const conflictChoices: ReadonlySet<unknown> = new Set<GroupChatConflictChoice>(['both', 'new', 'mine'])
+
+export function parseAdoptInput(value: unknown): Required<GroupChatAdoptInput> {
+  const input = record(value)
+  const choices = Object.entries(input.conflictChoices === undefined ? {} : record(input.conflictChoices))
+  const deletePaths = input.deletePaths ?? []
+  if (
+    !isGroupId(input.previewId)
+    || choices.length > maximumPaths || !choices.every(([name, choice]) => isSafeRelativePath(name) && conflictChoices.has(choice))
+    || !Array.isArray(deletePaths) || deletePaths.length > maximumPaths || !deletePaths.every((name) => isSafeRelativePath(name))
+  ) return fail()
+  return {
+    previewId: input.previewId,
+    // 不用普通对象接：文件名可以叫 __proto__。
+    conflictChoices: Object.assign(Object.create(null) as Record<string, GroupChatConflictChoice>, Object.fromEntries(choices)),
+    deletePaths,
+  }
+}

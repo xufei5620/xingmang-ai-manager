@@ -1,0 +1,507 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
+import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
+import type { GroupChatLease, GroupChatResult, GroupChatView } from './types'
+
+let root: string
+let port: FakeGroupChatPort
+let folders: FakeFolders
+let lease: GroupChatLease | null
+let service: GroupChatService
+let requestCount: number
+
+function createService(options: Partial<GroupChatServiceOptions> = {}): GroupChatService {
+  return createGroupChatService({
+    root: path.join(root, 'data'),
+    port,
+    folders,
+    currentLease: () => lease,
+    freeBytes: async () => 100 * 1024 ** 3,
+    stopTimeoutMs: 60,
+    ...options,
+  })
+}
+
+beforeEach(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'group-chat-')))
+  port = new FakeGroupChatPort()
+  folders = new FakeFolders(path.join(root, 'projects'))
+  lease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  requestCount = 0
+  service = createService()
+})
+
+afterEach(async () => {
+  await service.quiesce()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+function data<TData>(result: GroupChatResult<TData>): TData {
+  if (!result.ok) throw new Error(`${result.error.code} ${result.error.customerMessage}`)
+  return result.data
+}
+
+function nextRequest(): string {
+  return `request-${requestCount += 1}`
+}
+
+function startInput(extra: Record<string, unknown> = {}) {
+  return { clientRequestId: nextRequest(), text: '为花店制作官网', providerIds: ['dsh', 'codex', 'claude'], folder: { kind: 'new' }, ...extra }
+}
+
+async function view(groupId: string): Promise<GroupChatView> {
+  const group = data(await service.getSnapshot()).groups.find((candidate) => candidate.groupId === groupId)
+  if (!group) throw new Error('group missing')
+  return group
+}
+
+function states(group: GroupChatView): Record<string, string> {
+  return Object.fromEntries(group.members.map((member) => [member.providerId, member.state]))
+}
+
+async function untilStates(groupId: string, expected: Record<string, string>): Promise<GroupChatView> {
+  return vi.waitFor(async () => {
+    const group = await view(groupId)
+    expect(states(group)).toMatchObject(expected)
+    return group
+  }, { timeout: 3000, interval: 5 })
+}
+
+/** 开一个群聊，等几家都发出去。 */
+async function startRunning(extra: Record<string, unknown> = {}): Promise<GroupChatView> {
+  const input = startInput(extra)
+  const group = data(await service.start(input))
+  const count = (input.providerIds as string[]).length
+  await vi.waitFor(() => expect(port.sends).toHaveLength(count), { timeout: 3000, interval: 5 })
+  return untilStates(group.groupId, Object.fromEntries((input.providerIds as string[]).map((id) => [id, 'running'])))
+}
+
+async function adoptVersion(groupId: string, providerId: string, version = 1, extra: Record<string, unknown> = {}) {
+  const preview = data(await service.previewAdoption({ groupId, providerId, version }))
+  return service.adopt({ previewId: preview.previewId, ...extra })
+}
+
+describe('sending to several AIs at once', () => {
+  it('gives each AI its own copy and sends exactly one turn each', async () => {
+    const project = folders.add('shop', { 'index.html': 'old', 'node_modules/x/index.js': 'x', '.env': 'KEY=1' })
+    const group = await startRunning({ folder: { kind: 'project', folderId: 'shop' } })
+    expect(port.sends.map((send) => send.text)).toEqual(Array(3).fill('为花店制作官网'))
+    const copies = ['dsh', 'codex', 'claude'].map((id) => port.workFolder(id))
+    expect(new Set(copies).size).toBe(3)
+    for (const copy of copies) {
+      expect(copy.startsWith(project)).toBe(false)
+      expect(fs.readdirSync(copy)).toEqual(['index.html'])
+    }
+    expect(group.omitted).toEqual(['dependencies'])
+    port.finish('dsh', { 'index.html': 'deepseek' })
+    port.finish('codex', { 'index.html': 'codex', 'site.css': 'c' })
+    port.finish('claude', {}, '只回了话')
+    const done = await untilStates(group.groupId, { dsh: 'ready', codex: 'ready', claude: 'ready' })
+    expect(done.members.map((member) => member.versions.map(({ number, added, modified }) => [number, added, modified])))
+      .toEqual([[[1, 0, 1]], [[1, 1, 1]], []])
+    expect(fs.readFileSync(path.join(project, 'index.html'), 'utf8')).toBe('old')
+  })
+
+  it('does not let one failure affect the others, and never sends again by itself', async () => {
+    const { groupId } = await startRunning()
+    port.emit(port.last('dsh'), { type: 'failed', hasProgress: false, failure: { code: 'NETWORK_ERROR', customerMessage: '模型服务繁忙，请稍后重试', retryable: true } })
+    port.finish('codex', { 'index.html': 'x' })
+    port.finish('claude', { 'index.html': 'y' })
+    const group = await untilStates(groupId, { dsh: 'failed', codex: 'ready', claude: 'ready' })
+    expect(group.members[0].failure?.customerMessage).toBe('模型服务繁忙，请稍后重试')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(port.sends).toHaveLength(3)
+  })
+
+  it('counts a repeated click once and rejects a reused number with other content', async () => {
+    const input = startInput()
+    const [first, second] = await Promise.all([service.start(input), service.start(input)])
+    expect(data(first).groupId).toBe(data(second).groupId)
+    await vi.waitFor(() => expect(port.sends).toHaveLength(3))
+    expect(await service.start({ ...input, text: '换一句' })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(port.sends).toHaveLength(3)
+  })
+
+  it('accepts a turn that finishes before the send call returns', async () => {
+    port.outcome = async (send) => {
+      port.emit(send, { type: 'completed', answer: '很快' })
+      return { status: 'accepted', turnId: send.turnId }
+    }
+    const group = data(await service.start(startInput({ providerIds: ['codex'], folder: { kind: 'none' } })))
+    const done = await untilStates(group.groupId, { codex: 'ready' })
+    expect(done.members[0].answer).toBe('很快')
+    expect(done.presentation).toBe('answers')
+  })
+
+  it('marks a send with no clear result and offers to continue instead of resending', async () => {
+    port.outcome = () => { throw new Error('pipe closed') }
+    const group = data(await service.start(startInput({ providerIds: ['codex'] })))
+    const stuck = await untilStates(group.groupId, { codex: 'interrupted' })
+    expect(stuck.members[0]).toMatchObject({ hasProgress: true, failure: { code: 'SEND_UNCONFIRMED' } })
+    expect(port.sends).toHaveLength(1)
+    port.finish('codex', { a: '1' })
+    await untilStates(group.groupId, { codex: 'ready' })
+  })
+
+  it('refuses an AI that is not installed before creating anything', async () => {
+    port.unavailable.add('claude')
+    expect(await service.start(startInput())).toMatchObject({ ok: false, error: { code: 'MEMBER_UNAVAILABLE' } })
+    expect(data(await service.getSnapshot()).groups).toEqual([])
+  })
+
+  it('rejects malformed input', async () => {
+    for (const input of [null, {}, startInput({ text: ' ' }), startInput({ providerIds: [] }), startInput({ providerIds: ['../x'] }), startInput({ providerIds: ['codex', 'codex'] }), startInput({ folder: { kind: 'project', folderId: '../x' } })]) {
+      expect(await service.start(input)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    for (const groupId of ['../../x', 1, undefined]) expect(await service.deleteGroup(groupId)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+  })
+})
+
+describe('project folder checks', () => {
+  it('stops before copying when space is short', async () => {
+    folders.add('shop', { a: 'x' })
+    await service.quiesce()
+    service = createService({ freeBytes: async () => 1024 })
+    expect(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' } }))).toMatchObject({ ok: false, error: { code: 'INSUFFICIENT_SPACE' } })
+    expect(port.sends).toEqual([])
+  })
+
+  it('reports size, secrets and what is left out, without any absolute path', async () => {
+    const project = folders.add('shop', { 'index.html': 'abc', '.env': 'K=1', '.git/config': 'x' })
+    const inspection = data(await service.inspectFolder('shop'))
+    expect(inspection).toMatchObject({ fileCount: 2, totalBytes: 6, tooLarge: false, secretFiles: ['.env'], omitted: ['version-control'] })
+    expect(JSON.stringify(inspection)).not.toContain(project)
+  })
+
+  it('does not carry files reached through a link', async () => {
+    const project = folders.add('shop', { a: 'x' })
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(outside)
+    fs.writeFileSync(path.join(outside, 'private.txt'), 'p')
+    fs.symlinkSync(outside, path.join(project, 'door'), 'junction')
+    const group = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    expect(group.omitted).toEqual(['links'])
+    expect(fs.readdirSync(port.workFolder('codex'))).toEqual(['a'])
+  })
+
+  it('includes secret-looking files only when the customer said so', async () => {
+    folders.add('shop', { '.env': 'K=1' })
+    await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'], includeSecretFiles: true })
+    expect(fs.readdirSync(port.workFolder('codex'))).toEqual(['.env'])
+  })
+
+  it('starts over after quitting halfway through copying', async () => {
+    folders.add('shop', { a: 'whole' })
+    port.beforeOpen = () => new Promise(() => undefined)
+    const group = data(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })))
+    const groupRoot = path.join(root, 'data', 'xm-7', group.groupId)
+    await vi.waitFor(() => expect(fs.existsSync(path.join(groupRoot, 'work', 'codex', 'a'))).toBe(true))
+    // 退出那一刻：base 只有半份，清单还没写。
+    fs.rmSync(path.join(groupRoot, 'base.json'))
+    fs.writeFileSync(path.join(groupRoot, 'base', 'a'), 'ha')
+    port.beforeOpen = null
+    service = createService()
+    const reopened = await untilStates(group.groupId, { codex: 'interrupted' })
+    expect(reopened.members[0].hasProgress).toBe(false)
+    expect(port.sends).toEqual([])
+    data(await service.resume({ groupId: group.groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(1))
+    expect(port.last('codex').text).toBe('为花店制作官网')
+    expect(fs.readFileSync(path.join(port.workFolder('codex'), 'a'), 'utf8')).toBe('whole')
+  })
+})
+
+describe('stopping', () => {
+  it('stops one and leaves the others running', async () => {
+    const { groupId } = await startRunning()
+    const result = data(await service.stop({ groupId, providerId: 'codex' }))
+    expect(result).toMatchObject({ stopped: ['codex'], unconfirmed: [] })
+    expect(states(result.group)).toEqual({ dsh: 'running', codex: 'stopped', claude: 'running' })
+    expect(service.runningCount()).toBe(2)
+  })
+
+  it('stops all, and says which one did not confirm', async () => {
+    const { groupId } = await startRunning()
+    port.confirmStops = false
+    const stopping = service.stop({ groupId })
+    await vi.waitFor(() => expect(port.stops).toHaveLength(3))
+    port.emit(port.last('dsh'), { type: 'stopped', hasProgress: true })
+    port.emit(port.last('claude'), { type: 'stopped', hasProgress: false })
+    const result = data(await stopping)
+    expect(result).toMatchObject({ stopped: ['dsh', 'claude'], unconfirmed: ['codex'] })
+    expect(result.group.members[1]).toMatchObject({ state: 'stopping', stopUnconfirmed: true })
+    port.emit(port.last('codex'), { type: 'stopped', hasProgress: true })
+    expect((await view(groupId)).members[1]).toMatchObject({ state: 'stopped', stopUnconfirmed: false })
+  })
+
+  it('costs nothing when cancelled while files are being prepared', async () => {
+    folders.add('shop', { a: 'x' })
+    let release: () => void = () => undefined
+    port.beforeOpen = () => new Promise((resolve) => { release = resolve })
+    const group = data(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })))
+    await vi.waitFor(async () => expect((await view(group.groupId)).members[0].preparePercent).toBe(100))
+    const cancelling = service.cancelStart(group.groupId)
+    release()
+    expect(data(await cancelling)).toEqual({ removed: true })
+    expect(port.sends).toEqual([])
+    expect(fs.existsSync(path.join(root, 'data', 'xm-7', group.groupId))).toBe(false)
+  })
+
+  it('continues after progress and resends after none, only when asked', async () => {
+    const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'] })
+    port.emit(port.last('dsh'), { type: 'stopped', hasProgress: true })
+    port.emit(port.last('codex'), { type: 'stopped', hasProgress: false })
+    data(await service.resume({ groupId, providerId: 'dsh', clientRequestId: nextRequest() }))
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(4))
+    expect([port.last('dsh').text, port.last('codex').text]).toEqual(['继续', '为花店制作官网'])
+  })
+
+  it('stops what is running when the account changes and hides its groups', async () => {
+    const { groupId } = await startRunning()
+    const groups: string[] = []
+    service.subscribe((event) => { if (event.type === 'group-updated') groups.push(event.group.groupId) })
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    await service.handleAccountChange()
+    expect(port.stops).toHaveLength(3)
+    expect(groups).toEqual([])
+    expect(data(await service.getSnapshot()).groups).toEqual([])
+    expect(await service.stop({ groupId })).toMatchObject({ ok: false, error: { code: 'GROUP_NOT_FOUND' } })
+  })
+})
+
+describe('approvals', () => {
+  it('answers writes inside the own copy, refuses other places, and shows the rest', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    const send = port.last('codex')
+    const ask = (requestId: string, paths: string[] | null) => port.emit(send, {
+      type: 'request-opened',
+      request: { kind: 'permission', requestId, conversationId: send.conversationId },
+      writeTargets: paths && { paths },
+    })
+    ask('own', [path.join(port.workFolder('codex'), 'index.html')])
+    ask('other', [path.join(port.workFolder('claude'), 'index.html')])
+    expect(port.responses.map(({ requestId, decision }) => [requestId, decision])).toEqual([['own', 'allow-once'], ['other', 'deny']])
+    expect((await view(groupId)).members[0].state).toBe('running')
+    ask('command', null)
+    expect((await view(groupId)).members[0]).toMatchObject({ state: 'awaiting', pendingRequest: { requestId: 'command' } })
+    const response = { kind: 'permission', requestId: 'command', conversationId: send.conversationId }
+    expect(await service.respond({ groupId, providerId: 'codex', response: { ...response, decision: 'allow-always' } })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(data(await service.respond({ groupId, providerId: 'codex', response: { ...response, decision: 'deny' } })).members[0].state).toBe('running')
+    expect(await service.respond({ groupId, providerId: 'codex', response: { ...response, decision: 'deny' } })).toMatchObject({ ok: false, error: { code: 'REQUEST_EXPIRED' } })
+  })
+})
+
+describe('versions', () => {
+  it('keeps old versions, continues from a chosen one, and shares only the referenced version', async () => {
+    folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex', 'claude'] })
+    port.finish('codex', { 'index.html': 'codex 1', 'extra.css': 'x' })
+    port.finish('claude', { 'index.html': 'claude 1', 'theme.css': 'pink' })
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '使用 Claude Code 的配色', providerIds: ['codex'], references: [{ providerId: 'claude', version: 1 }] }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(3))
+    const work = port.workFolder('codex')
+    expect(fs.readFileSync(path.join(work, '_xingmang_reference/claude-1/theme.css'), 'utf8')).toBe('pink')
+    expect(port.last('codex').text).toContain('_xingmang_reference/claude-1')
+    expect(port.last('codex').text).not.toContain(root)
+    port.finish('codex', { 'index.html': 'codex 2', 'extra.css': null })
+    const second = await untilStates(groupId, { codex: 'ready' })
+    expect(second.members[0].versions).toMatchObject([{ number: 1, request: null }, { number: 2, request: '使用 Claude Code 的配色' }])
+    expect(data(await service.describeVersion({ groupId, providerId: 'codex', version: 2 }))).toMatchObject({ files: [{ path: 'index.html', change: 'modified' }], pages: ['index.html'] })
+
+    data(await service.selectVersion({ groupId, providerId: 'codex', version: 1 }))
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '放大字号', providerIds: ['codex'] }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(4))
+    expect(fs.readdirSync(work).sort()).toEqual(['extra.css', 'index.html'])
+    expect(fs.readFileSync(path.join(work, 'index.html'), 'utf8')).toBe('codex 1')
+    expect(port.last('codex').text).toContain('第 1 版')
+    port.finish('codex', { 'index.html': 'codex 3' })
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].versions).toHaveLength(3)
+  })
+
+  it('lets a new AI join from the original files and tells it the first request', async () => {
+    folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '更简洁', providerIds: ['grok'] }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('grok').text).toBe('为花店制作官网\n\n补充要求：\n更简洁')
+    expect(fs.readFileSync(path.join(port.workFolder('grok'), 'index.html'), 'utf8')).toBe('old')
+  })
+
+  it('refuses a follow-up to an AI that is still working', async () => {
+    const { groupId } = await startRunning()
+    expect(await service.followUp({ groupId, clientRequestId: nextRequest(), text: 'x', providerIds: ['codex'] })).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
+  })
+
+  it('orders preview pages with the home page first and ignores untouched sites', () => {
+    expect(listPreviewPages(['about.html', 'docs/index.html', 'index.html'], ['a.css'])).toEqual(['index.html', 'about.html', 'docs/index.html'])
+    expect(listPreviewPages(['index.html'], ['价目表.xlsx'])).toEqual([])
+  })
+})
+
+describe('writing a version into the project', () => {
+  async function twoVersions() {
+    const project = folders.add('shop', { 'index.html': 'old', 'photo.jpg': 'p' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex', 'claude'] })
+    port.finish('codex', { 'index.html': 'codex' })
+    port.finish('claude', { 'index.html': 'claude', 'photo.jpg': null })
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+    return { project, groupId, page: path.join(project, 'index.html') }
+  }
+
+  it('writes the chosen one when two changed the same file, then switches and undoes in order', async () => {
+    const { project, groupId, page } = await twoVersions()
+    expect(data(await adoptVersion(groupId, 'codex')).adoption).toEqual({ providerId: 'codex', version: 1 })
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    expect(data(await adoptVersion(groupId, 'claude')).adoption?.providerId).toBe('claude')
+    expect(fs.readFileSync(page, 'utf8')).toBe('claude')
+    expect(fs.existsSync(path.join(project, 'photo.jpg'))).toBe(true)
+    expect(data(await service.undoAdoption(groupId)).group.adoption?.providerId).toBe('codex')
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    expect(data(await service.undoAdoption(groupId)).group.adoption).toBeNull()
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    expect(await service.undoAdoption(groupId)).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
+  })
+
+  it('never overwrites a file the customer changed meanwhile', async () => {
+    const { groupId, page } = await twoVersions()
+    fs.writeFileSync(page, 'mine')
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    expect(preview.conflicts).toMatchObject([{ path: 'index.html', reason: 'edited' }])
+    data(await service.adopt({ previewId: preview.previewId }))
+    expect(fs.readFileSync(page, 'utf8')).toBe('mine')
+  })
+
+  it('asks again when files changed after the customer looked, and uses a confirmation once', async () => {
+    const { groupId, page } = await twoVersions()
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    fs.writeFileSync(page, 'mine')
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(await service.adopt({ previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    }
+    expect(fs.readFileSync(page, 'utf8')).toBe('mine')
+  })
+
+  it('creates the folder only when a version is written', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'x' })
+    await untilStates(groupId, { codex: 'ready' })
+    expect(folders.known.size).toBe(0)
+    const group = data(await adoptVersion(groupId, 'codex'))
+    expect(group.folder).toMatchObject({ kind: 'project', name: '花店制作官网' })
+    const folder = [...folders.known.values()][0].path
+    expect(fs.readFileSync(path.join(folder, 'index.html'), 'utf8')).toBe('x')
+  })
+
+  it('asks where to put it when the group has no folder', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    port.finish('codex', { 'index.html': 'x' })
+    await untilStates(groupId, { codex: 'ready' })
+    expect(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 })).toMatchObject({ ok: false, error: { customerMessage: '请选择保存位置' } })
+    const project = folders.add('shop', { 'index.html': 'customer' })
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1, destination: { kind: 'project', folderId: 'shop' } }))
+    expect(preview.conflicts).toMatchObject([{ reason: 'exists' }])
+    expect(data(await service.adopt({ previewId: preview.previewId })).folder.folderId).toBe('shop')
+    expect(fs.readFileSync(path.join(project, 'index.html'), 'utf8')).toBe('customer')
+  })
+
+  it('finishes the books after a restart between writing and recording', async () => {
+    const { groupId, page } = await twoVersions()
+    data(await adoptVersion(groupId, 'codex'))
+    const file = path.join(root, 'data', 'xm-7', groupId, 'group.json')
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'))
+    fs.writeFileSync(file, JSON.stringify({ ...record, pendingAdoption: record.adoptions[0], adoptions: [], ledger: { written: {}, settled: {} } }))
+    service = createService()
+    expect((await view(groupId)).adoption?.providerId).toBe('codex')
+    data(await service.undoAdoption(groupId))
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+  })
+
+  it('puts files back after losing power halfway', async () => {
+    const { groupId, page } = await twoVersions()
+    data(await adoptVersion(groupId, 'codex'))
+    const groupRoot = path.join(root, 'data', 'xm-7', groupId)
+    const record = JSON.parse(fs.readFileSync(path.join(groupRoot, 'group.json'), 'utf8'))
+    const [adoption] = record.adoptions
+    fs.writeFileSync(path.join(groupRoot, 'group.json'), JSON.stringify({ ...record, pendingAdoption: adoption, adoptions: [] }))
+    const journalFile = path.join(groupRoot, 'adoptions', adoption.adoptionId, 'journal.json')
+    fs.writeFileSync(journalFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(journalFile, 'utf8')), phase: 'applying' }))
+    service = createService()
+    expect((await view(groupId)).adoption).toBeNull()
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+  })
+})
+
+describe('after a restart', () => {
+  it('retries a prepared follow-up with the same words and references', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    port.finish('codex', { a: '1' })
+    port.finish('claude', { b: 'pink' })
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+    port.outcome = () => ({ status: 'rejected', failure: { code: 'NETWORK_ERROR', customerMessage: '网络连接失败', retryable: true } })
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '换配色', providerIds: ['codex'], references: [{ providerId: 'claude', version: 1 }] }))
+    await untilStates(groupId, { codex: 'failed' })
+    const words = port.last('codex').text
+    port.outcome = null
+    service = createService()
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(4))
+    expect(port.last('codex').text).toBe(words)
+    expect(fs.existsSync(path.join(port.workFolder('codex'), '_xingmang_reference/claude-1/b'))).toBe(true)
+  })
+
+  it('marks unfinished work, sends nothing, and reads answers from the tool', async () => {
+    const { groupId } = await startRunning()
+    port.finish('dsh', { a: '1' }, '做好了')
+    await untilStates(groupId, { dsh: 'ready' })
+    service = createService()
+    const group = await untilStates(groupId, { dsh: 'ready', codex: 'interrupted', claude: 'interrupted' })
+    expect(port.sends).toHaveLength(3)
+    expect(group.members[0].answer).toBeNull()
+    port.storedAnswers.set(port.last('dsh').conversationId, '做好了')
+    expect(data(await service.readAnswers(groupId)).members[0].answer).toBe('做好了')
+  })
+
+  it('keeps working when one record is damaged, and says so', async () => {
+    const first = await startRunning({ providerIds: ['codex'] })
+    fs.mkdirSync(path.join(root, 'data', 'xm-7', 'aaaaaaaaaaaa'))
+    fs.writeFileSync(path.join(root, 'data', 'xm-7', 'aaaaaaaaaaaa', 'group.json'), '{')
+    service = createService()
+    const snapshot = data(await service.getSnapshot())
+    expect(snapshot.unreadable).toBe(1)
+    expect(snapshot.groups.map((group) => group.groupId)).toEqual([first.groupId])
+  })
+
+  it('still recognises a repeated click', async () => {
+    const input = startInput({ providerIds: ['codex'] })
+    const { groupId } = data(await service.start(input))
+    await untilStates(groupId, { codex: 'running' })
+    service = createService()
+    expect(data(await service.start(input)).groupId).toBe(groupId)
+    expect(port.sends).toHaveLength(1)
+  })
+})
+
+describe('deleting', () => {
+  it('says what would be lost, refuses while running, and leaves the project alone', async () => {
+    const project = folders.add('shop', { a: 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    expect(await service.deleteGroup(groupId)).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
+    port.finish('codex', { a: 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const preview = data(await service.previewDeletion(groupId))
+    expect(preview.unusedVersions).toEqual([{ providerId: 'codex', version: 1 }])
+    expect(preview.totalBytes).toBeGreaterThan(0)
+    data(await service.deleteGroup(groupId))
+    expect(data(await service.getSnapshot()).groups).toEqual([])
+    expect(fs.existsSync(path.join(root, 'data', 'xm-7', groupId))).toBe(false)
+    expect(fs.readFileSync(path.join(project, 'a'), 'utf8')).toBe('old')
+  })
+})

@@ -1,0 +1,200 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { readDirectoryEntries } from '../bounded-directory'
+import { removeTree } from '../remove-tree'
+import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
+import type { ChatMessageAttachmentInput, UiDomainError } from '../native-chat/types'
+import { isLedger, type AdoptionLedger } from './adoption'
+import type { GroupChatFolderInput, GroupChatLease, GroupChatMemberState, GroupChatOmission, GroupChatVersionRef, GroupChatVersionView } from './types'
+
+export interface StoredMember {
+  readonly providerId: string
+  readonly displayName: string
+  conversationId: string | null
+  state: GroupChatMemberState
+  versions: GroupChatVersionView[]
+  currentVersion: number | null
+  /** 干活的文件夹已经放好项目文件。 */
+  workReady: boolean
+  /** 干活的文件夹现在正好是第几版；做到一半或没做过是 null。 */
+  workVersion: number | null
+  /** 客户换到了旧版：下一轮开始前，先把干活的文件夹换成这一版。 */
+  restoreVersion: number | null
+  /** 有没有往工具那边发过东西。 */
+  sent: boolean
+  failure: UiDomainError | null
+  hasProgress: boolean
+  /** 最近一次要说的话。「重试」要原样再发一遍，只在客户点了以后。 */
+  lastPrompt: string
+  lastAttachments: readonly ChatMessageAttachmentInput[]
+  /** 接着做的时候参考文件还得在，所以也记着。 */
+  lastReferences: readonly GroupChatVersionRef[]
+  /** 这一轮照哪句话改的，做完记进版本。 */
+  lastRequest: string | null
+}
+
+export interface StoredAdoption {
+  readonly adoptionId: string
+  readonly providerId: string
+  readonly version: number
+}
+
+export interface StoredGroup {
+  readonly formatVersion: 1
+  readonly groupId: string
+  readonly title: string
+  readonly requestText: string
+  folderKind: GroupChatFolderInput['kind']
+  folderId: string | null
+  folderName: string | null
+  readonly includeSecretFiles: boolean
+  omitted: readonly GroupChatOmission[]
+  members: StoredMember[]
+  /** 写入过的，最后一个是现在项目里的那一版。撤销一次去掉一个。 */
+  adoptions: StoredAdoption[]
+  /** 正在写入的。打开时还在，说明上次没写完。 */
+  pendingAdoption: StoredAdoption | null
+  ledger: AdoptionLedger
+  /** 用过的发送编号和当时内容的摘要。重复到达的只算一次，重启以后还认得。 */
+  requests: Array<{ readonly id: string; readonly digest: string }>
+  readonly createdAt: string
+  updatedAt: string
+}
+
+const label = '群聊记录'
+const maximumRecordBytes = 4 * 1024 ** 2
+const maximumGroups = 2_000
+const groupIdPattern = /^[0-9a-f]{12}$/
+const providerIdPattern = /^[a-z0-9][a-z0-9-]{0,31}$/
+
+/** 编号会变成文件夹名，外面来的一律先过这里。 */
+export function isGroupId(value: unknown): value is string {
+  return typeof value === 'string' && groupIdPattern.test(value)
+}
+
+export function isProviderId(value: unknown): value is string {
+  return typeof value === 'string' && providerIdPattern.test(value)
+}
+
+const memberStates = ['preparing', 'running', 'awaiting', 'stopping', 'ready', 'failed', 'stopped', 'interrupted']
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
+function isNullableVersion(value: unknown): value is number | null {
+  return value === null || (Number.isSafeInteger(value) && Number(value) > 0)
+}
+
+function isStoredMember(value: unknown): value is StoredMember {
+  return isRecord(value)
+    && isProviderId(value.providerId) && typeof value.displayName === 'string'
+    && isNullableString(value.conversationId) && memberStates.includes(String(value.state))
+    && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number))
+    && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
+    && [value.workReady, value.sent, value.hasProgress].every((flag) => typeof flag === 'boolean')
+    && (value.failure === null || (isRecord(value.failure) && typeof value.failure.customerMessage === 'string'))
+    && Array.isArray(value.lastReferences) && value.lastReferences.every((reference) => isRecord(reference)
+      && isProviderId(reference.providerId) && reference.version !== null && isNullableVersion(reference.version))
+    && typeof value.lastPrompt === 'string' && Array.isArray(value.lastAttachments) && isNullableString(value.lastRequest)
+}
+
+function isStoredAdoption(value: unknown): value is StoredAdoption {
+  return isRecord(value) && isGroupId(value.adoptionId) && isProviderId(value.providerId) && value.version !== null && isNullableVersion(value.version)
+}
+
+function parseGroup(text: string, groupId: string): StoredGroup {
+  const value: unknown = JSON.parse(text)
+  if (
+    !isRecord(value) || value.formatVersion !== 1 || value.groupId !== groupId
+    || typeof value.title !== 'string' || typeof value.requestText !== 'string'
+    || !['new', 'project', 'none'].includes(String(value.folderKind))
+    || !isNullableString(value.folderId) || !isNullableString(value.folderName)
+    || typeof value.includeSecretFiles !== 'boolean' || !Array.isArray(value.omitted)
+    || !Array.isArray(value.members) || !value.members.every(isStoredMember)
+    || !Array.isArray(value.adoptions) || !value.adoptions.every(isStoredAdoption)
+    || !(value.pendingAdoption === null || isStoredAdoption(value.pendingAdoption))
+    || !isLedger(value.ledger)
+    || !Array.isArray(value.requests) || !value.requests.every((request) => isRecord(request) && typeof request.id === 'string' && typeof request.digest === 'string')
+    || typeof value.createdAt !== 'string' || typeof value.updatedAt !== 'string'
+  ) throw new Error('群聊记录无效')
+  return value as unknown as StoredGroup
+}
+
+/** 按站点和账号分开放，一个群聊一个文件夹：坏了一个不连累别的。 */
+export class GroupChatStore {
+  readonly accountRoot: string
+
+  constructor(root: string, lease: Pick<GroupChatLease, 'siteId' | 'userId'>) {
+    if (!/^[a-z0-9]{1,16}$/.test(lease.siteId) || !Number.isSafeInteger(lease.userId) || lease.userId <= 0) throw new Error('账号信息无效')
+    this.accountRoot = path.join(root, `${lease.siteId}-${lease.userId}`)
+  }
+
+  groupRoot(groupId: string): string {
+    if (!isGroupId(groupId)) throw new Error('群聊编号无效')
+    return path.join(this.accountRoot, groupId)
+  }
+
+  baseRoot(groupId: string): string {
+    return path.join(this.groupRoot(groupId), 'base')
+  }
+
+  workRoot(groupId: string, providerId: string): string {
+    if (!isProviderId(providerId)) throw new Error('AI 编号无效')
+    return path.join(this.groupRoot(groupId), 'work', providerId)
+  }
+
+  versionRoot(groupId: string, providerId: string, version: number): string {
+    if (!isProviderId(providerId) || !Number.isSafeInteger(version) || version < 1) throw new Error('版本编号无效')
+    return path.join(this.groupRoot(groupId), 'versions', providerId, String(version))
+  }
+
+  adoptionRoot(groupId: string, adoptionId: string): string {
+    if (!isGroupId(adoptionId)) throw new Error('写入编号无效')
+    return path.join(this.groupRoot(groupId), 'adoptions', adoptionId)
+  }
+
+  async create(group: StoredGroup): Promise<void> {
+    ensureSafeDataDirectory(this.groupRoot(group.groupId), label)
+    await this.save(group)
+  }
+
+  async save(group: StoredGroup): Promise<void> {
+    await writeAtomicSafeUtf8File(path.join(this.groupRoot(group.groupId), 'group.json'), JSON.stringify(group), label)
+  }
+
+  async remove(groupId: string): Promise<void> {
+    const root = this.groupRoot(groupId)
+    assertNoReparseComponents(root, label)
+    await removeTree(root)
+  }
+
+  /** 读不出来的不删也不当没有，数出来交给调用方照实说。 */
+  async loadAll(): Promise<{ groups: StoredGroup[]; unreadable: number }> {
+    const groups: StoredGroup[] = []
+    let unreadable = 0
+    let entries: fs.Dirent[]
+    try {
+      assertNoReparseComponents(this.accountRoot, label)
+      entries = await readDirectoryEntries(this.accountRoot, maximumGroups, label)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { groups, unreadable }
+      throw error
+    }
+    for (const entry of entries) {
+      if (!isGroupId(entry.name)) continue
+      try {
+        const text = await readSafeUtf8File(path.join(this.groupRoot(entry.name), 'group.json'), label, maximumRecordBytes)
+        if (text === null) throw new Error('群聊记录不存在')
+        groups.push(parseGroup(text, entry.name))
+      } catch {
+        unreadable += 1
+      }
+    }
+    return { groups, unreadable }
+  }
+}

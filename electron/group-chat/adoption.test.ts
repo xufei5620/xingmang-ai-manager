@@ -1,0 +1,225 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  applyAdoption,
+  emptyLedger,
+  judgePath,
+  planAdoption,
+  readJournal,
+  recoverAdoption,
+  undoAdoption,
+  type AdoptionDecisions,
+  type AdoptionLedger,
+} from './adoption'
+import type { FileEntry, FileIndex } from './workspace'
+
+let root: string
+let target: string
+let versionFiles: string
+let round = 0
+
+beforeEach(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'group-adopt-')))
+  target = path.join(root, 'project')
+  versionFiles = path.join(root, 'version')
+  fs.mkdirSync(target)
+  fs.mkdirSync(versionFiles)
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+function put(directory: string, files: Record<string, string>): FileIndex {
+  const index = new Map<string, FileEntry>()
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(directory, name)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, content)
+    index.set(name, { path: name, size: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex') })
+  }
+  return index
+}
+
+function read(name: string): string | null {
+  const file = path.join(target, name)
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
+}
+
+function listTarget(): string[] {
+  return fs.readdirSync(target, { recursive: true, encoding: 'utf8' }).map((name) => name.replaceAll('\\', '/')).sort()
+}
+
+const keepBoth: AdoptionDecisions = { conflicts: {}, deletePaths: new Set() }
+
+async function adopt(base: FileIndex, version: FileIndex, ledger: AdoptionLedger = emptyLedger, decisions = keepBoth) {
+  const adoptionRoot = path.join(root, 'adoptions', String(round += 1))
+  const plan = await planAdoption({ targetRoot: target, displayName: 'Codex', base, version, ledger })
+  const journal = await applyAdoption({
+    adoptionId: 'a',
+    adoptionRoot,
+    targetRoot: target,
+    plan,
+    decisions,
+    ledger,
+    resolveSource: (file) => path.join(versionFiles, file.path),
+  })
+  return { adoptionRoot, plan, journal }
+}
+
+describe('adopting a version', () => {
+  it('writes only changed and new files and leaves the rest alone', async () => {
+    const base = put(target, { 'index.html': 'old', 'logo.png': 'logo' })
+    const before = fs.statSync(path.join(target, 'logo.png')).ino
+    const version = put(versionFiles, { 'index.html': 'new', 'logo.png': 'logo', 'css/site.css': 'css' })
+    const { plan } = await adopt(base, version)
+    expect(plan.writes.map((write) => write.path)).toEqual(['css/site.css', 'index.html'])
+    expect(read('index.html')).toBe('new')
+    expect(read('css/site.css')).toBe('css')
+    expect(fs.statSync(path.join(target, 'logo.png')).ino).toBe(before)
+  })
+
+  it('keeps the customer edit and saves the version beside it when nothing was chosen', async () => {
+    const base = put(target, { '价目表.xlsx': 'old' })
+    const version = put(versionFiles, { '价目表.xlsx': 'ai' })
+    fs.writeFileSync(path.join(target, '价目表.xlsx'), 'mine')
+    const { plan } = await adopt(base, version)
+    expect(plan.conflicts).toMatchObject([{ path: '价目表.xlsx', reason: 'edited', copyName: '价目表（Codex）.xlsx' }])
+    expect(read('价目表.xlsx')).toBe('mine')
+    expect(read('价目表（Codex）.xlsx')).toBe('ai')
+  })
+
+  it('honours mine and new, and does not ask again about the same content', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const version = put(versionFiles, { a: 'ai', b: 'ai' })
+    put(target, { a: 'mine', b: 'mine' })
+    const { journal } = await adopt(base, version, emptyLedger, { conflicts: { a: 'mine', b: 'new' }, deletePaths: new Set() })
+    expect([read('a'), read('b')]).toEqual(['mine', 'ai'])
+    const again = await planAdoption({ targetRoot: target, displayName: 'Codex', base, version, ledger: journal.ledgerAfter })
+    expect(again).toEqual({ writes: [], conflicts: [], deletions: [] })
+  })
+
+  it('asks when an unrelated customer file already has the name', async () => {
+    put(target, { 'index.html': 'customer' })
+    const version = put(versionFiles, { 'index.html': 'ai' })
+    const { plan } = await adopt(new Map(), version)
+    expect(plan.conflicts[0]?.reason).toBe('exists')
+    expect(read('index.html')).toBe('customer')
+  })
+
+  it('switches from one version to another without calling our own write a customer edit', async () => {
+    const base = put(target, { 'index.html': 'old' })
+    const first = await adopt(base, put(versionFiles, { 'index.html': 'codex', 'only-codex.css': 'x' }))
+    fs.rmSync(path.join(versionFiles, 'only-codex.css'))
+    const { plan } = await adopt(base, put(versionFiles, { 'index.html': 'claude' }), first.journal.ledgerAfter)
+    expect(plan.conflicts).toEqual([])
+    expect(plan.deletions).toEqual([{ path: 'only-codex.css', editedByCustomer: false, before: expect.any(String) }])
+    expect(read('index.html')).toBe('claude')
+  })
+
+  it('deletes only what the customer ticked', async () => {
+    const base = put(target, { a: '1', b: '2' })
+    await adopt(base, new Map(), emptyLedger, { conflicts: {}, deletePaths: new Set(['a']) })
+    expect([read('a'), read('b')]).toEqual([null, '2'])
+  })
+
+  it('undoes everything, including new folders', async () => {
+    const base = put(target, { 'index.html': 'old', gone: 'gone' })
+    const version = put(versionFiles, { 'index.html': 'new', 'deep/er/a.css': 'css' })
+    const { adoptionRoot } = await adopt(base, version, emptyLedger, { conflicts: {}, deletePaths: new Set(['gone']) })
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 3, kept: [] })
+    expect(listTarget()).toEqual(['gone', 'index.html'])
+    expect([read('index.html'), read('gone')]).toEqual(['old', 'gone'])
+    await expect(undoAdoption(adoptionRoot)).rejects.toMatchObject({ code: 'ADOPTION_NOT_FOUND' })
+  })
+
+  it('leaves files alone on undo when they changed again after the write', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
+    fs.writeFileSync(path.join(target, 'a'), 'later')
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 1, kept: ['a'] })
+    expect([read('a'), read('b')]).toEqual(['later', 'old'])
+  })
+
+  it('puts everything back when a file in the middle cannot be written', async () => {
+    const base = put(target, { a: 'old', b: 'old', c: 'old' })
+    const version = put(versionFiles, { a: 'new', b: 'new', c: 'new' })
+    const rename = fs.promises.rename
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === path.join(target, 'b')) throw Object.assign(new Error('in use'), { code: 'EACCES' })
+      return rename(from, to)
+    })
+    await expect(adopt(base, version)).rejects.toMatchObject({ code: 'FILE_IN_USE' })
+    expect(['a', 'b', 'c'].map(read)).toEqual(['old', 'old', 'old'])
+    expect(listTarget()).toEqual(['a', 'b', 'c'])
+  })
+
+  it('reports a full disk and puts everything back', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const version = put(versionFiles, { a: 'new', b: 'new' })
+    const copy = fs.promises.copyFile
+    vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to, mode) => {
+      if (String(from) === path.join(versionFiles, 'b')) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      return copy(from, to, mode)
+    })
+    await expect(adopt(base, version)).rejects.toMatchObject({ code: 'INSUFFICIENT_SPACE' })
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+  })
+
+  it('stops when the customer saves a file between looking and writing', async () => {
+    const base = put(target, { a: 'old' })
+    const version = put(versionFiles, { a: 'new' })
+    const plan = await planAdoption({ targetRoot: target, displayName: 'Codex', base, version, ledger: emptyLedger })
+    fs.writeFileSync(path.join(target, 'a'), 'mine')
+    await expect(applyAdoption({
+      adoptionId: 'a', adoptionRoot: path.join(root, 'adoptions', 'x'), targetRoot: target, plan, decisions: keepBoth, ledger: emptyLedger,
+      resolveSource: (file) => path.join(versionFiles, file.path),
+    })).rejects.toMatchObject({ code: 'FILE_CHANGED' })
+    expect(read('a')).toBe('mine')
+  })
+
+  it('goes back after losing power halfway, and cleans up the half-written file', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot, journal } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
+    // 断电那一刻的样子：账本还是 applying，b 没换上，旁边留着半份。
+    fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, phase: 'applying' }))
+    fs.writeFileSync(path.join(target, 'b'), 'old')
+    fs.writeFileSync(path.join(target, '.0f8fad5b-d9cb-469f-a165-70867728950e.xingmang.tmp'), 'ha')
+    expect((await recoverAdoption(adoptionRoot))?.phase).toBe('reverted')
+    expect(listTarget()).toEqual(['a', 'b'])
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+    expect((await readJournal(adoptionRoot))?.phase).toBe('reverted')
+  })
+
+  it('refuses a journal pointing outside the project', async () => {
+    const { adoptionRoot, journal } = await adopt(put(target, { a: 'old' }), put(versionFiles, { a: 'new' }))
+    fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, operations: [{ path: '../secret', before: null, after: null, backup: null }] }))
+    await expect(readJournal(adoptionRoot)).rejects.toThrow()
+  })
+
+  it('does not write through a link placed in the project', async () => {
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(outside)
+    fs.symlinkSync(outside, path.join(target, 'css'), 'junction')
+    await expect(adopt(new Map(), put(versionFiles, { 'css/site.css': 'x' }))).rejects.toThrow()
+    expect(fs.readdirSync(outside)).toEqual([])
+  })
+})
+
+describe('judgePath with random inputs', () => {
+  const print = fc.constantFrom(null, 'a', 'b', 'c')
+  it('never overwrites or silently deletes what the customer changed', () => {
+    fc.assert(fc.property(print, print, print, fc.option(print, { nil: undefined }), fc.option(print, { nil: undefined }), (base, version, target, written, settled) => {
+      const verdict = judgePath({ base, version, target, written, settled })
+      const touched = target !== base && target !== written
+      if (touched) expect(['skip', 'conflict', 'delete-edited']).toContain(verdict)
+      if (verdict === 'write' || verdict === 'conflict') expect(version).not.toBeNull()
+      if (verdict.startsWith('delete')) expect(version).toBeNull()
+    }), { numRuns: 2000 })
+  })
+})
