@@ -80,7 +80,7 @@ function sendEventToMainFrame(
 export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () => void {
   const { account, billing, chat, windowService, recovery } = options
 
-  const registrar = createUiBridgeRegistrar(options, uiBridgeChannelPolicies, mapUiBridgeFailure)
+  const registrar = createUiBridgeRegistrar(options, uiBridgeChannelPolicies, mapUiBridgeFailure, true)
 
   function handle<TInput>(
     channel: UiBridgeInvokeChannel,

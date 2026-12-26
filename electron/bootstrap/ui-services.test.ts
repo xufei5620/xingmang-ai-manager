@@ -376,7 +376,7 @@ describe('ui-services bootstrap host', () => {
         dispose: async () => { calls.push('dispose') },
       },
     })
-    expect(host.activeWork()).toEqual([{ label: '对话', count: 2 }])
+    expect(host.activeWork()).toEqual([{ label: '对话', count: 2, mayCost: true }])
     // 恢复登录可能在对话服务建好之前就做完了：开机总要告诉它一次现在是谁。
     await vi.waitFor(() => expect(calls).toEqual(['switched:7']))
     calls.length = 0
@@ -727,6 +727,7 @@ describe('ui-services bootstrap host', () => {
       onAccountChanged: () => { calls.push('account-changed') },
       onTransitionSettled: () => { calls.push('settled') },
       onOnline: () => { calls.push('online') },
+      onResumed: () => { calls.push('resumed') },
       onRendererReleased: () => { calls.push('released') },
       activeWork: () => [{ label: '自动任务', count: 2 }],
       prepareToQuit: async () => { calls.push('prepare-to-quit') },
@@ -749,10 +750,11 @@ describe('ui-services bootstrap host', () => {
     host.onAccountChanged()
     host.onTransitionSettledBeforePaymentResume()
     host.onOnline()
+    host.onResumed()
     host.onRendererReleased()
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2 }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'released', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
   })
 })

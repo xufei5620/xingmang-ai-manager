@@ -2973,11 +2973,14 @@ if (!hasSingleInstanceLock) {
     // 网络加速下线以后不会再有连着的加速：醒来不再替他读一次加速状态，那会白白拉起加速辅助进程。
     const onSuspend = () => { if (developmentAcceleration && accelerationOffered) accelerationPower.suspended() }
     const onResume = () => { if (developmentAcceleration && accelerationOffered) accelerationPower.resumed() }
+    const onUiResume = () => { uiServices?.onResumed() }
     powerMonitor.on('suspend', onSuspend)
     powerMonitor.on('resume', onResume)
+    powerMonitor.on('resume', onUiResume)
     quitCleanup.add('acceleration-power', () => {
       powerMonitor.off('suspend', onSuspend)
       powerMonitor.off('resume', onResume)
+      powerMonitor.off('resume', onUiResume)
     })
     attachProxyBypassState(() => proxyBypass.active(), () => proxyBypass.siteDirect())
     const chatHistoryStore = createAiChatHistoryStore({ root: path.join(managerDataDirectory, 'chat-history') })
@@ -3108,8 +3111,8 @@ if (!hasSingleInstanceLock) {
         isExecutableFile: async (filePath) => Boolean(await findExecutable(filePath, { env: process.env })),
       })
     }
-    const unregisterIpcHandlers = uiShell.activeUi === 'classic'
-      ? registerIpcHandlers({
+    // 两种界面都建这一份：经典界面拿去登记通道，1.0 的各领域从里面取现成的服务和连带动作。
+    const hostOptions: IpcRegistrationOptions = {
       orcaWorkbenchHost,
       videoStudioRequests,
       storageUsage,
@@ -3353,7 +3356,9 @@ if (!hasSingleInstanceLock) {
             ),
           }
         : {}),
-      })
+    }
+    const unregisterIpcHandlers = uiShell.activeUi === 'classic'
+      ? registerIpcHandlers(hostOptions)
       : () => {}
     const readActiveTheme = () => latestPlatformAppearance?.theme ?? resolveInitialWindowAppearance(systemService.readStoredConfig().theme).theme
     const uiRecovery = uiShell.activeUi === '1.0' ? createUiRecovery({
@@ -3513,7 +3518,10 @@ if (!hasSingleInstanceLock) {
         systemService,
         nativeChat,
         launch: { currentVersion: app.getVersion(), hadPriorRun, installedRelease },
+        hostOptions,
         currentBusiness,
+        authorizeAccountRequest: accounts.withServiceAuthorization,
+        notifyCustomer: (notice) => desktopNotifications.notifyCustomer(notice),
         notify: (request) => hostNotifier()(request),
         sessionFetch,
         routedRelayFetch,

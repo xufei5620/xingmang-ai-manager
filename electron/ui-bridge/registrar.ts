@@ -112,10 +112,20 @@ export function sendToUiMainFrame(
   }
 }
 
+/** 查问题要知道是哪一种错；错误的正文可能带路径、带内容，不记。 */
+function describeErrorKind(error: unknown): { readonly errorKind?: string } {
+  if (!(error instanceof Error)) return {}
+  const code = (error as NodeJS.ErrnoException).code
+  const kind = typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(code) ? code : error.name
+  return /^[A-Za-z0-9_]{1,41}$/.test(kind) ? { errorKind: kind } : {}
+}
+
 export function createUiBridgeRegistrar<Channel extends string>(
   options: UiBridgeConnection,
   policies: Readonly<Record<Channel, UiBridgeChannelPolicy>>,
   mapFailure: (channel: Channel, error: unknown) => UiBridgeFailure,
+  /** 账号、充值、窗口跟经典界面一样把原因记下来，网址、密钥、路径由 runtimeLog 统一脱敏；各领域的不记。 */
+  recordsReason = false,
 ): TrustedIpcRegistrar<Channel> {
   return createTrustedIpcRegistrar<Channel, UiBridgeChannelPolicy>({
     policies,
@@ -149,10 +159,13 @@ export function createUiBridgeRegistrar<Channel extends string>(
     onFailure: (channel, policy, _args, error, startedAt) => {
       const durationMs = Date.now() - startedAt
       const errorCode = mapFailure(channel, error).error.code
-      // 带密码、对话正文的通道，错误里可能有客户写的内容，只记错误码；其余跟经典界面一样把原因记下来，
-      // 网址、密钥、路径由 runtimeLog 统一脱敏。
+      // 带密码、对话正文的通道，错误里可能有客户写的内容，只记错误码。
       if (policy.log === 'secret') {
         options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', { durationMs, errorCode })
+        return
+      }
+      if (!recordsReason) {
+        options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', { durationMs, errorCode, ...describeErrorKind(error) })
         return
       }
       const reason = error instanceof Error ? error.message : String(error)

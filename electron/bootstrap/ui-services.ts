@@ -139,6 +139,7 @@ export interface UiServicesHost {
   /** 托盘、系统通知点了要打开某一页。界面没在时由调用的一方等它回来再发。 */
   requestPage(page: UiRequestedPage): void
   onOnline(): void
+  onResumed(): void
   onAccountUsageChanged(event: { readonly scope: string }): void
   onQuiesceBeforePaymentSuspend(): void
   /** 换账号前等对话和各领域停下；各领域最多 10 秒。 */
@@ -348,6 +349,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       onThemeChanged: noOpUnsubscribe,
       requestPage: noOpUnsubscribe,
       onOnline: noOpUnsubscribe,
+      onResumed: noOpUnsubscribe,
       onAccountUsageChanged: noOpUnsubscribe,
       onQuiesceBeforePaymentSuspend: noOpUnsubscribe,
       onAccountChanged: noOpUnsubscribe,
@@ -622,6 +624,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     requestPage(page) {
       emitWindowEvent({ type: 'page-requested', page })
     },
+    onResumed() {
+      domains?.onResumed()
+    },
     onOnline() {
       if (disposed) return
       billingAdapter.onOnline()
@@ -641,7 +646,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     activeWork() {
       const replying = chat?.getActiveTurnCount() ?? 0
-      return [...(replying > 0 ? [{ label: '对话', count: replying }] : []), ...(domains?.activeWork() ?? [])]
+      return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
     },
     async prepareToQuit() {
       if (!disposed) pauseChat()
