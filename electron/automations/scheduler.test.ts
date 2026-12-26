@@ -4,7 +4,7 @@ import { createTaskScheduler, type DueTask, type DueTaskOutcome } from './schedu
 
 const daily: AutomationSchedule = { frequency: 'daily', time: '09:00' }
 
-function createFixture(start: Date, onDue: (due: DueTask) => DueTaskOutcome | Promise<DueTaskOutcome> = () => 'claimed', delay = 0) {
+function createFixture(start: Date, onDue: (due: DueTask) => DueTaskOutcome | Promise<DueTaskOutcome> = () => 'claimed', delay = 0, onClockCorrected: (mark: SlotMark) => void | Promise<void> = () => undefined) {
   let current = start.getTime()
   let timer: { callback: () => void; at: number } | null = null
   const due: DueTask[] = []
@@ -22,7 +22,10 @@ function createFixture(start: Date, onDue: (due: DueTask) => DueTaskOutcome | Pr
       due.push(task)
       return onDue(task)
     },
-    onClockCorrected: (_taskId, mark) => { corrected.push(mark) },
+    onClockCorrected: (_taskId, mark) => {
+      corrected.push(mark)
+      return onClockCorrected(mark)
+    },
     onError: (error) => errors.push(error),
   })
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -149,6 +152,66 @@ describe('task scheduler', () => {
     fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
     await fixture.advanceTo(new Date(2026, 11, 26, 10, 0))
     expect(pending).toHaveBeenCalledTimes(1)
+  })
+
+  it('stores a clock correction before the claim, so a restart does not repeat the slot', async () => {
+    let stored: SlotMark = { after: '2020-01-01 00:00', before: '2026-12-26 09:00' }
+    const claimSlot = (due: DueTask): DueTaskOutcome => {
+      stored = { ...stored, after: due.slot }
+      return 'claimed'
+    }
+    const first = createFixture(new Date(2026, 11, 27, 10, 0), claimSlot, 0, async (mark) => {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      stored = mark
+    })
+    first.scheduler.arm('a', { schedule: daily, ...stored })
+    await first.jumpTo(new Date(2026, 11, 27, 10, 1))
+    await vi.waitFor(() => expect(first.due).toHaveLength(1))
+    expect(stored).toEqual({ after: '2026-12-27 09:00' })
+    const second = createFixture(new Date(2026, 11, 27, 11, 0), claimSlot)
+    second.scheduler.arm('a', { schedule: daily, ...stored })
+    await second.advanceTo(new Date(2026, 11, 27, 23, 0))
+    expect(second.due).toHaveLength(0)
+  })
+
+  it('still claims when the correction cannot be stored', async () => {
+    const fixture = createFixture(new Date(2026, 11, 27, 10, 0), undefined, 0, () => { throw new Error('disk') })
+    fixture.scheduler.arm('a', { schedule: daily, after: '2020-01-01 00:00', before: '2026-12-26 09:00' })
+    await fixture.jumpTo(new Date(2026, 11, 27, 10, 1))
+    expect(fixture.errors).toHaveLength(1)
+    expect(fixture.due.map(({ slot }) => slot)).toEqual(['2026-12-27 09:00'])
+  })
+
+  it('does not write a correction over a task that was changed in the meantime', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 0))
+    fixture.scheduler.arm('a', { schedule: daily, after: '2027-12-26 09:00' })
+    fixture.scheduler.wake()
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 30))
+    expect(fixture.corrected).toHaveLength(0)
+  })
+
+  it('asks once per task when a callback wakes the scheduler', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 59), () => {
+      fixture.scheduler.wake()
+      return new Promise<DueTaskOutcome>(() => undefined)
+    })
+    for (const taskId of ['a', 'b', 'c']) fixture.scheduler.arm(taskId, { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 10))
+    expect(fixture.due.map(({ taskId }) => taskId).sort()).toEqual(['a', 'b', 'c'])
+  })
+
+  it('counts a claim that was still being stored while the clock was wrong', async () => {
+    let finish: (outcome: DueTaskOutcome) => void = () => undefined
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 59), () => new Promise((resolve) => { finish = resolve }))
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 1))
+    await fixture.jumpTo(new Date(2025, 11, 26, 9, 2))
+    finish('claimed')
+    await fixture.jumpTo(new Date(2025, 11, 26, 9, 3))
+    await fixture.jumpTo(new Date(2026, 11, 26, 9, 10))
+    await fixture.advanceTo(new Date(2026, 11, 26, 23, 0))
+    expect(fixture.due.map(({ slot }) => slot)).toEqual(['2026-12-26 09:00'])
   })
 
   it('keeps a schedule changed during the claim', async () => {

@@ -56,6 +56,7 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
   const startDelay = options.startDelay ?? startDelayMs
   const tasks = new Map<string, ArmedTask>()
   const claiming = new Set<string>()
+  const storing = new Map<string, Promise<void>>()
   let cancelTimer: (() => void) | null = null
   let disposed = false
 
@@ -72,6 +73,12 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
   async function claim(taskId: string, task: ArmedTask, found: ScheduledSlot, current: Date): Promise<void> {
     claiming.add(taskId)
     try {
+      // 改正的时间点先存完再领号，不然它会晚一步写进硬盘，把刚领到的那一次盖回旧的，重启后又跑一遍。
+      const stored = storing.get(taskId)
+      if (stored) {
+        await stored
+        if (disposed || tasks.get(taskId) !== task) return
+      }
       const outcome = await options.onDue({
         taskId,
         slot: found.slot,
@@ -94,7 +101,12 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
     const next: ArmedTask = { ...mark, schedule: task.schedule }
     tasks.set(taskId, next)
     // 没存成也不要紧：这次打开期间以内存里的为准，重启后会再换算一次。
-    void Promise.resolve().then(() => options.onClockCorrected?.(taskId, mark)).catch((error: unknown) => options.onError?.(error))
+    // 轮到它写的时候客户已经改过任务，就不写了，别盖掉新的。
+    const stored = (storing.get(taskId) ?? Promise.resolve())
+      .then(() => (tasks.get(taskId) === next ? options.onClockCorrected?.(taskId, mark) : undefined))
+      .catch((error: unknown) => options.onError?.(error))
+      .finally(() => { if (storing.get(taskId) === stored) storing.delete(taskId) })
+    storing.set(taskId, stored)
     return next
   }
 
@@ -104,7 +116,8 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
     let delay = HEARTBEAT_MS
     const due: { taskId: string; task: ArmedTask; found: ScheduledSlot }[] = []
     for (const [taskId, armed] of tasks) {
-      const task = correct(taskId, armed, current)
+      // 领号还没写完时不换算：换了以后这一次的结果对不上，会当成没领过，再跑一遍。下一次心跳再换算。
+      const task = claiming.has(taskId) ? armed : correct(taskId, armed, current)
       const wait = startDelay(taskId)
       const upcoming = nextSlot(task.schedule, task.after, current, wait)
       if (upcoming) delay = Math.min(delay, Math.max(1, upcoming.at.getTime() + wait - current.getTime()))
@@ -114,8 +127,8 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
     schedule(delay)
     due.sort((left, right) => left.found.at.getTime() - right.found.at.getTime())
     for (const { taskId, task, found } of due) {
-      // 前一个的回调里可能已经取消或改掉了后面的。
-      if (!disposed && tasks.get(taskId) === task) void claim(taskId, task, found, current)
+      // 前一个的回调里可能已经取消或改掉了后面的，也可能调了 wake，后面的已经在领了。
+      if (!disposed && tasks.get(taskId) === task && !claiming.has(taskId)) void claim(taskId, task, found, current)
     }
   }
 
