@@ -104,13 +104,14 @@ export function updateOutput(turns: readonly StoredTurn[], turnId: string, outpu
   })
 }
 
+/** 只说为什么；扣没扣费写在 `charge` 里，界面接在后面显示，这里不重复说。 */
 export const outputMessages = {
-  stopped: '已停止，没有扣费。',
-  neverSent: '这次没有发出去，没有扣费。',
+  stopped: '已停止。',
+  neverSent: '这次没有发出去。',
   unconfirmed: '发出去了，但没有拿到结果，可能已扣费。请先核对，不要急着重做。',
   unsaved: '图已经做好，还没有存进素材文件夹。点「核对」再存一次，不会再扣费。',
   failed: '没有做出来，请稍后再试。',
-  recordMissing: '这一次的记录没有读出来，扣费以用量明细为准。',
+  recordMissing: '这一次的记录没有读出来。',
 } as const
 
 export type LiveState = { readonly status: 'queued'; readonly ahead: number } | { readonly status: 'running' }

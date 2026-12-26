@@ -1,0 +1,270 @@
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { PageHeader } from '../../app/PageHeader'
+import { CanvasBoard } from '../../pages/canvas/board/CanvasBoard'
+import { CanvasPage } from '../../pages/canvas/CanvasPage'
+import { EditImagePage } from '../../pages/canvas/EditImagePage'
+import { ImageGenerationPage } from '../../pages/canvas/GenerationPages'
+import { AllBoardsPage, AssetsPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
+import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
+import { UpscalePage } from '../../pages/canvas/UpscalePage'
+import type { AssistantState, CanvasFeatures, EditableImage, EditBackground, GenerationOptions } from '../../pages/canvas/types'
+import { Button } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import type { ToastMessage } from '../../ui/Toast'
+import { createCanvasController, type CanvasController, type CanvasViewState } from './canvas/canvas-controller'
+import {
+  blankPicture, latestKitOutputs, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems,
+} from './canvas/canvas-mapping'
+import type {} from './canvas/domains'
+import { defineHostPage, type HostPageProps } from './define'
+
+/** 没读到开关之前什么入口都不给，免得闪一下又没了。 */
+const nothingReady: CanvasFeatures = { image: false, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false }
+const noAssistant: AssistantState = { status: 'idle', items: [] }
+const noBackgrounds: readonly EditBackground[] = []
+const recentPictures = 8
+
+function doNothing() {}
+
+function CanvasNotice({ text, detail, actionLabel, onAction }: { text: string; detail?: string; actionLabel?: string; onAction?(): void }) {
+  return (
+    <div className="canvas-section">
+      <PageHeader title="无限画布" />
+      <div className="canvas-nothing" role="status"><Icon name="frame" size={34} /><b>{text}</b>{detail && <span>{detail}</span>}{actionLabel && <Button variant="primary" onClick={onAction}>{actionLabel}</Button>}</div>
+    </div>
+  )
+}
+
+interface CanvasScreenProps {
+  controller: CanvasController
+  state: CanvasViewState
+  navigate: HostPageProps['navigate']
+  notify(message: ToastMessage): void
+}
+
+/** 右边那一页。每次画的时候才去要这一页看得见的图。 */
+function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps): ReactNode {
+  const { picture } = controller
+  const now = new Date()
+  const { section, overview, turns } = state
+  const features: CanvasFeatures = overview?.features ?? nothingReady
+  const cropped = useRef(false)
+  const options: GenerationOptions = {
+    block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : undefined,
+    onRecharge: () => navigate('recharge'),
+    onChooseFolder: () => navigate('settings'),
+    image: state.options.image,
+    video: state.options.video,
+    selections: state.selections,
+    onSelectionChange: controller.select,
+  }
+
+  function editable(assetId: string | undefined): EditableImage | undefined {
+    if (assetId === undefined) return undefined
+    const { width, height } = controller.describePicture(assetId) ?? { width: 1024, height: 1024 }
+    return { id: assetId, url: picture(assetId, 'preview') ?? picture(assetId) ?? blankPicture, width, height }
+  }
+
+  switch (section) {
+    case 'board': {
+      const { board } = state
+      if (!board) return null
+      return (
+        <CanvasBoard
+          key={board.key}
+          features={features}
+          name={board.name}
+          history={controller.paintBoard(board.history)}
+          onHistoryChange={controller.board.update}
+          prompt={board.prompt}
+          onPromptChange={controller.board.setPrompt}
+          options={options}
+          submitting={state.submitting}
+          saveProblem={board.saveProblem}
+          assistantOpen={false}
+          assistant={{ state: noAssistant, provider: { name: '', logo: 'openai' }, onAsk: doNothing, onAdd: doNothing, onGenerate: doNothing }}
+          onAssistantToggle={doNothing}
+          onRetrySave={() => void controller.board.retrySave()}
+          onRename={(name) => void controller.board.rename(name)}
+          onDuplicate={() => void controller.board.duplicate()}
+          onSaveTemplate={() => void controller.board.saveTemplate()}
+          onDelete={() => void controller.board.remove()}
+          onGenerate={(request) => void controller.board.generate(request)}
+          onRetryNode={(id) => void controller.board.retryNode(id)}
+          onCheckNode={(id) => void controller.board.checkNode(id)}
+          onImport={(files, center) => void controller.board.importPictures(files, center)}
+          onEditImage={controller.edit.open}
+          onUpscaleImage={controller.upscale.choose}
+          onExport={(ids) => void controller.board.exportPictures(ids)}
+          onNotify={notify}
+        />
+      )
+    }
+    case 'image':
+      return (
+        <ImageGenerationPage
+          features={features}
+          turns={toGenerationTurns(turns.image, picture)}
+          options={options}
+          prompt={{
+            text: state.prompt,
+            references: state.references.map(({ assetId, title }) => ({ id: assetId, name: title, url: picture(assetId) ?? blankPicture })),
+            submitting: state.submitting,
+            onTextChange: controller.image.setPrompt,
+            onAddReference: () => void controller.image.addReference(),
+            onRemoveReference: controller.image.removeReference,
+            onSubmit: () => void controller.image.submit(),
+          }}
+          actions={{
+            onRegenerate: (turnId) => void controller.image.regenerate(turnId),
+            onRetry: (turnId, outputId) => void controller.image.retry(turnId, outputId),
+            onStop: (turnId) => void controller.image.stop(turnId),
+            onCheck: (turnId, outputId) => void controller.image.check(turnId, outputId),
+          }}
+          onAddToBoard={(id) => void controller.image.addToBoard(id)}
+          onEdit={controller.image.edit}
+          onUpscale={controller.image.upscale}
+          onDownload={(id) => void controller.image.download(id)}
+        />
+      )
+    case 'edit': {
+      const { rootId, currentId, tool, local, cutout } = state.edit
+      const versions = rootId === undefined ? [] : listVersions(rootId, turns.edit, local)
+      return (
+        <EditImagePage
+          key={currentId ?? 'none'}
+          features={features}
+          image={editable(currentId)}
+          versions={currentId === undefined ? [] : toImageVersions(versions, currentId, picture)}
+          currentVersionId={currentId}
+          backgrounds={noBackgrounds}
+          options={options}
+          submitting={state.submitting}
+          outputs={pendingEdits(turns.edit, versions).map((output) => toGenerationOutput(output, picture))}
+          cutout={cutout}
+          start={{ tool }}
+          onPickImage={() => void controller.edit.pick()}
+          onStop={() => void controller.edit.stop()}
+          onRetry={(id) => void controller.edit.retry(id)}
+          onCheck={(id) => void controller.edit.check(id)}
+          onSubmit={(request) => void controller.edit.submit(request)}
+          onCrop={(box) => {
+            cropped.current = true
+            void controller.edit.crop(box)
+          }}
+          onUndo={controller.edit.undo}
+          onOpenVersion={controller.edit.openVersion}
+          onAddToBoard={() => void controller.edit.addToBoard()}
+          onDownload={() => void controller.edit.download()}
+          onNotify={(message) => {
+            // 裁好的已经是新的一版，「撤销」要回到上一版，不只是把框去掉。
+            const undoCrop = cropped.current ? controller.edit.undo : undefined
+            cropped.current = false
+            notify(undoCrop && message.onAction ? { ...message, onAction: () => { message.onAction?.(); undoCrop() } } : message)
+          }}
+        />
+      )
+    }
+    case 'kit': {
+      const { productId, styleId } = state.kit
+      return (
+        <ProductKitPage
+          productUrl={productId && (picture(productId) ?? blankPicture)}
+          styleUrl={styleId && (picture(styleId) ?? blankPicture)}
+          items={toKitItems(latestKitOutputs(turns.kit, productId), picture)}
+          options={options}
+          submitting={state.submitting}
+          onPickPicture={(slot) => void controller.kit.pick(slot)}
+          onGenerate={(items) => void controller.kit.generate(items)}
+          onEdit={controller.kit.edit}
+          onDownload={(id) => void controller.kit.download(id)}
+          onAddToBoard={() => void controller.kit.addToBoard()}
+          onDownloadAll={() => void controller.kit.downloadAll()}
+          onCheck={(id) => void controller.kit.check(id)}
+        />
+      )
+    }
+    case 'upscale': {
+      const { assetId, enlargedId, running, problem } = state.upscale
+      return (
+        <UpscalePage
+          image={editable(assetId)}
+          enlargedUrl={picture(enlargedId, 'preview')}
+          recent={state.assets.filter(({ kind }) => kind === 'image').slice(0, recentPictures).map((asset) => ({ id: asset.assetId, url: picture(asset.assetId) ?? blankPicture }))}
+          running={running}
+          problem={problem}
+          onPickImage={() => void controller.upscale.pick()}
+          onChoose={controller.upscale.choose}
+          onUpscale={(factor) => void controller.upscale.start(factor)}
+        />
+      )
+    }
+    case 'assets':
+      return (
+        <AssetsPage
+          kinds={['image']}
+          assets={toCanvasAssets(state.assets, state.openAssetId, picture, now)}
+          openId={state.openAssetId}
+          onOpen={controller.assets.open}
+          onUpload={() => void controller.assets.upload()}
+          onAddToBoard={(id) => void controller.assets.addToBoard(id)}
+          onEdit={controller.assets.edit}
+          onDownload={(id) => void controller.assets.download(id)}
+          onDelete={(id) => void controller.assets.remove(id)}
+        />
+      )
+    case 'templates': {
+      const { featured, mine } = toCanvasTemplates(state.templates, picture, now)
+      return <TemplatesPage featured={featured} templates={mine} onUse={(id) => void controller.templates.use(id)} onSaveCurrent={() => void controller.templates.saveCurrent()} />
+    }
+    // 视频、提示词库还没接，左栏里没有它们的入口。
+    default:
+      return <AllBoardsPage boards={toCanvasEntries(state.projects, state.classic, picture, now)} onNew={controller.board.create} onOpen={controller.board.open} />
+  }
+}
+
+export function CanvasHostPage({ domains, signedIn, showToast, navigate }: HostPageProps<'canvas'>) {
+  const toast = useRef(showToast)
+  useEffect(() => { toast.current = showToast })
+  const [controller] = useState(() => createCanvasController({ notify: (message) => toast.current(message) }))
+  const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
+  const { canvas } = domains
+
+  useEffect(() => signedIn ? controller.connect(canvas) : undefined, [controller, canvas, signedIn])
+  useEffect(() => {
+    const update = () => controller.setOnline(navigator.onLine !== false)
+    // 关窗口、切到别的程序时，不等那一小会儿了，马上存。
+    window.addEventListener('online', update)
+    window.addEventListener('offline', update)
+    window.addEventListener('blur', controller.flush)
+    window.addEventListener('pagehide', controller.flush)
+    return () => {
+      window.removeEventListener('online', update)
+      window.removeEventListener('offline', update)
+      window.removeEventListener('blur', controller.flush)
+      window.removeEventListener('pagehide', controller.flush)
+    }
+  }, [controller])
+
+  let content: ReactNode
+  if (!signedIn) content = <CanvasNotice text="登录后使用无限画布" detail="画布和图片按账号分开保存" />
+  else if (state.problem !== undefined) content = <CanvasNotice text={state.problem} actionLabel="重试" onAction={controller.retry} />
+  else if (!state.overview) content = null
+  else content = <CanvasScreen controller={controller} state={state} navigate={navigate} notify={showToast} />
+
+  return (
+    <CanvasPage
+      back={{ label: '首页', onBack: () => navigate('home') }}
+      section={state.section}
+      features={state.overview?.features ?? nothingReady}
+      boardId={state.board?.projectId}
+      boards={toCanvasEntries(state.projects, state.classic, controller.picture, new Date(), state.section === 'all' ? undefined : 3)}
+      onOpen={controller.open}
+      onOpenBoard={controller.board.open}
+    >
+      {content}
+    </CanvasPage>
+  )
+}
+
+export const canvasPage = defineHostPage({ id: 'canvas', requires: ['canvas'], entry: { label: '无限画布', icon: 'brush' }, insideApp: true, Page: CanvasHostPage })

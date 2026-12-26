@@ -1,0 +1,98 @@
+import type { CanvasAssetImage, CanvasAssetImageSize } from '../../../../core/canvas-contract'
+
+const together = 3
+const announceDelay = 30
+const kept: Readonly<Record<CanvasAssetImageSize, number>> = { thumbnail: 1_200, preview: 60 }
+
+export interface CanvasPictures {
+  /** 有就给；没有就排队去取，取回来会通知界面再画一遍。 */
+  get(assetId: string | undefined, size: CanvasAssetImageSize): CanvasAssetImage | undefined
+  /** 等它取回来。取不到回 null。 */
+  load(assetId: string, size: CanvasAssetImageSize): Promise<CanvasAssetImage | null>
+  /** 没取到的那几张再试一次，例如硬盘重新插上以后。 */
+  retryMissing(): void
+}
+
+/**
+ * 界面拿不到文件，图都要向主进程要。同一张只要一次，一起要的不超过三张，
+ * 五百格的画布打开时才不会把主进程堵住。
+ */
+export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasAssetImageSize) => Promise<CanvasAssetImage | null>, changed: () => void): CanvasPictures {
+  const images = { thumbnail: new Map<string, CanvasAssetImage>(), preview: new Map<string, CanvasAssetImage>() }
+  const loading = new Map<string, Promise<CanvasAssetImage | null>>()
+  const missing = new Set<string>()
+  const waiting: (() => void)[] = []
+  let running = 0
+  let announcing = false
+
+  /** 一口气回来好几张的，合起来只叫界面画一遍。 */
+  function announce(): void {
+    if (announcing) return
+    announcing = true
+    setTimeout(() => {
+      announcing = false
+      changed()
+    }, announceDelay)
+  }
+
+  async function takeTurn(): Promise<void> {
+    if (running >= together) await new Promise<void>((resolve) => { waiting.push(resolve) })
+    else running += 1
+  }
+
+  function giveTurn(): void {
+    const next = waiting.shift()
+    if (next) next()
+    else running -= 1
+  }
+
+  function keep(size: CanvasAssetImageSize, image: CanvasAssetImage): void {
+    const store = images[size]
+    store.set(image.assetId, image)
+    const oldest = store.keys().next()
+    if (store.size > kept[size] && !oldest.done) store.delete(oldest.value)
+  }
+
+  function load(assetId: string, size: CanvasAssetImageSize): Promise<CanvasAssetImage | null> {
+    const known = images[size].get(assetId)
+    if (known) return Promise.resolve(known)
+    const key = `${size}:${assetId}`
+    const started = loading.get(key)
+    if (started) return started
+    const work = (async () => {
+      await takeTurn()
+      try {
+        const image = await fetchImage(assetId, size)
+        if (image) keep(size, image)
+        else missing.add(key)
+        return image
+      } catch {
+        missing.add(key)
+        return null
+      } finally {
+        loading.delete(key)
+        giveTurn()
+        announce()
+      }
+    })()
+    loading.set(key, work)
+    return work
+  }
+
+  return {
+    get(assetId, size) {
+      if (assetId === undefined) return undefined
+      const image = images[size].get(assetId)
+      if (image) {
+        // 刚用过的排到最后面，最先丢的才是很久没看的。
+        images[size].delete(assetId)
+        images[size].set(assetId, image)
+        return image
+      }
+      if (!missing.has(`${size}:${assetId}`)) void load(assetId, size)
+      return undefined
+    },
+    load,
+    retryMissing: () => missing.clear(),
+  }
+}

@@ -13,7 +13,7 @@ import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import { createCanvasGeneration, type CanvasAccount, type NewOutput, type NewTurn } from './canvas-generation'
 import { createCanvasLibrary, maximumPictureBytes, type CanvasPicture } from './canvas-library'
-import { buildGenerationOptions, createCanvasModels, resolveCanvasSize, type CanvasImageModel, type CanvasModelSource } from './canvas-models'
+import { buildGenerationOptions, createCanvasModels, resolveCanvasSize, resolveMatchingSize, type CanvasImageModel, type CanvasModelSource } from './canvas-models'
 import type { CanvasPictureSender } from './canvas-picture-sender'
 import { cropPixels, encodePng, normalizeCrop, removePlainBackground } from './canvas-pixels'
 import { buildEditPlan, buildKitPlan, describeRecipe, requiredTask, type CanvasPictureDecoder, type PicturePlan } from './canvas-recipes'
@@ -456,10 +456,13 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (projectId) await boards.open(account.folder, projectId)
       const model = await requireModel(account, input.modelId, referenceAssetIds.length ? 'edit' : 'image')
       const resolution = requireResolution(model, input.resolution)
-      const ratio = model.automaticRatio ? null : input.ratio ?? '1:1'
-      const size = ratio === null ? undefined : resolveCanvasSize(ratio) ?? undefined
+      const pictures = await readAll(account, referenceAssetIds)
+      // 带了参考图又没选比例，就照第一张的形状做，不强行裁成方的。
+      const shape = input.ratio === undefined ? pictures[0] : undefined
+      const ratio = model.automaticRatio || shape ? null : input.ratio ?? '1:1'
+      const size = shape && !model.automaticRatio ? resolveMatchingSize(model, shape.width, shape.height, resolution) : ratio === null ? undefined : resolveCanvasSize(ratio) ?? undefined
       if (ratio !== null && !size) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个比例，请换一个再试。')
-      const sources = (await readAll(account, referenceAssetIds)).map(({ bytes }) => bytes)
+      const sources = pictures.map(({ bytes }) => bytes)
       return begin(account, {
         turn: { turnId: clientRequestId, place, projectId: projectId ?? null, prompt, ratio, resolution: resolution ?? null, referenceAssetIds },
         model, startNew: input.startNew === true, retryOutputId: input.retryOutputId,

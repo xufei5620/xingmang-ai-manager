@@ -199,6 +199,17 @@ describe('canvas service: generating pictures', () => {
     expect(contents[1].equals(await solidPng(10, 10, [9, 9, 9, 255]))).toBe(true)
   })
 
+  it('keeps the shape of the first reference when no ratio was chosen', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '横的', bytes: await solidPng(32, 16) }))
+    const turn = dataOf(await service.generateImages(draw({ ratio: undefined, referenceAssetIds: [assetId] })))
+    expect(turn.ratio).toBeUndefined()
+    await fixture.idle(host)
+    const [width, height] = String((fixture.relay.mock.calls[0][1]!.body as FormData).get('size')).split('x').map(Number)
+    expect(width / height).toBeCloseTo(2, 1)
+  })
+
   it('refuses an unknown model or ratio before anything is registered', async () => {
     const fixture = await canvasServiceFixture()
     const { service } = fixture.open()

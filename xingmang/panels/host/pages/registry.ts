@@ -41,6 +41,7 @@
 // 插件和技能（skills）
 
 // 画布（canvas）
+export { canvasPage } from './CanvasPage'
 
 // 智能编程（coding）
 
