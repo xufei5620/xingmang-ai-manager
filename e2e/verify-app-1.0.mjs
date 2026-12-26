@@ -95,6 +95,9 @@ async function prepareSandbox(theme = 'light') {
   const workspace = path.join(userHome, 'projects')
   await fs.mkdir(workspace, { recursive: true })
   await fs.mkdir(userData, { recursive: true })
+  const attachedFile = path.join(workspace, '报名名单.txt')
+  const exportedFile = path.join(workspace, '导出的对话.md')
+  await fs.writeFile(attachedFile, '张三\n李四\n', 'utf8')
   await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({
     version: 2,
     workspace,
@@ -136,7 +139,7 @@ async function prepareSandbox(theme = 'light') {
       projectRoot,
       balance: 25,
       packageSite: 'xm',
-      ...(tools ? { chatAnswer, chatFrameDelayMs: 60, chooseFolder: workspace } : {}),
+      ...(tools ? { chatAnswer, chatFrameDelayMs: 60, chooseFolder: workspace, chooseFile: attachedFile, saveFile: exportedFile } : {}),
       entry: path.join(projectRoot, 'dist-electron/platform/entry.js'),
       catalog: path.join(projectRoot, 'dist-electron/catalog.js'),
     }),
@@ -148,7 +151,7 @@ async function prepareSandbox(theme = 'light') {
     if (/^(ANTHROPIC|CLAUDE|OPENAI)/.test(key)) delete env[key]
   }
   if (process.platform === 'linux' && !env.LANG && !env.LC_ALL) env.LANG = 'C.UTF-8'
-  return { sandbox, userData, env }
+  return { sandbox, userData, env, exportedFile }
 }
 
 function evaluateInMain(label, body, argument) {
@@ -212,6 +215,68 @@ async function chatFromHome(providerName) {
   const text = await capture(`answer-${providerName}`)
   assert.ok(text.includes(chatQuestion))
   assert.ok(text.includes(answered))
+}
+
+// 带一个附件发出去，再到历史对话里改名、置顶、导出、从列表移除。
+async function verifyAttachmentAndHistory(exportedFile) {
+  await mainWindow.getByRole('button', { name: '首页', exact: true }).first().click({ timeout: stepBudgetMs })
+  await mainWindow.getByRole('button', { name: '添加内容' }).click({ timeout: stepBudgetMs })
+  await mainWindow.getByText(/^上传/).click({ timeout: stepBudgetMs })
+  await mainWindow.getByRole('button', { name: '移除 报名名单.txt' }).waitFor({ state: 'visible', timeout: stepBudgetMs })
+  await capture('home-attachment')
+  await chatFromHome('Codex')
+  assert.ok((await capture('answer-attachment')).includes('报名名单.txt'))
+
+  await mainWindow.getByRole('button', { name: '历史对话', exact: true }).first().click({ timeout: stepBudgetMs })
+  const more = mainWindow.getByRole('button', { name: /，更多$/ }).first()
+  async function chooseInMenu(label) {
+    await more.click({ timeout: stepBudgetMs })
+    await mainWindow.locator('.xm-menu-row').filter({ hasText: label }).click({ timeout: stepBudgetMs })
+  }
+  await more.waitFor({ state: 'visible', timeout: stepBudgetMs })
+  const before = await mainWindow.locator('.history-more').count()
+  await capture('history')
+  await chooseInMenu('重命名')
+  await mainWindow.getByRole('textbox', { name: '对话名称' }).fill('活动名单')
+  await mainWindow.keyboard.press('Enter')
+  await mainWindow.locator('.history-open').filter({ hasText: '活动名单' }).waitFor({ state: 'visible', timeout: stepBudgetMs })
+  await chooseInMenu('置顶')
+  await more.click({ timeout: stepBudgetMs })
+  await mainWindow.locator('.xm-menu-row').filter({ hasText: '取消置顶' }).waitFor({ state: 'visible', timeout: stepBudgetMs })
+  await capture('history-menu')
+  await mainWindow.locator('.xm-menu-row').filter({ hasText: '导出对话' }).click({ timeout: stepBudgetMs })
+  await waitForFile(exportedFile)
+  assert.ok((await fs.readFile(exportedFile, 'utf8')).includes('写代码、改文件、整理资料'))
+  await chooseInMenu('从列表移除')
+  await capture('history-remove')
+  await mainWindow.getByRole('button', { name: '移除', exact: true }).click({ timeout: stepBudgetMs })
+  await mainWindow.locator('.history-open').filter({ hasText: '活动名单' }).waitFor({ state: 'detached', timeout: stepBudgetMs })
+  assert.equal(await mainWindow.locator('.history-more').count(), before - 1)
+}
+
+async function waitForFile(filePath) {
+  const deadline = Date.now() + 15_000
+  while (!existsSync(filePath)) {
+    if (Date.now() > deadline) throw new Error('对话没有导出来')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
+// 设置逐页打开，哪一页都不许停在读取中或报错。
+async function verifySettings() {
+  await mainWindow.getByRole('button', { name: /的账号$/ }).click({ timeout: stepBudgetMs })
+  await capture('account-menu')
+  await mainWindow.getByText('设置', { exact: true }).first().click({ timeout: stepBudgetMs })
+  const dialog = mainWindow.getByRole('dialog')
+  await dialog.waitFor({ state: 'visible', timeout: stepBudgetMs })
+  const pages = await dialog.locator('nav button').allInnerTexts()
+  assert.ok(pages.length > 1)
+  for (const [index, name] of pages.entries()) {
+    await dialog.locator('nav button').nth(index).click({ timeout: stepBudgetMs })
+    await capture(`settings-${name.trim().split('\n').at(-1)}`)
+  }
+  await mainWindow.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'detached', timeout: stepBudgetMs })
 }
 
 // 界面报上来整个画不出来：换成兜底页，点「重新加载」回到首页；紧接着又坏一次，直接摆出客服二维码。
@@ -395,6 +460,20 @@ async function main() {
         throw error
       })
     }
+
+    if (tools) {
+      progress('attaching a file and using the history page')
+      await withDeadline('attachment and history', 180_000, () => verifyAttachmentAndHistory(sandbox.exportedFile)).catch(async (error) => {
+        await capture('failed-history').catch(() => undefined)
+        throw error
+      })
+    }
+
+    progress('opening every settings page')
+    await withDeadline('settings', 120_000, verifySettings).catch(async (error) => {
+      await capture('failed-settings').catch(() => undefined)
+      throw error
+    })
 
     progress('verifying the page shown when the whole interface cannot load')
     await withDeadline('recovery page', 120_000, verifyRecoveryPage).catch(async (error) => {
