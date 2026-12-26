@@ -17,9 +17,9 @@ export interface UiSavedAccountAvatar {
   readonly avatar: UiAvatar
 }
 
-/** 旧界面存在 localStorage 里、键以 `xingmang-v2-avatar:` 开头的那几条，原样交过来。 */
+/** 旧界面存在 localStorage 里、名字以 `xingmang-v2-avatar:` 开头的那几条，原样交过来。 */
 export interface UiLegacyAvatarEntry {
-  readonly key: string
+  readonly name: string
   readonly value: string
 }
 
@@ -34,7 +34,7 @@ export interface UiAvatarChangedEvent {
   readonly avatar: UiAvatar
 }
 
-/** 头像只存在本机，按站点和账号分开，不上传。 */
+/** 头像只存在本机，按账号分开，不上传。 */
 export interface AvatarDomainService {
   getAvatar(): Promise<UiResult<UiAvatar, UiAvatarErrorCode>>
   /** 照片由界面裁成 256 × 256 的 PNG 再交过来，主进程重新压一遍才存；回来的是存下的那一份。 */

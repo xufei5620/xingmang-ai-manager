@@ -859,6 +859,8 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:account.reauthenticate': validateReauthenticate,
   'xingmang-ui:account.getRememberedLogin': assertNoArgs,
   'xingmang-ui:account.clearRememberedLogin': assertNoArgs,
+  'xingmang-ui:account.copyResetTemporaryPassword': assertNoArgs,
+  'xingmang-ui:account.cancelTwoFactorLogin': assertNoArgs,
   'xingmang-ui:account.sendRegistrationCode': validateEmailCode,
   'xingmang-ui:account.register': validateRegister,
   'xingmang-ui:account.sendPasswordResetCode': validateEmailCode,

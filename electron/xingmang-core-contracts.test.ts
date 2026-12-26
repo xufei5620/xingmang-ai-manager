@@ -580,7 +580,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.firstRun).map((m) => `firstRun.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(117)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(119)
     expect(Object.keys(backend.taskRollback)).toHaveLength(10)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)

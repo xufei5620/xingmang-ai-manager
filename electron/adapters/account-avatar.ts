@@ -170,7 +170,7 @@ export function createAvatarStore(options: AvatarStoreOptions): AvatarStore {
     importLegacy: (entries) => run(async () => {
       let imported = 0
       for (const entry of entries) {
-        const legacy = parseLegacyAvatar(entry.key, entry.value, allowedOrigins)
+        const legacy = parseLegacyAvatar(entry.name, entry.value, allowedOrigins)
         if (!legacy) continue
         const id = savedAccountId(legacy.owner.origin, legacy.owner.userId)
         // 在 1.0 里设过的（包括改回首字）不能被旧的盖回去，所以重复带多少次都一样。

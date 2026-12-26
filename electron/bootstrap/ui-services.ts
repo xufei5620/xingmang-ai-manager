@@ -205,6 +205,8 @@ export function createUnsupportedAccountService(): AccountDomainService {
     reauthenticate: () => unsupportedResult(),
     getRememberedLogin: () => unsupportedResult(),
     clearRememberedLogin: () => unsupportedResult(),
+    copyResetTemporaryPassword: () => unsupportedResult(),
+    cancelTwoFactorLogin: () => unsupportedResult(),
     sendRegistrationCode: () => unsupportedResult(),
     register: () => unsupportedResult(),
     sendPasswordResetCode: () => unsupportedResult(),

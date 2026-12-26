@@ -318,6 +318,8 @@ export interface AccountDomainService {
   getSession(): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
   login(input: AccountLoginInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
   submitTwoFactorCode(input: AccountTwoFactorInput): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
+  /** 输验证码那一页点了返回。登录着别的账号时，那个账号照旧在线。 */
+  cancelTwoFactorLogin(): Promise<UiResult<{ readonly cancelled: true }, AccountErrorCode>>
   reauthenticate(input: AccountReauthenticateInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
   getRememberedLogin(): Promise<UiResult<AccountRememberedLoginSnapshot, AccountErrorCode>>
   clearRememberedLogin(): Promise<UiResult<{ readonly cleared: true }, AccountErrorCode>>
@@ -325,6 +327,8 @@ export interface AccountDomainService {
   register(input: AccountRegisterInput): Promise<UiResult<AccountRegisterResult, AccountErrorCode>>
   sendPasswordResetCode(input: AccountEmailCodeInput): Promise<UiResult<AccountCodeSentResult, AccountErrorCode>>
   resetPassword(input: AccountResetPasswordInput): Promise<UiResult<AccountResetPasswordResult, AccountErrorCode>>
+  /** 新密码没设上、账号眼下只认临时密码时，由主进程写进剪贴板，界面拿不到它。 */
+  copyResetTemporaryPassword(): Promise<UiResult<{ readonly copied: true }, AccountErrorCode>>
   listSavedAccounts(): Promise<UiResult<readonly AccountSavedEntry[], AccountErrorCode>>
   switchSavedAccount(input: AccountSwitchSavedInput): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
   removeSavedAccount(input: AccountRemoveSavedInput): Promise<UiResult<{ readonly removed: true }, AccountErrorCode>>

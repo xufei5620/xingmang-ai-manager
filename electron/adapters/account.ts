@@ -991,7 +991,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
 
   /**
    * 找回密码后新密码没设上、账号眼下只认那串临时密码时，让客户能把它拿走。由主进程直接写进剪贴板，
-   * 界面自始至终拿不到它；账号契约里没有这一项，宿主另接一条专用入口。
+   * 界面自始至终拿不到它。
    */
   async function copyResetTemporaryPassword(): Promise<AccountResult<{ readonly copied: true }>> {
     try {
@@ -1008,6 +1008,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   }
 
   const service = {
+    cancelTwoFactorLogin,
+    copyResetTemporaryPassword,
+
     async getCapabilities(): Promise<AccountResult<AccountCapabilitiesSnapshot>> {
       try {
         assertNotDisposed()
@@ -1844,8 +1847,6 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
 
   return {
     service,
-    cancelTwoFactorLogin,
-    copyResetTemporaryPassword,
     onSessionChanged,
     dispose,
   }

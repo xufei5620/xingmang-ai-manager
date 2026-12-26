@@ -36,7 +36,7 @@ const url = (bytes: Buffer) => `data:image/png;base64,${bytes.toString('base64')
 const picture = (bytes: Buffer): UiAvatar => ({ kind: 'image', imageUrl: url(bytes) })
 const rebuilt = picture(png(99))
 const legacyEntry = (owner: AvatarOwner, bytes: Buffer) => ({
-  key: avatarStorageKey(owner),
+  name: avatarStorageKey(owner),
   value: JSON.stringify({ version: 1, dataUrl: url(bytes), updatedAt: '2026-10-01T00:00:00.000Z' }),
 })
 
@@ -150,15 +150,15 @@ describe('account avatar', () => {
     it('skips damaged entries and other sites without losing the good ones', async () => {
       const good = legacyEntry(lin, png(1))
       const entries = [
-        { key: good.key, value: '{' },
-        { key: 'xingmang-v2-theme', value: good.value },
-        { key: `xingmang-v2-avatar:${encodeURIComponent('https://example.com')}:7`, value: good.value },
-        { key: 'xingmang-v2-avatar:%E0%A4%A:7', value: good.value },
+        { name: good.name, value: '{' },
+        { name: 'xingmang-v2-theme', value: good.value },
+        { name: `xingmang-v2-avatar:${encodeURIComponent('https://example.com')}:7`, value: good.value },
+        { name: 'xingmang-v2-avatar:%E0%A4%A:7', value: good.value },
         good,
       ]
       await expect(create().importLegacy(entries)).resolves.toEqual({ imported: 1, skipped: 4 })
       await expect(fs.readdir(directory)).resolves.toEqual([path.basename(fileOf(lin))])
-      expect(parseLegacyAvatar(good.key, good.value, [])).toBeNull()
+      expect(parseLegacyAvatar(good.name, good.value, [])).toBeNull()
     })
   })
 

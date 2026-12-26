@@ -346,6 +346,8 @@ describe('ui-services bootstrap host', () => {
       account.reauthenticate({ loginPassword: 'p' }),
       account.getRememberedLogin(),
       account.clearRememberedLogin(),
+      account.copyResetTemporaryPassword(),
+      account.cancelTwoFactorLogin(),
       account.sendRegistrationCode({ email: 'u@example.test' }),
       account.register({ username: 'u', email: 'u@example.test', registerPassword: 'p' }),
       account.sendPasswordResetCode({ email: 'u@example.test' }),

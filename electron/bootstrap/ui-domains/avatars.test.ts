@@ -67,7 +67,7 @@ describe('avatars domain', () => {
 
   it('refuses missing, extra and oversized fields', () => {
     const { setAvatar, listSavedAvatars, importLegacyAvatars } = avatarsDomain.methods
-    const entry = { key: 'k', value: 'v' }
+    const entry = { name: 'k', value: 'v' }
     expect(setAvatar.input({ kind: 'initial' })).toEqual({ kind: 'initial' })
     expect(listSavedAvatars.input({ savedAccountIds: [linId] })).toEqual({ savedAccountIds: [linId] })
     expect(importLegacyAvatars.input({ entries: [entry] })).toEqual({ entries: [entry] })
@@ -79,10 +79,10 @@ describe('avatars domain', () => {
       () => listSavedAvatars.input({ savedAccountIds: Array(17).fill(linId) }),
       () => listSavedAvatars.input({ savedAccountIds: [], extra: 1 }),
       () => importLegacyAvatars.input({}),
-      () => importLegacyAvatars.input({ entries: [{ key: 'k' }] }),
+      () => importLegacyAvatars.input({ entries: [{ name: 'k' }] }),
       () => importLegacyAvatars.input({ entries: [{ ...entry, path: '/' }] }),
       () => importLegacyAvatars.input({ entries: Array(65).fill(entry) }),
-      () => importLegacyAvatars.input({ entries: [{ key: 'k', value: 'v'.repeat(600 * 1024) }] }),
+      () => importLegacyAvatars.input({ entries: [{ name: 'k', value: 'v'.repeat(600 * 1024) }] }),
     ]) expect(refused).toThrow()
   })
 })

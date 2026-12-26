@@ -39,8 +39,8 @@ export const avatarsDomain = defineUiDomain<AvatarDomainService>()({
         if (!Array.isArray(entries) || entries.length > maximumLegacyEntries) fail('旧头像格式错误')
         return {
           entries: entries.map((entry: unknown) => {
-            const { key, value: content } = requirePlainObject(entry, ['key', 'value'], '旧头像')
-            return { key: requireLegacyText(key, maximumLegacyKeyLength), value: requireLegacyText(content, maximumLegacyValueLength) }
+            const { name, value: content } = requirePlainObject(entry, ['name', 'value'], '旧头像')
+            return { name: requireLegacyText(name, maximumLegacyKeyLength), value: requireLegacyText(content, maximumLegacyValueLength) }
           }),
         }
       },

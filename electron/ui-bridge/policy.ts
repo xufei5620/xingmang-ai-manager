@@ -24,6 +24,8 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:account.reauthenticate': { log: 'secret', account: 'none' },
   'xingmang-ui:account.getRememberedLogin': { log: 'secret', account: 'none' },
   'xingmang-ui:account.clearRememberedLogin': { log: 'normal', account: 'none' },
+  'xingmang-ui:account.copyResetTemporaryPassword': { log: 'normal', account: 'none' },
+  'xingmang-ui:account.cancelTwoFactorLogin': { log: 'normal', account: 'none' },
   'xingmang-ui:account.sendRegistrationCode': { log: 'secret', account: 'none' },
   'xingmang-ui:account.register': { log: 'secret', account: 'none' },
   'xingmang-ui:account.sendPasswordResetCode': { log: 'secret', account: 'none' },
