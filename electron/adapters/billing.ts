@@ -132,20 +132,44 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   }
 
   // 后端按编号决定实扣价，不能用下单前的重读偷偷替换用户看到的内容。
-  let catalogRead: object | undefined
+  type UiPlans = Awaited<ReturnType<typeof visiblePlans>>
+  type CatalogRead = { readonly lease: BillingLease; readonly promise: Promise<UiPlans> }
+  let catalogRead: CatalogRead | undefined
   let shown: { lease: BillingLease; plans: Map<number, string> } | undefined
-  async function showPlans(lease: BillingLease) {
-    const request = catalogRead = {}
-    const plans = await visiblePlans(lease)
-    check(lease)
-    if (catalogRead !== request) return plans
-    const entries = new Map(plans.map(plan => [plan.id, JSON.stringify(plan)]))
-    if (entries.size !== plans.length) {
-      shown = undefined
-      rejectChangedPlan()
+  async function showPlans(lease: BillingLease): Promise<UiPlans> {
+    const start = (async () => {
+      const plans = await visiblePlans(lease)
+      check(lease)
+      return plans
+    })()
+    const entry: CatalogRead = { lease, promise: start }
+    catalogRead = entry
+    void start.catch(() => {})
+
+    while (true) {
+      const activeEntry: CatalogRead | undefined = catalogRead
+      if (!activeEntry || activeEntry.lease.sessionRevision !== lease.sessionRevision) {
+        rejectBilling('ACCOUNT_SWITCHED')
+      }
+      try {
+        const plans: UiPlans = await activeEntry.promise
+        check(lease)
+        if (catalogRead !== activeEntry) continue
+        const entries = new Map(plans.map(plan => [plan.id, JSON.stringify(plan)]))
+        if (entries.size !== plans.length) {
+          shown = undefined
+          rejectChangedPlan()
+        }
+        if (activeEntry === entry) {
+          shown = { lease, plans: entries }
+        }
+        return plans.map(plan => ({ ...plan, supportedProviders: [...plan.supportedProviders] }))
+      } catch (cause) {
+        check(lease)
+        if (catalogRead !== activeEntry) continue
+        throw cause
+      }
     }
-    shown = { lease, plans: entries }
-    return plans
   }
   function checkPlan(seen: typeof shown, plan: Awaited<ReturnType<typeof visiblePlans>>[number]) {
     if (!seen || !scope.active(seen.lease) || seen !== shown || seen.plans.get(plan.id) !== JSON.stringify(plan)) {
@@ -418,7 +442,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   }
 
   function clear() {
-    catalogRead = shown = undefined
+    catalogRead = undefined
+    shown = undefined
     writing = pending = null
     subscriptionRead = undefined
     lastSubscription = undefined

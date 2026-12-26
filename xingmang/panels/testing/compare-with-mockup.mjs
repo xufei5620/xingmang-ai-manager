@@ -58,16 +58,23 @@ function readTexts() {
   const rows = []
   while (walker.nextNode()) {
     const node = walker.currentNode
-    const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim()
     const parent = node.parentElement
-    if (!text || !parent || parent.closest('script,style')) continue
-    const range = document.createRange()
-    range.selectNodeContents(node)
-    const box = range.getBoundingClientRect()
-    if (box.width < 1 || box.height < 1 || box.top >= innerHeight || box.left >= innerWidth || box.bottom <= 0) continue
-    const style = getComputedStyle(parent)
-    if (style.visibility === 'hidden') continue
-    rows.push({ text, x: box.x, y: box.y + box.height / 2, width: box.width, size: style.fontSize, weight: style.fontWeight, color: style.color })
+    if (!parent || parent.closest('script,style')) continue
+    // 界面稿给“…”单独包了一层，一句话成了三段；真实界面靠字体画引号，还是一段。两边都在引号处断开再比。
+    let start = 0
+    for (const piece of (node.textContent ?? '').split(/(“[^”]*”)/)) {
+      const range = document.createRange()
+      range.setStart(node, start)
+      range.setEnd(node, start + piece.length)
+      start += piece.length
+      const text = piece.replace(/\s+/g, ' ').trim()
+      if (!text) continue
+      const box = range.getBoundingClientRect()
+      if (box.width < 1 || box.height < 1 || box.top >= innerHeight || box.left >= innerWidth || box.bottom <= 0) continue
+      const style = getComputedStyle(parent)
+      if (style.visibility === 'hidden') continue
+      rows.push({ text, x: box.x, y: box.y + box.height / 2, width: box.width, size: style.fontSize, weight: style.fontWeight, color: style.color })
+    }
   }
   return rows
 }
