@@ -1,0 +1,1478 @@
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createNativeChatGuard } from '../guard'
+import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
+import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatGuardEvent } from '../types'
+import {
+  CODEX_PERMISSION_BOUNDARIES,
+  assessAppliedCodexPermission,
+  createCodexNativeChatAdapter,
+} from './adapter'
+import type { SpawnAppServerProcess } from '../../codex-remote-process'
+import { createTempWorkDir, writeFakeCodexCliScript, type FakeCodexScenario } from './fake-codex-app-server.test-support'
+
+const tempDirs: string[] = []
+const openServers: http.Server[] = []
+
+function trackTempDir(prefix: string): string {
+  const dir = createTempWorkDir(prefix)
+  tempDirs.push(dir)
+  return dir
+}
+
+function readJsonLines(filePath: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(filePath)) return []
+  return fs
+    .readFileSync(filePath, 'utf8')
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l) as Record<string, unknown>)
+}
+
+async function startMockResponsesUpstream(
+  handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void | Promise<void>,
+): Promise<string> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+    req.on('end', () => {
+      void handler(req, Buffer.concat(chunks).toString('utf8'), res)
+    })
+  })
+  openServers.push(server)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address() as { port: number }
+  return `http://127.0.0.1:${addr.port}/v1`
+}
+
+function makeAdapterForScenario(options: {
+  scenario: FakeCodexScenario
+  userHome?: string
+  codexHome?: string
+  realApiKey?: string
+  upstreamBaseUrl?: string
+  stopTimeoutMs?: number
+  closeGraceMs?: number
+  resolveAttachment?: NativeChatAttachmentResolver
+  getSensitiveValues?: () => readonly string[]
+}) {
+  const workDir = trackTempDir('xm-codex-cli-')
+  const logFile = path.join(workDir, 'fake-codex.log.jsonl')
+  const scriptPath = writeFakeCodexCliScript(workDir, logFile, options.scenario)
+  const userHome = options.userHome ?? trackTempDir('xm-codex-user-')
+  const realKey = options.realApiKey ?? 'sk-real-secret-upstream-key-999999'
+
+  const adapter = createCodexNativeChatAdapter({
+    userHome,
+    isPackaged: true,
+    allowLoopbackUpstream: true,
+    stopTimeoutMs: options.stopTimeoutMs ?? 500,
+    closeGraceMs: options.closeGraceMs ?? 200,
+    ...(options.resolveAttachment ? { resolveAttachment: options.resolveAttachment } : {}),
+    ...(options.getSensitiveValues ? { getSensitiveValues: options.getSensitiveValues } : {}),
+    env: {
+      PATH: process.env.PATH,
+      ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}),
+      OPENAI_API_KEY: realKey,
+    },
+    resolveCommand: async () => ({
+      executable: process.execPath,
+      argv: [scriptPath],
+    }),
+    resolveUpstream: async () => ({
+      baseUrl: options.upstreamBaseUrl ?? 'https://api.example.com/v1',
+      apiKey: realKey,
+      allowLoopbackUpstream: true,
+    }),
+  })
+
+  return { adapter, logFile, userHome, realKey }
+}
+
+afterEach(async () => {
+  await Promise.all(
+    openServers.splice(0).map((s) => new Promise<void>((resolve) => s.close(() => resolve()))),
+  )
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+describe('codex native-chat adapter + createNativeChatGuard integration', () => {
+  it('readOptions exposes ask/full-access only, honest boundaries, dynamic options, and TOOL_NOT_INSTALLED on missing CLI', async () => {
+    const userHome = trackTempDir('xm-codex-home-')
+    const { adapter } = makeAdapterForScenario({
+      userHome,
+      scenario: {
+        models: [
+          {
+            model: 'gpt-5-codex',
+            displayName: 'GPT-5 Codex',
+            isDefault: true,
+            inputModalities: ['text', 'image'],
+            defaultReasoningEffort: 'high',
+            supportedReasoningEfforts: [
+              { reasoningEffort: 'low' },
+              { reasoningEffort: 'high' },
+              { reasoningEffort: 'xhigh' },
+              { reasoningEffort: 'max' },
+            ],
+          },
+          {
+            model: 'o3-mini',
+            displayName: 'o3 Mini',
+            isDefault: false,
+            inputModalities: ['text'],
+            contextWindowTokens: 128000,
+            supportedReasoningEfforts: [],
+          },
+        ],
+        configModel: 'gpt-5-codex',
+        configEffort: 'high',
+      },
+    })
+
+    const guard = createNativeChatGuard(adapter)
+    const optsRes = await guard.readOptions({ projectFolder: userHome })
+    expect(optsRes.ok).toBe(true)
+    if (!optsRes.ok) return
+
+    expect(optsRes.data.providerId).toBe('codex')
+    expect(optsRes.data.permissionModes).toEqual(['ask', 'full-access'])
+    expect(optsRes.data.permissionModes).not.toContain('accept-edits')
+    expect(optsRes.data.permissionModes).not.toContain('auto')
+    expect(optsRes.data.defaultPermissionMode).toBe('ask')
+    expect(optsRes.data.interactionModeSupport).toEqual({
+      supported: true,
+      modes: ['default', 'plan'],
+      defaultMode: 'default',
+    })
+    expect(optsRes.data.supportsPlanMode).toBe(true)
+    expect(optsRes.data.contextWindowTokens).toBeNull()
+
+    expect(CODEX_PERMISSION_BOUNDARIES).toHaveLength(2)
+    for (const boundary of optsRes.data.permissionBoundaries ?? []) {
+      expect(boundary.readScope).toBe('unconstrained-machine')
+      expect(boundary.unconstrainedWarning).toBe(DEFAULT_UNCONSTRAINED_READ_WARNING)
+    }
+    expect(optsRes.data.permissionBoundaries?.find((b) => b.mode === 'ask')?.readScopeDescription).toContain('不会逐条弹窗')
+
+    const gpt5 = optsRes.data.models.find((m) => m.id === 'gpt-5-codex')
+    const o3 = optsRes.data.models.find((m) => m.id === 'o3-mini')
+    expect(gpt5?.supportsImages).toBe(true)
+    expect(gpt5?.contextWindowTokens).toBeNull()
+    expect(gpt5?.reasoningEfforts?.map((e) => e.id)).toEqual(['low', 'high', 'xhigh', 'max'])
+    expect(gpt5?.reasoningEfforts?.map((e) => e.displayName)).toEqual(['低', '高', '极高', '最高'])
+    expect(optsRes.data.effortOptions?.map((e) => e.displayName)).toEqual(['低', '高', '极高', '最高'])
+    expect(o3?.supportsImages).toBe(false)
+    expect(o3?.contextWindowTokens).toBe(128000)
+    expect(o3?.supportsReasoningEffort).toBe(false)
+
+    // Probe must NEVER write config.toml or auth.json into CODEX_HOME
+    expect(fs.existsSync(path.join(userHome, '.codex'))).toBe(false)
+    await guard.close()
+
+    // Missing CLI -> TOOL_NOT_INSTALLED
+    const missingAdapter = createCodexNativeChatAdapter({
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-missing' }),
+      resolveCommand: async () => {
+        throw new Error('未检测到 Codex CLI')
+      },
+    })
+    const missingGuard = createNativeChatGuard(missingAdapter)
+    const missingRes = await missingGuard.readOptions()
+    expect(missingRes.ok).toBe(false)
+    if (!missingRes.ok) {
+      expect(missingRes.error.code).toBe('TOOL_NOT_INSTALLED')
+      expect(missingRes.error.actionHint).toBe('install-tool')
+    }
+  })
+
+  it('runs full session + loopback HTTP SSE usage + plan/effort/resolved-image/skills + single-turn exclusion + idempotency without writing disk config', async () => {
+    const projectDir = trackTempDir('xm-codex-proj-')
+    const codexHome = trackTempDir('xm-codex-home-')
+    const trustedAssetDir = trackTempDir('xm-codex-trusted-assets-')
+    const trustedShotPath = path.join(trustedAssetDir, 'verified-shot.png')
+    fs.writeFileSync(trustedShotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    const fakeKey = 'sk-real-key-never-in-child-env-123456'
+
+    const upstreamUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(
+        'data: '
+        + JSON.stringify({
+          type: 'response.completed',
+          response: {
+            usage: {
+              input_tokens: 210,
+              input_tokens_details: { cached_tokens: 50 },
+              output_tokens: 42,
+              total_tokens: 252,
+            },
+          },
+        })
+        + '\n\n',
+      )
+      res.end()
+    })
+
+    const resolverSpy = vi.fn(async (att: import('../types').ChatMessageAttachmentInput) => {
+      if (att.attachmentId === 'att-1') {
+        return {
+          kind: 'image' as const,
+          mimeType: 'image/png' as const,
+          localPath: trustedShotPath,
+        }
+      }
+      return null
+    })
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      codexHome,
+      realApiKey: fakeKey,
+      upstreamBaseUrl: upstreamUrl,
+      resolveAttachment: resolverSpy,
+      scenario: {
+        hitGatewayOnTurn: true,
+        emitActionItem: true,
+        streamDeltas: [
+          { channel: 'reasoning', delta: 'step 1' },
+          { channel: 'text', delta: 'hello world' },
+        ],
+      },
+    })
+
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((evt) => events.push(evt))
+
+    const opened = await guard.openOrResumeSession({
+      projectFolder: projectDir,
+      modelId: 'gpt-5',
+      reasoningEffort: 'medium',
+      permissionMode: 'ask',
+      interactionMode: 'plan',
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sessionId = opened.data.nativeSessionId
+    expect(opened.data.permissionMode).toBe('ask')
+
+    const spoofedPath = path.join(projectDir, 'renderer-spoofed-shot.png')
+    const sendRes = await guard.sendMessage({
+      requestId: 'req-1',
+      nativeSessionId: sessionId,
+      text: 'inspect repo',
+      interactionMode: 'plan',
+      reasoningEffort: 'high',
+      skillIds: ['code-review', 'skill.helper', 'code-review'],
+      attachments: [
+        {
+          attachmentId: 'att-1',
+          name: 'shot.png',
+          kind: 'image',
+          sizeBytes: 100,
+          path: spoofedPath,
+        } as unknown as import('../types').ChatMessageAttachmentInput,
+      ],
+    })
+    expect(sendRes.ok).toBe(true)
+    expect(resolverSpy).toHaveBeenCalledTimes(1)
+
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed')).toBe(true))
+
+    // Idempotent replay of req-1 MUST NOT execute twice
+    const replayRes = await guard.sendMessage({
+      requestId: 'req-1',
+      nativeSessionId: sessionId,
+      text: 'inspect repo',
+    })
+    expect(replayRes.ok).toBe(true)
+    if (replayRes.ok && replayRes.data.accepted) {
+      expect(replayRes.data.deduplicated).toBe(true)
+    }
+
+    const turnStarted = events.find((e) => e.type === 'turn-started')
+    expect(turnStarted && turnStarted.type === 'turn-started' ? turnStarted.permissionMode : null).toBe('ask')
+    expect(events.some((e) => e.type === 'text-delta' && e.channel === 'reasoning')).toBe(true)
+    expect(events.some((e) => e.type === 'text-delta' && e.delta === 'hello world')).toBe(true)
+    expect(events.some((e) => e.type === 'action-started' && e.actionType === 'command')).toBe(true)
+    expect(events.some((e) => e.type === 'action-completed' && e.status === 'completed')).toBe(true)
+
+    const completed = events.find((e) => e.type === 'turn-completed')
+    expect(completed && completed.type === 'turn-completed' ? completed.usage : null).toEqual({
+      inputTokens: 210,
+      outputTokens: 42,
+      totalTokens: 252,
+      cacheReadTokens: 50,
+    })
+
+    const logs = readJsonLines(logFile)
+    const boot = logs.find((l) => l.type === 'boot')
+    expect(boot?.hasOpenAiEnv).toBe(false)
+    expect(boot?.loopbackTokenPresent).toBe(true)
+    expect(String(boot?.envValuesJoinedCheck)).not.toContain(fakeKey)
+    expect(JSON.stringify(boot?.argv)).not.toContain(fakeKey)
+
+    const turnStarts = logs.filter((l) => l.type === 'turn/start')
+    expect(turnStarts).toHaveLength(1)
+    const turnInput = (turnStarts[0]?.params as Record<string, unknown>).input as Array<Record<string, unknown>>
+    expect(turnInput[0]).toEqual({
+      type: 'text',
+      text: '$code-review $skill.helper\n\ninspect repo',
+      text_elements: [],
+    })
+    expect(turnInput[1]).toEqual({ type: 'localImage', path: trustedShotPath })
+    expect(JSON.stringify(turnInput)).not.toContain('renderer-spoofed-shot.png')
+    expect((turnStarts[0]?.params as Record<string, unknown>).collaborationMode).toEqual({
+      mode: 'plan',
+      settings: { model: 'gpt-5', reasoning_effort: 'high', developer_instructions: null },
+    })
+    expect((turnStarts[0]?.params as Record<string, unknown>).sandboxPolicy).toEqual({
+      type: 'workspaceWrite',
+      writableRoots: [projectDir],
+      networkAccess: false,
+      excludeTmpdirEnvVar: false,
+      excludeSlashTmp: false,
+    })
+
+    // Zero disk writes to CODEX_HOME
+    expect(fs.existsSync(path.join(codexHome, 'config.toml'))).toBe(false)
+    expect(fs.existsSync(path.join(codexHome, 'auth.json'))).toBe(false)
+
+    await guard.close()
+  })
+
+  it('aligns modelProviderName automatically on thread/resume after -32600 provider mismatch', async () => {
+    const projectDir = trackTempDir('xm-codex-resume-')
+    const { adapter, logFile } = makeAdapterForScenario({
+      scenario: {
+        resumeExpectedProvider: 'legacy-relay',
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const opts = await guard.readOptions({ projectFolder: projectDir })
+    expect(opts.ok).toBe(true)
+
+    const resumed = await guard.openOrResumeSession({
+      projectFolder: projectDir,
+      permissionMode: 'ask',
+      nativeSessionId: 'thr_existing_99',
+    })
+    expect(resumed.ok).toBe(true)
+    if (resumed.ok) {
+      expect(resumed.data.resumed).toBe(true)
+      expect(resumed.data.nativeSessionId).toBe('thr_existing_99')
+    }
+
+    const resumeBoots = readJsonLines(logFile).filter((l) => l.type === 'boot').slice(1)
+    expect(resumeBoots).toHaveLength(2)
+    expect(resumeBoots[0]?.activeModelProvider).toBe('XingmangAI')
+    expect(resumeBoots[1]?.activeModelProvider).toBe('legacy-relay')
+
+    await guard.close()
+  })
+
+  it('handles all 6 approval request methods with allow-once / deny only and rejects allow-always', async () => {
+    const projectDir = trackTempDir('xm-codex-appr-')
+    const { adapter, logFile } = makeAdapterForScenario({
+      scenario: {
+        approvalSequence: [
+          { method: 'item/commandExecution/requestApproval', params: { itemId: 'c1', command: 'ls' } },
+          { method: 'item/fileChange/requestApproval', params: { itemId: 'f1', reason: 'edit file' } },
+          { method: 'execCommandApproval', params: { callId: 'e1', command: ['git', 'status'] } },
+          { method: 'applyPatchApproval', params: { callId: 'p1' } },
+          {
+            method: 'item/permissions/requestApproval',
+            params: {
+              itemId: 'perm1',
+              permissions: {
+                network: { enabled: true },
+                fileSystem: { read: [path.join(os.tmpdir(), 'outside.txt')], write: null },
+              },
+            },
+          },
+          { method: 'mcpServer/elicitation/request', params: { serverName: 'demo-mcp', message: 'Run MCP tool?' } },
+        ],
+      },
+    })
+
+    const guard = createNativeChatGuard(adapter)
+    const approvalEvents: Array<Extract<NativeChatGuardEvent, { type: 'approval-requested' }>> = []
+    let turnCompleted = false
+    guard.subscribe((evt) => {
+      if (evt.type === 'approval-requested') approvalEvents.push(evt)
+      if (evt.type === 'turn-completed') turnCompleted = true
+    })
+
+    const opened = await guard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    await guard.sendMessage({ requestId: 'req-appr', nativeSessionId: sid, text: 'run approvals' })
+
+    const expectedDecisions = ['allow-once', 'deny', 'allow-once', 'deny', 'allow-once', 'allow-once'] as const
+    for (let i = 0; i < expectedDecisions.length; i += 1) {
+      await vi.waitFor(() => expect(approvalEvents.length).toBeGreaterThanOrEqual(i + 1))
+      const evt = approvalEvents[i]!
+      expect(evt.allowedDecisions).toEqual(['allow-once', 'deny'])
+
+      if (i === 0) {
+        // Must strictly forbid allow-always
+        const alwaysRes = await guard.respondApproval({
+          nativeSessionId: sid,
+          approvalId: evt.approvalId,
+          decision: 'allow-always' as unknown as 'allow-once',
+        })
+        expect(alwaysRes.ok).toBe(false)
+        if (!alwaysRes.ok) expect(alwaysRes.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+      }
+
+      const ansRes = await guard.respondApproval({
+        nativeSessionId: sid,
+        approvalId: evt.approvalId,
+        decision: expectedDecisions[i]!,
+      })
+      expect(ansRes.ok).toBe(true)
+    }
+
+    await vi.waitFor(() => expect(turnCompleted).toBe(true))
+
+    const replies = readJsonLines(logFile).filter((l) => l.type === 'approval-reply')
+    expect(replies).toHaveLength(6)
+    expect(replies[0]?.reply).toEqual({ decision: 'accept' })
+    expect(replies[1]?.reply).toEqual({ decision: 'decline' })
+    expect(replies[2]?.reply).toEqual({ decision: 'approved' })
+    expect(replies[3]?.reply).toEqual({ decision: 'denied' })
+    expect(replies[4]?.reply).toMatchObject({ scope: 'turn', permissions: { network: { enabled: true } } })
+    expect(JSON.stringify(replies[4]?.reply)).not.toContain('session')
+    expect(replies[5]?.reply).toEqual({ action: 'accept', content: null, _meta: null })
+
+    await guard.close()
+  })
+
+  it('enforces single-turn exclusion, stopTurn interrupt, stopTurn timeout force-kill, and accountSwitched gateway abort', async () => {
+    const projectDir = trackTempDir('xm-codex-stop-')
+    const slowUpstream = await startMockResponsesUpstream(() => {
+      // Hold open intentionally until gateway aborts
+    })
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      upstreamBaseUrl: slowUpstream,
+      stopTimeoutMs: 120,
+      closeGraceMs: 80,
+      scenario: {
+        hitGatewayOnTurn: true,
+        hangInterrupt: true,
+        ignoreSigterm: true,
+      },
+    })
+
+    const guard = createNativeChatGuard(adapter)
+    const opened = await guard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    const first = await guard.sendMessage({ requestId: 'req-hang-1', nativeSessionId: sid, text: 'hang' })
+    expect(first.ok).toBe(true)
+
+    // Second send while running -> TURN_ALREADY_RUNNING
+    const second = await guard.sendMessage({ requestId: 'req-hang-2', nativeSessionId: sid, text: 'overlap' })
+    expect(second.ok).toBe(true)
+    if (second.ok) {
+      expect(second.data.accepted).toBe(false)
+      if (!second.data.accepted) {
+        expect(second.data.code).toBe('TURN_ALREADY_RUNNING')
+      }
+    }
+
+    // accountSwitched aborts gateway upstream immediately and force-terminates child ignoring SIGTERM
+    const switched = await guard.accountSwitched({ timeoutMs: 250 })
+    expect(switched.closedSessionIds).toContain(sid)
+    expect(switched.unclosedSessionIds).toEqual([])
+    await vi.waitFor(() =>
+      expect(readJsonLines(logFile).some((l) => l.type === 'gateway-fetch-error')).toBe(true),
+    )
+
+    // New send on old sessionId blocked with ACCOUNT_SWITCHED
+    const staleSend = await guard.sendMessage({ requestId: 'req-after-switch', nativeSessionId: sid, text: 'hi' })
+    expect(staleSend.ok).toBe(false)
+    if (!staleSend.ok) expect(staleSend.error.code).toBe('ACCOUNT_SWITCHED')
+
+    // Clean stopTurn interrupt (no timeout, process stays healthy)
+    const cleanStopObj = makeAdapterForScenario({
+      upstreamBaseUrl: slowUpstream,
+      stopTimeoutMs: 500,
+      closeGraceMs: 200,
+      scenario: { hitGatewayOnTurn: true, hangInterrupt: false },
+    })
+    const cleanGuard = createNativeChatGuard(cleanStopObj.adapter)
+    const cleanOpen = await cleanGuard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(cleanOpen.ok).toBe(true)
+    if (!cleanOpen.ok) return
+    await cleanGuard.sendMessage({ requestId: 'req-stop-clean', nativeSessionId: cleanOpen.data.nativeSessionId, text: 'wait' })
+    const cleanStopRes = await cleanGuard.stopTurn({ nativeSessionId: cleanOpen.data.nativeSessionId, timeoutMs: 800 })
+    expect(cleanStopRes.ok).toBe(true)
+    if (cleanStopRes.ok) {
+      expect(cleanStopRes.data.abortedUpstream).toBe(true)
+      expect(cleanStopRes.data.stopped).toBe(true)
+      expect(cleanStopRes.data.forced).toBe(false)
+    }
+    await cleanGuard.close()
+
+    // Test stopTurn timeout escalation separately
+    const stopObj = makeAdapterForScenario({
+      upstreamBaseUrl: slowUpstream,
+      stopTimeoutMs: 100,
+      closeGraceMs: 80,
+      scenario: { hitGatewayOnTurn: true, hangInterrupt: true, ignoreSigterm: true },
+    })
+    const stopGuard = createNativeChatGuard(stopObj.adapter)
+    const stopOpen = await stopGuard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(stopOpen.ok).toBe(true)
+    if (!stopOpen.ok) return
+    await stopGuard.sendMessage({ requestId: 'req-stop-timeout', nativeSessionId: stopOpen.data.nativeSessionId, text: 'hang' })
+    const stopRes = await stopGuard.stopTurn({ nativeSessionId: stopOpen.data.nativeSessionId, timeoutMs: 80 })
+    expect(stopRes.ok).toBe(true)
+    if (stopRes.ok) {
+      expect(stopRes.data.forced).toBe(true)
+      expect(stopRes.data.timedOut).toBe(true)
+      expect(stopRes.data.stopped).toBe(true)
+    }
+    await stopGuard.close()
+
+    // Direct forceTerminate closes active session, aborts gateway, and kills underlying process
+    const forceCloseObj = makeAdapterForScenario({
+      upstreamBaseUrl: slowUpstream,
+      closeGraceMs: 500,
+      scenario: { hitGatewayOnTurn: true, hangInterrupt: true, ignoreSigterm: true },
+    })
+    const forceOpened = await forceCloseObj.adapter.openOrResumeSession({
+      projectFolder: projectDir,
+      modelId: 'gpt-5',
+      permissionMode: 'full-access',
+    })
+    await forceCloseObj.adapter.sendMessage({
+      requestId: 'req-force-direct',
+      nativeSessionId: forceOpened.nativeSessionId,
+      text: 'running',
+      modelId: 'gpt-5',
+      permissionMode: 'full-access',
+    })
+    await forceCloseObj.adapter.forceTerminate({ nativeSessionId: forceOpened.nativeSessionId })
+    await expect(
+      forceCloseObj.adapter.sendMessage({
+        requestId: 'req-after-force',
+        nativeSessionId: forceOpened.nativeSessionId,
+        text: 'should fail',
+        permissionMode: 'full-access',
+      }),
+    ).rejects.toMatchObject({ code: 'CONVERSATION_NOT_FOUND' })
+  })
+
+  it('rejects fail-closed permission gaps/escalations via thread/settings/updated or missing confirmation, and redacts sensitive output', async () => {
+    const projectDir = trackTempDir('xm-codex-perm-')
+    const userHome = trackTempDir('xm-codex-secret-home-')
+    const secretKey = 'sk-real-secret-token-leaktest-888888'
+
+    // 0. Direct fail-closed matrix on assessAppliedCodexPermission
+    expect(assessAppliedCodexPermission('ask', '/proj', null, 'linux').ok).toBe(false)
+    expect(assessAppliedCodexPermission('ask', '/proj', {}, 'linux').ok).toBe(false)
+    expect(assessAppliedCodexPermission('ask', '/proj', { approvalPolicy: 'on-request' }, 'linux').ok).toBe(false)
+    expect(
+      assessAppliedCodexPermission(
+        'ask',
+        '/proj',
+        {
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'user',
+          sandbox: { type: 'readOnly', networkAccess: false },
+        },
+        'linux',
+      ),
+    ).toEqual({ ok: true, appliedMode: 'ask' })
+    expect(
+      assessAppliedCodexPermission(
+        'ask',
+        '/proj',
+        {
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'user',
+          sandbox: { type: 'readOnly', networkAccess: true },
+        },
+        'linux',
+      ).ok,
+    ).toBe(false)
+    expect(
+      assessAppliedCodexPermission(
+        'ask',
+        '/proj',
+        {
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'user',
+          sandboxPolicy: { type: 'workspaceWrite', writableRoots: ['/proj/subdir'], networkAccess: false },
+        },
+        'linux',
+      ),
+    ).toEqual({ ok: true, appliedMode: 'ask' })
+    expect(
+      assessAppliedCodexPermission(
+        'ask',
+        '/proj',
+        {
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'user',
+          sandboxPolicy: { type: 'workspaceWrite', writableRoots: ['/other'], networkAccess: false },
+        },
+        'linux',
+      ).ok,
+    ).toBe(false)
+    expect(
+      assessAppliedCodexPermission(
+        'ask',
+        'C:\\proj',
+        {
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'user',
+          sandboxPolicy: { type: 'workspaceWrite', writableRoots: ['\\\\?\\C:\\proj\\sub'], networkAccess: false },
+        },
+        'win32',
+      ),
+    ).toEqual({ ok: true, appliedMode: 'ask' })
+
+    // 1. Escalation on thread/start -> blocked immediately
+    const openEscalated = makeAdapterForScenario({
+      userHome,
+      realApiKey: secretKey,
+      scenario: {
+        openOverridePermission: {
+          approvalPolicy: 'never',
+          sandbox: { type: 'dangerFullAccess' },
+        },
+      },
+    })
+    const g1 = createNativeChatGuard(openEscalated.adapter)
+    const r1 = await g1.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(r1.ok).toBe(false)
+    if (!r1.ok) expect(r1.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+    await g1.close()
+
+    // 2. Escalation via thread/settings/updated -> turn-failed + session force closed
+    const turnEscalated = makeAdapterForScenario({
+      userHome,
+      realApiKey: secretKey,
+      scenario: {
+        turnSettingsOverride: {
+          approvalPolicy: 'never',
+          sandboxPolicy: { type: 'workspaceWrite', writableRoots: ['/'], networkAccess: true },
+        },
+      },
+    })
+    const g2 = createNativeChatGuard(turnEscalated.adapter)
+    const o2 = await g2.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(o2.ok).toBe(true)
+    if (o2.ok) {
+      const s2 = await g2.sendMessage({ requestId: 'req-esc', nativeSessionId: o2.data.nativeSessionId, text: 'hi' })
+      expect(s2.ok).toBe(false)
+      if (!s2.ok) expect(s2.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+    }
+    await g2.close()
+
+    // 2b. Permission change (ask -> full-access) without confirming thread/settings/updated -> fail-closed
+    const unconfirmedSwitch = makeAdapterForScenario({
+      userHome,
+      realApiKey: secretKey,
+      scenario: {
+        skipSettingsUpdatedOnTurn: true,
+        streamDeltas: [{ channel: 'text', delta: 'should fail before emitting' }],
+      },
+    })
+    const gSwitchFail = createNativeChatGuard(unconfirmedSwitch.adapter)
+    const gSwitchEvents: NativeChatGuardEvent[] = []
+    gSwitchFail.subscribe((e) => gSwitchEvents.push(e))
+    const oSwitch = await gSwitchFail.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(oSwitch.ok).toBe(true)
+    if (oSwitch.ok) {
+      await gSwitchFail.sendMessage({
+        requestId: 'req-switch-unconfirmed',
+        nativeSessionId: oSwitch.data.nativeSessionId,
+        permissionMode: 'full-access',
+        text: 'switch without confirm',
+      })
+      await vi.waitFor(() => expect(gSwitchEvents.some((e) => e.type === 'turn-failed')).toBe(true))
+      const failEvt = gSwitchEvents.find((e) => e.type === 'turn-failed')
+      expect(failEvt && failEvt.type === 'turn-failed' ? failEvt.error.code : null).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(gSwitchEvents.some((e) => e.type === 'text-delta')).toBe(false)
+    }
+    await gSwitchFail.close()
+
+    // 2c. Permission change (ask -> full-access) WITH thread/settings/updated -> succeeds
+    const confirmedSwitch = makeAdapterForScenario({
+      userHome,
+      realApiKey: secretKey,
+      scenario: {
+        streamDeltas: [{ channel: 'text', delta: 'full-access confirmed' }],
+      },
+    })
+    const gSwitchOk = createNativeChatGuard(confirmedSwitch.adapter)
+    const gSwitchOkEvents: NativeChatGuardEvent[] = []
+    gSwitchOk.subscribe((e) => gSwitchOkEvents.push(e))
+    const oSwitchOk = await gSwitchOk.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(oSwitchOk.ok).toBe(true)
+    if (oSwitchOk.ok) {
+      const sOk = await gSwitchOk.sendMessage({
+        requestId: 'req-switch-ok',
+        nativeSessionId: oSwitchOk.data.nativeSessionId,
+        permissionMode: 'full-access',
+        text: 'switch confirmed',
+      })
+      expect(sOk.ok).toBe(true)
+      await vi.waitFor(() => expect(gSwitchOkEvents.some((e) => e.type === 'turn-completed')).toBe(true))
+      const started = gSwitchOkEvents.find((e) => e.type === 'turn-started')
+      expect(started && started.type === 'turn-started' ? started.permissionMode : null).toBe('full-access')
+    }
+    await gSwitchOk.close()
+
+    // 3. Redaction in unexpected stderr exit + disconnected
+    const leakTest = makeAdapterForScenario({
+      userHome,
+      realApiKey: secretKey,
+      scenario: {
+        exitUnexpectedlyOnTurn: {
+          stderr: `fatal at ${userHome}\\.codex\\file with key ${secretKey} and Bearer sk-extraSecretToken123456789`,
+          code: 1,
+        },
+      },
+    })
+    const g3 = createNativeChatGuard(leakTest.adapter)
+    const g3Events: NativeChatGuardEvent[] = []
+    g3.subscribe((e) => g3Events.push(e))
+    const o3 = await g3.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(o3.ok).toBe(true)
+    if (o3.ok) {
+      await g3.sendMessage({ requestId: 'req-crash', nativeSessionId: o3.data.nativeSessionId, text: 'boom' })
+      await vi.waitFor(() => expect(g3Events.some((e) => e.type === 'disconnected')).toBe(true))
+    }
+    const serialized = JSON.stringify(g3Events)
+    expect(serialized).not.toContain(secretKey)
+    expect(serialized).not.toContain('sk-extraSecretToken123456789')
+    expect(serialized).not.toContain(userHome)
+    await g3.close()
+  })
+
+  it('preserves trailing s/x/sk/xm stream fragments without loss and redacts split sk-... and gateway.token secrets', async () => {
+    const projectDir = trackTempDir('xm-codex-stream-')
+    const userHome = trackTempDir('xm-codex-stream-home-')
+    const splitSecret = 'sk-splitSecretKeyAlphaBeta12345678'
+
+    // 1. Preserve trailing 's', 'x', 'sk', 'xm' (including final single-char 's' / 'x' and reasoning channel)
+    const preserveObj = makeAdapterForScenario({
+      userHome,
+      realApiKey: splitSecret,
+      getSensitiveValues: () => [splitSecret],
+      scenario: {
+        streamDeltas: [
+          { channel: 'reasoning', delta: 'reason s' },
+          { channel: 'reasoning', delta: 'tep xm' },
+          { channel: 'text', delta: 'cats' },
+          { channel: 'text', delta: ' box' },
+          { channel: 'text', delta: ' ask' },
+          { channel: 'text', delta: ' xm' },
+          { channel: 'text', delta: ' final ' },
+          { channel: 'text', delta: 's' },
+        ],
+      },
+    })
+    const gPreserve = createNativeChatGuard(preserveObj.adapter, { getSensitiveValues: () => [splitSecret] })
+    const preserveEvents: NativeChatGuardEvent[] = []
+    gPreserve.subscribe((e) => preserveEvents.push(e))
+
+    const openPreserve = await gPreserve.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(openPreserve.ok).toBe(true)
+    if (!openPreserve.ok) return
+    await gPreserve.sendMessage({
+      requestId: 'req-preserve-1',
+      nativeSessionId: openPreserve.data.nativeSessionId,
+      text: 'stream chars',
+    })
+    await vi.waitFor(() => expect(preserveEvents.some((e) => e.type === 'turn-completed')).toBe(true))
+
+    const fullText = preserveEvents
+      .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta' && e.channel !== 'reasoning')
+      .map((e) => e.delta)
+      .join('')
+    const fullReasoning = preserveEvents
+      .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta' && e.channel === 'reasoning')
+      .map((e) => e.delta)
+      .join('')
+    expect(fullText).toBe('cats box ask xm final s')
+    expect(fullReasoning).toBe('reason step xm')
+
+    // Second turn ending with trailing single-char 'x'
+    const xObj = makeAdapterForScenario({
+      userHome,
+      realApiKey: splitSecret,
+      getSensitiveValues: () => [splitSecret],
+      scenario: {
+        streamDeltas: [
+          { channel: 'text', delta: 'alpha ' },
+          { channel: 'text', delta: 'x' },
+        ],
+      },
+    })
+    const gx = createNativeChatGuard(xObj.adapter, { getSensitiveValues: () => [splitSecret] })
+    const xEvents: NativeChatGuardEvent[] = []
+    gx.subscribe((e) => xEvents.push(e))
+    const ox = await gx.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(ox.ok).toBe(true)
+    if (ox.ok) {
+      await gx.sendMessage({ requestId: 'req-preserve-x', nativeSessionId: ox.data.nativeSessionId, text: 'x' })
+      await vi.waitFor(() => expect(xEvents.some((e) => e.type === 'turn-completed')).toBe(true))
+    }
+    const xText = xEvents
+      .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta' && e.channel !== 'reasoning')
+      .map((e) => e.delta)
+      .join('')
+    expect(xText).toBe('alpha x')
+
+    await gPreserve.close()
+    await gx.close()
+
+    // 2. Split sk-... key and gateway.token across chunks -> completely redacted across deltas and turn-completed
+    const secretObj = makeAdapterForScenario({
+      userHome,
+      realApiKey: splitSecret,
+      getSensitiveValues: () => [splitSecret],
+      scenario: {
+        streamGatewayTokenSplit: true,
+        streamDeltas: [
+          { channel: 'text', delta: 'key is s' },
+          { channel: 'text', delta: 'k-splitSecret' },
+          { channel: 'text', delta: 'KeyAlphaBeta12345678 and safe s' },
+        ],
+      },
+    })
+    const gSecret = createNativeChatGuard(secretObj.adapter, { getSensitiveValues: () => [splitSecret] })
+    const secretEvents: NativeChatGuardEvent[] = []
+    gSecret.subscribe((e) => secretEvents.push(e))
+
+    const openSecret = await gSecret.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(openSecret.ok).toBe(true)
+    if (openSecret.ok) {
+      await gSecret.sendMessage({
+        requestId: 'req-split-secret',
+        nativeSessionId: openSecret.data.nativeSessionId,
+        text: 'redact split',
+      })
+      await vi.waitFor(() => expect(secretEvents.some((e) => e.type === 'turn-completed')).toBe(true))
+    }
+
+    const joinedDeltas = secretEvents
+      .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta')
+      .map((e) => e.delta)
+      .join('')
+    const completedEvt = secretEvents.find((e) => e.type === 'turn-completed')
+    const serializedAll = JSON.stringify(secretEvents)
+    expect(serializedAll).not.toContain(splitSecret)
+    expect(serializedAll).not.toContain('xm-lb-')
+    expect(joinedDeltas).toContain('[REDACTED]')
+    expect(joinedDeltas).toContain('prefix xm ')
+    expect(joinedDeltas).toContain(' suffix s')
+    expect(completedEvt && completedEvt.type === 'turn-completed' ? completedEvt.text : '').not.toContain('xm-lb-')
+
+    await gSecret.close()
+  })
+
+  it('prioritizes insufficient_quota and context_length_exceeded by upstream err.code/kind before status fallback', async () => {
+    const projectDir = trackTempDir('xm-codex-errcode-')
+
+    const quotaUpstream = await startMockResponsesUpstream((_req, _body, res) => {
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { code: 'insufficient_quota', message: 'quota exhausted' } }))
+    })
+    const quotaObj = makeAdapterForScenario({
+      upstreamBaseUrl: quotaUpstream,
+      scenario: {
+        hitGatewayOnTurn: true,
+        failTurnError: { message: 'upstream failed' },
+      },
+    })
+    const gQuota = createNativeChatGuard(quotaObj.adapter)
+    const quotaEvents: NativeChatGuardEvent[] = []
+    gQuota.subscribe((e) => quotaEvents.push(e))
+    const oq = await gQuota.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(oq.ok).toBe(true)
+    if (oq.ok) {
+      await gQuota.sendMessage({ requestId: 'req-quota-500', nativeSessionId: oq.data.nativeSessionId, text: 'hi' })
+      await vi.waitFor(() => expect(quotaEvents.some((e) => e.type === 'turn-failed')).toBe(true))
+    }
+    const quotaFail = quotaEvents.find((e) => e.type === 'turn-failed')
+    expect(quotaFail && quotaFail.type === 'turn-failed' ? quotaFail.error.code : null).toBe('INSUFFICIENT_BALANCE')
+    await gQuota.close()
+
+    const ctxUpstream = await startMockResponsesUpstream((_req, _body, res) => {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'too long' } }))
+    })
+    const ctxObj = makeAdapterForScenario({
+      upstreamBaseUrl: ctxUpstream,
+      scenario: {
+        hitGatewayOnTurn: true,
+        failTurnError: { message: 'upstream failed' },
+      },
+    })
+    const gCtx = createNativeChatGuard(ctxObj.adapter)
+    const ctxEvents: NativeChatGuardEvent[] = []
+    gCtx.subscribe((e) => ctxEvents.push(e))
+    const oc = await gCtx.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(oc.ok).toBe(true)
+    if (oc.ok) {
+      await gCtx.sendMessage({ requestId: 'req-ctx-400', nativeSessionId: oc.data.nativeSessionId, text: 'hi' })
+      await vi.waitFor(() => expect(ctxEvents.some((e) => e.type === 'turn-failed')).toBe(true))
+    }
+    const ctxFail = ctxEvents.find((e) => e.type === 'turn-failed')
+    expect(ctxFail && ctxFail.type === 'turn-failed' ? ctxFail.error.code : null).toBe('CONTEXT_FULL')
+    await gCtx.close()
+  })
+
+  it('routes item/tool/requestUserInput to question-requested/respondQuestion without fabricating answers for skipped or idless questions', async () => {
+    const projectDir = trackTempDir('xm-codex-question-')
+    const secretPass = 'sec-codex-question-secret-9988'
+    const { adapter, logFile } = makeAdapterForScenario({
+      scenario: {
+        approvalSequence: [
+          {
+            method: 'item/tool/requestUserInput',
+            params: {
+              itemId: 'u-multi',
+              questions: [
+                {
+                  id: 'q-choice',
+                  header: '策略',
+                  question: '选哪个方案？',
+                  options: [{ label: '方案A', description: '推荐' }, { label: '方案B' }],
+                },
+                {
+                  id: 'q-skip',
+                  question: '可跳过题（留空不能被代填）',
+                  options: [{ label: '默认一' }, { label: '默认二' }],
+                },
+                {
+                  id: 'q-secret',
+                  question: '请输入秘钥口令',
+                  isOther: true,
+                  isSecret: true,
+                  options: [],
+                },
+              ],
+            },
+          },
+          {
+            method: 'item/tool/requestUserInput',
+            params: {
+              itemId: 'u-missing-id',
+              questions: [{ question: '没有 id 的 malformed 题', options: [{ label: 'X' }] }],
+            },
+          },
+          {
+            method: 'item/tool/requestUserInput',
+            params: {
+              itemId: 'u-malformed-options',
+              questions: [{ id: 'q-bad-opt', question: '畸形 options 必须直接退回', options: 'invalid' }],
+            },
+          },
+          {
+            method: 'item/tool/requestUserInput',
+            params: {
+              itemId: 'u-malformed-fields',
+              questions: [
+                {
+                  id: 'q-bad-field',
+                  question: '畸形字段类型必须直接退回',
+                  header: 123,
+                  isOther: 'yes',
+                  options: [{ label: 'A', description: 456 }],
+                },
+              ],
+            },
+          },
+          {
+            method: 'item/tool/requestUserInput',
+            params: {
+              itemId: 'u-too-many-questions',
+              questions: Array.from({ length: 9 }, (_, idx) => ({
+                id: `q-over-${idx + 1}`,
+                question: `超限题目 ${idx + 1}`,
+                options: [{ label: '确认' }],
+              })),
+            },
+          },
+          {
+            method: 'item/tool/requestUserInput',
+            params: {
+              itemId: 'u-unanswered',
+              questions: [{ id: 'q-opt', question: '整组跳过', options: [{ label: '确认' }] }],
+            },
+          },
+        ],
+        streamDeltas: [{ channel: 'text', delta: `after secret ${secretPass} done` }],
+      },
+    })
+
+    const guard = createNativeChatGuard(adapter)
+    const questionEvents: Array<Extract<NativeChatGuardEvent, { type: 'question-requested' }>> = []
+    const textDeltas: string[] = []
+    let completed = false
+    guard.subscribe((evt) => {
+      if (evt.type === 'question-requested') questionEvents.push(evt)
+      if (evt.type === 'text-delta') textDeltas.push(evt.delta)
+      if (evt.type === 'turn-completed') completed = true
+    })
+
+    const opened = await guard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    await guard.sendMessage({ requestId: 'req-q-flow', nativeSessionId: sid, text: 'ask me' })
+
+    // 1. 第一组提问：回答 q-choice + q-secret，故意跳过 q-skip
+    await vi.waitFor(() => expect(questionEvents.length).toBeGreaterThanOrEqual(1))
+    const firstQ = questionEvents[0]!
+    expect(firstQ.questions.map((q) => q.id)).toEqual(['q-choice', 'q-skip', 'q-secret'])
+    expect(firstQ.questions[2]?.secretInput).toBe(true)
+    expect(firstQ.questions[2]?.allowFreeText).toBe(true)
+
+    const ans1 = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: firstQ.questionId,
+      answers: { 'q-choice': ['方案B'] },
+      freeTextAnswers: { 'q-secret': secretPass },
+    })
+    expect(ans1).toEqual({ ok: true, data: { questionId: firstQ.questionId, accepted: true, unanswered: false } })
+
+    // 2. 第二组缺少题号 -> 自动退回 { answers: {} } 不透出；直接来到第三组
+    await vi.waitFor(() => expect(questionEvents.length).toBeGreaterThanOrEqual(2))
+    const secondQ = questionEvents[1]!
+    expect(secondQ.questions[0]?.id).toBe('q-opt')
+
+    const ans2 = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: secondQ.questionId,
+      answers: {},
+      unanswered: true,
+    })
+    expect(ans2).toEqual({ ok: true, data: { questionId: secondQ.questionId, accepted: true, unanswered: true } })
+
+    await vi.waitFor(() => expect(completed).toBe(true))
+    expect(questionEvents).toHaveLength(2)
+    expect(textDeltas.join('')).not.toContain(secretPass)
+
+    const replies = readJsonLines(logFile).filter((l) => l.type === 'approval-reply')
+    expect(replies).toHaveLength(6)
+    expect(replies[0]?.reply).toEqual({
+      answers: {
+        'q-choice': { answers: ['方案B'] },
+        'q-secret': { answers: [secretPass] },
+      },
+    })
+    expect(Object.hasOwn((replies[0]?.reply as { answers: Record<string, unknown> }).answers, 'q-skip')).toBe(false)
+    expect(replies[1]?.reply).toEqual({ answers: {} })
+    expect(replies[2]?.reply).toEqual({ answers: {} })
+    expect(replies[3]?.reply).toEqual({ answers: {} })
+    expect(replies[4]?.reply).toEqual({ answers: {} })
+    expect(replies[5]?.reply).toEqual({ answers: {} })
+
+    await guard.close()
+  })
+
+  it('verifies cwd on resume/start, prefers thread/tokenUsage/updated over gateway usage, preserves idle session on pre-send errors, and propagates forceTerminate timeout', async () => {
+    const projectDir = trackTempDir('xm-codex-cwd-')
+    const wrongDir = trackTempDir('xm-codex-wrong-cwd-')
+
+    // 1. thread/resume 错目录与缺 cwd 均被拒
+    const wrongCwdObj = makeAdapterForScenario({
+      scenario: { resumeCwd: wrongDir },
+    })
+    const gWrong = createNativeChatGuard(wrongCwdObj.adapter)
+    const rWrong = await gWrong.openOrResumeSession({
+      projectFolder: projectDir,
+      nativeSessionId: 'thr_wrong_cwd',
+      permissionMode: 'ask',
+    })
+    expect(rWrong.ok).toBe(false)
+    if (!rWrong.ok) expect(rWrong.error.code).toBe('INVALID_INPUT')
+    await gWrong.close()
+
+    const missingCwdObj = makeAdapterForScenario({
+      scenario: { resumeCwd: null },
+    })
+    const gMiss = createNativeChatGuard(missingCwdObj.adapter)
+    const rMiss = await gMiss.openOrResumeSession({
+      projectFolder: projectDir,
+      nativeSessionId: 'thr_missing_cwd',
+      permissionMode: 'ask',
+    })
+    expect(rMiss.ok).toBe(false)
+    if (!rMiss.ok) expect(rMiss.error.code).toBe('INVALID_INPUT')
+    await gMiss.close()
+
+    // 2. thread/tokenUsage/updated 权威优先 + 发送前拒绝附件/skillIds/空模型 + 空闲 stopTurn 不杀会话
+    const noisyUpstreamUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          usage: { input_tokens: 9999, output_tokens: 8888, total_tokens: 18887 },
+        }),
+      )
+    })
+    const authObj = makeAdapterForScenario({
+      upstreamBaseUrl: noisyUpstreamUrl,
+      resolveAttachment: async () => null,
+      scenario: {
+        hitGatewayOnTurn: true,
+        protocolUsage: {
+          modelContextWindow: 258400,
+          last: {
+            inputTokens: 140,
+            cachedInputTokens: 20,
+            outputTokens: 35,
+            totalTokens: 175,
+          },
+        },
+        streamDeltas: [{ channel: 'text', delta: 'usage-checked' }],
+      },
+    })
+    const gAuth = createNativeChatGuard(authObj.adapter)
+    const authEvents: NativeChatGuardEvent[] = []
+    gAuth.subscribe((e) => authEvents.push(e))
+    const oAuth = await gAuth.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    expect(oAuth.ok).toBe(true)
+    if (!oAuth.ok) return
+    const sid = oAuth.data.nativeSessionId
+
+    // 缺真实附件（即使带虚假 path）-> ATTACHMENT_NOT_FOUND + 0 turn/start + 空闲 stopTurn 后会话仍可用
+    const badAtt = await gAuth.sendMessage({
+      requestId: 'req-missing-att',
+      nativeSessionId: sid,
+      text: 'with missing att',
+      attachments: [
+        {
+          attachmentId: 'att-missing',
+          name: 'x.png',
+          kind: 'image',
+          sizeBytes: 10,
+          path: 'C:\\spoof\\x.png',
+        } as unknown as import('../types').ChatMessageAttachmentInput,
+      ],
+    })
+    expect(badAtt.ok).toBe(false)
+    if (!badAtt.ok) expect(badAtt.error.code).toBe('ATTACHMENT_NOT_FOUND')
+
+    const badSkill = await gAuth.sendMessage({
+      requestId: 'req-bad-skill',
+      nativeSessionId: sid,
+      text: 'bad skill',
+      skillIds: ['../bad'],
+    })
+    expect(badSkill.ok).toBe(false)
+    if (!badSkill.ok) expect(badSkill.error.code).toBe('INVALID_INPUT')
+
+    // Direct session without modelId throws MODEL_UNAVAILABLE and leaves session usable for valid follow-up
+    const directNoModelObj = makeAdapterForScenario({
+      scenario: {
+        omitResumeModel: true,
+        streamDeltas: [{ channel: 'text', delta: 'recovered-after-empty-model' }],
+      },
+    })
+    const directSess = await directNoModelObj.adapter.openOrResumeSession({
+      projectFolder: projectDir,
+      permissionMode: 'ask',
+    })
+    await expect(
+      directNoModelObj.adapter.sendMessage({
+        requestId: 'req-empty-model',
+        nativeSessionId: directSess.nativeSessionId,
+        text: 'empty',
+        modelId: null,
+        permissionMode: 'ask',
+      }),
+    ).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' })
+    expect(readJsonLines(directNoModelObj.logFile).filter((l) => l.type === 'turn/start')).toHaveLength(0)
+
+    // Idle session stopTurn returns stopped:true cleanly without interrupting or killing session
+    const idleStopDirect = await directNoModelObj.adapter.stopTurn({ nativeSessionId: directSess.nativeSessionId })
+    expect(idleStopDirect).toMatchObject({ stoppedTurnId: null, abortedUpstream: true, stopped: true })
+    const validAfterEmptyModel = await directNoModelObj.adapter.sendMessage({
+      requestId: 'req-after-empty-model',
+      nativeSessionId: directSess.nativeSessionId,
+      text: 'valid now',
+      modelId: 'gpt-5',
+      permissionMode: 'ask',
+    })
+    expect(validAfterEmptyModel.accepted).toBe(true)
+    await directNoModelObj.adapter.forceTerminate({ nativeSessionId: directSess.nativeSessionId })
+
+    // Idle stopTurn through guard as well
+    const idleStop = await gAuth.stopTurn({ nativeSessionId: sid })
+    expect(idleStop.ok).toBe(true)
+
+    const goodSend = await gAuth.sendMessage({
+      requestId: 'req-auth-usage',
+      nativeSessionId: sid,
+      text: 'check usage',
+      modelId: null,
+    })
+    expect(goodSend.ok).toBe(true)
+    await vi.waitFor(() => expect(authEvents.some((e) => e.type === 'turn-completed')).toBe(true))
+    const done = authEvents.find((e) => e.type === 'turn-completed')
+    expect(done && done.type === 'turn-completed' ? done.usage : null).toEqual({
+      inputTokens: 140,
+      cacheReadTokens: 20,
+      outputTokens: 35,
+      totalTokens: 175,
+      contextWindowTokens: 258400,
+    })
+    const turnStartLogs = readJsonLines(authObj.logFile).filter((l) => l.type === 'turn/start')
+    expect(turnStartLogs).toHaveLength(1)
+    await gAuth.close()
+  })
+
+  it('propagates forceTerminate timeout and rejects unauthenticated asset resolver calls', async () => {
+    const projectDir = trackTempDir('xm-codex-force-to-')
+
+    // forceTerminate timeout propagates error instead of swallowing failure
+    class HungForceChild extends EventEmitter {
+      stdin = Object.assign(new EventEmitter(), {
+        write: (chunk: string) => {
+          const line = chunk.trim()
+          if (!line) return true
+          try {
+            const msg = JSON.parse(line) as { id?: string; method?: string; params?: Record<string, unknown> }
+            if (msg.method === 'initialize') {
+              queueMicrotask(() => {
+                this.stdout.emit('data', `${JSON.stringify({ id: msg.id, result: { userAgent: 'codex-fake/1.0' } })}\n`)
+              })
+            } else if (msg.method === 'thread/start') {
+              queueMicrotask(() => {
+                this.stdout.emit(
+                  'data',
+                  `${JSON.stringify({
+                    id: msg.id,
+                    result: {
+                      thread: { id: 'thr_hung_kill', cwd: projectDir, model: 'gpt-5' },
+                      cwd: projectDir,
+                      model: 'gpt-5',
+                      approvalPolicy: 'on-request',
+                      approvalsReviewer: 'user',
+                      sandbox: { type: 'workspaceWrite', writableRoots: [projectDir], networkAccess: false },
+                    },
+                  })}\n`,
+                )
+              })
+            }
+          } catch {
+            // ignore
+          }
+          return true
+        },
+        end: () => undefined,
+      })
+      stdout = new EventEmitter()
+      stderr = new EventEmitter()
+      kill = () => true
+    }
+    const hungAdapter = createCodexNativeChatAdapter({
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-hung' }),
+      resolveCommand: async () => ({ executable: 'codex', argv: [] }),
+      spawnProcess: (() => {
+        const child = new HungForceChild()
+        queueMicrotask(() => child.emit('spawn'))
+        return child
+      }) as unknown as SpawnAppServerProcess,
+    })
+    const hungHandle = await hungAdapter.openOrResumeSession({
+      projectFolder: projectDir,
+      modelId: 'gpt-5',
+      permissionMode: 'ask',
+    })
+    await expect(
+      hungAdapter.forceTerminate({ nativeSessionId: hungHandle.nativeSessionId, timeoutMs: 40 }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_RESPONSE_FAILED' })
+
+    // 3. createAiAssetStoreAttachmentResolver rejects unauthenticated user
+    const unauthResolver = createAiAssetStoreAttachmentResolver({
+      store: {
+        readOwned: async () => {
+          throw new Error('should not read')
+        },
+        resolveOwnedFilePath: async () => {
+          throw new Error('should not resolve')
+        },
+      },
+      getUserId: () => null,
+    })
+    await expect(
+      unauthResolver({ attachmentId: 'a1', name: 'img.png', kind: 'image', sizeBytes: 10 }),
+    ).rejects.toMatchObject({ code: 'UNAUTHENTICATED' })
+  })
+
+  it('2682-10 disables features.goals, blocks post-turn loopback requests (0 upstream hits), and interrupts active subagent turns on parent completion', async () => {
+    const projectDir = trackTempDir('xm-codex-goals-subagent-')
+    let upstreamHits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      upstreamHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } }))
+    })
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      upstreamBaseUrl,
+      scenario: {
+        spawnSubagentTurn: { subThreadId: 'thr_sub_99', subTurnId: 'turn_sub_99' },
+        postTurnLoopbackPing: true,
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    try {
+      const events: NativeChatGuardEvent[] = []
+      guard.subscribe((evt) => events.push(evt))
+
+      const openRes = await guard.openOrResumeSession({
+        projectFolder: projectDir,
+        modelId: 'gpt-5',
+        permissionMode: 'ask',
+      })
+      expect(openRes.ok).toBe(true)
+      if (!openRes.ok) return
+
+      const sendRes = await guard.sendMessage({
+        requestId: 'req-subagent-1',
+        nativeSessionId: openRes.data.nativeSessionId,
+        text: 'run work and finish',
+      })
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed')).toBe(true))
+
+      await vi.waitFor(() => {
+        const logs = readJsonLines(logFile)
+        expect(logs.some((l) => l.type === 'post-turn-gateway-ping')).toBe(true)
+        expect(
+          logs.some(
+            (l) =>
+              l.type === 'turn/interrupt'
+              && (l.params as { threadId?: string; turnId?: string } | undefined)?.threadId === 'thr_sub_99',
+          ),
+        ).toBe(true)
+      })
+
+      const logs = readJsonLines(logFile)
+      const boot = logs.find((l) => l.type === 'boot') as { argv?: string[] } | undefined
+      expect(boot?.argv).toContain('features.goals=false')
+      const threadStart = logs.find((l) => l.type === 'thread/start') as
+        | { params?: { config?: Record<string, unknown> } }
+        | undefined
+      expect(threadStart?.params?.config?.['features.goals']).toBe(false)
+
+      const ping = logs.find((l) => l.type === 'post-turn-gateway-ping') as
+        | { status?: number; body?: string }
+        | undefined
+      expect(ping?.status).toBe(403)
+      expect(ping?.body).toContain('TURN_NOT_ACTIVE')
+      expect(upstreamHits).toBe(0)
+
+      const interrupts = logs.filter((l) => l.type === 'turn/interrupt') as Array<{
+        params?: { threadId?: string; turnId?: string }
+      }>
+      expect(interrupts.some((i) => i.params?.threadId === 'thr_sub_99' && i.params?.turnId === 'turn_sub_99')).toBe(true)
+    } finally {
+      await guard.close()
+    }
+  })
+
+  it('2682-12 completes turn when /alpha/search returns HTTP 500 without corrupting turn usage or status', async () => {
+    const projectDir = trackTempDir('xm-codex-search-500-')
+    let seenSearchHits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((req, _body, res) => {
+      if (req.url === '/v1/alpha/search') {
+        seenSearchHits += 1
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'search upstream failed' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 } }))
+    })
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      upstreamBaseUrl,
+      scenario: {
+        searchBeforeTurnComplete: true,
+        hitGatewayOnTurn: true,
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    try {
+      const events: NativeChatGuardEvent[] = []
+      guard.subscribe((evt) => events.push(evt))
+
+      const openRes = await guard.openOrResumeSession({
+        projectFolder: projectDir,
+        modelId: 'gpt-5',
+        permissionMode: 'ask',
+      })
+      expect(openRes.ok).toBe(true)
+      if (!openRes.ok) return
+
+      const sendRes = await guard.sendMessage({
+        requestId: 'req-search-500',
+        nativeSessionId: openRes.data.nativeSessionId,
+        text: 'search something',
+      })
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed')).toBe(true))
+      expect(events.some((e) => e.type === 'turn-failed')).toBe(false)
+      expect(seenSearchHits).toBe(1)
+      const logs = readJsonLines(logFile)
+      expect(logs.find((l) => l.type === 'alpha-search-result')).toMatchObject({ status: 500 })
+    } finally {
+      await guard.close()
+    }
+  })
+
+  it('2682-14 preserves exact-case OpenAI model_provider from config.toml on start and resume', async () => {
+    const projectDir = trackTempDir('xm-codex-upper-openai-proj-')
+    const userHome = trackTempDir('xm-codex-upper-openai-home-')
+    const codexHome = path.join(userHome, '.codex')
+    fs.mkdirSync(codexHome, { recursive: true })
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model_provider = "OpenAI"\n', 'utf8')
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      userHome,
+      scenario: {},
+    })
+    const guard = createNativeChatGuard(adapter)
+    try {
+      const openRes = await guard.openOrResumeSession({
+        projectFolder: projectDir,
+        modelId: 'gpt-5',
+        permissionMode: 'ask',
+      })
+      expect(openRes.ok).toBe(true)
+
+      const boots = readJsonLines(logFile).filter((l) => l.type === 'boot') as Array<{
+        activeModelProvider?: string
+      }>
+      expect(boots.some((b) => b.activeModelProvider === 'OpenAI')).toBe(true)
+      expect(boots.some((b) => b.activeModelProvider === 'XingmangAI')).toBe(false)
+    } finally {
+      await guard.close()
+    }
+  })
+})
