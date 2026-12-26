@@ -496,3 +496,72 @@ test('the upgrade run refuses to start anywhere but a disposable Windows or macO
   assert.equal(result.status, 1)
   assert.match(result.stderr, /只在 Windows 和 macOS 上跑|一次性托管 runner/)
 })
+
+// The installed-app checks (e2e/installed-app-smoke.mjs and installed-app-walk.mjs) keep
+// everything that does not touch the system in installed-app-support.cjs.
+const installedApp = require('./installed-app-support.cjs')
+
+test('the installed-app walk never counts a step nobody wired up as passed', () => {
+  assert.deepEqual(installedApp.parseRequiredSteps(undefined), ['home'])
+  assert.deepEqual(installedApp.parseRequiredSteps('chat, login'), ['home', 'login', 'chat'])
+  assert.throws(() => installedApp.parseRequiredSteps('login,chatt'), /不认识的步骤：chatt/)
+  const results = [{ name: 'home', status: 'passed' }, { name: 'login', status: 'missing' }]
+  assert.deepEqual(installedApp.findUnmetSteps(['home'], results), [])
+  assert.deepEqual(installedApp.findUnmetSteps(['home', 'login', 'chat'], results), ['login', 'chat'])
+  const report = installedApp.buildWalkReport({ version: '0.9.1', platform: 'win32', results, required: ['home'] })
+  assert.match(report, /\| login \| 还没接上 \| 否 \|/)
+})
+
+test('the installed-app checks refuse options they do not know', () => {
+  assert.deepEqual(installedApp.parseOptions(['--out', 'a'], ['--out']), { '--out': 'a' })
+  assert.throws(() => installedApp.parseOptions(['--other', 'a'], ['--out']), /无法识别的参数/)
+  assert.throws(() => installedApp.parseOptions(['--out'], ['--out']), /缺了值/)
+  assert.throws(() => installedApp.parseOptions(['--out', 'a', '--out', 'b'], ['--out']), /只能出现一次/)
+  assert.throws(() => installedApp.parseExpectedUi('v1'), /只接受 classic 或 1\.0/)
+})
+
+test('the installed-app checks read the shell and the first page from the log', () => {
+  const line = (entry) => JSON.stringify(entry)
+  const log = [
+    line({ source: 'main', event: 'ui.shell.selected', detail: { activeUi: 'classic' } }),
+    line({ source: 'main', event: 'ui.shell.selected', detail: { activeUi: '1.0' } }),
+    '{"cut off',
+  ].join('\n')
+  assert.equal(installedApp.readSelectedUi(log), '1.0')
+  assert.equal(installedApp.readSelectedUi(''), null)
+  assert.equal(installedApp.hasLoadedPage(log), false)
+  assert.equal(installedApp.hasLoadedPage(`${log}\n${line({ source: 'renderer', event: 'page.loaded' })}`), true)
+})
+
+test('unfinished work seeded before an upgrade is reported when it is lost, rewritten or copied', () => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-installed-app-'))
+  try {
+    installedApp.writeOldVersionWork(userData)
+    assert.deepEqual(installedApp.findChangedWork(userData), [])
+    const [chat, canvas, image] = installedApp.buildOldVersionWork().map(({ file }) => file)
+    fs.rmSync(path.join(userData, chat))
+    fs.appendFileSync(path.join(userData, canvas), ' ')
+    fs.writeFileSync(path.join(userData, path.dirname(image), 'copy.png'), '')
+    assert.deepEqual(installedApp.findChangedWork(userData), [
+      `${chat} 不见了`, `${canvas} 的内容变了`, `${path.dirname(image)} 里多出了 copy.png`,
+    ])
+  } finally {
+    fs.rmSync(userData, { recursive: true, force: true })
+  }
+})
+
+test('the version is read from the package installed now, not from the one it replaced', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-installed-app-'))
+  try {
+    const [source, archive] = [path.join(directory, 'source'), path.join(directory, 'app.asar')]
+    fs.mkdirSync(source)
+    for (const [version, padding] of [['0.2.27', 'a much longer file in front'], ['0.9.18', '']]) {
+      fs.writeFileSync(path.join(source, 'main.js'), padding)
+      fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ version }))
+      await asar.createPackage(source, archive)
+      assert.equal(installedApp.readPackagedVersion(archive), version)
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})

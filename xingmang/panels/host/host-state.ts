@@ -19,6 +19,8 @@ export interface HostUiState {
   readonly accountName: string
   readonly authenticated: boolean
   readonly accountUserId: number | null
+  /** 两个站各有各的用户编号，认人要连站一起看。 */
+  readonly accountSiteId: UiAccountLease['siteId'] | null
   /** 界面现在显示的是哪一次登录。各领域的请求都带着它，跟主进程对不上就不做。 */
   readonly sessionRevision: number | null
   readonly balance: string | null
@@ -73,6 +75,7 @@ export function createInitialHostState(search = ''): HostUiState {
     accountName: '未登录',
     authenticated: false,
     accountUserId: null,
+    accountSiteId: null,
     sessionRevision: null,
     balance: null,
     balanceLoading: false,
@@ -125,6 +128,7 @@ export function applySessionSnapshot(
       accountName: '未登录',
       authenticated: false,
       accountUserId: null,
+      accountSiteId: null,
       sessionRevision: null,
       balance: null,
       balanceLoading: false,
@@ -136,6 +140,7 @@ export function applySessionSnapshot(
     accountName,
     authenticated: true,
     accountUserId: session.account.userId,
+    accountSiteId: session.lease?.siteId ?? null,
     sessionRevision: session.sessionRevision,
   }
 }
@@ -153,12 +158,13 @@ export function applyBalanceSnapshot(
 
 export function resetAccountScope(current: HostUiState, lease: UiAccountLease | null = null): HostUiState {
   // 密码输错、同一个人续期也会走到这里：还是他，就只换代次，正在填的页面不重来。
-  if (lease && lease.userId === current.accountUserId) return { ...current, sessionRevision: lease.sessionRevision }
+  if (lease && lease.userId === current.accountUserId && lease.siteId === current.accountSiteId) return { ...current, sessionRevision: lease.sessionRevision }
   return {
     ...current,
     accountName: '未登录',
     authenticated: false,
     accountUserId: null,
+    accountSiteId: null,
     sessionRevision: null,
     balance: null,
     balanceLoading: false,
