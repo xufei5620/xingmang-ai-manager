@@ -1,0 +1,103 @@
+import { useEffect } from 'react'
+import type { OpenFeatures } from '../../app/features'
+import { ConversationPage } from '../../pages/conversation/ConversationPage'
+import type { BackTarget } from '../../ui/BackButton'
+import type { ChatSession, ChatSessionState } from './chat-session'
+import { unfinishedComposerProps, usedPercentOf } from './composer-props'
+import { describeMissingProvider, toSelection } from './provider-options'
+
+export interface HostConversationProps {
+  readonly chat: ChatSession
+  readonly state: ChatSessionState
+  readonly conversationId: string
+  readonly openFeatures: OpenFeatures
+  readonly back: BackTarget
+  onNewConversation(): void
+  onRecharge(): void
+  onSignIn(): void
+  /** 去安装、配置 AI 的那一页。 */
+  onOpenAgents(): void
+  onNotify(text: string): void
+}
+
+/** 系统里双击就能打开看的。程序、脚本不在里面，免得 AI 写的东西被一点就运行。 */
+const openableExtensions = /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i
+
+export function HostConversation(props: HostConversationProps) {
+  const { chat, state, conversationId: id, onNotify } = props
+  const view = state.conversations[id]
+  const detail = view?.detail
+
+  useEffect(() => {
+    chat.open(id)
+  }, [chat, id])
+
+  const providerId = detail?.providerId ?? state.list.items.find(({ conversationId }) => conversationId === id)?.providerId ?? state.providerId
+  const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
+
+  async function copy(text: string, done: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      onNotify(done)
+    } catch {
+      onNotify('复制失败，请重试')
+    }
+  }
+
+  return (
+    <ConversationPage
+      state={detail ? { status: 'ready', detail } : { status: view?.status === 'failed' ? 'failed' : 'loading' }}
+      header={{ title: detail?.title ?? '对话', back: props.back }}
+      outgoing={view?.outgoing}
+      earlier={view?.earlier ?? 'idle'}
+      answeringRequestId={view?.answeringRequestId}
+      questionLog={view?.questionLog}
+      rechargedBalanceLabel={view?.rechargedBalanceLabel}
+      diffs={view?.diffs ?? {}}
+      isSystemOpenable={(path) => openableExtensions.test(path)}
+      composer={{
+        ...unfinishedComposerProps,
+        openFeatures: props.openFeatures,
+        provider,
+        text: view?.text ?? '',
+        selection: toSelection(provider, chat.choiceFor(id), usedPercentOf(detail?.contextUsage)),
+        folders: [],
+        folderId: null,
+        onTextChange: (text) => chat.setText(id, text),
+        onSelectionChange: (change) => chat.changeSelection(id, change),
+        onSend: () => chat.send(id),
+        onStop: () => void chat.stop(id),
+        onBrowseFolder: () => undefined,
+      }}
+      actions={{
+        onNoticeAction(action, turnId) {
+          switch (action) {
+            case 'continue': return chat.say(id, '继续')
+            // 没发成的那一句还用原来的编号；已经开始过又什么都没做的，按客户的原话重来一轮。
+            case 'retry': return turnId === undefined ? chat.resend(id) : chat.retry(id, turnId)
+            case 'recharge': return props.onRecharge()
+            case 'install':
+            case 'configure': return props.onOpenAgents()
+            case 'sign-in': return props.onSignIn()
+            case 'new-conversation': return props.onNewConversation()
+            case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
+          }
+        },
+        onResend: () => chat.resend(id),
+        onReload: () => void chat.reload(id),
+        onLoadEarlier: () => void chat.loadEarlier(id),
+        onApproval: (requestId, decision) => void chat.respondToApproval(id, requestId, decision),
+        onPlanDecision: (requestId, decision) => void chat.decidePlan(id, requestId, decision),
+        onQuestion: (requestId, response) => void chat.answerQuestion(id, requestId, response),
+        onLateAnswer: (text, requestId) => chat.answerLate(id, text, requestId),
+        onNewConversation: props.onNewConversation,
+        // AI 写的网址不在允许打开的名单里，先给客户复制。
+        onOpenLink: (url) => void copy(url, '链接已复制，请在浏览器中打开'),
+        onCopy: (text) => void copy(text, '已复制'),
+        onRequestDiff: (changeId) => void chat.requestDiff(id, changeId),
+        onOpenFile: (changeId) => void chat.openFile(id, changeId),
+        onRevealFile: (changeId) => void chat.revealFile(id, changeId),
+      }}
+    />
+  )
+}

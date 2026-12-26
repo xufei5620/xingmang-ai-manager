@@ -71,6 +71,8 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     mainWindow: options.mainWindow,
     showMainWindow: options.showMainWindow,
     systemService: options.systemService,
+    nativeChat: options.nativeChat,
+    launch: options.launch,
     accountClient: options.accountClient,
     billing: options.billing,
     hostOptions: options.hostOptions,
@@ -155,6 +157,15 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     definitions,
     services: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime.service as Readonly<Record<string, unknown>>])),
     readAccountLease,
+    onDomainUnavailable(id) {
+      const runtime = runtimes.get(id)
+      runtimes.delete(id)
+      try {
+        runtime?.dispose?.()
+      } catch (error) {
+        noteFailure(id, 'dispose', error)
+      }
+    },
   })
 
   return {

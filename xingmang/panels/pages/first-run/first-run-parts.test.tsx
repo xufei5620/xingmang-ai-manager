@@ -1,0 +1,112 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { InstallBar, SwitchedProviderBar } from './InstallBar'
+import { InstallMark } from './InstallMark'
+import { InstallOthersStrip } from './InstallOthersStrip'
+import { PendingConversation, type PendingConversationProps } from './PendingConversation'
+import type { InstallActions, InstallTarget } from './types'
+import { describeKept, placeNotice } from '../upgrade/UpgradeNotice'
+
+const target: InstallTarget = { id: 'dsh', name: 'DeepSeek', logo: 'deepseek' }
+function nothing() {}
+const actions: InstallActions = { onInstall: nothing, onRestart: nothing }
+
+function renderConversation(patch: Partial<PendingConversationProps>): string {
+  return renderToStaticMarkup(
+    <PendingConversation
+      platform="windows"
+      target={target}
+      install={{ status: 'installing', stage: 'install', percent: 80 }}
+      installActions={actions}
+      message={{ text: '生成周报', attachments: [{ id: 'a', name: '订单.xlsx' }] }}
+      editing={false}
+      sending={false}
+      onSend={nothing}
+      onEdit={nothing}
+      onSaveEdit={nothing}
+      onCancelEdit={nothing}
+      onWithdraw={nothing}
+      {...patch}
+    />,
+  )
+}
+
+describe('install bar', () => {
+  it('writes no number when the size is unknown', () => {
+    const html = renderToStaticMarkup(<InstallBar target={target} view={{ status: 'installing', stage: 'download', percent: null }} platform="windows" actions={actions} />)
+    expect(html).toContain('正在安装 DeepSeek')
+    expect(html).toContain('indeterminate')
+    expect(html).not.toContain('aria-valuenow')
+    expect(html).not.toContain('first-run-percent')
+  })
+
+  it('leaves out buttons whose page is not open yet', () => {
+    const view = { status: 'failed', failure: 'network', percent: 38 } as const
+    expect(renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={actions} />)).not.toContain('检测网络')
+    expect(renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={{ ...actions, onCheckNetwork: nothing }} />)).toContain('检测网络')
+  })
+
+  it('says which tool is used instead', () => {
+    expect(renderToStaticMarkup(<SwitchedProviderBar from={target} toName="Codex" />)).toContain('DeepSeek 暂未开通，已切换为 Codex')
+  })
+})
+
+describe('waiting conversation', () => {
+  it('shows the message, its files, and both ways to change it', () => {
+    const html = renderConversation({})
+    for (const text of ['生成周报', '订单.xlsx', '待发送', '修改', '撤回', '完成后自动发送']) expect(html).toContain(text)
+  })
+
+  it('does not mention the balance when it could not be read', () => {
+    expect(renderConversation({})).not.toContain('余额')
+    expect(renderConversation({ message: { text: '生成周报', attachments: [], failure: 'balance' } })).not.toContain('¥')
+  })
+
+  it('offers the send button only after the recharge arrived', () => {
+    const message = { text: '生成周报', attachments: [], failure: 'balance' } as const
+    const before = renderConversation({ message, balance: { amount: '0.00', state: 'empty' }, onRecharge: nothing })
+    expect(before).toContain('未发送')
+    expect(before).toContain('>充值<')
+    expect(before).not.toContain('>发送<')
+    expect(renderConversation({ message, balance: { amount: '100.00', state: 'recharged' }, onRecharge: nothing })).toContain('>发送<')
+  })
+
+  it('never invites a second send when it is unknown whether the first one went out', () => {
+    const html = renderConversation({ message: { text: '生成周报', attachments: [], failure: 'unconfirmed' }, install: { status: 'ready' } })
+    expect(html).toContain('未能确认是否已发送')
+    for (const text of ['重新发送<', '未发送', '>修改<']) expect(html).not.toContain(text)
+    expect(html).toContain('>撤回<')
+  })
+
+  it('takes away the edit buttons once the message is on its way', () => {
+    const html = renderConversation({ sending: true, install: { status: 'ready' } })
+    expect(html).toContain('正在发送')
+    expect(html).not.toContain('撤回')
+  })
+
+  it('waits for the edit to be saved even if the tool is ready', () => {
+    const html = renderConversation({ editing: true, install: { status: 'ready' } })
+    expect(html).toContain('保存后自动发送')
+    expect(html).not.toContain('正在发送')
+  })
+})
+
+describe('smaller parts', () => {
+  it('hides the strip when nothing is missing', () => {
+    expect(renderToStaticMarkup(<InstallOthersStrip missing={[]} onInstall={nothing} />)).toBe('')
+    expect(renderToStaticMarkup(<InstallOthersStrip missing={[target]} onInstall={nothing} />)).toContain('安装后可由多个 AI 同时执行并互相检查')
+  })
+
+  it('marks the sidebar only while installing or after a failure', () => {
+    expect(renderToStaticMarkup(<InstallMark name="DeepSeek" view={{ status: 'ready' }} />)).toBe('')
+    expect(renderToStaticMarkup(<InstallMark name="DeepSeek" view={{ status: 'installing', stage: 'download', percent: 36 }} />)).toContain('正在安装 DeepSeek 36%')
+    expect(renderToStaticMarkup(<InstallMark name="DeepSeek" view={{ status: 'failed', failure: 'disk', percent: 12 }} />)).toContain('DeepSeek 安装未完成')
+  })
+
+  it('writes no count it does not know and keeps the notice inside the window', () => {
+    expect(describeKept(3, true)).toBe('3 个 AI 工具和 API Key 已保留。')
+    expect(describeKept(undefined, false)).toBe('AI 工具已保留。')
+    expect(placeNotice({ right: 224, top: 734, height: 38 }, 900)).toEqual({ left: 240, bottom: 74 })
+    expect(placeNotice({ right: 56, top: 520, height: 34 }, 560).bottom).toBe(12)
+  })
+})
