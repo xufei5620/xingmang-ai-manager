@@ -216,5 +216,7 @@ export function requestMayHaveLanded(cause: unknown): boolean {
     const reason = classifyNetworkFailure(cause.cause)
     return reason === null || networkFailureCode(cause.cause) === networkChangedCode || !neverSentReasons.has(reason)
   }
-  return cause instanceof Error && /HTTP 5\d\d|响应格式异常/.test(cause.message)
+  if (!(cause instanceof Error)) return true
+  // 认不出原因的传输失败（例如 HTTP/2 半路断开）会原样抛上来，它们带着网络层的代码，不是服务端回的拒绝。
+  return networkFailureCode(cause) !== null || cause instanceof TypeError || /HTTP 5\d\d|响应格式异常|安全上限|^terminated$/.test(cause.message)
 }

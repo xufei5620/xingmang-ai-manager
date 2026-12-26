@@ -276,6 +276,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   const registrationCache = new Map<RealmAccountSiteId, RegistrationStatusCache>()
   let explicitLogoutDepth = 0
   let authOperationDepth = 0
+  let customerAuthActions = 0
   let heldReset: HeldResetCredential | null = null
   let credentialOperationRunning = false
   const profileByOwner = new Map<string, CachedProfile>()
@@ -582,6 +583,11 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     await store.clear().catch(() => undefined)
   }
 
+  /** 客户自己动手登录、换账号或退出了。正在收尾的找回密码看到它变了，就不再替客户登录。 */
+  function noteCustomerAuthAction(): void {
+    customerAuthActions += 1
+  }
+
   async function withAuthTransitionGuard<T>(work: () => Promise<T>): Promise<T> {
     authOperationDepth += 1
     try {
@@ -883,6 +889,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     rememberLogin: boolean | undefined,
   ): Promise<AppliedResetPassword> {
     held.userId = userId
+    const startedAt = customerAuthActions
     let outcome: NewApiPasswordChangeOutcome | undefined
     try {
       if (!realmAccounts.client.changePassword) rejectAccount('UNSUPPORTED')
@@ -896,6 +903,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     if (outcome === 'changed' && signedIn) {
       return { kind: 'applied', snapshot: finalizeLoginSuccess(held.siteId, userId, held.email) }
     }
+    // 等回话时客户已经退出，或者登上了别的账号：下面的试登会把客户刚做的事改回去，只说没能确认。
+    if (customerAuthActions !== startedAt) return settleReset('unknown', held)
     if (outcome !== 'changed' && outcome !== 'unconfirmed') {
       if (!signedIn) await attemptPasswordLogin(held.siteId, held.email, held.password)
       return settleReset('temporary', held)
@@ -1126,6 +1135,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         }
 
         clearPendingTwoFactor()
+        noteCustomerAuthAction()
         const committed = await withAuthTransitionGuard(
           async (): Promise<
             | { readonly kind: 'done'; readonly result: AccountResult<AccountLoginOutcome> }
@@ -1192,6 +1202,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         }
 
         twoFactorSubmitting = true
+        noteCustomerAuthAction()
         const committed = await withAuthTransitionGuard(
           async (): Promise<
             | { readonly kind: 'done'; readonly result: AccountResult<AccountSessionSnapshot> }
@@ -1294,6 +1305,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         }
 
         clearPendingTwoFactor()
+        noteCustomerAuthAction()
         return await withAuthTransitionGuard(async () => {
           let result
           try {
@@ -1387,6 +1399,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return cancelled.ok ? accountOk({ loggedOut: true, sessionRevision: scope.revision() }) : cancelled
         }
         realmAccounts.assertReady()
+        noteCustomerAuthAction()
         return await withAuthTransitionGuard(async () => {
           let hasError = false
           let logoutError: unknown = null
@@ -1617,10 +1630,11 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         if (scope.revision() !== startRevision || activeSiteId() !== siteId) return accountErr('ACCOUNT_SWITCHED', temporaryPasswordSignedOutMessage)
 
         clearPendingTwoFactor()
+        const startedAt = customerAuthActions
         const applied = await withAuthTransitionGuard(async (): Promise<AppliedResetPassword> => {
           let attempt = await attemptPasswordLogin(siteId, parsed.email, credential.password)
           // 断了一下就再登一次：临时密码只有这一份，别因为一次网络抖动就叫客户重新收邮件。
-          if (attempt.kind === 'failed' && failureCodeOf(attempt.cause) === 'NETWORK_ERROR') {
+          if (attempt.kind === 'failed' && customerAuthActions === startedAt && failureCodeOf(attempt.cause) === 'NETWORK_ERROR') {
             attempt = await attemptPasswordLogin(siteId, parsed.email, credential.password)
           }
           if (attempt.kind === 'signed-in') return applyResetPassword(credential, parsed.newPassword, attempt.userId, parsed.rememberLogin)
@@ -1666,6 +1680,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         const switchAccount = realmAccounts.switchSavedAccount.bind(realmAccounts)
         const siteId = activeSiteId()
 
+        noteCustomerAuthAction()
         const result = await withAuthTransitionGuard(async (): Promise<AccountResult<AccountSessionSnapshot>> => {
           try {
             await switchAccount(id)
