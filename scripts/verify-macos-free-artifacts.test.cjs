@@ -1220,6 +1220,9 @@ function inspectableDmgCommandRunner(sourceApp, certificate, infoPlist, options 
     if (command === '/usr/bin/hdiutil' && args[0] === 'detach') {
       calls.push(args)
       if (options.detachFails) throw new Error('resource temporarily unavailable')
+      if (runner.detached().length <= (options.busyDetaches || 0)) {
+        throw new Error('Command failed: /usr/bin/hdiutil detach\nhdiutil: couldn\'t unmount "disk9" - Resource busy\n')
+      }
       fs.rmSync(args[1], { recursive: true, force: true })
       return { stdout: '' }
     }
@@ -1621,7 +1624,35 @@ test('reports a DMG that stays mounted after a successful inspection', async (t)
     expectedVersion: '1.2.3',
     codexhostManifest: fixture.codexhostManifest,
     commandRunner,
+    wait: () => assert.fail('only a busy image is worth waiting for'),
   }), /DMG 卸载失败.*需人工清理/)
+})
+
+test('waits for an image that something else still holds, and still fails when it is never let go', async (t) => {
+  const fixture = await createInspectableZipFixture(t)
+  const certificateSha256 = crypto.createHash('sha256').update(fixture.certificate).digest('hex')
+  const verifyWith = (busyDetaches) => {
+    const commandRunner = inspectableDmgCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist, { busyDetaches })
+    t.after(() => commandRunner.cleanup())
+    const waits = []
+    const verified = verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
+      expectedCertificateSha256: certificateSha256,
+      expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
+      commandRunner,
+      wait: async (milliseconds) => { waits.push(milliseconds) },
+    })
+    return { commandRunner, waits, verified }
+  }
+
+  const released = verifyWith(2)
+  assert.equal((await released.verified).architecture, 'arm64')
+  assert.deepEqual(released.waits, [5_000, 10_000])
+  assert.equal(released.commandRunner.detached().length, 3)
+
+  const held = verifyWith(99)
+  await assert.rejects(() => held.verified, /DMG 卸载失败.*Resource busy/s)
+  assert.deepEqual(held.waits, [5_000, 10_000, 20_000])
 })
 
 test('rejects a free release whose DMGs are signed by a different certificate than its ZIPs', async (t) => {
