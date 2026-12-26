@@ -2,8 +2,10 @@ import { ipcMain as electronIpcMain, type BrowserWindow, type IpcMainInvokeEvent
 import { staleAccountMessage, type AccountWorkGate } from '../account-work-gate'
 import { isRecord } from '../input-guards'
 import { createTrustedIpcRegistrar, type TrustedIpcRegistrar } from '../ipc/trusted-handler'
+import { classifyNetworkFailure } from '../network-failure'
 import { NewApiSessionChangedError } from '../new-api-client'
 import { RealmAccountError } from '../realm-account'
+import { requestDiagnosticsOf } from '../request-diagnostics'
 import type { RuntimeLogStore } from '../runtime-log'
 import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
 import type { UiBridgeChannelPolicy } from './policy'
@@ -110,10 +112,20 @@ export function sendToUiMainFrame(
   }
 }
 
+/** 查问题要知道是哪一种错；错误的正文可能带路径、带内容，不记。 */
+function describeErrorKind(error: unknown): { readonly errorKind?: string } {
+  if (!(error instanceof Error)) return {}
+  const code = (error as NodeJS.ErrnoException).code
+  const kind = typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(code) ? code : error.name
+  return /^[A-Za-z0-9_]{1,41}$/.test(kind) ? { errorKind: kind } : {}
+}
+
 export function createUiBridgeRegistrar<Channel extends string>(
   options: UiBridgeConnection,
   policies: Readonly<Record<Channel, UiBridgeChannelPolicy>>,
   mapFailure: (channel: Channel, error: unknown) => UiBridgeFailure,
+  /** 账号、充值、窗口跟经典界面一样把原因记下来，网址、密钥、路径由 runtimeLog 统一脱敏；各领域的不记。 */
+  recordsReason = false,
 ): TrustedIpcRegistrar<Channel> {
   return createTrustedIpcRegistrar<Channel, UiBridgeChannelPolicy>({
     policies,
@@ -144,12 +156,27 @@ export function createUiBridgeRegistrar<Channel extends string>(
         ...summary,
       })
     },
-    onFailure: (channel, _policy, _args, error, startedAt) => {
+    onFailure: (channel, policy, _args, error, startedAt) => {
       const durationMs = Date.now() - startedAt
-      const mapped = mapFailure(channel, error)
-      options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', {
+      const errorCode = mapFailure(channel, error).error.code
+      // 带密码、对话正文的通道，错误里可能有客户写的内容，只记错误码。
+      if (policy.log === 'secret') {
+        options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', { durationMs, errorCode })
+        return
+      }
+      if (!recordsReason) {
+        options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', { durationMs, errorCode, ...describeErrorKind(error) })
+        return
+      }
+      const reason = error instanceof Error ? error.message : String(error)
+      const networkFailure = classifyNetworkFailure(error)
+      const request = requestDiagnosticsOf(error)
+      options.runtimeLog.log('error', 'ipc', channel, `1.0 通道调用异常：${reason || '未知错误'}`, {
         durationMs,
-        errorCode: mapped.error.code,
+        errorCode,
+        error,
+        ...(networkFailure ? { networkFailure } : {}),
+        ...(request ? { request } : {}),
       })
     },
     mapError: (channel, _policy, _args, error) => mapFailure(channel, error),

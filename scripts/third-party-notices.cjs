@@ -49,6 +49,7 @@ const NATIVE_CLAUDE_SDK_RE = /(?:^|\/)@anthropic-ai\/claude-agent-sdk-(?:win32|d
 const BUNDLES = {
   renderer: { label: 'interface', outDir: 'dist', packagedDir: 'dist' },
   panels: { label: '1.0 interface', outDir: 'dist-panels', packagedDir: 'dist-panels' },
+  'panels-crash': { label: '1.0 interface', outDir: 'dist-panels', packagedDir: 'dist-panels' },
   canvas: { label: 'canvas', outDir: path.join('canvas-v2', 'dist'), packagedDir: 'dist-canvas' },
 }
 
@@ -63,6 +64,9 @@ const EXPECTED_PACKAGES = {
     { name: 'react', why: '1.0 界面' },
     { name: '@fontsource-variable/inter', why: '1.0 界面字体' },
     { name: '@fontsource-variable/noto-sans-sc', why: '1.0 界面中文字体' },
+  ],
+  'panels-crash': [
+    { name: 'react', why: '1.0 界面出错时的那一页' },
   ],
   canvas: [
     { name: '@xyflow/react', why: '画布' },
@@ -171,7 +175,7 @@ function readJsonFile(filePath, label) {
  */
 function readBundleManifest(projectRoot, bundle) {
   const definition = BUNDLES[bundle]
-  const labelNames = { canvas: '画布', panels: '1.0 界面', renderer: '界面' }
+  const labelNames = { canvas: '画布', panels: '1.0 界面', 'panels-crash': '1.0 界面出错页', renderer: '界面' }
   const label = `${labelNames[bundle] ?? '界面'}的第三方包名单`
   const manifest = readJsonFile(manifestPath(projectRoot, bundle), label)
   if (manifest?.schemaVersion !== MANIFEST_SCHEMA_VERSION || manifest.bundle !== bundle

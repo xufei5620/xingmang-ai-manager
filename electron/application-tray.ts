@@ -159,6 +159,10 @@ export interface ApplicationTrayOptions {
   onAccelerationToggle?: TrayAction
   /** 新版本已下载好时托盘里那一项「重启并安装」；缺省时那一项改为打开更新页。 */
   onInstallUpdate?: TrayAction
+  /** 界面里已经能打开的页面，没列的菜单里不出。缺省 = 都能打开。 */
+  offeredPages?: readonly TrayNavigationTarget[]
+  /** 界面接得住「打开某个工具」。缺省 = 接得住；false 时「已安装的工具」不出。 */
+  offersToolLaunch?: boolean
   /** 「关掉手机遥控」：开着的渠道全关，手机上收到的跟在设置里点关一样；缺省时那一项不出。 */
   onRemoteControlOff?: TrayAction
   /** 「打开手机遥控」：把齐了的渠道都打开，跟在设置里点开过同样的检查；缺省时那一项不出。 */
@@ -309,7 +313,7 @@ export function buildApplicationTrayMenu(
   snapshot: ApplicationTraySnapshot,
   actions: Pick<
     ApplicationTrayOptions,
-    'onOpen' | 'onLaunchTool' | 'onNavigate' | 'onQuit' | 'onAccelerationToggle' | 'onInstallUpdate' | 'onRemoteControlOff' | 'onRemoteControlOn' | 'uiSwitchLabel' | 'onSwitchUi'
+    'onOpen' | 'onLaunchTool' | 'onNavigate' | 'onQuit' | 'onAccelerationToggle' | 'onInstallUpdate' | 'onRemoteControlOff' | 'onRemoteControlOn' | 'offeredPages' | 'offersToolLaunch' | 'uiSwitchLabel' | 'onSwitchUi'
   >,
   run: (action: TrayAction) => void,
   appName = '星芒AI管理工具',
@@ -322,6 +326,9 @@ export function buildApplicationTrayMenu(
   const remoteOff = snapshot.remoteControlOn ? actions.onRemoteControlOff : undefined
   // 反过来（YF-8）：都关着、齐了能直接开时，不用进设置翻到最底下。没配对过的、没选文件夹的还得去设置里弄，不出这一项。
   const remoteOn = !snapshot.remoteControlOn && snapshot.remoteControlReady ? actions.onRemoteControlOn : undefined
+  const offers = (target: TrayNavigationTarget) => actions.offeredPages?.includes(target) ?? true
+  // 更新页打不开时，只留点下去真能装的那一项。
+  const installable = snapshot.update?.kind === 'downloaded' && Boolean(actions.onInstallUpdate)
   return [
     { label: `打开${appName}`, click: () => run(actions.onOpen) },
     ...(keepAwake ? [{ label: keepAwake, enabled: false }] : []),
@@ -332,7 +339,7 @@ export function buildApplicationTrayMenu(
     { label: `余额：${trayBalanceText(snapshot, now)}`, enabled: false },
     ...(snapshot.subscriptionLabel ? [{ label: `订阅：${menuLabel(snapshot.subscriptionLabel, '')}`, enabled: false }] : []),
     { type: 'separator' },
-    {
+    ...(actions.offersToolLaunch === false ? [] : [{
       label: '已安装的工具',
       submenu: snapshot.installedTools.length
         ? snapshot.installedTools.map((tool) => ({
@@ -341,11 +348,11 @@ export function buildApplicationTrayMenu(
           click: () => run(() => actions.onLaunchTool(tool.id)),
         }))
         : [{ label: '尚未安装工具', enabled: false }],
-    },
+    }]),
     ...accelerationItems(snapshot.acceleration, actions.onAccelerationToggle, run),
-    { label: '充值', click: () => navigate('topup') },
-    updateItem(snapshot.update, actions.onInstallUpdate, navigate, run),
-    { label: '设置', click: () => navigate('settings') },
+    ...(offers('topup') ? [{ label: '充值', click: () => navigate('topup') }] : []),
+    ...(offers('updates') || installable ? [updateItem(snapshot.update, actions.onInstallUpdate, navigate, run)] : []),
+    ...(offers('settings') ? [{ label: '设置', click: () => navigate('settings') }] : []),
     ...(actions.uiSwitchLabel && actions.onSwitchUi
       ? [{ label: actions.uiSwitchLabel, click: () => run(actions.onSwitchUi!) }]
       : []),
