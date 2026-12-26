@@ -11,7 +11,7 @@ import type {
   UiResult,
 } from '../../../core/index'
 import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
-import { createEventBuffer, prependEarlier } from '../../pages/conversation/conversation-store'
+import { applyChatEvent, createEventBuffer, prependEarlier } from '../../pages/conversation/conversation-store'
 import type { FileDiff } from '../../pages/conversation/FileChanges'
 import { findLast } from '../../pages/conversation/find-last'
 import type { QuestionResponse } from '../../pages/conversation/question-draft'
@@ -19,8 +19,6 @@ import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLog
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
 import type { ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { createObservable } from '../observable'
-import { applyChatEvent } from '../../pages/conversation/conversation-store'
-import { createDraftStore, type ChatDrafts, type ConversationDraft, type DraftStorage } from './chat-drafts'
 import { replayEvents } from './pending-events'
 import { applySelectionChange, describeMissingProvider, diffChoice, emptyChoice, settleChoice, toComposerProvider, toExplicitOptions, type ChatChoice } from './provider-options'
 
@@ -56,13 +54,12 @@ export interface ChatSessionState {
 
 export interface ChatSessionOptions {
   readonly chat: ChatDomainService
-  readonly storage: DraftStorage | null
   createId(): string
   now(): Date
   notify(text: string): void
 }
 
-const emptyState: ChatSessionState = {
+export const emptyChatState: ChatSessionState = {
   catalog: 'loading',
   options: [],
   providers: [],
@@ -108,8 +105,7 @@ export type ChatSession = ReturnType<typeof createChatSession>
 /** 对话这一块的状态：首页输入框、历史列表、打开过的每条对话。界面只读这一份，点了什么都从这里出去。 */
 export function createChatSession(options: ChatSessionOptions) {
   const { chat, notify, now } = options
-  const store = createObservable<ChatSessionState>(emptyState)
-  const drafts = createDraftStore(options.storage)
+  const store = createObservable<ChatSessionState>(emptyChatState)
   const ledgers = new Map<string, SendLedger>()
   const loads = new Map<string, { events: ChatDomainEvent[] }>()
   const buffers = new Map<string, ReturnType<typeof createEventBuffer>>()
@@ -143,24 +139,6 @@ export function createChatSession(options: ChatSessionOptions) {
     } catch {
       return { ok: false, error: { code: 'NO_ANSWER', customerMessage: unfinishedMessage, retryable: true } }
     }
-  }
-
-  function saveDrafts() {
-    if (owner === null) return
-    const { homeText, conversations } = store.getState()
-    const saved: Record<string, ConversationDraft> = {}
-    for (const [id, { text, outgoing }] of Object.entries(conversations)) {
-      const ledger = ledgers.get(id)
-      if (text === '' && !(ledger && outgoing)) continue
-      saved[id] = { ...(text === '' ? {} : { text }), ...(ledger && outgoing ? { pending: { text: outgoing.text, ledger } } : {}) }
-    }
-    drafts.write(owner, { home: homeText, conversations: { ...savedDrafts.conversations, ...saved, ...cleared(conversations, saved) } })
-  }
-
-  /** 存着、这次还没打开过的那些草稿先留着，打开过又清空的才去掉。 */
-  let savedDrafts: ChatDrafts = { home: '', conversations: {} }
-  function cleared(open: ChatSessionState['conversations'], saved: Record<string, ConversationDraft>): Record<string, ConversationDraft> {
-    return Object.fromEntries(Object.keys(open).filter((id) => !(id in saved)).map((id) => [id, {}]))
   }
 
   function providerOf(providerId: string): ComposerProvider {
@@ -297,7 +275,6 @@ export function createChatSession(options: ChatSessionOptions) {
       const questionLog = current.detail ? load.events.reduce((log, event) => logQuestionEvent(log, current.detail ?? detail, event), current.questionLog) : current.questionLog
       return { ...current, status: 'ready', detail, outgoing, questionLog }
     })
-    saveDrafts()
   }
 
   /** 重新读到对话以后：那一句已经在里面了就收掉；不在，就写“未发送”，再点还用原来的编号。 */
@@ -314,18 +291,11 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function show(id: string, detail?: ChatConversationDetail) {
     if (conversation(id)) return
-    const { text = '', pending } = savedDrafts.conversations[id] ?? {}
-    if (pending) ledgers.set(id, pending.ledger)
     store.setState((current) => ({
       ...current,
       conversations: {
         ...current.conversations,
-        [id]: {
-          ...emptyConversation,
-          text,
-          ...(pending ? { outgoing: { text: pending.text, attachments: [], status: { kind: 'sending' as const } } } : {}),
-          ...(detail ? { status: 'ready' as const, detail } : {}),
-        },
+        [id]: detail ? { ...emptyConversation, status: 'ready', detail } : emptyConversation,
       },
     }))
   }
@@ -346,7 +316,7 @@ export function createChatSession(options: ChatSessionOptions) {
     return settleChoice(providerOf(view.detail.providerId), view.choice ?? choiceOf(view.detail))
   }
 
-  /** 唯一往外发一句话的地方。编号先存好再发；结果说不准时停下来，不自己再发一次。 */
+  /** 唯一往外发一句话的地方。编号先记下再发；结果说不准时停下来，不自己再发一次。 */
   async function submit(id: string, text: string, keepsNumber: boolean): Promise<void> {
     const view = conversation(id)
     if (!view?.detail || text.trim() === '' || isBusy(view) || inFlight.has(id)) return
@@ -365,7 +335,6 @@ export function createChatSession(options: ChatSessionOptions) {
     ledgers.set(id, ledger)
     inFlight.add(id)
     patch(id, (current) => ({ ...current, outgoing: { text, attachments: [], status: { kind: 'sending' } }, rechargedBalanceLabel: undefined }))
-    saveDrafts()
     const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice) }))
     if (started !== generation) return
     inFlight.delete(id)
@@ -375,12 +344,10 @@ export function createChatSession(options: ChatSessionOptions) {
       // 开始的那条事件一般先到；没到的（例如同一个编号点了第二次）重新读一次就有了。
       if (conversation(id)?.detail?.messages.some(({ messageId }) => messageId === userMessageId)) patch(id, (current) => ({ ...current, outgoing: undefined }))
       else await readConversation(id)
-      saveDrafts()
       return
     }
     const failure = result.ok ? { code: result.data.accepted ? 'BACKEND_GUARD_BLOCKED' as const : result.data.blocked.code, customerMessage: result.data.accepted ? undefined : result.data.blocked.customerMessage } : result.error
     settleFailure(id, text, failure)
-    saveDrafts()
   }
 
   function settleFailure(id: string, text: string, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
@@ -433,11 +400,8 @@ export function createChatSession(options: ChatSessionOptions) {
     ledgers.clear()
     inFlight.clear()
     lastBalance = undefined
-    savedDrafts = { home: '', conversations: {} }
-    store.setState(() => emptyState)
+    store.setState(() => emptyChatState)
   }
-
-  const unsubscribe = chat.subscribe(receive)
 
   return {
     getState: store.getState,
@@ -455,19 +419,12 @@ export function createChatSession(options: ChatSessionOptions) {
         return
       }
       clear()
-      if (owner !== null || next === null) drafts.clear()
       owner = next
-      if (next === null) return
-      savedDrafts = drafts.read(next)
-      update({ homeText: savedDrafts.home })
-      refresh()
+      if (next !== null) refresh()
     },
-
-    reloadCatalog: loadCatalog,
 
     setHomeText(text: string) {
       update({ homeText: text })
-      saveDrafts()
     },
 
     selectProvider(providerId: string) {
@@ -538,7 +495,6 @@ export function createChatSession(options: ChatSessionOptions) {
 
     setText(id: string, text: string) {
       patch(id, (current) => ({ ...current, text }))
-      saveDrafts()
     },
 
     choiceFor,
@@ -638,6 +594,22 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     reloadList: loadList,
+    reloadCatalog: loadCatalog,
+
+    /** AI 名单读到了，或者确定读不到。窗口说“准备好了”之前等它。 */
+    catalogSettled(): Promise<void> {
+      return new Promise((resolve) => {
+        function check(): boolean {
+          return owner === null || store.getState().catalog !== 'loading'
+        }
+        if (check()) return resolve()
+        const stop = store.subscribe(() => {
+          if (!check()) return
+          stop()
+          resolve()
+        })
+      })
+    },
 
     async loadMore() {
       const { list } = store.getState()
@@ -666,10 +638,14 @@ export function createChatSession(options: ChatSessionOptions) {
       }
     },
 
-    dispose() {
-      unsubscribe()
-      generation += 1
-      for (const buffer of buffers.values()) buffer.clear()
+    /** 开始听主程序的事件，返回停下来的办法。 */
+    connect() {
+      const unsubscribe = chat.subscribe(receive)
+      return () => {
+        unsubscribe()
+        clear()
+        owner = null
+      }
     },
   }
 }
