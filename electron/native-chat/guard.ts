@@ -5,6 +5,7 @@ import {
   clearStreamBuffers,
   createStreamBuffers,
   flushStreamBuffers,
+  releaseStreamTails,
   formatDiagnosticFailure,
   redactChatContentText,
   type ContentRedactionContext,
@@ -492,8 +493,20 @@ export function createNativeChatGuard(
       logFailure: (ev, err, det) => logUpstreamFailure(ev, err, det, session),
     }
 
-    if (rawEvent.type === 'turn-completed') {
-      flushStreamBuffers(session.streamBuffers, rawEvent.nativeSessionId, rawEvent.turnId, rawEvent.requestId, getSensitiveValuesForSession(session), emitToListeners)
+    if (rawEvent.type === 'turn-completed' || rawEvent.type === 'turn-failed' || rawEvent.type === 'disconnected') {
+      const turnId = currentTurn.kind === 'running' ? currentTurn.turnId : null
+      const matches = isTurnActive && (!rawEvent.requestId || rawEvent.requestId === currentTurn.requestId)
+        && (!rawEvent.turnId || !turnId || rawEvent.turnId === turnId)
+      if (matches && (turnId || rawEvent.turnId)) {
+        flushStreamBuffers(session.streamBuffers, session.nativeSessionId, (turnId || rawEvent.turnId)!,
+          currentTurn.requestId, getSensitiveValuesForSession(session), emitToListeners)
+      }
+    }
+
+    if (rawEvent.type === 'action-started' && matchesActiveTurn) {
+      releaseStreamTails(session.streamBuffers, session.nativeSessionId, rawEvent.turnId, currentTurn.requestId, emitToListeners)
+      // A listener may have stopped the turn while taking the tail.
+      if (session.turn !== currentTurn) return
     }
 
     let sanitized: NativeChatGuardEvent | null = null
@@ -626,7 +639,6 @@ export function createNativeChatGuard(
         rawOptionLabels: rawOptionLabelsForQuestion,
       })
     } else if (sanitized.type === 'turn-completed' || sanitized.type === 'turn-failed') {
-      if (sanitized.type === 'turn-failed') clearStreamBuffers(session.streamBuffers)
       const currentTurnId = session.turn.kind === 'running' ? session.turn.turnId : null
       const activeReqId = session.turn.kind === 'sending' || session.turn.kind === 'running' ? session.turn.requestId : undefined
       const resolvedTurnId = sanitized.turnId ?? currentTurnId ?? undefined
@@ -638,6 +650,7 @@ export function createNativeChatGuard(
       if (resolvedTurnId) terminatedTurnKeys.add(scopeKey(session.sessionEpoch, resolvedTurnId))
       if (resolvedRequestId) terminatedRequestKeys.add(scopeKey(session.sessionEpoch, resolvedRequestId))
       if (matchesCurrent) {
+        clearStreamBuffers(session.streamBuffers)
         session.turn = { kind: 'idle' }
         session.acceptingEvents = false
       }
@@ -911,9 +924,17 @@ export function createNativeChatGuard(
     session: ActiveSessionState,
     stopInput: { readonly turnId?: string; readonly requestId?: string; readonly reason?: string; readonly timeoutMs?: number },
   ): Promise<NativeChatResult<NativeChatStopTurnResult>> {
+    // 只在关门之前放出守卫自己留着的字。关门以后不论谁送来的都不收，不为停止另开口子。
+    if (stopInput.turnId) {
+      const running = session.turn
+      flushStreamBuffers(session.streamBuffers, session.nativeSessionId, stopInput.turnId, stopInput.requestId,
+        getSensitiveValuesForSession(session), emitToListeners)
+      // 订阅方可能就在收到这几个字时又点了一次停止，那一次已经在停了，不再停第二遍。
+      if (session.turn !== running && session.turn.kind === 'stopping') return session.turn.stopPromise
+    }
+    clearStreamBuffers(session.streamBuffers)
     session.acceptingEvents = false
     session.stopSequence += 1
-    clearStreamBuffers(session.streamBuffers)
     if (stopInput.turnId) terminatedTurnKeys.add(scopeKey(session.sessionEpoch, stopInput.turnId))
     if (stopInput.requestId) terminatedRequestKeys.add(scopeKey(session.sessionEpoch, stopInput.requestId))
     clearPendingInteractivesForTurn(session.sessionEpoch, stopInput.turnId, stopInput.requestId)

@@ -1,0 +1,9 @@
+/* 升级提示：贴着左侧栏，箭头指着“AI 智能体”。位置由 UpgradeNotice.tsx 量出来。 */
+.upgrade-notice { position: absolute; z-index: 30; width: 286px; padding: 16px 18px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), 0 18px 50px #0f2d5e3d; animation: upgrade-notice-enter .34s cubic-bezier(.2, .8, .2, 1); }
+.upgrade-notice::before { content: ''; position: absolute; left: -7px; bottom: 67px; width: 14px; height: 14px; rotate: 45deg; border-radius: 0 0 0 3px; background: var(--card); box-shadow: -1px 1px 0 0 var(--line-2); }
+.upgrade-notice b { display: block; font-size: 16px; }
+.upgrade-notice b + span { display: block; margin-top: 3px; font-size: 14px; color: var(--ink-2); }
+.upgrade-notice-buttons { display: flex; gap: 8px; margin-top: 15px; }
+.upgrade-notice .xm-button { height: 36px; }
+@keyframes upgrade-notice-enter { from { opacity: 0; translate: -8px 0; } }
+@media (prefers-reduced-motion: reduce) { .upgrade-notice { animation: none; } }

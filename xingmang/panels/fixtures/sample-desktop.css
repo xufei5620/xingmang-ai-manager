@@ -1,0 +1,24 @@
+/* 示例桌面，只给预览和比对用 */
+.sample-desktop { position: absolute; inset: 0; background-size: cover; background-position: 50%; }
+.sample-app { position: absolute; left: 170px; top: 64px; width: 1100px; height: 716px; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; font-size: 14px; background: #fff; color: #1c2738; box-shadow: 0 30px 80px #0b1c3a59; }
+.sample-app-title { height: 40px; flex: none; padding: 0 14px; display: flex; align-items: center; gap: 9px; background: #e9eef0; }
+.sample-app-title > span:nth-child(2) { flex: 1; }
+.sample-app-title > span:last-child { display: flex; gap: 22px; align-items: center; color: #5a6675; }
+.sample-app-body { flex: 1; display: flex; min-height: 0; }
+.sample-app-sections { width: 132px; flex: none; padding: 12px 10px; display: flex; flex-direction: column; gap: 3px; background: #f4f7f7; }
+.sample-app-sections span { height: 38px; line-height: 38px; border-radius: 8px; padding: 0 14px; color: #46536a; }
+.sample-app-sections .on { background: #d9ebe6; color: #135b4d; font-weight: 600; }
+.sample-app-main { flex: 1; padding: 24px 28px; }
+.sample-app-main h3 { font-size: 20px; margin-bottom: 18px; }
+.sample-app-form { display: grid; grid-template-columns: repeat(5, 154px) 1fr; gap: 0 12px; align-items: end; margin-bottom: 26px; }
+.sample-app-form label span { display: block; font-size: 12.5px; color: #66738a; margin-bottom: 6px; }
+.sample-app-form i { display: block; font-style: normal; height: 38px; line-height: 38px; border-radius: 8px; padding: 0 11px; box-shadow: inset 0 0 0 1px #cfd8e4; white-space: nowrap; overflow: hidden; }
+.sample-app-form i.on { box-shadow: inset 0 0 0 2px #2f6fce, 0 0 0 4px #2f6fce26; }
+.sample-app-form em { font-style: normal; height: 38px; line-height: 38px; border-radius: 8px; background: #1f7a68; color: #fff; text-align: center; font-weight: 500; }
+.sample-app-table > div { display: grid; grid-template-columns: 70px 120px 130px 1fr 100px 120px; height: 46px; align-items: center; padding: 0 12px; border-top: 1px solid #e9edf2; font-variant-numeric: tabular-nums; }
+.sample-app-table > div:first-child { border: 0; background: #f3f6f8; border-radius: 8px; height: 38px; color: #66738a; font-size: 13px; }
+.sample-app-table > div span:nth-child(n + 5) { text-align: right; }
+.sample-taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 52px; display: flex; align-items: center; justify-content: flex-end; gap: 4px; padding: 0 20px; background: #f4f8fddb; color: #16243d; backdrop-filter: blur(24px); }
+.sample-taskbar :is(button, span) { width: 38px; height: 38px; border-radius: 9px; display: grid; place-items: center; }
+.sample-taskbar button:hover { background: #12294d17; }
+.sample-taskbar time { font-size: 12px; line-height: 1.4; text-align: right; margin-left: 8px; }

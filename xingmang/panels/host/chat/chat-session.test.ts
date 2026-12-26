@@ -1,0 +1,413 @@
+import { describe, expect, it, vi } from 'vitest'
+import { uiErr, uiOk, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
+import { createChatSession, deriveTitle } from './chat-session'
+
+type SendResult = UiResult<ChatSendMessageResult, ChatErrorCode>
+
+function accepted({ conversationId }: ChatSendMessageInput, turnId = 'turn-1'): SendResult {
+  return uiOk({ accepted: true, conversationId, turnId, userMessageId: `${turnId}:user` })
+}
+
+async function open(chat: Partial<ChatDomainService> = {}, owner: string | null = 'xm:7') {
+  const sent: ChatSendMessageInput[] = []
+  const stored = new Map<string, ChatConversationDetail>()
+  const sendMessage = vi.fn(async (input: ChatSendMessageInput): Promise<SendResult> => accepted(input))
+  const createConversation = vi.fn(async (input: { readonly title?: string }): Promise<UiResult<ChatConversationDetail, ChatErrorCode>> => {
+    const detail = createFakeConversation('talk-1', { title: input.title ?? '新对话' })
+    stored.set(detail.conversationId, detail)
+    return uiOk(detail)
+  })
+  const fake = createFakeBridge({
+    chat: {
+      listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude')])),
+      getDefaults: async ({ providerId }) => uiOk({ providerId, modelId: `${providerId}-large`, reasoningEffort: 'high', permissionMode: 'ask', interactionMode: 'default', fastMode: null, missingNotices: [], updatedAt: '' } as never),
+      listConversations: async () => uiOk({ items: [...stored.values()], nextCursor: null, hasMore: false }),
+      getConversation: async ({ conversationId }) => {
+        const detail = stored.get(conversationId)
+        return detail ? uiOk(detail) : uiErr('CONVERSATION_NOT_FOUND', '对话不存在')
+      },
+      createConversation,
+      ...chat,
+      sendMessage: async (input) => {
+        sent.push(input)
+        return sendMessage(input)
+      },
+    },
+  })
+  const notes: string[] = []
+  let nextId = 0
+  const session = createChatSession({ chat: fake.bridge.chat, createId: () => `id-${nextId += 1}`, now: () => new Date('2026-12-26T00:00:00.000Z'), notify: (text) => notes.push(text) })
+  session.connect()
+  session.signIn(owner)
+  await settle()
+  const start = (id: string, turnId: string, text: string) => fake.emit.chat({ type: 'turn-started', sessionRevision: 1, conversationId: id, turnId, message: createFakeMessage(`${turnId}:user`, turnId, 'user', text) })
+  return { session, emit: fake.emit.chat, sent, sendMessage, createConversation, stored, notes, start, view: (id: string) => session.getState().conversations[id] }
+}
+
+describe('deriveTitle', () => {
+  it('uses the first line the customer wrote and never a key', () => {
+    expect(deriveTitle('\n  整理  订单\n第二行')).toBe('整理 订单')
+    expect(deriveTitle('用 sk-abcdef 登录')).toBeUndefined()
+    expect([...deriveTitle('长'.repeat(80)) ?? '']).toHaveLength(40)
+    expect(deriveTitle('   ')).toBeUndefined()
+  })
+})
+
+describe('chat session on the home page', () => {
+  it('sends exactly the options on screen, once, and gives the new conversation back at once', async () => {
+    const { session, sent, createConversation, sendMessage, view } = await open()
+    sendMessage.mockImplementation(() => new Promise(() => undefined))
+    session.changeHomeSelection({ permissionId: 'auto' })
+    session.setHomeText('整理订单')
+    const [first, second] = await Promise.all([session.sendFromHome(), session.sendFromHome()])
+    expect([first, second]).toEqual(['talk-1', undefined])
+    expect(createConversation).toHaveBeenCalledOnce()
+    expect(createConversation).toHaveBeenCalledWith({ providerId: 'codex', title: '整理订单', modelId: 'codex-large', reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'default' })
+    expect(sent).toEqual([{ conversationId: 'talk-1', clientRequestId: 'id-1', text: '整理订单', modelId: 'codex-large', reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'default' }])
+    expect(session.getState().homeText).toBe('')
+    expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'sending' })
+  })
+
+  it('keeps what was typed while the conversation was being created', async () => {
+    const { session } = await open()
+    session.setHomeText('整理订单')
+    const sending = session.sendFromHome()
+    session.setHomeText('整理订单，还有发票')
+    await sending
+    expect(session.getState().homeText).toBe('整理订单，还有发票')
+  })
+
+  it('keeps the words when the conversation could not be created', async () => {
+    const { session, sent, notes, createConversation } = await open()
+    createConversation.mockResolvedValue(uiErr('TOOL_NOT_INSTALLED', '尚未安装 Codex'))
+    session.setHomeText('整理订单')
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(session.getState()).toMatchObject({ homeText: '整理订单', creating: false })
+    expect(notes).toEqual(['尚未安装 Codex'])
+    expect(sent).toEqual([])
+  })
+
+  it('creates the conversation without a name when only the name was refused', async () => {
+    const { session, createConversation, sent } = await open()
+    createConversation.mockResolvedValueOnce(uiErr('INVALID_INPUT', '名称不可用'))
+    session.setHomeText('整理订单')
+    await expect(session.sendFromHome()).resolves.toBe('talk-1')
+    expect(createConversation.mock.calls[1]?.[0]).not.toHaveProperty('title')
+    await settle()
+    expect(sent).toHaveLength(1)
+  })
+
+  it('offers a chosen folder for one conversation only', async () => {
+    let picked = 0
+    const { session, createConversation } = await open({
+      selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: `folder-${picked += 1}`, displayName: '网店', isDefaultWorkspace: false } }),
+    })
+    await session.browseFolder()
+    expect(session.getState()).toMatchObject({ folderId: 'folder-1', folders: [{ id: 'folder-1', name: '网店' }] })
+    session.setHomeText('整理订单')
+    await session.sendFromHome()
+    expect(createConversation).toHaveBeenLastCalledWith(expect.objectContaining({ projectFolderId: 'folder-1' }))
+    expect(session.getState()).toMatchObject({ folderId: null, folders: [] })
+    await session.browseFolder()
+    session.setHomeText('再整理一次')
+    await session.sendFromHome()
+    expect(createConversation).toHaveBeenLastCalledWith(expect.objectContaining({ projectFolderId: 'folder-2' }))
+  })
+
+  it('takes a refused folder off the menu and keeps it after any other failure', async () => {
+    const { session, createConversation, notes } = await open({
+      selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } }),
+    })
+    await session.browseFolder()
+    session.setHomeText('整理订单')
+    createConversation.mockResolvedValue(uiErr('TOOL_NOT_INSTALLED', '尚未安装 Codex'))
+    await session.sendFromHome()
+    expect(session.getState().folderId).toBe('folder-1')
+    createConversation.mockResolvedValue(uiErr('INVALID_INPUT', '无法使用这个项目文件夹，请重新选择。'))
+    await session.sendFromHome()
+    expect(session.getState()).toMatchObject({ folderId: null, folders: [], homeText: '整理订单' })
+    expect(notes.at(-1)).toBe('无法使用这个项目文件夹，请重新选择。')
+  })
+
+  it('starts with the AI the main process picked and remembers each AI separately', async () => {
+    const setDefaultProvider = vi.fn(async () => uiErr('UNSUPPORTED', '') as never)
+    const { session } = await open({ setDefaultProvider })
+    expect(session.getState().providerId).toBe('codex')
+    session.changeHomeSelection({ modelId: 'codex-small' })
+    session.selectProvider('claude')
+    await settle()
+    expect(setDefaultProvider).toHaveBeenCalledWith({ providerId: 'claude' })
+    expect(session.getState().choices.claude?.modelId).toBe('claude-large')
+    // 小模型没有思考强度，不能把原来那一档带过去。
+    expect(session.getState().choices.codex).toMatchObject({ modelId: 'codex-small', reasoningEffort: null })
+  })
+
+  it('reports an unreadable AI list and recovers when it is read again', async () => {
+    const listProviders = vi.fn(async () => uiErr('NETWORK_ERROR' as const, '') as never)
+    const { session } = await open({ listProviders })
+    expect(session.getState().catalog).toBe('failed')
+    await expect(session.catalogSettled()).resolves.toBeUndefined()
+    listProviders.mockResolvedValue(uiOk(createFakeCatalog([createFakeProvider('codex')])) as never)
+    await session.reloadCatalog()
+    expect(session.getState()).toMatchObject({ catalog: 'ready', providerId: 'codex' })
+  })
+
+  it('never lets a slow AI list replace a newer one', async () => {
+    let answer!: (value: never) => void
+    const { session, emit } = await open({ listProviders: () => new Promise((resolve) => { answer = resolve as never }) })
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('claude')]) })
+    answer(uiOk(createFakeCatalog([createFakeProvider('codex')])) as never)
+    await settle()
+    expect(session.getState().providers.map(({ id }) => id)).toEqual(['claude'])
+  })
+})
+
+describe('chat session in a conversation', () => {
+  async function openTalk(parts?: Partial<ChatDomainService>) {
+    const context = await open(parts)
+    context.stored.set('talk-1', createFakeConversation('talk-1'))
+    context.session.open('talk-1')
+    await settle()
+    return context
+  }
+
+  it('shows the answer as it is written', async () => {
+    const { session, start, emit, view } = await openTalk()
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    expect(view('talk-1')).toMatchObject({ text: '', outgoing: { text: '你好', status: { kind: 'sending' } } })
+    start('talk-1', 'turn-1', '你好')
+    await settle()
+    expect(view('talk-1')?.outgoing).toBeUndefined()
+    expect(view('talk-1')?.detail?.runState).toBe('running')
+    emit({ type: 'turn-completed', sessionRevision: 1, conversationId: 'talk-1', turnId: 'turn-1', message: createFakeMessage('turn-1:reply', 'turn-1', 'assistant', '你好，我是 Codex'), contextUsage: { status: 'unknown', reason: 'provider-unreported' } })
+    expect(view('talk-1')?.detail).toMatchObject({ runState: 'idle' })
+    expect(view('talk-1')?.detail?.messages.map(({ content }) => content)).toEqual(['你好', '你好，我是 Codex'])
+  })
+
+  it('sends one message however fast the button is pressed, and none while an answer is running', async () => {
+    const { session, start, sent } = await openTalk()
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    session.send('talk-1')
+    session.say('talk-1', '继续')
+    start('talk-1', 'turn-1', '你好')
+    await settle()
+    session.say('talk-1', '继续')
+    await settle()
+    expect(sent.map(({ text }) => text)).toEqual(['你好'])
+  })
+
+  it('keeps the number when the same unsent words are sent again, and takes a new one once they change', async () => {
+    const { session, sent, sendMessage, view } = await openTalk()
+    sendMessage.mockResolvedValue(uiErr('NETWORK_ERROR', '网络连接失败'))
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    await settle()
+    expect(view('talk-1')?.outgoing?.status).toMatchObject({ kind: 'blocked', code: 'NETWORK_ERROR' })
+    session.resend('talk-1')
+    await settle()
+    session.setText('talk-1', '换一句')
+    session.send('talk-1')
+    await settle()
+    expect(sent.map(({ clientRequestId }) => clientRequestId)).toEqual(['id-1', 'id-1', 'id-2'])
+  })
+
+  it('never sends again by itself when it cannot know whether the message was sent', async () => {
+    for (const failure of [async () => uiErr('BACKEND_GUARD_BLOCKED' as const, '请核对对话内容'), async () => uiErr('ACCOUNT_SWITCHED' as const, ''), async () => { throw new Error('gone') }]) {
+      const { session, sent, sendMessage, view } = await openTalk()
+      sendMessage.mockImplementation(failure)
+      session.setText('talk-1', '你好')
+      session.send('talk-1')
+      await settle()
+      expect(sent).toHaveLength(1)
+      expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'blocked', code: 'BACKEND_GUARD_BLOCKED' })
+      expect(view('talk-1')?.text).toBe('')
+    }
+  })
+
+  it('shows the message once when reading again proves it did arrive', async () => {
+    const { session, sendMessage, stored, view } = await openTalk()
+    sendMessage.mockImplementation(async () => {
+      stored.set('talk-1', createFakeConversation('talk-1', { messages: [createFakeMessage('m1', 'turn-1', 'user', '你好')] }))
+      return uiErr('BACKEND_GUARD_BLOCKED', '')
+    })
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    await settle()
+    expect(view('talk-1')?.outgoing).toBeUndefined()
+    expect(view('talk-1')?.detail?.messages).toHaveLength(1)
+  })
+
+  it('puts the words back when they were stopped before the turn began', async () => {
+    const { session, sendMessage, view } = await openTalk()
+    sendMessage.mockResolvedValue(uiErr('TURN_NOT_RUNNING', ''))
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '你好', outgoing: undefined })
+  })
+
+  for (const stopAnswersFirst of [true, false]) {
+    it(`can send again after a stop that came before the turn was recorded, with the ${stopAnswersFirst ? 'stop' : 'send'} answering first`, async () => {
+      let answerStop!: () => void
+      let answerSend!: () => void
+      const stopTurn = vi.fn(() => new Promise<never>((resolve) => { answerStop = () => resolve(uiOk({ stopped: true }) as never) }))
+      const { session, sent, sendMessage, view } = await openTalk({ stopTurn })
+      sendMessage.mockImplementationOnce(() => new Promise((resolve) => { answerSend = () => resolve(uiErr('TURN_NOT_RUNNING', '')) }))
+      session.setText('talk-1', '你好')
+      session.send('talk-1')
+      void session.stop('talk-1')
+      expect(view('talk-1')?.detail?.runState).toBe('stopping')
+      const answers = stopAnswersFirst ? [answerStop, answerSend] : [answerSend, answerStop]
+      for (const answer of answers) {
+        answer()
+        await settle()
+      }
+      expect(view('talk-1')).toMatchObject({ text: '你好', outgoing: undefined, detail: { runState: 'idle' } })
+      session.send('talk-1')
+      expect(sent).toHaveLength(2)
+    })
+  }
+
+  it('gives the stop button back when the stop itself failed and the talk could not be read again', async () => {
+    const { session, stored, start, view } = await openTalk({ stopTurn: async () => uiErr('NETWORK_ERROR', '停止失败') as never })
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    start('talk-1', 'turn-1', '你好')
+    await settle()
+    stored.clear()
+    await session.stop('talk-1')
+    expect(view('talk-1')?.detail?.runState).toBe('running')
+  })
+
+  it('does not take an earlier message with the same words for the one it is unsure about', async () => {
+    const { session, sendMessage, stored, view } = await openTalk()
+    stored.set('talk-1', createFakeConversation('talk-1', { messages: [createFakeMessage('m1', 'turn-1', 'user', '继续')] }))
+    await session.reload('talk-1')
+    sendMessage.mockResolvedValue(uiErr('BACKEND_GUARD_BLOCKED', ''))
+    session.say('talk-1', '继续')
+    await settle()
+    expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'blocked', code: 'BACKEND_GUARD_BLOCKED' })
+  })
+
+  it('knows whether words are still waiting to be sent', async () => {
+    const { session, sendMessage } = await openTalk()
+    expect(session.hasUnsentWords()).toBe(false)
+    session.setText('talk-1', '你好')
+    expect(session.hasUnsentWords()).toBe(true)
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', ''))
+    session.send('talk-1')
+    await settle()
+    expect(session.hasUnsentWords()).toBe(true)
+    session.signIn('xm:8')
+    expect(session.hasUnsentWords()).toBe(false)
+    session.setHomeText('首页')
+    expect(session.hasUnsentWords()).toBe(true)
+    session.setHomeText('')
+    expect(session.hasUnsentWords()).toBe(false)
+  })
+
+  it('answers an approval once and lets the customer try again when it was not taken', async () => {
+    const respondInteractiveRequest = vi.fn(async () => uiErr('NETWORK_ERROR' as const, '网络连接失败') as never)
+    const { session, view, notes } = await openTalk({ respondInteractiveRequest })
+    const first = session.respondToApproval('talk-1', 'ask-1', 'allow-once')
+    await session.respondToApproval('talk-1', 'ask-1', 'allow-once')
+    await first
+    expect(respondInteractiveRequest).toHaveBeenCalledTimes(1)
+    expect(respondInteractiveRequest).toHaveBeenCalledWith({ kind: 'permission', conversationId: 'talk-1', requestId: 'ask-1', decision: 'allow-once' })
+    expect(view('talk-1')?.answeringRequestId).toBeUndefined()
+    expect(notes).toEqual(['网络连接失败'])
+  })
+
+  it('offers to go on after a recharge only in the conversation that ran out of balance', async () => {
+    const { session, stored, view } = await openTalk()
+    stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))
+    session.open('talk-2')
+    await settle()
+    session.noteBalance(0, '¥0.00')
+    session.noteBalance(0, '¥0.00')
+    expect(view('talk-2')?.rechargedBalanceLabel).toBeUndefined()
+    session.noteBalance(20, '¥20.00')
+    expect(view('talk-2')?.rechargedBalanceLabel).toBe('¥20.00')
+    expect(view('talk-1')?.rechargedBalanceLabel).toBeUndefined()
+  })
+})
+
+describe('chat session across sign-ins', () => {
+  it('keeps the words and rereads the talk when the same person signs in again', async () => {
+    const { session, stored, view } = await open()
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    await settle()
+    session.setText('talk-1', '写到一半')
+    session.setHomeText('首页写到一半')
+    stored.set('talk-1', createFakeConversation('talk-1', { title: '新名字' }))
+    session.signIn('xm:7')
+    await settle()
+    expect(session.getState().homeText).toBe('首页写到一半')
+    expect(view('talk-1')).toMatchObject({ text: '写到一半', detail: { title: '新名字' } })
+  })
+
+  it('leaves nothing behind for the next person, not even an answer that comes late', async () => {
+    const { session, sendMessage, stored } = await open()
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    await settle()
+    let answer!: (result: SendResult) => void
+    sendMessage.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    session.setHomeText('上一个人的话')
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    stored.clear()
+    session.signIn('xm:8')
+    answer(uiErr('NETWORK_ERROR', '网络连接失败'))
+    await settle()
+    expect(session.getState()).toMatchObject({ homeText: '', conversations: {}, list: { items: [] } })
+    session.signIn(null)
+    expect(session.getState()).toMatchObject({ providers: [], conversations: {} })
+  })
+
+  it('ignores chat events while nobody is signed in', async () => {
+    const { session, emit } = await open({}, null)
+    emit({ type: 'conversation-created', sessionRevision: 1, conversation: createFakeConversation('talk-9') })
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex')]) })
+    expect(session.getState()).toMatchObject({ providers: [], list: { items: [] } })
+  })
+})
+
+describe('questions left open when a turn ends', () => {
+  const question = { kind: 'question', requestId: 'ask-1', conversationId: 'talk-1', turnId: 'turn-1', sessionRevision: 1, questions: [{ id: 'q1', question: '用哪种格式？', options: [{ id: 'a', label: '表格' }] }], createdAt: '2026-12-26T00:00:00.000Z' } as never
+  const base = { sessionRevision: 1, conversationId: 'talk-1' }
+
+  async function asked() {
+    const opened = await open({ respondInteractiveRequest: async () => uiOk({ accepted: true }) as never })
+    opened.session.setHomeText('整理订单')
+    await opened.session.sendFromHome()
+    await settle()
+    opened.start('talk-1', 'turn-1', '整理订单')
+    opened.emit({ ...base, type: 'interactive-request-opened', request: question })
+    await vi.waitFor(() => expect(opened.view('talk-1')?.detail?.pendingRequest).toMatchObject({ requestId: 'ask-1' }))
+    return opened
+  }
+
+  // The main process withdraws the question first and only then says the turn ended.
+  it('keeps the question in the record when the turn is stopped', async () => {
+    const { emit, view } = await asked()
+    emit({ ...base, type: 'interactive-request-resolved', requestId: 'ask-1' })
+    emit({ ...base, type: 'turn-stopped', turnId: 'turn-1', reason: 'user-stopped', hasProgress: false })
+    await vi.waitFor(() => expect(view('talk-1')?.questionLog).toMatchObject([{ requestId: 'ask-1', result: { kind: 'unanswered', byCustomer: true } }]))
+  })
+
+  it('does not turn an answered question into an unanswered one', async () => {
+    const { session, emit, view } = await asked()
+    const answering = session.answerQuestion('talk-1', 'ask-1', { answers: { q1: ['a'] } })
+    emit({ ...base, type: 'interactive-request-resolved', requestId: 'ask-1' })
+    await answering
+    await vi.waitFor(() => expect(view('talk-1')?.questionLog).toMatchObject([{ result: { kind: 'answered' } }]))
+    emit({ ...base, type: 'turn-stopped', turnId: 'turn-1', reason: 'user-stopped', hasProgress: false })
+    await vi.waitFor(() => expect(view('talk-1')?.detail?.runState).not.toBe('running'))
+    expect(view('talk-1')?.questionLog).toMatchObject([{ result: { kind: 'answered' } }])
+  })
+})
