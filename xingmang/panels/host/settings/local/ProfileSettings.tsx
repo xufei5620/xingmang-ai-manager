@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { AccountDomainService, AccountErrorCode, AccountProfileSnapshot, AccountSessionSnapshot } from '../../../../core/account-contract'
-import { uiOk, type UiResult } from '../../../../core/common'
+import type { UiResult } from '../../../../core/common'
 import { AccountPage } from '../../../pages/account/AccountPage'
 import { AvatarDialog } from '../../../pages/account/AvatarDialog'
 import { PasswordDialog } from '../../../pages/account/PasswordDialog'
@@ -28,7 +28,7 @@ export async function readProfile(account: AccountDomainService): Promise<UiResu
   const [session, profile, remembered] = await Promise.all([account.getSession(), account.getProfile(), account.getRememberedLogin()])
   if (!session.ok) return session
   if (!profile.ok) return profile
-  return uiOk({ session: session.data, profile: profile.data, remembered: remembered.ok && remembered.data.hasStoredCredential })
+  return { ok: true, data: { session: session.data, profile: profile.data, remembered: remembered.ok && remembered.data.hasStoredCredential } }
 }
 
 /** 改密码、重置密码出错时标红哪一格。认不出来的标在新密码那一格。 */
@@ -43,7 +43,7 @@ async function toAction(call: () => Promise<UiResult<unknown, string>>, field?: 
 }
 
 function useLoginDevices(account: AccountDomainService, supported: boolean, systemLabel: string): { devices?: AccountDevices; reload(): void; refresh(): void } {
-  const load = useCallback(async () => supported ? account.listLoginDevices() : uiOk([]), [account, supported])
+  const load = useCallback(async () => supported ? account.listLoginDevices() : { ok: true as const, data: [] }, [account, supported])
   const { data, retry, refresh } = useLoaded(load)
   if (!supported) return { reload: retry, refresh }
   if (data.status !== 'ready') return { devices: { status: data.status }, reload: retry, refresh }

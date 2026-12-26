@@ -141,6 +141,10 @@ describe('server refusals', () => {
     expect(requestMayHaveLanded(new Error('重置链接非法或已过期'))).toBe(false)
     expect(requestMayHaveLanded(new RealmAccountError('TIMEOUT'))).toBe(true)
     expect(requestMayHaveLanded(new RealmAccountError('NETWORK'))).toBe(false)
+    // 认不出原因的传输失败也说不准；服务端明说的拒绝才算没照办。
+    for (const message of ['net::ERR_HTTP2_PROTOCOL_ERROR', 'net::ERR_FAILED', 'terminated']) expect(requestMayHaveLanded(new Error(message))).toBe(true)
+    expect(requestMayHaveLanded(new TypeError('fetch failed'))).toBe(true)
+    expect(requestMayHaveLanded(new Error('Turnstile 校验失败'))).toBe(false)
     // 网络切换断的是正在走的请求；没连网、域名解析不了是真的没送到。两种账号一样算。
     expect(requestMayHaveLanded(new NewApiNetworkError('offline', undefined, undefined, 'ERR_NETWORK_CHANGED'))).toBe(true)
     const legacy = (message: string) => requestMayHaveLanded(new RealmAccountError('NETWORK', new Error(message)))

@@ -29,7 +29,7 @@ interface FakeSession {
   access: string
 }
 
-type Rule = (path: string, body: Record<string, unknown>) => 'lose-reply' | 'never-sent' | 'network-changed' | Response | undefined
+type Rule = (path: string, body: Record<string, unknown>) => 'lose-reply' | 'broken-stream' | 'never-sent' | 'network-changed' | Response | undefined
 
 function json(body: unknown, status = 200, cookie?: string): Response {
   const response = new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -49,6 +49,7 @@ function createFakeAccountServer() {
   const calls: string[] = []
   const state = { registerOpen: true, turnstile: false, emailCode: true, resetToken: resetToken as string | null, sequence: 0 }
   let rule: Rule = () => undefined
+  let held: { readonly matches: (path: string, body: Record<string, unknown>) => boolean; readonly released: Promise<void>; arrived(): void } | null = null
 
   function openSession(user: FakeUser): Response {
     state.sequence += 1
@@ -142,7 +143,14 @@ function createFakeAccountServer() {
     if (verdict === 'network-changed') throw new Error('net::ERR_NETWORK_CHANGED')
     if (verdict === 'never-sent') throw new Error('net::ERR_NAME_NOT_RESOLVED')
     const reply = answer(init?.method ?? 'GET', url, body, new Headers(init?.headers))
+    if (held?.matches(path, body)) {
+      const { arrived, released } = held
+      held = null
+      arrived()
+      await released
+    }
     if (verdict === 'lose-reply') throw new Error('net::ERR_CONNECTION_RESET')
+    if (verdict === 'broken-stream') throw new Error('net::ERR_HTTP2_PROTOCOL_ERROR')
     return reply
   }
 
@@ -150,6 +158,13 @@ function createFakeAccountServer() {
     fetchImpl, calls, state, sessions, users,
     user: (id: number) => users.find(entry => entry.id === id)!,
     setRule: (next: Rule) => { rule = next },
+    /** 服务端照办了，回话先扣着：等 `arrived` 再动手，`release` 才放行。 */
+    holdReply(matches: (path: string, body: Record<string, unknown>) => boolean) {
+      let release = () => {}
+      const released = new Promise<void>((resolve) => { release = resolve })
+      const arrived = new Promise<void>((resolve) => { held = { matches, released, arrived: resolve } })
+      return { arrived, release: () => release() }
+    },
     openSession,
     count: (call: string) => calls.filter(entry => entry === call).length,
   }
@@ -433,6 +448,45 @@ describe('account flows on the real client and account service', () => {
       await expect(offline.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
       offline.server.setRule(() => undefined)
       await expect(offline.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
+    })
+
+    it('treats an unrecognised transport failure of the reset as possibly done', async () => {
+      const f = fixture()
+      await f.service.login({ identifier: 'lin@example.com', loginPassword: 'old-password-1', rememberLogin: true })
+      f.server.setRule(path => path === '/api/user/reset' ? 'broken-stream' : undefined)
+      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: {
+        code: 'NETWORK_ERROR', customerMessage: expect.stringContaining('原密码可能已失效'),
+      } })
+      expect(f.remembered.solov?.password).not.toBe('old-password-1')
+    })
+
+    it.each(['logout', 'login as somebody else'] as const)('does not undo a newer %s while the new password is being set', async (action) => {
+      const f = fixture()
+      const held = f.server.holdReply((path, body) => path === '/api/user/self' && body.password !== undefined)
+      const reset = f.service.resetPassword(resetInput)
+      await held.arrived
+      const newer = action === 'logout'
+        ? f.service.logout()
+        : f.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
+      await expect(newer).resolves.toMatchObject({ ok: true })
+      held.release()
+      const result = await reset
+      expect(result).toMatchObject({ ok: true, data: { status: 'newPasswordApplyFailed', activeCredentialKind: 'unknown', authenticated: false } })
+      expectNoSecrets(result)
+      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: action === 'logout'
+        ? { authenticated: false }
+        : { authenticated: true, account: { userId: 8 } } })
+    })
+
+    it('does not blame another account for the reset that is still open', async () => {
+      const f = fixture()
+      f.server.user(7).twoFactor = true
+      f.server.user(8).twoFactor = true
+      await f.service.resetPassword(resetInput)
+      await f.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
+      const left = await f.service.cancelTwoFactorLogin()
+      expect(left).toMatchObject({ ok: true, data: { cancelled: true } })
+      expect(left.ok && left.data.customerMessage).toBeUndefined()
     })
 
     it('goes through two-factor and then still sets the new password', async () => {
