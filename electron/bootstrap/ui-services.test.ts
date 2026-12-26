@@ -630,7 +630,7 @@ describe('ui-services bootstrap host', () => {
       onOnline: () => { calls.push('online') },
       onResumed: () => { calls.push('resumed') },
       onRendererReleased: () => { calls.push('released') },
-      activeWork: () => [{ label: '自动任务', count: 2 }],
+      activeWork: () => [{ label: '自动任务', count: 2, mayCost: true }],
       prepareToQuit: async () => { calls.push('prepare-to-quit') },
       dispose: () => { calls.push('dispose') },
     }))
@@ -654,7 +654,7 @@ describe('ui-services bootstrap host', () => {
     host.onResumed()
     host.onRendererReleased()
     await host.prepareToQuit()
-    expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2 }])
+    expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
     expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
   })

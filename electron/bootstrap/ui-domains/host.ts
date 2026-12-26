@@ -165,6 +165,15 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     definitions,
     services: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime.service as Readonly<Record<string, unknown>>])),
     readAccountLease,
+    onDomainUnavailable(id) {
+      const runtime = runtimes.get(id)
+      runtimes.delete(id)
+      try {
+        runtime?.dispose?.()
+      } catch (error) {
+        noteFailure(id, 'dispose', error)
+      }
+    },
   })
 
   return {

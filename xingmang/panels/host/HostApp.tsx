@@ -176,7 +176,7 @@ export function HostApp(props: HostAppProps) {
     >
       {activePage && domains ? (
         // 换了人整页重来，上一个人的内容不留在屏幕上；同一个人续期不重来。
-        <Fragment key={`${activePage.id}:${hostState.accountUserId ?? 'signed-out'}`}>
+        <Fragment key={`${activePage.id}:${hostState.accountSiteId ?? ''}:${hostState.accountUserId ?? 'signed-out'}`}>
           {activePage.render({
             domains,
             signedIn: hostState.authenticated,

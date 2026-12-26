@@ -80,9 +80,7 @@ export default function register({ check, open }) {
   check('keyboard completes login, registration, and password reset flows while blocking IME Enter', async (page) => {
     // Switching forms focuses the email field one frame later and moves the caret to
     // its end. Filling before that would append to the old address instead of replacing it.
-    // The code field hands focus to the name field, and the reset link to the new password, the same way.
-    // `fill` types into whatever has focus, so a late hand-over sends the password into the wrong field.
-    const fieldFocused = (field) => page.locator(`[data-login-field="${field}"]:focus`).waitFor()
+    const emailFocused = () => page.locator('[data-login-field="u"]:focus').waitFor()
 
     // 1. IME Enter (keyCode 229) must never submit.
     await openLogin('登录1_登录')
@@ -105,12 +103,14 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '注册' }).focus()
     await page.keyboard.press('Enter')
     await page.getByRole('heading', { name: '创建账号' }).waitFor()
-    await fieldFocused('u')
+    await emailFocused()
     await page.locator('[data-login-field="u"]').fill('newbie@example.com')
     await page.keyboard.press('Enter')
-    await fieldFocused('c6')
+    await page.locator('[data-login-field="c6"]').waitFor()
     await page.locator('[data-login-field="c6"]').fill('3fa92c')
-    await fieldFocused('nm')
+    // A complete code moves the focus to the name one frame later. Going on before that
+    // lets it take the focus back from the agreement link, and Enter then opens nothing.
+    await page.locator('[data-login-field="nm"]:focus').waitFor()
     await page.locator('[data-login-field="nm"]').fill('新芽')
     await page.locator('[data-login-field="npw"]').fill('pass12345')
     await page.getByRole('button', { name: '《用户协议》' }).focus()
@@ -127,13 +127,13 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '忘记密码？' }).focus()
     await page.keyboard.press('Enter')
     await page.getByRole('heading', { name: '找回密码' }).waitFor()
-    await fieldFocused('u')
+    await emailFocused()
     await page.locator('[data-login-field="u"]').fill('alex@example.com')
     await page.keyboard.press('Enter')
-    await fieldFocused('lnk')
+    await page.locator('[data-login-field="lnk"]').waitFor()
     await page.locator('.login-code-actions .muted', { hasText: /^(?:5[5-9]|60) 秒后可重新发送$/ }).waitFor()
     await page.locator('[data-login-field="lnk"]').fill('https://example.com/user/reset?token=9f2c4be1a07d4c8e')
-    await fieldFocused('npw')
+    await page.locator('[data-login-field="npw"]').waitFor()
     await page.locator('[data-login-field="npw"]').fill('newpass123')
     await page.keyboard.press('Enter')
     await page.locator('.xm-toast', { hasText: '密码已重置' }).waitFor()

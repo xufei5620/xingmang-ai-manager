@@ -31,6 +31,8 @@ function needsElectronBinary(command) {
   if (/\bnpm run (?:test:vitest|test:mac:dev-origin|release:build|dist:mac:free)\b/.test(command)) return true
   // The local all-in-one builds run `npm test` first; their :ci and :dir siblings do not.
   if (/\bnpm run build(?::mac|:linux)?(?![\w:-])/.test(command)) return true
+  // Without an old version to come from, it runs e2e/installed-app-walk.mjs under the development Electron.
+  if (/\bnode e2e\/installed-app-smoke\.mjs\b(?!.*--old-installer)/.test(command)) return true
   return [...command.matchAll(/\bnode (?:--test )?(?:\.\/)?(e2e\/[\w.-]+)/g)].some((match) => electronE2eScripts.has(match[1]))
 }
 
@@ -220,12 +222,20 @@ test('only the Windows shards whose suites load Electron install it', () => {
 // The vitest halves of macos-test and linux-test load the binary on runners of
 // their own. They read the entry their other half saves, which is kept warm on
 // main already, instead of each filling the cache with a second copy.
-const readOnlyInstallJobs = new Map([['macos-vitest', 'macos-test'], ['linux-vitest', 'linux-test']])
+// The test-build jobs package and then load the binary on the same runner, and
+// read the entry the packaging-only jobs below read.
+const readOnlyInstallJobs = [
+  ['quality.yml', 'macos-vitest', 'macos-test'],
+  ['quality.yml', 'linux-vitest', 'linux-test'],
+  ['test-build.yml', 'windows', 'windows-package'],
+  ['test-build.yml', 'macos', 'macos-test'],
+]
 
-test('the vitest-only jobs read the Electron download their other half keeps, and never write it', () => {
+test('the vitest-only and test-build jobs read the Electron download a quality job keeps, and never write it', () => {
   const { jobs } = workflows.get('quality.yml')
-  for (const [name, keeper] of readOnlyInstallJobs) {
-    const steps = jobs[name].steps
+  for (const [workflow, name, keeper] of readOnlyInstallJobs) {
+    const job = workflows.get(workflow).jobs[name]
+    const steps = job.steps
     const install = installIndex(steps)
     assert.notEqual(install, -1, `${name} loads Electron and must install it`)
     const restore = steps[install - 1]
@@ -234,14 +244,14 @@ test('the vitest-only jobs read the Electron download their other half keeps, an
     assert.equal(restore.if, undefined)
     assert.equal(restore.uses, kept.uses, `${name} must use the same pinned cache action as ${keeper}`)
     assert.deepEqual(restore.with, kept.with, `${name} must read the very entry ${keeper} saves`)
-    assert.equal(jobs[name]['runs-on'], jobs[keeper]['runs-on'], 'the entry is per OS and architecture')
+    assert.equal(job['runs-on'], jobs[keeper]['runs-on'], 'the entry is per OS and architecture')
     assert.equal(steps[install].env?.electron_config_cache, undefined, `${name}: the install must use the default download folder`)
     assert.equal(steps.some((step) => /^actions\/cache(\/save)?@/.test(String(step.uses || ''))), false, `${name} must not write any cache`)
   }
 })
 
 test('quality restores the download by Electron version and only a push to main writes it back', () => {
-  const qualityJobs = electronJobs().filter(({ file, name }) => file === 'quality.yml' && !readOnlyInstallJobs.has(name))
+  const qualityJobs = electronJobs().filter(({ file, name }) => file === 'quality.yml' && !readOnlyInstallJobs.some(([workflow, reader]) => workflow === file && reader === name))
   assert.ok(qualityJobs.length > 0)
 
   for (const { name, job, steps } of qualityJobs) {
@@ -305,7 +315,6 @@ test('the packaging-only jobs read the Electron download the install jobs keep, 
     ['quality.yml', 'linux-package', /^npm run build:linux:ci$/, 'linux-test', ['x64', 'arm64']],
     ['quality.yml', 'macos-release-rehearsal', /^npm run test:mac:release-path$/, 'macos-test', ['arm64', 'x64']],
     ['quality.yml', 'macos-intel', /^node scripts\/run-macos-free-build\.cjs\b/, 'macos-test', ['arm64', 'x64']],
-    ['test-build.yml', 'windows-installer', /^npx --no-install electron-builder\b/, 'windows-package', ['x64']],
     ['windows-uninstall-smoke.yml', 'uninstall-cleanup', /^npx --no-install electron-builder\b/, 'windows-package', ['x64']],
     ['upgrade-smoke.yml', 'windows-package', /^node node_modules\/electron-builder\/cli\.js\b/, 'windows-package', ['x64']],
     ['upgrade-smoke.yml', 'macos-package', /^node scripts\/run-macos-free-build\.cjs\b/, 'macos-test', ['arm64', 'x64']],
