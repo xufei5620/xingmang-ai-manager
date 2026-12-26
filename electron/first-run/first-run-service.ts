@@ -1,0 +1,981 @@
+import { randomUUID } from 'node:crypto'
+import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
+import type { FirstRunArtifacts } from './artifacts'
+import {
+  providerBillingSource,
+  resolveDefaultTool,
+  unreachableToolMessage,
+  type FirstRunCustomerProfile,
+  type FirstRunProvider,
+} from './default-tool'
+import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
+import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
+import { classifyInstallFailure, describeDiskSpace, installFailureMessages } from './install-failure'
+import type { FirstRunInstaller } from './installers'
+import type { FirstRunMetrics } from './metrics'
+import type { UpgradeNoticeController } from './upgrade-notice'
+import type { ChatBillingSourceKind } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
+import type {
+  FirstRunDefaultToolResolution,
+  FirstRunDiskSpace,
+  FirstRunDomainEvent,
+  FirstRunDomainService,
+  FirstRunErrorCode,
+  FirstRunInstallFailureKind,
+  FirstRunInstallPhase,
+  FirstRunInstallState,
+  FirstRunOpenArtifactResult,
+  FirstRunPendingSendDraft,
+  FirstRunPendingSendPhase,
+  FirstRunPendingSendSnapshot,
+  FirstRunSnapshot,
+  FirstRunUpgradeNoticeSnapshot,
+  FirstRunWithdrawPendingSendResult,
+} from '../ui-bridge/core/first-run-contract'
+
+export interface FirstRunServiceOptions {
+  readonly getLease: () => UiAccountLease | null
+  readonly listProviders: (lease: UiAccountLease) => Promise<readonly FirstRunProvider[]>
+  readonly readProfile: (lease: UiAccountLease) => Promise<FirstRunCustomerProfile>
+  /** 客户点了另一家的「安装」：等于自己选了它当默认。 */
+  readonly saveExplicitDefault: (lease: UiAccountLease, providerId: string) => Promise<void>
+  readonly installerFor: (providerId: string) => FirstRunInstaller | null
+  /** 最紧的那块盘。读不到给 null，照样往下装。 */
+  readonly readInstallDiskSpace: () => Promise<DiskSpaceReading | null>
+  /** 对话服务从换账号里恢复好了没有。没好就读工具、发消息，只会得到「账号已切换」。 */
+  readonly whenChatReady: () => Promise<void>
+  readonly dispatch: (request: FirstRunDispatchRequest) => Promise<FirstRunDispatchOutcome>
+  readonly upgradeNotice: UpgradeNoticeController
+  /** 带着 linkId 关提示时，先替客户打开那一处。界面自己跳转的不用传。 */
+  readonly openRelocationLink?: (linkId: string) => Promise<void>
+  readonly artifacts: FirstRunArtifacts
+  readonly metrics?: FirstRunMetrics
+  readonly log?: (level: 'info' | 'warn' | 'error', event: string, message: string, detail?: Record<string, unknown>) => void
+  readonly now?: () => Date
+}
+
+export interface FirstRunServiceHost {
+  readonly service: FirstRunDomainService
+  /** 要换账号了：当场叫停正在装的，等它收尾。还没确定换不换得成，等着发的那条先留着。 */
+  quiesce(): Promise<void>
+  /** 登录、退出、换账号，或者同一个人续期之后调一次。没换人时会话接着用，换了人整份作废。 */
+  onAccountChanged(change: { readonly userChanged: boolean }): void
+  /** 这一次登录、切换、退出做完了，成没成都调：没换人的接着装、接着发，新账号这时才开始装。 */
+  transitionSettled(): void
+  /** 设置里换了默认工具、别处装好或卸掉了工具之后调。 */
+  onToolsChanged(): Promise<void>
+  /**
+   * 没有结果的那条消息，只在内存里，退出就没了。`maybe-sent` 是正在发、或者说不准发没发的：
+   * 不能叫客户复制了重发，会付两次钱。正在装的由安装队列自己报，这里不算。
+   */
+  pendingMessage(): 'unsent' | 'maybe-sent' | null
+  dispose(): void
+}
+
+interface PendingSend {
+  readonly id: string
+  phase: Exclude<FirstRunPendingSendPhase, 'none' | 'discarded-on-account-change'>
+  draft: FirstRunPendingSendDraft
+  clientRequestId: string
+  conversationId: string | null
+  turnId: string | null
+  failure: { code: string; message: string; actionHint: UiActionHint } | null
+  /**
+   * 说不准发没发出去过。一旦是，就一直是，直到对话服务明确回「收下了」：再核对时没问成、
+   * 甚至回「这次没发」，都证明不了上一次没发。清掉它，客户就能改一句换个编号再发，付两次钱。
+   */
+  unconfirmed: boolean
+  restoreToComposer: boolean
+  message: string
+}
+
+interface InstallRun {
+  readonly providerId: string
+  readonly elevationConfirmed: boolean
+  readonly controller: AbortController
+}
+
+interface Session {
+  /** 同一个人续期、或者换账号没换成，只换成新的这一次登录，别的都留着。 */
+  lease: UiAccountLease
+  providers: readonly FirstRunProvider[]
+  resolution: FirstRunDefaultToolResolution
+  install: FirstRunInstallState
+  pending: PendingSend | null
+  /** 正在装的那一次。换了工具就换掉，前一次的结果回来也不认。 */
+  run: InstallRun | null
+  /** 换账号期间停下的、或者不该在那时候开始的安装，换完再接着装。 */
+  paused: Pick<InstallRun, 'providerId' | 'elevationConfirmed'> | null
+}
+
+type ServiceError = UiResult<never, FirstRunErrorCode>
+
+const installingPhases: ReadonlySet<FirstRunInstallPhase> = new Set(['checking', 'queued', 'installing-runtime', 'installing-tool', 'verifying'])
+function waitsForInstall(phase: FirstRunInstallPhase): boolean {
+  return phase === 'waiting-elevation' || installingPhases.has(phase)
+}
+
+function createRelease(): { readonly promise: Promise<void>; release(): void } {
+  let release!: () => void
+  const promise = new Promise<void>((resolve) => { release = resolve })
+  return { promise, release }
+}
+
+const elevationPrompt = {
+  reason: '安装运行环境需要授权一次。',
+  declineImpact: '暂不授权不影响使用其他已安装的工具。',
+}
+const maybeSentMessage = '上一条可能已经发出，请先查看对话。'
+const recheckFailedMessage = '暂时未能核对，请稍后再试。'
+const restartMessage = '运行环境需要重启电脑后生效。'
+const queuedMessage = '安装完成后自动发送。'
+const pausedMessage = '安装未完成，消息尚未发送，内容已保留。'
+const restartPausedMessage = '消息尚未发送，重启后不保留，请先复制。'
+const switchedToolMessage = '已切换工具，内容已退回输入框。'
+const billingChangedMessage = '扣费来源已变化，请核对后再发送。'
+
+function fail(
+  code: FirstRunErrorCode,
+  customerMessage: string,
+  options: { retryable?: boolean; actionHint?: UiActionHint } = {},
+): ServiceError {
+  return { ok: false, error: { code, customerMessage, retryable: options.retryable ?? false, actionHint: options.actionHint ?? 'none' } }
+}
+
+function sameLease(left: UiAccountLease | null, right: UiAccountLease): boolean {
+  return left !== null && left.siteId === right.siteId && left.userId === right.userId && left.sessionRevision === right.sessionRevision
+}
+
+function sameUser(left: UiAccountLease | null, right: UiAccountLease): boolean {
+  return left !== null && left.siteId === right.siteId && left.userId === right.userId
+}
+
+function isUnconfirmed(pending: PendingSend): boolean {
+  return pending.unconfirmed && pending.phase !== 'dispatched' && pending.phase !== 'withdrawn'
+}
+
+function cloneDraft(draft: FirstRunPendingSendDraft): FirstRunPendingSendDraft {
+  return { ...draft, attachmentIds: [...draft.attachmentIds], skillIds: [...draft.skillIds] }
+}
+
+/**
+ * 工具没装好时读不到型号和权限，客户没得选。装好以后没选的用工具报的默认型号；
+ * 权限只补「每次都问」，工具没有这一档就留空，由客户自己选。
+ */
+function fillDraftDefaults(draft: FirstRunPendingSendDraft, provider: FirstRunProvider | null): FirstRunPendingSendDraft {
+  const support = provider?.permissionSupport
+  return {
+    ...draft,
+    modelId: draft.modelId ?? provider?.models?.find((model) => model.isDefault)?.id ?? null,
+    permissionMode: draft.permissionMode ?? (support?.supported && support.modes.includes('ask') ? 'ask' : null),
+  }
+}
+
+const emptyPending: FirstRunPendingSendSnapshot = {
+  pendingSendId: null, phase: 'none', draft: null, dispatchedConversationId: null, dispatchedTurnId: null,
+  canEdit: false, canWithdraw: false, canRetryInstall: false, canRetryDispatch: false,
+  failureCode: null, failureMessage: null, actionHint: 'none', restoreToComposer: false, customerMessage: '',
+}
+
+function describePending(pending: PendingSend | null): FirstRunPendingSendSnapshot {
+  if (!pending) return emptyPending
+  const { phase } = pending
+  // 说不准发没发出去的不给「修改」：改了就是另一条，上一条要是真发了，客户会付两次钱。
+  const unconfirmed = isUnconfirmed(pending)
+  const waiting = phase === 'queued-for-install' || phase === 'paused-on-install-failed' || phase === 'dispatch-failed'
+  return {
+    pendingSendId: pending.id,
+    phase,
+    draft: cloneDraft(pending.draft),
+    dispatchedConversationId: phase === 'dispatched' || unconfirmed ? pending.conversationId : null,
+    dispatchedTurnId: pending.turnId,
+    canEdit: waiting && !unconfirmed,
+    canWithdraw: waiting || phase === 'editing',
+    canRetryInstall: phase === 'paused-on-install-failed',
+    canRetryDispatch: phase === 'dispatch-failed',
+    failureCode: pending.failure?.code ?? null,
+    failureMessage: pending.failure?.message ?? null,
+    actionHint: pending.failure?.actionHint ?? 'none',
+    restoreToComposer: pending.restoreToComposer,
+    customerMessage: pending.message,
+  }
+}
+
+function sameConversationOptions(left: FirstRunPendingSendDraft, right: FirstRunPendingSendDraft): boolean {
+  return left.folderId === right.folderId && left.modelId === right.modelId && left.reasoningEffort === right.reasoningEffort
+    && left.permissionMode === right.permissionMode && left.interactionMode === right.interactionMode && left.fastMode === right.fastMode
+}
+
+/**
+ * 第一次打开这一段的主进程状态：默认用哪一家、装到哪了、装好前点的那条消息、旧版升级提示、打开成果文件。
+ * 全部状态只在内存里，跟着登录的那个人走；换了人整份作废，不续发、不留给下一个人。
+ */
+export function createFirstRunService(options: FirstRunServiceOptions): FirstRunServiceHost {
+  const listeners = new Set<(event: FirstRunDomainEvent) => void>()
+  const now = options.now ?? (() => new Date())
+  let session: Session | null = null
+  let loading: { lease: UiAccountLease; promise: Promise<Session | null> } | null = null
+  // 整机的事，换账号不清；下次启动自动归零。
+  let restartRequired = false
+  let disposed = false
+  // 换账号从开始到做完的这一段：不读工具列表，不开始新的安装。
+  let transitioning = false
+  // 换账号开始的那一刻放手，做完再换一个新的。
+  let leaving = createRelease()
+  // 每换一次就加一，之前读到一半的工具列表回来也不认。
+  let loadEpoch = 0
+  // 每一家还没收尾的安装。叫停以后系统安装程序可能还在跑，同一家的下一次要等它做完，不能撞上去。
+  const settling = new Map<string, Promise<void>>()
+
+  function isCurrent(target: Session): boolean {
+    return !disposed && !transitioning && session === target && sameLease(options.getLease(), target.lease)
+  }
+
+  function emit(event: FirstRunDomainEvent): void {
+    if (disposed || (options.getLease()?.sessionRevision ?? event.sessionRevision) !== event.sessionRevision) return
+    for (const listener of [...listeners]) {
+      try {
+        listener(event)
+      } catch (error) {
+        options.log?.('warn', 'first_run.listener_failed', '第一次打开的状态通知失败', { error })
+      }
+    }
+  }
+
+  function emitPending(target: Session): void {
+    emit({ type: 'pending-send-changed', sessionRevision: target.lease.sessionRevision, pendingSend: describePending(target.pending) })
+  }
+
+  function emitResolution(target: Session): void {
+    emit({ type: 'default-tool-changed', sessionRevision: target.lease.sessionRevision, defaultTool: target.resolution })
+  }
+
+  function effectiveProvider(target: Session): FirstRunProvider | null {
+    return target.providers.find((provider) => provider.id === target.resolution.effectiveProviderId) ?? null
+  }
+
+  function buildInstallState(
+    providerId: string | null,
+    phase: FirstRunInstallPhase,
+    customerMessage: string,
+    extra: { failureKind?: FirstRunInstallFailureKind; retryable?: boolean; actionHint?: UiActionHint; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace } = {},
+  ): FirstRunInstallState {
+    const waitingElevation = phase === 'waiting-elevation'
+    return {
+      providerId,
+      phase,
+      failureKind: extra.failureKind ?? null,
+      requiresElevationConfirmation: waitingElevation,
+      elevationPrompt: waitingElevation ? elevationPrompt : null,
+      restartRequired,
+      retryable: extra.retryable ?? (phase === 'failed' || waitingElevation),
+      actionHint: extra.actionHint ?? (phase === 'failed' ? 'retry' : waitingElevation ? 'install-tool' : 'none'),
+      customerMessage,
+      progressPercent: extra.progressPercent ?? null,
+      ...(extra.diskSpace ? { diskSpace: extra.diskSpace } : {}),
+      updatedAt: now().toISOString(),
+    }
+  }
+
+  function restingInstallState(providers: readonly FirstRunProvider[], resolution: FirstRunDefaultToolResolution): FirstRunInstallState {
+    const provider = providers.find((candidate) => candidate.id === resolution.effectiveProviderId)
+    if (provider?.availability === 'ready') return buildInstallState(provider.id, 'ready', `${provider.displayName} 已就绪。`)
+    if (provider && restartRequired) return buildInstallState(provider.id, 'needs-restart', restartMessage)
+    // 界面据此给「重试」：点了会重新读一遍。
+    if (provider?.availability === 'unavailable') {
+      return buildInstallState(provider.id, 'idle', unreachableToolMessage(provider), { retryable: true, actionHint: 'retry' })
+    }
+    return buildInstallState(provider?.id ?? null, 'idle', provider ? `${provider.displayName} 尚未安装。` : resolution.notice ?? '')
+  }
+
+  function setInstall(target: Session, install: FirstRunInstallState): void {
+    target.install = install
+    if (install.phase === 'ready') options.metrics?.mark('default_tool_ready')
+    emit({ type: 'install-state-changed', sessionRevision: target.lease.sessionRevision, installState: install })
+  }
+
+  /** 还是同一个人，只是登录换了一次：会话挪过去，等着发的那条和编号都不变。 */
+  function adoptLease(lease: UiAccountLease): boolean {
+    if (!session || !sameUser(lease, session.lease)) return false
+    session.lease = lease
+    return true
+  }
+
+  /** 读一次工具列表和客户以前的选择。同一次登录里同时来几个请求，只读一次。 */
+  async function ensureSession(): Promise<Session | null> {
+    const lease = options.getLease()
+    if (!lease || disposed || transitioning) return null
+    if (adoptLease(lease)) return session
+    if (loading && sameLease(lease, loading.lease)) return loading.promise
+    const epoch = loadEpoch
+    const promise = (async () => {
+      await options.whenChatReady()
+      const [providers, profile] = await Promise.all([options.listProviders(lease), options.readProfile(lease)])
+      if (disposed || epoch !== loadEpoch || !sameLease(options.getLease(), lease)) return null
+      const resolution = resolveDefaultTool(profile, providers)
+      const created: Session = {
+        lease, providers, resolution, install: restingInstallState(providers, resolution), pending: null, run: null, paused: null,
+      }
+      session = created
+      if (created.install.phase === 'ready') options.metrics?.mark('default_tool_ready')
+      if (resolution.autoInstallAllowed && created.install.phase !== 'needs-restart') startInstall(created, false)
+      return created
+    })()
+    const entry = { lease, promise }
+    loading = entry
+    try {
+      return await promise
+    } finally {
+      if (loading === entry) loading = null
+    }
+  }
+
+  async function withSession<T>(
+    operation: (target: Session) => Promise<UiResult<T, FirstRunErrorCode>> | UiResult<T, FirstRunErrorCode>,
+  ): Promise<UiResult<T, FirstRunErrorCode>> {
+    const lease = options.getLease()
+    if (!lease) return fail('UNAUTHENTICATED', '请先登录。', { actionHint: 'sign-in' })
+    async function run(): Promise<UiResult<T, FirstRunErrorCode>> {
+      const target = await ensureSession()
+      if (!target || !isCurrent(target) || !sameLease(lease, target.lease)) return switched()
+      const result = await operation(target)
+      return isCurrent(target) ? result : switched()
+    }
+    try {
+      // 换账号一开始就放手：里面可能正等对话服务恢复、等密钥写好，它们等的又是换账号做完。
+      // 只是不让这次请求再等，做到一半的照样做完，结果记在这条消息上。
+      return await Promise.race([run(), leaving.promise.then(switched)])
+    } catch (error) {
+      options.log?.('error', 'first_run.operation_failed', '第一次打开的操作失败', { error })
+      return fail('SERVER_ERROR', '暂时无法读取工具状态，请重试。', { retryable: true, actionHint: 'retry' })
+    }
+  }
+
+  function switched(): ServiceError {
+    return fail('ACCOUNT_SWITCHED', '账号已切换，请重试。')
+  }
+
+  function pausePending(target: Session): void {
+    if (target.pending?.phase !== 'queued-for-install') return
+    target.pending.phase = 'paused-on-install-failed'
+    target.pending.message = target.install.phase === 'needs-restart' ? restartPausedMessage : pausedMessage
+    emitPending(target)
+  }
+
+  /** 换工具、换收费来源以后，原来那条不能再自动发，退回输入框由客户自己定。 */
+  function returnPendingToComposer(target: Session, message: string): void {
+    const phase = target.pending?.phase
+    if (!target.pending || phase === 'auto-dispatching' || phase === 'dispatched' || phase === 'withdrawn') return
+    const note = isUnconfirmed(target.pending) ? `${message}${maybeSentMessage}` : message
+    target.pending = { ...target.pending, phase: 'withdrawn', failure: null, restoreToComposer: true, message: note }
+    emitPending(target)
+  }
+
+  function failInstall(target: Session, providerId: string, error: unknown): void {
+    const failure = classifyInstallFailure(error)
+    options.log?.('warn', 'first_run.install_failed', '默认工具未能装好', {
+      providerId, kind: failure.restart ? 'needs-restart' : failure.kind, error,
+    })
+    if (failure.restart) {
+      restartRequired = true
+      setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
+    } else {
+      setInstall(target, buildInstallState(providerId, 'failed', failure.message ?? installFailureMessages[failure.kind], {
+        failureKind: failure.kind, retryable: failure.retryable ?? true,
+      }))
+    }
+    pausePending(target)
+  }
+
+  async function reloadProviders(target: Session): Promise<void> {
+    await options.whenChatReady()
+    const providers = await options.listProviders(target.lease)
+    if (session === target) target.providers = providers
+  }
+
+  async function finishInstall(target: Session, providerId: string): Promise<void> {
+    target.run = null
+    const provider = effectiveProvider(target)
+    if (provider?.availability !== 'ready') {
+      // 安装服务说装好了、列表里却还是没有：多半是装完就被安全软件删了，绝不说「已就绪」。
+      failInstall(target, providerId, new Error(provider?.availability === 'not-installed' ? 'EPERM' : '安装后仍不可用'))
+      return
+    }
+    target.resolution = { ...target.resolution, autoInstallAllowed: false, showInstallAction: false }
+    setInstall(target, buildInstallState(providerId, 'ready', `${provider.displayName} 已就绪。`))
+    emitResolution(target)
+    await dispatchIfReady(target)
+  }
+
+  function startInstall(target: Session, elevationConfirmed: boolean, resumed = false): void {
+    const providerId = target.resolution.effectiveProviderId
+    if (!providerId || target.run?.providerId === providerId) return
+    setInstall(target, buildInstallState(providerId, 'checking', '正在准备。'))
+    if (transitioning) {
+      target.paused = { providerId, elevationConfirmed }
+      return
+    }
+    target.paused = null
+    const run: InstallRun = { providerId, elevationConfirmed, controller: new AbortController() }
+    target.run = run
+    void runInstall(target, run, resumed)
+  }
+
+  /** 只记安装本身，不含装完以后读列表、发消息：那两步要等对话服务，换账号时不能陪它等。 */
+  function trackInstall(providerId: string, installing: Promise<void>): void {
+    const finished = installing.then(() => undefined, () => undefined)
+    settling.set(providerId, finished)
+    void finished.then(() => {
+      if (settling.get(providerId) === finished) settling.delete(providerId)
+    })
+  }
+
+  function resumeInstall(target: Session): void {
+    const { paused } = target
+    if (!paused) return
+    target.paused = null
+    if (paused.providerId === target.resolution.effectiveProviderId) startInstall(target, paused.elevationConfirmed, true)
+  }
+
+  /** 从不抛错。装的是整台电脑的东西，这里只认「还是不是这一次」，登录续期不影响它。 */
+  async function runInstall(target: Session, run: InstallRun, resumed: boolean): Promise<void> {
+    const { providerId, elevationConfirmed } = run
+    const previous = settling.get(providerId)
+
+    function owns(): boolean {
+      return !disposed && session === target && target.run === run
+    }
+
+    try {
+      if (previous || resumed) {
+        if (previous) {
+          setInstall(target, buildInstallState(providerId, 'queued', '前一项安装完成后自动开始。'))
+          await previous
+          if (!owns()) return
+        }
+        // 停下之前可能其实已经装完了，先看一眼，别再装一遍。
+        await reloadProviders(target)
+        if (!owns()) return
+        if (effectiveProvider(target)?.availability === 'ready') {
+          await finishInstall(target, providerId)
+          return
+        }
+      }
+      const installer = options.installerFor(providerId)
+      if (!installer) throw new Error('该工具暂不支持自动安装。')
+      const disk = await options.readInstallDiskSpace().catch(() => null)
+      if (!owns()) return
+      if (disk && disk.availableBytes < installMinimumFreeBytes) {
+        target.run = null
+        setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], {
+          failureKind: 'disk-space', diskSpace: describeDiskSpace(disk, installMinimumFreeBytes),
+        }))
+        pausePending(target)
+        return
+      }
+      if (!elevationConfirmed && await installer.needsElevation()) {
+        if (!owns()) return
+        // 不在登录完就弹授权窗口：先说清楚，客户点「继续安装」再往下走。
+        target.run = null
+        setInstall(target, buildInstallState(providerId, 'waiting-elevation', `${elevationPrompt.reason}${elevationPrompt.declineImpact}`))
+        return
+      }
+      if (!owns()) return
+      const installing = installer.install({
+        signal: run.controller.signal,
+        onProgress(progress) {
+          if (!owns()) return
+          const percent = progress.percent ?? null
+          if (target.install.phase === progress.phase && target.install.progressPercent === percent) return
+          setInstall(target, buildInstallState(providerId, progress.phase, progress.phase === 'queued' ? '前一项安装完成后自动开始。' : '正在安装。', { progressPercent: percent }))
+        },
+      })
+      trackInstall(providerId, installing)
+      await installing
+      if (!owns()) return
+      await reloadProviders(target)
+      if (!owns()) return
+      await finishInstall(target, providerId)
+    } catch (error) {
+      if (!owns()) return
+      target.run = null
+      failInstall(target, providerId, error)
+    }
+  }
+
+  /** 自动续发前的四道检查，缺一道都不发（docs/1.0/16-first-run.md §3.2）。 */
+  async function dispatchIfReady(target: Session): Promise<void> {
+    const pending = target.pending
+    if (!isCurrent(target) || !pending || (pending.phase !== 'queued-for-install' && pending.phase !== 'paused-on-install-failed')) return
+    const provider = effectiveProvider(target)
+    // 没装成停下的那条，客户在别处装好了也算装好：接着发，不然它再也走不动。
+    if (target.install.phase !== 'ready' || provider?.id !== pending.draft.providerId) return
+    if (providerBillingSource(provider) !== pending.draft.billingSourceKind) {
+      returnPendingToComposer(target, billingChangedMessage)
+      return
+    }
+    await sendPending(target, pending)
+  }
+
+  async function sendPending(target: Session, pending: PendingSend): Promise<void> {
+    if (!pending.unconfirmed) pending.draft = fillDraftDefaults(pending.draft, effectiveProvider(target))
+    // 先改状态再交出去：同一条再来一次，在上面就被挡住了。
+    pending.phase = 'auto-dispatching'
+    pending.failure = null
+    pending.message = pending.unconfirmed ? '正在核对。' : '正在发送。'
+    emitPending(target)
+    options.metrics?.mark('first_send_clicked')
+    let outcome: FirstRunDispatchOutcome
+    try {
+      await options.whenChatReady()
+      outcome = await options.dispatch({
+        draft: cloneDraft(pending.draft),
+        clientRequestId: pending.clientRequestId,
+        conversationId: pending.conversationId,
+        isCurrent: () => isCurrent(target) && target.pending === pending,
+      })
+    } catch (error) {
+      options.log?.('error', 'first_run.dispatch_failed', '等待安装的消息未能发出', { error })
+      outcome = { ok: false, code: 'SERVER_ERROR', customerMessage: dispatchFailedMessage, actionHint: 'retry', conversationId: pending.conversationId }
+    }
+    // 交出去以后正好在换账号：换没换成都把结果记下，没换人时客户还要看见它。
+    if (disposed || session !== target || target.pending !== pending) return
+    pending.conversationId = outcome.conversationId
+    if (!outcome.ok && !pending.unconfirmed && outcome.code === 'ACCOUNT_SWITCHED' && !isCurrent(target)) {
+      // 确定没发出去，只是碰上了换账号：没换人的话，做完以后接着发，编号不变。
+      pending.phase = 'queued-for-install'
+      pending.message = queuedMessage
+      if (!returnIfToolChanged(target, pending)) emitPending(target)
+      return
+    }
+    if (outcome.ok) {
+      pending.phase = 'dispatched'
+      pending.unconfirmed = false
+      pending.turnId = outcome.turnId
+      pending.message = ''
+    } else {
+      const known = outcome.code !== unconfirmedCode
+      const failure = pending.unconfirmed && known
+        ? { code: unconfirmedCode, message: recheckFailedMessage, actionHint: 'none' as const }
+        : { code: outcome.code, message: outcome.customerMessage, actionHint: outcome.actionHint }
+      if (!known) pending.unconfirmed = true
+      pending.phase = 'dispatch-failed'
+      pending.failure = failure
+      pending.message = failure.message
+    }
+    if (!returnIfToolChanged(target, pending)) emitPending(target)
+  }
+
+  /** 正在发的时候客户换了工具：没发出去的那条还绑着原来那家，重发也走不动，退回输入框。 */
+  function returnIfToolChanged(target: Session, pending: PendingSend): boolean {
+    if (pending.phase === 'dispatched' || pending.draft.providerId === target.resolution.effectiveProviderId) return false
+    returnPendingToComposer(target, switchedToolMessage)
+    return true
+  }
+
+  /** 界面换成了这一次登录，把现在的样子整份再说一遍。 */
+  function announce(target: Session): void {
+    emitResolution(target)
+    setInstall(target, target.install)
+    emitPending(target)
+  }
+
+  function loadAndAnnounce(): void {
+    if (!options.getLease()) return
+    void ensureSession().then((target) => {
+      if (target && isCurrent(target)) announce(target)
+    }, (error: unknown) => {
+      // 首页下一次读状态会再试，这里不打扰客户。
+      options.log?.('warn', 'first_run.load_failed', '读取首页工具状态失败', { error })
+    })
+  }
+
+  function findPending(target: Session, input: unknown): PendingSend | null {
+    const id = parseFirstRunId((input as { pendingSendId?: unknown } | null | undefined)?.pendingSendId)
+    return id !== null && target.pending?.id === id ? target.pending : null
+  }
+
+  function pendingNotFound(): ServiceError {
+    return fail('PENDING_SEND_NOT_FOUND', '未找到这条消息。')
+  }
+
+  /** 换了默认工具：正在排队的那次安装出队，已经在装的让它装完，只是不再显示它的进度。 */
+  function applyResolution(target: Session, resolution: FirstRunDefaultToolResolution): void {
+    const changed = resolution.effectiveProviderId !== target.resolution.effectiveProviderId
+    if (changed) target.paused = null
+    if (changed && target.run) {
+      if (target.install.phase === 'queued') target.run.controller.abort(new Error('已改用其他工具'))
+      target.run = null
+    }
+    if (changed) returnPendingToComposer(target, switchedToolMessage)
+    target.resolution = resolution
+    emitResolution(target)
+    if (changed) setInstall(target, restingInstallState(target.providers, resolution))
+    else refreshInstall(target)
+  }
+
+  /** 别处装好了、或者被卸掉了才改；等授权、没装成的那句留着，客户还要照着做。 */
+  function refreshInstall(target: Session): void {
+    if (target.run || target.paused) return
+    const ready = effectiveProvider(target)?.availability === 'ready'
+    const resting = restingInstallState(target.providers, target.resolution)
+    // 一时连不上的恢复了，那句「稍后重试」也要跟着换掉。
+    const stale = target.install.phase === 'idle' && resting.customerMessage !== target.install.customerMessage
+    if (ready !== (target.install.phase === 'ready') || stale) setInstall(target, resting)
+  }
+
+  /** 重新读一遍工具和客户的选择。正在装的时候只认一件事：客户自己换了默认。 */
+  async function refreshTools(target: Session): Promise<void> {
+    await options.whenChatReady()
+    const [providers, profile] = await Promise.all([options.listProviders(target.lease), options.readProfile(target.lease)])
+    if (!isCurrent(target)) return
+    const resolution = resolveDefaultTool(profile, providers)
+    const chosen = profile.explicitDefaultProviderId !== null && profile.explicitDefaultProviderId === resolution.effectiveProviderId
+    if ((target.run || target.paused) && (!chosen || resolution.effectiveProviderId === target.resolution.effectiveProviderId)) return
+    const unreachable = effectiveProvider(target)?.availability === 'unavailable'
+    target.providers = providers
+    const unsent = target.pending !== null && target.pending.phase !== 'withdrawn' && target.pending.phase !== 'dispatched'
+    // 第一次读的时候这一家没连上，这才算真正读到。平时别处有变化、或者改成了另一家，都不替客户装，给「安装」按钮。
+    const previousId = target.resolution.effectiveProviderId
+    const autoInstallAllowed = resolution.autoInstallAllowed && (previousId === null || (unreachable && previousId === resolution.effectiveProviderId))
+    // 还有一条等着发的，就守着它那一家，除非客户自己换了默认。
+    if (unsent && !chosen) refreshInstall(target)
+    else applyResolution(target, { ...resolution, autoInstallAllowed })
+    if (target.install.phase === 'idle' && effectiveProvider(target)?.availability === 'not-installed') {
+      if (target.resolution.autoInstallAllowed) {
+        startInstall(target, false)
+      } else if (!target.resolution.showInstallAction) {
+        target.resolution = { ...target.resolution, showInstallAction: true }
+        emitResolution(target)
+      }
+    }
+    await dispatchIfReady(target)
+  }
+
+  const service: FirstRunDomainService = {
+    getState() {
+      return withSession<FirstRunSnapshot>((target) => {
+        options.metrics?.mark('home_input_ready')
+        const snapshot: FirstRunSnapshot = {
+          sessionRevision: target.lease.sessionRevision,
+          homeInputReady: true,
+          defaultTool: target.resolution,
+          installState: target.install,
+          pendingSend: describePending(target.pending),
+          upgradeNotice: options.upgradeNotice.snapshot(),
+          artifacts: options.artifacts.list(target.lease),
+        }
+        return { ok: true, data: snapshot }
+      })
+    },
+
+    getDefaultToolResolution() {
+      return withSession<FirstRunDefaultToolResolution>((target) => ({ ok: true, data: target.resolution }))
+    },
+
+    retryDefaultToolInstall(input) {
+      return withSession<FirstRunInstallState>(async (target) => {
+        const requested = input?.providerId === undefined ? null : parseFirstRunId(input.providerId)
+        if (input?.providerId !== undefined && requested === null) return fail('INVALID_INPUT', '工具信息无效。')
+        if (input?.elevationConfirmed !== undefined && typeof input.elevationConfirmed !== 'boolean') return fail('INVALID_INPUT', '授权信息无效。')
+        const previousProviderId = target.resolution.effectiveProviderId
+        if (requested !== null && requested !== previousProviderId) {
+          const provider = target.providers.find((candidate) => candidate.id === requested)
+          if (!provider || (provider.availability !== 'ready' && provider.availability !== 'not-installed')) {
+            return fail('NO_DEFAULT_TOOL', '该工具暂时无法安装，请选择其他工具。')
+          }
+          await options.saveExplicitDefault(target.lease, provider.id)
+          if (!isCurrent(target)) return switched()
+          applyResolution(target, {
+            ...target.resolution,
+            effectiveProviderId: provider.id,
+            billingSourceKind: providerBillingSource(provider),
+            resolutionTier: target.resolution.customerKind === 'new'
+              ? 'new-fallback-installable'
+              : provider.availability === 'ready' ? 'returning-explicit-ready' : 'returning-explicit-uninstalled-awaiting-install',
+            autoInstallAllowed: false,
+            showInstallAction: provider.availability === 'not-installed',
+            notice: null,
+          })
+        }
+        // 换到一家已经装好的，换成了就是成了，没有东西要装。
+        if (requested !== null && requested !== previousProviderId && target.install.phase === 'ready') return { ok: true, data: target.install }
+        const current = effectiveProvider(target)
+        if (target.install.phase === 'idle' && (!current || current.availability === 'unavailable')) {
+          // 他点的是「重试」，不是「安装」：只重新读一遍。读完要装别家、或者发现没装，停在「安装」按钮等他点。
+          await refreshTools(target)
+          if (!isCurrent(target)) return switched()
+          const provider = effectiveProvider(target)
+          if (!provider || provider.availability === 'unavailable') {
+            return fail('SERVER_ERROR', target.resolution.notice ?? '工具暂时无法连接，请稍后重试。', { retryable: true, actionHint: 'retry' })
+          }
+          return { ok: true, data: target.install }
+        }
+        if (!target.resolution.effectiveProviderId) return fail('NO_DEFAULT_TOOL', target.resolution.notice ?? '当前没有可安装的工具。')
+        if (target.install.phase === 'ready') return fail('TOOL_ALREADY_READY', '该工具已就绪。')
+        if (target.run || installingPhases.has(target.install.phase)) return fail('INSTALL_ALREADY_RUNNING', '正在安装，请稍候。')
+        if (restartRequired) return fail('INSTALL_FAILED', restartMessage)
+        if (target.install.phase === 'waiting-elevation' && input?.elevationConfirmed !== true) {
+          return fail('ELEVATION_CONFIRMATION_REQUIRED', elevationPrompt.reason, { retryable: true, actionHint: 'install-tool' })
+        }
+        startInstall(target, input?.elevationConfirmed === true)
+        if (target.pending?.phase === 'paused-on-install-failed') {
+          target.pending.phase = 'queued-for-install'
+          target.pending.message = queuedMessage
+          emitPending(target)
+        }
+        return { ok: true, data: target.install }
+      })
+    },
+
+    enqueuePendingSend(input) {
+      return withSession<FirstRunPendingSendSnapshot>(async (target) => {
+        const text = parseDraftText(input?.text)
+        const fields = parseDraftFields(input)
+        const requested = input?.providerId === undefined ? null : parseFirstRunId(input.providerId)
+        const billing: ChatBillingSourceKind | undefined = input?.billingSourceKind
+        if (text === null || !fields || (input.providerId !== undefined && requested === null)
+          || (billing !== undefined && billing !== 'xingmang-account' && billing !== 'customer-own-credential')) {
+          return fail('INVALID_INPUT', '消息内容无效，请检查后重试。')
+        }
+        if (!text.trim() && !fields.attachmentIds?.length) return fail('INVALID_INPUT', '请输入内容或添加附件。')
+        // 上一次没连上的先重读一遍：可能早就恢复了，不能一直拿旧的结果挡他。
+        const known = effectiveProvider(target)
+        if (target.install.phase === 'idle' && (!known || known.availability === 'unavailable')) {
+          await refreshTools(target)
+          if (!isCurrent(target)) return switched()
+        }
+        const provider = effectiveProvider(target)
+        if (!provider) return fail('NO_DEFAULT_TOOL', target.resolution.notice ?? '当前没有可用的工具。')
+        if (requested !== null && requested !== provider.id) {
+          return fail('TOOL_NOT_INSTALLING', '该工具没有在安装，请先安装。', { actionHint: 'install-tool' })
+        }
+        const { phase } = target.install
+        if (phase === 'ready') return fail('TOOL_ALREADY_READY', '工具已就绪，请直接发送。')
+        if (phase === 'failed' || phase === 'needs-restart') {
+          return fail('INSTALL_FAILED', '安装未完成，请先重试安装。', { actionHint: 'install-tool' })
+        }
+        if (provider.availability === 'unavailable') return fail('SERVER_ERROR', unreachableToolMessage(provider), { retryable: true, actionHint: 'retry' })
+        // 等客户点授权的时候也收：授权完接着装，装好就发。
+        if (!waitsForInstall(phase)) return fail('TOOL_NOT_INSTALLING', '工具尚未开始安装，请先安装。', { actionHint: 'install-tool' })
+        // 型号列表读到了却没选的，现在就说，别等装完才告诉客户发不了。
+        if (!fields.modelId && provider.models?.length) return fail('INVALID_INPUT', '请先选择模型。')
+        if (target.pending && target.pending.phase !== 'withdrawn' && target.pending.phase !== 'dispatched') {
+          return fail('PENDING_SEND_SLOT_OCCUPIED', '已有一条消息等待发送，可以修改或撤回。')
+        }
+        target.pending = {
+          id: `pending-${randomUUID()}`,
+          phase: 'queued-for-install',
+          draft: {
+            providerId: provider.id,
+            billingSourceKind: billing ?? providerBillingSource(provider),
+            text,
+            attachmentIds: fields.attachmentIds ?? [],
+            skillIds: fields.skillIds ?? [],
+            folderId: fields.folderId ?? null,
+            modelId: fields.modelId ?? null,
+            reasoningEffort: fields.reasoningEffort ?? null,
+            permissionMode: fields.permissionMode ?? null,
+            interactionMode: fields.interactionMode ?? null,
+            fastMode: fields.fastMode ?? null,
+          },
+          clientRequestId: randomUUID(),
+          conversationId: null,
+          turnId: null,
+          failure: null,
+          unconfirmed: false,
+          restoreToComposer: false,
+          message: queuedMessage,
+        }
+        options.metrics?.mark('first_send_clicked')
+        emitPending(target)
+        return { ok: true, data: describePending(target.pending) }
+      })
+    },
+
+    beginEditPendingSend(input) {
+      return withSession<FirstRunPendingSendSnapshot>((target) => {
+        const pending = findPending(target, input)
+        if (!pending) return pendingNotFound()
+        if (isUnconfirmed(pending)) return fail('PENDING_SEND_INVALID_STATE', maybeSentMessage)
+        if (!describePending(pending).canEdit) return fail('PENDING_SEND_INVALID_STATE', '这条消息现在不能修改。')
+        pending.phase = 'editing'
+        pending.failure = null
+        pending.message = '修改完成前不会发送。'
+        emitPending(target)
+        return { ok: true, data: describePending(pending) }
+      })
+    },
+
+    commitEditPendingSend(input) {
+      return withSession<FirstRunPendingSendSnapshot>(async (target) => {
+        const pending = findPending(target, input)
+        if (!pending) return pendingNotFound()
+        if (pending.phase !== 'editing') return fail('PENDING_SEND_INVALID_STATE', '请先点击「修改」。')
+        const text = parseDraftText(input.text)
+        const fields = parseDraftFields(input)
+        if (text === null || !fields) return fail('INVALID_INPUT', '消息内容无效，请检查后重试。')
+        const draft: FirstRunPendingSendDraft = { ...pending.draft, ...fields, text }
+        if (!text.trim() && draft.attachmentIds.length === 0) return fail('INVALID_INPUT', '请输入内容或添加附件。')
+        if (JSON.stringify(draft) !== JSON.stringify(pending.draft)) {
+          // 改过就是另一条消息，沿用旧编号会被当成重复而收不到新内容。
+          pending.clientRequestId = randomUUID()
+          if (!sameConversationOptions(draft, pending.draft)) pending.conversationId = null
+          pending.draft = draft
+        }
+        const { phase } = target.install
+        const waiting = phase === 'ready' || waitsForInstall(phase)
+        pending.phase = waiting ? 'queued-for-install' : 'paused-on-install-failed'
+        pending.message = waiting ? queuedMessage : phase === 'needs-restart' ? restartPausedMessage : pausedMessage
+        emitPending(target)
+        await dispatchIfReady(target)
+        return { ok: true, data: describePending(target.pending) }
+      })
+    },
+
+    retryDispatchPendingSend(input) {
+      return withSession<FirstRunPendingSendSnapshot>(async (target) => {
+        const pending = input?.pendingSendId === undefined ? target.pending : findPending(target, input)
+        if (!pending) return pendingNotFound()
+        if (pending.phase !== 'dispatch-failed') return fail('PENDING_SEND_INVALID_STATE', '这条消息现在不能重新发送。')
+        const provider = effectiveProvider(target)
+        if (target.install.phase !== 'ready' || provider?.id !== pending.draft.providerId) {
+          return fail('INSTALL_FAILED', '工具尚未就绪，请先完成安装。', { actionHint: 'install-tool' })
+        }
+        // 说不准的只是核对，用的还是原来那条对话，不会另外扣一次。
+        if (!isUnconfirmed(pending) && providerBillingSource(provider) !== pending.draft.billingSourceKind) {
+          returnPendingToComposer(target, billingChangedMessage)
+          return { ok: true, data: describePending(target.pending) }
+        }
+        await sendPending(target, pending)
+        return { ok: true, data: describePending(target.pending) }
+      })
+    },
+
+    withdrawPendingSend(input) {
+      return withSession<FirstRunWithdrawPendingSendResult>((target) => {
+        const pending = findPending(target, input)
+        if (!pending) return pendingNotFound()
+        // 换工具时自动退回的那条，界面填回输入框后再撤回一次就算收到，之后不再重复回填。
+        const acknowledging = pending.phase === 'withdrawn'
+        if (!acknowledging && !describePending(pending).canWithdraw) {
+          return fail('PENDING_SEND_INVALID_STATE', '这条消息已发送，无法撤回。')
+        }
+        const withdrawn: PendingSend = {
+          ...pending,
+          phase: 'withdrawn',
+          failure: null,
+          restoreToComposer: true,
+          message: isUnconfirmed(pending) ? `内容已退回输入框。${maybeSentMessage}` : '已撤回，内容已退回输入框。',
+        }
+        target.pending = null
+        const snapshot = describePending(withdrawn)
+        emit({
+          type: 'pending-send-changed',
+          sessionRevision: target.lease.sessionRevision,
+          pendingSend: acknowledging ? emptyPending : snapshot,
+        })
+        return { ok: true, data: { pendingSendId: pending.id, snapshot, returnedDraft: cloneDraft(pending.draft) } }
+      })
+    },
+
+    dismissUpgradeNotice(input) {
+      return withSession<FirstRunUpgradeNoticeSnapshot>(async (target) => {
+        const notice = options.upgradeNotice.snapshot()
+        if (!notice.visible) return fail('UPGRADE_NOTICE_NOT_AVAILABLE', '没有未读的升级提示。')
+        if (input?.linkId !== undefined) {
+          if (!notice.relocationLinks.some((link) => link.linkId === input.linkId)) return fail('INVALID_INPUT', '该入口不存在。')
+          await options.openRelocationLink?.(input.linkId)
+        }
+        const seen = await options.upgradeNotice.markSeen()
+        emit({ type: 'upgrade-notice-changed', sessionRevision: target.lease.sessionRevision, upgradeNotice: seen })
+        return { ok: true, data: seen }
+      })
+    },
+
+    openArtifact(input) {
+      return withSession<FirstRunOpenArtifactResult>((target) => {
+        const request = parseOpenArtifact(input)
+        if (!request) return fail('INVALID_INPUT', '文件信息无效。')
+        return options.artifacts.open(target.lease, request, () => isCurrent(target))
+      })
+    },
+
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+
+  return {
+    service,
+    async quiesce() {
+      transitioning = true
+      loadEpoch += 1
+      loading = null
+      leaving.release()
+      const run = session?.run
+      if (!session || !run) return
+      session.run = null
+      session.paused = { providerId: run.providerId, elevationConfirmed: run.elevationConfirmed }
+      run.controller.abort(new Error('账号正在切换'))
+      await settling.get(run.providerId)
+    },
+    onAccountChanged({ userChanged }) {
+      const current = options.getLease()
+      if (!userChanged && current && adoptLease(current)) {
+        const target = session
+        if (target) {
+          announce(target)
+          void dispatchIfReady(target)
+        }
+        return
+      }
+      const previous = session
+      session = null
+      loading = null
+      loadEpoch += 1
+      previous?.run?.controller.abort(new Error('账号已切换'))
+      const lease = options.getLease()
+      if (lease) options.metrics?.begin()
+      emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? previous?.lease.sessionRevision ?? 0, lease })
+      if (!lease) return
+      // 正在换账号时先不读，等 transitionSettled；打开软件时恢复登录的，没有那一步，现在就读。
+      if (!transitioning) loadAndAnnounce()
+    },
+    transitionSettled() {
+      transitioning = false
+      leaving = createRelease()
+      const lease = options.getLease()
+      if (!lease) return
+      if (!adoptLease(lease) || !session) {
+        loadAndAnnounce()
+        return
+      }
+      announce(session)
+      resumeInstall(session)
+      void dispatchIfReady(session)
+    },
+    async onToolsChanged() {
+      const target = session
+      // 上一次没读到的，趁这次有变化再读。
+      if (!target) loadAndAnnounce()
+      if (!target || !isCurrent(target)) return
+      await refreshTools(target)
+    },
+    pendingMessage() {
+      const pending = session?.pending
+      if (!pending || pending.phase === 'dispatched' || pending.phase === 'withdrawn') return null
+      return pending.unconfirmed || pending.phase === 'auto-dispatching' ? 'maybe-sent' : 'unsent'
+    },
+    dispose() {
+      disposed = true
+      session?.run?.controller.abort(new Error('已退出'))
+      session = null
+      listeners.clear()
+    },
+  }
+}

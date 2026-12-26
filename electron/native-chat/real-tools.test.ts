@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
 import { createNativeChatService } from './service'
-import type { ChatDomainEvent } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { decodeNativeChatIndex } from './service-index-codec'
 import { take } from './service-scope'
@@ -23,14 +23,14 @@ const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 type Provider = 'codex' | 'claude'
-type Reply = { text?: string; command?: string; patch?: string; write?: string; status?: number; hang?: boolean; cut?: boolean }
+type Reply = { text?: string; command?: string; patch?: string; write?: string; plan?: string; status?: number; hang?: boolean; cut?: boolean }
 
 function frames(provider: Provider, turn: number, reply: Reply): string[] {
   const sse = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
   const id = `call_${turn}`
   if (provider === 'claude') {
-    const useTool = reply.command ?? reply.write
-    const input = reply.command ? { command: reply.command, description: '看一眼' } : { file_path: path.join(process.env.HOME!, 'project', reply.write ?? ''), content: 'hello\n' }
+    const useTool = reply.command ?? reply.write ?? reply.plan
+    const input = reply.plan ? { plan: reply.plan } : reply.command ? { command: reply.command, description: '看一眼' } : { file_path: path.resolve(process.env.HOME!, 'project', reply.write ?? ''), content: 'hello\n' }
     return [
       sse('message_start', { message: { id: `msg_${turn}`, type: 'message', role: 'assistant', model: 'claude-sonnet-5-6', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
       ...(reply.text ? [
@@ -39,7 +39,7 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
         sse('content_block_stop', { index: 0 }),
       ] : []),
       ...(useTool ? [
-        sse('content_block_start', { index: 1, content_block: { type: 'tool_use', id, name: reply.command ? 'Bash' : 'Write', input: {} } }),
+        sse('content_block_start', { index: 1, content_block: { type: 'tool_use', id, name: reply.plan ? 'ExitPlanMode' : reply.command ? 'Bash' : 'Write', input: {} } }),
         sse('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }),
         sse('content_block_stop', { index: 1 }),
       ] : []),
@@ -63,7 +63,7 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
   ]
 }
 
-async function start(provider: Provider, replies: Reply[]) {
+async function start(provider: Provider, replies: (Reply | ((request: string) => Reply))[]) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-real-')))
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }))
   const home = path.join(root, 'home')
@@ -82,7 +82,8 @@ async function start(provider: Provider, replies: Reply[]) {
     request.on('data', chunk => { body += chunk })
     request.on('end', () => {
       requests.push(request.url + ' ' + body)
-      const reply = replies.shift() ?? { text: '没有更多回答' }
+      const next = replies.shift() ?? { text: '没有更多回答' }
+      const reply = typeof next === 'function' ? next(body) : next
       if (reply.cut) { response.destroy(); return }
       if (reply.status) {
         response.writeHead(reply.status, { 'content-type': 'application/json' })
@@ -102,32 +103,44 @@ async function start(provider: Provider, replies: Reply[]) {
   const model = provider === 'codex' ? DEFAULT_CODEX_MODEL : 'claude-sonnet-5-5'
   const group = provider === 'codex' ? 'GPT' : 'Claude-MAX'
   const models = [model]
-  const chat = createNativeChatService({
+  // Our relay asks for the line just before it lets a request out.
+  const relay: { beforeRequest?: () => void } = {}
+  const build = () => createNativeChatService({
     currentLease: () => lease, chooseFolder: async () => project, userDataPath: path.join(root, 'data'),
     accountService: {
       getActiveSiteId: () => 'solov', listUsableGroups: async () => [{ name: group }], listGroupModels: async () => models,
     } as never,
     coordinator: { resolveCredential: async () => ({ userId: lease.userId, group, apiKey: 'sk-local-fixture-only', models }) as never },
     codexhostHost: { subscribe: () => () => {} } as unknown as CodexhostHost,
-    routes: { lines: () => ({ solov: { line: 'primary', settled: true }, 'solov-api': { line: 'primary', settled: true } }) } as never,
+    routes: { lines: () => {
+      relay.beforeRequest?.()
+      return { solov: { line: 'primary', settled: true }, 'solov-api': { line: 'primary', settled: true } }
+    } } as never,
     windowsExecutionMode: 'same-user',
+    attachments: {
+      codec: { decode: () => null }, readLocalFile: async file => fs.readFileSync(file),
+      pickFiles: async () => ['picture.png', 'notes.txt'].map(name => path.join(project, name)),
+      readClipboardImage: async () => null, readClipboardFiles: async () => [],
+    },
     // Everything meant for the site stays on this machine.
     fetchImpl: (url, init) => {
       const target = new URL(String(url))
       return fetch(`http://127.0.0.1:${port}${target.pathname}${target.search}`, init)
     },
   })
+  const chat = build()
   cleanups.push(() => chat.dispose())
   const events: ChatDomainEvent[] = []
   chat.subscribe(event => events.push(event))
   const options = take(await chat.getProviderOptions({ providerId: provider }))
-  const folder = take(await chat.selectProjectFolder()).folder!
   async function create(permissionMode: 'ask' | 'accept-edits' = 'ask') {
+    // Every choice of a folder is good for one conversation.
+    const folder = take(await chat.selectProjectFolder()).folder!
     return take(await chat.createConversation({ providerId: provider, permissionMode, projectFolderId: folder.folderId })).conversationId
   }
   let count = 0
-  function send(conversationId: string, text = '你好') {
-    return chat.submitTurn({ conversationId, clientRequestId: `send-${++count}`, text }, 'home')
+  function send(conversationId: string, text = '你好', attachments?: ChatSendMessageInput['attachments']) {
+    return chat.submitTurn({ conversationId, clientRequestId: `send-${++count}`, text, ...(attachments ? { attachments } : {}) }, 'home')
   }
   async function until(check: () => boolean | Promise<boolean>) {
     await vi.waitFor(async () => { if (!await check()) throw new Error(JSON.stringify(events.slice(-4))) }, { timeout: 20_000, interval: 2 })
@@ -142,11 +155,11 @@ async function start(provider: Provider, replies: Reply[]) {
   async function shown(conversationId: string) {
     return take(await chat.getConversation({ conversationId })).messages.map(({ role, content }) => [role, content])
   }
-  function saved() {
+  function saved(id: string) {
     const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
-    return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations[0]
+    return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations.find(item => item.conversationId === id)
   }
-  return { chat, options, project, saved, requests, events, create, send, idle, answer, shown, until }
+  return { relay, chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
 }
 
 describe.runIf(tools)('released tools against a model on this machine', () => {
@@ -170,6 +183,33 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(messages.filter(([role]) => role === 'assistant').map(([, content]) => content)).toEqual(['我看一下文件s', '看完了sk', '第二句s'])
         expect(f.requests).toHaveLength(3)
         expect(f.requests[2]).toContain('我看一下文件s')
+        // After a restart the tool's own record says the same, and nothing is asked of the site.
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        const earlier = take(await again.getConversation({ conversationId: id }))
+        const said = ({ role, content }: { role: string; content: string }) => role === 'user' || role === 'assistant' ? [[role, content]] : []
+        expect(earlier.messages.flatMap(said)).toEqual(messages.filter(([role]) => role === 'user' || role === 'assistant'))
+        expect(earlier.title).toBe('你好')
+        expect(f.requests).toHaveLength(3)
+      })
+
+      it('passes on a picture and a text file, and shows them again after a restart', async () => {
+        const f = await start(provider, [{ text: '看到了' }])
+        const picture = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+        fs.writeFileSync(path.join(f.project, 'picture.png'), Buffer.from(picture, 'base64'))
+        const id = await f.create()
+        const { added } = take(await f.chat.selectAttachments({ conversationId: id }))
+        expect(await f.send(id, '看看这两个', added)).toMatchObject({ outcome: 'accepted' })
+        await f.idle()
+        expect(f.requests).toHaveLength(1)
+        expect(f.requests[0]).toContain('image/png')
+        expect(f.requests[0]).toContain('one\\n')
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        const [first] = take(await again.getConversation({ conversationId: id })).messages
+        expect(first).toMatchObject({ role: 'user', attachments: expect.arrayContaining([expect.objectContaining({ kind: 'image' })]) })
       })
 
       it('names the files before changing them', async () => {
@@ -185,6 +225,23 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         }
         await f.idle()
         expect(fs.readFileSync(path.join(f.project, 'made.txt'), 'utf8')).toBe('hello\n')
+      })
+
+      it.runIf(provider === 'claude')('shows the plan and starts once the customer agrees', async () => {
+        // Claude names the only file it may write while planning, and reads the plan from there.
+        const planFile = (request: string) => ({ write: /[^"\s\\]*\/plans\/[\w-]+\.md/.exec(request)![0] })
+        const f = await start(provider, [planFile, { text: '先想想', plan: 'yes' }, { text: '好', write: 'new/made.txt' }, { text: '写好了' }])
+        const id = await f.create()
+        take(await f.chat.updateConversationOptions({ conversationId: id, interactionMode: 'plan' }))
+        await f.send(id)
+        await f.until(async () => !!take(await f.chat.getConversation({ conversationId: id })).pendingRequest)
+        const request = take(await f.chat.getConversation({ conversationId: id })).pendingRequest!
+        expect(request).toMatchObject({ kind: 'plan', planMarkdown: 'hello\n' })
+        take(await f.chat.respondInteractiveRequest({ kind: 'plan', conversationId: id, requestId: request.requestId, decision: 'start-execution' }))
+        const { request: write } = await f.answer(id, 'allow-once')
+        expect(write).toMatchObject({ kind: 'permission', approval: { complete: true, files: [{ displayName: 'new/made.txt', previewDiff: '+hello' }] } })
+        await f.idle()
+        expect(fs.readFileSync(path.join(f.project, 'new', 'made.txt'), 'utf8')).toBe('hello\n')
       })
 
       it.runIf(provider === 'codex')('names a file that Codex may only change after a yes', async () => {
@@ -211,17 +268,21 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
       })
 
       it('starts over after the very first message was stopped before it left', async () => {
-        const f = await start(provider, [{ text: '新的回答' }])
+        const f = await start(provider, [])
         const id = await f.create()
-        const first = f.send(id)
-        await f.until(() => f.saved()?.nativeSessionId != null)
-        await f.chat.stopTurn({ conversationId: id })
-        expect(await first).toMatchObject({ outcome: 'not-sent' })
+        let stopping: ReturnType<typeof f.chat.stopTurn> | undefined
+        f.relay.beforeRequest = () => {
+          // The tool has a number for the conversation by now.
+          if (!stopping && f.saved(id)?.nativeSessionId) stopping = f.chat.stopTurn({ conversationId: id })
+        }
+        expect(await f.send(id)).toMatchObject({ outcome: 'not-sent' })
+        expect(await stopping).toMatchObject({ ok: true })
         await f.idle()
-        expect(f.saved()?.nativeSessionId).toBeNull()
+        expect(f.requests).toHaveLength(0)
+        expect(f.saved(id)?.nativeSessionId).toBeNull()
         expect(await f.send(id)).toMatchObject({ outcome: 'accepted' })
         await f.idle()
-        expect((await f.shown(id)).at(-1)).toEqual(['assistant', '新的回答'])
+        expect((await f.shown(id)).at(-1)).toEqual(['assistant', '没有更多回答'])
         expect(f.requests).toHaveLength(1)
       })
 

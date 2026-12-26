@@ -11,6 +11,10 @@ export interface HostLoginProps {
   readonly host: HostUiState
   /** 从“登录已过期”过来的：接着输验证码，或者直接找回密码。 */
   readonly startAt?: 'code' | 'forgot-password'
+  /** 登录着别的账号时来登这一个；空的是要加一个新账号。不给就是照上次那个账号填。 */
+  readonly signInAs?: string
+  /** 登录着别的账号时才有：不登了，回到那个账号。 */
+  readonly returnTo?: { readonly name: string; onReturn(): void }
   onSignedIn(session: AccountSessionSnapshot): void
   onNotify(text: string): void
   onOpenLink(target: UiWindowLinkTarget): void
@@ -24,7 +28,10 @@ interface LoginStart {
   readonly savedAccounts: readonly LoginSavedAccount[]
 }
 
-async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, loginHint, pendingTwoFactor }: HostUiState, startAt: HostLoginProps['startAt']): Promise<LoginStart> {
+async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, loginHint, pendingTwoFactor }: HostUiState, startAt: HostLoginProps['startAt'], signInAs: string | undefined): Promise<LoginStart> {
+  if (signInAs !== undefined) {
+    return { savedAccounts: [], initialState: { email: signInAs, rememberPassword: capabilities?.supportsRememberLogin ?? false } }
+  }
   const [remembered, saved] = await Promise.all([
     account.getRememberedLogin().catch(() => undefined),
     capabilities?.supportsSavedAccountSwitch ? account.listSavedAccounts().catch(() => undefined) : undefined,
@@ -48,7 +55,7 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
   }
 }
 
-export function HostLogin({ bridge, host, startAt, onSignedIn, onNotify, onOpenLink }: HostLoginProps) {
+export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedIn, onNotify, onOpenLink }: HostLoginProps) {
   const [start, setStart] = useState<LoginStart>()
   const { capabilities } = host
   const site = capabilities?.accountKind ?? 'xingmang'
@@ -56,16 +63,23 @@ export function HostLogin({ bridge, host, startAt, onSignedIn, onNotify, onOpenL
   const actions = useMemo(() => createLoginActions({ account: bridge.account, site, codeLoginEnabled, onSignedIn }), [bridge, site, codeLoginEnabled, onSignedIn])
 
   // 只在这一页出现时读一次：客户已经开始填了，后来的变化不能把他填的冲掉。
-  const [opened] = useState(() => ({ bridge, host, startAt }))
+  const [opened] = useState(() => ({ bridge, host, startAt, signInAs }))
   useEffect(() => {
     let current = true
-    void readLoginStart(opened.bridge, opened.host, opened.startAt).then((result) => {
+    void readLoginStart(opened.bridge, opened.host, opened.startAt, opened.signInAs).then((result) => {
       if (current) setStart(result)
     })
     return () => {
       current = false
     }
   }, [opened])
+
+  // 主进程还留着输到一半的登录，不放掉的话要等它自己过期。
+  function leaveTwoFactor(): void {
+    void bridge.account.cancelTwoFactorLogin()
+      .then((result) => { if (result.ok && result.data.customerMessage) onNotify(result.data.customerMessage) })
+      .catch(() => undefined)
+  }
 
   if (!start) return null
   return (
@@ -79,6 +93,12 @@ export function HostLogin({ bridge, host, startAt, onSignedIn, onNotify, onOpenL
       codeLoginEnabled={codeLoginEnabled}
       initialState={start.initialState}
       savedAccounts={start.savedAccounts}
+      returningAccountName={returnTo?.name}
+      onReturnToAccount={returnTo && (() => {
+        leaveTwoFactor()
+        returnTo.onReturn()
+      })}
+      onLeaveTwoFactor={leaveTwoFactor}
       // 各家邮箱的网址不在允许打开的名单里，先请客户自己打开。
       onNotify={(text) => onNotify(text === mailboxOpenedText ? '请在浏览器中打开邮箱查看' : text)}
       onContactSupport={() => onOpenLink('support')}

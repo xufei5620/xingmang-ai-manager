@@ -15,6 +15,7 @@ export interface FakeCodexScenario {
   readonly configModel?: string
   readonly configEffort?: string
   readonly configContextWindow?: number
+  readonly configServers?: Record<string, object>
   readonly resumeExpectedProvider?: string
   readonly resumeCwd?: string | null
   readonly omitResumeModel?: boolean
@@ -39,6 +40,7 @@ export interface FakeCodexScenario {
     readonly notificationsBefore?: ReadonlyArray<{ readonly method: string; readonly params: Record<string, unknown> }>
   }>
   readonly streamDeltas?: ReadonlyArray<{ readonly channel: 'text' | 'reasoning'; readonly delta: string }>
+  readonly finalMessage?: string
   readonly exitAfterStream?: boolean
   readonly waitForInterrupt?: { readonly lateText?: string }
   readonly streamGatewayTokenSplit?: boolean
@@ -48,6 +50,7 @@ export interface FakeCodexScenario {
   readonly postTurnLoopbackPing?: boolean
   readonly spawnSubagentTurn?: { readonly subThreadId?: string; readonly subTurnId?: string }
   readonly searchBeforeTurnComplete?: boolean
+  readonly refuseSteer?: boolean
 }
 
 export function writeFakeCodexCliScript(dir: string, logFilePath: string, scenario: FakeCodexScenario): string {
@@ -197,6 +200,7 @@ rl.on('line', async (line) => {
         config: {
           ...(scenario.configModel ? { model: scenario.configModel } : {}),
           ...(scenario.configEffort ? { model_reasoning_effort: scenario.configEffort } : {}),
+          ...(scenario.configServers ? { mcp_servers: scenario.configServers } : {}),
           ...(scenario.configContextWindow ? { model_context_window: scenario.configContextWindow } : {}),
         },
       },
@@ -271,6 +275,13 @@ rl.on('line', async (line) => {
         ...(scenario.openOverridePermission ?? {}),
       },
     })
+    return
+  }
+
+  if (method === 'turn/steer') {
+    appendLog({ type: 'turn/steer', params })
+    if (scenario.refuseSteer) send({ id, error: { code: -32600, message: 'no active turn to steer' } })
+    else send({ id, result: { turnId: params?.expectedTurnId } })
     return
   }
 
@@ -399,6 +410,13 @@ rl.on('line', async (line) => {
         send({
           method: 'item/agentMessage/delta',
           params: { threadId: activeThreadId, turnId, itemId: 'msg_1', delta: 'final answer' },
+        })
+      }
+
+      if (scenario.finalMessage) {
+        send({
+          method: 'item/completed',
+          params: { threadId: activeThreadId, turnId, item: { id: 'msg_last', type: 'agentMessage', text: scenario.finalMessage } },
         })
       }
 

@@ -353,7 +353,7 @@ describe('account flows on the real client and account service', () => {
       expect(f.remembered.solov).toEqual({ identifier: 'lin@example.com', password: 'new-password-1' })
       expect(f.events.map(event => event.type)).toEqual(['account-scope-reset', 'session-changed', 'saved-accounts-changed'])
       expectNoSecrets(result)
-      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
+      await expect(f.adapter.service.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
     })
 
     it('forgets the remembered password of that address only', async () => {
@@ -389,7 +389,7 @@ describe('account flows on the real client and account service', () => {
       expectNoSecrets(result)
       // 勾了记住密码，记的是眼下能登录的那一个。
       expect(f.remembered.solov?.password).toBe('Temp-Password-9')
-      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toEqual({ ok: true, data: { copied: true } })
+      await expect(f.adapter.service.copyResetTemporaryPassword()).resolves.toEqual({ ok: true, data: { copied: true } })
       expect(f.clipboard).toHaveBeenCalledWith('Temp-Password-9')
 
       f.server.setRule(() => undefined)
@@ -478,6 +478,17 @@ describe('account flows on the real client and account service', () => {
         : { authenticated: true, account: { userId: 8 } } })
     })
 
+    it('does not blame another account for the reset that is still open', async () => {
+      const f = fixture()
+      f.server.user(7).twoFactor = true
+      f.server.user(8).twoFactor = true
+      await f.service.resetPassword(resetInput)
+      await f.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
+      const left = await f.service.cancelTwoFactorLogin()
+      expect(left).toMatchObject({ ok: true, data: { cancelled: true } })
+      expect(left.ok && left.data.customerMessage).toBeUndefined()
+    })
+
     it('goes through two-factor and then still sets the new password', async () => {
       const f = fixture()
       f.server.user(7).twoFactor = true
@@ -498,7 +509,7 @@ describe('account flows on the real client and account service', () => {
       await f.service.resetPassword(resetInput)
       await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('已登录') } })
       await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: true, pendingNewPasswordSetup: true } })
-      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: true })
+      await expect(f.adapter.service.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: true })
     })
 
     it('drops the temporary password on sign-out and when another account signs in', async () => {
@@ -507,14 +518,14 @@ describe('account flows on the real client and account service', () => {
       left.server.setRule(refuse)
       await left.service.resetPassword(resetInput)
       await left.service.logout()
-      await expect(left.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
+      await expect(left.adapter.service.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
 
       const other = fixture()
       other.server.setRule(refuse)
       await other.service.resetPassword(resetInput)
       await other.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
       await expect(other.service.getSession()).resolves.toMatchObject({ ok: true, data: { pendingNewPasswordSetup: false } })
-      await expect(other.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
+      await expect(other.adapter.service.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
     })
 
     it('works while signed in, but not for an address that is not this account\'s', async () => {
@@ -562,7 +573,7 @@ describe('account flows on the real client and account service', () => {
         return f
       }
       const left = await waiting()
-      await expect(left.adapter.cancelTwoFactorLogin()).resolves.toMatchObject({ ok: true, data: ended })
+      await expect(left.adapter.service.cancelTwoFactorLogin()).resolves.toMatchObject({ ok: true, data: ended })
       await expect(left.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED', ...ended } })
       // 同一个链接再提交一次接着用那串临时密码，不再去换。
       await expect(left.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'needs-two-factor' } })
@@ -641,7 +652,7 @@ describe('account flows on the real client and account service', () => {
       await f.service.resetPassword(resetInput)
       f.server.setRule(path => path === '/api/user/reset' ? 'lose-reply' : undefined)
       await f.service.resetPassword({ ...resetInput, resetInput: 'f'.repeat(32) })
-      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
+      await expect(f.adapter.service.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
     })
 
     it('runs one credential operation at a time', async () => {
@@ -672,11 +683,11 @@ describe('account flows on the real client and account service', () => {
       f.server.user(8).twoFactor = true
       await expect(f.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })).resolves.toMatchObject({ ok: true, data: { status: 'two-factor-required' } })
       f.events.length = 0
-      await expect(f.adapter.cancelTwoFactorLogin()).resolves.toEqual({ ok: true, data: { cancelled: true } })
+      await expect(f.adapter.service.cancelTwoFactorLogin()).resolves.toEqual({ ok: true, data: { cancelled: true } })
       expect(f.events.map(event => event.type)).toEqual(['session-changed'])
       await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: true, lease: { userId: 7 }, pendingTwoFactor: null } })
       await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED' } })
-      await expect(f.adapter.cancelTwoFactorLogin()).resolves.toEqual({ ok: true, data: { cancelled: true } })
+      await expect(f.adapter.service.cancelTwoFactorLogin()).resolves.toEqual({ ok: true, data: { cancelled: true } })
       expect(f.events).toHaveLength(1)
     })
   })

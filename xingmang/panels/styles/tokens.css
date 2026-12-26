@@ -29,7 +29,8 @@
   --shadow-card: 0 1px 2px #12294d0d, 0 6px 18px #12294d0b;
   --shadow-popover: 0 2px 6px #12294d14, 0 22px 54px #12294d29;
   --highlight: inset 0 1px 0 #ffffff33;
-  --scrollbar: #14284a26;
+  --scrollbar: #14284a33;
+  --scrollbar-hover: #14284a59;
   --font: 'Xingmang Chinese Quotes', 'Inter Variable', Inter, 'Noto Sans SC Variable', 'Noto Sans SC', sans-serif;
   --font-cjk: 'Noto Sans SC Variable', 'Noto Sans SC', sans-serif;
   /* 用的地方要一起写 font-variant-ligatures: none，不然 => 会连成一个箭头 */
@@ -52,6 +53,8 @@
   --fill-2: #2a3a54;
   --primary: linear-gradient(180deg, #3f7ad0, #2c63b6);
   --blue: #8cb8f5;
+  --scrollbar: #ffffff33;
+  --scrollbar-hover: #ffffff59;
   --selected: #6ea4ea24;
   --nav-selected: #6ea4ea2b;
   --gold: #f0cf93;

@@ -12,7 +12,7 @@ describe('why an answer stopped', () => {
       expect(buttons(code, false), code).toEqual(['retry'])
       expect(buttons(code, true), code).toEqual(['continue'])
     }
-    expect(describeRecharged('¥1.00', true).actions[0]?.id).toBe('continue')
+    expect(describeRecharged('$1.00', true).actions[0]?.id).toBe('continue')
   })
 
   it('never offers to resend when it is unknown whether the message arrived', () => {

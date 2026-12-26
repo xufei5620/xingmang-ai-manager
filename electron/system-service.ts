@@ -1,9 +1,12 @@
 import { spawn } from 'node:child_process'
 import { type AppSettings, type AppSettingsUpdate, AppSettingsStore, type RelayToolRouteStatus } from './app-settings'
 import type { RuntimeLogLike } from './account-session-store'
-import type { ClaudeCommandConfirmationChoice, ClaudeCommandConfirmationResult, ClaudeToggleResult, NodeRuntimeInstallRequest } from './ipc-contract'
+import type { ClaudeCommandConfirmationChoice, ClaudeCommandConfirmationResult, ClaudeToggleResult, LegacyManualSourceMarker, NodeRuntimeInstallRequest } from './ipc-contract'
+import { migrateLegacyManualSourceMarkers } from './tool-route-source-marker'
+import { createAccountToolSetup, type AccountToolSetup } from './account-tool-setup-service'
+import type { XingmangAiSkillRouteAccount } from './xingmang-ai-skill'
 import type { LoopbackProbe } from './stale-proxy-environment'
-import type { ProviderId } from './catalog'
+import { isActiveProviderId, type ProviderId } from './catalog'
 import {
   type CliVersionAdvice,
 } from './cli-verified-versions'
@@ -407,10 +410,12 @@ export interface CodexDeepSeekSavePayload {
 
 /** 换线路定点改写是哪一下起的（只进日志）。 */
 /** payload = Codex 有个对话在线路 1 上太大、换到了线路 2（codex-payload-limit.ts），先把 Codex 跟过去。 */
-export type ToolRouteFollowReason = 'route-changed' | 'startup' | 'retry' | 'verify' | 'payload'
+export type ToolRouteFollowReason = 'route-changed' | 'startup' | 'retry' | 'verify' | 'payload' | 'resume' | 'network'
 
 export interface ToolRouteFollowRequest {
   reason: ToolRouteFollowReason
+  /** 只在主进程使用，当前批次被换线、切号或退出作废后不再写。 */
+  isCurrent?: () => boolean
   /** 这次换线是因为连不上（relay-route-controller 的 health-failed）；只有这种才可能提示重开。 */
   fault?: boolean
   /** 只看这几个；缺省 = 还在管的那几个都看（catalog.ts 的 activeProviderIds）。 */
@@ -425,11 +430,10 @@ export interface ToolRouteFollowReport {
 export interface ToolRouteAccountHooks {
   /** 第一次定点改写之前整套备份一次（「备份」页里那份就是迁移前原件），带上账号信息。 */
   backup(provider: ProviderId): Promise<void>
-  /** 当前账号签发过的 Key 的 id，生图技能据此认人；读不到 = 空集合。 */
-  ownedKeyIds(): Promise<ReadonlySet<number>>
+  /** 生图技能有独立的授权记录，不能从命令行工具的密钥推断。 */
+  skillAccount?(): XingmangAiSkillRouteAccount | null
   /**
-   * 这把 Key 是不是当前账号签给这个工具、本机缓存着的那把（首页据此显示「已连接」）。没有来源记录的老配置
-   * 换线路时靠它认人；读不到缓存 = 不是。缺省 = 不认，老配置照旧不动。
+   * 缓存只能辅助判断密钥归属，不能用来认领来源不明的工具配置。
    */
   accountKeyMatches?(provider: ProviderId, apiKey: string): Promise<boolean>
 }
@@ -574,6 +578,13 @@ export interface SystemService {
   installPythonRuntime(target: RendererMessageTarget): Promise<PythonRuntimeInstallResult>
   installGitRuntime(target: RendererMessageTarget): Promise<GitRuntimeInstallResult>
   installCli(provider: ProviderId, target: RendererMessageTarget, version?: string): Promise<void>
+  /** 仅供工作台主进程按需补齐，不能沿用经典版安装后自动改配置的步骤。 */
+  workbenchInstall?: {
+    installed: ReturnType<typeof createCliInstallService>['workbenchCliInstalled']
+    cli: ReturnType<typeof createCliInstallService>['installWorkbenchCli']
+    claudeDesktop: ReturnType<typeof createExternalClientRouteService>['installWorkbenchClaudeDesktop']
+    codexDesktop: ReturnType<typeof createCodexDesktopService>['installWorkbenchCodexDesktop']
+  }
   cancelCliInstall(provider: ProviderId): InstallCancellationOutcome
   uninstallCli(provider: ProviderId, options?: CliUninstallOptions): Promise<ToolUninstallResult>
   /** 「一键清理」：只删这个工具上次卸载时记下的那几个文件，删前再核对一遍（已知48）。 */
@@ -617,10 +628,11 @@ export interface SystemService {
    */
   stopTemplateFillWaits?(): () => void
   /**
-   * 换线路时把星芒账号工具配置里的地址改到当前线路，只改那一处（xm 三线路 C9）；可选 = 旧实现不提供，
-   * 调用方当什么都没改。
+   * 两站共用主进程入口。换线只处理归属明确的当前账号配置。
    */
   followToolRoutes?(request: ToolRouteFollowRequest): Promise<ToolRouteFollowReport>
+  followExternalClientRoutesNow?(isCurrent?: () => boolean): Promise<void>
+  migrateLegacyManualSourceMarkers?(markers: readonly LegacyManualSourceMarker[]): Promise<void>
   /**
    * 整份写入那一轮写完了（account-cli-provisioner.ts 的 configureManagedClis），written 是这一轮写好的几家：其中
    * 因为连不上换了线路、跟过去的一次提示重开，不一家一句（历史账号，#1061 第 2 条）。可选 = 旧实现不提供。
@@ -630,7 +642,11 @@ export interface SystemService {
    * Codex 有个对话在线路 1 上太大、换到（或者本来就在）线路 2 以后（codex-payload-limit.ts）：Codex 的配置真在线路 2
    * 上就提示重开 Codex、返回 true；不在返回 false。可选 = 旧实现不提供。
    */
-  noteCodexPayloadRestart?(): Promise<boolean>
+  noteCodexPayloadRestart?(stillCurrent?: () => boolean): Promise<boolean>
+  /** 自动写密钥（M1-04e）。新界面接好以后由它 start；没 start 之前一个字都不写。可选 = 旧实现不提供。 */
+  accountToolSetup?: AccountToolSetup
+  /** 命令行工具、桌面端装好、卸掉、换了账号来源以后叫一声，返回取消函数。 */
+  subscribeToolsChanged?(listener: () => void): () => void
   /** ipc.ts 注册时交进来，注销时交 null。 */
   bindToolRouteAccount?(hooks: ToolRouteAccountHooks | null): void
   /** 星芒窗口回到前台：等着外部客户端退出再换线路的，看一眼退了没有（同一个客户端两次至少隔 2 分钟）。 */
@@ -771,6 +787,7 @@ export interface SystemServiceOptions {
   }
   /** Stable realm + user identity; null while logged out. Never inferred from the relay URL. */
   getExternalClientAccountId?: () => string | null
+  getExternalClientSessionRevision?: () => number
   /**
    * 当前账号的托管 Key 缓存（managed-cli-key-store.ts），读出来带着每家被换掉的那几把的指纹。Claude Desktop
    * 跟着 Claude Code 换 Key 要用（#1113）；明文只在主进程里用，永不跨 IPC（I3）。缺省 = 不跟着换。
@@ -796,6 +813,8 @@ export interface SystemServiceOptions {
    * 读不到给 null。缺省 = 只用程序自带的那份（cli-model-defaults.ts）。
    */
   cliModelHints?: () => Promise<CliModelHints | null>
+  /** 桌面客户端退出后的那次补查算账号工作（main.ts 的 accountWork）：换账号要等它写完。缺省 = 直接跑。 */
+  runAccountWork?: <T>(task: () => Promise<T>) => Promise<T>
   /** 换线路自动改了工具配置、出了重开提示、外部客户端换成了：叫一声，界面重读（main.ts 发 network:relay-route-changed）。 */
   onToolRouteFollowed?: () => void
   /** 换账号、换线路以后替 Antigravity 改完了设置：叫一声，界面只重读那两张卡（main.ts 发 antigravity:settings-followed）。 */
@@ -950,18 +969,20 @@ export interface SystemServiceOptions {
    * 把 Windows 上工具所在的目录补进当前用户的 PATH，让用户自己开的终端也能直接
    * 敲工具名。缺省 = 不改（测试与旧行为），只有 main.ts 接真实现。
    */
-  ensureWindowsUserPath?: (directory: string) => Promise<UserPathOutcome>
+  ensureWindowsUserPath?: (
+    directory: string, assertCurrent?: () => void, signal?: AbortSignal, receiptId?: string,
+  ) => Promise<UserPathOutcome>
   /**
-   * Windows 上卸掉 ~/.grok/bin 里的 Grok 后，把这个目录从当前用户的 PATH 里拿掉（官方安装脚本
-   * 加的那一段）。缺省 = 不改（测试里不起 PowerShell），只有 main.ts 接真实现。
+   * Windows 上回滚或卸载 Grok 时，只撤回有记录且仍未变化的 PATH 条目。
+   * 回滚须匹配此次安装的记录。缺省 = 不改（测试里不起 PowerShell），只有 main.ts 接真实现。
    */
-  removeWindowsUserPath?: (directory: string) => Promise<UserPathRemoval>
+  removeWindowsUserPath?: (directory: string, receiptId?: string) => Promise<UserPathRemoval>
   /**
    * Mac 上对应的那一步：往当前用户登录 shell 读的启动文件补几行（zsh 的 ~/.zprofile、
    * bash 的 ~/.bash_profile 或 ~/.profile、fish 的 conf.d 文件），让自己开的终端也能直接敲
    * 工具名。缺省 = 不改（测试与旧行为），只有 main.ts 接真实现。
    */
-  ensureMacosShellProfile?: (reason: 'install' | 'startup') => Promise<MacosShellProfileOutcome>
+  ensureMacosShellProfile?: (reason: 'install' | 'startup', assertCurrent?: () => void) => Promise<MacosShellProfileOutcome>
   /**
    * Linux 上对应的那一步：给星芒装的每个工具放一个小启动器，并往 ~/.bashrc 等文件末尾补
    * 几行；卸掉最后一个时再去掉。缺省 = 不改（测试与旧行为），只有 main.ts 接真实现。
@@ -1229,12 +1250,14 @@ export function createSystemService(
     cachedExternalClients,
     getLastExternalClients,
     installExternalClient,
+    installWorkbenchClaudeDesktop,
     cancelExternalClientInstall,
     launchExternalClient,
     checkExternalClientConnection,
     configureExternalTool,
     switchExternalClientSource,
     recheckPendingExternalRoutes,
+    followExternalClientRoutesNow,
     followManagedKeysNow,
     cancelPendingExternalRouteRecheck,
     checkClaudeDesktopModels,
@@ -1281,6 +1304,7 @@ export function createSystemService(
     inspectCodexDesktop,
     inspectCodexDesktopUpdate,
     installCodexDesktop: installCodexDesktopOperation,
+    installWorkbenchCodexDesktop,
     cancelCodexDesktopInstall,
     uninstallCodexDesktop: uninstallCodexDesktopOperation,
     resetCodexDesktop,
@@ -1357,6 +1381,7 @@ export function createSystemService(
   } = createToolRouteFollowService(context, {
     inspectRunningTools,
     cancelPendingExternalRouteRecheck,
+    mergeToolRouteLocked: (provider, before, assertCurrent) => mergeToolRouteLocked(provider, before, assertCurrent),
   })
   // 官方账号与当前账号来回切、挪开或放回官方 Console Key 那一段在 official-credential-service.ts（#1070 第 3 步）。
   const {
@@ -1399,6 +1424,7 @@ export function createSystemService(
     reclaimRetiredToolIntegrations,
     fillToolTemplateDefaultsThenSyncPickers,
     stopTemplateFillWaits,
+    mergeToolRouteLocked,
   } = createConfigSaveService(context, {
     inspectCliTool,
     inspectRunningTools,
@@ -1428,7 +1454,10 @@ export function createSystemService(
   })
 
   // 装和更新命令行工具那一整段在 cli-install-service.ts（#1070 第 2 步）。
-  const { installCli, cancelCliInstall, cleanupInstallLeftovers, measureInstallLeftoversNow, cleanInstallLeftoversNow } = createCliInstallService(context, {
+  const {
+    installCli, installWorkbenchCli, workbenchCliInstalled, cancelCliInstall,
+    cleanupInstallLeftovers, measureInstallLeftoversNow, cleanInstallLeftoversNow,
+  } = createCliInstallService(context, {
     inspectNetworkRegion,
     withToolCertificateHint,
     inspectCliTool,
@@ -1510,6 +1539,25 @@ export function createSystemService(
     repairGrokHooksBeforeLaunch,
   })
 
+  const toolsChangedListeners = new Set<() => void>()
+  function noteToolsChanged(): void {
+    for (const listener of [...toolsChangedListeners]) {
+      try { listener() } catch { /* 一个订阅方出错不能让装好的工具报失败。 */ }
+    }
+  }
+  const accountToolSetup = createAccountToolSetup({
+    scanSystem: () => scanSystem(),
+    officialProviders: () => store.read().officialProviders ?? [],
+    ...(serviceOptions.runAccountWork ? { runAccountWork: serviceOptions.runAccountWork } : {}),
+    log: (level, event, message, detail) => runtimeLog?.log(level, 'config', event, message, detail),
+  })
+  async function changingTools<T>(operation: Promise<T>, installed?: ProviderId): Promise<T> {
+    const result = await operation
+    if (installed && isActiveProviderId(installed)) accountToolSetup.toolInstalled(installed)
+    noteToolsChanged()
+    return result
+  }
+
   // 设置快照里那条「新开 Codex 对话」的提示（codex-payload-limit.ts）：只给眼下这一条，过了半小时那边自己收起。
   function codexPayloadSnapshotFields(): { codexPayloadNotice?: CodexPayloadNotice } {
     const notice = serviceOptions.codexPayloadNotice?.()
@@ -1525,13 +1573,20 @@ export function createSystemService(
     followToolRoutes,
     noteRouteFollowRestart,
     noteCodexPayloadRestart,
+    accountToolSetup,
+    subscribeToolsChanged: (listener) => {
+      toolsChangedListeners.add(listener)
+      return () => { toolsChangedListeners.delete(listener) }
+    },
     bindToolRouteAccount,
     recheckPendingExternalRoutes,
+    followExternalClientRoutesNow,
+    migrateLegacyManualSourceMarkers: (markers) => migrateLegacyManualSourceMarkers(context, markers),
     disposeToolRoutes,
     inspectCodexReadiness,
     getConfig: buildConfigSummary,
     revealApiKey,
-    saveConfig,
+    saveConfig: (...input) => changingTools(saveConfig(...input)),
     checkCodexDeepSeekKey,
     saveCodexDeepSeek,
     serializeToolConfigWrite: serializeConfigWrite,
@@ -1541,7 +1596,7 @@ export function createSystemService(
     saveStandingInstructions,
     autoRepairStaleCliHooks,
     restoreCliHooksRemovedByUninstall,
-    switchToOfficialAccount,
+    switchToOfficialAccount: (provider, mode) => changingTools(switchToOfficialAccount(provider, mode)),
     relayModelBeforeOfficial,
     setOfficialSourcePreference,
     restoreOfficialCredentials,
@@ -1567,14 +1622,20 @@ export function createSystemService(
     restartWindows,
     installPythonRuntime,
     installGitRuntime,
-    installCli,
+    installCli: (provider, target, version) => changingTools(installCli(provider, target, version), provider),
+    workbenchInstall: {
+      installed: workbenchCliInstalled,
+      cli: installWorkbenchCli,
+      claudeDesktop: installWorkbenchClaudeDesktop,
+      codexDesktop: installWorkbenchCodexDesktop,
+    },
     cancelCliInstall,
-    uninstallCli,
+    uninstallCli: (provider, options) => changingTools(uninstallCli(provider, options)),
     cleanUninstallLeftovers,
     inspectCliUpdate,
-    installCodexDesktop,
+    installCodexDesktop: (target, request) => changingTools(installCodexDesktop(target, request), 'codex'),
     cancelCodexDesktopInstall,
-    uninstallCodexDesktop,
+    uninstallCodexDesktop: () => changingTools(uninstallCodexDesktop()),
     resetCodexDesktop,
     inspectCodexDesktopUpdate,
     launchProvider,

@@ -3,7 +3,7 @@ import emptyBird from '../../assets/illustrations/empty-bird.png'
 import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
-import { AccessKeyDialog, NewKeyDialog, type AccessKeyHandlers, type NewKeyRequest } from './ApiKeyDialogs'
+import { AccessKeyDialog, NewKeyDialog, type AccessKeyHandlers, type KeyModelScope, type NewKeyRequest } from './ApiKeyDialogs'
 import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from './SettingsLayout'
 import { FailureLine, IconTile } from './SettingsParts'
 import { useSettingsAction, type SettingsActionResult } from './use-settings-action'
@@ -11,10 +11,13 @@ import { useSettingsAction, type SettingsActionResult } from './use-settings-act
 export interface AccessKeySummary {
   id: string
   name: string
-  /** 只有末几位，完整的不进这里。 */
+  /** 只有末几位，完整的不进这里。认不出来是空的。 */
   tail: string
-  usedLabel: string
+  /** 没读到就不给。 */
+  usedLabel?: string
   enabled: boolean
+  /** 不能用的原因，不给写“已停用”。 */
+  stoppedLabel?: string
   /** 一直有效的不给。 */
   expiryLabel?: string
 }
@@ -23,17 +26,28 @@ interface ApiKeysPageProps extends AccessKeyHandlers {
   /** 还在读是 null。 */
   keys: ReadonlyArray<AccessKeySummary> | null
   loadFailure?: string
+  /** 没列全时在最下面写一句。 */
+  note?: string
+  modelScopes: ReadonlyArray<KeyModelScope> | null
+  /** 点了新建才去读可选的模型。 */
+  onOpenNew?(): void
   onReload(): void
   /** 成功时回新建的那一个，接着显示怎么用。 */
-  onCreate(request: NewKeyRequest): Promise<{ ok: true; key: AccessKeySummary } | Extract<SettingsActionResult, { ok: false }>>
-  onEnabledChange(id: string, enabled: boolean): Promise<SettingsActionResult>
+  onCreate(request: NewKeyRequest): Promise<{ ok: true; key?: AccessKeySummary } | Extract<SettingsActionResult, { ok: false }>>
+  /** 能启用、停用哪几个动作由账号决定，不给就没有那个按钮。 */
+  onEnable?(id: string): Promise<SettingsActionResult>
+  onDisable?(id: string): Promise<SettingsActionResult>
   onDelete(id: string): Promise<SettingsActionResult>
   /** 客户自己在 DeepSeek 开放平台的密钥。不给就不显示这一段。 */
   ownDeepSeekKey?: { saved: boolean; onAdd(): void; onRemove(): void }
 }
 
+function describeKey({ tail, usedLabel, expiryLabel }: AccessKeySummary): string {
+  return [tail && `尾号 ${tail}`, usedLabel && `已使用 ${usedLabel}`, expiryLabel].filter(Boolean).join('，')
+}
+
 export function ApiKeysPage(props: ApiKeysPageProps) {
-  const { keys, ownDeepSeekKey } = props
+  const { keys, ownDeepSeekKey, onEnable, onDisable } = props
   const [dialog, setDialog] = useState<{ kind: 'new' } | { kind: 'access'; key: AccessKeySummary }>()
   const [menuId, setMenuId] = useState<string>()
   const [deletingId, setDeletingId] = useState<string>()
@@ -41,6 +55,12 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
   const { pending, run } = useSettingsAction()
   const menuAnchor = useRef<HTMLButtonElement | null>(null)
   const menuKey = keys?.find(({ id }) => id === menuId)
+  const changeEnabled = menuKey?.enabled ? onDisable : onEnable
+
+  function openNew() {
+    props.onOpenNew?.()
+    setDialog({ kind: 'new' })
+  }
 
   async function submit(action: () => Promise<SettingsActionResult>) {
     setFailure(undefined)
@@ -60,8 +80,8 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
           <div key={key.id} className="settings-row settings-key">
             <IconTile icon="key-round" dimmed={!key.enabled} />
             <div className="settings-row-text">
-              <span>{key.name}{!key.enabled && <em className="settings-tag">已停用</em>}</span>
-              <small>尾号 {key.tail}，已使用 {key.usedLabel}{key.expiryLabel ? `，${key.expiryLabel}` : ''}</small>
+              <span>{key.name}{!key.enabled && <em className="settings-tag">{key.stoppedLabel ?? '已停用'}</em>}</span>
+              <small>{describeKey(key)}</small>
             </div>
             {key.id === deletingId
               ? <><span className="settings-value small">使用中的软件将无法连接</span><Button variant="quiet" autoFocus disabled={pending} onClick={() => setDeletingId(undefined)}>取消</Button><Button variant="danger" disabled={pending} onClick={() => void submit(() => props.onDelete(key.id))}>删除</Button></>
@@ -69,7 +89,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                 <>
                   {key.enabled
                     ? <Button aria-label={`${key.name} 的接入信息`} onClick={() => setDialog({ kind: 'access', key })}>接入信息</Button>
-                    : <Button disabled={pending} aria-label={`启用 ${key.name}`} onClick={() => void submit(() => props.onEnabledChange(key.id, true))}>启用</Button>}
+                    : onEnable && <Button disabled={pending} aria-label={`启用 ${key.name}`} onClick={() => void submit(() => onEnable(key.id))}>启用</Button>}
                   <IconButton
                     icon="ellipsis"
                     label={`更多 ${key.name}`}
@@ -90,9 +110,10 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
   }
 
   return (
-    <SettingsPage section="api-keys" actions={<Button variant="primary" onClick={() => setDialog({ kind: 'new' })}><Icon name="plus" size={16} />新建</Button>}>
+    <SettingsPage section="api-keys" actions={<Button variant="primary" onClick={openNew}><Icon name="plus" size={16} />新建</Button>}>
       <SettingsHeading>已创建</SettingsHeading>
       {renderKeys()}
+      {props.note && <p className="settings-faint">{props.note}</p>}
       <FailureLine message={failure} />
       {ownDeepSeekKey && (
         <>
@@ -111,10 +132,10 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
               setMenuId(undefined)
               void submit(() => props.onCopySecret(menuKey.id))
             }} />
-            <MenuRow icon={menuKey.enabled ? 'circle-pause' : 'circle-play'} label={menuKey.enabled ? '停用' : '启用'} onSelect={() => {
+            {changeEnabled && <MenuRow icon={menuKey.enabled ? 'circle-pause' : 'circle-play'} label={menuKey.enabled ? '停用' : '启用'} onSelect={() => {
               setMenuId(undefined)
-              void submit(() => props.onEnabledChange(menuKey.id, !menuKey.enabled))
-            }} />
+              void submit(() => changeEnabled(menuKey.id))
+            }} />}
             <div className="xm-menu-rule" />
             <div className="settings-menu-danger"><MenuRow icon="trash-2" label="删除" onSelect={() => {
               setMenuId(undefined)
@@ -124,7 +145,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
         </Popover>
       )}
       {dialog?.kind === 'access' && <AccessKeyDialog accessKey={dialog.key} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
-      {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
+      {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} modelScopes={props.modelScopes} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
     </SettingsPage>
   )
 }
