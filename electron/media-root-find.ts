@@ -8,7 +8,7 @@ import { isRecoveryUuid } from './recovery-inbox-v1'
 import { objectIndex, validHint, volumeId, type Location } from './recovery-media-root'
 import { readRecoveryIndex, type RecoveryIndex } from './recovery-record-index'
 import { settleRecoveryAttempts, recoveryRoot } from './recovery-delivery'
-import { countMissingWorks, countRows } from './media-root-known-works'
+import { compareWorks, countMissingWorks, countRows } from './media-root-known-works'
 import { carryIntoNewerRoot } from './media-root-move'
 import { accountScope, locateMediaRoot, mediaRootTablePath } from './media-root-setup'
 import {
@@ -194,9 +194,12 @@ async function inspect(session: RecoverySession, directory: string) {
     const present = await findMediaRootDirectories(session, recorded)
     const index = await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent)
     missing = await missingWorks(session, index, directory, manifest, true)
-    // Two folders with one identity: only the one that has more may take over, for example after a backup was used.
+    // Two folders with one identity, for example after a backup was used: only one with works of its own may take
+    // over. The other one may have got new works since, and the customer is told how many of them stay behind.
     for (const other of present.filter((entry) => path.relative(entry, directory) !== '')) {
-      if (await missingWorks(session, index, other, manifest, true) <= missing) refuse('原来的素材文件夹还在，这一个是复制件。')
+      const { gained, lacking } = await compareWorks(session, directory, other)
+      if (!gained) refuse('原来的素材文件夹还在，这一个是复制件。')
+      missing = Math.max(missing, lacking)
     }
     table = { ...saved.table, locations: new Map(saved.table.locations).set(rootId, { rootId, ...location }) }
   } else {

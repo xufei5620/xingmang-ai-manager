@@ -140,6 +140,7 @@ export const measuredSeconds = {
   'electron/config-files.trust-hooks.test.ts': 26,
   'electron/backups.test.ts': 25,
   'electron/codex-provider-isolation.test.ts': 20,
+  'electron/media-root-tidy.test.ts': 20,
   'electron/config-files.deepseek.test.ts': 19,
   'electron/ipc.test.ts': 19,
   'electron/codex-builtin-imagegen.test.ts': 16,

@@ -95,8 +95,11 @@ export function describeStorageLocation(directory: string, platform: NodeJS.Plat
 
 /** Says what did not come along, so that nobody looks for it in the new folder or empties the old one too early. */
 function finishedMessage(moved: MediaRootMoveResult | null): string {
+  const gone = moved ? moved.missing - moved.differing : 0
   return '已换到新的素材文件夹。原来的文件夹没有改动。'
-    + (moved?.missing ? '有 ' + moved.missing + ' 件作品的文件在原来的文件夹里就找不到，没有搬过来。' : '')
+    + (moved?.changed ? '有 ' + moved.changed + ' 件改过的作品按现在的样子搬了过来。' : '')
+    + (moved?.differing ? '有 ' + moved.differing + ' 件作品只找到同名但大小不同的文件，没有采用，也没有删除。' : '')
+    + (gone ? '有 ' + gone + ' 件作品的文件在原来的文件夹里就找不到，没有搬过来。' : '')
     + (moved?.leftBehind ? '另有 ' + moved.leftBehind + ' 项不是本软件创建的内容，仍留在原来的文件夹里。' : '')
 }
 
@@ -176,8 +179,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       report = await recovery.takeOver(userId)
     } catch (error) {
       if (!alive(session)) { session.stale = true; return }
-      session.state = 'checking'
       const waitingForWork = error instanceof RecoveryBusy
+      session.state = waitingForWork ? 'checking' : 'check-failed'
       if (!waitingForWork) options.log?.('warn', 'storage.takeover.failed', error)
       session.retry = setTimeout(() => { void refresh(session) }, (options.retryDelayMs ?? 30_000) * (waitingForWork ? 1 : 10))
       session.retry.unref()
@@ -376,6 +379,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
         if (alive(session)) await refresh(session)
       } else if (session.state === 'move-paused') {
         return fail('MOVE_IN_PROGRESS', '上次换文件夹还没有完成，请先继续或取消那一次。')
+      } else if (session.state === 'check-failed') {
+        return fail('SERVER_ERROR', '素材文件夹检查失败，请先重新检查。', true)
       } else {
         return fail('SERVER_ERROR', '正在核对原来的作品，请稍候再试。', true)
       }
@@ -415,6 +420,14 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       await recovery.mediaRoots.adopt(session.lease.userId, chosen.directory, chosen.missingWorks)
       if (alive(session)) await refresh(session)
       return { ok: true, data: snapshot(session) }
+    }),
+    measureOlderCopies: () => run(async (session) => {
+      if (session.state !== 'ready' || session.move) return { ok: true, data: { bytes: 0 } }
+      return { ok: true, data: { bytes: await recovery.mediaRoots.measureOlderCopies(session.lease.userId) } }
+    }),
+    removeOlderCopies: () => exclusive<{ readonly freedBytes: number }>(async (session) => {
+      if (session.state !== 'ready') return fail('MOVE_IN_PROGRESS', '素材文件夹还没有就绪，请稍后再清理。')
+      return { ok: true, data: { freedBytes: await recovery.mediaRoots.removeOlderCopies(session.lease.userId) } }
     }),
     openFolder: () => run<null>(async (session) => {
       if (session.move) return fail('MOVE_IN_PROGRESS', '正在搬家，完成后再打开。')

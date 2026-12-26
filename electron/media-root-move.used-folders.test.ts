@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as bounded from './bounded-file'
 import { removeMediaFolders, save, tree, fixture, loseCredential, rows, works, cutPower } from './media-root-move.test-support'
 
 afterEach(removeMediaFolders)
@@ -76,6 +77,36 @@ describe('when a move cannot finish', () => {
     expect(tree(f.b)).toEqual(oldB)
     await f.move(f.a)
     expect(f.table()).toMatchObject({ generation: 3, activeRootId: f.markerOf(f.a) })
+  })
+
+  it.each([false, true])('clears a cancelled change at login without reading untouched works again (one edited: %s)', async (edited) => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    const before = tree(f.a)
+    cutPower(f, 'placed')
+    await expect(f.move(f.a)).rejects.toThrow()
+    vi.restoreAllMocks()
+    await f.login()
+    fs.renameSync(f.a, f.a + '-unplugged')
+    await f.manager.mediaRoots.cancelMove(7)
+    await f.login()
+    fs.renameSync(f.a + '-unplugged', f.a)
+    const work = path.join(f.account(f.a), rows(f.account(f.a)).find((row) => row.relativePath.endsWith('.mp4')).relativePath)
+    if (edited) {
+      // Same size and the old times, as an editor that keeps them would leave it.
+      const [{ atime, mtime }, content] = [fs.statSync(work), fs.readFileSync(work)]
+      content[content.length - 1] ^= 1
+      fs.writeFileSync(work, content)
+      fs.utimesSync(work, atime, mtime)
+    }
+    const digest = vi.spyOn(bounded, 'readBoundedFileDigest')
+    await f.login()
+    const read = digest.mock.calls.map(([file]) => file).filter((file) => file.startsWith(f.a))
+    vi.restoreAllMocks()
+    expect(read).toEqual(edited ? [work] : [])
+    if (edited) expect(tree(f.a)).not.toEqual(before)
+    else expect(tree(f.a)).toEqual(before)
   })
 
   it.each(['copy', 'placed'] as const)('uses a new folder again after its move was cancelled without it (%s)', async (step) => {
