@@ -2926,6 +2926,9 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   assert.equal(orcaSetupNode.with['package-manager-cache'], false)
   const orcaRuns = orcaJob.steps.map((step) => String(step.run || ''))
   assert.ok(orcaRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile')))
+  // Two packages compile at once; without this both download the Node headers into one directory.
+  const orcaInstall = orcaRuns.find((cmd) => cmd.includes('install --frozen-lockfile'))
+  assert.match(orcaInstall, /test -f "\$npm_config_nodedir\/include\/node\/uv\.h"\nexport npm_config_nodedir\nnpx /)
   const orcaTestStep = orcaJob.steps.find((step) => String(step.run || '').includes('run test --shard='))
   assert.ok(orcaTestStep)
   assert.equal(orcaTestStep.env.ORCA_SHARD, '${{ matrix.shard }}/8')
