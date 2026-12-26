@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set(), window: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), chat: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set(), window: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -44,6 +44,7 @@ function installFakeBridge() {
   const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
   let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z', owner: 'other', ownerName: 'lin' }]
   let reclaimable = 1181116006
+  const conversation = (change) => ({ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...change })
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
@@ -80,8 +81,9 @@ function installFakeBridge() {
     },
     chat: {
       listProviders: async () => fail('UNSUPPORTED', '没有'),
-      listConversations: async () => ok({ items: setup.answering ? [{ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }] : [], nextCursor: null }),
-      subscribe: quiet },
+      listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
+      removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
+      subscribe: listen('chat') },
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
@@ -143,7 +145,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { emit, calls, setUpdate, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { emit, calls, conversation, setUpdate, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open }) {
@@ -494,5 +496,27 @@ export default function register({ check, open }) {
     await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
     // 充值还没接进设置，左边不能列一个点了没反应的。
     assert.equal(await settings(page).getByRole('button', { name: '余额充值' }).count(), 0)
+  })
+
+  check('a conversation that starts again while its removal is being confirmed stays in the list', async (page) => {
+    await openSettings(page, { answered: true })
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '历史对话' }).first().click()
+    await page.getByRole('button', { name: '周报，更多' }).click()
+    await page.getByRole('menuitem', { name: '从列表移除' }).click()
+    const dialog = page.getByRole('dialog', { name: '从列表移除' })
+    const remove = dialog.getByRole('button', { name: '移除', exact: true })
+    const update = (change) => page.evaluate((value) => window.fakeHost.emit('chat', { type: 'conversation-updated', sessionRevision: 1, conversation: window.fakeHost.conversation(value) }), change)
+    await update({})
+    await dialog.getByText('该对话正在回答，停止后才能移除。').waitFor()
+    assert.equal(await remove.isDisabled(), true)
+    await update({ runState: 'awaiting-answer', hasPendingRequest: true, pendingRequestKind: 'question' })
+    await dialog.getByText('该对话正在等待处理，完成后才能移除。').waitFor()
+    assert.equal(await remove.isDisabled(), true)
+    await update({ runState: 'idle', activeTurnId: null })
+    await dialog.getByRole('status').waitFor({ state: 'detached' })
+    await remove.click()
+    await page.getByText('已从列表移除').waitFor()
+    assert.deepEqual(await called(page, 'removeConversation'), [[{ conversationId: 'c1' }]])
   })
 }

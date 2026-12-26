@@ -351,6 +351,7 @@ describe('what was asked and answered', () => {
     const sending = f.send(id)
     await vi.waitFor(async () => expect((await f.read(id)).pendingRequest?.kind).toBe('question'))
     expect(take(await f.chat.listConversations()).items[0]).toMatchObject({ hasPendingRequest: true, pendingRequestKind: 'question' })
+    expect(await f.chat.removeConversation({ conversationId: id })).toMatchObject({ ok: false, error: { code: 'TURN_ALREADY_RUNNING' } })
     const { requestId } = (await f.read(id)).pendingRequest!
     take(await f.chat.respondInteractiveRequest({
       kind: 'question', conversationId: id, requestId, answers: { q1: ['乙'] }, freeTextAnswers: { q2: '不能留下的口令' },

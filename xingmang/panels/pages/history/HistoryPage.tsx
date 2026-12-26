@@ -196,14 +196,17 @@ function ProviderMenu({ providers, providerId, onChange }: ProviderMenuProps) {
   )
 }
 
-function RemoveDialog({ entry: { title, provider }, onClose, onConfirm }: { entry: HistoryEntry; onClose(): void; onConfirm(): void }) {
+function RemoveDialog({ entry: { title, provider, status }, onClose, onConfirm }: { entry: HistoryEntry; onClose(): void; onConfirm(): void }) {
+  // 确认框开着的时候，这段对话可能又开始回答，或者停下来等客户。
+  const blocked = status?.kind === 'waiting' ? '该对话正在等待处理，完成后才能移除。' : isUnfinished(status) ? '该对话正在回答，停止后才能移除。' : undefined
   return (
     <Dialog label="从列表移除" width={420} className="history-remove-dialog" onClose={onClose}>
       <h2>从列表移除“{title}”？</h2>
       <p>仅从星芒 AI 的列表中移除，不会删除 {provider.name} 中的记录。</p>
+      {blocked && <p className="history-remove-blocked" role="status"><Icon name="info" size={15} />{blocked}</p>}
       <div className="xm-dialog-actions">
         <Button data-autofocus onClick={onClose}>取消</Button>
-        <Button variant="danger" onClick={onConfirm}>移除</Button>
+        <Button variant="danger" disabled={blocked !== undefined} onClick={onConfirm}>移除</Button>
       </div>
     </Dialog>
   )
@@ -275,7 +278,7 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
           </div>
         </ScrollArea>
       </div>
-      {removing && <RemoveDialog entry={removing} onClose={() => setRemoving(undefined)} onConfirm={() => {
+      {removing && <RemoveDialog entry={entries?.find(({ id }) => id === removing.id) ?? removing} onClose={() => setRemoving(undefined)} onConfirm={() => {
         setRemoving(undefined)
         actions.onRemove?.(removing.id)
       }} />}

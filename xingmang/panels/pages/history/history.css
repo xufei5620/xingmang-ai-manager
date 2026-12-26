@@ -62,4 +62,5 @@ li.history-row:hover { background: var(--fill); }
 }
 .history-remove-dialog { padding: 24px; }
 .history-remove-dialog h2 { font-size: 18px; line-height: 1.5; overflow-wrap: anywhere; }
+.history-remove-dialog .history-remove-blocked { display: flex; align-items: center; gap: 6px; color: var(--ink); }
 .history-remove-dialog p { margin: 8px 0 0; line-height: 1.65; color: var(--ink-2); overflow-wrap: anywhere; }
