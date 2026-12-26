@@ -1,0 +1,1628 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { readDiskSpace } from '../disk-space'
+import type { ChatMessageAttachmentInput, UiDomainError } from '../native-chat/types'
+import { removeTree } from '../remove-tree'
+import {
+  applyAdoption,
+  emptyLedger,
+  planAdoption,
+  readJournal,
+  recoverAdoption,
+  UnrestoredError,
+  undoAdoption,
+  type AdoptionPlan,
+} from './adoption'
+import { deriveGroupTitle, referenceDirectoryName } from './file-rules'
+import { scanFolder, throwIfCancelled, type FolderScan } from './folder-scan'
+import {
+  parseAdoptInput,
+  parseFollowUpInput,
+  parseGroupInput,
+  parseInspectFolderInput,
+  parsePreviewAdoptionInput,
+  parseRespondInput,
+  parseResumeInput,
+  parseStartInput,
+  parseStopInput,
+  parseVersionInput,
+} from './inputs'
+import type { GroupChatConversationInput, GroupChatFolderPort, GroupChatPort, GroupChatTurnEvent } from './port'
+import { buildFollowUpPrompt, buildUnconfirmedPrompt, continuePrompt } from './prompts'
+import { GroupChatStore, maximumGroups, type StoredGroup, type StoredMember } from './store'
+import {
+  GroupChatError,
+  groupChatFailure,
+  toGroupChatError,
+  type GroupChatAdoptionPreview,
+  type GroupChatDeletionPreview,
+  type GroupChatEvent,
+  type GroupChatFolderInput,
+  type GroupChatFolderInspection,
+  type GroupChatLease,
+  type GroupChatMemberOption,
+  type GroupChatMemberView,
+  type GroupChatPendingRequest,
+  type GroupChatResult,
+  type GroupChatStopResult,
+  type GroupChatUndoResult,
+  type GroupChatVersionDetail,
+  type GroupChatVersionRef,
+  type GroupChatView,
+} from './types'
+import {
+  applyDelta,
+  captureVersion,
+  countDelta,
+  createBase,
+  fillWorkFolder,
+  findBaseIndex,
+  placeReference,
+  readBaseIndex,
+  readVersionDelta,
+  resolveVersionFile,
+  sameDelta,
+  writeBaseIndex,
+  type FileIndex,
+  type StampIndex,
+} from './workspace'
+import { judgeWriteTargets } from './write-permission'
+
+/**
+ * AI 群聊：同一段话发给几家，每家在自己的副本里做，一家的事不牵连别家。
+ *
+ * 会花钱的只有 port.send 这一处，而且只从客户点的三个动作走到：发送、继续修改、继续或重试。
+ * 先记账再发；没发出去的说没发出去，说不准的标成说不准，都不自动再来。
+ */
+
+export interface GroupChatServiceOptions {
+  /** 群聊文件放在哪，通常是数据文件夹下的 group-chats。 */
+  readonly root: string
+  readonly port: GroupChatPort
+  readonly folders: GroupChatFolderPort
+  currentLease(): GroupChatLease | null
+  freeBytes?(target: string): Promise<number | null>
+  now?(): Date
+  /** 点了停止以后，等工具确认多久。 */
+  readonly stopTimeoutMs?: number
+  /** 只记事件和错误码。客户写的话、文件名、本机位置一律不记（I13）。 */
+  log?(event: string, code: string): void
+}
+
+export interface GroupChatSnapshotData {
+  readonly lease: GroupChatLease | null
+  readonly groups: readonly GroupChatView[]
+  readonly unreadable: number
+}
+
+export interface GroupChatService {
+  getSnapshot(): Promise<GroupChatResult<GroupChatSnapshotData>>
+  listMembers(): Promise<GroupChatResult<readonly GroupChatMemberOption[]>>
+  inspectFolder(input: unknown): Promise<GroupChatResult<GroupChatFolderInspection>>
+  start(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  cancelStart(input: unknown): Promise<GroupChatResult<{ readonly removed: boolean }>>
+  followUp(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  resume(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  stop(input: unknown): Promise<GroupChatResult<GroupChatStopResult>>
+  respond(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  readAnswers(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  selectVersion(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  describeVersion(input: unknown): Promise<GroupChatResult<GroupChatVersionDetail>>
+  previewAdoption(input: unknown): Promise<GroupChatResult<GroupChatAdoptionPreview>>
+  adopt(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  undoAdoption(input: unknown): Promise<GroupChatResult<GroupChatUndoResult>>
+  previewDeletion(input: unknown): Promise<GroupChatResult<GroupChatDeletionPreview>>
+  deleteGroup(input: unknown): Promise<GroupChatResult<{ readonly groupId: string }>>
+  subscribe(listener: (event: GroupChatEvent) => void): () => void
+  /** 登录、退出、换账号以后调一次。上一个账号正在跑的全部停下，别花错人的钱。 */
+  handleAccountChange(): Promise<void>
+  /** 退出和更新前要知道还有几个在跑。 */
+  runningCount(): number
+  /** 退出前调。以后不再接新的发送，正在跑的停下，记录写完。 */
+  quiesce(): Promise<void>
+}
+
+/** 攒到这么多还没回来编号，后面的字不攒了，只留下要客户处理的和做完了的。 */
+const maximumEarlyEvents = 2000
+
+interface LiveMember {
+  preparePercent: number
+  activity: string | null
+  answer: string | null
+  requests: GroupChatPendingRequest[]
+  stopUnconfirmed: boolean
+  turnId: string | null
+  /** 编号还没回来时先到的消息。编号回来再对，上一轮迟到的不会当成这一轮的。 */
+  earlyEvents: GroupChatTurnEvent[] | null
+  /** 这一轮是谁在哪次登录时点的。 */
+  lease: GroupChatLease | null
+  /** 做完的轮次。它们迟到的消息不认。 */
+  readonly finishedTurns: Set<string>
+  /** 这一轮已经交给工具，正等它的消息。 */
+  listening: boolean
+  controller: AbortController | null
+  /** 最近开始的那一轮。做完也留着，用来认出等到的回答是不是已经过时。 */
+  latest: AbortSignal | null
+  stamps: StampIndex | undefined
+  readonly waiters: Set<() => void>
+}
+
+interface LiveGroup {
+  readonly record: StoredGroup
+  readonly live: Map<string, LiveMember>
+  base: { readonly index: Promise<FileIndex>; readonly controller: AbortController; waiting: number; fraction: number } | null
+  folderMissing: boolean
+  /** 写入没成、还欠着没退回去的文件。 */
+  unrestored: readonly string[]
+  /** 正在删，新的一轮一律不接。 */
+  removing: boolean
+  removed: boolean
+  saving: Promise<void>
+  /** 写入、撤销、删除一个一个来。 */
+  exclusive: Promise<unknown>
+  readonly tasks: Set<Promise<void>>
+  emitTimer: ReturnType<typeof setTimeout> | null
+}
+
+interface Scope {
+  readonly key: string
+  readonly store: GroupChatStore
+  readonly groups: Map<string, LiveGroup>
+  readonly requests: Map<string, { readonly digest: string; readonly group: Promise<LiveGroup> }>
+  unreadable: number
+  readonly ready: Promise<void>
+}
+
+interface PendingAdoption {
+  readonly scopeKey: string
+  readonly groupId: string
+  readonly ref: GroupChatVersionRef
+  readonly destination: Destination
+  readonly fingerprint: string
+}
+
+type Destination = { readonly kind: 'folder'; readonly folderId: string } | { readonly kind: 'create' }
+
+interface TurnRequest {
+  readonly lease: GroupChatLease
+  readonly clientRequestId: string
+  readonly prompt: string
+  readonly attachments: readonly ChatMessageAttachmentInput[]
+  readonly references: readonly GroupChatVersionRef[]
+}
+
+const busyStates = new Set(['preparing', 'running', 'awaiting', 'stopping'])
+const spaceMarginBytes = 200 * 1024 ** 2
+const maximumAnswerLength = 2_000_000
+const maximumPages = 50
+const previewLimit = 20
+const textEmitDelayMs = 100
+
+function isSameLease(left: GroupChatLease | null, right: GroupChatLease | null): boolean {
+  return left !== null && right !== null
+    && left.siteId === right.siteId && left.userId === right.userId && left.sessionRevision === right.sessionRevision
+}
+
+function shortId(): string {
+  return randomUUID().replaceAll('-', '').slice(0, 12)
+}
+
+function digestOf(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+/** 每家的发送编号从客户那次点击的编号算出来：同一次点击不管走到这里几遍，编号都一样。 */
+export function memberRequestId(clientRequestId: string, providerId: string): string {
+  return createHash('sha256').update(`${clientRequestId}\0${providerId}`).digest('hex').slice(0, 32)
+}
+
+function createLiveMember(): LiveMember {
+  return {
+    preparePercent: 0,
+    activity: null,
+    answer: null,
+    requests: [],
+    stopUnconfirmed: false,
+    turnId: null,
+    earlyEvents: null,
+    lease: null,
+    finishedTurns: new Set(),
+    listening: false,
+    controller: null,
+    latest: null,
+    stamps: undefined,
+    waiters: new Set(),
+  }
+}
+
+function createStoredMember(option: GroupChatMemberOption, prompt: string, attachments: readonly ChatMessageAttachmentInput[]): StoredMember {
+  return {
+    providerId: option.providerId,
+    displayName: option.displayName,
+    conversationId: null,
+    state: 'preparing',
+    versions: [],
+    currentVersion: null,
+    workReady: false,
+    workVersion: null,
+    restoreVersion: null,
+    sent: false,
+    failure: null,
+    hasProgress: false,
+    resultUnsaved: false,
+    lastPrompt: prompt,
+    lastAttachments: attachments,
+    lastReferences: [],
+    lastRequest: null,
+  }
+}
+
+function planFingerprint(plan: AdoptionPlan): string {
+  return digestOf([plan.writes, plan.conflicts, plan.deletions])
+}
+
+/** 有网页可看就给网页，首页排最前。项目里本来就有的网页，只有这一版动过网页相关的文件才算。 */
+export function listPreviewPages(files: Iterable<string>, changed: Iterable<string>): string[] {
+  if (![...changed].some((name) => /\.(html?|css|m?js)$/i.test(name))) return []
+  const rank = (name: string): string => {
+    const depth = name.split('/').length
+    return `${String(depth).padStart(4, '0')}${/(^|\/)index\.html?$/i.test(name) ? 0 : 1}${name}`
+  }
+  return [...files].filter((name) => /\.html?$/i.test(name))
+    .sort((left, right) => (rank(left) < rank(right) ? -1 : 1))
+    .slice(0, maximumPages)
+}
+
+/** Windows 上正在被删的文件还列得出来，去看它却报没有权限。这里只算大小，看不了的不算进去。 */
+function ignoreUnmeasurable(error: NodeJS.ErrnoException): null {
+  if (['ENOENT', 'ENOTDIR', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code ?? '')) return null
+  throw error
+}
+
+/** 正在做的那几家还在写文件，刚列出来的临时文件可能转眼就没了，不算出错。 */
+async function measureTree(root: string): Promise<number> {
+  let total = 0
+  const pending = [root]
+  for (let directory = pending.pop(); directory !== undefined; directory = pending.pop()) {
+    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true }).catch(ignoreUnmeasurable) ?? []) {
+      const target = path.join(directory, entry.name)
+      if (entry.isDirectory()) pending.push(target)
+      else total += (await fs.promises.lstat(target).catch(ignoreUnmeasurable))?.size ?? 0
+    }
+  }
+  return total
+}
+
+export function createGroupChatService(options: GroupChatServiceOptions): GroupChatService {
+  const { port, folders } = options
+  const now = options.now ?? (() => new Date())
+  const freeBytes = options.freeBytes ?? (async (target: string) => (await readDiskSpace(target))?.availableBytes ?? null)
+  const stopTimeoutMs = options.stopTimeoutMs ?? 10_000
+  const scopes = new Map<string, Scope>()
+  const listeners = new Set<(event: GroupChatEvent) => void>()
+  const conversations = new Map<string, { scope: Scope; group: LiveGroup; member: StoredMember; live: LiveMember }>()
+  const previews = new Map<string, PendingAdoption>()
+  let closed = false
+
+  function log(event: string, error: unknown): void {
+    const code = error instanceof GroupChatError ? error.code : (error as NodeJS.ErrnoException | null)?.code
+    options.log?.(event, typeof code === 'string' ? code : 'UNKNOWN')
+  }
+
+  // ---- 账号 ----
+
+  function currentKey(): string | null {
+    const lease = options.currentLease()
+    return lease ? `${lease.siteId}-${lease.userId}` : null
+  }
+
+  async function openScope(): Promise<Scope> {
+    const lease = options.currentLease()
+    if (!lease) throw new GroupChatError('UNAUTHENTICATED')
+    const key = `${lease.siteId}-${lease.userId}`
+    let scope = scopes.get(key)
+    if (!scope) {
+      const created: Scope = {
+        key,
+        store: new GroupChatStore(options.root, lease),
+        groups: new Map(),
+        requests: new Map(),
+        unreadable: 0,
+        ready: Promise.resolve().then(() => loadScope(created)),
+      }
+      scope = created
+      scopes.set(key, scope)
+    }
+    try {
+      await scope.ready
+    } catch (error) {
+      // 这次没读出来，下次打开再读一遍，不把空的当成客户没有群聊。
+      if (scopes.get(key) === scope) scopes.delete(key)
+      throw error
+    }
+    assertCurrent(scope)
+    return scope
+  }
+
+  /** 还是同一个账号才往下走。返回的登录要一路带到发送那一步，不在发送前重新取。 */
+  function assertCurrent(scope: Scope): GroupChatLease {
+    const lease = options.currentLease()
+    if (!lease || currentKey() !== scope.key) throw new GroupChatError('ACCOUNT_SWITCHED')
+    return lease
+  }
+
+  function assertSameLogin(lease: GroupChatLease): void {
+    if (!isSameLease(lease, options.currentLease())) throw new GroupChatError('ACCOUNT_SWITCHED')
+  }
+
+  async function loadScope(scope: Scope): Promise<void> {
+    const { groups, unreadable } = await scope.store.loadAll()
+    scope.unreadable = unreadable
+    for (const record of groups) {
+      const group = createLiveGroup(record)
+      let changed = false
+      let unfinished = record.pendingAdoption !== null
+      try {
+        const outcome = await settleRecords(scope, record)
+        changed = outcome === 'recorded'
+        unfinished = outcome === 'unfinished'
+      } catch (error) {
+        log('recover-adoption', error)
+      }
+      for (const member of record.members) {
+        const live = createLiveMember()
+        group.live.set(member.providerId, live)
+        if (member.conversationId !== null) conversations.set(member.conversationId, { scope, group, member, live })
+        if (!busyStates.has(member.state)) continue
+        // 上次没做完就退出了。只标出来，等客户决定要不要接着做。
+        member.hasProgress = member.state !== 'preparing'
+        member.state = 'interrupted'
+        if (member.sendUnsettled) member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
+        delete member.sendUnsettled
+        changed = true
+      }
+      for (const request of record.requests) scope.requests.set(request.id, { digest: request.digest, group: Promise.resolve(group) })
+      scope.groups.set(record.groupId, group)
+      if (changed) await save(scope, group).catch((error: unknown) => log('save', error))
+      // 退回去要等别的 AI 让出这个文件夹，不能让客户等着它才看见群聊。写入、撤销、删除都排在它后面。
+      if (unfinished) {
+        track(group, exclusively(group, () => settlePending(scope, group)).then(() => undefined, (error: unknown) => log('recover-adoption', error)))
+      }
+      void refreshFolder(scope, group)
+    }
+  }
+
+  /** 文件已经弄好、只差记一笔的，照账本补记。不碰客户的文件。unfinished 是文件也只弄到一半，要接着退。 */
+  async function settleRecords(scope: Scope, record: StoredGroup): Promise<'settled' | 'recorded' | 'unfinished'> {
+    const latest = record.pendingAdoption ?? record.adoptions.at(-1)
+    if (!latest) return 'settled'
+    const journal = await readJournal(scope.store.adoptionRoot(record.groupId, latest.adoptionId))
+    if (record.pendingAdoption) {
+      if (journal?.phase === 'applying') return 'unfinished'
+      if (journal?.phase === 'applied') {
+        record.adoptions.push(record.pendingAdoption)
+        record.ledger = journal.ledgerAfter
+      }
+      record.pendingAdoption = null
+      return 'recorded'
+    }
+    if (journal?.phase === 'undoing') return 'unfinished'
+    if (journal?.phase !== 'undone') return 'settled'
+    record.adoptions.pop()
+    record.ledger = journal.ledgerBefore
+    return 'recorded'
+  }
+
+  /**
+   * 上次写入没成、撤销到一半断了，还没退干净的，先退干净。退不干净就到此为止：接着写会把这一笔盖掉，
+   * 删群聊会把客户原来那份文件唯一的备份删掉。返回这次恢复了没有。
+   */
+  async function settlePending(scope: Scope, group: LiveGroup): Promise<boolean> {
+    const { record } = group
+    const pending = record.pendingAdoption ?? record.adoptions.at(-1)
+    if (!pending) return false
+    const adoptionRoot = scope.store.adoptionRoot(record.groupId, pending.adoptionId)
+    const journal = await readJournal(adoptionRoot)
+    if (!record.pendingAdoption && journal?.phase !== 'undoing') return false
+    if (journal?.phase === 'applying' || journal?.phase === 'undoing') {
+      const { blocked } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot))
+      group.unrestored = blocked
+      if (blocked.length > 0) {
+        emit(scope, group)
+        throw new UnrestoredError(blocked)
+      }
+    }
+    await settleRecords(scope, record)
+    await save(scope, group)
+    emit(scope, group)
+    return true
+  }
+
+  // ---- 记录和通知 ----
+
+  function createLiveGroup(record: StoredGroup): LiveGroup {
+    return {
+      record,
+      live: new Map(),
+      base: null,
+      folderMissing: false,
+      unrestored: [],
+      removing: false,
+      removed: false,
+      saving: Promise.resolve(),
+      exclusive: Promise.resolve(),
+      tasks: new Set(),
+      emitTimer: null,
+    }
+  }
+
+  function save(scope: Scope, group: LiveGroup): Promise<void> {
+    group.record.updatedAt = now().toISOString()
+    const write = group.saving.then(async () => {
+      if (!group.removed) await scope.store.save(group.record)
+    })
+    group.saving = write.catch(() => undefined)
+    return write
+  }
+
+  function viewMember(member: StoredMember, live: LiveMember): GroupChatMemberView {
+    return {
+      providerId: member.providerId,
+      displayName: member.displayName,
+      state: member.state,
+      preparePercent: live.preparePercent,
+      activity: live.activity,
+      versions: [...member.versions],
+      currentVersion: member.currentVersion,
+      answer: live.answer,
+      failure: member.failure,
+      hasProgress: member.hasProgress,
+      stopUnconfirmed: live.stopUnconfirmed,
+      pendingRequest: live.requests[0] ?? null,
+    }
+  }
+
+  function viewGroup(group: LiveGroup): GroupChatView {
+    const { record } = group
+    const adoption = record.adoptions.at(-1)
+    const working = record.members.some((member) => busyStates.has(member.state))
+    const answersOnly = record.members.every((member) => member.versions.length === 0)
+      && (record.folderKind === 'none' || (!working && record.members.some((member) => member.state === 'ready')))
+    return {
+      groupId: record.groupId,
+      title: record.title,
+      requestText: record.requestText,
+      attachments: record.attachments.map(({ name, kind }) => ({ name, kind })),
+      folder: { kind: record.folderKind, folderId: record.folderId, name: record.folderName, missing: group.folderMissing },
+      omitted: record.omitted,
+      presentation: answersOnly ? 'answers' : 'versions',
+      members: record.members.map((member) => viewMember(member, liveOf(group, member))),
+      adoption: adoption ? { providerId: adoption.providerId, version: adoption.version } : null,
+      unrestoredFiles: group.unrestored,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    }
+  }
+
+  function publish(event: GroupChatEvent): void {
+    for (const listener of listeners) {
+      try {
+        listener(event)
+      } catch (error) {
+        log('listener', error)
+      }
+    }
+  }
+
+  function emit(scope: Scope, group: LiveGroup): void {
+    if (group.emitTimer !== null) clearTimeout(group.emitTimer)
+    group.emitTimer = null
+    if (!group.removed && currentKey() === scope.key) publish({ type: 'group-updated', group: viewGroup(group) })
+  }
+
+  /** 出字和进度一秒几十次，攒一攒再告诉界面。 */
+  function emitSoon(scope: Scope, group: LiveGroup): void {
+    group.emitTimer ??= setTimeout(() => emit(scope, group), textEmitDelayMs)
+  }
+
+  function liveOf(group: LiveGroup, member: StoredMember): LiveMember {
+    let live = group.live.get(member.providerId)
+    if (!live) {
+      live = createLiveMember()
+      group.live.set(member.providerId, live)
+    }
+    return live
+  }
+
+  /** 找对话要带的三样。登录用这一轮开始时的，没有轮次的用传进来的。 */
+  function conversationInput(scope: Scope, group: LiveGroup, member: StoredMember, conversationId: string, lease: GroupChatLease): GroupChatConversationInput {
+    return { lease, conversationId, folderPath: scope.store.workRoot(group.record.groupId, member.providerId) }
+  }
+
+  function findGroup(scope: Scope, groupId: string): LiveGroup {
+    const group = scope.groups.get(groupId)
+    if (!group || group.removed) throw new GroupChatError('GROUP_NOT_FOUND')
+    return group
+  }
+
+  function findMember(group: LiveGroup, providerId: string): StoredMember {
+    const member = group.record.members.find((candidate) => candidate.providerId === providerId)
+    if (!member) throw new GroupChatError('MEMBER_NOT_FOUND')
+    return member
+  }
+
+  function findVersion(group: LiveGroup, ref: GroupChatVersionRef): StoredMember {
+    const member = findMember(group, ref.providerId)
+    if (!member.versions.some((version) => version.number === ref.version)) throw new GroupChatError('VERSION_NOT_FOUND')
+    return member
+  }
+
+  function exclusively<TResult>(group: LiveGroup, work: () => Promise<TResult>): Promise<TResult> {
+    const result = group.exclusive.then(work)
+    group.exclusive = result.catch(() => undefined)
+    return result
+  }
+
+  async function answer<TData>(event: string, work: () => Promise<TData>): Promise<GroupChatResult<TData>> {
+    try {
+      return { ok: true, data: await work() }
+    } catch (error) {
+      if (!(error instanceof GroupChatError)) log(event, error)
+      return { ok: false, error: groupChatFailure(toGroupChatError(error)) }
+    }
+  }
+
+  // ---- 文件夹 ----
+
+  async function refreshFolder(scope: Scope, group: LiveGroup): Promise<void> {
+    const { folderId } = group.record
+    if (folderId === null) return
+    const missing = await folders.resolve(folderId).then((folder) => folder === null, () => true)
+    if (missing === group.folderMissing) return
+    group.folderMissing = missing
+    emit(scope, group)
+  }
+
+  async function resolveFolder(folderId: string): Promise<{ name: string; path: string }> {
+    const folder = await folders.resolve(folderId)
+    if (!folder) throw new GroupChatError('FOLDER_UNAVAILABLE')
+    return folder
+  }
+
+  async function scanSource(folderId: string, includeSecretFiles: boolean, signal?: AbortSignal): Promise<{ path: string; scan: FolderScan; files: FolderScan['files'] }> {
+    const folder = await resolveFolder(folderId)
+    const scan = await scanFolder(folder.path, signal ? { signal } : {})
+    if (scan.tooLarge) throw new GroupChatError('FOLDER_TOO_LARGE')
+    return { path: folder.path, scan, files: includeSecretFiles ? scan.files : scan.files.filter((file) => !file.secret) }
+  }
+
+  async function assertSpace(scope: Scope, bytes: number): Promise<void> {
+    const available = await freeBytes(scope.store.accountRoot)
+    if (available !== null && available < bytes + spaceMarginBytes) throw new GroupChatError('INSUFFICIENT_SPACE')
+  }
+
+  // ---- 一家的一轮 ----
+
+  async function buildBase(scope: Scope, group: LiveGroup, signal: AbortSignal, onFraction: (fraction: number) => void): Promise<FileIndex> {
+    const { record } = group
+    const groupRoot = scope.store.groupRoot(record.groupId)
+    // 读不出来就报错，让客户重试。当成没有会按项目现在的样子重做，客户后来改的就被当成了原来的样子。
+    const existing = await findBaseIndex(groupRoot)
+    if (existing) return existing
+    // 清单没了，可已经有人照着它做过，同样不能重做。
+    if (record.members.some((member) => member.sent || member.workReady || member.versions.length > 0)) throw new Error('群聊清单不存在')
+    const baseRoot = scope.store.baseRoot(record.groupId)
+    await removeTree(baseRoot)
+    let index: FileIndex = new Map()
+    if (record.folderKind === 'project' && record.folderId !== null) {
+      const source = await scanSource(record.folderId, record.includeSecretFiles, signal)
+      record.omitted = source.scan.omitted
+      const total = source.files.reduce((sum, file) => sum + file.size, 0)
+      let copied = 0
+      index = await createBase(source.path, source.files, baseRoot, {
+        signal,
+        onBytes: (bytes) => {
+          copied += bytes
+          onFraction(total === 0 ? 1 : copied / total)
+        },
+      })
+    }
+    await writeBaseIndex(groupRoot, index)
+    return index
+  }
+
+  /** 几家共用一份。一家取消只是它不等了，都不等了才真的停下来。 */
+  async function waitForBase(scope: Scope, group: LiveGroup, signal: AbortSignal): Promise<FileIndex> {
+    const cancelled = group.base
+    if (cancelled?.controller.signal.aborted) {
+      // 大家都不等了、正在收尾的那一份，等它收完再重新开始，不能接着用。
+      await cancelled.index.catch(() => undefined)
+      if (group.base === cancelled) group.base = null
+      throwIfCancelled(signal)
+    }
+    if (!group.base) {
+      const controller = new AbortController()
+      const base: NonNullable<LiveGroup['base']> = {
+        controller,
+        waiting: 0,
+        fraction: 0,
+        index: buildBase(scope, group, controller.signal, (fraction) => {
+          base.fraction = fraction
+          for (const member of group.record.members) {
+            if (member.state === 'preparing' && !member.workReady) liveOf(group, member).preparePercent = Math.floor(fraction * 50)
+          }
+          emitSoon(scope, group)
+        }),
+      }
+      group.base = base
+      track(group, base.index.then(() => undefined, () => {
+        // 失败了不留着，客户点「重试」时重新复制。
+        if (group.base === base) group.base = null
+      }))
+    }
+    const { base } = group
+    base.waiting += 1
+    let onAbort: () => void = () => undefined
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(new GroupChatError('CANCELLED'))
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    try {
+      throwIfCancelled(signal)
+      return await Promise.race([base.index, aborted])
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      base.waiting -= 1
+      if (base.waiting === 0) base.controller.abort()
+    }
+  }
+
+  function track(group: LiveGroup, task: Promise<void>): void {
+    group.tasks.add(task)
+    void task.finally(() => group.tasks.delete(task))
+  }
+
+  async function prepareWork(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, references: readonly GroupChatVersionRef[], signal: AbortSignal): Promise<void> {
+    const base = await waitForBase(scope, group, signal)
+    const { groupId } = group.record
+    const workRoot = scope.store.workRoot(groupId, member.providerId)
+    if (!member.workReady || member.restoreVersion !== null) {
+      const version = member.restoreVersion
+      let files = base
+      let resolveSource = resolveVersionFile(scope.store.baseRoot(groupId), workRoot, { files: [], deleted: [] })
+      if (version !== null) {
+        const versionRoot = scope.store.versionRoot(groupId, member.providerId, version)
+        const delta = await readVersionDelta(versionRoot)
+        files = applyDelta(base, delta)
+        resolveSource = resolveVersionFile(scope.store.baseRoot(groupId), versionRoot, delta)
+      }
+      const total = [...files.values()].reduce((sum, file) => sum + file.size, 0)
+      await assertSpace(scope, total)
+      let copied = 0
+      // 先记成没放好：中途取消或断电，下次整套重放。
+      member.workReady = false
+      live.stamps = await fillWorkFolder(files, resolveSource, workRoot, {
+        signal,
+        onBytes: (bytes) => {
+          copied += bytes
+          live.preparePercent = 50 + Math.floor((copied / Math.max(total, 1)) * 50)
+          emitSoon(scope, group)
+        },
+      })
+      member.workReady = true
+      member.workVersion = version
+      member.restoreVersion = null
+    }
+    await removeTree(path.join(workRoot, referenceDirectoryName))
+    for (const reference of references) {
+      const versionRoot = scope.store.versionRoot(groupId, reference.providerId, reference.version)
+      await placeReference(workRoot, referenceName(reference), versionRoot, await readVersionDelta(versionRoot))
+    }
+    live.preparePercent = 100
+  }
+
+  function referenceName(reference: GroupChatVersionRef): string {
+    return `${reference.providerId}-${reference.version}`
+  }
+
+  /** 这一轮到此为止。钱花没花、事做没做，都落在记录里。 */
+  function settle(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, outcome: {
+    readonly state: 'ready' | 'failed' | 'stopped' | 'interrupted'
+    readonly hasProgress: boolean
+    readonly failure?: UiDomainError
+  }): void {
+    member.state = outcome.state
+    member.hasProgress = outcome.hasProgress
+    member.failure = outcome.failure ?? null
+    delete member.sendUnsettled
+    live.activity = null
+    live.requests = []
+    live.stopUnconfirmed = false
+    live.controller = null
+    for (const waiter of [...live.waiters]) waiter()
+    void save(scope, group).catch((error: unknown) => log('save', error))
+    emit(scope, group)
+  }
+
+  /** 同步占住这一家，再去后台跑。占住以前的检查都由调用方做完。 */
+  function beginTurn(scope: Scope, group: LiveGroup, member: StoredMember, turn: TurnRequest): void {
+    const live = liveOf(group, member)
+    const controller = new AbortController()
+    member.state = 'preparing'
+    member.failure = null
+    member.hasProgress = false
+    member.resultUnsaved = false
+    member.lastPrompt = turn.prompt
+    member.lastAttachments = turn.attachments
+    member.lastReferences = turn.references
+    live.controller = controller
+    live.latest = controller.signal
+    live.lease = turn.lease
+    live.preparePercent = member.workReady ? 100 : 0
+    live.activity = null
+    live.requests = []
+    live.listening = false
+    live.turnId = null
+    live.earlyEvents = null
+    track(group, runTurn(scope, group, member, live, turn, controller.signal))
+  }
+
+  async function runTurn(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, turn: TurnRequest, signal: AbortSignal): Promise<void> {
+    const wasSent = member.sent
+    try {
+      await prepareWork(scope, group, member, live, turn.references, signal)
+      throwIfCancelled(signal)
+      assertSameLogin(turn.lease)
+      if (member.conversationId === null) {
+        const { conversationId } = await port.openConversation({
+          lease: turn.lease,
+          providerId: member.providerId,
+          folderPath: scope.store.workRoot(group.record.groupId, member.providerId),
+          title: group.record.title,
+        })
+        member.conversationId = conversationId
+        conversations.set(conversationId, { scope, group, member, live })
+      }
+      throwIfCancelled(signal)
+      assertSameLogin(turn.lease)
+      member.state = 'running'
+      member.sent = true
+      member.sendUnsettled = true
+      member.workVersion = null
+      // 记不下来就不发：重启以后没人知道这一轮发过。
+      await save(scope, group)
+      if (signal.aborted || !isSameLease(turn.lease, options.currentLease())) {
+        throw new GroupChatError('CANCELLED')
+      }
+    } catch (error) {
+      member.sent = wasSent
+      const failure = toGroupChatError(error)
+      if (failure.code === 'CANCELLED' || failure.code === 'ACCOUNT_SWITCHED') settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
+      else {
+        log('prepare', error)
+        settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: groupChatFailure(failure) })
+      }
+      return
+    }
+    live.answer = null
+    live.earlyEvents = []
+    live.listening = true
+    emit(scope, group)
+    const { conversationId } = member
+    if (conversationId === null) return
+    const target = conversationInput(scope, group, member, conversationId, turn.lease)
+    const outcome = await port.send({
+      ...target,
+      clientRequestId: memberRequestId(turn.clientRequestId, member.providerId),
+      text: turn.prompt,
+      attachments: turn.attachments,
+    }).catch((error: unknown) => {
+      log('send', error)
+      return { status: 'unknown' as const }
+    })
+    if (!live.listening || live.controller?.signal !== signal) {
+      if (outcome.status === 'accepted') live.finishedTurns.add(outcome.turnId)
+      // 已经按停下收尾了，工具却说收到了，再叫停一次。已经有新的一轮就不能叫，会停错。
+      if (outcome.status === 'accepted' && live.latest === signal) await requestStop(target)
+      return
+    }
+    // 它的消息可能比这个回答先到，连做完都已经收到了。
+    const early = live.earlyEvents ?? []
+    live.earlyEvents = null
+    if (outcome.status === 'accepted') {
+      live.turnId = outcome.turnId
+      confirmDelivery(scope, group, member)
+      for (const event of early) applyTurnEvent(scope, group, member, live, event)
+      if (signal.aborted && live.listening) await requestStop(target)
+      return
+    }
+    if (outcome.status === 'rejected') {
+      live.listening = false
+      // 确定没送到。下一句要把这之前没送到的补上，也不能说成已经发出去了。
+      member.sent = wasSent
+      settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: outcome.failure })
+      return
+    }
+    for (const event of early) applyTurnEvent(scope, group, member, live, event)
+    // 已经有它的消息，就是收到了。
+    if (live.turnId !== null || !live.listening) return
+    // 工具可能收到了、正在做。先让它停稳：没停稳就还算在忙，不派新活，换账号和退出时也不会漏掉它。
+    member.state = 'stopping'
+    emit(scope, group)
+    const stopped = await requestStop(target)
+    // 等的这会儿客户可能自己停下、又开了新的一轮，那就不归这里管了。
+    if (live.latest !== signal) return
+    if (stopped) {
+      settleUnconfirmedSend(scope, group, member, live)
+      return
+    }
+    if (!live.listening || live.controller?.signal !== signal) return
+    live.stopUnconfirmed = true
+    emit(scope, group)
+  }
+
+  /** 工具收到了，记下来：重启以后只接着做，不把原话再发一遍。 */
+  function confirmDelivery(scope: Scope, group: LiveGroup, member: StoredMember): void {
+    if (!member.sendUnsettled) return
+    delete member.sendUnsettled
+    void save(scope, group).catch((error: unknown) => log('save', error))
+  }
+
+  function settleUnconfirmedSend(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): void {
+    if (!live.listening && member.state !== 'stopped') return
+    live.listening = false
+    settle(scope, group, member, live, {
+      state: 'interrupted',
+      hasProgress: true,
+      failure: groupChatFailure(new GroupChatError('SEND_UNCONFIRMED')),
+    })
+  }
+
+  async function saveVersion(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
+    const { groupId } = group.record
+    const base = await readBaseIndex(scope.store.groupRoot(groupId))
+    const number = (member.versions.at(-1)?.number ?? 0) + 1
+    const versionRoot = scope.store.versionRoot(groupId, member.providerId, number)
+    // 上次存到一半断电剩下的。
+    await removeTree(versionRoot)
+    const delta = await captureVersion(scope.store.workRoot(groupId, member.providerId), base, versionRoot, live.stamps)
+    const previous = member.versions.at(-1)
+    // 只回了话没动文件，或者改回了以前某一版的样子，都不算新的一版。指到那一版上，客户采用的才是现在看到的。
+    for (const version of [...member.versions].reverse()) {
+      if (!sameDelta(delta, await readVersionDelta(scope.store.versionRoot(groupId, member.providerId, version.number)))) continue
+      await removeTree(versionRoot)
+      member.currentVersion = version.number
+      member.workVersion = version.number
+      return
+    }
+    if (!previous && delta.files.length === 0 && delta.deleted.length === 0) {
+      await removeTree(versionRoot)
+      member.workVersion = null
+      return
+    }
+    member.versions.push({
+      number,
+      request: previous ? member.lastRequest : null,
+      createdAt: now().toISOString(),
+      ...countDelta(base, delta),
+    })
+    member.currentVersion = number
+    member.workVersion = number
+  }
+
+  async function finishTurn(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
+    // 先记下已经做完了。存到一半退出的话，「继续」只重新存，不再发一轮。
+    member.resultUnsaved = true
+    try {
+      await save(scope, group)
+      await saveVersion(scope, group, member, live)
+      member.resultUnsaved = false
+      settle(scope, group, member, live, { state: 'ready', hasProgress: true })
+    } catch (error) {
+      log('save-version', error)
+      settle(scope, group, member, live, { state: 'failed', hasProgress: true, failure: groupChatFailure(toGroupChatError(error)) })
+    }
+  }
+
+  function openRequest(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: Extract<GroupChatTurnEvent, { type: 'request-opened' }>): void {
+    const { request, conversationId, turnId } = event
+    const askCustomer = (): void => {
+      live.requests.push(request)
+      if (member.state === 'running') member.state = 'awaiting'
+      emit(scope, group)
+    }
+    // 副本里写文件要不要自动答应，只看这一处。
+    const verdict = request.kind === 'permission' && member.state !== 'stopping'
+      ? judgeWriteTargets(scope.store.workRoot(group.record.groupId, member.providerId), event.writeTargets)
+      : 'ask'
+    const { lease } = live
+    if (verdict === 'ask' || lease === null) {
+      askCustomer()
+      return
+    }
+    const decision = verdict === 'allow' ? 'allow-once' : 'deny'
+    port.respond({
+      ...conversationInput(scope, group, member, conversationId, lease),
+      response: { kind: 'permission', requestId: request.requestId, conversationId, decision },
+    }).catch((error: unknown) => {
+      log('respond', error)
+      // 没答成，工具还在等。换成客户来答，别让它一直挂着。
+      if (live.listening && live.turnId === turnId) askCustomer()
+    })
+  }
+
+  function handleTurnEvent(event: GroupChatTurnEvent): void {
+    const found = conversations.get(event.conversationId)
+    if (!found) return
+    const { scope, group, member, live } = found
+    // 编号回来以前的都按先后攒着。单独先处理「已处理」的话，后补的「请求」会再冒出来。
+    if (!live.listening || live.earlyEvents === null) applyTurnEvent(scope, group, member, live, event)
+    else if (live.earlyEvents.length < maximumEarlyEvents || !['text', 'activity'].includes(event.type)) live.earlyEvents.push(event)
+  }
+
+  function applyTurnEvent(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: GroupChatTurnEvent): void {
+    if (event.type === 'request-resolved') {
+      live.requests = live.requests.filter((request) => request.requestId !== event.requestId)
+      if (member.state === 'awaiting' && live.requests.length === 0) member.state = 'running'
+      emit(scope, group)
+      return
+    }
+    if (!live.listening || live.finishedTurns.has(event.turnId)) return
+    live.turnId ??= event.turnId
+    if (event.turnId !== live.turnId) return
+    confirmDelivery(scope, group, member)
+    switch (event.type) {
+      case 'text':
+        live.answer = `${live.answer ?? ''}${event.delta}`.slice(0, maximumAnswerLength)
+        emitSoon(scope, group)
+        return
+      case 'activity':
+        live.activity = event.label
+        emitSoon(scope, group)
+        return
+      case 'request-opened':
+        openRequest(scope, group, member, live, event)
+        return
+      case 'completed':
+      case 'stopped':
+      case 'failed':
+        break
+    }
+    live.finishedTurns.add(event.turnId)
+    live.turnId = null
+    live.listening = false
+    if (event.type === 'completed') {
+      live.answer = event.answer.slice(0, maximumAnswerLength)
+      live.requests = []
+      if (member.state === 'awaiting') member.state = 'running'
+      track(group, finishTurn(scope, group, member, live))
+    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress })
+    else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, failure: event.failure })
+  }
+
+  async function requestStop(target: GroupChatConversationInput): Promise<boolean> {
+    try {
+      return (await port.stop(target)).closed
+    } catch (error) {
+      log('stop', error)
+      return false
+    }
+  }
+
+  /** 停一家，等到它真的停下。返回是否确认了。 */
+  async function stopMember(scope: Scope, group: LiveGroup, member: StoredMember): Promise<boolean> {
+    const live = liveOf(group, member)
+    if (!busyStates.has(member.state)) return true
+    live.controller?.abort()
+    let confirm: () => void = () => undefined
+    const confirmed = new Promise<true>((resolve) => {
+      confirm = () => resolve(true)
+      live.waiters.add(confirm)
+    })
+    if (live.listening && member.conversationId !== null && live.lease !== null) {
+      member.state = 'stopping'
+      live.stopUnconfirmed = false
+      emit(scope, group)
+      const { controller } = live
+      void requestStop(conversationInput(scope, group, member, member.conversationId, live.lease)).then((closed) => {
+        // 已经停下、却没等到它自己说一声的（例如换账号时整个关掉）。做完的那种正在存这一版，不归这里管。
+        if (!closed || !live.listening || live.controller !== controller) return
+        // 这一轮就此作废。它迟到的消息不能算到下一轮头上。
+        if (live.turnId !== null) live.finishedTurns.add(live.turnId)
+        for (const event of live.earlyEvents ?? []) if ('turnId' in event) live.finishedTurns.add(event.turnId)
+        live.turnId = null
+        live.listening = false
+        settle(scope, group, member, live, { state: 'stopped', hasProgress: true })
+      })
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), stopTimeoutMs)
+    })
+    const stopped = await Promise.race([confirmed, timeout])
+    clearTimeout(timer)
+    live.waiters.delete(confirm)
+    if (!stopped) {
+      live.stopUnconfirmed = true
+      emit(scope, group)
+    }
+    return stopped
+  }
+
+  // ---- 客户的动作 ----
+
+  function assertOpen(): void {
+    if (closed) throw new GroupChatError('CANCELLED')
+  }
+
+  async function pickMembers(lease: GroupChatLease, providerIds: readonly string[]): Promise<GroupChatMemberOption[]> {
+    const available = await port.listMembers({ lease })
+    return providerIds.map((providerId) => {
+      const option = available.find((candidate) => candidate.providerId === providerId)
+      if (!option?.available) {
+        throw new GroupChatError('MEMBER_UNAVAILABLE', option ? `${option.displayName} 暂不可用，请取消选择后重试` : undefined)
+      }
+      return option
+    })
+  }
+
+  /** 同一次点击重复到达时返回第一次的那个；编号一样、内容不一样，是界面出了错，拒绝。 */
+  async function once(scope: Scope, clientRequestId: string, digest: string, work: () => Promise<LiveGroup>): Promise<LiveGroup> {
+    const known = scope.requests.get(clientRequestId)
+    if (known) {
+      if (known.digest !== digest) throw new GroupChatError('INVALID_INPUT')
+      return known.group
+    }
+    const group = work()
+    scope.requests.set(clientRequestId, { digest, group })
+    try {
+      return await group
+    } catch (error) {
+      // 什么都没发出去，客户改好以后可以拿同一个编号再来。
+      scope.requests.delete(clientRequestId)
+      throw error
+    }
+  }
+
+  async function createGroup(scope: Scope, input: ReturnType<typeof parseStartInput>, digest: string): Promise<LiveGroup> {
+    if (scope.groups.size >= maximumGroups) throw new GroupChatError('INVALID_INPUT', '群聊数量已达上限，请先删除不再使用的群聊')
+    const lease = assertCurrent(scope)
+    const members = await pickMembers(lease, input.providerIds)
+    const title = deriveGroupTitle(input.text)
+    let folderName: string | null = input.folder.kind === 'new' ? title : null
+    let scan: FolderScan | null = null
+    if (input.folder.kind === 'project') {
+      folderName = (await resolveFolder(input.folder.folderId)).name
+      const source = await scanSource(input.folder.folderId, input.includeSecretFiles)
+      scan = source.scan
+      if (!input.downloadCloudFiles && source.files.some((file) => file.cloudOnly)) throw new GroupChatError('FOLDER_NEEDS_DOWNLOAD')
+      const bytes = source.files.reduce((sum, file) => sum + file.size, 0)
+      // 每家一份，另加原样留底的一份。
+      await assertSpace(scope, bytes * (members.length + 1))
+    }
+    assertSameLogin(lease)
+    assertOpen()
+    const createdAt = now().toISOString()
+    const group = createLiveGroup({
+      formatVersion: 1,
+      groupId: shortId(),
+      title,
+      requestText: input.text,
+      attachments: input.attachments,
+      folderKind: input.folder.kind,
+      folderId: input.folder.kind === 'project' ? input.folder.folderId : null,
+      folderName,
+      includeSecretFiles: input.includeSecretFiles,
+      omitted: scan?.omitted ?? [],
+      members: members.map((member) => createStoredMember(member, input.text, input.attachments)),
+      adoptions: [],
+      pendingAdoption: null,
+      ledger: emptyLedger,
+      requests: [{ id: input.clientRequestId, digest }],
+      createdAt,
+      updatedAt: createdAt,
+    })
+    await scope.store.create(group.record)
+    try {
+      // 写盘这一会儿账号可能换了，这时它还不在列表里，换账号那一步停不到它。
+      assertSameLogin(lease)
+      assertOpen()
+    } catch (error) {
+      await scope.store.remove(group.record.groupId).catch((failure: unknown) => log('discard', failure))
+      throw error
+    }
+    scope.groups.set(group.record.groupId, group)
+    for (const member of group.record.members) {
+      beginTurn(scope, group, member, {
+        lease,
+        clientRequestId: input.clientRequestId,
+        prompt: input.text,
+        attachments: input.attachments,
+        references: [],
+      })
+    }
+    emit(scope, group)
+    return group
+  }
+
+  function assertIdle(group: LiveGroup, providerIds: readonly string[]): void {
+    if (group.removing) throw new GroupChatError('MEMBER_BUSY', '正在删除该群聊')
+    for (const member of group.record.members) {
+      if (providerIds.includes(member.providerId) && busyStates.has(member.state)) throw new GroupChatError('MEMBER_BUSY')
+    }
+  }
+
+  async function continueGroup(scope: Scope, group: LiveGroup, input: ReturnType<typeof parseFollowUpInput>, digest: string): Promise<LiveGroup> {
+    for (const reference of input.references) findVersion(group, reference)
+    assertIdle(group, input.providerIds)
+    const lease = assertCurrent(scope)
+    // 原来就在群里的也要核一遍：可能已经卸掉了。
+    const optionsById = new Map((await pickMembers(lease, input.providerIds)).map((option) => [option.providerId, option]))
+    assertSameLogin(lease)
+    assertOpen()
+    findGroup(scope, group.record.groupId)
+    assertIdle(group, input.providerIds)
+    const { record } = group
+    record.requests.push({ id: input.clientRequestId, digest })
+    for (const [providerId, option] of optionsById) {
+      let member = record.members.find((candidate) => candidate.providerId === providerId)
+      const joined = member === undefined
+      if (!member) {
+        member = createStoredMember(option, input.text, input.attachments)
+        record.members.push(member)
+      }
+      const references = input.references.filter((reference) => reference.providerId !== providerId)
+      // 第一句话还没送到过的，也得让它看到，连同那时候的附件。
+      const needsFirst = joined || !member.sent
+      member.lastRequest = input.text.slice(0, 200)
+      beginTurn(scope, group, member, {
+        lease,
+        clientRequestId: input.clientRequestId,
+        prompt: buildFollowUpPrompt({
+          text: input.text,
+          originalRequest: needsFirst ? record.requestText : null,
+          restoredVersion: member.restoreVersion,
+          referencePaths: references.map((reference) => `${referenceDirectoryName}/${referenceName(reference)}`),
+        }),
+        attachments: needsFirst ? [...record.attachments, ...input.attachments] : input.attachments,
+        references,
+      })
+    }
+    void save(scope, group).catch((error: unknown) => log('save', error))
+    emit(scope, group)
+    return group
+  }
+
+  // ---- 写入项目 ----
+
+  async function readVersion(scope: Scope, group: LiveGroup, ref: GroupChatVersionRef) {
+    const { groupId } = group.record
+    const versionRoot = scope.store.versionRoot(groupId, ref.providerId, ref.version)
+    const [base, delta] = await Promise.all([readBaseIndex(scope.store.groupRoot(groupId)), readVersionDelta(versionRoot)])
+    return { base, delta, files: applyDelta(base, delta), resolveSource: resolveVersionFile(scope.store.baseRoot(groupId), versionRoot, delta) }
+  }
+
+  function chooseDestination(group: LiveGroup, requested: GroupChatFolderInput | undefined): Destination {
+    const { record } = group
+    if (record.folderId !== null) return { kind: 'folder', folderId: record.folderId }
+    if (record.folderKind === 'new' || requested?.kind === 'new') return { kind: 'create' }
+    // 「不使用文件夹」的群聊，放到哪里要客户说。
+    if (requested?.kind !== 'project') throw new GroupChatError('INVALID_INPUT', '请选择保存位置')
+    return { kind: 'folder', folderId: requested.folderId }
+  }
+
+  async function planFor(scope: Scope, group: LiveGroup, ref: GroupChatVersionRef, targetRoot: string): Promise<AdoptionPlan> {
+    const member = findVersion(group, ref)
+    const { base, files } = await readVersion(scope, group, ref)
+    return planAdoption({ targetRoot, displayName: member.displayName, base, version: files, ledger: group.record.ledger })
+  }
+
+  /** 文件夹还没建，里面自然什么都没有，这一版的文件全是新增。 */
+  async function planForNewFolder(scope: Scope, group: LiveGroup, ref: GroupChatVersionRef): Promise<AdoptionPlan> {
+    findVersion(group, ref)
+    const { files } = await readVersion(scope, group, ref)
+    return { writes: [...files.values()].map((file) => ({ path: file.path, file, before: null })), conflicts: [], deletions: [] }
+  }
+
+  async function openPreview(scope: Scope, group: LiveGroup, ref: GroupChatVersionRef, destination: Destination): Promise<GroupChatAdoptionPreview> {
+    const folder = destination.kind === 'folder' ? await resolveFolder(destination.folderId) : null
+    const plan = folder ? await planFor(scope, group, ref, folder.path) : await planForNewFolder(scope, group, ref)
+    const previewId = shortId()
+    previews.set(previewId, { scopeKey: scope.key, groupId: group.record.groupId, ref, destination, fingerprint: planFingerprint(plan) })
+    for (const stale of [...previews.keys()].slice(0, -previewLimit)) previews.delete(stale)
+    return {
+      previewId,
+      groupId: group.record.groupId,
+      providerId: ref.providerId,
+      version: ref.version,
+      folderName: folder?.name ?? group.record.folderName ?? group.record.title,
+      added: plan.writes.filter((write) => write.before === null).map((write) => write.path),
+      modified: plan.writes.filter((write) => write.before !== null).map((write) => write.path),
+      conflicts: plan.conflicts.map(({ relativePath, reason, modifiedAt, copyName }) => ({ relativePath, reason, modifiedAt, copyName })),
+      deletions: plan.deletions.map(({ relativePath, editedByCustomer }) => ({ relativePath, editedByCustomer })),
+    }
+  }
+
+  async function writeVersion(scope: Scope, group: LiveGroup, preview: PendingAdoption, input: ReturnType<typeof parseAdoptInput>): Promise<void> {
+    const { record } = group
+    const { ref } = preview
+    await settlePending(scope, group)
+    // 看过以后，另一次写入已经定下了文件夹。照旧的预览写会建出第二个，或者写到别处去。
+    const decided = record.folderId
+    if (decided !== null && (preview.destination.kind === 'create' || preview.destination.folderId !== decided)) throw new GroupChatError('PREVIEW_EXPIRED')
+    let target: { readonly folderId: string; readonly name: string; readonly path: string }
+    if (preview.destination.kind === 'folder') {
+      const { folderId } = preview.destination
+      target = { folderId, ...await resolveFolder(folderId) }
+    } else {
+      target = await folders.create(record.folderName ?? record.title)
+      // 建好就记下：后面写入不成，再来一次还是写进这一个，不会越建越多。
+      Object.assign(record, { folderKind: 'new', folderId: target.folderId, folderName: target.name })
+      await save(scope, group)
+    }
+    await folders.withExclusiveWrite(target.path, async () => {
+      const plan = await planFor(scope, group, ref, target.path)
+      // 刚建的文件夹里没有客户的东西，不用跟看过的那份比。
+      if (preview.destination.kind === 'folder' && planFingerprint(plan) !== preview.fingerprint) throw new GroupChatError('PREVIEW_EXPIRED')
+      const { resolveSource } = await readVersion(scope, group, ref)
+      const adoption = { adoptionId: shortId(), providerId: ref.providerId, version: ref.version }
+      record.pendingAdoption = adoption
+      await save(scope, group)
+      try {
+        const journal = await applyAdoption({
+          adoptionId: adoption.adoptionId,
+          adoptionRoot: scope.store.adoptionRoot(record.groupId, adoption.adoptionId),
+          targetRoot: target.path,
+          plan,
+          decisions: { conflicts: input.conflictChoices, deletePaths: new Set(input.deletePaths) },
+          ledger: record.ledger,
+          resolveSource,
+        })
+        record.adoptions.push(adoption)
+        record.ledger = journal.ledgerAfter
+        Object.assign(record, { folderKind: 'project', folderId: target.folderId, folderName: target.name })
+        group.folderMissing = false
+        record.pendingAdoption = null
+      } catch (error) {
+        // 没退干净的留着这一笔，下次打开接着退。
+        if (error instanceof UnrestoredError) group.unrestored = error.files
+        else record.pendingAdoption = null
+        throw error
+      } finally {
+        // 文件已经写好了，这一笔没记上也不能说成失败，下次打开照账本补。
+        await save(scope, group).catch((error: unknown) => log('save', error))
+      }
+    })
+  }
+
+  /** 从决定删到删完要等好几次磁盘，这期间不接新的一轮。没删成再放开。 */
+  async function reserveRemoval(group: LiveGroup, work: () => Promise<void>): Promise<void> {
+    group.removing = true
+    try {
+      await work()
+    } finally {
+      group.removing = false
+    }
+  }
+
+  /** 工具做完一轮不会退出，还占着自己的副本，Windows 上不放开就删不掉。 */
+  async function closeConversations(scope: Scope, group: LiveGroup): Promise<void> {
+    const lease = assertCurrent(scope)
+    const closing = group.record.members.map(async (member) => {
+      if (member.conversationId === null) return true
+      return (await port.close(conversationInput(scope, group, member, member.conversationId, lease))).closed
+    })
+    const results = await Promise.all(closing.map((result) => result.catch((error: unknown) => {
+      log('close', error)
+      return false
+    })))
+    if (results.includes(false)) throw new GroupChatError('MEMBER_BUSY', '部分 AI 尚未退出，请稍后重试')
+  }
+
+  async function removeGroup(scope: Scope, group: LiveGroup): Promise<void> {
+    const { groupId } = group.record
+    await closeConversations(scope, group)
+    await Promise.allSettled([...group.tasks])
+    await group.saving
+    await scope.store.remove(groupId)
+    group.removed = true
+    if (group.emitTimer !== null) clearTimeout(group.emitTimer)
+    for (const member of group.record.members) if (member.conversationId !== null) conversations.delete(member.conversationId)
+    for (const request of group.record.requests) scope.requests.delete(request.id)
+    scope.groups.delete(groupId)
+    if (currentKey() === scope.key) publish({ type: 'group-removed', groupId })
+  }
+
+  function runningMembers(): Array<{ scope: Scope; group: LiveGroup; member: StoredMember }> {
+    return [...scopes.values()].flatMap((scope) => [...scope.groups.values()].flatMap((group) => group.record.members
+      .filter((member) => busyStates.has(member.state))
+      .map((member) => ({ scope, group, member }))))
+  }
+
+  const unsubscribePort = port.subscribe(handleTurnEvent)
+
+  return {
+    getSnapshot: () => answer('snapshot', async () => {
+      if (!options.currentLease()) return { lease: null, groups: [], unreadable: 0 }
+      const scope = await openScope()
+      const groups = [...scope.groups.values()].map(viewGroup).sort((left, right) => (left.updatedAt < right.updatedAt ? 1 : -1))
+      return { lease: options.currentLease(), groups, unreadable: scope.unreadable }
+    }),
+
+    listMembers: () => answer('members', async () => {
+      const lease = options.currentLease()
+      if (!lease) throw new GroupChatError('UNAUTHENTICATED')
+      return port.listMembers({ lease })
+    }),
+
+    inspectFolder: (value) => answer('inspect-folder', async () => {
+      const { folderId } = parseInspectFolderInput(value)
+      if (!options.currentLease()) throw new GroupChatError('UNAUTHENTICATED')
+      const folder = await resolveFolder(folderId)
+      const scan = await scanFolder(folder.path)
+      const cloud = scan.files.filter((file) => file.cloudOnly)
+      return {
+        folderId,
+        name: folder.name,
+        fileCount: scan.fileCount,
+        totalBytes: scan.totalBytes,
+        tooLarge: scan.tooLarge,
+        secretFiles: scan.files.filter((file) => file.secret).map((file) => file.path),
+        omitted: scan.omitted,
+        cloudOnlyFiles: cloud.length,
+        cloudOnlyBytes: cloud.reduce((sum, file) => sum + file.size, 0),
+      }
+    }),
+
+    start: (value) => answer('start', async () => {
+      const input = parseStartInput(value)
+      const scope = await openScope()
+      assertOpen()
+      const digest = digestOf(input)
+      return viewGroup(await once(scope, input.clientRequestId, digest, () => createGroup(scope, input, digest)))
+    }),
+
+    cancelStart: (value) => answer('cancel-start', async () => {
+      const { groupId } = parseGroupInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, groupId)
+      const { members } = group.record
+      await Promise.all(members.map((member) => stopMember(scope, group, member)))
+      // 有一家已经发出去了，就不是没发生过，留着给客户看。
+      if (members.some((member) => member.sent || busyStates.has(member.state))) return { removed: false }
+      await reserveRemoval(group, () => exclusively(group, () => removeGroup(scope, group)))
+      return { removed: true }
+    }),
+
+    followUp: (value) => answer('follow-up', async () => {
+      const input = parseFollowUpInput(value)
+      const scope = await openScope()
+      assertOpen()
+      const digest = digestOf(input)
+      const group = findGroup(scope, input.groupId)
+      return viewGroup(await once(scope, input.clientRequestId, digest, () => continueGroup(scope, group, input, digest)))
+    }),
+
+    resume: (value) => answer('resume', async () => {
+      const input = parseResumeInput(value)
+      const scope = await openScope()
+      assertOpen()
+      const digest = digestOf(input)
+      const group = findGroup(scope, input.groupId)
+      return viewGroup(await once(scope, input.clientRequestId, digest, async () => {
+        const member = findMember(group, input.providerId)
+        const lease = assertCurrent(scope)
+        await pickMembers(lease, [input.providerId])
+        assertSameLogin(lease)
+        assertOpen()
+        findGroup(scope, input.groupId)
+        assertIdle(group, [input.providerId])
+        if (!['failed', 'stopped', 'interrupted'].includes(member.state)) throw new GroupChatError('MEMBER_BUSY')
+        group.record.requests.push({ id: input.clientRequestId, digest })
+        if (member.resultUnsaved) {
+          // 工具那边已经做完、钱也花过了，只是没存下来。把现成的再存一次就行。
+          member.state = 'running'
+          member.failure = null
+          track(group, finishTurn(scope, group, member, liveOf(group, member)))
+          emit(scope, group)
+          return group
+        }
+        // 做过事的只接着做，不从头再来一遍、再扣一次钱。
+        const unconfirmed = member.failure?.code === 'SEND_UNCONFIRMED'
+        const repeats = unconfirmed || !member.hasProgress
+        beginTurn(scope, group, member, {
+          lease,
+          clientRequestId: input.clientRequestId,
+          prompt: unconfirmed ? buildUnconfirmedPrompt(member.lastPrompt) : repeats ? member.lastPrompt : continuePrompt,
+          attachments: repeats ? member.lastAttachments : [],
+          references: member.lastReferences,
+        })
+        void save(scope, group).catch((error: unknown) => log('save', error))
+        emit(scope, group)
+        return group
+      }))
+    }),
+
+    stop: (value) => answer('stop', async () => {
+      const input = parseStopInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, input.groupId)
+      const targets = (input.providerId === undefined ? group.record.members : [findMember(group, input.providerId)])
+        .filter((member) => busyStates.has(member.state))
+      const results = await Promise.all(targets.map((member) => stopMember(scope, group, member)))
+      return {
+        stopped: targets.filter((_member, index) => results[index]).map((member) => member.providerId),
+        unconfirmed: targets.filter((_member, index) => !results[index]).map((member) => member.providerId),
+        group: viewGroup(group),
+      }
+    }),
+
+    respond: (value) => answer('respond', async () => {
+      const { groupId, providerId, response } = parseRespondInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, groupId)
+      const member = findMember(group, providerId)
+      const live = liveOf(group, member)
+      const pending = live.requests.find((request) => request.requestId === response.requestId)
+      if (!pending || pending.kind !== response.kind || response.conversationId !== member.conversationId) throw new GroupChatError('REQUEST_EXPIRED')
+      if (live.lease === null) throw new GroupChatError('REQUEST_EXPIRED')
+      assertSameLogin(live.lease)
+      await port.respond({ ...conversationInput(scope, group, member, response.conversationId, live.lease), response })
+      live.requests = live.requests.filter((request) => request !== pending)
+      if (member.state === 'awaiting' && live.requests.length === 0) member.state = 'running'
+      emit(scope, group)
+      return viewGroup(group)
+    }),
+
+    readAnswers: (value) => answer('read-answers', async () => {
+      const { groupId } = parseGroupInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, groupId)
+      const lease = assertCurrent(scope)
+      await refreshFolder(scope, group)
+      await Promise.all(group.record.members.map(async (member) => {
+        const live = liveOf(group, member)
+        if (member.conversationId === null || live.answer !== null || busyStates.has(member.state)) return
+        const text = await port.readAnswer(conversationInput(scope, group, member, member.conversationId, lease)).catch((error: unknown) => {
+          log('read-answer', error)
+          return null
+        })
+        if (!busyStates.has(member.state)) live.answer ??= text?.slice(0, maximumAnswerLength) ?? null
+      }))
+      return viewGroup(group)
+    }),
+
+    selectVersion: (value) => answer('select-version', async () => {
+      const input = parseVersionInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, input.groupId)
+      const member = findVersion(group, input)
+      if (busyStates.has(member.state)) throw new GroupChatError('MEMBER_BUSY')
+      member.currentVersion = input.version
+      member.restoreVersion = member.workReady && member.workVersion === input.version ? null : input.version
+      await save(scope, group)
+      emit(scope, group)
+      return viewGroup(group)
+    }),
+
+    describeVersion: (value) => answer('describe-version', async () => {
+      const input = parseVersionInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, input.groupId)
+      findVersion(group, input)
+      const { base, delta, files } = await readVersion(scope, group, input)
+      return {
+        providerId: input.providerId,
+        version: input.version,
+        files: [
+          ...delta.files.map((file) => ({ relativePath: file.path, change: base.has(file.path) ? 'modified' as const : 'added' as const, sizeBytes: file.size })),
+          ...delta.deleted.map((name) => ({ relativePath: name, change: 'deleted' as const, sizeBytes: null })),
+        ],
+        pages: listPreviewPages(files.keys(), delta.files.map((file) => file.path)),
+      }
+    }),
+
+    previewAdoption: (value) => answer('preview-adoption', async () => {
+      const input = parsePreviewAdoptionInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, input.groupId)
+      const destination = chooseDestination(group, input.destination)
+      return openPreview(scope, group, { providerId: input.providerId, version: input.version }, destination)
+    }),
+
+    adopt: (value) => answer('adopt', async () => {
+      const input = parseAdoptInput(value)
+      const scope = await openScope()
+      const preview = previews.get(input.previewId)
+      // 一次确认只能用一回。
+      previews.delete(input.previewId)
+      if (!preview || preview.scopeKey !== scope.key) throw new GroupChatError('PREVIEW_EXPIRED')
+      const group = findGroup(scope, preview.groupId)
+      await exclusively(group, () => {
+        findGroup(scope, preview.groupId)
+        return writeVersion(scope, group, preview, input)
+      })
+      emit(scope, group)
+      return viewGroup(group)
+    }),
+
+    undoAdoption: (value) => answer('undo-adoption', async () => {
+      const { groupId } = parseGroupInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, groupId)
+      const { restored, changed, blocked } = await exclusively(group, async () => {
+        findGroup(scope, groupId)
+        const { record } = group
+        // 欠着没退干净的，客户点「重试」就走到这里：这次只退那一笔，不连着撤销更早的。
+        const unrestored = group.unrestored.length
+        if (await settlePending(scope, group)) return { restored: unrestored, changed: [], blocked: [] }
+        const latest = record.adoptions.at(-1)
+        if (!latest) throw new GroupChatError('ADOPTION_NOT_FOUND')
+        const adoptionRoot = scope.store.adoptionRoot(groupId, latest.adoptionId)
+        const journal = await readJournal(adoptionRoot)
+        if (!journal) throw new GroupChatError('ADOPTION_NOT_FOUND')
+        const result = await folders.withExclusiveWrite(journal.targetRoot, () => undoAdoption(adoptionRoot))
+        if (result.blocked.length > 0) return result
+        record.adoptions.pop()
+        record.ledger = journal.ledgerBefore
+        await save(scope, group).catch((error: unknown) => log('save', error))
+        return result
+      })
+      emit(scope, group)
+      return { restored, kept: changed, blocked, group: viewGroup(group) }
+    }),
+
+    previewDeletion: (value) => answer('preview-deletion', async () => {
+      const { groupId } = parseGroupInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, groupId)
+      const used = new Set(group.record.adoptions.map((adoption) => `${adoption.providerId}/${adoption.version}`))
+      return {
+        groupId,
+        totalBytes: await measureTree(scope.store.groupRoot(groupId)),
+        unusedVersions: group.record.members.flatMap((member) => member.versions
+          .filter((version) => !used.has(`${member.providerId}/${version.number}`))
+          .map((version) => ({ providerId: member.providerId, version: version.number }))),
+      }
+    }),
+
+    deleteGroup: (value) => answer('delete-group', async () => {
+      const { groupId } = parseGroupInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, groupId)
+      await exclusively(group, async () => {
+        findGroup(scope, groupId)
+        if (group.record.members.some((member) => busyStates.has(member.state))) throw new GroupChatError('MEMBER_BUSY', '请先停止正在处理的 AI')
+        await reserveRemoval(group, async () => {
+          await settlePending(scope, group)
+          await removeGroup(scope, group)
+        })
+      })
+      return { groupId }
+    }),
+
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+
+    handleAccountChange: async () => {
+      const key = currentKey()
+      publish({ type: 'account-scope-reset' })
+      await Promise.all(runningMembers().filter(({ group, scope, member }) => scope.key !== key || !isSameLease(liveOf(group, member).lease, options.currentLease()))
+        .map(({ scope, group, member }) => stopMember(scope, group, member)))
+    },
+
+    runningCount: () => runningMembers().length,
+
+    quiesce: async () => {
+      closed = true
+      await Promise.all(runningMembers().map(({ scope, group, member }) => stopMember(scope, group, member)))
+      const groups = [...scopes.values()].flatMap((scope) => [...scope.groups.values()])
+      await Promise.allSettled(groups.flatMap((group) => [group.exclusive, group.saving]))
+      for (const group of groups) if (group.emitTimer !== null) clearTimeout(group.emitTimer)
+      unsubscribePort()
+    },
+  }
+}
