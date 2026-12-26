@@ -194,8 +194,9 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
       if (saveFailure) throw new UnattendedModelError('not-sent', 'other', '无法保存运行记录，本次未发送', saveFailure)
       if (error instanceof AiAnswerCutOffError) throw new UnattendedModelError('unknown', 'other', 'AI 的回答不完整')
       if (!(error instanceof AiChatOnceError)) throw new UnattendedModelError(kind, 'other', '暂时无法完成，请稍后重试')
-      if (error.code === 'model-unavailable') catalog = null
-      const reason = error.quota === 'balance' ? 'insufficient-balance' : error.code === 'model-unavailable' ? 'unavailable' : 'other'
+      const unavailable = error.code === 'model-unavailable' || error.modelRefused
+      if (unavailable) catalog = null
+      const reason = error.quota === 'balance' ? 'insufficient-balance' : unavailable ? 'unavailable' : 'other'
       throw new UnattendedModelError(kind, reason, error.message)
     }
   }

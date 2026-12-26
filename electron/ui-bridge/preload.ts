@@ -171,6 +171,12 @@ const uiDomainMethods = {
   // 占用空间、工具配置备份、运行日志（deviceData）
   deviceData: ['getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs'],
 
+  // 素材文件夹（storage）
+  storage: [
+    'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
+    'browseForExistingFolder', 'useExistingFolder', 'openFolder',
+  ],
+
   // 软件更新（updates）
   updates: ['getState', 'check', 'download', 'install'],
 

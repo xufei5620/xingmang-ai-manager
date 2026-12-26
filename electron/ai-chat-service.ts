@@ -159,13 +159,16 @@ export class AiChatOnceError extends Error {
   readonly code: AiChatStreamErrorCode
   readonly answered: boolean
   readonly quota: RelayQuotaFailure | null
+  /** 对方说这把密钥、这个分组用不了这个型号：再发一次还是一样，要换一家或重读名单。 */
+  readonly modelRefused: boolean
 
-  constructor(message: string, code: AiChatStreamErrorCode, answered: boolean, quota: RelayQuotaFailure | null) {
+  constructor(message: string, code: AiChatStreamErrorCode, answered: boolean, quota: RelayQuotaFailure | null, modelRefused = false) {
     super(message)
     this.name = 'AiChatOnceError'
     this.code = code
     this.answered = answered
     this.quota = quota
+    this.modelRefused = modelRefused
   }
 }
 
@@ -1057,6 +1060,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
     let timedOut: 'connection-timeout' | StreamTimeoutCode | null = null
     let stageTimer: unknown | null = null
     let answered = false
+    let modelRefused = false
     function stopFor(code: 'connection-timeout' | StreamTimeoutCode): void {
       if (timedOut || controller.signal.aborted) return
       timedOut = code
@@ -1133,9 +1137,13 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       }
       if (!response.ok) {
         const payload = await readBoundedErrorPayload(response, limits.errorBytes)
-        answered = REFUSAL_STATUSES.has(response.status)
-          || (response.status === 503 && isJsonContentType(response.headers.get('content-type')) && noChannelPattern.test(extractRelayErrorDetail(payload)))
-        throw safeHttpFailure(response.status, response.headers, payload, options.backend)
+        const json = isJsonContentType(response.headers.get('content-type'))
+        const noChannel = json && response.status === 503 && noChannelPattern.test(extractRelayErrorDetail(payload))
+        answered = REFUSAL_STATUSES.has(response.status) || noChannel
+        const failure = safeHttpFailure(response.status, response.headers, payload, options.backend)
+        // 防护层的验证页也是 403，但不是 JSON。余额不够、密钥失效（401，下一次会换一把新的）由 quota 说明，不是型号的事。
+        modelRefused = noChannel || (json && response.status === 403 && !failure.quota)
+        throw failure
       }
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
       if (!contentType.includes('text/event-stream') || !response.body) {
@@ -1191,7 +1199,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       // 这条路径从不交回半截结果，所以只用「什么都没拿到」那一句。
       if (timedOut) throw new AiChatOnceError(SAFE_ERROR_MESSAGES[timedOut], timedOut, answered, null)
       if (error instanceof AiAnswerCutOffError) throw error
-      if (error instanceof StreamFailure) throw new AiChatOnceError(error.message, error.code, answered, error.quota)
+      if (error instanceof StreamFailure) throw new AiChatOnceError(error.message, error.code, answered, error.quota, modelRefused)
       if (input.signal?.aborted || controller.signal.aborted) throw new Error('已取消')
       const failure = connectionFailure(error)
       throw new AiChatOnceError(failure.message, failure.code, answered, null)

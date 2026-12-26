@@ -58,6 +58,9 @@ export { closeWindowDomain as closeWindow } from './close-window'
 export { accessDomain as access } from './access'
 export { avatarsDomain as avatars } from './avatars'
 
+// 素材文件夹（storage）
+export { storageDomain as storage } from './storage'
+
 // 软件更新（updates）
 export { deviceDataDomain as deviceData } from './device-data'
 export { updatesDomain as updates } from './updates'
