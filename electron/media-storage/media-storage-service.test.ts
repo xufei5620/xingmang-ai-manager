@@ -2,9 +2,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
-import type * as contract from '../../xingmang/core/storage-contract'
-import { STORAGE_FOLDER_STATES as contractStates } from '../../xingmang/core/storage-contract'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createStorageMock } from '../../xingmang/core/mocks/storage-mock'
 import { createActiveIdentityReader } from '../active-identity'
 import { resolveRealmDataRoots } from '../realm-data-roots'
@@ -12,7 +10,8 @@ import { RecoveryBusy } from '../recovery-account'
 import * as recoveryFiles from '../recovery-files'
 import { createRecoveryInbox } from '../recovery-inbox'
 import { createMediaStorageService, describeStorageLocation, storageCustomerMessage } from './media-storage-service'
-import { STORAGE_FOLDER_STATES, type StorageDomainEvent, type StorageDomainService, type UiAccountLease } from './types'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import type { StorageDomainEvent } from '../ui-bridge/core/storage-contract'
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
 const cleanups: Array<() => void> = []
@@ -38,6 +37,7 @@ function fixture(options: { defaultFolder?: boolean } = {}) {
   let revision = 1
   let userId: number | null = 7
   let busy = false
+  let switching = false
   const identities = createActiveIdentityReader({ siteId: 'solov', realmId: 'xm-account', accountOrigin: 'https://unit.test' }, {
     getSessionRevision: () => revision,
     getSessionState: () => userId === null ? { authenticated: false, account: null } : { authenticated: true, account: { userId } },
@@ -53,7 +53,7 @@ function fixture(options: { defaultFolder?: boolean } = {}) {
   const events: StorageDomainEvent[] = []
   const host = createMediaStorageService({
     recovery, onFolderReady, openDirectory, retryDelayMs: 5,
-    getLease: (): UiAccountLease | null => userId === null ? null : { siteId: 'xm', userId, sessionRevision: revision },
+    getLease: (): UiAccountLease | null => userId === null || switching ? null : { siteId: 'xm', userId, sessionRevision: revision },
     choice: {
       platform: process.platform, home: base, // Windows then suggests the home folder, never a real folder on the test machine's disks.
       env: { ...process.env, SystemDrive: path.parse(base).root.slice(0, 2) }, media,
@@ -78,18 +78,13 @@ function fixture(options: { defaultFolder?: boolean } = {}) {
   return {
     base, image, host, service, recovery, events, onFolderReady, openDirectory, state, pick,
     setBusy: (value: boolean) => { busy = value },
+    setSwitching: (value: boolean) => { switching = value },
     pickNothing: () => { picked = null },
     switchTo: (next: number | null) => { userId = next; revision++ },
   }
 }
 
 describe('media storage service', () => {
-  it('keeps the main process copy of the contract identical to the interface contract', () => {
-    expectTypeOf<StorageDomainService>().toEqualTypeOf<contract.StorageDomainService>()
-    expectTypeOf<StorageDomainEvent>().toEqualTypeOf<contract.StorageDomainEvent>()
-    expect(STORAGE_FOLDER_STATES).toEqual(contractStates)
-  })
-
   it('makes the recommended folder by itself, so older works never wait for a choice', async () => {
     const f = fixture({ defaultFolder: true })
     await f.host.onAccountChanged()
@@ -164,6 +159,37 @@ describe('media storage service', () => {
     await vi.waitFor(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'cancelled' } }))
     expect((await f.state()).displayLocation).toContain('甲')
     expect(await f.service.cancelMove()).toMatchObject({ ok: false, error: { code: 'NOTHING_TO_CONTINUE' } })
+  })
+
+  it('stops a move before the account changes, and picks up again when the change does not go through', async () => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
+    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await f.service.chooseFolder({ placeId: (await f.pick('乙')).placeId })
+    expect(f.host.moving()).toBe(true)
+    f.setSwitching(true)
+    await f.host.quiesce()
+    expect(f.host.moving()).toBe(false)
+    expect(await f.service.getState()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    f.setSwitching(false)
+    await f.host.onAccountChanged()
+    expect(await f.state()).toMatchObject({ state: 'ready', displayLocation: expect.stringContaining('甲'), lastMove: { result: 'cancelled' } })
+    f.onFolderReady.mockClear()
+    f.host.resumeWaiting()
+    expect(f.onFolderReady).toHaveBeenCalledExactlyOnceWith(7)
+  })
+
+  it('finishes checking when the account change started halfway through and did not go through', async () => {
+    const f = fixture({ defaultFolder: true })
+    const checking = f.host.onAccountChanged()
+    f.setSwitching(true)
+    await checking
+    f.host.resumeWaiting()
+    expect(f.onFolderReady).not.toHaveBeenCalled()
+    f.setSwitching(false)
+    await f.host.onAccountChanged()
+    expect(await f.state()).toMatchObject({ state: 'ready' })
   })
 
   it('waits for older work to stop and then takes over by itself', async () => {
