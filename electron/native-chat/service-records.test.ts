@@ -65,6 +65,21 @@ describe('conversations after a restart', () => {
     expect(f.resumedIds.at(-1)).toBe('native-' + id)
   })
 
+  it('is all still there when the same customer signs in again after the sign-in ran out', async () => {
+    const approval = { approvalId: 'a', toolName: 'bash', summary: '查看状态', arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'] as const }
+    const history = record([said(1, 'user'), said(1, 'assistant')])
+    const f = fixture({ defaultScript: { requireApproval: approval } }, { history })
+    const id = await f.create()
+    take(await f.send(id))
+    await f.switchTo(null)
+    expect(await f.chat.listConversations()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    await f.switchTo({ ...account, sessionRevision: 9 })
+    expect(take(await f.chat.listConversations()).items).toMatchObject([{ conversationId: id, runState: 'idle' }])
+    expect(await f.read(id)).toMatchObject({ activeTurnId: null, pendingRequest: null, lastStopReason: 'user-stopped' })
+    expect((await f.read(id)).messages.map(message => message.content)).toEqual(['user 1', 'assistant 1'])
+    expect(await f.send(id, 'second')).toMatchObject({ ok: true })
+  })
+
   it('does not show a message twice if it was sent before the older ones were read', async () => {
     const f = fixture(answer)
     const id = await f.create()
