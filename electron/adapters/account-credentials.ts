@@ -3,7 +3,7 @@
 import { randomInt } from 'node:crypto'
 import { normalizeEmailVerificationCode } from '../email-verification-code'
 import { NewApiNetworkError } from '../new-api-client'
-import type { NetworkFailureReason } from '../network-failure'
+import { classifyNetworkFailure, networkFailureCode, type NetworkFailureReason } from '../network-failure'
 import { RealmAccountError } from '../realm-account'
 import { assertAllowedKeys, controlCharPattern, parseCleanString, parseRawPassword, rejectAccount } from './account-scope'
 
@@ -145,7 +145,7 @@ export function resolveResetToken(text: string, origin: string, email: string): 
   }
   if (!tokens.size && !foreignLink) {
     if (resetTokenPattern.test(content)) return content
-    for (const match of content.matchAll(/重置码\s*[:：]?\s*([A-Za-z0-9_-]{4,256})/g)) tokens.add(match[1])
+    for (const match of content.matchAll(/重置码\s{0,8}[:：]?\s{0,8}([A-Za-z0-9_-]{4,256})/g)) tokens.add(match[1])
   }
   if (tokens.size > 1) return rejectAccount('INVALID_INPUT', '粘贴的内容里有多个不同的重置链接，请只复制最新一封邮件中的链接。')
   const [token] = tokens
@@ -204,9 +204,17 @@ export function resolveAccountRefusal(cause: unknown): AccountRefusal | null {
 // 这几种失败时请求根本没送到；其余的服务端可能已经照办，只是回话没到。
 const neverSentReasons: ReadonlySet<NetworkFailureReason> = new Set(['offline', 'dns', 'tls', 'certDate', 'proxy'])
 
+const networkChangedCode = 'ERR_NETWORK_CHANGED'
+
 /** 失败以后，服务端有没有可能其实已经照办了。说不准的一律算有可能。 */
 export function requestMayHaveLanded(cause: unknown): boolean {
-  if (cause instanceof NewApiNetworkError) return !neverSentReasons.has(cause.reason)
-  if (cause instanceof RealmAccountError) return ['TIMEOUT', 'ABORTED', 'STALE', 'UNAVAILABLE', 'PROTOCOL'].includes(cause.code) || (cause.code === 'NETWORK' && cause.cause !== undefined)
+  // 网络切换也归在「没连网」里，可它断的是正在走的请求，对面可能已经收到了。
+  if (cause instanceof NewApiNetworkError) return cause.failureCode === networkChangedCode || !neverSentReasons.has(cause.reason)
+  if (cause instanceof RealmAccountError) {
+    if (cause.code !== 'NETWORK') return ['TIMEOUT', 'ABORTED', 'STALE', 'UNAVAILABLE', 'PROTOCOL'].includes(cause.code)
+    if (cause.cause === undefined) return false
+    const reason = classifyNetworkFailure(cause.cause)
+    return reason === null || networkFailureCode(cause.cause) === networkChangedCode || !neverSentReasons.has(reason)
+  }
   return cause instanceof Error && /HTTP 5\d\d|响应格式异常/.test(cause.message)
 }

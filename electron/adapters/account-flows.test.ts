@@ -29,7 +29,7 @@ interface FakeSession {
   access: string
 }
 
-type Rule = (path: string, body: Record<string, unknown>) => 'lose-reply' | 'never-sent' | Response | undefined
+type Rule = (path: string, body: Record<string, unknown>) => 'lose-reply' | 'never-sent' | 'network-changed' | Response | undefined
 
 function json(body: unknown, status = 200, cookie?: string): Response {
   const response = new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -139,6 +139,7 @@ function createFakeAccountServer() {
     calls.push(`${init?.method ?? 'GET'} ${path}`)
     const verdict = rule(path, body)
     if (verdict instanceof Response) return verdict
+    if (verdict === 'network-changed') throw new Error('net::ERR_NETWORK_CHANGED')
     if (verdict === 'never-sent') throw new Error('net::ERR_NAME_NOT_RESOLVED')
     const reply = answer(init?.method ?? 'GET', url, body, new Headers(init?.headers))
     if (verdict === 'lose-reply') throw new Error('net::ERR_CONNECTION_RESET')
@@ -475,11 +476,129 @@ describe('account flows on the real client and account service', () => {
 
     it('works while signed in, but not for an address that is not this account\'s', async () => {
       const f = await signedIn()
-      await f.service.getProfile()
+      // 没读过资料也要先弄清当前账号的邮箱。
       await expect(f.service.resetPassword({ ...resetInput, email: 'chen@example.com', resetInput: resetToken })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
       expect(f.server.count('POST /api/user/reset')).toBe(0)
       await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
       expect(f.server.user(7).password).toBe('new-password-1')
+    })
+
+    it('stops before using the link when the signed-in address cannot be checked, but not when that login is over', async () => {
+      const f = await signedIn()
+      f.server.setRule(path => path === '/api/user/self' ? 'never-sent' : undefined)
+      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
+      expect(f.server.count('POST /api/user/reset')).toBe(0)
+      const over = await signedIn()
+      let ended = false
+      over.server.setRule(path => {
+        if (path === '/api/user/reset') ended = true
+        return !ended && (path === '/api/user/self' || path === '/api/user/auth/refresh') ? fail('AUTH_SESSION_REVOKED', { code: 'AUTH_SESSION_REVOKED' }, 401) : undefined
+      })
+      await expect(over.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
+    })
+
+    it('keeps waiting for the code when the old login ends meanwhile, without calling it expired', async () => {
+      const f = await signedIn()
+      await f.service.getProfile()
+      f.server.user(7).twoFactor = true
+      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'needs-two-factor' } })
+      f.server.setRule(path => path === '/api/user/self' || path === '/api/user/auth/refresh' ? fail('AUTH_SESSION_REVOKED', { code: 'AUTH_SESSION_REVOKED' }, 401) : undefined)
+      await f.service.getProfile()
+      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: false, expiredNotice: null, pendingTwoFactor: expect.objectContaining({ expiresAt: expect.any(String) }) } })
+      f.server.setRule(() => undefined)
+      await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: true, data: { authenticated: true } })
+      expect(f.server.user(7).password).toBe('new-password-1')
+    })
+
+    it('says the original password is gone however the two-factor step ends', async () => {
+      const ended = { customerMessage: expect.stringContaining('原密码已失效') }
+      const waiting = async () => {
+        const f = fixture()
+        f.server.user(7).twoFactor = true
+        await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'needs-two-factor' } })
+        return f
+      }
+      const left = await waiting()
+      await expect(left.adapter.cancelTwoFactorLogin()).resolves.toMatchObject({ ok: true, data: ended })
+      await expect(left.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED', ...ended } })
+      // 同一个链接再提交一次接着用那串临时密码，不再去换。
+      await expect(left.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'needs-two-factor' } })
+      await expect(left.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: true })
+      expect(left.server.count('POST /api/user/reset')).toBe(1)
+
+      const unsaved = await waiting()
+      unsaved.failVaultWrites(true)
+      await expect(unsaved.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: ended })
+
+      const typo = await waiting()
+      const wrong = await typo.service.submitTwoFactorCode({ twoFactorCode: '000000' })
+      expect(wrong).toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_INVALID_CODE' } })
+      expect(JSON.stringify(wrong)).not.toContain('原密码')
+    })
+
+    it('answers a second click on the code step without calling the first one expired', async () => {
+      const f = fixture()
+      f.server.user(7).twoFactor = true
+      await f.service.resetPassword(resetInput)
+      const [first, second] = await Promise.all([f.service.submitTwoFactorCode({ twoFactorCode: '123456' }), f.service.submitTwoFactorCode({ twoFactorCode: '123456' })])
+      expect(first).toMatchObject({ ok: true, data: { authenticated: true } })
+      expect(second).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+    })
+
+    it('does not ask for a used code again once only the new password was refused', async () => {
+      const f = fixture()
+      f.server.user(7).twoFactor = true
+      f.server.setRule((path, body) => {
+        if (path === '/api/user/self' && body.password !== undefined) return 'lose-reply'
+        return path === '/api/user/login' && body.password === 'new-password-1' ? 'never-sent' : undefined
+      })
+      await f.service.resetPassword(resetInput)
+      await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { code: 'PASSWORD_CHANGE_UNCONFIRMED' } })
+      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { pendingTwoFactor: null } })
+    })
+
+    it('never points back to the original password once the link has been used', async () => {
+      const f = fixture()
+      f.server.setRule((path, body) => path === '/api/user/self' && body.password !== undefined ? fail('no') : undefined)
+      await f.service.resetPassword(resetInput)
+      f.server.setRule((path, body) => path === '/api/user/self' && body.password !== undefined ? 'lose-reply' : undefined)
+      const unknown = await f.service.changePassword({ useResetTemporaryCredential: true, newPassword: 'new-password-1' })
+      expect(unknown).toMatchObject({ ok: false, error: { code: 'PASSWORD_CHANGE_UNCONFIRMED' } })
+      expect(JSON.stringify(unknown)).not.toContain('原密码')
+
+      const switched = fixture()
+      switched.server.setRule(path => path === '/api/user/reset' ? 'network-changed' : undefined)
+      await expect(switched.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: { retryable: false, customerMessage: expect.stringContaining('原密码可能已失效') } })
+    })
+
+    it('still counts the new password as missing after signing in with the temporary one', async () => {
+      const f = fixture()
+      f.server.setRule(path => path === '/api/user/login' ? 'never-sent' : undefined)
+      await f.service.resetPassword(resetInput)
+      f.server.setRule(() => undefined)
+      await expect(f.service.login({ identifier: 'lin@example.com', loginPassword: 'Temp-Password-9' })).resolves.toMatchObject({ ok: true })
+      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { pendingNewPasswordSetup: true } })
+      await expect(f.service.changePassword({ useResetTemporaryCredential: true, newPassword: 'new-password-1' })).resolves.toMatchObject({ ok: true })
+    })
+
+    it('forgets the old password remembered under the user name once it knows whose it is', async () => {
+      const f = fixture()
+      f.remembered.solov = { identifier: 'lin', password: 'old-password-1' }
+      await f.service.resetPassword(resetInput)
+      expect(f.remembered.solov).toBeUndefined()
+      const other = fixture()
+      other.remembered.solov = { identifier: 'chen', password: 'old-password-1' }
+      await other.service.resetPassword(resetInput)
+      expect(other.remembered.solov?.identifier).toBe('chen')
+    })
+
+    it('does not offer an old temporary password after a second reset got no answer', async () => {
+      const f = fixture()
+      f.server.setRule((path, body) => path === '/api/user/self' && body.password !== undefined ? fail('no') : undefined)
+      await f.service.resetPassword(resetInput)
+      f.server.setRule(path => path === '/api/user/reset' ? 'lose-reply' : undefined)
+      await f.service.resetPassword({ ...resetInput, resetInput: 'f'.repeat(32) })
+      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
     })
 
     it('runs one credential operation at a time', async () => {
