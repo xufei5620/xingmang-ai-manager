@@ -92,6 +92,3 @@ export function createUnattendedRateLimiter(options: UnattendedRateLimiterOption
     },
   }
 }
-
-/** 整个软件只用这一份计数。只有用例才自己另建。 */
-export const sharedUnattendedRateLimiter = createUnattendedRateLimiter()
