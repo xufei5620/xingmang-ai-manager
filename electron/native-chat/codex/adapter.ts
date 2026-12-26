@@ -817,7 +817,8 @@ function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
 // The approval itself names no file, so it takes them from this step. The whole
 // list goes on as it is: the service refuses any field that it does not know.
 function readFileChangeTargets(item: Record<string, unknown>): unknown {
-  const known = ['id', 'type', 'status', 'changes']
+  // The released 0.177.4 adds the two times, though its own types do not list them.
+  const known = ['id', 'type', 'status', 'changes', 'startedAtMs', 'completedAtMs']
   if (!Array.isArray(item.changes) || Object.keys(item).some((key) => !known.includes(key))) return null
   return item.changes
 }
