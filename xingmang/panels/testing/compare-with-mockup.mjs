@@ -54,16 +54,24 @@ function freeze() {
 function readTexts() {
   // React 会把“¥”和数字拆成两段文字，合起来再比；页面截完图就扔，改了也没关系。
   document.body.normalize()
+  const firstText = (element) => document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
   const rows = []
   while (walker.nextNode()) {
     const node = walker.currentNode
-    const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim()
-    const parent = node.parentElement
+    const whole = document.createRange()
+    whole.selectNodeContents(node)
+    let parent = node.parentElement
+    // 界面稿给中文引号单独包了一层 .cq，一句话成了三段；真实界面靠字体画，还是一段。合回一段再比。
+    const line = parent?.closest('.cq')?.parentElement ?? parent
+    if (line && [...line.children].some((child) => child.matches('.cq')) && [...line.children].every((child) => child.matches('.cq'))) {
+      if (node !== firstText(line)) continue
+      parent = line
+      whole.selectNodeContents(line)
+    }
+    const text = whole.toString().replace(/\s+/g, ' ').trim()
     if (!text || !parent || parent.closest('script,style')) continue
-    const range = document.createRange()
-    range.selectNodeContents(node)
-    const box = range.getBoundingClientRect()
+    const box = whole.getBoundingClientRect()
     if (box.width < 1 || box.height < 1 || box.top >= innerHeight || box.left >= innerWidth || box.bottom <= 0) continue
     const style = getComputedStyle(parent)
     if (style.visibility === 'hidden') continue
