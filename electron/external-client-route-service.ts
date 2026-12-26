@@ -501,12 +501,32 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   function getLastExternalClients(): ExternalClientStatus[] | null {
     return latestExternalClients
   }
-  async function installExternalClient(tool: ExternalToolId, target: RendererMessageTarget, request?: DesktopAppUpdateRequest): Promise<ExternalClientStatus> {
-    function forward(event: ExternalClientInstallProgress) {
+  function installProgressFor(target: RendererMessageTarget) {
+    return (event: ExternalClientInstallProgress) => {
       if (!target.isDestroyed()) {
         try { target.send('external-clients:install-progress', event) } catch { /* Installation continues if the renderer exits. */ }
       }
     }
+  }
+  // 工作台只装应用。经典入口还会放 Claude Code 和工作区、读取配置并更新首页快照，不能借用。
+  async function installWorkbenchClaudeDesktop(
+    target: RendererMessageTarget,
+    assertInstallAllowed: () => void | Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const status = await externalClientRuntime.install('claudeDesktop', installProgressFor(target), {
+      assertInstallAllowed,
+      signal,
+      assertInstallCurrent() {
+        if (target.isDestroyed()) throw new Error('安装条件已变化，请重新检测工具。')
+      },
+    })
+    if (status.tool !== 'claudeDesktop' || !status.installed || !status.path || status.detectionError !== null) {
+      throw new Error('无法确认 Claude Desktop 是否安装成功，请重新检测')
+    }
+  }
+  async function installExternalClient(tool: ExternalToolId, target: RendererMessageTarget, request?: DesktopAppUpdateRequest): Promise<ExternalClientStatus> {
+    const forward = installProgressFor(target)
     const status = await (request ? externalClientRuntime.install(tool, forward, request) : externalClientRuntime.install(tool, forward))
     // 装好或更新好 Claude Desktop 就在后台把它的工作区下好，不等客户点进 Cowork（yoyo 2026-11-20）；Mac 上连它要的
     // Claude Code 一起放好，客户装完从启动台直接开也能用。
@@ -1322,6 +1342,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     cachedExternalClients,
     getLastExternalClients,
     installExternalClient,
+    installWorkbenchClaudeDesktop,
     cancelExternalClientInstall,
     launchExternalClient,
     checkExternalClientConnection,

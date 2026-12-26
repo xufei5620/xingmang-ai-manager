@@ -1349,6 +1349,8 @@ export async function runCommand(
   const ownProcessGroup = processPlatform !== 'win32' && groupSignal !== undefined
 
   return await new Promise<CommandResult>((resolve, reject) => {
+    // Resolution and trust checks can yield. Killing a process after spawn cannot undo its side effects.
+    if (options.signal?.aborted) throw immediateError('ABORTED', spec, options)
     let child: ReturnType<typeof spawn>
     try {
       child = spawnProcess(resolvedSpec.executable, [...resolvedSpec.argv], {

@@ -26,6 +26,8 @@ export interface GrokStableVersionFetchOptions {
   timeoutMs?: number
   /** 安装取消时终止当前请求。开机探测放弃结果用 abandonedSignal，仍允许当前请求完成。 */
   signal?: AbortSignal
+  /** 仅安装时提供，读取版本号时也要能发现账号或窗口已失效。 */
+  assertCurrent?: () => void
   /**
    * 置位表示这次查询的结果已经没人要了（例如整批最新版探测的预算到点了）。手里那次
    * 请求照旧跑完，它还可能给缓存留下有用的结果；但不再往备用源发新的请求——否则一次
@@ -83,7 +85,7 @@ export function resolveGrokNamedVersion(requested: string | null | undefined): s
   return wanted
 }
 
-async function readBoundedText(response: Response, signal: AbortSignal): Promise<string> {
+async function readBoundedText(response: Response, signal: AbortSignal, assertCurrent?: () => void): Promise<string> {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
   const declaredLength = response.headers.get('content-length')
   if (!response.ok || contentType !== 'text/plain' || (declaredLength !== null && !/^\d+$/.test(declaredLength))) {
@@ -93,7 +95,7 @@ async function readBoundedText(response: Response, signal: AbortSignal): Promise
     throw new Error('Grok 版本响应 Content-Length 无效')
   }
   const bytes = await readBoundedResponseBytes(response, maximumResponseBytes, 'Grok 版本', {
-    oversizeMessage: 'Grok 版本响应超过 1 KiB 安全上限', guard: { signal },
+    oversizeMessage: 'Grok 版本响应超过 1 KiB 安全上限', guard: { signal, onChunk: assertCurrent },
   })
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
 }
@@ -110,6 +112,7 @@ async function fetchSource(
   fetchImpl: GrokVersionFetch,
   timeoutMs: number,
   cancel?: AbortSignal,
+  assertCurrent?: () => void,
 ): Promise<GrokStableVersionResult> {
   const controller = new AbortController()
   const signal = cancel ? AbortSignal.any([controller.signal, cancel]) : controller.signal
@@ -131,7 +134,7 @@ async function fetchSource(
         bypass: 'Grok 版本服务绕过了受限重定向策略',
       },
     })
-    const version = parseGrokStableVersion(await readBoundedText(response, signal))
+    const version = parseGrokStableVersion(await readBoundedText(response, signal, assertCurrent))
     if (!version) throw new Error('Grok 版本服务返回了无效版本文本')
     return { version, sourceUrl: url.href }
   } finally {
@@ -150,7 +153,7 @@ export async function fetchGrokStableVersion(
   const errors: string[] = []
   for (const sourceUrl of grokStableVersionUrls) {
     try {
-      return await fetchSource(sourceUrl, fetchImpl, timeoutMs, options.signal)
+      return await fetchSource(sourceUrl, fetchImpl, timeoutMs, options.signal, options.assertCurrent)
     } catch (error) {
       options.signal?.throwIfAborted()
       errors.push(`${new URL(sourceUrl).hostname}：${fetchErrorMessage(error)}`)

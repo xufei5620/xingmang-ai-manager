@@ -20,6 +20,7 @@ import {
   AntigravityElevatedSessionError,
   antigravityInstallQueueKey,
   buildAntigravityDesktopWindowsProcessScript,
+  buildAntigravityWindowsInstallProcessScript,
   createAntigravityService,
   isAntigravityEnvironmentCurrent,
   isAntigravitySupported,
@@ -210,6 +211,14 @@ function harness(options: HarnessOptions = {}): Harness {
       if (spec.executable.endsWith('powershell.exe')) {
         if (options.runningWindows === 'probe-fails') throw new Error('PowerShell 超时')
         const listed = (options.runningWindows ?? []).map((entry) => typeof entry === 'string' ? windowsProcess(entry, 0) : entry)
+        // 新装前的脚本只枚举同名进程的 PID。桌面接入的脚本才返回路径和启动时间。
+        const script = Buffer.from(spec.argv.at(-1)!, 'base64').toString('utf16le')
+        for (const target of ['cli', 'desktop'] as const) {
+          if (script !== buildAntigravityWindowsInstallProcessScript(target)) continue
+          const name = target === 'cli' ? 'agy.exe' : 'antigravity.exe'
+          const pids = listed.filter(entry => entry.path.split(/[\\/]/).at(-1)?.toLowerCase() === name).map((_, i) => i + 1)
+          return commandResult(spec, JSON.stringify(pids))
+        }
         return commandResult(spec, JSON.stringify(listed))
       }
       if (spec.executable === '/usr/bin/codesign') {
@@ -307,6 +316,17 @@ describe('antigravity-service pure helpers', () => {
     expect(antigravityDesktopMacCandidates(macHome)).toEqual([macBundle, '/Users/yoyo/Applications/Antigravity.app'])
   })
 
+  it.each([['cli', 'agy'], ['desktop', 'Antigravity']] as const)('checks every Windows %s process by name before installing, even without a path', (target, name) => {
+    const script = buildAntigravityWindowsInstallProcessScript(target)
+    const lines = script.split('\n')
+    expect(lines[0]).toBe(powerShellUtf8OutputStatement)
+    expect(lines[1]).toMatch(/^Import-Module -Name 'Microsoft\.PowerShell\.Utility', 'Microsoft\.PowerShell\.Management'/)
+    expect(lines[2]).toBe("$ErrorActionPreference = 'Stop'")
+    expect(lines[3]).toContain(`Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -eq '${name}' }`)
+    expect(script.endsWith(buildPowerShellJsonOutputStatements('ConvertTo-Json -InputObject @($found) -Compress').join('\n'))).toBe(true)
+    expect(script).not.toMatch(/\$_.Path|pscustomobject|Add-Type|\[Environment\]::/i)
+  })
+
   it('lists running Windows apps in a way constrained language mode and a narrowed module path still run', () => {
     const script = buildAntigravityDesktopWindowsProcessScript()
     const lines = script.split('\n')
@@ -371,6 +391,109 @@ describe('createAntigravityService inspect', () => {
     expect(read).not.toHaveBeenCalled()
   })
 
+  it('inspects the installed workbench targets without migrating old settings or signing a key', async () => {
+    const hasWindowsEnvironment = vi.fn(async () => true)
+    const h = harness({
+      files: [windowsCli, windowsDesktop],
+      stored: writtenEnvironment,
+      legacy: writtenEnvironment,
+      overrides: {
+        hasWindowsEnvironment,
+        accountOwner: () => 'solov:7',
+        cachedAccountKeys: async () => [managedKey.key],
+      },
+    })
+    const current = { installation: 'installed', configuration: 'xingmang', officialCredentials: 'unknown' }
+    await expect(h.service.inspectForWorkbench()).resolves.toEqual({ cli: current, desktop: current })
+    expect(hasWindowsEnvironment).not.toHaveBeenCalled()
+    expect(h.legacyClears).toEqual([])
+    expect(h.writes).toEqual([])
+    expect(h.queueKeys).toEqual([])
+    expect(h.commands).toEqual([])
+    expect(h.deps.fetch).not.toHaveBeenCalled()
+  })
+
+  it('never interprets a matching URL or a missing key cache as an account match', async () => {
+    for (const keys of [undefined, async () => [], async () => ['another-account']]) {
+      const h = harness({
+        files: [windowsCli], stored: writtenEnvironment,
+        overrides: { accountOwner: () => 'solov:7', cachedAccountKeys: keys },
+      })
+      const status = await h.service.inspectForWorkbench()
+      expect(status.cli).toEqual({ installation: 'installed', configuration: 'unknown', officialCredentials: 'unknown' })
+      expect(status.desktop.installation).toBe('not-detected')
+    }
+  })
+
+  it('reads settings for a PATH-only agy without giving an absent desktop an account source', async () => {
+    const readSettingsFile = vi.fn(async () => writtenEnvironment)
+    const h = harness({ overrides: {
+      readSettingsFile, accountOwner: () => 'solov:7', cachedAccountKeys: async () => [managedKey.key],
+    } })
+    const absent = { installation: 'not-detected', configuration: 'unknown', officialCredentials: 'unknown' }
+    await expect(h.service.inspectForWorkbench()).resolves.toEqual({ cli: absent, desktop: absent })
+    expect(readSettingsFile).not.toHaveBeenCalled()
+    await expect(h.service.inspectForWorkbench({ cliOnPath: true })).resolves.toEqual({
+      cli: { installation: 'installed', configuration: 'xingmang', officialCredentials: 'unknown' },
+      desktop: absent,
+    })
+    expect(readSettingsFile).toHaveBeenCalledOnce()
+    expect(h.writes).toEqual([])
+    expect(h.legacyClears).toEqual([])
+    expect(h.deps.fetch).not.toHaveBeenCalled()
+  })
+
+  it('reports configuration only on the installed Antigravity surface', async () => {
+    for (const file of [windowsCli, windowsDesktop]) {
+      const h = harness({ files: [file], overrides: { accountSource: () => 'official' } })
+      const { cli, desktop } = await h.service.inspectForWorkbench()
+      expect(cli.configuration).toBe(file === windowsCli ? 'official' : 'unknown')
+      expect(desktop.configuration).toBe(file === windowsDesktop ? 'official' : 'unknown')
+    }
+  })
+
+  it('separates official selection, external settings, read errors and permission failures', async () => {
+    const official = harness({ files: [windowsDesktop], overrides: { accountSource: () => 'official' } })
+    expect((await official.service.inspectForWorkbench()).desktop).toEqual({
+      installation: 'installed', configuration: 'official', officialCredentials: 'unknown',
+    })
+    const other = harness({ files: [windowsCli], stored: { AGY_LLM_GATEWAY_URL: 'https://example.net' } })
+    expect((await other.service.inspectForWorkbench()).cli.configuration).toBe('custom')
+    const failure = harness({
+      readFails: true,
+      overrides: { isPlainFile(file) {
+        if (file === windowsDesktop) throw new Error('refused')
+        return file === windowsCli
+      } },
+    })
+    const result = await failure.service.inspectForWorkbench()
+    expect(result.desktop.installation).toBe('failed')
+    expect(result.cli).toEqual({ installation: 'installed', configuration: 'unknown', officialCredentials: 'unknown' })
+  })
+
+  it('does not inspect user settings in unsupported or elevated sessions', async () => {
+    const readSettingsFile = vi.fn(async () => ({}))
+    const linux = harness({ platform: 'linux', overrides: { readSettingsFile } })
+    const elevated = harness({ executionMode: 'trusted-only', files: [windowsDesktop], overrides: { readSettingsFile } })
+    expect((await linux.service.inspectForWorkbench()).cli.installation).toBe('unsupported')
+    expect((await elevated.service.inspectForWorkbench()).desktop.installation).toBe('failed')
+    expect((await linux.service.inspectForWorkbench({ cliOnPath: true })).cli.installation).toBe('unsupported')
+    expect((await elevated.service.inspectForWorkbench({ cliOnPath: true })).cli.installation).toBe('failed')
+    expect(readSettingsFile).not.toHaveBeenCalled()
+  })
+
+  it('requires a verified Mac app bundle even if the Antigravity directory exists', async () => {
+    const failed = harness({
+      platform: 'darwin', directories: [macBundle], files: [macExecutable],
+      overrides: { runCommand: async () => { throw new Error('cannot verify') } },
+    })
+    expect((await failed.service.inspectForWorkbench()).desktop.installation).toBe('failed')
+    const verified = harness({ platform: 'darwin', directories: [macBundle], files: [macExecutable] })
+    expect((await verified.service.inspectForWorkbench()).desktop.installation).toBe('installed')
+    expect(verified.commands.map(({ spec }) => spec.executable)).toEqual(['/usr/bin/codesign', '/usr/bin/plutil'])
+    expect(verified.launches).toEqual([])
+  })
+
   it('finds both Windows installs and current settings', async () => {
     const { service } = harness({ files: [windowsCli, windowsDesktop], stored: writtenEnvironment })
     await expect(service.inspect()).resolves.toEqual({ supported: true, cliInstalled: true, desktopInstalled: true, configured: true })
@@ -387,6 +510,480 @@ describe('createAntigravityService inspect', () => {
       platform: 'darwin', directories: ['/Users/yoyo/Applications/Antigravity.app'], stored: { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc' },
     })
     await expect(service.inspect()).resolves.toEqual({ supported: true, cliInstalled: false, desktopInstalled: true, configured: false })
+  })
+})
+
+describe('createAntigravityService workbench download cancellation', () => {
+  it.each([
+    ['win32', 'cli'], ['darwin', 'cli'], ['win32', 'desktop'], ['darwin', 'desktop'],
+  ] as const)('combines the request and shutdown signals and rechecks eligibility on %s %s', async (platform, target) => {
+    const request = new AbortController()
+    const stopped = new Error('窗口已关闭')
+    const gate = vi.fn(async () => undefined)
+    async function attempt({ signal, beforeDownload }: { signal?: AbortSignal, beforeDownload?: () => Promise<void> }): Promise<never> {
+      const prior = gate.mock.calls.length
+      await beforeDownload!()
+      expect(gate.mock.calls.length).toBeGreaterThan(prior)
+      expect(signal?.aborted).toBe(false)
+      request.abort(stopped)
+      signal?.throwIfAborted()
+      throw new Error('the download was not cancelled')
+    }
+    const h = harness({
+      platform, macProcesses: '1 /sbin/launchd\n',
+      overrides: { installCli: attempt, installDesktopWindows: attempt, installDesktopMac: attempt },
+    })
+    await expect(h.service.installForWorkbench(target, gate, undefined, vi.fn(), request.signal)).rejects.toBe(stopped)
+    expect(h.settingsWrites).toBe(0)
+    expect(h.profiles).toBe(0)
+  })
+
+  it('uses the light download check for individual requests and retains full checks before placement', async () => {
+    const checkInstall = vi.fn()
+    const checkDownload = vi.fn()
+    const stopped = new Error('停止测试')
+    const h = harness({ overrides: {
+      installCli: async ({ beforeDownload, beforeNewInstall }) => {
+        expect(checkInstall).toHaveBeenCalledTimes(2)
+        await beforeDownload!()
+        expect(checkDownload).toHaveBeenCalledOnce()
+        expect(checkInstall).toHaveBeenCalledTimes(2)
+        await beforeNewInstall!()
+        expect(checkInstall).toHaveBeenCalledTimes(4)
+        throw stopped
+      },
+    } })
+    await expect(h.service.installForWorkbench('cli', checkInstall, undefined, vi.fn(), undefined, checkDownload)).rejects.toBe(stopped)
+  })
+
+  it('releases a cancelled request without waiting for a stalled eligibility check', async () => {
+    const request = new AbortController()
+    const stopped = new Error('窗口已关闭')
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const h = harness()
+    const pending = h.service.installForWorkbench('desktop', () => gate, undefined, undefined, request.signal)
+    request.abort(stopped)
+    const result = await Promise.race([pending.catch(error => error), new Promise(resolve => setImmediate(resolve))])
+    release()
+    expect(result).toBe(stopped)
+    expect(h.commands).toEqual([])
+    expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+  })
+
+  it('propagates workbench cancellation to the Mac desktop unpacker', async () => {
+    const request = new AbortController()
+    const stopped = new Error('窗口已关闭')
+    const h = harness({
+      platform: 'darwin', macProcesses: '1 /sbin/launchd\n',
+      overrides: {
+        installDesktopMac: async ({ runProcess }) => {
+          await runProcess({ executable: '/usr/bin/tar', argv: [], timeoutMs: 1000 })
+          throw new Error('the unpacker did not stop')
+        },
+        runCommand: async (spec, options) => {
+          if (spec.executable === '/usr/bin/tar') {
+            request.abort(stopped)
+            options?.signal?.throwIfAborted()
+          }
+          return commandResult(spec, '1 /sbin/launchd\n')
+        },
+      },
+    })
+    await expect(h.service.installForWorkbench('desktop', vi.fn(), undefined, vi.fn(), request.signal)).rejects.toBe(stopped)
+  })
+
+  it('removes a cancelled request while queued and never reuses its signal for a different request', async () => {
+    const request = new AbortController()
+    const stopped = new Error('登录状态已变化')
+    const gate = vi.fn()
+    const h = harness({ overrides: {
+      enqueue: (_key, _task, options) => new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true })
+      }),
+    } })
+    const first = h.service.installForWorkbench('cli', gate, undefined, undefined, request.signal)
+    const other = h.service.installForWorkbench('cli', gate, undefined, undefined, new AbortController().signal)
+    request.abort(stopped)
+    h.service.dispose()
+    await expect(Promise.allSettled([first, other])).resolves.toMatchObject([
+      { status: 'rejected', reason: stopped },
+      { status: 'rejected', reason: new Error('Antigravity 正在安装，请稍后重新检测') },
+    ])
+    expect(gate).not.toHaveBeenCalled()
+  })
+})
+
+describe('createAntigravityService workbench install', () => {
+  it('waits for the Mac agy profile only after a new install, without opening or configuring it', async () => {
+    let installed = false
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const profile = vi.fn(async () => { await held; return 'added' as const })
+    const h = harness({
+      platform: 'darwin', macProcesses: '1 /sbin/launchd\n',
+      overrides: {
+        isPlainFile: (file) => installed && file === macCli,
+        installCli: async () => {
+          installed = true
+          return { version: '1', executablePath: macCli, source: 'bucket' }
+        },
+        ensureMacosShellProfile: profile,
+      },
+    })
+    // The pre-install check rejects a command that now exists, including the copy we just placed.
+    const fresh = () => { if (installed) throw new Error('已检测到 Antigravity 命令行') }
+    const current = vi.fn()
+    const eligible = vi.fn(async () => {})
+    let done = false
+    const job = h.service.installForWorkbench('cli', fresh, undefined, current, undefined, eligible).then(() => { done = true })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    try {
+      expect(profile).toHaveBeenCalledOnce()
+      expect(eligible).toHaveBeenCalledBefore(profile)
+      expect(current).toHaveBeenCalledBefore(profile)
+      expect(done).toBe(false)
+    } finally {
+      release()
+      await job
+    }
+    await h.service.installForWorkbench('cli', () => undefined)
+    expect(profile).toHaveBeenCalledOnce()
+    expect(h.settingsWrites).toBe(0)
+    expect([...h.writes, ...h.launches, ...h.macTerminals]).toEqual([])
+    expect(h.deps.fetch).not.toHaveBeenCalled()
+  })
+
+  it.each(['lease', 'eligibility'])('does not touch the Mac profile after the new agy install loses its %s', async (reason) => {
+    let installed = false
+    const h = harness({
+      platform: 'darwin', macProcesses: '1 /sbin/launchd\n',
+      overrides: {
+        isPlainFile: (file) => installed && file === macCli,
+        installCli: async () => {
+          installed = true
+          return { version: '1', executablePath: macCli, source: 'bucket' }
+        },
+      },
+    })
+    const current = () => { if (installed && reason === 'lease') throw new Error('登录状态已变化') }
+    const eligible = vi.fn(async () => { if (installed && reason === 'eligibility') throw new Error('已停用') })
+    const job = h.service.installForWorkbench('cli', () => undefined, undefined, current, undefined, eligible)
+    await expect(job).rejects.toThrow(reason === 'lease' ? '登录状态已变化' : '已停用')
+    if (reason === 'lease') expect(eligible).not.toHaveBeenCalled()
+    expect(h.profiles).toBe(0)
+    expect(h.settingsWrites).toBe(0)
+  })
+
+  it('keeps the synchronous workbench policy bound to each queued install', async () => {
+    const h = harness({ files: [windowsDesktop] })
+    const gate = vi.fn()
+    const current = vi.fn()
+    const pending = h.service.installForWorkbench('desktop', gate, undefined, current)
+    expect(h.service.installForWorkbench('desktop', gate, undefined, current)).toBe(pending)
+    await expect(h.service.installForWorkbench('desktop', gate, undefined, vi.fn())).rejects.toThrow('正在安装')
+    await expect(pending).resolves.toMatchObject({ installation: 'installed' })
+  })
+
+  it('checks the current session at the last Mac bundle placement boundary', async () => {
+    let current = true
+    const h = harness({
+      platform: 'darwin', macProcesses: '1 /sbin/launchd\n',
+      overrides: {
+        installDesktopMac: async ({ beforeNewInstall, assertNewInstallCurrent }) => {
+          await beforeNewInstall!()
+          current = false
+          assertNewInstallCurrent!()
+          throw new Error('must stop before placing the bundle')
+        },
+      },
+    })
+    await expect(h.service.installForWorkbench('desktop', () => undefined, undefined, () => {
+      if (!current) throw new Error('登录状态已变化')
+    })).rejects.toThrow('登录状态已变化')
+    expect(h.settingsWrites).toBe(0)
+  })
+
+  for (const target of ['cli', 'desktop'] as const) {
+    it(`rechecks all ${target} processes after hashing, then checks the session without another await`, async () => {
+      const running: string[] = []
+      let revoked = false
+      async function attempt({ beforeNewInstall, assertStoppedForNewInstall, assertNewInstallCurrent }: {
+        beforeNewInstall?(): Promise<void>
+        assertStoppedForNewInstall?(): Promise<void>
+        assertNewInstallCurrent?(): void
+      }): Promise<never> {
+        await beforeNewInstall!()
+        if (!revoked) running.push(target === 'cli' ? 'D:\\other\\agy.exe' : 'D:\\other\\Antigravity.exe')
+        await assertStoppedForNewInstall!()
+        assertNewInstallCurrent!()
+        throw new Error('must stop before handing over the file')
+      }
+      const h = harness({ runningWindows: running, overrides: { installCli: attempt, installDesktopWindows: attempt } })
+      const gate = vi.fn(async () => undefined)
+      const current = () => { if (revoked) throw new Error('登录状态已变化') }
+      await expect(h.service.installForWorkbench(target, gate, undefined, current)).rejects.toThrow('正在运行')
+      expect(h.commands).toHaveLength(3)
+      for (const { spec, options } of h.commands) {
+        expect(options).toMatchObject({ trustedOnly: true, windowsHide: true })
+        expect(spec.argv.at(-2)).toBe('-EncodedCommand')
+        expect(Buffer.from(spec.argv.at(-1)!, 'base64').toString('utf16le')).toBe(buildAntigravityWindowsInstallProcessScript(target))
+      }
+      running.length = 0
+      revoked = true
+      await expect(h.service.installForWorkbench(target, gate, undefined, current)).rejects.toThrow('登录状态已变化')
+      expect(h.settingsWrites).toBe(0)
+    })
+
+    it(`installs only the requested ${target} once, without opening, migrating or provisioning it`, async () => {
+      const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+      const gate = vi.fn(async () => undefined)
+      const hasWindowsEnvironment = vi.fn(async () => true)
+      const sign = vi.fn(resolveKey)
+      let installed: string | undefined
+      const h = harness({
+        legacy: writtenEnvironment,
+        overrides: {
+          accountOwner: () => 'solov:7', hasWindowsEnvironment,
+          enqueue: (key, task, options) => queue.enqueue(key, task, options),
+          isPlainFile: (file) => file === installed,
+          installCli: vi.fn(async ({ beforeNewInstall }) => {
+            await beforeNewInstall!()
+            installed = windowsCli
+            return { version: '1', executablePath: windowsCli, source: 'bucket' as const }
+          }),
+          installDesktopWindows: vi.fn(async ({ beforeNewInstall }) => {
+            await beforeNewInstall!()
+            installed = windowsDesktop
+            return { version: '1', executablePath: windowsDesktop }
+          }),
+        },
+      })
+      h.service.bindFollowKey(sign)
+      const progress: AntigravityProgress[] = []
+      const first = h.service.installForWorkbench(target, gate, (event) => progress.push(event))
+      expect(h.service.installForWorkbench(target, gate)).toBe(first)
+      const state = { installation: 'installed', configuration: 'missing', officialCredentials: 'unknown' }
+      await expect(first).resolves.toEqual(state)
+      expect(gate).toHaveBeenCalledTimes(4)
+      await expect(h.service.installForWorkbench(target, gate)).resolves.toEqual(state)
+      expect(h.deps.installCli).toHaveBeenCalledTimes(target === 'cli' ? 1 : 0)
+      expect(h.deps.installDesktopWindows).toHaveBeenCalledTimes(target === 'desktop' ? 1 : 0)
+      expect(progress.some((event) => event.phase === 'configuring')).toBe(false)
+      expect(hasWindowsEnvironment).not.toHaveBeenCalled()
+      expect(sign).not.toHaveBeenCalled()
+      expect(h.settingsWrites).toBe(0)
+      expect([...h.writes, ...h.legacyClears, ...h.launches, ...h.windowsTerminals]).toEqual([])
+      expect(h.deps.fetch).not.toHaveBeenCalled()
+    })
+
+    it(`stops the ${target} install for running or unknown processes, failed detection or a disabled feature`, async () => {
+      for (const runningWindows of [[target === 'cli' ? windowsCli : windowsDesktop], 'probe-fails'] as const) {
+        const h = harness({ runningWindows: runningWindows === 'probe-fails' ? runningWindows : [...runningWindows] })
+        await expect(h.service.installForWorkbench(target, () => undefined)).rejects.toThrow(/运行/)
+        expect(h.deps.installCli).not.toHaveBeenCalled()
+        expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+      }
+      const failed = harness({ overrides: { isPlainFile: () => { throw new Error('denied') } } })
+      await expect(failed.service.installForWorkbench(target, () => undefined)).rejects.toThrow('检测')
+      expect(failed.commands).toEqual([])
+      const disabled = harness()
+      await expect(disabled.service.installForWorkbench(target, () => { throw new Error('已停用') })).rejects.toThrow('已停用')
+      expect(disabled.deps.installCli).not.toHaveBeenCalled()
+      expect(disabled.deps.installDesktopWindows).not.toHaveBeenCalled()
+    })
+  }
+
+  it('checks for late changes after queueing and again before the desktop installer starts', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    let release!: () => void
+    const blocker = queue.enqueue('runtime:node', () => new Promise<void>((resolve) => { release = resolve }))
+    let present = false
+    const h = harness({ overrides: {
+      enqueue: (key, task, options) => queue.enqueue(key, task, options),
+      isPlainFile: (file) => present && file === windowsDesktop,
+      installDesktopWindows: vi.fn(async ({ beforeNewInstall }) => {
+        present = true
+        await beforeNewInstall!()
+        throw new Error('the installer must not run')
+      }),
+    } })
+    const gate = vi.fn(async () => undefined)
+    const pending = h.service.installForWorkbench('desktop', gate)
+    expect(queue.snapshot().pendingKeys).toEqual([antigravityInstallQueueKey('desktop')])
+    present = true
+    release()
+    await blocker
+    await expect(pending).resolves.toMatchObject({ installation: 'installed' })
+    expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+    present = false
+    await expect(h.service.installForWorkbench('desktop', gate)).rejects.toThrow('已安装')
+    expect(h.settingsWrites).toBe(0)
+  })
+
+  it('refuses unsupported, elevated, invalid and cancelled requests without an installer', async () => {
+    const gate = vi.fn(async () => undefined)
+    const linux = harness({ platform: 'linux' })
+    const elevated = harness({ executionMode: 'trusted-only' })
+    await expect(linux.service.installForWorkbench('desktop', gate)).rejects.toThrow('不支持')
+    await expect(elevated.service.installForWorkbench('cli', gate)).rejects.toBeInstanceOf(AntigravityElevatedSessionError)
+    const h = harness()
+    // @ts-expect-error the runtime must reject unknown tool names too
+    await expect(h.service.installForWorkbench('gemini', gate)).rejects.toThrow('未知')
+    // @ts-expect-error do not permit a main-process caller to omit the workbench policy
+    await expect(h.service.installForWorkbench('cli')).rejects.toThrow('无法确认安装资格')
+    h.service.dispose()
+    await expect(h.service.installForWorkbench('desktop', gate)).rejects.toThrow('正在退出')
+    expect(gate).not.toHaveBeenCalled()
+    expect([...linux.queueKeys, ...elevated.queueKeys, ...h.queueKeys]).toEqual([])
+  })
+
+  it('never writes a Mac shell profile and does not claim a successful install before a fresh probe', async () => {
+    const h = harness({ platform: 'darwin', macProcesses: '1 /sbin/launchd\n' })
+    await expect(h.service.installForWorkbench('cli', () => undefined)).rejects.toThrow('未能确认')
+    expect(h.deps.installCli).toHaveBeenCalledOnce()
+    expect(h.profiles).toBe(0)
+    expect(h.settingsWrites).toBe(0)
+    expect(h.macTerminals).toEqual([])
+  })
+
+  it('never merges a classic install or another authorization with a queued workbench installation', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    let release!: () => void
+    const blocker = queue.enqueue('runtime:git', () => new Promise<void>((resolve) => { release = resolve }))
+    const sign = vi.fn(resolveKey)
+    const gate = vi.fn()
+    const h = harness({ overrides: { enqueue: (key, task, options) => queue.enqueue(key, task, options) } })
+    const progress: AntigravityProgress[] = []
+    const pending = h.service.installForWorkbench('desktop', gate, (event) => progress.push(event))
+    await expect(h.service.install('desktop', sign)).rejects.toThrow('正在安装')
+    const otherGate = vi.fn()
+    const other = h.service.installForWorkbench('desktop', otherGate)
+    expect(other).not.toBe(pending)
+    await expect(other).rejects.toThrow('正在安装')
+    expect(otherGate).not.toHaveBeenCalled()
+    expect(progress.map((event) => event.phase)).toEqual(['queued'])
+    h.service.dispose()
+    await expect(pending).rejects.toThrow('正在退出')
+    release()
+    await blocker
+    expect(gate).not.toHaveBeenCalled()
+    expect(sign).not.toHaveBeenCalled()
+    expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+    expect(h.settingsWrites).toBe(0)
+  })
+
+  it('reserves the workbench policy before the real queue synchronously notifies listeners', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    const h = harness({ files: [windowsDesktop], overrides: {
+      enqueue: (key, task, options) => queue.enqueue(key, task, options),
+    } })
+    const gate = vi.fn()
+    const otherGate = vi.fn()
+    const sign = vi.fn(resolveKey)
+    let classic!: ReturnType<typeof h.service.install>
+    let other!: ReturnType<typeof h.service.installForWorkbench>
+    let duplicate!: ReturnType<typeof h.service.installForWorkbench>
+    const unsubscribe = queue.onChange(() => {
+      unsubscribe()
+      classic = h.service.install('desktop', sign)
+      other = h.service.installForWorkbench('desktop', otherGate)
+      duplicate = h.service.installForWorkbench('desktop', gate)
+    })
+    const started = h.service.installForWorkbench('desktop', gate)
+    const [classicResult, otherResult] = await Promise.allSettled([classic, other, duplicate])
+    expect(classicResult).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('正在安装') }) })
+    expect(otherResult).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('正在安装') }) })
+    expect(duplicate).toBe(started)
+    await expect(started).resolves.toMatchObject({ installation: 'installed' })
+    expect(otherGate).not.toHaveBeenCalled()
+    expect(sign).not.toHaveBeenCalled()
+    expect(h.settingsWrites).toBe(0)
+    expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+  })
+
+  it('reserves the classic policy before the real queue synchronously notifies listeners', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    const h = harness({ files: [windowsDesktop], overrides: {
+      accountSource: () => 'official',
+      enqueue: (key, task, options) => queue.enqueue(key, task, options),
+    } })
+    const gate = vi.fn()
+    let nested!: ReturnType<typeof h.service.installForWorkbench>
+    const unsubscribe = queue.onChange(() => {
+      unsubscribe()
+      nested = h.service.installForWorkbench('desktop', gate)
+    })
+    const started = h.service.install('desktop', resolveKey)
+    await expect(nested).rejects.toThrow('正在安装')
+    await started
+    expect(gate).not.toHaveBeenCalled()
+    expect(h.deps.installDesktopWindows).toHaveBeenCalledOnce()
+  })
+
+  it('does not reuse a classic installation even with an otherwise valid workbench request', async () => {
+    const h = harness({ files: [windowsDesktop], overrides: { accountSource: () => 'official' } })
+    const classic = h.service.install('desktop', resolveKey)
+    const gate = vi.fn()
+    await expect(h.service.installForWorkbench('desktop', gate)).rejects.toThrow('正在安装')
+    await classic
+    expect(gate).not.toHaveBeenCalled()
+    expect(h.deps.installDesktopWindows).toHaveBeenCalledOnce()
+  })
+
+  it('checks for revoked authorization after each asynchronous process probe', async () => {
+    for (const revokeAt of [1, 2]) {
+      let probes = 0
+      const h = harness({ overrides: {
+        runCommand: async (spec) => {
+          probes += 1
+          return commandResult(spec, '[]')
+        },
+        installCli: vi.fn(async ({ beforeNewInstall }) => {
+          await beforeNewInstall!()
+          throw new Error('must stop before publication')
+        }),
+      } })
+      const gate = () => { if (probes >= revokeAt) throw new Error('登录状态已变化') }
+      await expect(h.service.installForWorkbench('cli', gate)).rejects.toThrow('登录状态已变化')
+      expect(h.deps.installCli).toHaveBeenCalledTimes(revokeAt - 1)
+      expect(h.settingsWrites).toBe(0)
+    }
+  })
+
+  it('rechecks eligibility and running processes before placing a Mac app from a completed download', async () => {
+    const gate = vi.fn(async () => undefined)
+    let processes = '1 /sbin/launchd\n'
+    const h = harness({
+      platform: 'darwin',
+      overrides: {
+        runCommand: async (spec) => commandResult(spec, processes),
+        installDesktopMac: async ({ beforeNewInstall }) => {
+          processes += '24 /Users/another/Antigravity.app/Contents/MacOS/Antigravity\n'
+          await beforeNewInstall!()
+          throw new Error('must stop before placement')
+        },
+      },
+    })
+    await expect(h.service.installForWorkbench('desktop', gate)).rejects.toThrow('正在运行')
+    expect(gate).toHaveBeenCalledTimes(3)
+    expect(h.settingsWrites).toBe(0)
+    expect(h.launches).toEqual([])
+  })
+
+  it('stops before publishing when a feature is disabled during download and releases the failed task', async () => {
+    const h = harness({ overrides: {
+      installCli: async ({ beforeNewInstall }) => {
+        await beforeNewInstall!()
+        throw new Error('must stop before publication')
+      },
+    } })
+    const gate = vi.fn<() => Promise<void>>(async () => { throw new Error('安装已停用') })
+      .mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+    await expect(h.service.installForWorkbench('cli', gate)).rejects.toThrow('安装已停用')
+    await expect(h.service.installForWorkbench('cli', gate)).rejects.toThrow('安装已停用')
+    expect(gate).toHaveBeenCalledTimes(4)
+    expect(h.settingsWrites).toBe(0)
   })
 })
 

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import type { ClaudeDesktopLaunchContext } from './claude-desktop-acceleration'
+import type { ExternalClientRuntimeStatus } from './external-client-contract'
 import { buildExternalClientRejectionLogDetail, claudeDesktopStartupCheckAnswered, createExternalClientRouteService, openCodeConfiguredByEnvironment, workBuddyConfiguredByEnvironment } from './external-client-route-service'
 import type { SystemServiceOptions } from './system-service'
 import { createServiceContext } from './system-service-context'
@@ -39,6 +40,59 @@ function createService(fetchAvailableModels: (apiKey: string) => Promise<string[
   })
   return { runtime, service: createExternalClientRouteService(context, { fetchAvailableModels }) }
 }
+
+describe('workbench Claude Desktop installation', () => {
+  const installed: ExternalClientRuntimeStatus = {
+    tool: 'claudeDesktop', installed: true, running: false, version: '1.2.3', path: '/Applications/Claude.app',
+    installDirectory: '/Applications', installSupported: true, launchSupported: true, detectionError: null, installHint: null,
+  }
+
+  it('passes only the install guards, without seeding, configuring, launching or publishing a classic scan', async () => {
+    const fetchModels = vi.fn(async () => [])
+    const remoteFeatureOff = vi.fn(() => true)
+    const inspectClaudeDesktopStoreVirtualization = vi.fn()
+    const downloadFetch = vi.fn<typeof fetch>()
+    const getExternalClientAccountId = vi.fn(() => null)
+    const { service, runtime } = createService(fetchModels, {
+      platform: 'darwin', remoteFeatureOff, inspectClaudeDesktopStoreVirtualization, downloadFetch, getExternalClientAccountId,
+    })
+    const target = { isDestroyed: () => false, send: vi.fn() }
+    const assertInstallAllowed = vi.fn()
+    const progress = { tool: 'claudeDesktop', phase: 'checking', percent: null, message: '正在检测' } as const
+    vi.mocked(runtime.install).mockImplementation(async (_tool, report) => {
+      report?.(progress)
+      return installed
+    })
+    await expect(service.installWorkbenchClaudeDesktop(target, assertInstallAllowed)).resolves.toBeUndefined()
+    expect(runtime.install).toHaveBeenCalledExactlyOnceWith('claudeDesktop', expect.any(Function), {
+      assertInstallAllowed, assertInstallCurrent: expect.any(Function),
+    })
+    expect(target.send).toHaveBeenCalledExactlyOnceWith('external-clients:install-progress', progress)
+    expect(service.getLastExternalClients()).toBeNull()
+    for (const call of [runtime.scan, runtime.scanOne, runtime.launch, getExternalClientAccountId, fetchModels,
+      inspectClaudeDesktopStoreVirtualization, remoteFeatureOff, downloadFetch]) expect(call).not.toHaveBeenCalled()
+  })
+
+  it('binds the synchronous pre-deployment check to the original workbench target', async () => {
+    const { service, runtime } = createService(async () => [], { platform: 'win32' })
+    let stale = false
+    vi.mocked(runtime.install).mockImplementation(async (_tool, _progress, request) => {
+      if (!request || !('assertInstallAllowed' in request)) throw new Error('缺少安装检查')
+      request.assertInstallCurrent?.()
+      stale = true
+      request.assertInstallCurrent?.()
+      return installed
+    })
+    await expect(service.installWorkbenchClaudeDesktop({ isDestroyed: () => stale, send: vi.fn() }, vi.fn())).rejects.toThrow('重新检测')
+  })
+
+  it.each([{ installed: false }, { path: null }, { detectionError: '检测失败' }, { tool: 'workbuddy' }] as const)(
+    'rejects an unconfirmed runtime result (%#)', async (partial) => {
+      const { service, runtime } = createService(async () => [], { platform: 'win32' })
+      vi.mocked(runtime.install).mockResolvedValueOnce({ ...installed, ...partial })
+      await expect(service.installWorkbenchClaudeDesktop({ isDestroyed: () => true, send: vi.fn() }, vi.fn())).rejects.toThrow('无法确认')
+    })
+})
 
 describe('external client route service', () => {
   it('runs config writes one at a time and lets the next one run after a failure', async () => {

@@ -349,9 +349,9 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
       label: 'Grok CLI',
       platform: process.platform,
     })
-    // 官方安装脚本把 ~/.grok/bin 加进了当前用户的 PATH，卸完顺手拿掉。程序文件这时已经删完，所以不等它、
-    // 也不算进卸载结果：以前等着它、只给 8 秒，慢机器上 PowerShell 冷启动一超时就把卸完的说成失败（已知48）。
-    if (!managed) cliTerminalAccess.forgetUserPath('grok', result.directory)
+    // 个人目录和 ProgramData 都可能由工作台加入当前用户的 PATH。只凭写入回执撤回，
+    // 用户自己加的、后来改过的原样保留。仍在后台做，不让 PowerShell 冷启动拖住卸载（已知48）。
+    cliTerminalAccess.forgetUserPath('grok', result.directory)
     return []
   }
 

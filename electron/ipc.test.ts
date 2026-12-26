@@ -12812,6 +12812,8 @@ describe('parseRunningToolsProviders', () => {
 describe('Antigravity channels', () => {
   function antigravityStub() {
     const stub: AntigravityService = {
+      inspectForWorkbench: vi.fn(async () => { throw new Error('classic IPC must not use workbench probes') }),
+      installForWorkbench: vi.fn(async () => { throw new Error('classic IPC must not install through the workbench') }),
       dispose: vi.fn(),
       inspect: vi.fn(async () => ({ supported: true, cliInstalled: false, desktopInstalled: true, configured: false })),
       install: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })),

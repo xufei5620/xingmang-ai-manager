@@ -1473,14 +1473,17 @@ if (!hasSingleInstanceLock) {
       measureInstallLeftovers,
       ...(process.platform === 'win32'
         ? {
-            ensureWindowsUserPath: (directory: string) => ensureDirectoryOnWindowsUserPath(directory),
-            removeWindowsUserPath: (directory: string) => removeDirectoryFromWindowsUserPath(directory),
+            ensureWindowsUserPath: (directory: string, assertCurrent?: () => void, signal?: AbortSignal, receiptId?: string) =>
+              ensureDirectoryOnWindowsUserPath(directory, { assertCurrent, signal, receiptId }),
+            removeWindowsUserPath: (directory: string, receiptId?: string) =>
+              removeDirectoryFromWindowsUserPath(directory, { onlyOwnedGrok: true, receiptId }),
           }
         : {}),
       ...(process.platform === 'darwin'
         ? {
-            ensureMacosShellProfile: (reason: 'install' | 'startup') => ensureMacosShellProfile({
+            ensureMacosShellProfile: (reason: 'install' | 'startup', assertCurrent?: () => void) => ensureMacosShellProfile({
               reason,
+              assertCurrent,
               // 登录 shell 是 zsh、bash 时顺带给 fish 的那份没写上：主的那份照旧算数，这里只留一笔。
               skipped: (file, error) => runtimeLog.log('warn', 'system', 'cli.shell-profile.fish-skipped', '顺带给 fish 的终端启动设置没写上', {
                 file,

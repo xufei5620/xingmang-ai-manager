@@ -1,13 +1,14 @@
 import fs from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import type { AppxVolumeLink } from './appx-volume-link'
+import { installClaudeDesktopFromOfficial, type ClaudeDesktopBucketInstallOptions } from './claude-desktop-msix-installer'
 import { CommandRunnerError, runCommand, type CommandErrorCode, type CommandSpec, type CommandErrorDetails } from './command-runner'
 import { DesktopBucketUnavailableError } from './desktop-package-bucket'
 import { externalToolIds, type ExternalClientInstallProgress } from './external-client-contract'
 import { buildClaudeDesktopOtherVolumeMessage, buildExternalClientLaunchResult, buildExternalClientWingetInstall, createExternalClientRuntime, encodeKnownExternalClientSignatures, verifyExternalClientPath, windowsExternalClientInventoryScript, windowsExternalClientProcessScript, type ExternalClientRuntimeOptions } from './external-client-runtime'
 import type { ExternalToolId } from './external-tool-config'
 import { isInstallCancelledError } from './install-cancellation'
-import { InstallationQueue } from './installation-queue'
+import { InstallationQueue, resolveInstallationQueueClaims } from './installation-queue'
 import { installationQueueWaitingMessage } from './installation-queue-copy'
 import * as pathIdentity from './path-identity'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
@@ -86,6 +87,129 @@ function fixture(overrides: ExternalClientRuntimeOptions = {}) {
   })
   return { runtime, execute, launchProcess, resolveWinget, setInventory(clients: Record<string, unknown>[], errors: Record<string, string> = {}, rejected?: Record<string, unknown>[]) { inventory = { clients, errors, ...(rejected ? { rejected } : {}) } } }
 }
+
+describe('workbench Claude Desktop installation', () => {
+  it('rechecks permission only after the setup queue clears and fails before downloading', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    const blocker = deferred()
+    const ahead = queue.enqueue('runtime:node', () => blocker.promise)
+    const installClaudeDesktopFromOfficial = vi.fn()
+    const f = fixture({ installationQueue: queue, installClaudeDesktopFromOfficial })
+    const assertInstallAllowed = vi.fn(async () => { throw new Error('账号已变化') })
+    const progress: ExternalClientInstallProgress[] = []
+    const install = f.runtime.install('claudeDesktop', (event) => progress.push(event), { assertInstallAllowed })
+    expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).toBe(install)
+    expect(queue.snapshot().pendingKeys).toEqual(['external-client:install:claudeDesktop'])
+    expect(progress.at(-1)?.message).toBe(installationQueueWaitingMessage)
+    expect(assertInstallAllowed).not.toHaveBeenCalled()
+    expect(f.execute).not.toHaveBeenCalled()
+    await expect(f.runtime.install('claudeDesktop')).rejects.toThrow('正在安装')
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed: vi.fn() })).rejects.toThrow('正在安装')
+    blocker.resolve()
+    await ahead
+    await expect(install).rejects.toThrow('账号已变化')
+    expect(assertInstallAllowed).toHaveBeenCalledOnce()
+    expect(installClaudeDesktopFromOfficial).not.toHaveBeenCalled()
+    expect(f.execute.mock.calls.map(([spec]) => spec.executable)).toEqual([powershell])
+    expect(progress.at(-1)?.phase).toBe('error')
+    expect(queue.busy).toBe(false)
+  })
+
+  it('does not join a classic job through the local registry or the shared queue', async () => {
+    const queue = new InstallationQueue()
+    const f = fixture({ installationQueue: queue })
+    const other = fixture({ installationQueue: queue })
+    f.setInventory([appx()])
+    const classic = f.runtime.install('claudeDesktop')
+    const assertInstallAllowed = vi.fn()
+    const progress = vi.fn()
+    const requests = [f, other].map((client) => client.runtime.install('claudeDesktop', progress, { assertInstallAllowed }))
+    await Promise.all(requests.map((request) => expect(request).rejects.toThrow('正在安装')))
+    await expect(classic).resolves.toMatchObject({ installed: true })
+    expect(assertInstallAllowed).not.toHaveBeenCalled()
+    expect(progress).not.toHaveBeenCalled()
+  })
+
+  it('does not treat a failed or rejected inventory as a clean machine', async () => {
+    const assertInstallAllowed = vi.fn()
+    const installClaudeDesktopFromOfficial = vi.fn()
+    const f = fixture({ installClaudeDesktopFromOfficial })
+    f.setInventory([], { claudeDesktop: '检测失败' })
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).rejects.toThrow('无法确认')
+    f.setInventory([], {}, [{ tool: 'claudeDesktop', path: 'C:\\Claude.exe', reason: 'unreadable' }])
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).rejects.toThrow('无法确认')
+    f.execute.mockImplementationOnce(async (spec) => commandResult(spec, '{"clients":[]}'))
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).rejects.toThrow('无法确认')
+    f.execute.mockImplementationOnce(async (spec) => commandResult(spec, '{"clients":[],"errors":{"claudeDesktop":false}}'))
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).rejects.toThrow('无法确认')
+    expect(assertInstallAllowed).not.toHaveBeenCalled()
+    expect(installClaudeDesktopFromOfficial).not.toHaveBeenCalled()
+    expect(f.resolveWinget).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes rejected Windows records from an empty workbench inventory without changing classic scans', async () => {
+    const f = fixture()
+    const strict = { requireKnownInstallation: true }
+    f.setInventory([], {}, [{ tool: 'claudeDesktop', path: 'C:\\Claude.exe', reason: 'unreadable' }])
+    await expect(f.runtime.scanOne('claudeDesktop', strict)).resolves.toMatchObject({ installed: false, detectionError: expect.any(String) })
+    await expect(f.runtime.scanOne('claudeDesktop')).resolves.toMatchObject({ installed: false, detectionError: null })
+    f.setInventory([])
+    await expect(f.runtime.scanOne('claudeDesktop', strict)).resolves.toMatchObject({ installed: false, detectionError: null })
+    f.setInventory([appx()])
+    await expect(f.runtime.scanOne('claudeDesktop', strict)).resolves.toMatchObject({ installed: true, detectionError: null })
+    f.setInventory([], {}, [{ tool: 'workbuddy', path: 'C:\\WorkBuddy.exe', reason: 'reparse' }])
+    await expect(f.runtime.scanOne('workbuddy', strict)).resolves.toMatchObject({ installed: false, detectionError: expect.any(String) })
+    expect(f.resolveWinget).toHaveBeenCalledOnce()
+  })
+
+  it('refuses other tools and unsupported systems before invoking the guard or an installer', async () => {
+    const request = { assertInstallAllowed: vi.fn() }
+    const f = fixture()
+    await expect(f.runtime.install('workbuddy', undefined, request)).rejects.toThrow('Claude Desktop')
+    await expect(f.runtime.install('opencode', undefined, request)).rejects.toThrow('Claude Desktop')
+    expect(f.execute).not.toHaveBeenCalled()
+    const linux = fixture({ platform: 'linux' })
+    await expect(linux.runtime.install('claudeDesktop', undefined, request)).rejects.toThrow('不支持')
+    expect(request.assertInstallAllowed).not.toHaveBeenCalled()
+  })
+
+  it('cancels while checking permission without starting a download', async () => {
+    const entered = deferred()
+    const resume = deferred()
+    const installClaudeDesktopFromOfficial = vi.fn()
+    const f = fixture({ installClaudeDesktopFromOfficial })
+    const install = f.runtime.install('claudeDesktop', undefined, {
+      async assertInstallAllowed() { entered.resolve(); await resume.promise },
+    })
+    await entered.promise
+    expect(f.runtime.cancelInstall('claudeDesktop').cancelled).toBe(true)
+    resume.resolve()
+    await expect(install).rejects.toThrow('已取消')
+    expect(installClaudeDesktopFromOfficial).not.toHaveBeenCalled()
+  })
+
+  it('drops a queued install as soon as the workbench session ends', async () => {
+    const queue = new InstallationQueue()
+    const blocker = deferred()
+    const ahead = queue.enqueue('runtime:node', () => blocker.promise)
+    const session = new AbortController()
+    const f = fixture({ installationQueue: queue, installClaudeDesktopFromOfficial: vi.fn() })
+    const assertInstallAllowed = vi.fn()
+    const install = f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed, signal: session.signal })
+    const stopped = new Error('登录状态已变化')
+    await expect(f.runtime.install('claudeDesktop', undefined, {
+      assertInstallAllowed, signal: new AbortController().signal,
+    })).rejects.toThrow('正在安装')
+    session.abort(stopped)
+    const pending = queue.snapshot().pendingKeys
+    blocker.resolve()
+    await ahead
+    await expect(install).rejects.toBe(stopped)
+    expect(pending).toEqual([])
+    expect(f.execute).not.toHaveBeenCalled()
+    expect(assertInstallAllowed).not.toHaveBeenCalled()
+  })
+})
 
 describe('external desktop client lifecycle', () => {
   it('keeps verified AppX results when an unrelated uninstall key is unreadable', async () => {
@@ -1454,6 +1578,234 @@ describe('Windows Claude Desktop bucket route', () => {
   }
   const noWinget = { resolveWingetExecutable: async () => ({ executable: null, reason: 'missing' }) }
 
+  async function deployMockMsix(options: ClaudeDesktopBucketInstallOptions, run: (executable: string, argv: string[]) => Promise<void>) {
+    options.onInstallStarting?.()
+    if (!options.installPackage) throw new Error('缺少工作台安装入口')
+    await options.installPackage('C:\\Temp\\Claude.msix', {
+      sha256Base64: Buffer.alloc(32, 1).toString('base64'), product: { name: 'Claude Desktop', slug: 'Claude' },
+    }, { resolvePowerShell: () => powershell, run })
+    return { version: '2.110.1.0' }
+  }
+
+  it.each(['bucket', 'disk', 'progress', 'route'] as const)(
+    'stops a workbench fallback when access changes during %s', async (step) => {
+      let revoked = false
+      const routed = vi.fn()
+      const f = bucketFixture({
+        withDownloadRoute: async (operation) => {
+          routed()
+          if (step === 'route') revoked = true
+          return operation()
+        },
+      })
+      f.claudeBucket.mockImplementationOnce(async () => {
+        if (step === 'bucket') revoked = true
+        if (step === 'disk') f.assertDiskSpace.mockImplementationOnce(async () => { revoked = true; return undefined })
+        throw new DesktopBucketUnavailableError('不可用')
+      })
+      const stopped = new Error('已停用')
+      const install = f.runtime.install('claudeDesktop', (event) => {
+        if (step === 'progress' && event.phase === 'downloading') revoked = true
+      }, { assertInstallAllowed: async () => { if (revoked) throw stopped } })
+      await expect(install).rejects.toBe(stopped)
+      expect(f.assertDiskSpace).toHaveBeenCalledTimes(step === 'bucket' ? 1 : 2)
+      expect(routed).toHaveBeenCalledTimes(step === 'route' ? 1 : 0)
+      expect(f.claudeOfficial).not.toHaveBeenCalled()
+      expect(f.wingetRan()).toBe(false)
+      expect(f.fetch).not.toHaveBeenCalled()
+    })
+
+  it('stops before opening the official route if Claude was installed during the bucket attempt', async () => {
+    const f = bucketFixture()
+    f.claudeBucket.mockImplementationOnce(async () => {
+      f.setInventory([appx()])
+      throw new DesktopBucketUnavailableError('不可用')
+    })
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed: vi.fn() })).resolves.toMatchObject({ installed: true })
+    expect(f.routed).toEqual([])
+    expect(f.claudeOfficial).not.toHaveBeenCalled()
+  })
+
+  it.each(['bucket', 'official'] as const)('checks permission on every workbench %s request and stops retries on denial', async (source) => {
+    const f = bucketFixture()
+    if (source === 'official') f.claudeBucket.mockRejectedValue(new DesktopBucketUnavailableError('不可用'))
+    const installer = source === 'bucket' ? f.claudeBucket : f.claudeOfficial
+    const stopped = new Error('账号已变化')
+    let revoked = false
+    f.fetch.mockImplementation(async () => { revoked = true; return new Response(null) })
+    installer.mockImplementationOnce(async ({ fetch, signal }: ClaudeDesktopBucketInstallOptions) => {
+      await fetch('https://test.invalid/entry', { signal })
+      try { await fetch('https://test.invalid/package', { signal }) } catch { /* The bucket can wrap a failed request. */ }
+      throw new DesktopBucketUnavailableError('下载中断')
+    })
+    await expect(f.runtime.install('claudeDesktop', undefined, {
+      assertInstallAllowed: async () => { if (revoked) throw stopped },
+    })).rejects.toBe(stopped)
+    expect(f.fetch).toHaveBeenCalledOnce()
+    expect(installer.mock.calls[0][0].signal?.aborted).toBe(true)
+    if (source === 'bucket') expect(f.routed).toEqual([])
+  })
+
+  it.each(['bucket', 'official'] as const)('aborts an in-flight workbench %s request when the window closes', async (source) => {
+    const f = bucketFixture()
+    if (source === 'official') f.claudeBucket.mockRejectedValue(new DesktopBucketUnavailableError('不可用'))
+    const installer = source === 'bucket' ? f.claudeBucket : f.claudeOfficial
+    const session = new AbortController()
+    const stopped = new Error('窗口已关闭')
+    f.fetch.mockImplementation(async () => {
+      session.abort(stopped)
+      throw new Error('请求已中止')
+    })
+    installer.mockImplementationOnce(async ({ fetch }: ClaudeDesktopBucketInstallOptions) => {
+      await fetch('https://test.invalid/package', { signal: new AbortController().signal })
+      throw new Error('不应完成下载')
+    })
+    await expect(f.runtime.install('claudeDesktop', undefined, {
+      assertInstallAllowed: vi.fn(), signal: session.signal,
+    })).rejects.toBe(stopped)
+    expect(f.fetch.mock.calls[0][1]?.signal?.reason).toBe(stopped)
+    expect(installer.mock.calls[0][0].signal?.reason).toBe(stopped)
+    if (source === 'bucket') expect(f.routed).toEqual([])
+  })
+
+  it.each(['redirect', 'resume'] as const)('does not dispatch the next official MSIX request after revocation on %s', async (step) => {
+    const f = bucketFixture({ bucketDownloads: undefined })
+    const stopped = new Error('已停用')
+    let revoked = false
+    const deploy = vi.fn()
+    f.claudeOfficial.mockImplementationOnce((options) => installClaudeDesktopFromOfficial({
+      ...options, platform: 'win32', installPackage: deploy,
+      createTemporaryDirectory: () => fs.promises.mkdtemp('./.claude-msix-test-'),
+      resumeOptions: { wait: async () => { revoked = true } },
+    }))
+    f.fetch.mockImplementationOnce(async () => {
+      if (step === 'redirect') revoked = true
+      return new Response(null, { status: 307, headers: { location: 'https://downloads.claude.ai/releases/Claude.msix' } })
+    }).mockImplementationOnce(async () => new Response(Uint8Array.of(1), {
+      headers: { 'content-type': 'application/octet-stream', 'content-length': String(10 * 1024 * 1024) },
+    }))
+    await expect(f.runtime.install('claudeDesktop', undefined, {
+      assertInstallAllowed: async () => { if (revoked) throw stopped },
+    })).rejects.toBe(stopped)
+    expect(f.fetch).toHaveBeenCalledTimes(step === 'redirect' ? 1 : 2)
+    expect(deploy).not.toHaveBeenCalled()
+  })
+
+  it.each(['bucket', 'official'] as const)('uses only a verified workbench %s MSIX, with no shutdown or launch', async (source) => {
+    const f = bucketFixture()
+    if (source === 'official') f.claudeBucket.mockRejectedValue(new DesktopBucketUnavailableError('不可用'))
+    const installer = source === 'bucket' ? f.claudeBucket : f.claudeOfficial
+    const run = vi.fn(async (_executable: string, _argv: string[]) => {
+      expect(f.runtime.cancelInstall('claudeDesktop').cancelled).toBe(false)
+    })
+    installer.mockImplementationOnce(async (options: ClaudeDesktopBucketInstallOptions) => {
+      const result = await deployMockMsix(options, run)
+      f.setInventory([appx({ running: false })])
+      return result
+    })
+    const assertInstallAllowed = vi.fn()
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).resolves.toMatchObject({ installed: true })
+    // 官网还要在换源、启动线路、线路就绪时各复核一次。
+    expect(assertInstallAllowed).toHaveBeenCalledTimes(source === 'official' ? 5 : 2)
+    expect(run).toHaveBeenCalledOnce()
+    expect(run.mock.calls[0][1].at(-1)).toContain('Add-AppxPackage')
+    expect(run.mock.calls[0][1].at(-1)).not.toContain('ForceApplicationShutdown')
+    expect(f.resolveWinget).not.toHaveBeenCalled()
+    expect(f.wingetRan()).toBe(false)
+    expect(f.launchProcess).not.toHaveBeenCalled()
+    expect(f.fetch).not.toHaveBeenCalled()
+  })
+
+  it.each(['account', 'installed', 'installed-during-check', 'unknown'] as const)('stops a workbench MSIX install after a change during download or recheck: %s', async (change) => {
+    const f = bucketFixture()
+    const assertInstallAllowed = vi.fn()
+    if (change === 'account') assertInstallAllowed.mockResolvedValueOnce(undefined).mockRejectedValue(new Error('账号已变化'))
+    if (change === 'installed-during-check') assertInstallAllowed.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => f.setInventory([appx()]))
+    const run = vi.fn()
+    f.claudeBucket.mockImplementationOnce(async (options) => {
+      if (change === 'installed') f.setInventory([appx()])
+      if (change === 'unknown') f.setInventory([], { claudeDesktop: '检测失败' })
+      return deployMockMsix(options, run)
+    })
+    const install = f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })
+    if (change === 'installed' || change === 'installed-during-check') await expect(install).resolves.toMatchObject({ installed: true, running: true })
+    else await expect(install).rejects.toThrow(change === 'account' ? '账号已变化' : '无法确认')
+    expect(run).not.toHaveBeenCalled()
+    expect(f.wingetRan()).toBe(false)
+    expect(f.claudeOfficial).not.toHaveBeenCalled()
+  })
+
+  it('does not retry a failed workbench deployment or report an unverified install as complete', async () => {
+    const f = bucketFixture()
+    const request = { assertInstallAllowed: vi.fn() }
+    const progress: ExternalClientInstallProgress[] = []
+    const report = (event: ExternalClientInstallProgress) => progress.push(event)
+    f.claudeBucket.mockImplementationOnce((options) => deployMockMsix(options, async () => { throw new Error('部署失败') }))
+    await expect(f.runtime.install('claudeDesktop', report, request)).rejects.toThrow('未能安装')
+    f.claudeBucket.mockImplementationOnce((options) => deployMockMsix(options, async () => undefined))
+    await expect(f.runtime.install('claudeDesktop', report, request)).rejects.toThrow('未检测到客户端')
+    expect(progress.some((event) => event.phase === 'completed')).toBe(false)
+    expect(f.claudeOfficial).not.toHaveBeenCalled()
+    expect(f.wingetRan()).toBe(false)
+  })
+
+  it.each(['account', 'disabled', 'installed', 'unknown', 'unchanged'] as const)(
+    'rechecks the workbench installation before elevating a Claude MSIX after normal deployment: %s', async (change) => {
+      const f = bucketFixture()
+      let needsElevation = false
+      const assertInstallAllowed = vi.fn(async () => {
+        if (needsElevation && change === 'account') throw new Error('账号已变化')
+        if (needsElevation && change === 'disabled') throw new Error('已停用')
+      })
+      const run = vi.fn(async (_executable: string, argv: string[]) => {
+        if (argv.includes('-Command')) {
+          needsElevation = true
+          if (change === 'installed') f.setInventory([appx()])
+          if (change === 'unknown') f.setInventory([], {}, [{ tool: 'claudeDesktop', reason: 'unreadable' }])
+          throw new Error('0x80073d28')
+        }
+        f.setInventory([appx({ running: false })])
+      })
+      f.claudeBucket.mockImplementationOnce((options) => deployMockMsix(options, run))
+      const task = f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })
+      if (change === 'installed' || change === 'unchanged') {
+        await expect(task).resolves.toMatchObject({ installed: true, running: change === 'installed' })
+      } else {
+        await expect(task).rejects.toThrow(change === 'account' ? '账号已变化' : change === 'disabled' ? '已停用' : '无法确认')
+      }
+      expect(run).toHaveBeenCalledTimes(change === 'unchanged' ? 2 : 1)
+      if (change === 'unchanged') {
+        expect(run.mock.calls[1][1]).toContain('-EncodedCommand')
+        expect(assertInstallAllowed).toHaveBeenCalledTimes(3)
+      }
+      expect(f.claudeOfficial).not.toHaveBeenCalled()
+      expect(f.wingetRan()).toBe(false)
+    })
+
+  it.each(['normal', 'elevated'] as const)('rejects a stale target during the last %s workbench probe', async (step) => {
+    const f = bucketFixture()
+    let stale = false
+    const invalidateOnProbe = () => f.execute.mockImplementationOnce(async (spec, options) => {
+      const result = await f.inventoryCommand(spec, options)
+      stale = true
+      return result
+    })
+    const run = vi.fn(async () => {
+      if (step === 'elevated') invalidateOnProbe()
+      throw new Error('0x80073d28')
+    })
+    f.claudeBucket.mockImplementationOnce((options) => {
+      if (step === 'normal') invalidateOnProbe()
+      return deployMockMsix(options, run)
+    })
+    await expect(f.runtime.install('claudeDesktop', undefined, {
+      assertInstallAllowed: vi.fn(),
+      assertInstallCurrent: () => { if (stale) throw new Error('账号已变化') },
+    })).rejects.toThrow('账号已变化')
+    expect(run).toHaveBeenCalledTimes(step === 'normal' ? 0 : 1)
+    expect(f.claudeOfficial).not.toHaveBeenCalled()
+  })
+
   it('installs from the bucket first, outside the download route, and skips the other routes', async () => {
     const f = bucketFixture({ windowsExecutionMode: 'same-user' })
     const progress: ExternalClientInstallProgress[] = []
@@ -1613,6 +1965,7 @@ describe('macOS external desktop lifecycle', () => {
         options.onProgress?.({ phase: 'downloading', message: '正在下载 Claude Desktop 1.18.34', percent: 40 })
       })
       await options.runProcess({ executable: '/usr/bin/codesign', argv: ['--verify'], timeoutMs: 1_000 })
+      await options.beforeNewInstall?.()
       options.onProgress?.({ phase: 'installing', message: '正在放入「应用程序」', percent: null })
       placed = true
       return { version: '1.18.34', path: '/Applications/Claude.app' }
@@ -1715,7 +2068,7 @@ describe('macOS external desktop lifecycle', () => {
     let running = ''
     const execute = vi.fn<typeof runCommand>(async (spec) => {
       if (spec.executable === '/usr/bin/plutil') return commandResult(spec, JSON.stringify({ CFBundleIdentifier: 'com.anthropic.claudefordesktop', CFBundleShortVersionString: installedVersion }))
-      if (spec.executable === '/bin/ps') return commandResult(spec, running)
+      if (spec.executable === '/bin/ps') return commandResult(spec, spec.argv.includes('comm=') ? running.replace(/^\s*\d+\s+\d+\s+/, '') : running)
       return commandResult(spec)
     })
     const verifyPath = vi.fn(async (candidate: string) => {
@@ -1738,6 +2091,87 @@ describe('macOS external desktop lifecycle', () => {
     })
     return { execute, runtime, installMacosDesktopApp, latest, open: () => { running = '  4242   501 /Applications/Claude.app/Contents/MacOS/Claude\n' } }
   }
+  it('skips an open workbench Claude Desktop without fetching updates, closing or replacing it', async () => {
+    const kill = vi.fn()
+    const f = macUpdateFixture({ quitMacosDesktopApp: { kill } })
+    f.open()
+    const request = { assertInstallAllowed: vi.fn() }
+    await expect(f.runtime.install('claudeDesktop', undefined, request)).resolves.toMatchObject({ installed: true, running: true })
+    expect(f.installMacosDesktopApp).not.toHaveBeenCalled()
+    expect(f.latest).not.toHaveBeenCalled()
+    expect(kill).not.toHaveBeenCalled()
+    expect(request.assertInstallAllowed).not.toHaveBeenCalled()
+  })
+
+  it('installs only the missing Claude bundle through the original Mac installer in the workbench', async () => {
+    const f = macInstallFixture()
+    const assertInstallAllowed = vi.fn()
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).resolves.toMatchObject({ installed: true })
+    expect(assertInstallAllowed).toHaveBeenCalledTimes(2)
+    expect(f.installMacosDesktopApp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tool: 'claudeDesktop' }))
+    expect(f.installMacosDesktopApp.mock.calls[0][0].replace).toBeUndefined()
+  })
+
+  it.each(['permission', 'window'] as const)('propagates workbench %s changes to the Mac downloader', async (step) => {
+    const session = new AbortController()
+    const stopped = new Error('安装条件已变化')
+    let revoked = false
+    let downloadSignal: AbortSignal | undefined
+    const f = macInstallFixture({ installMacosDesktopApp: async (options) => {
+      downloadSignal = options.signal
+      if (step === 'window') session.abort(stopped)
+      else revoked = true
+      await options.beforeDownload?.()
+      throw new Error('不应开始下载')
+    } })
+    await expect(f.runtime.install('claudeDesktop', undefined, {
+      assertInstallAllowed: async () => { if (revoked) throw stopped },
+      signal: session.signal,
+    })).rejects.toBe(stopped)
+    expect(downloadSignal?.aborted).toBe(true)
+  })
+
+  it('stops before a workbench Mac download for an incomplete existing bundle and before placement on revoked access', async () => {
+    const broken = macInstallFixture({ verifyPath: async (candidate) => {
+      if (candidate === '/Applications/Claude.app') return candidate
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+    } })
+    await expect(broken.runtime.install('claudeDesktop', undefined, { assertInstallAllowed: vi.fn() })).rejects.toThrow('无法确认')
+    expect(broken.installMacosDesktopApp).not.toHaveBeenCalled()
+    const f = macInstallFixture()
+    const assertInstallAllowed = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error('已停用'))
+    await expect(f.runtime.install('claudeDesktop', undefined, { assertInstallAllowed })).rejects.toThrow('已停用')
+    expect((await f.runtime.scanOne('claudeDesktop')).installed).toBe(false)
+  })
+
+  it('reports an incomplete Mac bundle only in strict scans and leaves a missing bundle installable', async () => {
+    const f = macInstallFixture({ verifyPath: async (candidate) => {
+      if (candidate === '/Applications/Claude.app') return candidate
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+    } })
+    const strict = { requireKnownInstallation: true }
+    await expect(f.runtime.scanOne('claudeDesktop', strict)).resolves.toMatchObject({ installed: false, detectionError: expect.any(String) })
+    await expect(f.runtime.scanOne('claudeDesktop')).resolves.toMatchObject({ installed: false, detectionError: null })
+    await expect(macInstallFixture().runtime.scanOne('claudeDesktop', strict)).resolves.toMatchObject({ installed: false, detectionError: null })
+  })
+
+  it('checks the active workbench target again immediately before placing the Mac bundle', async () => {
+    const place = vi.fn()
+    let stale = false
+    const f = macInstallFixture({ installMacosDesktopApp: async (options) => {
+      await options.beforeNewInstall?.()
+      stale = true
+      options.assertNewInstallCurrent?.()
+      place()
+      return { version: '1.18.34', path: '/Applications/Claude.app' }
+    } })
+    await expect(f.runtime.install('claudeDesktop', undefined, {
+      assertInstallAllowed: vi.fn(),
+      assertInstallCurrent: () => { if (stale) throw new Error('账号已变化') },
+    })).rejects.toThrow('账号已变化')
+    expect(place).not.toHaveBeenCalled()
+  })
+
   it('offers the bucket version on an installed Mac client only, and not at all without the lookup', async () => {
     const f = macUpdateFixture()
     const statuses = await f.runtime.scan()

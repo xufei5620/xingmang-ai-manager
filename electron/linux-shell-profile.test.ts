@@ -304,6 +304,19 @@ describe.runIf(process.platform !== 'win32')('syncLinuxTerminalCommands', () => 
     expect(fs.readFileSync(bashrc, 'utf8')).toBe(`alias ll="ls -l"\n\n${block(home)}`)
   })
 
+  it('does not overwrite a custom or unreadable launcher when installing a managed CLI', async () => {
+    const home = homeDirectory()
+    installManaged(home, 'codex')
+    fs.mkdirSync(launcherDirectory(home), { recursive: true })
+    const file = path.join(launcherDirectory(home), 'codex')
+    for (const content of ['#!/bin/sh\necho mine\n', 'x'.repeat(1024 * 1024)]) {
+      fs.writeFileSync(file, content)
+      await expect(syncLinuxTerminalCommands({ reason: 'install', env: env(home), loginShell: '/bin/bash' }))
+        .resolves.toMatchObject({ launchers: [], skipped: ['Cli/launchers/codex'] })
+      expect(fs.readFileSync(file, 'utf8')).toBe(content)
+    }
+  })
+
   it('writes nothing at all when the app has no CLI installed', async () => {
     const home = homeDirectory()
 

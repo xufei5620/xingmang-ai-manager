@@ -36,6 +36,8 @@ import { compareVersionsBy, minimumSupportedNodeVersion, nodeVersionStatus, pars
 import { errorCodeClause, loggedFailureNextStep } from './failure-wording'
 import { classifyNetworkFailure, networkFailureCode } from './network-failure'
 import { discardResponseBody, readBoundedResponseText } from './bounded-response'
+import { readBoundedFileDigest } from './bounded-file'
+import { assertSafeDataFile } from './safe-local-data'
 import { fetchWithRedirectAllowlist } from './redirect-allowlist-fetch'
 
 export type NodeRuntimeNetworkRegion =
@@ -152,6 +154,10 @@ export interface InstallNodeRuntimeOptions {
   architecture?: NodeJS.Architecture
   signal?: AbortSignal
   onProgress?: (progress: NodeRuntimeInstallProgress) => void
+  /** 仅助手补装时传入。提交安装后目标已不再缺失，不能再用它判断安装结果。 */
+  assertWorkbenchAllowed?: () => void | Promise<void>
+  /** 异步复查结束后，交给系统执行前同步确认发起者仍有效。 */
+  assertWorkbenchCurrent?: () => void
   preferWinget?: boolean
   temporaryDirectoryMode?: 'trusted-only' | 'same-user'
   /**
@@ -1184,6 +1190,51 @@ const defaultDependencies: NodeRuntimeInstallerDependencies = {
   removeTemporaryDirectory: (directory) => fs.promises.rm(directory, { recursive: true, force: true }),
 }
 
+function withWorkbenchNodeGuard(options: InstallNodeRuntimeOptions): InstallNodeRuntimeOptions {
+  const check = options.assertWorkbenchAllowed
+  if (!check) return options
+  // 下载器把请求抛错当成断线，可能接着下；换源逻辑也会重试。授权失效要同时中止这两层，
+  // 不取消调用方的其他工作，也不把检查时的账号信息带进失败原因和日志。
+  const stop = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal
+  const refuse = () => stop.abort(new Error('当前无法继续安装 Node.js，请重新检测。'))
+  const assertWorkbenchAllowed = async () => {
+    throwIfAborted(signal)
+    try {
+      await check()
+    } catch {
+      refuse()
+    }
+    throwIfAborted(signal)
+  }
+  const assertWorkbenchCurrent = () => {
+    throwIfAborted(signal)
+    try {
+      options.assertWorkbenchCurrent?.()
+    } catch {
+      refuse()
+    }
+    throwIfAborted(signal)
+  }
+  const fetch = options.dependencies?.fetch ?? defaultDependencies.fetch
+  return {
+    ...options,
+    signal,
+    assertWorkbenchAllowed,
+    assertWorkbenchCurrent,
+    dependencies: {
+      ...options.dependencies,
+      // 放在白名单校验后的实际请求处，重定向和断点续传也必须逐次复核。
+      fetch: async (input, init) => {
+        await assertWorkbenchAllowed()
+        assertWorkbenchCurrent()
+        init?.signal?.throwIfAborted()
+        return fetch(input, init)
+      },
+    },
+  }
+}
+
 async function fetchLimitedText(
   dependencies: Pick<NodeRuntimeInstallerDependencies, 'fetch'>,
   url: string,
@@ -1321,6 +1372,39 @@ async function hashFileSha256(filePath: string): Promise<string> {
   return hash.digest('hex')
 }
 
+// A change to the locally verified file cannot be fixed by switching mirrors.
+class WorkbenchRuntimeInstallerChanged extends Error {}
+
+// Hashing can take long enough for the user to finish installing the runtime.
+// Probe for absence after hashing, then bind that decision to the same file
+// synchronously, without another slow read between the probe and dispatch.
+export async function verifyWorkbenchRuntimeInstaller(
+  filePath: string,
+  download: { size: number; sha256: string },
+  label: string,
+): Promise<() => void> {
+  const before = fs.lstatSync(filePath, { bigint: true })
+  const digest = await readBoundedFileDigest(filePath, download.size, label)
+  if (digest.sha256 !== download.sha256 || digest.size !== download.size) {
+    throw new Error(`${label}在校验后被修改`)
+  }
+  function assertUnchanged() {
+    let current: fs.BigIntStats | undefined
+    try {
+      if (assertSafeDataFile(filePath, label)) current = fs.lstatSync(filePath, { bigint: true })
+    } catch {
+      throw new WorkbenchRuntimeInstallerChanged(`${label}在校验后被修改`)
+    }
+    if (!before.isFile() || before.nlink !== 1n || !current?.isFile() || current.nlink !== 1n
+      || before.dev !== current.dev || before.ino !== current.ino || before.birthtimeNs !== current.birthtimeNs
+      || before.size !== current.size || before.mtimeNs !== current.mtimeNs || before.ctimeNs !== current.ctimeNs) {
+      throw new WorkbenchRuntimeInstallerChanged(`${label}在校验后被修改`)
+    }
+  }
+  assertUnchanged()
+  return assertUnchanged
+}
+
 /**
  * 装安装包那一步的进度。这时其实在等客户在授权窗口点「是」，那个窗口常常只在任务栏上闪、
  * 不跳到最前面，写「正在静默安装」客户只会干等（深查 D24）。星芒本身带着管理员权限在跑时
@@ -1397,16 +1481,25 @@ async function installFromSource(
     expectedSha256,
   )
   const verifyMsiBeforeInstall = async () => {
-    const stat = await fs.promises.stat(msiPath)
-    if (!stat.isFile() || stat.size !== download.size) throw new Error('Node.js 安装包在校验后发生变化')
-    if (await hashFileSha256(msiPath) !== expectedSha256) {
-      throw new Error('Node.js 安装包在执行前 SHA-256 校验失败')
+    let assertUnchanged: (() => void) | undefined
+    if (options.assertWorkbenchAllowed) {
+      assertUnchanged = await verifyWorkbenchRuntimeInstaller(msiPath, download, 'Node.js 安装包')
+      await options.assertWorkbenchAllowed()
+      assertUnchanged()
+      options.assertWorkbenchCurrent?.()
+    } else {
+      const stat = await fs.promises.stat(msiPath)
+      if (!stat.isFile() || stat.size !== download.size) throw new Error('Node.js 安装包在校验后发生变化')
+      if (await hashFileSha256(msiPath) !== expectedSha256) {
+        throw new Error('Node.js 安装包在执行前 SHA-256 校验失败')
+      }
     }
     const signatureResult = await dependencies.runProcess(plan.signature, options.signal)
     const signature = parseAuthenticodeSignature(signatureResult.stdout)
     if (!signature) throw new Error('无法读取 Node.js 安装包数字签名')
     const signatureError = validateNodeAuthenticodeSignature(signature)
     if (signatureError) throw new Error(signatureError)
+    return assertUnchanged
   }
   await verifyMsiBeforeInstall()
   report(options, {
@@ -1415,7 +1508,10 @@ async function installFromSource(
     message: nodeRuntimeMsiInstallingMessage(release.version, options.processElevated),
     percent: null,
   })
-  await verifyMsiBeforeInstall()
+  const assertUnchanged = await verifyMsiBeforeInstall()
+  if (options.assertWorkbenchAllowed) await options.assertWorkbenchAllowed()
+  assertUnchanged?.()
+  options.assertWorkbenchCurrent?.()
   const installResult = await dependencies.runProcess(plan.msi, options.signal)
   return {
     installed: true,
@@ -1435,9 +1531,10 @@ async function installFromSource(
  * is skipped, unavailable or fails.
  */
 export async function installNodeRuntime(
-  options: InstallNodeRuntimeOptions,
+  input: InstallNodeRuntimeOptions,
 ): Promise<NodeRuntimeInstallResult> {
   if (process.platform !== 'win32') throw new Error('Node.js 自动安装当前仅支持 Windows')
+  const options = withWorkbenchNodeGuard(input)
   const architecture = normalizeNodeRuntimeArchitecture(options.architecture ?? process.arch)
   const dependencies: NodeRuntimeInstallerDependencies = {
     ...defaultDependencies,
@@ -1452,6 +1549,7 @@ export async function installNodeRuntime(
   const sourceErrors: unknown[] = []
   let tryWinget = options.preferWinget !== false
   if (tryWinget) {
+    if (options.assertWorkbenchAllowed && typeof options.networkRegion === 'function') await options.assertWorkbenchAllowed()
     // winget 不走下载专用线路，这里问的是没借线路时的位置；问不出来按测不出位置算。
     const region = await resolveNodeRuntimeNetworkRegion(options.networkRegion)
       .catch((): NodeRuntimeNetworkRegion => 'unknown')
@@ -1469,6 +1567,7 @@ export async function installNodeRuntime(
       percent: null,
     })
     let winget: SystemWingetResolution
+    if (options.assertWorkbenchAllowed) await options.assertWorkbenchAllowed()
     try {
       winget = await dependencies.resolveWingetExecutable(options.signal)
     } catch (error) {
@@ -1484,6 +1583,8 @@ export async function installNodeRuntime(
         percent: null,
       })
     } else {
+      if (options.assertWorkbenchAllowed) await options.assertWorkbenchAllowed()
+      options.assertWorkbenchCurrent?.()
       try {
         await dependencies.runProcess(
           verifiedNodeRuntimeWingetPlan(winget.executable, options.architecture ? architecture : undefined),
@@ -1520,6 +1621,7 @@ export async function installNodeRuntime(
     }
   }
 
+  if (options.assertWorkbenchAllowed) await options.assertWorkbenchAllowed()
   let temporaryDirectory: string
   try {
     temporaryDirectory = await dependencies.createTemporaryDirectory()
@@ -1532,6 +1634,7 @@ export async function installNodeRuntime(
   try {
     // 到这里才真要下载，这时才借下载专用线路，借到以后再问先走哪个源（第二十八批 D）。
     const installFromSources = async (): Promise<NodeRuntimeInstallResult | null> => {
+      if (options.assertWorkbenchAllowed && typeof options.networkRegion === 'function') await options.assertWorkbenchAllowed()
       for (const source of nodeRuntimeDownloadSources(await resolveNodeRuntimeNetworkRegion(options.networkRegion))) {
         throwIfAborted(options.signal)
         try {
@@ -1550,6 +1653,7 @@ export async function installNodeRuntime(
           })
           return result
         } catch (error) {
+          if (error instanceof WorkbenchRuntimeInstallerChanged) throw error
           const reason = errorText(error)
           failures.push(`${source.label}：${reason}`)
           sourceErrors.push(error)
@@ -1567,6 +1671,7 @@ export async function installNodeRuntime(
       }
       return null
     }
+    if (options.assertWorkbenchAllowed && options.withDownloadRoute) await options.assertWorkbenchAllowed()
     const installed = await (options.withDownloadRoute
       ? options.withDownloadRoute(installFromSources)
       : installFromSources())

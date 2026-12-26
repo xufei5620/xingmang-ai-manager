@@ -40,6 +40,7 @@ import {
   managedProviderLaunchBlockedMessage,
   type NativeConfigInspection,
 } from './config-files'
+import { isRecord } from './input-guards'
 import type { InstallationQueue } from './installation-queue'
 import { installationQueueWaitingMessage } from './installation-queue-copy'
 import type { QueuedAccountWork } from './account-work-gate'
@@ -76,6 +77,7 @@ import {
 } from './macos-desktop-app-installer'
 import { macosDesktopInstallFailedMessage, macosDesktopUpdateFailedMessage } from './macos-desktop-install-failure'
 import { resolveSystemWingetExecutable, type SystemWingetResolution } from './node-runtime'
+import { platformCapabilitiesFor } from './platform-capabilities'
 import { describeProbeFailure } from './probe-failure'
 import { discardResponseBody, raceAbort, readBoundedResponseText } from './bounded-response'
 import { fetchWithRedirectAllowlist } from './redirect-allowlist-fetch'
@@ -140,6 +142,7 @@ import {
 } from './codex-desktop-known-issues'
 import { codexDesktopChineseOffMessage } from './remote-features'
 import { inspectWindowsStoreAvailability } from './windows-store-availability'
+import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
 import { existingWorkspaceDirectory } from './workspace-access'
 
 const execFileAsync = promisify(execFile)
@@ -1415,7 +1418,7 @@ export async function listCodexDesktopProcesses(
  * [ordered] hashtable that ConvertTo-Json writes as the same JSON. A session
  * WMI cannot name fails the probe rather than run a filter that names none.
  */
-function codexDesktopSessionProcessQuery(): string {
+function codexDesktopSessionProcessQuery(workbench = false): string {
   return String.raw`& {
     if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {
       $currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -1424,12 +1427,12 @@ function codexDesktopSessionProcessQuery(): string {
       $currentSessionId = $selfProcess.SessionId
       if ($null -eq $currentSessionId) { throw 'Codex desktop launch probe: WMI did not name the session of this PowerShell process' }
     }
-    @(Get-CimInstance -ClassName Win32_Process -Filter "SessionId=$currentSessionId" | ForEach-Object {
+    @(Get-CimInstance -ClassName Win32_Process -Filter "SessionId=$currentSessionId"${workbench ? ' -ErrorAction Stop' : ''} | ForEach-Object {
       $path = [string]$_.ExecutablePath
       if (-not $path -and @('ChatGPT.exe', 'Codex.exe') -contains ([string]$_.Name)) {
         $commandLine = [string]$_.CommandLine
         $candidate = [regex]::Match($commandLine, '(?i)"(?<path>[^"]*\\WindowsApps\\OpenAI.Codex(?:Beta)?_[^"]+\\[^"]+.exe)"')
-        if ($candidate.Success) { $path = $candidate.Groups['path'].Value }
+        if ($candidate.Success) { $path = $candidate.Groups['path'].Value }${workbench ? " else { throw 'Codex desktop install probe: missing executable path' }" : ''}
       }
       if ($null -ne $_.SessionId -and $_.SessionId -eq $currentSessionId -and $path -match '(?i)\\WindowsApps\\OpenAI\.Codex(?:Beta)?_\d+(?:\.\d+){3}_(?:x64|arm64|neutral)__[A-Za-z0-9.]+\\') {
         [ordered]@{ ProcessId = $_.ProcessId; ExecutablePath = $path }
@@ -1438,12 +1441,15 @@ function codexDesktopSessionProcessQuery(): string {
   }`
 }
 
-export function buildCodexDesktopSessionProcessProbeScript(): string {
+export function buildCodexDesktopSessionProcessProbeScript(mode: 'standard' | 'workbench' = 'standard'): string {
+  const workbench = mode === 'workbench'
+  const query = codexDesktopSessionProcessQuery(workbench)
   return [
     codexDesktopProbeScriptHeader,
+    ...(workbench ? ["$ErrorActionPreference = 'Stop'"] : []),
     buildPowerShellModuleImportStatement(codexDesktopProcessProbeModules),
-    `$items = ${codexDesktopSessionProcessQuery()}`,
-    ...buildPowerShellJsonOutputStatements('$items | ConvertTo-Json -Compress'),
+    workbench ? `$items = @(${query})` : `$items = ${query}`,
+    ...buildPowerShellJsonOutputStatements(workbench ? 'ConvertTo-Json -InputObject $items -Compress' : '$items | ConvertTo-Json -Compress'),
   ].join('; ')
 }
 
@@ -1500,27 +1506,37 @@ export function parseCodexDesktopSessionProcessIds(
  * 与上面那条「打开」用的探测不同，这里失败不能折成「没在跑」：一次 WMI 超时
  * 就把正在用的人断掉，比晚断一两分钟糟得多。
  */
-export async function probeCodexDesktopRunning(platform: NodeJS.Platform = process.platform): Promise<boolean | null> {
+export async function probeCodexDesktopRunning(
+  platform: NodeJS.Platform = process.platform,
+  mode: 'standard' | 'workbench' = 'standard',
+): Promise<boolean | null> {
   if (platform === 'darwin') return probeMacosCodexRunning()
   if (platform !== 'win32') return null
-  let stdout: string
   try {
-    ({ stdout } = await execFileAsync(resolveWindowsPowerShellExecutable(), [
+    const { stdout, stderr } = await execFileAsync(resolveWindowsPowerShellExecutable(), [
       '-NoLogo',
       '-NoProfile',
       '-NonInteractive',
       '-Command',
-      buildCodexDesktopSessionProcessProbeScript(),
+      buildCodexDesktopSessionProcessProbeScript(mode),
     ], {
       env: trustedCommandEnvironment(),
       windowsHide: true,
       timeout: codexDesktopSingleProbeTimeoutMs,
       maxBuffer: 1024 * 1024,
-    }))
+    })
+    if (mode === 'standard') return codexDesktopRunningFromProbeOutput(stdout)
+    // 只有明确的空数组能证明没有进程。包目录里的助手进程也可能占着安装文件。
+    if (stderr?.trim()) return null
+    const items: unknown = JSON.parse(stdout.trim())
+    if (!Array.isArray(items) || !items.every(item => isRecord(item)
+      && typeof item.ProcessId === 'number' && Number.isSafeInteger(item.ProcessId) && item.ProcessId > 0
+      && typeof item.ExecutablePath === 'string' && path.win32.isAbsolute(item.ExecutablePath)
+      && /\.exe$/i.test(item.ExecutablePath) && parseCodexDesktopPackagePath(item.ExecutablePath))) return null
+    return items.length > 0
   } catch {
     return null
   }
-  return codexDesktopRunningFromProbeOutput(stdout)
 }
 
 /** 空输出就是一个都没有；读不懂的输出算「查不出来」。 */
@@ -1888,9 +1904,10 @@ export async function inspectCodexDesktopAppVersion(
 
 export async function verifyInstalledCodexDesktop(
   expectedVersion: string,
+  inspectPackage: typeof inspectCodexDesktopPackage = inspectCodexDesktopPackage,
 ): Promise<CodexDesktopPackageEntry> {
-  const installedProbe = await inspectCodexDesktopPackage()
-  if (!installedProbe.value) {
+  const installedProbe = await inspectPackage()
+  if (!installedProbe.value || installedProbe.error) {
     throw codexDesktopPackageProbeError(installedProbe.error ?? '安装命令完成后仍未检测到 Codex Desktop', installedProbe)
   }
   const comparison = compareWindowsPackageVersions(installedProbe.value.version, expectedVersion)
@@ -2129,6 +2146,27 @@ export interface CodexDesktopInstallResult {
   installedVersion: string | null
   /** 国内下载线路比微软商店慢一步、这次没能更新到商店里的最新版时，商店那一版的版本号。 */
   storeNewerVersion?: string
+}
+
+type CodexDesktopInstallIntent =
+  | { kind: 'classic'; request?: DesktopAppUpdateRequest }
+  | { kind: 'workbench'; assertInstallAllowed: () => void | Promise<void>; requestSignal?: AbortSignal }
+
+// 下载途中有可能换账号，或客户自己把应用装好了。复核中止要穿过所有下载回退，
+// 不能当作「国内镜像没装上」接着交给商店，也不能把阻止原因改成下载错误。
+class WorkbenchCodexInstallStopped extends Error {
+  constructor(readonly existing: { version: string | null } | null, cause?: unknown) {
+    super('已停止安装 Codex 桌面端', { cause })
+  }
+}
+
+interface WorkbenchCodexInstall extends ReturnType<typeof createWorkbenchDownloadGuard> {
+  fetch: typeof fetch
+  beforeNewInstall(stagedBundlePath?: string): Promise<void>
+}
+
+interface CodexDesktopInstallOperation extends CodexDesktopInstallAttempt {
+  workbench?: WorkbenchCodexInstall
 }
 
 /** 一次安装 / 更新途中记下的、失败时要说给客户和日志听的几件事。 */
@@ -2493,6 +2531,9 @@ export interface CodexDesktopServiceOptions {
     options?: { baseDirectory?: string },
   ) => Promise<string>
   detectMacosCodexApp: typeof inspectMacosCodexApp
+  /** 工作台仅查本机安装和进程，不能用会联查下载源的首页扫描代替。 */
+  detectWindowsCodexPackage?: typeof inspectCodexDesktopPackage
+  probeDesktopRunning?: typeof probeCodexDesktopRunning
   executeCommand: typeof runCommand
   codexEnv: NodeJS.ProcessEnv
   store: AppSettingsStore
@@ -2644,6 +2685,9 @@ export interface CodexDesktopService {
   inspectCodexDesktopUpdate(forceRefresh?: boolean): Promise<DesktopAppStatus>
   /** request 只有 Mac 上首页「可更新到 v…」那一下才传：换掉装着的那一份。缺省 = 安装（旧行为）。 */
   installCodexDesktop(target: RendererMessageTarget, request?: DesktopAppUpdateRequest): Promise<CodexDesktopInstallResult>
+  installWorkbenchCodexDesktop(
+    target: RendererMessageTarget, assertInstallAllowed: () => void | Promise<void>, requestSignal?: AbortSignal,
+  ): Promise<void>
   /** 中止正在进行的安装或更新;已经开始装 MSIX 时会被拒绝并给出原因。 */
   cancelCodexDesktopInstall(): InstallCancellationOutcome
   uninstallCodexDesktop(): Promise<ToolUninstallResult>
@@ -2695,6 +2739,8 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     installationQueue,
     createInstallTemporaryDirectory,
     detectMacosCodexApp,
+    detectWindowsCodexPackage = inspectCodexDesktopPackage,
+    probeDesktopRunning = probeCodexDesktopRunning,
     executeCommand,
     codexEnv,
     store,
@@ -2722,6 +2768,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     injectCodexDesktopChineseLocale = injectCodexDesktopChineseLocaleDefault,
   } = options
   let codexDesktopInstalling = false
+  let queuedInstall: { intent: CodexDesktopInstallIntent; result: Promise<CodexDesktopInstallResult> } | undefined
   let macosInstallArchitecture: Promise<MacosDesktopArchitecture> | null = null
   const installCancellations = new InstallCancellationRegistry()
   let codexDesktopManifestCache: {
@@ -2737,11 +2784,14 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     codexDesktopManifestProbePromise = null
   }
 
-  async function inspectCodexDesktopManifestBundle(knownBucketVersion?: string): Promise<DesktopManifestProbeBundle> {
-    if (codexDesktopManifestCache && codexDesktopManifestCache.expiresAt > Date.now()) {
+  async function inspectCodexDesktopManifestBundle(
+    knownBucketVersion?: string, workbench?: WorkbenchCodexInstall,
+  ): Promise<DesktopManifestProbeBundle> {
+    // 工作台的清单请求只属于这次安装，切号或关窗时连同请求一起停，不能让首页共用或缓存它的失败。
+    if (!workbench && codexDesktopManifestCache && codexDesktopManifestCache.expiresAt > Date.now()) {
       return codexDesktopManifestCache.value
     }
-    if (codexDesktopManifestProbePromise) return codexDesktopManifestProbePromise
+    if (!workbench && codexDesktopManifestProbePromise) return codexDesktopManifestProbePromise
 
     const generation = codexDesktopManifestGeneration
     const pending = (async (): Promise<DesktopManifestProbeBundle> => {
@@ -2759,7 +2809,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
           mirror: { version: null, checkedAt, error },
           officialVersion: null,
         }
-        if (generation === codexDesktopManifestGeneration) {
+        if (!workbench && generation === codexDesktopManifestGeneration) {
           codexDesktopManifestCache = {
             expiresAt: Date.now() + codexDesktopLatestFailureCacheTtlMs,
             value,
@@ -2771,16 +2821,18 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       // 官方清单和存储桶清单各读各的，一路失败不连累另一路。
       const architecture = process.arch
       const [officialResult, bucketResult] = await Promise.allSettled([
-        fetchCodexDesktopOfficialVersion(downloadFetch),
-        knownBucketVersion ?? readCodexDesktopBucketVersion(architecture),
+        fetchCodexDesktopOfficialVersion(workbench?.fetch ?? downloadFetch, workbench?.signal),
+        knownBucketVersion ?? readCodexDesktopBucketVersion(architecture, workbench),
       ])
+      workbench?.assertCurrent()
       const { bundle, failed } = buildCodexDesktopManifestBundle(officialResult, bucketResult, checkedAt)
-      if (generation === codexDesktopManifestGeneration) {
+      if (!workbench && generation === codexDesktopManifestGeneration) {
         const ttl = failed ? codexDesktopLatestFailureCacheTtlMs : codexDesktopLatestCacheTtlMs
         codexDesktopManifestCache = { expiresAt: Date.now() + ttl, value: bundle }
       }
       return bundle
     })()
+    if (workbench) return pending
     codexDesktopManifestProbePromise = pending
     try {
       return await pending
@@ -2793,9 +2845,11 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
    * 存储桶清单里那一版，没接存储桶时是 null。清单过期也照读（allowStale）：装的时候过期的桶是最后一路，
    * 比本机新就一定拿得到这个包，首页据此说「可更新」不会落空。
    */
-  async function readCodexDesktopBucketVersion(architecture: 'x64' | 'arm64'): Promise<string | null> {
+  async function readCodexDesktopBucketVersion(architecture: 'x64' | 'arm64', workbench?: WorkbenchCodexInstall): Promise<string | null> {
     if (!bucketDownloads) return null
-    return (await readDesktopBucketPackage(`codex-windows-${architecture}`, downloadFetch, undefined, { allowStale: true })).version
+    return (await readDesktopBucketPackage(
+      `codex-windows-${architecture}`, workbench?.fetch ?? downloadFetch, workbench?.signal, { allowStale: true },
+    )).version
   }
 
   async function inspectCodexDesktopLatestVersion(): Promise<DesktopLatestVersionProbe> {
@@ -2945,15 +2999,43 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     if (!target.isDestroyed()) target.send('desktop:codex-install-progress', progress)
   }
 
+  async function inspectWorkbenchInstall(stagedBundlePath?: string): Promise<{ version: string | null } | null> {
+    if (platformCapabilitiesFor(platform, processArchitecture).codexDesktop.install !== 'managed'
+      || (processArchitecture !== 'x64' && processArchitecture !== 'arm64')) {
+      throw new Error('当前设备不支持安装 Codex 桌面端')
+    }
+    if (platform === 'darwin') {
+      const current = await detectMacosCodexApp(stagedBundlePath ? { stagedBundlePath } : undefined).catch(() => null)
+      if (!current || current.detectionFailed || current.detectionError) throw new Error(codexDesktopDetectionUnfinishedMessage)
+      if (current.app) return current.app
+    } else {
+      const probe = await detectWindowsCodexPackage().catch(() => null)
+      if (!probe || probe.error) throw new Error(codexDesktopDetectionUnfinishedMessage)
+      if (probe.value) return probe.value
+      if (probe.confirmedAbsent !== true) throw new Error(codexDesktopDetectionUnfinishedMessage)
+    }
+    // 安装登记和实际进程可能不同步。不能用首页扫描把未知进程状态折成「没开」。
+    const running = await probeDesktopRunning(platform, 'workbench').catch(() => null)
+    if (running === true) throw new Error('Codex 桌面端正在运行，请先自行退出后重新检测')
+    if (running !== false) throw new Error(codexDesktopDetectionUnfinishedMessage)
+    return null
+  }
+
+  function unchangedCodexDesktop(target: RendererMessageTarget, version: string | null): CodexDesktopInstallResult {
+    sendCodexDesktopInstallProgress(target, { phase: 'completed', percent: 100, message: 'Codex 桌面端已安装，无需重复安装' })
+    return { action: 'unchanged', previousVersion: version, installedVersion: version }
+  }
+
   /**
    * 先从微软商店装。成功返回装好的包；商店这一路走不通就返回原因，由调用方
-   * 换 OpenAI 官网的离线安装包。只有用户点了取消才抛错。
+   * 换 OpenAI 官网的离线安装包。用户取消和工作台复核没通过时直接停止。
    */
   async function installCodexDesktopFromStore(
     target: RendererMessageTarget,
     previousVersion: string | null,
     packageFamilyName: string | null,
     cancellation?: InstallCancellationHandle,
+    workbench?: WorkbenchCodexInstall,
   ): Promise<{ installed: CodexDesktopPackageEntry } | { failure: string; exitCode?: string | null; installerMissing?: boolean }> {
     const storeStartedAt = Date.now()
     sendCodexDesktopInstallProgress(target, {
@@ -2961,7 +3043,10 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       percent: null,
       message: buildCodexDesktopStoreWaitMessage(0, null),
     })
-    const resolution = await resolveStoreInstaller(cancellation?.signal)
+    const signal = workbench?.signal ?? cancellation?.signal
+    workbench?.assertCurrent()
+    const resolution = await resolveStoreInstaller(signal)
+    workbench?.assertCurrent()
     cancellation?.throwIfCancelled()
     if (!resolution.executable) return { failure: '本机的微软商店安装组件不可用', installerMissing: true }
     let command: CommandSpec
@@ -2970,7 +3055,11 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     } catch {
       return { failure: '本机的微软商店安装组件不可用', installerMissing: true }
     }
-    if (previousVersion && packageFamilyName) {
+    if (workbench) {
+      await workbench.beforeNewInstall()
+      workbench.assertCurrent()
+      command = { ...command, argv: [...command.argv, '--no-upgrade'] }
+    } else if (previousVersion && packageFamilyName) {
       // 商店更新一个正开着的桌面端会失败或卡住；存储桶、官网那两路也是装之前先关。
       const processes = selectCodexDesktopProcessesForPackage(
         await listCodexDesktopProcesses('all', { strict: true }), packageFamilyName,
@@ -3005,7 +3094,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         timeoutMs: codexDesktopStoreInstallTimeoutMs,
         maxOutputBytes: 2 * 1024 * 1024,
         acceptedExitCodes: [0],
-        ...(cancellation ? { signal: cancellation.signal } : {}),
+        ...(signal ? { signal } : {}),
         onOutput: (event) => {
           const percent = parseCodexDesktopStoreProgress(event.text)
           if (percent === null || percent === lastPercent) return
@@ -3014,6 +3103,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         },
       })
     } catch (error) {
+      workbench?.assertCurrent()
       cancellation?.throwIfCancelled()
       commandFailure = describeCodexDesktopStoreFailure(error)
       commandExitCode = codexDesktopStoreExitCode(error)
@@ -3022,7 +3112,12 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     }
     // 不只看退出码：商店偶尔报错却已经装好，也可能报成功却没换版本。以本机实际
     // 装着的包为准（包身份与发布者由 selectCodexDesktopPackage 核过）。
-    const installedProbe = await inspectCodexDesktopPackage()
+    workbench?.assertCurrent()
+    const installedProbe = await detectWindowsCodexPackage()
+    workbench?.assertCurrent()
+    if (workbench && (installedProbe.error || (!installedProbe.value && installedProbe.confirmedAbsent !== true))) {
+      throw new WorkbenchCodexInstallStopped(null, new Error(codexDesktopDetectionUnfinishedMessage))
+    }
     const installed = installedProbe.value
     if (installed) {
       const comparison = previousVersion
@@ -3043,13 +3138,15 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     downloaded: { version: string; sha256Base64: string; contentLength: number },
     currentPackage: CodexDesktopPackageEntry | null,
     cancellation?: InstallCancellationHandle,
+    workbench?: WorkbenchCodexInstall,
   ): Promise<CodexDesktopInstallResult> {
     const previousVersion = currentPackage?.version ?? null
     cancellation?.throwIfCancelled()
-    // 从这里开始就会动这台机器上的 Codex Desktop：先关掉正在跑的进程，
-    // 再交给 Add-AppxPackage。中途中断会留下一个装了一半的包，所以封存。
+    if (workbench) await workbench.beforeNewInstall()
+    // 从这里开始就会动这台机器上的 Codex Desktop。只有经典更新可以关闭进程，
+    // 工作台新装连系统安装程序的强制关闭也要关掉。中途中断会留下半个包，所以封存。
     cancellation?.seal(codexDesktopInstallSealReason)
-    const packageFamilyName = stableInstallFamilyName(currentPackage)
+    const packageFamilyName = workbench ? null : stableInstallFamilyName(currentPackage)
     const processes = packageFamilyName
       ? selectCodexDesktopProcessesForPackage(
         await listCodexDesktopProcesses('all', { strict: true }), packageFamilyName,
@@ -3068,15 +3165,24 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       percent: null,
       message: `正在安装 Codex 桌面端 ${downloaded.version}`,
     })
+    workbench?.assertCurrent()
     await addCodexDesktopPackage(packagePath, {
       sha256Base64: downloaded.sha256Base64,
       contentLength: downloaded.contentLength,
-      onElevationRequired: () => sendCodexDesktopInstallProgress(target, {
-        phase: 'installing', percent: null,
-        message: '接下来 Windows 将弹出授权窗口，显示「Windows PowerShell」，这是星芒在调用系统自带的安装工具，请点击「是」继续。',
-      }),
+      ...(workbench ? { forbidShutdown: true, beforeElevation: workbench.beforeNewInstall } : {}),
+      onElevationRequired: () => {
+        sendCodexDesktopInstallProgress(target, {
+          phase: 'installing', percent: null,
+          message: '接下来 Windows 将弹出授权窗口，显示「Windows PowerShell」，这是星芒在调用系统自带的安装工具，请点击「是」继续。',
+        })
+        workbench?.assertCurrent()
+      },
     })
-    const installedPackage = await verifyInstalledCodexDesktop(downloaded.version)
+    const installedPackage = await verifyInstalledCodexDesktop(downloaded.version, detectWindowsCodexPackage).catch((cause: unknown) => {
+      // 安装命令已经成功交回，验证失败时无法断言「没装」，工作台不能接着换一路重装。
+      if (workbench) throw new WorkbenchCodexInstallStopped(null, new Error(codexDesktopDetectionUnfinishedMessage, { cause }))
+      throw cause
+    })
     invalidateCodexDesktopManifestCache()
     const action = previousVersion ? 'updated' : 'installed'
     sendCodexDesktopInstallProgress(target, {
@@ -3100,13 +3206,17 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
    */
   async function installCodexDesktopFromBucket(
     target: RendererMessageTarget,
-    attempt: CodexDesktopInstallAttempt,
+    attempt: CodexDesktopInstallOperation,
     architecture: 'x64' | 'arm64',
     currentPackage: CodexDesktopPackageEntry | null,
     allowStale: boolean,
     cancellation?: InstallCancellationHandle,
   ): Promise<CodexDesktopInstallResult | null> {
     if (!bucketDownloads) return null
+    const { workbench } = attempt
+    const signal = workbench?.signal ?? cancellation?.signal
+    if (workbench) await workbench.beforeNewInstall()
+    workbench?.assertCurrent()
     // 回头那一次在商店、官网后面，开头交代前面几路怎么了。
     const notice = allowStale ? describeCodexDesktopStoreNotice(attempt) : ''
     let temporaryDirectory: string | null = null
@@ -3123,8 +3233,8 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
           installedVersion: currentPackage?.version ?? null,
           allowStale,
           onStaleCodexSource: source => { attempt.staleBucketSource = source },
-          fetchImplementation: downloadFetch,
-          ...(cancellation ? { signal: cancellation.signal } : {}),
+          fetchImplementation: workbench?.fetch ?? downloadFetch,
+          ...(signal ? { signal } : {}),
           onVersion: (version) => {
             attempt.bucketVersion = version
             sendCodexDesktopInstallProgress(target, {
@@ -3148,6 +3258,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         })
       } catch (error) {
         // 取消之后不再换下一路：那是另一次完整下载。
+        workbench?.assertCurrent()
         if (isInstallCancelledError(error)) throw error
         cancellation?.throwIfCancelled()
         attempt.bucketFailure = (error instanceof Error ? error.message : String(error)) || '下载或校验失败'
@@ -3165,8 +3276,10 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
           version: downloaded.version,
           sha256Base64: downloaded.download.sha256Base64,
           contentLength: downloaded.download.size,
-        }, currentPackage, cancellation)
+        }, currentPackage, cancellation, workbench)
       } catch (error) {
+        workbench?.assertCurrent()
+        if (error instanceof WorkbenchCodexInstallStopped) throw error
         if (!shouldContinueAfterCodexDesktopBucketInstall(error, allowStale)) throw error
         // 交给 Windows 装的那一步封存了取消；换下一路时又能取消了。
         cancellation?.unseal()
@@ -3190,13 +3303,15 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
    */
   async function installCodexDesktopFromOfficial(
     target: RendererMessageTarget,
-    attempt: CodexDesktopInstallAttempt,
+    attempt: CodexDesktopInstallOperation,
     architecture: 'x64' | 'arm64',
     currentPackage: CodexDesktopPackageEntry | null,
     knownVersion: string | null,
     abandonWhenSlow: boolean,
     cancellation?: InstallCancellationHandle,
   ): Promise<CodexDesktopInstallResult | null> {
+    const { workbench } = attempt
+    const signal = workbench?.signal ?? cancellation?.signal
     const previousVersion = currentPackage?.version ?? null
     if (previousVersion && knownVersion) {
       const comparison = compareWindowsPackageVersions(previousVersion, knownVersion)
@@ -3224,15 +3339,18 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     try {
       let downloaded: CodexDesktopOfficialDownloadResult
       try {
+        // 创建临时目录、拉起线路都可能跨过切号。接线路前复核一次，线路接好后由 fetch 在每个请求前再核。
+        if (workbench) await workbench.beforeDownload()
+        workbench?.assertCurrent()
         downloaded = await withDownloadRoute(() => downloadCodexDesktopOfficialPackage({
           architecture,
           destination: packagePath,
           installedVersion: previousVersion,
           knownVersion,
           staleBucketSource,
-          fetchImplementation: downloadFetch,
+          fetchImplementation: workbench?.fetch ?? downloadFetch,
           abandonWhenSlow,
-          ...(cancellation ? { signal: cancellation.signal } : {}),
+          ...(signal ? { signal } : {}),
           onVersion: (version) => {
             if (version === knownVersion && !staleBucketSource) return
             sendCodexDesktopInstallProgress(target, {
@@ -3254,6 +3372,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         }))
       } catch (error) {
         // 取消之后不再换下一路：那是另一次完整下载。
+        workbench?.assertCurrent()
         if (isInstallCancelledError(error)) throw error
         cancellation?.throwIfCancelled()
         const detail = error instanceof Error ? error.message : String(error)
@@ -3266,23 +3385,60 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         version: downloaded.version,
         sha256Base64: downloaded.download.sha256Base64,
         contentLength: downloaded.download.total,
-      }, currentPackage, cancellation)
+      }, currentPackage, cancellation, workbench)
     } finally {
       // 同存储桶那一路：Add-AppxPackage 可能还攥着文件，放到后台删。
       void fs.promises.rm(temporaryDirectory, { recursive: true, force: true }).catch(() => undefined)
     }
   }
 
+  function createWorkbenchCodexInstall(
+    target: RendererMessageTarget,
+    intent: Extract<CodexDesktopInstallIntent, { kind: 'workbench' }>,
+    cancellation?: InstallCancellationHandle,
+  ): WorkbenchCodexInstall {
+    const parent = intent.requestSignal && cancellation
+      ? AbortSignal.any([intent.requestSignal, cancellation.signal]) : intent.requestSignal ?? cancellation?.signal
+    const guard = createWorkbenchDownloadGuard(parent, intent.assertInstallAllowed, () => {
+      if (target.isDestroyed()) throw new WorkbenchCodexInstallStopped(null, new Error('登录状态已变化或安装已停用，请重新检测工具。'))
+    })
+    // 换源和交给安装程序之前要重查本机。单个请求只复核会话和资格，避免每次续传都枚举进程、核签名。
+    async function beforeNewInstall(stagedBundlePath?: string): Promise<void> {
+      await guard.beforeDownload()
+      const existing = await inspectWorkbenchInstall(stagedBundlePath).catch((error: unknown) => {
+        throw new WorkbenchCodexInstallStopped(null, error)
+      })
+      guard.assertCurrent()
+      if (existing) throw new WorkbenchCodexInstallStopped(existing)
+      // 核签名、枚举包和进程可能花几秒。探测前的资格不能授权探测后的安装。
+      await guard.beforeDownload()
+    }
+    return {
+      ...guard, beforeNewInstall,
+      fetch: guardedWorkbenchFetch(downloadFetch, guard.signal, guard.beforeDownload, guard.assertCurrent),
+    }
+  }
+
   async function installCodexDesktopOperation(
     target: RendererMessageTarget,
-    cancellation?: InstallCancellationHandle,
-    request?: DesktopAppUpdateRequest,
+    cancellation: InstallCancellationHandle | undefined,
+    intent: CodexDesktopInstallIntent,
   ): Promise<CodexDesktopInstallResult> {
-    const attempt: CodexDesktopInstallAttempt = { storeFailure: null, storeExitCode: null, updating: false }
+    const attempt: CodexDesktopInstallOperation = { storeFailure: null, storeExitCode: null, updating: false }
     try {
-      return await installCodexDesktopFromSources(target, attempt, cancellation, request)
-    } catch (error) {
-      if (isInstallCancelledError(error) || cancellation?.cancelled === true) throw error
+      if (intent.kind === 'workbench') {
+        attempt.workbench = createWorkbenchCodexInstall(target, intent, cancellation)
+        await attempt.workbench.beforeNewInstall()
+      }
+      return await installCodexDesktopFromSources(target, attempt, cancellation, intent.kind === 'classic' ? intent.request : undefined)
+    } catch (caught) {
+      const signal = attempt.workbench?.signal
+      const error = signal?.aborted ? signal.reason : caught
+      if (error instanceof WorkbenchCodexInstallStopped) {
+        if (error.existing) return unchangedCodexDesktop(target, error.existing.version)
+        throw error.cause
+      }
+      if (signal?.aborted || isInstallCancelledError(error) || cancellation?.cancelled === true) throw error
       if (platform === 'darwin') throw toCodexDesktopMacInstallFailure(error)
       throw toCodexDesktopInstallFailure(error, attempt)
     }
@@ -3336,10 +3492,16 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       current = await detectMacosCodexApp().catch(() => null)
     }
     if (current?.app && request?.update) return updateCodexDesktopOnMac(target, current.app, request, cancellation)
-    if (current?.app) {
-      sendCodexDesktopInstallProgress(target, { phase: 'completed', percent: 100, message: 'Codex 桌面端已安装，无需重复安装' })
-      return { action: 'unchanged', previousVersion: current.app.version, installedVersion: current.app.version }
-    }
+    if (current?.app) return unchangedCodexDesktop(target, current.app.version)
+    return installMissingCodexDesktopOnMac(target, cancellation, current)
+  }
+
+  async function installMissingCodexDesktopOnMac(
+    target: RendererMessageTarget,
+    cancellation: InstallCancellationHandle | undefined,
+    current: MacosCodexAppInspection | null,
+    workbench?: WorkbenchCodexInstall,
+  ): Promise<CodexDesktopInstallResult> {
     // root 身份下装出来的应用归 root，客户自己的账号更新不了它（同 external-client-runtime）。
     // 已经装好的那份不动它，照上面说一句就行，所以放在后面。
     if (getuid() === 0) {
@@ -3349,10 +3511,11 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     // 它多半是客户装好的正版，只是没来得及核对，说「不是官方原版」、叫客户移到废纸篓就错了。
     // 检测核对过、确定不过关的那份（签名不对、架构不兼容、可执行文件坏了）不算：再测几次都一样，
     // 照旧说不是官方原版，客户才知道要把它挪走。别处另一份不过关的不连累它（rejectedPaths 按路径记）。
-    const detectionUnfinished = !current || current.detectionFailed
+    const detectionUnfinished = !workbench && (!current || current.detectionFailed)
     const architecture = await resolveMacosInstallArchitecture()
     cancellation?.throwIfCancelled()
-    const signal = cancellation?.signal
+    workbench?.assertCurrent()
+    const signal = workbench?.signal ?? cancellation?.signal
     const installed = await installMacosApp({
       tool: 'codexDesktop',
       architecture,
@@ -3369,6 +3532,10 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         message: event.message,
       }),
       ...(signal ? { signal } : {}),
+      ...(workbench ? {
+        beforeDownload: workbench.beforeDownload, beforeNewInstall: workbench.beforeNewInstall,
+        assertNewInstallCurrent: workbench.assertCurrent,
+      } : {}),
       ...(detectionUnfinished
         ? { detectionUnfinished: { message: codexDesktopDetectionUnfinishedMessage, rejectedPaths: current?.rejectedPaths ?? [] } }
         : {}),
@@ -3452,7 +3619,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
 
   async function installCodexDesktopFromSources(
     target: RendererMessageTarget,
-    attempt: CodexDesktopInstallAttempt,
+    attempt: CodexDesktopInstallOperation,
     cancellation?: InstallCancellationHandle,
     request?: DesktopAppUpdateRequest,
   ): Promise<CodexDesktopInstallResult> {
@@ -3460,30 +3627,43 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     cancellation?.throwIfCancelled()
     // 安装包有几百兆，磁盘快满时下到一半才失败最难受；读不到空间照常放行。
     await assertInstallDiskSpace?.('Codex 桌面端安装失败')
-    if (platform === 'darwin') return installCodexDesktopOnMac(target, cancellation, request)
+    const { workbench } = attempt
+    workbench?.assertCurrent()
+    if (platform === 'darwin') {
+      return workbench
+        ? installMissingCodexDesktopOnMac(target, cancellation, null, workbench)
+        : installCodexDesktopOnMac(target, cancellation, request)
+    }
     if (platform !== 'win32') throw new Error('Codex 桌面端安装目前仅支持 Windows')
     const architecture = process.arch === 'x64' || process.arch === 'arm64'
       ? process.arch
       : null
     if (!architecture) throw new Error(`Codex 桌面端不支持当前处理器架构 ${process.arch}`)
 
-    const { combined, storeAvailable } = await inspectCodexDesktopBeforeInstall({
-      combined: runCodexDesktopCombinedProbe,
-      storeAvailability: () => inspectStoreAvailability(cancellation?.signal),
-    })
-    cancellation?.throwIfCancelled()
-    attempt.storeUnavailable = storeAvailable === false
-    const currentProbe = combined.packageProbe
-    if (currentProbe.error) throw codexDesktopPackageProbeError(currentProbe.error, currentProbe)
-    const currentPackage = currentProbe.value
-    const firstInstall = canAttemptCodexDesktopFirstInstallFallback(
-      currentPackage,
-      combined.match,
-      combined.processes,
-      currentProbe.confirmedAbsent === true,
-    )
-    if (!firstInstall && !currentPackage) {
-      throw new Error('已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重新检测」后重试')
+    let currentPackage: CodexDesktopPackageEntry | null = null
+    if (workbench) {
+      // 工作台已单独确认当前用户没有安装和运行。经典路径会在发现现有版本时改走更新，不能复用。
+      attempt.storeUnavailable = await inspectStoreAvailability(workbench.signal).catch(() => null) === false
+      workbench.assertCurrent()
+    } else {
+      const { combined, storeAvailable } = await inspectCodexDesktopBeforeInstall({
+        combined: runCodexDesktopCombinedProbe,
+        storeAvailability: () => inspectStoreAvailability(cancellation?.signal),
+      })
+      cancellation?.throwIfCancelled()
+      attempt.storeUnavailable = storeAvailable === false
+      const currentProbe = combined.packageProbe
+      if (currentProbe.error) throw codexDesktopPackageProbeError(currentProbe.error, currentProbe)
+      currentPackage = currentProbe.value
+      const firstInstall = canAttemptCodexDesktopFirstInstallFallback(
+        currentPackage,
+        combined.match,
+        combined.processes,
+        currentProbe.confirmedAbsent === true,
+      )
+      if (!firstInstall && !currentPackage) {
+        throw new Error('已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重新检测」后重试')
+      }
     }
     const previousVersion = currentPackage?.version ?? null
     attempt.updating = previousVersion !== null
@@ -3496,10 +3676,13 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     const bucketResult = await installCodexDesktopFromBucket(target, attempt, architecture, currentPackage, false, cancellation)
     if (bucketResult) return bucketResult
     cancellation?.throwIfCancelled()
-    invalidateCodexDesktopManifestCache()
+    if (workbench) await workbench.beforeNewInstall()
+    else invalidateCodexDesktopManifestCache()
+    workbench?.assertCurrent()
     // Reuse only a version already read from the fresh, validated index in this install.
-    const probe = inspectCodexDesktopManifestBundle(attempt.bucketVersion)
-    const manifestBundle = await (cancellation ? raceAbort(probe, cancellation.signal) : probe)
+    const probe = inspectCodexDesktopManifestBundle(attempt.bucketVersion, workbench)
+    const signal = workbench?.signal ?? cancellation?.signal
+    const manifestBundle = await (signal ? raceAbort(probe, signal) : probe)
     cancellation?.throwIfCancelled()
     if (attempt.storeUnavailable) {
       // 商店、官网离线安装包、过期的存储桶的先后不变；只是这台电脑根本没有商店，空等那一步没有意义。
@@ -3509,8 +3692,10 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         message: `${codexDesktopNoStoreNotice}，先使用 OpenAI 官网的离线安装包${previousVersion ? '更新' : '安装'} Codex 桌面端。`,
       })
     } else if (!previousVersion || shouldTryCodexDesktopStoreUpdate(previousVersion, manifestBundle.latest.version)) {
+      if (workbench) await workbench.beforeNewInstall()
+      workbench?.assertCurrent()
       const storeResult = await installCodexDesktopFromStore(
-        target, previousVersion, stableInstallFamilyName(currentPackage), cancellation,
+        target, previousVersion, stableInstallFamilyName(currentPackage), cancellation, workbench,
       )
       if ('installed' in storeResult) {
         invalidateCodexDesktopManifestCache()
@@ -3535,6 +3720,8 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     // 商店没走通（或者根本没有商店）才走官网那一路；商店没试是因为官网说没有更新的版本，
     // 那官网的包也一样不用下。后面还有过期的存储桶可退时，官网太慢就让给它。
     if (attempt.storeUnavailable || attempt.storeFailure !== null) {
+      if (workbench) await workbench.beforeNewInstall()
+      workbench?.assertCurrent()
       const officialResult = await installCodexDesktopFromOfficial(
         target, attempt, architecture, currentPackage, manifestBundle.officialVersion, attempt.bucketStale === true, cancellation,
       )
@@ -3564,13 +3751,13 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
 
   async function installCodexDesktopOperationWithProgress(
     target: RendererMessageTarget,
-    cancellation?: InstallCancellationHandle,
-    request?: DesktopAppUpdateRequest,
+    cancellation: InstallCancellationHandle | undefined,
+    intent: CodexDesktopInstallIntent,
   ): Promise<CodexDesktopInstallResult> {
     if (codexDesktopInstalling) throw new Error('Codex 桌面端正在安装或更新，请勿重复操作')
     codexDesktopInstalling = true
     try {
-      return await installCodexDesktopOperation(target, cancellation, request)
+      return await installCodexDesktopOperation(target, cancellation, intent)
     } catch (error) {
       // 取消是用户自己按的，不是安装失败：换成统一的中文文案，免得界面像出了故障。
       if (isInstallCancelledError(error) || cancellation?.cancelled === true) {
@@ -3590,25 +3777,48 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     target: RendererMessageTarget,
     request?: DesktopAppUpdateRequest,
   ): Promise<CodexDesktopInstallResult> {
+    return enqueueCodexDesktopInstall(target, { kind: 'classic', request })
+  }
+
+  async function installWorkbenchCodexDesktop(
+    target: RendererMessageTarget,
+    assertInstallAllowed: () => void | Promise<void>,
+    requestSignal?: AbortSignal,
+  ): Promise<void> {
+    if (typeof assertInstallAllowed !== 'function') throw new Error('无法确认安装资格，请重试')
+    await enqueueCodexDesktopInstall(target, { kind: 'workbench', assertInstallAllowed, requestSignal })
+  }
+
+  function enqueueCodexDesktopInstall(
+    target: RendererMessageTarget,
+    intent: CodexDesktopInstallIntent,
+  ): Promise<CodexDesktopInstallResult> {
     // 重复点击复用队列里的同一个 Promise，所以这里也不能再开一个取消句柄：
     // 后点的那次会把前一次的句柄挤掉，取消按钮就再也找不到正在跑的安装。
-    if (installCancellations.has(codexDesktopInstallKey)) {
-      return installationQueue.enqueue(
-        codexDesktopInstallKey,
-        () => installCodexDesktopOperationWithProgress(target, undefined, request),
-      )
+    const busy = () => Promise.reject<CodexDesktopInstallResult>(new Error('Codex 桌面端正在安装或更新，请勿重复操作'))
+    if (queuedInstall) {
+      // 经典更新可能关掉应用，工作台也不能借另一个账号的复核结果。
+      const existing = queuedInstall.intent
+      if (existing.kind !== intent.kind || (existing.kind === 'workbench' && intent.kind === 'workbench'
+        && (existing.assertInstallAllowed !== intent.assertInstallAllowed || existing.requestSignal !== intent.requestSignal))) return busy()
+      return queuedInstall.result
     }
+    // 共享队列中另一份服务的同名任务不会执行本次回调，不能把它的结果交给当前请求。
+    const { activeKeys, pendingKeys } = installationQueue.snapshot()
+    if (activeKeys.includes(codexDesktopInstallKey) || pendingKeys.includes(codexDesktopInstallKey)) return busy()
     // 句柄在入队之前登记：排在别的安装后面等待时也要能取消。
     const cancellation = installCancellations.begin(codexDesktopInstallKey)
+    const queueSignal = intent.kind === 'workbench' && intent.requestSignal
+      ? AbortSignal.any([cancellation.signal, intent.requestSignal]) : cancellation.signal
     let started = false
-    return installationQueue.enqueue(
+    const result = installationQueue.enqueue(
       codexDesktopInstallKey,
       () => {
         started = true
-        return installCodexDesktopOperationWithProgress(target, cancellation, request)
+        return installCodexDesktopOperationWithProgress(target, cancellation, intent)
       },
       {
-        signal: cancellation.signal,
+        signal: queueSignal,
         // 排在别的安装后面时（同一时刻只能有一个系统安装程序在跑）卡片写「排队中」；轮到了先换回
         //「正在安装」，装之前那几秒的检测完了，下载进度随后接上。
         waitNotice: {
@@ -3617,12 +3827,17 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         },
       },
     ).catch((error: unknown) => {
-      if (started) throw error
+      if (started || !isInstallCancelledError(error)) throw error
       // 排着队时取消的那次直接出队，不用等前面那项装完；它没跑过，取消的那句和进度在这里补上。
       const cancelled = new InstallCancelledError('Codex 桌面端安装已取消')
       sendCodexDesktopInstallProgress(target, { phase: 'error', percent: null, message: cancelled.message })
       throw cancelled
-    }).finally(() => cancellation.release())
+    }).finally(() => {
+      queuedInstall = undefined
+      cancellation.release()
+    })
+    queuedInstall = { intent, result }
+    return result
   }
 
   function cancelCodexDesktopInstall(): InstallCancellationOutcome {
@@ -4144,6 +4359,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     inspectCodexDesktop,
     inspectCodexDesktopUpdate,
     installCodexDesktop,
+    installWorkbenchCodexDesktop,
     cancelCodexDesktopInstall,
     uninstallCodexDesktop,
     resetCodexDesktop,
