@@ -161,16 +161,22 @@ export function buildCopyName(relative: string, attempt: number): string {
   return path.posix.join(dir, `${name}_副本${attempt > 1 ? attempt : ''}${ext}`)
 }
 
-async function withTimeout(work: Promise<unknown>, milliseconds: number): Promise<void> {
+/** 到点还没回来的按 null 算。 */
+async function withTimeout<T>(work: Promise<T>, milliseconds: number): Promise<T | null> {
   let timer: NodeJS.Timeout | undefined
-  await Promise.race([
-    work.catch(() => undefined),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, milliseconds)
-      timer.unref()
-    }),
-  ])
-  clearTimeout(timer)
+  try {
+    return await Promise.race([
+      work,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), milliseconds)
+        timer.unref()
+      }),
+    ])
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export function createTeamworkService(options: TeamworkServiceOptions): TeamworkService {
@@ -424,7 +430,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       }
       const live = lives.get(opened.sessionId)
       if (live?.round === round) {
-        if (sent.outcome === 'unknown') await withTimeout(agents.stop({ lease, sessionId: opened.sessionId }), stopTimeoutMs)
+        if (sent.outcome === 'unknown') await stopSession(team, opened.sessionId, lease)
         await retire(team, live)
       }
       await failRound(team, round, sent.outcome === 'not-sent' ? sent.failure : 'unknown-error', { hasProgress: sent.outcome === 'unknown', unconfirmed: sent.outcome === 'unknown' })
@@ -515,12 +521,18 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     return [...lives.values()].filter(({ teamworkId, round }) => teamworkId === team.teamworkId && (taskId === undefined || round.taskId === taskId))
   }
 
+  async function stopSession(team: StoredTeamwork, sessionId: string, lease: UiAccountLease): Promise<void> {
+    const result = await withTimeout(agents.stop({ lease, sessionId }), stopTimeoutMs)
+    // 没法证明工具关掉了，它就还可能在改文件：照实告诉客户，不说成已经停好。
+    if (!result?.toolClosed) addEntry(team, { kind: 'notice', icon: 'kept', text: '未能确认程序已完全停止，继续前请先查看文件。' })
+  }
+
   /** 停住一轮。停之前先把它从表里拿掉，晚到的请求一律不认。 */
   async function stopLive(team: StoredTeamwork, live: LiveRound): Promise<void> {
     if (lives.get(live.sessionId) !== live) return
     lives.delete(live.sessionId)
     live.round.state = 'stopped'
-    await withTimeout(agents.stop({ lease: live.lease, sessionId: live.sessionId }), stopTimeoutMs)
+    await stopSession(team, live.sessionId, live.lease)
     await retire(team, live)
   }
 
@@ -731,6 +743,24 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       whenLost: 'use-new',
       buildText: (blockId) => buildSummaryPrompt(team, blockId),
     })
+  }
+
+  function refreshPlannedFiles(team: StoredTeamwork): boolean {
+    let changed = false
+    team.tasks = team.tasks.map((task) => {
+      const writes = task.plan.writes.map((file) => ({ ...file, exists: fs.existsSync(path.join(team.folder.real, file.relative)) }))
+      if (writes.every(({ exists }, index) => exists === task.plan.writes[index].exists)) return task
+      changed = true
+      return { ...task, plan: { ...task.plan, writes } }
+    })
+    return changed
+  }
+
+  /** 说好是新建的，写之前却冒出来一个不是 AI 写的：那是客户自己放进来的，不在同意的范围里。 */
+  function consentedNow(team: StoredTeamwork, task: StoredTask): ReadonlySet<string> {
+    const written = new Set(team.tasks.flatMap(({ changed }) => changed))
+    const appeared = task.plan.writes.filter(({ relative, exists }) => !exists && !written.has(relative) && fs.existsSync(path.join(team.folder.real, relative)))
+    return new Set(task.consented.filter((key) => !appeared.some((file) => file.key === key)))
   }
 
   async function finishPlan(team: StoredTeamwork, answer: string, blockId: string): Promise<void> {
@@ -1007,7 +1037,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       mayChange,
       mode: team.permissionMode,
       folder: reopenProjectFolder(team.folder),
-      consented: new Set(task?.consented ?? []),
+      consented: task ? consentedNow(team, task) : new Set(),
       action: event.action,
       incomplete: event.incomplete,
     })
@@ -1098,7 +1128,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await grantFiles(team, live, portApprovalId, files, pending.acceptNoCopy)
       return
     }
-    const commandRunId = decision.verdict === 'ask' && decision.kind === 'command' ? await recorder.beginCommand(team.teamworkId) : null
+    // 说不清会不会改文件的操作，跟命令一样前后各看一遍文件夹。
+    const commandRunId = await recorder.beginCommand(team.teamworkId)
     live.granted.set(portApprovalId, { changes: [], commandRunId })
     if (!await answerPort(live, portApprovalId, true)) {
       live.granted.delete(portApprovalId)
@@ -1183,7 +1214,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       lives.delete(live.sessionId)
       live.round.state = 'stopped'
     }
-    await Promise.all(running.map((live) => withTimeout(agents.stop({ lease: live.lease, sessionId: live.sessionId }), stopTimeoutMs)))
+    await Promise.all(running.map((live) => stopSession(team, live.sessionId, live.lease)))
     for (const live of running) {
       await retire(team, live)
       if (live.round.purpose === 'extra-review') await recordExtraReview(team, live.round, 'failed', '检查已停止。').catch((error) => report('teamwork-review-stop-failed', error))
@@ -1388,6 +1419,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (blocked) {
         await commit(team)
         return refuse('PROVIDER_UNAVAILABLE', blocked)
+      }
+      if (refreshPlannedFiles(team)) {
+        // 看清单的时候说是新建，现在已经有了（或者反过来）：客户同意的不是这一份。
+        await commit(team)
+        return stale()
       }
       arrange(team)
       const tasks = activeTasks(team)

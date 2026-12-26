@@ -1,0 +1,117 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { createFakeHostedChatPort, type FakeHostedTurn } from '../native-chat/internal/fake.test-support'
+import type { HostedChatPort } from '../native-chat/internal/types'
+import { createTaskRollbackService } from '../task-rollback'
+import type { UiAccountLease } from '../task-rollback/contract'
+import type { AgentEvent } from './agent-port'
+import type { TeamworkSnapshot } from './contract'
+import { classifyChatFailure, createHostedAgents } from './hosted-agents'
+import { createTeamworkService } from './service'
+
+const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+let base: string
+let folder: string
+
+beforeEach(() => {
+  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-hosted-')))
+  folder = path.join(base, '项目')
+  fs.mkdirSync(folder)
+})
+
+afterEach(() => fs.rmSync(base, { recursive: true, force: true }))
+
+function connect(onTurn?: (turn: FakeHostedTurn) => void | Promise<void>) {
+  const chats = createFakeHostedChatPort({ origin: 'teamwork', lease, onTurn })
+  // 假入口的厂商清单比真的少几项，这里补成真的样子。
+  const port: HostedChatPort = {
+    ...chats.port,
+    listProviders: async () => ({ ok: true, data: { providers: ['dsh', 'codex', 'claude'].map((id) => ({ id, displayName: id, availability: 'ready', billingSource: { activeSource: 'xingmang-account' } })) } as never }),
+  }
+  const agents = createHostedAgents(port, () => true, () => lease)
+  const events: AgentEvent[] = []
+  agents.subscribe((event) => events.push(event))
+  return { chats, agents, events }
+}
+
+function finish(turn: FakeHostedTurn, value: unknown): void {
+  const id = /\[\[XM-([0-9a-f]+)/.exec(turn.input.text)?.[1] ?? ''
+  turn.complete(`好的\n[[XM-${id}\n${JSON.stringify(value)}\nXM-${id}]]`)
+}
+
+describe('teamwork over the hosted chats', () => {
+  it('runs from the plan to the summary', async () => {
+    const { chats, agents } = connect(async (turn) => {
+      const { text } = turn.input
+      if (text.startsWith('请把下面这件事拆成')) finish(turn, { title: '周报', main: 1, tasks: [{ title: '甲', goal: '写', requirements: ['写'], steps: ['写'], reads: [], writes: ['甲.md'], after: [], provider: 'codex' }] })
+      else if (text.startsWith('请检查')) finish(turn, { passed: true, summary: '好' })
+      else if (text.startsWith('几项任务都结束了')) finish(turn, { summary: ['完成。'] })
+      else {
+        const target = path.join(folder, '甲.md')
+        const answer = await turn.askApproval({ writeTargets: [{ absolutePath: target, change: 'create' }] })
+        if (answer?.decision === 'allow-once') fs.writeFileSync(target, '内容')
+        finish(turn, { summary: '写好了' })
+      }
+    })
+    const rollback = createTaskRollbackService({ rootDirectory: path.join(base, 'rollback'), getLease: () => lease, trashItem: async () => undefined })
+    const teamwork = createTeamworkService({ rootDirectory: path.join(base, 'teamwork'), getLease: () => lease, agents, recorder: rollback.recorder, resolveProject: async () => ({ folder, displayName: '项目' }) })
+    async function until(status: TeamworkSnapshot['status']): Promise<TeamworkSnapshot> {
+      for (let attempt = 0; attempt < 500; attempt += 1) {
+        const result = await teamwork.domain.getByConversation({ conversationId: 'c' })
+        if (result.ok && result.data?.status === status) return result.data
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      throw new Error(`never ${status}`)
+    }
+    await teamwork.domain.create({ clientRequestId: 'r', conversationId: 'c', projectId: 'p', coordinatorProviderId: 'claude', permissionMode: 'ask', text: '写周报' })
+    const ready = await until('awaiting-start')
+    await teamwork.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision })
+    const done = await until('completed')
+    expect(done.summary).toEqual(['完成。'])
+    expect(fs.readFileSync(path.join(folder, '甲.md'), 'utf8')).toBe('内容')
+    expect(chats.turns).toHaveLength(4)
+    expect(chats.turns.every(({ input }) => input.permission === 'ask-every-write' && input.lease.sessionRevision === 1)).toBe(true)
+    expect(chats.opened()[1].providerId).toBe('codex')
+    await teamwork.dispose()
+  })
+
+  it('refuses a write without exact files and passes a cut request on as incomplete', async () => {
+    const { chats, agents, events } = connect()
+    const opened = await agents.openSession({ lease, providerId: 'claude', folder, sessionId: null, access: 'ask-before-writing' })
+    if (!opened.ok) throw new Error('not opened')
+    await agents.send({ lease, sessionId: opened.sessionId, roundId: 'round-1', text: '写' })
+    const [turn] = chats.turns
+    expect(await turn.askApproval({ approval: { kind: 'edit-file' }, writeTargets: null })).toMatchObject({ decision: 'deny' })
+    expect(events).toEqual([])
+    void turn.askApproval({ approval: { kind: 'command', command: 'npm run', complete: false } })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(events).toMatchObject([{ type: 'approval-requested', roundId: 'round-1', action: { kind: 'command', command: 'npm run' }, incomplete: true }])
+  })
+
+  it('keeps apart what was not sent, what is unknown and what belongs to another login', async () => {
+    const { chats, agents } = connect()
+    const opened = await agents.openSession({ lease, providerId: 'codex', folder, sessionId: null, access: 'read-only' })
+    if (!opened.ok) throw new Error('not opened')
+    chats.failNextSend('unknown')
+    expect(await agents.send({ lease, sessionId: opened.sessionId, roundId: 'a', text: '一' })).toEqual({ outcome: 'unknown' })
+    chats.failNextSend('not-sent')
+    expect(await agents.send({ lease, sessionId: opened.sessionId, roundId: 'b', text: '二' })).toEqual({ outcome: 'not-sent', failure: 'service-unreachable' })
+    chats.changeLease({ ...lease, userId: 8 })
+    expect(await agents.send({ lease, sessionId: opened.sessionId, roundId: 'c', text: '三' })).toMatchObject({ outcome: 'not-sent' })
+    expect(chats.turns).toHaveLength(0)
+  })
+
+  it('opens a new conversation only when the old one is really gone', async () => {
+    const { agents } = connect()
+    expect(await agents.openSession({ lease, providerId: 'codex', folder, sessionId: 'gone', access: 'read-only' })).toMatchObject({ ok: true, resumed: false })
+    expect(await agents.openSession({ lease: { ...lease, sessionRevision: 2 }, providerId: 'codex', folder, sessionId: 'gone', access: 'read-only' })).toMatchObject({ ok: false })
+  })
+
+  it('tells the customer network from a service that does not answer', () => {
+    expect(classifyChatFailure('NETWORK_ERROR', false)).toBe('local-network-offline')
+    expect(classifyChatFailure('NETWORK_ERROR', true)).toBe('service-unreachable')
+    expect(classifyChatFailure('INSUFFICIENT_BALANCE', true)).toBe('insufficient-balance')
+  })
+})

@@ -84,8 +84,8 @@ export interface AgentPort {
   openSession(input: AgentOpenInput): Promise<AgentOpenResult>
   /** 同一个 roundId 只发一次。 */
   send(input: AgentCaller & Readonly<{ sessionId: string; roundId: string; text: string }>): Promise<AgentSendResult>
-  /** 停住这一轮；返回以后不能再有新请求。 */
-  stop(input: AgentCaller & Readonly<{ sessionId: string }>): Promise<void>
+  /** 停住这一轮。toolClosed 是 true 才说明工具已经关掉，不会再碰文件。 */
+  stop(input: AgentCaller & Readonly<{ sessionId: string }>): Promise<{ readonly toolClosed: boolean }>
   respondApproval(input: AgentCaller & Readonly<{ sessionId: string; approvalId: string; allow: boolean; reason?: string }>): Promise<boolean>
   respondQuestion(input: AgentCaller & Readonly<{
     sessionId: string

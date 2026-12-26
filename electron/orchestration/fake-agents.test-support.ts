@@ -44,6 +44,7 @@ export function createFakeAgents(providers: ReadonlyArray<AgentProvider>, behave
   const control = {
     providers: [...providers],
     behave,
+    toolCloses: true,
     send: null as null | (() => Promise<AgentSendResult> | AgentSendResult | null),
     open: null as null | (() => AgentFailureKind | null),
   }
@@ -107,6 +108,7 @@ export function createFakeAgents(providers: ReadonlyArray<AgentProvider>, behave
     },
     async stop({ sessionId }) {
       stops.push(sessionId)
+      return { toolClosed: control.toolCloses }
     },
     async respondApproval({ approvalId, allow, reason }) {
       const answer = approvals.get(approvalId)

@@ -200,10 +200,10 @@ export interface TeamworkSnapshot {
   /** 开始以前客户去掉的，可以加回来。 */
   readonly removedTasks: readonly { readonly taskId: string; readonly title: string }[]
   /**
-   * 点「开始」就等于同意写入的文件，由主进程核对过再给，写的是在文件夹里的位置。
+   * 点「开始」就等于同意写入的文件，由主进程核对过再给，写的是在文件夹里的位置，和会新建还是会改动原有的。
    * 只对这个 revision 有效；没写明的不在里面，做到时照样每次问。
    */
-  readonly consentedFiles: readonly string[]
+  readonly consentedFiles: readonly { readonly location: string; readonly change: 'create' | 'modify' }[]
   /** 还不能开始的原因；能开始时为 null。 */
   readonly startBlockedReason: string | null
   readonly approvals: readonly TeamworkApproval[]

@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { FolderFileError, resolveFolderFile, type FolderFile, type ProjectFolder } from '../task-rollback/file-state'
 import { cleanLine, cleanLines } from './answer-block'
@@ -9,6 +10,8 @@ const maximumFilesPerTask = 40
 export interface PlannedFile {
   readonly relative: string
   readonly key: string
+  /** 列清单时磁盘上已经有这个文件：会改动原有的，不是新建。 */
+  readonly exists: boolean
 }
 
 export interface PlannedTask {
@@ -65,7 +68,7 @@ function readWrites(folder: ProjectFolder, value: unknown): WriteReading {
     const file = readPlannedFile(folder, item)
     if (file === 'unclear') unclear = true
     else if (file === 'outside') outside = true
-    else files.set(file.key, { relative: file.relative, key: file.key })
+    else files.set(file.key, { relative: file.relative, key: file.key, exists: fs.existsSync(file.absolute) })
   }
   return { files: [...files.values()], unclear, outside }
 }
@@ -129,7 +132,7 @@ export function readPlan(value: Readonly<Record<string, unknown>> | null, folder
 
 export interface SchedulableTask {
   readonly taskId: string
-  readonly writes: ReadonlyArray<PlannedFile>
+  readonly writes: ReadonlyArray<Pick<PlannedFile, 'key'>>
   readonly writesAnywhere: boolean
   readonly after: ReadonlyArray<string>
 }

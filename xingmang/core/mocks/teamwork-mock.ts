@@ -84,7 +84,7 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
         providers,
         tasks: [createTask('t1', '汇总订单和退款', 1, 'deepseek', 'claude', '订单汇总.docx'), createTask('t2', '撰写经营周报', 2, 'claude', 'deepseek', '经营周报.docx')],
         removedTasks: [],
-        consentedFiles: ['订单汇总.docx', '经营周报.docx'],
+        consentedFiles: [{ location: '订单汇总.docx', change: 'create' }, { location: '经营周报.docx', change: 'create' }],
         startBlockedReason: null,
         approvals: [],
         questions: [],

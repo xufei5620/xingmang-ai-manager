@@ -36,7 +36,7 @@ function isTextList(value: unknown): boolean {
 
 function isPlannedTask(value: unknown): boolean {
   return isRecord(value) && hasTexts(value, ['taskId', 'title', 'goal']) && ['requirements', 'steps', 'reads', 'after'].every((name) => isTextList(value[name]))
-    && Array.isArray(value.writes) && value.writes.every((file) => isRecord(file) && hasTexts(file, ['relative', 'key'])) && typeof value.writesAnywhere === 'boolean'
+    && Array.isArray(value.writes) && value.writes.every((file) => isRecord(file) && hasTexts(file, ['relative', 'key']) && typeof file.exists === 'boolean') && typeof value.writesAnywhere === 'boolean'
 }
 
 function isStoredTask(value: unknown): boolean {

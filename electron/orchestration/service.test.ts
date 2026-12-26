@@ -167,7 +167,7 @@ describe('teamwork from the first message to the summary', () => {
       { title: '撰写周报', writes: ['周报.md'], after: [1, 2], provider: 'grok' },
     )))
     const ready = await prepare(world)
-    expect(ready).toMatchObject({ status: 'awaiting-start', title: '经营周报', startBlockedReason: null, consentedFiles: ['订单汇总.md', '评价摘要.md', '周报.md'] })
+    expect(ready).toMatchObject({ status: 'awaiting-start', title: '经营周报', startBlockedReason: null, consentedFiles: ['订单汇总.md', '评价摘要.md', '周报.md'].map((location) => ({ location, change: 'create' })) })
     expect(ready.tasks.map(({ stage }) => stage)).toEqual([1, 1, 2])
     expect(world.turns).toHaveLength(1)
 
@@ -204,7 +204,7 @@ describe('teamwork from the first message to the summary', () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }, { title: '乙', writes: ['乙.md'] })))
     const ready = await prepare(world)
     const changed = unwrap(await world.domain.changePlan({ teamworkId: ready.teamworkId, revision: ready.revision, removeTaskIds: ['t2'], providerByTaskId: { t1: 'grok' } }))
-    expect(changed).toMatchObject({ consentedFiles: ['甲.md'], removedTasks: [{ taskId: 't2', title: '乙' }] })
+    expect(changed).toMatchObject({ consentedFiles: [{ location: '甲.md', change: 'create' }], removedTasks: [{ taskId: 't2', title: '乙' }] })
     expect(changed.tasks[0]).toMatchObject({ providerId: 'grok', suggestedProviderId: 'claude' })
     expect(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
     expect(rounds(world, 'work')).toHaveLength(0)
@@ -246,6 +246,30 @@ describe('teamwork permissions', () => {
     const done = await until(world, ({ status }) => status === 'completed')
     expect(done.tasks[0].resultSummary).toBe('只写了一个')
     expect(read('别的.md')).toBeNull()
+  })
+
+  it('does not count a file the customer made after seeing the list as accepted', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      work: async (turn) => {
+        // 点完开始、动手之前客户自己放进来的，照样要问。
+        fs.writeFileSync(at('甲.md'), '客户自己的')
+        turn.finish({ summary: String(await writeFile(turn, '甲.md', 'AI')) })
+      },
+    }))
+    const ready = await prepare(world)
+    fs.writeFileSync(at('甲.md'), '客户自己的')
+    expect(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    const seen = await current(world)
+    expect(seen.consentedFiles).toEqual([{ location: '甲.md', change: 'modify' }])
+    fs.rmSync(at('甲.md'))
+    await world.domain.start({ teamworkId: seen.teamworkId, revision: seen.revision })
+    const again = await current(world)
+    unwrap(await world.domain.start({ teamworkId: again.teamworkId, revision: again.revision }))
+    const asking = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(asking.approvals[0]).toMatchObject({ kind: 'write', fileNames: ['甲.md'] })
+    unwrap(await world.domain.respondApproval({ teamworkId: asking.teamworkId, approvalId: asking.approvals[0].approvalId, choice: 'deny' }))
+    await until(world, ({ status }) => status === 'completed')
+    expect(read('甲.md')).toBe('客户自己的')
   })
 
   it('always asks before deleting and before a command, even in the widest mode', async () => {
@@ -540,6 +564,16 @@ describe('teamwork stop, restart and account change', () => {
     unwrap(await world.domain.resume({ teamworkId: stopped.teamworkId, revision: stopped.revision }))
     await until(world, ({ status }) => status === 'completed')
     expect(rounds(world, 'work').slice(2).every(({ prompt }) => prompt.startsWith('刚才中断了'))).toBe(true)
+  })
+
+  it('says so when it cannot prove that a tool has gone', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: never }))
+    world.control.toolCloses = false
+    const { teamworkId } = await start(world)
+    await until(world, () => rounds(world, 'work').length === 1)
+    await settle()
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    expect(stopped.entries).toContainEqual(expect.objectContaining({ kind: 'notice', text: '未能确认程序已完全停止，继续前请先查看文件。' }))
   })
 
   it('sends nothing on its own after a restart and goes on when the customer says so', async () => {

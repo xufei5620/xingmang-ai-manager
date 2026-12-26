@@ -94,7 +94,7 @@ describe('teamwork plan', () => {
     fc.assert(fc.property(tasks, (list) => {
       const plan = list.map(({ writes, anywhere, after }, index): SchedulableTask => ({
         taskId: `t${index + 1}`,
-        writes: writes.map((key) => ({ key, relative: key })),
+        writes: writes.map((key) => ({ key })),
         writesAnywhere: anywhere,
         after: after.filter((other) => other < index).map((other) => `t${other + 1}`),
       }))

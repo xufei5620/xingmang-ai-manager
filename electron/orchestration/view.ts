@@ -138,8 +138,8 @@ export function findStartBlock(team: StoredTeamwork): string | null {
 }
 
 /** 点「开始」就算同意写入的那几个：每一项自己写明的文件，去掉重复的。 */
-export function listConsentedFiles(team: StoredTeamwork): ReadonlyArray<string> {
-  const files = new Map(activeTasks(team).flatMap(({ plan }) => plan.writes.map(({ key, relative }) => [key, relative] as const)))
+export function listConsentedFiles(team: StoredTeamwork): TeamworkSnapshot['consentedFiles'] {
+  const files = new Map(activeTasks(team).flatMap(({ plan }) => plan.writes.map(({ key, relative, exists }) => [key, { location: relative, change: exists ? 'modify' : 'create' } as const] as const)))
   return [...files.values()]
 }
 
