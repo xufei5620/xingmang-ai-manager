@@ -121,6 +121,7 @@ export function createSpeechService(options: SpeechServiceOptions): SpeechServic
       platform: uiPlatform(platform),
       mediaStatus: () => systemPreferences.getMediaAccessStatus('microphone'),
       askSystem: () => systemPreferences.askForMediaAccess('microphone'),
+      // 只会拿到 microphone-access.ts 写死的系统设置页地址，同 main.ts 打开网络设置那一条：开的是系统设置，不会带着管理员身份开出浏览器。
       openAddress: (address) => shell.openExternal(address),
     }),
     isOwnerVisible: () => isMainWindowVisible(options.mainWindow()),

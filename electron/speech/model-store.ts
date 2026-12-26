@@ -43,7 +43,6 @@ export interface SpeechModelStoreOptions {
   readonly request?: typeof fetchDesktopBucketResource
   readonly readSpace?: typeof readDiskSpace
   readonly wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>
-  readonly stallMs?: number
 }
 
 export interface SpeechModelStore {
@@ -174,7 +173,7 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
       let timer: ReturnType<typeof setTimeout>
       function touch(): void {
         clearTimeout(timer)
-        timer = setTimeout(() => hangUp.abort(new Error('下载没有动静')), options.stallMs ?? stallMs)
+        timer = setTimeout(() => hangUp.abort(new Error('下载没有动静')), stallMs)
       }
       touch()
       try {

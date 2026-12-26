@@ -20,6 +20,7 @@ const directories: string[] = []
 const servers: Server[] = []
 
 afterEach(async () => {
+  vi.useRealTimers()
   setDesktopBucketObjectSigner(null)
   for (const server of servers.splice(0)) {
     server.closeAllConnections()
@@ -236,8 +237,15 @@ describe('speech model store', () => {
   it('drops a connection that went quiet and connects again', async () => {
     const closed = vi.fn()
     const { request, requests } = bucket(({ count }) => count === 1 ? new Response(new ReadableStream({ start() { /* 一直不给。 */ }, cancel: closed })) : undefined)
-    const { store } = await setup(request, { stallMs: 20 })
-    await store.download(never(), () => undefined)
+    const { store } = await setup(request)
+    // 用假的时钟：真等一小会儿的话，机器一忙，后面好的连接也会被当成没动静。只拨到第一条断开为止。
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const downloading = store.download(never(), () => undefined)
+    while (requests.length < 2) {
+      await vi.advanceTimersByTimeAsync(60_000)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    await downloading
     expect(requests).toHaveLength(3)
     expect(closed).toHaveBeenCalledTimes(1)
   })
