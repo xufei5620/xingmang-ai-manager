@@ -23,8 +23,10 @@ export interface DesktopComponent {
   download(onProgress: (percent: number) => void, signal: AbortSignal): Promise<void>
   /** Mac 才有这两项，别的系统给 null。 */
   readPermissions(): Promise<DesktopComponentPermissions | null>
-  /** 要起的那个程序，写全的位置。`check` 不是 `ready` 时抛错。 */
-  executablePath(): string
+  /**
+   * 要起的那个程序，写全的位置。每起一次叫一次，叫的时候把文件重新核一遍再给；不是原来那一份、没下载过都抛错。
+   */
+  executablePath(): Promise<string>
 }
 
 export function createUnreleasedComponent(): DesktopComponent {
@@ -33,6 +35,6 @@ export function createUnreleasedComponent(): DesktopComponent {
     sizeLabel: '',
     download: async () => { throw new Error('电脑操控的组件还没有放出来') },
     readPermissions: async () => null,
-    executablePath() { throw new Error('电脑操控的组件还没有放出来') },
+    executablePath: async () => { throw new Error('电脑操控的组件还没有放出来') },
   }
 }

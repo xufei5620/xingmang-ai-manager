@@ -5,7 +5,7 @@ import type { UiAccountTicket } from '../bootstrap/ui-domains/types'
 import { trustedCommandEnvironment } from '../command-runner'
 import { resolveRelocatedPath } from '../relocated-folders'
 import type { DesktopApp, DesktopSystemPermission } from '../ui-bridge/core/desktop-control-contract'
-import { startAgentProcess } from './agent-process'
+import { AgentError, startAgentProcess } from './agent-process'
 import { openDesktopChatAccess, type DesktopChatAccess } from './chat-access'
 import { createUnreleasedComponent, type DesktopComponent } from './component'
 import { holdEscapeKey } from './escape-key'
@@ -128,20 +128,22 @@ export function createDesktopControl(options: DesktopControlOptions): DesktopCon
         own: { installDirectory: path.dirname(app.getPath('exe')), bundleIdPrefix: 'com.xingmang.' },
         browsers: desktopControlChoices.browsers,
       },
-      startAgent: ({ mode, ...events }) => startAgentProcess({
-        ...events,
-        hostProcessId: process.pid,
-        launch() {
-          const program = component.executablePath()
-          return spawn(program, mode === 'operate' ? ['--operate'] : [], {
+      async startAgent({ mode, ...events }) {
+        const program = await component.executablePath().catch((error: unknown) => {
+          throw new AgentError('agent_gone', error instanceof Error ? error.message : String(error))
+        })
+        return startAgentProcess({
+          ...events,
+          hostProcessId: process.pid,
+          launch: () => spawn(program, mode === 'operate' ? ['--operate'] : [], {
             stdio: ['pipe', 'pipe', 'ignore'],
             env: agentEnvironment(process.env),
             // 不用当前目录和临时目录：别人能往那里放同名的库。
             cwd: path.dirname(program),
             windowsHide: true,
-          })
-        },
-      }),
+          }),
+        })
+      },
       openBar: (near, events) => openOperationBar({
         createWindow: (windowOptions) => new BrowserWindow(windowOptions),
         createChannel: () => new MessageChannelMain(),

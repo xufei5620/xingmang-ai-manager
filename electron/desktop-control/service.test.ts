@@ -44,7 +44,7 @@ function setup(change: Partial<DesktopControlHostParts> = {}, wrapStore: (store:
       })
     }),
     readPermissions: async () => world.permissions,
-    executablePath: () => 'D:\\Agent\\agent.exe',
+    executablePath: async () => 'D:\\Agent\\agent.exe',
   }
   // Like the real one: a ticket keeps working for the same person after signing in again, never for anyone else.
   function captureAccount(): UiAccountTicket | null {

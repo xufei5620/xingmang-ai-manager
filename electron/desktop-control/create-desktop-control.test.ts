@@ -44,7 +44,7 @@ afterEach(async () => {
 })
 
 const readyComponent: DesktopComponent = {
-  sizeLabel: '18 MB', check: async () => 'ready', download: async () => undefined, readPermissions: async () => null, executablePath: () => 'D:\\Agent\\xm-cu-agent.exe',
+  sizeLabel: '18 MB', check: async () => 'ready', download: async () => undefined, readPermissions: async () => null, executablePath: async () => 'D:\\Agent\\xm-cu-agent.exe',
 }
 
 function setup(change: Partial<DesktopControlOptions> = {}, worldChange: Partial<FakeWorld> = {}) {
@@ -94,6 +94,32 @@ async function callTool({ url, token }: { readonly url: string, readonly token: 
 }
 
 describe('desktop control on Electron', () => {
+  it('asks the component for the program before every single start, and starts nothing when it does not get one', async () => {
+    let swapped = false
+    const executablePath = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      if (swapped) throw new Error('文件跟签名对不上')
+      return 'D:\\Agent\\xm-cu-agent.exe'
+    })
+    const f = setup({ component: { ...readyComponent, executablePath } })
+    await f.control.service.enable()
+    const access = await f.control.openChatAccess({ conversationId: 'c1', providerName: 'Claude' })
+    if (!access) throw new Error('expected an entrance')
+    access.beginTurn({ turnId: 't1', origin: 'main-window' })
+    expect((await callTool(access, 'desktop_list_apps', {})).text).toContain('进销存管理')
+    await callTool(access, 'desktop_list_apps', {})
+    expect(electron.spawn.mock.calls.length).toBeGreaterThan(1)
+    expect(executablePath).toHaveBeenCalledTimes(electron.spawn.mock.calls.length)
+    expect(electron.spawn).toHaveBeenLastCalledWith('D:\\Agent\\xm-cu-agent.exe', [], expect.anything())
+    // Exchanged between two starts.
+    swapped = true
+    const before = electron.spawn.mock.calls.length
+    expect(await callTool(access, 'desktop_list_apps', {})).toMatchObject({ isError: true })
+    expect(electron.spawn).toHaveBeenCalledTimes(before)
+    await access.close()
+    f.control.dispose()
+  })
+
   it('opens nothing, starts nothing and holds no key until it is used, and is unavailable without the component', async () => {
     const f = setup({ component: undefined })
     expect(await f.control.service.getSettings()).toMatchObject({ data: { state: { status: 'unavailable', message: '电脑操控还没有开放。' } } })
