@@ -236,7 +236,7 @@ describe('mail controller', () => {
 
 describe('mail page', () => {
   const bridge = { domains: { list: async () => ok(['mail']), forSession: () => ({ mail: { getState: async () => ok(mailState), subscribe: () => () => undefined } }) as unknown as UiDomainApis } } as unknown as XingmangUiBridgeApi
-  const signedIn = { ...createInitialHostState(), authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
+  const signedIn = { ...createInitialHostState(), phase: 'signed-in' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
   const draw = (readyDomains: readonly string[]) => renderToStaticMarkup(<HostApp bridge={bridge} pages={[mailPage]} initialState={signedIn} initialReadyDomains={readyDomains} initialPageId="mail" />)
 
   it('has an entry only while the main process serves mail', () => {
