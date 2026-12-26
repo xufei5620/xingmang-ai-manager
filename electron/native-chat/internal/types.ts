@@ -1,0 +1,189 @@
+import type {
+  ChatContextUsage, ChatErrorCode, ChatInteractiveRequest, ChatMessageRecord, ChatPermissionMode,
+  ChatPermissionPromptRequest, ChatProviderCatalogSnapshot, ChatProviderOptionsSnapshot, ChatQuestionPromptRequest,
+  ChatTurnStopReason, UiAccountLease, UiDomainError, UiResult,
+} from '../service-contract'
+
+/**
+ * The entrance for features of the main process that hold conversations of
+ * their own: teamwork, group chats, scheduled tasks and remote control. They
+ * never start a tool or see a key. Nothing here may be handed to a renderer:
+ * `writeTargets` carries full paths.
+ *
+ * Conversations of scheduled tasks and remote control are ordinary ones and
+ * show up in the list on the home page. Teamwork and group chats keep theirs
+ * in a separate index and never show up there.
+ */
+export type HostedChatOrigin = 'remote' | 'automation' | 'teamwork' | 'group'
+export type HostedChatProviderId = 'dsh' | 'codex' | 'claude'
+
+/**
+ * `ask-every-write` lets the tool read, and asks before every single write or
+ * command. It exists because the `ask` of Codex writes inside the project
+ * without asking. The other two providers already behave that way under `ask`.
+ */
+export type HostedChatPermission = 'ask-every-write' | ChatPermissionMode
+
+export type HostedChatError = UiDomainError<ChatErrorCode>
+export type HostedChatResult<T> = UiResult<T, ChatErrorCode>
+
+/**
+ * The account a task belongs to, on every call. Read it when the task is
+ * created or resumed, never right before the call: a lease that no longer is
+ * the one signed in is refused, and nothing is sent.
+ */
+interface Owned {
+  readonly lease: UiAccountLease
+}
+
+interface OwnedConversation extends Owned {
+  readonly conversationId: string
+}
+
+export interface HostedChatOpenInput extends Owned {
+  readonly providerId: HostedChatProviderId
+  /** Full path of an existing folder on this computer. `null` uses the default workspace of the home page. */
+  readonly projectPath: string | null
+  readonly title?: string
+  readonly permission: HostedChatPermission
+  readonly modelId?: string
+  readonly reasoningEffort?: string | null
+}
+
+export interface HostedChatResumeInput extends OwnedConversation {
+  /** Must be the folder the conversation was opened with, or `null` for the default workspace. */
+  readonly projectPath: string | null
+}
+
+export interface HostedChatImage {
+  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  /** Already checked by the caller. The type is checked again against the first bytes. */
+  readonly bytes: Uint8Array
+}
+
+export interface HostedChatSendInput extends OwnedConversation {
+  /**
+   * Letters, digits and hyphens, at most 64. Save it before calling. The same
+   * number with the same content never starts a second turn.
+   */
+  readonly clientRequestId: string
+  readonly text: string
+  /** For this turn only. It is not written back to the settings of the conversation. */
+  readonly permission: HostedChatPermission
+  readonly images?: readonly HostedChatImage[]
+}
+
+/**
+ * `not-sent`: certainly nothing has left. `unknown`: it may have arrived and
+ * been charged, so never send it again on your own; let the customer decide.
+ */
+export type HostedChatSendResult =
+  | { readonly outcome: 'accepted'; readonly turnId: string }
+  | { readonly outcome: 'not-sent' | 'unknown'; readonly error: HostedChatError }
+
+export interface HostedChatStopResult {
+  readonly stoppedTurnId: string | null
+  /** Only `true` proves that the tool can no longer touch a file. */
+  readonly toolClosed: boolean
+}
+
+export interface HostedChatApprovalInput extends OwnedConversation {
+  readonly requestId: string
+  readonly decision: 'allow-once' | 'deny'
+  /** Told to the AI together with a denial, at most 2000 characters. */
+  readonly reason?: string
+}
+
+export interface HostedChatAnswerInput extends OwnedConversation {
+  readonly requestId: string
+  readonly answers: Readonly<Record<string, readonly string[]>>
+  readonly freeTextAnswers?: Readonly<Record<string, string>>
+  readonly unanswered?: boolean
+}
+
+export type HostedChatLatestAnswer =
+  /** `turnId` is null when the answer was read from the tool's own record after a restart. */
+  | { readonly status: 'found'; readonly text: string; readonly turnId: string | null }
+  | { readonly status: 'none' }
+  /** The record exists but cannot be read. Do not treat this as an empty answer. */
+  | { readonly status: 'unreadable' }
+
+/**
+ * Exactly one file that a request wants to write. A request for anything else
+ * (commands, deletions, renames) or with details that are cut short or cannot
+ * be confirmed has no targets at all, and can only be denied or asked about.
+ */
+export interface HostedChatWriteTarget {
+  readonly absolutePath: string
+  readonly change: 'create' | 'modify'
+}
+
+interface EventScope {
+  readonly origin: HostedChatOrigin
+  readonly sessionRevision: number
+  readonly conversationId: string
+}
+
+interface TurnScope extends EventScope {
+  readonly turnId: string
+  /** The number given to `send`. Events can arrive before `send` returns. */
+  readonly clientRequestId: string
+}
+
+/** A port hears only of the turns that it has sent itself. */
+export type HostedChatEvent =
+  | (TurnScope & { readonly type: 'turn-started' })
+  | (TurnScope & { readonly type: 'text' | 'reasoning'; readonly messageId: string; readonly delta: string })
+  | (TurnScope & { readonly type: 'step'; readonly message: ChatMessageRecord })
+  | (TurnScope & {
+      readonly type: 'approval-opened'
+      /** `approval.complete === false` means the content is incomplete: only a denial is accepted. */
+      readonly request: ChatPermissionPromptRequest
+      readonly writeTargets: readonly HostedChatWriteTarget[] | null
+    })
+  | (TurnScope & { readonly type: 'question-opened'; readonly request: ChatQuestionPromptRequest })
+  | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string })
+  | (TurnScope & { readonly type: 'completed'; readonly answer: string; readonly contextUsage: ChatContextUsage })
+  | (TurnScope & { readonly type: 'stopped'; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
+  | (TurnScope & { readonly type: 'failed'; readonly error: HostedChatError; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
+  /** All turns are stopped and earlier leases are refused from here on. */
+  | { readonly type: 'account-reset'; readonly origin: HostedChatOrigin; readonly lease: UiAccountLease | null }
+
+export interface HostedChatPort {
+  readonly origin: HostedChatOrigin
+  listProviders(input: Owned): Promise<HostedChatResult<ChatProviderCatalogSnapshot>>
+  getProviderOptions(input: Owned & { readonly providerId: HostedChatProviderId; readonly modelId?: string }): Promise<HostedChatResult<ChatProviderOptionsSnapshot>>
+  /** Starts no tool and sends nothing. */
+  open(input: HostedChatOpenInput): Promise<HostedChatResult<{ readonly conversationId: string }>>
+  /** Needed once per conversation after the app has been restarted. Sends nothing. */
+  resume(input: HostedChatResumeInput): Promise<HostedChatResult<{
+    readonly conversationId: string
+    /** What the last turn left behind if it did not finish. */
+    readonly lastStopReason: ChatTurnStopReason | null
+    readonly lastStopHasProgress: boolean
+  }>>
+  /** Resolves once the tool has taken the message, not when the answer is complete. Never repeats a message itself. */
+  send(input: HostedChatSendInput): Promise<HostedChatSendResult>
+  /** Resolves when the tool is gone. Also succeeds when nothing was running. */
+  stop(input: OwnedConversation): Promise<HostedChatResult<HostedChatStopResult>>
+  getPendingRequest(input: OwnedConversation): Promise<HostedChatResult<ChatInteractiveRequest | null>>
+  respondApproval(input: HostedChatApprovalInput): Promise<HostedChatResult<{ readonly requestId: string }>>
+  respondQuestion(input: HostedChatAnswerInput): Promise<HostedChatResult<{ readonly requestId: string }>>
+  readLatestAnswer(input: OwnedConversation): Promise<HostedChatResult<HostedChatLatestAnswer>>
+  /** Stops a running turn and lets go of the conversation. Records stay; `resume` brings it back. */
+  close(input: OwnedConversation): Promise<HostedChatResult<HostedChatStopResult>>
+  /** Turns of this origin that are still running. */
+  getActiveTurnCount(): number
+  subscribe(listener: (event: HostedChatEvent) => void): () => void
+}
+
+/** Kept by the composition root. Each feature is given only the port of its own origin. */
+export interface HostedChats {
+  port(origin: HostedChatOrigin): HostedChatPort
+  /** Everything that runs, the home page included, for the reminder before quitting or changing the account. */
+  getActiveTurnCount(): number
+  quiesce(): Promise<void>
+  accountSwitched(): Promise<void>
+  toolsChanged(): Promise<void>
+  dispose(): Promise<void>
+}
