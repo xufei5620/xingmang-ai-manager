@@ -630,6 +630,40 @@ describe('when a move cannot finish', () => {
     await f.service().resumeVideoTask(1, 7, 'two')
   })
 
+  it('returns to the old folder when the new disk is gone at the very last step', async () => {
+    const f = fixture()
+    await f.deliver()
+    const [table, before] = [f.table(), tree(f.a)]
+    cutPower(f, 'switched')
+    await expect(f.move(f.b)).rejects.toThrow()
+    vi.restoreAllMocks()
+    fs.renameSync(f.b, f.b + '-unplugged')
+    expect(await f.login()).toMatchObject({ mediaRoot: 'moving' })
+    await expect(f.manager.mediaRoots.continueMove(7)).rejects.toThrow(/没有找到/)
+    await f.manager.mediaRoots.cancelMove(7)
+    expect(f.table()).toEqual(table)
+    expect(tree(f.a)).toEqual(before)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    // The next change works as usual, also into the disk that came back.
+    fs.renameSync(f.b + '-unplugged', f.b)
+    expect(await f.move(f.b)).toMatchObject({ missing: 0 })
+    expect(await f.move(f.c)).toMatchObject({ missing: 0 })
+    expect(works(f.account(f.c))).toEqual(works(f.account(f.a)))
+  })
+
+  it('finishes on its own when the disk of the last step is connected again', async () => {
+    const f = fixture()
+    await f.deliver()
+    cutPower(f, 'switched')
+    await expect(f.move(f.b)).rejects.toThrow()
+    vi.restoreAllMocks()
+    fs.renameSync(f.b, f.b + '-unplugged')
+    await f.login()
+    fs.renameSync(f.b + '-unplugged', f.b)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(f.table()).toMatchObject({ generation: 2, activeRootId: f.markerOf(f.b) })
+  })
+
   it('lets the customer give up when the new disk is gone, and never pauses the account for good', async () => {
     const f = fixture()
     await f.deliver()

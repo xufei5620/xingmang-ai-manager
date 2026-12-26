@@ -800,6 +800,25 @@ async function completeSwitched(session: RecoverySession, transaction: MoveTrans
   }, live)
 }
 
+/**
+ * The table already points at the new folder, whose disk is gone. Nothing could
+ * be saved there yet, because the journal still blocks every delivery, so the
+ * table before the switch is simply the right one again.
+ */
+async function switchBack(session: RecoverySession, raw: Buffer, transaction: MoveTransaction): Promise<void> {
+  await session.locked(async () => {
+    const before = await readMediaRootTable(session, tableBackupPath(session))
+    if (before?.table.activeRootId !== transaction.fromRootId || before.table.generation !== transaction.expectedGeneration
+      || !isDeepStrictEqual(await readTransaction(session), transaction)) unverifiable()
+    await writeRecoveryJson(mediaRootTablePath(session), raw, mediaRootTableDocument(session.owner, before.table),
+      session.assertCurrent, assertMediaRootBackup)
+  })
+}
+
+function tableBackupPath(session: RecoverySession): string {
+  return path.join(path.dirname(mediaRootTablePath(session)), '.roots.json.bak')
+}
+
 /** Restores the target exactly and removes only what this move wrote. The source was never changed. */
 async function undo(session: RecoverySession, transaction: MoveTransaction, custom: string | null): Promise<void> {
   await session.locked(async () => {
@@ -812,6 +831,9 @@ async function undo(session: RecoverySession, transaction: MoveTransaction, cust
       if (recoveryDirectoryExists(previous)) publishRecoveryDirectory(previous, live, session.assertCurrent)
       if (recoveryDirectoryExists(stage)) await removeStaged(stage, transaction.transactionId)
     }
+    // After switching back the backup is the newer table, and would block every later change.
+    const backup = await readMediaRootTable(session, tableBackupPath(session))
+    if (backup && backup.table.generation > saved.table.generation) fs.unlinkSync(tableBackupPath(session))
     await finishTransaction(session, transaction)
   })
 }
@@ -1091,7 +1113,7 @@ async function interrupted(session: RecoverySession) {
 /**
  * Called at login. A move that already switched is finished on its own: no file
  * is copied. One that did not is only reported, because copying gigabytes or
- * giving up is the customer's decision.
+ * giving up is the customer's decision. So is one whose new disk is gone.
  */
 export async function settleInterruptedMove(session: RecoverySession): Promise<'none' | 'finished' | 'waiting'> {
   if (!localPathPresentSync(transactionPath(session))) return 'none'
@@ -1099,7 +1121,7 @@ export async function settleInterruptedMove(session: RecoverySession): Promise<'
     const state = await interrupted(session)
     if (!state) return 'none'
     if (!state.switched) return 'waiting'
-    if (!state.custom) refuse('新的素材文件夹没有找到，请接好硬盘后重试。')
+    if (!state.custom) return 'waiting'
     await completeSwitched(session, state.transaction, state.table, state.custom)
     return 'finished'
   })
@@ -1144,7 +1166,8 @@ export async function cancelMediaRootMove(session: RecoverySession): Promise<voi
   await withMoveLock(session, async () => {
     const state = await interrupted(session)
     if (!state) return
-    if (state.switched) refuse('已经换到新文件夹了，不用取消。')
+    if (state.switched && state.custom) refuse('已经换到新文件夹了，不用取消。')
+    if (state.switched) await switchBack(session, state.raw, state.transaction)
     await undo(session, state.transaction, state.custom)
   })
 }
