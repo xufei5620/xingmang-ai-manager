@@ -98,6 +98,38 @@ describe('chat session on the home page', () => {
     expect(sent).toHaveLength(1)
   })
 
+  it('offers a chosen folder for one conversation only', async () => {
+    let picked = 0
+    const { session, createConversation } = await open({
+      selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: `folder-${picked += 1}`, displayName: '网店', isDefaultWorkspace: false } }),
+    })
+    await session.browseFolder()
+    expect(session.getState()).toMatchObject({ folderId: 'folder-1', folders: [{ id: 'folder-1', name: '网店' }] })
+    session.setHomeText('整理订单')
+    await session.sendFromHome()
+    expect(createConversation).toHaveBeenLastCalledWith(expect.objectContaining({ projectFolderId: 'folder-1' }))
+    expect(session.getState()).toMatchObject({ folderId: null, folders: [] })
+    await session.browseFolder()
+    session.setHomeText('再整理一次')
+    await session.sendFromHome()
+    expect(createConversation).toHaveBeenLastCalledWith(expect.objectContaining({ projectFolderId: 'folder-2' }))
+  })
+
+  it('takes a refused folder off the menu and keeps it after any other failure', async () => {
+    const { session, createConversation, notes } = await open({
+      selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } }),
+    })
+    await session.browseFolder()
+    session.setHomeText('整理订单')
+    createConversation.mockResolvedValue(uiErr('TOOL_NOT_INSTALLED', '尚未安装 Codex'))
+    await session.sendFromHome()
+    expect(session.getState().folderId).toBe('folder-1')
+    createConversation.mockResolvedValue(uiErr('INVALID_INPUT', '无法使用这个项目文件夹，请重新选择。'))
+    await session.sendFromHome()
+    expect(session.getState()).toMatchObject({ folderId: null, folders: [], homeText: '整理订单' })
+    expect(notes.at(-1)).toBe('无法使用这个项目文件夹，请重新选择。')
+  })
+
   it('starts with the AI the main process picked and remembers each AI separately', async () => {
     const setDefaultProvider = vi.fn(async () => uiErr('UNSUPPORTED', '') as never)
     const { session } = await open({ setDefaultProvider })
@@ -342,5 +374,40 @@ describe('chat session across sign-ins', () => {
     emit({ type: 'conversation-created', sessionRevision: 1, conversation: createFakeConversation('talk-9') })
     emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex')]) })
     expect(session.getState()).toMatchObject({ providers: [], list: { items: [] } })
+  })
+})
+
+describe('questions left open when a turn ends', () => {
+  const question = { kind: 'question', requestId: 'ask-1', conversationId: 'talk-1', turnId: 'turn-1', sessionRevision: 1, questions: [{ id: 'q1', question: '用哪种格式？', options: [{ id: 'a', label: '表格' }] }], createdAt: '2026-12-26T00:00:00.000Z' } as never
+  const base = { sessionRevision: 1, conversationId: 'talk-1' }
+
+  async function asked() {
+    const opened = await open({ respondInteractiveRequest: async () => uiOk({ accepted: true }) as never })
+    opened.session.setHomeText('整理订单')
+    await opened.session.sendFromHome()
+    await settle()
+    opened.start('talk-1', 'turn-1', '整理订单')
+    opened.emit({ ...base, type: 'interactive-request-opened', request: question })
+    await vi.waitFor(() => expect(opened.view('talk-1')?.detail?.pendingRequest).toMatchObject({ requestId: 'ask-1' }))
+    return opened
+  }
+
+  // The main process withdraws the question first and only then says the turn ended.
+  it('keeps the question in the record when the turn is stopped', async () => {
+    const { emit, view } = await asked()
+    emit({ ...base, type: 'interactive-request-resolved', requestId: 'ask-1' })
+    emit({ ...base, type: 'turn-stopped', turnId: 'turn-1', reason: 'user-stopped', hasProgress: false })
+    await vi.waitFor(() => expect(view('talk-1')?.questionLog).toMatchObject([{ requestId: 'ask-1', result: { kind: 'unanswered', byCustomer: true } }]))
+  })
+
+  it('does not turn an answered question into an unanswered one', async () => {
+    const { session, emit, view } = await asked()
+    const answering = session.answerQuestion('talk-1', 'ask-1', { answers: { q1: ['a'] } })
+    emit({ ...base, type: 'interactive-request-resolved', requestId: 'ask-1' })
+    await answering
+    await vi.waitFor(() => expect(view('talk-1')?.questionLog).toMatchObject([{ result: { kind: 'answered' } }]))
+    emit({ ...base, type: 'turn-stopped', turnId: 'turn-1', reason: 'user-stopped', hasProgress: false })
+    await vi.waitFor(() => expect(view('talk-1')?.detail?.runState).not.toBe('running'))
+    expect(view('talk-1')?.questionLog).toMatchObject([{ result: { kind: 'answered' } }])
   })
 })

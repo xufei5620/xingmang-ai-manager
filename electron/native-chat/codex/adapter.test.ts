@@ -399,7 +399,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
             method: 'item/fileChange/requestApproval', params: { itemId: 'f1', reason: null },
             notificationsBefore: [{
               method: 'item/started',
-              params: { item: { type: 'fileChange', id: 'f1', changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents' }] } },
+              params: { item: { type: 'fileChange', id: 'f1', status: 'inProgress', startedAtMs: 1, completedAtMs: null, changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents' }] } },
             }],
           },
         ],

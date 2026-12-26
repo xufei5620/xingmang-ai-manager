@@ -56,7 +56,7 @@ function MessageEditor({ text, onSave, onCancel }: { text: string; onSave(text: 
 
   return (
     <div className="first-run-editor">
-      <textarea ref={input} rows={3} value={draft} aria-label="修改内容" onChange={(event) => setDraft(event.target.value)} onKeyDown={handleKey} />
+      <textarea ref={input} rows={3} readOnly={pending} value={draft} aria-label="修改内容" onChange={(event) => setDraft(event.target.value)} onKeyDown={handleKey} />
       <span>
         <Button aria-disabled={pending || undefined} onClick={() => run(onCancel)}>取消</Button>
         <Button variant="primary" aria-disabled={pending || !draft.trim() || undefined} onClick={save}>保存</Button>

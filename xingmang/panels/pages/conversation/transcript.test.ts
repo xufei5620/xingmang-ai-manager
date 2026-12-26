@@ -52,6 +52,15 @@ describe('steps', () => {
     expect(all.map(noteForStep)).toEqual(['', '失败', ''])
   })
 
+  it('does not call a finished turn interrupted because one step failed or was cancelled', () => {
+    for (const status of ['failed', 'stopped'] as const) {
+      const turn = build([{ ...step('command', { status }), status }, message({ content: '换个办法做好了' })])
+      expect(turn.stop).toBeUndefined()
+      expect(turn.finishedAt).toBeDefined()
+    }
+    expect(build([{ ...step('command', { status: 'stopped' }), status: 'stopped', stopReason: 'user-stopped' }]).stop?.byCustomer).toBe(true)
+  })
+
   it('never shows a step as still running once the turn has ended', () => {
     expect(steps(build([step('command', { status: 'running' })]))[0]?.status).toBe('stopped')
   })

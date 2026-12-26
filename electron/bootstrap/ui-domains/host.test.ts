@@ -276,15 +276,25 @@ describe('1.0 UI domains host', () => {
     expect(ticket.lease).toEqual(current ? settle.at(-1) : exampleLease(7, 1))
   })
 
-  it('switches off only the domain whose subscribe throws', async () => {
+  it('switches off only the domain whose subscribe throws, in the main process too', async () => {
+    let lateListener: ((event: unknown) => void) | undefined
+    const online = vi.fn()
+    const dispose = vi.fn()
     const fixture = createFixture({
       definitions: { example: exampleDomain, broken: { ...exampleDomain, id: 'broken' } },
-      extraFactories: { broken: () => ({ service: { listItems: async () => ({ ok: true, data: [] }), subscribe: () => { throw new Error('boom') } } }) },
+      extraFactories: { broken: () => ({ service: { listItems: async () => ({ ok: true, data: [] }), subscribe: (listener: (event: unknown) => void) => { lateListener = listener; throw new Error('boom') } }, online, dispose }) },
     })
     expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: ['example'] })
     expect(await fixture.call(listChannel, 1)).toEqual({ ok: true, data: [] })
     expect(await fixture.call('xingmang-ui:broken.listItems', 1)).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
     expect(fixture.runtimeLog.exception).toHaveBeenCalledWith('ipc', 'ui-domains.subscribe-failed', expect.any(Error), { domain: 'broken' })
+    // 客户没有入口去停它，所以后台那一半也要停掉，登记到一半加上的监听不能再往界面送。
+    expect(dispose).toHaveBeenCalledOnce()
+    fixture.host.onOnline()
+    expect(online).not.toHaveBeenCalled()
+    vi.mocked(fixture.frame.send).mockClear()
+    lateListener?.({ type: 'items-changed', sessionRevision: 1, items: [] })
+    expect(fixture.frame.send).not.toHaveBeenCalled()
   })
 
   it('tells domains whether the person changed', () => {
@@ -322,7 +332,7 @@ describe('1.0 UI domains host', () => {
     const added: string[] = []
     const fixture = createFixture({ store: { add: (_userId, title) => { added.push(title); return first.promise } } })
     expect(await fixture.call('xingmang-ui:example.startImport', 1, { titles: ['甲', '乙'] })).toEqual({ ok: true, data: { started: true } })
-    expect(fixture.host.activeWork()).toEqual([{ label: '示例导入', count: 1 }])
+    expect(fixture.host.activeWork()).toEqual([{ label: '示例导入', count: 1, mayCost: true }])
     fixture.beginSwitch()
     first.resolve({ id: '甲', title: '甲' })
     await fixture.host.quiesced()
@@ -331,12 +341,28 @@ describe('1.0 UI domains host', () => {
     expect(fixture.host.activeWork()).toEqual([])
   })
 
+  it.each([
+    { name: 'delivers it when the login did not change', next: exampleLease(7, 2), delivered: true },
+    { name: 'drops it for someone else', next: exampleLease(8, 3), delivered: false },
+  ])('keeps a result finished during a switch and $name', async ({ next, delivered }) => {
+    const first = deferred<ExampleItem>()
+    const item = { id: '甲', title: '甲' }
+    const fixture = createFixture({ store: { read: async () => [], add: () => first.promise } })
+    await fixture.call('xingmang-ui:example.startImport', 1, { titles: ['甲'] })
+    fixture.beginSwitch()
+    first.resolve(item)
+    await fixture.host.quiesced()
+    fixture.finishSwitch(next)
+    const sent = vi.mocked(fixture.frame.send).mock.calls.filter(([, event]) => (event as { items: unknown[] }).items.length > 0)
+    expect(sent).toEqual(delivered ? [[eventChannel, { type: 'items-changed', sessionRevision: 2, items: [item] }]] : [])
+  })
+
   it('reports only work that is really running', async () => {
     const saving = deferred<ExampleItem>()
     const fixture = createFixture({ store: { add: () => saving.promise } })
     expect(fixture.host.activeWork()).toEqual([])
     const pending = fixture.call(addChannel, 1, { title: '甲' })
-    await vi.waitFor(() => expect(fixture.host.activeWork()).toEqual([{ label: '示例保存', count: 1 }]))
+    await vi.waitFor(() => expect(fixture.host.activeWork()).toEqual([{ label: '示例保存', count: 1, mayCost: false }]))
     saving.resolve({ id: '甲', title: '甲' })
     await pending
     expect(fixture.host.activeWork()).toEqual([])

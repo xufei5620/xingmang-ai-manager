@@ -8,7 +8,7 @@ const start = String.raw`(?:^|[\s;&|(){}])`
 const end = String.raw`(?=$|[\s;&|(){}])`
 
 function program(names: string): RegExp {
-  return new RegExp(`${start}(?:[^\\s;&|]*[\\\\/])?(?:${names})(?:\\.(?:exe|cmd|bat|com))?${end}`, 'i')
+  return new RegExp(`${start}(?:[^\\s;&|(){}]*[\\\\/])?(?:${names})(?:\\.(?:exe|cmd|bat|com))?${end}`, 'i')
 }
 
 const deleting = [
@@ -78,13 +78,27 @@ const powershellReaders: Record<string, RegExp> = {
 
 /** Plain words only. Quotes may surround a word, never be part of it. Null for anything a shell might read differently. */
 function plainWords(command: string): string[] | null {
+  // This runs in the main process on whatever an AI wrote, so walk through it
+  // once instead of letting a pattern look for the ends of quotes.
+  const text = command.trim()
   const words: string[] = []
-  for (const word of command.trim().split(/ +(?=(?:[^'"]|'[^'"]*'|"[^'"]*")*$)/)) {
-    const quoted = /^(['"])([\w ./=:+,-]*)\1$/.exec(word)
-    if (!quoted && !/^[\w./=-]+$/.test(word)) return null
-    words.push(quoted ? quoted[2] : word)
+  let at = 0
+  while (at < text.length) {
+    if (text[at] === ' ') {
+      at++
+      continue
+    }
+    const quoted = text[at] === "'" || text[at] === '"'
+    const from = quoted ? at + 1 : at
+    const next = text.indexOf(quoted ? text[at] : ' ', from)
+    if (quoted && next < 0) return null
+    const to = next < 0 ? text.length : next
+    const word = text.slice(from, to)
+    at = quoted ? to + 1 : to
+    if (!(quoted ? /^[\w ./=:+,-]*$/ : /^[\w./=-]+$/).test(word) || (at < text.length && text[at] !== ' ')) return null
+    words.push(word)
   }
-  return words
+  return words.length ? words : null
 }
 
 // Relative, without a drive, a provider such as `env:`, a wildcard or a way up.

@@ -582,16 +582,12 @@ export function LoginPage(props: LoginPageProps) {
     const generation = requestGenerationRef.current
     const isMac = props.platform === 'macos'
       || (!props.platform && typeof document !== 'undefined' && Boolean(formRef.current?.closest('[data-platform="macos"]')))
+    // The window is never allowed to read the clipboard, so without a host
+    // callback the button only puts the cursor in the field and says which keys paste.
     let text: string | null = null
     if (props.onPasteResetLink) {
       try {
         text = await props.onPasteResetLink()
-      } catch {
-        text = null
-      }
-    } else if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
-      try {
-        text = await navigator.clipboard.readText()
       } catch {
         text = null
       }

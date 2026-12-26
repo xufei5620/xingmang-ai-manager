@@ -165,6 +165,7 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.windowSetThemeChoice, (input: Parameters<UiWindowService['setThemeChoice']>[0]) => windowService.setThemeChoice(input))
   handle(uiBridgeInvokeChannels.windowOpenLink, (input: Parameters<UiWindowService['openLink']>[0]) => windowService.openLink(input))
   handle(uiBridgeInvokeChannels.windowReportReady, (input: Parameters<UiWindowService['reportReady']>[0]) => windowService.reportReady(input))
+  // 兜底页跟窗口一样写在这里，不进 domains/：各领域没建起来，正是要靠它的时候。
   handle(uiBridgeInvokeChannels.recoveryReportFailure, (input: Parameters<UiRecoveryService['reportFailure']>[0]) => recovery.reportFailure(input))
   handle(uiBridgeInvokeChannels.recoveryGetInfo, () => recovery.getInfo())
   handle(uiBridgeInvokeChannels.recoveryReload, () => recovery.reload())

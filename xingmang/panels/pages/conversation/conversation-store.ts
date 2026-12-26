@@ -119,6 +119,8 @@ export function createEventBuffer(deliver: (events: ReadonlyArray<ChatDomainEven
       if (event.type !== 'message-delta' && event.type !== 'reasoning-delta') flush()
       else timer ??= setTimeout(flush, flushMilliseconds)
     },
+    /** 不等那 50 毫秒，攒着的现在就交。 */
+    flush,
     /** 换账号、关掉对话时用：攒着的不要了。 */
     clear() {
       clearTimeout(timer)

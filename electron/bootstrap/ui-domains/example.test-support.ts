@@ -21,13 +21,25 @@ export function createExampleRuntime(environment: UiDomainEnvironment, store: Ex
     for (const listener of listeners) listener({ type: 'items-changed', sessionRevision: account.lease.sessionRevision, items })
   }
 
+  /** 做完了、可是正赶上换账号的那几份。花过钱的结果先留着，换完再看还是不是这个人的。 */
+  const held: Array<{ readonly account: UiAccountTicket; readonly items: readonly ExampleItem[] }> = []
+
+  function publish(account: UiAccountTicket, items: readonly ExampleItem[]): void {
+    if (!account.isCurrent()) {
+      held.push({ account, items })
+      return
+    }
+    for (const listener of listeners) listener({ type: 'items-changed', sessionRevision: account.lease.sessionRevision, items })
+  }
+
   async function runImport(account: UiAccountTicket, titles: readonly string[], signal: AbortSignal): Promise<void> {
+    const added: ExampleItem[] = []
     for (const title of titles) {
       // 每写一条之前都问一次：叫停了、换了人，就停在这里。
-      if (signal.aborted || !account.isCurrent()) return
-      await store.add(account.lease.userId, title)
+      if (signal.aborted || !account.isCurrent()) break
+      added.push(await store.add(account.lease.userId, title))
     }
-    await refresh()
+    if (added.length > 0) publish(account, added)
   }
 
   return {
@@ -69,9 +81,13 @@ export function createExampleRuntime(environment: UiDomainEnvironment, store: Ex
       importing?.stop.abort()
       await importing?.done
     },
-    transitionSettled: () => { void refresh() },
+    transitionSettled() {
+      // 没换成的接着交出去；真换了人的丢掉，绝不交给新登录的人。
+      for (const { account, items } of held.splice(0)) if (account.isCurrent()) publish(account, items)
+      void refresh()
+    },
     online: () => { void refresh() },
-    activeWork: () => [{ label: '示例保存', count: saving }, { label: '示例导入', count: importing ? 1 : 0 }],
+    activeWork: () => [{ label: '示例保存', count: saving, mayCost: false }, { label: '示例导入', count: importing ? 1 : 0, mayCost: true }],
     dispose: () => listeners.clear(),
   }
 }

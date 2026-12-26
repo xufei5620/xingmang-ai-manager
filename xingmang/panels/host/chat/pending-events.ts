@@ -4,9 +4,10 @@ import { applyChatEvent } from '../../pages/conversation/conversation-store'
 /**
  * 读对话的这段时间里来的事件，读到以后补上去。
  * 读到的那一份可能已经包含其中前几段字，直接接上去会重复：
- * 找出这几段字里已经在正文末尾的那一截，只接后面的。
+ * 开始读的时候屏幕上已经有这段对话，就知道当时到了哪一个字，多出来的正是已经包含的。
+ * 第一次打开的没有这个底，只好找这几段字里已经在正文末尾的那一截；两处都只接后面的。
  */
-export function replayEvents(detail: ChatConversationDetail, events: ReadonlyArray<ChatDomainEvent>, now: () => Date): ChatConversationDetail {
+export function replayEvents(detail: ChatConversationDetail, events: ReadonlyArray<ChatDomainEvent>, now: () => Date, shown?: ChatConversationDetail): ChatConversationDetail {
   const received = new Map<string, string>()
   for (const event of events) {
     if ((event.type === 'message-delta' || event.type === 'reasoning-delta') && event.conversationId === detail.conversationId) {
@@ -16,7 +17,11 @@ export function replayEvents(detail: ChatConversationDetail, events: ReadonlyArr
   const known = new Map<string, number>()
   for (const { messageId, content } of detail.messages) {
     const text = received.get(messageId)
-    if (text !== undefined) known.set(messageId, overlapLength(content, text))
+    if (text === undefined) continue
+    // 光看字对不对得上，重复的字（“哈”“哈”）会被当成已经有了。
+    const before = shown && (shown.messages.find((message) => message.messageId === messageId)?.content ?? '')
+    const added = before !== undefined && content.startsWith(before) ? content.slice(before.length) : undefined
+    known.set(messageId, added !== undefined && text.startsWith(added) ? added.length : overlapLength(content, text))
   }
   return events.reduce((current, event) => {
     if (event.type !== 'message-delta' && event.type !== 'reasoning-delta') return applyChatEvent(current, event, now)
