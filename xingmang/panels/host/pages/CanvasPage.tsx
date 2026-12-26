@@ -75,6 +75,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           key={board.key}
           features={features}
           platform={platform}
+          clipboard={controller.clipboard}
           name={board.name}
           history={controller.paintBoard(board.history)}
           onHistoryChange={controller.board.update}

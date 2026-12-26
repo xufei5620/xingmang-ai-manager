@@ -11,7 +11,7 @@ import { PromptBar } from '../GenerationControls'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask } from '../types'
 import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  addNodes, boardFullText, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
+  addNodes, boardFullText, bringNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
   pasteNodes, pickNodes, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
@@ -34,11 +34,26 @@ export interface BoardGenerateRequest {
   center: Point
 }
 
+export interface BoardClip {
+  /** 系统剪贴板里也放一份同样的，对得上才算还是这一次复制的。 */
+  token: string
+  content: BoardDocument
+  /** 在哪张画布上复制的。贴到另一张上就算那张的了。 */
+  from: string
+  pasted: number
+}
+
+export interface BoardClipboard {
+  current: BoardClip | null
+}
+
 export interface CanvasBoardProps {
   /** 快捷键的写法跟着系统走。 */
   platform: DesktopPlatform
   name: string
   features: CanvasFeatures
+  /** 复制、剪切的那几格。放在外面：换一张画布，这里整个重来，记在这里就贴不过去了。 */
+  clipboard: BoardClipboard
   history: BoardHistory
   onHistoryChange(update: (history: BoardHistory) => BoardHistory): void
   prompt: string
@@ -128,7 +143,7 @@ function ToolButton({ icon, label, pressed, onClick }: { icon: IconName; label: 
 }
 
 export function CanvasBoard(props: CanvasBoardProps) {
-  const { platform, features, history, onHistoryChange, options, onNotify, onRetryNode, onCheckNode } = props
+  const { platform, features, clipboard, history, onHistoryChange, options, onNotify, onRetryNode, onCheckNode } = props
   const macos = platform === 'macos'
   const shortcut = (key: string) => macos ? `⌘${key}` : `Ctrl ${key}`
   const board = history.present
@@ -147,7 +162,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const spacePanned = useRef(false)
   const hadFocus = useRef(false)
   const ownChange = useRef(false)
-  const clip = useRef<{ token: string; content: BoardDocument; pasted: number } | null>(null)
+  const [boardToken] = useState(newId)
 
   function insets(withAssistant: boolean): Insets {
     return { left: 92, top: 70, right: withAssistant ? assistantWidth + 24 : 40, bottom: withAssistant ? 40 : 80 }
@@ -393,7 +408,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     event.preventDefault()
     const content = pickNodes(board, selected)
     const token = newId()
-    clip.current = { token, content, pasted: 0 }
+    clipboard.current = { token, content, from: boardToken, pasted: 0 }
     event.clipboardData.setData('text/plain', content.nodes.map(({ text, title }) => text ?? title).join('\n'))
     event.clipboardData.setData(clipType, token)
     if (cut) removeSelected()
@@ -402,10 +417,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
   function pasteFromClipboard(event: ClipboardEvent<HTMLDivElement>) {
     if (!onBoard(event) || isTyping(event.target)) return
     event.preventDefault()
-    const copied = clip.current
+    const copied = clipboard.current
     if (copied && event.clipboardData.getData(clipType) === copied.token) {
-      copied.pasted += 1
-      return paste(copied.content, 28 * copied.pasted)
+      const here = copied.from === boardToken
+      const content = here ? copied.content : bringNodes(copied.content, centerPoint())
+      const pasted = here ? copied.pasted + 1 : 0
+      clipboard.current = { ...copied, content, from: boardToken, pasted }
+      return paste(content, 28 * pasted)
     }
     const files = [...event.clipboardData.files]
     if (files.length > 0) return props.onImport(files, centerPoint())

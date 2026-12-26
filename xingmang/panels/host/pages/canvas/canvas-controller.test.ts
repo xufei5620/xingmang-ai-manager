@@ -161,6 +161,11 @@ async function open() {
   return { fake, toasts, controller, disconnect, nodes, texts: () => toasts.map(({ text }) => text) }
 }
 
+function shown(controller: Awaited<ReturnType<typeof open>>['controller']): (string | undefined)[] {
+  const { section, board } = controller.getState()
+  return [section, board?.projectId]
+}
+
 const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], task: 'image', fromIds: [], referenceAssetIds: [], center: { x: 0, y: 0 } }
 
 describe('canvas controller, boards', () => {
@@ -255,6 +260,92 @@ describe('canvas controller, boards', () => {
     const shown = toasts.length
     await controller.board.remove()
     expect(toasts).toHaveLength(shown)
+  })
+
+  describe('while an earlier board is still being read', () => {
+    /** 「慢」点了还没读完，「快」早就打开过。 */
+    async function slowBoard() {
+      const opened = await open()
+      const { fake, controller } = opened
+      const [slow, quick] = [fake.addProject('慢'), fake.addProject('快')]
+      controller.board.open(quick)
+      await settleWork()
+      controller.open('all')
+      let answer: () => void = () => undefined
+      const read = fake.service.openProject.getMockImplementation()!
+      fake.service.openProject.mockImplementationOnce(async (input) => {
+        await new Promise<void>((resolve) => { answer = resolve })
+        return read(input)
+      })
+      controller.board.open(slow)
+      await settleWork()
+      return { ...opened, slow, quick, async finish() { answer(); await settleWork() } }
+    }
+    it('stays on the board that was chosen last, also when that one was open before', async () => {
+      const { controller, quick, slow, finish } = await slowBoard()
+      controller.board.open(quick)
+      expect(shown(controller)).toEqual(['board', quick])
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+      controller.board.open(slow)
+      await settleWork()
+      expect(shown(controller)).toEqual(['board', slow])
+    })
+
+    it('stays on the page the customer went to meanwhile', async () => {
+      const { controller, finish } = await slowBoard()
+      controller.open('assets')
+      await finish()
+      expect(controller.getState().section).toBe('assets')
+    })
+
+    it('stays on the board a picture was just put on', async () => {
+      const { controller, quick, finish } = await slowBoard()
+      await controller.assets.addToBoard('photo')
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+    })
+  })
+
+  it('lists a board made from a template or a copy without opening it when the customer went on', async () => {
+    const { fake, controller } = await open()
+    const first = fake.addProject('原来的')
+    controller.board.open(first)
+    await settleWork()
+    controller.open('templates')
+    const using = controller.templates.use('template')
+    controller.open('assets')
+    await using
+    await settleWork()
+    expect(shown(controller)).toEqual(['assets', first])
+    controller.board.open(first)
+    const copying = controller.board.duplicate()
+    controller.open('image')
+    await copying
+    await settleWork()
+    expect(shown(controller)).toEqual(['image', first])
+    expect(controller.getState().projects.map(({ name }) => name)).toEqual(['原来的', '模板', '原来的 副本'])
+  })
+
+  it('opens the latest board for a picture, and says so when the customer left before it was read', async () => {
+    const { fake, controller, texts } = await open()
+    fake.addProject('最近的')
+    controller.open('all')
+    await settleWork()
+    let answer: () => void = () => undefined
+    const read = fake.service.openProject.getMockImplementation()!
+    fake.service.openProject.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { answer = resolve })
+      return read(input)
+    })
+    controller.open('assets')
+    const adding = controller.assets.addToBoard('photo')
+    controller.open('image')
+    answer()
+    await adding
+    expect(shown(controller)).toEqual(['image', undefined])
+    expect(texts()).toEqual(['还没有放到画布上，请再点一次。'])
+    expect(fake.service.createProject).not.toHaveBeenCalled()
   })
 
   it('copies an old board once when asked and says what was left out', async () => {
@@ -515,6 +606,22 @@ describe('canvas controller, single pages', () => {
     undo?.onAction?.()
     expect([cropped, again]).toContain(controller.getState().edit.currentId)
     expect(controller.getState().edit.currentId).toBe(cropped)
+  })
+
+  it('goes to the edited picture even when it is ready before the click is answered', async () => {
+    const { fake, controller } = await open()
+    controller.edit.open('photo')
+    await settleWork()
+    const answer = fake.service.editImage.getMockImplementation()!
+    fake.service.editImage.mockImplementationOnce(async (input) => {
+      const result = await answer(input)
+      fake.settle(input.clientRequestId, { status: 'done', assetId: 'evening' })
+      return result
+    })
+    await controller.edit.submit({ tool: 'mask', prompt: '改成傍晚', strokes: [] })
+    await settleWork()
+    expect(controller.getState().edit.currentId).toBe('evening')
+    expect(fake.service.editImage).toHaveBeenCalledTimes(1)
   })
 
   it('says the picture could not be cropped and stays on it', async () => {

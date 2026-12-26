@@ -5,7 +5,7 @@ import {
 } from '../../fixtures/canvas'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory } from '../../pages/canvas/board/board-history'
 import { placePictures, type NewPicture } from '../../pages/canvas/board/board-model'
-import { CanvasBoard, type CanvasBoardProps } from '../../pages/canvas/board/CanvasBoard'
+import { CanvasBoard, type BoardClip, type CanvasBoardProps } from '../../pages/canvas/board/CanvasBoard'
 import { CanvasPage } from '../../pages/canvas/CanvasPage'
 import { EditImagePage } from '../../pages/canvas/EditImagePage'
 import { ImageGenerationPage, VideoGenerationPage } from '../../pages/canvas/GenerationPages'
@@ -44,6 +44,7 @@ async function cropSample({ url, width: across }: EditableImage, { x, y, width, 
 function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: PreviewContext }) {
   const { notify, notYet } = context
   const submissions = useRef(0)
+  const clipboard = useRef<BoardClip | null>(null)
   const [section, setSection] = useState<CanvasSection>(screen.section)
   const [boards, setBoards] = useState(sampleBoards)
   const [boardId, setBoardId] = useState(screen.boardId)
@@ -123,6 +124,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         key={boardId ?? 'new'}
         features={features}
         platform={context.platform}
+        clipboard={clipboard}
         name={entry?.name ?? '新画布'}
         history={board.history}
         onHistoryChange={setHistory}
