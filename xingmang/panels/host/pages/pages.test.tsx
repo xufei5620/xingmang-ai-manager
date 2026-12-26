@@ -45,6 +45,11 @@ describe('host pages', () => {
     expect(resolveOpenFeatures([examplePage]).has('mail')).toBe(true)
   })
 
+  it('orders pages like the sidebar design, not by export name', () => {
+    const pages = (['mail', 'skills', 'help', 'automations', 'history'] as const).map((id) => ({ ...examplePage, id }))
+    expect(readyHostPages(pages, ['example']).map(({ id }) => id)).toEqual(['history', 'automations', 'skills', 'mail', 'help'])
+  })
+
   it('shows no entry for a page whose domain is not connected, even when asked to open it', () => {
     const { bridge } = createBridge()
     const html = renderToStaticMarkup(<HostApp bridge={bridge} pages={[examplePage]} initialState={signedInState} initialPageId="mail" />)
