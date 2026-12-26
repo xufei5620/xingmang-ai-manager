@@ -149,6 +149,12 @@
 ### 漫剧（画布里的剧本分镜）
 - `drama-model.ts` / `drama-parse-prompt.ts` / `drama-parse.ts` — 漫剧节点的数据模型与上限、给模型的"把剧本解析成角色/场景/道具/镜头表"系统提示、对模型输出的容错解析与校验（剥控制字符、截断、去重）。三者与 `canvas-v2/src/library/` 下同名文件逐字相同，主进程不 import 画布源码所以各留一份；`scripts/verify-drama-parse-parity.test.cjs` 钉住两边逐字一致（画布那份 `drama-parse-prompt.ts` 没有 import，只为两边一致而留）
 
+### 我的作品（1.0，AI 做的网页和生成的图片、视频）
+- `work-view.ts` — 打开一个作品的那一层（`WebContentsView`）：当成不可信的代码，没有 preload，断网、不能跳走、不能开新窗口，下载、权限、后台脚本全部拒绝；同一个作品再开时锁不拆，只换里面放着的是哪个
+- `work-storage.ts` — 在网页作品里填的内容留在这台电脑上：一个账号的一个作品一个本地分区，名字由主进程按站点、用户、作品算摘要；每份最多 200 MB（自己量文件夹）；删作品时清空并删文件夹
+- `work-package.ts` — 把客户选的网页文件或文件夹抄一份：文件数、大小、类型核对，拒绝链接，整份存成一个文件
+- `bootstrap/ui-domains/works.ts` / `works-store.ts` — 上面几样接到新界面（`works` 领域）：名单按账号分开，删掉没清干净的记在 `clearing` 里，下次启动接着清
+
 ### AI 服务（聊天、生图、生视频，与 CLI 共用同一账号额度）
 - `ai-chat-protocol.ts` — AI 请求的协议层：端点（`/v1/chat/completions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos`）、各种上限、型号能力表 `resolveAiModelCapability` 与请求体构造；聊天、生图、生视频、画布指纹和执行器都依赖它
 - `ai-chat-service.ts` — 主进程的流式聊天：连接、空闲、总时长三道超时（长思考模型几分钟不出字也不截断，Q43），事件/输出/响应体都有字节上限，按窗口限并发；附图在主进程按账号读回转成 data URI；`completeOnce` 供画布文本节点和视频剪辑页的分镜用，没有窗口、不进并发表，但 `cancelAll`（换账号、退出登录）照样停它。Key 经 `chat-credential-coordinator.ts` 拿，渲染层只发"请求"
