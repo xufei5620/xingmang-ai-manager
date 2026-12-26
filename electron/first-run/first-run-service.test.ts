@@ -39,7 +39,8 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     paid: [] as Array<{ clientRequestId: string; text: string; attachments: string[] }>,
     attempts: [] as string[],
     chatReady: Promise.resolve(),
-    models: undefined as readonly string[] | undefined,
+    permissions: undefined as FirstRunProvider['permissionSupport'],
+    models: undefined as FirstRunProvider['models'],
     conversations: 0,
     events: [] as FirstRunDomainEvent[],
   }
@@ -72,6 +73,7 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     listProviders: async () => Object.entries(world.availability).map(([id, availability]) => ({
       id, displayName: id === 'dsh' ? 'DeepSeek' : id, homepageFeatured: true, availability,
       billingSource: { activeSource: world.billing[id] ?? 'xingmang-account' }, models: world.models,
+      permissionSupport: world.permissions,
     })),
     readProfile: async () => world.profile,
     saveExplicitDefault: async (_lease, explicitDefaultProviderId) => { world.profile = { ...world.profile, explicitDefaultProviderId } },
@@ -219,12 +221,12 @@ describe('first run journey', () => {
     world.installs[0].done.reject(new Error('something else'))
     await settle()
     expect((await state()).pendingSend.phase).toBe('paused-on-install-failed')
-    expect(host.unsentMessages()).toBe(1)
+    expect(host.pendingMessage()).toBe('unsent')
     world.availability.dsh = 'ready'
     await host.onToolsChanged()
     expect((await state()).pendingSend.phase).toBe('dispatched')
     expect(world.paid).toHaveLength(1)
-    expect(host.unsentMessages()).toBe(0)
+    expect(host.pendingMessage()).toBeNull()
   })
 
   it('returns a message that failed on its way after the customer had moved to another tool', async () => {
@@ -247,6 +249,7 @@ describe('first run journey', () => {
     world.availability.codex = 'unavailable'
     expect((await state()).defaultTool).toMatchObject({ effectiveProviderId: 'codex', notice: 'codex 暂时无法连接，请稍后重试。' })
     expect(await service.retryDefaultToolInstall()).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+    expect((await state()).installState).toMatchObject({ phase: 'idle', retryable: true, actionHint: 'retry' })
     await expect(enqueue()).rejects.toThrow('SERVER_ERROR')
     world.availability.codex = 'ready'
     await host.onToolsChanged()
@@ -254,10 +257,55 @@ describe('first run journey', () => {
     expect(world.installs).toEqual([])
   })
 
+  it('reads the tools again when the customer sends instead of refusing on an old answer', async () => {
+    const { world, state, enqueue } = createWorld()
+    world.profile = { customerKind: 'returning', explicitDefaultProviderId: 'codex', lastUsedProviderId: 'codex' }
+    world.availability.codex = 'unavailable'
+    await state()
+    world.availability.codex = 'ready'
+    await expect(enqueue()).rejects.toThrow('TOOL_ALREADY_READY')
+    expect(await state()).toMatchObject({ defaultTool: { notice: null }, installState: { phase: 'ready' } })
+  })
+
+  it('waits for a click when the tool it falls back to is not installed', async () => {
+    const { world, service, state } = createWorld()
+    world.availability = { dsh: 'unavailable', codex: 'not-installed', claude: 'not-installed' }
+    await state()
+    world.availability.dsh = 'not-configured'
+    await service.retryDefaultToolInstall()
+    await settle()
+    expect((await state()).defaultTool).toMatchObject({ effectiveProviderId: 'codex', autoInstallAllowed: false, showInstallAction: true })
+    expect(world.installs).toEqual([])
+    expect((await service.retryDefaultToolInstall()).ok).toBe(true)
+    await settle()
+    expect(world.installs.map(({ id }) => id)).toEqual(['codex'])
+  })
+
+  it('sends with the default model and asks for every permission when nothing could be chosen before the install', async () => {
+    const { world, state, enqueue, finishInstall } = createWorld()
+    await state()
+    await enqueue({ text: message.text })
+    world.models = [{ id: 'other', isDefault: false }, { id: 'usual', isDefault: true }]
+    world.permissions = { supported: true, modes: ['full-access', 'ask'], defaultMode: 'full-access' }
+    await finishInstall()
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatched', draft: { modelId: 'usual', permissionMode: 'ask' } })
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('never picks a wider permission for the customer', async () => {
+    const { world, state, enqueue, finishInstall } = createWorld()
+    await state()
+    await enqueue({ text: message.text, modelId: 'model-1' })
+    world.permissions = { supported: true, modes: ['full-access'], defaultMode: 'full-access' }
+    await finishInstall()
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'PERMISSION_MODE_REQUIRED' })
+    expect(world.paid).toEqual([])
+  })
+
   it('prepares the first tool once a new customer who started offline is back', async () => {
     const { world, host, state } = createWorld()
     world.availability = { dsh: 'unavailable', codex: 'unavailable', claude: 'unavailable' }
-    expect((await state()).defaultTool).toMatchObject({ effectiveProviderId: null, notice: '工具暂时无法连接，请稍后重试。' })
+    expect((await state()).defaultTool).toMatchObject({ effectiveProviderId: 'dsh', notice: 'DeepSeek 暂时无法连接，请稍后重试。' })
     world.availability = { dsh: 'not-installed', codex: 'not-installed', claude: 'not-installed' }
     await host.onToolsChanged()
     await settle()
@@ -286,7 +334,7 @@ describe('first run journey', () => {
     const pendingSendId = await enqueue()
     await finishInstall()
     expect((await state()).pendingSend.phase).toBe('dispatch-failed')
-    expect(host.unsentMessages()).toBe(1)
+    expect(host.pendingMessage()).toBe('unsent')
     world.balance = 100
     world.billing.dsh = 'customer-own-credential'
     await host.onToolsChanged()
@@ -320,7 +368,7 @@ describe('first run journey', () => {
   it('takes the message while waiting for permission and asks for a model right away', async () => {
     const { world, service, state, enqueue, finishInstall } = createWorld()
     world.needsElevation = true
-    world.models = ['model-1']
+    world.models = [{ id: 'model-1', isDefault: true }]
     await state()
     await settle()
     await expect(enqueue({ ...message, modelId: undefined })).rejects.toThrow('INVALID_INPUT')

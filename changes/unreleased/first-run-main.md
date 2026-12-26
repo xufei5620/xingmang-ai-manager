@@ -4,5 +4,5 @@
 - 1.0 界面登记 `firstRun` 领域（`electron/ui-bridge/domains/first-run.ts`），主进程那一半在 `electron/bootstrap/ui-domains/first-run.ts`。对话服务接进公用环境以前不建服务，界面上看不到变化。
 - 待发消息的画面：说不准时给“核对对话”和“查看对话”；工具已经就绪时，改完的按钮写“保存并发送”。
 - 老客户选过、用过的工具只是一时连不上时留着它，不自动下载 DeepSeek；没装成的那条消息，工具在别处装好后接着发出。
-- 1.0 领域的 `activeWork` 可以写 `unsentMessage`：退出、重启前写明还有几条消息没有发送、不会保留，不提扣费。退出和防睡都认得 `runtime:harness`。
+- 1.0 领域的 `activeWork` 可以写 `message`：退出、重启前写明有几条消息没有发送、不会保留；可能已经发出的只请客户查看对话。退出和防睡都认得 `runtime:harness`。
 - 装工具失败多分出一种：Windows 账号没有管理员权限，写明用管理员账号安装一次。

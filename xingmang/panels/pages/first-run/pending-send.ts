@@ -17,6 +17,8 @@ export function readSendFailure(pending: Pick<FirstRunPendingSendSnapshot, 'phas
   if (pending.phase !== 'dispatch-failed') return undefined
   if (pending.failureCode === 'DISPATCH_UNCONFIRMED') return 'unconfirmed'
   if (pending.actionHint === 'topup' || pending.failureCode === 'INSUFFICIENT_BALANCE') return 'balance'
+  if (pending.failureCode === 'MODEL_UNAVAILABLE') return 'model'
+  if (pending.failureCode === 'PERMISSION_MODE_REQUIRED') return 'permission'
   return pending.failureCode === 'NETWORK_ERROR' ? 'network' : 'service'
 }
 

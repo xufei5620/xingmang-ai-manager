@@ -9,12 +9,11 @@ import { createFirstRunService } from '../../first-run/first-run-service'
 import { createCliInstaller, createHarnessInstaller, type FirstRunInstaller } from '../../first-run/installers'
 import { createFirstRunMetrics } from '../../first-run/metrics'
 import { createUpgradeNotice } from '../../first-run/upgrade-notice'
-import type { InstalledRelease } from '../../installed-release'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
-/** 公用环境里还没有的几样。都接上了才能登记到 registry.ts。 */
+/** 对话服务和工具密钥那两边还没有的几样。都接上了才能登记到 registry.ts。 */
 export interface FirstRunPorts {
   /** 首页对话服务。这里只借它新建对话和发送，不另起一份。 */
   readonly chat: FirstRunChatPort & {
@@ -25,11 +24,6 @@ export interface FirstRunPorts {
     whenReady(): Promise<void>
     saveDefaultProvider(lease: UiAccountLease, providerId: string): Promise<void>
   }
-  /** 这台电脑以前跑过星芒没有。要在这次启动写第一条运行日志之前读。 */
-  readonly hadPriorRun: boolean
-  readonly currentVersion: string
-  /** 要在改写「上次运行版本」之前算出来的那一份。 */
-  readonly installedRelease: Pick<InstalledRelease, 'justUpdated' | 'previousVersion'>
   /** 等这一家的密钥写好。 */
   readonly whenToolReady: (providerId: string) => Promise<FirstRunToolReadiness>
   /** 别处装好、卸掉了工具，或者换了默认。 */
@@ -37,7 +31,7 @@ export interface FirstRunPorts {
 }
 
 export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: FirstRunPorts): UiDomainRuntime<FirstRunDomainService> {
-  const { systemService, runtimeLog, platform } = environment
+  const { systemService, runtimeLog, platform, launch } = environment
   const harness = systemService.harnessRuntime
 
   const installers: Readonly<Record<string, FirstRunInstaller>> = {
@@ -58,8 +52,8 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
 
   const upgradeNotice = createUpgradeNotice({
     filePath: path.join(environment.userDataDirectory, 'first-run', 'upgrade-notice.json'),
-    currentVersion: ports.currentVersion,
-    installedRelease: ports.installedRelease,
+    currentVersion: launch.currentVersion,
+    installedRelease: launch.installedRelease,
     links: [{ linkId: 'tool-settings', kind: 'legacy-cli-config', label: '安装配置', displayLocation: 'AI 智能体' }],
     rollbackTargetVersion: null,
     onWriteFailure: (error) => runtimeLog.exception('main', 'first_run.upgrade_notice_failed', error),
@@ -71,7 +65,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     listProviders: (lease) => ports.chat.listProviders(lease),
     readProfile: async (lease) => {
       const { chosen, newest } = await ports.chat.getProviderHistory(lease)
-      return { customerKind: ports.hadPriorRun ? 'returning' : 'new', explicitDefaultProviderId: chosen, lastUsedProviderId: newest }
+      return { customerKind: launch.hadPriorRun ? 'returning' : 'new', explicitDefaultProviderId: chosen, lastUsedProviderId: newest }
     },
     whenChatReady: () => ports.chat.whenReady(),
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
@@ -112,7 +106,10 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     transitionSettled: () => host.transitionSettled(),
     online: refreshTools,
     // 正在装的由安装队列那一问管，这里再报就要连问两次。
-    activeWork: () => [{ label: '待发送消息', count: host.unsentMessages(), mayCost: false, unsentMessage: true }],
+    activeWork() {
+      const message = host.pendingMessage()
+      return message ? [{ label: '待发送消息', count: 1, mayCost: false, message }] : []
+    },
     prepareToQuit: () => upgradeNotice.whenSaved(),
     dispose() {
       unsubscribe()

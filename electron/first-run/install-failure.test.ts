@@ -39,6 +39,13 @@ describe('classifyInstallFailure', () => {
     expect(classifyInstallFailure(new Error(text))).toEqual({ restart: false, kind: 'unknown', message })
   })
 
+  it('goes by the last word of the install service, not by a source that failed earlier', () => {
+    const earlier = Object.assign(new Error('getaddrinfo ENOTFOUND a'), { code: 'ENOTFOUND' })
+    for (const text of ['Windows Installer 安装失败（错误 1603）。', '镜像源：下载安装包时网络不通；官方源：Windows Installer 安装失败（错误 1603）。']) {
+      expect(classifyInstallFailure(new Error(text, { cause: earlier }))).toMatchObject({ kind: 'unknown', message: '请重启电脑后重试。' })
+    }
+  })
+
   it('recognises the restart request', () => {
     expect(classifyInstallFailure(new Error('安装完成后未找到可用的 Node.js。请重启电脑后再次检查；如仍无法使用，请联系客服。'))).toEqual({ restart: true })
     expect(classifyInstallFailure(new Error('请重启电脑后再安装 DeepSeek Harness'))).toEqual({ restart: true })

@@ -65,8 +65,11 @@ export interface FirstRunServiceHost {
   transitionSettled(): void
   /** 设置里换了默认工具、别处装好或卸掉了工具之后调。 */
   onToolsChanged(): Promise<void>
-  /** 还没发出去的消息有几条，只在内存里，退出就没了。正在装的由安装队列自己报，这里不重复算。 */
-  unsentMessages(): number
+  /**
+   * 没有结果的那条消息，只在内存里，退出就没了。`maybe-sent` 是正在发、或者说不准发没发的：
+   * 不能叫客户复制了重发，会付两次钱。正在装的由安装队列自己报，这里不算。
+   */
+  pendingMessage(): 'unsent' | 'maybe-sent' | null
   dispose(): void
 }
 
@@ -156,6 +159,19 @@ function cloneDraft(draft: FirstRunPendingSendDraft): FirstRunPendingSendDraft {
   return { ...draft, attachmentIds: [...draft.attachmentIds], skillIds: [...draft.skillIds] }
 }
 
+/**
+ * 工具没装好时读不到型号和权限，客户没得选。装好以后没选的用工具报的默认型号；
+ * 权限只补「每次都问」，工具没有这一档就留空，由客户自己选。
+ */
+function fillDraftDefaults(draft: FirstRunPendingSendDraft, provider: FirstRunProvider | null): FirstRunPendingSendDraft {
+  const support = provider?.permissionSupport
+  return {
+    ...draft,
+    modelId: draft.modelId ?? provider?.models?.find((model) => model.isDefault)?.id ?? null,
+    permissionMode: draft.permissionMode ?? (support?.supported && support.modes.includes('ask') ? 'ask' : null),
+  }
+}
+
 const emptyPending: FirstRunPendingSendSnapshot = {
   pendingSendId: null, phase: 'none', draft: null, dispatchedConversationId: null, dispatchedTurnId: null,
   canEdit: false, canWithdraw: false, canRetryInstall: false, canRetryDispatch: false,
@@ -243,7 +259,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     providerId: string | null,
     phase: FirstRunInstallPhase,
     customerMessage: string,
-    extra: { failureKind?: FirstRunInstallFailureKind; retryable?: boolean; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace } = {},
+    extra: { failureKind?: FirstRunInstallFailureKind; retryable?: boolean; actionHint?: UiActionHint; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace } = {},
   ): FirstRunInstallState {
     const waitingElevation = phase === 'waiting-elevation'
     return {
@@ -254,7 +270,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       elevationPrompt: waitingElevation ? elevationPrompt : null,
       restartRequired,
       retryable: extra.retryable ?? (phase === 'failed' || waitingElevation),
-      actionHint: phase === 'failed' ? 'retry' : waitingElevation ? 'install-tool' : 'none',
+      actionHint: extra.actionHint ?? (phase === 'failed' ? 'retry' : waitingElevation ? 'install-tool' : 'none'),
       customerMessage,
       progressPercent: extra.progressPercent ?? null,
       ...(extra.diskSpace ? { diskSpace: extra.diskSpace } : {}),
@@ -266,7 +282,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const provider = providers.find((candidate) => candidate.id === resolution.effectiveProviderId)
     if (provider?.availability === 'ready') return buildInstallState(provider.id, 'ready', `${provider.displayName} 已就绪。`)
     if (provider && restartRequired) return buildInstallState(provider.id, 'needs-restart', restartMessage)
-    if (provider?.availability === 'unavailable') return buildInstallState(provider.id, 'idle', unreachableToolMessage(provider))
+    // 界面据此给「重试」：点了会重新读一遍。
+    if (provider?.availability === 'unavailable') {
+      return buildInstallState(provider.id, 'idle', unreachableToolMessage(provider), { retryable: true, actionHint: 'retry' })
+    }
     return buildInstallState(provider?.id ?? null, 'idle', provider ? `${provider.displayName} 尚未安装。` : resolution.notice ?? '')
   }
 
@@ -500,6 +519,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   async function sendPending(target: Session, pending: PendingSend): Promise<void> {
+    if (!pending.unconfirmed) pending.draft = fillDraftDefaults(pending.draft, effectiveProvider(target))
     // 先改状态再交出去：同一条再来一次，在上面就被挡住了。
     pending.phase = 'auto-dispatching'
     pending.failure = null
@@ -613,14 +633,23 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const resolution = resolveDefaultTool(profile, providers)
     const chosen = profile.explicitDefaultProviderId !== null && profile.explicitDefaultProviderId === resolution.effectiveProviderId
     if ((target.run || target.paused) && (!chosen || resolution.effectiveProviderId === target.resolution.effectiveProviderId)) return
+    const unreachable = effectiveProvider(target)?.availability === 'unavailable'
     target.providers = providers
     const unsent = target.pending !== null && target.pending.phase !== 'withdrawn' && target.pending.phase !== 'dispatched'
-    // 第一次读的时候一家都连不上，这才算真正读到；平时别处有变化，不替客户装东西。
-    const autoInstallAllowed = resolution.autoInstallAllowed && target.resolution.effectiveProviderId === null
+    // 第一次读的时候这一家没连上，这才算真正读到。平时别处有变化、或者改成了另一家，都不替客户装，给「安装」按钮。
+    const previousId = target.resolution.effectiveProviderId
+    const autoInstallAllowed = resolution.autoInstallAllowed && (previousId === null || (unreachable && previousId === resolution.effectiveProviderId))
     // 还有一条等着发的，就守着它那一家，除非客户自己换了默认。
     if (unsent && !chosen) refreshInstall(target)
     else applyResolution(target, { ...resolution, autoInstallAllowed })
-    if (target.resolution.autoInstallAllowed && target.install.phase === 'idle') startInstall(target, false)
+    if (target.install.phase === 'idle' && effectiveProvider(target)?.availability === 'not-installed') {
+      if (target.resolution.autoInstallAllowed) {
+        startInstall(target, false)
+      } else if (!target.resolution.showInstallAction) {
+        target.resolution = { ...target.resolution, showInstallAction: true }
+        emitResolution(target)
+      }
+    }
     await dispatchIfReady(target)
   }
 
@@ -672,14 +701,16 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         }
         // 换到一家已经装好的，换成了就是成了，没有东西要装。
         if (requested !== null && requested !== previousProviderId && target.install.phase === 'ready') return { ok: true, data: target.install }
-        const idle = target.install.phase === 'idle'
-        if (idle && (previousProviderId === null || effectiveProvider(target)?.availability === 'unavailable')) {
+        const current = effectiveProvider(target)
+        if (target.install.phase === 'idle' && (!current || current.availability === 'unavailable')) {
+          // 他点的是「重试」，不是「安装」：只重新读一遍。读完要装别家、或者发现没装，停在「安装」按钮等他点。
           await refreshTools(target)
           if (!isCurrent(target)) return switched()
           const provider = effectiveProvider(target)
-          if (provider?.availability === 'unavailable') return fail('SERVER_ERROR', unreachableToolMessage(provider), { retryable: true, actionHint: 'retry' })
-          // 这一读就能用了，或者新客户的那一家已经开始装。
-          if (provider?.availability === 'ready' || target.run) return { ok: true, data: target.install }
+          if (!provider || provider.availability === 'unavailable') {
+            return fail('SERVER_ERROR', target.resolution.notice ?? '工具暂时无法连接，请稍后重试。', { retryable: true, actionHint: 'retry' })
+          }
+          return { ok: true, data: target.install }
         }
         if (!target.resolution.effectiveProviderId) return fail('NO_DEFAULT_TOOL', target.resolution.notice ?? '当前没有可安装的工具。')
         if (target.install.phase === 'ready') return fail('TOOL_ALREADY_READY', '该工具已就绪。')
@@ -699,7 +730,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     },
 
     enqueuePendingSend(input) {
-      return withSession<FirstRunPendingSendSnapshot>((target) => {
+      return withSession<FirstRunPendingSendSnapshot>(async (target) => {
         const text = parseDraftText(input?.text)
         const fields = parseDraftFields(input)
         const requested = input?.providerId === undefined ? null : parseFirstRunId(input.providerId)
@@ -709,8 +740,14 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
           return fail('INVALID_INPUT', '消息内容无效，请检查后重试。')
         }
         if (!text.trim() && !fields.attachmentIds?.length) return fail('INVALID_INPUT', '请输入内容或添加附件。')
+        // 上一次没连上的先重读一遍：可能早就恢复了，不能一直拿旧的结果挡他。
+        const known = effectiveProvider(target)
+        if (target.install.phase === 'idle' && (!known || known.availability === 'unavailable')) {
+          await refreshTools(target)
+          if (!isCurrent(target)) return switched()
+        }
         const provider = effectiveProvider(target)
-        if (!provider) return fail('NO_DEFAULT_TOOL', '当前没有可用的工具。')
+        if (!provider) return fail('NO_DEFAULT_TOOL', target.resolution.notice ?? '当前没有可用的工具。')
         if (requested !== null && requested !== provider.id) {
           return fail('TOOL_NOT_INSTALLING', '该工具没有在安装，请先安装。', { actionHint: 'install-tool' })
         }
@@ -929,7 +966,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       if (!target || !isCurrent(target)) return
       await refreshTools(target)
     },
-    unsentMessages: () => (session?.pending && session.pending.phase !== 'dispatched' && session.pending.phase !== 'withdrawn' ? 1 : 0),
+    pendingMessage() {
+      const pending = session?.pending
+      if (!pending || pending.phase === 'dispatched' || pending.phase === 'withdrawn') return null
+      return pending.unconfirmed || pending.phase === 'auto-dispatching' ? 'maybe-sent' : 'unsent'
+    },
     dispose() {
       disposed = true
       session?.run?.controller.abort(new Error('已退出'))

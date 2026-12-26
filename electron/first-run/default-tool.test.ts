@@ -35,6 +35,8 @@ describe('resolveDefaultTool', () => {
     ['chosen', profile({ explicitDefaultProviderId: 'codex' }), { codex: 'unavailable', claude: 'ready' }, 'codex'],
     ['chosen by a new customer', profile({ customerKind: 'new', explicitDefaultProviderId: 'codex' }), { codex: 'unavailable' }, 'codex'],
     ['recent', profile({ lastUsedProviderId: 'claude' }), { claude: 'unavailable' }, 'claude'],
+    ['used on the first day', profile({ customerKind: 'new', lastUsedProviderId: 'claude' }), { claude: 'unavailable' }, 'claude'],
+    ['DeepSeek on the first day', profile({ customerKind: 'new' }), { dsh: 'unavailable', codex: 'ready' }, 'dsh'],
     ['neither, but one may be installed', profile(), { codex: 'unavailable' }, 'codex'],
   ] as const)('keeps a tool that cannot be reached for now and downloads nothing (%s)', (_name, customer, availability, id) => {
     expect(resolveDefaultTool(customer, providers(availability))).toMatchObject({
@@ -49,7 +51,8 @@ describe('resolveDefaultTool', () => {
   })
 
   it('does not send a customer to support while tools are only out of reach', () => {
-    const result = resolveDefaultTool(profile({ customerKind: 'new' }), providers({ dsh: 'unavailable', claude: 'unavailable', codex: 'not-configured' }))
+    const [first] = providers({ dsh: 'unavailable' })
+    const result = resolveDefaultTool(profile({ customerKind: 'new' }), [{ ...first, id: 'other', homepageFeatured: false }])
     expect(result).toMatchObject({ effectiveProviderId: null, notice: '工具暂时无法连接，请稍后重试。' })
   })
 

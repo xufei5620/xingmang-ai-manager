@@ -170,9 +170,12 @@ describe('unfinished work before restarting to install an update', () => {
   })
 
   it('says an unsent message will be lost, never that it may have cost anything', () => {
-    const unsent = { label: '待发送消息', count: 1, mayCost: false, unsentMessage: true } as const
+    const unsent = { label: '待发送消息', count: 1, mayCost: false, message: 'unsent' } as const
     expect(buildChatReplyQuitPrompt([], [unsent])).toEqual({ message: '还有 1 条消息没有发送，退出后不会保留，请先复制。', buttons: ['取消', '仍然退出'] })
     expect(buildUnfinishedRestartWorkPrompt([], [unsent])).toMatchObject({ detail: '还有 1 条消息没有发送，重启后不会保留，请先复制。', buttons: ['取消', '仍然重启'] })
+    const maybeSent = { ...unsent, message: 'maybe-sent' } as const
+    expect(buildChatReplyQuitPrompt([], [maybeSent])?.message).toBe('有 1 条消息可能已经发出，请先查看对话。')
+    expect(buildUnfinishedRestartWorkPrompt([], [maybeSent])?.detail).toBe('有 1 条消息可能已经发出，请先查看对话。')
     const task = { label: '自动任务', count: 2, mayCost: false }
     expect(buildChatReplyQuitPrompt([], [task, unsent])?.message).toBe('自动任务还有 2 项未完成，现在退出将停止。\n还有 1 条消息没有发送，退出后不会保留，请先复制。')
     expect(buildUnfinishedRestartWorkPrompt([], [task, unsent])?.detail).toBe('自动任务还有 2 项未完成。现在重启将停止这些任务。还有 1 条消息没有发送，重启后不会保留，请先复制。')

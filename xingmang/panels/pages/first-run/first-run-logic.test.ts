@@ -63,6 +63,16 @@ describe('install wording', () => {
     expect(describeInstall({ status: 'authorizing' }, 'DeepSeek', 'windows').title).toBe('等待 Windows 授权')
   })
 
+  it('offers a retry instead of an install while a tool is only out of reach', () => {
+    const view = readInstallView(installState({ phase: 'idle', retryable: true, actionHint: 'retry' }), false)
+    expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title: 'DeepSeek 暂时无法连接', actions: [{ id: 'install', label: '重试' }] })
+  })
+
+  it('names what is still missing instead of blaming the service', () => {
+    expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'MODEL_UNAVAILABLE' }), [])?.failure).toBe('model')
+    expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'PERMISSION_MODE_REQUIRED' }), [])?.failure).toBe('permission')
+  })
+
   it('sends an account without administrator rights to one that has them', () => {
     const view = readInstallView(installState({ phase: 'failed', failureKind: 'elevation-declined', retryable: false }), false)
     expect(view).toMatchObject({ failure: 'administrator' })

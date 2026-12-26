@@ -80,6 +80,8 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
       return { tone: 'waiting', icon: 'shield-check', title: `等待${authorization}`, detail: platform === 'windows' ? '请在弹出的窗口中选择“是”' : '请在弹出的窗口中确认', actions: [] }
     case 'restart':
       return { tone: 'waiting', icon: 'refresh-cw', title: '需要重启电脑', detail: '重启后即可使用。', actions: [{ id: 'restart', label: '立即重启' }] }
+    case 'unreachable':
+      return { tone: 'waiting', icon: 'refresh-cw', title: appendToName(name, '暂时无法连接'), detail: '请稍后重试。', actions: [{ id: 'install', label: '重试' }] }
     case 'failed':
       return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, platform, view.detail) }
     case 'ready':
@@ -91,6 +93,10 @@ export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): {
   switch (failure) {
     case 'network':
       return { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
+    case 'model':
+      return { title: '请选择模型', detail: '选择后可重新发送。' }
+    case 'permission':
+      return { title: '请选择权限', detail: '选择后可重新发送。' }
     case 'service':
       return { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
     case 'unconfirmed':
@@ -103,7 +109,7 @@ export function countBirds(view: InstallView): number {
   if (view.status === 'ready') return 4
   if (view.status === 'installing') return view.percent === null ? { runtime: 1, download: 2, install: 3, configure: 4 }[view.stage] : countByPercent(view.percent)
   if (view.status === 'failed') return countByPercent(view.percent ?? 0)
-  if (view.status === 'missing' || view.status === 'restart') return 0
+  if (view.status === 'missing' || view.status === 'restart' || view.status === 'unreachable') return 0
   return view.status === 'authorizing' ? 3 : 1
 }
 
@@ -139,7 +145,8 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
   const percent = readPercent(state)
   switch (state.phase) {
     case 'idle':
-      return showInstallAction ? { status: 'missing' } : undefined
+      if (showInstallAction) return { status: 'missing' }
+      return state.retryable ? { status: 'unreachable' } : undefined
     case 'checking':
       return { status: 'installing', stage: 'runtime', percent }
     case 'queued':

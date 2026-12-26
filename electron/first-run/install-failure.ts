@@ -26,10 +26,10 @@ export const administratorRequiredMessage = '此 Windows 账号没有管理员�
 
 const maxCauseDepth = 5
 
-function failureText(error: unknown): string {
+function failureText(error: unknown, maxDepth: number): string {
   const parts: string[] = []
   let current = error
-  for (let depth = 0; depth < maxCauseDepth && current !== null && current !== undefined; depth += 1) {
+  for (let depth = 0; depth < maxDepth && current !== null && current !== undefined; depth += 1) {
     if (typeof current === 'string') {
       parts.push(current)
       break
@@ -50,7 +50,12 @@ function failureText(error: unknown): string {
  * （文件多半是被安全软件动了），下载下来就对不上的才算安装文件不完整。
  */
 export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
-  const text = failureText(error)
+  // 最外面那句是安装服务最后的结论，里面夹着的可能是前一个下载源的错。
+  const outer = classifyFailureText(failureText(error, 1), null)
+  return outer.restart || outer.kind !== 'unknown' || outer.message ? outer : classifyFailureText(failureText(error, maxCauseDepth), error)
+}
+
+function classifyFailureText(text: string, error: unknown): FirstRunInstallFailure {
   if (/请重启电脑后再(?:安装|次检查)/.test(text)) return { restart: true }
   if (/此 Windows 账号没有管理员权限/.test(text)) {
     return { restart: false, kind: 'elevation-declined', message: administratorRequiredMessage, retryable: false }
@@ -63,14 +68,15 @@ export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
   if (/\bEINTEGRITY\b|校验失败|未通过校验|安装清单|安装信息不符|数字签名|SHA-256/.test(text)) {
     return { restart: false, kind: 'integrity-or-trust' }
   }
+  // 排在断网前面：几个下载源轮着试，前一个断了网、后一个已经装到系统安装程序那一步，要看后一个。
+  if (/错误 1618/.test(text)) return { restart: false, kind: 'unknown', message: 'Windows 正在安装其他程序，请在其完成后重试。' }
+  if (/错误 1603/.test(text)) return { restart: false, kind: 'unknown', message: '请重启电脑后重试。' }
+  if (/请重启本程序/.test(text)) return { restart: false, kind: 'unknown', message: '请重启星芒 AI 后重试。' }
   const npm = npmFailureReasonFor(text)?.kind
   if (npm === 'network' || npm === 'source' || npm === 'certificate') return { restart: false, kind: 'network' }
   if (classifyNetworkFailure(error) || /网络不通|下载源出错|fetch failed|请求超时|下载长时间未完成/.test(text)) {
     return { restart: false, kind: 'network' }
   }
-  if (/错误 1618/.test(text)) return { restart: false, kind: 'unknown', message: 'Windows 正在安装其他程序，请在其完成后重试。' }
-  if (/错误 1603/.test(text)) return { restart: false, kind: 'unknown', message: '请重启电脑后重试。' }
-  if (/请重启本程序/.test(text)) return { restart: false, kind: 'unknown', message: '请重启星芒 AI 后重试。' }
   return { restart: false, kind: 'unknown' }
 }
 

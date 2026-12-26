@@ -60,9 +60,6 @@ function createFixture() {
         return { outcome: 'accepted', turnId: 'turn-1' }
       },
     },
-    hadPriorRun: false,
-    currentVersion: '1.0.0',
-    installedRelease: { justUpdated: true, previousVersion: '0.2.27' },
     whenToolReady: async () => ({ status: 'ready' }),
     subscribeToolsChanged(listener) {
       world.toolListeners.add(listener)
@@ -75,6 +72,7 @@ function createFixture() {
     accountSessionReady: Promise.resolve(), readAccountLease: () => world.lease,
     mainWindow: () => window as never, showMainWindow: vi.fn(), systemService: systemService as never,
     accountClient: {} as never, billing: {} as never, currentBusiness: (() => ({})) as never, notify: vi.fn(),
+    launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: true, previousVersion: '0.2.27' } as never }, nativeChat: null,
     hostOptions: {} as never, authorizeAccountRequest: vi.fn() as never, notifyCustomer: vi.fn(),
     sessionFetch: vi.fn(), routedRelayFetch: vi.fn(),
     urlPolicy: { rendererRoot: '/repo/dist-panels', devServerUrl: 'http://127.0.0.1:5173/' },
@@ -106,7 +104,7 @@ describe('first run runtime', () => {
     await vi.waitFor(() => expect(world.installs).toHaveLength(1))
     expect(await call('enqueuePendingSend', { text: '你好', modelId: 'm', permissionMode: 'ask' })).toMatchObject({ ok: true })
     // 只有那条没发的；正在装的由安装队列那一问管。
-    expect(host.activeWork()).toEqual([{ label: '待发送消息', count: 1, mayCost: false, unsentMessage: true }])
+    expect(host.activeWork()).toEqual([{ label: '待发送消息', count: 1, mayCost: false, message: 'unsent' }])
 
     host.beginQuiesce()
     await host.quiesced()

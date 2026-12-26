@@ -20,6 +20,8 @@ export type InstallView =
   /** 授权窗口已经弹出来了。 */
   | { status: 'authorizing' }
   | { status: 'restart' }
+  /** 一时没连上，分不清装没装：只给重试，不说没安装。 */
+  | { status: 'unreachable' }
   /** percent 是停下来的那一刻；小鸟按它决定出来几只。 */
   | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace; /** 说不出类别、但知道下一步的，用主程序给的那一句。 */ detail?: string }
   | { status: 'ready' }
@@ -47,8 +49,8 @@ export interface PendingAttachment {
   image?: boolean
 }
 
-/** `unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
-export type SendFailure = 'balance' | 'service' | 'network' | 'unconfirmed'
+/** `model`、`permission` 是还差一样没选，选好才能发。`unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
+export type SendFailure = 'balance' | 'model' | 'permission' | 'service' | 'network' | 'unconfirmed'
 
 export interface PendingMessageView {
   text: string
