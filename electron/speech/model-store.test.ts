@@ -193,7 +193,8 @@ describe('speech model store', () => {
 
   it('drops a connection that went quiet and connects again', async () => {
     const { request, requests } = bucket(({ count }) => count === 1 ? new Response(new ReadableStream({ start() { /* 一直不给。 */ } })) : undefined)
-    const { store } = await setup(request, { stallMs: 20 })
+    // 只有第一条连接该断。给得太短，后面正常的连接在写盘慢的机器上也会被当成没动静，多连一次。
+    const { store } = await setup(request, { stallMs: 1_000 })
     await store.download(never(), () => undefined)
     expect(requests).toHaveLength(3)
   })

@@ -26,6 +26,13 @@ function card(html: string, name: string): string {
 }
 
 describe('GroupChatPage', () => {
+  it('says a secret file was left out only when it really was', () => {
+    const { groups: [group], inspection, ...rest } = groupChatFixtures.preparing
+    const preparing = (secretFilesIncluded: boolean) => draw({ ...rest, groups: [{ ...group, secretFilesIncluded }], inspection: inspection && { ...inspection, secretFiles: ['.env'] } })
+    expect(preparing(false)).toMatch(/未包含：[^<]*\.env/)
+    expect(preparing(true)).not.toContain('.env')
+  })
+
   it('shows an AI-made page only as a picture, never as a page', () => {
     const html = draw(groupChatFixtures.done)
     expect(html).toContain('alt="Codex 做的网页"')

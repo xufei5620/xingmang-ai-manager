@@ -111,6 +111,7 @@ describe('sending to several AIs at once', () => {
       expect(fs.readdirSync(copy)).toEqual(['index.html'])
     }
     expect(group.omitted).toEqual(['dependencies'])
+    expect(group.secretFilesIncluded).toBe(false)
     expect(group.attachments).toEqual([{ name: '花.jpg', kind: 'image' }])
     port.finish('dsh', { 'index.html': 'deepseek' })
     port.finish('codex', { 'index.html': 'codex', 'site.css': 'c' })
@@ -385,8 +386,9 @@ describe('project folder checks', () => {
 
   it('includes secret-looking files only when the customer said so', async () => {
     folders.add('shop', { '.env': 'K=1' })
-    await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'], includeSecretFiles: true })
+    const group = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'], includeSecretFiles: true })
     expect(fs.readdirSync(port.workFolder('codex'))).toEqual(['.env'])
+    expect(group.secretFilesIncluded).toBe(true)
   })
 
   it('starts over after quitting halfway through copying', async () => {

@@ -498,6 +498,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       attachments: record.attachments.map(({ name, kind }) => ({ name, kind })),
       folder: { kind: record.folderKind, folderId: record.folderId, name: record.folderName, missing: group.folderMissing },
       omitted: record.omitted,
+      secretFilesIncluded: record.includeSecretFiles,
       presentation: answersOnly ? 'answers' : 'versions',
       members: record.members.map((member) => viewMember(member, liveOf(group, member))),
       adoption: adoption ? { providerId: adoption.providerId, version: adoption.version } : null,

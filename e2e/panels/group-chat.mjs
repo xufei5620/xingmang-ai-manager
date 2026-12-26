@@ -74,6 +74,33 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '继续完善', exact: true }).click({ timeout: 3000 })
   })
 
+  check('a long plan scrolls by itself and keeps its buttons inside a 960x560 window', async (page) => {
+    await openGroupChat('5已完成')
+    for (const adopted of [false, true]) {
+      await page.setViewportSize({ width: 960, height: 560 })
+      await page.evaluate(async (chosen) => {
+        const { groupChatFixtures, groupChatUndrawnFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+        const [planned] = groupChatUndrawnFixtures.planned.groups
+        const members = planned.members.map((member) => member.pendingRequest
+          ? { ...member, pendingRequest: { ...member.pendingRequest, planMarkdown: Array.from({ length: 60 }, (_, index) => `${index + 1}. 修改第 ${index + 1} 处`).join('\n') } }
+          : member)
+        groupChatFixtures.done.groups[0] = { ...planned, members, adoption: chosen ? groupChatUndrawnFixtures.newVersion.groups[0].adoption : planned.adoption }
+      }, adopted)
+      await page.getByRole('button', { name: '市集海报', exact: true }).click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+      const plan = page.getByRole('group', { name: '计划内容' })
+      await plan.waitFor()
+      assert.equal(await page.locator('.group-chat-card.featured').count(), adopted ? 1 : 0)
+      const { shown, whole } = await plan.evaluate((element) => ({ shown: element.clientHeight, whole: element.scrollHeight }))
+      assert.ok(shown >= 60 && whole > shown, `plan shows ${shown} of ${whole}`)
+      for (const name of ['继续完善', '开始执行']) {
+        const box = await page.getByRole('button', { name: new RegExp(`^${name}`) }).boundingBox()
+        assert.ok(box && box.y + box.height <= 560, `${name} ends at ${box && box.y + box.height}`)
+      }
+      if (process.env.SHOT) await page.screenshot({ path: `/tmp/plan-${adopted}.png` })
+    }
+  })
+
   check('a version the project already matches can still be chosen', async (page) => {
     await openGroupChat('5已完成')
     await page.evaluate(async () => {
