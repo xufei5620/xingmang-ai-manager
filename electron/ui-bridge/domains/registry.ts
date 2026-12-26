@@ -4,6 +4,7 @@
 // 完整步骤见 docs/1.0/17-add-a-domain.md。
 
 // 自动任务（automations）
+export { automationsDomain as automations } from './automations'
 
 // 邮件（mail）
 

@@ -3,7 +3,7 @@ import type { AutomationState, StoredRun, StoredTask } from './store'
 import {
   AUTOMATION_LIMITS,
   type AutomationFailureReason, type AutomationRunView, type AutomationSkipReason, type AutomationTaskView,
-} from './types'
+} from '../ui-bridge/core/automation-contract'
 
 /** 连着几次没做成就停下等客户。 */
 export const MAX_CONSECUTIVE_FAILURES = 3

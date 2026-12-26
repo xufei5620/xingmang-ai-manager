@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import type { UiAccountLease } from './types'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { AutomationNotice } from './conversation-port'
 import { createFakeConversations } from './fake-conversations.test-support'
 import { createAutomationService } from './service'
 import type { AutomationState, AutomationStore } from './store'
-import type { AutomationOverview, AutomationTaskDraft } from './types'
+import type { AutomationOverview, AutomationTaskDraft } from '../ui-bridge/core/automation-contract'
 import { createUnattendedRateLimiter } from './unattended-rate-limiter'
 
 const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
@@ -51,7 +51,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
       host: {
         notify: (notice) => notices.push(notice),
         chooseFolder: async () => ({ folderId: 'folder-1', displayName: '店里' }),
-        resolveFolder: async (folderId) => (folderId === 'gone' ? null : { folderId, displayName: '店里' }),
+        resolveFolder: async (_lease, folderId) => (folderId === 'gone' ? null : { folderId, displayName: '店里' }),
         readLaunchAtLogin: async () => false,
         writeLaunchAtLogin: async () => undefined,
       },

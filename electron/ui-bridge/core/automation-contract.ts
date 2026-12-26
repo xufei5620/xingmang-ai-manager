@@ -1,19 +1,7 @@
-import type { UiResult, UiUnsubscribe } from '../native-chat/types'
-import type { AutomationSchedule } from './schedule'
-
-/** 跟 xingmang/core/common.ts 的同名类型一样。 */
-export interface UiAccountLease {
-  readonly siteId: 'xm' | 'api'
-  readonly userId: number
-  readonly sessionRevision: number
-}
-
-export type { AutomationSchedule }
+// 不要改这里。这一份抄自 xingmang/core/automation-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
+import type { UiResult, UiUnsubscribe } from './common'
 
 /**
- * 跟 xingmang/core/automation-contract.ts 一字不差：electron/ 的产物配置不能引到 xingmang/，
- * 两边是否同形由 automation-contract.test.ts 核对。
- *
  * 自动任务（M1-06）：到点由星芒主进程新开一条普通对话，把任务内容发过去。
  * 客户点「查看」「回答」进的就是那条对话，历史对话里也有。界面只拿编号和文件夹名字。
  */
@@ -24,6 +12,11 @@ export const AUTOMATION_LIMITS = {
   rememberedLength: 80,
   runs: 300,
 } as const
+
+export type AutomationSchedule =
+  | { readonly frequency: 'daily' | 'workdays'; readonly time: string }
+  | { readonly frequency: 'weekly'; readonly weekday: 1 | 2 | 3 | 4 | 5 | 6 | 7; readonly time: string }
+  | { readonly frequency: 'monthly'; readonly day: number; readonly time: string }
 
 export type AutomationErrorCode =
   | 'UNAUTHENTICATED'

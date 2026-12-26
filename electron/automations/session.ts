@@ -13,9 +13,10 @@ import { isStoredRun, isStoredTask, pruneRuns, type AutomationState, type Automa
 import {
   AUTOMATION_LIMITS,
   type AutomationErrorCode, type AutomationFailureReason, type AutomationFolder, type AutomationRunView,
-  type AutomationTaskDraft, type AutomationTaskView, type UiAccountLease,
-} from './types'
+  type AutomationTaskDraft, type AutomationTaskView,
+} from '../ui-bridge/core/automation-contract'
 import type { UnattendedRateLimiter } from './unattended-rate-limiter'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 
 export class AutomationError extends Error {
   constructor(readonly code: AutomationErrorCode, message: string) {
@@ -467,7 +468,7 @@ export function createAutomationSession(
     // 关掉以后就不再写盘，也不能再发。
     if (closed || signal.aborted) return
     const sending = conversations.send({
-      lease, conversationId, clientRequestId: requestId, text: queued.hasProgress ? CONTINUE_TEXT : queued.content,
+      lease, conversationId, folderId: queued.folderId, clientRequestId: requestId, text: queued.hasProgress ? CONTINUE_TEXT : queued.content,
     }).catch((error: unknown) => {
       environment.onError(error)
       return { outcome: 'unknown' as const }
@@ -591,7 +592,7 @@ export function createAutomationSession(
   async function resolveDraftFolder(folderId: string | null, current: AutomationFolder | null): Promise<AutomationFolder | null> {
     if (folderId === null) return null
     if (current?.folderId === folderId) return current
-    const folder = await host.resolveFolder(folderId)
+    const folder = await host.resolveFolder(lease, folderId)
     if (!folder) throw new AutomationError('INVALID_INPUT', '文件夹找不到了，请重新选择。')
     return folder
   }

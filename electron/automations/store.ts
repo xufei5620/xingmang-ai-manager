@@ -1,17 +1,12 @@
-import path from 'node:path'
 import type { SafeStorageLike } from '../account-session-store'
-import { requireAccountRealm, requireRealmUserId, type RealmAccountOwner } from '../realm-account'
-import { resolveRelocatedPath } from '../relocated-folders'
-import {
-  ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, writeAtomicSafeUtf8File,
-} from '../safe-local-data'
-import { isSafeStorageUsable } from '../safe-storage-backend'
+import type { RealmAccountOwner } from '../realm-account'
+import { createAccountFile } from './account-file'
 import { isAutomationSchedule, isLocalSlot, type AutomationSchedule, type LocalSlot } from './schedule'
 import {
   AUTOMATION_LIMITS,
   type AutomationFailureReason, type AutomationFolder, type AutomationPauseReason, type AutomationRunStatus,
   type AutomationRunView, type AutomationSkipReason,
-} from './types'
+} from '../ui-bridge/core/automation-contract'
 
 export interface StoredTask {
   readonly taskId: string
@@ -72,18 +67,11 @@ export interface AutomationState {
   readonly runs: readonly StoredRun[]
 }
 
-export class AutomationStoreError extends Error {
-  constructor(readonly code: 'STORAGE_UNAVAILABLE' | 'STORAGE_FAILED', message: string) {
-    super(message)
-  }
-}
-
 export interface AutomationStore {
   read(owner: RealmAccountOwner): Promise<AutomationState>
   write(owner: RealmAccountOwner, state: AutomationState): Promise<void>
 }
 
-const label = '自动任务'
 // 50 个任务、300 条记录各带一份最长的内容，加密再转成 base64，仍有余量。
 const maxBytes = 12 * 1024 * 1024
 const keepRunsMs = 90 * 24 * 3_600_000
@@ -163,55 +151,19 @@ export function createAutomationStore({ userDataPath, storage }: {
   readonly userDataPath: string
   readonly storage: SafeStorageLike
 }): AutomationStore {
-  function locate(input: RealmAccountOwner): { owner: RealmAccountOwner; file: string } {
-    const owner = { realmId: requireAccountRealm(input.realmId), userId: requireRealmUserId(input.userId) }
-    const file = path.join(resolveRelocatedPath(userDataPath), 'automations', 'v1', owner.realmId, `user-${owner.userId}`, 'state.dat')
-    if (findReparseComponent(file)) throw new Error()
-    if (!isSafeStorageUsable(storage)) {
-      throw new AutomationStoreError('STORAGE_UNAVAILABLE', '系统安全存储不可用，无法使用自动任务。')
-    }
-    return { owner, file }
-  }
-
-  function fail(error: unknown, message: string): never {
-    // 系统和 JSON 的报错里会带路径和内容，只放行自己写的那几句。
-    if (error instanceof AutomationStoreError) throw error
-    throw new AutomationStoreError('STORAGE_FAILED', message)
-  }
-
+  const file = createAccountFile({
+    userDataPath, storage, name: 'state.dat', maxBytes, label: '自动任务',
+    unavailableMessage: '系统安全存储不可用，无法使用自动任务。',
+    readFailedMessage: '自动任务读取失败，原有内容未修改。',
+    writeFailedMessage: '自动任务保存失败，请检查磁盘空间后重试。',
+  })
   return {
-    async read(input) {
-      try {
-        const { owner, file } = locate(input)
-        const content = await readSafeUtf8File(file, label, maxBytes)
-        if (content === null) {
-          if (localPathPresentSync(file)) throw new Error()
-          return { tasks: [], runs: [] }
-        }
-        const parsed: unknown = JSON.parse(storage.decryptString(Buffer.from(content, 'base64')))
-        if (!isRecord(parsed) || parsed.version !== 1 || parsed.realmId !== owner.realmId || parsed.userId !== owner.userId
-          || !Array.isArray(parsed.tasks) || !parsed.tasks.every(isStoredTask)
-          || !Array.isArray(parsed.runs) || !parsed.runs.every(isStoredRun)) throw new Error()
-        return { tasks: parsed.tasks, runs: parsed.runs }
-      } catch (error) {
-        return fail(error, '自动任务读取失败，原有内容未修改。')
-      }
+    async read(owner) {
+      const state = await file.read(owner, ({ tasks, runs }) => (
+        Array.isArray(tasks) && tasks.every(isStoredTask) && Array.isArray(runs) && runs.every(isStoredRun) ? { tasks, runs } : null
+      ))
+      return state ?? { tasks: [], runs: [] }
     },
-    async write(input, state) {
-      try {
-        const { owner, file } = locate(input)
-        const text = JSON.stringify({ version: 1, realmId: owner.realmId, userId: owner.userId, tasks: state.tasks, runs: state.runs })
-        const content = storage.encryptString(text).toString('base64')
-        if (content.length > maxBytes) throw new Error()
-        ensureSafeDataDirectory(path.dirname(file), label)
-        await writeAtomicSafeUtf8File(file, content, label, {
-          beforeReplace() {
-            if (findReparseComponent(file)) throw new Error()
-          },
-        })
-      } catch (error) {
-        fail(error, '自动任务保存失败，请检查磁盘空间后重试。')
-      }
-    },
+    write: (owner, { tasks, runs }) => file.write(owner, { tasks, runs }),
   }
 }

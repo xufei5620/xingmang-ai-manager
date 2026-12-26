@@ -1,4 +1,4 @@
-import type { UiAccountLease } from './types'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type {
   AutomationConversationEvent, AutomationConversationPort, AutomationOpenInput, AutomationOpenResult,
   AutomationSendInput, AutomationSendResult,

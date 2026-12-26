@@ -95,6 +95,10 @@ const uiBridgeEventChannels = {
 // 在自己那条注释下面加一行：mail: ['getSettings', 'updateSettings'],
 const uiDomainMethods = {
   // 自动任务（automations）
+  automations: [
+    'getOverview', 'createTask', 'updateTask', 'setEnabled', 'removeTask', 'restoreTask', 'tryTask', 'continueRun', 'stopRun',
+    'declineRequest', 'rememberAnswer', 'forgetAnswer', 'chooseFolder', 'setLaunchAtLogin',
+  ],
 
   // 邮件（mail）
 

@@ -1,0 +1,50 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { RealmAccountOwner } from '../realm-account'
+import { createFolderBook } from './folder-book'
+
+const alice: RealmAccountOwner = { realmId: 'xm-account', userId: '1' }
+const bob: RealmAccountOwner = { realmId: 'xm-account', userId: '2' }
+const directories: string[] = []
+
+function createBook() {
+  const userDataPath = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-folder-book-')))
+  directories.push(userDataPath)
+  const storage = {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret' as const,
+    encryptString: (text: string) => Buffer.from(`encrypted:${Buffer.from(text).toString('hex')}`),
+    decryptString: (data: Buffer) => Buffer.from(data.toString().slice('encrypted:'.length), 'hex').toString(),
+  }
+  return { userDataPath, book: createFolderBook({ userDataPath, storage }), reopen: () => createFolderBook({ userDataPath, storage }) }
+}
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+})
+
+describe('automation folder book', () => {
+  it('gives the same folder the same number, also after a restart, and never shows its path', async () => {
+    const { userDataPath, book, reopen } = createBook()
+    const shop = path.join(userDataPath, '店里')
+    const [first, second] = await Promise.all([book.add(alice, shop), book.add(alice, `${shop}${path.sep}`)])
+    expect(second).toEqual(first)
+    expect(first).toEqual({ folderId: expect.any(String), displayName: '店里' })
+    expect(await reopen().pathOf(alice, first.folderId)).toBe(shop)
+    expect(await reopen().resolve(alice, first.folderId)).toEqual(first)
+  })
+
+  it('keeps the folders of one account away from the next', async () => {
+    const { userDataPath, book } = createBook()
+    const { folderId } = await book.add(alice, path.join(userDataPath, '店里'))
+    expect(await book.resolve(bob, folderId)).toBeNull()
+    expect(await book.pathOf(bob, folderId)).toBeNull()
+  })
+
+  it('refuses a whole drive', async () => {
+    const { book } = createBook()
+    await expect(book.add(alice, path.parse(process.cwd()).root)).rejects.toThrow('不能选择整个磁盘')
+  })
+})

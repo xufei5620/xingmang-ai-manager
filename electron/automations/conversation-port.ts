@@ -1,5 +1,6 @@
-import type { UiUnsubscribe } from '../native-chat/types'
-import type { AutomationAiOption, AutomationFailureReason, AutomationFolder, UiAccountLease } from './types'
+import type { RealmAccountOwner } from '../realm-account'
+import type { UiAccountLease, UiUnsubscribe } from '../ui-bridge/core/common'
+import type { AutomationAiOption, AutomationFailureReason, AutomationFolder } from '../ui-bridge/core/automation-contract'
 
 /**
  * 自动任务对着它写，真的那一份由对话服务的主进程内部入口接上。只在主进程里用。
@@ -37,6 +38,8 @@ export type AutomationOpenResult =
   | { readonly ok: false; readonly reason: AutomationFailureReason }
 
 export interface AutomationSendInput extends AutomationConversationRef {
+  /** 开对话时用的那个：重新打开软件以后，要拿它把对话接回来。 */
+  readonly folderId: string | null
   readonly clientRequestId: string
   readonly text: string
 }
@@ -70,10 +73,14 @@ export interface AutomationNotice {
 export interface AutomationHostPort {
   notify(notice: AutomationNotice): void
   /** 系统的选择框；取消为 null。 */
-  chooseFolder(): Promise<AutomationFolder | null>
-  /** 编号要在主进程发过的文件夹里找得到，否则为 null。 */
-  resolveFolder(folderId: string): Promise<AutomationFolder | null>
+  chooseFolder(lease: UiAccountLease): Promise<AutomationFolder | null>
+  /** 编号要是这个账号选过的，否则为 null。 */
+  resolveFolder(lease: UiAccountLease, folderId: string): Promise<AutomationFolder | null>
   /** 读不到为 null。 */
   readLaunchAtLogin(): Promise<boolean | null>
   writeLaunchAtLogin(enabled: boolean): Promise<void>
+}
+
+export function ownerOfLease({ siteId, userId }: UiAccountLease): RealmAccountOwner {
+  return { realmId: siteId === 'xm' ? 'xm-account' : 'api-account', userId: String(userId) }
 }

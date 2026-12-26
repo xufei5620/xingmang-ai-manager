@@ -1,9 +1,9 @@
-import type { RealmAccountOwner } from '../realm-account'
-import type { UiActionHint, UiResult } from '../native-chat/types'
+import { ownerOfLease } from './conversation-port'
+import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationSession } from './session'
 import { toRunView, toTaskView } from './run-state'
-import { AutomationStoreError } from './store'
-import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCode, AutomationOverview, UiAccountLease } from './types'
+import { AutomationStoreError } from './account-file'
+import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCode, AutomationOverview } from '../ui-bridge/core/automation-contract'
 
 export interface AutomationMainService extends AutomationDomainService {
   /** 登录、续期、换账号、退出登录都叫它。换了人先把旧账号正在跑的停下、记好，再换。 */
@@ -16,10 +16,6 @@ export interface AutomationMainService extends AutomationDomainService {
 }
 
 const actionHints: Partial<Record<AutomationErrorCode, UiActionHint>> = { UNAUTHENTICATED: 'sign-in' }
-
-function ownerOf({ siteId, userId }: UiAccountLease): RealmAccountOwner {
-  return { realmId: siteId === 'xm' ? 'xm-account' : 'api-account', userId: String(userId) }
-}
 
 export function createAutomationService(environment: AutomationEnvironment): AutomationMainService {
   const listeners = new Set<(event: AutomationDomainEvent) => void>()
@@ -109,7 +105,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     switching = switching.then(() => closing).then(() => {
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
       if (disposed || !target || own !== switchCount) return
-      session = createAutomationSession(environment, ownerOf(target), target, announceChange)
+      session = createAutomationSession(environment, ownerOfLease(target), target, announceChange)
       announceChange()
     })
     return switching
@@ -128,7 +124,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     declineRequest: ({ runId, requestId }) => answer((current) => current.declineRequest(runId, requestId)),
     rememberAnswer: ({ runId, text }) => answer((current) => current.rememberAnswer(runId, text)),
     forgetAnswer: ({ runId, text }) => answer((current) => current.forgetAnswer(runId, text)),
-    chooseFolder: () => answer(() => environment.host.chooseFolder()),
+    chooseFolder: () => answer((current) => environment.host.chooseFolder(current.getLease())),
     setLaunchAtLogin: ({ enabled }) => answer(async () => {
       await environment.host.writeLaunchAtLogin(enabled)
       announceChange()
