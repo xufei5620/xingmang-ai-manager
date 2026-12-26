@@ -42,7 +42,7 @@ export function toAgentStatus(status: AgentToolStatus): AgentStatus {
       uninstalling: status.task === 'uninstall',
       uncancellable: !status.cancellable,
     }
-    case 'failed': return { kind: 'failed', shortLabel: status.shortLabel, title: status.title, detail: status.detail, retryLabel: '重试' }
+    case 'failed': return { kind: 'failed', shortLabel: status.shortLabel, title: status.title, detail: status.detail, retryLabel: '重试', ...(status.installed ? { installed: true } : {}) }
     case 'installed': return { kind: 'installed', version: status.version ?? undefined, updateVersion: status.updateVersion ?? undefined }
   }
 }

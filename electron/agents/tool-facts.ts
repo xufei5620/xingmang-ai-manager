@@ -214,7 +214,11 @@ function canReinstall(id: AgentToolId, facts: AgentToolFacts): boolean {
 
 function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentToolViewOptions): AgentToolSnapshot {
   const { sources } = agentTools[id]
-  const status = options.operations.get(id) ?? detectedStatus(id, facts)
+  const detected = detectedStatus(id, facts)
+  const operation = options.operations.get(id)
+  const status: AgentToolStatus = operation?.kind === 'failed' && detected.kind === 'installed'
+    ? { ...operation, installed: true }
+    : operation ?? detected
   const installed = status.kind === 'installed'
   const directory = installed ? installDirectory(id, facts) : null
   const locationLabel = directory ? describeLocation(directory, options.homeDirectory, options.platform) : null

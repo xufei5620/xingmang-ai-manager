@@ -32,6 +32,8 @@ export interface AgentToolFailure {
   readonly kind: 'failed'
   /** 失败的是哪一件，“重试”就再做这一件。 */
   readonly task: 'install' | 'update'
+  /** 原来那份还在，照样能打开。 */
+  readonly installed?: true
   readonly shortLabel: string
   readonly title: string
   readonly detail: string

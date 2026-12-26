@@ -123,7 +123,7 @@ describe('agents service', () => {
     await fixture.ready()
     expect(await fixture.service.install({ toolIds: ['claude'] })).toMatchObject({ ok: false })
     await fixture.service.reinstall({ toolId: 'claude' })
-    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'failed', task: 'install' }))
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'failed', task: 'install', installed: true }))
     fails = false
     expect(await fixture.service.install({ toolIds: ['claude'] })).toMatchObject({ ok: true })
     await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' }))
