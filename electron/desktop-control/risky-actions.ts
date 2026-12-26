@@ -18,7 +18,7 @@ export type ActionRisk =
 export type RiskyAction =
   | { readonly type: 'click', readonly control: AgentControl | null, readonly dialogText: string | null }
   | { readonly type: 'key', readonly effect: DesktopKeyEffect, readonly focused: AgentControl | null, readonly dialogText: string | null }
-  | { readonly type: 'type', readonly control: AgentControl | null }
+  | { readonly type: 'type', readonly control: AgentControl | null, readonly text: string }
 
 type RiskWord = 'payment' | 'delete' | 'submit'
 
@@ -70,21 +70,22 @@ function findRiskWord(value: string): RiskWord | null {
   return englishWords.find(({ pattern }) => pattern.test(name))?.risk ?? null
 }
 
-/** 点一下只是选中、展开、放进光标，不会办成什么事。 */
-const passiveRoles: ReadonlySet<string> = new Set([
-  'edit', 'document', 'text', 'tab', 'tree-item', 'header', 'header-item', 'list', 'table', 'tree', 'scroll-bar', 'slider', 'spinner', 'combo-box', 'pane', 'group', 'window', 'title-bar', 'status-bar', 'image',
-])
-/** 名字读得出来、又不在上面的词里，就照常点。 */
-const pressableRoles: ReadonlySet<string> = new Set(['button', 'split-button', 'menu-item', 'link', 'check-box', 'radio-button', 'list-item', 'data-item', 'cell'])
-/** 这几种读不出名字也能点：只是放进光标、拉一下滚动条、展开下拉。 */
-const namelessRoles: ReadonlySet<string> = new Set(['edit', 'document', 'scroll-bar', 'spinner', 'combo-box', 'tab', 'tree-item', 'cell', 'check-box', 'radio-button'])
+type ControlRoles = ReadonlySet<AgentControl['role']>
 
+/** 点一下只是选中、展开、放进光标，不管叫什么名字都办不成什么事。 */
+const passiveRoles: ControlRoles = new Set(['edit', 'document', 'combo-box', 'tab', 'tree-item', 'header', 'spinner', 'slider', 'scroll-bar'])
+/** 读不出名字也能点的。别的没有名字就是认不出来。 */
+const namelessRoles: ControlRoles = new Set(['edit', 'document', 'combo-box', 'spinner', 'slider', 'scroll-bar', 'cell'])
+/** 一整块画出来的东西，点到的到底是什么读不出来，它自己叫什么名字都说明不了。 */
+const opaqueRoles: ControlRoles = new Set(['container', 'custom'])
 /** 一行一行的数据里什么字都可能有，点一下只是选中。像按钮那么短的才当按钮看；付款的词不管长短都算。 */
-const rowRoles: ReadonlySet<string> = new Set(['list-item', 'data-item', 'cell'])
+const rowRoles: ControlRoles = new Set(['list-item', 'data-item', 'cell'])
 const longestCommandName = 8
-
 /** 能往里填字的。 */
-const typableRoles: ReadonlySet<string> = new Set(['edit', 'document', 'combo-box', 'cell', 'spinner'])
+const typableRoles: ControlRoles = new Set(['edit', 'document', 'combo-box', 'cell', 'data-item', 'spinner'])
+
+/** 弹窗里这几个总是安全的一边。 */
+const retreatName = /^(?:取消|关闭|返回|否|不了|稍后|以后再说|保存|cancel|close|back|no|later|not now|save|x|×)$/
 
 function riskOf(word: RiskWord): ActionRisk {
   return word === 'payment' ? { level: 'hand-over', reason: 'payment' } : { level: 'confirm', kind: word }
@@ -92,40 +93,53 @@ function riskOf(word: RiskWord): ActionRisk {
 
 const plain: ActionRisk = { level: 'plain' }
 const unrecognized: ActionRisk = { level: 'confirm', kind: 'unrecognized' }
+const passwordBox: ActionRisk = { level: 'hand-over', reason: 'password' }
+
+/** 弹窗里问的是付款或者删除，才值得拿来改判。 */
+function gravestDialogRisk(dialogText: string | null): 'payment' | 'delete' | null {
+  const asked = dialogText ? findRiskWord(dialogText) : null
+  return asked === 'payment' || asked === 'delete' ? asked : null
+}
 
 function classifyPress(control: AgentControl | null, dialogText: string | null): ActionRisk {
   if (!control) return unrecognized
-  if (control.role === 'password') return { level: 'hand-over', reason: 'password' }
-  if (!passiveRoles.has(control.role) && !pressableRoles.has(control.role)) return unrecognized
-  if (!compactScreenText(control.name)) return namelessRoles.has(control.role) ? plain : unrecognized
-  if (passiveRoles.has(control.role)) return plain
+  const { role } = control
+  if (role === 'password') return passwordBox
+  if (opaqueRoles.has(role)) return unrecognized
+  const name = compactScreenText(control.name)
+  if (!name) return namelessRoles.has(role) ? plain : unrecognized
+  if (passiveRoles.has(role)) return plain
   const own = findRiskWord(control.name)
-  if (own !== 'payment' && rowRoles.has(control.role) && [...compactScreenText(control.name)].length > longestCommandName) return plain
+  if (own !== 'payment' && rowRoles.has(role) && [...name].length > longestCommandName) return plain
+  if (own === 'payment' || own === 'delete') return riskOf(own)
   // “确定”本身说明不了什么，要看弹窗里问的是什么：问的是删除，这个“确定”就是删除。
-  if (own === 'submit' && dialogText) {
-    const asked = findRiskWord(dialogText)
-    if (asked === 'payment' || asked === 'delete') return riskOf(asked)
-  }
-  return own ? riskOf(own) : plain
+  // 别的不认得的名字也一样，只要不是“取消”那一边，就当它是同意。
+  const asked = retreatName.test(normalizeScreenText(control.name)) ? null : gravestDialogRisk(dialogText)
+  const risk = asked ?? own
+  return risk ? riskOf(risk) : plain
 }
+
+/** 表格里能连外面、能启动别的程序的公式。填进去就可能把表里的内容带出去。 */
+const reachingFormula = /^[=+\-@].*(?:\||\b(?:hyperlink|webservice|filterxml|image|rtd|call|exec|register|dde|import[a-z]*)\b)/s
 
 export function classifyActionRisk(action: RiskyAction): ActionRisk {
   if (action.type === 'click') return classifyPress(action.control, action.dialogText)
   if (action.type === 'type') {
-    if (action.control?.role === 'password') return { level: 'hand-over', reason: 'password' }
-    return action.control && typableRoles.has(action.control.role) ? plain : unrecognized
+    if (action.control?.role === 'password') return passwordBox
+    if (!action.control || !typableRoles.has(action.control.role)) return unrecognized
+    return reachingFormula.test(normalizeScreenText(action.text)) ? { level: 'confirm', kind: 'submit' } : plain
   }
   const { effect, focused, dialogText } = action
-  if (focused?.role === 'password') return { level: 'hand-over', reason: 'password' }
+  if (focused?.role === 'password') return passwordBox
   if (effect === 'move' || effect === 'edit') return plain
-  if (effect === 'delete') return focused && (focused.role === 'edit' || focused.role === 'document' || focused.role === 'combo-box') ? plain : { level: 'confirm', kind: 'delete' }
-  // 回车在聊天框里是发出去，在弹窗里是点“确定”，一律先问。填表换下一格用 Tab。
-  if (!focused || focused.role === 'edit' || focused.role === 'document') {
-    const asked = dialogText ? findRiskWord(dialogText) : null
-    return asked === 'payment' || asked === 'delete' ? riskOf(asked) : { level: 'confirm', kind: 'submit' }
-  }
-  const pressed = classifyPress(focused, dialogText)
-  return pressed.level === 'plain' && !['check-box', 'radio-button'].includes(focused.role) ? { level: 'confirm', kind: 'submit' } : pressed
+  const writing = focused !== null && (focused.role === 'edit' || focused.role === 'document' || focused.role === 'combo-box')
+  if (effect === 'delete') return writing ? plain : { level: 'confirm', kind: 'delete' }
+  if (effect === 'press') return writing ? plain : classifyPress(focused, dialogText)
+  // 回车一律先问：光标停在勾选框上，按下去也可能是弹窗的“确定”。填表换下一格用 Tab。
+  const asked = gravestDialogRisk(dialogText)
+  if (asked) return riskOf(asked)
+  const pressed = focused && !writing ? classifyPress(focused, null) : plain
+  return pressed.level === 'plain' ? riskOf('submit') : pressed
 }
 
 export interface ConfirmationText {

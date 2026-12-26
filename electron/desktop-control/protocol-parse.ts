@@ -1,10 +1,12 @@
 import { isRecord } from '../input-guards'
 import {
+  agentControlRoles,
   agentFailureCodes,
   agentLineLimits,
   agentPayloadKinds,
   agentPayloadLimits,
   type AgentControl,
+  type AgentControlRole,
   type AgentFailureCode,
   type AgentMessage,
   type AgentObservation,
@@ -68,7 +70,6 @@ const startedAtPattern = /^[0-9]{1,24}$/
 const refPattern = /^[a-z][0-9]{1,6}$/
 const snapshotPattern = /^[A-Za-z0-9-]{1,40}$/
 const digestPattern = /^[a-f0-9]{64}$/
-const rolePattern = /^[a-z][a-z-]{0,31}$/
 const versionPattern = /^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$/
 const idPattern = /^[A-Za-z0-9-]{1,64}$/
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/
@@ -114,9 +115,16 @@ function windowFacts(value: unknown): AgentWindow {
   }
 }
 
+const controlRoles: ReadonlySet<string> = new Set<AgentControlRole>(agentControlRoles)
+
+function isControlRole(value: unknown): value is AgentControlRole {
+  return typeof value === 'string' && controlRoles.has(value)
+}
+
 function control(value: unknown): AgentControl {
   const found = record(value, '控件')
-  const role = matching(found.role, rolePattern, '控件种类')
+  const role = found.role
+  if (!isControlRole(role)) reject('控件种类')
   const content = optionalText(found.value, agentPayloadLimits.nameLength, '控件内容')
   // 助手漏了遮也不往后传：密码框里的字到这里为止。
   if (role === 'password' && content) reject('密码框带了内容')
@@ -148,6 +156,7 @@ function observation(found: Record<string, unknown>): AgentObservation {
   return {
     kind: 'observation',
     window: windowFacts(found.window),
+    popup: found.popup === null ? null : windowFacts(found.popup),
     foreground: owner(found.foreground),
     owner: owner(found.owner),
     session: found.session,

@@ -58,12 +58,20 @@ describe('checkTarget', () => {
 
   it('stops on sensitive titles, pages, password boxes and file windows, also when only looking', () => {
     for (const action of [{ type: 'look' }, { type: 'input', pointed: false }] as const) {
-      expect(check({ window: inventoryWindow({ title: '登录 - 进销存' }) }, action)).toMatchObject({ code: 'blocked_title', blocked: 'password' })
+      expect(check({ window: inventoryWindow({ title: '登录 - 进销存' }) }, action)).toMatchObject({ code: 'blocked_title', blocked: 'sign-in' })
       expect(check({ webAddress: 'https://cashier.alipay.com/' }, action)).toMatchObject({ code: 'blocked_title', blocked: 'payment' })
       expect(check({ passwordVisible: true }, action)).toMatchObject({ code: 'blocked_password' })
       expect(check({ passwordVisible: null }, action)).toMatchObject({ code: 'blocked_password' })
       expect(check({ fileDialog: true }, action)).toMatchObject({ code: 'file_dialog' })
     }
+  })
+
+  it('checks the small window in front as strictly as the main one', () => {
+    const popup = (change: Partial<AgentWindow>) => check({ popup: inventoryWindow({ windowId: '1009', windowClass: '#32770', title: '提示', ...change }) })
+    expect(popup({})).toEqual({ ok: true })
+    expect(popup({ title: '请输入密码' })).toMatchObject({ code: 'blocked_title', blocked: 'sign-in' })
+    expect(popup({ windowClass: 'wndclass_desked_gsk' })).toMatchObject({ code: 'blocked_app', group: 'terminal' })
+    expect(popup({ processId: 9 })).toMatchObject({ code: 'target_covered' })
   })
 
   it('does nothing while another window is in front', () => {

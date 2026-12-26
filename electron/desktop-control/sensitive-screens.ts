@@ -5,18 +5,18 @@ import { compactScreenText, normalizeScreenText } from './screen-text'
  * 第二层：软件本身没问题，正开着的这一页有问题。按窗口标题和网址认（docs/1.0/06 第 3.4 节）。
  */
 
-type ScreenKind = Extract<DesktopBlockedAppKind, 'payment' | 'password'>
+type ScreenKind = Extract<DesktopBlockedAppKind, 'payment' | 'sign-in'>
 
 const chineseWords: ReadonlyArray<{ readonly kind: ScreenKind, readonly words: readonly string[] }> = [
   { kind: 'payment', words: ['支付', '收银台', '网银', '转账', '银行卡', '付款码', '提现', '数字人民币'] },
-  { kind: 'password', words: ['登录', '登入', '密码', '验证码', '口令', '动态码', '助记词', '私钥', '恢复短语', '人脸识别', '实名认证'] },
+  { kind: 'sign-in', words: ['登录', '登入', '密码', '验证码', '口令', '动态码', '助记词', '私钥', '恢复短语', '人脸识别', '实名认证'] },
 ]
 
 /** 英文按整个词认：designing 里有 signin，不能算。 */
 const englishWords: ReadonlyArray<{ readonly kind: ScreenKind, readonly pattern: RegExp }> = [
   { kind: 'payment', pattern: /\b(?:check[ -]?out|payments?|pay ?pal|(?:e|online )?banking|bank account|wallets?|cvv2?|cvc2?|wire transfer|credit card|debit card)\b/ },
   {
-    kind: 'password',
+    kind: 'sign-in',
     pattern: /\b(?:pass ?words?|pass ?codes?|pass ?phrases?|log[ -]?[io]n|sign[ -]?in|sign[ -]?on|authenticat(?:e|ion|or)|verification code|one[ -]time code|2fa|mfa|otp|seed phrase|recovery phrase|private key|secret key)\b/,
   },
 ]
@@ -39,7 +39,7 @@ const sensitiveHosts: ReadonlyArray<{ readonly kind: ScreenKind, readonly hosts:
       'cmbc.com.cn', 'pingan.com', 'hxb.com.cn', 'cgbchina.com.cn', 'nbcb.com.cn', 'jsbchina.cn', 'binance.com', 'okx.com', 'coinbase.com',
     ],
   },
-  { kind: 'password', hosts: ['accounts.google.com', 'login.microsoftonline.com', 'login.live.com', 'appleid.apple.com', 'passport.jd.com', 'login.taobao.com', 'vault.bitwarden.com', 'my.1password.com'] },
+  { kind: 'sign-in', hosts: ['accounts.google.com', 'login.microsoftonline.com', 'login.live.com', 'appleid.apple.com', 'passport.jd.com', 'login.taobao.com', 'vault.bitwarden.com', 'my.1password.com'] },
 ]
 
 /**

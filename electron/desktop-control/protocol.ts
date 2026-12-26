@@ -84,7 +84,7 @@ export type AgentPlace =
 
 /** 主进程判断时看到的那个控件。动手前助手再读一次，名字、种类有一样变了就不动。 */
 export interface AgentExpectation {
-  readonly role: string
+  readonly role: AgentControlRole
   readonly name: string
 }
 
@@ -108,7 +108,13 @@ export type AgentCommand =
   | {
     readonly op: 'type_text'
     readonly target: AgentTarget
-    readonly params: { readonly at: AgentPlace | null, readonly text: string, readonly replace: boolean, readonly expect: AgentExpectation }
+    readonly params: {
+      readonly at: AgentPlace
+      readonly text: string
+      readonly replace: boolean
+      readonly expect: AgentExpectation
+      readonly confirmed: AgentConfirmation | null
+    }
   }
   | {
     readonly op: 'hotkey'
@@ -148,6 +154,8 @@ export const agentFailureCodes = [
   'needs_confirmation',
   'blocked_app',
   'blocked_title',
+  /** 点下去是付款。客户点过头也不替他点。 */
+  'blocked_payment',
   'blocked_password',
   'blocked_session',
   'blocked_elevated',
@@ -162,6 +170,17 @@ export const agentFailureCodes = [
 ] as const
 
 export type AgentFailureCode = (typeof agentFailureCodes)[number]
+
+/**
+ * 控件的种类就这几样，助手把系统里的几十种归进来，归不进来的写 `custom`。
+ * `document` 只给能写字的正文；只读的、画出来的一整块是 `container`，那里面到底有什么读不出来。
+ */
+export const agentControlRoles = [
+  'button', 'split-button', 'menu-item', 'link', 'check-box', 'radio-button', 'combo-box', 'edit', 'password', 'document', 'list-item', 'data-item', 'cell', 'tab',
+  'tree-item', 'header', 'spinner', 'slider', 'scroll-bar', 'text', 'image', 'container', 'custom',
+] as const
+
+export type AgentControlRole = (typeof agentControlRoles)[number]
 
 export type AgentSession = 'unlocked' | 'locked' | 'secure-desktop' | 'unknown'
 
@@ -189,7 +208,7 @@ export interface AgentWindow {
 export interface AgentControl {
   readonly ref: string
   readonly depth: number
-  readonly role: string
+  readonly role: AgentControlRole
   readonly name: string
   /** 密码框永远不给。 */
   readonly value: string | null
@@ -198,6 +217,7 @@ export interface AgentControl {
   readonly bounds: AgentRect | null
 }
 
+/** `windowId` 是它最终属于的那个主窗口：主窗口弹出来的小窗口也写主窗口的编号。`processId` 是这个窗口自己的。 */
 export interface AgentWindowOwner {
   readonly windowId: string
   readonly processId: number
@@ -207,6 +227,8 @@ export interface AgentWindowOwner {
 export interface AgentObservation {
   readonly kind: 'observation'
   readonly window: AgentWindow
+  /** 主窗口弹出来、正挡在前面的那个小窗口。AI 真正在动的是它，所以也要照样核一遍。 */
+  readonly popup: AgentWindow | null
   readonly foreground: AgentWindowOwner | null
   /** 问了位置时，那个位置最上面是谁。 */
   readonly owner: AgentWindowOwner | null

@@ -55,7 +55,7 @@ type NamedGroup = Exclude<BlockedProgramGroup, 'self' | 'unknown'>
 
 const groupKinds: Readonly<Record<BlockedProgramGroup, DesktopBlockedAppKind>> = {
   payment: 'payment',
-  password: 'password',
+  password: 'sign-in',
   security: 'system',
   terminal: 'system',
   'file-manager': 'system',

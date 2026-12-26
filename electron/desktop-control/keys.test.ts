@@ -5,7 +5,7 @@ describe('resolveDesktopKey', () => {
   it('accepts different spellings of a key on the list', () => {
     expect(resolveDesktopKey('Tab', 'win32')).toEqual({ keys: 'tab', effect: 'move' })
     expect(resolveDesktopKey('Control + A', 'win32')).toEqual({ keys: 'ctrl+a', effect: 'move' })
-    expect(resolveDesktopKey('Return', 'win32')).toEqual({ keys: 'enter', effect: 'activate' })
+    expect(resolveDesktopKey('Return', 'win32')).toEqual({ keys: 'enter', effect: 'submit' })
     expect(resolveDesktopKey('Command+Shift+Z', 'darwin')).toEqual({ keys: 'shift+cmd+z', effect: 'edit' })
   })
 

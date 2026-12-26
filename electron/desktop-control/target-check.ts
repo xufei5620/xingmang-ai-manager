@@ -61,21 +61,25 @@ function refuse(code: AgentFailureCode, blocked?: DesktopBlockedAppKind, group?:
 export function checkTarget(target: AgentTarget, seen: AgentObservation, action: TargetAction, rules: TargetRules): TargetVerdict {
   // 锁屏、管理员确认框出来时屏幕上是系统的画面，最先看。说不准也当成是。
   if (seen.session !== 'unlocked') return refuse('blocked_session', 'system')
-  const { window } = seen
+  const { window, popup } = seen
   if (window.windowId !== target.windowId || window.processId !== target.processId) return refuse('target_gone')
   if (window.processStartedAt !== target.processStartedAt) return refuse('target_changed')
-  const program = classifyBlockedProgram({ ...window, platform: rules.platform }, rules.own)
-  if (program) return refuse('blocked_app', program.kind, program.group)
+  // 弹出来的小窗口也照样核：登录框、宏编辑器、付款确认都是这么弹出来的。
+  for (const shown of popup ? [window, popup] : [window]) {
+    const program = classifyBlockedProgram({ ...shown, platform: rules.platform }, rules.own)
+    if (program) return refuse('blocked_app', program.kind, program.group)
+    const title = findSensitiveScreenText(shown.title)
+    if (title) return refuse('blocked_title', title)
+  }
+  if (popup && popup.processId !== target.processId) return refuse('target_covered')
   if (window.elevated !== false) return refuse('blocked_elevated', 'system')
   const identity = identityOf(window, rules.platform)
   if (!identity || identity.program !== target.program || identity.signer !== target.signer || identity.digest !== target.digest) return refuse('target_changed')
-  const title = findSensitiveScreenText(window.title)
-  if (title) return refuse('blocked_title', title)
   if (seen.webAddress !== null) {
     const page = classifyWebAddress(seen.webAddress)
     if (page) return refuse('blocked_title', page)
   }
-  if (seen.passwordVisible !== false) return refuse('blocked_password', 'password')
+  if (seen.passwordVisible !== false) return refuse('blocked_password', 'sign-in')
   if (seen.fileDialog) return refuse('file_dialog')
   if (seen.minimized || !sameOwner(seen.foreground, target)) return refuse('target_not_foreground')
   // 操作条盖在最上面，AI 点到它就等于替客户点“提交”，所以位置上面是谁必须对得上。

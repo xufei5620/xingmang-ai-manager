@@ -31,7 +31,7 @@ describe('programs that are never operated on Windows', () => {
 
   it('says which kind the customer ran into', () => {
     expect(windows({ executablePath: 'D:\\Alipay\\Alipay.exe' })).toEqual({ kind: 'payment', group: 'payment' })
-    expect(windows({ executablePath: 'D:\\KeePass\\KeePass.exe' })).toEqual({ kind: 'password', group: 'password' })
+    expect(windows({ executablePath: 'D:\\KeePass\\KeePass.exe' })).toEqual({ kind: 'sign-in', group: 'password' })
     expect(windows({ executablePath: 'C:\\Windows\\explorer.exe' })).toEqual({ kind: 'system', group: 'file-manager' })
     expect(windows({ executablePath: 'C:\\Windows\\System32\\cmd.exe' })).toEqual({ kind: 'system', group: 'terminal' })
   })
@@ -40,7 +40,7 @@ describe('programs that are never operated on Windows', () => {
     expect(windows({ productName: '某某银行网银助手' })?.kind).toBe('payment')
     expect(windows({ companyName: '某某证 券股份有限公司' })?.kind).toBe('payment')
     expect(windows({ signer: 'CN=Sample Bank Co., Ltd.' })?.kind).toBe('payment')
-    expect(windows({ description: 'My Password Manager' })?.kind).toBe('password')
+    expect(windows({ description: 'My Password Manager' })?.kind).toBe('sign-in')
   })
 
   it('blocks a console window whatever program opened it', () => {

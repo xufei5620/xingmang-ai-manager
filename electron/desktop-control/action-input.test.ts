@@ -17,12 +17,13 @@ describe('parseDesktopToolInput', () => {
     expect(parse('type', { snapshot: 's1', ref: 'e4', text: '青瓷茶杯\n12 个' })).toMatchObject({ text: '青瓷茶杯\n12 个', replace: false })
     expect(parse('key', { key: 'Tab' })).toMatchObject({ key: { keys: 'tab' } })
     expect(parse('scroll', { direction: 'down' })).toEqual({ type: 'scroll', at: null, direction: 'down', amount: 3 })
+    expect(parse('list', {})).toEqual({ type: 'list' })
     expect(parse('finish', {})).toEqual({ type: 'finish' })
   })
 
   it('refuses unknown fields on every tool, including a made-up confirmation', () => {
     const inputs: Record<DesktopToolName, Record<string, unknown>> = {
-      open: { app: appId, task: '录入' }, look: {}, click: { snapshot: 's1', ref: 'e4' }, type: { snapshot: 's1', ref: 'e4', text: '字' },
+      list: {}, open: { app: appId, task: '录入' }, look: {}, click: { snapshot: 's1', ref: 'e4' }, type: { snapshot: 's1', ref: 'e4', text: '字' },
       key: { key: 'tab' }, scroll: { direction: 'down' }, finish: {},
     }
     for (const [name, value] of Object.entries(inputs) as Array<[DesktopToolName, Record<string, unknown>]>) {

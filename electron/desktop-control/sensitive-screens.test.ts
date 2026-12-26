@@ -7,7 +7,7 @@ describe('findSensitiveScreenText', () => {
       expect(findSensitiveScreenText(title), title).toBe('payment')
     }
     for (const title of ['登录', '登 录 - 进销存', '修改密码', '输入验证码', '口令', '助记词', '导出私钥', 'Password', 'Log in', 'Login - Stock', 'Sign-in', 'signin', 'Seed phrase', 'One-time code']) {
-      expect(findSensitiveScreenText(title), title).toBe('password')
+      expect(findSensitiveScreenText(title), title).toBe('sign-in')
     }
   })
 
@@ -30,7 +30,7 @@ describe('classifyWebAddress', () => {
       expect(classifyWebAddress(address), address).toBe('payment')
     }
     for (const address of ['https://accounts.google.com/', 'https://erp.example.com/login', 'https://erp.example.com/#/sign-in', 'https://erp.example.com/user_login.aspx']) {
-      expect(classifyWebAddress(address), address).toBe('password')
+      expect(classifyWebAddress(address), address).toBe('sign-in')
     }
   })
 

@@ -25,6 +25,7 @@ export interface DesktopProgressInput {
 }
 
 export type DesktopToolAction =
+  | { readonly type: 'list' }
   | { readonly type: 'open', readonly appId: string, readonly task: string }
   | { readonly type: 'look', readonly picture: boolean }
   | { readonly type: 'click', readonly at: AgentPlace, readonly count: 1 | 2 } & DesktopProgressInput
@@ -121,6 +122,10 @@ function isScrollDirection(value: unknown): value is AgentScrollDirection {
 
 export function parseDesktopToolInput(name: DesktopToolName, value: unknown, platform: 'win32' | 'darwin'): DesktopToolAction {
   switch (name) {
+    case 'list':
+    case 'finish':
+      fields(value, [])
+      return { type: name }
     case 'open': {
       const input = fields(value, ['app', 'task'])
       if (typeof input.app !== 'string' || !appIdPattern.test(input.app)) fail('app 要写列表里给的编号。')
@@ -148,8 +153,5 @@ export function parseDesktopToolInput(name: DesktopToolName, value: unknown, pla
       const amount = input.amount === undefined ? 3 : count(input.amount, desktopInputLimits.scrollAmount, 'amount')
       return { type: 'scroll', at: place(input), direction: input.direction, amount: Math.max(1, amount) }
     }
-    case 'finish':
-      fields(value, [])
-      return { type: 'finish' }
   }
 }

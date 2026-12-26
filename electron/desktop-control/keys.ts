@@ -14,8 +14,10 @@ export type DesktopKeyEffect =
   | 'move'
   /** 改正在编辑的字，能撤回。 */
   | 'edit'
-  /** 相当于按下当前这个按钮，或者弹窗里的“确定”。 */
-  | 'activate'
+  /** 空格：按下光标停着的那个按钮，或者勾一下。 */
+  | 'press'
+  /** 回车：聊天框里是发出去，弹窗里是点“确定”，跟光标停在哪没有必然关系。 */
+  | 'submit'
   /** 在输入框里删一个字，在列表里可能是删一条。 */
   | 'delete'
 
@@ -30,19 +32,19 @@ type KeyPlatform = 'win32' | 'darwin'
 const sharedKeys: Readonly<Record<string, DesktopKeyEffect>> = {
   tab: 'move', 'shift+tab': 'move', up: 'move', down: 'move', left: 'move', right: 'move', home: 'move', end: 'move', pageup: 'move', pagedown: 'move',
   'shift+up': 'move', 'shift+down': 'move', 'shift+left': 'move', 'shift+right': 'move', 'shift+home': 'move', 'shift+end': 'move',
-  backspace: 'edit', enter: 'activate', space: 'activate', delete: 'delete',
+  backspace: 'edit', enter: 'submit', space: 'press', delete: 'delete',
 }
 
 const allowedKeys: Readonly<Record<KeyPlatform, ReadonlyMap<string, DesktopKeyEffect>>> = {
   win32: new Map(Object.entries({
     ...sharedKeys,
     f2: 'edit', 'ctrl+a': 'move', 'ctrl+f': 'move', 'ctrl+home': 'move', 'ctrl+end': 'move', 'ctrl+z': 'edit', 'ctrl+y': 'edit', 'ctrl+s': 'edit',
-    'ctrl+enter': 'activate',
+    'ctrl+enter': 'submit',
   })),
   darwin: new Map(Object.entries({
     ...sharedKeys,
     'cmd+a': 'move', 'cmd+f': 'move', 'cmd+up': 'move', 'cmd+down': 'move', 'cmd+z': 'edit', 'shift+cmd+z': 'edit', 'cmd+s': 'edit',
-    'cmd+enter': 'activate',
+    'cmd+enter': 'submit',
   })),
 }
 

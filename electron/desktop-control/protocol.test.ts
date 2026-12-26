@@ -13,7 +13,7 @@ describe('desktop agent requests', () => {
   const typing: AgentCommand = {
     op: 'type_text',
     target: { windowId: '1001', processId: 4200, processStartedAt: '1', program: 'd:\\inventory\\inventory.exe', signer: 'CN=Sample', digest: null },
-    params: { at: { snapshotId: 's1', ref: 'e3' }, text: '第一行\n第二行', replace: false, expect: { role: 'edit', name: '备注' } },
+    params: { at: { snapshotId: 's1', ref: 'e3' }, text: '第一行\n第二行', replace: false, expect: { role: 'edit', name: '备注' }, confirmed: null },
   }
 
   it('writes one line per request and carries its own time limit', () => {
@@ -60,6 +60,7 @@ describe('desktop agent answers', () => {
     delete missing.passwordVisible
     expect(answer('observe', missing)).toBeNull()
     expect(answer('observe', { ...observation(), session: 'fine' })).toBeNull()
+    expect(answer('observe', { ...observation(), control: { ...control(), role: 'secret-box' } })).toBeNull()
     expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), windowId: '-1' } })).toBeNull()
     expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), elevated: 'no' } })).toBeNull()
     expect(answer('inspect_tree', { kind: 'tree', snapshotId: 's1', nodes: Array.from({ length: 801 }, () => control()), truncated: true })).toBeNull()

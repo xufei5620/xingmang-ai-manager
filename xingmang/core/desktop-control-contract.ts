@@ -13,8 +13,8 @@ export const DESKTOP_CONFIRMATION_KINDS = ['submit', 'delete', 'unrecognized'] a
 
 export type DesktopConfirmationKind = (typeof DESKTOP_CONFIRMATION_KINDS)[number]
 
-/** 始终禁止的几类。画面按它写那句原因，更细的话由主进程放在 `message` 里。 */
-export const DESKTOP_BLOCKED_APP_KINDS = ['payment', 'password', 'system'] as const
+/** 始终禁止的几类：付款，登录和密码，系统设置和终端这些。画面按它写那句原因，更细的话由主进程放在 `message` 里。 */
+export const DESKTOP_BLOCKED_APP_KINDS = ['payment', 'sign-in', 'system'] as const
 
 export type DesktopBlockedAppKind = (typeof DESKTOP_BLOCKED_APP_KINDS)[number]
 
