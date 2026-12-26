@@ -111,6 +111,7 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     showMainWindow: vi.fn(),
     systemService: {} as never,
     nativeChat: null,
+    whenChatReady: async () => undefined,
     launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
     accountClient: {} as never,
     hostOptions: {
@@ -128,6 +129,7 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
         return () => { featureListeners.delete(listener) }
       },
     },
+    support: {} as never,
     hostedChats: () => (options.withoutChats ? null : { port: () => chats.port } as never),
     unattendedModel: () => null,
     windowsExecution: options.execution ?? ordinary,
