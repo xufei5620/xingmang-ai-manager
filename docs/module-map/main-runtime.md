@@ -80,6 +80,7 @@
 - `windows-live-path.ts` — 读注册表里整台电脑 + 当前账号的 PATH（异步 reg.exe），拼出「现在新开终端会拿到的」PATH；只给推 Grok 跑钩子用哪个 shell、从星芒打开 Grok 时补新段用，不改 `process.env`，不进提权路径解析
 - `windows-taskbar-theme.ts` — 读当前账号的任务栏是不是深色（异步 reg.exe 读 `SystemUsesLightTheme`），给托盘换浅色外圈图标用（D94）；Electron 的 `shouldUseDarkColorsForSystemIntegratedUI` 开机时答的是应用模式、只换任务栏深浅时也不通知，所以自己读
 - `windows-processor.ts` — 认出 ARM 版 Windows：x64 星芒在 ARM 上被模拟时 `process.arch` 和本进程环境变量都报 x64，只有注册表里机器级的那份说真话；另读 PE 头判断某个 exe 是哪种架构，据此选 Node.js 安装包架构；诊断与 `system-service.ts` 用
+- `windows-hidden-files.ts` — 问一个文件夹里哪些文件带隐藏或系统属性（Node 读不到），给 Bot 列文件时略过；文件夹没变时一分钟内不重问
 - `windows-store-availability.ts` — 问「这台电脑有没有微软商店」（LTSC、精简版、组策略关掉的都没有），只有确定没有时才跳过商店那条安装路；`codex-desktop-service.ts` 用。原名 `windows-store-app-launch.ts`，原先的「内置 Administrator / 关了 UAC 可能打不开」判断已于 2026-10-02 撤掉，文件头写了恢复它的前提
 - `windows-update-service-state.ts` — 问「这台电脑的 Windows 更新服务是不是被关了」（被禁用，或系统日志里最近一小时一直拒绝访问），只读、读不到当没被拦；Codex 桌面端第一次启动要借它向微软完成验证，打开失败时 `codex-desktop-service.ts` 用它换成「Windows 更新已关闭」那一版提示
 
