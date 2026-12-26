@@ -1,6 +1,6 @@
 import { isRecord } from './input-guards'
 
-export type AppUiScale = 'auto' | '90' | '100' | '110'
+export type AppUiScale = 'auto' | '90' | '100' | '110' | '125'
 export type AppCloseBehavior = 'ask' | 'tray' | 'quit'
 
 export interface WindowBounds {
@@ -42,10 +42,10 @@ export const UI_MIN_ZOOM = 0.85
 // what they saw before. The final clamp used to be 1.25 as well, which
 // swallowed the 110% multiplier on any window wider than about 1455 DIP: a
 // maximized 1080p desktop already sits at 1.25, so 110% changed nothing.
-// The final ceiling is the automatic one times the 110% multiplier, so that
-// step is always 10% larger than automatic at every width.
+// The final ceiling is the automatic one times the largest multiplier (125%,
+// UI 1.0), so every step stays that much larger than automatic at every width.
 export const UI_AUTO_MAX_ZOOM = 1.25
-export const UI_MAX_ZOOM = 1.375
+export const UI_MAX_ZOOM = 1.5625
 
 // 第一次打开（没记过窗口位置）的两条下限（D80，2026-11-10）。以前初始宽 = 工作区宽 × 0.8、
 // 工作区不到 1280×720 才最大化：1366×768、1280×800 这类最常见的便宜笔记本开出来只有 1093、1024 宽，
@@ -274,7 +274,7 @@ export function resolveFittedWindowBounds(
 export function calculateUiZoom(contentWidthDip: number, scale: AppUiScale = 'auto'): number {
   if (!Number.isFinite(contentWidthDip) || contentWidthDip <= 0) return 1
   const automatic = clamp(contentWidthDip / UI_DESIGN_WIDTH_DIP, UI_AUTO_MIN_ZOOM, UI_AUTO_MAX_ZOOM)
-  const multiplier = scale === '90' ? 0.9 : scale === '110' ? 1.1 : 1
+  const multiplier = scale === '90' ? 0.9 : scale === '110' ? 1.1 : scale === '125' ? 1.25 : 1
   return Math.round(clamp(automatic * multiplier, UI_MIN_ZOOM, UI_MAX_ZOOM) * 10_000) / 10_000
 }
 

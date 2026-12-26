@@ -137,11 +137,13 @@ const uiDomainMethods = {
   // 语音（voice）
 
   // 设置（settings）
+  settings: ['getSettings', 'updateSettings', 'saveInstructions', 'chooseWorkFolder'],
 
   // 账号头像（avatars）
   avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
 
   // 软件更新（updates）
+  updates: ['getState', 'check', 'download', 'install'],
 
   // 帮助和诊断（diagnostics）
 

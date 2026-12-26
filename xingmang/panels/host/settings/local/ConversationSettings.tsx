@@ -1,0 +1,49 @@
+import { ConversationPage } from '../../../pages/settings/ConversationPage'
+import { defineSettingsPage, type HostSettingsProps } from '../define'
+import { settle } from '../use-loaded'
+import { SettingsState } from './SettingsState'
+import { useSettingsDraft } from './settings-drafts'
+import { useSettings } from './use-settings'
+
+function doNothing() {}
+
+// 默认的 AI、分工、对话方式要等对话和分工的接口能存这几样，到时把 `providers`、`teamwork`、`style` 传进去就有了。
+function ConversationSettings({ domains, showToast }: HostSettingsProps<'settings'>) {
+  const { data, retry, change, adopt } = useSettings(domains.settings, showToast)
+  const [draft, setDraft] = useSettingsDraft('instructions')
+  if (data.status !== 'ready') return <SettingsState section="conversation" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
+  const { settings, workFolderName, instructions, unavailable } = data.value
+
+  async function pickFolder() {
+    const result = await settle(() => domains.settings.chooseWorkFolder())
+    if (!result.ok) showToast({ text: result.error.customerMessage })
+    else if (result.data.status === 'chosen') adopt(result.data.snapshot)
+  }
+
+  return (
+    <ConversationPage
+      providers={[]}
+      defaultCandidateIds={[]}
+      defaultProviderId=""
+      selections={{}}
+      work={{ folderLabel: workFolderName ?? '未选择', instructions, omitAiSignature: settings.omitAiSignature, autoUpdateTools: settings.autoUpdateTools }}
+      unavailable={unavailable}
+      onDefaultProviderChange={doNothing}
+      onSelectionChange={doNothing}
+      onWorkChange={change}
+      onPickFolder={() => void pickFolder()}
+      instructionsDraft={draft}
+      onInstructionsDraftChange={setDraft}
+      onSaveInstructions={async (text) => {
+        const result = await settle(() => domains.settings.saveInstructions({ text }))
+        if (result.ok) {
+          adopt(result.data)
+          return { ok: true }
+        }
+        return { ok: false, message: result.error.customerMessage }
+      }}
+    />
+  )
+}
+
+export const conversationSettings = defineSettingsPage({ section: 'conversation', requires: ['settings'], Page: ConversationSettings })

@@ -1,0 +1,121 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { UpdateSnapshot } from '../../updater'
+import type { UiDomainEnvironment } from './types'
+import { buildUiUpdateSnapshot, createUpdatesRuntime } from './updates'
+
+function updateSnapshot(change: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
+  return {
+    phase: 'idle', currentVersion: '1.0.0', availableVersion: null, releaseName: null, releaseNotesText: null,
+    checkedAt: null, progress: null, error: null, development: false, ...change,
+  }
+}
+
+function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) {
+  let current = updateSnapshot(initial)
+  const listeners = new Set<(snapshot: UpdateSnapshot) => void>()
+  const updater = {
+    getState: () => current,
+    startup: vi.fn(async () => current),
+    check: vi.fn(async () => current),
+    download: vi.fn(async () => current),
+    install: vi.fn(() => ({ accepted: true as const })),
+    subscribe(listener: (snapshot: UpdateSnapshot) => void) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  const broadcastUpdate = vi.fn()
+  const runtimeLog = { log: vi.fn(), exception: vi.fn() }
+  const environment = {
+    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: vi.fn(async () => confirmed) },
+    runtimeLog,
+    accountSessionReady: Promise.resolve(),
+  } as unknown as UiDomainEnvironment
+  const runtime = createUpdatesRuntime(environment)
+  const events = vi.fn()
+  runtime.service.subscribe(events)
+  function push(change: Partial<UpdateSnapshot>) {
+    current = updateSnapshot(change)
+    for (const listener of listeners) listener(current)
+  }
+  return { ...runtime, updater, events, push, listeners, broadcastUpdate, runtimeLog }
+}
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+describe('updates domain', () => {
+  it('starts the first check itself, since the 1.0 interface does not ask for it', async () => {
+    const f = createFixture()
+    await settled()
+    expect(f.updater.startup).toHaveBeenCalledOnce()
+    const closed = createFixture()
+    closed.dispose?.()
+    await settled()
+    expect(closed.updater.startup).not.toHaveBeenCalled()
+    expect(closed.listeners.size).toBe(0)
+  })
+
+  it('answers at once and tells the result through events', async () => {
+    const f = createFixture()
+    f.updater.check.mockReturnValue(new Promise(() => undefined))
+    await expect(f.service.check()).resolves.toEqual({ ok: true, data: { started: true } })
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    f.push({ phase: 'available', availableVersion: '1.0.1' })
+    f.push({ phase: 'available', availableVersion: '1.0.1', checkedAt: 'later' })
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'update-changed', snapshot: expect.objectContaining({ state: { status: 'available', version: '1.0.1' } }) })
+    expect(f.broadcastUpdate).toHaveBeenCalledTimes(2)
+  })
+
+  it('logs a failed request instead of leaving it unhandled', async () => {
+    const f = createFixture()
+    f.updater.check.mockRejectedValue(new Error('offline'))
+    await expect(f.service.check()).resolves.toMatchObject({ ok: true })
+    await settled()
+    expect(f.runtimeLog.exception).toHaveBeenCalledWith('updater', 'ui.check.failed', expect.any(Error))
+  })
+
+  it('installs only a finished download, and only after the unfinished work was confirmed', async () => {
+    const early = createFixture({ phase: 'available', availableVersion: '1.0.1' })
+    await expect(early.service.install()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    const refused = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' }, false)
+    await refused.service.install()
+    await settled()
+    expect(refused.updater.install).not.toHaveBeenCalled()
+    const ready = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    await ready.service.install()
+    await settled()
+    expect(ready.updater.install).toHaveBeenCalledOnce()
+  })
+
+  it('downloads past the space warning only after it was shown', async () => {
+    const nothing = createFixture()
+    await expect(nothing.service.download()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    const f = createFixture({ phase: 'available', availableVersion: '1.0.1' })
+    await f.service.download()
+    expect(f.updater.download).toHaveBeenLastCalledWith({ ignoreDiskSpace: false })
+    f.push({ phase: 'available', availableVersion: '1.0.1', diskShortfall: { neededBytes: 2, freeBytes: 1 } })
+    await f.service.download()
+    expect(f.updater.download).toHaveBeenLastCalledWith({ ignoreDiskSpace: true })
+  })
+})
+
+describe('update snapshot', () => {
+  it.each([
+    [{ phase: 'not-available' }, { status: 'current' }],
+    [{ phase: 'error', failedStep: 'check', error: { code: 'x', message: '网络异常' } }, { status: 'check-failed', message: '网络异常' }],
+    [{ phase: 'error', failedStep: 'download', availableVersion: '1.0.1', error: { code: 'x', message: '网络异常' } }, { status: 'failed', version: '1.0.1', message: '网络异常' }],
+    [{ phase: 'downloaded', availableVersion: '1.0.1' }, { status: 'ready', version: '1.0.1' }],
+    [{ phase: 'downloading', availableVersion: '1.0.1', progress: { percent: 41.7, bytesPerSecond: 9, transferred: 4, total: 10 } }, { status: 'downloading', version: '1.0.1', percent: 41, transferredBytes: 4, totalBytes: 10, bytesPerSecond: null }],
+  ] as ReadonlyArray<[Partial<UpdateSnapshot>, object]>)('reads %o', (change, state) => {
+    expect(buildUiUpdateSnapshot(updateSnapshot(change)).state).toEqual(state)
+  })
+
+  it('lists the coming version before the installed one', () => {
+    const snapshot = buildUiUpdateSnapshot(updateSnapshot({
+      phase: 'available', availableVersion: '1.0.1', releaseNotesText: '## 1.0.1\n- 修复登录\n\n- 更快', requiredVersion: '1.0.1',
+      installedRelease: { justUpdated: false, previousVersion: null, notes: ['全新界面'] },
+    }))
+    expect(snapshot.releases).toEqual([{ version: '1.0.1', changes: ['修复登录', '更快'] }, { version: '1.0.0', changes: ['全新界面'] }])
+    expect(snapshot.required).toBe(true)
+  })
+})

@@ -6,6 +6,7 @@ import type { UiBillingClient } from '../ui-services'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
 import type { RuntimeLogStore } from '../../runtime-log'
 import type { SystemService } from '../../system-service'
+import type { IpcRegistrationOptions } from '../../ipc'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { UiDomainServices } from '../../ui-bridge/domains/types'
 
@@ -31,6 +32,8 @@ export interface UiDomainHostParts {
   readonly mainWindow: () => BrowserWindow | null
   readonly showMainWindow: () => void
   readonly systemService: SystemService
+  /** 经典界面注册通道用的那一份：备份、密钥缓存、远程开关、设置、更新都在里面。只在主进程里用。 */
+  readonly hostOptions: IpcRegistrationOptions
   /** 当前账号的客户端，换账号以后还是这一个，里面自己指到新账号。 */
   readonly accountClient: UiBillingClient
   /** 充值那一块已经建好的那一份。付款相关的领域从它拿服务，不要再建第二份。 */
@@ -48,6 +51,9 @@ export interface UiDomainHostParts {
 export interface UiDomainEnvironment extends UiDomainHostParts {
   /** 没登录、正在换账号时给 null。 */
   captureAccount(): UiAccountTicket | null
+  /** 开机启动跟设置页是同一个开关。读不到、这台电脑设不了是 null。 */
+  readLaunchAtLogin(): Promise<boolean | null>
+  writeLaunchAtLogin(enabled: boolean): Promise<void>
 }
 
 export interface UiDomainAccountChange {

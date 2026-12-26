@@ -21,10 +21,7 @@ export interface VoiceSettings {
   pack: VoicePackState
 }
 
-interface KeyboardPageProps {
-  platform: DesktopPlatform
-  /** 不给就不显示语音输入这一段。 */
-  voice?: VoiceSettings
+export interface VoiceHandlers {
   onVoiceEnabledChange(enabled: boolean): void
   onSaveShortcut(keys: ReadonlyArray<string>): Promise<SettingsActionResult>
   onClearShortcut(): void
@@ -32,6 +29,12 @@ interface KeyboardPageProps {
   onDownloadPack(): void
   onCancelPackDownload(): void
   onRemovePack(): void
+}
+
+interface KeyboardPageProps {
+  platform: DesktopPlatform
+  /** 不给就不显示语音输入这一段。 */
+  voice?: VoiceSettings & VoiceHandlers
 }
 
 export const appShortcuts: ReadonlyArray<ReservedShortcut> = [
@@ -42,7 +45,7 @@ export const appShortcuts: ReadonlyArray<ReservedShortcut> = [
   { label: '关闭弹窗', keys: ['Esc'] },
 ]
 
-function VoicePackRow({ pack, ...props }: { pack: VoicePackState } & Pick<KeyboardPageProps, 'onDownloadPack' | 'onCancelPackDownload' | 'onRemovePack'>) {
+function VoicePackRow({ pack, ...props }: { pack: VoicePackState } & Pick<VoiceHandlers, 'onDownloadPack' | 'onCancelPackDownload' | 'onRemovePack'>) {
   return (
     <SettingsRow title="语音包" description="语音在本机识别，无需联网">
       {pack.status === 'missing' && <Button onClick={props.onDownloadPack}><Icon name="download" size={16} />下载</Button>}
@@ -52,8 +55,7 @@ function VoicePackRow({ pack, ...props }: { pack: VoicePackState } & Pick<Keyboa
   )
 }
 
-export function KeyboardPage(props: KeyboardPageProps) {
-  const { platform, voice } = props
+export function KeyboardPage({ platform, voice }: KeyboardPageProps) {
   const [choosing, setChoosing] = useState(false)
   return (
     <SettingsPage section="shortcuts">
@@ -63,22 +65,22 @@ export function KeyboardPage(props: KeyboardPageProps) {
         <>
           <SettingsHeading>语音输入</SettingsHeading>
           <SettingsCard>
-            <SettingsRow title="启用语音输入"><Switch label="启用语音输入" checked={voice.enabled} onChange={props.onVoiceEnabledChange} /></SettingsRow>
+            <SettingsRow title="启用语音输入"><Switch label="启用语音输入" checked={voice.enabled} onChange={voice.onVoiceEnabledChange} /></SettingsRow>
             <SettingsRow title="语音快捷键">
               {voice.shortcut
-                ? <><KeyCaps keys={formatShortcut(voice.shortcut, platform)} /><Button aria-label="更改语音快捷键" onClick={() => setChoosing(true)}>更改</Button><IconButton icon="x" iconSize={16} label="清除语音快捷键" title="清除" onClick={props.onClearShortcut} /></>
+                ? <><KeyCaps keys={formatShortcut(voice.shortcut, platform)} /><Button aria-label="更改语音快捷键" onClick={() => setChoosing(true)}>更改</Button><IconButton icon="x" iconSize={16} label="清除语音快捷键" title="清除" onClick={voice.onClearShortcut} /></>
                 : <Button aria-label="设置语音快捷键" onClick={() => setChoosing(true)}>设置</Button>}
             </SettingsRow>
             <SettingsRow title="麦克风">
               {voice.microphoneAllowed
                 ? <span className="settings-value small">系统默认</span>
-                : <><span className="settings-warning"><Icon name="mic-off" size={16} />未授权</span><Button onClick={props.onMicrophoneSettings}>打开系统设置</Button></>}
+                : <><span className="settings-warning"><Icon name="mic-off" size={16} />未授权</span><Button onClick={voice.onMicrophoneSettings}>打开系统设置</Button></>}
             </SettingsRow>
-            <VoicePackRow pack={voice.pack} onDownloadPack={props.onDownloadPack} onCancelPackDownload={props.onCancelPackDownload} onRemovePack={props.onRemovePack} />
+            <VoicePackRow pack={voice.pack} onDownloadPack={voice.onDownloadPack} onCancelPackDownload={voice.onCancelPackDownload} onRemovePack={voice.onRemovePack} />
           </SettingsCard>
         </>
       )}
-      {choosing && <ShortcutDialog platform={platform} initialKeys={voice?.shortcut ?? null} reserved={appShortcuts} onSave={props.onSaveShortcut} onClose={() => setChoosing(false)} />}
+      {voice && choosing && <ShortcutDialog platform={platform} initialKeys={voice.shortcut} reserved={appShortcuts} onSave={voice.onSaveShortcut} onClose={() => setChoosing(false)} />}
     </SettingsPage>
   )
 }

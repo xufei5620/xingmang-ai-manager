@@ -46,11 +46,13 @@
 // 语音（voice）
 
 // 设置（settings）
+export { settingsDomain as settings } from './settings'
 
 // 账号头像（avatars）
 export { avatarsDomain as avatars } from './avatars'
 
 // 软件更新（updates）
+export { updatesDomain as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
 

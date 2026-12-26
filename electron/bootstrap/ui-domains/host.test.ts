@@ -61,6 +61,7 @@ function createFixture(overrides: {
     mainWindow: () => mainWindow as never,
     showMainWindow: vi.fn(),
     systemService: {} as never,
+    hostOptions: {} as never,
     accountClient: {} as never,
     billing: {} as never,
     currentBusiness: (() => ({})) as never,

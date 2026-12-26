@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { LoginLegalDialog } from '../login/LoginLegalDialog'
 import type { LoginLegalDocument } from '../login/types'
 import { Button, Switch } from '../../ui/controls'
@@ -28,6 +28,8 @@ export type DataDialog = 'backups' | 'export' | 'import' | 'legal'
 interface DataPageProps {
   /** 还没算出来是 null。 */
   storage: StorageUsage | null
+  /** 素材存在哪那一段，自带小标题。 */
+  storageFolder?: ReactNode
   backups: ReadonlyArray<ToolBackup>
   lastBackupLabel?: string
   backupLimit: number
@@ -80,6 +82,7 @@ export function DataPage(props: DataPageProps) {
     <SettingsPage section="privacy">
       <SettingsHeading>占用空间</SettingsHeading>
       <StorageCard storage={props.storage} onCleanUp={props.onCleanUp} />
+      {props.storageFolder}
       <SettingsHeading>备份与迁移</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="工具配置备份" description={props.lastBackupLabel ? `最近备份：${props.lastBackupLabel}` : '尚未备份'}><Button onClick={() => setDialog('backups')}>查看备份</Button></SettingsRow>

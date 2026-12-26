@@ -24,7 +24,8 @@ export type CurrentAvatar =
 type Draft = CurrentAvatar | {
   kind: 'photo'
   file: File
-  imageUrl: string
+  /** 还没读出来是 null。 */
+  imageUrl: string | null
   /** 图片读出来以前是 null。 */
   size: ImageSize | null
   crop: AvatarCrop
@@ -52,26 +53,27 @@ function PresetPicture({ id, size }: { id: PresetAvatarId; size: number }) {
   )
 }
 
-function buildPhotoDraft(file: File, crop: AvatarCrop = initialCrop): Draft {
-  return { kind: 'photo', file, imageUrl: URL.createObjectURL(file), size: null, crop }
-}
-
-function releaseDraft(draft: Draft): void {
-  if (draft.kind === 'photo') URL.revokeObjectURL(draft.imageUrl)
+/** 读成 data 地址再显示：正式窗口的页面限制里没有放行 blob 地址。 */
+function readImageUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('unreadable image'))
+    reader.onerror = () => reject(reader.error ?? new Error('unreadable image'))
+    reader.readAsDataURL(file)
+  })
 }
 
 export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: AvatarDialogProps) {
   const [draft, setDraft] = useState<Draft>(current)
+  const currentAvatar = useRef(current)
+  currentAvatar.current = current
   const [failure, setFailure] = useState<string>()
   const [dropping, setDropping] = useState(false)
   const [grabbing, setGrabbing] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
-  const latestDraft = useRef(draft)
   const { pending, run } = useSettingsAction()
-  latestDraft.current = draft
 
   function replaceDraft(next: Draft) {
-    releaseDraft(latestDraft.current)
     setDraft(next)
     setFailure(undefined)
   }
@@ -80,16 +82,33 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
     if (!file) return
     const problem = findAvatarFileProblem(file)
     if (problem) setFailure(problem)
-    else replaceDraft(buildPhotoDraft(file, crop))
+    else replaceDraft({ kind: 'photo', file, imageUrl: null, size: null, crop: crop ?? initialCrop })
   }
 
   useEffect(() => {
     if (initialPhoto) chooseFile(initialPhoto.file, initialPhoto.crop)
-    return () => releaseDraft(latestDraft.current)
     // 只在打开的那一刻用一次；开着的时候外面再传进来新的也不替换客户正在调的这一张。
   }, [])
 
   const photo = draft.kind === 'photo' ? draft : null
+  const photoFile = photo?.file
+
+  useEffect(() => {
+    if (!photoFile) return undefined
+    let current = true
+    function giveUp() {
+      if (!current) return
+      replaceDraft(currentAvatar.current)
+      setFailure('图片无法读取，请更换图片')
+    }
+    readImageUrl(photoFile).then((imageUrl) => {
+      if (current) setDraft((now) => now.kind === 'photo' && now.file === photoFile ? { ...now, imageUrl } : now)
+    }, giveUp)
+    return () => {
+      current = false
+    }
+  }, [photoFile])
+
   const changed = draft.kind === 'photo' ? draft.size !== null : draft.kind !== current.kind || (draft.kind === 'preset' && current.kind === 'preset' && draft.id !== current.id)
 
   function changeCrop(change: (size: ImageSize, crop: AvatarCrop) => AvatarCrop) {
@@ -178,7 +197,7 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
               onWheel={(event) => changeCrop((size, crop) => zoomCrop(size, crop, crop.zoom * (event.deltaY < 0 ? 1.06 : .94)))}
               {...dropHandlers}
             >
-              <img
+              {photo.imageUrl && <img
                 key={photo.imageUrl}
                 src={photo.imageUrl}
                 alt=""
@@ -192,7 +211,7 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
                   replaceDraft(current)
                   setFailure('图片已损坏，请更换图片')
                 }}
-              />
+              />}
               <i />
             </div>
           )

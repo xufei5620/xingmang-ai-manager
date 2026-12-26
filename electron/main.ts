@@ -3062,8 +3062,8 @@ if (!hasSingleInstanceLock) {
         isExecutableFile: async (filePath) => Boolean(await findExecutable(filePath, { env: process.env })),
       })
     }
-    const unregisterIpcHandlers = uiShell.activeUi === 'classic'
-      ? registerIpcHandlers({
+    // 两种界面用同一份。经典界面靠它注册通道，1.0 的各领域从 hostOptions 里拿现成的服务，不另建一份。
+    const hostOptions: IpcRegistrationOptions = {
       orcaWorkbenchHost,
       videoStudioRequests,
       storageUsage,
@@ -3307,8 +3307,8 @@ if (!hasSingleInstanceLock) {
             ),
           }
         : {}),
-      })
-      : () => {}
+    }
+    const unregisterIpcHandlers = uiShell.activeUi === 'classic' ? registerIpcHandlers(hostOptions) : () => {}
     uiServices = createUiServicesHost({
       uiShell,
       userDataDirectory: managerDataDirectory,
@@ -3348,6 +3348,7 @@ if (!hasSingleInstanceLock) {
         mainWindow: () => managedMainWindow,
         showMainWindow: () => showMainWindow(),
         systemService,
+        hostOptions,
         currentBusiness,
         notify: (request) => hostNotifier()(request),
         sessionFetch,

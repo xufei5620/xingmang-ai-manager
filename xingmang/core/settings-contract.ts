@@ -1,0 +1,80 @@
+import type { UiResult, UiUnsubscribe } from './common'
+
+export type UiThemeChoice = 'system' | 'light' | 'dark'
+export type UiInterfaceScale = '90' | '100' | '110' | '125'
+export type UiCloseBehavior = 'ask' | 'background' | 'quit'
+export type UiRouteChoice = 'auto' | 'route-1' | 'route-2'
+export type UiDownloadSource = 'auto' | 'domestic' | 'official'
+
+/** 这台电脑上的偏好，跟登录哪个账号无关。 */
+export interface UiSettings {
+  readonly theme: UiThemeChoice
+  readonly highContrast: boolean
+  readonly scale: UiInterfaceScale
+  readonly largeText: boolean
+  readonly reduceMotion: boolean
+  readonly hardwareAcceleration: boolean
+
+  readonly launchAtLogin: boolean
+  readonly closeBehavior: UiCloseBehavior
+  readonly checkEnvironmentOnStart: boolean
+  readonly desktopNotifications: boolean
+  /** 任务完成，或者停下来等客户。 */
+  readonly notifyTaskAttention: boolean
+  readonly notifyTaskInterrupted: boolean
+  readonly notifyLowBalance: boolean
+  readonly notifyInstallResults: boolean
+  readonly notifyAnnouncements: boolean
+
+  readonly route: UiRouteChoice
+  readonly remindRestart: boolean
+  readonly downloadSource: UiDownloadSource
+
+  readonly omitAiSignature: boolean
+  readonly autoUpdateTools: boolean
+
+  readonly sendErrorReports: boolean
+  readonly shareUsageStatistics: boolean
+
+  readonly checkUpdatesOnStart: boolean
+  readonly downloadUpdatesAutomatically: boolean
+}
+
+export type UiSettingKey = keyof UiSettings
+
+export interface UiSettingsSnapshot {
+  readonly settings: UiSettings
+  /** 这台电脑上改不了的几项，不显示。 */
+  readonly unavailable: ReadonlyArray<UiSettingKey>
+  /** 改了要重开软件才生效、现在还没生效的几项。 */
+  readonly pendingRestart: ReadonlyArray<UiSettingKey>
+  /** 开机启动已经登记、系统还没放行这类要客户自己处理的，一句话。 */
+  readonly launchAtLoginNote: string | null
+  /** 只有名字，不是完整位置。没选过是 null。 */
+  readonly workFolderName: string | null
+  readonly instructions: string
+}
+
+export type UiSettingsErrorCode = 'SAVE_FAILED' | 'FOLDER_NOT_ALLOWED' | 'PARTLY_APPLIED'
+
+export interface UiSettingsChangedEvent {
+  readonly type: 'settings-changed'
+  readonly snapshot: UiSettingsSnapshot
+}
+
+export type UiUpdateSettingsInput = Partial<UiSettings>
+
+export type UiChooseWorkFolderResult =
+  | { readonly status: 'cancelled' }
+  | { readonly status: 'chosen'; readonly snapshot: UiSettingsSnapshot }
+
+export interface SettingsDomainService {
+  getSettings(): Promise<UiResult<UiSettingsSnapshot, UiSettingsErrorCode>>
+  /** 只改带上的几项。有一项没存成就回失败，界面照回来的事件显示真正存下的。 */
+  updateSettings(input: UiUpdateSettingsInput): Promise<UiResult<UiSettingsSnapshot, UiSettingsErrorCode>>
+  /** 自定义指令，最多 2000 字，空的是清掉。`PARTLY_APPLIED` 是存下了，但有工具没写进去。 */
+  saveInstructions(input: { readonly text: string }): Promise<UiResult<UiSettingsSnapshot, UiSettingsErrorCode>>
+  /** 弹系统的选文件夹窗口。 */
+  chooseWorkFolder(): Promise<UiResult<UiChooseWorkFolderResult, UiSettingsErrorCode>>
+  subscribe(listener: (event: UiSettingsChangedEvent) => void): UiUnsubscribe
+}

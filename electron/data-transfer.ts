@@ -86,7 +86,7 @@ const untouched: { [Key in PortableKey]: readonly PortableSettings[Key][] } = {
 const allowed: { [Key in PortableKey]: readonly PortableSettings[Key][] } = {
   theme: ['light', 'dark'],
   uiSkin: ['dawn', 'obsidian', 'mist', 'aurora', 'auto'],
-  uiScale: ['auto', '90', '100', '110'],
+  uiScale: ['auto', '90', '100', '110', '125'],
   largeText: [true, false],
   reducedMotion: [true, false],
   closeBehavior: ['ask', 'tray', 'quit'],

@@ -45,11 +45,13 @@
 // 语音（voice）
 
 // 设置（settings）
+export { createSettingsRuntime as settings } from './settings'
 
 // 账号头像（avatars）
 export { createAvatarsRuntime as avatars } from './avatars'
 
 // 软件更新（updates）
+export { createUpdatesRuntime as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
 

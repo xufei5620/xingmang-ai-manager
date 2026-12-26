@@ -68,7 +68,7 @@ export function parseSettingsUpdate(value: unknown, platform: NodeJS.Platform = 
     && value.codexDesktopChineseRuntimePatch !== 'enabled'
     && value.codexDesktopChineseRuntimePatch !== 'disabled') throw new Error('Codex 中文界面设置格式错误')
   if (value.uiSkin !== undefined && (typeof value.uiSkin !== 'string' || !['auto', 'dawn', 'obsidian', 'mist', 'aurora'].includes(value.uiSkin))) throw new Error('皮肤格式错误')
-  if (value.uiScale !== undefined && (typeof value.uiScale !== 'string' || !['auto', '90', '100', '110'].includes(value.uiScale))) throw new Error('界面缩放格式错误')
+  if (value.uiScale !== undefined && (typeof value.uiScale !== 'string' || !['auto', '90', '100', '110', '125'].includes(value.uiScale))) throw new Error('界面缩放格式错误')
   if (value.closeBehavior !== undefined && (typeof value.closeBehavior !== 'string' || !['ask', 'tray', 'quit'].includes(value.closeBehavior))) throw new Error('关闭偏好格式错误')
   const reducedMotion = optionalBoolean(value.reducedMotion, '减少动画设置')
   const desktopNotifications = optionalBoolean(value.desktopNotifications, '系统通知设置')

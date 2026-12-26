@@ -10,6 +10,8 @@ import {
   type BillingDomainService as CoreBillingDomainService,
   type ChatDomainService as CoreChatDomainService,
 } from '../../xingmang/core/index'
+// 各领域的接口由用到它的界面自己加，这里要一起读进来才对得上账。
+import type {} from '../../xingmang/panels/host/settings/local/domains'
 import type { XingmangUiBridgeApi } from '../../xingmang/panels/host/bridge'
 import { createAccountWorkGate } from '../account-work-gate'
 import { RealmAccountError } from '../realm-account'
@@ -38,8 +40,7 @@ type _BillingBackward = AssertTrue<AssertAssignable<BillingDomainService, CoreBi
 type _ChatForward = AssertTrue<AssertAssignable<CoreChatDomainService, ChatDomainService>>
 type _ChatBackward = AssertTrue<AssertAssignable<ChatDomainService, CoreChatDomainService>>
 type _BridgeForward = AssertTrue<AssertAssignable<XingmangUiBridgeApi, XingmangUiApi>>
-// 各领域由用到它的页面文件自己并进 UiDomainApis，这个程序里看不到那些 .tsx；领域契约由 sync-ui-contracts 的用例逐字对。
-type _BridgeBackward = AssertTrue<AssertAssignable<Omit<XingmangUiApi, 'domains'>, Omit<XingmangUiBridgeApi, 'domains'>>>
+type _BridgeBackward = AssertTrue<AssertAssignable<XingmangUiApi, XingmangUiBridgeApi>>
 
 const TEST_URL_POLICY: ApplicationUrlPolicy = {
   rendererRoot: 'C:\\app\\dist-panels',
