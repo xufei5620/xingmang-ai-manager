@@ -17,7 +17,7 @@ export interface StoredMailbox {
   readonly health: MailboxHealth
   /** 上一次收信收到什么时候，用来接上两次之间空出来的那几分钟。 */
   readonly receivedUntil: string | null
-  /** 上一次没连上：从什么时候起的信还没收到。连上以后从这里接着看，收到了就去掉。 */
+  /** 上一次没连上，或者没收完：从什么时候起的信还没收到。下次从这里接着看，全收完了才去掉。 */
   readonly missedSince?: string
   /** 最近 30 天来信的人，只在本机数，不发给 AI。 */
   readonly senders: readonly StoredSender[]

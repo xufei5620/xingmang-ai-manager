@@ -102,7 +102,7 @@ describe('resolveWindowStart', () => {
     expect(startAfter('2026-12-26T07:50:00Z')).toEqual(since)
   })
 
-  it('goes back to where a mailbox that was down had stopped, a week at most', () => {
+  it('goes back to where a mailbox that was down had stopped, as far as the reports are kept', () => {
     const received = '2026-12-24T08:00:00.000Z'
     // 早上收过、下午没连上：收过的那段不算漏掉的。
     expect(resolveMissedSince(now, { receivedUntil: '2026-12-26T07:00:00.000Z' })).toBe('2026-12-26T07:00:00.000Z')
@@ -113,7 +113,7 @@ describe('resolveWindowStart', () => {
     expect(resolveMissedSince(now, { receivedUntil: received, missedSince: received })).toBe(received)
     expect(resolveWindowStart(now, { receivedUntil: received, missedSince: received })).toEqual(new Date(received))
     expect(resolveWindowStart(now, { receivedUntil: null, missedSince: '2026-12-26T07:00:00.000Z' })).toEqual(since)
-    expect(resolveWindowStart(now, { receivedUntil: null, missedSince: '2026-12-01T07:00:00.000Z' })).toEqual(new Date('2026-12-19T08:00:00.000Z'))
+    expect(resolveWindowStart(now, { receivedUntil: null, missedSince: '2026-12-01T07:00:00.000Z' })).toEqual(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6))
   })
 })
 

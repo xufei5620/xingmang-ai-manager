@@ -555,7 +555,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     return sortReports(session.reports.values()).filter(({ reportId, date }) => date === report.date && reportId !== report.reportId)
   }
 
-  async function receiveMailbox(session: Session, run: Run, mailbox: StoredMailbox, started: Date, budget: { remainingBytes: number }, isKnown: (mailId: string) => boolean): Promise<MailboxOutcome> {
+  async function receiveMailbox(session: Session, run: Run, mailbox: StoredMailbox, started: Date, budget: { remainingBytes: number }, isKnown: (mailId: string) => boolean, hasMail: (mailId: string) => boolean): Promise<MailboxOutcome> {
     const { mailboxId } = mailbox
     // 授权码失效的不再连：反复拿错的去试，客户的邮箱会被锁。
     if (mailbox.health === 'credential-invalid') return { mailboxId, failure: 'credential', received: [], knownIds: [], skipped: 0 }
@@ -563,10 +563,11 @@ export function createMailService(options: MailServiceOptions): MailService {
     const rules = buildRules(session)
     const important = new Set(session.profile.importantSenders)
     const limit = new AbortController()
+    const usualStart = resolveWindowStart(started, { receivedUntil: mailbox.receivedUntil })
     const cancelLimit = options.setTimer(() => { limit.abort() }, CONNECT_TIMEOUT_MS)
     try {
       const { knownIds, skipped } = await collectMailbox({
-        mailbox, since: resolveWindowStart(started, mailbox), isKnown, budget,
+        mailbox, since: resolveWindowStart(started, mailbox), isKnown, isPast: (mailId, receivedAt) => receivedAt.getTime() <= usualStart.getTime() && hasMail(mailId), budget,
         signal: combineSignals(session, [mailboxId], [run.controller.signal]), timeUp: limit.signal,
         onMail: (mail) => { received.push(screenMail(mailbox, mail, rules, (address) => important.has(address))) },
         ...(options.openSocket ? { openSocket: options.openSocket } : {}),
@@ -596,7 +597,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     }
     const budget = createRunBudget()
     const connections = new Map(session.mailboxControllers)
-    const all = await Promise.all(session.profile.mailboxes.map((mailbox) => receiveMailbox(session, run, mailbox, started, budget, isKnown)))
+    const all = await Promise.all(session.profile.mailboxes.map((mailbox) => receiveMailbox(session, run, mailbox, started, budget, isKnown, (mailId) => known.has(mailId))))
     requireCurrent(session)
     setPhase(session, run, 'filtering')
     const hasMail = await change(session, () => {
@@ -642,7 +643,12 @@ export function createMailService(options: MailServiceOptions): MailService {
         // 连接时数过最近 30 天的，第一次收到的这些已经在里面了。
         const isCounted = mailbox.receivedUntil === null && mailbox.senders.length > 0
         const { missedSince: _missedSince, ...rest } = mailbox
-        return { ...rest, health: 'ok' as const, receivedUntil: started.toISOString(), senders: isCounted ? mailbox.senders : countSenders(mailbox.senders, outcome.received.filter((mail): mail is StoredMail => 'state' in mail)) }
+        return {
+          ...rest, health: 'ok' as const, receivedUntil: started.toISOString(),
+          // 还有没收的，下次从同一个地方接着看，不然过了一天就再也翻不到。
+          ...(outcome.skipped > 0 ? { missedSince: resolveMissedSince(started, mailbox) } : {}),
+          senders: isCounted ? mailbox.senders : countSenders(mailbox.senders, outcome.received.filter((mail): mail is StoredMail => 'state' in mail)),
+        }
       }),
     })
     return isReceived

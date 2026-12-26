@@ -242,6 +242,49 @@ describe('updating again', () => {
     expect((await bench.latest()).items).toEqual([])
   })
 
+  it('goes on with what was left over after days without a connection, until it has read everything', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    await bench.advance(3 * HOUR)
+    for (let uid = 11; uid <= 70; uid += 1) arrive(bench, uid)
+    bench.servers.qq.options.greeting = '* BYE'
+    await bench.advance(2 * DAY)
+    bench.servers.qq.options.greeting = '* OK'
+    expect(await bench.runNow()).toMatchObject({ receivedCount: 50, skippedCount: 10 })
+    expect(await bench.runNow()).toMatchObject({ receivedCount: 60, skippedCount: 0 })
+    // 收完了就回到只看最近一天的，前几天的不再列。
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ date: '2026-12-26', receivedCount: 0, skippedCount: 0 })
+    const asked = bench.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))
+    expect(asked).toHaveLength(62)
+    expect(new Set(asked).size).toBe(62)
+  })
+
+  it('puts what was left over into the reports of the next days, each mail in one of them only', async () => {
+    // 断了一天多，和没断过、只是有一天信特别多，都一样。断开的那次一连上就先补了 24 日的 50 封。
+    for (const { count, isDown, expected } of [
+      { count: 120, isDown: true, expected: [['2026-12-25', 50, 20], ['2026-12-26', 20, 0], ['2026-12-27', 0, 0]] },
+      { count: 60, isDown: false, expected: [['2026-12-24', 50, 10], ['2026-12-25', 10, 0], ['2026-12-26', 0, 0]] },
+    ]) {
+      const bench = await createConnected()
+      await bench.accept()
+      await bench.advance(3 * HOUR)
+      for (let uid = 1; uid <= count; uid += 1) arrive(bench, 100 + uid)
+      if (isDown) {
+        bench.servers.qq.options.greeting = '* BYE'
+        await bench.advance(DAY)
+        bench.servers.qq.options.greeting = '* OK'
+      }
+      for (const [date, receivedCount, skippedCount] of expected) {
+        await bench.advance(DAY)
+        expect(await bench.latest()).toMatchObject({ date, status: 'ready', receivedCount, skippedCount })
+      }
+      const asked = bench.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))
+      expect(asked).toHaveLength(count + 2)
+      expect(new Set(asked).size).toBe(count + 2)
+    }
+  })
+
   it('goes on from the same place after the password was renewed', async () => {
     const bench = await createConnected()
     await bench.accept()

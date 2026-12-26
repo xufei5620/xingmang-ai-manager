@@ -12,7 +12,8 @@ const MAX_RUN_BYTES = 48 * 1024 * 1024
 /** 标题一次要这么多封，跟着就下载正文。一口气全要的话，网络慢时时间全花在标题上。 */
 const HEADER_BATCH = 10
 const DAY_MS = 86_400_000
-const MAX_MISSED_DAYS = 7
+/** 汇报留七天，今天算一天。再往回就认不出哪些已经整理过，会重列、重扣一次费。 */
+const MAX_MISSED_DAYS = 6
 const HOUR_MS = 3_600_000
 
 export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential'>
@@ -47,16 +48,17 @@ export function createMailId(mailboxId: string, uidValidity: string, uid: number
 
 /**
  * 平时看最近 24 小时。上一次收信稍早了一点的，从那时接着看，免得两次之间漏掉几分钟；软件停了好几天的不往回补。
- * 整理过、只是这个邮箱没连上的，从没收到的那时接着看，不然中间那段的信哪一天的汇报里都没有。
+ * 整理过、只是这个邮箱没连上或者没收完的，从没收到的那时接着看，不然中间那段的信哪一天的汇报里都没有。
  */
 export function resolveWindowStart(now: Date, { receivedUntil, missedSince }: Pick<StoredMailbox, 'receivedUntil' | 'missedSince'>): Date {
   const usual = now.getTime() - DAY_MS
   const previous = receivedUntil === null ? Number.NaN : Date.parse(receivedUntil)
   const start = previous < usual && previous >= usual - 3 * HOUR_MS ? previous : usual
-  return new Date(missedSince === undefined ? start : Math.min(start, Math.max(Date.parse(missedSince), now.getTime() - MAX_MISSED_DAYS * DAY_MS)))
+  const earliest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - MAX_MISSED_DAYS).getTime()
+  return new Date(missedSince === undefined ? start : Math.min(start, Math.max(Date.parse(missedSince), earliest)))
 }
 
-/** 这次没连上：记下从什么时候起的信还没收到。以前收到过的那段不算，连着几天没连上的以第一次为准。 */
+/** 这次没连上，或者没收完：记下从什么时候起的信还没收到。以前收到过的那段不算，连着几天的以第一次为准。 */
 export function resolveMissedSince(now: Date, mailbox: Pick<StoredMailbox, 'receivedUntil' | 'missedSince'>): string {
   const start = resolveWindowStart(now, mailbox).toISOString()
   return mailbox.missedSince ?? (mailbox.receivedUntil !== null && mailbox.receivedUntil > start ? mailbox.receivedUntil : start)
@@ -76,6 +78,7 @@ export interface ReceivedMail {
 export interface MailboxCollection {
   /** 时间范围内、以前已经整理过的，没有重新下载。 */
   readonly knownIds: readonly string[]
+  /** 时间范围内还没收的。 */
   readonly skipped: number
 }
 
@@ -83,6 +86,8 @@ export interface CollectMailboxOptions extends MailConnection {
   readonly mailbox: MailboxAccess
   readonly since: Date
   readonly isKnown: (mailId: string) => boolean
+  /** 前几天的汇报里已经有了：往回翻时又看到，不下载，也不再列一遍。 */
+  readonly isPast?: (mailId: string, receivedAt: Date) => boolean
   readonly onMail: (mail: ReceivedMail) => void
   /** 时间用完了：已经下载好的留着，剩下的算到 `skipped`。一封都没下载好的算没连上。 */
   readonly timeUp?: AbortSignal
@@ -100,7 +105,7 @@ async function readText(session: ReadOnlyMailSession, { uid, parts }: MailHeader
 }
 
 export async function collectMailbox(options: CollectMailboxOptions): Promise<MailboxCollection> {
-  const { mailbox, since, isKnown, onMail, signal, timeUp } = options
+  const { mailbox, since, isKnown, isPast, onMail, signal, timeUp } = options
   const session = await openMailbox(mailbox, { ...options, signal: timeUp ? AbortSignal.any([signal, timeUp]) : signal })
   try {
     // SINCE 只看日期，还是服务器那边的日期，先多要一天，再按收到的时间细分。
@@ -109,8 +114,9 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
     const recent = [...dates].filter(([, date]) => date.getTime() > since.getTime()).sort((left, right) => right[1].getTime() - left[1].getTime() || right[0] - left[0])
     const knownIds: string[] = []
     const fresh: number[] = []
-    for (const [uid] of recent) {
+    for (const [uid, receivedAt] of recent) {
       const mailId = createMailId(mailbox.mailboxId, session.uidValidity, uid)
+      if (isPast?.(mailId, receivedAt)) continue
       if (isKnown(mailId)) knownIds.push(mailId)
       else fresh.push(uid)
     }
