@@ -493,8 +493,11 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       for (const content of files) assets.push(await stashGenerationResult(root, key, content, assertCurrent))
       await update(desk, key, () => ({ phase: 'save_failed_after_charge', recovery: 'disk', assets }))
     } catch {
-      assertCurrent()
       // The server has already done the work. These bytes may be the only copy.
+      try { assertCurrent() } catch (gone) {
+        hold(desk, keyOf(key), { kind: 'content', files }, {})
+        throw gone
+      }
       const buffers = files.every((content) => Buffer.isBuffer(content))
       if (buffers) desk.volatile.set(keyOf(key), { ...desk.volatile.get(keyOf(key)), files, url: undefined })
       return record(desk, base, (request) => ({
@@ -625,15 +628,20 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         hold(desk, id, reply, ids)
         throw error
       }
+      /** Signing out between the answer and its record must not cost the answer either. */
+      const noted = (change: Parameters<typeof record>[2]) => record(desk, known, change).catch((error: unknown) => {
+        hold(desk, id, reply, ids)
+        throw error
+      })
       let request: GenerationRequest
       if (reply.kind === 'content') {
-        known = await record(desk, known, withIds)
+        known = await noted(withIds)
         request = await keep(desk, known, reply.files)
       } else if (reply.kind === 'task') {
-        request = await record(desk, known, (before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))
+        request = await noted((before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))
       } else if (reply.kind === 'link') {
         desk.volatile.set(id, { ...desk.volatile.get(id), url: reply.url })
-        request = await record(desk, known, (before) => ({
+        request = await noted((before) => ({
           ...withIds(before), phase: 'save_failed_after_charge', recovery: 'temp-url',
         }))
       } else {

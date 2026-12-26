@@ -586,6 +586,33 @@ describe('results that could not be saved', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['while it is stored', 'before it is recorded'] as const)('keeps a result when the owner signs out %s', async (moment) => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(picture)
+    if (moment === 'while it is stored') {
+      vi.spyOn(results, 'stashGenerationResult').mockImplementationOnce(async () => {
+        f.signOut()
+        throw new Error('expired')
+      })
+    } else {
+      const write = recoveryFiles.writeRecoveryJson
+      send.mockImplementationOnce(async () => {
+        vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockImplementationOnce(async (...args) => {
+          f.signOut()
+          return write(...args)
+        })
+        return picture()
+      })
+    }
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    vi.restoreAllMocks()
+    expect(f.desk.hasUnsavedResults()).toBe(true)
+    f.relogin()
+    expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
+    expect(files(path.join(f.account(), 'stash'))).toEqual([])
+  })
+
   it('keeps a task number that came while signed out', async () => {
     const f = await fixture()
     const value = f.input()

@@ -551,6 +551,8 @@ async function buildStage(context: MoveContext): Promise<{
     ? [...to.predecessorRootIds]
     : (await reading(session, () => readLostRoots(session, source, from.generation))).filter((id) => to.predecessorRootIds.includes(id) || id === to.rootId)
   const returning = await listReturning(session, context, to, listing, rows, lost, assertCurrent)
+  for (const row of returning.rows) if (!row.deleted) saved.set(row.relativePath, row)
+  for (const file of returning.files) if (changed(file)) throw new MediaRootWorkChanged(file.path, custom)
   await removeOutdated(stage, [...listing.files, ...returning.files], assertCurrent)
   const totalBytes = listing.bytes + returning.files.reduce((total, file) => total + file.bytes, 0)
   const progress = { files: 0, totalFiles: listing.files.length + returning.files.length, bytes: 0, totalBytes }
@@ -573,6 +575,7 @@ async function buildStage(context: MoveContext): Promise<{
   for (const file of returning.files) {
     const target = path.join(stage, file.path)
     const sha256 = await copyVerified(path.join(returning.directory, file.path), file.path, target, file.bytes, assertCurrent)
+    if (changed({ ...file, sha256 })) throw new MediaRootWorkChanged(file.path, custom)
     folders.add(path.dirname(target))
     files.push({ ...file, sha256 })
     progress.files++

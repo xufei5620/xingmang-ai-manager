@@ -466,6 +466,28 @@ describe('when a move cannot finish', () => {
     expect(f.fetchImpl.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true)
   })
 
+  it.each([false, true])('asks before it uses a returning work that was edited meanwhile (after a lost disk: %s)', async (gone) => {
+    const f = fixture()
+    await f.deliver()
+    const { relativePath } = rows(f.account(f.a)).find((row) => row.relativePath.endsWith('.mp4'))
+    const file = (root: string) => path.join(f.account(root), relativePath)
+    if (gone) {
+      fs.renameSync(f.a, f.a + '-unplugged')
+      await f.manager.mediaRoots.replaceLost(7, f.b)
+      fs.renameSync(f.a + '-unplugged', f.a)
+    } else {
+      await f.move(f.b)
+      fs.unlinkSync(file(f.b))
+    }
+    const edited = fs.readFileSync(file(f.a))
+    edited[edited.length - 1] ^= 1
+    fs.writeFileSync(file(f.a), edited)
+    await expect(f.move(f.a)).rejects.toThrow(/跟当初保存的不一样/)
+    expect(f.table()).toMatchObject({ generation: 2, activeRootId: f.markerOf(f.b) })
+    await f.move(f.a, { acceptChanged: true })
+    expect(fs.readFileSync(file(f.a))).toEqual(edited)
+  })
+
   it('does not bring back on an ordinary return what was removed meanwhile', async () => {
     const f = fixture()
     await f.deliver()
