@@ -146,7 +146,8 @@ export async function listTidyFiles(folder: string, context: FolderGuardContext,
     try {
       const stats = await fs.promises.lstat(path.join(resolved, entry.name), { bigint: true })
       if (!stats.isFile() || stats.nlink !== 1n) continue
-      if (now - Math.max(Number(stats.mtimeMs), Number(stats.ctimeMs)) < tidyLimits.recentMs) continue
+      // 日期在以后的是当时电脑时间不准，不算刚改过。
+      if ([stats.mtimeMs, stats.ctimeMs].some((time) => Number(time) <= now && now - Number(time) < tidyLimits.recentMs)) continue
       files.push({ name: entry.name, identity: readIdentity(stats) })
     } catch {
       // 列的时候刚好被删掉或占用，这一次不管它。

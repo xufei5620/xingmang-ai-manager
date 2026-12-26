@@ -57,6 +57,18 @@ function startTimer(callback: () => void, delayMs: number): () => void {
   return () => clearTimeout(timer)
 }
 
+/** 说停就停，不等那一头反应过来。 */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    function onAbort(): void {
+      reject(signal.reason)
+    }
+    if (signal.aborted) onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
 function isFinished(value: object): value is FinishedRun {
   return 'outcome' in value
 }
@@ -229,7 +241,7 @@ export function createBotSession(options: BotSessionOptions) {
           signal.throwIfAborted()
           show(entry, { step: 'running', processed: 0, progress: null })
         }
-        const answer = await options.model.complete({
+        const answer = await untilAborted(options.model.complete({
           family: entry.bot.run!.ai,
           messages: entry.bot.run!.frozen!.messages,
           signal,
@@ -237,7 +249,7 @@ export function createBotSession(options: BotSessionOptions) {
             await advance({ phase: 'handed-over' })
             handedOver = true
           },
-        })
+        }), signal)
         signal.throwIfAborted()
         // 花了钱换来的回复先存好再看，看的时候断电也不用再问一遍。
         await advance({ answer, phase: 'answered' })
@@ -481,7 +493,8 @@ export function createBotSession(options: BotSessionOptions) {
     /** 等手上的活放下。只给退出软件和用例用。 */
     async idle(): Promise<void> {
       await Promise.all([...entries.values()].map(async (entry) => {
-        await entry.active?.done
+        // 正在等回复的不用等：已经叫停，回来也不算。
+        if (entry.active?.kind === 'files') await entry.active.done
         await entry.queue.catch(() => undefined)
       }))
     },

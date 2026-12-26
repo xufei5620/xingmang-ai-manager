@@ -252,7 +252,7 @@ describe('stopping', () => {
   it('stops after one hour', async () => {
     const { companionId } = await waiting()
     await kit.clock.advance(61 * 60_000)
-    expect(unwrap(await service.getCompanion({ companionId })).stopReason).toBe('ran-too-long')
+    expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe('ran-too-long')
     expect(kit.requests[0]?.signal.aborted).toBe(true)
   })
 
