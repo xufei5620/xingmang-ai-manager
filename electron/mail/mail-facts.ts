@@ -250,7 +250,7 @@ const rules: readonly FactRule[] = [
   { kind: 'link', pattern: /(?:https?:\/\/|www\.)[^\s<>"'“”，。；、！？（）【】]+|\[链接[^\]]{0,100}\]/gi, read: ([text]) => text.toLowerCase().replace(/^https?:\/\/|\/$/g, '') },
   { kind: 'account', pattern: /[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,5}/gi, read: ([text]) => text.toLowerCase() },
   { kind: 'link', pattern: /(?<![a-z0-9.-])(?:[a-z0-9-]{1,63}\.){1,5}(?:com|cn|net|org|io|cc|co|top|xyz|info|shop|site|app|dev|example|test|invalid|me|tv|vip|link|ltd|hk|tw|jp|uk|de|fr|eu)(?:\/[^\s<>"'“”，。；、！？（）]*)?(?![a-z0-9-])/gi, read: ([text]) => text.toLowerCase() },
-  { kind: 'phone', pattern: /(?<![\d+])(?:(?:\+\d{1,3}|(?:00)?86)[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}(?!\d)|(?<!\d)0\d{2,3}[ -]?\d{7,8}(?!\d)|(?<!\d)[48]00[ -]?\d{3}[ -]?\d{4}(?!\d)|(?<!\d)\+\d{1,3}(?:[ -]?\(?\d{1,5}\)?){2,5}(?!\d)|(?<!\d)\(?\d{3}\)?[ -]\d{3}[ -]\d{4}(?!\d)/g, read: ([text]) => readPhone(text) },
+  { kind: 'phone', pattern: /(?<![\d+])(?:(?:\+\d{1,3}|(?:00)?86)[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}(?!\d)|(?<!\d)0\d{2,3}[ -]?\d{7,8}(?!\d)|(?<!\d[ -]?)\(?0\d{2,3}\)?[ -]?\d{3,4}[ -]?\d{4}(?![ -]?\d)|(?<!\d)[48]00[ -]?\d{3}[ -]?\d{4}(?!\d)|(?<!\d)\+\d{1,3}(?:[ -]?\(?\d{1,5}\)?){2,5}(?!\d)|(?<!\d)\(?\d{3}\)?[ -]\d{3}[ -]\d{4}(?!\d)/g, read: ([text]) => readPhone(text) },
   { kind: 'account', pattern: /(?<!\d)\d{4}(?:[ -]?\d{4}){2,4}(?:[ -]?\d{1,3})?(?!\d)|(?<!\d)\d{9,24}(?!\d)/g, read: ([text]) => onlyDigits(text) },
   { kind: 'account', pattern: /(?:账号|帐号|账户|微信号?|qq号?|卡号|户名|account(?: number| no\.?)?|wechat(?: id)?)\s*(?:是|为|is)?\s*[:：]?\s*([a-z0-9][a-z0-9_-]{4,40})/gi, read: ([, value]) => /\d|_/.test(value) ? value.toLowerCase() : null },
   // 地址排在日期前面：“幸福路 18 号”的 18 号不是日子。
