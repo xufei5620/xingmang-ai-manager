@@ -1,9 +1,11 @@
 // 识别进程交回来的结果怎么算过。单独一份，好让用例在没有识别库的机器上也能测。
 const path = require('node:path')
 
+// Windows 报回来的路径有的带 \\?\ 开头，指的是同一个文件；不去掉就会把包里的库认成包外的。
 function comparable(file, platform) {
-  const resolved = platform === 'win32' ? path.win32.normalize(file) : path.posix.normalize(file)
-  return platform === 'win32' ? resolved.toLowerCase() : resolved
+  if (platform !== 'win32') return path.posix.normalize(file)
+  const plain = file.replace(/^\\\\\?\\(?:(UNC)\\)?/i, (_prefix, share) => share ? '\\\\' : '')
+  return path.win32.normalize(plain).toLowerCase()
 }
 
 // 只看文件名：平台包的文件夹自己就叫 cpu-vulkan，看整条路径会把好的也认成显卡后端。

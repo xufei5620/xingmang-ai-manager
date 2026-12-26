@@ -331,6 +331,12 @@ test('the packaged smoke accepts only the recognizer of the package itself, answ
     libraries: [...engine, 'C:\\Windows\\System32\\VCRUNTIME140.dll'],
   }
   assert.deepEqual(assertSpeechEngineReport(good, windows), { engine, runtime: ['C:\\Windows\\System32\\VCRUNTIME140.dll'] })
+  // Windows reports some loaded modules with the \\?\ prefix. It is the same file, so it still has to be inside the package.
+  const prefixed = engine.map((file) => `\\\\?\\${file}`)
+  assert.deepEqual(assertSpeechEngineReport({ ...good, libraries: prefixed }, windows).engine, prefixed)
+  const share = { ...windows, modulesDirectory: '\\\\build\\t\\node_modules' }
+  const shared = engine.map((file) => `\\\\?\\UNC\\build\\t\\node_modules${file.slice(file.indexOf('\\@'))}`)
+  assert.deepEqual(assertSpeechEngineReport({ ...good, libraries: shared }, share).engine, shared)
   const mac = { version: '0.6.0', modulesDirectory: '/t/A.app/Contents/Resources/node_modules', platform: 'darwin' }
   const macEngine = ['@transcribe-cpp/darwin-arm64-metal/libtranscribe.dylib', '@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node'].map((file) => `${mac.modulesDirectory}/${file}`)
   assert.deepEqual(assertSpeechEngineReport({ ...good, libraries: macEngine }, mac).engine, macEngine)
@@ -342,6 +348,8 @@ test('the packaged smoke accepts only the recognizer of the package itself, answ
     [{ libraries: engine.slice(1) }, /语音识别库/],
     [{ libraries: undefined }, /语音识别库/],
     [{ libraries: [...engine, 'C:\\t\\resources\\node_modules-other\\ggml.dll'] }, /安装包以外/],
+    [{ libraries: [...engine, '\\\\?\\C:\\elsewhere\\koffi.node'] }, /安装包以外/],
+    [{ libraries: [...engine, '\\\\?\\C:\\t\\resources\\node_modules\\..\\ggml.dll'] }, /安装包以外/],
     [{ libraries: [...engine, `${windows.modulesDirectory}\\@transcribe-cpp\\win32-x64-cpu-vulkan\\ggml-vulkan.dll`] }, /显卡/],
   ]) assert.throws(() => assertSpeechEngineReport({ ...good, ...change }, windows), expected)
   assert.throws(() => assertSpeechEngineReport(null, windows), /版本/)
