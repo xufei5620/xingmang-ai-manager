@@ -1,0 +1,78 @@
+import type { KeyboardEvent, MouseEvent } from 'react'
+import { PageHeader } from '../../app/PageHeader'
+import { classNames } from '../../ui/class-names'
+import { Button } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { ScrollArea } from '../../ui/ScrollArea'
+import { findTool } from './code-view'
+import { CodeLayout, type CodeFrameProps } from './CodeColumn'
+import { ToolMark } from './ToolMark'
+import type { CodeTool, RunningWork } from './types'
+
+export interface RunningPageProps extends CodeFrameProps {
+  works: ReadonlyArray<RunningWork>
+  onOpenWork(work: RunningWork): void
+  onStop(work: RunningWork): void
+  onContinue(work: RunningWork): void
+  onApprove(work: RunningWork): void
+  onDeny(work: RunningWork): void
+}
+
+/** 整张卡片能点开，里面还有自己的按钮，所以不能用 button 包着。 */
+function openable(onOpen: () => void) {
+  return {
+    role: 'button',
+    tabIndex: 0,
+    onClick: (event: MouseEvent<HTMLElement>) => { if (!(event.target as HTMLElement).closest('button')) onOpen() },
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      if (event.target !== event.currentTarget || event.key !== 'Enter' && event.key !== ' ') return
+      event.preventDefault()
+      onOpen()
+    },
+  } as const
+}
+
+function RunningCard({ work, tools, onOpen, onStop, onContinue }: { work: RunningWork; tools: ReadonlyArray<CodeTool>; onOpen(): void; onStop(): void; onContinue(): void }) {
+  const { title, projectName, state, detail, progress, toolId } = work
+  const running = state === 'running'
+  return (
+    <article className={classNames('code-running-card', state)} aria-label={title} {...openable(onOpen)}>
+      <div className="title"><ToolMark logo={findTool(tools, toolId).logo} size={42} /><span className="text"><b>{title}</b>{projectName !== title && <small>{projectName}</small>}</span></div>
+      <div className={classNames('track', running && progress === undefined && 'unknown')}><i style={progress === undefined ? undefined : { width: `${Math.max(4, progress * 100)}%` }} /></div>
+      <div className="state"><span>{detail ?? (running ? '进行中' : '已停止')}</span>{running ? <Button className="stop" onClick={onStop}>停止</Button> : <Button onClick={onContinue}>继续</Button>}</div>
+    </article>
+  )
+}
+
+/** 所有项目里的 AI 放在一起看，等客户处理的排最前。 */
+export function RunningPage(props: RunningPageProps) {
+  const { works, tools } = props
+  const approvals = works.filter(({ state }) => state === 'approval')
+  const active = [...works.filter(({ state }) => state === 'running'), ...works.filter(({ state }) => state === 'failed' || state === 'stopped')]
+  const done = works.filter(({ state }) => state === 'done')
+  return (
+    <CodeLayout {...props} section="running">
+      <PageHeader title="正在运行"><Button onClick={() => props.onOpenSection('tools')}><Icon name="plus" size={17} />新建窗口</Button></PageHeader>
+      <div className="code-page"><ScrollArea><div className="code-running">
+        {works.length === 0 && <div className="code-page-empty"><b>暂无运行中的任务</b></div>}
+        {approvals.length > 0 && <h2>待确认</h2>}
+        {approvals.map((work) => {
+          const { name, logo } = findTool(tools, work.toolId)
+          return (
+            <article key={work.id} className="code-approval" aria-label={`${name} 请求运行命令`} {...openable(() => props.onOpenWork(work))}>
+              <ToolMark logo={logo} size={46} /><span className="text"><b>{name} {work.command ? '请求运行命令' : '等待确认'}</b><small>{work.projectName}{work.command && <code>{work.command}</code>}</small></span>
+              <Button onClick={() => props.onDeny(work)}>拒绝</Button><Button variant="primary" onClick={() => props.onApprove(work)}>允许一次</Button>
+            </article>
+          )
+        })}
+        {active.length > 0 && <><h2>进行中</h2><div className="code-running-cards">{active.map((work) => <RunningCard key={work.id} work={work} tools={tools} onOpen={() => props.onOpenWork(work)} onStop={() => props.onStop(work)} onContinue={() => props.onContinue(work)} />)}</div></>}
+        {done.length > 0 && (
+          <>
+            <h2>已完成</h2>
+            <div className="code-list">{done.map((work) => <button key={work.id} type="button" className="code-done" onClick={() => props.onOpenWork(work)}><ToolMark logo={findTool(tools, work.toolId).logo} size={34} /><b>{work.title}</b><span>{work.projectName}</span><time>{work.timeLabel}</time></button>)}</div>
+          </>
+        )}
+      </div></ScrollArea></div>
+    </CodeLayout>
+  )
+}
