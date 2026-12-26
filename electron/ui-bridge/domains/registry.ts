@@ -8,6 +8,7 @@
 // 邮件（mail）
 
 // 手机遥控（remoteControl）
+export { remoteControlDomain as remoteControl } from './remote-control'
 
 // 多 AI 分工（teamwork）
 

@@ -123,6 +123,17 @@ describe('changing account', () => {
     expect(rig.chats.resumed).toEqual(['conversation-1'])
   })
 
+  it('stops the task with the login of this moment, which goes up as soon as a switch begins', async () => {
+    await pairFeishu(rig)
+    await say('做很久')
+    const now = { ...xiaoming, sessionRevision: 9 }
+    rig.chats.changeLease(now)
+    rig.remote.renew(other)
+    rig.remote.renew(now)
+    await rig.remote.leave()
+    expect(rig.chats.stops).toEqual(['conversation-1'])
+  })
+
   it('opens again after a switch that did not go through', async () => {
     await pairFeishu(rig)
     await rig.remote.leave()
@@ -141,6 +152,36 @@ describe('changing account', () => {
     expect(rig.feishu.said().at(-1)).toContain('任务已中断')
     await say('再做一件')
     expect(rig.chats.turns).toHaveLength(2)
+  })
+
+  it('does not come back for someone who signed out while the previous account was still closing', async () => {
+    await pairFeishu(rig)
+    take(await rig.remote.service.updatePreferences({ autoStart: true }))
+    await say('做很久')
+    const { stop } = rig.chats.port
+    let release: () => void = () => undefined
+    rig.chats.port.stop = async (input) => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return stop(input)
+    }
+    const switching = rig.remote.follow(other)
+    await rig.clock.settle()
+    const signingOut = rig.remote.follow(null)
+    release()
+    await Promise.all([switching, signingOut])
+    await rig.clock.settle()
+    expect(rig.remote.hasOpenChannel()).toBe(false)
+    expect(await rig.remote.service.getSnapshot()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+  })
+
+  it('waits for the settings instead of saying nobody is signed in', async () => {
+    const first = rig.remote.follow(xiaoming)
+    const [snapshot] = await Promise.all([rig.remote.service.getSnapshot(), first])
+    expect(take(snapshot)).toMatchObject({ lease: xiaoming, preferences: { viewOnly: false } })
+    const next = rig.remote.follow(other)
+    const [switched] = await Promise.all([rig.remote.service.getSnapshot(), next])
+    expect(take(switched)).toMatchObject({ lease: other, preferences: { viewOnly: false } })
+    expect(rig.chats.listenerCount()).toBe(1)
   })
 
   it('closes everything after signing out and starts closed for whoever signs in next', async () => {

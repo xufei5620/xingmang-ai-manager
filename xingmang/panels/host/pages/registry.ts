@@ -11,6 +11,7 @@
 // 邮件（mail）
 
 // 手机遥控（remoteControl）
+export { phonePage } from './PhoneHostPage'
 
 // 多 AI 分工（teamwork）
 

@@ -99,6 +99,10 @@ const uiDomainMethods = {
   // 邮件（mail）
 
   // 手机遥控（remoteControl）
+  remoteControl: [
+    'getSnapshot', 'startScan', 'submitScanCode', 'cancelScan', 'connectFeishuManually', 'openFeishuConsole', 'setEnabled',
+    'startPairing', 'cancelPairing', 'disconnect', 'reconnect', 'updatePreferences',
+  ],
 
   // 多 AI 分工（teamwork）
 

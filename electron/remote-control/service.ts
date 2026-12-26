@@ -54,6 +54,8 @@ export interface RemoteControl {
   readonly service: RemoteControlDomainService
   /** 登录好了、换好账号了、没换成又回来了都叫它；没登录给 null。同一个人续期时在做的不停。 */
   follow(lease: UiAccountLease | null): Promise<void>
+  /** 登录代次变了、人没变：接下来几步用新的。换了人的不理，那要走 `follow`。 */
+  renew(lease: UiAccountLease | null): void
   /** 要换账号、要退出登录了：先停收发，卡片作废，再停对话。 */
   leave(farewell?: string): Promise<void>
   /** 电脑从睡眠醒来。 */
@@ -237,9 +239,9 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
   }
 
   async function enter(lease: UiAccountLease, mine: number): Promise<void> {
-    entering = lease
     await leaving
-    if (mine !== epoch) return
+    // 界面来问快照时可能已经先进来过了。
+    if (mine !== epoch || account) return
     let state: RemoteControlState
     try {
       state = await store.read()
@@ -302,7 +304,17 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
 
   // ---- 界面和手机上的操作 ----
 
-  function current(): Account {
+  /** 刚登录还在读盘的，等它读完；读不出来的，每问一次再读一次。 */
+  async function waitUntilRead(): Promise<void> {
+    if (account || !entering) return
+    const lease = entering
+    const mine = epoch
+    await enqueue(() => enter(lease, mine))
+  }
+
+  async function current(): Promise<Account> {
+    // 点下去那一刻是谁就是谁：已经有账号的不能先等一拍再看。
+    if (!account) await waitUntilRead()
     if (account) return account
     if (unreadable) return refuse('STORAGE_FAILED', stateUnreadableMessage, true)
     if (entering) return refuse('UNAVAILABLE', '正在读取手机遥控设置，请稍后重试。', true)
@@ -327,7 +339,7 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
   async function perform<T>(work: (mine: Account) => Promise<T>): Promise<Result<T>> {
     let asked: Account
     try {
-      asked = current()
+      asked = await current()
     } catch (error) {
       return failureOf(error)
     }
@@ -444,20 +456,13 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
   const service: RemoteControlDomainService = {
     async getSnapshot() {
       if (!account && !entering && !unreadable) return uiErr('UNAUTHENTICATED', '请先登录。', { actionHint: 'sign-in' })
-      // 刚登录还在读盘：等它读完，不先给一份空的。读不出来的，每问一次再读一次。
-      if (!account && entering) {
-        const lease = entering
-        const mine = epoch
-        await enqueue(async () => {
-          if (!account && mine === epoch) await enter(lease, mine)
-        })
-      }
+      await waitUntilRead()
       return uiOk(takeSnapshot())
     },
     async startScan({ channel }) {
       if (channel !== 'weixin') return uiErr('UNAVAILABLE', '飞书请手动填写 App ID 和 App Secret。')
       try {
-        const mine = current()
+        const mine = await current()
         requireAvailable()
         const started = await scan.start()
         check(mine)
@@ -482,7 +487,7 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
       }
       let asked: Account
       try {
-        asked = current()
+        asked = await current()
         requireAvailable()
       } catch (error) {
         return failureOf(error)
@@ -568,8 +573,15 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     },
   }
 
+  function renew(lease: UiAccountLease | null): void {
+    if (!lease || account?.key !== keyOf(lease)) return
+    account.lease = lease
+    account.desk.renewLease(lease)
+  }
+
   return {
     service,
+    renew,
     async follow(lease) {
       if (disposed) return
       if (!lease) {
@@ -579,15 +591,17 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
         return left
       }
       if (account?.key === keyOf(lease)) {
-        account.lease = lease
-        account.desk.renewLease(lease)
+        renew(lease)
         publish()
         return
       }
-      if (account || entering) await leave(phoneMessages.accountChanged)
-      epoch += 1
+      const left = account || entering ? leave(phoneMessages.accountChanged) : null
+      if (!left) epoch += 1
       const mine = epoch
       entering = lease
+      await left
+      // 等上一个人收尾的时候又退出了、又换了人：这一次不作数了。
+      if (mine !== epoch) return
       return enqueue(() => (mine === epoch ? enter(lease, mine) : Promise.resolve()))
     },
     leave: (farewell = phoneMessages.accountChanged) => leave(farewell),
