@@ -11,7 +11,7 @@ function fixture(create: (input: Parameters<Create>[0]) => Promise<unknown>, per
   const notify = vi.fn()
   const calls = vi.fn(create)
   const start = createTeamworkStarter({ chat: { getState: () => state, setHomeText: type }, notify })
-  return { calls, notify, type, text: () => state.homeText, start: () => start({ create: calls } as unknown as UiDomainApis['teamwork']) }
+  return { calls, notify, type, text: () => state.homeText, start: (owner = 'xm:7') => start({ create: calls } as unknown as UiDomainApis['teamwork'], owner) }
 }
 
 describe('starting a teamwork from the home page', () => {
@@ -22,6 +22,19 @@ describe('starting a teamwork from the home page', () => {
     const typing = fixture(async () => { typing.type('写周报，还有月报'); return { ok: true } })
     expect(await typing.start()).toBeTruthy()
     expect(typing.text()).toBe('写周报，还有月报')
+  })
+
+  it('keeps the ids while the customer looks elsewhere and types it again, but not for another account', async () => {
+    const f = fixture(async () => { throw new Error('gone') })
+    await f.start()
+    // 去历史对话看了一眼，回来重新打同一句。
+    f.type('')
+    f.type('写周报')
+    await f.start()
+    await f.start('xm:8')
+    const ids = f.calls.mock.calls.map(([input]) => input.conversationId)
+    expect(ids[1]).toBe(ids[0])
+    expect(ids[2]).not.toBe(ids[0])
   })
 
   it('uses the same ids again after a lost reply, and does not say that nothing happened', async () => {
