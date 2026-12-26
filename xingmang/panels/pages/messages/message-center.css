@@ -1,0 +1,19 @@
+.message-center { position: absolute; inset: 0; display: flex; flex-direction: column; animation: xm-fade .17s ease-out; }
+.message-center-filters { flex: none; display: flex; margin: 16px 24px 0; }
+.message-center-body { position: relative; flex: 1; min-height: 0; margin-top: 14px; }
+.message-center-list { padding: 0 24px 30px; }
+.message-center-list h2 { font-size: 13px; font-weight: 400; line-height: 1.5; color: var(--ink-3); padding: 20px 4px 8px; }
+.message-center-list section:first-child > h2 { padding-top: 4px; }
+.message-center-row { position: relative; display: flex; align-items: center; gap: 14px; width: 100%; min-height: 68px; margin-bottom: 8px; padding: 0 16px 0 13px; border-radius: 16px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); text-align: left; transition: .14s; }
+.message-center-row:hover { box-shadow: 0 0 0 1px var(--line-2), 0 6px 18px #12294d14; }
+.message-center-row > .xm-message-icon { width: 42px; height: 42px; border-radius: 13px; }
+.message-center-row > .xm-spacer { min-width: 0; }
+.message-center-row :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.message-center-row b { font-size: 15px; font-weight: 500; }
+.message-center-row small { line-height: 22.5px; }
+.message-center-row.unread b { font-weight: 600; }
+.message-center-row :is(small, time) { font-size: 14px; color: var(--ink-3); }
+.message-center-row time { flex: none; }
+.message-center-row > svg { flex: none; color: var(--ink-3); }
+.message-center-row > i { position: absolute; left: 47px; top: 12px; z-index: 1; width: 10px; height: 10px; border-radius: 50%; background: #cf3f33; box-shadow: 0 0 0 2px var(--card); }
+.message-center-empty { min-height: 520px; display: grid; place-items: center; }

@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { formatBalance } from '../../app/balance'
 import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
@@ -46,8 +47,8 @@ function BalanceCard({ balance, onRecharge, onSend }: Pick<PendingConversationPr
     <div className="first-run-card balance" role="status">
       <span className="first-run-card-icon"><Icon name="wallet" size={21} /></span>
       <span className="first-run-card-text">
-        <b>{recharged ? `余额 ¥${balance.amount}` : '余额不足'}</b>
-        {recharged ? <span>可继续发送</span> : balance && <span>当前余额 ¥{balance.amount}</span>}
+        <b>{recharged ? `余额 ${formatBalance(balance.amount)}` : '余额不足'}</b>
+        {recharged ? <span>可继续发送</span> : balance && <span>当前余额 {formatBalance(balance.amount)}</span>}
       </span>
       {recharged || !onRecharge
         ? <SendButton key="send" label={recharged ? '发送' : '重新发送'} large onSend={onSend} />
@@ -78,7 +79,7 @@ function BalanceRow({ balance, onRecharge }: { balance: PendingBalance; onRechar
   return (
     <div className="first-run-balance">
       <Icon name={recharged ? 'circle-check' : 'wallet'} size={18} className={recharged ? 'done' : undefined} />
-      <span>余额 ¥{balance.amount}</span>
+      <span>余额 {formatBalance(balance.amount)}</span>
       {!recharged && onRecharge && <Button onClick={onRecharge}>充值</Button>}
     </div>
   )

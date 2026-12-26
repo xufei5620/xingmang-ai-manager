@@ -4,6 +4,8 @@ import { pageSearchEntries } from '../app/navigation'
 import type { SearchEntry } from '../app/SearchDialog'
 import announcementPicture from '../assets/announcements/release-1.0.webp'
 import type { SidebarAccount, SidebarNotice, SidebarProps } from '../app/types'
+import { toMessageItems } from '../pages/messages/message-list'
+import { messageEntries, messagesNow } from './messages'
 
 export { sidebarApps, sidebarEntries } from '../app/navigation'
 
@@ -41,11 +43,5 @@ export const searchEntries: ReadonlyArray<SearchEntry> = [
   { id: 'bookkeeping', label: '记账小工具', icon: 'wallet', page: 'history' },
 ]
 
-export const messages: ReadonlyArray<MessageItem> = [
-  { id: 'pottery', title: '陶艺课预约', detail: '请求安装短信组件', timeLabel: '刚刚', unread: true, icon: 'calendar-check', tone: 'project', background: '#f3ebdd' },
-  { id: 'prices', title: '竞品价格表', detail: '网络中断', timeLabel: '19:26', unread: true, icon: 'tag', tone: 'project', background: '#e9e8f3' },
-  { id: 'orders', title: '订单表格', detail: '已完成', timeLabel: '18:20', icon: 'table-2', tone: 'project', background: '#e4ecf6' },
-  { id: 'mail', title: '邮件汇报', detail: '3 封待回复', timeLabel: '8:00', icon: 'mail-open', tone: 'app', background: 'linear-gradient(150deg, #86bdf0, #2f6fce)' },
-  { id: 'release', title: '星芒 AI 1.0 已发布', detail: '查看更新内容', timeLabel: '昨天', icon: 'megaphone', tone: 'system' },
-  { id: 'recharge', title: '充值成功', detail: '¥100.00', timeLabel: '12 月 20 日', icon: 'wallet', tone: 'system' },
-]
+/** 铃铛里只放最近的几条，全部的在消息中心。 */
+export const messages: ReadonlyArray<MessageItem> = toMessageItems(messageEntries, messagesNow).slice(0, 6)

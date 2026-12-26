@@ -6,8 +6,8 @@ import { definePreviewPage, type PreviewContext } from '../preview-page'
 import { monday } from '../sample-scenes'
 
 const sampleKeys: ReadonlyArray<AccessKeySummary> = [
-  { id: 'editor', name: '编辑器', tail: '7f2a', usedLabel: '¥3.20', enabled: true },
-  { id: 'team', name: '团队成员', tail: '91cd', usedLabel: '¥6.40', enabled: true },
+  { id: 'editor', name: '编辑器', tail: '7f2a', usedLabel: '$3.20', enabled: true },
+  { id: 'team', name: '团队成员', tail: '91cd', usedLabel: '$6.40', enabled: true },
 ]
 
 interface ApiKeysScene {
@@ -30,7 +30,7 @@ function ApiKeysPreview({ data, context }: { data: ApiKeysScene; context: Previe
       onReload={context.notYet}
       onCreate={async ({ name: wanted }) => {
         await wait(120)
-        const created: AccessKeySummary = { id: wanted, name: wanted, tail: 'k3d8', usedLabel: '¥0.00', enabled: true }
+        const created: AccessKeySummary = { id: wanted, name: wanted, tail: 'k3d8', usedLabel: '$0.00', enabled: true }
         setKeys((current) => [created, ...current])
         return { ok: true, key: created }
       }}

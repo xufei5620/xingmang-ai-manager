@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { AccountMenu } from '../app/AccountMenu'
+import { AccountMenu, type AccountMenuTarget } from '../app/AccountMenu'
 import { AnnouncementDialog } from '../app/AnnouncementDialog'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
@@ -15,6 +15,7 @@ import { SettingsDialog } from '../app/SettingsDialog'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, recentWorks } from '../fixtures/home'
+import { messagePages } from '../fixtures/messages'
 import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarEntries } from '../fixtures/shell'
 import { allFeatures } from '../fixtures/open-features'
 import { PageError } from '../pages/error/PageError'
@@ -60,6 +61,9 @@ function useMediaQuery(text: string): boolean {
     () => window.matchMedia(text).matches,
   )
 }
+
+/** 菜单上的一行打开的是哪一页，不写就是同名的那一页。 */
+const accountMenuPages: Readonly<Partial<Record<AccountMenuTarget, string>>> = { settings: 'general' }
 
 function UnfinishedPage({ title, onHome }: { title: string; onHome(): void }) {
   return (
@@ -203,7 +207,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
     onBrowseFolder: notYet,
     onSkillToggle: (id) => setChosenSkillIds((current) => current.includes(id) ? current.filter((chosen) => chosen !== id) : [...current, id]),
     onDesktopControl: () => setDesktopControl((current) => current === 'on' ? 'off' : 'on'),
-    onInspiration: notYet,
+    onInspiration: () => goTo('inspiration'),
     onVoiceDownload: () => setVoice({ status: 'downloading', percent: 40 }),
     onVoiceCancelDownload: () => setVoice({ status: 'needs-download', sizeLabel: '241 MB' }),
     onVoiceStart: () => setVoice({ status: 'listening', elapsedSeconds: 0 }),
@@ -287,7 +291,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
       <PageBoundary
         key={page.visit}
         onFail={() => setPage((current) => markPageFailed(current, page.visit))}
-        failure={<PageError onReload={() => move(trail)} onHome={() => move(switchPage('home'))} onSupport={notYet} />}
+        failure={<PageError onReload={() => move(trail)} onHome={() => move(switchPage('home'))} onSupport={() => goTo('help')} />}
       >
         {scenario.pageFailed && page.visit === 0 ? <BrokenPage /> : activeId !== 'home' ? drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} /> : <HomePage
         openFeatures={openFeatures}
@@ -304,12 +308,12 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
         onHeroUpload={(file) => setHero((current) => ({ ...current, choice: 'custom', customUrl: URL.createObjectURL(file) }))}
         onQuickStart={(item) => setText(item.prompt)}
         onOpenWork={notYet}
-        onMoreIdeas={notYet}
-        onAllWorks={notYet}
+        onMoreIdeas={() => goTo('inspiration')}
+        onAllWorks={() => goTo('history')}
       />}
       </PageBoundary>
       {overId !== undefined && (settingsSection
-        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={(section) => goTo(findSettingsPageId(section))} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
+        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={(section) => goTo(findSettingsPageId(section))} onInvite={() => goTo('invite')} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}
@@ -334,15 +338,15 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
             updateLabel="1.0.1 可更新"
             themeChoice={themeChoice}
             onThemeChange={setThemeChoice}
-            onOpen={closePanel}
-            onSwitchAccount={closePanel}
+            onOpen={(target) => { closePanel(); goTo(accountMenuPages[target] ?? target) }}
+            onSwitchAccount={() => { closePanel(); goTo('account-switcher') }}
             onSignOut={() => onRestart({ scenario: '登录6_退出后', theme: themeChoice })}
           />
         </Popover>
       )}
       {panel === 'messages' && (
         <Popover anchor={messagesRef} width={372} label="消息" fromSidebar={popoverSide} onClose={closePanel}>
-          <MessagesPanel messages={messages} onOpen={closePanel} onReadAll={() => setMessages((current) => current.map((message) => ({ ...message, unread: false })))} onShowAll={closePanel} />
+          <MessagesPanel messages={messages} onOpen={(id) => { closePanel(); goTo(messagePages[id] ?? 'conversation') }} onReadAll={() => setMessages((current) => current.map((message) => ({ ...message, unread: false })))} onShowAll={() => { closePanel(); goTo('messages') }} />
         </Popover>
       )}
     </AppShell>

@@ -66,7 +66,7 @@ describe('waiting conversation', () => {
 
   it('does not mention the balance when it could not be read', () => {
     expect(renderConversation({})).not.toContain('余额')
-    expect(renderConversation({ message: { text: '生成周报', attachments: [], failure: 'balance' } })).not.toContain('¥')
+    expect(renderConversation({ message: { text: '生成周报', attachments: [], failure: 'balance' } })).not.toContain('$')
   })
 
   it('offers the send button only after the recharge arrived', () => {
