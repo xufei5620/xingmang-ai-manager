@@ -86,7 +86,16 @@ function ChooseStep({ sampleDay, state, onChoose }: ChooseStepProps) {
   )
 }
 
-function CredentialStep({ view, actions, onView, notify }: Omit<MailSetupProps, 'data' | 'onLeave'>) {
+/**
+ * 点“连接”之前就要看到会花钱。断开时本机的记录都删了，再连上认不出哪些整理过，会从头再来、再扣一次；
+ * 不能加密的电脑上，退出登录、退出软件也一样。只是换授权码的（`isRenewal`）记录还在，不重来。
+ */
+function describeConnectCharge(isRenewal: boolean, sessionOnly: boolean): string {
+  if (isRenewal) return '重新连接后，只整理尚未整理的邮件，按实际用量扣费。'
+  return `连接后将整理最近 24 小时的邮件，按实际用量扣费。断开${sessionOnly ? '、退出登录或退出软件' : ''}后重新连接，会重新整理并再次扣费。`
+}
+
+function CredentialStep({ data, view, actions, onView, notify }: Omit<MailSetupProps, 'onLeave'>) {
   const { providerId, mailboxId } = view
   const guide = credentialGuides[providerId]
   const name = mailProviderNames[providerId]
@@ -164,8 +173,9 @@ function CredentialStep({ view, actions, onView, notify }: Omit<MailSetupProps, 
               <button type="button" onClick={() => void paste()}>粘贴</button>
             </span>
           </label>
-          <div id="mail-connect-note" role={error ? 'alert' : undefined} className={error ? 'mail-connect-error' : 'mail-connect-note'}>{error ?? <><Icon name="lock" size={14} />加密保存在本机，断开连接时删除</>}</div>
-          <Button type="submit" variant="primary" disabled={connecting}>{connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />连接中</> : '连接'}</Button>
+          <div id="mail-connect-note" role={error ? 'alert' : undefined} className={error ? 'mail-connect-error' : 'mail-connect-note'}>{error ?? <><Icon name="lock" size={14} />{data.state.sessionOnly ? '当前系统无法加密保存，授权码仅保留到退出软件' : '加密保存在本机，断开连接时删除'}</>}</div>
+          <p id="mail-connect-charge" className="mail-connect-charge">{describeConnectCharge(mailboxId !== undefined, data.state.sessionOnly)}</p>
+          <Button type="submit" variant="primary" disabled={connecting} aria-describedby="mail-connect-charge">{connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />连接中</> : '连接'}</Button>
         </form>
       </div>
     </div>
