@@ -4,12 +4,16 @@
 export { profileSettings } from './local/ProfileSettings'
 
 // 余额充值（recharge）
+export { rechargeSettings } from './billing/RechargeSettings'
 
 // 订阅套餐（subscription）
+export { subscriptionSettings } from './billing/SubscriptionSettings'
 
 // 用量明细（usage）
+export { usageSettings } from './billing/UsageSettings'
 
 // 订单发票（orders）
+export { ordersSettings } from './billing/OrdersSettings'
 
 // API Key（api-keys）
 export { accessSettings } from './local/AccessSettings'

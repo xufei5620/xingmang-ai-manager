@@ -239,7 +239,7 @@ export function HostApp(props: HostAppProps) {
 
   function openSection(section: SettingsSectionId, intent: SettingsIntent | null = null): void {
     if (!findSettingsPage(settingsPages, section)) return notify(pendingFeatureText)
-    if (!hostState.authenticated) return notify('请先登录')
+    if (!hostState.authenticated) return notify(hostState.phase === 'restoring' ? '正在恢复登录，请稍后再试' : '请先登录')
     settingsKey.current += 1
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
@@ -566,7 +566,7 @@ export function HostApp(props: HostAppProps) {
             <AnnouncementPopup
               key={`announcement:${owner ?? 'signed-out'}`}
               announcements={domains.announcements}
-              canRecharge={pages.some(({ id }) => id === 'recharge')}
+              canRecharge={isReady('recharge') || findSettingsPage(settingsPages, 'recharge') !== undefined}
               onRecharge={() => openPage('recharge', 'page')}
             />
           )}

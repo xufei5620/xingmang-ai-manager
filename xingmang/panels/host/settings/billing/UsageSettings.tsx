@@ -1,0 +1,111 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { uiOk } from '../result'
+import type { UsageConversationsPage, UsageRequestsPage, UsageSourceId } from '../../../../core/usage-contract'
+import { addDays, resolveDayRange } from '../../../pages/settings/records/calendar'
+import { UsagePage, type UsageOverviewState, type UsagePageState } from '../../../pages/settings/usage/UsagePage'
+import type { UsageRecordsData } from '../../../pages/settings/usage/UsageRecords'
+import { clearUsageFilter, defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
+import { defineSettingsPage, type HostSettingsProps } from '../define'
+import { settle, useLoaded } from '../use-loaded'
+import { copyText } from './copy'
+import type {} from './domains'
+import { useToday } from './today'
+import { buildUsageQuery } from './usage-query'
+
+type OverviewValue = Pick<Extract<UsageOverviewState, { status: 'ready' }>, 'overview' | 'recent'>
+type RecordsPage = UsageRequestsPage | UsageConversationsPage
+
+const recentCount = 7
+const searchDelayMs = 300
+const defaultState: UsagePageState = { tab: 'overview', range: { preset: 'last-7-days' }, filter: { ...defaultUsageFilter, view: 'requests' }, shareBy: 'source', expandedId: null }
+
+function useDelayed<T>(value: T, milliseconds: number): T {
+  const [delayed, setDelayed] = useState(value)
+  useEffect(() => {
+    const timer = setTimeout(() => setDelayed(value), milliseconds)
+    return () => clearTimeout(timer)
+  }, [value, milliseconds])
+  return delayed
+}
+
+function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
+  const { usage } = domains
+  const today = useToday()
+  const [state, setState] = useState(defaultState)
+  const [earliest, setEarliest] = useState<string | null>(null)
+  const range = resolveDayRange(state.range, today)
+  const from = range?.from ?? earliest ?? addDays(today, -89)
+  const to = range?.to ?? today
+  const span = useMemo(() => ({ from, to }), [from, to])
+
+  const loadOverview = useCallback(async () => {
+    const overview = await usage.getOverview({ span })
+    if (!overview.ok) return overview
+    const query = { span, page: 1, pageSize: recentCount }
+    if (overview.data.capabilities.supportsConversations) {
+      const recent = await usage.listConversations(query)
+      return recent.ok ? uiOk({ overview: overview.data, recent: { conversations: recent.data.conversations } }) : recent
+    }
+    const recent = await usage.listRequests(query)
+    return recent.ok ? uiOk({ overview: overview.data, recent: { requests: recent.data.requests } }) : recent
+  }, [usage, span])
+  const { data: overview, retry: retryOverview } = useLoaded<OverviewValue, string>(loadOverview)
+  const ready = overview.status === 'ready' ? overview.value.overview : null
+  const supportsConversations = ready?.capabilities.supportsConversations ?? false
+  useEffect(() => { if (ready) setEarliest(ready.earliestDay) }, [ready])
+
+  // 用过哪些 AI 只往上加：换个短一点的日期，菜单里的选项不会跟着少。
+  const [sources, setSources] = useState<readonly UsageSourceId[]>([])
+  useEffect(() => {
+    if (ready) setSources((current) => [...new Set([...current, ...ready.bySource.map(({ sourceId }) => sourceId)])])
+  }, [ready])
+
+  const filter = useDelayed(state.filter, state.filter.search === defaultUsageFilter.search ? 0 : searchDelayMs)
+  const listing = state.tab === 'records'
+  const byConversation = supportsConversations && filter.view === 'conversations' && filter.model === null
+  const loadRecords = useCallback(async () => {
+    if (!listing) return uiOk(null)
+    const query = buildUsageQuery(filter, span)
+    return byConversation ? usage.listConversations(query) : usage.listRequests(query)
+  }, [usage, span, filter, listing, byConversation])
+  const { data: records, retry: retryRecords } = useLoaded<RecordsPage | null, string>(loadRecords)
+
+  // 翻页时合计不变，读新一页的这一会儿照旧写着；换了筛选就不知道了。
+  const known = useRef<{ readonly key: string; readonly page: RecordsPage } | null>(null)
+  const totalsKey = JSON.stringify([span, { ...state.filter, page: 1, pageSize: 1 }])
+  const settledFilter = filter === state.filter
+  if (settledFilter && records.status === 'ready' && records.value) known.current = { key: totalsKey, page: records.value }
+  const recordsData: UsageRecordsData = settledFilter && records.status === 'ready' && records.value
+    ? { status: 'ready', page: records.value }
+    : { status: records.status === 'failed' ? 'failed' : 'loading', known: known.current?.key === totalsKey ? known.current.page : null }
+
+  const overviewState: UsageOverviewState = overview.status === 'ready'
+    ? { status: 'ready', overview: overview.value.overview, recent: overview.value.recent }
+    : { status: overview.status }
+
+  async function exportRecords() {
+    const { page: _page, pageSize: _pageSize, ...query } = buildUsageQuery(state.filter, span)
+    const result = await settle(() => usage.exportRecords(query))
+    if (!result.ok) return showToast({ text: result.error.customerMessage })
+    if (result.data.saved) showToast({ text: `已导出 ${result.data.rowCount} 条，文件名 ${result.data.fileName}` })
+  }
+
+  return (
+    <UsagePage
+      state={state}
+      overview={overviewState}
+      records={recordsData}
+      sources={sources}
+      today={today}
+      onStateChange={setState}
+      // “最近使用”就是同一段日期里最新的几条，一定在第一页。
+      onOpenRecord={(id) => setState((current) => ({ ...current, tab: 'records', expandedId: id, filter: { ...clearUsageFilter(current.filter), view: supportsConversations ? 'conversations' : 'requests' } }))}
+      onOpenConversation={() => undefined}
+      onCopy={(text) => copyText(text, showToast)}
+      onExport={() => void exportRecords()}
+      onRetry={state.tab === 'overview' ? retryOverview : () => { retryRecords(); if (overview.status === 'failed') retryOverview() }}
+    />
+  )
+}
+
+export const usageSettings = defineSettingsPage({ section: 'usage', requires: ['usage'], Page: UsageSettings })

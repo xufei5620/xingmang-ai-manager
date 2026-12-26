@@ -33,10 +33,13 @@ export { createTaskRollbackRuntime as taskRollback } from './teamwork'
 export { createAnnouncementsRuntime as announcements } from './announcements'
 
 // 用量（usage）
+export { createUsageRuntime as usage } from './usage'
 
 // 充值付款（payments）
+export { createPaymentsRuntime as payments } from './payments'
 
 // 发票（invoice）
+export { createInvoiceRuntime as invoice } from './invoice'
 
 // 邀请（invites）
 export { createInvitesRuntime as invites } from './invites'

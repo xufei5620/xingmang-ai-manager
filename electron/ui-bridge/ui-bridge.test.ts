@@ -12,6 +12,7 @@ import {
 } from '../../xingmang/core/index'
 // 各领域的接口由用到它的界面自己加，这里要一起读进来才对得上账。
 import type {} from '../../xingmang/panels/host/pages/teamwork/domains'
+import type {} from '../../xingmang/panels/host/settings/billing/domains'
 import type {} from '../../xingmang/panels/host/settings/local/domains'
 import type {} from '../../xingmang/panels/host/settings/storage/domains'
 import type { XingmangUiBridgeApi } from '../../xingmang/panels/host/bridge'

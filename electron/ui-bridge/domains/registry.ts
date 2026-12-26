@@ -34,10 +34,13 @@ export { taskRollbackDomain as taskRollback } from './task-rollback'
 export { announcementsDomain as announcements } from './announcements'
 
 // 用量（usage）
+export { usageDomain as usage } from './usage'
 
 // 充值付款（payments）
+export { paymentsDomain as payments } from './payments'
 
 // 发票（invoice）
+export { invoiceDomain as invoice } from './invoice'
 
 // 邀请（invites）
 export { invitesDomain as invites } from './invites'
