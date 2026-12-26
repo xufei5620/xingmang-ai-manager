@@ -117,6 +117,20 @@ describe('MailApp', () => {
     expect(privacy).toContain('添加关键词')
   })
 
+  it('says what connecting costs right above the button, and that connecting again after a disconnect costs again', () => {
+    const connecting: MailView = { screen: 'setup', step: 'credential', providerId: 'qq', from: 'settings' }
+    function readCharge(view: MailView, change: Partial<MailAppState> = {}): string | undefined {
+      return /aria-describedby="mail-connect-note".*<p id="mail-connect-charge"[^>]*>([^<]+)<\/p><button type="submit"[^>]* aria-describedby="mail-connect-charge">连接<\/button>/.exec(draw(view, { state: { ...mailState, ...change } }))?.[1]
+    }
+    const first = '连接后将整理最近 24 小时的邮件，按实际用量扣费。断开后重新连接，会重新整理并再次扣费。'
+    expect(readCharge(connecting)).toBe(first)
+    expect(readCharge({ ...connecting, from: 'setup' }, { enabled: false, mailboxes: [], reports: [] })).toBe(first)
+    // 不能加密的电脑上，不用点断开，退出以后本机的记录也没了。
+    expect(readCharge(connecting, { sessionOnly: true })).toBe('连接后将整理最近 24 小时的邮件，按实际用量扣费。断开、退出登录或退出软件后重新连接，会重新整理并再次扣费。')
+    // 只是换授权码：以前整理过的还认得出来。
+    expect(readCharge({ ...connecting, mailboxId: 'box-qq' })).toBe('重新连接后，只整理尚未整理的邮件，按实际用量扣费。')
+  })
+
   it('brings back the filled blanks and the unsent sentence of a mail opened again', () => {
     const replyWork = createReplyWorkStore()
     const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }] })
