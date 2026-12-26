@@ -642,7 +642,8 @@ jobs:
           path: dist-orca/main
       - run: npx --no-install playwright install chromium
       - run: npm run typecheck
-      - run: npm test
+      # The other half of `npm test`; its vitest half runs in macos-vitest below.
+      - run: npm run test:scripts && npm run test:browser
       - run: npm run test:mac:free-signing
       - name: Rehearse the release signing keychain on a throwaway certificate
         # publish-release.yml 的 macos-build 挂 environment: release，PR 上从来不跑，
@@ -707,6 +708,64 @@ jobs:
         # starting it can.
         timeout-minutes: 6
         run: node e2e/macos-launch-smoke.mjs
+
+  # The vitest half of `npm test`, which macos-test used to run in front of
+  # everything else it does. On the four green runs of 2026-12-26 it took 17 to
+  # 18 of that job's ~31 minutes, and that job was the pipeline's wall clock.
+  # Dealt to two runners by scripts/vitest-shards.mjs like the Windows sixths,
+  # it needs nothing that is built first, so it starts right after `changes`
+  # while macos-test waits for the Orca bundle. The shards are a partition of
+  # the very files the whole command runs; ci-workflow-config.test.cjs pins
+  # that every one of them is dispatched, and quality-gate that all passed.
+  macos-vitest:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-15
+    # A shard should take about 9 minutes; the slowest whole run on record
+    # (#2481) would put one near 14.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            command: npm run test:vitest -- --shard=1/2
+          - shard: 2
+            command: npm run test:vitest -- --shard=2/2
+    name: macos-vitest (${{ matrix.shard }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org/
+      # 这里不真开星芒，但这些用例原来在 macos-test 里就是断着正式环境跑的，拆出来照旧。
+      - name: Keep the tests off the production servers
+        run: node scripts/ci-block-production-hosts.cjs
+      # Reads the entry macos-test saves on main and never writes one: a second
+      # writer of the same key would only race it.
+      - name: Restore the Electron download macos-test keeps for this version
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/electron
+          key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
+      - name: Install the Electron binary before any test loads it
+        timeout-minutes: 20
+        run: node scripts/ci-ensure-electron-binary.cjs
+      - run: npx --no-install playwright install chromium
+      - name: Run vitest shard ${{ matrix.shard }}
+        run: ${{ matrix.command }}
+      - name: Fail if the test run left files in the working tree
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree is dirty after the test run"
+            git status --porcelain
+            exit 1
+          fi
 
   macos-release-rehearsal:
     needs: [changes, vendor-orca-build]
@@ -954,11 +1013,8 @@ jobs:
           path: ~/.cache/ci-apt-archives
           key: ${{ steps.apt-cache.outputs.cache-primary-key }}
       - run: npm run typecheck
-      # Also the renderer v2 and canvas unit suites: test:vitest's `src`
-      # argument takes in src/renderer-v2 and canvas-v2/src. Separate
-      # test:v2:vitest and test:canvas steps after it ran those 226 files a
-      # second time until #1066.
-      - run: npm test
+      # The other half of `npm test`; its vitest half runs in linux-vitest below.
+      - run: npm run test:scripts && npm run test:browser
       # The renderer v2 browser suites are plain Chromium, so they need no
       # Electron and no display server here. This step and
       # linux-renderer-v2-browser's two shards add up to exactly
@@ -1000,6 +1056,68 @@ jobs:
         # Windows path math evaluated on a POSIX host yields a backslash
         # relative name, which lands as a stray directory in the repository
         # root instead of under the temporary directory it was meant for.
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree is dirty after the test run"
+            git status --porcelain
+            exit 1
+          fi
+
+  # The vitest half of `npm test`, ~12 of linux-test's ~24 minutes on the runs
+  # of 2026-12-26. Beside linux-test instead of inside it, the two finish at
+  # about the same time, so one more runner is enough and the suite needs no
+  # shards here: this is the one place in the matrix where a single process
+  # still runs every file. It takes in the renderer v2 and canvas unit suites
+  # too (test:vitest's `src` argument covers src/renderer-v2 and
+  # canvas-v2/src), so neither gets a step of its own (#1066).
+  linux-vitest:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org/
+      # Reads the entry linux-test saves on main and never writes one.
+      - name: Restore the Electron download linux-test keeps for this version
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/electron
+          key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
+      - name: Install the Electron binary before any test loads it
+        timeout-minutes: 20
+        run: node scripts/ci-ensure-electron-binary.cjs
+      - run: npx --no-install playwright install chromium
+      # Reads the apt download cache linux-test writes on main.
+      - name: Name the apt download cache after this runner image
+        id: apt-image
+        run: |
+          echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore the apt downloads for Chromium's system libraries
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ci-apt-archives
+          key: chromium-apt-${{ runner.arch }}-${{ steps.apt-image.outputs.os }}-${{ steps.apt-image.outputs.version }}-${{ hashFiles('node_modules/playwright-core/package.json') }}
+          restore-keys: chromium-apt-${{ runner.arch }}-${{ steps.apt-image.outputs.os }}-
+      - name: Install Chromium's system libraries
+        # Same bounded installer as linux-test, for the same reasons (#653,
+        # and the slow mirror of 2026-10-26).
+        timeout-minutes: 18
+        run: |
+          printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
+            'APT::Keep-Downloaded-Packages "true";' \
+            | sudo tee /etc/apt/apt.conf.d/99ci-network-timeouts > /dev/null
+          CI_APT_DEB_CACHE_DIR="$HOME/.cache/ci-apt-archives" bash scripts/ci-install-chromium-deps.sh
+      - run: npm run test:vitest
+      - name: Fail if the test run left files in the working tree
         shell: bash
         run: |
           if [ -n "$(git status --porcelain)" ]; then
@@ -1424,7 +1542,7 @@ jobs:
 
   quality-gate:
     if: always()
-    needs: [changes, test, macos-test, macos-release-rehearsal, macos-intel, linux-test, linux-renderer-v2-browser, linux-package, audit, cli-config-smoke, cli-relay-probe, upgrade-smoke, uninstall-smoke, secret-scan, vendor-canvas-build, vendor-orca-build, vendor-orca-test]
+    needs: [changes, test, macos-test, macos-vitest, macos-release-rehearsal, macos-intel, linux-test, linux-vitest, linux-renderer-v2-browser, linux-package, audit, cli-config-smoke, cli-relay-probe, upgrade-smoke, uninstall-smoke, secret-scan, vendor-canvas-build, vendor-orca-build, vendor-orca-test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1437,7 +1555,7 @@ jobs:
           const code = jobs.changes.outputs.code
           if (jobs.changes.result !== 'success' || !['true', 'false'].includes(code)) process.exit(1)
           const expected = code === 'true' ? 'success' : 'skipped'
-          if (['macos-test', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'].some(name => jobs[name].result !== expected)) process.exit(1)
+          if (['macos-test', 'macos-vitest', 'linux-test', 'linux-vitest', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'].some(name => jobs[name].result !== expected)) process.exit(1)
           // The two packaging-only macOS jobs follow their own output, which
           // can only be true where code is. Whichever it says, they must have
           // done exactly that: a skip where they were due is a failure.
