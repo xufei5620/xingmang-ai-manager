@@ -53,6 +53,11 @@ export function HostCrashPage({ search }: { search: string }) {
     return () => { current = false; unsubscribe?.() }
   }, [bridge])
 
+  // 从托盘叫回来时主进程等着这一声；不说的话它当成没加载出来，每次点回窗口都会重来一遍。
+  useEffect(() => {
+    if (info) void bridge?.window.reportReady({ busy: false, work: [] }).catch(() => undefined)
+  }, [bridge, info])
+
   // 有没有二维码决定一开始停在哪一步，要先问到再画。
   if (!info) return <div className="xm-app" data-theme={theme} />
   return (

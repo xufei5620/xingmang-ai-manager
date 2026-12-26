@@ -69,6 +69,15 @@ describe('chat session on the home page', () => {
     expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'sending' })
   })
 
+  it('keeps what was typed while the conversation was being created', async () => {
+    const { session } = await open()
+    session.setHomeText('整理订单')
+    const sending = session.sendFromHome()
+    session.setHomeText('整理订单，还有发票')
+    await sending
+    expect(session.getState().homeText).toBe('整理订单，还有发票')
+  })
+
   it('keeps the words when the conversation could not be created', async () => {
     const { session, sent, notes, createConversation } = await open()
     createConversation.mockResolvedValue(uiErr('TOOL_NOT_INSTALLED', '尚未安装 Codex'))
@@ -206,6 +215,66 @@ describe('chat session in a conversation', () => {
     session.send('talk-1')
     await settle()
     expect(view('talk-1')).toMatchObject({ text: '你好', outgoing: undefined })
+  })
+
+  for (const stopAnswersFirst of [true, false]) {
+    it(`can send again after a stop that came before the turn was recorded, with the ${stopAnswersFirst ? 'stop' : 'send'} answering first`, async () => {
+      let answerStop!: () => void
+      let answerSend!: () => void
+      const stopTurn = vi.fn(() => new Promise<never>((resolve) => { answerStop = () => resolve(uiOk({ stopped: true }) as never) }))
+      const { session, sent, sendMessage, view } = await openTalk({ stopTurn })
+      sendMessage.mockImplementationOnce(() => new Promise((resolve) => { answerSend = () => resolve(uiErr('TURN_NOT_RUNNING', '')) }))
+      session.setText('talk-1', '你好')
+      session.send('talk-1')
+      void session.stop('talk-1')
+      expect(view('talk-1')?.detail?.runState).toBe('stopping')
+      const answers = stopAnswersFirst ? [answerStop, answerSend] : [answerSend, answerStop]
+      for (const answer of answers) {
+        answer()
+        await settle()
+      }
+      expect(view('talk-1')).toMatchObject({ text: '你好', outgoing: undefined, detail: { runState: 'idle' } })
+      session.send('talk-1')
+      expect(sent).toHaveLength(2)
+    })
+  }
+
+  it('gives the stop button back when the stop itself failed and the talk could not be read again', async () => {
+    const { session, stored, start, view } = await openTalk({ stopTurn: async () => uiErr('NETWORK_ERROR', '停止失败') as never })
+    session.setText('talk-1', '你好')
+    session.send('talk-1')
+    start('talk-1', 'turn-1', '你好')
+    await settle()
+    stored.clear()
+    await session.stop('talk-1')
+    expect(view('talk-1')?.detail?.runState).toBe('running')
+  })
+
+  it('does not take an earlier message with the same words for the one it is unsure about', async () => {
+    const { session, sendMessage, stored, view } = await openTalk()
+    stored.set('talk-1', createFakeConversation('talk-1', { messages: [createFakeMessage('m1', 'turn-1', 'user', '继续')] }))
+    await session.reload('talk-1')
+    sendMessage.mockResolvedValue(uiErr('BACKEND_GUARD_BLOCKED', ''))
+    session.say('talk-1', '继续')
+    await settle()
+    expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'blocked', code: 'BACKEND_GUARD_BLOCKED' })
+  })
+
+  it('knows whether words are still waiting to be sent', async () => {
+    const { session, sendMessage } = await openTalk()
+    expect(session.hasUnsentWords()).toBe(false)
+    session.setText('talk-1', '你好')
+    expect(session.hasUnsentWords()).toBe(true)
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', ''))
+    session.send('talk-1')
+    await settle()
+    expect(session.hasUnsentWords()).toBe(true)
+    session.signIn('xm:8')
+    expect(session.hasUnsentWords()).toBe(false)
+    session.setHomeText('首页')
+    expect(session.hasUnsentWords()).toBe(true)
+    session.setHomeText('')
+    expect(session.hasUnsentWords()).toBe(false)
   })
 
   it('answers an approval once and lets the customer try again when it was not taken', async () => {
