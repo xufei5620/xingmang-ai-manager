@@ -98,9 +98,9 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
       decoded.set(bytes.toString('base64'), { width, height, rgba })
       return bytes
     },
-    /** 没有在做的了。 */
+    /** 没有在做的了。每一步都真的写盘，慢的机器上几轮下来要十几秒。 */
     async idle(host: { activeCount(): number }) {
-      await vi.waitFor(() => { if (host.activeCount()) throw new Error('still working') }, { timeout: 10_000, interval: 10 })
+      await vi.waitFor(() => { if (host.activeCount()) throw new Error('still working') }, { timeout: 25_000, interval: 10 })
     },
   }
 }
