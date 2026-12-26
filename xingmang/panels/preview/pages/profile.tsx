@@ -73,7 +73,7 @@ function ProfilePreview({ data, context }: { data: ProfileScene; context: Previe
         devices={devices}
         rememberPassword={remember}
         onRename={async (next) => {
-          await wait(120)
+          await wait(600)
           setName(next)
           context.notify({ text: '昵称已修改' })
           return { ok: true }
