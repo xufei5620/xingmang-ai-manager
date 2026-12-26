@@ -140,6 +140,7 @@
 ### AI 服务（聊天、生图、生视频，与 CLI 共用同一账号额度）
 - `ai-chat-protocol.ts` — AI 请求的协议层：端点（`/v1/chat/completions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos`）、各种上限、型号能力表 `resolveAiModelCapability` 与请求体构造；聊天、生图、生视频、画布指纹和执行器都依赖它
 - `ai-chat-service.ts` — 主进程的流式聊天：连接、空闲、总时长三道超时（长思考模型几分钟不出字也不截断，Q43），事件/输出/响应体都有字节上限，按窗口限并发；附图在主进程按账号读回转成 data URI；`completeOnce` 供画布文本节点和视频剪辑页的分镜用，没有窗口、不进并发表，但 `cancelAll`（换账号、退出登录）照样停它。Key 经 `chat-credential-coordinator.ts` 拿，渲染层只发"请求"
+- `unattended-model/` — 没人看着时直接请求一次模型（Bot、每日邮件用）：不带工具、不自动重发，失败分「确定没发出去」「对方拒绝」「结果不明」三种；`families.ts` 按型号系列挑分组和型号，该用的分组没读到就停下，不换别的。
 - `ai-answer-cut-off.ts` — 回答没写完就停了（到了长度上限 / 被内容审核拦下）的判定：`resolveAnswerCutOff` 认 `finish_reason`，流式聊天把它放进 `complete` 事件的 `cutOff`、聊天页在回答下方提示；`completeOnce` 碰到就抛 `AiAnswerCutOffError`，不把半截当整段交给画布节点和分镜（D10）
 - `ai-image-service.ts` — 生图与改图（multipart `/v1/images/edits`）：用有界队列限并发、可取消，响应体有上限；发请求前先试写保存位置，写不进就在扣费之前停下
 - `ai-image-model-catalog.ts` / `ai-image-download-messages.ts` — 图片模型能力位与系列/别名目录、生图扣费后下载失败的统一中文提示（均零依赖，渲染层值导入，I6）
