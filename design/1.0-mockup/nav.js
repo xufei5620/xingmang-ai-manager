@@ -2,7 +2,7 @@
 // 1 侧栏是切换，不加层；页面里的链接是进入，加一层，返回按钮写着回到哪里，回去时位置、筛选、没发的字都在。
 // 2 设置和弹窗盖在页面上，关一次只关最上面一层，下面原样还在。
 // 3 从设置、弹窗里点去别的页，返回时那个窗口一起回来。
-const L1P=/^(home|project|apps|inspo|auto|skill|tools)$/,SYSP=/^(login|desk|deskcu|crash)$/
+const L1P=/^(home|project|apps|inspo|auto|skill|tools)$/,SYSP=/^(login|desk|deskcu|crash|broke)$/
 // 离开它去别的页、回来时要重新打开的弹窗
 const RPOP=/^(aed|tl|ig|pdet|cs)$/
 const popn=o=>({aed:()=>S.ae?.i==null?'新建任务':'编辑任务',tl:()=>tnn(S.tl),ig:()=>'灵感详情',pdet:()=>/^s_/.test(S.pd)?'技能详情':'插件详情',cs:()=>'联系客服'})[o]()
@@ -18,7 +18,7 @@ const trim=(n,p)=>{for(let x=n;x;x=x.fr)if(same(x,p))return x.fr;return n}
 // 侧栏里那几页平时不需要返回；从应用、设置或弹窗里过来的，左上角留一个
 const bkpl=()=>L1P.test(S.page)&&!!S.fr
 function track(p){const c=S.page,ca=apk(c),pa=apk(p),ov=S.set||RPOP.test(S.pop)
- if(p=='desk'||c=='crash'||p=='crash')return
+ if(p=='desk'||/^(crash|broke)$/.test(c)||/^(crash|broke)$/.test(p))return
  if(p=='login'){S.fr=S.si.add?here():null;return} if(c=='login'){S.fr=null;return}
  if(ca&&ca==pa)return
  if(L1P.test(p)){S.fr=ca||!S.sd&&(ov||!L1P.test(c))?here():L1P.test(c)&&S.fr&&!same(S.fr,p)?S.fr:null;return}

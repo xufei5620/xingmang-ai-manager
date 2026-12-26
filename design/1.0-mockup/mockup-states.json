@@ -55,6 +55,34 @@
     "page": "home",
     "script": "doit(\"gs:balr\");S.gs=\"balr\""
   },
+  "界面出错1_加载失败": {
+    "page": "broke",
+    "script": "doit(\"bfs:1\")"
+  },
+  "界面出错2_再次失败": {
+    "page": "broke",
+    "script": "doit(\"bfs:2\")"
+  },
+  "界面出错3_报告已保存": {
+    "page": "broke",
+    "script": "doit(\"bfs:6\")"
+  },
+  "界面出错4_试用包": {
+    "page": "broke",
+    "script": "doit(\"bfs:3\")"
+  },
+  "界面出错5_试用包_再次失败": {
+    "page": "broke",
+    "script": "doit(\"bfs:4\")"
+  },
+  "界面出错6_试用包_确认切换": {
+    "page": "broke",
+    "script": "doit(\"bfs:5\")"
+  },
+  "界面出错_深色": {
+    "page": "broke",
+    "script": "S.theme='dark';doit(\"bfs:2\")"
+  },
   "首页_深色": {
     "page": "home",
     "script": "S.theme='dark'"

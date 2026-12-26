@@ -99,6 +99,18 @@ const GS={net:['wifi-off','网络已断开','正在重新连接','检测','ckgo'
 const gsc=()=>{const g=GS[S.gs];return g?`<div class="r gsc ${S.gs}" data-k="gsc" ${apk(S.page)?`role="button" tabindex="0" ${act(g[4])}`:'role="status"'} data-tip="${g[1]}，${g[3]}">${I(g[0],19)}<span class="g"><b>${g[1]}</b><small>${g[2]}</small></span><button ${act(g[4])}>${g[3]}</button></div>`:NO}
 O.relog=()=>mod('sm lft','重新登录',`<div class="r" style="gap:13px">${uav(46)}<div class="g"><h2>登录已过期</h2><span class="m s">${S.mi.e}</span></div></div><div style="height:20px"></div>${lab('密码',lk('忘记密码？',act('rlf')))}${fld('rlp','lock',{pw:1,l:'密码',bad:S.rle})}<div class="serr err" role="alert">${S.rle||''}</div><p class="m3 s" style="margin:-4px 2px 0">当前页面与未发送的内容会保留</p>${mft(`<button class="b g" ${act('rlo')}>切换账号</button><button class="b p g" ${act('rly')}>登录</button>`)}`,'!')
 P.crash=()=>shell(`<div class="c" style="height:100%;align-items:center;justify-content:center;gap:6px"><img src="img/bird_empty.png" height="190" alt=""><h1 style="font-size:24px;margin-top:14px">页面加载失败</h1><p class="m">正在进行的任务不受影响</p><div class="r" style="gap:8px;margin-top:20px"><button class="b p" style="height:42px;padding:0 24px" ${act('crr')}>${I('refresh-cw',16)}重新加载</button><button class="b" style="height:42px;padding:0 20px" ${act('brand')}>返回首页</button><button class="b q" style="height:42px" ${act('cs:crash')}>联系客服</button></div></div>`)
+// 整个界面都画不出来：左侧栏也没了，窗口里只剩这一页。它不靠别的页面，自己画窗口按钮、自己放客服二维码
+// n 第几次失败，t 试用包（能切回经典界面），q 看二维码，c 确认切换，b 正在重新加载，d 报告已存好
+S.brk={n:1,t:0,q:0,c:0,b:0,d:0}
+const BRS={1:['首次',{}],2:['再次失败',{n:2,q:1}],3:['试用包',{t:1}],4:['试用包再次失败',{n:2,t:1}],5:['确认切换',{t:1,c:1}],6:['报告已保存',{n:2,q:1,d:1}]}
+P.broke=()=>{const o=S.brk,n=2,B=(a,t,p='',i='')=>`<button class="b ${p}" style="height:42px;padding:0 ${p=='q'?14:22}px" ${act(a)} ${o.b?'disabled':''}>${i?I(i,16):''}${t}</button>`
+ const re=p=>o.b?`<button class="b ${p}" style="height:42px;padding:0 22px" disabled><span class="spin">${I('loader-circle',16)}</span>正在重新加载</button>`:B('bfr','重新加载',p,'refresh-cw')
+ const [h,t,b]=o.c?['切回经典界面',`需要重新启动，${n} 个正在进行的任务将停止`,B('bfc:0','取消')+B('bfgo','切回并重新启动','p')]
+  :o.q?[o.n>1?'界面仍无法加载':'界面加载失败',o.d?'诊断报告已保存到“下载”文件夹，扫码后发送给客服':'微信扫码联系客服，并附上诊断报告',(o.d?B('bfd','打开文件夹','p','folder-open'):B('bfx','导出诊断报告','p','download'))+re('')+(o.t?B('bfc:1','切回经典界面'):'')]
+  :o.n>1&&o.t?['界面仍无法加载','可切回经典界面继续使用',B('bfc:1','切回经典界面','p')+re('')+B('bfq','联系客服','q')]
+  :['界面加载失败','正在进行的任务不受影响',re('p')+(o.t?B('bfc:1','切回经典界面'):'')+B('bfq','联系客服','q')]
+ return `<div class="a r brm"><img src="br/symbol-${S.theme=='dark'?'dark':'standard'}.svg" height="42" alt=""><img src="br/wordmark-${S.theme=='dark'?'white':'navy'}.svg" height="32" alt="星芒 AI"></div>${win()}<div class="brk" role="alert" data-k="brk"><div class="brp">${o.q&&!o.c?`<img class="brq" src="img/cs_qr.svg" width="176" height="176" alt="客服二维码">`:'<img src="img/bird_empty.png" height="190" alt="">'}</div><h1>${h}</h1><p class="m">${t}</p><div class="r" style="gap:8px;margin-top:20px">${b}</div></div>`}
+const bkalt=()=>altx('界面出错',Object.entries(BRS).map(([k,[t]])=>[k,t,'bfs:'+k]),'','left:720px;top:auto;bottom:16px')
 
 // ---------- 对话和画布的重命名、置顶、删除 ----------
 VW.hm=196;VT.hm='';VX.hm=()=>{const id=S.dd.k.split(':')[1],p=S.hpin[id];return `<button class="mr" ${act('hrn:'+id)}>${I('pencil',17)}重命名</button><button class="mr" ${act('hpin:'+id)}>${I(p?'pin-off':'pin',17)}${p?'取消置顶':'置顶'}</button><button class="mr" ${act('hexp:'+id)}>${I('download',17)}导出对话</button><div class="hr"></div><button class="mr d" ${act('hdel:'+id)}>${I('trash-2',17)}删除</button>`}
@@ -153,7 +165,9 @@ function flowAct(a){const [v,k,n]=a.split(':'),D=()=>{draw();return 1},P0=(p,f)=
  if(a=='unin'){S.un={d:0,t:0};return P0('unin')} if(v=='und'){S.un[k]=!S.un[k];return D()} if(a=='uny'){return flowAct('qexit')}
  if(a=='delac'){S.da={ok:0,er:''};S.pt.dap='';return P0('delac')} if(a=='dac'){S.da.ok=!S.da.ok;return D()} if(a=='day'){const p=plen(S.pt.dap);if(p<8){S.da.er=p?'当前密码错误':'请输入当前密码';S.fo='#dap';return D()}S.pop='';S.set='';to('login');toast('账号已注销');return 1}
  // 状况
- if(v=='gs'){f1off();S.gs='';S.balx='';S.balp=0;if(k=='exp0'){S.rle='';S.pt.rlp='';draw();return P0('relog','#rlp')}if(k=='crash'){to('crash');return 1}if(k=='fresh')return f1go();if(k=='up')return f1up();S.gs=k||'';if(k=='low')S.balx='0.86';if(k=='mnt')S.svc='mnt';else S.svc='';return D()}
+ if(v=='gs'){f1off();S.gs='';S.balx='';S.balp=0;if(k=='exp0'){S.rle='';S.pt.rlp='';draw();return P0('relog','#rlp')}if(k=='crash'){to('crash');return 1}if(k=='broke'){S.brk={n:1,t:0,q:0,c:0,b:0,d:0};to('broke');return 1}if(k=='fresh')return f1go();if(k=='up')return f1up();S.gs=k||'';if(k=='low')S.balx='0.86';if(k=='mnt')S.svc='mnt';else S.svc='';return D()}
+ if(v=='bfs'){S.brk={n:1,t:0,q:0,c:0,b:0,d:0,...BRS[k][1]};return D()} if(v=='bfc'){S.brk.c=+k;return D()} if(a=='bfq'){S.brk.q=1;return D()} if(a=='bfx'){S.brk.d=1;return D()} if(a=='bfd')return 1
+ if(a=='bfgo'){to('home');return 1} if(a=='bfr'){S.brk.b=1;D();setTimeout(()=>{if(S.page!='broke'||!S.brk.b)return;if(S.brk.n>1){S.brk={n:1,t:0,q:0,c:0,b:0,d:0};to('home')}else{S.brk={...S.brk,b:0,n:2,q:S.brk.t?0:1};draw()}},900);return 1}
  if(a=='ghelp'){to('help');return 1} if(a=='rly'){const p=plen(S.pt.rlp);if(p<8){S.rle=p?'密码错误':'请输入密码';S.fo='#rlp';return D()}S.rle='';S.pop='';draw();toast('已重新登录');return 1} if(a=='rlf'){S.pop='';to('login');return meAct('sfp')} if(a=='rlo'){S.pop='';to('login');return 1} if(a=='crr'){to('home');return 1}
  // 对话、画布、素材
  if(v=='hrn'){S.hrn=k;S.dd=null;S.fo='#hrn';return D()} if(v=='hpin'){S.hpin[k]=!S.hpin[k];S.dd=null;return D()} if(v=='hexp'){S.dd=null;draw();toast(`${PD[k].t} 已导出到“下载”文件夹|打开`);return 1} if(v=='hdel'){S.hdel[k]=1;S.dd=null;draw();S.back=()=>delete S.hdel[k];toast(`${PD[k].t} 已删除|撤销`);return 1}
@@ -183,7 +197,7 @@ stage.addEventListener('focusout',e=>{if(e.target.id=='hrn'&&S.hrn)setTimeout(()
 const altx=(t,L,on,x='')=>`<div class="alt" style="${x}"><span>${t}</span>${L.map(([k,n,a])=>`<button class="${on==k?'on':''}" style="width:auto;padding:0 10px" ${act(a)}>${n}</button>`).join('')}</div>`
 const pyalt=()=>altx('付款',[['wait','等待支付','pys:wait'],['ok','支付成功','pys:ok'],['late','未到账','pys:late'],['err','失败','pys:err']],S.py0.st,'left:720px;top:auto;bottom:8px;z-index:60')
 const veralt=()=>altx('更新',[['','可更新','uvs:'],['down','下载中','uvs:down'],['ready','待重启','uvs:ready'],['bad','失败','uvs:bad'],['must','必须更新','uvs:must'],['ok','已最新','uvs:ok']],S.upd?S.uv.s:'ok','left:720px;top:auto;bottom:6px;z-index:40')
-const gsalt=()=>altx('状况',[['','正常','gs:'],['net','断网','gs:net'],['mnt','维护','gs:mnt'],['low','余额不足','gs:low'],['balr','余额读取中','gs:balr'],['nob','余额读取失败','gs:nob'],['fresh','新用户','gs:fresh'],['up','旧版升级','gs:up'],['exp0','登录过期','gs:exp0'],['crash','页面出错','gs:crash']],S.gs||(S.fresh?'fresh':S.upg?'up':balv()<1?'low':''),'top:auto;bottom:92px')
+const gsalt=()=>altx('状况',[['','正常','gs:'],['net','断网','gs:net'],['mnt','维护','gs:mnt'],['low','余额不足','gs:low'],['balr','余额读取中','gs:balr'],['nob','余额读取失败','gs:nob'],['fresh','新用户','gs:fresh'],['up','旧版升级','gs:up'],['exp0','登录过期','gs:exp0'],['crash','页面出错','gs:crash'],['broke','界面出错','gs:broke']],S.gs||(S.fresh?'fresh':S.upg?'up':balv()<1?'low':''),'top:auto;bottom:92px')
 // 首页要演示的情况多，平时收成一个小按钮，免得挡住画面
 const hmalt=()=>S.alx?gsalt()+alt()+altb()+`<div class="alt altq"><button ${act('alx')}>收起</button></div>`:`<div class="alt altq"><button ${act('alx')}>演示其他情况</button><button ${act('chfw')}>${S.fw?'全部开放':'先开放时'}</button></div>`
 const svalt=()=>altx('服务状态',[['','正常','svc:'],['img','图片较慢','svc:img'],['mnt','维护中','svc:mnt']],S.svc,'top:auto;bottom:4px;z-index:21')
