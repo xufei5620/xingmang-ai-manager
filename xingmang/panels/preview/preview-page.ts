@@ -1,14 +1,17 @@
 import type { ReactNode } from 'react'
 import type { OpenFeatures } from '../app/features'
-import type { DesktopPlatform, SidebarAccount, SidebarNotice } from '../app/types'
+import type { DesktopPlatform, SidebarAccount, SidebarNotice, SidebarProps } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { ComposerAttachment, HeroScene, VoiceInputState } from '../pages/home/types'
+import type { BackTarget } from '../ui/BackButton'
 import type { ToastMessage, useToast } from '../ui/Toast'
 
 /** 外壳这一层的样子，每一页的画面都能用。 */
 export interface ShellLook {
   theme?: 'light' | 'dark'
   account?: SidebarAccount
+  /** 左侧栏各入口的待处理件数，界面稿里有数字的那几张才写，数字在 `fixtures/shell.ts` 的 `sampleCounts`。 */
+  counts?: SidebarProps['counts']
   notice?: SidebarNotice
   /** 不写就是全部开放。 */
   openFeatures?: OpenFeatures
@@ -44,6 +47,8 @@ export interface PreviewContext {
   notYet(): void
   /** 去别的页面，用那一页的 `id`；还没做就提示一句。 */
   goTo(pageId: string): void
+  /** 交给 `PageHeader` 或 `AppLayout`，写着回到哪里。 */
+  back: BackTarget
   /** 设置和盖在上面的页面用它关掉自己。 */
   close(): void
 }

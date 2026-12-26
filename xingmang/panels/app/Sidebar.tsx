@@ -8,10 +8,11 @@ import { AppTile } from '../ui/AppTile'
 import { classNames } from '../ui/class-names'
 import { Button, IconButton } from '../ui/controls'
 import { Icon } from '../ui/Icon'
+import { CountBadge } from '../ui/marks'
 import { formatBalance } from './balance'
-import { isPageOpen } from './features'
+import { isPageOpen, type SidebarPageId } from './features'
 import { useSidebarTooltip } from './use-sidebar-tooltip'
-import type { SidebarNotice, SidebarProps } from './types'
+import type { SidebarEntry, SidebarNotice, SidebarProps } from './types'
 
 interface SidebarRefs {
   accountRef?: RefObject<HTMLButtonElement | null>
@@ -47,6 +48,8 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const dark = theme === 'dark'
   const balance = formatBalance(account.balance)
   const balanceLow = account.balance !== null && account.balanceLow
+  const countOf = (id: SidebarPageId) => props.counts?.[id] ?? 0
+  const describeEntry = ({ id, label }: SidebarEntry) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
   const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
   return (
     <aside className={classNames('xm-sidebar', collapsed && 'collapsed')} {...tooltip.handlers}>
@@ -66,11 +69,11 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
               type="button"
               className="xm-nav-item"
               aria-current={entry.id === activeId ? 'page' : undefined}
-              aria-label={entry.label}
+              aria-label={describeEntry(entry)}
               data-tip={entry.label}
               onClick={() => props.onNavigate(entry.id)}
             >
-              <Icon name={entry.icon} /><span className="xm-nav-label">{entry.label}</span>
+              <Icon name={entry.icon} /><span className="xm-nav-label">{entry.label}</span>{countOf(entry.id) > 0 && <CountBadge count={countOf(entry.id)} />}
             </button>
           ))}
         </nav>
@@ -84,11 +87,11 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
                   type="button"
                   className="xm-nav-item app"
                   aria-current={app.id === activeId ? 'page' : undefined}
-                  aria-label={app.label}
+                  aria-label={describeEntry(app)}
                   data-tip={app.label}
                   onClick={() => props.onNavigate(app.id)}
                 >
-                  <AppTile icon={app.icon} background={app.background} size={30} /><span className="xm-nav-label">{app.label}</span>
+                  <AppTile icon={app.icon} background={app.background} size={30} /><span className="xm-nav-label">{app.label}</span>{countOf(app.id) > 0 && <CountBadge count={countOf(app.id)} />}
                 </button>
               ))}
             </nav>

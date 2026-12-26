@@ -40,6 +40,8 @@ export interface SidebarProps {
   entries: ReadonlyArray<SidebarEntry>
   apps: ReadonlyArray<SidebarApp>
   account: SidebarAccount
+  /** 各入口右边的待处理件数，没有的不写。 */
+  counts?: Readonly<Partial<Record<SidebarPageId, number>>>
   activeId: string
   collapsed: boolean
   theme: 'light' | 'dark'

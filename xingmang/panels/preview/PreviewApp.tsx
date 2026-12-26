@@ -4,6 +4,8 @@ import { AnnouncementDialog } from '../app/AnnouncementDialog'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
+import { sidebarApps } from '../app/navigation'
+import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
 import { settingsSectionIds } from '../app/settings'
@@ -11,7 +13,7 @@ import { SettingsDialog } from '../app/SettingsDialog'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
-import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
+import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarEntries } from '../fixtures/shell'
 import { allFeatures } from '../fixtures/open-features'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
@@ -72,7 +74,8 @@ export function PreviewApp() {
 
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(scenario.theme ?? 'light')
   const [panel, setPanel] = useState(scenario.panel)
-  const [activeId, setActiveId] = useState(scenario.place === 'main' && scenario.pageId ? scenario.pageId : 'home')
+  const [trail, setTrail] = useState(() => switchPage(scenario.place === 'main' && scenario.pageId ? scenario.pageId : 'home'))
+  const activeId = trail.current
   const [overId, setOverId] = useState(scenario.place === 'over' || scenario.place === 'settings' ? scenario.pageId : undefined)
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
@@ -90,12 +93,12 @@ export function PreviewApp() {
   const [voice, setVoice] = useState<VoiceInputState>(scenario.voice ?? { status: 'needs-download', sizeLabel: '241 MB' })
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
   const notYet = () => showToast({ text: '这一步还没做' })
-  function goTo(id: string) {
+  function goTo(id: string, from: 'page' | 'sidebar' = 'page') {
     const place = findPreviewPage(id)?.place
     if (place === 'over' || place === 'settings') setOverId(id)
     else if (place === 'main' || (place === undefined && searchEntries.some((entry) => entry.id === id))) {
       setOverId(undefined)
-      setActiveId(id)
+      setTrail((current) => from === 'sidebar' ? switchPage(id) : enterPage(current, id))
     } else notYet()
   }
   const accountRef = useRef<HTMLButtonElement>(null)
@@ -180,8 +183,10 @@ export function PreviewApp() {
   const pageLabel = searchEntries.find(({ id }) => id === activeId)?.label ?? ''
   const openFromSearch = (id: string) => {
     closeDialog()
-    goTo(id)
+    goTo(id, 'sidebar')
   }
+  const goBack = () => setTrail(leavePage)
+  const highlightId = findPreviewPage(activeId)?.highlightId ?? activeId
 
   const context: PreviewContext = {
     platform,
@@ -193,6 +198,7 @@ export function PreviewApp() {
     notify: showToast,
     notYet,
     goTo,
+    back: { label: describePage(pageBehind(trail)), shortcut: platform === 'macos' ? '⌘[' : 'Alt ←', onBack: goBack },
     close: () => setOverId(undefined),
   }
 
@@ -210,6 +216,8 @@ export function PreviewApp() {
     <AppShell
       platform={platform}
       theme={theme}
+      insideApp={sidebarApps.some(({ id }) => id === highlightId)}
+      onBack={activeId === 'home' ? undefined : goBack}
       overHero={!pageFailed && activeId === 'home'}
       windowActions={host}
       accountRef={accountRef}
@@ -221,11 +229,12 @@ export function PreviewApp() {
         entries: sidebarEntries,
         apps: sidebarApps,
         account,
-        activeId: pageFailed ? '' : findPreviewPage(activeId)?.highlightId ?? activeId,
+        activeId: pageFailed ? '' : highlightId,
+        counts: scenario.counts,
         notice: scenario.notice,
         openPanel: panel,
-        onNavigate: goTo,
-        onBrand: () => goTo('home'),
+        onNavigate: (id) => goTo(id, 'sidebar'),
+        onBrand: () => goTo('home', 'sidebar'),
         onSearch: () => setDialog('search'),
         onRecharge: () => goTo('recharge'),
         onReloadBalance: () => setBalanceReload('loading'),

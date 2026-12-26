@@ -76,7 +76,12 @@
 .xm-notice small { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
 .xm-notice > button { height: 30px; padding: 0 10px; border-radius: 9px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); font-size: 13px; font-weight: 500; color: var(--ink); white-space: nowrap; flex: none; }
 
+.xm-sidebar .xm-nav-item { position: relative; }
+.xm-sidebar .xm-nav-item > .xm-nav-label:has(+ .xm-count) { flex: 1; }
+
 /* 收成图标 */
+.collapsed .xm-count { position: absolute; left: 25px; top: 1px; min-width: 17px; height: 17px; line-height: 17px; padding: 0 4px; font-size: 11px; background: #f0bd55; color: #3d2a05; box-shadow: 0 0 0 2px #e7eef8; }
+.xm-app[data-theme='dark'] .collapsed .xm-count { box-shadow: 0 0 0 2px #101a2c; }
 .xm-sidebar.collapsed { width: 68px; }
 .collapsed :is(.xm-nav-label, .xm-wordmark, .xm-brand-row > .xm-icon-button, .xm-sidebar-heading span) { opacity: 0; visibility: hidden; transition: opacity .1s; }
 .collapsed .xm-brand-row { padding: 0; }
