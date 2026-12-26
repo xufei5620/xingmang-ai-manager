@@ -187,6 +187,18 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(fs.readFileSync(path.join(f.project, 'made.txt'), 'utf8')).toBe('hello\n')
       })
 
+      it.runIf(provider === 'codex')('names a file that Codex may only change after a yes', async () => {
+        const f = await start(provider, [{ text: '改一个', patch: '*** Begin Patch\n*** Add File: .codex/made.txt\n+hello\n*** End Patch\n' }, { text: '改好了' }])
+        fs.mkdirSync(path.join(f.project, '.codex'))
+        const id = await f.create()
+        await f.send(id)
+        const { request, result } = await f.answer(id, 'allow-once')
+        expect(request).toMatchObject({ kind: 'permission', approval: { complete: true, files: [{ displayName: expect.stringContaining('made.txt') }] } })
+        expect(result.ok).toBe(true)
+        await f.idle()
+        expect(fs.readFileSync(path.join(f.project, '.codex', 'made.txt'), 'utf8')).toBe('hello\n')
+      })
+
       it('stops, and asks nothing more of the site', async () => {
         const f = await start(provider, [{ text: '说到一半', hang: true }])
         const id = await f.create()
