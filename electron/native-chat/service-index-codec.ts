@@ -1,0 +1,207 @@
+import { createHash } from 'node:crypto'
+import { isRecord } from '../input-guards'
+import { redactSecretPatterns } from '../redaction-patterns'
+import { CHAT_INTERACTION_MODES, CHAT_PERMISSION_MODES, CHAT_TURN_STOP_REASONS } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import type { NativeChatIndex, ServiceProviderId } from './service-model'
+
+export const nativeChatIndexLimits = Object.freeze({
+  bytes: 4 * 1024 * 1024, conversations: 2_000, receipts: 10_000,
+  id: 256, requestId: 64, title: 256, label: 256, model: 256, effort: 64, projectPath: 4096,
+})
+
+const messages = {
+  invalid: '对话记录有误或不属于当前账号，请先核对。',
+  limit: '对话记录超过本机保存上限，请先整理记录。',
+  changed: '对话记录已变化，请重新打开后再试。',
+  storage: '无法安全读取或保存对话记录，请检查后重试。',
+}
+
+export class NativeChatIndexError extends Error {
+  constructor(readonly code: keyof typeof messages) {
+    super(messages[code])
+  }
+}
+
+type Owner = Pick<UiAccountLease, 'siteId' | 'userId'>
+const limits = nativeChatIndexLimits
+const preferenceKeys = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'updatedAt']
+const conversationKeys = [
+  ...preferenceKeys, 'conversationId', 'nativeSessionId', 'providerId', 'billingSourceKind', 'title', 'projectLabel',
+  'projectFolder', 'projectPath', 'createdAt', 'activeTurnId', 'lastStopReason', 'lastStopHasProgress', 'receipts',
+]
+
+function invalid(): never {
+  throw new NativeChatIndexError('invalid')
+}
+
+function limit(size: number, maximum: number): void {
+  if (size > maximum) throw new NativeChatIndexError('limit')
+}
+
+function isProvider(value: unknown): value is ServiceProviderId {
+  return value === 'dsh' || value === 'claude' || value === 'codex'
+}
+
+function dataField(record: object, key: PropertyKey): boolean {
+  const descriptor = Object.getOwnPropertyDescriptor(record, key)
+  return !!descriptor?.enumerable && 'value' in descriptor
+}
+
+// Apply this to drafts too. Never let JSON.stringify invoke a getter or a
+// toJSON method after validation, or silently discard an unrecognised field.
+function fields(value: unknown, names?: readonly string[]): asserts value is Record<string, unknown> {
+  if (!isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) invalid()
+  const keys = Reflect.ownKeys(value)
+  if (names && keys.length !== names.length) invalid()
+  for (const key of keys) {
+    if (typeof key !== 'string' || !(names ? names.includes(key) : isProvider(key)) || !dataField(value, key)) invalid()
+  }
+}
+
+function array(value: unknown, maximum: number): asserts value is unknown[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) invalid()
+  limit(value.length, maximum)
+  if (Reflect.ownKeys(value).length !== value.length + 1) invalid()
+  for (let i = 0; i < value.length; i += 1) if (!dataField(value, i)) invalid()
+}
+
+function text(value: unknown, maximum: number): value is string {
+  if (typeof value !== 'string') return false
+  limit(value.length, maximum)
+  return value.length > 0 && value.trim() === value && !/[\x00-\x1f\x7f\ufffd]/.test(value)
+    && !/\b(?:sk-|gh[pousr]_|Bearer\s+)/i.test(value) && redactSecretPatterns(value) === value
+}
+
+function id(value: unknown): value is string {
+  return text(value, limits.id) && /^[a-z0-9][a-z0-9_.-]*$/i.test(value) && !value.includes('..')
+}
+
+function windowsAlias(value: string): boolean {
+  return /[. ]$/.test(value) || /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(value)
+}
+
+function label(value: unknown): boolean {
+  return text(value, limits.label) && !/[\\/]/.test(value) && !/^(?:[a-z]:|file:|\.{1,2}$)/i.test(value)
+}
+
+// This is a stored reference, never permission to access the directory. The
+// caller must recheck the actual workspace before using its native session.
+function projectPath(value: unknown): boolean {
+  if (!text(value, limits.projectPath) || /(?:^|[\\/])\.{1,2}(?:[\\/]|$)/.test(value)) return false
+  if (/^[a-z]:[\\/]/i.test(value)) {
+    return !/[<>:"|?*]/.test(value.slice(2)) && !value.slice(3).split(/[\\/]/).some(windowsAlias)
+  }
+  return /^\/(?!\/)/.test(value) && !value.includes('\\')
+}
+
+function timestamp(value: unknown): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value)) return false
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value.replace(/(\d\d:\d\d:\d\d)Z$/, '$1.000Z')
+}
+
+function choice(value: unknown, options: readonly string[]): boolean {
+  return value === null || (typeof value === 'string' && options.includes(value))
+}
+
+function preferences(value: Record<string, unknown>): void {
+  const { modelId, reasoningEffort, permissionMode, interactionMode, fastMode, updatedAt } = value
+  if ((modelId !== null && (!text(modelId, limits.model) || !/^[a-z0-9][a-z0-9._:/@+\[\]-]*$/i.test(modelId)
+    || modelId.includes('..') || modelId.includes('//')))
+    || (reasoningEffort !== null && (!id(reasoningEffort) || reasoningEffort.length > limits.effort))
+    || !choice(permissionMode, CHAT_PERMISSION_MODES) || !choice(interactionMode, CHAT_INTERACTION_MODES)
+    || (fastMode !== null && typeof fastMode !== 'boolean') || !timestamp(updatedAt)) invalid()
+}
+
+function validateReceipts(receipts: unknown[], activeTurnId: string | null): void {
+  // All three identities are local to one conversation. The service can
+  // reconcile a pending turn after a restart only if each lookup is unique.
+  const requests = new Set<string>()
+  const turns = new Set<string>()
+  const userMessages = new Set<string>()
+  for (const receipt of receipts) {
+    fields(receipt, ['requestId', 'digest', 'turnId', 'userMessageId', 'status'])
+    const { requestId, digest, turnId, userMessageId, status } = receipt
+    if (!text(requestId, limits.requestId) || !/^[A-Za-z0-9-]+$/.test(requestId) || requests.has(requestId)
+      || typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)
+      || !id(turnId) || turns.has(turnId) || !id(userMessageId) || userMessages.has(userMessageId)
+      || (status !== 'pending' && status !== 'accepted' && status !== 'interrupted')) invalid()
+    requests.add(requestId)
+    turns.add(turnId)
+    userMessages.add(userMessageId)
+  }
+  if (activeTurnId !== null && !turns.has(activeTurnId)) invalid()
+}
+
+function validateIndex(value: unknown): asserts value is NativeChatIndex {
+  fields(value, ['defaultProviderId', 'defaults', 'conversations'])
+  if (value.defaultProviderId !== null && !isProvider(value.defaultProviderId)) invalid()
+  fields(value.defaults)
+  for (const entry of Object.values(value.defaults)) {
+    fields(entry, preferenceKeys)
+    preferences(entry)
+  }
+
+  const ids = new Set<string>()
+  const sessions = new Set<string>()
+  let available = limits.receipts
+  array(value.conversations, limits.conversations)
+  for (const item of value.conversations) {
+    fields(item, conversationKeys)
+    preferences(item)
+    if (!id(item.conversationId) || ids.has(item.conversationId) || !isProvider(item.providerId)
+      || (item.billingSourceKind !== 'xingmang-account' && item.billingSourceKind !== 'customer-own-credential')
+      || !text(item.title, limits.title) || (item.projectLabel !== null && !label(item.projectLabel))
+      || !projectPath(item.projectPath) || !timestamp(item.createdAt)
+      || (item.activeTurnId !== null && !id(item.activeTurnId)) || !choice(item.lastStopReason, CHAT_TURN_STOP_REASONS)
+      || typeof item.lastStopHasProgress !== 'boolean') invalid()
+    ids.add(item.conversationId)
+    if (item.nativeSessionId !== null) {
+      if (!id(item.nativeSessionId) || windowsAlias(item.nativeSessionId)) invalid()
+      const session = item.providerId + ':' + item.nativeSessionId
+      if (sessions.has(session)) invalid()
+      sessions.add(session)
+    }
+    fields(item.projectFolder, ['folderId', 'displayName', 'isDefaultWorkspace'])
+    if (!id(item.projectFolder.folderId) || !label(item.projectFolder.displayName)
+      || typeof item.projectFolder.isDefaultWorkspace !== 'boolean') invalid()
+
+    // Losing a receipt to eviction could make an old request billable again.
+    array(item.receipts, available)
+    available -= item.receipts.length
+    validateReceipts(item.receipts, item.activeTurnId)
+  }
+}
+
+// A checksum detects corruption and misplaced files. It is not proof of the
+// local writer's identity and must not be used as an access-control decision.
+function serialize(owner: Owner, index: NativeChatIndex): string {
+  const payload = { version: 1, siteId: owner.siteId, userId: owner.userId, index }
+  const checksum = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+  const content = JSON.stringify({ ...payload, checksum }) + '\n'
+  limit(Buffer.byteLength(content), limits.bytes)
+  return content
+}
+
+export function encodeNativeChatIndex(owner: Owner, index: NativeChatIndex): string {
+  validateIndex(index)
+  return serialize(owner, index)
+}
+
+export function decodeNativeChatIndex(owner: Owner, content: string): NativeChatIndex {
+  limit(Buffer.byteLength(content), limits.bytes)
+  let value: unknown
+  try {
+    value = JSON.parse(content)
+  } catch {
+    invalid()
+  }
+  if (!isRecord(value)) invalid()
+  const index = value.index
+  validateIndex(index)
+  // Round-trip the complete private format, including the expected owner,
+  // to reject duplicate keys, unexpected fields and future schema versions.
+  if (serialize(owner, index) !== content) invalid()
+  return index
+}

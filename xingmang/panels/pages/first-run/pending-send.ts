@@ -1,0 +1,33 @@
+import type { FirstRunPendingSendSnapshot } from '../../../core/first-run-contract'
+import type { PendingAttachment, PendingMessageView, SendFailure } from './types'
+
+/** 等着的时候又补了一句：并进同一条，装好以后只发一次，也只算一次钱。 */
+export function mergePendingText(current: string, addition: string): string {
+  const extra = addition.trim()
+  if (!extra) return current
+  return current.trim() ? `${current.trimEnd()}\n${extra}` : extra
+}
+
+/** 文件跟着话一起并进来，同一个文件不重复带。 */
+export function mergePendingAttachments(current: ReadonlyArray<string>, additions: ReadonlyArray<string>): string[] {
+  return [...new Set([...current, ...additions])]
+}
+
+export function readSendFailure(pending: Pick<FirstRunPendingSendSnapshot, 'phase' | 'failureCode' | 'actionHint'>): SendFailure | undefined {
+  if (pending.phase !== 'dispatch-failed') return undefined
+  if (pending.failureCode === 'DISPATCH_UNCONFIRMED') return 'unconfirmed'
+  if (pending.actionHint === 'topup' || pending.failureCode === 'INSUFFICIENT_BALANCE') return 'balance'
+  return pending.failureCode === 'NETWORK_ERROR' ? 'network' : 'service'
+}
+
+/** 已经发出去、撤回了、换了账号的，都不再显示成“待发送”。 */
+export function readPendingMessage(pending: FirstRunPendingSendSnapshot, attachments: ReadonlyArray<PendingAttachment>): PendingMessageView | undefined {
+  if (!pending.draft || pending.phase === 'none' || pending.phase === 'dispatched' || pending.phase === 'withdrawn' || pending.phase === 'discarded-on-account-change') return undefined
+  const failure = readSendFailure(pending)
+  const wanted = new Set(pending.draft.attachmentIds)
+  return {
+    text: pending.draft.text,
+    attachments: attachments.filter(({ id }) => wanted.has(id)),
+    ...(failure ? { failure } : {}),
+  }
+}

@@ -550,6 +550,8 @@ export type ChatApprovalShowCommandReason =
   | { readonly code: 'requires-elevation' }
   | { readonly code: 'outside-project-folder' }
   | { readonly code: 'ambiguous-delete' }
+  /** 看不出这条命令会做什么：直接展开命令原文，不加标签也行。 */
+  | { readonly code: 'unrecognized-command' }
 
 export interface ChatApprovalDetails {
   readonly kind: ChatApprovalKind
