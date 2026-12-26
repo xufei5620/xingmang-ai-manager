@@ -20,7 +20,9 @@ export function installRendererV2Platform(app: App): void {
         const preference = store.read().uiScale ?? 'auto'
         const factor = calculatePlatformZoom(window.getContentBounds().width, preference)
         if (Math.abs(contents.getZoomFactor() - factor) > 0.0001) contents.setZoomFactor(factor)
-        if (process.platform === 'win32') window.setTitleBarOverlay({ height: titleBarOverlayHeight(factor) })
+        if (process.platform === 'win32' && titleBarOverlayHeight(factor) > 0) {
+          window.setTitleBarOverlay({ height: titleBarOverlayHeight(factor) })
+        }
       }
       function onBeforeInput(event: Electron.Event, input: Electron.Input) {
         if (input.type !== 'keyDown') return

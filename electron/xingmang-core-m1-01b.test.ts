@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
   APP_CENTER_APP_IDS,
@@ -42,7 +43,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     const convRes = await backend.chat.createConversation({ providerId: 'claude', title: '后台不中断测试' })
     expect(convRes.ok).toBe(true)
     if (!convRes.ok) return
-    await backend.chat.sendMessage({ conversationId: convRes.data.conversationId, text: '生成结构说明' })
+    await backend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: convRes.data.conversationId, text: '生成结构说明' })
 
     backend.mockAppCenter.upsertSyntheticTask({
       taskId: 'canvas-job-1',
@@ -1517,7 +1518,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     const conv21 = await backend.chat.createConversation({ providerId: 'claude', title: '第 21 条后台运行中对话' })
     expect(conv21.ok).toBe(true)
     if (!conv21.ok) return
-    await backend.chat.sendMessage({ conversationId: conv21.data.conversationId, text: '请保持后台跑着' })
+    await backend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: conv21.data.conversationId, text: '请保持后台跑着' })
 
     const chatSnap = await backend.appCenter.getAppResumeSnapshot({ appId: 'chat' })
     expect(chatSnap.ok).toBe(true)

@@ -3,7 +3,7 @@ import type { MessageItem } from '../app/MessagesPanel'
 import { pageSearchEntries } from '../app/navigation'
 import type { SearchEntry } from '../app/SearchDialog'
 import announcementPicture from '../assets/announcements/release-1.0.webp'
-import type { SidebarAccount, SidebarNotice } from '../app/types'
+import type { SidebarAccount, SidebarNotice, SidebarProps } from '../app/types'
 
 export { sidebarApps, sidebarEntries } from '../app/navigation'
 
@@ -12,6 +12,9 @@ export const sidebarAccount: SidebarAccount = { name: 'Alex', balance: '128.50',
 export const lowBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: '0.86', balanceLow: true }
 export const unreadBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: null }
 export const loadingBalanceAccount: SidebarAccount = { ...unreadBalanceAccount, balanceLoading: true }
+
+/** 界面稿里各入口的待处理件数。 */
+export const sampleCounts: NonNullable<SidebarProps['counts']> = { history: 1, automations: 2, bots: 3 }
 
 export const offlineNotice: SidebarNotice = { tone: 'offline', icon: 'wifi-off', title: '网络已断开', detail: '正在重新连接', actionLabel: '检测' }
 export const maintenanceNotice: SidebarNotice = { tone: 'maintenance', icon: 'server', title: '服务维护中', detail: '预计 20:30 恢复', actionLabel: '查看' }

@@ -5,7 +5,7 @@ import {
   resolveManagedCliGroup, type AccountGroupHints, type ManagedCliGroupAccountService,
 } from '../managed-cli-groups'
 import type { RelayBackendClient } from '../relay-backend'
-import type { UiAccountLease } from './service-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ServiceProviderId } from './service-model'
 import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
 

@@ -188,7 +188,9 @@ test('the check still recognises every job known to load Electron', () => {
     'quality.yml: windows-test',
     'quality.yml: windows-package',
     'quality.yml: macos-test',
+    'quality.yml: macos-vitest',
     'quality.yml: linux-test',
+    'quality.yml: linux-vitest',
     'publish-release.yml: windows-build',
     'publish-release.yml: macos-build',
     'publish-release.yml: linux-checks',
@@ -215,8 +217,31 @@ test('only the Windows shards whose suites load Electron install it', () => {
   }
 })
 
+// The vitest halves of macos-test and linux-test load the binary on runners of
+// their own. They read the entry their other half saves, which is kept warm on
+// main already, instead of each filling the cache with a second copy.
+const readOnlyInstallJobs = new Map([['macos-vitest', 'macos-test'], ['linux-vitest', 'linux-test']])
+
+test('the vitest-only jobs read the Electron download their other half keeps, and never write it', () => {
+  const { jobs } = workflows.get('quality.yml')
+  for (const [name, keeper] of readOnlyInstallJobs) {
+    const steps = jobs[name].steps
+    const install = installIndex(steps)
+    assert.notEqual(install, -1, `${name} loads Electron and must install it`)
+    const restore = steps[install - 1]
+    const kept = jobs[keeper].steps[installIndex(jobs[keeper].steps) - 1]
+    assert.match(String(restore.uses), /^actions\/cache\/restore@[0-9a-f]{40}$/, `${name}: the restore must sit right before the install`)
+    assert.equal(restore.if, undefined)
+    assert.equal(restore.uses, kept.uses, `${name} must use the same pinned cache action as ${keeper}`)
+    assert.deepEqual(restore.with, kept.with, `${name} must read the very entry ${keeper} saves`)
+    assert.equal(jobs[name]['runs-on'], jobs[keeper]['runs-on'], 'the entry is per OS and architecture')
+    assert.equal(steps[install].env?.electron_config_cache, undefined, `${name}: the install must use the default download folder`)
+    assert.equal(steps.some((step) => /^actions\/cache(\/save)?@/.test(String(step.uses || ''))), false, `${name} must not write any cache`)
+  }
+})
+
 test('quality restores the download by Electron version and only a push to main writes it back', () => {
-  const qualityJobs = electronJobs().filter(({ file }) => file === 'quality.yml')
+  const qualityJobs = electronJobs().filter(({ file, name }) => file === 'quality.yml' && !readOnlyInstallJobs.has(name))
   assert.ok(qualityJobs.length > 0)
 
   for (const { name, job, steps } of qualityJobs) {

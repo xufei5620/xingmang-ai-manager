@@ -3,9 +3,14 @@ import { isRecord, isStringArray } from '../input-guards'
 import { buildNativeApproval, type NativeWriteTarget } from './service-interactive-approval'
 import type { NativeChatGuard } from './guard'
 import type {
-  ChatDomainEvent, ChatErrorCode, ChatInteractiveRequest, ChatInteractiveResponseInput,
-  ChatInteractiveResponseResult, ChatQuestionPromptRequest, UiAccountLease, UiResult,
-} from './service-contract'
+  ChatDomainEvent,
+  ChatErrorCode,
+  ChatInteractiveRequest,
+  ChatInteractiveResponseInput,
+  ChatInteractiveResponseResult,
+  ChatQuestionPromptRequest,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import {
   NATIVE_CHAT_QUESTION_LIMITS,
   type NativeChatApprovalRequestedEvent, type NativeChatQuestionRequestedEvent, type NativeChatRespondQuestionInput,

@@ -13,7 +13,7 @@ import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
 import { platformChannels } from './contract'
 import { registerPlatformHandlers, type PlatformIpcLogger } from './ipc'
 import { PlatformSettingsStore } from './settings-store'
-import { PlatformSystemService } from './system-service'
+import { PlatformSystemService, resolvePlatformAppearance } from './system-service'
 import {
   attachHostNotifier,
   detachHostNotifier,
@@ -42,6 +42,100 @@ export interface InstallPlatformApiOptions {
   /** 缺省用 Electron 的 shell.openExternal；测试里换成假的，不真去开系统设置。 */
   openExternal?: (url: string) => Promise<void>
   log?: PlatformIpcLogger
+}
+
+export interface InstallPlatformAppearanceObserverOptions {
+  app: Pick<App, 'getPath' | 'on' | 'once' | 'removeListener'>
+  nativeTheme: Pick<
+    NativeTheme,
+    | 'themeSource'
+    | 'shouldUseDarkColors'
+    | 'shouldUseHighContrastColors'
+    | 'on'
+    | 'removeListener'
+  >
+  isMainWindow?: (window: BrowserWindow) => boolean
+  onError?: (error: unknown) => void
+}
+
+function matchesMainWindow(
+  window: BrowserWindow,
+  isMainWindow?: (window: BrowserWindow) => boolean,
+): boolean {
+  const contents = window.webContents
+  const matcher =
+    isMainWindow ??
+    ((candidate: BrowserWindow) =>
+      candidate.getTitle() === '星芒AI管理工具' &&
+      candidate.getParentWindow() === null)
+  return contents.getType() === 'window' && matcher(window)
+}
+
+/**
+ * 1.0 新界面专用轻量系统外观监听（M1-26a）：仅同步系统深浅色与高对比度变化到 notifyAppearanceChanged，
+ * 不注册经典 xingmang-platform:* IPC 通道，也不注入 platform/preload.js。
+ */
+export function installPlatformAppearanceObserver(
+  options: InstallPlatformAppearanceObserverOptions,
+): () => void {
+  let store: PlatformSettingsStore | null = null
+  let disposed = false
+  let attachedTheme = false
+
+  const emitAppearance = () => {
+    if (disposed || !store) return
+    const appearance = resolvePlatformAppearance(store.read(), options.nativeTheme)
+    notifyAppearanceChanged({
+      theme: appearance.theme,
+      highContrast: appearance.highContrast,
+    })
+  }
+
+  const onThemeUpdate = () => {
+    try {
+      emitAppearance()
+    } catch (error) {
+      options.onError?.(error)
+    }
+  }
+
+  const onWindowCreated = (_event: Electron.Event, window: BrowserWindow) => {
+    queueMicrotask(() => {
+      if (disposed || store || window.isDestroyed()) return
+      if (!matchesMainWindow(window, options.isMainWindow)) return
+      try {
+        const userData = options.app.getPath('userData')
+        const existing = new AppSettingsStore(path.join(userData, 'settings.json'))
+        const platformStore = new PlatformSettingsStore(
+          path.join(userData, 'platform-settings.json'),
+          existing.read().theme,
+        )
+        const themeSource = platformStore.read().themePreference
+        store = platformStore
+        options.nativeTheme.themeSource = themeSource
+        options.nativeTheme.on('updated', onThemeUpdate)
+        attachedTheme = true
+        emitAppearance()
+      } catch (error) {
+        options.onError?.(error)
+      }
+    })
+  }
+
+  options.app.on('browser-window-created', onWindowCreated)
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    options.app.removeListener('browser-window-created', onWindowCreated)
+    options.app.removeListener('will-quit', dispose)
+    if (attachedTheme) {
+      attachedTheme = false
+      options.nativeTheme.removeListener('updated', onThemeUpdate)
+    }
+    store = null
+  }
+  options.app.once('will-quit', dispose)
+  return dispose
 }
 
 export function installPlatformSystemApi(
@@ -99,12 +193,7 @@ export function installPlatformSystemApi(
   const captureMainWindow = (window: BrowserWindow) => {
     const contents = window.webContents
     if (owner && !owner.isDestroyed()) return
-    const isMainWindow =
-      options.isMainWindow ??
-      ((candidate: BrowserWindow) =>
-        candidate.getTitle() === '星芒AI管理工具' &&
-        candidate.getParentWindow() === null)
-    if (contents.getType() !== 'window' || !isMainWindow(window)) return
+    if (!matchesMainWindow(window, options.isMainWindow)) return
     owner = contents
     mainWindow = window
     try {

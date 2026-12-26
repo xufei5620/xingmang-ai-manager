@@ -44,10 +44,11 @@ const UPSTREAM_COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i
 const ANTHROPIC_AGENT_SDK_FALLBACK_NOTICE = '© Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.'
 const NATIVE_CLAUDE_SDK_RE = /(?:^|\/)@anthropic-ai\/claude-agent-sdk-(?:win32|darwin|linux)(?:[-/]|$)/i
 
-// 名单里每一份对应一次构建：界面打进 dist/，画布先打进 canvas-v2/dist/，
-// 再由 copy-canvas-assets.mjs 整目录拷成 dist-canvas/ 进安装包。
+// 名单里每一份对应一次构建：界面打进 dist/，1.0 新界面打进 dist-panels/，
+// 画布先打进 canvas-v2/dist/ 再由 copy-canvas-assets.mjs 整目录拷成 dist-canvas/ 进安装包。
 const BUNDLES = {
   renderer: { label: 'interface', outDir: 'dist', packagedDir: 'dist' },
+  panels: { label: '1.0 interface', outDir: 'dist-panels', packagedDir: 'dist-panels' },
   canvas: { label: 'canvas', outDir: path.join('canvas-v2', 'dist'), packagedDir: 'dist-canvas' },
 }
 
@@ -57,6 +58,11 @@ const EXPECTED_PACKAGES = {
   renderer: [
     { name: 'react', why: '界面' },
     { name: 'mediabunny', why: '视频拼片后台线程' },
+  ],
+  panels: [
+    { name: 'react', why: '1.0 界面' },
+    { name: '@fontsource-variable/inter', why: '1.0 界面字体' },
+    { name: '@fontsource-variable/noto-sans-sc', why: '1.0 界面中文字体' },
   ],
   canvas: [
     { name: '@xyflow/react', why: '画布' },
@@ -77,6 +83,7 @@ const ACCEPTED_LICENSES = new Set([
   'ISC',
   'MIT',
   'MPL-2.0',
+  'OFL-1.1',
   'Python-2.0',
   'Unlicense',
 ])
@@ -164,7 +171,8 @@ function readJsonFile(filePath, label) {
  */
 function readBundleManifest(projectRoot, bundle) {
   const definition = BUNDLES[bundle]
-  const label = `${definition.label === 'canvas' ? '画布' : '界面'}的第三方包名单`
+  const labelNames = { canvas: '画布', panels: '1.0 界面', renderer: '界面' }
+  const label = `${labelNames[bundle] ?? '界面'}的第三方包名单`
   const manifest = readJsonFile(manifestPath(projectRoot, bundle), label)
   if (manifest?.schemaVersion !== MANIFEST_SCHEMA_VERSION || manifest.bundle !== bundle
     || !Array.isArray(manifest.chunks) || !Array.isArray(manifest.packageDirectories) || !Array.isArray(manifest.toolchainPackages)) {
@@ -323,6 +331,10 @@ function buildBundledExtras(projectRoot) {
   const lobeVersion = /copied from @lobehub\/icons (\d+\.\d+\.\d+)/.exec(vendorIcons)?.[1]
   const lobeLicense = extractLobeIconsLicense(vendorIcons)
   if (!lobeVersion || !lobeLicense) throw new Error('vendor-icons.tsx 文件头里取不出 lobe-icons 的版本和 MIT 许可全文')
+  const panelIconData = readRequiredText(path.join(projectRoot, 'xingmang', 'panels', 'ui', 'icon-data.ts'), '1.0 界面图标数据')
+  const lucideVersion = /lucide-static\s+(\d+\.\d+\.\d+)/.exec(panelIconData)?.[1]
+  if (!lucideVersion) throw new Error('xingmang/panels/ui/icon-data.ts 文件头里取不出 lucide-static 版本号')
+  const lucideLicense = readRequiredText(path.join(projectRoot, 'node_modules', 'lucide-react', 'LICENSE'), 'Lucide ISC 许可')
   const grabcutDirectory = path.join(projectRoot, 'canvas-v2', 'src', 'vendor', 'opencv-grabcut')
   const grabcut = readJsonFile(path.join(grabcutDirectory, 'manifest.json'), '画布抠图运行时的构建记录')
   const opencvSource = grabcut.sourceArchives?.find((archive) => typeof archive?.name === 'string' && archive.name.startsWith('opencv-'))?.url
@@ -376,9 +388,18 @@ function buildBundledExtras(projectRoot) {
       version: lobeVersion,
       license: 'MIT',
       source: 'https://github.com/lobehub/lobe-icons',
-      usedIn: ['interface'],
+      usedIn: ['interface', '1.0 interface'],
       texts: [{ name: 'LICENSE', text: lobeLicense }],
-      notes: ['The AI vendor marks in the interface are copied from this package.'],
+      notes: ['The AI vendor marks in the interface and xingmang/panels/assets/providers/ are copied from this package.'],
+    },
+    {
+      name: 'lucide-static',
+      version: lucideVersion,
+      license: 'ISC',
+      source: 'https://github.com/lucide-icons/lucide',
+      usedIn: ['1.0 interface'],
+      texts: [{ name: 'LICENSE', text: lucideLicense }],
+      notes: ['SVG icon geometry in xingmang/panels/ui/icon-data.ts is generated from this package.'],
     },
     {
       name: 'OpenCV GrabCut runtime (OpenCV and Emscripten)',

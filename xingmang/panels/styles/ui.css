@@ -50,6 +50,7 @@
 .xm-segmented button { height: 30px; padding: 0 13px; border-radius: 9px; font-size: 14px; font-weight: 500; color: var(--ink-2); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .xm-segmented button:hover { color: var(--ink); }
 .xm-segmented button[aria-checked='true'] { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--line), 0 1px 4px #12294d1f; }
+.xm-app[data-theme='dark'] .xm-segmented button[aria-checked='true'] { background: #3a4e6f; }
 .xm-popover .xm-segmented button { height: 28px; }
 .xm-segmented.icons { margin-right: -5px; }
 .xm-segmented.icons button { padding: 0 9px; }

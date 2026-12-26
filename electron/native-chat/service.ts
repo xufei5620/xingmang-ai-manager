@@ -3,9 +3,13 @@ import { resolveRelocatedPath } from '../relocated-folders'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
-  ChatDomainService, ChatInteractiveResponseInput, ChatInteractiveResponseResult, ChatProjectFolderRef, ChatSendMessageInput,
-  UiAccountLease,
-} from './service-contract'
+  ChatDomainService,
+  ChatInteractiveResponseInput,
+  ChatInteractiveResponseResult,
+  ChatProjectFolderRef,
+  ChatSendMessageInput,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, createConversations, type ChatRoom } from './service-conversations'
 import { createNativeChatFolders } from './service-folders'
 import { createNativeChatIndexStore } from './service-index'

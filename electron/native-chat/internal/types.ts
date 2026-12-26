@@ -1,8 +1,16 @@
 import type {
-  ChatContextUsage, ChatErrorCode, ChatInteractiveRequest, ChatMessageRecord, ChatPermissionMode,
-  ChatPermissionPromptRequest, ChatProviderCatalogSnapshot, ChatProviderOptionsSnapshot, ChatQuestionPromptRequest,
-  ChatTurnStopReason, UiAccountLease, UiDomainError, UiResult,
-} from '../service-contract'
+  ChatContextUsage,
+  ChatErrorCode,
+  ChatInteractiveRequest,
+  ChatMessageRecord,
+  ChatPermissionMode,
+  ChatPermissionPromptRequest,
+  ChatProviderCatalogSnapshot,
+  ChatProviderOptionsSnapshot,
+  ChatQuestionPromptRequest,
+  ChatTurnStopReason,
+} from '../../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiDomainError, UiResult } from '../../ui-bridge/core/common'
 
 /**
  * The entrance for features of the main process that hold conversations of

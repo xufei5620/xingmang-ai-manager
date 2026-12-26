@@ -33,6 +33,7 @@ scripts/macos-published-signing-identity.test.cjs
 scripts/macos-release-keychain.test.cjs
 scripts/merge-macos-free-artifacts.test.cjs
 scripts/minify-electron.test.cjs
+scripts/package-ui-utils.test.cjs
 scripts/package-workflow-config.test.cjs
 scripts/packaged-assets.test.cjs
 scripts/prepare-acceleration-bundle.test.cjs
@@ -79,6 +80,7 @@ scripts/verify-main-ownership.test.cjs
 scripts/verify-package-site.test.cjs
 scripts/verify-packaged-hardening.test.cjs
 scripts/verify-panels-boundary.test.cjs
+scripts/verify-panels-dist.test.cjs
 scripts/verify-release-artifacts.test.cjs
 scripts/verify-release-environment.test.cjs
 scripts/verify-renderer-boundary.test.cjs

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
-import type { ChatDomainEvent, ChatInteractiveResponseInput } from './service-contract'
+import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
 import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
 import { createNativeChatPrompts } from './service-interactive'
 

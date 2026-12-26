@@ -6,3 +6,11 @@
   src: url('@fontsource-variable/noto-sans-sc/files/noto-sans-sc-117-wght-normal.woff2') format('woff2-variations');
   unicode-range: U+2018-2019, U+201C-201D;
 }
+
+/* 代码和编号用的等宽字体。只带拉丁字母和数字这一份（40 KB），许可证在字体文件旁边 */
+@font-face {
+  font-family: 'JetBrains Mono Variable';
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('../assets/fonts/jetbrains-mono-latin-wght-normal.woff2') format('woff2-variations');
+}

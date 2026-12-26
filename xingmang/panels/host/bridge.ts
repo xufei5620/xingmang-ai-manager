@@ -1,0 +1,79 @@
+import type {
+  AccountDomainService,
+  BillingDomainService,
+  ChatDomainService,
+  UiPlatformId,
+  UiResult,
+  UiUnsubscribe,
+} from '../../core/index'
+
+export interface UiWindowState {
+  readonly platform: UiPlatformId
+  readonly maximized: boolean
+  readonly theme: 'light' | 'dark'
+}
+
+export type UiWindowEvent =
+  | {
+      readonly type: 'state-changed'
+      readonly state: UiWindowState
+    }
+
+export interface UiWindowActivity {
+  readonly busy: boolean
+  readonly work: readonly string[]
+}
+
+export interface UiWindowService {
+  getState(): Promise<UiResult<UiWindowState, 'UNAVAILABLE'>>
+  minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
+  toggleMaximize(): Promise<UiResult<{ readonly maximized: boolean }, 'UNAVAILABLE'>>
+  close(): Promise<UiResult<{ readonly closed: true }, 'UNAVAILABLE'>>
+  reportReady(activity: UiWindowActivity): Promise<UiResult<{ readonly recorded: true }, 'UNAVAILABLE' | 'INVALID_INPUT'>>
+  subscribe(listener: (event: UiWindowEvent) => void): UiUnsubscribe
+}
+
+/** 公用部分给每个方法都加的错误码，跟 electron/ui-bridge/domains/define.ts 一样。 */
+export type UiDomainBaseErrorCode = 'INVALID_INPUT' | 'ACCOUNT_SWITCHED' | 'UNAUTHENTICATED' | 'UNAVAILABLE'
+
+export type UiDomainApi<TService> = {
+  readonly [TName in keyof TService]: TName extends 'subscribe'
+    ? TService[TName]
+    : TService[TName] extends (...args: infer TArgs) => Promise<UiResult<infer TData, infer TCode>>
+      ? (...args: TArgs) => Promise<UiResult<TData, TCode | UiDomainBaseErrorCode>>
+      : never
+}
+
+/**
+ * 各领域的接口。这里不写，由用到它的页面文件自己加，加领域就不用都来改这一份：
+ *   declare module '../bridge' {
+ *     interface UiDomainApis { readonly mail: UiDomainApi<MailDomainService> }
+ *   }
+ */
+export interface UiDomainApis {}
+
+export interface UiDomainAccess {
+  /** 这次打开接好了的领域。 */
+  list(): Promise<UiResult<readonly string[]>>
+  /** 绑在这一次登录上的各领域；没登录传 null。 */
+  forSession(sessionRevision: number | null): UiDomainApis
+}
+
+export interface XingmangUiBridgeApi {
+  readonly account: AccountDomainService
+  readonly billing: BillingDomainService
+  readonly chat: ChatDomainService
+  readonly window: UiWindowService
+  readonly domains: UiDomainAccess
+}
+
+declare global {
+  interface Window {
+    xingmangUi?: XingmangUiBridgeApi
+  }
+}
+
+export function readXingmangUiBridge(): XingmangUiBridgeApi | null {
+  if (typeof window === 'undefined' || !window.xingmangUi) return null
+  return window.xingmangUi
+}

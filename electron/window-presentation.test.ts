@@ -331,3 +331,50 @@ describe('asset menu failure presentation', () => {
     expect(main).not.toMatch(/showErrorBox\([^)]*error\.message/)
   })
 })
+
+describe('1.0 UI custom window chrome', () => {
+  it('defines light and dark palettes with zero titleBarHeight', async () => {
+    const { v1WindowChrome } = await import('./window-presentation')
+    expect(v1WindowChrome).toEqual({
+      titleBarHeight: 0,
+      palettes: {
+        light: { background: '#edf2f8', titleBar: '#edf2f8', symbol: '#1c2434' },
+        dark: { background: '#0f1928', titleBar: '#0f1928', symbol: '#e4eaf6' },
+      },
+    })
+  })
+
+  it('uses frameless chrome without titleBarOverlay on Windows/Linux and adjusts trafficLightPosition on macOS', async () => {
+    const { v1WindowChrome, platformWindowOptions } = await import('./window-presentation')
+    for (const platform of ['win32', 'linux'] as const) {
+      const options = platformWindowOptions(platform, v1WindowChrome.palettes.light, 'app.ico', { customWindowButtons: true })
+      expect(options).toEqual({
+        autoHideMenuBar: true,
+        frame: false,
+        icon: 'app.ico',
+      })
+      expect(options.titleBarOverlay).toBeUndefined()
+    }
+
+    const macOptions = platformWindowOptions('darwin', v1WindowChrome.palettes.dark, 'app.icns', { customWindowButtons: true })
+    expect(macOptions).toEqual({
+      autoHideMenuBar: false,
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 20, y: 16 },
+    })
+  })
+
+  it('never calls setTitleBarOverlay on applyWindowTheme when customWindowButtons is enabled', async () => {
+    const { v1WindowChrome, applyWindowTheme } = await import('./window-presentation')
+    const setBackgroundColor = vi.fn()
+    const setTitleBarOverlay = vi.fn()
+    applyWindowTheme(
+      { setBackgroundColor, setTitleBarOverlay },
+      v1WindowChrome.palettes.dark,
+      'win32',
+      { customWindowButtons: true },
+    )
+    expect(setBackgroundColor).toHaveBeenCalledWith('#0f1928')
+    expect(setTitleBarOverlay).not.toHaveBeenCalled()
+  })
+})

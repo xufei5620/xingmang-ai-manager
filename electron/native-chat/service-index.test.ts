@@ -5,7 +5,7 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setRelocatedFolderPolicy } from '../relocated-folders'
 import * as safeData from '../safe-local-data'
-import type { UiAccountLease } from './service-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
 import type { IndexedConversation, NativeChatIndex, ServicePreferences } from './service-model'
 

@@ -600,6 +600,28 @@ describe('Sub2API RelayBackend adapter', () => {
       .toMatchObject({ ok: true, data: { opened: true, tradeNo: 'sub-zero-1' } })
   })
 
+  it('converts sub2api weekly validity plans to days * 7 and maps unknown units to days', async () => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/plans')
+      ? json([
+        { id: 21, name: '周卡', validity_days: 2, validity_unit: 'week', price: 10 },
+        { id: 22, name: '月卡', validity_days: 3, validity_unit: 'month', price: 30 },
+        { id: 23, name: '天卡', validity_days: 15, validity_unit: 'day', price: 8 },
+        { id: 24, name: '未知单位', validity_days: 5, validity_unit: 'quarter', price: 12 },
+        { id: 25, name: '溢出周数', validity_days: Number.MAX_VALUE / 2, validity_unit: 'week', price: 9 },
+        { id: 26, name: '安全整数溢出周数', validity_days: Math.floor(Number.MAX_SAFE_INTEGER / 7) + 1, validity_unit: 'week', price: 9 },
+        { id: 27, name: '安全整数溢出天数', validity_days: Number.MAX_SAFE_INTEGER + 2, validity_unit: 'day', price: 9 },
+      ])
+      : undefined
+    await f.client.login(loginInput)
+    expect(await f.client.listSubscriptionPlans()).toMatchObject([
+      { id: 21, title: '周卡', durationUnit: 'day', durationValue: 14 },
+      { id: 22, title: '月卡', durationUnit: 'month', durationValue: 3 },
+      { id: 23, title: '天卡', durationUnit: 'day', durationValue: 15 },
+      { id: 24, title: '未知单位', durationUnit: 'day', durationValue: 5 },
+    ])
+  })
+
   it('maps account-center reads from native endpoints without exposing credentials', async () => {
     const f = fixture()
     f.state.override = ({ url }) => {

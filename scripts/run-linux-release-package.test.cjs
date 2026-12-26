@@ -107,6 +107,10 @@ test('the Linux release environment is the unsigned release and drops anything t
   assert.equal(inherited.XINGMANG_RELEASE, '1')
 })
 
+test('the Linux release keeps the 1.0 UI choice', () => {
+  assert.equal(buildLinuxReleaseEnvironment({ XINGMANG_UI: '1.0' }, { releaseOutputDirectory }).XINGMANG_UI, '1.0')
+})
+
 test('the build config sees that environment as an unsigned Linux release with the updater on', () => {
   const environment = buildLinuxReleaseEnvironment({ PATH: process.env.PATH, HOME: process.env.HOME }, { releaseOutputDirectory })
   const result = spawnSync(process.execPath, ['-e', `

@@ -110,4 +110,12 @@ describe('sidebar', () => {
     expect(html).toContain('¥128.50')
     expect(readButtons(render({ openFeatures: new Set(['skills', 'mail', 'apps', 'coding']) }))).toEqual(['星芒 AI，返回首页', '搜索', '首页', '应用中心', '技能插件', '智能编程', '邮件汇报', 'Alex 的账号'])
   })
+
+  it('shows how many things are waiting and says so to screen readers', () => {
+    const html = render({ counts: { history: 1, bots: 120 } })
+    expect(html).toContain('aria-label="历史对话，1 项待处理"')
+    expect(html).toContain('>99+</i>')
+    expect(html).not.toContain('自动任务，')
+    expect(render()).not.toContain('项待处理')
+  })
 })

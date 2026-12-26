@@ -18,14 +18,24 @@ const {
   writeBundleManifest,
 } = require('./third-party-notices.cjs')
 
+function collectModuleId(state, moduleId) {
+  const directory = resolvePackageDirectoryFromModuleId(moduleId)
+  if (directory) state.packageDirectories.add(path.resolve(directory))
+  const toolchain = resolveToolchainPackageFromModuleId(moduleId)
+  if (toolchain) state.toolchainPackages.add(toolchain)
+}
+
 function recordOutput(state, output) {
   for (const item of Object.values(output)) {
-    if (item.type !== 'chunk') continue
-    for (const moduleId of item.moduleIds) {
-      const directory = resolvePackageDirectoryFromModuleId(moduleId)
-      if (directory) state.packageDirectories.add(path.resolve(directory))
-      const toolchain = resolveToolchainPackageFromModuleId(moduleId)
-      if (toolchain) state.toolchainPackages.add(toolchain)
+    if (item.type === 'chunk') {
+      for (const moduleId of item.moduleIds) collectModuleId(state, moduleId)
+      continue
+    }
+    if (item.type === 'asset' && Array.isArray(item.originalFileNames)) {
+      for (const originalFile of item.originalFileNames) {
+        const resolved = state.root ? path.resolve(state.root, originalFile) : originalFile
+        collectModuleId(state, resolved)
+      }
     }
   }
 }
@@ -33,6 +43,7 @@ function recordOutput(state, output) {
 export function createThirdPartyCollector({ bundle, projectRoot, expectedOutDir, renderer }) {
   const state = {
     enabled: false,
+    root: projectRoot,
     outDir: null,
     chunks: [],
     workerBuilds: 0,
@@ -43,6 +54,7 @@ export function createThirdPartyCollector({ bundle, projectRoot, expectedOutDir,
     name: 'xingmang-third-party-collector',
     apply: 'build',
     configResolved(config) {
+      state.root = config.root
       state.outDir = path.resolve(config.root, config.build.outDir)
       state.enabled = state.outDir === path.resolve(projectRoot, expectedOutDir)
     },
@@ -54,6 +66,9 @@ export function createThirdPartyCollector({ bundle, projectRoot, expectedOutDir,
     },
     generateBundle(_options, output) {
       recordOutput(state, output)
+      if (typeof this?.getModuleIds === 'function') {
+        for (const moduleId of this.getModuleIds()) collectModuleId(state, moduleId)
+      }
       state.chunks = Object.values(output).filter((item) => item.type === 'chunk').map((item) => item.fileName)
     },
     writeBundle() {

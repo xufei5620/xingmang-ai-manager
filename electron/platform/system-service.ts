@@ -160,6 +160,27 @@ export function removeWindowsLoginItem(
   )
 }
 
+export function resolvePlatformAppearance(
+  preferences: Pick<PlatformPreferences, 'themePreference' | 'highContrast'>,
+  nativeTheme: Pick<
+    PlatformSystemDependencies['nativeTheme'],
+    'shouldUseDarkColors' | 'shouldUseHighContrastColors'
+  >,
+): PlatformSystemState['appearance'] {
+  const theme =
+    preferences.themePreference === 'system'
+      ? nativeTheme.shouldUseDarkColors
+        ? 'dark'
+        : 'light'
+      : preferences.themePreference
+  const systemHighContrast = nativeTheme.shouldUseHighContrastColors
+  return {
+    theme,
+    highContrast: preferences.highContrast || systemHighContrast,
+    systemHighContrast,
+  }
+}
+
 export class PlatformSystemService {
   // 仅供首次绘制。之后的状态查询和通知仍然读取最新偏好和系统外观。
   readonly initialAppearance: Readonly<PlatformSystemState['appearance']>
@@ -257,19 +278,7 @@ export class PlatformSystemService {
   }
 
   private resolveAppearance(preferences: PlatformPreferences): PlatformSystemState['appearance'] {
-    const theme =
-      preferences.themePreference === 'system'
-        ? this.dependencies.nativeTheme.shouldUseDarkColors
-          ? 'dark'
-          : 'light'
-        : preferences.themePreference
-    const systemHighContrast =
-      this.dependencies.nativeTheme.shouldUseHighContrastColors
-    return {
-      theme,
-      highContrast: preferences.highContrast || systemHighContrast,
-      systemHighContrast,
-    }
+    return resolvePlatformAppearance(preferences, this.dependencies.nativeTheme)
   }
 
   getState(): PlatformSystemState {

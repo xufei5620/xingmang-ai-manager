@@ -1,0 +1,26 @@
+/* 设置弹窗的外框。右边每一页的样式跟着那一页走，不写在这里 */
+.xm-settings { height: 808px; border-radius: 24px; background: var(--panel); box-shadow: 0 0 0 1px var(--line-2), 0 40px 100px #0c1a3359; overflow: hidden; display: flex; }
+.xm-settings-nav { position: relative; width: 236px; flex: none; background: var(--fill); box-shadow: inset -1px 0 0 var(--line); }
+.xm-app[data-theme='dark'] .xm-settings-nav { background: #17233a; }
+.xm-settings-nav .xm-scroll-view > div { padding: 16px 14px; }
+.xm-settings-account { width: 100%; height: 60px; border-radius: 15px; padding: 0 10px; gap: 11px; display: flex; align-items: center; margin-bottom: 12px; transition: background .14s; }
+.xm-settings-account:hover { background: var(--hover-soft); }
+.xm-settings-account[aria-current] { background: var(--nav-selected); }
+.xm-settings-account > span:not(.xm-avatar) { flex: 1; }
+.xm-settings-account b { display: block; font-size: 15px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xm-settings-account small { font-size: 13px; color: var(--ink-3); }
+.xm-settings-account[aria-current] small { color: var(--ink-2); }
+.xm-settings-account > svg { color: var(--ink-3); }
+.xm-settings-search { height: 36px; border-radius: 11px; background: var(--card); box-shadow: 0 0 0 1px var(--line); padding: 0 11px; gap: 9px; display: flex; align-items: center; color: var(--ink-3); }
+.xm-settings-search:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.xm-settings-search input { flex: 1; color: var(--ink); }
+.xm-settings-group { font-size: 13px; color: var(--ink-3); padding: 14px 11px 5px; }
+.xm-settings-nav .xm-nav-item { height: 38px; font-size: 14px; }
+.xm-settings-empty { display: flex; flex-direction: column; align-items: center; padding-top: 40px; font-size: 14px; color: var(--ink-3); }
+.xm-settings-empty > img { height: 92px; }
+.xm-settings-empty > span { margin-top: 12px; }
+.xm-settings-close { position: absolute; right: 18px; top: 26px; z-index: 3; }
+.xm-settings-content { position: relative; flex: 1; animation: xm-fade .16s ease-out; }
+.xm-settings-header { position: sticky; top: 0; z-index: 2; height: 76px; padding: 24px 72px 12px 36px; background: var(--panel); display: flex; align-items: center; gap: 10px; }
+.xm-settings-header > h1 { flex: 1; }
+.xm-settings-body { padding: 8px 36px 34px; }

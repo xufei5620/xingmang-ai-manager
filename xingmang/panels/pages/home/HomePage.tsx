@@ -1,5 +1,6 @@
-import { useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
 import type { OpenFeatures } from '../../app/features'
+import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
@@ -24,6 +25,8 @@ export interface HomePageProps {
   sceneOverride?: Partial<HeroScene>
   cities: ReadonlyArray<HeroCity>
   composer: Omit<ComposerProps, 'containerRef' | 'openFeatures'>
+  /** 从输入框后面探出头的东西，例如安装时的小鸟。 */
+  composerPerch?: ReactNode
   quickStart: ReadonlyArray<QuickStartItem>
   recentWorks: ReadonlyArray<RecentWork>
   onHeroChange(change: Partial<HeroPreferences>): void
@@ -48,7 +51,7 @@ export function HomePage(props: HomePageProps) {
   return (
     <div className="home-page">
       <ScrollArea>
-        <div className="home-canvas">
+        <div className={classNames('home-canvas', props.recentWorks.length === 0 && 'without-works')}>
           <HeroBackground scene={scene} dark={dark} />
           <IconButton
             ref={backgroundButton}
@@ -61,15 +64,18 @@ export function HomePage(props: HomePageProps) {
           />
           <div className="home-lead">
             <h1>想做什么，交给星芒</h1>
-            <Composer
-              {...props.composer}
-              openFeatures={openFeatures}
-              containerRef={composerBox}
-              onTextChange={(text) => {
-                setTypingCount((count) => count + 1)
-                props.composer.onTextChange(text)
-              }}
-            />
+            <div className="home-composer">
+              {props.composerPerch}
+              <Composer
+                {...props.composer}
+                openFeatures={openFeatures}
+                containerRef={composerBox}
+                onTextChange={(text) => {
+                  setTypingCount((count) => count + 1)
+                  props.composer.onTextChange(text)
+                }}
+              />
+            </div>
           </div>
           <WeatherLayer effect={resolveWeatherEffect(scene)} dark={dark} composer={composerBox} typingCount={typingCount} />
           <section className="home-section" aria-labelledby="home-quick-start-title">

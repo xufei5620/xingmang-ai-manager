@@ -823,7 +823,7 @@ describe('billing adapter in an account-scoped host', () => {
     await expect(service.getCapabilities()).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
   })
 
-  it.each(['first-first', 'second-first'] as const)('allows concurrent listPlans reads without failing and validates purchase against the latest request (%s)', async (order) => {
+  it.each(['first-first', 'second-first'] as const)('returns the latest concurrent listPlans snapshot to both callers and validates purchase against it (%s)', async (order) => {
     const { service, client } = fixture()
     const v1 = { ...plan, priceAmount: 3 }
     const v2 = { ...plan, priceAmount: 5 }
@@ -832,24 +832,80 @@ describe('billing adapter in an account-scoped host', () => {
     client.listSubscriptionPlans
       .mockImplementationOnce(() => new Promise((resolve) => { r1 = resolve }))
       .mockImplementationOnce(() => new Promise((resolve) => { r2 = resolve }))
-    const p1 = service.subscription.listPlans()
+    let p1Settled = false
+    const p1 = service.subscription.listPlans().finally(() => { p1Settled = true })
     const p2 = service.subscription.listPlans()
     if (order === 'first-first') {
       r1([v1])
-      expect(await p1).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 3 }] })
+      for (let i = 0; i < 4; i += 1) await Promise.resolve()
+      expect(p1Settled).toBe(false)
       r2([v2])
-      expect(await p2).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 5 }] })
     } else {
       r2([v2])
       expect(await p2).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 5 }] })
       r1([v1])
-      expect(await p1).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 3 }] })
     }
+    const [res1, res2] = await Promise.all([p1, p2])
+    expect(res1).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 5 }] })
+    expect(res2).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 5 }] })
     client.listSubscriptionPlans.mockResolvedValue([v1])
     expect(await service.subscription.purchaseWithBalance({ planId: 9 }))
       .toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
     client.listSubscriptionPlans.mockResolvedValue([v2])
     expect(await service.subscription.purchaseWithBalance({ planId: 9 })).toEqual({ ok: true, data: { purchased: true } })
+  })
+
+  it('fails the earlier listPlans caller too when the later concurrent read fails', async () => {
+    const { service, client } = fixture()
+    let r1!: (plans: NewApiSubscriptionPlan[]) => void
+    let reject2!: (reason: unknown) => void
+    client.listSubscriptionPlans
+      .mockImplementationOnce(() => new Promise((resolve) => { r1 = resolve }))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { reject2 = reject }))
+    const p1 = service.subscription.listPlans()
+    const p2 = service.subscription.listPlans()
+    r1([plan])
+    for (let i = 0; i < 4; i += 1) await Promise.resolve()
+    reject2(new RealmAccountError('NETWORK'))
+    const [res1, res2] = await Promise.all([p1, p2])
+    expect(res1).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
+    expect(res2).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
+  })
+
+  it('returns ACCOUNT_SWITCHED to all concurrent listPlans callers if account switches mid-flight', async () => {
+    const { adapter, service, client, state } = fixture()
+    let r1!: (plans: NewApiSubscriptionPlan[]) => void
+    let r2!: (plans: NewApiSubscriptionPlan[]) => void
+    client.listSubscriptionPlans
+      .mockImplementationOnce(() => new Promise((resolve) => { r1 = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { r2 = resolve }))
+    const p1 = service.subscription.listPlans()
+    const p2 = service.subscription.listPlans()
+    state.revision += 1
+    state.userId = 2
+    adapter.onSessionChanged()
+    r1([plan])
+    r2([{ ...plan, priceAmount: 5 }])
+    const [res1, res2] = await Promise.all([p1, p2])
+    expect(res1).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED', retryable: false } })
+    expect(res2).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED', retryable: false } })
+  })
+
+  it('rejects all concurrent listPlans callers consistently when the latest catalog contains duplicate plan ids', async () => {
+    const { service, client } = fixture()
+    let r1!: (plans: NewApiSubscriptionPlan[]) => void
+    let r2!: (plans: NewApiSubscriptionPlan[]) => void
+    client.listSubscriptionPlans
+      .mockImplementationOnce(() => new Promise((resolve) => { r1 = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { r2 = resolve }))
+    const p1 = service.subscription.listPlans()
+    const p2 = service.subscription.listPlans()
+    r1([plan])
+    for (let i = 0; i < 4; i += 1) await Promise.resolve()
+    r2([plan, { ...plan, title: '重复编号' }])
+    const [res1, res2] = await Promise.all([p1, p2])
+    expect(res1).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(res2).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
   })
 
   it.each(['solov', 'solov-api'] as const)('skips invalid subscription plans at the %s adapter boundary while keeping explicit zero-price plans purchasable', async (site) => {

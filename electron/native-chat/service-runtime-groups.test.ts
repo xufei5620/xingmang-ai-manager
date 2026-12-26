@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ManagedCliGroupCandidate } from '../managed-cli-groups'
-import type { UiAccountLease } from './service-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createNativeChatAccountModels } from './service-runtime-groups'
 
 const xm: UiAccountLease = { siteId: 'xm', userId: 4, sessionRevision: 6 }

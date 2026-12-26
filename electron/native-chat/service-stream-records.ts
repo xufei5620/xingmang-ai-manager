@@ -1,6 +1,11 @@
 import { isRecord } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
-import type { ChatActivityKind, ChatActivityRecord, ChatContextUsage, ChatMessageRecord } from './service-contract'
+import type {
+  ChatActivityKind,
+  ChatActivityRecord,
+  ChatContextUsage,
+  ChatMessageRecord,
+} from '../ui-bridge/core/chat-contract'
 import type { ServiceProviderId } from './service-model'
 import type { NativeChatActionCompletedEvent, NativeChatActionStartedEvent, NativeChatTokenUsage } from './types'
 

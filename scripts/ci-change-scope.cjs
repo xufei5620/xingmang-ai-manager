@@ -73,6 +73,8 @@ const macPackagingFiles = new Set([
   'scripts/stage-acceleration-bundle.cjs',
   'scripts/stage-image-upscale-runtime.cjs',
   'scripts/verify-packaged-hardening.cjs',
+  'scripts/package-ui-utils.cjs',
+  'scripts/verify-panels-dist.cjs',
   'scripts/build-orca-workbench.cjs',
   'scripts/ensure-orca-workbench.cjs',
   'vendor/orca/config/xm/build-xm-workbench.mjs',

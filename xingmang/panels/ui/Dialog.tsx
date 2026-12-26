@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
+import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
 import { OverlayRootContext } from './Popover'
@@ -30,6 +30,8 @@ function silenceBackground(root: HTMLElement): () => void {
 export function Dialog({ label, width, topPercent, className, bare, closeOnScrim, onClose, children }: DialogProps) {
   const overlayRoot = useContext(OverlayRootContext)
   const panel = useRef<HTMLDivElement>(null)
+  /** 从弹窗里再打开的弹窗和菜单画在这一层里：一定盖得住这个弹窗，也只让这个弹窗点不到。 */
+  const [nestedRoot, setNestedRoot] = useState<HTMLElement | null>(null)
 
   useLayoutEffect(() => {
     if (!overlayRoot) return undefined
@@ -44,9 +46,10 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
   }, [overlayRoot])
 
   function closeOnEscape(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'Escape' || !onClose) return
+    if (event.key !== 'Escape') return
+    // 不能关的弹窗也要拦下来，不然会把垫在底下的那个关掉。
     event.stopPropagation()
-    onClose()
+    onClose?.()
   }
 
   if (!overlayRoot) return null
@@ -55,8 +58,9 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
     <div className="xm-dialog-layer" style={style} onKeyDown={closeOnEscape}>
       <div className="xm-dialog-scrim" onClick={closeOnScrim ? onClose : undefined} />
       <div ref={panel} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={classNames(!bare && 'xm-dialog', className)} style={{ width: `min(${width}px, 100% - 48px)` }}>
-        {children}
+        <OverlayRootContext.Provider value={nestedRoot}>{children}</OverlayRootContext.Provider>
       </div>
+      <div ref={setNestedRoot} className="xm-dialog-nested" />
     </div>,
     overlayRoot,
   )

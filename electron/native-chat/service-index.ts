@@ -4,7 +4,7 @@ import {
   ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, readSafeUtf8FileSync,
   removeSafeDataFileSync, SafeDataReadLimitError, writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { UiAccountLease } from './service-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import {
   decodeNativeChatIndex, encodeNativeChatIndex, NativeChatIndexError, nativeChatIndexLimits,
 } from './service-index-codec'

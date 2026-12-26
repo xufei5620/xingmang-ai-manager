@@ -10,7 +10,7 @@ import type {
   NativeTheme,
 } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { installPlatformSystemApi } from './install-system-api'
+import { installPlatformAppearanceObserver, installPlatformSystemApi } from './install-system-api'
 import * as appearanceBridge from './appearance-change-bridge'
 import { PlatformSettingsStore } from './settings-store'
 import { platformChannels } from './contract'
@@ -128,6 +128,7 @@ describe('additional sandbox preload registration', () => {
       app.emit('browser-window-created', {}, window as unknown as BrowserWindow)
       await Promise.resolve()
       expect(onError).not.toHaveBeenCalled()
+      expect(notify).toHaveBeenCalledTimes(1)
       expect(notify).toHaveBeenCalledWith({ theme: 'dark', highContrast: true })
       expect(read).toHaveBeenCalledTimes(1)
       expect(app.getLoginItemSettings).not.toHaveBeenCalled()
@@ -135,6 +136,7 @@ describe('additional sandbox preload registration', () => {
       fs.writeFileSync(file, JSON.stringify({ version: 1, themePreference: 'light', highContrast: false }))
       nativeTheme.shouldUseHighContrastColors = false
       nativeTheme.emit('updated')
+      expect(notify).toHaveBeenCalledTimes(2)
       expect(notify).toHaveBeenLastCalledWith({ theme: 'light', highContrast: false })
       expect(contents.send).toHaveBeenCalledWith(platformChannels.stateChanged, expect.objectContaining({
         preferences: expect.objectContaining({ themePreference: 'light' }),
@@ -248,6 +250,85 @@ describe('host activity notifications', () => {
       expect(notifications.created[1]).toMatchObject({ body: expect.stringContaining('$12.34') })
     } finally {
       detachRendererDelivery(holdUntilReady)
+      dispose()
+    }
+  })
+})
+
+describe('1.0 appearance observer', () => {
+  it('forwards nativeTheme changes without registering preload scripts or classic platform IPC, and cleans up on dispose', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-1.0-appearance-'))
+    roots.push(root)
+    fs.writeFileSync(path.join(root, 'settings.json'), JSON.stringify({
+      version: 2,
+      workspace: root,
+      theme: 'system',
+    }))
+    fs.writeFileSync(path.join(root, 'platform-settings.json'), JSON.stringify({
+      version: 1,
+      themePreference: 'system',
+      highContrast: false,
+    }))
+
+    const app = Object.assign(new EventEmitter(), {
+      getPath: vi.fn(() => root),
+    })
+    const nativeTheme = Object.assign(new EventEmitter(), {
+      themeSource: 'system' as const,
+      shouldUseDarkColors: false,
+      shouldUseHighContrastColors: false,
+    })
+    const session = {
+      registerPreloadScript: vi.fn(),
+    }
+    const window = Object.assign(new EventEmitter(), {
+      webContents: { getType: () => 'window', session },
+      getTitle: () => '星芒AI管理工具',
+      isDestroyed: () => false,
+      getParentWindow: () => null,
+    })
+
+    // appearance-change-bridge 按模块级 lastDelivered 去重；先推入相反快照，保证后续用例的首次 light 通知必达。
+    appearanceBridge.notifyAppearanceChanged({ theme: 'dark', highContrast: true })
+
+    const seen: appearanceBridge.PlatformAppearanceSnapshot[] = []
+    const detachListener = appearanceBridge.attachAppearanceChangeListener((appearance) => {
+      seen.push(appearance)
+    })
+    const onError = vi.fn()
+    const dispose = installPlatformAppearanceObserver({
+      app: app as unknown as App,
+      nativeTheme: nativeTheme as unknown as NativeTheme,
+      onError,
+    })
+
+    try {
+      app.emit('browser-window-created', {}, window as unknown as BrowserWindow)
+      await Promise.resolve()
+
+      expect(session.registerPreloadScript).not.toHaveBeenCalled()
+      expect(onError).not.toHaveBeenCalled()
+      expect(seen).toEqual([{ theme: 'light', highContrast: false }])
+
+      nativeTheme.shouldUseDarkColors = true
+      nativeTheme.emit('updated')
+      expect(seen).toEqual([
+        { theme: 'light', highContrast: false },
+        { theme: 'dark', highContrast: false },
+      ])
+
+      nativeTheme.shouldUseDarkColors = false
+      nativeTheme.shouldUseHighContrastColors = true
+      nativeTheme.emit('updated')
+      expect(seen.at(-1)).toEqual({ theme: 'light', highContrast: true })
+
+      dispose()
+      expect(nativeTheme.listenerCount('updated')).toBe(0)
+      nativeTheme.shouldUseDarkColors = true
+      nativeTheme.emit('updated')
+      expect(seen).toHaveLength(3)
+    } finally {
+      detachListener()
       dispose()
     }
   })

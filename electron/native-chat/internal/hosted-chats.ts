@@ -1,7 +1,8 @@
 import { inspectAiImage } from '../../ai-asset-store'
 import { CHAT_ATTACHMENT_LIMITS } from '../../ai-chat-attachments'
 import { createNativeChatService, type NativeChatService, type NativeChatServiceOptions } from '../service'
-import type { ChatDomainEvent, ChatErrorCode, UiAccountLease } from '../service-contract'
+import type { ChatDomainEvent, ChatErrorCode } from '../../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { failure } from '../service-scope'
 import type { NativeChatTurnExtras } from '../service-turns'
 import type {

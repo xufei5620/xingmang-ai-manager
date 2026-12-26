@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { isRecord } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
-import { CHAT_INTERACTION_MODES, CHAT_PERMISSION_MODES, CHAT_TURN_STOP_REASONS } from './service-contract'
-import type { UiAccountLease } from './service-contract'
+import { CHAT_INTERACTION_MODES, CHAT_PERMISSION_MODES, CHAT_TURN_STOP_REASONS } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatIndex, ServiceProviderId } from './service-model'
 
 export const nativeChatIndexLimits = Object.freeze({

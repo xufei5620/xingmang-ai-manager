@@ -729,4 +729,32 @@ describe('application tray remote-control switch', () => {
     controller.updateSnapshot({ installedTools: [], remoteControlOn: false })
     expect(vi.mocked(runtime.buildMenu).mock.calls.at(-1)![0].map((entry) => entry.label)).not.toContain('关闭遥控')
   })
+
+  it('adds UI switch item right before the quit separator only when both label and handler are provided', () => {
+    const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn() }
+    const withoutSwitch = buildApplicationTrayMenu({ installedTools: [] }, actions, () => undefined)
+    expect(withoutSwitch.map((entry) => entry.label)).not.toContain('切回经典界面')
+
+    const onlyLabel = buildApplicationTrayMenu({ installedTools: [] }, { ...actions, uiSwitchLabel: '切回经典界面' }, () => undefined)
+    expect(onlyLabel.map((entry) => entry.label)).not.toContain('切回经典界面')
+
+    const onSwitchUi = vi.fn()
+    const run = vi.fn((action: () => unknown) => { void action() })
+    const withSwitch = buildApplicationTrayMenu(
+      { installedTools: [] },
+      { ...actions, uiSwitchLabel: '切回经典界面', onSwitchUi },
+      run,
+    )
+    const labels = withSwitch.map((entry) => entry.label ?? entry.type)
+    const settingsIdx = labels.indexOf('设置')
+    const switchIdx = labels.indexOf('切回经典界面')
+    const quitIdx = labels.indexOf('退出')
+    expect(switchIdx).toBe(settingsIdx + 1)
+    expect(labels[switchIdx + 1]).toBe('separator')
+    expect(quitIdx).toBe(switchIdx + 2)
+
+    click(withSwitch, '切回经典界面')
+    expect(run).toHaveBeenCalledOnce()
+    expect(onSwitchUi).toHaveBeenCalledOnce()
+  })
 })

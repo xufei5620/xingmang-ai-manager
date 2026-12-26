@@ -18,15 +18,16 @@ function cleanBuildEnvironment() {
   return { ...environment, CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
 }
 
-function loadPackagingConfig() {
+function loadPackagingConfig(overrides = {}) {
   const result = spawnSync(process.execPath, ['-e', `
     const config = require(${JSON.stringify(configPath)})
     process.stdout.write(JSON.stringify({
       files: config.files,
       extraResources: config.extraResources,
+      extraMetadata: config.extraMetadata,
       icons: [config.win.icon, config.mac.icon, config.linux.icon],
     }))
-  `], { cwd: root, encoding: 'utf8', env: cleanBuildEnvironment() })
+  `], { cwd: root, encoding: 'utf8', env: { ...cleanBuildEnvironment(), ...overrides } })
   assert.equal(result.status, 0, result.stderr)
   return JSON.parse(result.stdout)
 }
@@ -50,9 +51,11 @@ function iconNamesTheMainProcessLoads() {
 }
 
 test('packaging only includes runtime PNG/ICO icons from assets/brand/v3 without duplicating extraResources', () => {
-  const { files, extraResources } = loadPackagingConfig()
+  const { files, extraResources, extraMetadata } = loadPackagingConfig()
   assert.ok(files.includes('dist-canvas/**/*'))
   assert.ok(files.includes('dist-orca/**/*'))
+  assert.equal(files.includes('dist-panels/**/*'), false)
+  assert.equal('xingmangUi' in extraMetadata, false)
   assert.ok(files.includes('assets/brand/v3/*.{png,ico}'))
   assert.equal(files.includes('assets/**/*'), false)
   for (const directory of [
@@ -93,4 +96,18 @@ test('every icon the main process loads is in assets/brand/v3', () => {
 test('every installer icon electron-builder is told to use exists', () => {
   const missing = loadPackagingConfig().icons.filter((icon) => !fs.existsSync(path.join(root, icon)))
   assert.deepEqual(missing, [])
+})
+
+test('XINGMANG_UI=1.0 includes dist-panels and writes xingmangUi metadata while invalid values abort', () => {
+  const next = loadPackagingConfig({ XINGMANG_UI: '1.0' })
+  assert.ok(next.files.includes('dist-panels/**/*'))
+  assert.equal(next.extraMetadata.xingmangUi, '1.0')
+
+  const invalid = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(configPath)})`], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...cleanBuildEnvironment(), XINGMANG_UI: '2.0' },
+  })
+  assert.notEqual(invalid.status, 0)
+  assert.match(invalid.stderr, /XINGMANG_UI 只接受精确的 1\.0 或留空/)
 })

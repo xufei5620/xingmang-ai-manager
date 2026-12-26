@@ -55,7 +55,13 @@ function installPackage(root, relativeDirectory, packageJson, licenseText = `Cop
 
 // A project with one interface chunk, one canvas chunk and a two-level
 // production dependency tree, laid out the way compile leaves the real one.
-function createFixtureProject(t, { rendererPackages = ['react', 'mediabunny'], canvasPackages = ['@xyflow/react'], renderer = 'v2', extraPackages = {} } = {}) {
+function createFixtureProject(t, {
+  rendererPackages = ['react', 'mediabunny'],
+  panelsPackages = ['react', '@fontsource-variable/inter', '@fontsource-variable/noto-sans-sc'],
+  canvasPackages = ['@xyflow/react'],
+  renderer = 'v2',
+  extraPackages = {},
+} = {}) {
   const root = temporaryDirectory(t)
   writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0', dependencies: { 'main-dep': '^1.0.0' } }))
   installPackage(root, 'node_modules/main-dep', {
@@ -65,11 +71,14 @@ function createFixtureProject(t, { rendererPackages = ['react', 'mediabunny'], c
   const known = {
     react: { name: 'react', version: '19.2.8', license: 'MIT', repository: { type: 'git', url: 'https://github.com/facebook/react.git', directory: 'packages/react' } },
     mediabunny: { name: 'mediabunny', version: '1.61.4', license: 'MPL-2.0', repository: 'git+https://github.com/Vanilagy/mediabunny.git' },
+    '@fontsource-variable/inter': { name: '@fontsource-variable/inter', version: '5.3.2', license: 'OFL-1.1' },
+    '@fontsource-variable/noto-sans-sc': { name: '@fontsource-variable/noto-sans-sc', version: '5.3.2', license: 'OFL-1.1' },
     '@xyflow/react': { name: '@xyflow/react', version: '12.11.3', license: 'MIT' },
     ...extraPackages,
   }
   for (const [name, packageJson] of Object.entries(known)) installPackage(root, `node_modules/${name}`, packageJson)
   writeFile(path.join(root, 'dist', 'assets', 'index-renderer.js'), '')
+  writeFile(path.join(root, 'dist-panels', 'assets', 'index-panels.js'), '')
   writeFile(path.join(root, 'dist-canvas', 'assets', 'index-canvas.js'), '')
   writeBundleManifest(root, buildBundleManifest({
     bundle: 'renderer',
@@ -77,6 +86,14 @@ function createFixtureProject(t, { rendererPackages = ['react', 'mediabunny'], c
     chunks: ['assets/index-renderer.js'],
     workerBuilds: 1,
     packageDirectories: rendererPackages.map((name) => path.join(root, 'node_modules', name)),
+    toolchainPackages: [],
+  }))
+  writeBundleManifest(root, buildBundleManifest({
+    bundle: 'panels',
+    renderer: '1.0',
+    chunks: ['assets/index-panels.js'],
+    workerBuilds: 0,
+    packageDirectories: panelsPackages.map((name) => path.join(root, 'node_modules', name)),
     toolchainPackages: [],
   }))
   writeBundleManifest(root, buildBundleManifest({
@@ -164,10 +181,11 @@ test('merges the interface, canvas and main process packages into one sorted lis
   const root = createFixtureProject(t, { canvasPackages: ['@xyflow/react', 'react'] })
   const entries = collectThirdPartyEntries(root)
   assert.deepEqual(entries.map((entry) => `${entry.name}@${entry.version}`), [
-    '@xyflow/react@12.11.3', 'main-dep@1.0.0', 'mediabunny@1.61.4', 'nested-dep@2.0.0', 'react@19.2.8', 'zod@4.6.7',
+    '@fontsource-variable/inter@5.3.2', '@fontsource-variable/noto-sans-sc@5.3.2', '@xyflow/react@12.11.3', 'main-dep@1.0.0', 'mediabunny@1.61.4', 'nested-dep@2.0.0', 'react@19.2.8', 'zod@4.6.7',
   ])
   const byName = Object.fromEntries(entries.map((entry) => [entry.name, entry]))
-  assert.deepEqual([...byName.react.usedIn].sort(), ['canvas', 'interface'])
+  assert.deepEqual([...byName.react.usedIn].sort(), ['1.0 interface', 'canvas', 'interface'])
+  assert.deepEqual([...byName['@fontsource-variable/inter'].usedIn], ['1.0 interface'])
   assert.deepEqual([...byName['nested-dep'].usedIn], ['main process'])
   assert.deepEqual([...byName.zod.usedIn], ['codexhost worker'])
   assert.equal(byName.react.source, 'https://github.com/facebook/react/tree/HEAD/packages/react')
@@ -214,6 +232,8 @@ test('fails when the worker or canvas half of the list was not collected', (t) =
   assert.throws(() => collectThirdPartyEntries(withoutWorker), /视频拼片后台线程的 mediabunny 不在第三方包名单里/)
   const withoutCanvas = createFixtureProject(t, { canvasPackages: [] })
   assert.throws(() => collectThirdPartyEntries(withoutCanvas), /画布的 @xyflow\/react 不在第三方包名单里/)
+  const withoutPanelsFonts = createFixtureProject(t, { panelsPackages: ['react'] })
+  assert.throws(() => collectThirdPartyEntries(withoutPanelsFonts), /1\.0 界面字体的 @fontsource-variable\/inter 不在第三方包名单里/)
   // The frozen rollback interface has no video studio, so its build is not held to the v2 list.
   const legacy = createFixtureProject(t, { rendererPackages: ['react'], renderer: 'legacy' })
   assert.doesNotThrow(() => collectThirdPartyEntries(legacy))
@@ -237,8 +257,10 @@ test('writes every entry with its version, license, source and full license text
     extras: [{ name: 'Electron', version: '45.1.0', license: 'MIT', source: 'https://github.com/electron/electron', usedIn: ['application runtime'], texts: [{ name: 'LICENSE', text: 'Copyright (c) Electron contributors\r\n' }], notes: [] }],
   })
   assert.ok(text.startsWith(`${NOTICES_HEADING}\n`))
-  assert.match(text, /Components: 7\n/)
+  assert.match(text, /Components: 9\n/)
   assert.match(text, /\n={80}\nElectron 45\.1\.0\nLicense: MIT\nSource: https:\/\/github\.com\/electron\/electron\nUsed in: application runtime\n-{80}\nLICENSE:\n\nCopyright \(c\) Electron contributors\n/)
+  assert.match(text, /\n@fontsource-variable\/inter 5\.3\.2\nLicense: OFL-1\.1\n/)
+  assert.match(text, /\n@fontsource-variable\/noto-sans-sc 5\.3\.2\nLicense: OFL-1\.1\n/)
   assert.match(text, /\nmediabunny 1\.61\.4\nLicense: MPL-2\.0\nSource: https:\/\/github\.com\/Vanilagy\/mediabunny\nUsed in: interface\nDistributed unmodified\. Source of this exact version: https:\/\/www\.npmjs\.com\/package\/mediabunny\/v\/1\.61\.4\n/)
   assert.doesNotMatch(text, /\r/)
   assert.ok(text.endsWith(`${'='.repeat(80)}\n`))
@@ -247,10 +269,13 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@anthropic-ai/claude-agent-sdk', '@lobehub/icons', 'Antigravity', 'BytePioneer-AI/codex-host', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'StablyAI', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@anthropic-ai/claude-agent-sdk', '@lobehub/icons', 'Antigravity', 'BytePioneer-AI/codex-host', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'StablyAI', 'jpeg-js', 'lucide-static', 'onnxruntime-common', 'onnxruntime-web'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
+  assert.deepEqual(byName['@lobehub/icons'].usedIn, ['interface', '1.0 interface'])
+  assert.equal(byName['lucide-static'].license, 'ISC')
+  assert.match(byName['lucide-static'].texts[0].text, /Cole Bemis/)
   assert.match(byName.OpenCV.texts[0].text, /Apache License/)
   assert.deepEqual(byName.OpenAI.texts.map((entry) => entry.name), ['NOTICE', 'LICENSE'])
   assert.equal(byName.Nsis7z.license, 'LGPL-2.1')
@@ -305,6 +330,7 @@ test('refuses to register onnxruntime license files from another version than th
     'vendor/codexhost/SOURCE.json', 'vendor/codexhost/package-lock.json',
     'vendor/codexhost/LICENSE', 'vendor/codexhost/COPYING.GPL-3.0',
     'vendor/orca/package.json', 'vendor/orca/LICENSE',
+    'xingmang/panels/ui/icon-data.ts', 'node_modules/lucide-react/LICENSE',
   ]
   for (const relative of read) {
     fs.mkdirSync(path.dirname(path.join(fixtureRoot, relative)), { recursive: true })

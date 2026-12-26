@@ -37,7 +37,7 @@
 
 完整模块地图（主进程按子系统、`electron/platform/`、renderer-v2、macOS / Linux 模块）在 `docs/MODULE-MAP.md`，找文件时再读。常驻要点只有三条：
 
-- **跨进程通道有三套，各自一组「契约 + preload + 注册」**：主窗口业务通道 `ipc-contract.ts` + `preload.ts` + `ipc.ts`；主窗口系统设置与通知 `platform/contract.ts` + `platform/preload.ts` + `platform/ipc.ts`（`xingmang-platform:*`）；画布窗口 `canvas-contract.ts` + `canvas-preload.ts` + `canvas-window.ts`（`canvas-host:*`）。三个 preload 里的通道表都是 sandbox 约束下的有意重复（见 I7、T1）。
+- **跨进程通道有四套，各自一组「契约 + preload + 注册」**：主窗口业务通道 `ipc-contract.ts` + `preload.ts` + `ipc.ts`；主窗口系统设置与通知 `platform/contract.ts` + `platform/preload.ts` + `platform/ipc.ts`（`xingmang-platform:*`，仅经典 `renderer-v2`）；1.0 新界面隔离桥 `ui-bridge/contract.ts` + `ui-bridge/preload.ts` + `ui-bridge/register.ts`（`xingmang-ui:*`）；画布窗口 `canvas-contract.ts` + `canvas-preload.ts` + `canvas-window.ts`（`canvas-host:*`）。四个 preload 里的通道表都是 sandbox 约束下的有意重复（见 I7、T1）。
 - **本项目的复杂度不在业务，在提权、可信路径与原子写入这套边界上**——`command-runner.ts` / `windows-elevation.ts` / `windows-machine-paths.ts` / `trusted-temp.ts` / `config-files.ts` / `config-files-context.ts`（见第 4 节）。
 - **画布是全项目唯一运行第三方前端代码且有宿主桥的地方**（源码 `canvas-v2/`，产物 `dist-canvas/` 不入 git），全部 AI 调用都在主进程完成（见 I15、T13）。另外两个加载外部网页的是充值的支付窗口 `payment-window.ts` 和「开发票」的开票窗口 `invoice-portal-window.ts`，都不挂 preload（见 I15）。
 
@@ -124,7 +124,7 @@ Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ig
 *已登记的例外*：明文跨 IPC 只走这几条专用通道，全都在 `ipc-channel-policy.ts` 里标了成功不记日志（同 I13）：`config:reveal-api-key`；`account:reveal-key`（复制账号密钥时取一次明文）；`account:reset-password` 的返回值（服务端生成的新密码）与 `account:copy-reset-password` 的入参；`config:check-deepseek-key` 的入参（Codex「DeepSeek 开放平台」来源验证客户自带的 DeepSeek 密钥，主进程只拿它去问 DeepSeek 的 `/models`，见 `docs/CODEX-ACCOUNT-CONFIG.md`）；「记住密码」的 `account:get-remembered-login` / `account:set-remembered-login`——这一对是**有意的产品取舍**（勾了就要看见填好的登录框，渲染层没别的途径拿到它），落盘由 `account-credential-store.ts` 以 `safeStorage` 加密。**只能是专用通道**，明文永不许搭普通查询（登录态快照、账号资料、诊断导出）的便车；新增一条要在这里登记。
 
 **I4. 所有 `ipcMain.handle` 必须经 `registerTrustedHandler`。**
-它统一做 sender URL 校验、结构化日志、dispose 注册。**两处例外，都只服务一个窗口、且校验比它更窄**：`canvas-host:*` 由 `canvas-window.ts` 的 `registerCanvasHandler` 注册（`assertTrustedCanvasSender` 只放行画布窗口自身的 sender，主窗口调会被拒）；`xingmang-platform:*` 由 `platform/ipc.ts` 的 `registerPlatformHandlers` 注册（`assertPlatformOwner` 只放行主窗口主框架）。两者都要自己补齐日志这一半：platform 侧走 `registerPlatformHandlers` 的 `log` 回调，由 `platform/runtime-log-bridge.ts` 接到 `runtimeLog`（handler 比 `RuntimeLogStore` 先注册，中间这段缓冲后补发）。新通道不许效仿，除非同样只服务一个隔离窗口。
+主窗口业务通道（`ipc.ts`）与 1.0 新界面隔离桥（`ui-bridge/register.ts`）共用 `ipc/trusted-handler.ts`（`createTrustedIpcRegistrar` / `registerTrustedHandler`），统一做 sender URL 校验、账号隔离、结构化日志与 dispose 注册。**两处例外，都只服务一个窗口、且校验比它更窄**：`canvas-host:*` 由 `canvas-window.ts` 的 `registerCanvasHandler` 注册（`assertTrustedCanvasSender` 只放行画布窗口自身的 sender，主窗口调会被拒）；`xingmang-platform:*` 由 `platform/ipc.ts` 的 `registerPlatformHandlers` 注册（`assertPlatformOwner` 只放行主窗口主框架）。两者都要自己补齐日志这一半：platform 侧走 `registerPlatformHandlers` 的 `log` 回调，由 `platform/runtime-log-bridge.ts` 接到 `runtimeLog`（handler 比 `RuntimeLogStore` 先注册，中间这段缓冲后补发）。新通道不许效仿，除非同样只服务一个隔离窗口。
 
 **I5. IPC 入参一律视为敌意输入，必须显式校验。**
 渲染进程虽是自家代码，但 XSS/依赖投毒后就是攻击面。`parseSessionId` 的 UUID 正则同时防路径穿越。
@@ -135,7 +135,7 @@ Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ig
 renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守这条边界的是门禁 `scripts/verify-renderer-boundary.test.cjs`：渲染层能值导入的主进程模块只能是它 `valueImportable` 名单上的，名单上的每个模块都不许依赖 Node；只被 `import type` 的放 `typeImportableOnly`。名单上的每个模块第一行都是同一句 `// @renderer-importable: …` 标记，门禁核对标记和名单完全一致、名单上模块值导入的主进程模块也都在名单上，所以光看文件头就知道它会进渲染层。要让渲染层值导入一个新的主进程模块，就是改这张名单、在旁边写明它为什么不碰 Node，再把门禁里那整行标记照抄到模块第一行。
 *违反后果*：加一个 `export { xxx } from './system-service'` → Vite 尝试打包 `node:fs` → 构建失败，或更糟：主进程逻辑泄进渲染进程。
 
-**I7. 三个 preload（`preload.ts`、`platform/preload.ts`、`canvas-preload.ts`）都是 sandbox 脚本，不能 import 本地运行时模块。**
+**I7. 四个 preload（`preload.ts`、`platform/preload.ts`、`ui-bridge/preload.ts`、`canvas-preload.ts`）都是 sandbox 脚本，不能 import 本地运行时模块。**
 这是每套通道表都被复制两份的**唯一原因**（契约里一份、preload 里一份字面量，由各自的测试钉住）。
 *违反后果*：preload 加载失败 → `window.xingmang` undefined → 白屏，且打包版禁用了 devtools 难以排查。
 
@@ -180,8 +180,8 @@ renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守
 
 **T1. 加/删 IPC 通道 → 同一套的契约、注册、preload 三处必须一致。**
 主窗口业务通道是 `ipc-contract.ts`、`ipc.ts`、`preload.ts`；处理器按域分在 `ipc/handlers/` 下，新通道加进它那个域的文件，`ipc.ts` 只管组装。`ipc.test.ts` 把实际注册的通道和 `ipcInvokeChannels` 排序后比对，漏注册、多注册、重复注册都会红；`preload.test.ts` 钉住 preload 里那份通道表副本。主窗口这套另有第四处 `ipc-channel-policy.ts`：每条通道要表态日志里记什么、要不要等账号，漏了是编译错。这几处都**不看先后顺序**，新通道放在哪一行都行，并行加通道不用排队。
-另两套各自成组：`platform/contract.ts` 的 `platformChannels` + `platform/ipc.ts` + `platform/preload.ts`（`platform/ipc.test.ts`、`platform/preload.test.ts` 钉住）；`canvas-contract.ts` 的 `canvasHostChannels` + `canvas-window.ts` + `canvas-preload.ts`（`canvas-window.test.ts` 钉住）。
-三个契约文件都列在 `.github/CODEOWNERS` 里：通道数就是渲染进程能碰到的主进程入口（I5），加通道要让 yoyo 看得见。
+另两套各自成组：`platform/contract.ts` 的 `platformChannels` + `platform/ipc.ts` + `platform/preload.ts`（`platform/ipc.test.ts`、`platform/preload.test.ts` 钉住）；`canvas-contract.ts` 的 `canvasHostChannels` + `canvas-window.ts` + `canvas-preload.ts`（`canvas-window.test.ts` 钉住）。第四套 1.0 新界面隔离桥是 `ui-bridge/contract.ts`（只许 `import type`）+ `ui-bridge/policy.ts` + `ui-bridge/validators.ts` + `ui-bridge/register.ts` + `ui-bridge/preload.ts`（由 `ui-bridge/ui-bridge.test.ts` 与 `ui-bridge/preload.test.ts` 钉住）。这一套里只有账号、充值、对话、窗口四个领域这样写；**其余领域一律进 `ui-bridge/domains/`，每个领域一份，不改上面那几个文件**：`domains/<领域>.ts` + `domains/registry.ts` 一行 + `ui-bridge/preload.ts` 的 `uiDomainMethods` 一行 + `bootstrap/ui-domains/` 里的服务，步骤见 `docs/1.0/17-add-a-domain.md`。
+四个契约文件与 `ui-bridge/preload.ts` 都列在 `.github/CODEOWNERS` 里：通道数就是渲染进程能碰到的主进程入口（I5），加通道要让 yoyo 看得见。
 
 **T2. 给 `ProviderId` 加第 5 个 CLI → 改动点已收口，编译器/测试会带你走完。**
 

@@ -1,9 +1,9 @@
 // 把新界面装进真的软件窗口里看：只用示例数据，不联网，不碰星芒现有的主进程。
-// 用法：npx vite build -c xingmang/panels/vite.config.ts && npx electron xingmang/panels/preview/window/main.cjs
+// 用法：npm run panels:preview
 const { app, BrowserWindow, ipcMain, session } = require('electron')
 const path = require('node:path')
 
-const page = path.resolve(__dirname, '../../../../dist-panels/index.html')
+const page = path.resolve(__dirname, '../../../../dist-panels-preview/index.html')
 const channels = { minimize: 'preview:minimize', toggleMaximize: 'preview:toggle-maximize', close: 'preview:close' }
 
 function createWindow() {

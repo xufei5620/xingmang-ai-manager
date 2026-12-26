@@ -373,6 +373,8 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     try {
       sent = await chatController.service.sendMessage({
         conversationId: created.data.conversationId,
+        // 对话是刚为这一条新建的，拿对话编号当发送编号就不会重。
+        clientRequestId: `first-${created.data.conversationId}`,
         text: draft.text,
         ...(draft.skillIds.length > 0 ? { skillIds: draft.skillIds } : {}),
         ...(attachmentCheck.data.length > 0 ? { attachments: attachmentCheck.data } : {}),

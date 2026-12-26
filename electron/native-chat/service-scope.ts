@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type {
-  ChatDomainEvent, ChatErrorCode, UiAccountLease, UiDomainError, UiResult,
-} from './service-contract'
+import type { ChatDomainEvent, ChatErrorCode } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 import { mapErrorToNativeChatError, toChatUiError } from './types'
 
 export type ChatResult<T> = UiResult<T, ChatErrorCode>
