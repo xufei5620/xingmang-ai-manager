@@ -108,12 +108,14 @@ async function publish(session: RecoverySession, root: RecoveryRoot, prepared: P
 
 // A pending attempt has no trusted content digest yet. An orphaned partial
 // download cannot be promoted, nor can a leftover final file be claimed.
-async function startAttempt(session: RecoverySession, root: RecoveryRoot, record: RecoveryRecord) {
-  requireEvidence(record.phase === 'pending' && !record.reason)
+// Returns with the old attempt's lock held.
+async function reclaimAttempt(
+  session: RecoverySession, root: RecoveryRoot, record: RecoveryRecord,
+): Promise<(() => void) | null> {
   assertNoRecoveryObject(root, record.deliveryId)
   const previous = record.attempt
   if (previous) requireEvidence(previous.rootId === root.rootId && previous.generation === root.generation)
-  const releaseOld = previous && attemptLock(session, previous.attemptId)
+  const release = previous && attemptLock(session, previous.attemptId)
   try {
     const dir = path.join(root.directory, 'recovered', 'v1', record.deliveryId)
     if (recoveryDirectoryExists(dir)) {
@@ -126,6 +128,41 @@ async function startAttempt(session: RecoverySession, root: RecoveryRoot, record
         await discardRecoveryPart(path.join(dir, entry.name), previous.attemptId, session.assertCurrent)
       }
     }
+    return release
+  } catch (error) {
+    release?.()
+    throw error
+  }
+}
+
+/**
+ * Before the media folder changes, no receipt may still point at the old
+ * generation. Finishes what already has its bytes, and takes back downloads
+ * that have not. Caller holds the root and inbox locks.
+ */
+export async function settleRecoveryAttempts(
+  session: RecoverySession, root: RecoveryRoot, records: Iterable<RecoveryRecord>,
+): Promise<void> {
+  for (const record of records) {
+    session.assertCurrent()
+    if (record.phase === 'prepared') {
+      const release = attemptLock(session, record.attempt.attemptId)
+      try { await publish(session, root, record) } finally { release() }
+    } else if (record.phase === 'pending' && record.attempt) {
+      const release = await reclaimAttempt(session, root, record)
+      try {
+        const next = await updateRecoveryRecord(session, record, { ...record, attempt: null })
+        requireEvidence(next.attempt === null)
+      } finally { release?.() }
+    }
+  }
+}
+
+async function startAttempt(session: RecoverySession, root: RecoveryRoot, record: RecoveryRecord) {
+  requireEvidence(record.phase === 'pending' && !record.reason)
+  const releaseOld = await reclaimAttempt(session, root, record)
+  try {
+    const dir = path.join(root.directory, 'recovered', 'v1', record.deliveryId)
     session.assertCurrent()
     ensureRecoveryDirectory(dir)
     const attempt = { attemptId: randomUUID(), rootId: root.rootId, generation: root.generation }

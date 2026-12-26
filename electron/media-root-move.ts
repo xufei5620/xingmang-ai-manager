@@ -1,0 +1,678 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { readDirectoryEntries } from './bounded-directory'
+import { copyBoundedFileExclusive, readBoundedFileDigest } from './bounded-file'
+import { readDiskSpace } from './disk-space'
+import { isRealmRecord } from './realm-account'
+import { readRecoveryState, RecoveryBusy, requireEvidence, type RecoverySession } from './recovery-account'
+import { recoveryRoot, settleRecoveryAttempts } from './recovery-delivery'
+import {
+  assertRecoveryPath, ensureRecoveryDirectory, publishRecoveryDirectory, recoveryDirectoryExists, syncRecoveryDirectory,
+  writeRecoveryJson,
+} from './recovery-files'
+import { isRecoveryUuid, parseStrictJson } from './recovery-inbox-v1'
+import { tryRecoveryLock } from './recovery-lock'
+import { objectIndex, overlaps, volumeId, type Location } from './recovery-media-root'
+import { readRecoveryIndex } from './recovery-record-index'
+import { accountScope, claimMediaRootFolder, locateMediaRoot, mediaRootTablePath } from './media-root-setup'
+import {
+  assertMediaRootBackup, findMediaRootDirectories, mediaRootJsonLimit, mediaRootManifestDocument, mediaRootTableDocument,
+  parseMediaRootManifest, readMediaRootDocument, readMediaRootTable, type MediaRootManifest, type MediaRootTable,
+} from './media-root-registry'
+import { localPathPresentSync } from './safe-local-data'
+
+/** What an account folder may hold. Anything else there is not ours to interpret and stays where it is. */
+const CONTENT_DIRECTORIES = ['projects', 'drafts', 'assets', 'copies', 'recovered', 'requests', 'stash']
+const OWN_ENTRIES = new Set(['.canvas.lock', 'manifest.json', '.manifest.json.bak', 'objects', 'moves'])
+const NOISE = new Set(['.ds_store', 'desktop.ini', 'thumbs.db'])
+const MAXIMUM_ENTRIES = 200_000
+const MAXIMUM_DEPTH = 24
+const MAXIMUM_FILE_BYTES = 8 * 1024 ** 3
+/** Rows, lists and rounding up to whole disk blocks. */
+const SPACE_MARGIN_BYTES = 200 * 1024 ** 2
+const LIST_BATCH_BYTES = 48 * 1024
+const LABEL = '素材文件'
+
+export interface MediaRootMoveProgress {
+  files: number
+  totalFiles: number
+  bytes: number
+  totalBytes: number
+}
+
+export interface MediaRootMoveOptions {
+  signal?: AbortSignal
+  onProgress?(progress: MediaRootMoveProgress): void
+  readSpace?: typeof readDiskSpace
+}
+
+export interface MediaRootMoveResult {
+  files: number
+  bytes: number
+  /** Listed works whose file was already gone from the old folder. Earlier folders are still searched for them. */
+  missing: number
+  /** Entries the app did not create. They stay in the old folder. */
+  leftBehind: number
+}
+
+interface MoveTransaction {
+  version: 1
+  transactionId: string
+  siteId: string
+  userId: string
+  fromRootId: string
+  toRootId: string
+  expectedGeneration: number
+  phase: 'prepared' | 'verified'
+  volumeId: string
+  pathHint: string
+  digest: string | null
+}
+
+interface ListedFile {
+  path: string
+  bytes: number
+  sha256: string
+}
+
+interface SourceListing {
+  files: { path: string; bytes: number }[]
+  rows: string[]
+  bytes: number
+  leftBehind: number
+  /** Identity, size and times of every file, to prove that nothing changed before the switch. */
+  snapshot: Map<string, string>
+}
+
+function refuse(message: string): never {
+  throw new Error(message)
+}
+
+function unverifiable(): never {
+  refuse('素材文件夹的搬家记录无法核对。原来的文件都没有动，请联系客服。')
+}
+
+function transactionPath(session: RecoverySession): string {
+  return path.join(path.dirname(mediaRootTablePath(session)), 'transaction.json')
+}
+
+function hex(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+}
+
+async function readTransaction(session: RecoverySession): Promise<MoveTransaction | null> {
+  const file = transactionPath(session)
+  if (!recoveryDirectoryExists(path.dirname(file))) return null
+  const value = await readMediaRootDocument(file, session.assertCurrent)
+  if (value === null) return null
+  const { owner } = session
+  if (!isRealmRecord(value) || Object.keys(value).length !== 11 || value.version !== 1
+    || value.siteId !== owner.siteId || value.userId !== owner.userId || !isRecoveryUuid(value.transactionId)
+    || !isRecoveryUuid(value.fromRootId) || !isRecoveryUuid(value.toRootId) || value.fromRootId === value.toRootId
+    || typeof value.expectedGeneration !== 'number' || !Number.isSafeInteger(value.expectedGeneration)
+    || value.expectedGeneration < 1 || (value.phase !== 'prepared' && value.phase !== 'verified')
+    || typeof value.volumeId !== 'string' || typeof value.pathHint !== 'string'
+    || (value.phase === 'verified' ? !hex(value.digest) : value.digest !== null)) unverifiable()
+  return value as unknown as MoveTransaction
+}
+
+/** One move at a time for this account, in any window. Released by the system if the app dies. */
+async function withMoveLock<T>(session: RecoverySession, work: () => Promise<T>): Promise<T> {
+  session.assertCurrent()
+  const directory = path.dirname(mediaRootTablePath(session))
+  if (!recoveryDirectoryExists(directory)) refuse('还没有设置素材文件夹。')
+  const release = tryRecoveryLock(path.join(directory, '.move.lock'))
+  if (!release) throw new RecoveryBusy()
+  try { return await work() } finally { release() }
+}
+
+/** The new account folder is built beside its final name, on the same volume, and appears with one rename. */
+function targetPaths(session: RecoverySession, custom: string, transactionId: string) {
+  const live = path.join(custom, accountScope(session))
+  const beside = path.join(path.dirname(live), '.' + path.basename(live) + '.' + transactionId)
+  return { live, stage: beside + '.move', previous: beside + '.previous' }
+}
+
+function moveDirectory(accountDirectory: string, transactionId: string): string {
+  return path.join(accountDirectory, 'moves', 'v1', transactionId)
+}
+
+function fileSnapshot(file: string): string {
+  const stats = fs.lstatSync(file, { bigint: true })
+  if (!stats.isFile() || stats.nlink !== 1n) refuse('素材文件夹里有不能搬的链接文件，请先移走再试。')
+  return [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(':')
+}
+
+function unpublished(name: string): boolean {
+  return name.endsWith('.part') || /^\..+\.[a-f0-9-]{36}\.tmp$/.test(name)
+}
+
+async function listSource(directory: string, assertCurrent: () => void): Promise<SourceListing> {
+  const listing: SourceListing = { files: [], rows: [], bytes: 0, leftBehind: 0, snapshot: new Map() }
+  let seen = 0
+  async function entries(folder: string) {
+    assertRecoveryPath(folder)
+    const result = await readDirectoryEntries(folder, MAXIMUM_ENTRIES, '素材文件夹')
+    assertCurrent()
+    seen += result.length
+    if (seen > MAXIMUM_ENTRIES) refuse('素材文件夹里的文件太多，暂时搬不了。')
+    return result.sort((left, right) => left.name < right.name ? -1 : 1)
+  }
+  async function walk(relative: string, depth: number) {
+    if (depth > MAXIMUM_DEPTH) refuse('素材文件夹的层级太深，暂时搬不了。')
+    for (const entry of await entries(path.join(directory, relative))) {
+      const child = relative + '/' + entry.name
+      if (entry.isDirectory()) await walk(child, depth + 1)
+      else if (!entry.isFile()) refuse('素材文件夹里有不能搬的链接文件，请先移走再试。')
+      else if (!unpublished(entry.name) && !NOISE.has(entry.name.toLowerCase())) {
+        const file = path.join(directory, child)
+        listing.snapshot.set(child, fileSnapshot(file))
+        const bytes = fs.lstatSync(file).size
+        if (bytes > MAXIMUM_FILE_BYTES) refuse('素材文件夹里有特别大的文件，暂时搬不了。')
+        listing.files.push({ path: child, bytes })
+        listing.bytes += bytes
+      }
+    }
+  }
+  for (const entry of await entries(directory)) {
+    if (CONTENT_DIRECTORIES.includes(entry.name)) {
+      if (!entry.isDirectory()) unverifiable()
+      await walk(entry.name, 0)
+    } else if (!OWN_ENTRIES.has(entry.name) && !unpublished(entry.name) && !NOISE.has(entry.name.toLowerCase())) {
+      listing.leftBehind++
+    }
+  }
+  const index = objectIndex(directory)
+  for (const shard of await entries(index)) {
+    if (NOISE.has(shard.name.toLowerCase())) continue
+    if (!shard.isDirectory() || !/^[a-f0-9]{2}$/.test(shard.name)) unverifiable()
+    for (const entry of await entries(path.join(index, shard.name))) {
+      if (unpublished(entry.name) || NOISE.has(entry.name.toLowerCase())) continue
+      const id = /^([a-f0-9-]{36})\.json$/.exec(entry.name)?.[1]
+      const backup = /^\.([a-f0-9-]{36})\.json\.bak$/.exec(entry.name)?.[1]
+      const name = id ?? backup
+      if (!entry.isFile() || !isRecoveryUuid(name) || !name.startsWith(shard.name)) unverifiable()
+      listing.snapshot.set('objects/v1/' + shard.name + '/' + entry.name, fileSnapshot(path.join(index, shard.name, entry.name)))
+      if (id) listing.rows.push(id)
+    }
+  }
+  return listing
+}
+
+function rowPath(accountDirectory: string, objectId: string): string {
+  return path.join(objectIndex(accountDirectory), objectId.slice(0, 2), objectId + '.json')
+}
+
+/** Moves one catalogue row to the next generation. The first folder it was saved in stays its source. */
+async function nextRow(
+  session: RecoverySession, from: MediaRootManifest, to: MediaRootManifest, directory: string, objectId: string,
+) {
+  const { owner, assertCurrent } = session
+  const file = rowPath(directory, objectId)
+  const row = await readMediaRootDocument(file, assertCurrent)
+  if (!isRealmRecord(row) || Object.keys(row).length !== 12 || row.version !== 1 || row.siteId !== owner.siteId
+    || row.userId !== owner.userId || row.rootId !== from.rootId || row.generation !== from.generation
+    || row.objectId !== objectId || typeof row.revision !== 'number' || !Number.isSafeInteger(row.revision) || row.revision < 1
+    || typeof row.relativePath !== 'string' || typeof row.bytes !== 'number' || !hex(row.sha256)
+    || typeof row.deleted !== 'boolean') unverifiable()
+  // The classic reader treats a first revision with a backup as tampering.
+  if (row.revision === 1 && localPathPresentSync(path.join(path.dirname(file), '.' + objectId + '.json.bak'))) unverifiable()
+  const { source, relativePath, bytes, sha256, deleted } = row
+  if (source !== null && (!isRealmRecord(source) || Object.keys(source).length !== 2 || !isRecoveryUuid(source.rootId)
+    || typeof source.relativePath !== 'string' || !from.predecessorRootIds.includes(source.rootId))) unverifiable()
+  const origin = isRealmRecord(source)
+    ? { rootId: source.rootId, relativePath: source.relativePath }
+    : { rootId: from.rootId, relativePath }
+  return {
+    relativePath, bytes, sha256, deleted,
+    document: {
+      ...row, rootId: to.rootId, generation: to.generation, source: origin.rootId === to.rootId ? null : origin,
+    },
+  }
+}
+
+async function removeStaged(directory: string, transactionId: string): Promise<void> {
+  // The name carries the id from our own journal, so everything in it was written by this move.
+  if (!path.basename(directory).endsWith('.' + transactionId + '.move')) unverifiable()
+  assertRecoveryPath(directory)
+  await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 3 })
+}
+
+/** A result that is already complete is kept, so continuing after a power cut does not start over. */
+async function copyVerified(source: string, target: string, bytes: number, assertCurrent: () => void): Promise<string> {
+  const maximum = Math.max(bytes, 1)
+  assertRecoveryPath(source)
+  ensureRecoveryDirectory(path.dirname(target))
+  const guard = { originalPath: true as const, assertCurrent }
+  const expected = await readBoundedFileDigest(source, maximum, LABEL, 0, guard)
+  assertRecoveryPath(target)
+  if (localPathPresentSync(target)) {
+    const partial = fs.lstatSync(target)
+    if (partial.isFile() && partial.nlink === 1 && partial.size === bytes
+      && (await readBoundedFileDigest(target, maximum, LABEL, 0, guard)).sha256 === expected.sha256) return expected.sha256
+    fs.unlinkSync(target)
+  }
+  await copyBoundedFileExclusive(source, target, maximum, LABEL)
+  assertCurrent()
+  const copied = await readBoundedFileDigest(target, maximum, LABEL, 0, guard)
+  if (copied.size !== bytes || copied.sha256 !== expected.sha256 || expected.size !== bytes) {
+    refuse('有文件复制后核对不一致，已停止搬家。原来的文件夹照常可用。')
+  }
+  return expected.sha256
+}
+
+function listDigest(files: readonly ListedFile[]): string {
+  const hash = createHash('sha256')
+  for (const file of files) hash.update(JSON.stringify([file.path, file.bytes, file.sha256]) + '\n')
+  return hash.digest('hex')
+}
+
+/** One immutable list per move, split so that no document exceeds the shared limit. */
+async function writeList(directory: string, transactionId: string, files: readonly ListedFile[], check: () => void): Promise<string> {
+  ensureRecoveryDirectory(directory)
+  const batches: ListedFile[][] = [[]]
+  let size = 0
+  for (const file of files) {
+    const bytes = Buffer.byteLength(JSON.stringify(file)) + 1
+    if (size + bytes > LIST_BATCH_BYTES) {
+      batches.push([])
+      size = 0
+    }
+    batches[batches.length - 1].push(file)
+    size += bytes
+  }
+  for (const [index, batch] of batches.entries()) {
+    await writeRecoveryJson(path.join(directory, 'files-' + String(index + 1).padStart(5, '0') + '.json'), null,
+      { version: 1, transactionId, files: batch }, check)
+  }
+  return listDigest(files)
+}
+
+async function readList(directory: string, transactionId: string, check: () => void): Promise<ListedFile[]> {
+  const entries = await readDirectoryEntries(directory, MAXIMUM_ENTRIES, '搬家清单')
+  check()
+  const names = entries.map((entry) => entry.name).filter((name) => /^files-\d{5}\.json$/.test(name)).sort()
+  const files: ListedFile[] = []
+  for (const [index, name] of names.entries()) {
+    const value = await readMediaRootDocument(path.join(directory, name), check)
+    if (name !== 'files-' + String(index + 1).padStart(5, '0') + '.json' || !isRealmRecord(value)
+      || value.transactionId !== transactionId || !Array.isArray(value.files)) unverifiable()
+    for (const file of value.files as unknown[]) {
+      if (!isRealmRecord(file) || typeof file.path !== 'string' || typeof file.bytes !== 'number' || !hex(file.sha256)) unverifiable()
+      files.push({ path: file.path, bytes: file.bytes, sha256: file.sha256 })
+    }
+  }
+  return files
+}
+
+interface MoveContext {
+  session: RecoverySession
+  transaction: MoveTransaction
+  raw: Buffer
+  table: MediaRootTable
+  source: string
+  custom: string
+  options: MediaRootMoveOptions
+}
+
+function nextTable(context: Pick<MoveContext, 'table' | 'transaction' | 'custom'>): MediaRootTable {
+  const { table, transaction: { fromRootId, toRootId, pathHint } } = context
+  const locations = new Map(table.locations)
+  locations.set(toRootId, { rootId: toRootId, volumeId: volumeId(context.custom), pathHint })
+  return {
+    activeRootId: toRootId, generation: table.generation + 1, locations,
+    fallbackRootIds: [fromRootId, ...table.fallbackRootIds.filter((id) => id !== toRootId)],
+  }
+}
+
+function manifestOf(table: MediaRootTable): MediaRootManifest {
+  return { rootId: table.activeRootId, generation: table.generation, predecessorRootIds: table.fallbackRootIds }
+}
+
+function sameSnapshot(left: SourceListing, right: SourceListing): boolean {
+  return left.snapshot.size === right.snapshot.size
+    && [...left.snapshot].every(([name, value]) => right.snapshot.get(name) === value)
+}
+
+async function updateTransaction(session: RecoverySession, before: MoveTransaction, next: MoveTransaction): Promise<void> {
+  await writeRecoveryJson(transactionPath(session), Buffer.from(JSON.stringify(before)), next, session.assertCurrent, (current, backup) => {
+    // Phases of one move only. A backup from any other move is not ours to replace.
+    const [newer, older] = [current, backup].map((bytes) => parseStrictJson(bytes, mediaRootJsonLimit))
+    if (!isRealmRecord(newer) || !isRealmRecord(older) || newer.transactionId !== older.transactionId) unverifiable()
+  })
+}
+
+/** The classic version waits for as long as the journal exists, so its backup goes first. */
+async function finishTransaction(session: RecoverySession, transaction: MoveTransaction): Promise<void> {
+  const file = transactionPath(session)
+  requireEvidence(isDeepStrictEqual(await readTransaction(session), transaction))
+  const backup = path.join(path.dirname(file), '.transaction.json.bak')
+  assertRecoveryPath(backup)
+  if (localPathPresentSync(backup)) fs.unlinkSync(backup)
+  session.assertCurrent()
+  fs.unlinkSync(file)
+  syncRecoveryDirectory(path.dirname(file))
+}
+
+async function assertTarget(context: Pick<MoveContext, 'session' | 'transaction' | 'custom'>): Promise<void> {
+  const { session, transaction, custom } = context
+  const found = await findMediaRootDirectories(session, {
+    rootId: transaction.toRootId, volumeId: transaction.volumeId, pathHint: transaction.pathHint,
+  })
+  if (found.length !== 1 || found[0] !== custom) refuse('新的素材文件夹不见了，已停止搬家。原来的文件夹照常可用。')
+}
+
+/** Builds the complete new account folder without touching either account folder in use. */
+async function buildStage(context: MoveContext): Promise<{ transaction: MoveTransaction; listing: SourceListing; missing: number }> {
+  const { session, transaction, table, source, custom, options } = context
+  const { owner } = session
+  const { stage } = targetPaths(session, custom, transaction.transactionId)
+  const assertCurrent = () => {
+    session.assertCurrent()
+    options.signal?.throwIfAborted()
+  }
+  const from = manifestOf(table)
+  const to = manifestOf(nextTable(context))
+  const listing = await listSource(source, assertCurrent)
+  ensureRecoveryDirectory(stage)
+  // Lists and the manifest are written after the files, so a leftover is stale.
+  for (const name of ['moves', 'manifest.json', 'objects']) {
+    assertRecoveryPath(path.join(stage, name))
+    await fs.promises.rm(path.join(stage, name), { recursive: true, force: true, maxRetries: 3 })
+  }
+  const progress = { files: 0, totalFiles: listing.files.length, bytes: 0, totalBytes: listing.bytes }
+  options.onProgress?.({ ...progress })
+  const files: ListedFile[] = []
+  const folders = new Set<string>()
+  for (const file of listing.files) {
+    assertCurrent()
+    const target = path.join(stage, file.path)
+    const sha256 = await copyVerified(path.join(source, file.path), target, file.bytes, assertCurrent)
+    folders.add(path.dirname(target))
+    files.push({ ...file, sha256 })
+    progress.files++
+    progress.bytes += file.bytes
+    options.onProgress?.({ ...progress })
+  }
+  for (const folder of folders) syncRecoveryDirectory(folder)
+  const byPath = new Map(files.map((file) => [file.path, file]))
+  let missing = 0
+  ensureRecoveryDirectory(objectIndex(stage))
+  for (const objectId of listing.rows) {
+    const row = await nextRow(session, from, to, source, objectId)
+    const file = byPath.get(row.relativePath)
+    if (!row.deleted && !file) missing++
+    if (!row.deleted && file && (file.bytes !== row.bytes || file.sha256 !== row.sha256)) {
+      refuse('有作品跟当初保存的不一致，已停止搬家。原来的文件夹照常可用。')
+    }
+    const target = rowPath(stage, objectId)
+    ensureRecoveryDirectory(path.dirname(target))
+    await writeRecoveryJson(target, null, row.document, assertCurrent)
+  }
+  await writeRecoveryJson(path.join(stage, 'manifest.json'), null, mediaRootManifestDocument(owner, to), assertCurrent)
+  const directory = moveDirectory(stage, transaction.transactionId)
+  const digest = await writeList(directory, transaction.transactionId, files, assertCurrent)
+  if (digest !== listDigest(await readList(directory, transaction.transactionId, assertCurrent))) unverifiable()
+  await writeRecoveryJson(path.join(directory, 'move.json'), null, {
+    version: 1, siteId: owner.siteId, userId: owner.userId, transactionId: transaction.transactionId,
+    fromRootId: transaction.fromRootId, toRootId: transaction.toRootId, generation: to.generation,
+    predecessorRootIds: to.predecessorRootIds, files: files.length, bytes: listing.bytes, digest,
+    // Relative to each volume. Lets a new installation find the older folders again.
+    locations: mediaRootTableDocument(owner, nextTable(context)).locations,
+  }, assertCurrent)
+  const verified: MoveTransaction = { ...transaction, phase: 'verified', digest }
+  await updateTransaction(session, transaction, verified)
+  return { transaction: verified, listing, missing }
+}
+
+/** Puts the finished folder in place and then replaces the table, which is the only switch. */
+async function switchRoot(context: MoveContext, listing: SourceListing): Promise<void> {
+  const { session, transaction, raw, table, source, custom, options } = context
+  const { transactionId, digest } = transaction
+  const { live, stage, previous } = targetPaths(session, custom, transactionId)
+  await session.locked(async () => {
+    options.signal?.throwIfAborted()
+    const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+    if (!saved?.raw.equals(raw) || !isDeepStrictEqual(await readTransaction(session), transaction)) unverifiable()
+    await assertTarget(context)
+    if (!sameSnapshot(listing, await listSource(source, session.assertCurrent))) {
+      refuse('搬家时有文件变了，已停止搬家。原来的文件夹照常可用。')
+    }
+    const next = nextTable(context)
+    if (!isPlaced(live, transactionId)) {
+      if (recoveryDirectoryExists(live)) publishRecoveryDirectory(live, previous, session.assertCurrent)
+      publishRecoveryDirectory(stage, live, session.assertCurrent)
+    }
+    const manifest = parseMediaRootManifest(
+      await readMediaRootDocument(path.join(live, 'manifest.json'), session.assertCurrent), session.owner)
+    if (!isDeepStrictEqual(manifest, manifestOf(next)) || volumeId(objectIndex(live)) !== next.locations.get(next.activeRootId)?.volumeId
+      || listDigest(await readList(moveDirectory(live, transactionId), transactionId, session.assertCurrent)) !== digest) unverifiable()
+    await writeRecoveryJson(mediaRootTablePath(session), raw, mediaRootTableDocument(session.owner, next), () => {
+      session.assertCurrent()
+      if (!isPlaced(live, transactionId)) unverifiable()
+    }, assertMediaRootBackup)
+  }, source)
+}
+
+function isPlaced(live: string, transactionId: string): boolean {
+  return recoveryDirectoryExists(moveDirectory(live, transactionId))
+}
+
+/** The table already points at the new folder. Only the credential and the journal are left. */
+async function completeSwitched(session: RecoverySession, transaction: MoveTransaction, table: MediaRootTable, custom: string) {
+  const { live } = targetPaths(session, custom, transaction.transactionId)
+  const { owner, assertCurrent } = session
+  await session.locked(async () => {
+    const manifest = parseMediaRootManifest(await readMediaRootDocument(path.join(live, 'manifest.json'), assertCurrent), owner)
+    const directory = moveDirectory(live, transaction.transactionId)
+    if (transaction.phase !== 'verified' || !isDeepStrictEqual(manifest, manifestOf(table))
+      || listDigest(await readList(directory, transaction.transactionId, assertCurrent)) !== transaction.digest) unverifiable()
+    const credential = {
+      version: 1, siteId: owner.siteId, userId: owner.userId, transactionId: transaction.transactionId,
+      generation: table.generation, digest: transaction.digest,
+    }
+    const file = path.join(directory, 'commit.json')
+    const saved = await readMediaRootDocument(file, assertCurrent)
+    if (saved === null) await writeRecoveryJson(file, null, credential, assertCurrent)
+    else if (!isDeepStrictEqual(saved, credential)) unverifiable()
+    await finishTransaction(session, transaction)
+  }, live)
+}
+
+/** Restores the target exactly and removes only what this move wrote. The source was never changed. */
+async function undo(session: RecoverySession, transaction: MoveTransaction, custom: string | null): Promise<void> {
+  await session.locked(async () => {
+    const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+    if (saved?.table.activeRootId !== transaction.fromRootId
+      || saved.table.generation !== transaction.expectedGeneration) unverifiable()
+    if (custom) {
+      const { live, stage, previous } = targetPaths(session, custom, transaction.transactionId)
+      if (isPlaced(live, transaction.transactionId)) publishRecoveryDirectory(live, stage, session.assertCurrent)
+      if (recoveryDirectoryExists(previous)) publishRecoveryDirectory(previous, live, session.assertCurrent)
+      if (recoveryDirectoryExists(stage)) await removeStaged(stage, transaction.transactionId)
+    }
+    await finishTransaction(session, transaction)
+  })
+}
+
+function readable(error: unknown): Error {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  if (code === 'ENOSPC' || code === 'EDQUOT') return new Error('新位置的空间不够，已停止搬家。原来的文件夹照常可用。')
+  if (code === 'ABORT_ERR' || (error as Error | null)?.name === 'AbortError') return new Error('已取消搬家。原来的文件夹照常可用。')
+  if (code) return new Error('新位置写不进去，已停止搬家。原来的文件夹照常可用。')
+  return error instanceof Error ? error : new Error('搬家没有完成。原来的文件夹照常可用。')
+}
+
+async function run(context: MoveContext): Promise<MediaRootMoveResult> {
+  const { session, custom } = context
+  let { transaction } = context
+  try {
+    const staged = await buildStage(context)
+    transaction = staged.transaction
+    await switchRoot({ ...context, transaction }, staged.listing)
+    const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+    if (saved?.table.activeRootId !== transaction.toRootId) unverifiable()
+    await completeSwitched(session, transaction, saved.table, custom)
+    const { files, bytes, leftBehind } = staged.listing
+    return { files: files.length, bytes, missing: staged.missing, leftBehind }
+  } catch (error) {
+    // Give the old folder back at once. If the account has changed or the disk
+    // is gone this fails too, and the journal waits for the next login.
+    const state = await interrupted(session).catch(() => null)
+    if (state?.switched) throw new Error('已经换到新文件夹，还差最后一步。请重新打开软件，会自动完成。')
+    if (state) await undo(session, state.transaction, custom).catch(() => undefined)
+    throw readable(error)
+  }
+}
+
+async function activeSource(session: RecoverySession, table: MediaRootTable): Promise<string> {
+  const location = table.locations.get(table.activeRootId)
+  requireEvidence(location)
+  const found = await findMediaRootDirectories(session, location)
+  if (found.length !== 1) refuse('原来的素材文件夹没有找到，请先找回它。')
+  return path.join(found[0], accountScope(session))
+}
+
+/** An older folder of this account may be used again. An unknown account folder is never replaced. */
+async function inspectTarget(session: RecoverySession, table: MediaRootTable, custom: string, rootId: string): Promise<void> {
+  const { live } = targetPaths(session, custom, randomUUID())
+  const realm = path.dirname(live)
+  if (recoveryDirectoryExists(realm)) {
+    const names = (await readDirectoryEntries(realm, 10_000, '素材文件夹')).map((entry) => entry.name)
+    session.assertCurrent()
+    if (!recoveryDirectoryExists(live) && names.some((name) => name.startsWith('.' + path.basename(live) + '.') && name.endsWith('.previous'))) {
+      refuse('这个文件夹里有上次没搬完的内容，请换一个。')
+    }
+  }
+  if (!recoveryDirectoryExists(live)) return
+  const value = await readMediaRootDocument(path.join(live, 'manifest.json'), session.assertCurrent)
+  if (value === null) {
+    if (recoveryDirectoryExists(path.join(live, 'objects'))) refuse('这个文件夹里有以前的作品，请换一个。')
+    return
+  }
+  const manifest = parseMediaRootManifest(value, session.owner)
+  if (!manifest || manifest.rootId !== rootId || !table.fallbackRootIds.includes(rootId)
+    || manifest.generation >= table.generation) refuse('这个文件夹里有以前的作品，请换一个。')
+}
+
+/** Copies this account's folder to a new place, checks every file, and only then uses the new one. */
+export async function moveMediaRoot(
+  session: RecoverySession, directory: string, options: MediaRootMoveOptions = {},
+): Promise<MediaRootMoveResult> {
+  return withMoveLock(session, async () => {
+    const { assertCurrent } = session
+    if (await readTransaction(session)) refuse('上次换文件夹还没有完成，请先继续或取消那一次。')
+    const root = await recoveryRoot(session)
+    const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+    if (!saved || saved.table.activeRootId !== root.rootId) unverifiable()
+    const { raw, table } = saved
+    const known = new Map<string, string[]>()
+    for (const location of table.locations.values()) known.set(location.rootId, await findMediaRootDirectories(session, location))
+    const location = await locateMediaRoot(session.userData, directory, session.media)
+    for (const [rootId, places] of known) {
+      for (const place of places) {
+        if (path.relative(place, directory) === '') {
+          if (rootId === root.rootId) refuse('现在用的就是这个文件夹。')
+        } else if (overlaps(place, directory)) refuse('新文件夹不能跟用过的素材文件夹互相包含，请换一个。')
+      }
+    }
+    const source = root.directory
+    const context = await session.locked(async () => {
+      requireEvidence((await readRecoveryState(session)).state.phase === 'active')
+      const index = await readRecoveryIndex(session.inbox, session.owner, assertCurrent)
+      requireEvidence(!index.hasUncommittedRecords)
+      const toRootId = await claimMediaRootFolder(directory, assertCurrent)
+      const places = known.get(toRootId) ?? []
+      if (places.some((place) => path.relative(place, directory) !== '')) refuse('这个文件夹是另一个素材文件夹的复制件，请换一个。')
+      await inspectTarget(session, table, directory, toRootId)
+      const listing = await listSource(source, assertCurrent)
+      const space = await (options.readSpace ?? readDiskSpace)(directory)
+      assertCurrent()
+      if (space && space.availableBytes < listing.bytes + SPACE_MARGIN_BYTES) refuse('新位置的空间不够，请换一个或先清理。')
+      await settleRecoveryAttempts(session, root, index.byId.values())
+      if (!(await readMediaRootTable(session, mediaRootTablePath(session)))?.raw.equals(raw)) unverifiable()
+      const transaction: MoveTransaction = {
+        version: 1, transactionId: randomUUID(), siteId: session.owner.siteId, userId: session.owner.userId,
+        fromRootId: root.rootId, toRootId, expectedGeneration: table.generation, phase: 'prepared', ...location, digest: null,
+      }
+      const file = transactionPath(session)
+      const stale = path.join(path.dirname(file), '.transaction.json.bak')
+      assertRecoveryPath(stale)
+      if (localPathPresentSync(stale)) unverifiable()
+      await writeRecoveryJson(file, null, transaction, assertCurrent)
+      return { session, transaction, raw, table, source, custom: directory, options }
+    }, source)
+    return run(context)
+  })
+}
+
+async function interrupted(session: RecoverySession) {
+  const transaction = await readTransaction(session)
+  if (!transaction) return null
+  const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+  if (!saved) unverifiable()
+  const { activeRootId, generation } = saved.table
+  const switched = activeRootId === transaction.toRootId && generation === transaction.expectedGeneration + 1
+  if (!switched && (activeRootId !== transaction.fromRootId || generation !== transaction.expectedGeneration)) unverifiable()
+  const { toRootId: rootId, volumeId: volume, pathHint } = transaction
+  const target: Location = { rootId, volumeId: volume, pathHint }
+  const found = await findMediaRootDirectories(session, target)
+  return { transaction, ...saved, switched, custom: found.length === 1 ? found[0] : null }
+}
+
+/**
+ * Called at login. A move that already switched is finished on its own: no file
+ * is copied. One that did not is only reported, because copying gigabytes or
+ * giving up is the customer's decision.
+ */
+export async function settleInterruptedMove(session: RecoverySession): Promise<'none' | 'finished' | 'waiting'> {
+  if (!localPathPresentSync(transactionPath(session))) return 'none'
+  return withMoveLock(session, async () => {
+    const state = await interrupted(session)
+    if (!state) return 'none'
+    if (!state.switched) return 'waiting'
+    if (!state.custom) refuse('新的素材文件夹没有找到，请接好硬盘后重试。')
+    await completeSwitched(session, state.transaction, state.table, state.custom)
+    return 'finished'
+  })
+}
+
+export async function continueMediaRootMove(
+  session: RecoverySession, options: MediaRootMoveOptions = {},
+): Promise<MediaRootMoveResult | null> {
+  return withMoveLock(session, async () => {
+    const state = await interrupted(session)
+    if (!state) return null
+    const { custom, table, raw } = state
+    if (!custom) refuse('新的素材文件夹没有找到，请接好硬盘后重试，或取消这次搬家。')
+    if (state.switched) {
+      await completeSwitched(session, state.transaction, table, custom)
+      return null
+    }
+    const source = await activeSource(session, table)
+    let { transaction } = state
+    const { live, stage, previous } = targetPaths(session, custom, transaction.transactionId)
+    await session.locked(async () => {
+      // Go back to one known state. Finished copies stay and are checked again.
+      if (isPlaced(live, transaction.transactionId)) publishRecoveryDirectory(live, stage, session.assertCurrent)
+      if (recoveryDirectoryExists(previous)) publishRecoveryDirectory(previous, live, session.assertCurrent)
+      if (transaction.phase === 'verified') {
+        const restarted: MoveTransaction = { ...transaction, phase: 'prepared', digest: null }
+        await updateTransaction(session, transaction, restarted)
+        transaction = restarted
+      }
+    }, source)
+    return run({ session, transaction, raw, table, source, custom, options })
+  })
+}
+
+export async function cancelMediaRootMove(session: RecoverySession): Promise<void> {
+  await withMoveLock(session, async () => {
+    const state = await interrupted(session)
+    if (!state) return
+    if (state.switched) refuse('已经换到新文件夹了，不用取消。')
+    await undo(session, state.transaction, state.custom)
+  })
+}

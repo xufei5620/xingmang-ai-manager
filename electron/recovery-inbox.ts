@@ -11,6 +11,11 @@ import type { GeneratedAiVideoAsset, RecoveryVideoFetch } from './ai-video-servi
 import type { RecoveryRoot } from './recovery-media-root'
 import { hasRecoveryVideoPrefix, recoveryVideoId } from './recovery-video-id'
 import { createFirstMediaRoot, mediaRootTablePath } from './media-root-setup'
+import { adoptMediaRoot, inspectMediaRoot, refreshMediaRootLocations, type FoundMediaRoot } from './media-root-find'
+import {
+  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, settleInterruptedMove,
+  type MediaRootMoveOptions, type MediaRootMoveResult,
+} from './media-root-move'
 import { takeOverRecovery, type RecoveryTakeoverOptions } from './recovery-takeover'
 import { localPathPresentSync } from './safe-local-data'
 
@@ -27,7 +32,8 @@ export interface RecoveryTakeoverReport {
   waiting: number
   /** Kept with its evidence. Never fetched or submitted again on its own. */
   needsReview: number
-  mediaRoot: 'ready' | 'missing' | 'unavailable'
+  /** 'moving': a change of folder was interrupted and waits for the customer to continue or cancel. */
+  mediaRoot: 'ready' | 'missing' | 'unavailable' | 'moving'
 }
 
 type RecoveryMode = 'classic' | 'review' | 'complete'
@@ -257,6 +263,20 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     }
   }
 
+  async function openMediaRoot(session: RecoverySession): Promise<'ready' | 'unavailable' | 'moving'> {
+    try {
+      if (await settleInterruptedMove(session) === 'waiting') return 'moving'
+      await rootFor(session).catch(async (error: unknown) => {
+        if (!await refreshMediaRootLocations(session)) throw error
+        return rootFor(session)
+      })
+      return 'ready'
+    } catch {
+      session.assertCurrent()
+      return 'unavailable'
+    }
+  }
+
   async function takeOver(userId: number): Promise<RecoveryTakeoverReport> {
     requireEvidence(options.takeover)
     const session = capture(userId)
@@ -266,7 +286,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     const records = [...scan.index.byId.values()]
     let mediaRoot: RecoveryTakeoverReport['mediaRoot'] = 'missing'
     if (localPathPresentSync(mediaRootTablePath(session))) {
-      mediaRoot = await rootFor(session).then(() => 'ready' as const, () => 'unavailable' as const)
+      mediaRoot = await openMediaRoot(session)
     }
     session.assertCurrent()
     return {
@@ -284,9 +304,36 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     session.assertCurrent()
   }
 
+  async function withMediaRoot<T>(userId: number, work: (session: RecoverySession) => Promise<T>): Promise<T> {
+    requireEvidence(options.takeover)
+    const session = capture(userId)
+    try {
+      return await work(session)
+    } finally {
+      // Whatever happened, the next reader must open the table again.
+      media = undefined
+    }
+  }
+
+  const mediaRoots = {
+    move: (userId: number, directory: string, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult> =>
+      withMediaRoot(userId, async (session) => {
+        // Whatever is being generated right now still has to be written to the old folder.
+        if (options.takeover?.hasClassicWork()) throw new Error('有作品正在生成，请等它完成后再换文件夹。')
+        return moveMediaRoot(session, directory, moveOptions)
+      }),
+    continueMove: (userId: number, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult | null> =>
+      withMediaRoot(userId, (session) => continueMediaRootMove(session, moveOptions)),
+    cancelMove: (userId: number): Promise<void> => withMediaRoot(userId, cancelMediaRootMove),
+    inspect: (userId: number, directory: string): Promise<FoundMediaRoot> =>
+      withMediaRoot(userId, (session) => inspectMediaRoot(session, directory)),
+    adopt: (userId: number, directory: string): Promise<void> =>
+      withMediaRoot(userId, (session) => adoptMediaRoot(session, directory)),
+  }
+
   function captureAuthorization(userId: number) { return capture(userId).assertCurrent }
   return {
-    capture, snapshot, video, resolveVideo, captureAuthorization, takeOver, chooseFirstRoot,
+    capture, snapshot, video, resolveVideo, captureAuthorization, takeOver, chooseFirstRoot, mediaRoots,
     images: { currentUserId, capture: captureAuthorization, inspect, flush },
   }
 }

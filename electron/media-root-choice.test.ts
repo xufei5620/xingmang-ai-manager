@@ -1,0 +1,61 @@
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { describeMediaRootFolder, detectSyncedFolder, resolveMediaRootFolder, suggestMediaRootFolders } from './media-root-choice'
+
+const gb = 1024 ** 3
+function space(sizes: Record<string, number>) {
+  return async (target: string) => {
+    const key = Object.keys(sizes).find((prefix) => target.startsWith(prefix))
+    return key ? { availableBytes: sizes[key], totalBytes: 999 * gb, measuredPath: target, deviceId: null } : null
+  }
+}
+const windows = {
+  platform: 'win32' as const, home: 'C:\\Users\\me', env: { SystemDrive: 'C:' },
+  media: { localVolumes: async () => ['C:\\', 'D:\\', 'E:\\'] },
+}
+
+describe('media folder choices', () => {
+  it('prefers the emptiest internal disk that is not the system disk', async () => {
+    const places = await suggestMediaRootFolders({ ...windows, readSpace: space({ 'C:': 900 * gb, 'D:': 50 * gb, 'E:': 200 * gb }) })
+    expect(places.map((place) => place.directory)).toEqual(['E:\\星芒AI素材', 'D:\\星芒AI素材', 'C:\\Users\\me\\星芒AI素材'])
+    expect(places.map((place) => place.onSystemDisk)).toEqual([false, false, true])
+  })
+
+  it('offers nothing that is full or cannot be measured', async () => {
+    expect(await suggestMediaRootFolders({ ...windows, readSpace: space({ 'C:': gb, 'D:': gb }) })).toEqual([])
+  })
+
+  it.runIf(process.platform !== 'win32')('keeps to the home folder elsewhere', async () => {
+    const context = {
+      platform: 'darwin' as const, home: '/Users/me', env: {}, media: { localVolumes: async () => ['/'] },
+      readSpace: space({ '/': 100 * gb }),
+    }
+    expect(await suggestMediaRootFolders(context)).toEqual([
+      { directory: '/Users/me/星芒AI素材', availableBytes: 100 * gb, onSystemDisk: true, syncedBy: null },
+    ])
+  })
+
+  it('never uses the top level of a disk', () => {
+    expect(resolveMediaRootFolder('D:\\', 'win32')).toBe('D:\\星芒AI素材')
+    expect(resolveMediaRootFolder('D:\\作品', 'win32')).toBe('D:\\作品')
+    expect(resolveMediaRootFolder('/', 'darwin')).toBe('/星芒AI素材')
+  })
+
+  it.each([
+    ['win32', 'D:\\OneDrive\\作品', 'OneDrive'], ['win32', 'D:\\BaiduNetdiskDownload\\作品', '百度网盘'],
+    ['win32', 'C:\\Users\\me\\iCloudDrive\\作品', 'iCloud'], ['win32', 'D:\\作品', null],
+    ['darwin', '/Users/me/Library/Mobile Documents/com~apple~CloudDocs/作品', 'iCloud'],
+    ['darwin', '/Users/me/Library/CloudStorage/OneDrive-Personal/作品', 'OneDrive'],
+    ['darwin', '/Users/me/Library/CloudStorage/Dropbox/作品', '同步盘'],
+    ['darwin', '/Users/me/百度网盘/作品', '百度网盘'], ['darwin', '/Users/me/作品', null],
+  ] as const)('recognises a synced folder (%s %s)', (platform, directory, expected) => {
+    const home = platform === 'win32' ? 'C:\\Users\\me' : '/Users/me'
+    expect(detectSyncedFolder(directory, { platform, home, env: {} })).toBe(expected)
+  })
+
+  it('describes the folder that would really be used', async () => {
+    expect(await describeMediaRootFolder('D:\\', { ...windows, readSpace: space({ 'D:': 5 * gb }) })).toEqual({
+      directory: path.win32.join('D:\\', '星芒AI素材'), availableBytes: 5 * gb, onSystemDisk: false, syncedBy: null,
+    })
+  })
+})

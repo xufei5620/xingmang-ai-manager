@@ -23,13 +23,13 @@ export interface RecoveryRootOptions {
   readonly assertCurrent?: () => void
 }
 
-interface Location {
+export interface Location {
   rootId: string
   volumeId: string
   pathHint: string
 }
 
-interface Volumes {
+export interface Volumes {
   mounts: readonly string[]
   blocked: readonly string[]
 }
@@ -189,12 +189,12 @@ export function mapVolumes(volumes: Volumes, userData: string): Map<string, stri
   return byId
 }
 
-function uniqueIds(value: unknown, rootId: string): value is string[] {
+export function uniqueIds(value: unknown, rootId: string): value is string[] {
   return Array.isArray(value) && value.every(isRecoveryUuid) && !value.includes(rootId)
     && new Set(value).size === value.length
 }
 
-function parseTable(value: unknown, owner: RecoveryOwner) {
+export function parseTable(value: unknown, owner: RecoveryOwner) {
   if (!isRealmRecord(value) || value.version !== 1 || value.siteId !== owner.siteId || value.userId !== owner.userId
     || Object.keys(value).length !== 7 || !isRecoveryUuid(value.activeRootId)
     || !uniqueIds(value.fallbackRootIds, value.activeRootId) || !Array.isArray(value.locations)
@@ -313,6 +313,13 @@ export async function resolveRecoveryRoot(
     excluded.push(directory)
   }
   return openRoot({ ...table, owner: identity, scope, directories, verifyTable, assertCurrent }, table.activeRootId)
+}
+
+/** Synchronous part of assertRecoveryRoot: same lease, table, marker, manifest and directories, and no move under way. */
+export function assertRecoveryRootHeld(root: RecoveryRoot): void {
+  const registry = registries.get(root) ?? invalid()
+  if (root.rootId !== registry.activeRootId) invalid()
+  registry.assertCurrent()
 }
 
 export async function assertRecoveryRoot(root: RecoveryRoot): Promise<void> {
