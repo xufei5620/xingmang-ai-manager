@@ -63,6 +63,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   const live = new Map<string, Live>()
   const waiting: { readonly outputId: string; start(): void }[] = []
   const starting = new Map<string, Promise<CanvasTurn>>()
+  /** 正在登记的操作编号：从核对到存好要读写几次盘，这中间就得算它已经占着了。 */
+  const reserved = new Set<string>()
   let running = 0
   /** 结果拿到了，正在往素材清单里记的。 */
   let finishing = 0
@@ -251,14 +253,27 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     // 同一次点击再交一遍（界面重发、双击）：交回第一次那一轮，不再发。
     if (existing) return refresh(account, turn.turnId, turn.place, turn.projectId)
     const deskProjectId = turn.projectId ?? await account.desk.standaloneProject(account.userId)
-    const { requests, uncertain } = await known(account, deskProjectId)
     const outputs = await build(deskProjectId)
     const operations = new Set(outputs.map(({ operationId }) => operationId))
-    const unresolved = uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
-      && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase))
-    if ([...live.values()].some(({ operationId }) => operations.has(operationId))) {
+    // 先占住再去读盘、存盘。两次点击同时到，都先看一眼再各发各的，就扣了两次费。
+    if ([...operations].some((id) => reserved.has(id)) || [...live.values()].some(({ operationId }) => operations.has(operationId))) {
       throw new CanvasFailure('STILL_RUNNING', '这张还在做，做完再试。')
     }
+    for (const id of operations) reserved.add(id)
+    try {
+      return await register(account, turn, startNew, deskProjectId, outputs, operations)
+    } finally {
+      for (const id of operations) reserved.delete(id)
+    }
+  }
+
+  /** 登记好就交给 `run`，`live` 里从这时起有它，占位才能放开。 */
+  async function register(
+    account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[], operations: ReadonlySet<string>,
+  ): Promise<CanvasTurn> {
+    const { requests, uncertain } = await known(account, deskProjectId)
+    const unresolved = uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
+      && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase))
     if (unresolved && !startNew) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
     const stored: StoredTurn = {
       ...turn, deskProjectId, createdAt: new Date(now()).toISOString(),

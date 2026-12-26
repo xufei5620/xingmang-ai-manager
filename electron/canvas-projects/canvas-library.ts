@@ -39,6 +39,7 @@ interface StoredLibrary {
 export interface CanvasPicture {
   readonly assetId: string
   readonly bytes: Buffer
+  readonly sha256: string
   readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
   readonly extension: string
   readonly width: number
@@ -138,7 +139,7 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
         throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
       }
       const { mimeType, extension, width, height } = inspectAiImage(bytes)
-      return { assetId, bytes, mimeType, extension, width: width ?? 0, height: height ?? 0 }
+      return { assetId, bytes, sha256: located.sha256, mimeType, extension, width: width ?? 0, height: height ?? 0 }
     })
   }
 

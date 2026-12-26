@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
 import type { GenerationRequest } from '../generation-records'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
@@ -85,6 +86,16 @@ export const turnsFormat: KeptJsonFormat<StoredTurns> = {
       && isUnique(value.turns.map(({ turnId }) => turnId))
       ? { state: 'ready', value: { version: 1, turns: value.turns } } : { state: 'damaged' }
   },
+}
+
+/**
+ * 套图没有「重做哪一格」可以带：同一张商品图的同一种图，操作编号每次都算得一样。
+ * 隔多久、重开过几次、同一张图又选了一遍都认得出，上一次没查清时才能先问。
+ */
+export function buildKitOperationId(deskProjectId: string, productSha256: string, kitItem: CanvasKitItemId): string {
+  const digest = createHash('sha256').update(`canvas-kit/${deskProjectId}/${productSha256}/${kitItem}`).digest('hex')
+  // 扣费记录只收随机编号那一种写法，第 13、17 位是固定的。
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`
 }
 
 export function appendTurn(turns: readonly StoredTurn[], turn: StoredTurn): readonly StoredTurn[] | null {

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as results from '../generation-results'
-import type { CanvasBoardDocument, CanvasGenerateImagesInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
+import type { CanvasBoardDocument, CanvasGenerateImagesInput, CanvasGenerateKitInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import { isCanvasBoardDocument } from './canvas-document'
 import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { buildPictureFileName } from './canvas-service'
@@ -72,6 +72,25 @@ describe('canvas service: generating pictures', () => {
     dataOf(await service.generateImages({ ...retry, startNew: true }))
     await fixture.idle(host)
     expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends once when two retries of the same picture arrive together, and lets a later one through again', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    fixture.relay.mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }))
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    const { outputs: [{ outputId: retryOutputId }] } = lastTurn(events)
+    const answers = await Promise.all([1, 2].map(() => service.generateImages(draw({ retryOutputId, startNew: true }))))
+    expect(answers.filter(({ ok }) => ok)).toHaveLength(1)
+    expect(answers.find(({ ok }) => !ok)).toMatchObject({ error: { code: 'STILL_RUNNING' } })
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+    // 没登记成的要把编号放开，不然这一张永远「还在做」。
+    expect(await service.generateImages(draw({ retryOutputId }))).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    dataOf(await service.generateImages(draw({ retryOutputId, startNew: true })))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(3)
   })
 
   it('shows an unanswered request after a restart and checking it sends nothing', async () => {
@@ -336,6 +355,89 @@ describe('canvas service: editing and kits', () => {
     await fixture.idle(host)
     expect(fixture.relay).toHaveBeenCalledTimes(2)
     expect(lastTurn(events).outputs.map(({ kitItem }) => kitItem)).toEqual(['main', 'banner'])
+  })
+})
+
+describe('canvas service: asking before a kit picture is paid for twice', () => {
+  const dropped = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } })
+
+  async function kitFixture() {
+    const fixture = await canvasServiceFixture()
+    const opened = fixture.open()
+    const product = dataOf(await opened.service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) }))
+    const kit = (items: CanvasGenerateKitInput['items'], extra: Partial<CanvasGenerateKitInput> = {}): CanvasGenerateKitInput => (
+      { clientRequestId: randomUUID(), modelId: 'gpt-image-2', productAssetId: product.assetId, items, ...extra }
+    )
+    return { fixture, ...opened, product, kit }
+  }
+
+  const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } }
+
+  it('sends nothing while the last one is unconfirmed, also for a mixed choice and after a restart', async () => {
+    const { fixture, service, host, events, kit } = await kitFixture()
+    fixture.relay.mockRejectedValueOnce(dropped())
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'unconfirmed', kitItem: 'main' })
+    expect(await service.generateKit(kit(['main']))).toMatchObject(unresolved)
+    expect(await service.generateKit(kit(['poster', 'main']))).toMatchObject(unresolved)
+    const again = fixture.open()
+    expect(await again.service.generateKit(kit(['main']))).toMatchObject(unresolved)
+    expect(await again.service.generateKit(kit(['main', 'poster']))).toMatchObject(unresolved)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    expect(dataOf(await again.service.listTurns({ place: 'kit' }))).toHaveLength(1)
+    dataOf(await again.service.generateKit(kit(['main', 'poster'], { startNew: true })))
+    await fixture.idle(again.host)
+    expect(fixture.relay).toHaveBeenCalledTimes(3)
+  })
+
+  it('recognises the same product picture when it was picked again', async () => {
+    const { fixture, service, host, kit } = await kitFixture()
+    fixture.relay.mockRejectedValueOnce(dropped())
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    const { assetId: productAssetId } = dataOf(await service.importPictureBytes({ name: '又选了一遍', bytes: await solidPng(40, 20) }))
+    expect(await service.generateKit(kit(['main'], { productAssetId }))).toMatchObject(unresolved)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks as well when the last one was paid for but could not be stored', async () => {
+    const { fixture, service, host, events, kit } = await kitFixture()
+    const publish = vi.spyOn(results, 'publishGenerationResult').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    const turn = dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    publish.mockRestore()
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'unsaved' })
+    expect(await service.generateKit(kit(['main']))).toMatchObject(unresolved)
+    expect(dataOf(await service.checkOutput({ turnId: turn.turnId, outputId: turn.outputs[0].outputId })).outputs[0]).toMatchObject({ status: 'done' })
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not ask for another picture kind, another product or after a finished one', async () => {
+    const { fixture, service, host, kit } = await kitFixture()
+    dataOf(await service.generateKit(kit(['banner'])))
+    await fixture.idle(host)
+    dataOf(await service.generateKit(kit(['banner'])))
+    await fixture.idle(host)
+    fixture.relay.mockRejectedValueOnce(dropped())
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    dataOf(await service.generateKit(kit(['poster'])))
+    const { assetId: productAssetId } = dataOf(await service.importPictureBytes({ name: '盘子', bytes: await solidPng(20, 40) }))
+    dataOf(await service.generateKit(kit(['main'], { productAssetId })))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(5)
+  })
+
+  it('sends once when two clicks for the same picture arrive together', async () => {
+    const { fixture, service, host, kit } = await kitFixture()
+    const answers = await Promise.all([service.generateKit(kit(['main'])), service.generateKit(kit(['main', 'poster']))])
+    expect(answers.filter(({ ok }) => ok)).toHaveLength(1)
+    expect(answers.find(({ ok }) => !ok)).toMatchObject({ error: { code: 'STILL_RUNNING' } })
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(answers[0].ok ? 1 : 2)
   })
 })
 

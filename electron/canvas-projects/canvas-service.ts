@@ -18,6 +18,7 @@ import type { CanvasPictureSender } from './canvas-picture-sender'
 import { cropPixels, encodePng, normalizeCrop, removePlainBackground } from './canvas-pixels'
 import { buildEditPlan, buildKitPlan, describeRecipe, requiredTask, type CanvasPictureDecoder, type PicturePlan } from './canvas-recipes'
 import type { CanvasTemplates } from './canvas-templates'
+import { buildKitOperationId } from './canvas-turns'
 
 /** 主进程认得的那一次登录。 */
 export interface CanvasAccountTicket {
@@ -232,17 +233,20 @@ export function createCanvasService(options: CanvasServiceOptions) {
     readonly model: CanvasImageModel
     readonly startNew: boolean
     readonly retryOutputId?: string
+    /** 套图按商品图认上一次，见 buildKitOperationId。 */
+    readonly productSha256?: string
     readonly plans: readonly (PicturePlan & { readonly kitItem?: NewOutput['kitItem'] })[]
   }
 
   async function begin(account: Account, start: Start): Promise<CanvasTurn> {
-    const { turn, model, plans, startNew, retryOutputId } = start
+    const { turn, model, plans, startNew, retryOutputId, productSha256 } = start
     const operation = retryOutputId ? await generation.findOperation(account, turn.place, turn.projectId, retryOutputId) : null
     if (retryOutputId && !operation) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
-    return generation.start(account, { ...turn, modelId: model.id, modelName: model.name }, startNew, async () => plans.map(({ kitItem, ...plan }, index) => {
+    return generation.start(account, { ...turn, modelId: model.id, modelName: model.name }, startNew, async (deskProjectId) => plans.map(({ kitItem, ...plan }, index) => {
       const outputId = randomUUID()
+      const kitOperation = kitItem && productSha256 ? buildKitOperationId(deskProjectId, productSha256, kitItem) : null
       return {
-        outputId, kitItem, operationId: index === 0 && operation ? operation : outputId,
+        outputId, kitItem, operationId: kitOperation ?? (index === 0 && operation ? operation : outputId),
         send: (context) => account.business.sender.send({ ...plan, userId: account.userId, group: model.group, model: model.id }, context),
       }
     }))
@@ -516,7 +520,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
           turnId: clientRequestId, place: 'kit', projectId: null, prompt: '商品套图', ratio: null, resolution: resolution ?? null,
           referenceAssetIds: [productAssetId, ...(styleAssetId ? [styleAssetId] : [])],
         },
-        model, startNew: input.startNew === true, plans: items.map((kitItem) => ({ ...buildKitPlan(kitItem, product, style, model, resolution), kitItem })),
+        model, startNew: input.startNew === true, productSha256: product.sha256, plans: items.map((kitItem) => ({ ...buildKitPlan(kitItem, product, style, model, resolution), kitItem })),
       })
     }),
     stopTurn: ({ turnId, projectId }) => write('stop', async (account) => {
