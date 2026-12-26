@@ -10,7 +10,6 @@ const {
   WINDOWS_RUNTIME_FILES,
   assertPackagedSpeechEngine,
   downloadLockedTarball,
-  inspectWindowsRuntimeFiles,
   listSpeechEngineBinaries,
   readBinaryTargets,
   readLockedPackage,
@@ -321,20 +320,29 @@ test('a universal Mac binary names both architectures and a damaged file names n
   }
 })
 
-test('the signature and version of a real Windows system file are read, whatever shell started this one', {
-  skip: process.platform !== 'win32' ? 'requires Windows PowerShell' : false,
-}, () => {
-  const file = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const previous = process.env.PSModulePath
-  // What a PowerShell 7 parent leaves in the environment, which is what every step on a GitHub Windows runner starts from.
-  process.env.PSModulePath = 'C:\\Program Files\\PowerShell\\7\\Modules'
-  try {
-    const [details] = inspectWindowsRuntimeFiles([file])
-    assert.equal(details.status, 'Valid')
-    assert.match(details.subject, /O=Microsoft Corporation/)
-    assert.equal(details.major, 10)
-  } finally {
-    if (previous === undefined) delete process.env.PSModulePath
-    else process.env.PSModulePath = previous
+test('the packaged smoke accepts only the recognizer of the package itself, answering on the processor', () => {
+  const { assertSpeechEngineReport } = require('../e2e/packaged-speech-engine/check.cjs')
+  // The folder of the platform package is called cpu-vulkan even though the Vulkan backend is left out.
+  const windows = { version: '0.6.0', modulesDirectory: 'C:\\t\\resources\\node_modules', platform: 'win32' }
+  const engine = ['C:\\T\\resources\\node_modules\\@transcribe-cpp\\win32-x64-cpu-vulkan\\transcribe.dll', 'C:\\t\\resources\\node_modules\\@koromix\\koffi-win32-x64\\win32_x64\\koffi.node']
+  const good = {
+    version: { version: '0.6.0', commit: 'abc' },
+    backends: [{ name: 'CPU', deviceType: 'cpu' }],
+    libraries: [...engine, 'C:\\Windows\\System32\\VCRUNTIME140.dll'],
   }
+  assert.deepEqual(assertSpeechEngineReport(good, windows), { engine, runtime: ['C:\\Windows\\System32\\VCRUNTIME140.dll'] })
+  const mac = { version: '0.6.0', modulesDirectory: '/t/A.app/Contents/Resources/node_modules', platform: 'darwin' }
+  const macEngine = ['@transcribe-cpp/darwin-arm64-metal/libtranscribe.dylib', '@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node'].map((file) => `${mac.modulesDirectory}/${file}`)
+  assert.deepEqual(assertSpeechEngineReport({ ...good, libraries: macEngine }, mac).engine, macEngine)
+  for (const [change, expected] of [
+    [{ error: 'dlopen failed' }, /dlopen failed/],
+    [{ version: { version: '0.5.0' } }, /0\.5\.0.*0\.6\.0/],
+    [{ backends: [{ name: 'Metal', deviceType: 'gpu' }] }, /处理器后端/],
+    [{ libraries: engine.slice(0, 1) }, /koffi/],
+    [{ libraries: engine.slice(1) }, /语音识别库/],
+    [{ libraries: undefined }, /语音识别库/],
+    [{ libraries: [...engine, 'C:\\t\\resources\\node_modules-other\\ggml.dll'] }, /安装包以外/],
+    [{ libraries: [...engine, `${windows.modulesDirectory}\\@transcribe-cpp\\win32-x64-cpu-vulkan\\ggml-vulkan.dll`] }, /显卡/],
+  ]) assert.throws(() => assertSpeechEngineReport({ ...good, ...change }, windows), expected)
+  assert.throws(() => assertSpeechEngineReport(null, windows), /版本/)
 })

@@ -296,6 +296,20 @@ test('vendor-orca-build builds declouded dist-orca/main once and hands it to all
   }
 })
 
+test('the 1.0 test packages load their speech recognizer for real on Windows and on Mac', () => {
+  // 出包核对只看得见文件和签名。真加载要在打包之后、断了正式环境的网之后做；前面安装那一遍没过也照样跑，
+  // 一次就能看全。
+  const testBuild = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'test-build.yml'), 'utf8'))
+  for (const [name, target] of [['windows', 'release/win-unpacked'], ['macos', '"release-free-ci-$VERSION"']]) {
+    const { steps } = testBuild.jobs[name]
+    const index = steps.findIndex((step) => step.run === `node e2e/packaged-speech-engine-smoke.mjs ${target}`)
+    assert.ok(index > steps.findIndex((step) => step.id === 'offline'), `${name} must load the packaged recognizer`)
+    assert.equal(steps[index].if, "${{ !cancelled() && steps.offline.outcome == 'success' }}")
+    assert.ok(steps[index]['timeout-minutes'] >= 5)
+    assert.equal(steps[index]['continue-on-error'], undefined)
+  }
+})
+
 test('the 1.0 test packages never leave the machine that builds and installs them', () => {
   // 仓库是公开的，运行记录里的 artifact 登录过 GitHub 的人都能下。这两份包没给客户看的打算，
   // Alex 点头之前只许留截图和日志。

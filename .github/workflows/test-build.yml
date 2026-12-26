@@ -115,6 +115,13 @@ jobs:
         timeout-minutes: 25
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
+      # 出包核对只看得见识别库齐不齐、签没签。这里拿刚打的包真加载一次：只初始化，不下模型、不碰麦克风。
+      # 上一遍没过也照样跑，一次就能看全。
+      - name: Load the speech recognizer inside the packaged app
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' }}
+        timeout-minutes: 8
+        shell: bash
+        run: node e2e/packaged-speech-engine-smoke.mjs release/win-unpacked
       # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
       # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
       - name: Upgrade from 0.2.27, go back and upgrade again
@@ -194,6 +201,13 @@ jobs:
         timeout-minutes: 25
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
+      # 出包核对只看得见识别库齐不齐、签没签。这里拿刚打的包真加载一次：只初始化，不下模型、不碰麦克风。
+      # 上一遍没过也照样跑，一次就能看全。
+      - name: Load the speech recognizer inside the packaged app
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' }}
+        timeout-minutes: 8
+        shell: bash
+        run: node e2e/packaged-speech-engine-smoke.mjs "release-free-ci-$VERSION"
       # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
       # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
       - name: Upgrade from 0.2.27, go back and upgrade again

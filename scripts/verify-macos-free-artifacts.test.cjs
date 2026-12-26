@@ -8,7 +8,7 @@ const { gzipSync } = require('node:zlib')
 const YAML = require('yaml')
 const { createSettledPackage } = require('./asar-fixture.test-support.cjs')
 const { publishedSigningCertificateSha256 } = require('./macos-published-signing-identity.cjs')
-const { NOTICES_HEADING } = require('./third-party-notices.cjs')
+const { NOTICES_HEADING, buildSpeechEngineExtras, buildThirdPartyNotices } = require('./third-party-notices.cjs')
 const { applicationsLinkName } = require('./macos-dmg-layout.cjs')
 const { OUTPUT_DIRECTORY_NAME, RUNTIME_FILES } = require('./stage-image-upscale-runtime.cjs')
 const { readLockedPackage } = require('./stage-speech-engine.cjs')
@@ -287,8 +287,11 @@ async function createInspectableZipFixture(t, {
   const runtimeNotices = omitRuntimeNotices ? [] : Object.keys(RUNTIME_FILES).map((name) =>
     ['='.repeat(80), name + ' ' + FIXTURE_RUNTIME_VERSION, 'License: MIT'].join('\n'))
   const codexhostNotices = omitCodexhostNotices ? [] : FIXTURE_CODEXHOST_NOTICES
+  const speechNotices = speechEngineTarget
+    ? [buildThirdPartyNotices({ packages: [], extras: buildSpeechEngineExtras(path.resolve(__dirname, '..')) })]
+    : []
   const licenseFiles = {
-    'THIRD-PARTY-NOTICES.txt': [NOTICES_HEADING, ...runtimeNotices, ...codexhostNotices, ''].join('\n'),
+    'THIRD-PARTY-NOTICES.txt': [NOTICES_HEADING, ...runtimeNotices, ...codexhostNotices, ...speechNotices, ''].join('\n'),
     'LICENSE.electron.txt': 'Copyright (c) Electron contributors\n',
     'LICENSES.chromium.html': '<pre>GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999</pre>\n',
   }

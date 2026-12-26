@@ -545,6 +545,10 @@ jobs:
       - run: node scripts/verify-packaged-hardening.cjs release-1.0/win-unpacked
       - run: node e2e/packaged-hardening-smoke.mjs "release-1.0/win-unpacked/星芒AI管理工具.exe" --expected-ui=1.0
       - run: node e2e/asar-tamper-smoke.mjs release-1.0/win-unpacked
+      # 只有 1.0 的包带语音识别库：真加载一次，不下模型、不碰麦克风。
+      - name: Load the speech recognizer inside the packaged 1.0 app
+        timeout-minutes: 8
+        run: node e2e/packaged-speech-engine-smoke.mjs release-1.0/win-unpacked
       - name: Upload smoke-test artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
