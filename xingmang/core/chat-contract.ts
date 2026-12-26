@@ -344,8 +344,247 @@ export type ChatContextUsage =
       readonly percentage: number
       readonly estimated: boolean
       readonly critical: boolean
+      readonly excludesSubagents?: boolean
       readonly breakdown: readonly ChatContextUsageBreakdownRow[]
     }
+
+export const CHAT_ACTIVITY_KINDS = [
+  'thinking',
+  'read-file',
+  'list-directory',
+  'search',
+  'command',
+  'edit-file',
+  'web',
+  'connector',
+  'subagent',
+  'other',
+] as const
+
+export type ChatActivityKind = (typeof CHAT_ACTIVITY_KINDS)[number]
+
+export const CHAT_ACTIVITY_STATUSES = ['running', 'completed', 'failed', 'denied', 'stopped'] as const
+
+export type ChatActivityStatus = (typeof CHAT_ACTIVITY_STATUSES)[number]
+
+export interface ChatSubagentRef {
+  readonly subagentId: string
+  readonly displayName: string
+  readonly taskSummary: string
+  readonly status?: ChatActivityStatus
+}
+
+export interface ChatActivityRecord {
+  readonly activityId: string
+  readonly sequence: number
+  readonly kind: ChatActivityKind
+  readonly status: ChatActivityStatus
+  readonly label?: string
+  readonly awaitingApproval?: true
+  readonly durationMs?: number
+  readonly fileNames?: readonly string[]
+  readonly command?: string
+  readonly output?: string
+  readonly outputTruncated?: boolean
+  readonly connectorName?: string
+  /** 在 `subagent` 步骤里表示该子智能体自身；在其他步骤里表示该步骤归属于哪个子智能体。 */
+  readonly subagent?: ChatSubagentRef
+}
+
+export const CHAT_FILE_CHANGE_KINDS = ['added', 'modified', 'deleted', 'renamed'] as const
+
+export type ChatFileChangeKind = (typeof CHAT_FILE_CHANGE_KINDS)[number]
+
+export const CHAT_FILE_CHANGE_SCAN_LIMITS = {
+  maxScannedFiles: 20_000,
+  maxDiffPreviewBytes: 256 * 1024,
+  maxDiffPreviewLines: 2_000,
+} as const
+
+/** 允许直接调用系统默认软件打开的只读文件后缀白名单（常见文档、表格、演示、图片、音视频及纯文本），与主进程共享，不在白名单内的改动文件一律降级为在文件夹中定位。 */
+export const CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS = [
+  '.txt',
+  '.md',
+  '.markdown',
+  '.log',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.ini',
+  '.conf',
+  '.rtf',
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.odt',
+  '.xls',
+  '.xlsx',
+  '.ods',
+  '.ppt',
+  '.pptx',
+  '.odp',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.tif',
+  '.tiff',
+  '.heic',
+  '.heif',
+  '.avif',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.oga',
+  '.opus',
+  '.flac',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.m4v',
+] as const
+
+export function isSafeSystemOpenFileName(relativeName: string): boolean {
+  if (typeof relativeName !== 'string') return false
+  const normalized = relativeName.replaceAll('\\', '/').trim()
+  if (!normalized || normalized.endsWith('/') || normalized.includes('..') || normalized.includes('\0')) {
+    return false
+  }
+  const baseName = normalized.split('/').pop() ?? ''
+  const dotIndex = baseName.lastIndexOf('.')
+  if (dotIndex <= 0) return false
+  const extension = baseName.slice(dotIndex).toLowerCase()
+  return (CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS as readonly string[]).includes(extension)
+}
+
+export interface ChatFileChangeItem {
+  readonly changeId: string
+  /** 项目文件夹内的文件放相对位置；当 `outsideProjectFolder === true` 时仅放文件名，绝不放完整目录位置。 */
+  readonly relativePath: string
+  readonly previousRelativePath?: string
+  readonly kind: ChatFileChangeKind
+  readonly linesAdded?: number
+  readonly linesRemoved?: number
+  readonly isText: boolean
+  /** 若为 `false`（例如靠命令前后扫描发现、没有改前内容的文件），界面不展开对比，直接用系统软件打开或定位文件夹。 */
+  readonly diffAvailable: boolean
+  readonly outsideProjectFolder: boolean
+  readonly sizeBytes?: number
+}
+
+export interface ChatTurnFileChanges {
+  readonly turnId: string
+  readonly items: readonly ChatFileChangeItem[]
+  readonly totalCount: number
+  readonly complete: boolean
+}
+
+export interface ChatFileChangeRefInput {
+  readonly conversationId: string
+  readonly changeId: string
+}
+
+export interface ChatFileChangeDiffResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly relativePath: string
+  readonly previousRelativePath?: string
+  readonly kind: ChatFileChangeKind
+  readonly diffText: string
+  readonly truncated: boolean
+  readonly linesAdded?: number
+  readonly linesRemoved?: number
+}
+
+export interface ChatOpenFileChangeResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly action: 'opened-in-system-app' | 'revealed-in-folder'
+  readonly customerMessage?: string
+}
+
+export interface ChatRevealFileChangeResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly revealed: true
+}
+
+export const CHAT_APPROVAL_KINDS = [
+  'command',
+  'edit-file',
+  'delete-file',
+  'ambiguous-delete',
+  'network',
+  'external-folder',
+  'connector',
+  'other',
+] as const
+
+export type ChatApprovalKind = (typeof CHAT_APPROVAL_KINDS)[number]
+
+export const CHAT_TRASH_DISPOSITIONS = ['trash', 'permanent', 'unknown'] as const
+
+export type ChatTrashDisposition = (typeof CHAT_TRASH_DISPOSITIONS)[number]
+
+export interface ChatApprovalFileItem {
+  readonly displayName: string
+  readonly sizeBytes?: number
+  readonly outsideProjectFolder: boolean
+  /** 与 `getFileChangeDiff` 共用同一行数与字节上限的只读改动预览；是否被截短由 `previewDiffTruncated` 标出。 */
+  readonly previewDiff?: string
+  readonly previewDiffTruncated?: boolean
+}
+
+export type ChatApprovalShowCommandReason =
+  | { readonly code: 'missing-purpose' }
+  | { readonly code: 'chained-commands'; readonly commandCount: number }
+  | { readonly code: 'requires-elevation' }
+  | { readonly code: 'outside-project-folder' }
+  | { readonly code: 'ambiguous-delete' }
+
+export interface ChatApprovalDetails {
+  readonly kind: ChatApprovalKind
+  readonly aiPurpose?: string
+  readonly command?: string
+  readonly files: readonly ChatApprovalFileItem[]
+  readonly folderName?: string
+  readonly folderHoverLabel?: string
+  /** 当 `kind === 'network'` 时必填纯主机名；缺失或为空视为内容不完整，仅可拒绝。 */
+  readonly networkHost?: string
+  readonly connectorName?: string
+  readonly trashDisposition: ChatTrashDisposition
+  readonly subagent?: ChatSubagentRef
+  readonly queuePosition: number
+  readonly queueTotal: number
+  /** 为空数组时可折叠命令；非空时须直接展开命令原文并逐条展示对应提示标签。 */
+  readonly showCommandReasons: readonly ChatApprovalShowCommandReason[]
+  /** 命令与文件清单等审批详情是否完整；仅当为 `true` 时允许「允许一次」，其余仅可拒绝。 */
+  readonly complete: boolean
+}
+
+export const CHAT_PLAN_DECISIONS = ['continue-refining', 'start-execution'] as const
+
+export type ChatPlanDecision = (typeof CHAT_PLAN_DECISIONS)[number]
+
+export const CHAT_TURN_STOP_REASONS = [
+  'user-stopped',
+  'network-disconnected',
+  'tool-exited',
+  'app-restarted',
+  'insufficient-balance',
+  'context-full',
+] as const
+
+export type ChatTurnStopReason = (typeof CHAT_TURN_STOP_REASONS)[number]
 
 export interface ChatPermissionPromptRequest {
   readonly kind: 'permission'
@@ -356,6 +595,7 @@ export interface ChatPermissionPromptRequest {
   readonly toolName: string
   readonly summary?: string
   readonly allowAlwaysSupported: boolean
+  readonly approval: ChatApprovalDetails
   readonly createdAt: string
 }
 
@@ -395,7 +635,19 @@ export interface ChatQuestionPromptRequest {
   readonly createdAt: string
 }
 
-export type ChatInteractiveRequest = ChatPermissionPromptRequest | ChatQuestionPromptRequest
+export interface ChatPlanPromptRequest {
+  readonly kind: 'plan'
+  readonly requestId: string
+  readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
+  readonly title?: string
+  readonly planMarkdown: string
+  readonly summary?: string
+  readonly createdAt: string
+}
+
+export type ChatInteractiveRequest = ChatPermissionPromptRequest | ChatQuestionPromptRequest | ChatPlanPromptRequest
 
 export type ChatInteractiveResponseInput =
   | {
@@ -416,6 +668,13 @@ export type ChatInteractiveResponseInput =
       readonly unanswered?: boolean
       /** 按题号存放客户自行输入的文字回答（仅用于允许自由输入的题目；若 answers 与 freeTextAnswers 中均未包含某个题号即表示该题未回答；单选题不可同时提交选项与自由输入，多选题允许同时提交）。 */
       readonly freeTextAnswers?: Readonly<Record<string, string>>
+      readonly sessionRevision?: number
+    }
+  | {
+      readonly kind: 'plan'
+      readonly conversationId: string
+      readonly requestId: string
+      readonly decision: ChatPlanDecision
       readonly sessionRevision?: number
     }
 
@@ -468,6 +727,13 @@ export type ChatErrorCode =
   | 'ATTACHMENT_NOT_FOUND'
   | 'SKILL_UNSUPPORTED'
   | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_READ_FAILED'
+  | 'FILE_CHANGE_NOT_FOUND'
+  | 'FILE_CHANGE_NOT_TEXT'
+  | 'FILE_CHANGE_DELETED'
+  | 'FILE_CHANGE_DIFF_UNAVAILABLE'
+  | 'TOOL_EXITED'
+  | 'APP_RESTARTED'
   | 'TURN_ALREADY_RUNNING'
   | 'TURN_NOT_RUNNING'
   | 'TURN_MISMATCH'
@@ -488,6 +754,12 @@ export interface ChatMessageRecord {
   readonly createdAt: string
   readonly status: 'streaming' | 'completed' | 'stopped' | 'failed'
   readonly toolName?: string
+  readonly activity?: ChatActivityRecord
+  /** 该轮消息附带的文件改动清单，与同类轮次结束事件携带的是同一份数据。 */
+  readonly fileChanges?: ChatTurnFileChanges
+  readonly stopReason?: ChatTurnStopReason
+  /** 该轮结束前是否已产生实质进展（做过一步或出过任意字含思考）；老记录缺省时界面按 `true` 处理。 */
+  readonly hasProgress?: boolean
   readonly failure?: UiDomainError<ChatErrorCode>
 }
 
@@ -508,14 +780,29 @@ export interface ChatConversationSummary {
   readonly fastMode: boolean | null
   readonly contextUsage: ChatContextUsage
   readonly hasPendingRequest: boolean
+  readonly lastStopReason?: ChatTurnStopReason | null
+  /** 最近一次中止或失败的轮次在结束前是否已产生实质进展；老记录缺省时界面按 `true` 处理。 */
+  readonly lastStopHasProgress?: boolean
   readonly nativeAppAccess: ChatNativeAppAccessInfo
   readonly createdAt: string
   readonly updatedAt: string
 }
 
+export interface ChatGetConversationInput {
+  readonly conversationId: string
+  readonly beforeMessageId?: string
+  readonly limit?: number
+}
+
+export interface ChatConversationHistoryPagination {
+  readonly hasEarlier: boolean
+  readonly nextBeforeMessageId: string | null
+}
+
 export interface ChatConversationDetail extends ChatConversationSummary {
   readonly messages: readonly ChatMessageRecord[]
   readonly pendingRequest: ChatInteractiveRequest | null
+  readonly historyPagination?: ChatConversationHistoryPagination
 }
 
 export interface ChatConversationListPage {
@@ -734,6 +1021,7 @@ export type ChatDomainEvent =
       readonly turnId: string
       readonly message: ChatMessageRecord
       readonly contextUsage: ChatContextUsage
+      readonly fileChanges?: ChatTurnFileChanges
     }
   | {
       readonly type: 'turn-stopped'
@@ -741,6 +1029,9 @@ export type ChatDomainEvent =
       readonly conversationId: string
       readonly turnId: string
       readonly partialMessageId?: string
+      readonly reason?: ChatTurnStopReason
+      readonly fileChanges?: ChatTurnFileChanges
+      readonly hasProgress: boolean
     }
   | {
       readonly type: 'turn-failed'
@@ -748,6 +1039,9 @@ export type ChatDomainEvent =
       readonly conversationId: string
       readonly turnId: string
       readonly error: UiDomainError<ChatErrorCode>
+      readonly stopReason?: ChatTurnStopReason
+      readonly fileChanges?: ChatTurnFileChanges
+      readonly hasProgress: boolean
     }
   | {
       readonly type: 'voice-input-state-changed'
@@ -792,7 +1086,10 @@ export interface ChatDomainService {
     readonly cursor?: string
     readonly limit?: number
   }): Promise<UiResult<ChatConversationListPage, ChatErrorCode>>
-  getConversation(input: { readonly conversationId: string }): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
+  getConversation(input: ChatGetConversationInput): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
+  getFileChangeDiff(input: ChatFileChangeRefInput): Promise<UiResult<ChatFileChangeDiffResult, ChatErrorCode>>
+  openFileChangeInSystemApp(input: ChatFileChangeRefInput): Promise<UiResult<ChatOpenFileChangeResult, ChatErrorCode>>
+  revealFileChangeInFolder(input: ChatFileChangeRefInput): Promise<UiResult<ChatRevealFileChangeResult, ChatErrorCode>>
   createConversation(input: ChatCreateConversationInput): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
   updateConversationOptions(
     input: ChatUpdateConversationOptionsInput,
