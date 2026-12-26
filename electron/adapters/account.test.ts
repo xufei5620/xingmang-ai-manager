@@ -218,7 +218,7 @@ describe('M1-03b part1 main-process account adapter', () => {
     while (adaptersToDispose.length) adaptersToDispose.pop()?.()
   })
 
-  it('reports site-specific capabilities dynamically for xm while gating unimplemented part-2/3 features to false without ever leaking domains', async () => {
+  it('reports site-specific capabilities dynamically for xm and legacy accounts without ever leaking domains', async () => {
     const f = createAccountFixture('solov')
     adaptersToDispose.push(() => f.adapter.dispose())
 
@@ -233,14 +233,14 @@ describe('M1-03b part1 main-process account adapter', () => {
           supportsVerificationCodeLogin: false,
           supportsRegistration: false,
           requiresRegistrationEmailCode: false,
-          supportsPasswordReset: false,
+          supportsPasswordReset: true,
           supportsTwoFactorLogin: true,
-          supportsSavedAccountSwitch: false,
-          supportsDisplayNameUpdate: false,
-          supportsChangePassword: false,
+          supportsSavedAccountSwitch: true,
+          supportsDisplayNameUpdate: true,
+          supportsChangePassword: true,
           supportsPersistentSession: true,
           supportsRememberLogin: true,
-          supportsLoginDevices: false,
+          supportsLoginDevices: true,
           passwordMinLength: 8,
           passwordMaxLength: 20,
         },
@@ -262,9 +262,9 @@ describe('M1-03b part1 main-process account adapter', () => {
           requiresRegistrationEmailCode: false,
           supportsPasswordReset: false,
           supportsTwoFactorLogin: false,
-          supportsSavedAccountSwitch: false,
-          supportsDisplayNameUpdate: false,
-          supportsChangePassword: false,
+          supportsSavedAccountSwitch: true,
+          supportsDisplayNameUpdate: true,
+          supportsChangePassword: true,
           supportsPersistentSession: false,
           supportsRememberLogin: false,
           supportsLoginDevices: false,
@@ -541,17 +541,13 @@ describe('M1-03b part1 main-process account adapter', () => {
       error: { code: 'INVALID_INPUT' },
     })
 
-    // 若后端异常登录进了错误 userId，应立即安全退登并拒收。
-    f.realmAccounts.login.mockImplementationOnce(async () => {
-      f.state.authenticated = true
-      f.state.account = { userId: 202, username: 'bob', group: null, role: 1, quota: 0, usedQuota: 0 }
-      f.state.revision += 1
-      return { account: f.state.account, accessExpiresAt: null }
-    })
+    // 要登回哪个账号交给账号服务，由它在采用之前核对（真的服务怎么拒绝，见 account-flows.test.ts）。
+    f.realmAccounts.login.mockRejectedValueOnce(new RealmAccountError('OTHER_ACCOUNT'))
     await expect(f.service.reauthenticate({ savedAccountId: 'saved-101', loginPassword: 'pw' })).resolves.toMatchObject({
       ok: false,
       error: { code: 'INVALID_INPUT' },
     })
+    expect(f.realmAccounts.login).toHaveBeenLastCalledWith(expect.objectContaining({ expectedUserId: 101 }))
     expect(f.state.authenticated).toBe(false)
 
     // 无登录、无失效通知、无搁置账号且未传 savedAccountId/identifier 时，即使存在 latestHint 也不应回退登录，并拒绝 INVALID_INPUT。
@@ -585,7 +581,7 @@ describe('M1-03b part1 main-process account adapter', () => {
       expect.objectContaining({ username: 'alice@example.test', password: 'pw2', siteId: 'solov' }),
     )
 
-    // 传入未入本地 hints 的他号邮箱走 reauthenticate 并触发 2FA 时，submitTwoFactorCode 完成后若发现误登他号必须回滚登出并拒绝。
+    // 传入未入本地 hints 的他号邮箱走 reauthenticate 并触发 2FA 时，若验证后发现是他号，账号服务不采用它：原来的登录留着，待验的这一次作废。
     f.realmAccounts.login.mockRejectedValueOnce(new NewApiTwoFactorRequiredError('flow-hijack', f.state.nowMs + 60_000))
     const reauth2fa = await f.service.reauthenticate({ identifier: 'untracked-bob@example.test', loginPassword: 'pw' })
     expect(reauth2fa).toMatchObject({ ok: true, data: { status: 'two-factor-required' } })
@@ -602,22 +598,17 @@ describe('M1-03b part1 main-process account adapter', () => {
       data: { pendingTwoFactor: { required: true } },
     })
 
-    f.realmAccounts.completeTwoFactorLogin.mockImplementationOnce(async () => {
-      f.state.authenticated = true
-      f.state.account = { userId: 202, username: 'bob', group: null, role: 1, quota: 0, usedQuota: 0 }
-      f.state.revision += 1
-      return { account: f.state.account, accessExpiresAt: null }
-    })
+    f.realmAccounts.completeTwoFactorLogin.mockRejectedValueOnce(new RealmAccountError('OTHER_ACCOUNT'))
     f.events.length = 0
     await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({
       ok: false,
       error: { code: 'INVALID_INPUT' },
     })
-    expect(f.state.authenticated).toBe(false)
+    expect(f.realmAccounts.logout).not.toHaveBeenCalled()
     expect(f.events.some(event => event.type === 'session-expired')).toBe(false)
     await expect(f.service.getSession()).resolves.toMatchObject({
       ok: true,
-      data: { authenticated: false, pendingTwoFactor: null },
+      data: { authenticated: true, lease: { userId: 101 }, pendingTwoFactor: null },
     })
 
     // 在线态等待 reauthenticate 2FA 时若外部强行切到了他人账号，应立即清零待验挑战。
@@ -659,7 +650,7 @@ describe('M1-03b part1 main-process account adapter', () => {
     await expect(f.service.logout()).resolves.toMatchObject({ ok: true, data: { loggedOut: true } })
   })
 
-  it('validates hostile inputs, maps upstream errors accurately without leaking raw text, and keeps part-2 methods UNSUPPORTED', async () => {
+  it('validates hostile inputs, maps upstream errors accurately without leaking raw text, and answers part-2/3 calls in structured form when the host lacks the method', async () => {
     const f = createAccountFixture('solov')
     adaptersToDispose.push(() => f.adapter.dispose())
 
@@ -713,7 +704,7 @@ describe('M1-03b part1 main-process account adapter', () => {
     expect(throwingListener).toHaveBeenCalled()
     unsub()
 
-    // M1-03b 第二/三份其余 13 个方法规范返回 UNSUPPORTED。
+    // 宿主没接这些方法时也按规范回失败，不抛异常，不带出入参。各方法的真实行为在 account-flows.test.ts。
     const deferredCalls = [
       f.service.sendRegistrationCode({ email: 'a@b.c' }),
       f.service.register({ username: 'u', email: 'a@b.c', registerPassword: 'sensitive' }),
@@ -730,8 +721,9 @@ describe('M1-03b part1 main-process account adapter', () => {
       f.service.revokeOtherLoginDevices(),
     ]
     const results = await Promise.all(deferredCalls)
-    for (const item of results) {
-      expect(item).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', retryable: false } })
+    for (const [index, item] of results.entries()) {
+      // 夹具里只有读列表这一项接了，其余都该是规范的失败。
+      expect(item.ok, String(index)).toBe(index === 4)
       expect(JSON.stringify(item)).not.toContain('sensitive')
     }
   })
@@ -1199,7 +1191,7 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
     expect(fNoEmail.realmAccounts.login).not.toHaveBeenCalled()
   })
 
-  it('2692-5: keeps all six unimplemented part-2/3 capabilities false even when backend status and flags enable them', async () => {
+  it('2692-5: opens the part-2/3 capabilities the backend reports, and keeps code login and human-check registration closed', async () => {
     const f = createAccountFixture('solov')
     cleanups.push(() => f.adapter.dispose())
 
@@ -1219,13 +1211,13 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
           supportsPersistentSession: true,
           supportsRememberLogin: true,
           supportsVerificationCodeLogin: false,
-          supportsRegistration: false,
-          requiresRegistrationEmailCode: false,
-          supportsPasswordReset: false,
-          supportsSavedAccountSwitch: false,
-          supportsDisplayNameUpdate: false,
-          supportsChangePassword: false,
-          supportsLoginDevices: false,
+          supportsRegistration: true,
+          requiresRegistrationEmailCode: true,
+          supportsPasswordReset: true,
+          supportsSavedAccountSwitch: true,
+          supportsDisplayNameUpdate: true,
+          supportsChangePassword: true,
+          supportsLoginDevices: true,
         },
       },
     })
@@ -1233,17 +1225,23 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
       ok: true,
       data: {
         capabilities: {
-          supportsRegistration: false,
-          requiresRegistrationEmailCode: false,
-          supportsPasswordReset: false,
-          supportsSavedAccountSwitch: false,
-          supportsDisplayNameUpdate: false,
-          supportsChangePassword: false,
-          supportsLoginDevices: false,
+          supportsRegistration: true,
+          requiresRegistrationEmailCode: true,
+          supportsPasswordReset: true,
+          supportsSavedAccountSwitch: true,
+          supportsDisplayNameUpdate: true,
+          supportsChangePassword: true,
+          supportsLoginDevices: true,
         },
       },
     })
     expect(f.getStatus).toHaveBeenCalledTimes(1)
+
+    f.state.xmStatus = createStatus({ turnstileCheckEnabled: true })
+    await expect(f.service.getCapabilities()).resolves.toMatchObject({
+      ok: true,
+      data: { capabilities: { supportsRegistration: false, requiresRegistrationEmailCode: false, supportsVerificationCodeLogin: false } },
+    })
   })
 
   it('2692-6: preserves exact networkFailureMessages per reason without detail parentheses and maps serviceUnavailable/UNAVAILABLE to retryable SERVER_ERROR', async () => {
