@@ -230,27 +230,29 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     log('info', 'remote.turn', { channel: turn.channel, result: event.type })
     // 是手机上叫停的、满 1 小时停的、关遥控停的，停下的那一边自己会说。
     if (stopping) return
+    // 工具没确认关掉，文件可能还在变：不能让客户以为已经停干净了。
+    const stillOpen = event.toolClosed ? '' : `\n${phoneMessages.toolStillOpen}`
     const error = event.type === 'failed' ? event.error : null
     if (error?.code === 'INSUFFICIENT_BALANCE' || event.reason === 'insufficient-balance') {
-      void say(turn.channel, insufficientBalanceMessage(error ? reasonOf(error) : '') + countFailure())
+      void say(turn.channel, insufficientBalanceMessage(error ? reasonOf(error) : '') + stillOpen + countFailure())
       return
     }
     switch (event.reason) {
       case 'user-stopped':
-        void say(turn.channel, '任务已在电脑上停止。')
+        void say(turn.channel, `任务已在电脑上停止。${stillOpen}`)
         return
       case 'context-full':
-        void say(turn.channel, failedMessage('这个对话太长了，请发送「新对话」后重新说明。') + countFailure())
+        void say(turn.channel, failedMessage('这个对话太长了，请发送「新对话」后重新说明。') + stillOpen + countFailure())
         return
       case 'network-disconnected':
-        void say(turn.channel, failedMessage('网络中断。恢复后可回复「重试」。') + countFailure())
+        void say(turn.channel, failedMessage('网络中断。恢复后可回复「重试」。') + stillOpen + countFailure())
         return
       case 'tool-exited':
       case 'app-restarted':
-        void say(turn.channel, failedMessage('电脑上的 AI 意外退出。可回复「重试」。') + countFailure())
+        void say(turn.channel, failedMessage('电脑上的 AI 意外退出。可回复「重试」。') + stillOpen + countFailure())
         return
       case null:
-        void say(turn.channel, (error ? failedMessage(reasonOf(error)) : '没有完成，请到电脑上查看。') + countFailure())
+        void say(turn.channel, (error ? failedMessage(reasonOf(error)) : '没有完成，请到电脑上查看。') + stillOpen + countFailure())
     }
   }
 

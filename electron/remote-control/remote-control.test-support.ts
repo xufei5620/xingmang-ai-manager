@@ -200,7 +200,7 @@ export function createFakeChats(initial: UiAccountLease | null) {
     /** 有人在电脑上先答了。 */
     answeredOnComputer(): void
     complete(answer?: string): void
-    stop(reason?: HostedStopReason, hasProgress?: boolean): void
+    stop(reason?: HostedStopReason, hasProgress?: boolean, toolClosed?: boolean): void
     fail(code?: string, message?: string, hasProgress?: boolean): void
   }
 
@@ -280,7 +280,7 @@ export function createFakeChats(initial: UiAccountLease | null) {
         latest.set(input.conversationId, { text: answer, turnId })
         finish({ ...scope, type: 'completed', toolClosed: true, answer })
       },
-      stop: (reason = 'user-stopped', hasProgress = false) => finish({ ...scope, type: 'stopped', toolClosed: true, reason, hasProgress }),
+      stop: (reason = 'user-stopped', hasProgress = false, toolClosed = true) => finish({ ...scope, type: 'stopped', toolClosed, reason, hasProgress }),
       fail: (code = 'PROVIDER_RESPONSE_FAILED', message, hasProgress = false) =>
         finish({ ...scope, type: 'failed', toolClosed: true, reason: null, hasProgress, error: error(code, message) }),
     }

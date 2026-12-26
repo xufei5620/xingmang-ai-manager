@@ -112,6 +112,7 @@
 - `codex-remote-weixin-login.ts` / `codex-remote-weixin-credential.ts` / `codex-remote-weixin-login-state.ts` — 微信扫码登录：二维码在主进程画成图（登录链接不出主进程），5 分钟一张、最多换 3 张、整体 8 分钟；手机上要输数字时停下来等；取二维码时请微信每次都要这串数字（`bot_spam_business_data` 的 verify_pin），这张二维码微信要过数字并且输对了、也说了是谁扫的，扫码人直接记成绑定的人、不用配对码（YF-5），没要过的照旧配对；拿到的令牌直接进底座的加密凭据存储，不过 IPC；服务端认出是本机原来那份令牌（「已经连着这台电脑了」）时不存，只让停在「需要重新登录」的渠道重连一次（YKS-6）。`-login-state.ts` 只有类型，界面 `import type` 它
 - `bootstrap/codex-remote.ts` — 主进程接线：存储放 `<userData>/codex-remote`、渠道走主进程会话 fetch、用客户装好的 Codex 命令行工具；Windows 上右键「以管理员身份运行」或认不出是不是时不许开（手机上点一下就是管理员级操作）；账号本身就带管理员权限的（自带 Administrator、关了 UAC，2026-11-20 yoyo 打字同意）许开，卡上多一句提醒（`isAlwaysElevatedWindowsAccount`）
 - 通道在 `ipc/handlers/codex-remote.ts` + `ipc/parsers/codex-remote.ts`（`codex-remote:*`，存飞书凭据那条记为密钥入参；「用这个」「移除」文件夹的 `use-workspace` / `remove-workspace` 只收界面上显示的那串字，主进程只在加过的单子里找，YF-19），状态变化经 `codex-remote:state-changed` 推给界面；微信扫码的三条（`codex-remote:weixin-login-start` / `-poll` / `-cancel`）在 `ipc/handlers/codex-remote-weixin.ts` + `ipc/parsers/codex-remote-weixin.ts`，成功不记日志
+- `remote-control/` — **1.0 新界面的手机遥控**：上面几个 `codex-remote-*` 渠道文件只用不改，手机上的话交给对话服务（`hosted-chat-port.ts`），自己不起工具、不拿密钥。`service.ts` 管账号、开关和绑定，`phone-desk.ts` 管一轮从收到到做完，`approval-desk.ts` / `question-desk.ts` 管卡片和提问，`state-store.ts` 存 `<userData>/remote-control/`，`system-lock.ts` 保证新旧两套不同时开；接线在 `bootstrap/ui-domains/remote-control.ts`
 
 ## 外部桌面客户端：WorkBuddy / Claude Desktop（OpenCode 2026-12-06 下架）
 

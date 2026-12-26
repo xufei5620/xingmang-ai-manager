@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
-import { createFakeChats, other, xiaoming } from '../../remote-control/remote-control.test-support'
+import { createFakeChannel, createFakeChats, other, xiaoming, type FakeChannel } from '../../remote-control/remote-control.test-support'
 import { sharedRemoteSystemLock } from '../../remote-control/system-lock'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { RemoteControlSnapshot } from '../../ui-bridge/core/remote-control-contract'
@@ -28,6 +28,13 @@ vi.mock('electron', () => ({
   },
 }))
 
+const channels = vi.hoisted(() => ({ fake: null as FakeChannel | null }))
+
+vi.mock('../../codex-remote-channels', async (importActual) => {
+  const actual = await importActual<typeof import('../../codex-remote-channels')>()
+  return { createRemoteChannelAdapter: (...args: Parameters<typeof actual.createRemoteChannelAdapter>) => channels.fake?.create() ?? actual.createRemoteChannelAdapter(...args) }
+})
+
 const secret = 'SampleSecret123456'
 const ordinary: CodexRemoteWindowsExecution = { mode: 'same-user', highIntegrity: false }
 
@@ -45,6 +52,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   for (const dispose of disposals.splice(0)) dispose()
+  channels.fake = null
   // 渠道收尾的几步还在写盘，写完了才删得掉文件夹。
   await fs.promises.rm(userDataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
@@ -182,6 +190,29 @@ describe('remote control in the 1.0 host', () => {
     expect(await fixture.state()).toBe('not-connected')
     expect(fixture.frame.send).not.toHaveBeenCalled()
     expect(fs.existsSync(path.join(userDataDirectory, 'codex-remote', 'feishu.json'))).toBe(false)
+  })
+
+  it('counts the task from the phone, and stops it before the account is switched', async () => {
+    const feishu = createFakeChannel('feishu')
+    channels.fake = feishu
+    const fixture = createFixture()
+    await fixture.connect()
+    const snapshot = await fixture.call('getSnapshot')
+    const code = snapshot.ok ? snapshot.data.channels[0].pairing?.code : null
+    if (!code) throw new Error('没有配对码')
+    feishu.say(code)
+    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    feishu.say('整理一下会议记录')
+    await vi.waitFor(() => expect(fixture.chats.sends).toHaveLength(1))
+    expect(fixture.host.activeWork()).toContainEqual({ label: '手机遥控任务', count: 1, mayCost: true })
+    fixture.beginSwitch()
+    await fixture.host.quiesced()
+    expect(fixture.chats.stops).toEqual(['conversation-1'])
+    feishu.say('再做一件')
+    fixture.finishSwitch(other)
+    expect(await fixture.state()).toBe('not-connected')
+    expect(fixture.chats.sends).toHaveLength(1)
+    expect(fixture.host.activeWork().every(({ count }) => count === 0)).toBe(true)
   })
 
   it('goes on after a switch that did not go through', async () => {

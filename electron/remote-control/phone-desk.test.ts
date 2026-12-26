@@ -254,6 +254,19 @@ describe('when it is unclear whether a message arrived', () => {
   })
 })
 
+describe('a task that ends without being asked to', () => {
+  it('says so when the AI on the computer may still be going', async () => {
+    await say('做一件事')
+    rig.chats.turn().stop('tool-exited', true, false)
+    await rig.clock.settle()
+    expect(lastSaid()).toContain('可能还没有完全停下')
+    await say('再做一件事')
+    rig.chats.turn().stop('tool-exited', true)
+    await rig.clock.settle()
+    expect(lastSaid()).not.toContain('可能还没有完全停下')
+  })
+})
+
 describe('retrying', () => {
   it('sends right away under a new number when nothing had been done', async () => {
     await say('做一件事')

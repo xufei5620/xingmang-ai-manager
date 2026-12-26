@@ -30,6 +30,7 @@ export const phoneMessages = {
   stopped: '已停止。',
   stoppedBeforeSending: '已停止，这条消息没有发出去。',
   stopUnconfirmed: '已要求停止，但没有确认停下，请到电脑上查看。',
+  toolStillOpen: '电脑上的 AI 可能还没有完全停下，请先到电脑上确认。',
   nothingToRetry: '没有可以重试的消息，请重新发送。',
   retryRepeats: '上一条可能已经做过一部分，重试会从头再做一遍，并再次扣费。确定要重做请回复「确认重试」。',
   retryExpired: '没有等待确认的重试。如需重试，请先发送「重试」。',
