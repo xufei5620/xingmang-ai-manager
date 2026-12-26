@@ -10,6 +10,8 @@ import {
   type BillingDomainService as CoreBillingDomainService,
   type ChatDomainService as CoreChatDomainService,
 } from '../../xingmang/core/index'
+// 各领域的接口由用到它的界面自己加，这里要一起读进来才对得上账。
+import type {} from '../../xingmang/panels/host/settings/storage/domains'
 import type { XingmangUiBridgeApi } from '../../xingmang/panels/host/bridge'
 import { createAccountWorkGate } from '../account-work-gate'
 import { RealmAccountError } from '../realm-account'
