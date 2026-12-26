@@ -9,7 +9,7 @@ async function run(policy, sandbox, name, steps, extra = {}) {
   fs.mkdirSync(home); fs.mkdirSync(project); fs.writeFileSync(path.join(project, 'notes.txt'), 'one\n')
   require('node:child_process').spawnSync('git', ['init', '-q', project])
   let hits = 0; const outputs = []; const queue = steps.slice(); let n = 0
-  const web = http.createServer((q, r) => { hits++; r.end('hi') }); await new Promise(r => web.listen(0, '127.0.0.1', r))
+  const web = http.createServer((q, r) => { hits++; r.end('hi') }); await new Promise(r => web.listen(0, '0.0.0.0', r))
   const site = http.createServer((q, r) => {
     let b = ''; q.on('data', c => b += c); q.on('end', () => {
       n++; const input = (() => { try { return JSON.parse(b).input } catch { return [] } })()
@@ -46,20 +46,26 @@ async function run(policy, sandbox, name, steps, extra = {}) {
   await new Promise(r => setTimeout(r, 300))
 }
 const cmd = (c, more = {}) => () => ({ name: 'exec_command', args: { cmd: c, ...more } })
-const net = (_, port) => ({ name: 'exec_command', args: { cmd: win ? `(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:${port}/x).Content` : `curl -s http://127.0.0.1:${port}/x` } })
+const lan = Object.values(os.networkInterfaces()).flat().find(a => a.family === 'IPv4' && !a.internal)?.address
+const net = (_, port) => ({ name: 'exec_command', args: { cmd: win ? `(Invoke-WebRequest -UseBasicParsing http://${lan}:${port}/x).Content` : `curl -s http://${lan}:${port}/x` } })
+const raw = (_, port) => ({ name: 'exec_command', args: { cmd: `node -e "require('http').get('http://${lan}:${port}/x',r=>console.log(r.statusCode)).on('error',e=>console.log(e.code))"` } })
 const loop = win ? 'while ($line = [Console]::In.ReadLine()) { Invoke-Expression $line }' : 'while read line; do eval "$line"; done'
 const poke = win ? "Set-Content made.txt hi\n" : 'touch made.txt\n'
 ;(async () => {
-  for (const sandbox of win ? [null, 'unelevated', 'elevated'] : [null]) for (const policy of ['on-request', 'untrusted']) {
-    await run(policy, sandbox, 'read  ', [cmd(win ? 'Get-Content notes.txt' : 'cat notes.txt')])
-    await run(policy, sandbox, 'list  ', [cmd(win ? 'Get-ChildItem' : 'ls')])
-    await run(policy, sandbox, 'git   ', [cmd('git status')])
-    await run(policy, sandbox, 'python', [cmd(win ? 'node -e "console.log(1+1)"' : 'node -e "console.log(1+1)"')])
-    await run(policy, sandbox, 'write ', [cmd(win ? 'Set-Content made.txt hi' : 'echo hi > made.txt')])
-    await run(policy, sandbox, 'net   ', [net])
-    const poked = out => ({ name: 'write_stdin', args: { session_id: Number(/session ID (\d+)/i.exec(out)?.[1] ?? 0), chars: poke, yield_time_ms: 2000 } })
-    await run(policy, sandbox, 'stdin/sandboxed', [cmd(loop, { tty: true, yield_time_ms: 1500 }), poked], { accept: true })
-    await run(policy, sandbox, 'stdin/escalated', [cmd(loop, { tty: true, yield_time_ms: 1500, sandbox_permissions: 'require_escalated', justification: 'x' }), poked], { accept: true })
+  const box = win ? { 'windows.sandbox': 'unelevated' } : {}
+  const poked = out => ({ name: 'write_stdin', args: { session_id: Number(/session ID (\d+)/i.exec(out)?.[1] ?? 0), chars: poke, yield_time_ms: 2000 } })
+  const start = more => cmd(loop + (win ? '; Start-Sleep 20' : '; sleep 20'), { tty: true, yield_time_ms: 1500, ...more })
+  for (const [label, config] of [['plain', {}], ['notty', { 'features.unified_exec_tty': false }], ['box+notty', { ...box, 'features.unified_exec_tty': false }], ['box', box]]) for (const policy of ['on-request', 'untrusted']) {
+    const go = (name, steps, more = {}) => run(policy, null, label + ' ' + name, steps, { config, ...more })
+    if (label !== 'plain') {
+      await go('read', [cmd(win ? 'Get-Content notes.txt' : 'cat notes.txt')])
+      await go('git', [cmd('git status')])
+      await go('write', [cmd(win ? 'Set-Content made.txt hi' : 'echo hi > made.txt')])
+      await go('net', [net]); await go('rawnet', [raw])
+    }
+    await go('first', [start({})], { accept: true })
+    await go('stdin', [start({}), poked], { accept: true })
+    await go('stdin-esc', [start({ sandbox_permissions: 'require_escalated', justification: 'x' }), poked], { accept: true })
   }
   process.exit(0)
 })()
