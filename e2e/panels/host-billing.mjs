@@ -112,7 +112,7 @@ function installFakeBridge() {
   }
   if (setup.invoicePages === 'issued') overview.orders[0].state = 'issued'
   window.xingmangUi = api
-  window.fakeHost = { calls, session, orders, overview, emitAccount: (event) => emit('account', event), emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost = { calls, session, orders, overview, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
 export default function register({ check, open }) {
@@ -424,6 +424,15 @@ export default function register({ check, open }) {
     await page.evaluate(() => { window.fakeHost.overviewReads = 1 })
     await push(page, { stage: 'success' })
     await settings(page).getByRole('button', { name: '开发票' }).waitFor()
+  })
+
+  check('an earlier order that settles while a newer one waits updates the orders on screen', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText('已过期').last().waitFor()
+    const paid = await settings(page).getByText('已支付', { exact: true }).count()
+    await page.evaluate(() => window.fakeHost.settleEarlier())
+    await settings(page).getByText('已支付', { exact: true }).nth(paid).waitFor()
   })
 
   check('a slow first read of the invoice list does not undo a newer one', async (page) => {

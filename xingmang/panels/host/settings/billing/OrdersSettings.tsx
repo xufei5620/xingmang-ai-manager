@@ -88,6 +88,8 @@ function OrdersSettings(props: HostSettingsProps) {
     void refreshOverview()
   }, [refreshOrders, refreshOverview])
   const openTradeNo = useOpenTradeNo(payments, onSettled)
+  // 客户又下了一单以后，前一单在后台到账不会再报付款变动，只有余额会变。
+  useEffect(() => billing.subscribe((event) => { if (event.type === 'balance-changed') onSettled() }), [billing, onSettled])
   // 第一次没读到，后来付完款重读到了，也用读到的。
   const overview = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
 
