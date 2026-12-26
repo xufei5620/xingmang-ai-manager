@@ -91,6 +91,7 @@ export function PreviewApp() {
   const [folderId, setFolderId] = useState(scenario.folderId ?? null)
   const [chosenSkillIds, setChosenSkillIds] = useState<ReadonlyArray<string>>([])
   const [voice, setVoice] = useState<VoiceInputState>(scenario.voice ?? { status: 'needs-download', sizeLabel: '241 MB' })
+  const [desktopControl, setDesktopControl] = useState(scenario.desktopControl ?? 'off')
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
   const notYet = () => showToast({ text: '这一步还没做' })
   function goTo(id: string, from: 'page' | 'sidebar' = 'page') {
@@ -150,7 +151,7 @@ export function PreviewApp() {
     folderId,
     skills: composerSkills,
     chosenSkillIds,
-    desktopControl: 'off',
+    desktopControl,
     teamworkEnabled,
     voice,
     onTextChange: setText,
@@ -170,7 +171,7 @@ export function PreviewApp() {
     onFolderChange: setFolderId,
     onBrowseFolder: notYet,
     onSkillToggle: (id) => setChosenSkillIds((current) => current.includes(id) ? current.filter((chosen) => chosen !== id) : [...current, id]),
-    onDesktopControl: notYet,
+    onDesktopControl: () => setDesktopControl((current) => current === 'on' ? 'off' : 'on'),
     onInspiration: notYet,
     onVoiceDownload: () => setVoice({ status: 'downloading', percent: 40 }),
     onVoiceCancelDownload: () => setVoice({ status: 'needs-download', sizeLabel: '241 MB' }),

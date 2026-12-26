@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import type { OpenFeatures } from '../app/features'
 import type { DesktopPlatform, SidebarAccount, SidebarNotice, SidebarProps } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
+import type { ComposerProps } from '../pages/home/Composer'
 import type { ComposerAttachment, HeroScene, VoiceInputState } from '../pages/home/types'
 import type { BackTarget } from '../ui/BackButton'
 import type { ToastMessage, useToast } from '../ui/Toast'
@@ -32,6 +33,7 @@ export interface HomeLook {
   attachments?: ReadonlyArray<ComposerAttachment>
   folderId?: string
   voice?: VoiceInputState
+  desktopControl?: ComposerProps['desktopControl']
 }
 
 /** 画一页时能用到的东西。页面自己的示例数据和状态放在自己的文件里，不往这里加。 */
