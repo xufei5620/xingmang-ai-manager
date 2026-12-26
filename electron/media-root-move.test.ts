@@ -119,6 +119,16 @@ function rows(account: string) {
     .map((entry) => read(path.join(entry.parentPath, entry.name)))
 }
 
+/** fs.cpSync with a Chinese path crashes Node 22 on Windows. */
+function copyTree(from: string, to: string) {
+  fs.mkdirSync(to, { recursive: true })
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const [source, target] = [path.join(from, entry.name), path.join(to, entry.name)]
+    if (entry.isDirectory()) copyTree(source, target)
+    else fs.copyFileSync(source, target)
+  }
+}
+
 /** Works only: what a customer would miss. */
 function works(account: string) {
   return Object.fromEntries(Object.entries(tree(account)).filter(([name]) =>
@@ -328,6 +338,77 @@ describe('when a move cannot finish', () => {
     })
   }
 
+  it('names the old file that cannot be read instead of blaming the new place', async () => {
+    const f = fixture()
+    await f.deliver()
+    const digest = bounded.readBoundedFileDigest
+    vi.spyOn(bounded, 'readBoundedFileDigest').mockImplementation(async (file, ...rest) => {
+      if (file.startsWith(f.a) && file.endsWith('asset.png')) throw Object.assign(new Error('EIO: ' + file), { code: 'EIO' })
+      return digest(file, ...rest)
+    })
+    await expect(f.move(f.b)).rejects.toThrow(/^文件「asset\.png（在文件夹 [a-f0-9-]{36} 里）」读不出来/)
+    vi.restoreAllMocks()
+    vi.spyOn(bounded, 'copyBoundedFileExclusive').mockRejectedValueOnce(Object.assign(new Error('EACCES'), { code: 'EACCES' }))
+    await expect(f.move(f.b)).rejects.toThrow('新位置写不进去')
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+  })
+
+  it('says which disk went away while copying', async () => {
+    const f = fixture()
+    await f.deliver()
+    vi.spyOn(bounded, 'copyBoundedFileExclusive').mockImplementationOnce(async () => {
+      fs.renameSync(f.a, f.a + '-unplugged')
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    })
+    await expect(f.move(f.b)).rejects.toThrow('原来的硬盘断开了')
+    fs.renameSync(f.a + '-unplugged', f.a)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+  })
+
+  it('goes on without a disk that is gone, and opens its works again once it is back', async () => {
+    const f = fixture()
+    await f.deliver()
+    await expect(f.manager.mediaRoots.replaceLost(7, f.b)).rejects.toThrow(/还在/)
+    expect(fs.existsSync(f.b)).toBe(false)
+    const [before, lost] = [tree(f.a), f.markerOf(f.a)]
+    fs.renameSync(f.a, f.a + '-unplugged')
+    expect(await f.login()).toMatchObject({ mediaRoot: 'unavailable' })
+    await f.manager.mediaRoots.replaceLost(7, f.b)
+    expect(f.table()).toMatchObject({ generation: 2, activeRootId: f.markerOf(f.b), fallbackRootIds: [lost] })
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    // Still to be fetched: goes to the new folder. Already on the lost disk: not there, and never submitted again.
+    const submitted = f.fetchImpl.mock.calls.length
+    expect(await f.service().resumeVideoTask(1, 7, 'two')).toMatchObject({ taskId: 'two' })
+    await expect(f.service().resumeVideoTask(1, 7, 'one')).rejects.toThrow(/待核对/)
+    expect(f.fetchImpl.mock.calls.slice(submitted).every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true)
+    fs.renameSync(f.a + '-unplugged', f.a)
+    await f.login()
+    expect(await f.service().resumeVideoTask(1, 7, 'one')).toMatchObject({ taskId: 'one' })
+    expect(await f.service(f.classic()).resumeVideoTask(1, 7, 'one')).toMatchObject({ taskId: 'one' })
+    expect(tree(f.a)).toEqual(before)
+    // A later change of folder and a new installation both keep working from here.
+    await f.move(f.c)
+    fs.rmSync(f.userData, { recursive: true })
+    const again = fixture(f.base)
+    await again.login()
+    await again.manager.mediaRoots.adopt(7, again.c)
+    expect(await again.login()).toMatchObject({ mediaRoot: 'ready' })
+  })
+
+  it('takes back a download that was on its way to the lost disk', async () => {
+    const f = fixture()
+    await f.deliver()
+    const online = f.fetchImpl.getMockImplementation()!
+    f.fetchImpl.mockImplementation(async (input, init) => String(input).endsWith('/content') ? new Response('gone', { status: 404 }) : online(input, init))
+    await expect(f.service().resumeVideoTask(1, 7, 'two')).rejects.toThrow()
+    f.fetchImpl.mockImplementation(online)
+    expect((await f.records()).some((record) => record.attempt)).toBe(true)
+    await fs.promises.rm(f.a, { recursive: true })
+    await f.manager.mediaRoots.replaceLost(7, f.b)
+    await f.login()
+    expect(await f.service().resumeVideoTask(1, 7, 'two')).toMatchObject({ taskId: 'two' })
+  })
+
   it('does not promise the old folder when the way back failed as well', async () => {
     const f = fixture()
     await f.deliver()
@@ -415,7 +496,7 @@ describe('when a move cannot finish', () => {
     await expect(f.move(path.join(f.a, 'inside'))).rejects.toThrow(/互相包含/)
     save(path.join(f.b, '照片.jpg'), png)
     await expect(f.move(f.b)).rejects.toThrow(/已有别的文件/)
-    fs.cpSync(f.a, f.c, { recursive: true })
+    copyTree(f.a, f.c)
     await expect(f.move(f.c)).rejects.toThrow(/复制件/)
     const linked = path.join(f.base, 'linked')
     fs.mkdirSync(path.join(f.base, 'outside'))
@@ -495,7 +576,7 @@ describe('finding the media folder again', () => {
     const f = fixture()
     await f.deliver()
     await f.move(f.b)
-    fs.cpSync(f.b, f.c, { recursive: true })
+    copyTree(f.b, f.c)
     await expect(f.manager.mediaRoots.adopt(7, f.c)).rejects.toThrow(/复制件/)
     fs.rmSync(f.c, { recursive: true })
     const before = tree(f.b)

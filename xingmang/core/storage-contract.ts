@@ -8,6 +8,8 @@ export type StorageErrorCode =
   | 'PLACE_NOT_FOUND'
   /** 这个位置会被别的软件同步，要客户明确同意后带 syncedConfirmed 再调一次。 */
   | 'SYNC_CONFIRMATION_REQUIRED'
+  /** 原来的文件夹找不到，要换新位置继续用。跟客户确认两次「原来的盘不在了」，再带 lostConfirmed 调一次。 */
+  | 'LOST_CONFIRMATION_REQUIRED'
   | 'MOVE_IN_PROGRESS'
   | 'NOTHING_TO_CONTINUE'
   /** 位置不合要求、空间不够、文件夹不对等，原因直接显示 customerMessage。 */
@@ -17,10 +19,10 @@ export type StorageErrorCode =
 export const STORAGE_FOLDER_STATES = [
   /** 登录后还在核对，或有旧任务没停下，稍后自动再试。 */
   'checking',
-  /** 没能自动建好，少见。给「选择位置」，另给一个「找回原来的文件夹」。 */
+  /** 没有自动建。earlierFolder 有值时先问要不要接着用它；另给「选择位置」和「找回原来的文件夹」。 */
   'missing',
   'ready',
-  /** 选过，但现在找不到。给「重新检查」和「找回原来的文件夹」，不给「选择位置」。 */
+  /** 选过，但现在找不到。给「重新检查」和「找回原来的文件夹」，再给一个不显眼的「原来的盘不在了，换新位置」。 */
   'unavailable',
   'moving',
   /** 上次搬到一半停了。给「继续」和「取消」。 */
@@ -50,20 +52,8 @@ export interface StorageMoveOutcome {
   readonly result: 'finished' | 'failed' | 'cancelled'
   readonly customerMessage: string
   readonly finishedAt: string
-}
-
-export interface StorageSnapshot {
-  readonly sessionRevision: number
-  readonly state: StorageFolderState
-  readonly displayLocation: string | null
-  /** 这次登录时自动建好的。提示一次「作品存放在这里，可以更换」，不用客户选了才能用。 */
-  readonly createdByDefault: boolean
-  readonly progress: StorageMoveProgress | null
-  readonly lastMove: StorageMoveOutcome | null
-  /** 还能取回的作品，选好文件夹后自动取。 */
-  readonly waitingWorks: number
-  /** 结果不明的作品。只提示核对用量记录，不给「重试」。 */
-  readonly needsReviewWorks: number
+  /** 有值时是因为有作品被别的软件改过才停下。客户确认「按现在的样子搬」后，用它带 changedConfirmed 调 chooseFolder。 */
+  readonly changedWorkPlaceId: string | null
 }
 
 export interface StorageFoundFolder {
@@ -72,9 +62,27 @@ export interface StorageFoundFolder {
   readonly works: number
 }
 
+export interface StorageSnapshot {
+  readonly sessionRevision: number
+  readonly state: StorageFolderState
+  readonly displayLocation: string | null
+  /** 这次登录时自动建好的。提示一次「作品存放在这里，可以更换」，不用客户选了才能用。 */
+  readonly createdByDefault: boolean
+  /** 重装以后在硬盘上看到的、这个账号以前的文件夹。客户点了确认，拿 foundId 调 useExistingFolder。 */
+  readonly earlierFolder: StorageFoundFolder | null
+  readonly progress: StorageMoveProgress | null
+  readonly lastMove: StorageMoveOutcome | null
+  /** 还能取回的作品，选好文件夹后自动取。 */
+  readonly waitingWorks: number
+  /** 结果不明的作品。只提示核对用量记录，不给「重试」。 */
+  readonly needsReviewWorks: number
+}
+
 export interface StorageChooseFolderInput {
   readonly placeId: string
   readonly syncedConfirmed?: boolean
+  readonly lostConfirmed?: boolean
+  readonly changedConfirmed?: boolean
 }
 
 export type StorageDomainEvent =
@@ -89,7 +97,10 @@ export interface StorageDomainService {
   listPlaces(): Promise<UiResult<readonly StoragePlace[], StorageErrorCode>>
   /** 弹系统的选文件夹窗口。客户取消时 data 是 null。 */
   browseForPlace(): Promise<UiResult<StoragePlace | null, StorageErrorCode>>
-  /** 没选过时直接用上；已经有了就开始搬家，立刻返回，进度和结果走事件。旧文件夹始终保留。 */
+  /**
+   * 没选过时直接用上；已经有了就开始搬家，立刻返回，进度和结果走事件。旧文件夹始终保留。
+   * 原来的找不到、客户确认不在了时，换到新位置继续用；旧位置仍记着，接回来作品照样能看。
+   */
   chooseFolder(input: StorageChooseFolderInput): Promise<UiResult<StorageSnapshot, StorageErrorCode>>
   continueMove(): Promise<UiResult<StorageSnapshot, StorageErrorCode>>
   /** 正在搬或停在一半都能取消，回到原来的文件夹。 */

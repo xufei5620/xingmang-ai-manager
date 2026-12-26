@@ -12,9 +12,11 @@ import type { GeneratedAiVideoAsset, RecoveryVideoFetch } from './ai-video-servi
 import type { RecoveryRoot } from './recovery-media-root'
 import { hasRecoveryVideoPrefix, recoveryVideoId } from './recovery-video-id'
 import { createFirstMediaRoot, mediaRootTablePath } from './media-root-setup'
-import { adoptMediaRoot, inspectMediaRoot, refreshMediaRootLocations, type FoundMediaRoot } from './media-root-find'
 import {
-  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, settleInterruptedMove,
+  adoptMediaRoot, findEarlierMediaRoots, inspectMediaRoot, refreshMediaRootLocations, type EarlierMediaRoots, type FoundMediaRoot,
+} from './media-root-find'
+import {
+  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, replaceLostMediaRoot, settleInterruptedMove,
   type MediaRootMoveOptions, type MediaRootMoveResult,
 } from './media-root-move'
 import { readMediaRootTable } from './media-root-registry'
@@ -78,8 +80,8 @@ function sourceTask(snapshot: RecoverySnapshot, record: RecoveryRecord) {
  * project, and the outcome of that order is not unknown.
  */
 export function countUnknownResults({ index, sources }: RecoverySnapshot): number {
-  const delivered = new Set(Object.entries(sources).flatMap(([source, { finished }]) =>
-    finished.map(({ taskId }) => source + ':' + taskId)))
+  const delivered = new Set((['chat-video', 'canvas-video'] as const).flatMap((source) =>
+    sources[source].finished.map(({ taskId }) => source + ':' + taskId)))
   const records = [...index.byId.values()].filter(({ reason, source, taskId }) =>
     reason && !(reason === 'unavailable' && delivered.has(source + ':' + taskId)))
   // Nothing can be counted in a table that cannot be read, but it is not nothing either.
@@ -296,6 +298,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
   async function takeOver(userId: number): Promise<RecoveryTakeoverReport> {
     requireEvidence(options.takeover)
     const session = capture(userId)
+    media = undefined // The folder may have gone since it was last opened.
     const created = await takeOverRecovery(session, inspectLegacy, options.takeover)
     const scan = await snapshot(session)
     requireEvidence(scan)
@@ -331,6 +334,14 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     }
   }
 
+  // Whatever is being generated right now still has to be written to the old folder.
+  // Asked again at the moment the journal is written, because the checks before it take seconds.
+  function assertQuiet(): void {
+    if (options.takeover?.hasClassicWork() || options.takeover?.hasActiveGeneration()) {
+      throw new Error('有作品正在生成，请等它完成后再换文件夹。')
+    }
+  }
+
   const mediaRoots = {
     /** The folder in use, or only its name while it cannot be found. For showing, never as permission to write. */
     describe: (userId: number): Promise<{ directory: string | null; name: string | null }> =>
@@ -344,16 +355,18 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
       }),
     move: (userId: number, directory: string, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult> =>
       withMediaRoot(userId, async (session) => {
-        // Whatever is being generated right now still has to be written to the old folder.
-        // Asked again at the moment the journal is written, because the checks before it take seconds.
-        const assertQuiet = () => {
-          if (options.takeover?.hasClassicWork() || options.takeover?.hasActiveGeneration()) {
-            throw new Error('有作品正在生成，请等它完成后再换文件夹。')
-          }
-        }
         assertQuiet()
         return moveMediaRoot(session, directory, assertQuiet, moveOptions)
       }),
+    /** Only after the customer confirmed that the old disk is gone for good. */
+    replaceLost: (userId: number, directory: string): Promise<void> =>
+      withMediaRoot(userId, async (session) => {
+        assertQuiet()
+        await replaceLostMediaRoot(session, directory, assertQuiet)
+      }),
+    /** Folders of this account that a previous installation left on the disks. Reads only. */
+    findEarlier: (userId: number, directories: readonly string[]): Promise<EarlierMediaRoots> =>
+      withMediaRoot(userId, (session) => findEarlierMediaRoots(session, directories)),
     continueMove: (userId: number, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult | null> =>
       withMediaRoot(userId, (session) => continueMediaRootMove(session, moveOptions)),
     cancelMove: (userId: number): Promise<void> => withMediaRoot(userId, cancelMediaRootMove),

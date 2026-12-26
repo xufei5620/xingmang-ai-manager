@@ -374,6 +374,16 @@ describe('results that could not be saved', () => {
     return () => { for (const spy of spies) spy.mockRestore() }
   }
 
+  it('still says that nothing was sent when that could not be written down', async () => {
+    const f = await fixture()
+    let release = () => {}
+    await expect(f.desk.generate(7, f.input(), async () => {
+      release = fillDisk()
+      throw new GenerationNotSubmitted('没有发出去')
+    })).rejects.toBeInstanceOf(GenerationNotSubmitted)
+    release()
+  })
+
   it.each(['manual', 'automation'] as const)('saves a result from memory although not even its record could be written (%s)', async (trigger) => {
     const f = await fixture()
     const value = f.input({ trigger, ...(trigger === 'manual' ? {} : { runId: randomUUID() }) })

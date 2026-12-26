@@ -539,7 +539,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
           await locked(desk, async (store) => {
             await release(desk, store, key)
             if (automatic) await countOutcome(store, input.runId!, error.message)
-          })
+          }).catch(() => undefined) // Unwritten, the order stays open. That must not hide that nothing was sent.
           throw error
         }
         // Sent, and no usable answer. It may have been charged, so it stays open.
