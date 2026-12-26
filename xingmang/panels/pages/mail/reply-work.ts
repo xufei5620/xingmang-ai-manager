@@ -25,6 +25,8 @@ export interface ReplyWork {
 export interface ReplyWorkStore {
   get(mailId: string): ReplyWork
   change(mailId: string, edit: (work: ReplyWork) => ReplyWork): void
+  /** 断开邮箱以后只留这几封的，别的连同写到一半的字一起清掉。 */
+  retain(mailIds: ReadonlySet<string>): void
   subscribe(listener: () => void): () => void
 }
 
@@ -33,11 +35,18 @@ const untouched: ReplyWork = { chosen: null, instruction: '', drafts: {} }
 export function createReplyWorkStore(): ReplyWorkStore {
   const works = new Map<string, ReplyWork>()
   const listeners = new Set<() => void>()
+  function publish(): void {
+    for (const listener of [...listeners]) listener()
+  }
   return {
     get: (mailId) => works.get(mailId) ?? untouched,
     change(mailId, edit) {
       works.set(mailId, edit(works.get(mailId) ?? untouched))
-      for (const listener of [...listeners]) listener()
+      publish()
+    },
+    retain(mailIds) {
+      for (const mailId of works.keys()) if (!mailIds.has(mailId)) works.delete(mailId)
+      publish()
     },
     subscribe(listener) {
       listeners.add(listener)

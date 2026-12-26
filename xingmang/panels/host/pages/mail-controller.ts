@@ -47,10 +47,13 @@ export interface MailController {
   start(): () => void
 }
 
-type Reply<T> = { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: { readonly code: string; readonly customerMessage: string } }
+/** `isLost`：没收到主进程的回音，做没做成不知道。主进程自己说没做的不带它。 */
+type Reply<T> = { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: { readonly code: string; readonly customerMessage: string }; readonly isLost?: true }
 
 const latestView: MailView = { screen: 'report', reportId: null, mailId: null }
 const lostReply = '操作未完成，请重试'
+/** 会花钱的几个不能叫客户重试：可能已经开始了，再点一次就多扣一次。 */
+const lostStart = '未能确认是否已开始，请先查看汇报'
 
 export function createMailPageMemory(): MailPageMemory {
   return { view: latestView, replyWork: createReplyWorkStore() }
@@ -60,7 +63,7 @@ async function settle<T>(call: Promise<Reply<T>>, fallback = lostReply): Promise
   try {
     return await call
   } catch {
-    return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: fallback } }
+    return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: fallback }, isLost: true }
   }
 }
 
@@ -229,14 +232,22 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   /** 点的时候还在存的设置，存好了才发；没存成的（比如刚打开的过滤）不能当没事接着发。 */
-  async function afterSaving<T>(work: () => Promise<Reply<T>>): Promise<Reply<T>> {
+  async function afterSaving<T>(work: () => Promise<Reply<T>>, reportId?: string): Promise<Reply<T>> {
     const before = saveFailures
     let waited: Promise<void> | null = null
     while (waited !== saving) {
       waited = saving
       await waited
     }
-    return saveFailures === before ? settle(work()) : { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '设置未保存，本次未发送，请重试' } }
+    if (saveFailures !== before) return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '设置未保存，本次未发送，请重试' } }
+    const result = await settle(work(), lostStart)
+    if (!result.ok && result.isLost && isRunning) {
+      // 开没开始以主进程为准，重新读一遍现状给客户看。
+      if (reportId !== undefined) reports.delete(reportId)
+      await readState()
+      readMissing()
+    }
+    return result
   }
 
   async function begin(work: () => Promise<Reply<MailReport>>): Promise<Reply<MailReport>> {
@@ -272,6 +283,7 @@ export function createMailController(options: MailControllerOptions): MailContro
     async disconnect(mailboxId) {
       const result = await settle(api.disconnectMailbox({ mailboxId }))
       if (!result.ok) return { error: result.error.customerMessage }
+      memory.replyWork.retain(new Set([...reports.values()].flatMap(({ items }) => items.filter((mail) => mail.mailboxId !== mailboxId).map((mail) => mail.mailId))))
       reports.clear()
       bodies.clear()
       if (isRunning) takeState(result.data)
@@ -318,7 +330,7 @@ export function createMailController(options: MailControllerOptions): MailContro
     runNow() { void begin(() => api.runNow({ clientRequestId: crypto.randomUUID() })).then(tell) },
     rerun(reportId, aiFamily) {
       const isSwitched = reports.get(reportId)?.aiFamily !== aiFamily
-      void afterSaving(() => api.rerun({ reportId, aiFamily, clientRequestId: crypto.randomUUID(), ...(isSwitched ? { switchConfirmed: true as const } : {}) })).then((result) => {
+      void afterSaving(() => api.rerun({ reportId, aiFamily, clientRequestId: crypto.randomUUID(), ...(isSwitched ? { switchConfirmed: true as const } : {}) }), reportId).then((result) => {
         if (result.ok && isRunning && !reports.has(reportId)) takeReport(result.data)
         tell(result)
       })

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { MailAppState, MailBody, MailRef, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, quietReport, sampleDraft, todayReport } from '../../fixtures/mail'
 import { MailApp } from '../../pages/mail/MailApp'
+import { describeDisclosure } from '../../pages/mail/mail-view'
 import { createReplyWorkStore } from '../../pages/mail/reply-work'
 import type { MailActions, MailView } from '../../pages/mail/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
@@ -98,7 +99,7 @@ function MailPreview({ sample, context }: { sample: MailSample; context: Preview
       data={{
         state, report: shown, reportFailure: null, bodyFailure: null, now: mailNow,
         body: mailId === null ? null : bodies[mailId] ?? { mailId, paragraphs: ['您好，这是一封示例邮件。'], quote: null, suspiciousNote: null, suspiciousQuote: null, hiddenLinkCount: 0, translation: null },
-        disclosure: (modelName) => `重要邮件的正文将经星芒服务器发送给 ${modelName} 分析，其他邮件仅发送标题。`,
+        disclosure: describeDisclosure,
       }}
       view={view}
       actions={actions}

@@ -2,12 +2,13 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { MailAppState, MailEvent, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailState, miaTranslation, todayReport } from '../../fixtures/mail'
+import { describeDisclosure } from '../../pages/mail/mail-view'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
 import { HostApp } from '../HostApp'
 import { createInitialHostState } from '../host-state'
 import { createMailController, createMailPageMemory, type MailApi } from './mail-controller'
-import { describeDisclosure, mailPage } from './MailPage'
+import { mailPage } from './MailPage'
 
 function ok<T>(data: T) {
   return { ok: true as const, data }
@@ -154,6 +155,44 @@ describe('mail controller', () => {
     expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'settings' })
     expect(await fixture.controller.actions.acceptAndStart('gpt')).toEqual({ data: null })
     expect(fixture.inputsOf('acceptAndStart')).toEqual([expect.objectContaining({ aiFamily: 'claude' }), expect.objectContaining({ aiFamily: 'gpt' })])
+  })
+
+  it('never asks to try again when it is unknown whether a paid run started, and reads what is true now', async () => {
+    const lost = () => Promise.reject(new Error('C:\\Users'))
+    const message = '未能确认是否已开始，请先查看汇报'
+    const fixture = createFixture({ acceptAndStart: lost, runNow: lost, rerun: lost })
+    await fixture.settle()
+    expect(await fixture.controller.actions.acceptAndStart('claude')).toEqual({ error: message })
+    expect(fixture.inputsOf('getState')).toHaveLength(2)
+    fixture.controller.actions.runNow()
+    await fixture.settle()
+    expect(fixture.inputsOf('getState')).toHaveLength(3)
+    expect(fixture.inputsOf('getReport')).toHaveLength(1)
+    fixture.controller.actions.rerun(reportId, 'claude')
+    await fixture.settle()
+    expect(fixture.inputsOf('getState')).toHaveLength(4)
+    // 重新分析的那一份也要重新读，不能还是点之前的样子。
+    expect(fixture.inputsOf('getReport')).toHaveLength(2)
+    expect(fixture.toasts).toEqual([{ text: message }, { text: message }])
+  })
+
+  it('passes on the reason when the main process says that nothing started', async () => {
+    const fixture = createFixture({ runNow: async () => fail('RUN_IN_PROGRESS', '正在整理，请稍候') })
+    await fixture.settle()
+    fixture.controller.actions.runNow()
+    await fixture.settle()
+    expect(fixture.toasts).toEqual([{ text: '正在整理，请稍候' }])
+    expect(fixture.inputsOf('getState')).toHaveLength(1)
+  })
+
+  it('forgets half-written replies to the mail of a mailbox that was disconnected', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    const leaving = report.items.find(({ mailId }) => mailId === 'chen')!.mailboxId
+    const staying = report.items.find(({ mailboxId }) => mailboxId !== leaving)!.mailId
+    for (const mailId of ['chen', staying, 'gone']) fixture.memory.replyWork.change(mailId, (work) => ({ ...work, instruction: '写到一半' }))
+    await fixture.controller.actions.disconnect(leaving)
+    expect(['chen', staying, 'gone'].map((mailId) => fixture.memory.replyWork.get(mailId).instruction)).toEqual(['', '写到一半', ''])
   })
 
   it('asks for another model only with the confirmation the page collected', async () => {
