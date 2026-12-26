@@ -7,11 +7,11 @@ import {
 import { MediaRootMoveUnsettled } from '../media-root-move'
 import { RecoveryBusy } from '../recovery-account'
 import type { RecoveryInbox, RecoveryTakeoverReport } from '../recovery-inbox'
-import type { UiResult } from '../native-chat/types'
 import type {
   StorageChooseFolderInput, StorageDomainEvent, StorageDomainService, StorageErrorCode, StorageFolderState,
-  StorageFoundFolder, StorageMoveOutcome, StorageMoveProgress, StoragePlace, StorageSnapshot, UiAccountLease,
-} from './types'
+  StorageFoundFolder, StorageMoveOutcome, StorageMoveProgress, StoragePlace, StorageSnapshot,
+} from '../ui-bridge/core/storage-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 
 export interface MediaStorageServiceOptions {
   readonly recovery: Pick<RecoveryInbox, 'takeOver' | 'chooseFirstRoot' | 'mediaRoots'>
@@ -32,6 +32,11 @@ export interface MediaStorageHost {
   readonly service: StorageDomainService
   /** After login, before anything old is resumed. Never rejects: what went wrong is in the snapshot. */
   onAccountChanged(): Promise<void>
+  /** The account may be about to change: stops a move and waits until the old folder is back in place. */
+  quiesce(): Promise<void>
+  /** Back online: works that could not be fetched are tried again. */
+  resumeWaiting(): void
+  moving(): boolean
   dispose(): void
 }
 
@@ -47,7 +52,9 @@ interface Session {
   defaultTried: boolean
   places: Map<string, MediaRootPlace>
   found: Map<string, string>
-  move: AbortController | null
+  move: { readonly controller: AbortController; readonly done: Promise<void> } | null
+  /** Something was read or moved while the account was changing. Read again if it turns out to be the same login. */
+  stale: boolean
   /** Choosing, adopting and cancelling change the same table, one at a time. */
   busy: boolean
   retry: ReturnType<typeof setTimeout> | null
@@ -124,7 +131,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   }
 
   function changed(session: Session): void {
-    if (alive(session)) emit({ type: 'storage-changed', snapshot: snapshot(session) })
+    if (alive(session)) emit({ type: 'storage-changed', sessionRevision: session.lease.sessionRevision, snapshot: snapshot(session) })
   }
 
   function display(directory: string): string {
@@ -134,7 +141,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   function close(session: Session): void {
     if (session.retry) clearTimeout(session.retry)
     session.retry = null
-    session.move?.abort()
+    session.move?.controller.abort()
   }
 
   /** Reads everything again from disk. The state shown is never guessed from what a call was meant to do. */
@@ -146,7 +153,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     try {
       report = await recovery.takeOver(userId)
     } catch (error) {
-      if (!alive(session)) return
+      if (!alive(session)) { session.stale = true; return }
       session.state = 'checking'
       const waitingForWork = error instanceof RecoveryBusy
       if (!waitingForWork) options.log?.('warn', 'storage.takeover.failed', error)
@@ -155,11 +162,12 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       changed(session)
       return
     }
-    if (!alive(session)) return
+    if (!alive(session)) { session.stale = true; return }
     const place = report.mediaRoot === 'missing' ? null : await recovery.mediaRoots.describe(userId).catch(() => null)
-    if (!alive(session)) return
+    if (!alive(session)) { session.stale = true; return }
     if (report.mediaRoot === 'missing' && await useDefaultFolder(session)) return refresh(session)
-    if (!alive(session)) return
+    if (!alive(session)) { session.stale = true; return }
+    session.stale = false
     session.waiting = report.waiting
     session.needsReview = report.needsReview
     session.state = report.mediaRoot === 'moving' ? 'move-paused' : report.mediaRoot
@@ -192,14 +200,18 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
 
   async function onAccountChanged(): Promise<void> {
     const lease = options.getLease()
-    if (disposed || (current && sameLease(lease, current.lease))) return
+    if (disposed) return
+    if (current && sameLease(lease, current.lease)) {
+      if (current.stale) await refresh(current)
+      return
+    }
     if (current) close(current)
     current = null
     emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease })
     if (!lease) return
     const session: Session = {
       lease, state: 'checking', displayLocation: null, progress: null, lastMove: null, waiting: 0, needsReview: 0,
-      createdByDefault: false, defaultTried: false, places: new Map(), found: new Map(), move: null, busy: false, retry: null,
+      createdByDefault: false, defaultTried: false, places: new Map(), found: new Map(), move: null, stale: false, busy: false, retry: null,
     }
     current = session
     await refresh(session)
@@ -241,14 +253,12 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     onProgress(progress: StorageMoveProgress): void
   }) => Promise<unknown>): void {
     const controller = new AbortController()
-    session.move = controller
     session.createdByDefault = false
     session.state = 'moving'
     session.progress = null
     session.lastMove = null
-    changed(session)
     let reported = 0
-    void (async () => {
+    const done = (async () => {
       let outcome: StorageMoveOutcome
       try {
         await work({
@@ -274,7 +284,10 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       session.progress = null
       session.lastMove = outcome
       if (alive(session)) await refresh(session)
+      else session.stale = true
     })()
+    session.move = { controller, done }
+    changed(session)
   }
 
   const service: StorageDomainService = {
@@ -321,7 +334,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     }),
     cancelMove: () => run<StorageSnapshot>(async (session) => {
       if (session.move) {
-        session.move.abort()
+        session.move.controller.abort()
         return { ok: true, data: snapshot(session) }
       }
       if (session.busy) return fail('MOVE_IN_PROGRESS', '素材文件夹正在处理，请稍候。')
@@ -368,6 +381,15 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
 
   return {
     service, onAccountChanged,
+    async quiesce() {
+      const move = current?.move
+      move?.controller.abort()
+      await move?.done
+    },
+    resumeWaiting() {
+      if (current && alive(current) && current.state === 'ready') options.onFolderReady(current.lease.userId)
+    },
+    moving: () => current?.move != null,
     dispose() {
       disposed = true
       if (current) close(current)

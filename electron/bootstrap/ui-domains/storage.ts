@@ -1,0 +1,69 @@
+import os from 'node:os'
+import { dialog, shell } from 'electron'
+import { createMediaStorageService } from '../../media-storage/media-storage-service'
+import type { StorageDomainService } from '../../ui-bridge/core/storage-contract'
+import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+export function createStorageRuntime(environment: UiDomainEnvironment): UiDomainRuntime<StorageDomainService> {
+  const { platform, runtimeLog, currentBusiness } = environment
+  let disposed = false
+
+  async function pickFolder(title: string): Promise<string | null> {
+    const parent = environment.mainWindow()
+    const options: Electron.OpenDialogOptions = { title, properties: ['openDirectory', 'createDirectory'] }
+    const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
+    return result.canceled ? null : result.filePaths[0] ?? null
+  }
+
+  async function openDirectory(directory: string): Promise<void> {
+    if (await shell.openPath(directory)) throw new Error('素材文件夹没有打开，请稍后重试。')
+  }
+
+  // 只把已经提交、已经付过钱的作品取回来，不提交新的。换账号时由 main.ts 逐个叫停。
+  function fetchWaiting(userId: number): void {
+    const { videoService, chatVideoService, unsavedImages } = currentBusiness()
+    const jobs = [videoService.resumeUser(userId), chatVideoService.resumeUser(userId), unsavedImages.flush(userId)]
+    void Promise.allSettled(jobs).then((results) => {
+      for (const result of results) {
+        if (result.status === 'rejected') runtimeLog.exception('main', 'storage.fetch-waiting.failed', result.reason)
+      }
+    })
+  }
+
+  const host = createMediaStorageService({
+    recovery: {
+      takeOver: (userId) => currentBusiness().recovery.takeOver(userId),
+      chooseFirstRoot: (userId, directory) => currentBusiness().recovery.chooseFirstRoot(userId, directory),
+      get mediaRoots() { return currentBusiness().recovery.mediaRoots },
+    },
+    getLease: () => environment.captureAccount()?.lease ?? null,
+    choice: {
+      platform, home: os.homedir(), env: process.env,
+      get media() { return currentBusiness().recoveryMedia },
+    },
+    pickFolder, openDirectory,
+    onFolderReady: fetchWaiting,
+    log(level, event, error) {
+      if (error === undefined) runtimeLog.log(level, 'main', event, '素材文件夹')
+      else runtimeLog.exception('main', event, error)
+    },
+  })
+
+  function follow(): void {
+    // 开机恢复登录还没做完时，这时的“没登录”不算数。
+    void environment.accountSessionReady.then(() => (disposed ? undefined : host.onAccountChanged()))
+  }
+  follow()
+
+  return {
+    service: host.service,
+    quiesce: () => host.quiesce(),
+    transitionSettled: follow,
+    online: () => host.resumeWaiting(),
+    activeWork: () => [{ label: '更换素材文件夹', count: host.moving() ? 1 : 0 }],
+    dispose() {
+      disposed = true
+      host.dispose()
+    },
+  }
+}

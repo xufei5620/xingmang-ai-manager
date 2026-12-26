@@ -1,14 +1,5 @@
-import type { UiResult } from '../native-chat/types'
-
-/**
- * 与 xingmang/core/storage-contract.ts 保持同构：electron/ 的生产文件受 rootDir 约束不能导入那边，
- * 两份是否一致由 media-storage-service.test.ts 在编译期核对。
- */
-export interface UiAccountLease {
-  readonly siteId: 'xm' | 'api'
-  readonly userId: number
-  readonly sessionRevision: number
-}
+// 不要改这里。这一份抄自 xingmang/core/storage-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
+import type { UiAccountLease, UiResult, UiUnsubscribe } from './common'
 
 export type StorageErrorCode =
   | 'UNAUTHENTICATED'
@@ -88,7 +79,7 @@ export interface StorageChooseFolderInput {
 }
 
 export type StorageDomainEvent =
-  | { readonly type: 'storage-changed'; readonly snapshot: StorageSnapshot }
+  | { readonly type: 'storage-changed'; readonly sessionRevision: number; readonly snapshot: StorageSnapshot }
   | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
 export interface StorageDomainService {
@@ -109,5 +100,5 @@ export interface StorageDomainService {
   /** 客户看过 works 数量、点了确认后调。 */
   useExistingFolder(input: { readonly foundId: string }): Promise<UiResult<StorageSnapshot, StorageErrorCode>>
   openFolder(): Promise<UiResult<null, StorageErrorCode>>
-  subscribe(listener: (event: StorageDomainEvent) => void): () => void
+  subscribe(listener: (event: StorageDomainEvent) => void): UiUnsubscribe
 }

@@ -120,7 +120,7 @@
 - `media-root-move.ts` — 换素材文件夹：整份复制核对后一次改名、换根表；失败当场退回，断电后继续或取消；旧文件夹只读不改
 - `media-root-find.ts` — 找回原来的素材文件夹：系统给硬盘换了编号时自动跟上，客户挪过位置、根表丢了时核对后重新登记
 - `media-root-choice.ts` — 推荐放素材的文件夹（最空的内置非系统盘），认出同步盘和系统盘好提醒
-- `media-storage/` — 素材文件夹给新界面用的主进程服务：登录后接管、选位置、搬家进度、继续或取消、找回；只把盘符和文件夹名给界面，契约在 `xingmang/core/storage-contract.ts`
+- `media-storage/` — 素材文件夹给新界面用的主进程服务：登录后接管、选位置、搬家进度、继续或取消、找回；只把盘符和文件夹名给界面，契约在 `xingmang/core/storage-contract.ts`，接线在 `bootstrap/ui-domains/storage.ts`
 - `vault-copy-target.ts` — 历史保险箱「另存一份」接到真的素材文件夹，用同一把锁、同一份清单
 - `generation-desk.ts` — 1.0 扣费生图、生视频的唯一出口：先登记再发，一单只发一次；自动任务每分钟 12 次用共用的计数器排队、连败 3 次或满 1 小时停下；没存下的作品重新保存或取回，不重发
 - `generation-records.ts` / `generation-store.ts` — 请求记录（跟素材文件夹走）、防重账本（留在应用数据里）、自动运行状态的格式和读写

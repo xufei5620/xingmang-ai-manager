@@ -36,7 +36,7 @@ export function createStorageMock(options: StorageMockOptions = {}): StorageMock
 
   function show(change: Partial<StorageSnapshot>): void {
     snapshot = { ...snapshot, ...change }
-    for (const listener of [...listeners]) listener({ type: 'storage-changed', snapshot })
+    for (const listener of [...listeners]) listener({ type: 'storage-changed', sessionRevision: snapshot.sessionRevision, snapshot })
   }
 
   function answer(): UiResult<StorageSnapshot, StorageErrorCode> {

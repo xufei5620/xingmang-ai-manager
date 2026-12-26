@@ -78,7 +78,7 @@ export interface StorageChooseFolderInput {
 }
 
 export type StorageDomainEvent =
-  | { readonly type: 'storage-changed'; readonly snapshot: StorageSnapshot }
+  | { readonly type: 'storage-changed'; readonly sessionRevision: number; readonly snapshot: StorageSnapshot }
   | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
 export interface StorageDomainService {
