@@ -377,6 +377,19 @@ describe('chat session across sign-ins', () => {
   })
 })
 
+describe('the conversation list', () => {
+  it('keeps what changed while the list was being read', async () => {
+    let finish: ((value: never) => void) | undefined
+    const { session, emit } = await open({ listConversations: () => new Promise((resolve) => { finish = resolve as never }) })
+    const old = createFakeConversation('talk-2', { title: '旧名字' })
+    emit({ type: 'conversation-created', sessionRevision: 1, conversation: createFakeConversation('talk-1', { title: '新对话' }) })
+    emit({ type: 'conversation-updated', sessionRevision: 1, conversation: { ...old, title: '新名字' } })
+    finish?.(uiOk({ items: [old], nextCursor: null, hasMore: false }) as never)
+    await settle()
+    expect(session.getState().list.items.map(({ title }) => title).sort()).toEqual(['新名字', '新对话'].sort())
+  })
+})
+
 describe('questions left open when a turn ends', () => {
   const question = { kind: 'question', requestId: 'ask-1', conversationId: 'talk-1', turnId: 'turn-1', sessionRevision: 1, questions: [{ id: 'q1', question: '用哪种格式？', options: [{ id: 'a', label: '表格' }] }], createdAt: '2026-12-26T00:00:00.000Z' } as never
   const base = { sessionRevision: 1, conversationId: 'talk-1' }

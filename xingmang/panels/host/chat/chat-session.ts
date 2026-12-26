@@ -134,6 +134,7 @@ export function createChatSession(options: ChatSessionOptions) {
   let generation = 0
   let owner: string | null = null
   let catalogRead = 0
+  const heardWhileListing = new Map<string, ChatConversationSummary>()
   let listRead = 0
   let lastBalance: number | undefined
 
@@ -218,17 +219,22 @@ export function createChatSession(options: ChatSessionOptions) {
   async function loadList(): Promise<void> {
     const started = generation
     const read = listRead += 1
+    heardWhileListing.clear()
     const result = await ask(() => chat.listConversations({ limit: 50 }))
     if (started !== generation || read !== listRead) return
     if (result.ok) {
       const { items, nextCursor } = result.data
-      update({ list: { status: 'ready', items: [...items].sort(byUpdatedAt), nextCursor, loadingMore: false } })
+      // 读的这段时间里变过的，以事件为准：读到的那一份可能是变之前的。
+      const heard = [...heardWhileListing.values()]
+      const unchanged = items.filter(({ conversationId }) => !heardWhileListing.has(conversationId))
+      update({ list: { status: 'ready', items: [...heard, ...unchanged].sort(byUpdatedAt), nextCursor, loadingMore: false } })
     } else if (result.error.code !== 'ACCOUNT_SWITCHED') {
       store.setState((current) => current.list.status === 'ready' ? current : { ...current, list: { ...current.list, status: 'failed' } })
     }
   }
 
   function noteSummary(summary: ChatConversationSummary) {
+    heardWhileListing.set(summary.conversationId, summary)
     store.setState((current) => {
       if (current.list.status !== 'ready') return current
       const items = [summary, ...current.list.items.filter(({ conversationId }) => conversationId !== summary.conversationId)].sort(byUpdatedAt)
