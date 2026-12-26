@@ -45,6 +45,15 @@ function windowsShardCommands() {
   return workflow.jobs['windows-test'].strategy.matrix.include.map((entry) => entry.command)
 }
 
+// Linux and macOS run `npm test` in two jobs that start together: the vitest
+// half in linux-vitest and the two macos-vitest shards, the rest inside
+// linux-test and macos-test.
+const nodeHalfOfNpmTest = 'npm run test:scripts && npm run test:browser'
+
+function macosVitestShardCommands() {
+  return workflow.jobs['macos-vitest'].strategy.matrix.include.map((entry) => entry.command)
+}
+
 // The Linux fixture browser job is a matrix of its own, cut along the same
 // deal as the Windows shards; its one test step runs the matrix command.
 function linuxFixtureShardCommands() {
@@ -177,10 +186,12 @@ test('the common test suite excludes Darwin filesystem and signing fixtures', ()
 
 test('browser-backed tests install Chromium first on every job that runs them', () => {
   for (const [jobName, testCommand, installCommand] of [
-    ['macos-test', 'npm test', 'npx --no-install playwright install chromium'],
+    ['macos-test', nodeHalfOfNpmTest, 'npx --no-install playwright install chromium'],
+    ['macos-vitest', '${{ matrix.command }}', 'npx --no-install playwright install chromium'],
     // Linux also needs Chromium's apt libraries; that half is its own bounded
     // step, pinned by the test below.
-    ['linux-test', 'npm test', 'npx --no-install playwright install chromium'],
+    ['linux-test', nodeHalfOfNpmTest, 'npx --no-install playwright install chromium'],
+    ['linux-vitest', 'npm run test:vitest', 'npx --no-install playwright install chromium'],
     ['linux-renderer-v2-browser', '${{ matrix.command }}', 'npx --no-install playwright install chromium'],
   ]) {
     const commands = runSteps(jobName)
@@ -224,9 +235,10 @@ test('the Linux jobs bound and retry the apt install of Chromium system librarie
   // The lock wait only runs between attempts, never after the last one.
   const worstCaseSeconds = attempts.reduce((sum, limit) => sum + limit + killGrace, 0) + lockWait * (attempts.length - 1)
 
-  // Both Linux browser jobs install the libraries, so both carry the bound.
+  // Every Linux job that starts Chromium installs the libraries, so each carries the bound.
   for (const [jobName, firstBrowserCommand] of [
-    ['linux-test', 'npm test'],
+    ['linux-test', nodeHalfOfNpmTest],
+    ['linux-vitest', 'npm run test:vitest'],
     ['linux-renderer-v2-browser', '${{ matrix.command }}'],
   ]) {
     const job = workflow.jobs[jobName]
@@ -253,7 +265,7 @@ test('the Linux jobs bound and retry the apt install of Chromium system librarie
 
 // On 2026-10-26 the Azure Ubuntu mirror served some runners at ~40 KB/s and
 // five pull requests went red before a test ran. The .deb files are cached:
-// both Linux browser jobs read the cache, and only linux-test writes it, on
+// every Linux browser job reads the cache, and only linux-test writes it, on
 // main, like the Electron download.
 test('the Linux jobs cache the .deb files of Chromium system libraries', () => {
   const cachePath = '~/.cache/ci-apt-archives'
@@ -262,7 +274,7 @@ test('the Linux jobs cache the .deb files of Chromium system libraries', () => {
   }
 
   const keys = []
-  for (const jobName of ['linux-test', 'linux-renderer-v2-browser']) {
+  for (const jobName of ['linux-test', 'linux-vitest', 'linux-renderer-v2-browser']) {
     const steps = workflow.jobs[jobName].steps
     const depsIndex = steps.findIndex((step) => /scripts\/ci-install-chromium-deps\.sh/.test(String(step.run || '')))
     const restoreIndex = steps.findIndex((step) => isAptCache(step, 'restore'))
@@ -289,7 +301,7 @@ test('the Linux jobs cache the .deb files of Chromium system libraries', () => {
     assert.match(depsRun, /APT::Keep-Downloaded-Packages "true"/,
       `${jobName}: apt must leave the downloaded files behind for the cache`)
   }
-  assert.equal(keys[0], keys[1], 'both jobs must read the entry linux-test writes')
+  assert.equal(new Set(keys).size, 1, 'every job must read the entry linux-test writes')
 
   const savers = Object.entries(workflow.jobs).flatMap(([jobName, job]) => (
     (job.steps || []).filter((step) => isAptCache(step, 'save')).map((step) => ({ jobName, step }))
@@ -710,8 +722,10 @@ test('the Linux suite type-checks and runs the common test command', () => {
   const commands = runSteps('linux-test')
 
   assert.equal(job['runs-on'], 'ubuntu-latest')
+  assert.equal(workflow.jobs['linux-vitest']['runs-on'], 'ubuntu-latest')
   assert.ok(commands.includes('npm run typecheck'), 'linux-test must run npm run typecheck')
-  assert.ok(commands.includes('npm test'), 'linux-test must run npm test')
+  assert.ok(commands.includes(nodeHalfOfNpmTest), 'linux-test must run the script and browser half of npm test')
+  assert.ok(runSteps('linux-vitest').includes('npm run test:vitest'), 'linux-vitest must run the vitest half of npm test')
   const codexhostSteps = job.steps.filter((step) => step['working-directory'] === 'vendor/codexhost')
   assert.deepEqual(
     codexhostSteps.map((step) => step.run),
@@ -729,7 +743,7 @@ test('the Linux suite type-checks and runs the common test command', () => {
   // unmodified common suite rather than a Windows- or macOS-flavored variant.
   // P-12 deleted the only variant that ever existed; this keeps the job honest
   // if another one grows back.
-  assert.equal(commands.some((command) => /^npm run test:(windows|macos|linux)\b/.test(command)), false)
+  assert.equal([...commands, ...runSteps('linux-vitest')].some((command) => /^npm run test:(windows|macos|linux)\b/.test(command)), false)
 })
 
 test('the Linux job carries the shipping renderer coverage the Windows job used to own alone', () => {
@@ -742,9 +756,10 @@ test('the Linux job carries the shipping renderer coverage the Windows job used 
   // in linux-renderer-v2-browser along the seam the Windows matrix already
   // uses, as shards of their own; the split test above pins that the shards
   // add up to test:v2:browser:fixture. Its vitest half and test:canvas need no
-  // step of their own: linux-test's `npm test` already runs them (#1066).
+  // step of their own: linux-vitest already runs them (#1066).
   const placement = {
-    'linux-test': ['npm test', 'npm run test:v2:browser:e2e', 'npm run test:ui', 'npm run check:v2'],
+    'linux-test': [nodeHalfOfNpmTest, 'npm run test:v2:browser:e2e', 'npm run test:ui', 'npm run check:v2'],
+    'linux-vitest': ['npm run test:vitest'],
     'linux-renderer-v2-browser': ['${{ matrix.command }}'],
   }
   for (const [jobName, expected] of Object.entries(placement)) {
@@ -760,7 +775,7 @@ test('the Linux job carries the shipping renderer coverage the Windows job used 
         `${command} must run before the dirty-tree guard`)
     }
   }
-  const linuxCommands = [...runSteps('linux-test'), ...runSteps('linux-renderer-v2-browser')]
+  const linuxCommands = [...runSteps('linux-test'), ...runSteps('linux-vitest'), ...runSteps('linux-renderer-v2-browser')]
   const v2Leaves = packageJson.scripts['test:v2'].split('&&').map((part) => part.trim())
   assert.deepEqual(v2Leaves, ['npm run test:v2:vitest', 'npm run test:v2:browser'])
   // Neither the whole nor its browser half may also run whole, or the split
@@ -795,12 +810,41 @@ test('each platform runs every vitest file once, through npm test or its shards'
   assert.equal(packageJson.scripts.test.split('&&')[0].trim(), 'npm run test:vitest')
 
   // Each platform runs the whole of test:vitest: Windows as the six shards the
-  // split test above pins, Linux and macOS inside `npm test`.
+  // split test above pins, Linux in one piece, macOS as two shards.
   for (let index = 1; index <= 6; index += 1) {
     assert.ok(windowsShardCommands().includes(`npm run test:vitest:${index}`), `Windows must dispatch test:vitest:${index}`)
   }
-  assert.ok(runSteps('linux-test').includes('npm test'), 'linux-test must run npm test')
-  assert.ok(runSteps('macos-test').includes('npm test'), 'macos-test must run npm test')
+  assert.equal(runSteps('linux-vitest').filter((command) => /\bvitest\b/.test(command)).join(), 'npm run test:vitest')
+  assert.ok(runSteps('macos-vitest').includes('${{ matrix.command }}'), 'macos-vitest must run its matrix command')
+  assert.equal(workflow.jobs['macos-vitest'].strategy['fail-fast'], false)
+
+  // Every shard of one count, each exactly once: a shard dropped from the
+  // matrix, or a count changed in one entry only, would leave files that no
+  // macOS runner opens while every check stays green.
+  const macosShards = macosVitestShardCommands()
+  assert.ok(macosShards.length >= 2)
+  assert.deepEqual(macosShards, macosShards.map((_, index) => `npm run test:vitest -- --shard=${index + 1}/${macosShards.length}`))
+
+  // What is left of `npm test` stays in the job each half was taken from. The
+  // two halves are cut from the script itself, so a leaf added to it later has
+  // to be placed here too.
+  assert.equal(packageJson.scripts.test, `npm run test:vitest && ${nodeHalfOfNpmTest}`)
+  for (const jobName of ['linux-test', 'macos-test']) {
+    assert.equal(runSteps(jobName).filter((command) => command === nodeHalfOfNpmTest).length, 1,
+      `${jobName} must run the script and browser half of npm test once`)
+    const rootSteps = workflow.jobs[jobName].steps.filter((step) => step['working-directory'] === undefined)
+    assert.equal(rootSteps.some((step) => /^npm test\b|\btest:vitest\b/.test(String(step.run || ''))), false,
+      `${jobName} must not run the vitest half a second time`)
+  }
+  for (const jobName of ['linux-vitest', 'macos-vitest']) {
+    const job = workflow.jobs[jobName]
+    assert.equal(job['continue-on-error'], undefined)
+    const testIndex = job.steps.findIndex((step) => ['npm run test:vitest', '${{ matrix.command }}'].includes(step.run))
+    const guardIndex = job.steps.findIndex((step) => step.name === 'Fail if the test run left files in the working tree')
+    assert.ok(testIndex !== -1 && testIndex < guardIndex, `${jobName} must still guard against a dirty working tree`)
+    assert.equal(job.steps[testIndex].if, undefined)
+    assert.equal(job.steps[testIndex]['continue-on-error'], undefined)
+  }
 
   // So nothing in quality.yml may run those suites again beside it.
   const commands = qualityCommands()
@@ -1366,7 +1410,7 @@ test('documentation-only changes do not build and package the app', () => {
   for (const event of ['push', 'pull_request']) {
     assert.equal(triggers[event]?.['paths-ignore'], undefined, 'required checks must trigger on documentation PRs')
   }
-  for (const job of ['windows-test', 'linux-test', 'linux-renderer-v2-browser', 'audit', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
+  for (const job of ['windows-test', 'macos-vitest', 'linux-test', 'linux-vitest', 'linux-renderer-v2-browser', 'audit', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
     assert.equal(workflow.jobs[job].needs, 'changes')
     assert.equal(workflow.jobs[job].if, "needs.changes.outputs.code == 'true'")
   }
@@ -1418,7 +1462,7 @@ test('the required aggregate fails for incomplete checks and accepts documentati
   const vm = require('node:vm')
   const gate = workflow.jobs['quality-gate']
   assert.equal(gate.if, 'always()')
-  assert.deepEqual(gate.needs, ['changes', 'test', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'cli-relay-probe', 'upgrade-smoke', 'uninstall-smoke', 'secret-scan', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'])
+  assert.deepEqual(gate.needs, ['changes', 'test', 'macos-test', 'macos-vitest', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-vitest', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'cli-relay-probe', 'upgrade-smoke', 'uninstall-smoke', 'secret-scan', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'])
   const source = gate.steps[0].run.split("node <<'NODE'\n")[1].split('\nNODE')[0]
   const run = (source, jobs) => {
     assert.doesNotThrow(() => JSON.stringify(jobs))
@@ -1430,7 +1474,7 @@ test('the required aggregate fails for incomplete checks and accepts documentati
     const upgradeSmoke = 'upgradeSmoke' in smokes ? smokes.upgradeSmoke : 'false'
     const uninstallSmoke = 'uninstallSmoke' in smokes ? smokes.uninstallSmoke : 'false'
     const jobs = { changes: { outputs: { code, macPackaging, upgradeSmoke, uninstallSmoke }, result: changeResult } }
-    for (const name of ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
+    for (const name of ['macos-test', 'macos-vitest', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-vitest', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
       jobs[name] = { result: results[name] || 'success' }
     }
     jobs.test = { result: results.test || 'success' }
@@ -1464,6 +1508,11 @@ test('the required aggregate fails for incomplete checks and accepts documentati
   // they still block exactly as they did when linux-test ran them.
   assert.equal(verify('true', 'success', { 'linux-renderer-v2-browser': 'failure' }), false)
   assert.equal(verify('true', 'success', { 'linux-renderer-v2-browser': 'skipped' }), false)
+  // So do the vitest halves of linux-test and macos-test. One red or cancelled
+  // shard fails the whole matrix job, which is what this sees.
+  for (const name of ['linux-vitest', 'macos-vitest']) {
+    for (const result of ['failure', 'cancelled', 'skipped']) assert.equal(verify('true', 'success', { [name]: result }), false, `${name} ${result}`)
+  }
   // The main-chain smoke runs on every code change: a red one means a pinned CLI
   // no longer reads the config the app writes, and a skip where it was due is
   // the "nobody ran it" shape this job exists to end.
@@ -1477,7 +1526,7 @@ test('the required aggregate fails for incomplete checks and accepts documentati
   assert.equal(verify('true', 'success', { 'vendor-orca-test': 'failure' }), false)
   assert.equal(verify('true', 'success', { 'vendor-orca-test': 'skipped' }), false)
   const documentationOnly = Object.fromEntries(
-    ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'].map(name => [name, 'skipped']),
+    ['macos-test', 'macos-vitest', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-vitest', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'].map(name => [name, 'skipped']),
   )
   assert.equal(verify('false', 'success', documentationOnly), true)
   // G1: a pull request that leaves the packaging inputs alone skips the two
@@ -2005,12 +2054,13 @@ test('the macOS packaging gate runs on every pull request, not only after a merg
   assert.ok(macBuild['timeout-minutes'] > 0, 'the macOS packaging gate needs its own step bound')
 
   const commands = runSteps('macos-test')
-  for (const guarded of ['npm run typecheck', 'npm test', 'npm run test:mac:dev-origin']) {
+  for (const guarded of ['npm run typecheck', nodeHalfOfNpmTest, 'npm run test:mac:dev-origin']) {
     const step = workflow.jobs['macos-test'].steps.find((entry) => entry.run === guarded)
     assert.ok(step, `${guarded} must still run`)
     assert.equal(step.if, undefined, `${guarded} must stay unconditional`)
   }
   assert.ok(commands.includes('npm run test:mac:free-signing'))
+  assert.equal(workflow.jobs['macos-vitest'].if, "needs.changes.outputs.code == 'true'")
 })
 
 test('quality checks cannot publish a release', () => {
