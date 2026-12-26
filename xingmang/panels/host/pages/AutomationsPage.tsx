@@ -15,7 +15,7 @@ type AutomationsApi = UiDomainApi<AutomationDomainService>
 const confirmedNeeds: ReadonlySet<AutomationNeed> = new Set()
 const clockMs = 30_000
 
-// 跟着这一次登录的接口走：换一页再回来还在，换了人就是另一份，不会看到上一个人写的。
+// 认人，不认哪一次登录：换一页、续上登录都还在，换了人就是另一份，不会看到上一个人写的。
 const drafts = new WeakMap<object, AutomationTaskDraft>()
 const toldRestored = new WeakSet<object>()
 
@@ -48,28 +48,30 @@ export function watchAutomations(
   }
 }
 
-function AutomationsHostPage({ domains, platform, openFeatures, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
+function AutomationsHostPage({ domains, accountScope, platform, openFeatures, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
   const api = domains.automations
   const [overview, setOverview] = useState<AutomationOverview | null>(null)
   const [loadError, setLoadError] = useState<AutomationLoadError>()
   const [attempt, setAttempt] = useState(0)
   const [now, setNow] = useState(() => new Date())
-  const [unfinished, setUnfinished] = useState(() => drafts.get(domains) ?? null)
+  const [unfinished, setUnfinished] = useState(() => drafts.get(accountScope) ?? null)
 
   useEffect(() => watchAutomations(api, (next) => {
     setOverview(next)
     setLoadError(undefined)
     setNow(new Date())
-    if (next.restored && !toldRestored.has(domains)) {
-      toldRestored.add(domains)
+    if (next.restored && !toldRestored.has(accountScope)) {
+      toldRestored.add(accountScope)
       showToast({ text: '任务文件损坏，已恢复上一次保存的内容，请核对' })
     }
-  }, setLoadError), [api, domains, attempt, showToast])
+  }, setLoadError), [api, accountScope, attempt, showToast])
 
-  useEffect(() => {
-    if (unfinished) drafts.set(domains, unfinished)
-    else drafts.delete(domains)
-  }, [domains, unfinished])
+  // 这一页正在被换掉时也会来，那时改状态没用了，所以先存好。
+  function keepDraft(draft: AutomationTaskDraft | null): void {
+    if (draft) drafts.set(accountScope, draft)
+    else drafts.delete(accountScope)
+    setUnfinished(draft)
+  }
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), clockMs)
@@ -86,7 +88,7 @@ function AutomationsHostPage({ domains, platform, openFeatures, showToast, navig
       unfinished={unfinished}
       folders
       platform={platform}
-      onUnfinishedChange={setUnfinished}
+      onUnfinishedChange={keepDraft}
       onReload={() => {
         setLoadError(undefined)
         setAttempt((count) => count + 1)
