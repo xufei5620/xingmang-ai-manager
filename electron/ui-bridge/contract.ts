@@ -1,0 +1,130 @@
+// 1.0 隔离 IPC 桥接契约（M1-26a）：本目录归 electron/ tsconfig 编译（rootDir: electron），不能跨根引用 xingmang/core。
+// 账号、充值、对话的类型来自 ./core 里那份原样抄来的契约（scripts/sync-ui-contracts.cjs），这里只写窗口和通道。
+import type { AccountDomainService } from './core/account-contract'
+import type { BillingDomainService } from './core/billing-contract'
+import type { ChatDomainService } from './core/chat-contract'
+import type { UiPlatformId, UiResult, UiUnsubscribe } from './core/common'
+import type { UiDomainAccess } from './domains/types'
+
+export type * from './core/common'
+export type * from './core/account-contract'
+export type * from './core/billing-contract'
+export type * from './core/chat-contract'
+
+export interface UiWindowState {
+  readonly platform: UiPlatformId
+  readonly maximized: boolean
+  readonly theme: 'light' | 'dark'
+}
+
+export type UiWindowEvent =
+  | {
+      readonly type: 'state-changed'
+      readonly state: UiWindowState
+    }
+
+export interface UiWindowActivity {
+  readonly busy: boolean
+  readonly work: readonly string[]
+}
+
+export interface UiWindowService {
+  getState(): Promise<UiResult<UiWindowState, 'UNAVAILABLE'>>
+  minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
+  toggleMaximize(): Promise<UiResult<{ readonly maximized: boolean }, 'UNAVAILABLE'>>
+  close(): Promise<UiResult<{ readonly closed: true }, 'UNAVAILABLE'>>
+  reportReady(activity: UiWindowActivity): Promise<UiResult<{ readonly recorded: true }, 'UNAVAILABLE' | 'INVALID_INPUT'>>
+  subscribe(listener: (event: UiWindowEvent) => void): UiUnsubscribe
+}
+
+export interface XingmangUiApi {
+  readonly account: AccountDomainService
+  readonly billing: BillingDomainService
+  readonly chat: ChatDomainService
+  readonly window: UiWindowService
+  /** 其余领域都从这里拿，见 domains/ 和 docs/1.0/17-add-a-domain.md。 */
+  readonly domains: UiDomainAccess
+}
+
+export const uiBridgeInvokeChannels = {
+  accountGetCapabilities: 'xingmang-ui:account.getCapabilities',
+  accountGetSession: 'xingmang-ui:account.getSession',
+  accountLogin: 'xingmang-ui:account.login',
+  accountSubmitTwoFactorCode: 'xingmang-ui:account.submitTwoFactorCode',
+  accountReauthenticate: 'xingmang-ui:account.reauthenticate',
+  accountGetRememberedLogin: 'xingmang-ui:account.getRememberedLogin',
+  accountClearRememberedLogin: 'xingmang-ui:account.clearRememberedLogin',
+  accountSendRegistrationCode: 'xingmang-ui:account.sendRegistrationCode',
+  accountRegister: 'xingmang-ui:account.register',
+  accountSendPasswordResetCode: 'xingmang-ui:account.sendPasswordResetCode',
+  accountResetPassword: 'xingmang-ui:account.resetPassword',
+  accountListSavedAccounts: 'xingmang-ui:account.listSavedAccounts',
+  accountSwitchSavedAccount: 'xingmang-ui:account.switchSavedAccount',
+  accountRemoveSavedAccount: 'xingmang-ui:account.removeSavedAccount',
+  accountLogout: 'xingmang-ui:account.logout',
+  accountGetProfile: 'xingmang-ui:account.getProfile',
+  accountUpdateDisplayName: 'xingmang-ui:account.updateDisplayName',
+  accountChangePassword: 'xingmang-ui:account.changePassword',
+  accountListLoginDevices: 'xingmang-ui:account.listLoginDevices',
+  accountRevokeLoginDevice: 'xingmang-ui:account.revokeLoginDevice',
+  accountRevokeOtherLoginDevices: 'xingmang-ui:account.revokeOtherLoginDevices',
+  billingGetCapabilities: 'xingmang-ui:billing.getCapabilities',
+  billingGetBalance: 'xingmang-ui:billing.getBalance',
+  billingTopupGetTopupInfo: 'xingmang-ui:billing.topup.getTopupInfo',
+  billingTopupQuoteTopupAmount: 'xingmang-ui:billing.topup.quoteTopupAmount',
+  billingTopupCreateTopupPayment: 'xingmang-ui:billing.topup.createTopupPayment',
+  billingTopupClosePaymentWindow: 'xingmang-ui:billing.topup.closePaymentWindow',
+  billingTopupListTopupOrders: 'xingmang-ui:billing.topup.listTopupOrders',
+  billingTopupRedeemTopupCode: 'xingmang-ui:billing.topup.redeemTopupCode',
+  billingTopupTransferAffiliateQuota: 'xingmang-ui:billing.topup.transferAffiliateQuota',
+  billingTopupOpenInvoicePortal: 'xingmang-ui:billing.topup.openInvoicePortal',
+  billingSubscriptionListPlans: 'xingmang-ui:billing.subscription.listPlans',
+  billingSubscriptionGetSelf: 'xingmang-ui:billing.subscription.getSelf',
+  billingSubscriptionUpdateBillingPreference: 'xingmang-ui:billing.subscription.updateBillingPreference',
+  billingSubscriptionCreateSubscriptionPayment: 'xingmang-ui:billing.subscription.createSubscriptionPayment',
+  billingSubscriptionPurchaseWithBalance: 'xingmang-ui:billing.subscription.purchaseWithBalance',
+  billingSubscriptionClosePaymentWindow: 'xingmang-ui:billing.subscription.closePaymentWindow',
+  chatListProviders: 'xingmang-ui:chat.listProviders',
+  chatGetDefaultProvider: 'xingmang-ui:chat.getDefaultProvider',
+  chatSetDefaultProvider: 'xingmang-ui:chat.setDefaultProvider',
+  chatGetProviderOptions: 'xingmang-ui:chat.getProviderOptions',
+  chatGetDefaults: 'xingmang-ui:chat.getDefaults',
+  chatUpdateDefaults: 'xingmang-ui:chat.updateDefaults',
+  chatSelectAttachments: 'xingmang-ui:chat.selectAttachments',
+  chatRemoveAttachment: 'xingmang-ui:chat.removeAttachment',
+  chatSelectProjectFolder: 'xingmang-ui:chat.selectProjectFolder',
+  chatListConversations: 'xingmang-ui:chat.listConversations',
+  chatGetConversation: 'xingmang-ui:chat.getConversation',
+  chatGetFileChangeDiff: 'xingmang-ui:chat.getFileChangeDiff',
+  chatOpenFileChangeInSystemApp: 'xingmang-ui:chat.openFileChangeInSystemApp',
+  chatRevealFileChangeInFolder: 'xingmang-ui:chat.revealFileChangeInFolder',
+  chatCreateConversation: 'xingmang-ui:chat.createConversation',
+  chatUpdateConversationOptions: 'xingmang-ui:chat.updateConversationOptions',
+  chatSendMessage: 'xingmang-ui:chat.sendMessage',
+  chatStopTurn: 'xingmang-ui:chat.stopTurn',
+  chatRespondInteractiveRequest: 'xingmang-ui:chat.respondInteractiveRequest',
+  chatOpenInNativeApp: 'xingmang-ui:chat.openInNativeApp',
+  chatForkConversationToCli: 'xingmang-ui:chat.forkConversationToCli',
+  chatCompactContext: 'xingmang-ui:chat.compactContext',
+  chatGetVoiceInputState: 'xingmang-ui:chat.getVoiceInputState',
+  chatDownloadVoiceModel: 'xingmang-ui:chat.downloadVoiceModel',
+  chatCancelVoiceModelDownload: 'xingmang-ui:chat.cancelVoiceModelDownload',
+  chatOpenSystemMicrophoneSettings: 'xingmang-ui:chat.openSystemMicrophoneSettings',
+  chatStartVoiceInput: 'xingmang-ui:chat.startVoiceInput',
+  chatStopVoiceInput: 'xingmang-ui:chat.stopVoiceInput',
+  windowGetState: 'xingmang-ui:window.getState',
+  windowMinimize: 'xingmang-ui:window.minimize',
+  windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
+  windowClose: 'xingmang-ui:window.close',
+  windowReportReady: 'xingmang-ui:window.reportReady',
+} as const
+
+export const uiBridgeEventChannels = {
+  accountEvent: 'xingmang-ui:account.event',
+  billingEvent: 'xingmang-ui:billing.event',
+  chatEvent: 'xingmang-ui:chat.event',
+  windowEvent: 'xingmang-ui:window.event',
+} as const
+
+export type UiBridgeInvokeChannel = (typeof uiBridgeInvokeChannels)[keyof typeof uiBridgeInvokeChannels]
+export type UiBridgeEventChannel = (typeof uiBridgeEventChannels)[keyof typeof uiBridgeEventChannels]

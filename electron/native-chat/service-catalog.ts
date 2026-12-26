@@ -19,9 +19,8 @@ import type {
   ChatProviderOption,
   ChatProviderOptionsSnapshot,
   ChatUpdateDefaultsInput,
-  UiAccountLease,
-  UiResult,
-} from './service-contract'
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import {
   isChatErrorCode,

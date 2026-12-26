@@ -1,7 +1,7 @@
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatStream } from './service-stream'
-import type { ChatDomainEvent, ChatMessageRecord } from './service-contract'
+import type { ChatDomainEvent, ChatMessageRecord } from '../ui-bridge/core/chat-contract'
 import type { ServiceProviderId } from './service-model'
 import type { NativeChatGuardEvent } from './types'
 
@@ -135,6 +135,8 @@ describe('createNativeChatStream', () => {
     ['the whole turn arrives at the end', [say('先看看'), ...use('one')], '先看看\n\n答案', ['先看看', '答案']],
     ['the last message was cut short', [say('先看看'), ...use('one'), say('答')], '答案和答', ['先看看', '答案和答']],
     ['nothing follows the tool', [say('都好了'), ...use('one')], '都好了', ['都好了']],
+    ['the answer ends with words said before the tool', [say('检查文件'), ...use('one')], '修改完成，下一步请检查文件', ['检查文件', '修改完成，下一步请检查文件']],
+    ['the whole turn arrives again after two tools', [say('先看'), ...use('one'), say('都好了'), ...use('two')], '先看\n\n都好了', ['先看', '都好了']],
     ['two tools run back to back', [say('开始'), ...use('one'), ...use('two'), say('完')], '完', ['开始', '完']],
   ] as const)('never repeats or drops the answer when %s', (_name, before, text, expected) => {
     const { stream, events } = fixture('dsh')

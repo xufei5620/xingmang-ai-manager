@@ -4,8 +4,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
-import type { ChatDomainEvent, ChatInteractiveResponseInput } from './service-contract'
+import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
 import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
+import { commandReasons } from './service-interactive-commands'
 import { createNativeChatPrompts } from './service-interactive'
 
 const native = { nativeSessionId: 'internal-session', turnId: 'internal-turn', requestId: 'internal-send' }
@@ -162,12 +163,75 @@ describe('native chat interactive prompts', () => {
     }
   })
 
+  it.each([
+    'del /q a.txt', 'rd /s /q build', 'cmd /c "del a.txt"', 'Remove-Item -Recurse build', 'ri build', 'gci *.log | ri', 'Clear-Content a.txt',
+    '[System.IO.File]::Delete("a.txt")', "[IO.Directory]::Delete('build', $true)", '(Get-Item a.txt).Delete()', 'find . -name "*.log" -delete',
+    'node -e "fs.rmSync(1)"', 'python -c "import shutil; shutil.rmtree(1)"', 'robocopy empty build /MIR', 'rsync -a --delete a/ b/',
+    '/usr/bin/bash -lc \'rm -r build\'', 'C:\\tools\\rm.exe a.txt', "r''m a.txt", 'r\\m a.txt',
+    'git clean -fdx', 'git -C sub reset --hard', 'git -c a=b checkout -- .', 'git checkout .', 'git checkout -f main', 'git restore a.txt',
+    'git stash drop', 'git stash clear', 'git branch -D old', 'git switch --discard-changes main', 'git push --force', 'git.exe rm a.txt',
+    'git worktree remove x', 'bash -lc "git clean -fd"',
+  ])('recognises that %s deletes or throws away work', command => {
+    const p = fixture()
+    p.add({ ...permission, arguments: { command, description: '整理一下' } })
+    expect(p.pending()).toMatchObject({ approval: { complete: false, showCommandReasons: expect.arrayContaining([{ code: 'ambiguous-delete' }]) } })
+  })
+
+  it('shows any command in full unless it plainly just reads inside the project', () => {
+    function reasons(command: string) {
+      const p = fixture()
+      p.add({ ...permission, arguments: { command, description: '看一眼' } })
+      const request = p.pending()
+      return request?.kind === 'permission' ? request.approval.showCommandReasons.map(reason => reason.code) : null
+    }
+    for (const command of ['git status', 'ls -la src', 'cat package.json', "/usr/bin/bash -lc 'git diff src/app.ts'", 'rg -n useState src',
+      'grep -rn "foo bar" src', 'git log --oneline -5', 'head -n 20 a.txt', 'Get-Content -Raw a.txt', '/bin/zsh -lc "git status"', 'echo hello']) {
+      expect(reasons(command)).toEqual([])
+    }
+    for (const command of [
+      'npm install left-pad', 'node build.js', 'mv a b', 'echo hi > a.txt', 'cat ~/.ssh/config', 'cat ../other', 'type C:\\secret.txt',
+      'git log --output=a.txt', 'rg --pre evil x', 'ls `evil`', 'ls $(evil)', 'git checkout -b topic', 'format-everything', "bash -lc 'curl example.invalid'",
+      // Only a shell of the system itself is known to run just what follows.
+      './bash -lc "ls"', '/tmp/bash -lc "ls"', 'bash -lc "ls"', 'node_modules/.bin/sh -c ls', '/bin/bash -lc ls -c evil', '/bin/bash -lc "ls !1"',
+      // Options that write, start something or read elsewhere, however they are spelled.
+      'git log --outp=a.txt', 'git diff --ext-diff', 'git diff --no-index a b', 'git --git-dir=x status', 'git -c a=b status', "rg '--pre' evil x", 'rg "-f" x',
+      'grep --file=x a', 'grep -f x a', 'grep -R x .', 'ls -L x', 'tail -f a.txt', 'cat --help', 'wc --files0-from=x', 'rg --p\\re evil x', 'cat a\\ b',
+      // Places that cannot be told from the words alone.
+      'Get-Content env:PATH', 'Get-ChildItem HKCU:', 'gc a.txt', 'Get-Content -Path:C:/x', 'Get-Content -LiteralPath C:/x', 'Get-Content a.txt,/etc/passwd',
+      'Get-Content "..", a', 'Get-ChildItem -Path $home', 'Get-Content @args', 'dir /s', 'type src\\a.txt', 'cat .*/x', 'cat */x', 'cat "a/../../x"', 'cat ~',
+      'cat "/etc/passwd"', "cat ''/etc/passwd", 'cat a\u201d b', 'grep 5 /etc/passwd', 'rg -A 5 /etc', 'grep 5 "C:/x"', 'LS', 'constructor', 'git constructor', 'git',
+    ]) expect([command, reasons(command)]).toEqual([command, ['unrecognized-command']])
+  })
+
+  it('shows every command outside the few known ones, with random inputs', () => {
+    const word = fc.oneof(fc.constantFrom('ls', 'git', 'log', 'rg', 'cat', 'Get-Content', '-n', '--pre', '..', '/etc', '~', '$x', "'", '"', ';', '\\', ':', '-o'), fc.string({ maxLength: 6 }))
+    fc.assert(fc.property(fc.array(word, { maxLength: 6 }), words => {
+      const command = words.join(' ')
+      fc.pre(command.trim().length > 0)
+      if (commandReasons(command, '看一眼').length) return
+      expect(command).toMatch(/^\s*(?:ls|pwd|cat|echo|wc|head|tail|grep|rg|dir|type|git|Get-Content|Get-ChildItem|Get-Location)(?:\s|$)/i)
+      expect(command).not.toMatch(/[;$~\\`&|<>(){}\n]|--pre|(?:^|\s)\//)
+    }), { numRuns: 2000, examples: [[['wc']], [['pwd']]] })
+  })
+
+  it('treats a patch with anything unknown in it as incomplete', () => {
+    const change = { path: path.join(process.cwd(), 'AGENTS.md'), kind: { type: 'update', move_path: null } }
+    for (const [changes, complete] of [
+      [[change], true], [[{ ...change, mode: 1 }], false], [[{ ...change, kind: { ...change.kind, mode: null } }], false],
+      [[change, null], false], [null, false],
+    ] as const) {
+      const p = fixture()
+      p.add({ ...permission, toolName: 'fileChange', arguments: { itemId: 'f', changes } })
+      expect(p.pending()).toMatchObject({ approval: { complete } })
+    }
+  })
+
   it('shows command warnings without treating a description as the command', () => {
     const p = fixture()
     p.add({ ...permission, arguments: { command: 'sudo git status && git diff' }, summary: '' })
     expect(p.pending()).toMatchObject({ approval: {
       command: 'sudo git status && git diff', complete: true,
-      showCommandReasons: [{ code: 'missing-purpose' }, { code: 'chained-commands', commandCount: 2 }, { code: 'requires-elevation' }],
+      showCommandReasons: [{ code: 'missing-purpose' }, { code: 'chained-commands', commandCount: 2 }, { code: 'requires-elevation' }, { code: 'unrecognized-command' }],
     } })
     const ambiguous = fixture()
     ambiguous.add({ ...permission, arguments: { command: 'rm -r *.tmp' } })

@@ -1,7 +1,8 @@
 import { inspectAiImage } from '../../ai-asset-store'
 import { CHAT_ATTACHMENT_LIMITS } from '../../ai-chat-attachments'
 import { createNativeChatService, type NativeChatService, type NativeChatServiceOptions } from '../service'
-import type { ChatDomainEvent, ChatErrorCode, UiAccountLease } from '../service-contract'
+import type { ChatDomainEvent, ChatErrorCode } from '../../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { failure } from '../service-scope'
 import type { NativeChatTurnExtras } from '../service-turns'
 import type {
@@ -117,6 +118,7 @@ function createTurnReporter(
 export function connectHostedChats({ currentLease, home, hidden }: HostedChatDependencies): HostedChats {
   const listeners = new Map<HostedChatOrigin, Set<(event: HostedChatEvent) => void>>()
   const ports = new Map<HostedChatOrigin, HostedChatPort>()
+  let switches = 0
 
   function emit(event: HostedChatEvent): void {
     for (const listener of [...listeners.get(event.origin) ?? []]) {
@@ -178,16 +180,18 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
         })
         return result.outcome === 'accepted' ? { outcome: 'accepted', turnId: result.turnId } : result
       },
-      stop: input => owned(input, () => service.hosted.halt(input.conversationId)),
-      close: input => owned(input, () => service.hosted.halt(input.conversationId)),
+      stop: input => owned(input, () => service.hosted.halt(input.conversationId, origin)),
+      close: input => owned(input, () => service.hosted.halt(input.conversationId, origin)),
       async getPendingRequest(input) {
+        const running = service.getActiveTurns().find(turn => turn.conversationId === input.conversationId)
+        if (running && running.origin !== origin) return refuse(input.lease) ?? { ok: true, data: null }
         const found = await owned(input, () => service.getConversation({ conversationId: input.conversationId, limit: 1 }))
         return found.ok ? { ok: true, data: found.data.pendingRequest ?? null } : found
       },
       async respondApproval({ lease, conversationId, requestId, decision, reason }) {
         if (reason !== undefined && (typeof reason !== 'string' || reason.length > maxReason)) return refusal('INVALID_INPUT')
         const result = await owned({ lease }, () => service.hosted.respond(
-          { kind: 'permission', conversationId, requestId, sessionRevision: lease.sessionRevision, decision }, reason,
+          { kind: 'permission', conversationId, requestId, sessionRevision: lease.sessionRevision, decision }, { origin, reason },
         ))
         return result.ok ? { ok: true, data: { requestId } } : result
       },
@@ -195,13 +199,13 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
         const result = await owned({ lease }, () => service.hosted.respond({
           kind: 'question', conversationId, requestId, sessionRevision: lease.sessionRevision, answers,
           ...(freeTextAnswers ? { freeTextAnswers } : {}), ...(unanswered === undefined ? {} : { unanswered }),
-        }))
+        }, { origin }))
         return result.ok ? { ok: true, data: { requestId } } : result
       },
       async readLatestAnswer(input) {
         const answer = await owned(input, () => service.hosted.latestAnswer(input.conversationId))
         if (!answer.ok) return answer
-        return { ok: true, data: answer.data ? { status: 'found', ...answer.data } : { status: 'none' } }
+        return { ok: true, data: typeof answer.data === 'string' ? { status: answer.data } : { status: 'found', ...answer.data } }
       },
       getActiveTurnCount: () => service.getActiveTurns().filter(turn => turn.origin === origin).length,
       subscribe(listener) {
@@ -221,8 +225,10 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
     },
     getActiveTurnCount: () => home.getActiveTurnCount() + hidden.getActiveTurnCount(),
     quiesce: () => hidden.quiesce(),
-    async accountSwitched() {
-      await hidden.accountSwitched()
+    async accountSwitched(homeSwitched) {
+      const id = ++switches
+      await Promise.all([hidden.accountSwitched(), homeSwitched])
+      if (id !== switches) return
       const lease = currentLease()
       for (const origin of listeners.keys()) emit({ type: 'account-reset', origin, lease })
     },

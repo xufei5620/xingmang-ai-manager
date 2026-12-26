@@ -796,7 +796,6 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     let stopResult = false
     let closeReturnsClean = false
     let forceKillRejects = true
-    let quiesceRejects = false
     let holdSend!: (res: CodexhostSendResult) => void
 
     const mock = createMockCodexhostHost({
@@ -806,9 +805,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
       onForceTerminateSession: async () => {
         if (forceKillRejects) throw new Error('process refused to die')
       },
-      onQuiesce: async () => {
-        if (quiesceRejects) throw new Error('quiesce failed')
-      },
+      onQuiesce: async () => { throw new Error('the shared process must survive') },
     })
 
     const adapter = createDeepSeekNativeChatAdapter({
@@ -831,8 +828,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
 
     forceKillRejects = false
     closeReturnsClean = true
-    quiesceRejects = true
-    await expect(adapter.forceTerminate({ timeoutMs: 6_000 })).rejects.toThrow('quiesce failed')
+    await adapter.forceTerminate({ timeoutMs: 6_000 })
     holdSend({ sessionId: session.nativeSessionId, turnId: 't-1', outcome: 'cancelled', text: '' })
 
     let guardForceKillRejects = true
@@ -871,6 +867,30 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
       expect(escOkClose.data).toMatchObject({ closed: true, forced: true })
     }
     expect(escMock.calls.forceTerminates).toContain(escOkOpen.data.nativeSessionId)
+  })
+
+  it('M27-13: still ends a session after close gave up on it, and says so while that fails', async () => {
+    let refuses = true
+    const mock = createMockCodexhostHost({
+      onClose: async () => ({ closed: false }),
+      onForceTerminateSession: async () => { if (refuses) throw new Error('process refused to die') },
+      onQuiesce: async () => { throw new Error('the shared process must survive') },
+    })
+    const adapter = createDeepSeekNativeChatAdapter({
+      codexhostHost: mock.host, userHome: makeTempDir('dsh-gone-u-'),
+      resolveRuntime: async () => ({ providerId: 'xingmang-gateway', models: [{ id: 'deepseek-chat' }] }),
+      resolveUpstream: async () => ({ baseUrl: 'https://xm.solov.cc/v1', apiKey: 'sk-gone' }),
+    })
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: makeTempDir('dsh-gone-ws-'), permissionMode: 'ask' })
+    expect(await adapter.close()).toMatchObject({ closed: false })
+    await expect(adapter.forceTerminate()).rejects.toThrow('refused to die')
+    expect(await adapter.close()).toMatchObject({ closed: false })
+    refuses = false
+    await adapter.forceTerminate()
+    expect(mock.calls.forceTerminates).toEqual([nativeSessionId, nativeSessionId])
+    expect(await adapter.close()).toMatchObject({ closed: true })
+    await adapter.forceTerminate()
+    expect(mock.calls.forceTerminates).toHaveLength(2)
   })
 
   it('2681-18, 2681-19, 2681-20 & Small-1..4: default os.tmpdir() resolution & symlink cleanup, positional raw question opt.value restore, bundled max effort, staging concurrency/limit, readBoundedFile safety, and reset reasoningEffort=null', async () => {

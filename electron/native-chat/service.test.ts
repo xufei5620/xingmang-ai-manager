@@ -4,7 +4,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter, type FakeNativeChatAdapter, type FakeNativeChatAdapterConfig } from './fake-adapter.test-support'
 import { createChatDomain, type NativeChatService } from './service'
-import type { ChatDomainEvent, ChatSendMessageInput, UiAccountLease } from './service-contract'
+import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createNativeChatIndexStore } from './service-index'
 import type { NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { take } from './service-scope'
@@ -33,12 +34,14 @@ function fixture(config: FakeNativeChatAdapterConfig = {}) {
   // As a rule a fake turn has reached the site, unless a test says otherwise.
   const hasForwarded = vi.fn(() => true)
   const readOptions = vi.fn()
+  const resumedIds: (string | null)[] = []
   let lease: UiAccountLease | null = account
   const createRuntime: NativeChatRuntimeFactory = ({ providerId, conversationId }) => {
     const adapter = createFakeNativeChatAdapter({ ...config, providerId: providerId === 'dsh' ? 'deepseek' : providerId })
     // Separate fake processes otherwise all start their counter at session-1.
     const open = adapter.openOrResumeSession
     adapter.openOrResumeSession = async input => {
+      resumedIds.push(input.nativeSessionId ?? null)
       const opened = await open({ ...input, nativeSessionId: input.nativeSessionId ?? 'native-' + conversationId })
       return { ...opened, resumed: !!input.nativeSessionId }
     }
@@ -76,7 +79,7 @@ function fixture(config: FakeNativeChatAdapterConfig = {}) {
   }
   function send(id: string, request?: string) { return chat.sendMessage(input(id, request)) }
   return {
-    chat, store, operations, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, readOptions, unsubscribe, listAccountModels,
+    chat, store, operations, resumedIds, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, readOptions, unsubscribe, listAccountModels,
     renew() { lease = lease && { ...lease } },
     switchTo(next: UiAccountLease | null) { lease = next; return chat.accountSwitched() },
   }
@@ -361,6 +364,28 @@ describe('M1-27 native chat service', () => {
       expect((await f.store.read(account)).conversations[0].receipts).toMatchObject([{ status: 'interrupted' }])
     })
 
+    it('starts no second tool until the last one is really gone, and says so on stop', async () => {
+      const f = fixture({ defaultScript: ask, closeReturnsFalse: true, forceTerminateError: new Error('private-raw') })
+      const id = await f.create()
+      expect(await f.chat.submitTurn(f.input(id), 'home')).toMatchObject({ outcome: 'accepted' })
+      const blocked = { code: 'BACKEND_GUARD_BLOCKED', customerMessage: expect.stringContaining('还没有完全关闭') }
+      expect(await f.chat.stopTurn({ conversationId: id })).toMatchObject({ ok: false, error: blocked })
+      expect(await f.chat.submitTurn(f.input(id, 'second'), 'home')).toMatchObject({ outcome: 'not-sent', error: blocked })
+      expect(f.operations).toHaveLength(1)
+      // What was sent before is still answered from the record.
+      expect(await f.chat.submitTurn(f.input(id), 'home')).toMatchObject({ outcome: 'accepted' })
+      // Other conversations go on, and so do signing out and quitting.
+      const other = await f.create()
+      expect(await f.chat.submitTurn(f.input(other), 'home')).toMatchObject({ outcome: 'accepted' })
+      await f.chat.quiesce()
+      await f.chat.accountSwitched()
+      f.operations[0].setCloseReturnsFalse(false)
+      expect(await f.chat.submitTurn(f.input(id, 'second'), 'home')).toMatchObject({ outcome: 'accepted' })
+      expect(f.operations).toHaveLength(3)
+      for (const tool of f.operations) tool.setCloseReturnsFalse(false)
+      await f.chat.dispose()
+    })
+
     it('tells the main process who is running, with the permission of this turn only', async () => {
       const f = fixture({ defaultScript: ask })
       const id = await f.create()
@@ -472,5 +497,73 @@ describe('M1-27 native chat service', () => {
     await f.idle()
     expect(f.events.at(-1)).toMatchObject({ type: 'conversation-updated', conversation: { runState: 'idle', lastStopReason: null } })
     expect((await f.read(id)).messages.at(-1)).toMatchObject({ content: '还在回答', status: 'completed' })
+  })
+
+  it('opens a fresh session after the very first message was stopped before it left', async () => {
+    const f = fixture()
+    const id = await f.create()
+    f.hasForwarded.mockReturnValue(false)
+    const write = f.store.update
+    const stopping = vi.spyOn(f.store, 'update').mockImplementation(async (lease, change) => {
+      const result = await write(lease, change)
+      const saved = (await f.store.read(account)).conversations[0]
+      // The number of the session is on disk, the message is not yet on its way.
+      if (saved?.nativeSessionId && saved.activeTurnId) void f.chat.stopTurn({ conversationId: id })
+      return result
+    })
+    expect(await f.send(id)).toMatchObject({ ok: false, error: { code: 'TURN_NOT_RUNNING' } })
+    stopping.mockRestore()
+    await f.idle()
+    expect(f.operations[0].getCalls().sendMessage).toEqual([])
+    expect((await f.store.read(account)).conversations[0]).toMatchObject({ nativeSessionId: null, receipts: [], activeTurnId: null })
+    f.hasForwarded.mockReturnValue(true)
+    expect(await f.send(id, 'second')).toMatchObject({ ok: true })
+    expect(f.resumedIds).toEqual([null, null])
+  })
+
+  it('lets go at once when stopped while the key is still being looked up', async () => {
+    const f = fixture()
+    const id = await f.create()
+    f.hasForwarded.mockReturnValue(false)
+    f.beginTurn.mockImplementationOnce(() => new Promise(() => {}))
+    const sending = f.send(id)
+    await vi.waitFor(() => expect(f.beginTurn).toHaveBeenCalled())
+    take(await f.chat.stopTurn({ conversationId: id }))
+    expect(await sending).toMatchObject({ ok: false })
+    expect(await f.send(id)).toMatchObject({ ok: true })
+  })
+
+  it('does not send a message that was stopped while the last tool was still being put away', async () => {
+    const f = fixture({ defaultScript: { deltas: ['好'], completionText: '好' }, closeDelayMs: 300 })
+    const id = await f.create()
+    let next: ReturnType<typeof f.chat.submitTurn> | undefined
+    let stopped: ReturnType<typeof f.chat.stopTurn> | undefined
+    f.chat.subscribe(event => {
+      if (event.type !== 'turn-completed' || next) return
+      next = f.chat.submitTurn(f.input(id, 'second'), 'home')
+      stopped = new Promise(resolve => setTimeout(resolve, 20)).then(() => f.chat.stopTurn({ conversationId: id }))
+    })
+    expect(await f.send(id)).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(stopped).toBeDefined())
+    expect(await stopped).toMatchObject({ ok: true })
+    expect(await next).toMatchObject({ outcome: 'not-sent' })
+    await f.idle()
+    expect(f.operations.flatMap(operation => operation.getCalls().sendMessage)).toHaveLength(1)
+    // Its number was never used, so the customer may send the same draft after all.
+    expect(await f.send(id, 'second')).toMatchObject({ ok: true })
+  })
+
+  it('takes the next message as soon as the answer is complete on screen', async () => {
+    const f = fixture({ defaultScript: { deltas: ['好'], completionText: '好' } })
+    const id = await f.create()
+    let next: Promise<unknown> | undefined
+    f.chat.subscribe(event => {
+      if (event.type === 'turn-completed' && !next) next = f.send(id, 'second')
+    })
+    expect(await f.send(id)).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(next).toBeDefined())
+    expect(await next).toMatchObject({ ok: true })
+    await f.idle()
+    expect((await f.read(id)).messages.filter(message => message.role === 'assistant')).toHaveLength(2)
   })
 })

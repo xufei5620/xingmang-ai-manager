@@ -87,12 +87,24 @@ export interface UnfinishedRestartWorkPrompt {
   buttons: [string, string]
 }
 
+/** 1.0 各领域报上来还在做的活（bootstrap/ui-domains）。同一种写成一句，数加在一起。 */
+export interface UnfinishedDomainWork {
+  readonly label: string
+  readonly count: number
+}
+
+function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
+  const counts = new Map<string, number>()
+  for (const { label, count } of work) counts.set(label, (counts.get(label) ?? 0) + count)
+  return [...counts].map(([label, count]) => `${label}还有 ${count} 项未完成`)
+}
+
 /** 重启装更新前那一问（D10）。一样都没在跑时返回 null，不问。 */
-export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRestartWork>): UnfinishedRestartWorkPrompt | null {
+export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: Iterable<UnfinishedDomainWork> = []): UnfinishedRestartWorkPrompt | null {
   const present = new Set(running)
   const listed = unfinishedRestartWorkPhrases.filter(([kind]) => present.has(kind))
-  if (listed.length === 0) return null
-  const phrases = listed.map(([, phrase]) => phrase)
+  const phrases = [...listed.map(([, phrase]) => phrase), ...describeDomainWork(domainWork)]
+  if (phrases.length === 0) return null
   const last = phrases[phrases.length - 1]
   const sentence = phrases.length === 1 ? last : `${phrases.slice(0, -1).join('，')}，或${last}`
   return {
@@ -176,7 +188,16 @@ export interface ChatReplyQuitPrompt {
  * 出图时退出同样会中断、钱可能已经扣了，所以字里带上出图和扣费，跟重启那一问说法一致
  * （yoyo 2026-12-09 同意「退出提示补出图」）。
  */
-export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>): ChatReplyQuitPrompt | null {
+export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: Iterable<UnfinishedDomainWork> = []): ChatReplyQuitPrompt | null {
+  const others = describeDomainWork(domainWork).join('，')
+  const prompt = buildRendererQuitPrompt(running)
+  if (!others) return prompt
+  // 一次只弹一个框：对话那句后面接着说，点「仍然退出」就是都停。
+  if (prompt) return { ...prompt, message: `${prompt.message}\n${others}，也会一起停止。` }
+  return { message: `${others}，现在退出将停止，可能已产生扣费。`, buttons: ['等待完成', '仍然退出'] }
+}
+
+function buildRendererQuitPrompt(running: Iterable<UnfinishedRestartWork>): ChatReplyQuitPrompt | null {
   const present = new Set(running)
   if (present.has('chat')) return { message: '对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。', buttons: ['等待完成', '仍然退出'] }
   // 视频剪辑画分镜图：主进程跟着关，图收不回来，所以写「中止」（yoyo 2026-12-09 同意「分镜图也问」）。

@@ -8,7 +8,7 @@ import type {
   ChatProviderOption,
   ChatProviderOptionsSnapshot,
   ChatUpdateDefaultsInput,
-} from './service-contract'
+} from '../ui-bridge/core/chat-contract'
 import type { ServicePreferences, ServiceProviderId } from './service-model'
 import {
   isInteractionMode,

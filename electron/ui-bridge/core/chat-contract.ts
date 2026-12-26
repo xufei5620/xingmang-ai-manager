@@ -1,39 +1,5 @@
-// Temporary local declarations while M1-26a is integrating the frozen contract.
-export type UiSiteId = 'xm' | 'api'
-
-export type UiPlatformId = 'windows' | 'macos' | 'linux'
-
-export type UiAccountLease = { readonly siteId: UiSiteId; readonly userId: number; readonly sessionRevision: number }
-
-export type UiClock = () => Date
-
-export type UiActionHint =
-  | 'sign-in'
-  | 'topup'
-  | 'install-tool'
-  | 'configure-tool'
-  | 'choose-other-payment'
-  | 'retry'
-  | 'continue'
-  | 'none'
-
-export interface UiDomainError<TCode extends string = string> {
-  readonly code: TCode
-  /** 仅返回给客户看得懂的中文原因，严禁包含内部路径、堆栈、技术词或任何凭据。 */
-  readonly customerMessage: string
-  /** 仅表示换个时间或网络恢复后有可能成功，严禁据此自动重发；对话页给出「继续」还是「重试」按钮以该轮的 `hasProgress` 为准。 */
-  readonly retryable: boolean
-  readonly actionHint?: UiActionHint
-}
-
-export type UiResult<TData, TCode extends string = string> =
-  | { readonly ok: true; readonly data: TData }
-  | { readonly ok: false; readonly error: UiDomainError<TCode> }
-
-export type UiUnsubscribe = () => void
-
-export type UiSupportLevel = 'supported' | 'unsupported' | 'unverified' | 'partial'
-
+// 不要改这里。这一份抄自 xingmang/core/chat-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
+import type { UiAccountLease, UiDomainError, UiPlatformId, UiResult, UiSiteId, UiSupportLevel, UiUnsubscribe } from './common'
 
 /**
  * 原生对话可选权限档位（与底层工作台能力一一对应，具体支持子集由各工具在运行时返回）。
@@ -585,6 +551,8 @@ export type ChatApprovalShowCommandReason =
   | { readonly code: 'requires-elevation' }
   | { readonly code: 'outside-project-folder' }
   | { readonly code: 'ambiguous-delete' }
+  /** 看不出这条命令会做什么：直接展开命令原文，不加标签也行。 */
+  | { readonly code: 'unrecognized-command' }
 
 export interface ChatApprovalDetails {
   readonly kind: ChatApprovalKind
@@ -870,8 +838,14 @@ export interface ChatUpdateConversationOptionsInput {
 }
 
 export interface ChatSendMessageInput {
-  readonly clientRequestId: string
   readonly conversationId: string
+  /**
+   * 这一条的发送编号：1 到 64 个字符，只许字母、数字和 `-`，页面用 `crypto.randomUUID()` 生成。
+   * 编号跟着输入框里那份草稿走，没收到「已接受」之前再点发送还用同一个；改过正文、附件、选项，或点「重试」「继续」才换新的。
+   * 同一个对话里编号相同、内容也相同时不再发，返回当时那一轮；编号相同、内容不同返回 `INVALID_INPUT`；
+   * 说不准上一次有没有送到时返回 `BACKEND_GUARD_BLOCKED`，由客户先核对对话内容，不自动再发。
+   */
+  readonly clientRequestId: string
   readonly text: string
   /** 界面选中的技能标识列表（不带前缀，由后端按工具规则转换发送写法）。 */
   readonly skillIds?: readonly string[]

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { UiAccountLease } from '../service-contract'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { take } from '../service-scope'
 import { createFakeHostedChatPort } from './fake.test-support'
 import type { HostedChatEvent } from './types'

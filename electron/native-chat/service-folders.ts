@@ -5,9 +5,8 @@ import { isRecord } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { ensureSafeDataDirectory, findReparseComponent } from '../safe-local-data'
-import type {
-  ChatDomainService, ChatErrorCode, ChatProjectFolderRef, UiAccountLease, UiResult,
-} from './service-contract'
+import type { ChatDomainService, ChatErrorCode, ChatProjectFolderRef } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { nativeChatIndexLimits } from './service-index-codec'
 import type { IndexedConversation, NativeChatIndexStore } from './service-model'
 

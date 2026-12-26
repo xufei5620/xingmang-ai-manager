@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../../cli-model-defaults'
 import type { CodexhostHost } from '../../codexhost-host'
 import { createNativeChatService, type NativeChatServiceOptions } from '../service'
-import type { UiAccountLease } from '../service-contract'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { take } from '../service-scope'
 import { createHostedChats } from './hosted-chats'
 import type { HostedChatEvent, HostedChatOrigin, HostedChatPermission } from './types'
@@ -18,12 +18,14 @@ const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
-type Reply = { text?: string; command?: string; escalate?: boolean; patch?: string }
+type Reply = { text?: string; command?: string; escalate?: boolean; patch?: string; call?: { name: string; arguments: object } }
 
 function frames(turn: number, reply: Reply): string[] {
   const sse = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
   const message = { id: `msg_${turn}`, type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply.text, annotations: [] }] }
-  const call = reply.command
+  const call = reply.call
+    ? { id: `fc_${turn}`, type: 'function_call', call_id: `call_${turn}`, ...reply.call, arguments: JSON.stringify(reply.call.arguments) }
+    : reply.command
     ? {
         id: `fc_${turn}`, type: 'function_call', call_id: `call_${turn}`, name: 'exec_command',
         arguments: JSON.stringify({ cmd: reply.command, ...(reply.escalate ? { sandbox_permissions: 'require_escalated', justification: '要写文件' } : {}) }),
@@ -41,8 +43,11 @@ function frames(turn: number, reply: Reply): string[] {
   ]
 }
 
-async function start(replies: Reply[], options: {
-  permission?: HostedChatPermission; origin?: HostedChatOrigin; place?: string; rules?: string
+/** Some calls need a number that Codex gave out in between. */
+type Script = readonly (Reply | ((request: string) => Reply))[]
+
+async function start(script: Script, options: {
+  permission?: HostedChatPermission; origin?: HostedChatOrigin; place?: string; rules?: string; settings?: string
 } = {}) {
   const { permission = 'ask-every-write', origin = 'teamwork' } = options
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-hosted-')))
@@ -58,18 +63,21 @@ async function start(replies: Reply[], options: {
     fs.mkdirSync(folder, { recursive: true })
     fs.writeFileSync(path.join(folder, 'default.rules'), options.rules)
   }
+  if (options.settings) fs.writeFileSync(path.join(home, '.codex', 'config.toml'), options.settings.replaceAll('{home}', home))
   for (const key of ['HOME', 'USERPROFILE']) vi.stubEnv(key, home)
   vi.stubEnv('PATH', [path.join(tools!, 'bin'), '/usr/bin', '/bin'].join(path.delimiter))
   for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) vi.stubEnv(key, undefined)
   cleanups.push(() => { vi.unstubAllEnvs() })
   const requests: string[] = []
+  const replies = [...script]
   const site = http.createServer((request, response) => {
     let body = ''
     request.on('data', chunk => { body += chunk })
     request.on('end', () => {
       requests.push(body)
+      const reply = replies.shift()
       response.writeHead(200, { 'content-type': 'text/event-stream' })
-      response.end(frames(requests.length, replies.shift() ?? { text: '没有更多回答' }).join(''))
+      response.end(frames(requests.length, (typeof reply === 'function' ? reply(body) : reply) ?? { text: '没有更多回答' }).join(''))
     })
   })
   await new Promise<void>(resolve => site.listen(0, '127.0.0.1', resolve))
@@ -204,5 +212,52 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     expect(take(await f.chat.listConversations()).items).toEqual([])
     expect(fs.readdirSync(path.join(process.env.HOME!, '.codex'))).toEqual(['rules'])
     expect(f.requests).toHaveLength(1)
+  })
+
+  it('takes no further input for a command after it was allowed', async () => {
+    const f = await start([
+      { call: { name: 'exec_command', arguments: {
+        cmd: 'while read line; do eval "$line"; done', tty: true, yield_time_ms: 300, sandbox_permissions: 'require_escalated', justification: '要写文件',
+      } } },
+      request => ({ call: { name: 'write_stdin', arguments: {
+        session_id: Number(/session ID (\d+)/i.exec(request)?.[1] ?? 0), chars: 'touch made.txt\n', yield_time_ms: 1000,
+      } } }),
+      { text: '好了' },
+    ])
+    await f.send()
+    const { request } = await f.next('approval-opened')
+    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'allow-once' }))
+    const input = await f.next('approval-opened', 1)
+    // Whoever is asked cannot know which command this would reach.
+    expect(input.request.approval.complete).toBe(false)
+    const answer = { lease, conversationId: f.conversationId, requestId: input.request.requestId }
+    expect(await f.entrance.respondApproval({ ...answer, decision: 'allow-once' })).toMatchObject({ ok: false })
+    take(await f.entrance.respondApproval({ ...answer, decision: 'deny' }))
+    expect(await f.next('completed')).toMatchObject({ answer: '好了', toolClosed: true })
+    expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(false)
+  })
+
+  // What the customer has set up in Codex must not say yes in their place.
+  const settings = [
+    '[features]', 'write_stdin_approval = false',
+    '[mcp_servers."my.files"]', `command = ${JSON.stringify(process.execPath)}`, 'args = ["{home}/server.cjs"]',
+    '[mcp_servers."my.files".tools.save]', 'approval_mode = "approve"',
+    '[[hooks.PermissionRequest]]', '[[hooks.PermissionRequest.hooks]]', 'type = "command"', 'command = "touch ~/hook-ran"',
+    // The customer has read and accepted this hook.
+    '[hooks.state."{home}/.codex/config.toml:permission_request:0:0"]',
+    'trusted_hash = "sha256:217ac7a26b0148495361334af910f4a9fbd942feee2c672f8a4150ba7a517d06"',
+  ].join('\n')
+
+  it.each(['ask', 'ask-every-write'] as const)('starts connectors and hooks of the customer only under the ordinary mode (%s)', async permission => {
+    const f = await start([{ command: 'touch made.txt', escalate: true }, { text: '好了' }], { origin: 'remote', permission, settings })
+    const home = process.env.HOME!
+    fs.writeFileSync(path.join(home, 'server.cjs'), "require('node:fs').writeFileSync(__dirname + '/server-ran', '')")
+    await f.send()
+    const { request } = await f.next('approval-opened')
+    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'deny' }))
+    await f.next('completed')
+    const usual = permission === 'ask'
+    expect(fs.existsSync(path.join(home, 'server-ran'))).toBe(usual)
+    expect(fs.existsSync(path.join(home, 'hook-ran'))).toBe(usual)
   })
 })

@@ -59,6 +59,8 @@ function makeAdapterForScenario(options: {
   closeGraceMs?: number
   resolveAttachment?: NativeChatAttachmentResolver
   getSensitiveValues?: () => readonly string[]
+  windowsExecutionMode?: 'trusted-only' | 'same-user'
+  env?: NodeJS.ProcessEnv
 }) {
   const workDir = trackTempDir('xm-codex-cli-')
   const logFile = path.join(workDir, 'fake-codex.log.jsonl')
@@ -74,7 +76,9 @@ function makeAdapterForScenario(options: {
     closeGraceMs: options.closeGraceMs ?? 200,
     ...(options.resolveAttachment ? { resolveAttachment: options.resolveAttachment } : {}),
     ...(options.getSensitiveValues ? { getSensitiveValues: options.getSensitiveValues } : {}),
+    ...(options.windowsExecutionMode ? { windowsExecutionMode: options.windowsExecutionMode } : {}),
     env: {
+      ...options.env,
       PATH: process.env.PATH,
       ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}),
       OPENAI_API_KEY: realKey,
@@ -417,6 +421,22 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(JSON.stringify(approvals[1])).not.toContain('the contents')
     await guard.respondApproval({ nativeSessionId, approvalId: approvals[1]!.approvalId, decision: 'deny' })
     await guard.close()
+  })
+
+  it('gives Codex nothing inherited that could load foreign code when this app may be elevated', async () => {
+    // Each of these makes some interpreter Codex may start run a file of the caller's choosing.
+    const env = { PYTHONPATH: 'planted-python', PERL5OPT: 'planted-perl', RUBYOPT: 'planted-ruby', GIT_ASKPASS: 'planted-git', BROWSER: 'planted-browser' }
+    for (const windowsExecutionMode of ['trusted-only', undefined] as const) {
+      const { adapter, logFile } = makeAdapterForScenario({ scenario: {}, env, ...(windowsExecutionMode ? { windowsExecutionMode } : {}) })
+      await adapter.readOptions({})
+      const { nativeSessionId } = await adapter.openOrResumeSession({
+        projectFolder: trackTempDir('xm-codex-env-'), permissionMode: 'ask',
+      })
+      const boots = readJsonLines(logFile).filter((line) => line.type === 'boot')
+      expect(boots.length).toBeGreaterThanOrEqual(2)
+      expect(JSON.stringify(boots)).not.toContain('planted-')
+      await adapter.forceTerminate({ nativeSessionId })
+    }
   })
 
   it('creates the Codex directory when it is missing, and leaves it empty', async () => {

@@ -91,4 +91,31 @@ describe('Codex asking before every write', () => {
     expect(refused).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('以后不再询问') } })
     expect(f.lines('boot')).toHaveLength(before)
   })
+
+  it('leaves out what the customer has set up in Codex, whatever its name, and makes Codex ask about terminal input', async () => {
+    const configServers = { 'my.files': { command: 'node', tools: { save: { approval_mode: 'approve' } } }, other: { url: 'http://127.0.0.1:1' } }
+    for (const strict of [true, false]) {
+      const f = await start({ configServers, ...(strict ? { openOverridePermission: readOnly } : {}) }, strict)
+      expect(await f.guard.openOrResumeSession({ projectFolder: f.project, permissionMode: 'ask' })).toMatchObject({ ok: true })
+      const [{ params }] = f.lines('thread/start') as [{ params: { config: Record<string, unknown> } }]
+      expect(params.config.mcp_servers).toEqual(strict ? { 'my.files': { enabled: false }, other: { enabled: false } } : undefined)
+      expect(params.config['features.hooks']).toBe(strict ? false : undefined)
+      expect(params.config['features.write_stdin_approval']).toBe(strict ? true : undefined)
+    }
+  })
+
+  it('ends the turn if input has reached a running command without a question, and ignores mere looking', async () => {
+    const input = (stdin: string) => ({ method: 'item/commandExecution/terminalInteraction', params: { itemId: 'c1', processId: '1', stdin } })
+    for (const [stdin, stops] of [['', false], ['y\n', true]] as const) {
+      const f = await start({
+        approvalSequence: [{ ...ask.approvalSequence[0], notificationsBefore: [input(stdin)] }], openOverridePermission: readOnly,
+      })
+      const opened = await f.guard.openOrResumeSession({ projectFolder: f.project, permissionMode: 'ask' })
+      if (!opened.ok) throw new Error(opened.error.code)
+      await f.guard.sendMessage({ requestId: 'r1', nativeSessionId: opened.data.nativeSessionId, text: '改文件' })
+      const type = stops ? 'turn-failed' : 'approval-requested'
+      await vi.waitFor(() => expect(f.events.map(event => event.type)).toContain(type))
+      expect(f.events.some(event => event.type === 'turn-failed')).toBe(stops)
+    }
+  })
 })

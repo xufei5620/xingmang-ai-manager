@@ -1,8 +1,8 @@
 import type {
   ChatContextUsage, ChatErrorCode, ChatInteractiveRequest, ChatMessageRecord, ChatPermissionMode,
-  ChatPermissionPromptRequest, ChatProviderCatalogSnapshot, ChatProviderOptionsSnapshot, ChatQuestionPromptRequest,
-  ChatTurnStopReason, UiAccountLease, UiDomainError, UiResult,
-} from '../service-contract'
+  ChatPermissionPromptRequest, ChatProviderCatalogSnapshot, ChatProviderOptionsSnapshot, ChatQuestionPromptRequest, ChatTurnStopReason,
+} from '../../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiDomainError, UiResult } from '../../ui-bridge/core/common'
 
 /**
  * The entrance for features of the main process that hold conversations of
@@ -21,6 +21,8 @@ export type HostedChatProviderId = 'dsh' | 'codex' | 'claude'
  * `ask-every-write` lets the tool read, and asks before every single write or
  * command. It exists because the `ask` of Codex writes inside the project
  * without asking. The other two providers already behave that way under `ask`.
+ * For Codex the customer's connectors and hooks are left out for the turn, and
+ * a command cannot be given further input after it was allowed.
  */
 export type HostedChatPermission = 'ask-every-write' | ChatPermissionMode
 
@@ -82,7 +84,11 @@ export type HostedChatSendResult =
 
 export interface HostedChatStopResult {
   readonly stoppedTurnId: string | null
-  /** Only `true` proves that the tool can no longer touch a file. */
+  /**
+   * Without `true` the tool may still be writing. With it, the tool and what it
+   * runs are gone, except on Windows for a program that an allowed command has
+   * left behind before it ended. So look at the files again before relying on them.
+   */
   readonly toolClosed: boolean
 }
 
@@ -187,7 +193,11 @@ export interface HostedChats {
   /** Everything that runs, the home page included, for the reminder before quitting or changing the account. */
   getActiveTurnCount(): number
   quiesce(): Promise<void>
-  accountSwitched(): Promise<void>
+  /**
+   * Pass what `accountSwitched` of the home page's service returned: nobody may
+   * hear of the new account before its half is ready as well.
+   */
+  accountSwitched(homeSwitched: Promise<void>): Promise<void>
   toolsChanged(): Promise<void>
   dispose(): Promise<void>
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type { ChatInteractiveRequest, ChatPermissionPromptRequest, ChatQuestionItem, UiAccountLease } from '../service-contract'
+import type { ChatInteractiveRequest, ChatPermissionPromptRequest, ChatQuestionItem } from '../../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { failure } from '../service-scope'
 import type {
   HostedChatError, HostedChatEvent, HostedChatOpenInput, HostedChatOrigin, HostedChatPort, HostedChatResult,

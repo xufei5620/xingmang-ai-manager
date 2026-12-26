@@ -15,6 +15,7 @@ import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
 import { ensureSafeDataDirectory } from '../../safe-local-data'
 import type { ResolvedCliCommand } from '../../tool-installation'
+import type { WindowsCliExecutionMode } from '../../windows-elevation'
 import {
   isSupportedNativeChatImageMime,
   validateTrustedAttachmentLocalPath,
@@ -145,6 +146,8 @@ export interface CodexNativeChatAdapterOptions {
   readonly userHome?: string
   readonly isPackaged?: boolean
   readonly platform?: NodeJS.Platform
+  /** With `trusted-only` this app may be elevated: nothing inherited may steer the child (I2). */
+  readonly windowsExecutionMode?: WindowsCliExecutionMode
   readonly spawnProcess?: SpawnAppServerProcess
   readonly resolveWindowsSystemExecutable?: (fileName: string) => string
   readonly detachedProcessGroup?: boolean
@@ -334,6 +337,28 @@ function buildThreadConfigOverrides(): Record<string, unknown> {
     'features.goals': false,
     'sandbox_workspace_write.network_access': false,
     'sandbox_workspace_write.writable_roots': [],
+  }
+}
+
+/**
+ * What of the customer's own settings could act without a question. A hook can
+ * answer for them, a connector tool may call itself harmless, and a command
+ * that keeps running takes further input under the first approval. The
+ * connectors are only known by name after Codex has put its settings together.
+ */
+async function buildAskEveryWriteOverrides(
+  client: CodexAppServerClient, cwd: string, request: { readonly timeoutMs: number; readonly signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const reply = await client.request('config/read', { includeLayers: false, cwd }, request)
+  if (!isRecord(reply) || !isRecord(reply.config)) {
+    throw new NativeChatAdapterError('PROVIDER_RESPONSE_FAILED', 'Codex did not report its settings')
+  }
+  const servers = isRecord(reply.config.mcp_servers) ? Object.keys(reply.config.mcp_servers) : []
+  return {
+    'features.hooks': false,
+    'features.write_stdin_approval': true,
+    'features.skill_mcp_dependency_install': false,
+    ...(servers.length ? { mcp_servers: Object.fromEntries(servers.map(name => [name, { enabled: false }])) } : {}),
   }
 }
 
@@ -808,9 +833,17 @@ function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
 
 // The contents stay out of the approval: they are not what is being asked, and
 // a long patch would otherwise count as a request that cannot be read in full.
-function readFileChangeTargets(changes: unknown): unknown {
-  if (!Array.isArray(changes)) return null
-  return changes.map((change) => isRecord(change) ? { path: change.path, kind: change.kind } : null)
+// They are the only thing left out. Any other field must reach the service,
+// which refuses what it does not know.
+function readFileChangeTargets(item: Record<string, unknown>): unknown {
+  // The two times are sent by the real 0.177.4, though its published types leave them out.
+  const known = ['id', 'type', 'status', 'changes', 'startedAtMs', 'completedAtMs']
+  if (!Array.isArray(item.changes) || Object.keys(item).some((key) => !known.includes(key))) return null
+  return item.changes.map((change) => {
+    if (!isRecord(change)) return null
+    const { diff: _contents, ...target } = change
+    return target
+  })
 }
 
 export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOptions): CodexNativeChatAdapter {
@@ -820,6 +853,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
   const platform = options.platform ?? process.platform
   const askBeforeEveryWrite = options.askBeforeEveryWrite === true
+  const trustedOnly = (options.windowsExecutionMode ?? 'trusted-only') === 'trusted-only'
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   const initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS
   const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
@@ -1083,6 +1117,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         codexHome: homeCtx.codexHome,
         loopbackToken: gateway.token,
         platform,
+        trustedOnly,
       })
       client = new CodexAppServerClient({
         spawn: () =>
@@ -1372,6 +1407,17 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       return
     }
 
+    // Input for a running command can only be refused, so what got through was
+    // never asked about. Another version of Codex may not ask at all.
+    if (
+      askBeforeEveryWrite && method === 'item/commandExecution/terminalInteraction' && params.stdin !== ''
+      && session.activeTurn && !session.activeTurn.settled
+    ) {
+      logEvent('warn', 'codex.adapter.unasked-terminal-input', { nativeSessionId: session.nativeSessionId })
+      failTurnForPermissionMismatch(session, session.activeTurn, 'ask', readNonEmptyString(params.turnId))
+      return
+    }
+
     if (method === 'thread/settings/updated') {
       const settingsObj = isRecord(params.threadSettings)
         ? params.threadSettings
@@ -1546,7 +1592,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           arguments: redactAnyForContext({ command: item.command, cwd: item.cwd }, session),
         }, session)
       } else if (itemType === 'fileChange') {
-        turn.fileChanges.set(itemId, readFileChangeTargets(item.changes))
+        turn.fileChanges.set(itemId, readFileChangeTargets(item))
         emitAdapterEvent({
           type: 'action-started',
           nativeSessionId: session.nativeSessionId,
@@ -2129,6 +2175,12 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       const isResume = requestedThreadId !== null
       const approvalPolicy = toCodexApprovalPolicy(requestedPermission)
       const sandbox = toCodexThreadSandbox(requestedPermission, askBeforeEveryWrite)
+      const config = {
+        ...buildThreadConfigOverrides(),
+        ...(askBeforeEveryWrite ? await buildAskEveryWriteOverrides(client, params.input.projectFolder, {
+          timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal,
+        }) : {}),
+      }
 
       let openReplyRaw: unknown
       if (isResume) {
@@ -2141,7 +2193,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               approvalsReviewer: 'user',
               sandbox,
               ...(params.input.modelId ? { model: params.input.modelId } : {}),
-              config: buildThreadConfigOverrides(),
+              config,
             },
             { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
           )
@@ -2188,7 +2240,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
             approvalPolicy,
             approvalsReviewer: 'user',
             sandbox,
-            config: buildThreadConfigOverrides(),
+            config,
           },
           { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
         )
@@ -2332,6 +2384,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       codexHome: homeCtx.codexHome,
       loopbackToken: gateway.token,
       platform,
+      trustedOnly,
     })
 
     const requestedThreadId = readNonEmptyString(input.nativeSessionId)

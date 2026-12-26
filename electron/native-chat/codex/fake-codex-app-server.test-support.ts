@@ -15,6 +15,7 @@ export interface FakeCodexScenario {
   readonly configModel?: string
   readonly configEffort?: string
   readonly configContextWindow?: number
+  readonly configServers?: Record<string, object>
   readonly resumeExpectedProvider?: string
   readonly resumeCwd?: string | null
   readonly omitResumeModel?: boolean
@@ -198,6 +199,7 @@ rl.on('line', async (line) => {
         config: {
           ...(scenario.configModel ? { model: scenario.configModel } : {}),
           ...(scenario.configEffort ? { model_reasoning_effort: scenario.configEffort } : {}),
+          ...(scenario.configServers ? { mcp_servers: scenario.configServers } : {}),
           ...(scenario.configContextWindow ? { model_context_window: scenario.configContextWindow } : {}),
         },
       },

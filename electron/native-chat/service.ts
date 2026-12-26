@@ -4,8 +4,8 @@ import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
   ChatDomainService, ChatInteractiveResponseInput, ChatInteractiveResponseResult, ChatProjectFolderRef, ChatSendMessageInput,
-  UiAccountLease,
-} from './service-contract'
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, createConversations, type ChatRoom } from './service-conversations'
 import { createNativeChatFolders } from './service-folders'
 import { createNativeChatIndexStore } from './service-index'
@@ -23,10 +23,11 @@ export interface NativeChatHostedAccess {
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
-  respond(input: ChatInteractiveResponseInput, reason?: string): Promise<ChatResult<ChatInteractiveResponseResult>>
-  halt(conversationId: string): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
-  /** `null` if none has been given in full while this app was running. */
-  latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | null>>
+  respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
+  /** Both act only on a turn that the same origin has asked for. */
+  halt(conversationId: string, origin: NativeChatTurnOrigin): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
+  /** `unreadable`: there may be one from before this app was started, which only the tool still has. */
+  latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | 'none' | 'unreadable'>>
 }
 
 export interface NativeChatService extends ChatDomainService {
@@ -144,11 +145,14 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)
     }),
-    halt: id => scope.scoped(async () => {
+    halt: (id, origin) => scope.scoped(async () => {
       room(id)
-      return turns.halt(id)
+      return turns.halt(id, origin)
     }),
-    latestAnswer: id => scope.scoped(async () => room(id).answer ?? null),
+    latestAnswer: id => scope.scoped(async () => {
+      const { answer, earlierTurns } = room(id)
+      return answer ?? (earlierTurns ? 'unreadable' : 'none')
+    }),
   }
 
   let transition = 0

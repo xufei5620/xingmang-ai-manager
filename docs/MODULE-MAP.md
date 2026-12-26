@@ -19,12 +19,13 @@
 
 **进程入口不是 `main.ts`。** `package.json` 的 `main` 指向 `dist-electron/platform/entry.js`，所以入口是 `electron/platform/entry.ts`，它按顺序分流：Linux 和 Mac 上以 root 运行就拒绝（`linux-launch-guard.ts`、`macos-launch-guard.ts`）→ 卸载清理模式（`uninstall-cleanup-entry.ts`）→ 加速辅助进程模式（`acceleration-worker-entry.ts`）→ 都不是才进 `platform/desktop-entry.ts`，装好 renderer-v2 的平台层后 `require('../main')`。`main.ts` 是装配中心：建窗口、注册协议、把各个服务接起来。
 
-**跨进程通道有三套，各自一组「契约 + preload + 注册」**（AGENTS.md T1、I4、I7）：
+**跨进程通道有四套，各自一组「契约 + preload + 注册」**（AGENTS.md T1、I4、I7）：
 
 | 哪一套 | 契约（真相源） | preload（有意重复的字面量通道表） | 注册与校验 | 渲染层拿到的 |
 |---|---|---|---|---|
-| 主窗口业务 | `ipc-contract.ts` | `preload.ts` | `ipc.ts` 组装、处理器按域在 `ipc/handlers/`，都经 `registerTrustedHandler` | `window.xingmang` |
-| 主窗口系统设置与通知（只在新界面安装） | `platform/contract.ts` | `platform/preload.ts` | `platform/ipc.ts`，`assertPlatformOwner` 只放行主窗口主框架 | `window.xingmangPlatform` |
+| 主窗口业务（经典界面） | `ipc-contract.ts` | `preload.ts` | `ipc.ts` 组装、处理器按域在 `ipc/handlers/`，经 `ipc/trusted-handler.ts` 的 `registerTrustedHandler` | `window.xingmang` |
+| 主窗口系统设置与通知（仅经典 `renderer-v2` 安装） | `platform/contract.ts` | `platform/preload.ts` | `platform/ipc.ts`，`assertPlatformOwner` 只放行主窗口主框架 | `window.xingmangPlatform` |
+| 1.0 新界面隔离桥（仅 `1.0` 安装） | `ui-bridge/contract.ts` | `ui-bridge/preload.ts` | `ui-bridge/register.ts`，共用 `ipc/trusted-handler.ts`，只放行主窗口主框架，配合 `ui-bridge/policy.ts` 与 `validators.ts` | `window.xingmangUi` |
 | 画布窗口 | `canvas-contract.ts` | `canvas-preload.ts` | `canvas-window.ts`，`assertTrustedCanvasSender` 只放行画布窗口 | `window.xingmangCanvasHost` |
 
 **两个账号站，每站两条线路**（详见 `main-account-route.md` 开头的对照表）：星芒账号 `solov`（`xm.solov.cc`，new-api，`new-api-client.ts`）和历史账号 `solov-api`（`api.solov.cc`，sub2api，`sub2api-*.ts`），由 `realm-account*.ts` 隔成两个账号域。线路1 是 CF 入口（设置值 `primary`），线路2 是洛杉矶直连（`direct`）。线路分两套：管理工具自己的请求走「应用线路」（`relay-route-controller.ts` + `relay-line-fetch.ts`，两个站都有）；写进 AI 工具配置的是「工具线路」（`tool-route-*.ts`，只有星芒账号有）。站点和线路地址只能来自 `relay-sites.ts`。

@@ -1,10 +1,17 @@
 import { redactSecretPatterns } from '../redaction-patterns'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
-  ChatContextUsage, ChatConversationDetail, ChatConversationSummary, ChatDomainService,
-  ChatInteractiveRequest, ChatMessageRecord, ChatProviderOptionsSnapshot,
-  ChatUpdateConversationOptionsInput, ChatUpdateDefaultsInput, UiAccountLease,
-} from './service-contract'
+  ChatContextUsage,
+  ChatConversationDetail,
+  ChatConversationSummary,
+  ChatDomainService,
+  ChatInteractiveRequest,
+  ChatMessageRecord,
+  ChatProviderOptionsSnapshot,
+  ChatUpdateConversationOptionsInput,
+  ChatUpdateDefaultsInput,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatFolders } from './service-folders'
 import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import { settleStaleTurn } from './service-receipts'
@@ -19,6 +26,8 @@ export interface ChatRoom {
   usage: ChatContextUsage
   /** The last answer that was given in full while this app was running. */
   answer?: { text: string; turnId: string }
+  /** Something was sent before this app was started. Its messages are not here. */
+  earlierTurns?: boolean
   live?: { stream: NativeChatStream; turnId: string; pending(): ChatInteractiveRequest | null; stopping: boolean }
   editing: boolean
   failed: boolean
@@ -153,7 +162,10 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
       scope.check(lease)
       let room = rooms.get(conversationId)
       if (!room) {
-        room = { record, messages: [], usage: { status: 'unknown', reason: 'before-first-reply' }, editing: false, failed: false }
+        room = {
+          record, messages: [], usage: { status: 'unknown', reason: 'before-first-reply' }, editing: false, failed: false,
+          earlierTurns: record.nativeSessionId !== null || record.receipts.length > 0,
+        }
         rooms.set(conversationId, room)
       }
       return room.record

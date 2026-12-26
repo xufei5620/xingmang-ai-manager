@@ -5,9 +5,8 @@ import type {
   ChatErrorCode,
   ChatMessageRecord,
   ChatTurnStopReason,
-  UiAccountLease,
-  UiDomainError,
-} from './service-contract'
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiDomainError } from '../ui-bridge/core/common'
 import type { ServiceProviderId } from './service-model'
 import { buildActivityMessage, buildStreamUsage, buildStreamUserMessage } from './service-stream-records'
 import { missingFinalText, takeStreamDelta } from './service-stream-text'
@@ -75,6 +74,11 @@ function markAwaiting(message: ChatMessageRecord, awaiting: boolean): ChatMessag
 
 // The service matches native sessions and request/turn IDs. They need not
 // equal the public turn ID. Only the local IDs below may reach the UI.
+// A provider that joins the messages of a turn puts line breaks between them.
+function withoutSpaces(text: string): string {
+  return text.replace(/\s+/g, '')
+}
+
 export function createNativeChatStream(options: NativeChatStreamOptions): NativeChatStream {
   const { conversationId, turnId, providerId, now } = options
   const sessionRevision = options.lease.sessionRevision
@@ -205,7 +209,9 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     } else if (state.open || unseen) {
       const segment = (state.open ? last : '') + unseen
       if (final.startsWith(segment) || !final.endsWith(segment)) append('assistant', missingFinalText(segment, final))
-    } else if (!final.endsWith(last) && !shown.endsWith(final)) {
+    } else if (final !== last && !shown.endsWith(final) && withoutSpaces(final) !== withoutSpaces(shown)) {
+      // Ending with the words shown before the last tool proves nothing: a new
+      // answer may simply finish with them.
       append('assistant', final)
     }
   }
