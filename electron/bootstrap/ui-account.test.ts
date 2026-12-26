@@ -3,6 +3,8 @@ import { NewApiTwoFactorRequiredError } from '../new-api-client'
 import { accountRealms } from '../realm-account'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 
+const savedId = '8'.repeat(64)
+
 function createFixture() {
   let userId: number | null = 7
   let revision = 1
@@ -19,7 +21,7 @@ function createFixture() {
   const switchSavedAccount = vi.fn(async (_id: string) => signIn())
   const realmAccounts = {
     switchSavedAccount,
-    listSavedAccounts: async () => [{ id: 's8', username: 'user-8', origin: accountRealms['xm-account'].origin, userId: 8, updatedAt: '2026-12-26T00:00:00.000Z' }],
+    listSavedAccounts: async () => [{ id: savedId, username: 'user-8', origin: accountRealms['xm-account'].origin, userId: 8, updatedAt: '2026-12-26T00:00:00.000Z' }],
     getSiteId: () => 'solov',
     assertReady: () => undefined,
     client: {
@@ -79,8 +81,8 @@ describe('1.0 account host', () => {
   it('hands the input on, so the account that was picked is the one switched to', async () => {
     const { host, switchSavedAccount, setNext, clearSkillSecrets } = createFixture()
     setNext(8)
-    await expect(host.service.switchSavedAccount({ savedAccountId: 's8' })).resolves.toMatchObject({ ok: true })
-    expect(switchSavedAccount).toHaveBeenCalledExactlyOnceWith('s8')
+    expect(await host.service.switchSavedAccount({ savedAccountId: savedId })).toMatchObject({ ok: true })
+    expect(switchSavedAccount).toHaveBeenCalledExactlyOnceWith(savedId)
     expect(clearSkillSecrets).toHaveBeenCalledOnce()
   })
 
