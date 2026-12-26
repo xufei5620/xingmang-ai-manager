@@ -1,0 +1,305 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { RemoteControlEvent } from '../ui-bridge/core/remote-control-contract'
+import { createRig, other, pairFeishu, take, xiaoming, type Rig } from './remote-control.test-support'
+import { createRemoteSystemLock } from './system-lock'
+
+let rig: Rig
+beforeEach(() => { rig = createRig() })
+afterEach(() => rig.cleanUp())
+
+async function channel(target = rig) {
+  return take(await target.remote.service.getSnapshot()).channels[0]
+}
+
+async function say(text: string): Promise<void> {
+  rig.feishu.say(text)
+  await rig.clock.settle()
+}
+
+describe('changing account', () => {
+  it('stops receiving, voids the cards, then stops the conversation', async () => {
+    await pairFeishu(rig)
+    await say('做一件事')
+    rig.chats.turn().askApproval()
+    await rig.clock.settle()
+    const [card] = rig.feishu.cards
+    const { stop } = rig.chats.port
+    const order: string[] = []
+    rig.chats.port.stop = async (input) => {
+      rig.feishu.press(card, 'accept')
+      await rig.clock.settle()
+      order.push(`stop:${rig.remote.hasOpenChannel()}:${rig.chats.responses.length}`)
+      return stop(input)
+    }
+    await rig.remote.leave()
+    await rig.clock.settle()
+    expect(order).toEqual(['stop:false:0'])
+    expect(card.outcome).toBe('第 1 条已作废。')
+    expect(rig.feishu.said().at(-1)).toContain('账号已退出或切换')
+    expect(rig.feishu.isRunning()).toBe(false)
+    expect(rig.chats.listenerCount()).toBe(0)
+  })
+
+  it('does not let the next account use, see or switch on the other one’s phone', async () => {
+    await pairFeishu(rig)
+    await rig.remote.leave()
+    rig.chats.changeLease(other)
+    await rig.remote.follow(other)
+    await rig.clock.settle()
+    const seen = await channel()
+    expect(seen).toMatchObject({ state: 'not-connected', boundPerson: null })
+    expect(seen.customerMessage).toContain('另一个账号')
+    expect(await rig.remote.service.setEnabled({ channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(await rig.remote.service.disconnect({ channel: 'feishu' })).toMatchObject({ ok: false })
+    expect(rig.feishu.starts).toBe(1)
+  })
+
+  it('drops the previous person when the next account connects the same app', async () => {
+    await pairFeishu(rig)
+    await rig.remote.leave()
+    rig.chats.changeLease(other)
+    await rig.remote.follow(other)
+    take(await rig.remote.service.connectFeishuManually({ appId: 'cli_sample1234', appSecret: 'SampleSecret123456' }))
+    await rig.clock.settle()
+    expect(await channel()).toMatchObject({ state: 'pairing', boundPerson: null })
+    rig.feishu.say('帮我做事')
+    await rig.clock.settle()
+    expect(rig.chats.sends).toHaveLength(0)
+    await rig.remote.leave()
+    rig.chats.changeLease({ ...xiaoming, sessionRevision: 3 })
+    await rig.remote.follow({ ...xiaoming, sessionRevision: 3 })
+    expect((await channel()).state).toBe('not-connected')
+  })
+
+  it('keeps each account’s settings and conversations apart', async () => {
+    await pairFeishu(rig)
+    take(await rig.remote.service.updatePreferences({ viewOnly: true, autoStart: true }))
+    await rig.remote.leave()
+    rig.chats.changeLease(other)
+    await rig.remote.follow(other)
+    expect(take(await rig.remote.service.getSnapshot()).preferences).toEqual({ notifyOnRequest: true, notifyOnComplete: true, viewOnly: false, autoStart: false })
+  })
+
+  it('refuses an action that was started under the previous account', async () => {
+    await pairFeishu(rig)
+    const pending = rig.remote.service.updatePreferences({ viewOnly: true })
+    await rig.remote.leave()
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+  })
+
+  it('writes and announces nothing when the account changes while Feishu is being asked', async () => {
+    await rig.remote.follow(xiaoming)
+    let answer: () => void = () => undefined
+    const slow = createRig({ directory: rig.directory, clock: rig.clock, chats: rig.chats }, { verifyFeishuCredential: () => new Promise((resolve) => { answer = resolve }) })
+    await slow.remote.follow(xiaoming)
+    const connecting = slow.remote.service.connectFeishuManually({ appId: 'cli_sample1234', appSecret: 'SampleSecret123456' })
+    await slow.clock.settle()
+    await slow.remote.leave()
+    const events: RemoteControlEvent[] = []
+    slow.remote.service.subscribe((event) => events.push(event))
+    answer()
+    expect((await connecting).ok).toBe(false)
+    await slow.clock.settle()
+    expect(events).toHaveLength(0)
+    expect(slow.feishu.starts).toBe(0)
+    expect(fs.existsSync(path.join(rig.directory, 'codex-remote', 'feishu.json'))).toBe(false)
+    await slow.remote.dispose()
+  })
+
+  it('keeps a running task when the same person only renews the login', async () => {
+    await pairFeishu(rig)
+    await say('做很久')
+    const renewed = { ...xiaoming, sessionRevision: 5 }
+    rig.chats.changeLease(renewed)
+    await rig.remote.follow(renewed)
+    expect(rig.feishu.isRunning()).toBe(true)
+    expect(rig.chats.stops).toHaveLength(0)
+    await say('停止')
+    expect(rig.chats.stops).toHaveLength(1)
+    await say('再做一件')
+    expect(rig.chats.sends.at(-1)?.lease).toEqual(renewed)
+    expect(rig.chats.resumed).toEqual(['conversation-1'])
+  })
+
+  it('opens again after a switch that did not go through', async () => {
+    await pairFeishu(rig)
+    await rig.remote.leave()
+    await rig.clock.settle()
+    const back = { ...xiaoming, sessionRevision: 6 }
+    await rig.remote.follow(back)
+    await rig.clock.settle()
+    expect((await channel()).state).toBe('connected')
+  })
+
+  it('tells the phone when the conversation service resets underneath it', async () => {
+    await pairFeishu(rig)
+    await say('做很久')
+    rig.chats.reset()
+    await rig.clock.settle()
+    expect(rig.feishu.said().at(-1)).toContain('任务已中断')
+    await say('再做一件')
+    expect(rig.chats.turns).toHaveLength(2)
+  })
+
+  it('closes everything after signing out and starts closed for whoever signs in next', async () => {
+    await pairFeishu(rig)
+    await rig.remote.follow(null)
+    await rig.clock.settle()
+    expect(rig.feishu.isRunning()).toBe(false)
+    expect(await rig.remote.service.getSnapshot()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    await rig.remote.follow(xiaoming)
+    expect((await channel()).state).toBe('off')
+  })
+})
+
+describe('starting with the app', () => {
+  it('opens by itself only when asked to', async () => {
+    await pairFeishu(rig)
+    await rig.remote.dispose()
+    const closed = rig.reopen()
+    await closed.remote.follow(xiaoming)
+    await closed.clock.settle()
+    expect((await channel(closed)).state).toBe('off')
+    take(await closed.remote.service.updatePreferences({ autoStart: true }))
+    await closed.remote.dispose()
+    const opened = rig.reopen()
+    await opened.remote.follow(xiaoming)
+    await opened.clock.settle()
+    expect((await channel(opened)).state).toBe('connected')
+    await opened.remote.dispose()
+  })
+
+  it('leaves a phone bound in the classic interface off until switched on here', async () => {
+    await pairFeishu(rig)
+    take(await rig.remote.service.updatePreferences({ autoStart: true }))
+    await rig.remote.dispose()
+    // 经典界面绑的：有凭据、有人，没记是哪个账号的。
+    const state = JSON.parse(await fs.promises.readFile(rig.stateFile, 'utf8')) as { owners: object }
+    state.owners = {}
+    await fs.promises.writeFile(rig.stateFile, JSON.stringify(state))
+    const again = rig.reopen()
+    await again.remote.follow(xiaoming)
+    await again.clock.settle()
+    expect(await channel(again)).toMatchObject({ state: 'off', boundPerson: { idTail: '7f3a' } })
+    take(await again.remote.service.setEnabled({ channel: 'feishu', enabled: true }))
+    await again.clock.settle()
+    expect((await channel(again)).state).toBe('connected')
+    await again.remote.dispose()
+  })
+
+  it('stays off and overwrites nothing when the settings cannot be read', async () => {
+    await pairFeishu(rig)
+    await rig.remote.dispose()
+    await fs.promises.writeFile(rig.stateFile, '{broken')
+    const again = rig.reopen()
+    await again.remote.follow(xiaoming)
+    await again.clock.settle()
+    const snapshot = take(await again.remote.service.getSnapshot())
+    expect(snapshot.preferences).toBeNull()
+    expect(again.feishu.starts).toBe(0)
+    expect(await again.remote.service.setEnabled({ channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    expect(await again.remote.service.updatePreferences({ autoStart: true })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    expect(await fs.promises.readFile(rig.stateFile, 'utf8')).toBe('{broken')
+    await again.remote.dispose()
+  })
+})
+
+describe('the classic remote and this one', () => {
+  it('lets only one of them hold the lock', () => {
+    const lock = createRemoteSystemLock()
+    expect(lock.acquire('classic')).toBe(true)
+    expect(lock.acquire('current')).toBe(false)
+    lock.release('current')
+    expect(lock.holder()).toBe('classic')
+    lock.release('classic')
+    expect(lock.acquire('current')).toBe(true)
+    expect(lock.acquire('current')).toBe(true)
+    expect(lock.acquire('classic')).toBe(false)
+  })
+
+  it('does not open while the classic one is on', async () => {
+    await pairFeishu(rig)
+    take(await rig.remote.service.setEnabled({ channel: 'feishu', enabled: false }))
+    expect(rig.lock.acquire('classic')).toBe(true)
+    expect(await rig.remote.service.setEnabled({ channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(take(await rig.remote.service.getSnapshot()).unavailableReason).toContain('经典界面')
+    expect(rig.feishu.starts).toBe(1)
+  })
+
+  it('holds the lock while on and gives it back when off', async () => {
+    await pairFeishu(rig)
+    expect(rig.lock.acquire('classic')).toBe(false)
+    await say('关闭遥控')
+    expect(rig.lock.holder()).toBeNull()
+  })
+})
+
+describe('where it may run', () => {
+  it('cannot be switched on when the computer does not allow it', async () => {
+    await pairFeishu(rig)
+    take(await rig.remote.service.setEnabled({ channel: 'feishu', enabled: false }))
+    rig.host.unavailable = '请先退出管理员模式'
+    expect(await rig.remote.service.setEnabled({ channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', customerMessage: '请先退出管理员模式' } })
+    expect(await rig.remote.service.startScan({ channel: 'weixin' })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(take(await rig.remote.service.getSnapshot()).unavailableReason).toBe('请先退出管理员模式')
+  })
+
+  it('closes at once when it is switched off for everyone', async () => {
+    await pairFeishu(rig)
+    await say('做很久')
+    rig.host.unavailable = '手机遥控暂时停用'
+    await rig.remote.availabilityChanged()
+    await rig.clock.settle()
+    expect(rig.feishu.isRunning()).toBe(false)
+    expect(rig.chats.stops).toHaveLength(1)
+  })
+
+  it('keeps the computer awake only while a phone can reach it', async () => {
+    await pairFeishu(rig)
+    expect(rig.awake.at(-1)).toBe(true)
+    rig.feishu.status({ state: 'needs-login', message: '请重新登录' })
+    expect(rig.awake.at(-1)).toBe(false)
+    rig.feishu.status({ state: 'connected' })
+    expect(rig.awake.at(-1)).toBe(true)
+    take(await rig.remote.service.setEnabled({ channel: 'feishu', enabled: false }))
+    expect(rig.awake.at(-1)).toBe(false)
+  })
+})
+
+describe('what the interface is told', () => {
+  it('numbers every snapshot upwards and names the login it belongs to', async () => {
+    const events: RemoteControlEvent[] = []
+    rig.remote.service.subscribe((event) => events.push(event))
+    await pairFeishu(rig)
+    const revisions = events.flatMap((event) => (event.type === 'snapshot-changed' ? [event.snapshot.revision] : []))
+    expect(revisions.length).toBeGreaterThan(2)
+    expect([...revisions].sort((left, right) => left - right)).toEqual(revisions)
+    expect(new Set(revisions).size).toBe(revisions.length)
+    expect(events.every(({ sessionRevision }) => sessionRevision === xiaoming.sessionRevision)).toBe(true)
+  })
+})
+
+describe('quitting', () => {
+  it('says goodbye, stops the task and leaves nothing running', async () => {
+    await pairFeishu(rig)
+    await say('做很久')
+    await rig.remote.dispose()
+    expect(rig.feishu.said().at(-1)).toContain('已退出')
+    expect(rig.chats.stops).toHaveLength(1)
+    expect(rig.feishu.isRunning()).toBe(false)
+    expect(rig.clock.pending()).toBe(0)
+    expect(rig.chats.listenerCount()).toBe(0)
+    expect(rig.awake.at(-1)).toBe(false)
+    expect(rig.lock.holder()).toBeNull()
+  })
+
+  it('does not wait forever for a channel that hangs', async () => {
+    await pairFeishu(rig)
+    const quitting = rig.remote.dispose()
+    await rig.clock.pass(1500)
+    await quitting
+    expect(rig.feishu.isRunning()).toBe(false)
+  })
+})

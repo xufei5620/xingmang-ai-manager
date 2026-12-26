@@ -589,8 +589,12 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     }
     if (disposed) return
     if (sent?.outcome === 'accepted') return accepted(turn, conversation, sent.turnId)
-    // 已经跑起来、已经有了结果的，以那边为准。
-    if (turn.phase !== 'sending') return
+    // 回应没拿到，可是已经看到它在电脑上跑起来了：那就是收下了，以那边为准。
+    if (turn.phase !== 'sending') {
+      noteOutcome(turn, 'accepted')
+      if (isLive(turn)) void say(turn.channel, receivedMessage(conversation.providerId, images.length))
+      return
+    }
     if (turn.stopping) {
       noteOutcome(turn, sent?.outcome ?? 'unknown')
       return end(turn, null)
