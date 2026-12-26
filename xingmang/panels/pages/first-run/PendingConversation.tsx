@@ -29,8 +29,10 @@ export interface PendingConversationProps extends PendingMessageActions {
   onRecharge?(): void
   /** 说不准发没发出去时，去看那一条对话。还没有对话可看时不给，按钮就不显示。 */
   onViewConversation?(): void
-  /** 只有客户点了才会来：充值以后的“发送”，没发出去时的“重新发送”，说不准时的“核对对话”。 */
+  /** 只有客户点了才会来：充值以后的“发送”，和确定没发出去时的“重新发送”。 */
   onSend(): void | Promise<void>
+  /** 说不准时的“核对对话”：用原来的编号去问，绝不能接成再发一次。 */
+  onRecheck(): void | Promise<void>
 }
 
 function SendButton({ label, large, onSend }: { label: string; large?: boolean; onSend(): void | Promise<void> }) {
@@ -54,14 +56,16 @@ function BalanceCard({ balance, onRecharge, onSend }: Pick<PendingConversationPr
   )
 }
 
-function SendFailureCard({ failure, onSend, onCheckNetwork, onViewConversation }: { failure: Exclude<SendFailure, 'balance'> } & Pick<PendingConversationProps, 'onSend' | 'onViewConversation'> & Pick<InstallActions, 'onCheckNetwork'>) {
+function SendFailureCard({ failure, onSend, onRecheck, onCheckNetwork, onViewConversation }: { failure: Exclude<SendFailure, 'balance'> } & Pick<PendingConversationProps, 'onSend' | 'onRecheck' | 'onViewConversation'> & Pick<InstallActions, 'onCheckNetwork'>) {
   const copy = describeSendFailure(failure)
   return (
     <div className="first-run-card failed" role="alert">
       <b>{copy.title}</b>
       <p>{copy.detail}</p>
       <span className="first-run-card-buttons">
-        <SendButton label={failure === 'unconfirmed' ? '核对对话' : '重新发送'} onSend={onSend} />
+        {failure === 'unconfirmed'
+          ? <SendButton key="recheck" label="核对对话" onSend={onRecheck} />
+          : <SendButton key="send" label="重新发送" onSend={onSend} />}
         {failure === 'unconfirmed' && onViewConversation && <Button onClick={onViewConversation}>查看对话</Button>}
         {failure === 'network' && onCheckNetwork && <Button onClick={onCheckNetwork}>检测网络</Button>}
       </span>
@@ -152,7 +156,7 @@ export function PendingConversation(props: PendingConversationProps) {
       />
       <AssistantLine target={target} spaced={!failure} birds={!failure && <FirstRunBirds layout="card" count={countBirds(install)} mood={resolveBirdMood(install)} />}>
         {failure === 'balance' ? <BalanceCard balance={props.balance} onRecharge={props.onRecharge} onSend={props.onSend} />
-          : failure ? <SendFailureCard failure={failure} onSend={props.onSend} onCheckNetwork={props.installActions.onCheckNetwork} onViewConversation={props.onViewConversation} />
+          : failure ? <SendFailureCard failure={failure} onSend={props.onSend} onRecheck={props.onRecheck} onCheckNetwork={props.installActions.onCheckNetwork} onViewConversation={props.onViewConversation} />
             : <InstallCard {...props} />}
       </AssistantLine>
     </div>

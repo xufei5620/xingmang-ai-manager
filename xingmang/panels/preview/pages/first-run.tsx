@@ -121,6 +121,7 @@ function FirstRunConversation({ fixture, context }: { fixture: FirstRunFixture; 
           balance={balance}
           onRecharge={() => setBalance({ amount: '100.00', state: 'recharged' })}
           onSend={() => setMessage({ ...message, failure: undefined })}
+          onRecheck={notYet}
           onEdit={() => setEditing(true)}
           onCancelEdit={() => setEditing(false)}
           onSaveEdit={(next) => {

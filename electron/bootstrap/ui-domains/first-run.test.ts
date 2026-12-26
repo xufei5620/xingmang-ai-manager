@@ -51,7 +51,8 @@ function createFixture() {
         id: 'codex', displayName: 'Codex', homepageFeatured: true, availability: world.ready ? 'ready' : 'not-installed',
         billingSource: { activeSource: 'xingmang-account' },
       }] satisfies FirstRunProvider[],
-      readChoices: async () => ({ explicitDefaultProviderId: null, lastUsedProviderId: null }),
+      getProviderHistory: async () => ({ chosen: null, newest: null }),
+      whenReady: async () => undefined,
       saveDefaultProvider: async () => undefined,
       createConversation: async () => ({ ok: true, data: { conversationId: 'chat-1' } }),
       submitTurn: async (input) => {

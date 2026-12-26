@@ -22,6 +22,7 @@ function renderConversation(patch: Partial<PendingConversationProps>): string {
       editing={false}
       sending={false}
       onSend={nothing}
+      onRecheck={nothing}
       onEdit={nothing}
       onSaveEdit={nothing}
       onCancelEdit={nothing}

@@ -32,7 +32,7 @@ describe('first run state on the page', () => {
     await vi.waitFor(() => expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ installState: { phase: 'ready' } })))
   })
 
-  it('drops everything on an account change and after the page is gone', async () => {
+  it('drops everything and reads again on an account change, and stops once the page is gone', async () => {
     const domain = createDomain()
     const onChange = vi.fn()
     const stop = watchFirstRun(domain.firstRun, onChange)
@@ -40,7 +40,10 @@ describe('first run state on the page', () => {
     await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1))
     domain.emit({ type: 'account-scope-reset', sessionRevision: 1, lease: null })
     expect(onChange).toHaveBeenLastCalledWith(null)
+    expect(domain.firstRun.getState).toHaveBeenCalledTimes(2)
     stop()
+    domain.emit(ready)
+    expect(domain.firstRun.getState).toHaveBeenCalledTimes(2)
     expect(domain.listeners.size).toBe(0)
   })
 

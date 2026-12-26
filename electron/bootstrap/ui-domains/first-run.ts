@@ -3,7 +3,7 @@ import path from 'node:path'
 import { shell } from 'electron'
 import { readDiskSpace, tightestDiskSpace } from '../../disk-space'
 import { createFirstRunArtifacts } from '../../first-run/artifacts'
-import type { FirstRunCustomerProfile, FirstRunProvider } from '../../first-run/default-tool'
+import type { FirstRunProvider } from '../../first-run/default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunToolReadiness } from '../../first-run/dispatch'
 import { createFirstRunService } from '../../first-run/first-run-service'
 import { createCliInstaller, createHarnessInstaller, type FirstRunInstaller } from '../../first-run/installers'
@@ -19,8 +19,10 @@ export interface FirstRunPorts {
   /** 首页对话服务。这里只借它新建对话和发送，不另起一份。 */
   readonly chat: FirstRunChatPort & {
     listProviders(lease: UiAccountLease): Promise<readonly FirstRunProvider[]>
-    /** 客户自己定的默认工具和最近用过的那一家，存在对话服务的索引里。 */
-    readChoices(lease: UiAccountLease): Promise<Pick<FirstRunCustomerProfile, 'explicitDefaultProviderId' | 'lastUsedProviderId'>>
+    /** 客户自己选过的默认工具，和最新一条对话用的那一家。没有就是 null。 */
+    getProviderHistory(lease: UiAccountLease): Promise<{ readonly chosen: string | null; readonly newest: string | null }>
+    /** 上一次换账号以后恢复好了没有：等 `accountSwitched()` 做完。没在恢复就立刻回。 */
+    whenReady(): Promise<void>
     saveDefaultProvider(lease: UiAccountLease, providerId: string): Promise<void>
   }
   /** 这台电脑以前跑过星芒没有。要在这次启动写第一条运行日志之前读。 */
@@ -67,10 +69,11 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     // 换账号期间的停和续由服务自己管（quiesce、transitionSettled），这里要的是当前登录本身。
     getLease: () => environment.readAccountLease(),
     listProviders: (lease) => ports.chat.listProviders(lease),
-    readProfile: async (lease) => ({
-      customerKind: ports.hadPriorRun ? 'returning' : 'new',
-      ...await ports.chat.readChoices(lease),
-    }),
+    readProfile: async (lease) => {
+      const { chosen, newest } = await ports.chat.getProviderHistory(lease)
+      return { customerKind: ports.hadPriorRun ? 'returning' : 'new', explicitDefaultProviderId: chosen, lastUsedProviderId: newest }
+    },
+    whenChatReady: () => ports.chat.whenReady(),
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),
     readInstallDiskSpace: async () => tightestDiskSpace(await Promise.all(

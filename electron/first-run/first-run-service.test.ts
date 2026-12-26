@@ -38,6 +38,7 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     /** 站点真正收下、会扣钱的请求。 */
     paid: [] as Array<{ clientRequestId: string; text: string; attachments: string[] }>,
     attempts: [] as string[],
+    chatReady: Promise.resolve(),
     conversations: 0,
     events: [] as FirstRunDomainEvent[],
   }
@@ -75,6 +76,7 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     saveExplicitDefault: async (_lease, explicitDefaultProviderId) => { world.profile = { ...world.profile, explicitDefaultProviderId } },
     installerFor,
     readInstallDiskSpace: async () => ({ availableBytes: 50 * gib, totalBytes: 100 * gib, measuredPath: 'C:\\Users\\someone', deviceId: 1 }),
+    whenChatReady: () => world.chatReady,
     dispatch: createFirstRunDispatcher({
       chat,
       whenToolReady: async () => ({ status: 'ready' }),
@@ -295,6 +297,77 @@ describe('first run journey', () => {
     host.dispose()
   })
 
+  it('reads the tools again once a switch is over when the first read failed', async () => {
+    const list = vi.fn<FirstRunServiceOptions['listProviders']>()
+    const { world, host, state, switchAccount } = createWorld({ listProviders: list })
+    list.mockRejectedValueOnce(new Error('账号已切换')).mockResolvedValue([{
+      id: 'dsh', displayName: 'DeepSeek', homepageFeatured: true, availability: 'not-installed', billingSource: { activeSource: 'xingmang-account' },
+    }])
+    // 打开软件时先读一次，没读到；接着登录，收尾以后要自己再读。
+    host.onAccountChanged({ userChanged: true })
+    await settle()
+    expect(world.installs).toHaveLength(0)
+    await switchAccount({ siteId: 'xm', userId: 8, sessionRevision: 2 }, true)
+    expect(world.installs).toHaveLength(1)
+    expect((await state()).installState.phase).toBe('checking')
+  })
+
+  it('ignores a read that started before the switch', async () => {
+    const slow = deferred<FirstRunProvider[]>()
+    const tool: FirstRunProvider = {
+      id: 'dsh', displayName: 'DeepSeek', homepageFeatured: true, availability: 'not-installed', billingSource: { activeSource: 'xingmang-account' },
+    }
+    const listProviders = vi.fn<FirstRunServiceOptions['listProviders']>().mockReturnValueOnce(slow.promise).mockResolvedValue([tool])
+    const { world, host } = createWorld({ listProviders })
+    host.onAccountChanged({ userChanged: true })
+    await settle()
+    void host.quiesce()
+    host.transitionSettled()
+    await settle()
+    expect(world.installs).toHaveLength(1)
+    slow.resolve([{ ...tool, id: 'codex' }])
+    await settle()
+    expect(world.installs).toHaveLength(1)
+  })
+
+  it('waits for the chat to come back before reading tools or sending', async () => {
+    const back = deferred<void>()
+    const { world, host, state, enqueue, finishInstall } = createWorld()
+    await state()
+    await enqueue()
+    const quiesced = host.quiesce()
+    world.chatReady = back.promise
+    world.installs[0].done.reject(new Error('stopped'))
+    await quiesced
+    world.lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    host.onAccountChanged({ userChanged: false })
+    host.transitionSettled()
+    await settle()
+    await finishInstall()
+    expect(world.attempts).toEqual([])
+    back.resolve()
+    await settle()
+    expect(world.paid).toHaveLength(1)
+    expect(new Set(world.attempts).size).toBe(1)
+  })
+
+  it('does not hold up a switch while an installed tool waits for the chat', async () => {
+    const { world, host, state, finishInstall } = createWorld()
+    await state()
+    world.chatReady = new Promise(() => undefined)
+    await finishInstall()
+    let stopped = false
+    void host.quiesce().then(() => { stopped = true })
+    await settle()
+    expect(stopped).toBe(true)
+    // 其实已经装完了：接着做的时候不再装一遍。
+    world.chatReady = Promise.resolve()
+    host.transitionSettled()
+    await settle()
+    expect((await state()).installState.phase).toBe('ready')
+    expect(world.installs).toHaveLength(1)
+  })
+
   it('does not install again when the stopped install had already finished', async () => {
     const { world, state, switchAccount } = createWorld()
     await state()
@@ -416,6 +489,43 @@ describe('first run journey', () => {
     expect(requests[1]).toEqual({ id: requests[0].id, conversationId: 'chat-1' })
     const withdrawn = await service.withdrawPendingSend({ pendingSendId })
     expect(withdrawn).toMatchObject({ ok: true, data: { snapshot: { customerMessage: '内容已退回输入框。上一条可能已经发出，请先查看对话。' } } })
+  })
+
+  it('stays unconfirmed under one id whatever goes wrong while checking, until the chat accepts it', async () => {
+    const ids: string[] = []
+    const answers: Array<FirstRunDispatchOutcome | Error> = [
+      { ok: false, code: 'DISPATCH_UNCONFIRMED', customerMessage: '未能确认', actionHint: 'none', conversationId: 'chat-1' },
+      { ok: false, code: 'TOOL_NOT_CONFIGURED', customerMessage: '密钥没写好', actionHint: 'configure-tool', conversationId: 'chat-1' },
+      new Error('broken'),
+      { ok: false, code: 'NETWORK_ERROR', customerMessage: '网络中断', actionHint: 'retry', conversationId: 'chat-1' },
+      { ok: false, code: 'ACCOUNT_SWITCHED', customerMessage: '账号已切换', actionHint: 'none', conversationId: 'chat-1' },
+      { ok: true, conversationId: 'chat-1', turnId: 'turn-1' },
+    ]
+    const { world, host, service, state, finishInstall, enqueue } = createWorld({
+      dispatch: async (request) => {
+        ids.push(request.clientRequestId)
+        const answer = answers[ids.length - 1]
+        if (answer instanceof Error) throw answer
+        // 核对到一半换账号没换成：登录的代次变了，人没变。
+        if (!answer.ok && answer.code === 'ACCOUNT_SWITCHED') world.lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+        return answer
+      },
+    })
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall()
+    for (let round = 0; round < 4; round += 1) {
+      await service.retryDispatchPendingSend({ pendingSendId })
+      host.onAccountChanged({ userChanged: false })
+      await settle()
+      const { pendingSend } = await state()
+      expect(pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'DISPATCH_UNCONFIRMED', canEdit: false, canRetryDispatch: true })
+      expect(await service.beginEditPendingSend({ pendingSendId })).toMatchObject({ ok: false })
+    }
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect((await state()).pendingSend.phase).toBe('dispatched')
+    expect(ids).toHaveLength(6)
+    expect(new Set(ids).size).toBe(1)
   })
 
   it('takes a new request id after an edited message that was certainly not sent', async () => {

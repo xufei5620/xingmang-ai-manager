@@ -56,9 +56,12 @@ export function watchFirstRun(
   const unsubscribe = firstRun.subscribe((event) => {
     if (!active) return
     if (early) early.push(event)
-    else if (snapshot) update(applyFirstRunEvent(snapshot, event))
-    // 上一次没读到，主程序这时有新状态了，再读一次。
-    else if (event.type !== 'account-scope-reset') read()
+    else if (snapshot && event.type !== 'account-scope-reset') update(applyFirstRunEvent(snapshot, event))
+    else {
+      // 换了账号，或者上一次没读到：手里的不作数，重新读一次。
+      if (snapshot) update(null)
+      read()
+    }
   })
   read()
   return () => {

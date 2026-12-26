@@ -42,6 +42,8 @@ export interface FirstRunServiceOptions {
   readonly installerFor: (providerId: string) => FirstRunInstaller | null
   /** 最紧的那块盘。读不到给 null，照样往下装。 */
   readonly readInstallDiskSpace: () => Promise<DiskSpaceReading | null>
+  /** 对话服务从换账号里恢复好了没有。没好就读工具、发消息，只会得到「账号已切换」。 */
+  readonly whenChatReady: () => Promise<void>
   readonly dispatch: (request: FirstRunDispatchRequest) => Promise<FirstRunDispatchOutcome>
   readonly upgradeNotice: UpgradeNoticeController
   /** 带着 linkId 关提示时，先替客户打开那一处。界面自己跳转的不用传。 */
@@ -75,6 +77,11 @@ interface PendingSend {
   conversationId: string | null
   turnId: string | null
   failure: { code: string; message: string; actionHint: UiActionHint } | null
+  /**
+   * 说不准发没发出去过。一旦是，就一直是，直到对话服务明确回「收下了」：再核对时没问成、
+   * 甚至回「这次没发」，都证明不了上一次没发。清掉它，客户就能改一句换个编号再发，付两次钱。
+   */
+  unconfirmed: boolean
   restoreToComposer: boolean
   message: string
 }
@@ -106,6 +113,7 @@ const elevationPrompt = {
   declineImpact: '暂不授权不影响使用其他已安装的工具。',
 }
 const maybeSentMessage = '上一条可能已经发出，请先查看对话。'
+const recheckFailedMessage = '暂时未能核对，请稍后再试。'
 const restartMessage = '运行环境需要重启电脑后生效。'
 
 function fail(
@@ -125,7 +133,7 @@ function sameUser(left: UiAccountLease | null, right: UiAccountLease): boolean {
 }
 
 function isUnconfirmed(pending: PendingSend): boolean {
-  return pending.phase === 'dispatch-failed' && pending.failure?.code === unconfirmedCode
+  return pending.unconfirmed && pending.phase !== 'dispatched' && pending.phase !== 'withdrawn'
 }
 
 function cloneDraft(draft: FirstRunPendingSendDraft): FirstRunPendingSendDraft {
@@ -179,8 +187,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   // 整机的事，换账号不清；下次启动自动归零。
   let restartRequired = false
   let disposed = false
-  // 换账号从开始到做完的这一段：不开始新的安装。
+  // 换账号从开始到做完的这一段：不读工具列表，不开始新的安装。
   let transitioning = false
+  // 每换一次就加一，之前读到一半的工具列表回来也不认。
+  let loadEpoch = 0
   // 每一家还没收尾的安装。叫停以后系统安装程序可能还在跑，同一家的下一次要等它做完，不能撞上去。
   const settling = new Map<string, Promise<void>>()
 
@@ -257,12 +267,14 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   /** 读一次工具列表和客户以前的选择。同一次登录里同时来几个请求，只读一次。 */
   async function ensureSession(): Promise<Session | null> {
     const lease = options.getLease()
-    if (!lease || disposed) return null
+    if (!lease || disposed || transitioning) return null
     if (adoptLease(lease)) return session
     if (loading && sameLease(lease, loading.lease)) return loading.promise
+    const epoch = loadEpoch
     const promise = (async () => {
+      await options.whenChatReady()
       const [providers, profile] = await Promise.all([options.listProviders(lease), options.readProfile(lease)])
-      if (disposed || !sameLease(options.getLease(), lease)) return null
+      if (disposed || epoch !== loadEpoch || !sameLease(options.getLease(), lease)) return null
       const resolution = resolveDefaultTool(profile, providers)
       const created: Session = {
         lease, providers, resolution, install: restingInstallState(providers, resolution), pending: null, run: null, paused: null,
@@ -332,6 +344,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   async function reloadProviders(target: Session): Promise<void> {
+    await options.whenChatReady()
     const providers = await options.listProviders(target.lease)
     if (session === target) target.providers = providers
   }
@@ -350,7 +363,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     await dispatchIfReady(target)
   }
 
-  function startInstall(target: Session, elevationConfirmed: boolean): void {
+  function startInstall(target: Session, elevationConfirmed: boolean, resumed = false): void {
     const providerId = target.resolution.effectiveProviderId
     if (!providerId || target.run?.providerId === providerId) return
     setInstall(target, buildInstallState(providerId, 'checking', '正在准备。'))
@@ -361,7 +374,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     target.paused = null
     const run: InstallRun = { providerId, elevationConfirmed, controller: new AbortController() }
     target.run = run
-    const finished = runInstall(target, run, settling.get(providerId))
+    void runInstall(target, run, resumed)
+  }
+
+  /** 只记安装本身，不含装完以后读列表、发消息：那两步要等对话服务，换账号时不能陪它等。 */
+  function trackInstall(providerId: string, installing: Promise<void>): void {
+    const finished = installing.then(() => undefined, () => undefined)
     settling.set(providerId, finished)
     void finished.then(() => {
       if (settling.get(providerId) === finished) settling.delete(providerId)
@@ -372,22 +390,26 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const { paused } = target
     if (!paused) return
     target.paused = null
-    if (paused.providerId === target.resolution.effectiveProviderId) startInstall(target, paused.elevationConfirmed)
+    if (paused.providerId === target.resolution.effectiveProviderId) startInstall(target, paused.elevationConfirmed, true)
   }
 
   /** 从不抛错。装的是整台电脑的东西，这里只认「还是不是这一次」，登录续期不影响它。 */
-  async function runInstall(target: Session, run: InstallRun, previous: Promise<void> | undefined): Promise<void> {
+  async function runInstall(target: Session, run: InstallRun, resumed: boolean): Promise<void> {
     const { providerId, elevationConfirmed } = run
+    const previous = settling.get(providerId)
 
     function owns(): boolean {
       return !disposed && session === target && target.run === run
     }
 
     try {
-      if (previous) {
-        setInstall(target, buildInstallState(providerId, 'queued', '前一项安装完成后自动开始。'))
-        await previous
-        if (!owns()) return
+      if (previous || resumed) {
+        if (previous) {
+          setInstall(target, buildInstallState(providerId, 'queued', '前一项安装完成后自动开始。'))
+          await previous
+          if (!owns()) return
+        }
+        // 停下之前可能其实已经装完了，先看一眼，别再装一遍。
         await reloadProviders(target)
         if (!owns()) return
         if (effectiveProvider(target)?.availability === 'ready') {
@@ -415,7 +437,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         return
       }
       if (!owns()) return
-      await installer.install({
+      const installing = installer.install({
         signal: run.controller.signal,
         onProgress(progress) {
           if (!owns()) return
@@ -424,6 +446,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
           setInstall(target, buildInstallState(providerId, progress.phase, progress.phase === 'queued' ? '前一项安装完成后自动开始。' : '正在安装。', { progressPercent: percent }))
         },
       })
+      trackInstall(providerId, installing)
+      await installing
       if (!owns()) return
       await reloadProviders(target)
       if (!owns()) return
@@ -452,11 +476,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     // 先改状态再交出去：同一条再来一次，在上面就被挡住了。
     pending.phase = 'auto-dispatching'
     pending.failure = null
-    pending.message = '正在发送。'
+    pending.message = pending.unconfirmed ? '正在核对。' : '正在发送。'
     emitPending(target)
     options.metrics?.mark('first_send_clicked')
     let outcome: FirstRunDispatchOutcome
     try {
+      await options.whenChatReady()
       outcome = await options.dispatch({
         draft: cloneDraft(pending.draft),
         clientRequestId: pending.clientRequestId,
@@ -470,7 +495,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     // 交出去以后正好在换账号：换没换成都把结果记下，没换人时客户还要看见它。
     if (disposed || session !== target || target.pending !== pending) return
     pending.conversationId = outcome.conversationId
-    if (!outcome.ok && outcome.code === 'ACCOUNT_SWITCHED' && !isCurrent(target)) {
+    if (!outcome.ok && !pending.unconfirmed && outcome.code === 'ACCOUNT_SWITCHED' && !isCurrent(target)) {
       // 确定没发出去，只是碰上了换账号：没换人的话，做完以后接着发，编号不变。
       pending.phase = 'queued-for-install'
       pending.message = '安装完成后自动发送。'
@@ -479,12 +504,18 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     }
     if (outcome.ok) {
       pending.phase = 'dispatched'
+      pending.unconfirmed = false
       pending.turnId = outcome.turnId
       pending.message = ''
     } else {
+      const known = outcome.code !== unconfirmedCode
+      const failure = pending.unconfirmed && known
+        ? { code: unconfirmedCode, message: recheckFailedMessage, actionHint: 'none' as const }
+        : { code: outcome.code, message: outcome.customerMessage, actionHint: outcome.actionHint }
+      if (!known) pending.unconfirmed = true
       pending.phase = 'dispatch-failed'
-      pending.failure = { code: outcome.code, message: outcome.customerMessage, actionHint: outcome.actionHint }
-      pending.message = outcome.customerMessage
+      pending.failure = failure
+      pending.message = failure.message
     }
     emitPending(target)
   }
@@ -494,6 +525,16 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     emitResolution(target)
     setInstall(target, target.install)
     emitPending(target)
+  }
+
+  function loadAndAnnounce(): void {
+    if (!options.getLease()) return
+    void ensureSession().then((target) => {
+      if (target && isCurrent(target)) announce(target)
+    }, (error: unknown) => {
+      // 首页下一次读状态会再试，这里不打扰客户。
+      options.log?.('warn', 'first_run.load_failed', '读取首页工具状态失败', { error })
+    })
   }
 
   function findPending(target: Session, input: unknown): PendingSend | null {
@@ -634,6 +675,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
           conversationId: null,
           turnId: null,
           failure: null,
+          unconfirmed: false,
           restoreToComposer: false,
           message: '安装完成后自动发送。',
         }
@@ -758,6 +800,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     service,
     async quiesce() {
       transitioning = true
+      loadEpoch += 1
+      loading = null
       const run = session?.run
       if (!session || !run) return
       session.run = null
@@ -778,30 +822,33 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       const previous = session
       session = null
       loading = null
+      loadEpoch += 1
       previous?.run?.controller.abort(new Error('账号已切换'))
       const lease = options.getLease()
       if (lease) options.metrics?.begin()
       emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? previous?.lease.sessionRevision ?? 0, lease })
       if (!lease) return
-      void ensureSession().then((target) => {
-        if (!target || !isCurrent(target)) return
-        announce(target)
-      }, (error: unknown) => {
-        // 首页下一次读状态会再试，这里不打扰客户。
-        options.log?.('warn', 'first_run.load_failed', '读取首页工具状态失败', { error })
-      })
+      // 正在换账号时先不读，等 transitionSettled；打开软件时恢复登录的，没有那一步，现在就读。
+      if (!transitioning) loadAndAnnounce()
     },
     transitionSettled() {
       transitioning = false
       const lease = options.getLease()
-      if (!lease || !adoptLease(lease) || !session) return
+      if (!lease) return
+      if (!adoptLease(lease) || !session) {
+        loadAndAnnounce()
+        return
+      }
       announce(session)
       resumeInstall(session)
       void dispatchIfReady(session)
     },
     async onToolsChanged() {
       const target = session
+      // 上一次没读到的，趁这次有变化再读。
+      if (!target) loadAndAnnounce()
       if (!target || !isCurrent(target) || target.run || target.paused) return
+      await options.whenChatReady()
       const [providers, profile] = await Promise.all([options.listProviders(target.lease), options.readProfile(target.lease)])
       if (!isCurrent(target) || target.run || target.paused) return
       target.providers = providers
