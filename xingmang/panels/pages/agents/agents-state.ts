@@ -1,0 +1,67 @@
+import { moreToolCatalog } from './more-tools'
+import type { AgentStatus, AgentTool, InstallStep, MoreTool } from './types'
+
+export const installSteps: ReadonlyArray<{ id: InstallStep; label: string }> = [
+  { id: 'runtime', label: '准备运行环境' },
+  { id: 'download', label: '下载' },
+  { id: 'install', label: '安装' },
+  { id: 'configure', label: '配置 API Key' },
+]
+
+/** 更多工具用各家自己的账号，没有“配置 API Key”这一步。 */
+export function installStepsFor(ownAccount: boolean): typeof installSteps {
+  return ownAccount ? installSteps.filter(({ id }) => id !== 'configure') : installSteps
+}
+
+/** 中文名字后面直接接字，英文名字后面空一格。 */
+export function spaceAfter(name: string): string {
+  return /[a-z\d]$/i.test(name) ? `${name} ` : name
+}
+
+export function isBusy(status: AgentStatus): status is Extract<AgentStatus, { kind: 'waiting' | 'running' }> {
+  return status.kind === 'waiting' || status.kind === 'running'
+}
+
+function withPercent(text: string, percent: number | null): string {
+  return percent === null ? text : `${text} ${percent}%`
+}
+
+/** 卡片上进度条上面那一行。 */
+export function describeProgress(status: Extract<AgentStatus, { kind: 'waiting' | 'running' }>): string {
+  if (status.kind === 'waiting') return '等待安装'
+  if (status.updating) return withPercent('正在更新', status.percent)
+  return withPercent(installSteps.find(({ id }) => id === status.step)?.label ?? '正在安装', status.percent)
+}
+
+/** 详情标题下面那一行。 */
+export function describeStatus(status: AgentStatus): string {
+  switch (status.kind) {
+    case 'checking': return '正在检测'
+    case 'unknown': return '未能检测安装状态'
+    case 'not-installed': return '未安装'
+    case 'failed': return status.installed ? '已安装' : '未安装'
+    case 'waiting':
+    case 'running': return status.updating ? '正在更新' : '正在安装'
+    case 'installed': {
+      const version = status.version ? `版本 ${status.version}` : '已安装'
+      return status.updateVersion ? `${version}，${status.updateVersion} 可更新` : version
+    }
+  }
+}
+
+function matches(name: string, query: string): boolean {
+  return name.toLowerCase().includes(query.trim().toLowerCase())
+}
+
+export function filterTools(tools: ReadonlyArray<AgentTool>, query: string): ReadonlyArray<AgentTool> {
+  return tools.filter(({ name }) => matches(name, query))
+}
+
+export function filterMoreTools(tools: ReadonlyArray<MoreTool>, query: string): ReadonlyArray<MoreTool> {
+  return tools.filter(({ id }) => matches(moreToolCatalog[id].name, query))
+}
+
+/** “全部安装”只装上面两排里还没装的。没检测出来的、更新没成但原来那份还在的都不算，免得把装好的又装一遍。 */
+export function missingToolIds(tools: ReadonlyArray<AgentTool>): ReadonlyArray<string> {
+  return tools.filter(({ status }) => status.kind === 'not-installed' || (status.kind === 'failed' && !status.installed)).map(({ id }) => id)
+}

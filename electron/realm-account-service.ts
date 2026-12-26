@@ -74,12 +74,18 @@ export interface RealmAccountService {
   getSiteId(): RealmAccountSiteId
   assertReady(): void
   getPublicClient(siteId: RealmAccountSiteId): RelayBackendClient
-  login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId }): Promise<RealmAccountLoginResult>
+  /**
+   * expectedUserId：「重新登录」要登回的是哪个账号。登上的不是它就在采用之前拒绝（OTHER_ACCOUNT），
+   * 原来的登录和本机账号库都不动；两步验证那一步同样按它核对。缺省 = 登上谁算谁（旧行为）。
+   */
+  login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId; expectedUserId?: number }): Promise<RealmAccountLoginResult>
   /**
    * 登录抛出 NewApiTwoFactorRequiredError 后的第二步。flow token 只存在这里的内存里，
    * 渲染层只交验证码；没有待验证的登录或已过期都抛 NewApiTwoFactorExpiredError。
    */
   completeTwoFactorLogin(code: string): Promise<RealmAccountLoginResult>
+  /** 客户在输验证码那一步点了返回：丢掉待验证的那次登录，当前登录着的账号不受影响。 */
+  cancelTwoFactorLogin(): void
   logout(): Promise<void>
   listSavedAccounts(): Promise<SavedAccountSummary[]>
   switchSavedAccount(id: string): Promise<RealmAccountSessionState>
@@ -135,7 +141,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   let stalled: { siteId: RealmAccountSiteId; userId: number } | null = null
   // At most one password-verified login waits for its second factor. A new
   // login attempt, a sign-out or the flow's own expiry drops it.
-  let twoFactor: { siteId: RealmAccountSiteId; identifier: string; flowToken: string; expiresAt: number } | null = null
+  let twoFactor: { siteId: RealmAccountSiteId; identifier: string; flowToken: string; expiresAt: number; expectedUserId: number | undefined } | null = null
   const prepareTimeoutMs = options.prepareTimeoutMs ?? 30000
   if (!Number.isSafeInteger(prepareTimeoutMs) || prepareTimeoutMs < 1 || prepareTimeoutMs > 120000) throw new RealmAccountError('INVALID')
   const startupRetryDelayMs = options.startupRetryDelayMs ?? 3000
@@ -349,9 +355,14 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     dispose(previous)
     requestChanged()
   }
-  async function login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId }): Promise<RealmAccountLoginResult> {
+  // 在 promote 之前核对，而不是登上以后再退出：退出要写本机账号库，写不成时不该登上的账号会留在那里。
+  function assertExpectedOwner(result: NewApiLoginResult, expectedUserId: number | undefined): void {
+    if (expectedUserId !== undefined && result.account.userId !== expectedUserId) throw new RealmAccountError('OTHER_ACCOUNT')
+  }
+  async function login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId; expectedUserId?: number }): Promise<RealmAccountLoginResult> {
     const selected = input?.siteId === undefined ? undefined : site(input.siteId)
     if (selected !== undefined) assertAccepted(selected)
+    const expectedUserId = input?.expectedUserId
     const captured = captureRealmLogin({ identifier: input?.username, password: input?.password, turnstileToken: input?.turnstileToken })
     return transition(async () => {
       // Exactly one account backend ever receives the plaintext password. The
@@ -371,10 +382,11 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
             ...(captured.turnstileToken === undefined ? {} : { turnstileToken: captured.turnstileToken }) }))
         } catch (error) {
           if (error instanceof NewApiTwoFactorRequiredError) {
-            twoFactor = { siteId, identifier: captured.identifier, flowToken: error.flowToken, expiresAt: error.expiresAt }
+            twoFactor = { siteId, identifier: captured.identifier, flowToken: error.flowToken, expiresAt: error.expiresAt, expectedUserId }
           }
           throw error
         }
+        assertExpectedOwner(result, expectedUserId)
         await promote(candidate, undefined, captured.identifier, true)
         // 登录日志要记这一次走的哪条线路（request-diagnostics.ts），换成新对象时跟着带过去。
         return carryRequestDiagnostics(result, { ...result, ...metadata() })
@@ -406,6 +418,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
         }
         // 服务端这时已经作废了 flow token；后面存本机失败也只能从输密码重来。
         twoFactor = null
+        assertExpectedOwner(result, pending.expectedUserId)
         await promote(candidate, undefined, pending.identifier, true)
         return carryRequestDiagnostics(result, { ...result, ...metadata() })
       } finally {
@@ -652,7 +665,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       }
     },
   })
-  return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, getPublicClient, login, completeTwoFactorLogin, logout, listSavedAccounts,
+  return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, getPublicClient, login, completeTwoFactorLogin, cancelTwoFactorLogin: () => { twoFactor = null }, logout, listSavedAccounts,
     switchSavedAccount, removeSavedAccount, restoreActive, migrateLegacy,
     restoringAccount: () => restoring ? { ...restoring } : null,
     stalledAccount: () => stalled ? { ...stalled } : null,

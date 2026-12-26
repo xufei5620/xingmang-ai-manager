@@ -6,7 +6,7 @@ import { sanitizeUpstreamDetail } from './command-runner'
 import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, managedKeyQuotaExhaustedMessage, managedKeyStoppedMessage } from './account-key-quota'
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, buildAccountKeyName, utf8Length } from './catalog'
 import { resolveChineseServerMessage } from './new-api-messages'
-import { classifyNetworkFailure, isProxyAuthFailure, isServiceUnavailableResponse, networkFailureMessages, proxyAuthRequiredMessage, proxyAuthRequiredStatus, type NetworkFailureReason } from './network-failure'
+import { classifyNetworkFailure, isProxyAuthFailure, isServiceUnavailableResponse, networkFailureCode, networkFailureMessages, proxyAuthRequiredMessage, proxyAuthRequiredStatus, type NetworkFailureReason } from './network-failure'
 import type { RelayBackendCapabilities, RelayBackendClient, RelayNotice, RelayNoticeBulletin, RelayNoticeBulletinType, RelayNoticeReadMode } from './relay-backend'
 import { relaySites } from './relay-sites'
 import { carryRequestDiagnostics, noteRequestDiagnostics, requestDiagnosticsOf, responseDiagnostics, type RequestDiagnostics } from './request-diagnostics'
@@ -1151,7 +1151,7 @@ export class NewApiTwoFactorExpiredError extends Error {
  * 照 reason 那句；同一类里要换说法的（代理要账号密码）由调用方给。
  */
 export class NewApiNetworkError extends Error {
-  constructor(readonly reason: NetworkFailureReason, detail?: string, summary: string = networkFailureMessages[reason]) {
+  constructor(readonly reason: NetworkFailureReason, detail?: string, summary: string = networkFailureMessages[reason], readonly failureCode: string | null = null) {
     super(detail ? `${summary}（${detail}）` : summary)
     this.name = 'NewApiNetworkError'
   }
@@ -1395,7 +1395,7 @@ async function performRequestOnce(
     }
     // 认不出来的失败按原样抛：上游自己写的中文错误比一句猜出来的「网络问题」有用。
     const reason = classifyNetworkFailure(error)
-    if (reason) throw carryRequestDiagnostics(error, new NewApiNetworkError(reason, `${label}请求失败`, proxyAuthSummary(reason, error, diagnostics)))
+    if (reason) throw carryRequestDiagnostics(error, new NewApiNetworkError(reason, `${label}请求失败`, proxyAuthSummary(reason, error, diagnostics), networkFailureCode(error)))
     throw error
   } finally {
     clearTimeout(timeout)
