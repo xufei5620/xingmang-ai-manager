@@ -153,7 +153,7 @@ export function PromptLibraryPage({ prompts, onUse, onCopy }: { prompts: Readonl
               <div className="canvas-prompts">
                 {shown.map((prompt) => (
                   <div key={prompt.id} className="canvas-card">
-                    <button type="button" aria-label={`使用提示词，${prompt.title}`} onClick={() => onUse(prompt)}><img src={prompt.url} alt="" loading="lazy" /><span><b>{prompt.title}</b><small>{prompt.text}</small></span></button>
+                    <button type="button" aria-label={`使用提示词，${prompt.title}`} onClick={() => onUse(prompt)}><i><img src={prompt.url} alt="" loading="lazy" /></i><span><b>{prompt.title}</b><small>{prompt.text}</small></span></button>
                     <IconButton icon="copy" iconSize={16} label="复制提示词" onClick={() => onCopy(prompt)} />
                   </div>
                 ))}

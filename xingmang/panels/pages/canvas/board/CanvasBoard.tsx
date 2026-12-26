@@ -109,12 +109,12 @@ function BoardTitle({ name, onRename, onDuplicate, onSaveTemplate, onDelete }: P
       <button ref={anchor} type="button" className="canvas-board-name" aria-haspopup="menu" aria-expanded={open} aria-label={`更多操作，${name}`} onClick={() => setOpen(true)}><span>{name}</span><Icon name="chevron-down" size={16} /></button>
       {open && (
         <Popover anchor={anchor} width={196} label="更多操作" compact onClose={() => setOpen(false)}>
-          <PopoverCard className="canvas-board-menu">
+          <PopoverCard>
             <MenuRow icon="pencil" label="重命名" onSelect={() => pick(() => setDraft(name))} />
             <MenuRow icon="copy" label="创建副本" onSelect={() => pick(onDuplicate)} />
             <MenuRow icon="layout-template" label="保存为模板" onSelect={() => pick(onSaveTemplate)} />
             <div className="xm-menu-rule" />
-            <button type="button" role="menuitem" className="xm-menu-row canvas-danger" onClick={() => pick(onDelete)}><Icon name="trash-2" size={18} />删除</button>
+            <MenuRow icon="trash-2" label="删除" onSelect={() => pick(onDelete)} />
           </PopoverCard>
         </Popover>
       )}
