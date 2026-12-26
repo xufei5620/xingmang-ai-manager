@@ -12,6 +12,7 @@ export { profileSettings } from './local/ProfileSettings'
 // 订单发票（orders）
 
 // API Key（api-keys）
+export { accessSettings } from './local/AccessSettings'
 
 // 对话偏好（conversation）
 export { conversationSettings } from './local/ConversationSettings'

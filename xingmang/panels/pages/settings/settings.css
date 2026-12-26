@@ -276,6 +276,9 @@
 .settings-key-choice { display: flex; flex-direction: column; align-items: flex-start; }
 .settings-key-choice + .settings-key-choice { margin-top: 18px; }
 .settings-key-choice b { margin-bottom: 7px; font-size: 14px; font-weight: 500; line-height: 24px; }
+.settings-key-scopes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; align-self: stretch; max-height: 168px; overflow-y: auto; }
+.settings-key-scopes label { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; line-height: 28px; }
+.settings-key-scopes span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 @container settings-page (max-width: 680px) {
   .settings-row.wraps { flex-wrap: wrap; row-gap: 8px; }

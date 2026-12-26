@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { account: new Set(), avatars: new Set(), settings: new Set(), updates: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), settings: new Set(), updates: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -38,6 +38,9 @@ function installFakeBridge() {
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false }
   const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
+  const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, status, expiresAt: null })
+  let entries = [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
+  const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
@@ -58,8 +61,23 @@ function installFakeBridge() {
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
-      list: async () => ok(setup.domains ?? ['avatars', 'settings', 'updates']),
+      list: async () => ok(setup.domains ?? ['access', 'avatars', 'settings', 'updates']),
       forSession: () => ({
+        access: {
+          list: async () => ok({ entries, incomplete: false, canEnable: true }),
+          listModelScopes: async () => ok([{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
+          create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
+          enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
+          remove: record('removeAccess', async ({ entryId }) => {
+            if (setup.removeFails) return fail('REFUSED', '未能保存该密钥的额度设置，暂未删除。请稍后重试。')
+            setEntries(entries.filter((item) => item.entryId !== entryId))
+            return ok({ removed: true })
+          }),
+          copyContent: record('copyAccess', async () => ok({ copied: true })),
+          copyAddress: record('copyAddress', async () => ok({ copied: true })),
+          test: record('testAccess', async () => ok({ modelCount: 3, durationMs: 412 })),
+          subscribe: listen('access'),
+        },
         avatars: {
           getAvatar: async () => ok(avatar),
           setAvatar: record('setAvatar', async (next) => { avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
@@ -245,6 +263,38 @@ export default function register({ check, open }) {
     await dialog.getByRole('button', { name: '保存' }).click()
     await settings(page).getByText('回答尽量简洁').waitFor()
     assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: '回答尽量简洁' }]])
+  })
+
+  check('an API key is created, copied and tested without ever being shown', async (page) => {
+    await openSettings(page, {}, 'API Key')
+    await settings(page).getByText('尾号 7f21，已使用 ¥3.20').waitFor()
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    await dialog.getByRole('textbox', { name: '名称' }).fill('翻译软件')
+    await dialog.getByRole('radio', { name: '图片' }).click()
+    await dialog.getByRole('radio', { name: '90 天' }).click()
+    await dialog.getByRole('button', { name: '创建' }).click()
+    await dialog.getByText('翻译软件 已创建').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '显示 API Key' }).count(), 0)
+    await dialog.getByRole('button', { name: '复制 API Key' }).click()
+    await dialog.getByRole('button', { name: '测试连接' }).click()
+    await dialog.getByText('连接正常，412 毫秒').waitFor()
+    await dialog.getByRole('button', { name: '完成' }).click()
+    await settings(page).getByText('翻译软件').waitFor()
+    assert.deepEqual(await called(page, 'createAccess'), [[{ name: '翻译软件', scopeId: 'media', validDays: 90 }]])
+    assert.deepEqual(await called(page, 'copyAccess'), [[{ entryId: '9' }]])
+  })
+
+  check('a stopped API key is enabled and a refused delete keeps it in the list', async (page) => {
+    await openSettings(page, { removeFails: true }, 'API Key')
+    await settings(page).getByRole('button', { name: '启用 旧电脑' }).click()
+    await settings(page).getByRole('button', { name: '旧电脑 的接入信息' }).waitFor()
+    await settings(page).getByRole('button', { name: '更多 编辑器' }).click()
+    assert.equal(await page.getByText('停用', { exact: true }).count(), 0)
+    await page.getByRole('menuitem', { name: '删除' }).click()
+    await settings(page).getByRole('button', { name: '删除', exact: true }).click()
+    await settings(page).getByText('暂未删除').waitFor()
+    assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
   })
 
   check('an update is checked, downloaded and installed from the same page', async (page) => {

@@ -18,6 +18,12 @@ function ApiKeysPreview({ data, context }: { data: ApiKeysScene; context: Previe
   const [keys, setKeys] = useState(sampleKeys)
   const [ownKey, setOwnKey] = useState(false)
   useSteps(data.steps)
+
+  async function changeEnabled(id: string, enabled: boolean) {
+    setKeys((current) => current.map((key) => key.id === id ? { ...key, enabled } : key))
+    return { ok: true } as const
+  }
+
   return (
     <ApiKeysPage
       keys={keys}
@@ -28,10 +34,9 @@ function ApiKeysPreview({ data, context }: { data: ApiKeysScene; context: Previe
         setKeys((current) => [created, ...current])
         return { ok: true, key: created }
       }}
-      onEnabledChange={async (id, enabled) => {
-        setKeys((current) => current.map((key) => key.id === id ? { ...key, enabled } : key))
-        return { ok: true }
-      }}
+      modelScopes={[{ value: 'all', label: '全部模型' }, { value: 'text', label: '仅文本模型' }, { value: 'media', label: '仅图片与视频' }]}
+      onEnable={(id) => changeEnabled(id, true)}
+      onDisable={(id) => changeEnabled(id, false)}
       onDelete={async (id) => {
         setKeys((current) => current.filter((key) => key.id !== id))
         return { ok: true }

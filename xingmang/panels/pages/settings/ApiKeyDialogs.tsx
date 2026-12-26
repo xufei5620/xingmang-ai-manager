@@ -11,8 +11,8 @@ import { useSettingsAction, type SettingsActionResult } from './use-settings-act
 export type AddressKind = 'openai' | 'anthropic'
 
 export interface AccessKeyHandlers {
-  /** 点了眼睛才去要完整的，只在这个弹窗开着时留着。 */
-  onReveal(id: string): Promise<{ ok: true; secret: string } | Extract<SettingsActionResult, { ok: false }>>
+  /** 点了眼睛才去要完整的，只在这个弹窗开着时留着。不给就没有眼睛，只能复制。 */
+  onReveal?(id: string): Promise<{ ok: true; secret: string } | Extract<SettingsActionResult, { ok: false }>>
   /** 复制由主进程直接写剪贴板，完整的密钥不经过界面。 */
   onCopySecret(id: string): Promise<SettingsActionResult>
   onCopyAddress(kind: AddressKind): Promise<SettingsActionResult>
@@ -44,6 +44,7 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
   }
 
   async function reveal(): Promise<SettingsActionResult> {
+    if (!onReveal) return { ok: true }
     const result = await onReveal(accessKey.id)
     if (!result.ok) return result
     setSecret(result.secret)
@@ -74,7 +75,7 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
       <div className="settings-card">
         <SettingsRow title="API Key">
           <span className="settings-value settings-mono">{secret ?? `sk-••••••••••••${accessKey.tail}`}</span>
-          <IconButton icon={secret ? 'eye-off' : 'eye'} iconSize={17} label={secret ? '隐藏 API Key' : '显示 API Key'} title={secret ? '隐藏' : '显示'} disabled={pending} onClick={() => secret ? setSecret(undefined) : void submit(reveal)} />
+          {onReveal && <IconButton icon={secret ? 'eye-off' : 'eye'} iconSize={17} label={secret ? '隐藏 API Key' : '显示 API Key'} title={secret ? '隐藏' : '显示'} disabled={pending} onClick={() => secret ? setSecret(undefined) : void submit(reveal)} />}
           <IconButton icon="copy" iconSize={17} label="复制 API Key" title="复制" disabled={pending} onClick={() => void submit(() => onCopySecret(accessKey.id))} />
         </SettingsRow>
         {addresses.map(({ kind, label, detail }) => <SettingsRow key={kind} title={label} description={detail}><Button disabled={pending} aria-label={`复制 ${label}地址`} onClick={() => void submit(() => onCopyAddress(kind))}><Icon name="copy" size={16} />复制地址</Button></SettingsRow>)}
@@ -84,18 +85,45 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
   )
 }
 
-export type KeyModels = 'all' | 'text' | 'media'
+/** 新建时能选的模型范围，由账号决定。第一个是默认。 */
+export interface KeyModelScope {
+  value: string
+  label: string
+}
+
+/** 多到这个数以上一行放不下，改成一行一个。 */
+const inlineScopeLimit = 3
+
 export type KeyLifetime = 'forever' | '30' | '90' | '365'
 
 export interface NewKeyRequest {
   name: string
-  models: KeyModels
+  models: string
   lifetime: KeyLifetime
+}
+
+function ModelScopes({ scopes, value, onChange }: { scopes: ReadonlyArray<KeyModelScope> | null; value: string | undefined; onChange(value: string): void }) {
+  if (!scopes) return <span className="settings-faint" role="status">正在读取</span>
+  if (value === undefined) return <span className="settings-faint" role="alert">暂无可用模型</span>
+  if (scopes.length <= inlineScopeLimit) return <Segmented label="可用模型" options={scopes} value={value} onChange={onChange} />
+  return (
+    <div className="settings-key-scopes" role="radiogroup" aria-label="可用模型">
+      {scopes.map((scope) => (
+        <label key={scope.value}>
+          <input type="radio" name="key-models" checked={scope.value === value} onChange={() => onChange(scope.value)} />
+          <span>{scope.label}</span>
+        </label>
+      ))}
+    </div>
+  )
 }
 
 interface NewKeyDialogProps extends AccessKeyHandlers {
   takenNames: ReadonlyArray<string>
-  onCreate(request: NewKeyRequest): Promise<{ ok: true; key: AccessKeySummary } | Extract<SettingsActionResult, { ok: false }>>
+  /** 还在读是 null。 */
+  modelScopes: ReadonlyArray<KeyModelScope> | null
+  /** 建好了但还没读到新的那一个时不给 `key`，弹窗直接关上。 */
+  onCreate(request: NewKeyRequest): Promise<{ ok: true; key?: AccessKeySummary } | Extract<SettingsActionResult, { ok: false }>>
   onClose(): void
 }
 
@@ -105,22 +133,24 @@ export function findKeyNameProblem(name: string, takenNames: ReadonlyArray<strin
   return takenNames.includes(wanted) ? '名称已存在' : undefined
 }
 
-export function NewKeyDialog({ takenNames, onCreate, onClose, ...handlers }: NewKeyDialogProps) {
+export function NewKeyDialog({ takenNames, modelScopes, onCreate, onClose, ...handlers }: NewKeyDialogProps) {
   const [name, setName] = useState('')
-  const [models, setModels] = useState<KeyModels>('all')
+  const [chosenModels, setModels] = useState<string>()
   const [lifetime, setLifetime] = useState<KeyLifetime>('forever')
   const [error, setError] = useState<string>()
   const [created, setCreated] = useState<AccessKeySummary>()
   const { pending, run } = useSettingsAction()
+  const models = chosenModels ?? modelScopes?.[0]?.value
 
   async function create() {
     const problem = findKeyNameProblem(name, takenNames)
     setError(problem)
-    if (problem) return
+    if (problem || models === undefined) return
     const result = await run(async () => {
       const outcome = await onCreate({ name: name.trim(), models, lifetime })
       if (!outcome.ok) return outcome
-      setCreated(outcome.key)
+      if (outcome.key) setCreated(outcome.key)
+      else onClose()
       return { ok: true }
     })
     if (result && !result.ok) setError(result.message)
@@ -135,7 +165,7 @@ export function NewKeyDialog({ takenNames, onCreate, onClose, ...handlers }: New
       className="settings-key-dialog"
       onClose={onClose}
       onSubmit={() => void create()}
-      footer={<><Button variant="quiet" onClick={onClose}>取消</Button><span className="xm-spacer" /><Button variant="primary" type="submit" disabled={pending}>创建</Button></>}
+      footer={<><Button variant="quiet" onClick={onClose}>取消</Button><span className="xm-spacer" /><Button variant="primary" type="submit" disabled={pending || models === undefined}>创建</Button></>}
     >
       <h2 className="settings-key-name">新建 API Key</h2>
       <Field
@@ -152,7 +182,7 @@ export function NewKeyDialog({ takenNames, onCreate, onClose, ...handlers }: New
           setError(undefined)
         }}
       />
-      <div className="settings-key-choice"><b>可用模型</b><Segmented<KeyModels> label="可用模型" options={[{ value: 'all', label: '全部模型' }, { value: 'text', label: '仅文本模型' }, { value: 'media', label: '仅图片与视频' }]} value={models} onChange={setModels} /></div>
+      <div className="settings-key-choice"><b>可用模型</b><ModelScopes scopes={modelScopes} value={models} onChange={setModels} /></div>
       <div className="settings-key-choice"><b>有效期</b><Segmented<KeyLifetime> label="有效期" options={[{ value: 'forever', label: '永久有效' }, { value: '30', label: '30 天' }, { value: '90', label: '90 天' }, { value: '365', label: '1 年' }]} value={lifetime} onChange={setLifetime} /></div>
     </SettingsSubdialog>
   )
