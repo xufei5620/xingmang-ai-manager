@@ -2711,4 +2711,105 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       expect(afterSecond.ok && afterSecond.data.messages.filter((m) => m.role === 'assistant' && m.status === 'completed')).toHaveLength(2)
     }
   })
+
+  it('supports allowFreeText/secretInput, enforces required questions and single-question skip, and never leaks freeTextAnswers', async () => {
+    const privateInput = 'private-free-text-value-xyz'
+    const backend = createMockUiBackend({ scenario: 'awaiting-answer' })
+    const events: ChatDomainEvent[] = []
+    backend.chat.subscribe((ev) => events.push(ev))
+
+    const list = await backend.chat.listConversations({ providerId: 'codex' })
+    expect(list.ok).toBe(true)
+    if (!list.ok) return
+    const qConvId = list.data.items[0]!.conversationId
+    const detail = await backend.chat.getConversation({ conversationId: qConvId })
+    expect(detail.ok && detail.data.pendingRequest?.kind === 'question').toBe(true)
+    if (!detail.ok || !detail.data.pendingRequest || detail.data.pendingRequest.kind !== 'question') return
+    const req = detail.data.pendingRequest
+    const extraNote = req.questions.find((q) => q.id === 'extra-note')
+    expect(extraNote?.allowFreeText).toBe(true)
+    expect(extraNote?.secretInput).toBe(true)
+    expect(extraNote?.options).toEqual([])
+
+    // 不允许自由输入的题目传 freeTextAnswers 必须拒收
+    const unsupportedFree = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      freeTextAnswers: { 'target-module': '不可手填' },
+    })
+    expect(unsupportedFree.ok).toBe(false)
+    if (!unsupportedFree.ok) expect(unsupportedFree.error.code).toBe('INVALID_INPUT')
+
+    // 自由输入超长 2001 字必须拒收
+    const tooLongFree = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      freeTextAnswers: { 'extra-note': '文'.repeat(2001) },
+    })
+    expect(tooLongFree.ok).toBe(false)
+
+    // 2686-1: 含必答题时不允许传 unanswered: true 跳过，提示必须为「请先回答必答题。」
+    const badMixedSkip = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      unanswered: true,
+    })
+    expect(badMixedSkip.ok).toBe(false)
+    if (!badMixedSkip.ok) expect(badMixedSkip.error.code).toBe('INVALID_INPUT')
+
+    const rejectRequiredSkip = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: {},
+      unanswered: true,
+    })
+    expect(rejectRequiredSkip.ok).toBe(false)
+    if (!rejectRequiredSkip.ok) {
+      expect(rejectRequiredSkip.error.code).toBe('INVALID_INPUT')
+      expect(rejectRequiredSkip.error.customerMessage).toBe('请先回答必答题。')
+    }
+
+    // 允许自由输入且带 secretInput 时正常提交，但输入文本绝不写入对话记录或事件
+    const validFree = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      freeTextAnswers: { 'extra-note': privateInput },
+    })
+    expect(validFree.ok).toBe(true)
+    const afterDetail = await backend.chat.getConversation({ conversationId: qConvId })
+    expect(afterDetail.ok).toBe(true)
+    if (afterDetail.ok) {
+      expect(JSON.stringify(afterDetail.data.messages)).not.toContain(privateInput)
+      expect(afterDetail.data.messages.at(-1)?.content).toContain('已收到')
+    }
+    expect(JSON.stringify(events)).not.toContain(privateInput)
+
+    // 单题跳过非必答题（仅答 target-module，extra-note 留空）可成功提交
+    const partialBackend = createMockUiBackend({ scenario: 'awaiting-answer' })
+    const partialList = await partialBackend.chat.listConversations({ providerId: 'codex' })
+    expect(partialList.ok).toBe(true)
+    if (!partialList.ok) return
+    const pConvId = partialList.data.items[0]!.conversationId
+    const pDetail = await partialBackend.chat.getConversation({ conversationId: pConvId })
+    if (!pDetail.ok || !pDetail.data.pendingRequest || pDetail.data.pendingRequest.kind !== 'question') return
+
+    const partialOk = await partialBackend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: pConvId,
+      requestId: pDetail.data.pendingRequest.requestId,
+      answers: { 'target-module': ['充值订阅'] },
+    })
+    expect(partialOk.ok).toBe(true)
+    const afterPartial = await partialBackend.chat.getConversation({ conversationId: pConvId })
+    expect(afterPartial.ok && afterPartial.data.runState).toBe('idle')
+  })
 })
