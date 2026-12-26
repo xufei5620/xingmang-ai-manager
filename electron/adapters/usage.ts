@@ -271,20 +271,25 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
 
   function getEarliestDay(lease: BillingLease): Promise<string | null> {
     return remember(earliestDays, accountKey(lease), async () => {
-      const everything: NewApiAccountUsageQuery = lease.siteId === 'xm'
-        ? { type: usageLogTypes.completed, recordsOnly: true }
-        : spanQuery(lease, { from: '2020-01-01', to: toLocalDay(new Date(now())) })
-      const { total } = await read(lease, () => client.getUsage({ ...everything, page: 1, pageSize: 1 }))
-      if (total === 0) return null
-      const { records: [oldest] } = await read(lease, () => client.getUsage({ ...everything, page: total, pageSize: 1 }))
-      const at = Date.parse(oldest?.createdAt ?? '')
-      if (!Number.isFinite(at)) throw new Error('账号服务返回的用量时间不对')
-      if (total < serverCountLimit) return toLocalDay(new Date(at))
-      // 条数到顶时翻到的不是最早那条，至少让客户能选到九十天前。
-      const recent = new Date(now())
-      recent.setDate(recent.getDate() - 89)
-      return toLocalDay(new Date(Math.min(at, recent.getTime())))
+      // 只有失败或退款的账号也算用过，三种都要问；不带种类去问会把充值那些记录也算进来。
+      const queries: NewApiAccountUsageQuery[] = lease.siteId === 'xm'
+        ? Object.values(usageLogTypes).map((type) => ({ type, recordsOnly: true }))
+        : [spanQuery(lease, { from: '2020-01-01', to: toLocalDay(new Date(now())) })]
+      const times = (await Promise.all(queries.map((query) => readOldestTime(lease, query)))).filter((at) => at !== null)
+      return times.length ? toLocalDay(new Date(Math.min(...times))) : null
     })
+  }
+  async function readOldestTime(lease: BillingLease, query: NewApiAccountUsageQuery): Promise<number | null> {
+    const { total } = await read(lease, () => client.getUsage({ ...query, page: 1, pageSize: 1 }))
+    if (total === 0) return null
+    const { records: [oldest] } = await read(lease, () => client.getUsage({ ...query, page: total, pageSize: 1 }))
+    const at = Date.parse(oldest?.createdAt ?? '')
+    if (!Number.isFinite(at)) throw new Error('账号服务返回的用量时间不对')
+    if (total < serverCountLimit) return at
+    // 条数到顶时翻到的不是最早那条，至少让客户能选到九十天前。
+    const recent = new Date(now())
+    recent.setDate(recent.getDate() - 89)
+    return Math.min(at, recent.getTime())
   }
 
   /** 记录多到列不全时，总数改问站点自己的统计，不拿列出来的那部分当全部。 */

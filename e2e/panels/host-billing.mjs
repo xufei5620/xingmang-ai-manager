@@ -28,6 +28,7 @@ function installFakeBridge() {
   const usagePage = (query) => ({ page: query.page, pageSize: query.pageSize, total: 2, totalAmount: 1, conversationCount: null, requestCount: 2, imageCount: 0, dayTotals: [], coveredFrom: null, requests: [request(0), request(1, { billing: { kind: 'unknown' } })] })
   const profile = { id: 'p1', kind: 'business', title: '示例工作室', taxId: '91360200MA0000000X', email: 'demo@example.com', address: '', phone: '', bankName: '', bankAccount: '', revision: 1 }
   const overview = { capabilities: { siteId: 'xm', types: ['ordinary', 'special'], specialRequiredFields: ['address'], supportsReissue: false, supportsSendToEmail: false, supportsProfileRemoval: false }, minimumMinor: 1000, orders: [{ orderRef: 'o-9', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: orders[0].createdAt, tradeNo: 'USR900', topupOrderId: 9 }], profiles: [profile], defaults: { profileId: 'p1', email: 'demo@example.com', type: 'ordinary' } }
+  const invoiceRequest = (page) => ({ id: `page-${page}`, status: 'pending-review', type: 'ordinary', title: `第${page}页工作室`, taxId: '91360200MA0000000X', email: 'demo@example.com', amountMinor: 1800, orderRefs: ['o-9'], invoiceNumber: null, hasDocument: false, reissueRequested: false, reason: null, revision: 1, createdAt: `2026-12-1${page}T03:00:00Z`, issuedAt: null })
   const record = (name, act) => async (...args) => {
     calls.push([name, ...args])
     return act(...args)
@@ -84,7 +85,12 @@ function installFakeBridge() {
         },
         invoice: {
           getOverview: async () => ok(overview),
-          listRequests: async () => ok({ requests: [], nextCursor: null }),
+          listRequests: record('listInvoices', async ({ cursor } = {}) => {
+            if (!setup.invoicePages) return ok({ requests: [], nextCursor: null })
+            const page = Number(cursor ?? 1)
+            if (page === 3) await new Promise((resolve) => { window.fakeHost.releasePage = resolve })
+            return ok({ requests: [invoiceRequest(page)], nextCursor: page < 3 ? String(page + 1) : null })
+          }),
           updateDefaults: record('updateDefaults', async (change) => { overview.defaults = { ...overview.defaults, ...change }; return ok(overview.defaults) }),
           submitRequest: record('submit', async () => fail('RESULT_UNKNOWN', '未收到结果')),
           subscribe: listen('invoice'),
@@ -93,7 +99,7 @@ function installFakeBridge() {
     },
   }
   window.xingmangUi = api
-  window.fakeHost = { calls, setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost = { calls, orders, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
 export default function register({ check, open }) {
@@ -292,6 +298,35 @@ export default function register({ check, open }) {
     assert.deepEqual({ ...submitted[0][0], clientRequestId: undefined }, { purpose: { kind: 'new' }, profileId: 'p1', expectedProfileRevision: 1, email: 'demo@example.com', type: 'ordinary', orderRefs: ['o-9'], expectedAmountMinor: 1800, clientRequestId: undefined })
     await dialog.getByRole('button', { name: '查看开票记录' }).click()
     await settings(page).getByText('暂无开票记录').waitFor()
+  })
+
+  check('a page of invoice records that comes back after the list was read again is dropped', async (page) => {
+    await openRecharge(page, { invoicePages: true })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByRole('radio', { name: '发票' }).or(settings(page).getByRole('tab', { name: '发票' })).first().click()
+    await settings(page).getByText('第1页工作室').waitFor()
+    await settings(page).getByRole('button', { name: '更早的记录' }).click()
+    await settings(page).getByText('第2页工作室').waitFor()
+    await settings(page).getByRole('button', { name: '更早的记录' }).click()
+    await page.waitForFunction(() => window.fakeHost.releasePage)
+    await page.evaluate(() => window.fakeHost.emitInvoices())
+    await settings(page).getByText('第2页工作室').waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.releasePage())
+    await page.waitForTimeout(200)
+    assert.equal(await settings(page).getByText('第3页工作室').count(), 0)
+    await settings(page).getByRole('button', { name: '更早的记录' }).click()
+    await settings(page).getByText('第2页工作室').waitFor()
+  })
+
+  check('the order list is read again when a payment settles', async (page) => {
+    const payment = { tradeNo: 'USR950', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 27, currency: 'CNY' }, topupAmount: 30, creditedUsd: 30, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: true }
+    await openRecharge(page, { payment })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText('¥18.00').first().waitFor()
+    assert.equal(await settings(page).getByText('¥27.00').count(), 0)
+    await page.evaluate(() => window.fakeHost.orders.unshift({ ...window.fakeHost.orders[0], id: 10, amount: 30, paidAmount: 27, tradeNo: 'USR950' }))
+    await push(page, { stage: 'success' })
+    await settings(page).getByText('¥27.00').first().waitFor()
   })
 
   check('pages whose domain is not connected are not offered', async (page) => {

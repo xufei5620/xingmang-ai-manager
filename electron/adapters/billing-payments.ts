@@ -4,6 +4,9 @@ import { paymentFollowUpDelayMs, type PaymentWindowTerminalEvent } from '../paym
 import { storedMethodNameLength, storedPaymentLifetimeMs, storedPlanTitleLength, type BillingPaymentStore, type PaymentOwner, type StoredPayment } from './billing-payment-store'
 import { parseBilling, rejectBilling, rejectReopen, rejectUnfinishedPayment, type BillingLease, type createBillingScope } from './billing-scope'
 
+/** 站点已经收到钱、还没入账的，过了平常的跟单时限以后隔这么久问一次。 */
+const creditingFollowUpMs = 5 * 60 * 1_000
+
 type Stage = 'waiting' | 'confirming' | 'crediting' | 'unconfirmed' | 'review' | 'success' | 'failed' | 'expired'
 export type PaymentDraft = Omit<StoredPayment, 'tradeNo' | 'createdAt' | 'expiresAt' | 'acknowledged'>
 interface Snapshot extends StoredPayment { stage: Stage; canReopen: boolean }
@@ -137,11 +140,11 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   }
   function follow(target: Tracked) {
     stopTimer(target)
-    const delay = paymentFollowUpDelayMs(now() - Date.parse(target.payment.createdAt))
+    // 站点说过钱已收到的，等多久都不改口说「未确认」，过了平常的时限就隔久一点接着问。
+    const delay = paymentFollowUpDelayMs(now() - Date.parse(target.payment.createdAt)) ?? (target.stage === 'crediting' ? creditingFollowUpMs : null)
     const lease = scope.current()
     if (!lease || ownerKey(lease) !== target.owner) return
-    // 站点说过钱已收到的，等多久都不改口说「未确认」。
-    if (delay === null) return target.stage === 'crediting' ? undefined : move(target, 'unconfirmed', lease)
+    if (delay === null) return move(target, 'unconfirmed', lease)
     target.timer = setTimeout(() => {
       target.timer = null
       askThenFollow(target, lease)
@@ -219,13 +222,14 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     },
     onTerminal(lease: BillingLease, { status, tradeNo, confirming }: PaymentWindowTerminalEvent) {
       if (!tradeNo || tracked?.payment.tradeNo !== tradeNo || tracked.owner !== ownerKey(lease)) return
-      if (status === 'failed' && lease.siteId === 'api') {
-        // 付款窗口分不出「没付成」和「付了、入账出错」，自己再问一次才算数。
-        move(tracked, 'confirming', lease)
+      if (lease.siteId === 'api' && (status === 'failed' || status === 'unconfirmed')) {
+        // 付款窗口分不出「没付成」「付了、入账出错」和「付了、还在入账」，自己再问一次才算数。
+        if (tracked.stage !== 'crediting') move(tracked, 'confirming', lease)
         if (following(tracked)) askThenFollow(tracked, lease)
         return
       }
       // 付款窗口报上来的成功，账单那边已经重读过余额。
+      if (status === 'closed' && tracked.stage === 'crediting') return
       move(tracked, status === 'closed' ? confirming ? 'confirming' : 'unconfirmed' : status, lease, false)
     },
     onSessionChanged() {
@@ -253,6 +257,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       check: (input: unknown) => scope.run(async lease => {
         const target = requireTracked(lease, input)
         if (!settled(target.stage)) await ask(target, lease)
+        // 付款窗口自己跟的那一轮有时限，到时候这里要有人接着问。
+        if (live(target) && target.stage === 'crediting' && !target.timer) follow(target)
         return snapshot(target)
       }, true),
       reopen: (input: unknown) => scope.run(async lease => {

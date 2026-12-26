@@ -22,10 +22,12 @@ interface InvoiceTarget {
   readonly showOrderRef: string | null
 }
 
+const settledStages: ReadonlySet<PaymentSnapshot['stage']> = new Set(['success', 'failed', 'expired'])
+
 const noTarget: InvoiceTarget = { startOrderRef: null, showOrderRef: null }
 
-/** 还能回到付款页的那一单。付款在别处有了结果，这里跟着变。 */
-function useOpenTradeNo(payments: UiDomainApis['payments'] | null): string | null {
+/** 还能回到付款页的那一单。付款在别处有了结果，这里跟着变，订单也要重新读。 */
+function useOpenTradeNo(payments: UiDomainApis['payments'] | null, onSettled: () => void): string | null {
   const [payment, setPayment] = useState<PaymentSnapshot | null>(null)
   useEffect(() => {
     if (!payments) return undefined
@@ -35,13 +37,14 @@ function useOpenTradeNo(payments: UiDomainApis['payments'] | null): string | nul
       if (event.type !== 'payment-changed') return
       changedByEvent = true
       setPayment(event.payment)
+      if (event.payment && settledStages.has(event.payment.stage)) onSettled()
     })
     void settle(() => payments.getCurrent()).then((result) => { if (current && result.ok && !changedByEvent) setPayment(result.data) })
     return () => {
       current = false
       unsubscribe()
     }
-  }, [payments])
+  }, [payments, onSettled])
   return payment?.canReopen ? payment.tradeNo : null
 }
 
@@ -50,14 +53,13 @@ function OrdersSettings(props: HostSettingsProps) {
   const today = useToday()
   const invoice: UiDomainApis['invoice'] | null = readyDomains.includes('invoice') ? domains.invoice : null
   const payments: UiDomainApis['payments'] | null = readyDomains.includes('payments') ? domains.payments : null
-  const openTradeNo = useOpenTradeNo(payments)
   const load = useCallback(async () => {
     const [orders, capabilities] = await Promise.all([readAllOrders(billing), billing.getCapabilities()])
     if (!orders.ok) return orders
     if (!capabilities.ok) return capabilities
     return uiOk({ orders: orders.data, siteId: capabilities.data.siteId })
   }, [billing])
-  const { data: loaded, retry } = useLoaded(load)
+  const { data: loaded, refresh: refreshOrders, retry } = useLoaded(load)
 
   const [fresh, setFresh] = useState<InvoiceOverview | null>(null)
   const loadOverview = useCallback(async () => {
@@ -76,6 +78,11 @@ function OrdersSettings(props: HostSettingsProps) {
     setFresh(result.data)
     return result.data
   }, [invoice])
+  const onSettled = useCallback(() => {
+    refreshOrders()
+    void refreshOverview()
+  }, [refreshOrders, refreshOverview])
+  const openTradeNo = useOpenTradeNo(payments, onSettled)
   const overview = readOverview.status === 'ready' ? fresh ?? readOverview.value : null
 
   const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && (intent?.kind === 'invoice-order' || intent?.kind === 'show-invoices') ? 'invoices' : 'orders')

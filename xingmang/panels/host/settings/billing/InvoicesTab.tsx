@@ -81,7 +81,12 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   const [older, setOlder] = useState<RequestList | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   // 第一页重读过，后面几页的次序就不作数了，从头再翻。
-  useEffect(() => setOlder(null), [firstPage])
+  // 第一页重读以后，还在路上的下一页接的是旧的那份，回来了也不能要，不然中间会缺一段。
+  const listVersion = useRef(0)
+  useEffect(() => {
+    listVersion.current += 1
+    setOlder(null)
+  }, [firstPage])
 
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [busyRequestId, setBusyRequestId] = useState<string | null>(null)
@@ -251,8 +256,10 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
     const cursor = (older ?? (firstPage.status === 'ready' ? firstPage.value : null))?.nextCursor
     if (!cursor || loadingMore) return
     setLoadingMore(true)
+    const version = listVersion.current
     const result = await settle(() => invoice.listRequests({ cursor }))
     setLoadingMore(false)
+    if (version !== listVersion.current) return
     if (!result.ok) return report(result.error.customerMessage)
     setOlder((current) => ({ requests: [...current?.requests ?? [], ...result.data.requests], nextCursor: result.data.nextCursor }))
   }

@@ -163,6 +163,11 @@ describe('usage adapter', () => {
     expect(overview.byModel).toContainEqual({ model: 'claude-sonnet-5.6', sourceId: 'claude-code', amount: 2 })
   })
 
+  it.each([5, 6])('finds the first day of an account whose only old records are of type %i', async (type) => {
+    const { service } = setup({ records: [record(1, new Date(2026, 9, 5, 9), { type, quota: 0 })] })
+    expect(valueOf(await service.getOverview({ span: week })).earliestDay).toBe('2026-10-05')
+  })
+
   it('reports an account that never used anything', async () => {
     const { service } = setup()
     expect(valueOf(await service.getOverview({ span: week })).earliestDay).toBeNull()
