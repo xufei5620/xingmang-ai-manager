@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict'
+
+const viewOnlyLabel = '仅允许查看，不允许修改文件'
+
+export default function register({ check, open }) {
+  const openPhone = () => open('应用5_手机遥控', '.phone-channel')
+
+  check('the phone page fits small and large windows and every control stays reachable', async (page) => {
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
+      await page.setViewportSize(viewport)
+      await openPhone()
+      const last = page.getByRole('switch', { name: viewOnlyLabel })
+      await last.scrollIntoViewIfNeeded()
+      const box = await last.boundingBox()
+      assert.ok(box && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height, `${viewport.width} 宽时最后一个开关看不到`)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), viewport.width)
+    }
+  })
+
+  check('the phone page switches with the keyboard and disconnects only after a question', async (page) => {
+    await openPhone()
+    const viewOnly = page.getByRole('switch', { name: viewOnlyLabel })
+    await viewOnly.press('Space')
+    await page.waitForFunction((label) => document.querySelector(`[aria-label="${label}"]`)?.getAttribute('aria-checked') === 'true', viewOnlyLabel)
+    await page.getByRole('button', { name: '断开飞书' }).click()
+    const dialog = page.getByRole('dialog', { name: '断开飞书' })
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '断开飞书' }).click()
+    await dialog.getByText('已绑定 林晓（尾号 7f3a）').waitFor()
+    await dialog.getByRole('button', { name: '断开', exact: true }).click()
+    await page.getByRole('button', { name: '连接飞书' }).waitFor()
+  })
+
+  check('connecting WeChat walks through the code from the phone, pairing and the bound person', async (page) => {
+    await openPhone()
+    await page.getByRole('button', { name: '连接微信' }).click()
+    await page.getByRole('img', { name: '微信登录二维码' }).waitFor()
+    await page.evaluate(() => window.phonePreview.advanceScan({ kind: 'expired' }))
+    await page.getByRole('button', { name: '重新获取' }).click()
+    await page.getByRole('img', { name: '微信登录二维码' }).waitFor()
+    await page.evaluate(() => window.phonePreview.advanceScan({ kind: 'needs-code', wrongCode: false }))
+    const field = page.getByLabel('请输入手机上显示的数字')
+    await field.fill('9')
+    await field.press('Enter')
+    await page.getByText('数字不正确，请对照手机重新输入').waitFor()
+    await field.fill('1234')
+    await field.press('Enter')
+    await page.getByRole('dialog', { name: '配对微信' }).getByText('482913').waitFor()
+    await page.evaluate(() => window.phonePreview.pairPhone('weixin'))
+    await page.getByRole('dialog', { name: '微信已连接' }).getByRole('button', { name: '完成' }).click()
+    await page.getByRole('button', { name: '断开微信' }).click()
+    await page.getByRole('button', { name: '更换手机' }).click()
+    await page.getByRole('dialog', { name: '更换手机' }).getByText('原来的手机将无法继续使用').waitFor()
+  })
+
+  check('a rejected Feishu secret stays in the form with the reason and is gone after closing', async (page) => {
+    await openPhone()
+    await page.evaluate(() => window.phonePreview.change('feishu', { state: 'not-connected', boundPerson: null }))
+    await page.getByRole('button', { name: '连接飞书' }).click()
+    await page.getByLabel('App ID').fill('cli_sample')
+    await page.getByLabel('App Secret').fill('wrong')
+    await page.keyboard.press('Enter')
+    await page.getByText('App ID 或 App Secret 不正确，请核对后重试').waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '连接飞书' }).click()
+    assert.equal(await page.getByLabel('App Secret').inputValue(), '')
+    await page.getByLabel('App ID').fill('cli_sample')
+    await page.getByLabel('App Secret').fill('right')
+    await page.keyboard.press('Enter')
+    await page.getByRole('dialog', { name: '配对飞书' }).waitFor()
+  })
+}
