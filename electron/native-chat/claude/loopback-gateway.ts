@@ -18,6 +18,13 @@ import {
   DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
   createLoopbackRequestTimeout,
 } from '../loopback-timeout'
+import {
+  LOOPBACK_TURN_GATE_REJECT_HEADERS,
+  LOOPBACK_TURN_GATE_REJECT_STATUS,
+  buildAnthropicLoopbackTurnGateRejectErrorBody,
+  createLoopbackTurnGate,
+  type LoopbackTurnGate,
+} from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
 import type { NativeChatErrorCode, NativeChatTokenUsage } from '../types'
 
@@ -45,6 +52,7 @@ export interface ClaudeObservedFailure {
 export interface ClaudeLoopbackGatewayOptions {
   resolveCredentials: () => Promise<ClaudeUpstreamCredentials | null> | ClaudeUpstreamCredentials | null
   probeMode?: boolean
+  turnGate?: LoopbackTurnGate
   allowLoopbackUpstream?: boolean
   connectTimeoutMs?: number
   idleTimeoutMs?: number
@@ -715,6 +723,7 @@ export async function startClaudeLoopbackGateway(
 ): Promise<ClaudeLoopbackGateway> {
   const token = randomBytes(32).toString('base64url')
   const probeMode = Boolean(options.probeMode)
+  const turnGate = options.turnGate ?? createLoopbackTurnGate()
   const allowLoopbackUpstream = Boolean(options.allowLoopbackUpstream)
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
@@ -733,6 +742,19 @@ export async function startClaudeLoopbackGateway(
   let lastObservedUsage: NativeChatTokenUsage | undefined
   let lastObservedFailure: ClaudeObservedFailure | undefined
   const activeControllers = new Map<number, AbortController>()
+
+  const sendTurnGateRejected = (res: ServerResponse): void => {
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+      return
+    }
+    const body = buildAnthropicLoopbackTurnGateRejectErrorBody()
+    res.writeHead(LOOPBACK_TURN_GATE_REJECT_STATUS, {
+      ...LOOPBACK_TURN_GATE_REJECT_HEADERS,
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    })
+    res.end(body)
+  }
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (req.headers.origin !== undefined) {
@@ -758,6 +780,12 @@ export async function startClaudeLoopbackGateway(
     }
     if (probeMode && method === 'POST') {
       sendJsonError(res, 403, 'forbidden', 'Write API routes disabled in probe mode')
+      return
+    }
+
+    const turnLease = method === 'POST' ? turnGate.tryAcquire() : null
+    if (turnLease && !turnLease.allowed) {
+      sendTurnGateRejected(res)
       return
     }
 
@@ -792,6 +820,18 @@ export async function startClaudeLoopbackGateway(
     }
 
     const parentController = new AbortController()
+    let gateAborted = false
+    const onTurnGateAbort = () => {
+      gateAborted = true
+      parentController.abort(new Error('LOOPBACK_TURN_GATE_CLOSED'))
+    }
+    if (turnLease) {
+      if (turnLease.signal.aborted) {
+        onTurnGateAbort()
+      } else {
+        turnLease.signal.addEventListener('abort', onTurnGateAbort, { once: true })
+      }
+    }
     activeControllers.set(reqSeq, parentController)
 
     const timeout = createLoopbackRequestTimeout({
@@ -826,6 +866,10 @@ export async function startClaudeLoopbackGateway(
           }
           recordFailureOnce(failure)
           sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
+          return
+        }
+        if (gateAborted) {
+          sendTurnGateRejected(res)
           return
         }
         if (timeout.signal.aborted || closed) {
@@ -903,6 +947,10 @@ export async function startClaudeLoopbackGateway(
             sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
             return
           }
+          if (gateAborted) {
+            sendTurnGateRejected(res)
+            return
+          }
           if (timeout.signal.aborted || closed) {
             return
           }
@@ -937,6 +985,8 @@ export async function startClaudeLoopbackGateway(
           }
           recordFailureOnce(failure)
           sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
+        } else if (gateAborted) {
+          sendTurnGateRejected(res)
         }
         return
       }
@@ -968,6 +1018,10 @@ export async function startClaudeLoopbackGateway(
           }
           recordFailureOnce(failure)
           sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
+          return
+        }
+        if (gateAborted) {
+          sendTurnGateRejected(res)
           return
         }
         if (timeout.signal.aborted || closed) {
@@ -1194,7 +1248,7 @@ export async function startClaudeLoopbackGateway(
               retryable: true,
               timedOut: true,
             })
-          } else if (!timeout.signal.aborted && !closed) {
+          } else if (!gateAborted && !timeout.signal.aborted && !closed) {
             const detail = redactClaudeDiagnosticString(
               streamErr instanceof Error ? streamErr.message : String(streamErr),
               secrets,
@@ -1235,6 +1289,10 @@ export async function startClaudeLoopbackGateway(
           }
           recordFailureOnce(failure)
           sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
+          return
+        }
+        if (gateAborted) {
+          sendTurnGateRejected(res)
           return
         }
         if (timeout.signal.aborted || closed) {
@@ -1292,6 +1350,10 @@ export async function startClaudeLoopbackGateway(
         res.end(responseText)
       }
     } finally {
+      if (turnLease) {
+        turnLease.signal.removeEventListener('abort', onTurnGateAbort)
+        turnLease.release()
+      }
       timeout.dispose()
       res.removeListener('close', onClientClose)
       activeControllers.delete(reqSeq)
@@ -1366,6 +1428,7 @@ export async function startClaudeLoopbackGateway(
       }
       closed = true
       revoked = true
+      turnGate.dispose('gateway-closed')
       abortActiveRequests()
       await new Promise<void>((resolve) => {
         server.close(() => resolve())

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import { createRequire } from 'node:module'
@@ -26,8 +27,22 @@ function readIntArg(flagName, fallback) {
   return fallback
 }
 
+function readStringArg(flagName) {
+  for (let i = 0; i < process.argv.length; i += 1) {
+    const arg = process.argv[i]
+    if (arg === flagName && process.argv[i + 1]) {
+      return process.argv[i + 1].trim()
+    }
+    if (arg.startsWith(`${flagName}=`)) {
+      return arg.slice(flagName.length + 1).trim()
+    }
+  }
+  return null
+}
+
 const streamSeconds = readIntArg('--stream-seconds', 185)
 const streamIntervalSeconds = readIntArg('--interval-seconds', 15)
+const expectedCliVersion = readStringArg('--require-version')
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-claude-real-check-'))
 const cleanProjDir = path.join(tempRoot, 'proj-clean')
@@ -74,6 +89,7 @@ fs.writeFileSync(
 
 let serverMode = 'ok'
 let hitCount = 0
+let postHitCount = 0
 let lastBodyText = ''
 let lastBodyObj = null
 let lastToolResultText = ''
@@ -119,6 +135,73 @@ function sendTextSse(res, model, text) {
   res.end()
 }
 
+function sendMultiBlockDedupSse(res, model) {
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
+  sendSseEvent(res, 'message_start', {
+    type: 'message_start',
+    message: {
+      id: `msg_dedup_${String(hitCount)}`,
+      type: 'message',
+      role: 'assistant',
+      content: [],
+      model,
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 22, output_tokens: 4 },
+    },
+  })
+  sendSseEvent(res, 'content_block_start', {
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'thinking', thinking: '' },
+  })
+  sendSseEvent(res, 'content_block_delta', {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'thinking_delta', thinking: 'Thinking ' },
+  })
+  sendSseEvent(res, 'content_block_delta', {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'thinking_delta', thinking: 'step once. ' },
+  })
+  sendSseEvent(res, 'content_block_delta', {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'signature_delta', signature: 'sig_real_check_dedup' },
+  })
+  sendSseEvent(res, 'content_block_stop', { type: 'content_block_stop', index: 0 })
+  sendSseEvent(res, 'content_block_start', {
+    type: 'content_block_start',
+    index: 1,
+    content_block: { type: 'text', text: '' },
+  })
+  sendSseEvent(res, 'content_block_delta', {
+    type: 'content_block_delta',
+    index: 1,
+    delta: { type: 'text_delta', text: 'Dedup block one. ' },
+  })
+  sendSseEvent(res, 'content_block_stop', { type: 'content_block_stop', index: 1 })
+  sendSseEvent(res, 'content_block_start', {
+    type: 'content_block_start',
+    index: 2,
+    content_block: { type: 'text', text: '' },
+  })
+  sendSseEvent(res, 'content_block_delta', {
+    type: 'content_block_delta',
+    index: 2,
+    delta: { type: 'text_delta', text: 'Dedup block two.' },
+  })
+  sendSseEvent(res, 'content_block_stop', { type: 'content_block_stop', index: 2 })
+  sendSseEvent(res, 'message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: 'end_turn', stop_sequence: null },
+    usage: { output_tokens: 18 },
+  })
+  sendSseEvent(res, 'message_stop', { type: 'message_stop' })
+  res.end()
+}
+
 function sendToolUseSse(res, model, toolUseId, toolName, inputPayload) {
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
   sendSseEvent(res, 'message_start', {
@@ -158,6 +241,9 @@ const server = http.createServer((req, res) => {
   const chunks = []
   req.on('data', (chunk) => chunks.push(chunk))
   req.on('end', () => {
+    if ((req.method ?? 'GET').toUpperCase() === 'POST') {
+      postHitCount += 1
+    }
     if (req.url?.includes('count_tokens')) {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ input_tokens: 10 }))
@@ -227,6 +313,18 @@ const server = http.createServer((req, res) => {
       setTimeout(() => {
         res.destroy()
       }, 40)
+      return
+    }
+
+    if (serverMode === 'multi-block-dedup') {
+      sendMultiBlockDedupSse(res, reqModel)
+      return
+    }
+
+    if (serverMode === 'exit-plan-mode' && !hasToolResult) {
+      sendToolUseSse(res, reqModel, `toolu_exit_plan_${String(hitCount)}`, 'ExitPlanMode', {
+        allowedPrompts: [],
+      })
       return
     }
 
@@ -355,6 +453,19 @@ try {
     ?? ''
   ).trim()
 
+  const cliVersionOutput = execFileSync(overrideBin || 'claude', ['--version'], {
+    encoding: 'utf8',
+    shell: false,
+  }).trim()
+  console.log(`[claude-real-check] binaryVersion="${cliVersionOutput}"`)
+  if (expectedCliVersion) {
+    assert.equal(
+      cliVersionOutput.includes(expectedCliVersion),
+      true,
+      `Expected real claude CLI version "${expectedCliVersion}", got "${cliVersionOutput}"`,
+    )
+  }
+
   const createConfiguredAdapter = (envExtra = {}) =>
     createClaudeNativeChatAdapter({
       allowLoopbackUpstream: true,
@@ -390,7 +501,7 @@ try {
     })
 
   // 1. readOptions + real canonical resolvedModel + effort Chinese labels + project settings isolation comparison
-  console.log('[claude-real-check] 1/7 Probing real claude.exe options & project isolation...')
+  console.log('[claude-real-check] 1/8 Probing real claude.exe options & project isolation...')
   const cleanAdapter = createConfiguredAdapter()
   cleanGuard = createNativeChatGuard(cleanAdapter, { userHome: homeDir })
   const adapter = createConfiguredAdapter()
@@ -425,7 +536,7 @@ try {
   console.log(`[claude-real-check]   models=${JSON.stringify(poisonedOptsRes.data.models.map((m) => m.id))}, effortLabels=${JSON.stringify(allEffortLabels)}`)
 
   // 2. Compare clean vs poisoned project runtime (system prompt / model / permission mode)
-  console.log('[claude-real-check] 2/7 Comparing clean vs poisoned projectFolder execution...')
+  console.log('[claude-real-check] 2/8 Comparing clean vs poisoned projectFolder execution...')
   const cleanEvents = []
   cleanGuard.subscribe((evt) => cleanEvents.push(evt))
   const cleanOpen = await cleanGuard.openOrResumeSession({
@@ -471,7 +582,7 @@ try {
   console.log('[claude-real-check]   PASS project .claude/settings.json, .claude/settings.local.json, CLAUDE.md, .mcp.json fully ignored')
 
   // 3. HTTP 500, HTTP 403 balance, SSE drop -> all 1 upstream hit (CLAUDE_CODE_MAX_RETRIES=0)
-  console.log('[claude-real-check] 3/7 Testing 500, 403 balance -> INSUFFICIENT_BALANCE, and SSE drop (1 hit each)...')
+  console.log('[claude-real-check] 3/8 Testing 500, 403 balance -> INSUFFICIENT_BALANCE, and SSE drop (1 hit each)...')
   serverMode = '500'
   let beforeHits = hitCount
   evtIdx = events.length
@@ -496,7 +607,7 @@ try {
   console.log('[claude-real-check]   PASS 500/403/stream-drop each made strictly 1 upstream hit; 403 -> INSUFFICIENT_BALANCE')
 
   // 4. skillIds rejected + missing attachment rejected (0 hits) + valid PNG & text forwarded
-  console.log('[claude-real-check] 4/7 Testing skillIds rejection + attachment resolution...')
+  console.log('[claude-real-check] 4/8 Testing skillIds rejection + attachment resolution...')
   serverMode = 'ok'
   beforeHits = hitCount
   const skillErr = await guard.sendMessage({
@@ -540,7 +651,7 @@ try {
   console.log('[claude-real-check]   PASS skillIds=SKILL_UNSUPPORTED, missing att=0 hits, PNG+text forwarded')
 
   // 5. AskUserQuestion live flow: partial answer + single skipped question, then full unanswered deny
-  console.log('[claude-real-check] 5/7 Testing live AskUserQuestion partial skip + full unanswered deny...')
+  console.log('[claude-real-check] 5/8 Testing live AskUserQuestion partial skip + full unanswered deny...')
   serverMode = 'ask-user-question'
   evtIdx = events.length
   await guard.sendMessage({
@@ -587,7 +698,7 @@ try {
   console.log('[claude-real-check]   PASS AskUserQuestion partial skip zero-fabrication & full unanswered deny completed')
 
   // 6. Plan mode full lifecycle: plan -> default -> plan on real CLI
-  console.log('[claude-real-check] 6/7 Testing Plan mode flow (plan -> default -> plan)...')
+  console.log('[claude-real-check] 6/8 Testing Plan mode flow (plan -> default -> plan)...')
   await guard.close({ nativeSessionId: sid, timeoutMs: 5_000 })
   const planOpen = await guard.openOrResumeSession({
     projectFolder: poisonedProjDir,
@@ -633,18 +744,123 @@ try {
   assert.equal(planTurn3.type, 'turn-completed', `Plan turn 3 failed: ${JSON.stringify(planTurn3)}`)
   console.log('[claude-real-check]   PASS Plan mode flow (plan -> default -> plan) verified')
 
-  // 7. Continuous slow SSE stream > 3 minutes (default 185s) without 2-minute cutoff
-  console.log(`[claude-real-check] 7/7 Running >3-min continuous slow SSE stream (${String(streamSeconds)}s)...`)
+  // 7. Multi-block thinking + 2 text blocks dedup (2684-11), approved ExitPlanMode recovery (2684-12), and 10s quiet 0-hit isolation (2684-10)
+  console.log('[claude-real-check] 7/8 Testing thinking+2 text blocks dedup, approved ExitPlanMode recovery, and 10s quiet isolation...')
+  await guard.close({ nativeSessionId: planSid, timeoutMs: 5_000 })
+
+  const recOpen = await guard.openOrResumeSession({
+    projectFolder: poisonedProjDir,
+    modelId: preferredModel,
+    permissionMode: 'accept-edits',
+    interactionMode: 'plan',
+  })
+  assert.equal(recOpen.ok, true, `ExitPlanMode recovery session open failed: ${JSON.stringify(recOpen)}`)
+  const recSid = recOpen.data.nativeSessionId
+
+  // 7a. Thinking + 2 text blocks dedup on real claude.exe
+  serverMode = 'multi-block-dedup'
+  evtIdx = events.length
+  const dedupSend = await guard.sendMessage({
+    requestId: 'rc-dedup-multi',
+    nativeSessionId: recSid,
+    text: 'multi block dedup probe',
+    permissionMode: 'accept-edits',
+    interactionMode: 'plan',
+  })
+  assert.equal(dedupSend.ok, true, `Dedup send failed: ${JSON.stringify(dedupSend)}`)
+  const dedupDone = await waitForEvent(events, evtIdx, (e) => e.type === 'turn-completed' || e.type === 'turn-failed', 25_000, 'dedup done')
+  assert.equal(dedupDone.type, 'turn-completed', `Dedup turn failed: ${JSON.stringify(dedupDone)}`)
+  const dedupEvents = events.slice(evtIdx)
+  const dedupReasoning = dedupEvents
+    .filter((e) => e.type === 'text-delta' && e.channel === 'reasoning')
+    .map((e) => e.delta)
+    .join('')
+  const dedupAnswer = dedupEvents
+    .filter((e) => e.type === 'text-delta' && e.channel === 'text')
+    .map((e) => e.delta)
+    .join('')
+  assert.equal(dedupReasoning, 'Thinking step once. ', `Reasoning duplicated or mismatched: ${JSON.stringify(dedupReasoning)}`)
+  assert.equal(dedupAnswer, 'Dedup block one. Dedup block two.', `Answer text duplicated or mismatched: ${JSON.stringify(dedupAnswer)}`)
+
+  // 7b. Approved ExitPlanMode stays connected & completes + follow-up succeeds
+  serverMode = 'exit-plan-mode'
+  evtIdx = events.length
+  await guard.sendMessage({
+    requestId: 'rc-exit-plan-1',
+    nativeSessionId: recSid,
+    text: 'Exit plan mode cleanly',
+    permissionMode: 'accept-edits',
+    interactionMode: 'plan',
+  })
+  const exitPlanApproval = await waitForEvent(
+    events,
+    evtIdx,
+    (e) => e.type === 'approval-requested' && e.toolName === 'ExitPlanMode',
+    25_000,
+    'ExitPlanMode approval request',
+  )
+  const exitApproveRes = await guard.respondApproval({
+    nativeSessionId: recSid,
+    approvalId: exitPlanApproval.approvalId,
+    decision: 'allow-once',
+  })
+  assert.equal(exitApproveRes.ok, true, `ExitPlanMode approve failed: ${JSON.stringify(exitApproveRes)}`)
+  const exitTurnDone = await waitForEvent(
+    events,
+    evtIdx,
+    (e) => e.type === 'turn-completed' || e.type === 'turn-failed',
+    25_000,
+    'ExitPlanMode turn done',
+  )
+  assert.equal(exitTurnDone.type, 'turn-completed', `ExitPlanMode turn failed/disconnected: ${JSON.stringify(exitTurnDone)}`)
+  const exitSlice = events.slice(evtIdx)
+  assert.equal(exitSlice.some((e) => e.type === 'disconnected'), false, 'Session must not disconnect after ExitPlanMode approval')
+  const degradedToAsk = exitSlice.some(
+    (e) => e.type === 'action-completed' && typeof e.output === 'string' && e.output.includes('每次询问'),
+  )
+  const nextPermMode = degradedToAsk ? 'ask' : 'accept-edits'
+
+  // 7c. 10s quiet window -> 0 upstream POST hits, then follow-up works
+  const quietPostHitsBefore = postHitCount
+  await new Promise((resolve) => setTimeout(resolve, 10_000))
+  assert.equal(
+    postHitCount - quietPostHitsBefore,
+    0,
+    `Expected 0 idle POST hits over 10s post-turn quiet window, got ${String(postHitCount - quietPostHitsBefore)}`,
+  )
+
+  serverMode = 'ok'
+  evtIdx = events.length
+  const followupAfterPlan = await guard.sendMessage({
+    requestId: 'rc-exit-plan-followup',
+    nativeSessionId: recSid,
+    text: 'Followup after approved plan exit and quiet window',
+    permissionMode: nextPermMode,
+    interactionMode: 'default',
+  })
+  assert.equal(followupAfterPlan.ok, true, `Followup send failed: ${JSON.stringify(followupAfterPlan)}`)
+  const followupPlanDone = await waitForEvent(
+    events,
+    evtIdx,
+    (e) => e.type === 'turn-completed' || e.type === 'turn-failed',
+    25_000,
+    'Followup after plan exit done',
+  )
+  assert.equal(followupPlanDone.type, 'turn-completed', `Followup after plan exit failed: ${JSON.stringify(followupPlanDone)}`)
+  console.log(`[claude-real-check]   PASS dedup (no double blocks), approved ExitPlanMode (${degradedToAsk ? 'degraded->ask' : 'recovered accept-edits'}), and 10s quiet window (0 hits)`)
+
+  // 8. Continuous slow SSE stream > 3 minutes (default 185s) without 2-minute cutoff
+  console.log(`[claude-real-check] 8/8 Running >3-min continuous slow SSE stream (${String(streamSeconds)}s)...`)
   serverMode = 'slow-stream'
   beforeHits = hitCount
   evtIdx = events.length
   const slowStartedAt = Date.now()
   await guard.sendMessage({
     requestId: 'rc-slow-stream',
-    nativeSessionId: planSid,
+    nativeSessionId: recSid,
     text: 'long slow stream response',
-    permissionMode: 'ask',
-    interactionMode: 'plan',
+    permissionMode: nextPermMode,
+    interactionMode: 'default',
   })
   const slowDone = await waitForEvent(
     events,

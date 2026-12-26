@@ -200,6 +200,8 @@ rl.on('line', (line) => {
     expect(permResp).toEqual({ echoedSubtype: 'set_permission_mode' })
     const flagResp = await client.applyFlagSettings({ effortLevel: 'high' })
     expect(flagResp).toEqual({ echoedSubtype: 'apply_flag_settings' })
+    const stopTaskResp = await client.stopTask('bg-task-123')
+    expect(stopTaskResp).toEqual({ echoedSubtype: 'stop_task' })
 
     await expect(client.sendControlRequest('fail_me')).rejects.toSatisfy((err: unknown) => {
       return (

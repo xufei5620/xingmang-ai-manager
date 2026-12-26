@@ -113,6 +113,7 @@ export interface ClaudeStreamClient {
   getContextUsage(detail?: string, timeoutMs?: number): Promise<Record<string, unknown>>
   setPermissionMode(mode: ClaudeWirePermissionMode, timeoutMs?: number): Promise<Record<string, unknown>>
   setModel(model: string, timeoutMs?: number): Promise<Record<string, unknown>>
+  stopTask(taskId: string, timeoutMs?: number): Promise<Record<string, unknown>>
   close(gracefulTimeoutMs?: number): Promise<void>
   forceKill(): Promise<void>
 }
@@ -834,6 +835,9 @@ export async function spawnClaudeStreamClient(
     },
     setModel(model, timeoutMs) {
       return sendControlRequest('set_model', { model }, timeoutMs)
+    },
+    stopTask(taskId, timeoutMs) {
+      return sendControlRequest('stop_task', { task_id: taskId }, timeoutMs)
     },
     close,
     forceKill,

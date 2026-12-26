@@ -1343,4 +1343,413 @@ rl.on('line', async (line) => {
     const closeRecovered = await unkillableAdapter.close()
     expect(closeRecovered.closed).toBe(true)
   })
+
+  it('2684-10: closes loopback turnGate + stops tracked background tasks after turn exit and blocks post-turn HTTP requests with 403 x-should-retry=false', async () => {
+    const sb = makeSandbox()
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-bg-task-key' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'post-turn-bg-ping',
+        FAKE_CLAUDE_TRACE_FILE: sb.traceFile,
+      },
+    })
+    const guard = createNativeChatGuard(adapter, { userHome: sb.homeDir })
+    cleanups.push(() => guard.close({ reason: 'shutdown' }).then(() => undefined))
+
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((e) => events.push(e))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    if (!opened.ok) throw new Error('open failed')
+
+    await guard.sendMessage({
+      requestId: 'req-bg-1',
+      nativeSessionId: opened.data.nativeSessionId,
+      text: 'Trigger post turn ping',
+      permissionMode: 'ask',
+    })
+
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+
+    await vi.waitFor(() => {
+      const trace = readTraceEntries(sb.traceFile)
+      expect(trace.some((e) => 'postTurnHttpStatus' in e)).toBe(true)
+    }, { timeout: 5_000 })
+
+    const trace = readTraceEntries(sb.traceFile)
+    const pingEntry = trace.find((e) => 'postTurnHttpStatus' in e)
+    expect(pingEntry).toMatchObject({
+      postTurnHttpStatus: 403,
+      postTurnRetryHeader: 'false',
+    })
+    expect(JSON.parse(String(pingEntry?.postTurnBody ?? ''))).toMatchObject({
+      type: 'error',
+      error: {
+        type: 'permission_error',
+        code: 'TURN_NOT_ACTIVE',
+      },
+    })
+    expect(trace.some((e) => e.stopTaskId === 'bg-task-1')).toBe(true)
+    expect(relay.records).toHaveLength(1)
+    expect(events.some((e) => e.type === 'turn-failed')).toBe(false)
+  })
+
+  it('2684-11: deduplicates thinking + multiple single-block assistant text blocks per message without dropping non-streamed text', async () => {
+    const sb = makeSandbox()
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    // Case A: thinking + 2 text blocks in one msgId, each followed by single-block assistant frame
+    const multiAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-dedup-key' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'thinking-and-two-text-blocks',
+      },
+    })
+    const multiGuard = createNativeChatGuard(multiAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => multiGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const multiEvents: NativeChatGuardEvent[] = []
+    multiGuard.subscribe((e) => multiEvents.push(e))
+
+    const openMulti = await multiGuard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    if (!openMulti.ok) throw new Error('openMulti failed')
+    await multiGuard.sendMessage({
+      requestId: 'req-dedup-multi',
+      nativeSessionId: openMulti.data.nativeSessionId,
+      text: 'Dedup multi blocks',
+      permissionMode: 'ask',
+    })
+    await vi.waitFor(() => {
+      expect(multiEvents.some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+
+    const reasoningText = multiEvents
+      .filter((e) => e.type === 'text-delta' && e.channel === 'reasoning')
+      .map((e) => (e.type === 'text-delta' ? e.delta : ''))
+      .join('')
+    const answerText = multiEvents
+      .filter((e) => e.type === 'text-delta' && e.channel === 'text')
+      .map((e) => (e.type === 'text-delta' ? e.delta : ''))
+      .join('')
+    expect(reasoningText).toBe('Think step.')
+    expect(answerText).toBe('Alpha one.Beta two.')
+    await multiGuard.close({ reason: 'shutdown' })
+
+    // Case B: text -> tool_use -> text in same messageId + unstreamed assistant-only block
+    const ttAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-dedup-tool-key' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'text-tool-text-same-message',
+      },
+    })
+    const ttGuard = createNativeChatGuard(ttAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => ttGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const ttEvents: NativeChatGuardEvent[] = []
+    ttGuard.subscribe((e) => ttEvents.push(e))
+
+    const openTt = await ttGuard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    if (!openTt.ok) throw new Error('openTt failed')
+    await ttGuard.sendMessage({
+      requestId: 'req-dedup-tt',
+      nativeSessionId: openTt.data.nativeSessionId,
+      text: 'Text tool text',
+      permissionMode: 'ask',
+    })
+    await vi.waitFor(() => {
+      expect(ttEvents.some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+
+    const ttAnswer = ttEvents
+      .filter((e) => e.type === 'text-delta' && e.channel === 'text')
+      .map((e) => (e.type === 'text-delta' ? e.delta : ''))
+      .join('')
+    expect(ttAnswer).toBe('Before tool. After tool. Direct block.')
+  })
+
+  it('2684-12: recovers target permission mode after approved ExitPlanMode transitions to default and gracefully degrades to ask if restore fails instead of killing session', async () => {
+    const sb = makeSandbox()
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    // Case 1: accept-edits + plan -> ExitPlanMode approved -> CLI emits status default -> host recovers acceptEdits -> turn & Turn 2 succeed
+    const recoverAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-plan-recover' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'plan-exit-real-default',
+      },
+    })
+    const recoverGuard = createNativeChatGuard(recoverAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => recoverGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const recoverEvents: NativeChatGuardEvent[] = []
+    recoverGuard.subscribe((e) => recoverEvents.push(e))
+
+    const openRecover = await recoverGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'accept-edits',
+      interactionMode: 'plan',
+    })
+    if (!openRecover.ok) throw new Error('openRecover failed')
+    const recSid = openRecover.data.nativeSessionId
+
+    await recoverGuard.sendMessage({
+      requestId: 'req-plan-rec-1',
+      nativeSessionId: recSid,
+      text: 'Plan then run',
+      permissionMode: 'accept-edits',
+      interactionMode: 'plan',
+    })
+
+    await vi.waitFor(() => {
+      expect(recoverEvents.some((e) => e.type === 'approval-requested' && e.toolName === 'ExitPlanMode')).toBe(true)
+    })
+    const exitReq = recoverEvents.find((e) => e.type === 'approval-requested' && e.toolName === 'ExitPlanMode')
+    if (!exitReq || exitReq.type !== 'approval-requested') throw new Error('missing ExitPlanMode')
+    await recoverGuard.respondApproval({
+      nativeSessionId: recSid,
+      approvalId: exitReq.approvalId,
+      decision: 'allow-once',
+    })
+
+    await vi.waitFor(() => {
+      expect(recoverEvents.some((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-rec-1')).toBe(true)
+    })
+    expect(recoverEvents.some((e) => e.type === 'turn-failed')).toBe(false)
+    expect(recoverEvents.some((e) => e.type === 'action-started' && e.actionType === 'permission-mode')).toBe(true)
+    expect(recoverEvents.some((e) => e.type === 'action-completed' && e.status === 'completed')).toBe(true)
+
+    await recoverGuard.sendMessage({
+      requestId: 'req-plan-rec-2',
+      nativeSessionId: recSid,
+      text: 'Follow-up after exit plan',
+      permissionMode: 'accept-edits',
+      interactionMode: 'default',
+    })
+    await vi.waitFor(() => {
+      expect(recoverEvents.some((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-rec-2')).toBe(true)
+    })
+    const recDone2 = recoverEvents.find((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-rec-2')
+    expect(recDone2 && recDone2.type === 'turn-completed' ? recDone2.text : '').toContain('Turn mode acceptEdits')
+    await recoverGuard.close({ reason: 'shutdown' })
+
+    // Case 2: restore set_permission_mode fails -> gracefully degrades to ask, does NOT kill session
+    const degradeAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-plan-degrade' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'plan-exit-real-default',
+        FAKE_CLAUDE_PLAN_EXIT_SET_RESULT: 'error',
+      },
+    })
+    const degradeGuard = createNativeChatGuard(degradeAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => degradeGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const degEvents: NativeChatGuardEvent[] = []
+    degradeGuard.subscribe((e) => degEvents.push(e))
+
+    const openDeg = await degradeGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'full-access',
+      interactionMode: 'plan',
+    })
+    if (!openDeg.ok) throw new Error('openDeg failed')
+    const degSid = openDeg.data.nativeSessionId
+
+    await degradeGuard.sendMessage({
+      requestId: 'req-plan-deg-1',
+      nativeSessionId: degSid,
+      text: 'Plan then degrade',
+      permissionMode: 'full-access',
+      interactionMode: 'plan',
+    })
+    await vi.waitFor(() => {
+      expect(degEvents.some((e) => e.type === 'approval-requested' && e.toolName === 'ExitPlanMode')).toBe(true)
+    })
+    const degReq = degEvents.find((e) => e.type === 'approval-requested' && e.toolName === 'ExitPlanMode')
+    if (!degReq || degReq.type !== 'approval-requested') throw new Error('missing deg ExitPlanMode')
+    await degradeGuard.respondApproval({
+      nativeSessionId: degSid,
+      approvalId: degReq.approvalId,
+      decision: 'allow-once',
+    })
+    await vi.waitFor(() => {
+      expect(degEvents.some((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-deg-1')).toBe(true)
+    })
+    expect(degEvents.some((e) => e.type === 'turn-failed')).toBe(false)
+    expect(
+      degEvents.some(
+        (e) =>
+          e.type === 'action-completed' &&
+          typeof e.output === 'string' &&
+          e.output.includes('每次询问'),
+      ),
+    ).toBe(true)
+
+    await degradeGuard.sendMessage({
+      requestId: 'req-plan-deg-2',
+      nativeSessionId: degSid,
+      text: 'Continue under ask',
+      permissionMode: 'ask',
+      interactionMode: 'default',
+    })
+    await vi.waitFor(() => {
+      expect(degEvents.some((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-deg-2')).toBe(true)
+    })
+  })
+
+  it('rejects runtime effort switches on older CLI (<2.1.50) without applyFlagSettings and fails closed on init model mismatch', async () => {
+    const sb = makeSandbox()
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    // 1. CLI 2.1.40 supportsEffort=true, supportsApplyFlagSettings=false
+    const oldEffortAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-old-effort' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_VERSION: '2.1.40 (Claude Code)',
+      },
+    })
+    const oldEffortGuard = createNativeChatGuard(oldEffortAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => oldEffortGuard.close({ reason: 'shutdown' }).then(() => undefined))
+
+    const openOld = await oldEffortGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'ask',
+      reasoningEffort: 'medium',
+    })
+    if (!openOld.ok) throw new Error('openOld failed')
+    const oldSid = openOld.data.nativeSessionId
+
+    const switchRejected = await oldEffortGuard.sendMessage({
+      requestId: 'req-old-effort-switch',
+      nativeSessionId: oldSid,
+      text: 'Try switch to high',
+      permissionMode: 'ask',
+      reasoningEffort: 'high',
+    })
+    expect(switchRejected.ok).toBe(false)
+    if (!switchRejected.ok) {
+      expect(switchRejected.error.code).toBe('UNSUPPORTED')
+      expect(switchRejected.error.customerMessage).toContain('思考强度')
+    }
+    expect(relay.records).toHaveLength(0)
+
+    // Session remains healthy for original medium effort
+    const normalFollowup = await oldEffortGuard.sendMessage({
+      requestId: 'req-old-effort-ok',
+      nativeSessionId: oldSid,
+      text: 'Continue medium',
+      permissionMode: 'ask',
+      reasoningEffort: 'medium',
+    })
+    expect(normalFollowup.ok).toBe(true)
+    await oldEffortGuard.close({ reason: 'shutdown' })
+
+    // 2. CLI 2.1.30 supportsEffort=false -> explicit effort at session open throws UNSUPPORTED
+    const veryOldAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-very-old' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_VERSION: '2.1.30 (Claude Code)',
+      },
+    })
+    const openVeryOld = await veryOldAdapter
+      .openOrResumeSession({
+        projectFolder: sb.projectFolder,
+        permissionMode: 'ask',
+        reasoningEffort: 'high',
+      })
+      .catch((err) => err)
+    expect(openVeryOld).toBeInstanceOf(NativeChatAdapterError)
+    expect((openVeryOld as NativeChatAdapterError).code).toBe('UNSUPPORTED')
+
+    // 3. init.model mismatch -> MODEL_UNAVAILABLE with descriptive customerMessage
+    const mismatchModelAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-model-mismatch' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'init-model-mismatch',
+      },
+    })
+    const mismatchGuard = createNativeChatGuard(mismatchModelAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => mismatchGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const mmEvents: NativeChatGuardEvent[] = []
+    mismatchGuard.subscribe((e) => mmEvents.push(e))
+
+    const openMm = await mismatchGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'ask',
+      modelId: 'claude-sonnet-4-6',
+    })
+    if (!openMm.ok) throw new Error('openMm failed')
+    await mismatchGuard.sendMessage({
+      requestId: 'req-model-mismatch',
+      nativeSessionId: openMm.data.nativeSessionId,
+      text: 'Expect sonnet',
+      permissionMode: 'ask',
+      modelId: 'claude-sonnet-4-6',
+    })
+    await vi.waitFor(() => {
+      expect(mmEvents.some((e) => e.type === 'turn-failed')).toBe(true)
+    })
+    const mmFail = mmEvents.find((e) => e.type === 'turn-failed')
+    expect(mmFail && mmFail.type === 'turn-failed' ? mmFail.error.code : undefined).toBe('MODEL_UNAVAILABLE')
+    expect(mmFail && mmFail.type === 'turn-failed' ? mmFail.error.customerMessage : '').toContain('claude-haiku-unexpected-999')
+  })
 })

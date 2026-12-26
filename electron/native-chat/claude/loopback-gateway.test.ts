@@ -1,5 +1,6 @@
 import http from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createLoopbackTurnGate } from '../loopback-turn-gate'
 import { startFakeAnthropicRelay, type FakeAnthropicRelayServer } from './fake-claude-cli.test-support'
 import {
   classifyUpstreamError,
@@ -43,9 +44,12 @@ describe('claude loopback-gateway', () => {
     )
 
     const realKey = 'sk-ant-real-secret-key-abc123456'
+    const turnGate = createLoopbackTurnGate()
+    turnGate.openTurn('req-test-protections')
     const gateway: ClaudeLoopbackGateway = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
       allowLoopbackUpstream: true,
+      turnGate,
     })
     cleanups.push(() => gateway.close())
 
@@ -228,9 +232,12 @@ describe('claude loopback-gateway', () => {
 
     const relay = await startFakeAnthropicRelay()
     cleanups.push(() => relay.close())
+    const classifyGate = createLoopbackTurnGate()
+    classifyGate.openTurn('req-test-classify')
     const gateway = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
       allowLoopbackUpstream: true,
+      turnGate: classifyGate,
     })
     cleanups.push(() => gateway.close())
 
@@ -364,9 +371,12 @@ describe('claude loopback-gateway', () => {
       res.end('data: [DONE]\n\n')
     })
 
+    const sseGate = createLoopbackTurnGate()
+    sseGate.openTurn('req-test-sse-overflow')
     const gateway = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-sse-secret' }),
       allowLoopbackUpstream: true,
+      turnGate: sseGate,
     })
     cleanups.push(() => gateway.close())
 
@@ -393,11 +403,14 @@ describe('claude loopback-gateway', () => {
     cleanups.push(() => relay.close())
 
     // 1. resolveCredentials() synchronous/async throw -> records failure + sends redacted 500
+    const errGate = createLoopbackTurnGate()
+    errGate.openTurn('req-test-cred-err')
     const credErrGw = await startClaudeLoopbackGateway({
       resolveCredentials: async () => {
         throw new Error(`key store crashed with ${realKey}`)
       },
       allowLoopbackUpstream: true,
+      turnGate: errGate,
     })
     cleanups.push(() => credErrGw.close())
     const credThrowRes = await fetch(`${credErrGw.baseUrl}/v1/messages`, {
@@ -410,10 +423,13 @@ describe('claude loopback-gateway', () => {
     expect(credErrGw.getLastObservedFailure()?.code).toBe('TOOL_NOT_CONFIGURED')
 
     // 2. resolveCredentials() hangs past connectTimeoutMs -> records 408 / timedOut / NETWORK_ERROR
+    const credTimeoutGate = createLoopbackTurnGate()
+    credTimeoutGate.openTurn('req-test-cred-timeout')
     const credTimeoutGw = await startClaudeLoopbackGateway({
       resolveCredentials: () => new Promise(() => undefined),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 80,
+      turnGate: credTimeoutGate,
     })
     cleanups.push(() => credTimeoutGw.close())
     const credTimeoutRes = await fetch(`${credTimeoutGw.baseUrl}/v1/messages`, {
@@ -428,12 +444,15 @@ describe('claude loopback-gateway', () => {
       timedOut: true,
     })
 
+    const timeoutGate = createLoopbackTurnGate()
+    timeoutGate.openTurn('req-test-timeout-race')
     const gateway = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 120,
       idleTimeoutMs: 120,
       maxRequestBodyBytes: 512,
+      turnGate: timeoutGate,
     })
     cleanups.push(() => gateway.close())
 
@@ -478,11 +497,14 @@ describe('claude loopback-gateway', () => {
     expect(serialized).not.toContain(realKey)
     expect(serialized).not.toContain(gateway.token)
 
+    const raceGate = createLoopbackTurnGate()
+    raceGate.openTurn('req-test-race')
     const gatewayRace = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 5_000,
       idleTimeoutMs: 5_000,
+      turnGate: raceGate,
     })
     cleanups.push(() => gatewayRace.close())
 
@@ -538,6 +560,131 @@ describe('claude loopback-gateway', () => {
     })
   })
 
+  it('fails closed on idle POST /v1/messages & /v1/messages/count_tokens without active turnGate, aborts mid-flight on turn close without recording failure, and keeps GET /v1/models reachable', async () => {
+    const {
+      createLoopbackTurnGate,
+      LOOPBACK_TURN_GATE_REJECT_STATUS,
+    } = await import('../loopback-turn-gate')
+
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    // 1. No turnGate passed -> fail-closed by default for POST, GET /v1/models allowed
+    const defaultClosedGw = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-gate-default' }),
+      allowLoopbackUpstream: true,
+    })
+    cleanups.push(() => defaultClosedGw.close())
+
+    const idleMessages = await fetch(`${defaultClosedGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${defaultClosedGw.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [] }),
+    })
+    expect(idleMessages.status).toBe(LOOPBACK_TURN_GATE_REJECT_STATUS)
+    expect(idleMessages.headers.get('x-should-retry')).toBe('false')
+    expect(await idleMessages.json()).toMatchObject({
+      type: 'error',
+      error: {
+        type: 'permission_error',
+        code: 'TURN_NOT_ACTIVE',
+      },
+    })
+
+    const idleCountTokens = await fetch(`${defaultClosedGw.baseUrl}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${defaultClosedGw.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [] }),
+    })
+    expect(idleCountTokens.status).toBe(LOOPBACK_TURN_GATE_REJECT_STATUS)
+    expect(idleCountTokens.headers.get('x-should-retry')).toBe('false')
+    expect(relay.records).toHaveLength(0)
+    expect(defaultClosedGw.getLastObservedFailure()).toBeUndefined()
+    expect(defaultClosedGw.getLastObservedUsage()).toBeUndefined()
+
+    const modelsGet = await fetch(`${defaultClosedGw.baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${defaultClosedGw.token}` },
+    })
+    expect(modelsGet.status).toBe(200)
+    expect(relay.records).toHaveLength(1)
+
+    // 2. Explicit turnGate lifecycle: closed -> open -> close -> abort mid-flight
+    const turnGate = createLoopbackTurnGate()
+    const gatedGw = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-gate-explicit' }),
+      allowLoopbackUpstream: true,
+      turnGate,
+      connectTimeoutMs: 5_000,
+      idleTimeoutMs: 5_000,
+    })
+    cleanups.push(() => gatedGw.close())
+
+    const preOpenPost = await fetch(`${gatedGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gatedGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(preOpenPost.status).toBe(403)
+    expect(relay.records).toHaveLength(1)
+
+    turnGate.openTurn('req-gate-1')
+    const activePost = await fetch(`${gatedGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gatedGw.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    })
+    expect(activePost.status).toBe(200)
+    await activePost.text()
+    expect(relay.records).toHaveLength(2)
+
+    turnGate.closeTurn('completed', 'req-gate-1')
+    const afterClosePost = await fetch(`${gatedGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gatedGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(afterClosePost.status).toBe(403)
+    expect(afterClosePost.headers.get('x-should-retry')).toBe('false')
+    expect(relay.records).toHaveLength(2)
+    expect(gatedGw.getLastObservedFailure()).toBeUndefined()
+
+    // Mid-flight close aborts upstream before headers -> returns 403 TURN_NOT_ACTIVE without recording failure
+    let upstreamAborted = false
+    let notifyHang!: () => void
+    const hangReached = new Promise<void>((resolve) => {
+      notifyHang = resolve
+    })
+    relay.setHandler((_req, res) => {
+      res.on('close', () => {
+        if (!res.writableEnded) upstreamAborted = true
+      })
+      notifyHang()
+    })
+
+    turnGate.openTurn('req-gate-2')
+    const inflightPromise = fetch(`${gatedGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gatedGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    await hangReached
+    turnGate.closeTurn('stopped', 'req-gate-2')
+    const abortedRes = await inflightPromise
+    expect(abortedRes.status).toBe(403)
+    expect(abortedRes.headers.get('x-should-retry')).toBe('false')
+    expect(await abortedRes.json()).toMatchObject({
+      type: 'error',
+      error: {
+        type: 'permission_error',
+        code: 'TURN_NOT_ACTIVE',
+      },
+    })
+    expect(gatedGw.getLastObservedFailure()).toBeUndefined()
+    await vi.waitFor(() => {
+      expect(upstreamAborted).toBe(true)
+    })
+  })
+
   it('keeps long active SSE streams alive past connectTimeoutMs/idleTimeoutMs without total duration cap, aborts silent mid-stream stalls, and makes zero retries on 500/403', async () => {
     const relay = await startFakeAnthropicRelay()
     cleanups.push(() => relay.close())
@@ -565,11 +712,14 @@ describe('claude loopback-gateway', () => {
       }, 45)
     })
 
+    const longGate = createLoopbackTurnGate()
+    longGate.openTurn('req-test-long-sse')
     const longGw = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-long-stream-key' }),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 70,
       idleTimeoutMs: 110,
+      turnGate: longGate,
     })
     cleanups.push(() => longGw.close())
 

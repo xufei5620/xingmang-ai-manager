@@ -19,6 +19,7 @@ import {
   type ContentRedactionContext,
   type NativeChatStreamBuffers,
 } from '../events'
+import { createLoopbackTurnGate, type LoopbackTurnGate } from '../loopback-turn-gate'
 import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
@@ -201,6 +202,18 @@ interface PendingQuestionEntry {
   cancelled: boolean
 }
 
+interface StreamedBlockRecord {
+  kind: 'thinking' | 'text'
+  text: string
+  matchedInAssistant: boolean
+}
+
+interface MessageContentDedupState {
+  byStreamIndex: Map<number, StreamedBlockRecord>
+  thinkingOrder: StreamedBlockRecord[]
+  textOrder: StreamedBlockRecord[]
+}
+
 interface ActiveTurnState {
   turnId: string
   requestId: string
@@ -209,12 +222,14 @@ interface ActiveTurnState {
   resolvedModelId: string | null
   turnStartModeVerified: boolean
   planExitApproved: boolean
+  planExitTargetPermissionMode: ChatPermissionMode | null
+  planExitRecoveryPromise: Promise<void> | null
+  planExitDegradedToAsk: boolean
   emittedStarted: boolean
   settled: boolean
   stopping: boolean
   currentStreamMessageId: string
-  streamedTextBlocksByMsg: Map<string, Set<number>>
-  streamedThinkingBlocksByMsg: Map<string, Set<number>>
+  contentDedupByMsg: Map<string, MessageContentDedupState>
   startedToolUseIds: Set<string>
   completedToolUseIds: Set<string>
   toolMetaById: Map<string, { toolName: string; actionType: string; title: string }>
@@ -230,6 +245,7 @@ interface ClaudeSessionRuntime {
   projectFolder: string
   capabilities: ClaudeCliCapabilities
   resolvedCommand: ResolvedClaudeCliExecutable
+  readonly turnGate: LoopbackTurnGate
   gateway: ClaudeLoopbackGateway
   settingsHandle: ClaudeSettingsFileHandle
   client: ClaudeStreamClient
@@ -245,6 +261,7 @@ interface ClaudeSessionRuntime {
   closed: boolean
   closingPromise: Promise<NativeChatCloseResult> | null
   activeTurn: ActiveTurnState | null
+  liveBackgroundTaskIds: Set<string>
   pendingApprovals: Map<string, PendingApprovalEntry>
   pendingQuestions: Map<string, PendingQuestionEntry>
   observedCredentialsSecrets: Set<string>
@@ -278,6 +295,56 @@ export function mapPermissionModeToClaudeWire(
     case 'full-access':
       return 'bypassPermissions'
   }
+}
+
+const TERMINAL_BACKGROUND_TASK_STATUSES = new Set([
+  'completed',
+  'failed',
+  'stopped',
+  'cancelled',
+  'canceled',
+  'killed',
+  'done',
+  'error',
+  'exited',
+])
+
+function stripClaudeContextWindowSuffix(modelId: string): string {
+  return modelId.trim().replace(/\[[^\]]+\]$/, '').trim().toLowerCase()
+}
+
+export function doesClaudeInitModelMatch(
+  expectedModelId: string | null | undefined,
+  observedModelId: string | null | undefined,
+): boolean {
+  if (!expectedModelId || !observedModelId) {
+    return true
+  }
+  const expected = stripClaudeContextWindowSuffix(expectedModelId)
+  const observed = stripClaudeContextWindowSuffix(observedModelId)
+  if (!expected || !observed) {
+    return true
+  }
+  if (expected === observed) {
+    return true
+  }
+  const expectedBase = expected.replace(/-\d{8}$/, '')
+  const observedBase = observed.replace(/-\d{8}$/, '')
+  return expectedBase === observed || observedBase === expected
+}
+
+function readBackgroundTaskIdCandidate(obj: Record<string, unknown>): string | null {
+  const candidates = [obj.task_id, obj.taskId, obj.id]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim()
+    }
+  }
+  return null
+}
+
+function isTerminalBackgroundTaskStatus(status: unknown): boolean {
+  return typeof status === 'string' && TERMINAL_BACKGROUND_TASK_STATUSES.has(status.trim().toLowerCase())
 }
 
 export function mapClaudeWireModeToPermissionMode(
@@ -1005,6 +1072,19 @@ export function createClaudeNativeChatAdapter(
     if (!safeEvent) {
       return
     }
+    if (
+      raw.type === 'turn-failed' &&
+      safeEvent.type === 'turn-failed' &&
+      isPlainRecord(raw.error) &&
+      raw.error.customerSafe === true &&
+      isPlainRecord(safeEvent.error)
+    ) {
+      Object.defineProperty(safeEvent.error, 'customerSafe', {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      })
+    }
     for (const listener of listeners) {
       try {
         listener(safeEvent)
@@ -1052,6 +1132,99 @@ export function createClaudeNativeChatAdapter(
     clearStreamBuffers(session.streamBuffers)
   }
 
+  const closeTurnGateAndStopBackgroundTasks = (
+    session: ClaudeSessionRuntime,
+    reason: string,
+    expectedRequestId?: string,
+  ) => {
+    session.turnGate.closeTurn(reason, expectedRequestId)
+    if (session.liveBackgroundTaskIds.size === 0) {
+      return
+    }
+    const taskIds = [...session.liveBackgroundTaskIds]
+    session.liveBackgroundTaskIds.clear()
+    for (const taskId of taskIds) {
+      void session.client.stopTask(taskId, turnControlTimeoutMs).catch(() => undefined)
+    }
+  }
+
+  const trackBackgroundTasksFromSystemFrame = (
+    session: ClaudeSessionRuntime,
+    subtype: string,
+    frame: Record<string, unknown>,
+  ) => {
+    const newlyAddedIds: string[] = []
+    if (subtype === 'task_started' || subtype === 'task_updated') {
+      const taskObj = isPlainRecord(frame.task) ? frame.task : null
+      const taskId = readBackgroundTaskIdCandidate(taskObj ?? frame)
+      if (taskId) {
+        const status = taskObj?.status ?? frame.status
+        if (isTerminalBackgroundTaskStatus(status)) {
+          session.liveBackgroundTaskIds.delete(taskId)
+        } else if (!session.liveBackgroundTaskIds.has(taskId)) {
+          session.liveBackgroundTaskIds.add(taskId)
+          newlyAddedIds.push(taskId)
+        }
+      }
+    } else if (subtype === 'task_notification') {
+      const taskId = readBackgroundTaskIdCandidate(frame)
+      if (taskId) {
+        const status = frame.status
+        if (!status || isTerminalBackgroundTaskStatus(status)) {
+          session.liveBackgroundTaskIds.delete(taskId)
+        } else if (!session.liveBackgroundTaskIds.has(taskId)) {
+          session.liveBackgroundTaskIds.add(taskId)
+          newlyAddedIds.push(taskId)
+        }
+      }
+    } else if (subtype === 'background_tasks_changed') {
+      const nextActiveIds = new Set<string>()
+      let sawList = false
+      const listCandidates = [frame.tasks, frame.active_tasks, frame.task_ids, frame.active_task_ids]
+      for (const candidateList of listCandidates) {
+        if (!Array.isArray(candidateList)) {
+          continue
+        }
+        sawList = true
+        for (const item of candidateList) {
+          if (typeof item === 'string' && item.trim().length > 0) {
+            nextActiveIds.add(item.trim())
+          } else if (isPlainRecord(item)) {
+            const id = readBackgroundTaskIdCandidate(item)
+            if (id && !isTerminalBackgroundTaskStatus(item.status)) {
+              nextActiveIds.add(id)
+            }
+          }
+        }
+      }
+      if (sawList) {
+        session.liveBackgroundTaskIds.clear()
+        for (const id of nextActiveIds) {
+          session.liveBackgroundTaskIds.add(id)
+          newlyAddedIds.push(id)
+        }
+      } else {
+        const singleId = readBackgroundTaskIdCandidate(frame)
+        if (singleId) {
+          if (isTerminalBackgroundTaskStatus(frame.status)) {
+            session.liveBackgroundTaskIds.delete(singleId)
+          } else if (!session.liveBackgroundTaskIds.has(singleId)) {
+            session.liveBackgroundTaskIds.add(singleId)
+            newlyAddedIds.push(singleId)
+          }
+        }
+      }
+    }
+
+    const turnActive = Boolean(session.activeTurn && !session.activeTurn.settled && !session.activeTurn.stopping)
+    if (!turnActive && newlyAddedIds.length > 0) {
+      for (const taskId of newlyAddedIds) {
+        session.liveBackgroundTaskIds.delete(taskId)
+        void session.client.stopTask(taskId, turnControlTimeoutMs).catch(() => undefined)
+      }
+    }
+  }
+
   const settleTurnFailed = (
     session: ClaudeSessionRuntime,
     turn: ActiveTurnState,
@@ -1063,6 +1236,7 @@ export function createClaudeNativeChatAdapter(
       return
     }
     turn.settled = true
+    closeTurnGateAndStopBackgroundTasks(session, 'turn-failed', turn.requestId)
     flushBufferedStreamText(session, turn)
     session.activeTurn = null
     cancelPendingInteractivesForTurn(session, turn.turnId)
@@ -1077,6 +1251,9 @@ export function createClaudeNativeChatAdapter(
       ...session.observedCredentialsSecrets,
     ]
     const redact = (value: string) => redactChatContentText(value, secrets)
+    const preserveCustomerMessage =
+      rawError instanceof NativeChatAdapterError ||
+      (isPlainRecord(rawError) && rawError.customerSafe === true)
     const normalized: NativeChatNormalizedError =
       explicitCode !== undefined
         ? mapErrorToNativeChatError(
@@ -1095,6 +1272,14 @@ export function createClaudeNativeChatAdapter(
             fallbackCode: 'PROVIDER_RESPONSE_FAILED',
             redact,
           })
+
+    if (preserveCustomerMessage && isPlainRecord(normalized)) {
+      Object.defineProperty(normalized, 'customerSafe', {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      })
+    }
 
     emitRawEvent(session, {
       type: 'turn-failed',
@@ -1301,6 +1486,8 @@ export function createClaudeNativeChatAdapter(
 
     let closing!: Promise<NativeChatCloseResult>
     const run = async (): Promise<NativeChatCloseResult> => {
+      closeTurnGateAndStopBackgroundTasks(session, options.reason ?? 'session-closing')
+      session.turnGate.dispose(options.reason ?? 'session-closing')
       session.gateway.abortActiveRequests()
       cancelPendingInteractives(session)
 
@@ -1393,6 +1580,160 @@ export function createClaudeNativeChatAdapter(
     return closing
   }
 
+  const triggerPermissionMismatchShutdown = (
+    session: ClaudeSessionRuntime,
+    turn: ActiveTurnState,
+    reportedMode: ChatPermissionMode,
+    emittedTurnStartNeeded: boolean,
+  ) => {
+    turn.stopping = true
+    session.permissionMismatchDetected = true
+    closeTurnGateAndStopBackgroundTasks(session, 'permission-mode-mismatch', turn.requestId)
+    if (emittedTurnStartNeeded && !turn.emittedStarted) {
+      turn.emittedStarted = true
+      emitRawEvent(session, {
+        type: 'turn-started',
+        nativeSessionId: session.nativeSessionId,
+        turnId: turn.turnId,
+        requestId: turn.requestId,
+        modelId: turn.resolvedModelId,
+        permissionMode: reportedMode,
+        interactionMode: turn.expectedInteractionMode,
+      })
+      return
+    }
+    void closeSessionRuntime(session, {
+      forced: true,
+      reason: 'permission-mode-mismatch',
+    })
+  }
+
+  const recoverPlanExitPermissionMode = (
+    session: ClaudeSessionRuntime,
+    turn: ActiveTurnState,
+    targetMode: ChatPermissionMode,
+  ): Promise<void> => {
+    if (turn.planExitRecoveryPromise) {
+      return turn.planExitRecoveryPromise
+    }
+    const actionId = `plan-exit-permission-restore-${turn.turnId}`
+    const actionTitle = '恢复权限档位'
+    const targetWireMode = mapPermissionModeToClaudeWire(targetMode, 'default')
+    const run = (async () => {
+      if (session.closed || turn.settled || turn.stopping) {
+        return
+      }
+      emitRawEvent(session, {
+        type: 'action-started',
+        nativeSessionId: session.nativeSessionId,
+        turnId: turn.turnId,
+        requestId: turn.requestId,
+        actionId,
+        actionType: 'permission-mode',
+        title: actionTitle,
+        toolName: 'ExitPlanMode',
+      })
+
+      let confirmed = false
+      let isIllegalMode = false
+      let illegalMismatchMode: ChatPermissionMode = targetMode === 'ask' ? 'full-access' : 'ask'
+      try {
+        const permResp = await session.client.setPermissionMode(targetWireMode, turnControlTimeoutMs)
+        const reportedWire =
+          typeof permResp.mode === 'string'
+            ? permResp.mode
+            : typeof permResp.permissionMode === 'string'
+              ? permResp.permissionMode
+              : null
+        const effectiveWire =
+          reportedWire ??
+          (session.observedWirePermissionMode === targetWireMode ? targetWireMode : null)
+        if (effectiveWire !== null) {
+          const mapped = mapClaudeWireModeToPermissionMode(effectiveWire)
+          if (mapped === targetMode) {
+            confirmed = true
+          } else if (mapped !== 'ask') {
+            isIllegalMode = true
+            illegalMismatchMode =
+              mapped === null || mapped === 'dontAsk' || mapped === 'plan'
+                ? targetMode === 'ask'
+                  ? 'full-access'
+                  : 'ask'
+                : mapped
+          }
+        }
+      } catch {
+        confirmed = false
+      }
+
+      if (session.closed) {
+        return
+      }
+
+      if (isIllegalMode) {
+        if (!turn.settled) {
+          emitRawEvent(session, {
+            type: 'action-completed',
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+            requestId: turn.requestId,
+            actionId,
+            actionType: 'permission-mode',
+            title: actionTitle,
+            toolName: 'ExitPlanMode',
+            status: 'failed',
+            error: 'Permission mode mismatch after plan exit',
+          })
+          triggerPermissionMismatchShutdown(session, turn, illegalMismatchMode, false)
+        }
+        return
+      }
+
+      if (confirmed) {
+        session.observedWirePermissionMode = targetWireMode
+        session.currentPermissionMode = targetMode
+        session.currentInteractionMode = 'default'
+        if (!turn.settled && !turn.stopping) {
+          emitRawEvent(session, {
+            type: 'action-completed',
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+            requestId: turn.requestId,
+            actionId,
+            actionType: 'permission-mode',
+            title: actionTitle,
+            toolName: 'ExitPlanMode',
+            status: 'completed',
+            output: '已恢复至目标权限档位',
+          })
+        }
+        return
+      }
+
+      turn.planExitDegradedToAsk = true
+      turn.expectedPermissionMode = 'ask'
+      session.currentPermissionMode = 'ask'
+      session.currentInteractionMode = 'default'
+      session.observedWirePermissionMode = 'default'
+      if (!turn.settled && !turn.stopping) {
+        emitRawEvent(session, {
+          type: 'action-completed',
+          nativeSessionId: session.nativeSessionId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          actionId,
+          actionType: 'permission-mode',
+          title: actionTitle,
+          toolName: 'ExitPlanMode',
+          status: 'completed',
+          output: '无法恢复原权限档位，已保留在「每次询问」模式继续执行',
+        })
+      }
+    })()
+    turn.planExitRecoveryPromise = run
+    return run
+  }
+
   const verifyPermissionFrame = (
     session: ClaudeSessionRuntime,
     rawWireMode: unknown,
@@ -1404,6 +1745,21 @@ export function createClaudeNativeChatAdapter(
       return true
     }
     const allowExitedPlan = activeTurn.turnStartModeVerified ? activeTurn.planExitApproved : false
+    const mapped = mapClaudeWireModeToPermissionMode(rawWireMode)
+    if (
+      allowExitedPlan &&
+      activeTurn.expectedInteractionMode === 'plan' &&
+      mapped === 'ask' &&
+      activeTurn.expectedPermissionMode !== 'ask'
+    ) {
+      session.currentInteractionMode = 'default'
+      if (!activeTurn.planExitDegradedToAsk) {
+        const targetMode = activeTurn.planExitTargetPermissionMode ?? activeTurn.expectedPermissionMode
+        void recoverPlanExitPermissionMode(session, activeTurn, targetMode)
+      }
+      return true
+    }
+
     const checked = resolveReportedPermissionModeForGuard(
       rawWireMode,
       activeTurn.expectedPermissionMode,
@@ -1411,7 +1767,6 @@ export function createClaudeNativeChatAdapter(
       { allowExitedPlan },
     )
     if (checked.matched) {
-      const mapped = mapClaudeWireModeToPermissionMode(rawWireMode)
       if (
         allowExitedPlan &&
         activeTurn.expectedInteractionMode === 'plan' &&
@@ -1437,18 +1792,7 @@ export function createClaudeNativeChatAdapter(
       return true
     }
 
-    activeTurn.stopping = true
-    session.permissionMismatchDetected = true
-    activeTurn.emittedStarted = true
-    emitRawEvent(session, {
-      type: 'turn-started',
-      nativeSessionId: session.nativeSessionId,
-      turnId: activeTurn.turnId,
-      requestId: activeTurn.requestId,
-      modelId: activeTurn.resolvedModelId,
-      permissionMode: checked.reportedMode,
-      interactionMode: activeTurn.expectedInteractionMode,
-    })
+    triggerPermissionMismatchShutdown(session, activeTurn, checked.reportedMode, true)
     return false
   }
 
@@ -1466,9 +1810,47 @@ export function createClaudeNativeChatAdapter(
     if (frameType === 'system') {
       const subtype = typeof frame.subtype === 'string' ? frame.subtype : ''
       if (subtype === 'init') {
-        verifyPermissionFrame(session, frame.permissionMode, true)
+        const permOk = verifyPermissionFrame(session, frame.permissionMode, true)
+        const activeTurn = session.activeTurn
+        if (
+          permOk &&
+          activeTurn &&
+          !activeTurn.settled &&
+          !activeTurn.stopping &&
+          activeTurn.resolvedModelId &&
+          typeof frame.model === 'string' &&
+          frame.model.trim().length > 0 &&
+          !doesClaudeInitModelMatch(activeTurn.resolvedModelId, frame.model)
+        ) {
+          activeTurn.stopping = true
+          closeTurnGateAndStopBackgroundTasks(session, 'init-model-mismatch', activeTurn.requestId)
+          void session.client.interrupt(turnControlTimeoutMs).catch(() => undefined)
+          const secrets = [
+            ...globalKnownSecrets,
+            session.gateway.token,
+            ...session.observedCredentialsSecrets,
+          ]
+          const safeExpected = redactClaudeDiagnosticString(activeTurn.resolvedModelId, secrets)
+          const safeObserved = redactClaudeDiagnosticString(frame.model.trim(), secrets)
+          const mismatchMsg = `所选模型（${safeExpected}）与实际启动模型（${safeObserved}）不一致，已停止本轮请求。`
+          settleTurnFailed(
+            session,
+            activeTurn,
+            new NativeChatAdapterError('MODEL_UNAVAILABLE', mismatchMsg, {
+              customerMessage: mismatchMsg,
+              retryable: false,
+            }),
+          )
+        }
       } else if (subtype === 'status' && Object.hasOwn(frame, 'permissionMode')) {
         verifyPermissionFrame(session, frame.permissionMode, false)
+      } else if (
+        subtype === 'task_started' ||
+        subtype === 'task_updated' ||
+        subtype === 'task_notification' ||
+        subtype === 'background_tasks_changed'
+      ) {
+        trackBackgroundTasksFromSystemFrame(session, subtype, frame)
       }
       return
     }
@@ -1487,6 +1869,84 @@ export function createClaudeNativeChatAdapter(
       return
     }
 
+    const getOrCreateDedupState = (
+      activeTurn: ActiveTurnState,
+      msgId: string,
+    ): MessageContentDedupState => {
+      let existing = activeTurn.contentDedupByMsg.get(msgId)
+      if (!existing) {
+        if (msgId !== '__initial__' && activeTurn.contentDedupByMsg.has('__initial__')) {
+          existing = activeTurn.contentDedupByMsg.get('__initial__')!
+          activeTurn.contentDedupByMsg.delete('__initial__')
+          activeTurn.contentDedupByMsg.set(msgId, existing)
+        } else {
+          existing = {
+            byStreamIndex: new Map(),
+            thinkingOrder: [],
+            textOrder: [],
+          }
+          activeTurn.contentDedupByMsg.set(msgId, existing)
+        }
+      } else if (msgId !== '__initial__' && activeTurn.contentDedupByMsg.has('__initial__')) {
+        const initialState = activeTurn.contentDedupByMsg.get('__initial__')!
+        activeTurn.contentDedupByMsg.delete('__initial__')
+        for (const [idx, rec] of initialState.byStreamIndex.entries()) {
+          if (!existing.byStreamIndex.has(idx)) {
+            existing.byStreamIndex.set(idx, rec)
+          }
+        }
+        existing.thinkingOrder.push(...initialState.thinkingOrder)
+        existing.textOrder.push(...initialState.textOrder)
+      }
+      return existing
+    }
+
+    const registerStreamBlockStart = (
+      state: MessageContentDedupState,
+      index: number,
+      kind: 'thinking' | 'text',
+      initialText: string,
+    ) => {
+      const rec: StreamedBlockRecord = {
+        kind,
+        text: initialText,
+        matchedInAssistant: false,
+      }
+      if (index >= 0) {
+        state.byStreamIndex.set(index, rec)
+      }
+      if (kind === 'thinking') {
+        state.thinkingOrder.push(rec)
+      } else {
+        state.textOrder.push(rec)
+      }
+    }
+
+    const recordStreamBlockDelta = (
+      state: MessageContentDedupState,
+      index: number,
+      kind: 'thinking' | 'text',
+      deltaText: string,
+    ) => {
+      let rec = index >= 0 ? state.byStreamIndex.get(index) : undefined
+      if (!rec || rec.kind !== kind) {
+        rec = {
+          kind,
+          text: '',
+          matchedInAssistant: false,
+        }
+        if (index >= 0) {
+          state.byStreamIndex.set(index, rec)
+        }
+        if (kind === 'thinking') {
+          state.thinkingOrder.push(rec)
+        } else {
+          state.textOrder.push(rec)
+        }
+      }
+      rec.text += deltaText
+    }
+
     if (frameType === 'stream_event') {
       const event = isPlainRecord(frame.event) ? frame.event : null
       if (!event) {
@@ -1500,6 +1960,7 @@ export function createClaudeNativeChatAdapter(
         } else {
           turn.currentStreamMessageId = `msg_${randomUUID().slice(0, 8)}`
         }
+        getOrCreateDedupState(turn, turn.currentStreamMessageId)
         const merged = mergeAnthropicTokenUsage(turn.rawUsageAccumulator, event)
         turn.rawUsageAccumulator = merged.raw
         if (merged.normalized) {
@@ -1508,7 +1969,41 @@ export function createClaudeNativeChatAdapter(
         return
       }
       if (eventType === 'content_block_start') {
+        const index = typeof event.index === 'number' && event.index >= 0 ? event.index : -1
         const block = isPlainRecord(event.content_block) ? event.content_block : null
+        if (block && block.type === 'text') {
+          const initialText = typeof block.text === 'string' ? block.text : ''
+          const state = getOrCreateDedupState(turn, turn.currentStreamMessageId)
+          registerStreamBlockStart(state, index, 'text', initialText)
+          if (initialText.length > 0) {
+            turn.accumulatedText += initialText
+            emitRawEvent(session, {
+              type: 'text-delta',
+              nativeSessionId: session.nativeSessionId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              channel: 'text',
+              delta: initialText,
+            })
+          }
+          return
+        }
+        if (block && block.type === 'thinking') {
+          const initialThinking = typeof block.thinking === 'string' ? block.thinking : ''
+          const state = getOrCreateDedupState(turn, turn.currentStreamMessageId)
+          registerStreamBlockStart(state, index, 'thinking', initialThinking)
+          if (initialThinking.length > 0) {
+            emitRawEvent(session, {
+              type: 'text-delta',
+              nativeSessionId: session.nativeSessionId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              channel: 'reasoning',
+              delta: initialThinking,
+            })
+          }
+          return
+        }
         if (block && block.type === 'tool_use') {
           const actionId =
             typeof block.id === 'string' && block.id.trim()
@@ -1544,14 +2039,8 @@ export function createClaudeNativeChatAdapter(
           return
         }
         if (deltaObj.type === 'text_delta' && typeof deltaObj.text === 'string' && deltaObj.text.length > 0) {
-          if (index >= 0) {
-            let set = turn.streamedTextBlocksByMsg.get(turn.currentStreamMessageId)
-            if (!set) {
-              set = new Set()
-              turn.streamedTextBlocksByMsg.set(turn.currentStreamMessageId, set)
-            }
-            set.add(index)
-          }
+          const state = getOrCreateDedupState(turn, turn.currentStreamMessageId)
+          recordStreamBlockDelta(state, index, 'text', deltaObj.text)
           turn.accumulatedText += deltaObj.text
           emitRawEvent(session, {
             type: 'text-delta',
@@ -1568,14 +2057,8 @@ export function createClaudeNativeChatAdapter(
           typeof deltaObj.thinking === 'string' &&
           deltaObj.thinking.length > 0
         ) {
-          if (index >= 0) {
-            let set = turn.streamedThinkingBlocksByMsg.get(turn.currentStreamMessageId)
-            if (!set) {
-              set = new Set()
-              turn.streamedThinkingBlocksByMsg.set(turn.currentStreamMessageId, set)
-            }
-            set.add(index)
-          }
+          const state = getOrCreateDedupState(turn, turn.currentStreamMessageId)
+          recordStreamBlockDelta(state, index, 'thinking', deltaObj.thinking)
           emitRawEvent(session, {
             type: 'text-delta',
             nativeSessionId: session.nativeSessionId,
@@ -1658,15 +2141,34 @@ export function createClaudeNativeChatAdapter(
         typeof message.id === 'string' && message.id.trim()
           ? message.id.trim()
           : turn.currentStreamMessageId
-      let streamedThinking = turn.streamedThinkingBlocksByMsg.get(msgId)
-      if (!streamedThinking) {
-        streamedThinking = new Set()
-        turn.streamedThinkingBlocksByMsg.set(msgId, streamedThinking)
-      }
-      let streamedText = turn.streamedTextBlocksByMsg.get(msgId)
-      if (!streamedText) {
-        streamedText = new Set()
-        turn.streamedTextBlocksByMsg.set(msgId, streamedText)
+      const dedupState = getOrCreateDedupState(turn, msgId)
+
+      const reconcileAssistantBlock = (
+        kind: 'thinking' | 'text',
+        fullText: string,
+      ): string => {
+        const order = kind === 'thinking' ? dedupState.thinkingOrder : dedupState.textOrder
+        const matched = order.find(
+          (rec) =>
+            !rec.matchedInAssistant &&
+            rec.text.length > 0 &&
+            (rec.text === fullText || fullText.startsWith(rec.text) || rec.text.startsWith(fullText)),
+        )
+        if (matched) {
+          matched.matchedInAssistant = true
+          if (fullText.length > matched.text.length && fullText.startsWith(matched.text)) {
+            const suffix = fullText.slice(matched.text.length)
+            matched.text = fullText
+            return suffix
+          }
+          return ''
+        }
+        order.push({
+          kind,
+          text: fullText,
+          matchedInAssistant: true,
+        })
+        return fullText
       }
 
       const contentBlocks = Array.isArray(message.content) ? message.content : []
@@ -1678,34 +2180,36 @@ export function createClaudeNativeChatAdapter(
         if (
           block.type === 'thinking' &&
           typeof block.thinking === 'string' &&
-          block.thinking.length > 0 &&
-          !streamedThinking.has(idx)
+          block.thinking.length > 0
         ) {
-          streamedThinking.add(idx)
-          emitRawEvent(session, {
-            type: 'text-delta',
-            nativeSessionId: session.nativeSessionId,
-            turnId: turn.turnId,
-            requestId: turn.requestId,
-            channel: 'reasoning',
-            delta: block.thinking,
-          })
+          const deltaToEmit = reconcileAssistantBlock('thinking', block.thinking)
+          if (deltaToEmit.length > 0) {
+            emitRawEvent(session, {
+              type: 'text-delta',
+              nativeSessionId: session.nativeSessionId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              channel: 'reasoning',
+              delta: deltaToEmit,
+            })
+          }
         } else if (
           block.type === 'text' &&
           typeof block.text === 'string' &&
-          block.text.length > 0 &&
-          !streamedText.has(idx)
+          block.text.length > 0
         ) {
-          streamedText.add(idx)
-          turn.accumulatedText += block.text
-          emitRawEvent(session, {
-            type: 'text-delta',
-            nativeSessionId: session.nativeSessionId,
-            turnId: turn.turnId,
-            requestId: turn.requestId,
-            channel: 'text',
-            delta: block.text,
-          })
+          const deltaToEmit = reconcileAssistantBlock('text', block.text)
+          if (deltaToEmit.length > 0) {
+            turn.accumulatedText += deltaToEmit
+            emitRawEvent(session, {
+              type: 'text-delta',
+              nativeSessionId: session.nativeSessionId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              channel: 'text',
+              delta: deltaToEmit,
+            })
+          }
         } else if (block.type === 'tool_use') {
           const actionId =
             typeof block.id === 'string' && block.id.trim()
@@ -1839,6 +2343,7 @@ export function createClaudeNativeChatAdapter(
       }
 
       turn.settled = true
+      closeTurnGateAndStopBackgroundTasks(session, 'turn-completed', turn.requestId)
       flushBufferedStreamText(session, turn)
       session.activeTurn = null
       cancelPendingInteractivesForTurn(session, turn.turnId)
@@ -2195,7 +2700,19 @@ export function createClaudeNativeChatAdapter(
         NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
       )
     }
+    const requestedOpenEffort =
+      typeof input.reasoningEffort === 'string' && input.reasoningEffort.trim()
+        ? input.reasoningEffort.trim()
+        : null
+    if (requestedOpenEffort !== null && !snapshot.capabilities.supportsEffort) {
+      const msg = '当前版本过旧，不支持设置思考强度，请升级后再试。'
+      throw new NativeChatAdapterError('UNSUPPORTED', msg, {
+        customerMessage: msg,
+        retryable: false,
+      })
+    }
 
+    const turnGate = createLoopbackTurnGate()
     let resolvedCommand: ResolvedClaudeCliExecutable | null = null
     let gateway: ClaudeLoopbackGateway | null = null
     let settingsHandle: ClaudeSettingsFileHandle | null = null
@@ -2219,6 +2736,7 @@ export function createClaudeNativeChatAdapter(
       gateway = await startClaudeLoopbackGateway({
         resolveCredentials: wrapCredentialResolver(observedSecrets),
         probeMode: false,
+        turnGate,
         allowLoopbackUpstream: deps.allowLoopbackUpstream,
         connectTimeoutMs: deps.gatewayConnectTimeoutMs,
         idleTimeoutMs: deps.gatewayIdleTimeoutMs,
@@ -2296,9 +2814,13 @@ export function createClaudeNativeChatAdapter(
           },
           onExit: ({ exitCode, unexpected }) => {
             if (!sessionRuntime) {
+              turnGate.dispose('session-exited')
               return
             }
             const s = sessionRuntime
+            s.turnGate.closeTurn('process-exited')
+            s.turnGate.dispose('process-exited')
+            s.liveBackgroundTaskIds.clear()
             lingeringSessions.delete(s.nativeSessionId)
             cancelPendingInteractives(s)
             const stderr = s.client.getStderrTail()
@@ -2357,6 +2879,7 @@ export function createClaudeNativeChatAdapter(
         projectFolder: input.projectFolder,
         capabilities: snapshot.capabilities,
         resolvedCommand,
+        turnGate,
         gateway,
         settingsHandle,
         client,
@@ -2372,6 +2895,7 @@ export function createClaudeNativeChatAdapter(
         closed: false,
         closingPromise: null,
         activeTurn: null,
+        liveBackgroundTaskIds: new Set(),
         pendingApprovals: new Map(),
         pendingQuestions: new Map(),
         observedCredentialsSecrets: observedSecrets,
@@ -2510,8 +3034,24 @@ export function createClaudeNativeChatAdapter(
 
     const turnId = input.turnId?.trim() || `turn_${randomUUID()}`
     const targetModel = input.modelId !== undefined ? input.modelId : session.currentModelId
+    const requestedEffort =
+      typeof input.reasoningEffort === 'string' && input.reasoningEffort.trim()
+        ? input.reasoningEffort.trim()
+        : null
     const targetEffort =
       input.reasoningEffort !== undefined ? input.reasoningEffort : session.currentReasoningEffort
+
+    if (
+      requestedEffort !== null &&
+      requestedEffort !== session.currentReasoningEffort &&
+      !session.capabilities.supportsApplyFlagSettings
+    ) {
+      const msg = '当前版本过旧，不支持在对话中途切换思考强度，请升级后再试。'
+      throw new NativeChatAdapterError('UNSUPPORTED', msg, {
+        customerMessage: msg,
+        retryable: false,
+      })
+    }
 
     const targetWireMode = mapPermissionModeToClaudeWire(
       expectedPermissionMode,
@@ -2526,12 +3066,14 @@ export function createClaudeNativeChatAdapter(
       resolvedModelId: targetModel ?? null,
       turnStartModeVerified: false,
       planExitApproved: false,
+      planExitTargetPermissionMode: null,
+      planExitRecoveryPromise: null,
+      planExitDegradedToAsk: false,
       emittedStarted: false,
       settled: false,
       stopping: false,
       currentStreamMessageId: '__initial__',
-      streamedTextBlocksByMsg: new Map(),
-      streamedThinkingBlocksByMsg: new Map(),
+      contentDedupByMsg: new Map(),
       startedToolUseIds: new Set(),
       completedToolUseIds: new Set(),
       toolMetaById: new Map(),
@@ -2606,6 +3148,15 @@ export function createClaudeNativeChatAdapter(
         session.currentReasoningEffort = targetEffort
       }
 
+      if (session.closed || activeTurn.stopping || activeTurn.settled) {
+        throw new NativeChatAdapterError(
+          'SESSION_NOT_READY',
+          'Claude session or turn closed before user message dispatch',
+          { retryable: true },
+        )
+      }
+
+      session.turnGate.openTurn(input.requestId)
       await session.client.sendUserMessage({
         type: 'user',
         session_id: session.nativeSessionId,
@@ -2624,6 +3175,7 @@ export function createClaudeNativeChatAdapter(
         accepted: true,
       }
     } catch (err) {
+      closeTurnGateAndStopBackgroundTasks(session, 'send-failed', input.requestId)
       if (session.activeTurn === activeTurn && !activeTurn.settled) {
         session.activeTurn = null
       }
@@ -2679,6 +3231,7 @@ export function createClaudeNativeChatAdapter(
     const turn = session.activeTurn
     const targetTurnId = turn?.turnId ?? input.turnId ?? null
     if (!turn || turn.settled) {
+      closeTurnGateAndStopBackgroundTasks(session, 'stop-turn-idle')
       if (input.turnId) {
         session.gateway.abortActiveRequests()
       }
@@ -2691,6 +3244,7 @@ export function createClaudeNativeChatAdapter(
     }
 
     turn.stopping = true
+    closeTurnGateAndStopBackgroundTasks(session, 'stop-turn', turn.requestId)
     session.gateway.abortActiveRequests()
 
     for (const [approvalId, pending] of session.pendingApprovals.entries()) {
@@ -2813,24 +3367,42 @@ export function createClaudeNativeChatAdapter(
 
     if (input.decision === 'allow-once') {
       const updatedInput = clonePlainObject(pending.input)
-      const sent = await session.client.sendControlResponseSuccess(pending.approvalId, {
-        behavior: 'allow',
-        updatedInput,
-        toolUseID: pending.toolUseId,
-      })
+      const isExitPlan =
+        pending.toolName === 'ExitPlanMode' &&
+        session.activeTurn !== null &&
+        session.activeTurn.turnId === pending.turnId &&
+        !session.activeTurn.settled
+      const exitPlanTurn = isExitPlan ? session.activeTurn : null
+      const prevPlanExitApproved = exitPlanTurn ? exitPlanTurn.planExitApproved : false
+      const prevPlanExitTarget = exitPlanTurn ? exitPlanTurn.planExitTargetPermissionMode : null
+      if (exitPlanTurn) {
+        exitPlanTurn.planExitApproved = true
+        exitPlanTurn.planExitTargetPermissionMode = exitPlanTurn.expectedPermissionMode
+      }
+
+      let sent = false
+      try {
+        sent = await session.client.sendControlResponseSuccess(pending.approvalId, {
+          behavior: 'allow',
+          updatedInput,
+          toolUseID: pending.toolUseId,
+        })
+      } catch (err) {
+        if (exitPlanTurn) {
+          exitPlanTurn.planExitApproved = prevPlanExitApproved
+          exitPlanTurn.planExitTargetPermissionMode = prevPlanExitTarget
+        }
+        throw err
+      }
       if (!sent) {
+        if (exitPlanTurn) {
+          exitPlanTurn.planExitApproved = prevPlanExitApproved
+          exitPlanTurn.planExitTargetPermissionMode = prevPlanExitTarget
+        }
         throw new NativeChatAdapterError(
           'INTERACTIVE_REQUEST_EXPIRED',
           NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
         )
-      }
-      if (
-        pending.toolName === 'ExitPlanMode' &&
-        session.activeTurn &&
-        session.activeTurn.turnId === pending.turnId &&
-        !session.activeTurn.settled
-      ) {
-        session.activeTurn.planExitApproved = true
       }
     } else {
       const denyMessage =

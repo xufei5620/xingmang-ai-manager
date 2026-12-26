@@ -213,7 +213,12 @@ async function callLoopbackMessages(promptText) {
     }),
   });
   const text = await resp.text();
-  return { status: resp.status, ok: resp.ok, text };
+  return {
+    status: resp.status,
+    ok: resp.ok,
+    retryHeader: resp.headers.get('x-should-retry'),
+    text,
+  };
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -387,6 +392,30 @@ rl.on('line', async (line) => {
     }
 
     if (subtype === 'set_permission_mode') {
+      const overrideResult = process.env.FAKE_CLAUDE_PLAN_EXIT_SET_RESULT || '';
+      if (overrideResult === 'error') {
+        sendFrame({
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: reqId,
+            error: 'Cannot restore mode in headless session',
+          },
+        });
+        return;
+      }
+      if (overrideResult === 'degrade-default') {
+        activePermissionMode = 'default';
+        sendFrame({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: reqId,
+            response: { mode: 'default' },
+          },
+        });
+        return;
+      }
       activePermissionMode = req.mode || activePermissionMode;
       sendFrame({
         type: 'control_response',
@@ -396,6 +425,14 @@ rl.on('line', async (line) => {
           response: { mode: activePermissionMode },
         },
       });
+      if (overrideResult === 'emit-status') {
+        sendFrame({
+          type: 'system',
+          subtype: 'status',
+          permissionMode: activePermissionMode,
+          session_id: sessionId,
+        });
+      }
       return;
     }
 
@@ -424,6 +461,23 @@ rl.on('line', async (line) => {
       return;
     }
 
+    if (subtype === 'stop_task') {
+      if (traceFile) {
+        try {
+          fs.appendFileSync(traceFile, JSON.stringify({ stopTaskId: req.task_id }) + '\n');
+        } catch {}
+      }
+      sendFrame({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: reqId,
+          response: {},
+        },
+      });
+      return;
+    }
+
     if (subtype === 'interrupt') {
       sendFrame({
         type: 'control_response',
@@ -445,6 +499,303 @@ rl.on('line', async (line) => {
       }
       return;
     }
+  }
+
+  if (frame.type === 'user' && scenario === 'post-turn-bg-ping') {
+    sendFrame({
+      type: 'system',
+      subtype: 'init',
+      session_id: sessionId,
+      model: activeModel,
+      permissionMode: activePermissionMode,
+    });
+    sendFrame({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bg-task-1',
+      session_id: sessionId,
+    });
+    await callLoopbackMessages('active-turn-ping');
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: {
+        id: 'msg_bg_1',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Done main turn' }],
+      },
+    });
+    sendFrame({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      stop_reason: 'end_turn',
+      result: 'Done main turn',
+      session_id: sessionId,
+    });
+    setTimeout(async () => {
+      try {
+        const res = await callLoopbackMessages('leaked-post-turn-ping');
+        if (traceFile) {
+          fs.appendFileSync(
+            traceFile,
+            JSON.stringify({
+              postTurnHttpStatus: res.status,
+              postTurnRetryHeader: res.retryHeader,
+              postTurnBody: res.text,
+            }) + '\n',
+          );
+        }
+      } catch (err) {
+        if (traceFile) {
+          fs.appendFileSync(traceFile, JSON.stringify({ postTurnHttpError: String(err) }) + '\n');
+        }
+      }
+    }, 60);
+    return;
+  }
+
+  if (frame.type === 'user' && scenario === 'thinking-and-two-text-blocks') {
+    sendFrame({
+      type: 'system',
+      subtype: 'init',
+      session_id: sessionId,
+      model: activeModel,
+      permissionMode: activePermissionMode,
+    });
+    await callLoopbackMessages('multi-block');
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'message_start', message: { id: 'msg_multi_1', usage: { input_tokens: 10, output_tokens: 1 } } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Think ' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'step.' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_stop', index: 0 },
+    });
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { id: 'msg_multi_1', role: 'assistant', content: [{ type: 'thinking', thinking: 'Think step.' }] },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Alpha ' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'one.' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_stop', index: 1 },
+    });
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { id: 'msg_multi_1', role: 'assistant', content: [{ type: 'text', text: 'Alpha one.' }] },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'Beta two.' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_stop', index: 2 },
+    });
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { id: 'msg_multi_1', role: 'assistant', content: [{ type: 'text', text: 'Beta two.' }] },
+    });
+    sendFrame({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      stop_reason: 'end_turn',
+      result: 'Alpha one.Beta two.',
+      session_id: sessionId,
+    });
+    return;
+  }
+
+  if (frame.type === 'user' && scenario === 'text-tool-text-same-message') {
+    sendFrame({
+      type: 'system',
+      subtype: 'init',
+      session_id: sessionId,
+      model: activeModel,
+      permissionMode: activePermissionMode,
+    });
+    await callLoopbackMessages('tool-interleaved');
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Before tool. ' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_stop', index: 0 },
+    });
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { id: 'msg_tt_1', role: 'assistant', content: [{ type: 'text', text: 'Before tool. ' }] },
+    });
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: {
+        id: 'msg_tt_1',
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'tu_mid_1', name: 'Read', input: { file_path: 'README.md' } }],
+      },
+    });
+    sendFrame({
+      type: 'user',
+      session_id: sessionId,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_mid_1', content: 'ok', is_error: false }] },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'After tool.' } },
+    });
+    sendFrame({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_stop', index: 2 },
+    });
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { id: 'msg_tt_1', role: 'assistant', content: [{ type: 'text', text: 'After tool.' }] },
+    });
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { id: 'msg_tt_2', role: 'assistant', content: [{ type: 'text', text: ' Direct block.' }] },
+    });
+    sendFrame({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      stop_reason: 'end_turn',
+      result: 'Before tool. After tool. Direct block.',
+      session_id: sessionId,
+    });
+    return;
+  }
+
+  if (frame.type === 'user' && scenario === 'plan-exit-real-default') {
+    const turnIdx = ++outSeq;
+    sendFrame({
+      type: 'system',
+      subtype: 'init',
+      session_id: sessionId,
+      model: activeModel,
+      permissionMode: activePermissionMode,
+    });
+    await callLoopbackMessages('plan-turn-' + turnIdx);
+    if (activePermissionMode === 'plan') {
+      const resp = await requestHostControl({
+        subtype: 'can_use_tool',
+        tool_name: 'ExitPlanMode',
+        tool_use_id: 'tu_exit_real_1',
+        input: { plan: 'Approve real plan exit' },
+      });
+      if (resp.subtype === 'success' && resp.response && resp.response.behavior === 'allow') {
+        activePermissionMode = 'default';
+        sendFrame({
+          type: 'system',
+          subtype: 'status',
+          permissionMode: 'default',
+          session_id: sessionId,
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        sendFrame({
+          type: 'assistant',
+          session_id: sessionId,
+          message: { id: 'msg_plan_exit_done', role: 'assistant', content: [{ type: 'text', text: 'Executed in mode ' + activePermissionMode }] },
+        });
+        sendFrame({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          stop_reason: 'end_turn',
+          result: 'Executed in mode ' + activePermissionMode,
+          session_id: sessionId,
+        });
+        return;
+      }
+    }
+    sendFrame({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { id: 'msg_plan_turn_' + turnIdx, role: 'assistant', content: [{ type: 'text', text: 'Turn mode ' + activePermissionMode }] },
+    });
+    sendFrame({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      stop_reason: 'end_turn',
+      result: 'Turn mode ' + activePermissionMode,
+      session_id: sessionId,
+    });
+    return;
+  }
+
+  if (frame.type === 'user' && scenario === 'init-model-mismatch') {
+    sendFrame({
+      type: 'system',
+      subtype: 'init',
+      session_id: sessionId,
+      model: 'claude-haiku-unexpected-999',
+      permissionMode: activePermissionMode,
+    });
+    return;
   }
 
   if (frame.type === 'user') {
