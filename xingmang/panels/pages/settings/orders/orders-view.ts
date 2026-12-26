@@ -1,0 +1,76 @@
+import { resolveDayRange, type Day, type DayRange } from '../records/calendar'
+import type { StateTone } from '../records/RecordParts'
+
+export type OrderKind = 'topup' | 'subscription' | 'code'
+export type OrderStatus = 'paid' | 'pending' | 'expired' | 'failed' | 'unknown'
+export type OrderPaymentMethod = 'alipay' | 'wechat' | 'balance' | 'other'
+
+/** 一笔订单。金额单位是元，时间是客户电脑上的。 */
+export interface OrderRecord {
+  id: string
+  kind: OrderKind
+  /** 买的哪个套餐，名字照站点返回的写。 */
+  planTitle: string | null
+  /** 用充值码兑换的没有支付方式，是 null。 */
+  method: OrderPaymentMethod | null
+  /** 实际付的钱。 */
+  amount: number
+  status: OrderStatus
+  day: Day
+  time: string
+  paidTime: string | null
+  /** 订单号或兑换编号。 */
+  number: string
+  creditedAmount: number | null
+  monthlyQuota: number | null
+  /** 能不能去开发票：available 可以开，issued 开过或正在开，none 开不了。 */
+  invoice: 'available' | 'issued' | 'none'
+}
+
+export interface OrdersFilter {
+  range: DayRange
+  kind: OrderKind | null
+  status: OrderStatus | null
+  search: string
+  page: number
+  pageSize: number
+}
+
+export const defaultOrdersFilter: OrdersFilter = { range: { preset: 'all' }, kind: null, status: null, search: '', page: 1, pageSize: 20 }
+
+export const orderKindLabels: Readonly<Record<OrderKind, string>> = { topup: '充值', subscription: '订阅', code: '充值码' }
+
+export const orderStatuses: Readonly<Record<OrderStatus, { label: string; tone: StateTone }>> = {
+  paid: { label: '已支付', tone: 'success' },
+  pending: { label: '待支付', tone: 'attention' },
+  expired: { label: '已过期', tone: 'waiting' },
+  failed: { label: '支付失败', tone: 'danger' },
+  unknown: { label: '待确认', tone: 'waiting' },
+}
+
+export function isOrdersFiltered({ range, kind, status, search }: OrdersFilter): boolean {
+  return !('preset' in range && range.preset === 'all') || kind !== null || status !== null || search !== ''
+}
+
+export function filterOrders(orders: ReadonlyArray<OrderRecord>, { range, kind, status, search }: OrdersFilter, today: Day): ReadonlyArray<OrderRecord> {
+  const span = resolveDayRange(range, today)
+  const wanted = search.trim().toUpperCase()
+  return orders.filter((order) => (!span || (order.day >= span.from && order.day <= span.to))
+    && (kind === null || order.kind === kind)
+    && (status === null || order.status === status)
+    && (wanted === '' || order.number.toUpperCase().includes(wanted)))
+}
+
+export interface OrdersSummary {
+  /** 真正从支付宝、微信付出去的钱。充值码和用余额买的不算，免得同一笔钱算两遍。 */
+  paidAmount: number
+  paidCount: number
+}
+
+export function summarizeOrders(orders: ReadonlyArray<OrderRecord>): OrdersSummary {
+  const paid = orders.filter(({ status }) => status === 'paid')
+  return {
+    paidCount: paid.length,
+    paidAmount: paid.filter(({ method }) => method !== null && method !== 'balance').reduce((sum, { amount }) => sum + amount, 0),
+  }
+}

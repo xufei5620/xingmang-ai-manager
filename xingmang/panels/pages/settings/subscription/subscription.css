@@ -1,0 +1,36 @@
+.plan-mark { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; background: var(--selected); color: var(--blue); flex: none; }
+.plan-current { display: flex; align-items: center; padding: 17px 20px; gap: 22px; margin-bottom: 16px; }
+.plan-current-name { width: 212px; }
+.plan-current-name b { font-size: 18px; }
+.plan-current-name small { display: block; font-size: 14px; color: var(--ink-3); }
+.plan-current.ending-soon .plan-current-name small { color: var(--gold); }
+.plan-current-note { flex: 1; color: var(--ink-2); }
+.plan-current-usage { flex: 1; }
+.plan-current-usage > div { display: flex; align-items: center; font-size: 14px; margin-bottom: 7px; }
+.plan-current-usage > div > span { flex: 1; }
+.plan-current-usage > div > small { font-size: 14px; color: var(--ink-3); }
+.plan-progress { display: block; height: 7px; border-radius: 9px; background: var(--track); overflow: hidden; }
+.plan-progress i { display: block; height: 7px; border-radius: 9px; background: #4a86d8; }
+.plan-current.exhausted .plan-progress i { background: var(--gold); }
+.plan-current.ended .plan-mark { background: var(--fill); color: var(--ink-3); }
+.plan-current.ended .plan-current-name small { color: var(--danger); }
+
+.plan-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 11px 0 20px; }
+.plan-option { display: flex; flex-direction: column; align-items: flex-start; padding: 14px 16px; border-radius: 15px; min-height: 126px; text-align: left; box-shadow: inset 0 0 0 1px var(--line-2); }
+.plan-option > span { font-weight: 500; color: var(--ink-2); }
+.plan-option > b { font-size: 28px; line-height: 1.35; white-space: nowrap; }
+.plan-option small { font-size: 13px; font-weight: 400; color: var(--ink-3); margin-left: 5px; }
+.plan-option em { margin-top: auto; font-style: normal; font-size: 14px; font-weight: 500; }
+.plan-option[aria-checked='true'] { background: var(--selected); box-shadow: inset 0 0 0 2px #3a78d0; }
+
+.plan-preference { display: flex; align-items: center; padding: 14px 14px 14px 20px; gap: 18px; }
+.plan-preference > span:first-child { flex: 1; color: var(--ink-2); }
+.plan-none { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 430px; gap: 6px; }
+.plan-none b { font-size: 18px; margin-top: 10px; }
+.plan-none .xm-button { margin-top: 14px; }
+
+@container (max-width: 400px) {
+  .plan-option { padding: 12px; }
+  .plan-option > b { font-size: 21px; }
+  .plan-option small { margin-left: 3px; }
+}

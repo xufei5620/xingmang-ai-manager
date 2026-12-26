@@ -1,0 +1,170 @@
+import type { SubscriptionBillingPreference } from '../../../../core/billing-contract'
+import emptyBird from '../../../assets/illustrations/empty-bird.png'
+import { classNames } from '../../../ui/class-names'
+import { Button, Segmented } from '../../../ui/controls'
+import { Icon } from '../../../ui/Icon'
+import { RecentOrders } from '../orders/OrderRow'
+import type { OrderRecord } from '../orders/orders-view'
+import { paymentMethodLabels } from '../orders/PaymentMethod'
+import { MethodPicker, PayPanel } from '../purchase/PurchaseParts'
+import type { Day } from '../records/calendar'
+import { formatMoney, type Currency } from '../records/money'
+import { RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
+import { SettingsPage } from '../../../app/SettingsDialog'
+import { SettingsHeading } from '../records/SettingsRows'
+import { billingPreferences, describeEndDay, describePlanQuota, describeSubscriptionEnd, resolveSubscriptionPhase, type CurrentSubscription, type PlanQuota } from './subscription-view'
+import '../records/records.css'
+import './subscription.css'
+
+export type PlanPaymentMethod = 'alipay' | 'wechat' | 'balance'
+
+export interface PlanOption {
+  id: string
+  /** 名字照站点返回的写，不自己编等级。 */
+  title: string
+  price: number
+  /** 例如“/ 月”，见 describePlanPeriod。 */
+  periodLabel: string
+  quota: PlanQuota
+  /** 现在买能用到哪天。算不准就传 null，不写日期。 */
+  validUntil: Day | null
+  /** 对客户来说这次是新买、续订还是换套餐，由取数的那一层按站点的规则定。 */
+  purchase: 'buy' | 'renew' | 'switch'
+  paymentMethods: ReadonlyArray<PlanPaymentMethod>
+}
+
+export type SubscriptionData =
+  | { status: 'loading' }
+  | { status: 'failed' }
+  | {
+      status: 'ready'
+      plans: ReadonlyArray<PlanOption>
+      subscriptions: ReadonlyArray<CurrentSubscription>
+      /** 站点不支持改扣费顺序时是 null，整块不画。 */
+      preference: SubscriptionBillingPreference | null
+      recentOrders: ReadonlyArray<OrderRecord>
+    }
+
+export interface SubscriptionPageProps {
+  data: SubscriptionData
+  today: Day
+  /** 额度用的货币；套餐价格是人民币。 */
+  quotaCurrency: Currency
+  /** 没读到余额传 null，写“—”，也不能用余额付。 */
+  balance: number | null
+  selectedPlanId: string | null
+  paymentMethod: PlanPaymentMethod | null
+  /** 正在下单，按钮先不让再点。 */
+  paying: boolean
+  onSelectPlan(id: string): void
+  onSelectPaymentMethod(method: PlanPaymentMethod): void
+  onPreferenceChange(preference: SubscriptionBillingPreference): void
+  onPay(plan: PlanOption, method: PlanPaymentMethod): void
+  onRecharge(): void
+  onShowOrders(): void
+  onOpenOrder(order: OrderRecord): void
+  onContinuePayment(order: OrderRecord): void
+  onRetry(): void
+}
+
+const purchaseLabels = { buy: '立即支付', renew: '续订', switch: '更换套餐' } as const
+
+function formatPrice(price: number): string {
+  return formatMoney(price, 'CNY', Number.isInteger(price) ? 0 : 2)
+}
+
+function SubscriptionCard({ subscription, today, currency }: { subscription: CurrentSubscription; today: Day; currency: Currency }) {
+  const phase = resolveSubscriptionPhase(subscription, today)
+  const { quota, usedAmount, planTitle } = subscription
+  const limit = typeof quota.amount === 'number' ? quota.amount : null
+  const period = quota.resetPeriod === 'monthly' ? '本月' : ''
+  return (
+    <div className={classNames('rec-card plan-current', phase)}>
+      <span className="plan-mark"><Icon name={phase === 'ended' ? 'calendar-x-2' : 'badge-check'} size={22} /></span>
+      <div className="plan-current-name"><b>{planTitle}</b><small>{describeSubscriptionEnd(subscription, phase, today)}</small></div>
+      {phase === 'ended'
+        ? <span className="plan-current-note">当前从余额扣费</span>
+        : (
+            <div className="plan-current-usage">
+              <div>
+                <span>{phase === 'exhausted' ? `${period}额度已用完，当前从余额扣费` : usedAmount === null ? '已使用 —' : `${period}已使用 ${formatMoney(usedAmount, currency)}`}</span>
+                <small>{quota.amount === 'unlimited' ? '不限量' : limit === null ? '' : `共 ${formatMoney(limit, currency, Number.isInteger(limit) ? 0 : 2)}`}</small>
+              </div>
+              {limit !== null && limit > 0 && usedAmount !== null && <span className="plan-progress"><i style={{ width: `${Math.min(100, usedAmount / limit * 100)}%` }} /></span>}
+            </div>
+          )}
+    </div>
+  )
+}
+
+export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethod, paying, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
+  if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
+  if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed onRetry={onRetry} /></SettingsPage>
+  const { plans, subscriptions, preference, recentOrders } = data
+  const current = subscriptions.map((subscription) => <SubscriptionCard key={subscription.id} subscription={subscription} today={today} currency={quotaCurrency} />)
+  if (plans.length === 0) {
+    return (
+      <SettingsPage section="subscription">
+        {current}
+        <div className="rec-card plan-none"><img src={emptyBird} height={150} alt="" /><b>暂无可购买的套餐</b><Button onClick={onRecharge}>余额充值</Button></div>
+      </SettingsPage>
+    )
+  }
+
+  const plan = plans.find(({ id }) => id === selectedPlanId) ?? null
+  const canAfford = plan !== null && balance !== null && balance >= plan.price
+  const method = plan && paymentMethod && plan.paymentMethods.includes(paymentMethod) && (paymentMethod !== 'balance' || canAfford) ? paymentMethod : null
+  const chosenPreference = billingPreferences.find(({ value }) => value === preference)
+  return (
+    <SettingsPage section="subscription">
+      {current}
+      <div className="purchase">
+        <div className="rec-card purchase-choices">
+          <b id="plan-title">选择套餐</b>
+          <div className="plan-list" role="radiogroup" aria-labelledby="plan-title">
+            {plans.map(({ id, title, price, periodLabel, quota }) => (
+              <button key={id} type="button" role="radio" aria-checked={id === selectedPlanId} className="plan-option" onClick={() => onSelectPlan(id)}>
+                <span>{title}</span>
+                <b>{formatPrice(price)}{periodLabel && <small>{periodLabel}</small>}</b>
+                <em>{describePlanQuota(quota, quotaCurrency)}</em>
+              </button>
+            ))}
+          </div>
+          <MethodPicker
+            options={((plan ?? plans[0])?.paymentMethods ?? []).map((id) => ({
+              id,
+              label: paymentMethodLabels[id],
+              mark: id,
+              ...(id === 'balance' && {
+                note: balance === null ? '—' : formatMoney(balance, 'CNY'),
+                ...(!canAfford && { blockedReason: balance === null ? '余额还没读到' : '余额不足' }),
+              }),
+            }))}
+            value={method}
+            onChange={onSelectPaymentMethod}
+          />
+        </div>
+        <PayPanel
+          title={plan?.title ?? '请选择套餐'}
+          value={plan ? formatPrice(plan.price) : '—'}
+          resultLabel="有效期至"
+          result={plan?.validUntil ? describeEndDay(plan.validUntil, today) : '—'}
+          disabled={!plan || !method || paying}
+          onPay={() => plan && method && onPay(plan, method)}
+        >
+          {paying ? <Working label="正在下单" /> : !plan ? '请选择套餐' : !method ? '请选择支付方式' : `${purchaseLabels[plan.purchase]} ${formatPrice(plan.price)}`}
+        </PayPanel>
+      </div>
+      {preference !== null && subscriptions.length > 0 && (
+        <>
+          <SettingsHeading>扣费顺序</SettingsHeading>
+          <div className="rec-card plan-preference">
+            <span>{chosenPreference?.description}</span>
+            <Segmented label="扣费顺序" options={billingPreferences} value={preference} onChange={onPreferenceChange} />
+          </div>
+        </>
+      )}
+      <RecentOrders title="订阅记录" orders={recentOrders} today={today} onShowAll={onShowOrders} onOpenOrder={onOpenOrder} onContinuePayment={onContinuePayment} />
+    </SettingsPage>
+  )
+}

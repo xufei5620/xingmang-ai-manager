@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest'
+import { buildInvoiceOverview, issuedInvoices, sampleProfiles } from '../../../fixtures/billing'
+import { checkInvoiceDraft, createInvoiceDraft, createReplacementDraft, createRepeatDraft, settleInvoiceType, toggleOrders } from './invoice-draft'
+import { groupOrdersByMonth, isValidEmail } from './invoice-view'
+import { applyPastedText, canSaveProfile, createProfileDraft, findTaxIdProblem } from './profile-draft'
+
+const overview = buildInvoiceOverview()
+const issued = issuedInvoices[0]
+
+describe('invoice draft', () => {
+  it('starts with every available order and can start from just one', () => {
+    const draft = createInvoiceDraft(overview)
+    expect(draft.selectedRefs).toEqual(draft.orders.map(({ orderRef }) => orderRef))
+    expect(draft.orders.every(({ state }) => state === 'available')).toBe(true)
+    const [first] = draft.orders
+    expect(first && createInvoiceDraft(overview, first.orderRef).selectedRefs).toEqual([first?.orderRef])
+  })
+
+  it('refuses to submit below the minimum, without a title, or without an email', () => {
+    const draft = createInvoiceDraft(overview)
+    expect(checkInvoiceDraft(draft, overview).canSubmit).toBe(true)
+    const { totalMinor } = checkInvoiceDraft(draft, overview)
+    const strict = { ...overview, minimumMinor: totalMinor + 1 }
+    expect(checkInvoiceDraft(draft, strict)).toMatchObject({ shortByMinor: 1, canSubmit: false })
+    expect(checkInvoiceDraft({ ...draft, profileId: null }, overview).canSubmit).toBe(false)
+    expect(checkInvoiceDraft({ ...draft, email: 'nobody' }, overview).canSubmit).toBe(false)
+    expect(checkInvoiceDraft({ ...draft, selectedRefs: [] }, overview).canSubmit).toBe(false)
+  })
+
+  it('says beforehand that a changed email is saved to the title', () => {
+    const draft = createInvoiceDraft(overview)
+    expect(checkInvoiceDraft(draft, overview).updatesProfileEmail).toBe(false)
+    expect(checkInvoiceDraft({ ...draft, email: 'new@example.com' }, overview).updatesProfileEmail).toBe(true)
+  })
+
+  it('selects and clears a whole month', () => {
+    const draft = createInvoiceDraft(overview)
+    const refs = draft.selectedRefs.slice(0, 2)
+    const cleared = toggleOrders(draft, refs)
+    expect(cleared.selectedRefs).not.toEqual(expect.arrayContaining([...refs]))
+    expect(new Set(toggleOrders(cleared, refs).selectedRefs)).toEqual(new Set(draft.selectedRefs))
+  })
+
+  it('keeps the same orders when replacing an invoice', () => {
+    if (!issued) throw new Error('missing sample')
+    const draft = createReplacementDraft(overview, issued, 'reissue')
+    expect(draft.selectedRefs).toEqual(issued.orderRefs)
+    expect(draft.purpose).toEqual({ kind: 'reissue', requestId: issued.id })
+    expect(createRepeatDraft(overview, issued).purpose).toEqual({ kind: 'new' })
+  })
+
+  it('never gives a special invoice to a personal title', () => {
+    const personal = sampleProfiles.find(({ kind }) => kind === 'personal') ?? null
+    expect(settleInvoiceType('special', personal, overview)).toBe('ordinary')
+    expect(settleInvoiceType('special', null, overview)).toBe('ordinary')
+  })
+})
+
+describe('invoice title', () => {
+  it('recognizes a pasted block and leaves the rest alone', () => {
+    const draft = { ...createProfileDraft(), address: '原来的地址' }
+    const next = applyPastedText(draft, '名称：青禾陶艺工作室\n税号：91360200MA0000000X\n开户行：示例银行  账号：6222 0000 0000 0000')
+    expect(next).toMatchObject({ title: '青禾陶艺工作室', taxId: '91360200MA0000000X', address: '原来的地址', bankAccount: '6222000000000000' })
+    expect(canSaveProfile(next)).toBe(true)
+  })
+
+  it('checks the tax number and required details', () => {
+    expect(findTaxIdProblem('91360200MA0000000X')).toBeNull()
+    expect(findTaxIdProblem('9136')).toContain('当前 4 位')
+    expect(findTaxIdProblem('9136-')).toContain('仅含')
+    const business = createProfileDraft(sampleProfiles[0])
+    expect(canSaveProfile(business)).toBe(true)
+    expect(canSaveProfile({ ...business, requiredFields: ['phone'] })).toBe(false)
+    expect(canSaveProfile({ ...business, taxId: '' })).toBe(false)
+    expect(canSaveProfile({ ...business, kind: 'personal', taxId: '' })).toBe(true)
+    expect(isValidEmail('a@b.c')).toBe(true)
+  })
+
+  it('groups orders by month, newest first, with the year only when it differs', () => {
+    const months = groupOrdersByMonth(overview.orders, '2027-01-03')
+    expect(months.map(({ key }) => key)).toEqual([...months.map(({ key }) => key)].sort().reverse())
+    expect(months[0]?.label).toBe('2026 年 12 月')
+  })
+})

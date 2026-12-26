@@ -1,0 +1,5 @@
+.order-table { --record-columns: 148px minmax(0, 1fr) 138px 96px 176px 16px; --record-indent: 180px; --record-narrow-columns: 114px minmax(0, 1fr) 100px 76px 104px 16px; --record-narrow-indent: 142px; }
+.order-continue { position: absolute; right: 42px; top: 7px; height: 34px; }
+@container (max-width: 700px) {
+  .rec-row:has(> .order-continue) .rec-state { opacity: 0; }
+}

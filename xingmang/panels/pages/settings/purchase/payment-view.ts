@@ -1,0 +1,58 @@
+import type { OrderPaymentMethod } from '../orders/orders-view'
+import { formatMoney, type Currency } from '../records/money'
+
+/**
+ * waiting：支付窗口开着。
+ * confirming：窗口关了，正在查这一单付没付成；关窗口不等于没付。
+ * unconfirmed：查了一段时间还没结果，要客户自己再查。
+ * expired：过了支付时间，站点说这一单没付成。
+ */
+export type PaymentStage = 'waiting' | 'confirming' | 'unconfirmed' | 'success' | 'failed' | 'expired'
+
+export interface PaymentRecord {
+  stage: PaymentStage
+  method: OrderPaymentMethod
+  /** 付款方式的名字，照站点返回的写。 */
+  methodLabel: string
+  /** 实付多少，单位是元。 */
+  payable: number
+  tradeNo: string | null
+  purpose:
+    | {
+        kind: 'topup'
+        credited: number
+        currency: Currency
+        /** 到账后重新读到的余额。还没读到是 null，不自己加。 */
+        newBalance: number | null
+      }
+    | { kind: 'subscription'; planTitle: string; quotaLabel: string; quota: string; endsLabel: string | null }
+}
+
+export interface PaymentText {
+  title: string
+  description: string
+}
+
+/** 只有站点明确说没付成，才写失败、才给“重新支付”，不然客户会多付一次。 */
+export function canPayAgain(stage: PaymentStage): boolean {
+  return stage === 'failed' || stage === 'expired'
+}
+
+export function describePayment({ stage, methodLabel, purpose }: PaymentRecord): PaymentText {
+  const arrival = purpose.kind === 'topup' ? '确认后余额将自动更新' : '确认后订阅将自动开通'
+  switch (stage) {
+    case 'waiting': return { title: `等待${methodLabel}付款`, description: '请在支付窗口中完成付款' }
+    case 'confirming': return { title: '正在确认', description: `支付窗口已关闭。如已付款，${arrival}` }
+    case 'unconfirmed': return { title: '暂未确认到账', description: `如已付款，${arrival}` }
+    case 'failed': return { title: '支付失败', description: '本次未扣款，请重新支付' }
+    case 'expired': return { title: '支付已超时', description: '订单未支付，请重新支付；如已扣款，请联系客服' }
+    case 'success': return purpose.kind === 'topup'
+      ? { title: '充值成功', description: purpose.newBalance === null ? '已到账，余额正在更新' : `已到账 ${formatMoney(purpose.credited, purpose.currency)}` }
+      : { title: `${purpose.planTitle} 已开通`, description: purpose.endsLabel ?? '' }
+  }
+}
+
+/** 等付款时关掉弹窗以后的那句提示。站点没说这一单什么时候失效就不写时间。 */
+export function describeKeptOrder(minutesLeft: number | null): string {
+  return minutesLeft === null || minutesLeft < 1 ? '订单已保留' : `订单已保留，${Math.floor(minutesLeft)} 分钟内有效`
+}
