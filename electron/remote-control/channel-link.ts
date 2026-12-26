@@ -7,7 +7,7 @@ import type { CodexRemoteBoundPeer } from '../codex-remote-store'
 import { normalizePairingAttempt, splitRemoteText, staleMessageNotice } from '../codex-remote-text'
 import type { RemoteControlChannelSnapshot, RemoteControlChannelState } from '../ui-bridge/core/remote-control-contract'
 import type { ChannelVault } from './channel-vault'
-import { phoneMessages } from './messages'
+import { pairedMessage, phoneMessages } from './messages'
 
 export const pairingLifetimeMs = 10 * 60_000
 export const maximumPairingFailures = 20
@@ -24,6 +24,7 @@ export interface ChannelLinkOptions {
   readonly channel: RemoteChannelId
   createAdapter(): RemoteChannelAdapter
   readonly vault: ChannelVault
+  readonly platform: NodeJS.Platform
   readonly now: () => number
   readonly setTimer: SetTimer
   randomInt(maximumExclusive: number): number
@@ -205,7 +206,7 @@ export function createChannelLink(options: ChannelLinkOptions): ChannelLink {
     pairing = null
     pairingLocked = false
     log('info', 'remote.paired', { channel })
-    void say(phoneMessages.paired)
+    void say(pairedMessage(options.platform))
     options.onBound(person.userId)
     if (changedPhone) options.onRebound()
     options.onChanged()

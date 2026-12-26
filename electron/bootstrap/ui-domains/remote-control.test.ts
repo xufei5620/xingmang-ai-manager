@@ -10,9 +10,12 @@ import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { RemoteControlSnapshot } from '../../ui-bridge/core/remote-control-contract'
 import { remoteControlDomain } from '../../ui-bridge/domains/remote-control'
 import type { UiBridgeMainWindow, UiBridgeTargetFrame } from '../../ui-bridge/registrar'
-import { resolveCodexRemoteAvailability, type CodexRemoteWindowsExecution } from '../codex-remote'
+import { createCodexRemote, resolveCodexRemoteAvailability, type CodexRemoteWindowsExecution } from '../codex-remote'
+import { readMainWiringSource } from '../main-source.test-support'
 import { createUiDomainsHost } from './host'
 import { createRemoteControlRuntime } from './remote-control'
+import type { UiDomainEnvironment } from './types'
+import { resolveUnattendedParts } from './unattended'
 
 const electron = vi.hoisted(() => ({ start: vi.fn(() => 41), stop: vi.fn(), openExternal: vi.fn(async (_url: string) => undefined) }))
 
@@ -34,6 +37,11 @@ vi.mock('../../codex-remote-channels', async (importActual) => {
   const actual = await importActual<typeof import('../../codex-remote-channels')>()
   return { createRemoteChannelAdapter: (...args: Parameters<typeof actual.createRemoteChannelAdapter>) => channels.fake?.create() ?? actual.createRemoteChannelAdapter(...args) }
 })
+
+vi.mock('../../codex-extensions', async (importActual) => ({
+  ...await importActual<typeof import('../../codex-extensions')>(),
+  isCodexCliInstalled: async () => true,
+}))
 
 const secret = 'SampleSecret123456'
 const ordinary: CodexRemoteWindowsExecution = { mode: 'same-user', highIntegrity: false }
@@ -57,7 +65,7 @@ afterEach(async () => {
   await fs.promises.rm(userDataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
 
-function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch; readonly classicOn?: boolean; readonly withoutChats?: boolean } = {}) {
+function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch; readonly classicOn?: boolean; readonly classic?: { hasEnabledChannel(): boolean }; readonly withoutChats?: boolean; onEnvironment?(environment: UiDomainEnvironment): void } = {}) {
   let lease: UiAccountLease | null = xiaoming
   let switching = false
   let featureOff = false
@@ -88,10 +96,12 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     mainWindow: () => mainWindow as never,
     showMainWindow: vi.fn(),
     systemService: {} as never,
+    nativeChat: null,
+    launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
     accountClient: {} as never,
     hostOptions: {
       codexRemote: {
-        hasEnabledChannel: () => classicOn,
+        hasEnabledChannel: () => options.classic?.hasEnabledChannel() ?? classicOn,
         elevationReason: () => resolveCodexRemoteAvailability('win32', options.execution ?? ordinary),
       },
       remoteFeatures: {
@@ -113,7 +123,11 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     ipcMain: { handle: (channel, handler) => { handlers.set(channel, handler) }, removeHandler: (channel) => { handlers.delete(channel) } },
     definitions: { remoteControl: remoteControlDomain },
     factories: {
-      remoteControl: (environment) => createRemoteControlRuntime({ ...environment, hostedChats: () => (options.withoutChats ? null : { port: () => chats.port }) }),
+      remoteControl(environment) {
+        options.onEnvironment?.(environment)
+        // 照原样往里加，不另造一份：共用的计数器是按 environment 这个对象找的。
+        return createRemoteControlRuntime(Object.assign(environment, { hostedChats: () => (options.withoutChats ? null : { port: () => chats.port }) }))
+      },
     },
   })
   disposals.push(() => host.dispose())
@@ -278,6 +292,30 @@ describe('remote control in the 1.0 host', () => {
     expect(channels.fake.starts).toBe(1)
   })
 
+  it('waits behind whatever else runs unattended, on the same counter', async () => {
+    const feishu = createFakeChannel('feishu')
+    channels.fake = feishu
+    let environment: UiDomainEnvironment | null = null
+    const fixture = createFixture({ onEnvironment: (given) => { environment = given } })
+    if (!environment) throw new Error('没有建起来')
+    const connected = await fixture.connect()
+    feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
+    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    // 相当于自动任务、邮件、机器人这一分钟里已经用满了。
+    await resolveUnattendedParts(environment).limiter.acquire({ units: 12 })
+    feishu.say('整理一下会议记录')
+    await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('一分钟内发送较多，正在排队，稍后会自动开始。'))
+    expect(fixture.chats.sends).toHaveLength(0)
+    feishu.say('停止')
+    await vi.waitFor(() => expect(fixture.host.activeWork().every(({ count }) => count === 0)).toBe(true))
+  })
+
+  it('is not there at all without the conversation service', async () => {
+    const fixture = createFixture({ withoutChats: true })
+    expect(await fixture.call('getSnapshot')).toMatchObject({ ok: false })
+    expect(fixture.featureListeners.size).toBe(0)
+  })
+
   it('opens only the fixed Feishu address', async () => {
     const fixture = createFixture()
     expect(await fixture.call('openFeishuConsole')).toEqual({ ok: true, data: { opened: true } })
@@ -299,5 +337,122 @@ describe('remote control in the 1.0 host', () => {
     expect(fixture.chats.listenerCount()).toBe(0)
     expect(fixture.featureListeners.size).toBe(0)
     expect(electron.stop).toHaveBeenCalledWith(41)
+  })
+})
+
+describe('the classic remote control and the 1.0 one', () => {
+  const phonePlace = '当前使用的是新界面，请在新界面的「手机遥控」中开启。'
+
+  function classicRemote(newInterface: boolean) {
+    const classic = createCodexRemote({
+      managerDataDirectory: userDataDirectory,
+      runtimeLog: { log: vi.fn() } as never,
+      fetch: vi.fn(),
+      appVersion: '1.0.0',
+      homeDirectory: os.homedir(),
+      codexEnv: {},
+      providerRoots: { userHome: userDataDirectory, codexHome: path.join(userDataDirectory, 'codex') },
+      windowsExecution: ordinary,
+      enqueueLaunch: (launch) => launch(),
+      onStateChanged: () => undefined,
+      platform: 'win32',
+      newInterface,
+    })
+    disposals.push(() => classic.dispose())
+    return classic
+  }
+
+  /** 两套用的是同一份登录、同一个配对过的人：先在 1.0 里连好配好，再都关掉。 */
+  async function pairedBefore(): Promise<void> {
+    const feishu = createFakeChannel('feishu')
+    channels.fake = feishu
+    const first = createFixture()
+    const connected = await first.connect()
+    feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
+    await vi.waitFor(async () => expect(await first.state()).toBe('connected'))
+    first.host.dispose()
+    await vi.waitFor(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
+    const workspace = path.join(userDataDirectory, 'project')
+    await fs.promises.mkdir(workspace)
+    const settings = classicRemote(false)
+    await settings.addWorkspace(workspace)
+    await settings.setAutoStart(true)
+    settings.dispose()
+    channels.fake = createFakeChannel('feishu')
+  }
+
+  it('keeps the classic one out while the 1.0 one is on, then lets it in', async () => {
+    await pairedBefore()
+    const classic = classicRemote(false)
+    const current = createFixture({ classic })
+    expect(await current.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: true })
+    await expect(classic.setChannelEnabled('feishu', true)).rejects.toThrow('新界面的手机遥控正开着，请先在那里关闭。')
+    await classic.startOnLaunch()
+    expect(classic.hasEnabledChannel()).toBe(false)
+    expect(channels.fake?.starts).toBe(1)
+    expect(await current.call('setEnabled', { channel: 'feishu', enabled: false })).toMatchObject({ ok: true })
+    await classic.setChannelEnabled('feishu', true)
+    expect(classic.hasEnabledChannel()).toBe(true)
+    expect(channels.fake?.starts).toBe(2)
+  })
+
+  it('keeps the 1.0 one out while the classic one is on, then lets it in', async () => {
+    await pairedBefore()
+    const classic = classicRemote(false)
+    const current = createFixture({ classic })
+    await classic.setChannelEnabled('feishu', true)
+    expect(await current.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(channels.fake?.starts).toBe(1)
+    await classic.setChannelEnabled('feishu', false)
+    expect(await current.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: true })
+    expect(channels.fake?.starts).toBe(2)
+  })
+
+  it('never opens both when they are switched on in the same moment', async () => {
+    await pairedBefore()
+    const classic = classicRemote(false)
+    const current = createFixture({ classic })
+    await current.state()
+    const [older, newer] = await Promise.all([
+      classic.setChannelEnabled('feishu', true).then(() => true, () => false),
+      current.call('setEnabled', { channel: 'feishu', enabled: true }).then(({ ok }) => ok),
+    ])
+    expect([older, newer].filter(Boolean)).toHaveLength(1)
+    expect(channels.fake?.starts).toBe(1)
+  })
+
+  it('leaves the classic one shut in the new interface and says where to go', async () => {
+    await pairedBefore()
+    const classic = classicRemote(true)
+    await classic.startOnLaunch()
+    expect(classic.hasEnabledChannel()).toBe(false)
+    await expect(classic.setChannelEnabled('feishu', true)).rejects.toThrow(phonePlace)
+    expect(await classic.snapshot()).toMatchObject({ available: false, unavailableReason: phonePlace, autoStart: true })
+    // 托盘那一行走的是同一条路。
+    expect(await classic.enableReadyChannels()).toEqual({ opened: [], failure: phonePlace })
+    expect(channels.fake?.starts).toBe(0)
+    // 新的那套只问是不是管理员身份，不会被经典这句挡住。
+    expect(classic.elevationReason()).toBeNull()
+  })
+
+  it('switches the 1.0 one off from the tray', async () => {
+    await pairedBefore()
+    const current = createFixture()
+    expect(await current.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await current.state()).toBe('connected'))
+    await sharedRemoteSystemLock.turnOff()
+    expect(await current.state()).toBe('off')
+    expect(sharedRemoteSystemLock.holder()).toBeNull()
+    expect(channels.fake?.said().at(-1)).toBe('遥控已在电脑上关闭。')
+  })
+
+  // 登记了却没接 main.ts 那几行，新界面里两套会各连各的，手机上的一句话做两遍、扣两次费。
+  it('is registered only together with the lines main.ts needs', async () => {
+    const registry = await fs.promises.readFile(path.join(__dirname, 'registry.ts'), 'utf8')
+    if (!/^export .*\bremoteControl\b/m.test(registry)) return
+    const main = readMainWiringSource()
+    expect(main).toContain("newInterface: uiShell.activeUi === '1.0'")
+    expect(main).toContain('sharedRemoteSystemLock.turnOff()')
+    expect(main).toContain('sharedRemoteSystemLock.subscribe(')
   })
 })

@@ -145,6 +145,8 @@ export function createFakeChannel(id: RemoteChannelId, options: { readonly butto
   const channel = {
     texts, cards, progress, images, fetched,
     failSending: false,
+    failUpdating: false,
+    beforeSending: null as (() => Promise<void>) | null,
     starts: 0,
     stops: 0,
     owner: 'ou_owner_7f3a',
@@ -165,6 +167,7 @@ export function createFakeChannel(id: RemoteChannelId, options: { readonly butto
         },
         async send(peer, message) {
           if (channel.failSending) throw new Error('send failed')
+          await channel.beforeSending?.()
           texts.push({ to: peer.userId, text: message.text })
         },
         ...(buttons ? {
@@ -175,6 +178,7 @@ export function createFakeChannel(id: RemoteChannelId, options: { readonly butto
             return card.handle
           },
           async updateApproval(handle: string, _message: RemoteOutboundApproval, outcome: RemoteApprovalOutcome) {
+            if (channel.failUpdating) throw new Error('update failed')
             const card = cards.find((entry) => entry.handle === handle)
             if (card) card.outcome = outcome
           },

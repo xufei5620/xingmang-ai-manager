@@ -143,6 +143,12 @@ describe('changing account', () => {
     await rig.remote.follow(back)
     await rig.clock.settle()
     expect((await channel()).state).toBe('connected')
+    // 刚跟手机说过已关闭，自己又开了的要说一句，只说一次。
+    expect(rig.feishu.said()).toEqual(['电脑上的星芒账号已退出或切换，遥控已关闭。', '遥控已开启，现在可以发送消息。'])
+    rig.feishu.status({ state: 'connecting' })
+    rig.feishu.status({ state: 'connected' })
+    await rig.clock.settle()
+    expect(rig.feishu.said()).toHaveLength(2)
   })
 
   it('tells the phone when the conversation service resets underneath it', async () => {
@@ -231,6 +237,30 @@ describe('starting with the app', () => {
     await again.remote.dispose()
   })
 
+  it('leaves the phone of somebody else off until switched on here', async () => {
+    await pairFeishu(rig)
+    take(await rig.remote.service.updatePreferences({ autoStart: true }))
+    await rig.clock.settle()
+    expect((JSON.parse(await fs.promises.readFile(rig.stateFile, 'utf8')) as { owners: unknown }).owners)
+      .toEqual({ feishu: { account: 'xm:7', person: 'ou_owner_7f3a' } })
+    await rig.remote.dispose()
+    // 客户回经典界面换绑了另一个人。
+    const settings = await fs.promises.readFile(rig.settingsFile, 'utf8')
+    await fs.promises.writeFile(rig.settingsFile, settings.replaceAll('ou_owner_7f3a', 'ou_somebody_9c1d'))
+    const again = rig.reopen()
+    await again.remote.follow(xiaoming)
+    await again.clock.settle()
+    expect(await channel(again)).toMatchObject({ state: 'off', boundPerson: { idTail: '9c1d' } })
+    expect(again.feishu.starts).toBe(0)
+    take(await again.remote.service.setEnabled({ channel: 'feishu', enabled: true }))
+    await again.remote.dispose()
+    const confirmed = rig.reopen()
+    await confirmed.remote.follow(xiaoming)
+    await confirmed.clock.settle()
+    expect((await channel(confirmed)).state).toBe('connected')
+    await confirmed.remote.dispose()
+  })
+
   it('stays off and overwrites nothing when the settings cannot be read', async () => {
     await pairFeishu(rig)
     await rig.remote.dispose()
@@ -268,6 +298,22 @@ describe('the classic remote and this one', () => {
     expect(await rig.remote.service.setEnabled({ channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
     expect(take(await rig.remote.service.getSnapshot()).unavailableReason).toContain('经典界面')
     expect(rig.feishu.starts).toBe(1)
+  })
+
+  it('can be switched off from the tray through the lock', async () => {
+    await pairFeishu(rig)
+    let changes = 0
+    rig.lock.subscribe(() => { changes += 1 })
+    await say('做很久')
+    await rig.lock.turnOff()
+    await rig.clock.settle()
+    expect(rig.feishu.isRunning()).toBe(false)
+    expect(rig.feishu.said().at(-1)).toBe('遥控已在电脑上关闭。')
+    expect(rig.chats.stops).toHaveLength(1)
+    expect(rig.lock.holder()).toBeNull()
+    expect(changes).toBe(1)
+    await rig.lock.turnOff()
+    expect((await channel()).state).toBe('off')
   })
 
   it('holds the lock while on and gives it back when off', async () => {
@@ -335,6 +381,36 @@ describe('quitting', () => {
     expect(rig.chats.listenerCount()).toBe(0)
     expect(rig.awake.at(-1)).toBe(false)
     expect(rig.lock.holder()).toBeNull()
+  })
+
+  it('waits for the goodbye, but not longer than quitting may take', async () => {
+    await pairFeishu(rig)
+    await say('做很久')
+    let delivered: () => void = () => undefined
+    const { texts } = rig.feishu
+    rig.feishu.beforeSending = () => new Promise<void>((resolve) => { delivered = resolve })
+    let quit = false
+    const quitting = rig.remote.quit().then(() => { quit = true })
+    await rig.clock.settle()
+    // 停对话和道别一起做，先后做就来不及。
+    expect(rig.chats.stops).toHaveLength(1)
+    expect(quit).toBe(false)
+    delivered()
+    await quitting
+    expect(texts.at(-1)?.text).toContain('已退出')
+
+    const stuck = rig.reopen()
+    await stuck.remote.follow(xiaoming)
+    take(await stuck.remote.service.setEnabled({ channel: 'feishu', enabled: true }))
+    await stuck.clock.settle()
+    stuck.feishu.beforeSending = () => new Promise<void>(() => undefined)
+    let gone = false
+    const leaving = stuck.remote.quit().then(() => { gone = true })
+    await stuck.clock.pass(1499)
+    expect(gone).toBe(false)
+    await stuck.clock.pass(1)
+    await leaving
+    expect(gone).toBe(true)
   })
 
   it('does not wait forever for a channel that hangs', async () => {

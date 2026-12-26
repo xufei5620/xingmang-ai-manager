@@ -130,7 +130,7 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
 
   function createLink(channel: RemoteChannelId): ChannelLink {
     return createChannelLink({
-      channel, vault, now, setTimer, log,
+      channel, vault, now, setTimer, log, platform: options.platform,
       createAdapter: () => options.createAdapter(channel, {
         fetch: options.fetch,
         readCredential: () => vault.readCredential(channel),

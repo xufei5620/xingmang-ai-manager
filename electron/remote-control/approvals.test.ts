@@ -134,6 +134,58 @@ describe('approving from the phone', () => {
   })
 })
 
+describe('many requests in one task', () => {
+  it('numbers and shows them in the order they were asked, each with its own ten minutes', async () => {
+    const commands = ['Get-Content a.md', 'Get-Content b.md', 'npm test', 'git status', 'npm run build']
+    for (const command of commands) {
+      rig.chats.turn().askApproval({ command })
+      await rig.clock.settle()
+      await rig.clock.pass(60_000)
+      rig.feishu.press(rig.feishu.cards.at(-1)!, 'accept')
+      await rig.clock.settle()
+    }
+    expect(rig.feishu.cards.map(({ message }) => message.request.approvalId)).toEqual(['1', '2', '3', '4', '5'])
+    expect(rig.feishu.cards.map(({ message }, index) => message.text.includes(commands[index]))).toEqual([true, true, true, true, true])
+    expect(rig.feishu.cards.every(({ outcome }) => outcome === 'accepted')).toBe(true)
+    expect(rig.chats.responses).toHaveLength(5)
+    // 第五条是第 5 分钟才问的：前面几条的 10 分钟、提醒都不能算到后来的头上。
+    rig.chats.turn().askApproval()
+    await rig.clock.settle()
+    await rig.clock.pass(7 * 60_000 - 1)
+    expect(rig.feishu.said().join()).not.toContain('自动拒绝')
+  })
+
+  it('keeps their order when several arrive in the same moment', async () => {
+    const turn = rig.chats.turn()
+    for (const command of ['first', 'second', 'third']) turn.askApproval({ command })
+    await rig.clock.settle()
+    expect(rig.feishu.cards.map(({ message }) => [message.request.approvalId, message.text.match(/first|second|third/)?.[0]])).toEqual([
+      ['1', 'first'], ['2', 'second'], ['3', 'third'],
+    ])
+  })
+
+  it('sends one card per request and nothing else, whoever answers', async () => {
+    for (let index = 0; index < 20; index += 1) {
+      const card = await ask()
+      if (!card) throw new Error('没有卡片')
+      if (index % 2 === 0) rig.feishu.press(card, 'accept')
+      else rig.chats.turn().answeredOnComputer()
+      await rig.clock.settle()
+    }
+    expect(rig.feishu.cards).toHaveLength(20)
+    expect(rig.feishu.said()).toEqual([])
+  })
+
+  it('still answers in words when the card could not be changed', async () => {
+    const card = await ask()
+    if (!card) throw new Error('没有卡片')
+    rig.feishu.failUpdating = true
+    rig.feishu.press(card, 'accept')
+    await rig.clock.settle()
+    expect(lastSaid()).toBe('已同意第 1 条。')
+  })
+})
+
 describe('whoever answers first', () => {
   it('turns the card into handled when the computer answered', async () => {
     const card = await ask()

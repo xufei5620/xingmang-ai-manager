@@ -26,6 +26,26 @@ async function connect(): Promise<string> {
   return pairing.code
 }
 
+describe('what a newly paired phone is told', () => {
+  // Windows 上连只读的命令也会来问，别的系统上不会：说少了客户会以为漏了，说多了等不到。
+  it.each<[NodeJS.Platform, string]>([
+    ['win32', 'AI 读文件、运行命令都会先问您'],
+    ['darwin', 'AI 改文件、运行会改动文件的命令都会先问您'],
+    ['linux', 'AI 改文件、运行会改动文件的命令都会先问您'],
+  ])('is asked about what this computer really asks about: %s', async (platform, promise) => {
+    await rig.cleanUp()
+    rig = createRig(undefined, { platform, homeDirectory: platform === 'win32' ? 'C:\\Users\\sample' : '/home/sample' })
+    rig.feishu.say(await connect())
+    await rig.clock.settle()
+    expect(rig.feishu.said().at(-1)).toContain(promise)
+    expect(rig.feishu.said().at(-1)).toContain('每条都要单独回复')
+    rig.feishu.say('帮助')
+    await rig.clock.settle()
+    expect(rig.feishu.said().at(-1)).toContain(promise)
+    expect(rig.feishu.said().at(-1)).toContain('每条都要单独回复')
+  })
+})
+
 describe('pairing a phone', () => {
   it('shows a six digit code after connecting and binds whoever sends it', async () => {
     const code = await connect()

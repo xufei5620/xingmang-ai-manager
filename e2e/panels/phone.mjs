@@ -66,6 +66,34 @@ export default function register({ check, open }) {
     await page.getByRole('dialog', { name: '更换手机' }).getByText('原来的手机将无法继续使用').waitFor()
   })
 
+  check('a late answer about an old QR code does not cover the new one', async (page) => {
+    await openPhone()
+    await page.getByRole('button', { name: '连接微信' }).click()
+    await page.getByRole('img', { name: '微信登录二维码' }).waitFor()
+    await page.evaluate(() => {
+      window.phonePreview.service.submitScanCode = () => new Promise((resolve) => {
+        window.answerOldScan = () => resolve({ ok: false, error: { code: 'LOGIN_EXPIRED', customerMessage: '这次扫码已经结束', retryable: false } })
+      })
+      window.phonePreview.advanceScan({ kind: 'needs-code', wrongCode: false })
+    })
+    const field = page.getByLabel('请输入手机上显示的数字')
+    await field.fill('9')
+    await field.press('Enter')
+    await page.waitForFunction(() => typeof window.answerOldScan === 'function')
+    await page.evaluate(() => window.phonePreview.advanceScan({ kind: 'expired' }))
+    await page.getByRole('button', { name: '重新获取' }).click()
+    await page.getByRole('img', { name: '微信登录二维码' }).waitFor()
+    await page.evaluate(async () => {
+      window.answerOldScan()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    })
+    assert.equal(await page.getByText('这次扫码已经结束').count(), 0)
+    assert.equal(await page.getByRole('img', { name: '微信登录二维码' }).count(), 1)
+    // 新的这次还能照常输数字，没有被旧的那次卡在「正在提交」。
+    await page.evaluate(() => window.phonePreview.advanceScan({ kind: 'needs-code', wrongCode: false }))
+    assert.equal(await page.getByLabel('请输入手机上显示的数字').isEnabled(), true)
+  })
+
   check('the Feishu form keeps its buttons on screen in the smallest window', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openPhone()

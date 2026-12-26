@@ -5,7 +5,6 @@ import { randomInt } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { app, powerSaveBlocker, safeStorage, shell } from 'electron'
-import { sharedUnattendedRateLimiter } from '../../automations/unattended-rate-limiter'
 import { feishuDeveloperConsoleUrl, type RemoteChannelLogDetail, type RemoteChannelLogLevel } from '../../codex-remote-channel'
 import { createRemoteChannelAdapter } from '../../codex-remote-channels'
 import { verifyFeishuCredential } from '../../codex-remote-feishu'
@@ -22,6 +21,7 @@ import { sharedRemoteSystemLock, type RemoteSystemLock } from '../../remote-cont
 import { codexRemoteOffMessage } from '../../remote-features'
 import type { RemoteControlDomainService } from '../../ui-bridge/core/remote-control-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import { resolveUnattendedParts } from './unattended'
 
 /** `hostedChats` 是对话服务的内部入口，还没合进公用环境；合进来以后这里只写 `UiDomainEnvironment`。 */
 export type RemoteControlEnvironment = UiDomainEnvironment & {
@@ -79,7 +79,8 @@ export function createRemoteControlRuntime(environment: RemoteControlEnvironment
     vault: createChannelVault(() => new CodexRemoteStore(path.join(userDataDirectory, 'codex-remote'), safeStorage, platform)),
     state: createRemoteControlStateStore(path.join(userDataDirectory, 'remote-control')),
     chats,
-    limiter: sharedUnattendedRateLimiter,
+    // 跟自动任务、邮件、机器人共用一个计数器，加起来才不会超过每分钟的上限。
+    limiter: resolveUnattendedParts(environment).limiter,
     lock: lockAgainstClassic(() => classic?.hasEnabledChannel() ?? false),
     createAdapter: createRemoteChannelAdapter,
     createWeixinLogin: (dependencies) => createWeixinLoginController({

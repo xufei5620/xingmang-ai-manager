@@ -7,17 +7,6 @@ import type { HostedChatProviderId } from './hosted-chat-port'
 export const providerNames: Readonly<Record<HostedChatProviderId, string>> = { codex: 'Codex', claude: 'Claude', dsh: 'DeepSeek' }
 
 export const phoneMessages = {
-  paired: '配对成功，这台电脑上的星芒只听您的消息。直接发送消息即可下达任务，发送「帮助」可查看用法。',
-  help: [
-    '直接发送文字或图片，AI 就会在您的电脑上开始处理。也可以发送：',
-    '状态：查看进度',
-    '停止：停下正在做的任务',
-    '对话：查看最近的对话，发送「对话 2」切换',
-    '新对话：重新开始，也可以发送「新对话 Claude」',
-    '同意 3、拒绝 3：回复第 3 条待确认的操作',
-    '重试：重新发送上一条',
-    '关闭遥控：在手机上关闭，需要到电脑上重新开启',
-  ].join('\n'),
   busy: '正在回答，请稍后再发。如需中断，请发送「停止」。',
   busyOnComputer: '电脑上正在进行这个对话，请等它完成后再发。',
   viewOnly: '电脑上已设为「仅允许查看」，手机上不能下达任务。可发送「状态」查看进度。',
@@ -73,6 +62,29 @@ export const phoneMessages = {
   clockAhead: '电脑与手机的时间相差太多，这条消息没有执行。请校准电脑时间后重新发送。',
   sentBeforeOpening: '遥控开启以前发送的消息不会执行，如仍需要请重新发送。',
 } as const
+
+/** Windows 上连读文件也会来问一次；别的系统上只读的不一定问。 */
+function askingFirst(platform: NodeJS.Platform): string {
+  return platform === 'win32' ? 'AI 读文件、运行命令都会先问您' : 'AI 改文件、运行会改动文件的命令都会先问您'
+}
+
+export function pairedMessage(platform: NodeJS.Platform): string {
+  return `配对成功，这台电脑上的星芒只听您的消息。直接发送消息即可下达任务，${askingFirst(platform)}，每条都要单独回复。发送「帮助」可查看用法。`
+}
+
+export function helpMessage(platform: NodeJS.Platform): string {
+  return [
+    `直接发送文字或图片，AI 就会在您的电脑上开始处理。${askingFirst(platform)}，一个任务里可能要问很多次，每条都要单独回复。`,
+    '也可以发送：',
+    '同意 3、拒绝 3：回复第 3 条待确认的操作',
+    '状态：查看进度',
+    '停止：停下正在做的任务',
+    '对话：查看最近的对话，发送「对话 2」切换',
+    '新对话：重新开始，也可以发送「新对话 Claude」',
+    '重试：重新发送上一条',
+    '关闭遥控：在手机上关闭，需要到电脑上重新开启',
+  ].join('\n')
+}
 
 export function receivedMessage(provider: HostedChatProviderId, images: number): string {
   return images > 0 ? `已收到（含 ${images} 张图片），${providerNames[provider]} 开始处理。` : `已收到，${providerNames[provider]} 开始处理。`

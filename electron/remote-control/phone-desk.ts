@@ -12,7 +12,7 @@ import type {
   HostedChatError, HostedChatEvent, HostedChatImage, HostedChatPort, HostedChatProviderId, HostedChatResult, HostedChatSendResult,
 } from './hosted-chat-port'
 import {
-  conversationMissingMessage, conversationsMessage, conversationSwitchedMessage, failedMessage, insufficientBalanceMessage, newConversationMessage,
+  conversationMissingMessage, conversationsMessage, conversationSwitchedMessage, failedMessage, helpMessage, insufficientBalanceMessage, newConversationMessage,
   notSentMessage, phoneMessages, progressMessage, providerUnavailableMessage, receivedMessage, statusMessage, unknownApprovalMessage,
 } from './messages'
 import { withoutLinks, type PhoneTextOptions } from './phone-text'
@@ -958,7 +958,7 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     const questions = active?.channel === channel ? active.questions : null
     switch (command.kind) {
       case 'help':
-        return void say(channel, phoneMessages.help)
+        return void say(channel, helpMessage(options.textOptions().platform))
       case 'status':
         return void showStatus(channel)
       case 'stop':

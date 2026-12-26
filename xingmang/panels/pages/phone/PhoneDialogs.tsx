@@ -125,6 +125,9 @@ export function ScanDialog({ channel, service, onManualInstead, onDone, onClose 
   const finish = useRef(onDone)
   finish.current = onDone
   const title = useRef<HTMLHeadingElement>(null)
+  /** 现在显示的是哪一次扫码：旧的那次晚到的结果，不能盖在新二维码上。 */
+  const shownScanId = useRef<string | null>(null)
+  shownScanId.current = scan?.scanId ?? null
 
   function restart() {
     // 「重新获取」点完就没了，焦点会跟着掉到弹窗外面，Esc 关不掉。先挪到标题上。
@@ -140,6 +143,7 @@ export function ScanDialog({ channel, service, onManualInstead, onDone, onClose 
     setScan(null)
     setFailure(null)
     setCode('')
+    setSending(false)
     const unsubscribe = service.subscribe((event) => {
       if (!current || event.type !== 'scan-changed') return
       if (scanId === null) early = event.scan
@@ -171,8 +175,10 @@ export function ScanDialog({ channel, service, onManualInstead, onDone, onClose 
   async function submitCode(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!scan || sending || !code.trim()) return
+    const { scanId } = scan
     setSending(true)
-    const result = await service.submitScanCode({ scanId: scan.scanId, code: code.trim() }).catch(() => null)
+    const result = await service.submitScanCode({ scanId, code: code.trim() }).catch(() => null)
+    if (shownScanId.current !== scanId) return
     setSending(false)
     if (result?.ok) setScan((current) => current?.scanId === result.data.scanId ? result.data : current)
     else setFailure(result?.error.customerMessage ?? '暂时无法确认，请重新扫码')
