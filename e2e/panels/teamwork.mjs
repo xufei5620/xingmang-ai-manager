@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict'
+
+export default function register({ check, open }) {
+  const openTeamwork = (scenario) => open(scenario, '.teamwork')
+
+  check('teamwork fits the smallest window without scrolling sideways or covering its buttons', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    for (const scenario of ['多AI分工02_任务清单', '多AI分工06_进行中', '多AI分工11_完成', '多AI分工12_任务详情', '多AI分工15_撤销本次修改', '多AI分工17_设为Bot']) {
+      await openTeamwork(scenario)
+      const overflow = await page.evaluate(() => ({
+        page: document.documentElement.scrollWidth - window.innerWidth,
+        dialogBottom: document.querySelector('[role="dialog"]')?.getBoundingClientRect().bottom ?? 0,
+        composerBottom: document.querySelector('.conversation-composer').getBoundingClientRect().bottom,
+        height: window.innerHeight,
+      }))
+      assert.ok(overflow.page <= 0, scenario)
+      assert.ok(overflow.dialogBottom <= overflow.height && overflow.composerBottom <= overflow.height, scenario)
+    }
+  })
+
+  check('another AI can be chosen for one task before starting, and a task can be left out', async (page) => {
+    await openTeamwork('多AI分工02_任务清单')
+    await page.getByRole('button', { name: '更换 AI，当前：Grok' }).click()
+    await page.getByRole('menuitemradio', { name: 'DeepSeek' }).click()
+    assert.equal(await page.getByRole('menu').count(), 0)
+    assert.equal(await page.getByRole('button', { name: '更换 AI，当前：DeepSeek' }).count(), 2)
+    await page.getByRole('button', { name: '移除 核对同行价格' }).click()
+    assert.equal(await page.getByText('核对同行价格').count(), 0)
+  })
+
+  check('starting hands the work out once, and stopping offers to continue', async (page) => {
+    await openTeamwork('多AI分工02_任务清单')
+    await page.getByRole('button', { name: '开始', exact: true }).click()
+    await page.locator('.teamwork-flight').first().waitFor()
+    await page.locator('.teamwork-flight').first().waitFor({ state: 'detached' })
+    await page.locator('.teamwork-node').first().click()
+    await page.getByRole('heading', { name: '汇总订单和退款' }).waitFor()
+    await page.getByRole('button', { name: '分工', exact: true }).click()
+    await page.getByRole('button', { name: '停止', exact: true }).click()
+    await page.getByRole('button', { name: '继续', exact: true }).waitFor()
+    assert.equal(await page.locator('.teamwork-flight').count(), 0)
+  })
+
+  check('undo asks which files, counts them, and can be brought back', async (page) => {
+    await openTeamwork('多AI分工11_完成')
+    await page.getByRole('button', { name: '撤销本次修改' }).click()
+    const boxes = page.getByRole('checkbox')
+    assert.equal(await boxes.count(), 8)
+    await boxes.first().press('Space')
+    await page.getByText('已选 7 项').waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await page.getByRole('button', { name: '撤销本次修改' }).click()
+    await page.getByRole('button', { name: '撤销', exact: true }).click()
+    await page.locator('.teamwork-undone').getByRole('button', { name: '恢复' }).click()
+    await page.getByRole('button', { name: '撤销本次修改' }).waitFor()
+  })
+
+  check('a Bot needs a name, and its menus open above the dialog', async (page) => {
+    await openTeamwork('多AI分工17_设为Bot')
+    await page.getByLabel('Bot 名称').fill('  ')
+    assert.equal(await page.getByRole('button', { name: '启用' }).isDisabled(), true)
+    await page.locator('.teamwork-bot .teamwork-chip').click()
+    await page.getByRole('menuitemradio', { name: '每天' }).click()
+    assert.equal(await page.getByRole('dialog').count(), 1)
+  })
+}

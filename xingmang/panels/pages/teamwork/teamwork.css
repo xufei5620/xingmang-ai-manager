@@ -1,0 +1,286 @@
+/* 多 AI 分工：左边对话，右边分工图、结果和文件 */
+.teamwork { position: absolute; inset: 0; --teamwork-top: 64px; }
+.teamwork-fill { flex: 1; min-width: 0; }
+.teamwork-card { background: var(--card); border-radius: 18px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
+.teamwork-tile { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; flex: none; background: var(--fill); color: var(--ink-2); }
+
+.teamwork-back { height: 32px; max-width: 190px; display: flex; align-items: center; gap: 3px; padding: 0 11px 0 6px; border-radius: 9px; color: var(--ink-2); font-size: 14px; font-weight: 500; white-space: nowrap; flex: none; transition: .14s; }
+.teamwork-back span { overflow: hidden; text-overflow: ellipsis; }
+.teamwork-back:hover { background: var(--hover); color: var(--ink); }
+.teamwork-back svg { transition: translate .16s; }
+.teamwork-back:hover svg { translate: -2px; }
+
+.teamwork-conversation { position: absolute; top: var(--teamwork-top); bottom: 20px; display: flex; flex-direction: column; }
+.planning > .teamwork-conversation { width: min(800px, 100% - 40px); left: 50%; translate: -50%; }
+.working > .teamwork-conversation { left: 20px; width: calc((100% - 60px) * .48944); }
+.teamwork-log { position: relative; flex: 1; min-height: 0; margin-right: -8px; }
+.teamwork-log-content { display: flex; flex-direction: column; gap: 20px; padding: 8px 8px 18px 4px; }
+.planning .teamwork-log-content { gap: 24px; padding: 22px 10px 18px 4px; }
+.teamwork-bubble { align-self: flex-end; max-width: 380px; background: var(--selected); border-radius: 16px 16px 5px 16px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.teamwork-coordinator-row { display: flex; align-items: flex-start; gap: 12px; }
+.teamwork-coordinator-row > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding-top: 4px; }
+.teamwork-text { line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.teamwork-text.loose { line-height: 1.7; }
+.teamwork-stopped { color: var(--ink-3); }
+.teamwork-thinking {
+  align-self: flex-start;
+  font-weight: 500;
+  background: linear-gradient(90deg, var(--ink-3) 35%, var(--ink) 50%, var(--ink-3) 65%) 0 0 / 260% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: xm-shimmer 1.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) { .teamwork-thinking { background: none; color: var(--ink-2); } }
+
+.teamwork-trace { display: flex; align-items: center; gap: 10px; height: 30px; max-width: 100%; color: var(--ink-2); font-size: 14px; align-self: flex-start; border-radius: 9px; padding: 0 9px; margin-left: -9px; text-align: left; }
+.teamwork-trace > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-trace > small { font-size: 13px; font-weight: 500; color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.teamwork-trace svg { color: var(--ink-3); }
+button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
+.teamwork-trace.returned { height: auto; min-height: 30px; }
+.teamwork-trace.returned > span { white-space: normal; overflow-wrap: anywhere; }
+.teamwork-trace.returned > svg { color: var(--gold); }
+
+.teamwork-delivery { min-height: 60px; padding: 8px 14px 8px 12px; gap: 12px; border-radius: 15px; display: flex; align-items: center; text-align: left; transition: .14s; }
+.teamwork-delivery:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294d17; }
+.teamwork-delivery :is(b, small) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-delivery b { font-size: 15px; font-weight: 500; }
+.teamwork-delivery small { font-size: 13px; color: var(--ink-3); }
+.teamwork-delivery > svg { color: var(--ink-3); }
+.teamwork-delivery.undone b { color: var(--ink-3); text-decoration: line-through; }
+
+.teamwork-answers { align-self: flex-end; max-width: 82%; background: var(--selected); border-radius: 16px 16px 5px 16px; padding: 10px 14px; display: grid; gap: 8px; }
+.teamwork-answers dt { font-size: 13.5px; color: var(--ink-2); line-height: 1.6; }
+.teamwork-answers dd { font-weight: 500; line-height: 1.6; display: flex; align-items: center; gap: 6px; }
+.teamwork-answers dd.skipped { color: var(--ink-3); font-weight: 400; }
+
+/* 要客户处理的事 */
+.teamwork-request { border-radius: 16px; padding: 14px 16px 15px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line), var(--shadow-card); }
+.teamwork-request.error { background: color-mix(in srgb, #cf5a4e 9%, var(--card)); box-shadow: inset 0 0 0 1px #cf5a4e40, var(--shadow-card); }
+.teamwork-request > header { display: flex; align-items: flex-start; gap: 10px; }
+.teamwork-request b { font-size: 16px; line-height: 1.5; }
+.teamwork-request p { font-size: 14px; color: var(--ink-2); margin-top: 2px; }
+.teamwork-request ul { list-style: none; max-height: 190px; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; margin-top: 11px; border-radius: 11px; background: color-mix(in srgb, var(--panel) 55%, transparent); box-shadow: inset 0 0 0 1px var(--gold-line); padding: 5px 12px; }
+.teamwork-request li { display: flex; align-items: center; height: 30px; gap: 9px; font-size: 13px; }
+.teamwork-request li span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-request pre { margin-top: 11px; max-height: 160px; overflow: auto; scrollbar-width: thin; border-radius: 11px; background: color-mix(in srgb, var(--panel) 55%, transparent); box-shadow: inset 0 0 0 1px var(--gold-line); padding: 10px 12px; font: 13px/1.6 'JetBrains Mono Variable', 'JetBrains Mono', var(--font-cjk), monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.teamwork-request footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+
+.teamwork-summary-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.teamwork-undone { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-radius: 13px; background: var(--fill); }
+
+/* 任务清单 */
+.teamwork-plan { background: var(--card); border-radius: 18px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); overflow: hidden; }
+.teamwork-plan > header { display: flex; align-items: center; justify-content: space-between; height: 54px; padding: 0 20px; }
+.teamwork-plan > header > b { font-size: 17px; }
+.teamwork-stack { display: flex; align-items: center; }
+.teamwork-stack .xm-provider-badge { width: 28px; height: 28px; border-radius: 50%; margin-left: -7px; }
+.teamwork-stack .xm-provider-logo { width: 16px; height: 16px; }
+.teamwork-plan-stage { padding: 0 20px; height: 32px; line-height: 32px; font-size: 13px; color: var(--ink-3); background: var(--fill); }
+.teamwork-plan-task { display: flex; align-items: center; min-height: 64px; padding: 0 12px 0 20px; gap: 14px; }
+.teamwork-plan-task + .teamwork-plan-task { box-shadow: 0 -1px 0 var(--line); }
+.teamwork-plan-task :is(b, small) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-plan-task b { font-size: 15px; font-weight: 500; }
+.teamwork-plan-task small { font-size: 13px; line-height: 22.5px; color: var(--ink-3); }
+.teamwork-plan-task em { font-style: normal; color: var(--blue); margin-left: 8px; }
+.teamwork-plan > footer { display: flex; align-items: center; gap: 11px; padding: 14px 16px 16px 20px; border-top: 1px solid var(--line); }
+.teamwork-plan > footer .faint { color: var(--ink-3); }
+.teamwork-plan > footer .xm-button { height: 44px; padding: 0 28px; font-size: 15px; }
+.teamwork-plan-install { display: flex; align-items: center; gap: 11px; min-height: 54px; padding: 9px 14px 9px 16px; border-top: 1px solid var(--line); font-size: 14px; color: var(--ink-2); }
+.teamwork-plan-consent { padding: 11px 20px; border-top: 1px solid var(--line); font-size: 14px; color: var(--ink-2); }
+.teamwork-plan-consent p + p { margin-top: 2px; font-size: 13px; color: var(--ink-3); }
+.teamwork-plan-notice { display: flex; align-items: center; gap: 7px; padding: 11px 20px; border-top: 1px solid var(--line); font-size: 14px; color: var(--gold); }
+
+.teamwork-chip { height: 36px; padding: 0 13px; border-radius: 11px; background: var(--fill); display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; white-space: nowrap; flex: none; transition: .14s; }
+.teamwork-chip svg { color: var(--ink-2); }
+.teamwork-chip:is(:hover, [aria-expanded='true']) { background: var(--fill-2); }
+.teamwork-menu-heading { padding: 5px 10px 4px; font-size: 13px; color: var(--ink-3); }
+
+/* 右边 */
+.teamwork-panel { position: absolute; right: 20px; top: calc(var(--teamwork-top) + 4px); bottom: 20px; width: calc((100% - 60px) * .51056); border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); overflow: hidden; }
+.teamwork-panel > header { display: flex; align-items: center; height: 54px; padding: 0 12px; gap: 4px; }
+.teamwork-panel > header .xm-segmented button[disabled] { cursor: default; }
+.teamwork-panel > header .xm-segmented button[disabled]:hover { color: var(--ink-2); }
+.teamwork-panel-body { position: absolute; inset: 54px 0 0; }
+.teamwork-panel-body.result { inset: 54px 12px 12px; border-radius: 13px; box-shadow: 0 0 0 1px var(--line-2); overflow: hidden; }
+.teamwork-panel-body.files { inset: 54px 12px 12px; }
+
+.teamwork-graph { position: absolute; inset: 0; }
+.teamwork-graph-canvas { position: relative; }
+.teamwork-graph-canvas > svg { position: absolute; left: 0; top: 0; }
+.teamwork-graph-canvas > svg path { fill: none; stroke: var(--line-2); stroke-width: 2; stroke-dasharray: 4 6; stroke-linecap: round; transition: stroke .4s; }
+.teamwork-graph-canvas > svg path.active { stroke: #7fa9e0; stroke-dasharray: none; }
+.teamwork-coordinator { position: absolute; display: flex; align-items: center; justify-content: center; gap: 12px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); }
+.teamwork-coordinator :is(b, small) { display: block; white-space: nowrap; }
+.teamwork-coordinator b { font-size: 15px; line-height: 1.35; }
+.teamwork-coordinator small { font-size: 12px; line-height: 22.5px; color: var(--ink-3); }
+
+.teamwork-node { position: absolute; display: flex; flex-direction: column; text-align: left; padding: 13px 14px 14px; border-radius: 17px; overflow: hidden; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); transform-origin: 0 0; transition: box-shadow .25s, left .3s; }
+.teamwork-node:hover { box-shadow: 0 0 0 1px var(--line-2), 0 12px 28px #12294d1f; }
+.teamwork-node > b { font-size: 15px; line-height: 1.4; margin-top: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+.teamwork-node .xm-provider-badge { width: 30px; height: 30px; border-radius: 10px; }
+.teamwork-node .xm-provider-badge img { width: 18px; height: 18px; }
+.teamwork-node.waiting { background: color-mix(in srgb, var(--card) 72%, var(--panel)); }
+.teamwork-node.waiting > b { color: var(--ink-3); }
+.teamwork-node.running { box-shadow: 0 0 0 1.5px #6f9fe0, 0 10px 26px #2f6fce1f; }
+.teamwork-node:is(.attention, .reworking) { box-shadow: 0 0 0 1.5px #dcb56a, 0 10px 26px #d3a4521f; }
+.teamwork-node.error { box-shadow: 0 0 0 1.5px #dd8a80, 0 10px 26px #cf5a4e1f; }
+.teamwork-node-provider { display: flex; align-items: center; gap: 8px; }
+.teamwork-node-provider small { flex: 1; min-width: 0; font-size: 13px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-node-file { display: flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: 13px; margin-top: 4px; }
+.teamwork-node :is(.teamwork-node-file, .teamwork-node-status) > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-node-status { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-2); margin-top: auto; height: 22px; }
+.teamwork-node.done .teamwork-node-status { color: var(--success); }
+.teamwork-node:is(.attention, .reworking) .teamwork-node-status { color: var(--gold); }
+.teamwork-node.error .teamwork-node-status { color: var(--danger); }
+.teamwork-node-status > i { width: 20px; height: 20px; border-radius: 50%; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); display: grid; place-items: center; flex: none; }
+.teamwork-node > u { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--fill-2); }
+.teamwork-node > u i { display: block; height: 3px; background: #4a86d8; transition: width .6s; }
+.teamwork-node.reworking > u i { background: #d3a452; }
+.teamwork-spin { color: var(--blue); animation: xm-spin 1.1s linear infinite; }
+.teamwork-spin.reworking { color: var(--gold); }
+
+.teamwork-dot { border-radius: 50%; display: grid; place-items: center; flex: none; font-size: 12px; font-weight: 600; color: var(--ink-3); background: var(--card); box-shadow: inset 0 0 0 1.5px var(--line-2); }
+.teamwork-dot:is(.done, .running, .attention, .question, .error) { color: #fff; box-shadow: none; }
+.teamwork-dot.done { background: #3d9f78; }
+.teamwork-dot.running { background: #4a86d8; }
+.teamwork-dot.running svg { animation: xm-spin 1.1s linear infinite; }
+.teamwork-dot:is(.attention, .question) { background: #d3a452; }
+.teamwork-dot.error { background: #cf5a4e; }
+
+.teamwork-result { position: absolute; display: flex; align-items: center; gap: 12px; padding: 0 14px 0 12px; border-radius: 17px; text-align: left; box-shadow: inset 0 0 0 1.5px var(--line); transition: .3s; }
+.teamwork-result:disabled { cursor: default; }
+.teamwork-result :is(b, small) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-result b { font-size: 15px; }
+.teamwork-result small { font-size: 13px; line-height: 22.5px; color: var(--ink-3); }
+.teamwork-result:not(.finished) b { color: var(--ink-3); }
+.teamwork-result.finished { background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
+.teamwork-result > svg { color: var(--ink-3); }
+
+.teamwork-flight { position: absolute; left: 0; top: 0; width: 28px; height: 28px; offset-anchor: 50% 50%; offset-rotate: auto; pointer-events: none; animation: teamwork-flight 1s cubic-bezier(.45, .05, .4, 1) both; filter: drop-shadow(0 5px 6px #12294d40); }
+@keyframes teamwork-flight { 0% { offset-distance: 0; opacity: 0; } 14%, 86% { opacity: 1; } 100% { offset-distance: 100%; opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .teamwork-flight { display: none; } }
+
+/* 点开一项 */
+.teamwork-detail { padding: 6px 24px 24px; display: flex; flex-direction: column; }
+.teamwork-detail > .teamwork-back { align-self: flex-start; margin-left: -10px; }
+.teamwork-detail > header { display: flex; align-items: center; gap: 14px; margin: 12px 0 20px; }
+.teamwork-detail > header h2 { font-size: 20px; line-height: 1.35; overflow-wrap: anywhere; }
+.teamwork-detail > header small { font-size: 14px; color: var(--ink-3); }
+.teamwork-detail > header .xm-provider-badge { width: 46px; height: 46px; border-radius: 14px; }
+.teamwork-detail > header .xm-provider-badge img { width: 27px; height: 27px; }
+.teamwork-detail h3 { font-size: 15px; margin: 20px 0 9px; }
+.teamwork-steps { list-style: none; padding: 8px 16px; }
+.teamwork-steps li { display: flex; align-items: center; min-height: 40px; gap: 12px; }
+.teamwork-steps li.waiting > span:last-child { color: var(--ink-3); }
+.teamwork-review-heading { display: flex; align-items: center; justify-content: space-between; min-height: 34px; margin: 16px 0 5px; }
+.teamwork-review-heading h3 { margin: 0; }
+.teamwork-review-heading .xm-button { height: 34px; }
+.teamwork-reviews { padding: 4px 16px; }
+.teamwork-reviews > div { display: flex; align-items: center; min-height: 52px; gap: 12px; }
+.teamwork-reviews > div + div { border-top: 1px solid var(--line); }
+.teamwork-reviews .xm-provider-badge { width: 28px; height: 28px; border-radius: 9px; }
+.teamwork-reviews .xm-provider-badge img { width: 16px; height: 16px; }
+.teamwork-verdict { font-size: 14px; font-weight: 500; white-space: nowrap; color: var(--ink-3); }
+.teamwork-verdict.done { color: var(--success); }
+.teamwork-verdict.running { color: var(--blue); }
+.teamwork-verdict.attention { color: var(--gold); }
+.teamwork-verdict.error { color: var(--danger); }
+.teamwork-artifact { min-height: 58px; padding: 0 16px 0 12px; gap: 12px; display: flex; align-items: center; text-align: left; }
+.teamwork-artifact:disabled { cursor: default; }
+.teamwork-artifact b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-artifact small { font-size: 14px; color: var(--ink-3); }
+.teamwork-original { align-self: flex-start; margin: 16px 0 0 -8px; }
+
+/* 改了哪些文件、撤销 */
+.teamwork-file { width: 100%; height: 52px; border-radius: 10px; padding: 0 9px 0 11px; gap: 12px; display: flex; align-items: center; font-size: 14px; text-align: left; }
+.teamwork-file:hover { background: var(--fill); }
+.teamwork-file:disabled { cursor: default; }
+.teamwork-file svg { color: var(--ink-2); }
+.teamwork-file > .teamwork-fill { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-file > small, .teamwork-file-provider { font-size: 14px; color: var(--ink-3); white-space: nowrap; }
+.teamwork-file.deleted > .teamwork-fill { text-decoration: line-through; color: var(--ink-3); }
+.teamwork-tag { height: 24px; line-height: 24px; padding: 0 9px; border-radius: 7px; background: var(--selected); color: var(--blue); font-size: 12px; flex: none; }
+.teamwork-file.deleted .teamwork-tag, .teamwork-tag.plain { background: var(--fill-2); color: var(--ink-2); }
+.teamwork-empty { height: 460px; max-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+.teamwork-empty b { font-size: 16px; margin-top: 8px; }
+
+.teamwork-dialog-close { position: absolute; right: 16px; top: 16px; z-index: 1; border-radius: 50%; background: var(--card); color: var(--ink); box-shadow: 0 0 0 1px var(--line), 0 3px 10px #0a1c3a24; }
+.teamwork-undo { padding: 26px 28px 24px; display: flex; flex-direction: column; overflow: hidden; }
+.teamwork-undo > * { flex: none; }
+.teamwork-undo h2 { line-height: 1.4; }
+.teamwork-undo h3 { font-size: 15px; margin: 20px 0 9px; }
+.teamwork-undo > .teamwork-undo-list { flex: 0 1 auto; min-height: 108px; margin-top: 18px; max-height: 392px; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.teamwork-undo-list > button, .teamwork-undo-blocked > div { display: flex; align-items: center; width: 100%; min-height: 54px; padding: 6px 16px; gap: 13px; text-align: left; }
+.teamwork-undo-list > button + button, .teamwork-undo-blocked > div + div { border-top: 1px solid var(--line); }
+.teamwork-undo-list > button:hover { background: var(--fill); }
+.teamwork-undo-list > button:focus-visible { outline-offset: -2px; }
+.teamwork-undo b { display: block; font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-undo small { font-size: 13px; }
+.teamwork-undo-list small { color: var(--gold); }
+.teamwork-undo-blocked { max-height: 168px; overflow: hidden auto; scrollbar-width: thin; }
+.teamwork-undo-blocked :is(small, svg) { color: var(--ink-3); }
+.teamwork-check { width: 22px; height: 22px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--ink-3); display: grid; place-items: center; flex: none; transition: .14s; }
+[aria-checked='true'] > .teamwork-check { background: var(--success); color: #fff; box-shadow: none; }
+.teamwork-undo > footer { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
+.teamwork-undo > footer > span { font-size: 14px; color: var(--ink-3); }
+
+/* 设为 Bot */
+.teamwork-bot { display: flex; height: 540px; padding: 0; }
+.teamwork-bot:has(.teamwork-memory) { height: 729px; }
+.teamwork-bot-badge { flex: 0 0 40.4256%; position: relative; overflow: hidden; background: linear-gradient(180deg, color-mix(in srgb, #4a86d8 19%, var(--card)), color-mix(in srgb, #4a86d8 9%, var(--card))); }
+.teamwork-bot-badge > i { position: absolute; top: -48px; left: calc(50% - 13px); width: 26px; height: 150px; border-radius: 2px; background: linear-gradient(90deg, #c9770c, #f0b033); transform-origin: 50% 100%; transform: rotate(9deg); }
+.teamwork-bot-badge > i + i { transform: rotate(-9deg); filter: brightness(.9); }
+.teamwork-bot-badge > div { position: absolute; top: 84px; left: 20px; right: 20px; padding: 10px 10px 18px; border-radius: 26px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-popover); transform-origin: 50% -90px; animation: teamwork-badge .7s cubic-bezier(.3, 1.4, .5, 1); }
+@keyframes teamwork-badge { from { transform: translateY(-60px) rotate(-3deg); opacity: 0; } }
+.teamwork-bot-photo { position: relative; height: 238px; border-radius: 18px; display: flex; justify-content: center; align-items: flex-end; padding-bottom: 26px; }
+.teamwork-bot-photo > u { position: absolute; top: 12px; left: 50%; width: 64px; height: 14px; margin-left: -32px; border-radius: 9px; background: var(--panel); box-shadow: inset 0 1px 2px #12294d33; }
+.teamwork-bot-photo .xm-icon-button { position: absolute; top: 50%; left: 8px; margin-top: -18px; border-radius: 50%; background: color-mix(in srgb, var(--card) 69%, transparent); }
+.teamwork-bot-photo .xm-icon-button:last-child { left: auto; right: 8px; }
+.teamwork-bot-badge input { width: 100%; text-align: center; font-size: 24px; font-weight: 600; margin: 16px 0 2px; height: 40px; border-radius: 10px; }
+.teamwork-bot-badge input:is(:hover, :focus) { background: var(--fill); }
+.teamwork-bot-badge p { text-align: center; color: var(--ink-2); line-height: 1.6; padding: 4px 14px 6px; text-wrap: balance; }
+.teamwork-bot-settings { flex: 1; min-width: 0; padding: 30px 32px 28px; display: flex; flex-direction: column; }
+.teamwork-bot-scroll { flex: 1; min-height: 0; margin: -4px; padding: 4px; overflow: hidden auto; scrollbar-width: none; }
+.teamwork-bot-settings h2 { font-size: 22px; margin-bottom: 20px; }
+.teamwork-bot-settings h3 { font-size: 15px; margin: 16px 2px 9px; }
+.teamwork-bot-scroll > p { font-size: 14px; color: var(--ink-3); margin: 12px 2px 0; }
+.teamwork-bot-settings > footer { display: flex; gap: 10px; padding-top: 14px; }
+.teamwork-bot-settings > footer .xm-button { flex: 1; height: 46px; }
+.teamwork-bot-rows { padding: 4px 18px; flex: none; }
+.teamwork-bot-rows > div { display: flex; align-items: center; min-height: 56px; gap: 10px; }
+.teamwork-bot-rows > div + div { border-top: 1px solid var(--line); }
+.teamwork-bot-rows .teamwork-fill { font-weight: 500; white-space: nowrap; }
+.teamwork-bot-rows small { font-size: 15px; color: var(--ink-3); max-width: 230px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-stepper { display: flex; align-items: center; height: 38px; border-radius: 12px; background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); padding: 3px; }
+.teamwork-stepper b { width: 62px; text-align: center; font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.teamwork-stepper button { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; color: var(--ink-2); }
+.teamwork-stepper button:hover { background: var(--card); color: var(--ink); }
+.teamwork-memory { flex: none; }
+.teamwork-memory > * { display: flex; align-items: center; min-height: 45px; padding: 7px 8px 7px 18px; gap: 2px; }
+.teamwork-memory > * + * { border-top: 1px solid var(--line); }
+.teamwork-memory > div > svg { margin-right: 7px; color: var(--ink-2); }
+.teamwork-memory .xm-icon-button { width: 30px; height: 30px; color: var(--ink-3); }
+.teamwork-memory input { flex: 1; min-width: 0; height: 30px; }
+.teamwork-memory > .secret { color: var(--ink-2); }
+.teamwork-memory small { font-size: 14px; color: var(--ink-3); padding-right: 10px; }
+
+.xm-app[data-theme='dark'] .teamwork-bot-photo { background: var(--fill-2) !important; }
+@media (max-height: 700px) {
+  .teamwork-bot-badge > i { top: -92px; }
+  .teamwork-bot-badge > div { top: 40px; }
+  .teamwork-bot-photo { height: 200px; }
+  .teamwork-bot-settings { padding: 22px 28px 20px; }
+  .teamwork-bot-settings h2 { margin-bottom: 14px; }
+}
+
+/* 主面板窄的时候：两栏都收紧，数字和间距让出地方 */
+@container xm-main (max-width: 1000px) {
+  .teamwork-bubble { max-width: 90%; }
+  .teamwork-node { padding: 12px 11px; }
+  .teamwork-detail { padding: 6px 16px 20px; }
+}
+@media (max-width: 1060px) {
+  .teamwork-bot-badge { flex-basis: 34%; }
+}
