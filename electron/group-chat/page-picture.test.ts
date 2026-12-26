@@ -132,6 +132,29 @@ describe('createPagePictureMaker', () => {
     expect((await handlers.get('http')?.(new Request('http://version.invalid/')))?.status).toBe(403)
   })
 
+  it('puts the same limits on every answer, and lets no page open the print dialog', async () => {
+    const { maker, handlers } = createFakes()
+    await maker.draw(request)
+    const answers = await Promise.all([
+      handlers.get('https')?.(new Request('https://version.invalid/index.html')),
+      handlers.get('https')?.(new Request('https://version.invalid/.env')),
+      handlers.get('https')?.(new Request('https://version.invalid/index.html', { method: 'POST' })),
+      handlers.get('http')?.(new Request('http://version.invalid/')),
+    ])
+    expect(answers.map((answer) => answer?.status)).toEqual([200, 404, 405, 403])
+    const policies = answers.map((answer) => answer?.headers.get('content-security-policy') ?? '')
+    expect(new Set(policies).size).toBe(1)
+    expect(policies[0]).toContain('sandbox allow-scripts allow-same-origin;')
+    expect(policies[0]).not.toContain('allow-modals')
+  })
+
+  it('never hands out a background script', async () => {
+    const { maker, handlers } = createFakes()
+    await maker.draw(request)
+    const asked = new Request('https://version.invalid/index.html', { headers: { 'service-worker': 'script' } })
+    expect((await handlers.get('https')?.(asked))?.status).toBe(404)
+  })
+
   it('closes a page that never settles and goes on with the next one', async () => {
     const measure = vi.fn<() => Promise<unknown>>().mockReturnValueOnce(new Promise(() => undefined)).mockResolvedValue(800)
     const { maker, window } = createFakes(measure)

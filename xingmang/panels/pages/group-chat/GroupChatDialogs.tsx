@@ -74,13 +74,20 @@ export function AdoptDialog({ preview, writePercent = null, replacesMissingFolde
   const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
   // 没有要写的也能采用：记下选的是哪一家，接着改才改它的。
   const nothing = added.length + modified.length === 0 && !asking
-  const adopt = () => onAdopt({
-    previewId: preview.previewId,
-    conflictChoices: Object.fromEntries(conflicts.map(({ relativePath }) => [relativePath, chosen.get(relativePath) ?? 'both'])),
-    deletePaths: deleting,
-  })
+  const [sent, setSent] = useState(false)
+  // 写到一半关掉弹窗停不下写入，只会让客户以为取消了。
+  const writing = sent && busy === true
+  const close = () => { if (!writing) onClose() }
+  const adopt = () => {
+    setSent(true)
+    onAdopt({
+      previewId: preview.previewId,
+      conflictChoices: Object.fromEntries(conflicts.map(({ relativePath }) => [relativePath, chosen.get(relativePath) ?? 'both'])),
+      deletePaths: deleting,
+    })
+  }
   return (
-    <Dialog label={`写入${folderName}`} width={720} className="group-chat-dialog" onClose={onClose}>
+    <Dialog label={`写入${folderName}`} width={720} className="group-chat-dialog" onClose={close}>
       <div className="group-chat-dialog-title">{logo && <ProviderBadge name={logo} />}<h2>{replacesMissingFolder ? `将 ${name} 的版本保存到新文件夹“${folderName}”` : `将 ${name} 的版本写入“${folderName}”`}</h2></div>
       {added.length + modified.length > 0
         ? <button type="button" className="group-chat-dialog-summary" aria-expanded={listOpen} aria-controls={listId} title={listOpen ? '收起文件' : '查看文件'} onClick={() => setListOpen(!listOpen)}>{describeAdoption(preview)}<Icon name={listOpen ? 'chevron-up' : 'chevron-down'} size={15} /></button>
@@ -118,7 +125,7 @@ export function AdoptDialog({ preview, writePercent = null, replacesMissingFolde
         </>
       )}
       <div className="group-chat-dialog-actions">
-        <Button data-autofocus onClick={onClose}>取消</Button>
+        <Button data-autofocus disabled={writing} onClick={close}>取消</Button>
         <Button variant="primary" disabled={busy} onClick={adopt}>{writePercent !== null ? `写入中 ${writePercent}%` : nothing ? '采用' : '写入'}</Button>
       </div>
     </Dialog>

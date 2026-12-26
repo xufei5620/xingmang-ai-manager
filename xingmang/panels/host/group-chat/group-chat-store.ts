@@ -147,6 +147,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   /** 正在交出去的动作。同一件事没回来以前再点不算。 */
   const inFlight = new Set<string>()
   let blocking = 0
+  /** 弹窗里那份预览要写到哪里。过期了重看一遍时还写那里。 */
+  let previewDestination: Parameters<GroupChatStore['previewAdoption']>[2]
   /** 这次打开以后要过的预览、文件清单和回复，一样只要一次。 */
   const asked = new Set<string>()
   /** 读列表的时候先到的事件和删除。 */
@@ -212,9 +214,10 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   }
 
   /** 重启以后回复先是空的，打开那个群聊再从工具自己的记录里读。读不到就写没读到，不反复读。 */
-  function readMissingAnswers(group: GroupChatView): void {
+  function readMissingAnswers(group: GroupChatView, opened = false): void {
     const key = `answers/${group.groupId}`
-    if (asked.has(key) || !group.members.some(({ state, answer }) => state === 'ready' && answer === null)) return
+    // 刚打开的一定问一次：顺带重查项目文件夹还在不在。
+    if (asked.has(key) || !opened && !group.members.some(({ state, answer }) => state === 'ready' && answer === null)) return
     asked.add(key)
     void ask(() => domain.readAnswers({ groupId: group.groupId }), '', () => true).then((result) => result && place(result.data))
   }
@@ -224,7 +227,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     asked.clear()
     set({ currentGroupId: groupId, pictures: {}, files: {} })
     const group = store.getState().groups.find((item) => item.groupId === groupId)
-    if (group) readMissingAnswers(group)
+    if (group) readMissingAnswers(group, true)
   }
 
   async function readProjects(): Promise<void> {
@@ -358,7 +361,14 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (!result?.data.removed) return
       remove(groupId)
       // 撤掉的那句话放回输入框，不用再写一遍。图片只剩名字，要重新加。
-      if (group && !store.getState().draft?.text) changeDraft({ text: group.requestText, providerIds: group.members.map(({ providerId }) => providerId) })
+      if (!group || store.getState().draft?.text) return
+      const { kind, folderId } = group.folder
+      // 文件夹一起放回去，不然直接再发，AI 会在空文件夹里白做一遍。
+      changeDraft({
+        text: group.requestText,
+        providerIds: group.members.map(({ providerId }) => providerId),
+        folder: kind === 'project' && folderId !== null ? { kind, folderId } : { kind: kind === 'none' ? 'none' : 'new' },
+      })
     }, false),
 
     followUp: (groupId, followUp) => once(`send/${groupId}`, async () => {
@@ -373,9 +383,13 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     resume: (groupId, providerId) => once(`resume/${groupId}/${providerId}`, async () => {
       const input = { groupId, providerId }
       const key = `resume/${groupId}/${providerId}`
-      const result = await ask(() => domain.resume({ clientRequestId: requestIdFor(key, input), ...input }), '未能继续，请重试')
+      const result = await ask(async () => {
+        const outcome = await domain.resume({ clientRequestId: requestIdFor(key, input), ...input })
+        // 离开了这一页也要记下这次已经收到，不然以后再点「继续」会被当成同一次。
+        if (outcome.ok) keeper.requests.delete(key)
+        return outcome
+      }, '未能继续，请重试')
       if (!result) return
-      keeper.requests.delete(key)
       place(result.data)
     }),
 
@@ -397,7 +411,9 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     previewAdoption: (groupId, version, destination) => once(`preview/${groupId}`, async () => {
       const result = await ask(() => domain.previewAdoption({ groupId, ...version, ...(destination ? { destination } : {}) }), '文件读取失败，请重试')
-      if (result) set({ dialog: { kind: 'adopt', preview: result.data } })
+      if (!result) return
+      previewDestination = destination
+      set({ dialog: { kind: 'adopt', preview: result.data } })
     }),
 
     browseDestination: (groupId, version) => once('choose-folder', async () => {
@@ -417,8 +433,10 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (!result) {
         // 确认以后文件又变了：客户答应的是旧的那份，要照新的再点一次头。
         const group = store.getState().groups.find((item) => item.groupId === groupId)
-        if (expired && group && group.folder.kind !== 'none') await api.previewAdoption(groupId, { providerId, version })
-        else set({ dialog: null })
+        if (expired && group && (previewDestination || group.folder.kind !== 'none')) await api.previewAdoption(groupId, { providerId, version }, previewDestination)
+        // 没换上新的一份，旧的那份已经不算数，收掉。
+        const shown = store.getState().dialog
+        if (shown?.kind === 'adopt' && shown.preview.previewId === input.previewId) set({ dialog: null })
         return
       }
       place(result.data)

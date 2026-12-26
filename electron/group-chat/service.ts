@@ -1455,6 +1455,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     getSnapshot: () => answer('snapshot', async () => {
       if (!options.currentLease()) return { lease: null, groups: [], unreadable: 0 }
       const scope = await openScope()
+      // 硬盘可能刚拔掉或者插回来。不等它，查出变化会另外通知。
+      for (const group of scope.groups.values()) void refreshFolder(scope, group)
       const groups = [...scope.groups.values()].map(viewGroup).sort((left, right) => (left.updatedAt < right.updatedAt ? 1 : -1))
       return { lease: options.currentLease(), groups, unreadable: scope.unreadable }
     }),
@@ -1663,6 +1665,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const input = parsePreviewAdoptionInput(value)
       const scope = await openScope()
       const group = findGroup(scope, input.groupId)
+      // 先让界面知道文件夹还在不在：不在了，它下一次会来要新的文件夹。
+      await refreshFolder(scope, group)
       const destination = await chooseDestination(group, input.destination)
       return openPreview(scope, group, { providerId: input.providerId, version: input.version }, destination)
     }),
@@ -1675,11 +1679,18 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       previews.delete(input.previewId)
       if (!preview || preview.scopeKey !== scope.key) throw new GroupChatError('PREVIEW_EXPIRED')
       const group = findGroup(scope, preview.groupId)
-      await exclusively(group, () => {
-        findGroup(scope, preview.groupId)
-        return writeVersion(scope, group, preview, input)
-      })
-      emit(scope, group)
+      try {
+        await exclusively(group, () => {
+          findGroup(scope, preview.groupId)
+          return writeVersion(scope, group, preview, input)
+        })
+      } catch (error) {
+        await refreshFolder(scope, group)
+        throw error
+      } finally {
+        // 没写成也要说：进度要收掉，没退回去的文件要让客户看见。
+        emit(scope, group)
+      }
       return viewGroup(group)
     }),
 
@@ -1704,8 +1715,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         record.ledger = journal.ledgerBefore
         await save(scope, group).catch((error: unknown) => log('save', error))
         return result
-      })
-      emit(scope, group)
+      }).finally(() => emit(scope, group))
       return { restored, kept: changed, blocked, group: viewGroup(group) }
     }),
 

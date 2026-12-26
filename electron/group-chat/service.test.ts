@@ -698,6 +698,30 @@ describe('writing a version into the project', () => {
     expect(folders.known.size).toBe(1)
   })
 
+  it('reports a write that failed, with the files it could not put back', async () => {
+    const project = folders.add('shop', { 'a.html': 'old', 'b.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'a.html': 'new', 'b.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const updates: { writePercent: number | null; unrestoredFiles: readonly string[] }[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') updates.push(event.group) })
+    const real = fs.promises.rename
+    let stuck = false
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === path.join(project, 'b.html')) stuck = true
+      if (stuck && String(to).startsWith(project + path.sep)) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      return real(from, to)
+    })
+    try {
+      expect((await adoptVersion(groupId, 'codex')).ok).toBe(false)
+    } finally {
+      busy.mockRestore()
+      unsubscribe()
+    }
+    expect(updates.at(-1)).toMatchObject({ writePercent: null, unrestoredFiles: ['a.html'] })
+    expect(fs.readFileSync(path.join(project, 'a.html'), 'utf8')).toBe('new')
+  })
+
   it('asks where to put it when the group has no folder', async () => {
     const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
     port.finish('codex', { 'index.html': 'x' })
@@ -1084,6 +1108,34 @@ describe('a project folder that is gone', () => {
     expect(fs.readdirSync(folder?.path ?? '')).toEqual([])
     expect(await service.undoAdoption({ groupId })).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
     expect(data(await service.previewAdoption(version)).added).toEqual(['index.html', 'logo.svg'])
+  })
+
+  it('tells the interface as soon as a preview finds the folder gone or back', async () => {
+    folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const missing: boolean[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') missing.push(event.group.folder.missing) })
+    const known = folders.known.get('shop')
+    folders.known.delete('shop')
+    const version = { groupId, providerId: 'codex', version: 1 }
+    expect(await service.previewAdoption(version)).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE' } })
+    expect(missing.at(-1)).toBe(true)
+    expect(data(await service.previewAdoption({ ...version, destination: { kind: 'new' } })).added).toEqual(['index.html'])
+    if (known) folders.known.set('shop', known)
+    expect(data(await service.previewAdoption({ ...version, destination: { kind: 'new' } }))).toMatchObject({ folderName: 'shop', modified: ['index.html'] })
+    expect(missing.at(-1)).toBe(false)
+
+    // 看过以后、写入以前没的，和重新打开这一页时才发现的，也一样。
+    const preview = data(await service.previewAdoption(version))
+    folders.known.delete('shop')
+    expect((await service.adopt({ previewId: preview.previewId })).ok).toBe(false)
+    expect(missing.at(-1)).toBe(true)
+    if (known) folders.known.set('shop', known)
+    data(await service.getSnapshot())
+    await vi.waitFor(() => expect(missing.at(-1)).toBe(false))
+    unsubscribe()
   })
 
   it('writes nowhere when the folder came back before the customer confirmed', async () => {

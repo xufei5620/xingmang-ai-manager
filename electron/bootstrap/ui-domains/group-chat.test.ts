@@ -159,7 +159,8 @@ describe('the group chat domain', () => {
 
   it('refuses a whole desktop, home or disk as a project folder', async () => {
     for (const folder of [root, path.join(root, 'Desktop'), path.parse(root).root]) {
-      fs.mkdirSync(folder, { recursive: true })
+      // Windows 上对磁盘根目录建文件夹会报没有权限。
+      if (!fs.existsSync(folder)) fs.mkdirSync(folder, { recursive: true })
       picked = folder
       expect(await runtime.service.chooseFolder(), folder).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE' } })
     }

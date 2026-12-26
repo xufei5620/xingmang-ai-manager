@@ -153,6 +153,29 @@ describe('the group chat page on real data', () => {
     expect(toasts.at(-1)).toMatchObject({ actionLabel: '撤销' })
   })
 
+  it('asks again about the same new folder, and drops the old list when that fails too', async () => {
+    const previewAdoption = vi.fn(async (): Promise<unknown> => failed('FOLDER_UNAVAILABLE'))
+    previewAdoption.mockResolvedValueOnce(ok({ ...mockGroupChatAdoptionPreview, groupId: group.groupId, ...ref, previewId: 'preview-1' }))
+    const live = await open(createDomain({ adopt: async () => failed('PREVIEW_EXPIRED'), previewAdoption }).domain)
+    await live.previewAdoption(group.groupId, ref, { kind: 'new' })
+    await live.adopt({ previewId: 'preview-1' })
+    expect(previewAdoption).toHaveBeenLastCalledWith({ groupId: group.groupId, ...ref, destination: { kind: 'new' } })
+    expect(live.getState().dialog).toBeNull()
+  })
+
+  it('gives the next continue a new number even when the page was left before the last answer', async () => {
+    let accept: (result: unknown) => void = () => undefined
+    const resume = vi.fn((_input: { clientRequestId: string }) => new Promise((resolve) => { accept = resolve }))
+    const { domain } = createDomain({ resume })
+    const keeper = createGroupChatKeeper()
+    const first = await open(domain, keeper)
+    const left = first.resume(group.groupId, 'codex')
+    first.dispose()
+    accept(ok(group))
+    await left
+    expect(keeper.requests.size).toBe(0)
+  })
+
   it('lists the files that were not undone, and only then', async () => {
     const undoAdoption = vi.fn(async () => ok({ restored: 2, kept: ['价目表.csv'], blocked: [] as string[], group }))
     const live = await open(createDomain({ undoAdoption }).domain)
@@ -196,11 +219,20 @@ describe('the group chat page on real data', () => {
     expect(readAnswers).toHaveBeenCalledTimes(1)
   })
 
+  it('asks about a group whenever it is opened, so a folder that is gone is noticed', async () => {
+    const { domain } = createDomain()
+    const live = await open(domain)
+    live.openGroup(group.groupId)
+    live.openNew()
+    live.openGroup(group.groupId)
+    expect(domain.readAnswers).toHaveBeenCalledTimes(2)
+  })
+
   it('puts the words back after sending was taken back', async () => {
     const live = await open(createDomain({ cancelStart: async () => ok({ removed: true }) }).domain)
     live.openGroup(group.groupId)
     await live.cancelStart(group.groupId)
-    expect(live.getState()).toMatchObject({ currentGroupId: null, groups: [], draft: { text: group.requestText } })
+    expect(live.getState()).toMatchObject({ currentGroupId: null, groups: [], draft: { text: group.requestText, folder: { kind: 'project', folderId: group.folder.folderId } } })
   })
 
   it('sends an added image by its own number', async () => {

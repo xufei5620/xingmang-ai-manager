@@ -53,7 +53,9 @@ const contentTypes: Readonly<Record<string, string>> = {
 }
 
 // 网络已经在两处断开，这里再写一遍，浏览器自己也不放行；同时不许把表单交出去、不许嵌别处的网页。
+// sandbox 没给 allow-modals：网页叫不出打印框和别的弹窗。
 const contentSecurityPolicy = [
+  'sandbox allow-scripts allow-same-origin',
   `default-src ${pageOrigin} 'unsafe-inline' 'unsafe-eval' data: blob:`,
   `connect-src ${pageOrigin} data: blob:`,
   "object-src 'none'",
@@ -94,24 +96,34 @@ export function describePageFile(relativePath: string): string {
   return contentTypes[/\.([^./]+)$/.exec(relativePath)?.[1]?.toLowerCase() ?? ''] ?? 'application/octet-stream'
 }
 
+/** 找到的、找不到的、不允许的，每一种回应都带同一份限制。 */
+function respond(status: number, body: Buffer | null, contentType?: string): Response {
+  return new Response(body === null ? null : new Uint8Array(body), {
+    status,
+    headers: {
+      ...(contentType === undefined ? {} : { 'content-type': contentType }),
+      'content-security-policy': contentSecurityPolicy,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-dns-prefetch-control': 'off',
+      'referrer-policy': 'no-referrer',
+    },
+  })
+}
+
 function isolatePage(target: Session, request: PagePictureRequest): void {
   async function answer(incoming: Request): Promise<Response> {
-    if (incoming.method !== 'GET' && incoming.method !== 'HEAD') return new Response(null, { status: 405 })
+    // 后台脚本能自己拼网页出来，不给它拿到脚本。
+    if (incoming.headers.has('service-worker')) return respond(404, null)
+    if (incoming.method !== 'GET' && incoming.method !== 'HEAD') return respond(405, null)
     const relativePath = resolvePageFile(incoming.url, request.hasFile)
     const bytes = relativePath === null ? null : await request.readFile(relativePath).catch(() => null)
-    if (relativePath === null || bytes === null) return new Response(null, { status: 404 })
-    return new Response(new Uint8Array(bytes), {
-      headers: {
-        'content-type': describePageFile(relativePath),
-        'content-security-policy': contentSecurityPolicy,
-        'x-content-type-options': 'nosniff',
-        'referrer-policy': 'no-referrer',
-      },
-    })
+    if (relativePath === null || bytes === null) return respond(404, null)
+    return respond(200, bytes, describePageFile(relativePath))
   }
   target.protocol.handle('https', answer)
-  target.protocol.handle('http', () => new Response(null, { status: 403 }))
-  target.webRequest.onBeforeRequest((details, respond) => respond({ cancel: !isAllowedPageRequest(details.url) }))
+  target.protocol.handle('http', () => respond(403, null))
+  target.webRequest.onBeforeRequest((details, decide) => decide({ cancel: !isAllowedPageRequest(details.url) }))
   target.setPermissionRequestHandler((_contents, _permission, respond) => respond(false))
   target.setPermissionCheckHandler(() => false)
   target.setDevicePermissionHandler(() => false)
