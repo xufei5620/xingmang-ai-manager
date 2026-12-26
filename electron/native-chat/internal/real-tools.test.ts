@@ -16,7 +16,7 @@ import type { HostedChatEvent, HostedChatOrigin, HostedChatPermission } from './
 const tools = process.env.XINGMANG_REAL_TOOLS
 const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 const cleanups: (() => Promise<void> | void)[] = []
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() }, 60_000)
 
 const windows = process.platform === 'win32'
 
