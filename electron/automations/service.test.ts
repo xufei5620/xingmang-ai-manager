@@ -3,7 +3,7 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { AutomationNotice } from './conversation-port'
 import { createFakeConversations } from './fake-conversations.test-support'
 import { createAutomationService } from './service'
-import type { AutomationState, AutomationStore } from './store'
+import type { AutomationStore, LoadedAutomationState } from './store'
 import type { AutomationOverview, AutomationTaskDraft } from '../ui-bridge/core/automation-contract'
 import { createUnattendedRateLimiter } from './unattended-rate-limiter'
 
@@ -28,7 +28,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
     async read(owner) {
       const content = files.get(owner.userId)
       if (content === 'broken') throw new Error('unreadable')
-      return content ? JSON.parse(content) as AutomationState : { tasks: [], runs: [] }
+      return content ? JSON.parse(content) as LoadedAutomationState : { tasks: [], runs: [] }
     },
     async write(owner, state) {
       if (disk.failing) throw new Error('disk full')
@@ -90,6 +90,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
     },
     /** 直接断电：不走收尾，只剩硬盘上的。 */
     async crash(owner = alice) {
+      timers.clear()
       service = open()
       await service.switchAccount(owner)
       await settle()
@@ -679,6 +680,30 @@ describe('automation service', () => {
     await fixture.service.restoreTask({ taskId })
     overview = await fixture.overview()
     expect(overview.tasks[0]).toMatchObject({ taskId, enabled: true, nextRunAt: new Date(2026, 11, 27, 9, 0).toISOString() })
+  })
+
+  it('makes nothing up and offers no retry after falling back to an older save, and says so once', async () => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.behavior.open = () => new Promise(() => undefined)
+    await fixture.advanceTo(nine)
+    const saved = JSON.parse(fixture.files.get('1')!) as LoadedAutomationState
+    expect(saved.runs).toMatchObject([{ status: 'queued' }])
+    // 存着的是领到今天这一次以前的，领号和发送那几笔没了。
+    const older = { ...saved, tasks: saved.tasks.map((task) => ({ ...task, after: '2026-12-26 08:00' })), restored: true }
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 30))
+    fixture.notices.length = 0
+    fixture.files.set('1', JSON.stringify(older))
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 26, 20, 0))
+    const overview = await fixture.overview()
+    expect(overview).toMatchObject({ restored: true, runs: [{ status: 'unconfirmed', resume: null }] })
+    expect(fixture.conversations.sent).toHaveLength(0)
+    expect(fixture.notices.map(({ body }) => body)).toEqual(['任务文件损坏，已恢复上一次保存的内容'])
+    fixture.conversations.behavior.open = async () => ({ ok: true, conversationId: 'conversation-9', folderName: '店里' })
+    await fixture.advanceTo(new Date(2026, 11, 27, 9, 0))
+    expect(fixture.conversations.sent).toHaveLength(1)
+    await fixture.crash()
+    expect((await fixture.overview()).restored).toBeUndefined()
   })
 
   it('never saves over a file it could not read', async () => {

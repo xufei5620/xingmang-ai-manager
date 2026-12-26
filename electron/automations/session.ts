@@ -5,7 +5,7 @@ import type {
 } from './conversation-port'
 import {
   CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, markUnconfirmed, needsCustomer, rememberedLine,
-  replaceRun, replaceTask, resolveResume, resolveSkipReason, summarizeAnswer, toRunView, toTaskView,
+  replaceRun, replaceTask, resolveResume, resolveSkipReason, settleRestored, summarizeAnswer, toRunView, toTaskView,
 } from './run-state'
 import { correctMark, isAutomationSchedule, localSlot, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
@@ -47,6 +47,8 @@ export interface AutomationSession {
   /** 客户打开页面时叫：重新打开软件以后才回答的，对话那边不来报，要自己去问。 */
   refresh(): Promise<void>
   getState(): AutomationState
+  /** 这次打开时任务文件是坏的，用的是再上一次保存的。 */
+  wasRestored(): boolean
   createTask(draft: AutomationTaskDraft): Promise<AutomationTaskView>
   updateTask(taskId: string, revision: number, draft: AutomationTaskDraft): Promise<AutomationTaskView>
   setEnabled(taskId: string, enabled: boolean): Promise<AutomationTaskView>
@@ -679,14 +681,19 @@ export function createAutomationSession(
 
   let loading: Promise<void> | null = null
   let loadFailures = 0
+  let restored = false
   let cancelReload = () => {}
 
   async function load(): Promise<void> {
-    const stored = await store.read(owner)
+    const loaded = await store.read(owner)
     if (closed) return
     const endedAt = isoNow()
-    const recovered = { ...stored, runs: stored.runs.map((run) => interruptRun(run, 'app-restarted', endedAt)) }
-    await record(recovered)
+    const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
+    await record({ tasks, runs: runs.map((run) => interruptRun(run, 'app-restarted', endedAt)) })
+    if (loaded.restored && !restored) {
+      restored = true
+      announceFile('restored', '任务文件损坏，已恢复上一次保存的内容')
+    }
     for (const task of state.tasks) armTask(task)
   }
 
@@ -702,17 +709,15 @@ export function createAutomationSession(
       environment.onError(error)
       loadFailures += 1
       // 头一次多半自己会好，第二次还不行才打扰客户，只提醒一次。
-      if (loadFailures === 2) announceLoadFailure()
+      if (loadFailures === 2) announceFile('load', '任务读取失败，暂时不会运行')
       cancelReload = setTimer(() => void ready().catch(() => undefined), RELOAD_DELAY_MS)
     })
     return own
   }
 
-  function announceLoadFailure(): void {
+  function announceFile(step: 'load' | 'restored', body: string): void {
     try {
-      host.notify({
-        key: `load:${owner.realmId}:${owner.userId}`, kind: 'failed', title: '自动任务', body: '任务读取失败，暂时不会运行', conversationId: null,
-      })
+      host.notify({ key: `${step}:${owner.realmId}:${owner.userId}`, kind: 'failed', title: '自动任务', body, conversationId: null })
     } catch (error) {
       environment.onError(error)
     }
@@ -740,6 +745,7 @@ export function createAutomationSession(
     ready,
     refresh: () => enqueue(() => settleAnswered(() => true)),
     getState: () => state,
+    wasRestored: () => restored,
     createTask: (draft) => mutate(async () => {
       assertDraft(draft)
       if (state.tasks.length >= AUTOMATION_LIMITS.tasks) {

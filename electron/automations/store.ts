@@ -67,8 +67,13 @@ export interface AutomationState {
   readonly runs: readonly StoredRun[]
 }
 
+export interface LoadedAutomationState extends AutomationState {
+  /** 原来那份坏了，这是再上一次保存的。 */
+  readonly restored?: boolean
+}
+
 export interface AutomationStore {
-  read(owner: RealmAccountOwner): Promise<AutomationState>
+  read(owner: RealmAccountOwner): Promise<LoadedAutomationState>
   write(owner: RealmAccountOwner, state: AutomationState): Promise<void>
 }
 
@@ -159,10 +164,11 @@ export function createAutomationStore({ userDataPath, storage }: {
   })
   return {
     async read(owner) {
-      const state = await file.read(owner, ({ tasks, runs }) => (
+      const loaded = await file.read(owner, ({ tasks, runs }) => (
         Array.isArray(tasks) && tasks.every(isStoredTask) && Array.isArray(runs) && runs.every(isStoredRun) ? { tasks, runs } : null
       ))
-      return state ?? { tasks: [], runs: [] }
+      if (!loaded) return { tasks: [], runs: [] }
+      return loaded.restored ? { ...loaded.value, restored: true } : loaded.value
     },
     write: (owner, { tasks, runs }) => file.write(owner, { tasks, runs }),
   }

@@ -1,4 +1,4 @@
-import { nextRunAt } from './schedule'
+import { localSlot, nextRunAt } from './schedule'
 import type { AutomationState, StoredRun, StoredTask } from './store'
 import {
   AUTOMATION_LIMITS,
@@ -79,6 +79,18 @@ export function interruptRun(run: StoredRun, reason: 'app-restarted' | 'account-
       return { ...run, pendingRequestId: null }
     default:
       return run
+  }
+}
+
+/**
+ * 用上一份恢复的，最后一次改动不见了，可能正是「领了这一次、已经发出去」那一笔。
+ * 所以时间点一律从现在算起，不补跑；排着队的当作可能已经发过，不给重试。
+ */
+export function settleRestored(state: AutomationState, now: Date): AutomationState {
+  const after = localSlot(now)
+  return {
+    tasks: state.tasks.map((task) => ({ ...task, after, before: undefined })),
+    runs: state.runs.map((run) => (run.status === 'queued' ? { ...run, status: 'sending' } : run)),
   }
 }
 

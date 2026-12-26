@@ -4,7 +4,8 @@ import { isRecord } from '../input-guards'
 import { requireAccountRealm, requireRealmUserId, type RealmAccountOwner } from '../realm-account'
 import { resolveRelocatedPath } from '../relocated-folders'
 import {
-  ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, writeAtomicSafeUtf8File,
+  ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, renameWithTransientRetry,
+  writeAtomicSafeUtf8File,
 } from '../safe-local-data'
 import { isSafeStorageUsable } from '../safe-storage-backend'
 
@@ -25,9 +26,21 @@ export interface AccountFileOptions {
   readonly writeFailedMessage: string
 }
 
-/** 一个账号一份的加密文件。里面写着是哪个账号的，对不上不收。 */
+export interface AccountFileContent<T> {
+  readonly value: T
+  /** 原来那份坏了或者不见了，这是再上一次保存的，可能少了最后一次改动。 */
+  readonly restored: boolean
+}
+
+/**
+ * 一个账号一份的加密文件。里面写着是哪个账号的，对不上不收。
+ * 每次保存前把原来能读懂的那份留作上一份：断电、磁盘出错把新的写坏了，还能接着用。
+ */
 export function createAccountFile(options: AccountFileOptions) {
   const { userDataPath, storage, label, maxBytes } = options
+  /** 最近一次读懂或写成的内容（已加密），下一次保存时留作上一份。 */
+  const readable = new Map<string, string>()
+  const damaged = new Set<string>()
 
   function locate(input: RealmAccountOwner): { owner: RealmAccountOwner; file: string } {
     const owner = { realmId: requireAccountRealm(input.realmId), userId: requireRealmUserId(input.userId) }
@@ -37,6 +50,23 @@ export function createAccountFile(options: AccountFileOptions) {
     return { owner, file }
   }
 
+  function assertNoLink(file: string): void {
+    if (findReparseComponent(file)) throw new Error()
+  }
+
+  /** 读不懂的是 null。更新版本写的不算坏，报错，不能拿旧的盖掉它。 */
+  function decode<T>(content: string, owner: RealmAccountOwner, parse: (value: Record<string, unknown>) => T | null): T | null {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(storage.decryptString(Buffer.from(content, 'base64')))
+    } catch {
+      return null
+    }
+    if (!isRecord(parsed) || parsed.realmId !== owner.realmId || parsed.userId !== owner.userId) return null
+    if (typeof parsed.version === 'number' && parsed.version > 1) throw new Error()
+    return parsed.version === 1 ? parse(parsed) : null
+  }
+
   function fail(error: unknown, message: string): never {
     // 系统和 JSON 的报错里会带路径和内容，只放行自己写的那几句。
     if (error instanceof AutomationStoreError) throw error
@@ -44,20 +74,25 @@ export function createAccountFile(options: AccountFileOptions) {
   }
 
   return {
-    /** 还没有这份文件是 null；有但读不懂的报错。 */
-    async read<T>(input: RealmAccountOwner, parse: (value: Record<string, unknown>) => T | null): Promise<T | null> {
+    /** 还没有这份文件是 null；有但两份都读不懂的报错。只是一时打不开的也报错，不拿旧的顶替。 */
+    async read<T>(input: RealmAccountOwner, parse: (value: Record<string, unknown>) => T | null): Promise<AccountFileContent<T> | null> {
       try {
         const { owner, file } = locate(input)
         const content = await readSafeUtf8File(file, label, maxBytes)
-        if (content === null) {
-          if (localPathPresentSync(file)) throw new Error()
-          return null
+        if (content === null && localPathPresentSync(file)) throw new Error()
+        const value = content === null ? null : decode(content, owner, parse)
+        if (content !== null && value !== null) {
+          readable.set(file, content)
+          return { value, restored: false }
         }
-        const parsed: unknown = JSON.parse(storage.decryptString(Buffer.from(content, 'base64')))
-        if (!isRecord(parsed) || parsed.version !== 1 || parsed.realmId !== owner.realmId || parsed.userId !== owner.userId) throw new Error()
-        const value = parse(parsed)
-        if (value === null) throw new Error()
-        return value
+        const previous = await readSafeUtf8File(`${file}.previous`, label, maxBytes)
+        if (previous === null && content === null && !localPathPresentSync(`${file}.previous`)) return null
+        // 上一份解得开，说明系统的安全存储是好的，坏的确实是那一份。
+        const restored = previous === null ? null : decode(previous, owner, parse)
+        if (previous === null || restored === null) throw new Error()
+        readable.set(file, previous)
+        if (content !== null) damaged.add(file)
+        return { value: restored, restored: true }
       } catch (error) {
         return fail(error, options.readFailedMessage)
       }
@@ -69,11 +104,19 @@ export function createAccountFile(options: AccountFileOptions) {
         const content = storage.encryptString(text).toString('base64')
         if (content.length > maxBytes) throw new Error()
         ensureSafeDataDirectory(path.dirname(file), label)
-        await writeAtomicSafeUtf8File(file, content, label, {
-          beforeReplace() {
-            if (findReparseComponent(file)) throw new Error()
-          },
-        })
+        if (damaged.has(file)) {
+          // 坏的那份挪到一边留着，不盖掉，以后还有机会找回。
+          if (localPathPresentSync(file)) await renameWithTransientRetry(file, `${file}.damaged`, () => assertNoLink(file))
+          damaged.delete(file)
+        }
+        const previous = readable.get(file)
+        if (previous !== undefined) {
+          const target = `${file}.previous`
+          // 上一份没留成不耽误这一次保存，更早的那份还在。
+          await writeAtomicSafeUtf8File(target, previous, label, { beforeReplace: () => assertNoLink(target) }).catch(() => undefined)
+        }
+        await writeAtomicSafeUtf8File(file, content, label, { beforeReplace: () => assertNoLink(file) })
+        readable.set(file, content)
       } catch (error) {
         fail(error, options.writeFailedMessage)
       }

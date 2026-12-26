@@ -41,7 +41,7 @@ export function createFolderBook({ userDataPath, storage }: { readonly userDataP
   let queue: Promise<unknown> = Promise.resolve()
 
   async function read(owner: RealmAccountOwner): Promise<readonly BookEntry[]> {
-    return await file.read(owner, ({ folders }) => (Array.isArray(folders) && folders.every(isEntry) ? folders : null)) ?? []
+    return (await file.read(owner, ({ folders }) => (Array.isArray(folders) && folders.every(isEntry) ? folders : null)))?.value ?? []
   }
 
   async function find(owner: RealmAccountOwner, folderId: string): Promise<BookEntry | null> {

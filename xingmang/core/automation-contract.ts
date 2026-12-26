@@ -131,6 +131,8 @@ export interface AutomationOverview {
   readonly aiOptions: readonly AutomationAiOption[]
   /** 开机时启动没开，重启电脑后要打开星芒才会运行。读不到为 null，界面不显示那一行。 */
   readonly launchAtLogin: boolean | null
+  /** 任务文件坏了，看到的是再上一次保存的，请客户核对。没坏就没有这一项。 */
+  readonly restored?: boolean
 }
 
 export interface AutomationTaskDraft {

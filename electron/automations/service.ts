@@ -71,6 +71,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       attentionCount: countAttention(state),
       aiOptions,
       launchAtLogin,
+      ...(current.wasRestored() ? { restored: true } : {}),
     }
   }
 

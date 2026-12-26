@@ -61,6 +61,53 @@ describe('automation store', () => {
     }
   })
 
+  it('uses the save before the last one when the last one is damaged or gone, and keeps the damaged one', async () => {
+    const storage = createStorage()
+    const older: AutomationState = { tasks: [task], runs: [] }
+    for (const damage of ['truncated', 'empty', 'gone'] as const) {
+      const store = createAutomationStore({ userDataPath, storage })
+      await store.read(owner)
+      await store.write(owner, older)
+      await store.write(owner, { tasks: [task], runs: [createRun()] })
+      const damaged = damage === 'empty' ? '' : fs.readFileSync(findFile(), 'utf8').slice(0, 40)
+      if (damage === 'gone') await fs.promises.rm(findFile())
+      else fs.writeFileSync(findFile(), damaged)
+
+      const reopened = createAutomationStore({ userDataPath, storage })
+      expect(await reopened.read(owner)).toEqual({ ...older, restored: true })
+      if (damage !== 'gone') expect(fs.readFileSync(findFile(), 'utf8')).toBe(damaged)
+      await reopened.write(owner, older)
+      if (damage !== 'gone') expect(fs.readFileSync(`${findFile()}.damaged`, 'utf8')).toBe(damaged)
+      expect(await createAutomationStore({ userDataPath, storage }).read(owner)).toEqual(older)
+    }
+    expect(fs.readFileSync(`${findFile()}.previous`, 'utf8')).not.toContain('妈妈')
+  })
+
+  it('does not go back to an older save when the last one is only out of reach or from a newer version', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    await store.write(owner, { tasks: [task], runs: [] })
+    await store.write(owner, { tasks: [], runs: [] })
+    const reopened = createAutomationStore({ userDataPath, storage })
+    fs.linkSync(findFile(), `${findFile()}.second`)
+    await expect(reopened.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    await fs.promises.rm(`${findFile()}.second`)
+    fs.writeFileSync(findFile(), storage.encryptString(JSON.stringify({ version: 2, ...owner, tasks: [], runs: [] })).toString('base64'))
+    await expect(reopened.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    expect(fs.existsSync(`${findFile()}.damaged`)).toBe(false)
+  })
+
+  it('reports an error instead of an empty list when both saves are damaged', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    await store.write(owner, { tasks: [task], runs: [] })
+    await store.write(owner, { tasks: [task], runs: [] })
+    for (const file of [findFile(), `${findFile()}.previous`]) fs.writeFileSync(file, 'x')
+    await expect(createAutomationStore({ userDataPath, storage }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    await fs.promises.rm(findFile())
+    await expect(createAutomationStore({ userDataPath, storage }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+  })
+
   it('never falls back to plain text', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage(false) })
     await expect(store.write(owner, { tasks: [task], runs: [] })).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' })
