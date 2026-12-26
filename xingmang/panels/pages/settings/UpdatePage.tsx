@@ -1,0 +1,116 @@
+import { useState } from 'react'
+import symbolDark from '../../assets/brand/symbol-dark.svg'
+import symbolStandard from '../../assets/brand/symbol-standard.svg'
+import { Button, Switch } from '../../ui/controls'
+import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from './SettingsLayout'
+import { ProgressBar } from './SettingsParts'
+import { ReleaseNotesDialog, RestartDialog, UninstallDialog, type ReleaseNote, type UninstallChoice } from './UpdateDialogs'
+import type { SettingsActionResult } from './use-settings-action'
+
+export type UpdateState =
+  | { status: 'current' }
+  | { status: 'checking' }
+  | { status: 'check-failed'; message: string }
+  | { status: 'available'; version: string }
+  | { status: 'downloading'; version: string; percent: number; progressLabel: string }
+  | { status: 'ready'; version: string }
+  | { status: 'failed'; version: string; message: string }
+
+export interface UpdateHandlers {
+  onCheck(): void
+  onDownload(): void
+  onCancelDownload(): void
+  onRestart(): void
+  onRestartAfterTasks(): void
+}
+
+interface UpdatePageProps extends UpdateHandlers {
+  state: UpdateState
+  currentVersion: string
+  dark: boolean
+  releases: ReadonlyArray<ReleaseNote>
+  checkOnStart: boolean
+  downloadAutomatically: boolean
+  runningTaskCount: number
+  /** 各系统卸载时能选什么不一样，不给就不显示卸载。 */
+  uninstall?: { dataSizeLabel?: string; toolsSizeLabel?: string; onUninstall(choice: UninstallChoice): Promise<SettingsActionResult> }
+  onPreferencesChange(change: { checkOnStart?: boolean; downloadAutomatically?: boolean }): void
+}
+
+interface UpdateSummary {
+  title: string
+  detail: string
+  failed?: boolean
+}
+
+export function describeUpdate(state: UpdateState, currentVersion: string): UpdateSummary {
+  const current = `当前版本 ${currentVersion}`
+  switch (state.status) {
+    case 'current': return { title: '已是最新版本', detail: current }
+    case 'checking': return { title: '正在检查更新', detail: current }
+    case 'check-failed': return { title: '检查更新失败', detail: state.message, failed: true }
+    case 'available': return { title: `${state.version} 可更新`, detail: current }
+    case 'downloading': return { title: `正在下载 ${state.version}`, detail: state.progressLabel }
+    case 'ready': return { title: `${state.version} 已下载`, detail: '重启后完成更新，任务与对话会保留' }
+    case 'failed': return { title: '下载失败', detail: state.message, failed: true }
+  }
+}
+
+function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload'>) {
+  switch (state.status) {
+    case 'current':
+    case 'check-failed': return <Button onClick={handlers.onCheck}>检查更新</Button>
+    case 'checking': return <Button disabled>正在检查</Button>
+    case 'available': return <Button variant="primary" onClick={handlers.onDownload}>下载更新</Button>
+    case 'downloading': return <Button onClick={handlers.onCancelDownload}>取消</Button>
+    case 'ready': return <Button variant="primary" onClick={onRestart}>重启更新</Button>
+    case 'failed': return <Button variant="primary" onClick={handlers.onDownload}>重新下载</Button>
+  }
+}
+
+export function UpdatePage(props: UpdatePageProps) {
+  const [dialog, setDialog] = useState<'notes' | 'restart' | 'uninstall'>()
+  const { state, uninstall } = props
+  const summary = describeUpdate(state, props.currentVersion)
+  const closeDialog = () => setDialog(undefined)
+  return (
+    <SettingsPage section="updates">
+      <SettingsCard className="settings-update">
+        <div className="settings-update-summary">
+          <img src={props.dark ? symbolDark : symbolStandard} height={62} alt="" />
+          <div role="status"><b>{summary.title}</b><small className={summary.failed ? 'failed' : undefined}>{summary.detail}</small></div>
+          <Button variant="quiet" onClick={() => setDialog('notes')}>更新内容</Button>
+          <UpdateAction state={state} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
+        </div>
+        {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}
+      </SettingsCard>
+      <SettingsHeading>更新</SettingsHeading>
+      <SettingsCard>
+        <SettingsRow title="启动时检查更新"><Switch label="启动时检查更新" checked={props.checkOnStart} onChange={(checkOnStart) => props.onPreferencesChange({ checkOnStart })} /></SettingsRow>
+        <SettingsRow title="自动下载更新"><Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} /></SettingsRow>
+      </SettingsCard>
+      {uninstall && (
+        <>
+          <SettingsHeading>其他</SettingsHeading>
+          <SettingsCard><SettingsRow title="卸载星芒 AI"><Button variant="danger" aria-label="卸载星芒 AI" onClick={() => setDialog('uninstall')}>卸载</Button></SettingsRow></SettingsCard>
+        </>
+      )}
+      {dialog === 'notes' && <ReleaseNotesDialog releases={props.releases} currentVersion={props.currentVersion} onClose={closeDialog} />}
+      {dialog === 'restart' && (
+        <RestartDialog
+          runningTaskCount={props.runningTaskCount}
+          onLater={() => {
+            closeDialog()
+            props.onRestartAfterTasks()
+          }}
+          onRestart={() => {
+            closeDialog()
+            props.onRestart()
+          }}
+          onClose={closeDialog}
+        />
+      )}
+      {dialog === 'uninstall' && uninstall && <UninstallDialog {...uninstall} onClose={closeDialog} />}
+    </SettingsPage>
+  )
+}
