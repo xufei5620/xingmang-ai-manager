@@ -3,7 +3,7 @@ import { uiOk } from '../result'
 import type { InvoiceOverview } from '../../../../core/invoice-contract'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import { OrdersPage, type OrdersData } from '../../../pages/settings/orders/OrdersPage'
-import { defaultOrdersFilter, filterOrders, summarizeOrders, type OrderKind, type OrderRecord } from '../../../pages/settings/orders/orders-view'
+import { defaultOrdersFilter, filterOrders, refundStatuses, summarizeOrders, type OrderKind, type OrderRecord } from '../../../pages/settings/orders/orders-view'
 import type { UiDomainApis } from '../../bridge'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { useLatestRequest } from '../../latest-request'
@@ -15,6 +15,7 @@ import { InvoicesTab } from './InvoicesTab'
 import { findInvoiceOrder } from './mapping'
 import { readAllOrders, toOrderRecords } from './orders-source'
 import { useToday } from './today'
+import { useOlderOrders } from './use-older-orders'
 import { revealPayment } from './use-payment'
 
 /** 充值码的兑换不在订单接口里，查不到，筛选里不列。 */
@@ -100,10 +101,15 @@ function OrdersSettings(props: HostSettingsProps) {
 
   const value = loaded.status === 'ready' ? loaded.value : null
   const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, openTradeNo, overview?.orders) : []), [value, overview, openTradeNo])
-  const filtered = filterOrders(orders, filter, today)
+  const nearby = filterOrders(orders, filter, today)
+  const search = filter.search.trim()
+  // 手上只有最近的那些，搜的单号又不在里面，才去站点找。历史账号的站点不认单号搜索，问了也没用。
+  const wanted = value?.partial && value.siteId === 'xm' && search !== '' && !orders.some(({ number }) => number.toUpperCase().includes(search.toUpperCase())) ? search : null
+  const older = useOlderOrders(billing, wanted, (text) => showToast({ text }))
+  const filtered = wanted !== null && value ? filterOrders(toOrderRecords(older.orders, value.siteId, openTradeNo, overview?.orders), filter, today) : nearby
   // 重新读过以后可能少了几笔，停在没有的那一页会是空的，退到最后一页。
   const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
-  const data: OrdersData = value
+  const data: OrdersData = value && !older.searching
     ? { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0, recentOnly: value.partial ? value.orders.length : undefined }
     : { status: loaded.status === 'failed' ? 'failed' : 'loading' }
 
@@ -122,7 +128,7 @@ function OrdersSettings(props: HostSettingsProps) {
   }
 
   function openOrderInvoice(order: OrderRecord) {
-    const original = value?.orders.find(({ id, tradeNo }) => (tradeNo || String(id)) === order.id)
+    const original = [...(value?.orders ?? []), ...older.orders].find(({ id, tradeNo }) => (tradeNo || String(id)) === order.id)
     const match = original && overview ? findInvoiceOrder(original, overview.orders) : undefined
     if (match) showInvoices(match.state === 'available' ? { ...noTarget, startOrderRef: match.orderRef } : { ...noTarget, showOrderRef: match.orderRef })
   }
@@ -156,6 +162,7 @@ function OrdersSettings(props: HostSettingsProps) {
       data={data}
       filter={filter}
       kinds={listedKinds}
+      extraStatuses={value?.siteId === 'api' ? refundStatuses : undefined}
       today={today}
       earliest={orders.at(-1)?.day ?? today}
       expandedId={expandedId}

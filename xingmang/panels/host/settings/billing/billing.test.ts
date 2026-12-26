@@ -11,7 +11,7 @@ import { defineSettingsPage, findSettingsPage, readySettingsPages } from '../def
 import { buildProfileInput, rebaseInvoiceDraft } from './InvoicesTab'
 import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord } from './mapping'
 import { createOperationIds, isOutcomeUnknown } from './operation-ids'
-import { readAllOrders, toOrderRecords } from './orders-source'
+import { findOlderOrders, readAllOrders, toOrderRecords } from './orders-source'
 import { createPaymentController } from './payment-controller'
 import { buildUsageQuery } from './usage-query'
 
@@ -84,6 +84,26 @@ describe('order mapping', () => {
     const failing = { topup: { listTopupOrders: async () => uiErr('NETWORK_ERROR', '连不上') } } as unknown as typeof billing
     expect((await readAllOrders(failing)).ok).toBe(false)
     expect(toOrderRecords([{ ...order, createdAt: 'later' }], 'xm', null)).toEqual([])
+  })
+
+  it.each(['refunding', 'partially-refunded', 'refunded'] as const)('never offers to pay or invoice a %s order', (status) => {
+    const invoiceOrder: InvoiceOrder = { orderRef: 'o', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: order.createdAt, tradeNo: 'USR9', topupOrderId: null }
+    const record = toOrderRecord({ ...order, status }, 'api', [invoiceOrder], 'USR9')
+    expect(record).toMatchObject({ status, canContinue: false, invoice: 'none' })
+    expect(toOrderRecord({ ...order, status }, 'api', [{ ...invoiceOrder, state: 'issued' }], null).invoice).toBe('issued')
+  })
+
+  it('takes the order kind from the account service before guessing from the number', () => {
+    expect(toOrderRecord({ ...order, kind: 'subscription' }, 'api', [], null).kind).toBe('subscription')
+    expect(toOrderRecord({ ...order, kind: 'balance', tradeNo: 'SUBUSR9' }, 'xm', [], null).kind).toBe('topup')
+    expect(toOrderRecord({ ...order, tradeNo: 'SUBUSR9' }, 'api', [], null).kind).toBe('topup')
+  })
+
+  it('keeps only the order that was asked for', async () => {
+    const listTopupOrders = vi.fn(async () => uiOk({ page: 1, pageSize: 20, total: 2, orders: [order, { ...order, id: 1, tradeNo: 'USR1' }] }))
+    const result = await findOlderOrders({ topup: { listTopupOrders } } as unknown as Parameters<typeof findOlderOrders>[0], 'usr1')
+    expect(result.ok && result.data.map(({ id }) => id)).toEqual([1])
+    expect(listTopupOrders).toHaveBeenCalledWith({ page: 1, pageSize: 20, keyword: 'usr1' })
   })
 
   it('says so when there are more orders than it reads', async () => {
