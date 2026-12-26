@@ -663,6 +663,26 @@
     "page": "p-chat",
     "script": "chs('plan');draw();chpos()"
   },
+  "对话状态42_批准删除文件_查看命令": {
+    "page": "p-chat",
+    "script": "chs('delc');draw();chpos()"
+  },
+  "对话状态43_批准运行命令_多条命令": {
+    "page": "p-chat",
+    "script": "chs('multi');draw();chpos()"
+  },
+  "对话状态44_批准运行命令_管理员权限": {
+    "page": "p-chat",
+    "script": "chs('adm');draw();chpos()"
+  },
+  "对话状态45_批准_内容不完整": {
+    "page": "p-chat",
+    "script": "chs('part');draw();chpos()"
+  },
+  "对话状态46_文件改动_可能不全": {
+    "page": "p-chat",
+    "script": "chs('endm');draw();chpos()"
+  },
   "对话状态_深色1_正在回答": {
     "page": "p-chat",
     "script": "S.theme='dark';chs('txt');draw();chpos()"
@@ -686,6 +706,10 @@
   "对话状态_深色6_宽表格": {
     "page": "p-chat",
     "script": "S.theme='dark';chs('lt');draw();chpos()"
+  },
+  "对话状态_深色7_批准_内容不完整": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('part');draw();chpos()"
   },
   "AI提问01_单选": {
     "page": "p-new",

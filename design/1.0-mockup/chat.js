@@ -26,24 +26,28 @@ const CDF={'客户名单.csv':[[' ',41,'木南花艺,华东,2025-03'],['-',42,'�
 const cpm=(a,d)=>`<span class="cpm num2">${a?`<i class="ad">+${a}</i>`:''}${d?`<i class="de">−${d}</i>`:''}</span>`
 const cdif=f=>`<div class="cdf mono scr"><div>${CDF[f].map(([s,n,t])=>`<div class="${s=='+'?'ad':s=='-'?'de':''}"><i>${n}</i><u>${s=='-'?'−':s}</u>${t||' '}</div>`).join('')}</div></div>`
 const cfr=([n,i,s,a,d],k)=>{const t=CDF[n],o=S.ch.x[k+n],B=s=='del'?'div':'button';return `<${B} class="cfr s-${s}" ${s=='del'?'':t?`aria-expanded="${!!o}" ${act('chx:'+k+n)}`:`title="打开 ${n}" ${act('open')}`}>${I(i,17)}<span class="g nw">${n}</span>${cpm(a,d)}<span class="cfs">${CFT[s]}</span>${s=='del'?'<i class="cfi"></i>':I(t?o?'chevron-down':'chevron-right':'arrow-up-right',16)}</${B}>${t&&o?cdif(n):''}`}
-const cfc=()=>`<div class="cfc"><div class="r cfh"><b class="g">已修改 4 个文件</b><button class="b q" ${act('dir')}>${I('folder-open',16)}打开文件夹</button></div>${CFS.map(f=>cfr(f,'f')).join('')}</div>`
+const cfc=()=>`<div class="cfc"><div class="r cfh"><b class="g">已修改 4 个文件</b><button class="b q" ${act('dir')}>${I('folder-open',16)}打开文件夹</button></div>${CFS.map(f=>cfr(f,'f')).join('')}${S.ch.pt?'<div class="cfr cfm">可能还有其他改动</div>':''}</div>`
 const cac=(t='14:32')=>`<div class="r cac"><button class="ib" title="复制" aria-label="复制" ${act('chcp')}>${I('copy',16)}</button><time>${t}</time></div>`
 // 批准：装在输入框的位置，刚出现的半秒里点了不算，光标也不落在“允许一次”上
 const CHA={
-cmd:{i:'terminal',t:'运行命令',s:'合并三张表并统计金额',c:CMD1},
+cmd:{i:'terminal',t:'运行命令',s:'合并三张表并统计金额',ai:1,c:CMD1},
 raw:{i:'terminal',t:'运行命令',s:'',c:'node 导出客户名单.js --format csv'},
-edit:{i:'file-pen-line',t:'修改 2 个文件',s:'更新客户信息，写入合并说明',f:[CFS[2],CFS[1]]},
-del:{i:'trash-2',t:'删除 3 个文件',s:'直接删除，不进入回收站',d:[['客户汇总_旧.xlsx','sheet','48 KB'],['客户汇总_旧(1).xlsx','sheet','48 KB'],['临时合并.csv','file-text','126 KB']],r:1},
+edit:{i:'file-pen-line',t:'修改 2 个文件',s:'更新客户信息，写入合并说明',ai:1,f:[CFS[2],CFS[1]]},
+del:{i:'trash-2',t:'删除 3 个文件',s:'直接删除，不进入回收站',d:[['客户汇总_旧.xlsx','sheet','48 KB'],['客户汇总_旧(1).xlsx','sheet','48 KB'],['临时合并.csv','file-text','126 KB']],c:'rm "客户汇总_旧.xlsx" "客户汇总_旧(1).xlsx" 临时合并.csv',r:1},
 delx:{i:'trash-2',t:'运行包含删除操作的命令',s:'未能识别将删除哪些文件',c:'find . -name "*_旧*" -mtime +30 -delete',r:1,ox:1},
+multi:{i:'terminal',t:'运行命令',s:'安装表格组件，并把汇总结果保存一份备份',ai:1,c:'pip install openpyxl && python 合并订单.py --out 客户汇总.xlsx && copy 客户汇总.xlsx D:\\备份\\客户汇总.xlsx',fl:['包含 3 条命令','!涉及项目以外的文件夹']},
+adm:{i:'terminal',t:'运行命令',s:'安装表格转换组件',ai:1,c:'winget install --id TheDocumentFoundation.LibreOffice --scope machine',fl:['!需要管理员权限']},
+part:{i:'terminal',t:'运行命令',s:'内容不完整，无法批准',c:'python 合并订单.py --orders 订单_11月.xlsx 订单_12月.xlsx --refunds 退货记录.xlsx --filter "实付金额',ox:1,inc:1},
 plan:{i:'list-checks',t:'计划已制定',s:'确认后开始执行',nl:'继续完善',yl:'开始执行'},
-sub:{i:'terminal',t:'运行命令',s:'按订单号核对退款金额',c:'python 核对退款.py 退货记录.xlsx --by 订单号',by:'核对退款订单',no:1,of:2}}
-const apcard=(A,o)=>{const raw=A.ox||!A.s,cx=raw||o.cx;return `<div class="card fo cbx qk capc ${A.r?'dng':''}" data-k="ap${o.k}" role="group" aria-labelledby="capt" tabindex="-1">${A.by?`<div class="r qkb">${vav(o.v)}<span class="g nw"><b>${VD[o.v].n} 子智能体</b>${A.by}</span><span class="m3 s">${A.no} / ${A.of}</span></div>`:''}
-<div class="r cah"><span class="cai">${I(A.i,19)}</span><div class="g"><b id="capt">${A.t}</b>${A.s?`<span>${A.s}</span>`:''}</div><button class="cad" title="打开文件夹" ${act('dir')}>${I('folder',15)}${o.dir}</button></div>
-${A.c&&cx?`<div class="cmdx mono scr wr">${A.c}</div>`:''}${A.f?`<div class="cal scr">${A.f.map(f=>cfr(f,'a')).join('')}</div>`:''}${A.d?`<div class="cal scr">${A.d.map(([n,i,z])=>`<div class="cfr">${I(i,17)}<span class="g nw">${n}</span><span class="cfs num2">${z}</span></div>`).join('')}</div>`:''}
-<div class="r qkf"><button class="b q" ${act(o.stop)}><i class="qsq"></i>停止</button>${A.c&&!raw?`<button class="b q" aria-expanded="${!!cx}" ${act(o.tcx)}>${cx?'收起命令':'查看命令'}</button>`:''}<span class="g"></span><button class="b" ${act(o.no)}>${A.nl||'拒绝'}</button><button class="b p" ${act(o.yes)}>${A.yl||'允许一次'}</button></div></div>`}
+sub:{i:'terminal',t:'运行命令',s:'按订单号核对退款金额',ai:1,c:'python 核对退款.py 退货记录.xlsx --by 订单号',by:'核对退款订单',no:1,of:2}}
+// 第二行是 AI 自己说的就写明“AI 说明”，星芒查出来的（直接删除、内容不完整）不加；fl 是主进程认出的情况，有就直接展开命令；inc 拿不到完整内容，只能拒绝
+const apcard=(A,o)=>{const raw=A.ox||!A.s||A.fl,cx=raw||o.cx,cmd=A.c&&cx?`<div class="cmdx mono scr wr ${A.inc?'inc':''}">${A.c}${A.inc?' …':''}</div>`:'';return `<div class="card fo cbx qk capc ${A.r?'dng':''}" data-k="ap${o.k}" role="group" aria-labelledby="capt" tabindex="-1">${A.by?`<div class="r qkb">${vav(o.v)}<span class="g nw"><b>${VD[o.v].n} 子智能体</b>${A.by}</span><span class="m3 s">${A.no} / ${A.of}</span></div>`:''}
+<div class="r cah"><span class="cai">${I(A.i,19)}</span><div class="g"><b id="capt">${A.t}</b>${A.s?`<span class="${A.inc?'inc':''}">${A.ai?'<i>AI 说明：</i>':''}${A.s}</span>`:''}</div><button class="cad" title="打开文件夹" ${act('dir')}>${I('folder',15)}${o.dir}</button></div>
+${A.fl?`<div class="r cfg">${A.fl.map(f=>f[0]=='!'?`<span class="w">${I('triangle-alert',14)}${f.slice(1)}</span>`:`<span>${f}</span>`).join('')}</div>`:''}${A.f?`<div class="cal scr">${A.f.map(f=>cfr(f,'a')).join('')}</div>`:''}${A.d?`<div class="cal scr">${A.d.map(([n,i,z])=>`<div class="cfr">${I(i,17)}<span class="g nw">${n}</span><span class="cfs num2">${z}</span></div>`).join('')}</div>`:''}${cmd}
+<div class="r qkf"><button class="b q" ${act(o.stop)}><i class="qsq"></i>停止</button>${A.c&&!raw?`<button class="b q" aria-expanded="${!!cx}" ${act(o.tcx)}>${cx?'收起命令':'查看命令'}</button>`:''}<span class="g"></span><button class="b" ${act(o.no)}>${A.nl||'拒绝'}</button>${A.inc?'':`<button class="b p" ${act(o.yes)}>${A.yl||'允许一次'}</button>`}</div></div>`}
 const chap=()=>apcard(CHA[S.ch.ap],{k:S.ch.ap,v:S.ch.v,dir:'客户对账',cx:S.ch.x.cx,tcx:'chx:cx',stop:'chstop',no:'chno',yes:'chok'})
 // 对话 1 里的那一条，也用这张卡片
-const taoap=id=>apcard({i:'terminal',t:'运行命令',s:'安装短信组件，用于发送预约提醒',c:'npm install sms-kit'},{k:id,v:S.cvs[id].v,dir:(PD[id].dir||PD[id].t).split('\\').pop(),cx:S.sg.cx,tcx:'tmcx',stop:'stop:'+id,no:'no',yes:'yes'})
+const taoap=id=>apcard({i:'terminal',t:'运行命令',s:'安装短信组件，用于发送预约提醒',ai:1,c:'npm install sms-kit'},{k:id,v:S.cvs[id].v,dir:(PD[id].dir||PD[id].t).split('\\').pop(),cx:S.sg.cx,tcx:'tmcx',stop:'stop:'+id,no:'no',yes:'yes'})
 // 停下来的原因：标题说是什么，第二行说接下来怎样，按钮就是要做的那件事
 const CHE={
 net:()=>['wifi-off','网络连接已断开','已生成的内容已保留',[['chgo','继续',1]]],
@@ -148,11 +152,13 @@ P['p-chat']=()=>{const c=S.ch,k=S.cvs.chat,run=!c.un&&/^(con|thk|run|txt|up)$/.t
  return shell(`${chead(PD.chat.t,tmore())}<div class="a c" style="left:198px;top:64px;width:800px;height:800px"><div class="c g scr btm chl" id="chl" data-k="chl${c.kk||''}" style="padding:22px 10px 24px 4px;gap:24px;margin-right:-8px">${chbody()}</div>${c.up?`<div class="ctl" data-k="ctl"><button ${act('chup')}>${I('arrow-down',16)}回到最新${run?'<i></i>':''}</button></div>`:''}${off?'':c.st=='ap'?chap():box(`向 ${chvn()} 发送消息`,S.cvs.chat,run?'chstop':'')}</div>`)}
 // 每一种状态的样子，拍图和点着看都从这里进
 const CHS={con:['正在启动'],thk:['正在思考'],thkx:['思考展开',{st:'thk',x:{a:1}}],run:['运行中'],runx:['步骤展开',{st:'run',x:{r:1}}],txt:['正在回答',{st:'txt',n:96}],stop:['已停止'],end:['已完成'],endp:['处理过程',{st:'end',x:{p:1}}],endc:['命令和输出',{st:'end',x:{p:1,c:1}}],endf:['文件改动',{st:'end',x:{'f客户名单.csv':1}}],
- cmd:['运行命令',{st:'ap',ap:'cmd'}],cmdx:['查看命令',{st:'ap',ap:'cmd',x:{cx:1}}],raw:['无说明',{st:'ap',ap:'raw'}],edit:['修改文件',{st:'ap',ap:'edit'}],editx:['查看改动',{st:'ap',ap:'edit',x:{'a客户名单.csv':1}}],del:['删除文件',{st:'ap',ap:'del'}],delx:['未识别',{st:'ap',ap:'delx'}],plan:['计划',{st:'ap',ap:'plan'}],sub:['子智能体',{st:'ap',ap:'sub'}],no:['已拒绝'],
+ cmd:['运行命令',{st:'ap',ap:'cmd'}],cmdx:['查看命令',{st:'ap',ap:'cmd',x:{cx:1}}],raw:['无说明',{st:'ap',ap:'raw'}],edit:['修改文件',{st:'ap',ap:'edit'}],editx:['查看改动',{st:'ap',ap:'edit',x:{'a客户名单.csv':1}}],del:['删除文件',{st:'ap',ap:'del'}],delx:['未识别',{st:'ap',ap:'delx'}],delc:['删除命令',{st:'ap',ap:'del',x:{cx:1}}],multi:['多条命令',{st:'ap',ap:'multi'}],adm:['管理员',{st:'ap',ap:'adm'}],part:['内容不完整',{st:'ap',ap:'part'}],plan:['计划',{st:'ap',ap:'plan'}],sub:['子智能体',{st:'ap',ap:'sub'}],no:['已拒绝'],
  un:['未发送',{st:'run',un:1}],res:['回答失败',{st:'err',er:'res'}],net:['网络中断',{st:'err',er:'net'}],cut:['重启后',{st:'err',er:'cut'}],bal:['余额不足',{st:'err',er:'bal'}],paid:['充值后',{st:'err',er:'paid'}],ins:['未安装',{st:'err',er:'ins',v:'cc'}],insr:['安装中',{st:'err',er:'insr',v:'cc'}],auth:['登录失效',{st:'err',er:'auth'}],full:['上下文已满',{st:'err',er:'full'}],mod:['模型不可用',{st:'err',er:'mod'}],
- load:['读取中'],bad:['读取失败'],old:['较早内容',{st:'end',old:'bad'}],md:['排版'],long:['长代码'],lt:['宽表格',{st:'long'}],longo:['代码展开',{st:'long',x:{c1:1}}],lq:['长提问'],up:['回到最新',{st:'up',up:1}]}
+ endm:['改动不全',{st:'end',pt:1}],load:['读取中'],bad:['读取失败'],old:['较早内容',{st:'end',old:'bad'}],md:['排版'],long:['长代码'],lt:['宽表格',{st:'long'}],longo:['代码展开',{st:'long',x:{c1:1}}],lq:['长提问'],up:['回到最新',{st:'up',up:1}]}
 let CHI=0
 const chs=(k,x={})=>{clearInterval(CHI);CHI=0;S.ch={st:k,ap:'',er:'',x:{},up:0,said:[],v:'cx',t:0,n:9e9,kk:k,...CHS[k]?.[1],...x};S.cvs.chat=cf0(S.ch.v,S.ch.v=='cc'?0:1,1,0,k=='full'?100:S.ch.st=='con'||S.ch.er=='ins'?null:14);S.balx=k=='bal'?'0.08':k=='paid'?'100.08':''}
+// 历史对话页下方的入口，只在能点的稿子里显示
+const pjalt=()=>altx('对话页',[['x','各种状态 ›','chk:end']],'','left:640px;top:auto;bottom:6px;z-index:21')
 const chalt=()=>`<div class="alt cha" style="left:1250px;width:176px;top:70px;z-index:21">${Object.entries(CHS).map(([k,[t]])=>`<button class="${S.ch.kk==k?'on':''}" style="width:auto;padding:0 6px" ${act('chk:'+k)}>${t}</button>`).join('')}</div>`
 // 点着看时真的跑一遍：启动、思考、步骤、等批准、出字、完成
 const chplay=(from='con')=>{const c=S.ch;clearInterval(CHI);c.er='';c.un=0;c.ap='';c.up=0;c.kk='';let n=0;c.st=from;c.n=0;c.t=1;CHI=setInterval(()=>{if(S.page!='p-chat'||S.ch!=c)return;n++;if(c.st=='con'&&n>16){c.st='thk';n=0;c.t=1}else if(c.st=='thk'){c.t=1+Math.floor(n/20);if(n>70){c.st='run';n=0;c.t=1}else if(n%20)return}else if(c.st=='run'){c.t=1+Math.floor(n/20);if(n>50){c.st='ap';c.ap='del';c.x={};c.at0=Date.now();clearInterval(CHI)}else if(n%20)return}else if(c.st=='txt'){c.n+=2;if(c.n>CHP.join('').length+6){c.st='end';c.x={};clearInterval(CHI)}}draw()},50)}
