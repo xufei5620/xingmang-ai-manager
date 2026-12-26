@@ -5,10 +5,12 @@ import type { UiResult, UiUnsubscribe } from './common'
 /**
  * waiting：付款窗口开着。
  * confirming：窗口关了，或者软件重启过，主进程正在查这一单。
+ * crediting：服务器说钱已经收到，正在入账。不能再付一次。
  * unconfirmed：查了一段时间服务器还没说结果，客户可以自己再查。
+ * review：服务器入账没成，或者分不清钱收没收到，要客服核对。不能说没扣款，也不能让客户重新付。
  * 只有服务器明确说了，才会是 success、failed、expired。
  */
-export type PaymentStage = 'waiting' | 'confirming' | 'unconfirmed' | 'success' | 'failed' | 'expired'
+export type PaymentStage = 'waiting' | 'confirming' | 'crediting' | 'unconfirmed' | 'review' | 'success' | 'failed' | 'expired'
 
 export interface PaymentPrice {
   readonly amount: number
@@ -22,7 +24,7 @@ export interface PaymentSnapshot {
   /** 付款方式的编号，跟充值信息里的 type 是同一个；没有的话写渠道名。 */
   readonly methodType: string
   readonly methodName: string
-  /** 客户下单前看到的实付。没读到就是 null，不猜。 */
+  /** 这一单要付多少，以服务器下单时给的为准。没给就是 null，不猜。 */
   readonly payable: PaymentPrice | null
   /** 充值时选的数。 */
   readonly topupAmount: number | null
@@ -35,6 +37,8 @@ export interface PaymentSnapshot {
   readonly expiresAt: string | null
   /** 能不能回到这一单原来的付款页。软件重启过就不能了。 */
   readonly canReopen: boolean
+  /** 客户看过、自己关掉的。重启以后不再弹出来。 */
+  readonly acknowledged: boolean
 }
 
 export type PaymentDomainEvent =

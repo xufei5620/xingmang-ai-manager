@@ -5,7 +5,7 @@ import { createBillingAdapter, type BillingAdapterOptions } from '../adapters/bi
 import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
-import { createPaymentOrderStatusReader } from '../payment-status-reader'
+import { createPaymentOrderProgressReader } from '../payment-status-reader'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import { RealmAccountError } from '../realm-account'
 import type { RelayBackendClient } from '../relay-backend'
@@ -79,7 +79,7 @@ export interface UiWindowTarget extends UiBridgeMainWindow {
   removeListener(event: UiWindowEventName, listener: () => void): unknown
 }
 
-export type UiBillingClient = BillingAdapterOptions['client'] & Pick<RelayBackendClient, 'getTopupOrderStatus' | 'getUsage' | 'getDashboard' | 'listKeys'> & {
+export type UiBillingClient = BillingAdapterOptions['client'] & Pick<RelayBackendClient, 'getTopupOrderStatus' | 'getTopupOrderProgress' | 'getUsage' | 'getDashboard' | 'listKeys'> & {
   getSessionRevision?(): number
 }
 
@@ -382,7 +382,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     payments: {
       store: createBillingPaymentStore(path.join(options.userDataDirectory, 'billing-payments')),
       readStatus: async (tradeNo) => {
-        const read = createPaymentOrderStatusReader({
+        const read = createPaymentOrderProgressReader({
           client: options.accountClient,
           assertReady: options.assertReady,
           getSiteId: () => options.accountClient.getActiveSiteId?.() === 'solov-api' ? 'solov-api' : 'solov',

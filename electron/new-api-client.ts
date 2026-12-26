@@ -405,6 +405,12 @@ export interface NewApiTopupOrdersQuery {
 
 export type NewApiTopupOrderStatus = 'pending' | 'success' | 'failed' | 'expired' | 'unknown'
 
+/**
+ * 付款状态之外，把「没付成」和「付了但没到账」分开。
+ * processing：钱已收到，正在入账。review：入账没成或分不清收没收到钱，不能当成没付。
+ */
+export type PaymentOrderProgress = NewApiTopupOrderStatus | 'processing' | 'review'
+
 export interface NewApiTopupOrder {
   id: number
   amount: number
@@ -415,6 +421,8 @@ export interface NewApiTopupOrder {
   createdAt: string
   completedAt: string | null
   status: NewApiTopupOrderStatus
+  /** 收款和到账分两步的账号才有：钱收到了、还没到账的停在哪一步。缺省 = 没有要另外说明的。 */
+  settlement?: 'processing' | 'review'
 }
 
 export interface NewApiTopupOrdersPage {
@@ -469,6 +477,11 @@ export interface NewApiSubscriptionPaymentInput {
   paymentMethod?: string
 }
 
+export interface CheckoutPayable {
+  amount: number
+  currency: string
+}
+
 export type NewApiSubscriptionCheckout =
   | {
       kind: 'form'
@@ -481,6 +494,7 @@ export type NewApiSubscriptionCheckout =
       url: string
       tradeNo: string | null
       expiresAt: string | null
+      payable?: CheckoutPayable
     }
   // Only the history-account backend answers some channels (WeChat Native)
   // with a code to scan; new-api subscription checkout never does.
@@ -491,6 +505,7 @@ export type NewApiSubscriptionCheckout =
       expiresAt: string | null
       amount: number
       currency: string
+      payable?: CheckoutPayable
     }
 
 export interface SubscriptionQuotaPeriod {

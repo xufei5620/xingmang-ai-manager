@@ -86,6 +86,8 @@ import type {
   NewApiTopupOrdersQuery,
   NewApiTopupPaymentInput,
   NewApiUsableGroup,
+  CheckoutPayable,
+  PaymentOrderProgress,
 } from './new-api-client'
 
 export interface RelayNotice {
@@ -129,6 +131,8 @@ export type RelayTopupCheckout = NewApiPaymentForm | {
   url: string
   tradeNo: string | null
   expiresAt: string | null
+  /** 这一单真正要收多少。站点没说就没有，不拿下单前的数顶替。 */
+  payable?: CheckoutPayable
 } | {
   kind: 'qrcode'
   code: string
@@ -136,6 +140,7 @@ export type RelayTopupCheckout = NewApiPaymentForm | {
   expiresAt: string | null
   amount: number
   currency: string
+  payable?: CheckoutPayable
 }
 
 // Optional operation flags preserve legacy NewAPI sessions. Other backends
@@ -235,6 +240,8 @@ export interface RelayBackendClient {
   listTopupOrders(input?: NewApiTopupOrdersQuery): Promise<NewApiTopupOrdersPage>
   /** Main-only verification of an existing order, never a create/payment operation. */
   getTopupOrderStatus?(tradeNo: string): Promise<'pending' | 'success' | 'failed' | 'expired' | 'unknown'>
+  /** Main-only, same query as above. Separates "not paid" from "paid but not credited yet". */
+  getTopupOrderProgress?(tradeNo: string): Promise<PaymentOrderProgress>
   /** ipc.ts: account:redeem-topup-code */
   redeemTopupCode(code: string): Promise<NewApiRedemptionResult>
   /** ipc.ts: account:transfer-affiliate-quota */
