@@ -371,6 +371,7 @@ describe('ui-services bootstrap host', () => {
       chat: {
         service: createUnsupportedChatService(),
         getActiveTurnCount: () => running,
+        holdNewTurns: () => () => undefined,
         quiesce: async () => { running = 0; calls.push('quiesce') },
         accountSwitched: async () => { calls.push(`switched:${userId}`) },
         dispose: async () => { calls.push('dispose') },
@@ -749,6 +750,7 @@ describe('ui-services bootstrap host', () => {
       chat: {
         service: createUnsupportedChatService(),
         getActiveTurnCount: () => 0,
+        holdNewTurns: () => { calls.push('hold-chat'); return () => undefined },
         quiesce: async () => { calls.push('quiesce-chat') },
         accountSwitched: async () => { calls.push('chat-switched') },
         dispose: async () => undefined,
@@ -775,7 +777,7 @@ describe('ui-services bootstrap host', () => {
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'online', 'resumed', 'released', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'online', 'resumed', 'released', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
   })
 
   it('does not stop the chat again when a slow domain finishes after the account change has settled', async () => {
@@ -792,6 +794,7 @@ describe('ui-services bootstrap host', () => {
       chat: {
         service: createUnsupportedChatService(),
         getActiveTurnCount: () => 0,
+        holdNewTurns: () => { calls.push('hold'); return () => undefined },
         quiesce: async () => { calls.push('quiesce') },
         accountSwitched: async () => { calls.push('switched') },
         dispose: async () => undefined,

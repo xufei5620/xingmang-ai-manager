@@ -90,6 +90,8 @@ export type UiAccountBalanceSnapshot = Parameters<NonNullable<BillingAdapterOpti
 export interface UiChatHost {
   readonly service: ChatDomainService
   getActiveTurnCount(): number
+  /** 新消息先不收，确定没发出去；在回复的照常。accountSwitched 会放开。 */
+  holdNewTurns(): () => void
   /** 停掉在回复的，等它们停稳。停着的时候所有请求都拒绝，直到 accountSwitched。 */
   quiesce(): Promise<void>
   accountSwitched(): Promise<void>
@@ -593,6 +595,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     if (!domains) return pauseChat()
     if (!chat) return
     chatPaused = true
+    // 等各领域停下的这段时间里新消息不收，不然刚发出去就被停掉，钱照扣。收场时 accountSwitched 会放开。
+    chat.holdNewTurns()
     const pausing = {}
     chatPausing = pausing
     chatStopped = domains.quiesced().then(() => {

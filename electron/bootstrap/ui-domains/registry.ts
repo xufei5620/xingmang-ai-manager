@@ -20,6 +20,7 @@ export { createAgentsRuntime as agents } from './agents'
 // 应用中心（appCenter）
 
 // 第一次打开（firstRun）
+export { createRegisteredFirstRunRuntime as firstRun } from './first-run'
 
 // 任务撤回（taskRollback）
 

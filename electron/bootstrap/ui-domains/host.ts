@@ -73,6 +73,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     showMainWindow: options.showMainWindow,
     systemService: options.systemService,
     nativeChat: options.nativeChat,
+    whenChatReady: options.whenChatReady,
     launch: options.launch,
     accountClient: options.accountClient,
     billing: options.billing,

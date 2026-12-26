@@ -636,7 +636,7 @@ async function fetchRemoteImage(
   }
 }
 
-async function readBoundedOwnedFile(requestedPath: string, maximumBytes: number, directoryAlreadyChecked = false): Promise<Buffer> {
+export async function readBoundedOwnedFile(requestedPath: string, maximumBytes: number, directoryAlreadyChecked = false): Promise<Buffer> {
   // 「文档」被搬到别的盘时按实际位置核对，否则 realpath 与原路径永远对不上（relocated-folders.ts）。
   const filePath = resolveRelocatedPath(requestedPath)
   if (!directoryAlreadyChecked) assertNoReparseComponents(filePath, FILE_LABEL)

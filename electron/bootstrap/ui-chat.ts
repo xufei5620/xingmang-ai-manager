@@ -15,9 +15,29 @@ function changesTools(key: string): boolean {
   return key.startsWith('runtime:') || /(?:^|:)(?:install|uninstall|reset|clean-leftovers)(?::|$)/.test(key)
 }
 
+export interface UiChatHostWithReadiness extends UiChatHost {
+  /** 换账号以后恢复好了没有：一开始挡新消息、停对话就算没好，到 accountSwitched 做完才算好，没换成的那次也一样。平时立刻回。 */
+  whenReady(): Promise<void>
+}
+
 /** 1.0 首页用的对话服务。装、卸、更新做完，或者换了线路以后，让它重新看一遍有哪些 AI 能用。 */
-export function createUiChatHost({ service, onInstallationQueueChange, onRouteChange, onError }: UiChatHostOptions): UiChatHost {
+export function createUiChatHost({ service, onInstallationQueueChange, onRouteChange, onError }: UiChatHostOptions): UiChatHostWithReadiness {
   let active: readonly string[] = []
+  // 登录恢复好之前对话服务什么都不收，所以一开始就算没好。
+  let ready = false
+  let change = 0
+  const waiting = new Set<() => void>()
+
+  function markPaused(): void {
+    change += 1
+    ready = false
+  }
+
+  function markReady(): void {
+    ready = true
+    for (const resume of [...waiting]) resume()
+    waiting.clear()
+  }
 
   let reading = false
   let readAgain = false
@@ -51,11 +71,35 @@ export function createUiChatHost({ service, onInstallationQueueChange, onRouteCh
   return {
     service,
     getActiveTurnCount: () => service.getActiveTurnCount(),
-    quiesce: () => service.quiesce(),
-    accountSwitched: () => service.accountSwitched(),
+    holdNewTurns() {
+      const wasReady = ready
+      markPaused()
+      const own = change
+      const letGo = service.holdNewTurns()
+      return () => {
+        letGo()
+        if (wasReady && own === change) markReady()
+      }
+    },
+    quiesce() {
+      markPaused()
+      return service.quiesce()
+    },
+    async accountSwitched() {
+      markPaused()
+      const own = change
+      try {
+        await service.accountSwitched()
+      } finally {
+        // 又开始换了一次，就等那一次。
+        if (own === change) markReady()
+      }
+    },
+    whenReady: () => ready ? Promise.resolve() : new Promise((resolve) => { waiting.add(resolve) }),
     async dispose() {
       disposed = true
       for (const unsubscribe of unsubscribes) unsubscribe()
+      waiting.clear()
       await service.dispose()
     },
   }

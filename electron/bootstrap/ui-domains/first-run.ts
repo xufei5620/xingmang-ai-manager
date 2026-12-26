@@ -9,11 +9,12 @@ import { createFirstRunService } from '../../first-run/first-run-service'
 import { createCliInstaller, createHarnessInstaller, type FirstRunInstaller } from '../../first-run/installers'
 import { createFirstRunMetrics } from '../../first-run/metrics'
 import { createUpgradeNotice } from '../../first-run/upgrade-notice'
-import type { UiAccountLease } from '../../ui-bridge/core/common'
+import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
+import type { NativeChatService } from '../../native-chat/service'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
-/** 对话服务和工具密钥那两边还没有的几样。都接上了才能登记到 registry.ts。 */
+/** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
 export interface FirstRunPorts {
   /** 首页对话服务。这里只借它新建对话和发送，不另起一份。 */
   readonly chat: FirstRunChatPort & {
@@ -116,4 +117,45 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       host.dispose()
     },
   }
+}
+
+function unwrap<T>(result: UiResult<T>): T {
+  if (!result.ok) throw new Error(result.error.customerMessage)
+  return result.data
+}
+
+type FirstRunNativeChat = Pick<NativeChatService,
+  'listProviders' | 'getProviderHistory' | 'setDefaultProvider' | 'createConversation' | 'submitTurn'>
+
+/** 对话服务这边只有当前登录一份，不收登录代次：读完、存完之后还是不是同一个人，由引导服务自己核对。 */
+export function createFirstRunChatPorts(chat: FirstRunNativeChat, whenReady: () => Promise<void>): FirstRunPorts['chat'] {
+  return {
+    async listProviders() {
+      return unwrap(await chat.listProviders()).providers
+    },
+    async getProviderHistory() {
+      return unwrap(await chat.getProviderHistory())
+    },
+    whenReady,
+    async saveDefaultProvider(_lease, providerId) {
+      unwrap(await chat.setDefaultProvider({ providerId }))
+    },
+    createConversation: (input) => chat.createConversation(input),
+    submitTurn: (input, origin) => chat.submitTurn(input, origin),
+  }
+}
+
+/** 没有对话服务（经典界面），或者工具密钥那一块没接上，就不出引导。 */
+export function createRegisteredFirstRunRuntime(environment: UiDomainEnvironment): UiDomainRuntime<FirstRunDomainService> | null {
+  const { nativeChat, systemService, whenChatReady } = environment
+  const { accountToolSetup, subscribeToolsChanged } = systemService
+  if (!nativeChat || !accountToolSetup || !subscribeToolsChanged) return null
+  return createFirstRunRuntime(environment, {
+    chat: createFirstRunChatPorts(nativeChat, whenChatReady),
+    // DeepSeek 的密钥由对话服务在发送时现取，没有写进工具配置这一步。
+    whenToolReady: async (providerId) => providerId === 'codex' || providerId === 'claude'
+      ? await accountToolSetup.whenReady(providerId)
+      : { status: 'ready' },
+    subscribeToolsChanged,
+  })
 }

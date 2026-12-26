@@ -243,6 +243,7 @@ import {
 } from './window-presentation'
 import type { UiRequestedPage } from './ui-bridge/contract'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
+import { createChatFileHost } from './bootstrap/chat-files'
 import { createUiChatHost } from './bootstrap/ui-chat'
 import { writeAtomicSafeUtf8File } from './safe-local-data'
 import { createUiRecovery, type UiCrashPageQuery, type UiRecovery } from './bootstrap/ui-recovery'
@@ -3450,6 +3451,9 @@ if (!hasSingleInstanceLock) {
         const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
         return result.canceled ? null : result.filePaths[0] ?? null
       },
+      ...createChatFileHost(() => managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null),
+      deepSeekStateDirectory: path.join(managerDataDirectory, 'codexhost'),
+      log: (event, detail) => runtimeLog.log('warn', 'main', event, '对话记录读取失败', detail),
       accountService,
       getAccountGroupHints: readAccountGroupHints,
       // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
@@ -3548,6 +3552,7 @@ if (!hasSingleInstanceLock) {
         showMainWindow: () => showMainWindow(),
         systemService,
         nativeChat,
+        whenChatReady: () => uiChat?.whenReady() ?? Promise.resolve(),
         launch: { currentVersion: app.getVersion(), hadPriorRun, installedRelease },
         hostOptions,
         currentBusiness,
