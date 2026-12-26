@@ -68,10 +68,12 @@ export default function register({ check, open }) {
     await page.getByRole('dialog', { name: '从列表移除' }).getByText('不会删除 Claude Code 中的记录').waitFor()
     await page.keyboard.press('Enter')
     assert.equal(await count(), 9)
-    await page.getByRole('button', { name: '每日销售报表，更多' }).focus()
-    await page.keyboard.press('Enter')
-    assert.equal(await page.getByRole('menuitem', { name: '从列表移除' }).getAttribute('aria-disabled'), 'true')
-    await page.keyboard.press('Escape')
+    for (const unfinished of ['每日销售报表', '陶艺课预约']) {
+      await page.getByRole('button', { name: `${unfinished}，更多` }).focus()
+      await page.keyboard.press('Enter')
+      assert.equal(await page.getByRole('menuitem', { name: '从列表移除' }).getAttribute('aria-disabled'), 'true', unfinished)
+      await page.keyboard.press('Escape')
+    }
 
     await page.getByRole('radio', { name: '进行中' }).click()
     assert.equal(await count(), 2)

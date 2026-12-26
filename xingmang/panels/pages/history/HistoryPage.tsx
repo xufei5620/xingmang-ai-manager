@@ -90,6 +90,11 @@ interface RowProps {
   actions: HistoryPageActions
 }
 
+/** 等客户回答的那一轮也还没完，移走以后就没地方回答了。 */
+function isUnfinished(status: HistoryEntry['status']): boolean {
+  return status?.kind === 'running' || status?.kind === 'waiting'
+}
+
 function RowMenu({ entry: { id, title, pinned, status }, onRenamingChange, onRemoving, actions }: Omit<RowProps, 'updatedLabel' | 'renaming'>) {
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
@@ -110,7 +115,7 @@ function RowMenu({ entry: { id, title, pinned, status }, onRenamingChange, onRem
             {onExport && <MenuRow icon="download" label="导出对话" onSelect={() => choose(() => onExport(id))} />}
             {onRemove && (
               <div className="history-remove">
-                <MenuRow icon="trash-2" label="从列表移除" disabled={status?.kind === 'running'} hint={status?.kind === 'running' ? '进行中' : undefined} onSelect={() => choose(onRemoving)} />
+                <MenuRow icon="trash-2" label="从列表移除" disabled={isUnfinished(status)} hint={isUnfinished(status) ? status?.label : undefined} onSelect={() => choose(onRemoving)} />
               </div>
             )}
           </PopoverCard>

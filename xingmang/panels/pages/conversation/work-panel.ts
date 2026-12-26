@@ -7,6 +7,11 @@ export interface CollectedChanges {
   complete: boolean
 }
 
+/** 项目外的只有文件名，同名的可能是两个文件，不合并。 */
+function fileKey({ changeId, relativePath, outsideProjectFolder }: ChatFileChangeItem): string {
+  return outsideProjectFolder ? `outside:${changeId}` : `inside:${relativePath}`
+}
+
 /** 整段对话改过的文件。同一个文件改过几轮只留最近那一次，点开看到的也是那一次。 */
 export function collectChanges(messages: ReadonlyArray<ChatMessageRecord>): CollectedChanges {
   const latest = new Map<string, ChatFileChangeItem>()
@@ -16,8 +21,8 @@ export function collectChanges(messages: ReadonlyArray<ChatMessageRecord>): Coll
     if (!fileChanges.complete || fileChanges.totalCount > fileChanges.items.length) complete = false
     // 先删再放，次序才跟着最近那一次走。
     for (const item of [...fileChanges.items].reverse()) {
-      latest.delete(item.relativePath)
-      latest.set(item.relativePath, item)
+      latest.delete(fileKey(item))
+      latest.set(fileKey(item), item)
     }
   }
   return { items: [...latest.values()].reverse(), complete }
