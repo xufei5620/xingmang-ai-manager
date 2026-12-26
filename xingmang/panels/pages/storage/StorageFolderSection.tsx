@@ -39,6 +39,7 @@ interface StorageFolderCardProps {
 function FolderActions({ snapshot, pending, onChoose, onFind, onRecheck, onOpen, onContinue, onCancel, onUseEarlier, onLost }: StorageFolderCardProps) {
   switch (snapshot.state) {
     case 'checking': return null
+    case 'check-failed': return <Button disabled={pending} onClick={onRecheck}>重新检查</Button>
     case 'ready': return <><Button disabled={pending} aria-label="打开素材文件夹" onClick={onOpen}>打开</Button><Button disabled={pending} aria-label="更换素材文件夹" onClick={onChoose}>更换</Button></>
     case 'missing': return snapshot.earlierFolder
       ? <><Button disabled={pending} onClick={onChoose}>选择其他位置</Button><Button variant="primary" disabled={pending} onClick={onUseEarlier}>继续使用</Button></>

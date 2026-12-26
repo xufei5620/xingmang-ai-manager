@@ -76,6 +76,30 @@ describe('finding the media folder again', () => {
     await expect(f.manager.mediaRoots.adopt(7, f.a, 5)).rejects.toThrow(/复制件/)
   })
 
+  it('gets back to the newer folder although the older copy has got more new works since', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.login()
+    copyTree(f.a, f.c)
+    const before = rows(f.account(f.a)).length
+    await f.make(2)
+    fs.mkdirSync(path.dirname(f.b))
+    fs.renameSync(f.a, f.b)
+    await f.login()
+    await f.manager.mediaRoots.adopt(7, f.c, 2)
+    await f.login()
+    await f.make(3)
+    const older = tree(f.c)
+    expect(await f.manager.mediaRoots.inspect(7, f.b)).toEqual({ kind: 'moved', works: before + 2, missing: 3 })
+    await expect(f.manager.mediaRoots.adopt(7, f.b)).rejects.toThrow(/缺少后来的作品，一共 3 件/)
+    await f.manager.mediaRoots.adopt(7, f.b, 3)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect((await f.manager.mediaRoots.describe(7)).directory).toBe(f.b)
+    expect(tree(f.c)).toEqual(older)
+    // And back again: neither folder ever becomes unreachable.
+    expect(await f.manager.mediaRoots.inspect(7, f.c)).toMatchObject({ missing: 2 })
+  })
+
   it('does not count a work twice that is saved while the works are being counted', async () => {
     const f = fixture()
     await f.deliver()

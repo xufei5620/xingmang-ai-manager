@@ -26,6 +26,7 @@ export function summarizeFolder({ state, displayLocation, waitingWorks, earlierF
   const waiting = waitingWorks > 0 ? `${waitingWorks} 件作品等待取回` : ''
   switch (state) {
     case 'checking': return { title: '正在检查素材文件夹', description: waiting }
+    case 'check-failed': return { title: '素材文件夹检查失败', description: '作品记录暂时无法读取，已有的作品没有改动。请重新检查，仍不行请联系客服' }
     case 'missing': return earlierFolder
       ? { title: '找到以前的素材文件夹', description: `${earlierFolder.displayLocation}，${earlierFolder.works} 件作品。如果后来换过文件夹，请选后来那个` }
       : { title: '尚未设置素材文件夹', description: waiting || '设置后可保存生成的图片和视频' }

@@ -55,6 +55,10 @@ export interface MediaRootMoveResult {
   bytes: number
   /** Listed works whose file was already gone from the old folder. Earlier folders are still searched for them. */
   missing: number
+  /** Part of missing: the folder has a file of that name, but not the one that was saved. */
+  differing: number
+  /** Works that were edited outside the app and moved as they are, after the customer agreed. */
+  changed: number
   /** Entries the app did not create. They stay in the old folder. */
   leftBehind: number
 }
@@ -66,8 +70,9 @@ export class MediaRootMoveUnsettled extends Error {
 
 /** A work was edited outside the app. It can be moved as it is once the customer agrees. */
 export class MediaRootWorkChanged extends Error {
-  constructor(file: string, readonly directory: string) {
-    super('作品「' + fileLabel(file) + '」跟当初保存的不一样，可能被别的软件改过，已停止搬家。确认后可以按现在的样子搬。')
+  constructor(file: string, readonly directory: string, works = 1) {
+    super('作品「' + fileLabel(file) + '」' + (works > 1 ? '等 ' + works + ' 件' : '')
+      + '跟当初保存的不一样，可能被别的软件改过，已停止搬家。确认后，所有改过的作品都按现在的样子搬。')
   }
 }
 
@@ -286,9 +291,9 @@ async function readLostRoots(session: RecoverySession, accountDirectory: string,
 async function listReturning(
   session: RecoverySession, context: Pick<MoveContext, 'transaction' | 'custom'>, to: MediaRootManifest,
   current: SourceListing, rows: readonly NextRow[], lost: readonly string[], assertCurrent: () => void,
-): Promise<{ directory: string; files: SourceListing['files']; rows: NextRow[] }> {
+): Promise<{ directory: string; files: SourceListing['files']; rows: NextRow[]; differing: number }> {
   const { live: directory } = targetPaths(session, context.custom, context.transaction.transactionId)
-  const nothing = { directory, files: [], rows: [] }
+  const nothing = { directory, files: [], rows: [], differing: 0 }
   if (!recoveryDirectoryExists(directory) || !recoveryDirectoryExists(objectIndex(directory))) return nothing
   const manifest = parseMediaRootManifest(await readMediaRootDocument(path.join(directory, 'manifest.json'), assertCurrent), session.owner)
   if (manifest?.rootId !== to.rootId) return nothing
@@ -303,12 +308,15 @@ async function listReturning(
       if (!ids.has(objectId)) extraRows.push({ objectId, ...await nextRow(session, manifest, to, directory, objectId) })
     }
   }
-  const files = older.files.filter((file) => {
-    if (present.has(file.path)) return false
+  const files: SourceListing['files'] = []
+  let differing = 0
+  for (const file of older.files) {
+    if (present.has(file.path)) continue
     const row = known.get(file.path)
-    return row ? !row.deleted && (whole || row.bytes === file.bytes) : whole
-  })
-  return { directory, files, rows: extraRows }
+    if (row ? !row.deleted && (whole || row.bytes === file.bytes) : whole) files.push(file)
+    else if (row && !row.deleted) differing++
+  }
+  return { directory, files, rows: extraRows, differing }
 }
 
 /** Every catalogue row with its exact content, so that a later look can tell whether the app ever wrote there. */
@@ -577,7 +585,7 @@ async function assertTarget(context: Pick<MoveContext, 'session' | 'transaction'
 
 /** Builds the complete new account folder without touching either account folder in use. */
 async function buildStage(context: MoveContext): Promise<{
-  transaction: MoveTransaction; listing: SourceListing; missing: number; files: number; bytes: number
+  transaction: MoveTransaction; listing: SourceListing; missing: number; differing: number; changed: number; files: number; bytes: number
 }> {
   const { session, transaction, table, source, custom, options } = context
   const { owner } = session
@@ -597,12 +605,15 @@ async function buildStage(context: MoveContext): Promise<{
   }
   const saved = new Map(rows.filter((row) => !row.deleted).map((row) => [row.relativePath, row]))
   // Say so before copying gigabytes when the size alone shows it.
-  const changed = (file: { path: string; bytes: number; sha256?: string }) => {
+  const isChanged = (file: { path: string; bytes: number; sha256?: string }) => {
     const row = saved.get(file.path)
-    return !options.acceptChanged && row !== undefined
-      && (row.bytes !== file.bytes || (file.sha256 !== undefined && file.sha256 !== row.sha256))
+    return row !== undefined && (row.bytes !== file.bytes || (file.sha256 !== undefined && file.sha256 !== row.sha256))
   }
-  for (const file of listing.files) if (changed(file)) throw new MediaRootWorkChanged(file.path, custom)
+  const assertUnchanged = (candidates: readonly { path: string; bytes: number; sha256?: string }[]) => {
+    const changed = options.acceptChanged ? [] : candidates.filter(isChanged)
+    if (changed.length) throw new MediaRootWorkChanged(changed[0].path, custom, changed.length)
+  }
+  assertUnchanged(listing.files)
   ensureRecoveryDirectory(stage)
   // Lists and the manifest are written after the files, so a leftover is stale.
   for (const name of ['moves', 'manifest.json', 'objects']) {
@@ -614,7 +625,7 @@ async function buildStage(context: MoveContext): Promise<{
     : (await reading(session, () => readLostRoots(session, source, from.generation))).filter((id) => to.predecessorRootIds.includes(id) || id === to.rootId)
   const returning = await listReturning(session, context, to, listing, rows, lost, assertCurrent)
   for (const row of returning.rows) if (!row.deleted) saved.set(row.relativePath, row)
-  for (const file of returning.files) if (changed(file)) throw new MediaRootWorkChanged(file.path, custom)
+  assertUnchanged(returning.files)
   await removeOutdated(stage, [...listing.files, ...returning.files], assertCurrent)
   const totalBytes = listing.bytes + returning.files.reduce((total, file) => total + file.bytes, 0)
   const progress = { files: 0, totalFiles: listing.files.length + returning.files.length, bytes: 0, totalBytes }
@@ -626,7 +637,7 @@ async function buildStage(context: MoveContext): Promise<{
     const target = path.join(stage, file.path)
     if (source === null) unverifiable()
     const sha256 = await copyVerified(path.join(source, file.path), file.path, target, file.bytes, assertCurrent)
-    if (changed({ ...file, sha256 })) throw new MediaRootWorkChanged(file.path, custom)
+    assertUnchanged([{ ...file, sha256 }])
     folders.add(path.dirname(target))
     files.push({ ...file, sha256 })
     progress.files++
@@ -637,7 +648,7 @@ async function buildStage(context: MoveContext): Promise<{
   for (const file of returning.files) {
     const target = path.join(stage, file.path)
     const sha256 = await copyVerified(path.join(returning.directory, file.path), file.path, target, file.bytes, assertCurrent)
-    if (changed({ ...file, sha256 })) throw new MediaRootWorkChanged(file.path, custom)
+    assertUnchanged([{ ...file, sha256 }])
     folders.add(path.dirname(target))
     files.push({ ...file, sha256 })
     progress.files++
@@ -670,7 +681,10 @@ async function buildStage(context: MoveContext): Promise<{
   }, assertCurrent)
   const verified: MoveTransaction = { ...transaction, phase: 'verified', digest }
   await updateTransaction(session, transaction, verified)
-  return { transaction: verified, listing, missing, files: files.length, bytes: totalBytes }
+  return {
+    transaction: verified, listing, missing, differing: returning.differing, changed: files.filter(isChanged).length,
+    files: files.length, bytes: totalBytes,
+  }
 }
 
 /** Puts the finished folder in place and then replaces the table, which is the only switch. */
@@ -894,8 +908,8 @@ async function run(context: MoveContext): Promise<MediaRootMoveResult> {
     const saved = await readMediaRootTable(session, mediaRootTablePath(session))
     if (saved?.table.activeRootId !== transaction.toRootId) unverifiable()
     await completeSwitched(session, transaction, saved.table, custom)
-    const { files, bytes, missing } = staged
-    return { files, bytes, missing, leftBehind: staged.listing.leftBehind }
+    const { files, bytes, missing, differing, changed } = staged
+    return { files, bytes, missing, differing, changed, leftBehind: staged.listing.leftBehind }
   } catch (error) {
     // Give the old folder back at once. If the account has changed or the disk
     // is gone this fails too, and the journal waits for the next login.

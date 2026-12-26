@@ -9,7 +9,7 @@ const ready: StorageSnapshot = {
 
 describe('storage notice', () => {
   it('speaks up only when there is something the customer has to know', () => {
-    expect(STORAGE_FOLDER_STATES.filter((state) => describeStorageNotice({ ...ready, state }))).toEqual(['missing', 'unavailable', 'move-paused'])
+    expect(STORAGE_FOLDER_STATES.filter((state) => describeStorageNotice({ ...ready, state }))).toEqual(['check-failed', 'missing', 'unavailable', 'move-paused'])
     expect(describeStorageNotice({ ...ready, createdByDefault: true })).toEqual({ text: '作品将保存在 D 盘 · 星芒AI素材', actionLabel: '更换' })
   })
 

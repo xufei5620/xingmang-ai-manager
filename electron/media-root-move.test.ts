@@ -17,7 +17,7 @@ describe('changing the media folder', () => {
     const saved = works(f.account(f.a))
     const progress = vi.fn()
     const result = await f.move(f.b, { onProgress: progress })
-    expect(result).toEqual({ files: 4, bytes: expect.any(Number), missing: 0, leftBehind: 1 })
+    expect(result).toEqual({ files: 4, bytes: expect.any(Number), missing: 0, differing: 0, changed: 0, leftBehind: 1 })
     expect(progress).toHaveBeenLastCalledWith({ files: 4, totalFiles: 4, bytes: result.bytes, totalBytes: result.bytes })
     expect(tree(f.a)).toEqual(before)
     expect(works(f.account(f.b))).toEqual(saved)
@@ -321,8 +321,28 @@ describe('when a move cannot finish', () => {
     fs.writeFileSync(file(f.a), edited)
     await expect(f.move(f.a)).rejects.toThrow(/跟当初保存的不一样/)
     expect(f.table()).toMatchObject({ generation: 2, activeRootId: f.markerOf(f.b) })
-    await f.move(f.a, { acceptChanged: true })
+    expect(await f.move(f.a, { acceptChanged: true })).toMatchObject({ changed: 1, differing: 0 })
     expect(fs.readFileSync(file(f.a))).toEqual(edited)
+  })
+
+  it('says how many works were edited, before and after the customer agrees', async () => {
+    const f = fixture()
+    await f.deliver()
+    const edited = rows(f.account(f.a)).map((row) => path.join(f.account(f.a), row.relativePath))
+    for (const file of edited) fs.appendFileSync(file, 'edited')
+    await expect(f.move(f.b)).rejects.toThrow('」等 ' + edited.length + ' 件跟当初保存的不一样')
+    expect(await f.move(f.b, { acceptChanged: true })).toMatchObject({ changed: edited.length })
+  })
+
+  it('tells a file of another size apart from one that is gone', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    const [one, two] = rows(f.account(f.b)).map((row) => row.relativePath as string)
+    for (const relative of [one, two]) fs.unlinkSync(path.join(f.account(f.b), relative))
+    fs.appendFileSync(path.join(f.account(f.a), one), 'edited')
+    fs.unlinkSync(path.join(f.account(f.a), two))
+    expect(await f.move(f.a)).toMatchObject({ missing: 2, differing: 1, changed: 0 })
   })
 
   it('does not bring back on an ordinary return what was removed meanwhile', async () => {

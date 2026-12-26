@@ -7,6 +7,7 @@ import type { UiDomainApi } from '../../bridge'
 export function describeStorageNotice({ state, createdByDefault, displayLocation, earlierFolder }: StorageSnapshot): ToastMessage | null {
   switch (state) {
     case 'ready': return createdByDefault && displayLocation ? { text: `作品将保存在 ${displayLocation}`, actionLabel: '更换' } : null
+    case 'check-failed': return { text: '素材文件夹检查失败', actionLabel: '查看' }
     case 'missing': return earlierFolder ? { text: '找到以前的素材文件夹', actionLabel: '查看' } : { text: '尚未设置素材文件夹', actionLabel: '设置' }
     case 'unavailable': return { text: '未找到素材文件夹，请检查硬盘是否接好', actionLabel: '查看' }
     case 'move-paused': return { text: '上次更换素材文件夹未完成', actionLabel: '查看' }

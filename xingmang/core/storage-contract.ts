@@ -19,6 +19,8 @@ export type StorageErrorCode =
 export const STORAGE_FOLDER_STATES = [
   /** 登录后还在核对，或有旧任务没停下，稍后自动再试。 */
   'checking',
+  /** 作品记录读不出来，什么都没改。给「重新检查」，后台也会隔几分钟自己再试。 */
+  'check-failed',
   /** 没有自动建。earlierFolder 有值时先问要不要接着用它；另给「选择位置」和「找回原文件夹」。 */
   'missing',
   'ready',
