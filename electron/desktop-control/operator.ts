@@ -4,15 +4,16 @@ import type {
 } from '../ui-bridge/core/desktop-control-contract'
 import { DesktopToolInputError, parseDesktopToolInput, type DesktopProgressInput, type DesktopToolAction, type DesktopToolName } from './action-input'
 import { AgentError, type AgentLoss, type AgentProcess } from './agent-process'
-import { customerCopy, describeBlocked, describeRecoverable, describeTask, providerCopy, screenContentNotice } from './copy'
+import { customerCopy, describeBlocked, describeRecoverable, providerCopy, screenContentNotice } from './copy'
 import type { OperationBarAction, OperationBarView } from './operation-bar'
+import { describeDesktopKey } from './keys'
 import { acceptsAnswer, evaluateOperationBudget, operationLimits, type OperationUsage } from './operation-limits'
-import type { ProgramGrantMatch, ProgramIdentity } from './program-identity'
+import type { ProgramIdentity } from './program-identity'
 import {
   agentPayloadLimits, type AgentCommand, type AgentConfirmation, type AgentControl, type AgentFailureCode, type AgentObservation, type AgentPayloadOf, type AgentPlace, type AgentRect,
   type AgentTarget, type AgentWindow,
 } from './protocol'
-import { classifyActionRisk, describeConfirmation, type ActionRisk, type RiskyAction } from './risky-actions'
+import { buildRepeatKey, classifyActionRisk, describeConfirmation, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
 import { describeAppList, describeScreen } from './screen-report'
 import { displayScreenText } from './screen-text'
 import { checkTarget, inspectOperableWindow, type TargetAction, type TargetRules, type TargetVerdict } from './target-check'
@@ -68,8 +69,6 @@ export interface OperatorParts {
   holdEscape(onPress: () => void): (() => void) | null
   /** 锁屏、睡眠、主窗口没了。叫一次就够；现在就已经是这样的，当场叫。 */
   watchInterruptions(onInterrupted: () => void): () => void
-  matchProgram(identity: ProgramIdentity): ProgramGrantMatch
-  rememberProgram(identity: ProgramIdentity, app: DesktopApp, always: boolean, changed: boolean): Promise<void>
   describeApp(window: AgentWindow, identity: ProgramIdentity): Promise<DesktopApp>
   publish(activity: DesktopControlActivity): void
   now(): number
@@ -85,8 +84,6 @@ export interface DesktopTurnTools {
 
 export interface DesktopOperator {
   openTurn(turn: DesktopTurn): DesktopTurnTools
-  /** 正开着、能操作的软件，给设置页用。有对话正在用时给 null。 */
-  listPrograms(): Promise<readonly OperableProgram[] | null>
   answerRequest(requestId: string, answer: DesktopRequestAnswer): 'answered' | 'expired' | 'too-soon'
   /** 停住以后客户说可以接着做。 */
   continueOperation(operationId: string): boolean
@@ -94,11 +91,6 @@ export interface DesktopOperator {
   hasOperation(operationId: string): boolean
   stopAll(reason: DesktopStopReason): void
   isBusy(): boolean
-}
-
-export interface OperableProgram {
-  readonly identity: ProgramIdentity
-  readonly app: DesktopApp
 }
 
 const defaultTiming: OperatorTiming = {
@@ -111,7 +103,7 @@ const defaultTiming: OperatorTiming = {
 }
 
 const maximumQueuedCalls = 8
-const noUsage: OperationUsage = { runningMs: 0, actions: 0, pictures: 0, failuresInRow: 0 }
+const noUsage: OperationUsage = { runningMs: 0, actions: 0, failuresInRow: 0 }
 
 class OperationStopped extends Error {}
 
@@ -149,7 +141,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
   interface TurnState {
     readonly turn: DesktopTurn
     over: boolean
-    /** 客户叫停过：这一轮不许再开，免得“始终允许”的软件停了又自己打开。 */
+    /** 客户叫停过：这一轮不许再开，免得刚停下又冒出来问。 */
     stopped: boolean
     readonly refusedApps: Set<string>
     /** 按这一轮算，不按这一次操控算：不然关了再开就又是新的 200 步。 */
@@ -166,7 +158,6 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
   let holder: TurnState | null = null
   let operation: Operation | null = null
   let request: Request | null = null
-  let listing: Promise<readonly OperableProgram[]> | null = null
 
   function reply(text: string): DesktopToolReply {
     return { text }
@@ -191,7 +182,10 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     let progress: DesktopOperationProgress | null = null
     let step: string | null = null
     let note: string | null = null
-    let lastTyped: string | null = null
+    /** 从上一次提交以后填的，问客户时一起写出来。同一个框接着填的合在一起。 */
+    let typed: readonly (TypedText & { readonly place: string })[] = []
+    /** 认不出名字、客户已经点过头的那些按钮，只在这一次操控里算。 */
+    const approved = new Set<string>()
     /** AI 手里的那一份。`popup` 是看的时候前面有没有小窗口：后来冒出来一个，照着原来的位置点就点到它上面去了。 */
     let snapshots: {
       tree?: { readonly id: string, readonly popup: string | null, readonly controls: ReadonlyMap<string, AgentControl> }
@@ -433,7 +427,6 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         const answer = await attempt({ op: 'capture_region', target, params: { region: null, maxEdge: agentPayloadLimits.imageEdge } })
         if ('yielded' in answer || phase.status !== 'running') continue
         const { snapshotId, mimeType, width, height, data } = answer.payload
-        spend({ pictures: owner.usage.pictures + 1 })
         snapshots = { ...snapshots, latest: 'image', image: { id: snapshotId, popup: popupOf(seen) } }
         return { text: `${screenContentNotice}\n\nsnapshot ${snapshotId}，图宽 ${width}、高 ${height}，用图里的 x 和 y 点。`, image: { mimeType, data } }
       }
@@ -448,21 +441,34 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
 
     function assess(action: OperatedAction, seen: AgentObservation): ActionRisk {
       if (action.type === 'scroll') return { level: 'plain' }
-      const risky: RiskyAction = action.type === 'click' ? { type: 'click', control: seen.control, dialogText: seen.dialogText }
-        : action.type === 'type' ? { type: 'type', control: seen.control, text: action.text }
+      const risky: RiskyAction = action.type === 'click' ? describeClick(action, seen)
+        : action.type === 'type' ? { type: 'type', control: seen.control, text: action.text, replace: action.replace }
           : { type: 'key', effect: action.key.effect, focused: seen.focused, dialogText: seen.dialogText }
       return classifyActionRisk(risky)
     }
 
+    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, dialogText }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
+      return { type: 'click', count, control, dialogText }
+    }
+
+    /** 在同一个框里接着填的，跟上一段合成一段；`replace` 是把刚填的换掉。隔了别的框就另起一段，宁可多写，不能漏写。 */
+    function withTyped(action: Extract<OperatedAction, { readonly type: 'type' }>, control: AgentControl | null): typeof typed {
+      const place = JSON.stringify([control?.role, control?.name, control?.bounds])
+      const last = typed.at(-1)
+      const text = last?.place === place && !action.replace ? last.text + action.text : action.text
+      return [...(last?.place === place ? typed.slice(0, -1) : typed), { place, field: control?.name ?? '', text }]
+    }
+
     /** 停在操作条上问。客户点了同意、手停下来才回来；不同意、没回答都是停掉整个操控。 */
-    async function askCustomer(action: OperatedAction, kind: AgentConfirmation, control: AgentControl | null): Promise<void> {
+    async function askCustomer(action: Exclude<OperatedAction, { readonly type: 'scroll' }>, kind: AgentConfirmation, control: AgentControl | null, seen: AgentObservation): Promise<void> {
       await ready()
-      const { question, consequence = null } = describeConfirmation({
-        kind, controlName: control?.name ?? null, byKey: action.type === 'key',
-        lastTypedText: action.type === 'type' ? action.text : lastTyped, providerName: turn.providerName, note,
+      const gesture: ConfirmedGesture = action.type === 'key' ? { type: 'key', label: describeDesktopKey(action.key) } : action.type === 'click' ? { type: 'click', count: action.count } : { type: 'type' }
+      const text = describeConfirmation({
+        kind, gesture, control, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
+        typed: action.type === 'type' ? withTyped(action, control) : typed, providerName: turn.providerName, note,
       })
       const confirmationId = randomUUID()
-      enter({ status: 'confirming', confirmationId, shownAt: parts.now(), view: { status: 'confirming', confirmationId, kind, question, consequence } })
+      enter({ status: 'confirming', confirmationId, shownAt: parts.now(), view: { status: 'confirming', confirmationId, ...text } })
       await ready()
     }
 
@@ -492,7 +498,10 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       const aimed = action.type === 'key' ? seen.focused : seen.control
       // AI 是照着上次那份列表决定的，那个编号现在要还是同一个东西。
       if (known && (!aimed || aimed.role !== known.role || aimed.name !== known.name)) throw new AgentError(aimed ? 'control_changed' : 'control_gone')
+      if (action.type === 'type' && !aimed) throw new AgentError('control_gone')
       if (aimed && !aimed.enabled) throw new AgentError('control_disabled')
+      // 单行的框里写不进换行，敲回车又等于发出去，所以直接退回。
+      if (action.type === 'type' && action.text.includes('\n') && aimed?.role !== 'document') throw new AgentError('line_break')
 
       const risk = assess(action, seen)
       if (risk.level === 'hand-over') {
@@ -500,8 +509,11 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         return look(providerCopy.handedOver)
       }
       let confirmed: AgentConfirmation | null = null
-      if (risk.level === 'confirm') {
-        await askCustomer(action, risk.kind, aimed)
+      const repeatKey = action.type === 'click' ? buildRepeatKey(describeClick(action, seen), risk, seen) : null
+      if (risk.level === 'confirm' && repeatKey !== null && approved.has(repeatKey)) {
+        confirmed = risk.kind
+      } else if (risk.level === 'confirm' && action.type !== 'scroll') {
+        await askCustomer(action, risk.kind, aimed, seen)
         // 点头是对刚才那个画面点的。换了窗口、换了按钮、弹窗里的字变了，这个头就不算。
         const second = await inspect(aim, at)
         const again = assess(action, second.seen)
@@ -510,16 +522,19 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
           || !sameControl(seen.control, second.seen.control) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
         seen = second.seen
         confirmed = risk.kind
+        if (repeatKey !== null) approved.add(repeatKey)
       }
 
       const command = buildCommand(action, seen, confirmed)
       const answer = await attempt(command)
+      // 填到一半被打断的也记着：可能已经写进去一部分，问客户时宁可多写。
+      if (action.type === 'type') typed = withTyped(action, aimed)
       if ('yielded' in answer) {
         snapshots = {}
         return look(answer.yielded === 'aborted' || answer.yielded === 'customer_input' ? providerCopy.partlyDone : providerCopy.notDone)
       }
       snapshots = {}
-      if (action.type === 'type') lastTyped = action.text
+      if (action.type !== 'type' && confirmed === 'submit') typed = []
       parts.log('info', 'desktop-control.action', '做了一步', command.op)
       await wait(timing.redrawMs)
       return look(providerCopy.done)
@@ -650,16 +665,15 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     }
   }
 
-  function readPrograms(): Promise<readonly OperableProgram[]> {
-    listing ??= readWindows().then(async (windows) => {
-      const first = windows.filter(({ identity }, index) => windows.findIndex((other) => other.identity.id === identity.id) === index)
-      return Promise.all(first.map(async ({ identity, window }) => ({ identity, app: await parts.describeApp(window, identity) })))
-    }).finally(() => { listing = null })
-    return listing
+  async function readApps(): Promise<readonly DesktopApp[]> {
+    const windows = await readWindows()
+    const first = windows.filter(({ identity }, index) => windows.findIndex((other) => other.identity.id === identity.id) === index)
+    return Promise.all(first.map(({ identity, window }) => parts.describeApp(window, identity)))
   }
 
+  /** 每次都问，没有“以后都允许”。 */
   function askPermission(owner: TurnState, app: DesktopApp, task: string, signal: AbortSignal | undefined): Promise<DesktopRequestAnswer | 'unanswered' | 'interrupted'> {
-    const { conversationId, turnId, providerName } = owner.turn
+    const { conversationId, turnId } = owner.turn
     const requestId = randomUUID()
     const shownAt = parts.now()
     return new Promise((resolve) => {
@@ -669,13 +683,13 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         request = null
         clearTimeout(timer)
         signal?.removeEventListener('abort', interrupted)
-        if (given !== 'allow-once' && given !== 'allow-always') parts.publish({ conversationId, turnId, app, kind: 'refused', requestId })
+        if (given !== 'allow-once') parts.publish({ conversationId, turnId, app, kind: 'refused', requestId })
         resolve(given)
       }
       function interrupted(): void { answer('interrupted') }
       request = { id: requestId, shownAt, answer }
       signal?.addEventListener('abort', interrupted)
-      parts.publish({ conversationId, turnId, app, kind: 'request', requestId, task: describeTask(providerName, task), expiresAt: new Date(shownAt + timing.answerMs).toISOString() })
+      parts.publish({ conversationId, turnId, app, kind: 'request', requestId, task, expiresAt: new Date(shownAt + timing.answerMs).toISOString() })
       if (signal?.aborted) interrupted()
     })
   }
@@ -690,18 +704,12 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       const found = (await readWindows()).find(({ identity }) => identity.id === appId)
       if (!found) return failure(providerCopy.unknownApp)
       const app = await parts.describeApp(found.window, found.identity)
-      const match = parts.matchProgram(found.identity)
-      if (match === 'changed') await parts.rememberProgram(found.identity, app, false, true)
       const refused = checkTurn(owner)
       if (refused) return refused
-      if (match !== 'always') {
-        const answer = await askPermission(owner, app, task, signal)
-        if (answer === 'refuse') owner.refusedApps.add(appId)
-        if (answer === 'refuse' || answer === 'unanswered') return failure(answer === 'refuse' ? providerCopy.refused : providerCopy.unanswered)
-        const stopped = answer === 'interrupted' ? failure(providerCopy.stopped) : checkTurn(owner)
-        if (stopped) return stopped
-        if (answer === 'allow-always') await parts.rememberProgram(found.identity, app, true, false)
-      }
+      const answer = await askPermission(owner, app, task, signal)
+      if (answer === 'refuse') owner.refusedApps.add(appId)
+      if (answer === 'refuse' || answer === 'unanswered') return failure(answer === 'refuse' ? providerCopy.refused : providerCopy.unanswered)
+      if (answer === 'interrupted') return failure(providerCopy.stopped)
       // 问的这段时间里窗口可能关了、换了，重新找一遍；软件必须还是客户点头的那一个。
       const windows = (await readWindows()).filter(({ identity }) => identity.id === appId)
       const chosen = windows.find(({ target }) => target.windowId === found.target.windowId) ?? windows[0]
@@ -728,7 +736,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     if (refused) return refused
     if (holder && holder !== owner) return failure(providerCopy.busy)
     const action = parseDesktopToolInput(name, input, parts.rules.platform)
-    if (action.type === 'list') return reply(`${screenContentNotice}\n\n${describeAppList((await readPrograms()).map(({ app }) => app))}`)
+    if (action.type === 'list') return reply(`${screenContentNotice}\n\n${describeAppList(await readApps())}`)
     // AI 那边不等了，就没有人在看着这一步的结果。
     function abandon(): void {
       if (operation?.owner === owner) operation.stop('interrupted', customerCopy.interrupted)
@@ -780,7 +788,6 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         },
       }
     },
-    listPrograms: async () => (holder ? null : readPrograms()),
     answerRequest(requestId, answer) {
       if (request?.id !== requestId) return 'expired'
       // 拒绝随时算；同意要等卡片站住，免得点到刚冒出来的按钮。

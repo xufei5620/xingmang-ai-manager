@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { acceptsAnswer, evaluateOperationBudget, operationLimits } from './operation-limits'
 
-const fresh = { runningMs: 0, actions: 0, pictures: 0, failuresInRow: 0 }
+const fresh = { runningMs: 0, actions: 0, failuresInRow: 0 }
 
 describe('evaluateOperationBudget', () => {
-  it('stops to ask after a long run, many steps or many pictures', () => {
+  it('stops to ask after a long run or many steps', () => {
     expect(evaluateOperationBudget(fresh)).toBe('go')
     expect(evaluateOperationBudget({ ...fresh, runningMs: operationLimits.runMs })).toBe('ask-customer')
     expect(evaluateOperationBudget({ ...fresh, actions: operationLimits.actions })).toBe('ask-customer')
-    expect(evaluateOperationBudget({ ...fresh, pictures: operationLimits.pictures })).toBe('ask-customer')
   })
 
   it('gives up after failing over and over', () => {

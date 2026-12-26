@@ -12,7 +12,10 @@ import { classifyWebAddress, findSensitiveScreenText } from './sensitive-screens
 export interface TargetRules {
   readonly platform: 'win32' | 'darwin'
   readonly own: OwnProgram
-  /** 许不许操作浏览器，见 settings.ts。许了以后网址读不出来照样不动。 */
+  /**
+   * 许不许操作网页，见 settings.ts。不许的时候只要读到网址就停：名单里没有的浏览器、套着网页的软件都靠这一条拦。
+   * 许了以后网址读不出来照样不动。
+   */
   readonly browsers: boolean
 }
 
@@ -36,7 +39,7 @@ function isBrowser(window: AgentWindow, rules: TargetRules): boolean {
 }
 
 function identityOf(window: AgentWindow, platform: TargetRules['platform']): ProgramIdentity | null {
-  return buildProgramIdentity({ platform, executablePath: window.executablePath, bundleId: window.bundleId, signer: window.signer, digest: window.digest })
+  return buildProgramIdentity({ ...window, platform })
 }
 
 export interface OperableWindow {
@@ -83,12 +86,13 @@ export function checkTarget(target: AgentTarget, seen: AgentObservation, action:
     if (title) return refuse('blocked_title', title)
   }
   if (popup && popup.processId !== target.processId) return refuse('target_covered')
-  if (window.elevated !== false) return refuse('blocked_elevated', 'system')
+  if (window.elevated !== false || (popup && popup.elevated !== false)) return refuse('blocked_elevated', 'system')
   const identity = identityOf(window, rules.platform)
   if (!identity || identity.program !== target.program || identity.signer !== target.signer || identity.digest !== target.digest) return refuse('target_changed')
   if (seen.webAddress !== null || isBrowser(window, rules)) {
     const page = classifyWebAddress(seen.webAddress ?? '')
     if (page) return refuse('blocked_title', page)
+    if (!rules.browsers) return refuse('blocked_app', 'system', 'browser')
   }
   if (seen.passwordVisible !== false) return refuse('blocked_password', 'sign-in')
   if (seen.fileDialog) return refuse('file_dialog')

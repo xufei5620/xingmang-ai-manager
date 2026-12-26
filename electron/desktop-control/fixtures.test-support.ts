@@ -6,7 +6,7 @@ export const ownProgram: OwnProgram = { installDirectory: 'D:\\Apps\\XingMang', 
 export function inventoryWindow(change: Partial<AgentWindow> = {}): AgentWindow {
   return {
     windowId: '1001', processId: 4200, processStartedAt: '133700000000000000',
-    executablePath: 'D:\\Inventory\\inventory.exe', bundleId: null, signer: 'CN=Sample Software Ltd', digest: null,
+    executablePath: 'D:\\Inventory\\inventory.exe', bundleId: null, signer: 'CN=Sample Software Ltd', signatureTrusted: true, digest: null,
     originalName: 'inventory.exe', productName: '进销存', description: '进销存管理', companyName: '示例软件',
     windowClass: 'WindowsForms10.Window.8', title: '出库单 - 进销存', bounds: { x: 100, y: 80, width: 1200, height: 800 }, elevated: false,
     ...change,

@@ -77,7 +77,7 @@ export function buildDesktopTools(platform: 'win32' | 'darwin'): readonly Deskto
       description: '请客户允许操作一个软件。允许了会带回它窗口里的控件。换一个软件要重新请求。',
       inputSchema: schema({ app: { type: 'string', description: 'desktop_list_apps 给的编号' }, task: { type: 'string', maxLength: desktopInputLimits.taskLength, description: '要做什么，一句话，客户会看到' } }, ['app', 'task']),
     },
-    look: { description: '重新看一眼窗口。默认给控件列表；picture 写 true 给一张图，用的额度更多。', inputSchema: schema({ picture: { type: 'boolean' } }) },
+    look: { description: '重新看一眼窗口。默认给控件列表；picture 写 true 给一张图，控件认不清时再用。', inputSchema: schema({ picture: { type: 'boolean' } }) },
     click: { description: '点一个控件，或者图里的一个位置。', inputSchema: schema({ ...place, double: { type: 'boolean', description: '双击' }, ...reporting }, ['snapshot']) },
     type: {
       description: '往一个控件里填字。replace 写 true 会先清掉原来的。',

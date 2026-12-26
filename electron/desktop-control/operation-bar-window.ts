@@ -115,7 +115,9 @@ export async function openOperationBar(parts: OperationBarParts, workArea: Recta
   return {
     show(view) {
       if (closed) return
-      port1.postMessage(drawOperationBar(view))
+      const drawing = drawOperationBar(view)
+      port1.postMessage(drawing)
+      window.setBounds(placeOperationBar(workArea, drawing.fullText !== null))
       if (!window.isVisible()) window.showInactive()
     },
     close,

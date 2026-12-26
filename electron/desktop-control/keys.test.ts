@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { listDesktopKeys, resolveDesktopKey } from './keys'
+import { describeDesktopKey, listDesktopKeys, resolveDesktopKey } from './keys'
 
 describe('resolveDesktopKey', () => {
   it('accepts different spellings of a key on the list', () => {
@@ -7,6 +7,19 @@ describe('resolveDesktopKey', () => {
     expect(resolveDesktopKey('Control + A', 'win32')).toEqual({ keys: 'ctrl+a', effect: 'move' })
     expect(resolveDesktopKey('Return', 'win32')).toEqual({ keys: 'enter', effect: 'submit' })
     expect(resolveDesktopKey('Command+Shift+Z', 'darwin')).toEqual({ keys: 'shift+cmd+z', effect: 'edit' })
+  })
+
+  it('treats Backspace like Delete', () => {
+    for (const platform of ['win32', 'darwin'] as const) expect(resolveDesktopKey('Backspace', platform)?.effect).toBe('delete')
+  })
+
+  it('has a Chinese name for every key the customer can be asked about', () => {
+    for (const platform of ['win32', 'darwin'] as const) {
+      for (const keys of listDesktopKeys(platform)) {
+        const key = resolveDesktopKey(keys, platform)
+        if (key && key.effect !== 'move') expect(describeDesktopKey(key), keys).not.toBe('这个键')
+      }
+    }
   })
 
   it('round-trips every key on the list', () => {

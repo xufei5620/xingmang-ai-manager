@@ -20,11 +20,14 @@ function drawBar(port: MessagePort): void {
   }
 
   port.onmessage = ({ data }: MessageEvent<OperationBarDrawing>) => {
-    if (data.key !== shownKey) shownAt = performance.now()
+    const isNew = data.key !== shownKey
+    if (isNew) shownAt = performance.now()
     shownKey = data.key
     find('bar').className = data.tone
     find('title').textContent = data.title
     find('detail').textContent = data.detail
+    find('full').textContent = data.fullText ?? ''
+    if (isNew) find('full').scrollTop = 0
     find('share').setAttribute('stroke-dasharray', `${ringLength * data.share} ${ringLength}`)
     find('buttons').replaceChildren(...data.buttons.map(({ label, key, primary, settle, action }) => {
       const button = document.createElement('button')

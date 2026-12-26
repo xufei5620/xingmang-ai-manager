@@ -1,0 +1,123 @@
+import { compactScreenText, normalizeScreenText } from './screen-text'
+
+/**
+ * 按钮、菜单上的字是什么意思。词表只写简体、小写，比对之前繁体、全角都已经换过来。
+ *
+ * 有后果的按词列；没后果的反过来列：不在 `harmlessCommands` 里的就算认不出，点之前先问。
+ */
+
+export type RiskWord = 'payment' | 'delete' | 'submit'
+
+const chineseWords: ReadonlyArray<{ readonly risk: RiskWord, readonly words: readonly string[] }> = [
+  {
+    risk: 'payment',
+    words: [
+      '付款', '支付', '付费', '代付', '预付', '付清', '付讫', '收银', '结算', '结账', '结帐', '结清', '还清', '买单', '充值', '储值', '续费', '续订', '转账', '转帐', '汇款', '打款', '划款', '拨款',
+      '放款', '贷款', '借款', '提现', '兑现', '兑付', '兑换', '红包', '打赏', '赎回', '还款', '缴费', '交费', '缴款', '缴纳', '缴税', '扣款', '扣费', '代扣', '划扣', '刷卡', '购买', '抢购', '订购', '下单',
+      '拍下', '买入', '卖出', '加仓', '减仓', '平仓', '开仓', '撤单', '委托', '申购', '认购', '定投', '质押', '保证金', '免密', '开通会员', '立即订阅', '付', '买', '卖', '转',
+    ],
+  },
+  {
+    risk: 'delete',
+    words: [
+      '删除', '删掉', '删了', '移除', '清空', '清除', '清理', '销毁', '作废', '注销', '卸载', '格式化', '重置', '恢复出厂', '丢弃', '放弃', '不保存', '不保留', '解散', '退出群', '拉黑', '反审核', '反过账',
+      '反结', '撤销', '撤回', '终止', '停用', '覆盖', '替换全部', '全部替换', '回收站', '还原',
+    ],
+  },
+  {
+    risk: 'submit',
+    words: [
+      '提交', '送出', '寄出', '发送', '传送', '发出', '发布', '发表', '群发', '转发', '回复', '分享', '邀请', '确认', '确定', '同意', '通过', '批准', '核准', '审核', '审批', '复核', '驳回', '拒绝', '授权', '允许',
+      '签署', '签收', '签字', '盖章', '报名', '投递', '上传', '导入', '同步', '过账', '过帐', '记账', '记帐', '入账', '入帐', '核销', '冲销', '红冲', '冲红', '抵扣', '结转', '关账', '关帐', '报税', '申报', '开票', '出库',
+      '入库', '发货', '收货', '退款', '退货', '登录', '登入', '注册', '绑定', '解绑', '安装', '运行', '启用', '执行', '打印', '下一步', '应用', '开始', '立即', '继续', '完成', '是', '好', '好的', '知道了',
+    ],
+  },
+]
+
+/** 太短的词只在整个名字就是它时才算，不然“是否含税”“友好”都会中。 */
+const wholeNameWords: ReadonlySet<string> = new Set([
+  '是', '好', '好的', '知道了', '开始', '立即', '继续', '完成', '应用', '运行', '通过', '回复', '分享', '同步', '清理', '委托', '允许', '付', '买', '卖', '转', '放弃', '还原',
+])
+
+const englishWords: ReadonlyArray<{ readonly risk: RiskWord, readonly pattern: RegExp }> = [
+  {
+    risk: 'payment',
+    pattern: /\b(?:pay|payment|prepay|check ?out|purchase|buy|order now|place order|transfer|withdraw|deposit|top ?up|recharge|remit|settle|redeem|donate|subscribe|renew|sell|trade|charge)\b/,
+  },
+  {
+    risk: 'delete',
+    pattern: /\b(?:delete|remove|erase|clear all|empty|discard|don'?t save|wipe|reset|restore|uninstall|format|trash|revoke|void|reverse|overwrite|replace all|terminate|block)\b/,
+  },
+  {
+    risk: 'submit',
+    pattern: /\b(?:submit|send|post|publish|share|forward|reply|invite|confirm|ok|okay|yes|agree|accept|approve|reject|allow|authorize|sign|upload|import|sync|apply|install|run|execute|enable|print|continue|finish|done|next(?! page)|register|refund|log ?in|sign ?in|sign ?up|book|order)\b/,
+  },
+]
+
+/** 按钮名字后面常带快捷键和省略号，前面常带加号：“删除(D)”“确定(&O)”“发送\tCtrl+Enter”“+ 新增”。 */
+function commandName(value: string): string {
+  return normalizeScreenText(value).replace(/\(&?[a-z0-9]\)/g, ' ').replace(/&/g, '').replace(/^[+✚\s]+/, '').replace(/[.。…!！?？:：,，▼▾▸›»>\s]+$/, '')
+}
+
+export function findRiskWord(value: string): RiskWord | null {
+  const name = commandName(value)
+  const compact = compactScreenText(name)
+  if (!compact) return null
+  // “付 ¥816”这样只写一个字的。
+  if (/付[¥$€\d]/.test(compact)) return 'payment'
+  for (const { risk, words } of chineseWords) {
+    if (words.some((word) => wholeNameWords.has(word) ? compact === word : compact.includes(word))) return risk
+  }
+  return englishWords.find(({ pattern }) => pattern.test(name))?.risk ?? null
+}
+
+/** 点了只是看、翻、打开一个空白的，或者能再改回来的。加词前先想：在随便哪个软件里点它，都不会办成一件事。 */
+const harmlessCommands: ReadonlySet<string> = new Set([
+  '新增', '新建', '添加', '增加', '新增一行', '增加一行', '添加一行', '新增行', '添加行', '增行', '加行', '查询', '搜索', '查找', '检索', '筛选', '高级筛选', '过滤', '排序', '刷新', '取消', '关闭', '返回', '后退', '前进',
+  '展开', '收起', '折叠', '展开全部', '全部展开', '收起全部', '全部收起', '首页', '末页', '尾页', '第一页', '最后一页', '上一页', '下一页', '上一条', '下一条', '上一个', '下一个', '上一项', '下一项', '上页', '下页',
+  '详情', '查看', '查看详情', '查看更多', '更多', '显示更多', '预览', '放大', '缩小', '编辑', '修改', '保存', '暂存', '保存草稿', '存草稿', '全选', '全不选', '取消全选', '反选', '帮助', '关于', '文件', '视图', '插入', '工具',
+  '窗口', '今天', '昨天', '本周', '上周', '本月', '上月', '下月', '今年', '去年',
+  'new', 'add', 'add row', 'search', 'find', 'filter', 'sort', 'refresh', 'cancel', 'close', 'back', 'expand', 'collapse', 'expand all', 'collapse all', 'previous', 'previous page', 'next page',
+  'first page', 'last page', 'more', 'show more', 'see more', 'details', 'view', 'view details', 'preview', 'zoom in', 'zoom out', 'edit', 'save', 'save draft', 'select all', 'help', 'about', 'file',
+  'insert', 'tools', 'window', 'today', 'yesterday',
+])
+
+/** 动词在前面，后面是个东西：“新增客户”“查询库存”。东西里带着有后果的词、带着“并”“后”的，不算。 */
+const harmlessLeads = /^(?:新增|新建|查询|搜索|查找|查看|展开|收起|刷新)([\p{L}\d]{1,8})$/u
+
+export function isHarmlessCommand(value: string): boolean {
+  const name = commandName(value)
+  const compact = compactScreenText(name)
+  if (harmlessCommands.has(name) || harmlessCommands.has(compact)) return true
+  const thing = harmlessLeads.exec(compact)?.[1]
+  return thing !== undefined && !/[并后且和及再]/.test(thing) && findRiskWord(value) === null
+}
+
+const cancelNames = /^(?:取消|cancel)$/
+const leaveNames = /^(?:关闭|返回|稍后|稍后再说|稍后提醒|以后再说|下次再说|暂不|close|back|later|not now|maybe later|x|×|✕|✖)$/
+const declineNames = /^(?:否|不|不了|不用|不用了|不要|no|no thanks)$/
+const saveNames = /^(?:保存|save)$/
+
+const keepWords = /保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
+const reversedWords = /取消|停止|中止|终止|撤销|不(?:删|要|再|付|用)|别|\b(?:cancel|abort|stop|don'?t|undo)\b/
+const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replace|already exists)\b/
+
+/**
+ * 弹窗里退一步的那几个按钮。是不是真的退一步，要看弹窗问的是什么：问“要不要保存”，“否”就是把客户的东西丢了。
+ * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款。
+ */
+export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null): 'safe' | 'loses-work' | 'unclear' | null {
+  const name = commandName(value)
+  const compact = compactScreenText(name)
+  const asked = dialogText ? compactScreenText(dialogText) : ''
+  const askedWords = dialogText ? normalizeScreenText(dialogText) : ''
+  const mentions = (words: RegExp): boolean => words.test(asked) || words.test(askedWords)
+  if (cancelNames.test(name) || cancelNames.test(compact)) return mentions(/取消|\bcancel\b/) ? 'unclear' : 'safe'
+  if (saveNames.test(name) || saveNames.test(compact)) return mentions(overwriteWords) ? 'loses-work' : 'safe'
+  if (leaveNames.test(name) || leaveNames.test(compact)) return mentions(keepWords) ? 'loses-work' : 'safe'
+  if (!declineNames.test(name) && !declineNames.test(compact)) return null
+  if (mentions(keepWords)) return 'loses-work'
+  return dialogRisk && !mentions(reversedWords) ? 'safe' : 'unclear'
+}
+
+export const commandWords = { chinese: chineseWords.flatMap(({ words }) => words), harmless: [...harmlessCommands] }

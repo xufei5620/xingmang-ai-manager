@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { buildProgramIdentity, matchProgramGrant, normalizeWindowsProgramPath, type ProgramFacts } from './program-identity'
+import { buildProgramIdentity, normalizeWindowsProgramPath, type ProgramFacts } from './program-identity'
 
-const signed: ProgramFacts = { platform: 'win32', executablePath: 'D:\\Inventory\\inventory.exe', bundleId: null, signer: 'CN=Sample', digest: null }
+const signed: ProgramFacts = { platform: 'win32', executablePath: 'D:\\Inventory\\inventory.exe', bundleId: null, signer: 'CN=Sample', signatureTrusted: true, digest: null }
 const digest = 'a'.repeat(64)
 
 function identify(change: Partial<ProgramFacts> = {}) {
@@ -48,22 +48,20 @@ describe('buildProgramIdentity', () => {
     expect(buildProgramIdentity({ ...signed, signer: '  ', digest: 'nope' })).toBeNull()
   })
 
+  it('treats a signature that was not verified as no signature at all', () => {
+    const copied = { signatureTrusted: false, signer: 'CN=Sample' } as const
+    expect(buildProgramIdentity({ ...signed, ...copied })).toBeNull()
+    const program = identify({ ...copied, digest })
+    expect(program).toMatchObject({ signer: null, digest })
+    expect(program.id).not.toBe(identify().id)
+    expect(program.id).toBe(identify({ signer: null, digest }).id)
+  })
+
   it('needs both the bundle id and the signature on a Mac', () => {
-    const mac: ProgramFacts = { platform: 'darwin', executablePath: '/Applications/Stock.app', bundleId: 'com.sample.Stock', signer: 'TEAM123', digest: null }
+    const mac: ProgramFacts = { platform: 'darwin', executablePath: '/Applications/Stock.app', bundleId: 'com.sample.Stock', signer: 'TEAM123', signatureTrusted: true, digest: null }
     expect(buildProgramIdentity(mac)?.program).toBe('com.sample.stock')
     expect(buildProgramIdentity({ ...mac, signer: 'OTHER' })?.id).not.toBe(buildProgramIdentity(mac)?.id)
     expect(buildProgramIdentity({ ...mac, bundleId: null })).toBeNull()
     expect(buildProgramIdentity({ ...mac, signer: null })).toBeNull()
-  })
-})
-
-describe('matchProgramGrant', () => {
-  it('asks again when the program was replaced, even if it was always allowed', () => {
-    const grants = [{ identity: identify(), always: true }, { identity: identify({ executablePath: 'D:\\Other\\other.exe' }), always: false }]
-    expect(matchProgramGrant(grants, identify())).toBe('always')
-    expect(matchProgramGrant(grants, identify({ executablePath: 'D:\\Other\\other.exe' }))).toBe('ask')
-    expect(matchProgramGrant(grants, identify({ signer: 'CN=Someone Else' }))).toBe('changed')
-    expect(matchProgramGrant(grants, identify({ signer: null, digest }))).toBe('changed')
-    expect(matchProgramGrant(grants, identify({ executablePath: 'D:\\New\\new.exe' }))).toBe('none')
   })
 })

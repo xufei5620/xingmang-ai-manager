@@ -3,7 +3,7 @@ import { normalizeWindowsProgramPath } from './program-identity'
 import { compactScreenText, normalizeScreenText } from './screen-text'
 
 /**
- * 永远不许操作的软件，排在“始终允许”前面。
+ * 永远不许操作的软件。在问客户之前就拦下，客户点头也没用。
  *
  * 名单只用来多拦，不用来放行：放行靠客户点头和 `program-identity.ts`。改了名字绕过名单的程序，
  * 还是要客户亲手允许才动得了。助手那边编译进去的是同一份（脚本从这里生成），改这里就够。
@@ -73,9 +73,11 @@ export const windowsBlockedNames: Readonly<Record<NamedGroup, readonly string[]>
     // 炒股、下单的客户端：点一下就是一笔钱。
     'hexin', 'xiadan', 'mainfree', 'tdxw', 'dzh', 'qmt', 'ptrade', 'futu', 'futunn', 'tigertrade', 'terminal64', 'metatrader', 'metatrader64',
     'exodus', 'electrum', 'ledger live', 'ledger wallet', 'trezor suite', 'bitcoin-qt', 'binance', 'okx', 'atomic wallet', 'wasabi',
+    'bitget', 'gate', 'huobi', 'htx', 'tonghuashun', 'eastmoney', 'mt4', 'mt5', 'terminal',
   ],
   password: [
     '1password', 'bitwarden', 'keepass', 'keepassxc', 'lastpass', 'dashlane', 'enpass', 'roboform', 'nordpass', 'proton pass', 'protonpass',
+    'padloc', 'buttercup', 'passky', 'ukey', 'usbkey', 'certmgr', 'keytool',
     'keeper', 'keeperpasswordmanager', 'authy', 'authy desktop', 'winauth', 'consent', 'logonui', 'credentialuibroker', 'credwiz', 'keymgr',
   ],
   security: [
@@ -83,32 +85,49 @@ export const windowsBlockedNames: Readonly<Record<NamedGroup, readonly string[]>
     'securityhealthhost', 'securityhealthsystray', 'sechealthui', 'msiexec', 'optionalfeatures', 'useraccountcontrolsettings', 'procexp', 'procexp64',
     'processhacker', 'systeminformer', 'autoruns', 'autoruns64', '360safe', '360tray', '360sd', 'qqpcmgr', 'qqpctray', 'hipsmain', 'hipstray',
     'kxetray', 'avp', 'avpui', 'mbam', 'pchunter', 'pchunter64', 'geek', 'revouninstaller', 'iobituninstaller',
+    'huorong', 'hrsword', 'ccleaner', 'dism++', 'winaero tweaker', 'rufus', 'diskgenius', 'partitionwizard', 'macrium', 'acronis', 'ventoy2disk',
+    'clash', 'clash verge', 'clash-verge', 'v2rayn', 'proxifier', 'openvpn-gui', 'wireguard', 'tailscale-ipn',
   ],
   terminal: [
     'cmd', 'powershell', 'powershell_ise', 'pwsh', 'wt', 'windowsterminal', 'openconsole', 'conhost', 'wsl', 'wslg', 'bash', 'sh', 'mintty',
     'git-bash', 'git-cmd', 'alacritty', 'wezterm', 'wezterm-gui', 'hyper', 'tabby', 'warp', 'putty', 'plink', 'kitty', 'xshell', 'securecrt',
     'mobaxterm', 'finalshell', 'windterm', 'electerm', 'termius', 'cmder', 'conemu', 'conemu64', 'wscript', 'cscript', 'mshta', 'rundll32',
-    'regsvr32', 'python', 'pythonw', 'py', 'node', 'ruby', 'perl', 'java', 'javaw', 'autohotkey', 'autohotkey64', 'autoit3',
+    'regsvr32', 'python', 'pythonw', 'py', 'node', 'ruby', 'perl', 'java', 'javaw', 'php', 'lua', 'rscript', 'dotnet',
+    // 按键精灵、录操作再放、流程自动化：替它点一下就等于执行一整段别人写好的动作。
+    'autohotkey', 'autohotkey64', 'autohotkeyu64', 'autoit3', 'autoit3_x64', 'quickmacro', 'qmacro', 'tinytask', 'pulover', 'macrorecorder', 'uibot', 'uibotcreator', 'shadowbot',
+    'uipath', 'uipath.studio', 'pad.console.host', 'powerautomate', 'power automate',
   ],
   'file-manager': [
     'explorer', 'startmenuexperiencehost', 'searchhost', 'searchapp', 'shellexperiencehost', 'textinputhost', 'applicationframehost',
     'totalcmd', 'totalcmd64', 'doublecmd', 'xyplorer', 'dopus', 'onecommander', 'files', 'freecommander', 'qdir', 'everything', 'listary',
-    'utools', 'quicker', 'wox', 'flow.launcher', 'powertoys', 'powertoys.powerlauncher', 'launchy', 'winrar', '7zfm', 'bandizip',
+    'utools', 'quicker', 'wox', 'flow.launcher', 'powertoys', 'powertoys.powerlauncher', 'launchy', 'winrar', '7zfm', 'bandizip', '360zip', 'haozip', 'peazip', 'winscp', 'filezilla',
+    'steam', 'steamwebhelper', 'epicgameslauncher', 'wegame', 'winstore.app',
   ],
   'code-runner': [
     'code', 'code - insiders', 'cursor', 'windsurf', 'trae', 'trae cn', 'kiro', 'zed', 'devenv', 'rider64', 'idea64', 'pycharm64', 'webstorm64',
     'goland64', 'clion64', 'phpstorm64', 'rustrover64', 'datagrip64', 'studio64', 'eclipse', 'sublime_text', 'notepad++', 'atom', 'hbuilderx',
-    'wechatdevtools', 'codex', 'claude', 'chatgpt', 'opencode', 'workbuddy', 'antigravity', 'gemini', 'docker desktop', 'navicat', 'dbeaver',
+    'wechatdevtools', 'codex', 'claude', 'chatgpt', 'opencode', 'workbuddy', 'antigravity', 'gemini', 'docker desktop',
+    'qoder', 'codebuddy', 'codebuddy cn', 'deveco64', 'deveco studio', 'unity', 'unrealeditor', 'godot', 'matlab', 'rstudio', 'spyder', 'jupyterlab', 'gvim', 'emacs', 'nvim-qt',
+    'postman', 'apifox', 'apipost', 'insomnia', 'github desktop', 'sourcetree', 'gitkraken', 'tortoisegitproc',
+    // 聊天类的 AI 软件自己也会操控电脑、执行命令。
+    'doubao', 'kimi', 'copilot', 'chatbox', 'cherry studio', 'lm studio', 'ollama app', 'ollama', 'manus', 'yuanbao', 'tongyi', 'grok',
+    // 数据库工具：一句话就能删掉整张表。
+    'navicat', 'dbeaver', 'heidisql', 'ssms', 'plsqldev', 'sqldeveloper', 'mysqlworkbench', 'pgadmin4', 'sqlyog', 'beekeeper-studio', 'redisinsight', 'mongodbcompass',
   ],
   'remote-screen': [
     'mstsc', 'msrdc', 'msrdcw', 'windowsapp', 'todesk', 'sunloginclient', 'awesun', 'anydesk', 'teamviewer', 'rustdesk', 'parsecd', 'vncviewer',
     'tvnviewer', 'nxplayer', 'gameviewer', 'uuremote', 'moonlight', 'vmware', 'vmplayer', 'vmconnect', 'virtualbox', 'virtualboxvm', 'qemu-system-x86_64',
-    'windowssandbox', 'windowssandboxclient', 'wfica32', 'dnplayer', 'ldplayer', 'mumuplayer', 'mumunxdevice', 'nox', 'bluestacks', 'hd-player',
+    'windowssandbox', 'windowssandboxclient', 'wfica32', 'cdviewer', 'vmware-view', 'horizon-client', 'omnissa horizon client', 'raylink', 'gotohttp', 'ultraviewer', 'supremo',
+    'splashtop', 'strwinclt', 'dameware', 'radmin', 'ammyy', 'aweray_remote', 'oray', 'remotely', 'chrome remote desktop', 'memu', 'androidemulator', 'genymotion', 'phoneexperiencehost', 'dnplayer', 'ldplayer', 'mumuplayer', 'mumunxdevice', 'nox', 'bluestacks', 'hd-player',
     'scrcpy', 'wsaclient',
   ],
   browser: [
     'chrome', 'msedge', 'firefox', 'opera', 'brave', 'vivaldi', 'iexplore', '360se', '360chrome', '360chromex', 'qqbrowser', 'sogouexplorer',
     'liebao', '2345explorer', 'maxthon', 'ucbrowser', 'quark', 'arc', 'comet', 'dia', 'zen', 'tor',
+    'google chrome', 'microsoft edge', 'mozilla firefox', 'chromium', 'thorium', 'cent', 'centbrowser', 'catsxp', 'iridium', 'epic', 'browser', 'yandex', 'whale', 'slimjet', 'falkon', 'midori', 'otter-browser', 'k-meleon', 'mercury', 'helium',
+    'waterfox', 'librewolf', 'palemoon', 'seamonkey', 'floorp', 'basilisk', 'mullvadbrowser', 'orion', 'min', 'sidekick', 'wavebox', 'duckduckgo', 'chrome_proxy', 'msedge_proxy',
+    'msedgewebview2', '115chrome', '115browser', 'slbrowser', 'huaweibrowser', 'theworld', 'twchrome', 'cocbrowser', 'baidubrowser', 'sogoubrowser', 'xbrowser', 'adspower', 'sunbrowser',
+    'atlas', 'fellou', 'tabbit', 'strawberry',
   ],
 }
 
@@ -147,10 +166,22 @@ export const macBlockedBundleIds: Readonly<Record<NamedGroup, readonly string[]>
 }
 
 /** 名字、公司、签名里带这些字的，银行和支付客户端几百家，一个个列不完。 */
-const publisherWords: ReadonlyArray<{ readonly group: 'payment' | 'password' | 'security', readonly words: readonly string[] }> = [
-  { group: 'payment', words: ['银行', '网银', '银联', '支付宝', '支付', '收银', '钱包', '证券', '期货', '股票', 'bank', 'alipay', 'unionpay', 'wallet'] },
-  { group: 'password', words: ['密码管理', '密码本', 'password manager', 'passwordmanager', 'authenticator'] },
-  { group: 'security', words: ['杀毒', '安全卫士', '电脑管家', 'antivirus', 'uninstall', '卸载'] },
+const publisherWords: ReadonlyArray<{ readonly group: 'payment' | 'password' | 'security' | 'terminal' | 'remote-screen' | 'browser', readonly words: readonly string[] }> = [
+  {
+    group: 'payment',
+    words: [
+      '银行', '网银', '银联', '支付宝', '支付', '收银', '钱包', '证券', '期货', '股票', '基金', '外汇', '交易所', '数字货币', '比特币', '彩票', '电子税务', '税务局',
+      'bank', 'alipay', 'unionpay', 'wallet', 'securities', 'brokerage', 'crypto', 'bitcoin', 'metatrader',
+    ],
+  },
+  {
+    group: 'password',
+    words: ['密码管理', '密码本', '身份验证器', '数字证书', '证书助手', '电子签章', '网银盾', '令牌', 'password manager', 'passwordmanager', 'authenticator', 'usbkey', 'ukey'],
+  },
+  { group: 'security', words: ['杀毒', '安全卫士', '电脑管家', '防火墙', '加速器', 'antivirus', 'firewall', 'uninstall', '卸载'] },
+  { group: 'terminal', words: ['按键精灵', '自动点击', '自动化机器人', 'autohotkey', 'macro recorder', 'autoclick', 'auto clicker'] },
+  { group: 'remote-screen', words: ['远程控制', '远程桌面', '远程协助', '虚拟机', '模拟器', 'remote desktop', 'remote control', 'virtual machine', 'emulator'] },
+  { group: 'browser', words: ['浏览器', 'browser', 'chromium'] },
 ]
 
 /** 别的程序开出来的命令行窗口，进程名写的是那个程序自己，只有窗口种类说得出它是命令行。 */
@@ -168,6 +199,8 @@ const windowClassGroups: Readonly<Record<string, BlockedProgramGroup>> = {
   shell_traywnd: 'file-manager',
   cabinetwclass: 'file-manager',
   credential_dialog_xaml_host: 'password',
+  mozillawindowclass: 'browser',
+  ieframe: 'browser',
 }
 
 /** Windows 文件夹里的程序一律不许，只放行这几个。多数系统工具都在那里，列放行的比列禁止的稳。 */
@@ -188,6 +221,16 @@ function programName(value: string | null): string {
   return name.replace(/\.(exe|com|scr|dll|mui)$/, '').replace(/\.exe$/, '')
 }
 
+/** 名字后面的版本号、位数、“便携版”、“副本”：`chrome_131.0.6778`、`firefox-portable`、`python312`。名单里只写光名字。 */
+const nameSuffix = /(?:[\s_.-]*(?:v?\d+(?:[._]\d+)+|v\d+|\d{2,}|x64|x86|win32|win64|amd64|arm64|portable|beta|dev|canary|nightly|stable)|[\s_.-]+\d+|\s*\([^)]*\)|\s*-?\s*(?:副本|copy))$/
+
+/** 光名字也比一遍。原来的写法在前面：名单里有 `terminal64`、`7zfm` 这种数字就是名字的。 */
+function nameVariants(name: string): readonly string[] {
+  const variants = [name]
+  for (let rest = name.replace(nameSuffix, ''); rest && rest !== variants.at(-1); rest = rest.replace(nameSuffix, '')) variants.push(rest)
+  return variants
+}
+
 const nameGroups: ReadonlyMap<string, NamedGroup> = new Map((Object.keys(windowsBlockedNames) as NamedGroup[])
   .flatMap((group) => windowsBlockedNames[group].map((name) => [name, group] as const)))
 
@@ -195,7 +238,7 @@ function classifyWindowsProgram(facts: BlockedProgramFacts): BlockedProgramGroup
   const path = normalizeWindowsProgramPath(facts.executablePath)
   if (!path) return 'unknown'
   const names = [programName(path), programName(facts.originalName), programName(facts.productName), programName(facts.description)]
-  for (const name of names) {
+  for (const name of names.flatMap(nameVariants)) {
     const group = nameGroups.get(name)
     if (group) return group
   }

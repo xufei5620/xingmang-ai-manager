@@ -43,6 +43,22 @@ describe('programs that are never operated on Windows', () => {
     expect(windows({ description: 'My Password Manager' })?.kind).toBe('sign-in')
   })
 
+  it('knows a listed name with a version, a bit width or "portable" behind it', () => {
+    const named = (name: string) => windows({ executablePath: `D:\\Tools\\${name}.exe`, originalName: null, productName: null, description: null })?.group
+    for (const name of ['chrome_131.0.6778', 'chrome-131', 'chrome131', 'Chrome (2)', 'chrome - 副本', 'chrome - Copy (3)', 'firefox-portable', 'FirefoxPortable', 'msedge.v130', 'brave_x64']) expect(named(name), name).toBe('browser')
+    expect(named('python312')).toBe('terminal')
+    expect(named('ToDesk_4.7.2.1_x64')).toBe('remote-screen')
+    for (const name of ['stock2024', 'erp-client_v3.2', 'orders']) expect(named(name), name).toBeUndefined()
+  })
+
+  it('knows a browser, a recorder or a remote screen it has never heard of by what it calls itself', () => {
+    expect(windows({ productName: '某某极速浏览器' })?.group).toBe('browser')
+    expect(windows({ description: 'Sample Web Browser' })?.group).toBe('browser')
+    expect(windows({ description: '鼠标自动点击工具' })?.group).toBe('terminal')
+    expect(windows({ productName: '某某远程协助' })?.group).toBe('remote-screen')
+    expect(windows({ windowClass: 'MozillaWindowClass' })?.group).toBe('browser')
+  })
+
   it('blocks a console window whatever program opened it', () => {
     for (const windowClass of ['ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS', 'wndclass_desked_gsk']) {
       expect(windows({ windowClass })?.group, windowClass).toBe('terminal')

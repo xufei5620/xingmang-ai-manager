@@ -117,20 +117,20 @@ export async function startAgentProcess(options: AgentProcessOptions): Promise<A
     if (loss && started && !closing) options.onGone(loss)
   }
 
-  function send(command: AgentCommand, resolve: PendingRequest['resolve'], reject: PendingRequest['reject']): PendingRequest {
+  /** `register` 先记下是哪一条在等，再写出去：回答可能当场就到。 */
+  function send(command: AgentCommand, register: (pending: PendingRequest) => void, resolve: PendingRequest['resolve'], reject: PendingRequest['reject']): void {
     const id = `cu-${seq += 1}`
     const request = buildAgentRequest(command, seq, id)
     const line = encodeAgentRequest(request)
     const limit = command.op === 'abort' ? abortMs : requestMs
-    const pending = { seq, id, op: command.op, resolve, reject, timer: setTimeout(() => end('stalled'), limit ?? request.timeoutMs) }
+    register({ seq, id, op: command.op, resolve, reject, timer: setTimeout(() => end('stalled'), limit ?? request.timeoutMs) })
     child.stdin?.write(line)
-    return pending
   }
 
   function sendRequest(command: AgentCommand): Promise<AgentPayload> {
     if (ended) return Promise.reject(new AgentError('agent_gone'))
     if (current || aborting) return Promise.reject(new AgentError('busy'))
-    return new Promise((resolve, reject) => { current = send(command, resolve, reject) })
+    return new Promise((resolve, reject) => { send(command, (pending) => { current = pending }, resolve, reject) })
   }
 
   function abort(): Promise<void> {
@@ -147,7 +147,7 @@ export async function startAgentProcess(options: AgentProcessOptions): Promise<A
         const { resolve: first } = aborting
         aborting = { ...aborting, resolve: (payload) => { first(payload); resolve() } }
       } else {
-        aborting = send({ op: 'abort', params: {} }, () => resolve(), () => resolve())
+        send({ op: 'abort', params: {} }, (pending) => { aborting = pending }, () => resolve(), () => resolve())
       }
     })
   }

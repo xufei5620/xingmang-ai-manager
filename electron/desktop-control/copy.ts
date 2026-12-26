@@ -21,7 +21,7 @@ const blockedGroups: Partial<Readonly<Record<BlockedProgramGroup, string>>> = {
   'remote-screen': '远程桌面和虚拟机里看不清是什么，始终不许操作。',
   self: '不能操作星芒自己。',
   unknown: '认不出这是什么软件，不能操作。',
-  browser: '现在还不能操作浏览器。',
+  browser: '里面是网页，现在还不能操作。',
 }
 
 export function describeBlocked(kind: DesktopBlockedAppKind, code: AgentFailureCode, group?: BlockedProgramGroup): string {
@@ -56,10 +56,6 @@ export const customerCopy = {
   restartFailed: '请先退出星芒，再像平时那样打开。',
 } as const
 
-export function describeTask(providerName: string, task: string): string {
-  return `${providerName} 说：${task.replace(/[。．.]+$/, '')}。`
-}
-
 export const providerCopy = {
   off: '客户没有打开电脑操控。不要再试，告诉客户可以在设置里打开。',
   unattended: '这一轮不是客户在电脑前发起的，不能操控电脑。',
@@ -88,6 +84,7 @@ const recoverable: Partial<Readonly<Record<AgentFailureCode, string>>> = {
   control_gone: '那个控件不在了，先用 desktop_look 重新看。',
   control_changed: '要点的东西跟刚才不一样了，没有点。先用 desktop_look 重新看。',
   control_disabled: '那个控件现在是灰的，点不了。',
+  line_break: '这个框写不进换行，没有填。去掉换行，或者换一个能写好几行的框。',
   needs_confirmation: '这一步要客户点头，没有做。',
   capture_failed: '没有截到图，改用控件列表。',
   input_rejected: '软件没有接收这一步。',

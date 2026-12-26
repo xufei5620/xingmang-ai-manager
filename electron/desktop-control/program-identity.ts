@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 
 /**
- * 一个软件是谁。客户点的“始终允许”按它记：程序的位置加签名，Mac 上是 Bundle ID 加签名。
- * 名字、窗口标题谁都能随便写，不参与。
+ * 一个软件是谁。客户点的“允许一次”认的就是它：程序的位置加签名，Mac 上是 Bundle ID 加签名。
+ * 名字、窗口标题谁都能随便写，不参与。签名没有验过的当没有签名，只认文件的校验值。
  */
 export interface ProgramIdentity {
   /** 给界面和 AI 用的编号，看不出位置。 */
@@ -10,7 +10,7 @@ export interface ProgramIdentity {
   readonly platform: 'win32' | 'darwin'
   readonly program: string
   readonly signer: string | null
-  /** 没有签名的才有：程序文件的校验值，换了文件就不是它了。 */
+  /** 没有签名、签名没验过的才有：程序文件的校验值，换了文件就不是它了。 */
   readonly digest: string | null
 }
 
@@ -19,6 +19,7 @@ export interface ProgramFacts {
   readonly executablePath: string
   readonly bundleId: string | null
   readonly signer: string | null
+  readonly signatureTrusted: boolean
   readonly digest: string | null
 }
 
@@ -49,7 +50,8 @@ export function normalizeWindowsProgramPath(value: string): string | null {
 }
 
 export function buildProgramIdentity(facts: ProgramFacts): ProgramIdentity | null {
-  const signer = facts.signer?.trim() || null
+  // 签名里的名字谁都能照着写一个。系统验过这份签名有效、可信，名字才算数。
+  const signer = (facts.signatureTrusted && facts.signer?.trim()) || null
   const digest = signer ? null : facts.digest
   if (!signer && (digest === null || !digestPattern.test(digest))) return null
   let program: string | null
@@ -63,23 +65,4 @@ export function buildProgramIdentity(facts: ProgramFacts): ProgramIdentity | nul
   if (!program) return null
   const id = createHash('sha256').update(JSON.stringify([facts.platform, program, signer ?? digest])).digest('hex')
   return { id: `app-${id.slice(0, 32)}`, platform: facts.platform, program, signer, digest }
-}
-
-export interface ProgramGrant {
-  readonly identity: ProgramIdentity
-  readonly always: boolean
-}
-
-/**
- * - `always`：客户点过始终允许，还是同一个程序。
- * - `ask`：在名单里，每次问。
- * - `changed`：位置对得上，签名或文件换了。以前的“始终允许”不再算，当成新的来问。
- * - `none`：没在名单里。
- */
-export type ProgramGrantMatch = 'always' | 'ask' | 'changed' | 'none'
-
-export function matchProgramGrant(grants: readonly ProgramGrant[], identity: ProgramIdentity): ProgramGrantMatch {
-  const same = grants.find((grant) => grant.identity.id === identity.id)
-  if (same) return same.always ? 'always' : 'ask'
-  return grants.some(({ identity: known }) => known.platform === identity.platform && known.program === identity.program) ? 'changed' : 'none'
 }

@@ -8,8 +8,8 @@ import { compactScreenText, normalizeScreenText } from './screen-text'
 type ScreenKind = Extract<DesktopBlockedAppKind, 'payment' | 'sign-in'>
 
 const chineseWords: ReadonlyArray<{ readonly kind: ScreenKind, readonly words: readonly string[] }> = [
-  { kind: 'payment', words: ['支付', '收银台', '网银', '转账', '银行卡', '付款码', '提现', '数字人民币'] },
-  { kind: 'sign-in', words: ['登录', '登入', '密码', '验证码', '口令', '动态码', '助记词', '私钥', '恢复短语', '人脸识别', '实名认证'] },
+  { kind: 'payment', words: ['支付', '收银台', '网银', '转账', '转帐', '银行卡', '付款码', '提现', '数字人民币'] },
+  { kind: 'sign-in', words: ['登录', '登入', '密码', '验证码', '口令', '动态码', '安全码', '识别码', '通行码', '助记词', '私钥', '恢复短语', '人脸识别', '实名认证'] },
 ]
 
 /** 英文按整个词认：designing 里有 signin，不能算。 */

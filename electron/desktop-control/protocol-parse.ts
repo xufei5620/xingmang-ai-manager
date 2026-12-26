@@ -95,6 +95,7 @@ function owner(value: unknown): AgentWindowOwner | null {
 
 function windowFacts(value: unknown): AgentWindow {
   const found = record(value, '窗口')
+  const signatureTrusted = flag(found.signatureTrusted, '签名')
   const { nameLength, pathLength, titleLength } = agentPayloadLimits
   return {
     windowId: matching(found.windowId, windowIdPattern, '窗口编号'),
@@ -102,7 +103,8 @@ function windowFacts(value: unknown): AgentWindow {
     processStartedAt: matching(found.processStartedAt, startedAtPattern, '启动时刻'),
     executablePath: requiredText(found.executablePath, pathLength, '程序位置'),
     bundleId: optionalText(found.bundleId, nameLength, 'Bundle ID'),
-    signer: optionalText(found.signer, titleLength, '签名'),
+    signer: signatureTrusted ? requiredText(found.signer, titleLength, '签名') : optionalText(found.signer, titleLength, '签名'),
+    signatureTrusted,
     digest: found.digest === null ? null : matching(found.digest, digestPattern, '校验值'),
     originalName: optionalText(found.originalName, nameLength, '程序名'),
     productName: optionalText(found.productName, nameLength, '程序名'),

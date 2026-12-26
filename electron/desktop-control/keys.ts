@@ -18,7 +18,7 @@ export type DesktopKeyEffect =
   | 'press'
   /** 回车：聊天框里是发出去，弹窗里是点“确定”，跟光标停在哪没有必然关系。 */
   | 'submit'
-  /** 在输入框里删一个字，在列表里可能是删一条。 */
+  /** 退格和删除：在输入框里删一个字，在列表里可能是删一条。Mac 上列表里删一条按的正是退格。 */
   | 'delete'
 
 export interface DesktopKey {
@@ -32,7 +32,7 @@ type KeyPlatform = 'win32' | 'darwin'
 const sharedKeys: Readonly<Record<string, DesktopKeyEffect>> = {
   tab: 'move', 'shift+tab': 'move', up: 'move', down: 'move', left: 'move', right: 'move', home: 'move', end: 'move', pageup: 'move', pagedown: 'move',
   'shift+up': 'move', 'shift+down': 'move', 'shift+left': 'move', 'shift+right': 'move', 'shift+home': 'move', 'shift+end': 'move',
-  backspace: 'edit', enter: 'submit', space: 'press', delete: 'delete',
+  backspace: 'delete', enter: 'submit', space: 'press', delete: 'delete',
 }
 
 const allowedKeys: Readonly<Record<KeyPlatform, ReadonlyMap<string, DesktopKeyEffect>>> = {
@@ -81,6 +81,16 @@ export function resolveDesktopKey(value: string, platform: KeyPlatform): Desktop
   const keys = [...modifierOrder.filter((name) => modifiers.has(name)), key].join('+')
   const effect = allowedKeys[platform].get(keys)
   return effect ? { keys, effect } : null
+}
+
+const keyLabels: Readonly<Record<string, string>> = {
+  enter: '回车', space: '空格', delete: '删除键', backspace: '退格键', f2: ' F2 ', z: '“撤销”', y: '“重做”', s: '“保存”',
+}
+
+/** 问客户时怎么叫这个键。 */
+export function describeDesktopKey({ keys }: DesktopKey): string {
+  if (keys === 'shift+cmd+z') return '“重做”'
+  return keyLabels[keys.split('+').at(-1) ?? ''] ?? '这个键'
 }
 
 export function listDesktopKeys(platform: KeyPlatform): readonly string[] {

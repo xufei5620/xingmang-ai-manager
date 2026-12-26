@@ -3,15 +3,10 @@ import type { UiResult, UiUnsubscribe } from './common'
 /**
  * 电脑操控：客户允许以后，AI 在这台电脑上看指定软件的窗口、点按钮、填字。
  *
- * 界面能做的只有：开关、管允许的软件、回答“允不允许操作这个软件”、停下来。
+ * 界面能做的只有：开关、回答“允不允许操作这个软件”、停下来。每次都要重新允许，没有“以后都允许”。
  * “提交、删除前确认”只能在盖在桌面上的操作条里点，不在这份接口里：主界面里还有别的内容，
  * 这一下不经过它。做法见 docs/1.0/20-desktop-control.md。
  */
-
-/** 每次都要客户点头的动作，不受“始终允许”影响。认不出点的是什么时也问，写 `unrecognized`。付款不在里面：付款一律请客户自己点。 */
-export const DESKTOP_CONFIRMATION_KINDS = ['submit', 'delete', 'unrecognized'] as const
-
-export type DesktopConfirmationKind = (typeof DESKTOP_CONFIRMATION_KINDS)[number]
 
 /** 始终禁止的几类：付款，登录和密码，系统设置和终端这些。画面按它写那句原因，更细的话由主进程放在 `message` 里。 */
 export const DESKTOP_BLOCKED_APP_KINDS = ['payment', 'sign-in', 'system'] as const
@@ -22,7 +17,8 @@ export const DESKTOP_SYSTEM_PERMISSIONS = ['accessibility', 'screenRecording'] a
 
 export type DesktopSystemPermission = (typeof DESKTOP_SYSTEM_PERMISSIONS)[number]
 
-export const DESKTOP_REQUEST_ANSWERS = ['allow-once', 'allow-always', 'refuse'] as const
+/** 按钮就两个：“允许一次”和“拒绝”。允许的是操作这一个软件这一次：停了、换了软件、下一条消息都重新问。 */
+export const DESKTOP_REQUEST_ANSWERS = ['allow-once', 'refuse'] as const
 
 export type DesktopRequestAnswer = (typeof DESKTOP_REQUEST_ANSWERS)[number]
 
@@ -30,8 +26,6 @@ export type DesktopControlErrorCode =
   | 'DESKTOP_CONTROL_OFF'
   /** 这台电脑、这个系统上用不了，或者暂时停用了。 */
   | 'DESKTOP_CONTROL_UNSUPPORTED'
-  | 'DESKTOP_APP_NOT_FOUND'
-  | 'DESKTOP_APP_BLOCKED'
   /** 已经回答过、过了 10 分钟，或者这一轮已经停了。 */
   | 'DESKTOP_REQUEST_EXPIRED'
   | 'DESKTOP_OPERATION_NOT_FOUND'
@@ -44,13 +38,6 @@ export interface DesktopApp {
   readonly name: string
   /** 图标，`data:image/png` 地址，没有就由画面画一个默认的。 */
   readonly iconUrl?: string
-}
-
-export interface DesktopAllowedApp extends DesktopApp {
-  /** true 是始终允许，false 是每次询问。 */
-  readonly always: boolean
-  /** 程序跟允许时不一样了（换了签名，或者没签名的程序更新了）：已改回每次询问，等客户再选一次。 */
-  readonly changed?: true
 }
 
 export type DesktopControlState =
@@ -67,11 +54,13 @@ export type DesktopControlState =
 
 export interface DesktopControlSettings {
   readonly state: DesktopControlState
-  readonly allowedApps: readonly DesktopAllowedApp[]
-  /** 正开着、还能加的软件，不含始终禁止的那几类。 */
-  readonly addableApps: readonly DesktopApp[]
   readonly pauseOnInput: boolean
+  /** 这个账号在这台电脑上打开过没有。没打开过的，打开之前先让客户看一遍 `DESKTOP_CONTROL_NOTICE`。 */
+  readonly openedBefore: boolean
 }
+
+/** 第一次打开时写明，设置里也一直写着。 */
+export const DESKTOP_CONTROL_NOTICE = '操作时看到的窗口内容会发给正在对话的 AI。Claude、Codex 会在这台电脑上保存对话记录，里面有窗口的截图。' as const
 
 /** 做到第几项。是 AI 自己报的数，只用来显示。没报过总数就整个不给。 */
 export interface DesktopOperationProgress {
@@ -108,7 +97,10 @@ interface DesktopActivityBase {
 }
 
 export type DesktopControlActivity =
-  /** 等客户回答允不允许。`task` 是 AI 说的要做什么，前面已经写明是谁说的。 */
+  /**
+   * 等客户回答允不允许，放在输入框的位置，不是弹窗。三行：标题“操作‘进销存’”用 `app.name`；
+   * “AI 说明：录入 40 笔出库单”后半句用 `task`，那是 AI 自己写的，前面必须写明；最后一行“操作时会占用鼠标和键盘”。
+   */
   | DesktopActivityBase & { readonly kind: 'request', readonly requestId: string, readonly task: string, readonly expiresAt: string }
   | DesktopActivityBase & { readonly kind: 'refused', readonly requestId: string }
   | DesktopActivityBase & {
@@ -139,15 +131,6 @@ export type DesktopControlActivity =
 export type DesktopControlEvent =
   | { readonly type: 'settings-changed', readonly sessionRevision: number, readonly settings: DesktopControlSettings }
   | { readonly type: 'activity-changed', readonly sessionRevision: number, readonly activity: DesktopControlActivity }
-
-export interface DesktopAppRefInput {
-  readonly appId: string
-}
-
-export interface DesktopSetAppPermissionInput {
-  readonly appId: string
-  readonly always: boolean
-}
 
 export interface DesktopSetPauseOnInputInput {
   readonly enabled: boolean
@@ -181,9 +164,6 @@ export interface DesktopControlService {
   restartNormally(): Promise<UiResult<null, DesktopControlErrorCode>>
   /** Mac 上打开系统设置里对应的那一页。 */
   openPermission(input: DesktopOpenPermissionInput): Promise<UiResult<null, DesktopControlErrorCode>>
-  addApp(input: DesktopAppRefInput): Promise<UiResult<DesktopControlSettings, DesktopControlErrorCode>>
-  removeApp(input: DesktopAppRefInput): Promise<UiResult<DesktopControlSettings, DesktopControlErrorCode>>
-  setAppPermission(input: DesktopSetAppPermissionInput): Promise<UiResult<DesktopControlSettings, DesktopControlErrorCode>>
   setPauseOnInput(input: DesktopSetPauseOnInputInput): Promise<UiResult<DesktopControlSettings, DesktopControlErrorCode>>
   /** 打开一条对话时取一次它最近的那一件，之后跟事件走。没用过给 null。 */
   getActivity(input: DesktopGetActivityInput): Promise<UiResult<DesktopControlActivity | null, DesktopControlErrorCode>>

@@ -104,6 +104,10 @@ export type AgentCommand =
     readonly params: { readonly at: AgentPlace, readonly count: 1 | 2, readonly expect: AgentExpectation | null, readonly confirmed: AgentConfirmation | null }
   }
   | {
+    /**
+     * `text` 里只会有文字和换行。带换行的只会写给 `document`，助手要用系统的写入接口一次写进去；写不进去回
+     * `line_break`，一个字都不写。换行绝不能变成敲回车：聊天框里那就是发出去了。
+     */
     readonly op: 'type_text'
     readonly target: AgentTarget
     readonly params: {
@@ -149,6 +153,8 @@ export const agentFailureCodes = [
   'control_disabled',
   /** 这个动作要客户点头，请求里没带。 */
   'needs_confirmation',
+  /** 要填的字里有换行，这个框不能直接写进去。 */
+  'line_break',
   'blocked_app',
   'blocked_title',
   /** 点下去是付款。客户点过头也不替他点。 */
@@ -170,7 +176,7 @@ export type AgentFailureCode = (typeof agentFailureCodes)[number]
 
 /**
  * 控件的种类就这几样，助手把系统里的几十种归进来，归不进来的写 `custom`。
- * `document` 只给能写字的正文；只读的、画出来的一整块是 `container`，那里面到底有什么读不出来。
+ * `document` 只给能写好几行字的正文，拿不准能不能换行的归 `edit`；只读的、画出来的一整块是 `container`，那里面到底有什么读不出来。
  */
 export const agentControlRoles = [
   'button', 'split-button', 'menu-item', 'link', 'check-box', 'radio-button', 'combo-box', 'edit', 'password', 'document', 'list-item', 'data-item', 'cell', 'tab',
@@ -189,7 +195,12 @@ export interface AgentWindow {
   readonly executablePath: string
   readonly bundleId: string | null
   readonly signer: string | null
-  /** 没有签名的程序才算，64 位小写十六进制。 */
+  /**
+   * 签名验过没有：用系统自己的办法验，有效、可信、文件没改过，才写 true。没签名、验不过、过期说不清、
+   * 要上网才能查的，一律 false。`signer` 只是证书上写的名字，不能拿来认人。
+   */
+  readonly signatureTrusted: boolean
+  /** 程序文件的 SHA-256，64 位小写十六进制。`signatureTrusted` 是 false 时必须给，算不出来给 null，那就不许操作。 */
   readonly digest: string | null
   readonly originalName: string | null
   readonly productName: string | null
@@ -198,7 +209,7 @@ export interface AgentWindow {
   readonly windowClass: string
   readonly title: string
   readonly bounds: AgentRect
-  /** 读不出来给 null，当成有管理员权限处理。 */
+  /** 读不出来给 null，当成有管理员权限处理。弹出来的小窗口也各自报自己的。 */
   readonly elevated: boolean | null
 }
 
@@ -230,15 +241,15 @@ export interface AgentObservation {
   /** 问了位置时，那个位置最上面是谁。 */
   readonly owner: AgentWindowOwner | null
   readonly session: AgentSession
-  /** 窗口里有没有看得见的密码框。读不出来给 null，当成有。 */
+  /** 窗口里有没有看得见的密码框，连弹出来的小窗口一起找。有一处读不出来就给 null，当成有。 */
   readonly passwordVisible: boolean | null
   readonly fileDialog: boolean
   readonly minimized: boolean
-  /** 窗口里是网页时的地址。 */
+  /** 窗口里、弹出来的小窗口里有网页时的地址，嵌在普通软件里的也算。第一版只要有就不操作。 */
   readonly webAddress: string | null
   readonly control: AgentControl | null
   readonly focused: AgentControl | null
-  /** 跟要点的控件同一个弹窗里的字，用来分清“确定”是确定什么。 */
+  /** 跟要点的控件同一个弹窗里的说明文字，用来分清“确定”是确定什么。不带按钮自己的名字。 */
   readonly dialogText: string | null
 }
 

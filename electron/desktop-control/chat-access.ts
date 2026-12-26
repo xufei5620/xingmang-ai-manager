@@ -69,6 +69,11 @@ export interface ClaudeDesktopLaunch {
   readonly mcpConfig: Readonly<Record<string, unknown>>
   /** 加进临时设置文件的 `permissions.allow`：客户点头在操作条上，不用每一步再弹一次。 */
   readonly allowedTools: readonly string[]
+  /**
+   * 加进 `permissions.deny`，同时用 `--disallowedTools` 拿掉：屏幕上的一句话能让 AI 把看到的内容搜出去、
+   * 写进网址里带出去。
+   */
+  readonly deniedTools: readonly string[]
   /** 加进临时设置文件的 `env`。 */
   readonly env: Readonly<Record<string, string>>
   readonly args: readonly string[]
@@ -78,6 +83,7 @@ export function buildClaudeDesktopLaunch({ url, token }: Pick<DesktopChatAccess,
   return {
     mcpConfig: { mcpServers: { [desktopToolServerName]: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } },
     allowedTools: [`mcp__${desktopToolServerName}`],
+    deniedTools: ['WebSearch', 'WebFetch'],
     env: { MCP_TOOL_TIMEOUT: String(toolTimeoutSeconds * 1_000) },
     args: desktopControlChoices.keepConversationRecords ? [] : ['--no-session-persistence'],
   }
@@ -93,6 +99,8 @@ export function buildCodexDesktopLaunch({ url, token }: Pick<DesktopChatAccess, 
   const server = `mcp_servers.${desktopToolServerName}`
   return {
     overrides: [
+      // 同上，不让它把看到的内容带出去。客户配置里多半写着 "live"，这里盖过去。
+      'web_search="disabled"',
       `${server}.url=${JSON.stringify(url)}`,
       `${server}.bearer_token_env_var=${JSON.stringify(desktopCodexTokenVariable)}`,
       `${server}.tool_timeout_sec=${toolTimeoutSeconds}`,

@@ -13,7 +13,7 @@ describe('desktop agent requests', () => {
   const typing: AgentCommand = {
     op: 'type_text',
     target: { windowId: '1001', processId: 4200, processStartedAt: '1', program: 'd:\\inventory\\inventory.exe', signer: 'CN=Sample', digest: null },
-    params: { at: { snapshotId: 's1', ref: 'e3' }, text: '第一行\n第二行', replace: false, expect: { role: 'edit', name: '备注' }, confirmed: null },
+    params: { at: { snapshotId: 's1', ref: 'e3' }, text: '第一行\n第二行', replace: false, expect: { role: 'document', name: '正文' }, confirmed: null },
   }
 
   it('writes one line per request and carries its own time limit', () => {
@@ -63,6 +63,8 @@ describe('desktop agent answers', () => {
     expect(answer('observe', { ...observation(), control: { ...control(), role: 'secret-box' } })).toBeNull()
     expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), windowId: '-1' } })).toBeNull()
     expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), elevated: 'no' } })).toBeNull()
+    expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), signer: null, signatureTrusted: true } })).toBeNull()
+    expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), signatureTrusted: undefined } })).toBeNull()
     expect(answer('inspect_tree', { kind: 'tree', snapshotId: 's1', nodes: Array.from({ length: 801 }, () => control()), truncated: true })).toBeNull()
     for (const line of ['', 'null', '[]', '{', '{"event":"customer_input"}', '{"seq":7,"id":"cu-7","ok":false,"code":"whatever"}']) {
       expect(parseAgentMessage(line, () => 'click'), line).toBeNull()

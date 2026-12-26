@@ -47,6 +47,7 @@ describe('checkTarget', () => {
     expect(withWindow({ processId: 4201 })).toMatchObject({ code: 'target_gone' })
     expect(withWindow({ processStartedAt: '133700000000000001' })).toMatchObject({ code: 'target_changed' })
     expect(withWindow({ signer: 'CN=Someone Else' })).toMatchObject({ code: 'target_changed' })
+    expect(withWindow({ signatureTrusted: false, digest: 'a'.repeat(64) })).toMatchObject({ code: 'target_changed' })
     expect(withWindow({ executablePath: 'D:\\Inventory\\other.exe' })).toMatchObject({ code: 'target_changed' })
   })
 
@@ -72,6 +73,15 @@ describe('checkTarget', () => {
     expect(popup({ title: '请输入密码' })).toMatchObject({ code: 'blocked_title', blocked: 'sign-in' })
     expect(popup({ windowClass: 'wndclass_desked_gsk' })).toMatchObject({ code: 'blocked_app', group: 'terminal' })
     expect(popup({ processId: 9 })).toMatchObject({ code: 'target_covered' })
+    expect(popup({ elevated: true })).toMatchObject({ code: 'blocked_elevated' })
+    expect(popup({ elevated: null })).toMatchObject({ code: 'blocked_elevated' })
+  })
+
+  it('stops as soon as there is any web page, whatever the program is called', () => {
+    for (const webAddress of ['https://erp.example.com/orders', 'http://127.0.0.1:8080/', 'app://main/index.html', 'about:blank', '']) {
+      expect(check({ webAddress }, { type: 'look' }), webAddress).toMatchObject({ ok: false, blocked: 'system' })
+    }
+    expect(check({ webAddress: 'https://erp.example.com/orders' })).toEqual({ ok: false, code: 'blocked_app', blocked: 'system', group: 'browser' })
   })
 
   it('keeps browsers out, and once they are let in still needs a readable, harmless address', () => {
