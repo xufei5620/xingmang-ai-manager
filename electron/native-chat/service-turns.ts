@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
-  <<<<<<< HEAD   ChatDomainEvent,
+  ChatDomainEvent,
   ChatDomainService,
   ChatErrorCode,
   ChatInteractiveResponseInput,
@@ -10,15 +10,6 @@ import type {
   ChatTurnStopReason,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-=======
-  ChatDomainService,
-  ChatErrorCode,
-  ChatInteractiveResponseInput,
-  ChatSendMessageInput,
-  ChatTurnStopReason,
-} from '../ui-bridge/core/chat-contract'
-import type { UiAccountLease } from '../ui-bridge/core/common'
->>>>>>> claude/project-thread-ee2hle
 import { changes, checkRoom, indexEntry, preferences, updated, type ChatRoom } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
 import type { NativeChatSupportedImageMime } from './attachments'
