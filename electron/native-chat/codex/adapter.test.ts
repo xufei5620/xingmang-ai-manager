@@ -172,8 +172,9 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(o3?.contextWindowTokens).toBe(128000)
     expect(o3?.supportsReasoningEffort).toBe(false)
 
-    // Probe must NEVER write config.toml or auth.json into CODEX_HOME
-    expect(fs.existsSync(path.join(userHome, '.codex'))).toBe(false)
+    // Probe must NEVER write config.toml or auth.json into CODEX_HOME. The
+    // directory itself has to be there, or the released Codex refuses to start.
+    expect(fs.readdirSync(path.join(userHome, '.codex'))).toEqual([])
     await guard.close()
 
     // Missing CLI -> TOOL_NOT_INSTALLED
@@ -375,6 +376,55 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(resumeBoots[1]?.activeModelProvider).toBe('legacy-relay')
 
     await guard.close()
+  })
+
+  it('says exactly which folder and files a request is about, below the home directory too, but no secrets', async () => {
+    const userHome = trackTempDir('xm-codex-home-')
+    const projectDir = path.join(userHome, 'project')
+    fs.mkdirSync(projectDir)
+    const file = path.join(projectDir, 'made.txt')
+    const { adapter, realKey } = makeAdapterForScenario({
+      userHome,
+      scenario: {
+        approvalSequence: [
+          {
+            method: 'item/commandExecution/requestApproval',
+            params: { itemId: 'c1', command: `echo sk-real-secret-upstream-key-999999 > ${file}`, cwd: projectDir },
+          },
+          {
+            method: 'item/fileChange/requestApproval', params: { itemId: 'f1', reason: null },
+            notificationsBefore: [{
+              method: 'item/started',
+              params: { item: { type: 'fileChange', id: 'f1', changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents' }] } },
+            }],
+          },
+        ],
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const approvals: Array<Extract<NativeChatGuardEvent, { type: 'approval-requested' }>> = []
+    guard.subscribe((event) => { if (event.type === 'approval-requested') approvals.push(event) })
+    const opened = await guard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    if (!opened.ok) throw new Error(opened.error.code)
+    const { nativeSessionId } = opened.data
+    await guard.sendMessage({ requestId: 'req-paths', nativeSessionId, text: 'write it' })
+    await vi.waitFor(() => expect(approvals).toHaveLength(1))
+    expect(approvals[0]).toMatchObject({ actionId: 'c1', arguments: { cwd: projectDir } })
+    expect(JSON.stringify(approvals)).not.toContain(realKey)
+    await guard.respondApproval({ nativeSessionId, approvalId: approvals[0]!.approvalId, decision: 'deny' })
+    await vi.waitFor(() => expect(approvals).toHaveLength(2))
+    expect(approvals[1]).toMatchObject({ actionId: 'f1', arguments: { changes: [{ path: file, kind: { type: 'add' } }] } })
+    expect(JSON.stringify(approvals[1])).not.toContain('the contents')
+    await guard.respondApproval({ nativeSessionId, approvalId: approvals[1]!.approvalId, decision: 'deny' })
+    await guard.close()
+  })
+
+  it('creates the Codex directory when it is missing, and leaves it empty', async () => {
+    const codexHome = path.join(trackTempDir('xm-codex-first-'), '.codex')
+    const { adapter } = makeAdapterForScenario({ codexHome, scenario: {} })
+    await adapter.readOptions({})
+    expect(fs.readdirSync(codexHome)).toEqual([])
+    await adapter.close?.()
   })
 
   it('handles all 6 approval request methods with allow-once / deny only and rejects allow-always', async () => {

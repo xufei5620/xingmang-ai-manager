@@ -31,6 +31,8 @@ export interface NativeChatPromptOptions {
 export interface NativeChatPrompts {
   add(event: PromptEvent): void
   pending(): ChatInteractiveRequest | null
+  /** The native action the card on screen is about. */
+  awaiting(): string | undefined
   respond(input: ChatInteractiveResponseInput): Promise<Response>
   close(reason?: 'completed'): void
 }
@@ -39,6 +41,7 @@ interface Entry {
   readonly nativeId: string
   readonly nativeSessionId: string
   readonly turnId?: string
+  readonly actionId?: string
   readonly request: ChatInteractiveRequest
   readonly questionIds: readonly string[]
   readonly unchanged?: () => boolean
@@ -138,6 +141,10 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     })
   }
 
+  function awaiting(): string | undefined {
+    return closed ? undefined : queue[0]?.actionId
+  }
+
   function show(): void {
     const request = pending()
     if (request) emit({ ...eventScope, type: 'interactive-request-opened', request })
@@ -176,7 +183,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     if (event.type === 'approval-requested') {
       const { approval, toolName, unchanged } = buildNativeApproval(event, options.projectPath)
       queue.push({
-        ...ref, questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),
+        ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),
         request: { ...base, kind: 'permission', toolName, approval, allowAlwaysSupported: false },
       })
     } else {
@@ -270,5 +277,5 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     }
   }
 
-  return { add, pending, respond, close }
+  return { add, pending, awaiting, respond, close }
 }

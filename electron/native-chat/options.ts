@@ -58,6 +58,8 @@ export const NATIVE_CHAT_EFFORT_DISPLAY_LABELS: Readonly<Record<string, string>>
   high: '高',
   xhigh: '极高',
   max: '最高',
+  ultra: 'Ultra',
+  persistent: '持续',
 })
 
 /** 统一思考强度中文展示文案；未收录的自定义档位保留原展示名或标识。 */

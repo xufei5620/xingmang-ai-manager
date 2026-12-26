@@ -33,6 +33,8 @@ export type NativeChatStreamResult =
 export interface NativeChatStream {
   start(): void
   accept(event: NativeChatGuardEvent): void
+  /** Marks the step the card on screen is about; undefined when no card is left. */
+  awaitApproval(actionId: string | undefined): void
   /** `unconfirmed`: nobody can tell whether the site has started on this turn. */
   finish(result: NativeChatStreamResult, unconfirmed?: boolean): void
   dispose(): void
@@ -62,6 +64,13 @@ const FLUSH_MS = 50
 const MAX_LANE_CHARS = 4 * 1024 * 1024
 const MAX_ACTIONS = 1024
 
+function markAwaiting(message: ChatMessageRecord, awaiting: boolean): ChatMessageRecord {
+  if (!message.activity) return message
+  const { awaitingApproval: _previous, ...activity } = message.activity
+  const waits = awaiting && activity.status === 'running'
+  return { ...message, activity: { ...activity, ...(waits ? { awaitingApproval: true as const } : {}) } }
+}
+
 // The service matches native sessions and request/turn IDs. They need not
 // equal the public turn ID. Only the local IDs below may reach the UI.
 export function createNativeChatStream(options: NativeChatStreamOptions): NativeChatStream {
@@ -80,6 +89,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     ? { status: 'window-only', windowTokens, reason: 'before-first-reply' }
     : { status: 'unknown', reason: 'before-first-reply' }
   let timer: ReturnType<typeof setTimeout> | undefined
+  let awaitingId: string | undefined
   let started = false
   let closed = false
   let disposed = false
@@ -205,6 +215,21 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     options.emit({ type: 'context-usage-updated', sessionRevision, conversationId, contextUsage })
   }
 
+  // Only a running step can wait for the customer. A tool may also ask first
+  // and announce the step afterwards, so remember which one it was about.
+  function awaitApproval(actionId: string | undefined): void {
+    if (actionId === awaitingId) return
+    const changed = [awaitingId, actionId]
+    awaitingId = actionId
+    for (const id of changed) {
+      const previous = id === undefined ? undefined : messages.get(`${turnId}-activity-${actions.get(id)}`)
+      if (!previous || previous.status !== 'streaming' || closed || !current()) continue
+      const message = markAwaiting(previous, id === awaitingId)
+      messages.set(message.messageId, message)
+      options.emit({ type: 'tool-activity', ...scope, message })
+    }
+  }
+
   function accept(event: NativeChatGuardEvent): void {
     if (!started || closed || receivedFinal || !current()) return
     switch (event.type) {
@@ -224,7 +249,10 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
           if (closed || !current()) return
         }
         actions.set(event.actionId, sequence)
-        const message = buildActivityMessage(event, providerId, turnId, sequence, previous?.createdAt ?? now(), previous)
+        const message = markAwaiting(
+          buildActivityMessage(event, providerId, turnId, sequence, previous?.createdAt ?? now(), previous),
+          event.actionId === awaitingId,
+        )
         messages.set(message.messageId, message)
         options.emit({ type: 'tool-activity', ...scope, message })
         return
@@ -256,7 +284,8 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     if (unconfirmed || (result.status !== 'completed' && result.reason === 'app-restarted')) progress = true
     flush()
     if (!current()) return
-    for (const [id, previous] of messages) {
+    for (const [id, open] of messages) {
+      const previous = markAwaiting(open, false)
       if (previous.status !== 'streaming' || previous.role === 'user') continue
       const activity = previous.activity
       const message: ChatMessageRecord = {
@@ -300,7 +329,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
   }
 
   return {
-    start, accept, finish, dispose, messages: () => [...messages.values()],
+    start, accept, awaitApproval, finish, dispose, messages: () => [...messages.values()],
     usage: () => contextUsage, hasProgress: () => progress,
   }
 }
