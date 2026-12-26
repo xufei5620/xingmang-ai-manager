@@ -4,6 +4,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
+import { buildWhitelistedAdapterEvent, createStreamBuffers } from './events'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
 import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
@@ -653,6 +654,22 @@ describe('native chat interactive prompts', () => {
       }
     })
 
+    it('cannot approve a patch once any of its text has been masked', () => {
+      fs.writeFileSync(path.join(root, 'b.txt'), 'b')
+      function buildMasked(input: string) {
+        const context = { getSensitiveValues: () => [], userHome: os.homedir(), logFailure: vi.fn() }
+        const event = buildWhitelistedAdapterEvent({ ...permission, toolName: 'apply_patch', arguments: { input } }, createStreamBuffers(), context)
+        if (event?.type !== 'approval-requested') throw new Error('no approval')
+        return { event, view: buildNativeApproval(event, root) }
+      }
+      for (const between of ['*** Delete File: b.txt', '*** Update File: b.txt\n@@\n-b\n+c']) {
+        const { event, view } = buildMasked(['*** Begin Patch', '*** Add File: c.txt', '+-----BEGIN PRIVATE KEY-----', between, '*** Add File: d.txt', '+-----END PRIVATE KEY-----', '*** End Patch'].join('\n'))
+        expect(JSON.stringify(event)).toContain('REDACTED')
+        expect(view).toMatchObject({ writeTargets: null, approval: { complete: false } })
+      }
+      expect(buildMasked('*** Begin Patch\n*** Add File: c.txt\n+a\n*** End Patch').view.approval.complete).toBe(true)
+    })
+
     it('can approve a search only if it is clear what is looked for', () => {
       expect(build('WebSearch', { query: '天气' }).approval).toMatchObject({ kind: 'other', complete: true, aiPurpose: '在网上搜索“天气”' })
       for (const args of [{}, { query: ' ' }, { query: '天气', upload: 'x' }]) expect(build('WebSearch', args).approval.complete).toBe(false)
@@ -679,7 +696,6 @@ describe('native chat interactive prompts', () => {
     for (const [toolName, args] of [
       ['Write', { file_path: 'settings.env', content: 'KEY=[REDACTED]\n' }],
       ['Edit', { file_path: 'package.json', old_string: '[REDACTED]', new_string: 'home = "%USERPROFILE%"' }],
-      ['apply_patch', { input: '*** Begin Patch\n*** Add File: settings.env\n+KEY=[REDACTED]\n*** End Patch' }],
     ] as const) {
       const p = fixture()
       p.add({ ...permission, toolName, arguments: args })

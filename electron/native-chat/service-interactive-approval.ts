@@ -206,10 +206,11 @@ function patchScopes(
  * The contents are shown to the customer, not taken as proof of what will be
  * written. Something that looks like a key is masked there, and that must not
  * keep them from agreeing to a file whose place is certain.
+ * A patch is left out: its text also names the files, so nothing in it may be masked.
  */
 function withoutContents(args: Record<string, unknown>): Record<string, unknown> {
   const rest = { ...args }
-  for (const key of ['content', 'old_string', 'new_string', 'input']) {
+  for (const key of ['content', 'old_string', 'new_string']) {
     const value = args[key]
     if (typeof value === 'string') rest[key] = value.replace(/\[REDACTED\]|%USERPROFILE%/gi, '')
   }
