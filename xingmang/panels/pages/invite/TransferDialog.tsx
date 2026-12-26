@@ -42,7 +42,7 @@ export function TransferDialog({ summary, balance, initialText, initialError = '
   }
 
   return (
-    <Dialog label="转入余额" width={440} className="invite-transfer" onClose={submitting ? undefined : onClose} closeOnScrim={!submitting}>
+    <Dialog label="转入余额" width={440} topPercent={23.34} className="invite-transfer" onClose={submitting ? undefined : onClose} closeOnScrim={!submitting}>
       <button type="button" className="invite-close" title="关闭 Esc" aria-label="关闭" disabled={submitting} onClick={onClose}><Icon name="x" size={19} /></button>
       <form onSubmit={(event) => void submit(event)}>
         <h2>转入余额</h2>

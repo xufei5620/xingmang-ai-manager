@@ -1,0 +1,120 @@
+/* 邀请好友。邀请图片（.invite-card 里面）的数和 invite-image.ts 画 PNG 用的是同一套，改一边要一起改另一边 */
+.invite-page { position: absolute; inset: 0; }
+
+.invite-sky {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 350px;
+  background-repeat: no-repeat;
+  /* 图宽 1240 正好铺满平时的面板，窗口再宽就跟着放大，两边不露底 */
+  background-size: auto, max(1240px, 100cqi) auto;
+  mask: linear-gradient(#000 60%, #0000 98%);
+}
+.xm-app[data-theme='dark'] .invite-sky { filter: brightness(.48) saturate(.72) contrast(1.05); }
+.invite-back { position: absolute; left: 16px; top: 15px; z-index: 8; }
+.invite-back .xm-back { height: 36px; padding: 0 13px 0 8px; border-radius: 11px; background: #ffffffeb; color: #22375a; box-shadow: 0 4px 14px #0c1a3324; }
+.invite-back .xm-back:hover { background: #fff; color: #12294d; }
+.xm-app[data-theme='dark'] .invite-back .xm-back { background: #16243de6; color: #e4ecf8; }
+.xm-app[data-theme='dark'] .invite-back .xm-back:hover { background: #1d3050; }
+
+.invite-flock { position: absolute; right: 76px; top: 24px; width: 600px; height: 230px; pointer-events: none; }
+.invite-bird { position: absolute; animation: invite-float 5.2s ease-in-out var(--bird-delay) infinite; transition: left .5s, top .5s; }
+.invite-bird img { filter: drop-shadow(0 12px 14px #0c1a3338); }
+.invite-bird.waiting img { filter: brightness(0) invert(1); opacity: .3; }
+.invite-bird.arriving { animation: invite-arrive 1.5s cubic-bezier(.2, .75, .25, 1), invite-float 5.2s ease-in-out 1.5s infinite; }
+@keyframes invite-float { 50% { translate: 0 -9px; rotate: -1.6deg; } }
+@keyframes invite-arrive { from { translate: -560px 170px; rotate: -12deg; scale: .6; } 70% { rotate: 3deg; } }
+
+.invite-header { position: absolute; left: 40px; top: 70px; color: #fff; }
+.invite-header h1 { font-size: 36px; line-height: 1.25; }
+.invite-header p { font-size: 17px; margin-top: 6px; }
+.invite-header > div { display: flex; align-items: center; gap: 10px; margin-top: 22px; }
+.invite-code { height: 48px; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 16px; border-radius: 14px; background: #ffffffeb; color: #16243d; box-shadow: 0 6px 18px #0c1a3330; }
+.invite-code small { font-size: 14px; color: #5b6a85; }
+.invite-code b { font: 600 17px var(--font); letter-spacing: .04em; user-select: text; }
+.invite-code .xm-icon-button { color: #33486a; }
+.invite-code .xm-icon-button:hover { background: #12294d14; }
+.invite-code .xm-icon-button[disabled] { opacity: .5; cursor: default; background: none; }
+.xm-app .invite-header .xm-button.invite-link { height: 48px; padding: 0 20px; border-radius: 14px; font-size: 15px; background: linear-gradient(180deg, #1d3f72, #12294d); color: #fff; box-shadow: 0 6px 18px #0c1a3340; }
+.xm-app .invite-header .xm-button.invite-link:hover:not([disabled]) { background: linear-gradient(180deg, #24497f, #17325c); }
+.xm-app .invite-header .xm-button.invite-link[disabled] { opacity: .72; }
+.xm-app[data-theme='dark'] .invite-header .xm-button.invite-link { background: #233149; }
+.xm-app[data-theme='dark'] .invite-header .xm-button.invite-link:hover:not([disabled]) { background: #2c3c58; }
+
+.invite-cards { position: relative; display: flex; align-items: stretch; gap: 18px; margin-top: 272px; padding: 0 24px 30px; }
+.invite-cards > section { background: var(--card); border-radius: 18px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
+.invite-picture { flex: 1.6; display: flex; gap: 28px; padding: 22px 26px 22px 22px; }
+.invite-reward { flex: 1; padding: 22px 24px 14px; }
+
+.invite-card { position: relative; width: 326px; height: 512px; flex: none; overflow: hidden; border-radius: 20px; background-size: auto, cover; box-shadow: 0 0 0 1px #14284a1a, 0 12px 28px #12294d2b; transition: background-image .25s; }
+.invite-wordmark { position: absolute; left: 15px; top: 18px; }
+.invite-slogan { position: absolute; left: 18px; right: 18px; top: 58px; color: #fff; font-size: 24px; line-height: 1.36; text-shadow: 0 2px 12px #0c1a3366; overflow-wrap: anywhere; }
+.invite-contact { position: absolute; left: 12px; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 10px; padding: 13px 13px 13px 14px; border-radius: 14px; background: #fffffff5; color: #16243d; box-shadow: 0 6px 16px #0c1a3326; }
+.invite-contact > span { flex: 1; }
+.invite-contact > span > span { display: flex; align-items: center; gap: 8px; }
+.invite-contact b { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.invite-contact small { display: block; font-size: 12px; margin-top: 7px; white-space: nowrap; }
+.invite-contact em { display: block; font-style: normal; font-size: 12px; margin-top: 1px; color: #5b6a85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.invite-no-qr { width: 92px; height: 92px; flex: none; border-radius: 8px; background: #14284a0f; }
+
+.invite-editor { flex: 1; display: flex; flex-direction: column; }
+.invite-editor > h2 { line-height: 1.5; }
+.invite-label { display: block; margin: 20px 0 10px; font-size: 14px; font-weight: 500; }
+.invite-backgrounds { display: grid; grid-template-columns: repeat(4, 58px); gap: 10px 12px; }
+.invite-backgrounds button { width: 58px; height: 58px; border-radius: 14px; background-size: cover; background-position: 50%; box-shadow: inset 0 0 0 1px #14284a1f; transition: .14s; }
+.invite-backgrounds button:hover { transform: translateY(-1px); }
+.invite-backgrounds button[aria-checked='true'] { box-shadow: 0 0 0 2px var(--card), 0 0 0 4.5px #3a78d0; }
+.invite-backgrounds .upload { display: grid; place-items: center; color: var(--blue); background: var(--fill); }
+.invite-input { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 14px; border-radius: 12px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line-2); }
+.invite-input:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.invite-input input { flex: 1; width: 100%; font-size: inherit; }
+.invite-input > span { font-size: 13px; color: var(--ink-3); }
+.invite-actions { display: flex; align-items: center; gap: 10px; margin-top: 20px; }
+.invite-actions .xm-button { height: 44px; font-size: 15px; }
+.invite-actions .xm-button:not(.primary) { padding: 0 18px; }
+
+.invite-reward small { display: block; font-size: 13px; font-weight: 400; color: var(--ink-3); }
+.invite-available { display: flex; align-items: flex-end; }
+.invite-available > span { flex: 1; }
+.invite-available b { font: 600 34px/1.25 var(--font); letter-spacing: -.01em; }
+.invite-available b.empty { color: var(--ink-3); }
+.invite-available .xm-button { height: 40px; padding: 0 18px; }
+.invite-totals { display: flex; align-items: center; gap: 22px; margin-top: 18px; padding: 14px 18px; border-radius: 14px; background: var(--fill); }
+.invite-totals > span { flex: 1; }
+.invite-totals b { font-size: 18px; }
+.invite-totals > i { width: 1px; height: 34px; margin-right: 3px; flex: none; background: var(--line-2); }
+
+.invite-rules, .invite-records { list-style: none; padding: 0; }
+.invite-rules li { position: relative; display: flex; gap: 13px; padding-bottom: 18px; }
+.invite-rules li > span { position: relative; z-index: 1; width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: 12px; background: var(--selected); color: var(--blue); }
+.invite-rules li:not(:last-child)::after { content: ''; position: absolute; left: 17.5px; top: 38px; bottom: 2px; width: 1px; background: var(--line-2); }
+.invite-rules b, .invite-records b { font-size: 15px; font-weight: 500; }
+.invite-records { max-height: 336px; overflow: hidden auto; scrollbar-width: thin; }
+.invite-records li { display: flex; align-items: center; min-height: 56px; border-top: 1px solid var(--line); }
+.invite-records li:first-child { border-top: 0; }
+.invite-records li > span { flex: 1; }
+.invite-records b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.invite-records em { font-style: normal; color: var(--success); }
+
+.xm-dialog.invite-transfer { padding: 30px 28px 26px; }
+.invite-close { position: absolute; right: 16px; top: 16px; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%; background: #fffffff0; color: #22375a; box-shadow: 0 0 0 1px #14284a14, 0 3px 10px #0a1c3a24; }
+.invite-close:hover { background: #fff; }
+.invite-close[disabled] { opacity: .5; cursor: default; }
+.xm-app[data-theme='dark'] .invite-close { background: #22314ef0; color: #dfe8f7; }
+.invite-transfer .invite-input { height: 52px; margin-top: 20px; font-size: 18px; }
+.invite-transfer .invite-input .xm-button { height: 34px; color: var(--blue); }
+.invite-transfer-error { min-height: 21px; margin: 7px 0 13px 2px; font-size: 14px; line-height: 21px; color: var(--danger); }
+.invite-transfer-sum { margin-top: 4px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); font-variant-numeric: tabular-nums; }
+.invite-transfer-sum > div { display: flex; align-items: center; gap: 18px; min-height: 46px; padding: 9px 20px; border-top: 1px solid var(--line); }
+.invite-transfer-sum > div:first-child { border-top: 0; }
+.invite-transfer-sum dt { flex: 1; }
+.invite-transfer-sum dd { font-weight: 600; }
+.invite-transfer p { margin: 12px 2px 0; font-size: 14px; color: var(--ink-3); }
+
+/* 面板窄到两张卡放不下时上下排，返利排在前面：那是客户最常回来看的 */
+@container xm-main (max-width: 1080px) {
+  .invite-flock { right: 24px; zoom: .82; }
+  .invite-cards { flex-direction: column; }
+  .invite-reward { order: -1; }
+  .invite-picture, .invite-reward { flex: none; }
+}

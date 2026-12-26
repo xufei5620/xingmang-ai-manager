@@ -1,4 +1,4 @@
-import type { QrModules } from '../pages/invite/types'
+import type { InviteRecord, InviteSummary, QrModules } from '../pages/invite/types'
 
 /** 界面稿 img/iv_qr.svg 里的那张二维码，29×29。 */
 export const sampleQr: QrModules = {
@@ -35,3 +35,17 @@ export const sampleQr: QrModules = {
     '11111110100011010001111010000',
   ].join(''),
 }
+
+const sampleRecords: ReadonlyArray<InviteRecord> = [
+  { id: 'l', account: 'l***@example.com', joinedLabel: '12 月 18 日 注册', earned: 18 },
+  { id: 'w', account: 'w***@example.com', joinedLabel: '12 月 11 日 注册', earned: 12 },
+  { id: 'c', account: 'c***@example.com', joinedLabel: '12 月 2 日 注册', earned: 6 },
+]
+
+export const invitedSummary: InviteSummary = {
+  code: 'XMAI2026', qr: sampleQr, rebatePercent: 10, invitedCount: 3, availableReward: 12, totalReward: 36, records: null, transferAllOnly: false,
+}
+export const justJoinedSummary: InviteSummary = { ...invitedSummary, invitedCount: 4, availableReward: 15, totalReward: 39 }
+export const nobodyYetSummary: InviteSummary = { ...invitedSummary, invitedCount: 0, availableReward: 0, totalReward: 0 }
+/** 历史账号：有邀请记录，只能一次全部转入。 */
+export const historySummary: InviteSummary = { ...invitedSummary, records: sampleRecords, transferAllOnly: true }
