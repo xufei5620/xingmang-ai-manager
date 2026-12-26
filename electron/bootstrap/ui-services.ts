@@ -113,6 +113,7 @@ export interface UiServicesHost {
   attachWindow(window: BrowserWindow | UiWindowTarget): void
   onThemeChanged(theme: 'light' | 'dark'): void
   onOnline(): void
+  onResumed(): void
   onAccountUsageChanged(event: { readonly scope: string }): void
   onQuiesceBeforePaymentSuspend(): void
   /** 换账号前等各领域停下，最多 10 秒。 */
@@ -303,6 +304,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       attachWindow: noOpUnsubscribe,
       onThemeChanged: noOpUnsubscribe,
       onOnline: noOpUnsubscribe,
+      onResumed: noOpUnsubscribe,
       onAccountUsageChanged: noOpUnsubscribe,
       onQuiesceBeforePaymentSuspend: noOpUnsubscribe,
       onAccountChanged: noOpUnsubscribe,
@@ -504,6 +506,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       if (disposed || currentTheme === theme) return
       currentTheme = theme
       emitWindowState()
+    },
+    onResumed() {
+      domains?.onResumed()
     },
     onOnline() {
       if (disposed) return

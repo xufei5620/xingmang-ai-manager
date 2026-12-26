@@ -8,6 +8,7 @@ import type {
   BillingDomainEvent,
   ChatDomainEvent,
   ChatProviderOption,
+  UiAccountLease,
 } from '../../core/index'
 import type { XingmangUiBridgeApi } from './bridge'
 
@@ -150,7 +151,9 @@ export function applyBalanceSnapshot(
   }
 }
 
-export function resetAccountScope(current: HostUiState): HostUiState {
+export function resetAccountScope(current: HostUiState, lease: UiAccountLease | null = null): HostUiState {
+  // 密码输错、同一个人续期也会走到这里：还是他，就只换代次，正在填的页面不重来。
+  if (lease && lease.userId === current.accountUserId) return { ...current, sessionRevision: lease.sessionRevision }
   return {
     ...current,
     accountName: '未登录',
@@ -208,11 +211,11 @@ export function mountHostSession(
     if (!disposed) options.updateState(updater)
   }
 
-  const applyAccountScopeReset = () => {
+  const applyAccountScopeReset = (lease: UiAccountLease | null) => {
     accountUpdatedByEvent = true
     billingUpdatedByEvent = true
     chatUpdatedByEvent = true
-    applyIfAlive((current) => resetAccountScope(current))
+    applyIfAlive((current) => resetAccountScope(current, lease))
   }
 
   const unsubscribes = [
@@ -236,7 +239,7 @@ export function mountHostSession(
         }
         applyIfAlive((current) => applySessionSnapshot(current, event.session))
       } else if (event.type === 'account-scope-reset' || event.type === 'session-expired') {
-        applyAccountScopeReset()
+        applyAccountScopeReset(event.type === 'account-scope-reset' ? event.lease : null)
       }
     }),
     bridge.billing.subscribe((event: BillingDomainEvent) => {
@@ -244,7 +247,7 @@ export function mountHostSession(
         billingUpdatedByEvent = true
         applyIfAlive((current) => applyBalanceSnapshot(current, event.balance))
       } else if (event.type === 'account-scope-reset') {
-        applyAccountScopeReset()
+        applyAccountScopeReset(event.lease)
       }
     }),
     bridge.chat.subscribe((event: ChatDomainEvent) => {
@@ -259,7 +262,7 @@ export function mountHostSession(
             : event.snapshot.defaultProviderId ?? '',
         }))
       } else if (event.type === 'account-scope-reset') {
-        applyAccountScopeReset()
+        applyAccountScopeReset(event.lease)
       }
     }),
   ]

@@ -69,6 +69,28 @@ describe('desktop update notification content', () => {
   })
 })
 
+describe('notifications a feature writes itself', () => {
+  it('shows each key once and goes to the feature after bringing the window back', async () => {
+    const calls: string[] = []
+    const { controller, notifications, runtime } = fixture({ focusMainWindow: () => { calls.push('focus') } })
+    const notice = { key: 'automation:1', title: '自动任务已完成', body: '每日整理', onClick: () => { calls.push('open') } }
+    expect(controller.notifyCustomer(notice)).toBe('requested')
+    expect(controller.notifyCustomer(notice)).toBe('duplicate')
+    expect(runtime.create).toHaveBeenCalledTimes(1)
+    notifications[0].emit('click')
+    await vi.waitFor(() => expect(calls).toEqual(['focus', 'open']))
+  })
+
+  it('stays silent when the customer turned notifications off and lets a failed one be sent again', () => {
+    expect(fixture({ readEnabled: () => false }).controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('ignored')
+    const { controller, notifications, options } = fixture()
+    controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })
+    notifications[0].emit('failed', {}, 'denied')
+    expect(options.onError).toHaveBeenCalledOnce()
+    expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('requested')
+  })
+})
+
 describe('desktop notification lifecycle', () => {
   it('does not create system notifications before the preference is enabled', () => {
     const { controller, runtime } = fixture({ readEnabled: () => false })

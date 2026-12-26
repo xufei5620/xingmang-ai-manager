@@ -30,7 +30,7 @@ const examplePage = defineHostPage({
 
 function createBridge() {
   const listItems = vi.fn(async () => ({ ok: true as const, data: [] }))
-  const forSession = vi.fn((_revision: number | null) => ({ example: { listItems, subscribe: () => () => undefined } }) as UiDomainApis)
+  const forSession = vi.fn((_revision: number | null) => ({ example: { listItems, subscribe: () => () => undefined } }) as unknown as UiDomainApis)
   const bridge = { domains: { list: async () => ({ ok: true, data: ['example'] }), forSession } } as unknown as XingmangUiBridgeApi
   return { bridge, forSession, listItems }
 }
