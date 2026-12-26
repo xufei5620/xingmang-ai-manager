@@ -692,7 +692,7 @@ describe('canvas controller, sign-in', () => {
 
   it('saves a board that never got stored once the sign-in is renewed', async () => {
     const { fake, controller, disconnect } = await open()
-    fake.service.createProject.mockResolvedValue(uiErr('ACCOUNT_CHANGED', '请重新登录。'))
+    fake.service.createProject.mockResolvedValue(uiErr('WRITE_FAILED', '没有存上'))
     controller.board.create()
     controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 }, { text: '过期时写的' })], []) }))
     await settleWork()
