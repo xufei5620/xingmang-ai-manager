@@ -1,6 +1,6 @@
 import type { AccountCredentialStore } from '../account-credential-store'
 import { NewApiTwoFactorExpiredError, NewApiTwoFactorRequiredError, type NewApiLoginInput } from '../new-api-client'
-import { accountRealms, realmForExplicitSite, type RealmAccountOwner } from '../realm-account'
+import { accountRealms, RealmAccountError, realmForExplicitSite, type RealmAccountOwner } from '../realm-account'
 import type { RealmAccountLoginResult, RealmAccountService, RealmAccountSiteId } from '../realm-account-service'
 import { normalizeRealmLoginIdentifier, type RealmLoginHintSummary } from '../realm-account-vault'
 import type { RelayBackendCapabilities, RelayBackendClient } from '../relay-backend'
@@ -67,6 +67,7 @@ export interface AccountAdapterOptions {
 interface PendingTwoFactorChallenge {
   readonly siteId: RealmAccountSiteId
   readonly uiSiteId: AccountSiteId
+  readonly baselineOwner: { readonly siteId: RealmAccountSiteId; readonly userId: number } | null
   readonly expectedUserId: number | null
   readonly identifier: string
   readonly expiresAtMs: number
@@ -119,8 +120,23 @@ interface TrackedOwner {
   readonly uiSiteId: AccountSiteId
   readonly userId: number
   readonly username: string
-  readonly identifierHint: string
+  readonly identifierHint: string | null
   readonly sessionRevision: number
+}
+
+// M1-03b 第一份仅开放登录、两步验证、重登、记住登录与退出；
+// 注册、找回密码、切号、改名、改密与登录设备管理待后续份数接入后再逐项打开。
+const part1CapabilityGates = {
+  registration: false,
+  passwordReset: false,
+  savedAccountSwitch: false,
+  displayNameUpdate: false,
+  changePassword: false,
+  loginDevices: false,
+} as const
+
+function isValidIdentifierForSite(siteId: RealmAccountSiteId, candidate: string): boolean {
+  return toUiSiteId(siteId) === 'xm' || candidate.includes('@')
 }
 
 interface RegistrationStatusCache {
@@ -180,6 +196,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   const scope = createAccountScope(() => realmAccounts.client.getSessionRevision?.())
 
   let pendingTwoFactor: PendingTwoFactorChallenge | null = null
+  let pendingTwoFactorTimer: ReturnType<typeof setTimeout> | null = null
   let expiredNotice: AccountSessionExpiredNotice | null = null
   let lastAuthenticatedOwner: TrackedOwner | null = null
   const lastIdentifierByOwner = new Map<string, string>()
@@ -189,6 +206,12 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
 
   function activeSiteId(): RealmAccountSiteId {
     return realmAccounts.client.getActiveSiteId?.() ?? realmAccounts.getSiteId()
+  }
+
+  function resolveTrackedIdentifierHint(siteId: RealmAccountSiteId, userId: number, username: string): string | null {
+    const remembered = lastIdentifierByOwner.get(ownerHintKey(siteId, userId))
+    if (remembered && isValidIdentifierForSite(siteId, remembered)) return remembered
+    return isValidIdentifierForSite(siteId, username) ? username : null
   }
 
   function rememberLoginSupported(sessionOnly: boolean): boolean {
@@ -204,30 +227,61 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     const flags = publicClient.capabilities
     const cachedStatus = registrationCache.get(siteId)
     const baseSupportsRegistration = xm && flags.supportsRegistration
+    const siteSupportsRegistration = xm ? (cachedStatus ? cachedStatus.supportsRegistration : baseSupportsRegistration) : false
+    const supportsRegistration = part1CapabilityGates.registration && siteSupportsRegistration
     return {
       accountKind: xm ? 'xingmang' : 'legacy',
       supportsPasswordLogin: true,
       // 验证码登录默认关闭；由外部控制何时接通，客户端不擅自打开。
       supportsVerificationCodeLogin: false,
-      supportsRegistration: xm ? (cachedStatus ? cachedStatus.supportsRegistration : baseSupportsRegistration) : false,
-      requiresRegistrationEmailCode: xm ? (cachedStatus?.requiresRegistrationEmailCode ?? false) : false,
-      supportsPasswordReset: xm && flags.supportsPasswordReset,
+      supportsRegistration,
+      requiresRegistrationEmailCode: supportsRegistration ? (cachedStatus?.requiresRegistrationEmailCode ?? false) : false,
+      supportsPasswordReset: part1CapabilityGates.passwordReset && xm && flags.supportsPasswordReset,
       supportsTwoFactorLogin: xm,
-      supportsSavedAccountSwitch: flags.supportsAccountSession,
-      supportsDisplayNameUpdate: flags.supportsProfileUpdate,
-      supportsChangePassword: flags.supportsProfileUpdate,
+      supportsSavedAccountSwitch: part1CapabilityGates.savedAccountSwitch && flags.supportsAccountSession,
+      supportsDisplayNameUpdate: part1CapabilityGates.displayNameUpdate && flags.supportsProfileUpdate,
+      supportsChangePassword: part1CapabilityGates.changePassword && flags.supportsProfileUpdate,
       supportsPersistentSession: !sessionOnly,
       supportsRememberLogin: rememberLoginSupported(sessionOnly),
-      supportsLoginDevices: xm && flags.supportsSessionManagement,
+      supportsLoginDevices: part1CapabilityGates.loginDevices && xm && flags.supportsSessionManagement,
       passwordMinLength: xm ? 8 : 6,
       passwordMaxLength: xm ? 20 : 256,
     }
   }
 
+  function clearPendingTwoFactorTimer(): void {
+    if (!pendingTwoFactorTimer) return
+    clearTimeout(pendingTwoFactorTimer)
+    pendingTwoFactorTimer = null
+  }
+
   function clearPendingTwoFactor(): void {
+    clearPendingTwoFactorTimer()
     if (!pendingTwoFactor) return
     pendingTwoFactor.pendingCredential = null
     pendingTwoFactor = null
+  }
+
+  function schedulePendingTwoFactorExpiry(challenge: PendingTwoFactorChallenge): void {
+    clearPendingTwoFactorTimer()
+    const delayMs = Math.max(0, challenge.expiresAtMs - now())
+    const boundedDelayMs = Math.min(delayMs, 2_147_483_647)
+    const timer = setTimeout(() => {
+      if (pendingTwoFactorTimer === timer) {
+        pendingTwoFactorTimer = null
+      }
+      if (scope.isDisposed() || pendingTwoFactor !== challenge || authOperationDepth > 0) {
+        return
+      }
+      if (challenge.expiresAtMs > now()) {
+        schedulePendingTwoFactorExpiry(challenge)
+        return
+      }
+      clearPendingTwoFactor()
+      syncAndEmit({ detectExpiry: true })
+    }, boundedDelayMs)
+    timer.unref?.()
+    pendingTwoFactorTimer = timer
   }
 
   function buildRestoringSnapshot(
@@ -319,42 +373,45 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       uiSiteId: initialSnapshot.lease.siteId,
       userId: initialSnapshot.account.userId,
       username: initialSnapshot.account.username,
-      identifierHint: lastIdentifierByOwner.get(ownerHintKey(siteId, initialSnapshot.account.userId)) ?? initialSnapshot.account.username,
+      identifierHint: resolveTrackedIdentifierHint(siteId, initialSnapshot.account.userId, initialSnapshot.account.username),
       sessionRevision: initialSnapshot.sessionRevision,
     }
   }
   let publishedLeaseKey = leaseKeyOf(initialSnapshot)
   let publishedSnapshotKey = snapshotKeyOf(initialSnapshot)
 
-  function syncAndEmit(emitOptions: { readonly detectExpiry?: boolean; readonly reason?: AccountSessionExpiredReason } = {}): AccountSessionSnapshot {
+  function syncAndEmit(
+    emitOptions: {
+      readonly detectExpiry?: boolean
+      readonly reason?: AccountSessionExpiredReason
+      readonly twoFactorPending?: AccountPendingTwoFactorState
+    } = {},
+  ): AccountSessionSnapshot {
     const siteId = activeSiteId()
     const uiSite = toUiSiteId(siteId)
     const state = readSessionFlags(realmAccounts.client.getSessionState())
     const authenticated = Boolean(state.authenticated && state.account)
     const rev = scope.revision()
+    const preservingNewChallenge = emitOptions.twoFactorPending !== undefined
 
     if (authenticated && state.account) {
       expiredNotice = null
-      const sameActiveOwner =
-        lastAuthenticatedOwner !== null &&
-        lastAuthenticatedOwner.siteId === siteId &&
-        lastAuthenticatedOwner.userId === state.account.userId
-      if (
-        pendingTwoFactor &&
-        !(
-          sameActiveOwner &&
-          pendingTwoFactor.uiSiteId === uiSite &&
-          pendingTwoFactor.expectedUserId === state.account.userId
-        )
-      ) {
-        clearPendingTwoFactor()
+      if (!preservingNewChallenge && pendingTwoFactor) {
+        const ownerUnchanged =
+          pendingTwoFactor.baselineOwner !== null &&
+          pendingTwoFactor.baselineOwner.siteId === siteId &&
+          pendingTwoFactor.baselineOwner.userId === state.account.userId &&
+          pendingTwoFactor.uiSiteId === uiSite
+        if (!ownerUnchanged) {
+          clearPendingTwoFactor()
+        }
       }
       lastAuthenticatedOwner = {
         siteId,
         uiSiteId: uiSite,
         userId: state.account.userId,
         username: state.account.username,
-        identifierHint: lastIdentifierByOwner.get(ownerHintKey(siteId, state.account.userId)) ?? state.account.username,
+        identifierHint: resolveTrackedIdentifierHint(siteId, state.account.userId, state.account.username),
         sessionRevision: rev,
       }
     } else if (
@@ -366,7 +423,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     ) {
       const lostOwner = lastAuthenticatedOwner
       lastAuthenticatedOwner = null
-      clearPendingTwoFactor()
+      if (!preservingNewChallenge) {
+        clearPendingTwoFactor()
+      }
       if (lostOwner.uiSiteId === uiSite && rev !== lostOwner.sessionRevision) {
         const reason = emitOptions.reason ?? 'sessionExpired'
         expiredNotice = {
@@ -376,7 +435,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           customerMessage: defaultExpiredMessage(reason),
         }
       }
-    } else if (pendingTwoFactor && pendingTwoFactor.uiSiteId !== uiSite) {
+    } else if (!preservingNewChallenge && pendingTwoFactor && (pendingTwoFactor.uiSiteId !== uiSite || pendingTwoFactor.baselineOwner !== null)) {
       clearPendingTwoFactor()
     }
 
@@ -404,6 +463,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       publishedLeaseKey = nextLeaseKey
       scope.emit({ type: 'account-scope-reset', sessionRevision: nextSnapshot.sessionRevision, lease: nextSnapshot.lease })
     }
+    if (emitOptions.twoFactorPending && nextSnapshot.pendingTwoFactor) {
+      scope.emit({ type: 'two-factor-required', sessionRevision: nextSnapshot.sessionRevision, pending: nextSnapshot.pendingTwoFactor })
+    }
     if (nextSnapshotKey !== publishedSnapshotKey) {
       publishedSnapshotKey = nextSnapshotKey
       scope.emit({ type: 'session-changed', sessionRevision: nextSnapshot.sessionRevision, session: nextSnapshot })
@@ -412,9 +474,14 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     return nextSnapshot
   }
 
-  async function persistRememberedLogin(siteId: RealmAccountSiteId, identifier: string, password: string, rememberLogin: boolean | undefined): Promise<void> {
+  async function persistRememberedLogin(
+    siteId: RealmAccountSiteId,
+    identifier: string,
+    password: string,
+    rememberLogin: boolean | undefined,
+    sessionOnly: boolean,
+  ): Promise<void> {
     if (rememberLogin === undefined) return
-    const sessionOnly = readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly
     if (!rememberLoginSupported(sessionOnly)) return
     const store = options.credentialsStore?.(siteId)
     if (!store) return
@@ -425,7 +492,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     await store.clear().catch(() => undefined)
   }
 
-  async function runSerializedAuth<T>(work: () => Promise<T>): Promise<T> {
+  async function withAuthTransitionGuard<T>(work: () => Promise<T>): Promise<T> {
     authOperationDepth += 1
     try {
       return await work()
@@ -436,6 +503,11 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
 
   function assertNotDisposed(): void {
     if (scope.isDisposed()) rejectAccount('ACCOUNT_SWITCHED')
+  }
+
+  function isActiveOwner(siteId: RealmAccountSiteId, userId: number): boolean {
+    const state = readSessionFlags(realmAccounts.client.getSessionState())
+    return Boolean(state.authenticated && state.account && activeSiteId() === siteId && state.account.userId === userId)
   }
 
   async function resolveReauthenticateTarget(parsed: ReturnType<typeof parseAccountReauthenticateInput>, siteId: RealmAccountSiteId) {
@@ -477,6 +549,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     }
 
     if (parsed.identifier !== undefined) {
+      if (!isValidIdentifierForSite(siteId, parsed.identifier)) {
+        return rejectAccount('INVALID_INPUT', '请输入当前账号对应的登录邮箱。')
+      }
       if (resolvedUserId !== null) {
         const normalized = normalizeRealmLoginIdentifier(parsed.identifier)
         const owner = await realmAccounts.loginHintOwner?.(normalized)
@@ -501,22 +576,27 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       return { expectedUserId: resolvedUserId, identifier: parsed.identifier }
     }
 
-    if (expiredNotice && (resolvedUserId === null || expiredNotice.expiredUserId === resolvedUserId) && expiredNotice.identifierHint) {
+    if (
+      expiredNotice &&
+      (resolvedUserId === null || expiredNotice.expiredUserId === resolvedUserId) &&
+      expiredNotice.identifierHint &&
+      isValidIdentifierForSite(siteId, expiredNotice.identifierHint)
+    ) {
       return { expectedUserId: resolvedUserId, identifier: expiredNotice.identifierHint }
     }
     if (resolvedUserId !== null) {
       const rememberedHint = lastIdentifierByOwner.get(ownerHintKey(siteId, resolvedUserId))
-      if (rememberedHint) {
+      if (rememberedHint && isValidIdentifierForSite(siteId, rememberedHint)) {
         return { expectedUserId: resolvedUserId, identifier: rememberedHint }
       }
       const latestHint = await realmAccounts.latestLoginHint?.()
-      if (latestHint && latestHint.realmId === targetRealm) {
+      if (latestHint && latestHint.realmId === targetRealm && isValidIdentifierForSite(siteId, latestHint.identifier)) {
         const owner = await realmAccounts.loginHintOwner?.(normalizeRealmLoginIdentifier(latestHint.identifier))
         if (owner && owner.realmId === targetRealm && Number(owner.userId) === resolvedUserId) {
           return { expectedUserId: resolvedUserId, identifier: latestHint.identifier }
         }
       }
-      if (resolvedUsername && (toUiSiteId(siteId) === 'xm' || resolvedUsername.includes('@'))) {
+      if (resolvedUsername && isValidIdentifierForSite(siteId, resolvedUsername)) {
         return { expectedUserId: resolvedUserId, identifier: resolvedUsername }
       }
     }
@@ -533,10 +613,13 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   ): AccountResult<AccountLoginOutcome> {
     const uiSite = toUiSiteId(siteId)
     const expiresAt = new Date(cause.expiresAt).toISOString()
-    const canStageCredential = rememberLogin === true && rememberLoginSupported(readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly)
+    const currentState = readSessionFlags(realmAccounts.client.getSessionState())
+    const baselineOwner = currentState.authenticated && currentState.account ? { siteId: activeSiteId(), userId: currentState.account.userId } : null
+    const canStageCredential = rememberLogin === true && rememberLoginSupported(currentState.sessionOnly)
     pendingTwoFactor = {
       siteId,
       uiSiteId: uiSite,
+      baselineOwner,
       expectedUserId,
       identifier,
       expiresAtMs: cause.expiresAt,
@@ -548,13 +631,11 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     const pendingView = toPendingView(pendingTwoFactor, now())
     if (!pendingView) {
       clearPendingTwoFactor()
-      syncAndEmit()
+      syncAndEmit({ detectExpiry: true })
       return accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' })
     }
-    const snapshot = readSessionSnapshot()
-    publishedSnapshotKey = snapshotKeyOf(snapshot)
-    scope.emit({ type: 'two-factor-required', sessionRevision: snapshot.sessionRevision, pending: pendingView })
-    scope.emit({ type: 'session-changed', sessionRevision: snapshot.sessionRevision, session: snapshot })
+    schedulePendingTwoFactorExpiry(pendingTwoFactor)
+    syncAndEmit({ detectExpiry: true, twoFactorPending: pendingView })
     return accountOk<AccountLoginOutcome>({
       status: 'two-factor-required',
       expiresAt: pendingView.expiresAt,
@@ -571,10 +652,12 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     } finally {
       explicitLogoutDepth -= 1
     }
-    syncAndEmit()
+    if (!scope.isDisposed()) {
+      syncAndEmit()
+    }
   }
 
-  async function finalizeLoginSuccess(siteId: RealmAccountSiteId, userId: number, identifier: string): Promise<AccountSessionSnapshot> {
+  function finalizeLoginSuccess(siteId: RealmAccountSiteId, userId: number, identifier: string): AccountSessionSnapshot {
     lastIdentifierByOwner.set(ownerHintKey(siteId, userId), identifier)
     expiredNotice = null
     clearPendingTwoFactor()
@@ -624,7 +707,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       try {
         assertNotDisposed()
         const expired = expireTwoFactorIfStale()
-        const snapshot = expired ? syncAndEmit() : readSessionSnapshot()
+        const snapshot = expired ? syncAndEmit({ detectExpiry: true }) : readSessionSnapshot()
         return accountOk(snapshot)
       } catch (cause) {
         return toAccountFailure(cause, { readOnly: true })
@@ -662,31 +745,44 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           password = stored.password
         }
 
-        const hadPendingTwoFactor = pendingTwoFactor !== null
         clearPendingTwoFactor()
-        return await runSerializedAuth(async () => {
-          let result
-          try {
-            result = await realmAccounts.login({
-              username: identifier,
-              password,
-              ...(parsed.turnstileToken !== undefined ? { turnstileToken: parsed.turnstileToken } : {}),
-              siteId,
-            })
-            assertNotDisposed()
-          } catch (cause) {
-            assertNotDisposed()
-            if (cause instanceof NewApiTwoFactorRequiredError) {
-              return handleTwoFactorChallengeError(siteId, identifier, parsed.rememberLogin, password, cause, null)
+        const committed = await withAuthTransitionGuard(
+          async (): Promise<
+            | { readonly kind: 'done'; readonly result: AccountResult<AccountLoginOutcome> }
+            | { readonly kind: 'authenticated'; readonly snapshot: AccountSessionSnapshot }
+          > => {
+            let result
+            try {
+              result = await realmAccounts.login({
+                username: identifier,
+                password,
+                ...(parsed.turnstileToken !== undefined ? { turnstileToken: parsed.turnstileToken } : {}),
+                siteId,
+              })
+              assertNotDisposed()
+            } catch (cause) {
+              assertNotDisposed()
+              if (cause instanceof NewApiTwoFactorRequiredError) {
+                return { kind: 'done', result: handleTwoFactorChallengeError(siteId, identifier, parsed.rememberLogin, password, cause, null) }
+              }
+              syncAndEmit({ detectExpiry: true })
+              return { kind: 'done', result: toAccountFailure(cause) }
             }
-            if (hadPendingTwoFactor || expireTwoFactorIfStale()) syncAndEmit()
-            return toAccountFailure(cause)
-          }
 
-          await persistRememberedLogin(siteId, identifier, password, parsed.rememberLogin)
-          const snapshot = await finalizeLoginSuccess(siteId, result.account.userId, identifier)
-          return accountOk<AccountLoginOutcome>({ status: 'authenticated', session: snapshot })
-        })
+            if (!isActiveOwner(siteId, result.account.userId)) {
+              syncAndEmit({ detectExpiry: true })
+              return { kind: 'done', result: accountErr('ACCOUNT_SWITCHED') }
+            }
+
+            const snapshot = finalizeLoginSuccess(siteId, result.account.userId, identifier)
+            return { kind: 'authenticated', snapshot }
+          },
+        )
+        if (committed.kind === 'done') {
+          return committed.result
+        }
+        await persistRememberedLogin(siteId, identifier, password, parsed.rememberLogin, committed.snapshot.sessionOnly)
+        return accountOk<AccountLoginOutcome>({ status: 'authenticated', session: committed.snapshot })
       } catch (cause) {
         return toAccountFailure(cause)
       }
@@ -703,7 +799,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return accountErr('UNSUPPORTED', '当前账号暂不支持在客户端内完成两步验证。')
         }
         if (expireTwoFactorIfStale()) {
-          syncAndEmit()
+          syncAndEmit({ detectExpiry: true })
           return accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' })
         }
         const challenge = pendingTwoFactor
@@ -711,36 +807,70 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return accountErr('TWO_FACTOR_EXPIRED', '当前没有待验证的登录请求，请重新输入密码登录。', { actionHint: 'sign-in' })
         }
 
-        return await runSerializedAuth(async () => {
-          let result
-          try {
-            result = await realmAccounts.completeTwoFactorLogin(parsed.twoFactorCode)
-            assertNotDisposed()
-          } catch (cause) {
-            assertNotDisposed()
-            if (cause instanceof NewApiTwoFactorExpiredError) {
-              clearPendingTwoFactor()
-              syncAndEmit()
-              return accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' })
+        const committed = await withAuthTransitionGuard(
+          async (): Promise<
+            | { readonly kind: 'done'; readonly result: AccountResult<AccountSessionSnapshot> }
+            | {
+                readonly kind: 'authenticated'
+                readonly snapshot: AccountSessionSnapshot
+                readonly rememberChoice: boolean | undefined
+                readonly rememberPassword: string | null
+                readonly identifier: string
+              }
+          > => {
+            let result
+            try {
+              result = await realmAccounts.completeTwoFactorLogin(parsed.twoFactorCode)
+              assertNotDisposed()
+            } catch (cause) {
+              assertNotDisposed()
+              if (cause instanceof NewApiTwoFactorExpiredError) {
+                clearPendingTwoFactor()
+                syncAndEmit({ detectExpiry: true })
+                return { kind: 'done', result: accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' }) }
+              }
+              if (
+                cause instanceof RealmAccountError &&
+                (cause.code === 'STORAGE' || cause.code === 'PROTOCOL' || cause.code === 'ACCOUNT_LIMIT')
+              ) {
+                clearPendingTwoFactor()
+              }
+              syncAndEmit({ detectExpiry: true })
+              return { kind: 'done', result: toAccountFailure(cause) }
             }
-            return toAccountFailure(cause)
-          }
 
-          if (challenge.expectedUserId !== null && result.account.userId !== challenge.expectedUserId) {
-            await rollbackMismatchedLogin()
-            return accountErr('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。')
-          }
+            if (challenge.expectedUserId !== null && result.account.userId !== challenge.expectedUserId) {
+              await rollbackMismatchedLogin()
+              assertNotDisposed()
+              return { kind: 'done', result: accountErr('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。') }
+            }
 
-          const rememberPassword = challenge.pendingCredential
-          const rememberChoice = challenge.pendingRememberLogin
-          if (rememberChoice === true && rememberPassword !== null) {
-            await persistRememberedLogin(siteId, challenge.identifier, rememberPassword, true)
-          } else if (rememberChoice === false) {
-            await persistRememberedLogin(siteId, challenge.identifier, '', false)
-          }
-          const snapshot = await finalizeLoginSuccess(siteId, result.account.userId, challenge.identifier)
-          return accountOk(snapshot)
-        })
+            if (!isActiveOwner(siteId, result.account.userId)) {
+              syncAndEmit({ detectExpiry: true })
+              return { kind: 'done', result: accountErr('ACCOUNT_SWITCHED') }
+            }
+
+            const rememberPassword = challenge.pendingCredential
+            const rememberChoice = challenge.pendingRememberLogin
+            const snapshot = finalizeLoginSuccess(siteId, result.account.userId, challenge.identifier)
+            return {
+              kind: 'authenticated',
+              snapshot,
+              rememberChoice,
+              rememberPassword,
+              identifier: challenge.identifier,
+            }
+          },
+        )
+        if (committed.kind === 'done') {
+          return committed.result
+        }
+        if (committed.rememberChoice === true && committed.rememberPassword !== null) {
+          await persistRememberedLogin(siteId, committed.identifier, committed.rememberPassword, true, committed.snapshot.sessionOnly)
+        } else if (committed.rememberChoice === false) {
+          await persistRememberedLogin(siteId, committed.identifier, '', false, committed.snapshot.sessionOnly)
+        }
+        return accountOk(committed.snapshot)
       } catch (cause) {
         return toAccountFailure(cause)
       }
@@ -759,9 +889,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return accountErr('ACCOUNT_SWITCHED')
         }
 
-        const hadPendingTwoFactor = pendingTwoFactor !== null
         clearPendingTwoFactor()
-        return await runSerializedAuth(async () => {
+        return await withAuthTransitionGuard(async () => {
           let result
           try {
             result = await realmAccounts.login({
@@ -776,16 +905,22 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
             if (cause instanceof NewApiTwoFactorRequiredError) {
               return handleTwoFactorChallengeError(siteId, resolved.identifier, undefined, parsed.loginPassword, cause, resolved.expectedUserId)
             }
-            if (hadPendingTwoFactor || expireTwoFactorIfStale()) syncAndEmit()
+            syncAndEmit({ detectExpiry: true })
             return toAccountFailure(cause)
           }
 
           if (resolved.expectedUserId !== null && result.account.userId !== resolved.expectedUserId) {
             await rollbackMismatchedLogin()
+            assertNotDisposed()
             return accountErr('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。')
           }
 
-          const snapshot = await finalizeLoginSuccess(siteId, result.account.userId, resolved.identifier)
+          if (!isActiveOwner(siteId, result.account.userId)) {
+            syncAndEmit({ detectExpiry: true })
+            return accountErr('ACCOUNT_SWITCHED')
+          }
+
+          const snapshot = finalizeLoginSuccess(siteId, result.account.userId, resolved.identifier)
           return accountOk<AccountLoginOutcome>({ status: 'authenticated', session: snapshot })
         })
       } catch (cause) {
@@ -849,17 +984,26 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return accountErr('UNAUTHENTICATED', '当前未登录任何账号。')
         }
         realmAccounts.assertReady()
-        return await runSerializedAuth(async () => {
+        return await withAuthTransitionGuard(async () => {
+          let hasError = false
+          let logoutError: unknown = null
           explicitLogoutDepth += 1
           try {
             await realmAccounts.logout()
             clearPendingTwoFactor()
             expiredNotice = null
             lastAuthenticatedOwner = null
+          } catch (cause) {
+            hasError = true
+            logoutError = cause
           } finally {
             explicitLogoutDepth -= 1
           }
           assertNotDisposed()
+          if (hasError) {
+            syncAndEmit({ detectExpiry: true })
+            return toAccountFailure(logoutError)
+          }
           const snapshot = syncAndEmit()
           return accountOk({
             loggedOut: true,

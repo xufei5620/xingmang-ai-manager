@@ -14,6 +14,7 @@ import {
 import { staleAccountMessage } from '../account-work-gate'
 import { isRecord } from '../input-guards'
 import { parseTwoFactorCode } from '../ipc/parsers/account'
+import { networkFailureMessages, proxyAuthRequiredMessage } from '../network-failure'
 import { RealmAccountError } from '../realm-account'
 import type { RealmAccountSiteId } from '../realm-account-service'
 
@@ -295,7 +296,14 @@ export function toAccountFailure(
     return accountErr('SESSION_EXPIRED', defaultMessages.SESSION_EXPIRED, { actionHint: 'sign-in' })
   }
   if (cause instanceof NewApiNetworkError) {
-    return accountErr('NETWORK_ERROR', defaultMessages.NETWORK_ERROR, { retryable: true, actionHint: 'retry' })
+    const customerMessage =
+      cause.reason === 'proxy' && cause.message.startsWith(proxyAuthRequiredMessage)
+        ? proxyAuthRequiredMessage
+        : networkFailureMessages[cause.reason]
+    if (cause.reason === 'serviceUnavailable') {
+      return accountErr('SERVER_ERROR', customerMessage, { retryable: true, actionHint: 'retry' })
+    }
+    return accountErr('NETWORK_ERROR', customerMessage, { retryable: true, actionHint: 'retry' })
   }
   if (cause instanceof RealmAccountError) {
     switch (cause.code) {
@@ -314,9 +322,11 @@ export function toAccountFailure(
         return accountErr('SESSION_EXPIRED', defaultMessages.SESSION_EXPIRED, { actionHint: 'sign-in' })
       case 'SIGNED_OUT':
         return accountErr('UNAUTHENTICATED', defaultMessages.UNAUTHENTICATED, { actionHint: 'sign-in' })
-      case 'NETWORK':
       case 'UNAVAILABLE':
+        return accountErr('SERVER_ERROR', networkFailureMessages.serviceUnavailable, { retryable: true, actionHint: 'retry' })
       case 'TIMEOUT':
+        return accountErr('NETWORK_ERROR', networkFailureMessages.timeout, { retryable: true, actionHint: 'retry' })
+      case 'NETWORK':
         return accountErr('NETWORK_ERROR', defaultMessages.NETWORK_ERROR, { retryable: true, actionHint: 'retry' })
       case 'UNSUPPORTED':
       case 'DISABLED':
