@@ -259,7 +259,7 @@ export function releaseSkillImportStaging(staging: SkillImportStaging): void {
  * 所以这里删不掉也不抛：抛了就盖住了真正的原因。删不掉的那份列技能时不列，开机后清掉
  * （codex-extensions.ts 的 discardSkillImportLeftovers）。
  */
-export function discardSkillImportStaging(staging: SkillImportStaging): void {
+export async function discardSkillImportStaging(staging: SkillImportStaging): Promise<void> {
   liveStagings.delete(stagingKey(staging.directory))
   let stats: fs.BigIntStats
   try {
@@ -269,7 +269,8 @@ export function discardSkillImportStaging(staging: SkillImportStaging): void {
   }
   if (!stats.isDirectory() || stats.isSymbolicLink() || !sameObject(stats, staging)) return
   try {
-    fs.rmSync(staging.directory, stagingRemoveOptions)
+    // Not rmSync: Electron 45's Node follows junctions inside the folder there and empties their targets.
+    await fs.promises.rm(staging.directory, stagingRemoveOptions)
   } catch {
     // Left for the leftover sweep; the caller rethrows the error that matters.
   }

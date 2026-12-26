@@ -151,10 +151,13 @@ const uiDomainMethods = {
   // 发票（invoice）
 
   // 邀请（invites）
+  invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
+  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork'],
 
   // 插件和技能（skills）
+  skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
 

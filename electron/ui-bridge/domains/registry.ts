@@ -36,10 +36,13 @@ export { announcementsDomain as announcements } from './announcements'
 // 发票（invoice）
 
 // 邀请（invites）
+export { invitesDomain as invites } from './invites'
 
 // 灵感和作品（inspiration）
+export { worksDomain as works } from './works'
 
 // 插件和技能（skills）
+export { skillsDomain as skills } from './skills'
 
 // 画布（canvas）
 

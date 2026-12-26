@@ -27,6 +27,7 @@ import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
+import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { useFirstRunHome } from './first-run/use-first-run'
@@ -343,6 +344,10 @@ export function HostApp(props: HostAppProps) {
         openFeatures,
         showToast,
         navigate: (id) => openPage(id, 'page'),
+        fillComposer: (offered) => {
+          chat?.setHomeText(addToDraft(chat.getState().homeText, offered))
+          openPage('home', 'sidebar')
+        },
       })
     }
     if (!chat) return null
@@ -408,7 +413,7 @@ export function HostApp(props: HostAppProps) {
   return (
     <AppShell
       {...shell}
-      overHero={atHome}
+      overHero={atHome || activePage?.overHero}
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}

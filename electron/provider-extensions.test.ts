@@ -2814,12 +2814,12 @@ describe('Claude Code and Grok CLI skills managed in the app', () => {
       const source = skillSource('taken')
       const skillsRoot = path.resolve(home, `.${provider}`, 'skills')
       write(path.join(skillsRoot, 'taken', 'SKILL.md'), '---\nname: taken\ndescription: mine\n---\n')
-      const originalRm = fs.rmSync.bind(fs)
-      const spy = vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      const originalRm = fs.promises.rm.bind(fs.promises)
+      const spy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
         if (isSkillImportStagingName(path.basename(String(target)))) {
           throw Object.assign(new Error('EBUSY: resource busy or locked, rmdir'), { code: 'EBUSY' })
         }
-        originalRm(target, options)
+        await originalRm(target, options)
       })
 
       try {
