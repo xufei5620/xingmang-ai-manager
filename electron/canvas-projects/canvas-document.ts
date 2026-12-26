@@ -120,7 +120,11 @@ export function readStoredCanvasProject(text: string, projectId: string): Stored
 
 /** 封面用最后放上去的那张图：客户最近做的多半就是它。 */
 export function findCanvasCover(document: CanvasBoardDocument): string | undefined {
-  return document.nodes.findLast(({ kind, assetId, state }) => kind === 'image' && assetId !== undefined && state === undefined)?.assetId
+  for (let index = document.nodes.length - 1; index >= 0; index -= 1) {
+    const { kind, assetId, state } = document.nodes[index]
+    if (kind === 'image' && assetId !== undefined && state === undefined) return assetId
+  }
+  return undefined
 }
 
 /** 没起名的按「画布 1、画布 2」往下排，不跟已有的重名。 */

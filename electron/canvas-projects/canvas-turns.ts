@@ -1,0 +1,169 @@
+import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
+import type { GenerationRequest } from '../generation-records'
+import { isRecoveryUuid } from '../recovery-inbox-v1'
+import type { CanvasKitItemId, CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
+import { isCanvasTimestamp } from './canvas-document'
+import type { KeptJsonFormat } from './kept-json-file'
+
+export const maximumPromptLength = 8_000
+export const canvasPlaces = ['image', 'edit', 'kit', 'board'] as const
+export const canvasKitItems = ['main', 'poster', 'banner', 'detail'] as const
+const endings = ['stopped', 'not-sent', 'rejected', 'insufficient-balance', 'failed'] as const
+/** 一页留最近这么多轮。没查清的不会被挤掉。 */
+const keptTurns = 100
+const maximumTurns = 400
+
+export type OutputEnding = typeof endings[number]
+
+export interface StoredOutput {
+  readonly outputId: string
+  /** 同一格重做几次都是同一个，主进程据此认出「上一次还没查清」。 */
+  readonly operationId: string
+  readonly kitItem: CanvasKitItemId | null
+  /** 已经有了结果，不用再去核对。 */
+  readonly settled: boolean
+  readonly ending: OutputEnding | null
+  readonly message: string | null
+}
+
+/** 点下去的那一刻先存这一条，再发请求。扣费的事实以 generation-desk 的记录为准，这里只补「当时写了什么、为什么没成」。 */
+export interface StoredTurn {
+  readonly turnId: string
+  readonly place: CanvasTurnPlace
+  /** generation-desk 里记在哪个工程下面。 */
+  readonly deskProjectId: string
+  readonly projectId: string | null
+  readonly createdAt: string
+  readonly prompt: string
+  readonly modelId: string
+  readonly modelName: string
+  readonly ratio: string | null
+  readonly resolution: string | null
+  readonly referenceAssetIds: readonly string[]
+  readonly outputs: readonly StoredOutput[]
+}
+
+export interface StoredTurns {
+  readonly version: 1
+  /** 旧的在前面，跟界面从上往下的顺序一样。 */
+  readonly turns: readonly StoredTurn[]
+}
+
+function isOutput(value: unknown): value is StoredOutput {
+  return hasExactKeys(value, ['outputId', 'operationId', 'kitItem', 'settled', 'ending', 'message'])
+    && isRecoveryUuid(value.outputId) && isRecoveryUuid(value.operationId)
+    && (value.kitItem === null || isOneOf(value.kitItem, canvasKitItems))
+    && typeof value.settled === 'boolean'
+    && (value.ending === null || isOneOf(value.ending, endings))
+    && (value.message === null || isBoundedText(value.message, 1, 300))
+}
+
+function isTurn(value: unknown): value is StoredTurn {
+  return hasExactKeys(value, [
+    'turnId', 'place', 'deskProjectId', 'projectId', 'createdAt', 'prompt', 'modelId', 'modelName', 'ratio', 'resolution',
+    'referenceAssetIds', 'outputs',
+  ])
+    && isRecoveryUuid(value.turnId) && isOneOf(value.place, canvasPlaces) && isRecoveryUuid(value.deskProjectId)
+    && (value.projectId === null || isRecoveryUuid(value.projectId))
+    && isCanvasTimestamp(value.createdAt) && isBoundedText(value.prompt, 0, maximumPromptLength)
+    && isBoundedText(value.modelId, 1, 256) && isBoundedText(value.modelName, 1, 256)
+    && (value.ratio === null || isBoundedText(value.ratio, 1, 16)) && (value.resolution === null || isBoundedText(value.resolution, 1, 16))
+    && isArrayOf(value.referenceAssetIds, 0, 8, isRecoveryUuid)
+    && isArrayOf(value.outputs, 1, 8, isOutput) && isUnique(value.outputs.map(({ outputId }) => outputId))
+}
+
+export const turnsFormat: KeptJsonFormat<StoredTurns> = {
+  label: '生成记录',
+  maximumBytes: 16 * 1024 * 1024,
+  read(text) {
+    let value: unknown
+    try { value = JSON.parse(text) } catch { return { state: 'damaged' } }
+    if (typeof value === 'object' && value !== null && 'version' in value && isIntegerBetween(value.version, 2, Number.MAX_SAFE_INTEGER)) {
+      return { state: 'newer-version' }
+    }
+    return hasExactKeys(value, ['version', 'turns']) && value.version === 1 && isArrayOf(value.turns, 0, maximumTurns, isTurn)
+      && isUnique(value.turns.map(({ turnId }) => turnId))
+      ? { state: 'ready', value: { version: 1, turns: value.turns } } : { state: 'damaged' }
+  },
+}
+
+export function appendTurn(turns: readonly StoredTurn[], turn: StoredTurn): readonly StoredTurn[] | null {
+  const next = [...turns, turn]
+  let excess = next.length - keptTurns
+  const kept = next.filter(({ outputs }) => {
+    if (excess <= 0 || !outputs.every(({ settled }) => settled)) return true
+    excess -= 1
+    return false
+  })
+  return kept.length <= maximumTurns ? kept : null
+}
+
+export function updateOutput(turns: readonly StoredTurn[], turnId: string, outputId: string, change: Partial<StoredOutput>): readonly StoredTurn[] {
+  return turns.map((turn) => turn.turnId !== turnId ? turn : {
+    ...turn, outputs: turn.outputs.map((output) => output.outputId === outputId ? { ...output, ...change } : output),
+  })
+}
+
+export const outputMessages = {
+  stopped: '已停止，没有扣费。',
+  neverSent: '这次没有发出去，没有扣费。',
+  unconfirmed: '发出去了，但没有拿到结果，可能已扣费。请先核对，不要急着重做。',
+  unsaved: '图已经做好，还没有存进素材文件夹。点「核对」再存一次，不会再扣费。',
+  failed: '没有做出来，请稍后再试。',
+  recordMissing: '这一次的记录没有读出来，扣费以用量明细为准。',
+} as const
+
+export type LiveState = { readonly status: 'queued'; readonly ahead: number } | { readonly status: 'running' }
+
+/** 一张图现在什么样：先看手上正在做的，再看 generation-desk 记的，最后才是自己记的那句话。 */
+export function describeOutput(
+  stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean,
+): CanvasOutput {
+  const base = { outputId: stored.outputId, ...(stored.kitItem ? { kitItem: stored.kitItem } : {}) }
+  if (live) return { ...base, ...live }
+  if (stored.ending === 'insufficient-balance') return { ...base, status: 'insufficient-balance' }
+  if (!request) {
+    // 记录里本来该有、却没读出来：不敢说没扣费。
+    if (uncertain && !stored.settled) return { ...base, status: 'unconfirmed', customerMessage: outputMessages.unconfirmed }
+    // 早就有过结果、现在记录不见了（文件夹被清过）：同样不敢说没扣费。
+    if (stored.settled && !stored.ending) return { ...base, status: 'failed', charge: 'unknown', customerMessage: outputMessages.recordMissing }
+    return {
+      ...base, status: 'failed', charge: 'not-charged',
+      customerMessage: stored.message ?? (stored.ending === 'stopped' ? outputMessages.stopped : outputMessages.neverSent),
+    }
+  }
+  switch (request.phase) {
+    case 'saved': return { ...base, status: 'done', assetId: request.assets[0]?.objectId }
+    case 'not_submitted':
+      return { ...base, status: 'failed', charge: 'not-charged', customerMessage: stored.message ?? outputMessages.neverSent }
+    case 'save_failed_after_charge': return { ...base, status: 'unsaved', customerMessage: outputMessages.unsaved }
+    case 'unconfirmed':
+    case 'pending_reconcile': return { ...base, status: 'unconfirmed', customerMessage: outputMessages.unconfirmed }
+    case 'failed_unverified':
+    case 'failed_confirmed_zero':
+    case 'failed_refunded_zero': return {
+      ...base, status: stored.ending === 'rejected' ? 'rejected' : 'failed',
+      charge: request.phase === 'failed_unverified' ? 'unknown' : 'not-charged',
+      customerMessage: stored.message ?? outputMessages.failed,
+    }
+  }
+}
+
+export function isOpenStatus({ status }: CanvasOutput): boolean {
+  return status === 'queued' || status === 'running' || status === 'unconfirmed' || status === 'unsaved'
+}
+
+export function buildTurnView(turn: StoredTurn, outputs: readonly CanvasOutput[]): CanvasTurn {
+  return {
+    turnId: turn.turnId, place: turn.place, ...(turn.projectId ? { projectId: turn.projectId } : {}), createdAt: turn.createdAt,
+    prompt: turn.prompt, modelId: turn.modelId, modelName: turn.modelName, ...(turn.ratio ? { ratio: turn.ratio } : {}),
+    ...(turn.resolution ? { resolution: turn.resolution } : {}), referenceAssetIds: turn.referenceAssetIds, outputs,
+  }
+}
+
+/** 服务端的话只有中文、短、不带地址时才给客户看，别的换成自己的。 */
+export function customerReason(message: string, fallback: string = outputMessages.failed): string {
+  const text = message.replace(/\s+/g, ' ').trim()
+  const readable = /[\u4e00-\u9fff]/.test(text) && text.length <= 120 && !/https?:|[A-Za-z]:\\|\/v1\/|\b[45]\d\d\b|sk-|[A-Za-z]{4,} [A-Za-z]{3,} [A-Za-z]{3,}/.test(text)
+  return readable ? text : fallback
+}

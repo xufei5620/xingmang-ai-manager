@@ -175,10 +175,12 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     read, register, add,
     async list(folder: CanvasFolder, cursor: string | undefined, limit: number): Promise<CanvasAssetPage> {
       const { assets } = await folder.read(load)
-      const visible = assets.filter(({ removedAt }) => !removedAt)
-      const start = cursor === undefined ? 0 : visible.findIndex(({ assetId }) => assetId === cursor) + 1
-      const page = visible.slice(start, start + limit)
-      return { assets: page.map(summarize), ...(start + limit < visible.length ? { nextCursor: page.at(-1)!.assetId } : {}) }
+      // 按整份清单数位置：翻页中间刚好把上一页最后那张移走了，也接着往下，不从头再来。
+      const after = cursor === undefined ? -1 : assets.findIndex(({ assetId }) => assetId === cursor)
+      if (cursor !== undefined && after < 0) return { assets: [] }
+      const rest = assets.slice(after + 1).filter(({ removedAt }) => !removedAt)
+      const page = rest.slice(0, limit)
+      return { assets: page.map(summarize), ...(rest.length > limit ? { nextCursor: page.at(-1)!.assetId } : {}) }
     },
     async describe(folder: CanvasFolder, assetId: string): Promise<CanvasAssetSummary | null> {
       const found = (await folder.read(load)).assets.find((asset) => asset.assetId === assetId)

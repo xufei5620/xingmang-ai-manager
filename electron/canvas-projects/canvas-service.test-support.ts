@@ -1,0 +1,103 @@
+import { vi } from 'vitest'
+import type { CanvasDomainEvent } from '../ui-bridge/core/canvas-contract'
+import type { UiResult } from '../ui-bridge/core/common'
+import { canvasFixture, solidPng } from './canvas-fixture.test-support'
+import type { CanvasModelSource } from './canvas-models'
+import { createCanvasPictureSender } from './canvas-picture-sender'
+import type { CanvasPixels } from './canvas-pixels'
+import { createCanvasService, type CanvasAccountTicket, type CanvasClassicSource, type CanvasFileDialogs, type CanvasServiceOptions } from './canvas-service'
+
+export function relayAnswer(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+export interface Held<T> {
+  readonly promise: Promise<T>
+  release(value: T): void
+  fail(error: Error): void
+}
+
+export function hold<T>(): Held<T> {
+  let release!: (value: T) => void
+  let fail!: (error: Error) => void
+  const promise = new Promise<T>((resolve, reject) => { release = resolve; fail = reject })
+  return { promise, release, fail }
+}
+
+export function dataOf<T>(result: UiResult<T, string>): T {
+  if (!result.ok) throw new Error(`${result.error.code} ${result.error.customerMessage}`)
+  return result.data
+}
+
+/** 整块接起来跑：真的存盘、真的 generation-desk、真的出图服务，只有网络、系统窗口和解码是假的。 */
+export async function canvasServiceFixture(options: Partial<CanvasServiceOptions> & { readonly siteId?: 'solov' | 'solov-api' } = {}) {
+  const fixture = await canvasFixture({ siteId: options.siteId })
+  const { state } = fixture
+  const relay = vi.fn<typeof fetch>(async () => relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+  const download = vi.fn(async (_url: string): Promise<Buffer> => solidPng(9, 9))
+  const modelSource: CanvasModelSource = {
+    listGroups: vi.fn(async () => [{ name: '画图', ratio: 1, image: true as const }, { name: '画图便宜', ratio: 0.5, image: true as const }]),
+    listModels: vi.fn(async (group: string) => group === '画图' ? ['gpt-image-2', 'gemini-3.1-flash-image', 'claude-sonnet-5'] : ['gpt-image-2']),
+  }
+  const dialogs = {
+    pickPictures: vi.fn<CanvasFileDialogs['pickPictures']>(async () => []),
+    pickSavePath: vi.fn<CanvasFileDialogs['pickSavePath']>(async () => null),
+    pickSaveFolder: vi.fn<CanvasFileDialogs['pickSaveFolder']>(async () => null),
+    readClipboardPicture: vi.fn<CanvasFileDialogs['readClipboardPicture']>(async () => null),
+    readPicture: vi.fn<CanvasFileDialogs['readPicture']>(async (filePath) => ({ name: filePath, bytes: await solidPng(6, 4) })),
+    writePicture: vi.fn<CanvasFileDialogs['writePicture']>(async () => undefined),
+    addPicture: vi.fn<CanvasFileDialogs['addPicture']>(async () => undefined),
+  }
+  const classic = {
+    list: vi.fn<CanvasClassicSource['list']>(async () => []),
+    readPicture: vi.fn<CanvasClassicSource['readPicture']>(async () => solidPng(7, 5)),
+  }
+  const decoded = new Map<string, CanvasPixels>()
+  const log = vi.fn()
+  const sender = createCanvasPictureSender({
+    baseUrl: 'https://relay.test', fetchImpl: relay, download,
+    credentials: {
+      resolveCredential: async (group) => ({
+        userId: state.userId, group, models: ['gpt-image-2', 'gemini-3.1-flash-image'], keyCreated: false, apiKey: 'sk-unit-test', keyId: 1, keyName: 'image',
+      }),
+    },
+  })
+  const captureAccount = (): CanvasAccountTicket => {
+    const { userId, revision } = state
+    return {
+      lease: { siteId: fixture.account().includes('xm-account') ? 'xm' : 'api', userId, sessionRevision: revision },
+      isCurrent: () => state.userId === userId && state.revision === revision,
+    }
+  }
+  function open() {
+    const desk = fixture.openDesk()
+    const host = createCanvasService({
+      captureAccount, business: () => ({ openFolder: fixture.openFolder, desk, sender, models: modelSource, classic }),
+      codec: {
+        decode: (bytes) => decoded.get(bytes.toString('base64')) ?? null,
+        shrink: () => ({ mimeType: 'image/jpeg', bytes: Buffer.from('small') }),
+      },
+      upscale: null, dialogs, now: fixture.now, log,
+      templates: { list: async () => [], open: async () => null },
+      ...options,
+    })
+    const events: CanvasDomainEvent[] = []
+    host.service.subscribe((event) => { events.push(event) })
+    return { host, service: host.service, events, desk }
+  }
+  return {
+    ...fixture, relay, download, modelSource, dialogs, classic, decoded, log, open,
+    /** 造一张能「解开」的图。 */
+    async picture(width: number, height: number, color: readonly [number, number, number, number] = [255, 0, 0, 255]) {
+      const bytes = await solidPng(width, height, color)
+      const rgba = Buffer.alloc(width * height * 4)
+      for (let index = 0; index < width * height; index += 1) rgba.set(color, index * 4)
+      decoded.set(bytes.toString('base64'), { width, height, rgba })
+      return bytes
+    },
+    /** 没有在做的了。 */
+    async idle(host: { activeCount(): number }) {
+      await vi.waitFor(() => { if (host.activeCount()) throw new Error('still working') }, { timeout: 10_000, interval: 10 })
+    },
+  }
+}

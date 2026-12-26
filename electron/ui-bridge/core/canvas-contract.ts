@@ -239,6 +239,9 @@ export interface CanvasTurn {
   readonly prompt: string
   readonly modelId: string
   readonly modelName: string
+  /** 重新生成时照着再来一次。厂商自己定的不写。 */
+  readonly ratio?: string
+  readonly resolution?: string
   readonly referenceAssetIds: readonly string[]
   readonly outputs: readonly CanvasOutput[]
 }
@@ -302,6 +305,7 @@ export interface CanvasGenerateKitInput {
   readonly startNew?: true
 }
 
+/** 按原图的像素，不是屏幕上看到的大小。 */
 export interface CanvasCropBox {
   readonly x: number
   readonly y: number
@@ -402,9 +406,9 @@ export interface CanvasDomainService {
   editImage(input: CanvasEditImageInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
   generateKit(input: CanvasGenerateKitInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
   /** 还在排队的不发了；已经发出去的照样收完，钱扣了图不丢。 */
-  stopTurn(input: { readonly turnId: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
-  /** 只核对和取回已经发出去的那一次，绝不再发。 */
-  checkOutput(input: { readonly turnId: string; readonly outputId: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  stopTurn(input: { readonly turnId: string; readonly projectId?: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  /** 只核对和取回已经发出去的那一次，绝不再发。在画布里生成的带上 `projectId`，上面那个也是。 */
+  checkOutput(input: { readonly turnId: string; readonly outputId: string; readonly projectId?: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
 
   /** 本机处理，不联网、不扣费。 */
   cropPicture(input: { readonly assetId: string; readonly box: CanvasCropBox }): Promise<UiResult<CanvasAssetSummary, CanvasErrorCode>>

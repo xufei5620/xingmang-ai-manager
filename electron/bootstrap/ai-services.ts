@@ -11,6 +11,10 @@ import { createActiveIdentityReader } from '../active-identity'
 import type { AccountWorkGate } from '../account-work-gate'
 import { createHarnessAccountStore } from '../harness-account-store'
 import { createHarnessService } from '../harness-service'
+import { sharedUnattendedRateLimiter } from '../automations/unattended-rate-limiter'
+import { createSessionCache } from '../canvas-projects/canvas-folder'
+import { createCanvasPictureSender } from '../canvas-projects/canvas-picture-sender'
+import { createGenerationDesk, type GenerationDesk } from '../generation-desk'
 import { createRecoveryInbox, type RecoveryInbox } from '../recovery-inbox'
 import { ownershipProbeRoot } from '../recovery-files'
 import { createStoredClipProbe } from '../recovery-stored-clips'
@@ -23,6 +27,7 @@ import { AiAssetStore } from '../ai-asset-store'
 import { AiAudioAssetStore } from '../ai-audio-asset-store'
 import { createChatAttachmentService, prepareImageReference, type ChatImageCodec } from '../ai-chat-attachments'
 import { AI_CHAT_STREAM_LIMITS, createAiChatService } from '../ai-chat-service'
+import { markImageChatGroups } from '../ai-chat-protocol'
 import { buildImageDownloadHeldNotice, createAiImageService } from '../ai-image-service'
 import { createAiMediaAssetService, type AiMediaAssetService } from '../ai-media-asset-service'
 import { createAccountWorksTransfer } from '../data-transfer-works'
@@ -248,8 +253,8 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       // 只有 1.0 界面会叫 takeOver（ui-domains/storage.ts），经典界面照旧只读。
       takeover: {
         hasClassicWork: () => videoService.hasActiveRequests() || chatVideoService.hasActiveRequests(),
-        // 还没有走 generation-desk.ts 的扣费生成。建它的时候这里必须换成它的 hasActiveRequests()，不然任务号还在路上就能换文件夹。
-        hasActiveGeneration: () => false,
+        // 任务号还在路上时不能换文件夹。
+        hasActiveGeneration: () => generationDesk.hasActiveRequests(),
         mayAlreadyBeStored: createStoredClipProbe({
           async libraryRoots(userId, source, projectId) {
             if (source !== 'canvas-video' || !projectId) return [aiOutputRoot]
@@ -272,6 +277,9 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         return videoAssets.resolveOwnedFilePath(userId, assetId)
       },
     })
+    // 1.0 的扣费生成都从这一份 generation-desk 走，画布的存盘跟它排同一个队，两边不会同时改账号文件夹。
+    const captureRecovery = createSessionCache((userId) => recovery.capture(userId))
+    const generationDesk: GenerationDesk = createGenerationDesk({ capture: captureRecovery, limiter: sharedUnattendedRateLimiter })
     async function readRecoveryKey(userId: number, group: string) {
       if (siteId !== 'solov') return undefined
       const check = recovery.captureAuthorization(userId)
@@ -617,6 +625,16 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         },
       },
     })
+    // 1.0 画布和出图页：只管发一次、把图交回来，登记和存盘都在 generation-desk。
+    const canvasPictureSender = createCanvasPictureSender({
+      onRequestStarted: onAiRequestStarted,
+      fetchImpl: routedRelayFetch,
+      baseUrl: definition.aiBaseUrl,
+      backend: definition.backend,
+      credentials: chatCredentials,
+      prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),
+      download: (url) => assetStore.downloadPaidImage(url),
+    })
     const canvasImageService = createAiImageService({
       onRequestStarted: onAiRequestStarted,
       fetchImpl: routedRelayFetch,
@@ -797,7 +815,8 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       chatService, imageService, canvasImageService, videoService, chatVideoService, canvasRuns, assetProtocol, chatAttachments, aiOutputPlacement,
       // 两个站点共用的那一层作品文件夹（设置页量占用用，A08）：用到时才算，算不出来只让那一行没算出来，不拖垮整个账号的服务。
       aiOutputSharedRoot: () => roots.sharedAssetOutputDirectory(aiOutputRoot),
-      unsavedImages, recovery, recoveryMedia }
+      unsavedImages, recovery, recoveryMedia, captureRecovery, generationDesk, canvasPictureSender,
+      listImageGroups: async () => markImageChatGroups(await chatCredentials.listGroups(), (await readAccountGroupHints())?.image) }
   }
   const businesses = new Map<RealmAccountSiteId, ReturnType<typeof createBusiness>>()
   type CanvasRunListener = Parameters<ReturnType<typeof createCanvasRunService>['subscribe']>[0]

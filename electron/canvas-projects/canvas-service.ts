@@ -1,0 +1,601 @@
+import { randomUUID } from 'node:crypto'
+import type { ImageResolution } from '../ai-chat-protocol'
+import { isRecoveryUuid } from '../recovery-inbox-v1'
+import type {
+  CanvasAssetImage, CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasFeatures,
+  CanvasGenerationTask, CanvasProjectSnapshot, CanvasProjectSummary, CanvasSaveResult, CanvasTurn, CanvasTurnPlace,
+} from '../ui-bridge/core/canvas-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
+import { createCanvasBoardStore, withoutRunning, type ListedBoard } from './canvas-board-store'
+import { attachClassicPictures, classicCanvasName, convertClassicCanvas, type ClassicCanvasProject } from './canvas-classic-import'
+import { findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
+import { CanvasFailure, canvasMessages } from './canvas-failure'
+import type { CanvasFolder } from './canvas-folder'
+import { createCanvasGeneration, type CanvasAccount, type NewOutput, type NewTurn } from './canvas-generation'
+import { createCanvasLibrary, maximumPictureBytes, type CanvasPicture } from './canvas-library'
+import { buildGenerationOptions, createCanvasModels, resolveCanvasSize, type CanvasImageModel, type CanvasModelSource } from './canvas-models'
+import type { CanvasPictureSender } from './canvas-picture-sender'
+import { cropPixels, encodePng, normalizeCrop, removePlainBackground } from './canvas-pixels'
+import { buildEditPlan, buildKitPlan, describeRecipe, requiredTask, type CanvasPictureDecoder, type PicturePlan } from './canvas-recipes'
+import type { CanvasTemplates } from './canvas-templates'
+
+/** 主进程认得的那一次登录。 */
+export interface CanvasAccountTicket {
+  readonly lease: UiAccountLease
+  isCurrent(): boolean
+}
+
+/** 系统的选文件、存文件窗口。客户关掉了回空的。 */
+export interface CanvasFileDialogs {
+  pickPictures(multiple: boolean): Promise<readonly string[]>
+  pickSavePath(suggestedName: string): Promise<string | null>
+  pickSaveFolder(): Promise<string | null>
+  readClipboardPicture(): Promise<Buffer | null>
+  readPicture(filePath: string): Promise<{ readonly name: string; readonly bytes: Buffer }>
+  /** 客户在另存为窗口里已经同意覆盖。 */
+  writePicture(filePath: string, bytes: Buffer): Promise<void>
+  /** 放进文件夹里，重名的后面加数字，不盖别的文件。 */
+  addPicture(folder: string, name: string, bytes: Buffer): Promise<void>
+}
+
+export interface CanvasCodec extends CanvasPictureDecoder {
+  /** 最长边缩到不超过 `edge`；解不开回 null。 */
+  shrink(bytes: Buffer, edge: number): { readonly mimeType: string; readonly bytes: Buffer } | null
+}
+
+export interface CanvasClassicSource {
+  list(userId: number): Promise<readonly ClassicCanvasProject[]>
+  readPicture(userId: number, projectId: string, assetId: string): Promise<Buffer>
+}
+
+/** 当前账号那个站的几样服务。每个站各一份，用户编号在两个站上会重复，所以一次活从头到尾只用同一份。 */
+export interface CanvasBusiness {
+  readonly openFolder: (userId: number) => CanvasFolder
+  readonly desk: CanvasAccount['desk']
+  readonly sender: CanvasPictureSender
+  readonly models: CanvasModelSource
+  readonly classic: CanvasClassicSource
+}
+
+export interface CanvasServiceOptions {
+  readonly captureAccount: () => CanvasAccountTicket | null
+  readonly business: () => CanvasBusiness
+  readonly codec: CanvasCodec
+  /** 随包带的放大模型；装不上时给 null，入口不显示。 */
+  readonly upscale: ((bytes: Buffer, size: { readonly width: number; readonly height: number }, factor: 2 | 4, signal: AbortSignal) => Promise<Buffer>) | null
+  readonly dialogs: CanvasFileDialogs
+  readonly templates: CanvasTemplates
+  now?(): number
+  log?(event: string, error: unknown): void
+}
+
+/** 自己写的中文说明才给客户看，见 createUpscale 那边的几句。 */
+export class CanvasLocalWorkFailed extends Error {}
+
+const thumbnailEdge = 480
+const previewEdge = 1_600
+const maximumInlineBytes = 3 * 1024 * 1024
+const keptThumbnails = 300
+
+const retryable: ReadonlySet<CanvasErrorCode> = new Set(['READ_FAILED', 'WRITE_FAILED', 'FOLDER_NOT_READY'])
+
+/** 文件名当图片名用，后面的 .png 不要。 */
+export function readPictureTitle(fileName: string): string {
+  return fileName.replace(/\.(?:png|jpe?g|webp|gif|bmp|avif)$/i, '')
+}
+
+export function buildPictureFileName(title: string, extension: string): string {
+  const safe = title.replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, ' ').replace(/[. ]+$/g, '').trim()
+  // Windows 上这几个名字不能当文件名。
+  return `${!safe || /^(?:con|prn|aux|nul|com\d|lpt\d)$/i.test(safe) ? '图片' : safe}.${extension}`
+}
+
+export function createCanvasService(options: CanvasServiceOptions) {
+  const now = options.now ?? Date.now
+  const boards = createCanvasBoardStore({ shelf: 'projects/v1', now })
+  const myTemplates = createCanvasBoardStore({ shelf: 'projects/templates-v1', now })
+  const library = createCanvasLibrary({ now })
+  const models = createCanvasModels(now)
+  const listeners = new Set<(event: CanvasDomainEvent) => void>()
+  const thumbnails = new Map<string, CanvasAssetImage>()
+  const localWork = new Map<string, AbortController>()
+  const generation = createCanvasGeneration({
+    library, now, log: options.log,
+    renew(account) {
+      const current = openAccount()
+      return current && isSameUser(current, account) ? current : null
+    },
+  })
+
+  interface Account extends CanvasAccount {
+    readonly lease: UiAccountLease
+    readonly business: CanvasBusiness
+    emit(event: { readonly type: 'projects-changed' | 'assets-changed' } | { readonly type: 'local-work-finished'; readonly workId: string; readonly asset?: CanvasAssetSummary; readonly customerMessage?: string }): void
+  }
+
+  function openAccount(): Account | null {
+    const ticket = options.captureAccount()
+    if (!ticket) return null
+    const { lease } = ticket
+    function send(event: CanvasDomainEvent): void {
+      if (!ticket!.isCurrent()) return
+      for (const listener of listeners) listener(event)
+    }
+    const { sessionRevision } = lease
+    const business = options.business()
+    return {
+      lease, business, userId: lease.userId, folder: business.openFolder(lease.userId), desk: business.desk, download: business.sender.download,
+      isCurrent: ticket.isCurrent,
+      emit: (event) => send({ ...event, sessionRevision }),
+      turnChanged: (turn) => send({ type: 'turn-changed', sessionRevision, turn }),
+      assetsChanged: () => send({ type: 'assets-changed', sessionRevision }),
+    }
+  }
+
+  /** 两个站上的用户编号会重复，要连站一起比。 */
+  function isSameUser(left: CanvasAccount, right: CanvasAccount): boolean {
+    return left.userId === right.userId && left.desk === right.desk
+  }
+
+  async function folderReady(account: Account): Promise<boolean> {
+    try {
+      await account.folder.read(async () => undefined)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function failure(code: CanvasErrorCode, customerMessage: string): UiResult<never, CanvasErrorCode> {
+    return { ok: false, error: { code, customerMessage, retryable: retryable.has(code), actionHint: retryable.has(code) ? 'retry' : 'none' } }
+  }
+
+  /** 每个方法都走这里：没登录、中途换了账号、文件夹用不了、说得清的失败，各回各的。系统原话只进日志。 */
+  async function answer<T>(
+    action: string, fallback: 'READ_FAILED' | 'WRITE_FAILED', work: (account: Account) => Promise<T>,
+  ): Promise<UiResult<T, CanvasErrorCode>> {
+    const account = openAccount()
+    // 公用部分已经挡住没登录的，走到这里是刚好在换账号。
+    if (!account) throw new Error('账号正在切换')
+    try {
+      const data = await work(account)
+      if (!account.isCurrent()) throw new Error('账号正在切换')
+      return { ok: true, data }
+    } catch (error) {
+      if (!account.isCurrent()) throw new Error('账号正在切换')
+      if (error instanceof CanvasFailure) return failure(error.code, error.message)
+      options.log?.(`canvas.${action}.failed`, error)
+      if (!await folderReady(account)) return failure('FOLDER_NOT_READY', canvasMessages.folderNotReady)
+      return failure(fallback, fallback === 'READ_FAILED' ? canvasMessages.readFailed : canvasMessages.writeFailed)
+    }
+  }
+
+  const read = <T>(action: string, work: (account: Account) => Promise<T>) => answer(action, 'READ_FAILED', work)
+  const write = <T>(action: string, work: (account: Account) => Promise<T>) => answer(action, 'WRITE_FAILED', work)
+
+  function summarize(board: ListedBoard): CanvasProjectSummary {
+    if (board.state !== 'ready') {
+      return {
+        projectId: board.projectId, name: board.state === 'damaged' ? '打不开的画布' : '更新版本存的画布',
+        createdAt: board.modifiedAt, updatedAt: board.modifiedAt, nodeCount: 0, problem: board.state,
+      }
+    }
+    const { projectId, name, createdAt, updatedAt, document } = board.project
+    const coverAssetId = findCanvasCover(document)
+    return { projectId, name, createdAt, updatedAt, nodeCount: document.nodes.length, ...(coverAssetId ? { coverAssetId } : {}) }
+  }
+
+  function snapshot(project: StoredCanvasProject, fromBackup = false): CanvasProjectSnapshot {
+    const { projectId, name, updatedAt, revision, document } = project
+    return { projectId, name, updatedAt, revision, document, ...(fromBackup ? { restoredFromBackup: true as const } : {}) }
+  }
+
+  function saved({ projectId, revision, updatedAt }: StoredCanvasProject): CanvasSaveResult {
+    return { projectId, revision, updatedAt }
+  }
+
+  function modelOwner({ lease }: Account): string {
+    return `${lease.siteId}/${lease.userId}/${lease.sessionRevision}`
+  }
+
+  function requireModel(account: Account, modelId: string, task: CanvasGenerationTask): Promise<CanvasImageModel> {
+    return models.require(modelOwner(account), account.business.models, modelId, task)
+  }
+
+  function requireResolution(model: CanvasImageModel, value: string | undefined): ImageResolution | undefined {
+    if (value === undefined) return model.resolutions[0]
+    const found = model.resolutions.find((resolution) => resolution === value)
+    if (!found) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个清晰度，请换一档再试。')
+    return found
+  }
+
+  async function readAll(account: Account, assetIds: readonly string[]): Promise<CanvasPicture[]> {
+    const pictures: CanvasPicture[] = []
+    for (const assetId of assetIds) pictures.push(await library.read(account.folder, assetId))
+    return pictures
+  }
+
+  interface Start {
+    readonly turn: Omit<NewTurn, 'modelId' | 'modelName'>
+    readonly model: CanvasImageModel
+    readonly startNew: boolean
+    readonly retryOutputId?: string
+    readonly plans: readonly (PicturePlan & { readonly kitItem?: NewOutput['kitItem'] })[]
+  }
+
+  async function begin(account: Account, start: Start): Promise<CanvasTurn> {
+    const { turn, model, plans, startNew, retryOutputId } = start
+    const operation = retryOutputId ? await generation.findOperation(account, turn.place, turn.projectId, retryOutputId) : null
+    if (retryOutputId && !operation) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
+    return generation.start(account, { ...turn, modelId: model.id, modelName: model.name }, startNew, async () => plans.map(({ kitItem, ...plan }, index) => {
+      const outputId = randomUUID()
+      return {
+        outputId, kitItem, operationId: index === 0 && operation ? operation : outputId,
+        send: (context) => account.business.sender.send({ ...plan, userId: account.userId, group: model.group, model: model.id }, context),
+      }
+    }))
+  }
+
+  /** 同一个点击编号已经登记过：直接交回那一轮，不再读图、不再问型号。 */
+  async function startedBefore(account: Account, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn | null> {
+    return (await generation.list(account, place, projectId)).find((turn) => turn.turnId === turnId) ?? null
+  }
+
+  function remember(key: string, image: CanvasAssetImage): void {
+    thumbnails.set(key, image)
+    if (thumbnails.size > keptThumbnails) thumbnails.delete(thumbnails.keys().next().value!)
+  }
+
+  function render({ assetId, bytes, mimeType, width, height }: CanvasPicture, edge: number): CanvasAssetImage {
+    const small = Math.max(width, height) <= edge && bytes.length <= maximumInlineBytes
+    const shown = small ? { bytes, mimeType } : options.codec.shrink(bytes, edge) ?? (bytes.length <= maximumPictureBytes / 4 ? { bytes, mimeType } : null)
+    if (!shown) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片太大，暂时显示不出来。')
+    return { assetId, dataUrl: `data:${shown.mimeType};base64,${shown.bytes.toString('base64')}`, width, height }
+  }
+
+  async function addPicture(account: Account, bytes: Buffer, title: string, origin: 'imported' | 'local' | 'edited'): Promise<CanvasAssetSummary> {
+    const projectId = await account.desk.standaloneProject(account.userId)
+    const asset = await library.add(account.folder, projectId, bytes, { title, origin })
+    account.assetsChanged()
+    return asset
+  }
+
+  async function titleOf(account: Account, assetId: string): Promise<string> {
+    return (await library.describe(account.folder, assetId))?.title ?? '图片'
+  }
+
+  /** 本机处理先回编号，慢慢做；做完、没做成都发一次事件。换了账号就不要了。 */
+  function startLocalWork(account: Account, suffix: string, assetId: string, work: (picture: CanvasPicture, signal: AbortSignal) => Promise<Buffer>): { readonly workId: string } {
+    if (localWork.size >= 3) throw new CanvasFailure('LIMIT_REACHED', '还有图片在处理，做完再试。')
+    const workId = randomUUID()
+    const controller = new AbortController()
+    localWork.set(workId, controller)
+    void (async () => {
+      try {
+        const picture = await library.read(account.folder, assetId)
+        const bytes = await work(picture, controller.signal)
+        controller.signal.throwIfAborted()
+        const asset = await addPicture(account, bytes, `${await titleOf(account, assetId)} ${suffix}`, 'local')
+        account.emit({ type: 'local-work-finished', workId, asset })
+      } catch (error) {
+        if (!account.isCurrent()) return
+        if (!(error instanceof CanvasFailure || error instanceof CanvasLocalWorkFailed)) options.log?.('canvas.local-work.failed', error)
+        account.emit({
+          type: 'local-work-finished', workId,
+          customerMessage: error instanceof CanvasFailure || error instanceof CanvasLocalWorkFailed ? error.message : '没有处理好，请稍后再试。',
+        })
+      } finally {
+        localWork.delete(workId)
+      }
+    })()
+    return { workId }
+  }
+
+  const features: CanvasFeatures = {
+    image: true, video: false, kit: true, upscale: options.upscale !== null, cutout: true, prompts: false, templates: true, assistant: false,
+    classicImport: true,
+  }
+
+  const service: CanvasDomainService = {
+    getOverview: () => read('overview', async (account) => ({ features, folderReady: await folderReady(account), maximumNodes: maximumCanvasNodes })),
+
+    listProjects: () => read('projects', async (account) => (await boards.list(account.folder))
+      .filter((board) => board.state !== 'ready' || !board.project.deletedAt).map(summarize)
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))),
+    createProject: ({ name }) => write('project-create', async (account) => {
+      const project = await boards.create(account.folder, name, { nodes: [], edges: [] })
+      account.emit({ type: 'projects-changed' })
+      return snapshot(project)
+    }),
+    openProject: ({ projectId }) => read('project-open', async (account) => {
+      const { project, fromBackup } = await boards.open(account.folder, projectId)
+      return snapshot(project, fromBackup)
+    }),
+    // 界面隔一会儿就存一次，不为这个让列表跟着重读；改名、新建、删除才发 projects-changed。
+    saveProject: ({ projectId, baseRevision, document }) => write('project-save', async (account) => (
+      saved(await boards.save(account.folder, projectId, baseRevision, document))
+    )),
+    renameProject: ({ projectId, name }) => write('project-rename', async (account) => {
+      const project = await boards.rename(account.folder, projectId, name)
+      account.emit({ type: 'projects-changed' })
+      return saved(project)
+    }),
+    duplicateProject: ({ projectId }) => write('project-duplicate', async (account) => {
+      const project = await boards.duplicate(account.folder, projectId)
+      account.emit({ type: 'projects-changed' })
+      return summarize({ state: 'ready', project })
+    }),
+    deleteProject: ({ projectId }) => write('project-delete', async (account) => {
+      await boards.remove(account.folder, projectId)
+      account.emit({ type: 'projects-changed' })
+      return null
+    }),
+    restoreProject: ({ projectId }) => write('project-restore', async (account) => {
+      const project = await boards.restore(account.folder, projectId)
+      account.emit({ type: 'projects-changed' })
+      return summarize({ state: 'ready', project })
+    }),
+
+    listClassicProjects: () => read('classic-list', async (account) => {
+      const [classic, listed] = await Promise.all([account.business.classic.list(account.userId), boards.list(account.folder)])
+      const imported = new Map(listed.flatMap((board) => board.state === 'ready' && board.project.classicId && !board.project.deletedAt
+        ? [[board.project.classicId, board.project.projectId] as const] : []))
+      return classic.filter(({ archivedAt }) => !archivedAt).map(({ id, updatedAt, workflow }): CanvasClassicProjectSummary => ({
+        classicId: id, name: classicCanvasName(workflow), updatedAt, nodeCount: Array.isArray(workflow.nodes) ? workflow.nodes.length : 0,
+        ...(imported.has(id) ? { importedProjectId: imported.get(id) } : {}),
+      })).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    }),
+    importClassicProject: ({ classicId }) => write('classic-import', async (account) => {
+      const project = (await account.business.classic.list(account.userId)).find(({ id }) => id === classicId)
+      if (!project) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
+      const converted = convertClassicCanvas(project)
+      if (!converted) throw new CanvasFailure('LIMIT_REACHED', `这个画布的内容超过了 ${maximumCanvasNodes} 个，新画布放不下。`)
+      const assets = new Map<string, string>()
+      const copied = new Map<string, string>()
+      for (const [nodeId, classicAssetId] of converted.pictures) {
+        if (!account.isCurrent()) throw new Error('账号正在切换')
+        const known = copied.get(classicAssetId)
+        if (known) {
+          assets.set(nodeId, known)
+          continue
+        }
+        try {
+          const bytes = await account.business.classic.readPicture(account.userId, project.id, classicAssetId)
+          const title = converted.document.nodes.find(({ id }) => id === nodeId)?.title ?? '图片'
+          const { assetId } = await addPicture(account, bytes, title, 'imported')
+          copied.set(classicAssetId, assetId)
+          assets.set(nodeId, assetId)
+        } catch (error) {
+          // 原图不在了、读不出来：留一个空格子，别的照样带过来。
+          account.folder.assertCurrent()
+          options.log?.('canvas.classic-picture.missing', error)
+        }
+      }
+      const created = await boards.create(account.folder, converted.name, attachClassicPictures(converted.document, assets), project.id)
+      account.emit({ type: 'projects-changed' })
+      return { project: summarize({ state: 'ready', project: created }), skippedNodes: converted.skippedNodes, missingAssets: converted.pictures.size - assets.size }
+    }),
+
+    listAssets: ({ cursor, limit }) => read('assets', (account) => library.list(account.folder, cursor, limit)),
+    getAssetImage: ({ assetId, size }) => read('asset-image', async (account) => {
+      const key = `${modelOwner(account)}/${assetId}`
+      const known = size === 'thumbnail' ? thumbnails.get(key) : undefined
+      if (known) return known
+      const image = render(await library.read(account.folder, assetId), size === 'thumbnail' ? thumbnailEdge : previewEdge)
+      if (size === 'thumbnail' && account.isCurrent()) remember(key, image)
+      return image
+    }),
+    importPictures: ({ source, multiple }) => write('import', async (account) => {
+      if (source === 'clipboard') {
+        const bytes = await options.dialogs.readClipboardPicture()
+        if (!bytes) throw new CanvasFailure('NOT_FOUND', '剪贴板里没有图片。')
+        return [await addPicture(account, bytes, '粘贴的图片', 'imported')]
+      }
+      const paths = await options.dialogs.pickPictures(multiple)
+      if (!paths.length) throw new CanvasFailure('CANCELLED', '没有选图片。')
+      if (paths.length > 50) throw new CanvasFailure('LIMIT_REACHED', '一次最多选 50 张。')
+      if (!account.isCurrent()) throw new Error('账号正在切换')
+      const added: CanvasAssetSummary[] = []
+      let refused: CanvasFailure | null = null
+      for (const filePath of paths) {
+        try {
+          const { name, bytes } = await options.dialogs.readPicture(filePath)
+          added.push(await addPicture(account, bytes, readPictureTitle(name), 'imported'))
+        } catch (error) {
+          if (!(error instanceof CanvasFailure)) throw error
+          refused = error
+        }
+      }
+      if (!added.length && refused) throw refused
+      return added
+    }),
+    importPictureBytes: ({ name, bytes }) => write('import-bytes', (account) => (
+      addPicture(account, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), readPictureTitle(name), 'imported')
+    )),
+    exportPictures: ({ assetIds }) => write('export', async (account) => {
+      if (assetIds.length === 1) {
+        const picture = await library.read(account.folder, assetIds[0])
+        const target = await options.dialogs.pickSavePath(buildPictureFileName(await titleOf(account, assetIds[0]), picture.extension))
+        if (!target) throw new CanvasFailure('CANCELLED', '没有保存。')
+        account.folder.assertCurrent()
+        await options.dialogs.writePicture(target, picture.bytes)
+        return { saved: 1 }
+      }
+      const folder = await options.dialogs.pickSaveFolder()
+      if (!folder) throw new CanvasFailure('CANCELLED', '没有保存。')
+      let count = 0
+      for (const assetId of assetIds) {
+        const picture = await library.read(account.folder, assetId)
+        account.folder.assertCurrent()
+        await options.dialogs.addPicture(folder, buildPictureFileName(await titleOf(account, assetId), picture.extension), picture.bytes)
+        count += 1
+      }
+      return { saved: count }
+    }),
+    removeAsset: ({ assetId }) => write('asset-remove', async (account) => {
+      await library.setRemoved(account.folder, assetId, true)
+      account.assetsChanged()
+      return null
+    }),
+    restoreAsset: ({ assetId }) => write('asset-restore', async (account) => {
+      await library.setRemoved(account.folder, assetId, false)
+      account.assetsChanged()
+      return null
+    }),
+
+    getGenerationOptions: () => read('models', async (account) => buildGenerationOptions(await models.load(modelOwner(account), account.business.models))),
+    listTurns: ({ place, projectId }) => read('turns', async (account) => {
+      if (place === 'board' && !projectId) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
+      return generation.list(account, place, place === 'board' ? projectId! : null)
+    }),
+    generateImages: (input) => write('generate', async (account) => {
+      const { clientRequestId, projectId, prompt, count, referenceAssetIds } = input
+      const place = projectId ? 'board' : 'image'
+      const before = await startedBefore(account, clientRequestId, place, projectId ?? null)
+      if (before) return before
+      if (projectId) await boards.open(account.folder, projectId)
+      const model = await requireModel(account, input.modelId, referenceAssetIds.length ? 'edit' : 'image')
+      const resolution = requireResolution(model, input.resolution)
+      const ratio = model.automaticRatio ? null : input.ratio ?? '1:1'
+      const size = ratio === null ? undefined : resolveCanvasSize(ratio) ?? undefined
+      if (ratio !== null && !size) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个比例，请换一个再试。')
+      const sources = (await readAll(account, referenceAssetIds)).map(({ bytes }) => bytes)
+      return begin(account, {
+        turn: { turnId: clientRequestId, place, projectId: projectId ?? null, prompt, ratio, resolution: resolution ?? null, referenceAssetIds },
+        model, startNew: input.startNew === true, retryOutputId: input.retryOutputId,
+        plans: Array.from({ length: count }, () => ({ prompt, size, resolution, sources })),
+      })
+    }),
+    editImage: (input) => write('edit', async (account) => {
+      const { clientRequestId, assetId, recipe, count } = input
+      const before = await startedBefore(account, clientRequestId, 'edit', null)
+      if (before) return before
+      const model = await requireModel(account, input.modelId, requiredTask(recipe))
+      const resolution = requireResolution(model, input.resolution)
+      const source = await library.read(account.folder, assetId)
+      const backgroundId = recipe.tool === 'background' ? recipe.backgroundAssetId : undefined
+      const background = backgroundId ? await library.read(account.folder, backgroundId) : null
+      const plan = await buildEditPlan(recipe, source, background, model, resolution, options.codec)
+      return begin(account, {
+        turn: {
+          turnId: clientRequestId, place: 'edit', projectId: null, prompt: describeRecipe(recipe), ratio: null, resolution: resolution ?? null,
+          referenceAssetIds: [assetId, ...(backgroundId ? [backgroundId] : [])],
+        },
+        model, startNew: input.startNew === true, retryOutputId: input.retryOutputId, plans: Array.from({ length: count }, () => plan),
+      })
+    }),
+    generateKit: (input) => write('kit', async (account) => {
+      const { clientRequestId, productAssetId, styleAssetId, items } = input
+      const before = await startedBefore(account, clientRequestId, 'kit', null)
+      if (before) return before
+      const model = await requireModel(account, input.modelId, 'edit')
+      const resolution = requireResolution(model, input.resolution)
+      const product = await library.read(account.folder, productAssetId)
+      const style = styleAssetId ? await library.read(account.folder, styleAssetId) : null
+      return begin(account, {
+        turn: {
+          turnId: clientRequestId, place: 'kit', projectId: null, prompt: '商品套图', ratio: null, resolution: resolution ?? null,
+          referenceAssetIds: [productAssetId, ...(styleAssetId ? [styleAssetId] : [])],
+        },
+        model, startNew: input.startNew === true, plans: items.map((kitItem) => ({ ...buildKitPlan(kitItem, product, style, model, resolution), kitItem })),
+      })
+    }),
+    stopTurn: ({ turnId, projectId }) => write('stop', async (account) => {
+      const board = projectId ?? null
+      return generation.stop(account, turnId, await generation.findPlace(account, turnId, board), board)
+    }),
+    checkOutput: ({ turnId, outputId, projectId }) => write('check', async (account) => {
+      const board = projectId ?? null
+      return generation.check(account, turnId, outputId, await generation.findPlace(account, turnId, board), board)
+    }),
+
+    cropPicture: ({ assetId, box }) => write('crop', async (account) => {
+      const picture = await library.read(account.folder, assetId)
+      const pixels = options.codec.decode(picture.bytes)
+      if (!pixels) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能裁剪，请换成 PNG 或 JPG。')
+      const area = normalizeCrop(box, pixels.width, pixels.height)
+      if (!area) throw new CanvasFailure('PICTURE_UNSUPPORTED', '请先选好要留下的部分。')
+      return addPicture(account, await encodePng(cropPixels(pixels, area)), `${await titleOf(account, assetId)} 裁剪`, 'local')
+    }),
+    cutoutPicture: ({ assetId }) => write('cutout', async (account) => startLocalWork(account, '抠图', assetId, async (picture) => {
+      const pixels = options.codec.decode(picture.bytes)
+      if (!pixels) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能抠图，请换成 PNG 或 JPG。')
+      const cut = await removePlainBackground(pixels)
+      if (!cut) throw new CanvasFailure('PICTURE_UNSUPPORTED', '本机抠图只适合纯色背景，这张的背景比较复杂。可以用「换背景」。')
+      return encodePng(cut)
+    })),
+    upscalePicture: ({ assetId, factor }) => write('upscale', async (account) => {
+      const { upscale } = options
+      if (!upscale) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这台电脑上暂时不能放大图片。')
+      return startLocalWork(account, `放大 ${factor} 倍`, assetId, ({ bytes, width, height }, signal) => upscale(bytes, { width, height }, factor, signal))
+    }),
+
+    listTemplates: () => read('templates', async (account) => {
+      const mine = (await myTemplates.list(account.folder)).flatMap((board) => board.state === 'ready' && !board.project.deletedAt ? [board.project] : [])
+      return [
+        ...(await options.templates.list(account.lease.siteId)).map(({ templateId, title, description }) => ({ templateId, origin: 'official' as const, title, description })),
+        ...mine.sort((left, right) => right.createdAt.localeCompare(left.createdAt)).map((project) => {
+          const coverAssetId = findCanvasCover(project.document)
+          return { templateId: project.projectId, origin: 'mine' as const, title: project.name, savedAt: project.createdAt, ...(coverAssetId ? { coverAssetId } : {}) }
+        }),
+      ]
+    }),
+    useTemplate: ({ templateId }) => write('template-use', async (account) => {
+      const official = await options.templates.open(account.lease.siteId, templateId)
+      const source = official ?? (isRecoveryUuid(templateId) ? await myTemplates.open(account.folder, templateId).then(({ project }) => ({ title: project.name, document: project.document })) : null)
+      if (!source) throw new CanvasFailure('NOT_FOUND', '没有找到这个模板。')
+      const name = [...source.title].slice(0, maximumCanvasNameLength).join('').trim()
+      const project = await boards.create(account.folder, name, source.document)
+      account.emit({ type: 'projects-changed' })
+      return snapshot(project)
+    }),
+    saveTemplate: ({ projectId, name }) => write('template-save', async (account) => {
+      const { project } = await boards.open(account.folder, projectId)
+      const template = await myTemplates.create(account.folder, name, withoutRunning(project.document))
+      const coverAssetId = findCanvasCover(template.document)
+      return { templateId: template.projectId, origin: 'mine' as const, title: template.name, savedAt: template.createdAt, ...(coverAssetId ? { coverAssetId } : {}) }
+    }),
+    deleteTemplate: ({ templateId }) => write('template-delete', async (account) => {
+      await myTemplates.remove(account.folder, templateId)
+      return null
+    }),
+
+    // 提示词库和创作助手还没有接，features 里写着 false，界面没有入口。
+    listPrompts: async () => ({ ok: true, data: [] }),
+    savePrompt: async () => failure('WRITE_FAILED', '提示词库还不能用。'),
+    setPromptFavorite: async () => failure('WRITE_FAILED', '提示词库还不能用。'),
+    deletePrompt: async () => failure('WRITE_FAILED', '提示词库还不能用。'),
+    planPictures: async () => failure('MODEL_UNAVAILABLE', '创作助手还不能用。'),
+
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+
+  function forget(): void {
+    boards.forget()
+    myTemplates.forget()
+    models.forget()
+    thumbnails.clear()
+  }
+
+  return {
+    service,
+    /** 要换账号、要退出：排队的不发，本机处理停下。 */
+    stop(): void {
+      generation.stopAll()
+      for (const controller of localWork.values()) controller.abort()
+    },
+    forget,
+    activeCount: () => generation.activeCount() + localWork.size,
+    dispose(): void {
+      listeners.clear()
+      generation.stopAll()
+      for (const controller of localWork.values()) controller.abort()
+      forget()
+    },
+  }
+}
+
+export type CanvasHost = ReturnType<typeof createCanvasService>

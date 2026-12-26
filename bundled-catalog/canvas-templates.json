@@ -9,9 +9,9 @@
       {
         "meta": {
           "id": "xm.tpl.ecom-promo-dual-slot.v1",
-          "title": "电商商品宣传图（通用双槽演示）",
+          "title": "商品宣传图",
           "category": "ecommerce",
-          "description": "随包通用双槽结构示例：支持上传自有产品图与风格参考图生成电商主图（完整商用模板登录后从签名源同步）。",
+          "description": "放上自己的商品图和一张喜欢的风格图，做一张宣传图。",
           "logicalCapabilityId": "xm.ecom.promo.v1",
           "sites": ["xm", "api"],
           "minAppVersion": "1.0.0",
@@ -22,7 +22,7 @@
           {
             "id": "product_image",
             "type": "image",
-            "label": "自有产品图（主体保真）",
+            "label": "商品图",
             "required": true,
             "referenceRole": "source",
             "maxCount": 1
@@ -30,7 +30,7 @@
           {
             "id": "style_reference",
             "type": "image",
-            "label": "风格/构图参考图",
+            "label": "风格参考图",
             "required": true,
             "referenceRole": "reference",
             "maxCount": 2
@@ -41,7 +41,7 @@
             "label": "补充画面描述",
             "required": false,
             "placeholder": "描述场景光线与构图需求",
-            "default": "保持自有产品图主体外观一致，参考构图质感生成干净的电商展示图。",
+            "default": "商品的外形、颜色和文字保持不变，照着参考图的风格和构图，做一张干净的商品宣传图。",
             "maxLength": 1000
           },
           {
