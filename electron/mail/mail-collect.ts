@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
+import { toFilteredMail } from './mail-run'
 import { cleanHtmlText, cleanPlainText, detectForeignLanguage, maskLinks, MAX_MAIL_TEXT } from './mail-text'
 import { decodeMailPart, parseMailHeader, trimToLength, type MailSender } from './mime-decode'
 import { mailLoginNames, mailProviders, resolveMailHost } from './providers'
@@ -149,7 +150,7 @@ export function screenMail(mailbox: MailboxAccess, mail: ReceivedMail, rules: Ma
   const { mailId, sender, subject, fullText } = mail
   const matched = classifyMail(subject, fullText, sender)
   const reason = findBlockReason({ subject, text: fullText, sender, matched }, rules)
-  if (reason) return { mailId, mailboxId: mailbox.mailboxId, reason }
+  if (reason) return toFilteredMail({ mailId, mailboxId: mailbox.mailboxId }, reason, rules)
   const text = trimToLength(fullText, MAX_MAIL_TEXT).trimEnd()
   return {
     mailId, mailboxId: mailbox.mailboxId, providerId: mailbox.providerId,

@@ -21,5 +21,5 @@ export function storedReport(change: Partial<StoredReport> = {}): StoredReport {
 }
 
 export function mailRules(change: Partial<MailRuleSettings> = {}): MailRuleSettings {
-  return { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: [], isSenderBlocked: () => false, ...change }
+  return { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: [], isSenderBlocked: () => false, customRules: 'rules-1', ...change }
 }

@@ -14,7 +14,7 @@ import { collectFrequentSenders, collectMailbox, createMailboxId, createRunBudge
 import { formatDay, localDay, parseDayText } from './mail-dates'
 import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, type StoredFilteredMail, type StoredMail, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport, type StoredSender } from './mail-records'
 import { buildMailBody, buildReportSummary, buildReportView, canRemind, isSuspicious, resolveRerun, sortReports } from './mail-report'
-import { normalizeKeyword, type MailRuleSettings } from './mail-rules'
+import { describeCustomRules, normalizeKeyword, type MailRuleSettings } from './mail-rules'
 import {
   adoptConclusions, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, listMailboxIds, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type MailboxOutcome,
 } from './mail-run'
@@ -481,7 +481,7 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   function buildRules({ profile }: Session): MailRuleSettings {
     const blocked = new Set(profile.blockedSenders.map(({ address }) => address))
-    return { filtered: profile.filtered, blockedKeywords: profile.blockedKeywords, isSenderBlocked: (address) => blocked.has(address) }
+    return { filtered: profile.filtered, blockedKeywords: profile.blockedKeywords, isSenderBlocked: (address) => blocked.has(address), customRules: describeCustomRules(profile.blockedKeywords, [...blocked]) }
   }
 
   function combineSignals(session: Session, mailboxIds: Iterable<string>, others: readonly AbortSignal[] = []): AbortSignal {

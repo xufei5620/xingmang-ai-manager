@@ -6,7 +6,7 @@ import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
 const mailbox: MailboxAccess = { mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'code-123456' }
 const now = new Date('2026-12-26T08:00:00Z')
 const since = new Date('2026-12-25T08:00:00Z')
-const rules: MailRuleSettings = { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: ['离婚'], isSenderBlocked: (address) => address === 'blocked@a.test' }
+const rules: MailRuleSettings = { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: ['离婚'], isSenderBlocked: (address) => address === 'blocked@a.test', customRules: 'rules-1' }
 
 function mail(uid: number, minutesAgo: number, text = '请提供报价。', extra: Partial<FakeMail> = {}): FakeMail {
   return { uid, receivedAt: new Date(now.getTime() - minutesAgo * 60_000), from: '陈越 <chen@example.test>', subject: '茶杯', text, ...extra }

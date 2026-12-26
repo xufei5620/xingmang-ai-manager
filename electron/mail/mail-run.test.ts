@@ -33,6 +33,9 @@ describe('checking the rules again before sending', () => {
     expect(canReuseFiltered({ ...filtered, reason: 'verification' }, bankOff)).toBe(true)
     expect(canReuseFiltered({ ...filtered, reason: 'bank' }, bankOff)).toBe(false)
     expect(canReuseFiltered({ ...filtered, reason: 'medical' }, bankOff)).toBe(true)
+    // 客户自己定的规则是同一套就不再下，换过了才重新看；没记着是哪一套的也重新看。
+    expect(canReuseFiltered({ ...filtered, reason: 'custom', customRules: 'rules-1' }, bankOff)).toBe(true)
+    expect(canReuseFiltered({ ...filtered, reason: 'custom', customRules: 'rules-1' }, mailRules({ customRules: 'rules-2' }))).toBe(false)
     expect(canReuseFiltered({ ...filtered, reason: 'custom' }, bankOff)).toBe(false)
   })
 })
@@ -78,7 +81,7 @@ describe('choosing what to send', () => {
     const report = storedReport({ mails: [storedMail('1', { subject: '官司' }), storedMail('2', { truncated: true }), storedMail('3')] })
     const batch = selectBatch(report, mailRules({ blockedKeywords: ['官司'] }))
     expect(batch.mails.map(({ mailId }) => mailId)).toEqual(['mail-000003'])
-    expect(batch.report.filtered).toEqual([{ mailId: 'mail-000001', mailboxId: mailboxA, reason: 'custom' }])
+    expect(batch.report.filtered).toEqual([{ mailId: 'mail-000001', mailboxId: mailboxA, reason: 'custom', customRules: 'rules-1' }])
     expect(batch.report.mails.map(({ state }) => state)).toEqual(['unsent', 'waiting'])
   })
 

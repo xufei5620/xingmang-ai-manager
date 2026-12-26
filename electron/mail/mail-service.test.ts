@@ -285,6 +285,28 @@ describe('updating again', () => {
     }
   })
 
+  it('does not download blocked mail again while the rules are the same, so that older mail gets its turn', async () => {
+    for (const block of ['keyword', 'sender'] as const) {
+      const bench = await createMailBench()
+      for (let uid = 1; uid <= 10; uid += 1) arrive(bench, uid, {}, 120)
+      for (let uid = 11; uid <= 60; uid += 1) arrive(bench, uid, { subject: `推广 ${uid}`, from: '市集 <ads@example.test>' })
+      await bench.connect()
+      const sender = unwrap(await bench.service.getState()).frequentSenders.find(({ name }) => name === '市集')!
+      if (block === 'keyword') await allow(bench, { blockedKeywords: ['推广'] })
+      else unwrap(await bench.service.setSenderBlocked({ senderId: sender.senderId, blocked: true }))
+      const downloads = () => bench.servers.qq.commands.filter((command) => /^UID FETCH (?:1[1-9]|[2-6]\d) .*BODY\.PEEK\[1\]/.test(command)).length
+      expect(await bench.accept()).toMatchObject({ receivedCount: 50, skippedCount: 10, items: [] })
+      expect(downloads()).toBe(50)
+      expect(await bench.runNow()).toMatchObject({ receivedCount: 60, skippedCount: 0 })
+      expect(downloads()).toBe(50)
+      // 规则变了才重新看，放宽了的这次就列出来。
+      if (block === 'keyword') await allow(bench, { blockedKeywords: [] })
+      else unwrap(await bench.service.setSenderBlocked({ senderId: sender.senderId, blocked: false }))
+      expect((await bench.runNow()).items).toHaveLength(60)
+      expect(downloads()).toBe(100)
+    }
+  })
+
   it('goes on from the same place after the password was renewed', async () => {
     const bench = await createConnected()
     await bench.accept()

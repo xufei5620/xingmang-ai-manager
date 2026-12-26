@@ -107,6 +107,8 @@ export interface StoredFilteredMail {
   readonly mailId: string
   readonly mailboxId: string
   readonly reason: MailBlockReason
+  /** 客户自己定的规则挡下来的，记着当时是哪一套：没变就不用重新下载。 */
+  readonly customRules?: string
 }
 
 export interface StoredReport {
@@ -348,7 +350,10 @@ export function parseMailReport(value: unknown): StoredReport | null {
       mails: list(report.mails, 5_000, readMail),
       filtered: list(report.filtered, 20_000, (item) => {
         const mail = record(item)
-        return { mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), reason: oneOf(mail.reason, blockReasons) }
+        return {
+          mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), reason: oneOf(mail.reason, blockReasons),
+          ...(mail.customRules === undefined ? {} : { customRules: identifier(mail.customRules) }),
+        }
       }),
       skipped: Object.fromEntries(Object.entries(record(report.skipped)).slice(0, 100).map(([mailboxId, skipped]) => [identifier(mailboxId), count(skipped)])),
       failedMailboxIds: list(report.failedMailboxIds, 100, identifier),

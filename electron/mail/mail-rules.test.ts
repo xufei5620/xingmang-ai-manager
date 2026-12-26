@@ -1,6 +1,6 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { classifyMail, detectImpersonation, findBlockReason, matchesKeyword, type MailRuleSettings } from './mail-rules'
+import { classifyMail, describeCustomRules, detectImpersonation, findBlockReason, matchesKeyword, type MailRuleSettings } from './mail-rules'
 
 const friend = { name: '陈越', address: 'chen@example.test' }
 
@@ -8,7 +8,7 @@ function classify(subject: string, text = '', sender = friend) {
   return classifyMail(subject, text, sender)
 }
 
-const settings: MailRuleSettings = { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: [], isSenderBlocked: () => false }
+const settings: MailRuleSettings = { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: [], isSenderBlocked: () => false, customRules: 'rules-1' }
 
 describe('verification codes and sign-in alerts', () => {
   it('catches them however they are written', () => {
@@ -46,6 +46,16 @@ describe('private kinds of mail', () => {
 
   it('remembers every kind a mail belongs to', () => {
     expect(classify('工资已发放', '工资条见附件，您的信用卡账单已出')).toEqual(['bank', 'payroll'])
+  })
+})
+
+describe('describeCustomRules', () => {
+  it('changes with the words and the senders, not with their order', () => {
+    const rules = describeCustomRules(['离婚', '官司'], ['a@x.test', 'b@x.test'])
+    expect(describeCustomRules(['官司', '离婚'], ['b@x.test', 'a@x.test'])).toBe(rules)
+    expect(describeCustomRules(['官司'], ['a@x.test', 'b@x.test'])).not.toBe(rules)
+    expect(describeCustomRules(['离婚', '官司'], ['a@x.test'])).not.toBe(rules)
+    expect(describeCustomRules(['a'], ['b'])).not.toBe(describeCustomRules(['b'], ['a']))
   })
 })
 

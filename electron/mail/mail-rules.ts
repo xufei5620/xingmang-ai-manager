@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { MailPrivacyCategory } from '../ui-bridge/core/mail-contract'
 import type { MailSender } from './mime-decode'
 import { removeInvisibleCharacters } from './mime-decode'
@@ -118,8 +119,14 @@ export function matchesKeyword(subject: string, text: string, keywords: readonly
 export interface MailRuleSettings {
   readonly filtered: Readonly<Record<MailPrivacyCategory, boolean>>
   readonly blockedKeywords: readonly string[]
-  /** 发件人编号，不是地址。 */
   readonly isSenderBlocked: (address: string) => boolean
+  /** 关键词和不发送的发件人是现在这一套的记号，见 describeCustomRules。 */
+  readonly customRules: string
+}
+
+/** 客户自己定的规则没变，这个就不变：上次挡下来的不用重新下载。顺序不算。 */
+export function describeCustomRules(keywords: readonly string[], blockedAddresses: readonly string[]): string {
+  return createHash('sha256').update(JSON.stringify([[...keywords].sort(), [...blockedAddresses].sort()])).digest('hex').slice(0, 32)
 }
 
 export type MailBlockReason = MailSensitivity | 'custom'

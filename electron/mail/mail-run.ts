@@ -22,9 +22,15 @@ export function canReuseMail(mail: StoredMail, rules: MailRuleSettings): boolean
   return (mail.state !== 'waiting' && mail.state !== 'unsent') || reviewMail(mail, rules) !== 'unverifiable'
 }
 
-/** 挡下来的信没留内容，规则放宽了就得重新下载；客户自己挡的说不准是哪一条，也重新看。 */
-export function canReuseFiltered({ reason }: StoredFilteredMail, rules: MailRuleSettings): boolean {
-  return reason === 'verification' || (reason !== 'custom' && rules.filtered[reason])
+/** 挡下来的信没留内容，规则放宽了就得重新下载；客户自己挡的说不准是哪一条，那一套变过就重新看。 */
+export function canReuseFiltered({ reason, customRules }: StoredFilteredMail, rules: MailRuleSettings): boolean {
+  if (reason === 'verification') return true
+  return reason === 'custom' ? customRules === rules.customRules : rules.filtered[reason]
+}
+
+/** 只记编号和挡下来的原因，不留内容。 */
+export function toFilteredMail({ mailId, mailboxId }: Pick<StoredFilteredMail, 'mailId' | 'mailboxId'>, reason: MailBlockReason, rules: MailRuleSettings): StoredFilteredMail {
+  return { mailId, mailboxId, reason, ...(reason === 'custom' ? { customRules: rules.customRules } : {}) }
 }
 
 export interface MailboxOutcome {
@@ -64,7 +70,7 @@ export function mergeReceived(
       continue
     }
     const review = reviewMail(mail, rules)
-    if (review !== 'allowed' && review !== 'unverifiable') filtered.push({ mailId: mail.mailId, mailboxId: mail.mailboxId, reason: review })
+    if (review !== 'allowed' && review !== 'unverifiable') filtered.push(toFilteredMail(mail, review, rules))
     else mails.push(mail.state === 'unsent' ? { ...mail, state: 'waiting' } : mail)
   }
   const failed = outcomes.filter(({ failure }) => failure !== null).map(({ mailboxId }) => mailboxId)
@@ -92,7 +98,7 @@ export function selectBatch(report: StoredReport, rules: MailRuleSettings): Mail
     const review = reviewMail(mail, rules)
     if (review === 'allowed') candidates.push(mail)
     else if (review === 'unverifiable') unsent.add(mail.mailId)
-    else filtered.push({ mailId: mail.mailId, mailboxId: mail.mailboxId, reason: review })
+    else filtered.push(toFilteredMail(mail, review, rules))
   }
   candidates.sort(byNewest)
   const mails = candidates.slice(0, countMailsWithinLimit(candidates))

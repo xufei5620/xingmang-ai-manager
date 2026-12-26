@@ -30,7 +30,7 @@ const mail: StoredMail = {
   drafts: [{ key: 'option:r1', source: { optionId: 'r1' }, parts: [{ kind: 'text', text: '您好' }, { kind: 'blank', blankId: 'b1', blank: 'price', label: '价格' }], chineseMeaning: null }],
   translation: { subject: '标题', paragraphs: [{ text: '段', translated: true }], numbersMismatch: false }, pendingRequests: ['translate'],
 }
-const report: StoredReport = { reportId: 'report-0001', date: '2026-12-26', createdAt: '2026-12-26T08:00:00.000Z', status: 'ready', mails: [mail], filtered: [{ mailId: 'b'.repeat(32), mailboxId: 'mailbox-1', reason: 'verification' }], skipped: { 'mailbox-1': 3 }, failedMailboxIds: [], lateGeneratedAt: null, aiFamily: 'deepseek' }
+const report: StoredReport = { reportId: 'report-0001', date: '2026-12-26', createdAt: '2026-12-26T08:00:00.000Z', status: 'ready', mails: [mail], filtered: [{ mailId: 'b'.repeat(32), mailboxId: 'mailbox-1', reason: 'verification' }, { mailId: 'c'.repeat(32), mailboxId: 'mailbox-1', reason: 'custom', customRules: 'd'.repeat(32) }], skipped: { 'mailbox-1': 3 }, failedMailboxIds: [], lateGeneratedAt: null, aiFamily: 'deepseek' }
 const profile: StoredProfile = {
   ...defaultMailProfile, enabled: true, after: '2026-12-26 08:00', before: '2026-12-27 08:00', blockedSenders: [{ address: 'x@a.test', name: 'X' }], consent: { acceptedAt: '2026-12-26T08:00:00.000Z', aiFamily: 'gpt' },
   mailboxes: [{ mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'secretcode', health: 'ok', receivedUntil: '2026-12-26T08:00:00.000Z', senders: [{ address: 'chen@example.test', name: '陈越', count: 2 }] }],
