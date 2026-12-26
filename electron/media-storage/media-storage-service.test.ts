@@ -293,7 +293,7 @@ describe('media storage service', () => {
     expect(await f.state()).toMatchObject({ state: 'ready', createdByDefault: true })
     const place = await f.pick('以前的')
     await f.service.chooseFolder({ placeId: place.placeId })
-    await eventually(async () => expect((await f.state()).lastMove?.customerMessage).toMatch(/找回原来的文件夹/))
+    await eventually(async () => expect((await f.state()).lastMove?.customerMessage).toMatch(/找回原文件夹/))
     const found = await f.service.browseForExistingFolder()
     if (!found.ok || !found.data) throw new Error('not found')
     expect(found.data.works).toBe(1)

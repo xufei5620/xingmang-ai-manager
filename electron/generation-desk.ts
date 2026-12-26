@@ -726,14 +726,18 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     return work
   }
 
-  /** Complete evidence only: every charge and refund of this request, read back from the account. */
+  /**
+   * Complete evidence only: every charge and refund of this request, read back from the account.
+   * `ended` says that the order itself is over. One that is still running may show no charge yet.
+   */
   async function settle(
-    userId: number, key: GenerationKey, settlement: GenerationSettlement, charge: { source: string | null; micros: number },
+    userId: number, key: GenerationKey, settlement: GenerationSettlement, charge: { source: string | null; micros: number; ended: boolean },
   ): Promise<GenerationRequest> {
     const desk = deskFor(userId)
     await open(desk)
     return update(desk, key, (request) => {
       requireEvidence(!desk.active.has(keyOf(key)) && request.phase !== 'not_submitted' && request.phase !== 'unconfirmed'
+        && (charge.ended || request.phase !== 'pending_reconcile')
         && (!request.settlement || (request.settlement.debitQuota === settlement.debitQuota
           && request.settlement.refundQuota === settlement.refundQuota)))
       // An unclear order that brought nothing is over once it is proven to have cost nothing.

@@ -640,12 +640,12 @@ describe('checking the real charge afterwards', () => {
     await f.desk.generate(7, refunded, failed)
     await f.desk.generate(7, kept, picture)
     expect(f.request(free).phase).toBe('failed_unverified')
-    await f.desk.settle(7, f.key(free), { debitQuota: 0, refundQuota: 0, checkedAt }, { source: null, micros: 0 })
-    await f.desk.settle(7, f.key(refunded), { debitQuota: 9, refundQuota: 9, checkedAt }, { source: 'API', micros: 0 })
-    await f.desk.settle(7, f.key(kept), { debitQuota: 9, refundQuota: 0, checkedAt }, { source: 'API', micros: 120_000 })
+    await f.desk.settle(7, f.key(free), { debitQuota: 0, refundQuota: 0, checkedAt }, { source: null, micros: 0, ended: true })
+    await f.desk.settle(7, f.key(refunded), { debitQuota: 9, refundQuota: 9, checkedAt }, { source: 'API', micros: 0, ended: true })
+    await f.desk.settle(7, f.key(kept), { debitQuota: 9, refundQuota: 0, checkedAt }, { source: 'API', micros: 120_000, ended: true })
     expect([free, refunded, kept].map((value) => f.request(value).phase)).toEqual(['failed_confirmed_zero', 'failed_refunded_zero', 'saved'])
     expect(f.entry(kept)).toMatchObject({ phase: 'settled', settledMicros: 120_000, billingSource: 'API' })
-    await expect(f.desk.settle(7, f.key(kept), { debitQuota: 5, refundQuota: 0, checkedAt }, { source: 'API', micros: 1 })).rejects.toThrow()
+    await expect(f.desk.settle(7, f.key(kept), { debitQuota: 5, refundQuota: 0, checkedAt }, { source: 'API', micros: 1, ended: true })).rejects.toThrow()
     expect(f.entry(kept).settledMicros).toBe(120_000)
   })
 
@@ -656,7 +656,7 @@ describe('checking the real charge afterwards', () => {
       await context.note({ taskId: 'task-1' })
       return { kind: 'task' }
     })
-    await f.desk.settle(7, f.key(value), { debitQuota: 10, refundQuota: 0, checkedAt }, { source: null, micros: 10 })
+    await f.desk.settle(7, f.key(value), { debitQuota: 10, refundQuota: 0, checkedAt }, { source: null, micros: 10, ended: true })
     expect(f.entry(value).phase).toBe('settled')
     const stash = results.stashGenerationResult
     vi.spyOn(results, 'stashGenerationResult').mockImplementationOnce(async (...args) => {
@@ -682,12 +682,21 @@ describe('checking the real charge afterwards', () => {
     ] as const) {
       const value = f.input()
       await expect(f.desk.generate(7, value, broken)).rejects.toThrow('reset')
-      await f.desk.settle(7, f.key(value), settlement, { source: null, micros: 0 })
+      await f.desk.settle(7, f.key(value), settlement, { source: null, micros: 0, ended: true })
       expect(f.request(value).phase).toBe(phase)
       const again = f.desk.generate(7, f.input({ operationId: value.operationId }), picture)
       if (phase === 'pending_reconcile') await expect(again).rejects.toThrow(/还没有核对清楚/)
       else expect(await again).toMatchObject({ sent: true })
     }
+  })
+
+  it('does not let go of an order that may still be running and shows no charge yet', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await expect(f.desk.generate(7, value, async () => { throw new Error('reset') })).rejects.toThrow('reset')
+    await expect(f.desk.settle(7, f.key(value), { debitQuota: 0, refundQuota: 0, checkedAt }, { source: null, micros: 0, ended: false })).rejects.toThrow()
+    expect(f.request(value)).toMatchObject({ phase: 'pending_reconcile', settlement: null })
+    await expect(f.desk.generate(7, f.input({ operationId: value.operationId }), picture)).rejects.toThrow(/还没有核对清楚/)
   })
 
   it('stays unverified while nothing is proven', async () => {

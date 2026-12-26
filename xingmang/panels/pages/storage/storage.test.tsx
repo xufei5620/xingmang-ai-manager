@@ -5,7 +5,7 @@ import { describePlace, formatSpace, movePercent } from './storage-copy'
 import { StorageFolderCard } from './StorageFolderSection'
 
 const ready: StorageSnapshot = {
-  sessionRevision: 1, state: 'ready', displayLocation: 'D 盘 · 星芒AI素材', createdByDefault: false, earlierFolder: null, progress: null, lastMove: null,
+  sessionRevision: 1, state: 'ready', displayLocation: 'D 盘 · 星芒AI素材', createdByDefault: false, missingWorks: 0, earlierFolder: null, progress: null, lastMove: null,
   waitingWorks: 0, needsReviewWorks: 0,
 }
 
@@ -24,6 +24,12 @@ function buttons(html: string) {
 }
 
 describe('storage folder', () => {
+  it('says that only an older copy was found and how much it lacks', () => {
+    const html = draw({ state: 'unavailable', missingWorks: 5 })
+    expect(html).toContain('缺少后来的 5 件作品')
+    expect(html).toContain('找回原文件夹')
+  })
+
   it('offers exactly what works in each state', () => {
     expect(Object.fromEntries(STORAGE_FOLDER_STATES.map((state) => [state, buttons(draw({ state }))]))).toEqual({
       checking: [],
@@ -46,7 +52,7 @@ describe('storage folder', () => {
   })
 
   it('offers the folder of an earlier installation first', () => {
-    const html = draw({ state: 'missing', earlierFolder: { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 36 } })
+    const html = draw({ state: 'missing', earlierFolder: { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 36, missingWorks: 0 } })
     expect(html).toContain('D 盘 · 星芒AI素材，36 件作品。如果后来换过文件夹，请选后来那个')
     expect(buttons(html)).toEqual(['选择其他位置', '继续使用'])
   })

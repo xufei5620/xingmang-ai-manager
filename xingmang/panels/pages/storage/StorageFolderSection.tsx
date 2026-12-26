@@ -209,6 +209,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
         >
           <h2>找到 {found.works} 件作品</h2>
           <p>{found.displayLocation}</p>
+          {found.missingWorks > 0 && <p>这个文件夹较早，缺少后来的 {found.missingWorks} 件作品。如有更新的文件夹，请选择那一个。</p>}
           <FailureLine message={failure} />
         </SettingsSubdialog>
       )}

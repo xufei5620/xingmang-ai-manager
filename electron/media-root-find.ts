@@ -8,6 +8,7 @@ import { isRecoveryUuid } from './recovery-inbox-v1'
 import { objectIndex, validHint, volumeId, type Location } from './recovery-media-root'
 import { readRecoveryIndex, type RecoveryIndex } from './recovery-record-index'
 import { settleRecoveryAttempts, recoveryRoot } from './recovery-delivery'
+import { countMissingWorks, countRows } from './media-root-known-works'
 import { carryIntoNewerRoot } from './media-root-move'
 import { accountScope, locateMediaRoot, mediaRootTablePath } from './media-root-setup'
 import {
@@ -20,6 +21,8 @@ export interface FoundMediaRoot {
   /** Same folder at a new place, or a table that has to be rebuilt from the folder itself. */
   kind: 'moved' | 'rebuild'
   works: number
+  /** Works the app knows about that are not in it: an older backup. The customer has to know before using it. */
+  missing: number
 }
 
 export interface EarlierMediaRoots {
@@ -46,12 +49,33 @@ async function readManifest(session: RecoverySession, directory: string): Promis
     await readMediaRootDocument(path.join(account, 'manifest.json'), session.assertCurrent), session.owner)
 }
 
-/** Whether the catalogue of a folder has every work that was delivered to it, or to any folder when it is the one in use. */
-function holdsReceipts(session: RecoverySession, index: RecoveryIndex, directory: string, rootId: string, active: boolean): boolean {
+/**
+ * How many works a folder should have and does not. Receipts cover what was
+ * taken over or fetched again, the record beside the table covers new works.
+ */
+async function missingWorks(
+  session: RecoverySession, index: RecoveryIndex, directory: string, manifest: MediaRootManifest, active: boolean,
+): Promise<number> {
   const rows = objectIndex(path.join(directory, accountScope(session)))
-  return [...index.byId.values()].every(({ phase, asset, deliveryId }) =>
-    phase !== 'delivered' || asset.origin !== 'media' || !(active || asset.rootId === rootId)
-    || localPathPresentSync(path.join(rows, deliveryId.slice(0, 2), deliveryId + '.json')))
+  const receipts = [...index.byId.values()].filter(({ phase, asset, deliveryId }) =>
+    phase === 'delivered' && asset.origin === 'media' && (active || asset.rootId === manifest.rootId)
+    && !localPathPresentSync(path.join(rows, deliveryId.slice(0, 2), deliveryId + '.json'))).length
+  return Math.max(receipts, await countMissingWorks(session, directory, manifest.rootId, manifest.generation))
+}
+
+/**
+ * An older copy of the folder in use is all that can be found. Tells the
+ * customer how much it lacks; it is never taken on its own.
+ */
+export async function countWorksMissingFromCopy(session: RecoverySession): Promise<number> {
+  const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+  const location = saved?.table.locations.get(saved.table.activeRootId)
+  const found = location ? await findMediaRootDirectories(session, location) : []
+  if (found.length !== 1) return 0
+  const manifest = await readManifest(session, found[0])
+  if (!manifest || manifest.rootId !== saved?.table.activeRootId || manifest.generation !== saved.table.generation) return 0
+  const index = await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent)
+  return missingWorks(session, index, found[0], manifest, true)
 }
 
 /**
@@ -77,7 +101,9 @@ export async function refreshMediaRootLocations(session: RecoverySession): Promi
       ? manifest.generation === table.generation && isDeepStrictEqual(manifest.predecessorRootIds, table.fallbackRootIds)
       : manifest.generation < table.generation)
     // A disk restored from an old image has the right marker and generation, but not what came later.
-    if (matches && holdsReceipts(session, index, found[0], location.rootId, location.rootId === table.activeRootId)) locations.set(location.rootId, { ...location, volumeId: volumeId(found[0]) })
+    if (matches && !await missingWorks(session, index, found[0], manifest, location.rootId === table.activeRootId)) {
+      locations.set(location.rootId, { ...location, volumeId: volumeId(found[0]) })
+    }
   }
   if (isDeepStrictEqual(locations, table.locations)) return false
   await session.locked(async () => {
@@ -119,18 +145,6 @@ async function predecessorLocations(session: RecoverySession, directory: string,
   return refuse('这个文件夹的搬家记录不完整，不能直接使用。请联系客服。')
 }
 
-async function countRows(session: RecoverySession, directory: string): Promise<number> {
-  const index = objectIndex(path.join(directory, accountScope(session)))
-  let works = 0
-  for (const shard of await readDirectoryEntries(index, 256 + 8, '素材清单')) {
-    if (!shard.isDirectory()) continue
-    const rows = await readDirectoryEntries(path.join(index, shard.name), 200_000, '素材清单')
-    session.assertCurrent()
-    works += rows.filter((row) => /^[a-f0-9-]{36}\.json$/.test(row.name)).length
-  }
-  return works
-}
-
 /**
  * Whether switching away from the folder in use would leave nothing behind. After
  * a new installation the app makes a folder on its own before the customer had
@@ -163,6 +177,7 @@ async function inspect(session: RecoverySession, directory: string) {
   const newer = saved !== null && manifest.predecessorRootIds.includes(saved.table.activeRootId)
     && manifest.generation > saved.table.generation
   let older: string | null = null
+  let missing = 0
   if (newer) {
     const location = saved.table.locations.get(saved.table.activeRootId)
     const present = location ? await findMediaRootDirectories(session, location) : []
@@ -177,9 +192,11 @@ async function inspect(session: RecoverySession, directory: string) {
     const recorded = saved.table.locations.get(rootId)
     requireEvidence(recorded)
     const present = await findMediaRootDirectories(session, recorded)
-    if (present.some((entry) => path.relative(entry, directory) !== '')) refuse('原来的素材文件夹还在，这一个是复制件。')
-    if (!holdsReceipts(session, await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent), directory, rootId, true)) {
-      refuse('这个文件夹里缺少后来的作品，可能是以前的备份，请选最近使用的那一个。')
+    const index = await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent)
+    missing = await missingWorks(session, index, directory, manifest, true)
+    // Two folders with one identity: only the one that has more may take over, for example after a backup was used.
+    for (const other of present.filter((entry) => path.relative(entry, directory) !== '')) {
+      if (await missingWorks(session, index, other, manifest, true) <= missing) refuse('原来的素材文件夹还在，这一个是复制件。')
     }
     table = { ...saved.table, locations: new Map(saved.table.locations).set(rootId, { rootId, ...location }) }
   } else {
@@ -201,7 +218,7 @@ async function inspect(session: RecoverySession, directory: string) {
       locations: new Map([{ rootId, ...location }, ...predecessors].map((entry) => [entry.rootId, entry])),
     }
   }
-  return { table, raw: saved?.raw ?? null, file, rebuild: saved?.table.activeRootId !== rootId, older }
+  return { table, raw: saved?.raw ?? null, file, rebuild: saved?.table.activeRootId !== rootId, older, missing }
 }
 
 /** Looks only where the app itself would have put a folder. Never writes. */
@@ -234,13 +251,17 @@ export async function findEarlierMediaRoots(session: RecoverySession, directorie
 
 /** What the customer is about to confirm. Writes nothing. */
 export async function inspectMediaRoot(session: RecoverySession, directory: string): Promise<FoundMediaRoot> {
-  const { rebuild } = await inspect(session, directory)
-  return { kind: rebuild ? 'rebuild' : 'moved', works: await countRows(session, directory) }
+  const { rebuild, missing } = await inspect(session, directory)
+  return { kind: rebuild ? 'rebuild' : 'moved', works: await countRows(session, directory), missing }
 }
 
 /** Runs after the customer confirmed the folder. The folder itself is only read, except to add what an older one got since. */
-export async function adoptMediaRoot(session: RecoverySession, directory: string): Promise<void> {
-  const { older } = await inspect(session, directory)
+export async function adoptMediaRoot(session: RecoverySession, directory: string, acceptedMissing = 0): Promise<void> {
+  const assertAccepted = (missing: number) => {
+    if (missing > acceptedMissing) refuse('这个文件夹里缺少后来的作品，一共 ' + missing + ' 件，可能是以前的备份，请选最近使用的那一个。')
+  }
+  const { older, missing } = await inspect(session, directory)
+  assertAccepted(missing)
   const write = async () => {
     requireEvidence((await readRecoveryState(session)).state.phase === 'active')
     if (older) {
@@ -248,8 +269,9 @@ export async function adoptMediaRoot(session: RecoverySession, directory: string
       const { byId } = await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent)
       await settleRecoveryAttempts(session, await recoveryRoot(session), byId.values())
     }
-    const { table, raw, file, older: still } = await inspect(session, directory)
+    const { table, raw, file, older: still, missing: now } = await inspect(session, directory)
     requireEvidence(still === older)
+    assertAccepted(now)
     if (older) {
       await carryIntoNewerRoot(session, older, directory, {
         rootId: table.activeRootId, generation: table.generation, predecessorRootIds: table.fallbackRootIds,
