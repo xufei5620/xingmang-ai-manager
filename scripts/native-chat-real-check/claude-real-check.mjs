@@ -258,6 +258,21 @@ const server = http.createServer((req, res) => {
       lastBodyObj = null
     }
     const reqModel = typeof lastBodyObj?.model === 'string' ? lastBodyObj.model : 'claude-opus-5-6'
+    if (lastBodyObj?.stream === false) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: `msg_probe_${String(hitCount)}`,
+          type: 'message',
+          role: 'assistant',
+          model: reqModel,
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+      )
+      return
+    }
     const lastMsg = Array.isArray(lastBodyObj?.messages)
       ? lastBodyObj.messages[lastBodyObj.messages.length - 1]
       : null
@@ -501,7 +516,7 @@ try {
     })
 
   // 1. readOptions + real canonical resolvedModel + effort Chinese labels + project settings isolation comparison
-  console.log('[claude-real-check] 1/8 Probing real claude.exe options & project isolation...')
+  console.log('[claude-real-check] 1/9 Probing real claude.exe options & project isolation...')
   const cleanAdapter = createConfiguredAdapter()
   cleanGuard = createNativeChatGuard(cleanAdapter, { userHome: homeDir })
   const adapter = createConfiguredAdapter()
@@ -536,7 +551,7 @@ try {
   console.log(`[claude-real-check]   models=${JSON.stringify(poisonedOptsRes.data.models.map((m) => m.id))}, effortLabels=${JSON.stringify(allEffortLabels)}`)
 
   // 2. Compare clean vs poisoned project runtime (system prompt / model / permission mode)
-  console.log('[claude-real-check] 2/8 Comparing clean vs poisoned projectFolder execution...')
+  console.log('[claude-real-check] 2/9 Comparing clean vs poisoned projectFolder execution...')
   const cleanEvents = []
   cleanGuard.subscribe((evt) => cleanEvents.push(evt))
   const cleanOpen = await cleanGuard.openOrResumeSession({
@@ -582,7 +597,7 @@ try {
   console.log('[claude-real-check]   PASS project .claude/settings.json, .claude/settings.local.json, CLAUDE.md, .mcp.json fully ignored')
 
   // 3. HTTP 500, HTTP 403 balance, SSE drop -> all 1 upstream hit (CLAUDE_CODE_MAX_RETRIES=0)
-  console.log('[claude-real-check] 3/8 Testing 500, 403 balance -> INSUFFICIENT_BALANCE, and SSE drop (1 hit each)...')
+  console.log('[claude-real-check] 3/9 Testing 500, 403 balance -> INSUFFICIENT_BALANCE, and SSE drop (1 hit each)...')
   serverMode = '500'
   let beforeHits = hitCount
   evtIdx = events.length
@@ -607,7 +622,7 @@ try {
   console.log('[claude-real-check]   PASS 500/403/stream-drop each made strictly 1 upstream hit; 403 -> INSUFFICIENT_BALANCE')
 
   // 4. skillIds rejected + missing attachment rejected (0 hits) + valid PNG & text forwarded
-  console.log('[claude-real-check] 4/8 Testing skillIds rejection + attachment resolution...')
+  console.log('[claude-real-check] 4/9 Testing skillIds rejection + attachment resolution...')
   serverMode = 'ok'
   beforeHits = hitCount
   const skillErr = await guard.sendMessage({
@@ -651,7 +666,7 @@ try {
   console.log('[claude-real-check]   PASS skillIds=SKILL_UNSUPPORTED, missing att=0 hits, PNG+text forwarded')
 
   // 5. AskUserQuestion live flow: partial answer + single skipped question, then full unanswered deny
-  console.log('[claude-real-check] 5/8 Testing live AskUserQuestion partial skip + full unanswered deny...')
+  console.log('[claude-real-check] 5/9 Testing live AskUserQuestion partial skip + full unanswered deny...')
   serverMode = 'ask-user-question'
   evtIdx = events.length
   await guard.sendMessage({
@@ -698,7 +713,7 @@ try {
   console.log('[claude-real-check]   PASS AskUserQuestion partial skip zero-fabrication & full unanswered deny completed')
 
   // 6. Plan mode full lifecycle: plan -> default -> plan on real CLI
-  console.log('[claude-real-check] 6/8 Testing Plan mode flow (plan -> default -> plan)...')
+  console.log('[claude-real-check] 6/9 Testing Plan mode flow (plan -> default -> plan)...')
   await guard.close({ nativeSessionId: sid, timeoutMs: 5_000 })
   const planOpen = await guard.openOrResumeSession({
     projectFolder: poisonedProjDir,
@@ -745,7 +760,7 @@ try {
   console.log('[claude-real-check]   PASS Plan mode flow (plan -> default -> plan) verified')
 
   // 7. Multi-block thinking + 2 text blocks dedup (2684-11), approved ExitPlanMode recovery (2684-12), and 10s quiet 0-hit isolation (2684-10)
-  console.log('[claude-real-check] 7/8 Testing thinking+2 text blocks dedup, approved ExitPlanMode recovery, and 10s quiet isolation...')
+  console.log('[claude-real-check] 7/9 Testing thinking+2 text blocks dedup, approved ExitPlanMode recovery, and 10s quiet isolation...')
   await guard.close({ nativeSessionId: planSid, timeoutMs: 5_000 })
 
   const recOpen = await guard.openOrResumeSession({
@@ -849,8 +864,47 @@ try {
   assert.equal(followupPlanDone.type, 'turn-completed', `Followup after plan exit failed: ${JSON.stringify(followupPlanDone)}`)
   console.log(`[claude-real-check]   PASS dedup (no double blocks), approved ExitPlanMode (${degradedToAsk ? 'degraded->ask' : 'recovered accept-edits'}), and 10s quiet window (0 hits)`)
 
-  // 8. Continuous slow SSE stream > 3 minutes (default 185s) without 2-minute cutoff
-  console.log(`[claude-real-check] 8/8 Running >3-min continuous slow SSE stream (${String(streamSeconds)}s)...`)
+  // 8. Switch sequentially through every model in catalog on the same conversation (2684-14)
+  console.log('[claude-real-check] 8/9 Switching sequentially through every model in catalog on the same session...')
+  const allCatalogModels = poisonedOptsRes.data.models.map((m) => m.id)
+  const switchSequence = allCatalogModels.length > 1
+    ? [...allCatalogModels.filter((id) => id !== preferredModel), preferredModel]
+    : allCatalogModels
+  for (let i = 0; i < switchSequence.length; i += 1) {
+    const nextModel = switchSequence[i]
+    const beforeModelHits = hitCount
+    const beforeModelPostHits = postHitCount
+    evtIdx = events.length
+    lastBodyObj = null
+    const switchSend = await guard.sendMessage({
+      requestId: `rc-model-switch-${String(i + 1)}`,
+      nativeSessionId: recSid,
+      text: `Model switch probe ${String(i + 1)} to ${nextModel}`,
+      modelId: nextModel,
+      permissionMode: nextPermMode,
+      interactionMode: 'default',
+    })
+    assert.equal(switchSend.ok, true, `Model switch send failed for ${nextModel}: ${JSON.stringify(switchSend)}`)
+    const switchDone = await waitForEvent(
+      events,
+      evtIdx,
+      (e) => e.type === 'turn-completed' || e.type === 'turn-failed',
+      25_000,
+      `model switch ${nextModel} turn done`,
+    )
+    assert.equal(switchDone.type, 'turn-completed', `Model switch failed for ${nextModel}: ${JSON.stringify(switchDone)}`)
+    const startedEvt = events.slice(evtIdx).find((e) => e.type === 'turn-started')
+    assert.equal(startedEvt?.modelId, nextModel, `turn-started.modelId mismatch for ${nextModel}: ${JSON.stringify(startedEvt)}`)
+    assert.equal(lastBodyObj?.model, nextModel, `Upstream body.model mismatch for ${nextModel}: ${String(lastBodyObj?.model)}`)
+    const turnHitDelta = hitCount - beforeModelHits
+    const turnPostDelta = postHitCount - beforeModelPostHits
+    assert.equal(turnHitDelta, 1, `Expected 1 upstream /v1/messages hit when switching to ${nextModel}, got ${String(turnHitDelta)}`)
+    console.log(`[claude-real-check]   model-switch[${String(i + 1)}/${String(switchSequence.length)}] -> ${nextModel} OK (turnStarted=${String(startedEvt?.modelId)}, upstreamModel=${String(lastBodyObj?.model)}, hits=${String(turnHitDelta)}, postHits=${String(turnPostDelta)})`)
+  }
+  console.log(`[claude-real-check]   PASS sequential switch across all ${String(switchSequence.length)} catalog models`)
+
+  // 9. Continuous slow SSE stream > 3 minutes (default 185s) without 2-minute cutoff
+  console.log(`[claude-real-check] 9/9 Running >3-min continuous slow SSE stream (${String(streamSeconds)}s)...`)
   serverMode = 'slow-stream'
   beforeHits = hitCount
   evtIdx = events.length

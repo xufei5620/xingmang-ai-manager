@@ -173,6 +173,7 @@ export interface ClaudeNativeChatAdapter extends NativeChatProviderAdapter {
 interface ProbedCapabilitiesSnapshot {
   capabilities: ClaudeCliCapabilities
   options: NativeChatProviderOptions
+  wireModelValueByCanonicalId: ReadonlyMap<string, string>
   allowFullAccess: boolean
   allowAuto: boolean
 }
@@ -252,6 +253,7 @@ interface ClaudeSessionRuntime {
   streamBuffers: NativeChatStreamBuffers
   allowFullAccess: boolean
   allowAuto: boolean
+  wireModelValueByCanonicalId: ReadonlyMap<string, string>
   currentModelId: string | null
   currentReasoningEffort: string | null
   currentPermissionMode: ChatPermissionMode
@@ -578,6 +580,7 @@ function normalizeClaudeModelsFromProbe(params: {
   observedContextWindows: ReadonlyMap<string, number>
 }): {
   models: NativeChatModelOption[]
+  wireModelValueByCanonicalId: ReadonlyMap<string, string>
   defaultModelId: string | null
   effortOptions: readonly NativeChatEffortOption[] | null
   defaultEffort: string | null
@@ -599,7 +602,27 @@ function normalizeClaudeModelsFromProbe(params: {
   const byId = new Map<string, ParsedModelCandidate>()
   const defaultAliasFallbackById = new Map<string, ParsedModelCandidate>()
   const aliasToCanonicalId = new Map<string, string>()
+  const wireModelValueByCanonicalId = new Map<string, string>()
   let defaultFromAlias: string | null = null
+
+  const recordWireModelValue = (canonicalId: string, wireValue: string) => {
+    const key = canonicalId.toLowerCase()
+    const existingWire = wireModelValueByCanonicalId.get(key)
+    if (wireValue.toLowerCase() === 'default') {
+      if (!existingWire) {
+        wireModelValueByCanonicalId.set(key, wireValue)
+      }
+      return
+    }
+    const isWireAlias = wireValue.toLowerCase() !== key
+    if (
+      !existingWire ||
+      existingWire.toLowerCase() === 'default' ||
+      (existingWire.toLowerCase() === key && isWireAlias)
+    ) {
+      wireModelValueByCanonicalId.set(key, wireValue)
+    }
+  }
 
   for (const entry of rawModels) {
     if (!isPlainRecord(entry) || entry.disabled === true) {
@@ -637,6 +660,7 @@ function normalizeClaudeModelsFromProbe(params: {
         defaultFromAlias = resolved
       }
       aliasToCanonicalId.set('default', resolved)
+      recordWireModelValue(resolved, rawValue)
       const fallbackCtx = readModelContextWindow(entry, resolved, rawValue, params.observedContextWindows)
       if (!defaultAliasFallbackById.has(resolved)) {
         defaultAliasFallbackById.set(resolved, {
@@ -659,6 +683,7 @@ function normalizeClaudeModelsFromProbe(params: {
     }
     aliasToCanonicalId.set(rawValue.toLowerCase(), canonicalId)
     aliasToCanonicalId.set(canonicalId.toLowerCase(), canonicalId)
+    recordWireModelValue(canonicalId, rawValue)
 
     const isAliasRow = Boolean(resolved && resolved.toLowerCase() !== rawValue.toLowerCase())
     const rawDisplay = typeof entry.displayName === 'string' ? entry.displayName.trim() : ''
@@ -738,6 +763,7 @@ function normalizeClaudeModelsFromProbe(params: {
 
   return {
     models,
+    wireModelValueByCanonicalId,
     defaultModelId,
     effortOptions: defaultModel?.reasoningEfforts ?? null,
     defaultEffort: defaultModel?.defaultReasoningEffort ?? null,
@@ -1435,6 +1461,7 @@ export function createClaudeNativeChatAdapter(
       const snapshot: ProbedCapabilitiesSnapshot = {
         capabilities,
         options: providerOptions,
+        wireModelValueByCanonicalId: normalizedModels.wireModelValueByCanonicalId,
         allowFullAccess: permissionModes.includes('full-access'),
         allowAuto: permissionModes.includes('auto'),
       }
@@ -2886,6 +2913,7 @@ export function createClaudeNativeChatAdapter(
         streamBuffers: createStreamBuffers(),
         allowFullAccess: snapshot.allowFullAccess,
         allowAuto: snapshot.allowAuto,
+        wireModelValueByCanonicalId: snapshot.wireModelValueByCanonicalId,
         currentModelId: modelId,
         currentReasoningEffort: effort,
         currentPermissionMode: input.permissionMode,
@@ -3134,9 +3162,38 @@ export function createClaudeNativeChatAdapter(
         session.currentInteractionMode = expectedInteractionMode
       }
 
+      let openedGateForTurn = false
       if (targetModel && targetModel !== session.currentModelId) {
-        await session.client.setModel(targetModel, controlTimeout)
-        session.currentModelId = targetModel
+        const mappedWire = session.wireModelValueByCanonicalId.get(targetModel.toLowerCase())
+        const wireModelToSet = mappedWire ?? targetModel
+        const hasShortWireAlias =
+          mappedWire !== undefined &&
+          mappedWire.toLowerCase() !== targetModel.toLowerCase()
+        if (!hasShortWireAlias) {
+          if (session.closed || activeTurn.stopping || activeTurn.settled) {
+            throw new NativeChatAdapterError(
+              'SESSION_NOT_READY',
+              'Claude session or turn closed before user message dispatch',
+              { retryable: true },
+            )
+          }
+          session.turnGate.openTurn(input.requestId)
+          openedGateForTurn = true
+        }
+        try {
+          await session.client.setModel(wireModelToSet, controlTimeout)
+          session.currentModelId = targetModel
+        } catch (modelErr) {
+          if (openedGateForTurn) {
+            closeTurnGateAndStopBackgroundTasks(session, 'set-model-failed', input.requestId)
+            session.gateway.resetObservedTurnState()
+          }
+          const detail = modelErr instanceof Error ? modelErr.message : String(modelErr)
+          throw new NativeChatAdapterError('MODEL_UNAVAILABLE', detail, {
+            customerMessage: '这个型号现在用不了，请换一个',
+            retryable: false,
+          })
+        }
       }
 
       if (
@@ -3156,7 +3213,9 @@ export function createClaudeNativeChatAdapter(
         )
       }
 
-      session.turnGate.openTurn(input.requestId)
+      if (!openedGateForTurn) {
+        session.turnGate.openTurn(input.requestId)
+      }
       await session.client.sendUserMessage({
         type: 'user',
         session_id: session.nativeSessionId,

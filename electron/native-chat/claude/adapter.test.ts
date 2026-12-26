@@ -1752,4 +1752,266 @@ rl.on('line', async (line) => {
     expect(mmFail && mmFail.type === 'turn-failed' ? mmFail.error.code : undefined).toBe('MODEL_UNAVAILABLE')
     expect(mmFail && mmFail.type === 'turn-failed' ? mmFail.error.customerMessage : '').toContain('claude-haiku-unexpected-999')
   })
+
+  it('2684-14: uses short wire alias for set_model without extra probe, falls back to default when sole alias, pre-opens gate for full-only names, and closes gate safely when confirmation fails', async () => {
+    const sb = makeSandbox()
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    // 1. Short-alias catalog (both 'default' and 'opus' exist -> prefers 'opus'; 'fable' -> 'claude-fable-5-2'; 'sonnet' -> 'claude-sonnet-5-6')
+    const traceAlias = path.join(sb.tempRootDir, 'trace-alias.jsonl')
+    const aliasAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-switch-alias' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_ALIAS_MODELS: '1',
+        FAKE_CLAUDE_TRACE_FILE: traceAlias,
+      },
+    })
+    const aliasGuard = createNativeChatGuard(aliasAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => aliasGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const aliasEvents: NativeChatGuardEvent[] = []
+    aliasGuard.subscribe((e) => aliasEvents.push(e))
+
+    const aliasOpen = await aliasGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'ask',
+      modelId: 'claude-opus-5-6',
+    })
+    if (!aliasOpen.ok) throw new Error('aliasOpen failed')
+    const aliasSid = aliasOpen.data.nativeSessionId
+
+    for (const [idx, nextModel] of ['claude-fable-5-2', 'claude-sonnet-5-6', 'claude-opus-5-6'].entries()) {
+      const evStart = aliasEvents.length
+      const hitsBefore = relay.records.length
+      const res = await aliasGuard.sendMessage({
+        requestId: `req-alias-${String(idx)}`,
+        nativeSessionId: aliasSid,
+        text: `switch to ${nextModel}`,
+        permissionMode: 'ask',
+        modelId: nextModel,
+      })
+      expect(res.ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(aliasEvents.slice(evStart).some((e) => e.type === 'turn-completed')).toBe(true)
+      })
+      const started = aliasEvents.slice(evStart).find((e) => e.type === 'turn-started')
+      expect(started && started.type === 'turn-started' ? started.modelId : undefined).toBe(nextModel)
+      expect(relay.records.length - hitsBefore).toBe(1)
+    }
+
+    const aliasTraceLines = fs
+      .readFileSync(traceAlias, 'utf8')
+      .trim()
+      .split(/\r?\n/u)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { setModel?: string })
+      .filter((row) => typeof row.setModel === 'string')
+      .map((row) => row.setModel)
+    expect(aliasTraceLines).toEqual(['fable', 'sonnet', 'opus'])
+    await aliasGuard.close({ nativeSessionId: aliasSid, reason: 'close' })
+
+    // 2. Only 'default' exists for claude-opus-5-6 -> falls back to 'default' on switch back
+    const traceDefaultOnly = path.join(sb.tempRootDir, 'trace-default-only.jsonl')
+    const defaultOnlyAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-default-only' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_DEFAULT_ONLY: '1',
+        FAKE_CLAUDE_TRACE_FILE: traceDefaultOnly,
+      },
+    })
+    const defaultOnlyGuard = createNativeChatGuard(defaultOnlyAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => defaultOnlyGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const defaultOnlyEvents: NativeChatGuardEvent[] = []
+    defaultOnlyGuard.subscribe((e) => defaultOnlyEvents.push(e))
+
+    const openDefOnly = await defaultOnlyGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'ask',
+      modelId: 'claude-opus-5-6',
+    })
+    if (!openDefOnly.ok) throw new Error('openDefOnly failed')
+    for (const [idx, nextModel] of ['claude-fable-5-2', 'claude-opus-5-6'].entries()) {
+      const evStart = defaultOnlyEvents.length
+      const hitsBefore = relay.records.length
+      const res = await defaultOnlyGuard.sendMessage({
+        requestId: `req-defonly-${String(idx)}`,
+        nativeSessionId: openDefOnly.data.nativeSessionId,
+        text: `switch defonly ${nextModel}`,
+        permissionMode: 'ask',
+        modelId: nextModel,
+      })
+      expect(res.ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(defaultOnlyEvents.slice(evStart).some((e) => e.type === 'turn-completed')).toBe(true)
+      })
+      expect(relay.records.length - hitsBefore).toBe(1)
+    }
+    const defOnlyTrace = fs
+      .readFileSync(traceDefaultOnly, 'utf8')
+      .trim()
+      .split(/\r?\n/u)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { setModel?: string })
+      .filter((row) => typeof row.setModel === 'string')
+      .map((row) => row.setModel)
+    expect(defOnlyTrace).toEqual(['fable', 'default'])
+    await defaultOnlyGuard.close({ nativeSessionId: openDefOnly.data.nativeSessionId, reason: 'close' })
+
+    // 3. Full-name-only catalog -> pre-opens gate (2 upstream hits), and closes gate cleanly on confirmation failure
+    const traceFull = path.join(sb.tempRootDir, 'trace-full-only.jsonl')
+    let rejectModelProbe = false
+    let capturedLoopbackBase = ''
+    let capturedLoopbackAuth = ''
+    relay.setHandler(async (_req, res, bodyText) => {
+      const parsed = JSON.parse(bodyText) as { stream?: boolean; model?: string }
+      if (parsed.stream === false) {
+        if (rejectModelProbe) {
+          res.writeHead(404, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'model not found' } }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          id: 'msg_probe',
+          type: 'message',
+          role: 'assistant',
+          model: parsed.model ?? 'claude-opus-4-6',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`)
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })}\n\n`)
+      res.end('data: [DONE]\n\n')
+    })
+
+    const fullOnlyAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-full-only' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_TRACE_FILE: traceFull,
+      },
+    })
+    const fullGuard = createNativeChatGuard(fullOnlyAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => fullGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const fullEvents: NativeChatGuardEvent[] = []
+    fullGuard.subscribe((e) => fullEvents.push(e))
+
+    const openFull = await fullGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'ask',
+      modelId: 'claude-sonnet-4-6',
+    })
+    if (!openFull.ok) throw new Error('openFull failed')
+    const fullSid = openFull.data.nativeSessionId
+
+    // Read loopback endpoint & token from trace so we can prove gate stays closed after set_model confirmation failure
+    const fullTraceRows = fs
+      .readFileSync(traceFull, 'utf8')
+      .trim()
+      .split(/\r?\n/u)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { settingsLoaded?: { env?: Record<string, string> } })
+      .filter((row) => Boolean(row.settingsLoaded?.env?.ANTHROPIC_BASE_URL))
+    const lastLaunchEnv = fullTraceRows.at(-1)?.settingsLoaded?.env
+    capturedLoopbackBase = lastLaunchEnv?.ANTHROPIC_BASE_URL ?? ''
+    capturedLoopbackAuth = lastLaunchEnv?.ANTHROPIC_AUTH_TOKEN ?? ''
+
+    // Successful switch without short alias: 1 probe request + 1 conversation request = 2 upstream hits
+    const evFullOk = fullEvents.length
+    const hitsBeforeFullOk = relay.records.length
+    const fullSwitchOk = await fullGuard.sendMessage({
+      requestId: 'req-full-switch-ok',
+      nativeSessionId: fullSid,
+      text: 'switch to opus full',
+      permissionMode: 'ask',
+      modelId: 'claude-opus-4-6',
+    })
+    expect(fullSwitchOk.ok).toBe(true)
+    await vi.waitFor(() => {
+      expect(fullEvents.slice(evFullOk).some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+    const fullStarted = fullEvents.slice(evFullOk).find((e) => e.type === 'turn-started')
+    expect(fullStarted && fullStarted.type === 'turn-started' ? fullStarted.modelId : undefined).toBe('claude-opus-4-6')
+    expect(relay.records.length - hitsBeforeFullOk).toBe(2)
+
+    // Failed confirmation: message must NOT dispatch, customer sees unavailable copy, gate is closed, and session keeps previous model
+    rejectModelProbe = true
+    const evBeforeFail = fullEvents.length
+    const hitsBeforeFullFail = relay.records.length
+    const fullSwitchFail = await fullGuard.sendMessage({
+      requestId: 'req-full-switch-fail',
+      nativeSessionId: fullSid,
+      text: 'should not dispatch on failed switch',
+      permissionMode: 'ask',
+      modelId: 'claude-sonnet-4-6',
+    })
+    expect(fullSwitchFail.ok).toBe(false)
+    if (!fullSwitchFail.ok) {
+      expect(fullSwitchFail.error.customerMessage).toBe('这个型号现在用不了，请换一个')
+    }
+    // Only the 1 failed confirmation probe hit upstream (the actual user message was not sent)
+    expect(relay.records.length - hitsBeforeFullFail).toBe(1)
+    expect(JSON.parse(relay.records.at(-1)!.bodyText)).toMatchObject({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 1,
+      stream: false,
+    })
+    expect(fullEvents.slice(evBeforeFail).some((e) => e.type === 'turn-started' || e.type === 'turn-completed')).toBe(false)
+
+    // Prove loopback turn gate is closed after confirmation failure
+    const blockedPost = await fetch(`${capturedLoopbackBase}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${capturedLoopbackAuth}`,
+      },
+      body: JSON.stringify({ model: 'claude-opus-4-6', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'after fail' }] }),
+    })
+    expect(blockedPost.status).toBe(403)
+    const blockedJson = (await blockedPost.json()) as { error?: { type?: string; code?: string } }
+    expect(blockedJson.error?.type).toBe('permission_error')
+    expect(blockedJson.error?.code).toBe('TURN_NOT_ACTIVE')
+
+    // Original model ('claude-opus-4-6') continues working on the same session
+    rejectModelProbe = false
+    const evRecover = fullEvents.length
+    const hitsBeforeRecover = relay.records.length
+    const recoverSend = await fullGuard.sendMessage({
+      requestId: 'req-full-recover',
+      nativeSessionId: fullSid,
+      text: 'continue with previous opus model',
+      permissionMode: 'ask',
+      modelId: 'claude-opus-4-6',
+    })
+    expect(recoverSend.ok).toBe(true)
+    await vi.waitFor(() => {
+      expect(fullEvents.slice(evRecover).some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+    expect(relay.records.length - hitsBeforeRecover).toBe(1)
+    await fullGuard.close({ nativeSessionId: fullSid, reason: 'close' })
+  })
 })

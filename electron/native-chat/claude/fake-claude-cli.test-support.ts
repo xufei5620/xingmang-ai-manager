@@ -51,6 +51,28 @@ export async function startFakeAnthropicRelay(): Promise<FakeAnthropicRelayServe
       return
     }
 
+    let parsedBody: Record<string, unknown> | null = null
+    try {
+      parsedBody = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : null
+    } catch {
+      parsedBody = null
+    }
+    if (parsedBody && parsedBody.stream === false) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: 'msg_nonstream_1',
+          type: 'message',
+          role: 'assistant',
+          model: typeof parsedBody.model === 'string' ? parsedBody.model : 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+      )
+      return
+    }
+
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache',
@@ -274,6 +296,36 @@ rl.on('line', async (line) => {
 
     if (subtype === 'list_models') {
       const supportsAuto = process.env.FAKE_CLAUDE_SUPPORTS_AUTO === '1';
+      if (process.env.FAKE_CLAUDE_DEFAULT_ONLY === '1') {
+        sendFrame({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: reqId,
+            response: {
+              supported_models: [
+                {
+                  value: 'default',
+                  resolvedModel: 'claude-opus-5-6',
+                  displayName: 'Default (recommended)',
+                  supportsEffort: true,
+                  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+                  supportsAutoMode: supportsAuto,
+                },
+                {
+                  value: 'fable',
+                  resolvedModel: 'claude-fable-5-2',
+                  displayName: 'Fable',
+                  supportsEffort: true,
+                  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+                  supportsAutoMode: supportsAuto,
+                },
+              ],
+            },
+          },
+        });
+        return;
+      }
       if (process.env.FAKE_CLAUDE_ALIAS_MODELS === '1') {
         sendFrame({
           type: 'control_response',
@@ -437,15 +489,83 @@ rl.on('line', async (line) => {
     }
 
     if (subtype === 'set_model') {
-      activeModel = req.model || activeModel;
-      sendFrame({
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: reqId,
-          response: { model: activeModel },
-        },
-      });
+      const requestedModel = typeof req.model === 'string' ? req.model.trim() : '';
+      if (traceFile) {
+        try {
+          fs.appendFileSync(traceFile, JSON.stringify({ setModel: requestedModel }) + '\n');
+        } catch {}
+      }
+      const shortAliases = {
+        default: 'claude-opus-5-6',
+        opus: 'claude-opus-5-6',
+        fable: 'claude-fable-5-2',
+        sonnet: 'claude-sonnet-5-6',
+        haiku: 'claude-haiku-5-5',
+      };
+      const resolvedAlias = shortAliases[requestedModel.toLowerCase()];
+      if (resolvedAlias) {
+        activeModel = resolvedAlias;
+        sendFrame({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: reqId,
+            response: { model: activeModel },
+          },
+        });
+        return;
+      }
+      try {
+        const baseUrl = loadedSettings && loadedSettings.env && loadedSettings.env.ANTHROPIC_BASE_URL;
+        const authToken = loadedSettings && loadedSettings.env && loadedSettings.env.ANTHROPIC_AUTH_TOKEN;
+        if (!baseUrl || !authToken) {
+          throw new Error('Missing loopback settings in fake CLI');
+        }
+        const checkResp = await fetch(baseUrl + '/v1/messages', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'authorization': 'Bearer ' + authToken,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: requestedModel,
+            max_tokens: 1,
+            stream: false,
+            messages: [{ role: 'user', content: 'hi' }],
+          }),
+        });
+        await checkResp.text().catch(() => '');
+        if (!checkResp.ok) {
+          sendFrame({
+            type: 'control_response',
+            response: {
+              subtype: 'error',
+              request_id: reqId,
+              error: 'model not changed (HTTP ' + String(checkResp.status) + ')',
+            },
+          });
+          return;
+        }
+        activeModel = requestedModel;
+        sendFrame({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: reqId,
+            response: { model: activeModel },
+          },
+        });
+      } catch (err) {
+        sendFrame({
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: reqId,
+            error: 'model not changed: ' + (err instanceof Error ? err.message : String(err)),
+          },
+        });
+      }
       return;
     }
 
