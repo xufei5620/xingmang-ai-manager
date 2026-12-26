@@ -183,6 +183,28 @@ describe('placing generated pictures', () => {
     expect(referencesOf(chain, 'b').map(({ id }) => id)).toEqual(['a'])
     expect(linkedTexts(chain, 'b')).toEqual(['橙香'])
   })
+
+  it('sends pictures and words in the order they were connected, not the order they are stored', () => {
+    const board: BoardDocument = {
+      nodes: [node('style', 0, 0, { assetId: 'asset-style' }), node('second', 0, 100, { kind: 'text', text: '第二段' }), node('product', 0, 200, { assetId: 'asset-product' }), node('first', 0, 300, { kind: 'text', text: '第一段' }), node('made', 400, 0)],
+      edges: [{ id: '1', from: 'first', to: 'made' }, { id: '2', from: 'product', to: 'made' }, { id: '3', from: 'style', to: 'made' }, { id: '4', from: 'second', to: 'made' }],
+    }
+    expect(referencesOf(board, 'made').map(({ id }) => id)).toEqual(['product', 'style'])
+    expect(linkedTexts(board, 'made')).toEqual(['第一段', '第二段'])
+    // 选中的那一格自己有图时，改的就是它，它是第一张。
+    const again = { ...board, nodes: board.nodes.map((item) => item.id === 'made' ? { ...item, assetId: 'asset-made' } : item) }
+    expect(referencesOf(again, 'made').map(({ id }) => id)).toEqual(['made', 'product', 'style'])
+  })
+
+  it('keeps the first picture first after it was deleted and taken back', () => {
+    const board: BoardDocument = {
+      nodes: [node('product', 0, 0, { assetId: 'asset-product' }), node('style', 0, 200, { assetId: 'asset-style' }), node('made', 400, 0)],
+      edges: [{ id: '1', from: 'product', to: 'made' }, { id: '2', from: 'style', to: 'made' }],
+    }
+    const extra = addNodes(removeNodes(board, new Set(['product'])), [node('later', 0, 400, { assetId: 'asset-later' })], [{ id: '3', from: 'later', to: 'made' }])
+    expect(referencesOf(restoreNodes(extra, board, new Set(['product'])), 'made').map(({ id }) => id)).toEqual(['product', 'style', 'later'])
+  })
+
 })
 
 describe('saving a board', () => {

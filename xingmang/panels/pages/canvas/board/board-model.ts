@@ -234,7 +234,11 @@ export function restoreNodes(document: BoardDocument, earlier: BoardDocument, id
     const groupId = groups.get(node.id)
     return node.groupId === undefined && groupId !== undefined && returned.has(groupId) ? { ...node, groupId } : node
   })
-  return addNodes({ ...document, nodes: restored }, nodes, earlier.edges.filter(({ from, to }) => returned.has(from) || returned.has(to)))
+  // 参考图照连线的先后发出去，找回来的线要回到原来的位置，不然第一张就换成别的图了。
+  const connected = new Set(document.edges.map(({ id }) => id))
+  const edges = earlier.edges.filter(({ id, from, to }) => connected.has(id) || returned.has(from) || returned.has(to))
+  const known = new Set(edges.map(({ id }) => id))
+  return addNodes({ nodes: restored, edges: [] }, nodes, [...edges, ...document.edges.filter(({ id }) => !known.has(id))])
 }
 
 /** 加上几格和它们的连线。连到不在这里的格子的线不要，存盘时才不会带着断头的线。 */
@@ -496,14 +500,21 @@ export function edgePath({ start, end }: Pick<EdgeLine, 'start' | 'end'>): strin
   return `M${start.x} ${start.y}C${start.x + bend} ${start.y} ${end.x - bend} ${end.y} ${end.x} ${end.y}`
 }
 
-/** 选中的那一格，加上连到它的图片，就是这次生成的参考图。 */
+/** 连到这一格的那几格，照连线的先后。 */
+function sourcesOf({ nodes, edges }: BoardDocument, id: string): BoardNode[] {
+  const sources = new Set(edges.filter(({ to }) => to === id).map(({ from }) => from))
+  return [...sources].flatMap((from) => nodes.find((node) => node.id === from) ?? [])
+}
+
+/**
+ * 选中的那一格，加上连到它的图片，就是这次生成的参考图。
+ * 第一张当主图：选中的那一格自己有图就是它，没有就是最先连过来的那张。顺序错了，改的就不是客户要改的那张，钱也花了。
+ */
 export function referencesOf(document: BoardDocument, id: string): BoardNode[] {
-  const sources = new Set(document.edges.filter(({ to }) => to === id).map(({ from }) => from))
-  return document.nodes.filter((node) => node.id === id || sources.has(node.id)).filter(({ kind, assetId }) => kind === 'image' && assetId !== undefined)
+  return [...document.nodes.filter((node) => node.id === id), ...sourcesOf(document, id)].filter(({ kind, assetId }) => kind === 'image' && assetId !== undefined)
 }
 
 /** 连到这一格的文字，客户看得见它们连着，生成时要一起算进描述里。 */
 export function linkedTexts(document: BoardDocument, id: string): string[] {
-  const sources = new Set(document.edges.filter(({ to }) => to === id).map(({ from }) => from))
-  return document.nodes.flatMap((node) => node.kind === 'text' && sources.has(node.id) && node.text?.trim() ? [node.text.trim()] : [])
+  return sourcesOf(document, id).flatMap(({ kind, text }) => kind === 'text' && text?.trim() ? [text.trim()] : [])
 }
