@@ -8,6 +8,7 @@ const {
   resolvePackageSite,
   resolvePackageUpdateUrl,
 } = require('./update-release-utils.cjs')
+const { NEXT_PACKAGE_UI, PACKAGE_UI_ENV, resolvePackageUi } = require('./package-ui-utils.cjs')
 const { verifyFreeMacSigningIdentity } = require('./verify-macos-free-signing.cjs')
 const { verifyMacosFreeArtifacts } = require('./verify-macos-free-artifacts.cjs')
 const { createFreeMacSigningCertificate } = require('./create-macos-free-signing-certificate.cjs')
@@ -58,6 +59,8 @@ const BUILD_MODE_ENVIRONMENT_NAMES = new Set([
   // 跟 electron-builder 看到的是同一个站。各个加载打包配置的测试也靠这张表清环境：历史站那套的
   // 发布门禁带着 XINGMANG_PACKAGE_SITE=api 跑 npm test，不清的话那些用例看到的就是历史站的配置。
   'XINGMANG_PACKAGE_SITE',
+  // 哪套界面：同样先删再写回，不写回的话 Mac 包永远是经典界面。
+  'XINGMANG_UI',
 ])
 
 function normalizeFingerprint(value, byteLength = 32) {
@@ -334,6 +337,7 @@ function resolveFreeMacBuildOptions(options = {}) {
     }
   }
   const packageSite = resolvePackageSite(environment)
+  const packageUi = resolvePackageUi(environment)
   const expectedUpdateUrl = resolvePackageUpdateUrl(environment, packageVersion)
   const outputRequest = options.outputDirectory ?? environment.XINGMANG_OUTPUT_DIR ?? `release-free-${packageVersion}`
   const outputDirectory = resolveEmptyReleaseOutputDirectory(projectRoot, packageVersion, outputRequest)
@@ -361,6 +365,7 @@ function resolveFreeMacBuildOptions(options = {}) {
     XINGMANG_UPDATE_URL: expectedUpdateUrl,
     // 星芒站那套不写，环境跟加这个开关以前一样。
     ...(packageSite === 'api' ? { XINGMANG_PACKAGE_SITE: packageSite } : {}),
+    ...(packageUi === NEXT_PACKAGE_UI ? { [PACKAGE_UI_ENV]: packageUi } : {}),
     CSC_IDENTITY_AUTO_DISCOVERY: 'false',
     // 排练跑在 pull_request 事件上，而 electron-builder 在 PR 上默认整段跳过 macOS
     // 签名，跳得还很安静：包照样出，只是没签。不打开这一条，排练就会"通过"一个
