@@ -1,0 +1,106 @@
+// Claude Desktop、WorkBuddy 装好以后替客户连一次账号。挑密钥、挑型号的规矩跟旧界面的配置窗口一样，
+// 挑不准就不连。真写之前 configure-external-tool 还会排在写配置的队里再核一遍：从没配置过、没开着才写。
+import type { ActiveProviderId } from '../catalog'
+import { resolveDefaultCliModel } from '../cli-model-defaults'
+import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
+import type { AccountKey, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
+
+export interface ExternalConnectPorts {
+  readConfig(): Promise<AppConfigSummary>
+  listKeys(page: number): Promise<AccountKeysPage>
+  /** 账号现在还能用的分组；读不到给 null，不因此当成一个都不能用。 */
+  usableGroups(): Promise<readonly string[] | null>
+  /** 替 Claude Code 签的那把叫什么、在哪个分组。 */
+  claudeKey(): Promise<{ readonly name: string; readonly group: string } | null>
+  listModels(credential: ExternalConnectCredential): Promise<readonly string[]>
+  configure(tool: ActiveExternalToolId, input: { credential: ExternalConnectCredential; model: string; automatic?: true }): Promise<unknown>
+}
+
+export type ExternalConnectCredential =
+  | { readonly kind: 'configured'; readonly provider: ActiveProviderId }
+  | { readonly kind: 'account'; readonly keyId: number }
+
+export type ExternalConnectOutcome = 'connected' | 'no-key' | 'no-model' | 'stale'
+
+type ClientKey = Pick<AccountKey, 'id' | 'group' | 'name'>
+type Providers = AppConfigSummary['providers']
+
+const keyPageSize = 100
+const keyPageLimit = 20
+
+/** 从没配置过的才自动连。开着的等它退出；只有 WorkBuddy 开着也能连，它自己会读到新加的那一条。 */
+export function connectsAutomatically(status: ExternalClientStatus): boolean {
+  const workBuddy = status.tool === 'workbuddy'
+  return status.installed && status.pristine === true && (!status.running || workBuddy) && !status.cachedAt
+    && !status.detectionError && !status.configurationError
+    && (status.configurationSource === 'missing' || (workBuddy && status.configurationSource === 'other'))
+}
+
+export function pickExternalCredential(
+  tool: ActiveExternalToolId,
+  providers: Providers,
+  keys: readonly ClientKey[],
+  claudeKey: { readonly name: string; readonly group: string } | null,
+): { credential: ExternalConnectCredential; model: string } | null {
+  const preferred: ActiveProviderId = tool === 'claudeDesktop' ? 'claude' : 'codex'
+  const usable = ([preferred, 'codex', 'claude', 'grok'] as const)
+    .filter((id, index, all) => all.indexOf(id) === index && providers[id].hasApiKey && providers[id].matchesRelay)
+  function configured(provider: ActiveProviderId): { credential: ExternalConnectCredential; model: string } {
+    const model = providers[provider].model
+    return { credential: { kind: 'configured', provider }, model: tool === 'claudeDesktop' && !/claude/i.test(model) ? '' : model }
+  }
+  function account(key: ClientKey): { credential: ExternalConnectCredential; model: string } {
+    return { credential: { kind: 'account', keyId: key.id }, model: '' }
+  }
+  if (usable[0] === preferred) return configured(preferred)
+  if (tool === 'claudeDesktop') {
+    // 先挑替 Claude Code 签的那个分组里的。只看分组名会挑到账号里最新的，它的分组可能早关了。
+    const own = claudeKey
+      && (keys.find(({ name, group }) => name === claudeKey.name && group === claudeKey.group) ?? keys.find(({ group }) => group === claudeKey.group))
+    const key = own ?? keys.find(({ group }) => /claude/i.test(group))
+    if (key) return account(key)
+  }
+  if (usable[0]) return configured(usable[0])
+  return keys[0] ? account(keys[0]) : null
+}
+
+export function pickExternalModel(tool: ActiveExternalToolId, current: string, listed: readonly string[]): string | null {
+  if (current && listed.includes(current)) return current
+  if (tool !== 'claudeDesktop') return null
+  return resolveDefaultCliModel('claude', listed.filter((id) => /claude/i.test(id)), current || undefined)
+}
+
+async function readEnabledKeys(ports: ExternalConnectPorts): Promise<AccountKey[]> {
+  const keys: AccountKey[] = []
+  for (let page = 1; page <= keyPageLimit; page += 1) {
+    const listed = await ports.listKeys(page)
+    keys.push(...listed.keys)
+    if (listed.keys.length < keyPageSize) break
+  }
+  return keys.filter(({ status }) => status === 1)
+}
+
+/** `automatic` 是装好以后自己连的那一次；客户点「星芒账号」的不带，开着也照他的意思写。 */
+export async function connectExternalClient(
+  tool: ActiveExternalToolId,
+  ports: ExternalConnectPorts,
+  isCurrent: () => boolean,
+  automatic: boolean,
+): Promise<ExternalConnectOutcome> {
+  const [config, keys, groups, claudeKey] = await Promise.all([
+    ports.readConfig(),
+    // 密钥列表读不到时只看工具里配着的那几把，不因此整次不连。
+    readEnabledKeys(ports).catch((): AccountKey[] => []),
+    ports.usableGroups().catch(() => null),
+    tool === 'claudeDesktop' ? ports.claudeKey().catch(() => null) : null,
+  ])
+  if (!isCurrent()) return 'stale'
+  const usableKeys = groups ? keys.filter(({ group }) => !group || groups.includes(group)) : keys
+  const choice = pickExternalCredential(tool, config.providers, usableKeys, claudeKey)
+  if (!choice) return 'no-key'
+  const model = pickExternalModel(tool, choice.model, await ports.listModels(choice.credential))
+  if (!isCurrent()) return 'stale'
+  if (!model) return 'no-model'
+  await ports.configure(tool, { credential: choice.credential, model, ...(automatic ? { automatic: true as const } : {}) })
+  return 'connected'
+}

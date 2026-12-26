@@ -1,0 +1,93 @@
+import type { AgentsSnapshot, AgentToolId, AgentToolSnapshot, AgentToolStatus } from '../../../core/agents-contract'
+import type { AgentCover, AgentSource, AgentStatus, AgentTool } from '../../pages/agents/types'
+import type { ProviderLogoName } from '../../ui/ProviderLogo'
+
+interface AgentLook {
+  readonly name: string
+  readonly shortName?: string
+  readonly group: AgentTool['group']
+  readonly logo: ProviderLogoName
+  readonly cover?: AgentCover
+  /** 这家自己的账号叫什么。 */
+  readonly official?: string
+}
+
+export const agentLooks: Readonly<Record<AgentToolId, AgentLook>> = {
+  deepseek: { name: 'DeepSeek Harness', group: 'command-line', logo: 'deepseek', cover: 'deepseek' },
+  codex: { name: 'Codex', group: 'command-line', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
+  claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', official: 'Claude 账号' },
+  grok: { name: 'Grok', group: 'command-line', logo: 'grok', cover: 'grok', official: 'xAI 账号' },
+  antigravity: { name: 'Antigravity', group: 'command-line', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
+  'codex-desktop': { name: 'Codex 桌面端', shortName: 'Codex', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
+  'claude-desktop': { name: 'Claude Desktop', group: 'desktop', logo: 'claude', cover: 'claude', official: 'Claude 账号' },
+  workbuddy: { name: 'WorkBuddy', group: 'desktop', logo: 'workbuddy' },
+  'antigravity-desktop': { name: 'Antigravity 桌面端', shortName: 'Antigravity', group: 'desktop', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
+}
+
+export function isAgentToolId(id: string): id is AgentToolId {
+  return Object.hasOwn(agentLooks, id)
+}
+
+export function toAgentStatus(status: AgentToolStatus): AgentStatus {
+  switch (status.kind) {
+    case 'checking':
+    case 'unknown':
+    case 'not-installed': return { kind: status.kind }
+    case 'waiting':
+    case 'running': return {
+      kind: status.kind,
+      percent: status.percent,
+      step: status.step,
+      updating: status.task === 'update',
+      uninstalling: status.task === 'uninstall',
+      uncancellable: !status.cancellable,
+    }
+    case 'failed': return { kind: 'failed', shortLabel: status.shortLabel, title: status.title, detail: status.detail, retryLabel: '重试' }
+    case 'installed': return { kind: 'installed', version: status.version ?? undefined, updateVersion: status.updateVersion ?? undefined }
+  }
+}
+
+function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[] {
+  return tool.sources.map((id) => (id === 'account'
+    ? { id, label: accountLabel, detail: '使用账号余额或订阅' }
+    : { id, label: '官方账号', detail: agentLooks[tool.id].official ?? '在工具中登录' }))
+}
+
+export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>): AgentTool[] {
+  return snapshot.tools.map((tool) => {
+    const { official: _official, ...look } = agentLooks[tool.id]
+    // 型号还没读到时先只列现在用的这个；现在用的不在名单里也照样列出来。
+    const listed = tool.modelId === null ? [] : [...new Set([tool.modelId, ...models[tool.id] ?? []])]
+    return {
+      id: tool.id,
+      ...look,
+      status: toAgentStatus(tool.status),
+      sources: toSources(tool, snapshot.accountLabel),
+      sourceId: tool.source ?? undefined,
+      needsRestart: tool.needsRestart,
+      models: listed.map((id) => ({ id, label: id })),
+      modelId: tool.modelId ?? undefined,
+      locationLabel: tool.locationLabel ?? undefined,
+      canOpenLocation: tool.canOpenLocation,
+      canReinstall: tool.canReinstall,
+      canUninstall: tool.canUninstall,
+    }
+  })
+}
+
+/** 还没读到第一份时的样子：九个都在检测。 */
+export const checkingSnapshot: AgentsSnapshot = {
+  accountLabel: '当前账号',
+  tools: (Object.keys(agentLooks) as AgentToolId[]).map((id) => ({
+    id,
+    status: { kind: 'checking' },
+    sources: [],
+    source: null,
+    needsRestart: false,
+    modelId: null,
+    locationLabel: null,
+    canOpenLocation: false,
+    canReinstall: false,
+    canUninstall: false,
+  })),
+}

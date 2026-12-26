@@ -16,6 +16,7 @@
 // 机器人（bots）
 
 // AI 智能体（agents）
+export { agentsDomain as agents } from './agents'
 
 // 应用中心（appCenter）
 

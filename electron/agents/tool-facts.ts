@@ -1,0 +1,235 @@
+// 九个工具各是哪一家、眼下装没装、用的是哪种账号。只读检测和配置的结果，拼成界面要的样子，不碰文件和网络。
+import type { AntigravityStatus } from '../antigravity-service'
+import type { ActiveProviderId } from '../catalog'
+import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
+import type { HarnessRuntimeStatus } from '../harness-runtime-service'
+import type { AppConfigSummary, CliStatus, DesktopAppStatus, SystemSnapshot, ToolStatus } from '../system-service'
+import { redactHomeDirectory } from '../startup-log'
+import {
+  AGENT_TOOL_IDS,
+  type AgentSourceId,
+  type AgentsSnapshot,
+  type AgentToolFailure,
+  type AgentToolId,
+  type AgentToolProgress,
+  type AgentToolSnapshot,
+  type AgentToolStatus,
+} from '../ui-bridge/core/agents-contract'
+
+export type AgentToolTarget =
+  | { readonly kind: 'cli'; readonly provider: ActiveProviderId }
+  | { readonly kind: 'codex-desktop' }
+  | { readonly kind: 'external'; readonly tool: ActiveExternalToolId }
+  | { readonly kind: 'antigravity'; readonly target: 'cli' | 'desktop' }
+  | { readonly kind: 'deepseek' }
+
+export interface AgentToolDefinition {
+  readonly name: string
+  readonly target: AgentToolTarget
+  readonly sources: readonly AgentSourceId[]
+}
+
+const bothSources = ['account', 'official'] as const
+
+export const agentTools: Readonly<Record<AgentToolId, AgentToolDefinition>> = {
+  deepseek: { name: 'DeepSeek Harness', target: { kind: 'deepseek' }, sources: ['account'] },
+  codex: { name: 'Codex', target: { kind: 'cli', provider: 'codex' }, sources: bothSources },
+  claude: { name: 'Claude Code', target: { kind: 'cli', provider: 'claude' }, sources: bothSources },
+  grok: { name: 'Grok', target: { kind: 'cli', provider: 'grok' }, sources: bothSources },
+  antigravity: { name: 'Antigravity', target: { kind: 'antigravity', target: 'cli' }, sources: bothSources },
+  'codex-desktop': { name: 'Codex 桌面端', target: { kind: 'codex-desktop' }, sources: bothSources },
+  'claude-desktop': { name: 'Claude Desktop', target: { kind: 'external', tool: 'claudeDesktop' }, sources: bothSources },
+  workbuddy: { name: 'WorkBuddy', target: { kind: 'external', tool: 'workbuddy' }, sources: ['account'] },
+  'antigravity-desktop': { name: 'Antigravity 桌面端', target: { kind: 'antigravity', target: 'desktop' }, sources: bothSources },
+}
+
+/** undefined = 还没看完；null = 看了，没看出来。 */
+export interface AgentToolFacts {
+  readonly system?: Pick<SystemSnapshot, 'clis' | 'desktopApps'> | null
+  readonly externals?: readonly ExternalClientStatus[] | null
+  readonly antigravity?: AntigravityStatus | null
+  readonly harness?: HarnessRuntimeStatus | null
+  readonly config?: AppConfigSummary | null
+  readonly officialProviders: readonly string[]
+}
+
+export type AgentOperations = ReadonlyMap<AgentToolId, AgentToolProgress | AgentToolFailure>
+
+export interface AgentToolViewOptions {
+  readonly operations: AgentOperations
+  readonly needsRestart: ReadonlySet<AgentToolId>
+  readonly homeDirectory: string
+  readonly platform: NodeJS.Platform
+  readonly accountLabel: string
+}
+
+/** 跟星芒装的是不是同一份：客户用别的办法装的，不在它旁边另装一份，也就不给更新和重新安装。 */
+function installedByXingmang(status: ToolStatus): boolean {
+  return status.installSource === undefined || status.installSource === 'npm'
+}
+
+/** 官方安装器装的 Claude Code 能先卸再用星芒的办法装回来。 */
+export function replacesNativeInstall(provider: ActiveProviderId, status: ToolStatus): boolean {
+  return provider === 'claude' && status.installSource === 'native' && status.uninstall?.available === true
+}
+
+export interface CliUpdateTarget {
+  /** 交给安装的版本；null = 不点名，由安装那一步按已验证的版本定。 */
+  readonly version: string | null
+  readonly label: string
+}
+
+/** 装着的版本要不要换。已验证名单说该换的优先，跟旧界面首页同一条规矩。 */
+export function cliUpdateTarget(provider: ActiveProviderId, status: CliStatus): CliUpdateTarget | null {
+  if (!status.installed || !(installedByXingmang(status) || replacesNativeInstall(provider, status))) return null
+  const advice = status.versionAdvice
+  const recommended = advice?.rollbackAvailable ? advice.recommendedVersion : null
+  if (recommended && (advice?.recommendedIsNewer || advice?.blockedReason)) return { version: recommended, label: recommended }
+  if (!status.updateAvailable || !status.latestVersion || (advice?.pinned && advice.recommendedVersion)) return null
+  return { version: null, label: status.latestVersion }
+}
+
+function desktopUpdateVersion(status: DesktopAppStatus): string | null {
+  if (!status.installed) return null
+  if (status.mirrorUpdateAvailable === true) return status.mirrorVersion
+  return null
+}
+
+function installedStatus(version: string | null, updateVersion: string | null): AgentToolStatus {
+  return { kind: 'installed', version, updateVersion }
+}
+
+const checking: AgentToolStatus = { kind: 'checking' }
+const unknown: AgentToolStatus = { kind: 'unknown' }
+const notInstalled: AgentToolStatus = { kind: 'not-installed' }
+
+/** 只看检测结果，不管手上正在做什么。 */
+export function detectedStatus(id: AgentToolId, facts: AgentToolFacts): AgentToolStatus {
+  const { target } = agentTools[id]
+  switch (target.kind) {
+    case 'cli': {
+      if (facts.system === undefined) return checking
+      const status = facts.system?.clis[target.provider]
+      if (!status || (!status.installed && status.detectionFailed)) return unknown
+      // 认不出来路的那份星芒不替客户跑，装一份自己的再用。
+      if (!status.installed || status.unrecognizedInstall) return notInstalled
+      return installedStatus(status.version, cliUpdateTarget(target.provider, status)?.label ?? null)
+    }
+    case 'codex-desktop': {
+      if (facts.system === undefined) return checking
+      const status = facts.system?.desktopApps.codex
+      if (!status || (!status.installed && status.detectionFailed)) return unknown
+      return status.installed ? installedStatus(status.appVersion ?? status.version, desktopUpdateVersion(status)) : notInstalled
+    }
+    case 'external': {
+      if (facts.externals === undefined) return checking
+      const status = facts.externals?.find(({ tool }) => tool === target.tool)
+      if (!status || (!status.installed && status.detectionError)) return unknown
+      return status.installed ? installedStatus(status.version, status.updateAvailable ? status.latestVersion ?? null : null) : notInstalled
+    }
+    case 'antigravity': {
+      if (facts.antigravity === undefined) return checking
+      if (!facts.antigravity) return unknown
+      return (target.target === 'cli' ? facts.antigravity.cliInstalled : facts.antigravity.desktopInstalled) ? installedStatus(null, null) : notInstalled
+    }
+    case 'deepseek': {
+      if (facts.harness === undefined) return checking
+      if (!facts.harness) return unknown
+      // 包还在、能带动它的运行环境没了，也要再装一次才能用。
+      return facts.harness.ready ? installedStatus(facts.harness.installedVersion, null) : notInstalled
+    }
+  }
+}
+
+function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): AgentSourceId | null {
+  const config = facts.config?.providers[provider]
+  if (!config || facts.config?.ownershipPending) return null
+  if (facts.officialProviders.includes(provider) || (provider === 'codex' && config.codexAuthMode === 'chatgpt')) return 'official'
+  if (!config.hasApiKey || !config.matchesRelay) return null
+  return config.configurationOwnership === 'account' || config.configurationAccountMatched === true ? 'account' : null
+}
+
+export function currentSource(id: AgentToolId, facts: AgentToolFacts): AgentSourceId | null {
+  const { target } = agentTools[id]
+  switch (target.kind) {
+    case 'cli': return providerSource(target.provider, facts)
+    // 命令行和桌面端读同一份配置。
+    case 'codex-desktop': return providerSource('codex', facts)
+    case 'external': {
+      const status = facts.externals?.find(({ tool }) => tool === target.tool)
+      if (status?.officialAccount) return 'official'
+      return status?.configured ? 'account' : null
+    }
+    case 'antigravity':
+      if (facts.antigravity?.official) return 'official'
+      return facts.antigravity?.configured ? 'account' : null
+    case 'deepseek': return 'account'
+  }
+}
+
+/** 这个工具的配置归哪一家命令行工具管；不归它们管的是 null。 */
+export function configProvider(id: AgentToolId): ActiveProviderId | null {
+  const { target } = agentTools[id]
+  return target.kind === 'cli' ? target.provider : target.kind === 'codex-desktop' ? 'codex' : null
+}
+
+export function installDirectory(id: AgentToolId, facts: AgentToolFacts): string | null {
+  const { target } = agentTools[id]
+  if (target.kind === 'cli') return facts.system?.clis[target.provider]?.installDirectory ?? null
+  if (target.kind === 'codex-desktop') return facts.system?.desktopApps.codex.installDirectory ?? null
+  if (target.kind === 'external') return facts.externals?.find(({ tool }) => tool === target.tool)?.installDirectory ?? null
+  return null
+}
+
+/** 用户文件夹换成代号，界面看不到登录名。微软商店装的应用不给看：那个文件夹客户打不开。 */
+export function describeLocation(directory: string, homeDirectory: string, platform: NodeJS.Platform): string | null {
+  if (/[\\/]WindowsApps([\\/]|$)/i.test(directory)) return null
+  return redactHomeDirectory(directory, homeDirectory, platform).replace(/^(?:%USERPROFILE%|~)/, '用户文件夹')
+}
+
+function canUninstall(id: AgentToolId, facts: AgentToolFacts): boolean {
+  const { target } = agentTools[id]
+  if (target.kind === 'cli') return facts.system?.clis[target.provider]?.uninstall.available === true
+  if (target.kind === 'codex-desktop') return facts.system?.desktopApps.codex.uninstall?.available === true
+  return false
+}
+
+function canReinstall(id: AgentToolId, facts: AgentToolFacts): boolean {
+  const { target } = agentTools[id]
+  if (target.kind !== 'cli') return false
+  const status = facts.system?.clis[target.provider]
+  return !!status && installedByXingmang(status)
+}
+
+function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentToolViewOptions): AgentToolSnapshot {
+  const { sources } = agentTools[id]
+  const status = options.operations.get(id) ?? detectedStatus(id, facts)
+  const installed = status.kind === 'installed'
+  const directory = installed ? installDirectory(id, facts) : null
+  const locationLabel = directory ? describeLocation(directory, options.homeDirectory, options.platform) : null
+  const provider = configProvider(id)
+  const source = installed ? currentSource(id, facts) : null
+  return {
+    id,
+    status,
+    sources,
+    source,
+    needsRestart: installed && options.needsRestart.has(id),
+    modelId: provider && source === 'account' ? facts.config?.providers[provider]?.model || null : null,
+    locationLabel,
+    canOpenLocation: locationLabel !== null,
+    canReinstall: installed && canReinstall(id, facts),
+    canUninstall: installed && canUninstall(id, facts),
+  }
+}
+
+export function buildAgentsSnapshot(facts: AgentToolFacts, options: AgentToolViewOptions): AgentsSnapshot {
+  // 这台电脑、这个系统上用不了的不列出来。
+  const available = AGENT_TOOL_IDS.filter((id) => {
+    const { target } = agentTools[id]
+    if (target.kind === 'antigravity') return facts.antigravity?.supported !== false
+    if (target.kind === 'external' || target.kind === 'codex-desktop') return options.platform !== 'linux'
+    return true
+  })
+  return { accountLabel: options.accountLabel, tools: available.map((id) => toolSnapshot(id, facts, options)) }
+}
