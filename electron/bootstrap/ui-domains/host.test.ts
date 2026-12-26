@@ -77,7 +77,6 @@ function createFixture(overrides: {
     notifyCustomer: vi.fn(),
     sessionFetch: vi.fn(),
     routedRelayFetch: vi.fn(),
-    hostedChats: () => null,
     unattendedModel: () => null,
     windowsExecution: { mode: 'same-user' },
     remoteFeatures: { isOff: () => false, assertOn: () => undefined, subscribe: () => () => undefined },

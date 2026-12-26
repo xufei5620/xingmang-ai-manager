@@ -10,7 +10,6 @@ import type { IpcRegistrationOptions } from '../../ipc'
 import type { HostedChats } from '../../native-chat/internal/types'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
 import type { InstalledRelease } from '../../installed-release'
-import type { HostedChats } from '../../native-chat/internal/types'
 import type { NativeChatService } from '../../native-chat/service'
 import type { RemoteFeatureGate } from '../../remote-feature-gate'
 import type { RuntimeLogStore } from '../../runtime-log'
@@ -104,8 +103,6 @@ export interface UiDomainHostParts {
   readonly sessionFetch: typeof fetch
   /** 发给中转站的请求，走哪条线路由它换。 */
   readonly routedRelayFetch: typeof fetch
-  /** 对话服务的内部入口。每次用的时候现取，没有对话服务时是 null。 */
-  readonly hostedChats: () => HostedChats | null
   /** 没人看着时用的模型。每次用的时候现取，还没有时是 null。 */
   readonly unattendedModel: () => UnattendedModelPort | null
   /** 这次打开是不是管理员权限，启动时探测好的。 */
