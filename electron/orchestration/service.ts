@@ -68,7 +68,7 @@ export interface TeamworkServiceOptions {
   readonly agents: AgentPort
   readonly recorder: TaskChangeRecorder
   /** 界面只给编号，位置由主进程查。 */
-  readonly resolveProject: (projectId: string) => Promise<TeamworkProject | null>
+  readonly resolveProject: (projectId: string | null) => Promise<TeamworkProject | null>
   /** 在电脑的文件夹窗口里指出来；file 是 null 就打开文件夹本身。都是核对过的完整位置。 */
   readonly showInFolder?: (folder: string, file: string | null) => Promise<void>
   readonly now?: () => Date
@@ -141,6 +141,9 @@ interface LaunchInput {
 type StopReason = 'stopped-by-customer' | 'app-crash-or-power-loss'
 
 type Refusal = { readonly ok: false; readonly error: UiDomainError<TeamworkErrorCode> }
+
+/** 没选文件夹时用的是默认的工作文件夹，它没有编号。 */
+const defaultProjectId = 'default'
 
 function refuse(code: TeamworkErrorCode, customerMessage: string, options: Pick<UiDomainError, 'actionHint'> & { readonly retryable?: boolean } = {}): Refusal {
   return { ok: false, error: { code, customerMessage, retryable: options.retryable ?? false, ...(options.actionHint ? { actionHint: options.actionHint } : {}) } }
@@ -378,6 +381,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       folder: team.folder.real,
       sessionId: input.sessionId,
       access: readOnly ? 'read-only' : 'ask-before-writing',
+      // 客户只给主 AI 选了型号，别家照自己的默认。
+      ...(round.providerId === team.coordinatorProviderId ? { modelId: team.modelId, reasoningEffort: team.reasoningEffort } : {}),
     }).catch((error: unknown) => {
       report('teamwork-open-failed', error)
       return { ok: false, failure: 'tool-exited' } as const
@@ -1341,7 +1346,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const lease = options.getLease()
       if (!lease) return Promise.resolve(refuse('UNAUTHENTICATED', '请先登录。', { actionHint: 'sign-in' }))
       const text = readCustomerText(input.text)
-      if (!text || !isIdentifier(input.clientRequestId) || !isIdentifier(input.conversationId) || !isIdentifier(input.projectId) || !isIdentifier(input.coordinatorProviderId) || !isPermissionMode(input.permissionMode)) {
+      if (!text || !isIdentifier(input.clientRequestId) || !isIdentifier(input.conversationId) || (input.projectId !== null && !isIdentifier(input.projectId)) || !isIdentifier(input.coordinatorProviderId) || !isPermissionMode(input.permissionMode)) {
         return Promise.resolve(refuse('INVALID_INPUT', '操作未完成，请重试。'))
       }
       const key = `${ownerKey(lease)}/${input.conversationId}`
@@ -1364,12 +1369,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
             schemaVersion: 1,
             teamworkId: randomUUID(),
             conversationId: input.conversationId,
-            projectId: input.projectId,
+            projectId: input.projectId ?? defaultProjectId,
             owner: { siteId: lease.siteId, userId: lease.userId },
             folder,
             folderName: project.displayName,
             permissionMode: input.permissionMode,
             coordinatorProviderId: input.coordinatorProviderId,
+            ...(input.modelId ? { modelId: input.modelId } : {}),
+            ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
             request: text,
             title: cleanLine(text, 24),
             revision: 0,
@@ -1419,7 +1426,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         return refuse('STORAGE_FAILED', '记录未能读取，请重试。', { retryable: true, actionHint: 'retry' })
       }
       const items = [...teams.values()].filter(({ owner }) => ownerKey(owner) === ownerKey(lease))
-        .map(({ teamworkId, conversationId, title, status, folderName, updatedAt }) => ({ teamworkId, conversationId, title, status, folderName, updatedAt }))
+        .map(({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt }) => ({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt }))
       return { ok: true, data: items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)) }
     },
 

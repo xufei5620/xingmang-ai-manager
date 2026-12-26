@@ -1,6 +1,7 @@
 import { createElement, type ComponentType, type ReactElement } from 'react'
 import type { FeatureId, OpenFeatures, SidebarPageId } from '../../app/features'
 import type { DesktopPlatform, SidebarEntry } from '../../app/types'
+import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
 
@@ -16,6 +17,9 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly dark: boolean
   readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
+  /** 从别处点开某一条时是它的编号，例如历史对话里的一组分工。没有就是 null。 */
+  readonly openedId: string | null
+  readonly back: BackTarget
   showToast(message: ToastMessage): void
   navigate(id: SidebarPageId): void
 }

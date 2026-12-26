@@ -76,6 +76,7 @@ function findArtifact(task: StoredTask): TeamworkArtifact | null {
   return {
     fileChangeId: null,
     displayName,
+    location,
     kind: extensionKinds.find(([, pattern]) => pattern.test(displayName))?.[0] ?? 'file',
     exists: task.changed.includes(location),
   }
@@ -114,6 +115,7 @@ function buildTask(team: StoredTeamwork, task: StoredTask): TeamworkTask {
     reviewerProviderId: team.reviewEnabled ? task.reviewerProviderId : null,
     status: task.status,
     statusLabel: statusLabels[task.status],
+    phase: task.phase,
     steps: buildSteps(task),
     artifact: findArtifact(task),
     resultSummary: task.resultSummary,

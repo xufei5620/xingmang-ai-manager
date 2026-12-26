@@ -102,7 +102,7 @@ export function createHostedAgents({ chats, isOnline, getLease, platform }: Host
       }))
     },
 
-    async openSession({ lease, providerId, folder, sessionId }) {
+    async openSession({ lease, providerId, folder, sessionId, modelId, reasoningEffort }) {
       if (!isHostedProvider(providerId)) return { ok: false, failure: 'no-available-account' }
       if (sessionId !== null) {
         const resumed = await chats.resume({ lease, conversationId: sessionId, projectPath: folder })
@@ -112,7 +112,7 @@ export function createHostedAgents({ chats, isOnline, getLease, platform }: Host
         }
         if (resumed.error.code !== 'CONVERSATION_NOT_FOUND' && resumed.error.code !== 'CONVERSATION_READ_FAILED') return { ok: false, failure: classifyChatFailure(resumed.error.code, isOnline()) }
       }
-      const opened = await chats.open({ lease, providerId, projectPath: folder, permission: 'ask-every-write' })
+      const opened = await chats.open({ lease, providerId, projectPath: folder, permission: 'ask-every-write', ...(modelId ? { modelId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) })
       if (!opened.ok) return { ok: false, failure: classifyChatFailure(opened.error.code, isOnline()) }
       sessions.set(opened.data.conversationId, lease)
       return { ok: true, sessionId: opened.data.conversationId, resumed: false }

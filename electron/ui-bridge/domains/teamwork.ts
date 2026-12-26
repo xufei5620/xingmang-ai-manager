@@ -8,6 +8,7 @@ import {
   requireDisplayLabel,
   requireEnumValue,
   requireIdentifier,
+  requireModelId,
   requireNonEmptyString,
   requirePlainObject,
   requireProviderId,
@@ -58,12 +59,14 @@ export const teamworkDomain = defineUiDomain<TeamworkDomainService>()({
     create: {
       log: 'secret',
       input(value) {
-        const input = requirePlainObject(value, ['clientRequestId', 'conversationId', 'projectId', 'coordinatorProviderId', 'permissionMode', 'text'], label)
+        const input = requirePlainObject(value, ['clientRequestId', 'conversationId', 'projectId', 'coordinatorProviderId', 'modelId', 'reasoningEffort', 'permissionMode', 'text'], label)
         return {
           clientRequestId: requireIdentifier(input.clientRequestId, '请求编号'),
           conversationId: requireIdentifier(input.conversationId, '对话编号'),
-          projectId: requireIdentifier(input.projectId, '文件夹编号'),
+          projectId: input.projectId === null ? null : requireIdentifier(input.projectId, '文件夹编号'),
           coordinatorProviderId: requireProviderId(input.coordinatorProviderId),
+          modelId: input.modelId === undefined ? undefined : requireModelId(input.modelId),
+          reasoningEffort: input.reasoningEffort === undefined ? undefined : requireIdentifier(input.reasoningEffort, '思考强度'),
           permissionMode: requireEnumValue(input.permissionMode, permissionModes, '权限'),
           text: requireNonEmptyString(input.text, '内容', maximumTextLength),
         }

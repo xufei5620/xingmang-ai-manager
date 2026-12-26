@@ -89,7 +89,7 @@ export function planUndo(changes: ReadonlyArray<TeamworkFileChange>): UndoPlan {
   return {
     available,
     blocked: remaining.filter(({ blockedReason }) => blockedReason !== undefined),
-    selectedIds: available.filter(({ editedByCustomer }) => !editedByCustomer).map(({ id }) => id),
+    selectedIds: available.filter(({ editedByCustomer, editedLater }) => !editedByCustomer && !editedLater).map(({ id }) => id),
   }
 }
 

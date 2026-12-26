@@ -73,6 +73,8 @@ export type TeamworkArtifactKind = 'spreadsheet' | 'document' | 'web-page' | 'im
 export interface TeamworkArtifact {
   readonly fileChangeId: string | null
   readonly displayName: string
+  /** 在文件夹里的位置，指给客户看时带回来。 */
+  readonly location: string
   readonly kind: TeamworkArtifactKind
   readonly exists: boolean
 }
@@ -118,6 +120,8 @@ export interface TeamworkTask {
   readonly reviewerProviderId: string | null
   readonly status: TeamworkTaskStatus
   readonly statusLabel: string
+  /** 停在做还是停在检查：做的能换 AI，检查的能换谁来查或直接采用。 */
+  readonly phase: 'work' | 'review'
   readonly steps: readonly TeamworkTaskStep[]
   readonly artifact: TeamworkArtifact | null
   /** 做完时说的一句。 */
@@ -248,6 +252,7 @@ export interface TeamworkListItem {
   readonly conversationId: string
   readonly title: string
   readonly status: TeamworkStatus
+  readonly coordinatorProviderId: string
   readonly folderName: string
   readonly updatedAt: string
 }
@@ -257,8 +262,12 @@ export interface TeamworkDomainService {
   create(input: {
     readonly clientRequestId: string
     readonly conversationId: string
-    readonly projectId: string
+    /** 首页选的文件夹；没选就是 null，用默认的工作文件夹。 */
+    readonly projectId: string | null
     readonly coordinatorProviderId: string
+    /** 首页给主 AI 选的模型和思考强度，只有这一家照用。没写就按它自己的默认。 */
+    readonly modelId?: string
+    readonly reasoningEffort?: string
     readonly permissionMode: ChatPermissionMode
     readonly text: string
   }): TeamworkReply

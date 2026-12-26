@@ -56,6 +56,8 @@ export interface TeamworkTask {
   suggestedProviderId?: string
   reviewerId?: string
   status: TeamworkTaskStatus
+  /** 写 false 就不给「更换 AI」，例如正在做的先不能换。 */
+  canChangeProvider?: boolean
   steps: ReadonlyArray<TeamworkStep>
   artifact?: TeamworkArtifact
   /** 做完时说的一句。 */
@@ -103,6 +105,8 @@ export interface TeamworkFileChange {
   undone?: boolean
   /** 做完以后客户自己又改过，默认不选。 */
   editedByCustomer?: boolean
+  /** 后来别的任务又改过，撤销会连那次一起退掉，也默认不选。 */
+  editedLater?: boolean
   /** 有值就是退不回来，写明原因。 */
   blockedReason?: string
 }
@@ -122,7 +126,8 @@ export interface Teamwork {
   coordinatorId: string
   /** 给客户认的文件夹名，由主进程给，界面不拼路径。 */
   folderLabel: string
-  folderContents: string
+  /** 看过的文件夹里有什么。没有就不写。 */
+  folderContents?: string
   reviewEnabled: boolean
   /** 只有一家能用时不能互相检查。 */
   reviewAvailable: boolean

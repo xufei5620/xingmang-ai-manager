@@ -30,7 +30,7 @@ function createTask(taskId: string, title: string, stage: number, providerId: st
     status: 'waiting',
     statusLabel: '等待中',
     steps: [{ stepId: '1', title: '读取资料', status: 'waiting' }, { stepId: '2', title: '撰写', status: 'waiting' }],
-    artifact: { fileChangeId: null, displayName: fileName, kind: 'document', exists: false },
+    artifact: { fileChangeId: null, displayName: fileName, location: fileName, kind: 'document', exists: false },
     resultSummary: null,
     customerNote: null,
     reviews: [],
@@ -96,7 +96,7 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
       return change(teamworkId, {})
     },
     async list() {
-      return uiOk([...teams.values()].map(({ teamworkId, conversationId, title, status, folderName, updatedAt }) => ({ teamworkId, conversationId, title, status, folderName, updatedAt })))
+      return uiOk([...teams.values()].map(({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt }) => ({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt })))
     },
     showInFolder: async () => uiOk(null),
     regeneratePlan: async ({ teamworkId }) => change(teamworkId, { status: 'awaiting-start' }),

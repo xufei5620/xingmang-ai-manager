@@ -8,6 +8,8 @@ import { describeMissingProvider } from './provider-options'
 export interface HostHistoryProps {
   readonly chat: ChatSession
   readonly state: ChatSessionState
+  /** 不是一条对话、也该在历史里找得到的，例如几组分工。 */
+  readonly others: ReadonlyArray<HistoryEntry>
   onOpen(id: string): void
   onNewConversation(): void
 }
@@ -24,11 +26,11 @@ export function toHistoryEntry(summary: ChatConversationSummary, { providers, co
   }
 }
 
-export function HostHistory({ chat, state, onOpen, onNewConversation }: HostHistoryProps) {
+export function HostHistory({ chat, state, others, onOpen, onNewConversation }: HostHistoryProps) {
   const { status, items, nextCursor, loadingMore } = state.list
   return (
     <HistoryPage
-      state={status === 'ready' ? { status, entries: items.map((summary) => toHistoryEntry(summary, state)), hasMore: nextCursor !== null } : { status }}
+      state={status === 'ready' ? { status, entries: [...items.map((summary) => toHistoryEntry(summary, state)), ...others].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), hasMore: nextCursor !== null } : { status }}
       loadingMore={loadingMore}
       actions={{
         onOpen,

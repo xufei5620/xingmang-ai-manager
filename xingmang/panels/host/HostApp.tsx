@@ -23,6 +23,8 @@ import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
+import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
+import { useTeamworkList } from './pages/teamwork/teamwork-list'
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
@@ -49,7 +51,7 @@ function startAt(owner: string | null, pageId: string = 'home'): Place {
 }
 
 function visitKeyOf(trail: PageTrail, conversationId: string | null): string {
-  return trail.current === 'conversation' ? `conversation:${conversationId ?? ''}` : trail.current
+  return trail.current === 'conversation' || trail.current === 'teamwork' ? `${trail.current}:${conversationId ?? ''}` : trail.current
 }
 
 const pendingFeatureText = '该功能正在接入中'
@@ -105,6 +107,8 @@ export function HostApp(props: HostAppProps) {
     () => activeBridge?.domains.forSession(hostState.sessionRevision),
     [activeBridge, hostState.sessionRevision],
   )
+  const teamwork = openFeatures.has('teamwork') ? domains?.teamwork : undefined
+  const teamworks = useTeamworkList(teamwork)
 
   useEffect(() => {
     if (!activeBridge || !chat) return
@@ -200,7 +204,12 @@ export function HostApp(props: HostAppProps) {
   })
 
   function openConversation(id: string): void {
+    if (id.startsWith(teamworkEntryPrefix)) return openTeamwork(id.slice(teamworkEntryPrefix.length))
     moveTo((trail) => enterPage(trail, 'conversation'), id)
+  }
+
+  function openTeamwork(id: string): void {
+    moveTo((trail) => enterPage(trail, 'teamwork'), id)
   }
 
   function goBack(): void {
@@ -260,12 +269,14 @@ export function HostApp(props: HostAppProps) {
         dark: hostState.theme === 'dark',
         platform: hostState.platform,
         openFeatures,
+        openedId: conversationId,
+        back,
         showToast,
         navigate: (id) => openPage(id, 'page'),
       })
     }
     if (!chat) return null
-    if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
+    if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} others={teamworks.map(toTeamworkHistoryEntry)} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
     if (trail.current === 'conversation' && conversationId !== null) {
       return (
         <HostConversation
@@ -288,10 +299,12 @@ export function HostApp(props: HostAppProps) {
         chat={chat}
         state={chatState}
         openFeatures={openFeatures}
+        teamwork={teamwork}
         dark={hostState.theme === 'dark'}
         hero={hero}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}
         onOpenConversation={openConversation}
+        onOpenTeamwork={openTeamwork}
         onNotify={notify}
       />
     )
@@ -305,6 +318,7 @@ export function HostApp(props: HostAppProps) {
   const searchEntries = [
     ...pageSearchEntries.filter(({ id }) => isReady(id)),
     ...chatState.list.items.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${id}`, label: title, icon: 'message-circle' as const, page: 'history' as const })),
+    ...teamworks.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${teamworkEntryPrefix}${id}`, label: title, icon: 'workflow' as const, page: 'history' as const })),
   ]
 
   return (
@@ -313,13 +327,13 @@ export function HostApp(props: HostAppProps) {
       overHero={atHome}
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
-      onBack={trail.current === 'conversation' ? goBack : undefined}
+      onBack={trail.current === 'conversation' || trail.current === 'teamwork' ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: sidebarApps.map(describeEntry),
         openFeatures,
         account,
-        activeId: trail.current === 'conversation' ? 'history' : trail.current,
+        activeId: trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
         openPanel: panel === 'account' ? 'account' : undefined,
         onNavigate: (id) => openPage(id, 'sidebar'),

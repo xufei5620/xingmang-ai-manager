@@ -187,6 +187,16 @@ describe('teamwork from the first message to the summary', () => {
     expect(changes.files.map(({ relativeLocation }) => relativeLocation).sort()).toEqual(['周报.md', '订单汇总.md', '评价摘要.md'].sort())
   })
 
+  it('uses the model the customer picked for that provider only', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'], provider: 'grok' })), { resolveProject: async (projectId) => projectId === null ? { folder, displayName: '工作文件夹' } : null })
+    unwrap(await world.domain.create({ clientRequestId: 'first', conversationId: 'conversation', projectId: null, coordinatorProviderId: 'claude', modelId: 'opus', reasoningEffort: 'high', permissionMode: 'ask', text: '写周报' }))
+    const { teamworkId, revision } = await until(world, ({ status }) => status === 'awaiting-start')
+    unwrap(await world.domain.start({ teamworkId, revision }))
+    await until(world, ({ status }) => status === 'completed')
+    expect(world.opens.filter(({ providerId }) => providerId === 'claude').every(({ modelId, reasoningEffort }) => modelId === 'opus' && reasoningEffort === 'high')).toBe(true)
+    expect(world.opens.filter(({ providerId }) => providerId === 'grok').map(({ modelId }) => modelId)).toEqual([undefined])
+  })
+
   it('spends nothing before the customer presses start, and starts only once', async () => {
     const world = create(behaveWell(plan({ writes: ['甲.md'] })))
     const ready = await prepare(world)

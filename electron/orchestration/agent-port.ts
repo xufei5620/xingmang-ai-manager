@@ -40,6 +40,9 @@ export interface AgentOpenInput extends AgentCaller {
   readonly sessionId: string | null
   /** 只看不改：写文件和命令一律不答应，工具自己有只读档的就用只读档。 */
   readonly access: 'read-only' | 'ask-before-writing'
+  /** 没写就用这一家自己的默认。 */
+  readonly modelId?: string
+  readonly reasoningEffort?: string
 }
 
 export type AgentOpenResult =

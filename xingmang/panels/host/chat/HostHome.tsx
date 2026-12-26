@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import { HomePage } from '../../pages/home/HomePage'
 import { quickStartItems } from '../../pages/home/quick-start-items'
 import type { HeroPreferences } from '../../pages/home/types'
 import { Button } from '../../ui/controls'
+import type { UiDomainApis } from '../bridge'
 import type { ChatSession, ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
@@ -12,11 +13,14 @@ export interface HostHomeProps {
   readonly chat: ChatSession
   readonly state: ChatSessionState
   readonly openFeatures: OpenFeatures
+  /** 没接上时没有「多 AI 分工」开关。 */
+  readonly teamwork?: UiDomainApis['teamwork']
   readonly dark: boolean
   readonly hero: HeroPreferences
   onHeroChange(change: Partial<HeroPreferences>): void
   /** 对话建好了就打开它，不等回答。 */
   onOpenConversation(id: string): void
+  onOpenTeamwork(conversationId: string): void
   onNotify(text: string): void
 }
 
@@ -41,12 +45,35 @@ function readImage(file: File): Promise<string | undefined> {
   })
 }
 
-export function HostHome({ chat, state, openFeatures, dark, hero, onHeroChange, onOpenConversation, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, openFeatures, teamwork, dark, hero, onHeroChange, onOpenConversation, onOpenTeamwork, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   const { catalog, providers, providerId, choices, notices, homeText, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
+  const [teamworkEnabled, setTeamworkEnabled] = useState(false)
+  const [startingTeamwork, setStartingTeamwork] = useState(false)
+  /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话才算新的。 */
+  const attempt = useRef<{ readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null>(null)
+
+  async function sendToTeam(api: UiDomainApis['teamwork']) {
+    const choice = choices[providerId] ?? emptyChoice
+    if (startingTeamwork || homeText.trim() === '' || !choice.permissionMode) return
+    if (attempt.current?.text !== homeText) attempt.current = { text: homeText, conversationId: crypto.randomUUID(), clientRequestId: crypto.randomUUID() }
+    const { conversationId, clientRequestId } = attempt.current
+    setStartingTeamwork(true)
+    const result = await api.create({
+      conversationId, clientRequestId, projectId: folderId, coordinatorProviderId: providerId, permissionMode: choice.permissionMode, text: homeText.trim(),
+      ...(choice.modelId ? { modelId: choice.modelId } : {}), ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
+    }).catch(() => undefined)
+    setStartingTeamwork(false)
+    if (!result?.ok) return onNotify(result?.error.customerMessage ?? '操作未完成，请重试')
+    attempt.current = null
+    chat.setHomeText('')
+    onOpenTeamwork(conversationId)
+  }
+
   async function send() {
+    if (teamwork && teamworkEnabled) return sendToTeam(teamwork)
     const id = await chat.sendFromHome()
     if (id !== undefined) onOpenConversation(id)
   }
@@ -62,13 +89,15 @@ export function HostHome({ chat, state, openFeatures, dark, hero, onHeroChange, 
       recentWorks={[]}
       composer={{
         ...unfinishedComposerProps,
+        teamworkEnabled,
+        onTeamworkChange: setTeamworkEnabled,
         text: homeText,
         providers,
         providerId,
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId]),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating ? 'creating' : catalog],
+        sendBlockedBy: blockedLabels[creating || startingTeamwork ? 'creating' : catalog],
         footer: catalog === 'failed' ? <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div> : undefined,
         onTextChange: chat.setHomeText,
         onProviderChange: chat.selectProvider,

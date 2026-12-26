@@ -30,11 +30,13 @@ export function FileChangeList({ changes, providers, onOpen }: { changes: Readon
 }
 
 /** 默认全选；客户后来改过的不选，要自己点；退不回来的写明原因。 */
-export function UndoDialog({ changes, providers, onUndo, onClose }: { changes: ReadonlyArray<TeamworkFileChange>; providers: ReadonlyArray<TeamworkProvider>; onUndo(changeIds: ReadonlyArray<string>): void; onClose(): void }) {
+export function UndoDialog({ changes, providers, trashName = '回收站', onUndo, onClose }: { changes: ReadonlyArray<TeamworkFileChange>; providers: ReadonlyArray<TeamworkProvider>; /** 这台电脑上叫什么。 */ trashName?: string; onUndo(changeIds: ReadonlyArray<string>): void; onClose(): void }) {
   const { available, blocked, selectedIds } = planUndo(changes)
   const [chosen, setChosen] = useState(selectedIds)
   // 弹窗开着时清单可能变，已经不能撤销的不能再算进去。
   const selected = chosen.filter((id) => available.some((change) => change.id === id))
+
+  const trashed = available.some(({ id, kind }) => kind === 'created' && selected.includes(id))
 
   function toggle(id: string) {
     setChosen((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id])
@@ -46,13 +48,13 @@ export function UndoDialog({ changes, providers, onUndo, onClose }: { changes: R
       <h2>撤销本次修改</h2>
       {available.length > 0 && (
         <div className="teamwork-card teamwork-undo-list">
-          {available.map(({ id, name, icon, kind, providerId, editedByCustomer }) => {
+          {available.map(({ id, name, icon, kind, providerId, editedByCustomer, editedLater }) => {
             const checked = selected.includes(id)
             return (
               <button key={id} type="button" role="checkbox" aria-checked={checked} onClick={() => toggle(id)}>
                 <i className="teamwork-check">{checked && <Icon name="check" size={14} />}</i>
                 <Icon name={icon} size={18} />
-                <span className="teamwork-fill"><b title={name}>{name}</b>{editedByCustomer && <small>完成后您修改过此文件</small>}</span>
+                <span className="teamwork-fill"><b title={name}>{name}</b>{(editedByCustomer || editedLater) && <small>{editedByCustomer ? '完成后您修改过此文件' : '此后的任务也修改过此文件，会一并撤销'}</small>}</span>
                 <span className="teamwork-file-provider">{findProvider(providers, providerId)?.name}</span>
                 <span className={classNames('teamwork-tag', kind === 'deleted' && 'plain')}>{fileChangeLabels[kind]}</span>
               </button>
@@ -68,7 +70,7 @@ export function UndoDialog({ changes, providers, onUndo, onClose }: { changes: R
           </div>
         </>
       )}
-      <footer><span className="teamwork-fill">已选 {selected.length} 项</span><Button onClick={onClose}>取消</Button><Button variant="primary" disabled={selected.length === 0} onClick={() => onUndo(selected)}>撤销</Button></footer>
+      <footer><span className="teamwork-fill">已选 {selected.length} 项{trashed && `，新建的文件将移到${trashName}`}</span><Button onClick={onClose}>取消</Button><Button variant="primary" disabled={selected.length === 0} onClick={() => onUndo(selected)}>撤销</Button></footer>
     </Dialog>
   )
 }

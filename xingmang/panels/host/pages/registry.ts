@@ -13,6 +13,7 @@
 // 手机遥控（remoteControl）
 
 // 多 AI 分工（teamwork）
+export { teamworkPage } from './TeamworkPage'
 
 // AI 群聊（groupChat）
 

@@ -77,6 +77,9 @@ export interface StoredTeamwork {
   readonly folderName: string
   readonly permissionMode: ChatPermissionMode
   readonly coordinatorProviderId: string
+  /** 客户给主 AI 选的，没写就按它自己的默认。 */
+  readonly modelId?: string
+  readonly reasoningEffort?: string
   readonly request: string
   title: string
   revision: number

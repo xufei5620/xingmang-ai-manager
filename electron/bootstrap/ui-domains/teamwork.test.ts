@@ -61,7 +61,8 @@ describe('teamwork domain', () => {
   it('refuses missing, extra and malformed fields', () => {
     const { create, changePlan, actOnTask, respondApproval, showInFolder, stop } = teamworkDomain.methods
     expect(create.input(request)).toEqual(request)
-    for (const value of [undefined, {}, { ...request, projectId: '../x' }, { ...request, permissionMode: 'root' }, { ...request, text: '' }, { ...request, folder: '/x' }]) expect(() => create.input(value)).toThrow()
+    expect(create.input({ ...request, projectId: null, modelId: 'gpt-5.5', reasoningEffort: 'high' })).toMatchObject({ projectId: null, modelId: 'gpt-5.5', reasoningEffort: 'high' })
+    for (const value of [undefined, {}, { ...request, projectId: '../x' }, { ...request, permissionMode: 'root' }, { ...request, text: '' }, { ...request, projectId: undefined }, { ...request, modelId: null }, { ...request, folder: '/x' }]) expect(() => create.input(value)).toThrow()
     const target = { teamworkId: 't', revision: 3 }
     expect(changePlan.input({ ...target, providerByTaskId: { a: 'codex' }, reviewEnabled: false })).toMatchObject({ ...target, providerByTaskId: { a: 'codex' }, reviewEnabled: false })
     for (const value of [target.teamworkId, { ...target, revision: -1 }, { ...target, providerByTaskId: ['codex'] }, { ...target, removeTaskIds: 'a' }, { ...target, writes: ['x'] }]) expect(() => changePlan.input(value)).toThrow()

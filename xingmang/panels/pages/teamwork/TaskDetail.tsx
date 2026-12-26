@@ -9,9 +9,10 @@ import type { Teamwork, TeamworkReview, TeamworkStep, TeamworkTask } from './typ
 
 export interface TaskActions {
   onChangeProvider(taskId: string, providerId: string): void
-  onReviewAgain(taskId: string, providerId: string): void
+  /** 没给的不显示，下面那个也是。 */
+  onReviewAgain?(taskId: string, providerId: string): void
   onOpenArtifact(taskId: string): void
-  onOpenConversation(taskId: string): void
+  onOpenConversation?(taskId: string): void
 }
 
 const verdicts = { running: ['running', '检查中'], passed: ['done', '通过'], returned: ['attention', '已退回'], failed: ['error', '未完成'] } as const satisfies Record<TeamworkReview['verdict'], readonly [string, string]>
@@ -37,7 +38,7 @@ export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewA
         <header>
           {provider && <ProviderBadge name={provider.logo} />}
           <div className="teamwork-fill"><h2>{task.title}</h2><small>{provider?.name}</small></div>
-          {!completed && (
+          {!completed && task.canChangeProvider !== false && (
             <ProviderMenu className="xm-button" label="执行此任务的 AI" width={268} providers={providers} selectedId={task.providerId} coordinatorId={teamwork.coordinatorId} suggestedId={task.suggestedProviderId} onSelect={(id) => onChangeProvider(task.id, id)}>
               更换 AI
             </ProviderMenu>
@@ -52,7 +53,7 @@ export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewA
           <>
             <div className="teamwork-review-heading">
               <h3>检查</h3>
-              {completed && <ProviderMenu alignRight className="xm-button quiet" label="检查此任务的 AI" width={248} providers={listReviewers(task, providers)} selectedId={task.reviewerId} onSelect={(id) => onReviewAgain(task.id, id)}>由其他 AI 检查</ProviderMenu>}
+              {completed && onReviewAgain && <ProviderMenu alignRight className="xm-button quiet" label="检查此任务的 AI" width={248} providers={listReviewers(task, providers)} selectedId={task.reviewerId} onSelect={(id) => onReviewAgain(task.id, id)}>由其他 AI 检查</ProviderMenu>}
             </div>
             <div className="teamwork-card teamwork-reviews">
               {task.reviews.map((review) => {
@@ -74,7 +75,7 @@ export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewA
             </button>
           </>
         )}
-        {provider && <Button variant="quiet" className="teamwork-original" onClick={() => onOpenConversation(task.id)}><Icon name="external-link" size={16} />在 {provider.name} 中查看原对话</Button>}
+        {provider && onOpenConversation && <Button variant="quiet" className="teamwork-original" onClick={() => onOpenConversation(task.id)}><Icon name="external-link" size={16} />在 {provider.name} 中查看原对话</Button>}
       </div>
     </ScrollArea>
   )
