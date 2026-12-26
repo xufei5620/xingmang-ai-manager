@@ -4,7 +4,7 @@ import { HistoryPage } from './HistoryPage'
 import type { HistoryEntry } from './history-list'
 
 const entry: HistoryEntry = {
-  id: 'one', title: '整理报价单', provider: { id: 'codex', name: 'Codex', logo: 'codex' }, updatedAt: '2026-12-26T08:00:00.000Z',
+  id: 'one', title: '整理报价单', provider: { id: 'codex', name: 'Codex', logo: 'openai' }, updatedAt: '2026-12-26T08:00:00.000Z',
 }
 
 function render(entries: ReadonlyArray<HistoryEntry>): string {

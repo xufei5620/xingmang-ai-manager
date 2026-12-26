@@ -49,9 +49,9 @@ function createHostParts(parts: Partial<UiDomainHostParts> = {}): UiDomainHostPa
     platform: process.platform,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
     accountWork: unused, accountSessionReady: Promise.resolve(), readAccountLease: () => null, mainWindow: () => null,
-    showMainWindow: unused, systemService: unused, nativeChat: null, hostedChats: () => null, launch: unused, accountClient: unused,
+    showMainWindow: unused, systemService: unused, nativeChat: null, whenChatReady: unused, hostedChats: () => null, launch: unused, accountClient: unused,
     hostOptions: unused, authorizeAccountRequest: unused, unattendedModel: () => null, windowsExecution: { mode: 'same-user' }, remoteFeatures: unused,
-    billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
+    support: unused, billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
     notifyCustomer: () => 'requested',
     ...parts,
   }
@@ -85,6 +85,7 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
     readLaunchAtLogin: async () => null,
     writeLaunchAtLogin: async () => { throw new Error('当前运行环境不能设置开机自动启动。') },
     hostedChats: () => hosted(chats),
+    externalShell: { openPath: unused, openExternal: unused }, connectedDomainIds: unused, readAppActivity: unused,
     ...extras,
   }
   const runtime = createAutomationsRuntime(environment)
