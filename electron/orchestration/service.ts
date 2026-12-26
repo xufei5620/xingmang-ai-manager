@@ -410,6 +410,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         await failRound(team, round, opened.failure, { hasProgress: false, unconfirmed: false })
         return null
       }
+      if (team.hold && isHeld(team, round.providerId)) {
+        // 等工具打开的时候，别的任务那边断网或者余额用完了：这一轮也不发，等客户点继续。
+        closeSession(opened.sessionId, lease)
+        await failRound(team, round, team.hold, { hasProgress: false, unconfirmed: false })
+        return null
+      }
       const fresh = !opened.resumed
       if (fresh && input.sessionId !== null && input.whenLost === 'ask' && input.task) {
         round.state = 'stopped'
@@ -918,8 +924,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     for (const task of reopened) {
       task.next = 'note'
       task.automaticReworks = 0
-      await startWork(team, task)
+      task.phase = 'work'
+      task.status = 'waiting'
     }
+    // 几项一起重做也照原来的先后，后一项要用前一项的新结果。
+    await commit(team)
+    await pump(team)
   }
 
   async function finishRound(team: StoredTeamwork, live: LiveRound, answer: string): Promise<void> {

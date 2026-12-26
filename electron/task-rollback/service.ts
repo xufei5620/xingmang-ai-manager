@@ -188,6 +188,8 @@ interface IssuedPreview {
   readonly targetIds: ReadonlyArray<string>
   readonly customerModifiedIds: ReadonlySet<string>
   readonly cascadedIds: ReadonlySet<string>
+  /** 客户看清单那一刻，每一项在磁盘上是哪一版。 */
+  readonly seenVersions: ReadonlyMap<string, string>
   readonly expiresAt: number
 }
 
@@ -540,11 +542,35 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return false
   }
 
+  /** 正在做的别的任务也在改这个文件：这时动它，那边的 AI 会拿着变了的内容接着写。 */
+  async function isUsedByRunningTask(task: StoredTask, change: StoredChange): Promise<boolean> {
+    const keys = new Set(changePaths(change).map(fileKey))
+    for (const other of (await tasksOf(task.owner)).values()) {
+      if (other === task || other.status !== 'running' || fileKey(other.folder.real) !== fileKey(task.folder.real)) continue
+      if (other.changes.some((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && changePaths(item).some((value) => keys.has(fileKey(value))))) return true
+    }
+    return false
+  }
+
+  async function readVersion(folder: ProjectFolder, change: StoredChange): Promise<string> {
+    const versions: string[] = []
+    for (const relative of changePaths(change)) {
+      try {
+        versions.push(versionOf(await inspect(resolveFolderFile(folder, relative))))
+      } catch {
+        // 读不了的照样往下走，写之前那一道会拒绝并说明原因。
+        versions.push('unreadable')
+      }
+    }
+    return versions.join('|')
+  }
+
   async function findBlock(task: StoredTask, change: StoredChange): Promise<readonly [TaskRollbackBlockReason, string] | null> {
     if (change.operation !== null) return ['ran-by-command', TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE]
     if (task.status === 'running') return ['task-still-running', '任务仍在进行，请等待完成或停止后再撤销。']
     if (change.status === 'rolled-back') return ['already-rolled-back', '已撤销，可以恢复。']
     if (change.supersededBy !== null) return ['already-rolled-back', '已随更早的修改一起撤销。']
+    if (await isUsedByRunningTask(task, change)) return ['task-still-running', '另一个任务正在修改此文件，请等待完成或停止后再撤销。']
     if (change.oversized) return ['oversized-without-backup', TASK_ROLLBACK_OVERSIZED_NOTICE]
     if (change.originalPath === null || isMoveOnly(change)) return null
     if (!change.copy || !await store.hasCopy(task, change.copy)) return ['backup-missing-or-expired', '保存的原文件已清理，无法撤销。']
@@ -604,6 +630,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const folder = openFolder(task)
     const items: TaskRollbackFileItem[] = []
     for (const change of task.changes) {
+      // 新建以后又没了的，没有东西可列；撤销记录还指着它，所以留在盘上。
+      if (change.operation === null && change.pending === null && changePaths(change).length === 0) continue
       // 答应了还没写的不列：列出来就等于说已经改了。
       if (change.pending === null || change.originalPath !== null && change.after !== null) items.push(await buildItem(task, change, folder))
     }
@@ -974,6 +1002,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (change) {
           // 原文件早就留过，命令再改一遍照样退得回去，只要记住新的样子。
           await observe(folder, task, change).catch(() => undefined)
+          await discardIfUnchanged(task, change)
           continue
         }
         const known = task.changes.find((entry) => entry.operation !== null && fileKey(shownPath(entry)) === key)
@@ -1120,6 +1149,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const cascadedLaterAiFiles = rollbackableFiles.filter(({ subsequentAiEdits }) => subsequentAiEdits.length > 0)
       const recycleBinFiles = rollbackableFiles.filter(({ operation }) => operation === 'created')
       const commandNotice = summarizeCommands(task).notice
+      const folder = openFolder(task)
+      const seenVersions = new Map<string, string>()
+      for (const { fileChangeId } of rollbackableFiles) {
+        const change = task.changes.find(({ changeId }) => changeId === fileChangeId)
+        if (folder && change) seenVersions.set(fileChangeId, await readVersion(folder, change))
+      }
       const previewId = randomUUID()
       const expiresAt = now().getTime() + previewLifetimeMs
       for (const [id, preview] of previews) if (preview.expiresAt <= now().getTime()) previews.delete(id)
@@ -1133,6 +1168,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         targetIds: rollbackableFiles.map(({ fileChangeId }) => fileChangeId),
         customerModifiedIds: new Set(customerModifiedFiles.map(({ fileChangeId }) => fileChangeId)),
         cascadedIds: new Set(cascadedLaterAiFiles.map(({ fileChangeId }) => fileChangeId)),
+        seenVersions,
         expiresAt,
       })
       return {
@@ -1188,6 +1224,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
       const wantedIds = new Set(wanted.map(({ fileChangeId }) => fileChangeId))
       const changes = task.changes.filter(({ changeId }) => wantedIds.has(changeId))
+      // 本来就改过的，看清单以后可能又改了一次：那一版客户没有答应盖掉。
+      for (const change of changes) if (await readVersion(folder, change) !== preview.seenVersions.get(change.changeId)) return expired
       const rollback: StoredRollback = {
         rollbackId: randomUUID(),
         scope: input.scope,
@@ -1266,6 +1304,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const retryable = new Set(rollback.undoFailed.filter((file) => file.retryable).map(({ fileChangeId }) => fileChangeId))
       if (retryIds?.some((id) => !retryable.has(id))) return refuse('INVALID_INPUT', '操作未完成，请重试。')
       const files = rollback.files.filter(({ state, changeId }) => state === 'done' && (!retryIds || retryIds.includes(changeId)))
+      for (const { changeId } of files) {
+        const change = task.changes.find((item) => item.changeId === changeId)
+        if (change && await isUsedByRunningTask(task, change)) return refuse('TASK_STILL_RUNNING', '另一个任务正在修改其中的文件，请等待完成或停止后再恢复。')
+      }
       const items = await buildItems(task)
       const customerModifiedFiles = items.filter((item) => item.modifiedByCustomerAfterRollback && files.some(({ changeId }) => changeId === item.fileChangeId))
       if (customerModifiedFiles.some(({ fileChangeId }) => !choices.has(fileChangeId))) {

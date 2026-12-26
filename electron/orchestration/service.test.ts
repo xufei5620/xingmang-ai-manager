@@ -614,6 +614,27 @@ describe('teamwork interruptions', () => {
     expect(world.stops).toHaveLength(1)
   })
 
+  it('does not send a round whose tool was still opening when the balance ran out', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'], provider: 'claude' }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }), {
+      work: (turn) => turn.providerId === 'claude' ? turn.fail('insufficient-balance', false) : turn.finish({ summary: '好' }),
+    }))
+    const ready = await prepare(world)
+    const open = world.port.openSession
+    let release = (): void => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    world.port.openSession = async (input) => {
+      if (input.providerId === 'deepseek') await gate
+      return await open(input)
+    }
+    unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
+    await until(world, (snapshot) => task(snapshot, '甲').status === 'interrupted')
+    release()
+    const broken = await until(world, (snapshot) => task(snapshot, '乙').status === 'interrupted')
+    await settle()
+    expect(rounds(world, 'work').map(({ providerId }) => providerId)).toEqual(['claude'])
+    expect(task(broken, '乙').interruption).toMatchObject({ allowTopup: true, hasProgress: false })
+  })
+
   it('never sends again by itself when it cannot tell whether the message arrived', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] })))
     const ready = await prepare(world)
@@ -841,6 +862,28 @@ describe('teamwork conversation with the customer', () => {
     const done = await until(world, ({ status }) => status === 'completed')
     expect(rounds(world, 'work')[1].prompt).toContain('金额保留两位小数')
     expect(done.tasks[0].customerNote).toBe('金额保留两位小数')
+  })
+
+  it('redoes tasks in their order, so that the later one uses the new result', async () => {
+    let release = (): void => undefined
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }, { title: '乙', writes: ['乙.md'], provider: 'grok', after: [1] }), {
+      message: (turn) => turn.finish({ reply: '马上改', tasks: [1, 2] }),
+      work: async (turn) => {
+        if (turn.providerId === 'claude' && rounds(world, 'work').length > 2) await new Promise<void>((resolve) => { release = resolve })
+        turn.finish({ summary: '好' })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ status }) => status === 'completed')
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '金额保留两位小数' }))
+    await until(world, () => rounds(world, 'work').length === 3)
+    await settle()
+    expect(rounds(world, 'work').map(({ providerId }) => providerId)).toEqual(['claude', 'grok', 'claude'])
+    expect(task(await current(world), '乙').status).toBe('waiting')
+    release()
+    await until(world, ({ status }) => status === 'completed')
+    expect(rounds(world, 'work').map(({ providerId }) => providerId)).toEqual(['claude', 'grok', 'claude', 'grok'])
+    expect(rounds(world, 'work')[3].prompt).toContain('金额保留两位小数')
   })
 
   it('reopens and checks again a task that had already passed', async () => {

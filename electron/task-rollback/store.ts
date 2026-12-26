@@ -174,7 +174,6 @@ function isEvery(value: unknown, check: (value: unknown) => boolean): boolean {
 
 function isChange(value: unknown): boolean {
   return isRecord(value) && isText(value.changeId) && isNullableText(value.originalPath) && isNullableText(value.currentPath)
-    && (value.originalPath !== null || value.currentPath !== null || value.pending !== null || value.operation !== null)
     && isNullOr(value.before, isFingerprint) && isNullOr(value.copy, isCopy) && isNullOr(value.after, isFingerprint)
     && isNullOr(value.pending, (pending) => isRecord(pending) && isNullableText(pending.destination))
     && isText(value.providerId) && isText(value.providerName) && isText(value.source) && isNullableText(value.operation)

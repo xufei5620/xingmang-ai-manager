@@ -236,6 +236,54 @@ describe('keeping the original before a write', () => {
     }
   })
 
+  it('asks again when a file that was already edited changes once more after the list was shown', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI 写的')
+    await service.recorder.finishTask(taskId, 'completed')
+    write('a.txt', '客户改过')
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    write('a.txt', '客户又改了一次')
+    const choices = [{ fileChangeId: preview.rollbackableFiles[0].fileChangeId, decision: 'overwrite' as const }]
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: preview.previewId, customerFileChoices: choices })).toMatchObject({ ok: false, error: { code: 'PREVIEW_INVALID_OR_EXPIRED' } })
+    expect(read('a.txt')).toBe('客户又改了一次')
+  })
+
+  it('leaves a file alone while another task is still working on it', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', '第一个任务')
+    await service.recorder.finishTask(taskId, 'completed')
+    const undone = await rollBack(service)
+    await begin(service, 'team-2')
+    await change(service, 'a.txt', '第二个任务', { taskId: 'team-2' })
+    expect(await service.domain.undoRollback({ taskId, rollbackRecordId: undone.record.rollbackRecordId })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+    await service.recorder.finishTask('team-2', 'completed')
+    await begin(service, 'team-3')
+    await change(service, 'a.txt', '第三个任务', { taskId: 'team-3' })
+    expect(await fileOf(service, 'a.txt', 'team-2')).toMatchObject({ canRollback: false, cannotRollbackCode: 'task-still-running' })
+    expect(await service.domain.previewRollback({ taskId: 'team-2', scope: 'whole-task' })).toMatchObject({ ok: false })
+    expect(read('a.txt')).toBe('第三个任务')
+    await service.recorder.finishTask('team-3', 'completed')
+    expect(await fileOf(service, 'a.txt', 'team-2')).toMatchObject({ canRollback: true })
+  })
+
+  it('keeps the rest of the record after a command deletes a file the task had created', async () => {
+    write('keep.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'keep.txt', '改过')
+    await change(service, 'temp.txt', '临时')
+    const run = await service.recorder.beginCommand(taskId)
+    fs.rmSync(at('temp.txt'))
+    expect(await service.recorder.finishCommand(run)).toMatchObject({ complete: true, changed: [{ relative: 'temp.txt' }] })
+    await service.recorder.finishTask(taskId, 'completed')
+    const reopened = create()
+    expect((await filesOf(reopened)).map(({ relativeLocation }) => relativeLocation)).toEqual(['keep.txt'])
+  })
+
   it('forgets writes that never happened', async () => {
     write('a.txt', 'x')
     const service = create()
