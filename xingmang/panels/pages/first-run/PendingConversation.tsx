@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { formatBalance } from '../../app/balance'
 import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
@@ -8,7 +9,7 @@ import { resolveBirdMood } from './bird-motion'
 import { FirstRunBirds } from './FirstRunBirds'
 import { InstallButtons } from './InstallButtons'
 import { InstallProgress } from './InstallProgress'
-import { countBirds, describeInstall, describeSendFailure, describeStage } from './install-copy'
+import { countBirds, describeInstall, describeSendFailure, describeStage, restartWithMessageDetail } from './install-copy'
 import { PendingMessage, type PendingMessageActions } from './PendingMessage'
 import type { InstallActions, InstallTarget, InstallView, PendingBalance, PendingMessageView, SendFailure } from './types'
 import { usePendingAction } from './use-pending-action'
@@ -27,8 +28,12 @@ export interface PendingConversationProps extends PendingMessageActions {
   balance?: PendingBalance
   /** 充值还没开放时不给，按钮就不显示。 */
   onRecharge?(): void
-  /** 只有客户点了才会来：充值以后的“发送”，和没发出去时的“重新发送”。 */
+  /** 说不准发没发出去时，去看那一条对话。还没有对话可看时不给，按钮就不显示。 */
+  onViewConversation?(): void
+  /** 只有客户点了才会来：充值以后的“发送”，和确定没发出去时的“重新发送”。 */
   onSend(): void | Promise<void>
+  /** 说不准时的“核对对话”：用原来的编号去问，绝不能接成再发一次。 */
+  onRecheck(): void | Promise<void>
 }
 
 function SendButton({ label, large, onSend }: { label: string; large?: boolean; onSend(): void | Promise<void> }) {
@@ -42,8 +47,8 @@ function BalanceCard({ balance, onRecharge, onSend }: Pick<PendingConversationPr
     <div className="first-run-card balance" role="status">
       <span className="first-run-card-icon"><Icon name="wallet" size={21} /></span>
       <span className="first-run-card-text">
-        <b>{recharged ? `余额 ¥${balance.amount}` : '余额不足'}</b>
-        {recharged ? <span>可继续发送</span> : balance && <span>当前余额 ¥{balance.amount}</span>}
+        <b>{recharged ? `余额 ${formatBalance(balance.amount)}` : '余额不足'}</b>
+        {recharged ? <span>可继续发送</span> : balance && <span>当前余额 {formatBalance(balance.amount)}</span>}
       </span>
       {recharged || !onRecharge
         ? <SendButton key="send" label={recharged ? '发送' : '重新发送'} large onSend={onSend} />
@@ -52,18 +57,19 @@ function BalanceCard({ balance, onRecharge, onSend }: Pick<PendingConversationPr
   )
 }
 
-function SendFailureCard({ failure, onSend, onCheckNetwork }: { failure: Exclude<SendFailure, 'balance'>; onSend(): void | Promise<void>; onCheckNetwork?(): void }) {
+function SendFailureCard({ failure, onSend, onRecheck, onCheckNetwork, onViewConversation }: { failure: Exclude<SendFailure, 'balance'> } & Pick<PendingConversationProps, 'onSend' | 'onRecheck' | 'onViewConversation'> & Pick<InstallActions, 'onCheckNetwork'>) {
   const copy = describeSendFailure(failure)
   return (
     <div className="first-run-card failed" role="alert">
       <b>{copy.title}</b>
       <p>{copy.detail}</p>
-      {failure !== 'unconfirmed' && (
-        <span className="first-run-card-buttons">
-          <SendButton label="重新发送" onSend={onSend} />
-          {failure === 'network' && onCheckNetwork && <Button onClick={onCheckNetwork}>检测网络</Button>}
-        </span>
-      )}
+      <span className="first-run-card-buttons">
+        {failure === 'unconfirmed'
+          ? <SendButton key="recheck" label="核对对话" onSend={onRecheck} />
+          : <SendButton key="send" label="重新发送" onSend={onSend} />}
+        {failure === 'unconfirmed' && onViewConversation && <Button onClick={onViewConversation}>查看对话</Button>}
+        {failure === 'network' && onCheckNetwork && <Button onClick={onCheckNetwork}>检测网络</Button>}
+      </span>
     </div>
   )
 }
@@ -73,7 +79,7 @@ function BalanceRow({ balance, onRecharge }: { balance: PendingBalance; onRechar
   return (
     <div className="first-run-balance">
       <Icon name={recharged ? 'circle-check' : 'wallet'} size={18} className={recharged ? 'done' : undefined} />
-      <span>余额 ¥{balance.amount}</span>
+      <span>余额 {formatBalance(balance.amount)}</span>
       {!recharged && onRecharge && <Button onClick={onRecharge}>充值</Button>}
     </div>
   )
@@ -95,7 +101,7 @@ function InstallCard(props: PendingConversationProps) {
     return (
       <div className="first-run-card waiting" role="status">
         <Icon name={copy.icon === 'provider' ? 'shield-check' : copy.icon} size={22} className="first-run-tone" />
-        <span className="first-run-card-text"><b>{copy.title}</b><span>{copy.detail}</span></span>
+        <span className="first-run-card-text"><b>{copy.title}</b><span>{install.status === 'restart' ? restartWithMessageDetail : copy.detail}</span></span>
         <InstallButtons copy={copy} actions={installActions} />
       </div>
     )
@@ -141,6 +147,7 @@ export function PendingConversation(props: PendingConversationProps) {
       <PendingMessage
         message={message}
         editing={editing}
+        sendsOnSave={install.status === 'ready'}
         stopped={stopped}
         sending={sending}
         onEdit={props.onEdit}
@@ -150,7 +157,7 @@ export function PendingConversation(props: PendingConversationProps) {
       />
       <AssistantLine target={target} spaced={!failure} birds={!failure && <FirstRunBirds layout="card" count={countBirds(install)} mood={resolveBirdMood(install)} />}>
         {failure === 'balance' ? <BalanceCard balance={props.balance} onRecharge={props.onRecharge} onSend={props.onSend} />
-          : failure ? <SendFailureCard failure={failure} onSend={props.onSend} onCheckNetwork={props.installActions.onCheckNetwork} />
+          : failure ? <SendFailureCard failure={failure} onSend={props.onSend} onRecheck={props.onRecheck} onCheckNetwork={props.installActions.onCheckNetwork} onViewConversation={props.onViewConversation} />
             : <InstallCard {...props} />}
       </AssistantLine>
     </div>

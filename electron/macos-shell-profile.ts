@@ -4,6 +4,7 @@ import path from 'node:path'
 import { managedProductRoot } from './managed-cli-paths'
 import {
   appendSafeUtf8File,
+  appendSafeUtf8FileSync,
   ensureSafeDataDirectory,
   readSafeUtf8File,
   writeAtomicSafeUtf8File,
@@ -144,6 +145,8 @@ export function planMacosShellProfileTarget(input: MacosShellProfileTargetInput)
 
 export interface EnsureMacosShellProfileOptions {
   reason: 'install' | 'startup'
+  /** The workbench lease may expire while a startup file is being read. */
+  assertCurrent?: () => void
   homeDirectory?: string
   /** The user's login shell; defaults to the account record, not $SHELL, which a launcher may override. */
   loginShell?: string | null
@@ -200,20 +203,27 @@ export function fishConfigDirectory(env: NodeJS.ProcessEnv, homeDirectory: strin
   return path.posix.join(base, 'fish')
 }
 
-async function appendShellProfileBlock(target: MacosShellProfileTarget, label: string): Promise<boolean> {
+async function appendShellProfileBlock(target: MacosShellProfileTarget, label: string, assertCurrent?: () => void): Promise<boolean> {
   const current = await readSafeUtf8File(target.filePath, label, maximumProfileBytes)
   const addition = planMacosShellProfileAppend(current)
   if (!addition) return false
-  await appendSafeUtf8File(target.filePath, addition, label)
+  if (assertCurrent) {
+    // Keep the short append in the same turn as its authorization check.
+    assertCurrent()
+    appendSafeUtf8FileSync(target.filePath, addition, label)
+  } else {
+    await appendSafeUtf8File(target.filePath, addition, label)
+  }
   return true
 }
 
-async function writeFishProfile(target: MacosShellProfileTarget, label: string): Promise<boolean> {
+async function writeFishProfile(target: MacosShellProfileTarget, label: string, assertCurrent?: () => void): Promise<boolean> {
   const current = await readSafeUtf8File(target.filePath, label, maximumProfileBytes)
   if (current?.includes(macosShellProfileMarker)) return false
   if (current !== null) throw new Error(`${label}已被别的内容占用`)
+  assertCurrent?.()
   ensureSafeDataDirectory(path.posix.dirname(target.filePath), label)
-  await writeAtomicSafeUtf8File(target.filePath, buildMacosFishProfile(), label, { mode: 0o644 })
+  await writeAtomicSafeUtf8File(target.filePath, buildMacosFishProfile(), label, { mode: 0o644, beforeReplace: assertCurrent })
   return true
 }
 
@@ -229,6 +239,8 @@ async function writeFishProfile(target: MacosShellProfileTarget, label: string):
  * fish are skipped rather than guessed at.
  */
 export async function ensureMacosShellProfile(options: EnsureMacosShellProfileOptions): Promise<MacosShellProfileOutcome> {
+  const { assertCurrent } = options
+  assertCurrent?.()
   const homeDirectory = options.homeDirectory ?? os.homedir()
   if (!homeDirectory || !path.posix.isAbsolute(homeDirectory) || homeDirectory.includes('\0')) {
     throw new Error('未找到有效的 macOS 用户目录')
@@ -251,8 +263,8 @@ export async function ensureMacosShellProfile(options: EnsureMacosShellProfileOp
   // bash 可能落在三个文件里的任何一个，出错时日志得说清是哪一个。
   const label = `终端启动设置（${target.displayPath}）`
   const added = target.kind === 'fish'
-    ? await writeFishProfile(target, label)
-    : await appendShellProfileBlock(target, label)
+    ? await writeFishProfile(target, label, assertCurrent)
+    : await appendShellProfileBlock(target, label, assertCurrent)
   // 账号的登录 shell 还是 zsh、bash，只在「终端」或 iTerm 的偏好设置里改成开 fish 的，fish 不读上面那份；
   // fish 的设置文件夹在，就说明他也用 fish，同 Linux 的做法另给一份（planLinuxShellProfileTargets，
   // 深查 Shell差异 SH-12）。这份是顺带的：写不进去（比如 dotfiles 把 fish 文件夹做成了链接）只报给 skipped，
@@ -261,12 +273,15 @@ export async function ensureMacosShellProfile(options: EnsureMacosShellProfileOp
   if (target.kind !== 'fish' && pathExists(fishDirectory)) {
     const fishTarget = planMacosShellProfileTarget({ shell: 'fish', homeDirectory, fishConfigDirectory: fishDirectory, exists: loginFileExists })
     try {
-      fishAdded = await writeFishProfile(fishTarget, `终端启动设置（${fishTarget.displayPath}）`)
+      fishAdded = await writeFishProfile(fishTarget, `终端启动设置（${fishTarget.displayPath}）`, assertCurrent)
     } catch (error) {
+      assertCurrent?.()
       options.skipped?.(fishTarget.displayPath, error)
     }
   }
   // 记录写不进去不影响结果：下次打开软件最多再确认一次，那一行已经在了就不会重复加。
-  await writeAtomicSafeUtf8File(stampPath, `${new Date().toISOString()}\n`, '终端设置记录').catch(() => undefined)
+  assertCurrent?.()
+  await writeAtomicSafeUtf8File(stampPath, `${new Date().toISOString()}\n`, '终端设置记录', { beforeReplace: assertCurrent }).catch(() => undefined)
+  assertCurrent?.()
   return added || fishAdded ? 'added' : 'present'
 }

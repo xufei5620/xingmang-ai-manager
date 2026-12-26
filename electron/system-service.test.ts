@@ -1273,7 +1273,7 @@ describe('createSystemService', () => {
     const service = createService({ providerRoots, getExternalClientAccountId: () => 'solov:7', relayFetch })
     // ipc/handlers/config.ts 挂上的那一件：认的是当前账号签给这个工具、本机缓存着的那把。
     const accountKeyMatches = vi.fn(async (provider: ProviderId, apiKey: string) => provider === 'codex' && apiKey === 'sk-cached-fixture')
-    service.bindToolRouteAccount?.({ backup: async () => undefined, ownedKeyIds: async () => new Set(), accountKeyMatches })
+    service.bindToolRouteAccount?.({ backup: async () => undefined, accountKeyMatches })
 
     await service.saveConfig({ provider: 'codex', apiKey: '', model: 'fixture-model', mode: 'reset' }, false)
 

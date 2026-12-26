@@ -1,0 +1,478 @@
+import assert from 'node:assert/strict'
+
+// 设置里跟账号、这台电脑有关的几页接上真数据以后的样子。用的是假接口：不联网，不动真设置。
+
+/** 在页面里跑。只有正式入口认 window.xingmangUi，预览页不受影响。 */
+function installFakeBridge() {
+  if (!window.location.pathname.includes('/panels/host/')) return
+  const setup = JSON.parse(window.name || '{}')
+  const ok = (data) => ({ ok: true, data })
+  const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
+  const calls = []
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set(), window: new Set() }
+  const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
+  const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
+  const quiet = () => () => undefined
+  const record = (name, act) => async (...args) => {
+    calls.push([name, ...args])
+    return act(...args)
+  }
+  const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true, supportsDisplayNameUpdate: true, supportsChangePassword: true, supportsRememberLogin: true, supportsLoginDevices: true, supportsSavedAccountSwitch: true, passwordMinLength: 8, passwordMaxLength: 20, ...setup.capabilities }
+  let displayName = '示例'
+  let remembered = true
+  let devices = [
+    { deviceSessionId: 'here', current: true, userAgent: 'xingmang-ai-manager/1.0.0 (Windows NT 10.0)', lastActiveAt: new Date().toISOString() },
+    { deviceSessionId: 'other', current: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', lastActiveAt: new Date().toISOString() },
+  ]
+  let pendingNewPasswordSetup = setup.pendingNewPasswordSetup ?? false
+  const session = () => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
+  const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
+  let avatar = { kind: 'initial' }
+  let snapshot = {
+    settings: {
+      theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
+      launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
+      route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+    },
+    unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
+  }
+  const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
+  let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false }
+  const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
+  const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, status, expiresAt: null })
+  let entries = [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
+  const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
+  let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z', owner: 'other', ownerName: 'lin' }]
+  let reclaimable = 1181116006
+  window.xingmangUi = {
+    account: {
+      getSession: async () => ok(session()),
+      getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
+      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: remembered }),
+      clearRememberedLogin: record('clearRemembered', async () => { remembered = false; return ok({ cleared: true }) }),
+      updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
+      sendPasswordResetCode: record('sendResetMail', async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' })),
+      resetPassword: record('resetPassword', async () => ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' })),
+      submitTwoFactorCode: record('submitCode', async ({ twoFactorCode }) => {
+        if (twoFactorCode !== '123456') return fail('TWO_FACTOR_INVALID_CODE', '验证码不正确')
+        if (!setup.newPasswordRefused) return ok(session())
+        pendingNewPasswordSetup = true
+        return fail('SERVER_ERROR', '已登录，但新密码没有设置成功。')
+      }),
+      cancelTwoFactorLogin: record('cancelCode', async () => ok({ cancelled: true, customerMessage: '原密码已失效，新密码还没有设置成功。' })),
+      copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
+      changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
+      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: true }),
+      listSavedAccounts: async () => ok([
+        { savedAccountId: 's7', username: 'demo', displayName: '示例', isCurrent: true, sessionExpired: false },
+        { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
+        { savedAccountId: 's9', username: 'old', displayName: null, isCurrent: false, sessionExpired: true },
+      ]),
+      switchSavedAccount: record('switchAccount', async () => ok({ switched: true })),
+      login: record('login', async () => ok({ status: 'needs-two-factor' })),
+      listLoginDevices: async () => ok(devices),
+      revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
+      logout: record('logout', async () => {
+        emit('account', { type: 'session-changed', sessionRevision: 2, session: { ...session(), authenticated: false, account: null, sessionRevision: 2 } })
+        return ok({ loggedOut: true, sessionRevision: 2 })
+      }),
+      subscribe: listen('account'),
+    },
+    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), subscribe: quiet },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
+    billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
+    domains: {
+      list: async () => ok(setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates']),
+      forSession: () => ({
+        deviceData: {
+          getStorageUsage: async () => ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
+          cleanUp: record('cleanUp', async () => { const freedBytes = reclaimable; reclaimable = 0; return ok({ freedBytes }) }),
+          listBackups: async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 }),
+          createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
+          restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
+          openLogs: record('openLogs', async () => ok({ opened: true })),
+          subscribe: listen('deviceData'),
+        },
+        access: {
+          list: async () => ok({ entries, incomplete: false, canEnable: true }),
+          listModelScopes: async () => ok([{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
+          create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
+          enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
+          remove: record('removeAccess', async ({ entryId }) => {
+            if (setup.removeFails) return fail('REFUSED', '未能保存该密钥的额度设置，暂未删除。请稍后重试。')
+            setEntries(entries.filter((item) => item.entryId !== entryId))
+            return ok({ removed: true })
+          }),
+          copyContent: record('copyAccess', async () => ok({ copied: true })),
+          copyAddress: record('copyAddress', async () => ok({ copied: true })),
+          test: record('testAccess', async () => ok({ modelCount: 3, durationMs: 412 })),
+          subscribe: listen('access'),
+        },
+        avatars: {
+          getAvatar: async () => ok(avatar),
+          setAvatar: record('setAvatar', async (next) => { avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
+          subscribe: listen('avatars'),
+        },
+        closeWindow: {
+          confirmShown: record('confirmShown', async () => ok({ shown: true })),
+          answer: record('answerClose', async () => ok({ accepted: true })),
+          subscribe: listen('closeWindow'),
+        },
+        settings: {
+          getSettings: async () => ok(snapshot),
+          updateSettings: record('updateSettings', async (input) => {
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            if (setup.saveFails) return fail('SAVE_FAILED', '设置未能保存，请稍后重试。')
+            setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
+            return ok(snapshot)
+          }),
+          saveInstructions: record('saveInstructions', async ({ text }) => { setSnapshot({ ...snapshot, instructions: text }); return ok(snapshot) }),
+          chooseWorkFolder: record('chooseFolder', async () => { setSnapshot({ ...snapshot, workFolderName: '示例项目' }); return ok({ status: 'chosen', snapshot }) }),
+          subscribe: listen('settings'),
+        },
+        updates: {
+          getState: async () => ok(update),
+          check: record('check', async () => { setUpdate({ status: 'available', version: '1.0.1' }); return ok({ started: true }) }),
+          download: record('download', async () => { setUpdate({ status: 'downloading', version: '1.0.1', percent: 25, transferredBytes: 26214400, totalBytes: 104857600, bytesPerSecond: 2097152 }); return ok({ started: true }) }),
+          install: record('install', async () => ok({ started: true })),
+          subscribe: listen('updates'),
+        },
+      }),
+    },
+  }
+  window.fakeHost = { emit, calls, setUpdate, reconnect: () => { setup.profileFails = false } }
+}
+
+export default function register({ check, open }) {
+  let installed = false
+
+  async function openSettings(page, setup = {}, section) {
+    if (!installed) {
+      await page.addInitScript(installFakeBridge)
+      installed = true
+    }
+    await open('首页5_消息')
+    await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
+    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
+    await page.locator('.composer').waitFor()
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    await settings(page).waitFor()
+    if (section) await settings(page).getByRole('button', { name: section, exact: true }).click()
+  }
+  const openAccountMenu = (page) => page.getByRole('button', { name: '示例', exact: false }).first().click()
+  const settings = (page) => page.getByRole('dialog', { name: '设置' })
+  const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
+
+  check('the profile shows the account and renames it', async (page) => {
+    await openSettings(page)
+    await settings(page).getByText('demo@example.com').waitFor()
+    await settings(page).getByText('Mac · Chrome').waitFor()
+    await settings(page).getByRole('button', { name: '修改昵称' }).click()
+    await settings(page).getByRole('textbox', { name: '昵称' }).fill('新名字')
+    await settings(page).getByRole('button', { name: '通用设置' }).click()
+    await settings(page).getByRole('button', { name: /账号资料/ }).click()
+    assert.equal(await settings(page).getByRole('textbox', { name: '昵称' }).inputValue(), '新名字')
+    await settings(page).getByRole('button', { name: '保存' }).click()
+    await page.getByText('昵称已修改').waitFor()
+    assert.deepEqual(await called(page, 'rename'), [[{ displayName: '新名字' }]])
+  })
+
+  check('a profile that could not be read can be read again', async (page) => {
+    await openSettings(page, { profileFails: true })
+    await settings(page).getByText('网络连接失败，请稍后重试。').waitFor()
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await settings(page).getByRole('button', { name: '重试' }).click()
+    await settings(page).getByText('demo@example.com').waitFor()
+  })
+
+  check('a preset avatar and a cropped photo are saved as small pictures and shown at once', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '更换头像' }).click()
+    const dialog = page.getByRole('dialog', { name: '更换头像' })
+    await dialog.getByRole('button', { name: '白鹤' }).click()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await page.waitForFunction(() => document.querySelector('.account-avatar img')?.src.startsWith('data:image/png'))
+
+    await settings(page).getByRole('button', { name: '更换头像' }).click()
+    const photo = await page.evaluate(async () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 900
+      canvas.height = 600
+      const context = canvas.getContext('2d')
+      context.fillStyle = '#c00'
+      context.fillRect(0, 0, 900, 600)
+      return canvas.toDataURL('image/jpeg').split(',')[1]
+    })
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'photo.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(photo, 'base64') })
+    await dialog.getByRole('img', { name: /拖动图片/ }).locator('img').waitFor()
+    assert.match(await dialog.getByRole('img', { name: /拖动图片/ }).locator('img').getAttribute('src'), /^data:/)
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    const saved = await called(page, 'setAvatar')
+    assert.deepEqual(saved[0], [{ kind: 'preset', id: 'crane' }])
+    assert.equal(saved[1][0].kind, 'image')
+    const drawn = await page.evaluate(async (url) => {
+      const image = new Image()
+      image.src = url
+      await image.decode()
+      const canvas = document.createElement('canvas')
+      const context = canvas.getContext('2d')
+      context.drawImage(image, 0, 0)
+      return { width: image.naturalWidth, height: image.naturalHeight, corner: context.getImageData(1, 1, 1, 1).data[0] }
+    }, saved[1][0].imageUrl)
+    assert.deepEqual([drawn.width, drawn.height, drawn.corner > 180], [256, 256, true])
+  })
+
+  check('a picture that cannot be read is refused and nothing is saved', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '更换头像' }).click()
+    const dialog = page.getByRole('dialog', { name: '更换头像' })
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'broken.png', mimeType: 'image/png', buffer: Buffer.from('not a picture') })
+    await dialog.getByText('图片已损坏，请更换图片').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '保存' }).isDisabled(), true)
+    assert.deepEqual(await called(page, 'setAvatar'), [])
+  })
+
+  check('a wrong current password is marked on its own field', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '修改密码' }).click()
+    const dialog = page.getByRole('dialog', { name: '修改密码' })
+    await dialog.getByRole('textbox', { name: '当前密码' }).fill('wrong-password')
+    await dialog.getByRole('textbox', { name: '新密码' }).fill('new-password')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.getByText('当前密码不正确。').waitFor()
+    await dialog.getByRole('textbox', { name: '当前密码' }).fill('old-password')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await page.getByText('密码已修改').waitFor()
+    assert.equal(await dialog.count(), 0)
+  })
+
+  check('another device is signed out only after confirming', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '退出 Mac · Chrome' }).click()
+    assert.deepEqual(await called(page, 'revoke'), [])
+    await settings(page).getByRole('button', { name: '确认退出' }).click()
+    await settings(page).getByText('Mac · Chrome').waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'revoke'), [[{ deviceSessionId: 'other' }]])
+  })
+
+  async function resetFromSettings(page) {
+    await settings(page).getByRole('button', { name: '修改密码' }).click()
+    const dialog = page.getByRole('dialog', { name: '修改密码' })
+    await dialog.getByRole('button', { name: '忘记密码？' }).click()
+    await dialog.getByRole('textbox', { name: '邮件里的链接' }).fill(`https://xm.solov.cc/user/reset?email=demo@example.com&token=${'a'.repeat(32)}`)
+    await dialog.getByLabel('新密码').fill('new-password-1')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    return page.getByRole('dialog', { name: '两步验证' })
+  }
+
+  check('a password reset with two-factor finishes in the settings, and leaving it says what happened', async (page) => {
+    await openSettings(page)
+    let code = await resetFromSettings(page)
+    await code.getByLabel('验证码').fill('000000')
+    await code.getByRole('button', { name: '验证' }).click()
+    await code.getByText('验证码不正确').waitFor()
+    await code.getByRole('button', { name: '取消' }).click()
+    await page.getByText('原密码已失效').waitFor()
+    code = await resetFromSettings(page)
+    await code.getByLabel('验证码').fill('123456')
+    await code.getByRole('button', { name: '验证' }).click()
+    await page.getByText('密码已重置').waitFor()
+    assert.equal((await called(page, 'cancelCode')).length, 1)
+  })
+
+  check('a new password that was not set can be set again without the old one', async (page) => {
+    await openSettings(page, { pendingNewPasswordSetup: true })
+    await settings(page).getByText('新密码尚未设置成功').waitFor()
+    await settings(page).getByRole('button', { name: '设置新密码' }).click()
+    const dialog = page.getByRole('dialog', { name: '设置新密码' })
+    assert.equal(await dialog.getByLabel('当前密码').count(), 0)
+    await dialog.getByRole('button', { name: '复制临时密码' }).click()
+    await dialog.getByLabel('新密码').fill('new-password-1')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'copyTemporary')).length, 1)
+    assert.deepEqual(await called(page, 'changePassword'), [[{ useResetTemporaryCredential: true, newPassword: 'new-password-1' }]])
+  })
+
+  const askToClose = (page, requestId) => page.evaluate((id) => window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: id, runningTaskCount: 2 }), requestId)
+
+  check('closing the window asks once, over the settings too, and passes the answer on', async (page) => {
+    await openSettings(page)
+    await askToClose(page, 'first')
+    const dialog = page.getByRole('dialog', { name: '关闭窗口' })
+    await dialog.getByText('2 个任务继续进行').waitFor()
+    assert.deepEqual(await called(page, 'confirmShown'), [[{ requestId: 'first' }]])
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await settings(page).waitFor()
+    await askToClose(page, 'second')
+    await dialog.getByRole('radio', { name: /退出星芒/ }).click()
+    await dialog.getByText('不再询问').click()
+    await dialog.getByRole('button', { name: '确定' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'answerClose'), [
+      [{ requestId: 'first', choice: 'cancel', remember: false }],
+      [{ requestId: 'second', choice: 'quit', remember: true }],
+    ])
+  })
+
+  check('a close question the system already took over goes away', async (page) => {
+    await openSettings(page)
+    await askToClose(page, 'late')
+    const dialog = page.getByRole('dialog', { name: '关闭窗口' })
+    await dialog.waitFor()
+    await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'late' }))
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'answerClose'), [])
+  })
+
+  check('signing out closes the settings', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    await page.getByRole('dialog', { name: '退出登录' }).getByRole('button', { name: '退出登录' }).click()
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'logout')).length, 1)
+  })
+
+  check('changing an appearance setting applies it to the window', async (page) => {
+    await openSettings(page, {}, '外观设置')
+    await settings(page).getByRole('switch', { name: '减少动画' }).click()
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-reduced-motion') === 'true')
+    await settings(page).getByRole('switch', { name: '硬件加速' }).click()
+    await settings(page).getByText('重启星芒后生效').waitFor()
+    await settings(page).getByRole('button', { name: '恢复默认' }).click()
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-reduced-motion'))
+    assert.deepEqual((await called(page, 'updateSettings')).slice(0, 2), [[{ reduceMotion: true }], [{ hardwareAcceleration: false }]])
+  })
+
+  check('a setting that was not saved goes back and says so', async (page) => {
+    await openSettings(page, { saveFails: true }, '网络设置')
+    await settings(page).getByRole('radio', { name: '线路 2' }).click()
+    assert.equal(await settings(page).getByRole('radio', { name: '线路 2' }).getAttribute('aria-checked'), 'true')
+    await page.getByText('设置未能保存，请稍后重试。').waitFor()
+    assert.equal(await settings(page).getByRole('radio', { name: '自动' }).first().getAttribute('aria-checked'), 'true')
+  })
+
+  check('settings this computer cannot change are not shown', async (page) => {
+    await openSettings(page, { unavailable: ['launchAtLogin'] }, '通用设置')
+    await settings(page).getByText('关闭窗口时').first().waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '开机自动启动' }).count(), 0)
+  })
+
+  check('the working folder and the instructions are saved', async (page) => {
+    await openSettings(page, {}, '对话偏好')
+    await settings(page).getByRole('button', { name: '更改' }).click()
+    await settings(page).getByText('示例项目').waitFor()
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const dialog = page.getByRole('dialog', { name: '自定义指令' })
+    await dialog.getByRole('textbox', { name: '自定义指令' }).fill('回答尽量简洁')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await settings(page).getByText('回答尽量简洁').waitFor()
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: '回答尽量简洁' }]])
+  })
+
+  check('an API key is created, copied and tested without ever being shown', async (page) => {
+    await openSettings(page, {}, 'API Key')
+    await settings(page).getByText('尾号 7f21，已使用 $3.20').waitFor()
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    await dialog.getByRole('textbox', { name: '名称' }).fill('翻译软件')
+    await dialog.getByRole('radio', { name: '图片' }).click()
+    await dialog.getByRole('radio', { name: '90 天' }).click()
+    await dialog.getByRole('button', { name: '创建' }).click()
+    await dialog.getByText('翻译软件 已创建').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '显示 API Key' }).count(), 0)
+    await dialog.getByRole('button', { name: '复制 API Key' }).click()
+    await page.getByText('已复制，1 分钟后从剪贴板清除').waitFor()
+    await dialog.getByRole('button', { name: '测试连接' }).click()
+    await dialog.getByText('连接正常，412 毫秒').waitFor()
+    await dialog.getByRole('button', { name: '完成' }).click()
+    await settings(page).getByText('翻译软件').waitFor()
+    assert.deepEqual(await called(page, 'createAccess'), [[{ name: '翻译软件', scopeId: 'media', validDays: 90 }]])
+    assert.deepEqual(await called(page, 'copyAccess'), [[{ entryId: '9' }]])
+  })
+
+  check('a stopped API key is enabled and a refused delete keeps it in the list', async (page) => {
+    await openSettings(page, { removeFails: true }, 'API Key')
+    await settings(page).getByRole('button', { name: '启用 旧电脑' }).click()
+    await settings(page).getByRole('button', { name: '旧电脑 的接入信息' }).waitFor()
+    await settings(page).getByRole('button', { name: '更多 编辑器' }).click()
+    assert.equal(await page.getByText('停用', { exact: true }).count(), 0)
+    await page.getByRole('menuitem', { name: '删除' }).click()
+    await settings(page).getByRole('button', { name: '删除', exact: true }).click()
+    await settings(page).getByText('暂未删除').waitFor()
+    assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
+  })
+
+  check('storage is cleaned and a tool backup is made and restored', async (page) => {
+    await openSettings(page, {}, '数据隐私')
+    await settings(page).getByRole('button', { name: '清理 1.1 GB' }).click()
+    await page.getByText('已清理 1.1 GB').waitFor()
+    await settings(page).getByText('2.1 GB').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '导出' }).count(), 0)
+    await settings(page).getByRole('button', { name: '查看备份' }).click()
+    const dialog = page.getByRole('dialog', { name: '工具配置备份' })
+    await dialog.getByRole('button', { name: '立即备份' }).click()
+    await dialog.getByText('手动备份').waitFor()
+    await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).click()
+    await dialog.getByText('此备份使用账号 lin 的 API Key').waitFor()
+    await dialog.getByRole('button', { name: '还原', exact: true }).click()
+    await page.getByText('Codex 的配置已还原').waitFor()
+    assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1', acceptOtherOwner: true }]])
+  })
+
+  check('backups that cannot be read are not called missing', async (page) => {
+    await openSettings(page, { backupsFail: true }, '数据隐私')
+    await settings(page).getByText('暂时无法读取备份').waitFor()
+    assert.equal(await settings(page).getByText('尚未备份').count(), 0)
+    await settings(page).getByRole('button', { name: '查看运行日志' }).click()
+    assert.equal((await called(page, 'openLogs')).length, 1)
+  })
+
+  check('an update is checked, downloaded and installed from the same page', async (page) => {
+    await openSettings(page, {}, '版本更新')
+    await settings(page).getByRole('button', { name: '检查更新' }).click()
+    await settings(page).getByRole('button', { name: '下载更新' }).click()
+    await settings(page).getByText('25.0 MB / 100 MB · 2.0 MB/秒').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '取消' }).count(), 0)
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await settings(page).getByRole('button', { name: '重启更新' }).click()
+    assert.equal((await called(page, 'install')).length, 1)
+  })
+
+  check('switching accounts, or going to sign in to another one, can always be backed out of', async (page) => {
+    await openSettings(page)
+    await page.keyboard.press('Escape')
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.getByText('已切换到 小林').waitFor()
+    assert.deepEqual(await called(page, 'switchAccount'), [[{ savedAccountId: 's8' }]])
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /old/ }).click()
+    // 存着的密码是当前这个账号的，不能拿去登另一个。
+    const password = page.getByLabel('密码', { exact: true })
+    await password.fill('demo-password')
+    assert.equal(await page.locator('.login-form input').first().inputValue(), 'old')
+    await password.press('Enter')
+    await page.getByRole('heading', { name: '两步验证' }).waitFor()
+    await page.getByRole('button', { name: '返回', exact: true }).click()
+    await page.getByText('原密码已失效').waitFor()
+    assert.equal((await called(page, 'cancelCode')).length, 1)
+    await page.getByRole('button', { name: '返回 示例' }).click()
+    await page.locator('.composer').waitFor()
+  })
+
+  check('the tray and the menu open the settings on the page that was asked for', async (page) => {
+    await openSettings(page)
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+    await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
+    // 充值还没接进设置，左边不能列一个点了没反应的。
+    assert.equal(await settings(page).getByRole('button', { name: '余额充值' }).count(), 0)
+  })
+}

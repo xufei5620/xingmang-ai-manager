@@ -1,6 +1,8 @@
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
@@ -8,6 +10,7 @@ import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge
 import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
 import { commandReasons } from './service-interactive-commands'
 import { createNativeChatPrompts } from './service-interactive'
+import { buildNativeApproval } from './service-interactive-approval'
 
 const native = { nativeSessionId: 'internal-session', turnId: 'internal-turn', requestId: 'internal-send' }
 const conversationId = 'conversation'
@@ -24,7 +27,7 @@ const question: NativeChatQuestionRequestedEvent = {
   ],
 }
 
-function fixture() {
+function fixture(unattended = false) {
   const events: ChatDomainEvent[] = []
   const guard = {
     respondApproval: vi.fn<NativeChatGuard['respondApproval']>(async ({ approvalId, decision }) =>
@@ -35,7 +38,7 @@ function fixture() {
   const onChange = vi.fn()
   let current = true
   const prompts = createNativeChatPrompts({
-    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(),
+    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(), unattended,
     isCurrent: () => current, isAccountCurrent: () => current,
     now: () => '2026-12-20T01:00:00Z', emit: event => events.push(event), onChange,
   })
@@ -81,6 +84,15 @@ describe('native chat interactive prompts', () => {
       'interactive-request-opened', 'interactive-request-resolved', 'interactive-request-opened', 'interactive-request-resolved',
     ])
     expect(p.onChange).toHaveBeenCalled()
+  })
+
+  it('says which helper asks, with the same choices as for the main AI', () => {
+    const p = fixture()
+    p.add({ ...permission, subagentNumber: 2 })
+    expect(p.pending()).toMatchObject({
+      allowAlwaysSupported: false,
+      approval: { command: 'git status', complete: true, subagent: { subagentId: 'public-turn-helper-2', displayName: '帮手 2' } },
+    })
   })
 
   it('rejects long-lived grants, wrong scopes and forged fields without consuming a valid denial', async () => {
@@ -177,6 +189,19 @@ describe('native chat interactive prompts', () => {
     expect(p.pending()).toMatchObject({ approval: { complete: false, showCommandReasons: expect.arrayContaining([{ code: 'ambiguous-delete' }]) } })
   })
 
+  it.each([
+    'sudo rm -r build', 'xargs -0 rm', 'npx rimraf build', 'yarn rimraf build', 'env A=1 rm a.txt', 'A=1 rm a.txt', 'cd src && rm a.txt', 'if true; then rm a.txt; fi',
+    'cmd.exe /c del a.txt', 'powershell -Command "Remove-Item a.txt"', 'gci | % { ri $_ }', 'mkfs.ext4 /dev/x', 'echo `rm a.txt`', 'echo $(rm a.txt)',
+  ])('finds the deletion in %s', command => {
+    expect(commandReasons(command, '整理一下')).toContainEqual({ code: 'ambiguous-delete' })
+  })
+
+  it.each([
+    'cd packages/cli && npm test', 'npm run cli', 'git commit -m "fix trash icon"', 'npm install rimraf', 'node cli', 'cat docs/rm.md', 'npm run del',
+  ])('does not take a word in %s for a deletion', command => {
+    expect(commandReasons(command, '跑一下')).not.toContainEqual({ code: 'ambiguous-delete' })
+  })
+
   it('shows any command in full unless it plainly just reads inside the project', () => {
     function reasons(command: string) {
       const p = fixture()
@@ -185,7 +210,8 @@ describe('native chat interactive prompts', () => {
       return request?.kind === 'permission' ? request.approval.showCommandReasons.map(reason => reason.code) : null
     }
     for (const command of ['git status', 'ls -la src', 'cat package.json', "/usr/bin/bash -lc 'git diff src/app.ts'", 'rg -n useState src',
-      'grep -rn "foo bar" src', 'git log --oneline -5', 'head -n 20 a.txt', 'Get-Content -Raw a.txt', '/bin/zsh -lc "git status"', 'echo hello']) {
+      'grep -rn "foo bar" src', 'git log --oneline -5', 'head -n 20 a.txt', 'Get-Content -Raw a.txt', '/bin/zsh -lc "git status"', 'echo hello',
+      'git show HEAD~1', 'git diff HEAD~2~ src', 'rg --files src', 'cat 文档/说明.md', 'Get-Content src\\app.ts', 'Get-ChildItem "docs\\my-plan"', 'cat src/environment.ts']) {
       expect(reasons(command)).toEqual([])
     }
     for (const command of [
@@ -200,6 +226,9 @@ describe('native chat interactive prompts', () => {
       'Get-Content env:PATH', 'Get-ChildItem HKCU:', 'gc a.txt', 'Get-Content -Path:C:/x', 'Get-Content -LiteralPath C:/x', 'Get-Content a.txt,/etc/passwd',
       'Get-Content "..", a', 'Get-ChildItem -Path $home', 'Get-Content @args', 'dir /s', 'type src\\a.txt', 'cat .*/x', 'cat */x', 'cat "a/../../x"', 'cat ~',
       'cat "/etc/passwd"', "cat ''/etc/passwd", 'cat a\u201d b', 'grep 5 /etc/passwd', 'rg -A 5 /etc', 'grep 5 "C:/x"', 'LS', 'constructor', 'git constructor', 'git',
+      'git show ~1', 'cat a~1', 'cat src\\a.txt', 'Get-Content ..\\a.txt', 'Get-Content \\\\host\\a', 'Get-Content \\a',
+      // Inside the project, but nothing to read behind a folded line.
+      'cat .env', 'cat .env.local', 'cat config/.npmrc', 'head -n 5 id_rsa', 'Get-Content keys\\site.PEM', 'cat client_secret.json', 'cat .ssh/config', 'git show auth.json',
     ]) expect([command, reasons(command)]).toEqual([command, ['unrecognized-command']])
   })
 
@@ -210,7 +239,9 @@ describe('native chat interactive prompts', () => {
       fc.pre(command.trim().length > 0)
       if (commandReasons(command, '看一眼').length) return
       expect(command).toMatch(/^\s*(?:ls|pwd|cat|echo|wc|head|tail|grep|rg|dir|type|git|Get-Content|Get-ChildItem|Get-Location)(?:\s|$)/i)
-      expect(command).not.toMatch(/[;$~\\`&|<>(){}\n]|--pre|(?:^|\s)\//)
+      expect(command).not.toMatch(/[;$`&|<>(){}\n]|--pre|(?:^|\s)[\\/~]/)
+      expect(/~/.test(command) && !/^\s*git\s/.test(command)).toBe(false)
+      expect(/\\/.test(command) && !/^\s*Get-/i.test(command)).toBe(false)
     }), { numRuns: 2000, examples: [[['wc']], [['pwd']]] })
   })
 
@@ -239,7 +270,8 @@ describe('native chat interactive prompts', () => {
     for (const toolName of ['pwsh', 'bash']) {
       const args = { command: 'Set-Content a.txt b', description: '写文件', timeoutMs: 1000, workdir: '.', ...wider }
       expect(approval(toolName, args)).toMatchObject({ kind: 'command', command: args.command, aiPurpose: '保存结果', complete: true })
-      for (const beyond of [{ workdir: '..' }, { workdir: 'src' }, { workdir: 1 }, { sandbox_permissions: 'danger-full-access' }, { sandbox_permissions: ['workspace-write'] }]) {
+      expect(approval(toolName, { ...args, workdir: 'src' })).toMatchObject({ folderName: 'src', complete: true })
+      for (const beyond of [{ workdir: '..' }, { workdir: 'src', cwd: process.cwd() + '/docs' }, { workdir: 1 }, { sandbox_permissions: 'danger-full-access' }, { sandbox_permissions: ['workspace-write'] }]) {
         expect(approval(toolName, { ...args, ...beyond })).toMatchObject({ command: args.command, complete: false })
       }
       expect(approval(toolName, { ...args, sandbox_permissions: 'danger-full-access' })!.showCommandReasons).toContainEqual({ code: 'requires-elevation' })
@@ -254,13 +286,18 @@ describe('native chat interactive prompts', () => {
     expect(approval('apply_patch', { input: patch('*** Add File: new.txt', '+a', ...update), ...wider })).toMatchObject({
       kind: 'edit-file', files: [{ displayName: 'new.txt' }, { displayName: 'AGENTS.md' }], aiPurpose: '保存结果', complete: true,
     })
+    expect(approval('apply_patch', { input: patch('*** Add File: new.txt', '+a', ...update), ...wider })!.files).toMatchObject([
+      { previewDiff: '+a' }, { previewDiff: ['@@ # AGENTS.md', ' a', '-b', '+*** Delete File: x', ''].join('\n') },
+    ])
+    expect(approval('apply_patch', { input: patch('*** Delete File: AGENTS.md'), ...wider }))
+      .toMatchObject({ kind: 'delete-file', files: [{ displayName: 'AGENTS.md' }], trashDisposition: 'permanent', complete: true })
     expect(approval('apply_patch', { input: patch(...update).replaceAll('\n', '\r\n'), ...wider })).toMatchObject({ complete: true })
     // Each of these changes something that the card would not name, or that cannot be told for sure.
     for (const input of [
       patch(...update, '*** Delete File: AGENTS.md'), patch(...update, ' *** Delete File: README.md'), patch('*** Add File: a.txt', '+a', '\t*** Delete File: README.md'),
       patch('*** Update File: AGENTS.md', '*** Move to: b.md', '@@', '+a'), patch('*** Add File:  a.txt', '+a'), patch('*** Add File: a.txt ', '+a'), patch('*** Add File: ../a.txt', '+a'),
       patch(...update, '*** End Patch', '*** Add File: b.txt'), patch(...update, '\u0085*** Delete File: README.md'), patch(...update, '\r*** Delete File: README.md'),
-      patch('*** Environment ID: x', ...update), patch(), patch('+a', ...update), '<<EOF\n' + patch(...update) + '\nEOF', '', undefined, 1,
+      patch('*** Environment ID: x', ...update), patch(...update, '+a\u2028b'), patch(), patch('+a', ...update), '<<EOF\n' + patch(...update) + '\nEOF', '', undefined, 1,
     ]) expect([input, approval('apply_patch', { input, ...wider })?.complete]).toEqual([input, false])
     expect(approval('apply_patch', { input: patch(...update), path: 'x', ...wider })).toMatchObject({ complete: false })
   })
@@ -503,5 +540,121 @@ describe('native chat interactive prompts', () => {
       expect(await p.respond({ ...p.allow(), sessionRevision })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
       expect(p.guard.respondApproval).not.toHaveBeenCalled()
     }))
+  })
+
+  describe('files and folders', () => {
+    let root: string
+    beforeEach(() => { root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-prompt-files-'))) })
+    afterEach(() => { fs.rmSync(root, { recursive: true, force: true }) })
+    function build(toolName: string, args: Record<string, unknown>) {
+      return buildNativeApproval({ ...permission, toolName, arguments: args }, root)
+    }
+
+    it('lets a new file come with new folders, unless something appears there meanwhile', () => {
+      const file = path.join(root, 'site', 'css', 'main.css')
+      const write = build('Write', { file_path: file, content: 'a\nb\n' })
+      expect(write.approval).toMatchObject({
+        complete: true, files: [{ displayName: 'site/css/main.css', previewDiff: '+a\n+b' }],
+      })
+      expect(write.writeTargets).toEqual([{ absolutePath: file, change: 'create' }])
+      const patch = build('fileChange', { changes: [{ path: file, kind: { type: 'add' }, diff: 'a\n' }] })
+      expect(patch.approval.complete).toBe(true)
+      const text = build('apply_patch', { input: '*** Begin Patch\n*** Add File: site/css/main.css\n+a\n*** End Patch', sandbox_permissions: 'workspace-write' })
+      expect(text.approval).toMatchObject({ complete: true, files: [{ displayName: 'site/css/main.css', previewDiff: '+a' }] })
+      expect(write.unchanged() && patch.unchanged() && text.unchanged()).toBe(true)
+      fs.mkdirSync(path.join(root, 'site'))
+      expect(write.unchanged() || patch.unchanged() || text.unchanged()).toBe(false)
+      // Editing needs a file that is there.
+      expect(build('Edit', { file_path: file, old_string: 'a', new_string: 'b' }).approval.complete).toBe(false)
+    })
+
+    it.runIf(process.platform !== 'win32')('never creates anything below a link that leads out of the project', () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-prompt-outside-'))
+      try {
+        fs.symlinkSync(outside, path.join(root, 'link'))
+        for (const name of ['link/new.txt', 'link/deep/new.txt']) {
+          expect(build('Write', { file_path: path.join(root, name), content: 'x' }).approval.complete).toBe(false)
+        }
+        expect(build('bash', { command: 'git status', description: '看', cwd: path.join(root, 'link') }).approval.complete).toBe(false)
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true })
+      }
+    })
+
+    it('shows what changes, and says when a new file would replace an old one', () => {
+      const file = path.join(root, 'a.txt')
+      fs.writeFileSync(file, 'one\ntwo\nthree\n')
+      expect(build('Write', { file_path: file, content: 'one\n2\nthree\n' }).approval.files).toEqual([
+        { displayName: 'a.txt', outsideProjectFolder: false, overwritesExisting: true, previewDiff: ' one\n-two\n+2\n three' },
+      ])
+      expect(build('Edit', { file_path: file, old_string: 'two', new_string: 'sk-1234567890abcdefghijklmnop\u202e' }).approval.files[0].previewDiff)
+        .not.toMatch(/sk-1234567890|\u202e/)
+      const long = build('Write', { file_path: file, content: 'x\n'.repeat(5000) }).approval
+      expect(long).toMatchObject({ complete: true, files: [{ previewDiffTruncated: true }] })
+      expect(long.files[0].previewDiff!.split('\n').length).toBeLessThanOrEqual(2000)
+    })
+
+    it('asks about deleting files only if the patch does nothing else', () => {
+      for (const name of ['a.txt', 'b.txt']) fs.writeFileSync(path.join(root, name), 'gone\n')
+      const change = (name: string, type: string) => ({ path: path.join(root, name), kind: { type }, diff: 'gone\n' })
+      const both = build('fileChange', { changes: [change('a.txt', 'delete'), change('b.txt', 'delete')] })
+      expect(both).toMatchObject({
+        writeTargets: null, approval: { kind: 'delete-file', complete: true, trashDisposition: 'permanent', files: [{ previewDiff: '-gone' }, {}] },
+      })
+      for (const changes of [
+        [change('a.txt', 'delete'), change('b.txt', 'update')], [change('a.txt', 'delete'), change('a.txt', 'delete')], [change('c.txt', 'delete')],
+      ]) expect(build('fileChange', { changes }).approval).toMatchObject({ kind: 'delete-file', complete: false })
+    })
+
+    it('knows a folder inside the project from one outside of it', () => {
+      const folder = path.join(root, 'app')
+      fs.mkdirSync(folder)
+      const command = { command: 'git status', description: '看状态' }
+      const inside = build('bash', { ...command, cwd: folder })
+      expect(inside.approval).toMatchObject({ complete: true, folderName: 'app', showCommandReasons: [] })
+      fs.rmdirSync(folder)
+      expect(inside.unchanged()).toBe(false)
+      for (const cwd of [folder, path.dirname(root), 'app', root + 'x']) {
+        expect(build('bash', { ...command, cwd }).approval).toMatchObject({
+          complete: false, showCommandReasons: [{ code: 'outside-project-folder' }],
+        })
+      }
+    })
+
+    it('can approve a search only if it is clear what is looked for', () => {
+      expect(build('WebSearch', { query: '天气' }).approval).toMatchObject({ kind: 'other', complete: true, aiPurpose: '在网上搜索“天气”' })
+      for (const args of [{}, { query: ' ' }, { query: '天气', upload: 'x' }]) expect(build('WebSearch', args).approval.complete).toBe(false)
+    })
+  })
+
+  it('refuses deletions and plans of turns that were not sent from the home page', async () => {
+    const deletion = { ...permission, toolName: 'fileChange', arguments: { changes: [{ path: path.join(process.cwd(), 'package.json'), kind: { type: 'delete' } }] } }
+    const plan = { ...permission, toolName: 'ExitPlanMode', arguments: { plan: '计划' } }
+    const home = fixture()
+    home.add(deletion)
+    expect(home.pending()).toMatchObject({ approval: { kind: 'delete-file', complete: true } })
+    for (const event of [deletion, plan]) {
+      const p = fixture(true)
+      p.add(event)
+      expect(p.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+      expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
+    }
+  })
+
+  it('puts a plan before the customer, and turns it into nothing but leaving plan mode', async () => {
+    const plan = { ...permission, toolName: 'ExitPlanMode', arguments: { plan: '# 计划\n1. 新建网页' } }
+    for (const [decision, native] of [['start-execution', 'allow-once'], ['continue-refining', 'deny']] as const) {
+      const p = fixture()
+      p.add(plan)
+      expect(p.pending()).toMatchObject({ kind: 'plan', planMarkdown: '# 计划\n1. 新建网页' })
+      expect(await p.respond({ ...p.ref(), kind: 'permission', decision: 'allow-once' })).toMatchObject({ ok: false })
+      expect(await p.respond({ ...p.ref(), kind: 'plan', decision })).toMatchObject({ ok: true })
+      expect(p.guard.respondApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ decision: native }))
+    }
+    const p = fixture()
+    p.add({ ...plan, detailsTruncated: true })
+    expect(p.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
   })
 })

@@ -1,4 +1,4 @@
-import type { RefObject } from 'react'
+import { useLayoutEffect, useRef, type RefObject } from 'react'
 import symbolDark from '../assets/brand/symbol-dark.svg'
 import symbolStandard from '../assets/brand/symbol-standard.svg'
 import wordmarkNavy from '../assets/brand/wordmark-navy.svg'
@@ -10,9 +10,9 @@ import { Button, IconButton } from '../ui/controls'
 import { Icon } from '../ui/Icon'
 import { CountBadge } from '../ui/marks'
 import { formatBalance } from './balance'
-import { isPageOpen, type SidebarPageId } from './features'
+import { isPageOpen, type SidebarAppId } from './features'
 import { useSidebarTooltip } from './use-sidebar-tooltip'
-import type { SidebarEntry, SidebarNotice, SidebarProps } from './types'
+import type { SidebarApp, SidebarEntry, SidebarNotice, SidebarProps } from './types'
 
 interface SidebarRefs {
   accountRef?: RefObject<HTMLButtonElement | null>
@@ -48,10 +48,15 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const apps = props.apps.filter(({ id }) => isPageOpen(id, openFeatures))
   const tooltip = useSidebarTooltip(collapsed)
   const dark = theme === 'dark'
+  // 窗口矮的时候入口要滚着看，打开的那一个先滚出来。
+  const scroller = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    scroller.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' })
+  }, [activeId, collapsed])
   const balance = formatBalance(account.balance)
   const balanceLow = account.balance !== null && account.balanceLow
-  const countOf = (id: SidebarPageId) => props.counts?.[id] ?? 0
-  const describeEntry = ({ id, label }: SidebarEntry) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
+  const countOf = (id: SidebarAppId) => props.counts?.[id] ?? 0
+  const describeEntry = ({ id, label }: SidebarEntry | SidebarApp) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
   const needsRecharge = balanceLow || (account.balance !== null && account.neverRecharged)
   const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
   return (
@@ -64,7 +69,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
         <span className="xm-spacer" />
         <IconButton icon="search" label="搜索" title={`搜索 ${props.searchShortcut ?? 'Ctrl K'}`} onClick={props.onSearch} />
       </div>
-      <div className="xm-sidebar-scroll">
+      <div ref={scroller} className="xm-sidebar-scroll">
         <nav aria-label="页面">
           {entries.map((entry) => (
             <button
@@ -94,7 +99,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
                   data-tip={app.label}
                   onClick={() => props.onNavigate(app.id)}
                 >
-                  <AppTile icon={app.icon} background={app.background} size={30} /><span className="xm-nav-label">{app.label}</span>{countOf(app.id) > 0 && <CountBadge count={countOf(app.id)} />}
+                  <AppTile icon={app.icon} background={app.background} color={app.color} size={30} /><span className="xm-nav-label">{app.label}</span>{countOf(app.id) > 0 && <CountBadge count={countOf(app.id)} />}
                 </button>
               ))}
             </nav>

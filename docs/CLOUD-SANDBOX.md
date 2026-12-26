@@ -107,6 +107,8 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - **改首页对话要用真工具对一遍**（12-26 验）。假工具跟真的常常不一样：真 Codex 的批准请求多带几项、配置目录不存在就直接退出，都是真跑才发现的。装法和命令写在 `electron/native-chat/real-tools.test.ts` 开头，模型是本机假的，不连账号站。三个坑：也要用普通用户跑；`node` 要拷进工具目录，不然先找到容器自带的旧 Claude Code，型号对不上；工具要装推荐版本（`docs/CLI-VERIFIED-VERSIONS.md`）。
 - **容器自带的 Claude Code（`/opt/node22/bin/claude`）以前让 `npm test` 红 29 条装工具的用例，已修**（11-18 验）：`electron/system-service.{certificate-trust,disk-space,download-stall,install-cancel}.test.ts` 的夹具现在把 PATH 换成夹具自己的目录，不再读容器的 PATH。直接跑 `npm test` / `npm run selfcheck` 就是 0 失败，不用再把那份挪出 PATH。自己写装 CLI 的用例时照同样写，见 `docs/TEST-BASELINE.md`「装命令行工具的用例：夹具要连 PATH 一起换掉」。
 
+- **另开的工作目录要链两份依赖**：根目录的 `node_modules` 和 `tooling/legacy-renderer/node_modules`（12-26 验）。少后一份，旧界面的用例全红。链接过来的依赖，浏览器夹具取不到字体（Vite 只放行本目录下的文件），控制台报 `outside of Vite serving allow list`，不影响操作类用例，看画面要回真装过依赖的目录。
+
 ## 4. Electron 二进制装不上时
 
 11-11 `node scripts/ci-ensure-electron-binary.cjs` 一次成功。它以前在容器里经代理失败过（报 undici 的 `AssertionError: assert(!this.paused)`，重试也一样）。再碰到时，用 curl 把压缩包下到 Electron 的缓存里，再让安装脚本接着装（沿用 10-03，11-11 没重演；11-21 又报了两次，脚本自己的第 3 次重试成功，先等它重试完再走下面这条）：

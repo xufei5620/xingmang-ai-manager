@@ -10,12 +10,13 @@ import type {
   NativeTheme,
 } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { installPlatformAppearanceObserver, installPlatformSystemApi } from './install-system-api'
+import { installPlatformSystemApi } from './install-system-api'
 import * as appearanceBridge from './appearance-change-bridge'
 import { PlatformSettingsStore } from './settings-store'
 import { platformChannels } from './contract'
 import { notificationSettingsTarget } from './system-service'
 import { hostNotifier } from './host-notification-bridge'
+import { platformSystemService } from './system-service-bridge'
 import { attachRendererDelivery, detachRendererDelivery } from './renderer-delivery-bridge'
 import { ipcEventChannels } from '../ipc-contract'
 
@@ -100,11 +101,13 @@ function installFixture(
   const dispose = installPlatformSystemApi({
     app: app as unknown as App,
     nativeTheme: nativeTheme as unknown as NativeTheme,
-    ipcMain: ipcMain as unknown as IpcMain,
-    policy: () => ({
-      rendererRoot: root,
-      devServerUrl: 'http://127.0.0.1:5174',
-    }),
+    renderer: {
+      ipcMain: ipcMain as unknown as IpcMain,
+      policy: () => ({
+        rendererRoot: root,
+        devServerUrl: 'http://127.0.0.1:5174',
+      }),
+    },
     platformPreloadPath: path.join(root, 'platform-preload.js'),
     onError,
     ...(notificationRuntime ? { notificationRuntime } : {}),
@@ -255,7 +258,7 @@ describe('host activity notifications', () => {
   })
 })
 
-describe('1.0 appearance observer', () => {
+describe('1.0 platform service', () => {
   it('forwards nativeTheme changes without registering preload scripts or classic platform IPC, and cleans up on dispose', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-1.0-appearance-'))
     roots.push(root)
@@ -281,8 +284,9 @@ describe('1.0 appearance observer', () => {
     const session = {
       registerPreloadScript: vi.fn(),
     }
+    const send = vi.fn()
     const window = Object.assign(new EventEmitter(), {
-      webContents: { getType: () => 'window', session },
+      webContents: { getType: () => 'window', isDestroyed: () => false, session, send },
       getTitle: () => '星芒AI管理工具',
       isDestroyed: () => false,
       getParentWindow: () => null,
@@ -296,9 +300,11 @@ describe('1.0 appearance observer', () => {
       seen.push(appearance)
     })
     const onError = vi.fn()
-    const dispose = installPlatformAppearanceObserver({
+    const notifications = notificationRuntimeFixture()
+    const dispose = installPlatformSystemApi({
       app: app as unknown as App,
       nativeTheme: nativeTheme as unknown as NativeTheme,
+      notificationRuntime: notifications.runtime,
       onError,
     })
 
@@ -322,8 +328,20 @@ describe('1.0 appearance observer', () => {
       nativeTheme.emit('updated')
       expect(seen.at(-1)).toEqual({ theme: 'light', highContrast: true })
 
+      const service = platformSystemService()
+      await service?.setThemePreference('dark')
+      expect(nativeTheme.themeSource).toBe('dark')
+      expect(seen.at(-1)).toEqual({ theme: 'dark', highContrast: true })
+      expect(hostNotifier()({ activity: 'balance', eventKey: 'low-1' })).toBe('requested')
+      expect(notifications.created).toHaveLength(1)
+      expect(send).not.toHaveBeenCalled()
+      await service?.setThemePreference('system')
+
       dispose()
+      expect(platformSystemService()).toBeNull()
+      expect(hostNotifier()({ activity: 'balance', eventKey: 'low-2' })).toBe('unsupported')
       expect(nativeTheme.listenerCount('updated')).toBe(0)
+      seen.splice(3)
       nativeTheme.shouldUseDarkColors = true
       nativeTheme.emit('updated')
       expect(seen).toHaveLength(3)

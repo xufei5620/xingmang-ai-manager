@@ -6,6 +6,7 @@ import type { CodexhostHost } from '../codexhost-host'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { requireRelaySite, type RelayEndpointId } from '../relay-sites'
 import { resolveCliCommand } from '../tool-installation'
+import { nativeCliSingleLinkMessage } from '../trusted-native-cli'
 import { createClaudeNativeChatAdapter } from './claude'
 import { startClaudeLoopbackGateway } from './claude/loopback-gateway'
 import { createCodexNativeChatAdapter } from './codex'
@@ -213,6 +214,15 @@ describe('native chat runtime', () => {
     const f = fixture('claude')
     await expect(f.runtime.adapter.readOptions()).rejects.toMatchObject({ code: 'TOOL_NOT_INSTALLED' })
     expect(f.resolveCredential).not.toHaveBeenCalled()
+    await f.runtime.adapter.close()
+  })
+
+  it.each([['codex', 'Codex'], ['claude', 'Claude Code']] as const)('says what to do about a copy of %s that may not be run', async (providerId, name) => {
+    vi.mocked(resolveCliCommand).mockRejectedValueOnce(new Error(nativeCliSingleLinkMessage))
+    const f = fixture(providerId)
+    await expect(f.runtime.adapter.readOptions()).rejects.toMatchObject({
+      code: 'PROVIDER_UNAVAILABLE', customerMessage: `请在星芒里重新安装 ${name}。`, retryable: false, actionHint: 'install-tool',
+    })
     await f.runtime.adapter.close()
   })
 

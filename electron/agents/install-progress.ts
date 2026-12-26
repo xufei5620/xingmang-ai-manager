@@ -1,0 +1,92 @@
+// 各家安装服务报进度的说法不一样，这里都翻成界面那四步；没装成的原因翻成客户看得懂的几句话。
+import { isChineseSentence } from '../chinese-sentence'
+import { InstallAccountGateError } from '../install-account-gate'
+import { isRecord } from '../input-guards'
+import { installationQueueWaitingMessage } from '../installation-queue-copy'
+import { classifyNetworkFailure } from '../network-failure'
+import type { AgentToolFailure, AgentToolProgress } from '../ui-bridge/core/agents-contract'
+import type { AgentToolTarget } from './tool-facts'
+
+type ProgressChange = Partial<Pick<AgentToolProgress, 'kind' | 'step' | 'percent' | 'cancellable'>>
+
+function percentOf(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.min(100, Math.max(0, value))) : null
+}
+
+const runtimeChannels = new Set(['runtime:node-install-progress', 'runtime:git-install-progress', 'runtime:python-install-progress'])
+
+/** 桌面应用、Antigravity 都报 phase，名字也差不多。 */
+function phaseChange(phase: unknown, percent: unknown): ProgressChange | null {
+  switch (phase) {
+    case 'queued': return { kind: 'waiting', step: 'download', percent: null }
+    case 'checking':
+    case 'preparing': return { kind: 'running', step: 'download', percent: null }
+    case 'downloading': return { kind: 'running', step: 'download', percent: percentOf(percent) }
+    case 'validating':
+    case 'verifying': return { kind: 'running', step: 'install', percent: null }
+    // 交给系统安装程序以后就停不下来了。
+    case 'closing':
+    case 'installing': return { kind: 'running', step: 'install', percent: null, cancellable: false }
+    case 'configuring': return { kind: 'running', step: 'configure', percent: null, cancellable: false }
+    default: return null
+  }
+}
+
+/** 这条进度该把界面改成什么样；不归这个工具、或者没有新东西时是 null。 */
+export function progressChange(target: AgentToolTarget, channel: string, payload: unknown): ProgressChange | null {
+  if (!isRecord(payload)) return null
+  if (runtimeChannels.has(channel)) {
+    if (payload.phase === 'complete') return { kind: 'running', step: 'download', percent: null }
+    return { kind: 'running', step: 'runtime', percent: payload.phase === 'downloading' ? percentOf(payload.percent) : null }
+  }
+  if (channel === 'cli:install-progress') {
+    if (target.kind !== 'cli' || payload.provider !== target.provider) return null
+    if (payload.message === installationQueueWaitingMessage) return { kind: 'waiting', step: 'runtime', percent: null }
+    switch (payload.stage) {
+      case 'version':
+      case 'download':
+      case 'switch-route': return { kind: 'running', step: 'download', percent: percentOf(payload.percent) }
+      case 'verify':
+      case 'install':
+      case 'final-check': return { kind: 'running', step: 'install', percent: null }
+      default: return null
+    }
+  }
+  if (channel === 'desktop:codex-install-progress') return target.kind === 'codex-desktop' ? phaseChange(payload.phase, payload.percent) : null
+  if (channel === 'external-clients:install-progress') {
+    return target.kind === 'external' && payload.tool === target.tool ? phaseChange(payload.phase, payload.percent) : null
+  }
+  if (channel === 'antigravity:install-progress') {
+    // 它没有取消这回事，哪一步都停不下来。
+    const change = target.kind === 'antigravity' && payload.target === target.target ? phaseChange(payload.phase, payload.percent) : null
+    return change && { ...change, cancellable: false }
+  }
+  return null
+}
+
+const technicalWords = /npm|node_modules|sha-?\d|https?:|registry|\bE[A-Z]{3,}\b|errno|exit code|退出码|错误码|哈希|镜像|[a-z]:\\|\/(?:users|home|var|tmp|opt|usr)\//i
+
+/** 服务给的原话说得清楚就用它，带技术词、路径或者英文的换成自己这句。原话由安装那一层记进日志。 */
+export function customerSentence(error: unknown, fallback: string): string {
+  const text = (error instanceof Error ? error.message : String(error ?? '')).replace(/\s+/g, ' ').trim()
+  return text && text.length <= 160 && isChineseSentence(text) && !technicalWords.test(text) ? text : fallback
+}
+
+export function describeInstallFailure(error: unknown, task: 'install' | 'update'): AgentToolFailure {
+  const text = error instanceof Error ? error.message : String(error ?? '')
+  const verb = task === 'update' ? '更新' : '安装'
+  const failed = { kind: 'failed', task } as const
+  if (error instanceof InstallAccountGateError) {
+    const title = error.gate === 'login' ? '请先登录' : '余额不足'
+    return { ...failed, shortLabel: title, title, detail: error.message }
+  }
+  const drive = /([A-Z]) 盘空间不足/i.exec(text)?.[1]
+  if (drive || text.includes('磁盘空间不足')) {
+    const title = drive ? `${drive.toUpperCase()} 盘空间不足` : '磁盘空间不足'
+    return { ...failed, shortLabel: title, title, detail: customerSentence(error, `请清理磁盘后重新${verb}。`) }
+  }
+  if (classifyNetworkFailure(error)) {
+    return { ...failed, shortLabel: '网络连接失败', title: '网络连接失败', detail: `请检查网络后重新${verb}。` }
+  }
+  return { ...failed, shortLabel: `${verb}未完成`, title: `${verb}未完成`, detail: customerSentence(error, '原因已写入运行日志。请重试，如仍未完成，请联系客服。') }
+}
