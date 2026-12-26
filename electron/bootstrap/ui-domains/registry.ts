@@ -41,6 +41,7 @@ export { createAnnouncementsRuntime as announcements } from './announcements'
 // 画布（canvas）
 
 // 智能编程（coding）
+export { createCodingRuntime as coding } from './coding'
 
 // 电脑操控（desktopControl）
 

@@ -8,7 +8,6 @@ import { createChatDomain } from '../native-chat/service'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
 import type { NativeChatAdapterOpenOrResumeSessionInput } from '../native-chat/types'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
-import { connectWorkbenchChat } from './chat-host'
 import { createCodeWorkbench } from './service'
 import { createCodeWorkbenchStore } from './store'
 
@@ -23,7 +22,7 @@ function take<T>(result: UiResult<T, string>): T {
 }
 
 // 真的对话服务和真的存盘，只有 AI 工具是假的。
-function createFixture(skip: (note: string) => never, config: FakeNativeChatAdapterConfig) {
+function createFixture(config: FakeNativeChatAdapterConfig) {
   const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'xm-code-chat-')))
   const project = path.join(root, '小店')
   mkdirSync(project)
@@ -50,10 +49,8 @@ function createFixture(skip: (note: string) => never, config: FakeNativeChatAdap
       defaultProjectPath: () => path.join(root, 'workspace'),
     })
     cleanups.push(chat.dispose)
-    // 对话服务给出 hosted 以后，这两条自己就开始跑。
-    const connected = connectWorkbenchChat(chat) ?? skip('the chat service has nothing for the main process yet')
     const workbench = createCodeWorkbench({
-      chat: connected, store: createCodeWorkbenchStore(path.join(root, 'data')),
+      chat, store: createCodeWorkbenchStore(path.join(root, 'data')),
       readChanges: async () => ({ status: 'ready', files: [], truncated: false }), homeDirectory: root,
       captureAccount: () => ({ lease: account, isCurrent: () => true }), chooseFolder: async () => project, isFolder: () => true,
       openFolder: async () => undefined, now: () => new Date(), createId: () => 'project-1',
@@ -79,8 +76,8 @@ function createFixture(skip: (note: string) => never, config: FakeNativeChatAdap
 }
 
 describe('coding workspace on the real chat service', () => {
-  it('runs every window in the folder the customer chose, and goes on with the same tool session after a restart', async ({ skip }) => {
-    const { project, sessions, start } = createFixture(skip, { defaultScript: { deltas: ['好', '了'], completionText: '好了' } })
+  it('runs every window in the folder the customer chose, and goes on with the same tool session after a restart', async () => {
+    const { project, sessions, start } = createFixture({ defaultScript: { deltas: ['好', '了'], completionText: '好了' } })
     const first = start()
     const { projectId } = take(await first.service.addProject()).project!
     const ids = [take(await first.service.createConversation({ projectId, providerId: 'codex' })).conversationId, take(await first.service.createConversation({ projectId, providerId: 'claude' })).conversationId]
@@ -100,8 +97,8 @@ describe('coding workspace on the real chat service', () => {
     expect(take(await second.service.openConversation({ projectId, conversationId: ids[1] }))).toEqual({ resumed: true })
   })
 
-  it('shows what waits for an answer, and an approval given there reaches the tool', async ({ skip }) => {
-    const { start } = createFixture(skip, { defaultScript: { requireApproval: { approvalId: 'a1', toolName: 'bash', summary: '安装', arguments: { command: 'npm install' }, allowedDecisions: ['allow-once', 'deny'] }, completionText: '好了' } })
+  it('shows what waits for an answer, and an approval given there reaches the tool', async () => {
+    const { start } = createFixture({ defaultScript: { requireApproval: { approvalId: 'a1', toolName: 'bash', summary: '安装', arguments: { command: 'npm install' }, allowedDecisions: ['allow-once', 'deny'] }, completionText: '好了' } })
     const app = start()
     const { projectId } = take(await app.service.addProject()).project!
     const { conversationId } = take(await app.service.createConversation({ projectId, providerId: 'claude' }))

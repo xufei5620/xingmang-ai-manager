@@ -3,7 +3,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { dialog, shell } from 'electron'
-import { connectWorkbenchChat } from '../../code-workbench/chat-host'
 import { createProjectChangesReader } from '../../code-workbench/git-changes'
 import { createCodeWorkbench } from '../../code-workbench/service'
 import { createCodeWorkbenchStore } from '../../code-workbench/store'
@@ -38,11 +37,10 @@ type CodingEnvironment = Pick<
   UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'mainWindow' | 'nativeChat' | 'hostOptions'
 >
 
-/** 对话服务还没有给主进程用的那几样时回 null，跟没接通一样，不出入口。 */
+/** 经典界面里没有首页那一份对话服务，不出入口。 */
 export function createCodingRuntime(environment: CodingEnvironment): UiDomainRuntime<CodeWorkbenchDomainService> | null {
-  const chat = connectWorkbenchChat(environment.nativeChat)
+  const { nativeChat: chat, runtimeLog } = environment
   if (!chat) return null
-  const { runtimeLog } = environment
   let disposed = false
 
   const workbench = createCodeWorkbench({

@@ -50,9 +50,8 @@ function createFixture(nativeChat: unknown = createFakeChat().chat) {
 }
 
 describe('coding domain runtime', () => {
-  it('stays unavailable until the conversation service offers what the main process needs', () => {
+  it('stays unavailable in the classic interface, which has no conversation service', () => {
     expect(createFixture(null).runtime).toBeNull()
-    expect(createFixture({ createConversation: vi.fn() }).runtime).toBeNull()
     expect(createFixture().runtime).not.toBeNull()
   })
 
