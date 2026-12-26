@@ -25,7 +25,7 @@ afterEach(async () => {
 const planFor = (...groups: [string, number[]][]) => JSON.stringify({ folders: groups.map(([name, files]) => ({ name, files })) })
 const requestId = () => `request-${sequence += 1}`
 const handOver = async (request: UnattendedModelRequest, answer: string) => {
-  await request.onHandedOver()
+  await request.onHandedOver({ group: 'g', model: 'm' })
   return answer
 }
 const read = (companionId: string) => () => service.getCompanion({ companionId })
@@ -207,7 +207,7 @@ describe('stopping', () => {
     kit.write('a.pdf')
     let release!: (answer: string) => void
     kit.answer = async (request) => {
-      await request.onHandedOver()
+      await request.onHandedOver({ group: 'g', model: 'm' })
       return new Promise((resolve) => { release = resolve })
     }
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))

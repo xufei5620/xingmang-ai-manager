@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { assertNoReparseComponents, renameWithTransientRetry } from '../safe-local-data'
@@ -16,6 +17,8 @@ export interface FileMove {
 export interface MoveJournal {
   readonly root: string
   readonly startedAt: number
+  /** 占名字的空文件都写成这个修改时间，断电以后靠它认出是星芒占的，不会错删客户自己的空文件。 */
+  readonly claimMark: number
   readonly moves: readonly FileMove[]
   /** 星芒自己新建的文件夹，还原后空了才删。 */
   readonly createdFolders: readonly string[]
@@ -30,6 +33,11 @@ export interface MoveProblem {
 }
 
 const maximumRenames = 200
+
+/** 落在 1990 到 2016 年间随便哪一秒，整偶数秒：U 盘常用的格式只记到两秒。 */
+export function createClaimMark(): number {
+  return 631_152_000_000 + randomInt(410_000_000) * 2_000
+}
 
 function homePath(journal: MoveJournal, move: FileMove): string {
   return path.join(journal.root, move.name)
@@ -67,11 +75,12 @@ function describeFailure(error: unknown): string {
  * 不覆盖别人的文件：先用只许新建的方式占住目标名字，再把文件换到自己占的那个空文件上。
  * 系统的改名会直接盖掉同名文件，先查一遍再改名，中间冒出来的同名文件就没了。
  */
-async function claimAndRename(source: string, target: string, identity: FileIdentity): Promise<'done' | 'occupied' | 'changed'> {
+async function claimAndRename(source: string, target: string, identity: FileIdentity, mark: number): Promise<'done' | 'occupied' | 'changed'> {
   let claimed: fs.BigIntStats
   try {
     const handle = await fs.promises.open(target, 'wx', 0o600)
     try {
+      await handle.utimes(mark / 1000, mark / 1000)
       claimed = await handle.stat({ bigint: true })
     } finally {
       await handle.close()
@@ -103,13 +112,11 @@ async function claimAndRename(source: string, target: string, identity: FileIden
   }
 }
 
-/** 断电时占着名字、还没换过去的空文件。只认这次开始以后才建的，说不准就留着，换个名字。 */
-function removeStaleClaim(journal: MoveJournal, move: FileMove): void {
-  const target = targetPath(journal, move)
-  if (journal.moves.some((other) => other !== move && other.folderName === move.folderName && other.targetName.toLowerCase() === move.targetName.toLowerCase())) return
+/** 断电时占着名字、还没换过去的空文件。 */
+function removeStaleClaim(target: string, mark: number): void {
   try {
     const stats = fs.lstatSync(target)
-    if (stats.isFile() && stats.size === 0 && stats.nlink === 1 && stats.birthtimeMs >= journal.startedAt) fs.rmSync(target)
+    if (stats.isFile() && stats.size === 0 && stats.nlink === 1 && stats.mtimeMs === mark) fs.rmSync(target)
   } catch {
     // 本来就没有。
   }
@@ -178,7 +185,7 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
         journal = { ...journal, createdFolders: [...journal.createdFolders, original.folderName] }
         await save(journal)
       }
-      removeStaleClaim(journal, original)
+      removeStaleClaim(targetPath(journal, original), journal.claimMark)
       let result: 'done' | 'occupied' | 'changed' = 'occupied'
       for (let count = 0; result === 'occupied' && count < maximumRenames; count += 1) {
         const targetName = numberedName(name, count)
@@ -189,7 +196,7 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
           journal = { ...journal, moves: journal.moves.map((move, position) => position === index ? { ...move, targetName } : move) }
           await save(journal)
         }
-        result = await claimAndRename(homePath(journal, original), target, original.identity)
+        result = await claimAndRename(homePath(journal, original), target, original.identity, journal.claimMark)
       }
       if (result === 'occupied') fail(`“${original.folderName}”中已有同名文件`)
       if (result === 'changed') fail('文件有变动')
@@ -223,7 +230,8 @@ export async function restoreMoves(journal: MoveJournal, { signal, onProgress }:
       try {
         assertNoReparseComponents(path.join(journal.root, move.folderName), '文件夹')
         const current = inspectFile(targetPath(journal, move))
-        const result = current ? await claimAndRename(targetPath(journal, move), homePath(journal, move), current) : 'changed'
+        removeStaleClaim(homePath(journal, move), journal.claimMark)
+        const result = current ? await claimAndRename(targetPath(journal, move), homePath(journal, move), current, journal.claimMark) : 'changed'
         if (result === 'done') restoredCount += 1
         else problems.push({ fileId, name, reason: result === 'occupied' ? '原来的位置有同名文件' : '整理后被修改' })
       } catch (error) {

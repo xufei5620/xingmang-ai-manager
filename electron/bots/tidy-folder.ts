@@ -11,8 +11,8 @@ export const tidyLimits = { files: 500, folders: 12, folderName: 20, entries: 20
 export interface FolderGuardContext {
   readonly platform: NodeJS.Platform
   readonly home: string
-  /** 星芒自己放数据的地方。 */
-  readonly userData: string
+  /** 星芒自己放东西的地方：应用数据、素材文件夹。 */
+  readonly ownFolders: readonly string[]
 }
 
 export interface FileIdentity {
@@ -62,7 +62,7 @@ export function describeForbiddenFolder(folder: string, context: FolderGuardCont
   if (!impl.isAbsolute(folder) || folder.includes('\0') || folder.startsWith('\\\\')) return '无法整理这个位置，请选择本机上的文件夹'
   const kind = classifyWorkspace(folder, { platform: context.platform, home: context.home })
   if (kind !== null && kind !== 'desktop' && kind !== 'downloads' && kind !== 'documents') return '无法整理这个文件夹，请选择里面的某一个'
-  if (overlaps(folder, context.userData, context)) return '无法整理星芒存放数据的文件夹'
+  if (context.ownFolders.some((own) => overlaps(folder, own, context))) return '无法整理星芒存放数据的文件夹'
   const inside = impl.relative(context.home, folder)
   if (inside !== '' && !inside.startsWith('..') && !impl.isAbsolute(inside)) {
     // 主目录里以点开头的、AppData、Library，都是各个软件放设置的地方。
@@ -107,9 +107,14 @@ export function inspectFile(file: string): FileIdentity | null {
   }
 }
 
+/** 存得下来、三个系统上都只指这一层的一个文件。Mac 和 Linux 的文件名里可以有反斜杠，那种不碰。 */
+export function isPlainFileName(name: string): boolean {
+  return name.length > 0 && name.length <= 255 && !/[/\\\0]/.test(name) && name !== '.' && name !== '..'
+}
+
 function shouldSkip(name: string): boolean {
   const lower = name.toLowerCase()
-  return name.startsWith('.') || name.startsWith('~$') || skippedNames.has(lower) || skippedExtensions.has(path.extname(lower))
+  return !isPlainFileName(name) || name.startsWith('.') || name.startsWith('~$') || skippedNames.has(lower) || skippedExtensions.has(path.extname(lower))
 }
 
 function looksLikeProject(names: readonly string[]): boolean {

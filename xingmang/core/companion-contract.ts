@@ -128,6 +128,8 @@ export interface CompanionRunRecord {
   readonly scheduledFor: string | null
   readonly startedAt: string | null
   readonly summary: string
+  /** 文件整理：这一次搬动过、还能全部放回去。runId 就是 restoreTidyPlan 要的 planId。 */
+  readonly restorable?: true
 }
 
 /** 结果只能用这几种格子拼，界面照格子画，AI 不能给网页代码。钱数由程序算好再放进来。 */

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import type { BotEngine } from './bot-engine'
 import { BotStepError } from './bot-errors'
 import { buildTidyMessages, parseTidyAnswer } from './tidy-classify'
@@ -18,15 +17,16 @@ export function createTidyEngine({ folders, now, isElevated }: { folders: Folder
       }
     },
 
-    async finish(_bot, { frozen, answer }) {
-      const material = frozen!.material
+    async finish(_bot, { frozen, answer, runId }) {
+      const { material } = frozen!
+      if (material.kind !== 'tidy') throw new Error('材料对不上')
       const plan = parseTidyAnswer(answer, material.files)
       if (plan.folders.length === 0) return { outcome: 'completed', summary: '没有找到能归类的文件', changes: { tidy: null } }
       return {
         outcome: 'awaiting-confirmation',
         summary: `生成“${folderDisplayName(material.root, folders)}”文件夹的整理方案`,
         changes: {
-          tidy: { planId: randomUUID(), revision: 1, phase: 'awaiting-confirmation', root: material.root, ...plan, remaining: material.remaining, journal: null, notMoved: [], notRestored: [] },
+          tidy: { planId: runId, revision: 1, phase: 'awaiting-confirmation', root: material.root, ...plan, remaining: material.remaining, journal: null, notMoved: [], notRestored: [] },
         },
       }
     },

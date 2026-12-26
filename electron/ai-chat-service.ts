@@ -608,7 +608,7 @@ class BoundedSseParser {
 function streamClosedFailure(parser: BoundedSseParser, backend: AiChatServiceOptions['backend']): StreamFailure {
   const quota = backend === 'sub2api' ? classifySub2apiBillingFailure(parser.bareJson()) : null
   return quota
-    ? new StreamFailure('upstream-http-error', relayQuotaFailureMessages[quota])
+    ? new StreamFailure('upstream-http-error', relayQuotaFailureMessages[quota], quota)
     : new StreamFailure('stream-closed', SAFE_ERROR_MESSAGES['stream-closed'])
 }
 
@@ -633,7 +633,7 @@ function parsedDelta(data: string, backend: AiChatServiceOptions['backend']): Pa
   const record = payload as Record<string, unknown>
   if (record.error !== undefined || record.type === 'error' || record.type === 'upstream_error') {
     const quota = backend === 'sub2api' ? classifySub2apiBillingFailure(record) : null
-    throw new StreamFailure('upstream-http-error', quota ? relayQuotaFailureMessages[quota] : SAFE_ERROR_MESSAGES['upstream-http-error'])
+    throw new StreamFailure('upstream-http-error', quota ? relayQuotaFailureMessages[quota] : SAFE_ERROR_MESSAGES['upstream-http-error'], quota)
   }
   const choices = record.choices
   if (!Array.isArray(choices) || choices.length === 0) return { content: '', reasoning: '', finished: false, cutOff: null }

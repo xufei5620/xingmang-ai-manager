@@ -4,7 +4,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { inspectFile } from './tidy-folder'
-import { locateMove, restoreMoves, runMoves, type FileMove, type MoveJournal } from './tidy-moves'
+import { createClaimMark, locateMove, restoreMoves, runMoves, type FileMove, type MoveJournal } from './tidy-moves'
 
 let root: string
 
@@ -18,7 +18,7 @@ function write(name: string, content = name): void {
 
 function plan(targets: Readonly<Record<string, string>>): MoveJournal {
   return {
-    root, startedAt: Date.now(), createdFolders: [],
+    root, claimMark: createClaimMark(), startedAt: Date.now(), createdFolders: [],
     moves: Object.entries(targets).map(([name, folderName], index): FileMove => ({ fileId: `file-${index}`, name, folderName, targetName: name, identity: inspectFile(path.join(root, name))! })),
   }
 }
@@ -96,10 +96,25 @@ describe('tidy moves', () => {
     // 断在：b 已占好名字，还没换过去。
     fs.renameSync(path.join(root, '文档/b.txt'), path.join(root, 'b.txt'))
     fs.writeFileSync(path.join(root, '文档/b.txt'), '')
+    fs.utimesSync(path.join(root, '文档/b.txt'), journal.claimMark / 1000, journal.claimMark / 1000)
     expect(journal.moves.map((move) => locateMove(journal, move))).toEqual(['moved', 'home'])
-    const again = await run({ ...journal, startedAt: journal.startedAt - 1_000 })
+    const again = await run(journal)
     expect(again.problems).toEqual([])
     expect(tree()).toEqual({ '文档/a.txt': 'a.txt', '文档/b.txt': 'b.txt' })
+  })
+
+  it('never deletes an empty file the customer made, and clears its own leftover before restoring', async () => {
+    write('a.txt')
+    const { journal } = await run(plan({ 'a.txt': '文档' }))
+    // 还原断在：原位置已占好名字，还没换回来。
+    fs.writeFileSync(path.join(root, 'a.txt'), '')
+    fs.utimesSync(path.join(root, 'a.txt'), journal.claimMark / 1000, journal.claimMark / 1000)
+    expect((await restoreMoves(journal, { signal: new AbortController().signal, onProgress: () => undefined })).problems).toEqual([])
+    expect(tree()).toEqual({ 'a.txt': 'a.txt' })
+    fs.mkdirSync(path.join(root, '文档'))
+    fs.writeFileSync(path.join(root, '文档/a.txt'), '')
+    expect((await run(journal)).problems).toEqual([])
+    expect(tree()).toEqual({ '文档/a.txt': '', '文档/a (2).txt': 'a.txt' })
   })
 
   it('stops between files and reports the rest as not moved', async () => {

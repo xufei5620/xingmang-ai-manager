@@ -1,8 +1,9 @@
 import type { AiChatMessage } from '../ai-chat-protocol'
 import { isAutomationSchedule, isLocalSlot, type LocalSlot } from '../automations/schedule'
-import type { CompanionAiFamily, CompanionAvatar, CompanionKind, CompanionMemory, CompanionRunRecord, CompanionSchedule, CompanionStopReason } from './contract'
+import type { ChatQuestionItem, CompanionAiFamily, CompanionAvatar, CompanionKind, CompanionMemory, CompanionResultBlock, CompanionRunRecord, CompanionSchedule, CompanionStopReason } from './contract'
 import type { FileIdentity } from './tidy-folder'
-import { normalizeFolderName, tidyLimits } from './tidy-folder'
+import { isPlainFileName, normalizeFolderName, tidyLimits } from './tidy-folder'
+import type { DataTable } from './tables'
 import type { MoveJournal, MoveProblem } from './tidy-moves'
 
 /** 存在本机的一个 Bot。带完整路径，只在主进程用，给界面的在 bot-view.ts 另外拼。 */
@@ -31,6 +32,17 @@ export interface StoredBot {
   readonly last: CompanionRunRecord | null
   readonly history: readonly CompanionRunRecord[]
   readonly tidy: StoredTidy | null
+  /** 更早的几次搬动，还没还原的。新的一次运行不能把它们盖掉。 */
+  readonly undo: readonly StoredUndo[]
+  /** 自己建的那种：读哪几个文件。只记名字。 */
+  readonly source: { readonly selected: readonly string[]; readonly known: readonly string[] } | null
+  readonly webAllowed: boolean
+  readonly sites: readonly StoredSite[]
+  readonly news: { readonly topics: readonly string[]; readonly pushed: readonly { readonly key: string; readonly at: number }[] } | null
+  readonly question: StoredQuestion | null
+  readonly result: StoredCustomResult | StoredNewsResult | null
+  /** 还没启用的。重新打开软件就不要了。 */
+  readonly draft: StoredDraft | null
   /** 会花钱的动作用过的编号。 */
   readonly requests: readonly { readonly id: string; readonly action: string }[]
   /** 点了删除、还能撤销的时候有值。 */
@@ -41,6 +53,41 @@ export interface StoredFolder {
   readonly folderId: string
   readonly path: string
   readonly allowed: boolean
+}
+
+export interface StoredSite {
+  readonly siteId: string
+  readonly name: string
+  readonly url: string
+}
+
+export interface StoredQuestion {
+  readonly requestId: string
+  readonly createdAt: string
+  readonly items: readonly ChatQuestionItem[]
+}
+
+export interface StoredCustomResult {
+  readonly kind: 'custom'
+  readonly blocks: readonly CompanionResultBlock[]
+  /** path 是 null 的还没写成文件，客户点打开时再写。 */
+  readonly outputs: readonly { readonly fileId: string; readonly name: string; readonly path: string | null }[]
+}
+
+export interface StoredNewsResult {
+  readonly kind: 'news'
+  readonly date: string
+  readonly checkedCount: number
+  readonly items: readonly { readonly itemId: string; readonly topic: string; readonly title: string; readonly summary: string; readonly quote: string; readonly sourceName: string; readonly url: string; readonly reducedBy: string | null }[]
+}
+
+export interface StoredDraft {
+  readonly revision: number
+  readonly phase: 'writing' | 'configuring' | 'trying' | 'reviewing' | 'failed'
+  readonly request: string
+  readonly needsFolder: boolean
+  readonly failedAt: 'writing' | 'trying' | null
+  readonly failureMessage: string | null
 }
 
 export interface StoredFile {
@@ -61,9 +108,30 @@ export interface StoredRun {
   /** 冻结的那份：这一次发什么，接着做时还是它。 */
   readonly frozen: { readonly messages: readonly AiChatMessage[]; readonly material: StoredMaterial } | null
   readonly answer: string | null
+  /** 交出去的时候用的型号；还没交出是 null。 */
+  readonly model: string | null
 }
 
-export type StoredMaterial = { readonly kind: 'tidy'; readonly root: string; readonly files: readonly StoredFile[]; readonly remaining: number }
+export type StoredMaterial =
+  | { readonly kind: 'tidy'; readonly root: string; readonly files: readonly StoredFile[]; readonly remaining: number }
+  | { readonly kind: 'custom'; readonly tables: readonly DataTable[]; readonly rounds: number }
+  | { readonly kind: 'news'; readonly date: string; readonly articles: readonly StoredArticle[] }
+  | { readonly kind: 'describe' }
+
+export interface StoredArticle {
+  readonly url: string
+  readonly title: string
+  readonly text: string
+  readonly sourceName: string
+}
+
+export interface StoredUndo {
+  /** 就是那一次运行的编号，历史记录里那一行靠它对上。 */
+  readonly planId: string
+  readonly journal: MoveJournal
+  /** 本来就没搬成的，不算没还原。 */
+  readonly neverMoved: readonly string[]
+}
 
 export interface StoredTidy {
   readonly planId: string
@@ -78,7 +146,7 @@ export interface StoredTidy {
   readonly notRestored: readonly MoveProblem[]
 }
 
-export const botLimits = { history: 100, historyDays: 90, requests: 50, fileBytes: 8 * 1024 * 1024 } as const
+export const botLimits = { history: 100, historyDays: 90, requests: 50, undoPlans: 100, undoMoves: 30_000, fileBytes: 16 * 1024 * 1024, materialBytes: 5 * 1024 * 1024 } as const
 
 type Check = (value: unknown) => boolean
 
@@ -122,7 +190,7 @@ export function isBotId(value: unknown): value is string {
 
 /** 存下来的名字会拼成路径，带斜杠的、指向上一级的一律不认。 */
 function isPlainName(value: unknown): boolean {
-  return typeof value === 'string' && value.length > 0 && value.length <= 255 && !/[/\\\0]/.test(value) && value !== '.' && value !== '..'
+  return typeof value === 'string' && isPlainFileName(value)
 }
 
 function isFolderName(value: unknown): boolean {
@@ -142,26 +210,59 @@ const isRunRecord = shape({
   outcome: oneOf('completed', 'completed-late', 'few-results', 'awaiting-answer', 'awaiting-confirmation', 'stopped', 'failed', 'skipped-still-running', 'skipped-awaiting-customer'),
   scheduledFor: nullable(isMoment), startedAt: nullable(isMoment), summary: text(200),
 })
+const isWebUrl: Check = (value) => typeof value === 'string' && value.length <= 2_100 && value.startsWith('https://')
+const isTable = shape({ name: text(400), columns: list(text(500), 200), rows: list(shape({ line: isCount, cells: list(text(40_000), 200) }), 50_000) })
+const isQuestionItem: Check = (value) => isRecord(value) && Array.isArray(value.options)
+  && text(80)(value.id) && text(200)(value.question) && value.multiSelect === false && value.allowFreeText === true
+  && Object.keys(value).length === 5
+  && list((option) => isRecord(option) && text(40)(option.label) && Object.entries(option).every(([key, entry]) => key === 'label' || (key === 'description' && text(200)(entry)) || (key === 'recommended' && entry === true)), 6)(value.options)
+const isBlockValue = shape({ label: text(100), value: text(100) })
+const isBlock: Check = (value) => {
+  if (!isRecord(value)) return false
+  switch (value.type) {
+    case 'title': return shape({ type: isId, title: text(100), value: nullable(text(100)) })(value)
+    case 'headline': return shape({ type: isId, label: text(100), value: text(100), parts: list(isBlockValue, 10) })(value)
+    case 'bars': return shape({ type: isId, items: list(shape({ label: text(40_000), value: (amount) => typeof amount === 'number' && Number.isFinite(amount), text: text(100) }), 20) })(value)
+    case 'table': return shape({ type: isId, columns: list(text(500), 20), rows: list(list(text(40_000), 20), 500) })(value)
+    case 'exercises': return shape({ type: isId, items: list(text(400), 200) })(value)
+    case 'text': return shape({ type: isId, text: text(4_000) })(value)
+    default: return false
+  }
+}
+const isCustomResult = shape({ kind: oneOf('custom'), blocks: list(isBlock, 20), outputs: list(shape({ fileId: isId, name: isPlainName, path: nullable(isFullPath) }), 5) })
+const isNewsResult = shape({
+  kind: oneOf('news'), date: text(20), checkedCount: isCount,
+  items: list(shape({ itemId: isId, topic: text(40), title: text(200), summary: text(400), quote: text(400), sourceName: text(200), url: isWebUrl, reducedBy: nullable(isId) }), 40),
+})
+const isDraft = shape({
+  revision: isCount, phase: oneOf('writing', 'configuring', 'trying', 'reviewing', 'failed'), request: text(200), needsFolder: oneOf(true, false),
+  failedAt: oneOf(null, 'writing', 'trying'), failureMessage: nullable(text(200)),
+})
+const isNews = shape({ topics: list(text(40), 10), pushed: list(shape({ key: text(80), at: isCount }), 2_000) })
+const isNewsMaterial = shape({ kind: oneOf('news'), date: text(20), articles: list(shape({ url: isWebUrl, title: text(400), text: text(4_000), sourceName: text(200) }), 100) })
+const isMaterial: Check = (value) => isTidyMaterial(value) || isNewsMaterial(value)
+  || shape({ kind: oneOf('custom'), tables: list(isTable, 400), rounds: isCount })(value) || shape({ kind: oneOf('describe') })(value)
 const isTidyMaterial = shape({ kind: oneOf('tidy'), root: isFullPath, files: list(shape({ fileId: isId, name: isPlainName, identity: isIdentity }), tidyLimits.files), remaining: isCount })
 const isRun = shape({
   runId: isId, trigger: oneOf('schedule', 'customer'), scheduledFor: nullable(isMoment), late: oneOf(true, false), startedAt: isMoment,
   phase: oneOf('claimed', 'handed-over', 'answered'), ai: isFamily,
   frozen: nullable(shape({
     messages: list(shape({ role: oneOf('system', 'user', 'assistant'), content: text(40_000) }), 100),
-    material: isTidyMaterial,
+    material: isMaterial,
   })),
-  answer: nullable(text(400_000)),
+  answer: nullable(text(400_000)), model: nullable(text(128)),
+})
+const isJournal = shape({
+  root: isFullPath, startedAt: isCount, claimMark: isCount,
+  moves: list(shape({ fileId: isId, name: isPlainName, folderName: isFolderName, targetName: isPlainName, identity: isIdentity }), tidyLimits.files),
+  createdFolders: list(isFolderName, tidyLimits.folders),
 })
 const isTidy = shape({
   planId: isId, revision: isCount, phase: oneOf('awaiting-confirmation', 'moving', 'moved', 'restoring', 'restored'), root: isFullPath,
   folders: list(shape({ folderId: isId, name: isFolderName }), tidyLimits.folders),
   files: list(shape({ fileId: isId, name: isPlainName, identity: isIdentity, targetFolderId: nullable(isId), reason: nullable(text(120)) }), tidyLimits.files),
   remaining: isCount,
-  journal: nullable(shape({
-    root: isFullPath, startedAt: isCount,
-    moves: list(shape({ fileId: isId, name: isPlainName, folderName: isFolderName, targetName: isPlainName, identity: isIdentity }), tidyLimits.files),
-    createdFolders: list(isFolderName, tidyLimits.folders),
-  })),
+  journal: nullable(isJournal),
   notMoved: list(isProblem, tidyLimits.files), notRestored: list(isProblem, tidyLimits.files),
 })
 const isBot = shape({
@@ -171,7 +272,12 @@ const isBot = shape({
   stopDetail: nullable(text(200)), failures: nullable(shape({ step: text(40), count: isCount })),
   folder: nullable(shape({ folderId: isId, path: isFullPath, allowed: oneOf(true, false) })),
   memories: list(shape({ memoryId: isId, text: text(80) }), 200),
-  run: nullable(isRun), last: nullable(isRunRecord), history: list(isRunRecord, botLimits.history), tidy: nullable(isTidy),
+  run: nullable(isRun), last: nullable(isRunRecord), history: list(isRunRecord, botLimits.history + botLimits.undoPlans), tidy: nullable(isTidy),
+  undo: list(shape({ planId: isId, journal: isJournal, neverMoved: list(isId, tidyLimits.files) }), botLimits.undoPlans),
+  source: nullable(shape({ selected: list(isPlainName, 20), known: list(isPlainName, tidyLimits.entries) })), webAllowed: oneOf(true, false),
+  sites: list(shape({ siteId: isId, name: text(200), url: isWebUrl }), 20), news: nullable(isNews),
+  question: nullable(shape({ requestId: isId, createdAt: isMoment, items: list(isQuestionItem, 1) })),
+  result: nullable((value) => isCustomResult(value) || isNewsResult(value)), draft: nullable(isDraft),
   requests: list(shape({ id: text(80), action: text(200) }), botLimits.requests), removedAt: nullable(isMoment),
 })
 
@@ -185,7 +291,20 @@ export function parseStoredBot(content: string): StoredBot | null {
   }
 }
 
-export function pushHistory(history: readonly CompanionRunRecord[], record: CompanionRunRecord, now: number): readonly CompanionRunRecord[] {
+/** 90 天以前的、100 次以外的不留；还能还原的那几次一直留着，不然客户找不到入口。 */
+export function pushHistory({ history, undo }: Pick<StoredBot, 'history' | 'undo'>, record: CompanionRunRecord, now: number): readonly CompanionRunRecord[] {
   const oldest = now - botLimits.historyDays * 86_400_000
-  return [record, ...history].filter(({ startedAt, scheduledFor }) => Date.parse(startedAt ?? scheduledFor ?? '') >= oldest).slice(0, botLimits.history)
+  const kept = new Set(undo.map(({ planId }) => planId))
+  return [record, ...history].filter(({ runId, startedAt, scheduledFor }, index) => kept.has(runId)
+    || (index < botLimits.history && Date.parse(startedAt ?? scheduledFor ?? '') >= oldest))
+}
+
+/** 搬过、还没全部还原的那一份挪到旁边留着，眼前空出来给下一次。 */
+export function archiveTidy(bot: StoredBot): StoredBot {
+  const { tidy } = bot
+  if (!tidy?.journal || (tidy.phase !== 'moved' && !(tidy.phase === 'restored' && tidy.notRestored.length > 0))) return bot
+  let moves = 0
+  const undo = [{ planId: tidy.planId, journal: tidy.journal, neverMoved: tidy.notMoved.map(({ fileId }) => fileId) }, ...bot.undo]
+    .filter(({ journal }, index) => (moves += journal.moves.length) <= botLimits.undoMoves && index < botLimits.undoPlans)
+  return { ...bot, tidy: null, undo }
 }

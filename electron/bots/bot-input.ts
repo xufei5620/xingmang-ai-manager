@@ -41,6 +41,11 @@ export function readLine(fields: Fields, name: string, maximum: number, subject:
   return text
 }
 
+export function readIds(value: unknown, maximum: number): readonly string[] {
+  if (!Array.isArray(value) || value.length > maximum) throw invalid()
+  return [...new Set(value.map((id) => readId({ id }, 'id')))]
+}
+
 export function readSchedule(value: unknown): CompanionSchedule {
   if (!isAutomationSchedule(value)) throw invalid('请重新选择运行时间')
   return value

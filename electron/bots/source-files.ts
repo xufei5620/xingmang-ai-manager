@@ -7,7 +7,7 @@ import { BotStepError } from './bot-errors'
 import { COMPANION_LIMITS, type CompanionSourceFile } from './contract'
 import { readWordText, readWorkbook } from './office-files'
 import { buildTable, parseDelimited, type DataTable } from './tables'
-import { resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
+import { isPlainFileName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
 
 export const sourceLimits = { fileBytes: 10 * 1024 * 1024, totalBytes: 30 * 1024 * 1024, listed: 200, textLength: 80_000 } as const
 
@@ -28,8 +28,8 @@ function describeUnsupported(extension: string, size: number): string | null {
   return size > sourceLimits.fileBytes ? '超过 10 MB' : null
 }
 
-/** 只看这一层有哪些文件，不打开。 */
-export async function listSourceFiles(folder: string, context: FolderGuardContext, selected: ReadonlySet<string>): Promise<readonly CompanionSourceFile[]> {
+/** 只看这一层有哪些文件，不打开。勾过的排最前，再是能读的。 */
+export async function listSourceFiles(folder: string, context: FolderGuardContext, selected: ReadonlySet<string> = new Set()): Promise<readonly CompanionSourceFile[]> {
   const resolved = resolveTidyFolder(folder, context)
   let entries: fs.Dirent[]
   try {
@@ -38,15 +38,13 @@ export async function listSourceFiles(folder: string, context: FolderGuardContex
     if (error instanceof DirectoryEntryLimitError) throw new BotStepError('folder-not-allowed', '读取文件夹', '文件夹里的文件太多，请选择小一些的文件夹')
     throw new BotStepError('folder-unavailable', '读取文件夹', '无法读取这个文件夹')
   }
-  const files = await Promise.all(entries.filter((entry) => entry.isFile() && !entry.name.startsWith('.') && !entry.name.startsWith('~$')).map(async ({ name }): Promise<CompanionSourceFile | null> => {
+  const files = await Promise.all(entries.filter((entry) => entry.isFile() && isPlainFileName(entry.name) && !entry.name.startsWith('.') && !entry.name.startsWith('~$')).map(async ({ name }): Promise<CompanionSourceFile | null> => {
     const stats = await fs.promises.lstat(path.join(resolved, name)).catch(() => null)
     if (!stats?.isFile() || stats.nlink !== 1) return null
     return { fileId: sourceFileId(name), name, sizeBytes: stats.size, selected: selected.has(name), unsupportedReason: describeUnsupported(path.extname(name).toLowerCase(), stats.size) }
   }))
-  // 能读的排前面，勾过的一定列出来。
   return files.filter((file) => file !== null)
     .sort((first, second) => Number(second.selected) - Number(first.selected) || Number(first.unsupportedReason !== null) - Number(second.unsupportedReason !== null) || first.name.localeCompare(second.name, 'zh-CN'))
-    .slice(0, sourceLimits.listed)
 }
 
 function decodeText(data: Buffer): string {

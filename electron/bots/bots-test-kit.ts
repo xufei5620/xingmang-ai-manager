@@ -72,11 +72,12 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
   const requests: UnattendedModelRequest[] = []
   const logs: string[] = []
   const opened: string[] = []
+  const printed: string[] = []
   const accountListeners = new Set<() => void>()
   let account: BotAccount | null = null
   let revision = 0
   const kit = {
-    home: customerHome, downloads, clock, storage, requests, logs, opened,
+    home: customerHome, downloads, clock, storage, requests, logs, opened, printed,
     userData: path.join(home, 'data'),
     elevated: false,
     chosen: null as string | null,
@@ -113,11 +114,15 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
           accountListeners.add(listener)
           return () => { accountListeners.delete(listener) }
         },
-        folders: { platform: 'linux', home: customerHome, userData: kit.userData, ...(process.platform === 'win32' ? { platform: 'win32' } : {}) },
+        folders: { platform: 'linux', home: customerHome, ownFolders: [kit.userData], ...(process.platform === 'win32' ? { platform: 'win32' } : {}) },
         places: { downloads, desktop: path.join(customerHome, 'Desktop') },
         isElevated: () => kit.elevated,
         chooseFolder: async () => kit.chosen,
         openPath: async (target) => { opened.push(target) },
+        openExternal: async (url) => { opened.push(url) },
+        printHtml: async (html) => { printed.push(html) },
+        documents: path.join(customerHome, 'Documents'),
+        web: { collect: async () => [], readPage: async () => { throw new Error('没有网') } },
         startsWithComputer: () => true,
         now: clock.now,
         timers: { setTimer: clock.setTimer, startDelay: () => 0 },

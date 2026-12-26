@@ -4,8 +4,8 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { describeForbiddenFolder, folderDisplayName, listTidyFiles, normalizeFolderName, type FolderGuardContext } from './tidy-folder'
 
-const windows: FolderGuardContext = { platform: 'win32', home: 'C:\\Users\\li', userData: 'C:\\Users\\li\\AppData\\Roaming\\xingmang' }
-const mac: FolderGuardContext = { platform: 'darwin', home: '/Users/li', userData: '/Users/li/Library/Application Support/xingmang' }
+const windows: FolderGuardContext = { platform: 'win32', home: 'C:\\Users\\li', ownFolders: ['C:\\Users\\li\\AppData\\Roaming\\xingmang'] }
+const mac: FolderGuardContext = { platform: 'darwin', home: '/Users/li', ownFolders: ['/Users/li/Library/Application Support/xingmang'] }
 
 describe('describeForbiddenFolder', () => {
   it.each(['C:\\Users\\li\\Downloads', 'C:\\Users\\li\\Desktop', 'C:\\Users\\li\\Documents', 'D:\\店里\\销售表', 'C:\\Users\\li\\Documents\\合同'])('allows %s', (folder) => {
@@ -24,7 +24,7 @@ describe('describeForbiddenFolder', () => {
   })
 
   it('refuses a folder that contains or sits inside our own data', () => {
-    const context = { ...windows, userData: 'D:\\apps\\xingmang' }
+    const context = { ...windows, ownFolders: ['D:\\apps\\xingmang'] }
     expect(describeForbiddenFolder('D:\\apps', context)).not.toBeNull()
     expect(describeForbiddenFolder('D:\\apps\\xingmang\\companions', context)).not.toBeNull()
     expect(describeForbiddenFolder('D:\\apps2', context)).toBeNull()
@@ -50,7 +50,7 @@ describe('listTidyFiles', () => {
   let home: string
   let folder: string
   const old = new Date('2026-12-01T00:00:00Z')
-  const context = (): FolderGuardContext => ({ platform: process.platform, home, userData: path.join(home, 'data') })
+  const context = (): FolderGuardContext => ({ platform: process.platform, home, ownFolders: [path.join(home, 'data')] })
   const later = () => Date.now() + 3_600_000
 
   beforeEach(() => {

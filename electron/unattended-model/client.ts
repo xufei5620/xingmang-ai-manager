@@ -22,20 +22,25 @@ export class UnattendedModelError extends Error {
   readonly kind: UnattendedModelFailureKind
   readonly reason: UnattendedModelFailureReason
 
-  constructor(kind: UnattendedModelFailureKind, reason: UnattendedModelFailureReason, message: string) {
-    super(message)
+  constructor(kind: UnattendedModelFailureKind, reason: UnattendedModelFailureReason, message: string, options?: ErrorOptions) {
+    super(message, options)
     this.name = 'UnattendedModelError'
     this.kind = kind
     this.reason = reason
   }
 }
 
+export interface ModelTarget {
+  readonly group: string
+  readonly model: string
+}
+
 export interface UnattendedModelRequest {
   readonly family: ModelFamily
   readonly messages: readonly AiChatMessage[]
   readonly signal: AbortSignal
-  /** 请求真正发出去之前等它做完，抛错就不发。在这里把「已交出」写进硬盘。 */
-  onHandedOver(): Promise<void>
+  /** 请求真正发出去之前等它做完，抛错就不发。在这里把「已交出」和用的型号、分组写进硬盘。 */
+  onHandedOver(target: ModelTarget): Promise<void>
 }
 
 export interface UnattendedModelClient {
@@ -51,11 +56,18 @@ export interface UnattendedModelClientOptions {
   readonly listModels: (group: string) => Promise<readonly string[]>
   readonly loadGroupHints?: () => Promise<AccountGroupHints | null>
   readonly siteId?: () => string | undefined
-  /** 当前登录的账号和代次，没登录是 null。代次一变，旧请求的结果作废。 */
-  readonly currentAccount: () => { readonly userId: number; readonly revision: number } | null
+  /**
+   * 当前登录的账号，没登录是 null。epoch 换了人才加一（换到别人再换回来也加），旧请求的结果随之作废；
+   * 同一个人重新登录、续期、输错一次密码都不加，正在等的回答还要用。不要直接传登录代次。
+   */
+  readonly currentAccount: () => { readonly userId: number; readonly epoch: number } | null
   readonly now?: () => number
 }
 
+/** 没人看着的请求自己的字数上限。不能比聊天那一层大，client.test.ts 钉住。 */
+export const unattendedModelLimits = { messages: 100, messageLength: 40_000, totalLength: 120_000 } as const
+
+const unreadReason = '暂时没读到，请重试'
 const firstCharacterTimeoutMs = 180_000
 const catalogLifetimeMs = 10 * 60_000
 
@@ -63,9 +75,9 @@ interface Catalog {
   readonly key: string
   readonly loadedAt: number
   readonly found: Promise<{
-    readonly targets: ReadonlyMap<ModelFamily, { readonly group: string; readonly model: string }>
-    /** 有分组没读出来时是 false。 */
-    readonly complete: boolean
+    readonly targets: ReadonlyMap<ModelFamily, ModelTarget>
+    /** 该用的那个分组没读出来的几家。 */
+    readonly unread: ReadonlySet<ModelFamily>
   }>
 }
 
@@ -75,27 +87,29 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
 
   async function findTargets() {
     const [groups, hints] = await Promise.all([options.listGroups(), options.loadGroupHints?.().catch(() => null) ?? null])
-    let complete = true
-    const listed = new Map<string, Promise<readonly string[]>>()
-    function modelsOf(group: string): Promise<readonly string[]> {
-      // 一个分组读不出来，不连累别的分组。
-      const models = listed.get(group) ?? options.listModels(group).catch(() => {
-        complete = false
-        return []
-      })
+    const unread = new Set<ModelFamily>()
+    const listed = new Map<string, Promise<readonly string[] | null>>()
+    function modelsOf(group: string): Promise<readonly string[] | null> {
+      const models = listed.get(group) ?? options.listModels(group).catch(() => null)
       listed.set(group, models)
       return models
     }
-    const targets = new Map<ModelFamily, { group: string; model: string }>()
+    const targets = new Map<ModelFamily, ModelTarget>()
     for (const family of modelFamilies) {
       for (const group of orderFamilyGroups(groups, family, options.siteId?.(), hints)) {
-        const model = pickFamilyModel(await modelsOf(group), family)
+        const models = await modelsOf(group)
+        // 没读到就停在这里。换到下一个分组去发，价格可能不一样，客户不知道。
+        if (models === null) {
+          unread.add(family)
+          break
+        }
+        const model = pickFamilyModel(models, family)
         if (!model) continue
         targets.set(family, { group, model })
         break
       }
     }
-    return { targets, complete }
+    return { targets, unread }
   }
 
   function requireAccount() {
@@ -105,24 +119,24 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
   }
 
   async function loadTargets() {
-    const { userId, revision } = requireAccount()
-    const key = `${userId}:${revision}`
-    if (catalog?.key === key && now() - catalog.loadedAt < catalogLifetimeMs) return (await catalog.found).targets
+    const { userId, epoch } = requireAccount()
+    const key = `${userId}:${epoch}`
+    if (catalog?.key === key && now() - catalog.loadedAt < catalogLifetimeMs) return catalog.found
     const loading: Catalog = { key, loadedAt: now(), found: findTargets() }
     catalog = loading
     loading.found.then(
-      // 有分组没读出来，或者一家都没有，都不记着，下次再问。
-      ({ targets, complete }) => { if ((!complete || targets.size === 0) && catalog === loading) catalog = null },
+      // 有该用的分组没读出来，或者一家都没有，都不记着，下次再问。
+      ({ targets, unread }) => { if ((unread.size > 0 || targets.size === 0) && catalog === loading) catalog = null },
       () => { if (catalog === loading) catalog = null },
     )
-    return (await loading.found).targets
+    return loading.found
   }
 
   async function listOptions(): Promise<readonly ModelFamilyOption[]> {
-    const targets = await loadTargets()
+    const { targets, unread } = await loadTargets()
     return modelFamilies.map((family) => {
       const available = targets.has(family)
-      return { family, displayName: modelFamilyName(family), available, unavailableReason: available ? null : '暂未开放' }
+      return { family, displayName: modelFamilyName(family), available, unavailableReason: available ? null : unread.has(family) ? unreadReason : '暂未开放' }
     })
   }
 
@@ -130,18 +144,24 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     const account = requireAccount()
     function isCurrent(): boolean {
       const current = options.currentAccount()
-      return current?.userId === account.userId && current.revision === account.revision
+      return current?.userId === account.userId && current.epoch === account.epoch
     }
-    let target: { group: string; model: string } | undefined
+    if (messages.length > unattendedModelLimits.messages || messages.some(({ content }) => content.length > unattendedModelLimits.messageLength)
+      || messages.reduce((total, { content }) => total + content.length, 0) > unattendedModelLimits.totalLength) {
+      throw new UnattendedModelError('not-sent', 'other', '材料过长，请减少')
+    }
+    let found: Awaited<ReturnType<typeof loadTargets>>
     try {
-      target = (await loadTargets()).get(family)
+      found = await loadTargets()
     } catch {
       throw new UnattendedModelError('not-sent', 'other', '暂时无法连接 AI 服务，请稍后重试')
     }
+    if (found.unread.has(family)) throw new UnattendedModelError('not-sent', 'other', unreadReason)
+    const target = found.targets.get(family)
     if (!target) throw new UnattendedModelError('not-sent', 'unavailable', `当前账号暂时无法使用 ${modelFamilyName(family)}`)
     if (signal.aborted || !isCurrent()) throw new UnattendedModelError('not-sent', 'canceled', '已停止')
     let handedOver = false
-    let unsaved = false
+    let saveFailure: { readonly cause: unknown } | null = null
     try {
       const answer = await options.chat.completeOnce({
         expectedUserId: account.userId,
@@ -153,24 +173,25 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
         async beforeSend() {
           if (!isCurrent()) throw new Error('账号已切换')
           try {
-            await onHandedOver()
+            await onHandedOver(target)
           } catch (error) {
-            unsaved = true
+            saveFailure = { cause: error }
             throw error
           }
           if (!isCurrent()) throw new Error('账号已切换')
-          handedOver = true
         },
-        billing: { onRelayDispatch(sent) { if (!sent) handedOver = false } },
+        // 真的往外发的那一刻才算交出。写硬盘的时候客户点了停止，这里不会响。
+        billing: { onRelayDispatch(sent) { handedOver = sent } },
       })
       if (!isCurrent()) throw new UnattendedModelError('unknown', 'canceled', '已停止')
+      if (answer.trim() === '') throw new UnattendedModelError('unknown', 'other', 'AI 没有给出回答')
       return answer
     } catch (error) {
       if (error instanceof UnattendedModelError) throw error
       const rejected = error instanceof AiChatOnceError && (error.answered || error.quota === 'balance')
       const kind = !handedOver ? 'not-sent' : rejected ? 'rejected' : 'unknown'
       if (signal.aborted || !isCurrent()) throw new UnattendedModelError(kind, 'canceled', '已停止')
-      if (unsaved) throw new UnattendedModelError('not-sent', 'other', '没能保存，任务没有开始')
+      if (saveFailure) throw new UnattendedModelError('not-sent', 'other', '无法保存运行记录，本次未发送', saveFailure)
       if (error instanceof AiAnswerCutOffError) throw new UnattendedModelError('unknown', 'other', 'AI 的回答不完整')
       if (!(error instanceof AiChatOnceError)) throw new UnattendedModelError(kind, 'other', '暂时无法完成，请稍后重试')
       if (error.code === 'model-unavailable') catalog = null

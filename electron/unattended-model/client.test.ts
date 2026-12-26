@@ -1,18 +1,20 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createAiChatService } from '../ai-chat-service'
-import { createUnattendedModelClient, type UnattendedModelRequest } from './client'
+import { AI_CHAT_LIMITS } from '../ai-chat-protocol'
+import { createUnattendedModelClient, unattendedModelLimits, type UnattendedModelRequest } from './client'
 
 const models: Record<string, string[]> = { 'claude-group': ['claude-sonnet-5'], 'codex-group': ['gpt-6.1-sol'], other: ['deepseek-flash'] }
 const sse = (text: string) => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
 
-function setup(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Response>) {
-  let account: { userId: number; revision: number } | null = { userId: 7, revision: 1 }
+function setup(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Response>, backend?: 'sub2api') {
+  let account: { userId: number; epoch: number } | null = { userId: 7, epoch: 1 }
   const fetch = vi.fn(fetchImpl)
   const listGroups = vi.fn(async () => Object.keys(models).map((name) => ({ name })))
   const listModels = vi.fn(async (group: string) => models[group] ?? [])
   const chat = createAiChatService({
     credentialCoordinator: { resolveCredential: async (group) => ({ userId: 7, group, models: models[group] ?? [], keyCreated: false, apiKey: 'fake', keyId: 1, keyName: 'k' }) },
     fetchImpl: fetch,
+    ...(backend && { backend }),
     emit: () => undefined,
   })
   const client = createUnattendedModelClient({ chat, listGroups, listModels, currentAccount: () => account })
@@ -43,24 +45,60 @@ describe('unattended model client', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
-  it('asks again next time when one group could not be read', async () => {
-    const { client, listModels } = setup(async () => sse(''))
+  it('never falls through to another group when the usual one could not be read', async () => {
+    const { client, listModels, fetch } = setup(async () => sse('好'))
     listModels.mockRejectedValueOnce(new Error('offline'))
-    expect((await client.listOptions()).filter(({ available }) => available)).toHaveLength(2)
+    const options = await client.listOptions()
+    expect(options.filter(({ available }) => available).length).toBeLessThan(3)
+    expect(options.some(({ unavailableReason }) => unavailableReason === '暂时没读到，请重试')).toBe(true)
     expect((await client.listOptions()).filter(({ available }) => available)).toHaveLength(3)
+    const unread = setup(async () => sse('好'))
+    unread.listModels.mockRejectedValue(new Error('offline'))
+    await expect(unread.client.complete(request())).rejects.toMatchObject({ kind: 'not-sent', message: '暂时没读到，请重试' })
+    expect(unread.fetch).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('refuses material over its own limit before asking anything', async () => {
+    expect(unattendedModelLimits.messageLength).toBeLessThanOrEqual(AI_CHAT_LIMITS.messageLength)
+    expect(unattendedModelLimits.totalLength).toBeLessThanOrEqual(AI_CHAT_LIMITS.totalMessageLength)
+    expect(unattendedModelLimits.messages).toBeLessThanOrEqual(AI_CHAT_LIMITS.messageCount)
+    const { client, fetch, listGroups } = setup(async () => sse('好'))
+    for (const messages of [[{ role: 'user' as const, content: '长'.repeat(40_001) }], Array.from({ length: 4 }, () => ({ role: 'user' as const, content: '长'.repeat(30_001) }))]) {
+      await expect(client.complete(request({ messages }))).rejects.toMatchObject({ kind: 'not-sent', message: '材料过长，请减少' })
+    }
+    expect(listGroups).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('does not call an empty answer a success', async () => {
+    const { client } = setup(async () => new Response('data: {"choices":[{"delta":{"tool_calls":[{"index":0}]},"finish_reason":"tool_calls"}]}\n\n', { headers: { 'content-type': 'text/event-stream' } }))
+    await expect(client.complete(request())).rejects.toMatchObject({ kind: 'unknown', message: 'AI 没有给出回答' })
+  })
+
+  it('reports not sent when the customer stops while the hand-over is being written', async () => {
+    const controller = new AbortController()
+    const { client, fetch } = setup(async () => sse('好'))
+    await expect(client.complete(request({ signal: controller.signal, onHandedOver: async () => controller.abort() }))).rejects.toMatchObject({ kind: 'not-sent', reason: 'canceled' })
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('recognises a low balance that arrives inside a started stream', async () => {
+    const { client } = setup(async () => new Response(`data: ${JSON.stringify({ error: { type: 'billing_error', message: 'Insufficient balance' } })}\n\n`, { headers: { 'content-type': 'text/event-stream' } }), 'sub2api')
+    await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason: 'insufficient-balance' })
   })
 
   it('does not send when the hand-over could not be written down', async () => {
     const { client, fetch } = setup(async () => sse('好'))
-    await expect(client.complete(request({ onHandedOver: async () => { throw new Error('disk full') } }))).rejects.toMatchObject({ kind: 'not-sent', message: '没能保存，任务没有开始' })
+    await expect(client.complete(request({ onHandedOver: async () => { throw new Error('disk full') } }))).rejects.toMatchObject({ kind: 'not-sent', message: '无法保存运行记录，本次未发送', cause: { message: 'disk full' } })
     expect(fetch).not.toHaveBeenCalled()
   })
 
   it('writes the hand-over before the request leaves', async () => {
     const order: string[] = []
     const { client } = setup(async () => { order.push('sent'); return sse('好') })
-    await client.complete(request({ onHandedOver: async () => { order.push('written') } }))
-    expect(order).toEqual(['written', 'sent'])
+    await client.complete(request({ onHandedOver: async ({ group, model }) => { order.push(`${group}/${model}`) } }))
+    expect(order).toEqual(['other/deepseek-flash', 'sent'])
   })
 
   it('tells a refusal, a lost answer and a low balance apart, and never sends again', async () => {
@@ -106,8 +144,8 @@ describe('unattended model client', () => {
 
   it('drops an answer that arrives after switching account and back', async () => {
     const context = setup(async () => {
-      context.setAccount({ userId: 8, revision: 2 })
-      context.setAccount({ userId: 7, revision: 3 })
+      context.setAccount({ userId: 8, epoch: 2 })
+      context.setAccount({ userId: 7, epoch: 3 })
       return sse('旧账号的回答')
     })
     await expect(context.client.complete(request())).rejects.toMatchObject({ kind: 'unknown', reason: 'canceled' })
