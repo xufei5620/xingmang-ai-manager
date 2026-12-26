@@ -1,18 +1,21 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import type { GroupChatFolderPort, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
-import type { GroupChatMemberOption, GroupChatPendingResponse } from './types'
+import type { ChatMessageAttachmentInput } from '../native-chat/types'
+import type { GroupChatConversationInput, GroupChatFolderPort, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
+import type { GroupChatLease, GroupChatMemberOption, GroupChatPendingResponse } from './types'
 
 /** 假的三家 AI：不连网、不花钱，什么时候出字、做完、断掉都由用例说了算。 */
 
 type EventBody<TEvent> = TEvent extends unknown ? Omit<TEvent, 'conversationId' | 'turnId'> : never
 
 export interface FakeSend {
+  readonly lease: GroupChatLease
   readonly providerId: string
   readonly conversationId: string
   readonly clientRequestId: string
   readonly text: string
   readonly turnId: string
+  readonly attachments: readonly ChatMessageAttachmentInput[]
 }
 
 export class FakeGroupChatPort implements GroupChatPort {
@@ -44,28 +47,31 @@ export class FakeGroupChatPort implements GroupChatPort {
     return { conversationId }
   }
 
-  async send(input: { conversationId: string; clientRequestId: string; text: string }): Promise<GroupChatSendOutcome> {
+  async send(input: GroupChatConversationInput & { clientRequestId: string; text: string; attachments: readonly ChatMessageAttachmentInput[] }): Promise<GroupChatSendOutcome> {
     const send = {
+      lease: input.lease,
       providerId: input.conversationId.replace(/-\d+$/, ''),
       conversationId: input.conversationId,
       clientRequestId: input.clientRequestId,
       text: input.text,
       turnId: `turn-${this.sends.length + 1}`,
+      attachments: input.attachments,
     }
     this.sends.push(send)
     return this.outcome ? this.outcome(send) : { status: 'accepted', turnId: send.turnId }
   }
 
-  async stop({ conversationId }: { conversationId: string }): Promise<void> {
+  async stop({ conversationId }: { conversationId: string }): Promise<{ closed: boolean }> {
     this.stops.push(conversationId)
     if (this.confirmStops) this.emit(this.last(conversationId.replace(/-\d+$/, '')), { type: 'stopped', hasProgress: true })
+    return { closed: this.confirmStops }
   }
 
   async respond({ response }: { response: GroupChatPendingResponse }): Promise<void> {
     this.responses.push(response)
   }
 
-  async readAnswer(conversationId: string): Promise<string | null> {
+  async readAnswer({ conversationId }: GroupChatConversationInput): Promise<string | null> {
     return this.storedAnswers.get(conversationId) ?? null
   }
 

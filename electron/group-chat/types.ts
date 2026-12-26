@@ -154,6 +154,8 @@ export interface GroupChatView {
   readonly members: readonly GroupChatMemberView[]
   /** 现在写在项目里的是哪一版。撤销以后回到再上一次写入的，没有就是 null。 */
   readonly adoption: GroupChatAdoptionView | null
+  /** 写入到一半没成、还没能恢复原样的文件。不空时不能写入和删除，界面给「重试」，调 undoAdoption。 */
+  readonly unrestoredFiles: readonly string[]
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -280,6 +282,8 @@ export interface GroupChatUndoResult {
   readonly restored: number
   /** 写入以后又被改过，没动。 */
   readonly kept: readonly string[]
+  /** 正被占用这类原因，这次没弄成。不空时这一版还算采用着，可以再撤销一次。 */
+  readonly blocked: readonly string[]
   readonly group: GroupChatView
 }
 

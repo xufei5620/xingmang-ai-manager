@@ -46,6 +46,7 @@ export function createMockGroupChatView(overrides: Partial<GroupChatView> = {}):
     presentation: 'versions',
     members: ['dsh', 'codex', 'claude'].map((providerId) => createMockGroupChatMember(providerId)),
     adoption: null,
+    unrestoredFiles: [],
     createdAt,
     updatedAt: createdAt,
     ...overrides,

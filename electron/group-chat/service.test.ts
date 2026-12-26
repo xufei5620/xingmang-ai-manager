@@ -155,8 +155,93 @@ describe('sending to several AIs at once', () => {
     const stuck = await untilStates(group.groupId, { codex: 'interrupted' })
     expect(stuck.members[0]).toMatchObject({ hasProgress: true, failure: { code: 'SEND_UNCONFIRMED' } })
     expect(port.sends).toHaveLength(1)
+    expect(port.stops).toHaveLength(1)
+  })
+
+  it('keeps counting an unclear send as working until the tool has really stopped', async () => {
+    port.outcome = () => ({ status: 'unknown' })
+    port.confirmStops = false
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'] })))
+    await vi.waitFor(async () => expect((await view(groupId)).members[0].stopUnconfirmed).toBe(true))
+    expect(service.runningCount()).toBe(1)
+    expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
+    expect(await service.deleteGroup({ groupId })).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
+    port.confirmStops = true
+    expect(data(await service.stop({ groupId })).stopped).toEqual(['codex'])
+    expect(port.stops).toHaveLength(2)
+    expect(service.runningCount()).toBe(0)
+  })
+
+  it('keeps what an unclear send turns out to have made', async () => {
+    port.outcome = () => ({ status: 'unknown' })
+    port.confirmStops = false
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'] })))
+    await vi.waitFor(async () => expect((await view(groupId)).members[0].stopUnconfirmed).toBe(true))
     port.finish('codex', { a: '1' })
-    await untilStates(group.groupId, { codex: 'ready' })
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].versions).toHaveLength(1)
+  })
+
+  it('does not take late messages of an earlier turn for the new one', async () => {
+    port.outcome = () => ({ status: 'unknown' })
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], folder: { kind: 'none' } })))
+    await untilStates(groupId, { codex: 'interrupted' })
+    const late = port.last('codex')
+    port.outcome = async (send) => {
+      port.emit(late, { type: 'text', delta: '旧的' })
+      port.emit(late, { type: 'completed', answer: '旧的' })
+      return { status: 'accepted', turnId: send.turnId }
+    }
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', {}, '新的')
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].answer).toBe('新的')
+  })
+
+  it('gives a follow-up the first words and files when they never arrived', async () => {
+    port.outcome = () => ({ status: 'rejected', failure: { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足', retryable: true } })
+    const photo = { attachmentId: 'photo-1', name: '花.jpg', kind: 'image', sizeBytes: 9 }
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], attachments: [photo] })))
+    await untilStates(groupId, { codex: 'failed' })
+    port.outcome = null
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '改成蓝色', providerIds: ['codex'] }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('codex').text).toBe('为花店制作官网\n\n补充要求：\n改成蓝色')
+    expect(port.last('codex').attachments).toEqual([photo])
+  })
+
+  it('never sends under another login, even before it is told about the change', async () => {
+    const other: GroupChatLease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    port.beforeOpen = async () => { lease = other }
+    data(await service.start(startInput({ providerIds: ['codex'] })))
+    await vi.waitFor(() => expect(port.folders.size).toBe(1))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(port.sends).toEqual([])
+  })
+
+  it.each(['creating', 'preparing', 'recording'])('never sends when the login changes while %s', async (moment) => {
+    folders.add('shop', { a: 'x' })
+    const rename = fs.promises.rename
+    let writes = 0
+    const change = () => { lease = { siteId: 'xm', userId: 7, sessionRevision: 2 } }
+    const renaming = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to)
+      if (!String(to).endsWith('group.json')) return
+      writes += 1
+      if ((moment === 'creating' && writes === 1) || (moment === 'recording' && port.folders.size === 1)) change()
+    })
+    const copying = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to, mode) => {
+      if (moment === 'preparing') change()
+      fs.copyFileSync(from, to, mode)
+    })
+    try {
+      await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] }))
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(lease?.sessionRevision).toBe(2)
+      expect(port.sends).toEqual([])
+    } finally {
+      renaming.mockRestore()
+      copying.mockRestore()
+    }
   })
 
   it('refuses an AI that is not installed before creating anything', async () => {
@@ -348,6 +433,19 @@ describe('versions', () => {
     expect(fs.readFileSync(path.join(port.workFolder('grok'), 'index.html'), 'utf8')).toBe('old')
   })
 
+  it('saves a finished result again without paying for another turn', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const copy = fs.promises.copyFile
+    const full = vi.spyOn(fs.promises, 'copyFile').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    port.finish('codex', { a: '1' })
+    await untilStates(groupId, { codex: 'failed' })
+    full.mockRestore()
+    expect(fs.promises.copyFile).toBe(copy)
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].versions).toHaveLength(1)
+    expect(port.sends).toHaveLength(1)
+  })
+
   it('refuses a follow-up to an AI that is still working', async () => {
     const { groupId } = await startRunning()
     expect(await service.followUp({ groupId, clientRequestId: nextRequest(), text: 'x', providerIds: ['codex'] })).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
@@ -437,8 +535,8 @@ describe('writing a version into the project', () => {
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 
-  it('puts files back after losing power halfway', async () => {
-    const { groupId, page } = await twoVersions()
+  async function powerCut() {
+    const { project, groupId, page } = await twoVersions()
     data(await adoptVersion(groupId, 'codex'))
     const groupRoot = path.join(root, 'data', 'xm-7', groupId)
     const record = JSON.parse(fs.readFileSync(path.join(groupRoot, 'group.json'), 'utf8'))
@@ -446,8 +544,55 @@ describe('writing a version into the project', () => {
     fs.writeFileSync(path.join(groupRoot, 'group.json'), JSON.stringify({ ...record, pendingAdoption: adoption, adoptions: [] }))
     const journalFile = path.join(groupRoot, 'adoptions', adoption.adoptionId, 'journal.json')
     fs.writeFileSync(journalFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(journalFile, 'utf8')), phase: 'applying' }))
+    return { project, groupId, page, groupRoot }
+  }
+
+  it('puts files back after losing power halfway', async () => {
+    const { groupId, page } = await powerCut()
     service = createService()
     expect((await view(groupId)).adoption).toBeNull()
+    await vi.waitFor(() => expect(fs.readFileSync(page, 'utf8')).toBe('old'))
+  })
+
+  it('keeps the only backup until everything is back', async () => {
+    const { project, groupId, page, groupRoot } = await powerCut()
+    const away = `${project}-unplugged`
+    fs.renameSync(project, away)
+    service = createService()
+    await vi.waitFor(async () => expect((await view(groupId)).unrestoredFiles).toEqual(['index.html']))
+    expect((await service.deleteGroup({ groupId })).ok).toBe(false)
+    expect((await service.undoAdoption({ groupId })).ok).toBe(false)
+    expect(fs.existsSync(path.join(groupRoot, 'adoptions'))).toBe(true)
+    fs.renameSync(away, project)
+    const real = fs.promises.rename
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === page) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      return real(from, to)
+    })
+    try {
+      const preview = await service.previewAdoption({ groupId, providerId: 'claude', version: 1 })
+      if (preview.ok) expect((await service.adopt({ previewId: preview.data.previewId })).ok).toBe(false)
+      expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+      expect((await view(groupId)).unrestoredFiles).toEqual(['index.html'])
+    } finally {
+      busy.mockRestore()
+    }
+    expect(data(await service.undoAdoption({ groupId })).group).toMatchObject({ unrestoredFiles: [], adoption: null })
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    data(await service.deleteGroup({ groupId }))
+  })
+
+  it('can undo again after a file was in use', async () => {
+    const { groupId, page } = await twoVersions()
+    data(await adoptVersion(groupId, 'codex'))
+    const rename = fs.promises.rename
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === page) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      return rename(from, to)
+    })
+    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ blocked: ['index.html'], group: { adoption: { providerId: 'codex' } } })
+    busy.mockRestore()
+    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ blocked: [], group: { adoption: null } })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 })

@@ -110,7 +110,7 @@ function isPresent(filePath: string): boolean {
 function findCopyPath(root: string, relativePath: string, displayName: string, taken: ReadonlySet<string>): string {
   for (let index = 1; ; index += 1) {
     const candidate = buildCopyPath(relativePath, displayName, index)
-    if (!taken.has(candidate) && !isPresent(resolveInside(root, candidate))) return candidate
+    if (!taken.has(foldName(candidate)) && !isPresent(resolveInside(root, candidate))) return candidate
   }
 }
 
@@ -125,7 +125,8 @@ export async function planAdoption(input: {
   const writes: AdoptionWrite[] = []
   const conflicts: Array<GroupChatConflict & { file: FileEntry; before: Fingerprint }> = []
   const deletions: Array<GroupChatDeletion & { before: string }> = []
-  const copyNames = new Set<string>()
+  // 这一版自己也可能带着同样的名字，要写进去的位置都先占上。
+  const takenNames = new Set([...version.keys()].map(foldName))
   const names = [...new Set([...base.keys(), ...version.keys(), ...Object.keys(ledger.written)])].sort()
   for (const name of names) {
     const file = version.get(name)
@@ -138,8 +139,8 @@ export async function planAdoption(input: {
     if (verdict === 'write' && file) {
       writes.push({ path: name, file, before: target })
     } else if (verdict === 'conflict' && file) {
-      const copyName = findCopyPath(targetRoot, name, input.displayName, copyNames)
-      copyNames.add(copyName)
+      const copyName = findCopyPath(targetRoot, name, input.displayName, takenNames)
+      takenNames.add(foldName(copyName))
       conflicts.push({
         relativePath: name,
         reason: target === null ? 'removed' : baseDigest === null && written === undefined ? 'exists' : 'edited',
@@ -152,7 +153,27 @@ export async function planAdoption(input: {
       deletions.push({ relativePath: name, editedByCustomer: verdict === 'delete-edited', before: target })
     }
   }
-  return { writes, conflicts, deletions }
+  return { writes, conflicts, deletions: deletions.filter(({ relativePath }) => !isKeptUnderAnotherName(targetRoot, relativePath, version)) }
+}
+
+/**
+ * Windows and macOS usually ignore case, and macOS also ignores how accents are composed. Renaming
+ * Readme.md to readme.md then shows up as one new and one deleted file although only one exists on
+ * disk, so deleting the "old" one would delete the only copy.
+ */
+function isKeptUnderAnotherName(root: string, name: string, version: FileIndex): boolean {
+  const folded = foldName(name)
+  const identity = readIdentity(resolveInside(root, name))
+  return identity !== null && [...version.keys()].some((kept) => kept !== name && foldName(kept) === folded && readIdentity(resolveInside(root, kept)) === identity)
+}
+
+function foldName(name: string): string {
+  return name.normalize('NFC').toLowerCase()
+}
+
+function readIdentity(filePath: string): string | null {
+  const stats = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false })
+  return stats ? `${stats.dev}/${stats.ino}` : null
 }
 
 type JournalPhase = 'applying' | 'applied' | 'reverted' | 'undone'
@@ -290,20 +311,34 @@ function backupPath(adoptionRoot: string, name: string): string {
 
 interface RevertResult {
   readonly restored: number
-  readonly kept: readonly string[]
+  /** 写入以后客户又改过，不去动它，这件事就算完了。 */
+  readonly changed: readonly string[]
+  /** 正被占用、文件夹不在、没有权限，这次没弄成。备份还在，以后要再试。 */
+  readonly blocked: readonly string[]
 }
 
-/** 倒着退回去。写入以后又变过的不动，列出来。 */
-async function revertOperations(adoptionRoot: string, journal: AdoptionJournal): Promise<RevertResult> {
-  const { targetRoot, operations } = journal
-  const kept: string[] = []
+function isDirectory(directory: string): boolean {
+  try {
+    return fs.lstatSync(directory).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/** 倒着退回去。退过的再退一遍也不要紧，所以没弄成的可以整套再来。 */
+async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, operations = journal.operations): Promise<RevertResult> {
+  const { targetRoot } = journal
+  // 移动硬盘没插、网盘没挂上时，里面的文件看着都像没有，不能当成已经退好了。
+  if (!isDirectory(targetRoot)) return { restored: 0, changed: [], blocked: operations.map((operation) => operation.path) }
+  const changed: string[] = []
+  const blocked: string[] = []
   let restored = 0
   for (const operation of [...operations].reverse()) {
     try {
       const { digest: now } = await fingerprint(targetRoot, operation.path)
       if (now === operation.before) continue
       if (now !== operation.after) {
-        kept.push(operation.path)
+        changed.push(operation.path)
         continue
       }
       if (operation.before === null) await deleteFile(targetRoot, operation.path, now)
@@ -313,15 +348,26 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal):
       }
       restored += 1
     } catch {
-      // 一个退不回去不耽误别的。备份还在，列给客户看。
-      kept.push(operation.path)
+      // 一个退不回去不耽误别的。
+      blocked.push(operation.path)
     }
   }
   for (const directory of [...journal.createdDirectories].reverse()) {
     // 里面有客户的东西就删不掉，正好留着。
     await fs.promises.rmdir(resolveInside(targetRoot, directory)).catch(() => undefined)
   }
-  return { restored, kept: kept.reverse() }
+  return { restored, changed: changed.reverse(), blocked: blocked.reverse() }
+}
+
+/** 写入没成、也没能全部退回去。这一笔还欠着，退干净以前不能再写、不能删备份。 */
+export class UnrestoredError extends GroupChatError {
+  constructor(readonly files: readonly string[]) {
+    super('STORAGE_FAILED', `${describeFiles(files)}未能恢复，请关闭正在使用它的软件，或重新连接项目所在的磁盘后重试`)
+  }
+}
+
+function describeFiles(files: readonly string[]): string {
+  return files.length === 1 ? `“${files[0]}”` : `“${files[0]}”等 ${files.length} 个文件`
 }
 
 export interface AdoptionDecisions {
@@ -402,8 +448,10 @@ export async function applyAdoption(input: {
     ledgerAfter: resolved.ledger,
   }
   await writeJournal(adoptionRoot, journal)
+  let started = 0
   try {
     for (const operation of resolved.operations) {
+      started += 1
       if (operation.file) {
         ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
         await placeFile(targetRoot, operation.path, input.resolveSource(operation.file), operation.file.sha256, operation.before)
@@ -413,10 +461,11 @@ export async function applyAdoption(input: {
     await writeJournal(adoptionRoot, applied)
     return applied
   } catch (error) {
-    const { kept } = await revertOperations(adoptionRoot, journal)
-    // 没退干净时账本留在 applying，下次打开再退一遍；退干净了才算完。
-    if (kept.length === 0) await writeJournal(adoptionRoot, { ...journal, phase: 'reverted' }).catch(() => undefined)
-    if (kept.length > 0) throw new GroupChatError('STORAGE_FAILED', `写入失败，${kept.length} 个文件未能恢复，请重启后重试`)
+    // 只退动过手的。后面那些没碰过，客户正好在这时改了也跟我们无关。
+    const { blocked } = await revertOperations(adoptionRoot, journal, operations.slice(0, started))
+    // 没退干净时账本留在 applying，以后再退；退干净了才算完。
+    if (blocked.length > 0) throw new UnrestoredError(blocked)
+    await writeJournal(adoptionRoot, { ...journal, phase: 'reverted' }).catch(() => undefined)
     if (error instanceof GroupChatError) throw error
     if (isOutOfSpaceError(error)) throw new GroupChatError('INSUFFICIENT_SPACE')
     const code = (error as NodeJS.ErrnoException).code
@@ -424,10 +473,13 @@ export async function applyAdoption(input: {
   }
 }
 
+/** 有没弄成的就还算采用着，客户关掉占用的软件以后可以再点一次。 */
 export async function undoAdoption(adoptionRoot: string): Promise<RevertResult & { readonly journal: AdoptionJournal }> {
   const journal = await readJournal(adoptionRoot)
   if (journal?.phase !== 'applied') throw new GroupChatError('ADOPTION_NOT_FOUND')
+  if (!isDirectory(journal.targetRoot)) throw new GroupChatError('FOLDER_UNAVAILABLE')
   const result = await revertOperations(adoptionRoot, journal)
+  if (result.blocked.length > 0) return { ...result, journal }
   const undone: AdoptionJournal = { ...journal, phase: 'undone' }
   await writeJournal(adoptionRoot, undone)
   return { ...result, journal: undone }
@@ -448,13 +500,14 @@ async function removeLeftoverTemporaries(journal: AdoptionJournal): Promise<void
   }
 }
 
-/** 开机时看一眼：写到一半断电的，照账退回去。 */
-export async function recoverAdoption(adoptionRoot: string): Promise<AdoptionJournal | null> {
+/** 写到一半断电的，照账退回去。没退干净的还留在 applying，下次接着退。 */
+export async function recoverAdoption(adoptionRoot: string): Promise<{ readonly journal: AdoptionJournal | null; readonly blocked: readonly string[] }> {
   const journal = await readJournal(adoptionRoot)
-  if (journal?.phase !== 'applying') return journal
+  if (journal?.phase !== 'applying') return { journal, blocked: [] }
   await removeLeftoverTemporaries(journal)
-  await revertOperations(adoptionRoot, journal)
+  const { blocked } = await revertOperations(adoptionRoot, journal)
+  if (blocked.length > 0) return { journal, blocked }
   const reverted: AdoptionJournal = { ...journal, phase: 'reverted' }
   await writeJournal(adoptionRoot, reverted)
-  return reverted
+  return { journal: reverted, blocked: [] }
 }

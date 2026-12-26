@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setRelocatedFolderPolicy } from '../relocated-folders'
 import { isCloudOnlyFile, scanFolder } from './folder-scan'
 import { captureVersion, createBase, fillWorkFolder, readBaseIndex, readVersionDelta, writeBaseIndex } from './workspace'
 
@@ -18,6 +19,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  setRelocatedFolderPolicy(null)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -102,5 +104,22 @@ describe('copies and versions', () => {
   it('refuses an index naming files outside', async () => {
     await writeBaseIndex(root, new Map([['x', { path: '../x', size: 1, sha256: 'a'.repeat(64) }]]))
     await expect(readBaseIndex(root)).rejects.toThrow()
+  })
+})
+
+describe('a home folder the customer moved to another disk', () => {
+  it('follows the approved move only', async () => {
+    const home = path.join(root, 'home')
+    const moved = path.join(root, 'other-disk')
+    fs.mkdirSync(home)
+    fs.mkdirSync(moved)
+    fs.symlinkSync(moved, path.join(home, 'data'), 'junction')
+    const { files } = await scanFolder(source)
+    const target = path.join(home, 'data', 'base')
+    await expect(createBase(source, files, target)).rejects.toThrow()
+    expect(fs.readdirSync(moved)).toEqual([])
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: () => true })
+    expect((await createBase(source, files, target)).size).toBe(2)
+    expect(fs.readdirSync(path.join(moved, 'base')).sort()).toEqual(['img', 'index.html'])
   })
 })

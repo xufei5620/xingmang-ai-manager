@@ -1,3 +1,4 @@
+import { resolveRelocatedPath } from '../relocated-folders'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -109,7 +110,9 @@ export async function hashPlainFile(filePath: string): Promise<{ sha256: string;
  * 逐个文件核一遍上级目录，在 Windows 上每个文件要几十次系统调用。改成一批文件前后各核一次：
  * 中途被换成链接的目录，后面这一次认得出来，整批作废。
  */
-export async function assertPlainDirectories(root: string, relativePaths: Iterable<string>): Promise<void> {
+export async function assertPlainDirectories(folder: string, relativePaths: Iterable<string>): Promise<void> {
+  // 客户自己搬过家的主目录按 I8 的例外跟过去，别的链接照样拒绝。
+  const root = resolveRelocatedPath(folder)
   const directories = new Set<string>([root])
   for (const relativePath of relativePaths) directories.add(path.dirname(resolveInside(root, relativePath)))
   for (const directory of directories) {

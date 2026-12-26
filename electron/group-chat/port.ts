@@ -1,5 +1,5 @@
 import type { ChatMessageAttachmentInput, UiDomainError } from '../native-chat/types'
-import type { GroupChatMemberOption, GroupChatPendingRequest, GroupChatPendingResponse } from './types'
+import type { GroupChatLease, GroupChatMemberOption, GroupChatPendingRequest, GroupChatPendingResponse } from './types'
 import type { GroupChatWriteTargets } from './write-permission'
 
 /**
@@ -37,21 +37,31 @@ export type GroupChatTurnEvent =
       readonly failure: UiDomainError
     }
 
+/**
+ * 每次调用都带着这件事属于哪个账号、哪一次登录。取客户点下去那一刻的，不在调用前临时取：
+ * 对不上现在登录的就拒绝，算确定没发出去，不会花到别人的钱。
+ */
+export interface GroupChatConversationInput {
+  readonly lease: GroupChatLease
+  readonly conversationId: string
+  /** 这个对话干活的文件夹。重启以后接着用同一个对话要先报上它。 */
+  readonly folderPath: string
+}
+
 export interface GroupChatPort {
-  listMembers(): Promise<readonly GroupChatMemberOption[]>
+  listMembers(input: { readonly lease: GroupChatLease }): Promise<readonly GroupChatMemberOption[]>
   /** 在给定的文件夹里新开一个对话，权限是「每次询问」。不进首页的对话列表。 */
-  openConversation(input: { readonly providerId: string; readonly folderPath: string; readonly title: string }): Promise<{ readonly conversationId: string }>
-  send(input: {
-    readonly conversationId: string
+  openConversation(input: { readonly lease: GroupChatLease; readonly providerId: string; readonly folderPath: string; readonly title: string }): Promise<{ readonly conversationId: string }>
+  send(input: GroupChatConversationInput & {
     readonly clientRequestId: string
     readonly text: string
     readonly attachments: readonly ChatMessageAttachmentInput[]
   }): Promise<GroupChatSendOutcome>
-  /** 返回以后不代表已经停下，以 stopped、completed、failed 事件为准。 */
-  stop(input: { readonly conversationId: string }): Promise<void>
-  respond(input: { readonly conversationId: string; readonly response: GroupChatPendingResponse }): Promise<void>
+  /** closed 为 true 才能认定工具已经停下、不会再碰文件。 */
+  stop(input: GroupChatConversationInput): Promise<{ readonly closed: boolean }>
+  respond(input: GroupChatConversationInput & { readonly response: GroupChatPendingResponse }): Promise<void>
   /** 从工具自己的记录里读最近一次回复；读不到返回 null。 */
-  readAnswer(conversationId: string): Promise<string | null>
+  readAnswer(input: GroupChatConversationInput): Promise<string | null>
   subscribe(listener: (event: GroupChatTurnEvent) => void): () => void
 }
 

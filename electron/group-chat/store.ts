@@ -5,7 +5,7 @@ import { removeTree } from '../remove-tree'
 import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
 import type { ChatMessageAttachmentInput, UiDomainError } from '../native-chat/types'
 import { isLedger, type AdoptionLedger } from './adoption'
-import type { GroupChatAttachmentView, GroupChatFolderInput, GroupChatLease, GroupChatMemberState, GroupChatOmission, GroupChatVersionRef, GroupChatVersionView } from './types'
+import type { GroupChatFolderInput, GroupChatLease, GroupChatMemberState, GroupChatOmission, GroupChatVersionRef, GroupChatVersionView } from './types'
 
 export interface StoredMember {
   readonly providerId: string
@@ -24,6 +24,8 @@ export interface StoredMember {
   sent: boolean
   failure: UiDomainError | null
   hasProgress: boolean
+  /** 工具做完了，可这一版没存下来（例如磁盘满）。「继续」时只重新存，不再发一轮。 */
+  resultUnsaved: boolean
   /** 最近一次要说的话。「重试」要原样再发一遍，只在客户点了以后。 */
   lastPrompt: string
   lastAttachments: readonly ChatMessageAttachmentInput[]
@@ -44,7 +46,8 @@ export interface StoredGroup {
   readonly groupId: string
   readonly title: string
   readonly requestText: string
-  readonly attachments: readonly GroupChatAttachmentView[]
+  /** 第一句话带的附件。后来加入的、第一句没送到的，要一起补给它。 */
+  readonly attachments: readonly ChatMessageAttachmentInput[]
   folderKind: GroupChatFolderInput['kind']
   folderId: string | null
   folderName: string | null
@@ -63,7 +66,8 @@ export interface StoredGroup {
 }
 
 const label = '群聊记录'
-const maximumRecordBytes = 4 * 1024 ** 2
+/** 账本里每个写过的文件一行，两万个文件的一版就有好几 MB。 */
+const maximumRecordBytes = 32 * 1024 ** 2
 const maximumGroups = 2_000
 const groupIdPattern = /^[0-9a-f]{12}$/
 const providerIdPattern = /^[a-z0-9][a-z0-9-]{0,31}$/
@@ -97,7 +101,7 @@ function isStoredMember(value: unknown): value is StoredMember {
     && isNullableString(value.conversationId) && memberStates.includes(String(value.state))
     && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number))
     && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
-    && [value.workReady, value.sent, value.hasProgress].every((flag) => typeof flag === 'boolean')
+    && [value.workReady, value.sent, value.hasProgress, value.resultUnsaved].every((flag) => typeof flag === 'boolean')
     && (value.failure === null || (isRecord(value.failure) && typeof value.failure.customerMessage === 'string'))
     && Array.isArray(value.lastReferences) && value.lastReferences.every((reference) => isRecord(reference)
       && isProviderId(reference.providerId) && reference.version !== null && isNullableVersion(reference.version))
@@ -166,7 +170,10 @@ export class GroupChatStore {
   }
 
   async save(group: StoredGroup): Promise<void> {
-    await writeAtomicSafeUtf8File(path.join(this.groupRoot(group.groupId), 'group.json'), JSON.stringify(group), label)
+    const text = JSON.stringify(group)
+    // 写得进、读不出的话，重启以后整个群聊就打不开了。
+    if (Buffer.byteLength(text) > maximumRecordBytes) throw new Error('群聊记录过大')
+    await writeAtomicSafeUtf8File(path.join(this.groupRoot(group.groupId), 'group.json'), text, label)
   }
 
   async remove(groupId: string): Promise<void> {

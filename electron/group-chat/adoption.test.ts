@@ -132,7 +132,7 @@ describe('adopting a version', () => {
     const base = put(target, { 'index.html': 'old', gone: 'gone' })
     const version = put(versionFiles, { 'index.html': 'new', 'deep/er/a.css': 'css' })
     const { adoptionRoot } = await adopt(base, version, emptyLedger, { conflicts: {}, deletePaths: new Set(['gone']) })
-    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 3, kept: [] })
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 3, changed: [], blocked: [] })
     expect(listTarget()).toEqual(['gone', 'index.html'])
     expect([read('index.html'), read('gone')]).toEqual(['old', 'gone'])
     await expect(undoAdoption(adoptionRoot)).rejects.toMatchObject({ code: 'ADOPTION_NOT_FOUND' })
@@ -142,7 +142,7 @@ describe('adopting a version', () => {
     const base = put(target, { a: 'old', b: 'old' })
     const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
     fs.writeFileSync(path.join(target, 'a'), 'later')
-    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 1, kept: ['a'] })
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 1, changed: ['a'] })
     expect([read('a'), read('b')]).toEqual(['later', 'old'])
   })
 
@@ -190,10 +190,91 @@ describe('adopting a version', () => {
     fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, phase: 'applying' }))
     fs.writeFileSync(path.join(target, 'b'), 'old')
     fs.writeFileSync(path.join(target, '.0f8fad5b-d9cb-469f-a165-70867728950e.xingmang.tmp'), 'ha')
-    expect((await recoverAdoption(adoptionRoot))?.phase).toBe('reverted')
+    expect((await recoverAdoption(adoptionRoot)).journal?.phase).toBe('reverted')
     expect(listTarget()).toEqual(['a', 'b'])
     expect([read('a'), read('b')]).toEqual(['old', 'old'])
     expect((await readJournal(adoptionRoot))?.phase).toBe('reverted')
+  })
+
+  async function powerCut(): Promise<string> {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot, journal } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
+    fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, phase: 'applying' }))
+    fs.writeFileSync(path.join(target, 'b'), 'old')
+    return adoptionRoot
+  }
+
+  /** 前几次写这个文件时说正被占用，Windows 上文件开着就是这样。 */
+  function lockFile(name: string): { release(): void } {
+    const rename = fs.promises.rename
+    let locked = true
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (locked && String(to) === path.join(target, name)) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      return rename(from, to)
+    })
+    return { release: () => { locked = false } }
+  }
+
+  it('keeps trying to go back while the project folder is away', async () => {
+    const adoptionRoot = await powerCut()
+    const away = path.join(root, 'unplugged')
+    fs.renameSync(target, away)
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ journal: { phase: 'applying' }, blocked: ['a', 'b'] })
+    fs.renameSync(away, target)
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ journal: { phase: 'reverted' }, blocked: [] })
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+  })
+
+  it('stays unfinished while one file cannot be put back', async () => {
+    const adoptionRoot = await powerCut()
+    const lock = lockFile('a')
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ journal: { phase: 'applying' }, blocked: ['a'] })
+    expect((await readJournal(adoptionRoot))?.phase).toBe('applying')
+    lock.release()
+    expect((await recoverAdoption(adoptionRoot)).blocked).toEqual([])
+    expect(read('a')).toBe('old')
+  })
+
+  it('can undo again after a file was in use', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
+    const lock = lockFile('a')
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ changed: [], blocked: ['a'] })
+    lock.release()
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ changed: [], blocked: [] })
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+  })
+
+  it('does not count files it never reached as unrestored', async () => {
+    const base = put(target, { a: 'old', b: 'old', c: 'old' })
+    const version = put(versionFiles, { a: 'new', b: 'new', c: 'new' })
+    const rename = fs.promises.rename
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to)
+      if (String(to) === path.join(target, 'a')) fs.writeFileSync(path.join(target, 'c'), 'mine')
+    })
+    await expect(adopt(base, version)).rejects.toMatchObject({ code: 'FILE_CHANGED' })
+    expect(['a', 'b', 'c'].map(read)).toEqual(['old', 'old', 'mine'])
+  })
+
+  it('names a kept copy so that it never lands on another file of the version', async () => {
+    const base = put(target, { 'a.txt': 'old' })
+    const version = put(versionFiles, { 'a.txt': 'ai', 'a（codex）.txt': 'own' })
+    fs.writeFileSync(path.join(target, 'a.txt'), 'mine')
+    const { plan } = await adopt(base, version)
+    expect(plan.conflicts[0].copyName.toLowerCase()).not.toBe('a（codex）.txt')
+    expect(read('a.txt')).toBe('mine')
+    expect(read('a（codex）.txt')).toBe('own')
+    expect(read(plan.conflicts[0].copyName)).toBe('ai')
+  })
+
+  // 只有不分大小写的磁盘才有这回事。
+  it.runIf(process.platform !== 'linux')('keeps the only copy when a file was renamed by case', async () => {
+    const base = put(target, { 'Readme.md': 'text' })
+    const version = put(versionFiles, { 'readme.md': 'text' })
+    const { plan } = await adopt(base, version, emptyLedger, { conflicts: {}, deletePaths: new Set(['Readme.md']) })
+    expect(plan.deletions).toEqual([])
+    expect(read('readme.md')).toBe('text')
   })
 
   it('refuses a journal pointing outside the project', async () => {

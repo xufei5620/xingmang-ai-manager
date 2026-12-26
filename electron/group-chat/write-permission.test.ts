@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -42,6 +43,22 @@ describe('judgeWriteTargets', () => {
   it('asks before tool settings are written, which could turn later commands on', () => {
     expect(judge(path.join(work, '.claude', 'settings.json'))).toBe('ask')
     expect(judge(path.join(work, 'sub', '.codex', 'config.toml'))).toBe('ask')
+  })
+
+  it('asks for tool settings however the folder name is written', () => {
+    expect(judge(path.join(work, '.Claude', 'settings.json'))).toBe('ask')
+    for (const name of ['CLAUDE~1', 'img~2']) expect(judgeWriteTargets(work, { paths: [path.join(work, name, 'settings.json')] }, 'win32')).toBe('ask')
+    expect(judgeWriteTargets(work, { paths: [path.join(work, 'draft~final.html')] }, 'win32')).toBe('allow')
+  })
+
+  it.runIf(process.platform === 'win32')('asks when Windows knows the folder by a second name', (context) => {
+    const folder = path.join(work, '.settings-folder')
+    fs.mkdirSync(folder)
+    const listing = execFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe'), ['/d', '/c', 'dir', '/x', '/a', work], { encoding: 'utf8' })
+    const second = /(\S+~\d\S*)\s+\.settings-folder/.exec(listing)?.[1]
+    // 这台电脑没开这种写法，就没有第二个名字。
+    if (second === undefined) return context.skip()
+    expect(judge(path.join(work, second, 'settings.json'))).toBe('ask')
   })
 
   it('asks for a directory or a hard link', () => {
