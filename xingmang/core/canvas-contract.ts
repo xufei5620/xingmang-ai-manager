@@ -1,0 +1,433 @@
+import type { UiResult, UiUnsubscribe } from './common'
+
+/**
+ * 1.0 画布的界面接口。跟 electron/canvas-contract.ts 不是一回事：那一份是经典画布窗口自己的通道，
+ * 这一份走 1.0 界面的领域总表（docs/1.0/17-add-a-domain.md）。
+ *
+ * 三条到处都一样的：
+ * - 文件只用编号，不出现路径。图片内容用 `getAssetImage` 取，交回来是能直接显示的 `data:` 地址。
+ * - 会扣费的方法都带 `clientRequestId`，由界面在客户点下去的那一刻新建一个 UUID。同一个编号再发一次，
+ *   只会交回第一次的那一轮，不会再发一遍。
+ * - 会扣费的方法先登记好就返回，结果走事件。没扣费只有主进程查实了才写 `not-charged`。
+ */
+
+export type CanvasErrorCode =
+  | 'READ_FAILED'
+  | 'WRITE_FAILED'
+  | 'NOT_FOUND'
+  /** 工程文件坏了，上一份也读不出来。原文件留着没动。 */
+  | 'DAMAGED'
+  /** 是用更新版本的星芒存的，这一版打不开也不会盖掉。 */
+  | 'NEWER_VERSION'
+  /** 保存时发现已经有一份更新的，这一次没有盖上去。重新打开再存。 */
+  | 'CHANGED_ELSEWHERE'
+  | 'LIMIT_REACHED'
+  /** 素材文件夹还没选好，或者所在的硬盘没插上。 */
+  | 'FOLDER_NOT_READY'
+  | 'MODEL_UNAVAILABLE'
+  /** 上一次的结果还没核对清楚。客户确定要新做一次时，带 `startNew: true` 再发。 */
+  | 'PREVIOUS_UNRESOLVED'
+  | 'PICTURE_UNSUPPORTED'
+  /** 客户自己关掉了选文件的窗口，不用提示。 */
+  | 'CANCELLED'
+
+// ---- 开关 ----
+
+/** 没接好的功能写 false，界面不显示它的入口。 */
+export interface CanvasFeatures {
+  readonly image: boolean
+  readonly video: boolean
+  readonly kit: boolean
+  readonly upscale: boolean
+  readonly cutout: boolean
+  readonly prompts: boolean
+  readonly templates: boolean
+  readonly assistant: boolean
+  readonly classicImport: boolean
+}
+
+export interface CanvasOverview {
+  readonly features: CanvasFeatures
+  /** 素材文件夹能不能用；不能用时整页给出去设置的提示。 */
+  readonly folderReady: boolean
+  readonly maximumNodes: number
+}
+
+// ---- 画布 ----
+
+export type CanvasNodeKind = 'image' | 'text' | 'video' | 'audio' | 'group'
+export type CanvasNodeState = 'planned' | 'running' | 'failed' | 'unconfirmed'
+
+/** 存盘的那一格。图片地址不存：界面拿 `assetId` 去取。 */
+export interface CanvasBoardNode {
+  readonly id: string
+  readonly kind: CanvasNodeKind
+  readonly title: string
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly text?: string
+  readonly assetId?: string
+  readonly durationLabel?: string
+  readonly groupId?: string
+  readonly state?: CanvasNodeState
+  /** 这一格还没查清的那次生成，写的是 `CanvasOutput.outputId`。 */
+  readonly operationId?: string
+}
+
+export interface CanvasBoardEdge {
+  readonly id: string
+  readonly from: string
+  readonly to: string
+}
+
+export interface CanvasBoardDocument {
+  readonly nodes: readonly CanvasBoardNode[]
+  readonly edges: readonly CanvasBoardEdge[]
+}
+
+export interface CanvasProjectSummary {
+  readonly projectId: string
+  readonly name: string
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly nodeCount: number
+  readonly coverAssetId?: string
+  /** 打不开的也列出来，不能让客户以为丢了。 */
+  readonly problem?: 'damaged' | 'newer-version'
+}
+
+export interface CanvasProjectSnapshot {
+  readonly projectId: string
+  readonly name: string
+  readonly updatedAt: string
+  /** 保存时原样带回来。跟盘上的不一样就不盖。 */
+  readonly revision: number
+  readonly document: CanvasBoardDocument
+  /** 最新那份坏了，打开的是上一份。界面说一声。 */
+  readonly restoredFromBackup?: true
+}
+
+export interface CanvasSaveResult {
+  readonly projectId: string
+  readonly revision: number
+  readonly updatedAt: string
+}
+
+/** 0.2 版画布里的画布，只读。 */
+export interface CanvasClassicProjectSummary {
+  readonly classicId: string
+  readonly name: string
+  readonly updatedAt: string
+  readonly nodeCount: number
+  /** 已经导入过的，写导入成了哪一个。 */
+  readonly importedProjectId?: string
+}
+
+export interface CanvasClassicImportResult {
+  readonly project: CanvasProjectSummary
+  /** 新画布里没有对应的节点类型，没有带过来的个数。 */
+  readonly skippedNodes: number
+  /** 图片找不到或者读不出来，只留了空格子的个数。 */
+  readonly missingAssets: number
+}
+
+// ---- 素材 ----
+
+export type CanvasAssetKind = 'image' | 'video' | 'audio'
+export type CanvasAssetOrigin = 'generated' | 'edited' | 'local' | 'imported'
+
+export interface CanvasAssetSummary {
+  readonly assetId: string
+  readonly kind: CanvasAssetKind
+  readonly title: string
+  readonly origin: CanvasAssetOrigin
+  readonly modelName?: string
+  readonly width: number
+  readonly height: number
+  readonly createdAt: string
+}
+
+export type CanvasAssetImageSize = 'thumbnail' | 'preview'
+
+export interface CanvasAssetImage {
+  readonly assetId: string
+  /** `data:image/…`。`thumbnail` 最长边 480，`preview` 最长边 1600。 */
+  readonly dataUrl: string
+  /** 原图的像素，不是这一份的。裁剪、涂抹都按它算。 */
+  readonly width: number
+  readonly height: number
+}
+
+export interface CanvasAssetPage {
+  readonly assets: readonly CanvasAssetSummary[]
+  readonly nextCursor?: string
+}
+
+// ---- 模型 ----
+
+export type CanvasGenerationTask = 'image' | 'edit' | 'mask' | 'video'
+export type CanvasProviderLogo = 'openai' | 'google' | 'jimeng' | 'grok' | 'minimax'
+
+export interface CanvasGenerationModel {
+  readonly id: string
+  readonly name: string
+  readonly detail?: string
+  /** 只有能选的才列；空的界面就不显示清晰度。 */
+  readonly resolutions: readonly string[]
+  readonly tasks: readonly CanvasGenerationTask[]
+}
+
+export interface CanvasGenerationProvider {
+  readonly id: string
+  readonly name: string
+  readonly logo: CanvasProviderLogo
+  readonly models: readonly CanvasGenerationModel[]
+  /** 画面比例由模型自己定。 */
+  readonly automaticRatio?: boolean
+  readonly lastFrame?: boolean
+}
+
+/** 当前账号真的能用的那几个，不是写死的一份。 */
+export interface CanvasGenerationOptions {
+  readonly image: readonly CanvasGenerationProvider[]
+  readonly video: readonly CanvasGenerationProvider[]
+}
+
+// ---- 生成 ----
+
+export type CanvasChargeState = 'not-charged' | 'unknown'
+
+/**
+ * `unconfirmed`：发出去了，没拿到结果，可能已经扣费；`checkOutput` 只核对和取回，不会再发。
+ * `unsaved`：图已经做好、扣过费，没存进素材文件夹；`checkOutput` 再存一次。
+ */
+export type CanvasOutputStatus =
+  | 'queued'
+  | 'running'
+  | 'done'
+  | 'failed'
+  | 'rejected'
+  | 'insufficient-balance'
+  | 'unconfirmed'
+  | 'unsaved'
+
+export interface CanvasOutput {
+  readonly outputId: string
+  readonly status: CanvasOutputStatus
+  readonly assetId?: string
+  /** 只有 `failed`、`rejected` 写。 */
+  readonly charge?: CanvasChargeState
+  /** 给客户看的一句话：为什么没成、接着怎么办。 */
+  readonly customerMessage?: string
+  /** 排在前面的还有几张，只有 `queued` 写。 */
+  readonly ahead?: number
+  /** 商品套图里的哪一张。 */
+  readonly kitItem?: CanvasKitItemId
+}
+
+export type CanvasTurnPlace = 'image' | 'edit' | 'kit' | 'board'
+
+export interface CanvasTurn {
+  readonly turnId: string
+  readonly place: CanvasTurnPlace
+  /** 在画布里生成的写它。 */
+  readonly projectId?: string
+  readonly createdAt: string
+  readonly prompt: string
+  readonly modelId: string
+  readonly modelName: string
+  readonly referenceAssetIds: readonly string[]
+  readonly outputs: readonly CanvasOutput[]
+}
+
+export interface CanvasGenerationChoice {
+  readonly modelId: string
+  /** 例如 `1:1`；厂商自己定比例的不用带。 */
+  readonly ratio?: string
+  readonly resolution?: string
+}
+
+export interface CanvasGenerateImagesInput extends CanvasGenerationChoice {
+  readonly clientRequestId: string
+  /** 在画布里生成时带。不带就是「生成图片」那一页的。 */
+  readonly projectId?: string
+  readonly prompt: string
+  readonly count: number
+  /** 第一张当主图，其余当参考，顺序就是发出去的顺序。最多 4 张。 */
+  readonly referenceAssetIds: readonly string[]
+  /** 重做画布里还没查清的那一格时带上，主进程据此挡住重复扣费。 */
+  readonly retryOutputId?: string
+  readonly startNew?: true
+}
+
+/** 坐标、粗细都是占图片宽高的比例。 */
+export interface CanvasMaskStroke {
+  readonly tool: 'lasso' | 'brush' | 'eraser'
+  readonly points: readonly (readonly [number, number])[]
+  /** 占图片宽度的比例，套索写 0。 */
+  readonly width: number
+}
+
+export type CanvasExtendSide = 'left' | 'right'
+
+export type CanvasEditRecipe =
+  | { readonly tool: 'mask'; readonly prompt: string; readonly strokes: readonly CanvasMaskStroke[] }
+  | { readonly tool: 'background'; readonly prompt: string; readonly backgroundAssetId?: string }
+  | { readonly tool: 'extend'; readonly prompt: string; readonly sides: readonly CanvasExtendSide[] }
+  | { readonly tool: 'angle'; readonly horizontal: number; readonly vertical: number }
+
+export interface CanvasEditImageInput {
+  readonly clientRequestId: string
+  readonly assetId: string
+  readonly modelId: string
+  readonly resolution?: string
+  readonly count: number
+  readonly recipe: CanvasEditRecipe
+  readonly retryOutputId?: string
+  readonly startNew?: true
+}
+
+export type CanvasKitItemId = 'main' | 'poster' | 'banner' | 'detail'
+
+export interface CanvasGenerateKitInput {
+  readonly clientRequestId: string
+  readonly modelId: string
+  readonly resolution?: string
+  readonly productAssetId: string
+  readonly styleAssetId?: string
+  readonly items: readonly CanvasKitItemId[]
+  readonly startNew?: true
+}
+
+export interface CanvasCropBox {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+// ---- 模板、提示词、创作助手 ----
+
+export interface CanvasTemplateSummary {
+  readonly templateId: string
+  readonly origin: 'official' | 'mine'
+  readonly title: string
+  readonly description?: string
+  readonly coverAssetId?: string
+  /** 只有自己存的写。 */
+  readonly savedAt?: string
+}
+
+export interface CanvasPromptSummary {
+  readonly promptId: string
+  readonly origin: 'official' | 'mine'
+  readonly category: string
+  readonly title: string
+  readonly text: string
+  readonly assetId?: string
+  readonly favorite: boolean
+}
+
+export interface CanvasPlanItem {
+  readonly itemId: string
+  readonly title: string
+  readonly prompt: string
+  readonly ratio: string
+}
+
+export interface CanvasPlan {
+  readonly planId: string
+  readonly summary: string
+  readonly items: readonly CanvasPlanItem[]
+}
+
+// ---- 事件 ----
+
+export type CanvasDomainEvent =
+  /** 一轮里有一张变了，交回整轮，界面整轮换掉。 */
+  | { readonly type: 'turn-changed'; readonly sessionRevision: number; readonly turn: CanvasTurn }
+  | { readonly type: 'assets-changed'; readonly sessionRevision: number }
+  | { readonly type: 'projects-changed'; readonly sessionRevision: number }
+  /** 抠图、放大在本机做完了，或者没做成。 */
+  | {
+    readonly type: 'local-work-finished'
+    readonly sessionRevision: number
+    readonly workId: string
+    readonly asset?: CanvasAssetSummary
+    readonly customerMessage?: string
+  }
+  /** 素材文件夹能用了，或者用不了了。重新读一遍。 */
+  | { readonly type: 'folder-changed'; readonly sessionRevision: number; readonly folderReady: boolean }
+
+export interface CanvasDomainService {
+  getOverview(): Promise<UiResult<CanvasOverview, CanvasErrorCode>>
+
+  listProjects(): Promise<UiResult<readonly CanvasProjectSummary[], CanvasErrorCode>>
+  createProject(input: { readonly name?: string }): Promise<UiResult<CanvasProjectSnapshot, CanvasErrorCode>>
+  openProject(input: { readonly projectId: string }): Promise<UiResult<CanvasProjectSnapshot, CanvasErrorCode>>
+  /** 整份交上来。写一半断电，盘上还是上一份。 */
+  saveProject(input: {
+    readonly projectId: string
+    readonly baseRevision: number
+    readonly document: CanvasBoardDocument
+  }): Promise<UiResult<CanvasSaveResult, CanvasErrorCode>>
+  renameProject(input: { readonly projectId: string; readonly name: string }): Promise<UiResult<CanvasSaveResult, CanvasErrorCode>>
+  duplicateProject(input: { readonly projectId: string }): Promise<UiResult<CanvasProjectSummary, CanvasErrorCode>>
+  /** 只是收起来，`restoreProject` 能拿回来。生成好的图不跟着删。 */
+  deleteProject(input: { readonly projectId: string }): Promise<UiResult<null, CanvasErrorCode>>
+  restoreProject(input: { readonly projectId: string }): Promise<UiResult<CanvasProjectSummary, CanvasErrorCode>>
+
+  listClassicProjects(): Promise<UiResult<readonly CanvasClassicProjectSummary[], CanvasErrorCode>>
+  /** 抄一份成新画布，旧的一个字都不改。 */
+  importClassicProject(input: { readonly classicId: string }): Promise<UiResult<CanvasClassicImportResult, CanvasErrorCode>>
+
+  listAssets(input: { readonly cursor?: string; readonly limit: number }): Promise<UiResult<CanvasAssetPage, CanvasErrorCode>>
+  getAssetImage(input: { readonly assetId: string; readonly size: CanvasAssetImageSize }): Promise<UiResult<CanvasAssetImage, CanvasErrorCode>>
+  /** 弹系统的选文件窗口，或者读剪贴板里的图。 */
+  importPictures(input: { readonly source: 'files' | 'clipboard'; readonly multiple: boolean }): Promise<UiResult<readonly CanvasAssetSummary[], CanvasErrorCode>>
+  /** 拖进来的文件：界面只交内容和名字，不交路径。 */
+  importPictureBytes(input: { readonly name: string; readonly bytes: Uint8Array }): Promise<UiResult<CanvasAssetSummary, CanvasErrorCode>>
+  /** 弹系统的另存为窗口。多张时选一个文件夹。交回存了几张。 */
+  exportPictures(input: { readonly assetIds: readonly string[] }): Promise<UiResult<{ readonly saved: number }, CanvasErrorCode>>
+  /** 从素材里拿掉，画布里用着的还在。 */
+  removeAsset(input: { readonly assetId: string }): Promise<UiResult<null, CanvasErrorCode>>
+  restoreAsset(input: { readonly assetId: string }): Promise<UiResult<null, CanvasErrorCode>>
+
+  getGenerationOptions(): Promise<UiResult<CanvasGenerationOptions, CanvasErrorCode>>
+  listTurns(input: { readonly place: CanvasTurnPlace; readonly projectId?: string }): Promise<UiResult<readonly CanvasTurn[], CanvasErrorCode>>
+  generateImages(input: CanvasGenerateImagesInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  editImage(input: CanvasEditImageInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  generateKit(input: CanvasGenerateKitInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  /** 还在排队的不发了；已经发出去的照样收完，钱扣了图不丢。 */
+  stopTurn(input: { readonly turnId: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  /** 只核对和取回已经发出去的那一次，绝不再发。 */
+  checkOutput(input: { readonly turnId: string; readonly outputId: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+
+  /** 本机处理，不联网、不扣费。 */
+  cropPicture(input: { readonly assetId: string; readonly box: CanvasCropBox }): Promise<UiResult<CanvasAssetSummary, CanvasErrorCode>>
+  /** 本机处理，不联网、不扣费。先回工作编号，做完走 `local-work-finished`。 */
+  cutoutPicture(input: { readonly assetId: string }): Promise<UiResult<{ readonly workId: string }, CanvasErrorCode>>
+  upscalePicture(input: { readonly assetId: string; readonly factor: 2 | 4 }): Promise<UiResult<{ readonly workId: string }, CanvasErrorCode>>
+
+  listTemplates(): Promise<UiResult<readonly CanvasTemplateSummary[], CanvasErrorCode>>
+  /** 按模板新建一个画布。 */
+  useTemplate(input: { readonly templateId: string }): Promise<UiResult<CanvasProjectSnapshot, CanvasErrorCode>>
+  saveTemplate(input: { readonly projectId: string; readonly name: string }): Promise<UiResult<CanvasTemplateSummary, CanvasErrorCode>>
+  deleteTemplate(input: { readonly templateId: string }): Promise<UiResult<null, CanvasErrorCode>>
+
+  listPrompts(): Promise<UiResult<readonly CanvasPromptSummary[], CanvasErrorCode>>
+  savePrompt(input: { readonly title: string; readonly text: string; readonly category: string }): Promise<UiResult<CanvasPromptSummary, CanvasErrorCode>>
+  setPromptFavorite(input: { readonly promptId: string; readonly favorite: boolean }): Promise<UiResult<null, CanvasErrorCode>>
+  deletePrompt(input: { readonly promptId: string }): Promise<UiResult<null, CanvasErrorCode>>
+
+  /** 创作助手：把一句话拆成几张图的计划。会用一次对话模型，按用量扣费。 */
+  planPictures(input: {
+    readonly clientRequestId: string
+    readonly question: string
+    readonly referenceAssetIds: readonly string[]
+  }): Promise<UiResult<CanvasPlan, CanvasErrorCode>>
+
+  subscribe(listener: (event: CanvasDomainEvent) => void): UiUnsubscribe
+}
