@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { redactSecretPatterns } from '../../redaction-patterns'
+import { resolveRelocatedPath } from '../../relocated-folders'
 import { redactChatContentText } from '../events'
 import { mapErrorToNativeChatError, type ChatMessageAttachmentInput, type ChatErrorCode, type UiDomainError } from '../types'
 import { isPathInside } from './history-files'
@@ -21,7 +22,15 @@ const MAX_FILE_NAMES = 50
 export interface HistoryPathScope {
   /** 项目文件夹，以及工具记下来的同一个文件夹的另一种写法。 */
   readonly projectFolders: readonly string[]
-  readonly userHome: string
+  readonly userHomes: readonly string[]
+}
+
+/** 搬过家的文件夹有两个写法，命令和输出里哪个都可能出现，两个都要换掉。 */
+export function buildHistoryPathScope(projectFolders: readonly string[], userHome: string): HistoryPathScope {
+  function withActualLocations(folders: readonly string[]): string[] {
+    return [...new Set(folders.flatMap((folder) => (folder ? [folder, resolveRelocatedPath(folder)] : [])))]
+  }
+  return { projectFolders: withActualLocations(projectFolders), userHomes: withActualLocations([userHome]) }
 }
 
 function escapeRegExp(value: string): string {
@@ -39,7 +48,7 @@ export function hideLocalPaths(text: string, scope: HistoryPathScope): string {
   let result = text
   for (const [folder, inside, itself] of [
     ...scope.projectFolders.map((folder) => [folder, '', '.'] as const),
-    [scope.userHome, '~/', '~'] as const,
+    ...scope.userHomes.map((folder) => [folder, '~/', '~'] as const),
   ]) {
     const trimmed = folder.replace(/[\\/]+$/, '')
     // 空的、或者就是盘符根目录：换掉它等于把所有路径都改乱。

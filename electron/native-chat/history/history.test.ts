@@ -12,9 +12,10 @@ import type {
   ChatMessageRecord,
   ChatTurnFileChanges,
 } from '../../../xingmang/core/chat-contract'
+import { setRelocatedFolderPolicy } from '../../relocated-folders'
 import { NATIVE_CHAT_CUSTOMER_MESSAGES } from '../types'
 import { createNativeChatHistoryReader } from './index'
-import { forEachJsonLine } from './history-files'
+import { forEachJsonLine, stripVerbatimPrefix } from './history-files'
 import { describeHistoryFile, hideLocalPaths } from './transcript'
 import type { HistoryActivityRecord, HistoryMessageRecord, HistoryTurnFileChanges, NativeChatHistoryPage } from './types'
 import { ZstdOutputLimitError, decompressZstdFrames, splitZstdFrames } from './zstd-frames'
@@ -45,6 +46,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  setRelocatedFolderPolicy(null)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -65,6 +67,25 @@ const READ_FAILED = {
     retryable: true,
     actionHint: 'retry',
   },
+}
+
+// 再读多少次都一样，不能叫客户重试。
+const TOO_LARGE = {
+  ok: false,
+  error: { ...READ_FAILED.error, customerMessage: '这段对话过长，暂时打不开。', retryable: false, actionHint: 'none' },
+}
+
+/** 把文件夹搬到主目录外面，原处留一个联接，跟「C 盘搬家」留下的一样。 */
+function moveAway(folder: string): string {
+  const target = path.join(root, 'other-disk', path.basename(folder))
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.renameSync(folder, target)
+  fs.symlinkSync(target, folder, 'junction')
+  return target
+}
+
+function followRelocatedFolders(homeDirectories: string[] = [home]): void {
+  setRelocatedFolderPolicy({ homeDirectories, acceptsTarget: () => true })
 }
 
 // ---------------------------------------------------------------- Claude
@@ -239,7 +260,7 @@ describe('claude history', () => {
   it('refuses a record that is too large without loading it', async () => {
     writeClaude([said('你好'), answered('在的。')])
     fs.truncateSync(claudeFile(), 129 * 1024 * 1024)
-    expect(await readClaude()).toEqual(READ_FAILED)
+    expect(await readClaude()).toEqual(TOO_LARGE)
   })
 
   it('refuses hard links to a record', async () => {
@@ -267,6 +288,14 @@ describe('claude history', () => {
   it('refuses a record that belongs to another project folder', async () => {
     writeClaude([said('你好', { cwd: path.join(home, 'other') }), answered('在的。')])
     expect(await readClaude()).toEqual(READ_FAILED)
+  })
+
+  it('reads the good copy when another copy of the same record is broken', async () => {
+    const broken = writeClaude([said('你好')], claudeFile('a-first'))
+    fs.linkSync(broken, path.join(root, 'second-name'))
+    expect(await readClaude()).toEqual(READ_FAILED)
+    writeClaude([said('你好'), answered('在的。')], claudeFile('b-second'))
+    expect(await readClaude()).toMatchObject({ ok: true })
   })
 
   it('refuses identifiers that are not a plain session id', async () => {
@@ -469,7 +498,7 @@ describe('deepseek history', () => {
   it('refuses a record that is too large on disk', async () => {
     const { record } = writeDeepSeek(Buffer.concat(toFrames([dshHeader()])))
     fs.truncateSync(record, 65 * 1024 * 1024)
-    expect(await readDeepSeek()).toEqual(READ_FAILED)
+    expect(await readDeepSeek()).toEqual(TOO_LARGE)
   })
 })
 
@@ -687,6 +716,81 @@ describe('codex history', () => {
   })
 })
 
+describe('tool folders moved to another disk', () => {
+  const words = () => dshTurn(1, [dshSaid('你好'), dshAnswered({ type: 'text', text: '在的。' })])
+
+  // Codex 报回来的是搬过去以后的真实位置，不是 CODEX_HOME 里写的那个。
+  it('reads a Codex conversation reported at its actual location', async () => {
+    const turns = [codexTurn('u1', [codexSaid('你好')])]
+    const { rollout } = fakeCodex(turns)
+    const codexHome = path.join(home, '.codex')
+    const actual = path.join(moveAway(codexHome), path.relative(codexHome, rollout))
+    expect(await fakeCodex(turns, { path: actual }).read()).toEqual(READ_FAILED)
+    followRelocatedFolders()
+    expect(await fakeCodex(turns, { path: actual }).read()).toMatchObject({ ok: true })
+    expect(await fakeCodex(turns, { path: rollout }).read()).toMatchObject({ ok: true })
+    const outside = path.join(root, 'other-disk', 'outside.jsonl')
+    fs.writeFileSync(outside, '{}\n')
+    expect(await fakeCodex(turns, { path: outside }).read()).toEqual(READ_FAILED)
+    fs.linkSync(actual, path.join(root, 'second-name'))
+    expect(await fakeCodex(turns, { path: actual }).read()).toEqual(READ_FAILED)
+  })
+
+  it('keeps refusing links that do not belong to the home folder', async () => {
+    const turns = [codexTurn('u1', [codexSaid('你好')])]
+    const { rollout } = fakeCodex(turns)
+    const codexHome = path.join(home, '.codex')
+    const actual = path.join(moveAway(codexHome), path.relative(codexHome, rollout))
+    followRelocatedFolders([path.join(root, 'someone-else')])
+    expect(await fakeCodex(turns, { path: actual }).read()).toEqual(READ_FAILED)
+    expect(await fakeCodex(turns, { path: rollout }).read()).toEqual(READ_FAILED)
+  })
+
+  it('refuses a folder inside the Codex home that leads somewhere else', async () => {
+    const turns = [codexTurn('u1', [codexSaid('你好')])]
+    const { rollout } = fakeCodex(turns)
+    moveAway(path.dirname(rollout))
+    followRelocatedFolders()
+    expect(await fakeCodex(turns, { path: rollout }).read()).toEqual(READ_FAILED)
+  })
+
+  it('reads Claude and DeepSeek conversations and still tells accounts apart', async () => {
+    writeClaude([said('你好'), answered('在的。')])
+    moveAway(path.join(home, '.claude'))
+    const record = Buffer.concat(toFrames([dshHeader(), ...words()]))
+    const paths = writeDeepSeek(record, {}, 'home/state')
+    const other = writeDeepSeek(record, {}, 'home/other')
+    const actual = moveAway(paths.stateDir)
+    expect(await readClaude()).toEqual(READ_FAILED)
+    expect(await readDeepSeek('home/state')).toEqual(READ_FAILED)
+    followRelocatedFolders()
+    expect(await readClaude()).toMatchObject({ ok: true })
+    expect(await readDeepSeek('home/state')).toMatchObject({ ok: true })
+    writeDeepSeek(record, { dshHomeDir: path.join(actual, path.relative(paths.stateDir, paths.dshHomeDir)) }, 'home/state')
+    expect(await readDeepSeek('home/state')).toMatchObject({ ok: true })
+    writeDeepSeek(record, { dshHomeDir: other.dshHomeDir }, 'home/state')
+    expect(await readDeepSeek('home/state')).toEqual(READ_FAILED)
+  })
+
+  it('hides the actual location of a moved project folder as well', async () => {
+    const actual = moveAway(project)
+    followRelocatedFolders()
+    const page = await claudePage([
+      said('列一下'),
+      called('c1', 'Bash', { command: `ls ${actual}/src ${project}/lib` }),
+      returned('c1', `${actual}/src/a.ts`),
+      answered('好了。'),
+    ])
+    expect(page.messages[1]!.activity).toMatchObject({ command: 'ls src lib', output: 'src/a.ts' })
+  })
+
+  it('drops the verbatim prefix only from drive paths', () => {
+    expect(stripVerbatimPrefix('\\\\?\\D:\\codex\\a.jsonl')).toBe('D:\\codex\\a.jsonl')
+    expect(stripVerbatimPrefix('\\\\?\\UNC\\server\\a')).toBe('\\\\?\\UNC\\server\\a')
+    expect(stripVerbatimPrefix('/work/a')).toBe('/work/a')
+  })
+})
+
 describe('shared history rules', () => {
   it('fails for a provider that is unknown or not configured and logs no paths', async () => {
     const logged: string[] = []
@@ -715,7 +819,7 @@ describe('shared history rules', () => {
   })
 
   it('does not rewrite folders that merely start with the same words', () => {
-    const scope = { projectFolders: ['/work/app'], userHome: '/root' }
+    const scope = { projectFolders: ['/work/app'], userHomes: ['/root'] }
     expect(hideLocalPaths('cd /work/app && cat /work/app/a /work/app2/b /x/root/c /root/d /rooted', scope))
       .toBe('cd . && cat a /work/app2/b /x/root/c ~/d /rooted')
   })
@@ -725,7 +829,7 @@ describe('shared history rules', () => {
     fc.assert(fc.property(name, name, fc.array(name, { maxLength: 4 }), (user, folder, rest) => {
       const userHome = `/home/${user}`
       const projectFolder = `${userHome}/${folder}`
-      const scope = { projectFolders: [projectFolder], userHome }
+      const scope = { projectFolders: [projectFolder], userHomes: [userHome] }
       const file = [projectFolder, ...rest].join('/')
       const hidden = hideLocalPaths(`cat "${file}" '${userHome}/x' ${userHome}`, scope)
       expect(hidden).not.toContain(`${userHome}/`)

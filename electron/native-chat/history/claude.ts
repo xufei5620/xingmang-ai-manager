@@ -17,6 +17,7 @@ import {
   createHistoryTurn,
   toIsoTime,
   type HistoryFileChangeInput,
+  buildHistoryPathScope,
   type HistoryPathScope,
   type HistoryStepInput,
   type HistoryStepResult,
@@ -281,14 +282,23 @@ export function createClaudeHistorySource(options: ClaudeHistoryOptions): Native
     if (!CLAUDE_SESSION_ID_RE.test(input.nativeSessionId)) throw historyReadFailed('claude session id invalid')
     const candidates = await findTranscripts(input.nativeSessionId)
     throwIfAborted(input.signal)
+    let unreadable: unknown = null
     for (const file of candidates) {
-      const bytes = await readHistoryFile(root, file, MAX_TRANSCRIPT_BYTES)
-      const parser = createClaudeTranscriptParser({ projectFolders: [input.projectFolder], userHome: options.userHome })
+      let bytes: Buffer
+      try {
+        bytes = await readHistoryFile(root, file, MAX_TRANSCRIPT_BYTES)
+      } catch (error) {
+        // 同一个编号可能有几份，前一份坏了不该挡住后面好的那份。
+        unreadable ??= error
+        continue
+      }
+      const parser = createClaudeTranscriptParser(buildHistoryPathScope([input.projectFolder], options.userHome))
       const lines = await forEachJsonLine(bytes, { maximumLineBytes: MAX_LINE_BYTES, signal: input.signal }, (row) => parser.row(row))
       const { cwd, unrecognized, ...transcript } = parser.finish()
       if (!sameProjectFolder(cwd, input.projectFolder)) continue
       return { ...transcript, earlierOmitted: false, incomplete: lines.skipped + unrecognized > 0 }
     }
+    if (unreadable) throw unreadable
     throw historyReadFailed(candidates.length > 0 ? 'claude record belongs to another folder' : 'claude record missing')
   }
 }
