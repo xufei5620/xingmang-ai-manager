@@ -8,6 +8,7 @@ import { createActiveIdentityReader } from './active-identity'
 import { createAiVideoService } from './ai-video-service'
 import { AiVideoTaskStore } from './ai-video-task-store'
 import * as bounded from './bounded-file'
+import { createGenerationDesk } from './generation-desk'
 import { createRecoveryInbox } from './recovery-inbox'
 import { tryRecoveryLock } from './recovery-lock'
 import * as recoveryFiles from './recovery-files'
@@ -92,6 +93,15 @@ function fixture(base = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdi
   const markerOf = (root: string) => read(path.join(root, '.xingmang-media-root.json')).rootId as string
   const move = (root: string, options?: MediaRootMoveOptions) => manager.mediaRoots.move(userId, root, options)
   const login = () => { revision += 2; return manager.takeOver(userId) }
+  /** New works, saved the way the app saves them. */
+  async function make(count: number) {
+    const desk = createGenerationDesk({ capture: manager.capture, limiter: { acquire: async () => undefined } })
+    const projectId = randomUUID()
+    for (let made = 0; made < count; made++) {
+      await desk.generate(userId, { projectId, operationId: randomUUID(), requestId: randomUUID(), trigger: 'manual', unitCount: 1 },
+        async () => ({ kind: 'content', files: [png] }))
+    }
+  }
   const records = async () => [...(await manager.snapshot(manager.capture(userId)))!.index.byId.values()]
   async function deliver() {
     const waiting = (id: string) => ({ version: 2, userId, taskId: id, group: '视频', model: 'm', requestId: 'request-' + id, createdAt: now, prompt: '海' })
@@ -108,7 +118,7 @@ function fixture(base = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdi
   }
   return {
     base, userData, inbox, registry, a, b, c, manager, classic, service, fetchImpl, table, transaction, account, markerOf,
-    move, login, records, deliver, busy, expire: () => { revision += 2 },
+    make, move, login, records, deliver, busy, expire: () => { revision += 2 },
   }
 }
 
@@ -686,6 +696,50 @@ describe('when a move cannot finish', () => {
     expect(f.table()).toMatchObject({ generation: 1 })
   })
 
+  const loseCredential = (account: string) => {
+    const moves = path.join(account, 'moves', 'v1')
+    for (const id of fs.readdirSync(moves)) fs.rmSync(path.join(moves, id, 'commit.json'))
+  }
+
+  it('writes the credential of the folder in use again when a power cut took it', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    const before = tree(f.account(f.b))
+    loseCredential(f.account(f.b))
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(tree(f.account(f.b))).toEqual(before)
+  })
+
+  it.each(['the last one', 'an earlier one'] as const)('never clears a used folder that lost its credential (%s)', async (which) => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    loseCredential(f.account(f.b))
+    await f.make(1)
+    save(path.join(f.account(f.b), 'assets', '客户放的.txt'), Buffer.from('mine'))
+    await f.move(f.c)
+    if (which === 'an earlier one') await f.move(f.a)
+    const before = tree(f.b)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(tree(f.b)).toEqual(before)
+  })
+
+  it('keeps works that were made in a folder without credential before its disk was gone', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    loseCredential(f.account(f.b))
+    await f.make(2)
+    fs.renameSync(f.b, f.b + '-unplugged')
+    await f.manager.mediaRoots.replaceLost(7, f.c)
+    fs.renameSync(f.b + '-unplugged', f.b)
+    const before = tree(f.b)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(tree(f.b)).toEqual(before)
+    expect(rows(f.account(f.c)).length).toBe(rows(f.account(f.b)).length)
+  })
+
   it.each(['copy', 'verified', 'aside', 'placed'] as const)('takes back a cancelled move once its missing target is connected again (%s)', async (step) => {
     const f = fixture()
     await f.deliver()
@@ -792,6 +846,50 @@ describe('finding the media folder again', () => {
     await expect(f.manager.mediaRoots.adopt(7, f.c)).rejects.toThrow(/缺少后来的作品/)
   })
 
+  it('does not take an old copy on its own, says what it lacks, and returns to the newer folder', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.login()
+    copyTree(f.a, f.c)
+    const before = rows(f.account(f.a)).length
+    await f.make(5)
+    fs.mkdirSync(path.dirname(f.b))
+    fs.renameSync(f.a, f.b)
+    copyTree(f.c, f.a)
+    fs.rmSync(f.c, { recursive: true })
+    const table = f.table()
+    save(path.join(f.registry, 'roots.json'), {
+      ...table, locations: table.locations.map((entry: object) => ({ ...entry, volumeId: '9999999' })),
+    })
+    expect(await f.login()).toMatchObject({ mediaRoot: 'unavailable' })
+    expect(await f.manager.mediaRoots.describe(7)).toMatchObject({ directory: null, missingWorks: 5 })
+    expect(await f.manager.mediaRoots.inspect(7, f.a)).toEqual({ kind: 'moved', works: before, missing: 5 })
+    await expect(f.manager.mediaRoots.adopt(7, f.a)).rejects.toThrow(/缺少后来的作品，一共 5 件/)
+    // The customer knows and goes on with it, and finds the newer one afterwards.
+    await f.manager.mediaRoots.adopt(7, f.a, 5)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    await f.manager.mediaRoots.adopt(7, f.b)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect((await f.manager.mediaRoots.describe(7)).directory).toBe(f.b)
+    expect(rows(f.account(f.b))).toHaveLength(before + 5)
+    await expect(f.manager.mediaRoots.adopt(7, f.a, 5)).rejects.toThrow(/复制件/)
+  })
+
+  it('knows after a change to a new place that nothing is missing there', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.make(3)
+    fs.renameSync(f.a, f.a + '-unplugged')
+    await f.manager.mediaRoots.replaceLost(7, f.b)
+    await f.login()
+    fs.mkdirSync(path.dirname(f.c))
+    fs.renameSync(f.b, f.c)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'unavailable' })
+    expect(await f.manager.mediaRoots.inspect(7, f.c)).toMatchObject({ missing: 0 })
+    await f.manager.mediaRoots.adopt(7, f.c)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+  })
+
   it('finds an earlier folder again when only its own disk got another number', async () => {
     const f = fixture()
     await f.deliver()
@@ -820,7 +918,7 @@ describe('finding the media folder again', () => {
     fs.renameSync(f.b, f.c)
     expect(await f.login()).toMatchObject({ mediaRoot: 'unavailable' })
     await expect(f.manager.mediaRoots.adopt(7, f.a)).rejects.toThrow(/不是最近使用/)
-    expect(await f.manager.mediaRoots.inspect(7, f.c)).toEqual({ kind: 'moved', works: 2 })
+    expect(await f.manager.mediaRoots.inspect(7, f.c)).toEqual({ kind: 'moved', works: 2, missing: 0 })
     await f.manager.mediaRoots.adopt(7, f.c)
     expect(tree(f.c)).toEqual(before)
     expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
@@ -836,7 +934,7 @@ describe('finding the media folder again', () => {
     fs.rmSync(f.registry, { recursive: true })
     await expect(f.manager.chooseFirstRoot(7, f.c)).rejects.toThrow(/记录丢失/)
     await expect(f.manager.mediaRoots.adopt(7, f.a)).rejects.toThrow(/缺少后来的作品/)
-    expect(await f.manager.mediaRoots.inspect(7, f.b)).toEqual({ kind: 'rebuild', works: 3 })
+    expect(await f.manager.mediaRoots.inspect(7, f.b)).toEqual({ kind: 'rebuild', works: 3, missing: 0 })
     expect(fs.existsSync(f.registry)).toBe(false)
     await f.manager.mediaRoots.adopt(7, f.b)
     expect(f.table()).toEqual(table)
@@ -850,7 +948,7 @@ describe('finding the media folder again', () => {
     fs.rmSync(previous.userData, { recursive: true })
     const f = fixture(previous.base)
     expect(await f.login()).toMatchObject({ created: true, mediaRoot: 'missing' })
-    await expect(f.manager.chooseFirstRoot(7, f.b)).rejects.toThrow(/找回原来的文件夹/)
+    await expect(f.manager.chooseFirstRoot(7, f.b)).rejects.toThrow(/找回原文件夹/)
     const moves = path.join(f.account(f.b), 'moves', 'v1')
     const commit = path.join(moves, fs.readdirSync(moves)[0], 'commit.json')
     const raw = fs.readFileSync(commit)

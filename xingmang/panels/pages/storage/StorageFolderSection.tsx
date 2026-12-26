@@ -157,7 +157,8 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
           isWindows={isWindows}
           replacing={snapshot?.state === 'ready'}
           lost={choosing === 'lost'}
-          onFind={snapshot?.state === 'ready' ? () => {
+          // 自动找到的可能不是最后用的那个，选位置时也要能指回自己的文件夹。
+          onFind={choosing === 'choose' ? () => {
             setChoosing(undefined)
             find()
           } : undefined}
@@ -208,6 +209,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
         >
           <h2>找到 {found.works} 件作品</h2>
           <p>{found.displayLocation}</p>
+          {found.missingWorks > 0 && <p>这个文件夹较早，缺少后来的 {found.missingWorks} 件作品。如有更新的文件夹，请选择那一个。</p>}
           <FailureLine message={failure} />
         </SettingsSubdialog>
       )}

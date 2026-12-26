@@ -9,7 +9,7 @@ function StoragePreview({ data, context }: { data: StorageMockOptions; context: 
     const mock = createStorageMock(data)
     // 加 ?variant=earlier、lost、changed 看另外几种状态。
     const variant = new URLSearchParams(window.location.search).get('variant')
-    if (variant === 'earlier') mock.show({ state: 'missing', displayLocation: null, earlierFolder: { foundId: 'found-1', displayLocation: 'D 盘 · 星芒AI素材', works: 36 } })
+    if (variant === 'earlier') mock.show({ state: 'missing', displayLocation: null, earlierFolder: { foundId: 'found-1', displayLocation: 'D 盘 · 星芒AI素材', works: 36, missingWorks: 0 } })
     if (variant === 'lost') mock.show({ state: 'unavailable' })
     if (variant === 'changed') {
       mock.show({

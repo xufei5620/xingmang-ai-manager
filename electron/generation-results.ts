@@ -1,3 +1,4 @@
+import { noteKnownWork } from './media-root-known-works'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -143,8 +144,10 @@ export async function publishGenerationResult(
   ensureRecoveryDirectory(path.dirname(row))
   const saved = await readRecoveryFile(row, 64 * 1024)
   assertCurrent()
-  if (saved === null) await writeRecoveryJson(row, null, entry, assertCurrent)
-  else {
+  if (saved === null) {
+    await writeRecoveryJson(row, null, entry, assertCurrent)
+    await noteKnownWork(session, root, asset.objectId)
+  } else {
     // After a move the same row carries the new generation and its first folder.
     const known = parseStrictJson(saved, 64 * 1024)
     requireEvidence(typeof known === 'object' && known && 'source' in known

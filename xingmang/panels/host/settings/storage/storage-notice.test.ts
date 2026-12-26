@@ -3,7 +3,7 @@ import { STORAGE_FOLDER_STATES, type StorageSnapshot } from '../../../../core/st
 import { describeStorageNotice } from './StorageNotice'
 
 const ready: StorageSnapshot = {
-  sessionRevision: 1, state: 'ready', displayLocation: 'D 盘 · 星芒AI素材', createdByDefault: false, earlierFolder: null, progress: null, lastMove: null,
+  sessionRevision: 1, state: 'ready', displayLocation: 'D 盘 · 星芒AI素材', createdByDefault: false, missingWorks: 0, earlierFolder: null, progress: null, lastMove: null,
   waitingWorks: 0, needsReviewWorks: 0,
 }
 
@@ -14,7 +14,7 @@ describe('storage notice', () => {
   })
 
   it('points at the folder of an earlier installation instead of asking for a new one', () => {
-    const earlierFolder = { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 3 }
+    const earlierFolder = { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 3, missingWorks: 0 }
     expect(describeStorageNotice({ ...ready, state: 'missing', earlierFolder })?.text).toBe('找到以前的素材文件夹')
   })
 })

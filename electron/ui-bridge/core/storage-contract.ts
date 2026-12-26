@@ -20,10 +20,10 @@ export type StorageErrorCode =
 export const STORAGE_FOLDER_STATES = [
   /** 登录后还在核对，或有旧任务没停下，稍后自动再试。 */
   'checking',
-  /** 没有自动建。earlierFolder 有值时先问要不要接着用它；另给「选择位置」和「找回原来的文件夹」。 */
+  /** 没有自动建。earlierFolder 有值时先问要不要接着用它；另给「选择位置」和「找回原文件夹」。 */
   'missing',
   'ready',
-  /** 选过，但现在找不到。给「重新检查」和「找回原来的文件夹」，再给一个不显眼的「原来的盘不在了，换新位置」。 */
+  /** 选过，但现在找不到。给「重新检查」和「找回原文件夹」，再给一个不显眼的「原来的盘不在了，换新位置」。 */
   'unavailable',
   'moving',
   /** 上次搬到一半停了。给「继续」和「取消」。 */
@@ -61,12 +61,16 @@ export interface StorageFoundFolder {
   readonly foundId: string
   readonly displayLocation: string
   readonly works: number
+  /** 大于 0 时这是一份比较旧的（例如以前的备份），少这么多件后来的作品。先告诉客户，点了确认再用。 */
+  readonly missingWorks: number
 }
 
 export interface StorageSnapshot {
   readonly sessionRevision: number
   readonly state: StorageFolderState
   readonly displayLocation: string | null
+  /** 只在 unavailable 时会大于 0：原位置有一份旧的，少这么多件后来的作品，所以没有自动用。 */
+  readonly missingWorks: number
   /** 这次登录时自动建好的。提示一次「作品存放在这里，可以更换」，不用客户选了才能用。 */
   readonly createdByDefault: boolean
   /** 重装以后在硬盘上看到的、这个账号以前的文件夹。客户点了确认，拿 foundId 调 useExistingFolder。

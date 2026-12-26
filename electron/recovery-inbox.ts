@@ -12,8 +12,9 @@ import type { GeneratedAiVideoAsset, RecoveryVideoFetch } from './ai-video-servi
 import type { RecoveryRoot } from './recovery-media-root'
 import { hasRecoveryVideoPrefix, recoveryVideoId } from './recovery-video-id'
 import { createFirstMediaRoot, mediaRootTablePath } from './media-root-setup'
+import { recordKnownWorks } from './media-root-known-works'
 import {
-  adoptMediaRoot, findEarlierMediaRoots, inspectMediaRoot, refreshMediaRootLocations, type EarlierMediaRoots, type FoundMediaRoot,
+  adoptMediaRoot, countWorksMissingFromCopy, findEarlierMediaRoots, inspectMediaRoot, refreshMediaRootLocations, type EarlierMediaRoots, type FoundMediaRoot,
 } from './media-root-find'
 import {
   cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, reconnectLostRoots, replaceLostMediaRoot, restoreAbandonedRoots, settleInterruptedMove,
@@ -292,9 +293,10 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
         return false
       })
       if (moved) media = undefined
-      await rootFor(session)
+      const root = await rootFor(session)
       // A disk that was given up may be back. What it holds is a bonus, never a reason to stop.
       await reconnectLostRoots(session).catch(() => session.assertCurrent())
+      await recordKnownWorks(session, path.dirname(path.dirname(root.directory)), root.rootId, root.generation).catch(() => session.assertCurrent())
       return 'ready'
     } catch {
       session.assertCurrent()
@@ -351,14 +353,15 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
 
   const mediaRoots = {
     /** The folder in use, or only its name while it cannot be found. For showing, never as permission to write. */
-    describe: (userId: number): Promise<{ directory: string | null; name: string | null }> =>
+    describe: (userId: number): Promise<{ directory: string | null; name: string | null; missingWorks: number }> =>
       withMediaRoot(userId, async (session) => {
         const saved = await readMediaRootTable(session, mediaRootTablePath(session)).catch(() => null)
         const hint = saved?.table.locations.get(saved.table.activeRootId)?.pathHint
         const root = await recoveryRoot(session).catch(() => null)
+        const missingWorks = root || !saved ? 0 : await countWorksMissingFromCopy(session).catch(() => 0)
         session.assertCurrent()
         // The root itself ends in the account's own subfolder. The customer chose the folder around it.
-        return { directory: root ? path.dirname(path.dirname(root.directory)) : null, name: hint?.split('/').at(-1) ?? null }
+        return { directory: root ? path.dirname(path.dirname(root.directory)) : null, name: hint?.split('/').at(-1) ?? null, missingWorks }
       }),
     move: (userId: number, directory: string, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult> =>
       withMediaRoot(userId, async (session) => {
@@ -379,8 +382,9 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     cancelMove: (userId: number): Promise<void> => withMediaRoot(userId, cancelMediaRootMove),
     inspect: (userId: number, directory: string): Promise<FoundMediaRoot> =>
       withMediaRoot(userId, (session) => inspectMediaRoot(session, directory)),
-    adopt: (userId: number, directory: string): Promise<void> =>
-      withMediaRoot(userId, (session) => adoptMediaRoot(session, directory)),
+    /** `acceptedMissing` is the number the customer was shown and agreed to. */
+    adopt: (userId: number, directory: string, acceptedMissing?: number): Promise<void> =>
+      withMediaRoot(userId, (session) => adoptMediaRoot(session, directory, acceptedMissing)),
   }
 
   function captureAuthorization(userId: number) { return capture(userId).assertCurrent }

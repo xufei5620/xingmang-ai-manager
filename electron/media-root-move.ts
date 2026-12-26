@@ -9,7 +9,7 @@ import { isRealmRecord } from './realm-account'
 import { readRecoveryState, RecoveryBusy, requireEvidence, type RecoverySession } from './recovery-account'
 import { recoveryRoot, releaseLostAttempts, settleRecoveryAttempts } from './recovery-delivery'
 import {
-  assertRecoveryPath, ensureRecoveryDirectory, publishRecoveryDirectory, recoveryDirectoryExists, syncRecoveryDirectory,
+  assertRecoveryPath, ensureRecoveryDirectory, publishRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, syncRecoveryDirectory,
   writeRecoveryJson,
 } from './recovery-files'
 import { isRecoveryUuid, parseStrictJson, type RecoveryRecord } from './recovery-inbox-v1'
@@ -311,6 +311,68 @@ async function listReturning(
   return { directory, files, rows: extraRows }
 }
 
+/** Every catalogue row with its exact content, so that a later look can tell whether the app ever wrote there. */
+function rowsDigest(rows: readonly { objectId: string; content: string | Buffer }[]): string {
+  const hash = createHash('sha256')
+  for (const { objectId, content } of [...rows].sort((left, right) => left.objectId < right.objectId ? -1 : 1)) {
+    hash.update(objectId + ':' + createHash('sha256').update(content).digest('hex') + '\n')
+  }
+  return hash.digest('hex')
+}
+
+/**
+ * Whether an account folder is still exactly what one move wrote. A missing
+ * credential alone proves nothing: it is the last file of a move and may not
+ * have survived a power cut, while the folder went on being used. Anything
+ * unknown, changed, gone or unreadable counts as used.
+ */
+async function isUntouchedCopy(session: RecoverySession, live: string, transactionId: string, move: Record<string, unknown>): Promise<boolean> {
+  const check = session.assertCurrent
+  try {
+    const list = await readList(moveDirectory(live, transactionId), transactionId, check)
+    if (typeof move.rows !== 'string' || listDigest(list) !== move.digest) return false
+    const files = new Map(list.map((file) => [file.path, file]))
+    const own = 'moves/v1/' + transactionId + '/'
+    const rows: { objectId: string; content: Buffer }[] = []
+    const found: ListedFile[] = []
+    const pending = ['']
+    while (pending.length) {
+      const folder = pending.pop()!
+      assertRecoveryPath(path.join(live, folder))
+      for (const entry of await readDirectoryEntries(path.join(live, folder), MAXIMUM_ENTRIES, '素材文件夹')) {
+        check()
+        const child = folder ? folder + '/' + entry.name : entry.name
+        const file = path.join(live, child)
+        const row = /^objects\/v1\/[a-f0-9]{2}\/([a-f0-9-]{36})\.json$/.exec(child)?.[1]
+        const listed = files.get(child)
+        if (entry.isDirectory()) pending.push(child)
+        else if (!entry.isFile()) return false
+        else if (listed) {
+          if (fs.lstatSync(file).size !== listed.bytes) return false
+          found.push(listed)
+        } else if (row) {
+          const content = await readRecoveryFile(file, mediaRootJsonLimit)
+          if (!content) return false
+          rows.push({ objectId: row, content })
+        } else if (child !== 'manifest.json' && child !== '.canvas.lock' && !NOISE.has(entry.name.toLowerCase())
+          && !(child.startsWith(own) && /^(?:move|files-\d{5})\.json$/.test(child.slice(own.length)))) return false
+      }
+    }
+    if (found.length !== files.size || rowsDigest(rows) !== move.rows) return false
+    // Reading everything comes last, after the names and sizes agreed.
+    for (const file of found) {
+      const { sha256 } = await readBoundedFileDigest(path.join(live, file.path), Math.max(file.bytes, 1), LABEL, 0, {
+        originalPath: true, assertCurrent: check,
+      })
+      if (sha256 !== file.sha256) return false
+    }
+    return true
+  } catch {
+    check()
+    return false
+  }
+}
+
 async function removeStaged(directory: string, transactionId: string): Promise<void> {
   // The name carries the id from our own journal, so everything in it was written by this move.
   if (!path.basename(directory).endsWith('.' + transactionId + '.move')) unverifiable()
@@ -601,6 +663,7 @@ async function buildStage(context: MoveContext): Promise<{
     version: 1, siteId: owner.siteId, userId: owner.userId, transactionId: transaction.transactionId,
     fromRootId: transaction.fromRootId, toRootId: transaction.toRootId, generation: to.generation,
     predecessorRootIds: to.predecessorRootIds, files: files.length, bytes: totalBytes, digest,
+    rows: rowsDigest(rows.map(({ objectId, document }) => ({ objectId, content: JSON.stringify(document) }))),
     withoutFilesOf: lost.filter((id) => id !== to.rootId),
     // Relative to each volume. Lets a new installation find the older folders again.
     locations: mediaRootTableDocument(owner, nextTable(context)).locations,
@@ -764,6 +827,9 @@ function readable(error: unknown, { source, custom }: Pick<MoveContext, 'source'
   // Whatever a pulled disk made fail, the disk is the reason.
   if (source !== null && !present(source)) return new Error('原来的硬盘断开了，已停止搬家。请接好后点「重新检查」。')
   if (!present(custom)) return new Error('新位置的硬盘断开了，已停止搬家。原来的文件夹照常可用。')
+  if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+    return new Error('新位置写不进去，已停止搬家。可能有文件正被别的软件占用，请关掉正在使用素材文件夹的软件后再试。原来的文件夹照常可用。')
+  }
   if (code) return new Error('新位置写不进去，已停止搬家。原来的文件夹照常可用。')
   return error instanceof Error ? error : new Error('搬家没有完成。原来的文件夹照常可用。')
 }
@@ -803,7 +869,7 @@ async function activeSource(session: RecoverySession, table: MediaRootTable): Pr
   return path.join(found[0], accountScope(session))
 }
 
-const usedFolderMessage = '这个文件夹里有以前的作品，请换一个，或用「找回原来的文件夹」。'
+const usedFolderMessage = '这个文件夹里有以前的作品，请换一个，或用「找回原文件夹」。'
 
 /** An older folder of this account may be used again. An unknown account folder is never replaced. */
 async function inspectTarget(session: RecoverySession, table: MediaRootTable, custom: string, rootId: string): Promise<void> {
@@ -829,8 +895,8 @@ async function inspectTarget(session: RecoverySession, table: MediaRootTable, cu
 
 /**
  * A change of folder was cancelled while its target was not connected. What it
- * had already done there is taken back once the folder is seen again. Without a
- * journal and a credential nothing ever used it. Caller holds the inbox lock.
+ * had already done there is taken back once the folder is seen again, but only
+ * while it is still exactly what that move wrote. Caller holds the inbox lock.
  */
 async function restoreAbandoned(session: RecoverySession, table: MediaRootTable, custom: string): Promise<void> {
   if (localPathPresentSync(transactionPath(session))) unverifiable()
@@ -854,6 +920,9 @@ async function restoreAbandoned(session: RecoverySession, table: MediaRootTable,
       const move = await readMediaRootDocument(path.join(moves, entry.name, 'move.json'), session.assertCurrent)
       if (localPathPresentSync(path.join(moves, entry.name, 'commit.json')) || !isRealmRecord(move)
         || move.toRootId !== manifest.rootId || move.generation !== manifest.generation) continue
+      // The generation before this one was here, or somebody has used it since. Then it stays whole.
+      if ((table.fallbackRootIds[0] === manifest.rootId && manifest.generation === table.generation - 1)
+        || !await isUntouchedCopy(session, live, entry.name, move)) continue
       publishRecoveryDirectory(live, targetPaths(session, custom, entry.name).stage, session.assertCurrent)
       break
     }
@@ -867,10 +936,35 @@ async function restoreAbandoned(session: RecoverySession, table: MediaRootTable,
   for (const id of staged) await removeStaged(targetPaths(session, custom, id).stage, id)
 }
 
+/** The table proves that the folder in use was switched to. A credential that a power cut took is written again. */
+async function restoreCredential(session: RecoverySession, table: MediaRootTable): Promise<void> {
+  const location = table.locations.get(table.activeRootId)
+  const found = location ? await findMediaRootDirectories(session, location) : []
+  if (found.length !== 1 || table.generation === 1) return
+  const live = path.join(found[0], accountScope(session))
+  const manifest = parseMediaRootManifest(
+    await readMediaRootDocument(path.join(live, 'manifest.json'), session.assertCurrent), session.owner)
+  const moves = path.join(live, 'moves', 'v1')
+  if (!isDeepStrictEqual(manifest, manifestOf(table)) || !recoveryDirectoryExists(moves)) return
+  for (const entry of await readDirectoryEntries(moves, 1000, '搬家记录')) {
+    if (!entry.isDirectory() || !isRecoveryUuid(entry.name)) continue
+    const directory = path.join(moves, entry.name)
+    const move = await readMediaRootDocument(path.join(directory, 'move.json'), session.assertCurrent)
+    if (localPathPresentSync(path.join(directory, 'commit.json')) || !isRealmRecord(move)
+      || move.toRootId !== table.activeRootId || move.generation !== table.generation
+      || listDigest(await readList(directory, entry.name, session.assertCurrent)) !== move.digest) continue
+    await session.locked(() => writeRecoveryJson(path.join(directory, 'commit.json'), null, {
+      version: 1, siteId: session.owner.siteId, userId: session.owner.userId, transactionId: entry.name,
+      generation: table.generation, digest: move.digest,
+    }, session.assertCurrent), live)
+  }
+}
+
 /** Called at login. An older folder that cannot be put right only stays out of reach itself. */
 export async function restoreAbandonedRoots(session: RecoverySession): Promise<void> {
   const saved = await readMediaRootTable(session, mediaRootTablePath(session))
   if (!saved || localPathPresentSync(transactionPath(session))) return
+  await restoreCredential(session, saved.table).catch(() => session.assertCurrent())
   for (const rootId of saved.table.fallbackRootIds) {
     const location = saved.table.locations.get(rootId)
     const found = location ? await findMediaRootDirectories(session, location) : []
