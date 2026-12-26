@@ -28,7 +28,7 @@ export function SignOutDialog({ name, avatarUrl, runningTaskCount, onSignOut, on
     <SettingsSubdialog label="退出登录" width={380} top={270} className="account-sign-out" closeOnScrim={false} onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="danger" disabled={pending} onClick={() => void signOut()}>退出登录</Button></>}>
       <Avatar name={name} imageUrl={avatarUrl} size={56} />
       <h2>退出登录？</h2>
-      <p>{runningTaskCount > 0 ? `${runningTaskCount} 个进行中的任务将暂停，重新登录后可继续。` : '对话和文件会保留在本机。'}</p>
+      <p>{runningTaskCount > 0 ? `${runningTaskCount} 个进行中的任务将停止，重新登录后需手动继续。` : '对话和文件会保留在本机。'}</p>
       <FailureLine message={failure} />
     </SettingsSubdialog>
   )

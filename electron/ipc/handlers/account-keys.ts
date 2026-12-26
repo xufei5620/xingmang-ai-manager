@@ -1,8 +1,8 @@
 // 主窗口业务通道的处理器：账号密钥的列出、新建、修改、撤销、启用、复制，签发并写进工具，写配置时可选的密钥。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { isActiveProviderId, isRetiredProviderId, type ProviderId } from '../../catalog'
-import { accountKeyListTooLongMessage, findAccountKeyById, searchAccountKeys } from '../../account-key-quota'
-import { ManagedKeyReplacementUnreadableError, managedKeyReplacementUnreadableRevokeMessage } from '../../managed-key-replacement-store'
+import { searchAccountKeys } from '../../account-key-quota'
+import { revokeAccountKey } from '../../account-key-revoke'
 import { configureManagedClis, syncManagedCliKeySummary } from '../../account-cli-provisioner'
 import { resolveAccountKeyOptions } from '../../account-key-options'
 import { loadAccountGroupHints, loadManagedCliGroups } from '../../managed-cli-groups'
@@ -17,7 +17,7 @@ import {
   xingmangAiSkillStaleFingerprint,
 } from '../../xingmang-ai-skill'
 import type { XingmangAiSkillStaleCopy, XingmangAiSkillUpdateResult } from '../../xingmang-ai-skill'
-import type { AccountImageSkillUpdateResult, AccountKey, AccountKeysPage } from '../../ipc-contract'
+import type { AccountImageSkillUpdateResult, AccountKeysPage } from '../../ipc-contract'
 import {
   parseAccountKeyCliConfigurationInput,
   parseAccountKeyCreateInput,
@@ -50,41 +50,15 @@ export function describeImageSkillUpdate(result: XingmangAiSkillUpdateResult): A
   return result.warnings.some((warning) => imageSkillBusyPattern.test(warning)) ? { updated: false, busy: true } : { updated: false }
 }
 
-export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
+export function registerAccountKeyHandlers(ctx: IpcHandlerContext): () => void {
   const {
     options, registerTrustedHandler, service, accountService, sensitiveClipboard, invalidateAccountKeyCaches,
     keyReplacements, replacementSlot, logManagedCliFailures, automaticProvisioning, explicitProvisioning,
     backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
     noteKeyRevoked, assertKeyNotRevoked,
   } = ctx
-  // 撤销前先认出这是不是某个工具在用、又设了上限或到期时间的 Key。读不到就先不撤：
-  // 撤完再想知道新 Key 该照抄什么已经无从查起。
-  const limitedManagedKey = async (userId: number, keyId: number): Promise<{ provider: ProviderId; key: AccountKey } | null> => {
-    if (!options.managedCliKeys || options.previewOnboarding) return null
-    // 本机记录读坏了（#475）：分不清这是不是哪个工具在用的 Key，不能当成「不是」。
-    const cachedEntries = await options.managedCliKeys.read(userId).catch(() => null)
-    const cached = cachedEntries?.find((entry) => entry.id === keyId)
-    if (cachedEntries && !cached) return null
-    let key: AccountKey | null
-    try {
-      key = await findAccountKeyById((query) => accountService.listKeys(query), keyId)
-    } catch (error) {
-      if (error instanceof Error && error.message === accountKeyListTooLongMessage) throw error
-      throw new Error('未能获取该密钥的额度设置，暂未撤销。请稍后重试。')
-    }
-    // 记录读坏时，只有不限额、不到期的 Key 撤了也没有限制可丢，照常撤；设了限制的
-    // 不知道该记到哪个工具名下，撤了换新就会变成不限额，先停下。
-    if (!cached) {
-      if (key && key.unlimitedQuota && !key.expiredAt) return null
-      throw new Error('未能读取本机记录的工具密钥，无法确认该密钥是否正被工具使用，暂未撤销。请重新打开软件后重试。')
-    }
-    // 本机记着这是某个工具在用的 Key，列表里却找不到：分不清它有没有上限，按不限额
-    // 撤了再换新，就等于悄悄放开了上限。停下，不撤。
-    if (!key) throw new Error('账号的密钥列表中未找到该密钥，暂未撤销。请刷新密钥列表后重试。')
-    if (key.unlimitedQuota && !key.expiredAt) return null
-    return { provider: cached.provider, key }
-  }
-  registerTrustedHandler('account:sync-managed-cli-keys', async () => {
+  const setup = service.accountToolSetup
+  async function syncManagedCliKeys() {
     ctx.switchedSkillAccount = undefined
     await options.startupQuiet?.whenOver()
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
@@ -143,7 +117,8 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
       return { ...summary, imageSkillWarning }
     }
-  })
+  }
+  registerTrustedHandler('account:sync-managed-cli-keys', () => syncManagedCliKeys())
   // 首页「画图技能为旧版本」那句的「更新」（「星芒画图 skill 优化需求」A3）。不带参数：换哪几份、换成什么，都由主进程
   // 照这一版随包的文件定，界面给不了路径也给不了内容。客户改过的那份先另存成同名加 .bak 再换，存不成就不换。
   registerTrustedHandler('account:update-image-skill', async () => {
@@ -234,36 +209,20 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:revoke-key', async (_event, id: unknown) => {
     const keyId = parseAccountRevokeKeyId(id)
     const userId = accountService.getSessionState().account?.userId
-    const limited = userId ? await limitedManagedKey(userId, keyId) : null
-    // 先落盘再撤销：撤销成功后软件随时可能被关，换新那一步要能在下次打开时照着签。
-    const slot = userId && limited ? replacementSlot(userId, limited.provider) : null
-    if (slot && limited) {
-      const { remainQuota, unlimitedQuota, expiredAt } = limited.key
-      try {
-        await keyReplacements.set(slot, { remainQuota, unlimitedQuota, expiredAt })
-      } catch (error) {
-        // 记录读坏了，稍后再试也没用：要先让用户亲手「重新写入密钥」清掉它（见
-        // provisioningAccountService 的 explicit 分支）。
-        if (error instanceof ManagedKeyReplacementUnreadableError) throw new Error(managedKeyReplacementUnreadableRevokeMessage)
-        throw new Error('未能保存该密钥的额度设置，暂未撤销。请稍后重试。')
-      }
-    }
-    try {
-      await accountService.revokeKey(keyId)
-    } catch (error) {
-      // 撤销报错不等于没撤成：服务端可能撤了、只是回话丢了（#475）。只有在列表里
-      // 还看得见这把 Key 时才确定没撤，删掉记下的限制；看不见或查不了就留着，
-      // 换新时照抄，宁可多限一次也不悄悄放开。
-      if (slot) {
-        const stillThere = await findAccountKeyById((query) => accountService.listKeys(query), keyId)
-          .then((key) => key !== null, () => false)
-        if (stillThere) await keyReplacements.remove(slot).catch(() => undefined)
-      }
-      throw error
-    }
+    // 撤完缓存就清了，先记下是哪个工具在用。
+    const inUse = userId && setup?.active && options.managedCliKeys
+      ? (await options.managedCliKeys.read(userId).catch(() => [])).find((entry) => entry.id === keyId)?.provider : undefined
+    await revokeAccountKey({
+      accountService,
+      managedCliKeys: options.managedCliKeys,
+      keyReplacements,
+      replacementSlot,
+      previewOnboarding: options.previewOnboarding,
+    }, userId, keyId)
     if (userId) {
       noteKeyRevoked(userId, keyId)
       await invalidateAccountKeyCaches(userId, keyId)
+      if (inUse && isActiveProviderId(inUse)) setup?.keyRevoked(inUse)
     }
   })
   // 「启用」不动这把密钥的明文、名字和分组，本机记着的工具密钥照旧对得上，所以不清缓存
@@ -339,4 +298,70 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
         previewOnboarding: options.previewOnboarding })
     })()
   })
+
+  // 自动写密钥整套在主进程做（M1-04e），用的是上面同一份签发、同一份写入。撤通道以后不再写。
+  function currentSetupAccount(): { scope: string } | null {
+    if (options.previewOnboarding || ctx.startupGate?.pending() || options.realmAccounts?.stalledAccount()) return null
+    // 正在登录、退出、切换：这时读到的还是上一个账号。
+    try { options.realmAccounts?.assertReady() } catch { return null }
+    const session = accountService.getSessionState()
+    if (!session.authenticated || !session.account) return null
+    const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    return { scope: JSON.stringify([siteId, session.account.userId, accountService.getSessionRevision?.() ?? null]) }
+  }
+  function currentSetupPerson(): string | null | undefined {
+    const stalled = options.realmAccounts?.stalledAccount()
+    if (stalled) return JSON.stringify([stalled.siteId, stalled.userId])
+    if (options.previewOnboarding || ctx.startupGate?.pending()) return undefined
+    try { options.realmAccounts?.assertReady() } catch { return undefined }
+    const session = accountService.getSessionState()
+    if (!session.authenticated || !session.account) return null
+    return JSON.stringify([accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov', session.account.userId])
+  }
+  setup?.bind({
+    account: currentSetupAccount,
+    person: currentSetupPerson,
+    async readConfig() {
+      const scope = currentSetupAccount()?.scope
+      const userId = accountService.getSessionState().account?.userId
+      if (!scope || !userId) return { ...service.getConfig(options.previewOnboarding), ownershipPending: true }
+      const keys = options.managedCliKeys ? await options.managedCliKeys.read(userId).catch(() => []) : []
+      if (currentSetupAccount()?.scope !== scope) return { ...service.getConfig(options.previewOnboarding), ownershipPending: true }
+      return service.getConfig(options.previewOnboarding, keys)
+    },
+    syncKeys: syncManagedCliKeys,
+    async configure({ provider, preferredModel, confirmExpiredReplacement }, assertCurrent) {
+      const outcome = await configureManagedClis(
+        confirmExpiredReplacement ? explicitProvisioning : automaticProvisioning,
+        {
+          fetchAvailableModels: (apiKey, request) => service.fetchAvailableModels(apiKey, request),
+          noteRouteFollowRestart: async (written) => { await service.noteRouteFollowRestart?.(written) },
+          // 客户确认的是「换掉到期的那把」，不是「盖掉我自己的配置」：来源照旧按自动那一档核对。
+          saveConfig: (payload, preview, check, ownership) => service.saveConfig(payload, preview, () => {
+            assertCurrent()
+            check?.()
+          }, ownership ? { ...ownership, automatic: true } : ownership),
+        },
+        [provider],
+        preferredModel ? { [provider]: preferredModel } : {},
+        options.previewOnboarding,
+        options.managedCliKeys,
+        'merge',
+        confirmExpiredReplacement ? 'explicit' : 'automatic',
+        [],
+        confirmExpiredReplacement === true,
+      )
+      logManagedCliFailures(outcome)
+      return outcome
+    },
+    async fillTemplates(retry) {
+      if (!service.fillToolTemplateDefaults) return { filled: [] }
+      const context = await ctx.readBackupAccountContext()
+      return service.fillToolTemplateDefaults((provider) => { options.backupStore.create(provider, 'pre-save', undefined, context) }, retry)
+    },
+  })
+  // 恢复成败都算结束；没恢复成的那种 account() 自己会答「还没有账号」。
+  const sessionSettled = () => setup?.accountChanged()
+  void ctx.accountSessionReady.then(sessionSettled, sessionSettled)
+  return () => setup?.bind(null)
 }

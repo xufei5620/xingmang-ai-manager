@@ -435,7 +435,7 @@ function parseUiSkin(value: unknown): AppUiSkin | undefined {
 }
 
 function parseUiScale(value: unknown): AppSettings['uiScale'] {
-  return value === '90' || value === '100' || value === '110' ? value : undefined
+  return value === '90' || value === '100' || value === '110' || value === '125' ? value : undefined
 }
 
 function parseCloseBehavior(value: unknown): AppSettings['closeBehavior'] {

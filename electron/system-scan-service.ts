@@ -983,15 +983,27 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
     npmExecutable?: string | null,
     npmGlobalRoot?: string | null,
     executablePath?: string | null,
+    options?: { readOnly?: boolean },
   ): Promise<{ status: ToolStatus; installation: CliInstallation | null }> {
     const cliEnvironment = providerEnvironment(provider)
-    const installation = await resolveCliInstallationForService(provider, {
-      env: cliEnvironment,
-      executablePath,
-      npmExecutable,
-      npmGlobalRoot,
-      platform,
-    })
+    let installation: CliInstallation | null
+    try {
+      installation = await resolveCliInstallationForService(provider, {
+        env: cliEnvironment,
+        executablePath,
+        npmExecutable,
+        npmGlobalRoot,
+        platform,
+        // 没有全局根时仍按命令旁的清单找包，不另起可能写日志的 npm。
+        ...(options?.readOnly ? { readOnly: true, queryNpmRoot: async () => null } : {}),
+      })
+    } catch (error) {
+      if (!options?.readOnly) throw error
+      return {
+        status: { installed: false, version: null, path: null, installDirectory: null, detectionFailed: true },
+        installation: null,
+      }
+    }
     const installTarget = resolveCliInstallTarget(provider, npmGlobalRoot ?? null)
     if (
       !installation
@@ -1001,6 +1013,27 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
         status: { installed: false, version: null, path: null, installDirectory: null, installTarget },
         installation: null,
       }
+    }
+    // 工作台安装前只查占用。不能借检测修复 agent 链接、暂存原生程序或执行它问版本。
+    // 只读结果不授予启动或卸载能力，安装后的来源与版本核对仍走完整流程。
+    if (options?.readOnly) {
+      const status: ToolStatus = {
+        installed: true,
+        version: installation.source === 'npm' ? installation.packageVersion ?? null : null,
+        path: null,
+        installDirectory: installation.installDirectory,
+        installTarget,
+      }
+      if (platform === 'darwin' && provider === 'grok' && installation.source === 'native') {
+        try {
+          status.version = resolveDarwinGrokCanonicalSelection(
+            cliEnvironment.HOME?.trim() || os.homedir(), installation.commandPath,
+          ).version
+        } catch {
+          status.unrecognizedInstall = true
+        }
+      }
+      return { status, installation }
     }
     // Mac 上认不出来路的 Codex / Grok（R1）：首页改给「使用星芒安装」，见 ToolStatus.unrecognizedInstall。
     let unrecognized = false

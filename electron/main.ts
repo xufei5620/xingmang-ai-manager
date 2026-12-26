@@ -41,6 +41,7 @@ import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
 import { calculateUiZoom, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
+import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
 import { fitOversizedWindow, recoverOffscreenWindow } from './window-recovery'
@@ -119,6 +120,7 @@ import { createCanvasPriceSnapshotReader } from './canvas-price-snapshot'
 import { createCanvasWindowController } from './canvas-window'
 import { resolveCodexHomeContext } from './codex-home'
 import { runCodexContextLimitsMigration } from './codex-config-migration'
+import { recoverPendingToolRoutes } from './tool-route-recovery'
 import { runClaudeDesktopModelRepair } from './claude-desktop-model-repair'
 import { claudeDesktopStartupWorkDelayMs } from './claude-desktop-model-check'
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
@@ -431,7 +433,8 @@ let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
   reducedMotion: boolean
 } = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
 
-function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons = false): void {
+// 必须传：新界面没有系统标题栏，去改它的颜色 Electron 会抛错，设置明明存了却报失败。
+function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons: boolean): void {
   const target = windowForContents(contents)
   const resolved = resolveInitialWindowAppearance(theme)
   const palette = resolveWindowPalette(theme, resolved.highContrast)
@@ -1316,15 +1319,25 @@ if (!hasSingleInstanceLock) {
     let systemTextScale: number | null | undefined
     if (process.platform === 'win32') void readWindowsTextScaleFactor().then((factor) => { systemTextScale = factor })
 
+    // 必须在第一次配置迁移之前比对换线现场。只有原件或写后结果完全相符才能恢复归属。
+    const routeRecovery = await recoverPendingToolRoutes(managerDataDirectory, rootedOptions.system.providerRoots)
+    if (routeRecovery.protected.length) {
+      runtimeLog.log('warn', 'config', 'route.recovery.protected', '上次换线未完成，已保留现有工具配置，请确认来源', {
+        providers: routeRecovery.protected,
+      })
+    }
     // Overlap the migration's asynchronous marker write with the Windows probe.
     // Both operations still complete before services and the window are created.
-    const migrationPromise = runCodexContextLimitsMigration(managerDataDirectory, rootedOptions.system.providerRoots)
+    // 未确认的内容留给客户处理，既不改文件，也不把一次性迁移记成完成。
+    const migrationPromise = routeRecovery.protected.includes('codex')
+      ? Promise.resolve(null)
+      : runCodexContextLimitsMigration(managerDataDirectory, rootedOptions.system.providerRoots)
     const windowsCliExecutionModePromise = resolveWindowsCliExecutionModeDetailed({
       isPackaged: app.isPackaged,
     })
     try {
       const migration = await migrationPromise
-      if (!migration.skipped) {
+      if (migration && !migration.skipped) {
         runtimeLog.log('info', 'config', 'codex.context-limits.migrated', 'Codex 上下文限制一次性检查已完成', {
           changedFiles: migration.files.length,
           backups: migration.backups.length,
@@ -1359,11 +1372,6 @@ if (!hasSingleInstanceLock) {
     })
     if (uiShell.activeUi === '1.0') {
       setWindowChrome(v1WindowChrome)
-      // 1.0 的设置和更新页接上之前，Mac 应用菜单里先不出这两项。
-      for (const id of ['open-updates', 'open-settings']) {
-        const item = Menu.getApplicationMenu()?.getMenuItemById(id)
-        if (item) item.visible = false
-      }
     }
     const urlPolicy = applicationUrlPolicy(uiShell)
     let uiServices: UiServicesHost | null = null
@@ -1453,6 +1461,8 @@ if (!hasSingleInstanceLock) {
     }
     let readAccountSiteId: () => string = () => 'solov'
     let readExternalClientAccountId: () => string | null = () => null
+    let readAccountRevision = () => 0
+    let readRouteAccount: () => string | null = () => null
     // Codex 有个对话太大、要客户新开对话的那条提示（codex-payload-limit.ts）：系统服务放进设置快照，下面开始盯会话记录。
     const codexPayloadNotices = createCodexPayloadNoticeBoard()
     // 客户正看着星芒时角落那张卡就够了，不另弹系统通知（同付款到账那条）。主窗口建得比这里晚，用到时才读。
@@ -1515,12 +1525,14 @@ if (!hasSingleInstanceLock) {
       appVersion: app.getVersion(),
       getRelaySiteId: () => readAccountSiteId(),
       relayEndpointRouting: toolRouting,
+      runAccountWork: (task) => accountWork.run(task),
       relayToolRouting: {
         applicationLines: () => relayRouting.lines(),
         // 历史账号没有工具线路，也就没有这几样提示。
         status: () => readAccountSiteId() === 'solov' ? toolRouteStatusBoard.status(toolRouteController.snapshot()) : undefined,
       },
       getExternalClientAccountId: () => readExternalClientAccountId(),
+      getExternalClientSessionRevision: () => readAccountRevision(),
       readCurrentManagedCliKeys: () => readCurrentManagedCliKeys(),
       readOtherManagedCliKeyAccounts: () => readOtherManagedCliKeyAccounts(),
       getToolRouteRewriteMode: () => toolRouteRewriteMode,
@@ -1541,14 +1553,17 @@ if (!hasSingleInstanceLock) {
       measureInstallLeftovers,
       ...(process.platform === 'win32'
         ? {
-            ensureWindowsUserPath: (directory: string) => ensureDirectoryOnWindowsUserPath(directory),
-            removeWindowsUserPath: (directory: string) => removeDirectoryFromWindowsUserPath(directory),
+            ensureWindowsUserPath: (directory: string, assertCurrent?: () => void, signal?: AbortSignal, receiptId?: string) =>
+              ensureDirectoryOnWindowsUserPath(directory, { assertCurrent, signal, receiptId }),
+            removeWindowsUserPath: (directory: string, receiptId?: string) =>
+              removeDirectoryFromWindowsUserPath(directory, { onlyOwnedGrok: true, receiptId }),
           }
         : {}),
       ...(process.platform === 'darwin'
         ? {
-            ensureMacosShellProfile: (reason: 'install' | 'startup') => ensureMacosShellProfile({
+            ensureMacosShellProfile: (reason: 'install' | 'startup', assertCurrent?: () => void) => ensureMacosShellProfile({
               reason,
+              assertCurrent,
               // 登录 shell 是 zsh、bash 时顺带给 fish 的那份没写上：主的那份照旧算数，这里只留一笔。
               skipped: (file, error) => runtimeLog.log('warn', 'system', 'cli.shell-profile.fish-skipped', '顺带给 fish 的终端启动设置没写上', {
                 file,
@@ -1615,17 +1630,13 @@ if (!hasSingleInstanceLock) {
       releaseCodexRemote: (action) => releaseCodexRemote(action),
       onCodexConfigChanged: () => resetCodexRemoteSession('config-changed'),
     })
-    const { unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
-      systemService,
-      readAccountSiteId: () => readAccountSiteId(),
-      onOnline: () => uiServices?.onOnline(),
-    })
     const codexPayloadWatch = startCodexPayloadWatch({
       managerDataDirectory,
       codexHome: codexContext.codexHome,
       runtimeLog,
       readAccountSiteId: () => readAccountSiteId(),
-      readAccountOwner: () => readExternalClientAccountId(),
+      readAccountOwner: () => readRouteAccount(),
+      runAccountWork: (task) => toolRouteFollowing.runPayload(task),
       routes: networkRoutes,
       systemService,
       notices: codexPayloadNotices,
@@ -1633,6 +1644,15 @@ if (!hasSingleInstanceLock) {
         kind === 'nearing' ? 'codexPayloadNearing' : kind === 'too-large' ? 'codexPayloadLineTwoTooLarge' : 'codexPayloadTooLarge',
         eventKey,
       ),
+    })
+    const { toolRouteFollowing, unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
+      systemService,
+      readAccountSiteId: () => readAccountSiteId(),
+      readAccountOwner: () => readRouteAccount(),
+      runAccountWork: (task) => accountWork.run(task),
+      onFollowError: (error) => runtimeLog.exception('config', 'route.follow.failed', error),
+      onReadyAccount: codexPayloadWatch.setAccount,
+      onOnline: () => uiServices?.onOnline(),
     })
     const storedSettings = systemService.readStoredConfig()
     const sessionsService = new CodexSessionsService({
@@ -1945,6 +1965,7 @@ if (!hasSingleInstanceLock) {
       },
       onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates') },
       onError: (error) => runtimeLog.exception('window', 'notification.failed', error),
+      onCustomerLimited: () => runtimeLog.log('warn', 'window', 'notification.limited', '短时间内系统通知过多，后面的先不弹出'),
       iconPath: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
       readAutoUpdate: () => updaterService.autoUpdateEnabled(),
     })
@@ -2215,6 +2236,7 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
+        toolRouteFollowing.setAccount(null)
         if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
         // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
@@ -2253,6 +2275,7 @@ if (!hasSingleInstanceLock) {
       // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条），
       // 且工作台须按真实在用账号会话重新收敛（不能在 quiesce 后永久停在未登录态）。
       onTransitionSettled: () => {
+        toolRouteFollowing.setAccount(readRouteAccount())
         const currentSiteId = accounts.getSiteId()
         const currentSession = accounts.client.getSessionState()
         uiServices?.onTransitionSettledBeforePaymentResume()
@@ -2270,6 +2293,7 @@ if (!hasSingleInstanceLock) {
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。
         relayRouteController.ensureWatching(siteId)
         if (state.restoring) relayRouteController.ensureWatching(state.restoring.account.siteId)
+        toolRouteFollowing.setAccount(readRouteAccount())
         const sessionRevision = accounts.client.getSessionRevision!()
         const identity = buildAccountIdentity(siteId, state.account?.userId, sessionRevision)
         uiServices?.onAccountChanged()
@@ -2417,6 +2441,15 @@ if (!hasSingleInstanceLock) {
     readExternalClientAccountId = () => {
       const state = accountService.getSessionState()
       return state.authenticated && state.account ? externalClientOwner(accounts.getSiteId(), state.account.userId) : null
+    }
+    readAccountRevision = () => accountService.getSessionRevision!()
+    readRouteAccount = () => {
+      // 迟到重试提交新会话时，候选对象要等回调结束才释放。以已提交的会话为准。
+      if (previewOnboarding || accounts.stalledAccount()) return null
+      const state = accountService.getSessionState()
+      return state.authenticated && state.account
+        ? buildAccountIdentity(accounts.getSiteId(), state.account.userId, readAccountRevision())
+        : null
     }
     // 匿名使用统计（usage-stats.ts，yoyo 10-26 选的「推荐档」）：每天最多发成一次版本、系统、装了哪些工具、
     // 更新和安装成没成功、卡住几次，不带账号和电脑编号。开关 usageStatsEnabled 在上面接反馈报告那里。
@@ -3281,7 +3314,7 @@ if (!hasSingleInstanceLock) {
       onAccountSubscription: (subscription) => { latestTraySubscription = subscription; applicationTray?.updateSnapshot() },
       setWindowMode,
       setWindowTheme: (contents, theme) => {
-        setWindowTheme(contents, theme)
+        setWindowTheme(contents, theme, uiShell.customWindowButtons)
         const appearance = systemService.readStoredConfig()
         const resolved = resolveInitialWindowAppearance(theme)
         canvasController.setAppearance({
@@ -3470,6 +3503,7 @@ if (!hasSingleInstanceLock) {
         realmAccounts: accounts,
         credentialsStore: (siteId) => ensureBusiness(siteId).accountCredentialStore,
         supportsRememberLogin: () => credentialPersistence === 'durable',
+        writeSensitiveClipboard: (text) => sensitiveClipboard.write(text),
         // 跟经典界面的「退出登录」（ipc/handlers/account.ts）停的是同一批。
         stopAccountWork: () => {
           const business = currentBusiness()
@@ -3530,8 +3564,19 @@ if (!hasSingleInstanceLock) {
         notify: (request) => hostNotifier()(request),
         sessionFetch,
         routedRelayFetch,
+        // 对话服务的内部入口、没人看着时用的模型接好以后，换成返回那一份。
+        hostedChats: () => null,
+        unattendedModel: () => null,
+        windowsExecution: windowsCliExecution,
+        remoteFeatures,
       },
     })
+    // 注册已绑定工具的账号钩子。只等真实的恢复请求，界面可提前显示的超时信号不能解锁配置写入。
+    // 恢复迟到或首次恢复失败时，后续账号变化仍会唤起同一队列。
+    void accountSessionReady.then(() => {
+      toolRouteFollowing.setAccount(readRouteAccount())
+      toolRouteFollowing.setReady()
+    }).catch((error) => runtimeLog.exception('config', 'route.startup.failed', error))
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())
     quitCleanup.add('keep-awake', () => {
       cliKeepAwake.dispose()
@@ -3879,6 +3924,13 @@ if (!hasSingleInstanceLock) {
       trayAvailable: () => applicationTray?.available ?? false,
       requestCloseDecision: async () => {
         const trayReady = applicationTray?.available ?? false
+        // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
+        if (trayReady) {
+          const running = uiServices?.activeWork().reduce((total, { count }) => total + count, 0) ?? 0
+          const installing = resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
+          const choice = await askUiCloseChoice({ runningTaskCount: running + installing })
+          if (choice) return choice
+        }
         const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady)
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: '关闭星芒AI管理工具', message: '关闭窗口后如何处理？',
@@ -3891,6 +3943,7 @@ if (!hasSingleInstanceLock) {
         const decision = trayReady ? result.response === 0 ? 'hide' : result.response === 1 ? 'quit' : 'cancel' : result.response === 0 ? 'quit' : 'cancel'
         return { decision, remember: result.checkboxChecked }
       },
+      dismissCloseDecision: dismissUiCloseChoice,
       rememberCloseBehavior: async (closeBehavior) => {
         await systemService.updateStoredConfig({ version: 2, closeBehavior })
         runtimeLog.log('info', 'window', 'close.remembered', closeBehavior === 'tray' ? '以后点关闭直接缩到托盘' : '以后点关闭直接退出')
@@ -4358,7 +4411,7 @@ if (!hasSingleInstanceLock) {
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },
-      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup'] as const, offersToolLaunch: false } : {}),
+      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup', 'settings', 'updates'] as const, offersToolLaunch: false } : {}),
       ...(uiShell.trayUiSwitch
         ? {
             uiSwitchLabel: uiShell.trayUiSwitch.label,

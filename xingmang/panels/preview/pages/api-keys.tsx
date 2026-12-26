@@ -6,8 +6,8 @@ import { definePreviewPage, type PreviewContext } from '../preview-page'
 import { monday } from '../sample-scenes'
 
 const sampleKeys: ReadonlyArray<AccessKeySummary> = [
-  { id: 'editor', name: '编辑器', tail: '7f2a', usedLabel: '¥3.20', enabled: true },
-  { id: 'team', name: '团队成员', tail: '91cd', usedLabel: '¥6.40', enabled: true },
+  { id: 'editor', name: '编辑器', tail: '7f2a', usedLabel: '$3.20', enabled: true },
+  { id: 'team', name: '团队成员', tail: '91cd', usedLabel: '$6.40', enabled: true },
 ]
 
 interface ApiKeysScene {
@@ -18,20 +18,25 @@ function ApiKeysPreview({ data, context }: { data: ApiKeysScene; context: Previe
   const [keys, setKeys] = useState(sampleKeys)
   const [ownKey, setOwnKey] = useState(false)
   useSteps(data.steps)
+
+  async function changeEnabled(id: string, enabled: boolean) {
+    setKeys((current) => current.map((key) => key.id === id ? { ...key, enabled } : key))
+    return { ok: true } as const
+  }
+
   return (
     <ApiKeysPage
       keys={keys}
       onReload={context.notYet}
       onCreate={async ({ name: wanted }) => {
         await wait(120)
-        const created: AccessKeySummary = { id: wanted, name: wanted, tail: 'k3d8', usedLabel: '¥0.00', enabled: true }
+        const created: AccessKeySummary = { id: wanted, name: wanted, tail: 'k3d8', usedLabel: '$0.00', enabled: true }
         setKeys((current) => [created, ...current])
         return { ok: true, key: created }
       }}
-      onEnabledChange={async (id, enabled) => {
-        setKeys((current) => current.map((key) => key.id === id ? { ...key, enabled } : key))
-        return { ok: true }
-      }}
+      modelScopes={[{ value: 'all', label: '全部模型' }, { value: 'text', label: '仅文本模型' }, { value: 'media', label: '仅图片与视频' }]}
+      onEnable={(id) => changeEnabled(id, true)}
+      onDisable={(id) => changeEnabled(id, false)}
       onDelete={async (id) => {
         setKeys((current) => current.filter((key) => key.id !== id))
         return { ok: true }

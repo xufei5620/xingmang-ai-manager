@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { runCommand, trustedCommandEnvironment } from './command-runner'
+import { removeTreeSync } from './remove-tree'
 
 export interface DarwinCliFileIdentity {
   dev: bigint
@@ -63,7 +64,7 @@ export function disposeDarwinCliStagingAtExit(): void {
   for (const record of drainStagedDarwinCliRecords()) {
     if (record.cacheKey) continue
     try {
-      fs.rmSync(record.directory, { recursive: true, force: true })
+      removeTreeSync(record.directory)
     } catch {
       // Process exit cleanup is best effort; the next start sweeps what is left.
     }

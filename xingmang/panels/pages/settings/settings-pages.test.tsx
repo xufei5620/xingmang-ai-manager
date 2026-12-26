@@ -13,8 +13,8 @@ async function succeed() {
   return { ok: true } as const
 }
 
-function drawKeys(change: { keys: ReadonlyArray<{ id: string; name: string; tail: string; usedLabel: string; enabled: boolean }> | null; loadFailure?: string }): string {
-  return renderToStaticMarkup(<ApiKeysPage {...change} onReload={doNothing} onCreate={async () => ({ ok: false, message: '' })} onEnabledChange={succeed} onDelete={succeed} onReveal={async () => ({ ok: false, message: '' })} onCopySecret={succeed} onCopyAddress={succeed} onTest={async () => ({ ok: false, message: '' })} />)
+function drawKeys(change: { keys: ReadonlyArray<{ id: string; name: string; tail: string; usedLabel?: string; enabled: boolean }> | null; loadFailure?: string }): string {
+  return renderToStaticMarkup(<ApiKeysPage {...change} onReload={doNothing} onCreate={async () => ({ ok: false, message: '' })} modelScopes={null} onEnable={succeed} onDisable={succeed} onDelete={succeed} onReveal={async () => ({ ok: false, message: '' })} onCopySecret={succeed} onCopyAddress={succeed} onTest={async () => ({ ok: false, message: '' })} />)
 }
 
 function drawControl(state: DesktopControlState): string {

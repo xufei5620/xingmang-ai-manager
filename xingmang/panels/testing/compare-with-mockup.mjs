@@ -44,14 +44,17 @@ function serveDist() {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)))
 }
 
-function freeze() {
+/** AI 做出来的网页：界面稿里是活的网页，真实界面只能放图片，字和像素都对不上。两边都藏起来，只比外面的边框、按钮和盖在上面的东西。 */
+const madePages = '.gfn, .gfn *, .wpg, .wpg *, .group-chat-fan, .group-chat-fan *, .group-chat-picture'
+
+function freeze(hidden) {
   const style = document.createElement('style')
-  style.textContent = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition:none!important;caret-color:transparent!important}canvas{visibility:hidden!important}'
+  style.textContent = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition:none!important;caret-color:transparent!important}canvas{visibility:hidden!important}' + `${hidden}{visibility:hidden!important}`
   document.head.append(style)
 }
 
 /** 每段直接露在外面的字：内容、位置、字号、粗细、颜色。 */
-function readTexts() {
+function readTexts(hidden) {
   // React 会把“¥”和数字拆成两段文字，合起来再比；页面截完图就扔，改了也没关系。
   document.body.normalize()
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
@@ -59,7 +62,8 @@ function readTexts() {
   while (walker.nextNode()) {
     const node = walker.currentNode
     const parent = node.parentElement
-    if (!parent || parent.closest('script,style')) continue
+    // `.art` 是封面图里画的字，图对得上就行。
+    if (!parent || parent.closest(`script,style,.art,${hidden}`)) continue
     // 界面稿给“…”单独包了一层，一句话成了三段；真实界面靠字体画引号，还是一段。两边都在引号处断开再比。
     let start = 0
     for (const piece of (node.textContent ?? '').split(/(“[^”]*”)/)) {
@@ -155,7 +159,7 @@ async function settle(page) {
 
 async function drawMockup(page, mockup, { page: name, script }) {
   await page.goto(`${pathToFileURL(path.join(mockup, 'local.html')).href}?${Math.random()}#${name}`)
-  await page.evaluate(freeze)
+  await page.evaluate(freeze, madePages)
   // 界面稿自己的全局变量：关掉演示用的说明条，再切到要比的状态。
   await page.evaluate('window.NOALT = 1; S.ann = false; draw()')
   if (script) await page.evaluate(/click\(\)$|^toast/.test(script) ? script : `${script}; draw()`)
@@ -164,7 +168,7 @@ async function drawMockup(page, mockup, { page: name, script }) {
 
 async function drawActual(page, origin, name) {
   await page.goto(`${origin}/?scenario=${encodeURIComponent(name)}`)
-  await page.evaluate(freeze)
+  await page.evaluate(freeze, madePages)
   await settle(page)
 }
 
@@ -202,7 +206,7 @@ async function compareOne(context, name) {
     actualPage.on('console', (message) => message.type() === 'error' && errors.push(message.text()))
     await Promise.all([drawMockup(mockupPage, options.mockup, states[name]), drawActual(actualPage, origin, name)])
     // 鼠标都停在角上，免得一边是悬停样子。
-    const [expected, actual, expectedTexts, actualTexts] = await Promise.all([mockupPage.screenshot(), actualPage.screenshot(), mockupPage.evaluate(readTexts), actualPage.evaluate(readTexts)])
+    const [expected, actual, expectedTexts, actualTexts] = await Promise.all([mockupPage.screenshot(), actualPage.screenshot(), mockupPage.evaluate(readTexts, madePages), actualPage.evaluate(readTexts, madePages)])
     const pixels = comparePixels(PNG.sync.read(expected), PNG.sync.read(actual))
     const problems = [...errors.map((error) => `报错：${error}`), ...compareTexts(expectedTexts, actualTexts)]
     if (options.out) {
