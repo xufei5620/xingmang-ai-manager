@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { describeMediaRootFolder, suggestMediaRootFolders, type MediaRootChoiceContext, type MediaRootPlace } from '../media-root-choice'
+import {
+  describeMediaRootFolder, detectSyncedFolder, mediaRootFolderName, suggestMediaRootFolders,
+  type MediaRootChoiceContext, type MediaRootPlace,
+} from '../media-root-choice'
+import { MediaRootMoveUnsettled } from '../media-root-move'
 import { RecoveryBusy } from '../recovery-account'
 import type { RecoveryInbox, RecoveryTakeoverReport } from '../recovery-inbox'
 import type { UiResult } from '../native-chat/types'
@@ -39,6 +43,8 @@ interface Session {
   lastMove: StorageMoveOutcome | null
   waiting: number
   needsReview: number
+  createdByDefault: boolean
+  defaultTried: boolean
   places: Map<string, MediaRootPlace>
   found: Map<string, string>
   move: AbortController | null
@@ -111,6 +117,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   function snapshot(session: Session): StorageSnapshot {
     return {
       sessionRevision: session.lease.sessionRevision, state: session.state, displayLocation: session.displayLocation,
+      createdByDefault: session.createdByDefault,
       progress: session.progress, lastMove: session.lastMove,
       waitingWorks: session.waiting, needsReviewWorks: session.needsReview,
     }
@@ -151,12 +158,36 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     if (!alive(session)) return
     const place = report.mediaRoot === 'missing' ? null : await recovery.mediaRoots.describe(userId).catch(() => null)
     if (!alive(session)) return
+    if (report.mediaRoot === 'missing' && await useDefaultFolder(session)) return refresh(session)
+    if (!alive(session)) return
     session.waiting = report.waiting
     session.needsReview = report.needsReview
     session.state = report.mediaRoot === 'moving' ? 'move-paused' : report.mediaRoot
     session.displayLocation = place?.directory ? display(place.directory) : place?.name ?? null
     changed(session)
     if (session.state === 'ready') options.onFolderReady(userId)
+  }
+
+  /**
+   * Older works must not wait for a choice, so a folder is made where the
+   * recommendation would point. The customer is told and can change it later.
+   * A folder that cannot be used, for example because it already holds earlier
+   * works, leaves the choice to the customer.
+   */
+  async function useDefaultFolder(session: Session): Promise<boolean> {
+    if (session.defaultTried) return false
+    session.defaultTried = true
+    try {
+      const [place] = await suggestMediaRootFolders(choice)
+      const directory = place?.directory ?? (choice.platform === 'win32' ? path.win32 : path.posix).join(choice.home, mediaRootFolderName)
+      if (!alive(session) || (!place && detectSyncedFolder(directory, choice))) return false
+      await recovery.chooseFirstRoot(session.lease.userId, directory)
+      session.createdByDefault = true
+      return alive(session)
+    } catch (error) {
+      options.log?.('warn', 'storage.default.failed', error)
+      return false
+    }
   }
 
   async function onAccountChanged(): Promise<void> {
@@ -168,7 +199,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     if (!lease) return
     const session: Session = {
       lease, state: 'checking', displayLocation: null, progress: null, lastMove: null, waiting: 0, needsReview: 0,
-      places: new Map(), found: new Map(), move: null, busy: false, retry: null,
+      createdByDefault: false, defaultTried: false, places: new Map(), found: new Map(), move: null, busy: false, retry: null,
     }
     current = session
     await refresh(session)
@@ -211,6 +242,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   }) => Promise<unknown>): void {
     const controller = new AbortController()
     session.move = controller
+    session.createdByDefault = false
     session.state = 'moving'
     session.progress = null
     session.lastMove = null
@@ -231,7 +263,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
         })
         outcome = { result: 'finished', customerMessage: '已换到新的素材文件夹。原来的文件夹没有改动。', finishedAt: now().toISOString() }
       } catch (error) {
-        const cancelled = controller.signal.aborted
+        const cancelled = controller.signal.aborted && !(error instanceof MediaRootMoveUnsettled)
         if (!cancelled) options.log?.('warn', 'storage.move.failed', error)
         outcome = {
           result: cancelled ? 'cancelled' : 'failed', finishedAt: now().toISOString(),

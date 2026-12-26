@@ -110,7 +110,7 @@
 - `media-root-choice.ts` — 推荐放素材的文件夹（最空的内置非系统盘），认出同步盘和系统盘好提醒
 - `media-storage/` — 素材文件夹给新界面用的主进程服务：登录后接管、选位置、搬家进度、继续或取消、找回；只把盘符和文件夹名给界面，契约在 `xingmang/core/storage-contract.ts`
 - `vault-copy-target.ts` — 历史保险箱「另存一份」接到真的素材文件夹，用同一把锁、同一份清单
-- `generation-desk.ts` — 1.0 扣费生图、生视频的唯一出口：先登记再发，一单只发一次；自动任务超过每分钟 12 次排队、连败 3 次或满 1 小时停下；没存下的作品重新保存或取回，不重发
+- `generation-desk.ts` — 1.0 扣费生图、生视频的唯一出口：先登记再发，一单只发一次；自动任务每分钟 12 次用共用的计数器排队、连败 3 次或满 1 小时停下；没存下的作品重新保存或取回，不重发
 - `generation-records.ts` / `generation-store.ts` — 请求记录（跟素材文件夹走）、防重账本（留在应用数据里）、自动运行状态的格式和读写
 - `generation-results.ts` — 生成结果先暂存、再存进素材文件夹并登记；发请求前真写一次试目录能不能写
 - `canvas-node-executors.ts` — 把运行引擎的 text / image / video 节点接到主进程的文本补全、图片服务、视频服务上；漫剧解析节点用 `drama-parse-prompt.ts` 发提示、`drama-parse.ts` 校验结果

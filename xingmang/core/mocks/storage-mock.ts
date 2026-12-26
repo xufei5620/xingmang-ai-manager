@@ -29,7 +29,7 @@ export function createStorageMock(options: StorageMockOptions = {}): StorageMock
   const initial = options.state ?? 'missing'
   let target: string | null = null
   let snapshot: StorageSnapshot = {
-    sessionRevision: 1, state: initial, progress: null, lastMove: null,
+    sessionRevision: 1, state: initial, progress: null, lastMove: null, createdByDefault: false,
     displayLocation: initial === 'missing' || initial === 'checking' ? null : 'D 盘 · 星芒AI素材',
     waitingWorks: options.waitingWorks ?? 0, needsReviewWorks: options.needsReviewWorks ?? 0,
   }

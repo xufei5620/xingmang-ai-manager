@@ -331,8 +331,14 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     move: (userId: number, directory: string, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult> =>
       withMediaRoot(userId, async (session) => {
         // Whatever is being generated right now still has to be written to the old folder.
-        if (options.takeover?.hasClassicWork()) throw new Error('有作品正在生成，请等它完成后再换文件夹。')
-        return moveMediaRoot(session, directory, moveOptions)
+        // Asked again at the moment the journal is written, because the checks before it take seconds.
+        const assertQuiet = () => {
+          if (options.takeover?.hasClassicWork() || options.takeover?.hasActiveGeneration()) {
+            throw new Error('有作品正在生成，请等它完成后再换文件夹。')
+          }
+        }
+        assertQuiet()
+        return moveMediaRoot(session, directory, assertQuiet, moveOptions)
       }),
     continueMove: (userId: number, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult | null> =>
       withMediaRoot(userId, (session) => continueMediaRootMove(session, moveOptions)),

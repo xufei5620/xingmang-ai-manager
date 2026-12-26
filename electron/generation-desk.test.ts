@@ -8,8 +8,8 @@ import { createActiveIdentityReader } from './active-identity'
 import * as recoveryFiles from './recovery-files'
 import { createRecoveryInbox } from './recovery-inbox'
 import {
-  createGenerationDesk, GenerationNotSubmitted, GenerationPaused, type GenerationInput, type GenerationReply,
-  type GenerationSendContext,
+  createGenerationDesk, GenerationNotSubmitted, GenerationPaused, type GenerationDesk, type GenerationInput, type GenerationReply,
+  type GenerationSendContext, type UnattendedLimiter,
 } from './generation-desk'
 import { parseGenerationLedgerEntry, parseGenerationRequest } from './generation-records'
 import * as results from './generation-results'
@@ -37,10 +37,11 @@ async function fixture(options: { base?: string; siteId?: Shared['siteId']; user
     getSessionRevision: () => state.revision,
     getSessionState: () => ({ authenticated: true, account: { userId: state.userId } }),
   })
+  const desks: GenerationDesk[] = []
   const inbox = createRecoveryInbox({
     userData, identities, assertReady() {}, resolveLegacyVideo: async (): Promise<string> => { throw new Error('none') },
     media: { localVolumes: async () => [path.parse(base).root] },
-    takeover: { hasClassicWork: () => false, mayAlreadyBeStored: async () => false },
+    takeover: { hasClassicWork: () => false, hasActiveGeneration: () => desks.some((desk) => desk.hasActiveRequests()), mayAlreadyBeStored: async () => false },
   })
   const custom = path.join(base, '星芒AI素材')
   await inbox.takeOver(state.userId)
@@ -53,7 +54,33 @@ async function fixture(options: { base?: string; siteId?: Shared['siteId']; user
     waits.push(milliseconds)
     state.time += milliseconds
   })
-  const open = () => createGenerationDesk({ capture: inbox.capture, now: () => state.time, wait })
+  /** Same rule as the shared counter of the automations: 12 units in 60 seconds, first come first served. */
+  function createLimiter() {
+    let granted: { at: number; units: number }[] = []
+    let line: Promise<unknown> = Promise.resolve()
+    const acquire = vi.fn(({ units, signal = new AbortController().signal, onQueued }: Parameters<UnattendedLimiter['acquire']>[0]) => {
+      const turn = line.then(async () => {
+        const full = () => {
+          granted = granted.filter((entry) => entry.at > state.time - 60_000)
+          return granted.reduce((total, entry) => total + entry.units, 0) + units > 12
+        }
+        if (full()) onQueued?.()
+        signal.throwIfAborted()
+        while (full()) await wait(granted[0].at + 60_000 - state.time, signal)
+        signal.throwIfAborted()
+        granted.push({ at: state.time, units })
+      })
+      line = turn.catch(() => undefined)
+      return turn
+    })
+    return { acquire }
+  }
+  const limiter = createLimiter()
+  const open = (shared = limiter) => {
+    const desk = createGenerationDesk({ capture: inbox.capture, now: () => state.time, limiter: shared })
+    desks.push(desk)
+    return desk
+  }
   const account = (root = custom) => path.join(root, realmId, 'user-' + state.userId)
   const owner = { siteId: state.siteId, userId: String(state.userId) }
   const projectId = randomUUID()
@@ -68,7 +95,7 @@ async function fixture(options: { base?: string; siteId?: Shared['siteId']; user
   const request = (value: GenerationInput, root = custom) => parseGenerationRequest(fs.readFileSync(requestFile(key(value), root)), owner, key(value))
   const entry = (value: GenerationInput) => parseGenerationLedgerEntry(fs.readFileSync(entryFile(key(value))), owner, key(value))
   return {
-    base, custom, state, inbox, desk: open(), open, wait, waits, account, projectId, input, key, request, entry, requestFile, entryFile,
+    base, custom, state, inbox, desk: open(), open, limiter, createLimiter, wait, waits, account, projectId, input, key, request, entry, requestFile, entryFile,
     relogin: () => { state.revision += 2 },
   }
 }
@@ -139,7 +166,7 @@ describe('one paid request', () => {
     const value = f.input()
     const send = vi.fn(picture)
     const full = createGenerationDesk({
-      capture: f.inbox.capture,
+      capture: f.inbox.capture, limiter: f.limiter,
       readSpace: async () => ({ availableBytes: 1, totalBytes: 2, measuredPath: '/', deviceId: null }),
     })
     await expect(full.generate(7, value, send)).rejects.toThrow(/空间不足/)
@@ -256,6 +283,40 @@ describe('results that could not be saved', () => {
     return vi.spyOn(results, 'stashGenerationResult').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
   }
 
+  it('does not change the folder while an order waits for its task number, whichever came first', async () => {
+    const f = await fixture()
+    const target = path.join(f.base, '乙', '星芒AI素材')
+    const value = f.input()
+    let arrive = () => {}
+    const arrived = new Promise<void>((resolve) => { arrive = resolve })
+    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+      await arrived
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    const first = f.desk.generate(7, value, send)
+    await vi.waitFor(() => expect(send).toHaveBeenCalled())
+    await expect(f.inbox.mediaRoots.move(7, target)).rejects.toThrow(/正在生成/)
+    arrive()
+    expect((await first).request).toMatchObject({ recovery: 'task', taskId: 'task-1' })
+
+    // Started while the move was already looking at the disks, after its first question.
+    const second = f.input()
+    let started: ReturnType<typeof f.desk.generate> | undefined
+    const readSpace = async () => {
+      started ??= f.desk.generate(7, second, send)
+      return null
+    }
+    await expect(f.inbox.mediaRoots.move(7, target, { readSpace })).rejects.toThrow(/正在生成/)
+    expect((await started)?.request).toMatchObject({ recovery: 'task', taskId: 'task-1' })
+    f.relogin()
+    await f.inbox.mediaRoots.move(7, target)
+    const task = vi.fn(async () => [mp4])
+    const desk = f.open()
+    for (const item of [value, second]) expect(await desk.recover(7, f.key(item), { task })).toMatchObject({ phase: 'saved' })
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
   it('publishes a stashed work later without another order', async () => {
     const f = await fixture()
     const value = f.input()
@@ -301,6 +362,106 @@ describe('results that could not be saved', () => {
     const desk = f.open()
     await expect(desk.recover(7, f.key(second))).rejects.toThrow(/暂无可恢复/)
     expect(f.request(second)).toMatchObject({ phase: 'save_failed_after_charge', recovery: null })
+  })
+
+  /** The disk takes nothing any more, neither the work nor its record. */
+  function fillDisk() {
+    const full = Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    const spies = [
+      vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockRejectedValue(full),
+      vi.spyOn(recoveryFiles, 'createRecoveryPart').mockRejectedValue(full),
+    ]
+    return () => { for (const spy of spies) spy.mockRestore() }
+  }
+
+  it.each(['manual', 'automation'] as const)('saves a result from memory although not even its record could be written (%s)', async (trigger) => {
+    const f = await fixture()
+    const value = f.input({ trigger, ...(trigger === 'manual' ? {} : { runId: randomUUID() }) })
+    let free = () => {}
+    const send = vi.fn(async (): Promise<GenerationReply> => {
+      free = fillDisk()
+      return { kind: 'content', files: [png] }
+    })
+    expect(await f.desk.generate(7, value, send)).toMatchObject({ sent: true, request: { phase: 'save_failed_after_charge', recovery: 'memory' } })
+    expect(f.request(value)).toMatchObject({ phase: 'unconfirmed', recovery: null })
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'save_failed_after_charge', recovery: 'memory' }])
+    expect(f.desk.hasUnsavedResults()).toBe(true)
+    await expect(f.desk.recover(7, f.key(value))).resolves.toMatchObject({ recovery: 'memory' })
+    free()
+    expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
+    expect(f.desk.hasUnsavedResults()).toBe(false)
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('downloads by an address and by a task number that are only in memory', async () => {
+    const f = await fixture()
+    const [linked, tasked] = [f.input(), f.input()]
+    let free = () => {}
+    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+      free = fillDisk()
+      if (context.requestId === linked.requestId) return { kind: 'link', url: 'https://files.example.test/result' }
+      await context.note({ taskId: 'task-9' })
+      return { kind: 'task' }
+    })
+    expect((await f.desk.generate(7, linked, send)).request).toMatchObject({ recovery: 'temp-url' })
+    free()
+    expect((await f.desk.generate(7, tasked, send)).request).toMatchObject({ phase: 'pending_reconcile', recovery: 'task', taskId: 'task-9' })
+    expect(f.request(tasked)).toMatchObject({ phase: 'unconfirmed', taskId: null })
+    expect(f.desk.hasUnsavedResults()).toBe(true)
+    free()
+    expect(await f.desk.recover(7, f.key(linked), { download: async () => ({ status: 200, files: [png] }) })).toMatchObject({ phase: 'saved' })
+    const task = vi.fn(async () => [mp4])
+    expect(await f.desk.recover(7, f.key(tasked), { task })).toMatchObject({ phase: 'saved', taskId: 'task-9' })
+    expect(task).toHaveBeenCalledWith('task-9', expect.anything())
+    expect(f.desk.hasUnsavedResults()).toBe(false)
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    { unitCount: 2, stashed: [png, mp4], first: 'saved' },
+    { unitCount: 2, stashed: [png, png], first: 'pending_reconcile' },
+    { unitCount: 1, stashed: [], first: null },
+  ])('finds work that was stashed just before the power went out ($first)', async ({ unitCount, stashed, first }) => {
+    const f = await fixture()
+    const value = f.input({ unitCount })
+    const send = vi.fn(async (): Promise<GenerationReply> => {
+      const root = { directory: f.account(), rootId: f.inbox.capture(7).owner.userId, generation: 1 }
+      for (const content of stashed) await results.stashGenerationResult(root, f.key(value), content, () => {})
+      const folder = path.join(f.account(), 'stash', 'v1', value.projectId, value.requestId!)
+      fs.mkdirSync(folder, { recursive: true })
+      fs.writeFileSync(path.join(folder, randomUUID() + '.part'), png)
+      fs.writeFileSync(path.join(folder, randomUUID() + '.png'), 'not a picture')
+      // Everything after this point never happened.
+      f.state.revision += 2
+      return { kind: 'content', files: stashed }
+    })
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    expect(f.request(value)).toMatchObject({ phase: 'unconfirmed', assets: [] })
+    const desk = f.open()
+    if (first === null) await expect(desk.recover(7, f.key(value))).rejects.toThrow(/暂无可恢复/)
+    else {
+      const request = await desk.recover(7, f.key(value))
+      expect(request).toMatchObject({ phase: first, recovery: null })
+      expect(request.assets.map((asset) => asset.sha256).sort()).toEqual([...new Set(stashed.map(hash))].sort())
+      for (const asset of request.assets) expect(hash(fs.readFileSync(path.join(f.account(), asset.relativePath)))).toBe(asset.sha256)
+      f.relogin()
+      expect((await f.open().list(7, f.projectId)).requests).toMatchObject([{ phase: first, assets: request.assets }])
+    }
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('treats an order whose record is missing from the folder as still open', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, picture)
+    fs.rmSync(f.requestFile(f.key(value)))
+    f.relogin()
+    const desk = f.open()
+    expect(await desk.list(7, f.projectId)).toEqual({ requests: [], damaged: 1 })
+    const send = vi.fn(picture)
+    await expect(desk.generate(7, f.input({ operationId: value.operationId }), send)).rejects.toThrow(/还没有核对清楚/)
+    expect(send).not.toHaveBeenCalled()
+    await desk.generate(7, f.input({ operationId: value.operationId, startNew: true }), send)
   })
 
   it('downloads a short-lived address once for two clicks, and forgets it when it has expired', async () => {
@@ -408,19 +569,26 @@ describe('automatic work', () => {
     await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
     await f.desk.generate(7, automatic(f, runId, { unitCount: 4 }), picture)
     f.relogin()
-    const desk = f.open()
+    // The counter itself starts empty after a restart.
+    const desk = f.open(f.createLimiter())
     for (let index = 0; index < 14; index++) await desk.generate(7, f.input(), picture)
     expect(f.wait).not.toHaveBeenCalled()
     await desk.generate(7, automatic(f, runId), picture)
     expect(f.waits).toEqual([60_000])
   })
 
-  it('does not count a request that was never sent', async () => {
+  it('takes no turn for the customer, for finished work or for a run that has stopped', async () => {
     const f = await fixture()
     const runId = randomUUID()
-    await expect(f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), async () => { throw new GenerationNotSubmitted() })).rejects.toThrow(/未提交/)
-    await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
-    expect(f.wait).not.toHaveBeenCalled()
+    const value = automatic(f, runId)
+    await f.desk.generate(7, f.input(), picture)
+    expect(f.limiter.acquire).not.toHaveBeenCalled()
+    await f.desk.generate(7, value, picture)
+    expect(f.limiter.acquire).toHaveBeenCalledTimes(1)
+    await f.desk.generate(7, { ...value, requestId: randomUUID() }, picture)
+    await f.desk.stopRun(7, runId)
+    await expect(f.desk.generate(7, automatic(f, runId), picture)).rejects.toMatchObject({ kind: 'stopped' })
+    expect(f.limiter.acquire).toHaveBeenCalledTimes(1)
   })
 
   it('stops after three failures in a row and stays stopped after a restart until the customer continues', async () => {

@@ -24,6 +24,12 @@ export interface RecoveryTakeoverOptions extends RecoveryTakeoverPolicy {
    * with nowhere left to write it.
    */
   hasClassicWork(): boolean
+  /**
+   * True while a paid generation or its fetch is running: hasActiveRequests()
+   * of the generation desk. Whoever wires the desk has to pass it. Without it a
+   * change of media folder could start while a task number is still on its way.
+   */
+  hasActiveGeneration(): boolean
 }
 
 // The old services keep writing until the switch. Compare the files themselves

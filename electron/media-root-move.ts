@@ -57,6 +57,11 @@ export interface MediaRootMoveResult {
   leftBehind: number
 }
 
+/** Neither finished nor taken back. Both folders are whole, but the customer has to continue or cancel first. */
+export class MediaRootMoveUnsettled extends Error {
+  constructor() { super('搬家停在一半，还没有退回原来的文件夹。请先选择继续或取消。') }
+}
+
 interface MoveTransaction {
   version: 1
   transactionId: string
@@ -520,9 +525,14 @@ async function run(context: MoveContext): Promise<MediaRootMoveResult> {
   } catch (error) {
     // Give the old folder back at once. If the account has changed or the disk
     // is gone this fails too, and the journal waits for the next login.
-    const state = await interrupted(session).catch(() => null)
+    let unsettled = false
+    const state = await interrupted(session).catch(() => {
+      unsettled = true
+      return null
+    })
     if (state?.switched) throw new Error('已经换到新文件夹，还差最后一步。请重新打开软件，会自动完成。')
-    if (state) await undo(session, state.transaction, custom).catch(() => undefined)
+    if (state) await undo(session, state.transaction, custom).catch(() => { unsettled = true })
+    if (unsettled) throw new MediaRootMoveUnsettled()
     throw readable(error)
   }
 }
@@ -559,7 +569,7 @@ async function inspectTarget(session: RecoverySession, table: MediaRootTable, cu
 
 /** Copies this account's folder to a new place, checks every file, and only then uses the new one. */
 export async function moveMediaRoot(
-  session: RecoverySession, directory: string, options: MediaRootMoveOptions = {},
+  session: RecoverySession, directory: string, assertQuiet: () => void, options: MediaRootMoveOptions = {},
 ): Promise<MediaRootMoveResult> {
   return withMoveLock(session, async () => {
     const { assertCurrent } = session
@@ -601,7 +611,10 @@ export async function moveMediaRoot(
       const stale = path.join(path.dirname(file), '.transaction.json.bak')
       assertRecoveryPath(stale)
       if (localPathPresentSync(stale)) unverifiable()
-      await writeRecoveryJson(file, null, transaction, assertCurrent)
+      await writeRecoveryJson(file, null, transaction, () => {
+        assertCurrent()
+        assertQuiet()
+      })
       return { session, transaction, raw, table, source, custom: directory, options }
     }, source)
     return run(context)

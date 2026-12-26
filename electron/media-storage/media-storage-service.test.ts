@@ -22,7 +22,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
 })
 
-function fixture() {
+function fixture(options: { defaultFolder?: boolean } = {}) {
   const base = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-storage-'))
   cleanups.push(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }))
   const userData = path.join(base, 'app')
@@ -30,6 +30,11 @@ function fixture() {
   const image = path.join(old, 'ai-unsaved-images', 'user-7', createHash('sha256').update(png).digest('hex') + '.png')
   fs.mkdirSync(path.dirname(image), { recursive: true })
   fs.writeFileSync(image, png)
+  if (!options.defaultFolder) {
+    // Someone else's folder has the name already, so the choice is the customer's.
+    fs.mkdirSync(path.join(base, '星芒AI素材'))
+    fs.writeFileSync(path.join(base, '星芒AI素材', '别的.txt'), 'theirs')
+  }
   let revision = 1
   let userId: number | null = 7
   let busy = false
@@ -40,7 +45,7 @@ function fixture() {
   const media = { localVolumes: async () => [path.parse(base).root] }
   const recovery = createRecoveryInbox({
     userData, identities, assertReady() {}, resolveLegacyVideo: async (): Promise<string> => { throw new Error('none') }, media,
-    takeover: { hasClassicWork: () => busy, mayAlreadyBeStored: async () => false },
+    takeover: { hasClassicWork: () => busy, hasActiveGeneration: () => false, mayAlreadyBeStored: async () => false },
   })
   const onFolderReady = vi.fn((id: number) => { void recovery.images.flush(id) })
   const openDirectory = vi.fn(async (_directory: string) => {})
@@ -50,7 +55,8 @@ function fixture() {
     recovery, onFolderReady, openDirectory, retryDelayMs: 5,
     getLease: (): UiAccountLease | null => userId === null ? null : { siteId: 'xm', userId, sessionRevision: revision },
     choice: {
-      platform: process.platform, home: base, env: process.env, media,
+      platform: process.platform, home: base, // Windows then suggests the home folder, never a real folder on the test machine's disks.
+      env: { ...process.env, SystemDrive: path.parse(base).root.slice(0, 2) }, media,
       readSpace: async () => ({ availableBytes: 50 * 1024 ** 3, totalBytes: 100 * 1024 ** 3 }) as never,
     },
     pickFolder: async () => picked,
@@ -82,6 +88,18 @@ describe('media storage service', () => {
     expectTypeOf<StorageDomainService>().toEqualTypeOf<contract.StorageDomainService>()
     expectTypeOf<StorageDomainEvent>().toEqualTypeOf<contract.StorageDomainEvent>()
     expect(STORAGE_FOLDER_STATES).toEqual(contractStates)
+  })
+
+  it('makes the recommended folder by itself, so older works never wait for a choice', async () => {
+    const f = fixture({ defaultFolder: true })
+    await f.host.onAccountChanged()
+    expect(await f.state()).toMatchObject({ state: 'ready', createdByDefault: true, displayLocation: expect.stringContaining('星芒AI素材') })
+    expect(f.onFolderReady).toHaveBeenCalledExactlyOnceWith(7)
+    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    expect(fs.readFileSync(f.image).equals(png)).toBe(true)
+    f.switchTo(7)
+    await f.host.onAccountChanged()
+    expect(await f.state()).toMatchObject({ state: 'ready', createdByDefault: false, waitingWorks: 0 })
   })
 
   it('takes over at login, asks for a folder, and brings the waiting works back once it is chosen', async () => {

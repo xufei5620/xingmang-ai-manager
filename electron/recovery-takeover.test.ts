@@ -80,7 +80,7 @@ function fixture(options: FixtureOptions = {}) {
   }
   const manager = createRecoveryInbox({
     ...shared,
-    takeover: { hasClassicWork, mayAlreadyBeStored: createStoredClipProbe({ libraryRoots: async () => [library] }) },
+    takeover: { hasClassicWork, hasActiveGeneration: () => false, mayAlreadyBeStored: createStoredClipProbe({ libraryRoots: async () => [library] }) },
   })
   /** Exactly how 0.2.28 builds it: no takeover option. */
   const classicManager = () => createRecoveryInbox(shared)
@@ -445,7 +445,7 @@ describe('first media folder', () => {
       identities: createActiveIdentityReader({ siteId: 'solov', realmId: 'xm-account', accountOrigin: 'https://unit.test' }, {
         getSessionRevision: () => 1, getSessionState: () => ({ authenticated: true, account: { userId: 7 } }),
       }),
-      takeover: { hasClassicWork: () => false, mayAlreadyBeStored: async () => false },
+      takeover: { hasClassicWork: () => false, hasActiveGeneration: () => false, mayAlreadyBeStored: async () => false },
     })
     await expect(elsewhere.chooseFirstRoot(7, f.custom)).rejects.toThrow()
     expect(fs.existsSync(f.custom)).toBe(false)
@@ -507,6 +507,6 @@ function createReinstalled(f: ReturnType<typeof fixture>) {
     identities: createActiveIdentityReader({ siteId: 'solov', realmId: 'xm-account', accountOrigin: 'https://unit.test' }, {
       getSessionRevision: () => 1, getSessionState: () => ({ authenticated: true, account: { userId: 7 } }),
     }),
-    takeover: { hasClassicWork: () => false, mayAlreadyBeStored: async () => false },
+    takeover: { hasClassicWork: () => false, hasActiveGeneration: () => false, mayAlreadyBeStored: async () => false },
   })
 }

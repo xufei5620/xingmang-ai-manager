@@ -4,19 +4,21 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { inspectAiImage } from './ai-asset-store'
 import { inspectMp4Video } from './ai-video-asset-store'
+import { readDirectoryEntries } from './bounded-directory'
 import { copyBoundedFileExclusive } from './bounded-file'
 import { requireEvidence, type RecoverySession } from './recovery-account'
 import {
   assertRecoveryPath, createRecoveryPart, ensureRecoveryDirectory, hashRecoveryFile, publishRecoveryFile, readRecoveryFile,
-  streamRecoveryVideoPart, writeRecoveryJson,
+  recoveryDirectoryExists, streamRecoveryVideoPart, writeRecoveryJson,
 } from './recovery-files'
-import { parseStrictJson } from './recovery-inbox-v1'
+import { isRecoveryUuid, parseStrictJson } from './recovery-inbox-v1'
 import { objectIndex, type RecoveryRoot } from './recovery-media-root'
 import { localPathPresentSync } from './safe-local-data'
 import { assetRelativePath, stashRelativePath, type GenerationAsset, type GenerationKey } from './generation-records'
 
 const LABEL = '生成的作品'
 const MAXIMUM_ASSET_BYTES = 512 * 1024 * 1024
+const MAXIMUM_IMAGE_BYTES = 128 * 1024 * 1024
 
 /** Finished bytes, or a video that is written to disk while it downloads. */
 export type GenerationContent = Buffer | { stream(write: (chunk: Buffer) => Promise<void>): Promise<Buffer> }
@@ -73,6 +75,39 @@ export async function stashGenerationResult(
     } catch { /* An unexpected file is left alone. */ }
     throw error
   }
+}
+
+/**
+ * What an interrupted app had already put next to a request without recording
+ * it. A finished name only appears after the whole file was written, so a
+ * leftover ".part" never counts. The same picture kept twice counts once.
+ */
+export async function findStashedResults(
+  session: RecoverySession, root: RecoveryRoot, key: GenerationKey, known: readonly GenerationAsset[],
+): Promise<GenerationAsset[]> {
+  const directory = path.dirname(path.join(root.directory, stashRelativePath(key, randomUUID(), 'png')))
+  if (!recoveryDirectoryExists(directory)) return []
+  const names = (await readDirectoryEntries(directory, 1_024, LABEL)).filter((entry) => entry.isFile()).map((entry) => entry.name)
+  const found: GenerationAsset[] = []
+  for (const name of names.sort()) {
+    const [objectId, extension, more] = name.split('.')
+    if (more !== undefined || !isRecoveryUuid(objectId) || known.some((asset) => asset.objectId === objectId)) continue
+    try {
+      const relativePath = stashRelativePath(key, objectId, extension)
+      const file = await hashRecoveryFile(path.join(root.directory, relativePath), MAXIMUM_ASSET_BYTES)
+      if (!file) continue
+      // A picture needs more than its first bytes to be recognised.
+      const head = extension === 'mp4' ? file.prefix : await readRecoveryFile(path.join(root.directory, relativePath), MAXIMUM_IMAGE_BYTES)
+      if (!head || inspect(head) !== extension) continue
+      if ([...known, ...found].some((asset) => asset.sha256 === file.sha256)) continue
+      found.push({ objectId, rootId: root.rootId, relativePath, bytes: file.bytes, sha256: file.sha256 })
+    } catch {
+      // Left where it is. The request stays open for the customer to check.
+      session.assertCurrent()
+    }
+  }
+  session.assertCurrent()
+  return found.slice(0, 64 - known.length)
 }
 
 /** Caller holds the root lock. Safe to repeat after an interruption at any point. */

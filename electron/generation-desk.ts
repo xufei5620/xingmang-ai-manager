@@ -6,7 +6,7 @@ import { recoveryRoot } from './recovery-delivery'
 import { isRecoveryUuid } from './recovery-inbox-v1'
 import { assertRecoveryRoot, type RecoveryRoot } from './recovery-media-root'
 import {
-  discardGenerationStash, probeGenerationOutput, publishGenerationResult, stashGenerationResult, type GenerationContent,
+  discardGenerationStash, findStashedResults, probeGenerationOutput, publishGenerationResult, stashGenerationResult, type GenerationContent,
 } from './generation-results'
 import {
   generationTriggers, isServerId, type GenerationAsset, type GenerationKey, type GenerationLedgerEntry,
@@ -73,16 +73,29 @@ export interface GenerationResult {
   sent: boolean
 }
 
+/** electron/automations/unattended-rate-limiter.ts, created once by the main process. */
+export interface UnattendedLimiter {
+  acquire(options: { units: number; signal?: AbortSignal; onQueued?(): void }): Promise<void>
+}
+
 export interface GenerationDeskOptions {
   capture(userId: number): RecoverySession
+  /**
+   * The one counter for everything nobody is watching: conversations, tools and
+   * generations share it, so 12 a minute stays 12. Never asked for the
+   * customer's own clicks.
+   */
+  limiter: UnattendedLimiter
   now?(): number
-  wait?(milliseconds: number, signal: AbortSignal): Promise<unknown>
   readSpace?: typeof readDiskSpace
 }
 
+/** Known in memory and not on disk. While it is here it counts, whatever the record says. */
 interface Volatile {
   files?: GenerationContent[]
   url?: string
+  gatewayRequestId?: string | null
+  taskId?: string | null
 }
 
 /** Everything known for one login. A later login starts from the files alone. */
@@ -90,9 +103,9 @@ interface Desk {
   session: RecoverySession
   root?: Promise<RecoveryRoot>
   opened?: Promise<void>
-  window: { key: string; at: number; units: number }[]
+  /** Sent according to the ledger, but their request record is gone from the folder. By project. */
+  orphans: Map<string, number>
   projects: Map<string, { requests: Map<string, GenerationRequest>; damaged: number }>
-  line: Promise<void>
   active: Set<string>
   recovering: Map<string, Promise<GenerationRequest>>
   volatile: Map<string, Volatile>
@@ -117,7 +130,8 @@ function shortReason(value: string): string {
  */
 export function createGenerationDesk(options: GenerationDeskOptions) {
   const now = options.now ?? Date.now
-  const wait = options.wait ?? ((milliseconds: number, signal: AbortSignal) => delay(milliseconds, undefined, { signal }))
+  const createdAt = now()
+  let counted = false
   const desks = new Map<string, Desk>()
 
   function deskFor(userId: number): Desk {
@@ -132,7 +146,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       if (!desk.active.size) desks.delete(other)
     }
     const desk: Desk = {
-      session, window: [], projects: new Map(), line: Promise.resolve(), active: new Set(), recovering: new Map(),
+      session, orphans: new Map(), projects: new Map(), active: new Set(), recovering: new Map(),
       volatile: new Map(), runs: new Map(),
     }
     desks.set(id, desk)
@@ -193,54 +207,61 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     if (entry && (entry.phase === 'registered' || entry.phase === 'armed')) {
       await store.writeEntry(entry, { ...entry, phase: 'released' })
     }
-    desk.window = desk.window.filter((item) => item.key !== keyOf(key))
   }
 
   // Runs once per login, before the first new request. "Armed" is written last,
   // so without it nothing was sent. With it, only the server knows.
   function open(desk: Desk): Promise<void> {
     if (desk.opened) return desk.opened
-    const opened = locked(desk, async (store) => {
+    const opened = locked(desk, async (store, root) => {
+      const orphans = new Map<string, number>()
+      let recent = 0
       for (const entry of await store.entries()) {
         if (entry.phase === 'registered') {
           await release(desk, store, entry)
           continue
         }
-        if (entry.trigger !== 'manual' && entry.phase !== 'released') {
-          desk.window.push({ key: keyOf(entry), at: Date.parse(entry.armedAt ?? entry.registeredAt), units: entry.unitCount })
+        const armedAt = Date.parse(entry.armedAt ?? '')
+        if (entry.trigger !== 'manual' && entry.phase !== 'released' && armedAt <= createdAt && armedAt > createdAt - WINDOW_MS) {
+          recent += entry.unitCount
         }
-        if (entry.phase !== 'armed') continue
-        const request = await store.readRequest(entry).catch(() => null)
-        if (request?.phase === 'not_submitted') await store.writeEntry(entry, { ...entry, phase: 'released' })
-        else if (request?.phase === 'unconfirmed') {
-          await saveRequest(desk, store, request, {
-            ...request, phase: 'pending_reconcile', recovery: request.taskId ? 'task' : null,
-          })
-        }
+        if (entry.phase === 'armed') await settleArmed(desk, store, root, entry, orphans)
       }
+      desk.orphans = orphans
+      // A restart must not hand out a fresh minute.
+      if (recent && !counted) void options.limiter.acquire({ units: Math.min(recent, WINDOW_UNITS) }).catch(() => undefined)
+      counted = true
     })
     desk.opened = opened
-    opened.catch(() => {
-      desk.window = []
-      if (desk.opened === opened) desk.opened = undefined
-    })
+    opened.catch(() => { if (desk.opened === opened) desk.opened = undefined })
     return opened
   }
 
-  function usedUnits(desk: Desk): number {
-    const time = now()
-    // A clock that was set back must not hold the line for hours.
-    desk.window = desk.window.filter((item) => item.at > time - WINDOW_MS && item.at <= time + WINDOW_MS)
-    return desk.window.reduce((total, item) => total + item.units, 0)
-  }
-
-  function nextRoom(desk: Desk, units: number): number {
-    let used = usedUnits(desk)
-    for (const item of [...desk.window].sort((left, right) => left.at - right.at)) {
-      used -= item.units
-      if (used + units <= WINDOW_UNITS) return Math.max(1, item.at + WINDOW_MS - now())
+  /** The app stopped somewhere after the send. Keep what is really there, and never call it finished on a guess. */
+  async function settleArmed(
+    desk: Desk, store: GenerationStore, root: RecoveryRoot, entry: GenerationLedgerEntry, orphans: Map<string, number>,
+  ): Promise<void> {
+    let request: GenerationRequest | null
+    // A damaged record is counted where the project is read.
+    try { request = await store.readRequest(entry) } catch { return desk.session.assertCurrent() }
+    if (!request) {
+      orphans.set(entry.projectId, (orphans.get(entry.projectId) ?? 0) + 1)
+      return
     }
-    return WINDOW_MS
+    if (request.phase === 'not_submitted') {
+      await store.writeEntry(entry, { ...entry, phase: 'released' })
+      return
+    }
+    if (!OPEN_PHASES.has(request.phase) || request.recovery === 'disk') return
+    const stashed = await findStashedResults(desk.session, root, entry, request.assets)
+    if (stashed.length) {
+      const assets = [...request.assets, ...stashed]
+      await saveRequest(desk, store, request, {
+        ...request, assets, recovery: 'disk', phase: assets.length >= entry.unitCount ? 'save_failed_after_charge' : 'pending_reconcile',
+      })
+    } else if (request.phase === 'unconfirmed') {
+      await saveRequest(desk, store, request, { ...request, phase: 'pending_reconcile', recovery: request.taskId ? 'task' : null })
+    }
   }
 
   function runSignal(desk: Desk, runId: string): AbortSignal {
@@ -283,28 +304,46 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       : { ...run, consecutiveFailures, paused: 'failures', reason: shortReason(failure) })
   }
 
-  type Admission = { known: GenerationRequest } | { key: GenerationKey }
+  /** The outcome of the request itself is already decided. A disk that is full stops the next one anyway. */
+  async function count(desk: Desk, runId: string, failure: string | null): Promise<void> {
+    await locked(desk, (store) => countOutcome(store, runId, failure)).catch(() => desk.session.assertCurrent())
+  }
+
+  /** Automatic work is neither refused nor asked about, it waits. */
+  async function takeTurn(units: number, signal: AbortSignal, onQueued: ((queued: boolean) => void) | undefined): Promise<void> {
+    let queued = false
+    await options.limiter.acquire({ units, signal, onQueued: () => onQueued?.(queued = true) })
+    if (queued) onQueued?.(false)
+  }
+
+  type Admission = { known: GenerationRequest } | { registered: GenerationRequest }
+
+  /** Already answered by what is on disk: nothing to send, and no turn to wait for. */
+  async function alreadyKnown(desk: Desk, store: GenerationStore, input: GenerationInput, key: GenerationKey): Promise<GenerationRequest | null> {
+    const existing = await store.readRequest(key)
+    if (existing || input.trigger === 'manual') return existing
+    for (const request of (await project(desk, store, key.projectId)).requests.values()) {
+      // Finished in this same run, for example before a pause: keep it.
+      if (request.operationId === input.operationId && request.phase === 'saved'
+        && (await store.readEntry(request))?.runId === input.runId) return request
+    }
+    await checkRun(store, input.runId!)
+    return null
+  }
 
   async function admit(desk: Desk, input: GenerationInput, key: GenerationKey, signal: AbortSignal): Promise<Admission> {
     const { session } = desk
     const automatic = input.trigger !== 'manual'
     return locked(desk, async (store, root) => {
       signal.throwIfAborted()
-      const existing = await store.readRequest(key)
-      if (existing) return { known: existing }
+      const known = await alreadyKnown(desk, store, input, key)
+      if (known) return { known }
       requireEvidence(!await store.readEntry(key))
       const { requests, damaged } = await project(desk, store, key.projectId)
       const earlier = [...requests.values()].filter((request) => request.operationId === input.operationId)
-      if (automatic) {
-        for (const request of earlier) {
-          // Finished in this same run, for example before a pause: keep it.
-          if (request.phase === 'saved' && (await store.readEntry(request))?.runId === input.runId) return { known: request }
-        }
-      }
-      const open = damaged > 0 || earlier.some((request) => OPEN_PHASES.has(request.phase)
+      const open = damaged > 0 || desk.orphans.has(key.projectId) || earlier.some((request) => OPEN_PHASES.has(request.phase)
         || (automatic && request.phase === 'failed_unverified'))
       if (open && (automatic || !input.startNew)) throw new GenerationNotSubmitted(generationUnresolvedMessage)
-      if (automatic) await checkRun(store, input.runId!)
       const directory = probeGenerationOutput(session, root, key)
       const full = describeInsufficientDiskSpace(
         await (options.readSpace ?? readDiskSpace)(directory), paidGenerationMinimumFreeBytes)
@@ -320,50 +359,25 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
           unitCount: input.unitCount, settledMicros: null, billingSource: null, phase: 'registered', registeredAt: createdAt,
           armedAt: null,
         })
-        await saveRequest(desk, store, null, {
+        const registered = await saveRequest(desk, store, null, {
           ...envelope, operationId: input.operationId, createdAt, phase: 'unconfirmed', gatewayRequestId: null, taskId: null,
           settlement: null, chargeSource: null, recheckCount: 0, nextCheckAt: null, recovery: null, assets: [],
         })
-        const armedAt = now()
-        await store.writeEntry(entry, { ...entry, phase: 'armed', armedAt: new Date(armedAt).toISOString() })
-        if (automatic) desk.window.push({ key: keyOf(key), at: armedAt, units: input.unitCount })
+        await store.writeEntry(entry, { ...entry, phase: 'armed', armedAt: new Date(now()).toISOString() })
+        return { registered }
       } catch {
         // Not sent, whichever of the three writes failed. If this cannot be
         // recorded either, the next login finds the same facts on disk.
         await release(desk, store, key).catch(() => undefined)
         throw new GenerationNotSubmitted()
       }
-      return { key }
     })
   }
 
-  /** Automatic work waits its turn in one line per account. It is neither refused nor asked about. */
-  async function inLine(
-    desk: Desk, units: number, signal: AbortSignal, onQueued: ((queued: boolean) => void) | undefined,
-    work: () => Promise<Admission>,
-  ): Promise<Admission> {
-    const before = desk.line
-    let leave = () => {}
-    desk.line = new Promise<void>((resolve) => { leave = resolve })
-    let queued = false
-    try {
-      const stopped = new Promise<never>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-      })
-      stopped.catch(() => undefined)
-      if (usedUnits(desk) + units > WINDOW_UNITS) onQueued?.(queued = true)
-      await Promise.race([before, stopped])
-      while (usedUnits(desk) + units > WINDOW_UNITS) {
-        if (!queued) onQueued?.(queued = true)
-        await wait(nextRoom(desk, units), signal)
-        signal.throwIfAborted()
-        desk.session.assertCurrent()
-      }
-      if (queued) onQueued?.(false)
-      return await work()
-    } finally {
-      // Leaving early must not let the next one pass someone still in front.
-      void before.then(leave)
+  function withHeldIds(desk: Desk, request: GenerationRequest): GenerationRequest {
+    const held = desk.volatile.get(keyOf(request))
+    return {
+      ...request, gatewayRequestId: request.gatewayRequestId ?? held?.gatewayRequestId ?? null, taskId: request.taskId ?? held?.taskId ?? null,
     }
   }
 
@@ -374,17 +388,41 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     return locked(desk, async (store) => {
       const request = await store.readRequest(key)
       requireEvidence(request)
-      const saved = await saveRequest(desk, store, request, { ...request, ...change(request) })
+      const known = withHeldIds(desk, request)
+      const saved = await saveRequest(desk, store, request, { ...known, ...change(known) })
+      const held = desk.volatile.get(keyOf(key))
+      if (held && !held.files && !held.url) desk.volatile.delete(keyOf(key))
       await after?.(store)
       return saved
     })
   }
 
+  /**
+   * After the send a disk that takes no more records must not cost the result.
+   * What could not be written stays in memory for this login, and the answer
+   * shown is the true one.
+   */
+  async function record(
+    desk: Desk, base: GenerationRequest, change: (request: GenerationRequest) => Partial<GenerationRequest>,
+  ): Promise<GenerationRequest> {
+    try { return await update(desk, base, change) } catch {
+      desk.session.assertCurrent()
+      const known = withHeldIds(desk, base)
+      const wanted = { ...known, ...change(known) }
+      const { gatewayRequestId, taskId } = wanted
+      if (gatewayRequestId !== base.gatewayRequestId || taskId !== base.taskId) {
+        desk.volatile.set(keyOf(base), { ...desk.volatile.get(keyOf(base)), gatewayRequestId, taskId })
+      }
+      return wanted
+    }
+  }
+
   /** Stash, then record, then publish. Each step can be repeated on its own after an interruption. */
-  async function keep(desk: Desk, key: GenerationKey, files: GenerationContent[]): Promise<GenerationRequest> {
+  async function keep(desk: Desk, base: GenerationRequest, files: GenerationContent[]): Promise<GenerationRequest> {
     requireEvidence(files.length > 0 && files.length <= 64)
+    const key = { projectId: base.projectId, requestId: base.requestId }
     const assertCurrent = desk.session.assertCurrent
-    let assets: GenerationAsset[] = []
+    const assets: GenerationAsset[] = []
     try {
       const root = await locked(desk, async (_store, current) => current)
       for (const content of files) assets.push(await stashGenerationResult(root, key, content, assertCurrent))
@@ -393,10 +431,9 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       assertCurrent()
       // The server has already done the work. These bytes may be the only copy.
       const buffers = files.every((content) => Buffer.isBuffer(content))
-      if (buffers) desk.volatile.set(keyOf(key), { files })
-      assets = []
-      return update(desk, key, (request) => ({
-        phase: 'save_failed_after_charge', assets, recovery: buffers ? 'memory' : request.taskId ? 'task' : null,
+      if (buffers) desk.volatile.set(keyOf(key), { ...desk.volatile.get(keyOf(key)), files, url: undefined })
+      return record(desk, base, (request) => ({
+        phase: 'save_failed_after_charge', assets: [], recovery: buffers ? 'memory' : request.taskId ? 'task' : null,
       }))
     }
     desk.volatile.delete(keyOf(key))
@@ -417,7 +454,11 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       requireEvidence(request && request.recovery === 'disk' && request.assets.length)
       const assets: GenerationAsset[] = []
       for (const asset of request.assets) assets.push(await publishGenerationResult(session, root, key, asset))
-      const saved = await saveRequest(desk, store, request, { ...request, phase: 'saved', recovery: null, assets })
+      // Found after an interruption, and fewer than ordered: these are kept, the rest still has to be checked.
+      const partial = request.phase === 'pending_reconcile'
+      const saved = await saveRequest(desk, store, request, partial
+        ? { ...request, recovery: request.taskId ? 'task' : null, assets }
+        : { ...request, phase: 'saved', recovery: null, assets })
       // The works are safe. A leftover copy costs space, not a result.
       for (const asset of assets) {
         try { discardGenerationStash(session, root, key, asset) } catch { session.assertCurrent() }
@@ -455,9 +496,15 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     desk.active.add(id)
     try {
       await open(desk)
-      const work = () => admit(desk, input, key, signal)
-      const admission = automatic ? await inLine(desk, input.unitCount, signal, controls.onQueued, work) : await work()
+      if (automatic) {
+        const finished = await locked(desk, (store) => alreadyKnown(desk, store, input, key))
+        if (finished) return { request: finished, sent: false }
+        await takeTurn(input.unitCount, signal, controls.onQueued)
+      }
+      session.assertCurrent()
+      const admission = await admit(desk, input, key, signal)
       if ('known' in admission) return { request: admission.known, sent: false }
+      let known = admission.registered
       try {
         session.assertCurrent()
         signal.throwIfAborted()
@@ -477,7 +524,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
           if (value !== undefined && isServerId(value)) ids[name] ??= value
         }
         // A failed write is made good when the reply is recorded.
-        await update(desk, key, withIds).catch(() => session.assertCurrent())
+        known = await record(desk, known, withIds)
       }
       let reply: GenerationReply
       try {
@@ -497,33 +544,32 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         }
         // Sent, and no usable answer. It may have been charged, so it stays open.
         const stopped = signal.aborted
-        await update(desk, key, (request) => {
-          const known = withIds(request)
-          return { ...known, phase: 'pending_reconcile', recovery: known.taskId ? 'task' : null }
-        }, async (store) => {
-          if (automatic && !stopped) await countOutcome(store, input.runId!, '生成没有完成，结果待核对')
+        await record(desk, known, (request) => {
+          const ids = withIds(request)
+          return { ...ids, phase: 'pending_reconcile', recovery: ids.taskId ? 'task' : null }
         })
+        if (automatic && !stopped) await count(desk, input.runId!, '生成没有完成，结果待核对')
         throw error
       }
       session.assertCurrent()
       let request: GenerationRequest
       if (reply.kind === 'content') {
-        await update(desk, key, withIds).catch(() => session.assertCurrent())
-        request = await keep(desk, key, reply.files)
+        known = await record(desk, known, withIds)
+        request = await keep(desk, known, reply.files)
       } else if (reply.kind === 'task') {
-        request = await update(desk, key, (before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))
+        request = await record(desk, known, (before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))
       } else if (reply.kind === 'link') {
-        desk.volatile.set(id, { url: reply.url })
-        request = await update(desk, key, (before) => ({
+        desk.volatile.set(id, { ...desk.volatile.get(id), url: reply.url })
+        request = await record(desk, known, (before) => ({
           ...withIds(before), phase: 'save_failed_after_charge', recovery: 'temp-url',
         }))
       } else {
-        request = await update(desk, key, (before) => ({ ...withIds(before), phase: 'failed_unverified', recovery: null }))
+        request = await record(desk, known, (before) => ({ ...withIds(before), phase: 'failed_unverified', recovery: null }))
       }
       if (automatic) {
         const failure = reply.kind === 'failed' ? reply.reason
           : request.phase === 'save_failed_after_charge' ? '作品没有存下来' : null
-        if (reply.kind !== 'task') await locked(desk, (store) => countOutcome(store, input.runId!, failure))
+        if (reply.kind !== 'task') await count(desk, input.runId!, failure)
       }
       return { request, sent: true }
     } finally {
@@ -531,9 +577,17 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     }
   }
 
-  function effective(desk: Desk, request: GenerationRequest): GenerationRequest {
-    const lost = (request.recovery === 'memory' || request.recovery === 'temp-url') && !desk.volatile.has(keyOf(request))
-    return lost ? { ...request, recovery: request.taskId ? 'task' : null } : request
+  function effective(desk: Desk, saved: GenerationRequest): GenerationRequest {
+    const request = withHeldIds(desk, saved)
+    if (request.phase === 'saved' || desk.active.has(keyOf(saved))) return request
+    const held = desk.volatile.get(keyOf(saved))
+    if (held?.files || held?.url) {
+      return { ...request, phase: 'save_failed_after_charge', recovery: held.files ? 'memory' : 'temp-url' }
+    }
+    const open = request.phase === 'unconfirmed'
+    const lost = open || request.recovery === null || request.recovery === 'memory' || request.recovery === 'temp-url'
+    if (!OPEN_PHASES.has(request.phase) || !lost) return request
+    return { ...request, phase: open ? 'pending_reconcile' : request.phase, recovery: request.taskId ? 'task' : null }
   }
 
   /**
@@ -558,24 +612,26 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       const held = desk.volatile.get(id)
       const signal = AbortSignal.timeout(30 * 60_000)
       if (request.recovery === 'disk') return publish(desk, key)
-      if (request.recovery === 'memory' && held?.files) return keep(desk, key, held.files)
+      if (request.recovery === 'memory' && held?.files) return keep(desk, request, held.files)
       if (request.recovery === 'temp-url' && held?.url && sources.download) {
         const reply = await sources.download(held.url, signal)
         desk.session.assertCurrent()
         if ([403, 404, 410].includes(reply.status)) {
-          desk.volatile.delete(id)
-          await update(desk, key, (before) => ({ recovery: before.taskId ? 'task' : null }))
+          desk.volatile.set(id, { ...held, url: undefined })
+          await record(desk, request, (before) => ({ recovery: before.taskId ? 'task' : null }))
           throw new Error(generationLostMessage)
         }
         if (reply.status !== 200) throw new Error('下载没有完成，请稍后再试。')
-        return keep(desk, key, reply.files)
+        return keep(desk, request, reply.files)
       }
       if (request.recovery === 'task' && request.taskId && sources.task) {
         const files = await sources.task(request.taskId, signal)
         desk.session.assertCurrent()
-        return keep(desk, key, files)
+        return keep(desk, request, files)
       }
-      if (request.recovery !== saved.recovery) await update(desk, key, () => ({ recovery: request.recovery }))
+      if (request.recovery !== saved.recovery || request.phase !== saved.phase) {
+        await update(desk, key, () => ({ phase: request.phase, recovery: request.recovery }))
+      }
       throw new Error(generationLostMessage)
     })().finally(() => { if (desk.recovering.get(id) === work) desk.recovering.delete(id) })
     desk.recovering.set(id, work)
@@ -617,7 +673,9 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     await open(desk)
     return locked(desk, async (store) => {
       const { requests, damaged } = await project(desk, store, projectId)
-      return { requests: [...requests.values()].map((request) => effective(desk, request)), damaged }
+      return {
+        requests: [...requests.values()].map((request) => effective(desk, request)), damaged: damaged + (desk.orphans.get(projectId) ?? 0),
+      }
     })
   }
 
@@ -643,9 +701,9 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       deskFor(userId).runs.get(runId)?.abort()
       return changeRun(userId, runId, { paused: 'stopped', reason: null })
     },
-    /** Before a change of media folder or an exit. */
+    /** Before an exit, and as RecoveryTakeoverOptions.hasActiveGeneration before a change of media folder. */
     hasActiveRequests: () => [...desks.values()].some((desk) => desk.active.size > 0 || desk.recovering.size > 0),
-    /** Works that would be gone for good after quitting. */
+    /** Works, or the task numbers needed to fetch them, that would be gone for good after quitting. */
     hasUnsavedResults: () => [...desks.values()].some((desk) => desk.volatile.size > 0),
   }
 }

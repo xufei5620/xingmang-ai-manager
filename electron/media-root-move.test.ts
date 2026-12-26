@@ -70,7 +70,7 @@ function fixture(base = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdi
   }
   const busy = vi.fn(() => false)
   const manager = createRecoveryInbox({
-    ...shared, takeover: { hasClassicWork: busy, mayAlreadyBeStored: async () => false },
+    ...shared, takeover: { hasClassicWork: busy, hasActiveGeneration: () => false, mayAlreadyBeStored: async () => false },
   })
   const classic = () => createRecoveryInbox(shared)
   const fetchImpl = vi.fn<typeof fetch>(async (input) => String(input).endsWith('/content')
@@ -327,6 +327,15 @@ describe('when a move cannot finish', () => {
       if (step === 'aside' ? aside : !aside) stop()
     })
   }
+
+  it('does not promise the old folder when the way back failed as well', async () => {
+    const f = fixture()
+    await f.deliver()
+    cutPower(f, 'copy')
+    await expect(f.move(f.b)).rejects.toThrow('搬家停在一半，还没有退回原来的文件夹。请先选择继续或取消。')
+    vi.restoreAllMocks()
+    expect((await f.login()).mediaRoot).toBe('moving')
+  })
 
   it.each(['copy', 'verified', 'aside', 'placed'] as const)('waits for the customer after a power cut (%s), then continues or cancels', async (step) => {
     const f = fixture()

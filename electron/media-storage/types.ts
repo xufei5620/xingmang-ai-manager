@@ -27,7 +27,7 @@ export type StorageErrorCode =
 export const STORAGE_FOLDER_STATES = [
   /** 登录后还在核对，或有旧任务没停下，稍后自动再试。 */
   'checking',
-  /** 还没选过。给「选择位置」，另给一个「找回原来的文件夹」。 */
+  /** 没能自动建好，少见。给「选择位置」，另给一个「找回原来的文件夹」。 */
   'missing',
   'ready',
   /** 选过，但现在找不到。给「找回原来的文件夹」，不给「选择位置」。 */
@@ -66,6 +66,8 @@ export interface StorageSnapshot {
   readonly sessionRevision: number
   readonly state: StorageFolderState
   readonly displayLocation: string | null
+  /** 这次登录时自动建好的。提示一次「作品存放在这里，可以更换」，不用客户选了才能用。 */
+  readonly createdByDefault: boolean
   readonly progress: StorageMoveProgress | null
   readonly lastMove: StorageMoveOutcome | null
   /** 还能取回的作品，选好文件夹后自动取。 */
