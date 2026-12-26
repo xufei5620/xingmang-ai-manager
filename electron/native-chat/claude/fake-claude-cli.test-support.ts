@@ -607,7 +607,7 @@ rl.on('line', async (line) => {
           response: {},
         },
       });
-      if (scenario === 'interrupt-settle') {
+      if (scenario === 'interrupt-settle' || scenario === 'buffered-stream-tail') {
         sendFrame({
           type: 'result',
           subtype: 'interrupted',
@@ -1138,6 +1138,28 @@ rl.on('line', async (line) => {
         subtype: 'success',
         is_error: false,
         result: 'ask=' + String(askOk) + ',plan=' + String(planOk),
+        session_id: sessionId,
+      });
+      return;
+    }
+
+    if (scenario === 'buffered-stream-tail') {
+      await callLoopbackMessages(text);
+      const secret = process.env.FAKE_CLAUDE_STREAM_SECRET;
+      const emitDelta = (index, delta) => sendFrame({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', index, delta },
+      });
+      emitDelta(0, { type: 'thinking_delta', thinking: '思考 ' + secret.slice(0, 5) });
+      emitDelta(0, { type: 'thinking_delta', thinking: secret.slice(5) + ' 尾字y' });
+      emitDelta(1, { type: 'text_delta', text: '回答 ' + secret.slice(0, 5) });
+      emitDelta(1, { type: 'text_delta', text: secret.slice(5) + ' 末字y' });
+      if (text === 'stop') return;
+      sendFrame({
+        type: 'result',
+        subtype: text === 'fail' ? 'error_during_execution' : 'success',
+        is_error: text === 'fail',
+        result: text === 'fail' ? 'failed ' + secret : '回答 ' + secret + ' 末字y',
         session_id: sessionId,
       });
       return;

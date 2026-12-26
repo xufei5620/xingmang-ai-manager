@@ -1,0 +1,446 @@
+import { createNativeChatGuard, type NativeChatGuard } from './guard'
+import type { NativeChatCatalog } from './service-catalog'
+import type {
+  ChatDomainService,
+  ChatErrorCode,
+  ChatInteractiveResponseInput,
+  ChatSendMessageInput,
+  ChatTurnStopReason,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import { changes, checkRoom, indexEntry, preferences, updated, type ChatRoom } from './service-conversations'
+import type { NativeChatFolders } from './service-folders'
+import { createNativeChatPrompts } from './service-interactive'
+import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
+import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
+import { checkFields, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
+import { createNativeChatStream, type NativeChatStream, type NativeChatStreamResult } from './service-stream'
+import { mapErrorToNativeChatError, toChatUiError, type NativeChatGuardEvent } from './types'
+
+/** Who asked for this turn. The home page is the customer in front of the screen. */
+export type NativeChatTurnOrigin = 'home' | 'remote' | 'automation' | 'teamwork' | 'group'
+
+/**
+ * `not-sent`: nothing has left for the site and the tool is gone; the same
+ * number may be used again. `unknown`: it may have been received and charged,
+ * so it must never be sent again on its own.
+ */
+export type NativeChatSubmitOutcome =
+  | { readonly outcome: 'accepted'; readonly turnId: string; readonly userMessageId: string }
+  | { readonly outcome: 'not-sent' | 'unknown'; readonly error: ChatFailure }
+
+export interface NativeChatActiveTurn {
+  readonly conversationId: string
+  readonly origin: NativeChatTurnOrigin
+}
+
+interface TurnDeps {
+  scope: ChatScope
+  rooms: Map<string, ChatRoom>
+  store: NativeChatIndexStore
+  catalog: NativeChatCatalog
+  folders: NativeChatFolders
+  createRuntime: NativeChatRuntimeFactory
+}
+
+function interruption(code: ChatErrorCode): ChatTurnStopReason {
+  switch (code) {
+    case 'NETWORK_ERROR': return 'network-disconnected'
+    case 'INSUFFICIENT_BALANCE': return 'insufficient-balance'
+    case 'CONTEXT_FULL': return 'context-full'
+    case 'APP_RESTARTED': return 'app-restarted'
+    default: return 'tool-exited'
+  }
+}
+
+type PromptQueue = ReturnType<typeof createNativeChatPrompts>
+
+function begin(
+  deps: TurnDeps, lease: UiAccountLease, request: Submission, origin: NativeChatTurnOrigin, release: () => void,
+) {
+  const { scope, rooms, catalog, store, folders } = deps
+  const { input } = request
+  const { conversationId, clientRequestId: requestId } = input
+  const room = rooms.get(conversationId)
+  const controller = new AbortController()
+  let guard: NativeChatGuard | undefined
+  let runtime: NativeChatRuntime | undefined
+  let log: SendJournal | undefined
+  let prompts: PromptQueue | undefined
+  let stream: NativeChatStream | undefined
+  let sessionId: string | undefined
+  let nativeTurnId: string | undefined
+  let unsubscribe: (() => void) | undefined
+  let reserved = false
+  let dispatched = false
+  let acknowledged = false
+  let observed = false
+  let stopping = false
+  let draining = false
+  let unconfirmed = false
+  let progress = false
+  let terminal: NativeChatStreamResult | undefined
+  let closing: Promise<void> | undefined
+  let stopWork: Promise<void> | undefined
+  let resolveDone!: () => void
+  const done = new Promise<void>(resolve => { resolveDone = resolve })
+
+  function current() {
+    return !closing && scope.isCurrent(lease)
+  }
+
+  // Looking up a key, the models or the folder has its own time limit, but no
+  // customer should sit through that after pressing stop. What comes back
+  // afterwards is dropped. Never use this around a write to the index.
+  function unlessStopped<T>(work: Promise<T>): Promise<T> {
+    const { signal } = controller
+    if (signal.aborted) {
+      work.catch(() => undefined)
+      reject('TURN_NOT_RUNNING')
+    }
+    return new Promise<T>((resolve, fail) => {
+      const abort = () => { fail(new ServiceFault(failure('TURN_NOT_RUNNING'))) }
+      signal.addEventListener('abort', abort, { once: true })
+      void work.then(resolve, fail).finally(() => { signal.removeEventListener('abort', abort) })
+    })
+  }
+
+  function check() {
+    scope.check(lease)
+    if (stopping) reject('TURN_NOT_RUNNING')
+  }
+
+  function eventError(error: ChatFailure): NativeChatStreamResult {
+    return { status: 'failed', error, reason: interruption(error.code) }
+  }
+
+  function end(result: NativeChatStreamResult) {
+    if (terminal) return
+    terminal = result
+    // A synchronous final event is legal. Close the billing gate immediately,
+    // but do not retire the guard while it is returning the send receipt.
+    runtime?.endTurn(requestId)
+    if (acknowledged) void close()
+  }
+
+  function receive(event: NativeChatGuardEvent) {
+    if (!current() || terminal || (stopping && !(draining && event.type === 'text-delta')) ||
+        !stream || event.nativeSessionId !== sessionId ||
+        (event.requestId && event.requestId !== requestId) ||
+        (event.turnId && nativeTurnId && event.turnId !== nativeTurnId)) return
+    if (event.turnId) nativeTurnId = event.turnId
+    if (event.type === 'disconnected' || event.type === 'turn-failed') {
+      end(eventError(toChatUiError(event.error)))
+      return
+    }
+    // Accepting the send announces the turn. Until then this event alone is
+    // no sign that the site has been reached.
+    if (event.type === 'turn-started') return
+    observed = true
+    stream.start()
+    if (event.type === 'approval-requested' || event.type === 'question-requested') {
+      prompts?.add(event)
+      return
+    }
+    stream.accept(event)
+    if (event.type === 'turn-completed') end({ status: 'completed' })
+  }
+
+  // A single closer owns terminal events, receipt settlement and native teardown.
+  // Keep this entry counted through stop/shutdown even with zero UI listeners.
+  function close(): Promise<void> {
+    if (closing) return closing
+    unsubscribe?.()
+    runtime?.endTurn(requestId)
+    const result = terminal
+    prompts?.close(result?.status === 'completed' ? 'completed' : undefined)
+    if (acknowledged || observed) publish(result)
+    closing = Promise.resolve().then(async () => {
+      let toolClosed = false
+      try {
+        await stopWork
+        const closed = await guard?.shutdown()
+        toolClosed = !!closed?.ok && closed.data.closed
+      } finally {
+        if (reserved && log) {
+          // Every request goes through our own relay. If none was let through
+          // and the tool can no longer make one, the site knows nothing of it.
+          const unsent = !dispatched || (!observed && toolClosed && !runtime?.hasForwarded())
+          unconfirmed = !acknowledged && !unsent
+          if (unconfirmed) publish(result, true)
+          const reason = result && result.status !== 'completed' ? result.reason : null
+          try {
+            await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
+              reason, progress: progress || unconfirmed, unopened: !sessionId && !!result && result.status === 'failed',
+            })
+          } catch (error) {
+            // The number is still taken on disk, whatever happened to the message.
+            if (!acknowledged) unconfirmed = true
+            throw error
+          }
+        }
+      }
+    }).catch(() => {
+      // Keep the durable reservation intact on storage failure. Never retry
+      // the model, nor attach an old answer to the next request.
+      if (room && scope.isCurrent(lease)) room.failed = true
+    }).finally(() => {
+      retire()
+      release()
+      resolveDone()
+      if (room && reserved) updated(scope, lease, room)
+    })
+    if (acknowledged || observed) retire()
+    return closing
+  }
+
+  function publish(result: NativeChatStreamResult | undefined, uncertain = false) {
+    if (!result || !stream || !room || room.live?.stream !== stream) return
+    if (uncertain) stream.start()
+    stream.finish(result, uncertain)
+    progress = stream.hasProgress()
+    room.failed = result.status === 'failed'
+    room.messages.push(...stream.messages())
+    room.usage = stream.usage()
+    room.live = undefined
+  }
+
+  function retire() {
+    if (room && stream && room.live?.stream === stream) room.live = undefined
+    stream?.dispose()
+  }
+
+  function stop(): Promise<void> {
+    if (closing || stopping || terminal) return done
+    stopping = true
+    // The guard synchronously drains only already-buffered, redacted text.
+    // Retain its redaction scope until that drain has started.
+    if (guard && sessionId && dispatched) {
+      draining = true
+      try {
+        stopWork = guard.stopTurn({ nativeSessionId: sessionId, requestId }).then(() => undefined, () => undefined)
+      } finally {
+        draining = false
+      }
+    }
+    controller.abort()
+    runtime?.endTurn(requestId)
+    if (room?.live && room.live.turnId === log?.receipt.turnId) {
+      room.live.stopping = true
+      updated(scope, lease, room)
+    }
+    void Promise.resolve(stopWork).then(() => end({ status: 'stopped', reason: 'user-stopped' }))
+    return done
+  }
+
+  async function execute(): Promise<Accepted> {
+    let record = (await store.read(lease)).conversations.find(item => item.conversationId === conversationId)
+    check()
+    if (record?.activeTurnId) {
+      // This is the only turn of the conversation, so that one has no owner left.
+      record = await store.update(lease, draft => {
+        scope.check(lease)
+        const item = indexEntry(draft, conversationId)
+        settleStaleTurn(item, scope.now())
+        return structuredClone(item)
+      })
+      if (room) room.record = structuredClone(record)
+      check()
+    }
+    if (!record) reject('CONVERSATION_NOT_FOUND')
+    const receipt = record.receipts.find(item => item.requestId === requestId)
+    if (receipt) return replay(receipt, request)
+    if (!room) reject('CONVERSATION_NOT_FOUND')
+    checkRoom(record, room)
+    if (room.editing || room.live) reject('TURN_ALREADY_RUNNING')
+    if (!await unlessStopped(folders.verify(lease, record))) reject('BACKEND_GUARD_BLOCKED')
+    check()
+    const { providerId, projectPath } = record
+    const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath)))
+    check()
+    const selection = preferences(options, scope.now())
+    const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
+    log = journal(store, scope, lease, room, request, selection)
+    const duplicate = await log.reserve()
+    if (duplicate) return duplicate
+    reserved = true
+    check()
+    runtime = deps.createRuntime({ lease, providerId, conversationId, isCurrent: () => current() && !stopping && !terminal })
+    guard = createNativeChatGuard(runtime.adapter, {
+      initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues,
+    })
+    await unlessStopped(runtime.beginTurn({ requestId, modelId }))
+    check()
+    if (!await unlessStopped(folders.verify(lease, record))) reject('BACKEND_GUARD_BLOCKED')
+    check()
+    const params = { permissionMode, modelId, interactionMode, reasoningEffort, signal: controller.signal }
+    const opened = take(await guard.openOrResumeSession({
+      ...params, nativeSessionId: record.nativeSessionId, projectFolder: projectPath, sessionRevision: lease.sessionRevision,
+    }))
+    check()
+    sessionId = opened.nativeSessionId
+    if (record.nativeSessionId && (!opened.resumed || record.nativeSessionId !== sessionId)) reject('CONVERSATION_READ_FAILED')
+    if (opened.permissionMode !== permissionMode) reject('PERMISSION_MODE_UNSUPPORTED')
+    if (opened.modelId && opened.modelId !== modelId) reject('MODEL_UNAVAILABLE')
+    await log.write('opened', { nativeSessionId: sessionId })
+    check()
+    const { turnId, userMessageId } = log.receipt
+    const context = { lease, conversationId, turnId, now: scope.now, emit: scope.emit, isCurrent: current }
+    stream = createNativeChatStream({
+      ...context, providerId,
+      isCurrent: () => room.live?.turnId === turnId,
+      emit: event => { if (scope.isCurrent(lease)) scope.emit(event) },
+      contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
+      userMessage: {
+        turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: scope.now(), status: 'completed',
+      },
+    })
+    prompts = createNativeChatPrompts({
+      ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
+      onChange: () => {
+        stream?.awaitApproval(prompts?.awaiting())
+        updated(scope, lease, room)
+      },
+    })
+    room.live = { turnId, stream, stopping: false, pending: prompts.pending }
+    unsubscribe = guard.subscribe(receive)
+    dispatched = true
+    const response = await guard.sendMessage({ ...params, nativeSessionId: sessionId, requestId, text: input.text })
+    if (!response.ok || !response.data.accepted) {
+      // A tool can disconnect after executing an action but before its RPC returns.
+      if (!terminal || !stream.hasProgress()) {
+        if (!response.ok) throw new ServiceFault(toChatUiError(response.error))
+        if (!response.data.accepted) reject(response.data.code)
+      }
+    } else {
+      const result = response.data
+      if (result.requestId !== requestId || result.nativeSessionId !== sessionId ||
+          (nativeTurnId && result.turnId !== nativeTurnId)) reject('TURN_MISMATCH')
+      nativeTurnId = result.turnId
+    }
+    await log.write('accepted')
+    acknowledged = true
+    if (current()) {
+      stream.start()
+      updated(scope, lease, room)
+    }
+    if (terminal) await close()
+    return { accepted: true, conversationId, turnId, userMessageId }
+  }
+
+  async function dispatch(): Promise<Accepted> {
+    try {
+      const accepted = await execute()
+      // A replayed receipt starts nothing, so nothing else would retire this entry.
+      if (!acknowledged) await close()
+      return accepted
+    } catch (cause) {
+      const error = cause instanceof ServiceFault ? cause.detail : toChatUiError(mapErrorToNativeChatError(cause))
+      if (stopping) await stopWork
+      if (!terminal) end(stopping ? { status: 'stopped', reason: 'user-stopped' } : eventError(error))
+      // Whatever we knew about this tool may be out of date. Ask it again next time.
+      if (guard && room && !stopping) catalog.forget(room.record.providerId)
+      if (acknowledged) throw new ServiceFault(error)
+      await close()
+      throw unconfirmed || cause instanceof UnconfirmedSend ? new UnconfirmedSend() : new ServiceFault(error)
+    }
+  }
+
+  return {
+    lease, requestId, origin, digest: request.digest, result: Promise.resolve().then(dispatch), stop,
+    turnId: () => log?.receipt.turnId,
+    /** The answer is complete on screen; only the tool is still being put away. */
+    finishing: () => acknowledged && !!terminal,
+    done,
+    respond(input: ChatInteractiveResponseInput) {
+      if (!prompts || !current() || terminal || stopping) reject('INTERACTIVE_REQUEST_EXPIRED')
+      return prompts.respond(input)
+    },
+  }
+}
+
+type TurnMethods = Pick<ChatDomainService, 'sendMessage' | 'stopTurn' | 'respondInteractiveRequest'>
+
+export function createTurns(deps: TurnDeps) {
+  const { scope, store } = deps
+  const active = new Map<string, ReturnType<typeof begin>>()
+
+  async function submit(lease: UiAccountLease, value: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<Accepted> {
+    const request = submission(value)
+    const { conversationId, clientRequestId } = request.input
+    // The customer sees a finished answer, so the next message just waits a moment.
+    for (;;) {
+      const last = active.get(conversationId)
+      if (!last?.finishing() || last.lease !== lease || last.requestId === clientRequestId) break
+      await last.done
+      scope.check(lease)
+    }
+    const running = active.get(conversationId)
+    if (running) {
+      if (lease !== running.lease) reject('ACCOUNT_SWITCHED')
+      if (clientRequestId === running.requestId) {
+        if (running.digest !== request.digest) reject('INVALID_INPUT')
+        return running.result
+      }
+      const previous = (await store.read(lease)).conversations.find(item => item.conversationId === conversationId)
+        ?.receipts.find(item => item.requestId === clientRequestId)
+      if (previous) return replay(previous, request)
+      reject('TURN_ALREADY_RUNNING')
+    }
+    const turn = begin(deps, lease, request, origin, () => {
+      if (active.get(conversationId) === turn) active.delete(conversationId)
+    })
+    active.set(conversationId, turn)
+    return turn.result
+  }
+
+  const methods: TurnMethods = {
+    sendMessage(value) {
+      return scope.scoped(lease => submit(lease, value, 'home'))
+    },
+    stopTurn(input) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['conversationId', 'turnId'])
+        const { conversationId, turnId } = input
+        if (!validId(conversationId) || (turnId !== undefined && !validId(turnId))) reject('INVALID_INPUT')
+        const turn = active.get(conversationId)
+        if (!turn || turn.lease !== lease) reject('TURN_NOT_RUNNING')
+        const stoppedTurnId = turn.turnId() ?? null
+        if (turnId && stoppedTurnId !== turnId) reject('TURN_MISMATCH')
+        await turn.stop()
+        return { conversationId, stoppedTurnId, runState: 'idle' as const }
+      })
+    },
+    respondInteractiveRequest(input) {
+      return scope.scoped(async lease => {
+        if (!validId(input?.conversationId)) reject('INVALID_INPUT')
+        const turn = active.get(input.conversationId)
+        if (!turn || turn.lease !== lease) reject('INTERACTIVE_REQUEST_EXPIRED')
+        return take(await turn.respond(input))
+      })
+    },
+  }
+  return {
+    methods,
+    /** For callers inside the main process, which must tell the three outcomes apart. */
+    async submitTurn(value: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<NativeChatSubmitOutcome> {
+      let unknown = false
+      const result = await scope.scoped(async lease => {
+        try {
+          const accepted = await submit(lease, value, origin)
+          // The account may change before this result gets out. It is still sent.
+          unknown = true
+          return accepted
+        } catch (error) {
+          unknown = error instanceof UnconfirmedSend
+          throw error
+        }
+      })
+      if (!result.ok) return { outcome: unknown ? 'unknown' : 'not-sent', error: result.error }
+      return { outcome: 'accepted', turnId: result.data.turnId, userMessageId: result.data.userMessageId }
+    },
+    list: (): NativeChatActiveTurn[] => [...active].map(([conversationId, { origin }]) => ({ conversationId, origin })),
+    busy: (id: string) => active.has(id), count: () => active.size,
+    async drain() { await Promise.all([...active.values()].map(turn => turn.stop())) },
+  }
+}

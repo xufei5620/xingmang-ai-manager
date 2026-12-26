@@ -1428,11 +1428,8 @@ export function createDeepSeekNativeChatAdapter(
     }
     unsubscribeHost()
     await Promise.allSettled([...pendingCleanups])
-    try {
-      await deps.codexhostHost.quiesce()
-    } catch (quiesceErr) {
-      if (!firstError) firstError = quiesceErr
-    }
+    // Every DeepSeek conversation shares the host process. It is not ours to
+    // stop: main.ts does that when the account changes or the app quits.
     if (firstError) {
       throw firstError
     }
