@@ -73,6 +73,14 @@ describe('reportHeadline', () => {
     expect(reportHeadline({ ...todayReport, receivedCount: 0, items: [] })).toBe('没有新邮件')
   })
 
+  it('never says nothing is needed while a mail still has to be read by the customer', () => {
+    const unclear = quietReport.items.map((mail, index) => index < 2 ? { ...mail, needsLook: true } : mail)
+    expect(reportHeadline({ ...quietReport, items: unclear })).toBe('14 封新邮件，其中 2 封请查看原文')
+    expect(reportHeadline({ ...quietReport, items: unclear.map((mail) => ({ ...mail, done: true })) })).toBe('14 封新邮件，无需处理')
+    expect(reportHeadline({ ...todayReport, items: todayReport.items.map((mail) => mail.mailId === 'o1' ? { ...mail, needsLook: true } : mail) })).toBe('23 封新邮件，3 封待回复，1 封请查看原文')
+    expect(reportHeadline({ ...quietReport, items: todayReport.items.filter(({ mailId }) => mailId === 'fake') })).toBe('14 封新邮件，其中 1 封疑似诈骗')
+  })
+
   it('never claims a stopped report was analysed', () => {
     expect(reportHeadline(stoppedReport)).toBe('已收取 23 封，尚未分析')
     expect(reportHeadline({ ...stoppedReport, status: 'mailbox-failed' })).toBe('未能收取邮件')

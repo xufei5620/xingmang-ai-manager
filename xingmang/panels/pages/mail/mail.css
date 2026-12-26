@@ -23,6 +23,7 @@
 .mail-column-box { height: 38px; display: flex; align-items: center; gap: 12px; padding: 0 10px; font-size: 14px; }
 
 /* 今日汇报：左边是要处理的，右边是其余的或点开的那封信 */
+.mail-report, .mail-panel { outline: 0; }
 .mail-report { position: absolute; left: 20px; right: 20px; top: 60px; bottom: 18px; display: grid; grid-template-columns: minmax(0, 600fr) minmax(0, 512fr); gap: 12px; }
 .mail-main, .mail-side { position: relative; }
 .mail-side { top: 2px; height: calc(100% - 2px); }
@@ -114,6 +115,8 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .xm-app[data-theme='dark'] .mail-reader-body mark.warning { background: linear-gradient(#0000 58%, #b5554c99 58%); }
 .mail-reader-body p.mail-note { font-size: 13px; color: var(--ink-3); }
 .mail-reader-body p.mail-note.strong { color: var(--gold); }
+.mail-unread { display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 14px; border-radius: 12px; background: var(--fill); font-size: 14px; color: var(--ink-2); }
+.mail-unread span { flex: 1; }
 .mail-untranslated { display: block; font-size: 13px; color: var(--ink-3); }
 .mail-translate { height: 48px; padding: 0 6px 0 14px; border-radius: 12px; background: var(--fill); font-size: 14px; color: var(--ink-2); margin-bottom: 16px; display: flex; align-items: center; }
 .mail-translate span { flex: 1; }
@@ -124,7 +127,8 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-reader-foot { flex: none; max-height: 62%; overflow: hidden auto; scrollbar-width: none; padding: 15px 20px 18px; border-top: 1px solid var(--line); background: var(--fill); }
 .mail-reader-foot.row, .mail-reader-buttons { display: flex; gap: 8px; align-items: center; }
 .mail-reader-buttons { margin-top: 11px; flex-wrap: wrap; }
-.mail-reader-foot > b { display: block; font-size: 14px; margin-bottom: 9px; }
+.mail-reply-title { display: flex; align-items: center; gap: 2px; height: 21px; margin-bottom: 9px; }
+.mail-reply-title b { font-size: 14px; margin-right: auto; }
 .mail-reader-foot .mail-chips { gap: 7px; }
 .mail-reader-foot .mail-chip { background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
 .mail-reader-foot .mail-chip[aria-pressed='true'], .mail-instruction.chosen, .mail-instruction:focus-within, .mail-draft:focus-within { box-shadow: 0 0 0 2px #4a86d8; }

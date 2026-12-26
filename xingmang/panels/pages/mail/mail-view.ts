@@ -1,4 +1,4 @@
-import type { MailBucket, MailDraftPart, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
+import type { MailBucket, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
 
 export const mailProviderIds: ReadonlyArray<MailProviderId> = ['qq', 'netease', 'icloud', 'gmail']
 
@@ -140,10 +140,18 @@ export function reportHeadline(report: MailReport): string {
   if (report.status !== 'ready') return `已收取 ${report.receivedCount} 封，尚未分析`
   if (report.receivedCount === 0) return '没有新邮件'
   const { reply, due } = groupMails(report.items)
-  const pending = reply.filter(({ done }) => !done).length
+  const open = report.items.filter(({ done }) => !done)
+  const pending = open.filter(({ bucket }) => bucket === 'reply').length
+  const expiring = open.filter(({ bucket }) => bucket === 'due').length
+  const unclear = open.filter(({ needsLook, suspicious }) => needsLook && !suspicious).length
+  const suspicious = open.filter((mail) => mail.suspicious).length
   const count = `${report.receivedCount} 封新邮件`
-  if (pending > 0) return `${count}，${pending} 封待回复`
-  if (due.some(({ done }) => !done)) return `${count}，${due.filter(({ done }) => !done).length} 项即将到期`
+  // 客户常常只看这一句就走：AI 没看明白的、可疑的都不能说成“无需处理”。
+  const rest = unclear > 0 ? `，${unclear} 封请查看原文` : ''
+  if (pending > 0) return `${count}，${pending} 封待回复${rest}`
+  if (expiring > 0) return `${count}，${expiring} 项即将到期${rest}`
+  if (unclear > 0) return `${count}，其中 ${unclear} 封请查看原文`
+  if (suspicious > 0) return `${count}，其中 ${suspicious} 封疑似诈骗`
   return reply.length + due.length > 0 ? '待回复邮件已全部处理' : `${count}，无需处理`
 }
 
@@ -175,10 +183,6 @@ export function showTime(time: string): string {
 export function listReportDays(reports: ReadonlyArray<MailReportSummary>): ReadonlyArray<MailReportSummary> {
   const seen = new Set<string>()
   return reports.filter(({ date }) => !seen.has(date) && Boolean(seen.add(date))).slice(0, 7)
-}
-
-export function draftBlanks(parts: ReadonlyArray<MailDraftPart>): ReadonlyArray<Extract<MailDraftPart, { kind: 'blank' }>> {
-  return parts.flatMap((part) => part.kind === 'blank' ? [part] : [])
 }
 
 /** 去掉客户那句话里的重复空白，跟主进程认“同一句话”的办法一样。 */

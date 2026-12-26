@@ -1,0 +1,296 @@
+// 不要改这里。这一份抄自 xingmang/core/mail-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
+import type { UiResult, UiUnsubscribe } from './common'
+
+/**
+ * 每日邮件汇报（M1-13）。只读：没有任何一个方法会发信、删信、挪信、标已读或写草稿箱。
+ * 授权码只进不出：只有 `connectMailbox` 收它，任何返回值里都没有。
+ */
+export const MAIL_LIMITS = {
+  maxMailboxes: 4,
+  maxInstructionLength: 200,
+  maxBlockedSenders: 200,
+  maxBlockedKeywords: 50,
+  maxKeywordLength: 40,
+  maxReplyOptions: 3,
+  dailyTimeStepMinutes: 30,
+} as const
+
+export type MailProviderId = 'qq' | 'netease' | 'icloud' | 'gmail'
+
+/** 读信是主进程直接请求模型，不启动各家的命令行工具，所以写型号系列，没装工具也能用。 */
+export type MailAiFamily = 'deepseek' | 'gpt' | 'claude' | 'grok' | 'gemini'
+
+export interface MailAiOption {
+  readonly family: MailAiFamily
+  readonly displayName: string
+  readonly available: boolean
+  readonly unavailableReason: string | null
+}
+
+/** 验证码与登录提醒永远不发给 AI，没有开关，所以不在这里。 */
+export type MailPrivacyCategory = 'bank' | 'medical' | 'payroll'
+
+export type MailboxHealth = 'ok' | 'credential-invalid' | 'unreachable'
+
+export interface MailboxSummary {
+  readonly mailboxId: string
+  readonly providerId: MailProviderId
+  /** 中间打了星号的地址，完整地址不出主进程。 */
+  readonly maskedAddress: string
+  readonly health: MailboxHealth
+}
+
+export interface MailFrequentSender {
+  readonly senderId: string
+  readonly name: string
+  readonly mailCount: number
+  readonly blocked: boolean
+}
+
+export interface MailSettings {
+  readonly revision: number
+  /** 当地时间，`HH:mm`。 */
+  readonly dailyTime: string
+  readonly aiFamily: MailAiFamily | null
+  /** true 是不发给 AI；没存过的一律当 true。 */
+  readonly filtered: Readonly<Record<MailPrivacyCategory, boolean>>
+  readonly blockedKeywords: readonly string[]
+}
+
+/** 只写要改的几项。把某一类从不发改成发，必须在 `allowConfirmed` 里带上这一类。 */
+export interface MailSettingsChange {
+  readonly expectedRevision: number
+  readonly dailyTime?: string
+  readonly aiFamily?: MailAiFamily
+  readonly filtered?: Partial<Record<MailPrivacyCategory, boolean>>
+  readonly allowConfirmed?: readonly MailPrivacyCategory[]
+  readonly blockedKeywords?: readonly string[]
+}
+
+export type MailRunPhase = 'receiving' | 'filtering' | 'analyzing'
+
+export type MailReportStatus =
+  | 'running'
+  /** 收到了信并且整理好了，或者没有要发给 AI 的，`failedMailboxIds` 里可能有连不上的。 */
+  | 'ready'
+  /** 所有邮箱都没读到。 */
+  | 'mailbox-failed'
+  | 'model-busy'
+  | 'model-unavailable'
+  | 'insufficient-balance'
+  /** 请求发出去了但没等到结果，可能已经扣过费。 */
+  | 'result-unknown'
+  | 'analysis-failed'
+
+export type MailRerunOption =
+  | { readonly kind: 'none' }
+  /** 只能用原来的型号，例如充值以后。 */
+  | { readonly kind: 'same-model'; readonly mayHaveCharged: boolean }
+  | { readonly kind: 'any-model'; readonly mayHaveCharged: boolean }
+
+export interface MailReportSummary {
+  readonly reportId: string
+  /** 当地日期，`YYYY-MM-DD`。每天只列最新的一份。 */
+  readonly date: string
+  readonly status: MailReportStatus
+  readonly pendingReplyCount: number
+}
+
+export type MailBucket = 'reply' | 'due' | 'other'
+
+export interface MailDeadline {
+  /** 信里的原话，已经核对过确实出现在引用的那句里。 */
+  readonly text: string
+  /** 本机按收信时间算出来的日期，算不准就是 null。 */
+  readonly date: string | null
+}
+
+export interface MailReplyOption {
+  readonly optionId: string
+  readonly label: string
+}
+
+export interface MailItem {
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly providerId: MailProviderId
+  readonly senderName: string
+  readonly receivedAt: string
+  readonly subject: string
+  readonly bucket: MailBucket
+  /** AI 写的一句话。没归纳到、或者引文对不上原文时为 null，界面改用标题。 */
+  readonly summary: string | null
+  /** 发给 AI 了但它没给出能用的结论，客户要自己看一眼。 */
+  readonly needsLook: boolean
+  readonly deadline: MailDeadline | null
+  readonly replyOptions: readonly MailReplyOption[]
+  readonly suspicious: boolean
+  /** 不是中文的才有，例如“英文”。 */
+  readonly foreignLanguage: string | null
+  readonly truncated: boolean
+  readonly done: boolean
+  readonly importantSender: boolean
+  readonly reminder: 'unavailable' | 'off' | 'on'
+}
+
+export interface MailFilteredCounts {
+  readonly verification: number
+  readonly bank: number
+  readonly medical: number
+  readonly payroll: number
+  /** 客户自己挡下的发件人和关键词。 */
+  readonly custom: number
+}
+
+export interface MailReport {
+  readonly reportId: string
+  readonly date: string
+  readonly status: MailReportStatus
+  readonly phase: MailRunPhase | null
+  /** 收到的总数，等于 `items` 加上 `filtered` 各项。 */
+  readonly receivedCount: number
+  /** 超过每天能处理的封数、没有读的。 */
+  readonly skippedCount: number
+  readonly items: readonly MailItem[]
+  readonly filtered: MailFilteredCounts
+  readonly failedMailboxIds: readonly string[]
+  /** 错过了时间、开机以后补的，写实际整理的时间。 */
+  readonly lateGeneratedAt: string | null
+  readonly aiFamily: MailAiFamily | null
+  readonly rerun: MailRerunOption
+}
+
+export interface MailTranslation {
+  readonly subject: string
+  readonly paragraphs: readonly { readonly text: string; readonly translated: boolean }[]
+  readonly numbersMismatch: boolean
+}
+
+/** 只有纯文字。`quote` 是 AI 引用的原话在第几段、第几个字到第几个字。 */
+export interface MailBody {
+  readonly mailId: string
+  readonly paragraphs: readonly string[]
+  readonly quote: { readonly paragraph: number; readonly start: number; readonly end: number } | null
+  readonly suspiciousNote: string | null
+  readonly suspiciousQuote: { readonly paragraph: number; readonly start: number; readonly end: number } | null
+  readonly hiddenLinkCount: number
+  readonly translation: MailTranslation | null
+}
+
+export type MailBlankKind = 'price' | 'date' | 'quantity' | 'phone' | 'address' | 'account' | 'link'
+
+/** 信和客户都没说过的事实一律留空，填完才能复制。 */
+export type MailDraftPart =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'blank'; readonly blankId: string; readonly blank: MailBlankKind; readonly label: string }
+
+export interface MailReplyDraft {
+  readonly mailId: string
+  readonly source: { readonly optionId: string } | { readonly instruction: string }
+  readonly parts: readonly MailDraftPart[]
+  /** 不是中文的草稿才有，只给看。 */
+  readonly chineseMeaning: string | null
+}
+
+export interface MailAppState {
+  readonly mailboxes: readonly MailboxSummary[]
+  readonly settings: MailSettings
+  readonly aiOptions: readonly MailAiOption[]
+  readonly frequentSenders: readonly MailFrequentSender[]
+  readonly reports: readonly MailReportSummary[]
+  readonly runningReportId: string | null
+  /** 客户点过“同意并开始”才会定时整理。 */
+  readonly enabled: boolean
+  readonly nextRunAt: string | null
+  /** 系统没有可用的密钥保管：授权码和汇报只留在内存，退出就没了。 */
+  readonly sessionOnly: boolean
+}
+
+export type MailErrorCode =
+  | 'UNAUTHENTICATED'
+  | 'ACCOUNT_SWITCHED'
+  | 'FEATURE_OFF'
+  | 'INVALID_INPUT'
+  | 'SETTINGS_CHANGED'
+  | 'CONFIRMATION_REQUIRED'
+  | 'MAILBOX_ALREADY_CONNECTED'
+  | 'CREDENTIAL_REJECTED'
+  | 'MAILBOX_UNREACHABLE'
+  | 'MAILBOX_NOT_FOUND'
+  | 'CONSENT_REQUIRED'
+  | 'RUN_IN_PROGRESS'
+  | 'REPORT_NOT_FOUND'
+  | 'MAIL_NOT_FOUND'
+  | 'NOT_AVAILABLE_FOR_MAIL'
+  | 'PRIVACY_RULES_CHANGED'
+  | 'RERUN_NOT_ALLOWED'
+  | 'INSUFFICIENT_BALANCE'
+  | 'MODEL_UNAVAILABLE'
+  | 'MODEL_BUSY'
+  | 'RESULT_UNKNOWN'
+  | 'INVALID_AI_RESULT'
+  | 'SERVER_ERROR'
+
+type MailResult<T> = Promise<UiResult<T, MailErrorCode>>
+
+export interface MailConnectInput {
+  readonly providerId: MailProviderId
+  readonly address: string
+  readonly credential: string
+  /** 授权码失效以后重新连接同一个邮箱。 */
+  readonly mailboxId?: string
+}
+
+export interface MailRerunInput {
+  readonly reportId: string
+  readonly aiFamily: MailAiFamily
+  readonly clientRequestId: string
+  readonly switchConfirmed?: true
+}
+
+export interface MailRef {
+  readonly reportId: string
+  readonly mailId: string
+}
+
+export type MailChange =
+  | { readonly kind: 'done'; readonly done: boolean }
+  /** 改到别的类，null 是撤销。 */
+  | { readonly kind: 'bucket'; readonly bucket: MailBucket | null }
+  /** 标为重要：这封算待回复，这个人以后的信也算。 */
+  | { readonly kind: 'important-sender'; readonly important: boolean }
+  | { readonly kind: 'reminder'; readonly on: boolean }
+
+export type MailEvent =
+  | { readonly type: 'state'; readonly sessionRevision: number; readonly state: MailAppState }
+  | { readonly type: 'report'; readonly sessionRevision: number; readonly report: MailReport }
+  /** `mail` 是 null：原来那份汇报已经清理，只剩这一句话。 */
+  | { readonly type: 'reminder'; readonly sessionRevision: number; readonly summary: string; readonly dueDate: string; readonly mail: MailRef | null }
+
+/** 每个方法只收一个对象；是不是当前账号，由公用的桥在每次调用时核对。 */
+export interface MailDomainService {
+  /** 切走再回来，一次拿全。 */
+  getState(): MailResult<MailAppState>
+  connectMailbox(input: MailConnectInput): MailResult<MailboxSummary>
+  /** 删掉这个邮箱的授权码、它在每份汇报里的信和提醒。断开最后一个，每日汇报跟着关掉。 */
+  disconnectMailbox(input: { readonly mailboxId: string }): MailResult<MailAppState>
+  updateSettings(input: MailSettingsChange): MailResult<MailSettings>
+  setSenderBlocked(input: { readonly senderId: string; readonly blocked: boolean }): MailResult<readonly MailFrequentSender[]>
+  /** “同意并开始”。记下同意的时间和型号，马上开始整理第一份，不等它做完就返回。 */
+  acceptAndStart(input: { readonly clientRequestId: string }): MailResult<MailReport>
+  runNow(input: { readonly clientRequestId: string }): MailResult<MailReport>
+  /**
+   * 只重做已经收好的那一批，不再连邮箱。换一家 AI 等于把整批信发给另一家，客户没在弹窗里确认过就不带
+   * `switchConfirmed`，主进程不发。
+   */
+  rerun(input: MailRerunInput): MailResult<MailReport>
+  getReport(input: { readonly reportId: string }): MailResult<MailReport>
+  readMail(input: MailRef): MailResult<MailBody>
+  changeMail(input: MailRef & { readonly change: MailChange }): MailResult<MailReport>
+  /** 点了才请求一次模型；同一个回法再点，直接给存着的那份。 */
+  draftReply(input: MailRef & { readonly source: MailReplyDraft['source'] }): MailResult<MailReplyDraft>
+  translateMail(input: MailRef): MailResult<MailTranslation>
+  /** 用系统浏览器打开这家邮箱的网页，地址写死在主进程。 */
+  openWebmail(input: { readonly providerId: MailProviderId; readonly page: 'inbox' | 'credential' }): MailResult<null>
+  subscribe(listener: (event: MailEvent) => void): UiUnsubscribe
+}

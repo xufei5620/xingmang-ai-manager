@@ -3,19 +3,20 @@ import { describe, expect, it } from 'vitest'
 import type { MailAppState, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, stoppedReport, todayReport } from '../../fixtures/mail'
 import { MailApp, settleMailView } from './MailApp'
+import { createReplyWorkStore, readDraft, toDraftPieces, type ReplyWorkStore } from './reply-work'
 import type { MailActions, MailData, MailView } from './types'
 
 const nothing = () => {}
 const done = async () => ({ data: null })
 const actions: MailActions = {
-  connect: done, disconnect: done, readClipboard: async () => '', openWebmail: nothing, copy: async () => true, setDailyTime: nothing, setAiFamily: nothing, setFiltered: nothing,
-  setSenderBlocked: nothing, setKeywords: nothing, acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, setDone: nothing, setBucket: nothing, setImportant: nothing,
+  connect: done, disconnect: done, readClipboard: async () => '', openWebmail: nothing, copy: async () => true, setDailyTime: done, setAiFamily: nothing, setFiltered: nothing,
+  setSenderBlocked: nothing, setKeywords: done, acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing, setDone: nothing, setBucket: nothing, setImportant: nothing,
   setReminder: done, draftReply: async () => ({ error: '' }), translate: async () => ({ error: '' }),
 }
 const reportView: MailView = { screen: 'report', reportId: null, mailId: null }
 
-function draw(view: MailView = reportView, change: Partial<MailData> = {}): string {
-  return renderToStaticMarkup(<MailApp data={{ state: mailState, report: todayReport, body: null, now: mailNow, disclosure: (model) => `发送给 ${model}`, ...change }} view={view} actions={actions} back={{ label: '应用中心', onBack: nothing }} onView={nothing} notify={nothing} />)
+function draw(view: MailView = reportView, change: Partial<MailData> = {}, replyWork: ReplyWorkStore = createReplyWorkStore()): string {
+  return renderToStaticMarkup(<MailApp data={{ state: mailState, report: todayReport, reportFailure: null, body: null, bodyFailure: null, now: mailNow, disclosure: (model) => `发送给 ${model}`, ...change }} view={view} actions={actions} replyWork={replyWork} back={{ label: '应用中心', onBack: nothing }} onView={nothing} notify={nothing} />)
 }
 
 function drawStopped(change: Partial<MailReport>): string {
@@ -90,6 +91,45 @@ describe('MailApp', () => {
     expect(drawStopped({ status: 'model-busy' })).toContain('更换模型')
   })
 
+  it('warns about a second charge whatever stopped the last analysis', () => {
+    const failed = drawStopped({ status: 'analysis-failed', rerun: { kind: 'any-model', mayHaveCharged: true } })
+    expect(failed).toContain('上次分析可能已扣费，重新分析会再次扣费。')
+    expect(failed).toContain('更换模型')
+    const busy = drawStopped({ status: 'model-busy', rerun: { kind: 'any-model', mayHaveCharged: false } })
+    expect(busy).toContain('重试')
+    expect(busy).not.toContain('扣费')
+  })
+
+  it('lets a mail be marked as answered without writing a draft first', () => {
+    const html = draw({ ...reportView, mailId: 'mia' }, { body: mailBodies.mia! })
+    expect(html).toContain('标为已回复')
+    expect(html).toContain('提前一天提醒')
+    expect(html).not.toContain('复制并打开邮箱')
+  })
+
+  it('brings back the filled blanks and the unsent sentence of a mail opened again', () => {
+    const replyWork = createReplyWorkStore()
+    const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }] })
+    replyWork.change('chen', () => ({ chosen: 'option:accept', instruction: '语气客气一点', drafts: { 'option:accept': { status: 'ready', chineseMeaning: null, pieces: pieces.map((piece) => piece.kind === 'blank' ? { ...piece, value: '58' } : piece) } } }))
+    const html = draw({ ...reportView, mailId: 'chen' }, { body: mailBodies.chen! }, replyWork)
+    expect(html).toContain('value="58"')
+    expect(html).toContain('value="语气客气一点"')
+    expect(draw({ ...reportView, mailId: 'lin' }, { body: mailBodies.lin! }, replyWork)).not.toContain('value="58"')
+  })
+
+  it('says a report or a mail could not be read instead of loading forever, and offers no paid run meanwhile', () => {
+    const loading = draw(reportView, { report: null })
+    expect(loading).toContain('正在读取汇报')
+    expect(loading).not.toContain('立即更新')
+    const failed = draw(reportView, { report: null, reportFailure: '未能读取汇报，请重试' })
+    expect(failed).toContain('未能读取汇报，请重试')
+    expect(failed).toContain('重新读取')
+    expect(failed).not.toContain('立即更新')
+    const mail = draw({ ...reportView, mailId: 'chen' }, { bodyFailure: '未能读取这封邮件，请重试' })
+    expect(mail).toContain('未能读取这封邮件，请重试')
+    expect(mail).not.toContain('正在读取')
+  })
+
   it('shows no mail of a report that was not analysed', () => {
     expect(drawStopped({ items: todayReport.items })).not.toContain('订购 40 只茶杯')
   })
@@ -103,5 +143,24 @@ describe('MailApp', () => {
     const html = draw(reportView, { state })
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>同意并开始/)
     expect(html).toContain('请选择分析模型')
+  })
+})
+
+describe('reply drafts in progress', () => {
+  it('names the blanks that are still open and joins the rest in order', () => {
+    const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }, { kind: 'text', text: ' 元' }] })
+    expect(readDraft(pieces)).toMatchObject({ missing: ['价格'] })
+    expect(readDraft(pieces.map((piece) => piece.kind === 'blank' ? { ...piece, value: ' 58 ' } : piece))).toEqual({ text: '单价 58 元', missing: [] })
+  })
+
+  it('tells every open view about a change until it stops listening', () => {
+    const store = createReplyWorkStore()
+    let calls = 0
+    const stop = store.subscribe(() => { calls += 1 })
+    store.change('chen', (work) => ({ ...work, instruction: '好的' }))
+    stop()
+    store.change('chen', (work) => ({ ...work, instruction: '' }))
+    expect(calls).toBe(1)
+    expect(store.get('lin')).toBe(store.get('mia'))
   })
 })

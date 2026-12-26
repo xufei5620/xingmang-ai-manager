@@ -1,21 +1,25 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import type { MailBody, MailItem, MailReplyDraft } from '../../../core/mail-contract'
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from 'react'
+import type { MailBody, MailItem, MailRef, MailReplyDraft } from '../../../core/mail-contract'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
 import { avatarColor, avatarLetter, describeDay, draftKey, formatReceivedAt, mailProviderNames } from './mail-view'
+import { readDraft, toDraftPieces, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
 import type { MailActions } from './types'
 
 type DraftSource = MailReplyDraft['source']
-type DraftState = { status: 'writing' } | { status: 'ready'; draft: MailReplyDraft } | { status: 'failed'; error: string }
 
 interface MailReaderProps {
   mail: MailItem
+  /** 这封信在哪一份汇报里。 */
+  reportId: string
   body: MailBody | null
+  bodyFailure: string | null
   now: Date
   actions: MailActions
+  replyWork: ReplyWorkStore
   notify(message: ToastMessage): void
   onClose(): void
 }
@@ -25,51 +29,64 @@ function markRange(text: string, range: { start: number; end: number } | null, w
   return <>{text.slice(0, range.start)}<mark className={warning ? 'warning' : undefined}>{text.slice(range.start, range.end)}</mark>{text.slice(range.end)}</>
 }
 
-/** 空里填的是客户自己的字，跟周围的文字一起按显示的先后取出来。 */
-function readDraftText(root: HTMLElement): { text: string; firstEmpty: HTMLInputElement | undefined; missing: ReadonlyArray<string> } {
-  const inputs = [...root.querySelectorAll('input')]
-  const empty = inputs.filter((input) => !input.value.trim())
-  function read(node: Node): string {
-    if (node instanceof HTMLInputElement) return node.value.trim()
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? ''
-    if (node instanceof HTMLBRElement) return '\n'
-    return [...node.childNodes].map(read).join('')
+/** 空里填的、旁边改过的都是客户自己的字，按显示的先后读回来。 */
+function readPieces(root: HTMLElement, known: ReadonlyArray<DraftPiece>): ReadonlyArray<DraftPiece> {
+  const pieces: DraftPiece[] = []
+  function add(text: string): void {
+    const last = pieces.at(-1)
+    if (last?.kind === 'text') pieces[pieces.length - 1] = { kind: 'text', text: last.text + text }
+    else pieces.push({ kind: 'text', text })
   }
-  return { text: read(root).trim(), firstEmpty: empty[0], missing: empty.map((input) => input.placeholder) }
+  function read(node: Node): void {
+    if (node instanceof HTMLInputElement) {
+      const blank = known.find((piece) => piece.kind === 'blank' && piece.blankId === node.dataset.blankId)
+      if (blank?.kind === 'blank') pieces.push({ ...blank, value: node.value })
+    } else if (node.nodeType === Node.TEXT_NODE) add(node.textContent ?? '')
+    else if (node instanceof HTMLBRElement) add('\n')
+    else node.childNodes.forEach(read)
+  }
+  read(root)
+  return pieces
 }
 
-function DraftText({ draft, textRef }: { draft: MailReplyDraft; textRef: React.RefObject<HTMLDivElement | null> }) {
+function DraftText({ pieces, textRef, onEdit }: { pieces: ReadonlyArray<DraftPiece>; textRef: RefObject<HTMLDivElement | null>; onEdit(pieces: ReadonlyArray<DraftPiece>): void }) {
+  // 只在打开时画一次。之后里面的字归客户改，再按数据重画会把光标和刚打的字冲掉。
+  const [shown] = useState(pieces)
   return (
-    <div ref={textRef} className="mail-draft-text" role="textbox" aria-multiline="true" aria-label="回复草稿，可编辑" contentEditable="plaintext-only" suppressContentEditableWarning spellCheck={false}>
-      {draft.parts.map((part, index) => part.kind === 'text'
-        ? <span key={index}>{part.text}</span>
-        : <input key={part.blankId} contentEditable={false} autoComplete="off" placeholder={part.label} aria-label={`填写${part.label}`} />)}
+    <div ref={textRef} className="mail-draft-text" role="textbox" aria-multiline="true" aria-label="回复草稿，可编辑" contentEditable="plaintext-only" suppressContentEditableWarning spellCheck={false} onInput={(event) => onEdit(readPieces(event.currentTarget, shown))}>
+      {shown.map((piece, index) => piece.kind === 'text'
+        ? <span key={index}>{piece.text}</span>
+        : <input key={piece.blankId} data-blank-id={piece.blankId} defaultValue={piece.value} contentEditable={false} autoComplete="off" placeholder={piece.label} aria-label={`填写${piece.label}`} />)}
     </div>
   )
 }
 
-function ReplyArea({ mail, actions, notify, onDone }: Pick<MailReaderProps, 'mail' | 'actions' | 'notify'> & { onDone(): void }) {
-  const [chosen, setChosen] = useState<string>()
-  const [instruction, setInstruction] = useState('')
-  const [drafts, setDrafts] = useState<Readonly<Record<string, DraftState>>>({})
+interface ReplyAreaProps extends Pick<MailReaderProps, 'mail' | 'actions' | 'replyWork' | 'notify'> {
+  mailRef: MailRef
+  /** 不用先生成草稿：客户可能在手机上已经回过了。 */
+  marks: ReactNode
+}
+
+function ReplyArea({ mail, mailRef, actions, replyWork, notify, marks }: ReplyAreaProps) {
+  const { mailId } = mail
+  const { chosen, instruction, drafts } = useSyncExternalStore(replyWork.subscribe, () => replyWork.get(mailId), () => replyWork.get(mailId))
   const input = useRef<HTMLInputElement>(null)
   const text = useRef<HTMLDivElement>(null)
-  const alive = useRef(true)
-  useEffect(() => {
-    alive.current = true
-    return () => { alive.current = false }
-  }, [])
-  const current = chosen === undefined ? undefined : drafts[chosen]
+  const current = chosen === null ? undefined : drafts[chosen]
+
+  /** 写到一半换了别的信，写好的照样记在这封信名下。 */
+  function keepDraft(key: string, draft: DraftState): void {
+    replyWork.change(mailId, (work) => ({ ...work, drafts: { ...work.drafts, [key]: draft } }))
+  }
 
   async function write(source: DraftSource) {
     const key = draftKey(source)
-    setChosen(key)
-    const known = drafts[key]?.status
+    replyWork.change(mailId, (work) => ({ ...work, chosen: key }))
+    const known = replyWork.get(mailId).drafts[key]?.status
     if (known === 'writing' || known === 'ready') return
-    setDrafts((all) => ({ ...all, [key]: { status: 'writing' } }))
-    const result = await actions.draftReply(mail.mailId, source)
-    if (!alive.current) return
-    setDrafts((all) => ({ ...all, [key]: result.error === undefined ? { status: 'ready', draft: result.data } : { status: 'failed', error: result.error } }))
+    keepDraft(key, { status: 'writing' })
+    const result = await actions.draftReply(mailRef, source)
+    keepDraft(key, result.error === undefined ? { status: 'ready', pieces: toDraftPieces(result.data), chineseMeaning: result.data.chineseMeaning } : { status: 'failed', error: result.error })
   }
 
   function writeOwn(event: FormEvent) {
@@ -81,11 +98,11 @@ function ReplyArea({ mail, actions, notify, onDone }: Pick<MailReaderProps, 'mai
     }
   }
 
-  async function copy() {
-    if (!text.current) return
-    const { text: value, firstEmpty, missing } = readDraftText(text.current)
-    if (firstEmpty) {
-      firstEmpty.focus()
+  async function copy(pieces: ReadonlyArray<DraftPiece>) {
+    const { text: value, missing } = readDraft(pieces)
+    if (missing.length > 0) {
+      const empty = [...text.current?.querySelectorAll('input') ?? []].find((blank) => !blank.value.trim())
+      empty?.focus()
       notify({ text: `请填写：${missing.join('、')}` })
       return
     }
@@ -100,34 +117,38 @@ function ReplyArea({ mail, actions, notify, onDone }: Pick<MailReaderProps, 'mai
 
   return (
     <div className="mail-reader-foot">
-      <b>回复草稿</b>
+      <div className="mail-reply-title"><b>回复草稿</b>{marks}</div>
       {mail.replyOptions.length > 0 && (
         <div className="mail-chips">
           {mail.replyOptions.map(({ optionId, label }) => <button key={optionId} type="button" className="mail-chip" aria-pressed={chosen === `option:${optionId}`} onClick={() => void write({ optionId })}>{label}</button>)}
         </div>
       )}
       <form className={classNames('mail-instruction', chosen?.startsWith('custom:') && 'chosen')} onSubmit={writeOwn}>
-        <input ref={input} value={instruction} maxLength={200} autoComplete="off" aria-label="自定义回复要求" placeholder="自定义回复要求" onChange={(event) => setInstruction(event.target.value)} />
+        <input ref={input} value={instruction} maxLength={200} autoComplete="off" aria-label="自定义回复要求" placeholder="自定义回复要求" onChange={(event) => { const { value } = event.target; replyWork.change(mailId, (work) => ({ ...work, instruction: value })) }} />
         <Button type="submit" variant="quiet">生成草稿</Button>
       </form>
       {current?.status === 'writing' && <div className="mail-draft" role="status"><span className="mail-thinking">生成中</span></div>}
       {current?.status === 'failed' && <div className="mail-draft" role="alert"><span className="mail-draft-failed">{current.error}</span></div>}
-      {current?.status === 'ready' && (
+      {current?.status === 'ready' && chosen !== null && (
         <>
-          <div className="mail-draft"><DraftText key={chosen} draft={current.draft} textRef={text} />{current.draft.chineseMeaning && <small>{current.draft.chineseMeaning}</small>}</div>
-          <div className="mail-reader-buttons"><Button variant="primary" onClick={() => void copy()}><Icon name="copy" size={16} />复制并打开邮箱</Button><Button variant="quiet" onClick={onDone}>标为已回复</Button></div>
+          <div className="mail-draft"><DraftText key={chosen} pieces={current.pieces} textRef={text} onEdit={(pieces) => keepDraft(chosen, { ...current, pieces })} />{current.chineseMeaning && <small>{current.chineseMeaning}</small>}</div>
+          <div className="mail-reader-buttons"><Button variant="primary" onClick={() => void copy(current.pieces)}><Icon name="copy" size={16} />复制并打开邮箱</Button></div>
         </>
       )}
     </div>
   )
 }
 
-export function MailReader({ mail, body, now, actions, notify, onClose }: MailReaderProps) {
+export function MailReader({ mail, reportId, body, bodyFailure, now, actions, replyWork, notify, onClose }: MailReaderProps) {
+  const mailRef: MailRef = { reportId, mailId: mail.mailId }
+  const panel = useRef<HTMLElement>(null)
   const [language, setLanguage] = useState<'original' | 'chinese'>('original')
   const [translating, setTranslating] = useState(false)
   const alive = useRef(true)
   useEffect(() => {
     alive.current = true
+    // 从“其他邮件”点开的，那个按钮已经不在了，焦点落到外面，按 Esc 就关不掉。
+    if (!panel.current?.closest('.mail-report')?.contains(document.activeElement)) panel.current?.focus({ preventScroll: true })
     return () => { alive.current = false }
   }, [])
   const translation = body?.translation ?? null
@@ -135,7 +156,7 @@ export function MailReader({ mail, body, now, actions, notify, onClose }: MailRe
 
   async function translate() {
     setTranslating(true)
-    const result = await actions.translate(mail.mailId)
+    const result = await actions.translate(mailRef)
     if (!alive.current) return
     setTranslating(false)
     if (result.error === undefined) setLanguage('chinese')
@@ -143,16 +164,16 @@ export function MailReader({ mail, body, now, actions, notify, onClose }: MailRe
   }
 
   function finish() {
-    actions.setDone(mail.mailId, !mail.done)
+    actions.setDone(mailRef, !mail.done)
     if (!mail.done) {
       onClose()
-      notify({ text: '已标记', actionLabel: '撤销', onAction: () => actions.setDone(mail.mailId, false) })
+      notify({ text: '已标记', actionLabel: '撤销', onAction: () => actions.setDone(mailRef, false) })
     }
   }
 
   async function toggleReminder() {
     const on = mail.reminder !== 'on'
-    const result = await actions.setReminder(mail.mailId, on)
+    const result = await actions.setReminder(mailRef, on)
     if (result.error !== undefined) notify({ text: result.error })
     else if (on && mail.deadline?.date) {
       const eve = new Date(`${mail.deadline.date}T00:00:00Z`)
@@ -162,13 +183,15 @@ export function MailReader({ mail, body, now, actions, notify, onClose }: MailRe
   }
 
   function markImportant() {
-    actions.setImportant(mail.mailId, true)
+    actions.setImportant(mailRef, true)
     onClose()
-    notify({ text: `已将“${mail.senderName}”设为重要发件人`, actionLabel: '撤销', onAction: () => actions.setImportant(mail.mailId, false) })
+    notify({ text: `已将“${mail.senderName}”设为重要发件人`, actionLabel: '撤销', onAction: () => actions.setImportant(mailRef, false) })
   }
 
+  const reminder = mail.reminder !== 'unavailable' && !mail.done && <Button small={mail.bucket === 'reply'} variant={mail.bucket === 'reply' ? 'quiet' : 'plain'} onClick={() => void toggleReminder()}><Icon name="bell" size={16} />{mail.reminder === 'on' ? '已设置提醒' : '提前一天提醒'}</Button>
+
   return (
-    <section className="mail-card mail-panel" aria-label={mail.subject}>
+    <section ref={panel} tabIndex={-1} className="mail-card mail-panel" aria-label={mail.subject}>
       <header>
         <span className="mail-avatar" style={{ background: mail.bucket === 'other' ? '#e4eaf2' : avatarColor(mail.senderName) }}>{avatarLetter(mail.senderName)}</span>
         <div><b>{mail.senderName}</b><small>{formatReceivedAt(mail.receivedAt, now)}，{mailProviderNames[mail.providerId]}</small></div>
@@ -186,7 +209,8 @@ export function MailReader({ mail, body, now, actions, notify, onClose }: MailRe
               <div className="mail-warning"><Icon name="shield-alert" size={20} /><div><b>疑似诈骗邮件</b><span>{body.suspiciousNote ?? '请勿点击链接或填写密码。'}</span></div></div>
             )}
             {mail.needsLook && <p className="mail-note">AI 未能给出可靠结论，请查看原文</p>}
-            {!body && <p className="mail-note" role="status">正在读取</p>}
+            {!body && (bodyFailure === null ? <p className="mail-note" role="status">正在读取</p>
+              : <div className="mail-unread" role="alert"><span>{bodyFailure}</span><Button onClick={actions.reloadMail}>重新读取</Button></div>)}
             {chinese
               ? chinese.paragraphs.map((paragraph, index) => <p key={index}>{index === body?.quote?.paragraph ? <mark>{paragraph.text}</mark> : paragraph.text}{!paragraph.translated && <small className="mail-untranslated">此段未翻译</small>}</p>)
               : body?.paragraphs.map((paragraph, index) => {
@@ -200,14 +224,14 @@ export function MailReader({ mail, body, now, actions, notify, onClose }: MailRe
           </div>
         </ScrollArea>
       </div>
-      {mail.bucket === 'reply' && !mail.done && !mail.suspicious ? <ReplyArea mail={mail} actions={actions} notify={notify} onDone={finish} />
-        : mail.bucket === 'other' ? !mail.suspicious && <div className="mail-reader-foot row"><Button onClick={markImportant}>标为重要</Button></div>
-          : (
-            <div className="mail-reader-foot row">
-              {mail.reminder !== 'unavailable' && !mail.done && <Button onClick={() => void toggleReminder()}><Icon name="bell" size={16} />{mail.reminder === 'on' ? '已设置提醒' : '提前一天提醒'}</Button>}
-              <Button variant="quiet" onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button>
-            </div>
-          )}
+      {mail.bucket === 'reply' && !mail.done && !mail.suspicious
+        ? <ReplyArea mail={mail} mailRef={mailRef} actions={actions} replyWork={replyWork} notify={notify} marks={<>{reminder}<Button small variant="quiet" onClick={finish}>标为已回复</Button></>} />
+        : mail.bucket === 'other' ? !mail.suspicious && (
+          <div className="mail-reader-foot row">
+            <Button onClick={markImportant}>标为重要</Button>
+            {mail.needsLook && <Button variant="quiet" onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button>}
+          </div>
+        ) : <div className="mail-reader-foot row">{reminder}<Button variant="quiet" onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button></div>}
     </section>
   )
 }

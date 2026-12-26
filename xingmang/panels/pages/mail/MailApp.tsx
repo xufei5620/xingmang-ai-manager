@@ -8,12 +8,14 @@ import { MailColumn } from './MailColumn'
 import { MailReportPage } from './MailReportPage'
 import { MailSettings } from './MailSettings'
 import { MailSetup } from './MailSetup'
+import type { ReplyWorkStore } from './reply-work'
 import type { MailActions, MailData, MailView } from './types'
 
 interface MailAppProps {
   data: MailData
   view: MailView
   actions: MailActions
+  replyWork: ReplyWorkStore
   back: BackTarget
   onView(view: MailView): void
   notify(message: ToastMessage): void
@@ -27,14 +29,22 @@ export function settleMailView(view: MailView, state: MailData['state']): MailVi
   return { screen: 'setup', step: first ? 'privacy' : 'choose', providerId: first?.providerId ?? 'qq', from: 'setup' }
 }
 
-export function MailApp({ data, view: requested, actions, back, onView, notify }: MailAppProps) {
+/** 汇报还没显示出来的几种情形。正在读、没读到的时候都不给“立即更新”，免得客户白花一次钱。 */
+function NoReport({ data, actions }: { data: MailData; actions: MailActions }) {
+  const { state, reportFailure } = data
+  if (reportFailure !== null) return <div className="mail-empty" role="alert"><p>{reportFailure}</p><Button onClick={actions.reloadReport}>重新读取</Button></div>
+  if (state.reports.length > 0) return <div className="mail-empty" role="status"><p>正在读取汇报</p></div>
+  return <div className="mail-empty"><p>首份汇报将于 {showTime(state.settings.dailyTime)} 生成</p><Button disabled={state.runningReportId !== null} onClick={actions.runNow}>立即更新</Button></div>
+}
+
+export function MailApp({ data, view: requested, actions, replyWork, back, onView, notify }: MailAppProps) {
   const view = settleMailView(requested, data.state)
   return (
     <AppLayout appId="mail" back={back} column={<MailColumn state={data.state} view={view} now={data.now} onView={onView} />}>
       {view.screen === 'setup' ? <MailSetup data={data} view={view} actions={actions} onView={onView} onLeave={back.onBack} notify={notify} />
         : view.screen === 'settings' ? <MailSettings data={data} actions={actions} onView={onView} notify={notify} />
-          : data.report ? <MailReportPage key={data.report.reportId} data={data} report={data.report} mailId={view.mailId} actions={actions} onView={onView} notify={notify} />
-            : <div className="mail-empty"><p>{data.state.reports.length > 0 ? '正在读取汇报' : `首份汇报将于 ${showTime(data.state.settings.dailyTime)} 生成`}</p><Button disabled={data.state.runningReportId !== null} onClick={actions.runNow}>立即更新</Button></div>}
+          : data.report ? <MailReportPage key={data.report.reportId} data={data} report={data.report} mailId={view.mailId} actions={actions} replyWork={replyWork} onView={onView} notify={notify} />
+            : <NoReport data={data} actions={actions} />}
     </AppLayout>
   )
 }

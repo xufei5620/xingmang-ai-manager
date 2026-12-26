@@ -3,6 +3,7 @@ import type { MailFrequentSender, MailPrivacyCategory, MailSettings } from '../.
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
+import { useSentValue } from './use-sent-value'
 
 const categories: ReadonlyArray<{ id: MailPrivacyCategory; label: string; hint: string; icon: IconName }> = [
   { id: 'bank', label: '银行与支付', hint: '账单、付款通知', icon: 'landmark' },
@@ -17,15 +18,16 @@ interface PrivacyFiltersProps {
   showKeywords?: boolean
   onFilteredChange(category: MailPrivacyCategory, filtered: boolean): void
   onSenderBlocked(senderId: string, blocked: boolean): void
-  onKeywordsChange(keywords: ReadonlyArray<string>): void
+  onKeywordsChange(keywords: ReadonlyArray<string>): Promise<unknown>
 }
 
-function KeywordFilter({ keywords, onChange }: { keywords: ReadonlyArray<string>; onChange(keywords: ReadonlyArray<string>): void }) {
+function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onChange(keywords: ReadonlyArray<string>): Promise<unknown> }) {
+  const [keywords, changeKeywords] = useSentValue(saved, onChange)
   const [text, setText] = useState('')
   const input = useRef<HTMLInputElement>(null)
   function add() {
     const word = text.trim()
-    if (word && !keywords.includes(word)) onChange([...keywords, word])
+    if (word) changeKeywords((words) => words.includes(word) ? words : [...words, word])
     setText('')
     input.current?.focus()
   }
@@ -34,7 +36,7 @@ function KeywordFilter({ keywords, onChange }: { keywords: ReadonlyArray<string>
       <b className="mail-filter-title">过滤关键词</b>
       <div className="mail-chips">
         {keywords.map((word) => (
-          <span key={word} className="mail-chip mail-keyword">{word}<IconButton icon="x" iconSize={14} label={`移除“${word}”`} onClick={() => onChange(keywords.filter((other) => other !== word))} /></span>
+          <span key={word} className="mail-chip mail-keyword">{word}<IconButton icon="x" iconSize={14} label={`移除“${word}”`} onClick={() => changeKeywords((words) => words.filter((other) => other !== word))} /></span>
         ))}
         <form className="mail-keyword-input" onSubmit={(event) => { event.preventDefault(); add() }}>
           <input ref={input} value={text} maxLength={40} aria-label="添加关键词" placeholder="标题或正文中的词" onChange={(event) => setText(event.target.value)} />
@@ -69,7 +71,7 @@ export function PrivacyFilters({ settings, senders, showKeywords, onFilteredChan
           </div>
         </>
       )}
-      {showKeywords && <KeywordFilter keywords={settings.blockedKeywords} onChange={onKeywordsChange} />}
+      {showKeywords && <KeywordFilter saved={settings.blockedKeywords} onChange={onKeywordsChange} />}
       {asking && (
         <Dialog label={`停止过滤${askingLabel}`} width={420} className="mail-confirm" onClose={() => setAsking(undefined)}>
           <h2>停止过滤“{askingLabel}”？</h2>

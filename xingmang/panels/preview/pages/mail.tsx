@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import type { MailAppState, MailBody, MailReport } from '../../../core/mail-contract'
+import type { MailAppState, MailBody, MailRef, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, quietReport, sampleDraft, todayReport } from '../../fixtures/mail'
 import { MailApp } from '../../pages/mail/MailApp'
+import { createReplyWorkStore } from '../../pages/mail/reply-work'
 import type { MailActions, MailView } from '../../pages/mail/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
@@ -23,13 +24,17 @@ function wait<T>(value: T): Promise<{ data: T }> {
 
 function MailPreview({ sample, context }: { sample: MailSample; context: PreviewContext }) {
   const [state, setState] = useState(sample.state)
+  const [replyWork] = useState(createReplyWorkStore)
   const [view, setView] = useState(sample.view)
   const [reports, setReports] = useState<Readonly<Record<string, MailReport>>>({ 'day-24': sample.report ?? todayReport, 'day-23': quietReport })
   const [bodies, setBodies] = useState<Readonly<Record<string, MailBody>>>(mailBodies)
   const reportId = view.screen === 'report' && view.reportId ? view.reportId : 'day-24'
   const shown = reports[reportId] ?? { ...quietReport, reportId }
   const settings = (change: Partial<MailAppState['settings']>) => setState((current) => ({ ...current, settings: { ...current.settings, ...change } }))
-  const change = (mailId: string, edit: Partial<MailReport['items'][number]>) => setReports((all) => ({ ...all, [reportId]: { ...shown, items: shown.items.map((item) => item.mailId === mailId ? { ...item, ...edit } : item) } }))
+  const change = (mail: MailRef, edit: Partial<MailReport['items'][number]>) => setReports((all) => {
+    const target = all[mail.reportId] ?? { ...quietReport, reportId: mail.reportId }
+    return { ...all, [mail.reportId]: { ...target, items: target.items.map((item) => item.mailId === mail.mailId ? { ...item, ...edit } : item) } }
+  })
   function run() {
     setState((current) => ({ ...current, enabled: true, reports: mailState.reports, runningReportId: 'day-24' }))
     setView(report())
@@ -56,11 +61,11 @@ function MailPreview({ sample, context }: { sample: MailSample; context: Preview
     readClipboard: async () => 'abcdefghijklmnop',
     openWebmail: () => {},
     copy: async () => true,
-    setDailyTime: (dailyTime) => settings({ dailyTime }),
+    setDailyTime: async (dailyTime) => settings({ dailyTime }),
     setAiFamily: (aiFamily) => settings({ aiFamily }),
     setFiltered: (category, filtered) => settings({ filtered: { ...state.settings.filtered, [category]: filtered } }),
     setSenderBlocked: (senderId, blocked) => setState((current) => ({ ...current, frequentSenders: current.frequentSenders.map((sender) => sender.senderId === senderId ? { ...sender, blocked } : sender) })),
-    setKeywords: (blockedKeywords) => settings({ blockedKeywords }),
+    setKeywords: async (blockedKeywords) => settings({ blockedKeywords }),
     acceptAndStart: async () => {
       run()
       return { data: null }
@@ -68,15 +73,17 @@ function MailPreview({ sample, context }: { sample: MailSample; context: Preview
     runNow: run,
     rerun: run,
     recharge: () => context.goTo('recharge'),
-    setDone: (mailId, done) => change(mailId, { done }),
-    setBucket: (mailId, bucket) => change(mailId, { bucket: bucket ?? 'other' }),
-    setImportant: (mailId, importantSender) => change(mailId, { importantSender, bucket: importantSender ? 'reply' : 'other' }),
-    setReminder: async (mailId, on) => {
-      change(mailId, { reminder: on ? 'on' : 'off' })
+    reloadReport: () => {},
+    reloadMail: () => {},
+    setDone: (mail, done) => change(mail, { done }),
+    setBucket: (mail, bucket) => change(mail, { bucket: bucket ?? 'other' }),
+    setImportant: (mail, importantSender) => change(mail, { importantSender, bucket: importantSender ? 'reply' : 'other' }),
+    setReminder: async (mail, on) => {
+      change(mail, { reminder: on ? 'on' : 'off' })
       return { data: null }
     },
-    draftReply: (mailId, source) => wait(sampleDraft(mailId, source)),
-    translate: async (mailId) => {
+    draftReply: ({ mailId }, source) => wait(sampleDraft(mailId, source)),
+    translate: async ({ mailId }) => {
       await wait(null)
       setBodies((all) => {
         const current = all[mailId]
@@ -89,12 +96,13 @@ function MailPreview({ sample, context }: { sample: MailSample; context: Preview
   return (
     <MailApp
       data={{
-        state, report: shown, now: mailNow,
+        state, report: shown, reportFailure: null, bodyFailure: null, now: mailNow,
         body: mailId === null ? null : bodies[mailId] ?? { mailId, paragraphs: ['您好，这是一封示例邮件。'], quote: null, suspiciousNote: null, suspiciousQuote: null, hiddenLinkCount: 0, translation: null },
         disclosure: (modelName) => `重要邮件的正文将经星芒服务器发送给 ${modelName} 分析，其他邮件仅发送标题。`,
       }}
       view={view}
       actions={actions}
+      replyWork={replyWork}
       back={context.back}
       onView={setView}
       notify={context.notify}

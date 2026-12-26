@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { MailAiFamily, MailItem, MailReport } from '../../../core/mail-contract'
 import emptyBird from '../../assets/illustrations/empty-bird.png'
 import { PageHeader } from '../../app/PageHeader'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
+import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
@@ -12,6 +13,7 @@ import {
 } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { MailReader } from './MailReader'
+import type { ReplyWorkStore } from './reply-work'
 import type { MailActions, MailData, MailView } from './types'
 
 interface MailReportPageProps {
@@ -19,6 +21,7 @@ interface MailReportPageProps {
   report: MailReport
   mailId: string | null
   actions: MailActions
+  replyWork: ReplyWorkStore
   onView(view: MailView): void
   notify(message: ToastMessage): void
 }
@@ -50,7 +53,7 @@ function OtherMails({ report, others, onOpen, onImportant, onFilters }: { report
             {others.map((mail) => (
               <div key={mail.mailId}>
                 <button type="button" onClick={() => onOpen(mail.mailId)}><span>{mail.senderName}</span><span className={mail.suspicious ? 'suspicious' : undefined}>{mail.subject}</span></button>
-                {mail.suspicious ? <em>疑似诈骗</em> : mail.needsLook ? <em className="unclear">请查看原文</em> : <Button variant="quiet" onClick={() => onImportant(mail)}>标为重要</Button>}
+                {mail.suspicious ? <em>疑似诈骗</em> : mail.needsLook && !mail.done ? <em className="unclear">请查看原文</em> : <Button variant="quiet" onClick={() => onImportant(mail)}>标为重要</Button>}
               </div>
             ))}
             {others.length === 0 && <p>没有其他邮件</p>}
@@ -76,52 +79,72 @@ const stoppedCopy: Partial<Record<MailReport['status'], { title: (model: string)
   'model-busy': { title: (model) => `${model} 服务繁忙`, text: '邮件已收取，请更换模型或稍后重试。' },
   'model-unavailable': { title: (model) => `${model} 暂时无法使用`, text: '邮件已收取，请更换模型。' },
   'insufficient-balance': { title: () => '余额不足', text: '邮件已收取，充值后可继续分析。' },
-  'result-unknown': { title: () => '未收到分析结果', text: '上次分析可能已扣费，重新分析会再次扣费。' },
+  'result-unknown': { title: () => '未收到分析结果', text: '邮件已收取，请重新分析。' },
   'analysis-failed': { title: () => '分析未完成', text: '邮件已收取，请重新分析。' },
 }
 
+const chargedNote = '上次分析可能已扣费，重新分析会再次扣费。'
+
 function StoppedNotice({ data, report, actions }: { data: MailData; report: MailReport; actions: MailActions }) {
   const [picking, setPicking] = useState(false)
+  const [asking, setAsking] = useState<MailAiFamily>()
   const copy = stoppedCopy[report.status]
   if (!copy) return null
   const { reportId, aiFamily, rerun } = report
-  const model = data.state.aiOptions.find(({ family }) => family === aiFamily)?.displayName ?? '所选模型'
+  const nameOf = (wanted: MailAiFamily | null | undefined) => data.state.aiOptions.find(({ family }) => family === wanted)?.displayName ?? '所选模型'
   const others = data.state.aiOptions.filter(({ family, available }) => available && family !== aiFamily)
-  const retry = (family: MailAiFamily) => {
+  const charged = report.status === 'result-unknown' || (rerun.kind !== 'none' && rerun.mayHaveCharged)
+  function send(family: MailAiFamily) {
+    setAsking(undefined)
     setPicking(false)
     actions.rerun(reportId, family)
   }
   return (
     <div className="mail-notice failed" role="status">
-      <div><Icon name={report.status === 'insufficient-balance' ? 'wallet' : 'hourglass'} size={21} /><div><b>{copy.title(model)}</b><span>{copy.text}</span></div></div>
+      <div><Icon name={report.status === 'insufficient-balance' ? 'wallet' : 'hourglass'} size={21} /><div><b>{copy.title(nameOf(aiFamily))}</b><span>{charged ? chargedNote : copy.text}</span></div></div>
       {picking ? (
         <div className="mail-model-list">
-          {others.map(({ family, displayName }) => <button key={family} type="button" onClick={() => retry(family)}><span className="xm-provider-badge"><ModelLogo family={family} size={20} /></span><b>{displayName}</b></button>)}
+          {others.map(({ family, displayName }) => <button key={family} type="button" onClick={() => setAsking(family)}><span className="xm-provider-badge"><ModelLogo family={family} size={20} /></span><b>{displayName}</b></button>)}
         </div>
       ) : (
         <div className="mail-notice-buttons">
           {report.status === 'insufficient-balance' && <Button variant="primary" onClick={actions.recharge}>去充值</Button>}
           {rerun.kind === 'any-model' && others.length > 0 && <Button variant="primary" onClick={() => setPicking(true)}>更换模型</Button>}
-          {rerun.kind !== 'none' && aiFamily && report.status !== 'model-unavailable' && <Button onClick={() => retry(aiFamily)}>{report.status === 'model-busy' ? '重试' : '重新分析'}</Button>}
+          {rerun.kind !== 'none' && aiFamily && report.status !== 'model-unavailable' && <Button onClick={() => send(aiFamily)}>{report.status === 'model-busy' && !charged ? '重试' : '重新分析'}</Button>}
         </div>
+      )}
+      {asking && (
+        <Dialog label={`更换为 ${nameOf(asking)}`} width={420} className="mail-confirm" onClose={() => setAsking(undefined)}>
+          <h2>更换为 {nameOf(asking)}？</h2>
+          <p>这批邮件的标题和正文将经星芒服务器发送给 {nameOf(asking)} 分析。{charged && chargedNote}</p>
+          <div><Button data-autofocus onClick={() => setAsking(undefined)}>取消</Button><Button variant="primary" onClick={() => send(asking)}>发送并分析</Button></div>
+        </Dialog>
       )}
     </div>
   )
 }
 
-export function MailReportPage({ data, report, mailId, actions, onView, notify }: MailReportPageProps) {
-  const { state, now, body } = data
+export function MailReportPage({ data, report, mailId, actions, replyWork, onView, notify }: MailReportPageProps) {
+  const { state, now, body, bodyFailure } = data
   const today = localDate(now)
   const day = describeDay(report.date)
   const running = report.status === 'running'
   const stopped = report.status !== 'ready' && !running
   const { reply, due, other } = groupMails(report.items)
+  const nothingLeft = reply.length + due.length === 0 && !other.some(({ done, needsLook, suspicious }) => !done && (needsLook || suspicious))
+  const page = useRef<HTMLDivElement>(null)
   const failed = state.mailboxes.filter(({ mailboxId }) => report.failedMailboxIds.includes(mailboxId))
   const mail = running || stopped ? undefined : report.items.find((item) => item.mailId === mailId)
   const open = (id: string | null) => onView({ screen: 'report', reportId: report.reportId, mailId: id })
   function markImportant(chosen: MailItem) {
-    actions.setImportant(chosen.mailId, true)
-    notify({ text: `已将“${chosen.senderName}”设为重要发件人`, actionLabel: '撤销', onAction: () => actions.setImportant(chosen.mailId, false) })
+    const mailRef = { reportId: report.reportId, mailId: chosen.mailId }
+    actions.setImportant(mailRef, true)
+    notify({ text: `已将“${chosen.senderName}”设为重要发件人`, actionLabel: '撤销', onAction: () => actions.setImportant(mailRef, false) })
+  }
+  function closeMail() {
+    open(null)
+    // 关掉以后焦点留在这一页，不掉到窗口最外面。
+    page.current?.focus({ preventScroll: true })
   }
   const list = (mails: ReadonlyArray<MailItem>) => (
     <div className="mail-list">
@@ -134,7 +157,7 @@ export function MailReportPage({ data, report, mailId, actions, onView, notify }
       <PageHeader title={reportTitle(report.date, today)}>
         <Button disabled={state.runningReportId !== null} onClick={actions.runNow}>{state.runningReportId !== null ? <><Icon name="loader-circle" size={17} className="mail-spin" />分析中</> : <><Icon name="refresh-cw" size={16} />立即更新</>}</Button>
       </PageHeader>
-      <div className={classNames('mail-report', mail && 'reading')} onKeyDown={(event) => { if (event.key === 'Escape' && mail) open(null) }}>
+      <div ref={page} tabIndex={-1} className={classNames('mail-report', mail && 'reading')} onKeyDown={(event) => { if (event.key === 'Escape' && mail) closeMail() }}>
         <div className="mail-main">
           <ScrollArea>
             <div className="mail-main-body">
@@ -158,7 +181,7 @@ export function MailReportPage({ data, report, mailId, actions, onView, notify }
                 <>
                   {reply.length > 0 && <><h2>待回复</h2>{list(reply)}</>}
                   {due.length > 0 && <><h2>即将到期</h2>{list(due)}</>}
-                  {reply.length + due.length === 0 && failed.length === 0 && <div className="mail-quiet"><img src={emptyBird} height={170} alt="" /></div>}
+                  {nothingLeft && failed.length === 0 && <div className="mail-quiet"><img src={emptyBird} height={170} alt="" /></div>}
                 </>
               )}
             </div>
@@ -166,7 +189,7 @@ export function MailReportPage({ data, report, mailId, actions, onView, notify }
         </div>
         <div className="mail-side">
           {running || stopped ? <div className="mail-card mail-panel mail-waiting"><Icon name="mail-open" size={30} /><span>{running ? '正在分析邮件' : report.status === 'mailbox-failed' ? '重新连接后可查看邮件' : '分析完成后可查看原文'}</span></div>
-            : mail ? <MailReader key={mail.mailId} mail={mail} body={body?.mailId === mail.mailId ? body : null} now={now} actions={actions} notify={notify} onClose={() => open(null)} />
+            : mail ? <MailReader key={mail.mailId} mail={mail} reportId={report.reportId} body={body?.mailId === mail.mailId ? body : null} bodyFailure={bodyFailure} now={now} actions={actions} replyWork={replyWork} notify={notify} onClose={closeMail} />
               : <OtherMails report={report} others={other} onOpen={open} onImportant={markImportant} onFilters={() => onView({ screen: 'settings' })} />}
         </div>
       </div>

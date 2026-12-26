@@ -240,6 +240,13 @@ export interface MailConnectInput {
   readonly mailboxId?: string
 }
 
+export interface MailRerunInput {
+  readonly reportId: string
+  readonly aiFamily: MailAiFamily
+  readonly clientRequestId: string
+  readonly switchConfirmed?: true
+}
+
 export interface MailRef {
   readonly reportId: string
   readonly mailId: string
@@ -254,12 +261,13 @@ export type MailChange =
   | { readonly kind: 'reminder'; readonly on: boolean }
 
 export type MailEvent =
-  | { readonly type: 'state'; readonly state: MailAppState }
-  | { readonly type: 'report'; readonly report: MailReport }
-  | { readonly type: 'reminder'; readonly summary: string; readonly dueDate: string; readonly mail: MailRef | null }
+  | { readonly type: 'state'; readonly sessionRevision: number; readonly state: MailAppState }
+  | { readonly type: 'report'; readonly sessionRevision: number; readonly report: MailReport }
+  /** `mail` 是 null：原来那份汇报已经清理，只剩这一句话。 */
+  | { readonly type: 'reminder'; readonly sessionRevision: number; readonly summary: string; readonly dueDate: string; readonly mail: MailRef | null }
 
 /** 每个方法只收一个对象；是不是当前账号，由公用的桥在每次调用时核对。 */
-export interface MailContract {
+export interface MailDomainService {
   /** 切走再回来，一次拿全。 */
   getState(): MailResult<MailAppState>
   connectMailbox(input: MailConnectInput): MailResult<MailboxSummary>
@@ -270,8 +278,11 @@ export interface MailContract {
   /** “同意并开始”。记下同意的时间和型号，马上开始整理第一份，不等它做完就返回。 */
   acceptAndStart(input: { readonly clientRequestId: string }): MailResult<MailReport>
   runNow(input: { readonly clientRequestId: string }): MailResult<MailReport>
-  /** 只重做已经收好的那一批，不再连邮箱。 */
-  rerun(input: { readonly reportId: string; readonly aiFamily: MailAiFamily; readonly clientRequestId: string }): MailResult<MailReport>
+  /**
+   * 只重做已经收好的那一批，不再连邮箱。换一家 AI 等于把整批信发给另一家，客户没在弹窗里确认过就不带
+   * `switchConfirmed`，主进程不发。
+   */
+  rerun(input: MailRerunInput): MailResult<MailReport>
   getReport(input: { readonly reportId: string }): MailResult<MailReport>
   readMail(input: MailRef): MailResult<MailBody>
   changeMail(input: MailRef & { readonly change: MailChange }): MailResult<MailReport>

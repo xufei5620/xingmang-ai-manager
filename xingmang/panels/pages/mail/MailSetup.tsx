@@ -7,11 +7,12 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
-import { checkCredential, credentialGuides, describeDay, localDate, mailProviderIds, mailProviderNames } from './mail-view'
+import { checkCredential, credentialGuides, describeDay, localDate, mailProviderIds, mailProviderNames, stepDailyTime } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { PrivacyFilters } from './PrivacyFilters'
 import { TimeStepper } from './TimeStepper'
 import type { MailActions, MailData, MailSetupStep, MailView } from './types'
+import { useSentValue } from './use-sent-value'
 
 type SetupView = Extract<MailView, { screen: 'setup' }>
 
@@ -174,6 +175,7 @@ function ModelPicker({ data, actions }: Pick<MailSetupProps, 'data' | 'actions'>
 function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
   const { settings, frequentSenders, aiOptions } = data.state
   const model = aiOptions.find(({ family, available }) => family === settings.aiFamily && available)
+  const [dailyTime, changeDailyTime] = useSentValue(settings.dailyTime, actions.setDailyTime)
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string>()
   async function start() {
@@ -194,7 +196,7 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
       <div className="mail-card mail-start">
         <img src={mailboxPicture} alt="" />
         <div>
-          <div><span>每日更新时间</span><TimeStepper time={settings.dailyTime} onChange={actions.setDailyTime} /></div>
+          <div><span>每日更新时间</span><TimeStepper time={dailyTime} onStep={(minutes) => changeDailyTime((time) => stepDailyTime(time, minutes))} /></div>
           <div><span>分析模型</span><ModelPicker data={data} actions={actions} /></div>
           <p>{model ? data.disclosure(model.displayName) : '请选择分析模型。'}</p>
           {error && <p className="mail-start-error" role="alert">{error}</p>}

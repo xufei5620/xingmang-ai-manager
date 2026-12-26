@@ -1,5 +1,5 @@
 import type {
-  MailAiFamily, MailAppState, MailBody, MailBucket, MailPrivacyCategory, MailProviderId, MailReplyDraft, MailReport, MailTranslation,
+  MailAiFamily, MailAppState, MailBody, MailBucket, MailPrivacyCategory, MailProviderId, MailRef, MailReplyDraft, MailReport, MailTranslation,
 } from '../../../core/mail-contract'
 
 /** 失败时带一句能直接给客户看的话。 */
@@ -13,6 +13,7 @@ export type MailView =
   | { readonly screen: 'settings' }
   | { readonly screen: 'setup'; readonly step: MailSetupStep; readonly providerId: MailProviderId; readonly mailboxId?: string; readonly from: 'report' | 'settings' | 'setup' }
 
+/** 改设置的几个等存好了（或没存成）才算完；没存成的提示由接数据的那一层给。 */
 export interface MailActions {
   connect(input: { providerId: MailProviderId; address: string; credential: string; mailboxId?: string }): Promise<ActionResult>
   disconnect(mailboxId: string): Promise<ActionResult>
@@ -20,29 +21,37 @@ export interface MailActions {
   /** 打开这家邮箱的网页，地址写死在主进程。 */
   openWebmail(providerId: MailProviderId, page: 'inbox' | 'credential'): void
   copy(text: string): Promise<boolean>
-  setDailyTime(time: string): void
+  setDailyTime(time: string): Promise<unknown>
   setAiFamily(family: MailAiFamily): void
   setFiltered(category: MailPrivacyCategory, filtered: boolean): void
   setSenderBlocked(senderId: string, blocked: boolean): void
-  setKeywords(keywords: ReadonlyArray<string>): void
+  setKeywords(keywords: ReadonlyArray<string>): Promise<unknown>
   acceptAndStart(): Promise<ActionResult>
   runNow(): void
+  /** 换了一家的，叫它之前已经让客户确认过。 */
   rerun(reportId: string, family: MailAiFamily): void
   recharge(): void
-  setDone(mailId: string, done: boolean): void
-  setBucket(mailId: string, bucket: MailBucket | null): void
-  setImportant(mailId: string, important: boolean): void
-  setReminder(mailId: string, on: boolean): Promise<ActionResult>
-  draftReply(mailId: string, source: MailReplyDraft['source']): Promise<ActionResult<MailReplyDraft>>
-  translate(mailId: string): Promise<ActionResult<MailTranslation>>
+  /** 没读到汇报、没读到正文时，客户点“重新读取”。 */
+  reloadReport(): void
+  reloadMail(): void
+  // 带上是哪一份汇报：点“撤销”的时候，客户可能已经切到别的日子了。
+  setDone(mail: MailRef, done: boolean): void
+  setBucket(mail: MailRef, bucket: MailBucket | null): void
+  setImportant(mail: MailRef, important: boolean): void
+  setReminder(mail: MailRef, on: boolean): Promise<ActionResult>
+  draftReply(mail: MailRef, source: MailReplyDraft['source']): Promise<ActionResult<MailReplyDraft>>
+  translate(mail: MailRef): Promise<ActionResult<MailTranslation>>
 }
 
 export interface MailData {
   readonly state: MailAppState
   /** 正在看的那份汇报，还没读到是 null。 */
   readonly report: MailReport | null
+  /** 没读到的原因，能直接给客户看；还在读是 null。 */
+  readonly reportFailure: string | null
   /** 点开的那封信，还没读到是 null。 */
   readonly body: MailBody | null
+  readonly bodyFailure: string | null
   readonly now: Date
   /** 同意之前要看的那句说明，由接数据的那一层给，改字不用动页面。 */
   readonly disclosure: (modelName: string) => string
