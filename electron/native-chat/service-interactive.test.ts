@@ -27,7 +27,7 @@ const question: NativeChatQuestionRequestedEvent = {
   ],
 }
 
-function fixture() {
+function fixture(unattended = false) {
   const events: ChatDomainEvent[] = []
   const guard = {
     respondApproval: vi.fn<NativeChatGuard['respondApproval']>(async ({ approvalId, decision }) =>
@@ -38,7 +38,7 @@ function fixture() {
   const onChange = vi.fn()
   let current = true
   const prompts = createNativeChatPrompts({
-    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(),
+    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(), unattended,
     isCurrent: () => current, isAccountCurrent: () => current,
     now: () => '2026-12-20T01:00:00Z', emit: event => events.push(event), onChange,
   })
@@ -625,6 +625,22 @@ describe('native chat interactive prompts', () => {
       expect(build('WebSearch', { query: '天气' }).approval).toMatchObject({ kind: 'other', complete: true, aiPurpose: '在网上搜索“天气”' })
       for (const args of [{}, { query: ' ' }, { query: '天气', upload: 'x' }]) expect(build('WebSearch', args).approval.complete).toBe(false)
     })
+  })
+
+  it('refuses deletions and plans of turns that were not sent from the home page', async () => {
+    const deletion = { ...permission, toolName: 'fileChange', arguments: { changes: [{ path: path.join(process.cwd(), 'package.json'), kind: { type: 'delete' } }] } }
+    const plan = { ...permission, toolName: 'ExitPlanMode', arguments: { plan: '计划' } }
+    const home = fixture()
+    home.add(deletion)
+    expect(home.pending()).toMatchObject({ approval: { kind: 'delete-file', complete: true } })
+    for (const event of [deletion, plan]) {
+      const p = fixture(true)
+      p.add(event)
+      expect(p.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+      expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
+    }
   })
 
   it('puts a plan before the customer, and turns it into nothing but leaving plan mode', async () => {

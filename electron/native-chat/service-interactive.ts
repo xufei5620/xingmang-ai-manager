@@ -35,6 +35,8 @@ export interface NativeChatPromptOptions {
   readonly onChange?: () => void
   /** Called once for every question that was on screen, with the answer that the tool has been given, if any. */
   readonly onQuestion?: (request: ChatQuestionPromptRequest, answer: QuestionAnswer | null, state?: 'expired') => void
+  /** The turn was not sent from the home page: there is no card for a plan, and deleting files can only be refused. */
+  readonly unattended?: boolean
   /** Called before the request opens. For callers inside the main process only. */
   readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null) => void
 }
@@ -214,7 +216,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     seen.add(nativeId)
     const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
     const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
-    const plan = event.type === 'approval-requested' ? readPlan(event) : null
+    const plan = event.type === 'approval-requested' && !options.unattended ? readPlan(event) : null
     if (event.type === 'approval-requested' && plan) {
       queue.push({
         ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], canDeny: true,
@@ -222,7 +224,10 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
       })
     } else if (event.type === 'approval-requested') {
       const { approval: details, toolName, unchanged, writeTargets, fileChanges } = buildNativeApproval(event, options.projectPath)
-      const approval = event.subagentNumber ? { ...details, subagent: helperRef(turnId, event.subagentNumber) } : details
+      const approval = {
+        ...details, complete: details.complete && !(options.unattended && details.kind === 'delete-file'),
+        ...(event.subagentNumber ? { subagent: helperRef(turnId, event.subagentNumber) } : {}),
+      }
       options.onWriteTargets?.(base.requestId, writeTargets, fileChanges)
       queue.push({
         ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),

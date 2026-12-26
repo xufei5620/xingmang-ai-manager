@@ -390,7 +390,7 @@ function begin(
       },
     })
     prompts = createNativeChatPrompts({
-      ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
+      ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease), unattended: origin !== 'home',
       emit: event => { observe(event); scope.emit(event) },
       onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
       onQuestion: (request, given, state) => {
