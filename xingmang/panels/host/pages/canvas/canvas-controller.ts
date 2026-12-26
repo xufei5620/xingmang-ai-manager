@@ -155,10 +155,11 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
 
   async function loadTurns(place: TurnPlace, fresh = false): Promise<void> {
+    // 重新对一遍时，手上原来那些可能漏了结果，用读回来的；开始读以后才变的不算。
+    const before = fresh ? state.turns[place] : []
     await load((current) => current.listTurns({ place }), (loaded) => {
       // 读的这会儿到的事件更新，不能被读回来的旧样子盖掉。
-      const known = fresh ? [] : state.turns[place]
-      const turns = known.reduce(putTurn, loaded as readonly CanvasTurn[])
+      const turns = state.turns[place].filter((turn) => !before.includes(turn)).reduce(putTurn, loaded as readonly CanvasTurn[])
       set({ turns: { ...state.turns, [place]: turns } })
       if (place === 'kit' && !state.kit.productId) {
         const [productId, styleId] = turns.at(-1)?.referenceAssetIds ?? []
@@ -215,7 +216,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   async function refreshTurns(): Promise<void> {
     await Promise.all([
       ...(['image', 'edit', 'kit'] as const).filter((place) => state.turns[place].length > 0).map((place) => loadTurns(place, true)),
-      ...[...sessions].map(([projectId, board]) => load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, true), true)),
+      ...[...sessions].map(([projectId, board]) => {
+        const before = board.turns()
+        return load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), true)
+      }),
     ])
     for (const board of openBoards()) await board.flush()
   }
@@ -319,7 +323,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const board = createSession(project)
       openSession(board)
       if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
-      void load((current) => current.listTurns({ place: 'board', projectId: id }), (turns) => board.applyTurns(turns, false), true)
+      void load((current) => current.listTurns({ place: 'board', projectId: id }), (turns) => board.applyTurns(turns, []), true)
     })
     return opened && ticket === opening
   }

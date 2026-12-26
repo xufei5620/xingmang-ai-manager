@@ -706,6 +706,30 @@ describe('canvas controller, sign-in', () => {
     expect([...renewed.projects.values()].map(({ document }) => document.nodes.map(({ id }) => id))).toEqual([['note']])
   })
 
+  it('never lets an older answer undo a picture that finished while everything was being read again', async () => {
+    const { fake, controller, disconnect } = await open()
+    controller.open('image')
+    controller.image.setPrompt('水面')
+    await controller.image.submit()
+    controller.board.create()
+    await controller.board.generate(draw)
+    await settleWork()
+    disconnect()
+    const [first, second] = fake.turns
+    const older = [...fake.turns]
+    const answers: (() => void)[] = []
+    fake.service.listTurns.mockImplementation(({ place }) => new Promise((resolve) => { answers.push(() => resolve(uiOk(older.filter((turn) => turn.place === place)))) }))
+    controller.connect({ ...fake.service })
+    await settleWork()
+    expect(answers).toHaveLength(2)
+    fake.settle(first.turnId, { status: 'done', assetId: 'made-1' })
+    fake.settle(second.turnId, { status: 'done', assetId: 'made-2' })
+    for (const answer of answers) answer()
+    await settleWork()
+    expect(controller.getState().turns.image[0].outputs[0]).toMatchObject({ status: 'done', assetId: 'made-1' })
+    expect(controller.getState().board!.history.present.nodes[0]).toMatchObject({ assetId: 'made-2', state: undefined })
+  })
+
   it('ignores what the old interface still answers', async () => {
     const { fake, controller } = await open()
     let answer!: (value: ReturnType<typeof uiOk<never[]>>) => void

@@ -39,8 +39,10 @@ export interface BoardSession {
   placeTurn(turn: CanvasTurn, placement: Omit<PicturePlacement, 'pictures'>, ratio: string | undefined): void
   retryNode(nodeId: string, turn: CanvasTurn): void
   applyTurn(turn: CanvasTurn): void
-  /** 从记录里读回来的。`fresh` 写 false 时，已经收到过事件的那几轮不用它盖。 */
-  applyTurns(turns: readonly CanvasTurn[], fresh: boolean): void
+  /** 手上的几轮。 */
+  turns(): readonly CanvasTurn[]
+  /** 从记录里读回来的。`before` 是开始读的时候手上的样子：之后变过的是刚收到的，比读回来的新，不用它盖。 */
+  applyTurns(loaded: readonly CanvasTurn[], before: readonly CanvasTurn[]): void
   findTurn(nodeId: string): { readonly turn: CanvasTurn; readonly outputId: string } | null
   /** 删掉以后不再存，不然刚删的又写回去。 */
   close(): void
@@ -184,8 +186,12 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       void save()
     },
     applyTurn,
-    applyTurns(loaded, fresh) {
-      for (const turn of loaded) if (fresh || !turns.some(({ turnId }) => turnId === turn.turnId)) applyTurn(turn)
+    turns: () => turns,
+    applyTurns(loaded, before) {
+      for (const turn of loaded) {
+        const held = turns.find(({ turnId }) => turnId === turn.turnId)
+        if (!held || before.includes(held)) applyTurn(turn)
+      }
       // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。
       for (const node of snapshot.history.present.nodes) {
         if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'failed', charge: 'unknown' })
