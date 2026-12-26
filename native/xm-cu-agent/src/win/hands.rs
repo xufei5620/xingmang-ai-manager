@@ -62,7 +62,7 @@ impl Hands for SystemHands {
         if inputs.is_empty() {
             return 0;
         }
-        // SAFETY: 数组和一个的大小照实给。系统一次收下整串，中间插不进别人的。
+        // SAFETY: 数组和一个的大小照实给。中间可能插进别人的，所以每一下“按下”在 `hooks.rs` 里还要再认一次。
         unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
     }
 

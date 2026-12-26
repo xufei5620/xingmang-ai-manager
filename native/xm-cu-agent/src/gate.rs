@@ -1,6 +1,7 @@
 //! 闸门：鼠标键盘只握在这里。每一下出去之前都从这里过，叫停也停在这里。
 //!
-//! 叫停的那一头不等手上的活干完：它先把“停”记下，正在过闸门的那一下是一次系统调用，过完以后下一下就过不去了。
+//! 叫停的那一头不等手上的活干完：它先把“停”记下，后面的就都过不去了。已经送出去、还没按下的那几下，
+//! 由看着鼠标键盘的钩子来问 `lets_own_through`，不能做了就在那里吞掉。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::desktop::{Event, Hands};
 use crate::protocol::Failure;
+use crate::watch::{Own, lets_through};
 
 /// 从 `begin` 算起。主进程自己另数一份，先到的那个先停；客户点了“继续”，主进程再发一次 `begin`。
 pub const MAX_ACTIONS: u32 = 200;
@@ -37,13 +39,41 @@ pub struct Gate {
     yields: AtomicBool,
     /// 叫停的那一条，记在锁外面，叫停的人不用等。
     cancelled: AtomicU64,
+    flight: Flight,
     clock: Clock,
+}
+
+/// 最近送出去的那一串。看着鼠标键盘的线程照着它认自己的那几下，所以每一样都不上锁。
+#[derive(Default)]
+struct Flight {
+    seq: AtomicU64,
+    /// 说好按在哪一点，两个数拼成一个，免得读到一半新一半旧。
+    point: AtomicU64,
+    has_point: AtomicBool,
+    swallowed: AtomicBool,
+}
+
+impl Flight {
+    fn start(&self, seq: u64, events: &[Event]) {
+        let point = events.iter().find_map(|event| if let Event::Move { x, y } = event { Some((*x, *y)) } else { None });
+        self.swallowed.store(false, Ordering::SeqCst);
+        self.seq.store(seq, Ordering::SeqCst);
+        if let Some((x, y)) = point {
+            self.point.store(u64::from(x.cast_unsigned()) << 32 | u64::from(y.cast_unsigned()), Ordering::SeqCst);
+        }
+        self.has_point.store(point.is_some(), Ordering::SeqCst);
+    }
+
+    fn point(&self) -> Option<(i32, i32)> {
+        let packed = self.point.load(Ordering::SeqCst);
+        self.has_point.load(Ordering::SeqCst).then_some((((packed >> 32) as u32).cast_signed(), (packed as u32).cast_signed()))
+    }
 }
 
 impl Gate {
     pub fn new(hands: Option<Box<dyn Hands>>, clock: Clock) -> Gate {
         let state = State { current: None, hands, began_at: None, actions: 0, held: Vec::new() };
-        Gate { state: Mutex::new(state), shut: AtomicBool::new(false), touched: AtomicBool::new(false), yields: AtomicBool::new(true), cancelled: AtomicU64::new(0), clock }
+        Gate { state: Mutex::new(state), shut: AtomicBool::new(false), touched: AtomicBool::new(false), yields: AtomicBool::new(true), cancelled: AtomicU64::new(0), flight: Flight::default(), clock }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -102,6 +132,16 @@ impl Gate {
             self.touched.store(true, Ordering::SeqCst);
         }
         yields
+    }
+
+    /// 看着鼠标键盘的线程看见了我们自己的一下，问放不放过去。跟上面一样不等锁。
+    pub fn lets_own_through(&self, own: Own) -> bool {
+        let stopped = self.shut.load(Ordering::SeqCst) || self.touched.load(Ordering::SeqCst) || self.cancelled.load(Ordering::SeqCst) == self.flight.seq.load(Ordering::SeqCst);
+        let through = lets_through(own, stopped, self.flight.point());
+        if !through {
+            self.flight.swallowed.store(true, Ordering::SeqCst);
+        }
+        through
     }
 
     pub fn is_shut(&self) -> bool {
@@ -174,9 +214,15 @@ impl Gate {
         if hands.modifier_held() {
             return Err(Failure::CustomerInput);
         }
+        self.flight.start(seq, events);
         let taken = hands.send(events).min(events.len());
         if taken == events.len() {
-            return Ok(());
+            if !self.flight.swallowed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            // 有一下在按下之前吞掉了：是叫停了、客户动了，还是位置被挪走了。
+            self.check_moving(&state, seq)?;
+            return Err(Failure::InputRejected);
         }
         // 没送完：已经按下去的要松开，不能留一个按着的 Shift 给客户。
         state.held = still_down(&events[..taken]);
@@ -304,6 +350,30 @@ mod tests {
         gate.look_again();
         assert_eq!(gate.send(1, &save(), || Err(Failure::TargetCovered)), Err(Failure::TargetCovered));
         assert!(sent(&log).is_empty() && sent(&other).is_empty());
+    }
+
+    #[test]
+    fn tells_its_own_hook_what_may_still_be_pressed() {
+        let (gate, _, _) = create(None, false);
+        let click = [Event::Move { x: -7, y: 640 }, Event::Button { down: true }, Event::Button { down: false }];
+        assert_eq!(gate.send(1, &click, || Ok(())), Ok(()));
+        assert!(gate.lets_own_through(Own::PressAt { x: -7, y: 640 }));
+        assert!(!gate.lets_own_through(Own::PressAt { x: 640, y: -7 }));
+        assert_eq!(gate.send(1, &save(), || Ok(())), Ok(()));
+        assert!(gate.lets_own_through(Own::Press));
+        assert!(!gate.lets_own_through(Own::PressAt { x: -7, y: 640 }), "that was for the click before");
+        // Every way to stop holds here as well, and a release always gets through.
+        gate.cancel(1);
+        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Other));
+        gate.open(2);
+        assert_eq!(gate.send(2, &save(), || Ok(())), Ok(()));
+        assert!(gate.lets_own_through(Own::Press));
+        gate.touch();
+        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Other));
+        gate.look_again();
+        assert!(gate.lets_own_through(Own::Press));
+        gate.shut_at_once();
+        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Other));
     }
 
     #[test]

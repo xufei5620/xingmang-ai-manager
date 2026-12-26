@@ -9,6 +9,7 @@ use crate::fake::{FakeControl, FakeDesktop, FakeHands, Shared, World};
 use crate::gate::{Gate, MAX_ACTIONS, MAX_RUN_MS};
 use crate::protocol::{Failure, Observation, Owner, Payload, Rect, Request, Role, Session, parse_request};
 use crate::rules;
+use crate::server::Watcher;
 use crate::session::Operator;
 
 fn world() -> World {
@@ -56,6 +57,7 @@ impl Bench {
         let clock = time.clone();
         let hands = hands.then(|| Box::new(FakeHands(shared.clone())) as Box<dyn crate::desktop::Hands>);
         let gate = Arc::new(Gate::new(hands, Box::new(move || clock.load(Ordering::SeqCst))));
+        shared.watched_by(Watcher::new(gate.clone()));
         let operator = Operator::new(FakeDesktop(shared.clone()), gate.clone(), false).without_waiting();
         let mut bench = Bench { shared, gate, operator, time, seq: 0 };
         bench.run("hello", false, json!({ "protocol": 1, "hostProcessId": 77 })).unwrap();
@@ -814,6 +816,49 @@ fn takes_no_focus_and_brings_nothing_to_the_front_after_it_is_stopped() {
 }
 
 #[test]
+fn takes_its_own_press_back_when_it_would_land_somewhere_else_or_too_late() {
+    let press = |bench: &mut Bench, at: Value| bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": "新增" }, "confirmed": null }));
+    // Something moved the mouse between our move and our press.
+    let mut bench = Bench::begun(world());
+    let at = bench.find("新增");
+    bench.shared.before(|what, world| {
+        if what == "press" {
+            world.cursor = (440, 615);
+        }
+    });
+    assert_eq!(press(&mut bench, at), Err(Failure::InputRejected));
+    assert!(bench.journal().is_empty());
+    // Stopped, or the customer came in, when half of it was on the way.
+    for (stop, expected) in [("escape", Failure::Aborted), ("customer", Failure::CustomerInput)] {
+        let mut bench = Bench::begun(world());
+        let at = bench.find("新增");
+        let gate = bench.gate.clone();
+        bench.shared.before(move |what, _| {
+            if what == "press" {
+                if stop == "escape" { gate.shut_at_once() } else { _ = gate.touch() }
+            }
+        });
+        assert_eq!(press(&mut bench, at), Err(expected), "{stop}");
+        assert!(bench.journal().is_empty(), "{stop}");
+    }
+    // Ctrl is down already: S does not get through, and Ctrl comes up again.
+    let mut bench = Bench::begun(world());
+    bench.change(|world| world.focused = Some(3));
+    bench.tree();
+    let gate = bench.gate.clone();
+    let mut presses = 0;
+    bench.shared.before(move |what, _| {
+        presses += u32::from(what == "press");
+        if presses == 2 {
+            gate.shut_at_once();
+        }
+    });
+    assert_eq!(bench.run("hotkey", true, json!({ "keys": "ctrl+s", "expect": { "role": "edit", "name": "数量" }, "confirmed": null })), Err(Failure::Aborted));
+    assert!(bench.journal().is_empty());
+    assert!(!bench.shared.lock().holds_anything(), "nothing stays pressed");
+}
+
+#[test]
 fn asks_before_it_writes_a_formula_that_reaches_outside_and_writes_no_control_characters() {
     let mut bench = Bench::begun(world());
     assert_eq!(bench.fill("cell", "单价", "=WEBSERVICE(\"a\")", true), Err(Failure::NeedsConfirmation));
@@ -853,7 +898,8 @@ fn stops_typing_when_the_cursor_is_somewhere_else_or_the_window_is_not_in_front(
 
 #[test]
 fn stops_at_once_in_the_middle_of_a_long_text() {
-    for (stop, expected) in [("cancel", Failure::Aborted), ("escape", Failure::Aborted), ("customer", Failure::CustomerInput), ("time", Failure::LimitReached)] {
+    // What was on its way when it stopped does not arrive either. Only when time is up the letters at hand are finished.
+    for (stop, expected, letters) in [("cancel", Failure::Aborted, 0), ("escape", Failure::Aborted, 0), ("customer", Failure::CustomerInput, 0), ("time", Failure::LimitReached, 16)] {
         let mut bench = Bench::begun(world());
         let at = bench.find("数量");
         let (gate, time, seq) = (bench.gate.clone(), bench.time.clone(), bench.seq + 1);
@@ -881,7 +927,9 @@ fn stops_at_once_in_the_middle_of_a_long_text() {
         });
         let answer = bench.run("type_text", true, json!({ "at": at, "text": "零一二三四五六七八九".repeat(10), "replace": true, "expect": { "role": "edit", "name": "数量" }, "confirmed": null }));
         assert_eq!(answer, Err(expected), "{stop}");
-        assert_eq!(bench.value(3).unwrap().chars().count(), 16, "{stop}");
+        let value = bench.value(3).unwrap();
+        assert_eq!(if value == "1" { 0 } else { value.chars().count() }, letters, "{stop}");
+        assert!(!bench.shared.lock().holds_anything(), "{stop}");
     }
 }
 

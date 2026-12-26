@@ -1,4 +1,5 @@
-//! 看着客户的鼠标键盘：只看“有没有动”、是不是 Esc。按的是哪个键不存、不报、不比（除了 Esc）。
+//! 看着客户的鼠标键盘：只看“有没有动”、是不是 Esc。按的是哪个键不存、不报、不比（除了 Esc），也一个都不拦。
+//! 我们自己送出去的“按下”也从这里过，不该再按的在这里吞掉（见 `watch::lets_through`）。
 //!
 //! 开始操作以后才看，程序一退系统就自动撤掉。系统每一下都等这里放行，所以里面不许有慢的、不许等锁。
 
@@ -11,13 +12,17 @@ use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MOUSEMOVE, WM_SYSKEYDOWN,
+    CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 use windows::core::PCWSTR;
 use xm_cu_agent::server::Watcher;
-use xm_cu_agent::watch::{MouseWatch, is_ours};
+use xm_cu_agent::watch::{MouseWatch, Own, is_ours};
 
 use super::hands::MARK;
+
+/// 不是 0 就是“别再往下传”。
+const SWALLOWED: LRESULT = LRESULT(1);
 
 static WATCHER: OnceLock<(Watcher, Instant)> = OnceLock::new();
 static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -63,8 +68,13 @@ unsafe extern "system" fn on_key(code: i32, kind: WPARAM, detail: LPARAM) -> LRE
     {
         // SAFETY: 系统说这时 `detail` 指着这个结构，只在这个函数里读。
         let key = unsafe { &*(detail.0 as *const KBDLLHOOKSTRUCT) };
-        // 只看按下去的。松开的可能是刚才点“允许”时按的那一下。
-        if !is_ours(key.dwExtraInfo, MARK) && matches!(kind.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let pressed = matches!(kind.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if is_ours(key.dwExtraInfo, MARK) {
+            if !watcher.lets_own_through(if pressed { Own::Press } else { Own::Other }) {
+                return SWALLOWED;
+            }
+        } else if pressed {
+            // 只看按下去的。松开的可能是刚才点“允许”时按的那一下。
             if key.vkCode == u32::from(VK_ESCAPE.0) {
                 watcher.escape();
             } else {
@@ -72,7 +82,7 @@ unsafe extern "system" fn on_key(code: i32, kind: WPARAM, detail: LPARAM) -> LRE
             }
         }
     }
-    // SAFETY: 原样往下传，客户按的键一个也不拦。
+    // SAFETY: 原样往下传。
     unsafe { CallNextHookEx(None, code, kind, detail) }
 }
 
@@ -82,14 +92,15 @@ unsafe extern "system" fn on_mouse(code: i32, kind: WPARAM, detail: LPARAM) -> L
     {
         // SAFETY: 系统说这时 `detail` 指着这个结构，只在这个函数里读。
         let event = unsafe { &*(detail.0 as *const MSLLHOOKSTRUCT) };
-        let customer = MOUSE.with_borrow_mut(|mouse| {
-            if is_ours(event.dwExtraInfo, MARK) {
-                mouse.follow(event.pt.x, event.pt.y);
-                return false;
+        let (x, y, kind) = (event.pt.x, event.pt.y, kind.0 as u32);
+        if is_ours(event.dwExtraInfo, MARK) {
+            MOUSE.with_borrow_mut(|mouse| mouse.follow(x, y));
+            // 左右键对调过的，我们按的是右边那个。
+            let pressed = matches!(kind, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
+            if !watcher.lets_own_through(if pressed { Own::PressAt { x, y } } else { Own::Other }) {
+                return SWALLOWED;
             }
-            kind.0 as u32 != WM_MOUSEMOVE || mouse.moved_to(event.pt.x, event.pt.y, began.elapsed().as_millis() as u64)
-        });
-        if customer {
+        } else if kind != WM_MOUSEMOVE || MOUSE.with_borrow_mut(|mouse| mouse.moved_to(x, y, began.elapsed().as_millis() as u64)) {
             watcher.input();
         }
     }

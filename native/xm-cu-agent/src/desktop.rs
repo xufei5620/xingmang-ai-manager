@@ -116,7 +116,10 @@ pub enum Event {
 
 /// 动。整个程序只有这一个地方能让鼠标键盘动起来。
 pub trait Hands: Send {
-    /// 一次系统调用全部送进去，中间插不进别人的。给回收下了几个，少了就是没送完。
+    /// 一次系统调用全部送进去。给回收下了几个，少了就是没送完。
+    ///
+    /// 别的程序的动作可能插在这一串中间：系统只在没有人挂着钩子时保证不会，而我们自己就挂着。
+    /// 所以真的那一份送出去以后，每一下“按下”都要在自己的钩子里再认一次（`watch::lets_through`）。
     fn send(&mut self, events: &[Event]) -> usize;
     /// 客户手上按着 Ctrl、Shift、Alt、Win，这时候点、打字都会变成别的意思。
     fn modifier_held(&mut self) -> bool;

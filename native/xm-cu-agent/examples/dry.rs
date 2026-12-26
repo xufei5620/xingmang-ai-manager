@@ -22,11 +22,12 @@ fn main() -> ExitCode {
     let hands = operate.then(|| Box::new(FakeHands(shared.clone())) as Box<dyn Hands>);
     let began = Instant::now();
     let gate = Arc::new(Gate::new(hands, Box::new(move || began.elapsed().as_millis() as u64)));
+    let watcher = Watcher::new(gate.clone());
+    shared.watched_by(watcher.clone());
     let create = {
         let gate = gate.clone();
         move || Operator::new(FakeDesktop(shared), gate, false)
     };
-    let watcher = Watcher::new(gate.clone());
     match serve(BufReader::new(stdin()), stdout(), gate, watcher, create, |_| {}) {
         Ending::Disconnected => ExitCode::SUCCESS,
         Ending::Malformed => ExitCode::from(2),

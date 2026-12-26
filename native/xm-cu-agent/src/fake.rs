@@ -2,13 +2,15 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::Deserialize;
 
 use crate::desktop::{Desktop, Element, Event, Hands, Inserted, Picture};
 use crate::keys::Key;
 use crate::protocol::{Owner, Rect, Role, Session, Window};
+use crate::server::Watcher;
+use crate::watch::Own;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -89,9 +91,9 @@ pub struct World {
     #[serde(skip)]
     held: Vec<Key>,
     #[serde(skip)]
-    pub buttons_down: i32,
+    pub buttons_down: u32,
     #[serde(skip)]
-    pub units_down: i32,
+    pub units_down: u32,
 }
 
 fn unlocked() -> Session {
@@ -169,11 +171,13 @@ pub struct Shared {
     hook: Arc<Mutex<Option<Hook>>>,
     /// 外面改了这个文件，下一次看窗口就是新的。后一个是上次读到的。
     source: Option<(PathBuf, String)>,
+    /// 看着鼠标键盘的那个。真的那一份是系统钩子，这里在每一下之前直接问它。
+    watcher: Arc<OnceLock<Watcher>>,
 }
 
 impl Shared {
     pub fn new(world: World) -> Shared {
-        Shared { world: Arc::new(Mutex::new(world)), hook: Arc::default(), source: None }
+        Shared { world: Arc::new(Mutex::new(world)), hook: Arc::default(), source: None, watcher: Arc::default() }
     }
 
     pub fn from_file(path: PathBuf) -> Shared {
@@ -188,6 +192,11 @@ impl Shared {
 
     pub fn before(&self, hook: impl FnMut(&str, &mut World) + Send + 'static) {
         *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// 不叫这个就没有人看着，送出去的每一下都直接到。
+    pub fn watched_by(&self, watcher: Watcher) {
+        let _ = self.watcher.set(watcher);
     }
 
     fn enter(&self, what: &str) -> MutexGuard<'_, World> {
@@ -391,12 +400,16 @@ impl Hands for FakeHands {
         drop(world);
         for event in &events[..taken] {
             // 每一下按下去之前也停一次：真的系统里，这中间也可能有别的事。
-            let mut world = if matches!(event, Event::Button { down: true } | Event::Key { down: true, .. } | Event::Unit { down: true, .. } | Event::Wheel { .. }) {
-                self.0.enter("press")
-            } else {
-                self.0.lock()
+            let mut world = if is_press(event) { self.0.enter("press") } else { self.0.lock() };
+            let (x, y) = world.cursor;
+            let own = match event {
+                _ if !is_press(event) => Own::Other,
+                Event::Button { .. } | Event::Wheel { .. } => Own::PressAt { x, y },
+                _ => Own::Press,
             };
-            apply(&mut world, event);
+            if self.0.watcher.get().is_none_or(|watcher| watcher.lets_own_through(own)) {
+                apply(&mut world, event);
+            }
         }
         taken
     }
@@ -406,11 +419,16 @@ impl Hands for FakeHands {
     }
 }
 
+fn is_press(event: &Event) -> bool {
+    matches!(event, Event::Button { down: true } | Event::Key { down: true, .. } | Event::Unit { down: true, .. } | Event::Wheel { .. })
+}
+
 fn apply(world: &mut World, event: &Event) {
     match *event {
         Event::Move { x, y } => world.cursor = (x, y),
         Event::Button { down } => {
-            world.buttons_down += if down { 1 } else { -1 };
+            // 按下的那一半可能吞掉了，松开的照样会来。
+            world.buttons_down = if down { world.buttons_down + 1 } else { world.buttons_down.saturating_sub(1) };
             if !down {
                 return;
             }
@@ -444,7 +462,7 @@ fn apply(world: &mut World, event: &Event) {
             }
             world.note(format!("press {keys}"));
         }
-        Event::Unit { down: false, .. } => world.units_down -= 1,
+        Event::Unit { down: false, .. } => world.units_down = world.units_down.saturating_sub(1),
         Event::Unit { unit, down: true } => {
             world.units_down += 1;
             let text = char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}').to_string();

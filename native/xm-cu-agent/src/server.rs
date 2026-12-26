@@ -12,6 +12,7 @@ use crate::gate::Gate;
 use crate::protocol::{self, Failure, NoParams, Operation, Payload, Request};
 use crate::rules;
 use crate::session::Operator;
+use crate::watch::Own;
 
 const BEAT_MS: u64 = 1_000;
 const INPUT_EVERY_MS: u64 = 200;
@@ -49,6 +50,11 @@ impl Watcher {
         self.gate.shut_at_once();
         self.seen.escape.store(true, Ordering::SeqCst);
         self.wake();
+    }
+
+    /// 看见了我们自己的一下，放不放过去。
+    pub fn lets_own_through(&self, own: Own) -> bool {
+        self.gate.lets_own_through(own)
     }
 
     fn wake(&self) {

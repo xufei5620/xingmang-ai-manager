@@ -5,6 +5,31 @@ pub fn is_ours(tag: usize, mark: usize) -> bool {
     tag == mark
 }
 
+/// 我们自己送出去的一下，在自己的钩子里又看见了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Own {
+    /// 按下一个键。
+    Press,
+    /// 在这个位置按下鼠标，或者转滚轮。
+    PressAt { x: i32, y: i32 },
+    /// 松开、挪动。
+    Other,
+}
+
+/// 屏幕很大、缩放不是整数时，系统把位置换算来换算去会差一格。
+const ROUNDING: u32 = 1;
+
+/// 自己的这一下放不放过去。送出去到真的按下，中间可能有别的程序挪了鼠标、客户也可能刚好叫停，
+/// 所以按下之前最后再认一次：已经不能做了，或者不在说好的那一点上，就吞掉。
+/// 松开的一律放：按下去的已经到了对方那里，吞掉松开就有键卡住。
+pub fn lets_through(own: Own, stopped: bool, aim: Option<(i32, i32)>) -> bool {
+    match own {
+        Own::Other => true,
+        Own::Press => !stopped,
+        Own::PressAt { x, y } => !stopped && aim.is_some_and(|(aim_x, aim_y)| x.abs_diff(aim_x) <= ROUNDING && y.abs_diff(aim_y) <= ROUNDING),
+    }
+}
+
 const WINDOW_MS: u64 = 300;
 const DISTANCE: u64 = 8;
 
@@ -46,6 +71,28 @@ mod tests {
         }
         assert!(!mouse.moved_to(103, 100, 30_000));
         assert!(mouse.moved_to(108, 101, 30_050));
+    }
+
+    #[test]
+    fn swallows_its_own_press_when_stopped_or_in_the_wrong_place_and_never_a_release() {
+        let aim = Some((400, 300));
+        let at = |x, y| Own::PressAt { x, y };
+        for (own, stopped, aim, through) in [
+            (at(400, 300), false, aim, true),
+            (at(401, 299), false, aim, true),
+            (at(402, 300), false, aim, false),
+            (at(400, 298), false, aim, false),
+            (at(400, 300), true, aim, false),
+            // It never said where: it did not mean to press the mouse at all.
+            (at(400, 300), false, None, false),
+            (Own::Press, false, None, true),
+            (Own::Press, false, aim, true),
+            (Own::Press, true, None, false),
+            (Own::Other, true, None, true),
+            (Own::Other, false, aim, true),
+        ] {
+            assert_eq!(lets_through(own, stopped, aim), through, "{own:?} {stopped} {aim:?}");
+        }
     }
 
     #[test]
