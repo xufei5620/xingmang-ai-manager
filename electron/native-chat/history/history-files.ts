@@ -54,7 +54,8 @@ export function isInsideRecordRoot(root: string, target: string): boolean {
 }
 
 function comparableFolder(value: string): string {
-  const resolved = path.resolve(stripVerbatimPrefix(value))
+  // 主目录搬过盘时，两边可能一个写原来的位置、一个写搬过去的位置；文件夹删了也换得出来。
+  const resolved = resolveRelocatedPath(stripVerbatimPrefix(value))
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 

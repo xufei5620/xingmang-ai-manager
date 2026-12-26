@@ -547,6 +547,7 @@ interface FakeCodex {
   readonly env: NodeJS.ProcessEnv[]
   options: Record<string, unknown>
   silent?: boolean
+  onSpawn?: () => void
   reply: (method: string, params: Record<string, unknown>) => unknown
 }
 
@@ -581,6 +582,7 @@ function fakeCodex(turns: unknown[], thread: Record<string, unknown> = {}): Fake
   }
   function spawnProcess(_command: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }): ChildProcessWithoutNullStreams {
     fake.argv.push([...args])
+    fake.onSpawn?.()
     fake.env.push({ ...options.env })
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), pid: undefined,
@@ -720,6 +722,23 @@ describe('codex history', () => {
     expect(codex.methods).toEqual(['initialize'])
   })
 
+  it('stops a tool that came up only after the caller gave up', async () => {
+    const codex = fakeCodex([])
+    const controller = new AbortController()
+    codex.silent = true
+    codex.options = { timeoutMs: 60_000 }
+    codex.onSpawn = () => controller.abort()
+    const started = Date.now()
+    expect(await codex.read({ signal: controller.signal })).toEqual(READ_FAILED)
+    expect(Date.now() - started).toBeLessThan(20_000)
+  })
+
+  it('leaves out the reason of a refusal, which the customer never said', async () => {
+    const note = '（刚才那一步没有同意。原因：文件太大）'
+    const result = await fakeCodex([codexTurn('u1', [codexSaid('你好'), codexSaid(note), codexSaid('还有一句')]), codexTurn('u2', [codexSaid(note)])]).read()
+    expect(brief((result as { data: NativeChatHistoryPage }).data)).toEqual(['user:你好', 'user:还有一句', `user:${note}`])
+  })
+
   it('marks turns with items it does not know as incomplete', async () => {
     const result = await fakeCodex([codexTurn('u1', [codexSaid('你好'), codexItem('brandNewThing', {})])]).read()
     expect(result).toMatchObject({ ok: true, data: { incomplete: true } })
@@ -833,6 +852,17 @@ describe('tool folders moved to another disk', () => {
 })
 
 describe('project folders that are gone', () => {
+  it('still reads when the home folder was moved and the project folder was deleted', async () => {
+    const link = path.join(root, 'profile')
+    fs.symlinkSync(home, link, 'junction')
+    writeClaude([said('你好'), answered('在的。')])
+    fs.rmSync(project, { recursive: true })
+    const projectFolder = path.join(link, path.basename(project))
+    expect(await readClaude({ projectFolder })).toEqual(READ_FAILED)
+    followRelocatedFolders([link])
+    expect(await readClaude({ projectFolder })).toMatchObject({ ok: true })
+  })
+
   it('still reads all three when the project folder was deleted', async () => {
     writeClaude([said('你好'), answered('在的。')])
     writeDeepSeek(Buffer.concat(toFrames([dshHeader(), ...dshTurn(1, [dshSaid('你好'), dshAnswered({ type: 'text', text: '在的。' })])])))
@@ -878,6 +908,19 @@ describe('shared history rules', () => {
     expect(logged).toHaveLength(4)
     expect(logged.join('')).not.toContain(root)
     expect(logged.join('')).not.toContain(CLAUDE_ID)
+  })
+
+  it('keeps back what was read when the caller gave up in between', async () => {
+    writeClaude([said('你好'), answered('在的。')])
+    const controller = new AbortController()
+    const readFile = fs.promises.open
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      controller.abort()
+      return await readFile(...args)
+    })
+    expect(await readClaude({ signal: controller.signal })).toEqual(READ_FAILED)
+    vi.restoreAllMocks()
+    expect(await readClaude()).toMatchObject({ ok: true })
   })
 
   it('stops when the caller gives up', async () => {
