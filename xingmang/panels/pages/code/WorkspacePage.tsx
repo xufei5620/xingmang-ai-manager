@@ -155,7 +155,7 @@ export function WorkspacePage(props: WorkspacePageProps) {
         parent={conversation.parentId === undefined ? undefined : byId.get(conversation.parentId)}
         tasks={columnCollapsed ? childrenOf(project, id) : []}
         view={view}
-        style={boxes[id]}
+        style={{ ...boxes[id], '--code-order': visibleIds.indexOf(id) }}
         focused={visibleIds.length > 1 && id === focusedId}
         dropTarget={id === dropTargetId}
         movable={total > 1}
@@ -201,6 +201,7 @@ export function WorkspacePage(props: WorkspacePageProps) {
         </div>
       </header>
       <div className={classNames('code-area', resizing && 'resizing')} ref={area}>
+        {/* 换位置时窗口的元素不能挪：一挪，里面滚到哪、光标在哪都没了。所以先后固定，按 Tab 走的次序另外写在样式里。 */}
         {!layout.panelCovers && [...visibleIds].sort().map(windowFor)}
         {total === 0 && !layout.panelCovers && (
           <div className="code-empty" style={layout.windowArea}>

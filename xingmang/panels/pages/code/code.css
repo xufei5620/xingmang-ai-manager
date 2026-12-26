@@ -58,7 +58,11 @@
 .code-new-copy small { font-size: 12px; color: var(--ink-3); }
 
 /* 窗口 */
-.code-area { position: absolute; inset: 64px 14px 14px; }
+.code-area { position: absolute; inset: 64px 14px 14px; reading-flow: source-order; }
+/* 按 Tab 跟眼睛看到的一样：窗口从左到右，然后是底下收起来的，最后是分隔条和右边那一块 */
+.code-window { reading-order: var(--code-order, 7); }
+.code-folded { reading-order: 5; }
+.code-divider { reading-order: 6; }
 .code-window { position: absolute; display: flex; flex-direction: column; border-radius: 15px; overflow: hidden; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), 0 8px 24px #12294d14; animation: code-window-in .26s ease-out; }
 .code-window, .code-empty, .code-divider, .code-folded { transition: left .28s cubic-bezier(.3, .8, .3, 1), top .28s cubic-bezier(.3, .8, .3, 1), width .28s cubic-bezier(.3, .8, .3, 1), height .28s cubic-bezier(.3, .8, .3, 1), box-shadow .2s; }
 @keyframes code-window-in { from { opacity: 0; transform: scale(.97); } }
@@ -109,7 +113,7 @@
 .xm-app[data-theme='dark'] .code-empty .xm-provider-logo.monochrome { filter: invert(1); }
 
 /* 窗口里的对话：跟对话页是同一套，只是收紧一些 */
-.code-window .conversation.headless > .conversation-column { top: 0; bottom: 14px; width: calc(100% - 28px); }
+.code-window .conversation.headless > .conversation-column { inset: 0 14px 14px; width: auto; translate: none; }
 .code-window .conversation-transcript { gap: 14px; padding: 18px 12px 10px 4px; }
 .code-window .conversation-turn { gap: 14px; }
 .code-window .conversation-assistant { gap: 11px; }
@@ -121,6 +125,7 @@
 .code-window .conversation-step { margin: 0; }
 .code-window .conversation-step > .conversation-step-row { gap: 9px; height: auto; margin: 0; max-width: 100%; padding: 7px 12px; background: var(--fill); }
 .code-window .conversation-step > .conversation-step-row svg:first-child:not(.conversation-spin) { width: 15px; height: 15px; color: var(--success); }
+.code-window .conversation-step-row.waiting { height: 21px; }
 .code-window .conversation-step > button.conversation-step-row:hover { background: var(--fill-2); }
 .code-window .conversation-composer .context > .xm-number { display: none; }
 .code-window .conversation-prompt { padding: 12px 12px 10px; }
@@ -260,7 +265,7 @@
 .code-approval + .code-approval { margin-top: 10px; }
 .code-approval > .text { margin-left: 5px; }
 .code-app .code-approval .text > small { color: var(--ink-2); }
-.code-approval code { font: 12px var(--font-mono); font-variant-ligatures: none; margin-left: 1em; }
+.code-approval code { font: 12px var(--font-mono); font-variant-ligatures: none; margin-left: 14px; }
 .code-running-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .code-running-card { padding: 17px 16px 15px 18px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); cursor: pointer; transition: box-shadow .18s; }
 .code-running-card:hover { box-shadow: 0 0 0 1px var(--line-2), 0 10px 26px #12294d1f; }
@@ -304,6 +309,7 @@
 .code-merge-list button { width: 100%; padding: 15px 16px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
 .code-merge-list button[aria-current] { box-shadow: 0 0 0 2px #4a86d8, var(--shadow-card); }
 .code-merge-list .head { display: flex; align-items: flex-start; gap: 11px; }
+.code-app .code-merge-list .text > small { line-height: 22.5px; }
 .code-merge-list .code-state { margin: 10px 0 0 45px; }
 .code-merge-detail { flex: 1; display: flex; flex-direction: column; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); overflow: hidden; }
 .code-merge-detail > header { height: 72px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px 0 20px; }
@@ -327,7 +333,7 @@
 .code-remote > h2 { margin: 26px 4px 14px; }
 .code-remote-work { height: 74px; display: flex; align-items: center; gap: 18px; padding: 0 16px 0 20px; }
 .code-app .code-remote-work > .text { flex: 0 1 260px; }
-.code-remote-work > .code-state { flex: 1; }
+.code-remote-work > .code-state { flex: 1; margin-bottom: 4px; }
 
 .code-add-device { padding: 26px 28px 24px; }
 .code-add-device .code-dialog-close { position: absolute; right: 16px; top: 16px; border-radius: 50%; background: #fffffff0; color: #22375a; box-shadow: 0 0 0 1px #14284a14, 0 3px 10px #0a1c3a24; }
@@ -342,6 +348,7 @@
 .code-server-form { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
 .code-server-form > div { display: flex; align-items: center; gap: 10px; }
 .code-server-form > .code-dialog-actions { gap: 8px; margin-top: 14px; }
+.code-server-form .xm-segmented { flex: none; }
 .code-server-form .port { width: 128px; flex: none; }
 .code-server-form .placeholder { color: var(--ink-3); }
 .code-form-error { gap: 7px !important; margin-top: 2px; font-size: 14px; color: var(--danger); }
