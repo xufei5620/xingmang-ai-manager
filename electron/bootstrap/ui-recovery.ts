@@ -31,8 +31,9 @@ export interface UiRecoveryOptions {
   revealReport(filePath: string): void
   /** 兜底页也打不开时用系统自带的对话框。 */
   promptUnavailable(): Promise<'restart' | 'quit'>
-  restart(): void
-  quit(): void
+  /** 真要重开、真要退了回 true；客户在后面那一问里选了等待，回 false。 */
+  restart(): Promise<boolean>
+  quit(): Promise<boolean>
   /** 窗口收在托盘里时先不弹，等客户打开窗口。返回取消等待。 */
   whenWindowVisible(run: () => void): () => void
   readonly now?: () => number
@@ -67,12 +68,17 @@ export function createUiRecovery(options: UiRecoveryOptions): UiRecovery {
   function showUnavailable(): void {
     if (page === 'dialog') return
     page = 'dialog'
+    askWhatNow()
+  }
+
+  function askWhatNow(): void {
     cancelWaiting = options.whenWindowVisible(() => {
       cancelWaiting = undefined
-      void options.promptUnavailable().then((choice) => {
+      void options.promptUnavailable().then(async (choice) => {
         if (disposed) return
-        if (choice === 'restart') options.restart()
-        else options.quit()
+        const leaving = await (choice === 'restart' ? options.restart() : options.quit())
+        // 窗口里没有别的按钮，没走成就再问一次。
+        if (!leaving && !disposed) askWhatNow()
       }).catch((error) => options.runtimeLog.exception('renderer', 'ui-recovery.prompt-failed', error))
     })
   }

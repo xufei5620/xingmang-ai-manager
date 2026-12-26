@@ -15,8 +15,8 @@ function createFixture(overrides: Partial<UiRecoveryOptions> = {}) {
     exportReport: vi.fn(async (): Promise<{ filePath: string; folderName: string } | null> => ({ filePath: '/home/someone/Desktop/report.txt', folderName: 'Desktop' })),
     revealReport: vi.fn(),
     promptUnavailable: vi.fn(async (): Promise<'restart' | 'quit'> => 'restart'),
-    restart: vi.fn(),
-    quit: vi.fn(),
+    restart: vi.fn(async () => true),
+    quit: vi.fn(async () => true),
     whenWindowVisible: vi.fn((run: () => void) => { run(); return () => {} }),
     now: () => clock,
   }
@@ -61,6 +61,17 @@ describe('ui recovery', () => {
     expect(options.promptUnavailable).toHaveBeenCalledOnce()
     expect(options.restart).toHaveBeenCalledOnce()
     expect(options.quit).not.toHaveBeenCalled()
+  })
+
+  it('asks again when the customer chose to wait for a running answer instead of leaving', async () => {
+    const promptUnavailable = vi.fn(async () => 'quit' as const)
+    const quit = vi.fn(async () => true).mockResolvedValueOnce(false)
+    const { recovery } = createFixture({ promptUnavailable, quit })
+    recovery.fail('load-failed')
+    recovery.fail('load-failed', { failedPage: 'crash' })
+    await vi.runAllTimersAsync()
+    expect(promptUnavailable).toHaveBeenCalledTimes(2)
+    expect(quit).toHaveBeenCalledTimes(2)
   })
 
   it('keeps the dialog back while the window sits in the tray', async () => {

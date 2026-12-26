@@ -100,6 +100,11 @@ function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSumma
   return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
 }
 
+/** 有没有还没发出去、或者说不准发没发出去的话。它们只在内存里，这时候不能把界面关掉。 */
+export function hasUnsentWords({ homeText, conversations }: ChatSessionState): boolean {
+  return homeText.trim() !== '' || Object.values(conversations).some(({ text, outgoing }) => text.trim() !== '' || outgoing !== undefined)
+}
+
 export type ChatSession = ReturnType<typeof createChatSession>
 
 /** 对话这一块的状态：首页输入框、历史列表、打开过的每条对话。界面只读这一份，点了什么都从这里出去。 */
@@ -277,10 +282,15 @@ export function createChatSession(options: ChatSessionOptions) {
     })
   }
 
+  function lastAsked(detail: ChatConversationDetail) {
+    return findLast(detail.messages, ({ role }) => role === 'user')
+  }
+
   /** 重新读到对话以后：那一句已经在里面了就收掉；不在，就写“未发送”，再点还用原来的编号。 */
   function settleOutgoing(outgoing: OutgoingMessage | undefined, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
     if (!outgoing || inFlight.has(id)) return outgoing
-    if (findLast(detail.messages, ({ role }) => role === 'user')?.content === outgoing.text) {
+    const last = lastAsked(detail)
+    if (last && last.content === outgoing.text && last.messageId !== askedBefore.get(id)) {
       ledgers.delete(id)
       return undefined
     }
@@ -288,6 +298,8 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   const inFlight = new Set<string>()
+  /** 发出去之前，对话里客户的最后一句是哪一条。后来读到的还是它，说明这一句没到。 */
+  const askedBefore = new Map<string, string | undefined>()
 
   function show(id: string, detail?: ChatConversationDetail) {
     if (conversation(id)) return
@@ -332,6 +344,8 @@ export function createChatSession(options: ChatSessionOptions) {
       fast: Boolean(choice.fastMode),
       planMode: choice.interactionMode === 'plan',
     }, options.createId)
+    // 同一个编号再发一次时，记着的还是头一次发之前那一条。
+    if (ledgers.get(id)?.clientRequestId !== ledger.clientRequestId) askedBefore.set(id, lastAsked(view.detail)?.messageId)
     ledgers.set(id, ledger)
     inFlight.add(id)
     patch(id, (current) => ({ ...current, outgoing: { text, attachments: [], status: { kind: 'sending' } }, rechargedBalanceLabel: undefined }))
@@ -353,7 +367,11 @@ export function createChatSession(options: ChatSessionOptions) {
   function settleFailure(id: string, text: string, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
     const giveBack = (current: OpenConversation): OpenConversation => ({ ...current, outgoing: undefined, text: current.text === '' ? text : current.text })
     // 客户在它开始之前就点了停止，字放回输入框。
-    if (code === 'TURN_NOT_RUNNING') return patch(id, giveBack)
+    if (code === 'TURN_NOT_RUNNING') {
+      // 这一轮主程序没记下，不会有事件来说停好了。
+      patch(id, (current) => leaveStopping(giveBack(current)))
+      return
+    }
     if (code === 'TURN_ALREADY_RUNNING') {
       patch(id, giveBack)
       if (customerMessage) notify(customerMessage)
@@ -369,6 +387,10 @@ export function createChatSession(options: ChatSessionOptions) {
     const known = noticeCodes.has(code)
     patch(id, (current) => ({ ...current, outgoing: { text, attachments: [], status: known ? { kind: 'blocked', code, customerMessage } : { kind: 'unsent' } } }))
     if (!known && customerMessage) notify(customerMessage)
+  }
+
+  function leaveStopping(current: OpenConversation): OpenConversation {
+    return current.detail?.runState === 'stopping' && current.detail.activeTurnId == null ? { ...current, detail: { ...current.detail, runState: 'idle' } } : current
   }
 
   async function answer(id: string, input: ChatInteractiveResponseInput, onAccepted?: () => void): Promise<void> {
@@ -398,6 +420,7 @@ export function createChatSession(options: ChatSessionOptions) {
     buffers.clear()
     loads.clear()
     ledgers.clear()
+    askedBefore.clear()
     inFlight.clear()
     lastBalance = undefined
     store.setState(() => emptyChatState)
@@ -463,6 +486,8 @@ export function createChatSession(options: ChatSessionOptions) {
       }))
     },
 
+    hasUnsentWords: () => hasUnsentWords(store.getState()),
+
     /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
     async sendFromHome(): Promise<string | undefined> {
       const { homeText, creating, providerId, choices, folderId } = store.getState()
@@ -485,7 +510,8 @@ export function createChatSession(options: ChatSessionOptions) {
       show(detail.conversationId, detail)
       noteSummary(detail)
       patch(detail.conversationId, (current) => ({ ...current, choice }))
-      update({ homeText: '', folderId: null })
+      // 建对话的时候又接着打了字的，留着。
+      store.setState((current) => ({ ...current, homeText: current.homeText === homeText ? '' : current.homeText, folderId: null }))
       void submit(detail.conversationId, homeText, false)
       return detail.conversationId
     },
@@ -534,10 +560,15 @@ export function createChatSession(options: ChatSessionOptions) {
 
     async stop(id: string) {
       const started = generation
+      const before = conversation(id)?.detail?.runState
       patch(id, (current) => current.detail ? { ...current, detail: { ...current.detail, runState: 'stopping' } } : current)
       const result = await ask(() => chat.stopTurn({ conversationId: id }))
-      if (started !== generation || result.ok) return
-      if (result.error.code !== 'TURN_NOT_RUNNING') notify(result.error.customerMessage)
+      if (started !== generation) return
+      if (!result.ok) {
+        patch(id, (current) => current.detail?.runState === 'stopping' && before ? { ...current, detail: { ...current.detail, runState: before } } : current)
+        if (result.error.code !== 'TURN_NOT_RUNNING') notify(result.error.customerMessage)
+      }
+      // 停在主程序记下这一轮之前的，不会有事件来说停好了，所以停成了也再读一次。
       await readConversation(id)
     },
 

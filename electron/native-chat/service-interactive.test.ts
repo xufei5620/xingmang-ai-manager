@@ -6,6 +6,7 @@ import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
 import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
 import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
+import { commandReasons } from './service-interactive-commands'
 import { createNativeChatPrompts } from './service-interactive'
 
 const native = { nativeSessionId: 'internal-session', turnId: 'internal-turn', requestId: 'internal-send' }
@@ -183,13 +184,34 @@ describe('native chat interactive prompts', () => {
       const request = p.pending()
       return request?.kind === 'permission' ? request.approval.showCommandReasons.map(reason => reason.code) : null
     }
-    for (const command of ['git status', 'ls -la src', 'cat package.json', "/usr/bin/bash -lc 'git diff src/app.ts'", 'rg -n useState src']) {
+    for (const command of ['git status', 'ls -la src', 'cat package.json', "/usr/bin/bash -lc 'git diff src/app.ts'", 'rg -n useState src',
+      'grep -rn "foo bar" src', 'git log --oneline -5', 'head -n 20 a.txt', 'Get-Content -Raw a.txt', '/bin/zsh -lc "git status"', 'echo hello']) {
       expect(reasons(command)).toEqual([])
     }
     for (const command of [
       'npm install left-pad', 'node build.js', 'mv a b', 'echo hi > a.txt', 'cat ~/.ssh/config', 'cat ../other', 'type C:\\secret.txt',
       'git log --output=a.txt', 'rg --pre evil x', 'ls `evil`', 'ls $(evil)', 'git checkout -b topic', 'format-everything', "bash -lc 'curl example.invalid'",
-    ]) expect(reasons(command)).toEqual(['unrecognized-command'])
+      // Only a shell of the system itself is known to run just what follows.
+      './bash -lc "ls"', '/tmp/bash -lc "ls"', 'bash -lc "ls"', 'node_modules/.bin/sh -c ls', '/bin/bash -lc ls -c evil', '/bin/bash -lc "ls !1"',
+      // Options that write, start something or read elsewhere, however they are spelled.
+      'git log --outp=a.txt', 'git diff --ext-diff', 'git diff --no-index a b', 'git --git-dir=x status', 'git -c a=b status', "rg '--pre' evil x", 'rg "-f" x',
+      'grep --file=x a', 'grep -f x a', 'grep -R x .', 'ls -L x', 'tail -f a.txt', 'cat --help', 'wc --files0-from=x', 'rg --p\\re evil x', 'cat a\\ b',
+      // Places that cannot be told from the words alone.
+      'Get-Content env:PATH', 'Get-ChildItem HKCU:', 'gc a.txt', 'Get-Content -Path:C:/x', 'Get-Content -LiteralPath C:/x', 'Get-Content a.txt,/etc/passwd',
+      'Get-Content "..", a', 'Get-ChildItem -Path $home', 'Get-Content @args', 'dir /s', 'type src\\a.txt', 'cat .*/x', 'cat */x', 'cat "a/../../x"', 'cat ~',
+      'cat "/etc/passwd"', "cat ''/etc/passwd", 'cat a\u201d b', 'grep 5 /etc/passwd', 'rg -A 5 /etc', 'grep 5 "C:/x"', 'LS', 'constructor', 'git constructor', 'git',
+    ]) expect([command, reasons(command)]).toEqual([command, ['unrecognized-command']])
+  })
+
+  it('shows every command outside the few known ones, with random inputs', () => {
+    const word = fc.oneof(fc.constantFrom('ls', 'git', 'log', 'rg', 'cat', 'Get-Content', '-n', '--pre', '..', '/etc', '~', '$x', "'", '"', ';', '\\', ':', '-o'), fc.string({ maxLength: 6 }))
+    fc.assert(fc.property(fc.array(word, { maxLength: 6 }), words => {
+      const command = words.join(' ')
+      fc.pre(command.trim().length > 0)
+      if (commandReasons(command, '看一眼').length) return
+      expect(command).toMatch(/^\s*(?:ls|pwd|cat|echo|wc|head|tail|grep|rg|dir|type|git|Get-Content|Get-ChildItem|Get-Location)(?:\s|$)/i)
+      expect(command).not.toMatch(/[;$~\\`&|<>(){}\n]|--pre|(?:^|\s)\//)
+    }), { numRuns: 2000, examples: [[['wc']], [['pwd']]] })
   })
 
   it('treats a patch with anything unknown in it as incomplete', () => {

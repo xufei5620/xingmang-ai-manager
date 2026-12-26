@@ -7,7 +7,7 @@ const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', 
 
 function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) => { draw(); return () => undefined }) {
   const view = { state: createInitialHostState() as HostUiState }
-  const chat = { disconnect: vi.fn(), connect: vi.fn(() => chat.disconnect), signIn: vi.fn(), catalogSettled: vi.fn(async () => undefined), noteBalance: vi.fn() }
+  const chat = { disconnect: vi.fn(), connect: vi.fn(() => chat.disconnect), signIn: vi.fn(), catalogSettled: vi.fn(async () => undefined), noteBalance: vi.fn(), unsent: false, listeners: new Set<() => void>(), subscribe(listener: () => void) { chat.listeners.add(listener); return () => { chat.listeners.delete(listener) } }, hasUnsentWords: () => chat.unsent }
   const pages: string[] = []
   const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame, onPageRequested: (page) => { pages.push(page) } })
   return { view, chat, session, pages }
@@ -73,6 +73,20 @@ describe('host session', () => {
     answerWindow(uiOk(fakeWindowState))
     await settle()
     expect(view.state).toMatchObject({ maximized: true, theme: 'dark', themeChoice: 'dark' })
+  })
+
+  it('says it is busy while words are waiting to be sent, once per change', async () => {
+    const reportReady = vi.fn(async (_activity: { readonly busy: boolean }) => uiOk({ recorded: true as const }))
+    const { chat, session } = mount(createFakeBridge({ window: { reportReady } }))
+    const type = (unsent: boolean) => { chat.unsent = unsent; for (const listener of [...chat.listeners]) listener() }
+    await settle()
+    type(true)
+    type(true)
+    type(false)
+    expect(reportReady.mock.calls.map(([{ busy }]) => busy)).toEqual([false, true, false])
+    session.dispose()
+    type(true)
+    expect(reportReady).toHaveBeenCalledTimes(3)
   })
 
   it('passes on the page the tray asks for without touching the window state', async () => {

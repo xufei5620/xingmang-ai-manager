@@ -165,6 +165,8 @@ export interface HostSessionFollower {
   signIn(owner: string | null): void
   catalogSettled(): Promise<void>
   noteBalance(amount: number, label: string): void
+  subscribe(listener: () => void): () => void
+  hasUnsentWords(): boolean
 }
 
 export interface MountHostSessionOptions {
@@ -204,6 +206,8 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   let windowUpdatedByEvent = false
   let accountUpdatedByEvent = false
   let balanceRead = 0
+  let ready = false
+  let reportedBusy: boolean | undefined
 
   function apply(updater: (current: HostUiState) => HostUiState) {
     if (!disposed) options.updateState(updater)
@@ -279,7 +283,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
         void readBalance()
       }
     }),
-    ...(options.chat ? [options.chat.connect()] : []),
+    ...(options.chat ? [options.chat.connect(), options.chat.subscribe(reportActivity)] : []),
   ]
 
   async function start(): Promise<void> {
@@ -307,8 +311,18 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
       if (disposed) return
     }
     cancelFrame = (options.scheduleReadyFrame ?? scheduleNextPaint)(() => {
-      if (!disposed) void bridge.window.reportReady({ busy: false, work: [] }).catch(() => undefined)
+      if (disposed) return
+      ready = true
+      reportActivity()
     })
+  }
+
+  /** 准备好了说一次；以后输入框里有没有没发的字变了再说。有的时候主进程不会为省内存关掉界面、也不会趁空闲装更新。 */
+  function reportActivity(): void {
+    const busy = options.chat?.hasUnsentWords() ?? false
+    if (disposed || !ready || busy === reportedBusy) return
+    reportedBusy = busy
+    void bridge.window.reportReady({ busy, work: [] }).catch(() => undefined)
   }
 
   void start()
