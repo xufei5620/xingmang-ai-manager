@@ -1,0 +1,89 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { allFeatures } from '../../fixtures/open-features'
+import { conversationScenarios } from '../../fixtures/conversation'
+import { ConversationPreview } from '../../fixtures/ConversationPreview'
+import { formatDuration, formatFileSize, iconForFile, revealHidden } from './format'
+import { Markdown } from './Markdown'
+
+function render(name: string): string {
+  const scenario = conversationScenarios[name]
+  if (!scenario) throw new Error(`没有「${name}」`)
+  return renderToStaticMarkup(<ConversationPreview scenario={scenario} openFeatures={allFeatures} back={{ label: '历史对话', onBack: () => undefined }} onNotify={() => undefined} />)
+}
+
+function markdown(text: string, streaming = false): string {
+  return renderToStaticMarkup(<Markdown text={text} streaming={streaming} onOpenLink={() => undefined} onCopy={() => undefined} />)
+}
+
+describe('the conversation page', () => {
+  it('draws every state without an error code or an undefined value', () => {
+    for (const name of Object.keys(conversationScenarios)) {
+      const html = render(name)
+      expect(html, name).toContain('conversation-column')
+      expect(html, name).not.toMatch(/undefined|NaN|\[object|[A-Z]+_[A-Z]+/)
+    }
+  })
+
+  it('replaces the send button with a stop button while an answer is running', () => {
+    expect(render('对话状态06_正在回答')).toContain('aria-label="停止"')
+    expect(render('对话状态06_正在回答')).not.toContain('aria-label="发送"')
+    expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
+  })
+
+  it('puts the approval where the input was, and offers no way to allow an incomplete one', () => {
+    const complete = render('对话状态12_批准运行命令')
+    expect(complete).toContain('允许一次')
+    expect(complete).not.toContain('<textarea')
+    const incomplete = render('对话状态45_批准_内容不完整')
+    expect(incomplete).toContain('拒绝')
+    expect(incomplete).not.toContain('允许一次')
+  })
+
+  it('shows neither an input nor an empty conversation when reading fails', () => {
+    const html = render('对话状态33_内容读取失败')
+    expect(html).toContain('对话内容读取失败')
+    expect(html).not.toContain('<textarea')
+  })
+
+  it('lists changed files after an interruption too', () => {
+    expect(render('对话状态23_网络中断')).toContain('已修改 4 个文件')
+  })
+})
+
+describe('what an AI wrote', () => {
+  it('keeps HTML as text and loads no remote picture', () => {
+    const html = markdown('<img src=x onerror=alert(1)> ![图](https://example.com/a.png)')
+    expect(html).not.toContain('<img')
+    expect(html).toContain('&lt;img')
+    expect(html).toContain('来自 example.com，未加载')
+  })
+
+  it('only turns web addresses into links', () => {
+    expect(markdown('[a](https://example.com/x)')).toContain('href="https://example.com/x"')
+    for (const url of ['javascript:alert(1)', 'file:///C:/x', 'mailto:a@example.com', 'xingmang://open', '../x', '//example.com']) expect(markdown(`[a](${url})`), url).not.toContain('<a')
+  })
+
+  it('folds long code of an old answer, but not code that is being written', () => {
+    const code = `\`\`\`js\n${'x\n'.repeat(30)}\`\`\``
+    expect(markdown(code)).toContain('展开全部 30 行')
+    expect(markdown(code, true)).not.toContain('展开全部')
+  })
+})
+
+describe('small texts', () => {
+  it('writes durations and sizes the way people read them', () => {
+    expect([undefined, 400, 8000, 72_000, 120_000, 3_660_000].map(formatDuration)).toEqual(['', '', '8 秒', '1 分 12 秒', '2 分', '1 小时 1 分'])
+    expect([undefined, 12, 48 * 1024, 1.5 * 1024 * 1024].map(formatFileSize)).toEqual(['', '12 B', '48 KB', '1.5 MB'])
+  })
+
+  it('makes characters that could disguise a command visible', () => {
+    expect(revealHidden('rm \u202egnp.exe\u200b')).toBe('rm \\u202egnp.exe\\u200b')
+    expect(revealHidden('a\r\n\tb')).toBe('a\n\tb')
+  })
+
+  it('does not trip over a file named after an object property', () => {
+    expect(iconForFile('x.constructor')).toBe('file-text')
+    expect(iconForFile('.gitignore')).toBe('file-text')
+  })
+})

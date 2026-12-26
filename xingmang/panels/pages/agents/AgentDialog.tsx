@@ -1,0 +1,154 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { classNames } from '../../ui/class-names'
+import { Button, IconButton } from '../../ui/controls'
+import { Dialog } from '../../ui/Dialog'
+import { Icon } from '../../ui/Icon'
+import { ChoiceButton, ProgressBar } from './AgentParts'
+import { describeStatus, installStepsFor, isBusy, spaceAfter } from './agents-state'
+import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
+
+interface AgentDialogProps extends AgentsPageProps {
+  tool: AgentTool | MoreTool
+  title: string
+  tile: ReactNode
+  coverUrl?: string
+}
+
+function Row({ title, note, children }: { title: string; note?: string; children: ReactNode }) {
+  return <div className="agents-row"><div><span>{title}</span>{note && <small>{note}</small>}</div>{children}</div>
+}
+
+function Plain({ children }: { children: ReactNode }) {
+  return <span className="agents-plain">{children}</span>
+}
+
+function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccount: boolean }) {
+  const steps = installStepsFor(ownAccount)
+  const current = steps.findIndex(({ id }) => id === status.step)
+  const title = status.updating ? '正在更新' : '正在安装'
+  return (
+    <div className="agents-card agents-installing">
+      <div className="agents-installing-title"><b>{title}</b>{status.percent !== null && <span className="xm-number">{status.percent}%</span>}</div>
+      <ProgressBar label={title} percent={status.percent} />
+      <ol>
+        {steps.map(({ id, label }, index) => {
+          const done = index < current
+          const going = index === current && status.kind === 'running'
+          return <li key={id} className={classNames(done && 'done', going && 'going')} aria-current={going ? 'step' : undefined}><Icon name={done ? 'circle-check' : going ? 'loader-circle' : 'circle'} size={17} />{label}</li>
+        })}
+      </ol>
+    </div>
+  )
+}
+
+function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: AgentTool }) {
+  const [onlySource] = tool.sources
+
+  function choose(source: AgentSourceId) {
+    // 自有 API Key 填好、存上以后主程序才会改 sourceId。在那之前工具用的仍是原来那种，这里不先亮过去。
+    if (source === 'own-key') props.onEnterOwnKey(tool.id)
+    else if (source !== tool.sourceId) props.onSourceChange(tool.id, source)
+  }
+
+  const rows = [
+    tool.models && tool.models.length > 0 && <Row key="model" title="默认模型">{tool.sourceId === 'own-key' ? <Plain>由 API Key 决定</Plain> : <ChoiceButton label="默认模型" width={236} choices={tool.models} value={tool.modelId} onChange={(id) => props.onModelChange(tool.id, id)} />}</Row>,
+    tool.locationLabel && <Row key="location" title="安装位置"><span className="agents-path" title={tool.locationLabel}>{tool.locationLabel}</span>{tool.canOpenLocation && <IconButton icon="folder-open" iconSize={17} label="打开安装文件夹" title="打开文件夹" onClick={() => props.onOpenLocation(tool.id)} />}</Row>,
+    tool.backupLabel && <Row key="backup" title="配置备份" note={tool.backupLabel}><Button onClick={() => props.onShowBackups(tool.id)}>查看备份</Button></Row>,
+  ].filter(Boolean)
+
+  if (tool.sources.length <= 1) {
+    if (!onlySource && rows.length === 0) return null
+    return <div className="agents-card">{onlySource && <Row title="账号来源"><Plain>{onlySource.label}</Plain></Row>}{rows}</div>
+  }
+  return (
+    <>
+      <b className="agents-dialog-heading">账号来源</b>
+      <div className="agents-sources" role="radiogroup" aria-label="账号来源" style={{ gridTemplateColumns: `repeat(${tool.sources.length}, 1fr)` }}>
+        {tool.sources.map(({ id, label, detail }) => (
+          <button key={id} type="button" role="radio" aria-checked={tool.sourceId === id} className="agents-card" onClick={() => choose(id)}><i /><b>{label}</b><span>{detail}</span></button>
+        ))}
+      </div>
+      {tool.needsRestart && <div className="agents-restart" role="status"><Icon name="refresh-cw" size={17} /><span>{spaceAfter(title)}正在运行，重新打开后生效</span><Button onClick={() => props.onRestart(tool.id)}>重新打开</Button></div>}
+      {rows.length > 0 && <div className="agents-card agents-settings">{rows}</div>}
+    </>
+  )
+}
+
+function ConfirmUninstall({ title, onCancel, onConfirm }: { title: string; onCancel(): void; onConfirm(): void }) {
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    box.current?.scrollIntoView({ block: 'nearest' })
+    box.current?.querySelector('button')?.focus({ preventScroll: true })
+  }, [])
+  return (
+    <div ref={box} className="agents-uninstall" role="group" aria-label={`卸载 ${title}`}>
+      <div><b>卸载 {title}？</b><span>配置与历史对话会保留在本机</span></div>
+      <Button variant="quiet" onClick={onCancel}>取消</Button>
+      <Button variant="danger" onClick={onConfirm}>卸载</Button>
+    </div>
+  )
+}
+
+/** 一个工具的详情。更多工具用各家自己的账号，没有来源、模型和卸载，只有装和打开。 */
+export function AgentDialog(props: AgentDialogProps) {
+  const { tool, title, tile, coverUrl } = props
+  const [confirming, setConfirming] = useState(false)
+  const { status } = tool
+  const managed = 'sources' in tool ? tool : undefined
+  const close = () => props.onOpenTool(undefined)
+  const install = () => props.onInstall(tool.id)
+  const showsUninstall = confirming && status.kind === 'installed'
+
+  const body = (() => {
+    if (isBusy(status)) return <InstallSteps status={status} ownAccount={!managed} />
+    switch (status.kind) {
+      case 'checking': return <div className="agents-card agents-message"><Icon name="loader-circle" size={21} /><div><b>正在检测</b></div></div>
+      case 'unknown': return <div className="agents-card agents-message"><Icon name="circle-alert" size={21} /><div><b>未能检测安装状态</b><p>现有的安装和配置没有改动</p></div></div>
+      case 'failed': return <div className="agents-card agents-message failed" role="alert"><Icon name="circle-alert" size={21} /><div><b>{status.title}</b><p>{status.detail}</p></div></div>
+      case 'not-installed': {
+        if (!managed) return <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row><Row title="费用"><Plain>由服务商收取，不使用星芒余额</Plain></Row></div>
+        const source = managed.sources.find(({ id }) => id === 'account')
+        return (
+          <div className="agents-card">
+            {source && <Row title="账号来源" note="安装后自动配置，无需填写 API Key"><Plain>{source.label}</Plain></Row>}
+            {props.drives && props.drives.length > 0 && <Row title="安装位置"><ChoiceButton label="安装位置" width={236} icon="hard-drive" filled choices={props.drives} value={props.driveId} onChange={props.onDriveChange} /></Row>}
+          </div>
+        )
+      }
+      case 'installed': return managed ? <InstalledDetails {...props} tool={managed} /> : <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row></div>
+    }
+  })()
+
+  const footer = (() => {
+    if (isBusy(status)) return <><span className="agents-background">可关闭此窗口，安装将在后台继续</span>{!status.uncancellable && <Button onClick={() => props.onCancel(tool.id)}>取消安装</Button>}</>
+    switch (status.kind) {
+      case 'checking': return null
+      case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
+      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <Button onClick={() => props.onLaunch(tool.id)}>打开</Button>}<Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button></>
+      case 'not-installed': return <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />安装</Button></>
+      case 'installed': return (
+        <>
+          {!confirming && managed?.canUninstall && <Button variant="quiet" className="agents-uninstall-button" onClick={() => setConfirming(true)}>卸载</Button>}
+          {!confirming && managed?.canReinstall && <Button variant="quiet" onClick={() => props.onReinstall(tool.id)}>重新安装</Button>}
+          <span className="xm-spacer" />
+          {status.updateVersion && <Button onClick={() => props.onUpdate(tool.id)}>更新</Button>}
+          <Button variant="primary" onClick={() => props.onLaunch(tool.id)}>打开</Button>
+        </>
+      )
+    }
+  })()
+
+  return (
+    <Dialog label={title} width={600} topPercent={86 / 9} className="agents-dialog" closeOnScrim onClose={close}>
+      <div className={classNames('agents-dialog-head', !coverUrl && 'plain')} style={coverUrl ? { backgroundImage: `url(${coverUrl})` } : undefined}>
+        {tile}<div><h2>{title}</h2><span>{describeStatus(status)}</span></div>
+      </div>
+      <button type="button" className="agents-dialog-close" title="关闭 Esc" aria-label="关闭" onClick={close}><Icon name="x" size={19} /></button>
+      <div className="agents-dialog-body">
+        {body}
+        {showsUninstall && <ConfirmUninstall title={title} onCancel={() => setConfirming(false)} onConfirm={() => { setConfirming(false); props.onUninstall(tool.id) }} />}
+      </div>
+      {footer && <div className="agents-dialog-foot">{footer}</div>}
+    </Dialog>
+  )
+}

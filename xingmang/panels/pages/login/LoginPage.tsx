@@ -127,6 +127,7 @@ export function LoginPage(props: LoginPageProps) {
   const inFlightGenerationRef = useRef<number | null>(null)
   const requestGenerationRef = useRef(0)
   const savedPasswordClearedRef = useRef(!initial?.savedPassword)
+  const focusFrameRef = useRef(0)
   const submittingForm = Boolean(props.submitting || busyAction === 'submit')
   const verifyingOtp = step === 'code' && Boolean(props.verifyingCode || busyAction === 'verify')
   const resendingCode = busyAction === 'resend'
@@ -135,6 +136,7 @@ export function LoginPage(props: LoginPageProps) {
 
   useEffect(() => () => {
     requestGenerationRef.current += 1
+    window.cancelAnimationFrame(focusFrameRef.current)
   }, [])
 
   function startResendCooldown(seconds = 60) {
@@ -156,9 +158,13 @@ export function LoginPage(props: LoginPageProps) {
     if (!field) return
     setActiveField(field)
     if (typeof window === 'undefined') return
-    window.requestAnimationFrame(() => {
+    // 只认最后一次要去的地方，上一步留下的不能把光标拉回去。
+    if (focusFrameRef.current) window.cancelAnimationFrame(focusFrameRef.current)
+    focusFrameRef.current = window.requestAnimationFrame(() => {
+      focusFrameRef.current = 0
       const element = formRef.current?.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[data-login-field="${field}"]`)
-      if (!element) return
+      // 客户已经点进去了，可能还选中了字：再挪光标会把选中的取消，接着打的字就跟旧的连在一起。
+      if (!element || element === document.activeElement) return
       element.focus({ preventScroll: true })
       if (element.type !== 'password') {
         try {
@@ -656,12 +662,28 @@ export function LoginPage(props: LoginPageProps) {
     void handleVerifyOtp(nextCode)
   }
 
+  // 发送的时候只用 aria-disabled：真的 disabled 会让键盘的光标丢掉。连点由 runHostAction 挡住。
+  function renderResendButton() {
+    return (
+      <button
+        type="button"
+        className="xm-link"
+        disabled={(busy && !resendingCode) || undefined}
+        aria-disabled={resendingCode || undefined}
+        aria-busy={resendingCode || undefined}
+        onClick={() => void handleResendCode()}
+      >
+        {resendingCode ? '正在发送' : '重新发送'}
+      </button>
+    )
+  }
+
   function renderResendRow(targetEmail: string) {
     return (
       <div className="login-code-actions">
         {resendSeconds > 0
           ? <span className="muted">{resendSeconds} 秒后可重新发送</span>
-          : <button type="button" className="xm-link" disabled={busy} aria-busy={resendingCode || undefined} onClick={() => void handleResendCode()}>{resendingCode ? '正在发送' : '重新发送'}</button>}
+          : renderResendButton()}
         <span className="xm-spacer" />
         <button
           type="button"
@@ -685,7 +707,7 @@ export function LoginPage(props: LoginPageProps) {
         <b>{title}</b>
         <div className="login-late-links">
           {fallbackAction}
-          <button type="button" className="xm-link" disabled={busy} aria-busy={resendingCode || undefined} onClick={() => void handleResendCode()}>{resendingCode ? '正在发送' : '重新发送'}</button>
+          {renderResendButton()}
         </div>
       </div>
     )

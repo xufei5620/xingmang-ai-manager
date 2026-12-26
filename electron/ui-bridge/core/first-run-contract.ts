@@ -72,6 +72,14 @@ export interface FirstRunElevationPrompt {
   readonly declineImpact: string
 }
 
+/** 数字直接来自量盘结果。量不到就整个不给，界面不猜。 */
+export interface FirstRunDiskSpace {
+  readonly requiredBytes: number
+  readonly availableBytes: number
+  /** 只写盘符或磁盘名，绝不带路径。认不出来就是 null。 */
+  readonly volumeLabel: string | null
+}
+
 export interface FirstRunInstallState {
   readonly providerId: string | null
   readonly phase: FirstRunInstallPhase
@@ -83,6 +91,10 @@ export interface FirstRunInstallState {
   readonly retryable: boolean
   readonly actionHint: UiActionHint
   readonly customerMessage: string
+  /** 0 到 100 的整数，只在真的知道总大小时给；没有就不写数字，也不估剩余时间。 */
+  readonly progressPercent?: number | null
+  /** 只在空间不足时给。 */
+  readonly diskSpace?: FirstRunDiskSpace
   readonly updatedAt: string
 }
 
