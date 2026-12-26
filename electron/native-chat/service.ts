@@ -21,7 +21,7 @@ import { buildHistoryPathScope } from './history/transcript'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
 import { createNativeChatQuestionLog, type NativeChatQuestionLog } from './service-question-log'
 import { createRooms, type ChatRoom, type NativeChatHistory } from './service-rooms'
-import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory } from './service-model'
+import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory, type NativeChatRuntimeDependencies } from './service-runtime'
 import { checkFields, createChatScope, failure, reject, take, validId, type ChatResult } from './service-scope'
 import {
@@ -51,6 +51,12 @@ export interface NativeChatService extends ChatDomainService {
    * teamwork and group chats. `permissionMode` in the input decides this turn.
    */
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<NativeChatSubmitOutcome>
+  /**
+   * Which tool the customer picked and which one the newest conversation used,
+   * each null if there is none. `getDefaultProvider` also answers with a tool
+   * that nobody picked.
+   */
+  getProviderHistory(): Promise<ChatResult<{ chosen: ServiceProviderId | null; newest: ServiceProviderId | null }>>
   /** Call after installing, updating or removing a tool, changing its settings, or changing the line. */
   toolsChanged(): Promise<void>
   /** Stop everything and wait. Before quitting or updating the app, call this and then `dispose`. */
@@ -228,6 +234,14 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     }),
     subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
     submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,
+    getProviderHistory: () => scope.scoped(async lease => {
+      const { defaultProviderId, conversations } = await store.read(lease)
+      scope.check(lease)
+      const newest = conversations.reduce<(typeof conversations)[number] | null>(
+        (found, item) => found && found.updatedAt >= item.updatedAt ? found : item, null,
+      )
+      return { chosen: defaultProviderId, newest: newest?.providerId ?? null }
+    }),
     async toolsChanged() {
       catalog.forget()
       const lease = scope.getLease()

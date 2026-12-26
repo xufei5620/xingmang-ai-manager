@@ -225,6 +225,18 @@ describe('the conversation list', () => {
   })
 })
 
+describe('which tool to begin with', () => {
+  it('tells a tool the customer picked from one that was picked for them, installed or not', async () => {
+    const f = fixture(answer)
+    expect(take(await f.chat.getProviderHistory())).toEqual({ chosen: null, newest: null })
+    take(await f.chat.getDefaultProvider())
+    expect(take(await f.chat.getProviderHistory())).toEqual({ chosen: null, newest: null })
+    await f.create()
+    take(await f.chat.setDefaultProvider({ providerId: 'claude' }))
+    expect(take(await f.chat.getProviderHistory())).toEqual({ chosen: 'claude', newest: 'codex' })
+  })
+})
+
 describe('what was asked and answered', () => {
   it('stays in its place after a restart, without the private answers', async () => {
     const probe = fixture()
