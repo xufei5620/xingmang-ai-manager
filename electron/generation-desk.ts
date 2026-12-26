@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { describeInsufficientDiskSpace, paidGenerationMinimumFreeBytes, readDiskSpace } from './disk-space'
 import { requireEvidence, RecoveryBusy, type RecoverySession } from './recovery-account'
@@ -494,7 +494,13 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     const assets: GenerationAsset[] = []
     try {
       const root = await locked(desk, async (_store, current) => current)
-      for (const content of files) assets.push(await stashGenerationResult(root, key, content, assertCurrent))
+      // Kept in memory although some of it was already written: use that copy instead of leaving it behind.
+      const written = desk.volatile.get(keyOf(key))?.files ? await findStashedResults(desk.session, root, key, []) : []
+      for (const content of files) {
+        const sha256 = Buffer.isBuffer(content) ? createHash('sha256').update(content).digest('hex') : null
+        const at = written.findIndex((asset) => asset.sha256 === sha256)
+        assets.push(at >= 0 ? written.splice(at, 1)[0] : await stashGenerationResult(root, key, content, assertCurrent))
+      }
       await update(desk, key, () => ({ phase: 'save_failed_after_charge', recovery: 'disk', assets }))
     } catch {
       // The server has already done the work. These bytes may be the only copy.

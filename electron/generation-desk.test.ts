@@ -586,7 +586,7 @@ describe('results that could not be saved', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['while it is stored', 'before it is recorded'] as const)('keeps a result when the owner signs out %s', async (moment) => {
+  it.each(['while it is stored', 'right after it is stored', 'before it is recorded'] as const)('keeps a result when the owner signs out %s', async (moment) => {
     const f = await fixture()
     const value = f.input()
     const send = vi.fn(picture)
@@ -594,6 +594,13 @@ describe('results that could not be saved', () => {
       vi.spyOn(results, 'stashGenerationResult').mockImplementationOnce(async () => {
         f.signOut()
         throw new Error('expired')
+      })
+    } else if (moment === 'right after it is stored') {
+      const stash = results.stashGenerationResult
+      vi.spyOn(results, 'stashGenerationResult').mockImplementationOnce(async (...args) => {
+        const asset = await stash(...args)
+        f.signOut()
+        return asset
       })
     } else {
       const write = recoveryFiles.writeRecoveryJson

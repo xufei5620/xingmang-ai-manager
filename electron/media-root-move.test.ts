@@ -12,6 +12,7 @@ import { createGenerationDesk } from './generation-desk'
 import { createRecoveryInbox } from './recovery-inbox'
 import { tryRecoveryLock } from './recovery-lock'
 import * as recoveryFiles from './recovery-files'
+import * as knownWorks from './media-root-known-works'
 import type { MediaRootMoveOptions } from './media-root-move'
 import { resolveRealmDataRoots } from './realm-data-roots'
 import { accountRealms } from './realm-account'
@@ -745,6 +746,18 @@ describe('when a move cannot finish', () => {
     expect(tree(f.account(f.b))).toEqual(before)
   })
 
+  it('keeps a used folder that lost its credential, however many changes ago and with nothing new in it', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    await f.move(f.c)
+    await f.move(f.a)
+    loseCredential(f.account(f.b))
+    const before = tree(f.b)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(tree(f.b)).toEqual(before)
+  })
+
   it.each(['the last one', 'an earlier one'] as const)('never clears a used folder that lost its credential (%s)', async (which) => {
     const f = fixture()
     await f.deliver()
@@ -907,6 +920,38 @@ describe('finding the media folder again', () => {
     expect((await f.manager.mediaRoots.describe(7)).directory).toBe(f.b)
     expect(rows(f.account(f.b))).toHaveLength(before + 5)
     await expect(f.manager.mediaRoots.adopt(7, f.a, 5)).rejects.toThrow(/复制件/)
+  })
+
+  it('does not count a work twice that is saved while the works are being counted', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.login()
+    // With the lock neither side gets to wait for the other, so both waits end on their own.
+    const moment = () => new Promise<void>((resolve) => { setTimeout(resolve, 600) })
+    const step = () => {
+      let done: () => void = () => undefined
+      return { reached: new Promise<void>((resolve) => { done = resolve }), done: () => done() }
+    }
+    const [saved, counted] = [step(), step()]
+    const write = recoveryFiles.writeRecoveryJson
+    vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockImplementation(async (...args) => {
+      await write(...args)
+      if (!/objects.v1.[a-f0-9]{2}.[a-f0-9-]{36}\.json$/.test(args[0])) return
+      saved.done()
+      await Promise.race([counted.reached, moment()])
+    })
+    const record = knownWorks.recordKnownWorks
+    let made: Promise<void> | undefined
+    vi.spyOn(knownWorks, 'recordKnownWorks').mockImplementationOnce(async (...args) => {
+      made = f.make(1)
+      await Promise.race([saved.reached, moment()])
+      await record(...args)
+      counted.done()
+    })
+    expect(await f.manager.takeOver(7)).toMatchObject({ mediaRoot: 'ready' })
+    await made
+    vi.restoreAllMocks()
+    expect(await f.manager.mediaRoots.inspect(7, f.a)).toMatchObject({ missing: 0 })
   })
 
   it('knows after a change to a new place that nothing is missing there', async () => {

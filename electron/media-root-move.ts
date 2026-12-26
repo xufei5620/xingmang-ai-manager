@@ -819,6 +819,34 @@ function tableBackupPath(session: RecoverySession): string {
   return path.join(path.dirname(mediaRootTablePath(session)), '.roots.json.bak')
 }
 
+/**
+ * Moves that were taken back while their target was not connected. Nothing in
+ * the folder itself tells such a target from one that was used and then lost
+ * its credential, so this is written down here. The classic version ignores it.
+ */
+function abandonedPath(session: RecoverySession): string {
+  return path.join(path.dirname(mediaRootTablePath(session)), 'abandoned-moves.json')
+}
+
+async function readAbandoned(session: RecoverySession): Promise<{ raw: Buffer | null; ids: string[] }> {
+  const raw = await readRecoveryFile(abandonedPath(session), mediaRootJsonLimit)
+  session.assertCurrent()
+  if (!raw) return { raw, ids: [] }
+  const value = parseStrictJson(raw, mediaRootJsonLimit)
+  const { siteId, userId } = session.owner
+  if (!isRealmRecord(value) || value.version !== 1 || value.siteId !== siteId || value.userId !== userId
+    || !Array.isArray(value.moves) || !value.moves.every(isRecoveryUuid)) unverifiable()
+  return { raw, ids: value.moves }
+}
+
+async function noteAbandoned(session: RecoverySession, transactionId: string): Promise<void> {
+  const { raw, ids } = await readAbandoned(session)
+  if (ids.includes(transactionId)) return
+  await writeRecoveryJson(abandonedPath(session), raw, {
+    version: 1, siteId: session.owner.siteId, userId: session.owner.userId, moves: [...ids, transactionId].slice(-500),
+  }, session.assertCurrent, () => undefined)
+}
+
 /** Restores the target exactly and removes only what this move wrote. The source was never changed. */
 async function undo(session: RecoverySession, transaction: MoveTransaction, custom: string | null): Promise<void> {
   await session.locked(async () => {
@@ -830,7 +858,7 @@ async function undo(session: RecoverySession, transaction: MoveTransaction, cust
       if (isPlaced(live, transaction.transactionId)) publishRecoveryDirectory(live, stage, session.assertCurrent)
       if (recoveryDirectoryExists(previous)) publishRecoveryDirectory(previous, live, session.assertCurrent)
       if (recoveryDirectoryExists(stage)) await removeStaged(stage, transaction.transactionId)
-    }
+    } else await noteAbandoned(session, transaction.transactionId)
     // After switching back the backup is the newer table, and would block every later change.
     const backup = await readMediaRootTable(session, tableBackupPath(session))
     if (backup && backup.table.generation > saved.table.generation) fs.unlinkSync(tableBackupPath(session))
@@ -917,8 +945,8 @@ async function inspectTarget(session: RecoverySession, table: MediaRootTable, cu
 
 /**
  * A change of folder was cancelled while its target was not connected. What it
- * had already done there is taken back once the folder is seen again, but only
- * while it is still exactly what that move wrote. Caller holds the inbox lock.
+ * had already done there is taken back once the folder is seen again: only for a
+ * move that is noted as given up, and only while it is still what that move wrote. Caller holds the inbox lock.
  */
 async function restoreAbandoned(session: RecoverySession, table: MediaRootTable, custom: string): Promise<void> {
   if (localPathPresentSync(transactionPath(session))) unverifiable()
@@ -934,7 +962,8 @@ async function restoreAbandoned(session: RecoverySession, table: MediaRootTable,
     return found
   }
   const moves = path.join(live, 'moves', 'v1')
-  if (recoveryDirectoryExists(moves)) {
+  const abandoned = (await readAbandoned(session)).ids
+  if (abandoned.length && recoveryDirectoryExists(moves)) {
     const manifest = parseMediaRootManifest(
       await readMediaRootDocument(path.join(live, 'manifest.json'), session.assertCurrent), session.owner)
     for (const entry of await readDirectoryEntries(moves, 1000, '搬家记录')) {
@@ -942,9 +971,8 @@ async function restoreAbandoned(session: RecoverySession, table: MediaRootTable,
       const move = await readMediaRootDocument(path.join(moves, entry.name, 'move.json'), session.assertCurrent)
       if (localPathPresentSync(path.join(moves, entry.name, 'commit.json')) || !isRealmRecord(move)
         || move.toRootId !== manifest.rootId || move.generation !== manifest.generation) continue
-      // The generation before this one was here, or somebody has used it since. Then it stays whole.
-      if ((table.fallbackRootIds[0] === manifest.rootId && manifest.generation === table.generation - 1)
-        || !await isUntouchedCopy(session, live, entry.name, move)) continue
+      // Only what the customer took back for certain, and only if nobody has put anything there since.
+      if (!abandoned.includes(entry.name) || !await isUntouchedCopy(session, live, entry.name, move)) continue
       publishRecoveryDirectory(live, targetPaths(session, custom, entry.name).stage, session.assertCurrent)
       break
     }
