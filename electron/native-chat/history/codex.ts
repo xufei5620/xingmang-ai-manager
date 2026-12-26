@@ -3,7 +3,8 @@ import type { SpawnAppServerProcess } from '../../codex-remote-process'
 import { spawnCodexAppServer } from '../../codex-remote-process'
 import { AppServerMethodError, AppServerRequestError, CodexAppServerClient } from '../../codex-remote-app-server'
 import { isRecord } from '../../input-guards'
-import type { ResolvedCliCommand } from '../../tool-installation'
+import { resolveCliCommand, type ResolvedCliCommand } from '../../tool-installation'
+import type { WindowsCliExecutionMode } from '../../windows-elevation'
 import {
   buildCodexLaunchEnv,
   buildCodexLaunchPrefixArgs,
@@ -37,8 +38,9 @@ import type { HistoryMessageRecord, NativeChatHistorySource, NativeChatHistorySo
 const CODEX_THREAD_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const MAX_ROLLOUT_BYTES = 512 * 1024 * 1024
 const MAX_LINE_BYTES = 64 * 1024 * 1024
-const TURNS_PER_PAGE = 20
-const MAX_TURN_PAGES = 500
+// 一次取太多轮，几十兆的回答挤在一行里解析，整个软件会跟着卡住。
+const TURNS_PER_PAGE = 5
+const MAX_TURN_PAGES = 2_000
 const DEFAULT_TIMEOUT_MS = 30_000
 const STOP_GRACE_MS = 1_000
 
@@ -49,6 +51,8 @@ export interface CodexHistoryOptions {
   readonly platform?: NodeJS.Platform
   readonly timeoutMs?: number
   readonly resolveCommand?: () => Promise<ResolvedCliCommand>
+  /** 软件是不是可能带着管理员权限在跑；没给按 trusted-only，找程序和启动环境都从严（I2）。 */
+  readonly windowsExecutionMode?: WindowsCliExecutionMode
   readonly spawnProcess?: SpawnAppServerProcess
   readonly resolveWindowsSystemExecutable?: (fileName: string) => string
 }
@@ -284,10 +288,17 @@ async function closeClient(client: CodexAppServerClient): Promise<void> {
 
 export function createCodexHistorySource(options: CodexHistoryOptions): NativeChatHistorySource {
   const platform = options.platform ?? process.platform
+  const windowsExecutionMode = options.windowsExecutionMode ?? 'trusted-only'
 
   async function resolveExecutable(): Promise<ResolvedCliCommand> {
     try {
-      return await resolveCodexCliCommand({ env: options.env, platform, resolveCommand: options.resolveCommand })
+      return await resolveCodexCliCommand({
+        env: options.env,
+        platform,
+        resolveCommand: options.resolveCommand,
+        // 它自己固定按 same-user 找，这里换成软件真正的运行模式。
+        resolveCliCommandFn: (provider, env, _mode, resolveOptions) => resolveCliCommand(provider, env, windowsExecutionMode, resolveOptions),
+      })
     } catch (error) {
       // 解析不到命令时抛的就是没装；别的（目录读不了之类）说不准，按读不到报。
       const detail = error instanceof Error ? `${(error as NodeJS.ErrnoException).code ?? ''} ${error.message}` : ''
@@ -335,7 +346,13 @@ export function createCodexHistorySource(options: CodexHistoryOptions): NativeCh
     })
     const client = new CodexAppServerClient({
       spawn: () => spawnCodexAppServer({
-        env: buildCodexLaunchEnv({ baseEnv: home.codexEnv, codexHome: home.codexHome, loopbackToken: gateway.token, platform }),
+        env: buildCodexLaunchEnv({
+          baseEnv: home.codexEnv,
+          codexHome: home.codexHome,
+          loopbackToken: gateway.token,
+          platform,
+          trustedOnly: windowsExecutionMode === 'trusted-only',
+        }),
         resolveCommand: async () => command,
         platform,
         // 不从项目文件夹里起：那样 Codex 会去读项目自带的设置。
@@ -359,6 +376,9 @@ export function createCodexHistorySource(options: CodexHistoryOptions): NativeCh
       stopGraceMs: STOP_GRACE_MS,
       log: () => undefined,
     })
+    // 启动那一步自己不认取消：客户已经切走了，就直接把它关掉，不等它起完。
+    const stopEarly = () => void client.stop().catch(() => undefined)
+    input.signal?.addEventListener('abort', stopEarly, { once: true })
     try {
       await client.start({
         onNotification: () => undefined,
@@ -367,11 +387,13 @@ export function createCodexHistorySource(options: CodexHistoryOptions): NativeCh
         },
         onExit: () => undefined,
       })
+      throwIfAborted(input.signal)
       return await readThread(client, input, home.codexHome)
     } catch (error) {
       if (error instanceof NativeChatAdapterError) throw error
       throw historyReadFailed(error instanceof AppServerRequestError ? 'codex refused the read' : 'codex app-server failed')
     } finally {
+      input.signal?.removeEventListener('abort', stopEarly)
       await closeClient(client)
       await gateway.close().catch(() => undefined)
     }

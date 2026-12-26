@@ -384,7 +384,8 @@ function compare(name, data, dirs) {
   assert.ok(['', '断在这里'].includes(rest[0].content), rest[0].content)
   const serialized = JSON.stringify(data)
   for (const secret of [dirs.project, dirs.home, 'history-check-0001', '假模型故意失败']) {
-    assert.ok(!serialized.includes(secret), `读回来的内容里不该有 ${secret}`)
+    // 按 JSON 里的写法找：Windows 的反斜杠在里面是两个，直接找永远找不到。
+    assert.ok(!serialized.includes(JSON.stringify(secret).slice(1, -1)), `读回来的内容里不该有 ${secret}`)
   }
 }
 

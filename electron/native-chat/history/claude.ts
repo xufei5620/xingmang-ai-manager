@@ -163,7 +163,7 @@ export interface ClaudeTranscriptParser {
   }
 }
 
-export function createClaudeTranscriptParser(scope: HistoryPathScope): ClaudeTranscriptParser {
+export function createClaudeTranscriptParser(buildScope: (recordedFolder: string | null) => HistoryPathScope): ClaudeTranscriptParser {
   const messages: HistoryMessageRecord[] = []
   const seenRows = new Set<string>()
   let turn: HistoryTurnBuilder | null = null
@@ -174,6 +174,7 @@ export function createClaudeTranscriptParser(scope: HistoryPathScope): ClaudeTra
   let modelId: string | null = null
   let updatedAt: string | null = null
   let cwd: string | null = null
+  let scope = buildScope(null)
   let unrecognized = 0
 
   function closeTurn(): void {
@@ -254,7 +255,11 @@ export function createClaudeTranscriptParser(scope: HistoryPathScope): ClaudeTra
       const id = text(raw.uuid)
       if (id && seenRows.has(id)) return
       if (id) seenRows.add(id)
-      if (cwd === null && text(raw.cwd)) cwd = text(raw.cwd)
+      if (cwd === null && text(raw.cwd)) {
+        cwd = text(raw.cwd)
+        // 工具记的可能是同一个文件夹的另一种写法，两种都要认得出是项目里的。
+        scope = buildScope(cwd)
+      }
       const at = toIsoTime(raw.timestamp, updatedAt ?? UNKNOWN_TIME)
       updatedAt = at
       const rowId = id || `row-${seenRows.size}-${messages.length}`
@@ -292,7 +297,9 @@ export function createClaudeHistorySource(options: ClaudeHistoryOptions): Native
         unreadable ??= error
         continue
       }
-      const parser = createClaudeTranscriptParser(buildHistoryPathScope([input.projectFolder], options.userHome))
+      const parser = createClaudeTranscriptParser((recordedFolder) => (
+        buildHistoryPathScope([input.projectFolder, ...(recordedFolder ? [recordedFolder] : [])], options.userHome)
+      ))
       const lines = await forEachJsonLine(bytes, { maximumLineBytes: MAX_LINE_BYTES, signal: input.signal }, (row) => parser.row(row))
       const { cwd, unrecognized, ...transcript } = parser.finish()
       if (!sameProjectFolder(cwd, input.projectFolder)) continue

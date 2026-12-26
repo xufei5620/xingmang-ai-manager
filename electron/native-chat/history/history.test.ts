@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream'
 import zlib from 'node:zlib'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   ChatActivityRecord,
   ChatMessageRecord,
@@ -19,6 +19,15 @@ import { forEachJsonLine, stripVerbatimPrefix } from './history-files'
 import { describeHistoryFile, hideLocalPaths } from './transcript'
 import type { HistoryActivityRecord, HistoryMessageRecord, HistoryTurnFileChanges, NativeChatHistoryPage } from './types'
 import { ZstdOutputLimitError, decompressZstdFrames, splitZstdFrames } from './zstd-frames'
+
+const executableModes: unknown[] = []
+vi.mock('../../tool-installation', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../tool-installation')>(),
+  resolveCliCommand: async (_provider: unknown, _env: unknown, mode: unknown) => {
+    executableModes.push(mode)
+    return { executable: '/fake/codex', argv: [] }
+  },
+}))
 
 type AssertEqual<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : never
@@ -535,6 +544,9 @@ describe('zstd segments', () => {
 interface FakeCodex {
   readonly methods: string[]
   readonly argv: string[][]
+  readonly env: NodeJS.ProcessEnv[]
+  options: Record<string, unknown>
+  silent?: boolean
   reply: (method: string, params: Record<string, unknown>) => unknown
 }
 
@@ -554,6 +566,8 @@ function fakeCodex(turns: unknown[], thread: Record<string, unknown> = {}): Fake
   const fake: FakeCodex = {
     methods: [],
     argv: [],
+    env: [],
+    options: {},
     reply(method, params) {
       if (method === 'initialize') return {}
       if (method === 'thread/read') {
@@ -565,8 +579,9 @@ function fakeCodex(turns: unknown[], thread: Record<string, unknown> = {}): Fake
       return { data: newestFirst.slice(start, end), nextCursor: end < newestFirst.length ? String(end) : null }
     },
   }
-  function spawnProcess(_command: string, args: readonly string[]): ChildProcessWithoutNullStreams {
+  function spawnProcess(_command: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }): ChildProcessWithoutNullStreams {
     fake.argv.push([...args])
+    fake.env.push({ ...options.env })
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), pid: undefined,
       kill() {
@@ -589,6 +604,7 @@ function fakeCodex(turns: unknown[], thread: Record<string, unknown> = {}): Fake
         } catch (error) {
           answer = { error: { code: -32600, message: String(error) } }
         }
+        if (fake.silent) continue
         child.stdout.write(`${JSON.stringify({ id: message.id, ...answer })}\n`)
       }
     })
@@ -602,6 +618,7 @@ function fakeCodex(turns: unknown[], thread: Record<string, unknown> = {}): Fake
           env: {}, userHome: home, isPackaged: true, platform: 'linux', timeoutMs: 5_000,
           resolveCommand: async () => ({ executable: '/fake/codex', argv: [] }) as never,
           spawnProcess: spawnProcess as never,
+          ...fake.options,
         },
       }).read({ providerId: 'codex', nativeSessionId: CODEX_ID, projectFolder: project, ...extra })
     },
@@ -677,6 +694,30 @@ describe('codex history', () => {
     expect(collected).toHaveLength(130)
     expect(collected[0]!.content).toBe('问 0')
     expect(new Set(collected.map((message) => message.messageId)).size).toBe(130)
+  })
+
+  it.each([[undefined, 'trusted-only', false], ['same-user', 'same-user', true]])('follows the execution mode %s when finding and starting the tool', async (windowsExecutionMode, mode, inherits) => {
+    const codex = fakeCodex([codexTurn('u1', [codexSaid('你好')])])
+    codex.options = { windowsExecutionMode, resolveCommand: undefined, env: { PATH: process.env.PATH, NODE_OPTIONS: '--require /planted.js' } }
+    executableModes.length = 0
+    expect(await codex.read()).toMatchObject({ ok: true })
+    expect(executableModes).toEqual([mode])
+    expect('NODE_OPTIONS' in codex.env[0]!).toBe(inherits)
+  })
+
+  it('stops a tool that is still starting when the caller gives up', async () => {
+    const codex = fakeCodex([])
+    const controller = new AbortController()
+    codex.reply = () => {
+      controller.abort()
+      return new Promise(() => undefined)
+    }
+    codex.options = { timeoutMs: 60_000 }
+    const started = Date.now()
+    codex.silent = true
+    expect(await codex.read({ signal: controller.signal })).toEqual(READ_FAILED)
+    expect(Date.now() - started).toBeLessThan(20_000)
+    expect(codex.methods).toEqual(['initialize'])
   })
 
   it('marks turns with items it does not know as incomplete', async () => {
@@ -788,6 +829,39 @@ describe('tool folders moved to another disk', () => {
     expect(stripVerbatimPrefix('\\\\?\\D:\\codex\\a.jsonl')).toBe('D:\\codex\\a.jsonl')
     expect(stripVerbatimPrefix('\\\\?\\UNC\\server\\a')).toBe('\\\\?\\UNC\\server\\a')
     expect(stripVerbatimPrefix('/work/a')).toBe('/work/a')
+  })
+})
+
+describe('project folders that are gone', () => {
+  it('still reads all three when the project folder was deleted', async () => {
+    writeClaude([said('你好'), answered('在的。')])
+    writeDeepSeek(Buffer.concat(toFrames([dshHeader(), ...dshTurn(1, [dshSaid('你好'), dshAnswered({ type: 'text', text: '在的。' })])])))
+    const codex = fakeCodex([codexTurn('u1', [codexSaid('你好')])])
+    fs.rmSync(project, { recursive: true })
+    for (const projectFolder of [project, `${project}${path.sep}`]) {
+      expect(await readClaude({ projectFolder })).toMatchObject({ ok: true })
+      expect(await readDeepSeek('state', { projectFolder })).toMatchObject({ ok: true })
+      expect(await codex.read({ projectFolder })).toMatchObject({ ok: true })
+    }
+    const other = { projectFolder: `${project}-2` }
+    expect(await readClaude(other)).toEqual(READ_FAILED)
+    expect(await readDeepSeek('state', other)).toEqual(READ_FAILED)
+    expect(await codex.read(other)).toEqual(READ_FAILED)
+  })
+
+  it.runIf(process.platform === 'win32')('ignores letter case and the verbatim prefix on Windows', async () => {
+    writeClaude([said('你好', { cwd: `\\\\?\\${project.toUpperCase()}` }), answered('在的。')])
+    fs.rmSync(project, { recursive: true })
+    expect(await readClaude()).toMatchObject({ ok: true })
+  })
+
+  it('treats files as part of the project when it was opened through a link', async () => {
+    const link = path.join(root, 'shortcut')
+    fs.symlinkSync(project, link, 'junction')
+    writeClaude([said('读一下'), called('c1', 'Read', { file_path: path.join(project, 'src', 'a.ts') }), returned('c1', 'x'), answered('好了。')])
+    const result = await readClaude({ projectFolder: link })
+    if (!result.ok) throw new Error(result.error.code)
+    expect(result.data.messages[1]!.activity).toMatchObject({ fileNames: ['src/a.ts'] })
   })
 })
 

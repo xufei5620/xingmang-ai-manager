@@ -10,6 +10,7 @@ import { NATIVE_CHAT_CUSTOMER_MESSAGES, NativeChatAdapterError } from '../types'
 const HISTORY_FILE_LABEL = '对话记录'
 const LINES_PER_SLICE = 500
 const LINE_FEED = 0x0a
+const CHANGED_READ_RETRY_DELAYS_MS = [100, 400]
 
 /** reason 只进主进程日志，不给客户看，也不许带路径和对话内容。 */
 export function historyReadFailed(reason: string): NativeChatAdapterError {
@@ -52,10 +53,18 @@ export function isInsideRecordRoot(root: string, target: string): boolean {
   return isPathInside(resolveRelocatedPath(root), resolveRelocatedPath(target))
 }
 
-/** 项目文件夹可能已经被客户删掉了，只比位置，不要求它还在。 */
+function comparableFolder(value: string): string {
+  const resolved = path.resolve(stripVerbatimPrefix(value))
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+/**
+ * 项目文件夹可能已经删了、改了名，或者在没插上的盘里，旧对话照样要能打开：先按写法比，不要求它还在；
+ * 写法不一样再看是不是同一个位置，那就只有文件夹还在时才认得出。
+ */
 export function sameProjectFolder(recorded: unknown, requested: string): boolean {
   if (typeof recorded !== 'string' || !path.isAbsolute(recorded)) return false
-  if (sameLocalPathIdentity(recorded, requested)) return true
+  if (comparableFolder(recorded) === comparableFolder(requested) || sameLocalPathIdentity(recorded, requested)) return true
   // 工具记的是换过链接之后的真实位置（macOS 的 /tmp、搬过家的主目录），这边存的可能还是原来那个。
   try {
     return sameLocalPathIdentity(fs.realpathSync.native(recorded), fs.realpathSync.native(requested))
@@ -64,13 +73,26 @@ export function sameProjectFolder(recorded: unknown, requested: string): boolean
   }
 }
 
+/** 工具可能正好在往里写，读到一半变了就等一下再读，两次都不行才算读不到。 */
+async function readSettledFile(filePath: string, maximumBytes: number): Promise<Buffer> {
+  for (const delay of CHANGED_READ_RETRY_DELAYS_MS) {
+    try {
+      return await retryTransientRead(() => readBoundedFile(filePath, maximumBytes, HISTORY_FILE_LABEL))
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('发生变化')) throw error
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+  }
+  return await retryTransientRead(() => readBoundedFile(filePath, maximumBytes, HISTORY_FILE_LABEL))
+}
+
 export async function readHistoryFile(root: string, filePath: string, maximumBytes: number): Promise<Buffer> {
   if (!isInsideRecordRoot(root, filePath)) throw historyReadFailed('record outside of its root')
   try {
     // 从工具的目录往下逐级查：中间任何一级被换成链接，都可能把别处的文件当成对话读出来。
     assertNoReparseComponents(path.dirname(filePath), HISTORY_FILE_LABEL)
     if (fs.lstatSync(resolveRelocatedPath(filePath)).size > maximumBytes) throw historyTooLarge('record too large')
-    return await retryTransientRead(() => readBoundedFile(filePath, maximumBytes, HISTORY_FILE_LABEL))
+    return await readSettledFile(filePath, maximumBytes)
   } catch (error) {
     if (error instanceof NativeChatAdapterError) throw error
     const code = (error as NodeJS.ErrnoException).code
