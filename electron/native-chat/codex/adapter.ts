@@ -809,18 +809,12 @@ function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
   }
 }
 
-// The contents stay out of the approval: they are not what is being asked, and
-// a long patch would otherwise count as a request that cannot be read in full.
-// They are the only thing left out. Any other field must reach the service,
-// which refuses what it does not know.
+// The approval itself names no file, so it takes them from this step. The whole
+// list goes on as it is: the service refuses any field that it does not know.
 function readFileChangeTargets(item: Record<string, unknown>): unknown {
   const known = ['id', 'type', 'status', 'changes']
   if (!Array.isArray(item.changes) || Object.keys(item).some((key) => !known.includes(key))) return null
-  return item.changes.map((change) => {
-    if (!isRecord(change)) return null
-    const { diff: _contents, ...target } = change
-    return target
-  })
+  return item.changes
 }
 
 export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOptions): CodexNativeChatAdapter {

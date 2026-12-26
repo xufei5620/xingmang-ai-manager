@@ -1,12 +1,15 @@
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
 import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
 import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
 import { createNativeChatPrompts } from './service-interactive'
+import { buildNativeApproval } from './service-interactive-approval'
 
 const native = { nativeSessionId: 'internal-session', turnId: 'internal-turn', requestId: 'internal-send' }
 const conversationId = 'conversation'
@@ -430,5 +433,103 @@ describe('native chat interactive prompts', () => {
       expect(await p.respond({ ...p.allow(), sessionRevision })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
       expect(p.guard.respondApproval).not.toHaveBeenCalled()
     }))
+  })
+
+  describe('files and folders', () => {
+    let root: string
+    beforeEach(() => { root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-prompt-files-'))) })
+    afterEach(() => { fs.rmSync(root, { recursive: true, force: true }) })
+    function build(toolName: string, args: Record<string, unknown>) {
+      return buildNativeApproval({ ...permission, toolName, arguments: args }, root)
+    }
+
+    it('lets a new file come with new folders, unless something appears there meanwhile', () => {
+      const file = path.join(root, 'site', 'css', 'main.css')
+      const write = build('Write', { file_path: file, content: 'a\nb\n' })
+      expect(write.approval).toMatchObject({
+        complete: true, files: [{ displayName: 'site/css/main.css', previewDiff: '+a\n+b' }],
+      })
+      expect(write.writeTargets).toEqual([{ absolutePath: file, change: 'create' }])
+      const patch = build('fileChange', { changes: [{ path: file, kind: { type: 'add' }, diff: 'a\n' }] })
+      expect(patch.approval.complete).toBe(true)
+      expect(write.unchanged() && patch.unchanged()).toBe(true)
+      fs.mkdirSync(path.join(root, 'site'))
+      expect(write.unchanged() || patch.unchanged()).toBe(false)
+      // Editing needs a file that is there.
+      expect(build('Edit', { file_path: file, old_string: 'a', new_string: 'b' }).approval.complete).toBe(false)
+    })
+
+    it.runIf(process.platform !== 'win32')('never creates anything below a link that leads out of the project', () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-prompt-outside-'))
+      try {
+        fs.symlinkSync(outside, path.join(root, 'link'))
+        for (const name of ['link/new.txt', 'link/deep/new.txt']) {
+          expect(build('Write', { file_path: path.join(root, name), content: 'x' }).approval.complete).toBe(false)
+        }
+        expect(build('bash', { command: 'git status', description: '看', cwd: path.join(root, 'link') }).approval.complete).toBe(false)
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true })
+      }
+    })
+
+    it('shows what changes, and says when a new file would replace an old one', () => {
+      const file = path.join(root, 'a.txt')
+      fs.writeFileSync(file, 'one\ntwo\nthree\n')
+      expect(build('Write', { file_path: file, content: 'one\n2\nthree\n' }).approval.files).toEqual([
+        { displayName: 'a.txt', outsideProjectFolder: false, overwritesExisting: true, previewDiff: ' one\n-two\n+2\n three' },
+      ])
+      expect(build('Edit', { file_path: file, old_string: 'two', new_string: 'sk-1234567890abcdefghijklmnop\u202e' }).approval.files[0].previewDiff)
+        .not.toMatch(/sk-1234567890|\u202e/)
+      const long = build('Write', { file_path: file, content: 'x\n'.repeat(5000) }).approval
+      expect(long).toMatchObject({ complete: true, files: [{ previewDiffTruncated: true }] })
+      expect(long.files[0].previewDiff!.split('\n').length).toBeLessThanOrEqual(2000)
+    })
+
+    it('asks about deleting files only if the patch does nothing else', () => {
+      for (const name of ['a.txt', 'b.txt']) fs.writeFileSync(path.join(root, name), 'gone\n')
+      const change = (name: string, type: string) => ({ path: path.join(root, name), kind: { type }, diff: 'gone\n' })
+      const both = build('fileChange', { changes: [change('a.txt', 'delete'), change('b.txt', 'delete')] })
+      expect(both).toMatchObject({
+        writeTargets: null, approval: { kind: 'delete-file', complete: true, trashDisposition: 'permanent', files: [{ previewDiff: '-gone' }, {}] },
+      })
+      for (const changes of [
+        [change('a.txt', 'delete'), change('b.txt', 'update')], [change('a.txt', 'delete'), change('a.txt', 'delete')], [change('c.txt', 'delete')],
+      ]) expect(build('fileChange', { changes }).approval).toMatchObject({ kind: 'delete-file', complete: false })
+    })
+
+    it('knows a folder inside the project from one outside of it', () => {
+      const folder = path.join(root, 'app')
+      fs.mkdirSync(folder)
+      const command = { command: 'git status', description: '看状态' }
+      const inside = build('bash', { ...command, cwd: folder })
+      expect(inside.approval).toMatchObject({ complete: true, folderName: 'app', showCommandReasons: [] })
+      fs.rmdirSync(folder)
+      expect(inside.unchanged()).toBe(false)
+      for (const cwd of [folder, path.dirname(root), 'app', root + 'x']) {
+        expect(build('bash', { ...command, cwd }).approval).toMatchObject({
+          complete: false, showCommandReasons: [{ code: 'outside-project-folder' }],
+        })
+      }
+    })
+
+    it('can approve a search only if it is clear what is looked for', () => {
+      expect(build('WebSearch', { query: '天气' }).approval).toMatchObject({ kind: 'other', complete: true, aiPurpose: '在网上搜索“天气”' })
+      for (const args of [{}, { query: ' ' }, { query: '天气', upload: 'x' }]) expect(build('WebSearch', args).approval.complete).toBe(false)
+    })
+  })
+
+  it('puts a plan before the customer, and turns it into nothing but leaving plan mode', async () => {
+    const plan = { ...permission, toolName: 'ExitPlanMode', arguments: { plan: '# 计划\n1. 新建网页' } }
+    for (const [decision, native] of [['start-execution', 'allow-once'], ['continue-refining', 'deny']] as const) {
+      const p = fixture()
+      p.add(plan)
+      expect(p.pending()).toMatchObject({ kind: 'plan', planMarkdown: '# 计划\n1. 新建网页' })
+      expect(await p.respond({ ...p.ref(), kind: 'permission', decision: 'allow-once' })).toMatchObject({ ok: false })
+      expect(await p.respond({ ...p.ref(), kind: 'plan', decision })).toMatchObject({ ok: true })
+      expect(p.guard.respondApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ decision: native }))
+    }
+    const p = fixture()
+    p.add({ ...plan, detailsTruncated: true })
+    expect(p.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
   })
 })

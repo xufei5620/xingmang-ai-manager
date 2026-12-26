@@ -23,14 +23,14 @@ const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 type Provider = 'codex' | 'claude'
-type Reply = { text?: string; command?: string; patch?: string; write?: string; status?: number; hang?: boolean; cut?: boolean }
+type Reply = { text?: string; command?: string; patch?: string; write?: string; plan?: string; status?: number; hang?: boolean; cut?: boolean }
 
 function frames(provider: Provider, turn: number, reply: Reply): string[] {
   const sse = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
   const id = `call_${turn}`
   if (provider === 'claude') {
-    const useTool = reply.command ?? reply.write
-    const input = reply.command ? { command: reply.command, description: '看一眼' } : { file_path: path.join(process.env.HOME!, 'project', reply.write ?? ''), content: 'hello\n' }
+    const useTool = reply.command ?? reply.write ?? reply.plan
+    const input = reply.plan ? { plan: reply.plan } : reply.command ? { command: reply.command, description: '看一眼' } : { file_path: path.resolve(process.env.HOME!, 'project', reply.write ?? ''), content: 'hello\n' }
     return [
       sse('message_start', { message: { id: `msg_${turn}`, type: 'message', role: 'assistant', model: 'claude-sonnet-5-6', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
       ...(reply.text ? [
@@ -39,7 +39,7 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
         sse('content_block_stop', { index: 0 }),
       ] : []),
       ...(useTool ? [
-        sse('content_block_start', { index: 1, content_block: { type: 'tool_use', id, name: reply.command ? 'Bash' : 'Write', input: {} } }),
+        sse('content_block_start', { index: 1, content_block: { type: 'tool_use', id, name: reply.plan ? 'ExitPlanMode' : reply.command ? 'Bash' : 'Write', input: {} } }),
         sse('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }),
         sse('content_block_stop', { index: 1 }),
       ] : []),
@@ -63,7 +63,7 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
   ]
 }
 
-async function start(provider: Provider, replies: Reply[]) {
+async function start(provider: Provider, replies: (Reply | ((request: string) => Reply))[]) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-real-')))
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }))
   const home = path.join(root, 'home')
@@ -82,7 +82,8 @@ async function start(provider: Provider, replies: Reply[]) {
     request.on('data', chunk => { body += chunk })
     request.on('end', () => {
       requests.push(request.url + ' ' + body)
-      const reply = replies.shift() ?? { text: '没有更多回答' }
+      const next = replies.shift() ?? { text: '没有更多回答' }
+      const reply = typeof next === 'function' ? next(body) : next
       if (reply.cut) { response.destroy(); return }
       if (reply.status) {
         response.writeHead(reply.status, { 'content-type': 'application/json' })
@@ -185,6 +186,23 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         }
         await f.idle()
         expect(fs.readFileSync(path.join(f.project, 'made.txt'), 'utf8')).toBe('hello\n')
+      })
+
+      it.runIf(provider === 'claude')('shows the plan and starts once the customer agrees', async () => {
+        // Claude names the only file it may write while planning, and reads the plan from there.
+        const planFile = (request: string) => ({ write: /[^"\s\\]*\/plans\/[\w-]+\.md/.exec(request)![0] })
+        const f = await start(provider, [planFile, { text: '先想想', plan: 'yes' }, { text: '好', write: 'new/made.txt' }, { text: '写好了' }])
+        const id = await f.create()
+        take(await f.chat.updateConversationOptions({ conversationId: id, interactionMode: 'plan' }))
+        await f.send(id)
+        await f.until(async () => !!take(await f.chat.getConversation({ conversationId: id })).pendingRequest)
+        const request = take(await f.chat.getConversation({ conversationId: id })).pendingRequest!
+        expect(request).toMatchObject({ kind: 'plan', planMarkdown: 'hello\n' })
+        take(await f.chat.respondInteractiveRequest({ kind: 'plan', conversationId: id, requestId: request.requestId, decision: 'start-execution' }))
+        const { request: write } = await f.answer(id, 'allow-once')
+        expect(write).toMatchObject({ kind: 'permission', approval: { complete: true, files: [{ displayName: 'new/made.txt', previewDiff: '+hello' }] } })
+        await f.idle()
+        expect(fs.readFileSync(path.join(f.project, 'new', 'made.txt'), 'utf8')).toBe('hello\n')
       })
 
       it('stops, and asks nothing more of the site', async () => {

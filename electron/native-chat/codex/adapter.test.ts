@@ -399,7 +399,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
             method: 'item/fileChange/requestApproval', params: { itemId: 'f1', reason: null },
             notificationsBefore: [{
               method: 'item/started',
-              params: { item: { type: 'fileChange', id: 'f1', changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents' }] } },
+              params: { item: { type: 'fileChange', id: 'f1', changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents, sk-real-secret-upstream-key-999999' }] } },
             }],
           },
         ],
@@ -418,7 +418,8 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     await guard.respondApproval({ nativeSessionId, approvalId: approvals[0]!.approvalId, decision: 'deny' })
     await vi.waitFor(() => expect(approvals).toHaveLength(2))
     expect(approvals[1]).toMatchObject({ actionId: 'f1', arguments: { changes: [{ path: file, kind: { type: 'add' } }] } })
-    expect(JSON.stringify(approvals[1])).not.toContain('the contents')
+    expect(JSON.stringify(approvals[1])).toContain('the contents')
+    expect(JSON.stringify(approvals[1])).not.toContain(realKey)
     await guard.respondApproval({ nativeSessionId, approvalId: approvals[1]!.approvalId, decision: 'deny' })
     await guard.close()
   })

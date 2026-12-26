@@ -540,6 +540,8 @@ export interface ChatApprovalFileItem {
   readonly displayName: string
   readonly sizeBytes?: number
   readonly outsideProjectFolder: boolean
+  /** 工具说是新建，但这个位置已经有文件，同意以后会盖掉它。 */
+  readonly overwritesExisting?: true
   /** 与 `getFileChangeDiff` 共用同一行数与字节上限的只读改动预览；是否被截短由 `previewDiffTruncated` 标出。 */
   readonly previewDiff?: string
   readonly previewDiffTruncated?: boolean

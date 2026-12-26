@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isRecord, isStringArray } from '../input-guards'
+import { redactSecretPatterns } from '../redaction-patterns'
 import { buildNativeApproval, type NativeWriteTarget } from './service-interactive-approval'
 import type { NativeChatGuard } from './guard'
 import type {
@@ -81,6 +82,18 @@ function guardFailure(code: ChatErrorCode): Response {
     default:
       return failed('PROVIDER_RESPONSE_FAILED')
   }
+}
+
+// Told to the AI, not to the customer.
+const refinePlan = '客户想继续完善计划，先不要执行。请停下来，等客户说明要改哪里。'
+
+/** A plan that cannot be read in full is no plan to agree to. It stays an ordinary request, which can only be refused. */
+function readPlan(event: NativeChatApprovalRequestedEvent): string | null {
+  if (event.toolName !== 'ExitPlanMode' || event.server !== undefined || event.detailsTruncated || !isRecord(event.arguments)
+    || !event.allowedDecisions.includes('allow-once') || !event.allowedDecisions.includes('deny')) return null
+  const { plan } = event.arguments
+  if (typeof plan !== 'string' || !plan.trim() || plan.length > 200_000) return null
+  return redactSecretPatterns(plan).replace(/[\0-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '')
 }
 
 function plainFields(value: unknown, fields: readonly string[]): boolean {
@@ -188,7 +201,13 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     seen.add(nativeId)
     const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
     const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
-    if (event.type === 'approval-requested') {
+    const plan = event.type === 'approval-requested' ? readPlan(event) : null
+    if (event.type === 'approval-requested' && plan) {
+      queue.push({
+        ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], canDeny: true,
+        request: { ...base, kind: 'plan', planMarkdown: plan },
+      })
+    } else if (event.type === 'approval-requested') {
       const { approval, toolName, unchanged, writeTargets } = buildNativeApproval(event, options.projectPath)
       options.onWriteTargets?.(base.requestId, writeTargets)
       queue.push({
@@ -212,7 +231,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     if (!current || current.responding || closed || !options.isCurrent()) return failed('INTERACTIVE_REQUEST_EXPIRED')
     const { request, nativeSessionId, nativeId } = current
     const fields = ['conversationId', 'requestId', 'sessionRevision', 'kind']
-    if (request.kind === 'permission') fields.push('decision')
+    if (request.kind !== 'question') fields.push('decision')
     else fields.push('answers', 'unanswered', 'freeTextAnswers', 'freeTextNote')
     if (!plainFields(input, fields)) return failed('INVALID_INPUT')
     if (input.sessionRevision !== undefined && input.sessionRevision !== sessionRevision) return failed('ACCOUNT_SWITCHED')
@@ -239,6 +258,19 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
         current.responding = true
         const result = await guard.respondApproval({
           ...ref, approvalId: nativeId, decision, ...(decision === 'deny' && reason ? { reason } : {}),
+        })
+        if (!result.ok) error = guardFailure(result.error.code)
+        else if (result.data.accepted !== true || result.data.approvalId !== nativeId || result.data.decision !== decision) {
+          error = failed('PROVIDER_RESPONSE_FAILED')
+        }
+      } else if (input.kind === 'plan' && request.kind === 'plan') {
+        // Starting leaves plan mode for this turn. What the AI then does is
+        // still asked about one by one, as the chosen permission says.
+        if (input.decision !== 'start-execution' && input.decision !== 'continue-refining') return failed('INVALID_INPUT')
+        const decision = input.decision === 'start-execution' ? 'allow-once' : 'deny'
+        current.responding = true
+        const result = await guard.respondApproval({
+          ...ref, approvalId: nativeId, decision, ...(decision === 'deny' ? { reason: reason ?? refinePlan } : {}),
         })
         if (!result.ok) error = guardFailure(result.error.code)
         else if (result.data.accepted !== true || result.data.approvalId !== nativeId || result.data.decision !== decision) {

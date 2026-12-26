@@ -2,14 +2,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord, isStringArray } from '../input-guards'
 import { credentialArgumentValues, redactSecretPatterns } from '../redaction-patterns'
-import { assertSafeDataFile, findReparseComponent } from '../safe-local-data'
+import { assertSafeDataFile, findReparseComponent, localPathPresentSync } from '../safe-local-data'
 import type {
   ChatApprovalDetails,
   ChatApprovalFileItem,
   ChatApprovalKind,
   ChatApprovalShowCommandReason,
+  ChatTrashDisposition,
 } from '../ui-bridge/core/chat-contract'
 import { commandReasons } from './service-interactive-commands'
+import { createApprovalPreviews, type ApprovalPreview } from './service-interactive-preview'
 import type { NativeChatApprovalRequestedEvent } from './types'
 
 /** Full path, for the main process only. It must never reach the interface or a log. */
@@ -75,15 +77,31 @@ function networkTarget(args: Record<string, unknown>): string | undefined {
   }
 }
 
+/** Every part up to the target must be a plain folder on the same drive, reached without any link. */
+function folderIdentity(project: string, folder: string): string | null {
+  try {
+    if (findReparseComponent(folder) || fs.realpathSync.native(folder) !== folder) return null
+    const stat = fs.lstatSync(folder, { bigint: true })
+    const root = fs.lstatSync(project, { bigint: true })
+    if (!stat.isDirectory() || !root.isDirectory() || !stat.ino || !root.ino || root.dev !== stat.dev) return null
+    return [root.dev, root.ino, stat.ino].join('/')
+  } catch {
+    return null
+  }
+}
+
+// A new file may come with new folders around it. What can be proven is the
+// nearest folder that exists. Everything below it must still be missing when
+// the customer agrees, or somebody else has put something there meanwhile.
 function fileIdentity(project: string, target: string, mayCreate: boolean): string | null {
   try {
-    const parent = path.dirname(target)
-    if (findReparseComponent(parent) || fs.realpathSync.native(parent) !== parent) return null
-    const folder = fs.lstatSync(parent, { bigint: true })
-    const root = fs.lstatSync(project, { bigint: true })
-    if (!folder.isDirectory() || !root.isDirectory() || !folder.ino || !root.ino || root.dev !== folder.dev) return null
-    const prefix = [root.dev, root.ino, folder.ino].join('/')
+    let parent = path.dirname(target)
+    while (mayCreate && parent !== project && !localPathPresentSync(parent)) parent = path.dirname(parent)
+    const prefix = folderIdentity(project, parent)
+    if (!prefix) return null
+    if (parent !== path.dirname(target)) return [prefix, path.relative(parent, target)].join('/')
     if (!assertSafeDataFile(target, '申请修改的文件')) return mayCreate ? prefix : null
+    const folder = fs.lstatSync(parent, { bigint: true })
     const stat = fs.lstatSync(target, { bigint: true })
     if (!stat.isFile() || stat.nlink !== 1n || !stat.ino || stat.dev !== folder.dev
       || fs.realpathSync.native(target) !== target) return null
@@ -93,7 +111,9 @@ function fileIdentity(project: string, target: string, mayCreate: boolean): stri
   }
 }
 
-function fileScope(project: string | undefined, args: Record<string, unknown>, mayCreate: boolean): FileScope | null {
+function fileScope(
+  project: string | undefined, args: Record<string, unknown>, mayCreate: boolean, preview: (target: string) => ApprovalPreview | null,
+): FileScope | null {
   const fields = ['file_path', 'filePath', 'path'].filter(key => key in args)
   if (fields.length !== 1 || !project || !path.isAbsolute(project) || path.resolve(project) !== project
     || project === path.parse(project).root || /^[\\/]{2}/.test(project)) return null
@@ -110,12 +130,25 @@ function fileScope(project: string | undefined, args: Record<string, unknown>, m
     || path.join(project, relative) !== target) return null
   const proof = fileIdentity(project, target, mayCreate)
   if (!proof) return null
+  // Whatever the tool calls it, adding a file that exists replaces it.
+  const exists = localPathPresentSync(target)
   return {
-    item: { displayName: relative.split(path.sep).join('/'), outsideProjectFolder: false },
-    // Whatever the tool calls it, adding a file that exists replaces it.
-    target: { absolutePath: target, change: fs.existsSync(target) ? 'modify' : 'create' },
+    item: {
+      displayName: relative.split(path.sep).join('/'), outsideProjectFolder: false,
+      ...(exists && mayCreate ? { overwritesExisting: true as const } : {}), ...preview(target),
+    },
+    target: { absolutePath: target, change: exists ? 'modify' : 'create' },
     unchanged: () => fileIdentity(project, target, mayCreate) === proof,
   }
+}
+
+/** A command may run in a folder inside the project, which is not outside of it. */
+function subfolder(project: string | undefined, folder: unknown): { name: string; unchanged: () => boolean } | null {
+  if (!project || !visible(folder, 4096) || !path.isAbsolute(folder) || path.resolve(folder) !== folder) return null
+  const relative = path.relative(project, folder)
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null
+  const proof = folderIdentity(project, folder)
+  return proof ? { name: relative.split(path.sep).join('/'), unchanged: () => folderIdentity(project, folder) === proof } : null
 }
 
 function knownFields(value: Record<string, unknown>, allowed: readonly string[]): boolean {
@@ -123,21 +156,33 @@ function knownFields(value: Record<string, unknown>, allowed: readonly string[])
 }
 
 // Codex asks about a whole patch, naming its files in the step it belongs to.
-// One file that cannot be confirmed makes the entire request unconfirmed.
-function patchScopes(project: string | undefined, changes: unknown): FileScope[] | null {
+// One file that cannot be confirmed makes the entire request unconfirmed. A
+// patch that deletes some files and edits others does not fit on one card.
+function patchScopes(project: string | undefined, changes: unknown, deleting: boolean): FileScope[] | null {
   if (!Array.isArray(changes) || !changes.length || changes.length > 64) return null
+  const previews = createApprovalPreviews()
   const scopes: FileScope[] = []
   for (const change of changes) {
     // A field we do not know may widen the change. Never ask about half of it.
-    if (!isRecord(change) || !isRecord(change.kind) || !knownFields(change, ['path', 'kind'])
+    if (!isRecord(change) || !isRecord(change.kind) || !knownFields(change, ['path', 'kind', 'diff'])
       || !knownFields(change.kind, ['type', 'move_path']) || change.kind.move_path != null) return null
     const { type } = change.kind
-    if (type !== 'add' && type !== 'update') return null
-    const scope = fileScope(project, { path: change.path }, type === 'add')
+    if (deleting ? type !== 'delete' : type !== 'add' && type !== 'update') return null
+    const scope = fileScope(project, { path: change.path }, type === 'add', target => previews.patch(type, change.diff, target))
     if (!scope) return null
     scopes.push(scope)
   }
-  return scopes
+  return new Set(scopes.map(scope => scope.target.absolutePath)).size === scopes.length ? scopes : null
+}
+
+/** The contents are shown to the customer, not taken as proof of what will be written. */
+function withoutContents(args: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(args.changes)) return args
+  return { ...args, changes: args.changes.map(change => {
+    if (!isRecord(change)) return change
+    const { diff: _contents, ...target } = change
+    return target
+  }) }
 }
 
 function commandText(value: unknown): string | undefined {
@@ -172,6 +217,8 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   let scopes: FileScope[] | null = null
   let aiPurpose: string | undefined
   let showCommandReasons: ChatApprovalShowCommandReason[] = []
+  let trashDisposition: ChatTrashDisposition = 'unknown'
+  let workFolder: { name: string; unchanged: () => boolean } | null = null
 
   // Tool summaries are prose, never evidence of a target. Refuse broad grants,
   // mixed scopes and connector calls that only look like a built-in tool.
@@ -184,7 +231,8 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     if (command && visible(purpose) && purpose !== command) aiPurpose = purpose
     showCommandReasons = commandReasons(command ?? '', aiPurpose)
     if (args.dangerouslyDisableSandbox === true) showCommandReasons.push({ code: 'requires-elevation' })
-    if (args.cwd != null && (!projectPath || args.cwd !== projectPath)) showCommandReasons.push({ code: 'outside-project-folder' })
+    if (args.cwd != null && args.cwd !== projectPath) workFolder = subfolder(projectPath, args.cwd)
+    if (args.cwd != null && args.cwd !== projectPath && !workFolder) showCommandReasons.push({ code: 'outside-project-folder' })
     if (showCommandReasons.some(r => r.code === 'ambiguous-delete')) kind = 'ambiguous-delete'
     if (args.networkApprovalContext != null) {
       kind = 'network'
@@ -200,28 +248,35 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   } else if (['edit', 'edit_file', 'write', 'write_file', 'filechange', 'delete', 'delete_file'].includes(name)) {
     kind = name.startsWith('delete') ? 'delete-file' : 'edit-file'
     if (name === 'filechange' && args.changes != null) {
-      if (Array.isArray(args.changes) && args.changes.some(change => isRecord(change) && isRecord(change.kind) && change.kind.type === 'delete')) {
-        kind = 'delete-file'
-      }
-      if (onlyFields(args, [...commonFields, 'changes', 'startedAtMs'])) scopes = patchScopes(projectPath, args.changes)
+      const deleting = Array.isArray(args.changes) && args.changes.some(change => isRecord(change) && isRecord(change.kind) && change.kind.type === 'delete')
+      if (deleting) kind = 'delete-file'
+      if (onlyFields(args, [...commonFields, 'changes', 'startedAtMs'])) scopes = patchScopes(projectPath, args.changes, deleting)
+      if (deleting && scopes) trashDisposition = 'permanent'
     } else if (onlyFields(args, fileFields)) {
-      const scope = fileScope(projectPath, args, name === 'write' || name === 'write_file')
+      const writes = name === 'write' || name === 'write_file'
+      const scope = fileScope(projectPath, args, writes, target => createApprovalPreviews().edit(args, writes, target))
       scopes = scope && [scope]
     }
     complete = !!scopes
+  } else if (name === 'websearch') {
+    // A search names no site. What it looks for is all there is to agree to.
+    if (onlyFields(args, [...commonFields, 'query', 'allowed_domains', 'blocked_domains']) && visible(args.query, 1000)) {
+      aiPurpose = `在网上搜索“${args.query}”`
+    }
+    complete = !!aiPurpose
   } else if (['webfetch', 'web_fetch', 'network', 'fetch'].includes(name)) {
     kind = 'network'
     if (onlyFields(args, networkFields)) networkHost = networkTarget(args)
     complete = !!networkHost
   }
 
-  complete = complete && !event.detailsTruncated && completeDetails(args) && event.allowedDecisions.includes('allow-once')
+  complete = complete && !event.detailsTruncated && completeDetails(withoutContents(args)) && event.allowedDecisions.includes('allow-once')
   return {
     toolName, writeTargets: complete && kind === 'edit-file' && scopes ? scopes.map(scope => scope.target) : null,
-    unchanged: () => (scopes ?? []).every(scope => scope.unchanged()),
+    unchanged: () => (scopes ?? []).every(scope => scope.unchanged()) && (workFolder?.unchanged() ?? true),
     approval: {
-      kind, files: (scopes ?? []).map(scope => scope.item), trashDisposition: 'unknown',
-      ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(aiPurpose ? { aiPurpose } : {}),
+      kind, files: (scopes ?? []).map(scope => scope.item), trashDisposition,
+      ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(workFolder ? { folderName: workFolder.name } : {}), ...(aiPurpose ? { aiPurpose } : {}),
       showCommandReasons, queuePosition: 1, queueTotal: 1, complete,
     },
   }
