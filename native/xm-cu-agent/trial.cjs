@@ -25,6 +25,11 @@ async function until(read, ms, what) {
   throw new Error(`等了 ${ms / 1000} 秒：${what}`)
 }
 
+/** 等到不满一毫秒的地方。叫停要停在两下按键中间，差一毫秒就错过了。 */
+async function pauseExactly(ms) {
+  for (const began = performance.now(); performance.now() - began < ms;) await new Promise((resolve) => { setImmediate(resolve) })
+}
+
 function check(condition, message) {
   if (!condition) throw new Error(message)
 }
@@ -32,8 +37,9 @@ function check(condition, message) {
 /**
  * 一样样试过去，一样不对接着试下一样，给回有没有全对。
  * `ask` 请旁边的人动一下手，没有人就给 `false`，那几样记成没试。
+ * `launch` 起助手时，操作的那种要带上 `--tell-presses`，错误输出接成管道：叫停停在哪一下，只有助手自己数得出来。
  */
-async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openNotepad, closeNotepad, savePicture, ask, say }) {
+async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openNotepad, closeNotepad, savePicture, ask, say, stopRounds = 300, killRounds = 30 }) {
   const marker = `xm-trial-${randomBytes(4).toString('hex')}`
   const seen = { inputs: [], losses: [] }
   const children = []
@@ -43,7 +49,9 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
   async function step(name, run) {
     try {
       const note = await run()
-      say(`[${note === false ? '没试' : '好'}] ${name}${typeof note === 'string' ? `：${note}` : ''}`)
+      const untried = note === false || note?.untried
+      const detail = typeof note === 'string' ? note : note?.untried
+      say(`[${untried ? '没试' : '好'}] ${name}${detail ? `：${detail}` : ''}`)
       return true
     } catch (error) {
       failed += 1
@@ -86,8 +94,22 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
     }
   }
 
-  async function operate(target) {
-    const agent = await start('operate')
+  /** 助手每送一次，就在错误输出里说一声放过去了几下“按下”。 */
+  function readPresses(child) {
+    const told = []
+    let rest = ''
+    child.stderr?.on('data', (chunk) => {
+      const lines = (rest + chunk).split('\n')
+      rest = lines.pop()
+      for (const line of lines) {
+        const [, pressed, presses] = /^pressed (\d+)\/(\d+)$/.exec(line.trim()) ?? []
+        if (presses) told.push({ pressed: Number(pressed), presses: Number(presses) })
+      }
+    })
+    return told
+  }
+
+  function drive(agent, target) {
     const request = (op, params) => agent.request({ op, target, params })
     const observe = (at = null) => request('observe', { at })
     const tree = () => request('inspect_tree', { maxNodes: 800, maxDepth: 40 })
@@ -97,6 +119,20 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       check(control, `没有读到${roles.join('、')}`)
       return { control, at: { snapshotId, ref: control.ref }, expect: { role: control.role, name: control.name } }
     }
+    /** 看好光标在哪，给回真正去按的那一步。 */
+    async function prepareKeys(keys) {
+      await tree()
+      const { focused } = await observe()
+      return () => request('hotkey', { keys, expect: focused && { role: focused.role, name: focused.name }, confirmed: null }).then(() => 'done', (error) => error.code)
+    }
+    const press = async (keys) => (await prepareKeys(keys))()
+    return { request, observe, tree, find, prepareKeys, press }
+  }
+
+  async function operate(target) {
+    const agent = await start('operate')
+    const told = readPresses(children.at(-1))
+    const { request, observe, tree, find, prepareKeys, press } = drive(agent, target)
 
     await step('最小化着也放得回来，不会藏没了', async () => {
       if (!await ask('把那个记事本最小化')) return false
@@ -161,27 +197,37 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       check(took < 100, `停下来花了 ${took} 毫秒`)
       return `停下来花了 ${took} 毫秒，最后写到 ${right.slice(-8)}`
     })
-    await step('按组合键时叫停，Ctrl 不会一直按着', async () => {
-      // 这里只看键，不让旁边的人碰一下鼠标就停。
-      await request('begin', { pauseOnInput: false })
-      const press = async (keys) => {
-        await tree()
-        const { focused } = await observe()
-        return request('hotkey', { keys, expect: focused && { role: focused.role, name: focused.name }, confirmed: null }).then(() => 'done', (error) => error.code)
-      }
-      let cut = 0
-      for (let round = 0; round < 30; round += 1) {
-        await tree()
-        const { focused } = await observe()
-        const pressing = request('hotkey', { keys: 'ctrl+a', expect: focused && { role: focused.role, name: focused.name }, confirmed: null }).then(() => 'done', (error) => error.code)
-        await pause(round * 2)
+    await step('按 Ctrl+A 按到一半叫停，Ctrl 不会一直按着', async () => {
+      const places = { 还没走到按键: 0, '走到了，一下没按': 0, '按下 Ctrl、没按 A': 0, 两下都按了: 0, 数不出来: 0 }
+      const middle = '按下 Ctrl、没按 A'
+      // 围着“刚好在按”的那一刻来回挪：停早了就晚一点，停晚了就早一点，越挪越细。
+      let [wait, move, early] = [0, 8, true]
+      let rounds = 0
+      for (; rounds < stopRounds && places[middle] < 5; rounds += 1) {
+        // 这里只看键，不让旁边的人碰一下鼠标就停。做满 200 步助手会停下来等主进程再说一次开始。
+        if (rounds % 80 === 0) await request('begin', { pauseOnInput: false })
+        const pressKeys = await prepareKeys('ctrl+a')
+        told.length = 0
+        const pressing = pressKeys()
+        await pauseExactly(wait)
         await agent.abort()
-        if (await pressing === 'aborted') cut += 1
-        // 有 Ctrl、Shift 按着的时候，助手自己就不肯再按。
+        const answer = await pressing
+        // Ctrl、Shift、鼠标左右键有一个按着的时候，助手自己就不肯再按。
         const after = await press('end')
-        check(after === 'done', `第 ${round + 1} 次以后再按别的键：${after}`)
+        check(after === 'done', `第 ${rounds + 1} 次以后再按别的键：${after}`)
+        // 后面那个 End 只有一下，等它也说了，前面那一次的就到齐了。
+        const complete = await until(() => told.some(({ presses }) => presses === 1), 1_000, '').catch(() => false)
+        const sent = told.find(({ presses }) => presses === 2)
+        const place = !complete ? '数不出来' : !sent ? '还没走到按键' : ['走到了，一下没按', middle, '两下都按了'][sent.pressed]
+        check(sent?.pressed === 2 || answer === 'aborted', `第 ${rounds + 1} 次停在“${place}”，回的却是：${answer}`)
+        places[place] += 1
+        const tooEarly = !sent || sent.pressed === 0
+        if (tooEarly !== early) move = Math.max(move / 2, 0.05)
+        early = tooEarly
+        wait = Math.max(0, wait + (tooEarly ? move : -move))
       }
-      return `30 次里有 ${cut} 次赶在按完之前`
+      const counts = `${rounds} 次里：${Object.entries(places).filter(([, count]) => count).map(([place, count]) => `${place} ${count}`).join('，')}`
+      return places[middle] ? counts : { untried: `${counts}。一次都没停在两下中间，不算验过` }
     })
     await step('一边晃鼠标一边点 200 下，不会点到别处', async () => {
       if (!await ask('一直轻轻晃鼠标，晃到说“停”为止')) return false
@@ -219,9 +265,54 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
     await agent.close()
   }
 
+  /** 助手被强行结束时，自己什么都来不及做。换一个新的来看有没有键还按着。一次只留一个：两个会互相吞掉对方的按键。 */
+  async function killHalfway(target) {
+    await step('按到一半强行结束助手，Ctrl、Shift、鼠标左键都不会一直按着', async () => {
+      const kinds = ['ctrl+a', 'shift+end', '点一下']
+      for (let round = 0; round < killRounds; round += 1) {
+        const kind = kinds[round % kinds.length]
+        const victim = await start('operate')
+        const child = children.at(-1)
+        const { request, find, prepareKeys } = drive(victim, target)
+        await request('begin', { pauseOnInput: false })
+        const prepare = async () => {
+          if (kind !== '点一下') return prepareKeys(kind)
+          const { at, expect } = await find(['document'])
+          return () => request('click', { at, count: 1, expect, confirmed: null }).then(() => 'done', (error) => error.code)
+        }
+        // 先完整做一遍，量出要多久，再围着快做完的那一段下手。
+        const act = await prepare()
+        const began = performance.now()
+        check(await act() === 'done', `第 ${round + 1} 次，${kind} 本来就做不成`)
+        const took = performance.now() - began
+        const again = await prepare()
+        const acting = again()
+        await pauseExactly(took * (0.6 + 0.5 * round / killRounds))
+        child.kill('SIGKILL')
+        await acting
+        await until(() => child.exitCode !== null || child.signalCode !== null, 2_000, '强行结束以后它还在')
+        await victim.close()
+
+        const next = await start('operate')
+        try {
+          const { request: ask, press } = drive(next, target)
+          await ask('begin', { pauseOnInput: false })
+          const after = await press('end')
+          check(after === 'done', after === 'customer_input' ? `第 ${round + 1} 次（${kind}）以后，有键或者鼠标键一直按着。每个都按一下再放开` : `第 ${round + 1} 次（${kind}）以后再按别的键：${after}`)
+        } finally {
+          await next.close()
+        }
+      }
+      return `${killRounds} 次都没有。停在哪一下数不出来，人再按一下字母键、动一下鼠标看看`
+    })
+  }
+
   let target = null
   await step('只看：认出自己开的记事本，里面没有网页', async () => { target = await findOwn() })
-  if (target) await operate(target)
+  if (target) {
+    await operate(target)
+    await killHalfway(target)
+  }
   await step('管道一断，助手自己就退', async () => {
     const agent = await start('operate')
     const child = children.at(-1)
@@ -249,7 +340,7 @@ async function main([program, permission, pictureOption, pictureFile]) {
   try {
     const passed = await runTrial({
       startAgentProcess, buildProgramIdentity,
-      launch: (mode) => spawn(path.resolve(program), mode === 'operate' ? ['--operate'] : [], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, cwd: path.dirname(path.resolve(program)) }),
+      launch: (mode) => spawn(path.resolve(program), mode === 'operate' ? ['--operate', '--tell-presses'] : [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: path.dirname(path.resolve(program)) }),
       openNotepad(marker) {
         const file = path.join(folder, `${marker}.txt`)
         writeFileSync(file, marker)

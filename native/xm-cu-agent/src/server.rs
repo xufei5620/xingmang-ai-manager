@@ -97,13 +97,14 @@ impl<W: Write> Outbox<W> {
         written.is_ok()
     }
 
-    fn take(&self, seq: Option<u64>) -> Option<(u64, String)> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        if seq.is_some() && waiting.as_ref().map(|(waiting, _)| *waiting) != seq { None } else { waiting.take() }
+    fn take(&self) -> Option<(u64, String)> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// 写完才放手：刚好这时叫停的，要等这一句出去了才说“停好了”。反过来主进程就认不出这一句是答谁的，只能当助手坏了。
     fn answer(&self, seq: u64, answer: &Result<Payload, Failure>) {
-        if let Some((seq, id)) = self.take(Some(seq)) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((seq, id)) = waiting.take_if(|(waiting, _)| *waiting == seq) {
             self.write(&protocol::encode_answer(seq, &id, answer));
         }
     }
@@ -206,7 +207,7 @@ fn listen<W: Write>(mut input: impl BufRead, outbox: &Outbox<W>, gate: &Gate, wo
                 return Ending::Malformed;
             }
             // 先停手，再回话：回了“停好了”，就一下也不会再有。
-            if let Some((seq, id)) = outbox.take(None) {
+            if let Some((seq, id)) = outbox.take() {
                 gate.cancel(seq);
                 outbox.write(&protocol::encode_answer(seq, &id, &Err(Failure::Aborted)));
             }

@@ -167,6 +167,45 @@ fn stops_within_a_tenth_of_a_second_and_goes_on_afterwards() {
 }
 
 #[test]
+fn tells_that_it_has_stopped_only_after_the_answer_of_what_was_just_done() {
+    let line = start();
+    line.ask(1, "hello", None, json!({ "protocol": 1, "hostProcessId": 77 }));
+    line.hear();
+    // Stopped at just the moment it is done, over and over, a little earlier and a little later.
+    for round in 0..4_000_u64 {
+        let seq = 2 + round * 2;
+        line.ask(seq, "observe", Some(target()), json!({ "at": null }));
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_nanos(round % 200 * 500) {
+            std::hint::spin_loop();
+        }
+        line.ask(seq + 1, "abort", None, json!({}));
+        assert_eq!((line.hear()["seq"].as_u64(), line.hear()["seq"].as_u64()), (Some(seq), Some(seq + 1)), "{round}");
+    }
+}
+
+#[test]
+fn never_answers_the_next_one_with_what_was_stopped() {
+    let line = start();
+    line.begin();
+    let mut slow = true;
+    line.shared.before(move |what, _| {
+        // Only the first one takes its time, long after it was stopped.
+        if slow && what == "window" {
+            slow = false;
+            thread::sleep(Duration::from_millis(80));
+        }
+    });
+    line.ask(4, "observe", Some(target()), json!({ "at": null }));
+    thread::sleep(Duration::from_millis(20));
+    line.ask(5, "abort", None, json!({}));
+    line.ask(6, "inspect_tree", Some(target()), json!({ "maxNodes": 800, "maxDepth": 40 }));
+    let told: Vec<Value> = (0..3).map(|_| line.hear()).collect();
+    let told: Vec<_> = told.iter().map(|message| (message["seq"].as_u64().unwrap(), message["payload"]["kind"].as_str())).collect();
+    assert_eq!(told, [(4, None), (5, Some("ack")), (6, Some("tree"))]);
+}
+
+#[test]
 fn ends_when_the_other_side_is_gone_and_lets_go_of_everything() {
     let mut line = start();
     let at = line.begin();

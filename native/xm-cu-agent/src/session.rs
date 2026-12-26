@@ -27,6 +27,8 @@ const MAX_WALK_MS: u64 = 6_000;
 const MAX_DIALOG_ELEMENTS: usize = 200;
 /// 从鼠标下面那个往外找这么几层，看是不是在下拉框、数字框里面。
 const MAX_AROUND: usize = 4;
+/// 从落点往外一层层找到目标，最多这么多层。再多就是看不清，不点。
+const MAX_LAYERS: usize = 12;
 
 struct Tree<Node> {
     id: String,
@@ -164,13 +166,61 @@ fn check_inside(role: Role) -> Result<(), Failure> {
     }
 }
 
-/// 有的软件拿一段字、一张图当按钮，种类上看不出来，就看它写着什么：写着付款、删除、提交的，照它自己问。
-/// 不认得的字不算：一行里、一个按钮上本来就有字，目标已经判过一遍了。
-fn check_inside_name(inside: &Control, confirmed: Option<Confirmation>) -> Result<(), Failure> {
-    match rules::classify(&Act::Click { control: Some(inside), count: 1, dialog: None }) {
-        Risk::Confirm(Confirmation::Unrecognized) => Ok(()),
-        risk => rules::check_confirmation(risk, confirmed),
+/// 为什么要点那里：办那件事（连同客户点头点的是哪一种），还是只为了把光标放进去。
+#[derive(Clone, Copy)]
+enum Purpose {
+    Press(Option<Confirmation>),
+    Write,
+}
+
+/// 落点和目标之间的一层：按下去先到它那里，所以它自己也要过一遍。`lowest` 是最里面、真正落到的那一层。
+fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool, purpose: Purpose) -> Result<(), Failure> {
+    check_inside(layer.role)?;
+    let row = is_row(target.role);
+    let confirmed = match purpose {
+        // 输入框里的字是填的内容，写着什么都不是按钮。格子不一样，里面可能真有一个按钮。
+        Purpose::Write if layer.role == Role::Text && !row => return Ok(()),
+        Purpose::Write => None,
+        // 按钮上的字就是它自己的名字，连着弹窗那句话已经判过一遍，不再单独判。差一个字都不算。
+        // 目标是自己画的一整块，或者是一行数据时，它的名字不一定判过，照样判。
+        Purpose::Press(_) if layer.name == target.name && !is_drawn(target.role) && !row => return Ok(()),
+        Purpose::Press(confirmed) => confirmed,
+    };
+    // 有的软件拿一段字、一张图、自己画的一块当按钮，种类上看不出来，就看它写着什么：写着付款、删除、提交的，照它自己问。
+    // 不认得的字不算：一行里、一个按钮上本来就有字，目标已经判过一遍了。
+    let mut shown = describe(layer, String::new(), 0);
+    if is_drawn(layer.role) {
+        shown.role = Role::Text;
     }
+    let risk = rules::classify(&Act::Click { control: Some(&shown), count: 1, dialog: None });
+    if risk != Risk::Confirm(Confirmation::Unrecognized) {
+        rules::check_confirmation(risk, confirmed)?;
+    }
+    // 一行、一格里面的图、自己画的块、图标字，多半是给这一行用的小按钮，办什么事又说不出来。跟这一行同名的图就是这一行的样子。
+    let unclear = match layer.role {
+        Role::Image => layer.name != target.name,
+        Role::Custom => true,
+        // 装着字的框框到处都有；正好落在它身上，那里就什么字都没有。
+        Role::Container => lowest,
+        Role::Text => is_glyph(&layer.name),
+        _ => false,
+    };
+    if row && unclear { Err(Failure::TargetCovered) } else { Ok(()) }
+}
+
+fn is_row(role: Role) -> bool {
+    matches!(role, Role::ListItem | Role::DataItem | Role::TreeItem | Role::Cell)
+}
+
+/// 一整块画出来的，种类说明不了它是什么。
+fn is_drawn(role: Role) -> bool {
+    matches!(role, Role::Custom | Role::Container)
+}
+
+/// 只有符号，一个字、一个数都没有。空着的、拿横线占着位置的格子不算。
+fn is_glyph(name: &str) -> bool {
+    let mut marks = name.chars().filter(|mark| !mark.is_whitespace() && !"-–—/_".contains(*mark)).peekable();
+    marks.peek().is_some() && marks.all(|mark| !mark.is_alphanumeric())
 }
 
 /// 闸门里的最后一眼，只看几样快的：没锁屏、还在最前面、没有冒出小窗口、窗口没有挪、位置上面还是它、光标还在原来那里。
@@ -540,30 +590,64 @@ impl<D: Desktop> Operator<D> {
         gate.send(seq, events, || last_look(desktop, target, last))
     }
 
-    /// 核完了，弹窗里的字也读完了，再读一遍那个位置上现在是什么。跟核的不一样就不动。
-    /// 给回来的第二样是目标里面的另一个东西：位置在目标身上，点下去先到它那里。
-    fn check_landing(&mut self, aimed: &Aimed<D::Node>, control: Option<&Element<D::Node>>) -> Result<Landing<D::Node>, Failure> {
+    /// 核完了，弹窗里的字也读完了，再读一遍那个位置上现在是什么。跟核的不一样就不动，一样就给回要点哪。
+    fn check_landing(&mut self, aimed: &Aimed<D::Node>, control: Option<&Element<D::Node>>, purpose: Purpose) -> Result<(i32, i32), Failure> {
         let point = aimed.point.ok_or(Failure::OutsideWindow)?;
         let landed = self.desktop.element_at(point.0, point.1);
         // 照图点、那个位置上什么都读不出来的：客户点过头，现在也还得读不出来。
         let Some(control) = control else {
             return match (aimed.named, landed) {
                 (true, _) => Err(Failure::ControlGone),
-                (false, None) => Ok(Landing { point, inside: None }),
+                (false, None) => Ok(point),
                 (false, Some(_)) => Err(Failure::ControlChanged),
             };
         };
         let Some(landed) = landed else { return Err(if aimed.named { Failure::TargetCovered } else { Failure::ControlChanged }) };
-        if aimed.named && !self.desktop.same(&landed.node, &control.node) {
-            // 同一个窗口里也会互相盖着：那个位置上现在是别的控件，点下去就点到别的上面了。
-            if !self.desktop.within(&landed.node, &control.node) {
-                return Err(Failure::TargetCovered);
-            }
-            check_inside(landed.role)?;
-            let now = self.desktop.refresh(&control.node).ok_or(Failure::ControlGone)?;
-            return check_same(&now, control).map(|()| Landing { point, inside: Some(landed) });
+        if !aimed.named || self.desktop.same(&landed.node, &control.node) {
+            return check_same(&landed, control).map(|()| point);
         }
-        check_same(&landed, control).map(|()| Landing { point, inside: None })
+        // 同一个窗口里也会互相盖着：往外找不到目标的，那个位置上就是别的控件，点下去就点到别的上面了。
+        let layers = self.layers_up_to(landed, control).ok_or(Failure::TargetCovered)?;
+        for (depth, layer) in layers.iter().enumerate() {
+            check_layer(layer, control, depth == 0, purpose)?;
+        }
+        let now = self.desktop.refresh(&control.node).ok_or(Failure::ControlGone)?;
+        check_same(&now, control).map(|()| point)
+    }
+
+    /// 从落点往外，到目标为止的每一层，目标自己不在里面。中间有一层读不出来、层数太多，都给 `None`。
+    fn layers_up_to(&mut self, landed: Element<D::Node>, target: &Element<D::Node>) -> Option<Vec<Element<D::Node>>> {
+        let mut layers = vec![landed];
+        while layers.len() <= MAX_LAYERS {
+            let around = self.desktop.parent(&layers.last()?.node)?;
+            if self.desktop.same(&around.node, &target.node) {
+                return Some(layers);
+            }
+            layers.push(around);
+        }
+        None
+    }
+
+    /// 要点的是按钮上的字、图时，办的是外面那个按钮的事。那个按钮要问客户、不能点的，让 AI 直接去点那个按钮：
+    /// 客户看到的得是按钮的名字，不是上面那张图的。
+    fn check_button_around(&mut self, control: &Element<D::Node>, dialog: Option<&str>, confirmed: Option<Confirmation>) -> Result<(), Failure> {
+        if check_inside(control.role).is_err() {
+            return Ok(());
+        }
+        let mut at = self.desktop.parent(&control.node);
+        for _ in 0..MAX_LAYERS {
+            let Some(around) = at else { return Ok(()) };
+            if matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link) {
+                return match rules::classify(&Act::Click { control: Some(&describe(&around, String::new(), 0)), count: 1, dialog }) {
+                    Risk::Plain | Risk::Confirm(Confirmation::Unrecognized) => Ok(()),
+                    Risk::Confirm(kind) if confirmed == Some(kind) => Ok(()),
+                    Risk::Confirm(_) => Err(Failure::NeedsConfirmation),
+                    risk => rules::check_confirmation(risk, confirmed),
+                };
+            }
+            at = self.desktop.parent(&around.node);
+        }
+        Ok(())
     }
 
     fn click(&mut self, seq: u64, target: &Target, params: &ClickParams) -> Result<Payload, Failure> {
@@ -575,12 +659,12 @@ impl<D: Desktop> Operator<D> {
         check_expected(params.expect.as_ref(), seen.control.as_ref())?;
         check_enabled(seen.control.as_ref())?;
         rules::check_confirmation(rules::classify(&Act::Click { control: seen.control.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() }), params.confirmed)?;
-        let landing = self.check_landing(&aimed, control.as_ref())?;
-        if let Some(inside) = &landing.inside {
-            check_inside_name(&describe(inside, aimed.reference.clone(), 0), params.confirmed)?;
+        if let Some(control) = &control {
+            self.check_button_around(control, seen.dialog_text.as_deref(), params.confirmed)?;
         }
+        let point = self.check_landing(&aimed, control.as_ref(), Purpose::Press(params.confirmed))?;
         self.gate.spend(seq)?;
-        self.press_at(seq, target, &Layout::of(&seen), landing.point, params.count)?;
+        self.press_at(seq, target, &Layout::of(&seen), point, params.count)?;
         self.forget();
         Ok(Payload::Ack)
     }
@@ -625,9 +709,12 @@ impl<D: Desktop> Operator<D> {
             Some(aimed) => aimed.point.ok_or(Failure::OutsideWindow)?,
             None => seen.popup.as_ref().unwrap_or(&seen.window).bounds.center(),
         };
-        // 核完以后再看这一下会转到谁身上。读不出来的不转。
-        let turned = if self.desktop.wheel_follows_pointer() { self.desktop.element_at(point.0, point.1) } else { focused };
-        if turned.is_none_or(|turned| self.changes_by_wheel(turned)) {
+        // 核完以后再看这一下会转到谁身上。客户设成跟着光标走的，有的软件不照做，所以两个都看。读不出来的不转。
+        let mut turned = vec![self.desktop.element_at(point.0, point.1)];
+        if !self.desktop.wheel_follows_pointer() {
+            turned.push(focused);
+        }
+        if turned.into_iter().any(|turned| turned.is_none_or(|turned| self.changes_by_wheel(turned))) {
             return Err(Failure::TargetCovered);
         }
         let amount = 120 * i32::from(params.amount);
@@ -644,13 +731,14 @@ impl<D: Desktop> Operator<D> {
     }
 
     /// 滚轮在它身上转，会直接把里面的值换掉：下拉框、数字框、滑块，和它们里面的字、小按钮。
+    /// 单行输入框也算：有的数字框，两个小箭头跟它并排放着，从它身上看不出来。
     /// 已经放下来的那一列不算，在那里转只是往下翻。
     fn changes_by_wheel(&mut self, element: Element<D::Node>) -> bool {
         let mut at = Some(element);
         for _ in 0..MAX_AROUND {
             match at {
-                Some(Element { role: Role::ComboBox | Role::Spinner | Role::Slider, .. }) => return true,
-                Some(Element { role: Role::Edit | Role::Text | Role::Image | Role::Button | Role::Custom, node, .. }) => at = self.desktop.parent(&node),
+                Some(Element { role: Role::ComboBox | Role::Spinner | Role::Slider | Role::Edit, .. }) => return true,
+                Some(Element { role: Role::Text | Role::Image | Role::Button | Role::Custom, node, .. }) => at = self.desktop.parent(&node),
                 _ => return false,
             }
         }
@@ -673,7 +761,7 @@ impl<D: Desktop> Operator<D> {
             return Err(Failure::LineBreak);
         }
         rules::check_confirmation(rules::classify(&Act::Type { control: Some(&control), text, replace: params.replace }), params.confirmed)?;
-        let point = self.check_landing(&aimed, Some(&element))?.point;
+        let point = self.check_landing(&aimed, Some(&element), Purpose::Write)?;
         self.gate.spend(seq)?;
         // 往下每一下都可能已经写进去一点，手里那份画面先作废。
         self.forget();
@@ -700,7 +788,7 @@ impl<D: Desktop> Operator<D> {
         if lines {
             return Err(Failure::LineBreak);
         }
-        let holder = self.take_focus(seq, target, &layout, &element, point)?;
+        let holder = self.take_focus(seq, target, &layout, &aimed, &element, point)?;
         // 在格子里打第一个字，表格会另开一个小输入框，光标跟着过去，那是正常的。
         let last = Last { layout: &layout, point: None, cursor: if is_grid(control.role) { Cursor::Anywhere } else { Cursor::Within(&holder.node) } };
         for keys in caret_keys(control.role, holder.role, text.is_empty(), params.replace) {
@@ -715,7 +803,7 @@ impl<D: Desktop> Operator<D> {
     }
 
     /// 把光标放进去，给回真正拿着光标的那个控件。放不进去就不打：打到哪里去了都不知道。
-    fn take_focus(&mut self, seq: u64, target: &Target, layout: &Layout, element: &Element<D::Node>, point: (i32, i32)) -> Result<Element<D::Node>, Failure> {
+    fn take_focus(&mut self, seq: u64, target: &Target, layout: &Layout, aimed: &Aimed<D::Node>, element: &Element<D::Node>, point: (i32, i32)) -> Result<Element<D::Node>, Failure> {
         // 格子没有“放进光标”这回事，要点一下选中它。
         let grid = is_grid(element.role);
         if !grid {
@@ -728,6 +816,8 @@ impl<D: Desktop> Operator<D> {
             if let Some(holder) = self.wait_for_focus(target, element, false) {
                 return Ok(holder);
             }
+            // 等光标的工夫里，那个位置上可能冒出来别的东西。窗口挪没挪，最后一眼里会比。
+            self.check_landing(aimed, Some(element), Purpose::Write)?;
         }
         self.press_at(seq, target, layout, point, 1)?;
         self.wait_for_focus(target, element, grid).ok_or(Failure::InputRejected)
@@ -746,12 +836,6 @@ impl<D: Desktop> Operator<D> {
         }
         None
     }
-}
-
-/// 点下去会落在哪。
-struct Landing<Node> {
-    point: (i32, i32),
-    inside: Option<Element<Node>>,
 }
 
 fn check_same<Node>(now: &Element<Node>, checked: &Element<Node>) -> Result<(), Failure> {

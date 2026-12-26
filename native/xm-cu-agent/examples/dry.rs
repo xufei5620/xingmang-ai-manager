@@ -1,9 +1,9 @@
 //! 真的那套收话、判断、回话，接一张编出来的假桌面。给主进程那边的用例起一个“真的程序”用，也可以拿来试一条条请求。
 //!
-//! `dry <假桌面.json> [--operate]`。做过的事一行一件写进假桌面文件里 `journalFile` 指的那个文件。它连不到真的鼠标键盘和屏幕：
+//! `dry <假桌面.json> [--operate [--tell-presses]]`。做过的事一行一件写进假桌面文件里 `journalFile` 指的那个文件。它连不到真的鼠标键盘和屏幕：
 //! 那些代码只在可执行文件自己的模块里。
 
-use std::io::{BufReader, stdin, stdout};
+use std::io::{BufReader, Write, stderr, stdin, stdout};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,7 +21,11 @@ fn main() -> ExitCode {
     let shared = Shared::from_file(world.into());
     let hands = operate.then(|| Box::new(FakeHands(shared.clone())) as Box<dyn Hands>);
     let began = Instant::now();
-    let gate = Arc::new(Gate::new(hands, Box::new(move || began.elapsed().as_millis() as u64)));
+    let mut gate = Gate::new(hands, Box::new(move || began.elapsed().as_millis() as u64));
+    if arguments.next().is_some_and(|more| more == "--tell-presses") {
+        gate = gate.telling(|reached| _ = writeln!(stderr(), "{reached}"));
+    }
+    let gate = Arc::new(gate);
     let watcher = Watcher::new(gate.clone());
     shared.watched_by(watcher.clone());
     let create = {

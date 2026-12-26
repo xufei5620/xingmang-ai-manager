@@ -119,6 +119,13 @@ pub enum Event {
     },
 }
 
+impl Event {
+    /// 会办成事的那一半。松开、挪动不算。
+    pub fn is_press(&self) -> bool {
+        matches!(self, Event::Button { down: true } | Event::Key { down: true, .. } | Event::Unit { down: true, .. } | Event::Wheel { .. })
+    }
+}
+
 /// 动。整个程序只有这一个地方能让鼠标键盘动起来。
 pub trait Hands: Send {
     /// 一次系统调用全部送进去。给回收下了几个，少了就是没送完。

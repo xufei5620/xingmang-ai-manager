@@ -62,8 +62,8 @@ function createDesk(change: Record<string, unknown> = {}): Desk {
   }
 }
 
-function launch(desk: Desk, mode: AgentMode): ChildProcess & { stdin: NonNullable<ChildProcess['stdin']>, stdout: NonNullable<ChildProcess['stdout']> } {
-  const child = spawn(program, [desk.file, ...(mode === 'operate' ? ['--operate'] : [])], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+function launch(desk: Desk, mode: AgentMode, more: readonly string[] = []): ChildProcess & { stdin: NonNullable<ChildProcess['stdin']>, stdout: NonNullable<ChildProcess['stdout']> } {
+  const child = spawn(program, [desk.file, ...(mode === 'operate' ? ['--operate', ...more] : [])], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
   children.push(child)
   return child
 }
@@ -237,8 +237,11 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     const closed: number[] = []
     const passed = await runTrial({
       startAgentProcess, buildProgramIdentity,
-      launch: (mode: AgentMode) => launch(desk, mode),
+      launch: (mode: AgentMode) => launch(desk, mode, ['--tell-presses']),
+      killRounds: 6,
       openNotepad: (marker: string) => desk.change({
+        // Slow keys, so that there is an in-between to stop in.
+        keyMs: 4,
         foreground: null,
         windows: [inventoryWindow({ executablePath: 'C:\\Windows\\System32\\notepad.exe', windowClass: 'Notepad', title: `${marker}.txt - 记事本`, productName: '记事本', description: '记事本' })],
         controls: [
@@ -253,8 +256,9 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     })
     expect(said.filter((line) => line.startsWith('[不对]'))).toEqual([])
     expect(passed).toBe(true)
-    expect(said.filter((line) => line.startsWith('[好]'))).toHaveLength(8)
+    expect(said.filter((line) => line.startsWith('[好]'))).toHaveLength(9)
     expect(said.filter((line) => line.startsWith('[没试]'))).toHaveLength(4)
+    expect(said.find((line) => line.includes('Ctrl 不会一直按着'))).toMatch(/^\[好\].*按下 Ctrl、没按 A 5/)
     expect(closed).toEqual([4200])
     await allGone()
   })

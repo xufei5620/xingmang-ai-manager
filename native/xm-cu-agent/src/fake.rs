@@ -80,6 +80,9 @@ pub struct World {
     /// 滚轮转的是鼠标正下面的，不是光标所在的。
     #[serde(default = "yes")]
     pub wheel_follows_pointer: bool,
+    /// 按下一个键以前等多久。真的系统快得多，这里放慢了才停得在两下中间。
+    #[serde(default)]
+    pub key_ms: u64,
     /// 窗口里属于别的进程的一块。
     #[serde(default)]
     pub guest: Option<(Rect, u32)>,
@@ -419,14 +422,18 @@ impl Hands for FakeHands {
     fn send(&mut self, events: &[Event]) -> usize {
         let mut world = self.0.enter("send");
         let taken = world.accepts.take().unwrap_or(events.len()).min(events.len());
+        let key_time = std::time::Duration::from_millis(world.key_ms);
         drop(world);
         for event in &events[..taken] {
+            if matches!(event, Event::Key { down: true, .. }) {
+                std::thread::sleep(key_time);
+            }
             // 每一下按下去之前也停一次：真的系统里，这中间也可能有别的事。
-            let mut world = if is_press(event) { self.0.enter("press") } else { self.0.lock() };
+            let mut world = if event.is_press() { self.0.enter("press") } else { self.0.lock() };
             let (x, y) = world.cursor;
             let own = match event {
                 Event::Move { .. } => Own::Move,
-                _ if !is_press(event) => Own::Release,
+                _ if !event.is_press() => Own::Release,
                 Event::Button { .. } | Event::Wheel { .. } => Own::PressAt { x, y },
                 _ => Own::Press,
             };
@@ -440,10 +447,6 @@ impl Hands for FakeHands {
     fn modifier_held(&mut self) -> bool {
         self.0.lock().modifier
     }
-}
-
-fn is_press(event: &Event) -> bool {
-    matches!(event, Event::Button { down: true } | Event::Key { down: true, .. } | Event::Unit { down: true, .. } | Event::Wheel { .. })
 }
 
 fn apply(world: &mut World, event: &Event) {

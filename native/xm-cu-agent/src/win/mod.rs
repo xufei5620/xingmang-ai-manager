@@ -10,7 +10,7 @@ mod system;
 mod trust;
 mod windows_list;
 
-use std::io::{BufReader, stdin, stdout};
+use std::io::{BufReader, Write, stderr, stdin, stdout};
 use std::os::windows::io::AsRawHandle;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -69,10 +69,12 @@ fn leave_nothing_behind() {
 
 pub fn run() -> ExitCode {
     leave_nothing_behind();
-    let mut arguments = std::env::args_os().skip(1);
-    let operate = match (arguments.next(), arguments.next()) {
-        (None, None) => false,
-        (Some(mode), None) if mode == "--operate" => true,
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let (operate, tells) = match arguments.as_slice() {
+        [] => (false, false),
+        [mode] if mode == "--operate" => (true, false),
+        // 只有测试机上的脚本这样起：每送一次，往错误输出里写一行放过去了几下。只有个数，不写按的是什么。
+        [mode, more] if mode == "--operate" && more == "--tell-presses" => (true, true),
         _ => return ExitCode::from(2),
     };
     // 不是主进程接着管道起的，就什么都不做。
@@ -90,7 +92,11 @@ pub fn run() -> ExitCode {
 
     let hands = operate.then(|| Box::new(hands::SystemHands) as Box<dyn Hands>);
     let began = Instant::now();
-    let gate = Arc::new(Gate::new(hands, Box::new(move || began.elapsed().as_millis() as u64)));
+    let mut gate = Gate::new(hands, Box::new(move || began.elapsed().as_millis() as u64));
+    if tells {
+        gate = gate.telling(|reached| _ = writeln!(stderr(), "{reached}"));
+    }
+    let gate = Arc::new(gate);
     let watcher = Watcher::new(gate.clone());
     // 读不出自己有没有管理员权限，当成有：那就只能看。
     let elevated = process::is_own_process_elevated().unwrap_or(true);

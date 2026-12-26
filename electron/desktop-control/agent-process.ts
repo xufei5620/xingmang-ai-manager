@@ -107,7 +107,7 @@ export async function startAgentProcess(options: AgentProcessOptions): Promise<A
     clearInterval(beatTimer)
     const waiting = [current, aborting]
     current = aborting = abandoned = null
-    // 直接结束，不等它自己收尾。它把按下和松开一次交给系统，结束在哪一刻都不会只剩下按着的那一半。
+    // 直接结束，不等它自己收尾。它把按下和松开一次交给系统；正好结束在中间会不会有键一直按着，还没在真机上证实。
     child.kill('SIGKILL')
     child.stdin?.destroy()
     child.stdout?.destroy()

@@ -18,6 +18,19 @@ pub const MAX_RUN_MS: u64 = 30 * 60_000;
 /// 送出去的几下，这么久还没在自己的钩子里看见，就是看不见了。
 const ECHO_WAIT: Duration = Duration::from_millis(200);
 
+/// 一次送出去的几下里，有几下“按下”真的放过去了。里面只有个数，没有按的是什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reached {
+    pub pressed: usize,
+    pub presses: usize,
+}
+
+impl std::fmt::Display for Reached {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "pressed {}/{}", self.pressed, self.presses)
+    }
+}
+
 /// 从程序开始算的毫秒数。用例里换成自己拨的。
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
@@ -47,6 +60,8 @@ pub struct Gate {
     blind: AtomicBool,
     flight: Flight,
     clock: Clock,
+    /// 测试机上的脚本要知道叫停停在哪一下，平时没有人听。
+    tell: Option<Box<dyn Fn(Reached) + Send + Sync>>,
 }
 
 /// 最近送出去的那一串。看着鼠标键盘的线程照着它认自己的那几下，所以每一样都不上锁。
@@ -58,6 +73,7 @@ struct Flight {
     has_point: AtomicBool,
     swallowed: AtomicBool,
     seen: AtomicUsize,
+    pressed: AtomicUsize,
 }
 
 impl Flight {
@@ -103,7 +119,13 @@ impl Gate {
             blind: AtomicBool::new(false),
             flight: Flight::default(),
             clock,
+            tell: None,
         }
+    }
+
+    /// 每送一次都说一声放过去了几下，叫停的、没做成的也说。
+    pub fn telling(self, tell: impl Fn(Reached) + Send + Sync + 'static) -> Gate {
+        Gate { tell: Some(Box::new(tell)), ..self }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -170,6 +192,8 @@ impl Gate {
         let through = lets_through(own, stopped, self.flight.point());
         if !through {
             self.flight.swallowed.store(true, Ordering::SeqCst);
+        } else if matches!(own, Own::Press | Own::PressAt { .. }) {
+            self.flight.pressed.fetch_add(1, Ordering::SeqCst);
         }
         // 最后才数：那边数够了就去看有没有吞掉过的。
         if own != Own::Move {
@@ -254,6 +278,15 @@ impl Gate {
 
     /// 动鼠标键盘。`guard` 是最后一眼，跟送出去之间没有别的事。
     pub fn send(&self, seq: u64, events: &[Event], guard: impl FnOnce() -> Result<(), Failure>) -> Result<(), Failure> {
+        self.flight.pressed.store(0, Ordering::SeqCst);
+        let sent = self.deliver(seq, events, guard);
+        if let Some(tell) = &self.tell {
+            tell(Reached { pressed: self.flight.pressed.load(Ordering::SeqCst), presses: events.iter().filter(|event| event.is_press()).count() });
+        }
+        sent
+    }
+
+    fn deliver(&self, seq: u64, events: &[Event], guard: impl FnOnce() -> Result<(), Failure>) -> Result<(), Failure> {
         let mut state = self.lock();
         self.check_moving(&state, seq)?;
         guard()?;
@@ -458,6 +491,38 @@ mod tests {
         assert!(!gate.is_blind());
         // What was seen of those says nothing about the next ones.
         assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::Internal));
+    }
+
+    #[test]
+    fn tells_how_far_it_came_when_somebody_listens() {
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let listener = told.clone();
+        let (gate, _, _) = create(None, false);
+        let gate = Arc::new(Arc::into_inner(gate).unwrap().telling(move |reached| listener.lock().unwrap().push(reached.to_string())));
+        gate.set_watched();
+        let hook = |own: Vec<Own>, stop_after: usize| {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(40));
+                for (index, own) in own.into_iter().enumerate() {
+                    if index == stop_after {
+                        // Not `cancel`: that one waits until this is over.
+                        gate.touch();
+                    }
+                    gate.lets_own_through(own);
+                }
+            })
+        };
+        let all = vec![Own::Press, Own::Press, Own::Release, Own::Release];
+        let watching = hook(all.clone(), 9);
+        assert_eq!(gate.send(1, &save(), || Ok(())), Ok(()));
+        watching.join().unwrap();
+        let watching = hook(all, 1);
+        assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::CustomerInput));
+        watching.join().unwrap();
+        // It did not even begin.
+        assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::CustomerInput));
+        assert_eq!(*told.lock().unwrap(), ["pressed 2/2", "pressed 1/2", "pressed 0/2"]);
     }
 
     #[test]
