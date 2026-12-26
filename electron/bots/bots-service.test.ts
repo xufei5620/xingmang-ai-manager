@@ -175,6 +175,18 @@ describe('schedule', () => {
     expect(kit.requests).toHaveLength(2)
   })
 
+  it('keeps running after the clock was wrong for a while', async () => {
+    const { companionId } = await planned()
+    kit.clock.jump('2027-12-26T10:00:00')
+    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    kit.clock.jump('2026-12-26T10:00:00')
+    await kit.clock.advance(2 * day)
+    await restart()
+    await kit.clock.advance(day)
+    const { history } = unwrap(await service.getCompanion({ companionId }))
+    expect(history.filter(({ outcome }) => outcome === 'skipped-awaiting-customer')).toHaveLength(3)
+  })
+
   it('does not run or make up anything while paused', async () => {
     const { companionId } = await planned()
     const { planId } = tidyOf(unwrap(await service.getCompanion({ companionId })))

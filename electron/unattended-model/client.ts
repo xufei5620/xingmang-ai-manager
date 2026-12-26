@@ -133,6 +133,7 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     if (!target) throw new UnattendedModelError('not-sent', 'unavailable', `当前账号暂时无法使用 ${modelFamilyName(family)}`)
     if (signal.aborted || !isCurrent()) throw new UnattendedModelError('not-sent', 'canceled', '已停止')
     let handedOver = false
+    let unsaved = false
     try {
       const answer = await options.chat.completeOnce({
         expectedUserId: account.userId,
@@ -143,7 +144,12 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
         connectionTimeoutMs: firstCharacterTimeoutMs,
         async beforeSend() {
           if (!isCurrent()) throw new Error('账号已切换')
-          await onHandedOver()
+          try {
+            await onHandedOver()
+          } catch (error) {
+            unsaved = true
+            throw error
+          }
           if (!isCurrent()) throw new Error('账号已切换')
           handedOver = true
         },
@@ -153,9 +159,10 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
       return answer
     } catch (error) {
       if (error instanceof UnattendedModelError) throw error
-      const rejected = error instanceof AiChatOnceError && error.answered
+      const rejected = error instanceof AiChatOnceError && (error.answered || error.quota === 'balance')
       const kind = !handedOver ? 'not-sent' : rejected ? 'rejected' : 'unknown'
       if (signal.aborted || !isCurrent()) throw new UnattendedModelError(kind, 'canceled', '已停止')
+      if (unsaved) throw new UnattendedModelError('not-sent', 'other', '没能保存，任务没有开始')
       if (error instanceof AiAnswerCutOffError) throw new UnattendedModelError('unknown', 'other', 'AI 的回答不完整')
       if (!(error instanceof AiChatOnceError)) throw new UnattendedModelError(kind, 'other', '暂时无法完成，请稍后重试')
       if (error.code === 'model-unavailable') catalog = null

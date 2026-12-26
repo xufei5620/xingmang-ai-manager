@@ -45,7 +45,7 @@ describe('unattended model client', () => {
 
   it('does not send when the hand-over could not be written down', async () => {
     const { client, fetch } = setup(async () => sse('好'))
-    await expect(client.complete(request({ onHandedOver: async () => { throw new Error('disk full') } }))).rejects.toMatchObject({ kind: 'not-sent' })
+    await expect(client.complete(request({ onHandedOver: async () => { throw new Error('disk full') } }))).rejects.toMatchObject({ kind: 'not-sent', message: '没能保存，任务没有开始' })
     expect(fetch).not.toHaveBeenCalled()
   })
 
@@ -57,7 +57,7 @@ describe('unattended model client', () => {
   })
 
   it('tells a refusal, a lost answer and a low balance apart, and never sends again', async () => {
-    const refused = setup(async () => new Response('{"error":{"message":"bad"}}', { status: 500, headers: { 'content-type': 'application/json' } }))
+    const refused = setup(async () => new Response('{"error":{"message":"bad"}}', { status: 400, headers: { 'content-type': 'application/json' } }))
     await expect(refused.client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason: 'other' })
     expect(refused.fetch).toHaveBeenCalledTimes(1)
     const broke = setup(async () => new Response('{"error":{"message":"用户额度不足","code":"insufficient_user_quota"}}', { status: 403, headers: { 'content-type': 'application/json' } }))
@@ -67,6 +67,12 @@ describe('unattended model client', () => {
     expect(lost.fetch).toHaveBeenCalledTimes(1)
     const reset = setup(async () => { throw new TypeError('socket closed') })
     await expect(reset.client.complete(request())).rejects.toMatchObject({ kind: 'unknown' })
+  })
+
+  it.each([[400, 'rejected'], [401, 'rejected'], [429, 'rejected'], [408, 'unknown'], [500, 'unknown'], [502, 'unknown'], [503, 'unknown'], [504, 'unknown'], [524, 'unknown']] as const)('calls HTTP %d %s, because a gateway timeout may still be billed', async (status, kind) => {
+    const { client, fetch } = setup(async () => new Response('{"error":{"message":"bad"}}', { status, headers: { 'content-type': 'application/json' } }))
+    await expect(client.complete(request())).rejects.toMatchObject({ kind })
+    expect(fetch).toHaveBeenCalledTimes(1)
   })
 
   it('refuses a family the account cannot use', async () => {

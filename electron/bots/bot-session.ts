@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { localSlot } from '../automations/schedule'
+import { localSlot, type SlotMark } from '../automations/schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskSchedulerOptions } from '../automations/scheduler'
 import type { UnattendedRateLimiter } from '../automations/unattended-rate-limiter'
 import type { RealmAccountOwner } from '../realm-account'
@@ -90,7 +90,7 @@ export function createBotSession(options: BotSessionOptions) {
   const setTimer = options.timers?.setTimer ?? startTimer
   const cleanups = new Set<() => void>()
   let disposed = false
-  const scheduler = createTaskScheduler({ ...options.timers, now, onDue: claimDue, onError })
+  const scheduler = createTaskScheduler({ ...options.timers, now, onDue: claimDue, onClockCorrected, onError })
 
   function isCurrent(): boolean {
     return !disposed && options.isCurrent()
@@ -110,11 +110,21 @@ export function createBotSession(options: BotSessionOptions) {
   function arm(entry: Entry): void {
     const { bot } = entry
     const wanted = bot.after !== null && bot.removedAt === null && !bot.paused && isSetUp(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
-    const next = wanted ? JSON.stringify([bot.schedule, bot.after]) : null
+    const next = wanted ? JSON.stringify([bot.schedule, bot.after, bot.before]) : null
     if (next === entry.armed) return
     entry.armed = next
     if (next === null) scheduler.cancel(bot.botId)
-    else scheduler.arm(bot.botId, { schedule: bot.schedule, after: bot.after! })
+    else scheduler.arm(bot.botId, { schedule: bot.schedule, after: bot.after!, ...(bot.before === null ? {} : { before: bot.before }) })
+  }
+
+  async function onClockCorrected(botId: string, { after, before }: SlotMark): Promise<void> {
+    const entry = entries.get(botId)
+    if (entry) await update(entry, (bot) => ({ ...bot, after, before: before ?? null }))
+  }
+
+  /** 改时间、启用、恢复都从现在算起。 */
+  function rearmed(bot: StoredBot): Pick<StoredBot, 'after' | 'before'> {
+    return { after: bot.after === null ? null : localSlot(now()), before: null }
   }
 
   /** 先写进硬盘，写成了才算数。同一个 Bot 的改动一个接一个。 */
@@ -193,7 +203,7 @@ export function createBotSession(options: BotSessionOptions) {
         return {
           ...bot, run, last: null, history: bot.last ? pushHistory(bot.history, bot.last, now().getTime()) : bot.history,
           stopReason: null, stopDetail: null, failures: resume ? null : bot.failures, requests: savedRequests(entry),
-          after: due ? due.slot : resume && bot.after !== null ? localSlot(now()) : bot.after,
+          ...(due ? { after: due.slot } : resume ? rearmed(bot) : null),
         }
       })
     } catch (error) {
@@ -461,7 +471,7 @@ export function createBotSession(options: BotSessionOptions) {
       await halt(entry)
       await update(entry, (bot) => ({ ...endRun(bot, '已停止'), paused: true }))
     },
-    resume: (botId: string) => update(find(botId), (bot) => ({ ...bot, paused: false, after: bot.after === null ? null : localSlot(now()) })),
+    resume: (botId: string) => update(find(botId), (bot) => ({ ...bot, paused: false, ...rearmed(bot) })),
     startMoves: (botId: string) => startMoves(find(botId)),
     startRestore: (botId: string) => startRestore(find(botId)),
     async remove(botId: string): Promise<void> {
@@ -480,7 +490,7 @@ export function createBotSession(options: BotSessionOptions) {
       assertCurrent()
       const entry = entries.get(botId)
       if (!entry || entry.bot.removedAt === null) throw new BotRequestError('REQUEST_NOT_FOUND', '已无法撤销')
-      await update(entry, (bot) => ({ ...bot, removedAt: null, after: bot.after === null ? null : localSlot(now()) }))
+      await update(entry, (bot) => ({ ...bot, removedAt: null, ...rearmed(bot) }))
     },
     /** 退出、换账号、关软件：马上停，之后什么都不写。 */
     dispose(): void {

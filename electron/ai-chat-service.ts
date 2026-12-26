@@ -153,7 +153,7 @@ export interface CompleteAiChatOnceInput {
 
 /**
  * completeOnce 的失败。文字跟以前一样；code 给没人看着的任务分辨「确定没发出去」「对方拒绝」「结果不明」，
- * 光看文字分不出来。answered 是对方回了一个明确的错误状态，那种不扣费。
+ * 光看文字分不出来。answered 是对方明确拒绝，那种不扣费；超时和服务器出错不算，后面的模型可能还在写。
  */
 export class AiChatOnceError extends Error {
   readonly code: AiChatStreamErrorCode
@@ -247,6 +247,8 @@ type ReceivedOutput = 'none' | 'reasoning' | 'content'
 type StreamTimeoutCode = 'idle-timeout' | 'total-timeout'
 
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
+/** 502、504、524 是中间的入口等不到结果自己回的，请求可能已经交给模型，所以 5xx 和 408 都不在里面。 */
+const REFUSAL_STATUSES = new Set([400, 401, 402, 403, 404, 413, 422, 429])
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
 const SAFE_ERROR_MESSAGES: Record<AiChatStreamErrorCode, string> = {
@@ -1130,7 +1132,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
         throw new StreamFailure('network-error', SAFE_ERROR_MESSAGES['network-error'])
       }
       if (!response.ok) {
-        answered = true
+        answered = REFUSAL_STATUSES.has(response.status)
         throw safeHttpFailure(response.status, response.headers, await readBoundedErrorPayload(response, limits.errorBytes), options.backend)
       }
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''

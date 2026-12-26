@@ -16,6 +16,8 @@ export interface StoredBot {
   readonly schedule: CompanionSchedule
   /** 只跑比它晚的时间点；null 是还没开始定时。 */
   readonly after: LocalSlot | null
+  /** 电脑时间调错过、换算以后才有，见 schedule.ts 的 SlotMark。 */
+  readonly before: LocalSlot | null
   readonly ai: CompanionAiFamily
   readonly paused: boolean
   readonly stopReason: CompanionStopReason | null
@@ -164,7 +166,7 @@ const isTidy = shape({
 })
 const isBot = shape({
   version: oneOf(1), botId: isBotId, kind: oneOf('news', 'tidy', 'custom'), name: text(20), avatar: oneOf('owl', 'crane', 'pink', 'mail', 'news', 'tidy'),
-  description: text(200), schedule: isAutomationSchedule, after: nullable(isLocalSlot), ai: isFamily, paused: oneOf(true, false),
+  description: text(200), schedule: isAutomationSchedule, after: nullable(isLocalSlot), before: nullable(isLocalSlot), ai: isFamily, paused: oneOf(true, false),
   stopReason: oneOf(null, 'customer', 'insufficient-balance', 'failed-repeatedly', 'ran-too-long', 'ai-unavailable', 'folder-unavailable', 'result-unknown'),
   stopDetail: nullable(text(200)), failures: nullable(shape({ step: text(40), count: isCount })),
   folder: nullable(shape({ folderId: isId, path: isFullPath, allowed: oneOf(true, false) })),

@@ -223,7 +223,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return {
       version: 1, botId: randomUUID(), kind, ...presets[kind], ai,
       schedule: kind === 'tidy' ? { frequency: 'weekly', weekday: (current.getDay() || 7) as 1 | 2 | 3 | 4 | 5 | 6 | 7, time: '09:00' } : { frequency: 'daily', time: '08:00' },
-      after: null, paused: false, stopReason: null, stopDetail: null, failures: null, folder: null, memories: [],
+      after: null, before: null, paused: false, stopReason: null, stopDetail: null, failures: null, folder: null, memories: [],
       run: null, last: null, history: [], tidy: null, requests: [], removedAt: null,
     }
   }
@@ -290,7 +290,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       await session.update(botId, (bot) => ({
         ...bot,
         // 改了时间从现在算起，免得刚过去的那一刻马上跑起来。
-        ...(schedule && { schedule, after: bot.after === null ? null : localSlot(now()) }),
+        ...(schedule && { schedule, after: bot.after === null ? null : localSlot(now()), before: null }),
         ...(ai && { ai }),
         ...(allowed !== null && bot.folder && { folder: { ...bot.folder, allowed } }),
       }))
