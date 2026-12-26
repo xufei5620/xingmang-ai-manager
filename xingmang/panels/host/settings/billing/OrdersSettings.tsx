@@ -88,7 +88,8 @@ function OrdersSettings(props: HostSettingsProps) {
     void refreshOverview()
   }, [refreshOrders, refreshOverview])
   const openTradeNo = useOpenTradeNo(payments, onSettled)
-  const overview = readOverview.status === 'ready' ? fresh ?? readOverview.value : null
+  // 第一次没读到，后来付完款重读到了，也用读到的。
+  const overview = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
 
   const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && (intent?.kind === 'invoice-order' || intent?.kind === 'show-invoices') ? 'invoices' : 'orders')
   const [target, setTarget] = useState(noTarget)

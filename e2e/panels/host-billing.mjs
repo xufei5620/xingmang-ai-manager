@@ -90,6 +90,7 @@ function installFakeBridge() {
         invoice: {
           getOverview: async () => {
             const answer = structuredClone(overview)
+            if (setup.failFirstOverview && window.fakeHost.overviewReads === undefined) return fail('NETWORK_ERROR', '暂时连不上服务')
             if (setup.slowOverview && !window.fakeHost.releaseOverview) await new Promise((resolve) => { window.fakeHost.releaseOverview = resolve })
             return ok(answer)
           },
@@ -408,6 +409,18 @@ export default function register({ check, open }) {
     await page.evaluate(() => window.fakeHost.orders.shift())
     await push(page, { stage: 'success' })
     await settings(page).getByText('¥119.00').waitFor()
+  })
+
+  check('an invoice list that could not be read at first shows up once a payment settles', async (page) => {
+    const payment = { tradeNo: 'USR950', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 27, currency: 'CNY' }, topupAmount: 30, creditedUsd: 30, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: true }
+    await openRecharge(page, { payment, failFirstOverview: true })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText('¥18.00').last().click()
+    await settings(page).getByText('USR900').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '开发票' }).count(), 0)
+    await page.evaluate(() => { window.fakeHost.overviewReads = 1 })
+    await push(page, { stage: 'success' })
+    await settings(page).getByRole('button', { name: '开发票' }).waitFor()
   })
 
   check('a slow first read of the invoice list does not undo a newer one', async (page) => {

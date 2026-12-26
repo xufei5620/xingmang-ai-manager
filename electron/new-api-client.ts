@@ -3970,6 +3970,10 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         { method: 'POST', body: { plan_id: planId }, headers: authHeaders(current) },
         '余额购买订阅',
       )
+      // 回了 200 却没说成没成，钱可能已经扣了，按没收到结果算，不能当成被拒绝。
+      if (raw.ok && isRecord(raw.payload) && typeof raw.payload.success !== 'boolean') {
+        throw new NewApiNetworkError('intercepted', '余额购买订阅返回的内容不完整')
+      }
       unwrapEnvelope(raw, '余额购买订阅', [current.accessToken], 'INSUFFICIENT_BALANCE')
       return { purchased: true }
     })
