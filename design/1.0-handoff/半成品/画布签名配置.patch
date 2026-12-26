@@ -1,0 +1,381 @@
+From 6056cfbfa70ad762f717bc7374fae05c2f6ba27f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 10:48:26 +0000
+Subject: [PATCH] wip M1-16
+
+---
+ electron/cloud-config/envelope.ts           | 114 +++++++++++++
+ electron/cloud-config/model-capabilities.ts | 177 ++++++++++++++++++++
+ electron/cloud-config/shape.ts              |  55 ++++++
+ 3 files changed, 346 insertions(+)
+ create mode 100644 electron/cloud-config/envelope.ts
+ create mode 100644 electron/cloud-config/model-capabilities.ts
+ create mode 100644 electron/cloud-config/shape.ts
+
+diff --git a/electron/cloud-config/envelope.ts b/electron/cloud-config/envelope.ts
+new file mode 100644
+index 00000000..e73b9336
+--- /dev/null
++++ b/electron/cloud-config/envelope.ts
+@@ -0,0 +1,114 @@
++import { createHash } from 'node:crypto'
++import { isRecord } from '../input-guards'
++import { verifyPublisherSignature } from '../update-package-signature'
++import { hasExactKeys } from './shape'
++
++// 画布用的两份云端配置（docs/1.0/05-cloud-configs-schema.md 第 2 节）：哪些模型能用、有哪些画布模板。
++//
++// Same reason to sign as acceleration-online-nodes.ts: these files sit in the
++// update bucket, and whoever holds the bucket's upload credential must not be
++// able to change what the canvas offers. The publisher's Ed25519 key never
++// touches the bucket. Each kind signs its own header line, so a signature made
++// for one kind (or for an update entry, or for a node list) never verifies as
++// the other.
++
++export const cloudConfigKinds = ['model-capabilities', 'canvas-templates'] as const
++export type CloudConfigKind = typeof cloudConfigKinds[number]
++
++const kindRules: Record<CloudConfigKind, { format: string; maximumBytes: number }> = {
++  'model-capabilities': { format: 'xingmang-model-capabilities/v1', maximumBytes: 512 * 1024 },
++  'canvas-templates': { format: 'xingmang-canvas-templates/v1', maximumBytes: 1024 * 1024 },
++}
++
++export function cloudConfigFileName(kind: CloudConfigKind): string {
++  return `${kind}.json`
++}
++
++export function cloudConfigFormat(kind: CloudConfigKind): string {
++  return kindRules[kind].format
++}
++
++export function cloudConfigMaximumBytes(kind: CloudConfigKind): number {
++  return kindRules[kind].maximumBytes
++}
++
++export interface CloudConfigEnvelope {
++  issuedAt: string
++  /** null：发布者撤回了云端这份，用安装包自带的。 */
++  payload: Record<string, unknown> | null
++}
++
++/**
++ * malformed：不是这种文件，或者太大；unsigned：没签名；signature：签名不对；schema：签名对，但内容的
++ * 大结构这一版客户端不认；older：不比正在用的新。
++ */
++export type CloudConfigRejection = 'malformed' | 'unsigned' | 'signature' | 'schema' | 'older'
++
++export type CloudConfigVerdict =
++  | { ok: true; envelope: CloudConfigEnvelope }
++  | { ok: false; reason: Exclude<CloudConfigRejection, 'older'> }
++
++const maximumDepth = 32
++
++/**
++ * 键按字典序排、没有空白的 JSON。签的是内容不是排版：同一份内容重新排版以后签名照样对，改一个字就不对。
++ * 嵌得太深返回 null，免得一份几十万层的文件把调用栈撑爆。
++ */
++export function canonicalJson(value: unknown, depth = 0): string | null {
++  if (depth > maximumDepth) return null
++  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value)
++  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : null
++  if (Array.isArray(value)) {
++    const items = value.map((item) => canonicalJson(item, depth + 1))
++    return items.includes(null) ? null : `[${items.join(',')}]`
++  }
++  if (!isRecord(value)) return null
++  const members: string[] = []
++  for (const key of Object.keys(value).sort()) {
++    const member = canonicalJson(value[key], depth + 1)
++    if (member === null) return null
++    members.push(`${JSON.stringify(key)}:${member}`)
++  }
++  return `{${members.join(',')}}`
++}
++
++export function buildCloudConfigSignedText(kind: CloudConfigKind, issuedAt: string, payloadSha256: string | null): string | null {
++  if (readStrictUtcTime(issuedAt) === null) return null
++  if (payloadSha256 !== null && !/^[a-f\d]{64}$/.test(payloadSha256)) return null
++  return `${kindRules[kind].format}\nissuedAt=${issuedAt}\npayloadSha256=${payloadSha256 ?? 'none'}\n`
++}
++
++/** 同一时刻只认 toISOString 那一种写法。不拦「写在未来」的：只有发布者签得出来，拦了时钟慢的电脑就永远用不上。 */
++export function readStrictUtcTime(value: unknown): string | null {
++  if (typeof value !== 'string' || value.length > 40) return null
++  const at = Date.parse(value)
++  return Number.isFinite(at) && new Date(at).toISOString() === value ? value : null
++}
++
++/** 校验外封和签名。永不抛错：哪里不对都返回拒绝的原因。 */
++export function parseSignedCloudConfig(
++  kind: CloudConfigKind,
++  text: string,
++  options: { publicKeys?: readonly string[] } = {},
++): CloudConfigVerdict {
++  const rules = kindRules[kind]
++  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > rules.maximumBytes) return { ok: false, reason: 'malformed' }
++  let value: unknown
++  try {
++    value = JSON.parse(text.replace(/^\ufeff/, ''))
++  } catch {
++    return { ok: false, reason: 'malformed' }
++  }
++  if (!isRecord(value) || value.format !== rules.format || value.schemaVersion !== 1) return { ok: false, reason: 'malformed' }
++  if (value.signature === undefined || value.signature === null || value.signature === '') return { ok: false, reason: 'unsigned' }
++  if (!hasExactKeys(value, ['format', 'schemaVersion', 'issuedAt', 'signature', 'payload'])) return { ok: false, reason: 'malformed' }
++  const issuedAt = readStrictUtcTime(value.issuedAt)
++  const payload = value.payload
++  if (issuedAt === null || (payload !== null && !isRecord(payload))) return { ok: false, reason: 'malformed' }
++  const canonical = payload === null ? null : canonicalJson(payload)
++  if (payload !== null && canonical === null) return { ok: false, reason: 'malformed' }
++  const digest = canonical === null ? null : createHash('sha256').update(canonical, 'utf8').digest('hex')
++  const signedText = buildCloudConfigSignedText(kind, issuedAt, digest)
++  if (signedText === null || !verifyPublisherSignature(signedText, value.signature, options.publicKeys)) return { ok: false, reason: 'signature' }
++  return { ok: true, envelope: { issuedAt, payload } }
++}
+diff --git a/electron/cloud-config/model-capabilities.ts b/electron/cloud-config/model-capabilities.ts
+new file mode 100644
+index 00000000..3ff4b9f5
+--- /dev/null
++++ b/electron/cloud-config/model-capabilities.ts
+@@ -0,0 +1,177 @@
++import type { PackageSite } from '../package-site'
++import { compareVersionsBy, parseUpdateVersion } from '../versions'
++import { hasExactKeys, isAbsentOr, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique, matches } from './shape'
++
++// 05 第 3 节。协议族写死在源码里：配置只能从这几种里挑，不能让客户端学会一种新的发请求办法。
++export const modelProtocolFamilies = ['chat-multimodal', 'openai-image', 'openai-chat-image', 'audio-speech', 'video-async'] as const
++export type ModelProtocolFamily = typeof modelProtocolFamilies[number]
++
++export const modelModalities = ['chat', 'image', 'video', 'audio'] as const
++export type ModelModality = typeof modelModalities[number]
++
++const packageSites = ['xm', 'api'] as const satisfies readonly PackageSite[]
++const costTiers = ['low', 'medium', 'high', 'premium'] as const
++const responseDeliveries = ['inline-bytes', 'temp-url', 'async-task'] as const
++const pricingUnits = ['request', 'image', 'second', '1k_tokens', '1k_chars'] as const
++const videoModes = ['text-to-video', 'image-to-video', 'first-last-frame', 'frames-extract'] as const
++
++/** 一种协议族只做一类内容。配置里写岔了（拿画图的接口去做视频）的那条不要，免得发出去才知道不行。 */
++const familyModality: Record<ModelProtocolFamily, ModelModality> = {
++  'chat-multimodal': 'chat',
++  'openai-image': 'image',
++  'openai-chat-image': 'image',
++  'audio-speech': 'audio',
++  'video-async': 'video',
++}
++
++export interface ModelCapability {
++  id: string
++  displayName: string
++  modality: ModelModality
++  protocolFamily: ModelProtocolFamily
++  sites: PackageSite[]
++  minAppVersion: string
++  costTier: typeof costTiers[number]
++  pricingHint?: { unit: typeof pricingUnits[number]; estimatedRmbPerUnit: number }
++  limits: {
++    maxPromptChars: number
++    maxInputImages?: number
++    maxResolution?: string
++    allowedAspectRatios?: string[]
++    allowedDurationsSec?: number[]
++    maxUploadBytes: number
++  }
++  features: {
++    supportsReferenceOrder: boolean
++    supportsImageEdit: boolean
++    supportsFirstLastFrame: boolean
++    supportsAudioOutput: boolean
++    responseDelivery: typeof responseDeliveries[number]
++    videoMode?: typeof videoModes[number]
++  }
++  deprecated?: boolean
++  replacementId?: string
++}
++
++export interface LogicalCapability {
++  modality: ModelModality
++  preferredModels: string[]
++}
++
++export interface ModelCatalog {
++  catalogVersion: string
++  models: ModelCapability[]
++  logicalCapabilities: ReadonlyMap<string, LogicalCapability>
++  /** 签名没问题、但这一版客户端不能用的条数，只写进日志。 */
++  skipped: number
++}
++
++const modelIdPattern = /^[A-Za-z0-9._:/-]{1,128}$/
++export const logicalCapabilityIdPattern = /^xm\.[a-z0-9._-]{2,60}$/
++export const aspectRatioPattern = /^[1-9]\d?:[1-9]\d?$/
++export const catalogVersionPattern = /^\d{4}\.\d{2}\.\d{2}(?:\.\d+)?$/
++
++function isModelId(value: unknown): value is string {
++  return matches(value, modelIdPattern)
++}
++
++export function isPackageSiteList(value: unknown): value is PackageSite[] {
++  return isArrayOf(value, 1, 2, (item): item is PackageSite => isOneOf(item, packageSites)) && isUnique(value)
++}
++
++export function supportsAppVersion(minimum: string, appVersion: string): boolean {
++  const compared = compareVersionsBy(parseUpdateVersion, appVersion, minimum)
++  return compared !== null && compared >= 0
++}
++
++function isPricingHint(value: unknown): boolean {
++  return hasExactKeys(value, ['unit', 'estimatedRmbPerUnit'])
++    && isOneOf(value.unit, pricingUnits)
++    && typeof value.estimatedRmbPerUnit === 'number' && value.estimatedRmbPerUnit >= 0 && value.estimatedRmbPerUnit <= 10_000
++}
++
++function isLimits(value: unknown): boolean {
++  return hasExactKeys(value, ['maxPromptChars', 'maxUploadBytes'], ['maxInputImages', 'maxResolution', 'allowedAspectRatios', 'allowedDurationsSec'])
++    && isIntegerBetween(value.maxPromptChars, 1, 100_000)
++    && isIntegerBetween(value.maxUploadBytes, 1024, 125_829_120)
++    && isAbsentOr(value.maxInputImages, (item) => isIntegerBetween(item, 0, 12))
++    && isAbsentOr(value.maxResolution, (item) => matches(item, /^(?:[1-9]\d{0,3}x[1-9]\d{0,3}|1K|2K|4K)$/))
++    && isAbsentOr(value.allowedAspectRatios, (item) => isArrayOf(item, 0, 16, (ratio): ratio is string => matches(ratio, aspectRatioPattern)))
++    && isAbsentOr(value.allowedDurationsSec, (item) => isArrayOf(item, 0, 16, (seconds): seconds is number => isIntegerBetween(seconds, 1, 60)))
++}
++
++function isFeatures(value: unknown): boolean {
++  const flags = ['supportsReferenceOrder', 'supportsImageEdit', 'supportsFirstLastFrame', 'supportsAudioOutput'] as const
++  return hasExactKeys(value, [...flags, 'responseDelivery'], ['videoMode'])
++    && flags.every((flag) => typeof value[flag] === 'boolean')
++    && isOneOf(value.responseDelivery, responseDeliveries)
++    && isAbsentOr(value.videoMode, (item) => isOneOf(item, videoModes))
++}
++
++export function isModelCapability(value: unknown): value is ModelCapability {
++  return hasExactKeys(
++    value,
++    ['id', 'displayName', 'modality', 'protocolFamily', 'sites', 'minAppVersion', 'costTier', 'limits', 'features'],
++    ['pricingHint', 'deprecated', 'replacementId'],
++  )
++    && isModelId(value.id)
++    && isBoundedText(value.displayName, 1, 96)
++    && isOneOf(value.protocolFamily, modelProtocolFamilies)
++    && value.modality === familyModality[value.protocolFamily]
++    && isPackageSiteList(value.sites)
++    && matches(value.minAppVersion, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
++    && isOneOf(value.costTier, costTiers)
++    && isLimits(value.limits)
++    && isFeatures(value.features)
++    && isAbsentOr(value.pricingHint, isPricingHint)
++    && isAbsentOr(value.deprecated, (item) => typeof item === 'boolean')
++    && isAbsentOr(value.replacementId, isModelId)
++}
++
++function readLogicalCapability(value: unknown, site: PackageSite): LogicalCapability | null {
++  if (!hasExactKeys(value, ['modality', 'preferredModelsBySite']) || !isOneOf(value.modality, modelModalities)) return null
++  const bySite = value.preferredModelsBySite
++  if (!hasExactKeys(bySite, [], packageSites)) return null
++  if (!packageSites.every((id) => isAbsentOr(bySite[id], (item) => isArrayOf(item, 1, 8, isModelId)))) return null
++  const preferred = bySite[site]
++  return Array.isArray(preferred) ? { modality: value.modality, preferredModels: [...preferred] } : null
++}
++
++/**
++ * 从已经验过签名的内容里读出这个站、这一版客户端能用的部分。大结构不对返回 null（整份不要）；单条不对只跳过那一条，
++ * 免得以后加了新东西，老客户端整张表都用不了。
++ */
++export function readModelCatalog(payload: unknown, options: { site: PackageSite; appVersion: string }): ModelCatalog | null {
++  if (!hasExactKeys(payload, ['catalogVersion', 'models', 'logicalCapabilities'])) return null
++  const { catalogVersion, models, logicalCapabilities } = payload
++  if (!matches(catalogVersion, catalogVersionPattern) || !Array.isArray(models) || models.length > 256) return null
++  if (typeof logicalCapabilities !== 'object' || logicalCapabilities === null || Array.isArray(logicalCapabilities)) return null
++  const bindings = Object.entries(logicalCapabilities)
++  if (bindings.length > 128) return null
++
++  const usable = new Map<string, ModelCapability>()
++  let skipped = 0
++  for (const entry of models) {
++    // 同一个编号写了两条时只认前面那条：后面那条参数不同的话，界面显示的和发出去的会对不上。
++    if (!isModelCapability(entry) || usable.has(entry.id) || !supportsAppVersion(entry.minAppVersion, options.appVersion)) skipped += 1
++    else if (entry.sites.includes(options.site)) usable.set(entry.id, entry)
++  }
++  const capabilities = new Map<string, LogicalCapability>()
++  for (const [id, value] of bindings) {
++    const capability = logicalCapabilityIdPattern.test(id) ? readLogicalCapability(value, options.site) : null
++    if (capability) capabilities.set(id, capability)
++    else skipped += 1
++  }
++  return { catalogVersion, models: [...usable.values()], logicalCapabilities: capabilities, skipped }
++}
++
++/** 这种活在本站用哪个模型：按配置给的先后挑第一个真的能用的，一个都没有返回 null。 */
++export function resolveCapabilityModel(catalog: ModelCatalog, capabilityId: string): ModelCapability | null {
++  const capability = catalog.logicalCapabilities.get(capabilityId)
++  if (!capability) return null
++  for (const id of capability.preferredModels) {
++    const model = catalog.models.find((candidate) => candidate.id === id)
++    if (model && model.modality === capability.modality) return model
++  }
++  return null
++}
+diff --git a/electron/cloud-config/shape.ts b/electron/cloud-config/shape.ts
+new file mode 100644
+index 00000000..6da9c6f6
+--- /dev/null
++++ b/electron/cloud-config/shape.ts
+@@ -0,0 +1,55 @@
++import { isRecord } from '../input-guards'
++
++// 两份配置里的对象都是封闭的：多一个不认识的键，整条就不要。多出来的键正是「给客户端塞一个网址或一段脚本」
++// 的入口（05 第 3.3 节），所以这里不做「忽略不认识的」。
++
++/** 自有键齐全、没有多余的键才算数；__proto__ 这类键也当成多余的键。 */
++export function hasExactKeys<Required extends string, Optional extends string = never>(
++  value: unknown,
++  required: readonly Required[],
++  optional: readonly Optional[] = [],
++): value is Record<Required, unknown> & Partial<Record<Optional, unknown>> {
++  if (!isRecord(value) || Array.isArray(value)) return false
++  const known = new Set<string>([...required, ...optional])
++  const keys = Object.keys(value)
++  return keys.every((key) => known.has(key)) && required.every((key) => Object.hasOwn(value, key))
++}
++
++export function isBoundedText(value: unknown, minimum: number, maximum: number): value is string {
++  // 按字数算，跟 JSON Schema 的 maxLength 同一个口径：一个表情算一个字，不算两个。
++  return typeof value === 'string' && value.length <= maximum * 2 && countCharacters(value) >= minimum && countCharacters(value) <= maximum
++}
++
++export function countCharacters(value: string): number {
++  return [...value].length
++}
++
++export function matches(value: unknown, pattern: RegExp, maximum = 256): value is string {
++  return typeof value === 'string' && value.length <= maximum && pattern.test(value)
++}
++
++export function isOneOf<Value extends string | number>(value: unknown, allowed: readonly Value[]): value is Value {
++  return (allowed as readonly unknown[]).includes(value)
++}
++
++export function isIntegerBetween(value: unknown, minimum: number, maximum: number): value is number {
++  return typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum
++}
++
++export function isArrayOf<Item>(
++  value: unknown,
++  minimum: number,
++  maximum: number,
++  check: (item: unknown) => item is Item,
++): value is Item[] {
++  return Array.isArray(value) && value.length >= minimum && value.length <= maximum && value.every(check)
++}
++
++export function isUnique(values: readonly unknown[]): boolean {
++  return new Set(values).size === values.length
++}
++
++/** 可选的键：没写算对，写了就得合格。写成 null 不算没写。 */
++export function isAbsentOr(value: unknown, check: (value: unknown) => boolean): boolean {
++  return value === undefined || check(value)
++}
+-- 
+2.43.0
+
