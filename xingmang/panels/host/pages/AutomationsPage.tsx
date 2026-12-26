@@ -45,7 +45,7 @@ export function watchAutomations(
   }
 }
 
-function AutomationsHostPage({ domains, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
+function AutomationsHostPage({ domains, platform, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
   const api = domains.automations
   const [overview, setOverview] = useState<AutomationOverview | null>(null)
   const [loadError, setLoadError] = useState<AutomationLoadError>()
@@ -82,6 +82,7 @@ function AutomationsHostPage({ domains, showToast, navigate, openConversation }:
       actions={api}
       unfinished={unfinished}
       folders
+      platform={platform}
       onUnfinishedChange={setUnfinished}
       onReload={() => {
         setLoadError(undefined)

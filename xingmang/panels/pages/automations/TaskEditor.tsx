@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AutomationAiOption, AutomationFolder, AutomationTaskDraft } from '../../../core/automation-contract'
 import newTaskImage from '../../assets/automations/new-task.webp'
+import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
-import { changeFrequency, findAi, findDraftProblem, frequencyOptions, resolveAiLogo, shiftDay, shiftTime, showTime, weekdays } from './automation-state'
+import { changeFrequency, describeWaiting, findAi, findDraftProblem, frequencyOptions, resolveAiLogo, shiftDay, shiftTime, showTime, weekdays } from './automation-state'
 import { findTemplate } from './templates'
 
 /** 对应主进程接口里的长度上限。 */
@@ -26,6 +27,7 @@ export interface TaskEditorProps {
   aiOptions: ReadonlyArray<AutomationAiOption>
   launchAtLogin: boolean | null
   folders: boolean
+  platform?: DesktopPlatform
   onChange(change: Partial<AutomationTaskDraft>): void
   onChooseFolder(): void
   onRemoveFolder(): void
@@ -108,6 +110,7 @@ export function TaskEditor(props: TaskEditorProps) {
   const content = useRef<HTMLTextAreaElement>(null)
   const { schedule } = draft
   const template = findTemplate(draft.templateId)
+  const waiting = describeWaiting(props.platform, draft.providerId)
   const name = mode === 'create' ? '新建任务' : '编辑任务'
 
   useEffect(() => {
@@ -146,6 +149,7 @@ export function TaskEditor(props: TaskEditorProps) {
             <AiPicker options={aiOptions} providerId={draft.providerId} onSelect={(providerId) => onChange({ providerId })} />
           </div>
         </div>
+        {waiting && <span className="automations-hint">{waiting}</span>}
         <span className="automations-label">执行时间</span>
         <div className="automations-when">
           <Segmented label="多久执行一次" options={frequencyOptions} value={schedule.frequency} onChange={(frequency) => onChange({ schedule: changeFrequency(schedule, frequency) })} />

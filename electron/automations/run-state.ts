@@ -133,6 +133,8 @@ export function toRunView(run: StoredRun): AutomationRunView {
     requestCount: run.sentCount,
     resume: resolveResume(run),
     pendingRequestId: run.pendingRequestId,
+    pendingChange: run.pendingRequestId === null ? null : run.pendingChange ?? null,
+    declineOnly: run.pendingRequestId !== null && run.declineOnly === true,
     canRemember: run.canRemember,
     costLabel: run.costLabel,
   }

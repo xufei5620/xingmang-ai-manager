@@ -31,6 +31,14 @@ describe('automations page', () => {
     expect(html).not.toContain('>确认<')
   })
 
+  it('offers no way to allow a deletion, and says which file it is about', () => {
+    const [waiting, ...rest] = sampleOverview.runs
+    const html = render({ overview: { ...sampleOverview, runs: [{ ...waiting, pendingChange: { action: 'delete', fileName: '旧壁纸.png', fileCount: 1 }, declineOnly: true }, ...rest] } })
+    expect(html).toContain('只能拒绝：删除 旧壁纸.png')
+    expect(html).toContain('aria-label="拒绝 每周壁纸"')
+    expect(html).not.toContain('允许')
+  })
+
   it('marks the task that is waiting for an answer', () => {
     expect(render()).not.toContain('automations-attention')
     expect(render({ overview: waitingAnswerOverview })).toContain('automations-attention')

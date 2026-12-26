@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
 import type { HostedChatPort } from '../native-chat/internal/types'
@@ -62,6 +63,34 @@ describe('hosted conversations for scheduled tasks', () => {
       'turn-started', 'progress', 'waiting', 'resolved', 'waiting', 'resolved', 'waiting', 'resolved', 'completed',
     ])
     expect(events.at(-1)).toEqual({ conversationId, type: 'completed', text: '做好了', stillOpen: false })
+  })
+
+  it('names the files that wait, never their folders, and knows what can only be declined', async () => {
+    const { chats, port, events, open, send } = createFixture()
+    const conversationId = await open()
+    await send(conversationId)
+    const [turn] = chats.turns
+    const inShop = (name: string) => path.join(path.resolve('/home/me/店里'), name)
+    async function waiting(options: Parameters<typeof turn.askApproval>[0]) {
+      const answer = turn.askApproval(options)
+      const event = events.at(-1)
+      if (event?.type !== 'waiting') throw new Error('not waiting')
+      await port.decline({ lease: alice, conversationId, requestId: event.requestId })
+      await answer
+      return event
+    }
+    expect(await waiting({ writeTargets: [{ absolutePath: inShop('日报.txt'), change: 'create' }] }))
+      .toMatchObject({ change: { action: 'create', fileName: '日报.txt', fileCount: 1 }, declineOnly: false })
+    expect(await waiting({ writeTargets: [{ absolutePath: inShop('日报.txt'), change: 'modify' }, { absolutePath: inShop('汇总.txt'), change: 'create' }] }))
+      .toMatchObject({ change: { action: 'several', fileName: '日报.txt', fileCount: 2 }, declineOnly: false })
+    // 只写不能允许的那几个，客户才知道为什么只能拒绝。
+    expect(await waiting({ approval: { complete: false }, fileChanges: [{ absolutePath: inShop('日报.txt'), change: 'modify' }, { absolutePath: inShop('旧的.txt'), change: 'delete' }] }))
+      .toMatchObject({ change: { action: 'delete', fileName: '旧的.txt', fileCount: 1 }, declineOnly: true })
+    expect(await waiting({ approval: { complete: false }, fileChanges: [{ absolutePath: inShop('旧的.txt'), change: 'move', movedTo: inShop('新的.txt') }] }))
+      .toMatchObject({ change: { action: 'move', fileName: '旧的.txt', fileCount: 1 }, declineOnly: true })
+    expect(await waiting({ approval: { complete: false } })).toMatchObject({ change: null, declineOnly: true })
+    expect(await waiting({})).toMatchObject({ change: null, declineOnly: false })
+    expect(JSON.stringify(events)).not.toContain('店里')
   })
 
   it('refuses every call once the sign-in has changed', async () => {

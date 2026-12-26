@@ -92,7 +92,7 @@ describe('automations host page', () => {
     const bridge = {
       domains: { list: async () => uiOk(['automations']), forSession: () => ({ automations: api }) as unknown as UiDomainApis },
     } as unknown as XingmangUiBridgeApi
-    const state = { ...createInitialHostState(), authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 1 }
+    const state = { ...createInitialHostState(), phase: 'signed-in' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 1 }
     const render = (ready: readonly string[]) => renderToStaticMarkup(
       <HostApp bridge={bridge} initialState={state} initialReadyDomains={ready} initialPageId="automations" />,
     )

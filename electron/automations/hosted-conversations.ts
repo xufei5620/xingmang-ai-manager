@@ -1,8 +1,8 @@
 import path from 'node:path'
 import type {
-  HostedChatError, HostedChatEvent, HostedChatPort, HostedChatProviderId,
+  HostedChatError, HostedChatEvent, HostedChatFileChange, HostedChatPort, HostedChatProviderId,
 } from '../native-chat/internal/types'
-import type { AutomationFailureReason } from '../ui-bridge/core/automation-contract'
+import type { AutomationFailureReason, AutomationPendingChange } from '../ui-bridge/core/automation-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import {
   ownerOfLease, type AutomationConversationEvent, type AutomationConversationPort,
@@ -66,6 +66,30 @@ function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): Auto
   }
 }
 
+function describeChanges(changes: readonly HostedChatFileChange[]): AutomationPendingChange | null {
+  const [first] = changes
+  if (!first) return null
+  return {
+    action: changes.every(({ change }) => change === first.change) ? first.change : 'several',
+    // 完整路径不出主进程。
+    fileName: path.basename(first.absolutePath),
+    fileCount: changes.length,
+  }
+}
+
+/** 删除、移动只能拒绝，对话服务不收「允许」；内容看不全的也一样。 */
+function toWaitingEvent(
+  { conversationId, request, fileChanges }: Extract<HostedChatEvent, { type: 'approval-opened' }>,
+): AutomationConversationEvent {
+  const changes = fileChanges ?? []
+  const refused = changes.filter(({ change }) => change === 'delete' || change === 'move')
+  return {
+    conversationId, type: 'waiting', kind: 'confirmation', requestId: request.requestId, canRemember: false,
+    change: describeChanges(refused.length > 0 ? refused : changes),
+    declineOnly: refused.length > 0 || !request.approval.complete,
+  }
+}
+
 export function toConversationEvent(event: HostedChatEvent): AutomationConversationEvent | null {
   if (event.type === 'account-reset') return null
   const { conversationId } = event
@@ -77,7 +101,7 @@ export function toConversationEvent(event: HostedChatEvent): AutomationConversat
     case 'step':
       return { conversationId, type: 'progress' }
     case 'approval-opened':
-      return { conversationId, type: 'waiting', kind: 'confirmation', requestId: event.request.requestId, canRemember: false }
+      return toWaitingEvent(event)
     case 'question-opened':
       return {
         conversationId, type: 'waiting', kind: 'answer', requestId: event.request.requestId,

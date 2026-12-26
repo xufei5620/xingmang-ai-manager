@@ -30,7 +30,8 @@ const tasks: ReadonlyArray<AutomationTaskView> = [
 
 const usualRun = {
   trigger: 'schedule', status: 'completed', failureReason: null, pauseReason: null, skipReason: null, summary: '', scheduledFor: null, endedAt: null,
-  folderName: null, requestCount: 1, resume: null, pendingRequestId: null, canRemember: false, costLabel: null,
+  folderName: null, requestCount: 1, resume: null, pendingRequestId: null, pendingChange: null, declineOnly: false,
+  canRemember: false, costLabel: null,
 } satisfies Partial<AutomationRunView>
 
 const saleRun: AutomationRunView = { ...usualRun, runId: 'run-sale', taskId: 'sale', title: '每日销售报表', startedAt: moment(23, 9, 0), conversationId: 'sales', costLabel: '$0.31' }
@@ -63,6 +64,12 @@ export const waitingAnswerOverview = waitingOverview(askedToday, [askedToday])
 
 const skipped = waitingOverview(askedYesterday, [skippedToday])
 export const skippedOverview: AutomationOverview = { ...skipped, runs: skipped.runs.flatMap((run) => run.runId === 'run-order' ? [run, askedYesterday] : [run]) }
+
+/** 从左侧栏点进来看到的：开机启动没开，有一次在等着删除文件。 */
+export const deletingOverview: AutomationOverview = {
+  ...sampleOverview, launchAtLogin: false,
+  runs: runs.map((run) => run.runId === 'run-wall' ? { ...run, pendingChange: { action: 'delete', fileName: '旧壁纸.png', fileCount: 1 }, declineOnly: true } : run),
+}
 
 export const emptyOverview: AutomationOverview = { ...sampleOverview, tasks: [], runs: [], attentionCount: 0 }
 

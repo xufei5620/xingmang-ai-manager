@@ -41,7 +41,10 @@ describe('automation store', () => {
   it('reads back what it wrote and leaves nothing readable on disk', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage() })
     expect(await store.read(owner)).toEqual({ tasks: [], runs: [] })
-    const state: AutomationState = { tasks: [task], runs: [createRun()] }
+    const waiting = createRun({
+      runId: 'w', status: 'awaiting-confirmation', pendingRequestId: 'a', pendingChange: { action: 'delete', fileName: '旧的.txt', fileCount: 1 }, declineOnly: true,
+    })
+    const state: AutomationState = { tasks: [task], runs: [waiting, createRun()] }
     await store.write(owner, state)
     expect(await store.read(owner)).toEqual(state)
     expect(fs.readFileSync(findFile(), 'utf8')).not.toContain('妈妈')

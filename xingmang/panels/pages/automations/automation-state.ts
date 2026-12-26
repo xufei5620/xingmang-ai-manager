@@ -2,11 +2,13 @@ import type {
   AutomationAiOption,
   AutomationFailureReason,
   AutomationOverview,
+  AutomationPendingChange,
   AutomationRunView,
   AutomationSchedule,
   AutomationTaskDraft,
   AutomationTaskView,
 } from '../../../core/automation-contract'
+import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import type { AutomationTemplate } from './templates'
@@ -83,6 +85,20 @@ export interface RunLook {
   tone: RunTone
   icon: IconName
   label: string
+  /** 地方够的时候写得更清楚的一句。 */
+  detail?: string
+}
+
+const changeLabels: Readonly<Record<AutomationPendingChange['action'], string>> = {
+  create: '新建', modify: '修改', delete: '删除', move: '移动', several: '改动',
+}
+
+/** 只能拒绝的写在最前面：名字长的会被截断，这一点不能看不到。 */
+function describePending({ pendingChange, declineOnly }: AutomationRunView): string | undefined {
+  const lead = declineOnly ? '只能拒绝' : '待确认'
+  if (!pendingChange) return declineOnly ? lead : undefined
+  const { action, fileName, fileCount } = pendingChange
+  return `${lead}：${changeLabels[action]} ${fileName}${fileCount > 1 ? ` 等 ${fileCount} 个文件` : ''}`
 }
 
 const failureLabels: Readonly<Record<AutomationFailureReason, string>> = {
@@ -103,7 +119,7 @@ export function describeRun(run: AutomationRunView, attention?: AutomationRunVie
     case 'queued': return { tone: 'idle', icon: 'clock-3', label: '等待执行' }
     case 'running': return { tone: 'running', icon: 'loader-circle', label: '进行中' }
     case 'awaiting-answer': return { tone: 'attention', icon: 'message-circle-question-mark', label: '待回答' }
-    case 'awaiting-confirmation': return { tone: 'attention', icon: 'hand', label: '待确认' }
+    case 'awaiting-confirmation': return { tone: 'attention', icon: 'hand', label: '待确认', detail: describePending(run) }
     case 'completed': return { tone: 'success', icon: 'circle-check', label: run.summary || '已完成' }
     case 'stopped': return { tone: 'idle', icon: 'clock-3', label: '已停止' }
     case 'failed': return { tone: 'failed', icon: 'triangle-alert', label: failureLabels[run.failureReason ?? 'other'] }
@@ -230,6 +246,12 @@ export function keepUnfinished(kept: AutomationTaskDraft | null, { draft, opened
   const empty = !draft.title.trim() && !draft.content.trim()
   if (restored) return empty ? null : left
   return empty || JSON.stringify(left) === JSON.stringify({ ...opened, folderId: null }) ? kept : left
+}
+
+/** Codex 在 Windows 上读文件也要先问，别的 AI 只问会改东西的。 */
+export function describeWaiting(platform: DesktopPlatform | undefined, providerId: string): string | null {
+  if (platform !== 'windows' || !providerId) return null
+  return `在 Windows 上，${providerId === 'codex' ? '读取文件' : '修改文件'}、运行命令前会先询问，无人确认时会停下等待。`
 }
 
 /** 不能保存、不能试运行时，提示客户缺什么。 */

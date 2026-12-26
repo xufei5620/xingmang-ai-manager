@@ -1,6 +1,6 @@
 import type { RealmAccountOwner } from '../realm-account'
 import type { UiAccountLease, UiUnsubscribe } from '../ui-bridge/core/common'
-import type { AutomationAiOption, AutomationFailureReason, AutomationFolder } from '../ui-bridge/core/automation-contract'
+import type { AutomationAiOption, AutomationFailureReason, AutomationFolder, AutomationPendingChange } from '../ui-bridge/core/automation-contract'
 
 /**
  * 自动任务对着它写，真的那一份由对话服务的主进程内部入口接上。只在主进程里用。
@@ -66,7 +66,14 @@ export type AutomationConversationEvent = { readonly conversationId: string } & 
   /** 出了字或做了一步。 */
   | { readonly type: 'progress' }
   /** 要回答的里面有保密的，canRemember 是 false。 */
-  | { readonly type: 'waiting'; readonly kind: 'answer' | 'confirmation'; readonly requestId: string; readonly canRemember: boolean }
+  | {
+      readonly type: 'waiting'
+      readonly kind: 'answer' | 'confirmation'
+      readonly requestId: string
+      readonly canRemember: boolean
+      readonly change?: AutomationPendingChange | null
+      readonly declineOnly?: boolean
+    }
   /** 客户答了或批准了，AI 接着做。 */
   | { readonly type: 'resolved' }
   | { readonly type: 'completed'; readonly text: string; readonly costLabel?: string | null; readonly stillOpen?: boolean }

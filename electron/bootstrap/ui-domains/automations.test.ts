@@ -9,7 +9,7 @@ import type { HostedChats } from '../../native-chat/internal/types'
 import type { AutomationDomainEvent, AutomationTaskDraft } from '../../ui-bridge/core/automation-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { automationsDomain } from '../../ui-bridge/domains/automations'
-import { createAutomationsRuntime, type AutomationHostExtras } from './automations'
+import { createAutomationsRuntime } from './automations'
 import { createUiDomainsHost } from './host'
 import type { UiDomainEnvironment, UiDomainHostParts } from './types'
 import { resolveUnattendedParts } from './unattended'
@@ -49,7 +49,8 @@ function createHostParts(parts: Partial<UiDomainHostParts> = {}): UiDomainHostPa
     platform: process.platform,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
     accountWork: unused, accountSessionReady: Promise.resolve(), readAccountLease: () => null, mainWindow: () => null,
-    showMainWindow: unused, systemService: unused, accountClient: unused, hostOptions: unused, authorizeAccountRequest: unused,
+    showMainWindow: unused, systemService: unused, nativeChat: null, hostedChats: () => null, launch: unused, accountClient: unused,
+    hostOptions: unused, authorizeAccountRequest: unused, unattendedModel: () => null, windowsExecution: { mode: 'same-user' }, remoteFeatures: unused,
     billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
     notifyCustomer: () => 'requested',
     ...parts,
@@ -66,12 +67,12 @@ function hosted(chats: ReturnType<typeof createFakeHostedChatPort>): HostedChats
   } as HostedChats
 }
 
-async function createFixture(extras: AutomationHostExtras = {}, userDataDirectory = createDirectory()) {
+async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userDataDirectory = createDirectory()) {
   let lease: UiAccountLease | null = alice
   const chats = createFakeHostedChatPort({ origin: 'automation', lease })
   const notices: CustomerNotification[] = []
   const log = vi.fn()
-  const environment: UiDomainEnvironment & AutomationHostExtras = {
+  const environment: UiDomainEnvironment = {
     ...createHostParts({
       userDataDirectory,
       runtimeLog: { log, exception: vi.fn() },
@@ -81,10 +82,12 @@ async function createFixture(extras: AutomationHostExtras = {}, userDataDirector
       },
     }),
     captureAccount: () => (lease ? { lease, isCurrent: () => true } : null),
+    readLaunchAtLogin: async () => null,
+    writeLaunchAtLogin: async () => { throw new Error('当前运行环境不能设置开机自动启动。') },
     hostedChats: () => hosted(chats),
     ...extras,
   }
-  const runtime = createAutomationsRuntime(environment)!
+  const runtime = createAutomationsRuntime(environment)
   await vi.waitFor(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
   return {
     runtime, environment, chats, notices, log, userDataDirectory,
@@ -171,17 +174,18 @@ describe('automations runtime', () => {
     try {
       let lease: UiAccountLease = alice
       const chats = createFakeHostedChatPort({ origin: 'automation', lease })
-      let runtime!: NonNullable<ReturnType<typeof createAutomationsRuntime>>
+      let runtime!: ReturnType<typeof createAutomationsRuntime>
       const host = createUiDomainsHost({
         ...createHostParts({
           accountWork: createAccountWorkGate({ assertReady: () => undefined, revision: () => lease.sessionRevision }),
           readAccountLease: () => lease,
+          hostedChats: () => hosted(chats),
         }),
         urlPolicy: { rendererRoot: '/repo/dist-panels' },
         definitions: { automations: automationsDomain },
         factories: {
           automations(environment) {
-            runtime = createAutomationsRuntime({ ...environment, hostedChats: () => hosted(chats) })!
+            runtime = createAutomationsRuntime(environment)
             return runtime
           },
         },
@@ -214,9 +218,7 @@ describe('automations runtime', () => {
     }
   })
 
-  it('stays away without the entrance to the conversations, and shows only the settings this computer has', async () => {
-    expect(createAutomationsRuntime({ ...createHostParts(), captureAccount: () => null })).toBeNull()
-
+  it('sends nothing before the entrance to the conversations is there, and shows only the settings this computer has', async () => {
     const without = await createFixture({ hostedChats: () => null })
     expect(await without.tasks()).toMatchObject({ aiOptions: [], launchAtLogin: null })
     expect(await without.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: false, error: { code: 'OPERATION_FAILED' } })

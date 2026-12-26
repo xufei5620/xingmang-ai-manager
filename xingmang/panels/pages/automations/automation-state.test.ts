@@ -9,6 +9,7 @@ import {
   describeRunNote,
   describeSchedule,
   describeStop,
+  describeWaiting,
   draftFromTask,
   draftFromTemplate,
   findDraftProblem,
@@ -62,6 +63,24 @@ describe('automation run actions', () => {
   it('never offers to allow a request from the list, only to decline it or look at it', () => {
     expect(runActions(run('awaiting-confirmation', { pendingRequestId: 'r' }))).toEqual(['decline', 'review'])
     expect(runActions(run('awaiting-confirmation', { pendingRequestId: null }))).toEqual(['review'])
+  })
+
+  it('names the file that waits, and puts first that it can only be declined', () => {
+    const waiting = (change: Partial<AutomationRunView>) => describeRun(run('awaiting-confirmation', { pendingRequestId: 'r', ...change }))
+    expect(waiting({}).detail).toBeUndefined()
+    expect(waiting({ pendingChange: { action: 'modify', fileName: '日报.txt', fileCount: 1 } })).toMatchObject({ label: '待确认', detail: '待确认：修改 日报.txt' })
+    expect(waiting({ pendingChange: { action: 'several', fileName: '日报.txt', fileCount: 3 } }).detail).toBe('待确认：改动 日报.txt 等 3 个文件')
+    expect(waiting({ pendingChange: { action: 'delete', fileName: '旧的.txt', fileCount: 1 }, declineOnly: true }).detail).toBe('只能拒绝：删除 旧的.txt')
+    expect(waiting({ pendingChange: { action: 'move', fileName: '旧的.txt', fileCount: 2 }, declineOnly: true }).detail).toBe('只能拒绝：移动 旧的.txt 等 2 个文件')
+    expect(waiting({ declineOnly: true }).detail).toBe('只能拒绝')
+  })
+
+  it('says on Windows when the chosen AI stops to ask, and nothing on other systems', () => {
+    expect(describeWaiting('windows', 'codex')).toContain('读取文件、运行命令')
+    expect(describeWaiting('windows', 'claude')).toContain('修改文件、运行命令')
+    expect(describeWaiting('windows', '')).toBeNull()
+    expect(describeWaiting('macos', 'codex')).toBeNull()
+    expect(describeWaiting(undefined, 'codex')).toBeNull()
   })
 
   it('never offers to run again when the result is unknown', () => {

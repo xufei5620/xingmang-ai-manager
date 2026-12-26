@@ -34,6 +34,7 @@ import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, o
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
+import { useAutomationCount } from './pages/use-automation-count'
 import { findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
@@ -135,6 +136,7 @@ export function HostApp(props: HostAppProps) {
   )
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
+  const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
 
   useEffect(() => {
@@ -343,6 +345,7 @@ export function HostApp(props: HostAppProps) {
         openFeatures,
         showToast,
         navigate: (id) => openPage(id, 'page'),
+        openConversation,
       })
     }
     if (!chat) return null
@@ -417,6 +420,7 @@ export function HostApp(props: HostAppProps) {
         entries: sidebarEntries.map(describeEntry),
         apps: sidebarApps.map(describeEntry),
         openFeatures,
+        counts: { automations: automationCount },
         account,
         activeId: trail.current === 'conversation' ? 'history' : trail.current,
         notice,

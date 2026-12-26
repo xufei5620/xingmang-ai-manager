@@ -1,5 +1,6 @@
 import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
 import type { UiResult } from '../../../core/index'
+import type { DesktopPlatform } from '../../app/types'
 
 /** 推荐任务要靠它才做得成。传进来的名单里没有的，这条推荐就不显示。 */
 export type AutomationNeed = 'web' | 'image' | 'calendar' | 'shop' | 'payment'
@@ -49,6 +50,8 @@ export interface AutomationsPageProps {
   initialDraft?: AutomationTaskDraft
   /** 不给就不显示「选择文件夹」。 */
   folders?: boolean
+  /** 不给就不提醒这种电脑上 AI 什么时候会停下来问。 */
+  platform?: DesktopPlatform
   onUnfinishedChange(draft: AutomationTaskDraft | null): void
   onReload(): void
   onOpenConversation(conversationId: string): void

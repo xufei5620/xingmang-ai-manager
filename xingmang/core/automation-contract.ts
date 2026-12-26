@@ -77,6 +77,15 @@ export type AutomationPauseReason = 'ran-too-long' | 'failed-repeatedly'
 
 export type AutomationSkipReason = 'still-running' | 'awaiting-customer' | 'paused'
 
+/** 等客户批准的那一项要动哪些文件。 */
+export interface AutomationPendingChange {
+  /** 几种都有时是 several。 */
+  readonly action: 'create' | 'modify' | 'delete' | 'move' | 'several'
+  /** 头一个文件的名字，不带文件夹。 */
+  readonly fileName: string
+  readonly fileCount: number
+}
+
 export interface AutomationRunView {
   readonly runId: string
   /** 试运行还没创建的任务时为 null。 */
@@ -101,6 +110,10 @@ export interface AutomationRunView {
   readonly resume: 'continue' | 'retry' | null
   /** 等客户批准的那一项，「拒绝」时带回来。 */
   readonly pendingRequestId: string | null
+  /** 要删除、移动的只写那几个，那是只能拒绝的原因。命令、认不准的都是 null。 */
+  readonly pendingChange: AutomationPendingChange | null
+  /** 等客户批准的那一项只能拒绝：要删除、移动文件，或者看不全它要做什么。 */
+  readonly declineOnly: boolean
   /** 对话里的回答能不能写进任务内容。保密内容和批准不能。 */
   readonly canRemember: boolean
   readonly costLabel: string | null

@@ -26,6 +26,31 @@ export default function register({ check, open }) {
     }
   })
 
+  check('on Windows the editor says when the AI stops to ask, and still fits the smallest window', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await enterFromSidebar(page)
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    await dialog.getByText('修改文件、运行命令前会先询问').waitFor()
+    await dialog.getByRole('button', { name: 'DeepSeek' }).click()
+    await page.getByRole('menuitemradio', { name: 'Codex' }).click()
+    await dialog.getByText('读取文件、运行命令前会先询问').waitFor()
+    for (const button of ['创建', '试运行', '关闭']) {
+      const box = await dialog.getByRole('button', { name: button, exact: true }).boundingBox()
+      assert.ok(box.y >= 0 && box.y + box.height <= 560, `看不到「${button}」`)
+    }
+  })
+
+  check('a run that wants to delete a file names it and can only be declined', async (page) => {
+    await enterFromSidebar(page)
+    const row = page.locator('.automations-run', { hasText: '每周壁纸' })
+    await row.getByText('只能拒绝：删除 旧壁纸.png').waitFor()
+    assert.deepEqual(await row.getByRole('button').allInnerTexts(), ['拒绝', '查看'])
+    assert.equal(await page.getByText('允许').count(), 0)
+    await row.getByRole('button', { name: '拒绝' }).click()
+    await row.getByText('已停止').waitFor()
+  })
+
   check('an empty task is not created, and the typed one can be created and undone', async (page) => {
     await enterFromSidebar(page)
     const cards = page.locator('.automations-card')

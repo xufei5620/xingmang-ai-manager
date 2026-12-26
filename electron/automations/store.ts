@@ -4,7 +4,7 @@ import { createAccountFile } from './account-file'
 import { isAutomationSchedule, isLocalSlot, type AutomationSchedule, type LocalSlot } from './schedule'
 import {
   AUTOMATION_LIMITS,
-  type AutomationFailureReason, type AutomationFolder, type AutomationPauseReason, type AutomationRunStatus,
+  type AutomationFailureReason, type AutomationFolder, type AutomationPauseReason, type AutomationPendingChange, type AutomationRunStatus,
   type AutomationRunView, type AutomationSkipReason,
 } from '../ui-bridge/core/automation-contract'
 
@@ -57,6 +57,9 @@ export interface StoredRun {
   readonly sentCount: number
   readonly hasProgress: boolean
   readonly pendingRequestId: string | null
+  /** 这两项说的是 pendingRequestId 那一项，它没了就不算数。 */
+  readonly pendingChange?: AutomationPendingChange | null
+  readonly declineOnly?: boolean
   readonly canRemember: boolean
   /** 问过保密的问题。AI 可能把答案又说一遍，所以回答不留摘要。 */
   readonly askedSecret?: boolean
@@ -93,6 +96,7 @@ const failureReasons: ReadonlySet<string> = new Set<AutomationFailureReason>([
   'network', 'insufficient-balance', 'ai-unavailable', 'ai-busy', 'tool-exited', 'folder-unavailable',
   'app-restarted', 'account-switched', 'other',
 ])
+const changeActions: ReadonlySet<string> = new Set<AutomationPendingChange['action']>(['create', 'modify', 'delete', 'move', 'several'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -123,6 +127,11 @@ export function isStoredTask(value: unknown): value is StoredTask {
     && (value.before === undefined || isLocalSlot(value.before)) && Number.isSafeInteger(value.failures)
 }
 
+function isPendingChange(value: unknown): value is AutomationPendingChange {
+  return isRecord(value) && isText(value.fileName) && Number.isSafeInteger(value.fileCount)
+    && typeof value.action === 'string' && changeActions.has(value.action)
+}
+
 export function isStoredRun(value: unknown): value is StoredRun {
   return isRecord(value) && isText(value.runId, 64) && isNullable(value.taskId, isShortText) && isText(value.title)
     && isText(value.content, 100_000) && isText(value.providerId) && isNullable(value.folderId, isShortText)
@@ -137,6 +146,8 @@ export function isStoredRun(value: unknown): value is StoredRun {
     && Array.isArray(value.requestIds) && value.requestIds.every((id) => isText(id, 200))
     && Number.isSafeInteger(value.sentCount)
     && typeof value.hasProgress === 'boolean' && isNullable(value.pendingRequestId, isShortText)
+    && (value.pendingChange === undefined || isNullable(value.pendingChange, isPendingChange))
+    && (value.declineOnly === undefined || typeof value.declineOnly === 'boolean')
     && typeof value.canRemember === 'boolean' && (value.askedSecret === undefined || typeof value.askedSecret === 'boolean')
     && isNullable(value.costLabel, isShortText)
 }

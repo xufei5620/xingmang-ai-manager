@@ -2,7 +2,8 @@
 //   export { createMailRuntime as mail } from './mail'
 // 还没接通的先不要加：没加就不建服务，界面上也没有入口。完整步骤见 docs/1.0/17-add-a-domain.md。
 
-// 自动任务（automations）：等对话服务的内部入口进来再登记，见 docs/1.0/19-automations-wiring.md
+// 自动任务（automations）
+export { createAutomationsRuntime as automations } from './automations'
 
 // 邮件（mail）
 

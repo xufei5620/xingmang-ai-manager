@@ -642,6 +642,8 @@ export function createAutomationSession(
           ...item,
           status: event.kind === 'answer' ? 'awaiting-answer' : 'awaiting-confirmation',
           pendingRequestId: event.requestId,
+          pendingChange: event.change ?? null,
+          declineOnly: event.declineOnly ?? false,
           // 界面传来的那句话对不上是哪一题的答案，问过保密的以后都不给记。
           canRemember: event.kind === 'answer' && !askedSecret,
           askedSecret,

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
-import { createSampleActions, everythingAvailable, sampleNow, sampleOverview, skippedOverview, waitingAnswerOverview } from '../../fixtures/automations'
+import { createSampleActions, everythingAvailable, sampleNow, deletingOverview, sampleOverview, skippedOverview, waitingAnswerOverview } from '../../fixtures/automations'
 import { sampleCounts } from '../../fixtures/shell'
+import type { DesktopPlatform } from '../../app/types'
 import { createBlankDraft } from '../../pages/automations/automation-state'
 import { AutomationsPage } from '../../pages/automations/AutomationsPage'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
@@ -9,8 +10,9 @@ import { definePreviewPage, type PreviewContext } from '../preview-page'
 interface AutomationsPreviewData {
   overview: AutomationOverview
   initialDraft?: AutomationTaskDraft
-  /** 界面稿里没有「选择文件夹」，跟它比的画面不带。 */
+  /** 界面稿里没有「选择文件夹」和 Windows 上那句提醒，跟它比的画面不带。 */
   folders?: boolean
+  platform?: DesktopPlatform
   scrolledToEnd?: boolean
 }
 
@@ -38,6 +40,7 @@ function AutomationsPreview({ data, context }: { data: AutomationsPreviewData; c
       unfinished={unfinished}
       initialDraft={data.initialDraft}
       folders={data.folders}
+      platform={data.platform}
       onUnfinishedChange={setUnfinished}
       onReload={() => setDamaged(false)}
       onOpenConversation={() => context.goTo('conversation')}
@@ -54,7 +57,7 @@ const waitingCounts = { ...sampleCounts, automations: 3 }
 export default definePreviewPage<AutomationsPreviewData>({
   id: 'automations',
   place: 'main',
-  data: { overview: { ...sampleOverview, launchAtLogin: false }, folders: true },
+  data: { overview: deletingOverview, folders: true, platform: 'windows' },
   scenarios: {
     自动任务: { counts, data: { overview: sampleOverview } },
     自动任务_新建任务: { counts, open: '每日单词', data: { overview: sampleOverview } },

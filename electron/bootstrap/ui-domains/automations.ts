@@ -4,28 +4,17 @@ import { createFolderBook } from '../../automations/folder-book'
 import { createHostedConversations } from '../../automations/hosted-conversations'
 import { createAutomationService } from '../../automations/service'
 import { createAutomationStore } from '../../automations/store'
-import type { HostedChats } from '../../native-chat/internal/types'
 import type { AutomationDomainService } from '../../ui-bridge/core/automation-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveUnattendedParts } from './unattended'
-
-/** 公用的那份环境里还没有的两样。main.ts 给了就用，没给的那一块不出现。 */
-export interface AutomationHostExtras {
-  /** 对话服务的内部入口。每次用时现取，还没建好时给 null。没有它就没有自动任务。 */
-  readonly hostedChats?: () => HostedChats | null
-  /** 开机自动启动，这台电脑上设不了时给 null。没有它，页面上就没有那一行。 */
-  readonly readLaunchAtLogin?: () => Promise<boolean | null>
-  readonly writeLaunchAtLogin?: (enabled: boolean) => Promise<void>
-}
 
 function startTimer(callback: () => void, delayMs: number): () => void {
   const timer = setTimeout(callback, delayMs)
   return () => clearTimeout(timer)
 }
 
-export function createAutomationsRuntime(environment: UiDomainEnvironment & AutomationHostExtras): UiDomainRuntime<AutomationDomainService> | null {
-  const { runtimeLog, hostedChats } = environment
-  if (!hostedChats) return null
+export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDomainRuntime<AutomationDomainService> {
+  const { runtimeLog } = environment
   const files = { userDataPath: environment.userDataDirectory, storage: safeStorage }
   const folders = createFolderBook(files)
   let disposed = false
@@ -39,7 +28,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment & Auto
 
   const service = createAutomationService({
     store: createAutomationStore(files),
-    conversations: createHostedConversations(() => hostedChats()?.port('automation') ?? null, folders),
+    conversations: createHostedConversations(() => environment.hostedChats()?.port('automation') ?? null, folders),
     host: {
       notify: ({ key, title, body }) => void environment.notifyCustomer({ key: `automations:${key}`, title, body }),
       async chooseFolder(lease) {
@@ -48,11 +37,8 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment & Auto
         return folder === null ? null : folders.add(ownerOfLease(lease), folder)
       },
       resolveFolder: (lease, folderId) => folders.resolve(ownerOfLease(lease), folderId),
-      readLaunchAtLogin: async () => await environment.readLaunchAtLogin?.() ?? null,
-      async writeLaunchAtLogin(enabled) {
-        if (!environment.writeLaunchAtLogin) throw new Error('这里不能设置开机启动')
-        await environment.writeLaunchAtLogin(enabled)
-      },
+      readLaunchAtLogin: () => environment.readLaunchAtLogin(),
+      writeLaunchAtLogin: (enabled) => environment.writeLaunchAtLogin(enabled),
     },
     limiter: resolveUnattendedParts(environment).limiter,
     now: () => new Date(),

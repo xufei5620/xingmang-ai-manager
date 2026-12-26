@@ -368,16 +368,17 @@ describe('automation service', () => {
   })
 
   it('drops an unanswered approval after a restart', async () => {
+    const change = { action: 'delete', fileName: '旧的.txt', fileCount: 1 } as const
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)
-    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'confirmation', requestId: 'a1', canRemember: true })
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'confirmation', requestId: 'a1', canRemember: true, change, declineOnly: true })
     const [waiting] = (await fixture.overview()).runs
-    expect(waiting).toMatchObject({ status: 'awaiting-confirmation', canRemember: false })
+    expect(waiting).toMatchObject({ status: 'awaiting-confirmation', canRemember: false, pendingChange: change, declineOnly: true })
     expect(await fixture.service.declineRequest({ runId: waiting.runId, requestId: 'other' })).toMatchObject({ ok: false, error: { code: 'REQUEST_EXPIRED' } })
     expect((await fixture.service.declineRequest({ runId: waiting.runId, requestId: 'a1' })).ok).toBe(true)
     expect(fixture.conversations.declined).toEqual(['a1'])
     await fixture.crash()
-    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', pendingRequestId: null, resume: 'continue' })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', pendingRequestId: null, pendingChange: null, declineOnly: false, resume: 'continue' })
   })
 
   it('leaves a customer who is approving one step after another alone, and comes back when they have left', async () => {

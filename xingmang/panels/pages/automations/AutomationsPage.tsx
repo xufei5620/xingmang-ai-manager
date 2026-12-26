@@ -96,13 +96,14 @@ interface RunRowProps {
 
 function RunRow({ run, attention, now, busy, onAction }: RunRowProps) {
   const look = describeRun(run, attention)
+  const state = look.detail ?? look.label
   const note = describeRunNote(run)
   return (
     <li className="automations-run">
       {/* 没运行的那一次写它本来该几点，不写记下来的时间。 */}
       <span className="automations-run-time">{describeMoment(run.status === 'skipped' ? run.scheduledFor ?? run.startedAt : run.startedAt, now)}</span>
       <span className="automations-run-title"><b title={run.title}>{run.title}</b>{note && <small title={note}>{note}</small>}</span>
-      <span className="automations-run-state"><span className={`automations-tone-${look.tone}`} title={look.label}><Icon name={look.icon} size={16} /><span>{look.label}</span></span></span>
+      <span className="automations-run-state"><span className={`automations-tone-${look.tone}`} title={state}><Icon name={look.icon} size={16} /><span>{state}</span></span></span>
       <span className="automations-run-cost">{run.costLabel}</span>
       {runActions(run).map((action) => (
         <Button
@@ -326,6 +327,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           aiOptions={aiOptions}
           launchAtLogin={loaded.launchAtLogin}
           folders={props.folders ?? false}
+          platform={props.platform}
           onChange={changeDraft}
           onChooseFolder={() => void perform(() => actions.chooseFolder(), (folder) => {
             if (folder) setEditor((current) => current && { ...current, folder, draft: { ...current.draft, folderId: folder.folderId } })
