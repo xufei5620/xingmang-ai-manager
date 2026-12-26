@@ -683,6 +683,10 @@
     "page": "p-chat",
     "script": "chs('endm');draw();chpos()"
   },
+  "对话状态47_中途失败": {
+    "page": "p-chat",
+    "script": "chs('resx');draw();chpos()"
+  },
   "对话状态_深色1_正在回答": {
     "page": "p-chat",
     "script": "S.theme='dark';chs('txt');draw();chpos()"

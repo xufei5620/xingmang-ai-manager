@@ -52,6 +52,7 @@ const taoap=id=>apcard({i:'terminal',t:'运行命令',s:'安装短信组件，�
 const CHE={
 net:()=>['wifi-off','网络连接已断开','已生成的内容已保留',[['chgo','继续',1]]],
 res:n=>['circle-alert','回答失败',`${n} 服务暂时无响应`,[['chgo','重试',1]]],
+resx:n=>['circle-alert','回答已中断',`${n} 服务暂时无响应，已完成的步骤已保留`,[['chgo','继续',1]]],
 bal:()=>['wallet','余额不足','充值后可从当前进度继续',[['chpay','充值',1]]],
 paid:()=>['circle-check','充值成功，当前余额 ¥100.08','',[['chgo','继续',1]],'good'],
 ins:n=>['package','未安装 '+n,'安装后可继续此对话',[['chins','安装',1]],'soft'],
@@ -138,8 +139,9 @@ const chbody=()=>{const c=S.ch,s=c.st,B={con:()=>`<span class="thk">正在启动
  pln:()=>chst(2)+chpln()+cac(),
  ap:()=>c.ap=='plan'?chst(2)+chpln():chst(c.ap=='cmd'||c.ap=='raw'||c.ap=='sub'?3:4)+(c.ap=='sub'?`<div class="cst" data-k="st-s"><div class="trw">${I('bot',16)}<span class="nw">2 个子智能体</span></div><div class="csb"><div class="csf">${I('hand',15,'color:var(--gold)')}<span class="g">核对退款订单</span><span class="gdt">等待批准</span></div><div class="csf"><span class="spin">${I('loader-circle',15)}</span><span class="g">统一客户名称</span><span class="m3">进行中</span></div></div></div>`:chw()),
  no:()=>chst(4)+cst('n','ban','已拒绝删除 3 个文件','',CHA.del.d.map(d=>`<div class="csf">${I(d[1],15)}${d[0]}</div>`).join(''))+`<div class="md"><p>已保留原文件。新的汇总表已写入 <code>客户汇总.xlsx</code>，旧文件可稍后自行处理。</p></div>`+cac(),
- stop:()=>chst(5)+`<div class="md"><p>${CHP[0].slice(0,57)}</p></div><div class="r" style="gap:12px" data-k="stp"><span class="m3">已停止</span><button class="b" style="height:36px" ${act('chgo')}>继续</button></div>`,
- err:()=>(c.er=='net'||c.er=='cut'?chst(5)+`<div class="md"><p>${CHP[0].slice(0,57)}</p></div>`:/^(bal|paid|full|res)$/.test(c.er)?chst(4):''),
+ // 停在哪一步就留到哪一步；动过文件才有清单。什么都还没做时是重新发一遍，叫“重试”
+ stop:()=>{const n=c.sn??5;return chst(n)+(n==5?`<div class="md"><p>${CHP[0].slice(0,57)}</p></div>${cfc()}`:'')+`<div class="r" style="gap:12px" data-k="stp"><span class="m3">已停止</span><button class="b" style="height:36px" ${act('chgo')}>${n?'继续':'重试'}</button></div>`},
+ err:()=>(/^(net|cut|resx)$/.test(c.er)?chst(5)+`<div class="md"><p>${CHP[0].slice(0,57)}</p></div>${cfc()}`:/^(bal|paid|full)$/.test(c.er)?chst(4):''),
  end:()=>chdone()+chans()+cfc()+cac(),
  long:()=>chlong()+cac(),md:()=>chmd()+cac(),up:()=>chlong()+chtx(24)}
  if(s=='load'||s=='bad')return s=='load'?chsk():chbad()
@@ -153,7 +155,7 @@ P['p-chat']=()=>{const c=S.ch,k=S.cvs.chat,run=!c.un&&/^(con|thk|run|txt|up)$/.t
 // 每一种状态的样子，拍图和点着看都从这里进
 const CHS={con:['正在启动'],thk:['正在思考'],thkx:['思考展开',{st:'thk',x:{a:1}}],run:['运行中'],runx:['步骤展开',{st:'run',x:{r:1}}],txt:['正在回答',{st:'txt',n:96}],stop:['已停止'],end:['已完成'],endp:['处理过程',{st:'end',x:{p:1}}],endc:['命令和输出',{st:'end',x:{p:1,c:1}}],endf:['文件改动',{st:'end',x:{'f客户名单.csv':1}}],
  cmd:['运行命令',{st:'ap',ap:'cmd'}],cmdx:['查看命令',{st:'ap',ap:'cmd',x:{cx:1}}],raw:['无说明',{st:'ap',ap:'raw'}],edit:['修改文件',{st:'ap',ap:'edit'}],editx:['查看改动',{st:'ap',ap:'edit',x:{'a客户名单.csv':1}}],del:['删除文件',{st:'ap',ap:'del'}],delx:['未识别',{st:'ap',ap:'delx'}],delc:['删除命令',{st:'ap',ap:'del',x:{cx:1}}],multi:['多条命令',{st:'ap',ap:'multi'}],adm:['管理员',{st:'ap',ap:'adm'}],part:['内容不完整',{st:'ap',ap:'part'}],plan:['计划',{st:'ap',ap:'plan'}],sub:['子智能体',{st:'ap',ap:'sub'}],no:['已拒绝'],
- un:['未发送',{st:'run',un:1}],res:['回答失败',{st:'err',er:'res'}],net:['网络中断',{st:'err',er:'net'}],cut:['重启后',{st:'err',er:'cut'}],bal:['余额不足',{st:'err',er:'bal'}],paid:['充值后',{st:'err',er:'paid'}],ins:['未安装',{st:'err',er:'ins',v:'cc'}],insr:['安装中',{st:'err',er:'insr',v:'cc'}],auth:['登录失效',{st:'err',er:'auth'}],full:['上下文已满',{st:'err',er:'full'}],mod:['模型不可用',{st:'err',er:'mod'}],
+ un:['未发送',{st:'run',un:1}],res:['回答失败',{st:'err',er:'res'}],resx:['中途失败',{st:'err',er:'resx'}],net:['网络中断',{st:'err',er:'net'}],cut:['重启后',{st:'err',er:'cut'}],bal:['余额不足',{st:'err',er:'bal'}],paid:['充值后',{st:'err',er:'paid'}],ins:['未安装',{st:'err',er:'ins',v:'cc'}],insr:['安装中',{st:'err',er:'insr',v:'cc'}],auth:['登录失效',{st:'err',er:'auth'}],full:['上下文已满',{st:'err',er:'full'}],mod:['模型不可用',{st:'err',er:'mod'}],
  endm:['改动不全',{st:'end',pt:1}],load:['读取中'],bad:['读取失败'],old:['较早内容',{st:'end',old:'bad'}],md:['排版'],long:['长代码'],lt:['宽表格',{st:'long'}],longo:['代码展开',{st:'long',x:{c1:1}}],lq:['长提问'],up:['回到最新',{st:'up',up:1}]}
 let CHI=0
 const chs=(k,x={})=>{clearInterval(CHI);CHI=0;S.ch={st:k,ap:'',er:'',x:{},up:0,said:[],v:'cx',t:0,n:9e9,kk:k,...CHS[k]?.[1],...x};S.cvs.chat=cf0(S.ch.v,S.ch.v=='cc'?0:1,1,0,k=='full'?100:S.ch.st=='con'||S.ch.er=='ins'?null:14);S.balx=k=='bal'?'0.08':k=='paid'?'100.08':''}
@@ -169,10 +171,10 @@ function chAct(a){const [v,k]=[a.split(':')[0],a.split(':').slice(1).join(':')]
  const c=S.ch
  if(v=='chk'){chs(k);if(S.page!='p-chat')to('p-chat');draw();chpos();return 1}
  if(v=='chx'){c.x={...c.x,[k]:!c.x[k]};const l=$('#chl'),y=l?.scrollTop;if(l)l._b=0;draw();if(l)l.scrollTop=y;return 1}
- if(v=='chstop'){clearInterval(CHI);c.st='stop';c.ap='';draw();return 1}
+ if(v=='chstop'){clearInterval(CHI);c.sn={con:0,thk:1,run:3,ap:4}[c.st]??5;c.st='stop';c.ap='';draw();return 1}
  // 卡片刚换上来的半秒里点到的，多半是冲着别的按钮去的，不算
  if(/^ch(ok|no)$/.test(v)){if(Date.now()-(c.at0||0)<500)return 1;if(v=='chno'){if(c.ap=='plan'){c.st='pln';S.fo='#say'}else c.st='no';c.ap='';draw()}else chplay(c.ap=='plan'?'run':'txt');return 1}
- if(v=='chgo'){chplay(c.st=='stop'||c.er=='net'||c.er=='cut'||c.er=='bal'||c.er=='paid'?'txt':'con');draw();return 1}
+ if(v=='chgo'){chplay(c.st=='stop'&&c.sn!=null&&c.sn<5?c.sn>2?'run':c.sn?'thk':'con':c.st=='stop'||c.er=='net'||c.er=='cut'||c.er=='resx'||c.er=='bal'||c.er=='paid'?'txt':'con');draw();return 1}
  if(v=='chup'){c.up=0;const l=$('#chl');l._b=1;draw();l.scrollTop=1e6;return 1}
  if(v=='chcp'||v=='chct'){toast(v=='chcp'?'已复制':'已复制，可粘贴到 Excel');return 1}
  if(v=='chlk'){toast('将在浏览器中打开 example.com');return 1}
