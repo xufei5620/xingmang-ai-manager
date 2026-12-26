@@ -49,7 +49,7 @@ export function HostCrashPage({ search }: { search: string }) {
     let current = true
     void readRecoveryInfo(bridge, (done) => { setTimeout(done, infoTimeoutMs) }).then((next) => { if (current) setInfo(next) })
     void bridge?.window.getState().then((result) => { if (current && result.ok) setMaximized(result.data.maximized) }, () => undefined)
-    const unsubscribe = bridge?.window.subscribe(({ state }) => setMaximized(state.maximized))
+    const unsubscribe = bridge?.window.subscribe((event) => { if (event.type === 'state-changed') setMaximized(event.state.maximized) })
     return () => { current = false; unsubscribe?.() }
   }, [bridge])
 

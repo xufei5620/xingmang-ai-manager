@@ -24,10 +24,17 @@ export type UiThemeChoice = 'light' | 'dark' | 'auto'
 /** 界面只说要开哪一个，网址由主进程按这一包的账号站定，不收网址。 */
 export type UiWindowLinkTarget = 'account-website' | 'terms' | 'privacy' | 'support'
 
+/** 托盘菜单、系统通知要界面打开的那一页。 */
+export type UiRequestedPage = 'recharge' | 'settings' | 'updates'
+
 export type UiWindowEvent =
   | {
       readonly type: 'state-changed'
       readonly state: UiWindowState
+    }
+  | {
+      readonly type: 'page-requested'
+      readonly page: UiRequestedPage
     }
 
 export interface UiWindowActivity {

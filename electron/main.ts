@@ -1,6 +1,5 @@
 import path from 'node:path'
 import os from 'node:os'
-import QRCode from 'qrcode'
 import {
   app,
   BrowserWindow,
@@ -240,6 +239,7 @@ import {
   v1WindowChrome,
   windowIconFileName,
 } from './window-presentation'
+import type { UiRequestedPage } from './ui-bridge/contract'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
 import { createUiChatHost } from './bootstrap/ui-chat'
 import { writeAtomicSafeUtf8File } from './safe-local-data'
@@ -1356,7 +1356,14 @@ if (!hasSingleInstanceLock) {
       packagedUi: uiShell.packagedUi,
       trialSwitchAllowed: uiShell.trialSwitchAllowed,
     })
-    if (uiShell.activeUi === '1.0') setWindowChrome(v1WindowChrome)
+    if (uiShell.activeUi === '1.0') {
+      setWindowChrome(v1WindowChrome)
+      // 1.0 的设置和更新页接上之前，Mac 应用菜单里先不出这两项。
+      for (const id of ['open-updates', 'open-settings']) {
+        const item = Menu.getApplicationMenu()?.getMenuItemById(id)
+        if (item) item.visible = false
+      }
+    }
     const urlPolicy = applicationUrlPolicy(uiShell)
     let uiServices: UiServicesHost | null = null
     let managedMainWindow: BrowserWindow | null = null
@@ -1863,8 +1870,15 @@ if (!hasSingleInstanceLock) {
     // 界面最后一次读到的公告：界面关着时主进程拿它比对有没有新公告（released-renderer-watch.ts）。
     let lastRendererNotice: string | null = null
     // 跳页、打开工具、外部链接要界面接住才算数：界面关着、正在重新加载时先存着，好了再发。
+    const requestedPages: Partial<Record<RendererNavigationTarget, UiRequestedPage>> = { topup: 'recharge', settings: 'settings', updates: 'updates' }
     const deliverToMainWindow = <Event extends 'onNavigate' | 'onLaunchTool' | 'onExternalDeepLink'>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
-      const send = () => sendToMainWindow(event, payload)
+      const send = () => {
+        if (uiShell.activeUi === 'classic') return sendToMainWindow(event, payload)
+        // 1.0 界面收不到经典界面那套消息，能打开的页面走它自己那条。
+        const page = event === 'onNavigate' ? requestedPages[payload as RendererNavigationTarget] : undefined
+        if (page) uiServices?.requestPage(page)
+        return page !== undefined
+      }
       if (mainRendererRelease) mainRendererRelease.deliver(event, send)
       else send()
     }
@@ -3357,7 +3371,7 @@ if (!hasSingleInstanceLock) {
         try { return await uiServices?.switchTrialUi() ?? false } finally { runningWorkConfirmed = false }
       },
       countRunningTasks: () => uiServices?.activeWork().reduce((total, { count }) => total + count, 0),
-      createSupportQr: () => QRCode.toDataURL(accounts.getSiteId() === 'solov' ? supportServiceUrl : sub2ApiSupportServiceUrl, { width: 320, margin: 1, errorCorrectionLevel: 'M' }),
+      createSupportQr: async () => (await import('qrcode')).default.toDataURL(accounts.getSiteId() === 'solov' ? supportServiceUrl : sub2ApiSupportServiceUrl, { width: 320, margin: 1, errorCorrectionLevel: 'M' }),
       exportReport: async () => {
         const saveOptions = {
           title: '导出诊断报告',
@@ -3388,7 +3402,36 @@ if (!hasSingleInstanceLock) {
         return () => { window.removeListener('show', run) }
       },
     }) : null
-    if (uiRecovery) quitCleanup.add('ui-recovery', () => uiRecovery.dispose())
+    quitCleanup.add('ui-recovery', () => uiRecovery?.dispose())
+    const nativeChat = uiShell.activeUi === '1.0' ? createNativeChatService({
+      currentLease: () => resolveOrcaAccountLeaseFromSession(
+        accounts.getSiteId(),
+        accounts.client.getSessionState(),
+        accounts.client.getSessionRevision!(),
+      ),
+      chooseFolder: async () => {
+        const options = { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'> }
+        const parent = managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null
+        const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
+        return result.canceled ? null : result.filePaths[0] ?? null
+      },
+      accountService,
+      getAccountGroupHints: readAccountGroupHints,
+      // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
+      routes: networkRoutes.relayRouting,
+      coordinator: chatCredentials,
+      codexhostHost,
+      userDataPath: managerDataDirectory,
+      bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(app.getAppPath()),
+      isPackaged: app.isPackaged,
+      windowsExecutionMode: windowsCliExecutionMode,
+    }) : null
+    const uiChat = nativeChat ? createUiChatHost({
+      service: nativeChat,
+      onInstallationQueueChange: (listener) => systemService.onInstallationQueueChange(listener),
+      onRouteChange: (listener) => relayRouteController.subscribe(listener),
+      onError: (error) => runtimeLog.exception('ipc', 'ui-chat.tools-changed.failed', error),
+    }) : null
     uiServices = createUiServicesHost({
       uiShell,
       ...(uiRecovery ? { recovery: uiRecovery.service } : {}),
@@ -3431,34 +3474,7 @@ if (!hasSingleInstanceLock) {
           runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败')
         }),
       },
-      createChat: () => createUiChatHost({
-        service: createNativeChatService({
-          currentLease: () => resolveOrcaAccountLeaseFromSession(
-            accounts.getSiteId(),
-            accounts.client.getSessionState(),
-            accounts.client.getSessionRevision!(),
-          ),
-          chooseFolder: async () => {
-            const options = { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'> }
-            const parent = managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null
-            const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
-            return result.canceled ? null : result.filePaths[0] ?? null
-          },
-          accountService,
-          getAccountGroupHints: readAccountGroupHints,
-          // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
-          routes: networkRoutes.relayRouting,
-          coordinator: chatCredentials,
-          codexhostHost,
-          userDataPath: managerDataDirectory,
-          bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(app.getAppPath()),
-          isPackaged: app.isPackaged,
-          windowsExecutionMode: windowsCliExecutionMode,
-        }),
-        onInstallationQueueChange: (listener) => systemService.onInstallationQueueChange(listener),
-        onRouteChange: (listener) => relayRouteController.subscribe(listener),
-        onError: (error) => runtimeLog.exception('ipc', 'ui-chat.tools-changed.failed', error),
-      }),
+      ...(uiChat ? { chat: uiChat } : {}),
       readThemeChoice: () => {
         const preference = new PlatformSettingsStore(platformPreferencesPath, systemService.readStoredConfig().theme).read().themePreference
         return preference === 'system' ? 'auto' : preference
@@ -3495,6 +3511,8 @@ if (!hasSingleInstanceLock) {
         mainWindow: () => managedMainWindow,
         showMainWindow: () => showMainWindow(),
         systemService,
+        nativeChat,
+        launch: { currentVersion: app.getVersion(), hadPriorRun, installedRelease },
         currentBusiness,
         notify: (request) => hostNotifier()(request),
         sessionFetch,
@@ -4326,6 +4344,7 @@ if (!hasSingleInstanceLock) {
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },
+      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup'] as const, offersToolLaunch: false } : {}),
       ...(uiShell.trayUiSwitch
         ? {
             uiSwitchLabel: uiShell.trayUiSwitch.label,

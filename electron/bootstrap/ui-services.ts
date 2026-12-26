@@ -21,6 +21,7 @@ import type {
   UiThemeChoice,
   UiWindowLinkTarget,
   UiWindowActivity,
+  UiRequestedPage,
   UiWindowEvent,
   UiRecoveryService,
   UiWindowService,
@@ -116,7 +117,7 @@ export interface UiServicesHostOptions {
   readonly relaunchApp: () => Promise<boolean>
   /** 不给就照旧回「暂时不可用」。 */
   readonly account?: UiAccountHostOptions
-  readonly createChat?: () => UiChatHost
+  readonly chat?: UiChatHost
   readonly readThemeChoice?: () => UiThemeChoice
   readonly saveThemeChoice?: (choice: UiThemeChoice) => Promise<void>
   /** 网址由主进程自己定，过外链白名单再打开；打不开就抛。 */
@@ -135,6 +136,8 @@ export interface UiServicesHost {
   readonly windowService: UiWindowService | null
   attachWindow(window: BrowserWindow | UiWindowTarget): void
   onThemeChanged(theme: 'light' | 'dark'): void
+  /** 托盘、系统通知点了要打开某一页。界面没在时由调用的一方等它回来再发。 */
+  requestPage(page: UiRequestedPage): void
   onOnline(): void
   onAccountUsageChanged(event: { readonly scope: string }): void
   onQuiesceBeforePaymentSuspend(): void
@@ -343,6 +346,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       windowService: null,
       attachWindow: noOpUnsubscribe,
       onThemeChanged: noOpUnsubscribe,
+      requestPage: noOpUnsubscribe,
       onOnline: noOpUnsubscribe,
       onAccountUsageChanged: noOpUnsubscribe,
       onQuiesceBeforePaymentSuspend: noOpUnsubscribe,
@@ -396,8 +400,11 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   }
 
   function emitWindowState(): void {
+    emitWindowEvent({ type: 'state-changed', state: currentWindowState() })
+  }
+
+  function emitWindowEvent(event: UiWindowEvent): void {
     if (disposed) return
-    const event: UiWindowEvent = { type: 'state-changed', state: currentWindowState() }
     for (const listener of windowListeners) {
       try {
         listener(event)
@@ -488,7 +495,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   }
 
   const account = options.account ? createUiAccountHost(options.account) : null
-  const chat = options.createChat?.() ?? null
+  const chat = options.chat ?? null
 
   const registerBridge = options.registerBridge ?? registerUiBridgeHandlers
   const unregisterBridge = registerBridge({
@@ -611,6 +618,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       if (disposed || currentTheme === theme) return
       currentTheme = theme
       emitWindowState()
+    },
+    requestPage(page) {
+      emitWindowEvent({ type: 'page-requested', page })
     },
     onOnline() {
       if (disposed) return

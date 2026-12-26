@@ -368,13 +368,13 @@ describe('ui-services bootstrap host', () => {
         }) as never,
       },
       accountSessionReady: Promise.resolve(),
-      createChat: () => ({
+      chat: {
         service: createUnsupportedChatService(),
         getActiveTurnCount: () => running,
         quiesce: async () => { running = 0; calls.push('quiesce') },
         accountSwitched: async () => { calls.push(`switched:${userId}`) },
         dispose: async () => { calls.push('dispose') },
-      }),
+      },
     })
     expect(host.activeWork()).toEqual([{ label: '对话', count: 2 }])
     // 恢复登录可能在对话服务建好之前就做完了：开机总要告诉它一次现在是谁。

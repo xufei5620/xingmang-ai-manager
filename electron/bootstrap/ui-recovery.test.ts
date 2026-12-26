@@ -19,9 +19,8 @@ function createFixture(overrides: Partial<UiRecoveryOptions> = {}) {
     quit: vi.fn(),
     whenWindowVisible: vi.fn((run: () => void) => { run(); return () => {} }),
     now: () => clock,
-    ...overrides,
   }
-  return { options, recovery: createUiRecovery(options), advance: (milliseconds: number) => { clock += milliseconds } }
+  return { options, recovery: createUiRecovery({ ...options, ...overrides }), advance: (milliseconds: number) => { clock += milliseconds } }
 }
 
 describe('ui recovery', () => {

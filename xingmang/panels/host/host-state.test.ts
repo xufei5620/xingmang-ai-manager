@@ -8,8 +8,9 @@ const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', 
 function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) => { draw(); return () => undefined }) {
   const view = { state: createInitialHostState() as HostUiState }
   const chat = { disconnect: vi.fn(), connect: vi.fn(() => chat.disconnect), signIn: vi.fn(), catalogSettled: vi.fn(async () => undefined), noteBalance: vi.fn() }
-  const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame })
-  return { view, chat, session }
+  const pages: string[] = []
+  const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame, onPageRequested: (page) => { pages.push(page) } })
+  return { view, chat, session, pages }
 }
 
 describe('host session', () => {
@@ -72,6 +73,16 @@ describe('host session', () => {
     answerWindow(uiOk(fakeWindowState))
     await settle()
     expect(view.state).toMatchObject({ maximized: true, theme: 'dark', themeChoice: 'dark' })
+  })
+
+  it('passes on the page the tray asks for without touching the window state', async () => {
+    const fake = createFakeBridge()
+    const { pages, view } = mount(fake)
+    await settle()
+    const before = view.state
+    fake.emit.window({ type: 'page-requested', page: 'recharge' })
+    expect(pages).toEqual(['recharge'])
+    expect(view.state).toEqual(before)
   })
 
   it('drops a session and a balance that answer after the customer has signed out', async () => {

@@ -4,6 +4,8 @@ import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
 import type { UiBillingClient } from '../ui-services'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
+import type { InstalledRelease } from '../../installed-release'
+import type { NativeChatService } from '../../native-chat/service'
 import type { RuntimeLogStore } from '../../runtime-log'
 import type { SystemService } from '../../system-service'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -31,6 +33,14 @@ export interface UiDomainHostParts {
   readonly mainWindow: () => BrowserWindow | null
   readonly showMainWindow: () => void
   readonly systemService: SystemService
+  /** 首页和对话页用的那一份对话服务，不要另建。经典界面里是 null。换账号时先停它、先换它，再轮到各领域。 */
+  readonly nativeChat: NativeChatService | null
+  /** 这次打开时是哪一版、以前有没有用过。 */
+  readonly launch: {
+    readonly currentVersion: string
+    readonly hadPriorRun: boolean
+    readonly installedRelease: InstalledRelease
+  }
   /** 当前账号的客户端，换账号以后还是这一个，里面自己指到新账号。 */
   readonly accountClient: UiBillingClient
   /** 充值那一块已经建好的那一份。付款相关的领域从它拿服务，不要再建第二份。 */

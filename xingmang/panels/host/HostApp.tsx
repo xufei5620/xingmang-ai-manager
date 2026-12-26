@@ -17,7 +17,7 @@ import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
 import { HostLogin } from './account/HostLogin'
 import { HostRelogin } from './account/HostRelogin'
-import { readXingmangUiBridge, type UiWindowLinkTarget, type XingmangUiBridgeApi } from './bridge'
+import { readXingmangUiBridge, type UiRequestedPage, type UiWindowLinkTarget, type XingmangUiBridgeApi } from './bridge'
 import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
@@ -80,6 +80,7 @@ export function HostApp(props: HostAppProps) {
   const [leftRelogin, setLeftRelogin] = useState<'switch-account' | 'forgot-password' | 'code' | null>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
+  const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const chat = useMemo(() => activeBridge && createChatSession({
@@ -107,7 +108,7 @@ export function HostApp(props: HostAppProps) {
 
   useEffect(() => {
     if (!activeBridge || !chat) return
-    const mounted = mountHostSession(activeBridge, { updateState: setHostState, chat })
+    const mounted = mountHostSession(activeBridge, { updateState: setHostState, chat, onPageRequested: (page) => requestPage.current(page) })
     session.current = mounted
     return () => {
       session.current = null
@@ -190,6 +191,13 @@ export function HostApp(props: HostAppProps) {
     if (id === 'recharge') openLink('account-website')
     else notify(pendingFeatureText)
   }
+
+  useEffect(() => {
+    // 设置和版本更新还没接上，主进程那边也没把这两项放出来。
+    requestPage.current = (page) => {
+      if (page === 'recharge' && hostState.phase === 'signed-in') openPage('recharge', 'page')
+    }
+  })
 
   function openConversation(id: string): void {
     moveTo((trail) => enterPage(trail, 'conversation'), id)
