@@ -435,7 +435,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     async function picture(): Promise<DesktopToolReply> {
       for (;;) {
         const { seen } = await inspect({ type: 'look' }, null)
-        const answer = await attempt({ op: 'capture_region', target, params: { region: null, maxEdge: agentPayloadLimits.imageEdge } })
+        const answer = await attempt({ op: 'capture_region', target, params: { maxEdge: agentPayloadLimits.imageEdge } })
         if ('yielded' in answer || phase.status !== 'running') continue
         const { snapshotId, mimeType, width, height, data } = answer.payload
         snapshots = { ...snapshots, latest: 'image', image: { id: snapshotId, popup: popupOf(seen) } }

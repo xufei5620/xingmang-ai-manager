@@ -76,3 +76,6 @@ const simplifiedByTraditional: ReadonlyMap<string, string> = new Map([...traditi
 export function toSimplifiedChinese(value: string): string {
   return value.replace(/[\u4e00-\u9fff]/g, (character) => simplifiedByTraditional.get(character) ?? character)
 }
+
+/** 助手照同一份换，见 agent-rules.test-support.ts。 */
+export const chineseCharacterPairs = { traditional, simplified }

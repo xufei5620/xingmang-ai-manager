@@ -1,0 +1,34 @@
+//! 真的那套收话、判断、回话，接一张编出来的假桌面。给主进程那边的用例起一个“真的程序”用，也可以拿来试一条条请求。
+//!
+//! `dry <假桌面.json> [operate]`。做过的事一行一件写进假桌面文件里 `journalFile` 指的那个文件。它连不到真的鼠标键盘和屏幕：
+//! 那些代码只在可执行文件自己的模块里。
+
+use std::io::{BufReader, stdin, stdout};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use xm_cu_agent::desktop::Hands;
+use xm_cu_agent::fake::{FakeDesktop, FakeHands, Shared};
+use xm_cu_agent::gate::Gate;
+use xm_cu_agent::server::{Ending, Watcher, serve};
+use xm_cu_agent::session::Operator;
+
+fn main() -> ExitCode {
+    let mut arguments = std::env::args_os().skip(1);
+    let world = arguments.next().expect("第一个参数是假桌面的文件");
+    let operate = arguments.next().is_some_and(|mode| mode == "operate");
+    let shared = Shared::from_file(world.into());
+    let hands = operate.then(|| Box::new(FakeHands(shared.clone())) as Box<dyn Hands>);
+    let began = Instant::now();
+    let gate = Arc::new(Gate::new(hands, Box::new(move || began.elapsed().as_millis() as u64)));
+    let create = {
+        let gate = gate.clone();
+        move || Operator::new(FakeDesktop(shared), gate, false)
+    };
+    let watcher = Watcher::new(gate.clone());
+    match serve(BufReader::new(stdin()), stdout(), gate, watcher, create, |_| {}) {
+        Ending::Disconnected => ExitCode::SUCCESS,
+        Ending::Malformed => ExitCode::from(2),
+    }
+}

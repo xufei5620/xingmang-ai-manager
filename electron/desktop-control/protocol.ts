@@ -101,7 +101,7 @@ export type AgentCommand =
   | { readonly op: 'begin', readonly target: AgentTarget, readonly params: { readonly pauseOnInput: boolean } }
   | { readonly op: 'observe', readonly target: AgentTarget, readonly params: { readonly at: AgentPlace | null } }
   | { readonly op: 'inspect_tree', readonly target: AgentTarget, readonly params: { readonly maxNodes: number, readonly maxDepth: number } }
-  | { readonly op: 'capture_region', readonly target: AgentTarget, readonly params: { readonly region: AgentRect | null, readonly maxEdge: number } }
+  | { readonly op: 'capture_region', readonly target: AgentTarget, readonly params: { readonly maxEdge: number } }
   | {
     readonly op: 'click'
     readonly target: AgentTarget
@@ -170,6 +170,8 @@ export const agentFailureCodes = [
   /** 弹出了选文件的窗口，让客户自己选。 */
   'file_dialog',
   'customer_input',
+  /** 从开始或者客户上一次点“继续”算起，30 分钟或 200 步了。助手自己数的，跟主进程数的那份分开。 */
+  'limit_reached',
   'permission_missing',
   'capture_failed',
   'input_rejected',

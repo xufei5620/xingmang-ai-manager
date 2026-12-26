@@ -184,3 +184,9 @@ export function describeConfirmation(input: {
     fullText: total === 0 || short ? null : input.typed.map(({ field, text }) => `${displayScreenText(field, 20) || '没有名字的框'}：${displayFullText(text)}`).join('\n'),
   }
 }
+
+/** 助手照同样的分法再核一遍，见 agent-rules.test-support.ts。 */
+export const actionRiskRules = {
+  passiveRoles: [...passiveRoles], namelessRoles: [...namelessRoles], opaqueRoles: [...opaqueRoles], commandRoles: [...commandRoles], rowRoles: [...rowRoles], typableRoles: [...typableRoles],
+  doubleClickRoles: [...doubleClickRoles], longestCommandName,
+}

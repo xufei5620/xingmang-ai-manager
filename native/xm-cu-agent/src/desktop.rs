@@ -1,0 +1,115 @@
+//! 助手要用到的系统能力，收成两个接口。真的那一份在 `src/win/`，只编译进可执行文件；用例接 `fake.rs`。
+
+use crate::keys::Key;
+use crate::protocol::{Owner, Rect, Role, Session, Window};
+
+/// 读出来的一个控件。`node` 是桌面那一边认它用的，拿它可以再读一遍同一个控件。
+#[derive(Debug, Clone)]
+pub struct Element<Node> {
+    pub node: Node,
+    pub role: Role,
+    pub name: String,
+    /// 密码框一律不读，给 `None`。
+    pub value: Option<String>,
+    pub enabled: bool,
+    pub focused: bool,
+    /// 看不见的给 `None`。
+    pub bounds: Option<Rect>,
+}
+
+/// 一次写进好几行字，成没成。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inserted {
+    Done,
+    /// 没有一次写进去的办法。一个字都没写。
+    Unsupported,
+}
+
+pub struct Picture {
+    /// 图里拍的是屏幕上哪一块。
+    pub area: Rect,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// 看。读不出来的给 `None`，不猜；怎么算由 `session.rs` 决定，那里一律当成有问题。
+///
+/// 除了最后三个，都不改变客户电脑上的任何东西；最后三个只在闸门放行以后叫（见 `gate.rs`）。
+pub trait Desktop {
+    type Node: Clone;
+
+    /// 屏幕上能看见的主窗口。不许读窗口里面的东西：这时客户还没答应。
+    fn windows(&mut self) -> Vec<Window>;
+    fn window(&mut self, id: &str) -> Option<Window>;
+    /// 主窗口弹出来、挡在前面的那个小窗口。菜单、提示这类不算另一个窗口。
+    fn popup(&mut self, id: &str) -> Option<String>;
+    fn foreground(&mut self) -> Option<Owner>;
+    fn owner_at(&mut self, x: i32, y: i32) -> Option<Owner>;
+    fn session(&mut self) -> Session;
+    fn minimized(&mut self, id: &str) -> bool;
+    /// 窗口里面每一块的种类。
+    fn child_classes(&mut self, id: &str) -> Option<Vec<String>>;
+    /// 窗口里有没有网页，按控件自己说的认。
+    fn shows_page(&mut self, id: &str) -> Option<bool>;
+    fn shows_password(&mut self, id: &str) -> Option<bool>;
+
+    fn root(&mut self, id: &str) -> Option<Element<Self::Node>>;
+    fn children(&mut self, node: &Self::Node) -> Option<Vec<Element<Self::Node>>>;
+    /// 重新读一遍。没了给 `None`。
+    fn refresh(&mut self, node: &Self::Node) -> Option<Element<Self::Node>>;
+    fn element_at(&mut self, x: i32, y: i32) -> Option<Element<Self::Node>>;
+    /// 光标停在哪个控件上。停在别的软件里的不算，给 `None`。
+    fn focused(&mut self, process_id: u32) -> Option<Element<Self::Node>>;
+    fn same(&mut self, left: &Self::Node, right: &Self::Node) -> bool;
+    /// `inner` 是不是 `outer` 自己，或者在它里面。
+    fn within(&mut self, inner: &Self::Node, outer: &Self::Node) -> bool;
+
+    /// 星芒自己装在哪个文件夹。
+    fn host_directory(&mut self, process_id: u32) -> Option<String>;
+    /// 开始看着客户的鼠标键盘。看不了就不许开始操作。
+    fn watch(&mut self) -> bool;
+
+    /// 只画这几个窗口自己的内容，不截屏幕；别的窗口盖在上面也拍不进来。
+    fn capture(&mut self, windows: &[Window], maximum_edge: u32) -> Option<Picture>;
+
+    fn bring_to_front(&mut self, id: &str);
+    fn focus(&mut self, node: &Self::Node) -> bool;
+    /// 用系统的写入接口把带换行的字一次写进正文框，不经过键盘。
+    fn insert_lines(&mut self, node: &Self::Node, text: &str, replace: bool) -> Inserted;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Move {
+        x: i32,
+        y: i32,
+    },
+    /// 主键。左右手换过的由真的那一份换过来。
+    Button {
+        down: bool,
+    },
+    /// 一格是 120。向上、向右是正的。
+    Wheel {
+        amount: i32,
+        sideways: bool,
+    },
+    Key {
+        key: Key,
+        down: bool,
+    },
+    /// 直接给一个字符，不经过输入法和键盘布局。
+    Unit {
+        unit: u16,
+        down: bool,
+    },
+}
+
+/// 动。整个程序只有这一个地方能让鼠标键盘动起来。
+pub trait Hands: Send {
+    /// 一次系统调用全部送进去，中间插不进别人的。给回收下了几个，少了就是没送完。
+    fn send(&mut self, events: &[Event]) -> usize;
+    /// 客户手上按着 Ctrl、Shift、Alt、Win，这时候点、打字都会变成别的意思。
+    fn modifier_held(&mut self) -> bool;
+}

@@ -251,6 +251,11 @@ const windowClassGroups: Readonly<Record<string, BlockedProgramGroup>> = {
 /** 整个窗口就是一张网页的那一类软件。最后才比：密码软件、AI 软件也有这么做的，要按它们自己那一类说。 */
 const webPageWindowClass = /^(?:chrome_widgetwin_\d+|cefbrowserwindow|internet explorer_server)$/
 
+/** 普通软件里嵌着的网页，按里面那一块的窗口种类认。只有助手看得到里面有几块。 */
+const embeddedPageClass = /^(?:chrome_renderwidgethosthwnd|chrome_widgetwin_\d+|cefbrowserwindow|internet explorer_server|mozillawindowclass|webview2?.*|windows\.ui\.webview.*)$/
+/** 选文件的窗口里才有的那几块。 */
+const filePickerClass = /^(?:shelldll_defview|duiviewwndclassname|namespacetreecontrol)$/
+
 /** Windows 文件夹里的程序一律不许，只放行这几个。多数系统工具都在那里，列放行的比列禁止的稳。 */
 const allowedWindowsFolderNames: ReadonlySet<string> = new Set(['notepad', 'mspaint', 'write', 'wordpad', 'charmap'])
 /** Mac 上苹果自带的同样，只放行这几个写字、看图、做表的。 */
@@ -334,4 +339,10 @@ export function classifyBlockedProgram(facts: BlockedProgramFacts, own: OwnProgr
   const named = publisherWords.find((entry) => entry.words.some((word) => words.includes(compactScreenText(word))))
   if (named) return blocked(named.group)
   return webPageWindowClass.test(facts.windowClass.toLowerCase()) ? blocked('browser') : null
+}
+
+/** 助手照同样的名单再核一遍，见 agent-rules.test-support.ts。 */
+export const blockedProgramRules = {
+  names: windowsBlockedNames, publisherWords, windowClasses: windowClassGroups, webPageClass: webPageWindowClass.source, embeddedPageClass: embeddedPageClass.source, filePickerClass: filePickerClass.source,
+  allowedWindowsFolderNames: [...allowedWindowsFolderNames], nameSuffix: nameSuffix.source, installerName: installerName.source,
 }

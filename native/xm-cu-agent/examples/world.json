@@ -1,0 +1,16 @@
+{
+  "windows": [{
+    "windowId": "1001", "processId": 4200, "processStartedAt": "133700000000000000", "executablePath": "D:\\Inventory\\inventory.exe", "bundleId": null, "signer": "CN=Sample Software Ltd",
+    "signatureTrusted": true, "digest": null, "originalName": "inventory.exe", "productName": "进销存", "description": "进销存管理", "companyName": "示例软件",
+    "windowClass": "WindowsForms10.Window.8", "title": "出库单 - 进销存", "bounds": { "x": 100, "y": 80, "width": 1200, "height": 800 }, "elevated": false
+  }],
+  "foreground": { "windowId": "1001", "processId": 4200 },
+  "pictureBytes": 100,
+  "controls": [
+    { "id": 1, "role": "container", "name": "出库单", "bounds": { "x": 100, "y": 80, "width": 1200, "height": 800 } },
+    { "id": 2, "parent": 1, "role": "button", "name": "新增", "bounds": { "x": 120, "y": 100, "width": 80, "height": 30 } },
+    { "id": 3, "parent": 1, "role": "edit", "name": "数量", "value": "1", "bounds": { "x": 120, "y": 200, "width": 120, "height": 28 } },
+    { "id": 4, "parent": 1, "role": "button", "name": "提交", "bounds": { "x": 300, "y": 600, "width": 80, "height": 30 } },
+    { "id": 5, "parent": 1, "role": "button", "name": "付款", "bounds": { "x": 400, "y": 600, "width": 80, "height": 30 } }
+  ]
+}

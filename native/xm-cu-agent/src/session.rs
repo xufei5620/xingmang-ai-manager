@@ -1,0 +1,681 @@
+//! 一条请求怎么做。主进程核过的，这里从头再核一遍：核不出来就回“不能操作”，不猜。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+
+use crate::base64;
+use crate::desktop::{Desktop, Element, Event, Inserted};
+use crate::gate::Gate;
+use crate::keys::{Key, press, read_keys};
+use crate::protocol::{
+    self, BeginParams, CaptureParams, ClickParams, Control, Direction, Expectation, Failure, HelloParams, HotkeyParams, NoParams, Observation, ObserveParams, Operation, Owner, Payload, Place, Rect,
+    Request, Role, ScrollParams, Session, Target, TreeParams, TypeParams, Window, clip, clip_middle,
+};
+use crate::rules::{self, Act, Aim};
+
+/// 打字一段一段来，每段之间都能停。段太长，叫停以后还排在对方软件里的字就多。
+const UNITS_AT_ONCE: usize = 16;
+const BETWEEN_CHUNKS: Duration = Duration::from_millis(10);
+/// 点进去、切过去以后，对方软件要一小会儿才把光标放好。
+const FOCUS_WAITS: u32 = 10;
+const FOCUS_WAIT: Duration = Duration::from_millis(30);
+/// 看控件最多走这么多个、看这么久，到了就算没看完。
+const MAX_VISITED: usize = 6_000;
+const MAX_WALK_MS: u64 = 6_000;
+const MAX_DIALOG_ELEMENTS: usize = 200;
+
+struct Tree<Node> {
+    id: String,
+    popup: Option<String>,
+    nodes: Vec<Node>,
+}
+
+struct Shot {
+    id: String,
+    popup: Option<String>,
+    area: Rect,
+    width: u32,
+    height: u32,
+}
+
+/// 要动的那个东西，刚刚重新读过。
+struct Aimed<Node> {
+    /// 图里的位置写 `p1`，光标所在写 `f1`，别的是控件列表里的编号。
+    reference: String,
+    element: Option<Element<Node>>,
+    point: Option<(i32, i32)>,
+    /// 按编号来的要核那个位置点下去是不是真的落在它身上。
+    named: bool,
+    /// AI 看的时候前面有没有小窗口。
+    popup: Option<String>,
+}
+
+/// 看到的，和要动的那个控件。
+type Look<Node> = (Observation, Option<Element<Node>>);
+
+pub struct Operator<D: Desktop> {
+    desktop: D,
+    gate: Arc<Gate>,
+    elevated: bool,
+    host_process_id: u32,
+    host_directory: Option<String>,
+    begun: Option<Target>,
+    tree: Option<Tree<D::Node>>,
+    shot: Option<Shot>,
+    snapshots: u32,
+    pause: fn(Duration),
+}
+
+fn read<T: DeserializeOwned>(request: &Request) -> Result<T, Failure> {
+    serde_json::from_value(request.params.clone()).map_err(|_| Failure::BadRequest)
+}
+
+fn describe<Node>(element: &Element<Node>, reference: String, depth: u32) -> Control {
+    let value = element.value.as_deref().filter(|_| element.role != Role::Password);
+    Control {
+        reference,
+        depth,
+        role: element.role,
+        name: clip(&element.name, protocol::NAME_LENGTH),
+        value: value.map(|value| clip_middle(value, protocol::NAME_LENGTH)),
+        enabled: element.enabled,
+        focused: element.focused,
+        bounds: element.bounds,
+    }
+}
+
+/// 主进程核的是哪个控件，现在就得还是它。
+fn check_expected(expected: Option<&Expectation>, found: Option<&Control>) -> Result<(), Failure> {
+    match (expected, found) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(Failure::ControlGone),
+        (Some(expected), Some(found)) if expected.role == found.role && expected.name == found.name => Ok(()),
+        _ => Err(Failure::ControlChanged),
+    }
+}
+
+fn check_enabled(control: Option<&Control>) -> Result<(), Failure> {
+    if control.is_some_and(|control| !control.enabled) { Err(Failure::ControlDisabled) } else { Ok(()) }
+}
+
+/// 闸门里的最后一眼，只看几样快的：没锁屏、还在最前面、没有冒出小窗口、位置上面还是它、光标还在那个框里。
+fn last_look<D: Desktop>(desktop: &mut D, target: &Target, popup: &Option<String>, point: Option<(i32, i32)>, holder: Option<&D::Node>) -> Result<(), Failure> {
+    let is_target = |owner: Option<Owner>| owner.is_some_and(|owner| owner.window_id == target.window_id && owner.process_id == target.process_id);
+    if desktop.session() != Session::Unlocked {
+        return Err(Failure::BlockedSession);
+    }
+    if !is_target(desktop.foreground()) {
+        return Err(Failure::TargetNotForeground);
+    }
+    if desktop.popup(&target.window_id) != *popup {
+        return Err(Failure::SnapshotStale);
+    }
+    if let Some((x, y)) = point
+        && !is_target(desktop.owner_at(x, y))
+    {
+        return Err(Failure::TargetCovered);
+    }
+    // 打字打到一半，光标跑到别的框里去了。
+    if let Some(holder) = holder
+        && !desktop.focused(target.process_id).is_some_and(|focused| desktop.same(&focused.node, holder))
+    {
+        return Err(Failure::InputRejected);
+    }
+    Ok(())
+}
+
+impl<D: Desktop> Operator<D> {
+    pub fn new(desktop: D, gate: Arc<Gate>, elevated: bool) -> Operator<D> {
+        Operator { desktop, gate, elevated, host_process_id: 0, host_directory: None, begun: None, tree: None, shot: None, snapshots: 0, pause: std::thread::sleep }
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub fn without_waiting(mut self) -> Operator<D> {
+        self.pause = |_| {};
+        self
+    }
+
+    pub fn handle(&mut self, request: &Request) -> Result<Payload, Failure> {
+        self.gate.check(request.seq)?;
+        let seq = request.seq;
+        match (request.op, &request.target) {
+            (Operation::Hello, None) => self.hello(&read(request)?),
+            (Operation::ListWindows, None) => {
+                read::<NoParams>(request)?;
+                self.list_windows()
+            }
+            (Operation::CheckWindow, Some(target)) => {
+                read::<NoParams>(request)?;
+                self.check_window(target)
+            }
+            (Operation::Begin, Some(target)) => self.begin(seq, target, &read(request)?),
+            // 往下的都要先开始：主进程发 `begin` 就是说客户已经点了“允许”。
+            (_, Some(target)) if self.begun.as_ref() != Some(target) => Err(Failure::BadRequest),
+            (Operation::Observe, Some(target)) => {
+                let ObserveParams { at } = read(request)?;
+                self.gate.look_again();
+                let aimed = at.map(|at| self.locate(target, &at)).transpose()?;
+                self.observe(target, aimed.as_ref()).map(|seen| Payload::Observation(Box::new(seen)))
+            }
+            (Operation::InspectTree, Some(target)) => self.inspect_tree(seq, target, &read(request)?),
+            (Operation::CaptureRegion, Some(target)) => self.capture(seq, target, &read(request)?),
+            (Operation::Click, Some(target)) => self.click(seq, target, &read(request)?),
+            (Operation::TypeText, Some(target)) => self.type_text(seq, target, &read(request)?),
+            (Operation::Hotkey, Some(target)) => self.hotkey(seq, target, &read(request)?),
+            (Operation::Scroll, Some(target)) => self.scroll(seq, target, &read(request)?),
+            _ => Err(Failure::BadRequest),
+        }
+    }
+
+    fn hello(&mut self, params: &HelloParams) -> Result<Payload, Failure> {
+        self.host_process_id = params.host_process_id;
+        self.host_directory = self.desktop.host_directory(params.host_process_id);
+        // 认不出自己家在哪，就没法保证不去点自己的“允许”按钮。
+        if self.host_directory.is_none() {
+            return Err(Failure::Internal);
+        }
+        Ok(Payload::Hello { protocol: protocol::VERSION, version: env!("CARGO_PKG_VERSION").to_string(), elevated: self.elevated, permissions: None })
+    }
+
+    fn list_windows(&mut self) -> Result<Payload, Failure> {
+        let host = self.host_process_id;
+        let mut windows: Vec<Window> = self.desktop.windows().into_iter().filter(|window| window.process_id != host).collect();
+        windows.truncate(protocol::MAX_WINDOWS);
+        Ok(Payload::Windows { windows })
+    }
+
+    /// 客户还没答应。只看有没有网页，看不清就说看不清。
+    fn check_window(&mut self, target: &Target) -> Result<Payload, Failure> {
+        let window = self.desktop.window(&target.window_id).ok_or(Failure::TargetGone)?;
+        let session = self.desktop.session();
+        rules::check_outside(target, session, &window, None, self.host_directory.as_deref())?;
+        Ok(Payload::WindowCheck { web_page: self.has_page(&target.window_id) })
+    }
+
+    fn has_page(&mut self, id: &str) -> Option<bool> {
+        let classes = self.desktop.child_classes(id)?;
+        if classes.iter().any(|class| rules::is_embedded_page(class)) {
+            return Some(true);
+        }
+        self.desktop.shows_page(id)
+    }
+
+    fn begin(&mut self, seq: u64, target: &Target, params: &BeginParams) -> Result<Payload, Failure> {
+        if !self.gate.can_act() {
+            return Err(Failure::BadRequest);
+        }
+        if self.elevated {
+            return Err(Failure::BlockedElevated);
+        }
+        // 一个助手只管一个窗口。换软件要重新问客户，那时主进程会起一个新的。
+        if self.begun.as_ref().is_some_and(|begun| begun != target) {
+            return Err(Failure::BadRequest);
+        }
+        let window = self.desktop.window(&target.window_id).ok_or(Failure::TargetGone)?;
+        let popup = self.read_popup(target)?;
+        let session = self.desktop.session();
+        rules::check_outside(target, session, &window, popup.as_ref(), self.host_directory.as_deref())?;
+        // 看不了客户的鼠标键盘，就停不下来，那就不开始。
+        if !self.desktop.watch() {
+            return Err(Failure::Internal);
+        }
+        self.gate.begin(params.pause_on_input);
+        self.gate.look_again();
+        self.forget();
+        self.begun = Some(target.clone());
+        let Operator { desktop, gate, .. } = self;
+        gate.act(seq, || {
+            desktop.bring_to_front(&target.window_id);
+            Ok(Payload::Ack)
+        })
+    }
+
+    fn forget(&mut self) {
+        self.tree = None;
+        self.shot = None;
+    }
+
+    fn read_popup(&mut self, target: &Target) -> Result<Option<Window>, Failure> {
+        let Some(id) = self.desktop.popup(&target.window_id) else { return Ok(None) };
+        // 有一个小窗口、又读不出它是谁的：当成挡住了。
+        self.desktop.window(&id).map(Some).ok_or(Failure::TargetCovered)
+    }
+
+    /// 找到要动的那个东西，重新读一遍它现在的样子。
+    fn locate(&mut self, target: &Target, place: &Place) -> Result<Aimed<D::Node>, Failure> {
+        match place {
+            Place::Control(place) => {
+                let tree = self.tree.as_ref().filter(|tree| tree.id == place.snapshot_id).ok_or(Failure::SnapshotStale)?;
+                let index = place.reference.strip_prefix('e').and_then(|index| index.parse::<usize>().ok()).and_then(|index| index.checked_sub(1));
+                let node = index.and_then(|index| tree.nodes.get(index)).ok_or(Failure::ControlGone)?.clone();
+                let popup = tree.popup.clone();
+                let element = self.desktop.refresh(&node);
+                let shown = popup.as_deref().unwrap_or(&target.window_id);
+                let point = match element.as_ref().and_then(|element| element.bounds) {
+                    Some(bounds) => self.desktop.window(shown).and_then(|window| bounds.intersection(&window.bounds)).or(Some(bounds)).map(|visible| visible.center()),
+                    None => None,
+                };
+                Ok(Aimed { reference: place.reference.clone(), element, point, named: true, popup })
+            }
+            Place::Point(place) => {
+                let shot = self.shot.as_ref().filter(|shot| shot.id == place.snapshot_id).ok_or(Failure::SnapshotStale)?;
+                if place.x >= shot.width || place.y >= shot.height {
+                    return Err(Failure::OutsideWindow);
+                }
+                let scale = |at: u32, length: i32, size: u32| (i64::from(at) * i64::from(length) / i64::from(size)) as i32;
+                let (x, y) = (shot.area.x + scale(place.x, shot.area.width, shot.width), shot.area.y + scale(place.y, shot.area.height, shot.height));
+                let popup = shot.popup.clone();
+                Ok(Aimed { reference: "p1".into(), element: None, point: Some((x, y)), named: false, popup })
+            }
+        }
+    }
+
+    /// 动手之前的那一眼。外面几样没过的，里面一个字都不读，照“读不出来”报。
+    fn observe(&mut self, target: &Target, aimed: Option<&Aimed<D::Node>>) -> Result<Observation, Failure> {
+        self.look(target, aimed).map(|(seen, _)| seen)
+    }
+
+    fn look(&mut self, target: &Target, aimed: Option<&Aimed<D::Node>>) -> Result<Look<D::Node>, Failure> {
+        let window = self.desktop.window(&target.window_id).ok_or(Failure::TargetGone)?;
+        let popup = self.read_popup(target)?;
+        let session = self.desktop.session();
+        let foreground = self.desktop.foreground();
+        let owner = aimed.and_then(|aimed| aimed.point).and_then(|(x, y)| self.desktop.owner_at(x, y));
+        let minimized = self.desktop.minimized(&target.window_id);
+        let mut seen = Observation {
+            window,
+            popup,
+            foreground,
+            owner,
+            session,
+            minimized,
+            password_visible: None,
+            file_dialog: false,
+            web_address: Some(String::new()),
+            control: None,
+            focused: None,
+            dialog_text: None,
+        };
+        if rules::check_outside(target, session, &seen.window, seen.popup.as_ref(), self.host_directory.as_deref()).is_err() {
+            return Ok((seen, None));
+        }
+        let shown: Vec<String> = std::iter::once(&seen.window).chain(&seen.popup).map(|window| window.window_id.clone()).collect();
+        let pages: Vec<Option<bool>> = shown.iter().map(|id| self.has_page(id)).collect();
+        if pages.iter().all(|page| *page == Some(false)) {
+            seen.web_address = None;
+        } else {
+            return Ok((seen, None));
+        }
+        seen.file_dialog = shown.iter().any(|id| self.desktop.child_classes(id).is_none_or(|classes| classes.iter().any(|class| rules::is_file_picker(class))));
+        let passwords: Vec<Option<bool>> = shown.iter().map(|id| self.desktop.shows_password(id)).collect();
+        seen.password_visible = if passwords.contains(&Some(true)) {
+            Some(true)
+        } else if passwords.contains(&None) {
+            None
+        } else {
+            Some(false)
+        };
+        if seen.password_visible != Some(false) {
+            return Ok((seen, None));
+        }
+        let element = match aimed {
+            // 图里的位置上现在是什么，只有这个位置真的是它的窗口才读。
+            Some(Aimed { named: false, point: Some((x, y)), .. }) if seen.owner.as_ref().is_some_and(|owner| owner.window_id == target.window_id) => self.desktop.element_at(*x, *y),
+            Some(aimed) => aimed.element.clone(),
+            None => None,
+        };
+        seen.control = aimed.and_then(|aimed| element.as_ref().map(|element| describe(element, aimed.reference.clone(), 0)));
+        seen.focused = self.desktop.focused(target.process_id).map(|element| describe(&element, "f1".into(), 0));
+        seen.dialog_text = self.read_dialog(&seen);
+        Ok((seen, element))
+    }
+
+    /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。
+    fn read_dialog(&mut self, seen: &Observation) -> Option<String> {
+        let window = seen.popup.as_ref().or_else(|| (seen.window.window_class == "#32770").then_some(&seen.window))?;
+        let mut parts = vec![window.title.clone()];
+        let mut waiting: Vec<Element<D::Node>> = self.desktop.root(&window.window_id).into_iter().collect();
+        let mut visited = 0;
+        while let Some(element) = waiting.pop() {
+            visited += 1;
+            if visited > MAX_DIALOG_ELEMENTS {
+                break;
+            }
+            if visited > 1 && matches!(element.role, Role::Text | Role::Container | Role::Custom) {
+                parts.push(element.name.clone());
+                parts.extend(element.value.clone());
+            }
+            waiting.extend(self.desktop.children(&element.node).unwrap_or_default().into_iter().rev());
+        }
+        parts.retain(|part| !part.trim().is_empty());
+        Some(clip(&parts.join(" "), protocol::DIALOG_LENGTH))
+    }
+
+    /// 看一眼、核一遍，还要跟 AI 看的时候一样：前面没有多出来、少掉小窗口。
+    fn verify(&mut self, target: &Target, aimed: Option<&Aimed<D::Node>>, aim: Aim, popup: Option<&Option<String>>) -> Result<Look<D::Node>, Failure> {
+        let (seen, element) = self.look(target, aimed)?;
+        rules::check_target(target, &seen, aim, self.host_directory.as_deref())?;
+        if popup.is_some_and(|popup| popup.as_deref() != seen.popup.as_ref().map(|popup| popup.window_id.as_str())) {
+            return Err(Failure::SnapshotStale);
+        }
+        Ok((seen, element))
+    }
+
+    fn next_snapshot(&mut self, kind: char) -> String {
+        self.snapshots += 1;
+        format!("{kind}{}", self.snapshots)
+    }
+
+    fn inspect_tree(&mut self, seq: u64, target: &Target, params: &TreeParams) -> Result<Payload, Failure> {
+        let (seen, _) = self.verify(target, None, Aim::Look, None)?;
+        let popup = seen.popup.as_ref().map(|popup| popup.window_id.clone());
+        let main = self.desktop.root(&target.window_id).ok_or(Failure::TargetGone)?;
+        // 前面有小窗口、主窗口又点不动的，只看小窗口。
+        let mut roots = Vec::new();
+        if let Some(id) = &popup {
+            roots.push(self.desktop.root(id).ok_or(Failure::TargetCovered)?);
+        }
+        if roots.is_empty() || main.enabled {
+            roots.push(main);
+        }
+        let (maximum, depth_limit) = (params.max_nodes.min(protocol::MAX_NODES), params.max_depth.min(protocol::MAX_DEPTH));
+        let deadline = self.gate.now() + MAX_WALK_MS;
+        let (mut nodes, mut shown, mut truncated, mut visited) = (Vec::new(), Vec::new(), false, 0);
+        let mut waiting: Vec<(u32, u32, Element<D::Node>)> = roots.into_iter().rev().map(|root| (0, 0, root)).collect();
+        while let Some((depth, real_depth, element)) = waiting.pop() {
+            visited += 1;
+            if visited % 16 == 0 {
+                self.gate.check(seq)?;
+            }
+            if nodes.len() >= maximum || visited > MAX_VISITED || self.gate.now() > deadline {
+                truncated = true;
+                break;
+            }
+            // 看不见的不列，没名字的框框不列，它们里面的照样往下找。
+            let listed = element.bounds.is_some() && (element.role != Role::Container || !element.name.trim().is_empty() || element.value.is_some());
+            if listed {
+                shown.push(describe(&element, format!("e{}", nodes.len() + 1), depth));
+                nodes.push(element.node.clone());
+            }
+            if real_depth >= depth_limit {
+                truncated = true;
+                continue;
+            }
+            // 密码框里面不看。读不出来的不当成“里面没有”，说一声没看完。
+            if element.role == Role::Password {
+                continue;
+            }
+            match self.desktop.children(&element.node) {
+                Some(children) => waiting.extend(children.into_iter().rev().map(|child| (depth + u32::from(listed), real_depth + 1, child))),
+                None => truncated = true,
+            }
+        }
+        // 读的工夫里可能换成了登录画面，再核一遍才交出去。
+        self.verify(target, None, Aim::Look, Some(&popup))?;
+        self.gate.check(seq)?;
+        let id = self.next_snapshot('s');
+        self.tree = Some(Tree { id: id.clone(), popup, nodes });
+        Ok(Payload::Tree { snapshot_id: id, nodes: shown, truncated })
+    }
+
+    fn capture(&mut self, seq: u64, target: &Target, params: &CaptureParams) -> Result<Payload, Failure> {
+        let (seen, _) = self.verify(target, None, Aim::Look, None)?;
+        let popup = seen.popup.as_ref().map(|popup| popup.window_id.clone());
+        let windows: Vec<Window> = std::iter::once(seen.window).chain(seen.popup).collect();
+        self.gate.check(seq)?;
+        let picture = self.desktop.capture(&windows, params.max_edge.clamp(1, protocol::IMAGE_EDGE)).ok_or(Failure::CaptureFailed)?;
+        self.verify(target, None, Aim::Look, Some(&popup))?;
+        self.gate.check(seq)?;
+        let sound = (1..=protocol::IMAGE_EDGE).contains(&picture.width) && (1..=protocol::IMAGE_EDGE).contains(&picture.height) && picture.area.width > 0 && picture.area.height > 0;
+        if !sound || picture.bytes.is_empty() || base64::encoded_length(picture.bytes.len()) > protocol::IMAGE_BASE64 {
+            return Err(Failure::CaptureFailed);
+        }
+        let id = self.next_snapshot('p');
+        self.shot = Some(Shot { id: id.clone(), popup, area: picture.area, width: picture.width, height: picture.height });
+        Ok(Payload::Image { snapshot_id: id, mime_type: picture.mime_type, width: picture.width, height: picture.height, data: base64::encode(&picture.bytes) })
+    }
+
+    /// 动鼠标键盘。最后一眼跟动手之间只隔这一次系统调用。
+    fn send(&mut self, seq: u64, target: &Target, popup: &Option<String>, point: Option<(i32, i32)>, holder: Option<&D::Node>, events: &[Event]) -> Result<(), Failure> {
+        let Operator { desktop, gate, .. } = self;
+        gate.send(seq, events, || last_look(desktop, target, popup, point, holder))
+    }
+
+    fn check_landing(&mut self, aimed: &Aimed<D::Node>, element: Option<&Element<D::Node>>) -> Result<(i32, i32), Failure> {
+        let point = aimed.point.ok_or(Failure::OutsideWindow)?;
+        if aimed.named {
+            let element = element.ok_or(Failure::ControlGone)?;
+            // 同一个窗口里也会互相盖着：那个位置上现在是别的控件，点下去就点到别的上面了。
+            let landed = self.desktop.element_at(point.0, point.1).ok_or(Failure::TargetCovered)?;
+            if !self.desktop.within(&landed.node, &element.node) {
+                return Err(Failure::TargetCovered);
+            }
+        }
+        Ok(point)
+    }
+
+    fn click(&mut self, seq: u64, target: &Target, params: &ClickParams) -> Result<Payload, Failure> {
+        if !matches!(params.count, 1 | 2) {
+            return Err(Failure::BadRequest);
+        }
+        let aimed = self.locate(target, &params.at)?;
+        let popup = aimed.popup.clone();
+        let (seen, element) = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&popup))?;
+        check_expected(params.expect.as_ref(), seen.control.as_ref())?;
+        check_enabled(seen.control.as_ref())?;
+        rules::check_confirmation(rules::classify(&Act::Click { control: seen.control.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() }), params.confirmed)?;
+        let point = self.check_landing(&aimed, element.as_ref())?;
+        self.gate.spend(seq)?;
+        self.press_at(seq, target, &popup, point, params.count)?;
+        self.forget();
+        Ok(Payload::Ack)
+    }
+
+    fn press_at(&mut self, seq: u64, target: &Target, popup: &Option<String>, point: (i32, i32), count: u8) -> Result<(), Failure> {
+        let mut events = vec![Event::Move { x: point.0, y: point.1 }];
+        for _ in 0..count {
+            events.extend([Event::Button { down: true }, Event::Button { down: false }]);
+        }
+        self.send(seq, target, popup, Some(point), None, &events)
+    }
+
+    fn hotkey(&mut self, seq: u64, target: &Target, params: &HotkeyParams) -> Result<Payload, Failure> {
+        let (Some(effect), Some(keys)) = (rules::key_effect(&params.keys), read_keys(&params.keys)) else { return Err(Failure::BlockedKey) };
+        // 按键没有位置，照着最近看过的那一次来；一次都没看过不按。
+        let popup = match (&self.tree, &self.shot) {
+            (Some(tree), _) => tree.popup.clone(),
+            (None, Some(shot)) => shot.popup.clone(),
+            (None, None) => return Err(Failure::SnapshotStale),
+        };
+        let (seen, _) = self.verify(target, None, Aim::Input { pointed: false }, Some(&popup))?;
+        check_expected(params.expect.as_ref(), seen.focused.as_ref())?;
+        rules::check_confirmation(rules::classify(&Act::Key { effect, focused: seen.focused.as_ref(), dialog: seen.dialog_text.as_deref() }), params.confirmed)?;
+        let holder = self.desktop.focused(target.process_id).map(|focused| focused.node);
+        if holder.is_some() != seen.focused.is_some() {
+            return Err(Failure::ControlChanged);
+        }
+        self.gate.spend(seq)?;
+        self.send(seq, target, &popup, None, holder.as_ref(), &press(&keys))?;
+        self.forget();
+        Ok(Payload::Ack)
+    }
+
+    fn scroll(&mut self, seq: u64, target: &Target, params: &ScrollParams) -> Result<Payload, Failure> {
+        if !(1..=10).contains(&params.amount) {
+            return Err(Failure::BadRequest);
+        }
+        let aimed = params.at.as_ref().map(|at| self.locate(target, at)).transpose()?;
+        let popup = match &aimed {
+            Some(aimed) => aimed.popup.clone(),
+            None => self.desktop.popup(&target.window_id),
+        };
+        let (seen, _) = self.verify(target, aimed.as_ref(), Aim::Input { pointed: aimed.is_some() }, Some(&popup))?;
+        let point = match &aimed {
+            Some(aimed) => aimed.point.ok_or(Failure::OutsideWindow)?,
+            None => seen.popup.as_ref().unwrap_or(&seen.window).bounds.center(),
+        };
+        let amount = 120 * i32::from(params.amount);
+        let (amount, sideways) = match params.direction {
+            Direction::Up => (amount, false),
+            Direction::Down => (-amount, false),
+            Direction::Right => (amount, true),
+            Direction::Left => (-amount, true),
+        };
+        self.gate.spend(seq)?;
+        self.send(seq, target, &popup, Some(point), None, &[Event::Move { x: point.0, y: point.1 }, Event::Wheel { amount, sideways }])?;
+        self.forget();
+        Ok(Payload::Ack)
+    }
+
+    fn type_text(&mut self, seq: u64, target: &Target, params: &TypeParams) -> Result<Payload, Failure> {
+        let text = params.text.as_str();
+        if text.encode_utf16().count() > protocol::TYPED_LENGTH || text.chars().any(|character| character.is_control() && character != '\n') {
+            return Err(Failure::BadRequest);
+        }
+        let aimed = self.locate(target, &params.at)?;
+        let popup = aimed.popup.clone();
+        let (seen, element) = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&popup))?;
+        check_expected(Some(&params.expect), seen.control.as_ref())?;
+        check_enabled(seen.control.as_ref())?;
+        let (Some(control), Some(element)) = (seen.control, element) else { return Err(Failure::ControlGone) };
+        let lines = text.contains('\n');
+        if lines && control.role != Role::Document {
+            return Err(Failure::LineBreak);
+        }
+        rules::check_confirmation(rules::classify(&Act::Type { control: Some(&control), text, replace: params.replace }), params.confirmed)?;
+        let point = self.check_landing(&aimed, Some(&element))?;
+        self.gate.spend(seq)?;
+        // 往下每一下都可能已经写进去一点，手里那份画面先作废。
+        self.forget();
+        if control.role == Role::Document {
+            // 正文走系统的写入接口，换行不经过键盘。写不进去的，带换行的退回，一个字都没写；不带的照样打字。
+            let Operator { desktop, gate, .. } = self;
+            let written = gate.act(seq, || {
+                last_look(desktop, target, &popup, Some(point), None)?;
+                Ok(desktop.insert_lines(&element.node, text, params.replace))
+            })?;
+            match written {
+                Inserted::Done => return Ok(Payload::Ack),
+                Inserted::Unsupported if lines => return Err(Failure::LineBreak),
+                Inserted::Unsupported => {}
+            }
+        }
+        // 上面已经挡过一遍。换行真到了键盘上就是敲回车，所以在这里再挡一遍。
+        if lines {
+            return Err(Failure::LineBreak);
+        }
+        let holder = self.take_focus(seq, target, &popup, &element, point)?;
+        // 在格子里打第一个字，表格会另开一个小输入框，光标跟着过去，那是正常的。
+        let watched = (!is_grid(control.role)).then_some(&holder.node);
+        for keys in caret_keys(control.role, holder.role, text.is_empty(), params.replace) {
+            self.send(seq, target, &popup, None, watched, &press(keys))?;
+        }
+        for chunk in chunks(text) {
+            let events: Vec<Event> = chunk.iter().flat_map(|unit| [Event::Unit { unit: *unit, down: true }, Event::Unit { unit: *unit, down: false }]).collect();
+            self.send(seq, target, &popup, None, watched, &events)?;
+            (self.pause)(BETWEEN_CHUNKS);
+        }
+        Ok(Payload::Ack)
+    }
+
+    /// 把光标放进去，给回真正拿着光标的那个控件。放不进去就不打：打到哪里去了都不知道。
+    fn take_focus(&mut self, seq: u64, target: &Target, popup: &Option<String>, element: &Element<D::Node>, point: (i32, i32)) -> Result<Element<D::Node>, Failure> {
+        // 格子没有“放进光标”这回事，要点一下选中它。
+        let grid = is_grid(element.role);
+        if !grid {
+            let Operator { desktop, gate, .. } = self;
+            gate.act(seq, || {
+                last_look(desktop, target, popup, Some(point), None)?;
+                Ok(desktop.focus(&element.node))
+            })?;
+            if let Some(holder) = self.wait_for_focus(target, element, false) {
+                return Ok(holder);
+            }
+        }
+        self.press_at(seq, target, popup, point, 1)?;
+        self.wait_for_focus(target, element, grid).ok_or(Failure::InputRejected)
+    }
+
+    fn wait_for_focus(&mut self, target: &Target, element: &Element<D::Node>, grid: bool) -> Option<Element<D::Node>> {
+        for _ in 0..FOCUS_WAITS {
+            if let Some(focused) = self.desktop.focused(target.process_id)
+                && focused.role != Role::Password
+                // 有的表格光标留在整张表上，不在格子上。
+                && (self.desktop.within(&focused.node, &element.node) || (grid && self.desktop.within(&element.node, &focused.node)))
+            {
+                return Some(focused);
+            }
+            (self.pause)(FOCUS_WAIT);
+        }
+        None
+    }
+}
+
+fn is_grid(role: Role) -> bool {
+    matches!(role, Role::Cell | Role::DataItem)
+}
+
+/// 打字之前光标要放到哪、要不要先选中原来的。
+fn caret_keys(role: Role, holder: Role, empty: bool, replace: bool) -> Vec<&'static [Key]> {
+    let writing = matches!(holder, Role::Edit | Role::Document);
+    let mut keys: Vec<&'static [Key]> = match (role, replace) {
+        // 格子里直接打字就是换掉原来的；接着填要先按 F2，光标会停在最后。
+        (Role::Cell | Role::DataItem, true) => vec![],
+        (Role::Cell | Role::DataItem, false) => vec![&[Key::F2]],
+        (Role::Document, true) => vec![&[Key::Ctrl, Key::A]],
+        (Role::Document, false) => vec![&[Key::Ctrl, Key::End]],
+        // 有的老输入框不认 Ctrl+A，这两下哪都认。
+        (_, true) if writing => vec![&[Key::Home], &[Key::Shift, Key::End]],
+        (_, false) if writing => vec![&[Key::End]],
+        // 光标不在输入框里：Home、End 在下拉框、数字框里是换一项，不能按。
+        (_, true) => vec![&[Key::Ctrl, Key::A]],
+        (_, false) => vec![],
+    };
+    if empty && replace {
+        keys.push(&[Key::Delete]);
+    }
+    keys
+}
+
+/// 一个字不拆成两半：表情这类要两个单位的放在同一段里。
+fn chunks(text: &str) -> Vec<Vec<u16>> {
+    let mut found: Vec<Vec<u16>> = Vec::new();
+    for character in text.chars() {
+        let mut buffer = [0; 2];
+        let units = character.encode_utf16(&mut buffer);
+        match found.last_mut() {
+            Some(last) if last.len() + units.len() <= UNITS_AT_ONCE => last.extend_from_slice(units),
+            _ => found.push(units.to_vec()),
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_splits_one_character_over_two_calls() {
+        let text = format!("{}😀b", "a".repeat(15));
+        let found = chunks(&text);
+        assert_eq!(found.iter().map(Vec::len).collect::<Vec<_>>(), [15, 3]);
+        assert_eq!(String::from_utf16(&found.concat()).unwrap(), text);
+        assert!(chunks("").is_empty());
+    }
+
+    #[test]
+    fn does_not_press_home_or_end_where_that_picks_something_else() {
+        for role in [Role::ComboBox, Role::Spinner] {
+            for replace in [true, false] {
+                assert!(caret_keys(role, role, false, replace).iter().all(|keys| !keys.contains(&Key::Home) && !keys.contains(&Key::End)), "{role:?}");
+            }
+        }
+        // None of them is Enter.
+        for role in [Role::Edit, Role::Document, Role::ComboBox, Role::Cell, Role::Spinner] {
+            assert!(caret_keys(role, Role::Edit, true, true).iter().all(|keys| !keys.contains(&Key::Enter)));
+        }
+    }
+}

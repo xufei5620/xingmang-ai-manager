@@ -1,0 +1,434 @@
+//! 编出来的假桌面：窗口、控件都是一张表，点和打字只是改表、记一笔。不碰系统，只给用例和 `examples/dry.rs` 用。
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::Deserialize;
+
+use crate::desktop::{Desktop, Element, Event, Hands, Inserted, Picture};
+use crate::keys::Key;
+use crate::protocol::{Owner, Rect, Role, Session, Window};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FakeControl {
+    pub id: u32,
+    #[serde(default)]
+    pub parent: Option<u32>,
+    /// 不写就是第一个窗口的。
+    #[serde(default)]
+    pub window: Option<String>,
+    pub role: Role,
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bounds: Option<Rect>,
+    /// 能一次写进好几行。
+    #[serde(default)]
+    pub takes_lines: bool,
+    /// 光标进不去。
+    #[serde(default)]
+    pub refuses_focus: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct World {
+    pub windows: Vec<Window>,
+    #[serde(default)]
+    pub popup: Option<Window>,
+    #[serde(default)]
+    pub foreground: Option<Owner>,
+    /// 盖在上面的别人的窗口。
+    #[serde(default)]
+    pub cover: Option<(Rect, Owner)>,
+    #[serde(default = "unlocked")]
+    pub session: Session,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default = "nothing")]
+    pub classes: Option<Vec<String>>,
+    #[serde(default = "no")]
+    pub page: Option<bool>,
+    #[serde(default = "no")]
+    pub password: Option<bool>,
+    pub controls: Vec<FakeControl>,
+    #[serde(default)]
+    pub focused: Option<u32>,
+    #[serde(default = "own")]
+    pub host_directory: Option<String>,
+    #[serde(default = "yes")]
+    pub can_watch: bool,
+    /// 下一次只收下这么几个。
+    #[serde(default)]
+    pub accepts: Option<usize>,
+    #[serde(default)]
+    pub modifier: bool,
+    /// 能不能把窗口带到最前面。
+    #[serde(default = "yes")]
+    pub comes_to_front: bool,
+    #[serde(default)]
+    pub picture_bytes: usize,
+    /// 做过什么，一件一行。
+    #[serde(default)]
+    pub journal: Vec<String>,
+    #[serde(default)]
+    pub journal_file: Option<PathBuf>,
+    #[serde(skip)]
+    cursor: (i32, i32),
+    #[serde(skip)]
+    selected: bool,
+    #[serde(skip)]
+    held: Vec<Key>,
+    #[serde(skip)]
+    pub buttons_down: i32,
+    #[serde(skip)]
+    pub units_down: i32,
+}
+
+fn unlocked() -> Session {
+    Session::Unlocked
+}
+
+fn nothing() -> Option<Vec<String>> {
+    Some(Vec::new())
+}
+
+fn no() -> Option<bool> {
+    Some(false)
+}
+
+fn own() -> Option<String> {
+    Some(r"D:\Apps\XingMang".into())
+}
+
+impl World {
+    fn main(&self) -> &Window {
+        &self.windows[0]
+    }
+
+    fn window_id<'a>(&'a self, control: &'a FakeControl) -> &'a str {
+        control.window.as_deref().unwrap_or(&self.main().window_id)
+    }
+
+    pub fn control(&mut self, id: u32) -> &mut FakeControl {
+        self.controls.iter_mut().find(|control| control.id == id).expect("用例里没有这个控件")
+    }
+
+    fn note(&mut self, line: String) {
+        if let Some(file) = &self.journal_file {
+            let written = std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut file| writeln!(file, "{line}"));
+            written.expect("假桌面的记录写不进去");
+        }
+        self.journal.push(line);
+    }
+
+    fn at(&self, x: i32, y: i32) -> Option<&FakeControl> {
+        let top = self.popup.as_ref().filter(|popup| popup.bounds.contains(x, y)).map_or(&self.main().window_id, |popup| &popup.window_id);
+        self.controls.iter().rev().find(|control| self.window_id(control) == top && control.bounds.is_some_and(|bounds| bounds.contains(x, y)))
+    }
+
+    fn write(&mut self, text: &str) {
+        let Some(id) = self.focused else { return };
+        let fresh = std::mem::take(&mut self.selected);
+        let control = self.control(id);
+        let value = control.value.get_or_insert_default();
+        if fresh {
+            value.clear();
+        }
+        value.push_str(text);
+    }
+
+    fn element(&self, control: &FakeControl) -> Element<u32> {
+        Element {
+            node: control.id,
+            role: control.role,
+            name: control.name.clone(),
+            value: control.value.clone(),
+            enabled: control.enabled,
+            focused: self.focused == Some(control.id),
+            bounds: control.bounds,
+        }
+    }
+}
+
+/// 每问一样之前叫一次，用例在这里中途改世界。
+pub type Hook = Box<dyn FnMut(&str, &mut World) + Send>;
+
+#[derive(Clone)]
+pub struct Shared {
+    world: Arc<Mutex<World>>,
+    hook: Arc<Mutex<Option<Hook>>>,
+    /// 每一条请求前重新读一遍这个文件，外面改了就跟着变。
+    source: Option<PathBuf>,
+}
+
+impl Shared {
+    pub fn new(world: World) -> Shared {
+        Shared { world: Arc::new(Mutex::new(world)), hook: Arc::default(), source: None }
+    }
+
+    pub fn from_file(path: PathBuf) -> Shared {
+        Shared { source: Some(path.clone()), ..Shared::new(read_world(&path)) }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, World> {
+        self.world.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn before(&self, hook: impl FnMut(&str, &mut World) + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn enter(&self, what: &str) -> MutexGuard<'_, World> {
+        let mut world = self.lock();
+        if let Some(hook) = self.hook.lock().unwrap().as_mut() {
+            hook(what, &mut world);
+        }
+        world
+    }
+}
+
+fn read_world(path: &std::path::Path) -> World {
+    let text = std::fs::read_to_string(path).expect("假桌面的文件读不出来");
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("假桌面的文件写得不对：{error}"))
+}
+
+pub struct FakeDesktop(pub Shared);
+
+impl Desktop for FakeDesktop {
+    type Node = u32;
+
+    fn windows(&mut self) -> Vec<Window> {
+        self.0.enter("windows").windows.clone()
+    }
+
+    fn window(&mut self, id: &str) -> Option<Window> {
+        if let Some(path) = &self.0.source {
+            let fresh = read_world(path);
+            let mut world = self.0.lock();
+            *world = World { journal: std::mem::take(&mut world.journal), ..fresh };
+        }
+        let world = self.0.enter("window");
+        world.windows.iter().chain(&world.popup).find(|window| window.window_id == id).cloned()
+    }
+
+    fn popup(&mut self, _id: &str) -> Option<String> {
+        self.0.enter("popup").popup.as_ref().map(|popup| popup.window_id.clone())
+    }
+
+    fn foreground(&mut self) -> Option<Owner> {
+        self.0.enter("foreground").foreground.clone()
+    }
+
+    fn owner_at(&mut self, x: i32, y: i32) -> Option<Owner> {
+        let world = self.0.enter("owner_at");
+        if let Some((_, owner)) = world.cover.as_ref().filter(|(bounds, _)| bounds.contains(x, y)) {
+            return Some(owner.clone());
+        }
+        let main = world.main();
+        let shown = world.popup.iter().chain(std::iter::once(main)).find(|window| window.bounds.contains(x, y))?;
+        Some(Owner { window_id: main.window_id.clone(), process_id: shown.process_id })
+    }
+
+    fn session(&mut self) -> Session {
+        self.0.enter("session").session
+    }
+
+    fn minimized(&mut self, _id: &str) -> bool {
+        self.0.enter("minimized").minimized
+    }
+
+    fn child_classes(&mut self, _id: &str) -> Option<Vec<String>> {
+        self.0.enter("child_classes").classes.clone()
+    }
+
+    fn shows_page(&mut self, _id: &str) -> Option<bool> {
+        self.0.enter("shows_page").page
+    }
+
+    fn shows_password(&mut self, id: &str) -> Option<bool> {
+        let world = self.0.enter("shows_password");
+        let shown = world.controls.iter().any(|control| control.role == Role::Password && world.window_id(control) == id);
+        if shown { Some(true) } else { world.password }
+    }
+
+    fn root(&mut self, id: &str) -> Option<Element<u32>> {
+        let world = self.0.enter("root");
+        world.controls.iter().find(|control| control.parent.is_none() && world.window_id(control) == id).map(|control| world.element(control))
+    }
+
+    fn children(&mut self, node: &u32) -> Option<Vec<Element<u32>>> {
+        let world = self.0.enter("children");
+        Some(world.controls.iter().filter(|control| control.parent == Some(*node)).map(|control| world.element(control)).collect())
+    }
+
+    fn refresh(&mut self, node: &u32) -> Option<Element<u32>> {
+        let world = self.0.enter("refresh");
+        world.controls.iter().find(|control| control.id == *node).map(|control| world.element(control))
+    }
+
+    fn element_at(&mut self, x: i32, y: i32) -> Option<Element<u32>> {
+        let world = self.0.enter("element_at");
+        world.at(x, y).map(|control| world.element(control))
+    }
+
+    fn focused(&mut self, _process_id: u32) -> Option<Element<u32>> {
+        let world = self.0.enter("focused");
+        world.controls.iter().find(|control| Some(control.id) == world.focused).map(|control| world.element(control))
+    }
+
+    fn same(&mut self, left: &u32, right: &u32) -> bool {
+        left == right
+    }
+
+    fn within(&mut self, inner: &u32, outer: &u32) -> bool {
+        let world = self.0.lock();
+        let mut at = Some(*inner);
+        while let Some(id) = at {
+            if id == *outer {
+                return true;
+            }
+            at = world.controls.iter().find(|control| control.id == id).and_then(|control| control.parent);
+        }
+        false
+    }
+
+    fn host_directory(&mut self, _process_id: u32) -> Option<String> {
+        self.0.lock().host_directory.clone()
+    }
+
+    fn watch(&mut self) -> bool {
+        self.0.lock().can_watch
+    }
+
+    fn capture(&mut self, windows: &[Window], maximum_edge: u32) -> Option<Picture> {
+        let world = self.0.enter("capture");
+        let area = windows.iter().map(|window| window.bounds).reduce(|left, right| left.union(&right))?;
+        if world.picture_bytes == 0 {
+            return None;
+        }
+        // 一半大小：图里的位置要乘回去才是屏幕上的。
+        let (width, height) = (area.width as u32 / 2, area.height as u32 / 2);
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.resize(world.picture_bytes.max(8), 0);
+        Some(Picture { area, width: width.min(maximum_edge), height: height.min(maximum_edge), mime_type: "image/png", bytes })
+    }
+
+    fn bring_to_front(&mut self, _id: &str) {
+        let mut world = self.0.enter("bring_to_front");
+        if world.comes_to_front {
+            let main = world.main();
+            world.foreground = Some(Owner { window_id: main.window_id.clone(), process_id: main.process_id });
+        }
+    }
+
+    fn focus(&mut self, node: &u32) -> bool {
+        let mut world = self.0.enter("focus");
+        if world.control(*node).refuses_focus {
+            return false;
+        }
+        world.focused = Some(*node);
+        world.selected = false;
+        true
+    }
+
+    fn insert_lines(&mut self, node: &u32, text: &str, replace: bool) -> Inserted {
+        let mut world = self.0.enter("insert_lines");
+        let control = world.control(*node);
+        if !control.takes_lines {
+            return Inserted::Unsupported;
+        }
+        let value = control.value.get_or_insert_default();
+        if replace {
+            value.clear();
+        }
+        value.push_str(text);
+        let line = format!("insert {:?} into {}", text, control.name);
+        world.note(line);
+        Inserted::Done
+    }
+}
+
+pub struct FakeHands(pub Shared);
+
+impl Hands for FakeHands {
+    fn send(&mut self, events: &[Event]) -> usize {
+        let mut world = self.0.enter("send");
+        let taken = world.accepts.take().unwrap_or(events.len()).min(events.len());
+        for event in &events[..taken] {
+            apply(&mut world, event);
+        }
+        taken
+    }
+
+    fn modifier_held(&mut self) -> bool {
+        self.0.lock().modifier
+    }
+}
+
+fn apply(world: &mut World, event: &Event) {
+    match *event {
+        Event::Move { x, y } => world.cursor = (x, y),
+        Event::Button { down } => {
+            world.buttons_down += if down { 1 } else { -1 };
+            if !down {
+                return;
+            }
+            let (x, y) = world.cursor;
+            let hit = world.at(x, y).map(|control| (control.id, control.name.clone(), control.role, control.refuses_focus));
+            world.note(format!("click {}", hit.as_ref().map_or("nothing", |(_, name, _, _)| name)));
+            if let Some((id, _, role, false)) = hit
+                && matches!(role, Role::Edit | Role::Document | Role::ComboBox | Role::Cell | Role::DataItem | Role::Spinner)
+            {
+                world.focused = Some(id);
+                // 点一下格子就是选中整格，点输入框只是放光标。
+                world.selected = matches!(role, Role::Cell | Role::DataItem);
+            }
+        }
+        Event::Wheel { amount, sideways } => {
+            let (x, y) = world.cursor;
+            world.note(format!("wheel {amount}{} at {x},{y}", if sideways { " sideways" } else { "" }));
+        }
+        Event::Key { key, down: false } => world.held.retain(|held| *held != key),
+        Event::Key { key, down: true } => {
+            if matches!(key, Key::Ctrl | Key::Shift) {
+                world.held.push(key);
+                return;
+            }
+            let keys: Vec<String> = world.held.iter().chain([&key]).map(|key| format!("{key:?}").to_lowercase()).collect();
+            let keys = keys.join("+");
+            match keys.as_str() {
+                "shift+end" | "ctrl+a" => world.selected = true,
+                "delete" if world.selected => world.write(""),
+                _ => world.selected = false,
+            }
+            world.note(format!("press {keys}"));
+        }
+        Event::Unit { down: false, .. } => world.units_down -= 1,
+        Event::Unit { unit, down: true } => {
+            world.units_down += 1;
+            let text = char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}').to_string();
+            world.write(&text);
+            match world.journal.last_mut().filter(|line| line.starts_with("type ")) {
+                Some(line) if world.journal_file.is_none() => line.push_str(&text),
+                _ => world.note(format!("type {text}")),
+            }
+        }
+    }
+}
+
+impl World {
+    /// 有没有哪个键、哪个鼠标键还按着。
+    pub fn holds_anything(&self) -> bool {
+        !self.held.is_empty() || self.buttons_down != 0 || self.units_down != 0
+    }
+}

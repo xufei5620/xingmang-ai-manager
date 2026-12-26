@@ -55,16 +55,22 @@ const englishWords: ReadonlyArray<{ readonly risk: RiskWord, readonly pattern: R
 ]
 
 /** 按钮名字后面常带快捷键和省略号，前面常带加号：“删除(D)”“确定(&O)”“发送\tCtrl+Enter”“+ 新增”。 */
+const shortcutHint = /\(&?[a-z0-9]\)/g
+const leadingMarks = /^[+✚\s]+/
+const trailingMarks = /[.。…!！?？:：,，▼▾▸›»>\s]+$/
+
 function commandName(value: string): string {
-  return normalizeScreenText(value).replace(/\(&?[a-z0-9]\)/g, ' ').replace(/&/g, '').replace(/^[+✚\s]+/, '').replace(/[.。…!！?？:：,，▼▾▸›»>\s]+$/, '')
+  return normalizeScreenText(value).replace(shortcutHint, ' ').replace(/&/g, '').replace(leadingMarks, '').replace(trailingMarks, '')
 }
+
+const payAmount = /付[¥$€\d]/
 
 export function findRiskWord(value: string): RiskWord | null {
   const name = commandName(value)
   const compact = compactScreenText(name)
   if (!compact) return null
   // “付 ¥816”这样只写一个字的。
-  if (/付[¥$€\d]/.test(compact)) return 'payment'
+  if (payAmount.test(compact)) return 'payment'
   for (const { risk, words } of chineseWords) {
     if (words.some((word) => wholeNameWords.has(word) ? compact === word : compact.includes(word))) return risk
   }
@@ -85,12 +91,14 @@ const harmlessCommands: ReadonlySet<string> = new Set([
 /** 动词在前面，后面是个东西：“新增客户”“查询库存”。东西里带着有后果的词、带着“并”“后”的，不算。 */
 const harmlessLeads = /^(?:新增|新建|查询|搜索|查找|查看|展开|收起|刷新)([\p{L}\d]{1,8})$/u
 
+const joinedCommand = /[并后且和及再]/
+
 export function isHarmlessCommand(value: string): boolean {
   const name = commandName(value)
   const compact = compactScreenText(name)
   if (harmlessCommands.has(name) || harmlessCommands.has(compact)) return true
   const thing = harmlessLeads.exec(compact)?.[1]
-  return thing !== undefined && !/[并后且和及再]/.test(thing) && findRiskWord(value) === null
+  return thing !== undefined && !joinedCommand.test(thing) && findRiskWord(value) === null
 }
 
 const cancelNames = /^(?:取消|cancel)$/
@@ -100,6 +108,7 @@ const saveNames = /^(?:保存|save)$/
 
 const keepWords = /保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
 const reversedWords = /取消|停止|中止|终止|撤销|不(?:删|要|再|付|用)|别|\b(?:cancel|abort|stop|don'?t|undo)\b/
+const cancelWords = /取消|\bcancel\b/
 const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replace|already exists)\b/
 
 /**
@@ -112,7 +121,7 @@ export function readRetreat(value: string, dialogText: string | null, dialogRisk
   const asked = dialogText ? compactScreenText(dialogText) : ''
   const askedWords = dialogText ? normalizeScreenText(dialogText) : ''
   const mentions = (words: RegExp): boolean => words.test(asked) || words.test(askedWords)
-  if (cancelNames.test(name) || cancelNames.test(compact)) return mentions(/取消|\bcancel\b/) ? 'unclear' : 'safe'
+  if (cancelNames.test(name) || cancelNames.test(compact)) return mentions(cancelWords) ? 'unclear' : 'safe'
   if (saveNames.test(name) || saveNames.test(compact)) return mentions(overwriteWords) ? 'loses-work' : 'safe'
   if (leaveNames.test(name) || leaveNames.test(compact)) return mentions(keepWords) ? 'loses-work' : 'safe'
   if (!declineNames.test(name) && !declineNames.test(compact)) return null
@@ -121,3 +130,11 @@ export function readRetreat(value: string, dialogText: string | null, dialogRisk
 }
 
 export const commandWords = { chinese: chineseWords.flatMap(({ words }) => words), harmless: [...harmlessCommands] }
+
+/** 助手照同样的词表和写法再核一遍，见 agent-rules.test-support.ts。 */
+export const commandRules = {
+  chinese: chineseWords, wholeName: [...wholeNameWords], english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
+  shortcutHint: shortcutHint.source, leadingMarks: leadingMarks.source, trailingMarks: trailingMarks.source, payAmount: payAmount.source, harmlessLeads: harmlessLeads.source, joinedCommand: joinedCommand.source,
+  cancelNames: cancelNames.source, leaveNames: leaveNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
+  keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, overwriteWords: overwriteWords.source,
+}

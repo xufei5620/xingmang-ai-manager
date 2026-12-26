@@ -21,13 +21,20 @@ const englishWords: ReadonlyArray<{ readonly kind: ScreenKind, readonly pattern:
   },
 ]
 
+const wordBreaks = /[_\-.+/=&?#:%]+/g
+
 export function findSensitiveScreenText(value: string): ScreenKind | null {
   const compact = compactScreenText(value)
   const chinese = chineseWords.find(({ words }) => words.some((word) => compact.includes(word)))
   if (chinese) return chinese.kind
   // 网址里的 _ 和 - 也是分隔，换成空格再按整个词认。
-  const spaced = normalizeScreenText(value).replace(/[_\-.+/=&?#:%]+/g, ' ')
+  const spaced = normalizeScreenText(value).replace(wordBreaks, ' ')
   return englishWords.find(({ pattern }) => pattern.test(spaced))?.kind ?? null
+}
+
+/** 助手照同样的词表再核一遍，见 agent-rules.test-support.ts。网址不用：助手看到网页就停，不分是哪一页。 */
+export const sensitiveScreenRules = {
+  chinese: chineseWords, english: englishWords.map(({ kind, pattern }) => ({ kind, pattern: pattern.source })), wordBreaks: wordBreaks.source,
 }
 
 const sensitiveHosts: ReadonlyArray<{ readonly kind: ScreenKind, readonly hosts: readonly string[] }> = [

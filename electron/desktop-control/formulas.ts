@@ -14,18 +14,19 @@ const localFunctions: ReadonlySet<string> = new Set([
   'date', 'year', 'month', 'day', 'today', 'now', 'weekday', 'datedif', 'days', 'edate', 'eomonth', 'networkdays', 'hour', 'minute', 'isblank', 'isnumber', 'istext', 'iserror',
 ])
 
-const tokens = new RegExp([
-  String.raw`(?<space>\s+)`,
-  String.raw`(?<text>"(?:[^"]|"")*")`,
+const tokenKinds: ReadonlyArray<readonly [kind: string, pattern: string]> = [
+  ['space', String.raw`\s+`],
+  ['text', String.raw`"(?:[^"]|"")*"`],
   // 名字后面跟着括号就是函数，要排在格子前面：`log10(` 看着也像一个格子。
-  String.raw`(?<call>[a-z_\\][\w.\\]*)\s*\(`,
-  String.raw`(?<operand>\$?[a-z]{1,3}\$?\d{1,7}(?![\w.!\[]))`,
-  String.raw`(?<column>\$?[a-z]{1,3}:\$?[a-z]{1,3}(?![\w.!\[(]))`,
-  String.raw`(?<number>\d+(?:\.\d+)?%?(?![\w.!\[]))`,
-  String.raw`(?<logical>(?:true|false)(?![\w.!\[]))`,
-  String.raw`(?<close>\))`,
-  String.raw`(?<operator>[-+*/^&=<>,;:(])`,
-].join('|'), 'y')
+  ['call', String.raw`[a-z_\\][\w.\\]*\s*\(`],
+  ['operand', String.raw`\$?[a-z]{1,3}\$?\d{1,7}(?![\w.!\[])`],
+  ['column', String.raw`\$?[a-z]{1,3}:\$?[a-z]{1,3}(?![\w.!\[(])`],
+  ['number', String.raw`\d+(?:\.\d+)?%?(?![\w.!\[])`],
+  ['logical', String.raw`(?:true|false)(?![\w.!\[])`],
+  ['close', String.raw`\)`],
+  ['operator', String.raw`[-+*/^&=<>,;:(]`],
+]
+const tokens = new RegExp(tokenKinds.map(([kind, pattern]) => `(?<${kind}>${pattern})`).join('|'), 'y')
 
 /** 从头到尾每一个字都认得，而且写完整了。没写完的后面还能接别的，也不算。 */
 function isLocalFormula(line: string): boolean {
@@ -38,7 +39,7 @@ function isLocalFormula(line: string): boolean {
     position = tokens.lastIndex
     if (groups.space) continue
     if (groups.call !== undefined) {
-      if (!localFunctions.has(groups.call)) return false
+      if (!localFunctions.has(groups.call.replace(/\s*\($/, ''))) return false
       depth += 1
       complete = false
     } else if (groups.close) {
@@ -58,7 +59,7 @@ function isLocalFormula(line: string): boolean {
 /** 只有数字和符号的，电话、负数、日期都是。 */
 const numbersOnly = /^[+-][\d\s.,%()/-]*\d[\d\s.,%()/-]*$/
 /** 一整行都是同一个符号，是用来分段的线。 */
-const divider = /^([=+-])\1{2,}$/
+const divider = /^(?:={3,}|\+{3,}|-{3,})$/
 const formulaStart = /^[=+\-@]/
 
 function looksLikeFormula(line: string): boolean {
@@ -104,4 +105,10 @@ export function mayReachOutside(text: string, existing: string | null, replace: 
   if (existing === null) return starts
   const before = normalizeScreenText(existing)
   return looksLikeFormula(before) || (before !== '' && starts)
+}
+
+/** 助手照同样的词表和写法再核一遍，见 agent-rules.test-support.ts。 */
+export const formulaRules = {
+  localFunctions: [...localFunctions], tokens: tokenKinds, numbersOnly: numbersOnly.source, divider: divider.source, start: formulaStart.source, reachesOutside: reachesOutside.source,
+  reachingCall: reachingCall.source, buriedCommand: buriedCommand.source, symbolsOnly: symbolsOnly.source,
 }
