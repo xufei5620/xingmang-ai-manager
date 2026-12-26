@@ -28,7 +28,16 @@ export function resolveUnattendedParts(environment: UiDomainEnvironment): Unatte
   const parts: UnattendedParts = {
     limiter: createUnattendedRateLimiter(),
     model: createUnattendedModelClient({
-      chat: { completeOnce: (input) => environment.currentBusiness().chatService.completeOnce(input) },
+      chat: {
+        completeOnce: (input) => environment.currentBusiness().chatService.completeOnce({
+          ...input,
+          async beforeSend() {
+            await input.beforeSend?.()
+            // 正在换账号：还没发的就不发了。已经发出去的照收，同一个人重新登录时那次已经扣过费。
+            if (!environment.captureAccount()) throw new Error('账号正在切换')
+          },
+        }),
+      },
       listGroups: () => environment.currentBusiness().chatCredentials.listGroups(),
       async listModels(group) {
         return (await environment.currentBusiness().chatCredentials.prepareGroup(group)).models

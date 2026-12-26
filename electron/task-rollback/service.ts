@@ -92,11 +92,12 @@ export type WriteRefusal =
   | 'file-missing'
   | 'destination-exists'
   | 'too-large'
+  | 'edited-since'
   | 'copy-failed'
 
 export type PrepareWriteResult =
   | { readonly ok: true; readonly changeId: string; readonly relativeLocation: string; readonly hasCopy: boolean }
-  | { readonly ok: false; readonly reason: WriteRefusal; readonly customerMessage: string; readonly sizeBytes?: number }
+  | { readonly ok: false; readonly reason: WriteRefusal; readonly customerMessage: string; readonly sizeBytes?: number; readonly currentVersion?: string }
 
 export interface BeginTaskInput {
   readonly taskId: string
@@ -121,6 +122,8 @@ export interface PrepareWriteInput {
   readonly source?: Exclude<TaskFileChangeSource, 'command-diff-scan'>
   /** 客户看过“改了退不回来”并点了直接修改。只有客户能给，AI 的话不算。 */
   readonly customerAcceptedNoCopy?: boolean
+  /** 客户同意盖掉的是哪一版（`currentVersion`）。之后又改过的，要重新问。 */
+  readonly customerAcceptedEdit?: string
 }
 
 export interface CommandCheck {
@@ -201,6 +204,10 @@ type Refusal = UiResult<never, TaskRollbackErrorCode>
 
 function refuse(code: TaskRollbackErrorCode, customerMessage: string, options: Pick<UiDomainError, 'actionHint'> & { readonly retryable?: boolean } = {}): Refusal {
   return { ok: false, error: { code, customerMessage, retryable: options.retryable ?? false, ...(options.actionHint ? { actionHint: options.actionHint } : {}) } }
+}
+
+function versionOf(fingerprint: FileFingerprint | null): string {
+  return fingerprint ? `${fingerprint.size}:${fingerprint.sha256 ?? fingerprint.mtimeMs}` : 'missing'
 }
 
 function describeOperation(change: StoredChange): TaskFileOperation {
@@ -853,6 +860,17 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           supersededBy: null,
           status: 'active',
           updatedAt: timestamp(),
+        }
+        // Only the very first version is kept. Whatever changed after the last write we
+        // checked is in no copy, so it must not be overwritten without asking. While a write
+        // is still pending the file is supposed to look different.
+        if (!isNew && stats && input.kind !== 'move' && !change.pending && !await matches(folder, file.relative, change.after)) {
+          const present = await inspect(file)
+          const keptAlready = change.copy !== null && sameContent(present, change.before)
+          const currentVersion = versionOf(present)
+          if (!keptAlready && currentVersion !== input.customerAcceptedEdit) {
+            return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion }
+          }
         }
         const needsCopy = stats !== null && input.kind !== 'move' && change.originalPath !== null && !change.oversized && change.copy === null
         if (needsCopy && stats.size > limits.maxSingleFileBytes) {

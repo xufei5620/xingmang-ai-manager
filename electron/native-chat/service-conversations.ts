@@ -1,12 +1,9 @@
 import { redactSecretPatterns } from '../redaction-patterns'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
-  ChatContextUsage,
   ChatConversationDetail,
   ChatConversationSummary,
   ChatDomainService,
-  ChatInteractiveRequest,
-  ChatMessageRecord,
   ChatProviderOptionsSnapshot,
   ChatUpdateConversationOptionsInput,
   ChatUpdateDefaultsInput,
@@ -16,28 +13,16 @@ import type { NativeChatFolders } from './service-folders'
 import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import { settleStaleTurn } from './service-receipts'
 import { checkFields, reject, take, validId, type ChatScope } from './service-scope'
-import type { NativeChatStream } from './service-stream'
+import { newRoom, type ChatRoom, type ChatRooms } from './service-rooms'
+import type { NativeChatQuestionLog } from './service-question-log'
+import { dropOldConversations } from './service-index-tidy'
+import { customerTitle } from './service-text'
 
-export interface ChatRoom {
-  record: IndexedConversation
-  // Only conversations created by this running app are visible until a native
-  // history reader is available. Never serialize this cache with the index.
-  messages: ChatMessageRecord[]
-  usage: ChatContextUsage
-  /** The last answer that was given in full while this app was running. */
-  answer?: { text: string; turnId: string }
-  /** Something was sent before this app was started. Its messages are not here. */
-  earlierTurns?: boolean
-  /** Closed by its owner and not used since. */
-  released?: boolean
-  live?: { stream: NativeChatStream; turnId: string; pending(): ChatInteractiveRequest | null; stopping: boolean }
-  editing: boolean
-  failed: boolean
-}
+const titleHint = '名称请填 1 到 60 个字，不要包含密钥。'
 
 export const optionFields = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode']
 
-function label(input: unknown): string {
+function projectName(input: unknown): string {
   if (typeof input !== 'string' || !input.trim() || input.length > 256 || /[\x00-\x1f\x7f\ufffd]/.test(input)
     || /\b(?:sk-|gh[pousr]_|Bearer\s+)/i.test(input) || redactSecretPatterns(input) !== input) reject('INVALID_INPUT')
   return input.trim()
@@ -83,32 +68,23 @@ export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
 
 export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversationSummary {
   const r = room.record
-  const pending = room.live?.pending()
+  const live = room.live
+  const pending = live?.pending()
   return {
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
     providerId: r.providerId, billingSourceKind: r.billingSourceKind, title: r.title, projectLabel: r.projectLabel,
     projectFolder: r.projectFolder, createdAt: r.createdAt, updatedAt: r.updatedAt,
     modelId: r.modelId, reasoningEffort: r.reasoningEffort, permissionMode: r.permissionMode,
     interactionMode: r.interactionMode, fastMode: r.fastMode,
-    contextUsage: room.live?.stream.usage() ?? room.usage,
-    activeTurnId: room.live?.turnId ?? null, hasPendingRequest: !!pending,
-    runState: room.live ? room.live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed ? 'failed' : 'idle',
-    lastStopReason: r.lastStopReason, lastStopHasProgress: r.lastStopHasProgress,
+    contextUsage: live?.stream.usage() ?? room.usage,
+    activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
+    pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
+    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed ? 'failed' : 'idle',
+    lastStopReason: r.lastStopReason, lastStopHasProgress: r.lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
       nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',
     },
-  }
-}
-
-function detail(lease: UiAccountLease, room: ChatRoom, before?: string, limit = 100): ChatConversationDetail {
-  const messages = room.live ? room.messages.concat(room.live.stream.messages()) : room.messages
-  const end = before === undefined ? messages.length : messages.findIndex(message => message.messageId === before)
-  if (end < 0 || !Number.isInteger(limit) || limit < 1 || limit > 200) reject('INVALID_INPUT')
-  const start = Math.max(0, end - limit)
-  return {
-    ...describe(lease, room), messages: messages.slice(start, end), pendingRequest: room.live?.pending() ?? null,
-    historyPagination: { hasEarlier: start > 0, nextBeforeMessageId: start > 0 ? messages[start].messageId : null },
   }
 }
 
@@ -123,25 +99,47 @@ interface Dependencies {
   catalog: NativeChatCatalog
   store: NativeChatIndexStore
   folders: NativeChatFolders
-  rooms: Map<string, ChatRoom>
+  rooms: ChatRooms
+  questions?: NativeChatQuestionLog
   busy(id: string): boolean
-  /** Lets go of the oldest records beyond this number instead of refusing a new conversation. */
-  keepRecords?: number
+  /** Beyond this number the oldest records go. The tools keep their own. */
+  keepRecords: number
 }
 
-type Conversations = Pick<ChatDomainService, 'createConversation' | 'listConversations' | 'getConversation' | 'updateConversationOptions'>
+type Conversations = Pick<ChatDomainService, 'createConversation' | 'listConversations' | 'getConversation' | 'updateConversationOptions'
+  | 'updateConversation' | 'removeConversation' | 'resetConversationRecords'>
 
 interface HostedConversations {
   /** Brings a conversation back after a restart, with the folder it was opened with. */
   restore(lease: UiAccountLease, conversationId: string, projectPath: string | null): Promise<IndexedConversation>
 }
 
-export function createConversations({ scope, catalog, store, rooms, folders, busy, keepRecords }: Dependencies): Conversations & HostedConversations {
+export function createConversations({
+  scope, catalog, store, rooms, folders, busy, questions, keepRecords,
+}: Dependencies): Conversations & HostedConversations {
+  async function opened(lease: UiAccountLease, id: unknown): Promise<ChatRoom> {
+    if (!validId(id)) reject('INVALID_INPUT')
+    return await rooms.open(lease, id) ?? reject('CONVERSATION_NOT_FOUND')
+  }
+
+  /** The notes are of no use to anybody once the conversation has gone. Failing to delete them must not keep it. */
+  async function forget(lease: UiAccountLease, ids: readonly string[]): Promise<void> {
+    for (const id of ids) rooms.rooms.delete(id)
+    if (ids.length) await questions?.remove(lease, ids).catch(() => undefined)
+  }
+
+  async function detail(lease: UiAccountLease, room: ChatRoom, before?: string, limit?: number): Promise<ChatConversationDetail> {
+    const page = await rooms.page(lease, room, before, limit)
+    return { ...describe(lease, room), ...page, pendingRequest: room.live?.pending() ?? null }
+  }
+
   async function change(lease: UiAccountLease, room: ChatRoom, input: ChatUpdateConversationOptionsInput) {
-    if (!(await folders.verify(lease, room.record))) reject('BACKEND_GUARD_BLOCKED')
+    await folders.confirm(lease, room.record)
     scope.check(lease)
     const r = room.record
-    const options = take(await catalog.resolve(lease, r.providerId, r, changes(r.providerId, input), r.projectPath))
+    const options = take(await catalog.resolve(lease, r.providerId, r, {
+      ...changes(r.providerId, input), pendingAttachmentIds: input.pendingAttachmentIds,
+    }, r.projectPath))
     const patch = preferences(options, scope.now())
     room.record = await store.update(lease, draft => {
       scope.check(lease)
@@ -162,14 +160,7 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
       scope.check(lease)
       if (!await folders.regrant(lease, record, projectPath)) reject('INVALID_INPUT', '无法使用这段对话原来的文件夹。')
       scope.check(lease)
-      let room = rooms.get(conversationId)
-      if (!room) {
-        room = {
-          record, messages: [], usage: { status: 'unknown', reason: 'before-first-reply' }, editing: false, failed: false,
-          earlierTurns: record.nativeSessionId !== null || record.receipts.length > 0,
-        }
-        rooms.set(conversationId, room)
-      }
+      const room = await opened(lease, conversationId)
       room.released = false
       return room.record
     },
@@ -178,36 +169,42 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
         checkFields(input, ['providerId', 'billingSourceKind', 'title', 'projectLabel', 'projectFolderId', ...optionFields])
         const id = provider(input.providerId)
         if (input.billingSourceKind !== undefined && input.billingSourceKind !== 'xingmang-account') reject('UNSUPPORTED')
-        const title = input.title === undefined ? '新对话' : label(input.title)
-        const projectLabel = input.projectLabel == null ? null : label(input.projectLabel)
+        const title = input.title === undefined ? '新对话' : customerTitle(input.title) ?? reject('INVALID_INPUT', titleHint)
+        const projectLabel = input.projectLabel == null ? null : projectName(input.projectLabel)
         if (projectLabel && /[\\/]|^(?:[a-z]:|file:|\.{1,2}$)/i.test(projectLabel)) reject('INVALID_INPUT')
         const selected = changes(id, input)
         const conversationId = scope.nextId()
         const project = take(await folders.resolve(lease, input.projectFolderId, conversationId))
-        scope.check(lease)
-        const defaults = (await store.read(lease)).defaults[id] ?? null
-        scope.check(lease)
-        const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath))
-        const createdAt = scope.now()
-        const record: IndexedConversation = {
-          ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
-          title, projectLabel, billingSourceKind: 'xingmang-account', receipts: [],
-          nativeSessionId: null, activeTurnId: null, lastStopReason: null, lastStopHasProgress: false,
-        }
-        await store.update(lease, draft => {
+        let record: IndexedConversation
+        let dropped: string[]
+        try {
           scope.check(lease)
-          draft.conversations.push(structuredClone(record))
-          for (const item of keepRecords ? draft.conversations.slice(0, -keepRecords) : []) {
-            if (item.activeTurnId || (rooms.has(item.conversationId) && !rooms.get(item.conversationId)?.released)) continue
-            rooms.delete(item.conversationId)
-            draft.conversations.splice(draft.conversations.indexOf(item), 1)
+          const defaults = (await store.read(lease)).defaults[id] ?? null
+          scope.check(lease)
+          const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath))
+          const createdAt = scope.now()
+          record = {
+            ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
+            title, titleSource: input.title === undefined ? 'default' : 'customer', pinned: false, preview: null, projectLabel, billingSourceKind: 'xingmang-account', receipts: [],
+            nativeSessionId: null, activeTurnId: null, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
           }
-        })
-        scope.check(lease)
-        const room: ChatRoom = {
-          record, messages: [], usage: { status: 'unknown', reason: 'before-first-reply' }, editing: false, failed: false,
+          dropped = await store.update(lease, draft => {
+            scope.check(lease)
+            draft.conversations.push(structuredClone(record))
+            return dropOldConversations(draft, keepRecords, id => {
+              const open = rooms.rooms.get(id)
+              return id === conversationId || (!!open && !open.released)
+            })
+          })
+        } catch (error) {
+          // The network may have been down. Nobody should have to pick the folder again for that.
+          folders.release(lease, conversationId)
+          throw error
         }
-        rooms.set(conversationId, room)
+        scope.check(lease)
+        await forget(lease, dropped)
+        const room = newRoom(record)
+        rooms.rooms.set(conversationId, room)
         scope.emit({ type: 'conversation-created', sessionRevision: lease.sessionRevision, conversation: describe(lease, room) })
         return detail(lease, room)
       })
@@ -218,8 +215,10 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
         const { limit = 50, cursor } = input
         if (!Number.isInteger(limit) || limit < 1 || limit > 200 || (cursor !== undefined && !validId(cursor))) reject('INVALID_INPUT')
         const id = input.providerId === undefined ? null : provider(input.providerId)
-        const records = [...rooms.values()].filter(room => !id || room.record.providerId === id)
-          .sort((a, b) => b.record.updatedAt.localeCompare(a.record.updatedAt) || b.record.conversationId.localeCompare(a.record.conversationId))
+        const records = (await rooms.settle(lease)).filter(record => !id || record.providerId === id)
+          .map(record => rooms.rooms.get(record.conversationId) ?? newRoom(record))
+          .sort((a, b) => Number(b.record.pinned) - Number(a.record.pinned) || b.record.updatedAt.localeCompare(a.record.updatedAt)
+            || b.record.conversationId.localeCompare(a.record.conversationId))
         const start = cursor === undefined ? 0 : records.findIndex(room => room.record.conversationId === cursor) + 1
         if (cursor !== undefined && !start) reject('INVALID_INPUT')
         const items = records.slice(start, start + limit).map(room => describe(lease, room))
@@ -230,22 +229,65 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
     getConversation(input) {
       return scope.scoped(async lease => {
         checkFields(input, ['conversationId', 'beforeMessageId', 'limit'])
-        if (!validId(input.conversationId) || (input.beforeMessageId !== undefined && !validId(input.beforeMessageId))) reject('INVALID_INPUT')
-        const room = rooms.get(input.conversationId)
-        if (!room) reject('CONVERSATION_NOT_FOUND')
-        return detail(lease, room, input.beforeMessageId, input.limit)
+        const { beforeMessageId: before } = input
+        if (before !== undefined && (typeof before !== 'string' || !before || before.length > 512)) reject('INVALID_INPUT')
+        const room = await opened(lease, input.conversationId)
+        return detail(lease, room, before, input.limit)
       })
     },
     updateConversationOptions(input) {
       return scope.scoped(async lease => {
         checkFields(input, ['conversationId', 'pendingAttachmentIds', ...optionFields])
-        if (!validId(input.conversationId)) reject('INVALID_INPUT')
-        if (input.pendingAttachmentIds !== undefined && (!Array.isArray(input.pendingAttachmentIds) || input.pendingAttachmentIds.length)) reject('UNSUPPORTED')
-        const room = rooms.get(input.conversationId)
-        if (!room) reject('CONVERSATION_NOT_FOUND')
+        const room = await opened(lease, input.conversationId)
         if (busy(input.conversationId) || room.editing) reject('TURN_ALREADY_RUNNING')
         room.editing = true
         try { return await change(lease, room, { ...input }) } finally { room.editing = false }
+      })
+    },
+    updateConversation(input) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['conversationId', 'title', 'pinned'])
+        const { pinned } = input
+        const title = input.title === undefined ? undefined : customerTitle(input.title) ?? reject('INVALID_INPUT', titleHint)
+        if (pinned !== undefined && typeof pinned !== 'boolean') reject('INVALID_INPUT')
+        const room = await opened(lease, input.conversationId)
+        // Neither is part of a turn, so this may happen in the middle of one.
+        const patch = { ...(title === undefined ? {} : { title, titleSource: 'customer' as const }), ...(pinned === undefined ? {} : { pinned }) }
+        await store.update(lease, draft => {
+          scope.check(lease)
+          Object.assign(indexEntry(draft, input.conversationId), patch)
+        })
+        Object.assign(room.record, patch)
+        updated(scope, lease, room)
+        return describe(lease, room)
+      })
+    },
+    removeConversation(input) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['conversationId'])
+        const { conversationId } = input
+        const room = await opened(lease, conversationId)
+        if (busy(conversationId) || room.editing) reject('TURN_ALREADY_RUNNING', '正在回答，请先停止再移除。')
+        room.editing = true
+        try {
+          await store.update(lease, draft => {
+            scope.check(lease)
+            draft.conversations.splice(draft.conversations.indexOf(indexEntry(draft, conversationId)), 1)
+          })
+        } finally {
+          room.editing = false
+        }
+        await forget(lease, [conversationId])
+        if (scope.isCurrent(lease)) scope.emit({ type: 'conversation-removed', sessionRevision: lease.sessionRevision, conversationId })
+        return { conversationId, removed: true as const }
+      })
+    },
+    resetConversationRecords() {
+      return scope.scoped(async lease => {
+        if (!await store.reset(lease)) reject('INVALID_INPUT', '对话列表可以正常打开，不需要重新开始。')
+        rooms.rooms.clear()
+        catalog.forget()
+        return { reset: true as const }
       })
     },
   }

@@ -1,0 +1,370 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ChatMessageRecord } from '../ui-bridge/core/chat-contract'
+import { nativeChatIndexLimits } from './service-index'
+import { decodeNativeChatIndex, encodeNativeChatIndex } from './service-index-codec'
+import { tidyNativeChatIndex } from './service-index-tidy'
+import type { ChatSendReceipt } from './service-model'
+import { createNativeChatQuestionLog } from './service-question-log'
+import type { NativeChatHistory } from './service-rooms'
+import { take } from './service-scope'
+import { customerTitle, previewOf, titleOf } from './service-text'
+import { account, cleanUpServices, fixture } from './service.test-support'
+
+afterEach(cleanUpServices)
+
+const answer = { defaultScript: { deltas: ['好的'], completionText: '好的' } }
+
+function said(turn: number, role: 'user' | 'assistant', extra: Partial<ChatMessageRecord> = {}): ChatMessageRecord {
+  const createdAt = `2026-01-01T10:${String(turn).padStart(2, '0')}:0${role === 'user' ? 0 : 5}.000Z`
+  return { messageId: `t${turn}-${role}`, turnId: `t${turn}`, role, content: `${role} ${turn}`, createdAt, status: 'completed', ...extra }
+}
+
+/** A tool's own record of a conversation, handed out the way the real reader does it. */
+function record(messages: readonly ChatMessageRecord[]) {
+  return vi.fn<NativeChatHistory>(async (_lease, { beforeMessageId, limit = 50 }) => {
+    const end = beforeMessageId ? messages.findIndex(message => message.messageId === beforeMessageId) : messages.length
+    const start = Math.max(0, end - limit)
+    const page = messages.slice(start, end) as never
+    return {
+      ok: true, data: {
+        messages: page, hasEarlier: start > 0, nextBeforeMessageId: start > 0 ? messages[start].messageId : null,
+        incomplete: false, title: null, modelId: null, updatedAt: null,
+      },
+    }
+  })
+}
+
+describe('conversations after a restart', () => {
+  it('lists them without starting anything, reads one back page by page and continues it', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    await f.chat.dispose()
+    const history = record([1, 2, 3].flatMap(turn => [said(turn, 'user'), said(turn, 'assistant')]))
+    const again = f.build({ history })
+    expect(take(await again.listConversations()).items).toMatchObject([
+      { conversationId: id, title: '只作为模拟消息，不能进索引', lastMessagePreview: '好的', runState: 'idle', pinned: false },
+    ])
+    expect(history).not.toHaveBeenCalled()
+    const newest = take(await again.getConversation({ conversationId: id, limit: 3 }))
+    expect(newest.messages.map(message => message.messageId)).toEqual(['t2-assistant', 't3-user', 't3-assistant'])
+    expect(newest.historyPagination).toEqual({ hasEarlier: true, nextBeforeMessageId: 't2-assistant' })
+    const earlier = take(await again.getConversation({ conversationId: id, limit: 3, beforeMessageId: 't2-assistant' }))
+    expect(earlier.messages.map(message => message.messageId)).toEqual(['t1-user', 't1-assistant', 't2-user'])
+    expect(earlier.historyPagination).toEqual({ hasEarlier: false, nextBeforeMessageId: null })
+    take(await again.getConversation({ conversationId: id }))
+    expect(history).toHaveBeenCalledTimes(2)
+    expect(history).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ providerId: 'codex', nativeSessionId: 'native-' + id }))
+    take(await again.sendMessage(f.input(id, 'second')))
+    await vi.waitFor(() => expect(again.getActiveTurnCount()).toBe(0))
+    expect(take(await again.getConversation({ conversationId: id })).messages.map(message => message.content))
+      .toEqual(['user 1', 'assistant 1', 'user 2', 'assistant 2', 'user 3', 'assistant 3', '只作为模拟消息，不能进索引', '好的'])
+    expect(f.resumedIds.at(-1)).toBe('native-' + id)
+  })
+
+  it('is all still there when the same customer signs in again after the sign-in ran out', async () => {
+    const approval = { approvalId: 'a', toolName: 'bash', summary: '查看状态', arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'] as const }
+    const history = record([said(1, 'user'), said(1, 'assistant')])
+    const f = fixture({ defaultScript: { requireApproval: approval } }, { history })
+    const id = await f.create()
+    take(await f.send(id))
+    await f.switchTo(null)
+    expect(await f.chat.listConversations()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    await f.switchTo({ ...account, sessionRevision: 9 })
+    expect(take(await f.chat.listConversations()).items).toMatchObject([{ conversationId: id, runState: 'idle' }])
+    expect(await f.read(id)).toMatchObject({ activeTurnId: null, pendingRequest: null, lastStopReason: 'user-stopped' })
+    expect((await f.read(id)).messages.map(message => message.content)).toEqual(['user 1', 'assistant 1'])
+    expect(await f.send(id, 'second')).toMatchObject({ ok: true })
+  })
+
+  it('does not show a message twice if it was sent before the older ones were read', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    await f.chat.dispose()
+    const old = [said(1, 'user'), said(1, 'assistant')]
+    const messages = [...old]
+    const again = f.build({ history: record(messages) })
+    take(await again.sendMessage(f.input(id, 'second')))
+    await vi.waitFor(() => expect(again.getActiveTurnCount()).toBe(0))
+    // By now the tool has recorded the new turn too, with whole seconds only.
+    const second = new Date().toISOString().slice(0, 19) + '.000Z'
+    messages.push({ ...said(2, 'user'), createdAt: second }, { ...said(2, 'assistant'), createdAt: second })
+    expect(take(await again.getConversation({ conversationId: id })).messages.map(message => message.content))
+      .toEqual(['user 1', 'assistant 1', '只作为模拟消息，不能进索引', '好的'])
+  })
+
+  it('says why the last turn ended and whether something may have been charged', async () => {
+    const f = fixture()
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    await f.store.update(account, draft => {
+      const [item] = draft.conversations
+      item.activeTurnId = item.receipts[0].turnId
+    })
+    await f.chat.dispose()
+    const again = f.build({ history: record([said(1, 'user'), said(1, 'assistant', { status: 'stopped' })]) })
+    expect(take(await again.listConversations()).items[0]).toMatchObject({
+      activeTurnId: null, runState: 'idle', lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true,
+    })
+    expect(take(await again.getConversation({ conversationId: id })).messages.at(-1)).toMatchObject({
+      status: 'stopped', stopReason: 'app-restarted', hasProgress: true, requestSent: true,
+    })
+  })
+
+  it('passes on why a conversation cannot be read, and tries again when asked', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    await f.chat.dispose()
+    const history = record([said(1, 'user')])
+    const customerMessage = '这段对话过长，暂时打不开。'
+    history.mockResolvedValueOnce({
+      ok: false, error: { code: 'CONVERSATION_READ_FAILED', chatErrorCode: 'CONVERSATION_READ_FAILED', customerMessage, retryable: false } as never,
+    })
+    const again = f.build({ history })
+    expect(await again.getConversation({ conversationId: id })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_READ_FAILED', customerMessage } })
+    expect(take(await again.listConversations()).items).toHaveLength(1)
+    expect(take(await again.getConversation({ conversationId: id })).messages).toHaveLength(1)
+  })
+
+  it('lets the customer use the same choice of a folder again if a conversation could not be created', async () => {
+    const f = fixture(answer)
+    const project = path.join(f.root, 'mine')
+    mkdirSync(project)
+    const chat = f.build({ chooseFolder: async () => project })
+    const { folder } = take(await chat.selectProjectFolder())
+    const input = { providerId: 'codex', permissionMode: 'ask', projectFolderId: folder!.folderId } as const
+    const update = vi.spyOn(f.store, 'update').mockRejectedValueOnce(new Error('disk'))
+    expect(await chat.createConversation(input)).toMatchObject({ ok: false })
+    expect(update).toHaveBeenCalledOnce()
+    expect(await chat.createConversation({ ...input, modelId: 'nobody-has-this' })).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE' } })
+    const { conversationId } = take(await chat.createConversation(input))
+    take(await chat.sendMessage(f.input(conversationId)))
+    // Still good for one conversation only.
+    expect(await chat.createConversation(input)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+  })
+
+  it('opens the same folder again, but not another one in its place, and says so if it is gone', async () => {
+    const f = fixture(answer)
+    const project = path.join(f.root, 'mine')
+    mkdirSync(project)
+    const options = { chooseFolder: async () => project, rememberFolders: true }
+    const first = f.build(options)
+    const { folder } = take(await first.selectProjectFolder())
+    const { conversationId } = take(await first.createConversation({ providerId: 'codex', permissionMode: 'ask', projectFolderId: folder!.folderId }))
+    take(await first.sendMessage(f.input(conversationId, 'one')))
+    await vi.waitFor(() => expect(first.getActiveTurnCount()).toBe(0))
+    await first.dispose()
+    // Without being told to remember, only a new choice opens it.
+    const careful = f.build({ ...options, rememberFolders: false })
+    expect(await careful.sendMessage(f.input(conversationId, 'two'))).toMatchObject({
+      ok: false, error: { code: 'PROJECT_FOLDER_NOT_FOUND', customerMessage: '请重新选择这段对话的项目文件夹，再继续。' },
+    })
+    await careful.dispose()
+    const second = f.build(options)
+    expect(await second.sendMessage(f.input(conversationId, 'two'))).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(second.getActiveTurnCount()).toBe(0))
+    await second.dispose()
+    renameSync(project, project + '-moved')
+    const third = f.build(options)
+    expect(await third.sendMessage(f.input(conversationId, 'three'))).toMatchObject({
+      ok: false, error: { code: 'PROJECT_FOLDER_NOT_FOUND', customerMessage: expect.stringContaining('找不到') },
+    })
+    mkdirSync(project)
+    expect(await third.sendMessage(f.input(conversationId, 'three'))).toMatchObject({
+      ok: false, error: { code: 'PROJECT_FOLDER_NOT_FOUND', customerMessage: expect.stringContaining('重新选择') },
+    })
+  })
+})
+
+describe('the conversation list', () => {
+  it('names a conversation after its first message until the customer does', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    expect((await f.read(id)).title).toBe('新对话')
+    await f.send(id)
+    await f.idle()
+    expect((await f.read(id)).title).toBe('只作为模拟消息，不能进索引')
+    expect(take(await f.chat.updateConversation({ conversationId: id, title: ' 我的网站 ', pinned: true }))).toMatchObject({ title: '我的网站', pinned: true })
+    await f.send(id, 'second')
+    await f.idle()
+    expect((await f.read(id)).title).toBe('我的网站')
+    const newer = await f.create()
+    expect(take(await f.chat.listConversations()).items.map(item => item.conversationId)).toEqual([id, newer])
+    for (const title of ['', '  ', 'a'.repeat(61), 'sk-1234567890abcdefghijklmn', 'a\nb']) {
+      expect(await f.chat.updateConversation({ conversationId: id, title })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+  })
+
+  it('removes a conversation from the list only, and never while it is answering', async () => {
+    const f = fixture({ defaultScript: { delayMs: 60_000 } })
+    const id = await f.create()
+    const sending = f.send(id)
+    await vi.waitFor(() => expect(f.chat.getActiveTurnCount()).toBe(1))
+    expect(await f.chat.removeConversation({ conversationId: id })).toMatchObject({ ok: false, error: { code: 'TURN_ALREADY_RUNNING' } })
+    await f.chat.stopTurn({ conversationId: id })
+    await sending
+    await f.idle()
+    take(await f.chat.removeConversation({ conversationId: id }))
+    expect(f.events.at(-1)).toMatchObject({ type: 'conversation-removed', conversationId: id })
+    expect(take(await f.chat.listConversations()).items).toEqual([])
+    expect(await f.chat.getConversation({ conversationId: id })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+    expect(await f.send(id)).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+  })
+
+  it('starts over only if the records are really unreadable, and keeps the old file', async () => {
+    const f = fixture()
+    await f.create()
+    expect(await f.chat.resetConversationRecords()).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    const folder = path.join(f.root, 'native-chat', 'v1', 'xm', 'user-314')
+    writeFileSync(path.join(folder, 'index.json'), '{"version":')
+    const again = f.build()
+    expect(await again.listConversations()).toMatchObject({ ok: false, error: { code: 'CONVERSATION_RECORDS_UNREADABLE' } })
+    expect(take(await again.resetConversationRecords())).toEqual({ reset: true })
+    expect(take(await again.listConversations()).items).toEqual([])
+    const kept = readdirSync(folder).find(name => /^index\.json\.unreadable-\d+$/.test(name))!
+    expect(readFileSync(path.join(folder, kept), 'utf8')).toBe('{"version":')
+    take(await again.createConversation({ providerId: 'codex', permissionMode: 'ask' }))
+  })
+
+  it('exports questions and answers without thoughts, output or where files are', async () => {
+    const saveExport = vi.fn(async () => true)
+    const f = fixture(answer)
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    await f.chat.dispose()
+    const again = f.build({ saveExport, history: record([
+      said(1, 'user'), said(1, 'assistant', { messageId: 'r', role: 'reasoning', content: '秘密思考' }),
+      said(1, 'assistant', { messageId: 'a', role: 'tool', content: '', activity: { activityId: 'a', sequence: 1, kind: 'command', status: 'failed', label: '检查文件', output: '输出内容' } }),
+      said(1, 'assistant', { content: `写在 ${path.join(f.root, 'project', 'xm', '314', 'a.txt')}，密钥 sk-1234567890abcdefghijklmn` }),
+    ]) })
+    expect(take(await again.exportConversation({ conversationId: id }))).toEqual({ canceled: false })
+    const [name, text] = saveExport.mock.calls[0] as unknown as [string, string]
+    expect(name).toBe('只作为模拟消息，不能进索引.md')
+    expect(text).toContain('## 我\n\nuser 1\n\n- 检查文件（失败）\n\n## AI\n\n写在 a.txt，密钥 ')
+    expect(text).not.toMatch(/秘密思考|输出内容|sk-1234567890/)
+    expect(text).not.toContain(f.root)
+    saveExport.mockResolvedValueOnce(false)
+    expect(take(await again.exportConversation({ conversationId: id }))).toEqual({ canceled: true })
+  })
+})
+
+describe('which tool to begin with', () => {
+  it('tells a tool the customer picked from one that was picked for them, installed or not', async () => {
+    const f = fixture(answer)
+    expect(take(await f.chat.getProviderHistory())).toEqual({ chosen: null, newest: null })
+    take(await f.chat.getDefaultProvider())
+    expect(take(await f.chat.getProviderHistory())).toEqual({ chosen: null, newest: null })
+    await f.create()
+    take(await f.chat.setDefaultProvider({ providerId: 'claude' }))
+    expect(take(await f.chat.getProviderHistory())).toEqual({ chosen: 'claude', newest: 'codex' })
+  })
+})
+
+describe('what was asked and answered', () => {
+  it('stays in its place after a restart, without the private answers', async () => {
+    const probe = fixture()
+    const questions = createNativeChatQuestionLog(probe.root)
+    const f = fixture({ defaultScript: { requireQuestion: {
+      questionId: 'native-question', questions: [
+        { id: 'a', question: '选哪个？', options: [{ label: '甲' }, { label: '乙' }], multiSelect: false },
+        { id: 'b', question: '口令？', options: [], allowFreeText: true, multiSelect: false, secretInput: true },
+      ],
+    }, completionText: '好的' } }, { questions })
+    const id = await f.create()
+    const sending = f.send(id)
+    await vi.waitFor(async () => expect((await f.read(id)).pendingRequest?.kind).toBe('question'))
+    expect(take(await f.chat.listConversations()).items[0]).toMatchObject({ hasPendingRequest: true, pendingRequestKind: 'question' })
+    const { requestId } = (await f.read(id)).pendingRequest!
+    take(await f.chat.respondInteractiveRequest({
+      kind: 'question', conversationId: id, requestId, answers: { q1: ['乙'] }, freeTextAnswers: { q2: '不能留下的口令' },
+    }))
+    await sending
+    await f.idle()
+    const note = { role: 'system', question: { state: 'answered', items: [{ question: '选哪个？', selected: ['乙'] }, { question: '口令？', selected: [], secretFilled: true }] } }
+    expect((await f.read(id)).messages.filter(message => message.question)).toMatchObject([note])
+    expect(f.events.filter(event => event.type === 'question-recorded')).toMatchObject([{ message: note }])
+    const file = path.join(probe.root, 'native-chat', 'v1', 'xm', 'user-314', 'questions', id + '.json')
+    await vi.waitFor(() => expect(existsSync(file)).toBe(true))
+    expect(readFileSync(file, 'utf8')).not.toContain('不能留下')
+    await f.chat.dispose()
+    const again = f.build({ questions, history: record([said(1, 'user'), said(1, 'assistant')]) })
+    expect(take(await again.getConversation({ conversationId: id })).messages.at(-1)).toMatchObject(note)
+    take(await again.removeConversation({ conversationId: id }))
+    expect(existsSync(file)).toBe(false)
+  })
+})
+
+describe('keeping the index small', () => {
+  function receipt(name: string, status: ChatSendReceipt['status']): ChatSendReceipt {
+    return { requestId: name, digest: 'a'.repeat(64), turnId: 't-' + name, userMessageId: 'm-' + name, status }
+  }
+
+  it('lets go of old accepted numbers, but never of one that may have been charged', async () => {
+    const f = fixture()
+    const id = await f.create()
+    await f.store.update(account, draft => {
+      draft.conversations[0].receipts = [
+        receipt('unknown', 'interrupted'), ...Array.from({ length: 50 }, (_, index) => receipt('old-' + index, 'accepted')), receipt('last', 'accepted'),
+      ]
+    })
+    const [{ receipts, conversationId }] = (await f.store.read(account)).conversations
+    expect(conversationId).toBe(id)
+    expect(receipts).toHaveLength(21)
+    expect(receipts[0].requestId).toBe('unknown')
+    expect(receipts.at(-1)?.requestId).toBe('last')
+  })
+
+  it('stays below the limits and quick with as many conversations as fit', async () => {
+    const f = fixture()
+    await f.create()
+    const { conversations: [item], ...rest } = await f.store.read(account)
+    const index = { ...rest, conversations: Array.from({ length: nativeChatIndexLimits.conversations }, (_, position) => ({
+      ...structuredClone(item), conversationId: 'c' + position, preview: '字'.repeat(80), title: '题'.repeat(30),
+      receipts: Array.from({ length: 5 }, (_, number) => receipt(`${position}-${number}`, 'accepted')),
+    })) }
+    tidyNativeChatIndex(index)
+    const content = encodeNativeChatIndex(account, index)
+    const start = performance.now()
+    encodeNativeChatIndex(account, decodeNativeChatIndex(account, content))
+    expect(performance.now() - start).toBeLessThan(1500)
+  })
+
+  it('reads the first version, and refuses one from the future', async () => {
+    const f = fixture()
+    await f.create()
+    const index = await f.store.read(account)
+    const { createHash } = await import('node:crypto')
+    function file(version: number, content: unknown) {
+      const payload = { version, siteId: 'xm', userId: 314, index: content }
+      return JSON.stringify({ ...payload, checksum: createHash('sha256').update(JSON.stringify(payload)).digest('hex') }) + '\n'
+    }
+    const old = { ...index, conversations: index.conversations.map(({
+      titleSource: _a, pinned: _b, preview: _c, folderIdentity: _d, lastStopRequestSent: _e, ...item
+    }) => item) }
+    expect(decodeNativeChatIndex(account, file(1, old))).toEqual(index)
+    expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
+    expect(() => decodeNativeChatIndex(account, file(3, index))).toThrow()
+  })
+})
+
+describe('titles and previews', () => {
+  it('are short, on one line and free of secrets', () => {
+    expect(titleOf('\n  # \n帮我做一个网页\n第二行')).toBe('帮我做一个网页')
+    expect(titleOf('???')).toBeNull()
+    expect(titleOf('a'.repeat(100))).toBe('a'.repeat(29) + '…')
+    expect(previewOf('一\n\n二\u202e三')).toBe('一 二 三')
+    expect(previewOf('字'.repeat(500))).toHaveLength(80)
+    expect(previewOf('用这个 sk-1234567890abcdefghijklmn') ?? '').not.toContain('1234567890')
+    expect(customerTitle('😀'.repeat(60))).not.toBeNull()
+    expect(customerTitle('😀'.repeat(61))).toBeNull()
+  })
+})

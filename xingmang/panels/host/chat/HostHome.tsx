@@ -4,6 +4,13 @@ import { HomePage } from '../../pages/home/HomePage'
 import { quickStartItems } from '../../pages/home/quick-start-items'
 import type { HeroPreferences } from '../../pages/home/types'
 import { Button } from '../../ui/controls'
+import { FirstRunBirds } from '../../pages/first-run/FirstRunBirds'
+import { InstallBar } from '../../pages/first-run/InstallBar'
+import { resolveBirdMood } from '../../pages/first-run/bird-motion'
+import { countBirds } from '../../pages/first-run/install-copy'
+import type { DesktopPlatform } from '../../app/types'
+import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
+import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import type { ChatSession, ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
@@ -11,6 +18,9 @@ import { describeMissingProvider, emptyChoice, toSelection } from './provider-op
 export interface HostHomeProps {
   readonly chat: ChatSession
   readonly state: ChatSessionState
+  /** 第一次打开的引导。没接通时是 null，首页照平常那样用。 */
+  readonly firstRun: FirstRunHome | null
+  readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
   /** 没接上时没有「多 AI 分工」开关。 */
   readonly startTeamwork?: () => Promise<string | undefined>
@@ -19,6 +29,8 @@ export interface HostHomeProps {
   onHeroChange(change: Partial<HeroPreferences>): void
   /** 对话建好了就打开它，不等回答。 */
   onOpenConversation(id: string): void
+  /** 去看装好之前就点了发送的那一条。 */
+  onOpenPending(): void
   onOpenTeamwork(conversationId: string): void
   onNotify(text: string): void
 }
@@ -44,10 +56,17 @@ function readImage(file: File): Promise<string | undefined> {
   })
 }
 
-export function HostHome({ chat, state, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenTeamwork, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   const { catalog, providers, providerId, choices, notices, homeText, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
+
+  const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
+  const defaultTool = firstRun?.snapshot.defaultTool
+  const defaultNotice = defaultTool?.effectiveProviderId === providerId ? defaultTool.notice ?? undefined : undefined
+  const install = firstRun ? pickHomeInstall(firstRun, provider) : undefined
+  const pending = firstRun?.snapshot.pendingSend
+  const [queueing, setQueueing] = useState(false)
 
   const [teamworkEnabled, setTeamworkEnabled] = useState(false)
   const [startingTeamwork, setStartingTeamwork] = useState(false)
@@ -61,6 +80,12 @@ export function HostHome({ chat, state, openFeatures, startTeamwork, dark, hero,
 
   async function send() {
     if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
+    if (queues && firstRun) {
+      setQueueing(true)
+      await firstRun.control.send()
+      setQueueing(false)
+      return
+    }
     const id = await chat.sendFromHome()
     if (id !== undefined) onOpenConversation(id)
   }
@@ -72,6 +97,7 @@ export function HostHome({ chat, state, openFeatures, startTeamwork, dark, hero,
       now={now}
       hero={hero}
       cities={[]}
+      composerPerch={install && <FirstRunBirds layout="home" count={countBirds(install.view)} mood={resolveBirdMood(install.view)} />}
       quickStart={quickStartItems}
       recentWorks={[]}
       composer={{
@@ -81,11 +107,19 @@ export function HostHome({ chat, state, openFeatures, startTeamwork, dark, hero,
         text: homeText,
         providers,
         providerId,
-        selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId]),
+        selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating || startingTeamwork ? 'creating' : catalog],
-        footer: catalog === 'failed' ? <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div> : undefined,
+        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog],
+        // 分工要主 AI 现在就能用，不排到装好以后。
+        sendsWhenReady: queues && !teamworkEnabled,
+        footer: (
+          <>
+            {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
+            {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
+            {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => firstRun.control.install(install.providerId) }} />}
+          </>
+        ),
         onTextChange: chat.setHomeText,
         onProviderChange: chat.selectProvider,
         onSelectionChange: chat.changeHomeSelection,

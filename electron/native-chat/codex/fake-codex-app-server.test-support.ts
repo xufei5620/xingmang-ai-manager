@@ -40,6 +40,7 @@ export interface FakeCodexScenario {
     readonly notificationsBefore?: ReadonlyArray<{ readonly method: string; readonly params: Record<string, unknown> }>
   }>
   readonly streamDeltas?: ReadonlyArray<{ readonly channel: 'text' | 'reasoning'; readonly delta: string }>
+  readonly finalMessage?: string
   readonly exitAfterStream?: boolean
   readonly waitForInterrupt?: { readonly lateText?: string }
   readonly streamGatewayTokenSplit?: boolean
@@ -409,6 +410,13 @@ rl.on('line', async (line) => {
         send({
           method: 'item/agentMessage/delta',
           params: { threadId: activeThreadId, turnId, itemId: 'msg_1', delta: 'final answer' },
+        })
+      }
+
+      if (scenario.finalMessage) {
+        send({
+          method: 'item/completed',
+          params: { threadId: activeThreadId, turnId, item: { id: 'msg_last', type: 'agentMessage', text: scenario.finalMessage } },
         })
       }
 

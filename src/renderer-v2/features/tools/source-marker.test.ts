@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   applyManualSourceMarker,
+  collectLegacyManualSourceMarkers,
   getSourceMarkerStorage,
   manualSourceMarkerKey,
   readManualSourceMarker,
@@ -20,6 +21,44 @@ function memoryStorage() {
 }
 
 describe('renderer provider source marker', () => {
+  it('only sends manual flags for registered sites and active tools, without reading unrelated storage', () => {
+    const { storage, values } = memoryStorage()
+    for (const origin of ['https://xm-direct.solov.cc', 'https://38.147.105.28:8443']) {
+      values.set(`xingmang-v2:provider-source:v1:${encodeURIComponent(origin)}:claude`, 'manual')
+    }
+    writeManualSourceMarker(storage, 'https://api.solov.cc/v1', 'codex', true)
+    writeManualSourceMarker(storage, 'https://other.example', 'grok', true)
+    writeManualSourceMarker(storage, 'https://xm.solov.cc', 'gemini', true)
+    values.set(manualSourceMarkerKey('https://xm.solov.cc', 'grok')!, 'account')
+    const original = new Map(values)
+    const getItem = vi.fn(storage.getItem)
+    expect(collectLegacyManualSourceMarkers({ ...storage, getItem })).toEqual([
+      { siteId: 'solov', provider: 'claude' },
+      { siteId: 'solov-api', provider: 'codex' },
+    ])
+    expect(getItem.mock.calls.flat().every((key) => key.startsWith('xingmang-v2:provider-source:v1:') && !key.endsWith(':gemini'))).toBe(true)
+    expect(values).toEqual(original)
+  })
+
+  it('never treats an absent, unreadable or malformed marker as an account choice', () => {
+    expect(collectLegacyManualSourceMarkers(null)).toEqual([])
+    const { storage } = memoryStorage()
+    const getItem = (key: string) => {
+      if (key.endsWith(':grok')) throw new Error('localStorage unavailable')
+      return 'not-a-marker'
+    }
+    expect(collectLegacyManualSourceMarkers({ ...storage, getItem })).toEqual([])
+  })
+
+  it('still imports a readable old alias if the first storage entry fails to read', () => {
+    const { storage } = memoryStorage()
+    const getItem = (key: string) => {
+      if (key === manualSourceMarkerKey('https://xm.solov.cc', 'claude')) throw new Error('one bad entry')
+      return key === 'xingmang-v2:provider-source:v1:https%3A%2F%2Fxm-direct.solov.cc:claude' ? 'manual' : null
+    }
+    expect(collectLegacyManualSourceMarkers({ ...storage, getItem })).toEqual([{ siteId: 'solov', provider: 'claude' }])
+  })
+
   it('uses an origin-only scope, so paths share a marker while providers do not', () => {
     const { storage } = memoryStorage()
     expect(

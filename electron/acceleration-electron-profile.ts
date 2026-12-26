@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { sameLocalPathIdentity } from './path-identity'
+import { removeTreeSync } from './remove-tree'
 
 const directoryPrefix = 'xingmang-acceleration-electron-'
 const argumentPrefix = '--user-data-dir='
@@ -38,7 +39,7 @@ export function createAccelerationElectronProfile(): { directory: string; argume
         if (current.dev !== identity.dev || current.ino !== identity.ino) return
         // Only after the owning Electron process exits; disconnect can leave it
         // alive while retrying proxy recovery. Never sweep other worker dirs.
-        fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 })
+        removeTreeSync(directory, 3)
         cleaned = true
       } catch { /* A parent crash or locked profile can leave harmless temporary state. */ }
     },

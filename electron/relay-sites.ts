@@ -53,9 +53,8 @@ export interface RelayRoutePreferences {
 export interface RelayRouteLine {
   line: RelayEndpointId
   /**
-   * 是不是定下来的：写死的偏好、上次存下的结论、这次探出来的都算，星芒账号没有结论时开机直接定在
-   * 直连也算（relay-route-controller.ts）。历史账号「自动」开机还没查出结论时先走默认线路，
-   * 这时为 false，工具配置不跟着它迁。
+   * 写死的偏好、上次存下的结论、这次探出来的都算定下来。星芒自己请求用的应用线路开机可直接定直连；
+   * 写进工具配置的线路在两站都要等结论，不能按未查过的默认值迁移。
    */
   settled: boolean
 }
@@ -428,15 +427,18 @@ export function createRelayEndpointRoutingSnapshot(
 }
 
 /**
- * 写进工具配置用的线路快照（xm 三线路 5.1.0）：星芒账号读工具线路（tool-route-controller.ts），它一直是
- * 定下来的；历史账号照旧读应用线路（relay-route-controller.ts），所以它那边一行不变。偏好是同一份。
+ * 写进工具配置用的线路快照（xm 三线路 5.1.0）：星芒账号读工具线路（tool-route-controller.ts），
+ * 历史账号读应用线路（relay-route-controller.ts）。旧调用方只给线路名时表示已有结论。
  */
 export function createToolRouteRoutingSnapshot(
   value: RelayRoutePreferences,
   applicationLines: () => Partial<Record<RelayRouteSiteId, RelayRouteLine>>,
-  toolLine: () => RelayEndpointId,
+  toolLine: () => RelayEndpointId | RelayRouteLine,
 ): RelayEndpointRoutingSnapshot {
-  return createRelayEndpointRoutingSnapshot(value, () => ({ ...applicationLines(), solov: { line: toolLine(), settled: true } }))
+  return createRelayEndpointRoutingSnapshot(value, () => {
+    const tool = toolLine()
+    return { ...applicationLines(), solov: typeof tool === 'string' ? { line: tool, settled: true } : tool }
+  })
 }
 
 /**

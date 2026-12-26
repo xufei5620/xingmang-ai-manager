@@ -14,8 +14,10 @@ export { createTeamworkRuntime as teamwork } from './teamwork'
 // AI 群聊（groupChat）
 
 // 机器人（bots）
+export { createBotsRuntime as bots } from './bots'
 
 // AI 智能体（agents）
+export { createAgentsRuntime as agents } from './agents'
 
 // 应用中心（appCenter）
 
@@ -25,6 +27,7 @@ export { createTeamworkRuntime as teamwork } from './teamwork'
 export { createTaskRollbackRuntime as taskRollback } from './teamwork'
 
 // 公告和通知（announcements）
+export { createAnnouncementsRuntime as announcements } from './announcements'
 
 // 用量（usage）
 
@@ -47,10 +50,24 @@ export { createTaskRollbackRuntime as taskRollback } from './teamwork'
 // 语音（voice）
 
 // 设置（settings）
+export { createSettingsRuntime as settings } from './settings'
+
+// 关闭窗口时问一次（closeWindow）
+export { createCloseWindowRuntime as closeWindow } from './close-window'
+
+// 账号头像（avatars）
+export { createAccessRuntime as access } from './access'
+export { createAvatarsRuntime as avatars } from './avatars'
 
 // 素材文件夹（storage）
 export { createStorageRuntime as storage } from './storage'
 
 // 软件更新（updates）
+export { createDeviceDataRuntime as deviceData } from './device-data'
+export { createUpdatesRuntime as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
+
+// 这台电脑上的提示（deviceNotices）
+export { createDeviceNoticesRuntime as deviceNotices } from './device-notices'
+

@@ -28,7 +28,12 @@ export function appendToName(name: string, suffix: string): string {
   return `${name}${/[A-Za-z0-9]$/.test(name) ? ' ' : ''}${suffix}`
 }
 
-function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undefined, authorization: string): Omit<InstallCopy, 'tone' | 'icon'> {
+function authorizationName(platform: DesktopPlatform): string {
+  return platform === 'windows' ? ' Windows 授权' : '系统授权'
+}
+
+function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undefined, platform: DesktopPlatform, unknownDetail = '请重试。'): Omit<InstallCopy, 'tone' | 'icon'> {
+  const authorization = authorizationName(platform)
   const retry = { id: 'install', label: '重试' } as const
   switch (failure) {
     case 'network':
@@ -43,16 +48,25 @@ function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undef
       }
     case 'authorization':
       return { title: `未获得${authorization}`, detail: '安装运行环境需要授权一次。', actions: [{ id: 'install', label: '重新授权' }] }
+    case 'administrator':
+      return {
+        title: '需要管理员账号',
+        detail: `请使用管理员账号登录${platform === 'windows' ? ' Windows ' : '电脑'}安装一次，再切换回此账号重试。公司电脑请联系 IT。`,
+        actions: [retry],
+      }
     case 'damaged':
       return { title: '安装文件不完整', detail: '已清理，请重试。', actions: [retry] }
     case 'unknown':
-      return { title: '安装未完成', detail: '请重试。', actions: [retry] }
+      return { title: '安装未完成', detail: unknownDetail, actions: [retry] }
   }
 }
 
+/** 对话里有一条还没发的话：重启以后它就没了，要先告诉客户。 */
+export const restartWithMessageDetail = '重启后即可使用，待发送的内容不会保留，请先复制。'
+
 /** 首页底边那一条和对话里那张卡说的是同一件事，字从这一处出。 */
 export function describeInstall(view: InstallView, name: string, platform: DesktopPlatform): InstallCopy {
-  const authorization = platform === 'windows' ? ' Windows 授权' : '系统授权'
+  const authorization = authorizationName(platform)
   switch (view.status) {
     case 'missing':
       return { tone: 'plain', icon: 'provider', title: joinName('本机尚未安装', name), actions: [{ id: 'install', label: '安装' }] }
@@ -66,18 +80,28 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
       return { tone: 'waiting', icon: 'shield-check', title: `等待${authorization}`, detail: platform === 'windows' ? '请在弹出的窗口中选择“是”' : '请在弹出的窗口中确认', actions: [] }
     case 'restart':
       return { tone: 'waiting', icon: 'refresh-cw', title: '需要重启电脑', detail: '重启后即可使用。', actions: [{ id: 'restart', label: '立即重启' }] }
+    case 'unreachable':
+      return { tone: 'waiting', icon: 'refresh-cw', title: appendToName(name, '暂时无法连接'), detail: '请稍后重试。', actions: [{ id: 'install', label: '重试' }] }
     case 'failed':
-      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, authorization) }
+      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, platform, view.detail) }
     case 'ready':
       return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), actions: [] }
   }
 }
 
 export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): { title: string; detail: string } {
-  if (failure === 'unconfirmed') return { title: '未能确认是否已发送', detail: '请先在历史对话中查看，避免重复发送。' }
-  return failure === 'network'
-    ? { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
-    : { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
+  switch (failure) {
+    case 'network':
+      return { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
+    case 'model':
+      return { title: '请选择模型', detail: '选择后可重新发送。' }
+    case 'permission':
+      return { title: '请选择权限', detail: '选择后可重新发送。' }
+    case 'service':
+      return { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
+    case 'unconfirmed':
+      return { title: '未能确认是否已发送', detail: '消息可能已经发出，请先核对对话。' }
+  }
 }
 
 /** 装得越多，出来的小鸟越多。报不出百分比时按走到哪一步算。 */
@@ -85,7 +109,7 @@ export function countBirds(view: InstallView): number {
   if (view.status === 'ready') return 4
   if (view.status === 'installing') return view.percent === null ? { runtime: 1, download: 2, install: 3, configure: 4 }[view.stage] : countByPercent(view.percent)
   if (view.status === 'failed') return countByPercent(view.percent ?? 0)
-  if (view.status === 'missing' || view.status === 'restart') return 0
+  if (view.status === 'missing' || view.status === 'restart' || view.status === 'unreachable') return 0
   return view.status === 'authorizing' ? 3 : 1
 }
 
@@ -121,7 +145,8 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
   const percent = readPercent(state)
   switch (state.phase) {
     case 'idle':
-      return showInstallAction ? { status: 'missing' } : undefined
+      if (showInstallAction) return { status: 'missing' }
+      return state.retryable ? { status: 'unreachable' } : undefined
     case 'checking':
       return { status: 'installing', stage: 'runtime', percent }
     case 'queued':
@@ -140,8 +165,10 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
     case 'failed':
       return {
         status: 'failed',
-        failure: failures[state.failureKind ?? 'unknown'],
+        // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
+        failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : failures[state.failureKind ?? 'unknown'],
         percent,
+        ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
         ...(state.diskSpace ? {
           disk: {
             volume: state.diskSpace.volumeLabel,

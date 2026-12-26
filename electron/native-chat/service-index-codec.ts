@@ -6,13 +6,13 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatIndex, ServiceProviderId } from './service-model'
 
 export const nativeChatIndexLimits = Object.freeze({
-  bytes: 4 * 1024 * 1024, conversations: 2_000, receipts: 10_000,
-  id: 256, requestId: 64, title: 256, label: 256, model: 256, effort: 64, projectPath: 4096,
+  bytes: 8 * 1024 * 1024, conversations: 2_000, receipts: 10_000,
+  id: 256, requestId: 64, title: 256, preview: 80, folderIdentity: 128, label: 256, model: 256, effort: 64, projectPath: 4096,
 })
 
 const messages = {
   invalid: '对话记录有误或不属于当前账号，请先核对。',
-  limit: '对话记录超过本机保存上限，请先整理记录。',
+  limit: '对话记录已满，请先从列表移除不需要的对话。',
   changed: '对话记录已变化，请重新打开后再试。',
   storage: '无法安全读取或保存对话记录，请检查后重试。',
 }
@@ -26,10 +26,12 @@ export class NativeChatIndexError extends Error {
 type Owner = Pick<UiAccountLease, 'siteId' | 'userId'>
 const limits = nativeChatIndexLimits
 const preferenceKeys = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'updatedAt']
-const conversationKeys = [
+const firstVersionKeys = [
   ...preferenceKeys, 'conversationId', 'nativeSessionId', 'providerId', 'billingSourceKind', 'title', 'projectLabel',
   'projectFolder', 'projectPath', 'createdAt', 'activeTurnId', 'lastStopReason', 'lastStopHasProgress', 'receipts',
 ]
+const conversationKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
+const currentVersion = 2
 
 function invalid(): never {
   throw new NativeChatIndexError('invalid')
@@ -66,11 +68,22 @@ function array(value: unknown, maximum: number): asserts value is unknown[] {
   for (let i = 0; i < value.length; i += 1) if (!dataField(value, i)) invalid()
 }
 
+// The same few thousand short strings are checked on every save. Remember the
+// harmless ones, or a long list takes seconds to send one message.
+const harmless = new Set<string>()
+
+function withoutSecrets(value: string): boolean {
+  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value) || harmless.has(value)) return true
+  if (/\b(?:sk-|gh[pousr]_|Bearer\s+)/i.test(value) || redactSecretPatterns(value) !== value) return false
+  if (harmless.size >= 20_000) harmless.clear()
+  harmless.add(value)
+  return true
+}
+
 function text(value: unknown, maximum: number): value is string {
   if (typeof value !== 'string') return false
   limit(value.length, maximum)
-  return value.length > 0 && value.trim() === value && !/[\x00-\x1f\x7f\ufffd]/.test(value)
-    && !/\b(?:sk-|gh[pousr]_|Bearer\s+)/i.test(value) && redactSecretPatterns(value) === value
+  return value.length > 0 && value.trim() === value && !/[\x00-\x1f\x7f\ufffd]/.test(value) && withoutSecrets(value)
 }
 
 function id(value: unknown): value is string {
@@ -155,7 +168,10 @@ function validateIndex(value: unknown): asserts value is NativeChatIndex {
       || !text(item.title, limits.title) || (item.projectLabel !== null && !label(item.projectLabel))
       || !projectPath(item.projectPath) || !timestamp(item.createdAt)
       || (item.activeTurnId !== null && !id(item.activeTurnId)) || !choice(item.lastStopReason, CHAT_TURN_STOP_REASONS)
-      || typeof item.lastStopHasProgress !== 'boolean') invalid()
+      || typeof item.lastStopHasProgress !== 'boolean' || typeof item.lastStopRequestSent !== 'boolean'
+      || typeof item.pinned !== 'boolean' || !['default', 'message', 'customer'].includes(String(item.titleSource))
+      || (item.preview !== null && !text(item.preview, limits.preview))
+      || (item.folderIdentity !== null && (typeof item.folderIdentity !== 'string' || !/^\d{1,40}:\d{1,40}$/.test(item.folderIdentity)))) invalid()
     ids.add(item.conversationId)
     if (item.nativeSessionId !== null) {
       if (!id(item.nativeSessionId) || windowsAlias(item.nativeSessionId)) invalid()
@@ -176,8 +192,8 @@ function validateIndex(value: unknown): asserts value is NativeChatIndex {
 
 // A checksum detects corruption and misplaced files. It is not proof of the
 // local writer's identity and must not be used as an access-control decision.
-function serialize(owner: Owner, index: NativeChatIndex): string {
-  const payload = { version: 1, siteId: owner.siteId, userId: owner.userId, index }
+function serialize(owner: Owner, index: unknown, version = currentVersion): string {
+  const payload = { version, siteId: owner.siteId, userId: owner.userId, index }
   const checksum = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
   const content = JSON.stringify({ ...payload, checksum }) + '\n'
   limit(Buffer.byteLength(content), limits.bytes)
@@ -189,6 +205,21 @@ export function encodeNativeChatIndex(owner: Owner, index: NativeChatIndex): str
   return serialize(owner, index)
 }
 
+// Checks nothing beyond what it needs: the result is validated like any other.
+function upgrade(index: unknown): unknown {
+  if (!isRecord(index) || !Array.isArray(index.conversations)) invalid()
+  return {
+    ...index, conversations: index.conversations.map(item => {
+      fields(item, firstVersionKeys)
+      return {
+        ...item, titleSource: item.title === '新对话' ? 'default' : 'customer', pinned: false, preview: null, folderIdentity: null,
+        // It was not recorded then. Rather warn once too often about a charge.
+        lastStopRequestSent: item.lastStopReason !== null,
+      }
+    }),
+  }
+}
+
 export function decodeNativeChatIndex(owner: Owner, content: string): NativeChatIndex {
   limit(Buffer.byteLength(content), limits.bytes)
   let value: unknown
@@ -198,10 +229,11 @@ export function decodeNativeChatIndex(owner: Owner, content: string): NativeChat
     invalid()
   }
   if (!isRecord(value)) invalid()
-  const index = value.index
-  validateIndex(index)
+  const version = value.version === 1 ? 1 : currentVersion
   // Round-trip the complete private format, including the expected owner,
   // to reject duplicate keys, unexpected fields and future schema versions.
-  if (serialize(owner, index) !== content) invalid()
+  if (!isRecord(value.index) || serialize(owner, value.index, version) !== content) invalid()
+  const index = version === 1 ? upgrade(value.index) : value.index
+  validateIndex(index)
   return index
 }

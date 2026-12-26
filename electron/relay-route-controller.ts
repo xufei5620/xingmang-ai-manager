@@ -210,7 +210,7 @@ export interface RelayRouteController {
    * 换过去了、本来就在线路 2 上的，都从这一刻起 relayRoutePayloadHoldMs 里不切回线路 1。线路 2 自己连不上照旧
    * 退回线路 1（那时这个保持也就作废）。
    */
-  holdDirect(siteId: RelayRouteSiteId, trigger: string): Promise<RelayRouteHoldResult>
+  holdDirect(siteId: RelayRouteSiteId, trigger: string, isCurrent?: () => boolean): Promise<RelayRouteHoldResult>
   /**
    * 唤醒、网络恢复、客户点「重新检测」：每个在查的「自动」站两条一起查一轮，走着的那条不通、另一条通就
    * 换过去；这个站正有检查没回来的，那次查完马上补这一轮。唤醒、网络恢复先等 relayRouteNetworkSettleMs
@@ -777,9 +777,9 @@ export function createRelayRouteController(dependencies: RelayRouteControllerDep
         preferred ? '先走的那条线路上请求没走通，马上查一轮' : '备用那条线路上请求也没走通，两条一起查一轮', { siteId, line, reason })
       beginRound(siteId, state, triggerPattern.test(reason) ? reason : 'request', !preferred)
     },
-    async holdDirect(siteId, trigger) {
+    async holdDirect(siteId, trigger, isCurrent) {
       const state = states.get(siteId)
-      if (disposed || !state) return 'fixed'
+      if (disposed || !state || isCurrent?.() === false) return 'fixed'
       function startHold(): void {
         conclusions = { ...conclusions, holds: { ...conclusions.holds, [siteId]: now() } }
       }
@@ -792,7 +792,8 @@ export function createRelayRouteController(dependencies: RelayRouteControllerDep
         return 'already'
       }
       const health = await probeHealth(siteId, 'direct')
-      if (disposed) return 'fixed'
+      // 旧账号的 413 不得替新账号换线，也不能让它在这条线路上再停留一天。
+      if (disposed || isCurrent?.() === false) return 'fixed'
       if (state.line === 'direct' && state.settled) {
         startHold()
         persist()

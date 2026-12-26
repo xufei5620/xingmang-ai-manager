@@ -1,20 +1,25 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
-import type { SidebarPageId } from '../app/features'
+import type { SidebarAppId, SidebarPageId } from '../app/features'
 import { pageSearchEntries, sidebarApps, sidebarEntries } from '../app/navigation'
 import { PageBoundary } from '../app/PageBoundary'
 import { describePage, enterPage, leavePage, pageBehind, switchPage, type PageTrail } from '../app/page-trail'
 import { firstVisit, goToPage, markPageFailed, type PageVisit } from '../app/page-visit'
 import { SearchDialog } from '../app/SearchDialog'
 import { SignedOutShell } from '../app/SignedOutShell'
+import type { SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
+import { InstallMark } from '../pages/first-run/InstallMark'
+import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
+import { AnnouncementPopup } from './announcements/AnnouncementPopup'
+import { HostAccountSwitcher, type SignInRequest } from './account/HostAccountSwitcher'
 import { HostLogin } from './account/HostLogin'
 import { HostRelogin } from './account/HostRelogin'
 import { readXingmangUiBridge, type UiRequestedPage, type UiWindowLinkTarget, type XingmangUiBridgeApi } from './bridge'
@@ -22,6 +27,9 @@ import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
+import { HostPendingMessage } from './first-run/HostPendingMessage'
+import { hasWaitingMessage } from './first-run/pending-control'
+import { useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
@@ -29,14 +37,23 @@ import { useTeamworkList } from './pages/teamwork/teamwork-list'
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
+import { findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
+import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
+import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
+import { useAvatar } from './settings/local/use-avatar'
+import { useDisplayPreferences } from './settings/local/use-display-preferences'
+import * as shippedSettings from './settings/registry'
+import { countRunningConversations } from './settings/running-tasks'
 
 export interface HostAppProps {
   readonly bridge?: XingmangUiBridgeApi | null
   readonly initialState?: HostUiState
   /** 只给用例换成示例页面、直接打开某一页。 */
   readonly pages?: readonly HostPage[]
+  readonly settingsPages?: readonly HostSettingsPage[]
   readonly initialReadyDomains?: readonly string[]
   readonly initialPageId?: SidebarPageId
+  readonly initialSettingsSection?: SettingsSectionId
 }
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
@@ -56,6 +73,8 @@ function visitKeyOf(trail: PageTrail, conversationId: string | null): string {
 }
 
 const pendingFeatureText = '该功能正在接入中'
+/** 装好之前就点了发送的那一条，还没有对话编号，先占对话页的位置。 */
+const pendingMessageId = 'pending-message'
 const conversationSearchPrefix = 'conversation:'
 
 function noSubscription() {
@@ -78,10 +97,15 @@ export function HostApp(props: HostAppProps) {
   const notify = useCallback((text: string) => showToast({ text }), [showToast])
   const [hero, setHero] = useState<HeroPreferences>(defaultHostHeroPreferences)
   const [readyDomains, setReadyDomains] = useState<readonly string[]>(props.initialReadyDomains ?? [])
-  const [panel, setPanel] = useState<'account' | 'search' | null>(null)
+  const [panel, setPanel] = useState<'account' | 'switch-account' | 'search' | null>(null)
+  const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
+  const settingsKey = useRef(0)
+  /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
+  const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
   const [leftRelogin, setLeftRelogin] = useState<'switch-account' | 'forgot-password' | 'code' | null>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
+  const agentsRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
   const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
 
@@ -101,16 +125,23 @@ export function HostApp(props: HostAppProps) {
   if (place !== savedPlace) {
     setPlace(place)
     setPanel(null)
+    setOpenSettings(null)
+    setSigningInTo(null)
   }
 
   const pages = readyHostPages(props.pages ?? Object.values<HostPage>(shippedPages), readyDomains)
-  const openFeatures = resolveOpenFeatures(pages)
+  const settingsPages = readySettingsPages(props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings), readyDomains)
+  const canSwitchAccount = hostState.capabilities?.supportsSavedAccountSwitch ?? false
+  const openFeatures = resolveOpenFeatures(pages, settingsPages, canSwitchAccount)
   const domains = useMemo(
     () => activeBridge?.domains.forSession(hostState.sessionRevision),
     [activeBridge, hostState.sessionRevision],
   )
   const teamwork = openFeatures.has('teamwork') ? domains?.teamwork : undefined
   const teamworks = useTeamworkList(teamwork)
+
+  const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
+  useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
 
   useEffect(() => {
     if (!activeBridge || !chat) return
@@ -134,6 +165,7 @@ export function HostApp(props: HostAppProps) {
   const onSignedIn = useCallback((snapshot: AccountSessionSnapshot) => {
     session.current?.applySession(snapshot)
     setLeftRelogin(null)
+    setSigningInTo(null)
   }, [])
 
   const windowActions: WindowActions = {
@@ -191,17 +223,25 @@ export function HostApp(props: HostAppProps) {
     return id === 'home' || id === 'history' || pages.some((page) => page.id === id)
   }
 
-  function openPage(id: SidebarPageId, from: 'sidebar' | 'page'): void {
+  function openSection(section: SettingsSectionId, intent: SettingsIntent | null = null): void {
+    if (!findSettingsPage(settingsPages, section)) return notify(pendingFeatureText)
+    if (!hostState.authenticated) return notify('请先登录')
+    settingsKey.current += 1
+    setOpenSettings({ section, intent, key: settingsKey.current })
+  }
+
+  function openPage(id: SidebarAppId, from: 'sidebar' | 'page'): void {
     if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id))
+    const settingsPage = id === 'settings' ? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
+    if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
     if (id === 'recharge') openLink('account-website')
     else notify(pendingFeatureText)
   }
 
   useEffect(() => {
-    // 设置和版本更新还没接上，主进程那边也没把这两项放出来。
     requestPage.current = (page) => {
-      if (page === 'recharge' && hostState.phase === 'signed-in') openPage('recharge', 'page')
+      if (hostState.phase === 'signed-in') openPage(page, 'page')
     }
   })
 
@@ -218,6 +258,26 @@ export function HostApp(props: HostAppProps) {
     moveTo(leavePage)
   }
 
+  const showingPending = place.trail.current === 'conversation' && place.conversationId === pendingMessageId
+  const firstRun = useFirstRunHome({
+    firstRun: hostState.phase === 'signed-in' && readyDomains.includes('firstRun') ? domains?.firstRun : undefined,
+    chat,
+    chatState,
+    balance: hostState.balance,
+    notify,
+    onOpenConversation: openConversation,
+    onOpenPending: () => openConversation(pendingMessageId),
+    onLeavePending: () => { if (showingPending) openPage('home', 'sidebar') },
+  })
+  const pendingSend = firstRun?.snapshot.pendingSend
+
+  useEffect(() => {
+    if (!showingPending || !pendingSend || hasWaitingMessage(pendingSend)) return
+    // 发出去了就换成那条对话；客户已经去了别的页面的，不把他拉回来。
+    if (pendingSend.phase === 'dispatched' && pendingSend.dispatchedConversationId !== null) moveTo((trail) => trail, pendingSend.dispatchedConversationId)
+    else openPage('home', 'sidebar')
+  }, [showingPending, pendingSend])
+
   const shell = {
     platform: hostState.platform,
     theme: hostState.theme,
@@ -227,11 +287,14 @@ export function HostApp(props: HostAppProps) {
     onToastDismiss: dismissToast,
   }
 
+  // 没登录时一样能关窗口，三种样子都要放。
+  const closePrompt = domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />
+
   // 还没问到登没登录时先空着，免得登录页一闪就没了。
-  if (hostState.phase === 'starting') return <SignedOutShell {...shell}>{null}</SignedOutShell>
+  if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={closePrompt}>{null}</SignedOutShell>
   if (hostState.phase === 'signed-out' || (hostState.phase === 'expired' && leftRelogin !== null)) {
     return (
-      <SignedOutShell {...shell} overHero>
+      <SignedOutShell {...shell} overHero overlays={closePrompt}>
         {activeBridge && (
           <HostLogin
             bridge={activeBridge}
@@ -246,6 +309,22 @@ export function HostApp(props: HostAppProps) {
     )
   }
 
+  if (signingInTo !== null && activeBridge) {
+    return (
+      <SignedOutShell {...shell} overHero overlays={closePrompt}>
+        <HostLogin
+          bridge={activeBridge}
+          host={hostState}
+          signInAs={signingInTo.kind === 'expired' ? signingInTo.username : ''}
+          returnTo={{ name: hostState.accountName, onReturn: () => setSigningInTo(null) }}
+          onSignedIn={onSignedIn}
+          onNotify={notify}
+          onOpenLink={openLink}
+        />
+      </SignedOutShell>
+    )
+  }
+
   const { trail, conversationId, visit } = place
   const activePage = pages.find(({ id }) => id === trail.current)
   const atHome = !activePage && trail.current === 'home'
@@ -253,6 +332,7 @@ export function HostApp(props: HostAppProps) {
   const back = { label: describePage(pageBehind(trail)), shortcut: macos ? '⌘ [' : 'Alt ←', onBack: goBack }
   const account = {
     name: hostState.accountName,
+    avatarUrl,
     balance: hostState.balance,
     // 登录还没恢复，读不了余额，也不能写成读失败。
     balanceLoading: hostState.balanceLoading || hostState.phase === 'restoring',
@@ -261,6 +341,7 @@ export function HostApp(props: HostAppProps) {
   const notice: SidebarNotice | undefined = hostState.restoringMessage === null
     ? undefined
     : { tone: 'offline', icon: 'wifi-off', title: '正在重新连接', detail: hostState.restoringMessage, actionLabel: '' }
+  const upgradeNotice = atHome && panel === null && openSettings === null && firstRun?.snapshot.upgradeNotice.visible === true && openFeatures.has('agents')
   const narrow = panel === 'account' && readNarrow()
 
   function drawPage(): ReactNode {
@@ -279,6 +360,20 @@ export function HostApp(props: HostAppProps) {
     }
     if (!chat) return null
     if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} others={teamworks.map(toTeamworkHistoryEntry)} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
+    if (showingPending) {
+      return firstRun && (
+        <HostPendingMessage
+          home={firstRun}
+          chat={chat}
+          state={chatState}
+          platform={hostState.platform}
+          openFeatures={openFeatures}
+          back={back}
+          onRecharge={() => openPage('recharge', 'page')}
+          onOpenConversation={openConversation}
+        />
+      )
+    }
     if (trail.current === 'conversation' && conversationId !== null) {
       return (
         <HostConversation
@@ -300,12 +395,15 @@ export function HostApp(props: HostAppProps) {
       <HostHome
         chat={chat}
         state={chatState}
+        firstRun={firstRun}
+        platform={hostState.platform}
         openFeatures={openFeatures}
         startTeamwork={teamwork && startTeamwork ? () => startTeamwork(teamwork, owner) : undefined}
         dark={hostState.theme === 'dark'}
         hero={hero}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}
         onOpenConversation={openConversation}
+        onOpenPending={() => openConversation(pendingMessageId)}
         onOpenTeamwork={openTeamwork}
         onNotify={notify}
       />
@@ -329,6 +427,7 @@ export function HostApp(props: HostAppProps) {
       overHero={atHome}
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
+      agentsRef={agentsRef}
       onBack={trail.current === 'conversation' || trail.current === 'teamwork' ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
@@ -337,7 +436,9 @@ export function HostApp(props: HostAppProps) {
         account,
         activeId: trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
-        openPanel: panel === 'account' ? 'account' : undefined,
+        agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
+        agentsHighlighted: upgradeNotice,
+        openPanel: panel === 'account' || panel === 'switch-account' ? 'account' : undefined,
         onNavigate: (id) => openPage(id, 'sidebar'),
         onBrand: () => openPage('home', 'sidebar'),
         onSearch: () => setPanel('search'),
@@ -348,6 +449,16 @@ export function HostApp(props: HostAppProps) {
       }}
       overlays={(
         <>
+          {upgradeNotice && (
+            <UpgradeNotice
+              anchor={agentsRef}
+              onView={() => {
+                void firstRun?.control.dismissUpgradeNotice()
+                openPage('agents', 'sidebar')
+              }}
+              onDismiss={() => void firstRun?.control.dismissUpgradeNotice()}
+            />
+          )}
           {panel === 'account' && (
             <Popover anchor={accountRef} width={288} label="账号" fromSidebar={narrow || activePage?.insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <AccountMenu
@@ -360,8 +471,25 @@ export function HostApp(props: HostAppProps) {
                   setPanel(null)
                   openPage(target, 'sidebar')
                 }}
-                onSwitchAccount={() => setPanel(null)}
+                onSwitchAccount={() => setPanel('switch-account')}
                 onSignOut={signOutOfAccount}
+              />
+            </Popover>
+          )}
+          {panel === 'switch-account' && activeBridge && (
+            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={activePage?.insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
+              <HostAccountSwitcher
+                account={activeBridge.account}
+                avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
+                onBack={() => setPanel('account')}
+                onSwitched={(name) => {
+                  setPanel(null)
+                  notify(`已切换到 ${name}`)
+                }}
+                onSignIn={(request) => {
+                  setPanel(null)
+                  setSigningInTo(request)
+                }}
               />
             </Popover>
           )}
@@ -377,6 +505,30 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setPanel(null)}
             />
           )}
+          {openSettings && activeBridge && domains && hostState.authenticated && (
+            <HostSettingsDialog
+              pages={settingsPages}
+              open={openSettings}
+              accountName={hostState.accountName}
+              accountAvatarUrl={avatarUrl}
+              accountKey={owner ?? 'signed-out'}
+              domains={domains}
+              billing={activeBridge.billing}
+              account={activeBridge.account}
+              readyDomains={readyDomains}
+              dark={hostState.theme === 'dark'}
+              platform={hostState.platform}
+              openFeatures={openFeatures}
+              runningTaskCount={countRunningConversations(chatState)}
+              showToast={showToast}
+              navigate={(id) => {
+                setOpenSettings(null)
+                openPage(id, 'page')
+              }}
+              openSection={openSection}
+              onClose={() => setOpenSettings(null)}
+            />
+          )}
           {hostState.phase === 'expired' && activeBridge && (
             <HostRelogin
               account={activeBridge.account}
@@ -388,6 +540,16 @@ export function HostApp(props: HostAppProps) {
               onSwitchAccount={() => setLeftRelogin('switch-account')}
             />
           )}
+          {hostState.authenticated && domains && readyDomains.includes('announcements') && (
+            // 换了人重新来，上一个人的弹窗不留在屏幕上。
+            <AnnouncementPopup
+              key={`announcement:${owner ?? 'signed-out'}`}
+              announcements={domains.announcements}
+              canRecharge={pages.some(({ id }) => id === 'recharge')}
+              onRecharge={() => openPage('recharge', 'page')}
+            />
+          )}
+          {closePrompt}
         </>
       )}
     >

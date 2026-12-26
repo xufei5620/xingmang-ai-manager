@@ -7,11 +7,18 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { TeamworkSnapshot } from '../../ui-bridge/core/teamwork-contract'
 import { taskRollbackDomain } from '../../ui-bridge/domains/task-rollback'
 import { teamworkDomain } from '../../ui-bridge/domains/teamwork'
+import type { CodexRemoteWindowsExecution } from '../codex-remote'
 import { createTaskRollbackRuntime, createTeamworkRuntime } from './teamwork'
 import type { UiDomainEnvironment } from './types'
 
-const electron = vi.hoisted(() => ({ showItemInFolder: vi.fn(), openPath: vi.fn(async () => ''), trashItem: vi.fn() }))
-vi.mock('electron', () => ({ net: { isOnline: () => true }, shell: electron }))
+const electron = vi.hoisted(() => ({ showItemInFolder: vi.fn(), openPath: vi.fn(async (_folder: string) => ''), trashItem: vi.fn() }))
+const brokered = vi.hoisted(() => vi.fn(async (_folder: string) => undefined))
+vi.mock('electron', () => ({ net: { isOnline: () => true }, shell: electron, safeStorage: {} }))
+// 交给资源管理器的那条路在用例里不真的打开，只记下来；直接开的走假的 shell。
+vi.mock('../../system-shell', async (importActual) => {
+  const { createExternalShellLauncher } = await importActual<typeof import('../../system-shell')>()
+  return { createExternalShellLauncher: (options: { platform?: NodeJS.Platform } = {}) => options.platform ? createExternalShellLauncher(options) : { openPath: brokered, openExternal: vi.fn() } }
+})
 
 const first: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 let base: string
@@ -25,7 +32,7 @@ beforeEach(() => {
 
 afterEach(() => fs.rmSync(base, { recursive: true, force: true }))
 
-function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
+function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>, windowsExecution: CodexRemoteWindowsExecution = { mode: 'same-user', highIntegrity: false }) {
   let lease: UiAccountLease | null = first
   const chats = createFakeHostedChatPort({ origin: 'teamwork', lease, folders: { picked: { projectPath: folder, displayName: '项目' } }, onTurn })
   const port = {
@@ -33,7 +40,7 @@ function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
     listProviders: async () => ({ ok: true, data: { providers: ['codex', 'claude'].map((id) => ({ id, displayName: id, availability: 'ready', billingSource: { activeSource: 'xingmang-account' } })) } }),
   }
   const environment = {
-    platform: 'linux', userDataDirectory: base, runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    platform: 'win32', windowsExecution, userDataDirectory: base, runtimeLog: { log: vi.fn(), exception: vi.fn() },
     hostedChats: () => ({ port: () => port }), captureAccount: () => lease && { lease, isCurrent: () => true },
     accountSessionReady: Promise.resolve(), hostOptions: {},
   } as unknown as UiDomainEnvironment
@@ -153,6 +160,23 @@ describe('teamwork domain', () => {
       lstat.mockRestore()
     }
     expect(electron.openPath).not.toHaveBeenCalled()
+    f.teamwork.dispose?.()
+  })
+
+  it.each<[string, CodexRemoteWindowsExecution, boolean]>([
+    ['an ordinary start', { mode: 'same-user', highIntegrity: false }, true],
+    ['run as administrator', { mode: 'trusted-only', highIntegrity: true }, false],
+    ['not knowing whether it runs as administrator', { mode: 'same-user' }, false],
+  ])('chooses how to open the folder: %s', async (_name, execution, direct) => {
+    const f = fixture((turn) => finish(turn, plan), execution)
+    await f.teamwork.service.create(request)
+    const { teamworkId } = await f.until('awaiting-start')
+    electron.openPath.mockClear()
+    brokered.mockClear()
+    expect(await f.teamwork.service.showInFolder({ teamworkId, location: null })).toMatchObject({ ok: true })
+    const [used, unused] = direct ? [electron.openPath, brokered] : [brokered, electron.openPath]
+    expect(used).toHaveBeenCalledExactlyOnceWith(folder)
+    expect(unused).not.toHaveBeenCalled()
     f.teamwork.dispose?.()
   })
 

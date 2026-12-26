@@ -1,0 +1,135 @@
+import type { UpdaterService, UpdateSnapshot } from '../../updater'
+import type { UiResult } from '../../ui-bridge/core/common'
+import type { UiReleaseNote, UiUpdateChangedEvent, UiUpdateErrorCode, UiUpdateSnapshot, UiUpdateState, UpdatesDomainService } from '../../ui-bridge/core/updates-contract'
+import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+const maximumNotes = 40
+
+function readState(snapshot: UpdateSnapshot): UiUpdateState {
+  const version = snapshot.availableVersion
+  const message = snapshot.error?.message
+  switch (snapshot.phase) {
+    case 'checking': return { status: 'checking' }
+    case 'downloading': {
+      const progress = snapshot.progress
+      return {
+        status: 'downloading',
+        version: version ?? '',
+        percent: Math.max(0, Math.min(100, Math.floor(progress?.percent ?? 0))),
+        transferredBytes: progress?.transferred ?? 0,
+        totalBytes: progress?.total ?? 0,
+        bytesPerSecond: progress?.averageBytesPerSecond ?? null,
+      }
+    }
+    case 'downloaded':
+      // 装的那一步没成，安装包还在：照实说，按钮还是再装一次。
+      return message && snapshot.failedStep === 'install' ? { status: 'failed', version: version ?? '', message } : { status: 'ready', version: version ?? '' }
+    case 'available':
+    case 'cancelled':
+      if (!version) return { status: 'current' }
+      return snapshot.diskShortfall ? { status: 'failed', version, message: '磁盘空间不足，请清理后重新下载' } : { status: 'available', version }
+    case 'error':
+      return version && snapshot.failedStep !== 'check'
+        ? { status: 'failed', version, message: message ?? '下载失败，请重试' }
+        : { status: 'check-failed', message: message ?? '检查更新失败，请重试' }
+    case 'disabled':
+      return { status: 'check-failed', message: message ?? '当前安装方式不支持自动更新' }
+    case 'idle':
+    case 'not-available':
+      return { status: 'current' }
+  }
+}
+
+function readNotes(text: string | null): string[] {
+  return (text ?? '').split('\n').map((line) => line.replace(/^\s*[-*•]\s*/, '').trim()).filter((line) => line && !line.startsWith('#')).slice(0, maximumNotes)
+}
+
+export function buildUiUpdateSnapshot(snapshot: UpdateSnapshot): UiUpdateSnapshot {
+  const releases: UiReleaseNote[] = []
+  const coming = readNotes(snapshot.releaseNotesText)
+  if (snapshot.availableVersion && snapshot.availableVersion !== snapshot.currentVersion && coming.length > 0) {
+    releases.push({ version: snapshot.availableVersion, changes: coming })
+  }
+  const installed = snapshot.installedRelease?.notes?.slice(0, maximumNotes) ?? []
+  if (installed.length > 0) releases.push({ version: snapshot.currentVersion, changes: installed })
+  return {
+    state: readState(snapshot),
+    currentVersion: snapshot.currentVersion,
+    releases,
+    required: Boolean(snapshot.requiredVersion),
+    needsSystemInstaller: snapshot.installMethod === 'system-installer',
+  }
+}
+
+function sameUpdate(left: UiUpdateSnapshot, right: UiUpdateSnapshot): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomainRuntime<UpdatesDomainService> {
+  const { hostOptions, runtimeLog } = environment
+  const updater: UpdaterService = hostOptions.updaterService
+  const listeners = new Set<(event: UiUpdateChangedEvent) => void>()
+  let disposed = false
+  let last = buildUiUpdateSnapshot(updater.getState())
+
+  // 经典界面由 registerIpcHandlers 接这一句（记日志、使用统计、托盘），1.0 没有它，在这里接。
+  const unsubscribe = updater.subscribe((snapshot) => {
+    hostOptions.broadcastUpdate(snapshot)
+    const next = buildUiUpdateSnapshot(snapshot)
+    if (sameUpdate(last, next)) return
+    last = next
+    for (const listener of listeners) listener({ type: 'update-changed', snapshot: next })
+  })
+
+  function reportFailure(event: string) {
+    return (error: unknown) => runtimeLog.exception('updater', event, error)
+  }
+
+  // 经典界面打开后由界面叫这一次（update:startup）；1.0 由主进程自己来，等开机那阵静下来。
+  void environment.accountSessionReady
+    .then(() => hostOptions.startupQuiet?.whenOver())
+    .then(() => (disposed ? undefined : updater.startup()))
+    .catch(reportFailure('ui.startup.failed'))
+
+  function start(event: string, operation: () => Promise<unknown>): UiResult<{ readonly started: true }, UiUpdateErrorCode> {
+    void operation().catch(reportFailure(event))
+    return { ok: true, data: { started: true } }
+  }
+
+  function refuse(customerMessage: string): UiResult<never, UiUpdateErrorCode> {
+    return { ok: false, error: { code: 'NOT_READY', customerMessage, retryable: true } }
+  }
+
+  async function install(): Promise<void> {
+    if (hostOptions.confirmUpdateInstall && !await hostOptions.confirmUpdateInstall()) return
+    if (disposed || updater.getState().phase !== 'downloaded') return
+    updater.install()
+  }
+
+  return {
+    service: {
+      getState: async () => ({ ok: true, data: buildUiUpdateSnapshot(updater.getState()) }),
+      check: async () => start('ui.check.failed', () => updater.check({ manual: true })),
+      download: async () => {
+        const { phase, availableVersion } = updater.getState()
+        if (phase === 'downloading') return { ok: true, data: { started: true } }
+        if (!availableVersion) return refuse('暂无可下载的更新')
+        // 空间不够时客户看过提示又点了一次，就照他的意思下。
+        const ignoreDiskSpace = Boolean(updater.getState().diskShortfall)
+        return start('ui.download.failed', () => updater.download({ ignoreDiskSpace }))
+      },
+      install: async () => (updater.getState().phase === 'downloaded'
+        ? start('ui.install.failed', install)
+        : refuse('更新尚未下载完成')),
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    },
+    dispose() {
+      disposed = true
+      unsubscribe()
+      listeners.clear()
+    },
+  }
+}

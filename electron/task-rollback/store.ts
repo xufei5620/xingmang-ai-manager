@@ -224,9 +224,9 @@ export interface TaskStore {
   copyPath(task: StoredTask, copy: StoredCopy): string
   hasCopy(task: StoredTask, copy: StoredCopy): Promise<boolean>
   dropCopies(task: StoredTask, copies: ReadonlyArray<StoredCopy>): Promise<void>
-  /** 清掉过期的，返回清了哪几份。 */
   /** 先腾出这么多地方。腾不出来就抛 CopySpaceError，什么都不清。 */
   makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void>
+  /** 清掉过期的，返回清了哪几份。 */
   prune(now: Date, isProtected: (taskKey: string) => boolean): Promise<ReadonlyArray<string>>
 }
 

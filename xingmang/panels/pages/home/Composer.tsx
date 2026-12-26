@@ -39,6 +39,8 @@ export interface ComposerProps extends ComposerActions, AddMenuOptions {
   voice: VoiceInputState
   /** AI 名单还没读到、正在建对话这类，现在一律不能发送的原因。 */
   sendBlockedBy?: string
+  /** 工具还在装、型号和权限都还没有：照样能发送，由主程序先收着，装好再发。 */
+  sendsWhenReady?: boolean
   /** 输入框底边的一条，例如默认工具装到哪了。 */
   footer?: ReactNode
   /** 带着示例数据时的一句，例如“示例数据，3 个文件”。 */
@@ -72,7 +74,7 @@ export function Composer(props: ComposerProps) {
   const { model, efforts, effort, permission } = provider ? resolveComposer(provider, props.selection) : nothingResolved
   const { openFeatures, voice, onUpload, onFolderChange, onCompact } = props
   const chips = buildComposerChips({ ...props, planMode: Boolean(props.selection.planMode) })
-  const sendBlock = props.sendBlockedBy ?? findSendBlock(provider, props.selection, props.attachments)
+  const sendBlock = props.sendBlockedBy ?? (props.sendsWhenReady ? undefined : findSendBlock(provider, props.selection, props.attachments))
   const ready = props.text.trim().length > 0 && sendBlock === undefined
   const effortNotice = provider && efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
   const notice = sendBlock ?? props.selection.notice ?? effortNotice

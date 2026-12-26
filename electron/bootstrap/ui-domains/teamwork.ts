@@ -2,9 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { net, shell } from 'electron'
 import { createHostedAgents, createTeamworkService, type TeamworkService } from '../../orchestration'
+import { createExternalShellLauncher } from '../../system-shell'
 import { createTaskRollbackService, type TaskRollbackService } from '../../task-rollback'
 import type { TaskRollbackDomainService } from '../../ui-bridge/core/task-rollback-contract'
 import type { TeamworkDomainService } from '../../ui-bridge/core/teamwork-contract'
+import { resolveCodexRemoteAvailability } from '../codex-remote'
 import type { UiDomainAccountChange, UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const pruneIntervalMs = 24 * 60 * 60 * 1000
@@ -17,11 +19,17 @@ interface TeamworkParts {
 // 分工和撤销是两个领域，用的是同一份记录：谁先建，另一个就接着用。
 const built = new WeakMap<UiDomainEnvironment, TeamworkParts | null>()
 
-async function showInFolder(folder: string, file: string | null): Promise<void> {
-  if (file !== null) return shell.showItemInFolder(file)
-  // openPath 遇到文件会直接运行它：交出去之前再看一眼，这个位置现在还是文件夹。
-  if (!(await fs.promises.lstat(folder)).isDirectory()) throw new Error('这个位置已经不是文件夹。')
-  if (await shell.openPath(folder)) throw new Error('文件夹没有打开。')
+function createShowInFolder({ platform, windowsExecution }: UiDomainEnvironment) {
+  // 平常直接开；管理员身份或者说不清时交给资源管理器去开。
+  const direct = resolveCodexRemoteAvailability(platform, windowsExecution) === null
+  const folderShell = createExternalShellLauncher(direct ? { platform: 'linux' } : {})
+
+  return async (folder: string, file: string | null): Promise<void> => {
+    if (file !== null) return shell.showItemInFolder(file)
+    // 遇到文件会直接运行它：交出去之前再看一眼，这个位置现在还是文件夹。
+    if (!(await fs.promises.lstat(folder)).isDirectory()) throw new Error('这个位置已经不是文件夹。')
+    await folderShell.openPath(folder)
+  }
 }
 
 /** 登录过期、换人、同一个人重新登录都算换了一次；借用的旧登录这时已经用不了。 */
@@ -54,7 +62,7 @@ function buildParts(environment: UiDomainEnvironment): TeamworkParts | null {
       const found = lease ? await chats.inspectFolder({ lease, folderId }) : null
       return found?.ok ? { folder: found.data.projectPath, displayName: found.data.displayName } : null
     },
-    showInFolder,
+    showInFolder: createShowInFolder(environment),
     onError: (event, error) => environment.runtimeLog.exception('main', `teamwork.${event}`, error),
   })
   return { teamwork, rollback }

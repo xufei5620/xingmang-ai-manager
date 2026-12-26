@@ -104,11 +104,20 @@ interface LiveRound {
   readonly granted: Map<string, GrantedAction>
 }
 
+/** 客户看过提醒、点了同意的那几样，只对这一次请求有效。 */
+interface AcceptedRisks {
+  readonly noCopy: boolean
+  /** 哪个文件的哪一版可以盖掉。 */
+  readonly edits: Readonly<Record<string, string>>
+}
+
+const nothingAccepted: AcceptedRisks = { noCopy: false, edits: {} }
+
 interface PendingApproval {
   readonly live: LiveRound
   readonly portApprovalId: string
   readonly decision: PermissionDecision
-  readonly acceptNoCopy: boolean
+  readonly accepted: AcceptedRisks
   readonly view: TeamworkApproval
 }
 
@@ -123,7 +132,7 @@ interface WaitingWrite {
   readonly live: LiveRound
   readonly portApprovalId: string
   readonly files: ReadonlyArray<ResolvedFileAction>
-  readonly acceptNoCopy: boolean
+  readonly accepted: AcceptedRisks
   readonly timer: NodeJS.Timeout
 }
 
@@ -942,7 +951,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
   }
 
-  function addApproval(team: StoredTeamwork, live: LiveRound, portApprovalId: string, decision: PermissionDecision, view: Pick<TeamworkApproval, 'kind' | 'title' | 'detail' | 'fileNames' | 'command' | 'canUndo' | 'choices'>, acceptNoCopy = false): void {
+  function addApproval(team: StoredTeamwork, live: LiveRound, portApprovalId: string, decision: PermissionDecision, view: Pick<TeamworkApproval, 'kind' | 'title' | 'detail' | 'fileNames' | 'command' | 'canUndo' | 'choices'>, accepted: AcceptedRisks = nothingAccepted): void {
     const task = taskOf(team, live.round.taskId)
     if (!task) return
     const approvalId = randomUUID()
@@ -950,7 +959,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       live,
       portApprovalId,
       decision,
-      acceptNoCopy,
+      accepted,
       view: { approvalId, taskId: task.plan.taskId, providerId: live.round.providerId, ...view },
     })
     task.status = 'awaiting-approval'
@@ -980,14 +989,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         waitingWrites.delete(waiting)
         const task = taskOf(team, waiting.live.round.taskId)
         if (task) locks.stopWaiting(holderOf(team, task))
-        await grantFiles(team, waiting.live, waiting.portApprovalId, waiting.files, waiting.acceptNoCopy)
+        await grantFiles(team, waiting.live, waiting.portApprovalId, waiting.files, waiting.accepted)
         await commit(team)
       }).catch((error) => report('teamwork-wait-failed', error))
     }
   }
 
   /** 先拿到文件，再留好副本，都成了才答应。 */
-  async function grantFiles(team: StoredTeamwork, live: LiveRound, portApprovalId: string, files: ReadonlyArray<ResolvedFileAction>, acceptNoCopy: boolean): Promise<void> {
+  async function grantFiles(team: StoredTeamwork, live: LiveRound, portApprovalId: string, files: ReadonlyArray<ResolvedFileAction>, accepted: AcceptedRisks): Promise<void> {
     const task = taskOf(team, live.round.taskId)
     if (!task) return
     const holder = holderOf(team, task)
@@ -1008,7 +1017,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         }).catch((error) => report('teamwork-wait-failed', error))
       }, options.fileWaitTimeoutMs ?? TEAMWORK_LIMITS.fileWaitTimeoutMs)
       timer.unref()
-      const waiting: WaitingWrite = { live, portApprovalId, files, acceptNoCopy, timer }
+      const waiting: WaitingWrite = { live, portApprovalId, files, accepted, timer }
       waitingWrites.add(waiting)
       return
     }
@@ -1022,7 +1031,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         ...(destination ? { destination: destination.relative } : {}),
         providerId: live.round.providerId,
         providerName: provider?.displayName ?? live.round.providerId,
-        customerAcceptedNoCopy: acceptNoCopy,
+        customerAcceptedNoCopy: accepted.noCopy,
+        customerAcceptedEdit: accepted.edits[file.key],
       })
       if (prepared.ok) {
         changes.push({ changeId: prepared.changeId, relative: destination?.relative ?? file.relative, key: file.key })
@@ -1039,7 +1049,19 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
           command: null,
           canUndo: false,
           choices: single ? ['edit-copy', 'allow-once', 'deny'] : ['allow-once', 'deny'],
-        }, true)
+        }, { ...accepted, noCopy: true })
+        return
+      }
+      if (prepared.reason === 'edited-since' && prepared.currentVersion) {
+        addApproval(team, live, portApprovalId, { verdict: 'ask', kind: operation === 'delete' ? 'delete' : 'write', files }, {
+          kind: operation === 'delete' ? 'delete' : 'write',
+          title: operation === 'delete' ? '删除有新改动的文件' : '修改有新改动的文件',
+          detail: operation === 'delete' ? 'AI 改过之后，此文件又有新的改动。删除后撤销，只能找回最初的原文件。' : prepared.customerMessage,
+          fileNames: [file.relative],
+          command: null,
+          canUndo: false,
+          choices: files.length === 1 && operation === 'write' ? ['edit-copy', 'allow-once', 'deny'] : ['allow-once', 'deny'],
+        }, { ...accepted, edits: { ...accepted.edits, [file.key]: prepared.currentVersion } })
         return
       }
       await answerPort(live, portApprovalId, false, prepared.customerMessage)
@@ -1071,7 +1093,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return
     }
     if (decision.verdict === 'allow-after-copy') {
-      await grantFiles(team, live, event.approvalId, decision.files, false)
+      await grantFiles(team, live, event.approvalId, decision.files, nothingAccepted)
       await commit(team)
       return
     }
@@ -1150,7 +1172,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return
     }
     if (files.length > 0) {
-      await grantFiles(team, live, portApprovalId, files, pending.acceptNoCopy)
+      await grantFiles(team, live, portApprovalId, files, pending.accepted)
       return
     }
     // 说不清会不会改文件的操作，跟命令一样前后各看一遍文件夹。
