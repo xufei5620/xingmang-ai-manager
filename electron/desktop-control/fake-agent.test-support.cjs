@@ -45,6 +45,8 @@ function createFakeWorld(change = {}) {
     actions: [],
     /** 收到一条、还没回之前叫，可以改上面这些、可以等；回一个原因就当没做成。 */
     before: null,
+    /** 叫停以后，等它好了才回“停好了”。 */
+    slowAbort: null,
     /** 收到了不回。 */
     ignore: () => false,
     ...change,
@@ -94,6 +96,7 @@ function runFakeAgent({ input, output, world, exit, beatMs = 1_000 }) {
       const interrupted = running
       if (interrupted) write({ seq: interrupted.seq, id: interrupted.id, ok: false, code: 'aborted' })
       running = null
+      if (world.slowAbort) await world.slowAbort
       write({ seq, id, ok: true, payload: { kind: 'ack' } })
       return
     }

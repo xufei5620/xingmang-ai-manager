@@ -14,6 +14,7 @@ export interface FakeWorld {
   readonly requests: AgentRequest[]
   readonly actions: AgentRequest[]
   before: ((request: AgentRequest) => AgentFailureCode | void | Promise<AgentFailureCode | void>) | null
+  slowAbort: Promise<void> | null
   ignore: (request: AgentRequest) => boolean
 }
 

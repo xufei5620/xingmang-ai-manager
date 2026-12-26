@@ -65,25 +65,40 @@ function looksLikeFormula(line: string): boolean {
   return formulaStart.test(line) && !numbersOnly.test(line) && !divider.test(line)
 }
 
+/** 函数、别的程序（`|`）、别的文件和别的表（`[ ] ' ! \`）、网址。等号换成加号、减号、`@` 开头，表格照样当公式算。 */
+const reachesOutside = /[|[\]'!\\]|[a-z_.][\w.]*\s*\(|:\/\/|www\./
+
 function isHarmlessLine(line: string): boolean {
   if (!looksLikeFormula(line) || isLocalFormula(line)) return true
-  // “- 第一条”“@张三”也是这几个符号开头。等号开头的一定是公式，这几个只要叫不了函数、连不了别的程序就行。
-  return !line.startsWith('=') && /[^+\-@\s]/.test(line) && !/[|[\]]|[a-z_.\\][\w.\\]*\s*\(/.test(line)
+  // “- 第一条”“@张三”也是这几个符号开头。等号开头的一定是公式，这几个只要叫不了函数、去不了别处就行。
+  return !line.startsWith('=') && /[^+\-@\s]/.test(line) && !reachesOutside.test(line)
 }
 
 /** 分两次填、换个次序填也躲不过去：不管写在哪一段里，这几个函数一出现就问。 */
 const reachingCall = /(?:^|[^a-z_])(?:hyperlink|webservice|filterxml|encodeurl|rtd|dde\w*|exec|call|register(?:\.id)?|image|import(?:data|xml|html|range|feed))\s*\(/
 
-/** 逗号、分号隔开的一行会被表格拆成好几格，公式可能藏在中间那一格。 */
-const buriedFormula = /[,;"]\s*[=+\-@]\s*[a-z_.\\][\w.\\]*\s*\(|[=+\-@][^|]*\|[^|]*!/
+/** 一格里只有符号：表格里常用“-”表示没有。 */
+const symbolsOnly = /^[=+\-@\s]*$/
+/** 调别的程序的写法，不管前面隔着什么。 */
+const buriedCommand = /[=+\-@][^|]*\|[^|]*!/
+
+/** 逗号、分号、引号隔开的一行会被表格拆成好几格，公式可能藏在中间那一格，每一格都按一行看。整行就是一条公式的不拆。 */
+function hidesFormula(line: string): boolean {
+  if (buriedCommand.test(line)) return true
+  if (looksLikeFormula(line) && isLocalFormula(line)) return false
+  return line.split(/[,;"]/).slice(1).map((cell) => cell.trim()).some((cell) => !symbolsOnly.test(cell) && !isHarmlessLine(cell))
+}
 
 /**
  * 这一次填的字要不要先问。`existing` 是那个框里原来的字，读不到给 null；`replace` 是先清掉原来的。
  * 接在原来的字后面填时，两段拼起来才是完整的公式，只看这一段看不出来，所以跟公式沾边的都问。
  */
 export function mayReachOutside(text: string, existing: string | null, replace: boolean): boolean {
-  const lines = text.split('\n').map(normalizeScreenText)
-  if (lines.some((line) => !isHarmlessLine(line) || reachingCall.test(line) || buriedFormula.test(line))) return true
+  const written = text.split('\n')
+  // 接着填的，跟前面最后一行拼起来再看一遍：前一段停在“茶杯,=”，这一段接上去才是公式。
+  const joined = !replace && existing ? [`${existing.split('\n').at(-1)}${written[0]}`] : []
+  const lines = [...written, ...joined].map(normalizeScreenText)
+  if (lines.some((line) => !isHarmlessLine(line) || reachingCall.test(line) || hidesFormula(line))) return true
   if (replace) return false
   const starts = looksLikeFormula(lines[0])
   if (existing === null) return starts

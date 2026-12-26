@@ -88,6 +88,47 @@ describe('programs that are never operated on Windows', () => {
   })
 })
 
+/** One line for each kind of program: what it is called on Windows, and its bundle id on a Mac. */
+const kinds: ReadonlyArray<[string, string, readonly string[], readonly string[]]> = [
+  ['banks, shares and wallets', 'payment', ['alipay', 'futunn', 'electrum'], ['com.alipay.mac', 'com.futunn.FutuOpenD', 'org.electrum.electrum']],
+  ['password programs', 'password', ['1Password', 'KeePassXC'], ['com.1password.1password', 'org.keepassxc.keepassxc']],
+  ['security and cleaning programs', 'security', ['360Safe', 'CCleaner', 'HipsMain'], ['com.macpaw.CleanMyMac5', 'com.piriform.ccleaner', 'com.tencent.Lemon']],
+  ['uninstallers', 'security', ['Geek', 'BCUninstaller'], ['net.freemacsoft.AppCleaner', 'com.nektony.App-Cleaner-SIII']],
+  ['shops and managers for software', 'security', ['360SoftMgr', 'UniGetUI'], ['com.apple.AppStore', 'com.setapp.DesktopClient']],
+  ['input methods and keyboards on the screen', 'security', ['SogouImeBroker', 'BaiduIme', 'FreeVK'], ['com.sogou.inputmethod.sogou', 'com.baidu.inputmethod.BaiduIM', 'com.sample.inputmethod.New']],
+  ['command lines', 'terminal', ['WindowsTerminal', 'Xshell'], ['com.apple.Terminal', 'com.googlecode.iterm2']],
+  ['windows opened by a script', 'terminal', ['pythonw', 'javaw'], ['org.python.python', 'net.java.openjdk.java']],
+  ['recorders of keys and clicks', 'terminal', ['AutoHotkey64', 'UiPath.Studio'], ['com.stairways.keyboardmaestro.editor', 'com.uipath.Assistant']],
+  ['file managers and launchers', 'file-manager', ['TotalCmd64', 'Everything'], ['com.apple.finder', 'com.raycast.macos']],
+  ['developer tools', 'code-runner', ['Code', 'devenv'], ['com.microsoft.VSCode', 'com.apple.dt.Xcode']],
+  ['debuggers and memory editors', 'code-runner', ['x64dbg', 'windbg', 'cheatengine-x86_64'], ['com.hexrays.ida', 'com.cryptic-apps.hopper-web-4', 'com.zgcoder.BitSlicer']],
+  ['database tools', 'code-runner', ['Navicat', 'DBeaver', 'HeidiSQL'], ['com.navicat.NavicatPremium', 'org.jkiss.dbeaver.core.product', 'com.tinyapp.TablePlus']],
+  ['chat programs with an AI', 'code-runner', ['Doubao', 'Kimi', 'ChatGPT'], ['com.bot.pc.doubao', 'com.openai.chat', 'ai.elementlabs.lmstudio']],
+  ['remote screens and virtual machines', 'remote-screen', ['ToDesk', 'VirtualBox'], ['com.youqu.todesk.mac', 'org.virtualbox.app.VirtualBox']],
+  ['browsers, Chromium itself too', 'browser', ['chrome', 'Chromium'], ['com.google.Chrome', 'org.chromium.Chromium']],
+]
+
+describe('the two lists', () => {
+  for (const [what, group, onWindows, onMac] of kinds) {
+    it(`cover ${what} on both systems`, () => {
+      for (const name of onWindows) expect(windows({ executablePath: `D:\\Tools\\${name}.exe`, originalName: null, productName: null, description: null })?.group, name).toBe(group)
+      for (const id of onMac) expect(mac(id)?.group, id).toBe(group)
+    })
+  }
+
+  it('know a program by its name on a Mac as well, but not a plain editor of the system', () => {
+    expect(mac('com.sample.unknown', { productName: 'DBeaver' })?.group).toBe('code-runner')
+    expect(mac('com.sample.unknown', { executablePath: '/Applications/Doubao.app/Contents/MacOS/Doubao' })?.group).toBe('code-runner')
+    expect(mac('com.apple.Notes', { productName: 'Files' })).toBeNull()
+  })
+
+  it('know these by what they say about themselves, in any folder', () => {
+    for (const [productName, group] of [
+      ['某某拼音输入法', 'security'], ['某某屏幕键盘', 'security'], ['某某应用商店', 'security'], ['某某软件管家', 'security'], ['Sample Debugger', 'code-runner'], ['某某内存修改工具', 'code-runner'],
+    ]) expect(windows({ productName })?.group, productName).toBe(group)
+  })
+})
+
 describe('programs that are never operated on a Mac', () => {
   it('blocks every listed bundle id and family', () => {
     for (const [group, ids] of Object.entries(macBlockedBundleIds)) {

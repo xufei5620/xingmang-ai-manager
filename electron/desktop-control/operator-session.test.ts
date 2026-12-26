@@ -245,6 +245,40 @@ describe('what changed between looking and doing', () => {
     expect(session.world.actions).toHaveLength(1)
   })
 
+  it('does not press a button that has become another one, or a number from before a pause', async () => {
+    const session = createSession()
+    const { tools, reply } = await session.begin()
+    session.world.controls = session.world.controls.map((shown) => shown.ref === 'e1' ? { ...shown, name: '新增客户' } : shown)
+    expect(await tools.call('click', at(reply, 'e1'))).toMatchObject({ failed: true, text: expect.stringContaining('跟刚才不一样了') })
+    session.world.controls = session.world.controls.map((shown) => shown.ref === 'e1' ? { ...shown, name: '新增' } : shown)
+    const fresh = await tools.call('look', {})
+    // The customer may have changed anything in the meantime, even when everything looks the same.
+    session.press('pause')
+    session.press('resume')
+    expect(await tools.call('click', at(fresh, 'e1'))).toMatchObject({ failed: true, text: expect.stringContaining('这一步没有做') })
+    expect(session.world.actions).toEqual([])
+  })
+
+  it('sends nothing when it is paused again while the last step is still being stopped', async () => {
+    const session = createSession()
+    const { tools } = await session.begin()
+    let letGo: () => void = () => undefined
+    session.world.slowAbort = new Promise<void>((resolve) => { letGo = resolve })
+    session.press('pause')
+    session.press('resume')
+    await pause(5)
+    const sent = session.world.requests.length
+    const looking = tools.call('look', {})
+    await pause(5)
+    session.press('pause')
+    letGo()
+    await pause(20)
+    expect(opsAfter(session, sent).filter((op) => op !== 'abort')).toEqual([])
+    session.world.slowAbort = null
+    session.press('resume')
+    expect(await looking).not.toHaveProperty('failed')
+  })
+
   it('does nothing when the window, the button or the question changed after the nod', async () => {
     const changes: ReadonlyArray<[string, (session: Session) => void]> = [
       ['another title', ({ world }) => { world.windows = [inventoryWindow({ title: '退货单 - 进销存' })] }],

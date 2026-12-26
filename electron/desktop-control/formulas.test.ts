@@ -27,6 +27,20 @@ describe('mayReachOutside', () => {
     for (const text of ["=cmd|'/c x'!A0", "+cmd|'/c x'!A0", "-2+3+cmd|'/c x'!A0", "@x|'y'!z", '=[book.xlsx]Sheet1!A1', "='D:\\x\\[a.xls]s'!A1", '=Sheet2!A1', '=myname', '=库存表']) expect(asks(text), text).toBe(true)
   })
 
+  it('is as strict about a plus, a minus or an at sign in front as about an equals sign', () => {
+    const reaching: ReadonlyArray<[string, string]> = [
+      ['a quote', "+'sheet two'"], ['another sheet', '-sheet2!a1'], ['another file', '+c:\\books\\a.xls'], ['a shared folder', '@\\\\server\\share'], ['an address', '@https://example.com/a'],
+      ['an address without its beginning', '-www.example.com'], ['another program', '+cmd|x'], ['a function', '-rtd("a")'],
+    ]
+    for (const [what, line] of reaching) {
+      expect(asks(line), what).toBe(true)
+      expect(asks(`茶杯,12,${line}`), `${what}, in the middle of a line`).toBe(true)
+      expect(asks(`茶杯;${line};12`), `${what}, between semicolons`).toBe(true)
+      expect(asks(`备注\n${line}`), `${what}, on the second line`).toBe(true)
+    }
+    for (const text of ['- 第一条', '@张三', '@张三 下午三点前发货', '- 甲,- 乙', '茶杯,-,12', '茶杯,12,-', "it's 12", '小心！易碎', 'https://example.com/a']) expect(asks(text), text).toBe(false)
+  })
+
   it('asks about a formula that is not finished, the rest could follow', () => {
     for (const text of ['=', '=SUM(', '=A1&', '="abc', '=1)', '+', '@']) expect(asks(text), text).toBe(true)
   })
@@ -50,6 +64,9 @@ describe('mayReachOutside', () => {
     expect(asks('=1', '&A1', false)).toBe(true)
     expect(asks('=SUM(A1)', null, false)).toBe(true)
     expect(asks('&WEBSERVICE("a")', '', false)).toBe(true)
+    // The last cell of the line was left open for it.
+    expect(asks('sheet2!a1', '茶杯,=', false)).toBe(true)
+    expect(asks('5', '茶杯,-', false)).toBe(false)
     // An empty box, or plain text after plain text, is fine.
     expect(asks('=SUM(A1)', '', false)).toBe(false)
     expect(asks('下午发货', '今天', false)).toBe(false)
