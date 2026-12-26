@@ -69,3 +69,6 @@ vendor/codexhost/node_modules/
 vendor/codexhost/**/node_modules/
 vendor/codexhost/**/dist/
 vendor/codexhost/**/*.tsbuildinfo
+
+# Python 编译缓存（打包脚本的用例会生成）
+__pycache__/
