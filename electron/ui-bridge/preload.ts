@@ -109,6 +109,10 @@ const uiDomainMethods = {
   // 手机遥控（remoteControl）
 
   // 多 AI 分工（teamwork）
+  teamwork: [
+    'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
+    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume',
+  ],
 
   // AI 群聊（groupChat）
 
@@ -121,6 +125,10 @@ const uiDomainMethods = {
   // 第一次打开（firstRun）
 
   // 任务撤回（taskRollback）
+  taskRollback: [
+    'listTasks', 'getTaskSnapshot', 'previewRollback', 'executeRollback', 'undoRollback',
+    'listReviewCandidates', 'requestReview', 'stopReview', 'getReviews',
+  ],
 
   // 公告和通知（announcements）
 

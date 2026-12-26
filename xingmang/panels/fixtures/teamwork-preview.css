@@ -1,0 +1,21 @@
+
+.teamwork-sample-report { background: #fff; color: #16243d; padding: 30px 34px 34px; }
+.teamwork-sample-report > small { color: #64728a; font-size: 13px; }
+.teamwork-sample-report h1 { font-size: 28px; margin: 2px 0 18px; }
+.teamwork-sample-report h2 { font-size: 16px; margin: 22px 0 10px; }
+.teamwork-sample-report :is(p, li) { line-height: 1.7; }
+.teamwork-sample-report ol { padding-left: 20px; }
+.teamwork-sample-report em { font-style: normal; font-size: 13px; color: #187452; }
+.teamwork-sample-report .numbers { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.teamwork-sample-report .numbers > div { background: #f4f7fb; border-radius: 13px; padding: 11px 13px; }
+.teamwork-sample-report .numbers span { font-size: 13px; color: #64728a; }
+.teamwork-sample-report .numbers b { display: block; font: 600 21px/1.4 Inter, sans-serif; }
+.teamwork-sample-report .bars { display: flex; align-items: flex-end; height: 142px; border-bottom: 1px solid #e6ecf4; }
+.teamwork-sample-report .bars span { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 5px; padding-bottom: 6px; }
+.teamwork-sample-report .bars i { width: 34px; border-radius: 6px 6px 0 0; background: #a9c4e6; }
+.teamwork-sample-report .bars i.top { background: #2c5da6; }
+.teamwork-sample-report .bars small { font-size: 12px; color: #64728a; }
+.teamwork-sample-report .price { display: flex; align-items: center; height: 40px; border-top: 1px solid #edf1f6; gap: 20px; }
+.teamwork-sample-report .price b { flex: 1; }
+.teamwork-sample-report .price span + span { color: #64728a; }
+.teamwork-sample-report .price em { color: #a3441c; width: 44px; text-align: right; }

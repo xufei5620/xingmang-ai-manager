@@ -178,6 +178,13 @@ export interface HostedChatPort {
   readonly origin: HostedChatOrigin
   listProviders(input: Owned): Promise<HostedChatResult<ChatProviderCatalogSnapshot>>
   getProviderOptions(input: Owned & { readonly providerId: HostedChatProviderId; readonly modelId?: string }): Promise<HostedChatResult<ChatProviderOptionsSnapshot>>
+  /**
+   * The folder behind an id that the customer has picked on the home page, or
+   * the default workspace for `null`. The selection stays usable, but it runs
+   * out after half an hour: keep the path, and hand it to `open`. The path must
+   * not leave the main process.
+   */
+  inspectFolder(input: Owned & { readonly folderId: string | null }): Promise<HostedChatResult<{ readonly projectPath: string; readonly displayName: string }>>
   /** Starts no tool and sends nothing. */
   open(input: HostedChatOpenInput): Promise<HostedChatResult<{ readonly conversationId: string }>>
   /** Needed once per conversation after the app has been restarted. Sends nothing. */

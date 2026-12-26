@@ -9,6 +9,7 @@
 // 手机遥控（remoteControl）
 
 // 多 AI 分工（teamwork）
+export { createTeamworkRuntime as teamwork } from './teamwork'
 
 // AI 群聊（groupChat）
 
@@ -21,6 +22,7 @@
 // 第一次打开（firstRun）
 
 // 任务撤回（taskRollback）
+export { createTaskRollbackRuntime as taskRollback } from './teamwork'
 
 // 公告和通知（announcements）
 

@@ -27,6 +27,12 @@ interface Project {
 export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjectFolder'> {
   defaultProjectFolder(lease: UiAccountLease): ChatProjectFolderRef
   resolve(lease: UiAccountLease, folderId?: string | null, conversationId?: string): Promise<UiResult<Project, ChatErrorCode>>
+  /**
+   * The same checks as `resolve`, but the selection stays usable. The full path
+   * stays in the main process and has to be kept by the caller: a selection
+   * runs out after half an hour.
+   */
+  inspect(lease: UiAccountLease, folderId: string | null): UiResult<Project, ChatErrorCode>
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   /**
    * For a folder that another feature of the main process has already been
@@ -240,6 +246,22 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
         const age = Date.now() - grant.createdAt
         if (age < 0 || age >= selectionLifetime || directoryIdentity(grant.projectPath) !== grant.fingerprint) return invalid()
         remember(scope.bound, { ...grant, conversationId }, nativeChatIndexLimits.conversations)
+        return { ok: true, data: { projectPath: grant.projectPath, projectFolder: grant.projectFolder } }
+      } catch {
+        return invalid()
+      }
+    },
+    inspect(lease, folderId) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return switched()
+      try {
+        if (folderId === null || folderId === scope.defaultRef.folderId) {
+          return { ok: true, data: { projectPath: workspace(scope, true), projectFolder: scope.defaultRef } }
+        }
+        const grant = scope.staged.get(folderId)
+        const age = grant ? Date.now() - grant.createdAt : -1
+        if (!grant || grant.conversationId || age < 0 || age >= selectionLifetime
+          || directoryIdentity(grant.projectPath) !== grant.fingerprint) return invalid()
         return { ok: true, data: { projectPath: grant.projectPath, projectFolder: grant.projectFolder } }
       } catch {
         return invalid()

@@ -22,6 +22,8 @@ export type { NativeChatActiveTurn, NativeChatSubmitOutcome, NativeChatTurnOrigi
 export interface NativeChatHostedAccess {
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
+  /** What the customer has picked, without using the selection up. Carries the full path. */
+  inspectFolder(folderId: string | null): Promise<ChatResult<{ projectPath: string; projectFolder: ChatProjectFolderRef }>>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
   respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
   /** Both act only on a turn that the same origin has asked for. */
@@ -145,6 +147,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const hosted: NativeChatHostedAccess = {
     submitTurn: turns.submitTurn, respond: turns.respond,
     grantFolder: projectPath => scope.scoped(async lease => take(folders.grant(lease, projectPath))),
+    inspectFolder: folderId => scope.scoped(async lease => take(folders.inspect(lease, folderId))),
     restore: (id, projectPath) => scope.scoped(async lease => {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)
