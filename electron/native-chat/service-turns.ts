@@ -274,7 +274,10 @@ function begin(
     })
     prompts = createNativeChatPrompts({
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
-      onChange: () => updated(scope, lease, room),
+      onChange: () => {
+        stream?.awaitApproval(prompts?.awaiting())
+        updated(scope, lease, room)
+      },
     })
     room.live = { turnId, stream, stopping: false, pending: prompts.pending }
     unsubscribe = guard.subscribe(receive)

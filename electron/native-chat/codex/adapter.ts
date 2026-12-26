@@ -13,6 +13,7 @@ import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { isRecord } from '../../input-guards'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
+import { ensureSafeDataDirectory } from '../../safe-local-data'
 import type { ResolvedCliCommand } from '../../tool-installation'
 import {
   isSupportedNativeChatImageMime,
@@ -200,6 +201,8 @@ interface ActiveCodexTurn {
   readonly streamBuffers: NativeChatStreamBuffers
   readonly pendingApprovals: Map<string, PendingCodexApproval>
   readonly pendingQuestions: Map<string, PendingCodexQuestion>
+  /** Files and kinds of change by step. The request to approve a step does not repeat them. */
+  readonly fileChanges: Map<string, unknown>
   readonly subagents: Map<string, { number?: number; turnId?: string }>
   nextSubagentNumber: number
   readonly settleWaiter: Promise<void>
@@ -505,7 +508,8 @@ function parseCodexModelOption(row: unknown): NativeChatModelOption | null {
 function readGatewayStatusCode(err: CodexLoopbackUpstreamError): NativeChatErrorCode {
   if (err.statusCode === 401) return 'UNAUTHENTICATED'
   if (err.statusCode === 402) return 'INSUFFICIENT_BALANCE'
-  if (err.statusCode === 408) return 'NETWORK_ERROR'
+  // Our relay never got an answer. That is the line, not the site.
+  if (err.statusCode === 408 || err.code === 'NETWORK_ERROR') return 'NETWORK_ERROR'
   if (err.statusCode === 413) return 'ATTACHMENT_LIMIT_EXCEEDED'
   const codeKind = `${err.code ?? ''} ${err.kind ?? ''}`.toLowerCase()
   if (codeKind.includes('insufficient_quota') || codeKind.includes('insufficient_user_quota')) {
@@ -746,6 +750,7 @@ function createTurnState(
     settled: false,
     streamBuffers: createStreamBuffers(),
     pendingApprovals: new Map(),
+    fileChanges: new Map(),
     pendingQuestions: new Map(),
     subagents: new Map(),
     nextSubagentNumber: 1,
@@ -785,6 +790,13 @@ function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
   } catch {
     // ignore
   }
+}
+
+// The contents stay out of the approval: they are not what is being asked, and
+// a long patch would otherwise count as a request that cannot be read in full.
+function readFileChangeTargets(changes: unknown): unknown {
+  if (!Array.isArray(changes)) return null
+  return changes.map((change) => isRecord(change) ? { path: change.path, kind: change.kind } : null)
 }
 
 export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOptions): CodexNativeChatAdapter {
@@ -1020,6 +1032,13 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     return !client.running
   }
 
+  // We name the directory explicitly, and then Codex exits at once if it is not
+  // there yet. That is every customer who has never opened Codex on its own.
+  function ensureCodexHome(codexHome: string): void {
+    if (fs.existsSync(codexHome)) return
+    ensureSafeDataDirectory(codexHome, 'Codex 配置目录')
+  }
+
   async function readOptions(input: NativeChatReadOptionsInput = {}): Promise<NativeChatProviderOptions> {
     if (input.signal?.aborted) {
       throw new NativeChatAdapterError('NETWORK_ERROR', NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR, { retryable: true })
@@ -1030,6 +1049,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       userHome: options.userHome,
     })
     const command = await resolveCodexExecutableOrThrow()
+    ensureCodexHome(homeCtx.codexHome)
     const modelProviderName = detectCodexModelProviderFromConfig(homeCtx.codexHome)
     const gateway = await startCodexLoopbackGateway({
       resolveUpstream: options.resolveUpstream,
@@ -1510,6 +1530,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           arguments: redactAnyForContext({ command: item.command, cwd: item.cwd }, session),
         }, session)
       } else if (itemType === 'fileChange') {
+        turn.fileChanges.set(itemId, readFileChangeTargets(item.changes))
         emitAdapterEvent({
           type: 'action-started',
           nativeSessionId: session.nativeSessionId,
@@ -1926,12 +1947,20 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         ...(turnId ? { turnId } : {}),
         requestId: turn.requestId,
         approvalId,
+        ...(readNonEmptyString(reqRecord.itemId) ? { actionId: String(reqRecord.itemId) } : {}),
         toolName,
         summary: redactStringForContext(rawSummary, session),
         ...(method === 'mcpServer/elicitation/request' && readNonEmptyString(reqRecord.serverName)
           ? { server: redactStringForContext(String(reqRecord.serverName), session) }
           : {}),
-        ...(isRecord(params) ? { arguments: redactAnyForContext(params, session) } : {}),
+        ...(isRecord(params) ? {
+          // Known secrets are removed on the way out, but paths must stay exact:
+          // with the home directory abbreviated, nobody can tell whether this
+          // stays inside the project, and the customer could only ever refuse.
+          arguments: method === 'item/fileChange/requestApproval'
+            ? { ...params, changes: turn.fileChanges.get(readNonEmptyString(params.itemId) ?? '') ?? null }
+            : params,
+        } : {}),
         allowedDecisions: ['allow-once', 'deny'] as const,
       }, session)
     })
@@ -2260,6 +2289,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       userHome: options.userHome,
     })
     const command = await resolveCodexExecutableOrThrow()
+    ensureCodexHome(homeCtx.codexHome)
     const knownSensitiveValues = new Set<string>()
     const turnGate = createLoopbackTurnGate()
 

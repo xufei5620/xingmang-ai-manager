@@ -391,4 +391,26 @@ describe('createNativeChatStream', () => {
     expect(display.length).toBeLessThan(100_000)
     expect(stream.messages()[1].activity?.outputTruncated).toBe(true)
   })
+
+  it('marks only the running step the customer is being asked about', () => {
+    const { stream, events } = fixture('claude')
+    const action = { ...scope, actionType: 'command', toolName: 'Bash' }
+    function waiting() {
+      return stream.messages().filter(message => message.activity?.awaitingApproval).map(message => message.activity?.label)
+    }
+    stream.accept({ ...action, type: 'action-started', actionId: 'one', title: 'Bash: 看一眼' })
+    stream.awaitApproval('one')
+    expect(waiting()).toEqual(['看一眼'])
+    expect(events.at(-1)).toMatchObject({ type: 'tool-activity', message: { activity: { awaitingApproval: true } } })
+    stream.awaitApproval('two')
+    expect(waiting()).toEqual([])
+    stream.accept({ ...action, type: 'action-started', actionId: 'two', title: '第二步' })
+    expect(waiting()).toEqual(['第二步'])
+    stream.accept({ ...action, type: 'action-completed', actionId: 'two', status: 'completed' })
+    expect(waiting()).toEqual([])
+    stream.awaitApproval('one')
+    stream.finish({ status: 'stopped', reason: 'user-stopped' })
+    expect(waiting()).toEqual([])
+    expect(JSON.stringify(events.filter(event => event.type === 'tool-activity').at(-1))).not.toContain('awaitingApproval')
+  })
 })

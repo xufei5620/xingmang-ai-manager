@@ -142,7 +142,9 @@ function commandReasons(command: string, purpose?: string): ChatApprovalShowComm
 
 const commonFields = ['threadId', 'turnId', 'itemId', 'callId', 'approvalId', 'description', 'reason', 'message']
 const commandFields = [...commonFields, 'command', 'cwd', 'timeout', 'commandActions', 'parsedCmd', 'availableDecisions',
-  'run_in_background', 'dangerouslyDisableSandbox', 'networkApprovalContext']
+  'run_in_background', 'dangerouslyDisableSandbox', 'networkApprovalContext',
+  // Codex: a wider permission on offer, which we never take, and where it runs.
+  'proposedExecpolicyAmendment', 'kind', 'environmentId', 'startedAtMs']
 const fileFields = [...commonFields, 'file_path', 'filePath', 'path', 'old_string', 'new_string', 'replace_all', 'content']
 const networkFields = [...commonFields, 'url', 'host', 'networkHost', 'prompt']
 
@@ -180,7 +182,9 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
       const context = args.networkApprovalContext
       if (isRecord(context) && onlyFields(context, ['host', 'protocol'])) networkHost = hostName(context.host)
     }
-    complete = !!command && onlyFields(args, commandFields) && !args.dangerouslyDisableSandbox
+    complete = !!command && onlyFields(args, commandFields)
+      && (args.kind == null || args.kind === 'command') && (args.environmentId == null || args.environmentId === 'local')
+      && !args.dangerouslyDisableSandbox
       && (args.availableDecisions == null || (Array.isArray(args.availableDecisions) && args.availableDecisions.includes('accept')))
       && (kind === 'command' || (kind === 'network' && !!networkHost))
       && !showCommandReasons.some(r => r.code === 'outside-project-folder' || r.code === 'ambiguous-delete')
