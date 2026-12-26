@@ -102,6 +102,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - **往项目共享文件夹（`/mnt/project-files/`）放 PNG，文件会被改**（12-01 验）。把仓库的 `build/dmg-background.png`（55628 字节）拷进去，十几秒后再读是 61398 字节：图像数据原样，多了一个 5758 字节的 `caBX` 块（C2PA 内容凭证），SHA-256 对不上。给 yoyo 看的截图不受影响；要跟仓库逐字节一致的图（下载页的图、安装包图标这类上线前要比哈希的）先 `zip -X` 打包再放，zip 和解压出来的文件哈希都不变（同一次验的）。11-14 记过 `.ico`、`.html`、`.css` 也不会被改，这次没重试。
 - **容器里 apt 装完包就把下载的 .deb 删掉**：容器是 Docker 镜像，带着 `/etc/apt/apt.conf.d/docker-clean`（12-01 验：文件在）。要在容器里演 CI 那套「把 .deb 存进缓存」（`scripts/ci-install-chromium-deps.sh`），先把这个文件临时挪开，演完放回；GitHub 的 runner 是虚拟机，没有它（沿用 10-26，没重演）。
 - **容器里你是 root**（11-11 验）。Linux 版客户端拒绝以 root 启动，真开客户端要先处理这个（见第 7 节）。
+- **`electron/codexhost-host.test.ts` 在 root 下红 8 条是容器的事**（12-25 验）。报「CodexHost 仅允许在普通用户权限下运行」，不是回归。换普通用户单跑这一个文件就全过：`mkdir -p /tmp/nb && chown nobody /tmp/nb && HOME=/tmp/nb TMPDIR=/tmp/nb setpriv --reuid=65534 --regid=65534 --clear-groups npx vitest run electron/codexhost-host.test.ts --configLoader runner --testTimeout=30000`。
 - **容器自带的 Claude Code（`/opt/node22/bin/claude`）以前让 `npm test` 红 29 条装工具的用例，已修**（11-18 验）：`electron/system-service.{certificate-trust,disk-space,download-stall,install-cancel}.test.ts` 的夹具现在把 PATH 换成夹具自己的目录，不再读容器的 PATH。直接跑 `npm test` / `npm run selfcheck` 就是 0 失败，不用再把那份挪出 PATH。自己写装 CLI 的用例时照同样写，见 `docs/TEST-BASELINE.md`「装命令行工具的用例：夹具要连 PATH 一起换掉」。
 
 ## 4. Electron 二进制装不上时
