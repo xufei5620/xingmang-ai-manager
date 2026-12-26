@@ -76,7 +76,9 @@ type PromptQueue = ReturnType<typeof createNativeChatPrompts>
 
 function begin(
   deps: TurnDeps, lease: UiAccountLease, request: Submission, origin: NativeChatTurnOrigin,
-  extras: NativeChatTurnExtras, release: (toolClosed: boolean) => void,
+  extras: NativeChatTurnExtras,
+  // null: this turn never had a tool, so it says nothing about an earlier one.
+  release: (toolClosed: boolean | null) => void,
 ) {
   const { scope, rooms, catalog, store, folders } = deps
   const { input } = request
@@ -213,7 +215,7 @@ function begin(
       if (room && scope.isCurrent(lease)) room.failed = true
     }).finally(() => {
       retire()
-      release(toolClosed)
+      release(guard ? toolClosed : null)
       try { extras.onSettled?.({ toolClosed, progress: progress || unconfirmed }) } catch { /* See observe(). */ }
       resolveDone()
       if (room && reserved) updated(scope, lease, room)
@@ -433,7 +435,7 @@ export function createTurns(deps: TurnDeps) {
     }
     const turn = begin(deps, lease, request, origin, extras, toolClosed => {
       if (toolClosed) unclosed.delete(conversationId)
-      else unclosed.add(conversationId)
+      else if (toolClosed === false) unclosed.add(conversationId)
       if (active.get(conversationId) === turn) active.delete(conversationId)
     })
     active.set(conversationId, turn)
