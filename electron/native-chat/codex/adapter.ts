@@ -836,7 +836,7 @@ function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
 // They are the only thing left out. Any other field must reach the service,
 // which refuses what it does not know.
 function readFileChangeTargets(item: Record<string, unknown>): unknown {
-  // The two times are sent by the real 0.177.4, though its published types leave them out.
+  // The released 0.177.4 adds the two times, though its own types do not list them.
   const known = ['id', 'type', 'status', 'changes', 'startedAtMs', 'completedAtMs']
   if (!Array.isArray(item.changes) || Object.keys(item).some((key) => !known.includes(key))) return null
   return item.changes.map((change) => {

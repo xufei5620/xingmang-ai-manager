@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isRecord, isStringArray } from '../input-guards'
-import { buildNativeApproval, type NativeWriteTarget } from './service-interactive-approval'
+import { buildNativeApproval, type NativeFileChange, type NativeWriteTarget } from './service-interactive-approval'
 import type { NativeChatGuard } from './guard'
 import type {
   ChatDomainEvent,
@@ -32,7 +32,7 @@ export interface NativeChatPromptOptions {
   readonly emit: (event: ChatDomainEvent) => void
   readonly onChange?: () => void
   /** Called before the request opens. For callers inside the main process only. */
-  readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null) => void
+  readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null) => void
 }
 
 export interface NativeChatPrompts {
@@ -189,8 +189,8 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
     const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
     if (event.type === 'approval-requested') {
-      const { approval, toolName, unchanged, writeTargets } = buildNativeApproval(event, options.projectPath)
-      options.onWriteTargets?.(base.requestId, writeTargets)
+      const { approval, toolName, unchanged, writeTargets, fileChanges } = buildNativeApproval(event, options.projectPath)
+      options.onWriteTargets?.(base.requestId, writeTargets, fileChanges)
       queue.push({
         ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),
         request: { ...base, kind: 'permission', toolName, approval, allowAlwaysSupported: false },

@@ -18,6 +18,11 @@ export interface NativeWriteTarget {
   readonly change: 'create' | 'modify'
 }
 
+/** Also what can only be refused. For telling which files a refused request was about. */
+export type NativeFileChange = NativeWriteTarget
+  | { readonly absolutePath: string; readonly change: 'delete' }
+  | { readonly absolutePath: string; readonly change: 'move'; readonly movedTo: string }
+
 interface FileScope {
   readonly item: ChatApprovalFileItem
   readonly target: NativeWriteTarget
@@ -29,6 +34,8 @@ export interface NativeApproval {
   readonly approval: ChatApprovalDetails
   /** Set only if the request writes exactly these files and nothing else. */
   readonly writeTargets: readonly NativeWriteTarget[] | null
+  /** Everything the request does to files, `null` unless all of it is certain. */
+  readonly fileChanges: readonly NativeFileChange[] | null
   readonly unchanged: () => boolean
 }
 
@@ -124,20 +131,31 @@ function knownFields(value: Record<string, unknown>, allowed: readonly string[])
 
 // Codex asks about a whole patch, naming its files in the step it belongs to.
 // One file that cannot be confirmed makes the entire request unconfirmed.
-function patchScopes(project: string | undefined, changes: unknown): FileScope[] | null {
+function patchScopes(project: string | undefined, changes: unknown): { scopes: FileScope[] | null; all: NativeFileChange[] } | null {
   if (!Array.isArray(changes) || !changes.length || changes.length > 64) return null
   const scopes: FileScope[] = []
+  const all: NativeFileChange[] = []
   for (const change of changes) {
     // A field we do not know may widen the change. Never ask about half of it.
     if (!isRecord(change) || !isRecord(change.kind) || !knownFields(change, ['path', 'kind'])
-      || !knownFields(change.kind, ['type', 'move_path']) || change.kind.move_path != null) return null
-    const { type } = change.kind
-    if (type !== 'add' && type !== 'update') return null
+      || !knownFields(change.kind, ['type', 'move_path'])) return null
+    const { type, move_path: movedTo } = change.kind
+    if ((type !== 'add' && type !== 'update' && type !== 'delete') || (movedTo != null && type !== 'update')) return null
     const scope = fileScope(project, { path: change.path }, type === 'add')
     if (!scope) return null
-    scopes.push(scope)
+    const { absolutePath } = scope.target
+    if (type === 'delete') {
+      all.push({ absolutePath, change: 'delete' })
+    } else if (movedTo != null) {
+      const place = fileScope(project, { path: movedTo }, true)
+      if (!place) return null
+      all.push({ absolutePath, change: 'move', movedTo: place.target.absolutePath })
+    } else {
+      all.push(scope.target)
+      scopes.push(scope)
+    }
   }
-  return scopes
+  return { scopes: scopes.length === all.length ? scopes : null, all }
 }
 
 function commandText(value: unknown): string | undefined {
@@ -170,6 +188,7 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   let command: string | undefined
   let networkHost: string | undefined
   let scopes: FileScope[] | null = null
+  let changes: NativeFileChange[] | null = null
   let aiPurpose: string | undefined
   let showCommandReasons: ChatApprovalShowCommandReason[] = []
 
@@ -203,10 +222,15 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
       if (Array.isArray(args.changes) && args.changes.some(change => isRecord(change) && isRecord(change.kind) && change.kind.type === 'delete')) {
         kind = 'delete-file'
       }
-      if (onlyFields(args, [...commonFields, 'changes', 'startedAtMs'])) scopes = patchScopes(projectPath, args.changes)
+      if (onlyFields(args, [...commonFields, 'changes', 'startedAtMs'])) {
+        const patch = patchScopes(projectPath, args.changes)
+        scopes = patch?.scopes ?? null
+        changes = patch?.all ?? null
+      }
     } else if (onlyFields(args, fileFields)) {
       const scope = fileScope(projectPath, args, name === 'write' || name === 'write_file')
       scopes = scope && [scope]
+      changes = scope && kind === 'edit-file' ? [scope.target] : null
     }
     complete = !!scopes
   } else if (['webfetch', 'web_fetch', 'network', 'fetch'].includes(name)) {
@@ -215,9 +239,11 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     complete = !!networkHost
   }
 
-  complete = complete && !event.detailsTruncated && completeDetails(args) && event.allowedDecisions.includes('allow-once')
+  const readable = !event.detailsTruncated && completeDetails(args)
+  complete = complete && readable && event.allowedDecisions.includes('allow-once')
   return {
     toolName, writeTargets: complete && kind === 'edit-file' && scopes ? scopes.map(scope => scope.target) : null,
+    fileChanges: readable ? changes : null,
     unchanged: () => (scopes ?? []).every(scope => scope.unchanged()),
     approval: {
       kind, files: (scopes ?? []).map(scope => scope.item), trashDisposition: 'unknown',

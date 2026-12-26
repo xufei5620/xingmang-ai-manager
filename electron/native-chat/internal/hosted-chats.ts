@@ -6,8 +6,8 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { failure } from '../service-scope'
 import type { NativeChatTurnExtras } from '../service-turns'
 import type {
-  HostedChatError, HostedChatEvent, HostedChatImage, HostedChatOrigin, HostedChatPermission, HostedChatPort, HostedChatResult,
-  HostedChats, HostedChatSendInput, HostedChatSendResult, HostedChatWriteTarget,
+  HostedChatError, HostedChatEvent, HostedChatFileChange, HostedChatImage, HostedChatOrigin, HostedChatPermission,
+  HostedChatPort, HostedChatResult, HostedChats, HostedChatSendInput, HostedChatSendResult, HostedChatWriteTarget,
 } from './types'
 
 const maxImages = 8
@@ -64,7 +64,8 @@ type Settled = { readonly toolClosed: boolean; readonly progress: boolean }
 function createTurnReporter(
   origin: HostedChatOrigin, { lease, conversationId, clientRequestId }: HostedChatSendInput, emit: (event: HostedChatEvent) => void,
 ) {
-  const targets = new Map<string, readonly HostedChatWriteTarget[] | null>()
+  const targets = new Map<string, Pick<Extract<HostedChatEvent, { type: 'approval-opened' }>, 'writeTargets' | 'fileChanges'>>()
+  let openRequest: string | undefined
   let turnId: string | undefined
   let last: ((toolClosed: boolean) => HostedChatEvent) | undefined
 
@@ -76,17 +77,25 @@ function createTurnReporter(
       case 'turn-started': return emit({ ...scope, type: 'turn-started' })
       case 'message-delta': return emit({ ...scope, type: 'text', messageId: event.messageId, delta: event.delta })
       case 'reasoning-delta': return emit({ ...scope, type: 'reasoning', messageId: event.messageId, delta: event.delta })
-      case 'tool-activity': return emit({ ...scope, type: 'step', message: event.message })
+      case 'tool-activity': return emit({
+        ...scope, type: 'step', message: event.message,
+        ...(event.message.activity?.awaitingApproval && openRequest ? { requestId: openRequest } : {}),
+      })
       case 'interactive-request-opened': {
         const { request } = event
+        openRequest = request.requestId
         if (request.kind === 'question') return emit({ ...scope, type: 'question-opened', request })
         // The service opens no other kind: a plan arrives as a question.
         if (request.kind !== 'permission') return
         // The files may have changed while this request waited behind another one.
-        const writeTargets = request.approval.complete ? targets.get(request.requestId) ?? null : null
-        return emit({ ...scope, type: 'approval-opened', request, writeTargets })
+        const { writeTargets = null, fileChanges = null } = targets.get(request.requestId) ?? {}
+        return emit({
+          ...scope, type: 'approval-opened', request, writeTargets: request.approval.complete ? writeTargets : null, fileChanges,
+        })
       }
-      case 'interactive-request-resolved': return emit({ ...scope, type: 'request-closed', requestId: event.requestId })
+      case 'interactive-request-resolved':
+        if (openRequest === event.requestId) openRequest = undefined
+        return emit({ ...scope, type: 'request-closed', requestId: event.requestId })
       case 'turn-completed':
         last = toolClosed => ({
           ...scope, type: 'completed', toolClosed, answer: event.message.content, contextUsage: event.contextUsage,
@@ -104,7 +113,9 @@ function createTurnReporter(
 
   return {
     onEvent,
-    onWriteTargets(requestId: string, value: readonly HostedChatWriteTarget[] | null) { targets.set(requestId, value) },
+    onWriteTargets(
+      requestId: string, writeTargets: readonly HostedChatWriteTarget[] | null, fileChanges: readonly HostedChatFileChange[] | null,
+    ) { targets.set(requestId, { writeTargets, fileChanges }) },
     onSettled({ toolClosed, progress }: Settled) {
       if (last) return emit(last(toolClosed))
       if (turnId) emit({

@@ -13,7 +13,7 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import { changes, checkRoom, indexEntry, preferences, updated, type ChatRoom } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
 import type { NativeChatSupportedImageMime } from './attachments'
-import type { NativeWriteTarget } from './service-interactive-approval'
+import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
@@ -48,7 +48,7 @@ export interface NativeChatTurnExtras {
   readonly images?: readonly { readonly mimeType: NativeChatSupportedImageMime; readonly bytes: Buffer }[]
   /** Exactly the events of this turn, also while the account is being changed. */
   onEvent?(event: ChatDomainEvent): void
-  onWriteTargets?(requestId: string, targets: readonly NativeWriteTarget[] | null): void
+  onWriteTargets?(requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null): void
   /** The last call for this turn. Only `toolClosed` proves that the tool can no longer touch a file. */
   onSettled?(result: { readonly toolClosed: boolean; readonly progress: boolean }): void
 }
@@ -366,7 +366,7 @@ function begin(
     prompts = createNativeChatPrompts({
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
       emit: event => { observe(event); scope.emit(event) },
-      onWriteTargets: (id, targets) => extras.onWriteTargets?.(id, targets),
+      onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
       onChange: () => {
         stream?.awaitApproval(prompts?.awaiting())
         updated(scope, lease, room)

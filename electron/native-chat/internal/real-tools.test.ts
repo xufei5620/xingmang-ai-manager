@@ -152,6 +152,29 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(true)
   })
 
+  it('names the files of a deletion and a move, which can only be refused, and the step that waits for them', async () => {
+    const f = await start([
+      { patch: patch('*** Delete File: notes.txt') },
+      { patch: patch('*** Update File: notes.txt', '*** Move to: moved.txt', '@@', '-one', '+two') },
+      { text: '好了' },
+    ])
+    await f.send()
+    const absolutePath = path.join(f.project, 'notes.txt')
+    for (const [position, change] of [
+      { absolutePath, change: 'delete' }, { absolutePath, change: 'move', movedTo: path.join(f.project, 'moved.txt') },
+    ].entries()) {
+      const opened = await f.next('approval-opened', position)
+      expect(opened).toMatchObject({ writeTargets: null, fileChanges: [change], request: { approval: { complete: false } } })
+      const { requestId } = opened.request
+      await vi.waitFor(() => expect(f.events.some(event => event.type === 'step' && event.requestId === requestId)).toBe(true))
+      const answer = { lease, conversationId: f.conversationId, requestId }
+      expect(await f.entrance.respondApproval({ ...answer, decision: 'allow-once' })).toMatchObject({ ok: false })
+      take(await f.entrance.respondApproval({ ...answer, decision: 'deny' }))
+    }
+    await f.next('completed')
+    expect(fs.readdirSync(f.project)).toEqual(['notes.txt'])
+  })
+
   it('tells Codex why a write was refused, in the very next request', async () => {
     const f = await start([{ patch: patch('*** Add File: made.txt', '+hello') }, { text: '换个地方' }])
     await f.send()

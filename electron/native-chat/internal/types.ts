@@ -123,6 +123,15 @@ export interface HostedChatWriteTarget {
   readonly change: 'create' | 'modify'
 }
 
+/**
+ * Every file that a request touches, deletions and renames included. Such a
+ * request can still only be denied: this is for naming the files, or for doing
+ * the same thing yourself after the customer has agreed.
+ */
+export type HostedChatFileChange = HostedChatWriteTarget
+  | { readonly absolutePath: string; readonly change: 'delete' }
+  | { readonly absolutePath: string; readonly change: 'move'; readonly movedTo: string }
+
 interface EventScope {
   readonly origin: HostedChatOrigin
   readonly sessionRevision: number
@@ -144,12 +153,15 @@ interface TurnScope extends EventScope {
 export type HostedChatEvent =
   | (TurnScope & { readonly type: 'turn-started' })
   | (TurnScope & { readonly type: 'text' | 'reasoning'; readonly messageId: string; readonly delta: string })
-  | (TurnScope & { readonly type: 'step'; readonly message: ChatMessageRecord })
+  /** `requestId` while this step waits for the answer to that request. */
+  | (TurnScope & { readonly type: 'step'; readonly message: ChatMessageRecord; readonly requestId?: string })
   | (TurnScope & {
       readonly type: 'approval-opened'
       /** `approval.complete === false` means the content is incomplete: only a denial is accepted. */
       readonly request: ChatPermissionPromptRequest
       readonly writeTargets: readonly HostedChatWriteTarget[] | null
+      /** `null` if it touches no files, or not all of them are certain. Commands never have any. */
+      readonly fileChanges: readonly HostedChatFileChange[] | null
     })
   | (TurnScope & { readonly type: 'question-opened'; readonly request: ChatQuestionPromptRequest })
   | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string })
