@@ -1,13 +1,14 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useId, useMemo, useState, type ReactNode } from 'react'
 import type { ChatApprovalDetails, ChatApprovalFileItem } from '../../../core/chat-contract'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
-import { ProviderLogo, type ProviderLogoName } from '../../ui/ProviderLogo'
+import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import { describeApproval } from './approval'
 import { countDiffLines } from './diff'
 import { FileRow } from './FileChanges'
 import { flattenStatement, formatFileSize, revealHidden } from './format'
+import { PromptOwner, usePromptGuard } from './prompt'
 
 interface PromptCardProps {
   icon: IconName
@@ -31,28 +32,17 @@ interface PromptCardProps {
   onAllow(): void
 }
 
-const guardMilliseconds = 500
-
 /**
  * 装在输入框的位置、等客户决定的那张卡片。换一条请求时要换 key，半秒的保护才会重新算。
  * 光标落在卡片本身：客户正在打字时按的回车、空格都不会变成批准。
  */
 export function PromptCard({ icon, title, statement, statementTitle, danger, incomplete, heading, folder, denyLabel, allowLabel, canAllow, busy, leading, children, onStop, onDeny, onAllow }: PromptCardProps) {
-  const card = useRef<HTMLDivElement>(null)
-  const shownAt = useRef(0)
+  const { card, isReady } = usePromptGuard()
   const titleId = useId()
-
-  useLayoutEffect(() => {
-    shownAt.current = performance.now()
-    // 客户正在看弹窗、菜单，或者正在别的输入框里打字时不抢焦点。
-    const active = document.activeElement
-    const typingElsewhere = active?.matches('input, textarea') && !card.current?.closest('.conversation')?.contains(active)
-    if (!typingElsewhere && !active?.closest('[role="dialog"], [role="menu"]')) card.current?.focus({ preventScroll: true })
-  }, [])
 
   // 卡片换上来的地方原来是“停止”，客户想点停止时会正好点在“允许一次”上。
   function decide(action: () => void) {
-    if (!busy && performance.now() - shownAt.current >= guardMilliseconds) action()
+    if (!busy && isReady()) action()
   }
 
   return (
@@ -118,13 +108,7 @@ export function ApprovalCard({ approval, providerName, providerLogo, busy, onOpe
       statementTitle={statement?.text}
       danger={view.danger}
       incomplete={incomplete}
-      heading={approval.subagent && (
-        <div className="conversation-prompt-owner">
-          <span><ProviderLogo name={providerLogo} size={15} /></span>
-          <span className="xm-spacer"><b>{providerName} 子智能体</b>{flattenStatement(approval.subagent.taskSummary || approval.subagent.displayName)}</span>
-          <small>{approval.queuePosition} / {approval.queueTotal}</small>
-        </div>
-      )}
+      heading={approval.subagent && <PromptOwner name={`${providerName} 子智能体`} logo={providerLogo} task={flattenStatement(approval.subagent.taskSummary || approval.subagent.displayName)} position={approval.queuePosition} total={approval.queueTotal} />}
       folder={approval.folderName ? { name: flattenStatement(approval.folderName), hint: approval.folderHoverLabel, onOpen: onOpenFolder } : undefined}
       denyLabel="拒绝"
       allowLabel="允许一次"

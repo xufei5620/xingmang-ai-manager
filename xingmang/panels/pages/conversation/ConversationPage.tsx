@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatConversationDetail, ChatErrorCode, ChatPlanDecision } from '../../../core/chat-contract'
 import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
@@ -10,6 +10,9 @@ import { ConversationFrame, type ConversationHeader } from './ConversationFrame'
 import { ClockContext } from './elapsed'
 import type { FileDiff } from './FileChanges'
 import { findLast } from './find-last'
+import { writeLateAnswer, type QuestionResponse } from './question-draft'
+import type { QuestionLogEntry } from './question-log'
+import { QuestionCard } from './QuestionCard'
 import type { NoticeActionId } from './stop-notice'
 import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './Transcript'
 import { groupTurns } from './transcript'
@@ -31,7 +34,7 @@ export interface OutgoingMessage {
     | { kind: 'blocked'; code: ChatErrorCode; customerMessage?: string }
 }
 
-export interface ConversationPageActions extends Omit<TranscriptActions, 'onNoticeAction' | 'onOpenFolder'> {
+export interface ConversationPageActions extends Omit<TranscriptActions, 'onNoticeAction' | 'onOpenFolder' | 'onReopenQuestion'> {
   /** “更换模型”由页面自己打开模型菜单，不会传出来。 */
   onNoticeAction(action: Exclude<NoticeActionId, 'change-model'>, turnId: string | undefined): void
   onResend(): void
@@ -39,6 +42,9 @@ export interface ConversationPageActions extends Omit<TranscriptActions, 'onNoti
   onLoadEarlier(): void
   onApproval(requestId: string, decision: 'allow-once' | 'deny'): void
   onPlanDecision(requestId: string, decision: ChatPlanDecision): void
+  onQuestion(requestId: string, response: QuestionResponse): void
+  /** 跳过、过期以后补答的，当一句新的话发出去。工具收下以后把那条提问记成已经补过。 */
+  onLateAnswer(text: string, requestId: string): void
   /** 没给的不显示，不留着点了没反应。 */
   onOpenFolder?(): void
   onNewConversation?(): void
@@ -56,6 +62,8 @@ export interface ConversationPageProps extends StopProgress {
   compacting?: boolean
   /** 正在交上去的那一条批准。这时再点不算。 */
   answeringRequestId?: string
+  /** 问过客户什么、怎么答的，见 question-log.ts。 */
+  questionLog?: ReadonlyArray<QuestionLogEntry>
   diffs: Readonly<Record<string, FileDiff>>
   isSystemOpenable(relativePath: string): boolean
   actions: ConversationPageActions
@@ -118,7 +126,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, onResend, on
 }
 
 /** 动作每次都是新的函数时，几十轮对话会跟着全部重画。这里给一份从头到尾不变的，点的时候再去取最新的。 */
-function useStableActions(actions: ConversationPageActions, openModelMenu: () => void): TranscriptActions {
+function useStableActions(actions: ConversationPageActions, openModelMenu: () => void, onReopenQuestion: (requestId: string) => void): TranscriptActions {
   const latest = useRef({ actions, openModelMenu })
   useEffect(() => {
     latest.current = { actions, openModelMenu }
@@ -130,14 +138,24 @@ function useStableActions(actions: ConversationPageActions, openModelMenu: () =>
     onRequestDiff: (changeId) => latest.current.actions.onRequestDiff(changeId),
     onOpenFile: (changeId) => latest.current.actions.onOpenFile(changeId),
     onRevealFile: (changeId) => latest.current.actions.onRevealFile(changeId),
+    onReopenQuestion,
     onOpenFolder: canOpenFolder ? () => latest.current.actions.onOpenFolder?.() : undefined,
     onNoticeAction: (action, turnId) => action === 'change-model' ? latest.current.openModelMenu() : latest.current.actions.onNoticeAction(action, turnId),
-  }), [canOpenFolder])
+  }), [canOpenFolder, onReopenQuestion])
+}
+
+const waitingKinds = { permission: 'approval', plan: 'plan', question: 'question' } as const
+
+function groupQuestions(log: ReadonlyArray<QuestionLogEntry> = []): ReadonlyMap<string, ReadonlyArray<QuestionLogEntry>> {
+  const groups = new Map<string, QuestionLogEntry[]>()
+  for (const entry of log) groups.set(entry.turnId, [...groups.get(entry.turnId) ?? [], entry])
+  return groups
 }
 
 export function ConversationPage(props: ConversationPageProps) {
   const { state, composer, outgoing, actions, earlier, rechargedBalanceLabel, installPercent } = props
   const [menu, setMenu] = useState<ConversationComposerMenu | null>(null)
+  const [reopenedId, setReopenedId] = useState<string>()
   const view = useRef<HTMLDivElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const detail = state.status === 'ready' ? state.detail : undefined
@@ -146,13 +164,15 @@ export function ConversationPage(props: ConversationPageProps) {
   const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
   const identity = { providerName: provider.name, providerLogo: provider.logo, modelName }
   const request = detail?.pendingRequest ?? undefined
-  const prompt = request?.kind === 'permission' || request?.kind === 'plan' ? request : undefined
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
+  // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。
+  const reopened = running || request ? undefined : props.questionLog?.find(({ requestId, settled }) => requestId === reopenedId && !settled)
+  const questionsByTurn = useMemo(() => groupQuestions(props.questionLog), [props.questionLog])
   const usage = detail?.contextUsage
   const { lastStopReason, lastStopHasProgress } = detail ?? {}
   const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress }), [lastStopReason, lastStopHasProgress])
-  const stable = useStableActions(actions, () => setMenu('model'))
+  const stable = useStableActions(actions, () => setMenu('model'), setReopenedId)
   const hasEarlier = Boolean(detail?.historyPagination?.hasEarlier)
   const sentCount = (findLast(detail?.messages ?? [], ({ role }) => role === 'user')?.messageId ?? '') + (outgoing ? `:${outgoing.text}` : '')
   const { away, jumpToLatest } = useTranscriptScroll({
@@ -163,7 +183,7 @@ export function ConversationPage(props: ConversationPageProps) {
   })
 
   // 批准完、计划要接着改时，光标回到输入框；客户已经点到别处去了就不抢。
-  const promptId = prompt?.requestId
+  const promptId = request?.requestId ?? reopened?.requestId
   const previousPromptId = useRef(promptId)
   useEffect(() => {
     if (previousPromptId.current !== undefined && promptId === undefined && (document.activeElement === null || document.activeElement === document.body)) textarea.current?.focus({ preventScroll: true })
@@ -172,12 +192,31 @@ export function ConversationPage(props: ConversationPageProps) {
 
   const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
   const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
-  const footer = !detail ? undefined
-    : prompt?.kind === 'permission'
-      ? <ApprovalCard key={prompt.requestId} approval={prompt.approval} {...identity} busy={busy} onOpenFolder={actions.onOpenFolder} onStop={composer.onStop} onDeny={() => actions.onApproval(prompt.requestId, 'deny')} onAllow={() => actions.onApproval(prompt.requestId, 'allow-once')} />
-      : prompt?.kind === 'plan'
-        ? <PlanCard key={prompt.requestId} folder={folder} busy={busy} onStop={composer.onStop} onRefine={() => actions.onPlanDecision(prompt.requestId, 'continue-refining')} onExecute={() => actions.onPlanDecision(prompt.requestId, 'start-execution')} />
-        : <ConversationComposer {...composer} running={running} stopping={stopping} textareaRef={textarea} menu={menu} onMenuChange={setMenu} usageExcludesSubagents={usage?.status === 'known' && Boolean(usage.excludesSubagents)} />
+
+  function drawFooter(): ReactNode {
+    if (!detail) return undefined
+    if (request?.kind === 'permission') return <ApprovalCard key={request.requestId} approval={request.approval} {...identity} busy={busy} onOpenFolder={actions.onOpenFolder} onStop={composer.onStop} onDeny={() => actions.onApproval(request.requestId, 'deny')} onAllow={() => actions.onApproval(request.requestId, 'allow-once')} />
+    if (request?.kind === 'plan') return <PlanCard key={request.requestId} folder={folder} busy={busy} onStop={composer.onStop} onRefine={() => actions.onPlanDecision(request.requestId, 'continue-refining')} onExecute={() => actions.onPlanDecision(request.requestId, 'start-execution')} />
+    if (request?.kind === 'question') return <QuestionCard key={request.requestId} questions={request.questions} providerName={provider.name} resumes={request.replyAsMessage} busy={busy} onStop={composer.onStop} onSubmit={(response) => actions.onQuestion(request.requestId, response)} />
+    if (reopened) {
+      const { requestId, questions } = reopened
+      return (
+        <QuestionCard
+          key={`late:${requestId}`}
+          mode="late"
+          questions={questions}
+          providerName={provider.name}
+          onStop={composer.onStop}
+          onCancel={() => setReopenedId(undefined)}
+          onSubmit={(response) => {
+            setReopenedId(undefined)
+            actions.onLateAnswer(writeLateAnswer(questions, response), requestId)
+          }}
+        />
+      )
+    }
+    return <ConversationComposer {...composer} running={running} stopping={stopping} textareaRef={textarea} menu={menu} onMenuChange={setMenu} usageExcludesSubagents={usage?.status === 'known' && Boolean(usage.excludesSubagents)} />
+  }
 
   return (
     <ClockContext value={props.now ?? Date.now}>
@@ -185,7 +224,7 @@ export function ConversationPage(props: ConversationPageProps) {
         header={props.header}
         viewRef={view}
         actions={<>{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
-        footer={footer}
+        footer={drawFooter()}
         floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}
       >
         {state.status === 'loading' && <Skeleton />}
@@ -200,11 +239,13 @@ export function ConversationPage(props: ConversationPageProps) {
               turnId={turnId}
               messages={messages}
               {...identity}
-              active={detail.activeTurnId === turnId && (running || prompt !== undefined)}
+              active={detail.activeTurnId === turnId && (running || request !== undefined)}
               latest={latest}
               lastStop={latest ? lastStop : undefined}
-              waiting={prompt?.turnId !== turnId ? undefined : prompt.kind === 'plan' ? 'plan' : 'approval'}
-              planMarkdown={prompt?.kind === 'plan' && prompt.turnId === turnId ? prompt.planMarkdown : undefined}
+              waiting={request?.turnId !== turnId ? undefined : waitingKinds[request.kind]}
+              planMarkdown={request?.kind === 'plan' && request.turnId === turnId ? request.planMarkdown : undefined}
+              questions={questionsByTurn.get(turnId)}
+              reopenedQuestionId={reopened?.turnId === turnId ? reopened.requestId : undefined}
               rechargedBalanceLabel={latest ? rechargedBalanceLabel : undefined}
               installPercent={latest ? installPercent : undefined}
               diffs={props.diffs}

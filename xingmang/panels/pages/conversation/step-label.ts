@@ -48,7 +48,9 @@ export function labelForStep(step: StepItem): string {
     if (step.activities[0]?.subagent) return `子智能体请求${verb}${rest}，未获批准`
     return `已拒绝${verb}${rest}`
   }
-  return `已${verb}${rest}`
+  // 分不出类别的，和星芒自己做的（例如建文件夹），主程序会写好一句中文；“已完成其他操作”等于没说。
+  const own = step.activities.length === 1 && (step.kind === 'other' || step.kind === 'list-directory') ? flattenStatement(step.activities[0]?.label ?? '') : ''
+  return own.startsWith('已') ? own : `已${verb}${rest}`
 }
 
 /** 名字右边的浅灰小字。某一步没成，AI 多半会自己换办法，所以不用红色。 */

@@ -64,9 +64,11 @@ export function useTranscriptScroll({ view, firstTurnId, sentKey, onNearTop }: T
     }
     function onScroll() {
       if (!element) return
-      const close = distanceToBottom(element) <= followDistance
-      if (close) following.current = true
+      // 往上翻是一点点动起来的，头几下离底部还很近；这时候还跟着的话，新内容一来就把客户拽回底部。
+      const distance = distanceToBottom(element)
+      if (distance <= 1) following.current = true
       else if (element.scrollTop < lastTop) following.current = false
+      else if (distance <= followDistance) following.current = true
       lastTop = element.scrollTop
       check()
     }
