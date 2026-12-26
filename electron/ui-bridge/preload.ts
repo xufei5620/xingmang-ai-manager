@@ -183,6 +183,14 @@ const uiDomainMethods = {
   skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
+  canvas: [
+    'getOverview', 'listProjects', 'createProject', 'openProject', 'saveProject', 'renameProject', 'duplicateProject',
+    'deleteProject', 'restoreProject', 'listClassicProjects', 'importClassicProject', 'listAssets', 'getAssetImage',
+    'importPictures', 'importPictureBytes', 'exportPictures', 'removeAsset', 'restoreAsset', 'getGenerationOptions',
+    'listTurns', 'generateImages', 'editImage', 'generateKit', 'stopTurn', 'checkOutput', 'cropPicture',
+    'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate', 'saveTemplate', 'deleteTemplate', 'listPrompts',
+    'savePrompt', 'setPromptFavorite', 'deletePrompt', 'planPictures',
+  ],
 
   // 智能编程（coding）
 

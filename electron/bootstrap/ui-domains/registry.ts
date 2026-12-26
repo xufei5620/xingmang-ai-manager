@@ -51,6 +51,7 @@ export { createWorksRuntime as works } from './works'
 export { createSkillsRuntime as skills } from './skills'
 
 // 画布（canvas）
+export { createCanvasRuntime as canvas } from './canvas'
 
 // 智能编程（coding）
 

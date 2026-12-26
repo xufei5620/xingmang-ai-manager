@@ -49,6 +49,7 @@ export { invitePage } from './InvitePage'
 export { skillsPage } from './SkillsPage'
 
 // 画布（canvas）
+export { canvasPage } from './CanvasPage'
 
 // 智能编程（coding）
 

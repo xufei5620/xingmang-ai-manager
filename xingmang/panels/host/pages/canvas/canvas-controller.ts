@@ -1,0 +1,891 @@
+import type {
+  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
+} from '../../../../core/canvas-contract'
+import type { UiResult } from '../../../../core/common'
+import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
+import { boardFullText, maximumNodes, type Point } from '../../../pages/canvas/board/board-model'
+import { maximumPrompt } from '../../../pages/canvas/generation-options'
+import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
+import type { ToastMessage } from '../../../ui/Toast'
+import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
+import {
+  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
+} from './canvas-mapping'
+import { createCanvasPictures } from './canvas-pictures'
+
+const pageSize = 60
+const maximumListed = 1_000
+const maximumReferences = 4
+const maximumPictureBytes = 64 * 1024 * 1024
+const keptSessions = 12
+
+type TurnPlace = Exclude<CanvasTurnPlace, 'board'>
+type PaidResult = Promise<UiResult<CanvasTurn, string>>
+interface PaidTicket { readonly clientRequestId: string; readonly startNew?: true }
+
+export interface EditState {
+  readonly rootId?: string
+  readonly currentId?: string
+  readonly tool: EditTool
+  readonly local: readonly LocalVersion[]
+  readonly cutout: { readonly running: boolean; readonly problem?: string }
+  readonly cropping?: boolean
+}
+
+export interface UpscaleState {
+  readonly assetId?: string
+  /** `assetId` 这一张放大好的样子，宽高是做出来的，不是按倍数算的。 */
+  readonly enlarged?: Pick<CanvasAssetSummary, 'assetId' | 'width' | 'height'>
+  readonly running: boolean
+  readonly problem?: string
+}
+
+export interface CanvasViewState {
+  readonly section: CanvasSection
+  readonly overview?: CanvasOverview
+  /** 连开头都没读出来，整页只给一句话和重试。 */
+  readonly problem?: string
+  readonly online: boolean
+  readonly projects: readonly CanvasProjectSummary[]
+  readonly classic: readonly CanvasClassicProjectSummary[]
+  /** 正在抄的那一张旧画布。 */
+  readonly importingClassicId?: string
+  readonly board?: BoardSnapshot
+  readonly options: CanvasGenerationOptions
+  readonly selections: CanvasSelections
+  /** 正在登记一次会扣费的生成，这时再点不算。 */
+  readonly submitting: boolean
+  /** 上一次的结果还没查清又点了生成：先问客户要不要再花一次钱。 */
+  readonly unresolved: boolean
+  readonly turns: Readonly<Record<TurnPlace, readonly CanvasTurn[]>>
+  readonly prompt: string
+  readonly references: readonly CanvasAssetSummary[]
+  readonly assets: readonly CanvasAssetSummary[]
+  /** 后面还有，写着从哪一张接着读。 */
+  readonly assetsCursor?: string
+  readonly openAssetId?: string
+  readonly edit: EditState
+  readonly kit: KitPictures
+  readonly upscale: UpscaleState
+  readonly templates: readonly CanvasTemplateSummary[]
+}
+
+export interface CanvasControllerOptions {
+  notify(message: ToastMessage): void
+}
+
+const noOptions: CanvasGenerationOptions = { image: [], video: [] }
+const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false } }
+
+function startState(): CanvasViewState {
+  return {
+    section: 'all', online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false, unresolved: false,
+    turns: { image: [], edit: [], kit: [] }, prompt: '', references: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [],
+  }
+}
+
+/** 自动存盘不叫列表重读，封面跟着手上的内容走。 */
+function withCover(projects: readonly CanvasProjectSummary[], { projectId, history }: BoardSnapshot): readonly CanvasProjectSummary[] {
+  const coverAssetId = history.present.nodes.filter(({ kind, assetId, state }) => kind === 'image' && assetId !== undefined && state === undefined).at(-1)?.assetId
+  if (!projects.some((project) => project.projectId === projectId && project.coverAssetId !== coverAssetId)) return projects
+  return projects.map((project) => project.projectId === projectId ? { ...project, coverAssetId } : project)
+}
+
+function describeSkipped(count: number, reason: string): string {
+  return `有 ${count} 张没有加进来。${reason}`
+}
+
+function describeLeft(count: number): string | undefined {
+  return count > 0 ? `画布放满了，还有 ${count} 张没有放上来，在「我的素材」里能找到。` : undefined
+}
+
+function isFull(board: BoardSession): boolean {
+  return board.read().history.present.nodes.length >= maximumNodes
+}
+
+function only(assetId: string | undefined): string[] {
+  return assetId === undefined ? [] : [assetId]
+}
+
+/** 收下挑好的图片。有几张没用上时，交回一句话告诉客户。 */
+type AcceptPictures = (assets: readonly CanvasAssetSummary[]) => string | undefined | void
+
+export type CanvasController = ReturnType<typeof createCanvasController>
+
+/** 画布页面的数据和动作。界面只管画和点，真正的活全在主进程。 */
+export function createCanvasController({ notify }: CanvasControllerOptions) {
+  let state = startState()
+  let api: CanvasApi | undefined
+  let session: BoardSession | undefined
+  let opening = 0
+  let assetReads = 0
+  let readingMore = false
+  /** 客户点了「重新生成」才走的那一次。 */
+  let payAgain: (() => void) | undefined
+  const sessions = new Map<string, BoardSession>()
+  const listeners = new Set<() => void>()
+  /** 改图没成要重做时，涂的位置只有这里还记着。 */
+  const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
+
+  function set(change: Partial<CanvasViewState>): void {
+    state = { ...state, ...change }
+    for (const listener of listeners) listener()
+  }
+
+  function requireApi(): CanvasApi {
+    if (!api) throw new Error('画布接口还没有接上')
+    return api
+  }
+
+  function refuse(error: { readonly code: string; readonly customerMessage: string }): void {
+    // 自己关掉选文件的窗口，不用提示。
+    if (error.code !== 'CANCELLED') notify({ text: error.customerMessage })
+  }
+
+  const pictures = createCanvasPictures(async (assetId, size) => {
+    const result = await ask(() => requireApi().getAssetImage({ assetId, size }))
+    return result.ok ? result.data : null
+  }, () => set({}))
+  const picture: PictureUrl = (assetId, size = 'thumbnail') => pictures.get(assetId, size)?.dataUrl
+
+  // ---- 读 ----
+
+  /** 接口换了一份（续期、换账号）以后才回来的，不写进去。 */
+  async function load<T>(work: (current: CanvasApi) => Promise<UiResult<T, string>>, accept: (data: T) => void, quiet = false): Promise<boolean> {
+    const current = api
+    if (!current) return false
+    const result = await ask(() => work(current))
+    if (current !== api) return false
+    if (result.ok) accept(result.data)
+    else if (!quiet) refuse(result.error)
+    return result.ok
+  }
+
+  const loadProjects = () => load((current) => current.listProjects(), (projects) => set({ projects }))
+  const loadClassic = async () => state.overview?.features.classicImport === true && load((current) => current.listClassicProjects(), (classic) => set({ classic }), true)
+  const loadOptions = () => load((current) => current.getGenerationOptions(), (options) => set({ options, selections: settleSelections(options, state.options === noOptions ? undefined : state.selections) }), true)
+  const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
+
+  async function loadTurns(place: TurnPlace, fresh = false): Promise<void> {
+    // 重新对一遍时，手上原来那些可能漏了结果，用读回来的；开始读以后才变的不算。
+    const before = fresh ? state.turns[place] : []
+    await load((current) => current.listTurns({ place }), (loaded) => {
+      // 读的这会儿到的事件更新，不能被读回来的旧样子盖掉。
+      const turns = state.turns[place].filter((turn) => !before.includes(turn)).reduce(putTurn, loaded as readonly CanvasTurn[])
+      set({ turns: { ...state.turns, [place]: turns } })
+      if (place === 'kit' && !state.kit.productId) {
+        const [productId, styleId] = turns.at(-1)?.referenceAssetIds ?? []
+        if (productId) set({ kit: { productId, styleId } })
+      }
+    })
+  }
+
+  /** 从头读。翻到过第几张就还读到那么多，客户正看着的那一页不会突然缩回去。 */
+  async function loadAssets(): Promise<void> {
+    const ticket = assetReads += 1
+    const wanted = state.assets.length + (readingMore ? 1 : 0)
+    const assets: CanvasAssetSummary[] = []
+    let cursor: string | undefined
+    do {
+      const from = cursor
+      cursor = undefined
+      const loaded = await load((current) => current.listAssets({ limit: pageSize, ...(from ? { cursor: from } : {}) }), (page) => {
+        assets.push(...page.assets)
+        cursor = page.nextCursor
+      })
+      if (!loaded || ticket !== assetReads) return
+    } while (cursor !== undefined && assets.length < wanted)
+    set({ assets, assetsCursor: assets.length < maximumListed ? cursor : undefined })
+  }
+
+  async function loadMoreAssets(): Promise<void> {
+    const { assetsCursor: cursor } = state
+    if (cursor === undefined || readingMore) return
+    const ticket = assetReads += 1
+    readingMore = true
+    await load((current) => current.listAssets({ limit: pageSize, cursor }), (page) => {
+      if (ticket !== assetReads) return
+      const next = [...state.assets, ...page.assets]
+      set({ assets: next, assetsCursor: next.length < maximumListed ? page.nextCursor : undefined })
+    })
+    readingMore = false
+  }
+
+  async function start(fresh: boolean): Promise<void> {
+    const result = await ask(() => requireApi().getOverview())
+    if (!result.ok) return set({ problem: result.error.customerMessage })
+    set({ overview: result.data, problem: undefined })
+    await Promise.all([loadProjects(), loadClassic(), result.data.features.image ? loadOptions() : undefined])
+    if (fresh) await refreshTurns()
+  }
+
+  /** 眼前那张新画布一次都没存成过时，还不在 `sessions` 里，要存的时候不能漏了它。 */
+  function openBoards(): ReadonlySet<BoardSession> {
+    return new Set([...sessions.values(), ...(session ? [session] : [])])
+  }
+
+  /** 接口断过一次，中间的事件收不到，打开着的都重新对一遍。 */
+  async function refreshTurns(): Promise<void> {
+    await Promise.all([
+      ...(['image', 'edit', 'kit'] as const).filter((place) => state.turns[place].length > 0).map((place) => loadTurns(place, true)),
+      ...[...sessions].map(([projectId, board]) => {
+        const before = board.turns()
+        return load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), true)
+      }),
+    ])
+    for (const board of openBoards()) await board.flush()
+  }
+
+  // ---- 会扣费的 ----
+
+  /**
+   * 点一下只发一次：登记回来之前再点不算。上一次还没查清时不自己重发，弹窗问过客户才再发。
+   * 每次真的要发都新取一个编号；接口没回应时不知道发没发，只叫客户先看结果。
+   */
+  async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false): Promise<void> {
+    if (state.submitting || !api) return
+    set({ submitting: true })
+    const current = api
+    const result = await ask(() => run(current, { clientRequestId: crypto.randomUUID(), ...(startNew ? { startNew: true as const } : {}) }))
+    set({ submitting: false })
+    if (result.ok) return accept(result.data)
+    if (result.error.code === 'PREVIOUS_UNRESOLVED') {
+      payAgain = () => void pay(run, accept, true)
+      return set({ unresolved: true })
+    }
+    if (result.error.code === 'NO_ANSWER') {
+      notify({ text: '没有得到回应，可能已经提交。请先看看有没有出图，不要马上重做。' })
+      return refreshTurns()
+    }
+    refuse(result.error)
+  }
+
+  /** 客户在弹窗里选好了。选「先不生成」、关掉弹窗都不发。 */
+  function answerUnresolved(startNew: boolean): void {
+    const again = payAgain
+    payAgain = undefined
+    set({ unresolved: false })
+    if (startNew) again?.()
+  }
+
+  function choose(task: 'image' | 'edit' | 'mask') {
+    const choice = resolveChoice(state.options.image, task, state.selections[task])
+    if (!choice) notify({ text: '现在没有能用的模型，请稍后再试。' })
+    return choice
+  }
+
+  function acceptTurn(place: TurnPlace) {
+    return (turn: CanvasTurn) => {
+      // 出图可能比这句回话先到，先到的更新。
+      if (!state.turns[place].some(({ turnId }) => turnId === turn.turnId)) set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })
+    }
+  }
+
+  /** 照着原来那一轮再做，型号、比例、参考图都不变。 */
+  function repeat(turn: CanvasTurn, count: number, retryOutputId: string | undefined) {
+    return (current: CanvasApi, ticket: PaidTicket): PaidResult => current.generateImages({
+      ...ticket, prompt: turn.prompt, modelId: turn.modelId, count, referenceAssetIds: turn.referenceAssetIds,
+      ...(turn.projectId ? { projectId: turn.projectId } : {}), ...(turn.ratio ? { ratio: turn.ratio } : {}), ...(turn.resolution ? { resolution: turn.resolution } : {}), ...(retryOutputId ? { retryOutputId } : {}),
+    })
+  }
+
+  // ---- 画布 ----
+
+  function openSession(next: BoardSession): void {
+    session = next
+    set({ section: 'board', board: next.read() })
+  }
+
+  function createSession(opened?: Parameters<typeof createBoardSession>[1]): BoardSession {
+    const created: BoardSession = createBoardSession({
+      api: requireApi,
+      changed() {
+        const { projectId } = created.read()
+        if (projectId && !sessions.has(projectId)) remember(projectId, created)
+        set({ ...(session === created ? { board: created.read() } : {}), projects: withCover(state.projects, created.read()) })
+      },
+      full: () => notify({ text: boardFullText }),
+      pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),
+    }, opened)
+    if (opened) remember(opened.projectId, created)
+    return created
+  }
+
+  function remember(projectId: string, board: BoardSession): void {
+    sessions.delete(projectId)
+    sessions.set(projectId, board)
+    for (const [oldId, old] of sessions) {
+      if (sessions.size <= keptSessions) break
+      if (old === session || old === board) continue
+      void old.flush()
+      sessions.delete(oldId)
+    }
+  }
+
+  async function openBoard(id: string): Promise<boolean> {
+    const known = sessions.get(id)
+    if (known && known.read().saveProblem !== 'changed-elsewhere') {
+      openSession(known)
+      return true
+    }
+    opening += 1
+    const ticket = opening
+    const opened = await load((current) => current.openProject({ projectId: id }), (project) => {
+      if (ticket !== opening) return
+      known?.close()
+      const board = createSession(project)
+      openSession(board)
+      if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
+      void load((current) => current.listTurns({ place: 'board', projectId: id }), (turns) => board.applyTurns(turns, []), true)
+    })
+    return opened && ticket === opening
+  }
+
+  async function importClassic(classicId: string): Promise<void> {
+    if (state.importingClassicId !== undefined) return
+    set({ importingClassicId: classicId })
+    let projectId: string | undefined
+    await load((current) => current.importClassicProject({ classicId }), ({ project, skippedNodes, missingAssets }) => {
+      projectId = project.projectId
+      const left = [skippedNodes ? `${skippedNodes} 项新画布还不支持，没有带过来` : '', missingAssets ? `${missingAssets} 张图没有找到` : ''].filter(Boolean).join('，')
+      notify({ text: left ? `已导入，${left}` : '已导入，旧的没有改动' })
+    })
+    set({ importingClassicId: undefined })
+    if (!projectId) return
+    void loadClassic()
+    // 导入要一会儿，客户已经去了别的页面就不把画面抢过来。
+    if (state.section === 'all') await openBoard(projectId)
+  }
+
+  /** 从别的页面送图过来：放到正开着的、或者最近一张画布上，都没有就新建。 */
+  async function addToBoard(assetIds: readonly string[]): Promise<void> {
+    if (assetIds.length === 0) return
+    if (!session) {
+      const recent = state.projects.find(({ problem }) => problem === undefined)
+      if (!recent || !await openBoard(recent.projectId)) newBoard()
+    }
+    if (!session) return
+    if (isFull(session)) return notify({ text: boardFullText })
+    const left = session.place({
+      pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId })), center: besideContent(session.read().history.present, assetIds.length),
+    })
+    openSession(session)
+    tell(describeLeft(left))
+  }
+
+  function titleOf(assetId: string): string | undefined {
+    return state.assets.find((asset) => asset.assetId === assetId)?.title
+  }
+
+  function newBoard(): void {
+    opening += 1
+    openSession(createSession())
+  }
+
+  /** 提示一次只看得见一条，几件事要说就合成一条。 */
+  function tell(...texts: readonly (string | undefined | void)[]): void {
+    const text = texts.filter(Boolean).join('')
+    if (text) notify({ text })
+  }
+
+  async function importTo(accept: AcceptPictures, multiple: boolean): Promise<void> {
+    await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped }) => {
+      const left = accept(added)
+      tell(skipped > 0 ? describeSkipped(skipped, '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。') : undefined, left)
+    })
+  }
+
+  async function importFiles(files: readonly File[], accept: AcceptPictures): Promise<void> {
+    const usable = files.filter(({ size }) => size > 0 && size <= maximumPictureBytes)
+    const added: CanvasAssetSummary[] = []
+    let refused = usable.length < files.length ? '图片太大了，请换一张 64 MB 以内的。' : undefined
+    for (const file of usable) {
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const result = await ask(() => requireApi().importPictureBytes({ name: file.name.slice(0, 200) || '图片', bytes }))
+      if (result.ok) added.push(result.data)
+      else refused = result.error.customerMessage
+    }
+    if (added.length === 0) return tell(refused)
+    const left = accept(added)
+    tell(refused && describeSkipped(files.length - added.length, refused), left)
+  }
+
+  async function download(assetIds: readonly string[]): Promise<void> {
+    if (assetIds.length === 0) return
+    await load((current) => current.exportPictures({ assetIds: [...new Set(assetIds)].slice(0, 100) }), ({ saved, failed }) => notify({
+      text: failed > 0 ? `已保存 ${saved} 张，还有 ${failed} 张没有存成` : saved > 1 ? `已保存 ${saved} 张图片` : '已保存',
+    }))
+  }
+
+  const board = {
+    create: newBoard,
+    open: (id: string) => void openBoard(id),
+    importClassic,
+    update: (change: Parameters<BoardSession['update']>[0]) => session?.update(change),
+    setPrompt: (prompt: string) => session?.setPrompt(prompt),
+    async rename(name: string) {
+      const problem = await session?.rename(name.trim())
+      if (problem) notify({ text: problem })
+    },
+    async retrySave() {
+      const current = session
+      if (!current) return
+      const { projectId, saveProblem } = current.read()
+      if (saveProblem === 'changed-elsewhere' && projectId) await openBoard(projectId)
+      else await current.save()
+    },
+    async duplicate() {
+      const projectId = await session?.save()
+      if (projectId) await load((current) => current.duplicateProject({ projectId }), (project) => void openBoard(project.projectId))
+    },
+    async saveTemplate() {
+      const current = session
+      if (!current || current.isEmpty()) return notify({ text: '先在画布里放点内容，再保存为模板。' })
+      const projectId = await current.save()
+      if (projectId) await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
+      if (state.section === 'templates') await loadTemplates()
+    },
+    async remove() {
+      const current = session
+      if (!current) return
+      // 先存完再删，点「撤销」拿回来的才是全的。
+      if (current.isEmpty()) current.close()
+      else await current.save()
+      const { projectId } = current.read()
+      if (!projectId) {
+        if (session === current) session = undefined
+        set({ section: 'all', board: session?.read() })
+        // 一次都没存上，盘上没有它：东西还在手里，撤销就是重新打开。
+        if (!current.isEmpty()) notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => openSession(current) })
+        return
+      }
+      await load((latest) => latest.deleteProject({ projectId }), () => {
+        current.close()
+        sessions.delete(projectId)
+        if (session === current) session = undefined
+        set({ section: 'all', board: session?.read(), projects: state.projects.filter((project) => project.projectId !== projectId) })
+        void loadClassic()
+        notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void load((latest) => latest.restoreProject({ projectId }), () => {
+          void loadProjects()
+          void loadClassic()
+        }) })
+      })
+    },
+    async generate({ prompt, linkedTexts, task, referenceAssetIds, targetId, fromIds, center }: BoardGenerateRequest) {
+      const current = session
+      const words = [...linkedTexts, prompt].filter(Boolean).join('\n')
+      if (!current || state.submitting) return
+      if (!words) return notify({ text: '先写一句想要什么样的图。' })
+      if (words.length > maximumPrompt) return notify({ text: `描述太长了，连着的文字和这里写的合起来最多 ${maximumPrompt} 字。` })
+      const choice = choose(task === 'image' ? 'image' : 'edit')
+      if (!choice) return
+      // 选中的那一格还没查清：带上它，主进程会先问客户要不要再花一次钱。新图放在旁边，那一格留着接着查。
+      const target = current.read().history.present.nodes.find(({ id }) => id === targetId)
+      const retryOutputId = target?.state === 'unconfirmed' ? current.findTurn(target.id)?.outputId : undefined
+      if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
+      await pay(
+        // 先存画布也算在「正在提交」里：存得慢的时候再点一下，不能变成两次。
+        async (latest, ticket) => {
+          const projectId = await current.save()
+          if (!projectId) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '画布没有存上，先不生成。请看看硬盘空间，再试一次。', retryable: true } }
+          return latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
+        },
+        (turn) => tell(describeLeft(current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio))),
+      )
+    },
+    async retryNode(nodeId: string) {
+      const current = session
+      const found = current?.findTurn(nodeId)
+      if (!current || !found) return notify({ text: '没有找到上次的描述，请重新写一句再生成。' })
+      await pay(repeat(found.turn, 1, found.outputId), (turn) => current.retryNode(nodeId, turn))
+    },
+    async checkNode(nodeId: string) {
+      const current = session
+      const found = current?.findTurn(nodeId)
+      const projectId = current?.read().projectId
+      if (!current || !found || !projectId) return notify({ text: '没有找到这一次生成。' })
+      await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId }), (turn) => {
+        current.applyTurn(turn)
+        tellIfUnresolved(turn, found.outputId)
+      })
+    },
+    async importPictures(files: readonly File[] | undefined, center: Point) {
+      const current = session
+      if (!current) return
+      // 先看还有没有地方，不叫客户白挑一遍文件。
+      if (isFull(current)) return notify({ text: boardFullText })
+      const accept: AcceptPictures = (assets) => describeLeft(current.place({ pictures: assets.map(({ assetId, title, width, height }) => ({ id: crypto.randomUUID(), title, assetId, ratio: `${width}:${height}` })), center }))
+      if (!files) return importTo(accept, true)
+      const images = files.filter(({ type }) => type.startsWith('image/'))
+      if (images.length < files.length) notify({ text: '画布里现在只能放图片。' })
+      if (images.length > 0) await importFiles(images, accept)
+    },
+    async exportPictures(nodeIds: readonly string[]) {
+      const wanted = new Set(nodeIds)
+      const assetIds = session?.read().history.present.nodes.flatMap(({ id, kind, assetId }) => kind === 'image' && assetId !== undefined && (wanted.size === 0 || wanted.has(id)) ? [assetId] : []) ?? []
+      if (assetIds.length === 0) return notify({ text: '这里面还没有可以导出的图片。' })
+      if (new Set(assetIds).size > 100) notify({ text: '一次最多导出 100 张，先导出前 100 张。' })
+      await download(assetIds)
+    },
+  }
+
+  function tellIfUnresolved(turn: CanvasTurn, outputId: string): void {
+    const output = turn.outputs.find((item) => item.outputId === outputId)
+    if (output?.status === 'unconfirmed' || output?.status === 'unsaved') notify({ text: output.customerMessage ?? '还没有查到结果，稍后再查一次，不会再扣费。' })
+  }
+
+  // ---- 生成图片 ----
+
+  function assetOf(place: TurnPlace, outputId: string): string | undefined {
+    return findOutput(state.turns[place], outputId)?.output.assetId
+  }
+
+  function turnActions(place: TurnPlace) {
+    return {
+      stop: (turnId: string) => load((current) => current.stopTurn({ turnId }), (turn) => set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })),
+      check: (turnId: string, outputId: string) => load((current) => current.checkOutput({ turnId, outputId }), (turn) => {
+        set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })
+        tellIfUnresolved(turn, outputId)
+      }),
+    }
+  }
+
+  const image = {
+    ...turnActions('image'),
+    setPrompt: (prompt: string) => set({ prompt }),
+    addReference: () => importTo((added) => {
+      const references = [...state.references, ...added]
+      set({ references: references.slice(0, maximumReferences) })
+      return references.length > maximumReferences ? `参考图最多放 ${maximumReferences} 张。` : undefined
+    }, true),
+    removeReference: (assetId: string) => set({ references: state.references.filter((asset) => asset.assetId !== assetId) }),
+    async submit() {
+      const prompt = state.prompt.trim()
+      const choice = prompt ? choose('image') : null
+      if (!choice) return
+      const { references } = state
+      await pay(
+        (current, ticket) => current.generateImages({ ...ticket, ...choice, prompt, referenceAssetIds: references.map(({ assetId }) => assetId) }),
+        (turn) => {
+          acceptTurn('image')(turn)
+          // 登记好了才清掉；没成的时候客户写的字还在。
+          set(state.prompt.trim() === prompt ? { prompt: '', references: [] } : {})
+        },
+      )
+    },
+    async regenerate(turnId: string) {
+      const turn = state.turns.image.find((item) => item.turnId === turnId)
+      if (turn) await pay(repeat(turn, turn.outputs.length, undefined), acceptTurn('image'))
+    },
+    async retry(turnId: string, outputId: string) {
+      const turn = state.turns.image.find((item) => item.turnId === turnId)
+      if (turn) await pay(repeat(turn, 1, outputId), acceptTurn('image'))
+    },
+    addToBoard: (outputId: string) => addToBoard(only(assetOf('image', outputId))),
+    edit: (outputId: string, tool: EditTool) => editAsset(assetOf('image', outputId), tool),
+    upscale: (outputId: string) => chooseUpscale(assetOf('image', outputId)),
+    download: (outputId: string) => download(only(assetOf('image', outputId))),
+  }
+
+  // ---- 修改图片 ----
+
+  function editAsset(assetId: string | undefined, tool: EditTool = 'mask'): void {
+    if (assetId === undefined) return
+    set({ section: 'edit', edit: { ...idleEdit, rootId: assetId, currentId: assetId, tool, local: state.edit.local, cropping: state.edit.cropping } })
+    void loadTurns('edit')
+    void pictures.load(assetId, 'preview').then((loaded) => {
+      if (loaded || state.edit.currentId !== assetId) return
+      notify({ text: '这张图片打不开，可能已经移走了。' })
+      set({ edit: { ...idleEdit, cropping: state.edit.cropping } })
+    })
+  }
+
+  function openVersion(currentId: string): void {
+    set({ edit: { ...state.edit, currentId, cutout: { running: state.edit.cutout.running } } })
+  }
+
+  function addLocalVersion(fromId: string, { assetId, createdAt, width, height }: CanvasAssetSummary, tool: LocalVersion['tool']): void {
+    const local = [...state.edit.local, { fromId, assetId, createdAt, tool, width, height }]
+    // 客户已经换到别的图了，就只记下来，不把画面抢过去。
+    set({ edit: { ...state.edit, local, ...(state.edit.currentId === fromId ? { currentId: assetId, tool } : {}) } })
+  }
+
+  let cutoutWork: { readonly workId: string; readonly fromId: string } | undefined
+  let upscaleWork: { readonly workId: string; readonly fromId: string } | undefined
+  /** 本机处理做得快时，做完的事件会比编号先到，先留着等编号来认。 */
+  const earlyWork = new Map<string, Extract<CanvasDomainEvent, { readonly type: 'local-work-finished' }>>()
+
+  async function submitEdit(assetId: string, request: EditRequest, retryOutputId?: string): Promise<void> {
+    if (request.tool === 'cutout') {
+      set({ edit: { ...state.edit, tool: 'cutout', cutout: { running: true } } })
+      const result = await ask(() => requireApi().cutoutPicture({ assetId }))
+      if (!result.ok) return set({ edit: { ...state.edit, cutout: { running: false, problem: result.error.customerMessage } } })
+      cutoutWork = { workId: result.data.workId, fromId: assetId }
+      return settleEarly(result.data.workId)
+    }
+    const choice = choose(request.tool === 'mask' ? 'mask' : 'edit')
+    if (!choice) return
+    const { ratio: _ratio, ...rest } = choice
+    const recipe = request.tool === 'background'
+      ? { tool: request.tool, prompt: request.prompt, ...(request.backgroundId ? { backgroundAssetId: request.backgroundId } : {}) }
+      : request
+    await pay(
+      (current, ticket) => current.editImage({ ...ticket, ...rest, assetId, recipe, ...(retryOutputId ? { count: 1, retryOutputId } : {}) }),
+      (turn) => {
+        editRequests.set(turn.turnId, { assetId, request })
+        set({ edit: { ...state.edit, tool: request.tool } })
+        acceptTurn('edit')(turn)
+        followEdit(turn)
+      },
+    )
+  }
+
+  /** 做好了第一张就换到它；客户中途换了别的图就不动。 */
+  function followEdit(turn: CanvasTurn): void {
+    const [fromId] = turn.referenceAssetIds
+    const done = turn.outputs.find(({ status }) => status === 'done')?.assetId
+    const settled = turn.outputs.every(({ status }) => status !== 'running' && status !== 'queued')
+    if (done !== undefined && settled && state.edit.currentId === fromId && editRequests.has(turn.turnId)) set({ edit: { ...state.edit, currentId: done } })
+  }
+
+  const edit = {
+    pick: () => importTo(([asset]) => { if (asset) editAsset(asset.assetId, state.edit.tool) }, false),
+    open: editAsset,
+    openVersion,
+    async submit(request: EditRequest) {
+      const { currentId } = state.edit
+      if (currentId) await submitEdit(currentId, request)
+    },
+    async retry(outputId: string) {
+      const found = findOutput(state.turns.edit, outputId)
+      const known = found && editRequests.get(found.turn.turnId)
+      if (!known) return notify({ text: '上次的设置没有留下来，请重新选好再生成。' })
+      await submitEdit(known.assetId, known.request, outputId)
+    },
+    async check(outputId: string) {
+      const found = findOutput(state.turns.edit, outputId)
+      if (found) await turnActions('edit').check(found.turn.turnId, outputId)
+    },
+    async stop() {
+      for (const { turnId, outputs } of state.turns.edit) if (outputs.some(({ status }) => status === 'running' || status === 'queued')) await turnActions('edit').stop(turnId)
+    },
+    async crop(box: CropBox) {
+      const { currentId, cropping } = state.edit
+      if (!currentId || cropping) return
+      set({ edit: { ...state.edit, cropping: true } })
+      await load((current) => current.cropPicture({ assetId: currentId, box }), (asset) => {
+        addLocalVersion(currentId, asset, 'crop')
+        // 提示停着的时候客户可能又往下改了，这时的「撤销」不能把后面做的也退掉。
+        notify({ text: '已裁剪', actionLabel: '撤销', onAction: () => { if (state.edit.currentId === asset.assetId) openVersion(currentId) } })
+      })
+      set({ edit: { ...state.edit, cropping: false } })
+    },
+    /** 回到裁剪以前的那一张，重新框一次。裁好的那版还留在版本里。 */
+    recrop() {
+      const { currentId, local } = state.edit
+      const from = local.find(({ assetId, tool }) => assetId === currentId && tool === 'crop')?.fromId
+      if (from !== undefined) openVersion(from)
+    },
+    /** 回到这一版是从哪张改出来的。新的一版还在，点一下又能回去。 */
+    undo() {
+      const { currentId, rootId, local } = state.edit
+      if (!currentId || currentId === rootId) return notify({ text: '已经是原图了' })
+      const from = local.find(({ assetId }) => assetId === currentId)?.fromId
+        ?? state.turns.edit.find(({ outputs }) => outputs.some(({ assetId }) => assetId === currentId))?.referenceAssetIds[0]
+      set({ edit: { ...state.edit, currentId: from ?? rootId } })
+    },
+    addToBoard: () => addToBoard(only(state.edit.currentId)),
+    download: () => download(only(state.edit.currentId)),
+  }
+
+  // ---- 商品套图 ----
+
+  function kitAsset(outputId: string): string | undefined {
+    return assetOf('kit', outputId)
+  }
+
+  function finishedKit(): string[] {
+    return [...latestKitOutputs(state.turns.kit, state.kit.productId).values()].flatMap(({ assetId }) => assetId ?? [])
+  }
+
+  const kit = {
+    pick: (slot: 'product' | 'style') => importTo(([asset]) => {
+      if (asset) set({ kit: { ...state.kit, [slot === 'product' ? 'productId' : 'styleId']: asset.assetId } })
+    }, false),
+    async generate(items: readonly KitItemId[]) {
+      const { productId, styleId } = state.kit
+      const choice = productId && items.length > 0 ? choose('edit') : null
+      if (!choice || !productId) return
+      await pay((current, ticket) => current.generateKit({
+        ...ticket, modelId: choice.modelId, productAssetId: productId, items, ...(choice.resolution ? { resolution: choice.resolution } : {}), ...(styleId && styleId !== productId ? { styleAssetId: styleId } : {}),
+      }), acceptTurn('kit'))
+    },
+    edit: (outputId: string) => editAsset(kitAsset(outputId)),
+    download: (outputId: string) => download(only(kitAsset(outputId))),
+    downloadAll: () => download(finishedKit()),
+    addToBoard: () => addToBoard(finishedKit()),
+    async check(outputId: string) {
+      const found = findOutput(state.turns.kit, outputId)
+      if (!found) return
+      await turnActions('kit').check(found.turn.turnId, outputId)
+      const assetId = kitAsset(outputId)
+      // 查到的是更早的一次，页面上摆的是后来那张，得说一声图在哪。
+      if (assetId !== undefined && !finishedKit().includes(assetId)) notify({ text: '找到了，这张图片在「我的素材」里' })
+    },
+  }
+
+  // ---- 高清放大 ----
+
+  function chooseUpscale(assetId: string | undefined): void {
+    if (assetId === undefined) return
+    set({ section: 'upscale', upscale: { assetId, running: state.upscale.running } })
+    void loadAssets()
+  }
+
+  const upscale = {
+    pick: () => importTo(([asset]) => { if (asset) chooseUpscale(asset.assetId) }, false),
+    choose: chooseUpscale,
+    async start(factor: 2 | 4) {
+      const { assetId, running } = state.upscale
+      if (!assetId || running) return
+      set({ upscale: { assetId, running: true } })
+      const result = await ask(() => requireApi().upscalePicture({ assetId, factor }))
+      if (!result.ok) return set({ upscale: { ...state.upscale, running: false, problem: result.error.customerMessage } })
+      upscaleWork = { workId: result.data.workId, fromId: assetId }
+      settleEarly(result.data.workId)
+    },
+  }
+
+  function settleEarly(workId: string): void {
+    const event = earlyWork.get(workId)
+    earlyWork.delete(workId)
+    if (event) finishLocalWork(event)
+  }
+
+  function finishLocalWork(event: Extract<CanvasDomainEvent, { readonly type: 'local-work-finished' }>): void {
+    const { workId, asset, customerMessage: problem = '没有处理好，请稍后再试。' } = event
+    if (cutoutWork?.workId === workId) {
+      const { fromId } = cutoutWork
+      cutoutWork = undefined
+      set({ edit: { ...state.edit, cutout: { running: false, ...(asset ? {} : { problem }) } } })
+      if (asset) addLocalVersion(fromId, asset, 'cutout')
+    } else if (upscaleWork?.workId === workId) {
+      // 放大到一半客户换了一张：图照样给他存，但不能摆到新选的这张旁边比。
+      const shown = state.upscale.assetId === upscaleWork.fromId
+      upscaleWork = undefined
+      set({ upscale: { ...state.upscale, running: false, ...(!shown ? {} : asset ? { enlarged: asset } : { problem }) } })
+      if (asset) void download([asset.assetId])
+      else if (!shown) notify({ text: problem })
+    } else {
+      earlyWork.set(workId, event)
+    }
+  }
+
+  // ---- 素材、模板 ----
+
+  const assets = {
+    open: (openAssetId: string | undefined) => set({ openAssetId }),
+    upload: () => importTo(() => undefined, true),
+    more: loadMoreAssets,
+    addToBoard: (assetId: string) => addToBoard([assetId]),
+    edit: (assetId: string) => editAsset(assetId),
+    download: (assetId: string) => download([assetId]),
+    async remove(assetId: string) {
+      const index = state.assets.findIndex((asset) => asset.assetId === assetId)
+      await load((current) => current.removeAsset({ assetId }), () => {
+        const left = state.assets.filter((asset) => asset.assetId !== assetId)
+        set({ assets: left, ...(state.openAssetId === assetId ? { openAssetId: left[Math.min(index, left.length - 1)]?.assetId } : {}) })
+        notify({ text: '已删除', actionLabel: '撤销', onAction: () => void load((current) => current.restoreAsset({ assetId }), () => void loadAssets()) })
+      })
+    },
+  }
+
+  const templates = {
+    use: (templateId: string) => load((current) => current.useTemplate({ templateId }), (project) => {
+      opening += 1
+      openSession(createSession(project))
+      void loadProjects()
+    }),
+    saveCurrent: board.saveTemplate,
+  }
+
+  // ---- 事件 ----
+
+  function handle(event: CanvasDomainEvent): void {
+    switch (event.type) {
+      case 'turn-changed': {
+        const { turn } = event
+        if (turn.place === 'board') {
+          if (turn.projectId) sessions.get(turn.projectId)?.applyTurn(turn)
+          return
+        }
+        set({ turns: { ...state.turns, [turn.place]: putTurn(state.turns[turn.place], turn) } })
+        if (turn.place === 'edit') followEdit(turn)
+        return
+      }
+      case 'projects-changed': return void loadProjects()
+      case 'assets-changed':
+        if (state.section === 'assets' || state.section === 'upscale') void loadAssets()
+        return
+      case 'local-work-finished': return finishLocalWork(event)
+      case 'folder-changed': {
+        pictures.retryMissing()
+        if (state.overview) set({ overview: { ...state.overview, folderReady: event.folderReady } })
+        if (event.folderReady) void start(true)
+      }
+    }
+  }
+
+  function open(section: CanvasSection): void {
+    // 点左栏的「新画布」会回到没存过的那一张。
+    if (section === 'board' && !session) return newBoard()
+    set({ section })
+    if (section === 'all') {
+      void loadProjects()
+      void loadClassic()
+    }
+    if (section === 'image' || section === 'edit' || section === 'kit') void loadTurns(section)
+    if (section === 'assets' || section === 'upscale') void loadAssets()
+    if (section === 'templates') void loadTemplates()
+  }
+
+  function flush(): void {
+    for (const current of openBoards()) void current.flush()
+  }
+
+  return {
+    getState: () => state,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    picture,
+    paintBoard: createBoardPainter(picture),
+    /** 原图有多大。大图、小图哪一份先到都写着。 */
+    describePicture: (assetId: string): PictureSize | undefined => pictures.get(assetId, 'preview') ?? pictures.get(assetId, 'thumbnail') ?? state.edit.local.find((version) => version.assetId === assetId),
+    /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
+    connect(next: CanvasApi) {
+      const again = state.overview !== undefined
+      api = next
+      // 接口换过以后，上一份里还在做的本机处理等不到结果了。
+      const interrupted = '刚才没有做完，请再试一次。'
+      if (state.edit.cutout.running) set({ edit: { ...state.edit, cutout: { running: false, problem: interrupted } } })
+      if (state.upscale.running) set({ upscale: { ...state.upscale, running: false, problem: interrupted } })
+      const unsubscribe = next.subscribe(handle)
+      void start(again)
+      return () => {
+        flush()
+        unsubscribe()
+      }
+    },
+    retry: () => void start(false),
+    answerUnresolved,
+    setOnline: (online: boolean) => set({ online }),
+    flush,
+    open,
+    select: (task: GenerationTask, selection: GenerationSelection) => set({
+      selections: { ...state.selections, [task]: settleSelections(state.options, { ...state.selections, [task]: selection })[task] },
+    }),
+    board, image, edit, kit, upscale, assets, templates,
+  }
+}

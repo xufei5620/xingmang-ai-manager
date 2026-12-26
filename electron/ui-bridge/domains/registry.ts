@@ -53,6 +53,7 @@ export { worksDomain as works } from './works'
 export { skillsDomain as skills } from './skills'
 
 // 画布（canvas）
+export { canvasDomain as canvas } from './canvas'
 
 // 智能编程（coding）
 
