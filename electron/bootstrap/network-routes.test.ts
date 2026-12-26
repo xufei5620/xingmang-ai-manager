@@ -3,9 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { net, powerMonitor, session } from 'electron'
-import { relayEndpointForUrl } from '../relay-sites'
+import { createToolRouteRoutingSnapshot, relayEndpointForUrl, type RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
-import { createNetworkRoutes, startToolRouteFollowing, type NetworkRoutes, type NetworkRoutesOptions } from './network-routes'
+import type { ToolRouteFollowRequest } from '../system-service'
+import { createNetworkRoutes, startToolRouteFollowing, type NetworkRoutesOptions } from './network-routes'
 
 function fakeSession() {
   return {
@@ -135,38 +136,71 @@ describe('network routes', () => {
     const { routes } = create()
     expect(routes.latestRouteStatus()).toBeNull()
   })
+
+  it('keeps the provisional xm tool line out of the selected configuration target', () => {
+    const { routes } = create()
+    expect(routes.toolRouting.lines().solov).toEqual({ line: 'direct', settled: false })
+    expect(routes.toolRouting.selection('solov')).toBeUndefined()
+    const snapshot = routes.toolRouteController.snapshot()
+    vi.spyOn(routes.toolRouteController, 'snapshot').mockReturnValue({ ...snapshot, settled: true })
+    expect(routes.toolRouting.selection('solov')).toBe('direct')
+  })
 })
 
 describe('tool route following', () => {
-  function follow(siteId = 'solov') {
-    let listener: ((snapshot: { line: string, lastChange?: { reason: string } }) => void) | undefined
+  function follow(siteId = 'solov', settled = true) {
+    let owner: string | null = 'owner'
+    let tool = { line: 'direct' as RelayEndpointId, settled }
+    let historical = { line: 'primary' as RelayEndpointId, settled }
+    let listener: ((snapshot: typeof tool & { lastChange?: { reason: string } }) => void) | undefined
     let applicationListener: ((siteId: string) => void) | undefined
     const unsubscribe = vi.fn()
     const unsubscribeApplication = vi.fn()
     const routes = {
       relayRouteController: {
         subscribe: vi.fn((next: typeof applicationListener) => { applicationListener = next; return unsubscribeApplication }),
+        lastChange: vi.fn(() => ({ reason: 'health-failed' })),
       },
       toolRouteController: {
-        line: vi.fn(() => 'direct'),
+        line: () => tool.line,
+        snapshot: () => tool,
         subscribe: vi.fn((next: typeof listener) => { listener = next; return unsubscribe }),
         start: vi.fn(),
       },
       toolRouteStatusBoard: { update: vi.fn() },
+      toolRouting: createToolRouteRoutingSnapshot({}, () => ({ 'solov-api': historical }), () => tool),
       notifyRelayRouteChanged: vi.fn(),
       recheckRoutes: vi.fn(),
     }
-    const followToolRoutes = vi.fn(async () => undefined)
+    const followToolRoutes = vi.fn(async (_request: ToolRouteFollowRequest): Promise<void> => undefined)
+    const followExternalClientRoutesNow = vi.fn(async (_isCurrent: () => boolean): Promise<void> => undefined)
+    const runAccountWork = vi.fn((task: () => Promise<void>) => task())
+    const onFollowError = vi.fn()
+    const onReadyAccount = vi.fn()
     const followAntigravity = vi.fn(async () => undefined)
-    const handles = startToolRouteFollowing(routes as unknown as Pick<NetworkRoutes, 'relayRouteController' | 'toolRouteController' | 'toolRouteStatusBoard' | 'notifyRelayRouteChanged' | 'recheckRoutes'>, {
-      systemService: { followToolRoutes, antigravity: { follow: followAntigravity } } as never,
+    const handles = startToolRouteFollowing(routes as unknown as Parameters<typeof startToolRouteFollowing>[0], {
+      systemService: { followToolRoutes, followExternalClientRoutesNow, antigravity: { follow: followAntigravity } } as never,
       readAccountSiteId: () => siteId,
+      readAccountOwner: () => owner,
+      runAccountWork,
+      onFollowError,
+      onReadyAccount,
     })
     disposers.push(() => clearInterval(handles.routeOnlineTimer))
+    const queue = handles.toolRouteFollowing
     return {
-      routes, handles, followToolRoutes, followAntigravity, unsubscribe, unsubscribeApplication,
-      emit: (snapshot: { line: string, lastChange?: { reason: string } }) => listener?.(snapshot),
-      emitApplication: (changed: string) => applicationListener?.(changed),
+      routes, handles, queue, followToolRoutes, followExternalClientRoutesNow, runAccountWork, onFollowError,
+      followAntigravity, unsubscribe, unsubscribeApplication, onReadyAccount,
+      activate() { queue.setAccount(owner); queue.setReady() },
+      setLiveAccount(next: string | null, site = siteId) { owner = next; siteId = site },
+      emit(snapshot: { line: RelayEndpointId, settled?: boolean, lastChange?: { reason: string } }) {
+        tool = { line: snapshot.line, settled: snapshot.settled ?? true }
+        listener?.({ ...snapshot, ...tool })
+      },
+      emitApplication(changed: string, line: RelayEndpointId = 'direct', confirmed = true) {
+        if (changed === 'solov-api') historical = { line, settled: confirmed }
+        applicationListener?.(changed)
+      },
     }
   }
 
@@ -203,23 +237,237 @@ describe('tool route following', () => {
     expect(followAntigravity.mock.calls).toEqual([['route-changed']])
   })
 
-  it('rewrites tool configs only when the line changes, and says whether it changed because of a fault', () => {
-    const { routes, followToolRoutes, emit } = follow()
+  it('rewrites tool configs only when the line changes, and says whether it changed because of a fault', async () => {
+    const { routes, queue, activate, followToolRoutes, emit } = follow()
+    activate()
+    await queue.whenIdle()
+    followToolRoutes.mockClear()
     emit({ line: 'direct' })
+    await queue.whenIdle()
     expect(followToolRoutes).not.toHaveBeenCalled()
     emit({ line: 'primary', lastChange: { reason: 'unreachable' } })
+    await queue.whenIdle()
     emit({ line: 'direct', lastChange: { reason: 'recovered' } })
+    await queue.whenIdle()
     emit({ line: 'primary', lastChange: { reason: 'failed' } })
+    await queue.whenIdle()
     // Codex 对话太大换的线路由那边只提示 Codex 重开，这里不说「连不上换了」。
     emit({ line: 'direct', lastChange: { reason: 'payload-too-large' } })
-    expect(followToolRoutes.mock.calls).toEqual([
-      [{ reason: 'route-changed', fault: true }],
-      [{ reason: 'route-changed', fault: false }],
-      [{ reason: 'route-changed', fault: true }],
-      [{ reason: 'route-changed', fault: false }],
+    await queue.whenIdle()
+    expect(followToolRoutes.mock.calls.map(([{ reason, fault }]) => ({ reason, fault }))).toEqual([
+      { reason: 'route-changed', fault: true },
+      { reason: 'route-changed', fault: false },
+      { reason: 'route-changed', fault: true },
+      { reason: 'route-changed', fault: false },
     ])
     expect(routes.toolRouteStatusBoard.update).toHaveBeenCalledTimes(5)
     expect(routes.notifyRelayRouteChanged).toHaveBeenCalledTimes(5)
+  })
+
+  it('waits for recovery and account binding even if a tool line changes before either is ready', async () => {
+    const f = follow()
+    f.emit({ line: 'primary' })
+    expect(f.followToolRoutes).not.toHaveBeenCalled()
+    f.queue.setAccount('owner')
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).not.toHaveBeenCalled()
+    f.queue.setReady()
+    f.queue.setReady()
+    f.queue.setAccount('owner')
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).toHaveBeenCalledTimes(1)
+    expect(f.followToolRoutes).toHaveBeenCalledWith(expect.objectContaining({ reason: 'startup' }))
+    expect(f.followExternalClientRoutesNow).toHaveBeenCalledTimes(1)
+    expect(f.routes.notifyRelayRouteChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['solov', 'solov-api'])('waits for a real account and the first settled line on %s, regardless of window state', async (site) => {
+    const f = follow(site, false)
+    f.setLiveAccount(null)
+    f.queue.setReady()
+    f.handles.onRouteResume()
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).not.toHaveBeenCalled()
+    // A late successful restore can have the same site and line as the unauthenticated default.
+    f.setLiveAccount('restored')
+    f.queue.setAccount('restored')
+    f.emitApplication('solov')
+    if (site === 'solov') f.emitApplication('solov-api')
+    else f.emit({ line: 'primary' })
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).not.toHaveBeenCalled()
+    if (site === 'solov') f.emit({ line: 'direct' })
+    else f.emitApplication('solov-api', 'primary')
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenCalledTimes(1)
+    expect(f.followExternalClientRoutesNow).toHaveBeenCalledTimes(1)
+    expect(f.followAntigravity).toHaveBeenCalledTimes(1)
+    if (site === 'solov') f.emit({ line: 'primary', lastChange: { reason: 'failed' } })
+    else f.emitApplication('solov-api', 'direct')
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'route-changed', fault: true }))
+    expect(f.followExternalClientRoutesNow).toHaveBeenCalledTimes(2)
+  })
+
+  it('coalesces duplicate checks and replays only the latest line after a running follow', async () => {
+    const f = follow()
+    let release!: () => void
+    f.followToolRoutes.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve }))
+    f.activate()
+    await Promise.resolve()
+    const first = f.followToolRoutes.mock.calls[0][0].isCurrent!
+    expect(first()).toBe(true)
+    f.handles.onRouteResume()
+    f.queue.setAccount('owner')
+    f.emit({ line: 'primary', lastChange: { reason: 'failed' } })
+    f.emit({ line: 'direct', lastChange: { reason: 'recovered' } })
+    f.handles.onRouteResume()
+    expect(first()).toBe(false)
+    expect(f.runAccountWork).toHaveBeenCalledTimes(1)
+    release()
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).toHaveBeenCalledTimes(2)
+    expect(f.followToolRoutes).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'route-changed', fault: false }))
+    expect(f.followExternalClientRoutesNow).toHaveBeenCalledTimes(1)
+    expect(f.followExternalClientRoutesNow.mock.calls[0][0]()).toBe(true)
+  })
+
+  it('checks the already confirmed history line once when a stalled restore finally promotes the account', async () => {
+    const f = follow('solov-api', false)
+    f.setLiveAccount(null)
+    f.queue.setAccount(null)
+    f.queue.setReady()
+    f.emitApplication('solov-api', 'primary')
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).not.toHaveBeenCalled()
+    f.setLiveAccount('restored')
+    f.queue.setAccount('restored') // onChanged
+    f.queue.setAccount('restored') // onTransitionSettled
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).toHaveBeenCalledTimes(1)
+    expect(f.followToolRoutes).toHaveBeenCalledWith(expect.objectContaining({ reason: 'startup' }))
+    expect(f.followExternalClientRoutesNow).toHaveBeenCalledTimes(1)
+    expect(f.routes.notifyRelayRouteChanged).not.toHaveBeenCalled()
+  })
+
+  it.each(['solov', 'solov-api'])('keeps the payload watch asleep until %s is ready and alive across its own switch', async (site) => {
+    const f = follow(site, false)
+    f.queue.setAccount('owner')
+    f.queue.setReady()
+    expect(f.onReadyAccount).not.toHaveBeenCalled()
+    if (site === 'solov') f.emit({ line: 'primary' })
+    else f.emitApplication('solov-api', 'primary')
+    await f.queue.whenIdle()
+    expect(f.onReadyAccount.mock.calls.map(([owner]) => owner)).toEqual(['owner'])
+    if (site === 'solov') f.emit({ line: 'direct', lastChange: { reason: 'payload-too-large' } })
+    else f.emitApplication('solov-api', 'direct')
+    await f.queue.whenIdle()
+    expect(f.onReadyAccount.mock.calls.map(([owner]) => owner)).toEqual(['owner'])
+    f.queue.setAccount(null)
+    expect(f.onReadyAccount.mock.calls.map(([owner]) => owner)).toEqual(['owner', null])
+    f.queue.setAccount('owner')
+    f.handles.unsubscribeToolRoutes()
+    expect(f.onReadyAccount.mock.calls.map(([owner]) => owner)).toEqual(['owner', null, 'owner', null])
+  })
+
+  it('dates the playback boundary from the new login even if neither account had a route yet', async () => {
+    vi.useFakeTimers()
+    const f = follow('solov', false)
+    f.activate()
+    f.queue.setAccount(null)
+    vi.setSystemTime(10_000)
+    f.setLiveAccount('second')
+    f.queue.setAccount('second')
+    expect(f.onReadyAccount).not.toHaveBeenCalled()
+    vi.setSystemTime(20_000)
+    f.emit({ line: 'direct' })
+    await f.queue.whenIdle()
+    expect(f.onReadyAccount.mock.calls).toEqual([['second', 10_000]])
+  })
+
+  it('invalidates previous owners, pending work and delayed callbacks across transitions and shutdown', async () => {
+    const f = follow()
+    f.activate()
+    await f.queue.whenIdle()
+    const first = f.followExternalClientRoutesNow.mock.calls[0][0]
+    f.queue.setAccount(null)
+    expect(first()).toBe(false)
+    f.emit({ line: 'primary' })
+    f.setLiveAccount('new', 'solov-api')
+    f.queue.setAccount('new')
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenCalledTimes(2)
+    const second = f.followExternalClientRoutesNow.mock.calls[1][0]
+    expect(second()).toBe(true)
+    f.handles.onRouteResume()
+    f.handles.unsubscribeToolRoutes()
+    expect(second()).toBe(false)
+    f.queue.setAccount('new')
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops deferred work during an outage and rechecks the same line when it is confirmed again', async () => {
+    const f = follow()
+    f.activate()
+    await f.queue.whenIdle()
+    const current = f.followExternalClientRoutesNow.mock.calls[0][0]
+    f.emit({ line: 'direct', settled: false })
+    f.handles.onRouteResume()
+    await f.queue.whenIdle()
+    expect(current()).toBe(false)
+    expect(f.runAccountWork).toHaveBeenCalledTimes(1)
+    f.emit({ line: 'direct' })
+    await f.queue.whenIdle()
+    expect(current()).toBe(false)
+    expect(f.runAccountWork).toHaveBeenCalledTimes(2)
+  })
+
+  it('cancels an in-flight follow even when the same account signs back in on the same line', async () => {
+    const f = follow()
+    let release!: () => void
+    f.followToolRoutes.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve }))
+    f.activate()
+    await Promise.resolve()
+    const first = f.followToolRoutes.mock.calls[0][0].isCurrent!
+    f.queue.setAccount(null)
+    f.queue.setAccount('owner')
+    expect(first()).toBe(false)
+    release()
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).toHaveBeenCalledTimes(2)
+    expect(f.followExternalClientRoutesNow).toHaveBeenCalledTimes(1)
+    expect(f.followExternalClientRoutesNow.mock.calls[0][0]()).toBe(true)
+  })
+
+  it('checks live identity again before entering account work and before the desktop step', async () => {
+    const f = follow()
+    f.activate()
+    f.setLiveAccount(null)
+    await f.queue.whenIdle()
+    expect(f.runAccountWork).not.toHaveBeenCalled()
+    f.setLiveAccount('other')
+    f.followToolRoutes.mockImplementationOnce(async () => f.setLiveAccount('third'))
+    f.queue.setAccount('other')
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenCalledTimes(1)
+    expect(f.followExternalClientRoutesNow).not.toHaveBeenCalled()
+  })
+
+  it('continues with desktop checks after a CLI failure and accepts another wake without losing the guard', async () => {
+    const f = follow()
+    const error = new Error('mock write')
+    f.followToolRoutes.mockRejectedValueOnce(error)
+    f.activate()
+    await f.queue.whenIdle()
+    const current = f.followExternalClientRoutesNow.mock.calls[0][0]
+    expect(f.onFollowError).toHaveBeenCalledWith(error)
+    f.handles.onRouteResume()
+    f.handles.onRouteResume()
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenCalledTimes(2)
+    expect(f.followExternalClientRoutesNow).toHaveBeenCalledTimes(2)
+    expect(current()).toBe(true)
   })
 
   it('leaves the renderer alone for a history account unless the line changed', () => {
@@ -230,18 +478,23 @@ describe('tool route following', () => {
     expect(routes.notifyRelayRouteChanged).toHaveBeenCalledTimes(1)
   })
 
-  it('rechecks routes on wake and when the network comes back', () => {
+  it('rechecks routes on wake and when the network comes back', async () => {
     vi.useFakeTimers()
     vi.mocked(net.isOnline).mockReturnValue(false)
-    const { routes, handles } = follow()
+    const { routes, handles, queue, activate, followToolRoutes } = follow()
+    activate()
+    await queue.whenIdle()
     expect(powerMonitor.on).toHaveBeenCalledWith('resume', handles.onRouteResume)
     handles.onRouteResume()
+    await queue.whenIdle()
     expect(routes.recheckRoutes).toHaveBeenLastCalledWith('resume')
 
     vi.mocked(net.isOnline).mockReturnValue(true)
     vi.advanceTimersByTime(15_000)
+    await queue.whenIdle()
     expect(routes.recheckRoutes).toHaveBeenLastCalledWith('network')
     vi.advanceTimersByTime(15_000)
     expect(routes.recheckRoutes).toHaveBeenCalledTimes(2)
+    expect(followToolRoutes.mock.calls.map(([request]) => request.reason)).toEqual(['startup', 'resume', 'network'])
   })
 })

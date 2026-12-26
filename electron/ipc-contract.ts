@@ -31,7 +31,7 @@ import type {
   ConfigBackupSummary as StoredConfigBackupSummary,
   ConfigRestoreResult,
 } from './backups'
-import type { ProviderId as CatalogProviderId } from './catalog'
+import type { ActiveProviderId, ProviderId as CatalogProviderId } from './catalog'
 import type { StorageCleanResult, StorageCleanTarget, StorageUsagePart, StorageUsagePartReport } from './storage-usage'
 export type { StorageCleanResult, StorageCleanTarget, StorageUsagePart, StorageUsagePartReport } from './storage-usage'
 import type { CodexRemoteConversationList, CodexRemoteSnapshot, RemoteChannelId, RemoteIdleCloseHours, RemotePermission } from './codex-remote-channel'
@@ -249,6 +249,11 @@ export {
 export type { RelayEndpoint, RelayEndpointId, RelayRouteLine, RelayRouteLines, RelayRoutePreference, RelayRoutePreferences } from './relay-sites'
 
 export type ProviderId = CatalogProviderId
+/** 旧界面只报告明确的手填选择。缺席、空列表均不代表账号授权。 */
+export interface LegacyManualSourceMarker {
+  siteId: string
+  provider: ActiveProviderId
+}
 export type { RelaySite } from './relay-sites'
 export type ConfigSaveMode = NativeConfigSaveMode
 export type CodexDesktopLaunchMode = MainCodexDesktopLaunchMode
@@ -1297,7 +1302,7 @@ export interface XingmangInvokeContract {
     OfficialChatGptAccount | null
   >
   getCodexReadiness: IpcInvokeDefinition<'startup:codex-readiness', [], CodexReadinessStatus>
-  getConfig: IpcInvokeDefinition<'config:get', [], AppConfigSummary>
+  getConfig: IpcInvokeDefinition<'config:get', [markers?: readonly LegacyManualSourceMarker[]], AppConfigSummary>
   revealApiKey: IpcInvokeDefinition<'config:reveal-api-key', [provider: ProviderId], string>
   /** Codex 选「DeepSeek 开放平台」时传 CodexDeepSeekSavePayload（source: 'deepseek'），别的照旧。 */
   saveConfig: IpcInvokeDefinition<'config:save', [payload: (ConfigSavePayload & { mode: ConfigSaveMode }) | CodexDeepSeekSavePayload], ConfigSaveResult>

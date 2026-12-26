@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import type { ProviderId } from './catalog'
 import type { NativeConfigInspection } from './config-files'
 import { trackToolConfigWrite } from './config-read-cache'
-import { ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
+import { assertSafeDataFile, ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 
 /**
  * `changed` 只收窄 `unknown` 的一角：这份配置确实是本程序替当前账号写下的，
@@ -22,12 +22,20 @@ export interface ToolTemplateFillResult {
 }
 
 export type ToolConfigOwnership = 'account' | 'manual' | 'unknown' | 'missing' | 'changed'
-interface OwnershipRecord {
+interface OwnershipLocation {
+  files: readonly { path: string }[]
+}
+
+export interface OwnershipRecord {
   version: 1 | 2
   provider: ProviderId
   source: 'account' | 'manual' | 'unknown'
   identity: string
   owner?: string
+  /** 旧版「就用现在这份」确认过的改动。原账号配置的指纹照留，这一份只挡自动写入。 */
+  legacyManualIdentity?: string
+  /** 只由 tool-route-recovery.ts 校验。旧版本和普通读者仍把未决换线当成手动配置。 */
+  pendingRoute?: unknown
   /**
    * 写下这份配置时用的是第几版模板（config-files.ts 的 relayTemplateRevision）。缺省 =
    * 这个字段出现之前写的记录，按第 0 版算，开机会补一次缺省项。
@@ -49,34 +57,70 @@ export function toolConfigIdentity(config: NativeConfigInspection): string {
   })).digest('hex')
 }
 
+// 自动迁移只允许在已知的账号记录上补信息，不能把未决换线或不认识的字段写回去。
+function canUpdateAccountRecord(record: OwnershipRecord | null, owner: string): record is OwnershipRecord {
+  if (record?.version !== 2 || record.source !== 'account' || !owner || record.owner !== owner
+    || record.pendingRoute !== undefined || typeof record.identity !== 'string' || !/^[0-9a-f]{64}$/.test(record.identity)) return false
+  const revision = record.templateRevision
+  const manual = record.legacyManualIdentity
+  return (revision === undefined || (Number.isSafeInteger(revision) && revision >= 0))
+    && (manual === undefined || (typeof manual === 'string' && /^[0-9a-f]{64}$/.test(manual) && manual !== record.identity))
+    && Object.keys(record).every((key) => ['version', 'provider', 'source', 'identity', 'owner', 'templateRevision', 'legacyManualIdentity'].includes(key))
+}
+
 export class ToolConfigOwnershipStore {
   constructor(private readonly directory: string) {}
 
-  private file(provider: ProviderId, config: NativeConfigInspection): string {
+  private file(provider: ProviderId, config: OwnershipLocation): string {
     const location = createHash('sha256').update(config.files.map((file) => normalizedPath(file.path)).join('\0')).digest('hex')
     return path.join(this.directory, `${provider}-${location}.json`)
   }
 
-  private record(provider: ProviderId, config: NativeConfigInspection): OwnershipRecord | null {
+  private record(provider: ProviderId, config: OwnershipLocation): OwnershipRecord | null {
     const raw = readSafeUtf8FileSync(this.file(provider, config), '工具配置来源', 4096)
     if (raw === null) return null
     const value = JSON.parse(raw) as OwnershipRecord
-    if ((value.version !== 1 && value.version !== 2) || value.provider !== provider) return null
+    if ((value.version !== 1 && value.version !== 2) || value.provider !== provider) {
+      if (value.pendingRoute !== undefined) throw new Error('换线时记录的配置来源无法确认')
+      return null
+    }
     return value
   }
 
+  /** 换线和崩溃恢复都只替换自己刚读过的那条记录，用户随后保存的来源优先。 */
+  routeOwnership(provider: ProviderId, paths: readonly string[]) {
+    const location = { files: paths.map((path) => ({ path })) }
+    const read = () => this.record(provider, location)
+    const assertUnchanged = (expected: OwnershipRecord) => {
+      if (JSON.stringify(read()) !== JSON.stringify(expected)) throw new Error('工具配置来源已变化')
+    }
+    return {
+      read,
+      assertUnchanged,
+      replace: (expected: OwnershipRecord, value: OwnershipRecord, check: () => void) =>
+        this.persist(this.file(provider, location), value, () => {
+          check()
+          assertUnchanged(expected)
+        }),
+    }
+  }
+
   read(provider: ProviderId, config: NativeConfigInspection, owner: string | null = null): ToolConfigOwnership {
-    if (!config.exists && !config.hasApiKey) return 'missing'
     // Grok 自己的安装包写下的那份（只有安装方式那一两行、没登录过 Grok 账号）里没有任何客户的设置，跟没有文件
     // 一样（总单 17）。别的没密钥的配置照旧看不出来历，挡着自动写入。
-    if (provider === 'grok' && !config.hasApiKey && config.grokInstallerOnly === true) return 'missing'
-    if (!config.hasApiKey) return 'unknown'
+    if (!config.hasApiKey && config.exists && !(provider === 'grok' && config.grokInstallerOnly)) return 'unknown'
     try {
       const value = this.record(provider, config)
+      // 换线时还在的文件后来不在了，不能按新安装自动写入。
+      if (!config.hasApiKey) return value?.pendingRoute === undefined ? 'missing' : 'unknown'
       if (value === null) return 'unknown'
       // Legacy account records prove a write happened, but do not identify who consented.
-      const ours = value.source === 'account' && value.version === 2 && Boolean(owner) && value.owner === owner
-      if (value.identity !== toolConfigIdentity(config)) return ours ? 'changed' : 'unknown'
+      const ours = value.source === 'account' && value.version === 2 && value.pendingRoute === undefined && Boolean(owner) && value.owner === owner
+      const identity = toolConfigIdentity(config)
+      if (value.identity !== identity) {
+        if (ours && value.legacyManualIdentity === identity) return 'manual'
+        return ours ? 'changed' : 'unknown'
+      }
       if (value.source === 'manual') return 'manual'
       return ours ? 'account' : 'unknown'
     } catch { return 'unknown' }
@@ -121,6 +165,43 @@ export class ToolConfigOwnershipStore {
     } catch { return null }
   }
 
+  // 补模板没有取得新的托管授权。只能给原账号的原配置更新版本，保留客户选过的手填版本。
+  async updateTemplateRevision(provider: ProviderId, config: NativeConfigInspection, owner: string, templateRevision: number): Promise<void> {
+    const record = this.routeOwnership(provider, config.files.map((entry) => entry.path))
+    const previous = record.read()
+    if (!canUpdateAccountRecord(previous, owner) || !config.hasApiKey || previous.identity !== toolConfigIdentity(config)
+      || !Number.isSafeInteger(templateRevision) || templateRevision < 0) throw new Error('工具配置来源已变化')
+    if ((previous.templateRevision ?? 0) >= templateRevision) return
+    await this.persist(this.file(provider, config), { ...previous, templateRevision }, () => record.assertUnchanged(previous))
+  }
+
+  // 没有来源记录时只补手填。旧版还允许在账号配置改过后点「就用现在这份」：
+  // 只给该版本补一条保护，不能把原账号归属洗掉，也不把同一个标记套到后来的改动上。
+  async rememberLegacyManualIfMissing(
+    provider: ProviderId,
+    config: NativeConfigInspection,
+    owner: string,
+    readIfCurrent: () => NativeConfigInspection | null,
+  ): Promise<void> {
+    const file = this.file(provider, config)
+    const identity = toolConfigIdentity(config)
+    const assertCurrent = () => {
+      const latest = readIfCurrent()
+      if (!latest || toolConfigIdentity(latest) !== identity) throw new Error('工具配置来源已变化')
+    }
+    if (assertSafeDataFile(file, '工具配置来源')) {
+      const record = this.routeOwnership(provider, config.files.map((entry) => entry.path))
+      const previous = record.read()
+      if (!canUpdateAccountRecord(previous, owner) || previous.legacyManualIdentity !== undefined || previous.identity === identity) return
+      await record.replace(previous, { ...previous, legacyManualIdentity: identity }, assertCurrent)
+      return
+    }
+    await this.persist(file, { version: 2, provider, source: 'manual', identity }, () => {
+      assertCurrent()
+      if (assertSafeDataFile(file, '工具配置来源')) throw new Error('工具配置来源已变化')
+    })
+  }
+
   async write(
     provider: ProviderId,
     config: NativeConfigInspection,
@@ -129,13 +210,17 @@ export class ToolConfigOwnershipStore {
     templateRevision?: number,
   ): Promise<void> {
     if (source === 'account' && !owner) throw new Error('请先登录账号再保存账号配置来源')
-    ensureSafeDataDirectory(this.directory, '工具配置来源目录')
     const value: OwnershipRecord = {
       version: 2, provider, source, identity: toolConfigIdentity(config),
       ...(source === 'account' && owner ? { owner } : {}),
       ...(templateRevision === undefined ? {} : { templateRevision }),
     }
+    await this.persist(this.file(provider, config), value)
+  }
+
+  private async persist(file: string, value: OwnershipRecord, beforeReplace?: () => void): Promise<void> {
+    ensureSafeDataDirectory(this.directory, '工具配置来源目录')
     // config:get 几秒内接着用的那份里有来源，写之前、写完都让它作废（config-read-cache.ts）。
-    await trackToolConfigWrite(() => writeAtomicSafeUtf8File(this.file(provider, config), JSON.stringify(value) + '\n', '工具配置来源'))
+    await trackToolConfigWrite(() => writeAtomicSafeUtf8File(file, JSON.stringify(value) + '\n', '工具配置来源', { beforeReplace }))
   }
 }

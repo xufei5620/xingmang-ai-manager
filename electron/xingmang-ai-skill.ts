@@ -17,6 +17,7 @@ import {
   assertSafeDataFile,
   ensureSafeDataDirectory,
   readSafeUtf8File,
+  readSafeUtf8FileSync,
   removeSafeDataFile,
   renameWithTransientRetry,
   writeAtomicSafeUtf8File,
@@ -1255,26 +1256,29 @@ function emptyManagedManifest(): ManagedSkillManifest {
   return { version: 1, files: {} }
 }
 
+// 安装缺少清单时可从空白开始，自动跟随必须能确认原来已有一份有效清单。
+function parseManagedManifest(raw: string | null): ManagedSkillManifest | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.files)) return null
+    const files: Record<string, string> = {}
+    for (const [name, digest] of Object.entries(parsed.files)) {
+      if (typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)) files[managedFileKey(name)] = digest
+    }
+    return { version: 1, files }
+  } catch {
+    return null
+  }
+}
+
 async function readManagedManifest(directory: string): Promise<ManagedSkillManifest> {
   const raw = await readSafeUtf8File(
     path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE),
     '星芒AI Skill 清单',
     16 * 1024,
   )
-  if (!raw) return emptyManagedManifest()
-  try {
-    const parsed = JSON.parse(raw) as { version?: unknown; files?: unknown }
-    if (parsed.version !== 1 || !parsed.files || typeof parsed.files !== 'object' || Array.isArray(parsed.files)) {
-      return emptyManagedManifest()
-    }
-    const files: Record<string, string> = {}
-    for (const [name, digest] of Object.entries(parsed.files as Record<string, unknown>)) {
-      if (typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)) files[managedFileKey(name)] = digest
-    }
-    return { version: 1, files }
-  } catch {
-    return emptyManagedManifest()
-  }
+  return parseManagedManifest(raw) ?? emptyManagedManifest()
 }
 
 async function writeManagedManifest(directory: string, manifest: ManagedSkillManifest): Promise<void> {
@@ -1747,56 +1751,145 @@ export function describeImageMcpWarnings(warnings: readonly string[]): string | 
   return `images 尚未安装到 ${where}：其设置暂时无法写入。请先关闭正在使用的 AI 工具，再点击「重新同步」。`
 }
 
-/**
- * 换线路时把生图技能 config.json 的 baseUrl 换到工具线路（xm 三线路 C9）。技能没有来源记录，
- * 所以认人改看 Key：keyId 或 codexKeyId 是当前账号的 Key（本软件替这个账号签发过）才改；地址
- * 只在它本来就是本站某条线路（含退役别名）或者缺省时才改，缺省的补写上。别的一律不碰。
- * 只换 baseUrl 那一处，Key 和分组原样；不经过同步 Key，也不问后端。返回改了几份。
- */
-export async function followXingmangAiSkillRoute(options: XingmangAiSkillRouteOptions): Promise<number> {
-  assertSafeBaseUrl(options.baseUrl)
-  return serializeSkillDirectoryWork(() => followXingmangAiSkillRouteInDirectories(options))
+export interface XingmangAiSkillRouteAccount {
+  siteId: string
+  userId: number
+  keyStore: Pick<XingmangAiSkillKeyStore, 'getSiteId' | 'readSkillKeys'>
+  /** 账号、会话版本和这次要换到的线路都还有效。 */
+  current(): boolean
+  assertKeyNotRevoked?(userId: number, keyId: number): void
+}
+
+export type XingmangAiSkillRouteSkip =
+  | 'invalid-target' | 'account-unavailable' | 'stale' | 'unmanaged' | 'unsupported'
+  | 'invalid-config' | 'foreign-address' | 'unverified-key' | 'revoked-key' | 'changed' | 'io-failed'
+
+export interface XingmangAiSkillRouteReport {
+  rewritten: number
+  /** 只带固定原因，不能把配置原文、解析异常或本机路径带进日志。 */
+  skipped: XingmangAiSkillRouteSkip[]
 }
 
 interface XingmangAiSkillRouteOptions {
   userHome: string
   siteId: string
-  /** 工具线路上的 origin（技能脚本自己拼路径，和 Claude Code 的地址同形）。 */
+  /** 和安装时一样，从主进程确定的 Codex 地址取 origin。 */
   baseUrl: string
-  ownedKeyIds: ReadonlySet<number>
+  account: XingmangAiSkillRouteAccount | null
 }
 
-async function followXingmangAiSkillRouteInDirectories(options: XingmangAiSkillRouteOptions): Promise<number> {
-  let rewritten = 0
-  for (const directory of skillDirectoriesForConfig(options.userHome)) {
-    const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
-    const raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', 16 * 1024)
-    if (!raw) continue
-    let record: Record<string, unknown>
-    let existing: XingmangAiSkillConfig
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      existing = parseXingmangAiSkillConfig(parsed)
-      record = parsed as Record<string, unknown>
-    } catch {
-      continue
-    }
-    const owned = [existing.keyId, existing.codexKeyId].some((id) => id !== undefined && options.ownedKeyIds.has(id))
-    if (!owned) continue
-    const stated = typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl : null
-    if (stated !== null) {
-      if (relayProviderBaseUrlEquals(stated, options.baseUrl)) continue
-      if (relaySiteEndpointIdForBaseUrl(options.siteId, 'claude', stated) === null) continue
-    }
-    const next = stated === null
-      ? buildXingmangAiSkillConfig({ ...existing, baseUrl: options.baseUrl })
-      : rewriteJsonStrings(raw, [{ path: ['baseUrl'], value: options.baseUrl }])
-    if (next === null) continue
-    ensureSafeDataDirectory(directory, '星芒AI Skill 目录')
-    await writeAtomicSafeUtf8File(filePath, next, '星芒AI Skill 配置')
-    rewritten += 1
+// 两个脚本都可能依次用到两把密钥。一个编号对得上，不能证明另一个也属于这次登录的账号。
+// 只认这个站、这个账号给技能记下的对应那一把；CLI 的同号记录和手改过明文的旧编号都不算。
+function verifiedSkillKeyIds(
+  record: Record<string, unknown>,
+  config: XingmangAiSkillConfig,
+  keys: ManagedSkillKeys | undefined,
+): number[] | null {
+  const ids: number[] = []
+  if ('keyId' in record || 'apiKey' in record) {
+    const image = keys?.image
+    if (!image || !Number.isSafeInteger(image.id) || image.id !== config.keyId
+      || image.key !== config.apiKey || image.group !== config.group) return null
+    ids.push(image.id)
   }
-  return rewritten
+  if ('codexKeyId' in record || 'codexApiKey' in record) {
+    const codex = keys?.codex
+    if (!codex || !Number.isSafeInteger(codex.id) || codex.id !== config.codexKeyId
+      || codex.key !== config.codexApiKey || codex.group !== config.codexGroup) return null
+    ids.push(codex.id)
+  }
+  return ids.length ? ids : null
+}
+
+class SkillRouteSkipped extends Error {
+  constructor(readonly reason: XingmangAiSkillRouteSkip) {
+    super('画图技能这次没有换线路')
+  }
+}
+
+async function followSkillRouteInDirectory(
+  directory: string,
+  { siteId, baseUrl }: XingmangAiSkillRouteOptions,
+  account: XingmangAiSkillRouteAccount,
+): Promise<'rewritten' | 'unchanged' | XingmangAiSkillRouteSkip> {
+  const manifestPath = path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE)
+  const manifest = await readSafeUtf8File(manifestPath, '星芒AI Skill 清单', 16 * 1024)
+  if (!parseManagedManifest(manifest)) return 'unmanaged'
+  const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+  const raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', 16 * 1024)
+  if (raw === null) return 'unchanged'
+  let record: Record<string, unknown>
+  let config: XingmangAiSkillConfig
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isRecord(parsed)) return 'invalid-config'
+    record = parsed
+    config = parseXingmangAiSkillConfig(parsed)
+  } catch {
+    return 'invalid-config'
+  }
+  if (record.unsupported === true || (siteId === 'solov-api' && ('codexKeyId' in record || 'codexApiKey' in record))) {
+    return 'unsupported'
+  }
+  // 缺省地址是早期星芒版的默认值，不能带着历史站的密钥按这个默认值认领配置。
+  if ('baseUrl' in record && typeof record.baseUrl !== 'string') return 'invalid-config'
+  if (relaySiteEndpointIdForBaseUrl(siteId, 'claude', config.baseUrl) === null) return 'foreign-address'
+  if (typeof record.baseUrl === 'string' && relayProviderBaseUrlEquals(record.baseUrl, baseUrl)) return 'unchanged'
+  const current = () => account.current() && account.keyStore.getSiteId?.() === siteId
+  if (!current()) return 'stale'
+  const keys = await account.keyStore.readSkillKeys?.(account.userId).catch(() => undefined)
+  if (!current()) return 'stale'
+  const ids = verifiedSkillKeyIds(record, config, keys)
+  if (!ids) return 'unverified-key'
+  // 旧配置没有地址时仅插入一个字段，不能通过重新序列化丢掉用户自己加的设置。
+  const next = 'baseUrl' in record
+    ? rewriteJsonStrings(raw, [{ path: ['baseUrl'], value: baseUrl }])
+    : raw.replace('{', `{"baseUrl":${JSON.stringify(baseUrl)},`)
+  if (next === null) return 'invalid-config'
+  await writeAtomicSafeUtf8File(filePath, next, '星芒AI Skill 配置', {
+    beforeReplace() {
+      // 写临时文件或等 Windows 释放占用时，用户可能已经改了文件、换了账号或撤销了密钥。
+      if (readSafeUtf8FileSync(manifestPath, '星芒AI Skill 清单', 16 * 1024) !== manifest
+        || readSafeUtf8FileSync(filePath, '星芒AI Skill 配置', 16 * 1024) !== raw) throw new SkillRouteSkipped('changed')
+      if (!current()) throw new SkillRouteSkipped('stale')
+      try {
+        for (const id of ids) account.assertKeyNotRevoked?.(account.userId, id)
+      } catch {
+        throw new SkillRouteSkipped('revoked-key')
+      }
+    },
+  })
+  return 'rewritten'
+}
+
+/** 只改已安装的受管副本，不安装、不签发、不登记 MCP，也不访问后端。 */
+export async function followXingmangAiSkillRoute(options: XingmangAiSkillRouteOptions): Promise<XingmangAiSkillRouteReport> {
+  const { account, siteId, baseUrl } = options
+  if (!relaySiteEndpointChoices(siteId).some((endpoint) => endpoint.origin === baseUrl)) {
+    return { rewritten: 0, skipped: ['invalid-target'] }
+  }
+  return serializeSkillDirectoryWork(async () => {
+    const report: XingmangAiSkillRouteReport = { rewritten: 0, skipped: [] }
+    const directories = skillDirectoriesForConfig(options.userHome)
+    if (!directories.length) return report
+    if (!account || account.siteId !== siteId || account.keyStore.getSiteId?.() !== siteId
+      || !Number.isSafeInteger(account.userId) || account.userId <= 0) {
+      return { rewritten: 0, skipped: ['account-unavailable'] }
+    }
+    for (const directory of directories) {
+      try {
+        const outcome = await followSkillRouteInDirectory(directory, options, account)
+        if (outcome === 'rewritten') report.rewritten += 1
+        else if (outcome !== 'unchanged') report.skipped.push(outcome)
+        if (outcome === 'stale') break
+      } catch (error) {
+        const reason = error instanceof SkillRouteSkipped ? error.reason : 'io-failed'
+        report.skipped.push(reason)
+        if (reason === 'stale') break
+      }
+    }
+    return report
+  })
 }
 
 // 切换账号后用户只勾选了个别工具。完整同步还会安装、登记 MCP、签没选的 Codex 密钥，不能拿它补这一步。

@@ -158,7 +158,7 @@ interface WatcherHarness {
   watchFails: { current: boolean | Error }
 }
 
-function watcherHarness(options: { onPayloadTooLarge?: (event: CodexPayloadTooLargeEvent) => void; clock?: { current: number } } = {}): WatcherHarness {
+function watcherHarness(options: { onPayloadTooLarge?: (event: CodexPayloadTooLargeEvent) => void; clock?: { current: number }; notBefore?: number } = {}): WatcherHarness {
   const root = temporaryDirectory()
   const sessionsDirectory = path.join(root, 'sessions')
   const dayDirectory = path.join(sessionsDirectory, '2026', '10', '28')
@@ -173,6 +173,7 @@ function watcherHarness(options: { onPayloadTooLarge?: (event: CodexPayloadTooLa
   let onError: (() => void) | null = null
   const watcher = createCodexRolloutWatcher({
     sessionsDirectory,
+    notBefore: options.notBefore,
     onPayloadTooLarge: (event) => {
       found.push(event)
       options.onPayloadTooLarge?.(event)
@@ -461,6 +462,16 @@ describe('codex rollout watcher', () => {
     await run.watcher.pollNow()
     await run.watcher.flush()
     expect(run.found).toHaveLength(1)
+    run.watcher.dispose()
+  })
+
+  it('never replays an earlier login’s refusal from an old or newly appended rollout', async () => {
+    const run = watcherHarness({ notBefore: now })
+    writeRollout(run.filePath(sessionA), `${turnFailedLine(lineOneUrl, now - minuteMs)}\n`, now - minuteMs)
+    writeRollout(run.filePath(sessionB), `${turnFailedLine(lineOneUrl, now - minuteMs)}\n${turnFailedLine(lineTwoUrl, now)}\n`, now)
+    run.watcher.start()
+    await run.watcher.flush()
+    expect(run.found.map(event => [event.sessionId, event.url])).toEqual([[sessionB, lineTwoUrl]])
     run.watcher.dispose()
   })
 
@@ -793,6 +804,18 @@ describe('codex payload limit service', () => {
     await handling
     expect(run.followCodex).toHaveBeenCalledWith('solov', 'switched', expect.any(Function))
     expect(run.logs.map((entry) => entry.detail.action)).toEqual(['switched'])
+  })
+
+  it.each([lineOneUrl, lineTwoUrl])('drops the immediate notice and handled marker after an account switch on %s', async (url) => {
+    let owner = 'first'
+    const run = serviceHarness({ accountOwner: () => owner, preference: () => 'primary' })
+    const pending = run.service.payloadTooLarge(refused(url))
+    owner = 'second'
+    await pending
+    expect(run.notices).toEqual([])
+    expect(run.logs.at(-1)?.detail.action).toBe('stale')
+    await run.service.payloadTooLarge(refused(url))
+    expect(run.notices).toEqual([url === lineOneUrl ? 'locked' : 'too-large'])
   })
 
   it('asks for a new conversation when Codex could not be moved to line 2', async () => {

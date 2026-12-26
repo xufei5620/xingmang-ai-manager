@@ -347,7 +347,7 @@ const xingmangApi: XingmangApi = {
   refreshNetworkLocation: () => invoke('refreshNetworkLocation'),
   refreshOfficialChatGptUsage: () => invoke('refreshOfficialChatGptUsage'),
   getCodexReadiness: () => invoke('getCodexReadiness'),
-  getConfig: () => invoke('getConfig'),
+  getConfig: (markers) => markers === undefined ? invoke('getConfig') : invoke('getConfig', markers),
   revealApiKey: (provider) => invoke('revealApiKey', provider),
   saveConfig: (payload) => invoke('saveConfig', payload),
   checkCodexDeepSeekKey: (apiKey) => invoke('checkCodexDeepSeekKey', apiKey),

@@ -13,7 +13,7 @@ import { createRelayEndpointRoutingSnapshot, createToolRouteRoutingSnapshot, req
 import { createRouteStatusReader, type RouteStatus } from '../route-status-file'
 import type { RuntimeLogStore } from '../runtime-log'
 import { readWindowsProxyScopes } from '../stale-proxy-environment'
-import type { SystemService } from '../system-service'
+import type { SystemService, ToolRouteFollowRequest } from '../system-service'
 import { environmentProxyCandidates, probeToolPathDirect, probeToolPathThroughFetch, withinToolPathBudget } from '../tool-path-probe'
 import { createToolRouteController, createToolRouteStateStore, type ToolRouteProbeResult } from '../tool-route-controller'
 import { createToolRouteProbe } from '../tool-route-probe'
@@ -228,7 +228,7 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     changed: () => { if (readAccountSiteId() === 'solov') notifyRelayRouteChanged() },
   })
   // 写进工具配置、给工具自检对账用的线路：星芒账号读工具线路，历史账号照旧读应用线路。
-  const toolRouting = createToolRouteRoutingSnapshot(relayPreferences, () => relayRouteController.lines(), () => toolRouteController.line())
+  const toolRouting = createToolRouteRoutingSnapshot(relayPreferences, () => relayRouteController.lines(), () => toolRouteController.snapshot())
   runtimeLog.log('info', 'config', 'relay.route.active', '本次运行写进工具配置的线路', { kind: 'tool', lines: { solov: toolRouteController.line() } })
   // 写配置前查模型、工具自检：星芒账号在工具线路上没走通报给工具线路，历史账号报先走的那条（默认线路）给应用线路。
   const observedRelayFetch = createRelayObservedFetch(relayRouteController, relayFetch, {
@@ -282,56 +282,175 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
 export type NetworkRoutes = ReturnType<typeof createNetworkRoutes>
 
 export interface ToolRouteFollowingOptions {
-  systemService: Pick<SystemService, 'followToolRoutes' | 'antigravity'>
+  systemService: Pick<SystemService, 'followToolRoutes' | 'followExternalClientRoutesNow' | 'antigravity'>
   readAccountSiteId: () => string
+  readAccountOwner: () => string | null
+  runAccountWork: (task: () => Promise<void>) => Promise<void>
+  onFollowError: (error: unknown) => void
+  /** Codex 对话监测也要等到可以跟线才读。它自己触发的换线不换账号，不能中途把它叫停。 */
+  onReadyAccount?: (owner: string | null, notBefore?: number) => void
 }
 
-/** 系统服务建好以后才开始跟工具线路：换了线路要它把工具配置里的地址改过去。 */
+interface FollowTarget {
+  owner: string
+  siteId: string
+  line: RelayEndpointId
+}
+
+/** 主进程只排当前账号、当前结论的检查。网络探测和等待账号恢复都不占账号工作。 */
+function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], options: ToolRouteFollowingOptions) {
+  const { systemService, readAccountSiteId, readAccountOwner, runAccountWork, onFollowError } = options
+  let ready = false
+  let disposed = false
+  let owner: string | null = null
+  let lastLogin: string | null = null
+  let notBefore: number | undefined
+  let current: FollowTarget | null = null
+  let pending: { target: FollowTarget; request: ToolRouteFollowRequest } | null = null
+  let running: Promise<void> | null = null
+
+  function notifyReadyAccount(value: string | null): void {
+    try { options.onReadyAccount?.(value, value ? notBefore : undefined) } catch (error) { onFollowError(error) }
+  }
+
+  function invalidate(): void {
+    if (!current) return
+    current = null
+    pending = null
+    notifyReadyAccount(null)
+  }
+
+  async function drain(): Promise<void> {
+    try {
+      while (pending) {
+        const { target, request } = pending
+        pending = null
+        // 保留同一轮的对象身份：A → B → A 也要让第一轮失效，延后重试同样要核对。
+        const isCurrent = () => current === target && readAccountOwner() === target.owner
+          && readAccountSiteId() === target.siteId && routing.selection(target.siteId) === target.line
+        try {
+          if (!isCurrent()) continue
+          await runAccountWork(async () => {
+            if (!isCurrent()) return
+            try {
+              await systemService.followToolRoutes?.({ ...request, isCurrent })
+            } catch (error) {
+              // 一家命令行工具没改成，不挡两家外部客户端检查各自的配置。
+              onFollowError(error)
+            }
+            if (isCurrent()) await systemService.followExternalClientRoutesNow?.(isCurrent)
+          })
+        } catch (error) {
+          onFollowError(error)
+        }
+      }
+    } finally {
+      // 不在单独的 finally 回调里清掉 running，避免最后一次看完 pending 后新来的请求无人处理。
+      running = null
+    }
+  }
+
+  function enqueue(request: ToolRouteFollowRequest = { reason: 'startup' }): void {
+    if (disposed || !ready || !owner) return
+    const siteId = readAccountSiteId()
+    const line = siteId === 'solov' || siteId === 'solov-api' ? routing.selection(siteId) : undefined
+    if (!line || readAccountOwner() !== owner) {
+      invalidate()
+      return
+    }
+    if (current?.owner === owner && current.siteId === siteId && current.line === line) {
+      // 唤醒和网络恢复即便线路没换也要补查，但同一轮还没跑完就合并。
+      if (running || (request.reason !== 'network' && request.reason !== 'resume')) return
+    } else {
+      const resumed = !current
+      current = { owner, siteId, line }
+      if (resumed) notifyReadyAccount(owner)
+    }
+    pending = { target: current, request }
+    running ??= Promise.resolve().then(drain)
+  }
+
+  return {
+    setReady() {
+      ready = true
+      enqueue()
+    },
+    setAccount(next: string | null) {
+      if (disposed) return
+      if (owner !== next) {
+        // 第一次恢复允许补查最近十分钟。换了账号，从新账号登录那一刻算，即使两人都还在等线路。
+        if (next && lastLogin && lastLogin !== next) notBefore = Date.now()
+        if (next) lastLogin = next
+        owner = next
+        invalidate()
+      }
+      enqueue()
+    },
+    routeChanged(fault?: boolean) { enqueue(fault === undefined ? undefined : { reason: 'route-changed', fault }) },
+    recheck(reason: 'resume' | 'network') { enqueue({ reason }) },
+    async whenIdle() { while (running) await running },
+    dispose() {
+      disposed = true
+      owner = null
+      lastLogin = null
+      invalidate()
+    },
+  }
+}
+
+/** 系统服务建好就开始探测。未决写入恢复、账号和工具绑定都就绪后才由主进程补查。 */
 export function startToolRouteFollowing(
-  routes: Pick<NetworkRoutes, 'relayRouteController' | 'toolRouteController' | 'toolRouteStatusBoard' | 'notifyRelayRouteChanged' | 'recheckRoutes'>,
+  routes: Pick<NetworkRoutes, 'relayRouteController' | 'toolRouteController' | 'toolRouting' | 'toolRouteStatusBoard' | 'notifyRelayRouteChanged' | 'recheckRoutes'>,
   options: ToolRouteFollowingOptions,
 ) {
   const { relayRouteController, toolRouteController, toolRouteStatusBoard, notifyRelayRouteChanged, recheckRoutes } = routes
   const { systemService, readAccountSiteId } = options
-  // 星芒账号的工具线路换了：主进程把四个工具配置里的地址定点改过去（xm 三线路 C9）。历史账号照旧
-  // 由界面收到应用线路那声以后走同步 Key。只有因为连不上换的（没通、劫持、服务端整体故障）才可能提示
-  // 重开（C10）。服务端切换、三线全挂这些状态变了也叫界面重读设置。
-  let toolRouteLine = toolRouteController.line()
+  const toolRouteFollowing = createToolRouteFollowQueue(routes.toolRouting, options)
+  // 星芒账号只跟工具线路。服务端切换或候选全挂时先让在途任务失效，恢复到原线路也会再查一次。
+  let previous = toolRouteController.snapshot()
   const unsubscribeToolRoutes = toolRouteController.subscribe((snapshot) => {
     toolRouteStatusBoard.update(snapshot)
-    const lineChanged = snapshot.line !== toolRouteLine
-    if (lineChanged) {
-      toolRouteLine = snapshot.line
+    const lineChanged = snapshot.line !== previous.line
+    const settledChanged = snapshot.settled !== previous.settled
+    previous = snapshot
+    if (readAccountSiteId() === 'solov' && (lineChanged || settledChanged)) {
       // Codex 对话太大换的线路由 codex-payload-limit.ts 那边自己提示重开，只说 Codex，这里不说「连不上换了」。
       const reason = snapshot.lastChange?.reason
-      void systemService.followToolRoutes?.({ reason: 'route-changed', fault: reason !== 'recovered' && reason !== 'payload-too-large' })
-      // Antigravity 不是 ProviderId，followToolRoutes 不管它，星芒账号的它跟的也是这条工具线路（复查 A 第 1 轮第 3 条）。
-      if (readAccountSiteId() === 'solov') void systemService.antigravity?.follow('route-changed')
+      toolRouteFollowing.routeChanged(lineChanged ? reason !== 'recovered' && reason !== 'payload-too-large' : undefined)
+      // Antigravity 有自己的账号和密钥逻辑，不走 CLI 的跟线服务。
+      if (snapshot.settled) void systemService.antigravity?.follow('route-changed')
     }
     if (lineChanged || readAccountSiteId() === 'solov') notifyRelayRouteChanged()
   })
-  // 历史账号的工具跟的是应用线路：命令行工具由界面收到换线那声以后整份写入跟过去，Antigravity 的设置在主进程里，
-  // 这里替它跟。只看当前账号那个站。
+  // 历史账号的工具跟本站应用线路，星芒账号的应用线路从不触发工具改写。
   const unsubscribeApplicationRoutes = relayRouteController.subscribe((siteId) => {
-    if (siteId === 'solov-api' && readAccountSiteId() === 'solov-api') void systemService.antigravity?.follow('route-changed')
+    if (siteId !== 'solov-api' || readAccountSiteId() !== siteId) return
+    const reason = relayRouteController.lastChange(siteId)?.reason
+    toolRouteFollowing.routeChanged(reason === 'health-failed' || reason === 'line-down')
+    void systemService.antigravity?.follow('route-changed')
   })
   toolRouteController.start()
   // 唤醒、网络恢复、点「重新检测」都马上查一轮工具线路（需求 5.1.4）和管理工具自己的应用线路（#1053：
   // 以前只查工具线路，换了网络以后账号、余额要等定时检查或者某次请求失败才开始换）。加速那边的 resume
   // 监听只在有加速时注册，不能挂在它上面。网络恢复没有现成的事件，隔 15 秒看一眼 net.isOnline()（只读
   // 本机状态，不出网）。
-  const onRouteResume = () => recheckRoutes('resume')
+  function recheck(trigger: 'network' | 'resume'): void {
+    recheckRoutes(trigger)
+    toolRouteFollowing.recheck(trigger)
+  }
+  const onRouteResume = () => recheck('resume')
   powerMonitor.on('resume', onRouteResume)
   let routeOnline = net.isOnline()
   const routeOnlineTimer = setInterval(() => {
     const online = net.isOnline()
-    if (online && !routeOnline) recheckRoutes('network')
+    if (online && !routeOnline) recheck('network')
     routeOnline = online
   }, 15_000)
   routeOnlineTimer.unref?.()
   function unsubscribeRouteFollowing(): void {
+    toolRouteFollowing.dispose()
     unsubscribeToolRoutes()
     unsubscribeApplicationRoutes()
   }
-  return { unsubscribeToolRoutes: unsubscribeRouteFollowing, onRouteResume, routeOnlineTimer }
+  return { unsubscribeToolRoutes: unsubscribeRouteFollowing, onRouteResume, routeOnlineTimer, toolRouteFollowing }
 }

@@ -227,17 +227,10 @@ export interface NativeConfigSummary extends Omit<NativeConfigInspection, 'apiKe
    * 没写进配置。开机补写只认这一种（#1153）；客户在密钥页、配置窗口自己选的那把不会是它。缺省 = 不是。
    */
   configurationKeyReplaced?: boolean
-  /**
-   * 配置里实际写的是星芒账号（solov）的哪条线路（xm 三线路 C12）：按地址逐字比，落在退役别名上的、
-   * 本站以外的地址都算 other。首页据此标「线路1 / 线路2 / 线路：其他地址」。只给星芒账号、只在配置
-   * 里有地址时才有；缺省 = 不标（历史账号照旧不标）。
-   */
+  /** 两站均按实际地址标注线路。官方账号与站外配置不标。 */
   relayLine?: 'direct' | 'primary' | 'other'
-  /**
-   * 换线路时自动改写的状态（xm 三线路 C9、C10）：restart = 改了以后要重开才生效；managed-elsewhere
-   * = 24 小时内被别的软件改回两次，星芒不再自动改它。缺省 = 没什么要说的。
-   */
-  relayRouteState?: 'restart' | 'managed-elsewhere'
+  /** 需重开、其他软件管理，或缺少可核实的本账号授权而保留原配置。 */
+  relayRouteState?: 'restart' | 'managed-elsewhere' | 'needs-confirmation'
   /**
    * 这份配置看起来是 CC Switch 写的（cc-switch-leftover.ts）：`proxy` = 它的本地代理
    * 接管占位，`provider` = 装过它且配置里有别处的连接。只是线索，不代表来源已确认，
@@ -935,6 +928,8 @@ export interface SeededToolDefaults {
    * 写完记录就到了第 10 版，以后不再换。缺省 = 不换。
    */
   codexWidenLegacyPermissions?: boolean
+  /** 只有主进程自动换线时指定。按本站托管地址合并整份设置，不能顺带重写密钥或补做一次初始配置。 */
+  routeMergeSiteId?: string
 }
 
 const MAX_GLOBAL_RESPONSE_LANGUAGE_BYTES = 64 * 1024
@@ -3812,6 +3807,9 @@ function createMergePlans(
   seeded: SeededToolDefaults = {},
 ): FilePlan[] {
   const paths = providerConfigPaths(provider, roots)
+  if (seeded.routeMergeSiteId !== undefined) {
+    return [createRouteMergePlan(provider, paths, seeded.routeMergeSiteId, siteBaseUrls[provider])]
+  }
   const initialPlans = new Map(
     createPlans(provider, apiKey, model, roots, siteBaseUrls, claudeStatusLineCommand, availableModels, cliHook, undefined, seeded)
       .map((plan) => [plan.path, plan]),
@@ -4320,7 +4318,7 @@ export function saveProviderConfig(
       : codexAuthOnlyRepair || codexSalvaged !== null
         ? createCodexRelayRepairPlans(apiKey, model, roots, siteBaseUrlsInput, cliHook, codexModelCatalog, codexSalvaged ?? undefined)
         : createPlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)),
-    ...globalResponseLanguagePlans(provider, roots, seeded),
+    ...(seeded.routeMergeSiteId === undefined ? globalResponseLanguagePlans(provider, roots, seeded) : []),
   ]
 
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
@@ -4382,6 +4380,38 @@ function locateProviderRoute(provider: ProviderId, paths: string[], text: string
       return { file: paths[0], current: readTomlString(text, keyPath), edits, rewrite: rewriteTomlStrings }
     }
   }
+}
+
+// 远端选择 merge 时仍然解析、合并并序列化整份设置，可以处理定点替换认不出的字符串写法。
+// 此处只有换线授权。复用定点模式的字段定位，避免补回客户删掉的权限、刷新型号或触碰独立的登录文件。
+function createRouteMergePlan(provider: ProviderId, paths: string[], siteId: string, target: string): FileWritePlan {
+  const invalid = () => new Error('无法确认工具配置中的线路，已保留原配置')
+  if (provider === 'gemini' || relaySiteExactEndpointIdForBaseUrl(siteId, provider, target) === 'other') throw invalid()
+  const original = requireRawConfigText(paths[0], '工具配置')
+  if (original === null) throw invalid()
+  const text = withoutByteOrderMark(original)
+  const location = locateProviderRoute(provider, paths, text, target, siteId)
+  if (location === 'unlocated' || !location.current || relaySiteEndpointIdForBaseUrl(siteId, provider, location.current) === null) {
+    throw invalid()
+  }
+  const json = provider === 'claude'
+  const parsed = json ? parseJsonRecordOrNull(text) : TOML.parse(text)
+  if (!parsed) throw invalid()
+  for (const edit of location.edits) {
+    let record: Record<string, unknown> = parsed
+    for (const field of edit.path.slice(0, -1)) {
+      const child = Object.hasOwn(record, field) ? record[field] : undefined
+      if (!isJsonRecord(child)) throw invalid()
+      record = child
+    }
+    const name = edit.path[edit.path.length - 1]
+    const current = Object.hasOwn(record, name) ? record[name] : undefined
+    if (typeof current !== 'string' || relaySiteEndpointIdForBaseUrl(siteId, provider, current) === null) throw invalid()
+    record[name] = target
+  }
+  const content = json ? jsonContent(parsed) : tomlContent(parsed)
+  if (!isDeepStrictEqual(parsed, json ? parseJsonRecordOrNull(content) : TOML.parse(content))) throw invalid()
+  return { path: location.file, content }
 }
 
 /**

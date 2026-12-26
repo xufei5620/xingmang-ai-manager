@@ -28,6 +28,8 @@ import {
   type ExternalClientInstallProgress,
   type ExternalClientLaunchResult,
   externalClientNames,
+  externalToolIds,
+  isActiveExternalToolId,
   type ExternalClientRuntimeStatus,
   type ExternalClientSourceSwitchResult,
   type ExternalClientStatus,
@@ -116,6 +118,14 @@ interface ExternalClientKeyCredential {
   baseUrl: string
   apiKey: string
   model: string | null
+}
+
+interface ExternalRouteAttempt {
+  site: RelaySite
+  owner: string | null
+  to: RelayEndpointId | undefined
+  currentSession(): boolean
+  current(): boolean
 }
 
 /** 比两个线路地址时不计末尾的斜杠：Claude Desktop 设置窗口里存的地址可能带一个。 */
@@ -465,9 +475,10 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
   async function scanExternalClients(force = false): Promise<ExternalClientStatus[]> {
     const started = ++externalScansStarted
+    const attempt = captureExternalRouteAttempt()
     // 本机盘点几分钟内复用（见 external-client-runtime 的缓存），配置每次都重读：
     // 保存配置之后那次刷新要看到的正是刚写下去的那份。
-    const clients = await followExternalClientRoutes(await externalClientRuntime.scan({ force }))
+    const clients = await followExternalClientRoutes(await externalClientRuntime.scan({ force }), attempt)
     // 反馈报告要答「客户端装没装、什么版本、配置指没指向当前账号」，而生成报告
     // 时不该再发一轮探测（同 latestTraySystem 的取舍）。这份快照就是那一段的
     // 数据源：只在用户自己点检测时更新。
@@ -841,80 +852,142 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     return queueExternalConfigWork(work)
   }
   /**
-   * 第四十三批 A：用户换了线路、重启以后，星芒替当前账号写进 Claude Desktop、WorkBuddy、
-   * OpenCode 的那一份跟着换到当前线路，只换地址，Key、型号和别的设置都不动。四个命令行工具
-   * #872 起已经这么换，规矩照那边：用户明确选过线路、地址是这个站登记过的另一条、归属对得上、
+   * 账号恢复或换线后，星芒替当前账号写进 Claude Desktop、WorkBuddy 的那一份跟着换到当前线路，
+   * 只换地址，Key、型号和别的设置都不动。规矩同 #872：线路已经定下、地址是这个站登记过的另一条、归属对得上、
    * 客户端没开着，四条都满足才写；开着就先不写，那一行带 routePending。和保存配置排同一个队。
-   * 检测时顺带做：开机那一次、「重新检测」、检查页「测试连接」之前那次都会走到。换过以后归属
+   * 主进程自己做，检测时也顺带做。换过以后归属
    * 记在新地址上：客户端要是又把旧的那份写了回来，那份不再算星芒的，不会来回改。
    *
    * 选过线路的人连读配置也排进队：同时有两次检测时，后一次要读到前一次换完的那份，不然
    * 首页会被它旧的结论盖回去。
    */
+  let externalRoutesDisposed = false
+  function captureExternalRouteAttempt(isCurrent?: () => boolean): ExternalRouteAttempt {
+    // 盘点本身也要等。先记下会话，防止等到一半退出重登同一账号，拿上一轮盘点结果写这一轮的文件。
+    const site = activeRelaySite()
+    const owner = serviceOptions.getExternalClientAccountId?.() ?? null
+    const revision = serviceOptions.getExternalClientSessionRevision?.()
+    const to = relayRouting.selection(site.id)
+    const currentSession = () => !externalRoutesDisposed && serviceOptions.getExternalClientSessionRevision?.() === revision
+      && (serviceOptions.getExternalClientAccountId?.() ?? null) === owner && activeRelaySite().id === site.id
+    const current = () => currentSession() && relayRouting.selection(site.id) === to && (isCurrent?.() ?? true)
+    return { site, owner, to, currentSession, current }
+  }
+
+  // 只跟线路：不要借首页的整轮检测触发换账号换 Key、下载组件或写首页快照。没给这两家记过归属时连盘点也省掉。
+  async function followExternalClientRoutesNow(isCurrent?: () => boolean): Promise<void> {
+    const attempt = captureExternalRouteAttempt(isCurrent)
+    const { owner, to } = attempt
+    try {
+      if (!owner || to === undefined || !attempt.current()) return
+      if (!externalToolIds.some((tool) => externalOwnership.recorded(tool, owner))) return
+      await checkExternalClientRoutes(attempt)
+    } finally {
+      // 先让这一轮比对前后两份待办（换回原线路时要撤下提示），盘点失败了也要撤掉旧线路的定时器。
+      syncExternalRouteTimer()
+    }
+  }
+
+  async function checkExternalClientRoutes(attempt: ExternalRouteAttempt): Promise<void> {
+    const statuses = await externalClientRuntime.scan({ force: true })
+    if (attempt.current()) await followExternalClientRoutes(statuses, attempt, true)
+  }
+
   // C11：外部客户端开着、换线路要等它退出的，每 5 分钟只看一眼它的进程（runtime.stillRunning，不做整轮盘点），
   // 星芒窗口回到前台时也看一眼（同一个客户端两次至少隔 2 分钟）；退了就整轮检测一次，换线路在那一轮里做，
   // 写之前照旧再盘点一次（followExternalClientRoute 的 recheck）。一直看到换成、线路又变、换账号或星芒退出，
   // 不设次数上限：Claude Desktop 往往整天开着。看不出开没开的（检测失败）退成每 15 分钟整轮检测一次。
   // 跟着工具换 Key 开着等的（#1113）也记在这里，两个站都等，那一行带 keyPending。
-  const externalRoutePending = new Map<ExternalToolId, { path: string; checkedAt: number; scannedAt: number }>()
+  const externalRoutePending = new Map<ExternalToolId, {
+    path: string | null
+    checkedAt: number
+    scannedAt: number
+    attempt: ExternalRouteAttempt
+    routePending: boolean
+    keyPending: boolean
+  }>()
   let cancelExternalRouteRecheck: (() => void) | null = null
+  let recheckingExternalRoutes = false
   const externalRouteRecheckMs = 5 * 60 * 1000
   const externalRouteFocusGapMs = 2 * 60 * 1000
   const externalRouteFullScanMs = 15 * 60 * 1000
 
   function noteExternalRoutePending(
-    statuses: readonly ExternalClientRuntimeStatus[],
     clients: readonly ExternalClientStatus[],
-    keyPending: ReadonlySet<ExternalToolId> = new Set(),
+    attempt: ExternalRouteAttempt,
+    keyPending?: ReadonlySet<ExternalToolId>,
   ): void {
+    if (!attempt.current()) return
     const now = toolRouteNow()
+    for (const [tool, entry] of externalRoutePending) {
+      if (!clients.some((client) => client.tool === tool) && (keyPending || !entry.keyPending)) externalRoutePending.delete(tool)
+    }
     for (const client of clients) {
-      const clientPath = statuses.find((status) => status.tool === client.tool)?.path ?? null
-      if (((client.routePending && client.routeRecheck) || keyPending.has(client.tool)) && clientPath) {
-        const known = externalRoutePending.get(client.tool)
-        externalRoutePending.set(client.tool, known?.path === clientPath ? known : { path: clientPath, checkedAt: now, scannedAt: now })
+      const known = externalRoutePending.get(client.tool)
+      // 只跟线路的那轮不看密钥，也就不能把另一轮记下的等待换 Key 抹掉。
+      const waitingForKey = keyPending?.has(client.tool) ?? Boolean(known?.keyPending && known.attempt.currentSession())
+      const routePending = Boolean(client.routePending && client.routeRecheck)
+      if (routePending || waitingForKey) {
+        // 后台挂起时通知窗口重读；重读不能把队列给的取消条件盖成一次无条件的重试。
+        const same = known?.path === client.path && known.attempt.current()
+        externalRoutePending.set(client.tool, {
+          path: client.path, attempt: same && keyPending ? known.attempt : attempt, routePending, keyPending: waitingForKey,
+          checkedAt: same ? known.checkedAt : now, scannedAt: same ? known.scannedAt : now,
+        })
       } else {
         externalRoutePending.delete(client.tool)
       }
     }
+    syncExternalRouteTimer()
+  }
+
+  function syncExternalRouteTimer(): void {
+    for (const [tool, entry] of externalRoutePending) {
+      if (!(entry.keyPending ? entry.attempt.currentSession() : entry.attempt.current())) externalRoutePending.delete(tool)
+    }
     if (!externalRoutePending.size) {
       cancelExternalRouteRecheck?.()
       cancelExternalRouteRecheck = null
-    } else if (!cancelExternalRouteRecheck) {
-      cancelExternalRouteRecheck = scheduleToolRouteTimer(() => {
+    } else if (!cancelExternalRouteRecheck && !recheckingExternalRoutes) {
+      const cancel = scheduleToolRouteTimer(() => {
+        if (cancelExternalRouteRecheck !== cancel) return
         cancelExternalRouteRecheck = null
         void recheckExternalRoutes('timer')
       }, externalRouteRecheckMs)
+      cancelExternalRouteRecheck = cancel
     }
   }
 
   async function recheckExternalRoutes(trigger: 'timer' | 'focus'): Promise<void> {
-    const now = toolRouteNow()
-    let rescan = false
-    for (const [tool, entry] of [...externalRoutePending]) {
-      if (trigger === 'focus' && now - entry.checkedAt < externalRouteFocusGapMs) continue
-      entry.checkedAt = now
-      const running = await externalClientRuntime.stillRunning?.(tool, entry.path) ?? null
-      if (running === false || (running === null && now - entry.scannedAt >= externalRouteFullScanMs)) {
+    if (externalRoutesDisposed || recheckingExternalRoutes) return
+    recheckingExternalRoutes = true
+    try {
+      syncExternalRouteTimer()
+      const now = toolRouteNow()
+      const waiting = new Map(externalRoutePending)
+      for (const [tool, entry] of waiting) {
+        if (externalRoutePending.get(tool) !== entry) continue
+        if (trigger === 'focus' && now - entry.checkedAt < externalRouteFocusGapMs) continue
+        entry.checkedAt = now
+        const running = entry.path ? await externalClientRuntime.stillRunning?.(tool, entry.path) ?? null : null
+        // 进程检查期间可能退出、重登或另一次检测替换了待办。旧回调不能替新任务发起一次检测。
+        syncExternalRouteTimer()
+        if (externalRoutePending.get(tool) !== entry) continue
+        if (running === true || (running === null && now - entry.scannedAt < externalRouteFullScanMs)) continue
         entry.scannedAt = now
-        rescan = true
+        if (entry.keyPending) await scanExternalClients(true)
+        else await checkExternalClientRoutes(entry.attempt)
+        if (entry.attempt.currentSession() && [...waiting.keys()].some((id) => !externalRoutePending.has(id))) {
+          serviceOptions.onToolRouteFollowed?.()
+          if (entry.keyPending) serviceOptions.onExternalClientsChanged?.()
+        }
+        break
       }
-    }
-    if (rescan) {
-      const waiting = new Set(externalRoutePending.keys())
-      try {
-        await scanExternalClients(true)
-      } catch (error) {
-        runtimeLog?.log('warn', 'config', 'external-client.route.recheck-failed', '外部客户端这次没检测成，稍后再看', { reason: credentialFailureReason(error) })
-      }
-      // 换成了的那几个界面要重读；没换成的照旧等。
-      if ([...waiting].some((tool) => !externalRoutePending.has(tool))) serviceOptions.onToolRouteFollowed?.()
-    }
-    if (externalRoutePending.size && !cancelExternalRouteRecheck) {
-      cancelExternalRouteRecheck = scheduleToolRouteTimer(() => {
-        cancelExternalRouteRecheck = null
-        void recheckExternalRoutes('timer')
-      }, externalRouteRecheckMs)
+    } catch (error) {
+      runtimeLog?.log('warn', 'config', 'external-client.route.recheck-failed', '外部客户端这次没检测成，稍后再看', { reason: credentialFailureReason(error) })
+    } finally {
+      recheckingExternalRoutes = false
+      syncExternalRouteTimer()
     }
   }
 
@@ -924,17 +997,26 @@ export function createExternalClientRouteService(context: ServiceContext, depend
 
   // 星芒退出时停掉还在等客户端退出的那次回头看（createSystemService 的 disposeToolRoutes 调）。
   function cancelPendingExternalRouteRecheck(): void {
+    externalRoutesDisposed = true
+    externalRoutePending.clear()
+    externalRoutesFollowed.clear()
     cancelExternalRouteRecheck?.()
     cancelExternalRouteRecheck = null
   }
 
-  async function followExternalClientRoutes(statuses: readonly ExternalClientRuntimeStatus[]): Promise<ExternalClientStatus[]> {
+  async function followExternalClientRoutes(
+    scanned: readonly ExternalClientRuntimeStatus[],
+    attempt: ExternalRouteAttempt,
+    routesOnly = false,
+  ): Promise<ExternalClientStatus[]> {
+    const statuses = scanned.filter((status) => isActiveExternalToolId(status.tool))
     const describe = () => Promise.all(statuses.map(describeExternalClient))
-    const to = relayRouting.selection(activeRelaySite().id)
+    const { to } = attempt
+    if (!attempt.current()) return routesOnly ? [] : describe()
     if (to === undefined && !await externalKeyTarget(statuses)) {
       const clients = await describe()
       // 之前开着等换 Key 的，现在不用换了（客户自己重配过、Claude Code 又换了别的）：别再隔 5 分钟看一眼。
-      if (externalRoutePending.size) noteExternalRoutePending(statuses, clients)
+      if (externalRoutePending.size) noteExternalRoutePending(clients, attempt, new Set())
       return clients
     }
     const work = async () => {
@@ -947,8 +1029,9 @@ export function createExternalClientRouteService(context: ServiceContext, depend
         return client && status.installed && !status.detectionError && client.configurationSource === 'other' ? [{ status, client, to }] : []
       })
       for (const { status, client, to } of candidates) {
+        if (!attempt.current()) break
         try {
-          const next = await followExternalClientRoute(status, client, to)
+          const next = await followExternalClientRoute(status, client, to, attempt)
           if (next) updated.set(status.tool, next)
         } catch (error) {
           runtimeLog?.log('warn', 'config', 'external-client.route.failed', `${externalClientNames[status.tool]} 的连接线路这次没换成，下次检测再试`, {
@@ -959,18 +1042,22 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       // 换 Key 放在换线路之后：两样都要换时，这一轮先换地址；旧 Key 在新线路上不认、地址没换成的，Key 照样换，
       // 地址下一轮再换。排队这会儿工具的 Key 可能又换过，所以进了队再看一次。
       const keyPending = new Set<ExternalToolId>()
-      const keyTarget = await externalKeyTarget(statuses)
+      const keyTarget = !routesOnly && attempt.current() ? await externalKeyTarget(statuses) : null
       if (keyTarget) {
         for (const status of statuses) {
+          if (!attempt.current()) break
           const client = updated.get(status.tool) ?? clients.find((entry) => entry.tool === status.tool)
           if (!client || !status.installed || status.detectionError) continue
-          const followed = await followExternalClientKey(status, client, keyTarget)
+          const followed = await followExternalClientKey(status, client, keyTarget, attempt.currentSession)
           if (followed.client) updated.set(status.tool, followed.client)
           if (followed.pending) keyPending.add(status.tool)
         }
       }
       const result = clients.map((client) => updated.get(client.tool) ?? client)
-      noteExternalRoutePending(statuses, result, keyPending)
+      const changed = routesOnly && (result.some((client) => updated.get(client.tool)?.configured)
+        || result.some((client) => Boolean(client.routePending) !== Boolean(externalRoutePending.get(client.tool)?.routePending)))
+      noteExternalRoutePending(result, attempt, routesOnly ? undefined : keyPending)
+      if (changed && attempt.current()) serviceOptions.onExternalClientsChanged?.()
       return result
     }
     return queueExternalConfigWork(work)
@@ -1033,7 +1120,10 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     } finally {
       // 最后一次看完和这里之间没有 await：之后再叫的另起一轮，不会挂在一个已经不再回头看的轮次上。
       followingManagedKeys = null
-      if (externalKeysFollowed !== before) serviceOptions.onToolRouteFollowed?.()
+      if (externalKeysFollowed !== before && !externalRoutesDisposed) {
+        serviceOptions.onToolRouteFollowed?.()
+        serviceOptions.onExternalClientsChanged?.()
+      }
     }
   }
   /**
@@ -1048,18 +1138,19 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     status: ExternalClientRuntimeStatus,
     client: ExternalClientStatus,
     target: ManagedKeyFollowTarget,
+    currentSession: () => boolean,
   ): Promise<{ client: ExternalClientStatus | null; pending: boolean }> {
     const { tool } = status
     const name = externalClientNames[tool]
     const activeSite = activeRelaySite()
     const { owner } = target
     const assertContext = () => {
-      if (activeRelaySite().id !== activeSite.id || (serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) {
+      if (!currentSession() || (serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) {
         throw new Error('账号已变化，这次不换密钥')
       }
     }
     const change = await externalClientKeyChange(status, client, activeSite, target)
-    if (!change) return { client: null, pending: false }
+    if (!change || !currentSession()) return { client: null, pending: false }
     const { found, next } = change
     const switched = change.from !== owner
     const detail = { tool, route: found.route.endpointId, ...(switched ? { accountSwitch: true } : {}) }
@@ -1206,20 +1297,16 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     status: ExternalClientRuntimeStatus,
     client: ExternalClientStatus,
     to: RelayEndpointId,
+    attempt: ExternalRouteAttempt,
   ): Promise<ExternalClientStatus | null> {
     const { tool } = status
     const name = externalClientNames[tool]
-    const activeSite = activeRelaySite()
-    const owner = serviceOptions.getExternalClientAccountId?.() ?? null
+    const { site: activeSite, owner } = attempt
     if (owner === null) return null
     const followedKey = JSON.stringify([tool, owner])
     const baseUrl = tool === 'claudeDesktop' ? activeSite.providerBaseUrls.claude : activeSite.providerBaseUrls.codex
-    const assertContext = () => {
-      if (activeRelaySite().id !== activeSite.id || (serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) {
-        throw new Error('账号已变化，这次不换线路')
-      }
-    }
     const found = await externalClientRouteCredential(status, activeSite, owner)
+    if (!attempt.current()) return null
     if (!found) {
       // 换过的又回到原来那份：归属已经记在新地址上，不会再换，只在日志里说一次。
       const followed = externalRoutesFollowed.get(followedKey)
@@ -1231,17 +1318,21 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       return null
     }
     const detail = { tool, from: found.from, to }
+    const assertContext = () => {
+      if (!attempt.current()) throw new Error('账号已变化，这次不换线路')
+      if (!externalOwnership.matches(tool, owner, found.ownedBaseUrl, found.apiKey)) throw new Error('外部客户端配置归属已变化')
+    }
+    assertContext()
     if (found.baseUrl === baseUrl) {
       // 地址已经在当前线路上，归属还记在原来那条：上回换完没记上（记归属那一步失败，或者星芒
       // 正好在两步之间退出）。客户端那份不用再动，补记归属就行。
-      assertContext()
       await externalOwnership.rewrite(tool, owner, baseUrl, found.apiKey)
       runtimeLog?.log('info', 'config', 'external-client.route.recorded', `${name} 已在当前连接线路上，补记归属`, detail)
       return await describeExternalClient(status)
     }
-    // 开着先不写：星芒账号隔 5 分钟回头看一眼，关了自动换（C11）；历史账号照旧等客户点「重新检测」。
+    // 开着先不写：两个站都隔 5 分钟回头看一眼，关了自动换。
     // 一开始就开着的、拉清单那几秒里才打开的（下面 catch 那一支）都按这一份标，不然后者关掉以后没人回头看（总单 #34）。
-    const deferred = { routePending: true, ...(activeSite.id === 'solov' ? { routeRecheck: true } : {}) }
+    const deferred = { routePending: true, routeRecheck: true }
     if (status.running) {
       runtimeLog?.log('info', 'config', 'external-client.route.deferred', `${name} 还开着，连接线路暂未改动`, detail)
       return { ...client, ...deferred }
@@ -1258,11 +1349,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const recheck = async () => {
         latest.status = (await externalClientRuntime.scan({ fresh: true })).find((entry) => entry.tool === tool) ?? { ...status, installed: false }
         if (latest.status.running) throw new Error(`${name} 还开着，已保留原配置`)
-        if (!latest.status.installed || latest.status.detectionError) throw new Error(`${name} 这次没认出来开没开，已保留原配置`)
+        if (!latest.status.installed || latest.status.detectionError || latest.status.path !== status.path
+          || JSON.stringify(latest.status.workBuddyEditions) !== JSON.stringify(status.workBuddyEditions)) {
+          throw new Error(`${name} 这次没认出来开没开，已保留原配置`)
+        }
         assertContext()
       }
       await moveExternalClientRoute(status, { from: found.baseUrl, to: baseUrl, apiKey: found.apiKey }, assertContext, recheck)
       latest.moved = true
+      assertContext()
       externalRoutesFollowed.set(followedKey, { from: found.from, baseUrl: found.baseUrl, apiKey: found.apiKey })
       await externalOwnership.rewrite(tool, owner, baseUrl, found.apiKey)
       runtimeLog?.log('info', 'config', 'external-client.route.followed', `已把 ${name} 换到当前连接线路`, detail)
@@ -1291,7 +1386,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     status: ExternalClientRuntimeStatus,
     activeSite: RelaySite,
     owner: string,
-  ): Promise<{ from: RelayEndpointId; baseUrl: string; apiKey: string; model: string | null } | null> {
+  ): Promise<{ from: RelayEndpointId; ownedBaseUrl: string; baseUrl: string; apiKey: string; model: string | null } | null> {
     const provider = status.tool === 'claudeDesktop' ? 'claude' : 'codex'
     const current = activeSite.providerBaseUrls[provider]
     const routes = relaySiteProviderBaseUrlVariants(activeSite.id, provider)
@@ -1305,15 +1400,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const route = gateway ? ownedRoute(gateway.apiKey) : undefined
       if (!gateway || !route) return null
       const at = sameRouteUrl(gateway.baseUrl, current) ? current : sameRouteUrl(gateway.baseUrl, route.baseUrl) ? route.baseUrl : null
-      return at ? { ...gateway, from: route.from, baseUrl: at } : null
+      return at ? { ...gateway, from: route.from, ownedBaseUrl: route.baseUrl, baseUrl: at } : null
     }
     for (const route of routes) {
       const credential = await externalClientProbeCredential(status, route.baseUrl, (apiKey) => ownedRoute(apiKey) === route)
-      if (credential) return { ...credential, from: route.from, baseUrl: route.baseUrl }
+      if (credential) return { ...credential, from: route.from, ownedBaseUrl: route.baseUrl, baseUrl: route.baseUrl }
     }
     const credential = await externalClientProbeCredential(status, current, (apiKey) => ownedRoute(apiKey) !== undefined)
     const route = credential ? ownedRoute(credential.apiKey) : undefined
-    return credential && route ? { ...credential, from: route.from, baseUrl: current } : null
+    return credential && route ? { ...credential, from: route.from, ownedBaseUrl: route.baseUrl, baseUrl: current } : null
   }
   /**
    * 只改地址的那一笔写：Claude Desktop 改网关地址，WorkBuddy、OpenCode 改星芒那几条的地址。
@@ -1348,6 +1443,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     checkExternalClientConnection,
     configureExternalTool,
     switchExternalClientSource,
+    followExternalClientRoutesNow,
     recheckPendingExternalRoutes,
     followManagedKeysNow,
     cancelPendingExternalRouteRecheck,

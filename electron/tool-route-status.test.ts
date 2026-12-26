@@ -3,7 +3,7 @@ import { buildToolRouteReport, createToolRouteStatusBoard, toolRouteHijackNotice
 import type { ToolRouteSnapshot } from './tool-route-controller'
 
 function snapshot(overrides: Partial<ToolRouteSnapshot> = {}): ToolRouteSnapshot {
-  return { line: 'direct', automatic: true, serverSwitching: false, outage: null, lastChange: null, ...overrides }
+  return { line: 'direct', settled: true, automatic: true, serverSwitching: false, outage: null, lastChange: null, ...overrides }
 }
 
 function deferred<T>() {
