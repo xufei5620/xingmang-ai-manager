@@ -1,0 +1,114 @@
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createFakeChat } from '../../code-workbench/fake-chat.test-support'
+import { activeRelocatedFolderPolicy, configureRelocatedFolderAccess, setRelocatedFolderPolicy } from '../../relocated-folders'
+import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
+import { createCodingRuntime } from './coding'
+
+const electron = vi.hoisted(() => ({ showOpenDialog: vi.fn(), openPath: vi.fn(async () => '') }))
+vi.mock('electron', () => ({ dialog: { showOpenDialog: electron.showOpenDialog }, shell: { openPath: electron.openPath } }))
+
+const initialPolicy = activeRelocatedFolderPolicy()
+let root: string
+let project: string
+
+beforeEach(() => {
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-coding-domain-')))
+  project = path.join(root, 'shop')
+  fs.mkdirSync(project)
+  electron.showOpenDialog.mockReset().mockResolvedValue({ canceled: false, filePaths: [project] })
+  electron.openPath.mockClear()
+})
+
+afterEach(async () => {
+  setRelocatedFolderPolicy(initialPolicy)
+  await fs.promises.rm(root, { recursive: true, force: true })
+})
+
+function take<T>(result: UiResult<T>): T {
+  if (!result.ok) throw new Error(result.error.code)
+  return result.data
+}
+
+function createFixture(nativeChat: unknown = createFakeChat().chat) {
+  let lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  const runtimeLog = { log: vi.fn(), exception: vi.fn() }
+  const externalShell = { openExternal: vi.fn(), openPath: vi.fn(async () => undefined) }
+  const runtime = createCodingRuntime({
+    userDataDirectory: path.join(root, 'data'),
+    runtimeLog,
+    accountSessionReady: Promise.resolve(),
+    captureAccount: () => lease && { lease, isCurrent: () => true },
+    mainWindow: () => ({}) as never,
+    nativeChat: nativeChat as never,
+    hostOptions: { externalShell } as never,
+  })
+  return { runtime: runtime!, runtimeLog, externalShell, setLease(next: UiAccountLease | null) { lease = next } }
+}
+
+describe('coding domain runtime', () => {
+  it('stays unavailable until the conversation service offers what the main process needs', () => {
+    expect(createFixture(null).runtime).toBeNull()
+    expect(createFixture({ createConversation: vi.fn() }).runtime).toBeNull()
+    expect(createFixture().runtime).not.toBeNull()
+  })
+
+  it('adds a chosen folder, writes it under this account, and opens it again', async () => {
+    const { runtime, externalShell } = createFixture()
+    const { project: added } = take(await runtime.service.addProject())
+    expect(electron.showOpenDialog).toHaveBeenCalledWith({}, { title: '选择项目文件夹', properties: ['openDirectory', 'createDirectory'] })
+    expect(added?.name).toBe('shop')
+    expect(fs.existsSync(path.join(root, 'data', 'code-workbench', 'v1', 'xm', 'user-7', 'workspace.json'))).toBe(true)
+    take(await runtime.service.openFolder({ projectId: added!.projectId }))
+    expect(externalShell.openPath).toHaveBeenCalledWith(project)
+
+    await fs.promises.rm(project, { recursive: true, force: true })
+    fs.writeFileSync(project, 'no longer a folder')
+    expect(await runtime.service.openFolder({ projectId: added!.projectId })).toMatchObject({ ok: false, error: { code: 'FOLDER_MISSING' } })
+    expect(externalShell.openPath).toHaveBeenCalledTimes(1)
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
+  it('reads changes only while the app runs with ordinary permission', async () => {
+    execFileSync('git', ['-C', project, 'init', '--quiet'])
+    fs.writeFileSync(path.join(project, 'a.txt'), 'a\n')
+    const { runtime } = createFixture()
+    const { projectId } = take(await runtime.service.addProject()).project!
+    setRelocatedFolderPolicy(null)
+    expect(take(await runtime.service.listChanges({ projectId }))).toEqual({ status: 'unsupported', reason: 'elevated' })
+    configureRelocatedFolderAccess('same-user', { geteuid: () => 501 })
+    expect(take(await runtime.service.listChanges({ projectId }))).toMatchObject({ status: 'ready', files: [{ name: 'a.txt', kind: 'added' }] })
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
+  it('never writes a folder name into the log', async () => {
+    const { runtime, runtimeLog, externalShell } = createFixture()
+    const { projectId } = take(await runtime.service.addProject()).project!
+    externalShell.openPath.mockRejectedValueOnce(Object.assign(new Error(`cannot open ${project}`), { code: 'EACCES' }))
+    expect(await runtime.service.openFolder({ projectId })).toMatchObject({ ok: false })
+    expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'main', 'coding.step-failed', expect.any(String), { step: 'folder', error: 'Error EACCES' })
+    expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain('shop')
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
+  it('forgets the projects of the person who left', async () => {
+    const { runtime, setLease } = createFixture()
+    take(await runtime.service.addProject())
+    const previous: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+    const lease: UiAccountLease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    const events = vi.fn()
+    runtime.service.subscribe(events)
+    await runtime.quiesce?.()
+    setLease(lease)
+    runtime.accountChanged?.({ lease, previous, userChanged: true })
+    runtime.transitionSettled?.()
+    await vi.waitFor(() => expect(events).toHaveBeenCalledExactlyOnceWith({ type: 'workspace-changed', sessionRevision: 2, snapshot: { projects: [], tasks: [] } }))
+    runtime.dispose?.()
+  })
+})
