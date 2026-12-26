@@ -36,10 +36,12 @@ const fs = require('node:fs')
 const http = require('node:http')
 const http2 = require('node:http2')
 const path = require('node:path')
+const tcp = require('node:net')
 const { app, net, session } = require('electron')
 const { createChromiumSessionFetch } = require('./chromium-session-fetch.js')
 
 app.commandLine.appendSwitch('disable-quic')
+if (process.env.XM_SMOKE_HTTP2 === 'off') app.commandLine.appendSwitch('disable-http2')
 // 只对着本机那张一次性证书用，星芒自己从来不关证书检查。
 app.commandLine.appendSwitch('ignore-certificate-errors')
 app.disableHardwareAcceleration()
@@ -176,7 +178,51 @@ async function main() {
   })
 }
 
-app.whenReady().then(main).then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
+// 上传很慢、这段时间服务器一个字没回：HTTP/2 上 Chromium 会先问一声对方还在不在（PING），没等到回应就换一条
+// 连接把整个 POST 再发一次，新建的连接也一样（A41-1）。中间这一层让第一条连接只进不出，上传照样送到服务器。
+const slowBodyBytes = 20 * 1024 * 1024
+// 整份要在 PING 失败（约第 20 秒）之前送到，又要让第 10 秒以后还有没写完的，所以按时间算着放行，不按定时器的次数：
+// Windows 的定时器粗，一次放一块会慢一倍。
+const slowBytesPerMs = 1.2 * 1024 * 1024 / 1000
+const oneWayAfterBytes = 256 * 1024
+const cutAfterMs = 26_000
+function createOneWayRelay(port) {
+  let connections = 0
+  return tcp.createServer((client) => {
+    const oneWay = connections++ === 0
+    const upstream = tcp.connect(port, '127.0.0.1')
+    const drop = () => { client.destroy(); upstream.destroy() }
+    for (const socket of [client, upstream]) { socket.on('error', drop); socket.on('close', drop) }
+    if (!oneWay) { client.pipe(upstream); upstream.pipe(client); return }
+    let sent = 0
+    upstream.on('data', (chunk) => { if (sent < oneWayAfterBytes) client.write(chunk) })
+    const startedAt = Date.now()
+    client.on('data', (chunk) => {
+      sent += chunk.length
+      upstream.write(chunk)
+      client.pause()
+      setTimeout(() => client.resume(), Math.max(0, sent / slowBytesPerMs - (Date.now() - startedAt)))
+    })
+    // 真断网时 HTTP/1.1 也是等到连接断才算失败，这里替它断：等过了 HTTP/2 会重发的时候，并且这一份已经收完。
+    const timer = setInterval(() => {
+      if (Date.now() - startedAt >= cutAfterMs && received.length > 0) drop()
+    }, 250)
+    client.on('close', () => clearInterval(timer))
+  })
+}
+async function slowUpload() {
+  const expected = Number(process.env.XM_SMOKE_EXPECTED)
+  const windowBytes = slowBodyBytes * 2
+  const server = http2.createSecureServer({ allowHTTP1: true, settings: { initialWindowSize: windowBytes }, key: fs.readFileSync(path.join(__dirname, 'key.pem')), cert: fs.readFileSync(path.join(__dirname, 'cert.pem')) }, handle)
+  server.on('session', (opened) => { opened.setLocalWindowSize(windowBytes); opened.on('error', () => undefined) })
+  const origin = 'https://127.0.0.1:' + await listen(createOneWayRelay(await listen(server)))
+  const call = chromiumSessionFetch(freshSession())
+  const outcome = await call(origin + '/slow', { method: 'POST', body: Buffer.alloc(slowBodyBytes, 1), redirect: 'manual' }).then(({ status }) => status, (error) => error.message)
+  assert.deepEqual(received, Array(expected).fill('POST /slow ' + slowBodyBytes), 'the caller saw: ' + outcome)
+  console.log('ok - HTTP/2 ' + process.env.XM_SMOKE_HTTP2 + ': a slow upload nobody answers arrives ' + expected + ' time(s); the caller saw: ' + outcome)
+}
+
+app.whenReady().then(process.env.XM_SMOKE_HTTP2 ? slowUpload : main).then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
 `
 
 try {
@@ -189,13 +235,22 @@ try {
   // 跑道上设了代理也不能带进来：要数的是连接，不是代理。
   for (const name of Object.keys(environment)) if (/^(https?|all|no)_proxy$/i.test(name)) delete environment[name]
   const linuxFlags = process.platform === 'linux' ? ['--no-sandbox', '--ozone-platform=headless', '--headless'] : []
-  const child = spawn(electron, [root, `--user-data-dir=${path.join(root, 'profile')}`, ...linuxFlags], { stdio: 'inherit', env: environment })
-  const code = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`Electron did not finish within ${totalBudgetMs / 1000} s`)) }, totalBudgetMs)
-    child.once('error', reject)
-    child.once('exit', (exitCode) => { clearTimeout(timer); resolve(exitCode) })
-  })
-  assert.equal(code, 0, 'the Electron half of this smoke failed')
+  const run = async (name, extra) => {
+    const child = spawn(electron, [root, `--user-data-dir=${path.join(root, `profile-${name}`)}`, ...linuxFlags], { stdio: 'inherit', env: { ...environment, ...extra } })
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`Electron (${name}) did not finish within ${totalBudgetMs / 1000} s`)) }, totalBudgetMs)
+      child.once('error', reject)
+      child.once('exit', (exitCode) => { clearTimeout(timer); resolve(exitCode) })
+    })
+    assert.equal(code, 0, `the Electron half of this smoke failed (${name})`)
+  }
+  await run('main', {})
+  // 开关是整个进程的，所以分两个进程；各要二十几秒，一起跑。开着的那个要求真的收到两次，道理同第一项。
+  const slow = await Promise.allSettled([
+    run('http2-on', { XM_SMOKE_HTTP2: 'on', XM_SMOKE_EXPECTED: '2' }),
+    run('http2-off', { XM_SMOKE_HTTP2: 'off', XM_SMOKE_EXPECTED: '1' }),
+  ])
+  for (const result of slow) if (result.status === 'rejected') throw result.reason
   console.log('PASS: requests that change something on the server arrive once')
 } finally {
   // 子进程可能还占着文件；临时目录删不掉不该盖住上面真正的结果。
