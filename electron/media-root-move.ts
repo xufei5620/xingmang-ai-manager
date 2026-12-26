@@ -800,6 +800,53 @@ async function completeSwitched(session: RecoverySession, transaction: MoveTrans
   }, live)
 }
 
+/**
+ * The table already points at the new folder, whose disk is gone. Nothing could
+ * be saved there yet, because the journal still blocks every delivery, so the
+ * table before the switch is simply the right one again.
+ */
+async function switchBack(session: RecoverySession, raw: Buffer, transaction: MoveTransaction): Promise<void> {
+  await session.locked(async () => {
+    const before = await readMediaRootTable(session, tableBackupPath(session))
+    if (before?.table.activeRootId !== transaction.fromRootId || before.table.generation !== transaction.expectedGeneration
+      || !isDeepStrictEqual(await readTransaction(session), transaction)) unverifiable()
+    await writeRecoveryJson(mediaRootTablePath(session), raw, mediaRootTableDocument(session.owner, before.table),
+      session.assertCurrent, assertMediaRootBackup)
+  })
+}
+
+function tableBackupPath(session: RecoverySession): string {
+  return path.join(path.dirname(mediaRootTablePath(session)), '.roots.json.bak')
+}
+
+/**
+ * Moves that were taken back while their target was not connected. Nothing in
+ * the folder itself tells such a target from one that was used and then lost
+ * its credential, so this is written down here. The classic version ignores it.
+ */
+function abandonedPath(session: RecoverySession): string {
+  return path.join(path.dirname(mediaRootTablePath(session)), 'abandoned-moves.json')
+}
+
+async function readAbandoned(session: RecoverySession): Promise<{ raw: Buffer | null; ids: string[] }> {
+  const raw = await readRecoveryFile(abandonedPath(session), mediaRootJsonLimit)
+  session.assertCurrent()
+  if (!raw) return { raw, ids: [] }
+  const value = parseStrictJson(raw, mediaRootJsonLimit)
+  const { siteId, userId } = session.owner
+  if (!isRealmRecord(value) || value.version !== 1 || value.siteId !== siteId || value.userId !== userId
+    || !Array.isArray(value.moves) || !value.moves.every(isRecoveryUuid)) unverifiable()
+  return { raw, ids: value.moves }
+}
+
+async function noteAbandoned(session: RecoverySession, transactionId: string): Promise<void> {
+  const { raw, ids } = await readAbandoned(session)
+  if (ids.includes(transactionId)) return
+  await writeRecoveryJson(abandonedPath(session), raw, {
+    version: 1, siteId: session.owner.siteId, userId: session.owner.userId, moves: [...ids, transactionId].slice(-500),
+  }, session.assertCurrent, () => undefined)
+}
+
 /** Restores the target exactly and removes only what this move wrote. The source was never changed. */
 async function undo(session: RecoverySession, transaction: MoveTransaction, custom: string | null): Promise<void> {
   await session.locked(async () => {
@@ -811,7 +858,10 @@ async function undo(session: RecoverySession, transaction: MoveTransaction, cust
       if (isPlaced(live, transaction.transactionId)) publishRecoveryDirectory(live, stage, session.assertCurrent)
       if (recoveryDirectoryExists(previous)) publishRecoveryDirectory(previous, live, session.assertCurrent)
       if (recoveryDirectoryExists(stage)) await removeStaged(stage, transaction.transactionId)
-    }
+    } else await noteAbandoned(session, transaction.transactionId)
+    // After switching back the backup is the newer table, and would block every later change.
+    const backup = await readMediaRootTable(session, tableBackupPath(session))
+    if (backup && backup.table.generation > saved.table.generation) fs.unlinkSync(tableBackupPath(session))
     await finishTransaction(session, transaction)
   })
 }
@@ -895,8 +945,8 @@ async function inspectTarget(session: RecoverySession, table: MediaRootTable, cu
 
 /**
  * A change of folder was cancelled while its target was not connected. What it
- * had already done there is taken back once the folder is seen again, but only
- * while it is still exactly what that move wrote. Caller holds the inbox lock.
+ * had already done there is taken back once the folder is seen again: only for a
+ * move that is noted as given up, and only while it is still what that move wrote. Caller holds the inbox lock.
  */
 async function restoreAbandoned(session: RecoverySession, table: MediaRootTable, custom: string): Promise<void> {
   if (localPathPresentSync(transactionPath(session))) unverifiable()
@@ -912,7 +962,8 @@ async function restoreAbandoned(session: RecoverySession, table: MediaRootTable,
     return found
   }
   const moves = path.join(live, 'moves', 'v1')
-  if (recoveryDirectoryExists(moves)) {
+  const abandoned = (await readAbandoned(session)).ids
+  if (abandoned.length && recoveryDirectoryExists(moves)) {
     const manifest = parseMediaRootManifest(
       await readMediaRootDocument(path.join(live, 'manifest.json'), session.assertCurrent), session.owner)
     for (const entry of await readDirectoryEntries(moves, 1000, '搬家记录')) {
@@ -920,9 +971,8 @@ async function restoreAbandoned(session: RecoverySession, table: MediaRootTable,
       const move = await readMediaRootDocument(path.join(moves, entry.name, 'move.json'), session.assertCurrent)
       if (localPathPresentSync(path.join(moves, entry.name, 'commit.json')) || !isRealmRecord(move)
         || move.toRootId !== manifest.rootId || move.generation !== manifest.generation) continue
-      // The generation before this one was here, or somebody has used it since. Then it stays whole.
-      if ((table.fallbackRootIds[0] === manifest.rootId && manifest.generation === table.generation - 1)
-        || !await isUntouchedCopy(session, live, entry.name, move)) continue
+      // Only what the customer took back for certain, and only if nobody has put anything there since.
+      if (!abandoned.includes(entry.name) || !await isUntouchedCopy(session, live, entry.name, move)) continue
       publishRecoveryDirectory(live, targetPaths(session, custom, entry.name).stage, session.assertCurrent)
       break
     }
@@ -1091,7 +1141,7 @@ async function interrupted(session: RecoverySession) {
 /**
  * Called at login. A move that already switched is finished on its own: no file
  * is copied. One that did not is only reported, because copying gigabytes or
- * giving up is the customer's decision.
+ * giving up is the customer's decision. So is one whose new disk is gone.
  */
 export async function settleInterruptedMove(session: RecoverySession): Promise<'none' | 'finished' | 'waiting'> {
   if (!localPathPresentSync(transactionPath(session))) return 'none'
@@ -1099,7 +1149,7 @@ export async function settleInterruptedMove(session: RecoverySession): Promise<'
     const state = await interrupted(session)
     if (!state) return 'none'
     if (!state.switched) return 'waiting'
-    if (!state.custom) refuse('新的素材文件夹没有找到，请接好硬盘后重试。')
+    if (!state.custom) return 'waiting'
     await completeSwitched(session, state.transaction, state.table, state.custom)
     return 'finished'
   })
@@ -1144,7 +1194,8 @@ export async function cancelMediaRootMove(session: RecoverySession): Promise<voi
   await withMoveLock(session, async () => {
     const state = await interrupted(session)
     if (!state) return
-    if (state.switched) refuse('已经换到新文件夹了，不用取消。')
+    if (state.switched && state.custom) refuse('已经换到新文件夹了，不用取消。')
+    if (state.switched) await switchBack(session, state.raw, state.transaction)
     await undo(session, state.transaction, state.custom)
   })
 }

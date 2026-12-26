@@ -296,7 +296,9 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
       const root = await rootFor(session)
       // A disk that was given up may be back. What it holds is a bonus, never a reason to stop.
       await reconnectLostRoots(session).catch(() => session.assertCurrent())
-      await recordKnownWorks(session, path.dirname(path.dirname(root.directory)), root.rootId, root.generation).catch(() => session.assertCurrent())
+      // Under the lock of the folder, or a result that is just being saved would be counted twice.
+      await session.locked(() => recordKnownWorks(session, path.dirname(path.dirname(root.directory)), root.rootId, root.generation), root.directory)
+        .catch(() => session.assertCurrent())
       return 'ready'
     } catch {
       session.assertCurrent()
