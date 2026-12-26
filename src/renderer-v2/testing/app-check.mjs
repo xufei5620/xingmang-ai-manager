@@ -10849,23 +10849,122 @@ test('logging out yourself does not warn that the login ended from either entry 
   }
 })
 
+// #2664-2：超时时提示条可能早已消失。只在这一次点击期间留几条记录，目标只报元素类型和固定区域，
+// 不带页面文字、任意属性值或宿主调用参数。捕获阶段能看到被别的控件截走的松开和点击。
+function recordLogoutClick(testId) {
+  const selector = `[data-testid="${testId}"]`
+  const started = performance.now()
+  const elapsed = () => Math.round(performance.now() - started)
+  const events = []
+  const dialogHistory = []
+  const types = ['pointerdown', 'pointerup', 'click']
+  let firstButton = document.querySelector(selector)
+  let buttonReplaced = false
+  function button() {
+    const current = document.querySelector(selector)
+    firstButton ??= current
+    if (current && current !== firstButton) buttonReplaced = true
+    return current
+  }
+  function target(node) {
+    if (!(node instanceof Element)) return null
+    const areas = [selector, '.xm-toast', 'dialog', '[data-testid="account-switch"]', '[data-testid="page-account"]', '[data-testid="page-viewport"]']
+    return { tag: node.localName, inside: areas.find((area) => node.closest(area)) ?? 'other' }
+  }
+  function geometry(node) {
+    if (!node) return null
+    const { x, y, width, height } = node.getBoundingClientRect()
+    return { x, y, width, height, pointerEvents: getComputedStyle(node).pointerEvents }
+  }
+  function layout() {
+    const viewport = document.querySelector('[data-testid="page-viewport"]')
+    const current = button()
+    return {
+      button: geometry(current), originalButton: current ? current === firstButton : null,
+      toasts: [...document.querySelectorAll('.xm-toasts .xm-toast')].slice(-4).map(geometry),
+      passthrough: Boolean(document.querySelector('.xm-toasts[data-pointer-passthrough]')),
+      scroll: { x: window.scrollX, y: window.scrollY, left: viewport?.scrollLeft, top: viewport?.scrollTop },
+    }
+  }
+  function capture(event) {
+    const { type, clientX: x, clientY: y } = event
+    events.push({ ms: elapsed(), type, x, y, target: target(event.target), hit: target(document.elementFromPoint(x, y)), ...layout() })
+    if (events.length > 6) events.shift()
+  }
+  function isLogoutDialog(node) {
+    return node instanceof HTMLDialogElement && node.querySelector('h2')?.textContent === '退出登录？'
+  }
+  function remember(node, change) {
+    if (!isLogoutDialog(node)) return
+    dialogHistory.push({ ms: elapsed(), change })
+    if (dialogHistory.length > 12) dialogHistory.shift()
+  }
+  // 同一轮插入又移除时，回调里查 document 已经看不到了，直接看变动记录里的节点。
+  const observer = new MutationObserver((records) => {
+    button()
+    for (const record of records) {
+      if (record.type === 'attributes') {
+        remember(record.target, record.oldValue === null ? 'opened' : 'closed')
+        continue
+      }
+      for (const change of ['added', 'removed']) {
+        for (const node of record[`${change}Nodes`]) {
+          if (!(node instanceof Element)) continue
+          remember(node, change)
+          for (const dialog of node.querySelectorAll('dialog')) remember(dialog, change)
+        }
+      }
+    }
+  })
+  observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'], attributeOldValue: true })
+  for (const type of types) window.addEventListener(type, capture, true)
+  function state(node) {
+    return node && {
+      hidden: Boolean(node.closest('[hidden]')), ariaHidden: Boolean(node.closest('[aria-hidden="true"]')),
+      inert: Boolean(node.closest('[inert]')), disabled: Boolean(node.closest(':disabled, [aria-disabled="true"]')),
+      visible: node.checkVisibility({ visibilityProperty: true, opacityProperty: true }),
+    }
+  }
+  window.__finishLogoutTrace = (failed) => {
+    for (const type of types) window.removeEventListener(type, capture, true)
+    observer.disconnect()
+    delete window.__finishLogoutTrace
+    if (!failed) return
+    const dialogs = [...document.querySelectorAll('dialog')].filter(isLogoutDialog)
+    return {
+      events, dialogHistory, ms: elapsed(), ...layout(), buttonReplaced, buttonState: state(button()),
+      accountCurrent: Boolean(document.querySelector('[data-testid="sidebar-account-open"][aria-current="page"]')),
+      accountPage: state(document.querySelector('[data-testid="page-account"]')),
+      dialogs: dialogs.map((node) => ({ open: node.open, modal: node.matches(':modal'), ...state(node) })),
+    }
+  }
+}
+
 // #1097 第 2 部分：有工具正在装时退出登录，确认框在「已配置的工具将保留。」后面补一句将继续完成安装；
 // 没在装时一个字不加（v4 交接包定的）。个人中心和命令面板两个入口都要有。
 test('the logout prompt says an install in progress keeps going, from either entry point', async () => {
   for (const entry of ['account', 'command']) {
     const page = await open()
-    async function logoutDialog() {
+    async function logoutDialog(phase) {
       if (entry === 'account') {
         await page.getByTestId('sidebar-account-open').click()
-        await page.getByTestId('account-overview-logout').click()
       } else {
         await page.keyboard.press('Control+k')
         await page.getByRole('searchbox', { name: '搜索或跳转' }).fill('退出登录')
-        await page.getByTestId('command-result-account:logout').click()
       }
-      const dialog = page.getByRole('dialog', { name: '退出登录？', exact: true })
-      await dialog.waitFor()
-      return dialog
+      const testId = entry === 'account' ? 'account-overview-logout' : 'command-result-account:logout'
+      await page.evaluate(recordLogoutClick, testId)
+      let failed = true
+      try {
+        await page.getByTestId(testId).click()
+        const dialog = page.getByRole('dialog', { name: '退出登录？', exact: true })
+        await dialog.waitFor()
+        failed = false
+        return dialog
+      } finally {
+        const trace = await page.evaluate((failed) => window.__finishLogoutTrace(failed), failed).catch(() => null)
+        if (failed) console.error('#2664-2 logout', JSON.stringify({ entry, phase, trace }))
+      }
     }
     try {
       const row = page.getByTestId('tool-row-grok')
@@ -10873,7 +10972,7 @@ test('the logout prompt says an install in progress keeps going, from either ent
       await page.evaluate(() => window.v2Test.holdNextInstall())
       await page.getByTestId('tool-grok-primary').click()
       await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
-      let dialog = await logoutDialog()
+      let dialog = await logoutDialog('installing')
       await expect(dialog).toContainText('已配置的工具将保留。正在安装的 Grok CLI 将继续完成安装。')
       await dialog.getByRole('button', { name: '取消', exact: true }).click()
       await dialog.waitFor({ state: 'hidden' })
@@ -10881,7 +10980,7 @@ test('the logout prompt says an install in progress keeps going, from either ent
       await page.evaluate(() => window.v2Test.releaseInstall())
       await row.getByTestId('tool-grok-source').waitFor()
       await expect(row.getByText(/正在/)).toHaveCount(0)
-      dialog = await logoutDialog()
+      dialog = await logoutDialog('installed')
       await dialog.getByText('已配置的工具将保留。', { exact: true }).waitFor()
       await expect(dialog).not.toContainText('会继续')
       await dialog.getByRole('button', { name: '取消', exact: true }).click()
