@@ -10,7 +10,7 @@
 | `sendRegistrationCode`、`register`、`sendPasswordResetCode`、`resetPassword` | 第二份。只有星芒账号有；历史账号返回 `REGISTRATION_DISABLED`、`PASSWORD_RESET_UNSUPPORTED`，由界面引导去官网。 |
 | `changePassword`、`getProfile`、`updateDisplayName`、`listLoginDevices`、`revokeLoginDevice`、`revokeOtherLoginDevices`、`listSavedAccounts`、`switchSavedAccount`、`removeSavedAccount` | 第三份。历史账号没有登录设备列表。 |
 
-验证码登录（`supportsVerificationCodeLogin`）始终关着，打开前要先问 Alex。头像不在账号契约里，另外做。
+验证码登录（`supportsVerificationCodeLogin`）始终关着，打开前要先问 Alex。头像不在账号契约里，见下面“头像”一节。
 
 ## 几条界面会用到的规矩
 
@@ -27,6 +27,16 @@
 - **改密码没等到回话**（`PASSWORD_CHANGE_UNCONFIRMED`）：不自动重试，也不再记着原密码。
 - **历史账号改密码**：改完本机也会退出，按 `requiresRelogin` 处理；它的服务端拒绝时不说原因，只能请客户核对当前密码。
 - **已保存账号的 `updatedAt`** 是空串：本机账号库没有存这个时间，界面不要显示。`sessionExpired` 只在这次运行里切换失败过才知道。
+
+## 头像
+
+接口是 [UiAvatarAdapter](../../xingmang/core/avatar-contract.ts)，实现在 [account-avatar.ts](../../electron/adapters/account-avatar.ts)。
+
+- 只存在本机的 `avatars/` 文件夹，每个账号一个文件，文件名是站点和账号的散列；不上传，退出和移除账号时不删。
+- 界面用画布把照片裁成 256 × 256 的 PNG 再交过来（这样 WebP 和手机照片的方向都不用主进程管），主进程先看文件头里的尺寸，再解开重新压一遍，存的是重新压过的那份，拍照地点之类的信息不会留下。
+- 预设的六只鸟只记编号。改回名字首字也记一条，旧头像不会再盖回来。
+- 旧界面的头像在它自己的 `localStorage` 里，键以 `xingmang-v2-avatar:` 开头。第一次打开 1.0 时把这些键和值原样交给 `importLegacyAvatars`，一次最多 64 条；坏的、别的站点的、1.0 里已经设过的都跳过，重复交没有副作用。
+- 宿主创建时注入：`directory`（管理目录下的 `avatars`）、`allowedOrigins`（这个安装包认的站点）、`currentOwner`、`listSavedOwners`、`recompress: createAvatarRecompressor(nativeImage)`。
 
 ## 宿主负责的调用
 
