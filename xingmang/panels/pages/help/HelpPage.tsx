@@ -38,11 +38,10 @@ function ServiceCard({ services, onReloadServices }: Pick<HelpPageProps, 'servic
   function renderBody() {
     if (services.status === 'loading') return <div className="help-services-state"><WorkingLabel>正在读取</WorkingLabel></div>
     if (services.status === 'failed') return <div className="help-services-state">{services.message ?? '服务状态读取失败'}<Button small onClick={onReloadServices}>重新读取</Button></div>
-    const { maintenance, recoveryLabel, updatedLabel } = services.data
+    const { maintenance, updatedLabel } = services.data
     return (
       <>
         <p className={maintenance ? 'warning' : 'good'}>{maintenance ? '正在维护' : '当前没有维护'}</p>
-        {maintenance && recoveryLabel !== undefined && <span className="help-recovery">{`预计 ${recoveryLabel} 恢复`}</span>}
         {updatedLabel !== undefined && <small>{`更新于 ${updatedLabel}`}</small>}
       </>
     )

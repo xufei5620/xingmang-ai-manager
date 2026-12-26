@@ -65,8 +65,6 @@ export type DiagnosisSummary =
 /** 只读得到有没有在维护，分不出各项服务，所以不写“全部正常”。 */
 export interface HelpServiceStatus {
   readonly maintenance: boolean
-  /** 预计几点恢复，例如“22:00”。没人说过就不传，不替客户猜。 */
-  readonly recoveryLabel?: string
   readonly updatedLabel?: string
 }
 

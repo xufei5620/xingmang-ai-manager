@@ -39,7 +39,7 @@ export const diagnosisHealthy: ReadonlyArray<DiagnosisHealthyItem> = [
 export const diagnosisOrder: ReadonlyArray<string> = ['系统代理', 'Codex 配置', ...diagnosisHealthy.map(({ name }) => name), ...diagnosisOptional.map(({ name }) => name)]
 
 export const helpServicesNormal: HelpServiceStatus = { maintenance: false, updatedLabel: '20:05' }
-export const helpServicesMaintenance: HelpServiceStatus = { maintenance: true, recoveryLabel: '22:00', updatedLabel: '20:05' }
+export const helpServicesMaintenance: HelpServiceStatus = { maintenance: true, updatedLabel: '20:05' }
 
 export const supportAccountLines: ReadonlyArray<string> = ['星芒 AI 1.0.0，Windows 11', '账号 alex']
 export const supportScreenshotSample: SupportScreenshot = { id: 'sample', url: screenshot }

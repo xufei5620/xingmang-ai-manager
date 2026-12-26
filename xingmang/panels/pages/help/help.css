@@ -24,7 +24,6 @@
 .help-card > p.good { color: var(--success); }
 .help-card > p.plain { color: var(--ink-2); }
 .help-card > .xm-button { margin-top: auto; height: 38px; }
-.help-recovery { margin-top: 4px; font-size: 14px; color: var(--ink-2); }
 .help-card > small { margin-top: auto; font-size: 14px; color: var(--ink-3); }
 .help-services-state { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 14px; color: var(--ink-2); }
 .help-card.contact { flex-direction: row; gap: 16px; }
