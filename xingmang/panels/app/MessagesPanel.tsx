@@ -23,9 +23,10 @@ interface MessagesPanelProps {
   onShowAll(): void
 }
 
-function MessageIcon({ message }: { message: MessageItem }) {
-  if (message.tone === 'app') return <AppTile icon={message.icon} background={message.background ?? ''} size={36} />
-  return <span className={classNames('xm-message-icon', message.tone)} style={{ background: message.background }}><Icon name={message.icon} size={17} /></span>
+/** 消息中心里也画它，那边大一号。 */
+export function MessageIcon({ message, large = false }: { message: Pick<MessageItem, 'icon' | 'tone' | 'background'>; large?: boolean }) {
+  if (message.tone === 'app') return <AppTile icon={message.icon} background={message.background ?? ''} size={large ? 42 : 36} />
+  return <span className={classNames('xm-message-icon', message.tone)} style={{ background: message.background }}><Icon name={message.icon} size={large ? 20 : 17} /></span>
 }
 
 export function MessagesPanel({ messages, onOpen, onReadAll, onShowAll }: MessagesPanelProps) {
