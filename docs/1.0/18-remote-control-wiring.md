@@ -7,7 +7,8 @@
 现在只有一处说了算：`electron/remote-control/offered.ts` 的 `isRemoteControlOffered`。照新手引导预览那样，从源码跑、又写了环境变量才打开，装好的星芒里打不开：
 
 ```bash
-XINGMANG_REMOTE_CONTROL_PREVIEW=1 npm run dev
+npm run compile
+XINGMANG_UI=1.0 XINGMANG_REMOTE_CONTROL_PREVIEW=1 npm start
 ```
 
 在真手机上试过、决定给客户用时，把这个函数改成返回 `true`（或者删掉它和两处用到的地方），`offered.test.ts` 跟着改。只能关、不能开的远程开关 `remote-control` 照旧管用。
