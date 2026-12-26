@@ -177,6 +177,73 @@ export interface AccountLogoutResult {
   readonly sessionRevision: number
 }
 
+export interface AccountCodeSentResult {
+  readonly sent: true
+  readonly cooldownSeconds: number
+  readonly customerMessage: string
+}
+
+export type AccountRegisterResult =
+  | {
+      readonly status: 'signed-in'
+      readonly session: AccountSessionSnapshot
+      readonly customerMessage: string
+    }
+  | {
+      readonly status: 'registered-login-failed'
+      readonly identifier: string
+      readonly failureCode: AccountErrorCode
+      readonly customerMessage: string
+    }
+
+export type AccountResetPasswordResult =
+  | {
+      readonly status: 'signed-in'
+      readonly session: AccountSessionSnapshot
+      readonly customerMessage: string
+    }
+  | {
+      readonly status: 'needs-two-factor'
+      readonly expiresAt: string
+      readonly customerMessage: string
+    }
+  | {
+      readonly status: 'newPasswordApplyFailed'
+      readonly activeCredentialKind: 'temporary' | 'new' | 'unknown'
+      readonly authenticated: boolean
+      readonly session: AccountSessionSnapshot | null
+      readonly canRetryApplyNewPassword: boolean
+      readonly customerMessage: string
+    }
+
+export interface AccountChangePasswordResult {
+  readonly changed: true
+  readonly requiresRelogin: boolean
+  readonly sessionRevision: number
+  readonly customerMessage: string
+}
+
+export interface AccountLoginDevice {
+  readonly deviceSessionId: string
+  readonly current: boolean
+  readonly loginMethod: string
+  readonly ip: string
+  readonly userAgent: string
+  readonly createdAt: string
+  readonly lastActiveAt: string
+  readonly expiresAt: string
+}
+
+export interface AccountRevokeLoginDeviceResult {
+  readonly revokedDeviceSessionId: string
+  readonly current: boolean
+  readonly sessionRevision: number
+}
+
+export interface AccountRevokeOtherLoginDevicesResult {
+  readonly revokedCount: number
+}
+
 export type AccountDomainEvent =
   | { readonly type: 'session-changed'; readonly sessionRevision: number; readonly session: AccountSessionSnapshot }
   | { readonly type: 'profile-changed'; readonly sessionRevision: number; readonly profile: AccountProfileSnapshot }
@@ -204,7 +271,7 @@ export interface ParsedAccountReauthenticateInput {
   readonly turnstileToken?: string
 }
 
-const controlCharPattern = /[\u0000-\u001f\u007f]/
+export const controlCharPattern = /[\u0000-\u001f\u007f]/
 
 const defaultMessages: Record<AccountErrorCode, string> = {
   UNAUTHENTICATED: '当前未登录任何账号，请先登录。',
@@ -230,6 +297,8 @@ const defaultMessages: Record<AccountErrorCode, string> = {
   NETWORK_ERROR: '暂时连不上账号服务，请检查网络后重试。',
   SERVER_ERROR: '账号服务暂时无法响应，请稍后重试。',
 }
+
+export const otherAccountMessage = '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。'
 
 export class AccountAdapterError extends Error {
   constructor(
@@ -334,6 +403,8 @@ export function toAccountFailure(
         return accountErr('UNSUPPORTED')
       case 'INVALID':
         return accountErr('INVALID_INPUT')
+      case 'OTHER_ACCOUNT':
+        return accountErr('INVALID_INPUT', otherAccountMessage)
       case 'ACCOUNT_LIMIT':
         return accountErr('SERVER_ERROR', '本机保存的账号数量已达上限，请先移除旧记录后再登录。')
       case 'STORAGE':
@@ -371,14 +442,14 @@ export function toAccountFailure(
   })
 }
 
-function assertAllowedKeys(raw: unknown, keys: readonly string[]): Record<string, unknown> {
+export function assertAllowedKeys(raw: unknown, keys: readonly string[]): Record<string, unknown> {
   if (!isRecord(raw) || Object.keys(raw).some(key => !keys.includes(key))) {
     return rejectAccount('INVALID_INPUT')
   }
   return raw
 }
 
-function parseCleanString(value: unknown, maxLength: number): string {
+export function parseCleanString(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return rejectAccount('INVALID_INPUT')
   const trimmed = value.trim()
   if (!trimmed || trimmed.length > maxLength || controlCharPattern.test(trimmed)) {
@@ -387,7 +458,7 @@ function parseCleanString(value: unknown, maxLength: number): string {
   return trimmed
 }
 
-function parseRawPassword(value: unknown): string {
+export function parseRawPassword(value: unknown): string {
   if (typeof value !== 'string' || !value || value.length > 256 || value.includes('\0')) {
     return rejectAccount('INVALID_INPUT')
   }
