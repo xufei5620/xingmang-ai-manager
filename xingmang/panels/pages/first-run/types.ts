@@ -8,7 +8,7 @@ export interface InstallTarget {
 
 /** 一步一步往前走，界面写成“准备运行环境、下载、安装、配置 API Key”。 */
 export type InstallStage = 'runtime' | 'download' | 'install' | 'configure'
-export type InstallFailure = 'network' | 'blocked' | 'disk' | 'authorization' | 'damaged' | 'unknown'
+export type InstallFailure = 'network' | 'blocked' | 'disk' | 'authorization' | 'administrator' | 'damaged' | 'unknown'
 
 /** 首页默认那一家现在装到哪了。percent 只在工具真的报了进度时有，没有就画来回走的进度条。 */
 export type InstallView =
@@ -20,8 +20,10 @@ export type InstallView =
   /** 授权窗口已经弹出来了。 */
   | { status: 'authorizing' }
   | { status: 'restart' }
+  /** 一时没连上，分不清装没装：只给重试，不说没安装。 */
+  | { status: 'unreachable' }
   /** percent 是停下来的那一刻；小鸟按它决定出来几只。 */
-  | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace }
+  | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace; /** 说不出类别、但知道下一步的，用主程序给的那一句。 */ detail?: string }
   | { status: 'ready' }
 
 export interface InstallDiskSpace {
@@ -47,8 +49,8 @@ export interface PendingAttachment {
   image?: boolean
 }
 
-/** `unconfirmed` 是没等到回音：可能已经发出去、已经扣了钱，不请客户重新发送。 */
-export type SendFailure = 'balance' | 'service' | 'network' | 'unconfirmed'
+/** `model`、`permission` 是还差一样没选，选好才能发。`unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
+export type SendFailure = 'balance' | 'model' | 'permission' | 'service' | 'network' | 'unconfirmed'
 
 export interface PendingMessageView {
   text: string

@@ -20,6 +20,7 @@
 // 应用中心（appCenter）
 
 // 第一次打开（firstRun）
+export { firstRunDomain as firstRun } from './first-run'
 
 // 任务撤回（taskRollback）
 
