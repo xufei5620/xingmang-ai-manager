@@ -196,7 +196,8 @@ export function createAppCenterService(options: AppCenterServiceOptions): AppCen
       if (!account.isCurrent()) return accountSwitched()
       choice = { key: keyOf(lease), appIds: next }
       const apps = describeApps(lease)
-      emit({ type: 'my-apps-changed', sessionRevision: lease.sessionRevision, apps })
+      // 存的时候同一个人可能重新登录过，代次按最新的写，不然公用部分会把事件当成旧的丢掉。
+      emit({ type: 'my-apps-changed', sessionRevision: account.lease.sessionRevision, apps })
       return uiOk(apps)
     },
 

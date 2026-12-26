@@ -37,9 +37,12 @@ type _BillingForward = AssertTrue<AssertAssignable<CoreBillingDomainService, Bil
 type _BillingBackward = AssertTrue<AssertAssignable<BillingDomainService, CoreBillingDomainService>>
 type _ChatForward = AssertTrue<AssertAssignable<CoreChatDomainService, ChatDomainService>>
 type _ChatBackward = AssertTrue<AssertAssignable<ChatDomainService, CoreChatDomainService>>
-// 各领域的接口由页面文件自己补进 UiDomainApis，这个程序里看不到，形状由契约副本和页面自己的声明核对。
+// `domains` 里每个领域的形状由页面自己的 declare module 补，这里看不到，单独只比它有哪几个入口；
+// 领域的方法由契约副本（core.test.ts）和 defineUiDomain 的类型核对。
 type _BridgeForward = AssertTrue<AssertAssignable<Omit<XingmangUiBridgeApi, 'domains'>, Omit<XingmangUiApi, 'domains'>>>
 type _BridgeBackward = AssertTrue<AssertAssignable<Omit<XingmangUiApi, 'domains'>, Omit<XingmangUiBridgeApi, 'domains'>>>
+type _DomainEntriesForward = AssertTrue<AssertAssignable<keyof XingmangUiBridgeApi['domains'], keyof XingmangUiApi['domains']>>
+type _DomainEntriesBackward = AssertTrue<AssertAssignable<keyof XingmangUiApi['domains'], keyof XingmangUiBridgeApi['domains']>>
 
 const TEST_URL_POLICY: ApplicationUrlPolicy = {
   rendererRoot: 'C:\\app\\dist-panels',

@@ -35,6 +35,7 @@ export interface UiDomainsHost {
   onAccountChanged(): void
   onTransitionSettled(): void
   onOnline(): void
+  onResumed(): void
   onRendererReleased(): void
   activeWork(): readonly UiDomainActiveWork[]
   prepareToQuit(): Promise<void>
@@ -57,6 +58,8 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
   let transitioning = false
   let disposed = false
   let previousLease = readAccountLease()
+  // 换没换人看这个，不看登录代次：密码输错、同一个人重新登录也会让代次加一，那时做完的活还是他的。
+  let personEpoch = 0
   let quiescing: Promise<void> = Promise.resolve()
 
   const environment: UiDomainEnvironment = {
@@ -71,8 +74,11 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     systemService: options.systemService,
     accountClient: options.accountClient,
     billing: options.billing,
+    hostOptions: options.hostOptions,
+    authorizeAccountRequest: options.authorizeAccountRequest,
     currentBusiness: options.currentBusiness,
     notify: options.notify,
+    notifyCustomer: options.notifyCustomer,
     sessionFetch: options.sessionFetch,
     routedRelayFetch: options.routedRelayFetch,
     support: options.support,
@@ -92,15 +98,17 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       return { items, failedDomainIds }
     },
     captureAccount() {
-      const lease = transitioning || disposed ? null : readAccountLease()
-      if (!lease) return null
+      const captured = transitioning || disposed ? null : readAccountLease()
+      if (!captured) return null
+      const epoch = personEpoch
+      function isCurrent(): boolean {
+        return !transitioning && !disposed && epoch === personEpoch && isSameUser(readAccountLease(), captured)
+      }
       return {
-        lease,
-        isCurrent: () => {
-          if (transitioning || disposed) return false
-          const current = readAccountLease()
-          return isSameUser(current, lease) && current?.sessionRevision === lease.sessionRevision
+        get lease() {
+          return (isCurrent() ? readAccountLease() : null) ?? captured!
         },
+        isCurrent,
       }
     },
   }
@@ -179,6 +187,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       const previous = previousLease
       previousLease = lease
       const change = { lease, previous, userChanged: !isSameUser(lease, previous) }
+      if (change.userChanged) personEpoch += 1
       forEachRuntime('account-changed', (runtime) => runtime.accountChanged?.(change))
     },
     onTransitionSettled() {
@@ -188,6 +197,9 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     },
     onOnline() {
       if (!disposed) forEachRuntime('online', (runtime) => runtime.online?.())
+    },
+    onResumed() {
+      if (!disposed) forEachRuntime('resumed', (runtime) => runtime.resumed?.())
     },
     onRendererReleased() {
       if (!disposed) forEachRuntime('renderer-released', (runtime) => runtime.rendererReleased?.())

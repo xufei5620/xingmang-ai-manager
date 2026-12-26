@@ -182,7 +182,9 @@ function parsePlans(payload: unknown): NewApiSubscriptionPlan[] {
     if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) continue
     if (typeof validityDays !== 'number' || !Number.isFinite(validityDays) || validityDays <= 0) continue
     const rawUnit = str(value.validity_unit, 'day').toLowerCase()
-    const durationUnit = rawUnit.startsWith('year') ? 'year' : rawUnit.startsWith('month') ? 'month' : rawUnit.startsWith('hour') ? 'hour' : 'day'
+    const durationUnit = rawUnit.startsWith('month') ? 'month' : 'day'
+    const durationValue = rawUnit.startsWith('week') ? validityDays * 7 : validityDays
+    if (!Number.isFinite(durationValue) || durationValue <= 0 || durationValue > Number.MAX_SAFE_INTEGER) continue
     plans.push({
       id,
       title: str(value.name, '订阅套餐'),
@@ -190,7 +192,7 @@ function parsePlans(payload: unknown): NewApiSubscriptionPlan[] {
       priceAmount: price === 0 ? 0 : price,
       currency: str(value.currency, 'USD'),
       durationUnit,
-      durationValue: validityDays,
+      durationValue,
       customSeconds: 0,
       allowBalancePay: false,
       allowWalletOverflow: false,

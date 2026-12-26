@@ -110,6 +110,14 @@ export function sendToUiMainFrame(
   }
 }
 
+/** 查问题要知道是哪一种错；错误的正文可能带路径、带内容，不记。 */
+function describeErrorKind(error: unknown): { readonly errorKind?: string } {
+  if (!(error instanceof Error)) return {}
+  const code = (error as NodeJS.ErrnoException).code
+  const kind = typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(code) ? code : error.name
+  return /^[A-Za-z0-9_]{1,41}$/.test(kind) ? { errorKind: kind } : {}
+}
+
 export function createUiBridgeRegistrar<Channel extends string>(
   options: UiBridgeConnection,
   policies: Readonly<Record<Channel, UiBridgeChannelPolicy>>,
@@ -144,12 +152,13 @@ export function createUiBridgeRegistrar<Channel extends string>(
         ...summary,
       })
     },
-    onFailure: (channel, _policy, _args, error, startedAt) => {
+    onFailure: (channel, policy, _args, error, startedAt) => {
       const durationMs = Date.now() - startedAt
       const mapped = mapFailure(channel, error)
       options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', {
         durationMs,
         errorCode: mapped.error.code,
+        ...(policy.log !== 'secret' ? describeErrorKind(error) : {}),
       })
     },
     mapError: (channel, _policy, _args, error) => mapFailure(channel, error),
