@@ -1950,8 +1950,9 @@ if (!hasSingleInstanceLock) {
     // 打开时装也会把软件关掉重开（O07）：重启装更新前要问一句的那几样（D10，runningRestartWork）在做，
     // 或者付款窗口开着，客户就已经在用了，这时不装。服务端在出的视频不算，同 D10：重开以后会接着取回来。
     // 用到的几样都在后面才建好；打开时装要等退出交接接上（updateQuitHandoff）才开始，那时都在了。
-    const launchInstallWork = (): Array<UnfinishedRestartWork | 'payment'> => {
-      const work: Array<UnfinishedRestartWork | 'payment'> = [...runningRestartWork()]
+    const launchInstallWork = (): Array<UnfinishedRestartWork | 'payment' | 'ui-domain'> => {
+      const work: Array<UnfinishedRestartWork | 'payment' | 'ui-domain'> = [...runningRestartWork()]
+      if ((uiServices?.activeWork().length ?? 0) > 0) work.push('ui-domain')
       if (paymentWindow.isOpen()) work.push('payment')
       return work
     }
@@ -2194,7 +2195,7 @@ if (!hasSingleInstanceLock) {
         // 晚一步才开始的那次也不等（system-service.ts 的 stopTemplateFillWaits）。
         const resumeTemplateFill = systemService.stopTemplateFillWaits?.()
         try {
-          await Promise.all([accountWork.whenIdle(), ...(previous ? [previous.chatService.whenIdle(),
+          await Promise.all([accountWork.whenIdle(), uiServices?.domainsQuiesced(), ...(previous ? [previous.chatService.whenIdle(),
             previous.imageService.whenIdle(), previous.canvasImageService.whenIdle(), previous.videoService.whenIdle(),
             previous.chatVideoService.whenIdle(),
             previous.canvasRuns.whenIdle()] : [])])
@@ -3332,6 +3333,26 @@ if (!hasSingleInstanceLock) {
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
       relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      // 1.0 各领域都从这一份里拿东西，加领域不用再改这里（docs/1.0/17-add-a-domain.md）。
+      domains: {
+        userDataDirectory: managerDataDirectory,
+        platform: process.platform,
+        runtimeLog,
+        accountWork,
+        accountSessionReady,
+        readAccountLease: () => resolveOrcaAccountLeaseFromSession(
+          accounts.getSiteId(),
+          accounts.client.getSessionState(),
+          accounts.client.getSessionRevision!(),
+        ),
+        mainWindow: () => managedMainWindow,
+        showMainWindow: () => showMainWindow(),
+        systemService,
+        currentBusiness,
+        notify: (request) => hostNotifier()(request),
+        sessionFetch,
+        routedRelayFetch,
+      },
     })
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())
     quitCleanup.add('keep-awake', () => {
@@ -3521,7 +3542,7 @@ if (!hasSingleInstanceLock) {
       if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports()) running.push('canvas')
       return running
     }
-    const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork())
+    const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork(), uiServices?.activeWork())
     const confirmUnfinishedRestartWork = async (prompt: UnfinishedRestartWorkPrompt): Promise<boolean> => {
       // 托盘「重启并安装」时主窗口通常是隐藏的，挂在隐藏窗口上的模态框用户看不见。
       if (!mainWindow.isVisible()) showMainWindow()
@@ -3597,7 +3618,7 @@ if (!hasSingleInstanceLock) {
         business.videoService.hasActiveRequests() || business.chatVideoService.hasActiveRequests()
       )),
       // 视频剪辑的拼片在界面里跑，主进程看不到，跟对话出字、开着的对话框一起由界面报忙闲（#1411）。
-      rendererBusy: () => mainRendererRelease?.rendererBusy === true,
+      rendererBusy: () => mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0,
       // 跳框时会把主窗口叫到最前面，点了「现在安装」付款页跟着关掉；付款窗口开着就先不问（同托盘省内存那条）。
       paymentWindowOpen: () => paymentWindow.isOpen(),
       attempted: (version) => pendingUpdateRecord.attemptedVersion === version || pendingUpdateRecord.quitAttemptedVersion === version,
@@ -3724,7 +3745,7 @@ if (!hasSingleInstanceLock) {
           installTask: () => resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()),
           confirmInstall: confirmInterruptingInstall,
           // 跟重启装更新那一问看的是同一份（界面报上来的 rendererWork）；不看 rendererBusy，开着的对话框不算在回复。
-          chatReply: () => buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? []),
+          chatReply: () => buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork()),
           // 头一问问着的时候主窗口没了，照常退出。
           confirmChatReply: async (prompt) => mainWindow.isDestroyed() || await confirmChatReplyQuit(prompt),
           log: (event, message) => runtimeLog.log('info', 'window', event, message),
@@ -3845,7 +3866,7 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit()])
+        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit()])
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,

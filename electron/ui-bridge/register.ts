@@ -1,11 +1,4 @@
-import { ipcMain as electronIpcMain, type BrowserWindow, type IpcMainInvokeEvent, type WebFrameMain } from 'electron'
-import { staleAccountMessage, type AccountWorkGate } from '../account-work-gate'
 import { isRecord } from '../input-guards'
-import { createTrustedIpcRegistrar } from '../ipc/trusted-handler'
-import { NewApiSessionChangedError } from '../new-api-client'
-import { RealmAccountError } from '../realm-account'
-import type { RuntimeLogStore } from '../runtime-log'
-import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
 import {
   uiBridgeEventChannels,
   uiBridgeInvokeChannels,
@@ -16,59 +9,24 @@ import {
   type UiBridgeInvokeChannel,
   type UiWindowService,
 } from './contract'
-import { uiBridgeChannelPolicies, type UiBridgeChannelPolicy } from './policy'
+import { uiBridgeChannelPolicies } from './policy'
+import {
+  bridgeFailure,
+  createUiBridgeRegistrar,
+  isAccountSwitchedError,
+  sendToUiMainFrame,
+  type UiBridgeConnection,
+} from './registrar'
 import { UiBridgeValidationError, uiBridgeValidators } from './validators'
 
-export interface UiBridgeTargetFrame {
-  readonly url: string
-  readonly detached?: boolean
-  isDestroyed?(): boolean
-  send(channel: string, payload: unknown): void
-}
+export type { UiBridgeMainWindow, UiBridgeTargetFrame } from './registrar'
 
-export interface UiBridgeMainWindow {
-  isDestroyed(): boolean
-  readonly webContents: {
-    isDestroyed(): boolean
-    getURL(): string
-    readonly mainFrame: WebFrameMain | UiBridgeTargetFrame | null
-  }
-}
-
-export interface RegisterUiBridgeOptions {
-  readonly mainWindow: () => BrowserWindow | UiBridgeMainWindow | null
-  readonly isRendererReleased?: () => boolean
-  readonly urlPolicy: ApplicationUrlPolicy
-  readonly runtimeLog: Pick<RuntimeLogStore, 'log' | 'exception'>
-  readonly accountWork?: Pick<AccountWorkGate, 'run'>
-  readonly accountSessionReady?: Promise<void>
+export interface RegisterUiBridgeOptions extends UiBridgeConnection {
   readonly getSessionRevision: () => number
   readonly account: AccountDomainService
   readonly billing: BillingDomainService
   readonly chat: ChatDomainService
   readonly windowService: UiWindowService
-  readonly ipcMain?: Pick<typeof electronIpcMain, 'handle' | 'removeHandler'>
-}
-
-function isTrustedUiSender(
-  event: IpcMainInvokeEvent,
-  urlPolicy: ApplicationUrlPolicy,
-  readMainWindow: () => BrowserWindow | UiBridgeMainWindow | null,
-): boolean {
-  const mainWindow = readMainWindow()
-  if (!mainWindow || mainWindow.isDestroyed()) return false
-  const contents = mainWindow.webContents
-  if (contents.isDestroyed() || event.sender !== contents) return false
-  const frame = event.senderFrame
-  if (!frame || frame !== event.sender.mainFrame || frame.detached || frame.isDestroyed()) return false
-  return isTrustedIpcSenderUrl(frame.url, urlPolicy)
-}
-
-function resultSummary(result: unknown): { readonly ok?: boolean; readonly errorCode?: string } {
-  if (!isRecord(result) || typeof result.ok !== 'boolean') return {}
-  if (result.ok) return { ok: true }
-  const errorCode = isRecord(result.error) && typeof result.error.code === 'string' ? result.error.code : undefined
-  return { ok: false, ...(errorCode ? { errorCode } : {}) }
 }
 
 function bridgeDomainOf(channel: UiBridgeInvokeChannel): 'account' | 'billing' | 'chat' | 'window' {
@@ -76,36 +34,6 @@ function bridgeDomainOf(channel: UiBridgeInvokeChannel): 'account' | 'billing' |
   if (channel.startsWith('xingmang-ui:billing.')) return 'billing'
   if (channel.startsWith('xingmang-ui:chat.')) return 'chat'
   return 'window'
-}
-
-function isAccountSwitchedError(error: unknown): boolean {
-  if (error instanceof RealmAccountError && (error.code === 'BUSY' || error.code === 'STALE')) return true
-  if (error instanceof NewApiSessionChangedError) return true
-  if (!(error instanceof Error)) return false
-  return error.message === staleAccountMessage || error.message.includes('账号正在切换')
-}
-
-function bridgeFailure(
-  code: string,
-  customerMessage: string,
-): {
-  readonly ok: false
-  readonly error: {
-    readonly code: string
-    readonly customerMessage: string
-    readonly retryable: false
-    readonly actionHint: 'none'
-  }
-} {
-  return {
-    ok: false,
-    error: {
-      code,
-      customerMessage,
-      retryable: false,
-      actionHint: 'none',
-    },
-  }
 }
 
 function mapUiBridgeFailure(channel: UiBridgeInvokeChannel, error: unknown) {
@@ -144,64 +72,13 @@ function sendEventToMainFrame(
   payload: unknown,
 ): void {
   if (shouldDropStaleEvent(payload, options.getSessionRevision())) return
-  if (options.isRendererReleased?.()) return
-  const mainWindow = options.mainWindow()
-  if (!mainWindow || mainWindow.isDestroyed()) return
-  const contents = mainWindow.webContents
-  if (contents.isDestroyed()) return
-  const frame = contents.mainFrame
-  if (!frame || frame.detached || frame.isDestroyed?.()) return
-  const frameUrl = frame.url || contents.getURL()
-  if (!isTrustedIpcSenderUrl(frameUrl, options.urlPolicy)) return
-  try {
-    frame.send(channel, payload)
-  } catch (error) {
-    options.runtimeLog.exception('ipc', 'ui-bridge.event.send-failed', error, { channel })
-  }
+  sendToUiMainFrame(options, channel, payload)
 }
 
 export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () => void {
   const { account, billing, chat, windowService } = options
 
-  const registrar = createTrustedIpcRegistrar<UiBridgeInvokeChannel, UiBridgeChannelPolicy>({
-    policies: uiBridgeChannelPolicies,
-    urlPolicy: options.urlPolicy,
-    ipcMain: options.ipcMain,
-    isTrustedSender: (event, urlPolicy) => isTrustedUiSender(event, urlPolicy, options.mainWindow),
-    accountWork: options.accountWork,
-    accountSessionReady: options.accountSessionReady,
-    awaitAccountSession: true,
-    isAccountScoped: (policy) => policy.account !== 'none',
-    shouldCheckRevision: (policy) => policy.account !== 'scoped-may-end-session',
-    onDenied: (channel) => {
-      options.runtimeLog.log('warn', 'security', 'ui-bridge.denied', '已拒绝非受信任主窗口的 1.0 通道请求', { channel })
-    },
-    onSuccess: (channel, policy, _args, result, startedAt) => {
-      const durationMs = Date.now() - startedAt
-      const summary = resultSummary(result)
-      if (summary.ok === false) {
-        options.runtimeLog.log('warn', 'ipc', channel, '1.0 通道返回失败结果', {
-          durationMs,
-          ...(summary.errorCode ? { errorCode: summary.errorCode } : {}),
-        })
-        return
-      }
-      if (policy.log !== 'normal') return
-      options.runtimeLog.log('info', 'ipc', channel, '1.0 通道调用完成', {
-        durationMs,
-        ...summary,
-      })
-    },
-    onFailure: (channel, _policy, _args, error, startedAt) => {
-      const durationMs = Date.now() - startedAt
-      const mapped = mapUiBridgeFailure(channel, error)
-      options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', {
-        durationMs,
-        errorCode: mapped.error.code,
-      })
-    },
-    mapError: (channel, _policy, _args, error) => mapUiBridgeFailure(channel, error),
-  })
+  const registrar = createUiBridgeRegistrar(options, uiBridgeChannelPolicies, mapUiBridgeFailure)
 
   function handle<TInput>(
     channel: UiBridgeInvokeChannel,

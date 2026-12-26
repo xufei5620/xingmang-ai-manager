@@ -4,6 +4,9 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type XingmangUiApi } from './contract'
+import { uiDomainListChannel, type AnyUiDomainDefinition } from './domains/define'
+import { exampleDomain, type ExampleDomainService } from './domains/example.test-support'
+import * as registry from './domains/registry'
 
 function preloadSource() {
   const file = path.join(__dirname, 'preload.ts')
@@ -11,8 +14,16 @@ function preloadSource() {
   return { sourceText, source: ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true) }
 }
 
-function loadPreloadInSandbox() {
-  const { sourceText } = preloadSource()
+const uiDomainMethodsStart = 'const uiDomainMethods = {'
+
+/** 正式的名单里没有示例领域，用例照接法加一行再跑。 */
+function withExampleDomain(sourceText: string): string {
+  expect(sourceText).toContain(uiDomainMethodsStart)
+  return sourceText.replace(uiDomainMethodsStart, `${uiDomainMethodsStart}\n  example: ['listItems', 'addItem', 'getHelpText'],`)
+}
+
+function loadPreloadInSandbox(transform: (sourceText: string) => string = (sourceText) => sourceText) {
+  const sourceText = transform(preloadSource().sourceText)
   const compiled = ts.transpileModule(sourceText, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText
@@ -150,5 +161,61 @@ describe('1.0 UI bridge sandbox preload', () => {
     for (const unsub of unsubs) unsub()
     expect(listeners.size).toBe(0)
     expect(removeListener).toHaveBeenCalledTimes(4)
+  })
+
+  it('lists exactly the methods registered for every domain', () => {
+    const { source } = preloadSource()
+    const listed: Record<string, string[]> = {}
+    function visit(node: ts.Node): void {
+      if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'uiDomainMethods' && node.initializer) {
+        let expression: ts.Expression = node.initializer
+        while (ts.isAsExpression(expression) || ts.isSatisfiesExpression(expression)) expression = expression.expression
+        if (!ts.isObjectLiteralExpression(expression)) throw new Error('Unexpected domain method table')
+        for (const property of expression.properties) {
+          if (!ts.isPropertyAssignment(property) || !ts.isArrayLiteralExpression(property.initializer)) {
+            throw new Error('Domain methods must be written as a literal array')
+          }
+          listed[property.name.getText(source)] = property.initializer.elements.map((element) => {
+            if (!ts.isStringLiteral(element)) throw new Error('Domain method names must be string literals')
+            return element.text
+          }).sort()
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    expect(listed).toEqual(Object.fromEntries(Object.entries<AnyUiDomainDefinition>(registry).map(([id, { methods }]) => [id, Object.keys(methods).sort()])))
+  })
+
+  it('binds every domain call and event to the sign-in it was asked for', async () => {
+    const { api, invoke, listeners } = loadPreloadInSandbox(withExampleDomain)
+    await api.domains.list()
+    const domains = api.domains.forSession(4) as unknown as { example: ExampleDomainService }
+    expect(Object.keys(domains.example)).toEqual([...Object.keys(exampleDomain.methods), 'subscribe'])
+    await domains.example.listItems()
+    await domains.example.addItem({ title: '甲' })
+    // 换了账号以后，旧页面手里那一份带的还是原来那次登录。
+    const next = api.domains.forSession(5) as unknown as { example: ExampleDomainService }
+    await next.example.addItem({ title: '乙' })
+    await domains.example.addItem({ title: '丙' })
+    await (api.domains.forSession(null) as unknown as { example: ExampleDomainService }).example.getHelpText()
+    expect(invoke.mock.calls).toEqual([
+      [uiDomainListChannel],
+      ['xingmang-ui:example.listItems', 4],
+      ['xingmang-ui:example.addItem', 4, { title: '甲' }],
+      ['xingmang-ui:example.addItem', 5, { title: '乙' }],
+      ['xingmang-ui:example.addItem', 4, { title: '丙' }],
+      ['xingmang-ui:example.getHelpText', null],
+    ])
+
+    const listener = vi.fn()
+    const unsubscribe = domains.example.subscribe(listener)
+    const deliver = listeners.get('xingmang-ui:example.event')!
+    deliver({ sender: 'stripped' }, { type: 'items-changed', sessionRevision: 5, items: [] })
+    expect(listener).not.toHaveBeenCalled()
+    deliver({ sender: 'stripped' }, { type: 'items-changed', sessionRevision: 4, items: [] })
+    expect(listener).toHaveBeenCalledExactlyOnceWith({ type: 'items-changed', sessionRevision: 4, items: [] })
+    unsubscribe()
+    expect(listeners.size).toBe(0)
   })
 })

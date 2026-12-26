@@ -4,6 +4,7 @@ import type { AccountDomainService } from './core/account-contract'
 import type { BillingDomainService } from './core/billing-contract'
 import type { ChatDomainService } from './core/chat-contract'
 import type { UiPlatformId, UiResult, UiUnsubscribe } from './core/common'
+import type { UiDomainAccess } from './domains/types'
 
 export type * from './core/common'
 export type * from './core/account-contract'
@@ -41,6 +42,8 @@ export interface XingmangUiApi {
   readonly billing: BillingDomainService
   readonly chat: ChatDomainService
   readonly window: UiWindowService
+  /** 其余领域都从这里拿，见 domains/ 和 docs/1.0/17-add-a-domain.md。 */
+  readonly domains: UiDomainAccess
 }
 
 export const uiBridgeInvokeChannels = {

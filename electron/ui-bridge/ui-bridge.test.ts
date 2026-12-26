@@ -359,8 +359,14 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
 
   it('registers every channel through shared createTrustedIpcRegistrar with zero direct ipcMain.handle exceptions (I4)', () => {
     const registerSource = fs.readFileSync(path.join(__dirname, 'register.ts'), 'utf8')
-    expect(registerSource).toContain('createTrustedIpcRegistrar')
-    expect(registerSource).not.toMatch(/ipcMain\.handle|ipc\.handle/)
+    const domainsSource = fs.readFileSync(path.join(__dirname, 'domains', 'register.ts'), 'utf8')
+    const registrarSource = fs.readFileSync(path.join(__dirname, 'registrar.ts'), 'utf8')
+    expect(registerSource).toContain('createUiBridgeRegistrar(')
+    expect(domainsSource).toContain('createUiBridgeRegistrar(')
+    expect(registrarSource).toContain('return createTrustedIpcRegistrar<')
+    for (const source of [registerSource, domainsSource, registrarSource]) {
+      expect(source).not.toMatch(/ipcMain\.handle|ipc\.handle/)
+    }
   })
 
   it('fails TypeScript compilation if any channel is omitted from uiBridgeChannelPolicies', () => {

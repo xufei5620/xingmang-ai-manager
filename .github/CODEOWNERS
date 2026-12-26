@@ -18,6 +18,8 @@
 /electron/canvas-contract.ts @xufei5620
 /electron/ui-bridge/contract.ts @xufei5620
 /electron/ui-bridge/preload.ts @xufei5620
+# 1.0 各领域的总表：在这里登记的，界面才叫得到（docs/1.0/17-add-a-domain.md）。
+/electron/ui-bridge/domains/registry.ts @xufei5620
 
 # 画布宿主桥的入参边界（I15）：画布跑第三方前端代码，这几个文件决定它送来的什么能被接受、
 # 什么在付费请求之前被拒。放宽要 yoyo 亲手同意（#1392），这里点名审查。

@@ -7,6 +7,8 @@ import type {
   UiWindowEvent,
   XingmangUiApi,
 } from './contract'
+import type { UiDomainMethodName } from './domains/define'
+import type { UiDomainApis, UiDomainServices } from './domains/types'
 
 // sandbox 预加载脚本不允许加载本地运行时模块（I7），因此两条通道字面量表在这里独立内联一份，由单测与契约严格对账。
 const uiBridgeInvokeChannels = {
@@ -89,6 +91,59 @@ const uiBridgeEventChannels = {
   windowEvent: 'xingmang-ui:window.event',
 } as const
 
+// 各领域的方法名单，跟 domains/registry.ts 逐条核对（preload.test.ts）：少一条、多一条都会红。
+// 在自己那条注释下面加一行：mail: ['getSettings', 'updateSettings'],
+const uiDomainMethods = {
+  // 自动任务（automations）
+
+  // 邮件（mail）
+
+  // 手机遥控（remoteControl）
+
+  // 多 AI 分工（teamwork）
+
+  // AI 群聊（groupChat）
+
+  // 机器人（bots）
+
+  // AI 智能体（agents）
+
+  // 应用中心（appCenter）
+
+  // 第一次打开（firstRun）
+
+  // 任务撤回（taskRollback）
+
+  // 公告和通知（announcements）
+
+  // 用量（usage）
+
+  // 充值付款（payments）
+
+  // 发票（invoice）
+
+  // 邀请（invites）
+
+  // 灵感和作品（inspiration）
+
+  // 插件和技能（skills）
+
+  // 画布（canvas）
+
+  // 智能编程（coding）
+
+  // 电脑操控（desktopControl）
+
+  // 语音（voice）
+
+  // 设置（settings）
+
+  // 软件更新（updates）
+
+  // 帮助和诊断（diagnostics）
+
+} as const satisfies { readonly [TId in keyof UiDomainServices]: ReadonlyArray<UiDomainMethodName<UiDomainServices[TId]>> }
+
 function subscribeDomainEvent<TEvent>(channel: string, listener: (event: TEvent) => void): UiUnsubscribe {
   const handler = (_event: IpcRendererEvent, payload: TEvent) => listener(payload)
   ipcRenderer.on(channel, handler)
@@ -101,7 +156,28 @@ function invokeOptional<TArg, TResult>(channel: string, input?: TArg): Promise<T
     : ipcRenderer.invoke(channel, input) as Promise<TResult>
 }
 
+function domainsForSession(sessionRevision: number | null): UiDomainApis {
+  return Object.fromEntries(Object.entries<readonly string[]>(uiDomainMethods).map(([id, methods]) => [id, {
+    ...Object.fromEntries(methods.map((name) => [name, (input?: unknown) => (
+      input === undefined
+        ? ipcRenderer.invoke(`xingmang-ui:${id}.${name}`, sessionRevision)
+        : ipcRenderer.invoke(`xingmang-ui:${id}.${name}`, sessionRevision, input)
+    )])),
+    subscribe: (listener: (event: { readonly sessionRevision?: unknown }) => void) => (
+      subscribeDomainEvent<{ readonly sessionRevision?: unknown }>(`xingmang-ui:${id}.event`, (event) => {
+        // 带代次的只收这一次登录的：换账号以后，旧页面收不到新账号的内容，反过来也一样。
+        if (typeof event?.sessionRevision === 'number' && event.sessionRevision !== sessionRevision) return
+        listener(event)
+      })
+    ),
+  }])) as UiDomainApis
+}
+
 const api: XingmangUiApi = {
+  domains: {
+    list: () => ipcRenderer.invoke('xingmang-ui:domains.list'),
+    forSession: domainsForSession,
+  },
   account: {
     getCapabilities: () => ipcRenderer.invoke(uiBridgeInvokeChannels.accountGetCapabilities),
     getSession: () => ipcRenderer.invoke(uiBridgeInvokeChannels.accountGetSession),

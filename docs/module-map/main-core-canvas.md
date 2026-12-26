@@ -24,6 +24,10 @@
 - `ui-bridge/policy.ts` — 1.0 隔离桥全量通道策略表 `uiBridgeChannelPolicies`（标明每条通道日志策略 `normal`/`quiet-success`/`secret` 与账号作用域 `none`/`scoped`/`scoped-may-end-session`）
 - `ui-bridge/validators.ts` — 1.0 隔离桥每条通道的严格入参白名单校验器（`uiBridgeValidators`，I5），拒绝未知字段、越界长度与示例专用字段
 - `ui-bridge/register.ts` — `registerUiBridgeHandlers`：复用 `ipc/trusted-handler.ts`，只放行主窗口主框架（I4），按策略记录成功与 `ok:false`/异常摘要日志，并把校验/切号/内部异常统一收口为结构化 `UiResult` 错误返回给新界面
+- `ui-bridge/registrar.ts` — 上面四个最早的领域和 `ui-bridge/domains/` 共用的注册器 `createUiBridgeRegistrar`：主窗口主框架校验、日志、切号判断、`sendToUiMainFrame` 发事件
+- `ui-bridge/core/` — `xingmang/core` 契约的原样副本，由 `scripts/sync-ui-contracts.cjs` 抄，不要手改（`core.test.ts` 逐份核对）
+- `ui-bridge/domains/` — 1.0 其余领域：`define.ts`（`defineUiDomain`，漏方法、漏日志策略、漏入参核对都是编译错）、`registry.ts`（总表，每个领域一行，列入 CODEOWNERS）、`register.ts`（登记方法和事件，每次请求核对界面显示的是不是当前这次登录）、`types.ts`（从总表推出界面拿到的类型）。加领域照 `docs/1.0/17-add-a-domain.md`
+- `bootstrap/ui-domains/` — 各领域在主进程这一半：`types.ts`（公用环境 `UiDomainEnvironment` 和运行时要实现的几个口子）、`registry.ts`（接通了的才登记）、`host.ts`（建服务、换账号前最多等 10 秒、断网恢复、窗口释放、退出前还有几件在跑、收尾；一个领域出错不影响别的）
 
 ## 命令执行与安全边界（本项目真正的复杂度在这里）
 

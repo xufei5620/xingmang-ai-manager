@@ -495,8 +495,9 @@ describe('main process launch install', () => {
     const launchWork = variableInitializer('launchInstallWork')
     expect(launchWork).toContain('runningRestartWork()')
     expect(launchWork).toContain('paymentWindow.isOpen()')
+    expect(launchWork).toContain('uiServices?.activeWork()')
     // 重启装更新前那一问读的也是这一份，两边说的「在忙」不会走样。
-    expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork())')
+    expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork(), uiServices?.activeWork())')
   })
 
   it('takes back the attempt before clearing the notice when it backs off after the notice', () => {
@@ -1016,6 +1017,11 @@ describe('main process 1.0 UI shell wiring', () => {
     expect(sourceText).toContain('uiServices?.onPaymentTerminal(event)')
     expect(sourceText).toContain('uiServices?.onAccountUsageChanged(event)')
     expect(sourceText).toContain('uiServices?.onOnline()')
+    // 1.0 各领域：换账号要等它们停下，退出、重启、闲时安装都看它们还有没有活。
+    expect(sourceText).toContain('Promise.all([accountWork.whenIdle(), uiServices?.domainsQuiesced(),')
+    expect(sourceText).toContain('uiServices?.prepareToQuit()])')
+    expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork())')
+    expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
 
     const suspendHookAt = sourceText.indexOf('uiServices?.onQuiesceBeforePaymentSuspend()')
     const paymentSuspendAt = sourceText.indexOf('paymentWindow.suspend(')

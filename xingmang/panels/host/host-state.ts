@@ -17,6 +17,9 @@ export interface HostUiState {
   readonly theme: 'light' | 'dark'
   readonly accountName: string
   readonly authenticated: boolean
+  readonly accountUserId: number | null
+  /** 界面现在显示的是哪一次登录。各领域的请求都带着它，跟主进程对不上就不做。 */
+  readonly sessionRevision: number | null
   readonly balance: string | null
   readonly balanceLoading: boolean
   readonly providers: readonly ComposerProvider[]
@@ -68,6 +71,8 @@ export function createInitialHostState(search = ''): HostUiState {
     theme: initialThemeFromLocation(search),
     accountName: '未登录',
     authenticated: false,
+    accountUserId: null,
+    sessionRevision: null,
     balance: null,
     balanceLoading: false,
     providers: [],
@@ -118,6 +123,8 @@ export function applySessionSnapshot(
       ...current,
       accountName: '未登录',
       authenticated: false,
+      accountUserId: null,
+      sessionRevision: null,
       balance: null,
       balanceLoading: false,
     }
@@ -127,6 +134,8 @@ export function applySessionSnapshot(
     ...current,
     accountName,
     authenticated: true,
+    accountUserId: session.account.userId,
+    sessionRevision: session.sessionRevision,
   }
 }
 
@@ -146,6 +155,8 @@ export function resetAccountScope(current: HostUiState): HostUiState {
     ...current,
     accountName: '未登录',
     authenticated: false,
+    accountUserId: null,
+    sessionRevision: null,
     balance: null,
     balanceLoading: false,
     providers: [],

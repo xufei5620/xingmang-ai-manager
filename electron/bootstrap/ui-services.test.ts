@@ -100,7 +100,7 @@ function createFakeAccountClient(): UiBillingClient {
   }
 }
 
-function createHostHarness(userDataDirectory: string, activeUi: 'classic' | '1.0', trialSwitchAllowed = true) {
+function createHostHarness(userDataDirectory: string, activeUi: 'classic' | '1.0', trialSwitchAllowed = true, overrides: Partial<UiServicesHostOptions> = {}) {
   const win = new FakeWindow()
   let released = false
   const registered: string[] = []
@@ -194,6 +194,7 @@ function createHostHarness(userDataDirectory: string, activeUi: 'classic' | '1.0
       void bridgeOptions
       return unregisterSpy
     },
+    ...overrides,
   }
 
   const host = createUiServicesHost(options)
@@ -615,5 +616,42 @@ describe('ui-services bootstrap host', () => {
       detachAppearance()
       host.dispose()
     }
+  })
+
+  it('gives the domains the shared billing adapter and forwards every lifecycle step, and builds none for the classic UI', async () => {
+    const calls: string[] = []
+    const createDomains = vi.fn(() => ({
+      beginQuiesce: () => { calls.push('begin-quiesce') },
+      quiesced: async () => { calls.push('quiesced') },
+      onAccountChanged: () => { calls.push('account-changed') },
+      onTransitionSettled: () => { calls.push('settled') },
+      onOnline: () => { calls.push('online') },
+      onRendererReleased: () => { calls.push('released') },
+      activeWork: () => [{ label: '自动任务', count: 2 }],
+      prepareToQuit: async () => { calls.push('prepare-to-quit') },
+      dispose: () => { calls.push('dispose') },
+    }))
+    const overrides = { createDomains, domains: {} as NonNullable<UiServicesHostOptions['domains']> }
+
+    const classic = createHostHarness(await makeTempUserDataDir(), 'classic', true, overrides)
+    classic.host.onQuiesceBeforePaymentSuspend()
+    await classic.host.domainsQuiesced()
+    await classic.host.prepareToQuit()
+    expect(classic.host.activeWork()).toEqual([])
+    classic.host.dispose()
+    expect(createDomains).not.toHaveBeenCalled()
+
+    const { host, fakeBillingAdapter } = createHostHarness(await makeTempUserDataDir(), '1.0', true, overrides)
+    expect(createDomains).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ billing: fakeBillingAdapter }))
+    host.onQuiesceBeforePaymentSuspend()
+    await host.domainsQuiesced()
+    host.onAccountChanged()
+    host.onTransitionSettledBeforePaymentResume()
+    host.onOnline()
+    host.onRendererReleased()
+    await host.prepareToQuit()
+    expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2 }])
+    host.dispose()
+    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'released', 'prepare-to-quit', 'dispose'])
   })
 })

@@ -23,6 +23,8 @@ import type {
   UiWindowService,
   UiWindowState,
 } from '../ui-bridge/contract'
+import { createUiDomainsHost } from './ui-domains/host'
+import type { UiDomainActiveWork, UiDomainHostParts } from './ui-domains/types'
 import { clearUiTrialPreference, readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
 
 export interface ResolveUiShellSelectionInput {
@@ -100,6 +102,9 @@ export interface UiServicesHostOptions {
   readonly relaunchApp: () => Promise<boolean>
   readonly billingAdapterFactory?: (options: BillingAdapterOptions) => ReturnType<typeof createBillingAdapter>
   readonly registerBridge?: typeof registerUiBridgeHandlers
+  /** 各领域公用的环境（ui-domains/types.ts）。不给就一个领域都不接。 */
+  readonly domains?: Omit<UiDomainHostParts, 'accountClient' | 'billing'>
+  readonly createDomains?: typeof createUiDomainsHost
 }
 
 export interface UiServicesHost {
@@ -110,11 +115,16 @@ export interface UiServicesHost {
   onOnline(): void
   onAccountUsageChanged(event: { readonly scope: string }): void
   onQuiesceBeforePaymentSuspend(): void
+  /** 换账号前等各领域停下，最多 10 秒。 */
+  domainsQuiesced(): Promise<void>
   onAccountChanged(): void
   onTransitionSettledBeforePaymentResume(): void
   onPaymentTerminal(event: PaymentWindowTerminalEvent): void
   onRendererReleased(): void
   switchTrialUi(): Promise<boolean>
+  /** 各领域还有什么在做，退出、重启之前告诉客户。 */
+  activeWork(): readonly UiDomainActiveWork[]
+  prepareToQuit(): Promise<void>
   dispose(): void
 }
 
@@ -295,6 +305,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       onTransitionSettledBeforePaymentResume: noOpUnsubscribe,
       onPaymentTerminal: noOpUnsubscribe,
       onRendererReleased: noOpUnsubscribe,
+      domainsQuiesced: () => Promise.resolve(),
+      activeWork: () => [],
+      prepareToQuit: () => Promise.resolve(),
       switchTrialUi,
       dispose: noOpUnsubscribe,
     }
@@ -420,6 +433,16 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     windowService,
   })
 
+  const domains = options.domains
+    ? (options.createDomains ?? createUiDomainsHost)({
+        ...options.domains,
+        accountClient: options.accountClient,
+        billing: billingAdapter,
+        urlPolicy: options.urlPolicy,
+        isRendererReleased: options.isRendererReleased,
+      })
+    : null
+
   // 账单宿主接入要求 1：启动恢复完成后同步一次前后台状态并开启余额刷新节拍。
   void options.accountSessionReady.then(() => {
     if (disposed) return
@@ -479,31 +502,45 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       emitWindowState()
     },
     onOnline() {
-      if (!disposed) billingAdapter.onOnline()
+      if (disposed) return
+      billingAdapter.onOnline()
+      domains?.onOnline()
     },
     onAccountUsageChanged(event) {
       if (!disposed) billingAdapter.onAccountUsageChanged(event)
     },
     onQuiesceBeforePaymentSuspend() {
-      if (!disposed) billingAdapter.suspendPayment()
+      if (disposed) return
+      billingAdapter.suspendPayment()
+      domains?.beginQuiesce()
     },
+    domainsQuiesced: () => domains?.quiesced() ?? Promise.resolve(),
+    activeWork: () => domains?.activeWork() ?? [],
+    prepareToQuit: () => domains?.prepareToQuit() ?? Promise.resolve(),
     onAccountChanged() {
-      if (!disposed) billingAdapter.onSessionChanged()
+      if (disposed) return
+      billingAdapter.onSessionChanged()
+      domains?.onAccountChanged()
     },
     onTransitionSettledBeforePaymentResume() {
-      if (!disposed) billingAdapter.resumePayment()
+      if (disposed) return
+      billingAdapter.resumePayment()
+      domains?.onTransitionSettled()
     },
     onPaymentTerminal(event) {
       if (!disposed) billingAdapter.onPaymentTerminal(event)
     },
     onRendererReleased() {
-      if (!disposed) billingAdapter.setForeground(false)
+      if (disposed) return
+      billingAdapter.setForeground(false)
+      domains?.onRendererReleased()
     },
     switchTrialUi,
     dispose() {
       if (disposed) return
       disposed = true
       unregisterBridge()
+      domains?.dispose()
       detachWindowListeners?.()
       windowListeners.clear()
       billingAdapter.dispose()

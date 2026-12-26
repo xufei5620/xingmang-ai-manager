@@ -180,7 +180,7 @@ renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守
 
 **T1. 加/删 IPC 通道 → 同一套的契约、注册、preload 三处必须一致。**
 主窗口业务通道是 `ipc-contract.ts`、`ipc.ts`、`preload.ts`；处理器按域分在 `ipc/handlers/` 下，新通道加进它那个域的文件，`ipc.ts` 只管组装。`ipc.test.ts` 把实际注册的通道和 `ipcInvokeChannels` 排序后比对，漏注册、多注册、重复注册都会红；`preload.test.ts` 钉住 preload 里那份通道表副本。主窗口这套另有第四处 `ipc-channel-policy.ts`：每条通道要表态日志里记什么、要不要等账号，漏了是编译错。这几处都**不看先后顺序**，新通道放在哪一行都行，并行加通道不用排队。
-另两套各自成组：`platform/contract.ts` 的 `platformChannels` + `platform/ipc.ts` + `platform/preload.ts`（`platform/ipc.test.ts`、`platform/preload.test.ts` 钉住）；`canvas-contract.ts` 的 `canvasHostChannels` + `canvas-window.ts` + `canvas-preload.ts`（`canvas-window.test.ts` 钉住）。第四套 1.0 新界面隔离桥是 `ui-bridge/contract.ts`（只许 `import type`）+ `ui-bridge/policy.ts` + `ui-bridge/validators.ts` + `ui-bridge/register.ts` + `ui-bridge/preload.ts`（由 `ui-bridge/ui-bridge.test.ts` 与 `ui-bridge/preload.test.ts` 钉住）。
+另两套各自成组：`platform/contract.ts` 的 `platformChannels` + `platform/ipc.ts` + `platform/preload.ts`（`platform/ipc.test.ts`、`platform/preload.test.ts` 钉住）；`canvas-contract.ts` 的 `canvasHostChannels` + `canvas-window.ts` + `canvas-preload.ts`（`canvas-window.test.ts` 钉住）。第四套 1.0 新界面隔离桥是 `ui-bridge/contract.ts`（只许 `import type`）+ `ui-bridge/policy.ts` + `ui-bridge/validators.ts` + `ui-bridge/register.ts` + `ui-bridge/preload.ts`（由 `ui-bridge/ui-bridge.test.ts` 与 `ui-bridge/preload.test.ts` 钉住）。这一套里只有账号、充值、对话、窗口四个领域这样写；**其余领域一律进 `ui-bridge/domains/`，每个领域一份，不改上面那几个文件**：`domains/<领域>.ts` + `domains/registry.ts` 一行 + `ui-bridge/preload.ts` 的 `uiDomainMethods` 一行 + `bootstrap/ui-domains/` 里的服务，步骤见 `docs/1.0/17-add-a-domain.md`。
 四个契约文件与 `ui-bridge/preload.ts` 都列在 `.github/CODEOWNERS` 里：通道数就是渲染进程能碰到的主进程入口（I5），加通道要让 yoyo 看得见。
 
 **T2. 给 `ProviderId` 加第 5 个 CLI → 改动点已收口，编译器/测试会带你走完。**
