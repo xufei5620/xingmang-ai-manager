@@ -431,6 +431,7 @@ describe('chat credential coordinator on new-api: preparing a group signs no key
   it('rejects a malformed group before asking the server', async () => {
     const context = setup({ groupModels: {} })
     await expect(context.coordinator.prepareGroup('a\u0000b')).rejects.toThrow('AI聊天分组格式错误')
+    await expect(context.coordinator.prepareGroup('bad\nname')).rejects.toThrow('AI聊天分组格式错误')
     expect(context.accountService.listGroupModels).not.toHaveBeenCalled()
   })
 })

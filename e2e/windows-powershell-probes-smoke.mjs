@@ -452,12 +452,10 @@ checks.push(['store availability probe answers without throwing', async () => {
 // package probe, so on such a machine none of them would get past it.
 const {
   buildCodexDesktopPackageProbeScript,
-  buildCodexDesktopStartAppProbeScript,
   codexDesktopSingleProbeTimeoutMs,
 } = compiled('codex-desktop-service')
 
 const codexSingleProbes = [
-  ['start menu', buildCodexDesktopStartAppProbeScript],
   ['scan process list', () => buildCodexDesktopProcessProbeScript('roots')],
   ['session process list', buildCodexDesktopSessionProcessProbeScript],
   ['package', buildCodexDesktopPackageProbeScript],

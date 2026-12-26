@@ -2,7 +2,6 @@ import {
   accountRealms, captureRealmLogin, isRealmRecord, parseRealmSavedAccount, requireRealmUserId,
   RealmAccountError, type RealmCredential, type RealmLoginInput, type RealmSavedAccount, type RealmSessionBackend,
 } from './realm-account'
-import { activeProviderIds, sub2ApiManagedCliKeyProfiles, type ProviderId } from './catalog'
 import { summarizeKeySecret } from './key-secret-summary'
 import { parseSub2ApiAnnouncements, type Sub2ApiAnnouncement } from './sub2api-announcements'
 import { isJsonContentType, isServiceUnavailableResponse } from './network-failure'
@@ -70,14 +69,6 @@ export interface Sub2ApiProfile {
   readonly balanceNotifyThreshold: number | null
 }
 
-export interface Sub2ApiManagedCliKey {
-  readonly provider: ProviderId
-  readonly group: string
-  readonly id: string
-  readonly name: string
-  readonly key: string
-}
-
 export interface Sub2ApiPaymentOrderState {
   readonly id: string
   readonly userId: string
@@ -133,44 +124,6 @@ export interface Sub2ApiKeyUpdateInput {
   quota: number
   /** ISO timestamp, or empty string to clear expiry. */
   expiresAt: string
-}
-
-/**
- * Ensure the four desktop keys exist in the user's visible Sub2API groups.
- * Existing keys are reused by exact name/group; a newly created key is
- * revealed once because the create endpoint intentionally returns no secret.
- * The caller must persist the returned encrypted cache and must never retry
- * this operation after an ambiguous POST result.
- */
-export async function provisionSub2ApiManagedCliKeys(
-  client: Pick<Sub2ApiAccountClient, 'listGroups' | 'listKeys' | 'createKey' | 'revealKey'>,
-  saved: RealmSavedAccount,
-  signal: AbortSignal,
-): Promise<Sub2ApiManagedCliKey[]> {
-  const groups = await client.listGroups(saved, signal)
-  const keys: Sub2ApiKeySummary[] = []
-  for (let page = 1; ; page += 1) {
-    if (page > 1000) throw new RealmAccountError('PROTOCOL')
-    const batch = await client.listKeys(saved, page, 100, signal)
-    const seen = new Set(keys.map((key) => key.id))
-    if (batch.items.some((key) => seen.has(key.id))) throw new RealmAccountError('PROTOCOL')
-    keys.push(...batch.items)
-    if (keys.length >= batch.total) break
-    if (!batch.items.length) throw new RealmAccountError('PROTOCOL')
-  }
-  const result: Sub2ApiManagedCliKey[] = []
-  // 下线的工具（Gemini CLI）不再签：它的分组没了也不该让整个账号登不上。
-  for (const provider of activeProviderIds) {
-    const profile = sub2ApiManagedCliKeyProfiles[provider]
-    const matches = groups.filter((entry) => entry.name === profile.group && entry.status === 'active')
-    if (matches.length !== 1) throw new RealmAccountError('UNSUPPORTED')
-    const group = matches[0]
-    const existing = keys.find((entry) => entry.name === profile.keyName && entry.groupId === group.id && entry.status === 'active')
-    const summary = existing ?? await client.createKey(saved, { name: profile.keyName, groupId: group.id }, signal)
-    const key = await client.revealKey(saved, summary.id, signal)
-    result.push(Object.freeze({ provider, group: profile.group, id: summary.id, name: summary.name, key }))
-  }
-  return result
 }
 
 export interface Sub2ApiSessionExecutor {

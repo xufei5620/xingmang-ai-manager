@@ -18,7 +18,6 @@ import {
   selectCodexDesktopProcessesForPackage,
   selectCodexDesktopApp,
   selectCodexDesktopPackage,
-  selectRootProcessIds,
   stableInstallFamilyName,
   stopCodexDesktopProcesses,
 } from './codex-desktop'
@@ -423,7 +422,7 @@ describe('Codex desktop app discovery', () => {
     expect(isCodexDesktopCliInstallation({ source: 'native', commandPath: 'C:\\Users\\tester\\.local\\bin\\codex.exe' })).toBe(false)
   })
 
-  it('parses Codex desktop process JSON and finds the process-tree root', () => {
+  it('parses Codex desktop process JSON and excludes other packages', () => {
     const identity = {
       OwnerSid: 'S-1-5-21-1234',
       CurrentOwnerSid: 'S-1-5-21-1234',
@@ -456,7 +455,6 @@ describe('Codex desktop app discovery', () => {
     ]))
 
     expect(processes.map((entry) => entry.processId)).toEqual([120, 121])
-    expect(selectRootProcessIds(processes)).toEqual([120])
   })
 
   it('drops another account, session, unknown owner and mismatched package identity', () => {

@@ -82,7 +82,3 @@ export function resolveRealmDataRoots(managerDataDirectory: string, realmInput: 
     accountDirectory,
   })
 }
-
-export function resolveRealmDataRoot(managerDataDirectory: string, realmInput: unknown): string {
-  return resolveRealmDataRoots(managerDataDirectory, realmInput).rootDirectory
-}

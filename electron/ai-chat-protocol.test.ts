@@ -8,13 +8,11 @@ import {
   buildVideoGenerationRequest,
   getKnownImageModelPresets,
   isImageChatGroup,
-  isImageModel,
   markImageChatGroups,
   resolveAiModelCapability,
   selectAiChatModelsForGroup,
   supportsChatImageInput,
   toChatCompletionsWireBody,
-  validateAiChatGroup,
 } from './ai-chat-protocol'
 import { GEMINI_IMAGE_MODEL_PATTERN as IMAGE_SKILL_GEMINI_PATTERN } from './xingmang-ai-skill'
 
@@ -251,7 +249,7 @@ describe('AI model capabilities', () => {
     })
     expect(resolveAiModelCapability('proxy-gpt-image-2')).toMatchObject({ kind: 'chat' })
     expect(resolveAiModelCapability('jimeng/bad')).toMatchObject({ kind: 'chat' })
-    expect(isImageModel('gpt-4o')).toBe(false)
+    expect(resolveAiModelCapability('gpt-4o')).toMatchObject({ kind: 'chat' })
   })
 
   // 站上加的新 Gemini 出图型号以前被当成文字模型：图片分组里不列，硬拿来出图报「当前模型不支持图片生成」。
@@ -655,16 +653,9 @@ describe('video generation protocol', () => {
 })
 
 describe('shared input validation', () => {
-  it('bounds model and group identifiers', () => {
+  it('bounds model identifiers', () => {
     expect(() => resolveAiModelCapability('x'.repeat(AI_CHAT_LIMITS.modelLength + 1)))
       .toThrowError(expect.objectContaining({ code: 'invalid-model' }))
-    expect(validateAiChatGroup({ id: '生图分组', label: '生图分组', ratio: 1 })).toEqual({
-      id: '生图分组',
-      label: '生图分组',
-      ratio: 1,
-    })
-    expect(() => validateAiChatGroup({ id: 'bad\nname', label: 'bad' }))
-      .toThrowError(expect.objectContaining({ code: 'invalid-group' }))
   })
 })
 

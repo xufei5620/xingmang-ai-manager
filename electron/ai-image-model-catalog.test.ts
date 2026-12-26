@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { buildImageGenerationRequest, resolveAiModelCapability } from './ai-chat-protocol'
 import {
   classifyImageModelFamily,
   GEMINI_IMAGE_MODEL_PATTERN,
@@ -6,8 +7,6 @@ import {
   imageModelAliasRank,
   imageModelDisplayName,
   isLegacyGeminiImageModel,
-  resolveImageModelFlags,
-  supportsImageModelEdits,
   supportsImageModelMask,
 } from './ai-image-model-catalog'
 import { canvasImageEditMaskModelSupported } from './canvas-image-mask'
@@ -15,38 +14,43 @@ import { GEMINI_IMAGE_MODEL_PATTERN as IMAGE_SKILL_GEMINI_PATTERN } from './xing
 
 describe('ai-image-model-catalog', () => {
   it('separates reference-image edit support from local mask repaint support (G22)', () => {
-    expect(resolveImageModelFlags('gpt-image-2')).toEqual({
-      family: 'gpt-image', supportsEdits: true, supportsMask: true, editTransport: 'images-edits',
-    })
-    expect(resolveImageModelFlags('gpt-image-2-2026-04-21')).toEqual({
-      family: 'gpt-image', supportsEdits: true, supportsMask: true, editTransport: 'images-edits',
-    })
-    for (const model of ['gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.5-sunburst', 'gpt-image-3']) {
-      expect(resolveImageModelFlags(model), model).toEqual({
-        family: 'gpt-image', supportsEdits: true, supportsMask: false, editTransport: 'images-edits',
-      })
+    const cases = [
+      {
+        models: ['gpt-image-2', 'gpt-image-2-2026-04-21'],
+        provider: 'gpt-image', supportsEdits: true, supportsMask: true,
+      },
+      {
+        models: ['gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.5-sunburst', 'gpt-image-3'],
+        provider: 'gpt-image', supportsEdits: true, supportsMask: false,
+      },
+      {
+        models: [
+          'gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-2.5-flash-image',
+          'nano-banana', 'nano-banana-2', 'nano-banana-2.1', 'nano-banana-3', 'nano-banana-pro', 'gemini-nano-banana-3',
+        ],
+        provider: 'gemini-image', supportsEdits: true, supportsMask: false,
+      },
+      {
+        models: ['grok-imagine-image', 'grok-imagine-image-2.0', 'grok-imagine-image-quality'],
+        provider: 'grok-image', supportsEdits: true, supportsMask: false,
+      },
+      { models: ['jimeng_high_aes_general_v21_L'], provider: 'jimeng', supportsEdits: false, supportsMask: false },
+      { models: ['dall-e-3'], provider: 'images-api', supportsEdits: false, supportsMask: false },
+    ]
+    for (const { models, ...expected } of cases) {
+      for (const model of models) {
+        expect(classifyImageModelFamily(model), model).toBe(expected.provider)
+        expect(resolveAiModelCapability(model), model).toMatchObject({ kind: 'image', ...expected })
+        if (!expected.supportsEdits) continue
+        // ai-image-service 依据请求体是否含有 messages 选择参考图编辑接口。
+        const request = buildImageGenerationRequest({ model, prompt: '改图' })
+        expect('messages' in request, model).toBe(expected.provider === 'gemini-image')
+      }
     }
-    for (const model of [
-      'gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-2.5-flash-image',
-      'nano-banana', 'nano-banana-2', 'nano-banana-2.1', 'nano-banana-3', 'nano-banana-pro', 'gemini-nano-banana-3',
-    ]) {
-      expect(resolveImageModelFlags(model), model).toEqual({
-        family: 'gemini-image', supportsEdits: true, supportsMask: false, editTransport: 'chat-completions',
-      })
+    for (const model of ['gpt-4o', 'qwen-image-edit']) {
+      expect(classifyImageModelFamily(model), model).toBeNull()
+      expect(resolveAiModelCapability(model), model).toMatchObject({ kind: 'chat' })
     }
-    for (const model of ['grok-imagine-image', 'grok-imagine-image-2.0', 'grok-imagine-image-quality']) {
-      expect(resolveImageModelFlags(model), model).toEqual({
-        family: 'grok-image', supportsEdits: true, supportsMask: false, editTransport: 'images-edits',
-      })
-    }
-    expect(resolveImageModelFlags('jimeng_high_aes_general_v21_L')).toEqual({
-      family: 'jimeng', supportsEdits: false, supportsMask: false, editTransport: 'none',
-    })
-    expect(resolveImageModelFlags('dall-e-3')).toEqual({
-      family: 'images-api', supportsEdits: false, supportsMask: false, editTransport: 'none',
-    })
-    expect(resolveImageModelFlags('gpt-4o')).toBeNull()
-    expect(supportsImageModelEdits('qwen-image-edit')).toBe(false)
     expect(supportsImageModelMask('gpt-image-2.5-flare')).toBe(false)
   })
 

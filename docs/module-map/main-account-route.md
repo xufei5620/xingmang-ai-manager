@@ -13,7 +13,7 @@
 
 ## 站点与线路定义
 - `relay-sites.ts` — **站点与线路的唯一登记处**：每个站给四个工具的中转地址、官网和取密钥页、账号后端与账号 origin，再加每站两条线路的 origin、退役别名，以及「自动」先走哪条（`relayAutoPreferredLines`）。地址只能从这里来，设置和 IPC 只能选 id，不能给 URL。它零 Node 依赖，经 `ipc-contract.ts` 的值导出进渲染包（I6）。另外管三样：协议和隐私链接、按账号分开的客服企微；外链白名单的来源 `relaySiteExternalUrls`（I12）；加速内核要直连放行的主机 `relayDirectHosts`。线路快照（`createRelayEndpointRoutingSnapshot` / `createToolRouteRoutingSnapshot`）里的偏好开机就冻结，改了设置要重启才生效
-- `site-runtime.ts` — 把站点 id 换成固定的运行时定义（站点、realm、后端、账号 origin、AI 地址），并核对四个工具的地址和账号是同一个 origin。它只走 `requireRelaySite`：未知或退役的 id 一律抛错，绝不退回 xm 客户端。main.ts 只用到 `requireSiteRuntimeDefinition`（推断：`createSiteRuntime`、`requireXmSiteRuntimeDefinition` 除测试外未见引用）
+- `site-runtime.ts` — 把站点 id 换成固定的运行时定义（站点、realm、后端、账号 origin、AI 地址），并核对四个工具的地址和账号是同一个 origin。它只走 `requireRelaySite`：未知或退役的 id 一律抛错，绝不退回 xm 客户端。main.ts 只用到 `requireSiteRuntimeDefinition`（推断：`requireXmSiteRuntimeDefinition` 除测试外未见引用）
 
 ## 应用线路（管理工具自己的请求）
 - `relay-route-controller.ts` — **「自动」线路怎么定**：每站一条应用线路，切不切只看健康检查（`probeRelayLineHealth`），请求慢或超时不算线路坏了。先走的那条连续 3 次不通、备用那条通了才切；退到备用后，先走的那条连续 10 分钟都通才切回；两次切换至少隔 5 分钟。开机先用上次存下的结论（`relay-route-lines.json`，只存线路 id 和原因，不存地址）。星芒账号第一次开机时直连没通，马上定在线路1（#963）；唤醒、网络恢复、点「重新检测」时两条一起查（#1053）。开机只查星芒账号的站，历史账号的站等它登上了、或者开机恢复它没连上等着重试时才 `ensureWatching` 开始查（main.ts 账号服务的 `onChanged`，0.2.22 性能体检第 11 条），在那之前照旧报上次的结论。Codex 有个对话在线路1 上太大发不出去时，`holdDirect` 查一次线路2、通了当场换过去，24 小时不切回线路1（`holds` 也存在 `relay-route-lines.json`，老版本不认它）；线路2 自己坏了照旧退回线路1
@@ -51,7 +51,7 @@
 - `usage-pricing-parser.ts` — 解析 new-api 用量记录 `other` 字段里的计价和分档表达式（每百万 token 的美元价，未乘分组倍率），表达式长度、档数、条件数都有上限。只有 `new-api-client.ts` 用，类型经它转导出
 - `usage-date-range.ts` — 用量查询的日期范围：按时区算「今天」，缺省是近 7 天，校验日期和时区格式。主进程（`ipc.ts`、Sub2API 后端）和渲染层共用
 - `sub2api-relay-backend.ts` — **历史账号站（Sub2API）的 `RelayBackendClient` 实现**，把 Sub2API 的接口套进和 xm 一样的 DTO。Sub2API 的金额本来就是美元，这里用 `quotaPerUnit=1`，防止误乘 new-api 的 500000。能力位里没有注册、找回密码、会话管理这些。**按硬规矩不改**：请求地址写死线路1，换直连靠 `relay-line-fetch.ts`；法律文档固定走 xm
-- `sub2api-account-client.ts` — Sub2API 的底层 HTTP 客户端和会话执行器。fetch 必须由外部注入（没有默认的生产 fetch，地址也不能由渲染层给）；10 秒超时、体积上限、`redirect:'manual'` 拒绝 3xx（I10）。令牌轮换后会核对身份，不让会话串到别的账号上（`Sub2ApiIdentityError`）。历史账号自动签工具密钥也在这里（`provisionSub2ApiManagedCliKeys`）
+- `sub2api-account-client.ts` — Sub2API 的底层 HTTP 客户端和会话执行器。fetch 必须由外部注入（没有默认的生产 fetch，地址也不能由渲染层给）；10 秒超时、体积上限、`redirect:'manual'` 拒绝 3xx（I10）。令牌轮换后会核对身份，不让会话串到别的账号上（`Sub2ApiIdentityError`）。历史账号自动签工具密钥也在这里
 - `sub2api-announcements.ts` — 解析 Sub2API 公告：限条数、总大小不超过 4MB、剥掉控制字符、只留给用户看的字段，再按发布时间重排成统一的 `RelayNotice`
 - `key-secret-summary.ts` — 把密钥变成掩码显示加 sha256 指纹；上游给的已经是掩码时，只留它本来露出的尾巴。指纹只在主进程里做精确比对，永不过 IPC（I3）。两个 sub2api 模块在用
 

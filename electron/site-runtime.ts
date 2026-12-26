@@ -1,10 +1,5 @@
 import { providerIds, type ProviderId } from './catalog'
 import { requireRelaySite, type RelayEndpointId } from './relay-sites'
-import {
-  createActiveIdentityReader,
-  type AccountIdentitySource,
-  type ActiveIdentityReader,
-} from './active-identity'
 
 /** Fixed routing for the xm-only rollout, not a user-editable server profile. */
 export interface SiteRuntimeDefinition {
@@ -14,12 +9,6 @@ export interface SiteRuntimeDefinition {
   readonly accountOrigin: string
   readonly aiBaseUrl: string
   readonly providerBaseUrls: Readonly<Record<ProviderId, string>>
-}
-
-export interface SiteRuntime<T extends AccountIdentitySource> {
-  readonly definition: SiteRuntimeDefinition
-  readonly accountService: T
-  readonly identities: ActiveIdentityReader
 }
 
 function validatedUrl(value: unknown, requireOrigin: boolean): URL {
@@ -75,24 +64,4 @@ export function requireXmSiteRuntimeDefinition(siteId: unknown, endpointId: Rela
   const definition = requireSiteRuntimeDefinition(siteId, endpointId)
   if (definition.backend !== 'new-api') throw new Error('该站点账号后端尚未启用')
   return definition
-}
-
-/** Main-process assembly only. The client itself must stay mutable for login/refresh. */
-export function createSiteRuntime<T extends AccountIdentitySource>(
-  definition: SiteRuntimeDefinition,
-  accountService: T,
-): SiteRuntime<T> {
-  if (!accountService || typeof accountService.getSessionState !== 'function'
-    || typeof accountService.getSessionRevision !== 'function') {
-    throw new Error('账号后端缺少会话版本接口')
-  }
-  const snapshot = Object.freeze({
-    ...definition,
-    providerBaseUrls: Object.freeze({ ...definition.providerBaseUrls }),
-  })
-  return Object.freeze({
-    definition: snapshot,
-    accountService,
-    identities: createActiveIdentityReader(snapshot, accountService),
-  })
 }

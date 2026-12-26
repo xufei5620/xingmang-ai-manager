@@ -305,12 +305,3 @@ export function shouldFollowSystemTextSize(preferences: TextSizePreferences, sys
 export function shouldDefaultToLargeText(systemTextScale: number | null | undefined): boolean {
   return systemTextScale !== undefined && shouldFollowSystemTextSize({}, systemTextScale)
 }
-
-export function resolveCloseAction(
-  preference: AppCloseBehavior = 'ask',
-  trayAvailable: boolean,
-): 'prompt' | 'hide' | 'quit' | 'keep-visible' {
-  if (preference === 'ask') return 'prompt'
-  if (preference === 'quit') return 'quit'
-  return trayAvailable ? 'hide' : 'keep-visible'
-}
