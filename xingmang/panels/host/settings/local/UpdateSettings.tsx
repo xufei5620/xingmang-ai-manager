@@ -21,7 +21,7 @@ export function toUpdateState(state: UiUpdateState): UpdateState {
   return state.status === 'downloading' ? { status: 'downloading', version: state.version, percent: Math.round(state.percent), progressLabel: describeDownload(state) } : state
 }
 
-function UpdateSettings({ domains, dark, showToast }: HostSettingsProps<'updates' | 'settings'>) {
+function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSettingsProps<'updates' | 'settings'>) {
   const { updates } = domains
   const [update, setUpdate] = useState<Loaded<UiUpdateSnapshot>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -67,7 +67,7 @@ function UpdateSettings({ domains, dark, showToast }: HostSettingsProps<'updates
       releases={update.value.releases}
       checkOnStart={settings.value.settings.checkUpdatesOnStart}
       downloadAutomatically={settings.value.settings.downloadUpdatesAutomatically}
-      runningTaskCount={0}
+      runningTaskCount={runningTaskCount}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
       onRestart={() => void start(() => updates.install())}

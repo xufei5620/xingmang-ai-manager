@@ -22,6 +22,8 @@ export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> exte
   readonly account: AccountDomainService
   /** 这次打开接好了的领域。`requires` 以外、有就用没有就算的，用之前先看这里。 */
   readonly readyDomains: readonly string[]
+  /** 正在答的对话有几段。退出登录、重启更新会把它们停掉，要先说。 */
+  readonly runningTaskCount: number
   readonly intent: SettingsIntent | null
   openSection(section: SettingsSectionId, intent?: SettingsIntent): void
 }

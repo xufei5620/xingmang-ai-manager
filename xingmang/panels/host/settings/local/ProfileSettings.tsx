@@ -56,7 +56,7 @@ function useLoginDevices(account: AccountDomainService, supported: boolean, syst
   return { devices: { status: 'ready', systemLabel, others }, reload: retry, refresh }
 }
 
-function ProfileSettings({ account, domains, platform, showToast }: HostSettingsProps<'avatars'>) {
+function ProfileSettings({ account, domains, platform, runningTaskCount, showToast }: HostSettingsProps<'avatars'>) {
   const load = useCallback(() => readProfile(account), [account])
   const { data, retry, refresh } = useLoaded(load)
   const { avatar, imageUrl } = useAvatar(domains.avatars)
@@ -209,7 +209,7 @@ function ProfileSettings({ account, domains, platform, showToast }: HostSettings
           }}
         />
       )}
-      {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={0} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
+      {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={runningTaskCount} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
     </>
   )
 }

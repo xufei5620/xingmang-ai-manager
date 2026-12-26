@@ -34,6 +34,7 @@ import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
 import { useAvatar } from './settings/local/use-avatar'
 import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import * as shippedSettings from './settings/registry'
+import { countRunningConversations } from './settings/running-tasks'
 
 export interface HostAppProps {
   readonly bridge?: XingmangUiBridgeApi | null
@@ -442,6 +443,7 @@ export function HostApp(props: HostAppProps) {
               dark={hostState.theme === 'dark'}
               platform={hostState.platform}
               openFeatures={openFeatures}
+              runningTaskCount={countRunningConversations(chatState)}
               showToast={showToast}
               navigate={(id) => {
                 setOpenSettings(null)
