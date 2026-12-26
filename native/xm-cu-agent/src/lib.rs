@@ -11,8 +11,10 @@ pub mod desktop;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod gate;
+pub mod geometry;
 pub mod keys;
 pub mod pattern;
+pub mod placement;
 pub mod protocol;
 pub mod roles;
 pub mod rules;

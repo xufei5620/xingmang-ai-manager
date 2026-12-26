@@ -167,8 +167,8 @@ pub type Hook = Box<dyn FnMut(&str, &mut World) + Send>;
 pub struct Shared {
     world: Arc<Mutex<World>>,
     hook: Arc<Mutex<Option<Hook>>>,
-    /// 每一条请求前重新读一遍这个文件，外面改了就跟着变。
-    source: Option<PathBuf>,
+    /// 外面改了这个文件，下一次看窗口就是新的。后一个是上次读到的。
+    source: Option<(PathBuf, String)>,
 }
 
 impl Shared {
@@ -177,7 +177,9 @@ impl Shared {
     }
 
     pub fn from_file(path: PathBuf) -> Shared {
-        Shared { source: Some(path.clone()), ..Shared::new(read_world(&path)) }
+        let text = read_text(&path);
+        let world = parse_world(&text);
+        Shared { source: Some((path, text)), ..Shared::new(world) }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, World> {
@@ -197,9 +199,12 @@ impl Shared {
     }
 }
 
-fn read_world(path: &std::path::Path) -> World {
-    let text = std::fs::read_to_string(path).expect("假桌面的文件读不出来");
-    serde_json::from_str(&text).unwrap_or_else(|error| panic!("假桌面的文件写得不对：{error}"))
+fn read_text(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).expect("假桌面的文件读不出来")
+}
+
+fn parse_world(text: &str) -> World {
+    serde_json::from_str(text).unwrap_or_else(|error| panic!("假桌面的文件写得不对：{error}"))
 }
 
 pub struct FakeDesktop(pub Shared);
@@ -212,10 +217,14 @@ impl Desktop for FakeDesktop {
     }
 
     fn window(&mut self, id: &str) -> Option<Window> {
-        if let Some(path) = &self.0.source {
-            let fresh = read_world(path);
-            let mut world = self.0.lock();
-            *world = World { journal: std::mem::take(&mut world.journal), ..fresh };
+        if let Some((path, before)) = &mut self.0.source {
+            let text = read_text(path);
+            if text != *before {
+                let fresh = parse_world(&text);
+                *before = text;
+                let mut world = self.0.world.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                *world = World { journal: std::mem::take(&mut world.journal), ..fresh };
+            }
         }
         let world = self.0.enter("window");
         world.windows.iter().chain(&world.popup).find(|window| window.window_id == id).cloned()
@@ -225,11 +234,11 @@ impl Desktop for FakeDesktop {
         self.0.enter("popup").popup.as_ref().map(|popup| popup.window_id.clone())
     }
 
-    fn foreground(&mut self) -> Option<Owner> {
+    fn foreground(&mut self, _id: &str) -> Option<Owner> {
         self.0.enter("foreground").foreground.clone()
     }
 
-    fn owner_at(&mut self, x: i32, y: i32) -> Option<Owner> {
+    fn owner_at(&mut self, _id: &str, x: i32, y: i32) -> Option<Owner> {
         let world = self.0.enter("owner_at");
         if let Some((_, owner)) = world.cover.as_ref().filter(|(bounds, _)| bounds.contains(x, y)) {
             return Some(owner.clone());

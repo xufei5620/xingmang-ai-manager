@@ -23,6 +23,8 @@ pub enum Inserted {
     Done,
     /// 没有一次写进去的办法。一个字都没写。
     Unsupported,
+    /// 对方没有回话，写没写进去说不准。
+    Unanswered,
 }
 
 pub struct Picture {
@@ -45,8 +47,9 @@ pub trait Desktop {
     fn window(&mut self, id: &str) -> Option<Window>;
     /// 主窗口弹出来、挡在前面的那个小窗口。菜单、提示这类不算另一个窗口。
     fn popup(&mut self, id: &str) -> Option<String>;
-    fn foreground(&mut self) -> Option<Owner>;
-    fn owner_at(&mut self, x: i32, y: i32) -> Option<Owner>;
+    /// 最前面的是谁。`id` 弹出来的小窗口也算 `id` 的，进程号写它自己的。
+    fn foreground(&mut self, id: &str) -> Option<Owner>;
+    fn owner_at(&mut self, id: &str, x: i32, y: i32) -> Option<Owner>;
     fn session(&mut self) -> Session;
     fn minimized(&mut self, id: &str) -> bool;
     /// 窗口里面每一块的种类。

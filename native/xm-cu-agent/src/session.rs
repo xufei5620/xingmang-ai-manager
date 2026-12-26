@@ -106,14 +106,14 @@ fn last_look<D: Desktop>(desktop: &mut D, target: &Target, popup: &Option<String
     if desktop.session() != Session::Unlocked {
         return Err(Failure::BlockedSession);
     }
-    if !is_target(desktop.foreground()) {
+    if !is_target(desktop.foreground(&target.window_id)) {
         return Err(Failure::TargetNotForeground);
     }
     if desktop.popup(&target.window_id) != *popup {
         return Err(Failure::SnapshotStale);
     }
     if let Some((x, y)) = point
-        && !is_target(desktop.owner_at(x, y))
+        && !is_target(desktop.owner_at(&target.window_id, x, y))
     {
         return Err(Failure::TargetCovered);
     }
@@ -281,8 +281,8 @@ impl<D: Desktop> Operator<D> {
         let window = self.desktop.window(&target.window_id).ok_or(Failure::TargetGone)?;
         let popup = self.read_popup(target)?;
         let session = self.desktop.session();
-        let foreground = self.desktop.foreground();
-        let owner = aimed.and_then(|aimed| aimed.point).and_then(|(x, y)| self.desktop.owner_at(x, y));
+        let foreground = self.desktop.foreground(&target.window_id);
+        let owner = aimed.and_then(|aimed| aimed.point).and_then(|(x, y)| self.desktop.owner_at(&target.window_id, x, y));
         let minimized = self.desktop.minimized(&target.window_id);
         let mut seen = Observation {
             window,
@@ -560,6 +560,7 @@ impl<D: Desktop> Operator<D> {
                 Inserted::Done => return Ok(Payload::Ack),
                 Inserted::Unsupported if lines => return Err(Failure::LineBreak),
                 Inserted::Unsupported => {}
+                Inserted::Unanswered => return Err(Failure::InputRejected),
             }
         }
         // 上面已经挡过一遍。换行真到了键盘上就是敲回车，所以在这里再挡一遍。

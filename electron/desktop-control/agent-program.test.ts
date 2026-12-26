@@ -1,0 +1,248 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { AgentError, startAgentProcess, type AgentLoss, type AgentMode, type AgentProcess } from './agent-process'
+import { inventoryWindow } from './fixtures.test-support'
+import type { DesktopToolReply } from './operator'
+import type { AgentTarget } from './protocol'
+import { createSession, findAppId, openApp, snapshotOf, until, type Session } from './session.test-support'
+
+/**
+ * 拿编好的助手程序走一遍：收话、核目标、停手都是真的那套代码，鼠标键盘和窗口是它自己编出来的，记在一个文件里。
+ * 先编（见 docs/1.0/20 第 9 节），再用 XINGMANG_CU_AGENT_DRY 告诉这里它在哪；没说就跳过。
+ */
+const program = process.env.XINGMANG_CU_AGENT_DRY ?? ''
+
+let folder = ''
+let files = 0
+const children: ChildProcess[] = []
+
+beforeAll(() => { folder = mkdtempSync(path.join(tmpdir(), 'xingmang-cu-agent-')) })
+afterEach(() => { for (const child of children.splice(0)) child.kill('SIGKILL') })
+afterAll(async () => { await rm(folder, { recursive: true, force: true }) })
+
+const area = (x: number, y: number, width = 80, height = 30): object => ({ x, y, width, height })
+const controls = [
+  { id: 1, role: 'container', name: '出库单', bounds: area(100, 80, 1200, 800) },
+  { id: 2, parent: 1, role: 'button', name: '新增', bounds: area(120, 100) },
+  { id: 3, parent: 1, role: 'edit', name: '数量', value: '1', bounds: area(120, 200, 120) },
+  { id: 4, parent: 1, role: 'button', name: '提交', bounds: area(300, 600) },
+  { id: 5, parent: 1, role: 'button', name: '付款', bounds: area(400, 600) },
+]
+
+interface Desk {
+  readonly file: string
+  /** 换掉假桌面上的几样，助手下一次看就是新的。 */
+  change(change: Record<string, unknown>): void
+  /** 做过的事。打的字连成一段。 */
+  journal(): string[]
+}
+
+function createDesk(change: Record<string, unknown> = {}): Desk {
+  files += 1
+  const file = path.join(folder, `world-${files}.json`)
+  const journalFile = path.join(folder, `journal-${files}.txt`)
+  writeFileSync(journalFile, '')
+  const write = (next: Record<string, unknown>): void => writeFileSync(file, JSON.stringify({ windows: [inventoryWindow()], pictureBytes: 100, controls, journalFile, ...next }))
+  // 一开始窗口不在最前面，由助手带过来；后面再改的时候已经在了。
+  write(change)
+  return {
+    file,
+    change: (next) => write({ foreground: { windowId: '1001', processId: 4200 }, ...next }),
+    journal: () => readFileSync(journalFile, 'utf8').split('\n').filter(Boolean).reduce<string[]>((lines, line) => {
+      const last = lines.at(-1)
+      if (last?.startsWith('type ') && line.startsWith('type ')) return [...lines.slice(0, -1), last + line.slice(5)]
+      return [...lines, line]
+    }, []),
+  }
+}
+
+function launch(desk: Desk, mode: AgentMode): ChildProcess & { stdin: NonNullable<ChildProcess['stdin']>, stdout: NonNullable<ChildProcess['stdout']> } {
+  const child = spawn(program, [desk.file, ...(mode === 'operate' ? ['--operate'] : [])], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+  children.push(child)
+  return child
+}
+
+function createDeskSession(desk: Desk): Session {
+  return createSession({}, {
+    startAgent: ({ mode, ...events }) => startAgentProcess({ ...events, hostProcessId: process.pid, launch: () => launch(desk, mode) }),
+  })
+}
+
+function on(reply: DesktopToolReply, name: string, rest: Record<string, unknown> = {}): Record<string, unknown> {
+  const ref = reply.text.split('\n').find((line) => line.includes(JSON.stringify(name)) && /^\s*e\d+ /.test(line))?.trim().split(' ')[0]
+  if (!ref) throw new Error(`no ${name} in: ${reply.text}`)
+  return { snapshot: snapshotOf(reply), ref, ...rest }
+}
+
+async function allGone(): Promise<void> {
+  await until(() => children.every((child) => child.exitCode !== null || child.signalCode !== null), 'every helper to be gone')
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+function codeOf(error: unknown): string {
+  return error instanceof AgentError ? error.code : `not an AgentError: ${String(error)}`
+}
+
+describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_000 }, () => {
+  it('goes from the list of programs through the nod and the question to the end', async () => {
+    const desk = createDesk()
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    expect(desk.journal()).toEqual([])
+    const added = await tools.call('click', on(reply, '新增'))
+    const typed = await tools.call('type', on(added, '数量', { text: '40', replace: true }))
+    expect(typed).not.toHaveProperty('failed')
+    const submitting = tools.call('click', on(typed, '提交'))
+    expect(await session.shows('confirming')).toMatchObject({ detail: expect.stringContaining('40') })
+    expect(desk.journal().join(' ')).not.toContain('提交')
+    await session.agree()
+    expect(await submitting).not.toHaveProperty('failed')
+    const done = desk.journal()
+    expect(done[0]).toBe('click 新增')
+    expect(done).toContain('type 40')
+    expect(done.at(-1)).toBe('click 提交')
+    await tools.call('finish', {})
+    await allGone()
+    // 客户点头以前起的都只能看，点了头才有一个能动手的。
+    expect(children.length).toBeGreaterThan(1)
+    expect(children.map((child) => child.spawnargs.includes('--operate'))).toEqual(children.map((_, index) => index === children.length - 1))
+  })
+
+  it('clicks the very spot of a picture, and knows what button is there', async () => {
+    const desk = createDesk()
+    const session = createDeskSession(desk)
+    const { tools } = await session.begin()
+    const picture = await tools.call('look', { picture: true })
+    // 图是一半大小：窗口在 100、80，两个按钮的中间在 160、115 和 340、615。
+    expect(await tools.call('click', { snapshot: snapshotOf(picture), x: 30, y: 17 })).not.toHaveProperty('failed')
+    expect(desk.journal()).toEqual(['click 新增'])
+    const again = await tools.call('look', { picture: true })
+    const clicking = tools.call('click', { snapshot: snapshotOf(again), x: 120, y: 267 })
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“提交”吗？' })
+    expect(desk.journal()).toHaveLength(1)
+    await session.agree()
+    expect(await clicking).not.toHaveProperty('failed')
+    expect(desk.journal()).toEqual(['click 新增', 'click 提交'])
+  })
+
+  it('stops in the middle of a long text, and nothing comes after', async () => {
+    const desk = createDesk()
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    const typing = tools.call('type', on(reply, '数量', { text: '字'.repeat(1_900) }))
+    await until(() => desk.journal().at(-1)?.startsWith('type '), 'the first letters')
+    session.press('stop')
+    expect(await typing).toMatchObject({ failed: true })
+    await allGone()
+    const { length } = desk.journal().at(-1) ?? ''
+    expect(length).toBeLessThan(1_900)
+    await pause(100)
+    expect(desk.journal().at(-1)).toHaveLength(length)
+  })
+
+  it('looks again after a pause and does not go on with the step that was cut short', async () => {
+    const desk = createDesk()
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    const typing = tools.call('type', on(reply, '数量', { text: '字'.repeat(1_900) }))
+    await until(() => desk.journal().at(-1)?.startsWith('type '), 'the first letters')
+    session.press('pause')
+    await pause(50)
+    const { length } = desk.journal().at(-1) ?? ''
+    session.press('resume')
+    const answer = await typing
+    expect(answer.text).toContain('出库单')
+    expect(desk.journal().at(-1)).toHaveLength(length)
+    expect(await tools.call('click', on(answer, '新增'))).not.toHaveProperty('failed')
+    expect(desk.journal().at(-1)).toBe('click 新增')
+  })
+
+  it('does nothing when something came up in front, in between', async () => {
+    const popup = inventoryWindow({ windowId: '1009', windowClass: '#32770', title: '提示', bounds: { x: 300, y: 300, width: 300, height: 200 } })
+    const desk = createDesk()
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    desk.change({ popup, controls: [...controls, { id: 9, window: '1009', role: 'container', name: '提示', bounds: area(300, 300, 300, 200) }] })
+    const answer = await tools.call('click', on(reply, '新增'))
+    expect(answer.text).toContain('前面弹出来一个小窗口')
+    desk.change({ cover: [area(0, 0, 3_000, 3_000), { windowId: '7', processId: 7 }] })
+    expect(await tools.call('click', on(await tools.call('look', {}), '新增'))).toMatchObject({ failed: true })
+    expect(desk.journal()).toEqual([])
+  })
+
+  it('hands over to the customer at a password and at paying, and stops at a web page before asking', async () => {
+    const desk = createDesk()
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    void tools.call('click', on(reply, '付款'))
+    await session.shows('paused')
+    expect(desk.journal()).toEqual([])
+    session.press('stop')
+    await session.activity('stopped')
+
+    const locked = createDesk({ controls: [...controls, { id: 6, parent: 1, role: 'password', name: '密码', bounds: area(120, 300) }] })
+    const second = createDeskSession(locked)
+    void openApp(second, second.turn())
+    await second.shows('paused')
+    expect(locked.journal()).toEqual([])
+    second.press('stop')
+    await second.activity('stopped')
+
+    const third = createDeskSession(createDesk({ page: true }))
+    const web = third.turn()
+    expect(await web.call('open', { app: await findAppId(web), task: '录入' })).toMatchObject({ failed: true })
+    expect(third.activities.some(({ kind }) => kind === 'request')).toBe(false)
+  })
+
+  it('cannot begin when it was started for looking only', async () => {
+    const desk = createDesk()
+    const target: AgentTarget = {
+      windowId: '1001', processId: 4200, processStartedAt: '133700000000000000', program: 'd:\\inventory\\inventory.exe', signer: 'CN=Sample Software Ltd', digest: null,
+    }
+    const agents: AgentProcess[] = []
+    for (const mode of ['look', 'operate'] as const) {
+      agents.push(await startAgentProcess({ launch: () => launch(desk, mode), hostProcessId: process.pid, onCustomerInput: () => undefined, onGone: () => undefined }))
+    }
+    const begin = { op: 'begin', target, params: { pauseOnInput: true } } as const
+    expect(codeOf(await agents[0].request(begin).catch((error: unknown) => error))).toBe('bad_request')
+    await expect(agents[1].request(begin)).resolves.toBeDefined()
+    await Promise.all(agents.map((agent) => agent.close()))
+    await allGone()
+  })
+
+  it('quits when nobody listens any more, and when it is told nonsense', async () => {
+    const losses: AgentLoss[] = []
+    const talking = launch(createDesk(), 'operate')
+    await startAgentProcess({ launch: () => talking, hostProcessId: process.pid, onCustomerInput: () => undefined, onGone: (loss) => losses.push(loss) })
+    talking.stdin.write('{"seq":0}\n')
+    await allGone()
+    expect(losses).toHaveLength(1)
+
+    // 中间这个程序扮主进程：起助手、报出它的进程号，然后被强行结束。
+    const host = spawn(process.execPath, ['-e', `
+      const { spawn } = require('node:child_process')
+      const child = spawn(process.argv[1], [process.argv[2], '--operate'], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+      console.log(child.pid)
+      setInterval(() => undefined, 1000)
+    `, program, createDesk().file], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+    children.push(host)
+    const helperId = Number(await new Promise<string>((resolve) => host.stdout.once('data', (chunk: Buffer) => resolve(chunk.toString()))))
+    const isAlive = (): boolean => {
+      try {
+        return process.kill(helperId, 0)
+      } catch {
+        return false
+      }
+    }
+    expect(isAlive()).toBe(true)
+    host.kill('SIGKILL')
+    await until(() => !isAlive(), 'the helper to be gone')
+  })
+})

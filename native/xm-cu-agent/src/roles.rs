@@ -6,7 +6,6 @@ use crate::protocol::Role;
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub control_type: i32,
-    pub class_name: String,
     pub password: bool,
     /// 说得出自己的内容能不能改。`None` 是没有内容这一说。
     pub read_only: Option<bool>,
