@@ -1,0 +1,491 @@
+import { randomUUID } from 'node:crypto'
+import { localSlot } from '../automations/schedule'
+import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskSchedulerOptions } from '../automations/scheduler'
+import type { UnattendedRateLimiter } from '../automations/unattended-rate-limiter'
+import type { RealmAccountOwner } from '../realm-account'
+import { UnattendedModelError, type UnattendedModelClient } from '../unattended-model/client'
+import type { BotEngine, FinishedRun } from './bot-engine'
+import { BotRequestError, BotStepError } from './bot-errors'
+import { invalid } from './bot-input'
+import { botLimits, pushHistory, type StoredBot, type StoredRun, type StoredTidy } from './bot-schema'
+import type { BotStore } from './bot-store'
+import { isSetUp, type BotActivity } from './bot-view'
+import type { CompanionKind, CompanionRunOutcome, CompanionRunRecord, CompanionStopReason } from './contract'
+import { locateMove, restoreMoves, runMoves, type MoveJournal } from './tidy-moves'
+
+export interface BotSessionOptions {
+  readonly owner: RealmAccountOwner
+  /** 还是不是开始时的那个账号、那一次登录。 */
+  readonly isCurrent: () => boolean
+  readonly store: BotStore
+  readonly model: Pick<UnattendedModelClient, 'complete'>
+  readonly limiter: UnattendedRateLimiter
+  readonly engines: Readonly<Partial<Record<CompanionKind, BotEngine>>>
+  readonly isEnabled: () => boolean
+  readonly now: () => Date
+  readonly timers?: Pick<TaskSchedulerOptions, 'setTimer' | 'startDelay'>
+  readonly onChange: (botId: string | null) => void
+  readonly onError: (error: unknown) => void
+}
+
+export interface LiveBot {
+  bot: StoredBot
+  activity: BotActivity | null
+}
+
+interface ActiveWork {
+  readonly controller: AbortController
+  readonly kind: 'run' | 'files'
+  tooLong: boolean
+  done: Promise<void>
+}
+
+interface Entry extends LiveBot {
+  active: ActiveWork | null
+  queue: Promise<unknown>
+  readonly requests: Map<string, string>
+  armed: string | null
+}
+
+const maximumRunMs = 60 * 60_000
+const undoMs = 60_000
+const progressEveryMs = 100
+
+function startTimer(callback: () => void, delayMs: number): () => void {
+  const timer = setTimeout(callback, delayMs)
+  timer.unref()
+  return () => clearTimeout(timer)
+}
+
+function isFinished(value: object): value is FinishedRun {
+  return 'outcome' in value
+}
+
+function settleInterruptedMoves(tidy: StoredTidy): StoredTidy {
+  const { journal } = tidy
+  if (!journal) return { ...tidy, phase: 'awaiting-confirmation' }
+  const reason = '上次中断，未处理'
+  const places = journal.moves.map((move) => ({ fileId: move.fileId, name: move.name, place: locateMove(journal, move) }))
+  if (tidy.phase === 'moving') return { ...tidy, phase: 'moved', notMoved: places.filter(({ place }) => place !== 'moved').map(({ fileId, name }) => ({ fileId, name, reason })) }
+  const neverMoved = new Set(tidy.notMoved.map(({ fileId }) => fileId))
+  return { ...tidy, phase: 'restored', notRestored: places.filter(({ fileId, place }) => place !== 'home' && !neverMoved.has(fileId)).map(({ fileId, name }) => ({ fileId, name, reason })) }
+}
+
+/** 一个账号登录期间的全部 Bot。退出或换账号就整个作废，晚到的结果不写。 */
+export function createBotSession(options: BotSessionOptions) {
+  const { owner, store, engines, now, onChange, onError } = options
+  const entries = new Map<string, Entry>()
+  const setTimer = options.timers?.setTimer ?? startTimer
+  const cleanups = new Set<() => void>()
+  let disposed = false
+  const scheduler = createTaskScheduler({ ...options.timers, now, onDue: claimDue, onError })
+
+  function isCurrent(): boolean {
+    return !disposed && options.isCurrent()
+  }
+
+  function assertCurrent(): void {
+    if (!isCurrent()) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
+  }
+
+  function find(botId: string): Entry {
+    assertCurrent()
+    const entry = entries.get(botId)
+    if (!entry || entry.bot.removedAt !== null) throw new BotRequestError('COMPANION_NOT_FOUND', '这个 Bot 已不存在')
+    return entry
+  }
+
+  function arm(entry: Entry): void {
+    const { bot } = entry
+    const wanted = bot.after !== null && bot.removedAt === null && !bot.paused && isSetUp(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
+    const next = wanted ? JSON.stringify([bot.schedule, bot.after]) : null
+    if (next === entry.armed) return
+    entry.armed = next
+    if (next === null) scheduler.cancel(bot.botId)
+    else scheduler.arm(bot.botId, { schedule: bot.schedule, after: bot.after! })
+  }
+
+  /** 先写进硬盘，写成了才算数。同一个 Bot 的改动一个接一个。 */
+  function update(entry: Entry, change: (bot: StoredBot) => StoredBot): Promise<void> {
+    const next = entry.queue.catch(() => undefined).then(async () => {
+      assertCurrent()
+      const bot = change(entry.bot)
+      if (bot === entry.bot) return
+      await store.save(owner, bot, isCurrent)
+      entry.bot = bot
+      if (disposed) return
+      arm(entry)
+      onChange(bot.botId)
+    })
+    entry.queue = next
+    return next
+  }
+
+  function show(entry: Entry, activity: BotActivity | null): void {
+    entry.activity = activity
+    if (!disposed) onChange(entry.bot.botId)
+  }
+
+  function noteRequest(entry: Entry, requestId: string, action: string): boolean {
+    const known = entry.requests.get(requestId)
+    if (known !== undefined && known !== action) throw invalid()
+    entry.requests.set(requestId, action)
+    return known !== undefined
+  }
+
+  function savedRequests(entry: Entry): StoredBot['requests'] {
+    return [...entry.requests].slice(-botLimits.requests).map(([id, action]) => ({ id, action }))
+  }
+
+  function begin(entry: Entry, kind: ActiveWork['kind'], activity: BotActivity): ActiveWork {
+    assertCurrent()
+    if (entry.active) throw new BotRequestError('ALREADY_RUNNING', '正在运行，请稍后再试')
+    const active: ActiveWork = { controller: new AbortController(), kind, tooLong: false, done: Promise.resolve() }
+    entry.active = active
+    show(entry, activity)
+    return active
+  }
+
+  function end(entry: Entry, active: ActiveWork): void {
+    if (entry.active !== active) return
+    entry.active = null
+    show(entry, null)
+  }
+
+  function describeRun(bot: StoredBot, run: StoredRun, outcome: CompanionRunOutcome, summary: string): CompanionRunRecord {
+    return { runId: run.runId, companionId: bot.botId, outcome: run.late && outcome === 'completed' ? 'completed-late' : outcome, scheduledFor: run.scheduledFor, startedAt: run.startedAt, summary }
+  }
+
+  interface StartOptions {
+    readonly due?: DueTask
+    /** 从停下的那一次接着做，材料用冻结的那份。 */
+    readonly resume?: boolean
+    readonly change?: (bot: StoredBot) => StoredBot
+  }
+
+  /** 领号写进硬盘就返回，后面的接着跑。 */
+  async function startRun(entry: Entry, { due, resume = false, change = (bot) => bot }: StartOptions = {}): Promise<void> {
+    if (!options.isEnabled()) throw new BotRequestError('FEATURE_OFF', 'Bot 暂时不能运行，请稍后再试')
+    const engine = engines[entry.bot.kind]
+    if (!engine) throw new BotRequestError('FEATURE_OFF', '这个 Bot 暂时不能运行')
+    const active = begin(entry, 'run', { step: 'running', processed: 0, progress: null })
+    try {
+      await update(entry, (previous) => {
+        if (active.controller.signal.aborted) throw invalid('已停止')
+        const bot = change(previous)
+        const kept = resume ? bot.run : null
+        const startedAt = now().toISOString()
+        const run: StoredRun = kept
+          ? { ...kept, startedAt, ai: bot.ai, phase: kept.answer === null ? 'claimed' : 'answered' }
+          : { runId: randomUUID(), trigger: due ? 'schedule' : 'customer', scheduledFor: due?.scheduledFor.toISOString() ?? null, late: due?.late ?? false, startedAt, phase: 'claimed', ai: bot.ai, frozen: null, answer: null }
+        return {
+          ...bot, run, last: null, history: bot.last ? pushHistory(bot.history, bot.last, now().getTime()) : bot.history,
+          stopReason: null, stopDetail: null, failures: resume ? null : bot.failures, requests: savedRequests(entry),
+          after: due ? due.slot : resume && bot.after !== null ? localSlot(now()) : bot.after,
+        }
+      })
+    } catch (error) {
+      end(entry, active)
+      throw error
+    }
+    active.done = execute(entry, active, engine)
+  }
+
+  async function execute(entry: Entry, active: ActiveWork, engine: BotEngine): Promise<void> {
+    const { signal } = active.controller
+    const cancelTimer = setTimer(() => {
+      active.tooLong = true
+      active.controller.abort()
+    }, maximumRunMs)
+
+    /** 停下以后还在排队的写入一律不算。 */
+    function advance(change: Partial<StoredRun>): Promise<void> {
+      return update(entry, (bot) => {
+        signal.throwIfAborted()
+        return { ...bot, run: { ...bot.run!, ...change } }
+      })
+    }
+    function settle({ outcome, summary, changes }: FinishedRun): Promise<void> {
+      return update(entry, (bot) => {
+        signal.throwIfAborted()
+        return { ...bot, ...changes, last: describeRun(bot, bot.run!, outcome, summary), run: null, failures: null }
+      })
+    }
+
+    let handedOver = false
+    try {
+      if (entry.bot.run!.answer === null) {
+        if (entry.bot.run!.frozen === null) {
+          const prepared = await engine.prepare(entry.bot, signal)
+          signal.throwIfAborted()
+          if (isFinished(prepared)) {
+            await settle(prepared)
+            return
+          }
+          await advance({ frozen: prepared })
+        }
+        if (entry.bot.run!.trigger === 'schedule') {
+          await options.limiter.acquire({ signal, onQueued: () => show(entry, { step: 'queued', processed: 0, progress: null }) })
+          signal.throwIfAborted()
+          show(entry, { step: 'running', processed: 0, progress: null })
+        }
+        const answer = await options.model.complete({
+          family: entry.bot.run!.ai,
+          messages: entry.bot.run!.frozen!.messages,
+          signal,
+          async onHandedOver() {
+            await advance({ phase: 'handed-over' })
+            handedOver = true
+          },
+        })
+        signal.throwIfAborted()
+        // 花了钱换来的回复先存好再看，看的时候断电也不用再问一遍。
+        await advance({ answer, phase: 'answered' })
+      }
+      const run = entry.bot.run!
+      await settle(await engine.finish(entry.bot, { ...run, answer: run.answer! }, signal))
+    } catch (error) {
+      // 客户停下的、换了账号的，由那一头写。
+      if (isCurrent() && entry.active === active) await recordFailure(entry, active, error, handedOver).catch(onError)
+    } finally {
+      cancelTimer()
+      end(entry, active)
+    }
+  }
+
+  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): { stopReason: CompanionStopReason | null; step: string; summary: string } {
+    if (active.tooLong) return { stopReason: 'ran-too-long', step: '运行', summary: '运行满 1 小时' }
+    if (error instanceof UnattendedModelError) {
+      if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
+      if (error.reason === 'insufficient-balance') return { stopReason: 'insufficient-balance', step: '请求 AI', summary: '余额不足' }
+      if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '所选 AI 暂不可用' }
+      return { stopReason: null, step: '请求 AI', summary: 'AI 没有回复' }
+    }
+    if (error instanceof BotStepError) return { stopReason: error.reason === 'folder-unavailable' ? 'folder-unavailable' : null, step: error.step, summary: error.message }
+    onError(error)
+    return handedOver
+      ? { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
+      : { stopReason: null, step: '运行', summary: '运行时出现问题' }
+  }
+
+  function recordFailure(entry: Entry, active: ActiveWork, error: unknown, handedOver: boolean): Promise<void> {
+    const { stopReason, step, summary } = classifyFailure(active, error, handedOver)
+    return update(entry, (bot) => {
+      const count = bot.failures?.step === step ? bot.failures.count + 1 : 1
+      const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
+      const run = bot.run!
+      // 余额不足、型号没了、没等到回复，接着做时用同一份材料；其余的从头来。
+      const keepsRun = reason === 'insufficient-balance' || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
+      return {
+        ...bot, stopReason: reason, stopDetail: reason === 'failed-repeatedly' ? `${step}：${summary}` : null,
+        failures: stopReason === null ? { step, count } : bot.failures,
+        last: describeRun(bot, run, 'failed', summary),
+        run: keepsRun ? run : null,
+      }
+    })
+  }
+
+  /** 马上停。整理到一半的等手上这一个文件搬完，把数字报准。 */
+  async function halt(entry: Entry): Promise<void> {
+    const { active } = entry
+    if (!active) return
+    active.controller.abort()
+    if (active.kind === 'files') await active.done
+    else end(entry, active)
+  }
+
+  function endRun(bot: StoredBot, summary: string): StoredBot {
+    return bot.run ? { ...bot, run: null, last: describeRun(bot, bot.run, 'stopped', summary) } : bot
+  }
+
+  async function claimDue(due: DueTask): Promise<DueTaskOutcome> {
+    const entry = entries.get(due.taskId)
+    if (!entry || !isCurrent()) return 'retry'
+    const waiting = entry.bot.tidy?.phase === 'awaiting-confirmation'
+    if (entry.active || waiting) {
+      const [outcome, summary] = entry.active ? ['skipped-still-running', '上次任务未完成，已跳过'] as const : ['skipped-awaiting-customer', '未运行，上次待确认'] as const
+      await update(entry, (bot) => ({
+        ...bot, after: due.slot,
+        history: pushHistory(bot.history, { runId: randomUUID(), companionId: bot.botId, outcome, scheduledFor: due.scheduledFor.toISOString(), startedAt: null, summary }, now().getTime()),
+      }))
+      return 'claimed'
+    }
+    if (!options.isEnabled()) return 'retry'
+    await startRun(entry, { due })
+    return 'claimed'
+  }
+
+  type FileWork = (journal: MoveJournal, signal: AbortSignal, onProgress: (processed: number) => void) => Promise<Partial<StoredTidy>>
+
+  /** 搬动和还原共用：先写好要搬什么，再动文件，最后写结果。 */
+  async function startFiles(entry: Entry, step: 'moving' | 'restoring', prepare: (tidy: StoredTidy) => StoredTidy, work: FileWork): Promise<void> {
+    const active = begin(entry, 'files', { step, processed: 0, progress: null })
+    try {
+      await update(entry, (bot) => ({ ...bot, tidy: prepare(bot.tidy!) }))
+    } catch (error) {
+      end(entry, active)
+      throw error
+    }
+    let shownAt = 0
+    function onProgress(processed: number): void {
+      const time = now().getTime()
+      if (time - shownAt < progressEveryMs) entry.activity = { step, processed, progress: null }
+      else {
+        shownAt = time
+        show(entry, { step, processed, progress: null })
+      }
+    }
+    active.done = (async () => {
+      try {
+        const changes = await work(entry.bot.tidy!.journal!, active.controller.signal, onProgress)
+        await update(entry, (bot) => ({ ...bot, tidy: { ...bot.tidy!, ...changes } }))
+      } catch (error) {
+        onError(error)
+        // 没写成就照硬盘上的记录核对一遍，免得一直停在“整理中”。
+        if (isCurrent()) await update(entry, (bot) => ({ ...bot, tidy: settleInterruptedMoves(bot.tidy!) })).catch(onError)
+      } finally {
+        end(entry, active)
+      }
+    })()
+  }
+
+  function startMoves(entry: Entry): Promise<void> {
+    return startFiles(entry, 'moving', (tidy) => {
+      const names = new Map(tidy.folders.map(({ folderId, name }) => [folderId, name]))
+      const journal: MoveJournal = tidy.journal ?? {
+        root: tidy.root, startedAt: now().getTime(), createdFolders: [],
+        moves: tidy.files.flatMap(({ fileId, name, identity, targetFolderId }) => {
+          const folderName = targetFolderId === null ? undefined : names.get(targetFolderId)
+          return folderName === undefined ? [] : [{ fileId, name, identity, folderName, targetName: name }]
+        }),
+      }
+      return { ...tidy, phase: 'moving', journal, notMoved: [] }
+    }, async (journal, signal, onProgress) => {
+      const report = await runMoves(journal, {
+        signal, onProgress,
+        save: (next) => update(entry, (bot) => ({ ...bot, tidy: { ...bot.tidy!, journal: next } })),
+      })
+      return { phase: 'moved', journal: report.journal, notMoved: report.problems }
+    })
+  }
+
+  function startRestore(entry: Entry): Promise<void> {
+    return startFiles(entry, 'restoring', (tidy) => ({ ...tidy, phase: 'restoring', notRestored: [] }), async (journal, signal, onProgress) => {
+      // 本来就没搬成的，不算没还原。
+      const neverMoved = new Set(entry.bot.tidy!.notMoved.map(({ fileId }) => fileId))
+      const { problems } = await restoreMoves(journal, { signal, onProgress })
+      return { phase: 'restored', notRestored: problems.filter(({ fileId }) => !neverMoved.has(fileId)) }
+    })
+  }
+
+  function add(bot: StoredBot): Entry {
+    const entry: Entry = { bot, activity: null, active: null, queue: Promise.resolve(), armed: null, requests: new Map(bot.requests.map(({ id, action }) => [id, action])) }
+    entries.set(bot.botId, entry)
+    return entry
+  }
+
+  /** 上次没走完的：没交出去的算中断，交出去的停下等客户，收到回复的接着看完。都不会再发请求。 */
+  async function recover(entry: Entry): Promise<void> {
+    const { tidy } = entry.bot
+    if (tidy?.phase === 'moving' || tidy?.phase === 'restoring') await update(entry, (bot) => ({ ...bot, tidy: settleInterruptedMoves(bot.tidy!) }))
+    const { run, stopReason, kind } = entry.bot
+    if (!run || stopReason !== null) return
+    const engine = engines[kind]
+    if (run.phase === 'answered' && engine) {
+      const active = begin(entry, 'run', { step: 'running', processed: 0, progress: null })
+      active.done = execute(entry, active, engine)
+    } else {
+      await update(entry, (bot) => run.phase === 'handed-over'
+        ? { ...bot, stopReason: 'result-unknown', last: describeRun(bot, run, 'failed', '没有收到 AI 的回复') }
+        : { ...bot, run: null, last: describeRun(bot, run, 'failed', '运行中断') })
+    }
+  }
+
+  return {
+    async load(): Promise<void> {
+      const { bots, unreadable } = await store.load(owner)
+      if (unreadable > 0) onError(new Error(`${unreadable} 个 Bot 的数据无法读取`))
+      if (!isCurrent()) return
+      for (const bot of bots) {
+        if (bot.removedAt !== null) {
+          await store.remove(owner, bot.botId).catch(onError)
+          continue
+        }
+        const entry = add(bot)
+        await recover(entry).catch(onError)
+        if (!disposed) arm(entry)
+      }
+    },
+    list: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.removedAt === null),
+    find: (botId: string): LiveBot => find(botId),
+    async create(bot: StoredBot): Promise<void> {
+      assertCurrent()
+      await store.save(owner, bot, isCurrent)
+      assertCurrent()
+      arm(add(bot))
+      onChange(bot.botId)
+    },
+    update: (botId: string, change: (bot: StoredBot) => StoredBot) => update(find(botId), change),
+    /** 同一个编号来过就什么都不做，返回 false。 */
+    async start(botId: string, requestId: string, action: string, startOptions: Omit<StartOptions, 'due'> = {}): Promise<boolean> {
+      const entry = find(botId)
+      if (noteRequest(entry, requestId, action)) return false
+      try {
+        await startRun(entry, startOptions)
+        return true
+      } catch (error) {
+        // 没开始就不占编号，客户再点一次还能用。
+        entry.requests.delete(requestId)
+        throw error
+      }
+    },
+    async stop(botId: string): Promise<void> {
+      const entry = find(botId)
+      await halt(entry)
+      await update(entry, (bot) => bot.run ? { ...endRun(bot, '已停止'), stopReason: null, stopDetail: null } : bot)
+    },
+    async pause(botId: string): Promise<void> {
+      const entry = find(botId)
+      await halt(entry)
+      await update(entry, (bot) => ({ ...endRun(bot, '已停止'), paused: true }))
+    },
+    resume: (botId: string) => update(find(botId), (bot) => ({ ...bot, paused: false, after: bot.after === null ? null : localSlot(now()) })),
+    startMoves: (botId: string) => startMoves(find(botId)),
+    startRestore: (botId: string) => startRestore(find(botId)),
+    async remove(botId: string): Promise<void> {
+      const entry = find(botId)
+      await halt(entry)
+      await update(entry, (bot) => ({ ...endRun(bot, '已停止'), removedAt: now().toISOString() }))
+      const cancel = setTimer(() => {
+        cleanups.delete(cancel)
+        if (entry.bot.removedAt === null || !isCurrent()) return
+        entries.delete(botId)
+        store.remove(owner, botId).catch(onError)
+      }, undoMs)
+      cleanups.add(cancel)
+    },
+    async undoRemove(botId: string): Promise<void> {
+      assertCurrent()
+      const entry = entries.get(botId)
+      if (!entry || entry.bot.removedAt === null) throw new BotRequestError('REQUEST_NOT_FOUND', '已无法撤销')
+      await update(entry, (bot) => ({ ...bot, removedAt: null, after: bot.after === null ? null : localSlot(now()) }))
+    },
+    /** 退出、换账号、关软件：马上停，之后什么都不写。 */
+    dispose(): void {
+      if (disposed) return
+      disposed = true
+      scheduler.dispose()
+      for (const cancel of cleanups) cancel()
+      for (const { active } of entries.values()) active?.controller.abort()
+    },
+    /** 等手上的活放下。只给退出软件和用例用。 */
+    async idle(): Promise<void> {
+      await Promise.all([...entries.values()].map(async (entry) => {
+        await entry.active?.done
+        await entry.queue.catch(() => undefined)
+      }))
+    },
+  }
+}
+
+export type BotSession = ReturnType<typeof createBotSession>

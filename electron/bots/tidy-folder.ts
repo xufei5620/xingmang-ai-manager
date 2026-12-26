@@ -1,0 +1,176 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { DirectoryEntryLimitError, readDirectoryEntries } from '../bounded-directory'
+import { resolveRelocatedPath } from '../relocated-folders'
+import { assertNoReparseComponents } from '../safe-local-data'
+import { classifyWorkspace } from '../workspace-guard'
+import { BotStepError } from './bot-errors'
+
+export const tidyLimits = { files: 500, folders: 12, folderName: 20, entries: 20_000, recentMs: 10 * 60_000 } as const
+
+export interface FolderGuardContext {
+  readonly platform: NodeJS.Platform
+  readonly home: string
+  /** 星芒自己放数据的地方。 */
+  readonly userData: string
+}
+
+export interface FileIdentity {
+  readonly dev: string
+  readonly ino: string
+  readonly size: number
+  readonly mtimeMs: number
+}
+
+export interface ListedFile {
+  readonly name: string
+  readonly identity: FileIdentity
+}
+
+export interface FolderListing {
+  readonly files: readonly ListedFile[]
+  /** 超过一次能整理的数量时，还剩多少个没列进来。 */
+  readonly remaining: number
+}
+
+const projectMarkers = new Set(['.git', '.svn', '.hg', 'package.json', 'pom.xml', 'build.gradle', 'cargo.toml', 'go.mod', 'pyproject.toml', 'cmakelists.txt', 'makefile', 'composer.json', 'gemfile'])
+const projectExtensions = new Set(['.sln', '.xcodeproj', '.xcworkspace', '.csproj', '.vcxproj'])
+/** 快捷方式动了就失效，没下完的文件动了会断。 */
+const skippedExtensions = new Set(['.lnk', '.url', '.webloc', '.desktop', '.alias', '.crdownload', '.part', '.partial', '.tmp', '.temp', '.download', '.downloading', '.!ut', '.aria2', '.xltd', '.td', '.opdownload', '.bc!', '.lock', '.lck'])
+const skippedNames = new Set(['desktop.ini', 'thumbs.db', 'ehthumbs.db'])
+const windowsSystemFolders = ['windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information']
+const posixSystemFolders = ['system', 'library', 'applications', 'usr', 'bin', 'sbin', 'etc', 'private', 'var', 'opt', 'boot', 'dev', 'proc', 'sys', 'run', 'lib', 'lib64', 'root', 'snap']
+
+function pathModule(platform: NodeJS.Platform): path.PlatformPath {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
+/** 自己、里面、外面都算碰到。 */
+function overlaps(first: string, second: string, context: FolderGuardContext): boolean {
+  const impl = pathModule(context.platform)
+  const fold = (value: string) => context.platform === 'linux' ? impl.resolve(value) : impl.resolve(value).toLowerCase()
+  const inside = (parent: string, child: string) => {
+    const relative = impl.relative(parent, child)
+    return relative === '' || (!relative.startsWith('..') && !impl.isAbsolute(relative))
+  }
+  return inside(fold(first), fold(second)) || inside(fold(second), fold(first))
+}
+
+/** 这个文件夹为什么不能整理；能整理返回 null。只看路径，不读硬盘。 */
+export function describeForbiddenFolder(folder: string, context: FolderGuardContext): string | null {
+  const impl = pathModule(context.platform)
+  if (!impl.isAbsolute(folder) || folder.includes('\0') || folder.startsWith('\\\\')) return '无法整理这个位置，请选择本机上的文件夹'
+  const kind = classifyWorkspace(folder, { platform: context.platform, home: context.home })
+  if (kind !== null && kind !== 'desktop' && kind !== 'downloads' && kind !== 'documents') return '无法整理这个文件夹，请选择里面的某一个'
+  if (overlaps(folder, context.userData, context)) return '无法整理星芒存放数据的文件夹'
+  const inside = impl.relative(context.home, folder)
+  if (inside !== '' && !inside.startsWith('..') && !impl.isAbsolute(inside)) {
+    // 主目录里以点开头的、AppData、Library，都是各个软件放设置的地方。
+    const segments = inside.split(impl.sep)
+    return segments.some((segment) => segment.startsWith('.')) || ['appdata', 'application data', 'library'].includes(segments[0]!.toLowerCase()) ? '无法整理存放软件设置的文件夹' : null
+  }
+  // 有的 Linux 把主目录放在 /var/home，所以主目录里的不按这一条算。
+  const root = impl.parse(folder).root
+  const top = impl.relative(root, folder).split(impl.sep)[0]?.toLowerCase() ?? ''
+  if (context.platform === 'win32' ? windowsSystemFolders.includes(top) : posixSystemFolders.includes(top)) return '无法整理系统文件夹'
+  return null
+}
+
+const homeFolderNames: Readonly<Record<string, string>> = { downloads: '下载', desktop: '桌面', documents: '文档' }
+
+/** 给界面看的只有最后两级，主目录里的从主目录往下数，带不出电脑上的用户名。 */
+export function folderDisplayName(folder: string, { platform, home }: FolderGuardContext): string {
+  const impl = pathModule(platform)
+  const inside = impl.relative(home, folder)
+  const fromHome = inside !== '' && !inside.startsWith('..') && !impl.isAbsolute(inside)
+  const names = (fromHome ? inside : folder.slice(impl.parse(folder).root.length)).split(/[\\/]/).filter(Boolean)
+  if (fromHome) names[0] = homeFolderNames[names[0]!.toLowerCase()] ?? names[0]!
+  return names.slice(-2).join(' > ')
+}
+
+export function readIdentity(stats: fs.BigIntStats): FileIdentity {
+  return { dev: String(stats.dev), ino: String(stats.ino), size: Number(stats.size), mtimeMs: Number(stats.mtimeMs) }
+}
+
+/** 有的盘不给编号（0），那时只比大小和时间。 */
+export function sameIdentity(first: FileIdentity, second: FileIdentity): boolean {
+  return first.size === second.size && first.mtimeMs === second.mtimeMs
+    && (first.ino === '0' || second.ino === '0' || (first.ino === second.ino && first.dev === second.dev))
+}
+
+export function inspectFile(file: string): FileIdentity | null {
+  try {
+    const stats = fs.lstatSync(file, { bigint: true })
+    return stats.isFile() && stats.nlink === 1n ? readIdentity(stats) : null
+  } catch {
+    return null
+  }
+}
+
+function shouldSkip(name: string): boolean {
+  const lower = name.toLowerCase()
+  return name.startsWith('.') || name.startsWith('~$') || skippedNames.has(lower) || skippedExtensions.has(path.extname(lower))
+}
+
+function looksLikeProject(names: readonly string[]): boolean {
+  return names.some((name) => projectMarkers.has(name.toLowerCase()) || projectExtensions.has(path.extname(name).toLowerCase()))
+}
+
+/** 搬过盘的“下载”先换成实际位置，再照原样严查。 */
+export function resolveTidyFolder(folder: string, context: FolderGuardContext): string {
+  const resolved = resolveRelocatedPath(folder)
+  const problem = describeForbiddenFolder(folder, context) ?? describeForbiddenFolder(resolved, context)
+  if (problem) throw new BotStepError('folder-not-allowed', '选择文件夹', problem)
+  try {
+    assertNoReparseComponents(resolved, '文件夹')
+  } catch {
+    throw new BotStepError('folder-unavailable', '读取文件夹', '无法读取这个文件夹')
+  }
+  return resolved
+}
+
+/** 只看这一层的文件，只取名字、大小、日期，不打开内容。 */
+export async function listTidyFiles(folder: string, context: FolderGuardContext, now: number): Promise<FolderListing> {
+  const resolved = resolveTidyFolder(folder, context)
+  let entries: fs.Dirent[]
+  try {
+    entries = await readDirectoryEntries(resolved, tidyLimits.entries, '文件夹')
+  } catch (error) {
+    if (error instanceof DirectoryEntryLimitError) throw new BotStepError('folder-not-allowed', '读取文件夹', '文件夹里的文件太多，请先选择小一些的文件夹')
+    throw new BotStepError('folder-unavailable', '读取文件夹', '无法读取这个文件夹')
+  }
+  if (looksLikeProject(entries.map(({ name }) => name))) throw new BotStepError('folder-not-allowed', '选择文件夹', '这是一个软件项目的文件夹，移动文件会让它无法使用')
+  const files: ListedFile[] = []
+  for (const entry of entries) {
+    if (!entry.isFile() || shouldSkip(entry.name)) continue
+    try {
+      const stats = await fs.promises.lstat(path.join(resolved, entry.name), { bigint: true })
+      if (!stats.isFile() || stats.nlink !== 1n) continue
+      if (now - Math.max(Number(stats.mtimeMs), Number(stats.ctimeMs)) < tidyLimits.recentMs) continue
+      files.push({ name: entry.name, identity: readIdentity(stats) })
+    } catch {
+      // 列的时候刚好被删掉或占用，这一次不管它。
+    }
+  }
+  files.sort((first, second) => second.identity.mtimeMs - first.identity.mtimeMs || first.name.localeCompare(second.name))
+  return { files: files.slice(0, tidyLimits.files), remaining: Math.max(0, files.length - tidyLimits.files) }
+}
+
+export async function countTidyFiles(folder: string, context: FolderGuardContext, now: number): Promise<number | null> {
+  try {
+    const { files, remaining } = await listTidyFiles(folder, context, now)
+    return files.length + remaining
+  } catch {
+    return null
+  }
+}
+
+const reservedNames = /^(?:con|prn|aux|nul|com\d|lpt\d|conin\$|conout\$)(?:\..*)?$/i
+
+/** 三个系统都能用的文件夹名，不能用返回 null。 */
+export function normalizeFolderName(value: string): string | null {
+  const name = value.normalize('NFC').trim()
+  if (name === '' || [...name].length > tidyLimits.folderName) return null
+  if (/[<>:"/\\|?*\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/.test(name)) return null
+  return name.startsWith('.') || name.endsWith('.') || reservedNames.test(name) ? null : name
+}
