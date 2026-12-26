@@ -182,9 +182,11 @@ describe('panels 1.0 host entry', () => {
   })
 
   it('keeps the page of the same person when a login attempt changes nothing but the revision', () => {
-    const current: HostUiState = { ...createInitialHostState(), accountName: '甲', authenticated: true, accountUserId: 7, sessionRevision: 1 }
+    const current: HostUiState = { ...createInitialHostState(), accountName: '甲', authenticated: true, accountUserId: 7, accountSiteId: 'xm', sessionRevision: 1 }
     const lease = { siteId: 'xm' as const, userId: 7, sessionRevision: 2 }
     expect(resetAccountScope(current, lease)).toEqual({ ...current, sessionRevision: 2 })
+    // 两个站的用户编号会撞上，同号不同站是另一个人。
+    expect(resetAccountScope(current, { ...lease, siteId: 'api' })).toMatchObject({ authenticated: false, accountUserId: null, accountSiteId: null })
     expect(resetAccountScope(current, { ...lease, userId: 8 })).toMatchObject({ authenticated: false, accountUserId: null })
     expect(resetAccountScope(current, null)).toMatchObject({ authenticated: false, accountUserId: null })
   })

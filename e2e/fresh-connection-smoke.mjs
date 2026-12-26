@@ -1,0 +1,203 @@
+// 会扣费的请求只发一次（#2562 的 A4-1，electron/fresh-connection-fetch.ts）。
+//
+// Chromium 重用旧连接时，服务器收完整个 POST、还没回应就断开，它会自己再发一次。这件事发生在网络进程里，
+// 主进程看不见，假 fetch 也测不出来，所以这里起真的 Electron，对着本机的假服务器数它到底收到几次。
+// 只连本机。第一项先不用新做法发一次，要求真的收到两次：哪天 Chromium 改了，这里会红，提醒来重看。
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const require = createRequire(import.meta.url)
+const ts = require('typescript')
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const electron = require(path.join(repo, 'node_modules/electron'))
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-fresh-connection-')))
+const totalBudgetMs = 90_000
+
+function transpile(name) {
+  const source = fs.readFileSync(path.join(repo, 'electron', `${name}.ts`), 'utf8')
+  const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+  fs.writeFileSync(path.join(root, `${name}.js`), outputText)
+}
+
+function createCertificate() {
+  fs.writeFileSync(path.join(root, 'cert.cnf'), ['[req]', 'distinguished_name = dn', 'prompt = no', '[dn]', 'CN = localhost', ''].join('\n'))
+  execFileSync('openssl', ['req', '-x509', '-new', '-nodes', '-newkey', 'rsa:2048', '-sha256', '-days', '2',
+    '-keyout', 'key.pem', '-out', 'cert.pem', '-config', 'cert.cnf'], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], timeout: 30_000 })
+}
+
+const mainScript = String.raw`
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const http = require('node:http')
+const http2 = require('node:http2')
+const path = require('node:path')
+const { app, net, session } = require('electron')
+const { createChromiumSessionFetch } = require('./chromium-session-fetch.js')
+
+app.commandLine.appendSwitch('disable-quic')
+// 只对着本机那张一次性证书用，星芒自己从来不关证书检查。
+app.commandLine.appendSwitch('ignore-certificate-errors')
+app.disableHardwareAcceleration()
+
+const received = []
+let streamGate = null
+function handle(request, response) {
+  let size = 0
+  request.on('data', (chunk) => { size += chunk.length })
+  request.on('end', () => {
+    received.push(request.method + ' ' + request.url + ' ' + size)
+    if (request.url === '/drop') return void (request.stream ? request.stream.session.destroy() : request.socket.destroy())
+    if (request.url === '/moved') { response.writeHead(302, { location: '/models' }); return void response.end() }
+    if (request.url === '/stream') {
+      // 不写类型的话，Chromium 会攒够字节猜类型才交出来。
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write('first ')
+      streamGate = () => response.end('last')
+      return
+    }
+    response.end('ok')
+  })
+  request.on('error', () => undefined)
+}
+function count(url) { return received.filter((entry) => entry.split(' ')[1] === url).length }
+function listen(server) {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)))
+}
+
+let partitions = 0
+let lanes = 0
+const chromiumSessionFetch = createChromiumSessionFetch({
+  request: (options) => net.request(options),
+  fromPartition: (partition) => { lanes += 1; return session.fromPartition(partition) },
+})
+function freshSession() { return session.fromPartition('caller-' + partitions++) }
+async function check(name, run) {
+  received.length = 0
+  await run()
+  console.log('ok - ' + name)
+}
+
+async function main() {
+  const plain = 'http://127.0.0.1:' + await listen(http.createServer(handle))
+  const secure = 'https://127.0.0.1:' + await listen(http2.createSecureServer({ key: fs.readFileSync(path.join(__dirname, 'key.pem')), cert: fs.readFileSync(path.join(__dirname, 'cert.pem')) }, handle))
+  const post = (body) => ({ method: 'POST', body, redirect: 'manual' })
+  const warmUp = async (call, origin) => { await (await call(origin + '/models')).text() }
+
+  await check('Chromium by itself does send such a POST twice', async () => {
+    const target = freshSession()
+    await warmUp((url) => target.fetch(url), plain)
+    await assert.rejects(target.fetch(plain + '/drop', { method: 'POST', body: 'paid' }))
+    assert.equal(count('/drop'), 2)
+  })
+
+  for (const [name, origin] of [['HTTP/1.1', plain], ['HTTP/2', secure]]) {
+    await check(name + ': a POST the server read and then dropped arrives once', async () => {
+      const call = chromiumSessionFetch(freshSession())
+      for (const redirect of ['manual', 'error', 'follow']) {
+        received.length = 0
+        await warmUp(call, origin)
+        await (await call(origin + '/chat', { ...post('paid'), redirect })).text()
+        await assert.rejects(call(origin + '/drop', { ...post('paid'), redirect }))
+        assert.deepEqual([count('/chat'), count('/drop')], [1, 1], redirect)
+      }
+    })
+
+    await check(name + ': two at once arrive once each, and an answer still streaming is not cut', async () => {
+      const call = chromiumSessionFetch(freshSession())
+      await warmUp(call, origin)
+      const streaming = await call(origin + '/stream', post('long answer'))
+      const reader = streaming.body.getReader()
+      assert.equal(Buffer.from((await reader.read()).value).toString(), 'first ')
+      const settled = await Promise.allSettled([call(origin + '/drop', post('one')), call(origin + '/drop', post('two2'))])
+      assert.deepEqual(settled.map(({ status }) => status), ['rejected', 'rejected'])
+      assert.deepEqual(received.filter((entry) => entry.includes('/drop')).sort(), ['POST /drop 3', 'POST /drop 4'])
+      streamGate()
+      assert.equal(Buffer.from((await reader.read()).value).toString(), 'last')
+      assert.equal((await reader.read()).done, true)
+      assert.equal(count('/stream'), 1)
+    })
+  }
+
+  await check('a redirect is handed back and never followed with the body', async () => {
+    const call = chromiumSessionFetch(freshSession())
+    const response = await call(plain + '/moved', post('paid'))
+    assert.deepEqual([response.status, response.headers.get('location')], [302, plain + '/models'])
+    assert.equal(count('/models'), 0)
+  })
+
+  await check('sessions are reused after success, failure, a redirect and a stop', async () => {
+    const call = chromiumSessionFetch(freshSession())
+    const before = lanes
+    for (let round = 0; round < 5; round += 1) {
+      await (await call(plain + '/chat', post('paid'))).text()
+      await assert.rejects(call(plain + '/drop', post('paid')))
+      await call(plain + '/moved', post('paid'))
+      const controller = new AbortController()
+      const response = await call(plain + '/stream', { ...post('paid'), signal: controller.signal })
+      controller.abort()
+      await assert.rejects(response.text())
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    assert.ok(lanes - before <= 2, 'opened ' + (lanes - before) + ' sessions for requests made one after another')
+  })
+
+  await check('a POST leaves through the same proxy as the caller, and follows when that changes', async () => {
+    let proxied = 0
+    const proxy = http.createServer((request, response) => {
+      proxied += 1
+      const forwarded = http.request(request.url, { method: request.method, headers: request.headers }, (answer) => {
+        response.writeHead(answer.statusCode, answer.headers)
+        answer.pipe(response)
+      })
+      forwarded.on('error', () => request.socket.destroy())
+      request.pipe(forwarded)
+    })
+    const proxyPort = await listen(proxy)
+    const target = freshSession()
+    const call = chromiumSessionFetch(target)
+    await target.setProxy({ proxyRules: '127.0.0.1:' + proxyPort + ',direct://', proxyBypassRules: '<-loopback>' })
+    await warmUp(call, plain)
+    assert.equal(proxied, 1)
+    await (await call(plain + '/chat', post('paid'))).text()
+    assert.equal(proxied, 2)
+    await assert.rejects(call(plain + '/drop', post('paid')))
+    assert.deepEqual([proxied, count('/drop')], [3, 1])
+    await target.setProxy({ mode: 'direct' })
+    await (await call(plain + '/chat', post('paid'))).text()
+    assert.equal(proxied, 3)
+    await target.setProxy({ proxyRules: '127.0.0.1:' + proxyPort, proxyBypassRules: '<-loopback>' })
+    await (await call(plain + '/chat', post('paid'))).text()
+    assert.equal(proxied, 4)
+  })
+}
+
+app.whenReady().then(main).then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
+`
+
+try {
+  for (const name of ['chromium-session-fetch', 'fresh-connection-fetch', 'manual-redirect-fetch', 'bounded-response']) transpile(name)
+  createCertificate()
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'fresh-connection-smoke', main: 'main.js' }))
+  fs.writeFileSync(path.join(root, 'main.js'), mainScript)
+  const environment = { ...process.env }
+  delete environment.ELECTRON_RUN_AS_NODE
+  // 跑道上设了代理也不能带进来：要数的是连接，不是代理。
+  for (const name of Object.keys(environment)) if (/^(https?|all|no)_proxy$/i.test(name)) delete environment[name]
+  const linuxFlags = process.platform === 'linux' ? ['--no-sandbox', '--ozone-platform=headless', '--headless'] : []
+  const child = spawn(electron, [root, `--user-data-dir=${path.join(root, 'profile')}`, ...linuxFlags], { stdio: 'inherit', env: environment })
+  const code = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`Electron did not finish within ${totalBudgetMs / 1000} s`)) }, totalBudgetMs)
+    child.once('error', reject)
+    child.once('exit', (exitCode) => { clearTimeout(timer); resolve(exitCode) })
+  })
+  assert.equal(code, 0, 'the Electron half of this smoke failed')
+  console.log('PASS: requests that change something on the server arrive once')
+} finally {
+  // 子进程可能还占着文件；临时目录删不掉不该盖住上面真正的结果。
+  try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch (error) { console.warn(`could not remove ${root}: ${error.message}`) }
+}
