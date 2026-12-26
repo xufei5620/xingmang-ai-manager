@@ -114,6 +114,8 @@ export interface OpenMailSessionOptions {
   readonly needsClientId: boolean
   /** 总时限和“换账号、断开邮箱”都从这里来。 */
   readonly signal: AbortSignal
+  /** 几个邮箱一起收时共用的总量，用完就断开。 */
+  readonly budget?: { remainingBytes: number }
   readonly openSocket?: OpenMailSocket
 }
 
@@ -129,7 +131,7 @@ export interface ReadOnlyMailSession {
 }
 
 export async function openMailSession(options: OpenMailSessionOptions): Promise<ReadOnlyMailSession> {
-  const { host, loginNames, credential, needsClientId, signal } = options
+  const { host, loginNames, credential, needsClientId, signal, budget } = options
   if (signal.aborted) throw new MailConnectionError('unreachable')
   const socket = (options.openSocket ?? openTlsSocket)(host)
   const reader = new ResponseReader()
@@ -160,6 +162,11 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
   signal.addEventListener('abort', close, { once: true })
   socket.on('data', (chunk: Buffer) => {
     if (closed) return
+    if (budget) budget.remainingBytes -= chunk.length
+    if (budget && budget.remainingBytes < 0) {
+      close()
+      return
+    }
     resetIdleTimer()
     let responses: Response[]
     try {

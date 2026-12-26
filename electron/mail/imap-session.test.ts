@@ -1,0 +1,169 @@
+import fc from 'fast-check'
+import { Duplex } from 'node:stream'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { allowedMailCommands, MailConnectionError, openMailSession, type OpenMailSessionOptions } from './imap-session'
+import { createFakeMailbox, type FakeMailbox, type FakeMailboxOptions } from './mailbox-server.test-support'
+import { decodeMailPart, parseMailHeader } from './mime-decode'
+
+const receivedAt = new Date('2026-12-26T03:20:00Z')
+const mails = [
+  { uid: 11, receivedAt, from: '陈越 <chen@example.test>', subject: '客房茶杯采购咨询', text: '请在周五下班前提供报价。' },
+  { uid: 12, receivedAt: new Date('2026-12-26T05:00:00Z'), from: 'mia@mag.test', subject: 'Hello', text: 'plain', html: '<p>网页</p>' },
+]
+
+function createMailbox(options: Partial<FakeMailboxOptions> = {}): FakeMailbox {
+  return createFakeMailbox({ mails: [...mails], credential: 'code-123456', ...options })
+}
+
+function open(mailbox: FakeMailbox, options: Partial<OpenMailSessionOptions> = {}) {
+  return openMailSession({ host: 'imap.qq.com', loginNames: ['lin@qq.com'], credential: 'code-123456', needsClientId: false, signal: new AbortController().signal, openSocket: mailbox.openSocket, ...options })
+}
+
+async function failureOf(work: Promise<unknown>): Promise<string> {
+  const error = await work.then(() => null, (reason: unknown) => reason)
+  expect(error).toBeInstanceOf(MailConnectionError)
+  return (error as MailConnectionError).failure
+}
+
+afterEach(() => { vi.useRealTimers() })
+
+describe('reading a mailbox', () => {
+  it('reads dates, headers and text without ever changing the mailbox', async () => {
+    const mailbox = createMailbox()
+    const session = await open(mailbox, { needsClientId: true })
+    expect(session.uidValidity).toBe('7')
+    expect(await session.searchSince(new Date('2026-12-25T00:00:00Z'))).toEqual([12, 11])
+    expect((await session.fetchDates([12, 11])).get(11)).toEqual(receivedAt)
+    const [first, second] = await session.fetchHeaders([11, 12])
+    expect(parseMailHeader(first!.header)).toEqual({ sender: { name: '陈越', address: 'chen@example.test' }, subject: '客房茶杯采购咨询' })
+    expect(second!.parts.map(({ section, kind }) => [section, kind])).toEqual([['2', 'html'], ['1', 'plain']])
+    const { bytes, truncated } = await session.fetchText(11, first!.parts[0]!)
+    expect(decodeMailPart(bytes, first!.parts[0]!)).toBe('请在周五下班前提供报价。')
+    expect(truncated).toBe(false)
+    expect((await session.fetchSenders([11, 12])).map((header) => parseMailHeader(header).sender.address)).toEqual(['chen@example.test', 'mia@mag.test'])
+    session.close()
+    expect(mailbox.forbidden).toEqual([])
+    expect(mailbox.commands.map((line) => /^UID \S+|^\S+/.exec(line)![0])).toEqual(['LOGIN', 'ID', 'EXAMINE', 'UID SEARCH', 'UID FETCH', 'UID FETCH', 'UID FETCH', 'UID FETCH', 'LOGOUT'])
+    expect(mailbox.commands).toContain('UID SEARCH SINCE 25-Dec-2026')
+  })
+
+  it('has no command that writes', () => {
+    expect(allowedMailCommands.join(' ')).not.toMatch(/SELECT|STORE|APPEND|EXPUNGE|COPY|MOVE|CREATE|DELETE|RENAME/)
+  })
+
+  it('reads the same thing however the bytes are cut', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 40 }), async (chunkSize) => {
+      const session = await open(createMailbox({ chunkSize }))
+      const [header] = await session.fetchHeaders([11])
+      const { bytes } = await session.fetchText(11, header!.parts[0]!)
+      expect(decodeMailPart(bytes, header!.parts[0]!)).toBe('请在周五下班前提供报价。')
+      session.close()
+    }), { numRuns: 30 })
+  })
+
+  it('takes only the start of a very long text and says so', async () => {
+    const session = await open(createMailbox({ mails: [{ ...mails[0]!, text: 'a'.repeat(500_000) }] }))
+    const [header] = await session.fetchHeaders([11])
+    const { bytes, truncated } = await session.fetchText(11, header!.parts[0]!)
+    expect(bytes.length).toBe(256 * 1024)
+    expect(truncated).toBe(true)
+    session.close()
+  })
+
+  it('ignores mail it did not ask for', async () => {
+    const session = await open(createMailbox({ answer: (command) => command === 'UID FETCH' ? '* 1 FETCH (UID 99 INTERNALDATE "26-Dec-2026 03:20:00 +0000")\r\nOK done' : undefined }))
+    expect((await session.fetchDates([11])).size).toBe(0)
+    session.close()
+  })
+})
+
+describe('login', () => {
+  it('tells a wrong password from a busy server', async () => {
+    expect(await failureOf(open(createMailbox(), { credential: 'wrong-code' }))).toBe('credential')
+    expect(await failureOf(open(createMailbox({ answer: (command) => command === 'LOGIN' ? 'NO [UNAVAILABLE] too many connections' : undefined })))).toBe('unreachable')
+    expect(await failureOf(open(createMailbox({ greeting: '* BYE busy' })))).toBe('unreachable')
+  })
+
+  it('tries the next login name only after the first was refused', async () => {
+    const mailbox = createMailbox({ loginName: 'lin@icloud.com' })
+    const session = await open(mailbox, { loginNames: ['lin', 'lin@icloud.com'] })
+    session.close()
+    expect(mailbox.commands.filter((line) => line.startsWith('LOGIN')).length).toBe(2)
+  })
+
+  it('escapes quotes and never sends a line break', async () => {
+    const session = await open(createMailbox({ credential: 'a"b\\cdef' }), { credential: 'a"b\\cdef' })
+    session.close()
+    const mailbox = createMailbox()
+    expect(await failureOf(open(mailbox, { credential: 'abc"\r\nX1 DELETE INBOX' }))).toBe('credential')
+    expect(mailbox.commands).toEqual([])
+  })
+
+  it('does not carry the words of the server out', async () => {
+    const error = await open(createMailbox(), { credential: 'wrong-code' }).catch((reason: unknown) => reason as Error)
+    expect(String((error as Error).message)).not.toMatch(/login fail|wrong-code|lin@/)
+  })
+})
+
+describe('hostile or broken servers', () => {
+  function flood(text: string): FakeMailbox {
+    return createMailbox({ answer: (command) => command === 'UID SEARCH' ? text : undefined })
+  }
+
+  it('drops the connection when a server claims or sends too much', async () => {
+    for (const text of ['* X {999999999}\r\nOK', `* SEARCH ${'1 '.repeat(200_000)}\r\nOK done`, `${`* X {500000}\r\n${'a'.repeat(500_000)}\r\n`.repeat(40)}OK done`]) {
+      const session = await open(flood(text))
+      expect(await failureOf(session.searchSince(new Date()))).toBe('unreachable')
+    }
+  })
+
+  it('stops when all mailboxes together used up their share', async () => {
+    const budget = { remainingBytes: 400 }
+    const session = await open(createMailbox({ mails: [{ ...mails[0]!, text: 'a'.repeat(5_000) }] }), { budget })
+    const [header] = await session.fetchHeaders([11]).catch(() => [])
+    if (header) expect(await failureOf(session.fetchText(11, header.parts[0]!))).toBe('unreachable')
+    expect(budget.remainingBytes).toBeLessThan(0)
+  })
+
+  it('caps the number of mails a server may list', async () => {
+    const session = await open(flood(`* SEARCH ${Array.from({ length: 5_000 }, (_value, index) => index + 1).join(' ')}\r\nOK done`))
+    expect((await session.searchSince(new Date())).length).toBe(2_000)
+    session.close()
+  })
+
+  it('gives up on a silent server and on one that hangs up', async () => {
+    vi.useFakeTimers()
+    const silent = open(createMailbox({ answer: () => 'silent' }))
+    const failed = failureOf(silent)
+    await vi.advanceTimersByTimeAsync(21_000)
+    expect(await failed).toBe('unreachable')
+    vi.useRealTimers()
+    expect(await failureOf(open(createMailbox({ answer: (command) => command === 'EXAMINE' ? 'close' : undefined })))).toBe('unreachable')
+  })
+
+  it('stops at once when the customer disconnects or switches account', async () => {
+    const abort = new AbortController()
+    const mailbox = createMailbox({ answer: (command) => command === 'UID SEARCH' ? 'silent' : undefined })
+    const session = await open(mailbox, { signal: abort.signal })
+    const failed = failureOf(session.searchSince(new Date()))
+    abort.abort()
+    expect(await failed).toBe('unreachable')
+    expect(await failureOf(session.searchSince(new Date()))).toBe('unreachable')
+    const already = createMailbox()
+    expect(await failureOf(open(already, { signal: abort.signal }))).toBe('unreachable')
+    expect(already.hosts).toEqual([])
+  })
+
+  it('never hangs or crashes on random bytes', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.oneof(fc.constantFrom('* OK\r\n', 'X1 OK\r\n', 'X2 OK\r\n', '* SEARCH 1\r\n', '{5}\r\n', '* OK [UIDVALIDITY 3]\r\n', '(', '\r\n'), fc.string({ maxLength: 10 })), { maxLength: 20 }), async (parts) => {
+      const socket = new Duplex({ read() { /* 只推一次。 */ }, write(_chunk, _encoding, done) { done() } })
+      setImmediate(() => {
+        socket.push(Buffer.from(parts.join(''), 'latin1'))
+        socket.push(null)
+      })
+      const session = await open({ ...createMailbox(), openSocket: () => socket }).catch((error: unknown) => { expect(error).toBeInstanceOf(MailConnectionError); return null })
+      if (session) await session.searchSince(new Date()).catch(() => undefined)
+      session?.close()
+    }), { numRuns: 150 })
+  })
+})

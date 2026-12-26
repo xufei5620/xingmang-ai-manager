@@ -1,5 +1,5 @@
 import type { ConnectionOptions } from 'node:tls'
-import type { MailProviderId } from './types'
+import type { MailProviderId } from '../ui-bridge/core/mail-contract'
 
 interface MailProvider {
   readonly name: string
