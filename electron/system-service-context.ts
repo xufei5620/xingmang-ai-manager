@@ -4,6 +4,7 @@
 // 都拿这一份，不再各自去翻 serviceOptions，簇与簇之间也不互相 import。
 //
 // 这里只 import system-service.ts 的类型：值要是也从那边拿，两个文件就互相 require 了。
+import { runtimeRestartState } from './runtime-restart-state'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -199,10 +200,16 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   const inspectWindowsRestartRequiredForService = serviceOptions.inspectWindowsRestartRequired ?? inspectWindowsRestartRequired
   // macOS 上不跑 Windows 那套 winget / MSI：把官方压缩包解进本软件自己的文件夹（第十六批 2）。
   // Linux 同理（linux-node-runtime.ts，Linux 版拆分 ②）；两边的版本和校验值都钉在软件里（S02）。
-  const installNodeRuntimeForService = serviceOptions.installNodeRuntime
+  const runNodeRuntimeInstall = serviceOptions.installNodeRuntime
     ?? (platform === 'darwin'
       ? installDarwinNodeRuntime
       : platform === 'win32' ? installNodeRuntimeLts : installLinuxNodeRuntime)
+  // 首页点的、装工具时顺手补装的，都从这里过：装完要重启电脑的，在这一处记下（runtime-restart-state.ts）。
+  const installNodeRuntimeForService = async (request: Parameters<typeof installNodeRuntimeLts>[0]) => {
+    const result = await runNodeRuntimeInstall(request)
+    if (result.systemRestartRequired) runtimeRestartState.mark()
+    return result
+  }
   const installGitRuntimeForService = serviceOptions.installGitRuntime ?? installGitForWindows
   const installMacGitRuntimeWith = serviceOptions.installMacGitRuntime ?? installMacGitRuntime
   // 安装下载曾经完全无视机器上的代理：产物下载走 Node 自带网络栈、npm 子进程

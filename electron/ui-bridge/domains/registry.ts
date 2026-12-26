@@ -24,6 +24,7 @@
 // 任务撤回（taskRollback）
 
 // 公告和通知（announcements）
+export { announcementsDomain as announcements } from './announcements'
 
 // 用量（usage）
 
@@ -51,4 +52,6 @@
 
 // 帮助和诊断（diagnostics）
 
-export {}
+// 这台电脑上的提示（deviceNotices）
+export { deviceNoticesDomain as deviceNotices } from './device-notices'
+
