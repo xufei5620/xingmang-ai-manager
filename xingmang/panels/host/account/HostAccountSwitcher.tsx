@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { UiActionHint } from '../../../core/index'
 import type { AccountDomainService, AccountSavedEntry } from '../../../core/account-contract'
 import { AccountSwitcher } from '../../pages/account/AccountSwitcher'
 import type { SavedAccount } from '../../pages/account/types'
@@ -6,6 +7,7 @@ import { useSettingsAction } from '../../pages/settings/use-settings-action'
 import type { UiDomainApis } from '../bridge'
 import { buildAvatarUrl } from '../settings/local/avatar-image'
 import { settle, useLoaded } from '../settings/use-loaded'
+import { restartAppLabel } from './login-actions'
 
 /** 要去登录页的两种情况：加一个新账号，或者存着的那一个登录已经过期。 */
 export type SignInRequest = { readonly kind: 'add' } | { readonly kind: 'expired'; readonly username: string }
@@ -19,6 +21,7 @@ interface HostAccountSwitcherProps {
   onBack(): void
   onSwitched(name: string): void
   onSignIn(request: SignInRequest): void
+  onRestartApp(): void
 }
 
 export function toSavedAccount(entry: AccountSavedEntry, avatarUrl: string | undefined): SavedAccount {
@@ -50,13 +53,14 @@ function useSavedAvatars(avatars: HostAccountSwitcherProps['avatars'], entries: 
   return urls
 }
 
-export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack, onSwitched, onSignIn }: HostAccountSwitcherProps) {
+export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack, onSwitched, onSignIn, onRestartApp }: HostAccountSwitcherProps) {
   const load = useCallback(() => account.listSavedAccounts(), [account])
   const { data, refresh } = useLoaded(load)
   const entries = data.status === 'ready' ? data.value : []
   const urls = useSavedAvatars(avatars, entries)
   const [switchingId, setSwitchingId] = useState<string>()
-  const [failure, setFailure] = useState<string>()
+  const [failure, setFailure] = useState<{ readonly message: string; readonly actionHint?: UiActionHint }>()
+  const shownFailure = failure ?? (data.status === 'failed' ? data : undefined)
   /** 等客户点头以后再做的那一步。 */
   const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly proceed: () => void }>()
   const { run } = useSettingsAction()
@@ -74,35 +78,41 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack
     setFailure(undefined)
     setSwitchingId(entry.savedAccountId)
     let expired = false
+    let actionHint: UiActionHint | undefined
     const result = await run(async () => {
       const outcome = await settle(() => account.switchSavedAccount({ savedAccountId: entry.savedAccountId }))
       if (outcome.ok) return { ok: true }
       expired = outcome.error.code === 'SAVED_ACCOUNT_EXPIRED'
+      actionHint = outcome.error.actionHint
       return { ok: false, message: outcome.error.customerMessage }
     })
     if (!result) return
     setSwitchingId(undefined)
     if (result.ok) onSwitched(entry.displayName?.trim() || entry.username)
     else if (expired) onSignIn({ kind: 'expired', username: entry.username })
-    else setFailure(result.message)
+    else setFailure({ message: result.message, actionHint })
   }
 
   async function remove(savedAccountId: string) {
     setFailure(undefined)
+    let actionHint: UiActionHint | undefined
     const result = await run(async () => {
       const outcome = await settle(() => account.removeSavedAccount({ savedAccountId }))
-      return outcome.ok ? { ok: true } : { ok: false, message: outcome.error.customerMessage }
+      if (outcome.ok) return { ok: true }
+      actionHint = outcome.error.actionHint
+      return { ok: false, message: outcome.error.customerMessage }
     })
     if (!result) return
     if (result.ok) refresh()
-    else setFailure(result.message)
+    else setFailure({ message: result.message, actionHint })
   }
 
   return (
     <AccountSwitcher
       accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
       switchingId={switchingId}
-      failure={failure ?? (data.status === 'failed' ? data.message : undefined)}
+      failure={shownFailure?.message}
+      failureAction={shownFailure?.actionHint === 'restart-app' ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
       asking={waiting && {
         runningTaskCount: waiting.runningTaskCount,
         onConfirm: () => {

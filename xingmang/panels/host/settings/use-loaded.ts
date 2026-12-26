@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { UiResult } from '../../../core/index'
+import type { UiActionHint, UiResult } from '../../../core/index'
 import { useLatestRequest } from '../latest-request'
 
 export type Loaded<T> =
   | { readonly status: 'loading' }
-  | { readonly status: 'failed'; readonly message: string }
+  | { readonly status: 'failed'; readonly message: string; readonly actionHint?: UiActionHint }
   | { readonly status: 'ready'; readonly value: T }
 
 const unexpectedMessage = '暂时读不到，请稍后重试。'
@@ -31,7 +31,7 @@ export function useLoaded<T, TCode extends string>(load: () => Promise<UiResult<
     void settle(load).then((result) => {
       if (!current()) return
       if (result.ok) setData({ status: 'ready', value: result.data })
-      else setData((shown) => (quiet && shown.status === 'ready' ? shown : { status: 'failed', message: result.error.customerMessage }))
+      else setData((shown) => (quiet && shown.status === 'ready' ? shown : { status: 'failed', message: result.error.customerMessage, actionHint: result.error.actionHint }))
     })
   }, [latest, load])
   useEffect(() => {

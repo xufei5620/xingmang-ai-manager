@@ -206,6 +206,12 @@ export function HostApp(props: HostAppProps) {
       .catch(() => notify('网页未能打开，请重试'))
   }
 
+  function restartApp(): void {
+    void activeBridge?.window.restartApp()
+      .then((result) => { if (!result.ok) notify(result.error.customerMessage) })
+      .catch(() => notify('星芒暂时无法重新打开，请完全退出后再打开'))
+  }
+
   function chooseTheme(choice: ThemeChoice): void {
     void activeBridge?.window.setThemeChoice({ choice })
       .then((result) => {
@@ -319,6 +325,7 @@ export function HostApp(props: HostAppProps) {
             onSignedIn={onSignedIn}
             onNotify={notify}
             onOpenLink={openLink}
+            onRestartApp={restartApp}
           />
         )}
       </SignedOutShell>
@@ -336,6 +343,7 @@ export function HostApp(props: HostAppProps) {
           onSignedIn={onSignedIn}
           onNotify={notify}
           onOpenLink={openLink}
+          onRestartApp={restartApp}
         />
       </SignedOutShell>
     )
@@ -514,6 +522,7 @@ export function HostApp(props: HostAppProps) {
                   setPanel(null)
                   setSigningInTo(request)
                 }}
+                onRestartApp={restartApp}
               />
             </Popover>
           )}
@@ -562,6 +571,7 @@ export function HostApp(props: HostAppProps) {
               onTwoFactor={() => setLeftRelogin('code')}
               onForgotPassword={() => setLeftRelogin('forgot-password')}
               onSwitchAccount={() => setLeftRelogin('switch-account')}
+              onRestartApp={restartApp}
             />
           )}
           {hostState.authenticated && domains && readyDomains.includes('announcements') && (

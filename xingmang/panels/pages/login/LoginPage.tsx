@@ -359,6 +359,10 @@ export function LoginPage(props: LoginPageProps) {
       void handleResendCode()
       return
     }
+    if (action.kind === 'restart-app') {
+      props.onRestartApp?.()
+      return
+    }
     if (action.kind === 'open-website') {
       props.onOpenWebsite?.('two-factor', normalizeEmailInput(email))
     }

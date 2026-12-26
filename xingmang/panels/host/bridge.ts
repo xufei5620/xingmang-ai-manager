@@ -41,6 +41,8 @@ export interface UiWindowActivity {
 export interface UiWindowService {
   getState(): Promise<UiResult<UiWindowState, 'UNAVAILABLE'>>
   minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
+  /** 重新打开星芒。还有事没做完时先问，客户取消给 `restarting: false`。 */
+  restartApp(): Promise<UiResult<{ readonly restarting: boolean }, 'UNAVAILABLE'>>
   toggleMaximize(): Promise<UiResult<{ readonly maximized: boolean }, 'UNAVAILABLE'>>
   close(): Promise<UiResult<{ readonly closed: true }, 'UNAVAILABLE'>>
   setThemeChoice(input: { readonly choice: UiThemeChoice }): Promise<UiResult<{ readonly saved: true }, 'UNAVAILABLE'>>

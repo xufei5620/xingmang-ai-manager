@@ -16,6 +16,7 @@ import { isRecord } from '../input-guards'
 import { parseTwoFactorCode } from '../ipc/parsers/account'
 import { networkFailureMessages, proxyAuthRequiredMessage } from '../network-failure'
 import { RealmAccountError } from '../realm-account'
+import { realmVaultDiskFullMessage, realmVaultKeyStoreRefusedMessage } from '../realm-account-vault'
 import type { RealmAccountSiteId } from '../realm-account-service'
 
 // 主进程构建锁定 rootDir 为 electron，本地保持与 xingmang/core/account-contract.ts
@@ -29,6 +30,7 @@ export type AccountActionHint =
   | 'configure-tool'
   | 'choose-other-payment'
   | 'retry'
+  | 'restart-app'
   | 'none'
 
 export type AccountErrorCode =
@@ -344,9 +346,24 @@ export function toUiSiteId(siteId: unknown): AccountSiteId {
   return rejectAccount('UNSUPPORTED')
 }
 
+// 三句都跟经典界面 src/renderer-v2/features/auth/state.ts 说的一样；主进程不 import src，有意重复。
+export const macKeychainRefusedMessage = 'Mac 钥匙串未授权，星芒无法读取本机登录信息，已保存的账号不受影响。请点击「重新打开星芒」，在钥匙串弹窗中输入本机开机密码并点击「始终允许」。如持续提示密码错误，请尝试以前使用的开机密码。'
+export const accountDiskFullMessage = '系统盘空间不足，请清理后再登录。'
+export const accountStorageUnreadableMessage = '暂时无法读取本机登录信息，已保存的数据不受影响。请完全退出并重新打开星芒；如仍有问题，请联系客服。'
+
+/** 本机存的账号读写不了：客户要做的事不一样，三种分开说。 */
+function toStorageFailure(cause: RealmAccountError, platform: NodeJS.Platform): AccountResult<never> {
+  // Mac 上点了「拒绝」，这次运行里系统不会再问，只有重新打开才会再弹一次框。
+  if (platform === 'darwin' && cause.message === realmVaultKeyStoreRefusedMessage) {
+    return accountErr('SERVER_ERROR', macKeychainRefusedMessage, { actionHint: 'restart-app' })
+  }
+  if (cause.message === realmVaultDiskFullMessage) return accountErr('SERVER_ERROR', accountDiskFullMessage)
+  return accountErr('SERVER_ERROR', accountStorageUnreadableMessage)
+}
+
 export function toAccountFailure(
   cause: unknown,
-  options: { readonly readOnly?: boolean } = {},
+  options: { readonly readOnly?: boolean; readonly platform?: NodeJS.Platform } = {},
 ): AccountResult<never> {
   const readOnly = options.readOnly === true
   if (cause instanceof AccountAdapterError) {
@@ -408,7 +425,7 @@ export function toAccountFailure(
       case 'ACCOUNT_LIMIT':
         return accountErr('SERVER_ERROR', '本机保存的账号数量已达上限，请先移除旧记录后再登录。')
       case 'STORAGE':
-        return accountErr('SERVER_ERROR', '本机安全凭据存储暂不可用，原记录未修改。')
+        return toStorageFailure(cause, options.platform ?? process.platform)
       case 'PROTOCOL':
         return accountErr('SERVER_ERROR')
     }

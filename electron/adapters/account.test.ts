@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   AccountDomainEvent,
@@ -23,11 +25,12 @@ import {
 } from '../new-api-client'
 import { accountRealms, parseRealmSavedAccount, RealmAccountError, type AccountRealmId, type RealmAccountOwner, type RealmSavedAccount } from '../realm-account'
 import { createRealmAccountService, type RealmAccountService, type RealmAccountServiceOptions, type RealmAccountSiteId } from '../realm-account-service'
-import { createRealmAccountVault, type RealmLoginHintSummary, type RealmVaultStorage } from '../realm-account-vault'
+import { createRealmAccountVault, RealmVaultStorageError, type RealmLoginHintSummary, type RealmVaultStorage } from '../realm-account-vault'
 import { networkFailureMessages, proxyAuthRequiredMessage, type NetworkFailureReason } from '../network-failure'
 import type { RelayBackendCapabilities, RelayBackendClient } from '../relay-backend'
 import type { SavedAccountSummary } from '../saved-accounts'
 import { createAccountAdapter, type AccountRealmPort } from './account'
+import { accountDiskFullMessage, accountStorageUnreadableMessage, macKeychainRefusedMessage, toAccountFailure } from './account-scope'
 
 interface FixtureState {
   siteId: RealmAccountSiteId
@@ -1302,6 +1305,27 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
         actionHint: 'retry',
       },
     })
+  })
+
+  it('says apart a refused keychain, a full disk and any other unreadable account store', () => {
+    const refused = new RealmVaultStorageError('availability')
+    expect(toAccountFailure(refused, { platform: 'darwin' })).toEqual({
+      ok: false,
+      error: { code: 'SERVER_ERROR', customerMessage: macKeychainRefusedMessage, retryable: false, actionHint: 'restart-app' },
+    })
+    const full = toAccountFailure(new RealmVaultStorageError('write', true), { platform: 'darwin' })
+    expect(full).toMatchObject({ ok: false, error: { customerMessage: accountDiskFullMessage } })
+    const unreadable = toAccountFailure(new RealmVaultStorageError('read'), { platform: 'darwin' })
+    expect(unreadable).toMatchObject({ ok: false, error: { customerMessage: accountStorageUnreadableMessage } })
+    // 钥匙串只有 Mac 有，Windows 上不能叫客户去点「始终允许」。
+    expect(toAccountFailure(refused, { platform: 'win32' })).toEqual(unreadable)
+    for (const result of [full, unreadable]) expect(result).not.toHaveProperty('error.actionHint')
+  })
+
+  it('uses the same words as the classic login box', async () => {
+    const classic = await readFile(join(__dirname, '../../src/renderer-v2/features/auth/state.ts'), 'utf8')
+    expect(classic).toContain(`'${macKeychainRefusedMessage}'`)
+    expect(classic).toContain(`'${accountDiskFullMessage}'`)
   })
 
   it('2692-7: auto-expires pending two-factor challenge on timer without getSession read, cancels timer on dispose, and clears pendingTwoFactor on STORAGE/PROTOCOL failure', async () => {

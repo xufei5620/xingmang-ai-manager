@@ -45,6 +45,7 @@ function installFakeBridge() {
   let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z', owner: 'other', ownerName: 'lin' }]
   let reclaimable = 1181116006
   const conversation = (change) => ({ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...change })
+  const keychainRefused = { ok: false, error: { code: 'SERVER_ERROR', retryable: false, actionHint: 'restart-app', customerMessage: 'Mac 钥匙串未授权，星芒无法读取本机登录信息，已保存的账号不受影响。请点击「重新打开星芒」，在钥匙串弹窗中输入本机开机密码并点击「始终允许」。如持续提示密码错误，请尝试以前使用的开机密码。' } }
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
@@ -69,8 +70,8 @@ function installFakeBridge() {
         { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
         { savedAccountId: 's9', username: 'old', displayName: null, isCurrent: false, sessionExpired: true },
       ]),
-      switchSavedAccount: record('switchAccount', async () => ok({ switched: true })),
-      login: record('login', async () => ok({ status: 'needs-two-factor' })),
+      switchSavedAccount: record('switchAccount', async () => setup.keychainRefused ? keychainRefused : ok({ switched: true })),
+      login: record('login', async () => setup.keychainRefused ? keychainRefused : ok({ status: 'needs-two-factor' })),
       listLoginDevices: async () => ok(devices),
       revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
       logout: record('logout', async () => {
@@ -84,7 +85,7 @@ function installFakeBridge() {
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), restartApp: record('restartApp', async () => ok({ restarting: true })), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
       list: async () => ok(setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates']),
@@ -471,6 +472,29 @@ export default function register({ check, open }) {
     assert.equal((await called(page, 'cancelCode')).length, 1)
     await page.getByRole('button', { name: '返回 示例' }).click()
     await page.locator('.composer').waitFor()
+  })
+
+  check('a refused keychain says what to do and offers to reopen the app, when switching and when signing in', async (page) => {
+    await openSettings(page, { keychainRefused: true })
+    await page.keyboard.press('Escape')
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.getByText('Mac 钥匙串未授权').waitFor()
+    await page.getByRole('button', { name: '重新打开星芒' }).click()
+    assert.equal((await called(page, 'restartApp')).length, 1)
+    await page.getByRole('menuitemradio', { name: /old/ }).click()
+    const password = page.getByLabel('密码', { exact: true })
+    await password.fill('demo-password')
+    await password.press('Enter')
+    await page.getByText('Mac 钥匙串未授权').waitFor()
+    // 密码没错，不清也不标红；整句和按钮要看得全。
+    assert.equal(await password.inputValue(), 'demo-password')
+    const reopen = page.getByRole('button', { name: '重新打开星芒' })
+    const [button, submit] = [await reopen.boundingBox(), await page.locator('.login-submit').boundingBox()]
+    assert.ok(button.y + button.height <= submit.y, 'the message must not run under the sign-in button')
+    await reopen.click()
+    assert.equal((await called(page, 'restartApp')).length, 2)
   })
 
   check('switching accounts asks first while a conversation is being answered', async (page) => {

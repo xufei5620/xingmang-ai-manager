@@ -491,6 +491,52 @@ describe('attachments', () => {
     expect(sent[1]).toEqual(sent[0])
   })
 
+  it('puts an unsent message and its files back in the box when a different one is sent instead', async () => {
+    const { session, sent, sendMessage, notes, start, view } = await openWithPicture()
+    await session.addAttachments(null, 'dialog')
+    session.setHomeText('看图')
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '正在切换账号'))
+    await session.sendFromHome()
+    await settle()
+    session.setText('talk-1', '先说别的')
+    session.send('talk-1')
+    expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture], outgoing: { text: '先说别的', status: { kind: 'sending' } } })
+    expect(notes.at(-1)).toBe('上一句未发送，已放回输入框')
+    start('talk-1', 'turn-1', '先说别的')
+    await settle()
+    expect(sent[1]).toMatchObject({ text: '先说别的' })
+    expect(sent[1]).not.toHaveProperty('attachments')
+    expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture], outgoing: undefined })
+  })
+
+  it('does not call a message unsent when it may have arrived', async () => {
+    for (const failure of [async () => uiErr('SEND_UNCONFIRMED' as const, ''), async () => uiErr('ACCOUNT_SWITCHED' as const, ''), async () => { throw new Error('gone') }]) {
+      const { session, sendMessage, notes, view } = await openWithPicture()
+      await session.addAttachments(null, 'dialog')
+      session.setHomeText('看图')
+      sendMessage.mockImplementationOnce(failure)
+      await session.sendFromHome()
+      await settle()
+      session.setText('talk-1', '先说别的')
+      session.send('talk-1')
+      expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture] })
+      expect(notes.at(-1)).toBe('上一句未能确认是否已发送，已放回输入框，请先查看对话再发送')
+    }
+  })
+
+  it('loses neither message when the second one comes back as well', async () => {
+    const { session, sendMessage, view } = await openWithPicture()
+    await session.addAttachments(null, 'dialog')
+    session.setHomeText('看图')
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '')).mockResolvedValueOnce(uiErr('TURN_NOT_RUNNING', ''))
+    await session.sendFromHome()
+    await settle()
+    session.setText('talk-1', '先说别的')
+    session.send('talk-1')
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '先说别的\n看图', attachments: [picture], outgoing: undefined })
+  })
+
   it('gives the words back when the files are gone, instead of sending without them', async () => {
     const { session, sent, sendMessage, notes, view } = await openWithPicture()
     await session.addAttachments(null, 'dialog')
