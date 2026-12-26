@@ -16,7 +16,8 @@ export interface TeamworkSessionState {
 
 type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly customerMessage: string } }>
 
-export const unfinishedText = '操作未完成，请重试'
+const unfinishedText = '操作未完成，请重试'
+const unconfirmedText = '未能确认是否已完成，请以页面显示为准'
 
 export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 
@@ -38,6 +39,20 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   }
 
   async function ask<TData>(send: () => Reply<TData>): Promise<TData | undefined> {
+    const reply = await send().catch(() => undefined)
+    if (!open) return undefined
+    if (reply?.ok) return reply.data
+    if (reply) notify(reply.error.customerMessage)
+    else {
+      // 回复丢了，可能已经做了：先读一次最新的，免得拿着旧画面再点一次。
+      await read()
+      if (open) notify(unconfirmedText)
+    }
+    return undefined
+  }
+
+  /** 只看不改的，没回复就是没做成。 */
+  async function look<TData>(send: () => Reply<TData>): Promise<TData | undefined> {
     const reply = await send().catch(() => undefined)
     if (!open) return undefined
     if (reply?.ok) return reply.data
@@ -109,13 +124,13 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
 
     async showInFolder(location: string | null): Promise<void> {
       const { snapshot } = store.getState()
-      if (snapshot) await ask(() => teamwork.showInFolder({ teamworkId: snapshot.teamworkId, location }))
+      if (snapshot) await look(() => teamwork.showInFolder({ teamworkId: snapshot.teamworkId, location }))
     },
 
     async openUndo(): Promise<void> {
       await once('undo', async () => {
         const taskId = store.getState().snapshot?.teamworkId
-        const preview = taskId !== undefined && await ask(() => taskRollback.previewRollback({ taskId, scope: 'whole-task' }))
+        const preview = taskId !== undefined && await look(() => taskRollback.previewRollback({ taskId, scope: 'whole-task' }))
         if (preview) store.setState((current) => ({ ...current, preview }))
       })
     },

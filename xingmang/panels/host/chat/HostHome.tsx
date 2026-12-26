@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import { HomePage } from '../../pages/home/HomePage'
 import { quickStartItems } from '../../pages/home/quick-start-items'
 import type { HeroPreferences } from '../../pages/home/types'
 import { Button } from '../../ui/controls'
 import type { UiDomainApis } from '../bridge'
+import { createTeamworkStarter } from '../pages/teamwork/start-teamwork'
 import type { ChatSession, ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
@@ -52,24 +53,14 @@ export function HostHome({ chat, state, openFeatures, teamwork, dark, hero, onHe
 
   const [teamworkEnabled, setTeamworkEnabled] = useState(false)
   const [startingTeamwork, setStartingTeamwork] = useState(false)
-  /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话才算新的。 */
-  const attempt = useRef<{ readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null>(null)
+  const [startTeamwork] = useState(() => createTeamworkStarter({ chat, notify: onNotify }))
 
   async function sendToTeam(api: UiDomainApis['teamwork']) {
-    const choice = choices[providerId] ?? emptyChoice
-    if (startingTeamwork || homeText.trim() === '' || !choice.permissionMode) return
-    if (attempt.current?.text !== homeText) attempt.current = { text: homeText, conversationId: crypto.randomUUID(), clientRequestId: crypto.randomUUID() }
-    const { conversationId, clientRequestId } = attempt.current
+    if (startingTeamwork) return
     setStartingTeamwork(true)
-    const result = await api.create({
-      conversationId, clientRequestId, projectId: folderId, coordinatorProviderId: providerId, permissionMode: choice.permissionMode, text: homeText.trim(),
-      ...(choice.modelId ? { modelId: choice.modelId } : {}), ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
-    }).catch(() => undefined)
+    const id = await startTeamwork(api)
     setStartingTeamwork(false)
-    if (!result?.ok) return onNotify(result?.error.customerMessage ?? '操作未完成，请重试')
-    attempt.current = null
-    chat.setHomeText('')
-    onOpenTeamwork(conversationId)
+    if (id !== undefined) onOpenTeamwork(id)
   }
 
   async function send() {

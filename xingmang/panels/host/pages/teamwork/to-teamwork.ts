@@ -24,7 +24,6 @@ function iconOf(name: string): IconName {
   return fileIcons.find(([, pattern]) => pattern.test(name))?.[0] ?? 'file'
 }
 
-
 const allowLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '删除', 'oversized-file': '直接修改', write: '允许一次', command: '允许一次', other: '允许一次' }
 const denyLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '保留', 'oversized-file': '跳过此文件', write: '拒绝', command: '拒绝', other: '拒绝' }
 
