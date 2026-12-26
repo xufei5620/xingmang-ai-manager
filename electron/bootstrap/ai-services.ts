@@ -13,6 +13,7 @@ import { createHarnessAccountStore } from '../harness-account-store'
 import { createHarnessService } from '../harness-service'
 import { createRecoveryInbox, type RecoveryInbox } from '../recovery-inbox'
 import { ownershipProbeRoot } from '../recovery-files'
+import { createStoredClipProbe } from '../recovery-stored-clips'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { isChatKeyName } from '../new-api-client'
 import { createAiAssetChangeNotifier } from '../ai-asset-change-notifier'
@@ -240,9 +241,23 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     const excludedRoots = resolvedSharedAiOutputRoot !== sharedAiOutputRoot
       ? [sharedAiOutputRoot, resolvedSharedAiOutputRoot]
       : [sharedAiOutputRoot]
+    const recoveryMedia = { excludedRoots }
     const recovery: RecoveryInbox = createRecoveryInbox({
       userData: managerDataDirectory, identities, assertReady: accounts.assertReady,
-      media: { excludedRoots },
+      media: recoveryMedia,
+      // 只有 1.0 界面会叫 takeOver（ui-domains/storage.ts），经典界面照旧只读。
+      takeover: {
+        hasClassicWork: () => videoService.hasActiveRequests() || chatVideoService.hasActiveRequests(),
+        // 还没有走 generation-desk.ts 的扣费生成。建它的时候这里必须换成它的 hasActiveRequests()，不然任务号还在路上就能换文件夹。
+        hasActiveGeneration: () => false,
+        mayAlreadyBeStored: createStoredClipProbe({
+          async libraryRoots(userId, source, projectId) {
+            if (source !== 'canvas-video' || !projectId) return [aiOutputRoot]
+            const directory = await canvasProjects.getUsableWorkspaceDirectory(userId, projectId)
+            return directory ? [roots.assetOutputDirectory(path.join(directory, 'assets')), aiOutputRoot] : [aiOutputRoot]
+          },
+        }),
+      },
       async resolveLegacyVideo(userId, source, projectId, assetId) {
         // forProject() normally creates the output folder. Looking up an
         // existing delivery must not even create an empty project directory.
@@ -782,7 +797,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       chatService, imageService, canvasImageService, videoService, chatVideoService, canvasRuns, assetProtocol, chatAttachments, aiOutputPlacement,
       // 两个站点共用的那一层作品文件夹（设置页量占用用，A08）：用到时才算，算不出来只让那一行没算出来，不拖垮整个账号的服务。
       aiOutputSharedRoot: () => roots.sharedAssetOutputDirectory(aiOutputRoot),
-      unsavedImages, recovery }
+      unsavedImages, recovery, recoveryMedia }
   }
   const businesses = new Map<RealmAccountSiteId, ReturnType<typeof createBusiness>>()
   type CanvasRunListener = Parameters<ReturnType<typeof createCanvasRunService>['subscribe']>[0]
