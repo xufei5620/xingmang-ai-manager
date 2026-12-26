@@ -1,0 +1,253 @@
+import assert from 'node:assert/strict'
+
+// 设置里的充值、订阅、用量、订单发票接上真数据以后的样子。用的是假接口：不联网，不下真单。
+
+/** 在页面里跑。只有正式入口认 window.xingmangUi，预览页不受影响。 */
+function installFakeBridge() {
+  if (!window.location.pathname.includes('/panels/host/')) return
+  const setup = JSON.parse(window.name || '{}')
+  const ok = (data) => ({ ok: true, data })
+  const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
+  const calls = []
+  const listeners = { billing: new Set(), payments: new Set(), invoice: new Set() }
+  const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
+  const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
+  const quiet = () => () => undefined
+  let payment = setup.payment ?? null
+  let balance = 12.5
+  let orderNumber = 0
+  const snapshot = () => ({ siteId: 'xm', quota: balance * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: balance })
+  const setPayment = (next) => { payment = next; emit('payments', { type: 'payment-changed', sessionRevision: 1, payment }) }
+  const newPayment = (change) => ({ tradeNo: `USR${orderNumber}`, stage: 'waiting', methodType: 'alipay', methodName: '支付宝', payable: null, topupAmount: null, creditedUsd: null, planId: null, planTitle: null, createdAt: new Date().toISOString(), expiresAt: null, canReopen: true, ...change })
+  const plan = { id: 3, title: '进阶套餐', subtitle: '', priceAmount: 10, currency: 'USD', durationUnit: 'month', durationValue: 1, customSeconds: 0, allowBalancePay: true, allowWalletOverflow: true, maxPurchasePerUser: 0, totalAmount: 10_000_000, upgradeGroup: '', downgradeGroup: '', quotaResetPeriod: 'monthly', quotaResetCustomSeconds: 0, supportedProviders: ['epay'] }
+  const orders = [
+    { id: 9, amount: 20, paidAmount: 18, tradeNo: 'USR900', paymentMethod: 'alipay', paymentProvider: 'epay', createdAt: '2026-12-20T03:00:00Z', completedAt: '2026-12-20T03:01:00Z', status: 'success' },
+    { id: 8, amount: 50, paidAmount: 45, tradeNo: 'USR800', paymentMethod: 'wxpay', paymentProvider: 'epay', createdAt: '2026-12-18T03:00:00Z', completedAt: null, status: 'expired' },
+  ]
+  const request = (index, change = {}) => ({ requestId: `req-${index}`, recordId: `r-${index}`, occurredAt: new Date(Date.now() - index * 60_000).toISOString(), sourceId: 'codex', origin: 'unmatched', conversationId: null, conversationTitle: null, keyName: null, model: 'gpt-demo', billing: { kind: 'balance' }, outcome: 'completed', amount: 0.5, inputTokens: 10, outputTokens: 20, cachedTokens: 0, imageCount: null, firstResponseMs: 100, durationMs: 1000, reasoningEffort: null, ...change })
+  const usagePage = (query) => ({ page: query.page, pageSize: query.pageSize, total: 2, totalAmount: 1, conversationCount: null, requestCount: 2, imageCount: 0, dayTotals: [], coveredFrom: null, requests: [request(0), request(1, { billing: { kind: 'unknown' } })] })
+  const profile = { id: 'p1', kind: 'business', title: '示例工作室', taxId: '91360200MA0000000X', email: 'demo@example.com', address: '', phone: '', bankName: '', bankAccount: '', revision: 1 }
+  const overview = { capabilities: { siteId: 'xm', types: ['ordinary', 'special'], specialRequiredFields: ['address'], supportsReissue: false, supportsSendToEmail: false, supportsProfileRemoval: false }, minimumMinor: 1000, orders: [{ orderRef: 'o-9', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: orders[0].createdAt, tradeNo: 'USR900', topupOrderId: 9 }], profiles: [profile], defaults: { profileId: 'p1', email: 'demo@example.com', type: 'ordinary' } }
+  const record = (name, act) => async (...args) => {
+    calls.push([name, ...args])
+    return act(...args)
+  }
+  const api = {
+    account: { getSession: async () => ok({ authenticated: true, sessionRevision: 1, account: { siteId: 'xm', userId: 7, username: '示例', displayName: '示例' } }), subscribe: quiet },
+    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), subscribe: quiet },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
+    billing: {
+      getCapabilities: async () => ok({ siteId: 'xm', supportsTopup: true, supportsRedemption: true, supportsAffiliateTransfer: true, affiliateTransferFullBalanceOnly: false, supportsInvoicePortal: true, supportsSubscriptions: true, supportsSubscriptionPreference: true, supportsSubscriptionOnlinePayment: true, supportsSubscriptionBalancePurchase: true, supportedSubscriptionProviders: ['epay'] }),
+      getBalance: async () => ok(snapshot()),
+      subscribe: listen('billing'),
+      topup: {
+        getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {} }),
+        quoteTopupAmount: record('quote', async ({ amount }) => ok({ amount, payableAmount: amount * 0.9 })),
+        createTopupPayment: record('createTopup', async ({ amount }) => {
+          await new Promise((resolve) => setTimeout(resolve, 80))
+          if (setup.createFails) return fail('NETWORK_ERROR', '暂时连不上服务，请恢复连接后核对结果。')
+          orderNumber += 1
+          setPayment(newPayment({ kind: 'topup', payable: { amount: amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount }))
+          return ok({ opened: true, tradeNo: payment.tradeNo })
+        }),
+        closePaymentWindow: record('closeWindow', async () => { if (payment?.stage === 'waiting') setPayment({ ...payment, stage: 'confirming' }); return ok({ closed: true }) }),
+        listTopupOrders: async ({ page, pageSize }) => ok({ page, pageSize, total: orders.length, orders }),
+        redeemTopupCode: record('redeem', async ({ code }) => {
+          if (code !== 'GOOD') return fail('REDEMPTION_INVALID', '兑换码无效或已使用，请核对兑换记录。')
+          balance += 5
+          return ok({ quotaAdded: 2_500_000 })
+        }),
+      },
+      subscription: {
+        listPlans: async () => ok([plan]),
+        getSelf: async () => ok({ state: 'unsubscribed', billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [] }),
+        purchaseWithBalance: record('buyWithBalance', async () => ok({ purchased: true })),
+        createSubscriptionPayment: record('createSubscription', async () => { orderNumber += 1; setPayment(newPayment({ kind: 'subscription', planId: 3, planTitle: plan.title, payable: { amount: 10, currency: 'USD' } })); return ok({ opened: true, tradeNo: payment.tradeNo, expiresAt: null }) }),
+      },
+    },
+    domains: {
+      list: async () => ok(setup.domains ?? ['payments', 'usage', 'invoice']),
+      forSession: () => ({
+        payments: {
+          getCurrent: async () => ok(payment),
+          check: record('check', async () => ok(payment)),
+          reopen: record('reopen', async () => { setPayment({ ...payment, stage: 'waiting' }); return ok(payment) }),
+          acknowledge: record('acknowledge', async () => ok({ acknowledged: true })),
+          subscribe: listen('payments'),
+        },
+        usage: {
+          getOverview: async () => ok({ capabilities: { siteId: 'xm', currency: 'USD', supportsConversations: false }, earliestDay: '2026-11-01', totalAmount: 1, daily: [], hourly: null, bySource: [{ sourceId: 'codex', amount: 1 }], byModel: [{ model: 'gpt-demo', sourceId: 'codex', amount: 1 }], coveredFrom: null }),
+          listRequests: record('listRequests', async (query) => ok(usagePage(query))),
+          listConversations: async () => fail('UNSUPPORTED', '不支持'),
+          exportRecords: record('export', async () => ok({ saved: true, fileName: '用量明细.csv', rowCount: 2 })),
+          subscribe: quiet,
+        },
+        invoice: {
+          getOverview: async () => ok(overview),
+          listRequests: async () => ok({ requests: [], nextCursor: null }),
+          updateDefaults: record('updateDefaults', async (change) => { overview.defaults = { ...overview.defaults, ...change }; return ok(overview.defaults) }),
+          submitRequest: record('submit', async () => fail('RESULT_UNKNOWN', '未收到结果')),
+          subscribe: listen('invoice'),
+        },
+      }),
+    },
+  }
+  window.xingmangUi = api
+  window.fakeHost = { calls, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+}
+
+export default function register({ check, open }) {
+  let installed = false
+
+  async function openHost(page, setup = {}) {
+    if (!installed) {
+      await page.addInitScript(installFakeBridge)
+      installed = true
+    }
+    await open('首页5_消息')
+    await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
+    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
+    await page.locator('.composer').waitFor()
+  }
+  const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
+  const push = (page, change) => page.evaluate((value) => window.fakeHost.setPayment(value), change)
+  const settings = (page) => page.getByRole('dialog', { name: '设置' })
+  const payDialog = (page) => page.getByRole('dialog', { name: '支付' })
+  async function openRecharge(page, setup) {
+    await openHost(page, setup)
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    await settings(page).waitFor()
+  }
+
+  check('recharge shows what the account offers and places exactly one order for a double click', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).dblclick()
+    await payDialog(page).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+    assert.match(await payDialog(page).innerText(), /等待支付宝付款[\s\S]*¥18\.00/)
+
+    await push(page, { stage: 'confirming', canReopen: true })
+    assert.match(await payDialog(page).innerText(), /正在确认/)
+    assert.doesNotMatch(await payDialog(page).innerText(), /失败/)
+    await push(page, { stage: 'success' })
+    await payDialog(page).getByText('$32.50').waitFor()
+    assert.match(await payDialog(page).innerText(), /充值成功[\s\S]*已到账 \$20\.00/)
+    await payDialog(page).getByRole('button', { name: '完成' }).click()
+    assert.equal(await payDialog(page).count(), 0)
+    assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  check('each payment method keeps its own minimum amount', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '自定义金额' }).click()
+    await settings(page).getByRole('textbox', { name: '自定义金额' }).fill('5')
+    await settings(page).getByRole('button', { name: '立即支付 ¥4.50' }).waitFor()
+    await settings(page).getByRole('radio', { name: /微信支付/ }).click()
+    assert.equal(await settings(page).getByRole('button', { name: '最低充值 $7' }).isDisabled(), true)
+  })
+
+  check('closing the payment keeps the order and goes back to the same one', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '$60', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥54' }).click()
+    await payDialog(page).getByRole('button', { name: '取消' }).click()
+    assert.equal(await payDialog(page).count(), 0)
+    assert.equal((await called(page, 'closeWindow')).length, 1)
+    await page.getByRole('button', { name: '继续支付' }).click()
+    await payDialog(page).waitFor()
+    assert.equal((await called(page, 'createTopup')).length, 1)
+    assert.equal((await called(page, 'reopen')).length, 1)
+  })
+
+  check('after a restart the unfinished order is shown first and a new one needs another click', async (page) => {
+    const payment = { tradeNo: 'USR-restart', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false }
+    await openRecharge(page, { payment })
+    await payDialog(page).waitFor()
+    assert.match(await payDialog(page).innerText(), /正在确认[\s\S]*USR-restart/)
+    assert.equal(await payDialog(page).getByRole('button', { name: '重新打开支付窗口' }).count(), 0)
+    assert.equal((await called(page, 'createTopup')).length, 0)
+    await payDialog(page).getByRole('button', { name: '关闭' }).click()
+
+    await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
+    await payDialog(page).getByText('等待支付宝付款').waitFor()
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ tradeNo: 'USR-restart' }]])
+    assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  check('an order that could not be placed is reported once and never retried by itself', async (page) => {
+    await openRecharge(page, { createFails: true })
+    await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
+    await page.getByText('暂时连不上服务，请恢复连接后核对结果。').waitFor()
+    await page.waitForTimeout(400)
+    assert.equal((await called(page, 'createTopup')).length, 1)
+    assert.equal(await payDialog(page).count(), 0)
+  })
+
+  check('a recharge code reports why it failed and how much arrived', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '使用充值码' }).click()
+    const dialog = page.getByRole('dialog', { name: '使用充值码' })
+    await dialog.getByRole('textbox', { name: '充值码' }).fill('BAD')
+    await dialog.getByRole('button', { name: '使用', exact: true }).click()
+    await dialog.getByText('兑换码无效或已使用，请核对兑换记录。').waitFor()
+    await dialog.getByRole('textbox', { name: '充值码' }).fill('GOOD')
+    await dialog.getByRole('button', { name: '使用', exact: true }).click()
+    await dialog.getByText('$5.00 已到账，当前余额 $17.50').waitFor()
+    assert.equal((await called(page, 'redeem')).length, 2)
+  })
+
+  check('a plan shows its own currency and is bought once with the balance', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '订阅套餐' }).click()
+    await settings(page).getByRole('radio', { name: /进阶套餐.*\$10.*每月额度 \$20/ }).waitFor()
+    await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+    await settings(page).getByRole('button', { name: '立即支付 $10' }).click()
+    await page.getByText('进阶套餐 已开通').waitFor()
+    assert.deepEqual(await called(page, 'buyWithBalance'), [[{ planId: 3 }]])
+    assert.equal((await called(page, 'createSubscription')).length, 0)
+  })
+
+  check('usage lists where every request was charged and exports what is filtered', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '用量明细' }).click()
+    await settings(page).getByRole('radio', { name: '使用记录' }).click()
+    await settings(page).getByText('不确定').first().waitFor()
+    assert.match(await settings(page).innerText(), /API/)
+    await settings(page).getByRole('button', { name: /扣费方式/ }).click()
+    await page.getByRole('menuitemradio', { name: '退款' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name, query]) => name === 'listRequests' && query.outcome === 'refunded' && !('billing' in query)))
+    await settings(page).getByRole('button', { name: /导出/ }).click()
+    await page.getByText('已导出 2 条，文件名 用量明细.csv').waitFor()
+    const [[exported]] = await called(page, 'export')
+    assert.equal(exported.outcome, 'refunded')
+    assert.equal('page' in exported, false)
+  })
+
+  check('an invoice whose result is unknown sends the customer to the records instead of offering to submit again', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText('$20').or(settings(page).getByText('¥18.00')).first().waitFor()
+    await settings(page).getByText('支付宝').first().click()
+    await settings(page).getByRole('button', { name: '开发票' }).click()
+    const dialog = page.getByRole('dialog', { name: '开发票' })
+    await dialog.getByRole('button', { name: '提交申请' }).dblclick()
+    await dialog.getByText('未收到结果，请先查看开票记录').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '提交申请' }).count(), 0)
+    const submitted = await called(page, 'submit')
+    assert.equal(submitted.length, 1)
+    assert.deepEqual({ ...submitted[0][0], clientRequestId: undefined }, { purpose: { kind: 'new' }, profileId: 'p1', expectedProfileRevision: 1, email: 'demo@example.com', type: 'ordinary', orderRefs: ['o-9'], expectedAmountMinor: 1800, clientRequestId: undefined })
+    await dialog.getByRole('button', { name: '查看开票记录' }).click()
+    await settings(page).getByText('暂无开票记录').waitFor()
+  })
+
+  check('pages whose domain is not connected are not offered', async (page) => {
+    await openHost(page, { domains: ['payments'] })
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    await settings(page).waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '用量明细' }).count(), 0)
+    assert.equal(await settings(page).getByRole('button', { name: '订阅套餐' }).count(), 1)
+  })
+}
