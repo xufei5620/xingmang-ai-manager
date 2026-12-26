@@ -1731,6 +1731,7 @@ test('the installer smokes run inside quality on the pull requests that touch th
     'electron/app-settings.ts',
     'electron-builder.config.cjs',
     'build/installer.nsh',
+    'build/installer-relocation.nsh',
     'scripts/windows-installer-package-entries.cjs',
     'package.json',
     'package-lock.json',
@@ -1746,6 +1747,7 @@ test('the installer smokes run inside quality on the pull requests that touch th
   }
   for (const file of [
     'build/installer.nsh',
+    'build/installer-relocation.nsh',
     'electron-builder.config.cjs',
     'electron/platform/entry.ts',
     'electron/uninstall-cleanup-entry.ts',
@@ -1759,6 +1761,7 @@ test('the installer smokes run inside quality on the pull requests that touch th
     'scripts/windows-file-association-smoke.ps1',
     'scripts/windows-upgrade-blocked-smoke.ps1',
     'scripts/windows-upgrade-user-files-smoke.ps1',
+    'scripts/windows-install-move-smoke.ps1',
     'scripts/windows-installer-package-entries.cjs',
     '.github/workflows/windows-uninstall-smoke.yml',
   ]) {
