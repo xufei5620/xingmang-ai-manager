@@ -249,14 +249,20 @@ export function listPreviewPages(files: Iterable<string>, changed: Iterable<stri
     .slice(0, maximumPages)
 }
 
+function ignoreMissing(error: NodeJS.ErrnoException): null {
+  if (error.code === 'ENOENT') return null
+  throw error
+}
+
+/** 正在做的那几家还在写文件，刚列出来的临时文件可能转眼就没了，不算出错。 */
 async function measureTree(root: string): Promise<number> {
   let total = 0
   const pending = [root]
   for (let directory = pending.pop(); directory !== undefined; directory = pending.pop()) {
-    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true }).catch(ignoreMissing) ?? []) {
       const target = path.join(directory, entry.name)
       if (entry.isDirectory()) pending.push(target)
-      else total += (await fs.promises.lstat(target)).size
+      else total += (await fs.promises.lstat(target).catch(ignoreMissing))?.size ?? 0
     }
   }
   return total

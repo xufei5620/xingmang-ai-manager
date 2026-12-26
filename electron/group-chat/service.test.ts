@@ -517,4 +517,20 @@ describe('deleting', () => {
     expect(fs.existsSync(path.join(root, 'data', 'xm-7', groupId))).toBe(false)
     expect(fs.readFileSync(path.join(project, 'a'), 'utf8')).toBe('old')
   })
+
+  it('measures a group while its files keep changing', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const churn = path.join(port.workFolder('codex'), 'churn')
+    let going = true
+    const writing = (async () => {
+      while (going) {
+        await fs.promises.mkdir(churn, { recursive: true })
+        await Promise.all(Array.from({ length: 20 }, (_, index) => fs.promises.writeFile(path.join(churn, String(index)), 'x')))
+        await fs.promises.rm(churn, { recursive: true, force: true })
+      }
+    })()
+    for (let index = 0; index < 40; index += 1) expect((await service.previewDeletion({ groupId })).ok).toBe(true)
+    going = false
+    await writing
+  })
 })
