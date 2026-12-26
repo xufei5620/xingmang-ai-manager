@@ -3467,6 +3467,7 @@ if (!hasSingleInstanceLock) {
       ...createChatFileHost(() => managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null),
       deepSeekStateDirectory: path.join(managerDataDirectory, 'codexhost'),
       log: (event, detail) => runtimeLog.log('warn', 'main', event, '对话记录读取失败', detail),
+      onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
       getAccountGroupHints: readAccountGroupHints,
       // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。

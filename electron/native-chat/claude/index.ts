@@ -6,7 +6,10 @@ export {
   resolveExposedClaudePermissionModes,
   type ClaudeNativeChatAdapter,
   type ClaudeNativeChatAdapterDependencies,
+  type ClaudeToolKnowledge,
 } from './adapter'
+
+export { createClaudeToolMemory, type ClaudeToolMemory } from './tool-memory'
 
 export {
   CLAUDE_LOOPBACK_DEFAULT_CONNECT_TIMEOUT_MS,

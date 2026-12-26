@@ -24,7 +24,7 @@ import { isRetired } from './service-index-tidy'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { checkFields, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
 import { createNativeChatStream, type NativeChatStream, type NativeChatStreamResult } from './service-stream'
-import { mapErrorToNativeChatError, toChatUiError, type NativeChatGuardEvent } from './types'
+import { mapErrorToNativeChatError, toChatUiError, type NativeChatGuardEvent, type NativeChatTiming } from './types'
 
 /** Who asked for this turn. The home page is the customer in front of the screen. */
 export type NativeChatTurnOrigin = 'home' | 'remote' | 'automation' | 'teamwork' | 'group'
@@ -66,6 +66,7 @@ interface TurnDeps {
   catalog: NativeChatCatalog
   folders: NativeChatFolders
   createRuntime: NativeChatRuntimeFactory
+  onTiming?: (timing: NativeChatTiming) => void
   attachments: NativeChatAttachments
 }
 
@@ -128,6 +129,8 @@ function begin(
     return { attachmentId, name: attachmentId, kind: 'image', mimeType: image.mimeType, sizeBytes: image.bytes.byteLength }
   })
   const controller = new AbortController()
+  let stepStartedAt = performance.now()
+  let answering = false
   let guard: NativeChatGuard | undefined
   let runtime: NativeChatRuntime | undefined
   let log: SendJournal | undefined
@@ -177,6 +180,12 @@ function begin(
     try { extras.onEvent?.(structuredClone(event)) } catch { /* A caller cannot stop a turn by failing. */ }
   }
 
+  function measured(step: NativeChatTiming['step']) {
+    const now = performance.now()
+    if (room) deps.onTiming?.({ providerId: room.record.providerId, step, milliseconds: Math.round(now - stepStartedAt) })
+    stepStartedAt = now
+  }
+
   function check() {
     scope.check(lease)
     if (stopping) reject('TURN_NOT_RUNNING')
@@ -209,6 +218,10 @@ function begin(
     // no sign that the site has been reached.
     if (event.type === 'turn-started') return
     observed = true
+    if (!answering && event.type !== 'usage') {
+      answering = true
+      measured('first-output')
+    }
     stream.start()
     if (event.type === 'approval-requested' || event.type === 'question-requested') {
       prompts?.add(event)
@@ -369,9 +382,11 @@ function begin(
     await unlessStopped(folders.confirm(lease, record))
     check()
     const params = { permissionMode, modelId, interactionMode, reasoningEffort, signal: controller.signal }
+    measured('prepare')
     const reply = await guard.openOrResumeSession({
       ...params, nativeSessionId: record.nativeSessionId, projectFolder: projectPath, sessionRevision: lease.sessionRevision,
     })
+    measured('open')
     openRefused = !reply.ok
     const opened = take(reply)
     check()
@@ -412,6 +427,7 @@ function begin(
     room.live = { turnId, stream, stopping: false, pending: prompts.pending }
     unsubscribe = guard.subscribe(receive)
     dispatched = true
+    stepStartedAt = performance.now()
     const response = await guard.sendMessage({ ...params, nativeSessionId: sessionId, requestId, text: input.text, ...(attachments.length ? { attachments } : {}) })
     if (!response.ok || !response.data.accepted) {
       // A tool can disconnect after executing an action but before its RPC returns.
