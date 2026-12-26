@@ -1,0 +1,152 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
+import { startHistory } from '../../../pages/canvas/board/board-history'
+import type { BoardDocument } from '../../../pages/canvas/board/board-model'
+import { sampleOptions } from './canvas-api.test-support'
+import {
+  createBoardPainter, describeDay, latestKitOutputs, limitBoardTexts, listVersions, maximumBoardText, pendingEdits, resolveChoice, settleSelections, toCanvasEntries, toGenerationOutput, toGenerationTurns, toNodeResult, toStoredDocument,
+} from './canvas-mapping'
+import { createCanvasPictures } from './canvas-pictures'
+
+const now = new Date(2026, 11, 26, 10, 0)
+
+function turn(turnId: string, change: Partial<CanvasTurn> = {}): CanvasTurn {
+  return { turnId, place: 'edit', createdAt: new Date(2026, 11, 26, 9, Number(turnId.replace(/\D/g, '')) || 0).toISOString(), prompt: '', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [], outputs: [], ...change }
+}
+
+describe('canvas mapping', () => {
+  it('stores only what the main process knows', () => {
+    const document: BoardDocument = {
+      nodes: [{ id: 'a', kind: 'image', title: '图片', x: 0, y: 0, width: 240, height: 180, assetId: 'x', previewUrl: 'data:image/png;base64,AA', mediaUrl: 'data:', charge: 'unknown', state: 'failed', groupId: undefined }],
+      edges: [],
+    }
+    expect(toStoredDocument(document).nodes).toStrictEqual([{ id: 'a', kind: 'image', title: '图片', x: 0, y: 0, width: 240, height: 180, assetId: 'x', state: 'failed' }])
+  })
+
+  it('cuts a text that is too long to be stored and leaves the rest alone', () => {
+    const node = { id: 'a', kind: 'text' as const, title: '文字', x: 0, y: 0, width: 200, height: 80, text: '短' }
+    const short: BoardDocument = { nodes: [node], edges: [] }
+    expect(limitBoardTexts(short)).toBe(short)
+    expect(limitBoardTexts({ nodes: [node, { ...node, id: 'b', text: 'x'.repeat(maximumBoardText + 5) }], edges: [] }).nodes.map(({ text }) => text?.length)).toEqual([1, maximumBoardText])
+  })
+
+  it('never claims something was not charged unless the main process said so', () => {
+    const output = (change: Partial<CanvasOutput>): CanvasOutput => ({ outputId: 'o', status: 'failed', ...change })
+    expect(toNodeResult(output({}))).toEqual({ state: 'failed', charge: 'unknown' })
+    expect(toNodeResult(output({ charge: 'not-charged' }))).toEqual({ state: 'failed', charge: 'not-charged' })
+    expect(toNodeResult(output({ status: 'insufficient-balance' }))).toEqual({ state: 'failed', charge: 'unknown' })
+    expect(toNodeResult(output({ status: 'unsaved' })).state).toBe('unconfirmed')
+    const picture = () => undefined
+    expect(toGenerationOutput(output({ customerMessage: '没有做出来。' }), picture)).toEqual({ id: 'o', status: 'failed', charge: 'unknown', message: '没有做出来' })
+    expect(toGenerationOutput(output({ status: 'done', assetId: 'x' }), picture)).toMatchObject({ status: 'done', url: expect.stringMatching(/^data:image\/gif/) })
+  })
+
+  it('asks for sharp pictures only for the latest turns', () => {
+    const picture = vi.fn((assetId: string | undefined, size = 'thumbnail') => `${size}:${assetId}`)
+    const outputs = [{ outputId: 'o', status: 'done' as const, assetId: 'x' }]
+    const urls = toGenerationTurns(Array.from({ length: 8 }, (_, index) => turn(`t${index}`, { outputs })), picture).map(({ outputs: [output] }) => output.status === 'done' ? output.url : '')
+    expect(urls).toEqual(['thumbnail:x', 'thumbnail:x', ...Array.from({ length: 6 }, () => 'preview:x')])
+  })
+
+  it('writes days the way people say them', () => {
+    expect(describeDay(new Date(2026, 11, 26, 9, 59, 30).toISOString(), now)).toBe('刚刚')
+    expect(describeDay(new Date(2026, 11, 26, 8, 5).toISOString(), now)).toBe('今天 08:05')
+    expect(describeDay(new Date(2026, 11, 25, 23, 59).toISOString(), now)).toBe('昨天')
+    expect(describeDay(new Date(2026, 11, 20).toISOString(), now)).toBe('12 月 20 日')
+    expect(describeDay(new Date(2025, 4, 3).toISOString(), now)).toBe('2025 年 5 月 3 日')
+  })
+
+  it('lists old boards last, without the ones already copied, and loads only the covers on screen', () => {
+    const picture = vi.fn((assetId: string | undefined) => assetId)
+    const project = { createdAt: now.toISOString(), updatedAt: now.toISOString(), nodeCount: 1 }
+    const entries = toCanvasEntries(
+      [{ ...project, projectId: 'a', name: '甲', coverAssetId: 'x' }, { ...project, projectId: 'b', name: '乙', coverAssetId: 'y' }],
+      [{ classicId: '1', name: '旧甲', updatedAt: now.toISOString(), nodeCount: 1 }, { classicId: '2', name: '旧乙', updatedAt: now.toISOString(), nodeCount: 1, importedProjectId: 'a' }],
+      picture, now, 1,
+    )
+    expect(entries.map(({ id, coverUrl }) => [id, coverUrl])).toEqual([['a', 'x'], ['b', undefined], ['classic:1', undefined]])
+    expect(picture).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a choice that is still offered and otherwise starts with one picture', () => {
+    const first = settleSelections(sampleOptions)
+    expect(first.image).toMatchObject({ providerId: 'openai', amount: 1, ratio: '1:1', resolution: '1K' })
+    const chosen = settleSelections(sampleOptions, { ...first, image: { ...first.image, providerId: 'google', amount: 4 } })
+    expect(chosen.image).toMatchObject({ providerId: 'google', amount: 4, resolution: undefined })
+    expect(settleSelections({ image: sampleOptions.image.slice(0, 1), video: [] }, chosen).image).toMatchObject({ providerId: 'openai', amount: 4 })
+    expect(resolveChoice(sampleOptions.image, 'image', chosen.image)).toEqual({ modelId: 'nano', count: 4 })
+    expect(resolveChoice(sampleOptions.image, 'image', first.image)).toEqual({ modelId: 'gpt-image-2', count: 1, ratio: '1:1', resolution: '1K' })
+    expect(resolveChoice(sampleOptions.image, 'mask', { ...first.mask, providerId: 'google' })).toBeNull()
+    expect(resolveChoice([], 'image', first.image)).toBeNull()
+  })
+
+  it('follows a picture through every edit made from it, newest first', () => {
+    const done = (assetId: string): CanvasOutput => ({ outputId: assetId, status: 'done', assetId })
+    const turns = [
+      turn('t1', { referenceAssetIds: ['cup'], outputs: [done('blue'), { outputId: 'old-failure', status: 'failed', charge: 'unknown' }] }),
+      turn('t2', { referenceAssetIds: ['other'], outputs: [done('elsewhere')] }),
+      turn('t3', { referenceAssetIds: ['cut'], outputs: [{ outputId: 'unsure', status: 'unconfirmed' }, { outputId: 'failed', status: 'failed', charge: 'unknown' }] }),
+    ]
+    const versions = listVersions('cup', turns, [{ fromId: 'blue', assetId: 'cut', createdAt: new Date(2026, 11, 26, 9, 2).toISOString() }])
+    expect(versions.map(({ assetId }) => assetId)).toEqual(['cut', 'blue', 'cup'])
+    expect(pendingEdits(turns, versions).map(({ outputId }) => outputId)).toEqual(['unsure', 'failed'])
+  })
+
+  it('takes the newest of each kit picture made from the same product', () => {
+    const kit = (id: string, product: string, output: Partial<CanvasOutput>) => turn(id, { place: 'kit', referenceAssetIds: [product], outputs: [{ outputId: id, status: 'done', kitItem: 'main', ...output }] })
+    const latest = latestKitOutputs([kit('t1', 'cup', {}), kit('t2', 'cup', { status: 'running' }), kit('t3', 'shoe', {})], 'cup')
+    expect([...latest.values()].map(({ outputId }) => outputId)).toEqual(['t2'])
+  })
+
+  it('hands the board the very same nodes until something about them changes', () => {
+    const urls = new Map([['x', 'one']])
+    const paint = createBoardPainter((assetId) => urls.get(assetId ?? ''))
+    const node = { id: 'a', kind: 'image' as const, title: '', x: 0, y: 0, width: 1, height: 1 }
+    const history = startHistory({ nodes: [{ ...node, assetId: 'x' }, { ...node, id: 'b', assetId: 'y' }], edges: [] })
+    const first = paint(history)
+    expect(first.present.nodes.map(({ previewUrl }) => previewUrl)).toEqual(['one', undefined])
+    expect(paint(history)).toBe(first)
+    urls.set('y', 'two')
+    const second = paint(history)
+    expect(second.present.nodes[0]).toBe(first.present.nodes[0])
+    expect(second.present.nodes[1].previewUrl).toBe('two')
+  })
+})
+
+describe('canvas pictures', () => {
+  const image = (assetId: string) => ({ assetId, dataUrl: `data:${assetId}`, width: 1, height: 1 })
+
+  it('asks for each picture once, three at a time, and tells the page once for a burst', async () => {
+    vi.useFakeTimers()
+    try {
+      const waiting: (() => void)[] = []
+      const changed = vi.fn()
+      const fetchImage = vi.fn((assetId: string) => new Promise<ReturnType<typeof image>>((resolve) => { waiting.push(() => resolve(image(assetId))) }))
+      const pictures = createCanvasPictures(fetchImage, changed)
+      for (const id of ['a', 'b', 'c', 'd', 'a']) expect(pictures.get(id, 'thumbnail')).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImage).toHaveBeenCalledTimes(3)
+      for (const answer of waiting.splice(0)) answer()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImage).toHaveBeenCalledTimes(4)
+      waiting[0]()
+      await vi.advanceTimersByTimeAsync(50)
+      expect(changed).toHaveBeenCalledOnce()
+      expect(pictures.get('d', 'thumbnail')).toEqual(image('d'))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not keep asking for a picture that is gone until told to try again', async () => {
+    const fetchImage = vi.fn(async () => null)
+    const pictures = createCanvasPictures(fetchImage, () => undefined)
+    expect(await pictures.load('a', 'preview')).toBeNull()
+    pictures.get('a', 'preview')
+    expect(fetchImage).toHaveBeenCalledOnce()
+    pictures.retryMissing()
+    pictures.get('a', 'preview')
+    await Promise.resolve()
+    expect(fetchImage).toHaveBeenCalledTimes(2)
+  })
+})

@@ -1,7 +1,7 @@
 import type {
   CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
-import type { UiResult } from '../../../../core/common'
+import { uiErr, type UiResult } from '../../../../core/common'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import type { Point } from '../../../pages/canvas/board/board-model'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
@@ -382,10 +382,13 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const choice = choose(task === 'image' ? 'image' : 'edit')
       if (!choice) return
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
-      const projectId = await current.save()
-      if (!projectId) return notify({ text: '画布没有存上，先不生成。请看看硬盘空间，再试一次。' })
       await pay(
-        (latest, ticket) => latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences) }),
+        // 先存画布也算在「正在提交」里：存得慢的时候再点一下，不能变成两次。
+        async (latest, ticket) => {
+          const projectId = await current.save()
+          if (!projectId) return uiErr('WRITE_FAILED', '画布没有存上，先不生成。请看看硬盘空间，再试一次。')
+          return latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences) })
+        },
         (turn) => current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio),
       )
     },
