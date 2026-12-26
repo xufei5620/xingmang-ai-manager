@@ -163,8 +163,14 @@ function readItems(messages: ReadonlyArray<ChatMessageRecord>, active: boolean, 
   })
 }
 
+/** 一个步骤自己没做成、被取消，AI 可以换个办法接着做完，不算这一轮停在半路。 */
+function isTurnEnd({ role, status, stopReason, activity }: ChatMessageRecord): boolean {
+  if (role === 'user') return false
+  return stopReason !== undefined || (activity === undefined && role !== 'tool' && (status === 'stopped' || status === 'failed'))
+}
+
 function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress'> | undefined): TurnStop | undefined {
-  const marked = findLast(messages, ({ failure }) => failure !== undefined) ?? findLast(messages, ({ role, status, stopReason }) => role !== 'user' && (stopReason !== undefined || status === 'stopped' || status === 'failed'))
+  const marked = findLast(messages, ({ failure }) => failure !== undefined) ?? findLast(messages, isTurnEnd)
   if (marked) {
     const reason = marked.stopReason ?? findLast(messages, ({ stopReason }) => stopReason !== undefined)?.stopReason
     return {

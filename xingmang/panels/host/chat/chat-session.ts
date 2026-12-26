@@ -284,8 +284,12 @@ export function createChatSession(options: ChatSessionOptions) {
   async function readConversation(id: string): Promise<void> {
     const started = generation
     const load = { events: [] }
-    buffers.get(id)?.clear()
+    // 先把已经收到的都画上，才知道这次开始读的时候到了哪一个字。
+    buffers.get(id)?.flush()
+    const superseded = loads.get(id)
+    if (superseded) applyEvents(id, superseded.events)
     loads.set(id, load)
+    const shown = conversation(id)?.detail
     patch(id, (current) => current.status === 'failed' ? { ...current, status: 'loading' } : current)
     const result = await ask(() => chat.getConversation({ conversationId: id }))
     if (started !== generation || loads.get(id) !== load) return
@@ -299,7 +303,7 @@ export function createChatSession(options: ChatSessionOptions) {
       if (conversation(id)?.detail) applyEvents(id, load.events)
       return
     }
-    const detail = replayEvents(result.data, load.events, now)
+    const detail = replayEvents(result.data, load.events, now, shown)
     patch(id, (current) => {
       const outgoing = settleOutgoing(current.outgoing, detail, id)
       const questions = load.events.reduce<OpenConversation>((view, event) => view.detail
