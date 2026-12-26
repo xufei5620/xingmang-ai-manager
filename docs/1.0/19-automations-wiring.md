@@ -18,7 +18,12 @@
 export { createAutomationsRuntime as automations } from './automations'
 ```
 
-`electron/bootstrap/ui-domains/automations.ts` 里的 `AutomationHostExtras.hostedChats` 这时跟公用环境里的重复了，可以删掉。
+同时收掉两处多余的：
+
+- `electron/bootstrap/ui-domains/automations.ts` 里的 `AutomationHostExtras.hostedChats` 和开头那句“没有就回 null”，公用环境里已经一定有了；用例里对应的那一句断言也删掉。
+- `automations.test.ts` 的 `createHostParts` 补上公用环境新加的几样（`nativeChat`、`hostedChats`、`launch`）。
+
+自动任务的分支里带着对话服务的旧版本（写的时候要用它的类型和假对话）。合 `v1-orca` 时，`electron/native-chat/` 一律以 `v1-orca` 的为准。
 
 60 秒 12 次的计数器用 `resolveUnattendedParts(environment)` 那一份，跟 Bot、邮件加在一起算，不要另建。
 
