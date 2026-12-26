@@ -56,6 +56,9 @@ export { createCloseWindowRuntime as closeWindow } from './close-window'
 export { createAccessRuntime as access } from './access'
 export { createAvatarsRuntime as avatars } from './avatars'
 
+// 素材文件夹（storage）
+export { createStorageRuntime as storage } from './storage'
+
 // 软件更新（updates）
 export { createDeviceDataRuntime as deviceData } from './device-data'
 export { createUpdatesRuntime as updates } from './updates'
