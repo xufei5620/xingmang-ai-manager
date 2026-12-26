@@ -284,6 +284,7 @@ export type NetworkRoutes = ReturnType<typeof createNetworkRoutes>
 export interface ToolRouteFollowingOptions {
   systemService: Pick<SystemService, 'followToolRoutes' | 'antigravity'>
   readAccountSiteId: () => string
+  onOnline?: () => void
 }
 
 /** 系统服务建好以后才开始跟工具线路：换了线路要它把工具配置里的地址改过去。 */
@@ -320,12 +321,18 @@ export function startToolRouteFollowing(
   // 以前只查工具线路，换了网络以后账号、余额要等定时检查或者某次请求失败才开始换）。加速那边的 resume
   // 监听只在有加速时注册，不能挂在它上面。网络恢复没有现成的事件，隔 15 秒看一眼 net.isOnline()（只读
   // 本机状态，不出网）。
-  const onRouteResume = () => recheckRoutes('resume')
+  const onRouteResume = () => {
+    if (net.isOnline()) options.onOnline?.()
+    recheckRoutes('resume')
+  }
   powerMonitor.on('resume', onRouteResume)
   let routeOnline = net.isOnline()
   const routeOnlineTimer = setInterval(() => {
     const online = net.isOnline()
-    if (online && !routeOnline) recheckRoutes('network')
+    if (online && !routeOnline) {
+      options.onOnline?.()
+      recheckRoutes('network')
+    }
     routeOnline = online
   }, 15_000)
   routeOnlineTimer.unref?.()
