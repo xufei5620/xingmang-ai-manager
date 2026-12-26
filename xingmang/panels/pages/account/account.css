@@ -93,3 +93,6 @@
 .account-consequences svg { color: var(--danger); }
 .account-delete .settings-check-line { margin-top: 0; }
 .account-sign-out .settings-sub-footer > .xm-button { height: 42px; }
+.account-switcher-ask { padding: 10px 11px; }
+.account-switcher-ask p { margin: 0 0 12px; font-size: 14px; line-height: 21px; }
+.account-switcher-ask > div { display: flex; justify-content: flex-end; gap: 8px; }

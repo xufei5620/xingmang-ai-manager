@@ -78,7 +78,10 @@ function installFakeBridge() {
       }),
       subscribe: listen('account'),
     },
-    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), subscribe: quiet },
+    chat: {
+      listProviders: async () => fail('UNSUPPORTED', '没有'),
+      listConversations: async () => ok({ items: setup.answering ? [{ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }] : [], nextCursor: null }),
+      subscribe: quiet },
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
@@ -464,6 +467,21 @@ export default function register({ check, open }) {
     assert.equal((await called(page, 'cancelCode')).length, 1)
     await page.getByRole('button', { name: '返回 示例' }).click()
     await page.locator('.composer').waitFor()
+  })
+
+  check('switching accounts asks first while a conversation is being answered', async (page) => {
+    await openSettings(page, { answering: true })
+    await page.keyboard.press('Escape')
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.getByText('1 个对话正在进行').waitFor()
+    assert.equal((await called(page, 'switchAccount')).length, 0)
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.getByRole('button', { name: '继续切换' }).click()
+    await page.getByText('已切换到 小林').waitFor()
+    assert.equal((await called(page, 'switchAccount')).length, 1)
   })
 
   check('the tray and the menu open the settings on the page that was asked for', async (page) => {

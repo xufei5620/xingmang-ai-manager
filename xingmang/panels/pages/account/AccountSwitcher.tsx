@@ -1,5 +1,5 @@
 import { Avatar } from '../../ui/Avatar'
-import { IconButton, MenuRow } from '../../ui/controls'
+import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { PopoverCard } from '../../ui/Popover'
 import type { SavedAccount } from './types'
@@ -10,6 +10,8 @@ interface AccountSwitcherProps {
   /** 正在换到哪一个，换完之前不能再点。 */
   switchingId?: string
   failure?: string
+  /** 有对话正在回答，换账号会把它们停掉，先问一句。 */
+  asking?: { runningTaskCount: number; onConfirm(): void; onCancel(): void }
   onBack(): void
   onSwitch(id: string): void
   /** 当前这一个不能移除。 */
@@ -18,7 +20,17 @@ interface AccountSwitcherProps {
 }
 
 /** 放在左下角的菜单里，跟账号菜单同一个位置。 */
-export function AccountSwitcher({ accounts, switchingId, failure, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
+export function AccountSwitcher({ accounts, switchingId, failure, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
+  if (asking) {
+    return (
+      <PopoverCard>
+        <div className="account-switcher-ask" role="alertdialog" aria-label="切换账号" aria-describedby="account-switcher-ask">
+          <p id="account-switcher-ask">{asking.runningTaskCount} 个对话正在进行，切换账号后将停止。</p>
+          <div><Button variant="quiet" autoFocus onClick={asking.onCancel}>取消</Button><Button variant="primary" onClick={asking.onConfirm}>继续切换</Button></div>
+        </div>
+      </PopoverCard>
+    )
+  }
   return (
     <>
       <div className="account-switcher-title"><button type="button" className="xm-button quiet" onClick={onBack}><Icon name="chevron-left" size={18} />切换账号</button></div>
