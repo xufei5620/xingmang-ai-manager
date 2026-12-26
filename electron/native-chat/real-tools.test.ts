@@ -103,6 +103,8 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
   const model = provider === 'codex' ? DEFAULT_CODEX_MODEL : 'claude-sonnet-5-5'
   const group = provider === 'codex' ? 'GPT' : 'Claude-MAX'
   const models = [model]
+  // Our relay asks for the line just before it lets a request out.
+  const relay: { beforeRequest?: () => void } = {}
   const build = () => createNativeChatService({
     currentLease: () => lease, chooseFolder: async () => project, userDataPath: path.join(root, 'data'),
     accountService: {
@@ -110,7 +112,10 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     } as never,
     coordinator: { resolveCredential: async () => ({ userId: lease.userId, group, apiKey: 'sk-local-fixture-only', models }) as never },
     codexhostHost: { subscribe: () => () => {} } as unknown as CodexhostHost,
-    routes: { lines: () => ({ solov: { line: 'primary', settled: true }, 'solov-api': { line: 'primary', settled: true } }) } as never,
+    routes: { lines: () => {
+      relay.beforeRequest?.()
+      return { solov: { line: 'primary', settled: true }, 'solov-api': { line: 'primary', settled: true } }
+    } } as never,
     windowsExecutionMode: 'same-user',
     attachments: {
       codec: { decode: () => null }, readLocalFile: async file => fs.readFileSync(file),
@@ -154,7 +159,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
     return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations.find(item => item.conversationId === id)
   }
-  return { chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
+  return { relay, chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
 }
 
 describe.runIf(tools)('released tools against a model on this machine', () => {
@@ -252,25 +257,21 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
 
       it('starts over after the very first message was stopped before it left', async () => {
         const f = await start(provider, [])
-        let id = ''
-        // There are only milliseconds between the two, so it may take a few conversations to hit them.
-        for (let attempt = 0; attempt < 20; attempt++) {
-          id = await f.create()
-          const first = f.send(id)
-          await f.until(() => f.saved(id)?.nativeSessionId != null)
-          await f.chat.stopTurn({ conversationId: id })
-          const { outcome } = await first
-          await f.idle()
-          if (outcome === 'not-sent') break
-          id = ''
+        const id = await f.create()
+        let stopping: ReturnType<typeof f.chat.stopTurn> | undefined
+        f.relay.beforeRequest = () => {
+          // The tool has a number for the conversation by now.
+          if (!stopping && f.saved(id)?.nativeSessionId) stopping = f.chat.stopTurn({ conversationId: id })
         }
-        expect(id).not.toBe('')
-        const asked = f.requests.length
+        expect(await f.send(id)).toMatchObject({ outcome: 'not-sent' })
+        expect(await stopping).toMatchObject({ ok: true })
+        await f.idle()
+        expect(f.requests).toHaveLength(0)
         expect(f.saved(id)?.nativeSessionId).toBeNull()
         expect(await f.send(id)).toMatchObject({ outcome: 'accepted' })
         await f.idle()
         expect((await f.shown(id)).at(-1)).toEqual(['assistant', '没有更多回答'])
-        expect(f.requests).toHaveLength(asked + 1)
+        expect(f.requests).toHaveLength(1)
       })
 
       it.each([
