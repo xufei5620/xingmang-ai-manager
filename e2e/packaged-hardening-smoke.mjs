@@ -5,9 +5,37 @@ import path from 'node:path'
 import assert from 'node:assert/strict'
 import TOML from '@iarna/toml'
 
-const executablePath = path.resolve(
-  process.argv[2] || 'release/win-unpacked/星芒AI管理工具.exe',
-)
+function parseArguments(argv) {
+  let executable = 'release/win-unpacked/星芒AI管理工具.exe'
+  let expectedUi = 'classic'
+  let positionalSeen = false
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]
+    if (token === '--expected-ui') {
+      const value = argv[i + 1]
+      if (value !== 'classic' && value !== '1.0') throw new Error('--expected-ui 只接受 classic 或 1.0')
+      expectedUi = value
+      i += 1
+      continue
+    }
+    if (token.startsWith('--expected-ui=')) {
+      const value = token.slice('--expected-ui='.length)
+      if (value !== 'classic' && value !== '1.0') throw new Error('--expected-ui 只接受 classic 或 1.0')
+      expectedUi = value
+      continue
+    }
+    if (token.startsWith('-')) throw new Error(`未知参数：${token}`)
+    if (!positionalSeen) {
+      executable = token
+      positionalSeen = true
+      continue
+    }
+    throw new Error(`多余参数：${token}`)
+  }
+  return { executablePath: path.resolve(executable), expectedUi }
+}
+
+const { executablePath, expectedUi } = parseArguments(process.argv.slice(2))
 const temporaryRoot = path.resolve(await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-packaged-smoke-')))
 const userDataDirectory = path.join(temporaryRoot, 'user-data')
 const isolatedHome = path.join(temporaryRoot, 'home')
@@ -23,6 +51,21 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds))
 }
 
+function hasExpectedUiSelectionLog(slice, expected) {
+  for (const line of slice.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    try {
+      const entry = JSON.parse(line)
+      if (entry.source === 'main' && entry.event === 'ui.shell.selected' && entry.detail?.activeUi === expected) {
+        return true
+      }
+    } catch {
+      // 忽略尚未写完或非 JSON 行
+    }
+  }
+  return false
+}
+
 // A cold Windows launch can spend up to 15 seconds on the fail-closed token
 // probe before the packaged renderer and IPC initialization begin.
 async function waitForRendererReady(child, logOffset, timeoutMilliseconds = 40_000) {
@@ -32,15 +75,16 @@ async function waitForRendererReady(child, logOffset, timeoutMilliseconds = 40_0
     try {
       const log = (await fs.readFile(runtimeLogPath, 'utf8')).slice(logOffset)
       if (
-        log.includes('"source":"renderer","event":"page.loaded"')
-        || log.includes('"source":"system","event":"scan.completed"')
+        (log.includes('"source":"renderer","event":"page.loaded"')
+          || log.includes('"source":"system","event":"scan.completed"'))
+        && hasExpectedUiSelectionLog(log, expectedUi)
       ) return
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error
     }
     await delay(250)
   }
-  throw new Error('等待生产渲染页与 IPC 就绪超时')
+  throw new Error(`等待生产渲染页就绪或界面模式校验（预期 ${expectedUi}）超时`)
 }
 
 async function waitForExit(child, timeoutMilliseconds) {
@@ -282,4 +326,4 @@ for (const problem of cleanupProblems) console.error(`生产程序启动校验�
 if (failure) throw failure
 if (cleanupProblems.length > 0) throw new Error(cleanupProblems.join('；'))
 
-console.log(`生产程序启动校验通过：渲染页与 IPC 正常，配置仅首次迁移并保留备份，远程调试参数已拒绝${process.platform === 'win32' ? '，不认识的启动参数去掉后重新打开' : ''}`)
+console.log(`生产程序启动校验通过（界面=${expectedUi}）：渲染页与 IPC 正常，配置仅首次迁移并保留备份，远程调试参数已拒绝${process.platform === 'win32' ? '，不认识的启动参数去掉后重新打开' : ''}`)
