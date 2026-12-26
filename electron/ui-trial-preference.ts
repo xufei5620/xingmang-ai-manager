@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { isRecord } from './input-guards'
 import type { PackageUi } from './package-ui'
-import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
+import { ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 
 export const UI_TRIAL_PREFERENCE_FILENAME = 'ui-trial-preference.json'
 
@@ -47,6 +47,13 @@ export async function writeUiTrialPreference(userDataDirectory: string, ui: Pack
   await writeAtomicSafeUtf8File(
     uiTrialPreferencePath(userDataDirectory),
     payload,
+    UI_TRIAL_PREFERENCE_LABEL,
+  )
+}
+
+export async function clearUiTrialPreference(userDataDirectory: string): Promise<void> {
+  await removeSafeDataFile(
+    uiTrialPreferencePath(userDataDirectory),
     UI_TRIAL_PREFERENCE_LABEL,
   )
 }

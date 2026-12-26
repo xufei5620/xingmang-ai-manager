@@ -4,6 +4,7 @@ import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import {
   UI_BACKEND_METHOD_IDS,
+  uiErr,
   uiOk,
   type AccountDomainService as CoreAccountDomainService,
   type BillingDomainService as CoreBillingDomainService,
@@ -11,6 +12,7 @@ import {
 } from '../../xingmang/core/index'
 import type { XingmangUiBridgeApi } from '../../xingmang/panels/host/bridge'
 import { createAccountWorkGate } from '../account-work-gate'
+import { RealmAccountError } from '../realm-account'
 import type { ApplicationUrlPolicy } from '../security'
 import {
   uiBridgeEventChannels,
@@ -393,8 +395,11 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       const extraArgs = VALID_SAMPLE_ARGS[channel].length === 0
         ? [undefined, { extraPositional: true }]
         : [...VALID_SAMPLE_ARGS[channel], { extraPositional: true }]
+      const expectedValidationCode = channel.startsWith('xingmang-ui:window.') && channel !== uiBridgeInvokeChannels.windowReportReady
+        ? 'UNAVAILABLE'
+        : 'INVALID_INPUT'
       await expect(Promise.resolve().then(() => handler(fixture.trustedEvent(), ...extraArgs)))
-        .rejects.toThrow(/请求参数数量无效|不接受额外参数/)
+        .resolves.toMatchObject({ ok: false, error: { code: expectedValidationCode, retryable: false, actionHint: 'none' } })
       await expect(Promise.resolve(handler(fixture.trustedEvent(), ...VALID_SAMPLE_ARGS[channel])))
         .resolves.toEqual(uiOk({ ok: true }))
     }
@@ -409,29 +414,44 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       Promise.resolve().then(() => fixture.handlers.get(channel)!(ev, ...args))
     )
 
-    await expect(run('xingmang-ui:account.login', { identifier: 'u', loginPassword: 'p', admin: true })).rejects.toThrow(/未知字段/)
-    await expect(run('xingmang-ui:account.login', { identifier: 'u', loginPassword: 'x'.repeat(4097) })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:account.switchSavedAccount', { savedAccountId: '../etc/passwd' })).rejects.toThrow(/格式无效/)
-    await expect(run('xingmang-ui:billing.topup.quoteTopupAmount', { amount: 0 })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:billing.topup.quoteTopupAmount', { amount: 12.5 })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:billing.topup.listTopupOrders', { pageSize: 101 })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:billing.subscription.updateBillingPreference', { preference: 'free-mode' })).rejects.toThrow(/格式错误/)
+    await expect(run('xingmang-ui:account.login', { identifier: 'u', loginPassword: 'p', admin: true }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:account.login', { identifier: 'u', loginPassword: 'x'.repeat(4097) }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:account.switchSavedAccount', { savedAccountId: '../etc/passwd' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.topup.quoteTopupAmount', { amount: 0 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.topup.quoteTopupAmount', { amount: 12.5 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.topup.listTopupOrders', { pageSize: 101 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.subscription.updateBillingPreference', { preference: 'free-mode' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
     await expect(run('xingmang-ui:billing.subscription.createSubscriptionPayment', { planId: 1, provider: 'stripe', paymentMethod: 'alipay' }))
-      .rejects.toThrow(/不接受支付方式/)
-    await expect(run('xingmang-ui:chat.setDefaultProvider', { providerId: 'bad provider!' })).rejects.toThrow(/格式无效/)
-    await expect(run('xingmang-ui:chat.updateDefaults', { providerId: 'claude', permissionMode: 'root' })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:chat.updateDefaults', { providerId: 'claude', interactionMode: 'god' })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:chat.createConversation', { providerId: 'claude', billingSourceKind: 'stolen' })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:chat.selectAttachments', { allowedKinds: ['executable'] })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:chat.sendMessage', { conversationId: 'conv-1', text: 'a'.repeat(200_001) })).rejects.toThrow(/格式错误/)
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.setDefaultProvider', { providerId: 'bad provider!' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.updateDefaults', { providerId: 'claude', permissionMode: 'root' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.updateDefaults', { providerId: 'claude', interactionMode: 'god' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.createConversation', { providerId: 'claude', billingSourceKind: 'stolen' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.selectAttachments', { allowedKinds: ['executable'] }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.sendMessage', { conversationId: 'conv-1', text: 'a'.repeat(200_001) }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
     await expect(run('xingmang-ui:chat.respondInteractiveRequest', {
       kind: 'permission',
       conversationId: 'conv-1',
       requestId: 'req-1',
       decision: 'allow-forever',
-    })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:window.reportReady', { busy: false, work: ['unknown-work'] })).rejects.toThrow(/格式错误/)
-    await expect(run('xingmang-ui:window.reportReady', { busy: false, work: [], extra: 1 })).rejects.toThrow(/未知字段/)
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:window.reportReady', { busy: false, work: ['unknown-work'] }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:window.reportReady', { busy: false, work: [], extra: 1 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
 
     fixture.dispose()
   })
@@ -462,20 +482,206 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       userMessageId: 'm1',
     }))
 
-    await expect(fixture.handlers.get('xingmang-ui:account.login')!(ev, { identifier: 'u', loginPassword: 'SECRET_PASS_111' })).rejects.toThrow()
-    await expect(fixture.handlers.get('xingmang-ui:account.getRememberedLogin')!(ev)).rejects.toThrow()
+    await expect(fixture.handlers.get('xingmang-ui:account.login')!(ev, { identifier: 'u', loginPassword: 'SECRET_PASS_111' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    await expect(fixture.handlers.get('xingmang-ui:account.getRememberedLogin')!(ev))
+      .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
     await fixture.handlers.get('xingmang-ui:account.submitTwoFactorCode')!(ev, { twoFactorCode: '2FA_SECRET_222' })
     await fixture.handlers.get('xingmang-ui:account.reauthenticate')!(ev, { loginPassword: 'REAUTH_SECRET_333' })
     await fixture.handlers.get('xingmang-ui:account.register')!(ev, { username: 'u', email: 'u@example.test', registerPassword: 'REGISTER_SECRET_444' })
     await fixture.handlers.get('xingmang-ui:account.resetPassword')!(ev, { email: 'u@example.test', resetInput: 'RESET_TOKEN_SECRET_555', newLoginPassword: 'CHANGE_NEW_777' })
     await fixture.handlers.get('xingmang-ui:account.changePassword')!(ev, { currentPassword: 'CHANGE_OLD_666', newPassword: 'CHANGE_NEW_777' })
-    await expect(fixture.handlers.get('xingmang-ui:billing.topup.redeemTopupCode')!(ev, { code: 'REDEEM_SECRET_888' })).rejects.toThrow()
+    await expect(fixture.handlers.get('xingmang-ui:billing.topup.redeemTopupCode')!(ev, { code: 'REDEEM_SECRET_888' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
     await fixture.handlers.get('xingmang-ui:chat.sendMessage')!(ev, { conversationId: 'conv-1', text: 'CHAT_SECRET_PROMPT_999' })
 
     const logged = JSON.stringify(fixture.runtimeLog.log.mock.calls)
     for (const secret of secrets) {
       expect(logged).not.toContain(secret)
     }
+    fixture.dispose()
+  })
+
+  it('logs ok:false responses across normal, quiet-success, and secret policies without leaking inputs or customer messages', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+
+    vi.mocked(fixture.billing.topup.quoteTopupAmount).mockResolvedValueOnce(
+      uiErr('INVALID_INPUT', 'SECRET_MSG_NORMAL_111') as never,
+    )
+    vi.mocked(fixture.billing.getBalance).mockResolvedValueOnce(
+      uiErr('NETWORK_ERROR', 'SECRET_MSG_QUIET_222', { retryable: true, actionHint: 'retry' }) as never,
+    )
+    vi.mocked(fixture.account.login).mockResolvedValueOnce(
+      uiErr('INVALID_CREDENTIALS', 'SECRET_MSG_SECRET_333') as never,
+    )
+
+    await fixture.handlers.get(uiBridgeInvokeChannels.billingTopupQuoteTopupAmount)!(ev, { amount: 50 })
+    await fixture.handlers.get(uiBridgeInvokeChannels.billingGetBalance)!(ev)
+    await fixture.handlers.get(uiBridgeInvokeChannels.accountLogin)!(ev, {
+      identifier: 'INPUT_SECRET_USER_999',
+      loginPassword: 'INPUT_SECRET_PASS_888',
+    })
+
+    const calls = fixture.runtimeLog.log.mock.calls
+    for (const [channel, errorCode] of [
+      [uiBridgeInvokeChannels.billingTopupQuoteTopupAmount, 'INVALID_INPUT'],
+      [uiBridgeInvokeChannels.billingGetBalance, 'NETWORK_ERROR'],
+      [uiBridgeInvokeChannels.accountLogin, 'INVALID_CREDENTIALS'],
+    ]) {
+      expect(calls).toContainEqual([
+        'warn',
+        'ipc',
+        channel,
+        '1.0 通道返回失败结果',
+        expect.objectContaining({ errorCode, durationMs: expect.any(Number) }),
+      ])
+    }
+    const serialized = JSON.stringify(calls)
+    expect(serialized).not.toContain('SECRET_MSG_NORMAL_111')
+    expect(serialized).not.toContain('SECRET_MSG_QUIET_222')
+    expect(serialized).not.toContain('SECRET_MSG_SECRET_333')
+    expect(serialized).not.toContain('INPUT_SECRET_USER_999')
+    expect(serialized).not.toContain('INPUT_SECRET_PASS_888')
+    fixture.dispose()
+  })
+
+  it('returns structured UiResult instead of throwing for validation, busy/mid-flight account switches, and unexpected failures across all 4 domains', async () => {
+    let busy = false
+    const fixture = createBridgeFixture({ busy: () => busy })
+    const ev = fixture.trustedEvent()
+
+    // 1. 校验失败返回 INVALID_INPUT / UNAVAILABLE，不抛错
+    const invoke = (channel: keyof typeof VALID_SAMPLE_ARGS, ...args: unknown[]) => (
+      Promise.resolve().then(() => fixture.handlers.get(channel)!(ev, ...args))
+    )
+    await expect(invoke(uiBridgeInvokeChannels.accountGetProfile, { extra: true }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, { planId: 0 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.chatSendMessage, { conversationId: 'conv-1', text: '' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.windowGetState, { extra: true }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.windowReportReady, { busy: false, work: ['bad'] }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+
+    // 2. 正在换账号（BUSY）与做到一半换账号（用购买订阅测试）统一返回 ACCOUNT_SWITCHED 且禁止出现「请重试」
+    busy = true
+    for (const [channel, args] of [
+      [uiBridgeInvokeChannels.accountGetProfile, []],
+      [uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, [{ planId: 9 }]],
+      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', text: 'hello' }]],
+    ] as const) {
+      const result = await fixture.handlers.get(channel)!(ev, ...args) as { ok: boolean; error: { code: string; customerMessage: string; retryable: boolean } }
+      expect(result).toEqual({
+        ok: false,
+        error: {
+          code: 'ACCOUNT_SWITCHED',
+          customerMessage: '账号已变化，请在原账号中核对操作结果。',
+          retryable: false,
+          actionHint: 'none',
+        },
+      })
+      expect(result.error.customerMessage).not.toContain('请重试')
+    }
+    busy = false
+
+    vi.mocked(fixture.account.getProfile).mockRejectedValueOnce(new RealmAccountError('BUSY'))
+    vi.mocked(fixture.billing.subscription.purchaseWithBalance).mockImplementationOnce(async () => {
+      fixture.setRevision(2)
+      return uiOk({ ok: true } as never)
+    })
+    vi.mocked(fixture.chat.sendMessage).mockImplementationOnce(async () => {
+      fixture.setRevision(3)
+      return uiOk({ accepted: true } as never)
+    })
+
+    for (const [channel, args] of [
+      [uiBridgeInvokeChannels.accountGetProfile, []],
+      [uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, [{ planId: 9 }]],
+      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', text: 'hello' }]],
+    ] as const) {
+      const result = await fixture.handlers.get(channel)!(ev, ...args) as { ok: boolean; error: { code: string; customerMessage: string; retryable: boolean } }
+      expect(result).toEqual({
+        ok: false,
+        error: {
+          code: 'ACCOUNT_SWITCHED',
+          customerMessage: '账号已变化，请在原账号中核对操作结果。',
+          retryable: false,
+          actionHint: 'none',
+        },
+      })
+      expect(result.error.customerMessage).not.toContain('请重试')
+    }
+
+    // 3. 其余意外按各域已有错误码兜底，不抛错且不含「请重试」
+    vi.mocked(fixture.account.getProfile).mockRejectedValueOnce(new Error('INTERNAL_ACCOUNT_RAW'))
+    vi.mocked(fixture.billing.subscription.purchaseWithBalance).mockRejectedValueOnce(new Error('INTERNAL_BILLING_RAW'))
+    vi.mocked(fixture.chat.sendMessage).mockRejectedValueOnce(new Error('INTERNAL_CHAT_RAW'))
+    vi.mocked(fixture.windowService.getState).mockRejectedValueOnce(new Error('INTERNAL_WINDOW_RAW'))
+
+    const accUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.accountGetProfile)!(ev) as { ok: boolean; error: { code: string; customerMessage: string } }
+    const billUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance)!(ev, { planId: 9 }) as { ok: boolean; error: { code: string; customerMessage: string } }
+    const chatUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!(ev, { conversationId: 'conv-1', text: 'hello' }) as { ok: boolean; error: { code: string; customerMessage: string } }
+    const winUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.windowGetState)!(ev) as { ok: boolean; error: { code: string; customerMessage: string } }
+
+    expect(accUnexpected).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    expect(billUnexpected).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    expect(chatUnexpected).toMatchObject({ ok: false, error: { code: 'PROVIDER_RESPONSE_FAILED', retryable: false } })
+    expect(winUnexpected).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: false } })
+    const logDump = JSON.stringify(fixture.runtimeLog.log.mock.calls)
+    expect(logDump).not.toContain('INTERNAL_ACCOUNT_RAW')
+    expect(logDump).not.toContain('INTERNAL_BILLING_RAW')
+    expect(logDump).not.toContain('INTERNAL_CHAT_RAW')
+    expect(logDump).not.toContain('INTERNAL_WINDOW_RAW')
+    fixture.dispose()
+  })
+
+  it('allows double dots in attachment and project display names, accepts bracketed model ids like claude-opus-5[1m], and rejects preview-only fields', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+
+    // 附件名与项目显示名允许连续两点，仍拒控制字符
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectAttachments)!(ev, {
+      source: 'dialog',
+      items: [{ name: '合同..docx', kind: 'file', sizeBytes: 1024 }],
+    })).resolves.toEqual(uiOk({ ok: true }))
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!(ev, {
+      conversationId: 'conv-1',
+      text: 'hi',
+      modelId: 'claude-opus-5[1m]',
+      attachments: [{ attachmentId: 'att-1', name: '合同..docx', kind: 'file', sizeBytes: 1024 }],
+    })).resolves.toEqual(uiOk({ ok: true }))
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatCreateConversation)!(ev, {
+      providerId: 'claude',
+      modelId: 'claude-opus-5[1m]',
+      projectLabel: '星芒..项目',
+    })).resolves.toEqual(uiOk({ ok: true }))
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatUpdateDefaults)!(ev, {
+      providerId: 'claude',
+      modelId: 'claude-opus-5[1m]',
+    })).resolves.toEqual(uiOk({ ok: true }))
+
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectAttachments)!(ev, {
+      source: 'dialog',
+      items: [{ name: '合同\u0007.docx', kind: 'file', sizeBytes: 1024 }],
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatCreateConversation)!(ev, {
+      providerId: 'claude',
+      projectLabel: '星芒\n项目',
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+
+    // 示例专用字段 simulateCancel / simulatedDisplayName 正式通道不收
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectAttachments)!(ev, {
+      source: 'dialog',
+      simulateCancel: true,
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectProjectFolder)!(ev, {
+      simulatedDisplayName: 'my-folder',
+      simulateCancel: true,
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+
     fixture.dispose()
   })
 
@@ -495,7 +701,8 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
         displayAmount: 0,
       })
     })
-    await expect(fixture.handlers.get('xingmang-ui:billing.getBalance')!(ev)).rejects.toThrow('账号刚刚切换，请重试')
+    await expect(fixture.handlers.get('xingmang-ui:billing.getBalance')!(ev))
+      .resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED', retryable: false } })
 
     vi.mocked(fixture.account.changePassword).mockImplementationOnce(async () => {
       fixture.setRevision(3)

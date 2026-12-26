@@ -415,6 +415,9 @@ jobs:
         # it overruns. This is the backstop for a hang that outlives even that.
         timeout-minutes: 6
         run: node e2e/window-close-smoke.mjs
+      - name: Verify 1.0 and classic tray switch and clean quit
+        timeout-minutes: 6
+        run: node e2e/ui-tray-switch-smoke.mjs
       - name: Verify dual-site account isolation with an isolated fixture
         # The only end-to-end coverage of the two account backends (D-12). It
         # drives three cold starts, so it budgets itself to 8 minutes; this is
@@ -540,7 +543,7 @@ jobs:
           XINGMANG_OUTPUT_DIR: 'release-1.0'
         run: npm run build:win:ci
       - run: node scripts/verify-packaged-hardening.cjs release-1.0/win-unpacked
-      - run: node e2e/packaged-hardening-smoke.mjs "release-1.0/win-unpacked/星芒AI管理工具.exe"
+      - run: node e2e/packaged-hardening-smoke.mjs "release-1.0/win-unpacked/星芒AI管理工具.exe" --expected-ui=1.0
       - run: node e2e/asar-tamper-smoke.mjs release-1.0/win-unpacked
       - name: Upload smoke-test artifacts
         if: always()
@@ -670,6 +673,9 @@ jobs:
         # it overruns. This is the backstop for a hang that outlives even that.
         timeout-minutes: 6
         run: node e2e/window-close-smoke.mjs
+      - name: Verify 1.0 and classic tray switch and clean quit
+        timeout-minutes: 6
+        run: node e2e/ui-tray-switch-smoke.mjs
       - name: Verify the system settings bridge reaches the macOS renderer
         # Settings → Notifications only offers its per-kind switches once
         # window.xingmangPlatform answers; until now only Windows ran this.
@@ -683,6 +689,9 @@ jobs:
       - name: Walk every page of the real client
         timeout-minutes: 9
         run: node e2e/verify-app.mjs --out output/verify-app
+      - name: Verify the 1.0 UI shell and window controls
+        timeout-minutes: 6
+        run: node e2e/verify-app-1.0.mjs --out output/verify-app-1.0
       - name: Fail if the test run left files in the working tree
         # Windows path math evaluated on a POSIX host yields a backslash
         # relative name, which lands as a stray directory in the repository

@@ -1,12 +1,11 @@
-import os from 'node:os'
 import { ipcMain as electronIpcMain, type BrowserWindow, type IpcMainInvokeEvent, type WebFrameMain } from 'electron'
-import type { AccountWorkGate } from '../account-work-gate'
-import { redactCommandText } from '../command-runner'
+import { staleAccountMessage, type AccountWorkGate } from '../account-work-gate'
 import { isRecord } from '../input-guards'
 import { createTrustedIpcRegistrar } from '../ipc/trusted-handler'
+import { NewApiSessionChangedError } from '../new-api-client'
+import { RealmAccountError } from '../realm-account'
 import type { RuntimeLogStore } from '../runtime-log'
 import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
-import { redactHomeDirectory } from '../startup-log'
 import {
   uiBridgeEventChannels,
   uiBridgeInvokeChannels,
@@ -72,9 +71,64 @@ function resultSummary(result: unknown): { readonly ok?: boolean; readonly error
   return { ok: false, ...(errorCode ? { errorCode } : {}) }
 }
 
-function redactFailureReason(error: unknown): string {
-  const raw = error instanceof Error ? error.message : '操作失败'
-  return redactHomeDirectory(redactCommandText(raw || '操作失败'), os.homedir())
+function bridgeDomainOf(channel: UiBridgeInvokeChannel): 'account' | 'billing' | 'chat' | 'window' {
+  if (channel.startsWith('xingmang-ui:account.')) return 'account'
+  if (channel.startsWith('xingmang-ui:billing.')) return 'billing'
+  if (channel.startsWith('xingmang-ui:chat.')) return 'chat'
+  return 'window'
+}
+
+function isAccountSwitchedError(error: unknown): boolean {
+  if (error instanceof RealmAccountError && (error.code === 'BUSY' || error.code === 'STALE')) return true
+  if (error instanceof NewApiSessionChangedError) return true
+  if (!(error instanceof Error)) return false
+  return error.message === staleAccountMessage || error.message.includes('账号正在切换')
+}
+
+function bridgeFailure(
+  code: string,
+  customerMessage: string,
+): {
+  readonly ok: false
+  readonly error: {
+    readonly code: string
+    readonly customerMessage: string
+    readonly retryable: false
+    readonly actionHint: 'none'
+  }
+} {
+  return {
+    ok: false,
+    error: {
+      code,
+      customerMessage,
+      retryable: false,
+      actionHint: 'none',
+    },
+  }
+}
+
+function mapUiBridgeFailure(channel: UiBridgeInvokeChannel, error: unknown) {
+  const domain = bridgeDomainOf(channel)
+  if (error instanceof UiBridgeValidationError) {
+    if (domain === 'window' && channel !== uiBridgeInvokeChannels.windowReportReady) {
+      return bridgeFailure('UNAVAILABLE', '主窗口当前不可用')
+    }
+    return bridgeFailure('INVALID_INPUT', '请检查填写的内容。')
+  }
+  if (domain !== 'window' && isAccountSwitchedError(error)) {
+    return bridgeFailure('ACCOUNT_SWITCHED', '账号已变化，请在原账号中核对操作结果。')
+  }
+  if (domain === 'window') {
+    return bridgeFailure('UNAVAILABLE', '主窗口当前不可用')
+  }
+  if (domain === 'chat') {
+    return bridgeFailure('PROVIDER_RESPONSE_FAILED', '当前操作未能完成，请先查看对话状态。')
+  }
+  if (domain === 'billing') {
+    return bridgeFailure('SERVER_ERROR', '暂时无法确认结果，请先查看账户记录。')
+  }
+  return bridgeFailure('SERVER_ERROR', '操作未能完成，请稍后核对结果。')
 }
 
 function shouldDropStaleEvent(payload: unknown, currentRevision: number): boolean {
@@ -123,22 +177,30 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
       options.runtimeLog.log('warn', 'security', 'ui-bridge.denied', '已拒绝非受信任主窗口的 1.0 通道请求', { channel })
     },
     onSuccess: (channel, policy, _args, result, startedAt) => {
-      if (policy.log !== 'normal') return
+      const durationMs = Date.now() - startedAt
       const summary = resultSummary(result)
+      if (summary.ok === false) {
+        options.runtimeLog.log('warn', 'ipc', channel, '1.0 通道返回失败结果', {
+          durationMs,
+          ...(summary.errorCode ? { errorCode: summary.errorCode } : {}),
+        })
+        return
+      }
+      if (policy.log !== 'normal') return
       options.runtimeLog.log('info', 'ipc', channel, '1.0 通道调用完成', {
-        durationMs: Date.now() - startedAt,
+        durationMs,
         ...summary,
       })
     },
-    onFailure: (channel, policy, _args, error, startedAt) => {
+    onFailure: (channel, _policy, _args, error, startedAt) => {
       const durationMs = Date.now() - startedAt
-      if (policy.log === 'secret') {
-        const failureKind = error instanceof UiBridgeValidationError ? 'INVALID_INPUT' : 'FAILED'
-        options.runtimeLog.log('error', 'ipc', channel, '1.0 受保护通道调用失败', { durationMs, failureKind })
-        return
-      }
-      options.runtimeLog.log('error', 'ipc', channel, `1.0 通道调用失败：${redactFailureReason(error)}`, { durationMs })
+      const mapped = mapUiBridgeFailure(channel, error)
+      options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', {
+        durationMs,
+        errorCode: mapped.error.code,
+      })
     },
+    mapError: (channel, _policy, _args, error) => mapUiBridgeFailure(channel, error),
   })
 
   function handle<TInput>(

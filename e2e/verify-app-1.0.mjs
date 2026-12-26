@@ -75,7 +75,7 @@ const consoleErrors = []
 let application
 let mainWindow
 
-async function prepareSandbox() {
+async function prepareSandbox(theme = 'light') {
   const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-verify-app-1.0-'))
   const userHome = path.join(sandbox, 'home')
   const userData = path.join(sandbox, 'user-data')
@@ -85,13 +85,18 @@ async function prepareSandbox() {
   await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({
     version: 2,
     workspace,
-    theme: 'light',
+    theme,
     uiSkin: 'mist',
     closeBehavior: 'tray',
     checkUpdatesOnStartup: false,
     runDiagnosticsOnStartup: false,
     crashReportingNoticeShown: true,
     usageStatsNoticeShown: true,
+  }), 'utf8')
+  await fs.writeFile(path.join(userData, 'platform-settings.json'), JSON.stringify({
+    version: 1,
+    themePreference: theme,
+    highContrast: false,
   }), 'utf8')
   const { version } = JSON.parse(await fs.readFile(path.join(projectRoot, 'package.json'), 'utf8'))
   await fs.writeFile(path.join(userData, 'last-run-version.json'), JSON.stringify({ version: 1, lastRunVersion: version }), 'utf8')
@@ -157,10 +162,72 @@ async function shutdown(pid) {
   if (pid) releaseProcessIds([pid])
 }
 
+async function verifyDarkFirstRender() {
+  const darkPageErrors = []
+  const darkConsoleErrors = []
+  const darkSandbox = await prepareSandbox('dark')
+  let darkPid
+  try {
+    progress('launching 1.0 UI client in dark theme to verify first render')
+    const args = [fixturePath, `--user-data-dir=${darkSandbox.userData}`]
+    if (process.platform === 'linux' && process.getuid?.() === 0) args.push('--no-sandbox')
+    application = await withDeadline('dark Electron launch', stepBudgetMs, () => electron.launch({
+      cwd: projectRoot,
+      args,
+      env: darkSandbox.env,
+      timeout: stepBudgetMs,
+    }))
+    darkPid = application.process().pid
+    if (darkPid) trackProcessIds([darkPid])
+
+    mainWindow = await withDeadline('dark first window', stepBudgetMs, () => application.firstWindow({ timeout: stepBudgetMs }))
+    mainWindow.on('pageerror', (error) => darkPageErrors.push(error.message))
+    mainWindow.on('console', (message) => {
+      if (message.type() === 'error') darkConsoleErrors.push(message.text().slice(0, 500))
+    })
+
+    await withDeadline('dark window.xingmangUi ready', fixtureReadyTimeoutMs, () => (
+      mainWindow.waitForFunction(() => typeof window.xingmangUi === 'object' && window.xingmangUi !== null, null, { timeout: fixtureReadyTimeoutMs })
+    ))
+    assert.equal(new URL(mainWindow.url()).searchParams.get('theme'), 'dark')
+
+    const darkRoot = mainWindow.locator('.xm-app')
+    await withDeadline('dark root mounted', fixtureReadyTimeoutMs, () => (
+      darkRoot.waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+    ))
+    assert.equal(await withDeadline('dark theme attr', fixtureReadyTimeoutMs, () => darkRoot.getAttribute('data-theme')), 'dark')
+
+    await withDeadline('dark home heading visible', fixtureReadyTimeoutMs, () => (
+      mainWindow.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+    ))
+    await evaluateInMain('set dark initial size', ({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find((entry) => entry.webContents.getURL().startsWith('xingmang://app/'))
+      if (!win) return false
+      if (win.isMaximized()) win.unmaximize()
+      win.setSize(960, 640, false)
+      win.center()
+      return true
+    })
+    await settle(mainWindow)
+
+    progress('capturing 02-home-dark screenshot')
+    await withDeadline('screenshot 02-home-dark', stepBudgetMs, () => (
+      mainWindow.screenshot({ path: path.join(out, '02-home-dark.png'), animations: 'disabled' })
+    ))
+    assert.deepEqual(darkPageErrors, [], `深色首帧页面运行异常：${darkPageErrors.join('；')}`)
+    assert.deepEqual(darkConsoleErrors, [], `深色首帧控制台错误：${darkConsoleErrors.join('；')}`)
+  } finally {
+    await shutdown(darkPid)
+    application = undefined
+    mainWindow = undefined
+    await fs.rm(darkSandbox.sandbox, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
 async function main() {
   const startedAt = new Date().toISOString()
   await fs.mkdir(out, { recursive: true })
-  const sandbox = await prepareSandbox()
+  const sandbox = await prepareSandbox('light')
   let pid
 
   try {
@@ -280,9 +347,13 @@ async function main() {
     assert.deepEqual(consoleErrors, [], `控制台错误：${consoleErrors.join('；')}`)
   } finally {
     await shutdown(pid)
+    application = undefined
+    mainWindow = undefined
     await fs.copyFile(path.join(sandbox.userData, 'logs', 'runtime.jsonl'), path.join(out, 'runtime.jsonl')).catch(() => undefined)
     await fs.rm(sandbox.sandbox, { recursive: true, force: true }).catch(() => undefined)
   }
+
+  await verifyDarkFirstRender()
 
   const finishedAt = new Date().toISOString()
   await fs.writeFile(path.join(out, 'report.md'), [
@@ -291,7 +362,7 @@ async function main() {
     `- 开始：${startedAt}`,
     `- 结束：${finishedAt}`,
     `- 平台：${process.platform}`,
-    '- 检查项：`window.xingmang === undefined`、`window.xingmangUi` 就绪、首页展示「想做什么，交给星芒」、0 页面/控制台报错、自定义窗口按钮链路正常。',
+    '- 检查项：`window.xingmang === undefined`、`window.xingmangUi` 就绪、首页展示「想做什么，交给星芒」、深色首次启动即呈暗色（无浅色闪烁）、0 页面/控制台报错、自定义窗口按钮链路正常。',
     '',
   ].join('\n'), 'utf8')
   await fs.writeFile(path.join(out, 'steps.json'), `${JSON.stringify({ ok: true, startedAt, finishedAt, pageErrors, consoleErrors }, null, 2)}\n`, 'utf8')

@@ -271,6 +271,68 @@ describe('ui-services bootstrap host', () => {
     expect(switchedToClassic.trayUiSwitch).toEqual({ targetUi: '1.0', label: '切回 1.0 新界面' })
   })
 
+  it('restores or clears trial preference when relaunch is cancelled or throws (2691-7)', async () => {
+    const dir = await makeTempUserDataDir()
+    const canceledDir = await makeTempUserDataDir()
+    const fakeAccountClient = createFakeAccountClient()
+    const makeOptions = (userDataDirectory: string, relaunchApp: () => Promise<boolean>) => ({
+      uiShell: resolveUiShellSelection({
+        isPackaged: true,
+        metadata: { xingmangUi: '1.0', xingmangLocalBuild: true },
+        userDataDirectory,
+        appRootDirectory: 'C:\\app',
+        mainDirectory: 'C:\\app\\dist-electron',
+      }),
+      userDataDirectory,
+      urlPolicy: { rendererRoot: path.join(userDataDirectory, 'dist'), packagedBaseUrl: 'xingmang://app/' },
+      runtimeLog: { log: vi.fn(), exception: vi.fn() },
+      mainWindow: () => null,
+      readTheme: () => 'light' as const,
+      platform: 'win32' as const,
+      accountClient: fakeAccountClient,
+      assertReady: vi.fn(),
+      accountWork: createAccountWorkGate({ assertReady: () => {}, revision: () => 1 }),
+      accountSessionReady: Promise.resolve(),
+      paymentWindow: { open: vi.fn(), openUrl: vi.fn(), close: vi.fn(), isOpen: () => false },
+      onAccountBalance: vi.fn(),
+      onRendererActivity: vi.fn(),
+      relaunchApp,
+      billingAdapterFactory: () => ({
+        service: { subscribe: vi.fn(() => () => {}) } as never,
+        onPaymentTerminal: vi.fn(),
+        onSessionChanged: vi.fn(),
+        suspendPayment: vi.fn(),
+        resumePayment: vi.fn(),
+        startBalanceRefresh: vi.fn(),
+        setForeground: vi.fn(),
+        onOnline: vi.fn(),
+        onAccountUsageChanged: vi.fn(),
+        dispose: vi.fn(),
+      }) as never,
+      registerBridge: () => () => undefined,
+    })
+
+    // 无旧偏好时重开返回 false -> 清除刚写入的偏好，下次启动不意外切换
+    const hostFresh = createUiServicesHost(makeOptions(canceledDir, async () => false))
+    expect(await hostFresh.switchTrialUi()).toBe(false)
+    expect(readUiTrialPreferenceSync(canceledDir)).toBeNull()
+    hostFresh.dispose()
+
+    // 原先有 '1.0' 偏好，点击切回经典但重开被取消或抛错 -> 回滚为 '1.0'
+    await writeUiTrialPreference(dir, '1.0')
+    const hostCanceled = createUiServicesHost(makeOptions(dir, async () => false))
+    expect(await hostCanceled.switchTrialUi()).toBe(false)
+    expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+    hostCanceled.dispose()
+
+    const hostFailed = createUiServicesHost(makeOptions(dir, async () => {
+      throw new Error('relaunch blocked')
+    }))
+    await expect(hostFailed.switchTrialUi()).rejects.toThrow('relaunch blocked')
+    expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+    hostFailed.dispose()
+  })
+
   it('returns UNSUPPORTED for every placeholder account and chat service method', async () => {
     const account = createUnsupportedAccountService()
     const chat = createUnsupportedChatService()

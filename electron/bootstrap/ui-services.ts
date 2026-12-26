@@ -23,7 +23,7 @@ import type {
   UiWindowService,
   UiWindowState,
 } from '../ui-bridge/contract'
-import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
+import { clearUiTrialPreference, readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
 
 export interface ResolveUiShellSelectionInput {
   readonly isPackaged: boolean
@@ -253,10 +253,30 @@ export function createUnsupportedChatService(): ChatDomainService {
 export function createUiServicesHost(options: UiServicesHostOptions): UiServicesHost {
   const { uiShell } = options
 
+  async function restoreTrialPreference(previous: PackageUi | null): Promise<void> {
+    if (previous === null) {
+      await clearUiTrialPreference(options.userDataDirectory)
+      return
+    }
+    await writeUiTrialPreference(options.userDataDirectory, previous)
+  }
+
   async function switchTrialUi(): Promise<boolean> {
     if (!uiShell.trayUiSwitch) return false
+    const previous = readUiTrialPreferenceSync(options.userDataDirectory)
     await writeUiTrialPreference(options.userDataDirectory, uiShell.trayUiSwitch.targetUi)
-    return await options.relaunchApp()
+    let relaunched = false
+    try {
+      relaunched = await options.relaunchApp()
+    } catch (error) {
+      await restoreTrialPreference(previous).catch(() => undefined)
+      throw error
+    }
+    if (!relaunched) {
+      await restoreTrialPreference(previous)
+      return false
+    }
+    return true
   }
 
   if (uiShell.activeUi !== '1.0') {

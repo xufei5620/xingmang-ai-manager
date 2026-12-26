@@ -674,16 +674,17 @@ const rendererReleaseLogMessages: Record<RendererReleaseLogEvent, string> = {
 // recovered：界面进程中断后自动重新加载的这一次，值是退出原因（已过 rendererRecoveryReason）。
 // 界面读到就回到中断前那一页并说一句，读完从地址里去掉（renderer-v2 features/app/renderer-recovery.ts）。
 function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, uiShell: UiShellSelection): string {
+  const initial = resolveInitialWindowAppearance(theme)
   if (uiShell.activeUi === '1.0') {
     const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
     const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
+    url.searchParams.set('theme', initial.theme)
     return url.toString()
   }
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
   const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
-  const initial = resolveInitialWindowAppearance(theme)
   url.searchParams.set('theme', initial.theme)
   if (initial.highContrast) url.searchParams.set('hc', '1')
   if (initial.largeText) url.searchParams.set('largeText', '1')
@@ -1317,6 +1318,11 @@ if (!hasSingleInstanceLock) {
       userDataDirectory: managerDataDirectory,
       appRootDirectory: path.join(__dirname, '..'),
       mainDirectory: __dirname,
+    })
+    runtimeLog.log('info', 'main', 'ui.shell.selected', uiShell.activeUi === '1.0' ? '本次启动使用 1.0 新界面' : '本次启动使用经典界面', {
+      activeUi: uiShell.activeUi,
+      packagedUi: uiShell.packagedUi,
+      trialSwitchAllowed: uiShell.trialSwitchAllowed,
     })
     if (uiShell.activeUi === '1.0') setWindowChrome(v1WindowChrome)
     const urlPolicy = applicationUrlPolicy(uiShell)
@@ -3944,7 +3950,7 @@ if (!hasSingleInstanceLock) {
       runtimeLog.log('info', 'window', 'relaunch.requested', '用户要求重开软件')
       const result = await lifecycle.requestQuit()
       if (result !== 'quit-requested') relaunchRequested = false
-      return result === 'quit-requested'
+      return result === 'quit-requested' && relaunchRequested
     }
     // 运行中没人接住的异常：不让 Electron 弹那个英文框、带着坏状态接着跑，而是记一笔、
     // 收拾好加速和聊天记录后退出，10 分钟内头一次就自动重开（见 unexpected-exit.ts）。

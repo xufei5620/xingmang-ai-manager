@@ -51,7 +51,7 @@ export type UiBridgeValidator = (args: readonly unknown[]) => unknown
 
 const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$/
 const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,63}$/i
-const MODEL_ID_PATTERN = /^[a-zA-Z0-9._:@+-]+(?:\/[a-zA-Z0-9._:@+-]+){0,3}$/
+const MODEL_ID_PATTERN = /^[a-zA-Z0-9._:@+[\]-]+(?:\/[a-zA-Z0-9._:@+[\]-]+){0,3}$/
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
 
 const BILLING_PREFERENCES = new Set<SubscriptionBillingPreference>([
@@ -156,6 +156,12 @@ function requireModelId(value: unknown): string {
 function requireSingleLineId(value: unknown, label: string, maximum = 128): string {
   const trimmed = requireNonEmptyString(value, label, maximum)
   if (CONTROL_CHAR_PATTERN.test(trimmed) || trimmed.includes('..')) fail(`${label}格式无效`)
+  return trimmed
+}
+
+function requireDisplayLabel(value: unknown, label: string, maximum = 256): string {
+  const trimmed = requireNonEmptyString(value, label, maximum)
+  if (CONTROL_CHAR_PATTERN.test(trimmed)) fail(`${label}格式无效`)
   return trimmed
 }
 
@@ -466,7 +472,7 @@ function parseStagedAttachmentDraft(value: unknown): ChatStagedAttachmentDraft {
   const obj = requirePlainObject(value, ['name', 'kind', 'mimeType', 'sizeBytes'], '附件草稿参数')
   const mimeType = obj.mimeType === undefined ? undefined : requireSingleLineId(obj.mimeType, '媒体类型', 128)
   return {
-    name: requireSingleLineId(obj.name, '附件名称', 256),
+    name: requireDisplayLabel(obj.name, '附件名称', 256),
     kind: requireEnumValue(obj.kind, CHAT_ATTACHMENT_KINDS, '附件类型'),
     ...(mimeType !== undefined ? { mimeType } : {}),
     sizeBytes: requireSafeIntInRange(obj.sizeBytes, '附件大小', 0, 512 * 1024 * 1024),
@@ -478,7 +484,7 @@ function validateSelectAttachments(args: readonly unknown[]): ChatSelectAttachme
   if (raw === undefined) return undefined
   const obj = requirePlainObject(
     raw,
-    ['source', 'conversationId', 'providerId', 'modelId', 'existingAttachmentIds', 'allowedKinds', 'items', 'simulateCancel'],
+    ['source', 'conversationId', 'providerId', 'modelId', 'existingAttachmentIds', 'allowedKinds', 'items'],
     '附件选择参数',
   )
   const source = obj.source === undefined ? undefined : requireEnumValue(obj.source, CHAT_ATTACHMENT_SOURCES, '附件来源')
@@ -499,7 +505,6 @@ function validateSelectAttachments(args: readonly unknown[]): ChatSelectAttachme
       items.push(parseStagedAttachmentDraft(obj.items[index]))
     }
   }
-  const simulateCancel = optionalBoolean(obj.simulateCancel, '取消标志')
   return {
     ...(source !== undefined ? { source } : {}),
     ...(conversationId !== undefined ? { conversationId } : {}),
@@ -508,7 +513,6 @@ function validateSelectAttachments(args: readonly unknown[]): ChatSelectAttachme
     ...(existingAttachmentIds !== undefined ? { existingAttachmentIds } : {}),
     ...(allowedKinds !== undefined ? { allowedKinds } : {}),
     ...(items !== undefined ? { items } : {}),
-    ...(simulateCancel !== undefined ? { simulateCancel } : {}),
   }
 }
 
@@ -524,17 +528,9 @@ function validateRemoveAttachment(args: readonly unknown[]): ChatRemoveAttachmen
 function validateSelectProjectFolder(args: readonly unknown[]): ChatSelectProjectFolderInput | undefined {
   const raw = optionalSingleArg(args)
   if (raw === undefined) return undefined
-  const obj = requirePlainObject(raw, ['conversationId', 'simulatedDisplayName', 'simulateCancel'], '项目目录选择参数')
+  const obj = requirePlainObject(raw, ['conversationId'], '项目目录选择参数')
   const conversationId = obj.conversationId === undefined ? undefined : requireIdentifier(obj.conversationId, '对话标识')
-  const simulatedDisplayName = obj.simulatedDisplayName === undefined
-    ? undefined
-    : requireSingleLineId(obj.simulatedDisplayName, '目录展示名称', 256)
-  const simulateCancel = optionalBoolean(obj.simulateCancel, '取消标志')
-  return {
-    ...(conversationId !== undefined ? { conversationId } : {}),
-    ...(simulatedDisplayName !== undefined ? { simulatedDisplayName } : {}),
-    ...(simulateCancel !== undefined ? { simulateCancel } : {}),
-  }
+  return conversationId !== undefined ? { conversationId } : {}
 }
 
 function validateListConversations(args: readonly unknown[]): {
@@ -581,7 +577,7 @@ function validateCreateConversation(args: readonly unknown[]): ChatCreateConvers
   const fastMode = optionalBoolean(obj.fastMode, '快速档')
   const projectLabel = obj.projectLabel === undefined || obj.projectLabel === null
     ? obj.projectLabel
-    : requireSingleLineId(obj.projectLabel, '项目标签', 256)
+    : requireDisplayLabel(obj.projectLabel, '项目标签', 256)
   const projectFolderId = obj.projectFolderId === undefined || obj.projectFolderId === null
     ? obj.projectFolderId
     : requireIdentifier(obj.projectFolderId, '项目目录标识')
@@ -633,7 +629,7 @@ function parseMessageAttachmentInput(value: unknown): ChatMessageAttachmentInput
   const mimeType = obj.mimeType === undefined ? undefined : requireSingleLineId(obj.mimeType, '媒体类型', 128)
   return {
     attachmentId: requireIdentifier(obj.attachmentId, '附件标识'),
-    name: requireSingleLineId(obj.name, '附件名称', 256),
+    name: requireDisplayLabel(obj.name, '附件名称', 256),
     kind: requireEnumValue(obj.kind, CHAT_ATTACHMENT_KINDS, '附件类型'),
     ...(mimeType !== undefined ? { mimeType } : {}),
     sizeBytes: requireSafeIntInRange(obj.sizeBytes, '附件大小', 0, 512 * 1024 * 1024),

@@ -29,6 +29,7 @@ export interface TrustedIpcRegistrarOptions<Channel extends string, Policy> {
   onDenied?: (channel: Channel, event: IpcMainInvokeEvent) => void
   onSuccess?: (channel: Channel, policy: Policy, args: readonly unknown[], result: unknown, startedAt: number) => void
   onFailure?: (channel: Channel, policy: Policy, args: readonly unknown[], error: unknown, startedAt: number) => void
+  mapError?: (channel: Channel, policy: Policy, args: readonly unknown[], error: unknown, startedAt: number) => unknown
 }
 
 export interface TrustedIpcRegistrar<Channel extends string> {
@@ -85,6 +86,7 @@ export function createTrustedIpcRegistrar<Channel extends string, Policy>(
             return value
           }, (error: unknown) => {
             options.onFailure?.(channel, policy, args, error, startedAt)
+            if (options.mapError) return options.mapError(channel, policy, args, error, startedAt)
             throw error
           })
         }
@@ -92,6 +94,7 @@ export function createTrustedIpcRegistrar<Channel extends string, Policy>(
         return result
       } catch (error) {
         options.onFailure?.(channel, policy, args, error, startedAt)
+        if (options.mapError) return options.mapError(channel, policy, args, error, startedAt)
         throw error
       }
     })

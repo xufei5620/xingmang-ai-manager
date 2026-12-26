@@ -561,4 +561,35 @@ describe('panels 1.0 host entry', () => {
     expect(resetChatState.providers).toEqual([])
     disposeResetChat()
   })
+
+  it('applies dark theme and maximized state immediately from window.getState while balance never resolves', async () => {
+    const reportReady = vi.fn(async () => uiOk({ recorded: true as const }))
+    const bridge = {
+      window: {
+        getState: async () => uiOk({ platform: 'windows' as const, maximized: true, theme: 'dark' as const }),
+        reportReady,
+        subscribe: () => () => undefined,
+      },
+      account: { getSession: () => unsupportedResult(), subscribe: () => () => undefined },
+      billing: { getBalance: () => new Promise<never>(() => undefined), subscribe: () => () => undefined },
+      chat: { listProviders: () => unsupportedResult(), subscribe: () => () => undefined },
+    } as unknown as XingmangUiBridgeApi
+
+    let state = createInitialHostState('?theme=light')
+    const dispose = mountHostSession(bridge, {
+      updateState(updater) {
+        state = updater(state)
+      },
+      scheduleReadyFrame(cb) {
+        cb()
+        return () => undefined
+      },
+    })
+
+    await flushMicrotasks()
+    expect(state.theme).toBe('dark')
+    expect(state.maximized).toBe(true)
+    expect(reportReady).not.toHaveBeenCalled()
+    dispose()
+  })
 })
