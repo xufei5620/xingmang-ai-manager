@@ -1,0 +1,116 @@
+import { describe, expect, it } from 'vitest'
+import type { FirstRunInstallState, FirstRunPendingSendSnapshot } from '../../../core/first-run-contract'
+import { advanceBird, aimBird, hiddenBird, jumpHeight, resolveBirdMood, resolveBirdOffset } from './bird-motion'
+import { countBirds, describeInstall, formatGigabytes, readInstallView } from './install-copy'
+import { mergePendingAttachments, mergePendingText, readPendingMessage } from './pending-send'
+import type { InstallFailure, InstallView } from './types'
+
+function installState(patch: Partial<FirstRunInstallState>): FirstRunInstallState {
+  return {
+    providerId: 'dsh', phase: 'installing-tool', failureKind: null, requiresElevationConfirmation: false, elevationPrompt: null,
+    restartRequired: false, retryable: false, actionHint: 'none', customerMessage: '', updatedAt: '2026-12-26T00:00:00.000Z', ...patch,
+  }
+}
+
+function pendingSend(patch: Partial<FirstRunPendingSendSnapshot>): FirstRunPendingSendSnapshot {
+  return {
+    pendingSendId: 'p1', phase: 'queued-for-install', dispatchedConversationId: null, dispatchedTurnId: null, canEdit: true, canWithdraw: true,
+    canRetryInstall: false, canRetryDispatch: false, failureCode: null, failureMessage: null, actionHint: 'none', restoreToComposer: false, customerMessage: '',
+    draft: { providerId: 'dsh', billingSourceKind: 'api', text: '生成周报', attachmentIds: ['a'], skillIds: [], folderId: null, modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null },
+    ...patch,
+  } as FirstRunPendingSendSnapshot
+}
+
+describe('reading the install state', () => {
+  it('shows a percentage only when the main process really has one', () => {
+    expect(readInstallView(installState({}), false)).toEqual({ status: 'installing', stage: 'download', percent: null })
+    expect(readInstallView(installState({ progressPercent: Number.NaN }), false)).toMatchObject({ percent: null })
+    expect(readInstallView(installState({ progressPercent: 36 }), false)).toEqual({ status: 'installing', stage: 'download', percent: 36 })
+    expect(readInstallView(installState({ progressPercent: 180 }), false)).toEqual({ status: 'installing', stage: 'install', percent: 100 })
+  })
+
+  it('says nothing while idle, unless the tool the customer chose was uninstalled', () => {
+    expect(readInstallView(installState({ phase: 'idle' }), false)).toBeUndefined()
+    expect(readInstallView(installState({ phase: 'idle' }), true)).toEqual({ status: 'missing' })
+  })
+
+  it('tells apart asking for permission and waiting for the system window', () => {
+    expect(readInstallView(installState({ phase: 'waiting-elevation', requiresElevationConfirmation: true }), false)).toEqual({ status: 'needs-authorization' })
+    expect(readInstallView(installState({ phase: 'waiting-elevation' }), false)).toEqual({ status: 'authorizing' })
+  })
+
+  it('rounds the needed space up and the free space down', () => {
+    const gigabyte = 1024 ** 3
+    expect(formatGigabytes(1.01 * gigabyte, 'up')).toBe('1.1 GB')
+    expect(formatGigabytes(0.49 * gigabyte, 'down')).toBe('0.4 GB')
+    const view = readInstallView(installState({ phase: 'failed', failureKind: 'disk-space', diskSpace: { requiredBytes: 1.2 * gigabyte, availableBytes: 0.44 * gigabyte, volumeLabel: 'C 盘' } }), false)
+    expect(view).toMatchObject({ failure: 'disk', disk: { volume: 'C 盘', required: '1.2 GB', available: '0.4 GB' } })
+  })
+})
+
+describe('install wording', () => {
+  const failures: InstallFailure[] = ['network', 'blocked', 'disk', 'authorization', 'damaged', 'unknown']
+  const views: InstallView[] = [
+    { status: 'missing' }, { status: 'queued' }, { status: 'installing', stage: 'runtime', percent: null }, { status: 'needs-authorization' },
+    { status: 'authorizing' }, { status: 'restart' }, { status: 'ready' }, ...failures.map((failure) => ({ status: 'failed', failure, percent: null }) as const),
+  ]
+
+  it('never names Windows on other systems', () => {
+    for (const view of views) {
+      expect(JSON.stringify(describeInstall(view, 'DeepSeek', 'macos'))).not.toContain('Windows')
+      expect(JSON.stringify(describeInstall(view, 'DeepSeek', 'linux'))).not.toContain('Windows')
+    }
+    expect(describeInstall({ status: 'authorizing' }, 'DeepSeek', 'windows').title).toBe('等待 Windows 授权')
+  })
+
+  it('gives every failure a way to go on', () => {
+    for (const failure of failures) expect(describeInstall({ status: 'failed', failure, percent: null }, 'DeepSeek', 'windows').actions[0]?.id).toBe('install')
+  })
+
+  it('names the disk only when it is known', () => {
+    expect(describeInstall({ status: 'failed', failure: 'disk', percent: null, disk: { volume: 'C 盘', required: '1.2 GB', available: '0.4 GB' } }, 'DeepSeek', 'windows')).toMatchObject({ title: 'C 盘空间不足', detail: '需要 1.2 GB，剩余 0.4 GB。' })
+    expect(describeInstall({ status: 'failed', failure: 'disk', percent: null }, 'DeepSeek', 'windows').title).toBe('磁盘空间不足')
+    expect(describeInstall({ status: 'failed', failure: 'disk', percent: null, disk: { volume: 'Data', required: '1.2 GB', available: '0.4 GB' } }, 'DeepSeek', 'macos').title).toBe('Data 空间不足')
+  })
+})
+
+describe('birds', () => {
+  it('brings out one more bird at every quarter and all of them when ready', () => {
+    expect([0, 24, 25, 50, 75, 100].map((percent) => countBirds({ status: 'installing', stage: 'download', percent }))).toEqual([1, 1, 2, 3, 4, 4])
+    expect(countBirds({ status: 'ready' })).toBe(4)
+    expect(countBirds({ status: 'missing' })).toBe(0)
+  })
+
+  it('ducks when something failed and jumps only when it is done', () => {
+    expect(resolveBirdOffset(true, resolveBirdMood({ status: 'failed', failure: 'network', percent: 38 }))).toBe(16)
+    expect(jumpHeight('calm', 0.3, 0)).toBe(0)
+    expect(jumpHeight('cheer', 0.3, 0)).toBeGreaterThan(0)
+    expect(jumpHeight('cheer', 2, 0)).toBe(0)
+  })
+
+  it('goes straight to its place when motion is reduced', () => {
+    const aim = { ...aimBird({ x: 0, y: 0 }, { x: 300, y: 0 }, 'calm'), offset: 0 }
+    expect(advanceBird(hiddenBird(), aim, true, true)).toEqual(aim)
+    expect(advanceBird(hiddenBird(), aim, true, false).offset).toBeCloseTo(79.2)
+  })
+})
+
+describe('the one waiting message', () => {
+  it('adds a follow-up to the same message instead of making a second one', () => {
+    expect(mergePendingText('生成周报 ', ' 销售额按商品分类 ')).toBe('生成周报\n销售额按商品分类')
+    expect(mergePendingText('生成周报', '   ')).toBe('生成周报')
+    expect(mergePendingAttachments(['a', 'b'], ['b', 'c'])).toEqual(['a', 'b', 'c'])
+  })
+
+  it('stops showing once it was sent, withdrawn, or belongs to another account', () => {
+    for (const phase of ['none', 'dispatched', 'withdrawn', 'discarded-on-account-change'] as const) expect(readPendingMessage(pendingSend({ phase }), [])).toBeUndefined()
+  })
+
+  it('asks for a recharge only when the site said the balance ran out', () => {
+    const files = [{ id: 'a', name: '订单.xlsx' }, { id: 'b', name: '别的.xlsx' }]
+    expect(readPendingMessage(pendingSend({}), files)).toEqual({ text: '生成周报', attachments: [files[0]] })
+    expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', actionHint: 'topup' }), files)?.failure).toBe('balance')
+    expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'NETWORK_ERROR' }), files)?.failure).toBe('network')
+    expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'SOMETHING_NEW' }), files)?.failure).toBe('service')
+  })
+})
