@@ -28,6 +28,7 @@ export const mailState: MailAppState = {
   runningReportId: null,
   nextRunAt: new Date(2026, 11, 25, 8, 0).toISOString(),
   sessionOnly: false,
+  reminders: [],
 }
 
 function mail(change: Pick<MailItem, 'mailId' | 'senderName' | 'subject'> & Partial<MailItem>): MailItem {

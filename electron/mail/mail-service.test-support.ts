@@ -2,11 +2,11 @@ import type { AiChatMessage } from '../ai-chat-protocol'
 import type { UnattendedRateLimiter } from '../automations/unattended-rate-limiter'
 import { realmOwnerKey } from '../realm-account'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
-import type { MailAiFamily, MailEvent, MailProviderId, MailReport } from '../ui-bridge/core/mail-contract'
+import type { MailAiFamily, MailEvent, MailProviderId, MailReminder, MailReport } from '../ui-bridge/core/mail-contract'
 import { createFakeMailbox, type FakeMail, type FakeMailbox } from './mailbox-server.test-support'
 import type { MailModelClient } from './mail-ai'
 import { parseMailProfile, parseMailReminders, parseMailReport } from './mail-records'
-import { createMailService, type MailReminderNotice, type MailService } from './mail-service'
+import { createMailService, type MailService } from './mail-service'
 import { MailStoreError, type MailStore } from './mail-store'
 
 export type FakeRequestKind = 'digest' | 'draft' | 'translate'
@@ -149,7 +149,7 @@ export interface MailBench {
   readonly disk: FakeDisk
   readonly servers: Record<MailProviderId, FakeMailbox>
   readonly events: MailEvent[]
-  readonly notices: MailReminderNotice[]
+  readonly notices: Pick<MailReminder, 'reminderId' | 'dueDate'>[]
   readonly errors: unknown[]
   readonly opened: string[]
   readonly acquired: number[]
@@ -192,7 +192,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
   const servers = Object.fromEntries((['qq', 'netease', 'icloud', 'gmail'] as const).map((id) => [id, options.servers?.[id] ?? createFakeMailbox({ mails: [], credential })])) as Record<MailProviderId, FakeMailbox>
   const timers = new Set<FakeTimer>()
   const events: MailEvent[] = []
-  const notices: MailReminderNotice[] = []
+  const notices: Pick<MailReminder, 'reminderId' | 'dueDate'>[] = []
   const errors: unknown[] = []
   const opened: string[] = []
   const acquired: number[] = []
@@ -261,7 +261,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
     createStore: (owner, isCurrent) => createDiskStore(disk, realmOwnerKey(owner), isCurrent),
     model, limiter, setTimer, startDelay: () => 0,
     now: () => bench.clock,
-    readFeatureOff: () => bench.featureOff,
+    readFeatureOff: () => Promise.resolve(bench.featureOff),
     openUrl(url) {
       opened.push(url)
       return Promise.resolve(true)

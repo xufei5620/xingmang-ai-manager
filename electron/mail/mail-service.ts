@@ -6,7 +6,7 @@ import { realmOwnerKey, type RealmAccountOwner } from '../realm-account'
 import { uiErr, uiOk, type UiAccountLease, type UiActionHint, type UiResult } from '../ui-bridge/core/common'
 import {
   MAIL_LIMITS, type MailAiFamily, type MailAiOption, type MailAppState, type MailboxSummary, type MailChange, type MailDomainService, type MailErrorCode, type MailEvent, type MailFrequentSender, type MailPrivacyCategory,
-  type MailProviderId, type MailRef, type MailReplyDraft, type MailReport, type MailRunPhase, type MailSettings, type MailSettingsChange, type MailTranslation,
+  type MailProviderId, type MailRef, type MailReminder, type MailReplyDraft, type MailReport, type MailRunPhase, type MailSettings, type MailSettingsChange, type MailTranslation,
 } from '../ui-bridge/core/mail-contract'
 import { MailConnectionError, type OpenMailSocket } from './imap-session'
 import { buildDigestMessages, buildDraftMessages, buildTranslationMessages, readDigestAnswer, readDraftAnswer, readModelFailure, readTranslationAnswer, type MailModelClient, type MailModelFailure } from './mail-ai'
@@ -22,12 +22,6 @@ import { MailStoreError, type MailStore } from './mail-store'
 import { normalizeSpace, splitMailParagraphs } from './mail-text'
 import { mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential, resolveMailHost } from './providers'
 
-export interface MailReminderNotice {
-  readonly summary: string
-  readonly dueDate: string
-  readonly mail: MailRef | null
-}
-
 export interface MailServiceOptions {
   readonly createStore: (owner: RealmAccountOwner, isCurrent: () => boolean) => MailStore
   readonly model: MailModelClient
@@ -35,10 +29,11 @@ export interface MailServiceOptions {
   readonly limiter: UnattendedRateLimiter
   readonly now: () => Date
   readonly setTimer: (callback: () => void, delayMs: number) => () => void
-  /** 服务端把这个功能关了时给一句客户看得懂的话，没关是 null。 */
-  readonly readFeatureOff: () => string | null
+  /** 服务端把这个功能关了时给一句客户看得懂的话，没关是 null。刚打开软件时要等开关读回来。 */
+  readonly readFeatureOff: () => string | null | Promise<string | null>
   readonly openUrl: (url: string) => Promise<boolean>
-  readonly notifyReminder: (notice: MailReminderNotice) => void
+  /** 只说有一封信快到期了，不给内容：系统通知会在锁屏上显示，系统自己也会存一份没加密的。 */
+  readonly notifyReminder: (reminder: Pick<MailReminder, 'reminderId' | 'dueDate'>) => void
   readonly onError: (error: unknown) => void
   /** 只给封数和状态。发件人、标题、地址都不许传进来（I13）。 */
   readonly onRunFinished?: (counts: Readonly<Record<string, number | string>>) => void
@@ -52,6 +47,8 @@ export interface MailService extends MailDomainService {
   /** 网络恢复、电脑唤醒：马上核对一遍时间，没收成的再收一次。 */
   wake(): void
   countRunning(): number
+  /** 现在停下来，钱可能已经扣了。 */
+  mayHaveCharged(): boolean
   dispose(): Promise<void>
 }
 
@@ -71,6 +68,7 @@ interface Session {
   profile: StoredProfile
   readonly reports: Map<string, StoredReport>
   reminders: readonly StoredReminder[]
+  reminded: readonly MailReminder[]
   loading: Promise<void> | null
   isLoaded: boolean
   isClosing: boolean
@@ -229,6 +227,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       enabled: profile.enabled,
       nextRunAt: profile.enabled && profile.after !== null ? nextRunAt(readSchedule(profile), profile.after, now()) : null,
       sessionOnly: session.store.sessionOnly,
+      reminders: session.reminded,
     }
   }
 
@@ -355,7 +354,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const ownerKey = realmOwnerKey(owner)
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session),
-      profile: defaultMailProfile, reports: new Map(), reminders: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
+      profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
       mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY,
     }
     current = session
@@ -417,8 +416,9 @@ export function createMailService(options: MailServiceOptions): MailService {
     }
   }
 
-  function requireFeature(): void {
-    const off = options.readFeatureOff()
+  async function requireFeature(session: Session): Promise<void> {
+    const off = await options.readFeatureOff()
+    requireCurrent(session)
     if (off !== null) throw new MailFailure('FEATURE_OFF', off)
   }
 
@@ -686,7 +686,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const session = current
     if (session?.taskId !== taskId || session.isClosing) return 'retry'
     // 关着的时候不领号：恢复以后当天的还能补上。
-    if (options.readFeatureOff() !== null) return 'retry'
+    if (await options.readFeatureOff() !== null) return 'retry'
     const isClaimed = await change(session, async () => {
       const { before: _before, ...profile } = session.profile
       // 客户刚好改了时间或关掉了，以新的为准。
@@ -694,17 +694,18 @@ export function createMailService(options: MailServiceOptions): MailService {
       await writeProfile(session, { ...profile, after: slot, owed: scheduledFor.toISOString() })
       return true
     })
-    if (isClaimed) retryOwed(session)
+    if (isClaimed) await retryOwed(session)
     return 'claimed'
   }
 
   /** 领了号还没收到信的那一次。只有收信会重来，跟模型没关系，不会重复扣费。 */
-  function retryOwed(session: Session): void {
+  async function retryOwed(session: Session): Promise<void> {
+    if (session.profile.owed === null || await options.readFeatureOff() !== null) return
     const { owed, enabled, mailboxes } = session.profile
-    if (owed === null || !enabled || mailboxes.length === 0 || session.run || session.isClosing || options.readFeatureOff() !== null) return
+    if (owed === null || !enabled || mailboxes.length === 0 || session.run || session.isClosing || current !== session) return
     const waited = now().getTime() - Date.parse(owed)
     if (waited > DAY_MS || waited < -DAY_MS) {
-      changeProfile(session, (profile) => ({ ...profile, owed: null })).catch(onError)
+      await changeProfile(session, (profile) => ({ ...profile, owed: null }))
       return
     }
     startRun(session, true, waited > LATE_AFTER_MS)
@@ -723,10 +724,14 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   function tick(session: Session): void {
     if (session.isClosing) return
-    if (options.readFeatureOff() !== null) session.run?.controller.abort()
-    else if (now().getTime() - session.lastAttemptAt >= RETRY_AFTER_MS) retryOwed(session)
+    stopWhenOff(session).catch(onError)
+    if (now().getTime() - session.lastAttemptAt >= RETRY_AFTER_MS) retryOwed(session).catch(onError)
     remind(session).catch(onError)
     pruneReports(session).catch(onError)
+  }
+
+  async function stopWhenOff(session: Session): Promise<void> {
+    if (session.run && await options.readFeatureOff() !== null) session.run?.controller.abort()
   }
 
   async function pruneReports(session: Session): Promise<void> {
@@ -754,11 +759,12 @@ export function createMailService(options: MailServiceOptions): MailService {
       return found
     })
     for (const { mailId, dueDate, summary } of due) {
-      if ((parseDayText(dueDate) ?? 0) < today) continue
+      if ((parseDayText(dueDate) ?? 0) < today || session.isClosing) continue
       const report = sortReports(session.reports.values()).find(({ mails }) => mails.some((mail) => mail.mailId === mailId))
-      const notice: MailReminderNotice = { summary, dueDate, mail: report ? { reportId: report.reportId, mailId } : null }
-      emit(session, { type: 'reminder', sessionRevision: session.lease.sessionRevision, ...notice })
-      options.notifyReminder(notice)
+      const reminder: MailReminder = { reminderId: mailId, summary, dueDate, mail: report ? { reportId: report.reportId, mailId } : null }
+      session.reminded = [...session.reminded, reminder].slice(-20)
+      emit(session, { type: 'reminder', sessionRevision: session.lease.sessionRevision, reminder })
+      options.notifyReminder({ reminderId: mailId, dueDate })
       if (report) emitReport(session, report.reportId)
     }
   }
@@ -793,7 +799,7 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   async function sendRequest<T>(session: Session, { mail, key, messages, read, store }: MailRequest<T>): Promise<T> {
     const { mailId, mailboxId } = mail
-    requireFeature()
+    await requireFeature(session)
     if (mail.pendingRequests.includes(key)) {
       // 上次发出去以后软件就退出了，客户还不知道可能扣过费。先说清楚，再点才发。
       await forgetRequest(session, mailId, key)
@@ -876,7 +882,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   async function connect(session: Session, providerId: MailProviderId, typedAddress: string, typedCredential: string, mailboxId: string | undefined): Promise<MailboxSummary> {
-    requireFeature()
+    await requireFeature(session)
     const address = normalizeMailAddress(typedAddress)
     const credential = normalizeMailCredential(providerId, typedCredential)
     const { name } = mailProviders[providerId]
@@ -948,6 +954,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         }
       }
       await writeReminders(session, isLast ? [] : session.reminders.filter((reminder) => reminder.mailboxId !== mailboxId))
+      session.reminded = []
       // 授权码放在最后删：前面哪一步没删成，邮箱还列着，客户可以再点一次。
       const { before: _before, ...rest } = session.profile
       await writeProfile(session, isLast ? { ...rest, mailboxes: [], enabled: false, after: null, owed: null } : { ...session.profile, mailboxes: others })
@@ -1027,7 +1034,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       return listSenders(session)
     }),
     acceptAndStart: ({ clientRequestId }) => answer(async (session) => {
-      requireFeature()
+      await requireFeature(session)
       const family = resolveFamily(session)
       if (session.profile.mailboxes.length === 0) throw new MailFailure('MAILBOX_NOT_FOUND', '请先连接邮箱')
       if (family === null) throw new MailFailure('MODEL_UNAVAILABLE', '当前没有可用的模型，请稍后重试', { retryable: true })
@@ -1040,13 +1047,13 @@ export function createMailService(options: MailServiceOptions): MailService {
       }
       return startForCustomer(session, clientRequestId)
     }),
-    runNow: ({ clientRequestId }) => answer((session) => {
-      requireFeature()
+    runNow: ({ clientRequestId }) => answer(async (session) => {
+      await requireFeature(session)
       if (!session.profile.enabled || session.profile.consent === null) throw new MailFailure('CONSENT_REQUIRED', '请先同意并开始使用')
       return startForCustomer(session, clientRequestId)
     }),
     rerun: ({ reportId, aiFamily, clientRequestId, switchConfirmed }) => answer(async (session) => {
-      requireFeature()
+      await requireFeature(session)
       if (session.started.has(clientRequestId)) return viewReport(session, requireReport(session, reportId))
       if (session.run) throw new MailFailure('RUN_IN_PROGRESS', '正在整理，请稍候')
       const report = requireReport(session, reportId)
@@ -1124,11 +1131,12 @@ export function createMailService(options: MailServiceOptions): MailService {
     wake() {
       scheduler.wake()
       if (current?.isLoaded) {
-        retryOwed(current)
+        retryOwed(current).catch(onError)
         tick(current)
       }
     },
     countRunning: () => current ? (current.run ? 1 : 0) + current.requests.size : 0,
+    mayHaveCharged: () => current !== null && (current.run?.phase === 'analyzing' || current.requests.size > 0),
     async dispose() {
       isDisposed = true
       await switchAccount(null)

@@ -204,6 +204,16 @@ export interface MailAppState {
   readonly nextRunAt: string | null
   /** 系统没有可用的密钥保管：授权码和汇报只留在内存，退出就没了。 */
   readonly sessionOnly: boolean
+  /** 这次打开软件以后提醒过的。提醒时页面没开着，打开时补说一遍。 */
+  readonly reminders: readonly MailReminder[]
+}
+
+export interface MailReminder {
+  readonly reminderId: string
+  readonly summary: string
+  readonly dueDate: string
+  /** null 是原来那份汇报已经清理，只剩这一句话。 */
+  readonly mail: MailRef | null
 }
 
 export type MailErrorCode =
@@ -264,8 +274,7 @@ export type MailChange =
 export type MailEvent =
   | { readonly type: 'state'; readonly sessionRevision: number; readonly state: MailAppState }
   | { readonly type: 'report'; readonly sessionRevision: number; readonly report: MailReport }
-  /** `mail` 是 null：原来那份汇报已经清理，只剩这一句话。 */
-  | { readonly type: 'reminder'; readonly sessionRevision: number; readonly summary: string; readonly dueDate: string; readonly mail: MailRef | null }
+  | { readonly type: 'reminder'; readonly sessionRevision: number; readonly reminder: MailReminder }
 
 /** 每个方法只收一个对象；是不是当前账号，由公用的桥在每次调用时核对。 */
 export interface MailDomainService {

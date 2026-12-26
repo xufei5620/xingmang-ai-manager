@@ -6,6 +6,7 @@
 // 自动任务（automations）
 
 // 邮件（mail）
+export { mailDomain as mail } from './mail'
 
 // 手机遥控（remoteControl）
 

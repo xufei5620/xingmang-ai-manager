@@ -1,0 +1,103 @@
+import { safeStorage } from 'electron'
+import { sharedUnattendedRateLimiter } from '../../automations/unattended-rate-limiter'
+import type { MailModelClient } from '../../mail/mail-ai'
+import { parseDayText } from '../../mail/mail-dates'
+import { createMailService, type MailService } from '../../mail/mail-service'
+import { createMailStore } from '../../mail/mail-store'
+import { mailWebUrls } from '../../mail/providers'
+import type { OpenMailSocket } from '../../mail/imap-session'
+import { mailDigestOffMessage } from '../../remote-features'
+import { resolveAllowedExternalUrl } from '../../security'
+import { createExternalShellLauncher } from '../../system-shell'
+import type { MailDomainService } from '../../ui-bridge/core/mail-contract'
+import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+export interface MailRuntimeParts {
+  /** electron/unattended-model 的那一份，Bot 和邮件共用。邮件自己不发请求。 */
+  readonly model: MailModelClient
+  /** 只给用例换成本机假邮箱。 */
+  readonly openSocket?: OpenMailSocket
+}
+
+export interface MailRuntimeEnvironment extends Pick<UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'notifyCustomer'> {
+  readonly hostOptions: Pick<UiDomainEnvironment['hostOptions'], 'remoteFeatures' | 'externalShell'>
+}
+
+function startTimer(callback: () => void, delayMs: number): () => void {
+  const timer = setTimeout(callback, delayMs)
+  return () => { clearTimeout(timer) }
+}
+
+/** 系统通知会在锁屏上显示，系统自己也存一份没加密的，所以不写是谁来的信、信里说了什么。 */
+export function describeReminder(dueDate: string): string {
+  const day = parseDayText(dueDate)
+  if (day === null) return '有一封邮件即将到期'
+  const date = new Date(day * 86_400_000)
+  return `有一封邮件将于 ${date.getUTCMonth() + 1} 月 ${date.getUTCDate()} 日到期`
+}
+
+export function createMailRuntime(environment: MailRuntimeEnvironment, parts: MailRuntimeParts): UiDomainRuntime<MailDomainService> {
+  const { runtimeLog, hostOptions, notifyCustomer } = environment
+  const externalShell = hostOptions.externalShell ?? createExternalShellLauncher()
+  let disposed = false
+
+  async function openUrl(url: string): Promise<boolean> {
+    const allowed = resolveAllowedExternalUrl(url, mailWebUrls)
+    if (allowed === null) return false
+    try {
+      await externalShell.openExternal(allowed)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function readFeatureOff(): Promise<string | null> {
+    try {
+      await hostOptions.remoteFeatures?.assertOn('mail-digest', mailDigestOffMessage)
+      return null
+    } catch {
+      return mailDigestOffMessage
+    }
+  }
+
+  const service: MailService = createMailService({
+    createStore: (owner, isCurrent) => createMailStore({ userDataDirectory: environment.userDataDirectory, storage: safeStorage, owner, isCurrent }),
+    model: parts.model,
+    limiter: sharedUnattendedRateLimiter,
+    now: () => new Date(),
+    setTimer: startTimer,
+    readFeatureOff,
+    openUrl,
+    notifyReminder: ({ reminderId, dueDate }) => { notifyCustomer({ key: `mail:${reminderId}`, title: '邮件提醒', body: describeReminder(dueDate) }) },
+    // 只记出了什么类型的错：报错原文里可能带着路径、地址或信里的字（I13）。
+    onError: (error) => { runtimeLog.log('error', 'main', 'mail.failed', '每日邮件有一步没有完成', { name: error instanceof Error ? error.name : typeof error }) },
+    onRunFinished: (counts) => { runtimeLog.log('info', 'main', 'mail.run-finished', '每日邮件整理结束', { ...counts }) },
+    ...(parts.openSocket ? { openSocket: parts.openSocket } : {}),
+  })
+
+  /** 打开软件、换好账号、没换成都叫它：按现在登录的是谁来。 */
+  function followAccount(): void {
+    if (!disposed) void service.switchAccount(environment.captureAccount()?.lease ?? null)
+  }
+
+  void environment.accountSessionReady.then(followAccount, () => undefined)
+
+  return {
+    service,
+    quiesce: () => service.switchAccount(null),
+    accountChanged({ lease, userChanged }) {
+      // 同一个人续期不停在做的，马上换成新的代次，不然接下来发的事件界面收不到。
+      if (!disposed && !userChanged && lease) void service.switchAccount(lease)
+    },
+    transitionSettled: followAccount,
+    online: () => { service.wake() },
+    resumed: () => { service.wake() },
+    activeWork: () => [{ label: '每日邮件', count: service.countRunning(), mayCost: service.mayHaveCharged() }],
+    prepareToQuit: () => service.dispose(),
+    dispose() {
+      disposed = true
+      void service.dispose()
+    },
+  }
+}

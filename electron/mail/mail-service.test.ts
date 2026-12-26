@@ -662,8 +662,11 @@ describe('reminders', () => {
     expect(codeOf(await bench.service.getReport({ reportId: ref.reportId }))).toBe('REPORT_NOT_FOUND')
     expect(bench.notices).toEqual([])
     await bench.advance(3 * HOUR)
-    expect(bench.notices).toEqual([{ summary: '域名续费', dueDate: '2027-01-02', mail: null }])
-    expect(bench.events.filter(({ type }) => type === 'reminder')).toHaveLength(1)
+    // 系统通知里没有信的内容，内容只在软件里显示。
+    expect(bench.notices).toEqual([{ reminderId: ref.mailId, dueDate: '2027-01-02' }])
+    const reminder = { reminderId: ref.mailId, summary: '域名续费', dueDate: '2027-01-02', mail: null }
+    expect(bench.events.filter(({ type }) => type === 'reminder')).toEqual([{ type: 'reminder', sessionRevision: 1, reminder }])
+    expect(unwrap(await bench.service.getState()).reminders).toEqual([reminder])
     await bench.advance(3 * DAY)
     expect(bench.notices).toHaveLength(1)
     expect([...bench.disk.files.keys()].filter((name) => name.endsWith('reminders'))).toEqual([])
