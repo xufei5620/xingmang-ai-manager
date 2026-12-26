@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from 'react'
+import { Fragment, memo, useMemo, type ReactNode } from 'react'
 import type { ChatConversationDetail, ChatMessageRecord } from '../../../core/chat-contract'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
@@ -8,13 +8,18 @@ import { FileChanges, type FileChangeActions, type FileDiff } from './FileChange
 import { formatClock, formatDuration, iconForFile } from './format'
 import { Markdown, type MarkdownActions } from './Markdown'
 import { NoticeCard } from './NoticeCard'
+import { canAnswerLater } from './question-draft'
+import type { QuestionLogEntry } from './question-log'
+import { QuestionRecord, UnansweredQuestion } from './QuestionRecord'
 import { Step, StepRow, Subagents, Thinking } from './Steps'
 import { describeInstalling, describeRecharged, describeStop, resumeAction, type NoticeActionId, type StopCause, type StopNotice } from './stop-notice'
-import { buildTurn, sameMessages, type TranscriptItem, type TurnStop } from './transcript'
+import { buildTurn, sameMessages, splitAtRecords, type TranscriptItem, type TurnStop } from './transcript'
 
 export interface TranscriptActions extends MarkdownActions, FileChangeActions {
   /** turnId 是停下来的那一轮；还没有轮次的（一句话没发成）就没有。 */
   onNoticeAction(action: NoticeActionId, turnId: string | undefined): void
+  /** 跳过、过期以后要补答，重新打开那张卡片。 */
+  onReopenQuestion(requestId: string): void
 }
 
 /** 停下来以后又有了变化：已经充了值，或者正在装。 */
@@ -52,22 +57,33 @@ export function Shimmer({ children }: { children: ReactNode }) {
 
 interface ItemProps {
   item: TranscriptItem
-  actions: MarkdownActions
+  actions: TranscriptActions
+  /** 这一轮的提问现在能不能补答。 */
+  canReopen?: boolean
 }
 
-function Item({ item, actions }: ItemProps) {
+function isReopenable({ questions, settled }: QuestionLogEntry): boolean {
+  return !settled && canAnswerLater(questions)
+}
+
+function Item({ item, actions, canReopen }: ItemProps) {
   switch (item.type) {
     case 'text': return <Markdown text={item.text} streaming={item.streaming} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />
     case 'thinking': return <Thinking item={item} />
     case 'step': return <Step step={item} />
     case 'subagents': return <Subagents agents={item.agents} />
+    case 'question': {
+      const { requestId, questions, result } = item.entry
+      if (result.kind !== 'unanswered') return null
+      return <UnansweredQuestion questions={questions} byCustomer={result.byCustomer} onAnswer={canReopen && isReopenable(item.entry) ? () => actions.onReopenQuestion(requestId) : undefined} />
+    }
   }
 }
 
 function isMoving(item: TranscriptItem | undefined): boolean {
   if (item?.type === 'text') return item.streaming
   if (item?.type === 'subagents') return item.agents.some(({ status }) => status === 'running')
-  return item?.status === 'running'
+  return item?.type !== 'question' && item?.status === 'running'
 }
 
 export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
@@ -77,10 +93,13 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
   /** 只有最后一轮给“继续”“重试”这些按钮，前面的只留文字。 */
   latest: boolean
   lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress'>
-  /** 正在等客户：批准一步操作，还是确认计划。 */
-  waiting?: 'approval' | 'plan'
+  /** 正在等客户：批准一步操作、确认计划，还是回答问题。 */
+  waiting?: 'approval' | 'plan' | 'question'
   /** 计划还没写进消息时，先用请求里带的那一份。 */
   planMarkdown?: string
+  questions?: ReadonlyArray<QuestionLogEntry>
+  /** 正在补答的那条提问，记录先收起来，免得同一题看见两遍。 */
+  reopenedQuestionId?: string
   diffs: Readonly<Record<string, FileDiff>>
   isSystemOpenable(relativePath: string): boolean
   actions: TranscriptActions
@@ -92,16 +111,27 @@ function Stopped({ stop, latest, turnId, onAction }: { stop: TurnStop; latest: b
 }
 
 function TurnContent(props: TurnViewProps) {
-  const { turnId, messages, active, latest, lastStop, waiting, planMarkdown, actions, providerName } = props
-  const turn = useMemo(() => buildTurn({ turnId, messages }, { active, lastStop }), [active, lastStop, messages, turnId])
+  const { turnId, messages, active, latest, lastStop, waiting, planMarkdown, questions, actions, providerName } = props
+  const turn = useMemo(() => buildTurn({ turnId, messages }, { active, lastStop, questions }), [active, lastStop, messages, questions, turnId])
   const { user, items, process, stop, fileChanges } = turn
   const showsPlan = planMarkdown !== undefined && !items.some((item) => item.type === 'text' && item.text.trim() === planMarkdown.trim())
   const waitingSubagent = items.some((item) => item.type === 'subagents' && item.agents.some(({ status }) => status === 'awaiting-approval'))
   const idle = active && !waiting && !isMoving(items.at(-1))
-  const empty = items.length === 0 && process.length === 0 && !stop && !fileChanges && !active
+  const unanswered = items.some((item) => item.type === 'question' && item.entry.result.kind === 'unanswered' && isReopenable(item.entry))
+  // 答过的记录靠右，把 AI 的话分成前后几段。
+  const parts = splitAtRecords(items)
+  const rest = parts.at(-1)?.items ?? []
+  const quiet = !idle && !stop && !fileChanges && !turn.finishedAt && !showsPlan && (!waiting || waiting === 'question')
+  const empty = rest.length === 0 && process.length === 0 && quiet
   return (
     <div className="conversation-turn" data-turn={turnId}>
       {user && <UserBubble text={user.content} attachments={user.attachments?.map(({ attachmentId, name }) => ({ key: attachmentId, name, icon: iconForFile(name) }))} />}
+      {parts.slice(0, -1).map(({ items: before, record }) => (
+        <Fragment key={record?.requestId}>
+          {before.length > 0 && <AssistantRow logo={props.providerLogo}>{before.map((item) => <Item key={item.key} item={item} actions={actions} />)}</AssistantRow>}
+          {record && record.result.kind !== 'unanswered' && record.requestId !== props.reopenedQuestionId && <QuestionRecord entries={record.result.entries} onSupplement={latest && record.result.kind === 'skipped' && isReopenable(record) ? () => actions.onReopenQuestion(record.requestId) : undefined} busy={active} />}
+        </Fragment>
+      ))}
       {!empty && (
         <AssistantRow logo={props.providerLogo}>
           {process.length > 0 && (
@@ -109,12 +139,13 @@ function TurnContent(props: TurnViewProps) {
               {process.map((item) => <Item key={item.key} item={item} actions={actions} />)}
             </StepRow>
           )}
-          {items.map((item) => <Item key={item.key} item={item} actions={actions} />)}
+          {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={latest && !active} />)}
           {showsPlan && <Markdown text={planMarkdown} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />}
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
-          {idle && <Shimmer>{items.length === 0 ? `正在启动 ${providerName}` : '正在处理'}</Shimmer>}
+          {idle && <Shimmer>{items.length === 0 && process.length === 0 ? `正在启动 ${providerName}` : '正在处理'}</Shimmer>}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
-          {stop && (stop.byCustomer
+          {/* 提问那张卡片上已经写明停下来了，也有接着做的按钮，不再重复一行。 */}
+          {stop && !(unanswered && latest && (stop.byCustomer || !stop.code)) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
               ? <StopCard cause={{ ...stop, providerName, modelName: props.modelName }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />

@@ -1,5 +1,6 @@
 import type { ChatActivityKind, ChatActivityRecord, ChatActivityStatus, ChatConversationDetail, ChatErrorCode, ChatMessageRecord, ChatTurnFileChanges, ChatTurnStopReason } from '../../../core/chat-contract'
 import { findLast, findLastIndex } from './find-last'
+import type { QuestionLogEntry } from './question-log'
 
 export interface TextItem {
   type: 'text'
@@ -41,7 +42,13 @@ export interface SubagentsItem {
   agents: ReadonlyArray<SubagentRow>
 }
 
-export type TranscriptItem = TextItem | ThinkingItem | StepItem | SubagentsItem
+export interface QuestionItem {
+  type: 'question'
+  key: string
+  entry: QuestionLogEntry
+}
+
+export type TranscriptItem = TextItem | ThinkingItem | StepItem | SubagentsItem | QuestionItem
 
 export interface TurnStop {
   byCustomer: boolean
@@ -120,24 +127,35 @@ function appendSubagent(items: TranscriptItem[], agents: Map<string, SubagentRow
   if (!items.some(({ type }) => type === 'subagents')) items.push({ type: 'subagents', key: 'subagents', agents: [] })
 }
 
-function readItems(messages: ReadonlyArray<ChatMessageRecord>, active: boolean): ReadonlyArray<TranscriptItem> {
-  const items: TranscriptItem[] = []
+function toQuestionItem(entry: QuestionLogEntry): QuestionItem {
+  return { type: 'question', key: entry.requestId, entry }
+}
+
+function appendMessage(items: TranscriptItem[], agents: Map<string, SubagentRow>, message: ChatMessageRecord, active: boolean): void {
+  const { activity } = message
+  if (message.role === 'assistant') {
+    if (message.content.trim()) items.push({ type: 'text', key: message.messageId, text: message.content, streaming: active && message.status === 'streaming' })
+  } else if (message.role === 'reasoning' || activity?.kind === 'thinking') {
+    const status = activity?.status ?? (message.status === 'streaming' ? 'running' : 'completed')
+    if (!message.content.trim() && status !== 'running') return
+    items.push({ type: 'thinking', key: message.messageId, text: message.content, status: active || status !== 'running' ? status : 'stopped', startedAt: message.createdAt, durationMs: activity?.durationMs })
+  } else if (message.role === 'tool' && activity) {
+    if (activity.subagent) appendSubagent(items, agents, activity)
+    const ownedBySubagent = activity.kind !== 'subagent' && activity.subagent !== undefined
+    // 等批准的那一条由“等待批准”代替；帮手做的步骤只在它那一行看状态，被拒绝的要让客户知道。
+    if (activity.kind === 'subagent' || activity.awaitingApproval || (ownedBySubagent && activity.status !== 'denied')) return
+    appendStep(items, message, !active && activity.status === 'running' ? { ...activity, status: 'stopped' } : activity)
+  }
+}
+
+function readItems(messages: ReadonlyArray<ChatMessageRecord>, active: boolean, questions: ReadonlyArray<QuestionLogEntry>): ReadonlyArray<TranscriptItem> {
+  const known = new Set(messages.map(({ messageId }) => messageId))
+  // 找不到排在谁后面的放最前面，问过客户的事不能悄悄不见。
+  const items: TranscriptItem[] = questions.filter(({ afterMessageId }) => afterMessageId === undefined || !known.has(afterMessageId)).map(toQuestionItem)
   const agents = new Map<string, SubagentRow>()
   for (const message of messages) {
-    const { activity } = message
-    if (message.role === 'assistant') {
-      if (message.content.trim()) items.push({ type: 'text', key: message.messageId, text: message.content, streaming: active && message.status === 'streaming' })
-    } else if (message.role === 'reasoning' || activity?.kind === 'thinking') {
-      const status = activity?.status ?? (message.status === 'streaming' ? 'running' : 'completed')
-      if (!message.content.trim() && status !== 'running') continue
-      items.push({ type: 'thinking', key: message.messageId, text: message.content, status: active || status !== 'running' ? status : 'stopped', startedAt: message.createdAt, durationMs: activity?.durationMs })
-    } else if (message.role === 'tool' && activity) {
-      if (activity.subagent) appendSubagent(items, agents, activity)
-      const ownedBySubagent = activity.kind !== 'subagent' && activity.subagent !== undefined
-      // 等批准的那一条由“等待批准”代替；帮手做的步骤只在它那一行看状态，被拒绝的要让客户知道。
-      if (activity.kind === 'subagent' || activity.awaitingApproval || (ownedBySubagent && activity.status !== 'denied')) continue
-      appendStep(items, message, !active && activity.status === 'running' ? { ...activity, status: 'stopped' } : activity)
-    }
+    appendMessage(items, agents, message, active)
+    items.push(...questions.filter(({ afterMessageId }) => afterMessageId === message.messageId).map(toQuestionItem))
   }
   return items.map((item) => item.type !== 'subagents' ? item : {
     ...item,
@@ -166,16 +184,19 @@ interface BuildTurnOptions {
   active: boolean
   /** 只给最后一轮：消息上没标原因时，用对话上记的那一份。 */
   lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress'>
+  /** 这一轮问过客户什么。 */
+  questions?: ReadonlyArray<QuestionLogEntry>
 }
 
-function hasRefusal(items: ReadonlyArray<TranscriptItem>): boolean {
-  return items.some((item) => item.type === 'step' && item.status === 'denied')
+/** 客户拒绝过、回答过的要一直看得见。 */
+function hasCustomerDecision(items: ReadonlyArray<TranscriptItem>): boolean {
+  return items.some((item) => item.type === 'question' || (item.type === 'step' && item.status === 'denied'))
 }
 
-export function buildTurn({ turnId, messages }: TurnGroup, { active, lastStop }: BuildTurnOptions): TranscriptTurn {
+export function buildTurn({ turnId, messages }: TurnGroup, { active, lastStop, questions = [] }: BuildTurnOptions): TranscriptTurn {
   const user = messages.find(({ role }) => role === 'user')
   const replies = messages.filter((message) => message !== user)
-  const items = readItems(replies, active)
+  const items = readItems(replies, active, questions)
   const stop = active ? undefined : readStop(replies, lastStop)
   const fileChanges = findLast(messages, (message) => message.fileChanges !== undefined)?.fileChanges
   const lastWork = findLastIndex(items, ({ type }) => type !== 'text')
@@ -189,8 +210,8 @@ export function buildTurn({ turnId, messages }: TurnGroup, { active, lastStop }:
   }
   const last = replies.at(-1)
   const finished = !active && !stop && last !== undefined
-  // 做完了才把前面的步骤收成一行。客户拒绝过的那一步要一直看得见，所以有拒绝就不收。
-  if (!finished || lastWork < 0 || hasRefusal(items)) return { ...base, process: [], items, finishedAt: finished ? last.createdAt : undefined }
+  // 做完了才把前面的步骤收成一行。里面有客户自己定过的事就不收。
+  if (!finished || lastWork < 0 || hasCustomerDecision(items)) return { ...base, process: [], items, finishedAt: finished ? last.createdAt : undefined }
   const started = user ? Date.parse(user.createdAt) : Number.NaN
   const answered = Date.parse(replies.find(({ messageId }) => messageId === answer[0]?.key)?.createdAt ?? last.createdAt)
   return {
@@ -200,4 +221,25 @@ export function buildTurn({ turnId, messages }: TurnGroup, { active, lastStop }:
     items: answer,
     finishedAt: last.createdAt,
   }
+}
+
+export interface TranscriptPart {
+  items: ReadonlyArray<TranscriptItem>
+  /** 这一段后面跟着的那条回答记录。最后一段没有。 */
+  record?: QuestionLogEntry
+}
+
+/** 答过、跳过的记录靠右显示，把 AI 的话断开；没等到回答的那种留在 AI 这边，不断开。 */
+export function splitAtRecords(items: ReadonlyArray<TranscriptItem>): ReadonlyArray<TranscriptPart> {
+  const parts: TranscriptPart[] = []
+  let current: TranscriptItem[] = []
+  for (const item of items) {
+    if (item.type === 'question' && item.entry.result.kind !== 'unanswered') {
+      parts.push({ items: current, record: item.entry })
+      current = []
+    } else {
+      current.push(item)
+    }
+  }
+  return [...parts, { items: current }]
 }

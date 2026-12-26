@@ -26,7 +26,7 @@ export function ConversationPreview({ scenario, openFeatures, back, onNotify }: 
   const [text, setText] = useState('')
   const [selection, setSelection] = useState<ComposerSelection>({ ...composerSelections[providerId], usedPercent: 14, ...scenario.selection })
   const [fixture] = useState(() => buildConversationFixture(scenario))
-  const live = useLiveConversation(fixture.state.status === 'ready' ? fixture.state.detail : undefined)
+  const live = useLiveConversation(fixture.state.status === 'ready' ? fixture.state.detail : undefined, scenario.questionLog)
 
   // 按钮是一帧点一个的，展开以后高度会变，所以连着摆几帧。
   useEffect(() => {
@@ -43,6 +43,14 @@ export function ConversationPreview({ scenario, openFeatures, back, onNotify }: 
     return () => cancelAnimationFrame(frame)
   }, [scenario])
 
+  // 界面稿有几张是填了字的。React 只认真的输入事件，所以照浏览器的样子填。
+  useEffect(() => {
+    const input = document.querySelector<HTMLInputElement>('.question input')
+    if (scenario.typed === undefined || !input) return
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, scenario.typed)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }, [scenario])
+
   if (!provider) return null
   const notYet = () => onNotify({ text: '示例数据，不会真的执行' })
   return (
@@ -54,7 +62,8 @@ export function ConversationPreview({ scenario, openFeatures, back, onNotify }: 
         outgoing={live.sent ? undefined : fixture.outgoing}
         earlier={live.earlier === 'loading' ? 'loading' : fixture.earlier}
         now={live.sent ? undefined : fixture.now}
-        header={back && { title: '合并订单与退货记录', back }}
+        header={back && { title: scenario.title ?? '合并订单与退货记录', back }}
+        questionLog={live.questionLog}
         isSystemOpenable={(name) => openableExtensions.test(name)}
         composer={{
           text,
@@ -95,6 +104,8 @@ export function ConversationPreview({ scenario, openFeatures, back, onNotify }: 
           onReload: notYet,
           onLoadEarlier: live.loadEarlier,
           onApproval: live.decide,
+          onQuestion: live.answerQuestion,
+          onLateAnswer: live.answerLate,
           onPlanDecision: live.decidePlan,
           onRequestDiff: () => undefined,
           onOpenFile: notYet,

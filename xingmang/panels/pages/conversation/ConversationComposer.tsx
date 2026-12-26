@@ -25,6 +25,8 @@ export interface ConversationComposerProps extends InheritedProps {
   onStop(): void
   /** 上下文用量没算子智能体的那部分时要写明。 */
   usageExcludesSubagents?: boolean
+  /** 不写就是“向某某发送消息”。 */
+  placeholder?: string
   textareaRef?: RefObject<HTMLTextAreaElement | null>
   /** 要从外面打开菜单时才给，例如“更换模型”直接打开模型菜单。 */
   menu?: ConversationComposerMenu | null
@@ -78,7 +80,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
   const ready = !running && props.text.trim().length > 0 && sendBlock === undefined
   const effortNotice = efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
   const notice = sendBlock ?? selection.notice ?? effortNotice
-  const prompt = `向 ${provider.name} 发送消息`
+  const prompt = props.placeholder ?? `向 ${provider.name} 发送消息`
 
   function trigger(name: ConversationComposerMenu) {
     return {
