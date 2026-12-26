@@ -60,7 +60,7 @@ function OrdersSettings(props: HostSettingsProps) {
     const [orders, capabilities] = await Promise.all([readAllOrders(billing), billing.getCapabilities()])
     if (!orders.ok) return orders
     if (!capabilities.ok) return capabilities
-    return uiOk({ orders: orders.data, siteId: capabilities.data.siteId })
+    return uiOk({ ...orders.data, siteId: capabilities.data.siteId })
   }, [billing])
   const { data: loaded, refresh: refreshOrders, retry } = useLoaded(load)
 
@@ -104,7 +104,7 @@ function OrdersSettings(props: HostSettingsProps) {
   // 重新读过以后可能少了几笔，停在没有的那一页会是空的，退到最后一页。
   const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
   const data: OrdersData = value
-    ? { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0 }
+    ? { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0, recentOnly: value.partial ? value.orders.length : undefined }
     : { status: loaded.status === 'failed' ? 'failed' : 'loading' }
 
   // 付完款直接点“开发票”过来的，要等能开的订单读到了才知道是哪一笔。

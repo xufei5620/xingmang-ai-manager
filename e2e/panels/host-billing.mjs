@@ -83,6 +83,11 @@ function installFakeBridge() {
           acknowledge: record('acknowledge', async () => { if (payment) setPayment(['success', 'failed', 'expired'].includes(payment.stage) ? null : { ...payment, acknowledged: true }); return ok({ acknowledged: true }) }),
           subscribe: listen('payments'),
         },
+        announcements: partly({
+          getSnapshot: async () => ok({ loaded: true, items: [], unreadCount: 1, popupId: 'sale' }),
+          open: async () => ok({ announcement: { id: 'sale', kind: 'recharge', title: '充值活动', preview: '', publishedAt: null, endsAt: null, unread: true, muted: false }, sections: [{ title: null, text: '活动进行中' }], image: null }),
+          subscribe: quiet,
+        }),
         usage: {
           getOverview: async () => ok({ capabilities: { siteId: 'xm', currency: 'USD', supportsConversations: false }, earliestDay: '2026-11-01', totalAmount: 1, daily: [], hourly: null, bySource: [{ sourceId: 'codex', amount: 1 }], byModel: [{ model: 'gpt-demo', sourceId: 'codex', amount: 1 }], coveredFrom: null }),
           listRequests: record('listRequests', async (query) => ok(usagePage(query))),
@@ -324,6 +329,12 @@ export default function register({ check, open }) {
     await page.getByText('进阶套餐 已开通').waitFor()
     assert.deepEqual(await called(page, 'buyWithBalance'), [[{ planId: 3 }]])
     assert.equal((await called(page, 'createSubscription')).length, 0)
+  })
+
+  check('a recharge announcement leads to the recharge settings page', async (page) => {
+    await openHost(page, { domains: ['payments', 'usage', 'invoice', 'announcements'] })
+    await page.getByRole('button', { name: '去充值' }).click()
+    await settings(page).getByRole('button', { name: '$20', exact: true }).waitFor()
   })
 
   check('usage lists where every request was charged and exports what is filtered', async (page) => {

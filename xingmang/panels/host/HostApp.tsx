@@ -529,7 +529,7 @@ export function HostApp(props: HostAppProps) {
             <AnnouncementPopup
               key={`announcement:${owner ?? 'signed-out'}`}
               announcements={domains.announcements}
-              canRecharge={pages.some(({ id }) => id === 'recharge')}
+              canRecharge={isReady('recharge') || findSettingsPage(settingsPages, 'recharge') !== undefined}
               onRecharge={() => openPage('recharge', 'page')}
             />
           )}

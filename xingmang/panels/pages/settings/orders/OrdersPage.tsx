@@ -12,8 +12,8 @@ import { defaultOrdersFilter, isOrdersFiltered, orderKindLabels, orderStatuses, 
 export type OrdersData =
   | { status: 'loading' }
   | { status: 'failed' }
-  /** total 和 summary 算的是符合筛选条件的全部，orders 只是这一页。 */
-  | { status: 'ready'; orders: ReadonlyArray<OrderRecord>; total: number; summary: OrdersSummary; hasAny: boolean }
+  /** recentOnly：订单太多没读完，只有最近这么多笔。total 和 summary 算的是符合筛选条件的全部，orders 只是这一页。 */
+  | { status: 'ready'; orders: ReadonlyArray<OrderRecord>; total: number; summary: OrdersSummary; hasAny: boolean; recentOnly?: number }
 
 export function BillingTabs({ current, onChange }: { current: 'orders' | 'invoices'; onChange(tab: 'orders' | 'invoices'): void }) {
   return <Segmented label="订单发票" options={[{ value: 'orders', label: '订单' }, { value: 'invoices', label: '发票' }]} value={current} onChange={onChange} />
@@ -76,7 +76,7 @@ export function OrdersPage({ data, filter, kinds = allKinds, today, earliest, ex
       </div>
       <div className="rec-summary">
         <b>{ready ? formatMoney(ready.summary.paidAmount, 'CNY') : '—'}</b>
-        <span>{ready && `已支付 ${ready.summary.paidCount} 笔，共 ${ready.total} 笔订单`}{filtered && <Button variant="quiet" onClick={clear}>清除筛选</Button>}</span>
+        <span>{ready && `已支付 ${ready.summary.paidCount} 笔，共 ${ready.total} 笔订单${ready.recentOnly ? `（仅统计最近 ${ready.recentOnly} 笔）` : ''}`}{filtered && <Button variant="quiet" onClick={clear}>清除筛选</Button>}</span>
       </div>
       {data.status === 'loading' && <RecordsSkeleton rows={8} />}
       {data.status === 'failed' && <RecordsFailed onRetry={onRetry} />}

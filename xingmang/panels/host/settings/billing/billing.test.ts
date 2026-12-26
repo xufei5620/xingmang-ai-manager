@@ -79,10 +79,16 @@ describe('order mapping', () => {
     const billing = { topup: { listTopupOrders } } as unknown as Parameters<typeof readAllOrders>[0]
     const result = await readAllOrders(billing)
     expect(listTopupOrders).toHaveBeenCalledTimes(2)
-    expect(result.ok && result.data.map(({ id }) => id).sort()).toEqual([1, 2, 9])
+    expect(result.ok && result.data.orders.map(({ id }) => id).sort()).toEqual([1, 2, 9])
+    expect(result.ok && result.data.partial).toBe(false)
     const failing = { topup: { listTopupOrders: async () => uiErr('NETWORK_ERROR', '连不上') } } as unknown as typeof billing
     expect((await readAllOrders(failing)).ok).toBe(false)
     expect(toOrderRecords([{ ...order, createdAt: 'later' }], 'xm', null)).toEqual([])
+  })
+
+  it('says so when there are more orders than it reads', async () => {
+    const listTopupOrders = async ({ page = 1 }: { page?: number } = {}) => uiOk({ page, pageSize: 100, total: 2001, orders: [{ ...order, id: page }] })
+    expect(await readAllOrders({ topup: { listTopupOrders } } as unknown as Parameters<typeof readAllOrders>[0])).toMatchObject({ ok: true, data: { partial: true } })
   })
 
   it('works out names, credits and end days without guessing', () => {
@@ -101,6 +107,34 @@ describe('payment controller', () => {
     await f.controller.place(f.placed)
     expect(f.placed).not.toHaveBeenCalled()
     expect(f.controller.getState()).toMatchObject({ open: true, placing: false, payment: { tradeNo: 'USR9' } })
+    f.stop()
+  })
+
+  it('keeps a reported success when an older check answers late', async () => {
+    const f = controllerFixture({ ...payment, stage: 'unconfirmed' })
+    await flush()
+    let answer: (result: ReturnType<typeof uiOk<PaymentSnapshot>>) => void = () => undefined
+    f.payments.check.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve }))
+    const checking = f.controller.checkAgain()
+    f.push({ ...payment, stage: 'success' })
+    answer(uiOk({ ...payment, stage: 'unconfirmed' }))
+    await checking
+    expect(f.controller.getState()).toMatchObject({ busy: false, open: true, payment: { stage: 'success' } })
+    f.stop()
+  })
+
+  it('does not place another order when the last one succeeds during the check', async () => {
+    const f = controllerFixture({ ...payment, stage: 'unconfirmed' })
+    await flush()
+    f.controller.close()
+    await flush()
+    f.payments.check.mockImplementationOnce(async () => {
+      f.push({ ...payment, stage: 'success' })
+      return uiOk({ ...payment, stage: 'unconfirmed' as const, acknowledged: true })
+    })
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: { stage: 'success' } })
     f.stop()
   })
 

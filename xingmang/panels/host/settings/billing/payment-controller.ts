@@ -58,6 +58,8 @@ export function createPaymentController(options: PaymentControllerOptions) {
   let disposed = false
   let settledTradeNo: string | null = null
   let lastBalance: number | null = null
+  /** 主进程报过几次变动。一次查询发出去以后又报过的，以报的为准，晚回来的结果不能把它盖回去。 */
+  let changes = 0
   let answerPayTwice: ((payAnyway: boolean) => void) | null = null
 
   function patch(change: Partial<PaymentState>) {
@@ -100,15 +102,14 @@ export function createPaymentController(options: PaymentControllerOptions) {
   function connect(): () => void {
     disposed = false
     let connected = true
-    let changedByEvent = false
     const unsubscribe = payments.subscribe((event: PaymentDomainEvent) => {
       if (event.type !== 'payment-changed') return
-      changedByEvent = true
+      changes += 1
       show(event.payment)
     })
+    const before = changes
     void settle(() => payments.getCurrent()).then((result) => {
-      // 读的这一会儿来过新消息，以消息为准。
-      if (connected && result.ok && !changedByEvent) show(result.data)
+      if (connected && result.ok && before === changes) show(result.data)
     })
     return () => {
       connected = false
@@ -155,6 +156,9 @@ export function createPaymentController(options: PaymentControllerOptions) {
       // 客户关掉以后可能刚好付成了，另下一单之前再问一次站点。问不到就照手上的来。
       const latest = await settle(() => payments.check({ tradeNo }))
       if (disposed) return false
+      // 问的这一会儿已经报了到账，晚回来的旧结果不能当成还没付，再往下下一单。
+      const shown = store.getState().payment
+      if (shown?.tradeNo === tradeNo && shown.stage === 'success') return false
       if (latest.ok) unfinished = latest.data
       if (unfinished.stage === 'success') {
         show(unfinished)
@@ -197,10 +201,11 @@ export function createPaymentController(options: PaymentControllerOptions) {
     const { payment, busy } = store.getState()
     if (!payment || busy) return
     patch({ busy: true })
+    const before = changes
     const result = await settle(() => call({ tradeNo: payment.tradeNo }))
     patch({ busy: false })
     if (result.ok) {
-      if (store.getState().payment?.tradeNo === result.data.tradeNo) show(result.data)
+      if (before === changes && store.getState().payment?.tradeNo === result.data.tradeNo) show(result.data)
     } else options.notify(result.error.customerMessage)
   }
 

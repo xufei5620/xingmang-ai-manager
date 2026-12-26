@@ -8,16 +8,26 @@ import { toOrderRecord } from './mapping'
 const pageSize = 100
 const mostPages = 20
 
+export interface AllOrders {
+  readonly orders: readonly TopupOrder[]
+  /** 订单多到没读完，手上只有最近的这些。合计和搜索都只算这些，页面上要写明。 */
+  readonly partial: boolean
+}
+
 /** 站点只能按订单号搜，日期、类型、状态的筛选和合计要全部读到才算得准。最多读 2000 笔。 */
-export async function readAllOrders(billing: Pick<BillingDomainService, 'topup'>): Promise<UiResult<readonly TopupOrder[], BillingErrorCode>> {
+export async function readAllOrders(billing: Pick<BillingDomainService, 'topup'>): Promise<UiResult<AllOrders, BillingErrorCode>> {
   const orders = new Map<number, TopupOrder>()
+  let partial = true
   for (let page = 1; page <= mostPages; page += 1) {
     const result = await billing.topup.listTopupOrders({ page, pageSize })
     if (!result.ok) return result
     for (const order of result.data.orders) orders.set(order.id, order)
-    if (result.data.orders.length === 0 || page * result.data.pageSize >= result.data.total) break
+    if (result.data.orders.length === 0 || page * result.data.pageSize >= result.data.total) {
+      partial = false
+      break
+    }
   }
-  return uiOk([...orders.values()])
+  return uiOk({ orders: [...orders.values()], partial })
 }
 
 export async function readRecentOrders(billing: Pick<BillingDomainService, 'topup'>): Promise<UiResult<readonly TopupOrder[], BillingErrorCode>> {
