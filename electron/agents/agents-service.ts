@@ -542,7 +542,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async install({ toolIds }) {
       const idle = toolIds.filter((id) => !isBusy(id))
       // 装着的不重装；没检测出来的也不装，免得在客户那份旁边又放一份。
-      const missing = idle.filter((id) => detectedStatus(id, facts).kind === 'not-installed')
+      // 重新安装没做完时原来那份还在，点“重试”要接着重装。
+      const missing = idle.filter((id) => {
+        const { kind } = detectedStatus(id, facts)
+        const task = tasks.get(id)
+        return kind === 'not-installed' || (kind === 'installed' && task?.kind === 'failed' && task.task === 'install')
+      })
       if (missing.length === 0) {
         return idle.length === 0
           ? accepted

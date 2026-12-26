@@ -117,6 +117,19 @@ describe('agents service', () => {
     gate.resolve()
   })
 
+  it('starts a failed reinstall again on retry although the old copy is still there', async () => {
+    let fails = true
+    const fixture = createFixture({ 'cli:install': () => { if (fails) throw new Error('网络断开') } })
+    await fixture.ready()
+    expect(await fixture.service.install({ toolIds: ['claude'] })).toMatchObject({ ok: false })
+    await fixture.service.reinstall({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'failed', task: 'install' }))
+    fails = false
+    expect(await fixture.service.install({ toolIds: ['claude'] })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' }))
+    expect(fixture.notices()).toEqual(['Claude Code 已安装'])
+  })
+
   it('keeps the reason on the card when an install fails, and drops it after a cancel', async () => {
     let failure: Error = new Error('C 盘空间不足，只剩 640 MB，请先清理 C 盘再试')
     const fixture = createFixture({ 'cli:install': () => { throw failure } })
