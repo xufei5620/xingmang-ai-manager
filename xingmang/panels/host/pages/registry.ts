@@ -40,6 +40,7 @@ export { invitePage } from './InvitePage'
 // 灵感和作品（inspiration）
 
 // 插件和技能（skills）
+export { skillsPage } from './SkillsPage'
 
 // 画布（canvas）
 

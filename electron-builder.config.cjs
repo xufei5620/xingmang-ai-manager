@@ -331,6 +331,8 @@ module.exports = {
     // DeepSeek 给 Codex 的型号资料（原样拷自 DeepSeek「接入 Codex」文档，来源见同目录 README），
     // 接在上面那份后面一起按账号挑。
     'bundled-catalog/deepseek-codex-models/**/*',
+    // 插件和技能的推荐清单：1.0 界面只传编号，装什么由主进程从这里取（electron/curated-extension-catalog.ts）。
+    'bundled-catalog/curated-extensions.json',
     // 「变清晰」的本机放大模型（Real-ESRGAN，BSD-3，manifest.json 记着来源）。只带模型本身；
     // 许可进 THIRD-PARTY-NOTICES.txt，转换脚本和说明留在仓库里。
     'bundled-catalog/image-upscale/realesr-general-x4v3.onnx',

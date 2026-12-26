@@ -82,7 +82,7 @@ describe('skill import snapshot', () => {
     expect(snapshot.entries[0]).toMatchObject({ segments: [], kind: 'directory' })
   })
 
-  it('stops when a subfolder is swapped for a link to an outside folder after the snapshot', () => {
+  it('stops when a subfolder is swapped for a link to an outside folder after the snapshot', async () => {
     const source = skillSource()
     const outside = temporaryDirectory()
     write(path.join(outside, 'deep', 'run.txt'), 'OUTSIDE-MARKER')
@@ -92,7 +92,7 @@ describe('skill import snapshot', () => {
     const { root, staging } = stagingFor()
 
     expect(() => copySkillSnapshot(snapshot, staging.directory, limits)).toThrow(SKILL_IMPORT_CHANGED_MESSAGE)
-    discardSkillImportStaging(staging)
+    await discardSkillImportStaging(staging)
 
     expect(fs.readdirSync(root)).toEqual([])
     expect(fs.readFileSync(path.join(outside, 'deep', 'run.txt'), 'utf8')).toBe('OUTSIDE-MARKER')
@@ -200,12 +200,12 @@ describe('skill import snapshot', () => {
     expect(() => snapshotSkillTree(source, { ...limits, entries: 3 })).toThrow('条目超过安全上限')
   })
 
-  it('removes only the staging folder it created', () => {
+  it('removes only the staging folder it created', async () => {
     const { root, staging } = stagingFor()
     write(path.join(staging.directory, 'partial.txt'), 'partial')
     fs.mkdirSync(path.join(root, 'kept-skill'))
 
-    discardSkillImportStaging(staging)
+    await discardSkillImportStaging(staging)
 
     expect(fs.readdirSync(root)).toEqual(['kept-skill'])
 
@@ -214,20 +214,20 @@ describe('skill import snapshot', () => {
     fs.renameSync(second.directory, path.join(root, 'moved-away'))
     fs.mkdirSync(second.directory)
     write(path.join(second.directory, 'keep.txt'), 'keep')
-    discardSkillImportStaging(second)
+    await discardSkillImportStaging(second)
     expect(fs.readFileSync(path.join(second.directory, 'keep.txt'), 'utf8')).toBe('keep')
   })
 
   // Discarding runs inside the import's catch block: a folder that cannot be
   // removed must not replace the error the customer needs to see.
-  it('does not throw when the staging folder cannot be removed', () => {
+  it('does not throw when the staging folder cannot be removed', async () => {
     const { staging } = stagingFor()
     write(path.join(staging.directory, 'SKILL.md'), '---\nname: Held\n---\n')
-    const spy = vi.spyOn(fs, 'rmSync').mockImplementation(() => {
+    const spy = vi.spyOn(fs.promises, 'rm').mockImplementation(async () => {
       throw Object.assign(new Error('EBUSY: resource busy or locked, rmdir'), { code: 'EBUSY' })
     })
 
-    expect(() => discardSkillImportStaging(staging)).not.toThrow()
+    await expect(discardSkillImportStaging(staging)).resolves.toBeUndefined()
     expect(spy).toHaveBeenCalledTimes(1)
     spy.mockRestore()
 
@@ -236,7 +236,7 @@ describe('skill import snapshot', () => {
     expect(isLiveSkillImportStaging(staging.directory)).toBe(false)
   })
 
-  it('names staging folders so that only they are recognised, and tracks the ones still in use', () => {
+  it('names staging folders so that only they are recognised, and tracks the ones still in use', async () => {
     const { staging } = stagingFor()
     expect(isSkillImportStagingName(path.basename(staging.directory))).toBe(true)
     for (const name of [
@@ -256,7 +256,7 @@ describe('skill import snapshot', () => {
 
     const discarded = createSkillImportStaging(path.dirname(staging.directory))
     expect(isLiveSkillImportStaging(discarded.directory)).toBe(true)
-    discardSkillImportStaging(discarded)
+    await discardSkillImportStaging(discarded)
     expect(isLiveSkillImportStaging(discarded.directory)).toBe(false)
   })
 })

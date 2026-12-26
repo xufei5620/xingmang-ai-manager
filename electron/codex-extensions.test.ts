@@ -1409,14 +1409,14 @@ describe('Skill discovery and managed mutations', () => {
     const skillsRoot = path.join(home, '.agents', 'skills')
     write(path.join(source, 'SKILL.md'), '---\nname: my-skill\ndescription: downloaded again\n---\n')
     write(path.join(skillsRoot, 'my-skill', 'SKILL.md'), '---\nname: my-skill\ndescription: mine\n---\n')
-    const originalRm = fs.rmSync.bind(fs)
+    const originalRm = fs.promises.rm.bind(fs.promises)
     let refused = 0
-    const spy = vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+    const spy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
       if (isSkillImportStagingName(path.basename(String(target)))) {
         refused += 1
         throw Object.assign(new Error('EBUSY: resource busy or locked, rmdir'), { code: 'EBUSY' })
       }
-      originalRm(target, options)
+      await originalRm(target, options)
     })
     const service = new CodexExtensionService({ homeDirectory: home, invoke: async () => '' })
 
@@ -1463,7 +1463,7 @@ describe('Skill discovery and managed mutations', () => {
     expect(fs.lstatSync(linked).isSymbolicLink()).toBe(true)
     expect(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8')).toBe('OUTSIDE')
     expect(fs.existsSync(path.join(live.directory, 'SKILL.md'))).toBe(true)
-    discardSkillImportStaging(live)
+    await discardSkillImportStaging(live)
   })
 
   it('leaves alone the staging folder of an import still waiting on its config write', async () => {

@@ -1,0 +1,148 @@
+import { useEffect, useMemo, useState } from 'react'
+import type { SkillItem, SkillsDomainService, SkillsOverview } from '../../../core/skills-contract'
+import githubLogo from '../../assets/plugins/github.svg'
+import { PluginsPage } from '../../pages/plugins/PluginsPage'
+import type { ExtensionArt, ExtensionItem, ExtensionsState, ServerConnection } from '../../pages/plugins/types'
+import type { UiDomainApi } from '../bridge'
+import { defineHostPage, type HostPageProps } from './define'
+
+declare module '../bridge' {
+  interface UiDomainApis { readonly skills: UiDomainApi<SkillsDomainService> }
+}
+
+type SkillsApi = UiDomainApi<SkillsDomainService>
+type ReplyBase = { readonly ok: true } | { readonly ok: false; readonly error: { readonly customerMessage: string } }
+
+const catalogArt: Readonly<Record<string, ExtensionArt>> = {
+  github: { kind: 'logo', url: githubLogo, framed: true },
+  browser: { kind: 'icon', icon: 'globe', color: '#2563eb', background: '#e3edff' },
+  files: { kind: 'icon', icon: 'folder-open', color: '#2563eb', background: '#e3edff' },
+  memory: { kind: 'icon', icon: 'brain', color: '#7c3aed', background: '#efe7ff' },
+  'sequential-thinking': { kind: 'icon', icon: 'lightbulb', color: '#b45309', background: '#fdf0d5' },
+  'code-review': { kind: 'icon', icon: 'scan-search', color: '#0f766e', background: '#dcf5f0' },
+  'commit-commands': { kind: 'icon', icon: 'git-branch', color: '#c2410c', background: '#ffe8dc' },
+  'feature-dev': { kind: 'icon', icon: 'list-checks', color: '#2563eb', background: '#e3edff' },
+  'frontend-design': { kind: 'icon', icon: 'palette', color: '#be185d', background: '#ffe3ef' },
+  'claude-md-management': { kind: 'icon', icon: 'file-text', color: '#475569', background: '#e8edf4' },
+}
+const ownPluginArt: ExtensionArt = { kind: 'icon', icon: 'puzzle', color: '#2563eb', background: '#e3edff' }
+const ownSkillArt: ExtensionArt = { kind: 'icon', icon: 'wand-sparkles', color: '#7c3aed', background: '#efe7ff' }
+
+export function toExtensionItem(item: SkillItem): ExtensionItem {
+  return {
+    id: item.id,
+    kind: item.kind,
+    name: item.name,
+    summary: item.summary,
+    art: (item.catalogId === null ? undefined : catalogArt[item.catalogId]) ?? (item.kind === 'skill' ? ownSkillArt : ownPluginArt),
+    listed: item.catalogId !== null,
+    category: item.category,
+    publisher: item.publisher,
+    abilities: item.abilities,
+    // 示例一句都没逐个试过，先不写。
+    examples: [],
+    caution: item.caution,
+    needsFolder: item.needsFolder,
+    addsTo: item.addsTo,
+    installs: item.installs,
+    busy: item.busy,
+  }
+}
+
+export function toExtensionsState(overview: SkillsOverview | null, loadError: string | null): ExtensionsState {
+  if (overview?.ready) return { status: 'ready', items: overview.items.map(toExtensionItem), bundles: [], problems: overview.problems }
+  return loadError === null ? { status: 'loading' } : { status: 'failed', message: loadError }
+}
+
+/** 先听着再去读：读的时候变过的以听到的为准。做完一件事的那句话也从这里来。 */
+export function watchSkills(
+  api: Pick<SkillsApi, 'getOverview' | 'subscribe'>,
+  onOverview: (overview: SkillsOverview) => void,
+  onError: (message: string) => void,
+  onFinished: (message: string) => void,
+): () => void {
+  let current = true
+  let heard = false
+  const unsubscribe = api.subscribe((event) => {
+    if (!current) return
+    if (event.type === 'finished') onFinished(event.message)
+    else {
+      heard = true
+      onOverview(event.overview)
+    }
+  })
+  void api.getOverview()
+    .then((result) => {
+      if (!current || heard) return
+      if (result.ok) onOverview(result.data)
+      else onError(result.error.customerMessage)
+    })
+    .catch(() => { if (current && !heard) onError('插件和技能暂时读不到，请重新读取') })
+  return () => {
+    current = false
+    unsubscribe()
+  }
+}
+
+/** 登记成了什么都不说，做完由事件来说；没登记成的当场说为什么。 */
+export async function sendSkillAction(send: () => Promise<ReplyBase>, notify: (text: string) => void): Promise<void> {
+  try {
+    const result = await send()
+    if (!result.ok) notify(result.error.customerMessage)
+  } catch {
+    notify('没有做成，请稍后再试')
+  }
+}
+
+export async function connectServer(api: Pick<SkillsApi, 'connectServer'>, connection: ServerConnection): Promise<string | null> {
+  try {
+    const result = await api.connectServer(connection)
+    return result.ok ? null : result.error.customerMessage
+  } catch {
+    return '没有连接成功，请核对名称和地址'
+  }
+}
+
+function SkillsHostPage({ domains, showToast }: HostPageProps<'skills'>) {
+  const api = domains.skills
+  const [overview, setOverview] = useState<SkillsOverview | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const state = useMemo(() => toExtensionsState(overview, loadError), [overview, loadError])
+
+  useEffect(() => watchSkills(api, (next) => {
+    setOverview(next)
+    setLoadError(null)
+  }, setLoadError, (text) => showToast({ text })), [api, attempt, showToast])
+
+  function act(send: () => Promise<ReplyBase>) {
+    void sendSkillAction(send, (text) => showToast({ text }))
+  }
+
+  const canCustomize = overview?.hasTools === true
+  return (
+    <PluginsPage
+      state={state}
+      onReload={() => {
+        setLoadError(null)
+        if (overview === null) setAttempt((count) => count + 1)
+        else act(() => api.refresh())
+      }}
+      onAdd={(itemId) => act(() => api.addItem({ itemId }))}
+      // 成套添加还没有核实过的内容，不会显示出来。
+      onAddBundle={() => undefined}
+      onToggle={(itemId, installIds, enabled) => act(() => api.setEnabled({ itemId, installIds, enabled }))}
+      onRemove={(itemId, installIds) => act(() => api.removeItem({ itemId, installIds }))}
+      onImportFolder={canCustomize ? () => act(() => api.importSkill({ from: 'folder' })) : undefined}
+      onImportArchive={canCustomize ? () => act(() => api.importSkill({ from: 'archive' })) : undefined}
+      onConnectServer={canCustomize ? (connection) => connectServer(api, connection) : undefined}
+    />
+  )
+}
+
+export const skillsPage = defineHostPage({
+  id: 'skills',
+  requires: ['skills'],
+  entry: { label: '技能插件', icon: 'puzzle' },
+  Page: SkillsHostPage,
+})

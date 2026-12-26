@@ -128,6 +128,7 @@ const uiDomainMethods = {
   // 灵感和作品（inspiration）
 
   // 插件和技能（skills）
+  skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
 

@@ -36,6 +36,7 @@ export { createInvitesRuntime as invites } from './invites'
 // 灵感和作品（inspiration）
 
 // 插件和技能（skills）
+export { createSkillsRuntime as skills } from './skills'
 
 // 画布（canvas）
 

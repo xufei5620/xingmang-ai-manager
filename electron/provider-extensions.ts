@@ -2788,7 +2788,7 @@ export class ProviderExtensionService {
       const source = resolveSkillImportSource(input.source ?? '')
       const root = ownSkillRoot(provider, this.homeDirectory, repositoryRoot, input.scope ?? 'user')
       if (!root) throw new Error('该项属于某个项目，请先选择该项目的文件夹后再操作。')
-      copySkillImport(source, root)
+      await copySkillImport(source, root)
     } else if (input.action === 'uninstall') {
       if (!input.id || !path.isAbsolute(input.id)) throw new Error('Skill 路径必须是绝对路径')
       const requested = pathKey(path.resolve(input.id))
@@ -2798,7 +2798,7 @@ export class ProviderExtensionService {
       if (!skill || !inOwnSkillRoot(provider, skill.id, this.homeDirectory, repositoryRoot)) {
         throw new Error('Skill 路径不在受管目录中')
       }
-      moveSkillToTrash(skill.id, trashDirectory)
+      await moveSkillToTrash(skill.id, trashDirectory)
     } else {
       throw new Error('当前 Provider 不支持该原生操作')
     }
