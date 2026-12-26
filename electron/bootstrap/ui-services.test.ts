@@ -632,7 +632,11 @@ describe('ui-services bootstrap host', () => {
       prepareToQuit: async () => { calls.push('prepare-to-quit') },
       dispose: () => { calls.push('dispose') },
     }))
-    const overrides = { createDomains, domains: {} as NonNullable<UiServicesHostOptions['domains']> }
+    const overrides = {
+      createDomains,
+      domains: {} as NonNullable<UiServicesHostOptions['domains']>,
+      quiesceChat: async () => { calls.push('quiesce-chat') },
+    }
 
     const classic = createHostHarness(await makeTempUserDataDir(), 'classic', true, overrides)
     classic.host.onQuiesceBeforePaymentSuspend()
@@ -654,6 +658,6 @@ describe('ui-services bootstrap host', () => {
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'quiesce-chat', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
   })
 })

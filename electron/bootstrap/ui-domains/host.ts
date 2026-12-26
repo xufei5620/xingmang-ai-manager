@@ -80,6 +80,10 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     notifyCustomer: options.notifyCustomer,
     sessionFetch: options.sessionFetch,
     routedRelayFetch: options.routedRelayFetch,
+    hostedChats: options.hostedChats,
+    unattendedModel: options.unattendedModel,
+    windowsExecution: options.windowsExecution,
+    remoteFeatures: options.remoteFeatures,
     captureAccount() {
       const captured = transitioning || disposed ? null : readAccountLease()
       if (!captured) return null

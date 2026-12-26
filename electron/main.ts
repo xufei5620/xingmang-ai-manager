@@ -3361,6 +3361,11 @@ if (!hasSingleInstanceLock) {
         notify: (request) => hostNotifier()(request),
         sessionFetch,
         routedRelayFetch,
+        // 对话服务的内部入口、没人看着时用的模型接好以后，换成返回那一份。
+        hostedChats: () => null,
+        unattendedModel: () => null,
+        windowsExecution: windowsCliExecution,
+        remoteFeatures,
       },
     })
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())

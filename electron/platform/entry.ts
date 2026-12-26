@@ -37,10 +37,8 @@ function refuseLaunch(refusal: LinuxLaunchRefusal): void {
   void app.whenReady()
     .then(() => dialog.showErrorBox(notice.title, notice.message))
     .catch(() => undefined)
-    .finally(() => {
-      if (scratch) {
-        try { fs.rmSync(scratch, { recursive: true, force: true }) } catch { /* temporary directory */ }
-      }
+    .finally(async () => {
+      if (scratch) await fs.promises.rm(scratch, { recursive: true, force: true }).catch(() => undefined)
       app.exit(1)
     })
 }

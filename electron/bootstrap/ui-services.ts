@@ -105,6 +105,11 @@ export interface UiServicesHostOptions {
   /** 各领域公用的环境（ui-domains/types.ts）。不给就一个领域都不接。 */
   readonly domains?: Omit<UiDomainHostParts, 'accountClient' | 'billing'>
   readonly createDomains?: typeof createUiDomainsHost
+  /**
+   * 换账号时停掉对话服务。排在各领域后面：手机遥控、自动任务收尾要叫自己开的对话停下，
+   * 对话服务先停的话，它们就停不成了。
+   */
+  readonly quiesceChat?: () => Promise<void>
 }
 
 export interface UiServicesHost {
@@ -519,7 +524,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       billingAdapter.suspendPayment()
       domains?.beginQuiesce()
     },
-    domainsQuiesced: () => domains?.quiesced() ?? Promise.resolve(),
+    async domainsQuiesced() {
+      await domains?.quiesced()
+      await options.quiesceChat?.()
+    },
     activeWork: () => domains?.activeWork() ?? [],
     prepareToQuit: () => domains?.prepareToQuit() ?? Promise.resolve(),
     onAccountChanged() {

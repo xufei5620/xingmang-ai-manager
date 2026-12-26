@@ -4,14 +4,10 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
 // Electron 自带的 fs.rmSync 带 recursive 时，在 Windows 上会顺着里面的联接走，把联接指向的文件夹也删空；
-// fs.promises.rm 只删联接本身。文件夹里可能有客户放的东西，新代码一律用 fs.promises.rm 或 remove-tree.ts。
+// fs.promises.rm 只删联接本身。文件夹里可能有客户放的东西，新代码一律用 fs.promises.rm 或 remove-tree.ts 里的两个。
 // 下面是定这条规矩之前就有的几处，只许减少：改掉一处就把数字减一，减到 0 就删掉那一行。
 const existingCalls: Readonly<Record<string, number>> = {
-  'electron/acceleration-electron-profile.ts': 1,
-  'electron/backups.ts': 4,
   'electron/codex-extensions.ts': 2,
-  'electron/darwin-cli-staging.ts': 1,
-  'electron/platform/entry.ts': 1,
   'electron/skill-import-snapshot.ts': 1,
 }
 

@@ -6,7 +6,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import ts from 'typescript'
 import { afterEach, describe, expect, it } from 'vitest'
-import { removeTree } from './remove-tree'
+import { removeTree, removeTreeSync } from './remove-tree'
 
 const execFileAsync = promisify(execFile)
 const requireFromTest = createRequire(__filename)
@@ -129,5 +129,37 @@ describe('removeTree', () => {
 
     expect(installer).toContain('removeTree(')
     expect(installer).not.toMatch(/\bfs\.(?:promises\.)?rm(?:Sync)?\(/)
+  })
+})
+
+describe('removeTreeSync', () => {
+  it('deletes nested folders and links, never what a link points to', () => {
+    const root = temporaryRoot()
+    const kept = path.join(root, 'customer')
+    const target = path.join(root, 'backup')
+    fs.mkdirSync(kept)
+    fs.writeFileSync(path.join(kept, 'keep.txt'), 'keep')
+    fs.mkdirSync(path.join(target, 'deep', 'deeper'), { recursive: true })
+    fs.writeFileSync(path.join(target, 'deep', 'file.txt'), 'x')
+    // Windows 上 junction 不要特权，正是 fs.rmSync 会顺着走的那一种。
+    fs.symlinkSync(kept, path.join(target, 'deep', 'link'), process.platform === 'win32' ? 'junction' : 'dir')
+    removeTreeSync(target)
+    expect(fs.existsSync(target)).toBe(false)
+    expect(fs.readFileSync(path.join(kept, 'keep.txt'), 'utf8')).toBe('keep')
+  })
+
+  it('removes a link given as the target itself without touching its folder', () => {
+    const root = temporaryRoot()
+    const kept = path.join(root, 'customer')
+    fs.mkdirSync(kept)
+    const link = path.join(root, 'link')
+    fs.symlinkSync(kept, link, process.platform === 'win32' ? 'junction' : 'dir')
+    removeTreeSync(link)
+    expect(fs.existsSync(link)).toBe(false)
+    expect(fs.existsSync(kept)).toBe(true)
+  })
+
+  it('reports a missing folder instead of pretending it was removed', () => {
+    expect(() => removeTreeSync(path.join(temporaryRoot(), 'missing'), 2)).toThrow(expect.objectContaining({ code: 'ENOENT' }))
   })
 })
