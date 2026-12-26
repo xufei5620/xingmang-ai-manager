@@ -1,5 +1,5 @@
 import type { ChatErrorCode, ChatPermissionPromptRequest } from '../ui-bridge/core/chat-contract'
-import type { HostedChatEvent, HostedChatPort, HostedChatProviderId, HostedChatWriteTarget } from '../native-chat/internal/types'
+import type { HostedChatEvent, HostedChatFileChange, HostedChatPort, HostedChatProviderId, HostedChatWriteTarget } from '../native-chat/internal/types'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { AgentEvent, AgentFailureKind, AgentPort, AgentRequestedAction } from './agent-port'
 
@@ -20,7 +20,14 @@ export function classifyChatFailure(code: ChatErrorCode, online: boolean): Agent
   return 'unknown-error'
 }
 
-function readAction(request: ChatPermissionPromptRequest, targets: ReadonlyArray<HostedChatWriteTarget> | null): AgentRequestedAction {
+/** 内容完整、而且只删除文件的，才能照文件清单出「删除几个文件」那张卡片；又删又改的说不清，不算。 */
+function readRemovals(request: ChatPermissionPromptRequest, changes: ReadonlyArray<HostedChatFileChange> | null): ReadonlyArray<string> | null {
+  if (!request.approval.complete || request.approval.kind !== 'delete-file' || !changes || changes.length === 0) return null
+  return changes.every(({ change }) => change === 'delete') ? changes.map(({ absolutePath }) => absolutePath) : null
+}
+
+function readAction(request: ChatPermissionPromptRequest, targets: ReadonlyArray<HostedChatWriteTarget> | null, removals: ReadonlyArray<string> | null): AgentRequestedAction {
+  if (removals) return { kind: 'files', files: removals.map((file) => ({ path: file, operation: 'delete' })) }
   if (targets) return { kind: 'files', files: targets.map(({ absolutePath }) => ({ path: absolutePath, operation: 'write' })) }
   const { approval } = request
   if (approval.command) return { kind: 'command', command: approval.command }
@@ -56,14 +63,15 @@ export function createHostedAgents({ chats, isOnline, getLease, platform }: Host
     else if (event.type === 'approval-opened') {
       const { request, writeTargets, fileChanges } = event
       const refused = refusals.get(event.clientRequestId) ?? 0
-      if (writeTargets === null && (request.approval.kind === 'edit-file' || request.approval.kind === 'delete-file') && refused < maximumSilentRefusals) {
+      const removals = readRemovals(request, fileChanges)
+      if (writeTargets === null && removals === null && (request.approval.kind === 'edit-file' || request.approval.kind === 'delete-file') && refused < maximumSilentRefusals) {
         // 说不清要写哪几个文件，就没法先留副本，不能放行；客户在这里也只能点拒绝，所以先让它换个办法再来。
         refusals.set(event.clientRequestId, refused + 1)
         const moves = fileChanges?.some(({ change }) => change === 'delete' || change === 'move')
-        void chats.respondApproval({ lease, conversationId: event.conversationId, requestId: request.requestId, decision: 'deny', reason: moves ? '删除或挪动文件请改用命令，一次一个，会请客户确认。' : '请一次只写一个文件，并写明完整的文件名。' }).catch(() => undefined)
+        void chats.respondApproval({ lease, conversationId: event.conversationId, requestId: request.requestId, decision: 'deny', reason: moves ? '删除请单独做，不要跟别的修改放在一起；挪动请改用命令。一次一个，会请客户确认。' : '请一次只写一个文件，并写明完整的文件名。' }).catch(() => undefined)
         return
       }
-      emit({ ...scope, type: 'approval-requested', approvalId: request.requestId, action: readAction(request, writeTargets), incomplete: !request.approval.complete })
+      emit({ ...scope, type: 'approval-requested', approvalId: request.requestId, action: readAction(request, writeTargets, removals), incomplete: !request.approval.complete })
     } else if (event.type === 'question-opened') emit({ ...scope, type: 'question-requested', questionId: event.request.requestId, questions: event.request.questions })
     else if (event.type === 'step') {
       const { activity } = event.message

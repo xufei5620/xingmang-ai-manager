@@ -324,6 +324,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   const owners = new Map<string, Map<string, StoredTask>>()
   /** 这次打开以后开始、还没做完的。只有它们的副本不许清。 */
   const running = new Set<string>()
+  /** 客户答应盖掉的那一版，和盖掉以前记着的 AI 那一版。只在写完核对之前有用。 */
+  const attempts = new Map<string, { readonly version: string; readonly after: StoredChange['after'] }>()
   /** 只在内存里：重开电脑以后，没关掉的工具也没了。 */
   const stillWriting = new Set<string>()
   const versions = new Map<string, number>()
@@ -488,6 +490,23 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     change.uncertain = false
     change.updatedAt = timestamp()
     task.changes = [...task.changes]
+  }
+
+  /**
+   * The customer agreed to lose their own edit, but then nothing was written. Recording what is
+   * on disk as the AI's version would let the next write replace that edit without asking.
+   */
+  async function settle(folder: ProjectFolder, task: StoredTask, change: StoredChange): Promise<boolean> {
+    const attempt = attempts.get(change.changeId)
+    attempts.delete(change.changeId)
+    if (attempt && change.pending?.destination === null && versionOf(await inspect(resolveFolderFile(folder, shownPath(change)))) === attempt.version) {
+      change.after = attempt.after
+      change.pending = null
+      return false
+    }
+    await observe(folder, task, change)
+    await discardIfUnchanged(task, change)
+    return task.changes.includes(change)
   }
 
   async function discardIfUnchanged(task: StoredTask, change: StoredChange): Promise<void> {
@@ -874,6 +893,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       let current: FileFingerprint | null = null
       const previous = structuredClone(task.changes)
       let copy: StoredCopy | null = null
+      let attempt: { readonly version: string; readonly after: StoredChange['after'] } | null = null
       try {
         const folder = reopenProjectFolder(task.folder)
         const file = resolveFolderFile(folder, input.path)
@@ -915,6 +935,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           if (!keptAlready && currentVersion !== input.customerAcceptedEdit) {
             return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion }
           }
+          if (!keptAlready && !lostCopy) attempt = { version: currentVersion, after: change.after }
         }
         if (lostCopy) {
           const present = stats ? await inspect(file) : null
@@ -948,6 +969,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         // longer belongs to anyone who agreed to it.
         if (await currentTask(input.taskId) !== task || task.status !== 'running') throw new FileChangedError()
         await save(task)
+        if (attempt) attempts.set(change.changeId, attempt)
         return { ok: true, changeId: change.changeId, relativeLocation: file.relative, hasCopy: change.originalPath === null || change.copy !== null || input.kind === 'move' }
       } catch (error) {
         task.changes = previous
@@ -966,11 +988,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const task = await requireOpenedTask(taskId)
       const change = task.changes.find((item) => item.changeId === changeId)
       if (!change?.pending) return change !== undefined
-      await observe(reopenProjectFolder(task.folder), task, change)
-      await discardIfUnchanged(task, change)
+      const written = await settle(reopenProjectFolder(task.folder), task, change)
       await save(task)
       await announce(task)
-      return task.changes.includes(change)
+      return written
     }),
 
     beginCommand: async (taskId) => {
@@ -1083,8 +1104,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const folder = openFolder(task)
       for (const change of [...task.changes]) {
         if (!change.pending || !folder) continue
-        await observe(folder, task, change).catch(() => undefined)
-        await discardIfUnchanged(task, change)
+        await settle(folder, task, change).catch(() => undefined)
       }
       task.status = status
       task.interruptionReason = status === 'interrupted' ? reason ?? 'stopped-by-customer' : null
