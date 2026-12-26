@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
@@ -9,6 +9,7 @@ import { useBoardSize } from './board/use-board-size'
 import { cropRatios, dragCrop, fitCrop, type CropHandle } from './crop'
 import { editToolAvailable } from './features'
 import { BlockNotice, ModelBar, pictureWork, SizePicker, SpendButton } from './GenerationControls'
+import { maximumPrompt } from './generation-options'
 import { MaskSurface, MaskToolbar } from './MaskEditor'
 import { describeProblem, ProblemButton } from './OutputTile'
 import { useSubmitOnce } from './use-submit-once'
@@ -183,6 +184,11 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
     else if (tool === 'extend') onSubmit({ tool, prompt: text, sides })
     else if (tool === 'angle') onSubmit({ tool, ...angle })
   }
+  // 窗口矮时结果在下面，有了新动静就滚到眼前，客户不会以为没反应又点一次。
+  const news = outputs.map(({ id, status }) => `${id} ${status}`).join()
+  useEffect(() => {
+    if (news) side.current?.querySelector('.canvas-edit-result')?.scrollIntoView({ block: 'nearest' })
+  }, [news])
   const waiting = outputs.filter(({ status }) => status === 'running' || status === 'queued').length
   const incomplete = (tool === 'mask' && (strokes.length === 0 || !prompt.trim())) || (tool === 'background' && !prompt.trim() && !backgroundId) || (tool === 'extend' && sides.length === 0)
 
@@ -234,7 +240,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
     const task = tool === 'mask' ? 'mask' as const : 'edit' as const
     panel = (
       <div className="canvas-card canvas-edit-panel describe">
-        <textarea aria-label={placeholders[tool]} placeholder={placeholders[tool]} value={prompt} onChange={(event) => setPrompts({ ...prompts, [tool]: event.target.value })} />
+        <textarea maxLength={maximumPrompt} aria-label={placeholders[tool]} placeholder={placeholders[tool]} value={prompt} onChange={(event) => setPrompts({ ...prompts, [tool]: event.target.value })} />
         <div className="canvas-edit-models"><ModelBar task={task} options={options} /></div>
         <BlockNotice options={options} />
         <div className="canvas-edit-submit"><SizePicker task={task} options={options} /><span className="xm-spacer" />{generateButton(task)}</div>

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   addNodes, boundsOf, canConnect, connect, createNode, fitView, groupNodes, layoutEdges, linkedTexts, moveNodes, nearestNode, nodeRect, nodesInRect, overlaps, pasteNodes, pickNodes, placePictures, rectBetween,
-  referencesOf, regroup, removeNodes, resizeNode, restoreNodes, textHeight, titleHeight, toBoard, zoomAt, zoomLabel, type BoardDocument, type BoardNode,
+  limitText, maximumEdges, maximumNodeText, referencesOf, regroup, removeNodes, resizeNode, restoreNodes, savedDocument, textHeight, titleHeight, toBoard, zoomAt, zoomLabel, type BoardDocument, type BoardNode,
 } from './board-model'
 
 function node(id: string, x: number, y: number, change: Partial<BoardNode> = {}): BoardNode {
@@ -168,6 +168,30 @@ describe('placing generated pictures', () => {
   it('sends the linked pictures and words along with the selected picture', () => {
     expect(referencesOf(chain, 'b').map(({ id }) => id)).toEqual(['a'])
     expect(linkedTexts(chain, 'b')).toEqual(['橙香'])
+  })
+})
+
+describe('saving a board', () => {
+  it('leaves out everything that is only for display, because the main program refuses unknown fields', () => {
+    const saved = savedDocument({
+      nodes: [node('a', 0, 0, { assetId: 'asset-a', previewUrl: 'data:image/webp;base64,x', mediaUrl: 'x', charge: 'unknown', state: undefined, groupId: undefined })],
+      edges: [{ id: 'ab', from: 'a', to: 'b' }],
+    })
+    expect(Object.keys(saved.nodes[0] ?? {})).toEqual(['id', 'kind', 'title', 'x', 'y', 'width', 'height', 'assetId'])
+    expect(saved.edges).toEqual([{ id: 'ab', from: 'a', to: 'b' }])
+  })
+
+  it('keeps what is needed to look an unclear result up after a restart', () => {
+    expect(savedDocument({ nodes: [node('a', 0, 0, { state: 'unconfirmed', operationId: 'output-1' })], edges: [] }).nodes[0]).toMatchObject({ state: 'unconfirmed', operationId: 'output-1' })
+  })
+
+  it('never cuts an emoji in half and stays within what can be saved', () => {
+    expect(limitText('字😀😀', 2)).toBe('字😀')
+    expect(savedDocument({ nodes: [node('a', 0, 0, { kind: 'text', text: '字'.repeat(maximumNodeText + 5), title: '名'.repeat(300) })], edges: [] }).nodes[0]).toMatchObject({ text: '字'.repeat(maximumNodeText), title: '名'.repeat(200) })
+    const nodes = [node('s', 0, 0), node('t', 200, 0)]
+    const full = { nodes, edges: Array.from({ length: maximumEdges }, (_, index) => ({ id: `e${index}`, from: 'x', to: 'y' })) }
+    expect(canConnect(full, 's', 't')).toBe(false)
+    expect(addNodes(full, [node('u', 0, 0)], [{ id: 'su', from: 's', to: 'u' }]).edges).toHaveLength(maximumEdges)
   })
 })
 

@@ -1,6 +1,6 @@
 import type { BoardDocument, BoardView } from '../pages/canvas/board/board-model'
 import type { EditImageStart } from '../pages/canvas/EditImagePage'
-import type { AssistantState, CanvasAsset, CanvasEntry, CanvasFeatures, CanvasSection, CanvasTemplate, EditableImage, GenerationBlock, GenerationModel, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, KitItem, PromptSample, VideoTurn } from '../pages/canvas/types'
+import type { AssistantState, CanvasAsset, CanvasEntry, CanvasFeatures, CanvasSection, CanvasTemplate, ClassicBoard, EditableImage, GenerationBlock, GenerationModel, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, KitItem, PromptSample, VideoTurn } from '../pages/canvas/types'
 import dPer5 from '../assets/canvas/samples/d-per5.webp'
 import fOld1 from '../assets/canvas/samples/f-old1.webp'
 import fOld2 from '../assets/canvas/samples/f-old2.webp'
@@ -244,6 +244,12 @@ export interface CanvasScreen {
   block?: GenerationBlock
   saveProblem?: 'failed' | 'changed-elsewhere'
   editOutputs?: ReadonlyArray<GenerationOutput>
+  /** 旧版画布里还有没导入的。 */
+  classic?: ReadonlyArray<ClassicBoard>
+  /** 上一次没查清又点了生成。 */
+  unresolved?: boolean
+  /** 素材一页一页拿。 */
+  pagedAssets?: boolean
   /** 从应用中心进来的；不写就是从首页。 */
   fromApps?: boolean
 }
@@ -296,5 +302,8 @@ export const canvasExtraScreens: Readonly<Record<string, CanvasScreen>> = {
   imageUnconfirmed: { section: 'image', output: { id: 'second-2', status: 'unconfirmed' } },
   editUnconfirmed: { section: 'edit', edit: { tool: 'angle' }, editOutputs: [{ id: 'edit-1', status: 'unconfirmed' }, { id: 'edit-2', status: 'failed', charge: 'not-charged', message: '图片太大，换一张再试' }] },
   nodeStates: { ...board, boardId: 'states' },
+  classic: { section: 'all', classic: [{ id: 'old-1', name: '春季海报', editedLabel: '11 月 3 日', nodeCount: 18 }, { id: 'old-2', name: '门店菜单，第二版', editedLabel: '10 月 21 日', nodeCount: 7 }] },
+  unresolved: { section: 'image', unresolved: true },
+  pagedAssets: { section: 'assets', pagedAssets: true },
   crowded: { section: 'board', boardId: 'crowded' },
 }

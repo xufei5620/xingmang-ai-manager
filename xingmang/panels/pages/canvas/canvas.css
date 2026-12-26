@@ -116,6 +116,18 @@
 .canvas-board-card > .canvas-picture { height: 240px; border-radius: 18px; display: grid; place-items: center; color: var(--ink-3); box-shadow: 0 0 0 1px #14284a1a; transition: .18s; }
 .canvas-board-card em { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 0 28px; font-size: 14px; line-height: 1.5; font-style: normal; text-align: center; color: var(--ink-2); }
 .canvas-board-card:disabled { cursor: default; }
+.canvas-classic { padding: 4px 24px 28px; }
+.canvas-classic h2 { font-size: 17px; }
+.canvas-classic > p { margin: 3px 0 12px; font-size: 13px; color: var(--ink-3); }
+.canvas-classic .canvas-card { display: flex; align-items: center; gap: 12px; padding: 10px 14px; margin-top: 8px; border-radius: 14px; }
+.canvas-classic .canvas-card > span { flex: 1; min-width: 0; }
+.canvas-classic b { display: block; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.canvas-classic small { font-size: 13px; color: var(--ink-3); }
+.canvas-more-below { height: 1px; }
+.canvas-unresolved { padding: 22px 24px 20px; background: var(--card); border-radius: 22px; box-shadow: 0 0 0 1px var(--line), 0 30px 80px #0c1a3355; }
+.canvas-unresolved h2 { font-size: 18px; }
+.canvas-unresolved p { margin: 10px 0 20px; line-height: 1.65; color: var(--ink-2); }
+.canvas-unresolved > div { display: flex; justify-content: flex-end; gap: 10px; }
 .canvas-board-card:not(:disabled):hover > .canvas-picture { transform: translateY(-2px); box-shadow: 0 12px 28px #12294d24; }
 .canvas-board-card > span:last-child { display: flex; align-items: center; margin-top: 10px; padding: 0 3px; }
 .canvas-board-card b { flex: 1; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -231,7 +243,7 @@
 .canvas-backgrounds button { width: 64px; height: 64px; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 2px #ffffffb3; }
 .canvas-backgrounds button[aria-checked='true'] { box-shadow: 0 0 0 3px #4a86d8; }
 .canvas-backgrounds img { width: 100%; height: 100%; object-fit: cover; }
-.canvas-extend { position: absolute; top: 0; bottom: 0; width: 112px; background: #ffffff66; backdrop-filter: blur(5px); display: grid; place-items: center; color: #22375a; }
+.canvas-extend { position: absolute; top: 0; bottom: 0; width: min(112px, 22%); background: #ffffff66; backdrop-filter: blur(5px); display: grid; place-items: center; color: #22375a; }
 .canvas-extend.left { left: 0; }
 .canvas-extend.right { right: 0; }
 .canvas-extend[aria-pressed='true'] { background: #dbe8fbb3; box-shadow: inset 0 0 0 2.5px #4a86d8; color: #2560b8; }
@@ -339,7 +351,28 @@
   .canvas-kit-results { grid-template: 'main' 300px 'poster' 400px 'banner' 190px 'detail' 420px / 1fr; }
   .canvas-featured > img { mask: linear-gradient(90deg, #0000 32%, #000 74%); }
 }
+/* 窗口矮时，花钱的那个按钮不用滚就看得见。 */
+@container xm-main (max-height: 850px) {
+  .canvas-kit-form { display: grid; grid-template-columns: 1fr 1fr; align-content: start; }
+  .canvas-kit-items { grid-column: 1 / -1; }
+  .canvas-kit-picture > button { height: 120px; }
+}
+@container xm-main (max-height: 740px) {
+  .canvas-edit-panel.angle { margin-top: 14px; padding: 6px 16px 12px; }
+  .canvas-cube { height: 100px; }
+  .canvas-cube > div { scale: .62; }
+  .canvas-angle { height: 32px; margin-top: 2px; }
+  .canvas-angle-presets + .canvas-angle { margin-top: 8px; }
+  .canvas-edit-panel.angle .canvas-edit-models { margin-top: 8px; }
+}
 @container xm-main (max-height: 660px) {
+  .canvas-kit { padding-top: 10px; }
+  .canvas-kit-form { gap: 12px; }
+  .canvas-kit-picture { padding: 10px; }
+  .canvas-kit-picture > b { font-size: 14px; margin-bottom: 7px; }
+  .canvas-kit-picture > button { height: 84px; }
+  .canvas-kit-items { padding: 11px 15px 13px; }
+  .canvas-kit-items > button[role='checkbox'] { height: 28px; }
   .canvas-edit { grid-template-rows: minmax(160px, 1fr) 68px; gap: 12px 16px; padding: 12px 24px 16px; }
   .canvas-edit-side { margin: -12px -24px -16px -16px; }
   .canvas-edit-side .xm-scroll-view > div { padding: 12px 24px 16px 16px; }

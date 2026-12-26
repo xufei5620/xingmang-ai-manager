@@ -28,6 +28,14 @@ export interface CanvasEntry {
   problem?: 'damaged' | 'newer-version'
 }
 
+/** 0.2 版画布里还没导入的画布。 */
+export interface ClassicBoard {
+  id: string
+  name: string
+  editedLabel: string
+  nodeCount: number
+}
+
 export type GenerationTask = 'image' | 'edit' | 'mask' | 'video'
 export type GenerationLogoName = 'openai' | 'google' | 'jimeng' | 'grok' | 'minimax'
 
