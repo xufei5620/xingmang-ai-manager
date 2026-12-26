@@ -1354,6 +1354,19 @@ test('the history-site Mac package is built against its own update directory, an
   )
 })
 
+test('the 1.0 UI choice reaches the Mac packager, while the default package and the shared checks stay as they were', (t) => {
+  const env = (extra) => ({ PATH: '/usr/bin:/bin', CSC_NAME: 'XingMang Free Update Identity', XINGMANG_MAC_SIGNING_SHA256: fingerprint, ...extra })
+  const next = resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_UI: '1.0' }) }))
+  assert.equal(next.builderEnvironment.XINGMANG_UI, '1.0')
+  assert.equal('XINGMANG_UI' in next.baseEnvironment, false)
+
+  for (const value of [undefined, '']) {
+    const classic = resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_UI: value }) }))
+    assert.equal('XINGMANG_UI' in classic.builderEnvironment, false)
+  }
+  assert.throws(() => resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_UI: '1' }) })), /XINGMANG_UI 只接受精确的 1\.0 或留空/)
+})
+
 test('a kept CI package lands in a directory the workflow can name in advance', async (t) => {
   const projectRoot = temporaryProject(t)
   const removed = []

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -353,6 +354,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     })
 
     const sendRes = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: 'conv-ready-claude',
       text: '开始可观测的流式轮次',
     })
@@ -399,6 +401,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
 
     // 再发一轮，验证 flushTurns 能推进完结
     const run2 = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: 'conv-ready-claude',
       text: '完整跑完第二轮',
     })
@@ -895,7 +898,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       }
     })
 
-    const sent1 = await stopBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '测试同步重入停止' })
+    const sent1 = await stopBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: 'conv-ready-claude', text: '测试同步重入停止' })
     expect(sent1.ok && sent1.data.accepted).toBe(true)
     await stopBackend.flushTurns()
     await new Promise((r) => setTimeout(r, 90))
@@ -930,7 +933,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       }
     })
 
-    await switchBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '测试回调内切号隔离' })
+    await switchBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: 'conv-ready-claude', text: '测试回调内切号隔离' })
     await switchBackend.flushTurns()
     expect(switched).toBe(true)
     const staleDeltaOrComplete = switchEvents.filter(
@@ -943,6 +946,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
   it('codex-review P2: unlocks zero-balance chat gate after redemption and preserves message attachments', async () => {
     const backend = createMockUiBackend({ scenario: 'zero-balance', siteId: 'xm' })
     const blocked = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: 'conv-ready-claude',
       text: '零余额尝试发送',
     })
@@ -959,6 +963,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(balance.ok && balance.data.displayAmount).toBe(10)
 
     const emptyInvalid = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: 'conv-ready-claude',
       text: '   ',
     })
@@ -981,6 +986,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     if (!stagedDesign.ok) return
     const attachment = stagedDesign.data.added[0]!
     const resumed = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: 'conv-ready-claude',
       text: '',
       attachments: [attachment],
@@ -1091,7 +1097,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(ownConv.data.billingSourceKind).toBe('customer-own-credential')
 
     noDs.setOwnDeepSeekCredentialConfigured(false)
-    const midBlocked = await noDs.chat.sendMessage({ conversationId: ownConv.data.conversationId, text: '续聊测试' })
+    const midBlocked = await noDs.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: ownConv.data.conversationId, text: '续聊测试' })
     expect(midBlocked.ok).toBe(true)
     if (midBlocked.ok && !midBlocked.data.accepted) {
       expect(midBlocked.data.blocked.code).toBe('TOOL_NOT_CONFIGURED')
@@ -1119,7 +1125,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     if (!xmConv.ok) return
     lockTest.setOwnDeepSeekCredentialConfigured(true)
     lockTest.setSiteDeepSeekAvailable(false)
-    const lockedSend = await lockTest.chat.sendMessage({ conversationId: xmConv.data.conversationId, text: '不能自动切源' })
+    const lockedSend = await lockTest.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: xmConv.data.conversationId, text: '不能自动切源' })
     expect(lockedSend.ok && !lockedSend.data.accepted && lockedSend.data.blocked.code).toBe('TOOL_NOT_CONFIGURED')
   })
 
@@ -1231,6 +1237,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(defaultsSwitchedWarn.ok && defaultsSwitchedWarn.data.attachmentWarnings).toHaveLength(1)
 
     const sendWithWarnedImg = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: convRes.data.conversationId,
       text: '带图发给纯文字模型应拦截',
       attachments: [imgRef],
@@ -1250,6 +1257,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(optsAfterRemove.ok && optsAfterRemove.data.attachmentWarnings).toEqual([])
 
     const sendTextAfterRemove = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: convRes.data.conversationId,
       text: '保留文本附件正常发送',
       attachments: dropText.data.added,
@@ -1366,7 +1374,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       sub2ChatEvents.push(ev)
     })
 
-    await chatBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '多订阅同步切号' })
+    await chatBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: 'conv-ready-claude', text: '多订阅同步切号' })
     sub2ChatEvents.length = 0
     await chatBackend.flushTurns()
     expect(switchedInChat).toBe(true)
@@ -1393,7 +1401,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     chatLogout.chat.subscribe((ev) => {
       sub2LogoutEvents.push(ev)
     })
-    await chatLogout.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '首事件同步退出' })
+    await chatLogout.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: 'conv-ready-claude', text: '首事件同步退出' })
     await chatLogout.flushTurns()
     expect(loggedOutInChat).toBe(true)
     expect(sub2LogoutEvents.filter((e) => e.sessionRevision === oldLogoutRev)).toEqual([])
@@ -1454,7 +1462,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
         if (turn1DeltaCount === 2) {
           void flushBackend.chat.stopTurn({ conversationId: ev.conversationId, turnId: turn1Id })
           void flushBackend.chat
-            .sendMessage({ conversationId: ev.conversationId, text: '第二轮续发' })
+            .sendMessage({ clientRequestId: randomUUID(), conversationId: ev.conversationId, text: '第二轮续发' })
             .then((res) => {
               if (res.ok && res.data.accepted) turn2Id = res.data.turnId
             })
@@ -1462,7 +1470,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       }
     })
 
-    const sent1 = await flushBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '第一轮测试' })
+    const sent1 = await flushBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: 'conv-ready-claude', text: '第一轮测试' })
     expect(sent1.ok && sent1.data.accepted).toBe(true)
     if (!sent1.ok || !sent1.data.accepted) return
     turn1Id = sent1.data.turnId
@@ -1500,7 +1508,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
         if (t1Deltas === 2) {
           void timerBackend.chat.stopTurn({ conversationId: ev.conversationId, turnId: t1Id })
           void timerBackend.chat
-            .sendMessage({ conversationId: ev.conversationId, text: '真实定时器第二轮' })
+            .sendMessage({ clientRequestId: randomUUID(), conversationId: ev.conversationId, text: '真实定时器第二轮' })
             .then((res) => {
               if (res.ok && res.data.accepted) t2Id = res.data.turnId
             })
@@ -1511,7 +1519,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       }
     })
 
-    const tSent1 = await timerBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '真实定时器第一轮' })
+    const tSent1 = await timerBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: 'conv-ready-claude', text: '真实定时器第一轮' })
     expect(tSent1.ok && tSent1.data.accepted).toBe(true)
     if (!tSent1.ok || !tSent1.data.accepted) return
     t1Id = tSent1.data.turnId
@@ -1633,16 +1641,19 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     backend.chat.subscribe((ev) => skillEvents.push(ev))
 
     const dshSkillSend = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: dshConv.data.conversationId,
       text: '',
       skillIds: ['code-review', 'spec-audit'],
     })
     const codexSkillSend = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: codexConv.data.conversationId,
       text: '按约定检查边界',
       skillIds: ['code-review'],
     })
     const claudeSkillSend = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: claudeConv.data.conversationId,
       text: '顺便看下日志',
       skillIds: ['code-review'],
@@ -1677,6 +1688,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
 
     // 传入自带前缀或超限数量均拒绝
     const badPrefixSkill = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: dshConv.data.conversationId,
       text: '带前缀非法',
       skillIds: ['/code-review'],
@@ -1684,6 +1696,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(!badPrefixSkill.ok && badPrefixSkill.error.code).toBe('INVALID_INPUT')
 
     const tooManySkills = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: dshConv.data.conversationId,
       text: '超限技能数',
       skillIds: Array.from({ length: 17 }, (_, idx) => `skill-${idx}`),
@@ -1695,6 +1708,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const unsupportedSkillOpts = await backend.chat.getProviderOptions({ providerId: 'dsh' })
     expect(unsupportedSkillOpts.ok && unsupportedSkillOpts.data.skillSupport.supported).toBe(false)
     const unsupportedSkillSend = await backend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: dshConv.data.conversationId,
       text: '此时不支持技能',
       skillIds: ['code-review'],
@@ -1820,7 +1834,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
             stopped = true
             void backend.chat.stopTurn({ conversationId: conv.data.conversationId, turnId: turn1Id })
             void backend.chat
-              .sendMessage({ conversationId: conv.data.conversationId, text: '停止后立即续发第二轮' })
+              .sendMessage({ clientRequestId: randomUUID(), conversationId: conv.data.conversationId, text: '停止后立即续发第二轮' })
               .then((res) => {
                 if (res.ok && res.data.accepted) {
                   turn2Id = res.data.turnId
@@ -1840,6 +1854,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
           })
 
           const sent1 = await backend.chat.sendMessage({
+            clientRequestId: randomUUID(),
             conversationId: conv.data.conversationId,
             text: '校验多订阅停机有序性与第二分片完整正文',
           })
@@ -2020,6 +2035,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
 
     // 未暂存、跨对话、重复附件标识必须被拒绝
     const forgedSend = await attBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: attConv.data.conversationId,
       text: '伪造附件标识',
       attachments: [{ attachmentId: 'forged-att-id', name: 'x.txt', kind: 'text', sizeBytes: 100 }],
@@ -2027,6 +2043,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(!forgedSend.ok && forgedSend.error.code).toBe('ATTACHMENT_NOT_FOUND')
 
     const crossConvSend = await attBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: otherConv.data.conversationId,
       text: '跨对话借用附件',
       attachments: extraSelected.data.added,
@@ -2041,6 +2058,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(!crossConvOpts.ok && crossConvOpts.error.code).toBe('ATTACHMENT_NOT_FOUND')
 
     const dupAttSend = await attBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: attConv.data.conversationId,
       text: '重复附件',
       attachments: [extraSelected.data.added[0]!, extraSelected.data.added[0]!],
@@ -2049,6 +2067,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
 
     // 发送时篡改 name 或附加额外属性必须被拦截/剥离
     const tamperedSend = await attBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: attConv.data.conversationId,
       text: '篡改附件名',
       attachments: [{ ...extraSelected.data.added[0]!, name: 'C:\\Users\\alice\\leak.md' }],
@@ -2076,6 +2095,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     if (!selectedSix.ok) return
 
     const sendSix = await attBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: attConv.data.conversationId,
       text: '满额 6 个附件发送',
       attachments: selectedSix.data.added,
@@ -2122,6 +2142,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(!over25MiB.ok && over25MiB.error.code).toBe('ATTACHMENT_LIMIT_EXCEEDED')
 
     const send24MiB = await attBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: attConv.data.conversationId,
       text: '发送 24 MiB 附件',
       attachments: select24MiB.data.added,
@@ -2153,10 +2174,10 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const dshPro = await ctxBackend.chat.createConversation({ providerId: 'dsh', modelId: 'deepseek-v4-pro' })
     if (!dshFlash.ok || !gpt54.ok || !claudeSonnet.ok || !dshPro.ok) throw new Error('Expected context conversations')
 
-    await ctxBackend.chat.sendMessage({ conversationId: dshFlash.data.conversationId, text: '128k 核算' })
-    await ctxBackend.chat.sendMessage({ conversationId: gpt54.data.conversationId, text: '400k 核算' })
-    await ctxBackend.chat.sendMessage({ conversationId: claudeSonnet.data.conversationId, text: '200k 核算' })
-    await ctxBackend.chat.sendMessage({ conversationId: dshPro.data.conversationId, text: '未知窗口模型' })
+    await ctxBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: dshFlash.data.conversationId, text: '128k 核算' })
+    await ctxBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: gpt54.data.conversationId, text: '400k 核算' })
+    await ctxBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: claudeSonnet.data.conversationId, text: '200k 核算' })
+    await ctxBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: dshPro.data.conversationId, text: '未知窗口模型' })
     await ctxBackend.flushTurns()
 
     const expectedByConv = [
@@ -2230,24 +2251,25 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(balWithSubOnly.ok && balWithSubOnly.data.displayAmount).toBe(25.5)
 
     // (a) 未购订阅 + subscription_only（钱包有余额）-> 拦截
-    const unsubBlocked = await subBackend.chat.sendMessage({ conversationId: subConv.data.conversationId, text: '未购订阅' })
+    const unsubBlocked = await subBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: subConv.data.conversationId, text: '未购订阅' })
     expect(unsubBlocked.ok && !unsubBlocked.data.accepted && unsubBlocked.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
 
     // (b) 购订有效套餐 + subscription_only -> 放行
     const buyPlan = await subBackend.billing.subscription.purchaseWithBalance({ planId: 101 })
     expect(buyPlan.ok).toBe(true)
-    const activeAllowed = await subBackend.chat.sendMessage({ conversationId: subConv.data.conversationId, text: '有效订阅' })
+    const activeAllowed = await subBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: subConv.data.conversationId, text: '有效订阅' })
     expect(activeAllowed.ok && activeAllowed.data.accepted).toBe(true)
     await subBackend.flushTurns()
 
     // (c) 套餐刚到期 + subscription_only（钱包仍剩 $5.5）-> 拦截
     fakeNow = new Date('2027-02-01T00:00:00.000Z')
-    const expiredBlocked = await subBackend.chat.sendMessage({ conversationId: subConv.data.conversationId, text: '刚到期' })
+    const expiredBlocked = await subBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: subConv.data.conversationId, text: '刚到期' })
     expect(expiredBlocked.ok && !expiredBlocked.data.accepted && expiredBlocked.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
 
     // (d) 同到期时点切换为允许钱包回退的偏好（subscription_first / wallet_first）-> 立即放行
     await subBackend.billing.subscription.updateBillingPreference({ preference: 'subscription_first' })
     const fallbackAllowed = await subBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: subConv.data.conversationId,
       text: '允许钱包回退',
     })
@@ -2258,10 +2280,10 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     subBackend.setScenario('zero-balance')
     const zeroConv = await subBackend.chat.createConversation({ providerId: 'claude' })
     if (!zeroConv.ok) return
-    const zeroBlocked = await subBackend.chat.sendMessage({ conversationId: zeroConv.data.conversationId, text: '零余额' })
+    const zeroBlocked = await subBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: zeroConv.data.conversationId, text: '零余额' })
     expect(zeroBlocked.ok && !zeroBlocked.data.accepted && zeroBlocked.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
     await subBackend.billing.topup.redeemTopupCode({ code: 'RECOVER-2620-14' })
-    const zeroRecovered = await subBackend.chat.sendMessage({ conversationId: zeroConv.data.conversationId, text: '兑换后发送' })
+    const zeroRecovered = await subBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: zeroConv.data.conversationId, text: '兑换后发送' })
     expect(zeroRecovered.ok && zeroRecovered.data.accepted).toBe(true)
     await subBackend.flushTurns()
 
@@ -2276,6 +2298,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
 
     for (const invalidSkills of ['code-review', { length: 1 }, 123, null]) {
       const badSkillRes = await skillGuardBackend.chat.sendMessage({
+        clientRequestId: randomUUID(),
         conversationId: sgConv.data.conversationId,
         text: '携带非数组技能标识',
         skillIds: invalidSkills as unknown as readonly string[],
@@ -2321,7 +2344,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
           ) {
             continued = true
             void backend.chat
-              .sendMessage({ conversationId: conv.data.conversationId, text: `回调 ${callbackTrigger} 内续发` })
+              .sendMessage({ clientRequestId: randomUUID(), conversationId: conv.data.conversationId, text: `回调 ${callbackTrigger} 内续发` })
               .then((res) => {
                 if (res.ok && res.data.accepted) {
                   turn2Id = res.data.turnId
@@ -2331,6 +2354,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
         })
 
         const s1 = await backend.chat.sendMessage({
+          clientRequestId: randomUUID(),
           conversationId: conv.data.conversationId,
           text: `准备在 ${callbackTrigger} 续发`,
         })
@@ -2382,7 +2406,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
         ) {
           awaitContinued = true
           void awaitBackend.chat
-            .sendMessage({ conversationId: 'conv-await-permission', text: '交互答复回调内续发' })
+            .sendMessage({ clientRequestId: randomUUID(), conversationId: 'conv-await-permission', text: '交互答复回调内续发' })
             .then((res) => {
               if (res.ok && res.data.accepted) awaitTurn2Id = res.data.turnId
             })
@@ -2459,7 +2483,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       const beforeSelf = await expBackend.billing.subscription.getSelf()
       expect(beforeSelf.ok && beforeSelf.data.state).toBe('subscribed')
       expect(beforeSelf.ok && beforeSelf.data.activeSubscriptions).toHaveLength(1)
-      const sendBefore = await expBackend.chat.sendMessage({ conversationId: expConv.data.conversationId, text: '到期前1ms' })
+      const sendBefore = await expBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: expConv.data.conversationId, text: '到期前1ms' })
       expect(sendBefore.ok && sendBefore.data.accepted).toBe(true)
       await expBackend.flushTurns()
 
@@ -2471,7 +2495,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       expect(atSelf.ok && atSelf.data.allSubscriptions).toHaveLength(1)
       expect(atSelf.ok && atSelf.data.allSubscriptions[0]?.status).toBe('expired')
       if (siteId === 'xm') {
-        const sendAt = await expBackend.chat.sendMessage({ conversationId: expConv.data.conversationId, text: '整到期' })
+        const sendAt = await expBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: expConv.data.conversationId, text: '整到期' })
         expect(sendAt.ok && !sendAt.data.accepted && sendAt.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
       }
 
@@ -2482,7 +2506,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       expect(afterSelf.ok && afterSelf.data.activeSubscriptions).toEqual([])
       expect(afterSelf.ok && afterSelf.data.allSubscriptions[0]?.status).toBe('expired')
       if (siteId === 'xm') {
-        const sendAfter = await expBackend.chat.sendMessage({ conversationId: expConv.data.conversationId, text: '到期后1ms' })
+        const sendAfter = await expBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: expConv.data.conversationId, text: '到期后1ms' })
         expect(sendAfter.ok && !sendAfter.data.accepted && sendAfter.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
       }
     }
@@ -2493,6 +2517,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const subOnlyPromptConv = await subOnlyPromptBackend.chat.createConversation({ providerId: 'claude' })
     if (!subOnlyPromptConv.ok) return
     const subOnlyBlock = await subOnlyPromptBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: subOnlyPromptConv.data.conversationId,
       text: '只用订阅但无订阅',
     })
@@ -2518,6 +2543,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const walletOnlyConv = await walletOnlyBackend.chat.createConversation({ providerId: 'claude' })
     if (!walletOnlyConv.ok) return
     const walletOnlyBlock = await walletOnlyBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: walletOnlyConv.data.conversationId,
       text: '只用余额但零余额且有有效订阅',
     })
@@ -2537,7 +2563,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const dshCtxConv = await ctxInvalidBackend.chat.createConversation({ providerId: 'dsh', modelId: 'deepseek-flash' })
     expect(dshCtxConv.ok).toBe(true)
     if (!dshCtxConv.ok) return
-    await ctxInvalidBackend.chat.sendMessage({ conversationId: dshCtxConv.data.conversationId, text: '先在 Flash 建立 128k 用量' })
+    await ctxInvalidBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: dshCtxConv.data.conversationId, text: '先在 Flash 建立 128k 用量' })
     await ctxInvalidBackend.flushTurns()
     const flashDone = await ctxInvalidBackend.chat.getConversation({ conversationId: dshCtxConv.data.conversationId })
     expect(flashDone.ok && flashDone.data.contextUsage.status).toBe('known')
@@ -2562,9 +2588,10 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       conversationId: dshCtxConv.data.conversationId,
       modelId: 'deepseek-flash',
     })
-    await ctxInvalidBackend.chat.sendMessage({ conversationId: dshCtxConv.data.conversationId, text: '重建 Flash 用量' })
+    await ctxInvalidBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: dshCtxConv.data.conversationId, text: '重建 Flash 用量' })
     await ctxInvalidBackend.flushTurns()
     await ctxInvalidBackend.chat.sendMessage({
+      clientRequestId: randomUUID(),
       conversationId: dshCtxConv.data.conversationId,
       modelId: 'deepseek-v4-pro',
       text: '带着未知窗口新模型发送并立刻停止',
@@ -2586,7 +2613,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       conversationId: dshCtxConv.data.conversationId,
       modelId: 'deepseek-flash',
     })
-    await ctxInvalidBackend.chat.sendMessage({ conversationId: dshCtxConv.data.conversationId, text: 'Flash 运行中' })
+    await ctxInvalidBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: dshCtxConv.data.conversationId, text: 'Flash 运行中' })
     await ctxInvalidBackend.chat.updateConversationOptions({
       conversationId: dshCtxConv.data.conversationId,
       modelId: 'deepseek-v4-pro',
@@ -2605,7 +2632,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     // (d) 切换到已知窗口但未统计用量的新模型（gpt-5.3-codex 200k -> gpt-5.4 400k）应置为 window-only 400k
     const codexSwitchConv = await ctxInvalidBackend.chat.createConversation({ providerId: 'codex', modelId: 'gpt-5.3-codex' })
     if (!codexSwitchConv.ok) return
-    await ctxInvalidBackend.chat.sendMessage({ conversationId: codexSwitchConv.data.conversationId, text: '5.3 用量' })
+    await ctxInvalidBackend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: codexSwitchConv.data.conversationId, text: '5.3 用量' })
     await ctxInvalidBackend.flushTurns()
     await ctxInvalidBackend.chat.updateConversationOptions({
       conversationId: codexSwitchConv.data.conversationId,
@@ -2645,6 +2672,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       expect(validPdf.ok).toBe(true)
       if (validPdf.ok) {
         const tamperedKind = await mimeBackend.chat.sendMessage({
+          clientRequestId: randomUUID(),
           conversationId: flashConv.data.conversationId,
           text: '发送阶段篡改附件类型与媒体类型',
           attachments: [{ ...validPdf.data.added[0]!, mimeType: 'image/png' }],
@@ -2692,6 +2720,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       })
 
       const s1 = await flushInStartBackend.chat.sendMessage({
+        clientRequestId: randomUUID(),
         conversationId: fcConv.data.conversationId,
         text: '开始通知内调用辅助推进',
       })
@@ -2707,6 +2736,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       expect(afterFirst.ok && afterFirst.data.messages.some((m) => m.role === 'assistant' && m.status === 'completed')).toBe(true)
 
       const s2 = await flushInStartBackend.chat.sendMessage({
+        clientRequestId: randomUUID(),
         conversationId: fcConv.data.conversationId,
         text: '第二轮再次发送',
       })
@@ -3338,7 +3368,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       complete: true,
       items: [turnChanges.items[0]!],
     }
-    const stopSend = await backend.chat.sendMessage({ conversationId: convId, text: '测试未产出前停止' })
+    const stopSend = await backend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: convId, text: '测试未产出前停止' })
     expect(stopSend.ok && stopSend.data.accepted).toBe(true)
     backend.mockChat.setTurnFileChanges(convId, partialStopChanges)
     const stopped = await backend.chat.stopTurn({ conversationId: convId })
@@ -3402,5 +3432,25 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     backend.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: 1 })
     const crossAccountDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-doc-1' })
     expect(!crossAccountDiff.ok && crossAccountDiff.error.code).toBe('ACCOUNT_SWITCHED')
+  })
+
+  it('accepts one clientRequestId once and refuses to reuse it for different content', async () => {
+    const backend = createMockUiBackend({ siteId: 'xm' })
+    const created = await backend.chat.createConversation({ providerId: 'claude' })
+    if (!created.ok) throw new Error(created.error.customerMessage)
+    const conversationId = created.data.conversationId
+    const clientRequestId = randomUUID()
+    const first = await backend.chat.sendMessage({ conversationId, clientRequestId, text: '写一段通知' })
+    expect(first.ok && first.data.accepted).toBe(true)
+
+    // 同一条再点一次拿到同一轮，不多出一条。
+    expect(await backend.chat.sendMessage({ conversationId, clientRequestId, text: '写一段通知' })).toEqual(first)
+    const detail = await backend.chat.getConversation({ conversationId })
+    expect(detail.ok && detail.data.messages.filter(({ role }) => role === 'user')).toHaveLength(1)
+
+    expect(await backend.chat.sendMessage({ conversationId, clientRequestId, text: '换了内容' }))
+      .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(await backend.chat.sendMessage({ conversationId, clientRequestId: '带 空格', text: '写一段通知' }))
+      .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
   })
 })

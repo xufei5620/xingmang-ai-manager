@@ -836,6 +836,13 @@ export interface ChatUpdateConversationOptionsInput {
 
 export interface ChatSendMessageInput {
   readonly conversationId: string
+  /**
+   * 这一条的发送编号：1 到 64 个字符，只许字母、数字和 `-`，页面用 `crypto.randomUUID()` 生成。
+   * 编号跟着输入框里那份草稿走，没收到「已接受」之前再点发送还用同一个；改过正文、附件、选项，或点「重试」「继续」才换新的。
+   * 同一个对话里编号相同、内容也相同时不再发，返回当时那一轮；编号相同、内容不同返回 `INVALID_INPUT`；
+   * 说不准上一次有没有送到时返回 `BACKEND_GUARD_BLOCKED`，由客户先核对对话内容，不自动再发。
+   */
+  readonly clientRequestId: string
   readonly text: string
   /** 界面选中的技能标识列表（不带前缀，由后端按工具规则转换发送写法）。 */
   readonly skillIds?: readonly string[]

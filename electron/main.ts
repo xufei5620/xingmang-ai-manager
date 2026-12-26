@@ -167,7 +167,7 @@ import {
   moveMacosAppToApplications, type MacosInstallLocationChoice, type MacosInstallLocationNotice,
 } from './macos-install-location'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
-import { createManualRedirectFetch } from './manual-redirect-fetch'
+import { createChromiumSessionFetch } from './chromium-session-fetch'
 import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
@@ -194,7 +194,7 @@ import { createCliHookEventMonitor } from './cli-hook-events'
 import { createCliKeepAwake } from './cli-keep-awake'
 import { createInstallKeepAwake } from './install-keep-awake'
 import { resolveProjectInstructionsTemplatePath } from './project-instructions'
-import { ipcEventChannels, type AccountBalance, type AccountSubscriptionSelf, type AppUninstallRequest, type IpcEventPayload, type RendererNavigationTarget, type SettingsSaveIssue, type UiScaleShortcut, type UnexpectedExitNotice, type XingmangEventContract } from './ipc-contract'
+import { ipcEventChannels, type AccountBalance, type AccountSubscriptionSelf, type AppUninstallRequest, type IpcEventPayload, type RendererNavigationTarget, type RendererRestartWork, type SettingsSaveIssue, type UiScaleShortcut, type UnexpectedExitNotice, type XingmangEventContract } from './ipc-contract'
 import {
   shouldUseManualUninstallVisualFixture,
   withManualUninstallVisualFixture,
@@ -233,9 +233,12 @@ import {
   platformWindowOptions,
   rendererCrashRecoveryDetail,
   resolveWindowPalette,
+  setWindowChrome,
   titleBarOverlayHeight,
+  v1WindowChrome,
   windowIconFileName,
 } from './window-presentation'
+import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
@@ -261,6 +264,7 @@ const applicationPackage = require('../package.json') as {
   xingmangTestingBuild?: unknown
   xingmangUnsignedRelease?: unknown
   xingmangPackageSite?: unknown
+  xingmangUi?: unknown
 }
 // 哪个站的包（package-site.ts）：只有历史站那套在包里写了这一项，读不到就是星芒站，跟以前一样。
 const packageSite = resolvePackageSite(applicationPackage.xingmangPackageSite)
@@ -357,12 +361,14 @@ protocol.registerSchemesAsPrivileged([{
   },
 }])
 
-function applicationUrlPolicy(): ApplicationUrlPolicy {
+function applicationUrlPolicy(uiShell: UiShellSelection): ApplicationUrlPolicy {
   return {
-    rendererRoot: path.join(__dirname, '..', 'dist'),
+    rendererRoot: uiShell.rendererRoot,
     // A packaged binary must never accept an environment-provided renderer.
     // That value is intentionally limited to the local development process.
-    devServerUrl: app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL,
+    devServerUrl: app.isPackaged
+      ? undefined
+      : (uiShell.activeUi === '1.0' ? process.env.XINGMANG_PANELS_DEV_SERVER_URL : process.env.VITE_DEV_SERVER_URL),
     packagedBaseUrl: packagedApplicationBaseUrl,
   }
 }
@@ -418,11 +424,11 @@ let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
   reducedMotion: boolean
 } = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
 
-function setWindowTheme(contents: WebContents, theme: AppTheme): void {
+function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons = false): void {
   const target = windowForContents(contents)
   const resolved = resolveInitialWindowAppearance(theme)
   const palette = resolveWindowPalette(theme, resolved.highContrast)
-  applyWindowTheme(target, palette, process.platform)
+  applyWindowTheme(target, palette, process.platform, { customWindowButtons })
   windowPreferenceAppliers.get(contents)?.()
 }
 
@@ -445,6 +451,7 @@ function createWindow(
   urlPolicy: ApplicationUrlPolicy,
   runtimeLog: RuntimeLogStore,
   revealOnReady: () => boolean,
+  uiShell: UiShellSelection,
 ): BrowserWindow {
   const stored = systemService.readStoredConfig()
   const initialAppearance = resolveInitialWindowAppearance(stored.theme)
@@ -457,10 +464,10 @@ function createWindow(
     minHeight: placement.minimumSize.height,
     show: false,
     backgroundColor: palette.background,
-    ...platformWindowOptions(process.platform, palette, windowIcon),
+    ...platformWindowOptions(process.platform, palette, windowIcon, { customWindowButtons: uiShell.customWindowButtons }),
     title: '星芒AI管理工具',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: uiShell.preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -502,7 +509,7 @@ function createWindow(
     const current = systemService.readStoredConfig()
     const zoom = calculateUiZoom(window.getContentBounds().width, current.uiScale)
     if (Math.abs(window.webContents.getZoomFactor() - zoom) > 0.0001) window.webContents.setZoomFactor(zoom)
-    if (process.platform !== 'darwin') window.setTitleBarOverlay({ height: titleBarOverlayHeight(zoom) })
+    if (process.platform !== 'darwin' && !uiShell.customWindowButtons) window.setTitleBarOverlay({ height: titleBarOverlayHeight(zoom) })
   }
   windowPreferenceAppliers.set(window.webContents, applyPreferences)
   let boundsTimer: ReturnType<typeof setTimeout> | undefined
@@ -535,7 +542,7 @@ function createWindow(
   // 重新加载也按此刻存的深浅色拼地址：webContents.reload() 带的是开窗那一刻的 ?theme=，
   // 中途换过深浅色的，重新加载出来第一帧又是旧的那套。缩到托盘后重新加载早就这么做了。
   const reloadPage = (recovered?: string) => {
-    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, recovered)).catch((error) => {
+    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, recovered, uiShell)).catch((error) => {
       runtimeLog.exception('renderer', 'page.load.failed', error)
     })
   }
@@ -635,7 +642,7 @@ function createWindow(
   })
   window.once('closed', () => { responsiveness.dispose() })
 
-  void window.loadURL(resolveMainWindowUrl(stored.theme)).catch((error) => {
+  void window.loadURL(resolveMainWindowUrl(stored.theme, undefined, uiShell)).catch((error) => {
     runtimeLog.exception('renderer', 'page.load.failed', error)
   })
   return window
@@ -666,12 +673,18 @@ const rendererReleaseLogMessages: Record<RendererReleaseLogEvent, string> = {
 // 主题按那一刻的设置，免得先闪一下旧主题。
 // recovered：界面进程中断后自动重新加载的这一次，值是退出原因（已过 rendererRecoveryReason）。
 // 界面读到就回到中断前那一页并说一句，读完从地址里去掉（renderer-v2 features/app/renderer-recovery.ts）。
-function resolveMainWindowUrl(theme: AppTheme, recovered?: string): string {
+function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, uiShell: UiShellSelection): string {
+  const initial = resolveInitialWindowAppearance(theme)
+  if (uiShell.activeUi === '1.0') {
+    const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
+    const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
+    url.searchParams.set('theme', initial.theme)
+    return url.toString()
+  }
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
   const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
-  const initial = resolveInitialWindowAppearance(theme)
   url.searchParams.set('theme', initial.theme)
   if (initial.highContrast) url.searchParams.set('hc', '1')
   if (initial.largeText) url.searchParams.set('largeText', '1')
@@ -807,17 +820,11 @@ let noteUsageEvent: ((event: UsageStatsEvent) => void) | null = null
 // 客户端版本上报（client-version-report.ts）也建得比账号服务晚；在那之前、和退出以后，登录态变了不用管。
 let noteAccountChangedForVersionReport: (() => void) | null = null
 
-/**
- * 一个 Chromium 会话的 fetch。net.fetch 碰到 redirect: 'manual' 不交回跳转，直接报「Redirect was
- * cancelled」，账号、AI、探测请求靠拿到跳转本身认出门户认证、拒绝被带去别的主机，全都看不见它（#1064）。
- * 主进程交出去的会话 fetch 一律包这一层，跳转照 Node 的 fetch 那样交回去（manual-redirect-fetch.ts）。
- */
-function chromiumSessionFetch(target: Electron.Session): typeof fetch {
-  return createManualRedirectFetch(
-    (input, init) => target.fetch(input instanceof URL ? input.href : input, init),
-    (options) => net.request({ ...options, session: target }),
-  )
-}
+/** 一个 Chromium 会话的 fetch（chromium-session-fetch.ts）：跳转原样交回，会扣费的请求不会被系统自己多发一次。 */
+const chromiumSessionFetch = createChromiumSessionFetch({
+  request: (options) => net.request(options),
+  fromPartition: (partition) => session.fromPartition(partition),
+})
 
 /** `app` metadata is a nicety here; never let reading it become the crash. */
 function appValue<T>(read: () => T, fallback: T): T {
@@ -915,6 +922,9 @@ const linuxImeSwitches = process.platform === 'linux'
   ? appValue(() => resolveLinuxImeSwitches({ env: process.env, hasSwitch: (name) => app.commandLine.hasSwitch(name) }), [])
   : []
 for (const imeSwitch of linuxImeSwitches) app.commandLine.appendSwitch(imeSwitch.name, imeSwitch.value)
+// QUIC 断了 Chromium 会自己换成 TCP 再发一次，新建的连接也一样，会扣费的请求可能扣两次
+// （fresh-connection-fetch.ts）。这条没有按会话关的办法，只能整个不用，一律走 HTTP/2 或 HTTP/1.1。
+app.commandLine.appendSwitch('disable-quic')
 // 窗口没响应时要问得出界面卡在哪（collectJavaScriptCallStack）：Chromium 这项要在 ready 之前打开，页面还要
 // 带 Document-Policy 头（app-protocol.ts）。只是让这一个接口能用，页面能做的事不变。已经有人给了
 // --enable-features 就接在后面，不把人家的冲掉。
@@ -1298,7 +1308,22 @@ if (!hasSingleInstanceLock) {
       filePath: path.join(managerDataDirectory, 'acceleration-preferences.json'),
     })
     // 线路探测可能先于主窗口完成。每次发送时再取窗口，缩到托盘释放后由新页面自己读状态。
-    const urlPolicy = applicationUrlPolicy()
+    const uiShell = resolveUiShellSelection({
+      isPackaged: app.isPackaged,
+      metadata: applicationPackage,
+      env: process.env,
+      userDataDirectory: managerDataDirectory,
+      appRootDirectory: path.join(__dirname, '..'),
+      mainDirectory: __dirname,
+    })
+    runtimeLog.log('info', 'main', 'ui.shell.selected', uiShell.activeUi === '1.0' ? '本次启动使用 1.0 新界面' : '本次启动使用经典界面', {
+      activeUi: uiShell.activeUi,
+      packagedUi: uiShell.packagedUi,
+      trialSwitchAllowed: uiShell.trialSwitchAllowed,
+    })
+    if (uiShell.activeUi === '1.0') setWindowChrome(v1WindowChrome)
+    const urlPolicy = applicationUrlPolicy(uiShell)
+    let uiServices: UiServicesHost | null = null
     let managedMainWindow: BrowserWindow | null = null
     let mainRendererRelease: RendererRelease | null = null
     // 账号、订单、更新只发主窗口（#1069），聊天回复还得是发起请求的那一个。
@@ -1550,6 +1575,7 @@ if (!hasSingleInstanceLock) {
     const { unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
       systemService,
       readAccountSiteId: () => readAccountSiteId(),
+      onOnline: () => uiServices?.onOnline(),
     })
     const codexPayloadWatch = startCodexPayloadWatch({
       managerDataDirectory,
@@ -1921,8 +1947,9 @@ if (!hasSingleInstanceLock) {
     // 打开时装也会把软件关掉重开（O07）：重启装更新前要问一句的那几样（D10，runningRestartWork）在做，
     // 或者付款窗口开着，客户就已经在用了，这时不装。服务端在出的视频不算，同 D10：重开以后会接着取回来。
     // 用到的几样都在后面才建好；打开时装要等退出交接接上（updateQuitHandoff）才开始，那时都在了。
-    const launchInstallWork = (): Array<UnfinishedRestartWork | 'payment'> => {
-      const work: Array<UnfinishedRestartWork | 'payment'> = [...runningRestartWork()]
+    const launchInstallWork = (): Array<UnfinishedRestartWork | 'payment' | 'ui-domain'> => {
+      const work: Array<UnfinishedRestartWork | 'payment' | 'ui-domain'> = [...runningRestartWork()]
+      if ((uiServices?.activeWork().length ?? 0) > 0) work.push('ui-domain')
       if (paymentWindow.isOpen()) work.push('payment')
       return work
     }
@@ -2141,6 +2168,7 @@ if (!hasSingleInstanceLock) {
         if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
         // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
+        uiServices?.onQuiesceBeforePaymentSuspend()
         paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
@@ -2164,7 +2192,7 @@ if (!hasSingleInstanceLock) {
         // 晚一步才开始的那次也不等（system-service.ts 的 stopTemplateFillWaits）。
         const resumeTemplateFill = systemService.stopTemplateFillWaits?.()
         try {
-          await Promise.all([accountWork.whenIdle(), ...(previous ? [previous.chatService.whenIdle(),
+          await Promise.all([accountWork.whenIdle(), uiServices?.domainsQuiesced(), ...(previous ? [previous.chatService.whenIdle(),
             previous.imageService.whenIdle(), previous.canvasImageService.whenIdle(), previous.videoService.whenIdle(),
             previous.chatVideoService.whenIdle(),
             previous.canvasRuns.whenIdle()] : [])])
@@ -2177,6 +2205,7 @@ if (!hasSingleInstanceLock) {
       onTransitionSettled: () => {
         const currentSiteId = accounts.getSiteId()
         const currentSession = accounts.client.getSessionState()
+        uiServices?.onTransitionSettledBeforePaymentResume()
         paymentWindow.resume(resolvePaymentAccountOwner(currentSiteId, currentSession))
         const currentLease = resolveOrcaAccountLeaseFromSession(
           currentSiteId,
@@ -2193,6 +2222,7 @@ if (!hasSingleInstanceLock) {
         if (state.restoring) relayRouteController.ensureWatching(state.restoring.account.siteId)
         const sessionRevision = accounts.client.getSessionRevision!()
         const identity = buildAccountIdentity(siteId, state.account?.userId, sessionRevision)
+        uiServices?.onAccountChanged()
         sendToMainWindow('onAccountSessionChanged', state)
         noteAccountChangedForVersionReport?.()
         // 换了人或退出：开票窗口关掉，上一个人的开票登录清掉；续期这类同一个人的变化它自己会略过。
@@ -2417,8 +2447,14 @@ if (!hasSingleInstanceLock) {
     const detachAppearanceListener = attachAppearanceChangeListener((appearance) => {
       latestPlatformAppearance = appearance
       if (managedMainWindow && !managedMainWindow.isDestroyed()) {
-        applyWindowTheme(managedMainWindow, resolveWindowPalette(appearance.theme, appearance.highContrast), process.platform)
+        applyWindowTheme(
+          managedMainWindow,
+          resolveWindowPalette(appearance.theme, appearance.highContrast),
+          process.platform,
+          { customWindowButtons: uiShell.customWindowButtons },
+        )
       }
+      uiServices?.onThemeChanged(appearance.theme)
       const storedConfig = systemService.readStoredConfig()
       canvasController.setAppearance({
         theme: appearance.theme,
@@ -2478,7 +2514,10 @@ if (!hasSingleInstanceLock) {
       projectRoot: path.join(__dirname, '..'),
       accounts,
       mainWindow: () => resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released'),
-      onAccountUsageChanged: (event) => sendToMainWindow('onAccountUsageChanged', event),
+      onAccountUsageChanged: (event) => {
+        sendToMainWindow('onAccountUsageChanged', event)
+        uiServices?.onAccountUsageChanged(event)
+      },
       sendChatStream: (senderId, event) => sendToMainWindow('onAiChatStream', event, senderId),
       credentialPersistence,
       systemService,
@@ -2645,6 +2684,7 @@ if (!hasSingleInstanceLock) {
             ...(context.autoClosed ? { autoClosed: context.autoClosed } : {}),
           })
         sendToMainWindow('onAccountPaymentWindowTerminal', event)
+        uiServices?.onPaymentTerminal(event)
         // 关窗后才到账：人多半已经去干别的了。正看着星芒时界面上那条提示自己会变，不再弹。
         if (context.afterClose && event.status === 'success' && event.tradeNo) {
           const main = managedMainWindow
@@ -2884,11 +2924,14 @@ if (!hasSingleInstanceLock) {
     // 网络加速下线以后不会再有连着的加速：醒来不再替他读一次加速状态，那会白白拉起加速辅助进程。
     const onSuspend = () => { if (developmentAcceleration && accelerationOffered) accelerationPower.suspended() }
     const onResume = () => { if (developmentAcceleration && accelerationOffered) accelerationPower.resumed() }
+    const onUiResume = () => { uiServices?.onResumed() }
     powerMonitor.on('suspend', onSuspend)
     powerMonitor.on('resume', onResume)
+    powerMonitor.on('resume', onUiResume)
     quitCleanup.add('acceleration-power', () => {
       powerMonitor.off('suspend', onSuspend)
       powerMonitor.off('resume', onResume)
+      powerMonitor.off('resume', onUiResume)
     })
     attachProxyBypassState(() => proxyBypass.active(), () => proxyBypass.siteDirect())
     const chatHistoryStore = createAiChatHistoryStore({ root: path.join(managerDataDirectory, 'chat-history') })
@@ -3019,7 +3062,8 @@ if (!hasSingleInstanceLock) {
         isExecutableFile: async (filePath) => Boolean(await findExecutable(filePath, { env: process.env })),
       })
     }
-    const unregisterIpcHandlers = registerIpcHandlers({
+    // 两种界面都建这一份：经典界面拿去登记通道，1.0 的各领域从里面取现成的服务和连带动作。
+    const hostOptions: IpcRegistrationOptions = {
       orcaWorkbenchHost,
       videoStudioRequests,
       storageUsage,
@@ -3263,6 +3307,57 @@ if (!hasSingleInstanceLock) {
             ),
           }
         : {}),
+    }
+    const unregisterIpcHandlers = uiShell.activeUi === 'classic'
+      ? registerIpcHandlers(hostOptions)
+      : () => {}
+    uiServices = createUiServicesHost({
+      uiShell,
+      userDataDirectory: managerDataDirectory,
+      urlPolicy,
+      runtimeLog,
+      mainWindow: () => managedMainWindow,
+      isRendererReleased: () => mainRendererRelease?.state === 'released',
+      readTheme: () => latestPlatformAppearance?.theme ?? resolveInitialWindowAppearance(systemService.readStoredConfig().theme).theme,
+      platform: process.platform,
+      accountClient: accountService,
+      assertReady: accounts.assertReady,
+      accountWork,
+      accountSessionReady,
+      paymentWindow,
+      invoicePortalWindow,
+      hiddenPaymentMethods,
+      onAccountBalance: observeAccountBalance,
+      onRendererActivity: (activity) => {
+        const work = activity.work.filter((item): item is RendererRestartWork => (
+          item === 'chat' || item === 'video-compose' || item === 'video-image'
+        ))
+        mainRendererRelease?.reportActivity(activity.busy, work)
+      },
+      relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      // 1.0 各领域都从这一份里拿东西，加领域不用再改这里（docs/1.0/17-add-a-domain.md）。
+      domains: {
+        userDataDirectory: managerDataDirectory,
+        platform: process.platform,
+        runtimeLog,
+        accountWork,
+        accountSessionReady,
+        readAccountLease: () => resolveOrcaAccountLeaseFromSession(
+          accounts.getSiteId(),
+          accounts.client.getSessionState(),
+          accounts.client.getSessionRevision!(),
+        ),
+        mainWindow: () => managedMainWindow,
+        showMainWindow: () => showMainWindow(),
+        systemService,
+        hostOptions,
+        currentBusiness,
+        authorizeAccountRequest: accounts.withServiceAuthorization,
+        notifyCustomer: (notice) => desktopNotifications.notifyCustomer(notice),
+        notify: (request) => hostNotifier()(request),
+        sessionFetch,
+        routedRelayFetch,
+      },
     })
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())
     quitCleanup.add('keep-awake', () => {
@@ -3311,7 +3406,10 @@ if (!hasSingleInstanceLock) {
       unsubscribeAutoUpdateInstall()
       desktopNotifications.dispose()
     })
-    quitCleanup.add('ipc', () => unregisterIpcHandlers())
+    quitCleanup.add('ipc', () => {
+      unregisterIpcHandlers()
+      uiServices?.dispose()
+    })
     // 等你同意的一律拒绝，停掉渠道连接和 Codex 进程；放在 IPC 之后，界面不会再点到它。
     quitCleanup.add('codex-remote', () => {
       unsubscribeRemoteFeatureFollowers()
@@ -3366,8 +3464,9 @@ if (!hasSingleInstanceLock) {
     const mainWindow = createWindow(systemService, urlPolicy, runtimeLog, () => shouldRevealInitialWindow({
       launchedAtLogin,
       trayAvailable: applicationTray?.available ?? false,
-    }))
+    }), uiShell)
     managedMainWindow = mainWindow
+    uiServices?.attachWindow(mainWindow)
     mainWindow.webContents.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) mainRendererAnswering = false
     })
@@ -3448,7 +3547,7 @@ if (!hasSingleInstanceLock) {
       if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports()) running.push('canvas')
       return running
     }
-    const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork())
+    const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork(), uiServices?.activeWork())
     const confirmUnfinishedRestartWork = async (prompt: UnfinishedRestartWorkPrompt): Promise<boolean> => {
       // 托盘「重启并安装」时主窗口通常是隐藏的，挂在隐藏窗口上的模态框用户看不见。
       if (!mainWindow.isVisible()) showMainWindow()
@@ -3524,7 +3623,7 @@ if (!hasSingleInstanceLock) {
         business.videoService.hasActiveRequests() || business.chatVideoService.hasActiveRequests()
       )),
       // 视频剪辑的拼片在界面里跑，主进程看不到，跟对话出字、开着的对话框一起由界面报忙闲（#1411）。
-      rendererBusy: () => mainRendererRelease?.rendererBusy === true,
+      rendererBusy: () => mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0,
       // 跳框时会把主窗口叫到最前面，点了「现在安装」付款页跟着关掉；付款窗口开着就先不问（同托盘省内存那条）。
       paymentWindowOpen: () => paymentWindow.isOpen(),
       attempted: (version) => pendingUpdateRecord.attemptedVersion === version || pendingUpdateRecord.quitAttemptedVersion === version,
@@ -3651,7 +3750,7 @@ if (!hasSingleInstanceLock) {
           installTask: () => resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()),
           confirmInstall: confirmInterruptingInstall,
           // 跟重启装更新那一问看的是同一份（界面报上来的 rendererWork）；不看 rendererBusy，开着的对话框不算在回复。
-          chatReply: () => buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? []),
+          chatReply: () => buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork()),
           // 头一问问着的时候主窗口没了，照常退出。
           confirmChatReply: async (prompt) => mainWindow.isDestroyed() || await confirmChatReplyQuit(prompt),
           log: (event, message) => runtimeLog.log('info', 'window', event, message),
@@ -3772,7 +3871,7 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit()])
+        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit()])
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,
@@ -3825,8 +3924,11 @@ if (!hasSingleInstanceLock) {
       },
       release: () => releaseRendererProcess(mainWindow.webContents),
       // 加载结果交回去：没成的话控制器记一笔（renderer.restore.failed），下次叫出窗口再加载一次（U05）。
-      reload: () => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme)),
-      onReleased: () => { releasedWatch.start() },
+      reload: () => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, undefined, uiShell)),
+      onReleased: () => {
+        if (uiShell.activeUi === 'classic') releasedWatch.start()
+        uiServices?.onRendererReleased()
+      },
       onRestoring: () => { releasedWatch.stop() },
       log: (event, detail) => { runtimeLog.log(event === 'restore.failed' ? 'warn' : 'info', 'window', `renderer.${event}`, rendererReleaseLogMessages[event], detail) },
       onError: (cause) => runtimeLog.exception('window', 'renderer.release.failed', cause),
@@ -3874,7 +3976,7 @@ if (!hasSingleInstanceLock) {
       runtimeLog.log('info', 'window', 'relaunch.requested', '用户要求重开软件')
       const result = await lifecycle.requestQuit()
       if (result !== 'quit-requested') relaunchRequested = false
-      return result === 'quit-requested'
+      return result === 'quit-requested' && relaunchRequested
     }
     // 运行中没人接住的异常：不让 Electron 弹那个英文框、带着坏状态接着跑，而是记一笔、
     // 收拾好加速和聊天记录后退出，10 分钟内头一次就自动重开（见 unexpected-exit.ts）。
@@ -4081,6 +4183,12 @@ if (!hasSingleInstanceLock) {
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },
+      ...(uiShell.trayUiSwitch
+        ? {
+            uiSwitchLabel: uiShell.trayUiSwitch.label,
+            onSwitchUi: async () => { await uiServices?.switchTrialUi() },
+          }
+        : {}),
       onQuit: () => lifecycle.requestQuit(),
       onError: (cause) => runtimeLog.exception('window', 'tray.failed', cause),
     })
