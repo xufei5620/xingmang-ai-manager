@@ -5,9 +5,9 @@ import { assertNoReparseComponents, ensureSafeDataDirectory } from '../safe-loca
 import type { CompanionResultBlock } from './contract'
 import { buildWorkbook } from './office-files'
 
-/** 文件名里各个系统不能用的字换成空格。 */
+/** 文件名里各个系统不能用的字换成空格。英文逗号也换掉：资源管理器打开带逗号的文件会认错。 */
 export function toFileName(value: string): string {
-  const name = value.normalize('NFC').replace(/\.(?:xlsx?|csv|txt|docx?)$/i, '').replace(/[<>:"/\\|?*\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 60).trim()
+  const name = value.normalize('NFC').replace(/\.(?:xlsx?|csv|txt|docx?)$/i, '').replace(/[<>:"/\\|?*,\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 60).trim()
   return name === '' || /^(?:con|prn|aux|nul|com\d|lpt\d)$/i.test(name) ? '结果' : name
 }
 

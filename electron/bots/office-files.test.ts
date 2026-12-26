@@ -2,6 +2,7 @@ import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { buildWorkbook, buildZip, readWordText, readWorkbook } from './office-files'
 import { readMarkup } from './markup'
+import { toFileName } from './outputs'
 
 const workbook = (sheet: string, extra: Record<string, string> = {}, sheets = '<sheet name="日报" r:id="a"/>') => buildZip({
   'xl/workbook.xml': `<workbook><sheets>${sheets}</sheets></workbook>`,
@@ -58,6 +59,10 @@ describe('office files', () => {
     const hidden = '<sheet name="草稿" state="hidden" r:id="b"/>'
     expect(readWorkbook(workbook('<row><c><v>10</v></c></row>', {}, sheets(100) + hidden))).toHaveLength(100)
     expect(() => readWorkbook(workbook('<row><c><v>10</v></c></row>', {}, sheets(101)))).toThrow('超过 100 个工作表')
+  })
+
+  it('names results so that every system can open them', () => {
+    expect(['日报,12月.xlsx', 'a/b:c', 'CON', ' .. '].map(toFileName)).toEqual(['日报 12月', 'a b c', '结果', '结果'])
   })
 
   it('leaves out sheets the customer hid', () => {
