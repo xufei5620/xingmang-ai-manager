@@ -6,6 +6,7 @@ const path = require('node:path')
 const test = require('node:test')
 const YAML = require('yaml')
 const { builderArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { PRELOAD_PATH: DMG_BUSY_RETRY_PRELOAD_PATH } = require('./macos-dmg-busy-retry.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const {
   parseFreeMacBuildArguments,
@@ -416,6 +417,7 @@ test('runs signing preflight, checks, non-publishing builder, then pinned artifa
   const builder = calls[4][1]
   assert.equal(builder.executable, process.execPath)
   assert.deepEqual(builder.argv, [
+    '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
     '/trusted/electron-builder-cli.js',
     '--config', 'electron-builder.config.cjs',
     '--mac', 'dmg', 'zip',
@@ -1543,6 +1545,7 @@ test('an acceleration build packs each architecture on its own and merges the tw
   assert.equal(builds.length, 2)
   assert.deepEqual(builds.map((spec) => spec.argv), [
     [
+      '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
       '/trusted/electron-builder-cli.js',
       '--config', 'electron-builder.config.cjs',
       '--mac', 'dmg', 'zip',
@@ -1550,6 +1553,7 @@ test('an acceleration build packs each architecture on its own and merges the tw
       '--publish', 'never',
     ],
     [
+      '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
       '/trusted/electron-builder-cli.js',
       '--config', 'electron-builder.config.cjs',
       '--mac', 'dmg', 'zip',

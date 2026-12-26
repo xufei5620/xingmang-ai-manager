@@ -29,6 +29,7 @@ scripts/linux-payload-modes.test.cjs
 scripts/macos-artifact-names.test.cjs
 scripts/macos-build-config.test.cjs
 scripts/macos-dmg-background.test.cjs
+scripts/macos-dmg-busy-retry.test.cjs
 scripts/macos-published-signing-identity.test.cjs
 scripts/macos-release-keychain.test.cjs
 scripts/merge-macos-free-artifacts.test.cjs
