@@ -367,8 +367,13 @@ async function isUntouchedCopy(session: RecoverySession, live: string, transacti
       }
     }
     if (found.length !== files.size || rowsDigest(rows) !== move.rows) return false
-    // Reading everything comes last, after the names and sizes agreed.
+    // The record of the move was written after every file. What the disk says has not been touched since needs no
+    // reading, or the customer would wait for gigabytes at login. No program can set this time back. A disk that
+    // does not keep it, or a later time, means that the content decides.
+    const written = fs.lstatSync(path.join(live, own, 'move.json'), { bigint: true }).ctimeNs
     for (const file of found) {
+      const { ctimeNs, nlink } = fs.lstatSync(path.join(live, file.path), { bigint: true })
+      if (ctimeNs > 0n && ctimeNs <= written && nlink === 1n) continue
       const { sha256 } = await readBoundedFileDigest(path.join(live, file.path), Math.max(file.bytes, 1), LABEL, 0, {
         originalPath: true, assertCurrent: check,
       })
