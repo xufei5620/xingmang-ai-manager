@@ -168,6 +168,46 @@ describe('canvas service: generating pictures', () => {
     expect(fixture.relay).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    { name: 'reports it when nobody new signed in', userId: 7, reported: true },
+    { name: 'keeps it from someone else', userId: 8, reported: false },
+  ])('holds a result that arrives while the login is changing and $name', async ({ userId, reported }) => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const gate = hold<Response>()
+    fixture.relay.mockImplementationOnce(() => gate.promise)
+    await service.generateImages(draw())
+    await vi.waitFor(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    const before = events.length
+    fixture.login.switching = true
+    host.stop()
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(events).toHaveLength(before)
+    if (userId !== 7) await fixture.switchAccount(userId)
+    fixture.login.switching = false
+    await host.transitionSettled()
+    if (reported) expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'done', assetId: expect.any(String) })
+    else expect(events).toHaveLength(before)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('tells the page that local work was cut short when the login did not change after all', async () => {
+    const fixture = await canvasServiceFixture({
+      upscale: (_bytes, _size, _factor, signal) => new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason), { once: true }) }),
+    })
+    const { service, host, events } = fixture.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '杯子.png', bytes: await fixture.picture(20, 10) }))
+    const { workId } = dataOf(await service.upscalePicture({ assetId, factor: 2 }))
+    expect(host.activeWork()).toEqual({ paid: 0, local: 1 })
+    fixture.login.switching = true
+    host.stop()
+    await fixture.idle(host)
+    fixture.login.switching = false
+    await host.transitionSettled()
+    expect(events.at(-1)).toEqual({ type: 'local-work-finished', sessionRevision: fixture.state.revision, workId, customerMessage: '刚才没有做完，请再试一次。' })
+  })
+
   it('does not send what was still waiting in line when the account changed', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host } = fixture.open()

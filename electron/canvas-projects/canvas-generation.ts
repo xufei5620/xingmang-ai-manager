@@ -66,6 +66,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   let running = 0
   /** 结果拿到了，正在往素材清单里记的。 */
   let finishing = 0
+  /** 正在换账号的那几秒里做完的：先留着，换完再看还是不是这个人。 */
+  const held: (() => Promise<void>)[] = []
 
   function turnsPath(root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null): string {
     const base = path.join(root.directory, 'projects', 'v1')
@@ -143,17 +145,45 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return shown
   }
 
-  async function announce(started: CanvasAccount, turn: StoredTurn): Promise<void> {
-    const account = started.isCurrent() ? started : options.renew?.(started)
-    if (!account) return
+  /** 交给界面了没有。中途换了账号的回 false。 */
+  async function announce(account: CanvasAccount, turn: StoredTurn): Promise<boolean> {
+    let shown: CanvasTurn
     try {
-      const shown = await refresh(account, turn.turnId, turn.place, turn.projectId)
-      if (account.isCurrent()) account.turnChanged(shown)
+      shown = await refresh(account, turn.turnId, turn.place, turn.projectId)
     } catch (error) {
-      if (!account.isCurrent()) return
+      if (!account.isCurrent()) return false
       options.log?.('canvas.turn.refresh-failed', error)
       // 素材文件夹这时读不了（硬盘拔了）：不能让客户一直看着「正在做」，按没查清显示，回头再核对。
-      account.turnChanged(view(turn, { requests: new Map(), uncertain: true }))
+      shown = view(turn, { requests: new Map(), uncertain: true })
+    }
+    if (!account.isCurrent()) return false
+    account.turnChanged(shown)
+    return true
+  }
+
+  /**
+   * 一张做完了：记下原因、告诉界面。正在换账号时说不清是谁，先留着：换完还是他就接着交出去，
+   * 换了人就不交，图和扣费记录都在他自己的文件夹里，下次登录看得到。
+   */
+  async function conclude(
+    started: CanvasAccount, turn: StoredTurn, outputId: string, ended: { readonly ending: OutputEnding; readonly message: string } | null, keep: boolean,
+  ): Promise<void> {
+    const account = started.isCurrent() ? started : options.renew?.(started)
+    if (!account) {
+      live.delete(outputId)
+      if (keep) held.push(() => conclude(started, turn, outputId, ended, false))
+      return
+    }
+    if (ended) {
+      await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, outputId, ended))
+        .catch((error: unknown) => { if (account.isCurrent()) options.log?.('canvas.turn.note-failed', error) })
+    }
+    live.delete(outputId)
+    finishing += 1
+    try {
+      if (!await announce(account, turn) && keep) held.push(() => conclude(started, turn, outputId, ended, false))
+    } finally {
+      finishing -= 1
     }
   }
 
@@ -211,14 +241,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         next()
       }
     }
-    if (ended && account.isCurrent()) {
-      const change = ended
-      await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, output.outputId, change))
-        .catch((error: unknown) => { if (account.isCurrent()) options.log?.('canvas.turn.note-failed', error) })
-    }
-    live.delete(output.outputId)
-    finishing += 1
-    try { await announce(account, turn) } finally { finishing -= 1 }
+    await conclude(account, turn, output.outputId, ended, true)
   }
 
   async function begin(
@@ -338,7 +361,20 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     /** 还在做的有几张。退出、换文件夹之前要问。 */
     activeCount: () => live.size + finishing,
 
-    /** 要换账号、要退出：排队的不发了，已经发出去的结果由 generation-desk 记着，下次登录接着查。 */
+    /** 换账号这件事有结果了，换成、没换成都算。 */
+    async transitionSettled(): Promise<void> {
+      for (const deliver of held.splice(0)) await deliver()
+    },
+
+    /**
+     * 要换账号、要退出：排队的不发了。已经发出去的不掐：钱已经花了，等到了照样存；
+     * 等不到的由 generation-desk 记着，下次登录接着查。
+     */
+    stopWaiting(): void {
+      for (const entry of live.values()) if (entry.state === 'queued') entry.controller.abort()
+    },
+
+    /** 程序要关了，一个都不留。 */
     stopAll(): void {
       for (const entry of live.values()) entry.controller.abort()
     },

@@ -62,11 +62,14 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
       }),
     },
   })
-  const captureAccount = (): CanvasAccountTicket => {
+  /** 跟 bootstrap/ui-domains/host.ts 的凭证一个脾气：正在换的那几秒谁都不算，同一个人重新登录以后照样算他的。 */
+  const login = { switching: false }
+  const captureAccount = (): CanvasAccountTicket | null => {
+    if (login.switching) return null
     const { userId, revision } = state
     return {
       lease: { siteId: fixture.account().includes('xm-account') ? 'xm' : 'api', userId, sessionRevision: revision },
-      isCurrent: () => state.userId === userId && state.revision === revision,
+      isCurrent: () => !login.switching && state.userId === userId,
     }
   }
   function open() {
@@ -86,7 +89,7 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
     return { host, service: host.service, events, desk }
   }
   return {
-    ...fixture, relay, download, modelSource, dialogs, classic, decoded, log, open,
+    ...fixture, login, relay, download, modelSource, dialogs, classic, decoded, log, open,
     /** 造一张能「解开」的图。 */
     async picture(width: number, height: number, color: readonly [number, number, number, number] = [255, 0, 0, 255]) {
       const bytes = await solidPng(width, height, color)

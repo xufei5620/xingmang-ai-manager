@@ -99,13 +99,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const listeners = new Set<(event: CanvasDomainEvent) => void>()
   const thumbnails = new Map<string, CanvasAssetImage>()
   const localWork = new Map<string, AbortController>()
-  const generation = createCanvasGeneration({
-    library, now, log: options.log,
-    renew(account) {
-      const current = openAccount()
-      return current && isSameUser(current, account) ? current : null
-    },
-  })
+  /** 正在换账号时停下来的本机处理。没换成的话，界面还等着一句话。 */
+  const interruptedWork: { readonly account: Account; readonly workId: string }[] = []
+  const generation = createCanvasGeneration({ library, now, log: options.log, renew })
 
   interface Account extends CanvasAccount {
     readonly lease: UiAccountLease
@@ -117,15 +113,26 @@ export function createCanvasService(options: CanvasServiceOptions) {
     const ticket = options.captureAccount()
     if (!ticket) return null
     const { lease } = ticket
-    function send(event: CanvasDomainEvent): void {
-      if (!ticket!.isCurrent()) return
-      for (const listener of listeners) listener(event)
-    }
     const { sessionRevision } = lease
     const business = options.business()
+    const folder = business.openFolder(lease.userId)
+    // 同一个人重新登录过，凭证还是他的，文件夹这一份却已经作废了：也算不是当前的，要重新开一份再写。
+    function isCurrent(): boolean {
+      if (!ticket!.isCurrent()) return false
+      try {
+        folder.assertCurrent()
+        return true
+      } catch {
+        return false
+      }
+    }
+    function send(event: CanvasDomainEvent): void {
+      if (!isCurrent()) return
+      for (const listener of listeners) listener(event)
+    }
     return {
-      lease, business, userId: lease.userId, folder: business.openFolder(lease.userId), desk: business.desk, download: business.sender.download,
-      isCurrent: ticket.isCurrent,
+      lease, business, userId: lease.userId, folder, desk: business.desk, download: business.sender.download,
+      isCurrent,
       emit: (event) => send({ ...event, sessionRevision }),
       turnChanged: (turn) => send({ type: 'turn-changed', sessionRevision, turn }),
       assetsChanged: () => send({ type: 'assets-changed', sessionRevision }),
@@ -135,6 +142,11 @@ export function createCanvasService(options: CanvasServiceOptions) {
   /** 两个站上的用户编号会重复，要连站一起比。 */
   function isSameUser(left: CanvasAccount, right: CanvasAccount): boolean {
     return left.userId === right.userId && left.desk === right.desk
+  }
+
+  function renew(account: CanvasAccount): Account | null {
+    const current = openAccount()
+    return current && isSameUser(current, account) ? current : null
   }
 
   async function folderReady(account: Account): Promise<boolean> {
@@ -273,12 +285,16 @@ export function createCanvasService(options: CanvasServiceOptions) {
     void (async () => {
       try {
         const picture = await library.read(account.folder, assetId)
+        controller.signal.throwIfAborted()
         const bytes = await work(picture, controller.signal)
         controller.signal.throwIfAborted()
         const asset = await addPicture(account, bytes, `${await titleOf(account, assetId)} ${suffix}`, 'local')
         account.emit({ type: 'local-work-finished', workId, asset })
       } catch (error) {
-        if (!account.isCurrent()) return
+        if (!account.isCurrent()) {
+          interruptedWork.push({ account, workId })
+          return
+        }
         if (!(error instanceof CanvasFailure || error instanceof CanvasLocalWorkFailed)) options.log?.('canvas.local-work.failed', error)
         account.emit({
           type: 'local-work-finished', workId,
@@ -587,11 +603,21 @@ export function createCanvasService(options: CanvasServiceOptions) {
     service,
     /** 要换账号、要退出：排队的不发，本机处理停下。 */
     stop(): void {
-      generation.stopAll()
+      generation.stopWaiting()
       for (const controller of localWork.values()) controller.abort()
     },
     forget,
+    /** 换账号这件事有结果了。还是这个人的，把刚才做完、停下的都告诉界面。 */
+    async transitionSettled(): Promise<void> {
+      for (const { account, workId } of interruptedWork.splice(0)) {
+        const current = account.isCurrent() ? account : renew(account)
+        current?.emit({ type: 'local-work-finished', workId, customerMessage: '刚才没有做完，请再试一次。' })
+      }
+      await generation.transitionSettled()
+    },
     activeCount: () => generation.activeCount() + localWork.size,
+    /** 会扣费的跟本机处理分开报：退出时前一种要多提醒一句。 */
+    activeWork: () => ({ paid: generation.activeCount(), local: localWork.size }),
     dispose(): void {
       listeners.clear()
       generation.stopAll()

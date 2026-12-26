@@ -42,7 +42,7 @@ describe('canvas runtime', () => {
   it('touches neither the account nor the disk until it is first used', async () => {
     const f = await fixture()
     expect(f.currentBusiness).not.toHaveBeenCalled()
-    expect(f.runtime.activeWork?.()).toEqual([{ label: '画布生成', count: 0 }])
+    expect(f.runtime.activeWork?.()).toEqual([{ label: '画布生成', count: 0, mayCost: true }, { label: '画布图片处理', count: 0, mayCost: false }])
     f.runtime.dispose?.()
   })
 

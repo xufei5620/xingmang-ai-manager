@@ -132,7 +132,13 @@ export function createCanvasRuntime(environment: UiDomainEnvironment): UiDomainR
     service: host.service,
     quiesce: () => host.stop(),
     accountChanged: () => host.forget(),
-    activeWork: () => [{ label: '画布生成', count: host.activeCount() }],
+    transitionSettled() {
+      host.transitionSettled().catch((error: unknown) => log('canvas.transition-settled.failed', error))
+    },
+    activeWork() {
+      const { paid, local } = host.activeWork()
+      return [{ label: '画布生成', count: paid, mayCost: true }, { label: '画布图片处理', count: local, mayCost: false }]
+    },
     prepareToQuit: () => host.stop(),
     dispose: () => host.dispose(),
   }
