@@ -14,6 +14,8 @@ interface HostAccountSwitcherProps {
   readonly account: AccountDomainService
   /** 头像领域没接通时给 null，显示名字首字。 */
   readonly avatars: UiDomainApis['avatars'] | null
+  /** 正在答的对话有几段。 */
+  readonly runningTaskCount: number
   onBack(): void
   onSwitched(name: string): void
   onSignIn(request: SignInRequest): void
@@ -48,14 +50,22 @@ function useSavedAvatars(avatars: HostAccountSwitcherProps['avatars'], entries: 
   return urls
 }
 
-export function HostAccountSwitcher({ account, avatars, onBack, onSwitched, onSignIn }: HostAccountSwitcherProps) {
+export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack, onSwitched, onSignIn }: HostAccountSwitcherProps) {
   const load = useCallback(() => account.listSavedAccounts(), [account])
   const { data, refresh } = useLoaded(load)
   const entries = data.status === 'ready' ? data.value : []
   const urls = useSavedAvatars(avatars, entries)
   const [switchingId, setSwitchingId] = useState<string>()
   const [failure, setFailure] = useState<string>()
+  /** 等客户点头以后再做的那一步。 */
+  const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly proceed: () => void }>()
   const { run } = useSettingsAction()
+
+  // 去登录页登别的账号，登成了一样会停掉正在答的，所以走之前也问。
+  function askFirst(proceed: () => void): void {
+    if (runningTaskCount > 0) setWaiting({ runningTaskCount, proceed })
+    else proceed()
+  }
 
   useEffect(() => account.subscribe((event) => { if (event.type === 'saved-accounts-changed') refresh() }), [account, refresh])
 
@@ -93,13 +103,21 @@ export function HostAccountSwitcher({ account, avatars, onBack, onSwitched, onSi
       accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
       switchingId={switchingId}
       failure={failure ?? (data.status === 'failed' ? data.message : undefined)}
+      asking={waiting && {
+        runningTaskCount: waiting.runningTaskCount,
+        onConfirm: () => {
+          setWaiting(undefined)
+          waiting.proceed()
+        },
+        onCancel: () => setWaiting(undefined),
+      }}
       onBack={onBack}
       onSwitch={(id) => {
         const entry = entries.find(({ savedAccountId }) => savedAccountId === id)
-        if (entry) void switchTo(entry)
+        if (entry) askFirst(() => void switchTo(entry))
       }}
       onRemove={(id) => void remove(id)}
-      onAdd={() => onSignIn({ kind: 'add' })}
+      onAdd={() => askFirst(() => onSignIn({ kind: 'add' }))}
     />
   )
 }

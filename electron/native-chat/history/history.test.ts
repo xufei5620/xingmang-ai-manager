@@ -632,7 +632,7 @@ describe('codex history', () => {
   it('asks the official service and only with read methods', async () => {
     const codex = fakeCodex([
       codexTurn('u1', [
-        codexSaid('写一个 a.txt', { type: 'text', text: '\n[说明.txt]\n附件里的字' }),
+        codexSaid('写一个 a.txt', { type: 'text', text: '\n[说明[1].txt]\n附件里的字' }),
         codexItem('reasoning', { summary: ['想一下。'], content: [] }),
         codexItem('commandExecution', {
           command: "/usr/bin/bash -lc 'ls'", commandActions: [{ type: 'unknown', command: 'ls' }], status: 'completed', aggregatedOutput: `${project}/b\n`, durationMs: 7,
@@ -667,7 +667,7 @@ describe('codex history', () => {
       'assistant: [stopped app-restarted]',
     ])
     expect(result.data).toMatchObject({ title: '你好', modelId: 'gpt-x', updatedAt: AT, incomplete: false })
-    expect(result.data.messages[0]!.attachments).toEqual([expect.objectContaining({ name: '说明.txt', kind: 'text', sizeBytes: 15 })])
+    expect(result.data.messages[0]!.attachments).toEqual([expect.objectContaining({ name: '说明[1].txt', kind: 'text', sizeBytes: 15 })])
     expect(result.data.messages[2]!.activity).toMatchObject({ command: 'ls', output: 'b\n', durationMs: 7 })
     expect(result.data.messages[5]!.fileChanges).toMatchObject({
       complete: false,
@@ -944,6 +944,15 @@ describe('shared history rules', () => {
     const scope = { projectFolders: ['/work/app'], userHomes: ['/root'] }
     expect(hideLocalPaths('cd /work/app && cat /work/app/a /work/app2/b /x/root/c /root/d /rooted', scope))
       .toBe('cd . && cat a /work/app2/b /x/root/c ~/d /rooted')
+  })
+
+  it('knows the other ways in which the same place is written', () => {
+    const scope = { projectFolders: ['/home/li lei/my app'], userHomes: ['/home/li lei'] }
+    expect(hideLocalPaths('已保存到/home/li lei/my app/a.txt', scope)).toBe('已保存到a.txt')
+    expect(hideLocalPaths('cat /home/li\\ lei/my\\ app/a.txt file:///home/li%20lei/b.txt', scope)).toBe('cat a.txt file:~/b.txt')
+    const windows = { projectFolders: ['C:\\Users\\lei\\app'], userHomes: ['C:\\Users\\lei'] }
+    const drive = process.platform === 'win32' ? 'c' : 'C'
+    expect(hideLocalPaths(`ls /${drive}/Users/lei/app/a /mnt/${drive}/Users/lei/b "C:/Users/lei/app/c" 在C:\\\\Users\\\\lei\\\\d`, windows)).toBe('ls a ~/b "c" 在~/d')
   })
 
   it('never leaves the project folder or home folder in command text with random inputs', () => {

@@ -2,6 +2,7 @@ import { createElement, type ComponentType, type ReactElement } from 'react'
 import type { FeatureId, OpenFeatures, SidebarPageId } from '../../app/features'
 import { sidebarApps, sidebarEntries } from '../../app/navigation'
 import type { DesktopPlatform, SidebarEntry } from '../../app/types'
+import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
 
@@ -22,8 +23,15 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly dark: boolean
   readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
+  /** 从别处点开某一条时是它的编号，例如历史对话里的一组分工。没有就是 null。 */
+  readonly openedId: string | null
+  readonly back: BackTarget
   showToast(message: ToastMessage): void
   navigate(id: SidebarPageId): void
+  /** 把一段话放进首页输入框并回到首页，由客户自己看过再发。写了一半的话还在，接在后面。 */
+  fillComposer(text: string): void
+  /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
+  openConversation?(conversationId: string): void
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {
@@ -34,11 +42,13 @@ export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {
   readonly entry?: Pick<SidebarEntry, 'label' | 'icon'>
   /** 进到应用里面、左侧栏收成图标的页面写 true。 */
   readonly insideApp?: boolean
+  /** 顶上铺着大图的页面写 true，窗口按钮换成浅色。 */
+  readonly overHero?: boolean
   readonly Page: ComponentType<HostPageProps<TDomain>>
 }
 
 /** 登记以后的样子：公用部分只管把当前登录的领域接口交进来，页面用哪几个领域已经核对过了。 */
-export interface HostPage extends Pick<HostPageDefinition, 'id' | 'entry' | 'insideApp'> {
+export interface HostPage extends Pick<HostPageDefinition, 'id' | 'entry' | 'insideApp' | 'overHero'> {
   readonly requires: readonly string[]
   render(props: HostPageProps): ReactElement
 }

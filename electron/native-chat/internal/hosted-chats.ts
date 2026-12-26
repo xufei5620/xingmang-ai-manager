@@ -159,6 +159,11 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
       origin,
       listProviders: input => owned(input, () => service.listProviders()),
       getProviderOptions: ({ lease, ...input }) => owned({ lease }, () => service.getProviderOptions(input)),
+      // Selections are only known to the service of the home page, whatever the origin.
+      inspectFolder: ({ lease, folderId }) => owned({ lease }, async () => {
+        const found = await home.hosted.inspectFolder(folderId)
+        return found.ok ? { ok: true, data: { projectPath: found.data.projectPath, displayName: found.data.projectFolder.displayName } } : found
+      }),
       async open({ lease, providerId, projectPath, permission, title, modelId, reasoningEffort }) {
         const folder = projectPath === null ? null : await owned({ lease }, () => service.hosted.grantFolder(projectPath))
         if (folder && !folder.ok) return folder
@@ -239,6 +244,10 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
       return port
     },
     getActiveTurnCount: () => home.getActiveTurnCount() + hidden.getActiveTurnCount(),
+    holdNewTurns(until) {
+      const release = [home, hidden].map(service => service.holdNewTurns(until))
+      return () => { for (const letGo of release) letGo() }
+    },
     quiesce: () => hidden.quiesce(),
     async accountSwitched(homeSwitched) {
       const id = ++switches

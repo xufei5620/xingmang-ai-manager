@@ -156,12 +156,23 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(true)
   })
 
-  it('names the files of a deletion and a move, which can only be refused, and the step that waits for them', async () => {
+  it('deletes a file that teamwork named after a yes', async () => {
+    const f = await start([{ patch: patch('*** Delete File: notes.txt') }, { text: '好了' }])
+    await f.send()
+    const { request } = await f.next('approval-opened')
+    expect(request).toMatchObject({ approval: { kind: 'delete-file', complete: true, files: [{ displayName: 'notes.txt' }] } })
+    expect(fs.existsSync(path.join(f.project, 'notes.txt'))).toBe(true)
+    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'allow-once' }))
+    await f.next('completed')
+    expect(fs.existsSync(path.join(f.project, 'notes.txt'))).toBe(false)
+  })
+
+  it('names the files of a deletion and a move that a phone can only refuse, and the step that waits for them', async () => {
     const f = await start([
       { patch: patch('*** Delete File: notes.txt') },
       { patch: patch('*** Update File: notes.txt', '*** Move to: moved.txt', '@@', '-one', '+two') },
       { text: '好了' },
-    ])
+    ], { origin: 'remote' })
     await f.send()
     const absolutePath = path.join(f.project, 'notes.txt')
     for (const [position, change] of [

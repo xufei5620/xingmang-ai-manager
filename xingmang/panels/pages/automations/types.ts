@@ -1,0 +1,63 @@
+import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
+import type { UiResult } from '../../../core/index'
+import type { DesktopPlatform } from '../../app/types'
+
+/** 推荐任务要靠它才做得成。传进来的名单里没有的，这条推荐就不显示。 */
+export type AutomationNeed = 'web' | 'image' | 'calendar' | 'shop' | 'payment'
+
+/** 公用部分会多回几种错误码，页面只用里面那句话，不挑是哪一种。 */
+type AnyError<TService> = {
+  readonly [TName in keyof TService]: TService[TName] extends (...args: infer TArgs) => Promise<UiResult<infer TData>>
+    ? (...args: TArgs) => Promise<UiResult<TData>>
+    : never
+}
+
+/** 页面用到的动作，形状就是主进程那份接口，接线时原样传进来。 */
+export type AutomationActions = AnyError<Pick<
+  AutomationDomainService,
+  | 'startOver'
+  | 'createTask'
+  | 'updateTask'
+  | 'setEnabled'
+  | 'removeTask'
+  | 'restoreTask'
+  | 'tryTask'
+  | 'continueRun'
+  | 'stopRun'
+  | 'declineRequest'
+  | 'chooseFolder'
+  | 'setLaunchAtLogin'
+>>
+
+export interface AutomationLoadError {
+  text: string
+  /** 任务文件坏了，再读也一样，给「重新开始」。 */
+  damaged: boolean
+}
+
+export interface AutomationsPageProps {
+  /** 还在读为 null。 */
+  overview: AutomationOverview | null
+  /** 没读到时写的原因，读到了不给。 */
+  loadError?: AutomationLoadError
+  now: Date
+  /** 现在做得成的几样。 */
+  available: ReadonlySet<AutomationNeed>
+  actions: AutomationActions
+  /** 上次没填完的新任务。放在外面，换一页再回来还在。 */
+  unfinished: AutomationTaskDraft | null
+  /** 从别处带着内容来新建，一打开就是填写窗口。 */
+  initialDraft?: AutomationTaskDraft
+  /** 不给就不显示「选择文件夹」。 */
+  folders?: boolean
+  /** 不给就不提醒这种电脑上 AI 什么时候会停下来问。 */
+  platform?: DesktopPlatform
+  onUnfinishedChange(draft: AutomationTaskDraft | null): void
+  onReload(): void
+  onOpenConversation(conversationId: string): void
+  /** 「每日资讯」「文件整理」有现成的 Bot，开放了就去那边建。 */
+  onOpenBotPreset?(templateId: string): void
+  /** 不给就不显示「添加插件」。 */
+  onAddPlugin?(): void
+  onNotify(message: { text: string; actionLabel?: string; onAction?(): void }): void
+}

@@ -4,7 +4,7 @@ import type { ExternalClientStatus } from '../external-client-contract'
 import { connectExternalClient, connectsAutomatically, pickExternalCredential, pickExternalModel, type ExternalConnectPorts } from './external-connect'
 
 const none = { hasApiKey: false, matchesRelay: false, model: '' }
-const own = (model: string) => ({ hasApiKey: true, matchesRelay: true, model })
+const own = (model: string) => ({ hasApiKey: true, matchesRelay: true, configurationOwnership: 'account', model })
 const providers = (given: object) => ({ codex: none, claude: none, grok: none, gemini: none, ...given }) as unknown as AppConfigSummary['providers']
 const key = (id: number, group: string, name = 'k', status = 1) => ({ id, group, name, status }) as unknown as AccountKey
 const status = (given: object) => ({ tool: 'claudeDesktop', installed: true, pristine: true, running: false, configurationSource: 'missing', ...given }) as unknown as ExternalClientStatus
@@ -49,6 +49,16 @@ describe('desktop app connection', () => {
     expect(given.configure).not.toHaveBeenCalled()
     expect(await connectExternalClient('workbuddy', given, () => true, true)).toBe('connected')
     expect(given.configure).toHaveBeenCalledExactlyOnceWith('workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'gpt-6', automatic: true })
+  })
+
+  it('never borrows a key left behind by the previous account, even though it points at the same site', async () => {
+    const left = { hasApiKey: true, matchesRelay: true, configurationOwnership: 'unknown', configurationAccountMatched: false, model: 'gpt-6' }
+    expect(pickExternalCredential('workbuddy', providers({ codex: left }), [], null)).toBeNull()
+    expect(pickExternalCredential('workbuddy', providers({ codex: left }), [key(3, 'ok')], null)?.credential).toEqual({ kind: 'account', keyId: 3 })
+    expect(pickExternalCredential('workbuddy', providers({ codex: left, claude: own('claude-opus') }), [], null)?.credential).toEqual({ kind: 'configured', provider: 'claude' })
+    const given = ports({ readConfig: async () => ({ workspace: '', providers: providers({ codex: left }) }) })
+    expect(await connectExternalClient('workbuddy', given, () => true, true)).toBe('no-key')
+    expect(given.configure).not.toHaveBeenCalled()
   })
 
   it('skips keys whose group the account can no longer use, and disabled keys', async () => {

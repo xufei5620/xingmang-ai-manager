@@ -1,6 +1,7 @@
 import type { UpdaterService, UpdateSnapshot } from '../../updater'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { UiReleaseNote, UiUpdateChangedEvent, UiUpdateErrorCode, UiUpdateSnapshot, UiUpdateState, UpdatesDomainService } from '../../ui-bridge/core/updates-contract'
+import { isUpdateBelowRequiredVersion } from '../../versions'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const maximumNotes = 40
@@ -23,7 +24,7 @@ function readState(snapshot: UpdateSnapshot): UiUpdateState {
     }
     case 'downloaded':
       // 装的那一步没成，安装包还在：照实说，按钮还是再装一次。
-      return message && snapshot.failedStep === 'install' ? { status: 'failed', version: version ?? '', message } : { status: 'ready', version: version ?? '' }
+      return message && snapshot.failedStep === 'install' ? { status: 'failed', version: version ?? '', message, failedStep: 'install' } : { status: 'ready', version: version ?? '' }
     case 'available':
     case 'cancelled':
       if (!version) return { status: 'current' }
@@ -100,6 +101,13 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
     return { ok: false, error: { code: 'NOT_READY', customerMessage, retryable: true } }
   }
 
+  /** 下载失败、取消以后，更新器要重新查到这一版才肯再下。 */
+  async function redownload(): Promise<void> {
+    const checked = await updater.check({ manual: true })
+    if (disposed || checked.phase !== 'available' || isUpdateBelowRequiredVersion(checked)) return
+    await updater.download({ ignoreDiskSpace: false })
+  }
+
   async function install(): Promise<void> {
     if (hostOptions.confirmUpdateInstall && !await hostOptions.confirmUpdateInstall()) return
     if (disposed || updater.getState().phase !== 'downloaded') return
@@ -114,6 +122,8 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
         const { phase, availableVersion } = updater.getState()
         if (phase === 'downloading') return { ok: true, data: { started: true } }
         if (!availableVersion) return refuse('暂无可下载的更新')
+        if (phase === 'downloaded') return refuse('更新已下载完成')
+        if (phase !== 'available') return start('ui.download.failed', redownload)
         // 空间不够时客户看过提示又点了一次，就照他的意思下。
         const ignoreDiskSpace = Boolean(updater.getState().diskShortfall)
         return start('ui.download.failed', () => updater.download({ ignoreDiskSpace }))

@@ -1,0 +1,73 @@
+/* 灵感广场 */
+.inspiration-page { position: absolute; inset: 0; }
+.inspiration-search { width: 210px; height: 36px; flex: 0 1 210px; display: flex; align-items: center; gap: 9px; padding: 0 12px; border-radius: 10px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); color: var(--ink-3); }
+.inspiration-search:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.inspiration-search input { flex: 1; width: 100%; color: var(--ink); }
+.xm-app .inspiration-saved.on { color: #c93c54; box-shadow: 0 0 0 1.5px #e58b9a; }
+.xm-app[data-theme='dark'] .inspiration-saved.on, .xm-app[data-theme='dark'] .inspiration-actions .inspiration-heart.on { color: #ff8fa1; }
+.inspiration-saved.on svg, .inspiration-heart.on svg { fill: currentColor; }
+
+.inspiration-categories { position: absolute; left: 18px; right: 24px; top: 64px; display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+.inspiration-categories button { height: 36px; padding: 0 12px; flex: none; border-radius: 10px; font-size: 14px; color: var(--ink-2); white-space: nowrap; transition: .14s; }
+.inspiration-categories button:hover { background: var(--fill); color: var(--ink); }
+.inspiration-categories button[aria-pressed='true'] { background: var(--fill-2); color: var(--ink); font-weight: 600; }
+
+.inspiration-body { position: absolute; left: 0; right: 0; top: 112px; bottom: 0; }
+/* 右边多让 1，四列正好各 274，图不用缩放 */
+.inspiration-content { padding: 6px 25px 26px 24px; }
+.inspiration-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 22px 17px; }
+.inspiration-card { position: relative; }
+.inspiration-open { position: absolute; inset: 0; border-radius: 15px; }
+.inspiration-card > div { position: relative; border-radius: 15px; overflow: hidden; pointer-events: none; box-shadow: 0 0 0 1px #14284a12, 0 3px 12px #12294d0f; transition: .2s; }
+.inspiration-card:hover > div { transform: translateY(-3px); box-shadow: 0 0 0 1px #14284a12, 0 18px 36px #12294d30; }
+.inspiration-card img { width: 100%; aspect-ratio: 274 / 154; object-fit: cover; }
+.inspiration-card > b { display: block; padding: 9px 4px 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.inspiration-card > div button { position: absolute; top: 10px; opacity: 0; pointer-events: auto; }
+.inspiration-card:is(:hover, :focus-within) > div button, .inspiration-card .inspiration-heart.on { opacity: 1; }
+.inspiration-heart { display: grid; place-items: center; flex: none; border-radius: 50%; color: var(--ink-2); background: var(--fill); transition: .16s; }
+.inspiration-heart:is(:hover, .on) { color: #d9485f; }
+.inspiration-card .inspiration-heart { left: 10px; background: #fffffff0; color: #3b4a63; box-shadow: 0 2px 8px #0b1a3326; }
+.inspiration-card .inspiration-heart.on { color: #d9485f; }
+.inspiration-use { right: 10px; height: 36px; display: flex; align-items: center; gap: 6px; padding: 0 13px 0 11px; border-radius: 99px; background: #0f1f3df2; color: #fff; box-shadow: 0 4px 14px #0b1a3340; font-size: 14px; font-weight: 500; transition: .16s; }
+.inspiration-use:hover { background: #21467b; }
+
+.inspiration-message { min-height: 420px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; }
+.inspiration-message > b { margin-top: 8px; font-size: 16px; }
+.inspiration-message > span { color: var(--ink-3); }
+.inspiration-message > .xm-button { margin-top: 10px; }
+.inspiration-busy { display: grid; }
+.inspiration-busy svg { animation: xm-spin 1.1s linear infinite; }
+
+.xm-dialog.inspiration-detail { height: 760px; display: flex; overflow: hidden; }
+.inspiration-detail-body { outline: 0; flex: 1; min-width: 0; display: flex; }
+.inspiration-stage { position: relative; flex: 1; min-width: 0; display: grid; place-items: center; padding: 42px 66px; background: var(--fill); }
+.inspiration-stage > img { max-width: 100%; max-height: 100%; border-radius: 16px; object-fit: contain; box-shadow: 0 0 0 1px #14284a12, 0 24px 60px #12294d33; }
+.inspiration-arrow { position: absolute; top: 50%; width: 44px; height: 44px; margin-top: -22px; display: grid; place-items: center; border-radius: 50%; color: var(--ink-2); background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 6px 18px #12294d24; transition: .15s; }
+.inspiration-arrow:hover { color: var(--ink); transform: scale(1.06); }
+.inspiration-arrow.previous { left: 16px; }
+.inspiration-arrow.next { right: 16px; }
+.inspiration-side { position: relative; width: 428px; flex: none; display: flex; flex-direction: column; padding: 34px 32px 28px; overflow-y: auto; scrollbar-width: thin; }
+.inspiration-side > h1 { padding-right: 40px; font-size: 28px; }
+.inspiration-close { position: absolute; right: 16px; top: 16px; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%; background: #fffffff0; color: #22375a; box-shadow: 0 0 0 1px #14284a14, 0 3px 10px #0a1c3a24; }
+.inspiration-close:hover { background: #fff; }
+.xm-app[data-theme='dark'] .inspiration-close { background: #22314ef0; color: #dfe8f7; }
+.inspiration-label { margin: 20px 0 8px 2px; font-size: 13px; color: var(--ink-3); }
+.inspiration-label.first { margin-top: 22px; }
+/* 汉字和字母都用同一套字，格子里的词跟旁边的话才在一条线上 */
+.inspiration-prompt { font-family: var(--font-cjk); font-size: 20px; line-height: 2.2; }
+.inspiration-prompt input { display: inline-block; height: 32px; line-height: 32px; max-width: 340px; margin: 0 3px; padding: 0 4px; border-radius: 9px; background: var(--selected); color: var(--blue); font-family: inherit; font-size: inherit; font-weight: 600; text-align: center; box-shadow: inset 0 -1.5px 0 #4a86d866; transition: .14s; }
+.inspiration-prompt input:focus { background: var(--card); box-shadow: inset 0 0 0 2px #4a86d8; outline: 0; }
+.inspiration-needs { display: flex; flex-wrap: wrap; gap: 8px; }
+.inspiration-needs > span { height: 38px; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 6px; border-radius: 12px; font-size: 14px; box-shadow: inset 0 0 0 1px var(--line-2); }
+.inspiration-needs button { color: var(--blue); font-weight: 500; }
+.inspiration-actions { display: flex; align-items: center; gap: 10px; margin-top: 26px; }
+.xm-app .inspiration-actions .xm-button { flex: 1; height: 48px; border-radius: 14px; font-size: 16px; }
+.inspiration-related { display: grid; grid-template-columns: repeat(3, 1fr); gap: 11px; }
+.inspiration-related button { height: 64px; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px var(--line); transition: .16s; }
+.inspiration-related button:hover { transform: translateY(-2px); box-shadow: 0 10px 22px #12294d2b; }
+.inspiration-related img { width: 100%; height: 100%; object-fit: cover; }
+
+@container xm-app (max-width: 1180px) {
+  .inspiration-side { width: 372px; padding-inline: 24px; }
+  .inspiration-stage { padding-inline: 62px; }
+}

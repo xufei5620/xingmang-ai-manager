@@ -47,11 +47,15 @@ describe('agent tool facts', () => {
 
   it('claims the signed-in account only for a config proven to belong to it', () => {
     expect(tool('claude', facts())?.source).toBe('account')
-    for (const own of [{ configurationOwnership: 'manual' }, { configurationOwnership: 'unknown' }, { configurationOwnership: 'changed' }, { matchesRelay: false }, { hasApiKey: false }]) {
+    for (const own of [{ configurationOwnership: 'unknown' }, { configurationOwnership: 'manual', matchesRelay: false }, { configurationOwnership: 'changed' }, { matchesRelay: false }, { hasApiKey: false }]) {
       const view = tool('claude', facts({ providers: { claude: provider(own) } }))
       expect(view?.source, JSON.stringify(own)).toBeNull()
       expect(view?.modelId).toBeNull()
     }
+    expect(tool('claude', facts({ providers: { claude: provider({ configurationOwnership: 'manual' }) } }))).toMatchObject({ source: 'customer-own-credential', modelId: null })
+    // 客户填的正好是账号里那一把，也算他自己填的：自动写密钥照样不动它，得能点“账号”切回去。
+    expect(tool('claude', facts({ providers: { claude: provider({ configurationOwnership: 'manual', configurationAccountMatched: true }) } }))?.source).toBe('customer-own-credential')
+    expect(tool('claude', facts({ providers: { claude: provider({ configurationOwnership: 'unknown', configurationAccountMatched: true }) } }))?.source).toBe('account')
     expect(tool('claude', facts({ rest: { officialProviders: ['claude'] } }))?.source).toBe('official')
     expect(tool('codex', facts({ providers: { codex: provider({ codexAuthMode: 'chatgpt' }) } }))?.source).toBe('official')
   })

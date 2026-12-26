@@ -1,10 +1,11 @@
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
 import type { ActiveProviderId } from '../catalog'
 import { InstallCancelledError } from '../install-cancellation'
 import type { RendererMessageTarget } from '../system-service'
 import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
-import { createAgentsService, type ExpiredKeyChoice } from './agents-service'
+import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -42,6 +43,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
   let revision = 1
   let userId = 7
   const events: AgentsDomainEvent[] = []
+  const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const whenReady = vi.fn<AccountToolSetup['whenReady']>(async () => ({ status: 'ready' }))
   const retry = vi.fn<AccountToolSetup['retry']>(async () => undefined)
   const confirmReplacement = vi.fn<AccountToolSetup['confirmReplacement']>(async () => undefined)
@@ -65,7 +67,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     windowTarget: () => window,
     confirmExpiredKey,
     openDirectory: vi.fn(async () => undefined),
-    runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    runtimeLog,
   })
   service.subscribe((event) => events.push(event))
   const statusOf = async (id: AgentToolId) => {
@@ -78,7 +80,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     await vi.waitFor(async () => expect(await statusOf('claude')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(() => expect(run.mock.calls.map(([channel]) => channel)).toContain('config:get'))
   }
-  return { service, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, installed, config, switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
+  return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, installed, config, switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
 }
 
 afterEach(() => vi.restoreAllMocks())
@@ -115,6 +117,19 @@ describe('agents service', () => {
     expect(installs.map(([, args]) => args)).toEqual([['codex']])
     expect(await fixture.service.uninstall({ toolId: 'codex' })).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
     gate.resolve()
+  })
+
+  it('starts a failed reinstall again on retry although the old copy is still there', async () => {
+    let fails = true
+    const fixture = createFixture({ 'cli:install': () => { if (fails) throw new Error('网络断开') } })
+    await fixture.ready()
+    expect(await fixture.service.install({ toolIds: ['claude'] })).toMatchObject({ ok: false })
+    await fixture.service.reinstall({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'failed', task: 'install', installed: true }))
+    fails = false
+    expect(await fixture.service.install({ toolIds: ['claude'] })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' }))
+    expect(fixture.notices()).toEqual(['Claude Code 已安装'])
   })
 
   it('keeps the reason on the card when an install fails, and drops it after a cancel', async () => {
@@ -165,6 +180,22 @@ describe('agents service', () => {
     folder.resolve('/work/other')
     await vi.waitFor(() => expect(choosing.notices()).toEqual([expect.stringContaining('账号已更换，请重新打开')]))
     expect(choosing.run).not.toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything())
+  })
+
+  it('does not open a desktop app for the next account when the switch comes while the settings are being read again', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    fixture.whenReady.mockResolvedValueOnce({ status: 'needs-attention', reason: '文件被占用，请重试。', action: 'retry' })
+    const reading = deferred<unknown>()
+    fixture.retry.mockImplementationOnce(async () => { fixture.run.mockImplementationOnce(() => reading.promise as never) })
+    const reads = fixture.run.mock.calls.length
+    await fixture.service.launch({ toolId: 'codex-desktop' })
+    await vi.waitFor(() => expect(fixture.run.mock.calls.length).toBeGreaterThan(reads))
+    expect(fixture.run.mock.calls.at(-1)?.[0]).toBe('config:get')
+    fixture.switchUser()
+    reading.resolve(fixture.config)
+    await vi.waitFor(() => expect(fixture.notices()).toEqual([expect.stringContaining('账号已更换，请重新打开')]))
+    expect(fixture.run).not.toHaveBeenCalledWith('desktop:launch-codex', expect.anything(), expect.anything())
   })
 
   it('connects the account again on open when the last attempt failed, then opens the tool', async () => {
@@ -274,6 +305,80 @@ describe('agents service', () => {
     await vi.waitFor(async () => expect(await fixture.service.setModel({ toolId: 'claude', modelId: 'claude-b' })).toMatchObject({ ok: true }))
     await vi.waitFor(() => expect(fixture.notices()).toEqual(['默认模型已更改']))
     expect(fixture.run).toHaveBeenCalledWith('account:configure-managed-clis', [{ providers: ['claude'], preferredModels: { claude: 'claude-b' }, keepKeys: ['claude'] }], expect.anything())
+  })
+
+  it('saves a customer key through the config writer and never says it back', async () => {
+    const key = 'sk-customer-secret-value-0001'
+    const saved: unknown[] = []
+    const fixture = createFixture({
+      'models:list': () => ['gpt-x', 'claude-a', 'claude-b'],
+      'config:save': ([input]) => { saved.push(input); fixture.config.providers.claude = { ...fixture.config.providers.claude, configurationOwnership: 'manual' } },
+      'tools:inspect-running': () => ({ running: ['claude'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false }),
+    })
+    fixture.config.providers.claude.model = 'claude-b'
+    await fixture.ready()
+    const outcome = await fixture.service.saveOwnKey({ toolId: 'claude', ownApiKey: ` ${key}\u200b` })
+    expect(outcome).toMatchObject({ ok: true })
+    expect(saved).toEqual([{ provider: 'claude', apiKey: key, model: 'claude-b', mode: 'merge' }])
+    const result = await fixture.service.getSnapshot()
+    expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')).toMatchObject({ source: 'customer-own-credential', modelId: null, needsRestart: true })
+    expect(JSON.stringify([outcome, result, fixture.events, fixture.runtimeLog.log.mock.calls, fixture.runtimeLog.exception.mock.calls])).not.toContain(key)
+  })
+
+  it('writes nothing for a key that is empty, masked, unusable or refused, and keeps it out of the message and the log', async () => {
+    const key = 'sk-customer-secret-value-0002'
+    let answer: () => unknown = () => ['gpt-x']
+    const fixture = createFixture({ 'models:list': () => answer() })
+    await fixture.ready()
+    const attempts = [
+      await fixture.service.saveOwnKey({ toolId: 'claude', ownApiKey: '\u200b \u200b' }),
+      await fixture.service.saveOwnKey({ toolId: 'claude', ownApiKey: 'sk-abcd**********wxyz' }),
+      await fixture.service.saveOwnKey({ toolId: 'claude', ownApiKey: key }),
+    ]
+    answer = () => { throw new Error(`模型查询失败，服务返回 401：无效的令牌 ${key}`) }
+    attempts.push(await fixture.service.saveOwnKey({ toolId: 'claude', ownApiKey: key }))
+    for (const attempt of attempts) expect(attempt).toMatchObject({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED' } })
+    expect(fixture.run.mock.calls.some(([channel]) => channel === 'config:save')).toBe(false)
+    expect(fixture.runtimeLog.log).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify([attempts, fixture.events, fixture.runtimeLog.log.mock.calls, fixture.runtimeLog.exception.mock.calls])).not.toContain(key)
+  })
+
+  it('does not write a key checked for the previous account', async () => {
+    const models = deferred<string[]>()
+    const fixture = createFixture({ 'models:list': () => models.promise })
+    await fixture.ready()
+    const saving = fixture.service.saveOwnKey({ toolId: 'claude', ownApiKey: 'sk-customer-secret-value-0003' })
+    expect(await fixture.service.saveOwnKey({ toolId: 'claude', ownApiKey: 'sk-customer-secret-value-0004' })).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+    fixture.switchUser()
+    models.resolve(['claude-a'])
+    expect(await saving).toMatchObject({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED' } })
+    expect(fixture.run.mock.calls.some(([channel]) => channel === 'config:save')).toBe(false)
+  })
+
+  it('takes a customer key only for tools whose config it writes', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    for (const toolId of ['deepseek', 'claude-desktop', 'workbuddy', 'antigravity', 'antigravity-desktop'] as const) {
+      expect(await fixture.service.saveOwnKey({ toolId, ownApiKey: 'sk-customer-secret-value-0005' }), toolId).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } })
+    }
+  })
+
+  it('tells an empty balance, a used-up limit and a refused group apart from a dead key', () => {
+    const describeProbe = (answer: string) => describeOwnKeyFailure(new Error(`模型查询失败，服务返回 ${answer}`), 'sk-customer-secret-value-0006')
+    expect(describeProbe('403：用户额度不足, 剩余额度: 0')).toContain('余额不足')
+    expect(describeProbe('403：token quota is not enough, token remain quota: 1')).toContain('请调高额度')
+    expect(describeProbe('403：无权访问 vip 分组')).toContain('分组不可用')
+    expect(describeProbe('401：无效的令牌')).toContain('API Key 无效')
+    for (const answer of ['403：用户额度不足', '403：token quota is not enough', '403：无权访问 vip 分组', '403：别的原因', '500']) expect(describeProbe(answer)).not.toContain('无效')
+  })
+
+  it('never repeats the key in a failure message, whatever the failure says', () => {
+    const words = fc.string({ maxLength: 40 })
+    fc.assert(fc.property(fc.stringMatching(/^[A-Za-z0-9_-]{16,60}$/), words, words, (key, before, after) => {
+      for (const text of [`${before}${key}${after}`, `保存失败：${before}${key}${after}`, `模型查询失败，服务返回 401：${key}`]) {
+        expect(describeOwnKeyFailure(new Error(text), key)).not.toContain(key)
+      }
+    }))
   })
 
   it('drops a config read for the previous account', async () => {

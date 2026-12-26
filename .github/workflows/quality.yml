@@ -184,11 +184,28 @@ jobs:
           # runner while the browser half took under a minute; the 1.0 pages in
           # e2e/panels brought it past five, and on 2026-12-26 #2719 ran out the
           # 10 minutes with every test passing.
+          #
+          # The browser half is dealt to four since 2026-12-27: eight finished
+          # 1.0 areas landing together (#2725) took panels-overlays.test.mjs
+          # from 65 tests to 170, and its first run was cut off at 10 minutes
+          # with every test it reached passing. It deals its tests the way
+          # app-check does below; the other files run whole in one share each.
+          # When a share nears 10, deal to a fifth rather than raising the
+          # number.
           - shard: node
             command: npm run test:scripts
             timeout: 10
-          - shard: node-browser
-            command: npm run test:browser
+          - shard: node-browser-1
+            command: npm run test:browser:1
+            timeout: 10
+          - shard: node-browser-2
+            command: npm run test:browser:2
+            timeout: 10
+          - shard: node-browser-3
+            command: npm run test:browser:3
+            timeout: 10
+          - shard: node-browser-4
+            command: npm run test:browser:4
             timeout: 10
           # test:v2's browser half stays on the shipping platform, split below;
           # the legacy test:ui suites live in linux-test, because they assert
@@ -1531,10 +1548,18 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      # node-pty and cpu-features compile side by side, and each downloads the
+      # Node headers into the same node-gyp cache directory. One can compile
+      # against a uv.h the other is still writing (#2725, twice in one day). The
+      # Node that setup-node installed already ships its headers, so use those.
       - name: Install vendor/orca dependencies
         working-directory: vendor/orca
         timeout-minutes: 10
-        run: npx --yes pnpm@12.18.0 install --frozen-lockfile
+        run: |
+          npm_config_nodedir="$(dirname "$(dirname "$(command -v node)")")"
+          test -f "$npm_config_nodedir/include/node/uv.h"
+          export npm_config_nodedir
+          npx --yes pnpm@12.18.0 install --frozen-lockfile
       - name: Run vendor/orca unit tests
         working-directory: vendor/orca
         timeout-minutes: 20

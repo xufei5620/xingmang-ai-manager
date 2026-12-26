@@ -18,11 +18,31 @@ function changesTools(key: string): boolean {
   return key.startsWith('runtime:') || /(?:^|:)(?:install|uninstall|reset|clean-leftovers)(?::|$)/.test(key)
 }
 
+export interface UiChatHostWithReadiness extends UiChatHost {
+  /** 换账号以后恢复好了没有：一开始挡新消息、停对话就算没好，到 accountSwitched 做完才算好，没换成的那次也一样。平时立刻回。 */
+  whenReady(): Promise<void>
+}
+
 /** 1.0 首页用的对话服务。装、卸、更新做完，或者换了线路以后，让它重新看一遍有哪些 AI 能用。 */
 export function createUiChatHost({
   service, hostedChats, onInstallationQueueChange, onRouteChange, onError,
-}: UiChatHostOptions): UiChatHost {
+}: UiChatHostOptions): UiChatHostWithReadiness {
   let active: readonly string[] = []
+  // 登录恢复好之前对话服务什么都不收，所以一开始就算没好。
+  let ready = false
+  let change = 0
+  const waiting = new Set<() => void>()
+
+  function markPaused(): void {
+    change += 1
+    ready = false
+  }
+
+  function markReady(): void {
+    ready = true
+    for (const resume of [...waiting]) resume()
+    waiting.clear()
+  }
 
   let reading = false
   let readAgain = false
@@ -58,14 +78,37 @@ export function createUiChatHost({
     service,
     // 只数客户自己在首页发的。自动任务、分工这些由各自的领域报（activeWork），在这里再数一次，退出时会说成两件事。
     getActiveTurnCount: () => service.getActiveTurns().filter(({ origin }) => origin === 'home').length,
-    async quiesce() { await Promise.all([service.quiesce(), hostedChats.quiesce()]) },
-    async accountSwitched() {
-      const home = service.accountSwitched()
-      await Promise.all([home, hostedChats.accountSwitched(home)])
+    holdNewTurns(until) {
+      const wasReady = ready
+      markPaused()
+      const own = change
+      // 首页和内部入口的五种来源一起挡。
+      const letGo = hostedChats.holdNewTurns(until)
+      return () => {
+        letGo()
+        if (wasReady && own === change) markReady()
+      }
     },
+    async quiesce() {
+      markPaused()
+      await Promise.all([service.quiesce(), hostedChats.quiesce()])
+    },
+    async accountSwitched() {
+      markPaused()
+      const own = change
+      try {
+        const home = service.accountSwitched()
+        await Promise.all([home, hostedChats.accountSwitched(home)])
+      } finally {
+        // 又开始换了一次，就等那一次。
+        if (own === change) markReady()
+      }
+    },
+    whenReady: () => ready ? Promise.resolve() : new Promise((resolve) => { waiting.add(resolve) }),
     async dispose() {
       disposed = true
       for (const unsubscribe of unsubscribes) unsubscribe()
+      waiting.clear()
       await Promise.all([service.dispose(), hostedChats.dispose()])
     },
   }

@@ -52,6 +52,8 @@ describe('settings pages', () => {
   it('does not call a failed check up to date', () => {
     expect(describeUpdate({ status: 'check-failed', message: '网络中断' }, '1.0.0')).toEqual({ title: '检查更新失败', detail: '网络中断', failed: true })
     expect(describeUpdate({ status: 'current' }, '1.0.0').title).toBe('已是最新版本')
+    expect(describeUpdate({ status: 'failed', version: '1.0.1', message: '安装未完成', failedStep: 'install' }, '1.0.0').title).toBe('安装失败')
+    expect(describeUpdate({ status: 'failed', version: '1.0.1', message: '网络中断' }, '1.0.0').title).toBe('下载失败')
   })
 })
 

@@ -12,7 +12,7 @@ function createHarness() {
     quiesce: vi.fn(async () => undefined), accountSwitched: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
   }
   const hosted = {
-    toolsChanged: vi.fn(), quiesce: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
+    toolsChanged: vi.fn(), holdNewTurns: vi.fn((_until?: string) => vi.fn()), quiesce: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
     accountSwitched: vi.fn(async (_home: Promise<void>) => undefined),
   }
   const onError = vi.fn()
@@ -101,5 +101,71 @@ describe('ui chat host', () => {
     expect(hosted.quiesce).toHaveBeenCalledOnce()
     await host.accountSwitched()
     expect(hosted.accountSwitched).toHaveBeenCalledWith(service.accountSwitched.mock.results[0]?.value)
+  })
+
+  it('holds new messages at the entrance that covers the home page and every other feature', () => {
+    const { host, hosted } = createHarness()
+    const letGo = host.holdNewTurns('released')
+    expect(hosted.holdNewTurns).toHaveBeenCalledExactlyOnceWith('released')
+    const inner = hosted.holdNewTurns.mock.results[0]?.value
+    expect(inner).not.toHaveBeenCalled()
+    letGo()
+    expect(inner).toHaveBeenCalledOnce()
+  })
+
+  describe('whenReady', () => {
+    async function isReady(host: ReturnType<typeof createUiChatHost>): Promise<boolean> {
+      return await Promise.race([host.whenReady().then(() => true), new Promise<boolean>((resolve) => { setImmediate(() => resolve(false)) })])
+    }
+
+    it('waits for the first sign-in, then answers at once', async () => {
+      const { host } = createHarness()
+      const waited = host.whenReady()
+      expect(await isReady(host)).toBe(false)
+      await host.accountSwitched()
+      await waited
+      expect(await isReady(host)).toBe(true)
+    })
+
+    it('is not ready from the moment new messages are held or answers are stopped until the account is settled', async () => {
+      const { host, service } = createHarness()
+      await host.accountSwitched()
+      host.holdNewTurns()
+      expect(await isReady(host)).toBe(false)
+      const stopping = host.quiesce()
+      expect(await isReady(host)).toBe(false)
+      await stopping
+      expect(await isReady(host)).toBe(false)
+      let finish = (): void => undefined
+      service.accountSwitched.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(undefined) }))
+      // 没换成的那次收场时也走这里。
+      const settled = host.accountSwitched()
+      expect(await isReady(host)).toBe(false)
+      finish()
+      await settled
+      expect(await isReady(host)).toBe(true)
+    })
+
+    it('stays closed when another change starts before the previous one has settled', async () => {
+      const { host, service } = createHarness()
+      let finish = (): void => undefined
+      service.accountSwitched.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(undefined) }))
+      const first = host.accountSwitched()
+      void host.quiesce()
+      finish()
+      await first
+      expect(await isReady(host)).toBe(false)
+    })
+
+    it('opens again when new messages are let go without a change, but not once answers were stopped', async () => {
+      const { host } = createHarness()
+      await host.accountSwitched()
+      host.holdNewTurns()()
+      expect(await isReady(host)).toBe(true)
+      const letGo = host.holdNewTurns()
+      await host.quiesce()
+      letGo()
+      expect(await isReady(host)).toBe(false)
+    })
   })
 })

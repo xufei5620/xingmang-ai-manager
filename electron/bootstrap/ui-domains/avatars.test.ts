@@ -6,7 +6,7 @@ import { avatarsDomain } from '../../ui-bridge/domains/avatars'
 import { createAvatarsRuntime } from './avatars'
 import type { UiDomainEnvironment } from './types'
 
-vi.mock('electron', () => ({ nativeImage: { createFromBuffer: vi.fn() } }))
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, nativeImage: { createFromBuffer: vi.fn() } }))
 
 const linId = savedAccountId('https://xm.solov.cc', 7)
 
@@ -19,11 +19,16 @@ function createFixture(store: Partial<AvatarStore> = {}) {
     importLegacy: vi.fn(async (entries) => ({ imported: 0, skipped: entries.length })),
     ...store,
   }
-  const environment = { captureAccount: () => (current ? { lease, isCurrent: () => current } : null) } as unknown as UiDomainEnvironment
+  const executeJavaScript = vi.fn(async (): Promise<unknown> => [])
+  const environment = {
+    captureAccount: () => (current ? { lease, isCurrent: () => current } : null),
+    mainWindow: () => ({ isDestroyed: () => false, webContents: { executeJavaScript } }),
+    runtimeLog: { exception: vi.fn() },
+  } as unknown as UiDomainEnvironment
   const runtime = createAvatarsRuntime(environment, given)
   const events = vi.fn()
   runtime.service.subscribe(events)
-  return { ...runtime, store: given, events, switchAway() { current = false } }
+  return { ...runtime, store: given, events, executeJavaScript, switchAway() { current = false } }
 }
 
 describe('avatars domain', () => {
@@ -34,6 +39,18 @@ describe('avatars domain', () => {
     await expect(f.service.setAvatar({ kind: 'preset', id: 'owl' })).resolves.toEqual({ ok: true, data: { kind: 'preset', id: 'owl' } })
     expect(f.store.write).toHaveBeenCalledExactlyOnceWith({ origin: 'https://xm.solov.cc', userId: 7 }, { kind: 'preset', id: 'owl' })
     expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'avatar-changed', sessionRevision: 3, avatar: { kind: 'preset', id: 'owl' } })
+  })
+
+  it('brings the avatars of the old interface along before the first read, once, and tries again after a failure', async () => {
+    const entries = [{ name: 'xingmang-v2-avatar:a:7', value: 'owl' }]
+    const f = createFixture()
+    f.executeJavaScript.mockRejectedValueOnce(new Error('page is gone')).mockResolvedValue(entries)
+    await expect(f.service.getAvatar()).resolves.toMatchObject({ ok: true })
+    expect(f.store.importLegacy).not.toHaveBeenCalled()
+    await f.service.getAvatar()
+    await f.service.getAvatar()
+    expect(f.store.importLegacy).toHaveBeenCalledExactlyOnceWith(entries)
+    expect(vi.mocked(f.store.importLegacy).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(f.store.read).mock.invocationCallOrder[1])
   })
 
   it('sends no event once the account has changed or the domain is gone', async () => {

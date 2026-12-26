@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -507,6 +507,27 @@ checks.push(['store availability probe answers without throwing', async () => {
   const available = parseWindowsStoreAvailability(await runScript(buildWindowsStoreAvailabilityScript()))
   assert.ok([true, false, null].includes(available))
   console.log(`info store availability on this runner: ${available}`)
+}])
+
+// Files with the hidden or system attribute are left out of what a Bot lists. A
+// refusal here would only show as hidden files turning up in the customer's list.
+checks.push(['hidden files are found in FullLanguage and ConstrainedLanguage alike', async () => {
+  const { buildHiddenFilesScript, createHiddenFilesReader, hiddenFilesFolderVariable, parseHiddenFiles } = compiled('windows-hidden-files')
+  const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), "xingmang 隐藏 [1] 'x' "))
+  try {
+    for (const name of ['平常.txt', '隐藏 [a].txt', 'system.dat']) await fs.promises.writeFile(path.join(folder, name), 'x')
+    execFileSync(windowsSystemExecutable('attrib.exe'), ['+h', path.join(folder, '隐藏 [a].txt')])
+    execFileSync(windowsSystemExecutable('attrib.exe'), ['+s', path.join(folder, 'system.dat')])
+    const env = { ...trustedCommandEnvironment(), [hiddenFilesFolderVariable]: folder }
+    const script = buildHiddenFilesScript()
+    const full = await runPowerShell(['-Command', script], env)
+    const constrained = await runPowerShell(['-Command', constrainedWrapper], { ...env, XINGMANG_CONSTRAINED_SCRIPT: script })
+    assert.match(constrained.trim(), /^[\x00-\x7F]+$/, constrained)
+    for (const output of [full, constrained]) assert.deepEqual([...parseHiddenFiles(output)].sort(), ['system.dat', '隐藏 [a].txt'].sort(), output)
+    assert.deepEqual([...await createHiddenFilesReader()(folder)].sort(), ['system.dat', '隐藏 [a].txt'].sort())
+  } finally {
+    await fs.promises.rm(folder, { recursive: true, force: true })
+  }
 }])
 
 // The single Codex desktop probes, each under the trusted environment and held

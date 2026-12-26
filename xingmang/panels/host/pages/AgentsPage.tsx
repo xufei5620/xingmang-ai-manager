@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import type { AgentsDomainService, AgentToolId } from '../../../core/agents-contract'
 import type { UiResult } from '../../../core/common'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
+import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
 import type { UiDomainApi } from '../bridge'
-import { blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
+import { agentLooks, blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -17,6 +18,7 @@ function AgentsHostPage({ domains, showToast, navigate }: HostPageProps<'agents'
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
   const [models, setModels] = useState<Partial<Record<AgentToolId, readonly string[]>>>({})
+  const [ownKeyToolId, setOwnKeyToolId] = useState<AgentToolId>()
   const toast = useRef(showToast)
   useEffect(() => { toast.current = showToast })
 
@@ -76,38 +78,60 @@ function AgentsHostPage({ domains, showToast, navigate }: HostPageProps<'agents'
     else send(agents.launch({ toolId }))
   })
 
+  async function saveOwnKey(toolId: AgentToolId, ownApiKey: string): Promise<string | undefined> {
+    try {
+      const result = await agents.saveOwnKey({ toolId, ownApiKey })
+      if (!result.ok) return result.error.customerMessage
+    } catch {
+      return '操作未完成，请重试'
+    }
+    setOwnKeyToolId(undefined)
+    toast.current({ text: 'API Key 已保存' })
+    return undefined
+  }
+
   return (
-    <AgentsPage
-      tools={toAgentTools(snapshot, models)}
-      moreTools={[]}
-      openToolId={openToolId}
-      onOpenTool={setOpenToolId}
-      onInstall={install}
-      onInstallAll={(ids) => {
-        const toolIds = ids.filter(isAgentToolId)
-        if (toolIds.length > 0) send(agents.install({ toolIds }))
-        else toast.current({ text: '常用工具已全部安装' })
-      }}
-      onRetry={forTool((toolId) => {
-        const status = snapshot.tools.find(({ id }) => id === toolId)?.status
-        if (status?.kind === 'failed' && status.task === 'update') send(agents.update({ toolId }))
-        else install(toolId)
-      })}
-      onCancel={forTool((toolId) => send(agents.cancelInstall({ toolId })))}
-      onUpdate={forTool((toolId) => send(agents.update({ toolId })))}
-      onReinstall={forTool((toolId) => send(agents.reinstall({ toolId })))}
-      onUninstall={forTool((toolId) => send(agents.uninstall({ toolId })))}
-      onLaunch={launch}
-      onRestart={launch}
-      onRecheck={() => send(agents.recheck())}
-      onSourceChange={(id, source) => { if (isAgentToolId(id)) send(agents.setSource({ toolId: id, source })) }}
-      onEnterOwnKey={doNothing}
-      onModelChange={(id, modelId) => { if (isAgentToolId(id)) send(agents.setModel({ toolId: id, modelId })) }}
-      onDriveChange={doNothing}
-      onOpenLocation={forTool((toolId) => send(agents.openLocation({ toolId })))}
-      onShowBackups={doNothing}
-      onSupport={() => navigate('help')}
-    />
+    <>
+      <AgentsPage
+        tools={toAgentTools(snapshot, models)}
+        moreTools={[]}
+        openToolId={openToolId}
+        onOpenTool={setOpenToolId}
+        onInstall={install}
+        onInstallAll={(ids) => {
+          const toolIds = ids.filter(isAgentToolId)
+          if (toolIds.length > 0) send(agents.install({ toolIds }))
+          else toast.current({ text: '常用工具已全部安装' })
+        }}
+        onRetry={forTool((toolId) => {
+          const status = snapshot.tools.find(({ id }) => id === toolId)?.status
+          if (status?.kind === 'failed' && status.task === 'update') send(agents.update({ toolId }))
+          else install(toolId)
+        })}
+        onCancel={forTool((toolId) => send(agents.cancelInstall({ toolId })))}
+        onUpdate={forTool((toolId) => send(agents.update({ toolId })))}
+        onReinstall={forTool((toolId) => send(agents.reinstall({ toolId })))}
+        onUninstall={forTool((toolId) => send(agents.uninstall({ toolId })))}
+        onLaunch={launch}
+        onRestart={launch}
+        onRecheck={() => send(agents.recheck())}
+        onSourceChange={(id, source) => { if (isAgentToolId(id)) send(agents.setSource({ toolId: id, source })) }}
+        onEnterOwnKey={forTool(setOwnKeyToolId)}
+        onModelChange={(id, modelId) => { if (isAgentToolId(id)) send(agents.setModel({ toolId: id, modelId })) }}
+        onDriveChange={doNothing}
+        onOpenLocation={forTool((toolId) => send(agents.openLocation({ toolId })))}
+        onShowBackups={doNothing}
+        onSupport={() => navigate('help')}
+      />
+      {ownKeyToolId && (
+        <OwnKeyDialog
+          toolName={agentLooks[ownKeyToolId].name}
+          replacing={snapshot.tools.some(({ id, source }) => id === ownKeyToolId && source === 'customer-own-credential')}
+          onSave={(ownApiKey) => saveOwnKey(ownKeyToolId, ownApiKey)}
+          onClose={() => setOwnKeyToolId(undefined)}
+        />
+      )}
+    </>
   )
 }
 

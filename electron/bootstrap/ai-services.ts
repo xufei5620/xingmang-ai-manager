@@ -147,7 +147,7 @@ async function copyImageToClipboard(bytes: Buffer): Promise<void> {
 // Screenshots pasted into the chat are shrunk here, in the main process, before
 // anything is stored or sent. nativeImage decodes PNG and JPEG on every
 // platform; a WebP it cannot read comes back empty and is reported as such.
-const nativeChatImageCodec: ChatImageCodec = {
+export const nativeChatImageCodec: ChatImageCodec = {
   decode(bytes, maxEdge) {
     let image = nativeImage.createFromBuffer(bytes)
     if (image.isEmpty()) return null

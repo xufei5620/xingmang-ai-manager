@@ -1,5 +1,5 @@
 import os from 'node:os'
-import { dialog, shell } from 'electron'
+import { dialog } from 'electron'
 import { createMediaStorageService } from '../../media-storage/media-storage-service'
 import type { StorageDomainService } from '../../ui-bridge/core/storage-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
@@ -16,7 +16,7 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
   }
 
   async function openDirectory(directory: string): Promise<void> {
-    if (await shell.openPath(directory)) throw new Error('素材文件夹没有打开，请稍后重试。')
+    await environment.externalShell.openPath(directory).catch(() => { throw new Error('素材文件夹没有打开，请稍后重试。') })
   }
 
   // 只把已经提交、已经付过钱的作品取回来，不提交新的。换账号时由 main.ts 逐个叫停。

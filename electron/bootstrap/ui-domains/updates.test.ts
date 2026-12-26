@@ -87,6 +87,21 @@ describe('updates domain', () => {
     expect(ready.updater.install).toHaveBeenCalledOnce()
   })
 
+  it('checks again before it downloads what has failed or was cancelled, and stops there when nothing newer is left', async () => {
+    for (const phase of ['error', 'cancelled'] as const) {
+      const f = createFixture({ phase, availableVersion: '1.0.1', failedStep: 'download' })
+      f.updater.check.mockResolvedValue(updateSnapshot({ phase: 'available', availableVersion: '1.0.1' }))
+      await expect(f.service.download()).resolves.toMatchObject({ ok: true })
+      await settled()
+      expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+      expect(f.updater.download).toHaveBeenCalledExactlyOnceWith({ ignoreDiskSpace: false })
+    }
+    const gone = createFixture({ phase: 'error', availableVersion: '1.0.1', failedStep: 'download' })
+    await gone.service.download()
+    await settled()
+    expect(gone.updater.download).not.toHaveBeenCalled()
+  })
+
   it('downloads past the space warning only after it was shown', async () => {
     const nothing = createFixture()
     await expect(nothing.service.download()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
@@ -104,6 +119,7 @@ describe('update snapshot', () => {
     [{ phase: 'not-available' }, { status: 'current' }],
     [{ phase: 'error', failedStep: 'check', error: { code: 'x', message: '网络异常' } }, { status: 'check-failed', message: '网络异常' }],
     [{ phase: 'error', failedStep: 'download', availableVersion: '1.0.1', error: { code: 'x', message: '网络异常' } }, { status: 'failed', version: '1.0.1', message: '网络异常' }],
+    [{ phase: 'downloaded', failedStep: 'install', availableVersion: '1.0.1', error: { code: 'x', message: '安装未完成' } }, { status: 'failed', version: '1.0.1', message: '安装未完成', failedStep: 'install' }],
     [{ phase: 'downloaded', availableVersion: '1.0.1' }, { status: 'ready', version: '1.0.1' }],
     [{ phase: 'downloading', availableVersion: '1.0.1', progress: { percent: 41.7, bytesPerSecond: 9, transferred: 4, total: 10 } }, { status: 'downloading', version: '1.0.1', percent: 41, transferredBytes: 4, totalBytes: 10, bytesPerSecond: null }],
   ] as ReadonlyArray<[Partial<UpdateSnapshot>, object]>)('reads %o', (change, state) => {

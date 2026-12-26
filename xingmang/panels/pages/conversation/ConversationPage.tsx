@@ -11,16 +11,19 @@ import { ClockContext } from './elapsed'
 import type { FileDiff } from './FileChanges'
 import { findLast } from './find-last'
 import { writeLateAnswer, type QuestionResponse } from './question-draft'
-import type { QuestionLogEntry } from './question-log'
+import { mergeQuestionRecords, type QuestionLogEntry } from './question-log'
 import { QuestionCard } from './QuestionCard'
 import type { NoticeActionId } from './stop-notice'
 import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './TranscriptView'
 import { groupTurns } from './transcript'
 import { useTranscriptScroll } from './use-transcript-scroll'
+import { WorkPanel } from './WorkPanel'
+import { collectChanges } from './work-panel'
 
 export type ConversationState =
   | { status: 'loading' }
-  | { status: 'failed' }
+  /** 主程序说得出原因时带上，例如这段记录已经被那家工具删掉。 */
+  | { status: 'failed'; customerMessage?: string }
   | { status: 'ready'; detail: ChatConversationDetail }
 
 /** 点了发送、工具还没有接下来的那一句。接下来以后就在对话里了，这一份要清掉。 */
@@ -67,6 +70,8 @@ export interface ConversationPageProps extends StopProgress {
   diffs: Readonly<Record<string, FileDiff>>
   isSystemOpenable(relativePath: string): boolean
   actions: ConversationPageActions
+  /** 一打开就把右边的“文件、过程”摊开。平时收着，改过文件以后标题栏上才有按钮。 */
+  workPanelOpen?: boolean
   /** 只有截图比对时才给，平时用电脑的时间。 */
   now?(): number
 }
@@ -100,10 +105,11 @@ function Skeleton() {
   return <div className="conversation-skeleton" role="status" aria-label="正在读取对话"><i className="bubble" /><i /><i /><i /><i className="bubble second" /><i /><i /></div>
 }
 
-function ReadFailed({ onReload }: { onReload(): void }) {
+function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; onReload(): void }) {
   return (
     <div className="conversation-unreadable" role="alert">
       <Icon name="message-circle-x" size={30} /><b>对话内容读取失败</b>
+      {customerMessage && <small>{customerMessage}</small>}
       <Button variant="primary" onClick={onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>
     </div>
   )
@@ -156,22 +162,25 @@ export function ConversationPage(props: ConversationPageProps) {
   const { state, composer, outgoing, actions, earlier, rechargedBalanceLabel, installPercent } = props
   const [menu, setMenu] = useState<ConversationComposerMenu | null>(null)
   const [reopenedId, setReopenedId] = useState<string>()
+  const [panelOpen, setPanelOpen] = useState(props.workPanelOpen ?? false)
   const view = useRef<HTMLDivElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const detail = state.status === 'ready' ? state.detail : undefined
   const turns = useMemo(() => groupTurns(detail?.messages ?? []), [detail?.messages])
+  const changes = useMemo(() => collectChanges(detail?.messages ?? []), [detail?.messages])
   const { provider } = composer
   const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
   const identity = { providerName: provider.name, providerLogo: provider.logo, modelName }
   const request = detail?.pendingRequest ?? undefined
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
+  const questionLog = useMemo(() => mergeQuestionRecords(detail?.messages ?? [], props.questionLog), [detail?.messages, props.questionLog])
+  const questionsByTurn = useMemo(() => groupQuestions(questionLog), [questionLog])
   // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。
-  const reopened = running || request ? undefined : props.questionLog?.find(({ requestId, settled }) => requestId === reopenedId && !settled)
-  const questionsByTurn = useMemo(() => groupQuestions(props.questionLog), [props.questionLog])
+  const reopened = running || request ? undefined : questionLog.find(({ requestId, settled }) => requestId === reopenedId && !settled)
   const usage = detail?.contextUsage
-  const { lastStopReason, lastStopHasProgress } = detail ?? {}
-  const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress }), [lastStopReason, lastStopHasProgress])
+  const { lastStopReason, lastStopHasProgress, lastStopRequestSent } = detail ?? {}
+  const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress, lastStopRequestSent }), [lastStopReason, lastStopHasProgress, lastStopRequestSent])
   const stable = useStableActions(actions, () => setMenu('model'), setReopenedId)
   const hasEarlier = Boolean(detail?.historyPagination?.hasEarlier)
   const sentCount = (findLast(detail?.messages ?? [], ({ role }) => role === 'user')?.messageId ?? '') + (outgoing ? `:${outgoing.text}` : '')
@@ -198,6 +207,9 @@ export function ConversationPage(props: ConversationPageProps) {
 
   const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
   const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
+
+  // 更早的还没读，里面可能改过文件，不能当作没改过。
+  const hasPanel = props.header !== undefined && (changes.items.length > 0 || hasEarlier)
 
   function drawFooter(): ReactNode {
     if (!detail) return undefined
@@ -229,12 +241,13 @@ export function ConversationPage(props: ConversationPageProps) {
       <ConversationFrame
         header={props.header}
         viewRef={view}
-        actions={<>{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
+        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} earlier={hasEarlier ? earlier : undefined} onLoadEarlier={actions.onLoadEarlier} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
+        actions={<>{hasPanel && <IconButton className="conversation-panel-toggle" icon={panelOpen ? 'panel-left-close' : 'panel-left-open'} iconSize={18} label="文件和过程" aria-expanded={panelOpen} onClick={() => setPanelOpen(!panelOpen)} />}{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
         footer={drawFooter()}
         floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}
       >
         {state.status === 'loading' && <Skeleton />}
-        {state.status === 'failed' && <ReadFailed onReload={actions.onReload} />}
+        {state.status === 'failed' && <ReadFailed customerMessage={state.customerMessage} onReload={actions.onReload} />}
         {detail && earlier === 'loading' && <div className="conversation-earlier" role="status"><Icon name="loader-circle" size={16} className="conversation-spin" />正在读取较早的内容</div>}
         {detail && earlier === 'failed' && <div className="conversation-earlier" role="status">较早的内容读取失败<Button variant="quiet" onClick={actions.onLoadEarlier}>重新读取</Button></div>}
         {detail && turns.map(({ turnId, messages }, index) => {

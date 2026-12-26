@@ -2,7 +2,7 @@ import type { FirstRunDomainService, FirstRunInstallPhase, FirstRunPendingSendDr
 import { mergePendingText, readSendFailure } from '../../pages/first-run/pending-send'
 import { findSendBlock } from '../../pages/home/composer-state'
 import type { UiDomainApi } from '../bridge'
-import type { ChatSession } from '../chat/chat-session'
+import { toComposerAttachment, type ChatSession } from '../chat/chat-session'
 import { describeMissingProvider, emptyChoice, toExplicitOptions, toSelection, type ExplicitOptions } from '../chat/provider-options'
 
 const waitingPhases: ReadonlySet<FirstRunInstallPhase> = new Set(['waiting-elevation', 'checking', 'queued', 'installing-runtime', 'installing-tool', 'verifying'])
@@ -65,9 +65,9 @@ export function createPendingControl(options: PendingControlOptions) {
   async function sendNow(): Promise<void> {
     // 名单还是装好之前读的，先换成新的，不然会用空着的型号去发。
     await chat.reloadCatalog()
-    const { providers, providerId, choices } = chat.getState()
+    const { providers, providerId, choices, homeAttachments } = chat.getState()
     const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
-    const blocked = findSendBlock(provider, toSelection(provider, choices[providerId] ?? emptyChoice, null), [])
+    const blocked = findSendBlock(provider, toSelection(provider, choices[providerId] ?? emptyChoice, null), homeAttachments.map(toComposerAttachment))
     if (blocked !== undefined) return notify('AI 已就绪，请再次点击发送')
     const id = await chat.sendFromHome()
     if (id !== undefined) options.onOpenConversation(id)

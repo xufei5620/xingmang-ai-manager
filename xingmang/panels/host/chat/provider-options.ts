@@ -64,7 +64,7 @@ const permissions: Readonly<Record<ChatPermissionMode, ComposerPermission>> = {
 const permissionNames: Readonly<Record<string, Readonly<Partial<Record<ChatPermissionMode, Partial<ComposerPermission>>>>>> = {
   dsh: { ask: { name: '每次询问' } },
   codex: {
-    ask: { name: '请求审批', description: '联网或访问外部文件时需要确认' },
+    ask: { name: '请求审批', description: '可直接修改和删除项目文件，联网或访问外部文件时需要确认' },
     auto: { name: '替我审批', description: '自动审核请求，有风险时需要确认' },
     'full-access': { name: '完全访问权限' },
   },

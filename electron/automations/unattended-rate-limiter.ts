@@ -82,11 +82,13 @@ export function createUnattendedRateLimiter(options: UnattendedRateLimiterOption
         signal?.addEventListener('abort', abort, { once: true })
         waiters.push(waiter)
         drain()
-        if (waiters.includes(waiter)) onQueued?.()
+        if (!waiters.includes(waiter)) return
+        try {
+          onQueued?.()
+        } catch {
+          // 「排队中」没显示出来，照样排着。这里报出去的话，叫的人以为没排上，那一份却还占着名额。
+        }
       })
     },
   }
 }
-
-/** 整个软件只用这一份计数。只有用例才自己另建。 */
-export const sharedUnattendedRateLimiter = createUnattendedRateLimiter()

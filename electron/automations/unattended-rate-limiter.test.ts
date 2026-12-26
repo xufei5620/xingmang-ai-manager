@@ -68,6 +68,19 @@ describe('unattended rate limiter', () => {
     expect(granted).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the place in the queue when showing the wait fails', async () => {
+    const { limiter, advance } = createFixture()
+    await limiter.acquire({ units: 12 })
+    const order: string[] = []
+    const shown = limiter.acquire({ units: 12, onQueued: () => { throw new Error('window closed') } }).then(() => order.push('first'))
+    void limiter.acquire().then(() => order.push('second'))
+    await advance(60_000)
+    await shown
+    expect(order).toEqual(['first'])
+    await advance(60_000)
+    expect(order).toEqual(['first', 'second'])
+  })
+
   it('rejects a signal that is already aborted and sizes it could never grant', async () => {
     const { limiter } = createFixture()
     await expect(limiter.acquire({ signal: AbortSignal.abort(new Error('gone')) })).rejects.toThrow('gone')

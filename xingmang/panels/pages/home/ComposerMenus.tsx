@@ -147,16 +147,20 @@ export function EffortMenu({ provider, selection, onChange }: SelectionMenuProps
 
 export function PermissionMenu({ provider, selection, onChange }: SelectionMenuProps) {
   const { permission: current } = resolveComposer(provider, selection)
-  return provider.permissions.map((permission) => (
-    <Choice
-      key={permission.id}
-      selected={permission.id === current?.id}
-      title={permission.name}
-      detail={permission.description}
-      leading={<span className={classNames('xm-choice-icon', permission.risky && 'risky')}><Icon name={permission.icon} size={18} /></span>}
-      onSelect={() => onChange({ permissionId: permission.id })}
-    />
-  ))
+  return (
+    <div className="composer-permissions">
+      {provider.permissions.map((permission) => (
+        <Choice
+          key={permission.id}
+          selected={permission.id === current?.id}
+          title={permission.name}
+          detail={permission.description}
+          leading={<span className={classNames('xm-choice-icon', permission.risky && 'risky')}><Icon name={permission.icon} size={18} /></span>}
+          onSelect={() => onChange({ permissionId: permission.id })}
+        />
+      ))}
+    </div>
+  )
 }
 
 interface ContextMenuProps {

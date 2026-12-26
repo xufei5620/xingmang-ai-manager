@@ -1,4 +1,4 @@
-import type { ChatMessageRecord, ChatQuestionRecord } from '../ui-bridge/core/chat-contract'
+import type { ChatActivityKind, ChatMessageRecord, ChatQuestionRecord } from '../ui-bridge/core/chat-contract'
 import { redactSecretPatterns } from '../redaction-patterns'
 import { hideLocalPaths, type HistoryPathScope } from './history/transcript'
 
@@ -18,11 +18,19 @@ function question({ state, items }: ChatQuestionRecord): string[] {
   return [lines.join('\n')]
 }
 
+const stepNames: Readonly<Record<ChatActivityKind, string>> = {
+  thinking: '思考', 'read-file': '读取文件', 'list-directory': '查看文件夹', search: '搜索', command: '运行命令',
+  'edit-file': '修改文件', web: '浏览网页', connector: '使用连接器', subagent: '子智能体', other: '其他操作',
+}
+
 function step(message: ChatMessageRecord): string | null {
   const activity = message.activity
   if (!activity || activity.kind === 'thinking') return null
   const names = activity.fileNames?.join('、')
-  const text = oneLine(activity.label ?? names ?? message.toolName ?? '') || '执行了一步'
+  const label = oneLine(activity.label ?? '')
+  const detail = activity.kind === 'command' ? label : names || label
+  // Our own words are a whole sentence. What the tool calls itself means nothing to a reader.
+  const text = label.startsWith('已') ? label : oneLine(stepNames[activity.kind] + (detail ? `：${detail}` : ''))
   const result = activity.status === 'failed' ? '（失败）' : activity.status === 'denied' ? '（没有获准）' : activity.status === 'stopped' ? '（已停止）' : ''
   return '- ' + text + result
 }

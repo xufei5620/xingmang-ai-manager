@@ -63,6 +63,7 @@ export function ConversationPreview({ scenario, openFeatures, back, onNotify }: 
         earlier={live.earlier === 'loading' ? 'loading' : fixture.earlier}
         now={live.sent ? undefined : fixture.now}
         header={back && { title: scenario.title ?? '合并订单与退货记录', back }}
+        workPanelOpen={scenario.workPanelOpen}
         questionLog={live.questionLog}
         isSystemOpenable={(name) => openableExtensions.test(name)}
         composer={{

@@ -48,6 +48,8 @@ interface InternalTurn extends FakeHostedTurn {
 export interface FakeHostedChatOptions {
   readonly origin: HostedChatOrigin
   readonly lease: UiAccountLease | null
+  /** What the customer has picked on the home page, by folder id. */
+  readonly folders?: Readonly<Record<string, { readonly projectPath: string; readonly displayName: string }>>
   /** Runs for every accepted turn. Without it a turn waits until the test ends it. */
   readonly onTurn?: (turn: FakeHostedTurn) => void | Promise<void>
 }
@@ -222,6 +224,12 @@ export function createFakeHostedChatPort(options: FakeHostedChatOptions) {
     },
     async getProviderOptions({ lease }) {
       return { ok: false, error: refused(lease) ?? failure('UNSUPPORTED') }
+    },
+    async inspectFolder({ lease, folderId }) {
+      const error = refused(lease)
+      if (error) return { ok: false, error }
+      const found = folderId === null ? undefined : options.folders?.[folderId]
+      return found ? { ok: true, data: { ...found } } : { ok: false, error: failure('INVALID_INPUT') }
     },
     async open(input) {
       const error = refused(input.lease)

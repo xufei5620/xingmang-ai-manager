@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { createFakeBridge } from './fake-bridge'
 import { HostApp } from './HostApp'
 import { createInitialHostState, expireSession, type HostUiState } from './host-state'
+import type { HostPage } from './pages/define'
 
 const signedIn: HostUiState = { ...createInitialHostState(), platform: 'windows', phase: 'signed-in', accountName: '客户甲', authenticated: true, accountUserId: 7, siteId: 'xm', sessionRevision: 1, balance: '2.50' }
 
@@ -39,6 +40,18 @@ describe('panels 1.0 host entry', () => {
     const html = draw(signedIn)
     expect(html).toContain('历史对话')
     for (const label of ['应用中心', '灵感广场', '自动任务', '技能插件', '智能编程', 'AI 智能体', '语音输入']) expect(html).not.toContain(label)
+  })
+
+  it('offers the app center only once an app in it is open, and lists that app under my apps', () => {
+    const page = (id: 'apps' | 'mail', label: string): HostPage => ({ id, requires: ['appCenter'], entry: { label, icon: 'mail-open' }, render: () => <p>{label}</p> })
+    const drawPages = (pages: readonly HostPage[]) => renderToStaticMarkup(
+      <HostApp bridge={createFakeBridge().bridge} initialState={signedIn} pages={pages} initialReadyDomains={['appCenter']} />,
+    )
+    expect(drawPages([page('apps', '应用中心')])).not.toContain('应用中心')
+    const html = drawPages([page('apps', '应用中心'), page('mail', '邮件汇报')])
+    expect(html).toContain('应用中心')
+    expect(html.split('>邮件汇报<')).toHaveLength(2)
+    expect(html).not.toContain('智能编程')
   })
 
   it('says the AI list is still being read instead of asking the customer to choose', () => {

@@ -32,6 +32,8 @@ export interface AgentToolFailure {
   readonly kind: 'failed'
   /** 失败的是哪一件，“重试”就再做这一件。 */
   readonly task: 'install' | 'update'
+  /** 原来那份还在，照样能打开。 */
+  readonly installed?: true
   readonly shortLabel: string
   readonly title: string
   readonly detail: string
@@ -50,8 +52,8 @@ export type AgentToolStatus =
       readonly updateVersion: string | null
     }
 
-/** 星芒账号，或者这家自己的官方账号。客户自己填的密钥照旧能用，这里是 null，不替他改。 */
-export type AgentSourceId = 'account' | 'official'
+/** 星芒账号、这家自己的官方账号，或者客户自己填的密钥。说不准是哪一种时是 null，不替他改。 */
+export type AgentSourceId = 'account' | 'official' | 'customer-own-credential'
 
 export interface AgentToolSnapshot {
   readonly id: AgentToolId
@@ -79,6 +81,7 @@ export type AgentsErrorCode =
   | 'TOOL_BUSY'
   | 'NOT_SUPPORTED'
   | 'NOT_CANCELLABLE'
+  | 'CREDENTIAL_NOT_SAVED'
   | 'READ_FAILED'
 
 export interface AgentToolInput {
@@ -90,7 +93,13 @@ export interface AgentInstallInput {
 }
 
 export interface AgentSetSourceInput extends AgentToolInput {
-  readonly source: AgentSourceId
+  /** 自己填的密钥走 `saveOwnKey`，不在这里选。 */
+  readonly source: Exclude<AgentSourceId, 'customer-own-credential'>
+}
+
+export interface AgentSaveOwnKeyInput extends AgentToolInput {
+  /** 只进不出，见 `saveOwnKey`。 */
+  readonly ownApiKey: string
 }
 
 export interface AgentSetModelInput extends AgentToolInput {
@@ -118,7 +127,7 @@ export type AgentsDomainEvent =
 
 /**
  * AI 智能体页。装、更新、卸载、切换、打开都先回“开始了”，进度走 `snapshot-changed`，结果走 `notice`。
- * 工具编号只能是上面九个，路径、命令、密钥都不经过这里。
+ * 工具编号只能是上面九个，路径、命令都不经过这里。密钥只有 `saveOwnKey` 收，只进不出：任何返回内容和事件里都没有。
  */
 export interface AgentsDomainService {
   /** 手上现有的情况，马上就回；还没检测完的那几个是 `checking`。 */
@@ -135,6 +144,11 @@ export interface AgentsDomainService {
   launch(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */
   setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /**
+   * 客户自己填的密钥。先核对能不能用，再写进这个工具的配置；写不成，原来的设置不动。
+   * 填过的只能再填一把新的，看不到原来那把。等做完才回，填错了界面留在原处改。
+   */
+  saveOwnKey(input: AgentSaveOwnKeyInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 当前账号能给这个工具用的型号。 */
   listModels(input: AgentToolInput): Promise<UiResult<readonly string[], AgentsErrorCode>>
   setModel(input: AgentSetModelInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>

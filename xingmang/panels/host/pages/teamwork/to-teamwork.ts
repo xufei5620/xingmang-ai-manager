@@ -1,0 +1,227 @@
+import type { TaskRollbackFileItem, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TeamworkApproval, TeamworkApprovalChoice, TeamworkArtifactKind, TeamworkEntry as StoredEntry, TeamworkListItem, TeamworkSnapshot, TeamworkTask as StoredTask, TeamworkTaskAction } from '../../../../core/teamwork-contract'
+import type { HistoryEntry, HistoryStatus } from '../../../pages/history/history-list'
+import type { Teamwork, TeamworkEntry, TeamworkFileChange, TeamworkPhase, TeamworkRequest, TeamworkRequestAction, TeamworkTask } from '../../../pages/teamwork/types'
+import type { IconName } from '../../../ui/Icon'
+import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
+
+const artifactIcons: Readonly<Record<TeamworkArtifactKind, IconName>> = { spreadsheet: 'sheet', document: 'file-text', 'web-page': 'globe', image: 'image', folder: 'folder-open', file: 'file' }
+const fileIcons: ReadonlyArray<readonly [IconName, RegExp]> = [
+  ['sheet', /\.(?:xlsx?|xlsm|csv|tsv|et|numbers)$/i],
+  ['file-text', /\.(?:docx?|pdf|md|txt|rtf|wps|pages|pptx?)$/i],
+  ['globe', /\.html?$/i],
+  ['image', /\.(?:png|jpe?g|gif|webp|svg|bmp|heic)$/i],
+  ['film', /\.(?:mp4|mov|avi|mkv|webm)$/i],
+]
+const noticeIcons = { deleted: 'trash-2', kept: 'folder-check', copied: 'file-pen', skipped: 'circle-slash', switched: 'refresh-cw', retried: 'refresh-cw' } as const satisfies Record<Extract<StoredEntry, { kind: 'notice' }>['icon'], IconName>
+const phases: Readonly<Record<TeamworkSnapshot['status'], TeamworkPhase>> = {
+  planning: 'planning', 'plan-failed': 'plan-failed', 'awaiting-start': 'awaiting-start', running: 'running', 'awaiting-customer': 'running', stopped: 'stopped', summarizing: 'summarizing', completed: 'completed',
+}
+/** AI 自己写的话不能看着像星芒说的。 */
+const spokenByProvider = 'AI 说明：'
+
+function iconOf(name: string): IconName {
+  return fileIcons.find(([, pattern]) => pattern.test(name))?.[0] ?? 'file'
+}
+
+const allowLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '删除', 'oversized-file': '直接修改', write: '允许一次', command: '允许一次', other: '允许一次' }
+const denyLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '保留', 'oversized-file': '跳过此文件', write: '拒绝', command: '拒绝', other: '拒绝' }
+
+function toChoiceAction({ kind, choices }: TeamworkApproval, choice: TeamworkApprovalChoice): TeamworkRequestAction {
+  // 有「复制后修改」时，那一个才是不会丢东西的主按钮。
+  const copies = choices.includes('edit-copy')
+  if (choice === 'edit-copy') return { id: choice, label: '复制后修改', variant: 'primary' }
+  if (choice === 'deny') return { id: choice, label: denyLabels[kind], variant: kind === 'oversized-file' ? 'quiet' : 'plain' }
+  return { id: choice, label: copies ? '直接修改' : allowLabels[kind], variant: copies || kind === 'oversized-file' ? 'plain' : 'primary' }
+}
+
+function describeApproval({ kind, detail, canUndo }: TeamworkApproval): string {
+  if (kind === 'other' && detail) return `${spokenByProvider}${detail}`
+  return detail ?? (canUndo ? '已备份，可撤销。' : '修改后无法撤销。')
+}
+
+function toApprovalRequest(approval: TeamworkApproval): TeamworkRequest {
+  return {
+    id: approval.approvalId,
+    providerId: approval.providerId,
+    tone: 'ask',
+    title: approval.choices.some((choice) => choice !== 'deny') ? `${approval.title}？` : approval.title,
+    detail: describeApproval(approval),
+    files: approval.fileNames.map((name) => ({ name, icon: iconOf(name) })),
+    command: approval.command ?? undefined,
+    actions: approval.choices.map((choice) => toChoiceAction(approval, choice)),
+  }
+}
+
+/** 客户点的按钮要做什么。跟按钮放在一起，界面不另外猜。 */
+export type RequestCommand =
+  | { readonly kind: 'approval'; readonly approvalId: string; readonly choice: TeamworkApprovalChoice }
+  | { readonly kind: 'task'; readonly taskId: string; readonly action: TeamworkTaskAction }
+  | { readonly kind: 'recharge' }
+
+interface TaskOption {
+  readonly label: string
+  readonly command: RequestCommand
+}
+
+function listTaskOptions(task: StoredTask, snapshot: TeamworkSnapshot): ReadonlyArray<TaskOption> {
+  const { taskId, interruption, decision, phase, reviews } = task
+  const act = (label: string, action: TeamworkTaskAction): TaskOption => ({ label, command: { kind: 'task', taskId, action } })
+  const skip = act('跳过此任务', { kind: 'skip' })
+  if (interruption) {
+    const resume = act(interruption.hasProgress ? '继续' : '重试', { kind: 'resume' })
+    const [other] = interruption.switchChoices
+    return [
+      ...interruption.allowTopup ? [{ label: '充值', command: { kind: 'recharge' } } as const] : [],
+      ...other ? [phase === 'review' ? act(`由 ${other.displayName} 检查`, { kind: 'review-again', providerId: other.providerId }) : act(`由 ${other.displayName} 继续`, { kind: 'switch-provider', providerId: other.providerId })] : [],
+      resume,
+      skip,
+    ]
+  }
+  if (!decision) return []
+  if (phase === 'work') return [act('继续', { kind: 'resume' }), skip]
+  const last = reviews.at(-1)
+  const other = snapshot.providers.find(({ providerId, canReview, available }) => canReview && available && providerId !== task.providerId && providerId !== task.reviewerProviderId)
+  return [
+    act('直接采用', { kind: 'accept' }),
+    last?.verdict === 'returned' ? act('继续修改', { kind: 'return', reason: last.summary ?? '请按检查意见修改。' }) : act('重新检查', { kind: 'resume' }),
+    ...other ? [act(`由 ${other.displayName} 检查`, { kind: 'review-again', providerId: other.providerId })] : [],
+    skip,
+  ]
+}
+
+function describeTrouble(task: StoredTask, name: string): Pick<TeamworkRequest, 'title' | 'tone' | 'detail'> | null {
+  if (task.interruption) {
+    const { kind, customerMessage } = task.interruption
+    const title = kind === 'insufficient-balance' ? '余额不足' : kind === 'local-network-offline' ? '网络已断开' : `${name} 已中断`
+    return { tone: 'error', title, detail: `「${task.title}」${customerMessage}` }
+  }
+  return task.decision && { tone: 'ask', title: `「${task.title}」待处理`, detail: task.decision.customerMessage }
+}
+
+export interface TaskRequest {
+  readonly request: TeamworkRequest
+  readonly commands: Readonly<Record<string, RequestCommand>>
+}
+
+/** 要客户处理的每一件事。停下来以后都收起来，先点「继续」。 */
+export function listRequests(snapshot: TeamworkSnapshot): ReadonlyArray<TaskRequest> {
+  if (phases[snapshot.status] !== 'running') return []
+  const approvals = snapshot.approvals.map((approval): TaskRequest => ({
+    request: toApprovalRequest(approval),
+    commands: Object.fromEntries(approval.choices.map((choice) => [choice, { kind: 'approval', approvalId: approval.approvalId, choice }])),
+  }))
+  const troubles = snapshot.tasks.flatMap((task): TaskRequest[] => {
+    const providerId = task.phase === 'review' ? task.reviewerProviderId ?? task.providerId : task.providerId
+    const name = snapshot.providers.find((provider) => provider.providerId === providerId)?.displayName ?? describeMissingProvider(providerId).name
+    const trouble = describeTrouble(task, name)
+    if (!trouble) return []
+    const options = listTaskOptions(task, snapshot)
+    return [{
+      request: { ...trouble, id: `task-${task.taskId}`, providerId, actions: options.map(({ label }, index) => ({ id: String(index), label, variant: index === 0 ? 'primary' : index === options.length - 1 ? 'quiet' : 'plain' })) },
+      commands: Object.fromEntries(options.map(({ command }, index) => [String(index), command])),
+    }]
+  })
+  return [...approvals, ...troubles]
+}
+
+function toEntry(entry: StoredEntry): TeamworkEntry {
+  const { entryId: id } = entry
+  switch (entry.kind) {
+    case 'customer-message':
+    case 'coordinator-message': return { id, kind: entry.kind, text: entry.text }
+    case 'task-completed': return { id, kind: entry.kind, taskId: entry.taskId }
+    case 'task-returned': return { id, kind: entry.kind, taskId: entry.taskId, reason: entry.reason }
+    case 'notice': return { id, kind: entry.kind, icon: noticeIcons[entry.icon], text: entry.text }
+    case 'question-answered': return {
+      id, kind: entry.kind, skipped: entry.skipped,
+      answers: entry.questions.map(({ question, secretInput }, index) => ({ question, answer: entry.answerLabels[index] || undefined, ...(secretInput ? { secret: true } : {}) })),
+    }
+  }
+}
+
+export function toFileChange(item: TaskRollbackFileItem): TeamworkFileChange {
+  return {
+    id: item.fileChangeId,
+    name: item.relativeLocation || item.displayName,
+    icon: iconOf(item.displayName),
+    kind: item.operation,
+    providerId: item.executedByProviderId,
+    undone: item.rollbackStatus === 'rolled-back',
+    editedByCustomer: item.modifiedByCustomerAfterTask,
+    editedLater: item.subsequentAiEdits.length > 0,
+    blockedReason: item.canRollback ? undefined : item.cannotRollbackReason ?? '无法撤销',
+  }
+}
+
+function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): TeamworkTask {
+  const { artifact } = task
+  const written = artifact && files.find(({ relativeLocation }) => relativeLocation === artifact.location)
+  const summary = [task.resultSummary, task.uncheckedNotice].filter(Boolean).join('。')
+  return {
+    id: task.taskId,
+    title: task.title,
+    stage: task.stage,
+    providerId: task.providerId,
+    suggestedProviderId: task.suggestedProviderId,
+    reviewerId: task.reviewerProviderId ?? undefined,
+    status: task.status,
+    canChangeProvider: task.phase === 'work' && (task.status === 'interrupted' || task.status === 'needs-decision'),
+    steps: task.steps.map(({ stepId, title, status }) => ({ id: stepId, title, status })),
+    artifact: artifact ? { name: artifact.displayName, icon: artifactIcons[artifact.kind], exists: artifact.exists, undone: written?.rollbackStatus === 'rolled-back' } : undefined,
+    resultSummary: summary || undefined,
+    customerNote: task.customerNote ?? undefined,
+    reviews: task.reviews.map(({ reviewId, reviewerProviderId, verdict, summary: text }) => ({ id: reviewId, providerId: reviewerProviderId, verdict: verdict === 'unreadable' ? 'failed' : verdict, summary: text ?? undefined })),
+  }
+}
+
+/** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
+export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSnapshot | null): Teamwork {
+  const files = rollback?.files ?? []
+  return {
+    title: snapshot.title,
+    request: snapshot.request,
+    phase: phases[snapshot.status],
+    coordinatorId: snapshot.coordinatorProviderId,
+    folderLabel: snapshot.folderName,
+    reviewEnabled: snapshot.reviewEnabled,
+    reviewAvailable: snapshot.reviewAvailable,
+    consentedFiles: snapshot.consentedFiles,
+    startBlockedReason: snapshot.startBlockedReason ?? undefined,
+    providers: snapshot.providers.map(({ providerId, displayName, unavailableLabel }) => ({ id: providerId, name: displayName, logo: resolveProviderLogo(providerId), unavailableLabel: unavailableLabel ?? undefined })),
+    tasks: snapshot.tasks.map((task) => toTask(task, files)),
+    entries: snapshot.entries.map(toEntry),
+    requests: listRequests(snapshot).map(({ request }) => request),
+    summary: snapshot.summary,
+    primaryTaskId: snapshot.primaryTaskId ?? undefined,
+    changes: files.map(toFileChange),
+  }
+}
+
+export function findArtifactLocation(snapshot: TeamworkSnapshot, taskId: string): string | null {
+  return snapshot.tasks.find((task) => task.taskId === taskId)?.artifact?.location ?? null
+}
+
+/** 最近一次还能恢复的撤销。 */
+export function findRestorable(rollback: TaskRollbackSnapshot | null): string | undefined {
+  return rollback?.rollbackHistory.filter(({ canUndoRollback, undone }) => canUndoRollback && !undone)
+    .reduce<{ id: string; at: string } | undefined>((latest, { rollbackRecordId, createdAt }) => latest && latest.at >= createdAt ? latest : { id: rollbackRecordId, at: createdAt }, undefined)?.id
+}
+
+const historyStatuses: Readonly<Record<TeamworkSnapshot['status'], HistoryStatus | undefined>> = {
+  planning: { kind: 'running', label: '进行中' },
+  running: { kind: 'running', label: '进行中' },
+  summarizing: { kind: 'running', label: '进行中' },
+  'awaiting-start': { kind: 'waiting', label: '待开始', answer: false },
+  'awaiting-customer': { kind: 'waiting', label: '待处理', answer: false },
+  stopped: { kind: 'stopped', label: '已停止' },
+  'plan-failed': { kind: 'failed', label: '未完成' },
+  completed: undefined,
+}
+
+export const teamworkEntryPrefix = 'teamwork:'
+
+export function toTeamworkHistoryEntry({ conversationId, title, status, coordinatorProviderId, updatedAt }: TeamworkListItem): HistoryEntry {
+  const { name, logo } = describeMissingProvider(coordinatorProviderId)
+  return { id: `${teamworkEntryPrefix}${conversationId}`, title, provider: { id: coordinatorProviderId, name, logo }, icon: 'workflow', status: historyStatuses[status], updatedAt, menu: false }
+}

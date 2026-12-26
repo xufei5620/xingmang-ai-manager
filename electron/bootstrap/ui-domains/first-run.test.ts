@@ -8,7 +8,7 @@ import type { FirstRunProvider } from '../../first-run/default-tool'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { FirstRunDomainEvent, FirstRunSnapshot } from '../../ui-bridge/core/first-run-contract'
 import { firstRunDomain } from '../../ui-bridge/domains/first-run'
-import { createFirstRunRuntime, type FirstRunPorts } from './first-run'
+import { createFirstRunChatPorts, createFirstRunRuntime, createRegisteredFirstRunRuntime, type FirstRunPorts } from './first-run'
 import { createUiDomainsHost } from './host'
 
 vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: { openPath: vi.fn(), showItemInFolder: vi.fn() } }))
@@ -72,9 +72,9 @@ function createFixture() {
     accountSessionReady: Promise.resolve(), readAccountLease: () => world.lease,
     mainWindow: () => window as never, showMainWindow: vi.fn(), systemService: systemService as never,
     accountClient: {} as never, billing: {} as never, currentBusiness: (() => ({})) as never, notify: vi.fn(),
-    hostedChats: () => null, unattendedModel: () => null, windowsExecution: { mode: 'same-user' } as never,
+    hostedChats: () => null, support: {} as never, unattendedModel: () => null, windowsExecution: { mode: 'same-user' } as never,
     remoteFeatures: { isOff: () => false, assertOn: () => undefined, subscribe: () => () => undefined } as never,
-    launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: true, previousVersion: '0.2.27' } as never }, nativeChat: null,
+    launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: true, previousVersion: '0.2.27' } as never }, nativeChat: null, whenChatReady: async () => undefined,
     hostOptions: {} as never, authorizeAccountRequest: vi.fn() as never, notifyCustomer: vi.fn(),
     sessionFetch: vi.fn(), routedRelayFetch: vi.fn(),
     urlPolicy: { rendererRoot: '/repo/dist-panels', devServerUrl: 'http://127.0.0.1:5173/' },
@@ -161,5 +161,29 @@ describe('first run runtime', () => {
     await vi.waitFor(async () => expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'ATTACHMENT_REJECTED' }))
     expect(world.sent).toEqual([])
     await close()
+  })
+})
+
+describe('registered first run', () => {
+  const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as UiAccountLease
+
+  it('stays away without a chat service or without the tool setup', () => {
+    const systemService = { accountToolSetup: {}, subscribeToolsChanged: () => () => undefined }
+    expect(createRegisteredFirstRunRuntime({ nativeChat: null, systemService } as never)).toBeNull()
+    expect(createRegisteredFirstRunRuntime({ nativeChat: {}, systemService: {} } as never)).toBeNull()
+  })
+
+  it('hands over what the chat service says and turns a refusal into an error', async () => {
+    const chat = {
+      listProviders: vi.fn(async () => ({ ok: true, data: { providers: [{ id: 'codex' }] } })),
+      getProviderHistory: vi.fn(async () => ({ ok: true, data: { chosen: 'claude', newest: null } })),
+      setDefaultProvider: vi.fn(async () => ({ ok: false, error: { code: 'ACCOUNT_SWITCHED', customerMessage: '账号已切换' } })),
+      createConversation: vi.fn(), submitTurn: vi.fn(),
+    }
+    const ports = createFirstRunChatPorts(chat as never, async () => undefined)
+    expect(await ports.listProviders(lease)).toEqual([{ id: 'codex' }])
+    expect(await ports.getProviderHistory(lease)).toEqual({ chosen: 'claude', newest: null })
+    await expect(ports.saveDefaultProvider(lease, 'codex')).rejects.toThrow('账号已切换')
+    expect(chat.setDefaultProvider).toHaveBeenCalledWith({ providerId: 'codex' })
   })
 })

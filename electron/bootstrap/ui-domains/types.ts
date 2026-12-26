@@ -1,10 +1,13 @@
 import type { BrowserWindow } from 'electron'
+import type { ExternalShellLauncher } from '../../system-shell'
 import type { AccountWorkGate } from '../../account-work-gate'
+import type { AppActivity, AppActivityReport } from '../../app-center/service'
 import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
 import type { CodexRemoteWindowsExecution } from '../codex-remote'
 import type { UiBillingClient } from '../ui-services'
 import type { AiChatMessage } from '../../ai-chat-protocol'
+import type { UiSupportHost } from '../ui-support-host'
 import type { CustomerNotification, DesktopNotificationResult } from '../../desktop-notifications'
 import type { IpcRegistrationOptions } from '../../ipc'
 import type { HostedChats } from '../../native-chat/internal/types'
@@ -65,6 +68,8 @@ export interface UiDomainHostParts {
   readonly systemService: SystemService
   /** 首页和对话页用的那一份对话服务，不要另建。经典界面里是 null。换账号时先停它、先换它，再轮到各领域。 */
   readonly nativeChat: NativeChatService | null
+  /** 上面那一份从换账号里恢复好了没有。没好就去读、去发，只会得到「账号已切换」。平时立刻回，没登录时一直等到登录好。 */
+  readonly whenChatReady: () => Promise<void>
   /**
    * 替客户在后台发消息用的入口（分工、群聊、自动任务、遥控），各拿自己那一个 `port`。经典界面里是 null。
    * 停、换账号、退出都由首页那一份带着做，领域里不要叫；在跑几个要自己用 `activeWork` 报，首页不替你数。
@@ -109,14 +114,22 @@ export interface UiDomainHostParts {
   readonly windowsExecution: CodexRemoteWindowsExecution
   /** 服务状态文件里关掉的功能。`hostOptions` 里那份只有 `assertOn`，用这一份。 */
   readonly remoteFeatures: Pick<RemoteFeatureGate, 'isOff' | 'assertOn' | 'subscribe'>
+  /** 检测、日志、联系客服、诊断包用的本机那几样，跟账号无关。 */
+  readonly support: UiSupportHost
 }
 
 export interface UiDomainEnvironment extends UiDomainHostParts {
+  /** 打开文件、文件夹、网址都用它，不要直接用 Electron 的 shell。系统打不开时抛错，原因里可能带完整路径，不要传给界面。 */
+  readonly externalShell: ExternalShellLauncher
   /** 没登录、正在换账号时给 null。 */
   captureAccount(): UiAccountTicket | null
   /** 开机启动跟设置页是同一个开关。读不到、这台电脑设不了是 null。 */
   readLaunchAtLogin(): Promise<boolean | null>
   writeLaunchAtLogin(enabled: boolean): Promise<void>
+  /** 这次打开建好了哪几个领域。都建完以后再问，建的时候问到的不全。 */
+  connectedDomainIds(): readonly string[]
+  /** 各领域的 `appActivity` 合在一起，给应用中心用。 */
+  readAppActivity(): AppActivityReport
 }
 
 export interface UiDomainAccountChange {
@@ -150,6 +163,8 @@ export interface UiDomainRuntime<TService> {
   /** 缩到托盘久了，界面进程关掉了。主进程的活照常做。 */
   rendererReleased?(): void
   activeWork?(): readonly UiDomainActiveWork[]
+  /** 应用中心要显示的：在做的、等客户点头的、出了什么错。只报当前账号的，从内存里拿，马上就回。 */
+  appActivity?(): AppActivity
   /** 客户已经确定退出：把还没写完的写完，最多等 2 秒。 */
   prepareToQuit?(): void | Promise<void>
   dispose?(): void

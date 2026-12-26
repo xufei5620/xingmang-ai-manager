@@ -33,6 +33,25 @@ export interface DiagnosticFixResult {
   machineRemaining: boolean
 }
 
+/** 改名挪开的那一下：原来在哪、现在叫什么。只留在主进程里，拿来撤销。 */
+export interface SetAsideMove {
+  source: string
+  target: string
+}
+
+/**
+ * 撤销“挪开”：把改过名的那份改回原名。原来的位置已经又有一份了就不动，免得盖掉客户后来写的。
+ * I8 的检查跟挪开时一样。
+ */
+export function restoreSetAsideFile({ source, target }: SetAsideMove): void {
+  const label = '停用的设置'
+  if (path.dirname(source) !== path.dirname(target)) throw new Error('这份停用的设置不在原来的文件夹')
+  if (!assertSafeDataFile(target, label)) throw new Error('停用的那份文件已不存在，无法撤销')
+  assertNoReparseComponents(path.dirname(source), label)
+  if (fs.existsSync(source)) throw new Error('原来的位置已有新的文件，未撤销')
+  fs.renameSync(target, source)
+}
+
 function timestamp(now: Date): string {
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
@@ -43,7 +62,7 @@ function timestamp(now: Date): string {
  * 想用回来把名字改回去就行。改名前按 I8 过一遍：文件夹路径上不许有联接，文件本身
  * 必须是单链接普通文件，免得被人放个链接把改名引到别处。
  */
-export function setAsideCodexDotenv(codexHome: string, now: Date = new Date()): DiagnosticFixResult {
+export function setAsideCodexDotenv(codexHome: string, now: Date = new Date(), onMoved?: (move: SetAsideMove) => void): DiagnosticFixResult {
   const source = path.join(codexHome, '.env')
   const label = 'Codex 文件夹中的额外设置'
   if (!assertSafeDataFile(source, label)) return { kind: 'set-aside-codex-dotenv', fixed: 0, machineRemaining: false }
@@ -55,6 +74,7 @@ export function setAsideCodexDotenv(codexHome: string, now: Date = new Date()): 
   }
   assertNoReparseComponents(path.dirname(target), label)
   fs.renameSync(source, target)
+  onMoved?.({ source, target })
   return { kind: 'set-aside-codex-dotenv', fixed: 1, machineRemaining: false }
 }
 
@@ -63,7 +83,7 @@ export function setAsideCodexDotenv(codexHome: string, now: Date = new Date()): 
  * 不删，想用回来把名字改回去就行。点下去那一刻再认一遍内容：检查之后客户改过的就算
  * 他的了，不挪，答「已经不在了」（星芒放的那份确实不在了）。改名前的 I8 检查同上。
  */
-export function setAsideHomeProjectInstructions(home: string, now: Date = new Date()): DiagnosticFixResult {
+export function setAsideHomeProjectInstructions(home: string, now: Date = new Date(), onMoved?: (move: SetAsideMove) => void): DiagnosticFixResult {
   const source = path.join(home, GENERATED_PROJECT_INSTRUCTION_FILENAME)
   const label = '个人文件夹里的项目说明'
   if (!hasUntouchedHomeProjectInstructions(home) || !assertSafeDataFile(source, label)) {
@@ -75,6 +95,7 @@ export function setAsideHomeProjectInstructions(home: string, now: Date = new Da
   for (let attempt = 2; fs.existsSync(target); attempt++) target = path.join(home, `${base}.${attempt}`)
   assertNoReparseComponents(path.dirname(target), label)
   fs.renameSync(source, target)
+  onMoved?.({ source, target })
   return { kind: 'set-aside-home-agents-md', fixed: 1, machineRemaining: false }
 }
 

@@ -1,5 +1,6 @@
 import type { BrowserWindow } from 'electron'
 import type { AccountWorkGate } from '../account-work-gate'
+import { BillingRejection } from '../billing-rejection'
 import { openSubscriptionCheckout, openTopupCheckout, type BillingPaymentWindow } from '../billing-checkout'
 import { isRecord } from '../input-guards'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
@@ -10,12 +11,16 @@ import {
 import { requiredString } from '../ipc/parsers/common'
 import {
   withRawNewApiSubscriptionQuotas,
-  type NewApiSubscriptionPaymentProvider, type NewApiTopupInfo, type NewApiTopupPaymentMethod,
+  NewApiAuthenticationError, NewApiNetworkError,
+  type NewApiSubscriptionCheckout, type NewApiSubscriptionPaymentProvider, type NewApiTopupInfo, type NewApiTopupPaymentMethod, type PaymentOrderProgress,
 } from '../new-api-client'
+import { requestDiagnosticsOf } from '../request-diagnostics'
 import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
-import type { RelayBackendClient, RelayBackendCapabilities } from '../relay-backend'
+import type { RelayBackendClient, RelayBackendCapabilities, RelayTopupCheckout } from '../relay-backend'
 import { withSub2ApiBillingCheck } from '../sub2api-billing-check'
+import type { BillingPaymentStore } from './billing-payment-store'
+import { createBillingPayments, type PaymentDraft } from './billing-payments'
 import { createBillingBalance, type BillingReadObservers } from './billing-balance'
 import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, toBillingFailure, type BillingLease, type BillingSite } from './billing-scope'
 import { toUiSubscriptionPlans, toUiSubscriptionSelf } from './billing-subscriptions'
@@ -40,6 +45,20 @@ export interface BillingAdapterOptions extends BillingReadObservers {
   invoicePortalWindow?: Pick<InvoicePortalWindowController, 'open'>
   hiddenPaymentMethods?(): Promise<readonly string[]>
   parent?(): BrowserWindow | undefined
+  /** 给了才跟踪付款：关窗、断网、重启后接着查同一单，上一单没有结果时不再下新的。缺省 = 旧行为。 */
+  payments?: {
+    store: BillingPaymentStore
+    readStatus(tradeNo: string): Promise<PaymentOrderProgress>
+    onStoreError?(error: unknown): void
+  }
+}
+
+/** 服务明确回了话、说没办成的，才算没扣钱。断网、超时、服务出错、回话看不懂的都说不准。 */
+function isPurchaseRefused(error: unknown): boolean {
+  if (error instanceof BillingRejection || error instanceof NewApiAuthenticationError) return true
+  if (error instanceof NewApiNetworkError) return false
+  const status = requestDiagnosticsOf(error)?.status
+  return status !== undefined && status >= 200 && status < 500 && status !== 408
 }
 
 function fields(value: unknown, keys: readonly string[]) {
@@ -69,6 +88,17 @@ function topupInfo(info: NewApiTopupInfo) {
   }
 }
 
+/** 这一单真正要收多少，以站点下单时给的为准：标价和试算都可能差手续费、汇率。没给就是 null，不猜。 */
+export function checkoutPayable(checkout: RelayTopupCheckout | NewApiSubscriptionCheckout): PaymentDraft['payable'] {
+  if ('payable' in checkout && checkout.payable) {
+    return { amount: checkout.payable.amount, currency: checkout.payable.currency }
+  }
+  const form = 'kind' in checkout ? checkout.kind === 'form' ? checkout.form : null : checkout
+  // 易支付的表单里 money 就是要付的人民币。
+  const money = form?.fields?.find(({ name }) => name === 'money')?.value.trim() ?? ''
+  return /^\d{1,9}(?:\.\d{1,4})?$/.test(money) ? { amount: Number(money), currency: 'CNY' } : null
+}
+
 // 只在主进程创建。客户切号时主程序调用 onSessionChanged，付款终态来自既有独立窗口。
 // 业务层只拿 service。用正式的 1.0 契约在测试中检查整个接口，主进程构建不跨 rootDir。
 export function createBillingAdapter(options: BillingAdapterOptions) {
@@ -81,7 +111,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     const xm = siteId === 'xm'
     const online = flags.supportsSubscriptions && flags.supportsSubscriptionPayment === true
     const supportedSubscriptionProviders: NewApiSubscriptionPaymentProvider[] =
-      !online ? [] : xm ? ['epay', 'stripe', 'creem', 'waffo-pancake'] : ['epay']
+      // 别的渠道下完单不回订单号，关窗、断网以后没法查，容易付两次，跟踪付款时先不开放。
+      !online ? [] : xm && !options.payments ? ['epay', 'stripe', 'creem', 'waffo-pancake'] : ['epay']
     return {
       siteId, supportsTopup: flags.supportsBilling, supportsRedemption: flags.supportsBilling,
       supportsAffiliateTransfer: flags.supportsBilling, affiliateTransferFullBalanceOnly: !xm,
@@ -196,6 +227,17 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     check(lease)
   }
 
+  const payments = options.payments && createBillingPayments({
+    ...options.payments, scope,
+    hasBalancePurchase: async (_lease, { planId, latestSubscriptionId }) => {
+      // 不知道买之前有哪些，就分不出哪条是这次买的，不猜。
+      if (latestSubscriptionId === undefined) return false
+      const { allSubscriptions } = await client.getSubscriptionSelf()
+      return allSubscriptions.some(item => item.planId === planId && item.id > latestSubscriptionId)
+    },
+    onPaid: lease => { if (scope.active(lease)) void run(() => refresh(lease, true, true), true) },
+  })
+
   let writing: object | null = null
   type PaymentTicket = { lease: BillingLease; tradeNo: string | null; closed: boolean; owner: object }
   let pending: PaymentTicket | null = null
@@ -236,6 +278,22 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     }
     return result
   }
+  /** 先记下这一单再开窗口；回到同一单时用的还是这份结账信息，不会再向站点下单。 */
+  async function track(lease: BillingLease, checkout: { tradeNo: string | null; expiresAt?: string | null }, draft: PaymentDraft, open: () => Promise<unknown>) {
+    const { tradeNo } = checkout
+    if (!payments || !tradeNo) return
+    await payments.begin(lease, tradeNo, checkout.expiresAt ?? null, draft, async current => {
+      if (writing) rejectBilling('BACKEND_GUARD_BLOCKED')
+      const token = writing = {}
+      try { await present(current, tradeNo, open) } finally { if (writing === token) writing = null }
+    })
+  }
+  async function presentTracked<T>(lease: BillingLease, tradeNo: string | null, open: () => Promise<T>) {
+    try { return await present(lease, tradeNo, open) } catch (error) {
+      if (tradeNo && scope.active(lease)) payments?.openFailed(lease, tradeNo)
+      throw error
+    }
+  }
   function onPaymentTerminal(event: PaymentWindowTerminalEvent) {
     const ticket = pending
     if (!ticket || ticket.tradeNo !== event.tradeNo || !scope.active(ticket.lease)) return
@@ -246,6 +304,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     const confirming = status === 'closed' && !!tradeNo && event.confirming === true
     if (confirming) ticket.closed = true
     else pending = null
+    payments?.onTerminal(lease, event)
     scope.emit(lease, {
       type: 'payment-window-terminal', sessionRevision: lease.sessionRevision,
       event: { status, tradeNo, ...(confirming ? { confirming: true } : {}) },
@@ -286,10 +345,20 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       const method = info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
       if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
       if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
+      await payments?.assertCanStart(lease)
       check(lease)
       const checkout = await client.createTopupPayment(parsed)
       check(lease)
-      return present(lease, checkoutTradeNo(checkout), () => openTopupCheckout(checkout, paymentWindow, options.parent?.()))
+      const tradeNo = checkoutTradeNo(checkout)
+      const open = () => openTopupCheckout(checkout, paymentWindow, options.parent?.())
+      await track(lease, checkout, {
+        kind: 'topup', methodType: method.type, methodName: method.name,
+        payable: checkoutPayable(checkout),
+        topupAmount: parsed.amount,
+        creditedUsd: info.creditMultiplier === undefined ? parsed.amount : Math.round(parsed.amount * info.creditMultiplier * 100) / 100,
+        planId: null, planTitle: null,
+      }, open)
+      return presentTracked(lease, tradeNo, open)
     }, true),
     closePaymentWindow,
     listTopupOrders: (query?: unknown) => run(async () => {
@@ -301,7 +370,9 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       return { page, pageSize, total, orders: orders.map(order => ({
         id: order.id, amount: order.amount, paidAmount: order.money,
         tradeNo: order.tradeNo, paymentMethod: order.paymentMethod, paymentProvider: order.paymentProvider,
-        createdAt: order.createdAt, completedAt: order.completedAt, status: order.status,
+        createdAt: order.createdAt, completedAt: order.completedAt,
+        // 钱收到了还没到账的，不能写成待支付或支付失败，客户会再付一次。
+        status: order.settlement ? 'unknown' as const : order.status,
       })) }
     }, true),
     redeemTopupCode: (input: unknown) => mutate(async lease => {
@@ -354,15 +425,22 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       if (!plan) return rejectBilling('PLAN_NOT_FOUND')
       if (!plan.supportedProviders.includes(parsed.provider)) rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
       const info = await paymentInfo(lease)
-      if (!info.paymentMethods.some(method => method.provider === parsed.provider &&
-        (parsed.provider !== 'epay' || method.type === subscriptionPaymentType(parsed)))) {
-        rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
-      }
+      const method = info.paymentMethods.find(item => item.provider === parsed.provider &&
+        (parsed.provider !== 'epay' || item.type === subscriptionPaymentType(parsed)))
+      if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
+      await payments?.assertCanStart(lease)
       check(lease)
       checkPlan(seen, plan)
       const checkout = await client.createSubscriptionPayment(parsed)
       check(lease)
-      return present(lease, checkoutTradeNo(checkout), () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.()))
+      const tradeNo = checkoutTradeNo(checkout)
+      const open = () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.())
+      await track(lease, checkout, {
+        kind: 'subscription', methodType: method.type, methodName: method.name,
+        payable: checkoutPayable(checkout),
+        topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
+      }, open)
+      return presentTracked(lease, tradeNo, open)
     }, true),
     purchaseWithBalance: (input: unknown) => mutate(async lease => {
       if (!capabilities(lease.siteId).supportsSubscriptionBalancePurchase) rejectBilling('UNSUPPORTED')
@@ -372,6 +450,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       check(lease)
       if (!plan) return rejectBilling('PLAN_NOT_FOUND')
       if (!plan.allowBalancePay) rejectBilling('UNSUPPORTED')
+      await payments?.assertCanStart(lease)
+      check(lease)
       checkPlan(seen, plan)
       if (plan.currency.toUpperCase() === 'USD') {
         const balance = await client.getBalance()
@@ -381,8 +461,21 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         }
       }
       checkPlan(seen, plan)
-      const result = await client.purchaseSubscriptionWithBalance(id)
-      if (!result.purchased) rejectBilling('SERVER_ERROR')
+      const purchase = async () => {
+        const result = await client.purchaseSubscriptionWithBalance(id)
+        if (!result.purchased) rejectBilling('SERVER_ERROR')
+      }
+      if (payments) {
+        const latestSubscriptionId = await client.getSubscriptionSelf()
+          .then(({ allSubscriptions }) => Math.max(0, ...allSubscriptions.map(item => item.id)), () => undefined)
+        check(lease)
+        checkPlan(seen, plan)
+        await payments.spendBalance(lease, {
+          ...(latestSubscriptionId === undefined ? {} : { latestSubscriptionId }),
+          kind: 'subscription', payable: { amount: plan.priceAmount, currency: plan.currency },
+          topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
+        }, purchase, isPurchaseRefused)
+      } else await purchase()
       await refresh(lease, true, true)
       return { purchased: true as const }
     }),
@@ -406,6 +499,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       clear()
       balances.reset()
       scope.reset()
+      payments?.onSessionChanged()
     }
     balances.bind()
   }
@@ -440,11 +534,13 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       getBalance: () => run(balances.read, true),
       topup, subscription, subscribe: scope.subscribe,
     },
+    /** 没开付款跟踪时是 null。 */
+    paymentService: payments?.service ?? null,
     onPaymentTerminal, onSessionChanged, suspendPayment, resumePayment,
     startBalanceRefresh: balances.startBalanceRefresh,
     setForeground: balances.setForeground,
-    onOnline: balances.onOnline,
+    onOnline() { balances.onOnline(); payments?.onOnline() },
     onAccountUsageChanged: balances.onAccountUsageChanged,
-    dispose() { suspended = null; balances.dispose(); clear(); scope.dispose() },
+    dispose() { suspended = null; balances.dispose(); payments?.dispose(); clear(); scope.dispose() },
   }
 }

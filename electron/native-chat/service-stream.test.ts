@@ -162,6 +162,20 @@ describe('createNativeChatStream', () => {
     }
   })
 
+  it('keeps something said on the way apart from the answer that follows at once', () => {
+    const { stream, delta } = fixture('codex')
+    delta('我先看一下')
+    stream.accept({ ...scope, type: 'message-ended' })
+    delta('看完了')
+    expect(stream.answer()).not.toContain('我先看一下看完了')
+    stream.accept({ ...scope, type: 'turn-completed', text: '看完了', lastMessageOnly: true })
+    stream.finish({ status: 'completed' })
+    expect(stream.messages().filter(({ role }) => role === 'assistant')).toMatchObject([
+      { content: '我先看一下', status: 'completed' }, { content: '看完了', status: 'completed' },
+    ])
+    expect(stream.answer()).toBe('看完了')
+  })
+
   it('separates thinking too, and marks only the unfinished segment as stopped', () => {
     const { stream, delta, events } = fixture('claude')
     delta('想一', 'reasoning')

@@ -17,6 +17,11 @@ describe('provider options', () => {
     expect(findSendBlock(withoutAsk, toSelection(withoutAsk, settled, null), [])).toBe('请选择权限后再发送')
   })
 
+  it('says that Codex changes and deletes project files without asking first', () => {
+    const codex = toComposerProvider(createFakeProvider('codex', { permissionSupport: { supported: true, modes: ['ask'], defaultMode: 'ask' } } as never))
+    expect(codex.permissions.map(({ description }) => description)).toEqual(['可直接修改和删除项目文件，联网或访问外部文件时需要确认'])
+  })
+
   it('keeps the permission while Claude Code is planning', () => {
     const planning = applySelectionChange(claude, settleChoice(claude, { ...emptyChoice, modelId: 'claude-large', permissionMode: 'auto' }), { permissionId: 'plan' })
     expect(planning).toMatchObject({ permissionMode: 'auto', interactionMode: 'plan' })

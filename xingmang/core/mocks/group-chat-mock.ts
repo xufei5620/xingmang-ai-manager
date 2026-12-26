@@ -43,6 +43,7 @@ export function createMockGroupChatView(overrides: Partial<GroupChatView> = {}):
     attachments: [{ name: '花店照片，6 张', kind: 'image' }],
     folder: { kind: 'project', folderId: 'flower-shop', name: '花店', missing: false },
     omitted: [],
+    secretFilesIncluded: false,
     presentation: 'versions',
     members: ['dsh', 'codex', 'claude'].map((providerId) => createMockGroupChatMember(providerId)),
     adoption: null,

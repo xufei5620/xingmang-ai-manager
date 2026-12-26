@@ -43,7 +43,7 @@ function fixture(config: FakeNativeChatAdapterConfig = {}, keepRecords?: number)
   const stores = { home: createNativeChatIndexStore(root), hidden: createNativeChatIndexStore(path.join(root, 'hidden')) }
   function build() {
     const domain = (store: keyof typeof stores): NativeChatService => createChatDomain({
-      currentLease: () => lease, createRuntime, store: stores[store], chooseFolder: async () => null,
+      currentLease: () => lease, createRuntime, store: stores[store], chooseFolder: async () => project,
       listAccountModels: async () => ['fake-model-standard'], keepRecords: store === 'hidden' ? keepRecords : undefined,
       defaultProjectPath: () => path.join(root, 'workspace'),
     })
@@ -113,6 +113,19 @@ describe('hosted chats', () => {
     expect(take(await f.home.listConversations()).items).toEqual([])
     expect((await f.stores.home.read(account)).conversations).toEqual([])
     expect((await f.stores.hidden.read(account)).conversations).toHaveLength(2)
+  })
+
+  it('takes no new message from anybody while held, and lets everybody go together', async () => {
+    const f = fixture()
+    const ports = await Promise.all((['automation', 'remote', 'teamwork', 'group'] as const).map(origin => f.start(origin)))
+    const letGo = f.chats.holdNewTurns('released')
+    for (const { port, input } of ports) expect(await port.send(input())).toMatchObject({ outcome: 'not-sent' })
+    const own = take(await f.home.createConversation({ providerId: 'codex', permissionMode: 'ask' })).conversationId
+    const sending = { conversationId: own, clientRequestId: 'home', text: '你好' }
+    expect(await f.home.sendMessage(sending)).toMatchObject({ ok: false })
+    letGo()
+    for (const { port, input } of ports) expect(await port.send(input())).toMatchObject({ outcome: 'accepted' })
+    take(await f.home.sendMessage(sending))
   })
 
   it('does nothing for an account that is no longer signed in, before and after anybody is told', async () => {
@@ -256,6 +269,34 @@ describe('hosted chats', () => {
     expect(take(await port.getPendingRequest(ref))).toMatchObject({ requestId: answer.requestId })
     take(await port.respondApproval(answer))
     await until('completed')
+  })
+
+  it('shows a hidden origin what was picked on the home page, without using the selection up', async () => {
+    const f = fixture()
+    const { folder } = take(await f.home.selectProjectFolder())
+    if (!folder) throw new Error('nothing picked')
+    const port = f.chats.port('teamwork')
+    const input = { lease: account, folderId: folder.folderId }
+    for (let time = 0; time < 2; time += 1) {
+      expect(take(await port.inspectFolder(input))).toEqual({ projectPath: f.project, displayName: folder.displayName })
+    }
+    expect(take(await port.inspectFolder({ lease: account, folderId: null })).projectPath).toBe(path.join(f.root, 'workspace'))
+    expect(await port.inspectFolder({ lease: account, folderId: 'unknown' })).toMatchObject({ ok: false })
+    expect(await f.home.createConversation({ providerId: 'codex', permissionMode: 'ask', projectFolderId: folder.folderId })).toMatchObject({ ok: true })
+    // Used up by that conversation, so nobody else may take it from here.
+    expect(await port.inspectFolder(input)).toMatchObject({ ok: false })
+  })
+
+  it('shows a picked folder to nobody but the login that picked it', async () => {
+    const f = fixture()
+    const { folder } = take(await f.home.selectProjectFolder())
+    if (!folder) throw new Error('nothing picked')
+    const port = f.chats.port('teamwork')
+    for (const next of [{ ...account, userId: 315, sessionRevision: 7 }, { ...account, sessionRevision: 8 }]) {
+      await f.switchTo(next)
+      expect(await port.inspectFolder({ lease: account, folderId: folder.folderId })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(await port.inspectFolder({ lease: next, folderId: folder.folderId })).toMatchObject({ ok: false })
+    }
   })
 
   it('tells of a new account only after the home page is ready for it as well', async () => {
