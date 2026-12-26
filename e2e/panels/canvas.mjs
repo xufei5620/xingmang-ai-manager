@@ -136,7 +136,8 @@ export default function register({ check, open }) {
     assert.deepEqual(await placeOf(page, 'text'), place)
     await page.getByRole('menu').getByRole('menuitem', { name: '创建副本' }).click()
     assert.equal(await nodeCount(page), count + 1)
-    await node(page, 'text').click({ button: 'right' })
+    // 副本盖住了原来那格的大半，从左上角点。
+    await node(page, 'text').click({ button: 'right', position: { x: 8, y: 8 } })
     await page.getByRole('menu').getByRole('menuitem', { name: '删除' }).click()
     assert.equal(await node(page, 'text').count(), 0)
     await page.keyboard.press('Control+z')
@@ -188,7 +189,7 @@ export default function register({ check, open }) {
 
     const order = []
     await page.locator('.canvas-board-name').focus()
-    for (let step = 0; step < 24; step += 1) {
+    for (let step = 0; step < 40; step += 1) {
       order.push(await page.evaluate(() => {
         const current = document.activeElement
         return current.closest('.canvas-board-header, .canvas-tools, .canvas-node-tools, .canvas-board-prompt, .canvas-zoom, [data-node]')?.className.split(' ')[0]
