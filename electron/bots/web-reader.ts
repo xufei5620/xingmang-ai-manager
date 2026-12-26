@@ -96,6 +96,8 @@ function resolveLink(base: URL, link: string | null): URL | null {
     const url = new URL(link, base)
     if (url.protocol === 'http:') url.protocol = 'https:'
     url.hash = ''
+    // 问号后面的反斜杠不会自动换，留着点开时认不出。
+    if (url.search.includes('\\')) url.search = url.search.replaceAll('\\', '%5C')
     // 带中文的网址写成标准样子会变长好几倍，所以换好以后再量一次。
     return isAllowedUrl(url) && url.href.length <= maximumLinkLength && isSameSite(base, url) ? url : null
   } catch {

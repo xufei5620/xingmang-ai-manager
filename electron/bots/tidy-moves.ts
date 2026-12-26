@@ -80,12 +80,13 @@ function describeFailure(error: unknown): string {
 async function claimAndRename(source: string, target: string, identity: FileIdentity, mark: number): Promise<'done' | 'occupied' | 'changed'> {
   let claimed: fs.BigIntStats
   try {
-    const handle = await fs.promises.open(target, 'wx', 0o600)
+    // 建好和做记号之间断掉，还原时就认不出是星芒占的，所以连着用同步写法，中间不让出去。
+    const file = fs.openSync(target, 'wx', 0o600)
     try {
-      await handle.utimes(mark / 1000, mark / 1000)
-      claimed = await handle.stat({ bigint: true })
+      fs.futimesSync(file, mark / 1000, mark / 1000)
+      claimed = fs.fstatSync(file, { bigint: true })
     } finally {
-      await handle.close()
+      fs.closeSync(file)
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') return 'occupied'

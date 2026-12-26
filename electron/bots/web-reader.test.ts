@@ -69,6 +69,16 @@ describe('web reader', () => {
     expect(asked).not.toContain('https://example.com/private/b')
   })
 
+  it('records addresses that can be opened again', async () => {
+    const { web } = setup({
+      'https://example.com/': html(String.raw`<a href="/a?x=1\2">一篇标题足够长的文章</a>`),
+      'https://example.com/a?x=1%5C2': html(`<article><p>${words}</p></article>`),
+    })
+    const [article] = await web.collect('example.com', limits, signal)
+    expect(article!.url).toBe('https://example.com/a?x=1%5C2')
+    expect(parseSiteAddress(article!.url)?.href).toBe(article!.url)
+  })
+
   it('gives up on a page that unpacks into something huge', async () => {
     const { web } = setup({ 'https://example.com/': { status: 200, headers: { 'content-type': 'text/html', 'content-encoding': 'gzip' }, body: zlib.gzipSync(Buffer.alloc(8 * 1024 * 1024, 97)) } })
     await expect(web.readPage('example.com', 100, signal)).rejects.toThrow('无法读取')

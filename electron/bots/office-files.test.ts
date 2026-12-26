@@ -23,6 +23,8 @@ describe('office files', () => {
     const cell = (formula: string) => () => readWorkbook(workbook(`<row r="1"><c r="A1"><v>10</v></c><c r="B1">${formula}</c></row>`))
     expect(cell('<f>20*2</f>')).toThrow('公式没有保存结果')
     expect(cell('<f t="shared" si="0"/>')).toThrow('公式没有保存结果')
+    expect(cell('<f>50*4</f><v></v>')).toThrow('公式没有保存结果')
+    expect(cell('<f>50*4</f><v/>')).toThrow('公式没有保存结果')
     // 算出来就是空的，不算没保存。
     expect(readWorkbook(workbook('<row r="1"><c r="A1"><v>10</v></c><c r="B1" t="str"><f>IF(1,"")</f><v></v></c></row>'))[0]!.rows).toEqual([['10']])
   })

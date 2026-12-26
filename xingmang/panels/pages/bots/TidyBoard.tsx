@@ -155,7 +155,7 @@ export function TidyBoard({ bot, plan, actions }: { bot: CompanionDetail; plan: 
       const failed = plan.notRestored.length
       const restored = files - plan.notMoved.length - failed
       return failed > 0
-        ? <><Notice tone="soft" icon="undo-2" title={`已还原 ${restored} 个文件，${failed} 个未还原`} detail="以下文件在整理后有变动，已保留在当前位置。"><ActionButton onAction={() => actions.onRestoreTidy(bot.companionId)}><Icon name="undo-2" size={16} />再次还原</ActionButton></Notice><Leftovers files={plan.notRestored} bot={bot} actions={actions} /></>
+        ? <><Notice tone="soft" icon="undo-2" title={`已还原 ${restored} 个文件，${failed} 个未还原`} detail="以下文件未还原，已保留在当前位置。"><ActionButton onAction={() => actions.onRestoreTidy(bot.companionId)}><Icon name="undo-2" size={16} />再次还原</ActionButton></Notice><Leftovers files={plan.notRestored} bot={bot} actions={actions} /></>
         : <Notice tone="good" icon="circle-check" title={`已还原 ${restored} 个文件`} detail={`已放回“${source}”`} />
     }
   }

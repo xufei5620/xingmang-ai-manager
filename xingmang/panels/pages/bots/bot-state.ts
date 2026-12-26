@@ -189,7 +189,9 @@ export function resolveNotice(bot: CompanionDetail): BotNotice | null {
       break
   }
   if (bot.newFiles.length > 0) {
-    return { tone: 'soft', icon: 'file-plus', title: `发现 ${bot.newFiles.length} 个新文件，是否允许读取？`, detail: bot.newFiles.map(({ name }) => name).join('、'), actions: ['allow-files', 'ignore-files'], primary: true }
+    const names = bot.newFiles.map(({ name }) => name).join('、')
+    const failure = currentRun?.outcome === 'failed' ? `上次运行未完成，${stopDetail ?? currentRun.summary}。` : null
+    return { tone: 'soft', icon: 'file-plus', title: `发现 ${bot.newFiles.length} 个新文件，是否允许读取？`, detail: failure === null ? names : `${failure}新文件：${names}`, actions: ['allow-files', 'ignore-files'], primary: true }
   }
   if (currentRun?.outcome === 'failed') {
     return { tone: 'failed', icon: 'triangle-alert', title: '上次运行未完成', detail: stopDetail ?? currentRun.summary, actions: [], primary: false }

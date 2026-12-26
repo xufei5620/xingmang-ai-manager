@@ -52,6 +52,9 @@ describe('BotsPage', () => {
       expect(html).toMatch(/昨天 21:30 的结果|12 月 23 日 的结果/)
     }
     expect(renderBot({ ...salesDoneBot, ...failed, olderResult: { at: null } })).toContain('以前的结果')
+    const waiting = renderBot({ ...salesNewFilesBot, ...failed })
+    expect(waiting).toContain('上次运行未完成，读取文件：找不到“a.csv”。')
+    expect(waiting).toContain('是否允许读取')
     const tidy = renderBot({ ...tidySetupBot, state: 'idle', currentRun, stopDetail: '分析文件：AI 的回复无法识别' })
     expect(tidy).toContain('分析文件：AI 的回复无法识别')
     expect(tidy).toContain('选择要整理的文件夹')

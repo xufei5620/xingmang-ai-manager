@@ -113,7 +113,8 @@ function readSheet(name: string, xml: string, strings: readonly string[], styles
   let reading = false
   function store(): void {
     // 有些软件导出的公式不带结果。当成空格子，合计会悄悄少算。
-    if (formula && !hasValue) throw new FormulaResultMissingError('公式没有保存结果')
+    // 有的软件连空的结果也写上，只有写明是文字的才真是算出来为空。
+    if (formula && (!hasValue || (value === '' && kind !== 'str'))) throw new FormulaResultMissingError('公式没有保存结果')
     if (value === '') return
     if (rowIndex >= tableLimits.rows) throw new TableLimitError('rows')
     if (columnIndex >= tableLimits.columns) throw new TableLimitError('columns')
