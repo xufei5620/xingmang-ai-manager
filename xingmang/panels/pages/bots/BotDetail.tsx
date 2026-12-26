@@ -8,7 +8,7 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { ActionButton } from './ActionButton'
 import { AiMenu, Bird, Notice, Skeleton } from './BotParts'
 import { BotSettingsCard, ScheduleCard } from './BotSettingsCard'
-import { formatDate, formatWeekday, readRunDate, resolveHeaderActions, resolveNotice, type NoticeAction } from './bot-state'
+import { describeOlderResult, formatDate, formatWeekday, readRunDate, resolveHeaderActions, resolveNotice, type NoticeAction } from './bot-state'
 import { NewsPaper, NewsSettings, NewsWorking } from './NewsBoard'
 import { QuestionCard } from './QuestionCard'
 import { ResultCard } from './ResultCard'
@@ -69,11 +69,12 @@ function History({ runs, onRestore }: { runs: ReadonlyArray<CompanionRunRecord>;
   )
 }
 
-function CustomBody({ bot, actions }: Omit<BotDetailProps, 'now'>) {
+function CustomBody({ bot, now, actions }: BotDetailProps) {
   const { question, currentRun, result, history, companionId, state } = bot
   const working = state === 'running' || state === 'queued'
   const skipped = state === 'running' && history[0]?.outcome === 'skipped-still-running'
   const stopped = state === 'stopped' && question !== null
+  const older = describeOlderResult(bot, now)
   const stuck = bot.stopReason !== null && bot.stopReason !== 'customer'
   return (
     <>
@@ -95,7 +96,12 @@ function CustomBody({ bot, actions }: Omit<BotDetailProps, 'now'>) {
           <Skeleton lines={4} />
         </div>
       )}
-      {!working && !question && !stuck && result?.kind === 'custom' && <ResultCard result={result} onOpenOutput={(fileId) => actions.onOpenOutput(companionId, fileId)} onPrint={() => currentRun ? actions.onPrint(companionId, currentRun.runId) : undefined} />}
+      {!working && !question && !stuck && result?.kind === 'custom' && (
+        <>
+          {older !== null && <h2 className="bots-heading">{older}</h2>}
+          <ResultCard result={result} onOpenOutput={(fileId) => actions.onOpenOutput(companionId, fileId)} onPrint={() => currentRun ? actions.onPrint(companionId, currentRun.runId) : undefined} />
+        </>
+      )}
       {history.length > 0 && (
         <>
           <h2 className="bots-heading">历史结果</h2>
@@ -116,8 +122,10 @@ function NewsBody({ bot, now, settingsOpen, onSettings, actions }: BotDetailProp
     )
   }
   if (bot.state === 'running' || bot.state === 'queued') return <NewsWorking now={now} />
+  const older = describeOlderResult(bot, now)
   return (
     <>
+      {bot.result?.kind === 'news' && older !== null && <h2 className="bots-heading">{older}</h2>}
       {bot.result?.kind === 'news' && <NewsPaper bot={bot} result={bot.result} actions={actions} />}
       <div className="bots-news-settings"><Button onClick={() => onSettings(true)}><Icon name="sliders-horizontal" size={16} />主题与来源</Button></div>
     </>
@@ -172,7 +180,7 @@ export function BotDetail({ bot, startsAtLogin, now, actions }: BotDetailProps &
             <ScrollArea>
               <div className="bots-main-content">
                 {noticeCard}
-                {bot.kind === 'custom' && <CustomBody bot={bot} actions={actions} />}
+                {bot.kind === 'custom' && <CustomBody bot={bot} now={now} actions={actions} />}
                 {bot.kind === 'news' && (setup && news
                   ? <NewsSettings news={news} onChange={(change) => actions.onChangeNews(bot.companionId, change)} onNotify={actions.onNotify} />
                   : <NewsBody bot={bot} now={now} settingsOpen={settingsOpen} onSettings={setSettingsOpen} actions={actions} />)}

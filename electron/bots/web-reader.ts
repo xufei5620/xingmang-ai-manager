@@ -61,9 +61,12 @@ export function isPublicAddress(address: string): boolean {
 }
 
 /** 客户填的网址。只收普通网站的 HTTPS 地址，认不出来返回 null。 */
-export function parseSiteAddress(value: string): URL | null {
+/** 网站页面里的链接最长多少字，存的时候和点开的时候都按它。 */
+export const maximumLinkLength = 2_000
+
+export function parseSiteAddress(value: string, maximumLength = 500): URL | null {
   const text = value.trim()
-  if (text === '' || text.length > 500 || /[\s\\\u0000-\u001f]/.test(text)) return null
+  if (text === '' || text.length > maximumLength || /[\s\\\u0000-\u001f]/.test(text)) return null
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(text) && !/^[^/:]+:\d/.test(text) ? text.replace(/^http:/i, 'https:') : `https://${text}`)
     return isAllowedUrl(url) ? url : null
@@ -88,12 +91,13 @@ export function isSameSite(first: URL, second: URL): boolean {
 }
 
 function resolveLink(base: URL, link: string | null): URL | null {
-  if (link === null || link.length > 2_000) return null
+  if (link === null || link.length > maximumLinkLength) return null
   try {
     const url = new URL(link, base)
     if (url.protocol === 'http:') url.protocol = 'https:'
     url.hash = ''
-    return isAllowedUrl(url) && isSameSite(base, url) ? url : null
+    // 带中文的网址写成标准样子会变长好几倍，所以换好以后再量一次。
+    return isAllowedUrl(url) && url.href.length <= maximumLinkLength && isSameSite(base, url) ? url : null
   } catch {
     return null
   }
@@ -166,28 +170,46 @@ function matchesRule(path: string, rule: string): boolean {
   return !anchored || position === path.length
 }
 
-/** 照网站写的 robots.txt。越长的规则越优先，一样长算允许。 */
+const maximumRuleWork = 200_000_000
+
+/** 照网站写的 robots.txt。越长的规则越优先，一样长算允许。规则多到算不过来的，当作不允许。 */
 export function isAllowedByRobots(robots: string, path: string): boolean {
-  const groups = new Map<string, { allow: boolean; rule: string }[]>()
-  let agents: string[] = []
+  // 只留跟星芒有关的两组，别家的规则再多也不占地方。
+  const groups = { own: null as RobotsRule | null, all: null as RobotsRule | null }
+  const named = { own: false, all: false }
+  let agents = new Set<'own' | 'all'>()
   let readingRules = false
+  let work = 0
   for (const line of robots.split(/\r?\n/).slice(0, 5_000)) {
     const match = /^\s*(user-agent|allow|disallow)\s*:\s*([^#]*)/i.exec(line)
     if (!match) continue
     const value = match[2]!.trim()
     if (match[1]!.toLowerCase() === 'user-agent') {
-      if (readingRules) agents = []
+      if (readingRules) agents = new Set()
       readingRules = false
-      agents.push(value.toLowerCase())
+      const agent = value.toLowerCase()
+      if (agent === 'xingmangreader') agents.add('own')
+      else if (agent === '*') agents.add('all')
       continue
     }
     readingRules = true
-    if (value === '') continue
-    for (const agent of agents) groups.set(agent, [...groups.get(agent) ?? [], { allow: match[1]!.toLowerCase() === 'allow', rule: value }])
+    if (value === '' || agents.size === 0) continue
+    for (const agent of agents) named[agent] = true
+    if (value.includes('*')) work += value.length * path.length
+    if (work > maximumRuleWork) return false
+    if (!matchesRule(path, value)) continue
+    const rule = { allow: match[1]!.toLowerCase() === 'allow', length: value.length }
+    for (const agent of agents) {
+      const best = groups[agent]
+      if (!best || rule.length > best.length || (rule.length === best.length && rule.allow)) groups[agent] = rule
+    }
   }
-  const rules = groups.get('xingmangreader') ?? groups.get('*') ?? []
-  const best = rules.filter(({ rule }) => matchesRule(path, rule)).sort((first, second) => second.rule.length - first.rule.length || Number(second.allow) - Number(first.allow))[0]
-  return best?.allow ?? true
+  return (named.own ? groups.own : groups.all)?.allow ?? true
+}
+
+interface RobotsRule {
+  readonly allow: boolean
+  readonly length: number
 }
 
 interface FeedItem {
@@ -349,7 +371,7 @@ export function createWebReader(options: WebReaderOptions = {}): WebReader {
       return await open(url)
     } catch {
       signal.throwIfAborted()
-      throw new BotStepError('other', step, `无法读取 ${siteOf(url.hostname)}`)
+      throw new BotStepError('other', step, `无法读取 ${siteOf(url.hostname)}，请确认这台电脑能直接访问`)
     }
   }
 

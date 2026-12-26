@@ -188,11 +188,19 @@ export function buildDetail(bot: StoredBot, activity: BotActivity | null, contex
     news: bot.news && { topics: bot.news.topics, sites: bot.sites.map(toSite), recommendedSources: { available: false, enabled: false } },
     question: activity ? null : buildQuestion(bot, context.sessionRevision), questionRestored: !activity && context.questionRestored,
     progress: activity?.progress ?? null,
-    stopDetail: bot.stopDetail, currentRun: bot.last,
+    stopDetail: bot.stopDetail, currentRun: bot.last, olderResult: findOlderResult(bot),
     tidyPlaces: bot.kind === 'tidy' && bot.folder === null ? context.tidyPlaces : [],
     result: showsPlan && bot.tidy ? buildPlan(bot.tidy, activity) : activity || bot.question ? null : buildResult(bot),
     history: markRestorable(bot),
   }
+}
+
+const finishedOutcomes = new Set<CompanionRunRecord['outcome']>(['completed', 'completed-late', 'few-results'])
+
+/** 最近一次没做成时，眼前摆着的是更早那一次的结果，要写明是哪一次的。 */
+function findOlderResult({ result, last, history }: StoredBot): CompanionDetail['olderResult'] {
+  if (result === null || last === null || finishedOutcomes.has(last.outcome)) return null
+  return { at: history.find(({ outcome }) => finishedOutcomes.has(outcome))?.startedAt ?? null }
 }
 
 function markRestorable({ history, undo }: StoredBot): readonly CompanionRunRecord[] {

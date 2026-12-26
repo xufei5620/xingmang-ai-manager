@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { describeForbiddenFolder, folderDisplayName, listTidyFiles, normalizeFolderName, type FolderGuardContext } from './tidy-folder'
+import { describeForbiddenFolder, folderDisplayName, listTidyFiles, normalizeFolderName, resolveTidyFolder, type FolderGuardContext } from './tidy-folder'
 
 const windows: FolderGuardContext = { platform: 'win32', home: 'C:\\Users\\li', ownFolders: ['C:\\Users\\li\\AppData\\Roaming\\xingmang'] }
 const mac: FolderGuardContext = { platform: 'darwin', home: '/Users/li', ownFolders: ['/Users/li/Library/Application Support/xingmang'] }
@@ -83,6 +83,25 @@ describe('listTidyFiles', () => {
     write('刚下的.pdf', new Date())
     expect((await list(Date.now())).files).toEqual([])
     expect((await list()).files).toHaveLength(1)
+  })
+
+  it('refuses the real place of a home, settings or data folder that was moved to another disk', async () => {
+    const disk = fs.realpathSync.native(fs.mkdtempSync(path.join(os.homedir(), 'xm-disk-')))
+    try {
+      for (const name of ['home', 'claude', 'data', 'stuff']) fs.mkdirSync(path.join(disk, name))
+      fs.mkdirSync(path.join(disk, 'home', 'Projects'))
+      const link = (target: string, place: string) => fs.symlinkSync(path.join(disk, target), place, 'junction')
+      link('claude', path.join(disk, 'home', '.claude'))
+      link('data', path.join(disk, 'home', 'xm-data'))
+      const linkedHome = path.join(home, 'linked-home')
+      link('home', linkedHome)
+      const moved: FolderGuardContext = { platform: process.platform === 'win32' ? 'win32' : 'linux', home: linkedHome, ownFolders: [path.join(linkedHome, 'xm-data')] }
+      for (const name of ['home', 'claude', 'data']) expect(() => resolveTidyFolder(path.join(disk, name), moved), name).toThrow('无法整理')
+      // 云端容器用 root 跑，它的主目录 /root 本身就算系统文件夹。
+      if (process.getuid?.() !== 0) for (const name of ['stuff', 'home/Projects']) expect(resolveTidyFolder(path.join(disk, name), moved)).toBe(path.join(disk, name))
+    } finally {
+      await fs.promises.rm(disk, { recursive: true, force: true })
+    }
   })
 
   it('lists at most 500 and counts the rest', async () => {

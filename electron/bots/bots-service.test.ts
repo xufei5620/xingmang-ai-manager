@@ -131,6 +131,31 @@ describe('tidy', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
+  it('opens only what is still a real folder', async () => {
+    const detail = await planned()
+    const { companionId } = detail
+    const { planId, revision, folders } = tidyOf(detail)
+    unwrap(await service.confirmTidyPlan({ companionId, planId, revision }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    const folderId = folders[0]!.folderId
+    const inner = path.join(kit.downloads, '合同')
+    unwrap(await service.openTidyFolder({ companionId, folderId }))
+    expect(kit.opened).toEqual([inner])
+    const missing = { ok: false, error: { code: 'FOLDER_UNAVAILABLE', customerMessage: '找不到这个文件夹' } }
+    fs.renameSync(inner, path.join(kit.home, 'elsewhere'))
+    expect(await service.openTidyFolder({ companionId, folderId })).toMatchObject(missing)
+    fs.writeFileSync(inner, 'a file now')
+    expect(await service.openTidyFolder({ companionId, folderId })).toMatchObject(missing)
+    fs.rmSync(inner)
+    fs.symlinkSync(path.join(kit.home, 'elsewhere'), inner, 'junction')
+    expect(await service.openTidyFolder({ companionId, folderId })).toMatchObject(missing)
+    await fs.promises.rm(inner)
+    fs.renameSync(kit.downloads, path.join(kit.home, 'moved-away'))
+    fs.writeFileSync(kit.downloads, 'a file now')
+    expect(await service.openTidyFolder({ companionId })).toMatchObject(missing)
+    expect(kit.opened).toHaveLength(1)
+  })
+
   it('refuses the home folder, our own data and an elevated process', async () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     kit.chosen = kit.home
@@ -293,6 +318,15 @@ describe('failures', () => {
     expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe(stopReason)
     await kit.clock.advance(8 * day)
     expect(kit.requests).toHaveLength(1)
+  })
+
+  it('says where and why the very first run failed', async () => {
+    kit.write('a.pdf')
+    kit.answer = (request) => handOver(request, '做不到')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
+    expect(failed).toMatchObject({ stopReason: null, stopDetail: '分析文件：AI 的回复无法识别', currentRun: { outcome: 'failed' }, result: null, olderResult: null })
   })
 
   it('stops after the same step fails three times across runs', async () => {

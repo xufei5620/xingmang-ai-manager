@@ -153,6 +153,33 @@ describe('tidy moves', () => {
   })
 })
 
+describe('restoring after something else happened', () => {
+  it('removes the empty placeholder a power loss left behind, and keeps the customer\'s own empty file', async () => {
+    write('a.txt')
+    write('b.txt')
+    const start = plan({ 'a.txt': '文档', 'b.txt': '文档' })
+    const journal = { ...start, moves: start.moves.map((move) => ({ ...move, reserved: true })) }
+    write('文档/a.txt', '')
+    write('文档/b.txt', '')
+    fs.utimesSync(path.join(root, '文档/a.txt'), journal.claimMark / 1000, journal.claimMark / 1000)
+    expect((await restore(journal)).problems).toEqual([])
+    expect(tree()).toEqual({ 'a.txt': 'a.txt', 'b.txt': 'b.txt', '文档/b.txt': '' })
+  })
+
+  it('leaves a link alone that took the place of the folder it created', async () => {
+    write('a.txt')
+    const { journal } = await run(plan({ 'a.txt': '文档' }))
+    write('elsewhere/keep.txt')
+    fs.renameSync(path.join(root, '文档/a.txt'), path.join(root, 'a.txt'))
+    fs.rmdirSync(path.join(root, '文档'))
+    fs.symlinkSync(path.join(root, 'elsewhere'), path.join(root, '文档'), 'junction')
+    await restore(journal)
+    expect(fs.lstatSync(path.join(root, '文档')).isSymbolicLink()).toBe(true)
+    await fs.promises.rm(path.join(root, '文档'))
+    expect(tree()).toEqual({ 'a.txt': 'a.txt', 'elsewhere/keep.txt': 'elsewhere/keep.txt' })
+  })
+})
+
 describe('tidy moves with random inputs', () => {
   it('never loses a file and restores every untouched one', async () => {
     const name = fc.constantFrom('a.txt', 'A (2).txt', 'b', 'b (2)', '合同.pdf', '合同 (2).pdf', 'x.tar.gz')

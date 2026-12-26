@@ -25,6 +25,16 @@ export interface Calculation {
 
 export class TableError extends Error {}
 
+/** 表格软件存的和分隔的文字表用同一套上限。 */
+export const tableLimits = { rows: 50_000, columns: 200, cells: 1_000_000, cellLength: 40_000, titleLength: 400 } as const
+
+/** 超过上限。话接在文件名后面给客户看，例如“‘a.csv’超过 5 万行，请拆开”。 */
+export class TableLimitError extends Error {
+  constructor(limit: 'rows' | 'columns' | 'cells' | 'cellLength') {
+    super({ rows: '超过 5 万行，请拆开', columns: '超过 200 列，请删减', cells: '内容太多，请拆开', cellLength: '有一格超过 4 万字，请删减' }[limit])
+  }
+}
+
 /** 分隔的文字表。引号里的分隔符和换行都算内容。 */
 export function parseDelimited(text: string): string[][] {
   const firstLine = text.slice(0, 10_000).split('\n', 1)[0] ?? ''
@@ -33,6 +43,20 @@ export function parseDelimited(text: string): string[][] {
   let row: string[] = []
   let cell = ''
   let quoted = false
+  let cells = 0
+  function endCell(): void {
+    if (cell.length > tableLimits.cellLength) throw new TableLimitError('cellLength')
+    if (row.length >= tableLimits.columns) throw new TableLimitError('columns')
+    if ((cells += 1) > tableLimits.cells) throw new TableLimitError('cells')
+    row.push(cell.trim())
+    cell = ''
+  }
+  function endRow(): void {
+    endCell()
+    if (rows.length >= tableLimits.rows) throw new TableLimitError('rows')
+    rows.push(row)
+    row = []
+  }
   for (let index = 0; index < text.length; index += 1) {
     const character = text[index]!
     if (quoted) {
@@ -42,17 +66,11 @@ export function parseDelimited(text: string): string[][] {
         index += 1
       } else quoted = false
     } else if (character === '"' && cell === '') quoted = true
-    else if (character === separator) {
-      row.push(cell.trim())
-      cell = ''
-    } else if (character === '\n') {
-      row.push(cell.trim())
-      rows.push(row)
-      row = []
-      cell = ''
-    } else if (character !== '\r') cell += character
+    else if (character === separator) endCell()
+    else if (character === '\n') endRow()
+    else if (character !== '\r') cell += character
   }
-  if (cell !== '' || row.length > 0) rows.push([...row, cell.trim()])
+  if (cell !== '' || row.length > 0) endRow()
   return rows
 }
 
@@ -72,11 +90,14 @@ export function buildTable(name: string, source: readonly (readonly string[])[])
   const seen = new Map<string, number>()
   const width = Math.max(...source.slice(header, header + 200).map((row) => row.length))
   const columns = Array.from({ length: width }, (_, index) => {
-    const title = (source[header]![index] ?? '').replace(/\s+/g, ' ').trim() || `第 ${index + 1} 列`
+    const title = (source[header]![index] ?? '').replace(/\s+/g, ' ').trim().slice(0, tableLimits.titleLength) || `第 ${index + 1} 列`
     const count = (seen.get(title) ?? 0) + 1
     seen.set(title, count)
     return count === 1 ? title : `${title}（${count}）`
   })
+  // 短的行会补齐到一样宽，所以按补齐以后的量。
+  const blank = filled.slice(header + 1).filter((count) => count === 0).length
+  if ((source.length - header - 1 - blank) * width > tableLimits.cells) throw new TableLimitError('cells')
   const rows = source.slice(header + 1).flatMap((cells, index) => {
     const first = cells.find((cell) => cell !== '')
     if (first === undefined || /^(?:合计|总计|小计|共计|累计)[:：]?$/.test(first.replace(/\s/g, ''))) return []

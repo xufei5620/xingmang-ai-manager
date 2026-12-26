@@ -1,5 +1,6 @@
 import zlib from 'node:zlib'
 import { describe, expect, it } from 'vitest'
+import { readAttribute, readMarkup } from './markup'
 import { createWebReader, htmlToText, isAllowedByRobots, isPublicAddress, parseSiteAddress, type WebAnswer } from './web-reader'
 
 const signal = new AbortController().signal
@@ -79,6 +80,34 @@ describe('web reader', () => {
     const start = Date.now()
     isAllowedByRobots(`User-agent: *\nDisallow: /${'*a'.repeat(5_000)}$`, `/${'a'.repeat(20_000)}b`)
     expect(Date.now() - start).toBeLessThan(1_000)
+  })
+
+  it('reads 5,000 robots rules for many agents in linear time', () => {
+    const agents = Array.from({ length: 2_500 }, (_, index) => `User-agent: bot${index}`).join('\n')
+    const rules = `${'Disallow: /private\n'.repeat(2_498)}Allow: /private/open\n`
+    const start = process.cpuUsage()
+    expect(isAllowedByRobots(`User-agent: *\n${agents}\n${rules}`, '/private/x')).toBe(false)
+    expect(isAllowedByRobots(`${agents}\nUser-agent: *\n${rules}`, '/private/open')).toBe(true)
+    expect(isAllowedByRobots(`User-agent: *\n${`Disallow: /*b${'a'.repeat(400)}\n`.repeat(4_999)}`, `/${'a'.repeat(1_900)}`)).toBe(false)
+    expect(process.cpuUsage(start).user).toBeLessThan(1_000_000)
+  })
+
+  it.each([
+    ['a tag full of names without values', `<a ${'x '.repeat(1_000_000)}>`],
+    ['one endless name', `<a ${'x'.repeat(2_000_000)}>`],
+    ['one endless gap', `<a x${' '.repeat(2_000_000)}y>`],
+    ['quotes that never pair up', `<a ${`x=' y= `.repeat(250_000)}'">`],
+    ['many small links', '<a href=/1>'.repeat(180_000)],
+  ])('reads a 2 MB page in linear time: %s', (_, html) => {
+    const start = process.cpuUsage()
+    for (const token of readMarkup(html, true)) if (token.type === 'open') readAttribute(token.attributes, 'href')
+    htmlToText(html)
+    expect(process.cpuUsage(start).user).toBeLessThan(1_000_000)
+  })
+
+  it('reads attributes however they are written', () => {
+    const tag = `a disabled HREF = '/1?a=b' title="x &amp; 'y'" rel=next data-x=`
+    expect(['href', 'title', 'rel', 'disabled', 'data-x'].map((name) => readAttribute(tag, name))).toEqual(['/1?a=b', "x & 'y'", 'next', null, null])
   })
 
   it('leaves scripts and styles out of the text', () => {

@@ -141,7 +141,7 @@ export function BotOverview({ overview, mail, now, newCompanionId, actions }: Bo
   const names = new Map(companions.map(({ companionId, name }) => [companionId, name]))
   const runs = [
     ...recentRuns.flatMap((run) => names.has(run.companionId) ? [{ key: run.runId, time: run.startedAt ?? run.scheduledFor ?? '', label: formatRunTime(run, now), name: names.get(run.companionId) ?? '', summary: run.summary, open: () => actions.onOpenBot(run.companionId) }] : []),
-    ...(mail?.lastRun ? [{ key: 'mail', time: mail.lastRun.startedAt, label: formatRunTime({ runId: 'mail', companionId: 'mail', outcome: 'completed', scheduledFor: null, startedAt: mail.lastRun.startedAt, summary: '' }, now), name: mail.name, summary: mail.lastRun.summary, open: actions.onOpenMail }] : []),
+    ...(mail?.lastRun ? [{ key: 'mail', time: mail.lastRun.startedAt, label: formatRunTime({ startedAt: mail.lastRun.startedAt, scheduledFor: null }, now), name: mail.name, summary: mail.lastRun.summary, open: actions.onOpenMail }] : []),
   ].sort((first, second) => second.time.localeCompare(first.time))
   return (
     <ScrollArea>

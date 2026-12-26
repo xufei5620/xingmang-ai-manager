@@ -137,8 +137,37 @@ describe('building a bot', () => {
     answers(new UnattendedModelError('unknown', 'other', '断了'))
     unwrap(await service.tryDraft({ draftId: draft.draftId, revision: draft.revision, clientRequestId: requestId(), feedback: '按商品分组' }))
     const failed = await untilDraft(draft.draftId, ({ failedAt }) => failedAt === 'trying')
-    expect(failed).toMatchObject({ phase: 'reviewing', failureMessage: '没有收到 AI 的回复', result: { kind: 'custom' } })
+    expect(failed).toMatchObject({ phase: 'reviewing', failureMessage: '没有收到 AI 的回复，本次可能已经扣费', result: { kind: 'custom' } })
     expect(unwrap(await service.enableDraft({ draftId: failed.draftId, revision: failed.revision })).memories).toMatchObject([{ text: '按商品分组' }])
+  })
+
+  it('names the spreadsheet that is too large, instead of failing when saving', async () => {
+    const large = new Map([
+      ['超过 5 万行，请拆开', `日期,商品,金额\n${'2026-12-23,杯子,10.00\n'.repeat(60_000)}`],
+      ['超过 200 列，请删减', `${Array.from({ length: 210 }, (_, index) => `列${index}`).join(',')}\n1\n`],
+      ['有一格超过 4 万字，请删减', `商品,备注\n杯子,${'长'.repeat(41_000)}\n`],
+      ['内容太多，请拆开', `${'a,'.repeat(199)}a\n${'1\n'.repeat(49_000)}`],
+    ])
+    let draft = await tried()
+    for (const [reason, text] of large) {
+      fs.writeFileSync(path.join(shop, 'a.csv'), text)
+      unwrap(await service.tryDraft({ draftId: draft.draftId, revision: draft.revision, clientRequestId: requestId() }))
+      draft = await untilDraft(draft.draftId, ({ failureMessage }) => failureMessage !== null)
+      expect(draft.failureMessage).toBe(`“a.csv”${reason}`)
+    }
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('says why the last run failed and which run the result on screen belongs to', async () => {
+    const { companionId } = await enabled()
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const good = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun?.outcome === 'completed')
+    expect(good.olderResult).toBeNull()
+    await kit.clock.advance(60_000)
+    fs.rmSync(path.join(shop, 'a.csv'))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun?.outcome === 'failed')
+    expect(failed).toMatchObject({ stopReason: null, stopDetail: '读取文件：找不到“a.csv”', result: { kind: 'custom' }, olderResult: { at: good.currentRun!.startedAt } })
   })
 
   it('stops a trial and goes back to the last good result, or to the settings', async () => {
@@ -293,6 +322,19 @@ describe('news', () => {
     answers(JSON.stringify({ items: [1, 2, 3].map((article) => ({ article, topic: '手机', title: `标题${article}`, summary: '便宜了', quote: '折叠屏手机今天开卖' })) }))
     return companionId
   }
+
+  it('opens a recorded address longer than what a customer may type', async () => {
+    const companionId = await ready()
+    const long = `https://example.com/${'a'.repeat(1_500)}`
+    web = { ...web, collect: async () => [1, 2, 3].map((index) => ({ url: `${long}${index}`, title: `文章 ${index}`, text })) }
+    await service.dispose()
+    service = start()
+    await service.start()
+    await kit.clock.advance(day)
+    const { items } = (await until(read(companionId), ({ result: found }) => found !== null)).result as CompanionNewsResult
+    unwrap(await service.openNewsSource({ companionId, itemId: items[0]!.itemId }))
+    expect(kit.opened).toEqual([`${long}1`])
+  })
 
   it('runs once a day, does not repeat itself, and opens only what it recorded', async () => {
     const companionId = await ready()

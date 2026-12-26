@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { CompanionDetail } from '../../../core/companion-contract'
-import { botsNow, overview, salesNewFilesBot, tidySetupBot } from '../../fixtures/bots'
+import type { CompanionDetail, CompanionTidyPlan } from '../../../core/companion-contract'
+import { botsNow, newsBot, overview, salesDoneBot, salesNewFilesBot, tidySetupBot } from '../../fixtures/bots'
 import { botsScenarios, extraBotsScenarios } from '../../fixtures/bots-scenarios'
 import { BotsPage } from './BotsPage'
 import type { BotsActions } from './types'
@@ -40,6 +40,30 @@ describe('BotsPage', () => {
   it('offers to confirm only while a plan is waiting', () => {
     expect(render('应用7_Bot_整理2确认清单')).toContain('确认整理')
     expect(render('应用7_Bot_整理3移动中')).not.toContain('确认整理')
+  })
+
+  it('says that the last run failed, where and why, and dates the older result', () => {
+    const currentRun = { runId: 'failed', companionId: 'x', outcome: 'failed', scheduledFor: null, startedAt: '2026-12-24T08:00:00', summary: '找不到“a.csv”' } as const
+    const failed = { currentRun, stopDetail: '读取文件：找不到“a.csv”', olderResult: { at: '2026-12-23T21:30:00' } }
+    for (const bot of [salesDoneBot, newsBot]) {
+      const html = renderBot({ ...bot, ...failed })
+      expect(html).toContain('上次运行未完成')
+      expect(html).toContain('读取文件：找不到“a.csv”')
+      expect(html).toMatch(/昨天 21:30 的结果|12 月 23 日 的结果/)
+    }
+    expect(renderBot({ ...salesDoneBot, ...failed, olderResult: { at: null } })).toContain('以前的结果')
+    const tidy = renderBot({ ...tidySetupBot, state: 'idle', currentRun, stopDetail: '分析文件：AI 的回复无法识别' })
+    expect(tidy).toContain('分析文件：AI 的回复无法识别')
+    expect(tidy).toContain('选择要整理的文件夹')
+  })
+
+  it('offers to restore again when some files were not put back', () => {
+    const { bot } = botsScenarios.应用7_Bot_整理3移动中!.view as { bot: CompanionDetail }
+    const plan = bot.result as CompanionTidyPlan
+    const [file] = plan.files
+    const restored = (notRestored: CompanionTidyPlan['notRestored']) => renderBot({ ...bot, state: 'idle', result: { ...plan, phase: 'restored', notRestored } })
+    expect(restored([{ fileId: file!.fileId, name: file!.name, reason: '正在被其他软件使用' }])).toContain('再次还原')
+    expect(restored([])).not.toContain('再次还原')
   })
 
   it('hides recommended sources when there are none', () => {

@@ -1,6 +1,7 @@
 import zlib from 'node:zlib'
 import { readSkillArchiveEntries, readSkillArchiveEntryData } from '../skill-archive'
 import { readAttribute, readMarkup } from './markup'
+import { TableLimitError, tableLimits } from './tables'
 
 /** 一张表原样读出来的格子，空格子是空字符串。 */
 export interface Sheet {
@@ -8,7 +9,9 @@ export interface Sheet {
   readonly rows: readonly (readonly string[])[]
 }
 
-export const officeLimits = { rows: 50_000, columns: 200, cells: 1_000_000, sheets: 20 } as const
+const maximumSheets = 20
+/** 表格软件自己只许写到 255 个字。 */
+const maximumFormatLength = 255
 
 class OfficeFileError extends Error {}
 /** 有公式没带结果，客户自己打开保存一次就好，要单独说清楚。 */
@@ -55,7 +58,7 @@ type DateKind = 'date' | 'time' | null
 
 function classifyFormat(id: number, code: string | undefined): DateKind {
   if (code === undefined) return (id >= 14 && id <= 17) || id === 22 || (id >= 27 && id <= 31) || (id >= 50 && id <= 58) ? 'date' : (id >= 18 && id <= 21) || (id >= 45 && id <= 47) ? 'time' : null
-  const plain = code.replace(/"[^"]*"|\\.|\[[^\]]*\]/g, '')
+  const plain = code.slice(0, maximumFormatLength).replace(/"[^"]*"|\\.|\[[^\]]*\]/g, '')
   if (/[yd]/i.test(plain)) return 'date'
   return /[hs]/i.test(plain) ? 'time' : /m/i.test(plain) ? 'date' : null
 }
@@ -113,8 +116,11 @@ function readSheet(name: string, xml: string, strings: readonly string[], styles
     // 有些软件导出的公式不带结果。当成空格子，合计会悄悄少算。
     if (formula && !hasValue) throw new FormulaResultMissingError('公式没有保存结果')
     if (value === '') return
-    cells += 1
-    if (rowIndex >= officeLimits.rows || columnIndex >= officeLimits.columns || cells > officeLimits.cells) throw new OfficeFileError('表格太大')
+    if (rowIndex >= tableLimits.rows) throw new TableLimitError('rows')
+    if (columnIndex >= tableLimits.columns) throw new TableLimitError('columns')
+    // 前面空着的格子也要占地方，一起算。
+    cells += Math.max(1, columnIndex + 1 - (rows[rowIndex]?.length ?? 0))
+    if (cells > tableLimits.cells) throw new TableLimitError('cells')
     let text = value
     if (kind === 's') text = strings[Number(value)] ?? ''
     else if (kind === 'b') text = value === '1' ? '是' : '否'
@@ -124,6 +130,7 @@ function readSheet(name: string, xml: string, strings: readonly string[], styles
       // 表格里存的 0.1+0.2 是 0.30000000000000004，表格软件自己也只显示 15 位。
       if (Number.isFinite(number)) text = date ? formatSerial(number, date, from1904) : String(Number(number.toPrecision(15)))
     }
+    if (text.length > tableLimits.cellLength) throw new TableLimitError('cellLength')
     while (rows.length <= rowIndex) rows.push([])
     const row = rows[rowIndex]!
     while (row.length < columnIndex) row.push('')
@@ -154,24 +161,29 @@ function readSheet(name: string, xml: string, strings: readonly string[], styles
       else if (token.name === 'c') store()
     } else if (reading) value += token.text
   }
-  for (const merge of merges) fillMerge(rows, merge)
+  let merged = 0
+  for (const merge of merges) {
+    merged += fillMerge(rows, merge)
+    if (merged > tableLimits.cells) throw new TableLimitError('cells')
+  }
   return { name, rows }
 }
 
-/** 竖着合并的“分类”这类文字，每一行都算有。数字不补，补了会重复算。 */
-function fillMerge(rows: string[][], merge: string): void {
+/** 竖着合并的“分类”这类文字，每一行都算有。数字不补，补了会重复算。返回看过多少行。 */
+function fillMerge(rows: string[][], merge: string): number {
   const [first = '', last = ''] = merge.split(':')
   const start = readReference(first)
   const end = readReference(last)
-  if (!start || !end || start.column !== end.column) return
+  if (!start || !end || start.column !== end.column || start.column >= tableLimits.columns) return 0
   const text = rows[start.row]?.[start.column] ?? ''
-  if (text === '' || /^[\d.,¥￥%()\-\s]+$/.test(text)) return
+  if (text === '' || /^[\d.,¥￥%()\-\s]+$/.test(text)) return 0
   for (let index = start.row + 1; index <= end.row && index < rows.length; index += 1) {
     const row = rows[index]!
     if (row.length === 0) continue
     while (row.length <= start.column) row.push('')
     row[start.column] = text
   }
+  return Math.max(0, Math.min(end.row, rows.length) - start.row)
 }
 
 /** 只取格子里存着的值：不算公式、不跑宏、不读外部链接。 */
@@ -192,7 +204,7 @@ export function readWorkbook(data: Buffer): readonly Sheet[] {
   for (const token of readMarkup(workbook)) {
     if (token.type !== 'open') continue
     if (token.name === 'workbookpr') from1904 = ['1', 'true'].includes(readAttribute(token.attributes, 'date1904') ?? '')
-    if (token.name !== 'sheet' || sheets.length >= officeLimits.sheets) continue
+    if (token.name !== 'sheet' || sheets.length >= maximumSheets) continue
     // 客户自己藏起来的表不读。
     if ((readAttribute(token.attributes, 'state') ?? 'visible') !== 'visible') continue
     const xml = read(relations.get(readAttribute(token.attributes, 'r:id') ?? '') ?? '')

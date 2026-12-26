@@ -37,7 +37,7 @@ const projectMarkers = new Set(['.git', '.svn', '.hg', 'package.json', 'pom.xml'
 const projectExtensions = new Set(['.sln', '.xcodeproj', '.xcworkspace', '.csproj', '.vcxproj'])
 /** 快捷方式动了就失效，没下完的文件动了会断。 */
 const skippedExtensions = new Set(['.lnk', '.url', '.webloc', '.desktop', '.alias', '.crdownload', '.part', '.partial', '.tmp', '.temp', '.download', '.downloading', '.!ut', '.aria2', '.xltd', '.td', '.opdownload', '.bc!', '.lock', '.lck'])
-const skippedNames = new Set(['desktop.ini', 'thumbs.db', 'ehthumbs.db'])
+const skippedNames = new Set(['desktop.ini', 'thumbs.db', 'ehthumbs.db', 'default.rdp'])
 const windowsSystemFolders = ['windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information']
 const posixSystemFolders = ['system', 'library', 'applications', 'usr', 'bin', 'sbin', 'etc', 'private', 'var', 'opt', 'boot', 'dev', 'proc', 'sys', 'run', 'lib', 'lib64', 'root', 'snap']
 
@@ -107,6 +107,16 @@ export function inspectFile(file: string): FileIdentity | null {
   }
 }
 
+/** 现在就是一个文件夹，不是文件，也不是指向别处的链接。 */
+export function isRealFolder(folder: string): boolean {
+  try {
+    const stats = fs.lstatSync(folder)
+    return stats.isDirectory() && !stats.isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 /** 存得下来、三个系统上都只指这一层的一个文件。Mac 和 Linux 的文件名里可以有反斜杠，那种不碰。 */
 export function isPlainFileName(name: string): boolean {
   return name.length > 0 && name.length <= 255 && !/[/\\\0]/.test(name) && name !== '.' && name !== '..'
@@ -121,10 +131,42 @@ function looksLikeProject(names: readonly string[]): boolean {
   return names.some((name) => projectMarkers.has(name.toLowerCase()) || projectExtensions.has(path.extname(name).toLowerCase()))
 }
 
+function readRealPath(folder: string): string {
+  try {
+    return fs.realpathSync.native(folder)
+  } catch {
+    return folder
+  }
+}
+
+/** 主目录里放软件设置的那几个，有的搬到了别的盘、原处留一个联接。返回搬过去以后的位置。 */
+function readMovedSettings(home: string): readonly string[] {
+  return ['', 'AppData'].flatMap((parent) => {
+    const folder = path.join(home, parent)
+    try {
+      return fs.readdirSync(folder, { withFileTypes: true })
+        .filter((entry) => entry.isSymbolicLink() && (parent !== '' || entry.name.startsWith('.') || ['appdata', 'library'].includes(entry.name.toLowerCase())))
+        .map((entry) => readRealPath(path.join(folder, entry.name)))
+    } catch {
+      return []
+    }
+  })
+}
+
+/** 做过“C 盘搬家”的电脑，客户可能直接选搬过去以后的位置，所以拿来比的也要换成实际位置。 */
+function describeMovedFolder(resolved: string, context: FolderGuardContext): string | null {
+  const home = readRealPath(context.home)
+  const settings = readMovedSettings(home)
+  // 里面放着设置的那一层可以整理：只动那一层的文件，碰不到设置。
+  const impl = pathModule(context.platform)
+  if (settings.some((own) => overlaps(resolved, own, context) && !impl.relative(own, resolved).startsWith('..'))) return '无法整理存放软件设置的文件夹'
+  return describeForbiddenFolder(resolved, { ...context, home, ownFolders: context.ownFolders.map(readRealPath) })
+}
+
 /** 搬过盘的“下载”先换成实际位置，再照原样严查。 */
 export function resolveTidyFolder(folder: string, context: FolderGuardContext): string {
   const resolved = resolveRelocatedPath(folder)
-  const problem = describeForbiddenFolder(folder, context) ?? describeForbiddenFolder(resolved, context)
+  const problem = describeForbiddenFolder(folder, context) ?? describeForbiddenFolder(resolved, context) ?? describeMovedFolder(resolved, context)
   if (problem) throw new BotStepError('folder-not-allowed', '选择文件夹', problem)
   try {
     assertNoReparseComponents(resolved, '文件夹')

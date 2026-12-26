@@ -89,9 +89,16 @@ export function* readMarkup(source: string, isHtml = false): Generator<MarkupTok
 }
 
 export function readAttribute(attributes: string, wanted: string): string | null {
-  for (const match of attributes.matchAll(/([^\s"'=<>/]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g)) {
-    const name = match[1]!
-    if (name.toLowerCase() === wanted) return decodeEntities(match[2] ?? match[3] ?? match[4] ?? '')
+  // 名字和值各认各的，认过的字不回头再认：合成一条正则去搜，很长的标签会越读越慢。
+  const nameAt = /[\s"'=<>/]*([^\s"'=<>/]+)\s*(=?)\s*/y
+  const valueAt = /"([^"]*)"|'([^']*)'|([^\s"'>]+)/y
+  for (let match = nameAt.exec(attributes); match; match = nameAt.exec(attributes)) {
+    if (match[2] === '') continue
+    valueAt.lastIndex = nameAt.lastIndex
+    const value = valueAt.exec(attributes)
+    if (!value) continue
+    if (match[1]!.toLowerCase() === wanted) return decodeEntities(value[1] ?? value[2] ?? value[3] ?? '')
+    nameAt.lastIndex = valueAt.lastIndex
   }
   return null
 }

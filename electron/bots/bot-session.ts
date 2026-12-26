@@ -329,14 +329,14 @@ export function createBotSession(options: BotSessionOptions) {
         const failedAt = bot.draft.phase === 'writing' ? 'writing' : 'trying'
         // 上一次试出来的还在，就还能看、还能启用。
         const phase = failedAt === 'trying' && bot.result ? 'reviewing' : 'failed'
-        return { ...bot, run: null, last: phase === 'reviewing' ? bot.last : null, failures: null, draft: { ...bot.draft, revision: bot.draft.revision + 1, phase, failedAt, failureMessage: summary.slice(0, 200) } }
+        return { ...bot, run: null, last: phase === 'reviewing' ? bot.last : null, failures: null, draft: { ...bot.draft, revision: bot.draft.revision + 1, phase, failedAt, failureMessage: (stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary).slice(0, 200) } }
       }
       const rewound = stopReason === null ? rewindAnswer(bot) : null
-      if (rewound) return { ...rewound, last: describeRun(bot, run, 'failed', summary) }
+      if (rewound) return { ...rewound, stopDetail: `${step}：${summary}`.slice(0, 200), last: describeRun(bot, run, 'failed', summary) }
       // 余额不足、型号没了、没等到回复，接着做时用同一份材料；其余的从头来。
       const keepsRun = reason === 'insufficient-balance' || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
       return {
-        ...bot, stopReason: reason, stopDetail: reason === 'failed-repeatedly' ? `${step}：${summary}` : null,
+        ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : null,
         failures: stopReason === null ? { step, count } : bot.failures,
         last: describeRun(bot, run, 'failed', summary),
         run: keepsRun ? run : null, question: null,

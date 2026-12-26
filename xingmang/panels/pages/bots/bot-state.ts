@@ -121,7 +121,7 @@ export function formatClock(date: Date): string {
 }
 
 /** “9:00”“昨天 21:30”“12 月 20 日”，再早的不写钟点。 */
-export function formatRunTime(run: CompanionRunRecord, now: Date): string {
+export function formatRunTime(run: Pick<CompanionRunRecord, 'startedAt' | 'scheduledFor'>, now: Date): string {
   const value = run.startedAt ?? run.scheduledFor
   if (value === null) return ''
   const date = new Date(value)
@@ -131,6 +131,13 @@ export function formatRunTime(run: CompanionRunRecord, now: Date): string {
   const daysAgo = Math.round((midnight - day) / 86_400_000)
   if (daysAgo === 0) return formatClock(date)
   return daysAgo === 1 ? `昨天 ${formatClock(date)}` : formatDate(date)
+}
+
+/** 眼前的结果不是最近这一次做的，写明是哪一次的。 */
+export function describeOlderResult({ olderResult }: Pick<CompanionDetail, 'olderResult'>, now: Date): string | null {
+  if (olderResult === null) return null
+  const time = olderResult.at === null ? '' : formatRunTime({ startedAt: olderResult.at, scheduledFor: null }, now)
+  return time === '' ? '以前的结果' : `${time} 的结果`
 }
 
 export function readRunDate(run: CompanionRunRecord | null): Date | null {
@@ -168,7 +175,7 @@ export function resolveNotice(bot: CompanionDetail): BotNotice | null {
     case 'ran-too-long':
       return { tone: 'soft', icon: 'clock', title: '运行满 1 小时，已暂停', detail: withDetail(stopDetail, keptResults), actions: ['continue', 'stop'], primary: true }
     case 'failed-repeatedly':
-      return { tone: 'failed', icon: 'triangle-alert', title: progress ? `“${progress.currentLabel}”连续 3 次未完成，已暂停` : '连续 3 次未完成，已暂停', detail: `${stopDetail ?? ''}${keptResults}`, actions: ['continue', 'change-ai'], primary: true }
+      return { tone: 'failed', icon: 'triangle-alert', title: progress ? `“${progress.currentLabel}”连续 3 次未完成，已暂停` : '连续 3 次未完成，已暂停', detail: `${stopDetail ? `${stopDetail}。` : ''}${keptResults}`, actions: ['continue', 'change-ai'], primary: true }
     case 'ai-unavailable':
       return { tone: 'failed', icon: 'triangle-alert', title: '所选 AI 暂不可用，已暂停', detail: keptResults, actions: ['change-ai', 'continue'], primary: true }
     case 'folder-unavailable':
@@ -183,6 +190,9 @@ export function resolveNotice(bot: CompanionDetail): BotNotice | null {
   }
   if (bot.newFiles.length > 0) {
     return { tone: 'soft', icon: 'file-plus', title: `发现 ${bot.newFiles.length} 个新文件，是否允许读取？`, detail: bot.newFiles.map(({ name }) => name).join('、'), actions: ['allow-files', 'ignore-files'], primary: true }
+  }
+  if (currentRun?.outcome === 'failed') {
+    return { tone: 'failed', icon: 'triangle-alert', title: '上次运行未完成', detail: stopDetail ?? currentRun.summary, actions: [], primary: false }
   }
   if (currentRun?.outcome === 'few-results') {
     return { tone: 'soft', icon: 'rss', title: '今日资讯较少', detail: '现有来源中相关内容不足，建议添加来源。', actions: ['add-source'], primary: true }

@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { assertNoReparseComponents, renameWithTransientRetry } from '../safe-local-data'
-import { inspectFile, sameIdentity, type FileIdentity } from './tidy-folder'
+import { inspectFile, isRealFolder, sameIdentity, type FileIdentity } from './tidy-folder'
 
 /** 一个文件从哪到哪。整份写盘以后才开始搬，断电以后照着核对每个文件现在在哪。 */
 export interface FileMove {
@@ -150,8 +150,7 @@ function prepareFolder(journal: MoveJournal, name: string): { path: string; crea
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
-  const stats = fs.lstatSync(folder)
-  if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error('同名的不是文件夹')
+  if (!isRealFolder(folder)) throw new Error('同名的不是文件夹')
   return { path: folder, created }
 }
 
@@ -244,6 +243,7 @@ export async function restoreMoves(journal: MoveJournal, { signal, onProgress }:
   assertNoReparseComponents(journal.root, '文件夹')
   for (const move of journal.moves) {
     const { fileId, name } = move
+    if (move.reserved && isRealFolder(path.join(journal.root, move.folderName))) removeStaleClaim(targetPath(journal, move), journal.claimMark)
     const place = locateMove(journal, move)
     if (place === 'home') continue
     if (signal.aborted) problems.push({ fileId, name, reason: '已停止' })
@@ -265,8 +265,9 @@ export async function restoreMoves(journal: MoveJournal, { signal, onProgress }:
     onProgress(processed)
   }
   for (const folderName of journal.createdFolders) {
-    // rmdir 只删空文件夹，里面还有东西时系统会拒绝。
-    try { fs.rmdirSync(path.join(journal.root, folderName)) } catch { /* 不空就留着 */ }
+    const folder = path.join(journal.root, folderName)
+    // 客户后来可能把它换成了指向别处的联接，那是客户的，不删。rmdir 只删空文件夹，里面还有东西时系统会拒绝。
+    try { if (isRealFolder(folder)) fs.rmdirSync(folder) } catch { /* 不空就留着 */ }
   }
   return { problems, restoredCount }
 }

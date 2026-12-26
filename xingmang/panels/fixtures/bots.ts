@@ -91,6 +91,7 @@ const detailDefaults = {
   progress: null,
   stopDetail: null,
   currentRun: null,
+  olderResult: null,
   tidyPlaces: [],
   result: null,
   history: [],

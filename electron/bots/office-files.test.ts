@@ -38,6 +38,19 @@ describe('office files', () => {
     expect(merged[0]!.rows[1]).toEqual(['店里', '', '1'])
   })
 
+  it('is not slowed down by a hostile number format', () => {
+    const start = process.cpuUsage()
+    readWorkbook(workbook('<row r="1"><c r="A1" s="1"><v>1</v></c></row>', { 'xl/styles.xml': `<styleSheet><numFmts><numFmt numFmtId="200" formatCode="${'['.repeat(1_000_000)}"/></numFmts><cellXfs>${'<xf numFmtId="200"/>'.repeat(50)}</cellXfs></styleSheet>` }))
+    expect(process.cpuUsage(start).user).toBeLessThan(1_000_000)
+  })
+
+  it('says which limit a workbook went over', () => {
+    const cell = (reference: string, value = '1') => () => readWorkbook(workbook(`<row><c r="${reference}" t="str"><v>${value}</v></c></row>`))
+    expect(cell('A50001')).toThrow('超过 5 万行')
+    expect(cell('GS1')).toThrow('超过 200 列')
+    expect(cell('A1', '长'.repeat(41_000))).toThrow('有一格超过 4 万字')
+  })
+
   it('leaves out sheets the customer hid', () => {
     const sheets = readWorkbook(workbook('<row><c t="str"><v>看得见</v></c></row>', { 'xl/worksheets/sheet2.xml': '<worksheet><sheetData><row><c t="str"><v>藏起来</v></c></row></sheetData></worksheet>' }, '<sheet name="一" r:id="a"/><sheet name="二" state="hidden" r:id="b"/>'))
     expect(JSON.stringify(sheets)).not.toContain('藏起来')

@@ -214,10 +214,12 @@ export interface CompanionDetail extends CompanionSummary {
   readonly questionRestored: boolean
   /** 停下时也留着，用来说明停在哪一步。 */
   readonly progress: CompanionProgress | null
-  /** 停下来的补充说明，例如“已核对 5 张表中的 3 张”。 */
+  /** 停下来的补充说明，例如“已核对 5 张表中的 3 张”。只是这一次没做成的，写停在哪一步、为什么。 */
   readonly stopDetail: string | null
   /** 眼前的结果或提问属于哪一次运行；history 里不重复列。 */
   readonly currentRun: CompanionRunRecord | null
+  /** result 是更早那一次做的，最近这一次没做成。at 是那一次的时间，查不到写 null。 */
+  readonly olderResult: { readonly at: string | null } | null
   /** 文件整理还没选文件夹时能直接选的位置。数不出来写 null。 */
   readonly tidyPlaces: readonly { readonly place: 'downloads' | 'desktop'; readonly fileCount: number | null }[]
   readonly result: CompanionResult | null

@@ -18,8 +18,8 @@ import { createNewsEngine } from './news-engine'
 import { buildPrintPage, ensureOutputFolder, isSavedOutput, saveOutput } from './outputs'
 import { listSourceFiles } from './source-files'
 import { createTidyEngine } from './tidy-engine'
-import { countTidyFiles, listTidyFiles, normalizeFolderName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
-import { isSameSite, parseSiteAddress, type WebReader } from './web-reader'
+import { countTidyFiles, isRealFolder, listTidyFiles, normalizeFolderName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
+import { isSameSite, maximumLinkLength, parseSiteAddress, type WebReader } from './web-reader'
 
 export interface BotAccount {
   readonly owner: RealmAccountOwner
@@ -327,7 +327,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   async function printBlocks(title: string, blocks: readonly CompanionResultBlock[] | null): Promise<void> {
     if (!blocks) throw new BotRequestError('REQUEST_NOT_FOUND', '没有可以打印的内容')
-    await options.printHtml(buildPrintPage(title, blocks))
+    const page = buildPrintPage(title, blocks)
+    // 打印窗口一次只装得下这么多，再多就是一片空白。
+    if (Buffer.byteLength(page) > 1_400_000) throw new BotRequestError('OPERATION_FAILED', '内容太多，无法打印，请减少后再试')
+    await options.printHtml(page)
   }
 
   async function refreshOptions(): Promise<void> {
@@ -708,7 +711,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const url = bot.result?.kind === 'news' ? bot.result.items.find((item) => item.itemId === itemId)?.url : undefined
       if (url === undefined) throw new BotRequestError('REQUEST_NOT_FOUND', '这条资讯已更新')
       // 地址是程序读网页时记下的。再核对一遍它确实在客户自己加的网站上。
-      const target = parseSiteAddress(url)
+      const target = parseSiteAddress(url, maximumLinkLength)
       if (!target || !bot.sites.some((site) => isSameSite(new URL(site.url), target))) throw new BotRequestError('SITE_NOT_ALLOWED', '这个网站已不在来源中')
       await options.openExternal(target.href)
       return null
@@ -776,8 +779,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         const folderId = readId(fields, 'folderId')
         const folder = bot.tidy?.folders.find((candidate) => candidate.folderId === folderId)
         if (!folder || bot.tidy?.root !== root) throw new BotRequestError('FOLDER_UNAVAILABLE', '找不到这个文件夹')
-        target = resolveTidyFolder(path.join(target, folder.name), folders)
+        target = path.join(target, folder.name)
+        // 整理以后客户可能把它换成了链接或文件，那样打开的就是别的东西。
+        if (!isRealFolder(target)) throw new BotRequestError('FOLDER_UNAVAILABLE', '找不到这个文件夹')
+        target = resolveTidyFolder(target, folders)
       }
+      if (!isRealFolder(target)) throw new BotRequestError('FOLDER_UNAVAILABLE', '找不到这个文件夹')
       await options.openPath(target)
       return null
     }),
