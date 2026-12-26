@@ -65,13 +65,19 @@ function describeTable({ name, columns, rows }: DataTable, number: number): stri
   return `表 ${number}：${name}，共 ${rows.length} 行${rows.length > shownRows ? `，下面是前 ${shownRows} 行` : ''}\n${JSON.stringify(columns)}\n${lines.join('\n')}`
 }
 
-/** 资料前后都标出来，每一段单独一条消息，太长的切开。 */
+/** 资料前后都标出来。太长的切开，短的几段合成一条：一次请求最多一百条，表多的时候一段一条会超。 */
 function quoteMaterials(materials: readonly { readonly title: string; readonly text: string }[]): readonly AiChatMessage[] {
-  const total = materials.reduce((sum, { text }) => sum + text.length, 0)
+  const total = materials.reduce((sum, { title, text }) => sum + title.length + text.length, 0)
   if (total > sourceLimits.textLength) throw new BotStepError('other', '读取文件', '文字太多，请减少文件')
-  return materials.flatMap(({ title, text }) => Array.from({ length: Math.max(1, Math.ceil(text.length / messageLength)) }, (_, index): AiChatMessage => ({
-    role: 'user', content: `资料《${title}》${index > 0 ? '（接上）' : ''}开始\n${text.slice(index * messageLength, (index + 1) * messageLength)}\n资料结束`,
-  })))
+  const sections = materials.flatMap(({ title, text }) => Array.from({ length: Math.max(1, Math.ceil(text.length / messageLength)) }, (_, index) =>
+    `资料《${title}》${index > 0 ? '（接上）' : ''}开始\n${text.slice(index * messageLength, (index + 1) * messageLength)}\n资料结束`))
+  const messages: string[] = []
+  for (const section of sections) {
+    const last = messages.at(-1)
+    if (last !== undefined && last.length + section.length <= messageLength) messages[messages.length - 1] = `${last}\n\n${section}`
+    else messages.push(section)
+  }
+  return messages.map((content): AiChatMessage => ({ role: 'user', content }))
 }
 
 function describeToday(date: Date): string {

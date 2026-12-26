@@ -1,5 +1,5 @@
 import zlib from 'node:zlib'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readAttribute, readMarkup } from './markup'
 import { createWebReader, htmlToText, isAllowedByRobots, isPublicAddress, parseSiteAddress, type WebAnswer } from './web-reader'
 
@@ -67,6 +67,20 @@ describe('web reader', () => {
     expect(articles).toHaveLength(1)
     expect(articles[0]!.text).not.toMatch(/导航|推荐/)
     expect(asked).not.toContain('https://example.com/private/b')
+  })
+
+  it('stops waiting for a name lookup that never answers', async () => {
+    const web = createWebReader({ resolve: () => new Promise(() => undefined), send: async () => missing })
+    const stopped = new AbortController()
+    const reading = web.readPage('example.com', 100, stopped.signal)
+    stopped.abort(new Error('客户停下'))
+    await expect(reading).rejects.toThrow('客户停下')
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => AbortSignal.abort(new Error('到时间了')))
+    try {
+      await expect(web.readPage('example.com', 100, signal)).rejects.toThrow('无法读取 example.com')
+    } finally {
+      timeout.mockRestore()
+    }
   })
 
   it('records addresses that can be opened again', async () => {

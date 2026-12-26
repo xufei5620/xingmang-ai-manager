@@ -152,6 +152,26 @@ describe('createBotsController', () => {
     expect(calls.at(-1)).toEqual(['saveMemory', { companionId: 'sales', text: memory!.text }])
   })
 
+  it('never saves a waiting edit of a discarded draft into the next one', async () => {
+    let answer: (reply: unknown) => void = () => undefined
+    const first = { ...allowedDraft, draftId: 'first', revision: 4 }
+    const second = { ...allowedDraft, draftId: 'second', revision: 1, description: '第二份' }
+    const { actions, calls, controller } = await openDraft(first, {
+      updateDraft: () => new Promise((resolve) => { answer = resolve }),
+      discardDraft: () => ok(null),
+      describeDraft: ({ request }: { request: string }) => ok(request === '第二份' ? second : first),
+    })
+    void actions.onChangeDraft({ name: '一' })
+    const waiting = actions.onChangeDraft({ description: '第一份的任务' })
+    await actions.onDiscardDraft()
+    await actions.onDescribe('第二份')
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: 'second', description: '第二份' } })
+    answer(ok({ ...first, revision: 5 }))
+    expect(await waiting).toBe(false)
+    expect(calls.filter(([name]) => name === 'updateDraft')).toHaveLength(1)
+    expect(controller.getState().view).toMatchObject({ draft: { draftId: 'second', description: '第二份' } })
+  })
+
   it('comes back to the same draft, and starts over with the same words after stopping', async () => {
     const writing: CompanionDraft = { ...allowedDraft, phase: 'writing', revision: 1 }
     const { controller, actions, emit } = await openDraft(writing, { discardDraft: () => ok(null) })

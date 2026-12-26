@@ -1,10 +1,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult } from './contract'
+import { buildZip } from './office-files'
 import { createWebReader, type WebReader } from './web-reader'
 
 const day = 86_400_000
@@ -156,6 +157,24 @@ describe('building a bot', () => {
       expect(draft.failureMessage).toBe(`“a.csv”${reason}`)
     }
     expect(kit.requests).toHaveLength(2)
+  })
+
+  it('sends a workbook of 100 small sheets, with room left for questions', async () => {
+    const draft = await tried()
+    const numbers = Array.from({ length: 100 }, (_, index) => index + 1)
+    fs.writeFileSync(path.join(shop, '月报.xlsx'), buildZip({
+      'xl/workbook.xml': `<workbook><sheets>${numbers.map((day) => `<sheet name="${day} 日" r:id="a"/>`).join('')}</sheets></workbook>`,
+      'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="a" Target="s.xml"/></Relationships>',
+      'xl/s.xml': '<worksheet><sheetData><row><c t="str"><v>金额</v></c></row><row><c><v>10</v></c></row></sheetData></worksheet>',
+    }))
+    const files = unwrap(await service.chooseDraftFolder({ draftId: draft.draftId, revision: draft.revision }))
+    const chosen = unwrap(await service.updateDraft({ draftId: files.draftId, revision: files.revision, selectedFileIds: [files.files.find(({ name }) => name === '月报.xlsx')!.fileId] }))
+    kit.requests.length = 0
+    unwrap(await service.tryDraft({ draftId: chosen.draftId, revision: chosen.revision, clientRequestId: requestId() }))
+    await vi.waitFor(() => expect(kit.requests).toHaveLength(1))
+    const { messages } = kit.requests[0]!
+    expect(messages.length).toBeLessThan(20)
+    expect(messages.map(({ content }) => content).join('')).toContain('100 日')
   })
 
   it('says why the last run failed and which run the result on screen belongs to', async () => {

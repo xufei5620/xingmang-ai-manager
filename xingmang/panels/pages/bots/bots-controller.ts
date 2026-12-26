@@ -64,7 +64,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   let server: BotsState = { overview: null, view: { page: 'overview' }, loadFailed: null, newCompanionId: null }
   let state = server
   /** 点了还没存完的几样，先照客户点的显示，快点几下每一下都算数。 */
-  const draftEdits: ShownDraftChange[] = []
+  const draftEdits: { readonly draftId: string; readonly change: ShownDraftChange }[] = []
   const botEdits: { readonly companionId: string; readonly change: ShownBotChange }[] = []
   /** 同一个 Bot 的保存和动作一件一件来，后面的总是带着最新的版本号。 */
   const lanes = new Map<string, Promise<boolean>>()
@@ -76,7 +76,11 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   function applyEdits(): BotsState {
     const { view } = server
-    if (view.page === 'create' && view.draft && draftEdits.length > 0) return { ...server, view: { ...view, draft: draftEdits.reduce(applyDraftEdit, view.draft) } }
+    if (view.page === 'create' && view.draft) {
+      const { draft } = view
+      const edits = draftEdits.filter(({ draftId }) => draftId === draft.draftId)
+      return edits.length === 0 ? server : { ...server, view: { ...view, draft: edits.reduce((shown, { change }) => applyDraftEdit(shown, change), draft) } }
+    }
     if (view.page !== 'detail') return server
     let { bot } = view
     for (const { companionId, change: { topics, ...rest } } of botEdits) {
@@ -274,14 +278,17 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return true
     }),
     onChangeDraft(change: DraftChange) {
+      const { draftId } = currentDraft() ?? {}
+      if (draftId === undefined) return Promise.resolve(false)
       const { name, avatar, description, schedule, ai, selectedFileIds } = change
-      const edit: ShownDraftChange = { ...(name !== undefined && { name }), ...(avatar && { avatar }), ...(description !== undefined && { description }), ...(schedule && { schedule }), ...(ai && { ai }), ...(selectedFileIds && { selectedFileIds }) }
+      const edit = { draftId, change: { ...(name !== undefined && { name }), ...(avatar && { avatar }), ...(description !== undefined && { description }), ...(schedule && { schedule }), ...(ai && { ai }), ...(selectedFileIds && { selectedFileIds }) } }
       draftEdits.push(edit)
       commit()
       return enqueue('draft', async () => {
-        const draft = currentDraft()
-        if (!draft) return false
-        const { ok } = await call(() => options.service().updateDraft({ draftId: draft.draftId, revision: draft.revision, ...change }), (next) => {
+        // 排队的时候可能已经放弃这份、另建了一份，不能改到新的那份上。去看别的页面不影响保存。
+        if (kept?.draftId !== draftId) return false
+        const { revision } = kept
+        const { ok } = await call(() => options.service().updateDraft({ draftId, revision, ...change }), (next) => {
           draftEdits.splice(draftEdits.indexOf(edit), 1)
           showDraft(next)
         })

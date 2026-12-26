@@ -321,6 +321,18 @@ function findArticleLinks(html: string, base: URL): readonly { url: URL; title: 
   return [...found.values()]
 }
 
+/** 查网址对应的地址这一步停不下来，所以到时间就不等它了。 */
+function untilAborted<TResult>(work: Promise<TResult>, signal: AbortSignal): Promise<TResult> {
+  return new Promise((resolve, reject) => {
+    function onAbort(): void {
+      reject(signal.reason)
+    }
+    if (signal.aborted) onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
 export function createWebReader(options: WebReaderOptions = {}): WebReader {
   const resolve = options.resolve ?? ((hostname: string) => dns.lookup(hostname, { all: true }))
   const send = options.send ?? sendRequest
@@ -330,8 +342,7 @@ export function createWebReader(options: WebReaderOptions = {}): WebReader {
     let url = start
     for (let redirects = 0; ; redirects += 1) {
       if (!isAllowedUrl(url)) throw new Error('网址不能读取')
-      const addresses = await resolve(url.hostname)
-      limited.throwIfAborted()
+      const addresses = await untilAborted(resolve(url.hostname), limited)
       // 有一个是局域网地址就整个不连，不挑剩下的。
       if (addresses.length === 0 || !addresses.every(({ address }) => isPublicAddress(address))) throw new Error('网址指向本机或局域网')
       const answer = await send(url, addresses[0]!, limited, pageBytes)

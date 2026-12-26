@@ -25,6 +25,11 @@ describe('tables', () => {
     expect(process.cpuUsage(started).user).toBeLessThan(5_000_000)
   })
 
+  it('finds the separator outside the quotes', () => {
+    expect(parseDelimited('"商品,规格,颜色"\t金额\n"杯子,大,红"\t10\n')).toEqual([['商品,规格,颜色', '金额'], ['杯子,大,红', '10']])
+    expect(parseDelimited('"备注\n第二行;;;",金额\n好,10\n')).toEqual([['备注\n第二行;;;', '金额'], ['好', '10']])
+  })
+
   it('names the table, row or column instead of guessing', () => {
     expect(() => calculate([sales], sum({ column: '实收' }))).toThrow('“销售.csv”中没有“实收”这一列')
     expect(() => calculate([sales], sum({ column: '商品' }))).toThrow('“销售.csv”第 3 行的“商品”不是数字')

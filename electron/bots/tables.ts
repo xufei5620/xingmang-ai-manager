@@ -35,10 +35,21 @@ export class TableLimitError extends Error {
   }
 }
 
+/** 第一行里出现最多的那个。引号里的是内容，不算。 */
+function findSeparator(text: string): string {
+  const counts = new Map([[',', 0], ['\t', 0], [';', 0]])
+  let quoted = false
+  for (const character of text) {
+    if (character === '"') quoted = !quoted
+    else if (character === '\n' && !quoted) break
+    else if (!quoted && counts.has(character)) counts.set(character, counts.get(character)! + 1)
+  }
+  return [...counts].reduce((best, candidate) => candidate[1] > best[1] ? candidate : best)[0]
+}
+
 /** 分隔的文字表。引号里的分隔符和换行都算内容。 */
 export function parseDelimited(text: string): string[][] {
-  const firstLine = text.slice(0, 10_000).split('\n', 1)[0] ?? ''
-  const separator = [',', '\t', ';'].reduce((best, candidate) => firstLine.split(candidate).length > firstLine.split(best).length ? candidate : best, ',')
+  const separator = findSeparator(text.slice(0, 10_000))
   const rows: string[][] = []
   let row: string[] = []
   let cell = ''
