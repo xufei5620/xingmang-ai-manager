@@ -148,8 +148,8 @@ function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): Agen
   if (!config || facts.config?.ownershipPending) return null
   if (facts.officialProviders.includes(provider) || (provider === 'codex' && config.codexAuthMode === 'chatgpt')) return 'official'
   if (!config.hasApiKey || !config.matchesRelay) return null
-  if (config.configurationOwnership === 'account' || config.configurationAccountMatched === true) return 'account'
-  return config.configurationOwnership === 'manual' ? 'customer-own-credential' : null
+  if (config.configurationOwnership === 'manual') return 'customer-own-credential'
+  return config.configurationOwnership === 'account' || config.configurationAccountMatched === true ? 'account' : null
 }
 
 export function currentSource(id: AgentToolId, facts: AgentToolFacts): AgentSourceId | null {
