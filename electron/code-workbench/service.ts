@@ -54,8 +54,8 @@ interface Session {
   account: WorkbenchAccount
   data: WorkbenchData | null
   loading: Promise<WorkbenchData> | null
-  /** 这次打开软件以后新开的，对话服务已经认得。 */
-  readonly opened: Set<string>
+  /** 对话服务已经认得的。true 是以前开的、这次接回来的，那之前的内容它给不出来。 */
+  readonly opened: Map<string, boolean>
   readonly reads: Map<string, { readonly stop: AbortController; readonly result: Promise<CodeWorkbenchChanges> }>
   version: number
   savedVersion: number
@@ -145,7 +145,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       return session
     }
     session = {
-      owner: { siteId, userId }, account, data: null, loading: null, opened: new Set(), reads: new Map(),
+      owner: { siteId, userId }, account, data: null, loading: null, opened: new Map(), reads: new Map(),
       version: 0, savedVersion: 0, saving: Promise.resolve(), choosing: false,
     }
     return session
@@ -276,7 +276,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     if (project.conversations.length >= limits.maxConversationsPerProject) dropOldest(project)
     project.conversations.push(conversation)
     project.lastUsedAt = time
-    target.opened.add(conversationId)
+    target.opened.set(conversationId, false)
     // 对话已经开好了，写不进文件也照样能用，下一次改动会再写。
     touch(target)
     emit(target)
@@ -421,9 +421,11 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     openConversation: ({ projectId, conversationId }) => using(async (data, target) => {
       const project = findProject(data, projectId)
       if (!project.conversations.some((conversation) => conversation.conversationId === conversationId)) refuse('CONVERSATION_NOT_FOUND')
-      if (target.opened.has(conversationId)) return { resumed: false }
+      const known = target.opened.get(conversationId)
+      if (known !== undefined) return { resumed: known }
       const restored = await chat.hosted.restore(conversationId, project.path)
       if (!restored.ok) refuseChat(restored.error)
+      target.opened.set(conversationId, true)
       return { resumed: true }
     }),
 

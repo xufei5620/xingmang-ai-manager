@@ -262,6 +262,9 @@ describe('code workbench after a restart', () => {
 
     expect(take(await second.service.openConversation({ projectId, conversationId: left }))).toEqual({ resumed: true })
     expect([...second.fake.rooms]).toEqual([left])
+    const restore = vi.spyOn(second.fake.chat.hosted, 'restore')
+    expect(take(await second.service.openConversation({ projectId, conversationId: left }))).toEqual({ resumed: true })
+    expect(restore).not.toHaveBeenCalled()
     const fresh = await second.open(projectId)
     expect(take(await second.service.openConversation({ projectId, conversationId: fresh }))).toEqual({ resumed: false })
   })

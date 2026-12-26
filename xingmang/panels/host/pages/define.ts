@@ -1,8 +1,10 @@
 import { createElement, type ComponentType, type ReactElement } from 'react'
 import type { FeatureId, OpenFeatures, SidebarPageId } from '../../app/features'
 import type { DesktopPlatform, SidebarEntry } from '../../app/types'
+import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
+import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 
 export type UiDomainId = Extract<keyof UiDomainApis, string>
 
@@ -18,6 +20,11 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly openFeatures: OpenFeatures
   showToast(message: ToastMessage): void
   navigate(id: SidebarPageId): void
+  /** 首页和对话页用的那一份对话。要在自己页面里摆对话的（智能编程）用它，不另建一份。 */
+  readonly chat?: ChatSession | null
+  readonly chatState?: ChatSessionState
+  /** 上一页是哪里。左侧栏收成图标的页面，左上角的返回用它。 */
+  readonly back?: BackTarget
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {

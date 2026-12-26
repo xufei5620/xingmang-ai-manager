@@ -75,7 +75,8 @@ describe('the coding pages', () => {
   })
 
   it('explains why there are no changes and only offers to undo when that is possible', () => {
-    expect(changes({ status: 'unsupported' })).toContain('未启用版本记录')
+    expect(changes({ status: 'unsupported', reason: 'no-history' })).toContain('未启用版本记录')
+    expect(changes({ status: 'unsupported', reason: 'git-missing' })).toContain('未安装 Git')
     expect(changes({ status: 'failed' })).toContain('重新读取')
     expect(changes({ status: 'ready', files: [] })).toContain('暂无改动')
     const files = [{ id: 'a', name: 'a.ts', added: 1, removed: 0, lines: [], notice: '文件过大，无法显示改动' }]

@@ -11,12 +11,14 @@ export interface HostConversationProps {
   readonly state: ChatSessionState
   readonly conversationId: string
   readonly openFeatures: OpenFeatures
-  readonly back: BackTarget
+  /** 不给就没有标题栏，放进别的页面的一格里用。 */
+  readonly back?: BackTarget
   onNewConversation(): void
   onRecharge(): void
   onSignIn(): void
   /** 去安装、配置 AI 的那一页。 */
   onOpenAgents(): void
+  onOpenFolder?(): void
   onNotify(text: string): void
 }
 
@@ -47,7 +49,7 @@ export function HostConversation(props: HostConversationProps) {
   return (
     <ConversationPage
       state={detail ? { status: 'ready', detail } : { status: view?.status === 'failed' ? 'failed' : 'loading' }}
-      header={{ title: detail?.title ?? '对话', back: props.back }}
+      header={props.back && { title: detail?.title ?? '对话', back: props.back }}
       outgoing={view?.outgoing}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}
@@ -91,6 +93,7 @@ export function HostConversation(props: HostConversationProps) {
         onQuestion: (requestId, response) => void chat.answerQuestion(id, requestId, response),
         onLateAnswer: (text, requestId) => chat.answerLate(id, text, requestId),
         onNewConversation: props.onNewConversation,
+        onOpenFolder: props.onOpenFolder,
         // AI 写的网址不在允许打开的名单里，先给客户复制。
         onOpenLink: (url) => void copy(url, '链接已复制，请在浏览器中打开'),
         onCopy: (text) => void copy(text, '已复制'),

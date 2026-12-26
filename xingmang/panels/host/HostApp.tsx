@@ -262,6 +262,9 @@ export function HostApp(props: HostAppProps) {
         openFeatures,
         showToast,
         navigate: (id) => openPage(id, 'page'),
+        chat,
+        chatState,
+        back,
       })
     }
     if (!chat) return null
@@ -313,7 +316,7 @@ export function HostApp(props: HostAppProps) {
       overHero={atHome}
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
-      onBack={trail.current === 'conversation' ? goBack : undefined}
+      onBack={trail.current === 'conversation' || activePage?.insideApp ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: sidebarApps.map(describeEntry),

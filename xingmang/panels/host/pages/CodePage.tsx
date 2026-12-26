@@ -1,0 +1,257 @@
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import type { CodeWorkbenchDomainService } from '../../../core/code-workbench-contract'
+import { ChangesPanel } from '../../pages/code/ChangesPanel'
+import { CodeLayout, type CodeFrameProps } from '../../pages/code/CodeColumn'
+import { RunningPage } from '../../pages/code/RunningPage'
+import { TasksPage } from '../../pages/code/TasksPage'
+import { ToolsPage } from '../../pages/code/ToolsPage'
+import type { CodeCapabilities, CodeSectionId, CodeToolId, RunningWork } from '../../pages/code/types'
+import { WorkspacePage } from '../../pages/code/WorkspacePage'
+import { Button } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import type { UiDomainApi } from '../bridge'
+import type { ChatSession, ChatSessionState } from '../chat/chat-session'
+import { HostConversation, type HostConversationProps } from '../chat/HostConversation'
+import { findConversation, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
+import { createCodeSession, type CodeSession, type CodeSessionState } from '../code/code-session'
+import { defineHostPage, type HostPageProps } from './define'
+
+declare module '../bridge' {
+  interface UiDomainApis { readonly coding: UiDomainApi<CodeWorkbenchDomainService> }
+}
+
+/** 还没接的几样：命令行、转交、独立副本、桌面端、更多工具、合并请求、远程电脑。接好一样，这里打开一样。 */
+const capabilities: CodeCapabilities = {}
+
+const signInHint = '请在账号菜单中退出登录，然后重新登录'
+
+function startTimer(callback: () => void, delayMs: number): () => void {
+  const timer = window.setTimeout(callback, delayMs)
+  return () => window.clearTimeout(timer)
+}
+
+type View = { readonly section: CodeSectionId } | { readonly projectId: string }
+
+interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conversationId' | 'openFeatures' | 'onNewConversation' | 'onRecharge' | 'onSignIn' | 'onOpenAgents' | 'onOpenFolder' | 'onNotify'> {
+  readonly code: CodeSession
+  readonly opened: CodeSessionState['opened'][string] | undefined
+  readonly projectId: string
+}
+
+/** 一格对话。内容、输入框、批准都是对话页那一套，这里只在读内容之前把旧对话接回来。 */
+function ConversationCell({ code, opened, projectId, ...conversation }: CellProps) {
+  const { conversationId, state } = conversation
+  useEffect(() => {
+    void code.prepare(projectId, conversationId)
+  }, [code, projectId, conversationId])
+  if (opened?.status === 'failed') {
+    return <div className="code-panel-note" role="alert"><span>{opened.text}</span><Button onClick={() => void code.prepare(projectId, conversationId)}><Icon name="refresh-cw" size={16} />重试</Button></div>
+  }
+  if (opened?.status !== 'ready') return <div className="code-panel-note" role="status">正在打开对话</div>
+  const view = state.conversations[conversationId]
+  const empty = view?.detail?.messages.length === 0 && !view.outgoing
+  return (
+    <>
+      {opened.resumed && empty && <div className="code-cell-note" role="status">之前的内容暂时无法显示，可以继续对话</div>}
+      <HostConversation {...conversation} />
+    </>
+  )
+}
+
+function ProjectChanges({ code, projectId, state, settledAt }: { readonly code: CodeSession; readonly projectId: string; readonly state: CodeSessionState; readonly settledAt: string }) {
+  // 有一段对话做完或停下，改动就跟着重新读一遍。
+  useEffect(() => {
+    void code.loadChanges(projectId)
+  }, [code, projectId, settledAt])
+  return (
+    <ChangesPanel
+      state={state.changes[projectId] ?? { status: 'loading' }}
+      onReload={() => void code.loadChanges(projectId)}
+      onViewedChange={(changeId, viewed) => void code.setViewed(projectId, changeId, viewed)}
+    />
+  )
+}
+
+function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, navigate, back }: HostPageProps<'coding'> & { readonly chat: ChatSession; readonly chatState: ChatSessionState }) {
+  const [code] = useState(() => createCodeSession({ chat, now: () => new Date(), notify: (text) => showToast({ text }), setTimer: startTimer }))
+  const state = useSyncExternalStore(code.subscribe, code.getState, code.getState)
+  const [chosenView, setView] = useState<View>()
+  const [chosenProjectId, setChosenProjectId] = useState<string>()
+  const [collapsed, setCollapsed] = useState(false)
+  const { coding } = domains
+  useEffect(() => code.connect(coding), [code, coding])
+
+  const { snapshot } = state
+  const now = new Date()
+  // AI 说话时这一页一秒重画很多次，清单没变就不重新算。
+  const projects = useMemo(() => snapshot.projects.map((project) => toCodeProject(project, new Date())), [snapshot])
+  const tools = useMemo(() => toCodeTools(chatState.options, snapshot), [chatState.options, snapshot])
+  // 一进来就是最近用的那个项目；一个项目都没有时先去挑工具、选文件夹。
+  const view: View = chosenView && (!('projectId' in chosenView) || projects.some(({ id }) => id === chosenView.projectId))
+    ? chosenView
+    : projects.length > 0 ? { projectId: projects[0].id } : { section: 'tools' }
+  const projectId = projects.some(({ id }) => id === chosenProjectId) ? chosenProjectId : projects[0]?.id
+  // 智能编程的格子里没有语音输入那个按钮。
+  const cellFeatures = useMemo(() => new Set([...openFeatures].filter((id) => id !== 'voice')), [openFeatures])
+  const notify = (text: string) => showToast({ text })
+
+  async function start(target: string | undefined, toolId: CodeToolId) {
+    const providerId = toProviderId(toolId)
+    if (providerId === undefined) return
+    if (tools.find(({ id }) => id === toolId)?.installed === false) return navigate('agents')
+    const id = target ?? await code.addProject()
+    if (id === undefined) return
+    if (await code.startConversation(id, providerId) !== undefined) setView({ projectId: id })
+  }
+
+  async function addFolder() {
+    const id = await code.addProject()
+    if (id !== undefined) setChosenProjectId(id)
+  }
+
+  function openConversation(target: string, conversationId: string) {
+    code.show(target, conversationId)
+    setView({ projectId: target })
+  }
+
+  /** 工具页、运行页、任务页都只认对话编号，在哪个项目里从清单上查。 */
+  function openById(conversationId: string | undefined) {
+    const found = conversationId === undefined ? undefined : findConversation(snapshot, conversationId)
+    if (found) openConversation(found.project.projectId, found.conversation.conversationId)
+    else notify('未找到这段对话')
+  }
+
+  function respond({ conversationId }: RunningWork, decision: 'allow-once' | 'deny') {
+    const requestId = findConversation(snapshot, conversationId)?.conversation.approval?.requestId
+    if (requestId !== undefined) void chat.respondToApproval(conversationId, requestId, decision)
+  }
+
+  async function assign(taskId: string, toolId: CodeToolId) {
+    const providerId = toProviderId(toolId)
+    const opened = providerId && await code.assignTask(taskId, providerId)
+    if (opened !== undefined) setView({ projectId: opened })
+  }
+
+  const frame: CodeFrameProps = {
+    back: back ?? { label: '首页', onBack: () => navigate('home') },
+    capabilities,
+    tools,
+    projects,
+    defaultView: 'chat',
+    onNewWindow: ({ projectId: target, toolId }) => void start(target, toolId),
+    onOpenSection: (section) => setView({ section }),
+    onOpenProject: (id) => setView({ projectId: id }),
+    onOpenConversation: openConversation,
+  }
+
+  if (state.status !== 'ready') {
+    return (
+      <CodeLayout {...frame}>
+        {state.status === 'failed' && <div className="code-panel-note" role="alert"><span>项目读取失败</span><Button onClick={() => void code.reload()}><Icon name="refresh-cw" size={16} />重新读取</Button></div>}
+      </CodeLayout>
+    )
+  }
+
+  if ('projectId' in view) {
+    const project = projects.find(({ id }) => id === view.projectId) ?? projects[0]
+    const source = snapshot.projects.find((candidate) => candidate.projectId === project.id) ?? snapshot.projects[0]
+    const settledAt = source.conversations.flatMap(({ state: doing, updatedAt }) => doing === 'done' || doing === 'stopped' || doing === 'failed' ? [updatedAt] : []).sort().at(-1) ?? ''
+    return (
+      <WorkspacePage
+        key={project.id}
+        {...frame}
+        project={project}
+        workspace={code.layoutOf(source)}
+        columnCollapsed={collapsed}
+        panels={['changes']}
+        renderWindow={(conversation) => (
+          <ConversationCell
+            code={code}
+            opened={state.opened[conversation.id]}
+            projectId={project.id}
+            chat={chat}
+            state={chatState}
+            conversationId={conversation.id}
+            openFeatures={cellFeatures}
+            onNewConversation={() => void start(project.id, conversation.toolId)}
+            onRecharge={() => navigate('recharge')}
+            onSignIn={() => notify(signInHint)}
+            onOpenAgents={() => navigate('agents')}
+            onOpenFolder={() => void code.openFolder(project.id)}
+            onNotify={notify}
+          />
+        )}
+        renderPanel={() => <ProjectChanges code={code} projectId={project.id} state={state} settledAt={settledAt} />}
+        onWorkspaceChange={(workspace) => code.setLayout(project.id, workspace)}
+        onColumnCollapsedChange={setCollapsed}
+        onOpenFolder={() => void code.openFolder(project.id)}
+      />
+    )
+  }
+
+  if (view.section === 'running') {
+    return (
+      <RunningPage
+        {...frame}
+        works={toRunningWorks(snapshot, now)}
+        onOpenWork={({ conversationId }) => openById(conversationId)}
+        onStop={({ conversationId }) => void chat.stop(conversationId)}
+        onContinue={({ conversationId }) => {
+          const found = findConversation(snapshot, conversationId)
+          if (!found) return
+          setView({ projectId: found.project.projectId })
+          void code.resume(found.project.projectId, conversationId)
+        }}
+        onApprove={(work) => respond(work, 'allow-once')}
+        onDeny={(work) => respond(work, 'deny')}
+      />
+    )
+  }
+
+  if (view.section === 'tasks') {
+    return (
+      <TasksPage
+        {...frame}
+        tasks={toCodeTasks(snapshot, now)}
+        projectId={projectId}
+        onProjectChange={setChosenProjectId}
+        onAddFolder={() => void addFolder()}
+        onAddTask={(title) => { if (projectId !== undefined) void code.addTask(projectId, title) }}
+        onDoneChange={(taskId, done) => void code.setTaskDone(taskId, done)}
+        onAssign={(taskId, toolId) => void assign(taskId, toolId)}
+        onOpenTask={(taskId) => openById(snapshot.tasks.find((task) => task.taskId === taskId)?.conversationId)}
+      />
+    )
+  }
+
+  return (
+    <ToolsPage
+      {...frame}
+      projectId={projectId}
+      devices={[]}
+      deviceId=""
+      view="chat"
+      moreToolIcons={[]}
+      recents={toRecentWorks(snapshot, now)}
+      onProjectChange={setChosenProjectId}
+      onAddFolder={() => void addFolder()}
+      onDeviceChange={() => undefined}
+      onViewChange={() => undefined}
+      onOpenTool={(toolId) => void start(projectId, toolId)}
+      onOpenDesktopApp={() => undefined}
+      onOpenRecent={openById}
+    />
+  )
+}
+
+/** 对话那一份没建起来时（主程序没接上）什么都做不了，不画半张页面。 */
+function CodeHostPage(props: HostPageProps<'coding'>) {
+  return props.chat && props.chatState ? <ConnectedCodePage {...props} chat={props.chat} chatState={props.chatState} /> : null
+}
+
+export const codePage = defineHostPage({
+  id: 'coding',
+  requires: ['coding'],
+  insideApp: true,
+  Page: CodeHostPage,
+})

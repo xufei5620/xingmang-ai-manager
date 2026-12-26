@@ -76,6 +76,8 @@ export interface ChangedFile {
   viewed?: boolean
   /** 太大或不是文字时没有逐行内容，说明一句。 */
   notice?: string
+  /** 行数太多，lines 只有前面一段。 */
+  truncated?: boolean
 }
 
 export type ProjectFileKind = 'code' | 'text' | 'table' | 'image'

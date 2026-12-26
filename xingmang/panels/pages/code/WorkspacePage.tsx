@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 import { BackButton } from '../../ui/BackButton'
 import { classNames } from '../../ui/class-names'
 import { IconButton } from '../../ui/controls'
@@ -84,6 +84,15 @@ export function WorkspacePage(props: WorkspacePageProps) {
     const base = layout.panelCovers && !workspace.panelFull ? { ...workspace, panel: undefined } : workspace
     onWorkspaceChange(openWindow(base, id, { slots: countVisibleSlots(layout.windowArea.width, size.height), conversations: project.conversations }))
   }
+
+  // 从别的页面点开的、窗口变小以后被挤下去的，选中的那一格总要看得见。
+  const hiddenFocusId = !layout.panelCovers && foldedIds.includes(workspace.focusedId ?? '') ? workspace.focusedId : undefined
+  useEffect(() => {
+    const last = visibleIds.at(-1)
+    if (hiddenFocusId === undefined || last === undefined) return
+    onWorkspaceChange(latest.current.maximizedId === undefined ? swapWindows(latest.current, hiddenFocusId, last) : { ...latest.current, maximizedId: hiddenFocusId })
+    // 只在选中的那格被挤下去的那一刻换一次，别的变化不管。
+  }, [hiddenFocusId])
 
   function dragWindow(id: string, event: PointerEvent<HTMLElement>) {
     if (event.button !== 0 || (event.target as HTMLElement).closest('button')) return

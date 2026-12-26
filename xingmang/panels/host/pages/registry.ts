@@ -43,6 +43,7 @@
 // 画布（canvas）
 
 // 智能编程（coding）
+export { codePage } from './CodePage'
 
 // 电脑操控（desktopControl）
 

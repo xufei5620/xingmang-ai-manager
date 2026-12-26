@@ -51,6 +51,8 @@ export function TasksPage(props: TasksPageProps) {
   function add(event: FormEvent) {
     event.preventDefault()
     const title = text.trim()
+    // 还没选文件夹时先选，写好的字留着。
+    if (title && props.projectId === undefined) return props.onAddFolder()
     if (title) {
       props.onAddTask(title)
       setText('')

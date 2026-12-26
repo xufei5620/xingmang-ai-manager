@@ -7,9 +7,10 @@ import type { ChangedFile } from './types'
 export type ChangesState =
   | { status: 'loading' }
   | { status: 'failed' }
-  /** 不是 Git 项目，或电脑上没有 Git，看不了改动。 */
-  | { status: 'unsupported' }
-  | { status: 'ready'; files: ReadonlyArray<ChangedFile> }
+  /** 不是 Git 项目，电脑上没有 Git，或者以管理员身份运行着，看不了改动。 */
+  | { status: 'unsupported'; reason: 'no-history' | 'git-missing' | 'elevated' }
+  /** truncated：改动的文件太多，没有列全。 */
+  | { status: 'ready'; files: ReadonlyArray<ChangedFile>; truncated?: boolean }
 
 export interface ChangesPanelProps {
   state: ChangesState
@@ -18,6 +19,12 @@ export interface ChangesPanelProps {
   onRevert?(fileId: string): void
   onViewedChange(fileId: string, viewed: boolean): void
 }
+
+const unsupportedTexts = {
+  'no-history': '该文件夹未启用版本记录，无法查看改动',
+  'git-missing': '电脑上未安装 Git，无法查看改动',
+  elevated: '以管理员身份运行时无法查看改动',
+} as const
 
 function PanelNote({ text, onReload }: { text: string; onReload?(): void }) {
   return <div className="code-panel-note" role="status"><span>{text}</span>{onReload && <Button onClick={onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>}</div>
@@ -28,7 +35,7 @@ export function ChangesPanel({ state, onReload, onRevert, onViewedChange }: Chan
   const [selectedId, setSelectedId] = useState<string>()
   if (state.status === 'loading') return <PanelNote text="正在读取改动" />
   if (state.status === 'failed') return <PanelNote text="改动读取失败" onReload={onReload} />
-  if (state.status === 'unsupported') return <PanelNote text="该文件夹未启用版本记录，无法查看改动" />
+  if (state.status === 'unsupported') return <PanelNote text={unsupportedTexts[state.reason]} onReload={onReload} />
   const { files } = state
   const selected = files.find(({ id }) => id === selectedId) ?? files[0]
   if (!selected) return <PanelNote text="暂无改动" onReload={onReload} />
@@ -46,10 +53,10 @@ export function ChangesPanel({ state, onReload, onRevert, onViewedChange }: Chan
         </div>
       </div>
       <div className="code-changes-lines" key={selected.id} tabIndex={0} role="group" aria-label={`${selected.name} 的改动`}>
-        {selected.notice ? <PanelNote text={selected.notice} /> : <CodeLines lines={selected.lines} />}
+        {selected.notice ? <PanelNote text={selected.notice} /> : <><CodeLines lines={selected.lines} />{selected.truncated && <p className="code-lines-more">内容过多，仅显示前 {selected.lines.length} 行</p>}</>}
       </div>
       <div className="code-changes-actions">
-        <span>已查看 {viewedCount} / {files.length}</span><span className="xm-spacer" />
+        <span>已查看 {viewedCount} / {files.length}{state.truncated && '，未显示全部文件'}</span><span className="xm-spacer" />
         {onRevert && <Button onClick={() => onRevert(selected.id)}>还原此处</Button>}
         <Button onClick={() => onViewedChange(selected.id, !selected.viewed)}><Icon name="check" size={16} />{selected.viewed ? '标为未查看' : '标为已查看'}</Button>
       </div>
