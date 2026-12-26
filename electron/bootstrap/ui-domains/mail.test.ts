@@ -3,11 +3,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createFakeMailbox } from '../../mail/mailbox-server.test-support'
-import { createFakeModel, credential, mailFrom, unwrap } from '../../mail/mail-service.test-support'
+import { createFakeModel, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
 import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MailEvent } from '../../ui-bridge/core/mail-contract'
-import { createMailRuntime, describeReminder } from './mail'
+import { createMailDomainRuntime, createMailRuntime, describeReminder } from './mail'
+import type { UiAccountTicket, UiDomainEnvironment } from './types'
+import { resolveUnattendedParts } from './unattended'
 
 const system = vi.hoisted(() => ({ canEncrypt: true }))
 
@@ -45,7 +47,7 @@ async function createFixture() {
       externalShell: { openExternal, openPath: vi.fn() },
       remoteFeatures: { assertOn(_feature, message) { if (isOff) throw new RemoteFeatureOffError(message); return undefined } },
     },
-  }, { model, openSocket: mailbox.openSocket })
+  }, { model, limiter: { acquire: async () => undefined }, openSocket: mailbox.openSocket })
   const events: MailEvent[] = []
   runtime.service.subscribe((event) => { events.push(event) })
   await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
@@ -98,6 +100,50 @@ describe('mail runtime', () => {
       expect(written).not.toContain(secret)
       expect(logged).not.toContain(secret)
     }
+  })
+
+  it('asks through the way to the model that all unattended work shares', async () => {
+    const mailbox = createFakeMailbox({ credential, mails: [mailFrom(1, new Date(Date.now() - 3_600_000))] })
+    const asked: { group: string; model: string; content: string }[] = []
+    const notifyCustomer = vi.fn(() => 'requested' as const)
+    const userDataDirectory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
+    directories.push(userDataDirectory)
+    const environment = {
+      userDataDirectory, runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(), notifyCustomer, hostOptions: {},
+      readAccountLease: () => alice,
+      captureAccount: (): UiAccountTicket => ({ lease: alice, isCurrent: () => true }),
+      currentBusiness: () => ({
+        chatCredentials: { listGroups: async () => [{ name: 'default' }], prepareGroup: async () => ({ models: ['deepseek-v3', 'claude-sonnet-4-5'] }) },
+        chatService: {
+          async completeOnce({ group, model, messages, beforeSend, billing }: { group: string; model: string; messages: { content: string }[]; beforeSend(): Promise<void>; billing: { onRelayDispatch(sent: boolean): void } }) {
+            await beforeSend()
+            billing.onRelayDispatch(true)
+            const content = messages.map((message) => message.content).join('\n')
+            asked.push({ group, model, content })
+            return digestAnswer([...content.matchAll(/<mail_[a-z0-9]+>\n(.*?)\n<\/mail_[a-z0-9]+>/gs)].map((match) => JSON.parse(match[1]!) as Record<string, unknown>))
+          },
+        },
+      }),
+    } as unknown as UiDomainEnvironment
+    const runtime = createMailRuntime(environment, { ...resolveUnattendedParts(environment), openSocket: mailbox.openSocket })
+    await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
+    unwrap(await runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential }))
+    expect(unwrap(await runtime.service.getState()).aiOptions.filter(({ available }) => available).map(({ family }) => family)).toEqual(['deepseek', 'claude'])
+    unwrap(await runtime.service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
+    await vi.waitFor(async () => expect(unwrap(await runtime.service.getState()).reports).toMatchObject([{ status: 'ready', pendingReplyCount: 1 }]))
+    expect(asked).toMatchObject([{ group: 'default', model: 'deepseek-v3', content: expect.stringContaining('茶杯 1') as string }])
+    expect(asked[0]!.content).not.toContain('chen@example.test')
+    runtime.dispose?.()
+  })
+
+  it('is built from the environment every domain gets', async () => {
+    const userDataDirectory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
+    directories.push(userDataDirectory)
+    const runtime = createMailDomainRuntime({
+      userDataDirectory, runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(), hostOptions: {}, readAccountLease: () => null, captureAccount: () => null,
+    } as unknown as UiDomainEnvironment)
+    expect(await runtime.service.getState()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    runtime.dispose?.()
   })
 
   it('stops for the next account and writes nothing of it there', async () => {

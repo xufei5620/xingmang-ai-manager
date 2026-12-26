@@ -1,8 +1,6 @@
 import { safeStorage } from 'electron'
-import { sharedUnattendedRateLimiter } from '../../automations/unattended-rate-limiter'
-import type { MailModelClient } from '../../mail/mail-ai'
 import { parseDayText } from '../../mail/mail-dates'
-import { createMailService, type MailService } from '../../mail/mail-service'
+import { createMailService, type MailService, type MailServiceOptions } from '../../mail/mail-service'
 import { createMailStore } from '../../mail/mail-store'
 import { mailWebUrls } from '../../mail/providers'
 import type { OpenMailSocket } from '../../mail/imap-session'
@@ -11,10 +9,10 @@ import { resolveAllowedExternalUrl } from '../../security'
 import { createExternalShellLauncher } from '../../system-shell'
 import type { MailDomainService } from '../../ui-bridge/core/mail-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import { resolveUnattendedParts } from './unattended'
 
-export interface MailRuntimeParts {
-  /** electron/unattended-model 的那一份，Bot 和邮件共用。邮件自己不发请求。 */
-  readonly model: MailModelClient
+/** 模型入口和 60 秒计数器跟 Bot、自动任务共用一份，邮件自己不发请求。 */
+export interface MailRuntimeParts extends Pick<MailServiceOptions, 'model' | 'limiter'> {
   /** 只给用例换成本机假邮箱。 */
   readonly openSocket?: OpenMailSocket
 }
@@ -64,7 +62,7 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
   const service: MailService = createMailService({
     createStore: (owner, isCurrent) => createMailStore({ userDataDirectory: environment.userDataDirectory, storage: safeStorage, owner, isCurrent }),
     model: parts.model,
-    limiter: sharedUnattendedRateLimiter,
+    limiter: parts.limiter,
     now: () => new Date(),
     setTimer: startTimer,
     readFeatureOff,
@@ -100,4 +98,9 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
       void service.dispose()
     },
   }
+}
+
+/** 登记到 registry.ts 的那一个。 */
+export function createMailDomainRuntime(environment: UiDomainEnvironment): UiDomainRuntime<MailDomainService> {
+  return createMailRuntime(environment, resolveUnattendedParts(environment))
 }

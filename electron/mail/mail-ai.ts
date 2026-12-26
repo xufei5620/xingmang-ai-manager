@@ -4,10 +4,7 @@ import { buildDraftParts, maskUnknownFacts, numbersDiffer } from './mail-facts'
 import { containsLink, normalizeSpace } from './mail-text'
 import { removeInvisibleCharacters, trimToLength } from './mime-decode'
 
-/**
- * 跟 electron/unattended-model 的客户端同形。那一块还没合进来，这里只写用得到的部分，
- * 接线时把它原样传进来；邮件这边不自己发请求。
- */
+/** electron/unattended-model 那个客户端里邮件用得到的部分。接线时把共用的那一份原样传进来，邮件这边不自己发请求。 */
 export interface MailModelClient {
   /** 只查有没有型号，不扣费。 */
   listOptions(): Promise<readonly { readonly family: MailAiFamily; readonly displayName: string; readonly available: boolean; readonly unavailableReason: string | null }[]>
