@@ -17,6 +17,12 @@ describe('changed files of a conversation', () => {
     expect(complete).toBe(true)
   })
 
+  it('never hides a file outside the project behind another one of the same name', () => {
+    const outside = (changeId: string) => ({ ...item('a', changeId), outsideProjectFolder: true })
+    const { items } = collectChanges([turn('1', [outside('x1'), item('a', 'a1')]), turn('2', [outside('x2')])])
+    expect(items.map(({ changeId }) => changeId)).toEqual(['x2', 'x1', 'a1'])
+  })
+
   it('says so when any turn could not list everything', () => {
     expect(collectChanges([turn('1', [item('a')], { complete: false }), turn('2', [])]).complete).toBe(false)
     expect(collectChanges([turn('1', [item('a')], { totalCount: 3 })]).complete).toBe(false)

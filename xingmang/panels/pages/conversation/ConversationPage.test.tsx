@@ -46,6 +46,12 @@ describe('the conversation page', () => {
     expect(html).not.toContain('<textarea')
   })
 
+  it('does not claim that nothing was changed while earlier messages are still unread', () => {
+    const draw = (hasEarlier: boolean) => renderToStaticMarkup(<ConversationPreview scenario={{ workPanelOpen: true, detail: { historyPagination: { hasEarlier, nextBeforeMessageId: hasEarlier ? 'user' : null } } }} openFeatures={allFeatures} back={{ label: '历史对话', onBack: () => undefined }} onNotify={() => undefined} />)
+    expect(draw(true)).toContain('较早的内容未显示')
+    expect(draw(false)).not.toContain('conversation-panel')
+  })
+
   it('lists changed files after an interruption too', () => {
     expect(render('对话状态23_网络中断')).toContain('已修改 4 个文件')
   })

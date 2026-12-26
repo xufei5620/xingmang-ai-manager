@@ -208,7 +208,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
   const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
 
-  const hasPanel = props.header !== undefined && changes.items.length > 0
+  // 更早的还没读，里面可能改过文件，不能当作没改过。
+  const hasPanel = props.header !== undefined && (changes.items.length > 0 || hasEarlier)
 
   function drawFooter(): ReactNode {
     if (!detail) return undefined
@@ -240,7 +241,7 @@ export function ConversationPage(props: ConversationPageProps) {
       <ConversationFrame
         header={props.header}
         viewRef={view}
-        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
+        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} earlier={hasEarlier ? earlier : undefined} onLoadEarlier={actions.onLoadEarlier} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
         actions={<>{hasPanel && <IconButton className="conversation-panel-toggle" icon={panelOpen ? 'panel-left-close' : 'panel-left-open'} iconSize={18} label="文件和过程" aria-expanded={panelOpen} onClick={() => setPanelOpen(!panelOpen)} />}{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
         footer={drawFooter()}
         floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}

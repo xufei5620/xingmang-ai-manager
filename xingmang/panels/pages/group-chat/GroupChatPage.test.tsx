@@ -1,0 +1,115 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { emptyFollowUpDraft, groupChatFixtures, groupChatMembers, groupChatProjects, groupChatUndrawnFixtures, samplePicture, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
+import { allFeatures } from '../../fixtures/open-features'
+import { UndoReport } from './GroupChatDialogs'
+import { GroupChatPage } from './GroupChatPage'
+import type { GroupChatActions, GroupChatFollowUpDraft } from './types'
+
+function doNothing() {}
+
+const actions: GroupChatActions = {
+  onNew: doNothing, onOpenGroup: doNothing, onDraftChange: doNothing, onBrowseFolder: doNothing, onUpload: doNothing, onStart: doNothing,
+  onCancelStart: doNothing, onFollowUpDraftChange: doNothing, onFollowUp: doNothing, onResume: doNothing, onStop: doNothing, onRespond: doNothing, onSelectVersion: doNothing,
+  onPreviewAdoption: doNothing, onBrowseDestination: doNothing, onAdopt: doNothing, onUndo: doNothing, onRequestDelete: doNothing, onDelete: doNothing,
+  onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
+}
+
+function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0): string {
+  return renderToStaticMarkup(
+    <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} />,
+  )
+}
+
+function card(html: string, name: string): string {
+  return html.split('<section').find((part) => part.includes(`aria-label="${name}"`))?.split('</section>')[0] ?? ''
+}
+
+describe('GroupChatPage', () => {
+  it('shows an AI-made page only as a picture, never as a page', () => {
+    const html = draw(groupChatFixtures.done)
+    expect(html).toContain('alt="Codex 做的网页"')
+    expect(html).not.toMatch(/<iframe|<webview|srcdoc/i)
+  })
+
+  it('keeps the finished versions usable when one member fails', () => {
+    const html = draw(groupChatFixtures.failed)
+    expect(card(html, 'Grok')).toContain('重试')
+    expect(card(html, 'Grok')).toContain('模型服务繁忙')
+    expect(card(html, 'DeepSeek')).toContain('采用此版本')
+  })
+
+  it('puts the request where the input box was, with only deny and allow once', () => {
+    const html = draw(groupChatUndrawnFixtures.awaiting)
+    expect(html).toContain('1 / 2')
+    expect(html).toContain('拒绝')
+    expect(html).toContain('允许一次')
+    expect(html).not.toContain('补充修改要求')
+    expect(card(html, 'Codex')).toContain('待确认')
+  })
+
+  it('offers to finish the restore and nothing to adopt after a write broke off', () => {
+    const html = draw(groupChatUndrawnFixtures.unrestored)
+    expect(html).toContain('index.html、价目表.xlsx 等 3 个文件未能恢复')
+    expect(html).toContain('重试')
+    expect(html).not.toContain('采用此版本')
+  })
+
+  it('neither adopts nor resends a member that may still be running', () => {
+    const html = draw(groupChatUndrawnFixtures.stopped)
+    expect(card(html, 'Claude Code')).toContain('再次停止')
+    expect(card(html, 'Claude Code')).not.toMatch(/采用|继续<|重试/)
+    expect(card(html, 'DeepSeek')).toContain('继续')
+  })
+
+  it('shows what is attached to a follow-up, and keeps the words the page was given', () => {
+    const html = draw(groupChatFixtures.done, { text: '换成蓝色', attachments: [{ id: 'one', name: '门头.jpg', icon: 'image' }] })
+    expect(html).toContain('aria-label="移除 门头.jpg"')
+    expect(html).toContain('value="换成蓝色"')
+  })
+
+  it('bills only the members that will really be asked', () => {
+    expect(draw(groupChatFixtures.done)).toContain('3 个 AI 分别计费')
+    // 停稳了两家，还有一家没确认停下：只会问停稳的那两家。
+    const { stopped } = groupChatUndrawnFixtures
+    const groups = stopped.groups.map((group) => ({ ...group, members: group.members.map((member) => member.state === 'stopping' ? { ...member, state: 'stopped' as const } : member) }))
+    expect(draw({ ...stopped, groups })).toContain('2 个 AI 分别计费')
+  })
+
+  it('says so when a group could not be read', () => {
+    expect(draw(groupChatFixtures.done, emptyFollowUpDraft, 2)).toContain('2 个群聊暂时无法读取')
+  })
+
+  it('offers the newer version of the member that was adopted earlier', () => {
+    expect(card(draw(groupChatUndrawnFixtures.newVersion), 'Codex')).toContain('采用新版本')
+  })
+
+  it('shows what an adopted member answered even when no new version came of it', () => {
+    const [group, ...others] = groupChatFixtures.adopted.groups
+    const answered = { ...group, members: group.members.map((member) => member.providerId === 'codex' ? { ...member, answer: '营业时间写在页面最下面。' } : member) }
+    const html = card(draw({ ...groupChatFixtures.adopted, groups: [answered, ...others] }), 'Codex')
+    expect(html).toContain('营业时间写在页面最下面。')
+  })
+
+  it('shows what the plan says before offering to carry it out', () => {
+    const html = draw(groupChatUndrawnFixtures.planned)
+    expect(html).toContain('先做首页，再做价目表')
+    expect(html.indexOf('先做首页')).toBeLessThan(html.indexOf('开始执行'))
+  })
+
+  it('shows a words-only reply to copy and other results as a file list', () => {
+    const html = draw(groupChatUndrawnFixtures.mixed)
+    expect(card(html, 'DeepSeek')).toContain('复制')
+    expect(card(html, 'Grok')).toContain('还有 1 个')
+  })
+})
+
+describe('UndoReport', () => {
+  it('offers to retry the files that could not be undone', () => {
+    const blocked = renderToStaticMarkup(<UndoReport restored={5} kept={[]} blocked={['价目表.xlsx']} onOpenFile={doNothing} onRetry={doNothing} onClose={doNothing} />)
+    expect(blocked).toContain('已撤销 5 个文件，1 个未撤销')
+    expect(blocked).toContain('重试')
+    const kept = renderToStaticMarkup(<UndoReport restored={5} kept={['订花.html']} blocked={[]} onOpenFile={doNothing} onRetry={doNothing} onClose={doNothing} />)
+    expect(kept).not.toContain('重试')
+  })
+})
