@@ -165,6 +165,14 @@ describe('unfinished work before restarting to install an update', () => {
     })
   })
 
+  it('adds up unfinished work reported by the 1.0 domains and names it in both questions', () => {
+    const work = [{ label: '自动任务', count: 1 }, { label: '群聊', count: 1 }, { label: '自动任务', count: 2 }]
+    expect(buildUnfinishedRestartWorkPrompt([], work)).toMatchObject({ kinds: [], detail: '自动任务还有 3 项未完成，或群聊还有 1 项未完成。现在重启将停止这些任务，生成中的图片可能已产生扣费。' })
+    expect(buildChatReplyQuitPrompt([], [])).toBeNull()
+    expect(buildChatReplyQuitPrompt([], work)).toEqual({ message: '自动任务还有 3 项未完成，群聊还有 1 项未完成，现在退出将停止，可能已产生扣费。', buttons: ['等待完成', '仍然退出'] })
+    expect(buildChatReplyQuitPrompt(['chat'], work)?.message).toBe('对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。\n自动任务还有 3 项未完成，群聊还有 1 项未完成，也会一起停止。')
+  })
+
   it('names the video studio drawing a shot picture in its approved place, after joining clips', () => {
     expect(buildUnfinishedRestartWorkPrompt(['video-image'])?.detail).toBe('视频剪辑仍在生成分镜图片。现在重启将停止这些任务，生成中的图片可能已产生扣费。')
     expect(buildUnfinishedRestartWorkPrompt(['canvas', 'video-image', 'chat', 'video-compose'])).toMatchObject({
