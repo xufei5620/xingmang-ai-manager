@@ -2653,7 +2653,6 @@ export function createClaudeNativeChatAdapter(
       ...session.observedCredentialsSecrets,
     ]
     const redactedSummary = redactClaudeDiagnosticString(description, secrets)
-    const redactedArgs = redactUnknownValue(rawInput, secrets)
 
     emitRawEvent(session, {
       type: 'approval-requested',
@@ -2661,9 +2660,12 @@ export function createClaudeNativeChatAdapter(
       turnId: turn.turnId,
       requestId: turn.requestId,
       approvalId: req.requestId,
+      ...(toolUseId ? { actionId: toolUseId } : {}),
       toolName,
       summary: redactedSummary,
-      arguments: redactedArgs,
+      // Known secrets are removed on the way out, but paths must stay exact to
+      // decide whether this stays inside the project.
+      arguments: rawInput,
       allowedDecisions: ['allow-once', 'deny'],
     })
   }

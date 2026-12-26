@@ -100,7 +100,9 @@ export function buildActivityMessage(
   const kind = previous?.activity?.kind ?? activityKind(event)
   const status = event.type === 'action-started' ? 'running' : event.status === 'canceled' ? 'stopped' : event.status
   const toolName = displayText(event.toolName, 128) ?? previous?.toolName
-  const label = displayText(event.title, 256) ?? previous?.activity?.label ?? toolName
+  const title = displayText(event.title, 256)
+  // Claude puts the tool's own name in front of what it is about to do.
+  const label = (toolName && title?.startsWith(toolName + ': ') ? title.slice(toolName.length + 2) : title) ?? previous?.activity?.label ?? toolName
   const command = kind === 'command' && event.type === 'action-started' && isRecord(event.arguments)
     ? displayText(event.arguments.command, MAX_COMMAND) : previous?.activity?.command
   const rawOutput = event.type === 'action-completed' ? event.output : undefined

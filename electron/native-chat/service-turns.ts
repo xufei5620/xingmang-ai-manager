@@ -311,7 +311,10 @@ function begin(
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
       emit: event => { observe(event); scope.emit(event) },
       onWriteTargets: (id, targets) => extras.onWriteTargets?.(id, targets),
-      onChange: () => updated(scope, lease, room),
+      onChange: () => {
+        stream?.awaitApproval(prompts?.awaiting())
+        updated(scope, lease, room)
+      },
     })
     room.live = { turnId, stream, stopping: false, pending: prompts.pending }
     unsubscribe = guard.subscribe(receive)

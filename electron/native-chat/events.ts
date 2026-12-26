@@ -506,6 +506,7 @@ export function buildWhitelistedAdapterEvent(
         type: 'approval-requested',
         ...(raw.turnId !== undefined ? { turnId: raw.turnId } : {}),
         approvalId: raw.approvalId,
+        ...(typeof raw.actionId === 'string' ? { actionId: raw.actionId } : {}),
         toolName: redactText(raw.toolName),
         summary: redactText(raw.summary),
         ...(raw.server !== undefined ? { server: redactText(raw.server) } : {}),

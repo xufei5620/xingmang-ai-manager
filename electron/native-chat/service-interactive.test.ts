@@ -142,6 +142,26 @@ describe('native chat interactive prompts', () => {
     expect(await p.respond(p.allow())).toMatchObject({ ok: true })
   })
 
+  it('understands a complete command request from Codex, but not one that would run elsewhere', () => {
+    const args = {
+      kind: 'command', itemId: 'call', startedAtMs: 1, environmentId: 'local', cwd: process.cwd(), command: 'git status',
+      commandActions: [{ type: 'unknown', command: 'git status' }], proposedExecpolicyAmendment: ['git', 'status'],
+      availableDecisions: ['accept', { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['git', 'status'] } }, 'cancel'],
+    }
+    for (const [fields, complete] of [
+      [{}, true], [{ environmentId: 'remote' }, false], [{ kind: 'stdin' }, false], [{ cwd: path.dirname(process.cwd()) }, false],
+      [{ somethingNew: true }, false],
+    ] as const) {
+      const p = fixture()
+      p.add({ ...permission, toolName: 'commandExecution', actionId: 'call', arguments: { ...args, ...fields } })
+      expect(p.pending()).toMatchObject({ approval: { complete } })
+      expect(p.awaiting()).toBe('call')
+      expect(JSON.stringify(p.pending())).not.toContain('"call"')
+      p.close()
+      expect(p.awaiting()).toBeUndefined()
+    }
+  })
+
   it('shows command warnings without treating a description as the command', () => {
     const p = fixture()
     p.add({ ...permission, arguments: { command: 'sudo git status && git diff' }, summary: '' })
