@@ -12,10 +12,13 @@ export interface ToolBackup {
   tool?: { name: string; logo: ProviderLogoName }
   reason: string
   timeLabel: string
+  /** 不是当前账号的备份，还原前要先说清楚。 */
+  warning?: string
 }
 
 export interface BackupHandlers {
-  onRestore(id: string): Promise<SettingsActionResult>
+  /** `warned` 是确认时有没有把 `warning` 给客户看过。 */
+  onRestore(id: string, warned: boolean): Promise<SettingsActionResult>
   onBackUpNow(): Promise<SettingsActionResult>
 }
 
@@ -50,12 +53,12 @@ export function BackupDialog({ backups, limit, onRestore, onBackUpNow, onClose }
       <h2>工具配置备份</h2>
       <p className="settings-lead">修改配置前自动备份，保留最近 {limit} 份</p>
       <div className="settings-card settings-backups">
-        {backups.map(({ id, tool, reason, timeLabel }) => id === askingId
+        {backups.map(({ id, tool, reason, timeLabel, warning }) => id === askingId
           ? (
             <div key={id} className="settings-row asking">
-              <div className="settings-row-text"><span>还原到 {timeLabel}？</span><small>当前配置会先自动备份</small></div>
+              <div className="settings-row-text"><span>还原到 {timeLabel}？</span>{warning && <small className="settings-backup-warning">{warning}</small>}<small>当前配置会先自动备份</small></div>
               <Button variant="quiet" autoFocus disabled={pending} onClick={() => setAskingId(undefined)}>取消</Button>
-              <Button variant="primary" disabled={pending} onClick={() => void submit(() => onRestore(id), onClose)}>还原</Button>
+              <Button variant="primary" disabled={pending} onClick={() => void submit(() => onRestore(id, warning !== undefined), onClose)}>还原</Button>
             </div>
           )
           : (

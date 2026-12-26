@@ -1,3 +1,4 @@
+import { platformSystemService } from '../../platform/system-service-bridge'
 import type { AppActivity } from '../../app-center/service'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { UiBridgeConnection } from '../../ui-bridge/registrar'
@@ -73,6 +74,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     showMainWindow: options.showMainWindow,
     systemService: options.systemService,
     nativeChat: options.nativeChat,
+    hostedChats: options.hostedChats,
     launch: options.launch,
     accountClient: options.accountClient,
     billing: options.billing,
@@ -83,6 +85,18 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     notifyCustomer: options.notifyCustomer,
     sessionFetch: options.sessionFetch,
     routedRelayFetch: options.routedRelayFetch,
+    async readLaunchAtLogin() {
+      const startup = platformSystemService()?.getState().startup
+      return startup?.supported ? startup.requested : null
+    },
+    async writeLaunchAtLogin(enabled) {
+      const service = platformSystemService()
+      if (!service) throw new Error('当前运行环境不能设置开机自动启动。')
+      await service.setStartup(enabled)
+    },
+    unattendedModel: options.unattendedModel,
+    windowsExecution: options.windowsExecution,
+    remoteFeatures: options.remoteFeatures,
     support: options.support,
     connectedDomainIds: () => [...runtimes.keys()],
     readAppActivity() {

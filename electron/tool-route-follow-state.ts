@@ -8,7 +8,7 @@ import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File 
  * 不记地址和 Key。读坏了、版本不认识都当没有：最坏是多留一份原件备份、多弹一次重开提示。
  */
 export interface ToolRouteFollowRecord {
-  /** 上一次定点改写之前那份配置的指纹（tool-config-ownership.ts 的 toolConfigIdentity）。又变回它 = 被外部改回。 */
+  /** 上一次定点改写前的配置指纹。只有同一会话内核实过写入结果才能认定回退，旧记录不能授予托管权。 */
   revertIdentity?: string
   /** 被外部改回的时间（毫秒），只留 24 小时内的。 */
   reverts?: number[]
@@ -16,6 +16,8 @@ export interface ToolRouteFollowRecord {
   managedElsewhere?: boolean
   /** 第一次定点改写之前已经整套备份过（「备份」页里那份就是迁移前原件）。 */
   originalKept?: boolean
+  /** 首次备份对应的账号、站点和配置指纹，不包含会随换线变化的地址。 */
+  originalScope?: string
   /** 上一次为它弹重开提示的时间（毫秒）。 */
   hintAt?: number
 }
@@ -53,6 +55,7 @@ function parseRecord(value: unknown): ToolRouteFollowRecord | null {
   }
   if (record.managedElsewhere === true) parsed.managedElsewhere = true
   if (record.originalKept === true) parsed.originalKept = true
+  if (parsed.originalKept && typeof record.originalScope === 'string' && /^[0-9a-f]{64}$/.test(record.originalScope)) parsed.originalScope = record.originalScope
   if (finiteTimestamp(record.hintAt)) parsed.hintAt = record.hintAt
   return parsed
 }

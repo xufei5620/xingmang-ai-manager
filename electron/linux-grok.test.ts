@@ -117,10 +117,15 @@ describe.runIf(process.platform === 'linux')('Linux Grok install verification an
     return vi.fn<LinuxGrokCommandRunner>(async () => ({ stdout: output, stderr: '' }))
   }
 
-  function verify(fixture: Fixture, runCommand: LinuxGrokCommandRunner, expectedVersion = version) {
+  function verify(
+    fixture: Fixture,
+    runCommand: LinuxGrokCommandRunner,
+    onAgentLinkWritten?: (previousTarget: string | null) => void,
+  ) {
     return verifyLinuxGrokPostInstall({
       homeDirectory: fixture.home,
-      expectedVersion,
+      expectedVersion: version,
+      onAgentLinkWritten,
       resolutionDirectory: fixture.resolution,
       architecture,
       runCommand,
@@ -224,8 +229,12 @@ describe.runIf(process.platform === 'linux')('Linux Grok install verification an
 
     await runLinuxGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => writeInstalledLayout(fixture),
-      verify: () => verify(fixture, versionRunner()),
+      expectedVersion: version,
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
+        writeInstalledLayout(fixture)
+      },
+      verify: onAgentLinkWritten => verify(fixture, versionRunner(), onAgentLinkWritten),
     })
 
     expect(fs.readlinkSync(path.join(fixture.bin, 'grok'))).toBe(`grok-${version}`)
@@ -241,8 +250,12 @@ describe.runIf(process.platform === 'linux')('Linux Grok install verification an
 
     await expect(runLinuxGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => writeInstalledLayout(fixture),
-      verify: () => verify(fixture, versionRunner('grok 1.0.46\n')),
+      expectedVersion: version,
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
+        writeInstalledLayout(fixture)
+      },
+      verify: onAgentLinkWritten => verify(fixture, versionRunner('grok 1.0.46\n'), onAgentLinkWritten),
     })).rejects.toThrow('Grok CLI 安装后报告的版本与本次安装的版本不一致')
 
     expect(fs.readlinkSync(path.join(fixture.bin, 'grok'))).toBe('grok-1.0.40')
@@ -269,8 +282,12 @@ describe.runIf(process.platform === 'linux')('Linux Grok install verification an
 
     await expect(runLinuxGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => writeInstalledLayout(fixture, version, Buffer.from('not the verified bytes')),
-      verify: () => verify(fixture, versionRunner()),
+      expectedVersion: version,
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
+        writeInstalledLayout(fixture, version, Buffer.from('not the verified bytes'))
+      },
+      verify: onAgentLinkWritten => verify(fixture, versionRunner(), onAgentLinkWritten),
     })).rejects.toThrow('官方发布的不一致')
 
     expect(fs.readlinkSync(path.join(fixture.bin, 'grok'))).toBe('grok-1.0.40')
@@ -286,6 +303,7 @@ describe.runIf(process.platform === 'linux')('Linux Grok install verification an
 
     await expect(runLinuxGrokPostInstallTransaction({
       homeDirectory: fixture.home,
+      expectedVersion: version,
       lifecycle,
       verify: async () => undefined,
     })).rejects.toThrow('本机已存在一份并非由星芒安装的 Grok CLI')

@@ -1,5 +1,6 @@
 import { createElement, type ComponentType, type ReactElement } from 'react'
 import type { FeatureId, OpenFeatures, SidebarPageId } from '../../app/features'
+import { sidebarApps, sidebarEntries } from '../../app/navigation'
 import type { DesktopPlatform, SidebarEntry } from '../../app/types'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
@@ -44,7 +45,17 @@ export function defineHostPage<TDomain extends UiDomainId>(definition: HostPageD
   }
 }
 
-/** 页面登记了、要用的领域也都接通了，才算开放。 */
+// `import *` 按导出名的字母排，跟登记的先后无关，所以左侧栏的先后照界面自己那张表。
+const pageOrder: readonly string[] = [...sidebarEntries, ...sidebarApps].map(({ id }) => id)
+
+function orderOf({ id }: HostPage): number {
+  const index = pageOrder.indexOf(id)
+  return index < 0 ? pageOrder.length : index
+}
+
+/** 页面登记了、要用的领域也都接通了，才算开放。先后跟左侧栏设计的一样。 */
 export function readyHostPages(pages: Iterable<HostPage>, readyDomains: readonly string[]): HostPage[] {
-  return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
+  return [...pages]
+    .filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
+    .sort((left, right) => orderOf(left) - orderOf(right))
 }

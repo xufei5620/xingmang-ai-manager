@@ -34,6 +34,14 @@ async function isReleased(promise: Promise<void>): Promise<boolean> {
 }
 
 describe('account startup gate', () => {
+  it('is no longer pending for anyone else who was waiting on the same restore', async () => {
+    const restore = deferred()
+    const { gate: subject } = gate({ settled: restore.promise })
+    const seen = restore.promise.then(() => subject.pending())
+    restore.resolve()
+    expect(await seen).toBe(false)
+  })
+
   it('releases the bootstrap reads when the restore finishes inside the budget, with nothing left pending', async () => {
     const restore = deferred()
     const { gate: subject, timer } = gate({ settled: restore.promise })

@@ -1385,7 +1385,7 @@
   },
   "帮助与客服4_服务异常": {
     "page": "help",
-    "script": "S.svc=\"img\""
+    "script": "S.svc=\"mnt\""
   },
   "帮助与客服5_联系客服": {
     "page": "help",

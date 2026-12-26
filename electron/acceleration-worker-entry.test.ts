@@ -72,7 +72,7 @@ function runEntry(argv: string[], connected: boolean, platform = 'win32', identi
       }
       if (name === '../acceleration-electron-profile') return { isolateAccelerationElectronProfile }
       // Only the refusal reaches for these, to point Chromium's files at a scratch directory.
-      if (name === 'node:fs') return { mkdtempSync: (prefix: string) => `${prefix}scratch`, rmSync: (target: string) => removed.push(target) }
+      if (name === 'node:fs') return { mkdtempSync: (prefix: string) => `${prefix}scratch`, promises: { rm: async (target: string) => { removed.push(target) } } }
       if (name === 'node:os') return { tmpdir: () => '/tmp' }
       if (name === 'node:path') return path.posix
       events.push(`load:${name}`)
