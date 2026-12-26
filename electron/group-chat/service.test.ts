@@ -269,7 +269,7 @@ describe('sending to several AIs at once', () => {
       data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
       release()
       await untilStates(groupId, { codex: 'running' })
-      expect(port.sends).toHaveLength(1)
+      await vi.waitFor(() => expect(port.sends).toHaveLength(1))
     } finally {
       slow.mockRestore()
     }
