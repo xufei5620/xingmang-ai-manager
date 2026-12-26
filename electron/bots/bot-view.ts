@@ -122,6 +122,7 @@ export function buildSummary(bot: StoredBot, activity: BotActivity | null, { ses
     statusLabel: describeStatus(bot, state, activity, newFiles.length),
     needsCustomer: attentionText !== null, attentionText,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,
+    lastRun: bot.last,
   }
 }
 

@@ -74,7 +74,7 @@ function createRuntime(userDataDirectory: string) {
     captureAccount: () => ({ lease: alice, isCurrent: () => true }),
     readLaunchAtLogin: async () => null,
     writeLaunchAtLogin: async () => undefined,
-    externalShell: { openPath: unused, openExternal: unused }, connectedDomainIds: unused, readAppActivity: unused,
+    externalShell: { openPath: unused, openExternal: unused }, messageSources: unused, connectedDomainIds: unused, readAppActivity: unused,
   }
   return { runtime: createAutomationsRuntime(environment) }
 }
@@ -97,7 +97,7 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
     readLaunchAtLogin: async () => null,
     writeLaunchAtLogin: async () => { throw new Error('当前运行环境不能设置开机自动启动。') },
     hostedChats: () => hosted(chats),
-    externalShell: { openPath: unused, openExternal: unused }, connectedDomainIds: unused, readAppActivity: unused,
+    externalShell: { openPath: unused, openExternal: unused }, messageSources: unused, connectedDomainIds: unused, readAppActivity: unused,
     ...extras,
   }
   const runtime = createAutomationsRuntime(environment)

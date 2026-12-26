@@ -1,0 +1,124 @@
+import { useEffect, useState, type ReactElement } from 'react'
+import type { MessageCenterSnapshot, MessagesDomainService } from '../../../core/messages-contract'
+import { AnnouncementDialog } from '../../app/AnnouncementDialog'
+import type { SidebarPageId } from '../../app/features'
+import defaultPicture from '../../assets/announcements/release-1.0.webp'
+import type { ToastMessage } from '../../ui/Toast'
+import { buildAnnouncementView, type AnnouncementView } from '../announcements/announcement-view'
+import type { UiDomainApi, UiDomainApis } from '../bridge'
+import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
+
+declare module '../bridge' {
+  interface UiDomainApis { readonly messages: UiDomainApi<MessagesDomainService> }
+}
+
+type MessagesApi = UiDomainApis['messages']
+
+/** 先听着再去读，读的时候变过的以听到的为准，旧的不会盖住新的。 */
+export function watchMessages(api: Pick<MessagesApi, 'getSnapshot' | 'subscribe'>, onSnapshot: (snapshot: MessageCenterSnapshot) => void, onError: () => void): () => void {
+  let current = true
+  let heard = false
+  const unsubscribe = api.subscribe((event) => {
+    if (!current) return
+    heard = true
+    onSnapshot(event.snapshot)
+  })
+  void api.getSnapshot()
+    .then((result) => {
+      if (!current || heard) return
+      if (result.ok) onSnapshot(result.data)
+      else onError()
+    })
+    .catch(() => { if (current && !heard) onError() })
+  return () => {
+    current = false
+    unsubscribe()
+  }
+}
+
+export interface MessagesView {
+  readonly snapshot: MessageCenterSnapshot | null
+  readonly failed: boolean
+  reload(): void
+}
+
+/** 铃铛和消息中心用同一份。换了人马上归零，同一个人续期不闪。 */
+export function useMessages(api: MessagesApi | null, owner: string | null): MessagesView {
+  const [known, setKnown] = useState<{ owner: string | null; snapshot: MessageCenterSnapshot | null; failed: boolean }>({ owner, snapshot: null, failed: false })
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!api) return undefined
+    return watchMessages(
+      api,
+      (snapshot) => setKnown({ owner, snapshot, failed: false }),
+      () => setKnown((previous) => ({ owner, snapshot: previous.owner === owner ? previous.snapshot : null, failed: true })),
+    )
+  }, [api, owner, attempt])
+  const mine = api !== null && known.owner === owner
+  return {
+    snapshot: mine ? known.snapshot : null,
+    failed: mine && known.failed,
+    reload() {
+      setKnown({ owner, snapshot: null, failed: false })
+      setAttempt((count) => count + 1)
+    },
+  }
+}
+
+export interface MessageActionsOptions {
+  readonly domains: Pick<UiDomainApis, 'messages' | 'announcements'>
+  readonly snapshot: MessageCenterSnapshot | null
+  readonly canRecharge: boolean
+  showToast(message: ToastMessage): void
+  navigate(id: SidebarPageId): void
+  openConversation?(id: string): void
+}
+
+export interface MessageActions {
+  /** 正在看的公告。 */
+  readonly reading: ReactElement | null
+  open(id: string): void
+  readAll(): void
+}
+
+export function useMessageActions({ domains, snapshot, canRecharge, showToast, navigate, openConversation }: MessageActionsOptions): MessageActions {
+  const [view, setView] = useState<AnnouncementView | null>(null)
+
+  function openAnnouncement(id: string): void {
+    void domains.announcements.open({ id })
+      .then((result) => {
+        if (result.ok) setView(buildAnnouncementView(result.data, defaultPicture, canRecharge))
+        else showToast({ text: result.error.customerMessage })
+      })
+      .catch(() => showToast({ text: '公告未能打开，请重试' }))
+  }
+
+  return {
+    reading: view && (
+      <AnnouncementDialog
+        announcement={view.dialog}
+        onClose={() => setView(null)}
+        onAccept={() => {
+          setView(null)
+          if (view.opensRecharge) navigate('recharge')
+        }}
+      />
+    ),
+    open(id) {
+      const target = snapshot?.items.find((item) => item.id === id)?.target
+      if (!target) return
+      // 打开公告时主进程就记成读过了。
+      if (target.kind === 'announcement') return openAnnouncement(target.announcementId)
+      // 没记上不挡客户去看，下次还显示未读而已。
+      void domains.messages.markRead({ id }).catch(() => undefined)
+      if (target.kind === 'page') return navigate(target.page)
+      if (!openConversation) return navigate('history')
+      openConversation(target.kind === 'teamwork' ? `${teamworkEntryPrefix}${target.conversationId}` : target.conversationId)
+    },
+    readAll() {
+      void domains.messages.markAllRead()
+        .then((result) => { if (!result.ok) showToast({ text: result.error.customerMessage }) })
+        .catch(() => showToast({ text: '没有保存成功，请稍后再试' }))
+    },
+  }
+}

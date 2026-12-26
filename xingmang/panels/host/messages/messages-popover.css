@@ -1,0 +1,8 @@
+/* 真的标题和说明长短不一，超出的收成省略号；红点挪到标题外面，不会跟着被收掉。 */
+.host-messages .xm-popover-card { padding: 6px; }
+.host-messages .xm-message .xm-spacer { min-width: 0; }
+.host-messages .xm-message b { flex: 0 1 auto; }
+.host-messages .xm-message b, .host-messages .xm-message small { overflow: hidden; text-overflow: ellipsis; }
+.host-messages .xm-message em { order: 2; margin-left: auto; padding-left: 10px; }
+.host-messages .xm-message.unread b::after { display: none; }
+.host-messages .xm-message.unread .xm-message-heading::after { content: ''; order: 1; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #cf3f33; margin-left: 7px; }

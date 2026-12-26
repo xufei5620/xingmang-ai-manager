@@ -1,0 +1,230 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { MessageCenterItem, MessageSource } from '../ui-bridge/core/messages-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import { createMessageCenter, resolveCategories, selectMessages } from './center'
+import { createMessageReadStore, mergeReadIds, type MessageReadStore } from './read-store'
+import type { SourceMessage, SourceMessages } from './types'
+
+function message(key: string, change: Partial<SourceMessage> = {}): SourceMessage {
+  return { key, category: 'task', title: key, detail: '任务已完成', at: '2026-12-27T01:00:00.000Z', target: { kind: 'page', page: 'bots' }, ...change }
+}
+
+function createSource(messages: readonly SourceMessage[]) {
+  const listeners = new Set<(messages: readonly SourceMessage[] | null) => void>()
+  return {
+    read: vi.fn(async () => messages),
+    subscribe(listener: (messages: readonly SourceMessage[] | null) => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    push(next: readonly SourceMessage[] | null) { for (const listener of listeners) listener(next) },
+    listeners,
+  }
+}
+
+function createFixture(sources: Partial<Record<MessageSource, SourceMessages>>, saved = new Map<string, readonly string[]>()) {
+  let lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  let epoch = 0
+  const store: MessageReadStore = {
+    read: vi.fn(async ({ siteId, userId }) => saved.get(`${siteId}-${userId}`) ?? []),
+    write: vi.fn(async ({ siteId, userId }, ids) => { saved.set(`${siteId}-${userId}`, ids) }),
+  }
+  const onError = vi.fn()
+  const center = createMessageCenter({
+    store,
+    onError,
+    sources: () => new Map(Object.entries(sources) as [MessageSource, SourceMessages][]),
+    captureAccount() {
+      const captured = lease
+      const at = epoch
+      return captured && { get lease() { return lease ?? captured }, isCurrent: () => at === epoch && lease !== null }
+    },
+  })
+  const events = vi.fn()
+  center.service.subscribe(events)
+  return {
+    center, store, saved, onError, events,
+    switchTo(next: UiAccountLease | null) {
+      lease = next
+      epoch += 1
+      center.reset()
+      center.follow()
+    },
+  }
+}
+
+async function readItems({ center }: ReturnType<typeof createFixture>) {
+  const result = await center.service.getSnapshot()
+  if (!result.ok) throw new Error(result.error.customerMessage)
+  return result.data
+}
+
+beforeEach(() => { vi.useFakeTimers() })
+afterEach(() => { vi.useRealTimers() })
+
+describe('message center', () => {
+  it('puts the sources together, newest first, and counts the unread ones', async () => {
+    const fixture = createFixture({
+      bots: createSource([message('old', { at: '2026-12-26T01:00:00.000Z' })]),
+      announcements: createSource([message('news', { category: 'announcement', read: true })]),
+    })
+    expect(await readItems(fixture)).toMatchObject({
+      categories: ['waiting', 'task', 'announcement'],
+      items: [{ id: 'announcements:news', unread: false }, { id: 'bots:old', unread: true }],
+      unreadCount: 1,
+    })
+  })
+
+  it('remembers what was read for each account on its own', async () => {
+    const source = createSource([message('one'), message('two')])
+    const fixture = createFixture({ bots: source })
+    expect(await fixture.center.service.markRead({ id: 'bots:one' })).toMatchObject({ ok: true, data: { unreadCount: 1 } })
+    fixture.switchTo({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    expect(await readItems(fixture)).toMatchObject({ unreadCount: 2 })
+    fixture.switchTo({ siteId: 'xm', userId: 7, sessionRevision: 3 })
+    expect(await readItems(fixture)).toMatchObject({ unreadCount: 1 })
+    expect(fixture.saved).toEqual(new Map([['xm-7', ['bots:one']]]))
+  })
+
+  it('drops what the previous account was still reading', async () => {
+    let finish: (messages: readonly SourceMessage[]) => void = () => undefined
+    const source = createSource([message('mine')])
+    source.read.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const fixture = createFixture({ bots: source })
+    fixture.center.follow()
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.switchTo({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    finish([message('theirs')])
+    await vi.advanceTimersByTimeAsync(0)
+    expect((await readItems(fixture)).items.map(({ id }) => id)).toEqual(['bots:mine'])
+    expect(fixture.events.mock.calls.every(([event]) => event.sessionRevision === 2)).toBe(true)
+  })
+
+  it('ignores a change that arrives while signed out', async () => {
+    const source = createSource([message('one')])
+    const fixture = createFixture({ bots: source })
+    await readItems(fixture)
+    fixture.switchTo(null)
+    fixture.events.mockClear()
+    source.push([message('late')])
+    expect(fixture.events).not.toHaveBeenCalled()
+    expect(await fixture.center.service.getSnapshot()).toMatchObject({ ok: false })
+  })
+
+  it('takes pushed messages at once and gathers bare change signals into one read', async () => {
+    const source = createSource([message('one')])
+    const fixture = createFixture({ bots: source })
+    await readItems(fixture)
+    source.push([message('one'), message('two')])
+    expect(fixture.events).toHaveBeenLastCalledWith(expect.objectContaining({ snapshot: expect.objectContaining({ unreadCount: 2 }) }))
+    source.read.mockClear()
+    for (let index = 0; index < 20; index += 1) source.push(null)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(source.read).toHaveBeenCalledTimes(1)
+  })
+
+  it('still shows the others when one source fails, then stops retrying and says so once', async () => {
+    const broken = createSource([])
+    broken.read.mockRejectedValue(new Error('坏了'))
+    const fixture = createFixture({ bots: broken, teamwork: createSource([message('done')]) })
+    expect((await readItems(fixture)).items).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(fixture.onError).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('says it could not read when nothing could be read', async () => {
+    const broken = createSource([])
+    broken.read.mockRejectedValue(new Error('坏了'))
+    expect(await createFixture({ bots: broken }).center.service.getSnapshot()).toMatchObject({ ok: false, error: { code: 'READ_FAILED' } })
+  })
+
+  it('does not wait forever for a slow source', async () => {
+    const slow = createSource([])
+    slow.read.mockReturnValue(new Promise(() => undefined))
+    const reading = readItems(createFixture({ chat: slow, bots: createSource([message('one')]) }))
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect((await reading).items).toHaveLength(1)
+  })
+
+  it('leaves the read marks of announcements to the announcements themselves', async () => {
+    let read = false
+    const markRead = vi.fn(async () => { read = true })
+    const source = { ...createSource([]), read: async () => [message('a:b', { category: 'announcement', read })], markRead }
+    const fixture = createFixture({ announcements: source })
+    expect(await fixture.center.service.markAllRead()).toMatchObject({ ok: true, data: { unreadCount: 0 } })
+    expect(markRead).toHaveBeenCalledExactlyOnceWith(['a:b'])
+    expect(fixture.store.write).not.toHaveBeenCalled()
+  })
+
+  it('keeps a message unread when the mark could not be saved', async () => {
+    const fixture = createFixture({ bots: createSource([message('one')]) })
+    vi.mocked(fixture.store.write).mockRejectedValueOnce(new Error('磁盘满了'))
+    expect(await fixture.center.service.markAllRead()).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+    expect(await readItems(fixture)).toMatchObject({ unreadCount: 1 })
+  })
+
+  it('leaves no timer and no listener behind', async () => {
+    const source = createSource([message('one')])
+    const fixture = createFixture({ bots: source })
+    await readItems(fixture)
+    source.push(null)
+    fixture.center.dispose()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(source.listeners.size).toBe(0)
+  })
+})
+
+describe('selecting messages', () => {
+  const item = (id: string, change: Partial<MessageCenterItem> = {}): MessageCenterItem => (
+    { id, source: 'automations', category: 'task', title: id, detail: '', at: '2026-12-27T01:00:00.000Z', unread: true, target: { kind: 'page', page: 'automations' }, ...change }
+  )
+
+  it('mentions a waiting automation conversation once', () => {
+    const target = { kind: 'conversation', conversationId: 'c1' } as const
+    expect(selectMessages([item('chat', { source: 'chat', category: 'waiting', target }), item('run', { category: 'waiting', target })]).map(({ id }) => id)).toEqual(['run'])
+  })
+
+  it('never drops what waits for the customer, however old', () => {
+    const many = Array.from({ length: 150 }, (_, index) => item(`t${index}`))
+    const selected = selectMessages([...many, item('waiting', { category: 'waiting', at: '2026-01-01T00:00:00.000Z' })])
+    expect(selected).toHaveLength(101)
+    expect(selected.at(-1)?.id).toBe('waiting')
+  })
+
+  it('offers only categories that have a source', () => {
+    expect(resolveCategories(['announcements'])).toEqual(['announcement'])
+    expect(resolveCategories(['chat'])).toEqual(['waiting'])
+  })
+})
+
+describe('message read store', () => {
+  const owner = { siteId: 'xm', userId: 7 }
+  let directory = ''
+  beforeEach(() => { directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-messages-')) })
+  afterEach(async () => { await fs.promises.rm(directory, { recursive: true, force: true }) })
+
+  it('keeps a file for each account and leaves a damaged one alone', async () => {
+    vi.useRealTimers()
+    const folder = path.join(directory, 'message-center')
+    const store = createMessageReadStore(folder)
+    expect(await store.read(owner)).toEqual([])
+    await store.write(owner, ['bots:one'])
+    expect(await store.read(owner)).toEqual(['bots:one'])
+    expect(await store.read({ siteId: 'api', userId: 7 })).toEqual([])
+    const file = path.join(folder, 'xm-7.json')
+    fs.writeFileSync(file, '{"version":1,"read":["../x y"]}')
+    await expect(store.read(owner)).rejects.toThrow('原文件已保留')
+    expect(fs.readFileSync(file, 'utf8')).toContain('../x y')
+    await expect(store.read({ siteId: '../a', userId: 7 })).rejects.toThrow()
+  })
+
+  it('keeps the newest marks when there are too many', () => {
+    const ids = mergeReadIds(Array.from({ length: 600 }, (_, index) => `a:${index}`), ['a:new'])
+    expect(ids).toHaveLength(600)
+    expect(ids.at(-1)).toBe('a:new')
+  })
+})

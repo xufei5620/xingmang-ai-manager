@@ -3,6 +3,7 @@ import os from 'node:os'
 import { createBotStore } from '../../bots/bot-store'
 import { createBotsService } from '../../bots/bots-service'
 import type { CompanionDomainService } from '../../bots/contract'
+import { buildBotMessages, unwrapMessages } from '../../message-center/source-messages'
 import { printHtml } from '../../print-page-window'
 import { createWebReader } from '../../bots/web-reader'
 import { realmForExplicitSite } from '../../realm-account'
@@ -91,6 +92,10 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
     accountChanged: () => { for (const listener of [...accountListeners]) listener() },
     transitionSettled: () => { void service.start() },
     resumed: () => service.wake(),
+    messages: {
+      read: async () => buildBotMessages(unwrapMessages(await service.getOverview())),
+      subscribe: (listener) => service.subscribe((event) => { if (event.type === 'overview-changed') listener(buildBotMessages(event.overview)) }),
+    },
     activeWork() {
       const { asking, moving } = service.activeWork()
       return [{ label: 'Bot', count: asking, mayCost: true }, { label: '文件整理', count: moving, mayCost: false }]

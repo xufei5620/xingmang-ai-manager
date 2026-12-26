@@ -82,6 +82,8 @@ export interface AnnouncementCenter {
   refresh(mode?: RelayNoticeReadMode): Promise<void>
   /** 没有这一条给 null。 */
   open(id: string): Promise<AnnouncementCenterDetail | null>
+  /** 只标还在的、没读过的。 */
+  markRead(ids: readonly string[]): Promise<void>
   markAllRead(): Promise<void>
   /** 没有这一条，或者它不是还没结束的活动，给 false。 */
   setPromoReminder(id: string, choice: 'today' | 'never'): Promise<boolean>
@@ -225,6 +227,14 @@ export function createAnnouncementCenter(options: AnnouncementCenterOptions): An
     void reportServerReads(targets)
   }
 
+  function markUnread(isChosen: (entry: AnnouncementEntry) => boolean): Promise<void> {
+    return serialize(async () => {
+      const current = record ?? emptyAnnouncementRecord
+      const unread = entries.filter((entry) => isChosen(entry) && !isAnnouncementRead(entry, current))
+      if (unread.length > 0) await markRead(unread)
+    })
+  }
+
   /** 站点那边没记上不要紧：这台电脑已经记下了，换台电脑再显示未读而已。 */
   async function reportServerReads(targets: readonly AnnouncementEntry[]): Promise<void> {
     for (const { id, server } of targets) {
@@ -256,13 +266,8 @@ export function createAnnouncementCenter(options: AnnouncementCenterOptions): An
         image: image && url ? { url, title: image.title } : null,
       }
     },
-    markAllRead() {
-      return serialize(async () => {
-        const current = record ?? emptyAnnouncementRecord
-        const unread = entries.filter((entry) => !isAnnouncementRead(entry, current))
-        if (unread.length > 0) await markRead(unread)
-      })
-    },
+    markRead: (ids) => markUnread((entry) => ids.includes(entry.id)),
+    markAllRead: () => markUnread(() => true),
     setPromoReminder(id, choice) {
       return serialize(async () => {
         const entry = entries.find((candidate) => candidate.id === id)

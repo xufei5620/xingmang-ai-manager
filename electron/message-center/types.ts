@@ -1,0 +1,22 @@
+import type { MessageCenterCategory, MessageTarget } from '../ui-bridge/core/messages-contract'
+
+export interface SourceMessage {
+  /** 在这一块里认得出是哪一条、停在哪一步。同一件事有了新进展要换一个，才会重新算未读。 */
+  readonly key: string
+  readonly category: MessageCenterCategory
+  readonly title: string
+  readonly detail: string
+  readonly at: string
+  readonly target: MessageTarget
+  /** 自己记已读的来源才给。 */
+  readonly read?: boolean
+}
+
+/** 一块功能把自己的消息交给消息中心。只报当前账号的，不联网，读不到就抛错。 */
+export interface SourceMessages {
+  read(): Promise<readonly SourceMessage[]>
+  /** 变了就叫。手上正好有整份的直接给，没有给 null，由消息中心过一会儿来读。 */
+  subscribe(listener: (messages: readonly SourceMessage[] | null) => void): () => void
+  /** 自己记已读的来源才给，公告的已读跟弹窗、旧版界面是同一份。 */
+  markRead?(keys: readonly string[]): Promise<void>
+}

@@ -35,6 +35,9 @@ export { appCenterPage } from './AppCenterHostPage'
 
 // 公告和通知（announcements）
 
+// 消息中心（messages）
+export { messagesPage } from './MessagesHostPage'
+
 // 用量（usage）
 
 // 充值付款（payments）

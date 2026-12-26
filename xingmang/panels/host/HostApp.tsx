@@ -32,6 +32,8 @@ import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
+import { MessagesPopover } from './messages/MessagesPopover'
+import { useMessages } from './messages/use-messages'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -102,7 +104,7 @@ export function HostApp(props: HostAppProps) {
   const notify = useCallback((text: string) => showToast({ text }), [showToast])
   const [hero, setHero] = useState<HeroPreferences>(defaultHostHeroPreferences)
   const [readyDomains, setReadyDomains] = useState<readonly string[]>(props.initialReadyDomains ?? [])
-  const [panel, setPanel] = useState<'account' | 'switch-account' | 'search' | null>(null)
+  const [panel, setPanel] = useState<'account' | 'switch-account' | 'messages' | 'search' | null>(null)
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
   const settingsKey = useRef(0)
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
@@ -111,6 +113,7 @@ export function HostApp(props: HostAppProps) {
   const [leftRelogin, setLeftRelogin] = useState<'switch-account' | 'forgot-password' | 'code' | null>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
   const agentsRef = useRef<HTMLButtonElement>(null)
+  const messagesRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
   const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
 
@@ -157,6 +160,7 @@ export function HostApp(props: HostAppProps) {
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
+  const messages = useMessages(domains && hostState.authenticated && openFeatures.has('messages') ? domains.messages : null, owner)
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
 
   useEffect(() => {
@@ -360,7 +364,7 @@ export function HostApp(props: HostAppProps) {
     balance: hostState.balance,
     // 登录还没恢复，读不了余额，也不能写成读失败。
     balanceLoading: hostState.balanceLoading || hostState.phase === 'restoring',
-    unreadCount: 0,
+    unreadCount: messages.snapshot?.unreadCount ?? 0,
   }
   const notice: SidebarNotice | undefined = hostState.restoringMessage === null
     ? undefined
@@ -460,6 +464,7 @@ export function HostApp(props: HostAppProps) {
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
+      messagesRef={messagesRef}
       onBack={trail.current === 'conversation' || trail.current === 'teamwork' || activePage?.insideApp ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
@@ -471,14 +476,15 @@ export function HostApp(props: HostAppProps) {
         notice,
         agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
         agentsHighlighted: upgradeNotice,
-        openPanel: panel === 'account' || panel === 'switch-account' ? 'account' : undefined,
+        openPanel: panel === 'account' || panel === 'switch-account' ? 'account' : panel === 'messages' ? 'messages' : undefined,
         onNavigate: (id) => openPage(id, 'sidebar'),
         onBrand: () => openPage('home', 'sidebar'),
         onSearch: () => setPanel('search'),
         onRecharge: () => openPage('recharge', 'sidebar'),
         onReloadBalance: reloadBalance,
         onOpenAccount: () => setPanel('account'),
-        onOpenMessages: () => openPage('messages', 'sidebar'),
+        // 一条都没有时小面板是空的，直接去消息中心看“暂无消息”。
+        onOpenMessages: () => messages.snapshot?.items.length ? setPanel('messages') : openPage('messages', 'sidebar'),
       }}
       overlays={(
         <>
@@ -527,6 +533,19 @@ export function HostApp(props: HostAppProps) {
                 onRestartApp={restartApp}
               />
             </Popover>
+          )}
+          {panel === 'messages' && domains && (
+            <MessagesPopover
+              anchor={messagesRef}
+              fromSidebar={activePage?.insideApp || readNarrow() ? 'collapsed' : 'expanded'}
+              domains={domains}
+              snapshot={messages.snapshot}
+              canRecharge={openFeatures.has('recharge')}
+              showToast={showToast}
+              navigate={(id) => openPage(id, 'sidebar')}
+              openConversation={openConversation}
+              onClose={() => setPanel(null)}
+            />
           )}
           {panel === 'search' && (
             <SearchDialog

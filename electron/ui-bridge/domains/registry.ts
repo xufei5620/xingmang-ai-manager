@@ -34,6 +34,8 @@ export { taskRollbackDomain as taskRollback } from './task-rollback'
 
 // 公告和通知（announcements）
 export { announcementsDomain as announcements } from './announcements'
+// 消息中心（messages）
+export { messagesDomain as messages } from './messages'
 
 // 用量（usage）
 export { usageDomain as usage } from './usage'
