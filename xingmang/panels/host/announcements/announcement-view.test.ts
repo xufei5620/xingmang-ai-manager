@@ -21,10 +21,10 @@ describe('announcement view', () => {
   })
 
   it('offers recharge only for a recharge promo while the page is open', () => {
-    expect(buildAnnouncementView(detail('recharge'), 'default.webp', true)).toMatchObject({ opensRecharge: true, dialog: { actionLabel: '去充值', imageUrl: 'default.webp' } })
+    expect(buildAnnouncementView(detail('recharge'), 'default.webp', true)).toMatchObject({ opensRecharge: true, dialog: { actionLabel: '去充值', imageUrl: 'default.webp', imageTitle: splitAnnouncementTitle(detail('recharge').announcement.title)[0] } })
     expect(buildAnnouncementView(detail('recharge'), 'default.webp', false)).toMatchObject({ opensRecharge: false, dialog: { actionLabel: '知道了' } })
     expect(buildAnnouncementView(detail('announcement', { url: 'data:image/png;base64,AA', title: '海报' }), 'default.webp', true).dialog)
-      .toMatchObject({ actionLabel: '知道了', imageUrl: 'data:image/png;base64,AA', imageTitle: '海报', sections: [{ title: '', text: '正文' }] })
+      .toMatchObject({ actionLabel: '知道了', imageUrl: 'data:image/png;base64,AA', imageTitle: '', sections: [{ title: '', text: '正文' }] })
   })
 
   it('leaves out a date it cannot read', () => {

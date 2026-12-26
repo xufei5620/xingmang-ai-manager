@@ -44,14 +44,16 @@ export interface AnnouncementView {
 export function buildAnnouncementView(detail: AnnouncementDetail, fallbackImageUrl: string, canRecharge: boolean): AnnouncementView {
   const { announcement, sections, image } = detail
   const opensRecharge = announcement.kind === 'recharge' && canRecharge
+  const title = splitAnnouncementTitle(announcement.title)
   return {
     opensRecharge,
     dialog: {
       dateLabel: formatAnnouncementDate(announcement.publishedAt),
-      title: splitAnnouncementTitle(announcement.title),
+      title,
       sections: sections.map(({ title, text }) => ({ title: title ?? '', text })),
       imageUrl: image?.url ?? fallbackImageUrl,
-      imageTitle: image?.title ?? '',
+      // 通用图上写标题的第一行，整句会超出图；公告自带的图本来就有字，不再盖一层。
+      imageTitle: image ? '' : title[0] ?? '',
       actionLabel: opensRecharge ? '去充值' : '知道了',
     },
   }
