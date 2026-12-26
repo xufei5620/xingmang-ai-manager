@@ -53,9 +53,6 @@ export interface BillingAdapterOptions extends BillingReadObservers {
   }
 }
 
-/** 看套餐是不是这次买的时，允许客户电脑的时钟快这么多。 */
-const purchaseClockSkewMs = 2 * 60 * 1_000
-
 /** 服务明确回了话、说没办成的，才算没扣钱。断网、超时、服务出错、回话看不懂的都说不准。 */
 function isPurchaseRefused(error: unknown): boolean {
   if (error instanceof BillingRejection || error instanceof NewApiAuthenticationError) return true
@@ -232,9 +229,11 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
 
   const payments = options.payments && createBillingPayments({
     ...options.payments, scope,
-    hasBalancePurchase: async (_lease, { planId, createdAt }) => {
+    hasBalancePurchase: async (_lease, { planId, latestSubscriptionId }) => {
+      // 不知道买之前有哪些，就分不出哪条是这次买的，不猜。
+      if (latestSubscriptionId === undefined) return false
       const { allSubscriptions } = await client.getSubscriptionSelf()
-      return allSubscriptions.some(item => item.planId === planId && Date.parse(item.startedAt) >= Date.parse(createdAt) - purchaseClockSkewMs)
+      return allSubscriptions.some(item => item.planId === planId && item.id > latestSubscriptionId)
     },
     onPaid: lease => { if (scope.active(lease)) void run(() => refresh(lease, true, true), true) },
   })
@@ -467,7 +466,12 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         if (!result.purchased) rejectBilling('SERVER_ERROR')
       }
       if (payments) {
+        const latestSubscriptionId = await client.getSubscriptionSelf()
+          .then(({ allSubscriptions }) => Math.max(0, ...allSubscriptions.map(item => item.id)), () => undefined)
+        check(lease)
+        checkPlan(seen, plan)
         await payments.spendBalance(lease, {
+          ...(latestSubscriptionId === undefined ? {} : { latestSubscriptionId }),
           kind: 'subscription', payable: { amount: plan.priceAmount, currency: plan.currency },
           topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
         }, purchase, isPurchaseRefused)

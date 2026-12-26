@@ -23,6 +23,8 @@ export interface StoredPayment {
   expiresAt: string | null
   /** 客户看过、自己关掉的。重启以后不再弹出来，也不再拦着下新的。 */
   acknowledged: boolean
+  /** 只有用余额买套餐的有：买之前最新那条订阅的编号，一条都没有是 0。之后出现的才算这次买的。没读到就不带。 */
+  latestSubscriptionId?: number
 }
 
 export interface PaymentOwner {
@@ -57,10 +59,11 @@ export function parseStoredPayment(value: unknown): StoredPayment | null {
     || !nullable(value.expiresAt, date) || !nullable(value.topupAmount, amount) || !nullable(value.creditedUsd, amount)
     || !nullable(value.planId, item => Number.isSafeInteger(item)) || !nullable(value.planTitle, item => text(item, storedPlanTitleLength))
     || !nullable(value.payable, item => isRecord(item) && amount(item.amount) && text(item.currency, 16))) return null
-  const { tradeNo, kind, methodType, methodName, payable, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt } = value as unknown as StoredPayment
+  const { tradeNo, kind, methodType, methodName, payable, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt, latestSubscriptionId } = value as unknown as StoredPayment
   return {
     tradeNo, kind, methodType, methodName, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt,
     acknowledged: value.acknowledged === true,
+    ...(Number.isSafeInteger(latestSubscriptionId) ? { latestSubscriptionId } : {}),
     payable: payable && { amount: payable.amount, currency: payable.currency },
   }
 }

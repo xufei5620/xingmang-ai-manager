@@ -21,7 +21,7 @@ function isBalancePurchase({ tradeNo }: Pick<StoredPayment, 'tradeNo'>): boolean
 
 type Stage = 'waiting' | 'confirming' | 'crediting' | 'unconfirmed' | 'review' | 'success' | 'failed' | 'expired'
 export type PaymentDraft = Omit<StoredPayment, 'tradeNo' | 'createdAt' | 'expiresAt' | 'acknowledged'>
-interface Snapshot extends StoredPayment { stage: Stage; canReopen: boolean }
+interface Snapshot extends Omit<StoredPayment, 'latestSubscriptionId'> { stage: Stage; canReopen: boolean }
 type PaymentEvent = { type: 'payment-changed'; sessionRevision: number; payment: Snapshot | null }
 
 interface Tracked {
@@ -73,7 +73,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
 
   function snapshot({ payment, stage, reopen }: Tracked): Snapshot {
     const expired = payment.expiresAt !== null && Date.parse(payment.expiresAt) <= now()
-    return { ...payment, stage, canReopen: reopen !== null && payable(stage) && !expired }
+    const { latestSubscriptionId: _internal, ...shown } = payment
+    return { ...shown, stage, canReopen: reopen !== null && payable(stage) && !expired }
   }
   function emit() {
     const lease = scope.current()

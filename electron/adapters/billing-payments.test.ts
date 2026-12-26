@@ -389,14 +389,17 @@ describe('billing payments that are not simply unpaid', () => {
 
   it('finds out that the plan was opened after all', async () => {
     const f = await balanceFixture()
+    const row = (id: number, planId: number) => ({ id, planId, status: 'active', source: 'balance', amountTotal: 1, amountUsed: 0, startedAt: '2026-12-26T09:59:00.000Z', endsAt: '2027-01-26T10:00:00.000Z', nextResetAt: null })
+    // 一分钟前刚买过同一个套餐，那一条不能当成这次买成了。
+    f.client.getSubscriptionSelf.mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [row(7, 5)] })
     f.client.purchaseSubscriptionWithBalance.mockRejectedValueOnce(new NewApiNetworkError('timeout'))
     await f.buy()
     const current = await f.payments.getCurrent()
     if (!current.ok || !current.data) throw new Error('missing purchase')
-    const row = (planId: number, startedAtText: string) => ({ id: 1, planId, status: 'active', source: 'balance', amountTotal: 1, amountUsed: 0, startedAt: startedAtText, endsAt: '2027-01-26T10:00:00.000Z', nextResetAt: null })
-    f.client.getSubscriptionSelf.mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [row(5, '2026-12-01T10:00:00.000Z'), row(6, '2026-12-26T10:00:01.000Z')] })
+    expect(current.data).not.toHaveProperty('latestSubscriptionId')
+    f.client.getSubscriptionSelf.mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [row(7, 5), row(8, 6)] })
     expect(await f.payments.check({ tradeNo: current.data.tradeNo })).toMatchObject({ ok: true, data: { stage: 'review' } })
-    f.client.getSubscriptionSelf.mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [row(5, '2026-12-26T10:00:01.000Z')] })
+    f.client.getSubscriptionSelf.mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [row(7, 5), row(9, 5)] })
     expect(await f.payments.check({ tradeNo: current.data.tradeNo })).toMatchObject({ ok: true, data: { stage: 'success' } })
     expect(await f.store.read({ siteId: 'xm', userId: 3 })).toEqual([])
     f.adapter.dispose()
