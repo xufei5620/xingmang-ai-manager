@@ -1284,6 +1284,8 @@ test('the Windows job packages and exercises a hardened non-publishing build', (
   assert.ok(commands.includes('node scripts/verify-packaged-hardening.cjs release/win-unpacked'))
   assert.ok(commands.includes('node e2e/packaged-hardening-smoke.mjs "release/win-unpacked/星芒AI管理工具.exe"'))
   assert.ok(commands.includes('node e2e/asar-tamper-smoke.mjs release/win-unpacked'))
+  // Only the 1.0 package carries the speech recognizer, and only loading it shows it can be loaded.
+  assert.ok(commands.includes('node e2e/packaged-speech-engine-smoke.mjs release-1.0/win-unpacked'))
   assert.match(buildCommand, /XINGMANG_LOCAL_BUILD=1/)
   assert.match(buildCommand, /--win/)
   assert.match(buildCommand, /--x64/)

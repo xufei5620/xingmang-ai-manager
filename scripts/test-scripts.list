@@ -60,6 +60,7 @@ scripts/service-status-signature.test.cjs
 scripts/service-status.test.cjs
 scripts/stage-acceleration-bundle.test.cjs
 scripts/stage-image-upscale-runtime.test.cjs
+scripts/stage-speech-engine.test.cjs
 scripts/stash-renderer-sourcemaps.test.cjs
 scripts/third-party-notices.test.cjs
 scripts/update-feed-stats.test.cjs
