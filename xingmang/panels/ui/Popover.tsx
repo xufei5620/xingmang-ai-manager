@@ -44,11 +44,26 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
         size: { width, height: panel.current?.offsetHeight ?? 0 },
       }))
     }
-    place()
+    // 按钮自己没变大小，只是被旁边变长的字挤着挪了位置，ResizeObserver 不会响（字体晚一步读完就是这样）。
+    // 所以菜单开着的时候每帧看一眼按钮在哪，挪了才重新摆。
+    let seen = ''
+    let frame = 0
+    function follow() {
+      if (!trigger) return
+      const { left, top, bottom } = trigger.getBoundingClientRect()
+      const now = `${left},${top},${bottom}`
+      if (now !== seen) place()
+      seen = now
+      frame = requestAnimationFrame(follow)
+    }
+    follow()
     const observer = new ResizeObserver(place)
     observer.observe(root)
     if (panel.current) observer.observe(panel.current)
-    return () => observer.disconnect()
+    return () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+    }
   }, [anchor, boundary, fromSidebar, overlayRoot, width])
 
   useLayoutEffect(() => {
