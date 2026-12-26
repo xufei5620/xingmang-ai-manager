@@ -37,7 +37,7 @@ li.history-row:hover { background: var(--fill); }
 .history-time { width: 78px; flex: none; text-align: right; padding-right: 4px; font-size: 14px; color: var(--ink-3); white-space: nowrap; transition: opacity .14s; }
 .history-row > .history-more { position: absolute; right: 14px; top: 50%; margin-top: -17px; opacity: 0; transition: opacity .14s; }
 .history-row:is(:hover, :focus-within) > .history-more, .history-more[aria-expanded='true'] { opacity: 1; }
-.history-row:is(:hover, :focus-within):has(> .history-more) .history-time { opacity: 0; }
+.history-row:is(:hover, :focus-within):has(> .history-more) .history-time, .history-row:has(> .history-more[aria-expanded='true']) .history-time { opacity: 0; }
 .history-rename { position: relative; display: block; width: 100%; height: 30px; margin: -3px 0 -4px -9px; padding: 0 8px; border-radius: 8px; font-weight: 600; background: var(--card); box-shadow: 0 0 0 2px #3a78d0; outline: 0; }
 .history-remove { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 6px; }
 .history-remove:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
