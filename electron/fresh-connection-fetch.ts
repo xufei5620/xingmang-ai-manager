@@ -21,6 +21,10 @@
  * "create key" is just as wrong, and a new charged endpoint is covered without
  * anyone having to remember this file. The price is one connection setup per
  * write. Nothing here resends anything.
+ *
+ * A new connection is not enough over HTTP/2 or QUIC, where Chromium also
+ * resends after a failed PING or a protocol error. main.ts turns both off for
+ * the whole process, because neither can be turned off per session.
  */
 import { raceAbort } from './bounded-response'
 

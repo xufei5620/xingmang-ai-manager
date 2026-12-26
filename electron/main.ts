@@ -923,8 +923,11 @@ const linuxImeSwitches = process.platform === 'linux'
   : []
 for (const imeSwitch of linuxImeSwitches) app.commandLine.appendSwitch(imeSwitch.name, imeSwitch.value)
 // QUIC 断了 Chromium 会自己换成 TCP 再发一次，新建的连接也一样，会扣费的请求可能扣两次
-// （fresh-connection-fetch.ts）。这条没有按会话关的办法，只能整个不用，一律走 HTTP/2 或 HTTP/1.1。
+// （fresh-connection-fetch.ts）。HTTP/2 上传很慢、服务器一直没出声时也一样（A41-1）。这两条都没有按会话或按请求
+// 关的办法，只能整个不用，一律走 HTTP/1.1。代价是同一个会话对同一台主机最多同时六条连接；会扣费的请求各走
+// 各的会话，不占这六条。
 app.commandLine.appendSwitch('disable-quic')
+app.commandLine.appendSwitch('disable-http2')
 // 窗口没响应时要问得出界面卡在哪（collectJavaScriptCallStack）：Chromium 这项要在 ready 之前打开，页面还要
 // 带 Document-Policy 头（app-protocol.ts）。只是让这一个接口能用，页面能做的事不变。已经有人给了
 // --enable-features 就接在后面，不把人家的冲掉。
