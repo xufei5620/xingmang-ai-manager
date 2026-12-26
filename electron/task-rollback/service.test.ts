@@ -207,6 +207,35 @@ describe('keeping the original before a write', () => {
     expect([read('a.txt'), read('b.txt')]).toEqual(['123456', '123456'])
   })
 
+  it('asks before it writes over what somebody changed since the last checked write', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI 第一次')
+    const input = { taskId, path: at('a.txt'), kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    write('a.txt', '客户改过')
+    const asked = await service.recorder.prepareWrite(input)
+    expect(asked).toMatchObject({ ok: false, reason: 'edited-since', currentVersion: expect.any(String) })
+    if (asked.ok) throw new Error('not asked')
+    // 点头以后又改了一次，那次点头不算。
+    write('a.txt', '客户又改了一次')
+    expect(await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: asked.currentVersion })).toMatchObject({ ok: false, reason: 'edited-since' })
+    write('a.txt', '客户改过')
+    const allowed = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: asked.currentVersion })
+    if (!allowed.ok) throw new Error('not allowed')
+    write('a.txt', 'AI 第二次')
+    await service.recorder.settleWrite(taskId, allowed.changeId)
+    // 自己刚写的、改回原样的、已经删掉的，都没有东西会丢，不问。
+    for (const content of ['AI 第二次', '原文', null]) {
+      if (content === null) fs.rmSync(at('a.txt'))
+      else write('a.txt', content)
+      const again = await service.recorder.prepareWrite(input)
+      expect(again).toMatchObject({ ok: true })
+      write('a.txt', 'AI 又写')
+      if (again.ok) await service.recorder.settleWrite(taskId, again.changeId)
+    }
+  })
+
   it('forgets writes that never happened', async () => {
     write('a.txt', 'x')
     const service = create()

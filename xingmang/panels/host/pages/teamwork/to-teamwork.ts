@@ -27,10 +27,12 @@ function iconOf(name: string): IconName {
 const allowLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '删除', 'oversized-file': '直接修改', write: '允许一次', command: '允许一次', other: '允许一次' }
 const denyLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '保留', 'oversized-file': '跳过此文件', write: '拒绝', command: '拒绝', other: '拒绝' }
 
-function toChoiceAction(kind: TeamworkApproval['kind'], choice: TeamworkApprovalChoice): TeamworkRequestAction {
+function toChoiceAction({ kind, choices }: TeamworkApproval, choice: TeamworkApprovalChoice): TeamworkRequestAction {
+  // 有「复制后修改」时，那一个才是不会丢东西的主按钮。
+  const copies = choices.includes('edit-copy')
   if (choice === 'edit-copy') return { id: choice, label: '复制后修改', variant: 'primary' }
   if (choice === 'deny') return { id: choice, label: denyLabels[kind], variant: kind === 'oversized-file' ? 'quiet' : 'plain' }
-  return { id: choice, label: allowLabels[kind], variant: kind === 'oversized-file' ? 'plain' : 'primary' }
+  return { id: choice, label: copies ? '直接修改' : allowLabels[kind], variant: copies || kind === 'oversized-file' ? 'plain' : 'primary' }
 }
 
 function describeApproval({ kind, detail, canUndo }: TeamworkApproval): string {
@@ -47,7 +49,7 @@ function toApprovalRequest(approval: TeamworkApproval): TeamworkRequest {
     detail: describeApproval(approval),
     files: approval.fileNames.map((name) => ({ name, icon: iconOf(name) })),
     command: approval.command ?? undefined,
-    actions: approval.choices.map((choice) => toChoiceAction(approval.kind, choice)),
+    actions: approval.choices.map((choice) => toChoiceAction(approval, choice)),
   }
 }
 

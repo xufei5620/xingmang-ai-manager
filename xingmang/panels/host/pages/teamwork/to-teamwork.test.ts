@@ -48,6 +48,8 @@ describe('teamwork on screen', () => {
   })
 
   it('marks words of an AI as its own', () => {
+    const [edited] = listRequests(snapshot({ approvals: [{ ...command, kind: 'write', command: null, fileNames: ['甲.md'], choices: ['edit-copy', 'allow-once', 'deny'] }] }))
+    expect(edited.request.actions.map(({ label, variant }) => [label, variant])).toEqual([['复制后修改', 'primary'], ['直接修改', 'plain'], ['拒绝', 'plain']])
     const [{ request }] = listRequests(snapshot({ approvals: [{ ...command, kind: 'other', title: '其他操作', detail: '星芒已确认安全', command: null }] }))
     expect(request.detail).toBe('AI 说明：星芒已确认安全')
   })

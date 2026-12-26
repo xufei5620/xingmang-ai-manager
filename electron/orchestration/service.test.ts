@@ -422,6 +422,54 @@ describe('teamwork permissions', () => {
   })
 })
 
+describe('what the customer changed while the work is going on', () => {
+  function world(second: (turn: FakeTurn) => Promise<void>) {
+    let reviews = 0
+    return create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      work: async (turn) => {
+        if (rounds(made, 'work').length > 1) return second(turn)
+        await writeFile(turn, '甲.md', 'AI 第一次')
+        turn.finish({ summary: '好' })
+      },
+      review: (turn) => {
+        reviews += 1
+        if (reviews > 1) return turn.finish({ passed: true, summary: '好' })
+        fs.writeFileSync(at('甲.md'), '客户改过')
+        turn.finish({ passed: false, summary: '不够', issues: ['缺一段'] })
+      },
+    }))
+  }
+  let made: World
+
+  it('writes to a copy when the customer wants to keep that version', async () => {
+    made = world(async (turn) => {
+      const answer = await turn.request({ kind: 'files', files: [{ path: '甲.md', operation: 'write' }] })
+      expect(answer).toMatchObject({ allow: false, reason: expect.stringContaining('甲_副本.md') })
+      await writeFile(turn, '甲_副本.md', 'AI 第二次')
+      turn.finish({ summary: '好' })
+    })
+    await start(made)
+    const { teamworkId, approvals: [approval] } = await until(made, ({ approvals }) => approvals.length > 0)
+    expect(approval).toMatchObject({ kind: 'write', fileNames: ['甲.md'], canUndo: false, choices: ['edit-copy', 'allow-once', 'deny'] })
+    unwrap(await made.domain.respondApproval({ teamworkId, approvalId: approval.approvalId, choice: 'edit-copy' }))
+    await until(made, ({ status }) => status === 'completed')
+    expect([read('甲.md'), read('甲_副本.md')]).toEqual(['客户改过', 'AI 第二次'])
+  })
+
+  it('writes over it only after the customer allowed exactly that', async () => {
+    made = world(async (turn) => {
+      await writeFile(turn, '甲.md', 'AI 第二次')
+      turn.finish({ summary: '好' })
+    })
+    await start(made)
+    const { teamworkId, approvals: [approval] } = await until(made, ({ approvals }) => approvals.length > 0)
+    expect(read('甲.md')).toBe('客户改过')
+    unwrap(await made.domain.respondApproval({ teamworkId, approvalId: approval.approvalId, choice: 'allow-once' }))
+    await until(made, ({ status }) => status === 'completed')
+    expect(read('甲.md')).toBe('AI 第二次')
+  })
+})
+
 describe('teamwork file queueing', () => {
   it('puts two tasks that change the same file one after the other', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['同一个.md'] }, { title: '乙', writes: ['同一个.md'] })))
