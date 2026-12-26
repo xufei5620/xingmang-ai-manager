@@ -234,7 +234,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     const unresolved = uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
       && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase))
     if ([...live.values()].some(({ operationId }) => operations.has(operationId))) {
-      throw new CanvasFailure('PREVIOUS_UNRESOLVED', '这张还在做，做完再试。')
+      throw new CanvasFailure('STILL_RUNNING', '这张还在做，做完再试。')
     }
     if (unresolved && !startNew) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
     const stored: StoredTurn = {

@@ -27,6 +27,8 @@ export type CanvasErrorCode =
   | 'MODEL_UNAVAILABLE'
   /** 上一次的结果还没核对清楚。客户确定要新做一次时，带 `startNew: true` 再发。 */
   | 'PREVIOUS_UNRESOLVED'
+  /** 同一张还在做，这一次没有发。等它做完再点，带 `startNew` 也一样。 */
+  | 'STILL_RUNNING'
   | 'PICTURE_UNSUPPORTED'
   /** 客户自己关掉了选文件的窗口，不用提示。 */
   | 'CANCELLED'
@@ -217,7 +219,7 @@ export interface CanvasOutput {
   readonly outputId: string
   readonly status: CanvasOutputStatus
   readonly assetId?: string
-  /** 只有 `failed`、`rejected` 写。 */
+  /** 只有 `failed`、`rejected`、`insufficient-balance` 写。 */
   readonly charge?: CanvasChargeState
   /** 给客户看的一句话：为什么没成、接着怎么办。 */
   readonly customerMessage?: string

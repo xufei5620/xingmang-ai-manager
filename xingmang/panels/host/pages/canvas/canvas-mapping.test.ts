@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
 import { startHistory } from '../../../pages/canvas/board/board-history'
-import type { BoardDocument } from '../../../pages/canvas/board/board-model'
 import { sampleOptions } from './canvas-api.test-support'
 import {
-  createBoardPainter, describeDay, latestKitOutputs, limitBoardTexts, listVersions, maximumBoardText, pendingEdits, resolveChoice, settleSelections, toCanvasEntries, toGenerationOutput, toGenerationTurns, toNodeResult, toStoredDocument,
+  createBoardPainter, describeDay, latestKitOutputs, listVersions, pendingEdits, resolveChoice, settleSelections, toCanvasEntries, toClassicBoards, toGenerationOutput, toGenerationTurns, toNodeResult,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
@@ -15,26 +14,12 @@ function turn(turnId: string, change: Partial<CanvasTurn> = {}): CanvasTurn {
 }
 
 describe('canvas mapping', () => {
-  it('stores only what the main process knows', () => {
-    const document: BoardDocument = {
-      nodes: [{ id: 'a', kind: 'image', title: '图片', x: 0, y: 0, width: 240, height: 180, assetId: 'x', previewUrl: 'data:image/png;base64,AA', mediaUrl: 'data:', charge: 'unknown', state: 'failed', groupId: undefined }],
-      edges: [],
-    }
-    expect(toStoredDocument(document).nodes).toStrictEqual([{ id: 'a', kind: 'image', title: '图片', x: 0, y: 0, width: 240, height: 180, assetId: 'x', state: 'failed' }])
-  })
-
-  it('cuts a text that is too long to be stored and leaves the rest alone', () => {
-    const node = { id: 'a', kind: 'text' as const, title: '文字', x: 0, y: 0, width: 200, height: 80, text: '短' }
-    const short: BoardDocument = { nodes: [node], edges: [] }
-    expect(limitBoardTexts(short)).toBe(short)
-    expect(limitBoardTexts({ nodes: [node, { ...node, id: 'b', text: 'x'.repeat(maximumBoardText + 5) }], edges: [] }).nodes.map(({ text }) => text?.length)).toEqual([1, maximumBoardText])
-  })
-
   it('never claims something was not charged unless the main process said so', () => {
     const output = (change: Partial<CanvasOutput>): CanvasOutput => ({ outputId: 'o', status: 'failed', ...change })
     expect(toNodeResult(output({}))).toEqual({ state: 'failed', charge: 'unknown' })
     expect(toNodeResult(output({ charge: 'not-charged' }))).toEqual({ state: 'failed', charge: 'not-charged' })
     expect(toNodeResult(output({ status: 'insufficient-balance' }))).toEqual({ state: 'failed', charge: 'unknown' })
+    expect(toNodeResult(output({ status: 'insufficient-balance', charge: 'not-charged' }))).toEqual({ state: 'failed', charge: 'not-charged' })
     expect(toNodeResult(output({ status: 'unsaved' })).state).toBe('unconfirmed')
     const picture = () => undefined
     expect(toGenerationOutput(output({ customerMessage: '没有做出来。' }), picture)).toEqual({ id: 'o', status: 'failed', charge: 'unknown', message: '没有做出来' })
@@ -56,16 +41,21 @@ describe('canvas mapping', () => {
     expect(describeDay(new Date(2025, 4, 3).toISOString(), now)).toBe('2025 年 5 月 3 日')
   })
 
-  it('lists old boards last, without the ones already copied, and loads only the covers on screen', () => {
+  it('loads only the covers on screen', () => {
     const picture = vi.fn((assetId: string | undefined) => assetId)
     const project = { createdAt: now.toISOString(), updatedAt: now.toISOString(), nodeCount: 1 }
     const entries = toCanvasEntries(
       [{ ...project, projectId: 'a', name: '甲', coverAssetId: 'x' }, { ...project, projectId: 'b', name: '乙', coverAssetId: 'y' }],
-      [{ classicId: '1', name: '旧甲', updatedAt: now.toISOString(), nodeCount: 1 }, { classicId: '2', name: '旧乙', updatedAt: now.toISOString(), nodeCount: 1, importedProjectId: 'a' }],
       picture, now, 1,
     )
-    expect(entries.map(({ id, coverUrl }) => [id, coverUrl])).toEqual([['a', 'x'], ['b', undefined], ['classic:1', undefined]])
+    expect(entries.map(({ id, coverUrl }) => [id, coverUrl])).toEqual([['a', 'x'], ['b', undefined]])
     expect(picture).toHaveBeenCalledOnce()
+  })
+
+  it('offers only the old boards that were not copied yet', () => {
+    const old = { updatedAt: new Date(2026, 10, 3).toISOString(), nodeCount: 18 }
+    expect(toClassicBoards([{ ...old, classicId: '1', name: '旧甲' }, { ...old, classicId: '2', name: '旧乙', importedProjectId: 'a' }], now))
+      .toEqual([{ id: '1', name: '旧甲', nodeCount: 18, editedLabel: '11 月 3 日' }])
   })
 
   it('keeps a choice that is still offered and otherwise starts with one picture', () => {

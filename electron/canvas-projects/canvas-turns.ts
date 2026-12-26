@@ -116,13 +116,18 @@ export const outputMessages = {
 
 export type LiveState = { readonly status: 'queued'; readonly ahead: number } | { readonly status: 'running' }
 
+/** 没发出去，或者账单上查实是零。 */
+function isProvenFree({ phase }: GenerationRequest): boolean {
+  return phase === 'not_submitted' || phase === 'failed_confirmed_zero' || phase === 'failed_refunded_zero'
+}
+
 /** 一张图现在什么样：先看手上正在做的，再看 generation-desk 记的，最后才是自己记的那句话。 */
 export function describeOutput(
   stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean,
 ): CanvasOutput {
   const base = { outputId: stored.outputId, ...(stored.kitItem ? { kitItem: stored.kitItem } : {}) }
   if (live) return { ...base, ...live }
-  if (stored.ending === 'insufficient-balance') return { ...base, status: 'insufficient-balance' }
+  if (stored.ending === 'insufficient-balance') return { ...base, status: 'insufficient-balance', charge: request && isProvenFree(request) ? 'not-charged' : 'unknown' }
   if (!request) {
     // 记录里本来该有、却没读出来：不敢说没扣费。
     if (uncertain && !stored.settled) return { ...base, status: 'unconfirmed', customerMessage: outputMessages.unconfirmed }
@@ -144,7 +149,7 @@ export function describeOutput(
     case 'failed_confirmed_zero':
     case 'failed_refunded_zero': return {
       ...base, status: stored.ending === 'rejected' ? 'rejected' : 'failed',
-      charge: request.phase === 'failed_unverified' ? 'unknown' : 'not-charged',
+      charge: isProvenFree(request) ? 'not-charged' : 'unknown',
       customerMessage: stored.message ?? outputMessages.failed,
     }
   }

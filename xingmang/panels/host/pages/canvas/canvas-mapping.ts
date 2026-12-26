@@ -1,12 +1,12 @@
 import type {
-  CanvasAssetSummary, CanvasBoardDocument, CanvasBoardNode, CanvasClassicProjectSummary, CanvasDomainService, CanvasGenerationChoice, CanvasKitItemId, CanvasOutput, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn,
+  CanvasAssetSummary, CanvasBoardDocument, CanvasClassicProjectSummary, CanvasDomainService, CanvasGenerationChoice, CanvasKitItemId, CanvasOutput, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardDocument, BoardNode, Point } from '../../../pages/canvas/board/board-model'
 import type { BoardHistory, NodeResult } from '../../../pages/canvas/board/board-history'
 import { findModel, findProvider, ratiosFor, settleGeneration } from '../../../pages/canvas/generation-options'
 import type {
-  CanvasAsset, CanvasEntry, CanvasTemplate, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, ImageVersion, KitItem,
+  CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, ImageVersion, KitItem,
 } from '../../../pages/canvas/types'
 import type { UiDomainApi } from '../../bridge'
 
@@ -17,9 +17,6 @@ export type PictureUrl = (assetId: string | undefined, size?: 'thumbnail' | 'pre
 
 /** 图还没取回来的时候先垫一张透明的，不出现破图标。 */
 export const blankPicture = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='
-/** 主进程一段文字最多收这么长（canvas-document.ts 的 maximumCanvasNodeText）。 */
-export const maximumBoardText = 20_000
-export const classicPrefix = 'classic:'
 
 type Failure = { readonly ok: false; readonly error: { readonly code: string; readonly customerMessage: string } }
 
@@ -45,40 +42,22 @@ function clockOf(date: Date): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
-/** 新画布在前。旧版画布里还没抄过来的排在最后，点开时抄一份。`covers` 是前几个要配封面。 */
-export function toCanvasEntries(
-  projects: readonly CanvasProjectSummary[], classic: readonly CanvasClassicProjectSummary[], picture: PictureUrl, now: Date, covers = projects.length,
-): CanvasEntry[] {
-  return [
-    ...projects.map(({ projectId, name, updatedAt, coverAssetId, problem }, index): CanvasEntry => {
-      const cover = index < covers ? picture(coverAssetId) : undefined
-      return { id: projectId, name, editedLabel: describeDay(updatedAt, now), thumbnailUrl: cover, coverUrl: cover, problem }
-    }),
-    ...classic.filter(({ importedProjectId }) => importedProjectId === undefined)
-      .map(({ classicId, name }): CanvasEntry => ({ id: `${classicPrefix}${classicId}`, name, editedLabel: '旧版画布，点开后复制一份' })),
-  ]
+/** `covers` 是前几个要配封面。 */
+export function toCanvasEntries(projects: readonly CanvasProjectSummary[], picture: PictureUrl, now: Date, covers = projects.length): CanvasEntry[] {
+  return projects.map(({ projectId, name, updatedAt, coverAssetId, problem }, index) => {
+    const cover = index < covers ? picture(coverAssetId) : undefined
+    return { id: projectId, name, editedLabel: describeDay(updatedAt, now), thumbnailUrl: cover, coverUrl: cover, problem }
+  })
+}
+
+/** 旧版画布里还没抄过来的。抄过的那份删掉以后会再列出来。 */
+export function toClassicBoards(classic: readonly CanvasClassicProjectSummary[], now: Date): ClassicBoard[] {
+  return classic.filter(({ importedProjectId }) => importedProjectId === undefined)
+    .map(({ classicId, name, updatedAt, nodeCount }) => ({ id: classicId, name, nodeCount, editedLabel: describeDay(updatedAt, now) }))
 }
 
 export function toBoardDocument({ nodes, edges }: CanvasBoardDocument): BoardDocument {
   return { nodes: nodes.map((node) => ({ ...node })), edges: edges.map((edge) => ({ ...edge })) }
-}
-
-/** 存盘的那一份：只带主进程认得的字段，图片地址、扣费情况不存。 */
-export function toStoredDocument({ nodes, edges }: BoardDocument): CanvasBoardDocument {
-  return {
-    nodes: nodes.map(({ id, kind, title, x, y, width, height, text, assetId, durationLabel, groupId, state, operationId }): CanvasBoardNode => ({
-      id, kind, title: title.slice(0, 200), x, y, width, height,
-      ...(text === undefined ? {} : { text }), ...(assetId === undefined ? {} : { assetId }), ...(durationLabel ? { durationLabel } : {}),
-      ...(groupId === undefined ? {} : { groupId }), ...(state === undefined ? {} : { state }), ...(operationId === undefined ? {} : { operationId }),
-    })),
-    edges: edges.map(({ id, from, to }) => ({ id, from, to })),
-  }
-}
-
-/** 一段文字超过能存的长度就截短，返回同一份表示没有动。 */
-export function limitBoardTexts(document: BoardDocument): BoardDocument {
-  if (document.nodes.every(({ text }) => (text?.length ?? 0) <= maximumBoardText)) return document
-  return { ...document, nodes: document.nodes.map((node) => (node.text?.length ?? 0) <= maximumBoardText ? node : { ...node, text: node.text?.slice(0, maximumBoardText) }) }
 }
 
 /**

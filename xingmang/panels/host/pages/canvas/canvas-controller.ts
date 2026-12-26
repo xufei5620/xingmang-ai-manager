@@ -8,11 +8,11 @@ import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection
 import type { ToastMessage } from '../../../ui/Toast'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
-  ask, besideContent, classicPrefix, createBoardPainter, findOutput, latestKitOutputs, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureUrl,
+  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureUrl,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
-const pageSize = 200
+const pageSize = 60
 const maximumListed = 1_000
 const maximumReferences = 4
 const maximumPictureBytes = 64 * 1024 * 1024
@@ -45,15 +45,21 @@ export interface CanvasViewState {
   readonly online: boolean
   readonly projects: readonly CanvasProjectSummary[]
   readonly classic: readonly CanvasClassicProjectSummary[]
+  /** 正在抄的那一张旧画布。 */
+  readonly importingClassicId?: string
   readonly board?: BoardSnapshot
   readonly options: CanvasGenerationOptions
   readonly selections: CanvasSelections
   /** 正在登记一次会扣费的生成，这时再点不算。 */
   readonly submitting: boolean
+  /** 上一次的结果还没查清又点了生成：先问客户要不要再花一次钱。 */
+  readonly unresolved: boolean
   readonly turns: Readonly<Record<TurnPlace, readonly CanvasTurn[]>>
   readonly prompt: string
   readonly references: readonly CanvasAssetSummary[]
   readonly assets: readonly CanvasAssetSummary[]
+  /** 后面还有，写着从哪一张接着读。 */
+  readonly assetsCursor?: string
   readonly openAssetId?: string
   readonly edit: EditState
   readonly kit: KitPictures
@@ -70,7 +76,7 @@ const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false 
 
 function startState(): CanvasViewState {
   return {
-    section: 'all', online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false,
+    section: 'all', online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false, unresolved: false,
     turns: { image: [], edit: [], kit: [] }, prompt: '', references: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [],
   }
 }
@@ -94,6 +100,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   let api: CanvasApi | undefined
   let session: BoardSession | undefined
   let opening = 0
+  let assetReads = 0
+  let readingMore = false
+  /** 客户点了「重新生成」才走的那一次。 */
+  let payAgain: (() => void) | undefined
   const sessions = new Map<string, BoardSession>()
   const listeners = new Set<() => void>()
   /** 改图没成要重做时，涂的位置只有这里还记着。 */
@@ -134,7 +144,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   const loadProjects = () => load((current) => current.listProjects(), (projects) => set({ projects }))
-  const loadClassic = () => load((current) => current.listClassicProjects(), (classic) => set({ classic }), true)
+  const loadClassic = async () => state.overview?.features.classicImport === true && load((current) => current.listClassicProjects(), (classic) => set({ classic }), true)
   const loadOptions = () => load((current) => current.getGenerationOptions(), (options) => set({ options, selections: settleSelections(options, state.options === noOptions ? undefined : state.selections) }), true)
   const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
 
@@ -151,7 +161,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     })
   }
 
+  /** 从头读。翻到过第几张就还读到那么多，客户正看着的那一页不会突然缩回去。 */
   async function loadAssets(): Promise<void> {
+    const ticket = assetReads += 1
+    const wanted = state.assets.length + (readingMore ? 1 : 0)
     const assets: CanvasAssetSummary[] = []
     let cursor: string | undefined
     do {
@@ -161,16 +174,29 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         assets.push(...page.assets)
         cursor = page.nextCursor
       })
-      if (!loaded) return
-    } while (cursor !== undefined && assets.length < maximumListed)
-    set({ assets })
+      if (!loaded || ticket !== assetReads) return
+    } while (cursor !== undefined && assets.length < wanted)
+    set({ assets, assetsCursor: assets.length < maximumListed ? cursor : undefined })
+  }
+
+  async function loadMoreAssets(): Promise<void> {
+    const { assetsCursor: cursor } = state
+    if (cursor === undefined || readingMore) return
+    const ticket = assetReads += 1
+    readingMore = true
+    await load((current) => current.listAssets({ limit: pageSize, cursor }), (page) => {
+      if (ticket !== assetReads) return
+      const next = [...state.assets, ...page.assets]
+      set({ assets: next, assetsCursor: next.length < maximumListed ? page.nextCursor : undefined })
+    })
+    readingMore = false
   }
 
   async function start(fresh: boolean): Promise<void> {
     const result = await ask(() => requireApi().getOverview())
     if (!result.ok) return set({ problem: result.error.customerMessage })
     set({ overview: result.data, problem: undefined })
-    await Promise.all([loadProjects(), result.data.features.classicImport ? loadClassic() : undefined, result.data.features.image ? loadOptions() : undefined])
+    await Promise.all([loadProjects(), loadClassic(), result.data.features.image ? loadOptions() : undefined])
     if (fresh) await refreshTurns()
   }
 
@@ -186,7 +212,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   // ---- 会扣费的 ----
 
   /**
-   * 点一下只发一次：登记回来之前再点不算。上一次还没查清时不自己重发，让客户自己点「仍要重做」。
+   * 点一下只发一次：登记回来之前再点不算。上一次还没查清时不自己重发，弹窗问过客户才再发。
    * 每次真的要发都新取一个编号；接口没回应时不知道发没发，只叫客户先看结果。
    */
   async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false): Promise<void> {
@@ -196,12 +222,23 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     const result = await ask(() => run(current, { clientRequestId: crypto.randomUUID(), ...(startNew ? { startNew: true as const } : {}) }))
     set({ submitting: false })
     if (result.ok) return accept(result.data)
-    if (result.error.code === 'PREVIOUS_UNRESOLVED') return notify({ text: result.error.customerMessage, actionLabel: '仍要重做', onAction: () => void pay(run, accept, true) })
+    if (result.error.code === 'PREVIOUS_UNRESOLVED') {
+      payAgain = () => void pay(run, accept, true)
+      return set({ unresolved: true })
+    }
     if (result.error.code === 'NO_ANSWER') {
       notify({ text: '没有得到回应，可能已经提交。请先看看有没有出图，不要马上重做。' })
       return refreshTurns()
     }
     refuse(result.error)
+  }
+
+  /** 客户在弹窗里选好了。选「先不生成」、关掉弹窗都不发。 */
+  function answerUnresolved(startNew: boolean): void {
+    const again = payAgain
+    payAgain = undefined
+    set({ unresolved: false })
+    if (startNew) again?.()
   }
 
   function choose(task: 'image' | 'edit' | 'mask') {
@@ -240,7 +277,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         if (projectId && !sessions.has(projectId)) remember(projectId, created)
         set({ ...(session === created ? { board: created.read() } : {}), projects: withCover(state.projects, created.read()) })
       },
-      onTextCut: () => notify({ text: '一段文字最多 2 万字，后面的没有放进来。' }),
       pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),
     }, opened)
     if (opened) remember(opened.projectId, created)
@@ -259,7 +295,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   async function openBoard(id: string): Promise<boolean> {
-    if (id.startsWith(classicPrefix)) return importClassic(id.slice(classicPrefix.length))
     const known = sessions.get(id)
     if (known && known.read().saveProblem !== 'changed-elsewhere') {
       openSession(known)
@@ -278,16 +313,20 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     return opened && ticket === opening
   }
 
-  async function importClassic(classicId: string): Promise<boolean> {
+  async function importClassic(classicId: string): Promise<void> {
+    if (state.importingClassicId !== undefined) return
+    set({ importingClassicId: classicId })
     let projectId: string | undefined
     await load((current) => current.importClassicProject({ classicId }), ({ project, skippedNodes, missingAssets }) => {
       projectId = project.projectId
-      const left = [skippedNodes ? `${skippedNodes} 个旧格子新画布还没有` : '', missingAssets ? `${missingAssets} 张图没有找到` : ''].filter(Boolean).join('，')
-      notify({ text: left ? `已复制成新画布，${left}` : '已复制成新画布，旧的没有动' })
+      const left = [skippedNodes ? `${skippedNodes} 项新画布还不支持，没有带过来` : '', missingAssets ? `${missingAssets} 张图没有找到` : ''].filter(Boolean).join('，')
+      notify({ text: left ? `已导入，${left}` : '已导入，旧的没有改动' })
     })
-    if (!projectId) return false
+    set({ importingClassicId: undefined })
+    if (!projectId) return
     void loadClassic()
-    return openBoard(projectId)
+    // 导入要一会儿，客户已经去了别的页面就不把画面抢过来。
+    if (state.section === 'all') await openBoard(projectId)
   }
 
   /** 从别的页面送图过来：放到正开着的、或者最近一张画布上，都没有就新建。 */
@@ -338,6 +377,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   const board = {
     create: newBoard,
     open: (id: string) => void openBoard(id),
+    importClassic,
     update: (change: Parameters<BoardSession['update']>[0]) => session?.update(change),
     setPrompt: (prompt: string) => session?.setPrompt(prompt),
     async rename(name: string) {
@@ -365,20 +405,27 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     async remove() {
       const current = session
       if (!current) return
+      // 先存完再删，点「撤销」拿回来的才是全的。
+      if (current.isEmpty()) current.close()
+      else await current.save()
       const { projectId } = current.read()
       if (!projectId) {
-        current.close()
-        session = undefined
-        return set({ section: 'all', board: undefined })
+        if (session === current) session = undefined
+        set({ section: 'all', board: session?.read() })
+        // 一次都没存上，盘上没有它：东西还在手里，撤销就是重新打开。
+        if (!current.isEmpty()) notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => openSession(current) })
+        return
       }
-      // 先存完再删，点「撤销」拿回来的才是全的。
-      await current.flush()
       await load((latest) => latest.deleteProject({ projectId }), () => {
         current.close()
         sessions.delete(projectId)
         if (session === current) session = undefined
         set({ section: 'all', board: session?.read(), projects: state.projects.filter((project) => project.projectId !== projectId) })
-        notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void load((latest) => latest.restoreProject({ projectId }), () => void loadProjects()) })
+        void loadClassic()
+        notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void load((latest) => latest.restoreProject({ projectId }), () => {
+          void loadProjects()
+          void loadClassic()
+        }) })
       })
     },
     async generate({ prompt, linkedTexts, task, referenceAssetIds, targetId, fromIds, center }: BoardGenerateRequest) {
@@ -666,6 +713,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   const assets = {
     open: (openAssetId: string | undefined) => set({ openAssetId }),
     upload: () => importTo(() => undefined, true),
+    more: loadMoreAssets,
     addToBoard: (assetId: string) => addToBoard([assetId]),
     edit: (assetId: string) => editAsset(assetId),
     download: (assetId: string) => download([assetId]),
@@ -719,7 +767,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     // 点左栏的「新画布」会回到没存过的那一张。
     if (section === 'board' && !session) return newBoard()
     set({ section })
-    if (section === 'all') void loadProjects()
+    if (section === 'all') {
+      void loadProjects()
+      void loadClassic()
+    }
     if (section === 'image' || section === 'edit' || section === 'kit') void loadTurns(section)
     if (section === 'assets' || section === 'upscale') void loadAssets()
     if (section === 'templates') void loadTemplates()
@@ -755,6 +806,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       }
     },
     retry: () => void start(false),
+    answerUnresolved,
     setOnline: (online: boolean) => set({ online }),
     flush,
     open,

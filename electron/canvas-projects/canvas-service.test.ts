@@ -106,7 +106,7 @@ describe('canvas service: generating pictures', () => {
     fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '用户额度不足, 剩余额度: ＄0.00', code: 'insufficient_user_quota' } }, 403))
     await service.generateImages(draw())
     await fixture.idle(host)
-    expect(lastTurn(events).outputs[0].status).toBe('insufficient-balance')
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'insufficient-balance', charge: 'unknown' })
     fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: 'Your request was rejected by the safety system', code: 'moderation_blocked' } }, 400))
     await service.generateImages(draw())
     await fixture.idle(host)
@@ -124,6 +124,9 @@ describe('canvas service: generating pictures', () => {
     await service.generateImages(draw({ count: 4 }))
     const queued = dataOf(await service.generateImages(draw()))
     await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    for (const again of [{}, { startNew: true as const }]) {
+      expect(await service.generateImages(draw({ retryOutputId: queued.outputs[0].outputId, ...again }))).toMatchObject({ ok: false, error: { code: 'STILL_RUNNING' } })
+    }
     expect(dataOf(await service.stopTurn({ turnId: queued.turnId })).outputs[0].outputId).toBe(queued.outputs[0].outputId)
     await vi.waitFor(() => expect(lastTurn(events)).toMatchObject({ turnId: queued.turnId, outputs: [{ status: 'failed', charge: 'not-charged' }] }))
     gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
@@ -382,13 +385,15 @@ describe('canvas service: boards, templates and the classic canvas', () => {
     const { projectId, revision } = dataOf(await service.createProject({ name: '海报' }))
     const listChanges = () => events.filter(({ type }) => type === 'projects-changed').length
     expect(listChanges()).toBe(1)
-    dataOf(await service.saveProject({ projectId, baseRevision: revision, document: { nodes: [], edges: [] } }))
+    const kept = { ...document, nodes: [{ ...document.nodes[0], state: 'failed' as const }] }
+    dataOf(await service.saveProject({ projectId, baseRevision: revision, document: kept }))
     expect(listChanges()).toBe(1)
     dataOf(await service.renameProject({ projectId, name: '新海报' }))
     dataOf(await service.deleteProject({ projectId }))
     expect(dataOf(await service.listProjects())).toEqual([])
     dataOf(await service.restoreProject({ projectId }))
     expect(dataOf(await service.listProjects())).toMatchObject([{ projectId, name: '新海报' }])
+    expect(dataOf(await fixture.open().service.openProject({ projectId }))).toMatchObject({ name: '新海报', document: kept })
     expect(await service.openProject({ projectId: missing })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', retryable: false } })
   })
 

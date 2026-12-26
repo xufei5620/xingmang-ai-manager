@@ -6,6 +6,7 @@ import { EditImagePage } from '../../pages/canvas/EditImagePage'
 import { ImageGenerationPage } from '../../pages/canvas/GenerationPages'
 import { AllBoardsPage, AssetsPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
 import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
+import { UnresolvedDialog } from '../../pages/canvas/UnresolvedDialog'
 import { UpscalePage } from '../../pages/canvas/UpscalePage'
 import type { AssistantState, CanvasFeatures, EditableImage, EditBackground, GenerationOptions } from '../../pages/canvas/types'
 import { Button } from '../../ui/controls'
@@ -13,7 +14,7 @@ import { Icon } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
 import { createCanvasController, type CanvasController, type CanvasViewState } from './canvas/canvas-controller'
 import {
-  blankPicture, latestKitOutputs, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems,
+  blankPicture, latestKitOutputs, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toClassicBoards, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems,
 } from './canvas/canvas-mapping'
 import type {} from './canvas/domains'
 import { defineHostPage, type HostPageProps } from './define'
@@ -207,6 +208,7 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
           openId={state.openAssetId}
           onOpen={controller.assets.open}
           onUpload={() => void controller.assets.upload()}
+          onReachEnd={state.assetsCursor === undefined ? undefined : () => void controller.assets.more()}
           onAddToBoard={(id) => void controller.assets.addToBoard(id)}
           onEdit={controller.assets.edit}
           onDownload={(id) => void controller.assets.download(id)}
@@ -219,7 +221,14 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
     }
     // 视频、提示词库还没接，左栏里没有它们的入口。
     default:
-      return <AllBoardsPage boards={toCanvasEntries(state.projects, state.classic, picture, now)} onNew={controller.board.create} onOpen={controller.board.open} />
+      return (
+        <AllBoardsPage
+          boards={toCanvasEntries(state.projects, picture, now)}
+          classic={{ boards: toClassicBoards(state.classic, now), importingId: state.importingClassicId, onImport: (id) => void controller.board.importClassic(id) }}
+          onNew={controller.board.create}
+          onOpen={controller.board.open}
+        />
+      )
   }
 }
 
@@ -258,11 +267,12 @@ export function CanvasHostPage({ domains, signedIn, showToast, navigate }: HostP
       section={state.section}
       features={state.overview?.features ?? nothingReady}
       boardId={state.board?.projectId}
-      boards={toCanvasEntries(state.projects, state.classic, controller.picture, new Date(), state.section === 'all' ? undefined : 3)}
+      boards={toCanvasEntries(state.projects, controller.picture, new Date(), state.section === 'all' ? undefined : 3)}
       onOpen={controller.open}
       onOpenBoard={controller.board.open}
     >
       {content}
+      {state.unresolved && <UnresolvedDialog onCancel={() => controller.answerUnresolved(false)} onStartNew={() => controller.answerUnresolved(true)} />}
     </CanvasPage>
   )
 }

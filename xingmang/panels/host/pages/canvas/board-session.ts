@@ -1,8 +1,8 @@
 import type { CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
 import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
-import { emptyBoard, placePictures, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
-import { ask, findOperationNode, findOutput, limitBoardTexts, putTurn, toBoardDocument, toNodeResult, toStoredDocument, type CanvasApi } from './canvas-mapping'
+import { emptyBoard, placePictures, savedDocument, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
+import { ask, findOperationNode, findOutput, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
 
@@ -20,8 +20,6 @@ export interface BoardSessionOptions {
   /** 同一个人续期以后接口会换一份，每次都拿最新的。 */
   api(): CanvasApi
   changed(): void
-  /** 太长的文字截短了，要跟客户说一声。 */
-  onTextCut(): void
   pictureSize(assetId: string): Promise<{ readonly width: number; readonly height: number } | null>
 }
 
@@ -95,7 +93,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     if (!projectId) return null
     if (!dirty) return projectId
     dirty = false
-    const document = toStoredDocument(snapshot.history.present)
+    const document = savedDocument(snapshot.history.present)
     const saved = await ask(() => options.api().saveProject({ projectId, baseRevision: revision, document }))
     if (saved.ok) {
       revision = saved.data.revision
@@ -113,14 +111,12 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     return enqueue(writeOnce)
   }
 
-  function update(change: (history: BoardHistory) => BoardHistory): void {
-    const next = change(snapshot.history)
-    if (next === snapshot.history) return
-    const present = limitBoardTexts(next.present)
-    if (present !== next.present) options.onTextCut()
-    const edited = present !== snapshot.history.present
-    set({ history: present === next.present ? next : { ...next, present } })
-    if (edited) schedule()
+  function update(change: (history: BoardHistory) => BoardHistory, stored = true): void {
+    const history = change(snapshot.history)
+    if (history === snapshot.history) return
+    const edited = history.present !== snapshot.history.present
+    set({ history })
+    if (edited && stored) schedule()
   }
 
   /** 出来的图多半不是占位的那个形状，按图本来的比例改高，不裁掉一截。 */
@@ -133,8 +129,10 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   }
 
   function applyTo(node: BoardNode, result: NodeResult): void {
-    if (Object.entries(result).every(([key, value]) => node[key as keyof NodeResult] === value)) return
-    update((history) => applyResult(history, node.id, result))
+    const changed = (Object.keys(result) as (keyof NodeResult)[]).filter((key) => node[key] !== result[key])
+    if (changed.length === 0) return
+    // 扣没扣费不进画布文件，重新打开时从生成记录里补回来。光补它不算改过，不能只看了一眼就变成「刚刚编辑」。
+    update((history) => applyResult(history, node.id, result), changed.some((key) => key !== 'charge'))
     if (result.assetId !== undefined) void fitPicture(node.id, result.assetId)
   }
 
@@ -149,7 +147,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   return {
     read: () => snapshot,
     isEmpty: () => snapshot.projectId === undefined && snapshot.history.present.nodes.length === 0,
-    update,
+    update: (change) => update(change),
     setPrompt: (prompt) => set({ prompt }),
     async rename(name) {
       if (!await save()) return '没有存上，名字没有改，请稍后再试。'

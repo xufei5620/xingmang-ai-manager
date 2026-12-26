@@ -21,6 +21,7 @@ export function sampleAsset(assetId: string, change: Partial<CanvasAssetSummary>
 export function createFakeCanvas() {
   const listeners = new Set<(event: CanvasDomainEvent) => void>()
   const projects = new Map<string, { name: string; revision: number; updatedAt: string; document: CanvasBoardDocument }>()
+  const deleted = new Set<string>()
   const turns: CanvasTurn[] = []
   const assets: CanvasAssetSummary[] = []
   let count = 0
@@ -48,7 +49,7 @@ export function createFakeCanvas() {
     getOverview: vi.fn<CanvasDomainService['getOverview']>(async () => uiOk({
       features: { image: true, video: false, kit: true, upscale: true, cutout: true, prompts: false, templates: true, assistant: false, classicImport: true }, folderReady: true, maximumNodes: 500,
     })),
-    listProjects: vi.fn<CanvasDomainService['listProjects']>(async () => uiOk([...projects.keys()].map(summary))),
+    listProjects: vi.fn<CanvasDomainService['listProjects']>(async () => uiOk([...projects.keys()].filter((id) => !deleted.has(id)).map(summary))),
     createProject: vi.fn<CanvasDomainService['createProject']>(async ({ name = '画布 1' }) => {
       const projectId = addProject(name)
       return uiOk({ projectId, name, updatedAt: '2026-12-26T02:00:00.000Z', revision: 1, document: { nodes: [], edges: [] } })
@@ -69,11 +70,21 @@ export function createFakeCanvas() {
       return uiOk({ projectId, revision: project.revision + 1, updatedAt: project.updatedAt })
     }),
     duplicateProject: vi.fn<CanvasDomainService['duplicateProject']>(async ({ projectId }) => uiOk(summary(addProject(`${projects.get(projectId)!.name} 副本`, projects.get(projectId)!.document)))),
-    deleteProject: vi.fn<CanvasDomainService['deleteProject']>(async () => uiOk(null)),
-    restoreProject: vi.fn<CanvasDomainService['restoreProject']>(async ({ projectId }) => uiOk(summary(projectId))),
+    deleteProject: vi.fn<CanvasDomainService['deleteProject']>(async ({ projectId }) => {
+      deleted.add(projectId)
+      return uiOk(null)
+    }),
+    restoreProject: vi.fn<CanvasDomainService['restoreProject']>(async ({ projectId }) => {
+      deleted.delete(projectId)
+      return uiOk(summary(projectId))
+    }),
     listClassicProjects: vi.fn<CanvasDomainService['listClassicProjects']>(async () => uiOk([])),
     importClassicProject: vi.fn<CanvasDomainService['importClassicProject']>(async () => uiOk({ project: summary(addProject('旧海报')), skippedNodes: 2, missingAssets: 0 })),
-    listAssets: vi.fn<CanvasDomainService['listAssets']>(async () => uiOk({ assets })),
+    listAssets: vi.fn<CanvasDomainService['listAssets']>(async ({ cursor, limit }) => {
+      const from = cursor === undefined ? 0 : assets.findIndex(({ assetId }) => assetId === cursor) + 1
+      const page = assets.slice(from, from + limit)
+      return uiOk({ assets: page, ...(assets.length > from + limit ? { nextCursor: page.at(-1)!.assetId } : {}) })
+    }),
     getAssetImage: vi.fn<CanvasDomainService['getAssetImage']>(async ({ assetId, size }) => uiOk({ assetId, dataUrl: `data:image/png;base64,${size}-${assetId}`, width: 800, height: 400 })),
     importPictures: vi.fn<CanvasDomainService['importPictures']>(async () => uiOk([sampleAsset(nextId('asset'))])),
     importPictureBytes: vi.fn<CanvasDomainService['importPictureBytes']>(async ({ name }) => uiOk(sampleAsset(nextId('asset'), { title: name }))),
