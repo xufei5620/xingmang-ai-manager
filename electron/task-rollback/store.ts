@@ -1,0 +1,401 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { copyBoundedFileExclusive, readBoundedFileDigest } from '../bounded-file'
+import { readDirectoryEntries } from '../bounded-directory'
+import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
+import {
+  TASK_ROLLBACK_LIMITS,
+  type TaskFileChangeSource,
+  type TaskFileOperation,
+  type TaskInterruptionProgress,
+  type TaskNonRollbackableExternalItem,
+  type TaskReviewRecord,
+  type TaskRollbackFailedFile,
+  type TaskRollbackScope,
+  type UiSiteId,
+} from './contract'
+import { fingerprintFile, sameContent, type FileFingerprint } from './file-state'
+
+export interface TaskOwner {
+  readonly siteId: UiSiteId
+  readonly userId: number
+}
+
+/** 留下的一份原文件：放在哪、当时什么样。 */
+export interface StoredCopy {
+  readonly copyId: string
+  readonly fingerprint: FileFingerprint
+}
+
+/**
+ * 一个文件在这个任务里前后的样子。AI 改几次都合成一条：开头那份副本不动，只更新后来的样子。
+ * 位置都是相对文件夹的；`null` 表示那时候没有这个文件。
+ */
+export interface StoredChange {
+  readonly changeId: string
+  originalPath: string | null
+  currentPath: string | null
+  /** 只挪位置没改内容的不留副本，挪回去就行。 */
+  before: FileFingerprint | null
+  copy: StoredCopy | null
+  after: FileFingerprint | null
+  /** 已经答应 AI 写，还没回来核对。断电后重开时要重新看一眼。 */
+  pending: { readonly destination: string | null } | null
+  providerId: string
+  providerName: string
+  source: TaskFileChangeSource
+  /** 命令直接改出来的：只列出来，不退。 */
+  operation: Exclude<TaskFileOperation, 'moved'> | null
+  oversized: boolean
+  /** 断电那一刻没来得及核对，分不清是 AI 改的还是后来改的。 */
+  uncertain: boolean
+  /** 被哪一次更早的撤销带着一起没了。 */
+  supersededBy: string | null
+  status: 'active' | 'rolled-back' | 'restored-after-undo'
+  updatedAt: string
+}
+
+/** 退回时每个位置动手前的样子，退错了照这个放回去。 */
+export interface StoredPathStep {
+  readonly path: string
+  readonly saved: FileFingerprint | null
+  readonly savedCopy: StoredCopy | null
+  readonly target: FileFingerprint | null
+}
+
+export interface StoredRollbackFile {
+  readonly changeId: string
+  /** 只把文件挪回去，不用副本。 */
+  readonly moved: { readonly from: string; readonly to: string } | null
+  readonly steps: ReadonlyArray<StoredPathStep>
+  readonly recycled: boolean
+  readonly superseded: ReadonlyArray<{ readonly taskId: string; readonly changeId: string }>
+  state: 'pending' | 'done' | 'failed' | 'undone' | 'kept'
+}
+
+export interface StoredRollback {
+  readonly rollbackId: string
+  readonly scope: TaskRollbackScope
+  readonly createdAt: string
+  readonly skippedIds: string[]
+  files: StoredRollbackFile[]
+  failed: TaskRollbackFailedFile[]
+  undoFailed: TaskRollbackFailedFile[]
+}
+
+export interface StoredTask {
+  readonly schemaVersion: 1
+  readonly taskId: string
+  readonly projectId: string
+  readonly conversationId: string
+  readonly owner: TaskOwner
+  /** 客户选的位置，和当时实际指向的位置。退回只认后一个，免得文件夹后来改指别处。 */
+  readonly folder: Readonly<{ requested: string; real: string }>
+  readonly title: string
+  readonly providerId: string
+  readonly providerName: string
+  status: 'running' | 'completed' | 'interrupted' | 'failed'
+  interruptionReason: TaskInterruptionProgress['interruptionReason']
+  completedSteps: number
+  totalSteps: number | null
+  plannedFileCount: number | null
+  commandCount: number
+  /** 没看完或者没来得及看的命令有几条。 */
+  uncheckedCommands: number
+  changes: StoredChange[]
+  external: TaskNonRollbackableExternalItem[]
+  rollbacks: StoredRollback[]
+  reviews: TaskReviewRecord[]
+  updatedAt: string
+}
+
+export class CopySpaceError extends Error {
+  constructor() {
+    super('副本总量已到上限')
+    this.name = 'CopySpaceError'
+  }
+}
+
+export class SourceChangedError extends Error {
+  constructor() {
+    super('留副本时文件有变化')
+    this.name = 'SourceChangedError'
+  }
+}
+
+export interface TaskStoreLimits {
+  readonly maxSingleFileBytes: number
+  readonly maxTotalBackupBytes: number
+  readonly retentionDays: number
+}
+
+const label = '任务记录'
+const maximumTaskFileBytes = 16 * 1024 * 1024
+const maximumTasks = 5_000
+const identifierPattern = /^[A-Za-z0-9_-]{1,100}$/
+const copyIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+
+export function isStorableIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && identifierPattern.test(value)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string'
+}
+
+function isNullableText(value: unknown): boolean {
+  return value === null || isText(value)
+}
+
+function isCount(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isFingerprint(value: unknown): boolean {
+  return isRecord(value) && isCount(value.size) && Number.isFinite(value.mtimeMs) && isCount(value.mode) && isNullableText(value.sha256)
+}
+
+function isCopy(value: unknown): boolean {
+  return isRecord(value) && isText(value.copyId) && copyIdPattern.test(value.copyId) && isFingerprint(value.fingerprint)
+}
+
+function isNullOr(value: unknown, check: (value: unknown) => boolean): boolean {
+  return value === null || check(value)
+}
+
+function isEvery(value: unknown, check: (value: unknown) => boolean): boolean {
+  return Array.isArray(value) && value.every(check)
+}
+
+function isChange(value: unknown): boolean {
+  return isRecord(value) && isText(value.changeId) && isNullableText(value.originalPath) && isNullableText(value.currentPath)
+    && (value.originalPath !== null || value.currentPath !== null || value.pending !== null || value.operation !== null)
+    && isNullOr(value.before, isFingerprint) && isNullOr(value.copy, isCopy) && isNullOr(value.after, isFingerprint)
+    && isNullOr(value.pending, (pending) => isRecord(pending) && isNullableText(pending.destination))
+    && isText(value.providerId) && isText(value.providerName) && isText(value.source) && isNullableText(value.operation)
+    && typeof value.oversized === 'boolean' && typeof value.uncertain === 'boolean' && isNullableText(value.supersededBy)
+    && isText(value.status) && ['active', 'rolled-back', 'restored-after-undo'].includes(value.status) && isText(value.updatedAt)
+}
+
+function isStep(value: unknown): boolean {
+  return isRecord(value) && isText(value.path) && isNullOr(value.saved, isFingerprint) && isNullOr(value.savedCopy, isCopy) && isNullOr(value.target, isFingerprint)
+}
+
+function isRollbackFile(value: unknown): boolean {
+  return isRecord(value) && isText(value.changeId)
+    && isNullOr(value.moved, (moved) => isRecord(moved) && isText(moved.from) && isText(moved.to))
+    && isEvery(value.steps, isStep) && typeof value.recycled === 'boolean'
+    && isEvery(value.superseded, (item) => isRecord(item) && isText(item.taskId) && isText(item.changeId))
+    && isText(value.state) && ['pending', 'done', 'failed', 'undone', 'kept'].includes(value.state)
+}
+
+function isFailedFile(value: unknown): boolean {
+  return isRecord(value) && isText(value.fileChangeId) && isText(value.displayName) && isText(value.relativeLocation)
+    && isText(value.reasonCode) && isText(value.reasonMessage) && typeof value.retryable === 'boolean'
+}
+
+function isRollback(value: unknown): boolean {
+  return isRecord(value) && isText(value.rollbackId) && isText(value.scope) && isText(value.createdAt) && isEvery(value.skippedIds, isText)
+    && isEvery(value.files, isRollbackFile) && isEvery(value.failed, isFailedFile) && isEvery(value.undoFailed, isFailedFile)
+}
+
+/** 存档在客户自己的目录里，别的程序也改得到。形状对不上的整份不用，也不删。 */
+export function isStoredTask(value: unknown): value is StoredTask {
+  return isRecord(value) && value.schemaVersion === 1 && isStorableIdentifier(value.taskId) && isText(value.projectId) && isText(value.conversationId)
+    && isRecord(value.owner) && (value.owner.siteId === 'xm' || value.owner.siteId === 'api') && isCount(value.owner.userId)
+    && isRecord(value.folder) && isText(value.folder.requested) && isText(value.folder.real) && path.isAbsolute(value.folder.real) && isText(value.title) && isText(value.providerId) && isText(value.providerName)
+    && isText(value.status) && ['running', 'completed', 'interrupted', 'failed'].includes(value.status) && isNullableText(value.interruptionReason)
+    && isCount(value.completedSteps) && isNullOr(value.totalSteps, isCount) && isNullOr(value.plannedFileCount, isCount)
+    && isCount(value.commandCount) && isCount(value.uncheckedCommands)
+    && isEvery(value.changes, isChange) && isEvery(value.external, isRecord) && isEvery(value.rollbacks, isRollback) && isEvery(value.reviews, isRecord)
+    && isText(value.updatedAt) && Number.isFinite(Date.parse(value.updatedAt))
+}
+
+export interface TaskStore {
+  load(owner: TaskOwner): Promise<StoredTask[]>
+  save(task: StoredTask): Promise<void>
+  /** 复制并核对过内容才算留好。留不成就抛错，不留半份。 */
+  keepCopy(task: StoredTask, sourcePath: string, isProtected: (taskKey: string) => boolean): Promise<StoredCopy>
+  copyPath(task: StoredTask, copy: StoredCopy): string
+  hasCopy(task: StoredTask, copy: StoredCopy): Promise<boolean>
+  dropCopies(task: StoredTask, copies: ReadonlyArray<StoredCopy>): Promise<void>
+  /** 清掉过期的，返回清了哪几份。 */
+  prune(now: Date, isProtected: (taskKey: string) => boolean): Promise<ReadonlyArray<string>>
+}
+
+export function taskKey(owner: TaskOwner, taskId: string): string {
+  return `${owner.siteId}-${owner.userId}/${taskId}`
+}
+
+export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits = TASK_ROLLBACK_LIMITS): TaskStore {
+  /** 每个任务的副本占多少。第一次用到时数一遍，后面自己加减。 */
+  let usage: Map<string, number> | null = null
+
+  function taskDirectory(key: string): string {
+    return path.join(rootDirectory, ...key.split('/'))
+  }
+
+  function copiesDirectory(key: string): string {
+    return path.join(taskDirectory(key), 'files')
+  }
+
+  async function listNames(directory: string, wanted: 'directory' | 'file'): Promise<ReadonlyArray<string>> {
+    try {
+      assertNoReparseComponents(directory, label)
+      const entries = await readDirectoryEntries(directory, maximumTasks, label)
+      return entries.filter((entry) => wanted === 'file' ? entry.isFile() : entry.isDirectory()).map(({ name }) => name)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw error
+    }
+  }
+
+  async function listTaskKeys(): Promise<ReadonlyArray<string>> {
+    const keys: string[] = []
+    for (const owner of await listNames(rootDirectory, 'directory')) {
+      if (!/^(?:xm|api)-\d+$/.test(owner)) continue
+      for (const taskId of await listNames(path.join(rootDirectory, owner), 'directory')) {
+        if (isStorableIdentifier(taskId)) keys.push(`${owner}/${taskId}`)
+      }
+    }
+    return keys
+  }
+
+  async function readUsage(): Promise<Map<string, number>> {
+    if (usage) return usage
+    const counted = new Map<string, number>()
+    for (const key of await listTaskKeys()) {
+      let total = 0
+      for (const name of await listNames(copiesDirectory(key), 'file')) {
+        total += (await fs.promises.lstat(path.join(copiesDirectory(key), name))).size
+      }
+      counted.set(key, total)
+    }
+    usage = counted
+    return counted
+  }
+
+  async function lastTouched(key: string): Promise<number> {
+    try {
+      return (await fs.promises.lstat(path.join(taskDirectory(key), 'task.json'))).mtimeMs
+    } catch {
+      return 0
+    }
+  }
+
+  async function removeCopies(key: string): Promise<void> {
+    const directory = copiesDirectory(key)
+    assertNoReparseComponents(directory, label)
+    await fs.promises.rm(directory, { recursive: true, force: true })
+    ;(await readUsage()).delete(key)
+  }
+
+  /** 不够放就从最旧的清起；正在做的不清，清完还不够就不留、也就不答应写。 */
+  async function makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void> {
+    const used = await readUsage()
+    let total = [...used.values()].reduce((sum, size) => sum + size, 0)
+    if (total + bytes <= limits.maxTotalBackupBytes) return
+    const removable: { key: string; size: number; touched: number }[] = []
+    for (const [key, size] of used) {
+      if (size > 0 && !isProtected(key)) removable.push({ key, size, touched: await lastTouched(key) })
+    }
+    const freeable = removable.reduce((sum, { size }) => sum + size, 0)
+    if (total - freeable + bytes > limits.maxTotalBackupBytes) throw new CopySpaceError()
+    removable.sort((left, right) => left.touched - right.touched)
+    for (const { key, size } of removable) {
+      if (total + bytes <= limits.maxTotalBackupBytes) return
+      await removeCopies(key)
+      total -= size
+    }
+  }
+
+  function copyPath(task: StoredTask, copy: StoredCopy): string {
+    if (!copyIdPattern.test(copy.copyId)) throw new Error('副本编号无效')
+    return path.join(copiesDirectory(taskKey(task.owner, task.taskId)), copy.copyId)
+  }
+
+  return {
+    async load(owner) {
+      const tasks: StoredTask[] = []
+      const directory = path.join(rootDirectory, `${owner.siteId}-${owner.userId}`)
+      for (const taskId of await listNames(directory, 'directory')) {
+        if (!isStorableIdentifier(taskId)) continue
+        try {
+          const text = await readSafeUtf8File(path.join(directory, taskId, 'task.json'), label, maximumTaskFileBytes)
+          const value: unknown = text === null ? null : JSON.parse(text)
+          if (isStoredTask(value) && value.taskId === taskId && value.owner.siteId === owner.siteId && value.owner.userId === owner.userId) tasks.push(value)
+        } catch {
+          // 一份坏了不能连累别的任务；文件留着，方便以后找回。
+        }
+      }
+      return tasks
+    },
+
+    async save(task) {
+      const directory = taskDirectory(taskKey(task.owner, task.taskId))
+      ensureSafeDataDirectory(directory, label)
+      await writeAtomicSafeUtf8File(path.join(directory, 'task.json'), JSON.stringify(task), label)
+    },
+
+    async keepCopy(task, sourcePath, isProtected) {
+      const before = await fingerprintFile(sourcePath, limits.maxSingleFileBytes)
+      if (!before || before.sha256 === null) throw new SourceChangedError()
+      await makeRoom(before.size, isProtected)
+      const key = taskKey(task.owner, task.taskId)
+      ensureSafeDataDirectory(copiesDirectory(key), label)
+      const copy: StoredCopy = { copyId: randomUUID(), fingerprint: before }
+      const target = copyPath(task, copy)
+      let kept = false
+      try {
+        await copyBoundedFileExclusive(sourcePath, target, limits.maxSingleFileBytes, '原文件')
+        const stored = await readBoundedFileDigest(target, limits.maxSingleFileBytes, '副本')
+        const source = await fingerprintFile(sourcePath, limits.maxSingleFileBytes)
+        if (stored.sha256 !== before.sha256 || !sameContent(source, before)) throw new SourceChangedError()
+        kept = true
+      } finally {
+        if (!kept) await fs.promises.rm(target, { force: true }).catch(() => undefined)
+      }
+      const used = await readUsage()
+      used.set(key, (used.get(key) ?? 0) + before.size)
+      return copy
+    },
+
+    copyPath,
+
+    async hasCopy(task, copy) {
+      try {
+        const stats = await fs.promises.lstat(copyPath(task, copy))
+        return stats.isFile() && stats.size === copy.fingerprint.size
+      } catch {
+        return false
+      }
+    },
+
+    async dropCopies(task, copies) {
+      const key = taskKey(task.owner, task.taskId)
+      const used = await readUsage()
+      for (const copy of copies) {
+        await fs.promises.rm(copyPath(task, copy), { force: true })
+        used.set(key, Math.max(0, (used.get(key) ?? 0) - copy.fingerprint.size))
+      }
+    },
+
+    async prune(now, isProtected) {
+      const oldest = now.getTime() - limits.retentionDays * 24 * 60 * 60 * 1000
+      const removed: string[] = []
+      for (const key of await listTaskKeys()) {
+        if (isProtected(key) || await lastTouched(key) >= oldest) continue
+        assertNoReparseComponents(taskDirectory(key), label)
+        await fs.promises.rm(taskDirectory(key), { recursive: true, force: true })
+        ;(await readUsage()).delete(key)
+        removed.push(key)
+      }
+      return removed
+    },
+  }
+}
