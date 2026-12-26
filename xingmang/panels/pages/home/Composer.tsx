@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent, type RefObject } from 'react'
+import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import { classNames } from '../../ui/class-names'
 import { ContextRing } from '../../ui/ContextRing'
@@ -37,6 +37,10 @@ export interface ComposerProps extends ComposerActions, AddMenuOptions {
   attachments: ReadonlyArray<ComposerAttachment>
   teamworkEnabled: boolean
   voice: VoiceInputState
+  /** 输入框底边的一条，例如默认工具装到哪了。 */
+  footer?: ReactNode
+  /** 带着示例数据时的一句，例如“示例数据，3 个文件”。 */
+  sample?: { label: string; onRemove(): void }
 }
 
 type ComposerMenu = 'add' | 'permission' | 'provider' | 'model' | 'effort' | 'context' | 'voice'
@@ -111,8 +115,15 @@ export function Composer(props: ComposerProps) {
 
   return (
     <div className="composer" ref={container}>
-      {chips.length > 0 && (
+      {(chips.length > 0 || props.sample) && (
         <div className="composer-attachments">
+          {props.sample && (
+            <span>
+              <Icon name="flask-conical" size={15} />
+              <span className="xm-nowrap">{props.sample.label}</span>
+              <button type="button" title="移除" aria-label={`移除 ${props.sample.label}`} onClick={props.sample.onRemove}><Icon name="x" size={13} /></button>
+            </span>
+          )}
           {chips.map((chip) => (
             <span key={chip.key}>
               <Icon name={chip.icon} size={15} />
@@ -163,6 +174,7 @@ export function Composer(props: ComposerProps) {
           : openFeatures.has('voice') && <IconButton {...trigger('voice')} icon="mic" iconSize={19} label="语音输入" onClick={voice.status === 'ready' ? props.onVoiceStart : trigger('voice').onClick} />}
         <button type="button" className="composer-send" title={sendBlock ?? '开始'} aria-label="开始" disabled={!ready} onClick={props.onSend}><Icon name="arrow-up" size={20} /></button>
       </div>
+      {props.footer}
       {menu && (
         <Popover key={menu} compact anchor={anchor} boundary={container} width={menuWidths[menu]} label={menuLabels[menu]} onClose={() => setMenu(null)}>
           <PopoverCard>

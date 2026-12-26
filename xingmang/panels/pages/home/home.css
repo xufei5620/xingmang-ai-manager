@@ -38,6 +38,10 @@
 .home-cover-helpers { position: absolute; right: 12px; bottom: 14px; display: flex; }
 .home-cover-helpers i { width: 27px; height: 27px; border-radius: 50%; background: #fff; display: grid; place-items: center; margin-left: -7px; box-shadow: 0 0 0 1.5px #ffffff80, 0 2px 6px #12294d33; }
 
+/* 还没有作品的新客户：下面空着，快速开始的卡片放大一些 */
+.without-works .home-lead { min-height: calc(var(--home-top) + 342px); padding-bottom: 12px; }
+.without-works .home-cover { aspect-ratio: 216.8 / 350; max-height: 388px; }
+
 .home-works { display: grid; gap: 24px; }
 .home-work { display: block; }
 .home-work-frame { display: block; position: relative; aspect-ratio: 269 / 178; border-radius: 15px; overflow: hidden; box-shadow: inset 0 0 0 1px #14284a12; transition: .18s; container-type: inline-size; }
@@ -71,6 +75,7 @@
 .work-banner .picture b { display: block; font-size: 15px; line-height: 1.35; color: #4a2415; }
 
 /* 输入框 */
+.home-composer { position: relative; width: min(840px, 100%); margin: 0 auto; }
 .composer { position: relative; width: min(840px, 100%); margin: 0 auto; background: var(--card); border-radius: 24px; padding: 20px 14px 14px; box-shadow: 0 0 0 1px #14284a0f, 0 2px 6px #12294d14, 0 26px 60px #0f2d5e33; }
 .composer:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
 .composer button:focus-visible { outline-offset: 1px; }
