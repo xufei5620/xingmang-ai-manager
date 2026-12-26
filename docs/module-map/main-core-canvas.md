@@ -31,6 +31,8 @@
 - `bootstrap/ui-support-host.ts` — 帮助、检测、日志、诊断包要用的本机能力（跑检测、读日志、截图、剪贴板、确认框）合成一份，交给 `ui-domains` 的 `support`
 - `app-center/` — 1.0 应用中心：`choice-store.ts`（左侧栏放哪几个，每个账号一个文件）、`service.ts`（各应用在做的和等客户点头的一次取全、哪一页开着、弹窗时画布让位）
 - `diagnostic-bundle/` — 1.0 诊断包和给客户看的检测、日志文字：`bundle.ts`（只收列好的几项）、`redactor.ts`（去密钥、用户名、路径，写出前再整份查）、`zip.ts`、`check-presentation.ts`、`log-view.ts`
+- `bots/` — 1.0 的 Bot：`bots-service.ts`（对界面的接口）、`bot-session.ts`（一个账号的一套：排队、定时、停止、断电恢复）、`bot-store.ts`（加密存盘）、`tidy-*.ts`（文件整理和还原）、`custom-*.ts`（自己建）、`news-engine.ts` 和 `web-reader.ts`（只读客户加的网站）。这个文件夹里不许启动别的程序，用例盯着
+- `bootstrap/ui-domains/unattended.ts` — 没人看着的几个领域共用的模型入口和 60 秒计数器；`print-page-window.ts` 是打印用的隔离窗口，`start-at-login.ts` 只读“开机自动启动”开没开
 
 ## 命令执行与安全边界（本项目真正的复杂度在这里）
 
