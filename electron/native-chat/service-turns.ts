@@ -17,7 +17,7 @@ import { buildQuestionNote, type NativeChatQuestionLog } from './service-questio
 import type { ChatRooms } from './service-rooms'
 import type { NativeChatSupportedImageMime, ResolvedNativeChatAttachment } from './attachments'
 import type { NativeChatAttachments } from './service-attachments'
-import type { NativeWriteTarget } from './service-interactive-approval'
+import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
@@ -52,7 +52,7 @@ export interface NativeChatTurnExtras {
   readonly images?: readonly { readonly mimeType: NativeChatSupportedImageMime; readonly bytes: Buffer }[]
   /** Exactly the events of this turn, also while the account is being changed. */
   onEvent?(event: ChatDomainEvent): void
-  onWriteTargets?(requestId: string, targets: readonly NativeWriteTarget[] | null): void
+  onWriteTargets?(requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null): void
   /** The last call for this turn. Only `toolClosed` proves that the tool can no longer touch a file. */
   onSettled?(result: { readonly toolClosed: boolean; readonly progress: boolean }): void
 }
@@ -117,6 +117,7 @@ function begin(
   const { input } = request
   const { conversationId, clientRequestId: requestId } = input
   const room = rooms.rooms.get(conversationId)
+  if (room) room.released = false
   const files = new Map<string, ResolvedNativeChatAttachment>()
   const attachments = (extras.images ?? []).map((image, index): ChatMessageAttachmentInput => {
     const attachmentId = 'image-' + (index + 1)
@@ -277,7 +278,9 @@ function begin(
     room.failed = result.status === 'failed'
     room.messages.push(...stream.messages())
     room.usage = stream.usage()
-    if (result.status === 'completed') room.answer = { text: stream.answer(), turnId: room.live.turnId }
+    // An older answer must not pass for the result of this turn.
+    room.answer = result.status === 'completed' ? { text: stream.answer(), turnId: room.live.turnId } : undefined
+    room.earlierTurns = false
     room.live = undefined
   }
 
@@ -389,7 +392,7 @@ function begin(
     prompts = createNativeChatPrompts({
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
       emit: event => { observe(event); scope.emit(event) },
-      onWriteTargets: (id, targets) => extras.onWriteTargets?.(id, targets),
+      onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
       onQuestion: (request, given, state) => {
         const message = buildQuestionNote(request, given, `${turnId}-question-${request.requestId}`, state)
         stream?.note(message)
@@ -468,15 +471,15 @@ export function createTurns(deps: TurnDeps) {
   const unclosed = createUnclosedTools()
   // Messages that wait for the conversation to be read or for the last tool to
   // be put away. Nothing of them has left yet, so stopping the conversation has to stop them as well.
-  const waiting = new Map<string, Set<() => void>>()
+  const waiting = new Map<string, Map<() => void, NativeChatTurnOrigin>>()
 
-  async function wait(conversationId: string, work: Promise<unknown>): Promise<void> {
-    const waiters = waiting.get(conversationId) ?? new Set()
+  async function wait(conversationId: string, work: Promise<unknown>, origin: NativeChatTurnOrigin): Promise<void> {
+    const waiters = waiting.get(conversationId) ?? new Map<() => void, NativeChatTurnOrigin>()
     waiting.set(conversationId, waiters)
     let stopped = false
     let cancel = () => {}
     const cancelled = new Promise<void>(resolve => { cancel = () => { stopped = true; resolve() } })
-    waiters.add(cancel)
+    waiters.set(cancel, origin)
     try {
       await Promise.race([cancelled, work])
       if (stopped) reject('TURN_NOT_RUNNING')
@@ -486,8 +489,8 @@ export function createTurns(deps: TurnDeps) {
     }
   }
 
-  function cancelWaiting(conversationId: string): void {
-    for (const cancel of waiting.get(conversationId) ?? []) cancel()
+  function cancelWaiting(conversationId: string, origin?: NativeChatTurnOrigin): void {
+    for (const [cancel, by] of [...waiting.get(conversationId) ?? []]) if (!origin || by === origin) cancel()
   }
 
   const holds = new Set<symbol>()
@@ -505,12 +508,12 @@ export function createTurns(deps: TurnDeps) {
       ? JSON.stringify([!!askBeforeEveryWrite, ...(images ?? []).map(({ bytes }) => createHash('sha256').update(bytes).digest('hex'))]) : undefined)
     const { conversationId, clientRequestId } = request.input
     // Somebody may write to a conversation that nobody has looked at yet.
-    await wait(conversationId, deps.rooms.open(lease, conversationId))
+    await wait(conversationId, deps.rooms.open(lease, conversationId), origin)
     // The customer sees a finished answer, so the next message just waits a moment.
     for (;;) {
       const last = active.get(conversationId)
       if (!last?.finishing() || last.lease !== lease || last.requestId === clientRequestId) break
-      await wait(conversationId, last.done)
+      await wait(conversationId, last.done, origin)
       scope.check(lease)
     }
     const running = active.get(conversationId)
@@ -540,12 +543,12 @@ export function createTurns(deps: TurnDeps) {
     return accepted
   }
 
-  async function respond(input: ChatInteractiveResponseInput, reason?: string) {
+  async function respond(input: ChatInteractiveResponseInput, by?: { origin: NativeChatTurnOrigin; reason?: string }) {
     return scope.scoped(async lease => {
       if (!validId(input?.conversationId)) reject('INVALID_INPUT')
       const turn = active.get(input.conversationId)
-      if (!turn || turn.lease !== lease) reject('INTERACTIVE_REQUEST_EXPIRED')
-      return take(await turn.respond(input, reason))
+      if (!turn || turn.lease !== lease || (by && by.origin !== turn.origin)) reject('INTERACTIVE_REQUEST_EXPIRED')
+      return take(await turn.respond(input, by?.reason))
     })
   }
 
@@ -583,12 +586,13 @@ export function createTurns(deps: TurnDeps) {
     },
     letGo: () => holds.clear(),
     /** Ends whatever runs in this conversation and says whether its tool is gone. */
-    async halt(conversationId: string) {
-      cancelWaiting(conversationId)
+    async halt(conversationId: string, origin: NativeChatTurnOrigin) {
       const turn = active.get(conversationId)
+      if (turn && turn.origin !== origin) reject('TURN_NOT_RUNNING')
       const stoppedTurnId = turn?.turnId() ?? null
+      cancelWaiting(conversationId, origin)
       await turn?.stop()
-      return { stoppedTurnId, toolClosed: !unclosed.has(conversationId) }
+      return { stoppedTurnId, toolClosed: await unclosed.close(conversationId) }
     },
     /** For callers inside the main process, which must tell the three outcomes apart. */
     async submitTurn(

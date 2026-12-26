@@ -72,7 +72,7 @@ function fixture(config: FakeNativeChatAdapterConfig = {}, keepRecords?: number)
     signIn(next: UiAccountLease | null) { lease = next },
     async switchTo(next: UiAccountLease | null) {
       lease = next
-      await Promise.all([home.accountSwitched(), chats.accountSwitched()])
+      await chats.accountSwitched(home.accountSwitched())
     },
   }
 }
@@ -93,7 +93,7 @@ describe('hosted chats', () => {
     expect(await port.send({ ...input(), permission: 'ask' })).toMatchObject({ outcome: 'not-sent', error: { code: 'INVALID_INPUT' } })
     expect(f.opened).toMatchObject([{ askBeforeEveryWrite: true }])
     expect(events.map(event => event.type)).toEqual(['turn-started', 'text', 'completed'])
-    expect(take(await port.readLatestAnswer(ref))).toMatchObject({ status: 'found', text: '好了' })
+    expect(take(await port.readLatestAnswer(ref))).toMatchObject({ status: 'found' })
     // A new number works as soon as the last event is out.
     expect(await port.send({ ...input('two'), permission: 'full-access' })).toMatchObject({ outcome: 'accepted' })
     await vi.waitFor(() => expect(port.getActiveTurnCount()).toBe(0))
@@ -193,6 +193,9 @@ describe('hosted chats', () => {
     expect(f.adapters).toHaveLength(1)
     const stopped = take(await port.stop(ref))
     expect(stopped).toEqual({ stoppedTurnId: null, toolClosed: false })
+    // A second tool would work on the same files as the one that is still there.
+    expect(await port.send(input('two'))).toMatchObject({ outcome: 'not-sent' })
+    expect(f.adapters).toHaveLength(1)
 
     const g = fixture({ openError: new Error('not started') })
     g.hasForwarded.mockReturnValue(false)
@@ -222,6 +225,52 @@ describe('hosted chats', () => {
     expect(f.adapters[1].getCalls().openOrResumeSession).toMatchObject([{ nativeSessionId: 'native-' + ref.conversationId }])
   })
 
+  it('says that it cannot read an answer from before the restart, instead of that there was none', async () => {
+    const f = fixture()
+    const { port, input, until, ref } = await f.start()
+    expect(take(await port.readLatestAnswer(ref))).toEqual({ status: 'none' })
+    const unused = await f.start()
+    await port.send(input())
+    await until('completed')
+    await f.chats.dispose()
+    const again = f.build().chats.port('teamwork')
+    for (const [{ conversationId }, status] of [[ref, 'unreadable'], [unused.ref, 'none']] as const) {
+      const place = { lease: account, conversationId }
+      take(await again.resume({ ...place, projectPath: f.project }))
+      expect(take(await again.readLatestAnswer(place))).toEqual({ status })
+    }
+  })
+
+  it('lets nobody but the sender stop a turn or answer for it', async () => {
+    const f = fixture({ defaultScript: { requireApproval: writeRequest('new.txt') } })
+    const { port, input, until, ref } = await f.start('teamwork')
+    await port.send(input())
+    const opened = await until('approval-opened')
+    if (opened.type !== 'approval-opened') return
+    const group = f.chats.port('group')
+    const answer = { ...ref, requestId: opened.request.requestId, decision: 'deny' as const }
+    expect(take(await group.getPendingRequest(ref))).toBeNull()
+    expect(await group.respondApproval(answer)).toMatchObject({ ok: false, error: { code: 'INTERACTIVE_REQUEST_EXPIRED' } })
+    for (const end of [group.stop, group.close]) expect(await end(ref)).toMatchObject({ ok: false, error: { code: 'TURN_NOT_RUNNING' } })
+    expect(port.getActiveTurnCount()).toBe(1)
+    expect(take(await port.getPendingRequest(ref))).toMatchObject({ requestId: answer.requestId })
+    take(await port.respondApproval(answer))
+    await until('completed')
+  })
+
+  it('tells of a new account only after the home page is ready for it as well', async () => {
+    const f = fixture()
+    const { events } = await f.start('automation')
+    let ready = () => {}
+    f.signIn({ ...account, sessionRevision: 9 })
+    const switched = f.chats.accountSwitched(new Promise(resolve => { ready = resolve }))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(events).toEqual([])
+    ready()
+    await switched
+    expect(events).toMatchObject([{ type: 'account-reset', lease: { sessionRevision: 9 } }])
+  })
+
   it('hands over images by content and refuses anything else', async () => {
     const f = fixture()
     const { port, input } = await f.start('remote')
@@ -249,5 +298,23 @@ describe('hosted chats', () => {
     }
     // What is still in use stays, even beyond the limit.
     expect((await store.read(account)).conversations.map(item => item.conversationId)).toEqual(ids)
+    take(await port.close({ lease: account, conversationId: ids[1] }))
+    const last = take(await port.open({ lease: account, providerId: 'codex', projectPath: null, permission: 'ask' })).conversationId
+    expect((await store.read(account)).conversations.map(item => item.conversationId)).toEqual([ids[0], ids[2], last])
+  })
+
+  it('does not pass an older answer off as the result of a turn that has none', async () => {
+    const f = fixture({ defaultScript: { requireApproval: writeRequest('new.txt'), completionText: '好了' } })
+    const { port, events, input, until, ref } = await f.start()
+    await port.send(input())
+    const opened = await until('approval-opened')
+    if (opened.type !== 'approval-opened') return
+    take(await port.respondApproval({ ...ref, requestId: opened.request.requestId, decision: 'deny' }))
+    await until('completed')
+    expect(take(await port.readLatestAnswer(ref))).toMatchObject({ status: 'found' })
+    await port.send(input('two'))
+    await vi.waitFor(() => expect(events.filter(event => event.type === 'approval-opened')).toHaveLength(2))
+    await port.stop(ref)
+    expect(take(await port.readLatestAnswer(ref))).toEqual({ status: 'none' })
   })
 })

@@ -26,6 +26,10 @@ export interface ChatRoom {
   usage: ChatContextUsage
   /** The last answer that was given in full while this app was running. */
   answer?: { text: string; turnId: string }
+  /** Something was sent before this app was started. Whoever cannot read it back has to say so. */
+  earlierTurns?: boolean
+  /** Closed by its owner and not used since. */
+  released?: boolean
   live?: { stream: NativeChatStream; turnId: string; pending(): ChatInteractiveRequest | null; stopping: boolean }
   editing: boolean
   failed: boolean
@@ -35,6 +39,7 @@ export function newRoom(record: IndexedConversation): ChatRoom {
   return {
     record, messages: [], earlier: record.nativeSessionId ? 'unread' : 'none', anchor: null,
     usage: { status: 'unknown', reason: 'before-first-reply' }, editing: false, failed: false,
+    earlierTurns: record.nativeSessionId !== null || record.receipts.length > 0,
   }
 }
 

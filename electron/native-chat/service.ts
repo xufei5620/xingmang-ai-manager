@@ -37,10 +37,15 @@ export interface NativeChatHostedAccess {
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
-  respond(input: ChatInteractiveResponseInput, reason?: string): Promise<ChatResult<ChatInteractiveResponseResult>>
-  halt(conversationId: string): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
-  /** `null` if none has been given in full while this app was running. */
-  latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | null>>
+  respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
+  /** Both act only on a turn that the same origin has asked for. */
+  halt(conversationId: string, origin: NativeChatTurnOrigin): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
+  /** Look at the tools afresh the next time somebody asks. Nobody is told, so nothing is opened now. */
+  forgetTools(): void
+  /** Forgets the messages of a hidden conversation that has been stopped. Its record may go as the list fills up. */
+  letGo(conversationId: string): void
+  /** Of the last turn only. `unreadable`: there may be one from before this app was started, which only the tool still has. */
+  latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | 'none' | 'unreadable'>>
 }
 
 export interface NativeChatService extends ChatDomainService {
@@ -216,11 +221,23 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)
     }),
-    halt: id => scope.scoped(async () => {
+    halt: (id, origin) => scope.scoped(async () => {
       room(id)
-      return turns.halt(id)
+      return turns.halt(id, origin)
     }),
-    latestAnswer: id => scope.scoped(async () => room(id).answer ?? null),
+    forgetTools: () => catalog.forget(),
+    letGo(id) {
+      const found = rooms.rooms.get(id)
+      if (!found || !deps.keepRecords || turns.busy(id)) return
+      found.messages = []
+      found.earlier = found.record.nativeSessionId ? 'unread' : 'none'
+      found.anchor = null
+      found.released = true
+    },
+    latestAnswer: id => scope.scoped(async () => {
+      const { answer, earlierTurns } = room(id)
+      return answer ?? (earlierTurns ? 'unreadable' : 'none')
+    }),
   }
 
   let transition = 0

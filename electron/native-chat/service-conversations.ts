@@ -161,6 +161,7 @@ export function createConversations({
       if (!await folders.regrant(lease, record, projectPath)) reject('INVALID_INPUT', '无法使用这段对话原来的文件夹。')
       scope.check(lease)
       const room = await opened(lease, conversationId)
+      room.released = false
       return room.record
     },
     createConversation(input) {
@@ -190,7 +191,10 @@ export function createConversations({
           dropped = await store.update(lease, draft => {
             scope.check(lease)
             draft.conversations.push(structuredClone(record))
-            return dropOldConversations(draft, keepRecords, id => id === conversationId || rooms.rooms.has(id))
+            return dropOldConversations(draft, keepRecords, id => {
+              const open = rooms.rooms.get(id)
+              return id === conversationId || (!!open && !open.released)
+            })
           })
         } catch (error) {
           // The network may have been down. Nobody should have to pick the folder again for that.

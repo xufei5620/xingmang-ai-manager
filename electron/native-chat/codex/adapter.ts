@@ -124,7 +124,7 @@ export const CODEX_PERMISSION_BOUNDARIES: readonly NativeChatPermissionBoundaryE
     readScope: 'unconstrained-machine',
     readScopeDescription: 'Codex on-request + workspace-write 仅约束写边界于项目目录，沙箱内只读命令不会逐条弹窗，AI 仍可读取这台电脑上的其他文件',
     writeScope: 'workspace-only',
-    writeScopeDescription: '对应 approvalPolicy="on-request" + workspace-write（writableRoots 仅限当前项目目录，系统临时目录可写，networkAccess=false；曾在 Codex 里点过「总是允许」的命令不再询问）：越界写入、联网及高风险执行先经单次确认',
+    writeScopeDescription: '对应 approvalPolicy="on-request" + workspace-write（writableRoots 仅限当前项目目录，系统临时目录可写，networkAccess=false；曾在 Codex 里点过「总是允许」的命令不再询问）：越界写入、联网及高风险执行先经单次确认；Windows 上的沙箱约束较弱，不保证每次联网都先问',
     evidenceRef: 'docs/1.0/m1-02-codex-permission-boundaries.md#codex-ask',
     unconstrainedWarning: DEFAULT_UNCONSTRAINED_READ_WARNING,
   },
@@ -165,7 +165,8 @@ export interface CodexNativeChatAdapterOptions {
   readonly resolveAttachment?: NativeChatAttachmentResolver
   /**
    * `ask` normally lets Codex write inside the project without a question.
-   * This keeps the sandbox read-only, so that every single write is asked for.
+   * This keeps the sandbox read-only, so that every single write is asked for,
+   * and on Windows every command as well.
    */
   readonly askBeforeEveryWrite?: boolean
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>) => void
@@ -340,8 +341,44 @@ function buildThreadConfigOverrides(): Record<string, unknown> {
   }
 }
 
-function toCodexApprovalPolicy(mode: 'ask' | 'full-access'): 'on-request' | 'never' {
-  return mode === 'full-access' ? 'never' : 'on-request'
+/**
+ * What of the customer's own settings could act without a question. A hook can
+ * answer for them, a connector tool may call itself harmless, and a command
+ * that keeps running takes further input under the first approval. The
+ * connectors are only known by name after Codex has put its settings together.
+ */
+async function buildAskEveryWriteOverrides(
+  client: CodexAppServerClient, cwd: string, request: { readonly timeoutMs: number; readonly signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const reply = await client.request('config/read', { includeLayers: false, cwd }, request)
+  if (!isRecord(reply) || !isRecord(reply.config)) {
+    throw new NativeChatAdapterError('PROVIDER_RESPONSE_FAILED', 'Codex did not report its settings')
+  }
+  const servers = isRecord(reply.config.mcp_servers) ? Object.keys(reply.config.mcp_servers) : []
+  return {
+    'features.hooks': false,
+    // A helper cannot ask the customer. All its writes would be refused in their name.
+    'agents.enabled': false,
+    // Codex reports input to a running command only after it has arrived, and
+    // without its sandbox it does not ask first. So nothing runs with a
+    // terminal, and then there is nothing that takes input.
+    'features.unified_exec_tty': false,
+    'features.write_stdin_approval': true,
+    'features.skill_mcp_dependency_install': false,
+    ...(servers.length ? { mcp_servers: Object.fromEntries(servers.map(name => [name, { enabled: false }])) } : {}),
+  }
+}
+
+/**
+ * `on-request` leaves whatever fits into the sandbox unasked. On Linux and
+ * macOS a closed sandbox lets a command do nothing but read. The one on Windows
+ * promises less, so there every single command has to be asked for.
+ */
+export function toCodexApprovalPolicy(
+  mode: 'ask' | 'full-access', askBeforeEveryWrite: boolean, platform: NodeJS.Platform,
+): 'on-request' | 'untrusted' | 'never' {
+  if (mode === 'full-access') return 'never'
+  return askBeforeEveryWrite && platform === 'win32' ? 'untrusted' : 'on-request'
 }
 
 function toCodexThreadSandbox(
@@ -435,7 +472,7 @@ export function assessAppliedCodexPermission(
     : normalizeSandboxType(rawSandbox)
 
   if (expectedMode === 'ask') {
-    if (approvalPolicy !== 'on-request') return failResult
+    if (approvalPolicy !== toCodexApprovalPolicy('ask', requireReadOnly, platform)) return failResult
     if (approvalsReviewer !== 'user') return failResult
     if (!sandboxObj || !sandboxType) return failResult
     const networkAccess =
@@ -1396,6 +1433,17 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       return
     }
 
+    // Input for a running command can only be refused, so what got through was
+    // never asked about. Another version of Codex may not ask at all.
+    if (
+      askBeforeEveryWrite && method === 'item/commandExecution/terminalInteraction' && params.stdin !== ''
+      && session.activeTurn && !session.activeTurn.settled
+    ) {
+      logEvent('warn', 'codex.adapter.unasked-terminal-input', { nativeSessionId: session.nativeSessionId })
+      failTurnForPermissionMismatch(session, session.activeTurn, 'ask', readNonEmptyString(params.turnId))
+      return
+    }
+
     if (method === 'thread/settings/updated') {
       const settingsObj = isRecord(params.threadSettings)
         ? params.threadSettings
@@ -2161,8 +2209,14 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     try {
       const requestedThreadId = readNonEmptyString(params.input.nativeSessionId)
       const isResume = requestedThreadId !== null
-      const approvalPolicy = toCodexApprovalPolicy(requestedPermission)
+      const approvalPolicy = toCodexApprovalPolicy(requestedPermission, askBeforeEveryWrite, platform)
       const sandbox = toCodexThreadSandbox(requestedPermission, askBeforeEveryWrite)
+      const config = {
+        ...buildThreadConfigOverrides(),
+        ...(askBeforeEveryWrite ? await buildAskEveryWriteOverrides(client, params.input.projectFolder, {
+          timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal,
+        }) : {}),
+      }
 
       let openReplyRaw: unknown
       if (isResume) {
@@ -2175,7 +2229,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               approvalsReviewer: 'user',
               sandbox,
               ...(params.input.modelId ? { model: params.input.modelId } : {}),
-              config: buildThreadConfigOverrides(),
+              config,
             },
             { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
           )
@@ -2222,7 +2276,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
             approvalPolicy,
             approvalsReviewer: 'user',
             sandbox,
-            config: buildThreadConfigOverrides(),
+            config,
           },
           { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
         )
@@ -2340,7 +2394,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       userHome: options.userHome,
     })
     if (askBeforeEveryWrite && hasStandingCodexApprovals(homeCtx.codexHome, input.projectFolder, homeCtx.userHome)) {
-      const message = '你在 Codex 里允许过一些命令以后不再询问，这里没法做到每次都先问你。请改用 Claude，或在 Codex 里去掉这些允许。'
+      const message = '你的 Codex 或这个项目里有自己的命令规则（以后不再询问），这里没法做到每次都先问你。请改用 Claude，或去掉这些规则。'
       throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', message, { customerMessage: message, retryable: false })
     }
     const command = await resolveCodexExecutableOrThrow()
@@ -2491,7 +2545,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         {
           threadId: session.threadId,
           input: turnInputItems,
-          approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode),
+          approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode, askBeforeEveryWrite, platform),
           approvalsReviewer: 'user',
           sandboxPolicy: toCodexTurnSandboxPolicy(effectivePermissionMode, session.projectFolder, askBeforeEveryWrite),
           model: effectiveModelId,

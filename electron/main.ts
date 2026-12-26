@@ -244,7 +244,8 @@ import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, typ
 import { createUiChatHost } from './bootstrap/ui-chat'
 import { writeAtomicSafeUtf8File } from './safe-local-data'
 import { createUiRecovery, type UiCrashPageQuery, type UiRecovery } from './bootstrap/ui-recovery'
-import { createNativeChatService } from './native-chat/service'
+import { createHostedChats } from './native-chat/internal/hosted-chats'
+import { createNativeChatService, type NativeChatServiceOptions } from './native-chat/service'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
@@ -3408,7 +3409,7 @@ if (!hasSingleInstanceLock) {
       },
     }) : null
     quitCleanup.add('ui-recovery', () => uiRecovery?.dispose())
-    const nativeChat = uiShell.activeUi === '1.0' ? createNativeChatService({
+    const nativeChatOptions: NativeChatServiceOptions = {
       currentLease: () => resolveOrcaAccountLeaseFromSession(
         accounts.getSiteId(),
         accounts.client.getSessionState(),
@@ -3430,9 +3431,12 @@ if (!hasSingleInstanceLock) {
       bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(app.getAppPath()),
       isPackaged: app.isPackaged,
       windowsExecutionMode: windowsCliExecutionMode,
-    }) : null
-    const uiChat = nativeChat ? createUiChatHost({
+    }
+    const nativeChat = uiShell.activeUi === '1.0' ? createNativeChatService(nativeChatOptions) : null
+    const hostedChats = nativeChat ? createHostedChats(nativeChatOptions, nativeChat) : null
+    const uiChat = nativeChat && hostedChats ? createUiChatHost({
       service: nativeChat,
+      hostedChats,
       onInstallationQueueChange: (listener) => systemService.onInstallationQueueChange(listener),
       onRouteChange: (listener) => relayRouteController.subscribe(listener),
       onError: (error) => runtimeLog.exception('ipc', 'ui-chat.tools-changed.failed', error),
@@ -3517,6 +3521,7 @@ if (!hasSingleInstanceLock) {
         showMainWindow: () => showMainWindow(),
         systemService,
         nativeChat,
+        hostedChats: () => hostedChats,
         launch: { currentVersion: app.getVersion(), hadPriorRun, installedRelease },
         hostOptions,
         currentBusiness,
