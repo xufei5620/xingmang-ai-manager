@@ -103,6 +103,19 @@ describe('sameLocalPathIdentity', () => {
     ).toBe(false)
   })
 
+  it.runIf(process.platform === 'win32')('rejects identical inputs when the native path changes during verification', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-path-identity-'))
+    temporaryDirectories.push(directory)
+    const original = fs.realpathSync.native(directory)
+    const changed = path.join(original, 'other')
+    fs.mkdirSync(changed)
+    expect(sameLocalPathIdentity(original, original)).toBe(true)
+
+    // Both spellings are on the same drive and every component stat stays stable.
+    vi.spyOn(fs.realpathSync, 'native').mockReturnValueOnce(original).mockReturnValueOnce(changed)
+    expect(sameLocalPathIdentity(original, original)).toBe(false)
+  })
+
   it('walks an extended UNC path from the share root', () => {
     const ordinaryPath = '\\\\server\\share\\directory'
     const extendedPath = '\\\\?\\UNC\\server\\share\\directory'

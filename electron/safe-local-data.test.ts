@@ -56,6 +56,32 @@ describe('safe local data files', () => {
     expect(findReparseComponent(path.join(directory, 'not-yet', 'created'))).toBeNull()
   })
 
+  it.runIf(process.platform === 'win32')('rejects an ancestor replaced by a junction after the component walk', () => {
+    const directory = fs.realpathSync.native(temporaryDirectory())
+    const parent = path.join(directory, 'parent')
+    const moved = path.join(directory, 'moved')
+    const child = path.join(parent, 'child')
+    fs.mkdirSync(child, { recursive: true })
+    expect(() => assertNoReparseComponents(child, '配置路径')).not.toThrow()
+
+    // Keep the child itself unchanged. Only the final identity check can see
+    // the junction inserted after the last ordinary lstat has taken its snapshot.
+    const lstat = fs.lstatSync
+    const walk = vi.spyOn(fs, 'lstatSync')
+    walk.mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+      const stats = lstat(target, options)
+      if (target === child && !options) {
+        walk.mockRestore()
+        fs.renameSync(parent, moved)
+        fs.symlinkSync(moved, parent, 'junction')
+      }
+      return stats
+    }) as typeof fs.lstatSync)
+
+    expect(() => assertNoReparseComponents(child, '配置路径')).toThrow('配置路径不能经过符号链接或目录联接')
+    expect(fs.realpathSync.native(child)).toBe(path.join(moved, 'child'))
+  })
+
   it.runIf(canCreateSymbolicLink)('reports a dangling link without a target instead of throwing', () => {
     const directory = temporaryDirectory()
     const symbolicLink = path.join(directory, 'gone')

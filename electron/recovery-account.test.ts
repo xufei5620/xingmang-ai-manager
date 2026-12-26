@@ -551,7 +551,8 @@ describe('2571-9 relocated recovery flows and strict boundaries', () => {
 
     // Simulate Vitest timing out the stale test, running afterEach, and starting the next test.
     invalidateRecoveryHomeScope()
-    const nextPolicy = configureRelocatedFolderAccess('same-user', { homeDirectory: os.tmpdir() })
+    // The next test needs an unelevated policy even when Vitest itself runs as root.
+    const nextPolicy = configureRelocatedFolderAccess('same-user', { homeDirectory: os.tmpdir(), geteuid: () => 1000 })
     expect(nextPolicy).not.toBeNull()
 
     releaseStale()
