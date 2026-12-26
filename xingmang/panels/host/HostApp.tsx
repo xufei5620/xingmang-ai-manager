@@ -405,6 +405,7 @@ export function HostApp(props: HostAppProps) {
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
+                runningTaskCount={countRunningConversations(chatState)}
                 onBack={() => setPanel('account')}
                 onSwitched={(name) => {
                   setPanel(null)
