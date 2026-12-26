@@ -4,13 +4,9 @@ import { AnnouncementDialog } from '../app/AnnouncementDialog'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
-<<<<<<< HEAD
 import { sidebarApps } from '../app/navigation'
-import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
-=======
-import { firstVisit, goToPage, markPageFailed } from '../app/page-visit'
 import { PageBoundary } from '../app/PageBoundary'
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
+import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
 import { settingsSectionIds } from '../app/settings'
@@ -24,24 +20,13 @@ import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
 import { HomePage } from '../pages/home/HomePage'
-<<<<<<< HEAD
 import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
+import { BrokenPage } from './BrokenPage'
 import type { PreviewContext } from './preview-page'
 import { findPreviewPage, scenarios } from './scenarios'
-=======
-import { LoginPage } from '../pages/login/LoginPage'
-import type { LoginActionResult } from '../pages/login/types'
-import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
-import { Button } from '../ui/controls'
-import { Popover } from '../ui/Popover'
-import { useToast, type ToastMessage } from '../ui/Toast'
-import { BrokenPage } from './BrokenPage'
-import { CrashPreview } from './CrashPreview'
-import { scenarios } from './scenarios'
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
 
 interface PreviewHost extends WindowActions {
   platform: DesktopPlatform
@@ -80,38 +65,20 @@ function UnfinishedPage({ title, onHome }: { title: string; onHome(): void }) {
   )
 }
 
-interface PreviewStart {
-  scenario: string
-  /** 换画面时把客户选的外观带过去。 */
-  theme?: ThemeChoice
-  toast?: ToastMessage
-}
-
 /** 用示例数据把画面跑起来：给截图比对用，也给人点着看。不联网，不读任何真实数据。 */
-export function PreviewApp({ scenario }: { scenario?: string }) {
-  const [start, setStart] = useState<PreviewStart & { visit: number }>(() => ({ scenario: scenario ?? new URLSearchParams(window.location.search).get('scenario') ?? '', visit: 0 }))
-  return <PreviewWindow key={start.visit} start={start} onOpen={(next) => setStart(({ visit }) => ({ ...next, visit: visit + 1 }))} />
-}
-
-function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: PreviewStart): void }) {
+export function PreviewApp() {
   const parameters = useMemo(() => new URLSearchParams(window.location.search), [])
-  const scenario = scenarios[start.scenario] ?? {}
+  const scenario = scenarios[parameters.get('scenario') ?? ''] ?? {}
   const host = window.xingmangPreview ?? browserHost
   const openFeatures = scenario.openFeatures ?? allFeatures
   const requested = parameters.get('platform')
   const platform = requested === 'macos' || requested === 'linux' ? requested : host.platform
 
-  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(start.theme ?? scenario.theme ?? 'light')
+  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(scenario.theme ?? 'light')
   const [panel, setPanel] = useState(scenario.panel)
-<<<<<<< HEAD
   const [trail, setTrail] = useState(() => switchPage(scenario.place === 'main' && scenario.pageId ? scenario.pageId : 'home'))
   const activeId = trail.current
   const [overId, setOverId] = useState(scenario.place === 'over' || scenario.place === 'settings' ? scenario.pageId : undefined)
-=======
-  const [page, setPage] = useState(() => firstVisit('home'))
-  const activeId = page.pageId
-  const setActiveId = (id: string) => setPage((current) => goToPage(current, id))
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
   const [providerId, setProviderId] = useState('deepseek')
@@ -120,6 +87,9 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
   const [messages, setMessages] = useState(sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
+  const [pageFailed, setPageFailed] = useState(scenario.pageFailed ?? false)
+  /** 重新加载一次加一，坏掉的那一页才会整个重来。 */
+  const [visit, setVisit] = useState(0)
   const [loginError, setLoginError] = useState<string>()
   const [teamworkEnabled, setTeamworkEnabled] = useState(true)
   const [folderId, setFolderId] = useState(scenario.folderId ?? null)
@@ -127,7 +97,12 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
   const [voice, setVoice] = useState<VoiceInputState>(scenario.voice ?? { status: 'needs-download', sizeLabel: '241 MB' })
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
   const notYet = () => showToast({ text: '这一步还没做' })
+  function reloadPage() {
+    setPageFailed(false)
+    setVisit((current) => current + 1)
+  }
   function goTo(id: string, from: 'page' | 'sidebar' = 'page') {
+    if (pageFailed) reloadPage()
     const place = findPreviewPage(id)?.place
     if (place === 'over' || place === 'settings') setOverId(id)
     else if (place === 'main' || (place === undefined && searchEntries.some((entry) => entry.id === id))) {
@@ -152,8 +127,7 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
   }, [balanceReload])
 
   useEffect(() => {
-    const firstToast = start.toast ?? scenario.toast
-    if (firstToast) showToast(firstToast)
+    if (scenario.toast) showToast(scenario.toast)
     const steps = scenario.open === undefined ? [] : [scenario.open].flat()
     let next = 0
     let frame = 0
@@ -170,9 +144,7 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
     }
     frame = requestAnimationFrame(clickNext)
     return () => cancelAnimationFrame(frame)
-  }, [scenario, start, showToast])
-
-  if (scenario.crash) return <CrashPreview crash={scenario.crash} theme={theme} platform={platform} windowActions={host} onOpen={(name) => onOpen({ scenario: name, theme: themeChoice })} />
+  }, [scenario, showToast])
 
   const closePanel = () => setPanel(undefined)
   const popoverSide = narrow ? 'collapsed' as const : 'expanded' as const
@@ -225,7 +197,6 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
   const goBack = () => setTrail(leavePage)
   const highlightId = findPreviewPage(activeId)?.highlightId ?? activeId
 
-<<<<<<< HEAD
   const context: PreviewContext = {
     platform,
     theme,
@@ -238,43 +209,6 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
     goTo,
     back: { label: describePage(pageBehind(trail)), shortcut: platform === 'macos' ? '⌘[' : 'Alt ←', onBack: goBack },
     close: () => setOverId(undefined),
-=======
-  if (scenario.page === 'login') {
-    const loginHandlers = createPreviewLoginHandlers({
-      site: scenario.login?.site,
-      codeLoginEnabled: scenario.login?.codeLoginEnabled,
-    })
-    /** 登录成功先让小鸟高兴一下，再进首页，提示条跟着过去。 */
-    async function enter(answer: LoginActionResult | Promise<LoginActionResult> = {}): Promise<LoginActionResult> {
-      const result = await answer
-      if (result.ok) window.setTimeout(() => onOpen({ scenario: '', theme: themeChoice, toast: { text: result.toast ?? '欢迎回来' } }), 900)
-      return result
-    }
-    return (
-      <SignedOutShell
-        platform={platform}
-        theme={theme}
-        windowActions={host}
-        toast={toast}
-        onToastDismiss={dismissToast}
-      >
-        <LoginPage
-          {...scenario.login}
-          platform={platform}
-          dark={theme === 'dark'}
-          legalDocuments={previewLegalDocuments}
-          {...loginHandlers}
-          onSubmit={(payload) => enter(loginHandlers.onSubmit?.(payload))}
-          onVerifyCode={(code, purpose) => enter(loginHandlers.onVerifyCode?.(code, purpose))}
-          onSelectSavedAccount={(accountId) => enter(loginHandlers.onSelectSavedAccount?.(accountId))}
-          onSkipSetPassword={() => enter(loginHandlers.onSkipSetPassword?.())}
-          onContactSupport={() => showToast({ text: '已打开帮助与客服' })}
-          onOpenWebsite={() => showToast({ text: '已在浏览器中打开' })}
-          onNotify={(message) => showToast({ text: message })}
-        />
-      </SignedOutShell>
-    )
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
   }
 
   if (scenario.place === 'window') return scenario.draw?.(context)
@@ -291,13 +225,9 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
     <AppShell
       platform={platform}
       theme={theme}
-<<<<<<< HEAD
       insideApp={sidebarApps.some(({ id }) => id === highlightId)}
       onBack={activeId === 'home' ? undefined : goBack}
       overHero={!pageFailed && activeId === 'home'}
-=======
-      overHero={!page.failed && pageTitle === undefined}
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
@@ -308,12 +238,8 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
         entries: sidebarEntries,
         apps: sidebarApps,
         account,
-<<<<<<< HEAD
         activeId: pageFailed ? '' : highlightId,
         counts: scenario.counts,
-=======
-        activeId: page.failed ? '' : activeId,
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
         notice: scenario.notice,
         openPanel: panel,
         onNavigate: (id) => goTo(id, 'sidebar'),
@@ -326,16 +252,12 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
         onNoticeAction: notYet,
       }}
     >
-<<<<<<< HEAD
-      {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : activeId !== 'home' ? <Fragment key={activeId}>{drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} />}</Fragment> : <HomePage
-=======
       <PageBoundary
-        key={page.visit}
-        onFail={() => setPage((current) => markPageFailed(current, page.visit))}
-        failure={<PageError onReload={() => setActiveId(activeId)} onHome={() => setActiveId('home')} onSupport={notYet} />}
+        key={`${activeId}:${visit}`}
+        onFail={() => setPageFailed(true)}
+        failure={<PageError onReload={reloadPage} onHome={() => goTo('home', 'sidebar')} onSupport={notYet} />}
       >
-      {scenario.pageFailed && page.visit === 0 ? <BrokenPage /> : pageTitle !== undefined ? <UnfinishedPage title={pageTitle} onHome={() => setActiveId('home')} /> : <HomePage
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
+        {pageFailed ? <BrokenPage /> : activeId !== 'home' ? <Fragment key={activeId}>{drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} />}</Fragment> : <HomePage
         openFeatures={openFeatures}
         dark={theme === 'dark'}
         now={now}
@@ -352,13 +274,10 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
         onMoreIdeas={notYet}
         onAllWorks={notYet}
       />}
-<<<<<<< HEAD
+      </PageBoundary>
       {overId !== undefined && (settingsSection
         ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={goTo} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
-=======
-      </PageBoundary>
->>>>>>> feat(panels): add the page shown when the whole interface cannot load
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}
       {dialog === 'new-conversation' && <NewConversationDialog composer={<Composer {...composer} openFeatures={openFeatures} />} suggestions={quickStartItems.slice(0, 4)} onSuggestion={(item) => setText(item.prompt)} onClose={closeDialog} />}
@@ -384,7 +303,7 @@ function PreviewWindow({ start, onOpen }: { start: PreviewStart; onOpen(next: Pr
             onThemeChange={setThemeChoice}
             onOpen={closePanel}
             onSwitchAccount={closePanel}
-            onSignOut={() => onOpen({ scenario: '登录6_退出后', theme: themeChoice })}
+            onSignOut={closePanel}
           />
         </Popover>
       )}

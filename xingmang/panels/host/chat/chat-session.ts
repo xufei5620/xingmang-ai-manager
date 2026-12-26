@@ -1,0 +1,675 @@
+import type {
+  ChatConversationDetail,
+  ChatConversationSummary,
+  ChatDomainEvent,
+  ChatDomainService,
+  ChatErrorCode,
+  ChatInteractiveResponseInput,
+  ChatPlanDecision,
+  ChatProviderCatalogSnapshot,
+  ChatProviderOption,
+  UiResult,
+} from '../../../core/index'
+import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
+import { createEventBuffer, prependEarlier } from '../../pages/conversation/conversation-store'
+import type { FileDiff } from '../../pages/conversation/FileChanges'
+import { findLast } from '../../pages/conversation/find-last'
+import type { QuestionResponse } from '../../pages/conversation/question-draft'
+import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLogEntry } from '../../pages/conversation/question-log'
+import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
+import type { ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
+import { createObservable } from '../observable'
+import { applyChatEvent } from '../../pages/conversation/conversation-store'
+import { createDraftStore, type ChatDrafts, type ConversationDraft, type DraftStorage } from './chat-drafts'
+import { replayEvents } from './pending-events'
+import { applySelectionChange, describeMissingProvider, diffChoice, emptyChoice, settleChoice, toComposerProvider, toExplicitOptions, type ChatChoice } from './provider-options'
+
+export interface OpenConversation {
+  status: 'loading' | 'failed' | 'ready'
+  detail?: ChatConversationDetail
+  text: string
+  /** 客户在这条对话里改过的选项。没改过就照对话自己记的。 */
+  choice?: ChatChoice
+  outgoing?: OutgoingMessage
+  earlier: 'idle' | 'loading' | 'failed'
+  answeringRequestId?: string
+  diffs: Readonly<Record<string, FileDiff>>
+  questionLog: ReadonlyArray<QuestionLogEntry>
+  rechargedBalanceLabel?: string
+}
+
+export interface ChatSessionState {
+  catalog: 'loading' | 'failed' | 'ready'
+  options: ReadonlyArray<ChatProviderOption>
+  providers: ReadonlyArray<ComposerProvider>
+  providerId: string
+  choices: Readonly<Record<string, ChatChoice>>
+  /** 要告诉客户的一句，例如原来的模型没有了、换成了哪个。 */
+  notices: Readonly<Record<string, string>>
+  homeText: string
+  creating: boolean
+  folders: ReadonlyArray<ComposerFolder>
+  folderId: string | null
+  list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean }
+  conversations: Readonly<Record<string, OpenConversation>>
+}
+
+export interface ChatSessionOptions {
+  readonly chat: ChatDomainService
+  readonly storage: DraftStorage | null
+  createId(): string
+  now(): Date
+  notify(text: string): void
+}
+
+const emptyState: ChatSessionState = {
+  catalog: 'loading',
+  options: [],
+  providers: [],
+  providerId: '',
+  choices: {},
+  notices: {},
+  homeText: '',
+  creating: false,
+  folders: [],
+  folderId: null,
+  list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
+  conversations: {},
+}
+
+const emptyConversation: OpenConversation = { status: 'loading', text: '', earlier: 'idle', diffs: {}, questionLog: [] }
+
+const unfinishedMessage = '操作未完成，请重试'
+const maximumTitleLength = 40
+
+/** 停下来的卡片认得的原因；别的只写“未发送”，原因放在提示条里。 */
+const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
+  'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
+  'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'MODEL_UNAVAILABLE', 'BACKEND_GUARD_BLOCKED',
+])
+
+/** 对话名先取客户说的第一行。看着像密钥的不拿来当名字。 */
+export function deriveTitle(text: string): string | undefined {
+  const line = text.split(/[\r\n]/).map((part) => part.replace(/[\u0000-\u001f\u007f\ufffd]/g, ' ').replace(/\s+/g, ' ').trim()).find((part) => part !== '')
+  if (!line || /\b(?:sk-|gh[pousr]_|Bearer\s)/i.test(line)) return undefined
+  return [...line].slice(0, maximumTitleLength).join('').trim()
+}
+
+function choiceOf({ modelId, reasoningEffort, permissionMode, interactionMode, fastMode }: ChatChoice): ChatChoice {
+  return { modelId, reasoningEffort, permissionMode, interactionMode, fastMode }
+}
+
+function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSummary): number {
+  return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
+}
+
+export type ChatSession = ReturnType<typeof createChatSession>
+
+/** 对话这一块的状态：首页输入框、历史列表、打开过的每条对话。界面只读这一份，点了什么都从这里出去。 */
+export function createChatSession(options: ChatSessionOptions) {
+  const { chat, notify, now } = options
+  const store = createObservable<ChatSessionState>(emptyState)
+  const drafts = createDraftStore(options.storage)
+  const ledgers = new Map<string, SendLedger>()
+  const loads = new Map<string, { events: ChatDomainEvent[] }>()
+  const buffers = new Map<string, ReturnType<typeof createEventBuffer>>()
+  /** 换人、退出就加一：上一个人还没回来的结果一律不要。 */
+  let generation = 0
+  let owner: string | null = null
+  let catalogRead = 0
+  let listRead = 0
+  let lastBalance: number | undefined
+
+  function update(change: Partial<ChatSessionState>) {
+    store.setState((current) => ({ ...current, ...change }))
+  }
+
+  function patch(id: string, change: (current: OpenConversation) => OpenConversation) {
+    store.setState((current) => {
+      const previous = current.conversations[id]
+      if (!previous) return current
+      const next = change(previous)
+      return next === previous ? current : { ...current, conversations: { ...current.conversations, [id]: next } }
+    })
+  }
+
+  function conversation(id: string): OpenConversation | undefined {
+    return store.getState().conversations[id]
+  }
+
+  async function ask<T>(run: () => Promise<UiResult<T, ChatErrorCode>>): Promise<UiResult<T, ChatErrorCode | 'NO_ANSWER'>> {
+    try {
+      return await run()
+    } catch {
+      return { ok: false, error: { code: 'NO_ANSWER', customerMessage: unfinishedMessage, retryable: true } }
+    }
+  }
+
+  function saveDrafts() {
+    if (owner === null) return
+    const { homeText, conversations } = store.getState()
+    const saved: Record<string, ConversationDraft> = {}
+    for (const [id, { text, outgoing }] of Object.entries(conversations)) {
+      const ledger = ledgers.get(id)
+      if (text === '' && !(ledger && outgoing)) continue
+      saved[id] = { ...(text === '' ? {} : { text }), ...(ledger && outgoing ? { pending: { text: outgoing.text, ledger } } : {}) }
+    }
+    drafts.write(owner, { home: homeText, conversations: { ...savedDrafts.conversations, ...saved, ...cleared(conversations, saved) } })
+  }
+
+  /** 存着、这次还没打开过的那些草稿先留着，打开过又清空的才去掉。 */
+  let savedDrafts: ChatDrafts = { home: '', conversations: {} }
+  function cleared(open: ChatSessionState['conversations'], saved: Record<string, ConversationDraft>): Record<string, ConversationDraft> {
+    return Object.fromEntries(Object.keys(open).filter((id) => !(id in saved)).map((id) => [id, {}]))
+  }
+
+  function providerOf(providerId: string): ComposerProvider {
+    return store.getState().providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
+  }
+
+  function applyCatalog(snapshot: ChatProviderCatalogSnapshot) {
+    const providers = snapshot.providers.map(toComposerProvider)
+    const missing = snapshot.missingDefaultProviderNotice
+    store.setState((current) => {
+      const kept = providers.some(({ id }) => id === current.providerId)
+      const choices = Object.fromEntries(Object.entries(current.choices).flatMap(([id, choice]) => {
+        const provider = providers.find((candidate) => candidate.id === id)
+        return provider ? [[id, settleChoice(provider, choice)]] : []
+      }))
+      return {
+        ...current,
+        catalog: 'ready',
+        options: snapshot.providers,
+        providers,
+        providerId: kept ? current.providerId : snapshot.defaultProviderId ?? providers[0]?.id ?? '',
+        choices,
+        notices: missing?.fallbackValue ? { ...current.notices, [missing.fallbackValue]: missing.customerMessage } : current.notices,
+      }
+    })
+    void loadDefaults(store.getState().providerId)
+  }
+
+  async function loadDefaults(providerId: string) {
+    const provider = store.getState().providers.find(({ id }) => id === providerId)
+    if (!provider || provider.unavailable || store.getState().choices[providerId]) return
+    const started = generation
+    const result = await ask(() => chat.getDefaults({ providerId }))
+    // 读的时候客户已经自己选了，以客户的为准。
+    if (started !== generation || store.getState().choices[providerId]) return
+    const latest = providerOf(providerId)
+    const notice = result.ok ? result.data.missingNotices[0]?.customerMessage : undefined
+    store.setState((current) => ({
+      ...current,
+      choices: { ...current.choices, [providerId]: settleChoice(latest, result.ok ? choiceOf(result.data) : emptyChoice) },
+      notices: notice === undefined ? current.notices : { ...current.notices, [providerId]: notice },
+    }))
+  }
+
+  async function loadCatalog(): Promise<void> {
+    const started = generation
+    const read = catalogRead += 1
+    if (store.getState().options.length === 0) update({ catalog: 'loading' })
+    const result = await ask(() => chat.listProviders())
+    if (started !== generation || read !== catalogRead) return
+    if (result.ok) applyCatalog(result.data)
+    // 正在换登录时读不到，换完主程序会说一声，到时再读。
+    else if (result.error.code !== 'ACCOUNT_SWITCHED' && store.getState().options.length === 0) update({ catalog: 'failed' })
+  }
+
+  async function loadList(): Promise<void> {
+    const started = generation
+    const read = listRead += 1
+    const result = await ask(() => chat.listConversations({ limit: 50 }))
+    if (started !== generation || read !== listRead) return
+    if (result.ok) {
+      const { items, nextCursor } = result.data
+      update({ list: { status: 'ready', items: [...items].sort(byUpdatedAt), nextCursor, loadingMore: false } })
+    } else if (result.error.code !== 'ACCOUNT_SWITCHED') {
+      store.setState((current) => current.list.status === 'ready' ? current : { ...current, list: { ...current.list, status: 'failed' } })
+    }
+  }
+
+  function noteSummary(summary: ChatConversationSummary) {
+    store.setState((current) => {
+      if (current.list.status !== 'ready') return current
+      const items = [summary, ...current.list.items.filter(({ conversationId }) => conversationId !== summary.conversationId)].sort(byUpdatedAt)
+      return { ...current, list: { ...current.list, items } }
+    })
+  }
+
+  function applyEvents(id: string, events: ReadonlyArray<ChatDomainEvent>) {
+    patch(id, (current) => events.reduce<OpenConversation>((view, event) => {
+      if (!view.detail) return view
+      const next = { ...view, questionLog: logQuestionEvent(view.questionLog, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
+      return event.type === 'turn-started' ? { ...next, outgoing: undefined, rechargedBalanceLabel: undefined } : next
+    }, current))
+  }
+
+  function bufferOf(id: string) {
+    const existing = buffers.get(id)
+    if (existing) return existing
+    const buffer = createEventBuffer((events) => applyEvents(id, events))
+    buffers.set(id, buffer)
+    return buffer
+  }
+
+  function receive(event: ChatDomainEvent) {
+    if (event.type === 'account-scope-reset') {
+      // 换登录时对话服务是停着的，放开以后再读一遍。换没换人由外面说，这里不清东西。
+      if (event.lease && owner !== null) refresh()
+      return
+    }
+    if (owner === null) return
+    if (event.type === 'providers-changed') {
+      catalogRead += 1
+      applyCatalog(event.snapshot)
+      return
+    }
+    if (event.type === 'conversation-created' || event.type === 'conversation-updated') noteSummary(event.conversation)
+    const id = event.type === 'conversation-created' || event.type === 'conversation-updated' ? event.conversation.conversationId : 'conversationId' in event ? event.conversationId : undefined
+    if (id === undefined || !conversation(id)) return
+    const load = loads.get(id)
+    if (load) load.events.push(event)
+    else bufferOf(id).push(event)
+  }
+
+  async function readConversation(id: string): Promise<void> {
+    const started = generation
+    const load = { events: [] }
+    buffers.get(id)?.clear()
+    loads.set(id, load)
+    patch(id, (current) => current.status === 'failed' ? { ...current, status: 'loading' } : current)
+    const result = await ask(() => chat.getConversation({ conversationId: id }))
+    if (started !== generation || loads.get(id) !== load) return
+    loads.delete(id)
+    if (!result.ok) {
+      patch(id, (current) => {
+        // 已经画出来的内容不因为后来一次没读到就收走；攒着的事件接着用。
+        if (current.detail) return current
+        return { ...current, status: 'failed' }
+      })
+      if (conversation(id)?.detail) applyEvents(id, load.events)
+      return
+    }
+    const detail = replayEvents(result.data, load.events, now)
+    patch(id, (current) => {
+      const outgoing = settleOutgoing(current.outgoing, detail, id)
+      const questionLog = current.detail ? load.events.reduce((log, event) => logQuestionEvent(log, current.detail ?? detail, event), current.questionLog) : current.questionLog
+      return { ...current, status: 'ready', detail, outgoing, questionLog }
+    })
+    saveDrafts()
+  }
+
+  /** 重新读到对话以后：那一句已经在里面了就收掉；不在，就写“未发送”，再点还用原来的编号。 */
+  function settleOutgoing(outgoing: OutgoingMessage | undefined, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
+    if (!outgoing || inFlight.has(id)) return outgoing
+    if (findLast(detail.messages, ({ role }) => role === 'user')?.content === outgoing.text) {
+      ledgers.delete(id)
+      return undefined
+    }
+    return outgoing.status.kind === 'sending' ? { ...outgoing, status: { kind: 'unsent' } } : outgoing
+  }
+
+  const inFlight = new Set<string>()
+
+  function show(id: string, detail?: ChatConversationDetail) {
+    if (conversation(id)) return
+    const { text = '', pending } = savedDrafts.conversations[id] ?? {}
+    if (pending) ledgers.set(id, pending.ledger)
+    store.setState((current) => ({
+      ...current,
+      conversations: {
+        ...current.conversations,
+        [id]: {
+          ...emptyConversation,
+          text,
+          ...(pending ? { outgoing: { text: pending.text, attachments: [], status: { kind: 'sending' as const } } } : {}),
+          ...(detail ? { status: 'ready' as const, detail } : {}),
+        },
+      },
+    }))
+  }
+
+  function open(id: string) {
+    const known = conversation(id)
+    if (!known) show(id)
+    if (!known || known.status === 'failed') void readConversation(id)
+  }
+
+  function isBusy({ detail, outgoing }: OpenConversation): boolean {
+    return outgoing?.status.kind === 'sending' || detail?.activeTurnId != null || (detail !== undefined && ['running', 'awaiting-answer', 'stopping'].includes(detail.runState))
+  }
+
+  function choiceFor(id: string): ChatChoice {
+    const view = conversation(id)
+    if (!view?.detail) return emptyChoice
+    return settleChoice(providerOf(view.detail.providerId), view.choice ?? choiceOf(view.detail))
+  }
+
+  /** 唯一往外发一句话的地方。编号先存好再发；结果说不准时停下来，不自己再发一次。 */
+  async function submit(id: string, text: string, keepsNumber: boolean): Promise<void> {
+    const view = conversation(id)
+    if (!view?.detail || text.trim() === '' || isBusy(view) || inFlight.has(id)) return
+    const started = generation
+    const choice = choiceFor(id)
+    const ledger = prepareSend(keepsNumber ? ledgers.get(id) ?? null : null, {
+      conversationId: id,
+      text,
+      attachmentIds: [],
+      modelId: choice.modelId ?? undefined,
+      effortId: choice.reasoningEffort ?? undefined,
+      permissionId: choice.permissionMode ?? undefined,
+      fast: Boolean(choice.fastMode),
+      planMode: choice.interactionMode === 'plan',
+    }, options.createId)
+    ledgers.set(id, ledger)
+    inFlight.add(id)
+    patch(id, (current) => ({ ...current, outgoing: { text, attachments: [], status: { kind: 'sending' } }, rechargedBalanceLabel: undefined }))
+    saveDrafts()
+    const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice) }))
+    if (started !== generation) return
+    inFlight.delete(id)
+    if (result.ok && result.data.accepted) {
+      ledgers.delete(id)
+      const { userMessageId } = result.data
+      // 开始的那条事件一般先到；没到的（例如同一个编号点了第二次）重新读一次就有了。
+      if (conversation(id)?.detail?.messages.some(({ messageId }) => messageId === userMessageId)) patch(id, (current) => ({ ...current, outgoing: undefined }))
+      else await readConversation(id)
+      saveDrafts()
+      return
+    }
+    const failure = result.ok ? { code: result.data.accepted ? 'BACKEND_GUARD_BLOCKED' as const : result.data.blocked.code, customerMessage: result.data.accepted ? undefined : result.data.blocked.customerMessage } : result.error
+    settleFailure(id, text, failure)
+    saveDrafts()
+  }
+
+  function settleFailure(id: string, text: string, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
+    const giveBack = (current: OpenConversation): OpenConversation => ({ ...current, outgoing: undefined, text: current.text === '' ? text : current.text })
+    // 客户在它开始之前就点了停止，字放回输入框。
+    if (code === 'TURN_NOT_RUNNING') return patch(id, giveBack)
+    if (code === 'TURN_ALREADY_RUNNING') {
+      patch(id, giveBack)
+      if (customerMessage) notify(customerMessage)
+      return
+    }
+    // 换登录、没等到回话时，那一句可能已经交出去了。
+    const uncertain = code === 'BACKEND_GUARD_BLOCKED' || code === 'ACCOUNT_SWITCHED' || code === 'NO_ANSWER'
+    if (uncertain) {
+      patch(id, (current) => current.outgoing ? { ...current, outgoing: { ...current.outgoing, status: { kind: 'blocked', code: 'BACKEND_GUARD_BLOCKED' } } } : current)
+      void readConversation(id)
+      return
+    }
+    const known = noticeCodes.has(code)
+    patch(id, (current) => ({ ...current, outgoing: { text, attachments: [], status: known ? { kind: 'blocked', code, customerMessage } : { kind: 'unsent' } } }))
+    if (!known && customerMessage) notify(customerMessage)
+  }
+
+  async function answer(id: string, input: ChatInteractiveResponseInput, onAccepted?: () => void): Promise<void> {
+    const started = generation
+    if (conversation(id)?.answeringRequestId === input.requestId) return
+    patch(id, (current) => ({ ...current, answeringRequestId: input.requestId }))
+    const result = await ask(() => chat.respondInteractiveRequest(input))
+    if (started !== generation) return
+    if (result.ok) {
+      onAccepted?.()
+      return
+    }
+    patch(id, (current) => current.answeringRequestId === input.requestId ? { ...current, answeringRequestId: undefined } : current)
+    notify(result.error.customerMessage)
+    if (result.error.code === 'INTERACTIVE_REQUEST_EXPIRED' || result.error.code === 'NO_ANSWER') void readConversation(id)
+  }
+
+  function refresh() {
+    void loadCatalog()
+    void loadList()
+    for (const id of Object.keys(store.getState().conversations)) void readConversation(id)
+  }
+
+  function clear() {
+    generation += 1
+    for (const buffer of buffers.values()) buffer.clear()
+    buffers.clear()
+    loads.clear()
+    ledgers.clear()
+    inFlight.clear()
+    lastBalance = undefined
+    savedDrafts = { home: '', conversations: {} }
+    store.setState(() => emptyState)
+  }
+
+  const unsubscribe = chat.subscribe(receive)
+
+  return {
+    getState: store.getState,
+    subscribe: store.subscribe,
+
+    /**
+     * 现在是谁。同一个人重新登录：内容留着，重新读一遍。换了人、退出：上一个人的全部清掉。
+     * 登录过期不要传 null，等重新登录以后再说；那段时间内容还在屏幕上，只是发不出去。
+     */
+    signIn(next: string | null) {
+      if (next === owner && next !== null) {
+        // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。
+        update({ folders: [], folderId: null })
+        refresh()
+        return
+      }
+      clear()
+      if (owner !== null || next === null) drafts.clear()
+      owner = next
+      if (next === null) return
+      savedDrafts = drafts.read(next)
+      update({ homeText: savedDrafts.home })
+      refresh()
+    },
+
+    reloadCatalog: loadCatalog,
+
+    setHomeText(text: string) {
+      update({ homeText: text })
+      saveDrafts()
+    },
+
+    selectProvider(providerId: string) {
+      update({ providerId })
+      void loadDefaults(providerId)
+      void ask(() => chat.setDefaultProvider({ providerId }))
+    },
+
+    changeHomeSelection(change: Partial<ComposerSelection>) {
+      const { providerId, choices } = store.getState()
+      const before = choices[providerId] ?? emptyChoice
+      const after = applySelectionChange(providerOf(providerId), before, change)
+      store.setState((current) => {
+        const notices = { ...current.notices }
+        delete notices[providerId]
+        return { ...current, notices, choices: { ...current.choices, [providerId]: after } }
+      })
+      void ask(() => chat.updateDefaults({ providerId, ...diffChoice(before, after) }))
+    },
+
+    selectFolder(folderId: string | null) {
+      update({ folderId })
+    },
+
+    async browseFolder() {
+      const started = generation
+      const result = await ask(() => chat.selectProjectFolder())
+      if (started !== generation) return
+      if (!result.ok) return notify(result.error.customerMessage)
+      const { folder } = result.data
+      if (!folder) return
+      store.setState((current) => ({
+        ...current,
+        folderId: folder.folderId,
+        folders: [...current.folders.filter(({ id }) => id !== folder.folderId), { id: folder.folderId, name: folder.displayName }],
+      }))
+    },
+
+    /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
+    async sendFromHome(): Promise<string | undefined> {
+      const { homeText, creating, providerId, choices, folderId } = store.getState()
+      const choice = choices[providerId]
+      if (creating || homeText.trim() === '' || !choice) return undefined
+      const started = generation
+      update({ creating: true })
+      const input = { providerId, ...toExplicitOptions(choice), ...(folderId === null ? {} : { projectFolderId: folderId }) }
+      const title = deriveTitle(homeText)
+      let result = await ask(() => chat.createConversation(title === undefined ? input : { ...input, title }))
+      // 主程序对名字查得更细，名字不合适不该让整句话发不出去。建对话不花钱，可以再建一次。
+      if (!result.ok && result.error.code === 'INVALID_INPUT' && title !== undefined && started === generation) result = await ask(() => chat.createConversation(input))
+      if (started !== generation) return undefined
+      update({ creating: false })
+      if (!result.ok) {
+        notify(result.error.customerMessage)
+        return undefined
+      }
+      const detail = result.data
+      show(detail.conversationId, detail)
+      noteSummary(detail)
+      patch(detail.conversationId, (current) => ({ ...current, choice }))
+      update({ homeText: '', folderId: null })
+      void submit(detail.conversationId, homeText, false)
+      return detail.conversationId
+    },
+
+    open,
+    reload: (id: string) => readConversation(id),
+
+    setText(id: string, text: string) {
+      patch(id, (current) => ({ ...current, text }))
+      saveDrafts()
+    },
+
+    choiceFor,
+
+    changeSelection(id: string, change: Partial<ComposerSelection>) {
+      const providerId = conversation(id)?.detail?.providerId
+      if (providerId === undefined) return
+      // 只改这一边：每次发送都把选项写全，主程序照着用，也照着记。
+      const choice = applySelectionChange(providerOf(providerId), choiceFor(id), change)
+      patch(id, (current) => ({ ...current, choice }))
+    },
+
+    send(id: string) {
+      const view = conversation(id)
+      if (!view || isBusy(view) || inFlight.has(id)) return
+      const { text } = view
+      patch(id, (current) => ({ ...current, text: '' }))
+      void submit(id, text, true)
+    },
+
+    /** 没发出去的那一句再发一次，编号不变：主程序认得出是同一句，不会发成两句。 */
+    resend(id: string) {
+      const text = conversation(id)?.outgoing?.text
+      if (text !== undefined) void submit(id, text, true)
+    },
+
+    /** 在这条对话里发一句新的话，算新的一轮。 */
+    say(id: string, text: string) {
+      void submit(id, text, false)
+    },
+
+    /** 把那一轮客户的原话重新发一次。只在那一轮什么都没做时才有这个按钮。 */
+    retry(id: string, turnId: string) {
+      const asked = conversation(id)?.detail?.messages.find((message) => message.turnId === turnId && message.role === 'user')
+      if (asked) void submit(id, asked.content, false)
+    },
+
+    async stop(id: string) {
+      const started = generation
+      patch(id, (current) => current.detail ? { ...current, detail: { ...current.detail, runState: 'stopping' } } : current)
+      const result = await ask(() => chat.stopTurn({ conversationId: id }))
+      if (started !== generation || result.ok) return
+      if (result.error.code !== 'TURN_NOT_RUNNING') notify(result.error.customerMessage)
+      await readConversation(id)
+    },
+
+    async loadEarlier(id: string) {
+      const view = conversation(id)
+      const beforeMessageId = view?.detail?.historyPagination?.nextBeforeMessageId
+      if (!view || !beforeMessageId || view.earlier === 'loading') return
+      const started = generation
+      patch(id, (current) => ({ ...current, earlier: 'loading' }))
+      const result = await ask(() => chat.getConversation({ conversationId: id, beforeMessageId }))
+      if (started !== generation) return
+      patch(id, (current) => result.ok && current.detail ? { ...current, earlier: 'idle', detail: prependEarlier(current.detail, result.data) } : { ...current, earlier: 'failed' })
+    },
+
+    respondToApproval(id: string, requestId: string, decision: 'allow-once' | 'deny') {
+      return answer(id, { kind: 'permission', conversationId: id, requestId, decision })
+    },
+
+    decidePlan(id: string, requestId: string, decision: ChatPlanDecision) {
+      return answer(id, { kind: 'plan', conversationId: id, requestId, decision })
+    },
+
+    answerQuestion(id: string, requestId: string, response: QuestionResponse) {
+      const asked = conversation(id)
+      const request = asked?.detail?.pendingRequest
+      if (!asked?.detail || request?.kind !== 'question' || request.requestId !== requestId) return undefined
+      const { detail } = asked
+      return answer(id, { kind: 'question', conversationId: id, requestId, ...response }, () => patch(id, (current) => ({ ...current, questionLog: logQuestionResponse(current.questionLog, current.detail ?? detail, request, response) })))
+    },
+
+    answerLate(id: string, text: string, requestId: string) {
+      patch(id, (current) => ({ ...current, questionLog: settleQuestion(current.questionLog, requestId) }))
+      void submit(id, text, false)
+    },
+
+    async requestDiff(id: string, changeId: string) {
+      if (conversation(id)?.diffs[changeId]?.status === 'loading') return
+      const started = generation
+      const set = (diff: FileDiff) => patch(id, (current) => ({ ...current, diffs: { ...current.diffs, [changeId]: diff } }))
+      set({ status: 'loading' })
+      const result = await ask(() => chat.getFileChangeDiff({ conversationId: id, changeId }))
+      if (started === generation) set(result.ok ? { status: 'ready', text: result.data.diffText, truncated: result.data.truncated } : { status: 'failed' })
+    },
+
+    async openFile(id: string, changeId: string) {
+      const result = await ask(() => chat.openFileChangeInSystemApp({ conversationId: id, changeId }))
+      if (!result.ok) notify(result.error.customerMessage)
+      else if (result.data.customerMessage) notify(result.data.customerMessage)
+    },
+
+    async revealFile(id: string, changeId: string) {
+      const result = await ask(() => chat.revealFileChangeInFolder({ conversationId: id, changeId }))
+      if (!result.ok) notify(result.error.customerMessage)
+    },
+
+    reloadList: loadList,
+
+    async loadMore() {
+      const { list } = store.getState()
+      if (list.status !== 'ready' || list.nextCursor === null || list.loadingMore) return
+      const started = generation
+      const cursor = list.nextCursor
+      update({ list: { ...list, loadingMore: true } })
+      const result = await ask(() => chat.listConversations({ limit: 50, cursor }))
+      if (started !== generation) return
+      store.setState((current) => {
+        if (!result.ok) return { ...current, list: { ...current.list, loadingMore: false } }
+        const known = new Set(current.list.items.map(({ conversationId }) => conversationId))
+        const items = [...current.list.items, ...result.data.items.filter(({ conversationId }) => !known.has(conversationId))]
+        return { ...current, list: { status: 'ready', items, nextCursor: result.data.nextCursor, loadingMore: false } }
+      })
+    },
+
+    /** 余额变多了：停在“余额不足”的对话换成“充值成功”。 */
+    noteBalance(amount: number, label: string) {
+      const recharged = lastBalance !== undefined && amount > lastBalance
+      lastBalance = amount
+      if (!recharged) return
+      for (const [id, { detail, outgoing }] of Object.entries(store.getState().conversations)) {
+        const blocked = outgoing?.status.kind === 'blocked' && outgoing.status.code === 'INSUFFICIENT_BALANCE'
+        if (blocked || detail?.lastStopReason === 'insufficient-balance') patch(id, (current) => ({ ...current, rechargedBalanceLabel: label }))
+      }
+    },
+
+    dispose() {
+      unsubscribe()
+      generation += 1
+      for (const buffer of buffers.values()) buffer.clear()
+    },
+  }
+}
