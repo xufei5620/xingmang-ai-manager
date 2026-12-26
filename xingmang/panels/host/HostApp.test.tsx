@@ -12,7 +12,7 @@ function draw(initialState: HostUiState, initialPageId?: 'home' | 'history'): st
 
 describe('panels 1.0 host entry', () => {
   it('shows neither the login page nor the app before the sign-in is known', () => {
-    const html = draw(createInitialHostState())
+    const html = draw({ ...createInitialHostState(), platform: 'windows' })
     expect(html).not.toContain('想做什么，交给星芒')
     expect(html).not.toContain('xm-sidebar')
     expect(html).toContain('aria-label="关闭"')
