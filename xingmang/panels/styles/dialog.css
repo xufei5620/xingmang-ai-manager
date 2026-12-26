@@ -2,7 +2,9 @@
 .xm-dialog-layer { position: absolute; inset: 0; z-index: 45; display: flex; flex-direction: column; align-items: center; pointer-events: auto; }
 .xm-dialog-scrim { position: absolute; inset: 0; background: #16294a5c; backdrop-filter: blur(9px); animation: xm-fade .18s; }
 .xm-dialog-layer > :not(.xm-dialog-scrim, .xm-dialog-nested) { position: relative; flex: 0 1 auto; min-height: 0; margin-bottom: 24px; outline: 0; animation: xm-rise .18s ease-out; }
-.xm-dialog-layer[style*='center'] > :not(.xm-dialog-scrim, .xm-dialog-nested) { margin-block: 24px; }
+/* 居中用类名来选：按 style 里的字来选，页面上每动一下浏览器都要把整页核一遍。 */
+.xm-dialog-layer.centered { justify-content: center; }
+.xm-dialog-layer.centered > :not(.xm-dialog-scrim, .xm-dialog-nested) { margin-block: 24px; }
 .xm-dialog-nested { position: absolute; inset: 0; pointer-events: none; }
 .xm-dialog-nested > * { pointer-events: auto; }
 .xm-dialog { background: var(--card); border-radius: 26px; box-shadow: 0 0 0 1px var(--line), 0 40px 100px #0c1a3366; overflow: hidden auto; }

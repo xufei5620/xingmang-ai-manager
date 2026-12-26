@@ -58,9 +58,9 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
   }
 
   if (!overlayRoot) return null
-  const style: CSSProperties = topPercent === undefined ? { justifyContent: 'center' } : { paddingTop: `${topPercent}cqb` }
+  const style: CSSProperties | undefined = topPercent === undefined ? undefined : { paddingTop: `${topPercent}cqb` }
   return createPortal(
-    <div ref={layer} className="xm-dialog-layer" style={style} onKeyDown={closeOnEscape}>
+    <div ref={layer} className={classNames('xm-dialog-layer', topPercent === undefined && 'centered')} style={style} onKeyDown={closeOnEscape}>
       {/* 点空白处不把焦点带走，正在填的输入框接着能打字。 */}
       <div className="xm-dialog-scrim" onMouseDown={(event) => event.preventDefault()} onClick={closeOnScrim ? onClose : undefined} />
       <div ref={panel} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={classNames(!bare && 'xm-dialog', className)} style={{ width: `min(${width}px, 100% - 48px)` }}>
