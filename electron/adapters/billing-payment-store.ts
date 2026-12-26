@@ -1,0 +1,94 @@
+import path from 'node:path'
+import { isRecord } from '../input-guards'
+import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from '../safe-local-data'
+
+const label = '付款确认记录'
+const maximumBytes = 32 * 1024
+export const maximumStoredPayments = 20
+/** 过了这么久还没结果的，客户在订单里看，不再每次开机都去问。 */
+export const storedPaymentLifetimeMs = 3 * 24 * 60 * 60 * 1_000
+
+/** 一笔还没有结果的付款。只记查结果和给客户看要用的，不记付款地址、表单和任何凭据。 */
+export interface StoredPayment {
+  tradeNo: string
+  kind: 'topup' | 'subscription'
+  methodType: string
+  methodName: string
+  payable: { amount: number; currency: string } | null
+  topupAmount: number | null
+  creditedUsd: number | null
+  planId: number | null
+  planTitle: string | null
+  createdAt: string
+  expiresAt: string | null
+}
+
+export interface PaymentOwner {
+  readonly siteId: 'xm' | 'api'
+  readonly userId: number
+}
+
+export interface BillingPaymentStore {
+  read(owner: PaymentOwner): Promise<StoredPayment[]>
+  write(owner: PaymentOwner, payments: readonly StoredPayment[]): Promise<void>
+}
+
+function text(value: unknown, limit: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= limit
+}
+function amount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+function nullable(value: unknown, valid: (value: unknown) => boolean): boolean {
+  return value === null || valid(value)
+}
+function date(value: unknown): boolean {
+  return text(value, 64) && !Number.isNaN(Date.parse(value))
+}
+
+export function parseStoredPayment(value: unknown): StoredPayment | null {
+  if (!isRecord(value) || !text(value.tradeNo, 255) || (value.kind !== 'topup' && value.kind !== 'subscription')
+    || !text(value.methodType, 80) || !text(value.methodName, 80) || !date(value.createdAt)
+    || !nullable(value.expiresAt, date) || !nullable(value.topupAmount, amount) || !nullable(value.creditedUsd, amount)
+    || !nullable(value.planId, item => Number.isSafeInteger(item)) || !nullable(value.planTitle, item => text(item, 200))
+    || !nullable(value.payable, item => isRecord(item) && amount(item.amount) && text(item.currency, 16))) return null
+  const { tradeNo, kind, methodType, methodName, payable, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt } = value as unknown as StoredPayment
+  return {
+    tradeNo, kind, methodType, methodName, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt,
+    payable: payable && { amount: payable.amount, currency: payable.currency },
+  }
+}
+
+/** 每个账号一个文件，换账号时谁也读不到别人的。 */
+export function createBillingPaymentStore(rootDirectory: string): BillingPaymentStore {
+  const root = path.resolve(rootDirectory)
+  let tail: Promise<unknown> = Promise.resolve()
+
+  function fileFor({ siteId, userId }: PaymentOwner): string {
+    if ((siteId !== 'xm' && siteId !== 'api') || !Number.isSafeInteger(userId) || userId <= 0) throw new Error('付款账号标识格式错误')
+    return path.join(root, `${siteId}-${userId}.json`)
+  }
+  function queued<T>(work: () => Promise<T>): Promise<T> {
+    const result = tail.then(work)
+    tail = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  return {
+    read: owner => queued(async () => {
+      const content = await readSafeUtf8File(fileFor(owner), label, maximumBytes)
+      if (content === null) return []
+      let state: unknown
+      // 坏掉的记录当作没有：订单都在站点上，丢的只是「重启后自动去问一次」。
+      try { state = JSON.parse(content) } catch { return [] }
+      if (!isRecord(state) || state.version !== 1 || !Array.isArray(state.payments)) return []
+      return state.payments.slice(-maximumStoredPayments).flatMap(item => parseStoredPayment(item) ?? [])
+    }),
+    write: (owner, payments) => queued(async () => {
+      const file = fileFor(owner)
+      if (payments.length === 0) return removeSafeDataFile(file, label)
+      ensureSafeDataDirectory(root, label)
+      await writeAtomicSafeUtf8File(file, `${JSON.stringify({ version: 1, payments: payments.slice(-maximumStoredPayments) })}\n`, label)
+    }),
+  }
+}
