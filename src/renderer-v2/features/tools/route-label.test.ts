@@ -8,9 +8,24 @@ describe('toolRouteLabel', () => {
     expect(toolRouteLabel({ relayLine: 'other' }, 'account')).toEqual({ text: '线路：其他地址' })
   })
 
-  it('shows nothing when the main process did not recognise a xm line', () => {
+  it('shows nothing when the host did not report a line for the active site', () => {
     expect(toolRouteLabel({}, 'account')).toBeNull()
+    expect(toolRouteLabel({ relayRouteState: 'needs-confirmation' }, 'unknown')).toBeNull()
     expect(toolRouteLabel(undefined, 'manual')).toBeNull()
+  })
+
+  it.each(['unknown', 'changed', 'account'] as const)('explains once why a %s config of unverified origin was left on its line', (source) => {
+    expect(toolRouteLabel({ relayLine: 'direct', relayRouteState: 'needs-confirmation' }, source)).toEqual({
+      text: '线路2 · 没有自动换',
+      hint: '分不清这份配置是不是星芒写的，所以没有改它。要让它跟着当前账号走，打开「…」里的「配置…」，选好密钥后保存。',
+    })
+  })
+
+  it('respects a manual source marker without suggesting an account switch', () => {
+    expect(toolRouteLabel({ relayLine: 'primary', relayRouteState: 'needs-confirmation' }, 'manual')).toEqual({
+      text: '线路1 · 手动配置',
+      hint: '这份配置里的密钥是手动填的，星芒不会改。',
+    })
   })
 
   it('adds one state tag, managed elsewhere first, then restart, then manual', () => {

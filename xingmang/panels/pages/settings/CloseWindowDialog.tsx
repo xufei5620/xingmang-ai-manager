@@ -22,7 +22,7 @@ export function CloseWindowDialog({ platform, runningTaskCount, onConfirm, onClo
   const busy = runningTaskCount > 0
   const options: ReadonlyArray<{ value: CloseChoice; icon: IconName; label: string; detail: string }> = [
     { value: 'background', icon: platform === 'macos' ? 'app-window' : 'panel-bottom-close', label: backgroundLabel(platform), detail: busy ? `${runningTaskCount} 个任务继续进行` : '自动任务按时执行' },
-    { value: 'quit', icon: 'power', label: '退出星芒 AI', detail: busy ? `${runningTaskCount} 个任务将暂停` : '自动任务不会执行' },
+    { value: 'quit', icon: 'power', label: '退出星芒 AI', detail: busy ? `${runningTaskCount} 个任务将停止` : '自动任务不会执行' },
   ]
   return (
     <SettingsSubdialog label="关闭窗口" width={440} top={210} className="small" onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="primary" onClick={() => onConfirm(choice, remember)}>确定</Button></>}>

@@ -6,7 +6,7 @@ import { AppSettingsStore } from './app-settings'
 import { linuxNodeRuntimeVersion } from './linux-node-runtime'
 import { darwinNodeRuntimeVersion } from './macos-node-runtime'
 import { managedNodeRuntimeBinDirectory } from './managed-cli-paths'
-import type { GitRuntimeInstallProgress } from './git-runtime-install'
+import { installGitRuntimeWith, type GitRuntimeInstallProgress, type GitRuntimeInstallResult } from './git-runtime-install'
 import { installationQueueWaitingMessage } from './installation-queue-copy'
 import type { NodeRuntimeInstallResult } from './node-runtime'
 import {
@@ -208,6 +208,181 @@ describe('runtime installs waiting in the queue', () => {
 
     await expect(service.installNodeRuntime({ isDestroyed: () => false, send: (_channel, payload) => { sent.push(payload) } })).rejects.toThrow('Node.js 正在安装中')
     expect(sent).toEqual([])
+  })
+})
+
+describe('Git alongside Claude Code in the workbench', () => {
+  const installed: GitRuntimeInstallResult = {
+    installed: true, action: 'installed', source: 'official', version: '2.55.0', architecture: 'x64', pathRefreshRequired: true,
+  }
+
+  it('interrupts an unresponsive Git download when the workbench transfer is revoked', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-git-abort-'))
+    temporaryDirectories.push(directory)
+    const transfer = new AbortController()
+    const reason = new Error('登录状态已变化')
+    const cancel = vi.fn()
+    const downloadFetch = vi.fn<typeof fetch>(async () => new Response(new ReadableStream<Uint8Array>({
+      pull() { setImmediate(() => transfer.abort(reason)) },
+      cancel,
+    }), { headers: { 'content-length': String(21 * 1024 * 1024) } }))
+    const runProcess = vi.fn(async (): Promise<never> => { throw new Error('Unexpected installer') })
+    const { service } = createService({
+      installGitRuntime: options => {
+        if (!options.signal) throw new Error('missing transfer signal')
+        return installGitRuntimeWith('x64', options, {
+          fetch: downloadFetch, expectedSha256: () => '0'.repeat(64), runProcess,
+          createTemporaryDirectory: async () => directory, removeTemporaryDirectory: async () => {},
+        })
+      },
+    })
+    await expect(service.installGitRuntime(target, undefined, vi.fn(), transfer.signal)).rejects.toBe(reason)
+    expect(downloadFetch).toHaveBeenCalledOnce()
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(runProcess).not.toHaveBeenCalled()
+  })
+
+  it.each(['permission', 'window'] as const)('stops before acquiring a route when the queued request loses its %s', async (change) => {
+    const acquire = vi.fn(async () => ({ endpoint: null, accelerated: false, release: async () => {} }))
+    const install = vi.fn(async () => installed)
+    const inspectGit = vi.fn(async () => absent)
+    const { context, service } = createService({ acquireDownloadAcceleration: acquire, installGitRuntime: install }, { inspectGit })
+    let release!: () => void
+    const held = context.installationQueue.enqueue('runtime:node', () => new Promise<void>((resolve) => { release = resolve }))
+    let expired = false
+    const current = { ...target, isDestroyed: () => expired && change === 'window' }
+    const check = vi.fn(async () => { if (expired && change === 'permission') throw new Error('已停用') })
+    const job = service.installGitRuntime(current, undefined, check)
+    expect(context.installationQueue.snapshot().pendingKeys).toEqual(['runtime:git'])
+    expect(check).not.toHaveBeenCalled()
+    expired = true
+    release()
+    await held
+    await expect(job).rejects.toThrow()
+    expect(acquire).not.toHaveBeenCalled()
+    expect(inspectGit).not.toHaveBeenCalled()
+    expect(install).not.toHaveBeenCalled()
+  })
+
+  it('separates queue owners even during notification and only updates Grok for a classic install', async () => {
+    const refresh = vi.fn(async () => {})
+    const install = vi.fn(async () => installed)
+    const { service, context } = createService({ installGitRuntime: install }, { refreshGrokHooksForShellChange: refresh })
+    const other = createService({ installGitRuntime: install }, { refreshGrokHooksForShellChange: refresh }, (shared) => {
+      shared.installationQueue = context.installationQueue
+    }).service
+    const check = vi.fn()
+    let reentrant: Promise<GitRuntimeInstallResult> | undefined
+    const detach = context.installationQueue.onChange(({ activeKeys }) => {
+      if (activeKeys.includes('runtime:git')) reentrant = other.installGitRuntime(target)
+    })
+    const job = service.installGitRuntime(target, undefined, check)
+    detach()
+    expect(service.installGitRuntime(target, undefined, check)).toBe(job)
+    await expect(reentrant).rejects.toThrow('正在安装')
+    await expect(other.installGitRuntime(target, undefined, vi.fn())).rejects.toThrow('正在安装')
+    await expect(job).resolves.toEqual(installed)
+    expect(refresh).not.toHaveBeenCalled()
+    const classic = other.installGitRuntime(target)
+    await expect(service.installGitRuntime(target, undefined, check)).rejects.toThrow('正在安装')
+    await classic
+    expect(refresh).toHaveBeenCalledOnce()
+    expect(install).toHaveBeenCalledTimes(2)
+  })
+
+  it('requires a conclusive absence and leaves an existing Git alone even without a version', async () => {
+    const install = vi.fn(async () => installed)
+    const inspectGit = vi.fn<RuntimeInstallServiceDependencies['inspectGit']>()
+      .mockRejectedValueOnce(new Error('检测失败'))
+      .mockResolvedValueOnce({ ...absent, path: 'C:\\Git\\cmd\\git.exe' })
+      .mockResolvedValueOnce({ ...absent, installed: true })
+    const region = vi.fn<RuntimeInstallServiceDependencies['inspectNetworkRegion']>(async () => 'unknown')
+    const { service } = createService({ installGitRuntime: install }, { inspectGit, inspectNetworkRegion: region })
+    const start = () => service.installGitRuntime(target, undefined, vi.fn())
+    await expect(start()).rejects.toThrow('检测未完成')
+    await expect(start()).rejects.toThrow('检测未完成')
+    await expect(start()).resolves.toMatchObject({ installed: true, action: 'unchanged' })
+    expect(region).not.toHaveBeenCalled()
+    expect(install).not.toHaveBeenCalled()
+  })
+
+  it('stops after the network probe if the caller has gone away', async () => {
+    let closed = false
+    const install = vi.fn(async () => installed)
+    const { service } = createService({ installGitRuntime: install }, {
+      inspectNetworkRegion: async () => { closed = true; return 'unknown' },
+    })
+    await expect(service.installGitRuntime({ ...target, isDestroyed: () => closed }, undefined, vi.fn())).rejects.toThrow()
+    expect(install).not.toHaveBeenCalled()
+  })
+
+  it.each(['fallback', 'redirect', 'resume'] as const)('checks permission before another HTTP request during %s', async (mode) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-git-retry-'))
+    temporaryDirectories.push(directory)
+    let revoked = false
+    const downloadFetch = vi.fn<typeof fetch>(async () => {
+      revoked = true
+      if (mode === 'resume') {
+        let sent = false
+        return new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) return controller.error(new TypeError('fetch failed'))
+            sent = true
+            controller.enqueue(new Uint8Array([1]))
+          },
+        }), { headers: { 'content-length': String(21 * 1024 * 1024), etag: '"git"' } })
+      }
+      return mode === 'fallback' ? new Response(null, { status: 503 })
+        : new Response(null, { status: 302, headers: { location: 'https://cdn.npmmirror.com/binaries/git-for-windows/v2/Git.exe' } })
+    })
+    const waitBeforeResume = vi.fn(async () => {})
+    const runProcess = vi.fn(async (): Promise<never> => { throw new Error('Unexpected installer') })
+    const { service } = createService({
+      downloadFetch,
+      installGitRuntime: (options) => installGitRuntimeWith('x64', options, {
+        fetch: downloadFetch, expectedSha256: () => '0'.repeat(64), runProcess, waitBeforeResume,
+        createTemporaryDirectory: async () => directory, removeTemporaryDirectory: async () => {},
+      }),
+    })
+    const check = () => { if (revoked) throw new Error('已停用') }
+    await expect(service.installGitRuntime(target, undefined, check)).rejects.toThrow('已停用')
+    expect(downloadFetch).toHaveBeenCalledOnce()
+    expect(waitBeforeResume).toHaveBeenCalledTimes(mode === 'resume' ? 1 : 0)
+    expect(runProcess).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    'installed', 'failed', 'permission', 'installed during permission check', 'closed during inspection',
+  ] as const)('rechecks Git and permission at execution time (%s)', async (change) => {
+    let downloaded = false
+    let installedElsewhere = false
+    let closed = false
+    const run = vi.fn()
+    const refresh = vi.fn(async () => {})
+    const { service } = createService({
+      installGitRuntime: async (options) => {
+        downloaded = true
+        await options.beforeNewInstall?.()
+        run()
+        return installed
+      },
+    }, {
+      inspectGit: async () => {
+        if (!downloaded) return absent
+        if (change === 'closed during inspection') closed = true
+        return { ...absent, installed: installedElsewhere || change === 'installed', detectionFailed: change === 'failed' }
+      },
+      refreshGrokHooksForShellChange: refresh,
+    })
+    const check = async () => {
+      if (!downloaded) return
+      if (change === 'permission') throw new Error('已停用')
+      if (change === 'installed during permission check') installedElsewhere = true
+    }
+    await expect(service.installGitRuntime({ ...target, isDestroyed: () => closed }, undefined, check)).rejects.toThrow()
+    expect(downloaded).toBe(true)
+    expect(run).not.toHaveBeenCalled()
+    expect(refresh).not.toHaveBeenCalled()
   })
 })
 

@@ -1,7 +1,7 @@
 import { createElement, type ComponentType, type ReactElement } from 'react'
-import type { BillingDomainService } from '../../../core/index'
+import type { AccountDomainService, BillingDomainService } from '../../../core/index'
 import type { FeatureId } from '../../app/features'
-import { settingsSections, type SettingsSectionId } from '../../app/settings'
+import { settingsSectionIds, settingsSections, type SettingsSectionId } from '../../app/settings'
 import type { UiDomainApis } from '../bridge'
 import type { HostPageProps, UiDomainId } from '../pages/define'
 
@@ -18,8 +18,12 @@ export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> exte
   readonly domains: Pick<UiDomainApis, TDomain>
   /** 充值、订阅、订单还在最早的那份账单接口里。 */
   readonly billing: BillingDomainService
+  /** 登录、资料、设备也在最早的那份账号接口里。 */
+  readonly account: AccountDomainService
   /** 这次打开接好了的领域。`requires` 以外、有就用没有就算的，用之前先看这里。 */
   readonly readyDomains: readonly string[]
+  /** 正在答的对话有几段。退出登录、重启更新会把它们停掉，要先说。 */
+  readonly runningTaskCount: number
   readonly intent: SettingsIntent | null
   openSection(section: SettingsSectionId, intent?: SettingsIntent): void
 }
@@ -48,6 +52,11 @@ export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomai
 
 export function settingsFeatures(pages: readonly HostSettingsPage[]): FeatureId[] {
   return pages.map(({ section }) => settingsSections[section].feature)
+}
+
+/** 只说“打开设置”时到哪一页：左边列在最前面的那一页，不看登记的先后。 */
+export function firstSettingsPage(pages: readonly HostSettingsPage[]): HostSettingsPage | undefined {
+  return settingsSectionIds.flatMap((id) => findSettingsPage(pages, id) ?? [])[0]
 }
 
 /** 点的是设置里的哪一页。别处的入口（左侧栏的充值）和设置里的名字对得上才算。 */

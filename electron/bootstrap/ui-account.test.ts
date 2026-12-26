@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { NewApiTwoFactorRequiredError } from '../new-api-client'
+import { accountRealms } from '../realm-account'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
+
+const savedId = '8'.repeat(64)
 
 function createFixture() {
   let userId: number | null = 7
@@ -15,7 +18,10 @@ function createFixture() {
     return { account: { userId, username: `user-${userId}`, group: null, role: 1, quota: 0, usedQuota: 0 } }
   }
 
+  const switchSavedAccount = vi.fn(async (_id: string) => signIn())
   const realmAccounts = {
+    switchSavedAccount,
+    listSavedAccounts: async () => [{ id: savedId, username: 'user-8', origin: accountRealms['xm-account'].origin, userId: 8, updatedAt: '2026-12-26T00:00:00.000Z' }],
     getSiteId: () => 'solov',
     assertReady: () => undefined,
     client: {
@@ -43,7 +49,7 @@ function createFixture() {
     stopAccountWork: () => { order.push('stop') },
     clearSkillSecrets,
   })
-  return { host, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
+  return { host, switchSavedAccount, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
 }
 
 describe('1.0 account host', () => {
@@ -70,6 +76,14 @@ describe('1.0 account host', () => {
     fixture.setNext(8)
     expect(await fixture.host.service.submitTwoFactorCode({ twoFactorCode: '123456' })).toMatchObject({ ok: true })
     expect(fixture.clearSkillSecrets).toHaveBeenCalledOnce()
+  })
+
+  it('hands the input on, so the account that was picked is the one switched to', async () => {
+    const { host, switchSavedAccount, setNext, clearSkillSecrets } = createFixture()
+    setNext(8)
+    expect(await host.service.switchSavedAccount({ savedAccountId: savedId })).toMatchObject({ ok: true })
+    expect(switchSavedAccount).toHaveBeenCalledExactlyOnceWith(savedId)
+    expect(clearSkillSecrets).toHaveBeenCalledOnce()
   })
 
   it('stops the running work before signing out and clears afterwards', async () => {

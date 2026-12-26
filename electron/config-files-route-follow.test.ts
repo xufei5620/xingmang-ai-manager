@@ -170,7 +170,7 @@ describe('provider route follow', () => {
 
   it('refuses to write anywhere but the provider config files', () => {
     const { root, roots: r } = roots()
-    expect(() => applyProviderRouteFollow('claude', { status: 'rewrite', from: primary.claude, file: path.join(root, 'elsewhere.json'), original: '', content: '{}' }, r))
+    expect(() => applyProviderRouteFollow('claude', { status: 'rewrite', from: primary.claude, file: path.join(root, 'elsewhere.json'), original: '', originalDigest: '', content: '{}' }, r))
       .toThrow('工具配置路径有误')
   })
 })

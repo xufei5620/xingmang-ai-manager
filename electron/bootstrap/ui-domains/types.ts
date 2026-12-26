@@ -2,12 +2,16 @@ import type { BrowserWindow } from 'electron'
 import type { AccountWorkGate } from '../../account-work-gate'
 import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
+import type { CodexRemoteWindowsExecution } from '../codex-remote'
 import type { UiBillingClient } from '../ui-services'
+import type { AiChatMessage } from '../../ai-chat-protocol'
 import type { CustomerNotification, DesktopNotificationResult } from '../../desktop-notifications'
 import type { IpcRegistrationOptions } from '../../ipc'
+import type { HostedChats } from '../../native-chat/internal/types'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
 import type { InstalledRelease } from '../../installed-release'
 import type { NativeChatService } from '../../native-chat/service'
+import type { RemoteFeatureGate } from '../../remote-feature-gate'
 import type { RuntimeLogStore } from '../../runtime-log'
 import type { SystemService } from '../../system-service'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -21,6 +25,29 @@ export interface UiAccountTicket {
   /** 还是同一个人时，里面的 `sessionRevision` 跟着最新的走：每次要用时现取，不要存着。 */
   readonly lease: UiAccountLease
   isCurrent(): boolean
+}
+
+export type UnattendedModelFamily = 'deepseek' | 'gpt' | 'claude' | 'grok' | 'gemini'
+
+/**
+ * 没人看着时替客户问一次模型，Bot 和邮件共用。`electron/unattended-model` 合进来以后，它的
+ * `UnattendedModelClient` 就是这个样子，直接换成它的类型。
+ */
+export interface UnattendedModelPort {
+  /** 只查有没有型号，不请求模型，不扣费。 */
+  listOptions(): Promise<readonly {
+    readonly family: UnattendedModelFamily
+    readonly displayName: string
+    readonly available: boolean
+    readonly unavailableReason: string | null
+  }[]>
+  /** 只发一次，不带工具，不自动重试。`onHandedOver` 在真正发出去之前等它做完，抛错就不发。 */
+  complete(request: {
+    readonly family: UnattendedModelFamily
+    readonly messages: readonly AiChatMessage[]
+    readonly signal: AbortSignal
+    onHandedOver(target: { readonly group: string; readonly model: string }): Promise<void>
+  }): Promise<string>
 }
 
 /** main.ts 给的那几样。各领域都用这一份，要加新的先跟主线程说。 */
@@ -71,11 +98,22 @@ export interface UiDomainHostParts {
   readonly sessionFetch: typeof fetch
   /** 发给中转站的请求，走哪条线路由它换。 */
   readonly routedRelayFetch: typeof fetch
+  /** 对话服务的内部入口。每次用的时候现取，没有对话服务时是 null。 */
+  readonly hostedChats: () => HostedChats | null
+  /** 没人看着时用的模型。每次用的时候现取，还没有时是 null。 */
+  readonly unattendedModel: () => UnattendedModelPort | null
+  /** 这次打开是不是管理员权限，启动时探测好的。 */
+  readonly windowsExecution: CodexRemoteWindowsExecution
+  /** 服务状态文件里关掉的功能。`hostOptions` 里那份只有 `assertOn`，用这一份。 */
+  readonly remoteFeatures: Pick<RemoteFeatureGate, 'isOff' | 'assertOn' | 'subscribe'>
 }
 
 export interface UiDomainEnvironment extends UiDomainHostParts {
   /** 没登录、正在换账号时给 null。 */
   captureAccount(): UiAccountTicket | null
+  /** 开机启动跟设置页是同一个开关。读不到、这台电脑设不了是 null。 */
+  readLaunchAtLogin(): Promise<boolean | null>
+  writeLaunchAtLogin(enabled: boolean): Promise<void>
 }
 
 export interface UiDomainAccountChange {
@@ -91,6 +129,8 @@ export interface UiDomainActiveWork {
   readonly count: number
   /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。必须写，免得忘了写就少提醒。 */
   readonly mayCost: boolean
+  /** 客户写好的消息，不是在做的任务：`unsent` 退出就没了；`maybe-sent` 可能已经发出，不能叫他重发。 */
+  readonly message?: 'unsent' | 'maybe-sent'
 }
 
 export interface UiDomainRuntime<TService> {

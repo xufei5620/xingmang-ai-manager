@@ -19,6 +19,7 @@
 // 机器人（bots）
 
 // AI 智能体（agents）
+export { agentsPage } from './AgentsPage'
 
 // 应用中心（appCenter）
 
