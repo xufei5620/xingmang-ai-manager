@@ -1,0 +1,230 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import mailboxPicture from '../../assets/mail/mailbox.jpg'
+import type { MailProviderId } from '../../../core/mail-contract'
+import { classNames } from '../../ui/class-names'
+import { Button, IconButton } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { Popover, PopoverCard } from '../../ui/Popover'
+import { ScrollArea } from '../../ui/ScrollArea'
+import type { ToastMessage } from '../../ui/Toast'
+import { checkCredential, credentialGuides, describeDay, localDate, mailProviderIds, mailProviderNames } from './mail-view'
+import { MailLogo, ModelLogo } from './MailLogo'
+import { PrivacyFilters } from './PrivacyFilters'
+import { TimeStepper } from './TimeStepper'
+import type { MailActions, MailData, MailSetupStep, MailView } from './types'
+
+type SetupView = Extract<MailView, { screen: 'setup' }>
+
+interface MailSetupProps {
+  data: MailData
+  view: SetupView
+  actions: MailActions
+  onView(view: MailView): void
+  /** “暂不使用”和第一步没有上一页时的返回。 */
+  onLeave(): void
+  notify(message: ToastMessage): void
+}
+
+const steps: ReadonlyArray<{ id: MailSetupStep; label: string }> = [
+  { id: 'choose', label: '选择邮箱' }, { id: 'credential', label: '获取授权码' }, { id: 'privacy', label: '隐私过滤' },
+]
+
+function Steps({ current }: { current: MailSetupStep }) {
+  const position = steps.findIndex(({ id }) => id === current)
+  return (
+    <ol className="mail-steps">
+      {steps.map(({ id, label }, index) => (
+        <li key={id} className={classNames(index === position && 'current', index < position && 'finished')} aria-current={index === position ? 'step' : undefined}>
+          <i>{index < position ? <Icon name="check" size={13} /> : index + 1}</i>{label}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+const samples = [
+  { letter: '林', color: '#fbead0', title: '申请将周六课程改到下午', name: '林老师', when: '今天', urgent: true },
+  { letter: '陈', color: '#dfeaf7', title: '订购 40 只茶杯，需报价', name: '陈越', when: '明天下班前', urgent: true },
+  { letter: 'M', color: '#e6e2f4', title: '杂志申请刊登茶碗照片', name: 'Mia Keller', when: '1 月 5 日前', urgent: false },
+]
+
+function ChooseStep({ sampleDay, onChoose }: { sampleDay: { monthDay: string; weekday: string }; onChoose(id: MailProviderId): void }) {
+  return (
+    <div className="mail-choose">
+      <h1>每天一份邮件汇报</h1>
+      <p>自动整理待回复和即将到期的邮件。仅读取，不会代发或删除。</p>
+      <div className="mail-providers">
+        {mailProviderIds.map((id) => <button key={id} type="button" className="mail-card" onClick={() => onChoose(id)}><MailLogo providerId={id} size={44} /><b>{mailProviderNames[id]}</b></button>)}
+      </div>
+      <small>Outlook 与企业邮箱即将支持</small>
+      <div className="mail-card mail-sample" aria-hidden="true">
+        <div className="mail-banner"><div><b>{sampleDay.monthDay}</b><span>{sampleDay.weekday}</span></div><h1>23 封新邮件，3 封待回复</h1></div>
+        <div className="mail-list">
+          {samples.map(({ letter, color, title, name, when, urgent }) => (
+            <div key={name} className="mail-entry">
+              <span className="mail-avatar" style={{ background: color }}>{letter}</span>
+              <span className="mail-entry-text"><b>{title}</b><small>{name}</small></span>
+              <em className={urgent ? 'urgent' : undefined}>{when}</em>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function CredentialStep({ view, actions, onView, notify }: Omit<MailSetupProps, 'data' | 'onLeave'>) {
+  const { providerId, mailboxId } = view
+  const guide = credentialGuides[providerId]
+  const name = mailProviderNames[providerId]
+  const [address, setAddress] = useState('')
+  const [credential, setCredential] = useState('')
+  const [error, setError] = useState<string>()
+  const [connecting, setConnecting] = useState(false)
+  const addressInput = useRef<HTMLInputElement>(null)
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    addressInput.current?.focus({ preventScroll: true })
+    return () => { alive.current = false }
+  }, [])
+
+  async function connect(event: FormEvent) {
+    event.preventDefault()
+    if (connecting) return
+    const problem = checkCredential(providerId, address, credential)
+    setError(problem ?? undefined)
+    if (problem) return
+    setConnecting(true)
+    const result = await actions.connect({ providerId, address: address.trim(), credential, mailboxId })
+    if (!alive.current) return
+    setConnecting(false)
+    if (result.error !== undefined) {
+      setError(result.error)
+      return
+    }
+    setCredential('')
+    notify({ text: mailboxId ? '已重新连接' : `已连接${/^[A-Za-z]/.test(name) ? ' ' : ''}${name}` })
+    if (view.from === 'settings') onView({ screen: 'settings' })
+    else if (view.from === 'report') onView({ screen: 'report', reportId: null, mailId: null })
+    else onView({ ...view, step: 'privacy' })
+  }
+
+  return (
+    <div className="mail-credential">
+      <section>
+        <h1>获取 {name}{name.endsWith('箱') ? '' : ' '}{guide.credentialName}</h1>
+        <p>{guide.credentialName}不同于登录密码，可随时撤销。</p>
+        <ol>
+          {guide.steps.map(({ title, note }, index) => (
+            <li key={title}><i>{index + 1}</i><div><b>{title}</b>{note && <span>{note}</span>}{index === 0 && <Button onClick={() => actions.openWebmail(providerId, 'credential')}><Icon name="external-link" size={16} />前往 {guide.host}</Button>}</div></li>
+          ))}
+        </ol>
+      </section>
+      <div className="mail-credential-side">
+        <div className="mail-browser" aria-hidden="true">
+          <div><i /><i /><i /><span>{guide.host}</span></div>
+          <div>
+            <div><i /><i /><i className="current" /><i /></div>
+            <div>
+              <b>{guide.picture.title}</b><small>{guide.picture.subtitle}</small>
+              {guide.picture.rows.map((row, index) => <div key={row} className={index === guide.picture.target ? 'target' : undefined}><span>{row}</span>{index === guide.picture.target && <em>{guide.picture.action}</em>}</div>)}
+            </div>
+          </div>
+        </div>
+        <form className="mail-card mail-connect" onSubmit={(event) => void connect(event)} noValidate>
+          <label>邮箱地址<input ref={addressInput} type="email" autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} onChange={(event) => setAddress(event.target.value)} /></label>
+          <label>{guide.credentialName}
+            <span className={error ? 'invalid' : undefined}>
+              <input type="password" autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={Boolean(error)} aria-describedby="mail-connect-note" onChange={(event) => setCredential(event.target.value)} />
+              <button type="button" onClick={() => void actions.readClipboard().then((text) => { if (alive.current && text) { setCredential(text.trim().slice(0, 64)); setError(undefined) } })}>粘贴</button>
+            </span>
+          </label>
+          <div id="mail-connect-note" role={error ? 'alert' : undefined} className={error ? 'mail-connect-error' : 'mail-connect-note'}>{error ?? <><Icon name="lock" size={14} />加密保存在本机，断开连接时删除</>}</div>
+          <Button type="submit" variant="primary" disabled={connecting}>{connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />连接中</> : '连接'}</Button>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+function ModelPicker({ data, actions }: Pick<MailSetupProps, 'data' | 'actions'>) {
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  const { aiOptions, settings } = data.state
+  const chosen = aiOptions.find(({ family }) => family === settings.aiFamily)
+  return (
+    <>
+      <button ref={anchor} type="button" className="mail-chip" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>{chosen && <ModelLogo family={chosen.family} size={17} />}{chosen?.displayName ?? '请选择'}<Icon name="chevron-down" size={15} /></button>
+      {open && (
+        <Popover anchor={anchor} width={210} label="分析模型" compact onClose={() => setOpen(false)}>
+          <PopoverCard>
+            {aiOptions.map(({ family, displayName, available, unavailableReason }) => (
+              <button key={family} type="button" role="menuitemradio" aria-checked={family === settings.aiFamily} className="xm-menu-row" aria-disabled={!available || undefined} title={unavailableReason ?? undefined} onClick={() => { if (available) { actions.setAiFamily(family); setOpen(false) } }}>
+                <ModelLogo family={family} size={18} /><span className="xm-nowrap">{displayName}</span><span className="xm-spacer" />{family === settings.aiFamily && <Icon name="check" size={16} className="xm-menu-check" />}
+              </button>
+            ))}
+          </PopoverCard>
+        </Popover>
+      )}
+    </>
+  )
+}
+
+function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
+  const { settings, frequentSenders, aiOptions } = data.state
+  const model = aiOptions.find(({ family, available }) => family === settings.aiFamily && available)
+  const [starting, setStarting] = useState(false)
+  const [error, setError] = useState<string>()
+  async function start() {
+    setStarting(true)
+    setError(undefined)
+    const result = await actions.acceptAndStart()
+    setStarting(false)
+    if (result.error !== undefined) setError(result.error)
+    else onView({ screen: 'report', reportId: null, mailId: null })
+  }
+  return (
+    <div className="mail-privacy">
+      <section>
+        <h1>隐私过滤</h1>
+        <p>已过滤的邮件不会发送给 AI，汇报中仅显示数量。</p>
+        <PrivacyFilters settings={settings} senders={frequentSenders} onFilteredChange={actions.setFiltered} onSenderBlocked={actions.setSenderBlocked} onKeywordsChange={actions.setKeywords} />
+      </section>
+      <div className="mail-card mail-start">
+        <img src={mailboxPicture} alt="" />
+        <div>
+          <div><span>每日更新时间</span><TimeStepper time={settings.dailyTime} onChange={actions.setDailyTime} /></div>
+          <div><span>分析模型</span><ModelPicker data={data} actions={actions} /></div>
+          <p>{model ? data.disclosure(model.displayName) : '请选择分析模型。'}</p>
+          {error && <p className="mail-start-error" role="alert">{error}</p>}
+          <Button variant="primary" disabled={!model || starting} onClick={() => void start()}>同意并开始</Button>
+          <Button variant="quiet" onClick={onLeave}>暂不使用</Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** 连接邮箱：选哪家，照着拿授权码，说好哪些不给 AI 看。 */
+export function MailSetup(props: MailSetupProps) {
+  const { view, data, onView, onLeave } = props
+  const canGoBack = view.step !== 'choose' || data.state.enabled
+  function goBack() {
+    if (view.from === 'settings') onView({ screen: 'settings' })
+    else if (view.from === 'report') onView({ screen: 'report', reportId: null, mailId: null })
+    else if (view.step === 'credential') onView({ ...view, step: 'choose' })
+    else onLeave()
+  }
+  return (
+    <ScrollArea>
+      <div className="mail-setup">
+        <div className="mail-setup-back">{canGoBack && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
+        <Steps current={view.step} />
+        {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
+        {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
+        {view.step === 'privacy' && <PrivacyStep {...props} />}
+      </div>
+    </ScrollArea>
+  )
+}
