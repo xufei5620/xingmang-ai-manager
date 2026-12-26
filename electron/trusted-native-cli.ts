@@ -196,15 +196,18 @@ export async function verifyOfficialNativeCliFile(
   }
 }
 
+/** Chat recognises this one to tell the customer what to do about it (native-chat/service-runtime.ts). */
+export const nativeCliSingleLinkMessage = '原生 CLI 必须是单链接普通文件'
+
 function requirePlainExecutable(filePath: string): string {
   const inputStats = fs.lstatSync(filePath)
   if (!inputStats.isFile() || inputStats.isSymbolicLink() || inputStats.nlink !== 1) {
-    throw new Error('原生 CLI 必须是单链接普通文件')
+    throw new Error(nativeCliSingleLinkMessage)
   }
   const resolved = fs.realpathSync(filePath)
   const stats = fs.lstatSync(resolved)
   if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
-    throw new Error('原生 CLI 必须是单链接普通文件')
+    throw new Error(nativeCliSingleLinkMessage)
   }
   if (path.extname(resolved).toLowerCase() !== '.exe') {
     throw new Error('原生 CLI 不是 Windows 可执行文件')

@@ -18,7 +18,7 @@ import {
 } from './types'
 
 export class CatalogFault extends Error {
-  constructor(readonly code: ChatErrorCode, message = NATIVE_CHAT_CUSTOMER_MESSAGES[code]) {
+  constructor(readonly code: ChatErrorCode, message = NATIVE_CHAT_CUSTOMER_MESSAGES[code], readonly reinstall = false) {
     super(message)
   }
 }
@@ -27,7 +27,7 @@ export function catalogAttachmentLimits(): ChatAttachmentLimits {
   return { maxCount: 0, maxSingleFileBytes: 0, maxTotalBytes: 0, allowedKinds: [] }
 }
 
-const displayNames: Record<ServiceProviderId, string> = { dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' }
+export const displayNames: Record<ServiceProviderId, string> = { dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' }
 
 function safeText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 && value === value.trim()
@@ -87,7 +87,7 @@ function intersectModels(raw: NativeChatProviderOptions, accountModels: readonly
     const defaultEffort = efforts?.find((effort) => effort.id === requested) ?? efforts?.find((effort) => effort.isDefault)
     return {
       id: model.id, displayName: safeText(model.displayName) ? model.displayName : model.id,
-      isDefault: model === preferred, supportsImages: false,
+      isDefault: model === preferred, supportsImages: model.supportsImages === true,
       ...(typeof context === 'number' && Number.isSafeInteger(context) && context > 0 ? { contextWindowTokens: context } : {}),
       supportsReasoningEffort: Boolean(efforts?.length),
       ...(efforts?.length ? {
