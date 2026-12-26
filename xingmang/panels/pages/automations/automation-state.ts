@@ -1,0 +1,218 @@
+import type {
+  AutomationAiOption,
+  AutomationFailureReason,
+  AutomationOverview,
+  AutomationRunView,
+  AutomationSchedule,
+  AutomationTaskDraft,
+  AutomationTaskView,
+} from '../../../core/automation-contract'
+import type { IconName } from '../../ui/Icon'
+import type { ProviderLogoName } from '../../ui/ProviderLogo'
+import type { AutomationTemplate } from './templates'
+import type { AutomationNeed } from './types'
+
+export type Weekday = 1 | 2 | 3 | 4 | 5 | 6 | 7
+export type Frequency = AutomationSchedule['frequency']
+
+export const weekdays: ReadonlyArray<{ value: Weekday; label: string }> = [
+  { value: 1, label: '一' }, { value: 2, label: '二' }, { value: 3, label: '三' }, { value: 4, label: '四' },
+  { value: 5, label: '五' }, { value: 6, label: '六' }, { value: 7, label: '日' },
+]
+
+export const frequencyOptions: ReadonlyArray<{ value: Frequency; label: string }> = [
+  { value: 'daily', label: '每天' }, { value: 'workdays', label: '工作日' }, { value: 'weekly', label: '每周' }, { value: 'monthly', label: '每月' },
+]
+
+/** 界面写 8:30，存的是 08:30。 */
+export function showTime(time: string): string {
+  return time.replace(/^0/, '')
+}
+
+export function describeFrequency(schedule: AutomationSchedule): string {
+  switch (schedule.frequency) {
+    case 'daily': return '每天'
+    case 'workdays': return '工作日'
+    case 'weekly': return `每周${weekdays.find(({ value }) => value === schedule.weekday)?.label ?? ''}`
+    case 'monthly': return `每月 ${schedule.day} 日`
+  }
+}
+
+export function describeSchedule(schedule: AutomationSchedule): string {
+  return `${describeFrequency(schedule)} ${showTime(schedule.time)}`
+}
+
+export function changeFrequency(schedule: AutomationSchedule, frequency: Frequency): AutomationSchedule {
+  if (schedule.frequency === frequency) return schedule
+  const { time } = schedule
+  switch (frequency) {
+    case 'daily':
+    case 'workdays': return { frequency, time }
+    case 'weekly': return { frequency, weekday: 1, time }
+    case 'monthly': return { frequency, day: 1, time }
+  }
+}
+
+export function shiftTime(time: string, minutes: number): string {
+  const [hour = 0, minute = 0] = time.split(':').map(Number)
+  const total = (hour * 60 + minute + minutes + 1440) % 1440
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
+}
+
+export function shiftDay(day: number, step: number): number {
+  return (day - 1 + step + 31) % 31 + 1
+}
+
+function startOfDay(date: Date): number {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+}
+
+/** 今天、昨天写到几点，再早只写日期。 */
+export function describeMoment(iso: string, now: Date): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const days = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000)
+  if (days === 0 || days === 1) return `${days === 0 ? '今天' : '昨天'} ${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`
+  const day = `${date.getMonth() + 1} 月 ${date.getDate()} 日`
+  return date.getFullYear() === now.getFullYear() ? day : `${date.getFullYear()} 年 ${day}`
+}
+
+export type RunTone = 'success' | 'running' | 'attention' | 'failed' | 'idle'
+
+export interface RunLook {
+  tone: RunTone
+  icon: IconName
+  label: string
+}
+
+const failureLabels: Readonly<Record<AutomationFailureReason, string>> = {
+  network: '网络中断',
+  'insufficient-balance': '余额不足',
+  'ai-unavailable': '所选 AI 暂不可用',
+  'ai-busy': '所选 AI 繁忙',
+  'tool-exited': 'AI 工具意外退出',
+  'folder-unavailable': '找不到文件夹',
+  'app-restarted': '星芒 AI 已重新打开',
+  'account-switched': '账号已切换',
+  other: '未完成',
+}
+
+/** `attention` 是这个任务此刻停着等客户的那一次，用来写清上次在等什么。 */
+export function describeRun(run: AutomationRunView, attention?: AutomationRunView): RunLook {
+  switch (run.status) {
+    case 'queued': return { tone: 'idle', icon: 'clock-3', label: '等待执行' }
+    case 'running': return { tone: 'running', icon: 'loader-circle', label: '进行中' }
+    case 'awaiting-answer': return { tone: 'attention', icon: 'message-circle-question-mark', label: '待回答' }
+    case 'awaiting-confirmation': return { tone: 'attention', icon: 'hand', label: '待确认' }
+    case 'completed': return { tone: 'success', icon: 'circle-check', label: run.summary || '已完成' }
+    case 'stopped': return { tone: 'idle', icon: 'clock-3', label: '已停止' }
+    case 'failed': return { tone: 'failed', icon: 'triangle-alert', label: failureLabels[run.failureReason ?? 'other'] }
+    case 'paused': return { tone: 'attention', icon: 'hand', label: run.pauseReason === 'failed-repeatedly' ? '连续 3 次未完成，已暂停' : '运行满 1 小时，已暂停' }
+    case 'unconfirmed': return { tone: 'attention', icon: 'hand', label: '结果未确认，请查看对话' }
+    case 'skipped': return { tone: 'idle', icon: 'clock-3', label: describeSkip(run, attention) }
+  }
+}
+
+function describeSkip(run: AutomationRunView, attention: AutomationRunView | undefined): string {
+  if (run.skipReason === 'still-running') return '未运行，上次仍在进行'
+  if (run.skipReason === 'paused') return '未运行，任务已暂停'
+  return attention?.status === 'awaiting-answer' ? '未运行，上次待回答' : '未运行，上次待处理'
+}
+
+export type RunAction = 'answer' | 'decline' | 'review' | 'continue' | 'retry' | 'stop' | 'view'
+
+/** 一行右边的按钮，主要的在最后。要批准的只能在这里拒绝，允许得进对话看过内容。 */
+export function runActions(run: AutomationRunView): ReadonlyArray<RunAction> {
+  const open: ReadonlyArray<RunAction> = run.conversationId === null ? [] : ['view']
+  switch (run.status) {
+    case 'awaiting-answer': return run.conversationId === null ? [] : ['answer']
+    case 'awaiting-confirmation': return [
+      ...(run.pendingRequestId === null ? [] : ['decline' as const]),
+      ...(run.conversationId === null ? [] : ['review' as const]),
+    ]
+    case 'queued':
+    case 'running': return ['stop', ...open]
+    case 'stopped':
+    case 'failed':
+    case 'paused': return run.resume === null ? open : [run.resume]
+    case 'completed':
+    case 'unconfirmed': return open
+    case 'skipped': return []
+  }
+}
+
+export function describeRunNote(run: AutomationRunView): string {
+  return [run.folderName ?? '', run.requestCount > 1 ? `已发送 ${run.requestCount} 次` : ''].filter(Boolean).join('，')
+}
+
+export function visibleTemplates(templates: ReadonlyArray<AutomationTemplate>, available: ReadonlySet<AutomationNeed>): ReadonlyArray<AutomationTemplate> {
+  return templates.filter(({ needs }) => needs.every((need) => available.has(need)))
+}
+
+export interface TaskLook {
+  icon: IconName
+  background: string
+}
+
+const taskLooks: ReadonlyArray<{ words: RegExp } & TaskLook> = [
+  { words: /报表|销售|统计|数据/, icon: 'chart-column', background: '#e4ecf6' },
+  { words: /价格|报价|竞品/, icon: 'tag', background: '#e9e8f3' },
+  { words: /照片|图片|截图/, icon: 'images', background: '#e6eef0' },
+  { words: /订单|表格|库存/, icon: 'table-2', background: '#e4ecf6' },
+]
+
+/** 自己写的任务没有配图，按名字和内容挑一个认得出来的图标。 */
+export function resolveTaskLook({ title, content }: Pick<AutomationTaskView, 'title' | 'content'>): TaskLook {
+  const found = taskLooks.find(({ words }) => words.test(title)) ?? taskLooks.find(({ words }) => words.test(content))
+  return found ? { icon: found.icon, background: found.background } : { icon: 'calendar-clock', background: '#e4ecf6' }
+}
+
+/** 名单里没有的不顶替成别家，返回 undefined，界面上写“选择 AI”。 */
+export function findAi(options: ReadonlyArray<AutomationAiOption>, providerId: string): AutomationAiOption | undefined {
+  return options.find((option) => option.providerId === providerId)
+}
+
+const providerLogos: Readonly<Record<string, ProviderLogoName>> = {
+  antigravity: 'antigravity', claude: 'claude-code', codex: 'openai', deepseek: 'deepseek', grok: 'grok',
+}
+
+export function resolveAiLogo(providerId: string): ProviderLogoName | null {
+  return Object.hasOwn(providerLogos, providerId) ? providerLogos[providerId] ?? null : null
+}
+
+export function createBlankDraft(overview: Pick<AutomationOverview, 'aiOptions'>): AutomationTaskDraft {
+  return {
+    templateId: null,
+    title: '',
+    content: '',
+    schedule: { frequency: 'daily', time: '09:00' },
+    providerId: overview.aiOptions.find(({ available }) => available)?.providerId ?? '',
+    folderId: null,
+    notifyOnCompletion: true,
+  }
+}
+
+export function draftFromTemplate(template: AutomationTemplate, overview: Pick<AutomationOverview, 'aiOptions'>): AutomationTaskDraft {
+  return { ...createBlankDraft(overview), templateId: template.id, title: template.title, content: template.content, schedule: template.schedule }
+}
+
+export function draftFromTask(task: AutomationTaskView): AutomationTaskDraft {
+  return {
+    templateId: task.templateId,
+    title: task.title,
+    content: task.content,
+    schedule: task.schedule,
+    providerId: task.providerId,
+    folderId: task.folder?.folderId ?? null,
+    notifyOnCompletion: task.notifyOnCompletion,
+  }
+}
+
+/** 不能保存、不能试运行时，提示客户缺什么。 */
+export function findDraftProblem(draft: AutomationTaskDraft, options: ReadonlyArray<AutomationAiOption>): { field: 'content' | 'ai'; text: string } | null {
+  if (!draft.content.trim()) return { field: 'content', text: '请输入任务内容' }
+  const ai = findAi(options, draft.providerId)
+  if (!ai) return { field: 'ai', text: '请选择 AI' }
+  if (!ai.available) return { field: 'ai', text: ai.unavailableReason ?? `${ai.displayName} 暂不可用` }
+  return null
+}
