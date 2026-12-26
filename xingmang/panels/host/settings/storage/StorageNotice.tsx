@@ -22,18 +22,18 @@ interface StorageNoticeProps {
   onOpen(): void
 }
 
-/** 同一件事一次登录只提一次：硬盘找不到时后台会反复再找，不能跟着反复弹。 */
+/** 同一件事一次登录只提一次：硬盘找不到时后台会反复再找，同一个人的登录也会续期，都不能跟着反复弹。换了人由外面重新挂。 */
 export function StorageNotice({ storage, quiet, showToast, onOpen }: StorageNoticeProps) {
   const latest = useRef({ quiet, showToast, onOpen })
+  const told = useRef(new Set<string>())
   useEffect(() => { latest.current = { quiet, showToast, onOpen } })
 
   useEffect(() => {
     let current = true
-    const told = new Set<string>()
     function tell(snapshot: StorageSnapshot): void {
       const notice = describeStorageNotice(snapshot)
-      if (!current || !notice || told.has(snapshot.state)) return
-      told.add(snapshot.state)
+      if (!current || !notice || told.current.has(snapshot.state)) return
+      told.current.add(snapshot.state)
       if (!latest.current.quiet) latest.current.showToast({ ...notice, onAction: () => latest.current.onOpen() })
     }
     const unsubscribe = storage.subscribe((event) => { if (event.type === 'storage-changed') tell(event.snapshot) })
