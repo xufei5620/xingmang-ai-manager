@@ -103,6 +103,8 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - **容器里 apt 装完包就把下载的 .deb 删掉**：容器是 Docker 镜像，带着 `/etc/apt/apt.conf.d/docker-clean`（12-01 验：文件在）。要在容器里演 CI 那套「把 .deb 存进缓存」（`scripts/ci-install-chromium-deps.sh`），先把这个文件临时挪开，演完放回；GitHub 的 runner 是虚拟机，没有它（沿用 10-26，没重演）。
 - **容器里你是 root**（11-11 验）。Linux 版客户端拒绝以 root 启动，真开客户端要先处理这个（见第 7 节）。
 - **`electron/codexhost-host.test.ts` 在 root 下红 8 条是容器的事**（12-25 验）。报「CodexHost 仅允许在普通用户权限下运行」，不是回归。换普通用户单跑这一个文件就全过：`mkdir -p /tmp/nb && chown nobody /tmp/nb && HOME=/tmp/nb TMPDIR=/tmp/nb setpriv --reuid=65534 --regid=65534 --clear-groups npx vitest run electron/codexhost-host.test.ts --configLoader runner --testTimeout=30000`。
+- **`electron/native-chat/claude/` 的用例在 root 下红 5 条也是容器的事**（12-26 验）。root 下 Claude 不给「完全访问」这一档。照上一条换成 nobody 跑整个 `electron/native-chat`，全过。
+- **改首页对话要用真工具对一遍**（12-26 验）。假工具跟真的常常不一样：真 Codex 的批准请求多带几项、配置目录不存在就直接退出，都是真跑才发现的。装法和命令写在 `electron/native-chat/real-tools.test.ts` 开头，模型是本机假的，不连账号站。三个坑：也要用普通用户跑；`node` 要拷进工具目录，不然先找到容器自带的旧 Claude Code，型号对不上；工具要装推荐版本（`docs/CLI-VERIFIED-VERSIONS.md`）。
 - **容器自带的 Claude Code（`/opt/node22/bin/claude`）以前让 `npm test` 红 29 条装工具的用例，已修**（11-18 验）：`electron/system-service.{certificate-trust,disk-space,download-stall,install-cancel}.test.ts` 的夹具现在把 PATH 换成夹具自己的目录，不再读容器的 PATH。直接跑 `npm test` / `npm run selfcheck` 就是 0 失败，不用再把那份挪出 PATH。自己写装 CLI 的用例时照同样写，见 `docs/TEST-BASELINE.md`「装命令行工具的用例：夹具要连 PATH 一起换掉」。
 
 ## 4. Electron 二进制装不上时
