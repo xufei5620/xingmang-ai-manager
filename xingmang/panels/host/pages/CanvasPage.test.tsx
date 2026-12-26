@@ -3,12 +3,10 @@ import { describe, expect, it, vi } from 'vitest'
 import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
 import { HostApp } from '../HostApp'
 import { createInitialHostState } from '../host-state'
-import { createFakeCanvas } from './canvas/canvas-api.test-support'
 import { canvasPage } from './CanvasPage'
 
 function render(change: Partial<ReturnType<typeof createInitialHostState>>, readyDomains: readonly string[] = ['canvas']): string {
-  const { service } = createFakeCanvas()
-  const bridge = { domains: { list: async () => ({ ok: true, data: ['canvas'] }), forSession: vi.fn(() => ({ canvas: service }) as unknown as UiDomainApis) } } as unknown as XingmangUiBridgeApi
+  const bridge = { domains: { list: async () => ({ ok: true, data: ['canvas'] }), forSession: vi.fn(() => ({ canvas: {} }) as unknown as UiDomainApis) } } as unknown as XingmangUiBridgeApi
   return renderToStaticMarkup(
     <HostApp bridge={bridge} pages={[canvasPage]} initialState={{ ...createInitialHostState(), ...change }} initialReadyDomains={readyDomains} initialPageId="canvas" />,
   )

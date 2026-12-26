@@ -1,13 +1,20 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
+import type { CanvasGenerationOptions, CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
 import { startHistory } from '../../../pages/canvas/board/board-history'
-import { sampleOptions } from './canvas-api.test-support'
 import {
   createBoardPainter, describeDay, latestKitOutputs, listVersions, pendingEdits, resolveChoice, settleSelections, toCanvasEntries, toClassicBoards, toGenerationOutput, toGenerationTurns, toNodeResult,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
 const now = new Date(2026, 11, 26, 10, 0)
+
+const sampleOptions: CanvasGenerationOptions = {
+  image: [
+    { id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: ['1K', '2K'], tasks: ['image', 'edit', 'mask'] }] },
+    { id: 'google', name: 'Google', logo: 'google', automaticRatio: true, models: [{ id: 'nano', name: 'Nano', resolutions: [], tasks: ['image', 'edit'] }] },
+  ],
+  video: [],
+}
 
 function turn(turnId: string, change: Partial<CanvasTurn> = {}): CanvasTurn {
   return { turnId, place: 'edit', createdAt: new Date(2026, 11, 26, 9, Number(turnId.replace(/\D/g, '')) || 0).toISOString(), prompt: '', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [], outputs: [], ...change }
