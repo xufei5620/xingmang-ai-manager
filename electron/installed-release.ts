@@ -14,12 +14,13 @@
  *   功能的版本发出去时，所有老用户都还没有记录；一律当成新装会让这一版正好是那个
  *   什么都不说的版本。真正的新装没有运行日志，照旧什么都不说。
  *
- * 读坏了一律降级成「没有记录」，绝不抛错：丢了这份数据最多少提示一次。
+ * 历史版每次都会重写整份 last-run-version.json。退回来源必须单独存，
+ * 否则在两个版本之间切换一次，自动更新就会把刚退掉的版本装回来。
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord } from './input-guards'
-import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
+import { ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 import type { InstalledRelease } from './updater'
 import { compareVersionsBy, parseInstalledReleaseVersion } from './versions'
 
@@ -31,6 +32,7 @@ const MAX_BUNDLED_BYTES = 128 * 1024
 const MAX_NOTES = 60
 const MAX_NOTE_LENGTH = 1000
 const storeLabel = '上次运行版本记录'
+const rollbackLabel = '退回前版本记录'
 const MAX_STORE_BYTES = 4 * 1024
 
 /** a 比 b 新返回正数；任一边不是 x.y.z 返回 null。 */
@@ -106,30 +108,61 @@ export function resolveInstalledRelease(input: {
   return { justUpdated: comparison !== null && comparison > 0, previousVersion: recorded, notes: input.notes }
 }
 
+interface LaunchVersions {
+  recordedVersion: string | null
+  rollbackFromVersion: string | null
+  persist(): Promise<void>
+}
+
 export interface LastRunVersionStore {
   /** 读不到、读坏了都返回 null。 */
   read(): string | null
+  readForLaunch(currentVersion: string): LaunchVersions
   write(version: string): Promise<void>
 }
 
 export function createLastRunVersionStore(options: { filePath: string }): LastRunVersionStore {
   if (!path.isAbsolute(options.filePath)) throw new Error('上次运行版本记录必须使用绝对路径。')
-  return {
-    read() {
-      try {
-        const content = readSafeUtf8FileSync(options.filePath, storeLabel, MAX_STORE_BYTES)
-        if (content === null) return null
-        const value: unknown = JSON.parse(content)
-        if (!isRecord(value) || value.version !== 1 || typeof value.lastRunVersion !== 'string') return null
-        return parseInstalledReleaseVersion(value.lastRunVersion) ? value.lastRunVersion : null
-      } catch {
-        return null
-      }
-    },
-    async write(version) {
-      if (!parseInstalledReleaseVersion(version)) throw new Error('版本号格式无效。')
-      ensureSafeDataDirectory(path.dirname(options.filePath), storeLabel)
-      await writeAtomicSafeUtf8File(options.filePath, `${JSON.stringify({ version: 1, lastRunVersion: version })}\n`, storeLabel)
-    },
+  const directory = path.dirname(options.filePath)
+  const rollbackPath = path.join(directory, 'rollback-from-version.json')
+  function readVersion(filePath: string, label: string, field: 'lastRunVersion' | 'rollbackFromVersion'): string | null {
+    try {
+      const content = readSafeUtf8FileSync(filePath, label, MAX_STORE_BYTES)
+      if (content === null) return null
+      const value: unknown = JSON.parse(content)
+      if (!isRecord(value) || value.version !== 1) return null
+      const version = value[field]
+      return typeof version === 'string' && parseInstalledReleaseVersion(version) ? version : null
+    } catch {
+      return null
+    }
   }
+  const read = () => readVersion(options.filePath, storeLabel, 'lastRunVersion')
+  function readForLaunch(currentVersion: string): LaunchVersions {
+    const recordedVersion = read()
+    const storedSource = readVersion(rollbackPath, rollbackLabel, 'rollbackFromVersion')
+    // 连退两次也保留较高的那一版；真正运行到它或更高版本时才恢复普通更新。
+    let rollbackFromVersion: string | null = null
+    for (const version of [recordedVersion, storedSource]) {
+      if (version && (compareReleaseVersions(version, rollbackFromVersion ?? currentVersion) ?? 0) > 0) rollbackFromVersion = version
+    }
+    async function persist(): Promise<void> {
+      if (!parseInstalledReleaseVersion(currentVersion)) throw new Error('版本号格式无效。')
+      if (recordedVersion === currentVersion && storedSource === rollbackFromVersion) return
+      ensureSafeDataDirectory(directory, storeLabel)
+      // 两份各自原子替换。退回时，先保存来源，失败就不覆盖唯一证据。
+      // 升回去时顺序相反，先记下已经运行的版本。任何一步中断，下次启动都能重试。
+      if (rollbackFromVersion && rollbackFromVersion !== storedSource) {
+        const source = { version: 1, rollbackFromVersion }
+        await writeAtomicSafeUtf8File(rollbackPath, `${JSON.stringify(source)}\n`, rollbackLabel)
+      }
+      if (recordedVersion !== currentVersion) {
+        const record = { version: 1, lastRunVersion: currentVersion }
+        await writeAtomicSafeUtf8File(options.filePath, `${JSON.stringify(record)}\n`, storeLabel)
+      }
+      if (storedSource && !rollbackFromVersion) await removeSafeDataFile(rollbackPath, rollbackLabel)
+    }
+    return { recordedVersion, rollbackFromVersion, persist }
+  }
+  return { read, readForLaunch, write: (version) => readForLaunch(version).persist() }
 }

@@ -1639,10 +1639,10 @@ if (!hasSingleInstanceLock) {
     // (yoyo 2026-09-25), so the user's click is no longer the compensating step.
     const unsignedChannel = app.isPackaged && applicationPackage.xingmangUnsignedRelease === true
     const lastRunVersion = createLastRunVersionStore({ filePath: path.join(managerDataDirectory, 'last-run-version.json') })
-    const recordedVersion = lastRunVersion.read()
+    const launchVersions = lastRunVersion.readForLaunch(app.getVersion())
     const installedRelease = resolveInstalledRelease({
       currentVersion: app.getVersion(),
-      recordedVersion,
+      recordedVersion: launchVersions.recordedVersion,
       hadPriorRun,
       notes: readBundledReleaseNotes(app.getAppPath(), app.getVersion()),
     })
@@ -1653,14 +1653,12 @@ if (!hasSingleInstanceLock) {
         bundledNotes: installedRelease.notes?.length ?? 0,
       })
     }
-    // 写失败最多下次启动再提示一次，不值得挡住启动。
-    if (recordedVersion !== app.getVersion()) {
-      void lastRunVersion.write(app.getVersion()).catch((error: unknown) => {
-        runtimeLog.log('warn', 'updater', 'version.record-failed', '上次运行版本没有记下来', {
-          error: error instanceof Error ? error.message : String(error),
-        })
+    // 历史版可能已写下当前版本，却没清理退回记录。是否需要写盘由两份记录一起决定。
+    void launchVersions.persist().catch((error: unknown) => {
+      runtimeLog.log('warn', 'updater', 'version.record-failed', '运行版本记录没有保存完整', {
+        error: error instanceof Error ? error.message : String(error),
       })
-    }
+    })
     // 窗口生命周期在主窗口建好后才有；更新在那之前不会下载完，这里先占个位。
     let updateQuitHandoff: { prepare(): Promise<void> | undefined; abort(): void } | null = null
     // 退出流程（窗口生命周期）在 IPC 注册之后才建好，先占个位。
@@ -1722,6 +1720,7 @@ if (!hasSingleInstanceLock) {
       systemService,
       chromiumSessionFetch,
       installedRelease,
+      rollbackFromVersion: launchVersions.rollbackFromVersion,
       unsignedChannel,
       pendingUpdateAtLaunch,
       releaseGuardStore,

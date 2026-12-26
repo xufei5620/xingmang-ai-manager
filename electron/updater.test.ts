@@ -1,8 +1,12 @@
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
 import type { UpdateInfo } from 'builder-util-runtime'
 import { describe, expect, it, vi } from 'vitest'
+import { createLastRunVersionStore } from './installed-release'
 import { updateNetworkFailureMessages } from './network-failure'
 import { parseServiceStatus, type ServiceStatus } from './service-status'
 import { UPDATE_SITE_SIGNATURE_FIELD, buildUpdateSiteSignaturePayload, verifyUpdateEntrySignature } from './update-package-signature'
@@ -5279,30 +5283,233 @@ describe('downloaded package publisher signature', () => {
   })
 })
 
-describe('a downloaded version the feed has moved past', () => {
-  // What electron-updater's doCheckForUpdates does against a feed that lists `feed.version`: it says it is
-  // checking, runs the version through the rollout hook, then reports it available or not. A download lands
-  // the version the feed lists at that moment.
-  function serveFeed(client: FakeUpdater, feed: { version: string; error?: Error }): void {
-    client.checkForUpdates.mockImplementation(async () => {
-      client.emit('checking-for-update')
-      if (feed.error) {
-        client.emit('error', feed.error)
-        throw feed.error
-      }
-      const info = updateInfo(feed.version)
-      if (await client.isUserWithinRollout?.(info) === false) {
-        client.emit('update-not-available', info)
-        return { isUpdateAvailable: false }
-      }
-      client.emit('update-available', info)
-      return { isUpdateAvailable: true }
-    })
-    client.downloadUpdate.mockImplementation(async () => {
-      client.emit('update-downloaded', updateInfo(feed.version))
-    })
-  }
+// What electron-updater's doCheckForUpdates does against a feed that lists `feed.version`: it says it is
+// checking, runs the version through the rollout hook, then reports it available or not. A download lands
+// the version the feed lists at that moment.
+function serveFeed(client: FakeUpdater, feed: { version: string; error?: Error }): void {
+  client.checkForUpdates.mockImplementation(async () => {
+    client.emit('checking-for-update')
+    if (feed.error) {
+      client.emit('error', feed.error)
+      throw feed.error
+    }
+    const info = updateInfo(feed.version)
+    if (await client.isUserWithinRollout?.(info) === false) {
+      client.emit('update-not-available', info)
+      return { isUpdateAvailable: false }
+    }
+    client.emit('update-available', info)
+    return { isUpdateAvailable: true }
+  })
+  client.downloadUpdate.mockImplementation(async () => {
+    client.emit('update-downloaded', updateInfo(feed.version))
+  })
+}
 
+describe('automatic updates after returning to the classic app', () => {
+  const classic = {
+    isPackaged: true, currentVersion: '0.2.28', rollbackFromVersion: '1.0.0',
+    platform: 'win32', unsignedChannel: true, unsignedAutoUpdate: true,
+  } as const
+
+  it.each([
+    { currentVersion: '0.2.27', rollbackFromVersion: null, version: '1.0.0' },
+    { currentVersion: '1.0.0', rollbackFromVersion: '1.0.0', version: '1.0.1' },
+  ])('leaves automatic updates available on $currentVersion without a higher rollback source', async ({ currentVersion, rollbackFromVersion, version }) => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version })
+    const service = createUpdaterService(client, { ...classic, currentVersion, rollbackFromVersion })
+    await expect(service.startup()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: version, autoUpdateSupported: true })
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
+  it('stays quiet through two restarts and a three-hour check, then only announces the next release', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-'))
+    const filePath = path.join(directory, 'last-run-version.json')
+    const feed = { version: '1.0.0' }
+    const currentVersion = '0.2.28'
+    const clients: FakeUpdater[] = []
+    const now = new Date('2026-12-26T00:00:00.000Z')
+    try {
+      fs.writeFileSync(filePath, JSON.stringify({ version: 1, lastRunVersion: '1.0.0' }))
+      for (let launch = 0; launch < 3; launch++) {
+        // 模拟旧版每次只写 lastRunVersion，覆盖整份文件。
+        if (launch > 0) fs.writeFileSync(filePath, JSON.stringify({ version: 1, lastRunVersion: currentVersion }))
+        const store = createLastRunVersionStore({ filePath })
+        const { rollbackFromVersion, persist } = store.readForLaunch(currentVersion)
+        await persist()
+        const client = new FakeUpdater()
+        clients.push(client)
+        serveFeed(client, feed)
+        const service = createUpdaterService(client, { ...classic, currentVersion, rollbackFromVersion, now: () => now })
+        try {
+          const phases: string[] = []
+          service.subscribe((state) => phases.push(state.phase))
+          await service.startup()
+          now.setTime(now.getTime() + 3 * 60 * 60 * 1_000)
+          await expect(service.scheduledCheck()).resolves.toMatchObject({
+            phase: 'not-available', availableVersion: null, releaseName: null, releaseNotesText: null, error: null, checkedAt: now.toISOString(),
+          })
+          expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+          expect(phases).not.toContain('available')
+          if (launch < 2) continue
+          feed.version = '1.0.1'
+          await expect(service.scheduledCheck()).resolves.toMatchObject({
+            phase: 'available', availableVersion: '1.0.1', autoUpdateSupported: false, error: null,
+          })
+          expect(service.autoUpdateEnabled()).toBe(false)
+          await service.autoUpdateChanged()
+        } finally {
+          service.dispose()
+        }
+      }
+      for (const client of clients) {
+        expect(client.downloadUpdate).not.toHaveBeenCalled()
+        expect(client.quitAndInstall).not.toHaveBeenCalled()
+      }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['0.2.29', '1.0.0', 'v1.0.0', '1.0.1'])('requires an explicit download and install for %s even with auto-update on', async (version) => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version })
+    let autoUpdate = true
+    const service = createUpdaterService(client, { ...classic, readAutoUpdate: () => autoUpdate })
+    try {
+      const automatic = await service.startup()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      expect(automatic.phase).toBe(version === '1.0.1' ? 'available' : 'not-available')
+      const manual = service.check({ manual: true })
+      const scheduled = service.scheduledCheck()
+      await expect(manual).resolves.toMatchObject({ phase: 'available', availableVersion: version })
+      await scheduled
+      autoUpdate = false
+      await service.autoUpdateChanged()
+      autoUpdate = true
+      await service.autoUpdateChanged()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: version })
+      expect(service.autoUpdateEnabled()).toBe(false)
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+      expect(service.install()).toEqual({ accepted: true })
+      expect(client.quitAndInstall).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('keeps mandatory upgrades and withdrawal rescue ahead of the hold, without reviving withdrawn offers', async () => {
+    for (const status of [{ minimumVersion: '1.0.0' }, { badVersions: ['0.2.28'] }]) {
+      const client = new FakeUpdater()
+      serveFeed(client, { version: '1.0.0' })
+      const service = createUpdaterService(client, { ...classic, refreshServiceStatus: async () => ({ maintenance: null, ...status }) })
+      try {
+        await expect(service.startup()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0' })
+        expect(service.autoUpdateEnabled()).toBe(true)
+        service.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
+        expect(service.getState()).toMatchObject({ phase: 'idle', availableVersion: null, autoUpdateSupported: false })
+        expect(() => service.install()).toThrow()
+      } finally {
+        service.dispose()
+      }
+    }
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    const service = createUpdaterService(client, { ...classic, releaseGuardAtLaunch: { badVersions: ['1.0.0'], rollout: null } })
+    await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'not-available', availableVersion: null })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('ignores an unverified minimum and withdrawal while still respecting staging for newer releases', async () => {
+    const client = new FakeUpdater()
+    client.isUserWithinRollout = (info) => info.stagingPercentage !== 0
+    const feed = { version: '1.0.0' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, classic)
+    service.setServiceStatus({ maintenance: null, badVersions: ['0.2.28'], minimumVersion: '1.0.0', releaseGuardRejected: 'signature' })
+    await expect(service.startup()).resolves.toMatchObject({ phase: 'not-available', requiredVersion: null, currentVersionWithdrawn: false })
+    feed.version = '1.0.1'
+    service.setServiceStatus({ maintenance: null, rollout: { version: feed.version, percent: 0 } })
+    await expect(service.scheduledCheck()).resolves.toMatchObject({ phase: 'not-available' })
+    await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'available', availableVersion: '1.0.1' })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('hides an old offer even if the Mac reports incompatibility before the rollout hook, but still checks manual attempts', async () => {
+    const client = new FakeUpdater()
+    const service = createUpdaterService(client, { ...classic, platform: 'darwin', readMacSystemVersion: () => '13.3' })
+    client.checkForUpdates.mockImplementation(async () => { client.emit('update-not-available', updateInfo('1.0.0')) })
+    await expect(service.startup()).resolves.toMatchObject({ phase: 'not-available', availableVersion: null, error: null })
+    await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'error', error: { code: 'UPDATE_MACOS_TOO_OLD' } })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('honours a manual check made while a quiet automatic check is still in flight', async () => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    const service = createUpdaterService(client, classic)
+    try {
+      const automatic = service.startup()
+      const manual = service.check({ manual: true })
+      await expect(automatic).resolves.toMatchObject({ phase: 'not-available' })
+      await expect(manual).resolves.toMatchObject({ phase: 'available', availableVersion: '1.0.0' })
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('keeps a late startup result and an unsolicited cache event from offering the same version again', async () => {
+    const client = new FakeUpdater()
+    let finish!: () => void
+    client.checkForUpdates.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve }))
+    const service = createUpdaterService(client, { ...classic, startupCheckTimeoutMs: 10 })
+    try {
+      await expect(service.startup()).resolves.toMatchObject({ error: { code: 'STARTUP_UPDATE_TIMEOUT' } })
+      client.emit('update-available', updateInfo('1.0.0'))
+      finish()
+      client.emit('update-downloaded', updateInfo('1.0.0'))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(service.getState()).toMatchObject({ phase: 'not-available', error: null, availableVersion: null })
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      expect(() => service.install()).toThrow()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each([
+    { version: '1.0.0', phase: 'downloaded', calls: 2 },
+    { version: '1.0.1', phase: 'available', calls: 1 },
+    { version: '0.2.29', phase: 'not-available', calls: 1 },
+  ])('resumes an explicit download on a fallback feed only for the chosen version ($version)', async ({ version, phase, calls }) => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.0' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, {
+      ...classic,
+      feedRoute: { prepare: () => undefined, fallBack: () => false, fallBackDownload: () => true },
+    })
+    try {
+      await service.check({ manual: true })
+      client.downloadUpdate.mockRejectedValueOnce(new Error('direct feed unavailable'))
+      feed.version = version
+      await expect(service.download()).resolves.toMatchObject({ phase })
+      expect(client.downloadUpdate).toHaveBeenCalledTimes(calls)
+      expect(service.autoUpdateEnabled()).toBe(false)
+    } finally {
+      service.dispose()
+    }
+  })
+})
+
+describe('a downloaded version the feed has moved past', () => {
   it('swaps it for the newer version at the next scheduled check without flashing a check on screen', async () => {
     const client = new FakeUpdater()
     const feed = { version: '1.1.0' }

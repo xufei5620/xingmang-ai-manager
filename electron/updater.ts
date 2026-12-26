@@ -114,8 +114,8 @@ export interface UpdateSnapshot {
    */
   unsignedChannel?: boolean
   /**
-   * 这台电脑上「自动更新」开关能不能起作用。未签名通道在没有放开之前为 false，界面
-   * 据此不显示那个勾选框。可选＝旧快照，界面照旧不显示。
+   * 这台电脑上「自动更新」开关能不能起作用。未签名通道没有放开、退回后暂停自动更新时
+   * 都为 false，界面据此不显示那个勾选框。可选＝旧快照，界面照旧不显示。
    */
   autoUpdateSupported?: boolean
   /**
@@ -451,6 +451,8 @@ export interface UpdaterRuntime {
   /** macOS 产品版本。缺省用 Electron 的 process.getSystemVersion()。 */
   readMacSystemVersion?: () => string | null
   installedRelease?: InstalledRelease | null
+  /** 本机退回之前运行过的版本。仅供主进程决定如何自动检查，不改客户的自动更新设置。 */
+  rollbackFromVersion?: string | null
   /**
    * 每次检查前重读一遍更新目录上的状态文件，撤回名单与分批放量都以最新的为准。
    * 读不到返回 null（当作没有那份文件），不能抛错。
@@ -1160,9 +1162,15 @@ export function createUpdaterService(
   // An unsigned installer is never fetched behind the user's back unless the
   // publisher opted that channel in: otherwise the check only reports the new
   // version and waits for an explicit download.
-  const autoUpdateSupported = !unsignedChannel || runtime.unsignedAutoUpdate === true
+  const channelAllowsAutoUpdate = !unsignedChannel || runtime.unsignedAutoUpdate === true
+  const rollbackFromVersion = runtime.rollbackFromVersion && isOlderVersion(runtime.currentVersion, runtime.rollbackFromVersion)
+    ? runtime.rollbackFromVersion : null
+  // 退回后只通知，不自动下载或安装。强制升级和撤回本机坏版本仍按发布者的规则处理。
+  // 快照、下载、开机/退出/闲时安装共用这一项，免得界面在等人点击时却写着「正在后台下载」。
+  const pausedAfterRollback = () => rollbackFromVersion !== null && !minimumRequired && !isWithdrawn(runtime.currentVersion)
+  const autoUpdateSupported = () => channelAllowsAutoUpdate && !pausedAfterRollback()
   const autoDownload = (): boolean => {
-    if (!autoUpdateSupported) return false
+    if (!autoUpdateSupported()) return false
     try {
       return runtime.readAutoUpdate ? runtime.readAutoUpdate() !== false : true
     } catch {
@@ -1244,7 +1252,7 @@ export function createUpdaterService(
     failedStep: null,
     development,
     unsignedChannel,
-    autoUpdateSupported,
+    autoUpdateSupported: autoUpdateSupported(),
     installedRelease: cloneInstalledRelease(runtime.installedRelease),
     serviceMaintenance: null,
     currentVersionWithdrawn: isWithdrawn(runtime.currentVersion),
@@ -1272,8 +1280,11 @@ export function createUpdaterService(
 
   // 撤回名单与分批放量都在 electron-updater 判断「有没有可用更新」的那一步生效：
   // 被拦下的版本对它来说就是没有更新，后面的下载、安装根本不会开始。
+  const suppressedAfterRollback = (version: string, manual: boolean) => !manual
+    && rollbackFromVersion !== null && pausedAfterRollback() && !isOlderVersion(rollbackFromVersion, version)
   const defaultRolloutCheck = client.isUserWithinRollout
   const isOfferWithinRollout = async (info: UpdateInfo, manual: boolean): Promise<boolean> => {
+    if (suppressedAfterRollback(info.version, manual)) return false
     const guard = resolveReleaseGuardFor(releaseGuard, releasePlatforms)
     const decision = decideUpdateOffer({
       version: info.version,
@@ -1289,13 +1300,11 @@ export function createUpdaterService(
       : { ...info, stagingPercentage: decision.stagingPercentage })
   }
 
-  client.isUserWithinRollout = async (info: UpdateInfo) => isOfferWithinRollout(
-    info,
-    // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
-    // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
-    // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
-    checkMode === 'manual' || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
-  )
+  // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
+  // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
+  // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
+  const bypassRollout = (version: string) => checkMode === 'manual' || Boolean(minimumRequired) || feedRecheck?.version === version
+  client.isUserWithinRollout = async (info: UpdateInfo) => isOfferWithinRollout(info, bypassRollout(info.version))
 
   const macUpgradeBlocked = () => platform === 'darwin' && minimumRequired !== null
     && resolveMacosUpdateBlock(runtime.currentVersion, minimumRequired, runtime.readMacSystemVersion) !== null
@@ -1363,7 +1372,7 @@ export function createUpdaterService(
       availableVersion: merged.availableVersion,
       rollback: merged.rollback === true,
     })
-    snapshot = { ...merged, requiredVersion }
+    snapshot = { ...merged, requiredVersion, autoUpdateSupported: autoUpdateSupported() }
     if (refreshingDownloaded && phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) {
       snapshot.checkingMinimumVersion = true
     } else {
@@ -1910,6 +1919,16 @@ export function createUpdaterService(
     acceptDownloadedUpdate(event)
   }
 
+  // 有些检查在放量钩子之前就结束。两种事件都要处理，且不把被挡住的版本说明留在更新页。
+  const hideRollbackOffer = (info: UpdateInfo): boolean => {
+    if (!suppressedAfterRollback(info.version, bypassRollout(info.version))) return false
+    if (!probingDownloaded()) {
+      lastOfferedInfo = null
+      applyInfo('not-available', info, { releaseName: null, releaseNotesText: null })
+    }
+    return true
+  }
+
   // electron-updater 在放量检查之前就可能按清单的 minimumSystemVersion 拒绝，
   // 这时只有 update-not-available 事件。两个结果都要看本机产品版本，避免误报「已经是最新版本」。
   const blockIncompatibleMacUpdate = (info: UpdateInfo): boolean => {
@@ -1942,12 +1961,12 @@ export function createUpdaterService(
       emit({ phase: 'checking', progress: null, error: null })
     },
     'update-not-available': (info) => {
-      if (probingDownloaded() || blockIncompatibleMacUpdate(info)) return
+      if (probingDownloaded() || hideRollbackOffer(info) || blockIncompatibleMacUpdate(info)) return
       lastOfferedInfo = null
       applyInfo('not-available', info)
     },
     'update-available': (info) => {
-      if (blockIncompatibleMacUpdate(info)) return
+      if (hideRollbackOffer(info) || blockIncompatibleMacUpdate(info)) return
       if (probingDownloaded()) {
         // 一样新（多半就是手里这份）、比它旧的都不换。比它新的顶掉它：旧的那份不再装，下面照找到新版本那样落进快照。
         if (!mayReplaceDownloaded() || !isOlderVersion(snapshot.availableVersion ?? '', info.version)) return
@@ -1975,9 +1994,12 @@ export function createUpdaterService(
       lastOfferedInfo = info
       // 换地址重查时阶段留在「正在下载」，接着就下：闪回「有新版本」的那一下，「必须更新」那道门和
       // 自动更新都会当成还没开始下，再起一次下载。
-      applyInfo(feedRecheck ? 'downloading' : 'available', info, { diskShortfall: null })
+      // 退回后，客户点了下载只同意这一版，备用线路换成更新的版本也等他确认。
+      const resume = feedRecheck && (!pausedAfterRollback() || feedRecheck.version === info.version)
+      applyInfo(resume ? 'downloading' : 'available', info, { diskShortfall: null })
     },
     'update-downloaded': (event) => {
+      if (pausedAfterRollback() && (snapshot.phase !== 'downloading' || snapshot.availableVersion !== event.version)) return
       if (disposed || blockIncompatibleMacUpdate(event)) return
       downloadedPackageBytes = resolveDownloadedPackageBytes(intelMac ? buildIntelMacUpdateInfo(event) : event, event.downloadedFile)
       if (!verifyPackageDigest && !verifyPackageSignature) {
@@ -2220,6 +2242,11 @@ export function createUpdaterService(
 
   const check = async (options: UpdateCheckOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
+    // 退回后的自动检查会藏起同一版，不能拿那次的结果答复刚好点了「检查更新」的客户。
+    if (options.manual && pausedAfterRollback() && snapshot.phase === 'checking' && inFlightCheck && !inFlightCheck.manual) {
+      await inFlightCheck.promise
+      if (disposed) return cloneSnapshot(snapshot)
+    }
     // 手动检查也能找替代包，沿用定时复查对安装交接和 Mac 已接手包的保护。
     // Linux system-installer 在旧候选下 requiredVersion 为 null，也须沿用 downloadedBelowMinimum 进入复查，避免丢掉检查入口。
     if (snapshot.phase === 'downloaded' && (isUpdateBelowRequiredVersion(snapshot) || downloadedBelowMinimum())) {
