@@ -3,6 +3,7 @@ import type {
   ChatPermissionPromptRequest, ChatProviderCatalogSnapshot, ChatProviderOptionsSnapshot, ChatQuestionPromptRequest, ChatTurnStopReason,
 } from '../../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiDomainError, UiResult } from '../../ui-bridge/core/common'
+import type { NativeChatHoldUntil } from '../service'
 
 /**
  * The entrance for features of the main process that hold conversations of
@@ -68,7 +69,9 @@ export interface HostedChatImage {
 export interface HostedChatSendInput extends OwnedConversation {
   /**
    * Letters, digits and hyphens, at most 64. Save it before calling. The same
-   * number with the same content never starts a second turn.
+   * number with the same content never starts a second turn. For the last few
+   * the answer is what became of it, for older ones it is `unknown`. The
+   * numbers of about 80,000 messages are kept for each account.
    */
   readonly clientRequestId: string
   readonly text: string
@@ -208,6 +211,11 @@ export interface HostedChats {
   port(origin: HostedChatOrigin): HostedChatPort
   /** Everything that runs, the home page included, for the reminder before quitting or changing the account. */
   getActiveTurnCount(): number
+  /**
+   * Take no new message from anybody, the home page included, while something is
+   * being stopped. A changed account lets go, unless it is held until released.
+   */
+  holdNewTurns(until?: NativeChatHoldUntil): () => void
   quiesce(): Promise<void>
   /**
    * Pass what `accountSwitched` of the home page's service returned: nobody may

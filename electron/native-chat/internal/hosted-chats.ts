@@ -239,6 +239,10 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
       return port
     },
     getActiveTurnCount: () => home.getActiveTurnCount() + hidden.getActiveTurnCount(),
+    holdNewTurns(until) {
+      const release = [home, hidden].map(service => service.holdNewTurns(until))
+      return () => { for (const letGo of release) letGo() }
+    },
     quiesce: () => hidden.quiesce(),
     async accountSwitched(homeSwitched) {
       const id = ++switches
