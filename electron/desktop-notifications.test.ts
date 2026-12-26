@@ -89,6 +89,35 @@ describe('notifications a feature writes itself', () => {
     expect(options.onError).toHaveBeenCalledOnce()
     expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('requested')
   })
+
+  it('does not count a key whose notification could not even be created', () => {
+    let broken = true
+    const create = vi.fn(() => {
+      if (broken) throw new Error('native unavailable')
+      return Object.assign(new EventEmitter(), { show: vi.fn(), close: vi.fn() })
+    })
+    const { controller } = fixture({}, { create })
+    expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('failed')
+    broken = false
+    expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('requested')
+  })
+
+  it('caps a burst and never makes an update notification appear again', () => {
+    vi.useFakeTimers()
+    try {
+      const { controller, notifications } = fixture()
+      expect(controller.handleUpdate(update({ phase: 'downloaded' }))).toBe('requested')
+      const results = Array.from({ length: 200 }, (_, index) => controller.notifyCustomer({ key: `k${index}`, title: '甲', body: '乙' }))
+      expect(results.filter((result) => result === 'requested')).toHaveLength(10)
+      expect(results.at(-1)).toBe('limited')
+      expect(notifications[0].close).not.toHaveBeenCalled()
+      expect(controller.handleUpdate(update({ phase: 'downloaded' }))).toBe('duplicate')
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      expect(controller.notifyCustomer({ key: 'k199', title: '甲', body: '乙' })).toBe('requested')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('desktop notification lifecycle', () => {
