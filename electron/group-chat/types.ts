@@ -136,10 +136,17 @@ export interface GroupChatAdoptionView {
   readonly version: number
 }
 
+export interface GroupChatAttachmentView {
+  readonly name: string
+  readonly kind: ChatMessageAttachmentInput['kind']
+}
+
 export interface GroupChatView {
   readonly groupId: string
   readonly title: string
   readonly requestText: string
+  /** 第一句话带的附件，只给名字。 */
+  readonly attachments: readonly GroupChatAttachmentView[]
   readonly folder: GroupChatFolderView
   readonly omitted: readonly GroupChatOmission[]
   /** answers：几家都只回了话，按普通群聊排；versions：有成品，并排摆出来挑。 */
@@ -149,6 +156,15 @@ export interface GroupChatView {
   readonly adoption: GroupChatAdoptionView | null
   readonly createdAt: string
   readonly updatedAt: string
+}
+
+/** 只要指明哪个群聊的那几种。 */
+export interface GroupChatGroupInput {
+  readonly groupId: string
+}
+
+export interface GroupChatInspectFolderInput {
+  readonly folderId: string
 }
 
 export interface GroupChatStartInput {

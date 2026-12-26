@@ -130,10 +130,17 @@ export interface GroupChatAdoptionView {
   readonly version: number
 }
 
+export interface GroupChatAttachmentView {
+  readonly name: string
+  readonly kind: ChatMessageAttachmentInput['kind']
+}
+
 export interface GroupChatView {
   readonly groupId: string
   readonly title: string
   readonly requestText: string
+  /** 第一句话带的附件，只给名字。 */
+  readonly attachments: readonly GroupChatAttachmentView[]
   readonly folder: GroupChatFolderView
   readonly omitted: readonly GroupChatOmission[]
   /** answers：几家都只回了话，按普通群聊排；versions：有成品，并排摆出来挑。 */
@@ -151,6 +158,15 @@ export interface GroupChatSnapshot {
   readonly groups: readonly GroupChatView[]
   /** 读不出来的群聊有几个。文件还留着，不当作没有。 */
   readonly unreadable: number
+}
+
+/** 只要指明哪个群聊的那几种。 */
+export interface GroupChatGroupInput {
+  readonly groupId: string
+}
+
+export interface GroupChatInspectFolderInput {
+  readonly folderId: string
 }
 
 export interface GroupChatStartInput {
@@ -284,24 +300,24 @@ export type GroupChatEvent =
 export interface GroupChatDomainService {
   getSnapshot(): Promise<UiResult<GroupChatSnapshot, GroupChatErrorCode>>
   listMembers(): Promise<UiResult<readonly GroupChatMemberOption[], GroupChatErrorCode>>
-  inspectFolder(folderId: string): Promise<UiResult<GroupChatFolderInspection, GroupChatErrorCode>>
+  inspectFolder(input: GroupChatInspectFolderInput): Promise<UiResult<GroupChatFolderInspection, GroupChatErrorCode>>
   /** 同一个 clientRequestId 重复到达只算一次，返回同一个群聊。 */
   start(input: GroupChatStartInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   /** 准备文件时点「取消」。还没有一家发出去就整个撤掉，已经发出去的按停止处理。 */
-  cancelStart(groupId: string): Promise<UiResult<{ readonly removed: boolean }, GroupChatErrorCode>>
+  cancelStart(input: GroupChatGroupInput): Promise<UiResult<{ readonly removed: boolean }, GroupChatErrorCode>>
   followUp(input: GroupChatFollowUpInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   /** 客户点「继续」或「重试」。主进程按 hasProgress 决定发哪一种。 */
   resume(input: GroupChatResumeInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   stop(input: GroupChatStopInput): Promise<UiResult<GroupChatStopResult, GroupChatErrorCode>>
   respond(input: GroupChatRespondInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
-  readAnswers(groupId: string): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  readAnswers(input: GroupChatGroupInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   /** 换到旧的一版。下一次修改从这一版接着改。 */
   selectVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   describeVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatVersionDetail, GroupChatErrorCode>>
   previewAdoption(input: GroupChatPreviewAdoptionInput): Promise<UiResult<GroupChatAdoptionPreview, GroupChatErrorCode>>
   adopt(input: GroupChatAdoptInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
-  undoAdoption(groupId: string): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
-  previewDeletion(groupId: string): Promise<UiResult<GroupChatDeletionPreview, GroupChatErrorCode>>
-  deleteGroup(groupId: string): Promise<UiResult<{ readonly groupId: string }, GroupChatErrorCode>>
+  undoAdoption(input: GroupChatGroupInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
+  previewDeletion(input: GroupChatGroupInput): Promise<UiResult<GroupChatDeletionPreview, GroupChatErrorCode>>
+  deleteGroup(input: GroupChatGroupInput): Promise<UiResult<{ readonly groupId: string }, GroupChatErrorCode>>
   subscribe(listener: (event: GroupChatEvent) => void): UiUnsubscribe
 }

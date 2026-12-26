@@ -40,6 +40,7 @@ export function createMockGroupChatView(overrides: Partial<GroupChatView> = {}):
     groupId: 'a1b2c3d4e5f6',
     title: '花店官网',
     requestText: '为花店制作官网，使用附件照片，支持在线下单',
+    attachments: [{ name: '花店照片，6 张', kind: 'image' }],
     folder: { kind: 'project', folderId: 'flower-shop', name: '花店', missing: false },
     omitted: [],
     presentation: 'versions',

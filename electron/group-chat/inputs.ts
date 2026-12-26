@@ -8,6 +8,8 @@ import {
   type GroupChatConflictChoice,
   type GroupChatFolderInput,
   type GroupChatFollowUpInput,
+  type GroupChatGroupInput,
+  type GroupChatInspectFolderInput,
   type GroupChatPreviewAdoptionInput,
   type GroupChatRespondInput,
   type GroupChatResumeInput,
@@ -95,12 +97,16 @@ function references(value: unknown): GroupChatVersionRef[] {
   })
 }
 
-export function parseGroupId(value: unknown): string {
+function parseGroupId(value: unknown): string {
   return isGroupId(value) ? value : fail()
 }
 
-export function parseFolderId(value: unknown): string {
-  return folderId(value)
+export function parseGroupInput(value: unknown): GroupChatGroupInput {
+  return { groupId: parseGroupId(record(value).groupId) }
+}
+
+export function parseInspectFolderInput(value: unknown): GroupChatInspectFolderInput {
+  return { folderId: folderId(record(value).folderId) }
 }
 
 export function parseStartInput(value: unknown): Required<GroupChatStartInput> {

@@ -17,9 +17,9 @@ import { deriveGroupTitle, referenceDirectoryName } from './file-rules'
 import { scanFolder, throwIfCancelled, type FolderScan } from './folder-scan'
 import {
   parseAdoptInput,
-  parseFolderId,
   parseFollowUpInput,
-  parseGroupId,
+  parseGroupInput,
+  parseInspectFolderInput,
   parsePreviewAdoptionInput,
   parseRespondInput,
   parseResumeInput,
@@ -97,21 +97,21 @@ export interface GroupChatSnapshotData {
 export interface GroupChatService {
   getSnapshot(): Promise<GroupChatResult<GroupChatSnapshotData>>
   listMembers(): Promise<GroupChatResult<readonly GroupChatMemberOption[]>>
-  inspectFolder(folderId: unknown): Promise<GroupChatResult<GroupChatFolderInspection>>
+  inspectFolder(input: unknown): Promise<GroupChatResult<GroupChatFolderInspection>>
   start(input: unknown): Promise<GroupChatResult<GroupChatView>>
-  cancelStart(groupId: unknown): Promise<GroupChatResult<{ readonly removed: boolean }>>
+  cancelStart(input: unknown): Promise<GroupChatResult<{ readonly removed: boolean }>>
   followUp(input: unknown): Promise<GroupChatResult<GroupChatView>>
   resume(input: unknown): Promise<GroupChatResult<GroupChatView>>
   stop(input: unknown): Promise<GroupChatResult<GroupChatStopResult>>
   respond(input: unknown): Promise<GroupChatResult<GroupChatView>>
-  readAnswers(groupId: unknown): Promise<GroupChatResult<GroupChatView>>
+  readAnswers(input: unknown): Promise<GroupChatResult<GroupChatView>>
   selectVersion(input: unknown): Promise<GroupChatResult<GroupChatView>>
   describeVersion(input: unknown): Promise<GroupChatResult<GroupChatVersionDetail>>
   previewAdoption(input: unknown): Promise<GroupChatResult<GroupChatAdoptionPreview>>
   adopt(input: unknown): Promise<GroupChatResult<GroupChatView>>
-  undoAdoption(groupId: unknown): Promise<GroupChatResult<GroupChatUndoResult>>
-  previewDeletion(groupId: unknown): Promise<GroupChatResult<GroupChatDeletionPreview>>
-  deleteGroup(groupId: unknown): Promise<GroupChatResult<{ readonly groupId: string }>>
+  undoAdoption(input: unknown): Promise<GroupChatResult<GroupChatUndoResult>>
+  previewDeletion(input: unknown): Promise<GroupChatResult<GroupChatDeletionPreview>>
+  deleteGroup(input: unknown): Promise<GroupChatResult<{ readonly groupId: string }>>
   subscribe(listener: (event: GroupChatEvent) => void): () => void
   /** 登录、退出、换账号以后调一次。上一个账号正在跑的全部停下，别花错人的钱。 */
   handleAccountChange(): Promise<void>
@@ -418,6 +418,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       groupId: record.groupId,
       title: record.title,
       requestText: record.requestText,
+      attachments: record.attachments,
       folder: { kind: record.folderKind, folderId: record.folderId, name: record.folderName, missing: group.folderMissing },
       omitted: record.omitted,
       presentation: answersOnly ? 'answers' : 'versions',
@@ -941,6 +942,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       groupId: shortId(),
       title,
       requestText: input.text,
+      attachments: input.attachments.map(({ name, kind }) => ({ name, kind })),
       folderKind: input.folder.kind,
       folderId: input.folder.kind === 'project' ? input.folder.folderId : null,
       folderName,
@@ -1145,7 +1147,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     inspectFolder: (value) => answer('inspect-folder', async () => {
-      const folderId = parseFolderId(value)
+      const { folderId } = parseInspectFolderInput(value)
       if (!options.currentLease()) throw new GroupChatError('UNAUTHENTICATED')
       const folder = await resolveFolder(folderId)
       const scan = await scanFolder(folder.path)
@@ -1172,7 +1174,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     cancelStart: (value) => answer('cancel-start', async () => {
-      const groupId = parseGroupId(value)
+      const { groupId } = parseGroupInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       const { members } = group.record
@@ -1246,7 +1248,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     readAnswers: (value) => answer('read-answers', async () => {
-      const groupId = parseGroupId(value)
+      const { groupId } = parseGroupInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       await refreshFolder(scope, group)
@@ -1317,7 +1319,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     undoAdoption: (value) => answer('undo-adoption', async () => {
-      const groupId = parseGroupId(value)
+      const { groupId } = parseGroupInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       const { restored, kept } = await exclusively(group, async () => {
@@ -1339,7 +1341,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     previewDeletion: (value) => answer('preview-deletion', async () => {
-      const groupId = parseGroupId(value)
+      const { groupId } = parseGroupInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       const used = new Set(group.record.adoptions.map((adoption) => `${adoption.providerId}/${adoption.version}`))
@@ -1353,7 +1355,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     deleteGroup: (value) => answer('delete-group', async () => {
-      const groupId = parseGroupId(value)
+      const { groupId } = parseGroupInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       await exclusively(group, async () => {

@@ -10,10 +10,13 @@ describe('group chat contract', () => {
   it('matches the interface contract', () => {
     expect(groupChatLimits).toEqual(GROUP_CHAT_LIMITS)
     expectTypeOf<local.GroupChatErrorCode>().toEqualTypeOf<core.GroupChatErrorCode>()
+    expectTypeOf<local.GroupChatAttachmentView>().toEqualTypeOf<core.GroupChatAttachmentView>()
     expectTypeOf<local.GroupChatMemberOption>().toEqualTypeOf<core.GroupChatMemberOption>()
     expectTypeOf<local.GroupChatFolderInspection>().toEqualTypeOf<core.GroupChatFolderInspection>()
     expectTypeOf<local.GroupChatStartInput>().toEqualTypeOf<core.GroupChatStartInput>()
     expectTypeOf<local.GroupChatFollowUpInput>().toEqualTypeOf<core.GroupChatFollowUpInput>()
+    expectTypeOf<local.GroupChatGroupInput>().toEqualTypeOf<core.GroupChatGroupInput>()
+    expectTypeOf<local.GroupChatInspectFolderInput>().toEqualTypeOf<core.GroupChatInspectFolderInput>()
     expectTypeOf<local.GroupChatResumeInput>().toEqualTypeOf<core.GroupChatResumeInput>()
     expectTypeOf<local.GroupChatStopInput>().toEqualTypeOf<core.GroupChatStopInput>()
     expectTypeOf<local.GroupChatPreviewAdoptionInput>().toEqualTypeOf<core.GroupChatPreviewAdoptionInput>()

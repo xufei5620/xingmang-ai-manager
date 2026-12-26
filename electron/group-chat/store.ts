@@ -5,7 +5,7 @@ import { removeTree } from '../remove-tree'
 import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
 import type { ChatMessageAttachmentInput, UiDomainError } from '../native-chat/types'
 import { isLedger, type AdoptionLedger } from './adoption'
-import type { GroupChatFolderInput, GroupChatLease, GroupChatMemberState, GroupChatOmission, GroupChatVersionRef, GroupChatVersionView } from './types'
+import type { GroupChatAttachmentView, GroupChatFolderInput, GroupChatLease, GroupChatMemberState, GroupChatOmission, GroupChatVersionRef, GroupChatVersionView } from './types'
 
 export interface StoredMember {
   readonly providerId: string
@@ -44,6 +44,7 @@ export interface StoredGroup {
   readonly groupId: string
   readonly title: string
   readonly requestText: string
+  readonly attachments: readonly GroupChatAttachmentView[]
   folderKind: GroupChatFolderInput['kind']
   folderId: string | null
   folderName: string | null
@@ -112,6 +113,7 @@ function parseGroup(text: string, groupId: string): StoredGroup {
   if (
     !isRecord(value) || value.formatVersion !== 1 || value.groupId !== groupId
     || typeof value.title !== 'string' || typeof value.requestText !== 'string'
+    || !Array.isArray(value.attachments) || !value.attachments.every((file) => isRecord(file) && typeof file.name === 'string' && typeof file.kind === 'string')
     || !['new', 'project', 'none'].includes(String(value.folderKind))
     || !isNullableString(value.folderId) || !isNullableString(value.folderName)
     || typeof value.includeSecretFiles !== 'boolean' || !Array.isArray(value.omitted)

@@ -79,6 +79,18 @@ async function startRunning(extra: Record<string, unknown> = {}): Promise<GroupC
   return untilStates(group.groupId, Object.fromEntries((input.providerIds as string[]).map((id) => [id, 'running'])))
 }
 
+/** 突然退出再打开。前一个还在写盘，等显示的状态都落了盘再换，两个服务才不会同时写。 */
+async function reopen(groupId: string): Promise<void> {
+  const shown = states(await view(groupId))
+  const groupRoot = path.join(root, 'data', 'xm-7', groupId)
+  await vi.waitFor(() => {
+    const { members } = JSON.parse(fs.readFileSync(path.join(groupRoot, 'group.json'), 'utf8')) as GroupChatView
+    expect(Object.fromEntries(members.map((member) => [member.providerId, member.state]))).toEqual(shown)
+    expect(fs.readdirSync(groupRoot).filter((name) => name.includes('.tmp'))).toEqual([])
+  }, { timeout: 3000, interval: 5 })
+  service = createService()
+}
+
 async function adoptVersion(groupId: string, providerId: string, version = 1, extra: Record<string, unknown> = {}) {
   const preview = data(await service.previewAdoption({ groupId, providerId, version }))
   return service.adopt({ previewId: preview.previewId, ...extra })
@@ -87,7 +99,7 @@ async function adoptVersion(groupId: string, providerId: string, version = 1, ex
 describe('sending to several AIs at once', () => {
   it('gives each AI its own copy and sends exactly one turn each', async () => {
     const project = folders.add('shop', { 'index.html': 'old', 'node_modules/x/index.js': 'x', '.env': 'KEY=1' })
-    const group = await startRunning({ folder: { kind: 'project', folderId: 'shop' } })
+    const group = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, attachments: [{ attachmentId: 'photo-1', name: '花.jpg', kind: 'image', sizeBytes: 9 }] })
     expect(port.sends.map((send) => send.text)).toEqual(Array(3).fill('为花店制作官网'))
     const copies = ['dsh', 'codex', 'claude'].map((id) => port.workFolder(id))
     expect(new Set(copies).size).toBe(3)
@@ -96,6 +108,7 @@ describe('sending to several AIs at once', () => {
       expect(fs.readdirSync(copy)).toEqual(['index.html'])
     }
     expect(group.omitted).toEqual(['dependencies'])
+    expect(group.attachments).toEqual([{ name: '花.jpg', kind: 'image' }])
     port.finish('dsh', { 'index.html': 'deepseek' })
     port.finish('codex', { 'index.html': 'codex', 'site.css': 'c' })
     port.finish('claude', {}, '只回了话')
@@ -156,7 +169,7 @@ describe('sending to several AIs at once', () => {
     for (const input of [null, {}, startInput({ text: ' ' }), startInput({ providerIds: [] }), startInput({ providerIds: ['../x'] }), startInput({ providerIds: ['codex', 'codex'] }), startInput({ folder: { kind: 'project', folderId: '../x' } })]) {
       expect(await service.start(input)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
     }
-    for (const groupId of ['../../x', 1, undefined]) expect(await service.deleteGroup(groupId)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    for (const groupId of ['../../x', 1, undefined]) expect(await service.deleteGroup({ groupId })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
   })
 })
 
@@ -171,7 +184,7 @@ describe('project folder checks', () => {
 
   it('reports size, secrets and what is left out, without any absolute path', async () => {
     const project = folders.add('shop', { 'index.html': 'abc', '.env': 'K=1', '.git/config': 'x' })
-    const inspection = data(await service.inspectFolder('shop'))
+    const inspection = data(await service.inspectFolder({ folderId: 'shop' }))
     expect(inspection).toMatchObject({ fileCount: 2, totalBytes: 6, tooLarge: false, secretFiles: ['.env'], omitted: ['version-control'] })
     expect(JSON.stringify(inspection)).not.toContain(project)
   })
@@ -243,7 +256,7 @@ describe('stopping', () => {
     port.beforeOpen = () => new Promise((resolve) => { release = resolve })
     const group = data(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })))
     await vi.waitFor(async () => expect((await view(group.groupId)).members[0].preparePercent).toBe(100))
-    const cancelling = service.cancelStart(group.groupId)
+    const cancelling = service.cancelStart({ groupId: group.groupId })
     release()
     expect(data(await cancelling)).toEqual({ removed: true })
     expect(port.sends).toEqual([])
@@ -363,11 +376,11 @@ describe('writing a version into the project', () => {
     expect(data(await adoptVersion(groupId, 'claude')).adoption?.providerId).toBe('claude')
     expect(fs.readFileSync(page, 'utf8')).toBe('claude')
     expect(fs.existsSync(path.join(project, 'photo.jpg'))).toBe(true)
-    expect(data(await service.undoAdoption(groupId)).group.adoption?.providerId).toBe('codex')
+    expect(data(await service.undoAdoption({ groupId })).group.adoption?.providerId).toBe('codex')
     expect(fs.readFileSync(page, 'utf8')).toBe('codex')
-    expect(data(await service.undoAdoption(groupId)).group.adoption).toBeNull()
+    expect(data(await service.undoAdoption({ groupId })).group.adoption).toBeNull()
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
-    expect(await service.undoAdoption(groupId)).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
+    expect(await service.undoAdoption({ groupId })).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
   })
 
   it('never overwrites a file the customer changed meanwhile', async () => {
@@ -420,7 +433,7 @@ describe('writing a version into the project', () => {
     fs.writeFileSync(file, JSON.stringify({ ...record, pendingAdoption: record.adoptions[0], adoptions: [], ledger: { written: {}, settled: {} } }))
     service = createService()
     expect((await view(groupId)).adoption?.providerId).toBe('codex')
-    data(await service.undoAdoption(groupId))
+    data(await service.undoAdoption({ groupId }))
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 
@@ -450,7 +463,7 @@ describe('after a restart', () => {
     await untilStates(groupId, { codex: 'failed' })
     const words = port.last('codex').text
     port.outcome = null
-    service = createService()
+    await reopen(groupId)
     data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
     await vi.waitFor(() => expect(port.sends).toHaveLength(4))
     expect(port.last('codex').text).toBe(words)
@@ -461,19 +474,19 @@ describe('after a restart', () => {
     const { groupId } = await startRunning()
     port.finish('dsh', { a: '1' }, '做好了')
     await untilStates(groupId, { dsh: 'ready' })
-    service = createService()
+    await reopen(groupId)
     const group = await untilStates(groupId, { dsh: 'ready', codex: 'interrupted', claude: 'interrupted' })
     expect(port.sends).toHaveLength(3)
     expect(group.members[0].answer).toBeNull()
     port.storedAnswers.set(port.last('dsh').conversationId, '做好了')
-    expect(data(await service.readAnswers(groupId)).members[0].answer).toBe('做好了')
+    expect(data(await service.readAnswers({ groupId })).members[0].answer).toBe('做好了')
   })
 
   it('keeps working when one record is damaged, and says so', async () => {
     const first = await startRunning({ providerIds: ['codex'] })
     fs.mkdirSync(path.join(root, 'data', 'xm-7', 'aaaaaaaaaaaa'))
     fs.writeFileSync(path.join(root, 'data', 'xm-7', 'aaaaaaaaaaaa', 'group.json'), '{')
-    service = createService()
+    await reopen(first.groupId)
     const snapshot = data(await service.getSnapshot())
     expect(snapshot.unreadable).toBe(1)
     expect(snapshot.groups.map((group) => group.groupId)).toEqual([first.groupId])
@@ -483,7 +496,7 @@ describe('after a restart', () => {
     const input = startInput({ providerIds: ['codex'] })
     const { groupId } = data(await service.start(input))
     await untilStates(groupId, { codex: 'running' })
-    service = createService()
+    await reopen(groupId)
     expect(data(await service.start(input)).groupId).toBe(groupId)
     expect(port.sends).toHaveLength(1)
   })
@@ -493,13 +506,13 @@ describe('deleting', () => {
   it('says what would be lost, refuses while running, and leaves the project alone', async () => {
     const project = folders.add('shop', { a: 'old' })
     const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
-    expect(await service.deleteGroup(groupId)).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
+    expect(await service.deleteGroup({ groupId })).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
     port.finish('codex', { a: 'new' })
     await untilStates(groupId, { codex: 'ready' })
-    const preview = data(await service.previewDeletion(groupId))
+    const preview = data(await service.previewDeletion({ groupId }))
     expect(preview.unusedVersions).toEqual([{ providerId: 'codex', version: 1 }])
     expect(preview.totalBytes).toBeGreaterThan(0)
-    data(await service.deleteGroup(groupId))
+    data(await service.deleteGroup({ groupId }))
     expect(data(await service.getSnapshot()).groups).toEqual([])
     expect(fs.existsSync(path.join(root, 'data', 'xm-7', groupId))).toBe(false)
     expect(fs.readFileSync(path.join(project, 'a'), 'utf8')).toBe('old')
