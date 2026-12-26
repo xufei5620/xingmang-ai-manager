@@ -11,7 +11,8 @@ export const closePromptShownBudgetMs = 2_000
 interface PendingClose {
   readonly requestId: string
   shown: boolean
-  settle(choice: WindowCloseChoice | null): void
+  /** `answered` 是客户自己在界面上选的，界面已经收掉了那个框。 */
+  settle(choice: WindowCloseChoice | null, answered?: boolean): void
 }
 
 const decisions = { background: 'hide', quit: 'quit', cancel: 'cancel' } as const
@@ -43,13 +44,13 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       const request: PendingClose = {
         requestId,
         shown: false,
-        settle(choice) {
+        settle(choice, answered = false) {
           if (pending !== request) return
           pending = null
           clearTimeout(timer)
           contents.removeListener('render-process-gone', abandon)
           contents.removeListener('did-start-loading', abandon)
-          if (!choice) publish({ type: 'close-withdrawn', requestId })
+          if (!answered) publish({ type: 'close-withdrawn', requestId })
           resolve(choice)
         },
       }
@@ -61,8 +62,10 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
     })
   }
 
-  const detach = attachUiCloseChoice(ask)
+  const detach = attachUiCloseChoice({ ask, dismiss: () => pending?.settle({ decision: 'cancel' }) })
   const abandonPending = () => pending?.settle(null)
+  // 已经在退出了，当成客户没选：回 null 的话主进程会再弹一个系统框。
+  const cancelPending = () => pending?.settle({ decision: 'cancel' })
 
   return {
     service: {
@@ -73,7 +76,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       },
       async answer({ requestId, choice, remember }) {
         if (pending?.requestId !== requestId) return expired()
-        pending.settle({ decision: decisions[choice], remember: remember && choice !== 'cancel' })
+        pending.settle({ decision: decisions[choice], remember: remember && choice !== 'cancel' }, true)
         return { ok: true, data: { accepted: true } }
       },
       subscribe(listener) {
@@ -82,10 +85,10 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       },
     },
     rendererReleased: abandonPending,
-    prepareToQuit: abandonPending,
+    prepareToQuit: cancelPending,
     dispose() {
       detach()
-      abandonPending()
+      cancelPending()
       listeners.clear()
     },
   }

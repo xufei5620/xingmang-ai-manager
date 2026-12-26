@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserWindow } from 'electron'
-import { askUiCloseChoice } from '../../platform/close-choice-bridge'
+import { askUiCloseChoice, dismissUiCloseChoice } from '../../platform/close-choice-bridge'
 import type { UiCloseAskedEvent, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import { closePromptShownBudgetMs, createCloseWindowRuntime } from './close-window'
 
@@ -70,11 +70,22 @@ describe('close window domain', () => {
     expect(active.showMainWindow).toHaveBeenCalledOnce()
   })
 
+  it('counts an unanswered question as a cancel when the app is already quitting', async () => {
+    active = fixture()
+    const leave = [() => active.runtime.prepareToQuit?.(), dismissUiCloseChoice]
+    for (const quit of leave) {
+      const asked = askUiCloseChoice({ runningTaskCount: 0 })
+      quit()
+      expect(await asked).toEqual({ decision: 'cancel' })
+      expect(active.events.at(-1)?.type).toBe('close-withdrawn')
+    }
+  })
+
   it('leaves the native question in place once the new interface is gone', async () => {
     active = fixture()
     const asked = askUiCloseChoice({ runningTaskCount: 0 })
     active.runtime.dispose?.()
-    expect(await asked).toBeNull()
+    expect(await asked).toEqual({ decision: 'cancel' })
     expect(await askUiCloseChoice({ runningTaskCount: 0 })).toBeNull()
   })
 })

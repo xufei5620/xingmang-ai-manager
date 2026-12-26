@@ -288,3 +288,4 @@
   .settings-desktop-picture > div { left: 14px; }
   .settings-desktop-picture > span { left: 138px; }
 }
+.settings-backups .settings-backup-warning { color: var(--gold); }

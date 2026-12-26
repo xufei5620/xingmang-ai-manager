@@ -100,26 +100,26 @@ describe('access domain', () => {
     await expect(createFixture().service.create({ name: '很长的名字'.repeat(5), scopeId: 'default', validDays: null })).resolves.toMatchObject({ ok: false, error: { code: 'NAME_INVALID' } })
   })
 
-  it('saves the limits of a tool key before deleting it and forgets the local copies', async () => {
-    const f = createFixture({
-      keys: [accountKey({ unlimitedQuota: false, remainQuota: 500 })],
-      cached: [{ id: 11, provider: 'codex', key: content, name: '编辑器', group: 'default' }],
-    })
-    await expect(f.service.remove({ entryId: '11' })).resolves.toEqual({ ok: true, data: { removed: true } })
-    expect(f.keyReplacements.set).toHaveBeenCalledExactlyOnceWith('solov:7:codex', { remainQuota: 500, unlimitedQuota: false, expiredAt: null })
-    expect(f.keyReplacements.set.mock.invocationCallOrder[0]).toBeLessThan(f.client.revokeKey.mock.invocationCallOrder[0])
-    expect(f.managedCliKeys.remove).toHaveBeenCalledExactlyOnceWith(7, 11)
-    expect(f.chatKeyStore.removeByKeyId).toHaveBeenCalledExactlyOnceWith(7, 11)
+  it('never deletes the one a tool on this computer is using, and names the tool', async () => {
+    // 不限额的也不许删：删了工具马上连不上。
+    for (const [provider, name] of [['claude', 'Claude Code'], ['codex', 'Codex'], ['gemini', 'Antigravity'], ['grok', 'Grok']]) {
+      const f = createFixture({ cached: [{ id: 11, provider, key: content }] })
+      await expect(f.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED', customerMessage: `${name} 正在使用该 API Key，无法删除` } })
+      expect(f.client.revokeKey).not.toHaveBeenCalled()
+    }
+    const unreadable = createFixture()
+    unreadable.managedCliKeys.read.mockRejectedValue(new Error('damaged'))
+    await expect(unreadable.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
+    expect(unreadable.client.revokeKey).not.toHaveBeenCalled()
   })
 
-  it('does not delete when the limits cannot be saved or the account changed meanwhile', async () => {
-    const limited = { keys: [accountKey({ unlimitedQuota: false })], cached: [{ id: 11, provider: 'codex', key: content }] }
-    const refused = createFixture(limited)
-    refused.keyReplacements.set.mockRejectedValue(new Error('EACCES'))
-    await expect(refused.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED', customerMessage: '未能保存该密钥的额度设置，暂未删除。请稍后重试。' } })
-    expect(refused.client.revokeKey).not.toHaveBeenCalled()
-    const switched = createFixture(limited)
-    switched.keyReplacements.set.mockImplementation(async () => { switched.switchAway() })
+  it('deletes one no tool is using and forgets the local copies, but not after the account changed', async () => {
+    const f = createFixture()
+    await expect(f.service.remove({ entryId: '11' })).resolves.toEqual({ ok: true, data: { removed: true } })
+    expect(f.managedCliKeys.remove).toHaveBeenCalledExactlyOnceWith(7, 11)
+    expect(f.chatKeyStore.removeByKeyId).toHaveBeenCalledExactlyOnceWith(7, 11)
+    const switched = createFixture()
+    switched.managedCliKeys.read.mockImplementation(async () => { switched.switchAway(); return [] })
     await expect(switched.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
     expect(switched.client.revokeKey).not.toHaveBeenCalled()
   })

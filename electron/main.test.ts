@@ -1009,6 +1009,7 @@ describe('main process 1.0 UI shell wiring', () => {
     const sourceText = readMainWiringSource()
     expect(sourceText).toContain("uiShell.activeUi === 'classic'\n      ? registerIpcHandlers(")
     expect(sourceText).toContain('!uiShell.customWindowButtons')
+    expect(sourceText).toContain('setWindowTheme(contents, theme, uiShell.customWindowButtons)')
     expect(sourceText).toContain('customWindowButtons: uiShell.customWindowButtons')
     expect(sourceText).toContain('preload: uiShell.preloadPath')
     expect(sourceText).toContain('resolveUiShellSelection(')

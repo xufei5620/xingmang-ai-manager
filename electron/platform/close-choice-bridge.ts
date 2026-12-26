@@ -1,7 +1,11 @@
 import type { WindowCloseChoice } from '../window-lifecycle'
 
-/** 请新界面问客户怎么关窗口。回 null = 界面没答应，调用方改用系统自带的询问框。 */
-export type UiCloseChoiceAsker = (request: { readonly runningTaskCount: number }) => Promise<WindowCloseChoice | null>
+export interface UiCloseChoiceAsker {
+  /** 请新界面问客户怎么关窗口。回 null = 界面没答应，调用方改用系统自带的询问框。 */
+  ask(request: { readonly runningTaskCount: number }): Promise<WindowCloseChoice | null>
+  /** 收掉正开着的询问框，当成客户选了取消。没开着时什么都不做。 */
+  dismiss(): void
+}
 
 // 询问的时机在 main.ts，问的界面在 1.0 的领域服务里，两边互不 import。
 // 用经典界面时没人接上，一直是 null，照旧弹系统询问框。
@@ -9,7 +13,12 @@ let current: UiCloseChoiceAsker | null = null
 
 export function askUiCloseChoice(request: { readonly runningTaskCount: number }): Promise<WindowCloseChoice | null> {
   // 界面这边出任何错都不能让窗口关不掉。
-  return current ? current(request).catch(() => null) : Promise.resolve(null)
+  return current ? current.ask(request).catch(() => null) : Promise.resolve(null)
+}
+
+/** 询问框开着时客户从托盘或菜单点了退出：要叫这个，不然退出一直等着那个框。 */
+export function dismissUiCloseChoice(): void {
+  current?.dismiss()
 }
 
 export function attachUiCloseChoice(asker: UiCloseChoiceAsker): () => void {

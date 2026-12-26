@@ -45,8 +45,15 @@ export function describeMoment(iso: string, now: Date): string {
   return at.getFullYear() === now.getFullYear() ? date : `${at.getFullYear()} 年 ${date}`
 }
 
-export function toToolBackup({ backupId, providerId, reason, createdAt }: UiToolBackup, now: Date): ToolBackup {
-  return { id: backupId, tool: { name: toolNames[providerId] ?? providerId, logo: providerLogoFor(providerId) }, reason: reasonLabels[reason], timeLabel: describeMoment(createdAt, now) }
+function describeOwner({ owner, ownerName }: UiToolBackup): string | undefined {
+  if (owner === 'other') return `此备份使用${ownerName ? `账号 ${ownerName} ` : '其他账号'}的 API Key，还原后用量不计入当前账号`
+  if (owner === 'unknown') return '无法确认此备份的 API Key 属于哪个账号，还原后用量可能不计入当前账号'
+  return undefined
+}
+
+export function toToolBackup(backup: UiToolBackup, now: Date): ToolBackup {
+  const { backupId, providerId, reason, createdAt } = backup
+  return { id: backupId, warning: describeOwner(backup), tool: { name: toolNames[providerId] ?? providerId, logo: providerLogoFor(providerId) }, reason: reasonLabels[reason], timeLabel: describeMoment(createdAt, now) }
 }
 
 function toActionResult(result: UiResult<unknown, string>): SettingsActionResult {
@@ -77,8 +84,8 @@ function DataSettings({ domains, showToast }: HostSettingsProps<'deviceData' | '
     return toActionResult(result)
   }
 
-  async function restore(backupId: string): Promise<SettingsActionResult> {
-    const result = await settle(() => deviceData.restoreBackup({ backupId }))
+  async function restore(backupId: string, warned: boolean): Promise<SettingsActionResult> {
+    const result = await settle(() => deviceData.restoreBackup({ backupId, acceptOtherOwner: warned }))
     if (result.ok) showToast({ text: `${toolNames[result.data.providerId] ?? '工具'} 的配置已还原，重新打开后生效` })
     return toActionResult(result)
   }

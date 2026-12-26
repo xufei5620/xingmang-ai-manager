@@ -1,7 +1,7 @@
 import { clipboard } from 'electron'
 import { accountKeyAmount } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
-import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, utf8Length } from '../../catalog'
+import { accountKeyNameMaxBytes, cliCatalog, accountKeyNameTooLongMessage, utf8Length, type ProviderId } from '../../catalog'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import type { NewApiAccountKey } from '../../new-api-client'
 import type { RelayBackendClient } from '../../relay-backend'
@@ -44,8 +44,16 @@ export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | nu
   }
 }
 
+/** 下线的 Gemini 命令行那一把，现在是 Antigravity 在用。 */
+const toolNames: Readonly<Record<ProviderId, string>> = {
+  claude: cliCatalog.claude.name,
+  codex: 'Codex',
+  gemini: 'Antigravity',
+  grok: 'Grok',
+}
+
 export interface AccessRuntimeParts {
-  readonly writeText: (text: string) => void
+  readonly writeText: (text: string) => void | Promise<void>
   readonly now: () => number
 }
 
@@ -110,6 +118,15 @@ export function createAccessRuntime(
     return content
   }
 
+  /** 本机工具正在用的不许删：删了那个工具马上连不上，而这里没有地方给它换一把。 */
+  async function assertNotInUse(userId: number, id: number): Promise<void> {
+    const cached = await hostOptions.managedCliKeys?.read(userId).catch(() => {
+      throw new AccessError('REFUSED', '未能确认该 API Key 是否正被本机工具使用，暂未删除。请重新打开软件后重试。')
+    })
+    const users = [...new Set((cached ?? []).filter((entry) => entry.id === id).map(({ provider }) => toolNames[provider]))]
+    if (users.length > 0) throw new AccessError('REFUSED', `${users.join('、')} 正在使用该 API Key，无法删除`)
+  }
+
   async function forgetEntry(userId: number, id: number): Promise<void> {
     const results = await Promise.allSettled([
       hostOptions.managedCliKeys?.remove(userId, id),
@@ -171,6 +188,8 @@ export function createAccessRuntime(
       remove: ({ entryId }) => settle('remove', new AccessError('UNCONFIRMED', '未能确认是否删除成功，请查看列表后再决定是否重试'), async () => {
         const account = requireAccount()
         const id = Number(entryId)
+        await assertNotInUse(account.userId, id)
+        account.assertCurrent()
         try {
           await revokeAccountKey({
             accountService: client,
@@ -194,7 +213,7 @@ export function createAccessRuntime(
       }),
       copyAddress: ({ kind }) => settle('copy-address', new AccessError('UNAVAILABLE', '复制失败，请稍后重试', true), async () => {
         const { providers } = systemService.getConfig(false)
-        parts.writeText(kind === 'openai' ? providers.codex.baseUrl : providers.claude.baseUrl)
+        await parts.writeText(kind === 'openai' ? providers.codex.baseUrl : providers.claude.baseUrl)
         return { copied: true as const }
       }),
       test: ({ entryId }) => settle('test', new AccessError('TEST_FAILED', '连接失败，请检查网络和 API Key 状态后重试', true), async () => {

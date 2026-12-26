@@ -16,7 +16,7 @@ export function toAccessSummary({ entryId, name, tail, usedAmount, status, expir
     id: entryId,
     name,
     tail,
-    usedLabel: usedAmount === null ? undefined : `¥${usedAmount.toFixed(2)}`,
+    usedLabel: usedAmount === null ? undefined : `$${usedAmount.toFixed(2)}`,
     enabled: status === 'enabled',
     stoppedLabel: status === 'enabled' ? undefined : stoppedLabels[status],
     expiryLabel: expiry && status !== 'expired' ? `${expiry.getFullYear()} 年 ${expiry.getMonth() + 1} 月 ${expiry.getDate()} 日到期` : undefined,
@@ -27,7 +27,7 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
   return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage }
 }
 
-function AccessSettings({ domains }: HostSettingsProps<'access'>) {
+function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
   const { access } = domains
   const load = useCallback(() => access.list(), [access])
   const { data, refresh, retry } = useLoaded<UiAccessList, string>(load)
@@ -49,6 +49,12 @@ function AccessSettings({ domains }: HostSettingsProps<'access'>) {
 
   async function act(call: () => Promise<UiResult<unknown, string>>): Promise<SettingsActionResult> {
     return toActionResult(await settle(call))
+  }
+
+  async function copy(call: () => Promise<UiResult<unknown, string>>, done: string): Promise<SettingsActionResult> {
+    const result = await act(call)
+    if (result.ok) showToast({ text: done })
+    return result
   }
 
   async function create({ name, models, lifetime }: NewKeyRequest) {
@@ -77,8 +83,8 @@ function AccessSettings({ domains }: HostSettingsProps<'access'>) {
       onCreate={create}
       onEnable={list?.canEnable ? (entryId) => act(() => access.enable({ entryId })) : undefined}
       onDelete={(entryId) => act(() => access.remove({ entryId }))}
-      onCopySecret={(entryId) => act(() => access.copyContent({ entryId }))}
-      onCopyAddress={(kind) => act(() => access.copyAddress({ kind }))}
+      onCopySecret={(entryId) => copy(() => access.copyContent({ entryId }), '已复制，1 分钟后从剪贴板清除')}
+      onCopyAddress={(kind) => copy(() => access.copyAddress({ kind }), '已复制')}
       onTest={test}
     />
   )

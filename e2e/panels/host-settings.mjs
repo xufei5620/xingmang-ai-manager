@@ -42,7 +42,7 @@ function installFakeBridge() {
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, status, expiresAt: null })
   let entries = [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
   const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
-  let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z' }]
+  let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z', owner: 'other', ownerName: 'lin' }]
   let reclaimable = 1181116006
   window.xingmangUi = {
     account: {
@@ -80,7 +80,7 @@ function installFakeBridge() {
           getStorageUsage: async () => ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
           cleanUp: record('cleanUp', async () => { const freedBytes = reclaimable; reclaimable = 0; return ok({ freedBytes }) }),
           listBackups: async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 }),
-          createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString() }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
+          createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
           restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
           openLogs: record('openLogs', async () => ok({ opened: true })),
           subscribe: listen('deviceData'),
@@ -365,7 +365,7 @@ export default function register({ check, open }) {
 
   check('an API key is created, copied and tested without ever being shown', async (page) => {
     await openSettings(page, {}, 'API Key')
-    await settings(page).getByText('尾号 7f21，已使用 ¥3.20').waitFor()
+    await settings(page).getByText('尾号 7f21，已使用 $3.20').waitFor()
     await settings(page).getByRole('button', { name: '新建' }).click()
     const dialog = page.getByRole('dialog', { name: '新建 API Key' })
     await dialog.getByRole('textbox', { name: '名称' }).fill('翻译软件')
@@ -375,6 +375,7 @@ export default function register({ check, open }) {
     await dialog.getByText('翻译软件 已创建').waitFor()
     assert.equal(await dialog.getByRole('button', { name: '显示 API Key' }).count(), 0)
     await dialog.getByRole('button', { name: '复制 API Key' }).click()
+    await page.getByText('已复制，1 分钟后从剪贴板清除').waitFor()
     await dialog.getByRole('button', { name: '测试连接' }).click()
     await dialog.getByText('连接正常，412 毫秒').waitFor()
     await dialog.getByRole('button', { name: '完成' }).click()
@@ -406,9 +407,10 @@ export default function register({ check, open }) {
     await dialog.getByRole('button', { name: '立即备份' }).click()
     await dialog.getByText('手动备份').waitFor()
     await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).click()
+    await dialog.getByText('此备份使用账号 lin 的 API Key').waitFor()
     await dialog.getByRole('button', { name: '还原', exact: true }).click()
     await page.getByText('Codex 的配置已还原').waitFor()
-    assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1' }]])
+    assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1', acceptOtherOwner: true }]])
   })
 
   check('backups that cannot be read are not called missing', async (page) => {

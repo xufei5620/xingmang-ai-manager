@@ -34,8 +34,9 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
   const [secret, setSecret] = useState<string>()
   const [failure, setFailure] = useState<string>()
   const [tested, setTested] = useState<string>()
-  const { pending, run } = useSettingsAction()
+  const { run } = useSettingsAction()
 
+  // 提交时不把按钮置灰：灰掉会丢焦点，Esc 就关不了这个弹窗。连点由 run 挡住。
   async function submit(action: () => Promise<SettingsActionResult>) {
     setFailure(undefined)
     setTested(undefined)
@@ -66,7 +67,7 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
       className="settings-key-dialog"
       closeOnScrim={!justCreated}
       onClose={onClose}
-      footer={<><Button disabled={pending} onClick={() => void submit(test)}>测试连接</Button><span className="xm-spacer settings-key-tested" role="status">{tested}</span><Button variant="primary" onClick={onClose}>完成</Button></>}
+      footer={<><Button onClick={() => void submit(test)}>测试连接</Button><span className="xm-spacer settings-key-tested" role="status">{tested}</span><Button variant="primary" onClick={onClose}>完成</Button></>}
     >
       {justCreated
         ? <div className="settings-key-created"><Icon name="circle-check" size={26} /><h2>{accessKey.name} 已创建</h2></div>
@@ -75,10 +76,10 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
       <div className="settings-card">
         <SettingsRow title="API Key">
           <span className="settings-value settings-mono">{secret ?? `sk-••••••••••••${accessKey.tail}`}</span>
-          {onReveal && <IconButton icon={secret ? 'eye-off' : 'eye'} iconSize={17} label={secret ? '隐藏 API Key' : '显示 API Key'} title={secret ? '隐藏' : '显示'} disabled={pending} onClick={() => secret ? setSecret(undefined) : void submit(reveal)} />}
-          <IconButton icon="copy" iconSize={17} label="复制 API Key" title="复制" disabled={pending} onClick={() => void submit(() => onCopySecret(accessKey.id))} />
+          {onReveal && <IconButton icon={secret ? 'eye-off' : 'eye'} iconSize={17} label={secret ? '隐藏 API Key' : '显示 API Key'} title={secret ? '隐藏' : '显示'} onClick={() => secret ? setSecret(undefined) : void submit(reveal)} />}
+          <IconButton icon="copy" iconSize={17} label="复制 API Key" title="复制" onClick={() => void submit(() => onCopySecret(accessKey.id))} />
         </SettingsRow>
-        {addresses.map(({ kind, label, detail }) => <SettingsRow key={kind} title={label} description={detail}><Button disabled={pending} aria-label={`复制 ${label}地址`} onClick={() => void submit(() => onCopyAddress(kind))}><Icon name="copy" size={16} />复制地址</Button></SettingsRow>)}
+        {addresses.map(({ kind, label, detail }) => <SettingsRow key={kind} title={label} description={detail}><Button aria-label={`复制 ${label}地址`} onClick={() => void submit(() => onCopyAddress(kind))}><Icon name="copy" size={16} />复制地址</Button></SettingsRow>)}
       </div>
       <FailureLine message={failure} />
     </SettingsSubdialog>

@@ -803,6 +803,11 @@ export class ConfigBackupStore {
     return manifestFingerprint(backup.manifest)
   }
 
+  /** 这个工具有没有写过配置。没有的话备份出来是空的。 */
+  hasConfig(provider: ProviderId): boolean {
+    return inspectProviderConfig(provider, this.providerRoots).files.some((file) => fs.existsSync(file.path))
+  }
+
   create(
     provider: ProviderId,
     reason: ConfigBackupReason = 'manual',

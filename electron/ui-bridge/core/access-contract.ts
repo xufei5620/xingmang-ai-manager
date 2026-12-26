@@ -58,7 +58,7 @@ export interface AccessDomainService {
   /** 建好了但列表里还找不到时回 null，界面重新读列表。 */
   create(input: UiCreateAccessInput): Promise<UiResult<{ readonly entry: UiAccessEntry | null }, UiAccessErrorCode>>
   enable(input: { readonly entryId: string }): Promise<UiResult<{ readonly enabled: true }, UiAccessErrorCode>>
-  /** 有上限或到期时间、又正被本机工具使用的，先记下这些限制再删。 */
+  /** 正被本机工具使用的不删，回 REFUSED 并说出是哪个工具。 */
   remove(input: { readonly entryId: string }): Promise<UiResult<{ readonly removed: true }, UiAccessErrorCode>>
   /** 主进程直接写剪贴板，60 秒后自动清掉，内容不经过界面。 */
   copyContent(input: { readonly entryId: string }): Promise<UiResult<{ readonly copied: true }, UiAccessErrorCode>>

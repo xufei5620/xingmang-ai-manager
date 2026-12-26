@@ -17,6 +17,10 @@ export interface UiToolBackup {
   readonly providerId: string
   readonly reason: 'manual' | 'before-change' | 'before-restore'
   readonly createdAt: string
+  /** 备份里的接入密钥属于谁：当前账号、别的账号、备份里没有，或者说不准。 */
+  readonly owner: 'current' | 'other' | 'none' | 'unknown'
+  /** `other` 而且记得是哪个账号时给。 */
+  readonly ownerName: string | null
 }
 
 export interface UiToolBackupList {
@@ -33,6 +37,8 @@ export type UiDeviceDataErrorCode =
   | 'NOTHING_TO_BACK_UP'
   | 'BACKUP_FAILED'
   | 'RESTORE_FAILED'
+  /** 不是当前账号的，或者说不准是谁的，要先提醒客户用量会计入别处。还没动手。 */
+  | 'OTHER_OWNER'
 
 export interface UiBackupsChangedEvent {
   readonly type: 'backups-changed'
@@ -46,8 +52,8 @@ export interface DeviceDataDomainService {
   listBackups(): Promise<UiResult<UiToolBackupList, UiDeviceDataErrorCode>>
   /** 每个配置过的工具各备份一份。 */
   createBackup(): Promise<UiResult<{ readonly created: number }, UiDeviceDataErrorCode>>
-  /** 还原之前先把现在的配置备份一份。 */
-  restoreBackup(input: { readonly backupId: string }): Promise<UiResult<{ readonly providerId: string }, UiDeviceDataErrorCode>>
+  /** 还原之前先把现在的配置备份一份。提醒过客户归属以后才带 `acceptOtherOwner: true`。 */
+  restoreBackup(input: { readonly backupId: string; readonly acceptOtherOwner: boolean }): Promise<UiResult<{ readonly providerId: string }, UiDeviceDataErrorCode>>
   /** 在系统的文件管理器里打开运行日志。 */
   openLogs(): Promise<UiResult<{ readonly opened: true }, UiDeviceDataErrorCode>>
   subscribe(listener: (event: UiBackupsChangedEvent) => void): UiUnsubscribe

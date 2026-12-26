@@ -424,7 +424,8 @@ let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
   reducedMotion: boolean
 } = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
 
-function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons = false): void {
+// 必须传：新界面没有系统标题栏，去改它的颜色 Electron 会抛错，设置明明存了却报失败。
+function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons: boolean): void {
   const target = windowForContents(contents)
   const resolved = resolveInitialWindowAppearance(theme)
   const palette = resolveWindowPalette(theme, resolved.highContrast)
@@ -3231,7 +3232,7 @@ if (!hasSingleInstanceLock) {
       onAccountSubscription: (subscription) => { latestTraySubscription = subscription; applicationTray?.updateSnapshot() },
       setWindowMode,
       setWindowTheme: (contents, theme) => {
-        setWindowTheme(contents, theme)
+        setWindowTheme(contents, theme, uiShell.customWindowButtons)
         const appearance = systemService.readStoredConfig()
         const resolved = resolveInitialWindowAppearance(theme)
         canvasController.setAppearance({

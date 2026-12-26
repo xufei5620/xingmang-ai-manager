@@ -17,6 +17,7 @@ function createFixture({ backups = [backup('b1')], sizes = {} as Record<string, 
   }
   const backupStore = {
     list: vi.fn(() => backups),
+    hasConfig: vi.fn((provider: string) => provider === 'codex' && existingFileCount > 0),
     create: vi.fn((provider: string) => backup(`new-${provider}`, { provider, existingFileCount: provider === 'codex' ? existingFileCount : 0 })),
     restore: vi.fn(() => ({ provider: 'codex' })),
     delete: vi.fn(async () => undefined),
@@ -58,25 +59,37 @@ describe('device data domain', () => {
 
   it('lists only backups that can be restored', async () => {
     const f = createFixture({ backups: [backup('ok'), backup('damaged', { valid: false }), backup('retired', { provider: 'gemini' })] })
-    await expect(f.service.listBackups()).resolves.toEqual({ ok: true, data: { limit: 200, backups: [{ backupId: 'ok', providerId: 'codex', reason: 'before-change', createdAt: '2026-12-26T10:00:00.000Z' }] } })
+    await expect(f.service.listBackups()).resolves.toEqual({ ok: true, data: { limit: 200, backups: [{ backupId: 'ok', providerId: 'codex', reason: 'before-change', createdAt: '2026-12-26T10:00:00.000Z', owner: 'unknown', ownerName: null }] } })
   })
 
   it('backs up the tools that have a configuration and leaves no empty backups behind', async () => {
     const f = createFixture()
     await expect(f.service.createBackup()).resolves.toEqual({ ok: true, data: { created: 1 } })
-    expect(f.backupStore.delete.mock.calls.flat().sort()).toEqual(['new-claude', 'new-grok'])
+    // 连空的都不先建：存满时建一份就会挤掉一份最旧的。
+    expect(f.backupStore.create.mock.calls.map(([provider]) => provider)).toEqual(['codex'])
     expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'backups-changed' })
     await expect(createFixture({ existingFileCount: 0 }).service.createBackup()).resolves.toMatchObject({ ok: false, error: { code: 'NOTHING_TO_BACK_UP' } })
   })
 
   it('restores through the configuration queue and never shows a local path', async () => {
-    const f = createFixture()
-    await expect(f.service.restoreBackup({ backupId: 'b1' })).resolves.toEqual({ ok: true, data: { providerId: 'codex' } })
+    const f = createFixture({ backups: [backup('b1', { keyOwnership: 'current' })] })
+    await expect(f.service.restoreBackup({ backupId: 'b1', acceptOtherOwner: false })).resolves.toEqual({ ok: true, data: { providerId: 'codex' } })
     f.backupStore.restore.mockImplementation(() => { throw new Error('EPERM C:\\Users\\demo\\.codex') })
-    const failed = await f.service.restoreBackup({ backupId: 'b1' })
+    const failed = await f.service.restoreBackup({ backupId: 'b1', acceptOtherOwner: false })
     expect(failed).toMatchObject({ ok: false, error: { code: 'RESTORE_FAILED' } })
     expect(JSON.stringify(failed)).not.toContain('Users')
     expect(f.exception).toHaveBeenCalledOnce()
+  })
+
+  it('restores a backup of somebody else, or of nobody known, only after the customer was told', async () => {
+    for (const backups of [[backup('b1', { keyOwnership: 'other', keyAccountName: 'lin' })], [backup('b1')], []]) {
+      const f = createFixture({ backups })
+      await expect(f.service.restoreBackup({ backupId: 'b1', acceptOtherOwner: false })).resolves.toMatchObject({ ok: false, error: { code: 'OTHER_OWNER' } })
+      expect(f.backupStore.restore).not.toHaveBeenCalled()
+      await expect(f.service.restoreBackup({ backupId: 'b1', acceptOtherOwner: true })).resolves.toMatchObject({ ok: true })
+    }
+    const named = createFixture({ backups: [backup('b1', { keyOwnership: 'other', keyAccountName: 'lin' })] })
+    await expect(named.service.listBackups()).resolves.toMatchObject({ data: { backups: [{ owner: 'other', ownerName: 'lin' }] } })
   })
 
   it('opens the log folder without being told where it is', async () => {
@@ -87,7 +100,8 @@ describe('device data domain', () => {
 
   it('refuses a backup id that is not a plain name', () => {
     const { input } = deviceDataDomain.methods.restoreBackup
-    for (const backupId of ['../b1', 'a/b', 'a\\b', '.', '', 1, null]) expect(() => input({ backupId })).toThrow()
-    expect(input({ backupId: '20261226-abc' })).toEqual({ backupId: '20261226-abc' })
+    for (const backupId of ['../b1', 'a/b', 'a\\b', '.', '', 1, null]) expect(() => input({ backupId, acceptOtherOwner: false })).toThrow()
+    expect(() => input({ backupId: '20261226-abc' })).toThrow()
+    expect(input({ backupId: '20261226-abc', acceptOtherOwner: true })).toEqual({ backupId: '20261226-abc', acceptOtherOwner: true })
   })
 })

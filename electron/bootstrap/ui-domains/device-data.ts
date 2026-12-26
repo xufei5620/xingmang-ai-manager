@@ -80,7 +80,7 @@ export function createDeviceDataRuntime(environment: UiDomainEnvironment): UiDom
       listBackups: () => settle('list', new DeviceDataError('UNAVAILABLE', '暂时无法读取备份，请稍后重试'), async () => ({
         backups: backupStore.list(await readCurrentBackupAccountContext(hostOptions, client)).flatMap((entry): UiToolBackup[] => (
           entry.valid && isActiveProviderId(entry.provider) && entry.reason && entry.createdAt
-            ? [{ backupId: entry.id, providerId: entry.provider, reason: reasons[entry.reason], createdAt: entry.createdAt }]
+            ? [{ backupId: entry.id, providerId: entry.provider, reason: reasons[entry.reason], createdAt: entry.createdAt, owner: entry.keyOwnership ?? 'unknown', ownerName: entry.keyAccountName ?? null }]
             : []
         )),
         limit: MAX_RETAINED_BACKUPS,
@@ -90,10 +90,10 @@ export function createDeviceDataRuntime(environment: UiDomainEnvironment): UiDom
         let created = 0
         try {
           for (const provider of activeProviderIds) {
-            const backup = backupStore.create(provider, 'manual', undefined, context)
-            // 没配置过的工具备份出来是空的，不留。
-            if (backup.existingFileCount > 0) created += 1
-            else await backupStore.delete(backup.id)
+            // 没配置过的工具不备份：存满时每多一份空的，就会挤掉一份最旧的真备份。
+            if (!backupStore.hasConfig(provider)) continue
+            backupStore.create(provider, 'manual', undefined, context)
+            created += 1
           }
         } finally {
           announce()
@@ -101,7 +101,12 @@ export function createDeviceDataRuntime(environment: UiDomainEnvironment): UiDom
         if (created === 0) throw new DeviceDataError('NOTHING_TO_BACK_UP', '尚未配置任何工具，无需备份', false)
         return { created }
       }),
-      restoreBackup: ({ backupId }) => settle('restore', new DeviceDataError('RESTORE_FAILED', '还原未完成，请关闭正在使用的工具后重试'), async () => {
+      restoreBackup: ({ backupId, acceptOtherOwner }) => settle('restore', new DeviceDataError('RESTORE_FAILED', '还原未完成，请关闭正在使用的工具后重试'), async () => {
+        const context = await readCurrentBackupAccountContext(hostOptions, client)
+        const owner = backupStore.list(context).find(({ id }) => id === backupId)?.keyOwnership ?? 'unknown'
+        if (!acceptOtherOwner && owner !== 'current' && owner !== 'none') {
+          throw new DeviceDataError('OTHER_OWNER', '此备份中的 API Key 可能不属于当前账号，请重新打开备份列表确认', false)
+        }
         try {
           const { provider } = await restoreAccountBackup({ options: hostOptions, accountService: client, backupStore, service: systemService, runtimeLog }, backupId)
           return { providerId: provider }
