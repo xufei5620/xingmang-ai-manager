@@ -10,6 +10,7 @@ import { createProfileDraft, type InvoiceProfileDraft } from '../../../pages/set
 import type { Day } from '../../../pages/settings/records/calendar'
 import type { ToastMessage } from '../../../ui/Toast'
 import type { UiDomainApis } from '../../bridge'
+import { useLatestRequest } from '../../latest-request'
 import { settle, useLoaded, type Loaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
@@ -82,11 +83,11 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   const [loadingMore, setLoadingMore] = useState(false)
   // 第一页重读过，后面几页的次序就不作数了，从头再翻。
   // 第一页重读以后，还在路上的下一页接的是旧的那份，回来了也不能要，不然中间会缺一段。
-  const listVersion = useRef(0)
+  const list = useLatestRequest()
   useEffect(() => {
-    listVersion.current += 1
+    list.invalidate()
     setOlder(null)
-  }, [firstPage])
+  }, [firstPage, list])
 
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [busyRequestId, setBusyRequestId] = useState<string | null>(null)
@@ -120,11 +121,16 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
     started.current = true
     openDraft(createInvoiceDraft(overview, startOrderRef))
   }, [overview, startOrderRef])
+  /** 已经替客户找过的那一笔。找到、翻完、没读到都算找过，之后不再替客户展开。 */
+  const shownOrder = useRef<string | null>(null)
   useEffect(() => {
-    if (showOrderRef === null || firstPage.status !== 'ready') return
-    const request = firstPage.value.requests.find(({ orderRefs }) => orderRefs.includes(showOrderRef))
+    if (showOrderRef === null || shownOrder.current === showOrderRef || firstPage.status !== 'ready' || loadingMore) return
+    const request = [...firstPage.value.requests, ...older?.requests ?? []].find(({ orderRefs }) => orderRefs.includes(showOrderRef))
     if (request) setExpandedId(request.id)
-  }, [firstPage, showOrderRef])
+    if (request || (older ?? firstPage.value).nextCursor === null) shownOrder.current = showOrderRef
+    // 开得早的不在第一页，接着往后翻。
+    else void loadMore()
+  }, [firstPage, older, loadingMore, showOrderRef])
 
   function report(message: string) {
     showToast({ text: message })
@@ -256,12 +262,16 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
     const cursor = (older ?? (firstPage.status === 'ready' ? firstPage.value : null))?.nextCursor
     if (!cursor || loadingMore) return
     setLoadingMore(true)
-    const version = listVersion.current
+    const current = list.capture()
     const result = await settle(() => invoice.listRequests({ cursor }))
     setLoadingMore(false)
-    if (version !== listVersion.current) return
-    if (!result.ok) return report(result.error.customerMessage)
-    setOlder((current) => ({ requests: [...current?.requests ?? [], ...result.data.requests], nextCursor: result.data.nextCursor }))
+    if (!current()) return
+    if (!result.ok) {
+      // 替客户往后翻时没读到就停下，剩下的由客户自己点。
+      shownOrder.current = showOrderRef
+      return report(result.error.customerMessage)
+    }
+    setOlder((shown) => ({ requests: [...shown?.requests ?? [], ...result.data.requests], nextCursor: result.data.nextCursor }))
   }
 
   const defaultProfile = overview ? findProfile(overview.profiles, overview.defaults.profileId) : null

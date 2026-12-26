@@ -260,6 +260,19 @@ describe('invoice adapter', () => {
     expect(bodies[2]?.params.expected_profile_revision).toBe(4)
   })
 
+  it('goes on with the same submission when the mailbox was stored but the answer was lost', async () => {
+    const { service, server, actions } = await setup()
+    let lost = true
+    server.override = ({ path: called }) => lost && called.endsWith('/actions') ? new TypeError('fetch failed') : undefined
+    const input = { ...submission, email: 'new@example.com' }
+    expect(await service.submitRequest(input)).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
+    lost = false
+    // 界面重新读过，拿到的是存过邮箱以后的版本。
+    expect((await service.submitRequest({ ...input, expectedProfileRevision: 4 })).ok).toBe(true)
+    expect(actions()[1]?.body).toEqual(actions()[0]?.body)
+    expect(actions()).toHaveLength(3)
+  })
+
   it('stops between two steps when the account changes', async () => {
     const { service, server, state, actions } = await setup()
     server.override = ({ body }) => {

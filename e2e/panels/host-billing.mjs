@@ -92,8 +92,8 @@ function installFakeBridge() {
           listRequests: record('listInvoices', async ({ cursor } = {}) => {
             if (!setup.invoicePages) return ok({ requests: [], nextCursor: null })
             const page = Number(cursor ?? 1)
-            if (page === 3) await new Promise((resolve) => { window.fakeHost.releasePage = resolve })
-            return ok({ requests: [invoiceRequest(page)], nextCursor: page < 3 ? String(page + 1) : null })
+            if (page === 3 && setup.invoicePages !== 'issued') await new Promise((resolve) => { window.fakeHost.releasePage = resolve })
+            return ok({ requests: [{ ...invoiceRequest(page), ...(setup.invoicePages === 'issued' ? { orderRefs: [page === 3 ? 'o-9' : `other-${page}`] } : {}) }], nextCursor: page < 3 ? String(page + 1) : null })
           }),
           updateDefaults: record('updateDefaults', async (change) => { overview.defaults = { ...overview.defaults, ...change }; return ok(overview.defaults) }),
           submitRequest: record('submit', async () => fail('RESULT_UNKNOWN', '未收到结果')),
@@ -102,6 +102,7 @@ function installFakeBridge() {
       }),
     },
   }
+  if (setup.invoicePages === 'issued') overview.orders[0].state = 'issued'
   window.xingmangUi = api
   window.fakeHost = { calls, orders, overview, emitAccount: (event) => emit('account', event), emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
@@ -366,6 +367,16 @@ export default function register({ check, open }) {
     assert.equal(await settings(page).getByText('第3页工作室').count(), 0)
     await settings(page).getByRole('button', { name: '更早的记录' }).click()
     await settings(page).getByText('第2页工作室').waitFor()
+  })
+
+  check('an invoice that is not on the first page is still found from its order', async (page) => {
+    await openRecharge(page, { invoicePages: 'issued' })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText('¥18.00').last().click()
+    await settings(page).getByRole('button', { name: '查看发票' }).click()
+    await settings(page).getByText('第3页工作室').waitFor()
+    await settings(page).getByText('91360200MA0000000X').waitFor()
+    assert.deepEqual((await called(page, 'listInvoices')).flatMap(([query]) => query?.cursor ?? []), ['2', '3'])
   })
 
   check('the order list is read again when a payment settles', async (page) => {

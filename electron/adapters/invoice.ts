@@ -277,7 +277,10 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
 
   async function submit(lease: BillingLease, input: SubmitInput): Promise<InvoiceRequest> {
     const key = JSON.stringify([lease.siteId, lease.userId, input.clientRequestId])
-    const fingerprint = JSON.stringify(input)
+    // 抬头的版本不算内容：上一次可能已经把邮箱存进去、版本加了一，只是没收到回话。
+    // 再点时照旧发原来那一份；抬头真被改过的话，开票服务会按版本拦下。
+    const { expectedProfileRevision: _revision, ...content } = input
+    const fingerprint = JSON.stringify(content)
     const known = submissions.get(key)
     if (known && known.fingerprint !== fingerprint) return reject('CONFLICT')
     const submission = known ?? await prepareSubmission(lease, input, fingerprint)

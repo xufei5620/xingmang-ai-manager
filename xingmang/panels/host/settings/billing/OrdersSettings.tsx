@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { uiOk } from '../result'
 import type { InvoiceOverview } from '../../../../core/invoice-contract'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
@@ -6,6 +6,7 @@ import { OrdersPage, type OrdersData } from '../../../pages/settings/orders/Orde
 import { defaultOrdersFilter, filterOrders, summarizeOrders, type OrderKind, type OrderRecord } from '../../../pages/settings/orders/orders-view'
 import type { UiDomainApis } from '../../bridge'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
+import { useLatestRequest } from '../../latest-request'
 import { settle, useLoaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
@@ -64,23 +65,23 @@ function OrdersSettings(props: HostSettingsProps) {
 
   const [fresh, setFresh] = useState<InvoiceOverview | null>(null)
   /** 第一次读和后台重读共用一个号，晚回来的旧结果不能盖掉新的。 */
-  const refreshes = useRef(0)
+  const latestOverview = useLatestRequest()
   const loadOverview = useCallback(async () => {
     if (!invoice) return uiOk(null)
-    const id = refreshes.current += 1
+    const current = latestOverview.begin()
     const result = await invoice.getOverview()
-    if (result.ok && id === refreshes.current) setFresh(result.data)
+    if (result.ok && current()) setFresh(result.data)
     return result
-  }, [invoice])
+  }, [invoice, latestOverview])
   const { data: readOverview, retry: retryOverview } = useLoaded<InvoiceOverview | null, string>(loadOverview)
   const refreshOverview = useCallback(async () => {
     if (!invoice) return null
-    const id = refreshes.current += 1
+    const current = latestOverview.begin()
     const result = await settle(() => invoice.getOverview())
-    if (!result.ok || id !== refreshes.current) return null
+    if (!result.ok || !current()) return null
     setFresh(result.data)
     return result.data
-  }, [invoice])
+  }, [invoice, latestOverview])
   const onSettled = useCallback(() => {
     refreshOrders()
     void refreshOverview()
