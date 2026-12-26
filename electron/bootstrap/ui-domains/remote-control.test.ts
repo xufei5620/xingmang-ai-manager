@@ -57,11 +57,11 @@ afterEach(async () => {
   await fs.promises.rm(userDataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
 
-function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch } = {}) {
+function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch; readonly classicOn?: boolean } = {}) {
   let lease: UiAccountLease | null = xiaoming
   let switching = false
   let featureOff = false
-  let classicOn = false
+  let classicOn = options.classicOn ?? false
   const featureListeners = new Set<(features: readonly never[]) => void>()
   const chats = createFakeChats(xiaoming)
   const frame: UiBridgeTargetFrame = { url: 'http://127.0.0.1:5173/index.html', detached: false, isDestroyed: () => false, send: vi.fn() }
@@ -252,6 +252,28 @@ describe('remote control in the 1.0 host', () => {
     expect(await fixture.connect()).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
     expect(fixture.requested).toHaveLength(0)
     expect(sharedRemoteSystemLock.holder()).toBeNull()
+  })
+
+  it('does not start by itself while the classic remote control is on', async () => {
+    const first = createFixture()
+    channels.fake = createFakeChannel('feishu')
+    const connected = await first.connect()
+    const code = connected.ok ? connected.data.channels[0].pairing?.code ?? '' : ''
+    channels.fake.say(code)
+    await vi.waitFor(async () => expect(await first.state()).toBe('connected'))
+    expect((await first.call('updatePreferences', { autoStart: true })).ok).toBe(true)
+    first.host.dispose()
+    await vi.waitFor(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
+
+    channels.fake = createFakeChannel('feishu')
+    const besideClassic = createFixture({ classicOn: true })
+    expect(await besideClassic.state()).toBe('off')
+    expect(channels.fake.starts).toBe(0)
+    besideClassic.host.dispose()
+
+    const alone = createFixture()
+    await vi.waitFor(async () => expect(await alone.state()).toBe('connected'))
+    expect(channels.fake.starts).toBe(1)
   })
 
   it('opens only the fixed Feishu address', async () => {

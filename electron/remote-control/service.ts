@@ -601,7 +601,6 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
       entering = lease
       await left
       // 等上一个人收尾的时候又退出了、又换了人：这一次不作数了。
-      if (mine !== epoch) return
       return enqueue(() => (mine === epoch ? enter(lease, mine) : Promise.resolve()))
     },
     leave: (farewell = phoneMessages.accountChanged) => leave(farewell),

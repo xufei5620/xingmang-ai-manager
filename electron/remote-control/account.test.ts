@@ -128,8 +128,9 @@ describe('changing account', () => {
     await say('做很久')
     const now = { ...xiaoming, sessionRevision: 9 }
     rig.chats.changeLease(now)
-    rig.remote.renew(other)
     rig.remote.renew(now)
+    rig.remote.renew(other)
+    rig.remote.renew(null)
     await rig.remote.leave()
     expect(rig.chats.stops).toEqual(['conversation-1'])
   })
