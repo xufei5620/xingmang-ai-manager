@@ -11,7 +11,7 @@ import { createDomainFixture, deferred } from './domain-fixture.test-support'
 import { createWorksRuntime, titleOfAsset, type WorksDependencies } from './works'
 import { createWorksStore, listWorksAccounts, parseWorksList } from './works-store'
 
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, app: {}, dialog: {}, session: {}, WebContentsView: class {} }))
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {}, app: {}, dialog: {}, session: {}, WebContentsView: class {} }))
 
 const imageId = `image-${'A'.repeat(43)}`
 const videoId = `video-${'B'.repeat(43)}`

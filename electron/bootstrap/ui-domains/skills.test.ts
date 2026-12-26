@@ -10,7 +10,7 @@ import { createDomainFixture, deferred } from './domain-fixture.test-support'
 import { createSkillsRuntime, describeSkillFailure, isTooBroadFolder, type SkillsDependencies } from './skills'
 import { buildSkillsTable, summarizeToolResults } from './skills-model'
 
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, app: {}, dialog: {} }))
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {}, app: {}, dialog: {} }))
 
 const common = { publisher: '官方', riskNote: '请留意', verifiedAt: '2026-09-21', note: null, summary: '说明', requiresAccount: false, inputs: [] }
 const catalog = parseCuratedCatalog({

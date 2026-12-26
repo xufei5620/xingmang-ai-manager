@@ -17,7 +17,7 @@ import { resolveUnattendedParts } from './unattended'
 const picked = vi.hoisted(() => ({ canceled: false, filePaths: [] as string[] }))
 vi.mock('electron', () => ({
   dialog: { showOpenDialog: async () => picked },
-  ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
+  ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {},
   safeStorage: {
     isEncryptionAvailable: () => true,
     getSelectedStorageBackend: () => 'gnome_libsecret',
