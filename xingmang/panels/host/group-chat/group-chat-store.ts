@@ -1,0 +1,513 @@
+import type {
+  GroupChatAdoptInput,
+  GroupChatDomainService,
+  GroupChatErrorCode,
+  GroupChatFolderInput,
+  GroupChatFolderInspection,
+  GroupChatMemberOption,
+  GroupChatVersionFile,
+  GroupChatVersionRef,
+  GroupChatView,
+} from '../../../core/group-chat-contract'
+import type { ChatInteractiveResponseInput, ChatMessageAttachmentInput } from '../../../core/chat-contract'
+import type { UiAccountLease, UiResult } from '../../../core/common'
+import type { ComposerAttachment } from '../../pages/home/types'
+import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUp, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject } from '../../pages/group-chat/types'
+import type { ToastMessage } from '../../ui/Toast'
+import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
+import { createObservable, type Observable } from '../observable'
+
+export type GroupChatDomain = UiDomainApi<GroupChatDomainService>
+type GroupChatOutcome<TData> = UiResult<TData, GroupChatErrorCode | UiDomainBaseErrorCode>
+type Destination = Exclude<GroupChatFolderInput, { kind: 'none' }>
+
+/** 客户写了一半的。离开这一页、或者登录续了期，回来还在；换了人就不要了。 */
+export interface GroupChatWork {
+  readonly currentGroupId: string | null
+  /** null 是还没动过。 */
+  readonly draft: GroupChatDraft | null
+  readonly followUps: Readonly<Record<string, GroupChatFollowUpDraft>>
+}
+
+/** 一个窗口里只留一份，只属于最近登录的那个人。 */
+export interface GroupChatKeeper {
+  account: string | null
+  work: GroupChatWork
+  /** 加过的图片。界面只画名字，发送时按编号换回来。 */
+  images: Map<string, ChatMessageAttachmentInput>
+  /** 同一份内容没发成，再点一次用同一个编号，主进程就不会算成两次。 */
+  requests: Map<string, { readonly content: string; readonly id: string }>
+}
+
+export interface GroupChatStoreState extends GroupChatWork {
+  readonly phase: 'loading' | 'failed' | 'ready'
+  readonly failure: string | undefined
+  readonly members: readonly GroupChatMemberOption[]
+  readonly groups: readonly GroupChatView[]
+  readonly unreadable: number
+  readonly projects: readonly GroupChatProject[]
+  readonly inspection: GroupChatFolderInspection | null
+  readonly dialog: GroupChatDialog | null
+  readonly busy: boolean
+  readonly pictures: Readonly<Record<string, GroupChatPicture>>
+  readonly files: Readonly<Record<string, readonly GroupChatVersionFile[]>>
+}
+
+export interface GroupChatStoreOptions {
+  readonly domain: GroupChatDomain
+  readonly keeper: GroupChatKeeper
+  notify(message: ToastMessage): void
+  createId?(): string
+}
+
+export interface GroupChatStore extends Observable<GroupChatStoreState> {
+  load(): Promise<void>
+  dispose(): void
+  openNew(): void
+  openGroup(groupId: string): void
+  changeDraft(change: Partial<GroupChatDraft>): void
+  browseFolder(): Promise<void>
+  addImages(groupId: string | null): Promise<void>
+  start(): Promise<void>
+  cancelStart(groupId: string): Promise<void>
+  changeFollowUp(groupId: string, change: Partial<GroupChatFollowUpDraft>): void
+  followUp(groupId: string, input: GroupChatFollowUp): Promise<void>
+  resume(groupId: string, providerId: string): Promise<void>
+  stop(groupId: string, providerId?: string): Promise<void>
+  respond(groupId: string, providerId: string, response: ChatInteractiveResponseInput): Promise<void>
+  selectVersion(groupId: string, version: GroupChatVersionRef): Promise<void>
+  previewAdoption(groupId: string, version: GroupChatVersionRef, destination?: Destination): Promise<void>
+  browseDestination(groupId: string, version: GroupChatVersionRef): Promise<void>
+  adopt(input: GroupChatAdoptInput): Promise<void>
+  undo(groupId: string): Promise<void>
+  requestDelete(groupId: string): Promise<void>
+  deleteGroup(groupId: string): Promise<void>
+  closeDialog(): void
+  show(groupId: string, relativePath?: string, version?: GroupChatVersionRef): Promise<void>
+  /** 画的时候就能问：还没有就记下来，画完再去要。 */
+  pictureOf(groupId: string, version: GroupChatVersionRef, device: GroupChatDevice): GroupChatPicture
+  filesOf(groupId: string, version: GroupChatVersionRef): readonly GroupChatVersionFile[] | undefined
+}
+
+export const emptyFollowUp: GroupChatFollowUpDraft = { text: '', attachments: [] }
+const emptyWork: GroupChatWork = { currentGroupId: null, draft: null, followUps: {} }
+const loadingPicture: GroupChatPicture = { status: 'loading' }
+
+export function createGroupChatKeeper(): GroupChatKeeper {
+  return { account: null, work: emptyWork, images: new Map(), requests: new Map() }
+}
+
+/** 默认勾上前两家能用的：一家算不上群聊，全勾上花得多。 */
+export function createEmptyDraft(members: readonly GroupChatMemberOption[]): GroupChatDraft {
+  return {
+    text: '',
+    providerIds: members.filter(({ available }) => available).slice(0, 2).map(({ providerId }) => providerId),
+    folder: { kind: 'new' },
+    attachments: [],
+    includeSecretFiles: false,
+    downloadCloudFiles: false,
+  }
+}
+
+/** 事件和请求的结果谁先到都行，旧的不盖新的。最近更新的排前面，跟主进程一样。 */
+export function placeGroup(groups: readonly GroupChatView[], next: GroupChatView): readonly GroupChatView[] {
+  const known = groups.find(({ groupId }) => groupId === next.groupId)
+  if (known && known.updatedAt > next.updatedAt) return groups
+  return [next, ...groups.filter((group) => group !== known)].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+}
+
+function accountOf(lease: UiAccountLease | null): string | null {
+  return lease && `${lease.siteId}/${lease.userId}`
+}
+
+function versionKey(groupId: string, { providerId, version }: GroupChatVersionRef): string {
+  return `${groupId}/${providerId}/${version}`
+}
+
+export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatStore {
+  const { domain, keeper, notify } = options
+  const createId = options.createId ?? (() => crypto.randomUUID())
+  const store = createObservable<GroupChatStoreState>({
+    ...emptyWork,
+    phase: 'loading',
+    failure: undefined,
+    members: [],
+    groups: [],
+    unreadable: 0,
+    projects: [],
+    inspection: null,
+    dialog: null,
+    busy: false,
+    pictures: {},
+    files: {},
+  })
+  let disposed = false
+  let loads = 0
+  let inspections = 0
+  /** 正在交出去的动作。同一件事没回来以前再点不算。 */
+  const inFlight = new Set<string>()
+  let blocking = 0
+  /** 弹窗里那份预览要写到哪里。过期了重看一遍时还写那里。 */
+  let previewDestination: Parameters<GroupChatStore['previewAdoption']>[2]
+  /** 这次打开以后要过的预览、文件清单和回复，一样只要一次。 */
+  const asked = new Set<string>()
+  /** 读列表的时候先到的事件和删除。 */
+  const early: { groups: GroupChatView[]; removed: Set<string> } = { groups: [], removed: new Set() }
+
+  function set(change: Partial<GroupChatStoreState>): void {
+    if (disposed) return
+    store.setState((state) => ({ ...state, ...change }))
+    const { currentGroupId, draft, followUps, phase } = store.getState()
+    if (phase === 'ready') keeper.work = { currentGroupId, draft, followUps }
+  }
+
+  /** 失败、抛错、换了账号都在这里收口；没有结果就是什么都不用再做。 */
+  async function ask<TData>(work: () => Promise<GroupChatOutcome<TData>>, fallback: string, onError?: (code: string) => boolean): Promise<{ readonly data: TData } | undefined> {
+    let outcome: GroupChatOutcome<TData> | undefined
+    try {
+      outcome = await work()
+    } catch {
+      // 抛出来的原文可能带路径或英文，不给客户看。
+    }
+    if (disposed) return undefined
+    if (outcome?.ok) return { data: outcome.data }
+    if (outcome?.error.code !== 'ACCOUNT_SWITCHED' && !(outcome && onError?.(outcome.error.code))) notify({ text: outcome?.error.customerMessage ?? fallback })
+    return undefined
+  }
+
+  async function once(key: string, work: () => Promise<void>, blocksPage = true): Promise<void> {
+    if (disposed || inFlight.has(key)) return
+    inFlight.add(key)
+    if (blocksPage) set({ busy: (blocking += 1) > 0 })
+    try {
+      await work()
+    } finally {
+      inFlight.delete(key)
+      if (blocksPage) set({ busy: (blocking -= 1) > 0 })
+    }
+  }
+
+  function requestIdFor(key: string, content: unknown): string {
+    const text = JSON.stringify(content)
+    const known = keeper.requests.get(key)
+    if (known?.content === text) return known.id
+    const id = createId()
+    keeper.requests.set(key, { content: text, id })
+    return id
+  }
+
+  function place(group: GroupChatView): void {
+    set({ groups: placeGroup(store.getState().groups, group) })
+    if (store.getState().currentGroupId === group.groupId) readMissingAnswers(group)
+  }
+
+  function remove(groupId: string): void {
+    const { groups, currentGroupId, dialog, followUps } = store.getState()
+    const { [groupId]: _gone, ...left } = followUps
+    const dialogGroup = dialog?.kind === 'undo' ? dialog.groupId : dialog?.preview.groupId
+    set({
+      groups: groups.filter((group) => group.groupId !== groupId),
+      followUps: left,
+      ...(currentGroupId === groupId ? { currentGroupId: null } : {}),
+      ...(dialogGroup === groupId ? { dialog: null } : {}),
+    })
+  }
+
+  /** 重启以后回复先是空的，打开那个群聊再从工具自己的记录里读。读不到就写没读到，不反复读。 */
+  function readMissingAnswers(group: GroupChatView, opened = false): void {
+    const key = `answers/${group.groupId}`
+    // 刚打开的一定问一次：顺带重查项目文件夹还在不在。
+    if (asked.has(key) || !opened && !group.members.some(({ state, answer }) => state === 'ready' && answer === null)) return
+    asked.add(key)
+    void ask(() => domain.readAnswers({ groupId: group.groupId }), '', () => true).then((result) => result && place(result.data))
+  }
+
+  function open(groupId: string | null): void {
+    // 换一个群聊看，就把上一个的预览图放掉；没画出来的，回来时会再试一次。
+    asked.clear()
+    set({ currentGroupId: groupId, pictures: {}, files: {} })
+    const group = store.getState().groups.find((item) => item.groupId === groupId)
+    if (group) readMissingAnswers(group, true)
+  }
+
+  async function readProjects(): Promise<void> {
+    const result = await ask(() => domain.listFolders(), '项目列表读取失败')
+    if (result) set({ projects: result.data.map(({ folderId, name }) => ({ id: folderId, name, icon: 'folder', background: '#dfe9f5' })) })
+  }
+
+  async function inspect(folderId: string): Promise<void> {
+    const mine = inspections += 1
+    set({ inspection: null })
+    const result = await ask(() => domain.inspectFolder({ folderId }), '文件夹读取失败，请重新选择')
+    if (result && mine === inspections) set({ inspection: result.data })
+  }
+
+  function changeDraft(change: Partial<GroupChatDraft>): void {
+    const { draft, members } = store.getState()
+    const current = draft ?? createEmptyDraft(members)
+    // 换了文件夹，上一个文件夹里点过的同意不带过来。
+    const consent = change.folder ? { includeSecretFiles: false, downloadCloudFiles: false } : {}
+    set({ draft: { ...current, ...consent, ...change } })
+    if (change.folder?.kind === 'project') void inspect(change.folder.folderId)
+    else if (change.folder) {
+      inspections += 1
+      set({ inspection: null })
+    }
+  }
+
+  function changeFollowUp(groupId: string, change: Partial<GroupChatFollowUpDraft>): void {
+    const { followUps } = store.getState()
+    set({ followUps: { ...followUps, [groupId]: { ...followUps[groupId] ?? emptyFollowUp, ...change } } })
+  }
+
+  function imagesOf(attachments: readonly ComposerAttachment[]): ChatMessageAttachmentInput[] {
+    return attachments.flatMap(({ id }) => keeper.images.get(id) ?? [])
+  }
+
+  async function chooseFolder(): Promise<string | undefined> {
+    const result = await ask(() => domain.chooseFolder(), '文件夹选择失败，请重试')
+    if (!result?.data) return undefined
+    void readProjects()
+    return result.data.folderId
+  }
+
+  const api: GroupChatStore = {
+    getState: store.getState,
+    setState: store.setState,
+    subscribe: store.subscribe,
+
+    async load() {
+      const mine = loads += 1
+      set({ phase: 'loading', failure: undefined })
+      early.groups = []
+      early.removed.clear()
+      let failure = '群聊读取失败，请重试'
+      const read = async <TData>(work: () => Promise<GroupChatOutcome<TData>>): Promise<TData | undefined> => {
+        try {
+          const outcome = await work()
+          if (outcome.ok) return outcome.data
+          failure = outcome.error.customerMessage
+        } catch {
+          // 同上，原文不给客户看。
+        }
+        return undefined
+      }
+      const [snapshot, members] = await Promise.all([read(() => domain.getSnapshot()), read(() => domain.listMembers())])
+      if (disposed || mine !== loads) return
+      if (!snapshot || !members) {
+        set({ phase: 'failed', failure })
+        return
+      }
+      const account = accountOf(snapshot.lease)
+      if (keeper.account !== account) Object.assign(keeper, createGroupChatKeeper(), { account })
+      const groups = early.groups.reduce(placeGroup, snapshot.groups).filter(({ groupId }) => !early.removed.has(groupId))
+      const { currentGroupId, draft, followUps } = keeper.work
+      set({ phase: 'ready', groups, members, unreadable: snapshot.unreadable, draft, followUps, currentGroupId: groups.some(({ groupId }) => groupId === currentGroupId) ? currentGroupId : null })
+      if (draft?.folder.kind === 'project') void inspect(draft.folder.folderId)
+      open(store.getState().currentGroupId)
+      await readProjects()
+    },
+
+    dispose() {
+      disposed = true
+      unsubscribe()
+    },
+
+    openNew: () => open(null),
+    openGroup: open,
+    changeDraft,
+    changeFollowUp,
+    closeDialog: () => set({ dialog: null }),
+
+    browseFolder: () => once('choose-folder', async () => {
+      const folderId = await chooseFolder()
+      if (folderId) changeDraft({ folder: { kind: 'project', folderId } })
+    }),
+
+    addImages: (groupId) => once('choose-images', async () => {
+      const attachments = () => (groupId === null ? store.getState().draft?.attachments : store.getState().followUps[groupId]?.attachments) ?? []
+      const result = await ask(() => domain.chooseImages({ attached: attachments().length }), '图片添加失败，请重试')
+      if (!result || result.data.length === 0) return
+      for (const image of result.data) keeper.images.set(image.attachmentId, image)
+      const added = result.data.map(({ attachmentId, name }): ComposerAttachment => ({ id: attachmentId, name, icon: 'image', image: true }))
+      const next = { attachments: [...attachments(), ...added] }
+      if (groupId === null) changeDraft(next)
+      else changeFollowUp(groupId, next)
+    }),
+
+    start: () => once('start', async () => {
+      const draft = store.getState().draft
+      if (!draft) return
+      const available = store.getState().members.filter((member) => member.available).map(({ providerId }) => providerId)
+      const input = {
+        text: draft.text,
+        // 选好以后变得不能用的，界面上已经不显示成选中了。
+        providerIds: draft.providerIds.filter((id) => available.includes(id)),
+        folder: draft.folder,
+        includeSecretFiles: draft.includeSecretFiles,
+        downloadCloudFiles: draft.downloadCloudFiles,
+        attachments: imagesOf(draft.attachments),
+      }
+      const result = await ask(() => domain.start({ clientRequestId: requestIdFor('start', input), ...input }), '发送失败，请重试')
+      if (!result) return
+      keeper.requests.delete('start')
+      set({ groups: placeGroup(store.getState().groups, result.data), draft: null, inspection: null })
+      open(result.data.groupId)
+    }),
+
+    cancelStart: (groupId) => once(`cancel/${groupId}`, async () => {
+      const group = store.getState().groups.find((item) => item.groupId === groupId)
+      const result = await ask(() => domain.cancelStart({ groupId }), '取消失败，请重试')
+      if (!result?.data.removed) return
+      remove(groupId)
+      // 撤掉的那句话放回输入框，不用再写一遍。图片只剩名字，要重新加。
+      if (!group || store.getState().draft?.text) return
+      const { kind, folderId } = group.folder
+      // 文件夹一起放回去，不然直接再发，AI 会在空文件夹里白做一遍。
+      changeDraft({
+        text: group.requestText,
+        providerIds: group.members.map(({ providerId }) => providerId),
+        folder: kind === 'project' && folderId !== null ? { kind, folderId } : { kind: kind === 'none' ? 'none' : 'new' },
+      })
+    }, false),
+
+    followUp: (groupId, followUp) => once(`send/${groupId}`, async () => {
+      const input = { groupId, text: followUp.text, providerIds: followUp.providerIds, references: followUp.references, attachments: imagesOf(followUp.attachments) }
+      const result = await ask(() => domain.followUp({ clientRequestId: requestIdFor(groupId, input), ...input }), '发送失败，请重试')
+      if (!result) return
+      keeper.requests.delete(groupId)
+      changeFollowUp(groupId, emptyFollowUp)
+      place(result.data)
+    }),
+
+    resume: (groupId, providerId) => once(`resume/${groupId}/${providerId}`, async () => {
+      const input = { groupId, providerId }
+      const key = `resume/${groupId}/${providerId}`
+      const result = await ask(async () => {
+        const outcome = await domain.resume({ clientRequestId: requestIdFor(key, input), ...input })
+        // 离开了这一页也要记下这次已经收到，不然以后再点「继续」会被当成同一次。
+        if (outcome.ok) keeper.requests.delete(key)
+        return outcome
+      }, '未能继续，请重试')
+      if (!result) return
+      place(result.data)
+    }),
+
+    // 停止不受别的动作影响，随时能点。
+    stop: (groupId, providerId) => once(`stop/${groupId}/${providerId ?? ''}`, async () => {
+      const result = await ask(() => domain.stop({ groupId, ...(providerId === undefined ? {} : { providerId }) }), '停止失败，请重试')
+      if (result) place(result.data.group)
+    }, false),
+
+    respond: (groupId, providerId, response) => once(`respond/${groupId}/${providerId}`, async () => {
+      const result = await ask(() => domain.respond({ groupId, providerId, response }), '提交失败，请重试')
+      if (result) place(result.data)
+    }),
+
+    selectVersion: (groupId, version) => once(`select/${groupId}`, async () => {
+      const result = await ask(() => domain.selectVersion({ groupId, ...version }), '切换失败，请重试')
+      if (result) place(result.data)
+    }),
+
+    previewAdoption: (groupId, version, destination) => once(`preview/${groupId}`, async () => {
+      const result = await ask(() => domain.previewAdoption({ groupId, ...version, ...(destination ? { destination } : {}) }), '文件读取失败，请重试')
+      if (!result) return
+      previewDestination = destination
+      set({ dialog: { kind: 'adopt', preview: result.data } })
+    }),
+
+    browseDestination: (groupId, version) => once('choose-folder', async () => {
+      const folderId = await chooseFolder()
+      if (folderId) await api.previewAdoption(groupId, version, { kind: 'project', folderId })
+    }),
+
+    adopt: (input) => once('adopt', async () => {
+      const { dialog, members } = store.getState()
+      if (dialog?.kind !== 'adopt' || dialog.preview.previewId !== input.previewId) return
+      const { groupId, providerId, version, folderName } = dialog.preview
+      let expired = false
+      const result = await ask(() => domain.adopt(input), '写入失败，请重试', (code) => {
+        expired = code === 'PREVIEW_EXPIRED'
+        return false
+      })
+      if (!result) {
+        // 确认以后文件又变了：客户答应的是旧的那份，要照新的再点一次头。
+        const group = store.getState().groups.find((item) => item.groupId === groupId)
+        if (expired && group && (previewDestination || group.folder.kind !== 'none')) await api.previewAdoption(groupId, { providerId, version }, previewDestination)
+        // 没换上新的一份，旧的那份已经不算数，收掉。
+        const shown = store.getState().dialog
+        if (shown?.kind === 'adopt' && shown.preview.previewId === input.previewId) set({ dialog: null })
+        return
+      }
+      place(result.data)
+      set({ dialog: null })
+      const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
+      notify({ text: `已将 ${name} 的版本保存到“${folderName}”`, actionLabel: '撤销', onAction: () => void api.undo(groupId) })
+      void readProjects()
+    }),
+
+    undo: (groupId) => once('undo', async () => {
+      const result = await ask(() => domain.undoAdoption({ groupId }), '撤销失败，请重试')
+      if (!result) return
+      place(result.data.group)
+      const { restored, kept, blocked } = result.data
+      // 全都恢复了就说一声，有没动的才摆出来给客户看是哪几个。
+      const clean = kept.length === 0 && blocked.length === 0
+      set({ dialog: clean ? null : { kind: 'undo', groupId, restored, kept, blocked } })
+      if (clean) notify({ text: `已撤销，恢复了 ${restored} 个文件` })
+    }),
+
+    requestDelete: (groupId) => once(`delete/${groupId}`, async () => {
+      const result = await ask(() => domain.previewDeletion({ groupId }), '群聊读取失败，请重试')
+      const group = store.getState().groups.find((item) => item.groupId === groupId)
+      if (result && group) set({ dialog: { kind: 'delete', title: group.title, preview: result.data } })
+    }),
+
+    deleteGroup: (groupId) => once(`delete/${groupId}`, async () => {
+      const result = await ask(() => domain.deleteGroup({ groupId }), '删除失败，请重试')
+      if (result) remove(groupId)
+    }),
+
+    show: (groupId, relativePath, version) => once('show', async () => {
+      await ask(() => domain.showInFolder({ groupId, ...(relativePath === undefined ? {} : { relativePath }), ...(version ? { version } : {}) }), '文件夹打开失败，请重试')
+    }, false),
+
+    pictureOf(groupId, version, device) {
+      const key = `${versionKey(groupId, version)}/${device}`
+      if (!asked.has(key)) {
+        asked.add(key)
+        queueMicrotask(async () => {
+          const result = await ask(() => domain.getPagePicture({ groupId, ...version, device }), '', () => true)
+          if (store.getState().currentGroupId !== groupId) return
+          const picture: GroupChatPicture = !result ? { status: 'failed' } : result.data ? { status: 'ready', url: result.data.url, width: result.data.width, height: result.data.height } : { status: 'none' }
+          set({ pictures: { ...store.getState().pictures, [key]: picture } })
+        })
+      }
+      return store.getState().pictures[key] ?? loadingPicture
+    },
+
+    filesOf(groupId, version) {
+      const key = versionKey(groupId, version)
+      const known = `files/${key}`
+      if (!asked.has(known)) {
+        asked.add(known)
+        queueMicrotask(async () => {
+          const result = await ask(() => domain.describeVersion({ groupId, ...version }), '文件清单读取失败，请重新打开该群聊')
+          if (result && store.getState().currentGroupId === groupId) set({ files: { ...store.getState().files, [key]: result.data.files } })
+        })
+      }
+      return store.getState().files[key]
+    },
+  }
+
+  const unsubscribe = domain.subscribe((event) => {
+    if (disposed) return
+    if (store.getState().phase !== 'ready') {
+      if (event.type === 'group-updated') early.groups.push(event.group)
+      else early.removed.add(event.groupId)
+    } else if (event.type === 'group-updated') place(event.group)
+    else remove(event.groupId)
+  })
+
+  return api
+}

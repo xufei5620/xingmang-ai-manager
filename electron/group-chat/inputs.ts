@@ -5,14 +5,17 @@ import {
   GroupChatError,
   groupChatLimits,
   type GroupChatAdoptInput,
+  type GroupChatChooseImagesInput,
   type GroupChatConflictChoice,
   type GroupChatFolderInput,
   type GroupChatFollowUpInput,
   type GroupChatGroupInput,
   type GroupChatInspectFolderInput,
+  type GroupChatPagePictureInput,
   type GroupChatPreviewAdoptionInput,
   type GroupChatRespondInput,
   type GroupChatResumeInput,
+  type GroupChatShowInFolderInput,
   type GroupChatStartInput,
   type GroupChatStopInput,
   type GroupChatVersionInput,
@@ -21,7 +24,7 @@ import {
 
 /** 界面来的一律当外人的东西看（I5）：只取认识的字段，不认识的不往下传。 */
 
-const maximumAttachments = 20
+const maximumAttachments = groupChatLimits.images
 const maximumPaths = groupChatLimits.folderFiles * 2
 
 function fail(): never {
@@ -105,6 +108,23 @@ export function parseGroupInput(value: unknown): GroupChatGroupInput {
   return { groupId: parseGroupId(record(value).groupId) }
 }
 
+export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {
+  const { attached } = record(value)
+  return Number.isSafeInteger(attached) && Number(attached) >= 0 && Number(attached) <= maximumAttachments ? { attached: Number(attached) } : fail()
+}
+
+export function parseShowInFolderInput(value: unknown): GroupChatShowInFolderInput {
+  const input = record(value)
+  const { relativePath } = input
+  if (relativePath !== undefined && !isSafeRelativePath(relativePath)) return fail()
+  if (input.version !== undefined && relativePath === undefined) return fail()
+  return {
+    groupId: parseGroupId(input.groupId),
+    ...(relativePath === undefined ? {} : { relativePath }),
+    ...(input.version === undefined ? {} : { version: references([input.version])[0] }),
+  }
+}
+
 export function parseInspectFolderInput(value: unknown): GroupChatInspectFolderInput {
   return { folderId: folderId(record(value).folderId) }
 }
@@ -144,24 +164,52 @@ export function parseStopInput(value: unknown): GroupChatStopInput {
   return { groupId: parseGroupId(input.groupId), ...(input.providerId === undefined ? {} : { providerId: providerId(input.providerId) }) }
 }
 
-/** 批准的内容由对话服务自己校验，那边知道这次问的是什么。这里只核对编号。 */
+const maximumQuestions = 8
+
+function textEntries<TValue>(value: unknown, read: (entry: unknown) => TValue): Record<string, TValue> {
+  const entries = Object.entries(record(value))
+  if (entries.length > maximumQuestions || !entries.every(([id]) => /^[A-Za-z0-9_.:-]{1,128}$/.test(id))) return fail()
+  return Object.assign(Object.create(null) as Record<string, TValue>, Object.fromEntries(entries.map(([id, entry]) => [id, read(entry)])))
+}
+
+function shortText(value: unknown): string {
+  return typeof value === 'string' && value.length <= 2000 && !value.includes('\0') ? value : fail()
+}
+
+/** 题目对不对得上由对话服务核对，那边知道这次问的是什么。这里只管样子，并且只留认识的字段。 */
 export function parseRespondInput(value: unknown): GroupChatRespondInput {
   const input = record(value)
   const response = record(input.response)
   const { kind, requestId: id, conversationId } = response
-  if ((kind !== 'permission' && kind !== 'question' && kind !== 'plan') || typeof id !== 'string' || typeof conversationId !== 'string') return fail()
+  if ((kind !== 'permission' && kind !== 'question') || typeof id !== 'string' || typeof conversationId !== 'string') return fail()
   // 命令和删除每次都问，群聊里没有「以后都允许」。
   if (kind === 'permission' && response.decision !== 'allow-once' && response.decision !== 'deny') return fail()
   return {
     groupId: parseGroupId(input.groupId),
     providerId: providerId(input.providerId),
-    response: { ...response, kind, requestId: id, conversationId },
+    response: {
+      kind,
+      requestId: id,
+      conversationId,
+      ...(kind === 'permission' ? { decision: response.decision as string } : {}),
+      ...(kind === 'question' ? {
+        answers: textEntries(response.answers, (entry) => Array.isArray(entry) && entry.length <= 20 ? entry.map(shortText) : fail()),
+        ...(response.freeTextAnswers === undefined ? {} : { freeTextAnswers: textEntries(response.freeTextAnswers, shortText) }),
+        ...(response.unanswered === undefined ? {} : { unanswered: flag(response.unanswered) }),
+      } : {}),
+    },
   }
 }
 
 export function parseVersionInput(value: unknown): GroupChatVersionInput {
   const input = record(value)
   return { groupId: parseGroupId(input.groupId), providerId: providerId(input.providerId), version: versionNumber(input.version) }
+}
+
+export function parsePagePictureInput(value: unknown): GroupChatPagePictureInput {
+  const { device } = record(value)
+  if (device !== 'desktop' && device !== 'phone') return fail()
+  return { ...parseVersionInput(value), device }
 }
 
 export function parsePreviewAdoptionInput(value: unknown): GroupChatPreviewAdoptionInput {

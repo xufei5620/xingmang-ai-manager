@@ -16,6 +16,7 @@ export { remoteControlDomain as remoteControl } from './remote-control'
 export { teamworkDomain as teamwork } from './teamwork'
 
 // AI 群聊（groupChat）
+export { groupChatDomain as groupChat } from './group-chat'
 
 // 机器人（bots）
 export { botsDomain as bots } from './bots'

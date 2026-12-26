@@ -72,11 +72,14 @@ export function buildCopyPath(relativePath: string, displayName: string, index: 
   return directory === '.' ? copy : `${directory}/${copy}`
 }
 
-const titleLeadIn = /^(请|麻烦|帮我|帮忙|给我的?|为|将|把|撰写|制作|重新设计|设计|做|写|画|一个|一张|一份|个)+/
+const titleLeadIn = /^(请|麻烦|帮我|帮忙|给我的?|将|把|撰写|制作|重新设计|设计|做|写|画|一个|一张|一份|个)+/
+
+// 「为花店制作官网」取「花店官网」。「为什么……」不是这种说法，原样留着。
+const titlePurpose = /^为(?!什么)([^，。,！!？?；;\s]+?)(?:重新设计|设计|制作|撰写|做|写|画)(?:一个|一张|一份)?/
 
 /** 从第一句话里取几个字当群聊和新文件夹的名字。 */
 export function deriveGroupTitle(text: string): string {
-  const firstClause = text.trim().replace(titleLeadIn, '').split(/[，。,！!？?；;\s]/)[0] ?? ''
+  const firstClause = text.trim().replace(titleLeadIn, '').replace(titlePurpose, '$1').split(/[，。,！!？?；;\s]/)[0] ?? ''
   const cleaned = [...firstClause.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '')].slice(0, 12).join('').replace(/[. ]+$/, '')
   return cleaned === '' || windowsReservedName.test(cleaned) || /^\.+$/.test(cleaned) ? '新建群聊' : cleaned
 }

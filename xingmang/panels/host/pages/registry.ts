@@ -19,6 +19,7 @@ export { phonePage } from './PhoneHostPage'
 export { teamworkPage } from './TeamworkPage'
 
 // AI 群聊（groupChat）
+export { groupChatPage } from './GroupChatPage'
 
 // 机器人（bots）
 export { botsPage } from './BotsPage'

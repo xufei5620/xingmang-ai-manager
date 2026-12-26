@@ -53,6 +53,8 @@ interface AdoptDialogProps {
   /** 原来的文件夹不在了，这次另建一个。 */
   replacesMissingFolder?: boolean
   preview: GroupChatAdoptionPreview
+  /** 正在写，0 到 100。 */
+  writePercent?: number | null
   members: ReadonlyArray<GroupChatMemberOption>
   busy?: boolean
   onAdopt(input: GroupChatAdoptInput): void
@@ -60,7 +62,7 @@ interface AdoptDialogProps {
 }
 
 /** 写进项目之前一律先经过这里：新增、修改、要删的都列出来，删除另外勾。换一份预览要换 key，不沿用上一份的选择。 */
-export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onAdopt, onClose }: AdoptDialogProps) {
+export function AdoptDialog({ preview, writePercent = null, replacesMissingFolder, members, busy, onAdopt, onClose }: AdoptDialogProps) {
   const { providerId, folderName, conflicts, deletions, added, modified } = preview
   const asking = conflicts.length + deletions.length > 0
   // 用 Map：文件可以叫 constructor，空对象上查得到同名的东西。
@@ -72,13 +74,20 @@ export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onA
   const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
   // 没有要写的也能采用：记下选的是哪一家，接着改才改它的。
   const nothing = added.length + modified.length === 0 && !asking
-  const adopt = () => onAdopt({
-    previewId: preview.previewId,
-    conflictChoices: Object.fromEntries(conflicts.map(({ relativePath }) => [relativePath, chosen.get(relativePath) ?? 'both'])),
-    deletePaths: deleting,
-  })
+  const [sent, setSent] = useState(false)
+  // 写到一半关掉弹窗停不下写入，只会让客户以为取消了。
+  const writing = sent && busy === true
+  const close = () => { if (!writing) onClose() }
+  const adopt = () => {
+    setSent(true)
+    onAdopt({
+      previewId: preview.previewId,
+      conflictChoices: Object.fromEntries(conflicts.map(({ relativePath }) => [relativePath, chosen.get(relativePath) ?? 'both'])),
+      deletePaths: deleting,
+    })
+  }
   return (
-    <Dialog label={`写入${folderName}`} width={720} className="group-chat-dialog" onClose={onClose}>
+    <Dialog label={`写入${folderName}`} width={720} className="group-chat-dialog" onClose={close}>
       <div className="group-chat-dialog-title">{logo && <ProviderBadge name={logo} />}<h2>{replacesMissingFolder ? `将 ${name} 的版本保存到新文件夹“${folderName}”` : `将 ${name} 的版本写入“${folderName}”`}</h2></div>
       {added.length + modified.length > 0
         ? <button type="button" className="group-chat-dialog-summary" aria-expanded={listOpen} aria-controls={listId} title={listOpen ? '收起文件' : '查看文件'} onClick={() => setListOpen(!listOpen)}>{describeAdoption(preview)}<Icon name={listOpen ? 'chevron-up' : 'chevron-down'} size={15} /></button>
@@ -116,8 +125,8 @@ export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onA
         </>
       )}
       <div className="group-chat-dialog-actions">
-        <Button data-autofocus onClick={onClose}>取消</Button>
-        <Button variant="primary" disabled={busy} onClick={adopt}>{nothing ? '采用' : '写入'}</Button>
+        <Button data-autofocus disabled={writing} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={busy} onClick={adopt}>{writePercent !== null ? `写入中 ${writePercent}%` : nothing ? '采用' : '写入'}</Button>
       </div>
     </Dialog>
   )
