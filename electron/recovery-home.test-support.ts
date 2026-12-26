@@ -5,11 +5,18 @@ import { activeRelocatedFolderPolicy, setRelocatedFolderPolicy } from './relocat
 
 export const recoveryHomeCases = ['home', 'appdata', 'short'] as const
 
+let latestScopeId = 0
+
+export function invalidateRecoveryHomeScope(): void {
+  latestScopeId += 1
+}
+
 export async function withRecoveryHome(
   kind: typeof recoveryHomeCases[number] | 'plain',
   run: (fixture: { home: string; userData: string; realUserData: string }) => Promise<void> | void,
 ): Promise<'ran' | 'unsupported'> {
   if (kind === 'short' && process.platform !== 'win32') return 'unsupported'
+  const scopeId = ++latestScopeId
   const previous = activeRelocatedFolderPolicy()
   const temp = fs.realpathSync.native(os.tmpdir())
   const root = fs.mkdtempSync(path.join(temp, 'rx-'))
@@ -44,7 +51,7 @@ export async function withRecoveryHome(
     await run({ home, userData, realUserData })
     return 'ran'
   } finally {
-    setRelocatedFolderPolicy(previous)
+    if (latestScopeId === scopeId) setRelocatedFolderPolicy(previous)
     if (path.dirname(root) === temp && path.basename(root).startsWith('rx-')) {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 })
     }
