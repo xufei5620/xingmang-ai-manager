@@ -137,7 +137,9 @@ export function createConversations({
     await folders.confirm(lease, room.record)
     scope.check(lease)
     const r = room.record
-    const options = take(await catalog.resolve(lease, r.providerId, r, changes(r.providerId, input), r.projectPath))
+    const options = take(await catalog.resolve(lease, r.providerId, r, {
+      ...changes(r.providerId, input), pendingAttachmentIds: input.pendingAttachmentIds,
+    }, r.projectPath))
     const patch = preferences(options, scope.now())
     room.record = await store.update(lease, draft => {
       scope.check(lease)
@@ -224,7 +226,6 @@ export function createConversations({
     updateConversationOptions(input) {
       return scope.scoped(async lease => {
         checkFields(input, ['conversationId', 'pendingAttachmentIds', ...optionFields])
-        if (input.pendingAttachmentIds !== undefined && (!Array.isArray(input.pendingAttachmentIds) || input.pendingAttachmentIds.length)) reject('UNSUPPORTED')
         const room = await opened(lease, input.conversationId)
         if (busy(input.conversationId) || room.editing) reject('TURN_ALREADY_RUNNING')
         room.editing = true

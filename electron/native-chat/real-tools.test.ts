@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
 import { createNativeChatService } from './service'
-import type { ChatDomainEvent } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { decodeNativeChatIndex } from './service-index-codec'
 import { take } from './service-scope'
@@ -103,7 +103,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
   const model = provider === 'codex' ? DEFAULT_CODEX_MODEL : 'claude-sonnet-5-5'
   const group = provider === 'codex' ? 'GPT' : 'Claude-MAX'
   const models = [model]
-  const chat = createNativeChatService({
+  const build = () => createNativeChatService({
     currentLease: () => lease, chooseFolder: async () => project, userDataPath: path.join(root, 'data'),
     accountService: {
       getActiveSiteId: () => 'solov', listUsableGroups: async () => [{ name: group }], listGroupModels: async () => models,
@@ -112,12 +112,18 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     codexhostHost: { subscribe: () => () => {} } as unknown as CodexhostHost,
     routes: { lines: () => ({ solov: { line: 'primary', settled: true }, 'solov-api': { line: 'primary', settled: true } }) } as never,
     windowsExecutionMode: 'same-user',
+    attachments: {
+      codec: { decode: () => null }, readLocalFile: async file => fs.readFileSync(file),
+      pickFiles: async () => ['picture.png', 'notes.txt'].map(name => path.join(project, name)),
+      readClipboardImage: async () => null, readClipboardFiles: async () => [],
+    },
     // Everything meant for the site stays on this machine.
     fetchImpl: (url, init) => {
       const target = new URL(String(url))
       return fetch(`http://127.0.0.1:${port}${target.pathname}${target.search}`, init)
     },
   })
+  const chat = build()
   cleanups.push(() => chat.dispose())
   const events: ChatDomainEvent[] = []
   chat.subscribe(event => events.push(event))
@@ -127,8 +133,8 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     return take(await chat.createConversation({ providerId: provider, permissionMode, projectFolderId: folder.folderId })).conversationId
   }
   let count = 0
-  function send(conversationId: string, text = '你好') {
-    return chat.submitTurn({ conversationId, clientRequestId: `send-${++count}`, text }, 'home')
+  function send(conversationId: string, text = '你好', attachments?: ChatSendMessageInput['attachments']) {
+    return chat.submitTurn({ conversationId, clientRequestId: `send-${++count}`, text, ...(attachments ? { attachments } : {}) }, 'home')
   }
   async function until(check: () => boolean | Promise<boolean>) {
     await vi.waitFor(async () => { if (!await check()) throw new Error(JSON.stringify(events.slice(-4))) }, { timeout: 20_000, interval: 2 })
@@ -143,11 +149,11 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
   async function shown(conversationId: string) {
     return take(await chat.getConversation({ conversationId })).messages.map(({ role, content }) => [role, content])
   }
-  function saved() {
+  function saved(id: string) {
     const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
-    return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations[0]
+    return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations.find(item => item.conversationId === id)
   }
-  return { chat, options, project, saved, requests, events, create, send, idle, answer, shown, until }
+  return { chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
 }
 
 describe.runIf(tools)('released tools against a model on this machine', () => {
@@ -171,6 +177,33 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(messages.filter(([role]) => role === 'assistant').map(([, content]) => content)).toEqual(['我看一下文件s', '看完了sk', '第二句s'])
         expect(f.requests).toHaveLength(3)
         expect(f.requests[2]).toContain('我看一下文件s')
+        // After a restart the tool's own record says the same, and nothing is asked of the site.
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        const earlier = take(await again.getConversation({ conversationId: id }))
+        const said = ({ role, content }: { role: string; content: string }) => role === 'user' || role === 'assistant' ? [[role, content]] : []
+        expect(earlier.messages.flatMap(said)).toEqual(messages.filter(([role]) => role === 'user' || role === 'assistant'))
+        expect(earlier.title).toBe('你好')
+        expect(f.requests).toHaveLength(3)
+      })
+
+      it('passes on a picture and a text file, and shows them again after a restart', async () => {
+        const f = await start(provider, [{ text: '看到了' }])
+        const picture = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+        fs.writeFileSync(path.join(f.project, 'picture.png'), Buffer.from(picture, 'base64'))
+        const id = await f.create()
+        const { added } = take(await f.chat.selectAttachments({ conversationId: id }))
+        expect(await f.send(id, '看看这两个', added)).toMatchObject({ outcome: 'accepted' })
+        await f.idle()
+        expect(f.requests).toHaveLength(1)
+        expect(f.requests[0]).toContain('image/png')
+        expect(f.requests[0]).toContain('one\\n')
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        const [first] = take(await again.getConversation({ conversationId: id })).messages
+        expect(first).toMatchObject({ role: 'user', attachments: expect.arrayContaining([expect.objectContaining({ kind: 'image' })]) })
       })
 
       it('names the files before changing them', async () => {
@@ -217,18 +250,26 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
       })
 
       it('starts over after the very first message was stopped before it left', async () => {
-        const f = await start(provider, [{ text: '新的回答' }])
-        const id = await f.create()
-        const first = f.send(id)
-        await f.until(() => f.saved()?.nativeSessionId != null)
-        await f.chat.stopTurn({ conversationId: id })
-        expect(await first).toMatchObject({ outcome: 'not-sent' })
-        await f.idle()
-        expect(f.saved()?.nativeSessionId).toBeNull()
+        const f = await start(provider, [])
+        let id = ''
+        // There are only milliseconds between the two, so it may take a few conversations to hit them.
+        for (let attempt = 0; attempt < 20; attempt++) {
+          id = await f.create()
+          const first = f.send(id)
+          await f.until(() => f.saved(id)?.nativeSessionId != null)
+          await f.chat.stopTurn({ conversationId: id })
+          const { outcome } = await first
+          await f.idle()
+          if (outcome === 'not-sent') break
+          id = ''
+        }
+        expect(id).not.toBe('')
+        const asked = f.requests.length
+        expect(f.saved(id)?.nativeSessionId).toBeNull()
         expect(await f.send(id)).toMatchObject({ outcome: 'accepted' })
         await f.idle()
-        expect((await f.shown(id)).at(-1)).toEqual(['assistant', '新的回答'])
-        expect(f.requests).toHaveLength(1)
+        expect((await f.shown(id)).at(-1)).toEqual(['assistant', '没有更多回答'])
+        expect(f.requests).toHaveLength(asked + 1)
       })
 
       it.each([

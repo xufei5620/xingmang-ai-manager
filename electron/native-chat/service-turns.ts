@@ -6,6 +6,7 @@ import type {
   ChatDomainService,
   ChatErrorCode,
   ChatInteractiveResponseInput,
+  ChatMessageAttachmentInput,
   ChatSendMessageInput,
   ChatTurnStopReason,
 } from '../ui-bridge/core/chat-contract'
@@ -14,7 +15,8 @@ import { changes, checkRoom, indexEntry, preferences, updated } from './service-
 import type { NativeChatFolders } from './service-folders'
 import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
 import type { ChatRooms } from './service-rooms'
-import type { NativeChatSupportedImageMime } from './attachments'
+import type { NativeChatSupportedImageMime, ResolvedNativeChatAttachment } from './attachments'
+import type { NativeChatAttachments } from './service-attachments'
 import type { NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
@@ -63,6 +65,7 @@ interface TurnDeps {
   catalog: NativeChatCatalog
   folders: NativeChatFolders
   createRuntime: NativeChatRuntimeFactory
+  attachments: NativeChatAttachments
 }
 
 function interruption(code: ChatErrorCode): ChatTurnStopReason {
@@ -85,9 +88,12 @@ function begin(
   const { input } = request
   const { conversationId, clientRequestId: requestId } = input
   const room = rooms.rooms.get(conversationId)
-  const images = new Map(extras.images?.map((image, index) => ['image-' + (index + 1), image]))
-  const attachments = [...images].map(([attachmentId, { mimeType, bytes }]) =>
-    ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType, sizeBytes: bytes.byteLength }))
+  const files = new Map<string, ResolvedNativeChatAttachment>()
+  const attachments = (extras.images ?? []).map((image, index): ChatMessageAttachmentInput => {
+    const attachmentId = 'image-' + (index + 1)
+    files.set(attachmentId, { kind: 'image', ...image })
+    return { attachmentId, name: attachmentId, kind: 'image', mimeType: image.mimeType, sizeBytes: image.bytes.byteLength }
+  })
   const controller = new AbortController()
   let guard: NativeChatGuard | undefined
   let runtime: NativeChatRuntime | undefined
@@ -304,13 +310,16 @@ function begin(
     if (duplicate) return duplicate
     reserved = true
     check()
+    // Not earlier: once a message was accepted its files are gone, and asking
+    // about it again must still find the answer above.
+    for (const { ref, content } of deps.attachments.collect(lease, request.attachmentIds)) {
+      attachments.push(ref)
+      files.set(ref.attachmentId, content)
+    }
     runtime = deps.createRuntime({
       lease, providerId, conversationId, isCurrent: () => current() && !stopping && !terminal,
       askBeforeEveryWrite: extras.askBeforeEveryWrite,
-      ...(extras.images ? { resolveAttachment: ({ attachmentId }) => {
-        const image = images.get(attachmentId)
-        return image ? { kind: 'image', ...image } : null
-      } } : {}),
+      ...(files.size ? { resolveAttachment: ({ attachmentId }) => files.get(attachmentId) ?? null } : {}),
     })
     guard = createNativeChatGuard(runtime.adapter, {
       initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues,
@@ -339,6 +348,7 @@ function begin(
       contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
       userMessage: {
         turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: scope.now(), status: 'completed',
+        ...(request.attachmentIds.length ? { attachments: attachments.slice(-request.attachmentIds.length) } : {}),
       },
     })
     prompts = createNativeChatPrompts({
@@ -455,7 +465,10 @@ export function createTurns(deps: TurnDeps) {
       if (active.get(conversationId) === turn) active.delete(conversationId)
     })
     active.set(conversationId, turn)
-    return turn.result
+    if (!request.attachmentIds.length) return turn.result
+    const accepted = await turn.result
+    deps.attachments.forget(request.attachmentIds)
+    return accepted
   }
 
   async function respond(input: ChatInteractiveResponseInput, reason?: string) {

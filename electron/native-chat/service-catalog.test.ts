@@ -118,7 +118,7 @@ describe('native chat catalog', () => {
     [{ permissionMode: 'auto' }, 'PERMISSION_MODE_UNSUPPORTED'],
     [{ providerId: 'dsh', interactionMode: 'plan' }, 'INTERACTION_MODE_UNSUPPORTED'],
     [{ fastMode: true }, 'FAST_MODE_UNSUPPORTED'],
-    [{ pendingAttachmentIds: ['image'] }, 'UNSUPPORTED'],
+    [{ pendingAttachmentIds: ['../image'] }, 'INVALID_INPUT'],
     [{ modelId: 42 }, 'INVALID_INPUT'],
     [{ projectFolder: '/sensitive' }, 'INVALID_INPUT'],
   ] as const)('rejects the whole options patch for %j', async (patch, code) => {

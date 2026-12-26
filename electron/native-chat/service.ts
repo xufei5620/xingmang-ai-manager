@@ -3,6 +3,7 @@ import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { resolveCliCommand } from '../tool-installation'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
+import { createNativeChatAttachments, type NativeChatAttachmentHost } from './service-attachments'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
   ChatDomainService,
@@ -75,6 +76,8 @@ interface Host {
   chooseFolder(): Promise<string | null>
   /** Shows the save dialog and writes the file. False if the customer changed their mind. */
   saveExport?(fileName: string, markdown: string): Promise<boolean>
+  /** Without it no files can be added to a message. */
+  attachments?: NativeChatAttachmentHost
 }
 
 export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChatAccountModels>[0] &
@@ -109,7 +112,8 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     log: options.log,
   }).read(input)
   return createChatDomain({
-    currentLease: options.currentLease, chooseFolder: options.chooseFolder, saveExport: options.saveExport, history,
+    currentLease: options.currentLease, chooseFolder: options.chooseFolder, saveExport: options.saveExport,
+    attachments: options.attachments, history,
     questions: createNativeChatQuestionLog(options.hidden ? hiddenRoot : root), homeFolder: userHome,
     // Where a program of lower trust could edit the records, only a fresh
     // choice in a dialog may open a folder again.
@@ -144,6 +148,7 @@ async function unsupported(): Promise<ChatResult<never>> {
 export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const { store, createRuntime } = deps
   const scope = createChatScope(deps.currentLease, deps.now)
+  const attachments = createNativeChatAttachments(scope, deps.attachments)
   const checks = new Set<NativeChatGuard>()
   const folders = createNativeChatFolders({
     store, getLease: scope.getLease, isCurrent: scope.isCurrent,
@@ -152,7 +157,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const catalog = createNativeChatCatalog({
     store, now: scope.now, getLease: scope.getLease, isCurrent: scope.isCurrent, emit: scope.emit,
-    listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
+    attachments, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
     async verifyProject(lease, entry) {
       const room = await rooms.open(lease, entry.conversationId)
       if (!room) return false
@@ -174,7 +179,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const { questions } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions })
+  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments })
   const { restore, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, busy: turns.busy,
     keepRecords: deps.keepRecords ?? nativeChatIndexLimits.conversations,
@@ -259,7 +264,10 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       scope.settle((next, same) => {
         catalog.forget()
         folders.clear(next)
-        if (!same) rooms.rooms.clear()
+        if (!same) {
+          rooms.rooms.clear()
+          attachments.clear()
+        }
       })
     },
     async dispose() {
@@ -268,8 +276,9 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       await waiting
       rooms.rooms.clear()
       folders.clear()
+      attachments.clear()
     },
-    selectAttachments: unsupported, removeAttachment: unsupported,
+    ...attachments.methods,
     getFileChangeDiff: unsupported, openFileChangeInSystemApp: unsupported, revealFileChangeInFolder: unsupported,
     openInNativeApp: unsupported, forkConversationToCli: unsupported, compactContext: unsupported,
     getVoiceInputState: unsupported, downloadVoiceModel: unsupported, cancelVoiceModelDownload: unsupported,

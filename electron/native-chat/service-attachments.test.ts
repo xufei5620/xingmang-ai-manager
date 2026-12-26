@@ -1,0 +1,118 @@
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { attachmentName, decodeAttachmentText, type NativeChatAttachmentHost } from './service-attachments'
+import { take } from './service-scope'
+import { account, cleanUpServices, fixture } from './service.test-support'
+
+afterEach(cleanUpServices)
+
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+const folder = path.resolve('/private-folder')
+
+function host(files: Record<string, Buffer | string>, more: Partial<NativeChatAttachmentHost> = {}) {
+  return {
+    codec: { decode: () => null },
+    readLocalFile: vi.fn(async (filePath: string) => Buffer.from(files[path.basename(filePath)] ?? (() => { throw new Error(filePath) })())),
+    pickFiles: vi.fn(async () => Object.keys(files).map(name => path.join(folder, name))),
+    readClipboardImage: vi.fn(async () => null), readClipboardFiles: vi.fn(async () => []), ...more,
+  } satisfies NativeChatAttachmentHost
+}
+
+const answer = { defaultScript: { deltas: ['好的'], completionText: '好的' } }
+
+describe('files that go with a message', () => {
+  it('sends what the customer picked, never what the renderer claims about it, and only once', async () => {
+    const f = fixture(answer, { attachments: host({ 'a.png': png, '说明.txt': '第一行' }) })
+    const id = await f.create()
+    const { added, limits } = take(await f.chat.selectAttachments({ conversationId: id }))
+    expect(added).toMatchObject([
+      { name: 'a.png', kind: 'image', mimeType: 'image/png', sizeBytes: png.length }, { name: '说明.txt', kind: 'text', sizeBytes: 9 },
+    ])
+    expect(JSON.stringify(added)).not.toContain('private-folder')
+    expect(take(await f.chat.getProviderOptions({ providerId: 'codex' })).attachmentLimits).toEqual(limits)
+    const input = { ...f.input(id), attachments: added.map(item => ({ ...item, name: '../假名字', sizeBytes: 1 })) }
+    const sent = await f.chat.sendMessage(input)
+    expect(sent).toMatchObject({ ok: true })
+    await f.idle()
+    expect(f.operations.at(-1)!.getCalls().sendMessage[0].attachments).toEqual(added)
+    expect((await f.read(id)).messages[0].attachments).toEqual(added)
+    // Asking again gives the same answer although the files are gone; other files make it another message.
+    expect(await f.chat.sendMessage(input)).toEqual(sent)
+    expect(await f.chat.sendMessage({ ...input, attachments: [added[0]] })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(await f.chat.sendMessage({ ...input, clientRequestId: 'second' })).toMatchObject({ ok: false, error: { code: 'ATTACHMENT_NOT_FOUND' } })
+    expect(f.operations.flatMap(operation => operation.getCalls().sendMessage)).toHaveLength(1)
+  })
+
+  it('keeps files for another try if the message certainly was not sent', async () => {
+    const f = fixture(answer, { attachments: host({ 'a.txt': '内容' }) })
+    const id = await f.create()
+    const { added } = take(await f.chat.selectAttachments())
+    f.beginTurn.mockRejectedValueOnce(new Error('offline'))
+    const input = { ...f.input(id), attachments: added }
+    expect(await f.chat.sendMessage(input)).toMatchObject({ ok: false })
+    expect(await f.chat.sendMessage({ ...input, clientRequestId: 'again' })).toMatchObject({ ok: true })
+  })
+
+  it('takes a screenshot or copied files from the clipboard, and nothing the renderer names', async () => {
+    const readClipboardImage = vi.fn<() => Promise<Buffer | null>>(async () => png)
+    const f = fixture(answer, { attachments: host({ 'a.txt': '一' }, { readClipboardImage, readClipboardFiles: async () => [path.join(folder, 'a.txt')] }) })
+    expect(take(await f.chat.selectAttachments({ source: 'paste' })).added).toMatchObject([{ name: '截图', kind: 'image' }])
+    readClipboardImage.mockResolvedValue(null)
+    expect(take(await f.chat.selectAttachments({ source: 'paste' })).added).toMatchObject([{ name: 'a.txt', kind: 'text' }])
+    for (const input of [{ source: 'drop' as const }, { items: [{ name: 'a.txt', kind: 'text' as const, sizeBytes: 1 }] }]) {
+      expect(await f.chat.selectAttachments(input)).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
+    }
+  })
+
+  it('says which file does not fit and adds none of them', async () => {
+    const cases: [Record<string, Buffer | string>, string][] = [
+      [{ 'a.txt': '一', 'b.zip': Buffer.from([80, 75, 3, 4, 0, 0, 0]) }, '暂不支持添加“b.zip”'],
+      [{ 'a.txt': 'a'.repeat(256 * 1024 + 1) }, '“a.txt”超过 256 KB'],
+      [{ 'a.txt': ' \n' }, '“a.txt”没有内容'],
+      [Object.fromEntries([1, 2, 3, 4, 5, 6].map(number => [number + '.txt', 'a'])), '最多添加 5 个'],
+    ]
+    for (const [files, message] of cases) {
+      const f = fixture(answer, { attachments: host(files) })
+      const result = await f.chat.selectAttachments()
+      expect(result).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining(message) } })
+      expect(JSON.stringify(result)).not.toContain('private-folder')
+    }
+    const f = fixture(answer, { attachments: host({ 'a.txt': '一' }, { readLocalFile: async filePath => { throw new Error(filePath) } }) })
+    const failed = await f.chat.selectAttachments()
+    expect(failed).toMatchObject({ ok: false, error: { code: 'ATTACHMENT_LIMIT_EXCEEDED' } })
+    expect(JSON.stringify(failed)).not.toContain('private-folder')
+  })
+
+  it('counts what is already in the draft, and forgets what was removed or belongs to somebody else', async () => {
+    const f = fixture(answer, { attachments: host({ 'a.txt': '一', 'b.txt': '二', 'c.txt': '三' }) })
+    const { added } = take(await f.chat.selectAttachments())
+    const existingAttachmentIds = added.map(item => item.attachmentId)
+    expect(await f.chat.selectAttachments({ existingAttachmentIds })).toMatchObject({ ok: false, error: { code: 'ATTACHMENT_LIMIT_EXCEEDED' } })
+    take(await f.chat.removeAttachment({ attachmentId: existingAttachmentIds[0] }))
+    expect(await f.chat.removeAttachment({ attachmentId: existingAttachmentIds[0] })).toMatchObject({ ok: false, error: { code: 'ATTACHMENT_NOT_FOUND' } })
+    await f.switchTo({ ...account, userId: 315 })
+    expect(await f.chat.removeAttachment({ attachmentId: existingAttachmentIds[1] })).toMatchObject({ ok: false, error: { code: 'ATTACHMENT_NOT_FOUND' } })
+  })
+
+  it('offers nothing where no files can be picked', async () => {
+    const f = fixture(answer)
+    expect(take(await f.chat.getProviderOptions({ providerId: 'codex' })).attachmentLimits).toMatchObject({ maxCount: 0, allowedKinds: [] })
+    expect(await f.chat.selectAttachments()).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
+  })
+})
+
+describe('reading a file', () => {
+  it('understands what Windows programs save, and refuses what is not text', () => {
+    expect(decodeAttachmentText(Buffer.from('你好'))).toBe('你好')
+    expect(decodeAttachmentText(Buffer.from('\ufeff你好'))).toBe('你好')
+    expect(decodeAttachmentText(Buffer.from([0xc4, 0xe3, 0xba, 0xc3]))).toBe('你好')
+    expect(decodeAttachmentText(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('你好', 'utf16le')]))).toBe('你好')
+    expect(decodeAttachmentText(Buffer.from([1, 2, 3, 0, 0]))).toBeNull()
+  })
+
+  it('shows only a short name on one line', () => {
+    expect(attachmentName(path.join(folder, 'a\nb\u202e.txt'))).toBe('a b .txt')
+    expect(attachmentName(path.join(folder, 'x'.repeat(200) + '.txt'))).toMatch(/^x+…\.txt$/)
+    expect(attachmentName(path.join(folder, 'x'.repeat(200) + '.txt'))).toHaveLength(120)
+  })
+})

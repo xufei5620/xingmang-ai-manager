@@ -12,6 +12,7 @@ export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 export interface Submission {
   input: ChatSendMessageInput
   digest: string
+  attachmentIds: readonly string[]
 }
 
 /** `extra` stands for everything that belongs to this message but is not part of the input. */
@@ -21,9 +22,11 @@ export function submission(value: ChatSendMessageInput, extra?: string): Submiss
       !/^[a-zA-Z0-9-]{1,64}$/.test(value.clientRequestId) || typeof value.text !== 'string' ||
       !value.text.trim() || value.text.length > 200_000 || value.text.includes('\0')) reject('INVALID_INPUT')
   if (value.attachments !== undefined) {
-    if (!Array.isArray(value.attachments)) reject('INVALID_INPUT')
-    if (value.attachments.length) reject('UNSUPPORTED')
+    if (!Array.isArray(value.attachments) || value.attachments.length > 32) reject('INVALID_INPUT')
   }
+  // Only the numbers count: what they stand for is known in this process.
+  const attachmentIds = (value.attachments ?? []).map(item => validId(item?.attachmentId) ? item.attachmentId : reject('INVALID_INPUT'))
+  if (new Set(attachmentIds).size !== attachmentIds.length) reject('INVALID_INPUT')
   if (value.skillIds !== undefined) {
     if (!Array.isArray(value.skillIds)) reject('INVALID_INPUT')
     if (value.skillIds.length) reject('SKILL_UNSUPPORTED')
@@ -41,8 +44,10 @@ export function submission(value: ChatSendMessageInput, extra?: string): Submiss
     text: value.text, modelId, reasoningEffort, permissionMode, interactionMode, fastMode,
   }
   const hash = createHash('sha256').update(JSON.stringify(input))
+  // A message without files keeps the fingerprint it always had.
+  if (attachmentIds.length) hash.update('\0files' + JSON.stringify(attachmentIds))
   if (extra) hash.update('\0' + extra)
-  return { input, digest: hash.digest('hex') }
+  return { input, digest: hash.digest('hex'), attachmentIds }
 }
 
 // Apart from every ordinary refusal: the message may or may not have reached
