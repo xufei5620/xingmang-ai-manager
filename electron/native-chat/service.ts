@@ -26,7 +26,9 @@ export interface NativeChatHostedAccess {
   respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
   /** Both act only on a turn that the same origin has asked for. */
   halt(conversationId: string, origin: NativeChatTurnOrigin): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
-  /** `unreadable`: there may be one from before this app was started, which only the tool still has. */
+  /** Forgets the messages of a hidden conversation that has been stopped. Its record may go as the list fills up. */
+  letGo(conversationId: string): void
+  /** Of the last turn only. `unreadable`: there may be one from before this app was started, which only the tool still has. */
   latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | 'none' | 'unreadable'>>
 }
 
@@ -149,6 +151,12 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       room(id)
       return turns.halt(id, origin)
     }),
+    letGo(id) {
+      const found = rooms.get(id)
+      if (!found || !deps.keepRecords || turns.busy(id)) return
+      found.messages = []
+      found.released = true
+    },
     latestAnswer: id => scope.scoped(async () => {
       const { answer, earlierTurns } = room(id)
       return answer ?? (earlierTurns ? 'unreadable' : 'none')

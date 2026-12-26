@@ -210,6 +210,15 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(false)
   })
 
+  it('refuses for a rule of a trusted project that only talks about asking', async () => {
+    const f = await start([{ command: 'touch made.txt', escalate: true }], {
+      origin: 'remote', place: '.codex/rules', rules: 'prefix_rule(pattern=["touch"], justification="see decision=\'prompt\'")\n',
+      settings: '[projects."{home}/Documents/project"]\ntrust_level = "trusted"\n',
+    })
+    expect(await f.send()).toMatchObject({ outcome: 'not-sent', error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+    expect(f.requests).toHaveLength(0)
+  })
+
   it('refuses in a conversation of the home page if it cannot promise to ask', async () => {
     const f = await start([{ command: 'touch made.txt', escalate: true }], { place: '~/.codex/rules', rules: allow, origin: 'remote' })
     expect(await f.send()).toMatchObject({ outcome: 'not-sent', error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
@@ -282,5 +291,6 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     const usual = permission === 'ask'
     expect(fs.existsSync(path.join(home, 'server-ran'))).toBe(usual)
     expect(fs.existsSync(path.join(home, 'hook-ran'))).toBe(usual)
+    expect(f.requests[0].includes('spawn_agent')).toBe(usual)
   })
 })

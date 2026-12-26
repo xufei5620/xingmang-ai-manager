@@ -192,7 +192,11 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
         return result.outcome === 'accepted' ? { outcome: 'accepted', turnId: result.turnId } : result
       },
       stop: input => owned(input, () => service.hosted.halt(input.conversationId, origin)),
-      close: input => owned(input, () => service.hosted.halt(input.conversationId, origin)),
+      close: input => owned(input, async () => {
+        const halted = await service.hosted.halt(input.conversationId, origin)
+        if (halted.ok && halted.data.toolClosed) service.hosted.letGo(input.conversationId)
+        return halted
+      }),
       async getPendingRequest(input) {
         const running = service.getActiveTurns().find(turn => turn.conversationId === input.conversationId)
         if (running && running.origin !== origin) return refuse(input.lease) ?? { ok: true, data: null }

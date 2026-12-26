@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import { hasStandingCodexApprovals, rulesAllowCommands } from './standing-approvals'
 
@@ -21,14 +22,15 @@ function folders() {
 }
 
 describe('standing Codex approvals', () => {
-  it('counts every rule that is not plainly a question or a ban as an approval', () => {
+  it('counts every rule as an approval, whatever it says about itself', () => {
     expect(rulesAllowCommands('')).toBe(false)
-    expect(rulesAllowCommands('# prefix_rule(pattern=["rm"], decision="allow")')).toBe(false)
-    expect(rulesAllowCommands('prefix_rule(pattern=["rm"], decision="prompt")')).toBe(false)
-    expect(rulesAllowCommands("prefix_rule(pattern=['rm'], decision = 'forbidden')")).toBe(false)
-    expect(rulesAllowCommands('prefix_rule(pattern=["touch"], decision="allow")')).toBe(true)
-    expect(rulesAllowCommands('prefix_rule(pattern=["touch"])')).toBe(true)
-    expect(rulesAllowCommands('d = "al" + "low"\nprefix_rule(pattern=["touch"], decision=d)')).toBe(true)
+    expect(rulesAllowCommands('# Nothing here yet\n')).toBe(false)
+    for (const rule of [
+      'prefix_rule(pattern=["touch"], decision="allow")', 'prefix_rule(pattern=["touch"])',
+      'prefix_rule(pattern=["touch"], justification="see decision=\'prompt\'")',
+      'x = "#"; prefix_rule(pattern=["touch"])', 'f = prefix_rule\nf(pattern=["touch"])',
+      'd = "al" + "low"\nprefix_rule(pattern=["touch"], decision=d)',
+    ]) expect(rulesAllowCommands(rule)).toBe(true)
   })
 
   it('looks at the Codex directory and above the project, but not at another Codex directory in the home folder', () => {
@@ -62,5 +64,11 @@ describe('standing Codex approvals', () => {
     expect(hasStandingCodexApprovals(other, f.project, f.home, system)).toBe(false)
     f.write(path.join(system, 'rules', 'all.rules'), allow)
     expect(hasStandingCodexApprovals(other, f.project, f.home, system)).toBe(true)
+  })
+
+  it('cannot be talked out of a rule by any text around it, with random inputs', () => {
+    fc.assert(fc.property(fc.string(), fc.string(), fc.string(), (before, inside, after) => {
+      expect(rulesAllowCommands(`${before}\nprefix_rule(pattern=["touch"], justification=${JSON.stringify(inside)})\n${after}`)).toBe(true)
+    }))
   })
 })

@@ -11,14 +11,13 @@ function missing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
-/** Rules are a small programming language. Whatever is not plainly a question or a ban counts as a yes. */
+/**
+ * Rules are a small programming language, and a project can bring its own. So
+ * nothing in them is weighed, not even comments or strings: whoever has any
+ * rule at all may have one that lets a command through.
+ */
 export function rulesAllowCommands(source: string): boolean {
-  const text = source.replace(/#.*$/gm, '')
-  if (/["']allow["']/i.test(text)) return true
-  const rules = text.match(/\bprefix_rule\b/g)?.length ?? 0
-  const limits = text.match(/\bdecision\s*=\s*(["'])(?:prompt|forbidden)\1/g)?.length ?? 0
-  // Without a decision, the rule allows.
-  return rules > limits
+  return /prefix_rule|network_rule|allow/i.test(source)
 }
 
 /** Moved home folders and other spellings of a path must not hide that two are the same. */

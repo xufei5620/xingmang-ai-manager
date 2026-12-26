@@ -191,6 +191,7 @@ export interface HostedChatPort {
   getPendingRequest(input: OwnedConversation): Promise<HostedChatResult<ChatInteractiveRequest | null>>
   respondApproval(input: HostedChatApprovalInput): Promise<HostedChatResult<{ readonly requestId: string }>>
   respondQuestion(input: HostedChatAnswerInput): Promise<HostedChatResult<{ readonly requestId: string }>>
+  /** Of the last turn only: `none` if it has failed or was stopped, even if one before it had an answer. */
   readLatestAnswer(input: OwnedConversation): Promise<HostedChatResult<HostedChatLatestAnswer>>
   /** Stops a running turn and lets go of the conversation. Records stay; `resume` brings it back. */
   close(input: OwnedConversation): Promise<HostedChatResult<HostedChatStopResult>>

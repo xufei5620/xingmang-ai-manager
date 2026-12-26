@@ -356,6 +356,8 @@ async function buildAskEveryWriteOverrides(
   const servers = isRecord(reply.config.mcp_servers) ? Object.keys(reply.config.mcp_servers) : []
   return {
     'features.hooks': false,
+    // A helper cannot ask the customer. All its writes would be refused in their name.
+    'agents.enabled': false,
     'features.write_stdin_approval': true,
     'features.skill_mcp_dependency_install': false,
     ...(servers.length ? { mcp_servers: Object.fromEntries(servers.map(name => [name, { enabled: false }])) } : {}),
@@ -2358,7 +2360,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       userHome: options.userHome,
     })
     if (askBeforeEveryWrite && hasStandingCodexApprovals(homeCtx.codexHome, input.projectFolder, homeCtx.userHome)) {
-      const message = '你在 Codex 里允许过一些命令以后不再询问，这里没法做到每次都先问你。请改用 Claude，或在 Codex 里去掉这些允许。'
+      const message = '你的 Codex 或这个项目里有自己的命令规则（以后不再询问），这里没法做到每次都先问你。请改用 Claude，或去掉这些规则。'
       throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', message, { customerMessage: message, retryable: false })
     }
     const command = await resolveCodexExecutableOrThrow()

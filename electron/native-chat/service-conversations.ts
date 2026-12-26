@@ -28,6 +28,8 @@ export interface ChatRoom {
   answer?: { text: string; turnId: string }
   /** Something was sent before this app was started. Its messages are not here. */
   earlierTurns?: boolean
+  /** Closed by its owner and not used since. */
+  released?: boolean
   live?: { stream: NativeChatStream; turnId: string; pending(): ChatInteractiveRequest | null; stopping: boolean }
   editing: boolean
   failed: boolean
@@ -168,6 +170,7 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
         }
         rooms.set(conversationId, room)
       }
+      room.released = false
       return room.record
     },
     createConversation(input) {
@@ -195,7 +198,8 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
           scope.check(lease)
           draft.conversations.push(structuredClone(record))
           for (const item of keepRecords ? draft.conversations.slice(0, -keepRecords) : []) {
-            if (item.activeTurnId || rooms.has(item.conversationId)) continue
+            if (item.activeTurnId || (rooms.has(item.conversationId) && !rooms.get(item.conversationId)?.released)) continue
+            rooms.delete(item.conversationId)
             draft.conversations.splice(draft.conversations.indexOf(item), 1)
           }
         })

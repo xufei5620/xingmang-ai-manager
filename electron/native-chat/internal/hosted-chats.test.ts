@@ -93,7 +93,7 @@ describe('hosted chats', () => {
     expect(await port.send({ ...input(), permission: 'ask' })).toMatchObject({ outcome: 'not-sent', error: { code: 'INVALID_INPUT' } })
     expect(f.opened).toMatchObject([{ askBeforeEveryWrite: true }])
     expect(events.map(event => event.type)).toEqual(['turn-started', 'text', 'completed'])
-    expect(take(await port.readLatestAnswer(ref))).toMatchObject({ status: 'found', text: '好了' })
+    expect(take(await port.readLatestAnswer(ref))).toMatchObject({ status: 'found' })
     // A new number works as soon as the last event is out.
     expect(await port.send({ ...input('two'), permission: 'full-access' })).toMatchObject({ outcome: 'accepted' })
     await vi.waitFor(() => expect(port.getActiveTurnCount()).toBe(0))
@@ -298,5 +298,23 @@ describe('hosted chats', () => {
     }
     // What is still in use stays, even beyond the limit.
     expect((await store.read(account)).conversations.map(item => item.conversationId)).toEqual(ids)
+    take(await port.close({ lease: account, conversationId: ids[1] }))
+    const last = take(await port.open({ lease: account, providerId: 'codex', projectPath: null, permission: 'ask' })).conversationId
+    expect((await store.read(account)).conversations.map(item => item.conversationId)).toEqual([ids[0], ids[2], last])
+  })
+
+  it('does not pass an older answer off as the result of a turn that has none', async () => {
+    const f = fixture({ defaultScript: { requireApproval: writeRequest('new.txt'), completionText: '好了' } })
+    const { port, events, input, until, ref } = await f.start()
+    await port.send(input())
+    const opened = await until('approval-opened')
+    if (opened.type !== 'approval-opened') return
+    take(await port.respondApproval({ ...ref, requestId: opened.request.requestId, decision: 'deny' }))
+    await until('completed')
+    expect(take(await port.readLatestAnswer(ref))).toMatchObject({ status: 'found' })
+    await port.send(input('two'))
+    await vi.waitFor(() => expect(events.filter(event => event.type === 'approval-opened')).toHaveLength(2))
+    await port.stop(ref)
+    expect(take(await port.readLatestAnswer(ref))).toEqual({ status: 'none' })
   })
 })

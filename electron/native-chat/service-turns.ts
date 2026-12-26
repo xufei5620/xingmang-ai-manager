@@ -111,6 +111,7 @@ function begin(
   const { input } = request
   const { conversationId, clientRequestId: requestId } = input
   const room = rooms.get(conversationId)
+  if (room) room.released = false
   const images = new Map(extras.images?.map((image, index) => ['image-' + (index + 1), image]))
   const attachments = [...images].map(([attachmentId, { mimeType, bytes }]) =>
     ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType, sizeBytes: bytes.byteLength }))
@@ -260,7 +261,9 @@ function begin(
     room.failed = result.status === 'failed'
     room.messages.push(...stream.messages())
     room.usage = stream.usage()
-    if (result.status === 'completed') room.answer = { text: stream.answer(), turnId: room.live.turnId }
+    // An older answer must not pass for the result of this turn.
+    room.answer = result.status === 'completed' ? { text: stream.answer(), turnId: room.live.turnId } : undefined
+    room.earlierTurns = false
     room.live = undefined
   }
 
@@ -437,14 +440,14 @@ export function createTurns(deps: TurnDeps) {
   const unclosed = createUnclosedTools()
   // Messages that wait for the last tool to be put away. Nothing of them has
   // left yet, so stopping the conversation has to stop them as well.
-  const waiting = new Map<string, Set<() => void>>()
+  const waiting = new Map<string, Map<() => void, NativeChatTurnOrigin>>()
 
-  async function wait(conversationId: string, work: Promise<unknown>): Promise<void> {
-    const waiters = waiting.get(conversationId) ?? new Set()
+  async function wait(conversationId: string, work: Promise<unknown>, origin: NativeChatTurnOrigin): Promise<void> {
+    const waiters = waiting.get(conversationId) ?? new Map<() => void, NativeChatTurnOrigin>()
     waiting.set(conversationId, waiters)
     let cancel = () => {}
     const cancelled = new Promise<true>(resolve => { cancel = () => resolve(true) })
-    waiters.add(cancel)
+    waiters.set(cancel, origin)
     try {
       if (await Promise.race([cancelled, work.then(() => false)])) reject('TURN_NOT_RUNNING')
     } finally {
@@ -453,8 +456,8 @@ export function createTurns(deps: TurnDeps) {
     }
   }
 
-  function cancelWaiting(conversationId: string): void {
-    for (const cancel of waiting.get(conversationId) ?? []) cancel()
+  function cancelWaiting(conversationId: string, origin?: NativeChatTurnOrigin): void {
+    for (const [cancel, by] of [...waiting.get(conversationId) ?? []]) if (!origin || by === origin) cancel()
   }
 
   async function submit(
@@ -468,7 +471,7 @@ export function createTurns(deps: TurnDeps) {
     for (;;) {
       const last = active.get(conversationId)
       if (!last?.finishing() || last.lease !== lease || last.requestId === clientRequestId) break
-      await wait(conversationId, last.done)
+      await wait(conversationId, last.done, origin)
       scope.check(lease)
     }
     const running = active.get(conversationId)
@@ -527,7 +530,7 @@ export function createTurns(deps: TurnDeps) {
       const turn = active.get(conversationId)
       if (turn && turn.origin !== origin) reject('TURN_NOT_RUNNING')
       const stoppedTurnId = turn?.turnId() ?? null
-      cancelWaiting(conversationId)
+      cancelWaiting(conversationId, origin)
       await turn?.stop()
       return { stoppedTurnId, toolClosed: await unclosed.close(conversationId) }
     },
