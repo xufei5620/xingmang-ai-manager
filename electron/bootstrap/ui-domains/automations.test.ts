@@ -49,8 +49,7 @@ function hosted(chats: ReturnType<typeof createFakeHostedChatPort>): HostedChats
   } as HostedChats
 }
 
-async function createFixture(extras: AutomationHostExtras = {}) {
-  const userDataDirectory = createDirectory()
+async function createFixture(extras: AutomationHostExtras = {}, userDataDirectory = createDirectory()) {
   let lease: UiAccountLease | null = alice
   const chats = createFakeHostedChatPort({ origin: 'automation', lease })
   const notices: CustomerNotification[] = []
@@ -218,7 +217,7 @@ describe('automations runtime', () => {
     await vi.waitFor(async () => expect((await without.tasks()).runs).toMatchObject([{ status: 'failed', failureReason: 'ai-unavailable', requestCount: 0 }]))
 
     let enabled = false
-    const withIt = await createFixture({ launchAtLogin: { read: async () => enabled, write: async (next) => { enabled = next } } })
+    const withIt = await createFixture({ readLaunchAtLogin: async () => enabled, writeLaunchAtLogin: async (next) => { enabled = next } })
     expect(await withIt.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: true })
     expect((await withIt.tasks()).launchAtLogin).toBe(true)
   })
@@ -228,6 +227,7 @@ describe('automations runtime', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 8, 0) })
     try {
       await fixture.runtime.service.createTask({ draft })
+      await vi.advanceTimersByTimeAsync(1_000)
       vi.setSystemTime(new Date(2026, 11, 26, 10, 0))
       fixture.runtime.resumed?.()
       await vi.advanceTimersByTimeAsync(29_000)
@@ -237,6 +237,30 @@ describe('automations runtime', () => {
       await fixture.runtime.prepareToQuit?.()
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('never brings a task back to life that was turned off or deleted, even if the file breaks right afterwards', async () => {
+    for (const action of ['turned off', 'deleted'] as const) {
+      const fixture = await createFixture()
+      const { service } = fixture.runtime
+      const kept = await service.createTask({ draft: { ...draft, title: '留着的' } })
+      const created = await service.createTask({ draft })
+      if (!kept.ok || !created.ok) throw new Error('not created')
+      const { taskId } = created.data
+      expect(await (action === 'deleted' ? service.removeTask({ taskId }) : service.setEnabled({ taskId, enabled: false }))).toMatchObject({ ok: true })
+      await fixture.runtime.prepareToQuit?.()
+      const [file] = await fs.promises.readdir(fixture.userDataDirectory, { recursive: true })
+        .then((names) => names.filter((name) => path.basename(name) === 'state.dat'))
+      fs.writeFileSync(path.join(fixture.userDataDirectory, file), 'broken')
+
+      const reopened = await createFixture({}, fixture.userDataDirectory)
+      const overview = await reopened.tasks()
+      expect(overview.restored).toBe(true)
+      expect(overview.tasks.map(({ title, enabled }) => [title, enabled])).toEqual(
+        action === 'deleted' ? [['留着的', true]] : [['留着的', true], ['日报', false]],
+      )
+      await reopened.runtime.prepareToQuit?.()
     }
   })
 

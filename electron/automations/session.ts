@@ -62,6 +62,7 @@ export interface AutomationSession {
   forgetAnswer(runId: string, text: string): Promise<AutomationTaskView>
   /** 唤醒、网络恢复以后可以叫一下。 */
   wake(): void
+  resumed(): void
   close(reason: 'app-restarted' | 'account-switched'): Promise<void>
 }
 
@@ -166,6 +167,12 @@ export function createAutomationSession(
     await store.write(owner, pruned)
     state = pruned
     onChange()
+  }
+
+  /** 停用、删除：文件以后坏了、用上一份恢复时，也不能让它们又跑起来。这一步没做成不影响客户这次操作。 */
+  async function saveHalted(next: AutomationState): Promise<void> {
+    await save(next)
+    await store.refreshPrevious(owner).catch(environment.onError)
   }
 
   /** 已经发生的事（做完了、停了）：写盘失败也要记住，下一次保存会一起写进去。 */
@@ -794,7 +801,7 @@ export function createAutomationSession(
       if (task.enabled !== enabled) {
         const next: StoredTask = { ...task, enabled, revision: task.revision + 1, after: localSlot(now()), before: undefined, failures: 0 }
         // 重新启用就是不再等那一次了，不然它还挡着，到点又不跑。
-        await save({
+        await (enabled ? save : saveHalted)({
           ...replaceTask(state, taskId, () => next),
           runs: state.runs.map((run) => (enabled && run.taskId === taskId && run.status === 'paused'
             ? { ...run, status: 'stopped', pauseReason: null } : run)),
@@ -807,7 +814,7 @@ export function createAutomationSession(
     removeTask: (taskId) => mutate(async () => {
       const task = findTask(taskId)
       const index = state.tasks.indexOf(task)
-      await save({ ...state, tasks: state.tasks.filter((item) => item !== task) })
+      await saveHalted({ ...state, tasks: state.tasks.filter((item) => item !== task) })
       scheduler.cancel(taskId)
       removed.set(taskId, { task, index })
       await haltTask(taskId, (run) => isActive(run) || run.status === 'paused')
@@ -903,6 +910,7 @@ export function createAutomationSession(
       return viewTask(task.taskId)
     }),
     wake: () => scheduler.wake(),
+    resumed: () => scheduler.resumed(),
     async close(reason) {
       if (closed) return
       scheduler.dispose()

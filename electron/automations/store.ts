@@ -75,6 +75,8 @@ export interface LoadedAutomationState extends AutomationState {
 export interface AutomationStore {
   read(owner: RealmAccountOwner): Promise<LoadedAutomationState>
   write(owner: RealmAccountOwner, state: AutomationState): Promise<void>
+  /** 保存成功以后叫：把留着的上一份也换成现在这份。 */
+  refreshPrevious(owner: RealmAccountOwner): Promise<void>
 }
 
 // 50 个任务、300 条记录各带一份最长的内容，加密再转成 base64，仍有余量。
@@ -171,5 +173,6 @@ export function createAutomationStore({ userDataPath, storage }: {
       return loaded.restored ? { ...loaded.value, restored: true } : loaded.value
     },
     write: (owner, { tasks, runs }) => file.write(owner, { tasks, runs }),
+    refreshPrevious: (owner) => file.refreshPrevious(owner),
   }
 }

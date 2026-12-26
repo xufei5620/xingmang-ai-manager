@@ -24,8 +24,10 @@ export type DueTaskOutcome = 'claimed' | 'retry'
 export interface TaskScheduler {
   arm(taskId: string, task: ArmedTask): void
   cancel(taskId: string): void
-  /** 马上核对一遍，不等下一次心跳。唤醒、登录以后可以调，不调也会在一分钟内发现。 */
+  /** 马上核对一遍，不等下一次心跳。唤醒、联网、登录以后可以调，不调也会在一分钟内发现。刚睡醒时会等满半分钟再跑。 */
   wake(): void
+  /** 系统说电脑刚醒来。睡得短的，光看定时器看不出来。 */
+  resumed(): void
   dispose(): void
 }
 
@@ -43,6 +45,10 @@ export interface TaskSchedulerOptions {
 // 定时器在睡眠时不走，系统时间也会被改。每分钟按当前时间重算一次，这两样都不用另外监听。
 const HEARTBEAT_MS = 60_000
 const LATE_AFTER_MS = 5 * 60_000
+/** 定时器比该响的时候晚这么多，就是刚睡醒。电脑忙的时候也会晚一两秒，那不算。 */
+const SLEPT_AFTER_MS = 10_000
+/** 刚睡醒时网多半还没连上，马上补跑只会白白算一次没做成。 */
+const WAKE_GRACE_MS = 30_000
 
 function startTimer(callback: () => void, delayMs: number): () => void {
   const timer = setTimeout(callback, delayMs)
@@ -58,11 +64,34 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
   const claiming = new Set<string>()
   const storing = new Map<string, Promise<void>>()
   let cancelTimer: (() => void) | null = null
+  /** 定时器该在什么时候响，按电脑时间算。 */
+  let expectedAt: number | null = null
+  let wokeAt: number | null = null
   let disposed = false
 
   function schedule(delayMs: number): void {
+    const current = now().getTime()
+    // 重新定时之前先看一眼，不然刚睡醒就有人改任务，这一觉就看不出来了。
+    noteSleep(current)
     cancelTimer?.()
-    cancelTimer = disposed || tasks.size === 0 ? null : setTimer(check, delayMs)
+    const active = !disposed && tasks.size > 0
+    cancelTimer = active ? setTimer(check, delayMs) : null
+    expectedAt = active ? current + delayMs : null
+  }
+
+  function noteSleep(current: number): void {
+    if (expectedAt === null || current - expectedAt <= SLEPT_AFTER_MS) return
+    wokeAt = current
+    expectedAt = null
+  }
+
+  /** 刚睡醒还要等多久。等的时候电脑时间又往回拨了的，不再等，不然可能一等就是一年。 */
+  function graceLeft(current: number): number {
+    if (wokeAt === null || current < wokeAt || current >= wokeAt + WAKE_GRACE_MS) {
+      wokeAt = null
+      return 0
+    }
+    return wokeAt + WAKE_GRACE_MS - current
   }
 
   function findDue(taskId: string, task: ArmedTask, current: Date): ScheduledSlot | null {
@@ -113,6 +142,12 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
   function check(): void {
     if (disposed) return
     const current = now()
+    noteSleep(current.getTime())
+    const grace = graceLeft(current.getTime())
+    if (grace > 0) {
+      schedule(grace)
+      return
+    }
     let delay = HEARTBEAT_MS
     const due: { taskId: string; task: ArmedTask; found: ScheduledSlot }[] = []
     for (const [taskId, armed] of tasks) {
@@ -143,6 +178,12 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
       if (tasks.size === 0) schedule(HEARTBEAT_MS)
     },
     wake: check,
+    resumed() {
+      const current = now().getTime()
+      // 已经在等的接着等，不从头算。
+      if (graceLeft(current) === 0) wokeAt = current
+      check()
+    },
     dispose() {
       disposed = true
       tasks.clear()

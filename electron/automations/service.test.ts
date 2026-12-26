@@ -23,7 +23,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
   let current = start.getTime()
   const timers = new Set<{ callback: () => void; at: number }>()
   const files = new Map<string, string>()
-  const disk = { failing: false, writes: 0 }
+  const disk = { failing: false, writes: 0, refreshes: 0 }
   const store: AutomationStore = {
     async read(owner) {
       const content = files.get(owner.userId)
@@ -34,6 +34,10 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
       if (disk.failing) throw new Error('disk full')
       disk.writes += 1
       files.set(owner.userId, JSON.stringify(state))
+    },
+    async refreshPrevious() {
+      disk.refreshes += 1
+      throw new Error('disk full')
     },
   }
   const conversations = createFakeConversations()
@@ -142,6 +146,16 @@ describe('automation service', () => {
     await fixture.service.setEnabled({ taskId, enabled: true })
     await fixture.advanceTo(new Date(2026, 11, 28, 8, 0))
     expect(fixture.conversations.opened).toHaveLength(0)
+  })
+
+  it('turns off and deletes even when the older save cannot be brought up to date', async () => {
+    const { fixture, taskId } = await createWithTask()
+    expect(await fixture.service.setEnabled({ taskId, enabled: true })).toMatchObject({ ok: true })
+    expect(fixture.disk.refreshes).toBe(0)
+    expect(await fixture.service.setEnabled({ taskId, enabled: false })).toMatchObject({ ok: true, data: { enabled: false } })
+    expect(await fixture.service.removeTask({ taskId })).toMatchObject({ ok: true })
+    expect(fixture.disk.refreshes).toBe(2)
+    expect((await fixture.overview()).tasks).toEqual([])
   })
 
   it('does not send when the request number cannot be stored', async () => {

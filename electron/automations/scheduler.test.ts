@@ -47,6 +47,8 @@ function createFixture(start: Date, onDue: (due: DueTask) => DueTaskOutcome | Pr
       }
       current = target.getTime()
     },
+    /** 时钟已经跳了，定时器还没响。 */
+    sleepUntil(target: Date) { current = target.getTime() },
     /** 睡眠或改时间：时钟跳了，定时器过一会儿才响。 */
     async jumpTo(target: Date) {
       current = target.getTime()
@@ -83,6 +85,68 @@ describe('task scheduler', () => {
     await fixture.jumpTo(new Date(2026, 11, 26, 15, 0))
     await fixture.advanceTo(new Date(2026, 11, 26, 16, 0))
     expect(fixture.due).toMatchObject([{ slot: '2026-12-26 09:00', late: true }])
+  })
+
+  it('gives the network half a minute after waking up, however often it is woken', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 0))
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 30, 10))
+    // 醒来的通知比定时器先到。
+    fixture.sleepUntil(new Date(2026, 11, 26, 9, 30))
+    fixture.scheduler.wake()
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 30, 20))
+    fixture.scheduler.wake()
+    fixture.scheduler.arm('b', { schedule: { frequency: 'daily', time: '20:00' }, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 30, 29))
+    fixture.scheduler.wake()
+    expect(fixture.due).toHaveLength(0)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 30, 30))
+    expect(fixture.due).toMatchObject([{ slot: '2026-12-26 09:00', late: true }])
+  })
+
+  it('waits after a nap too short for the timer to notice', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 59))
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 59, 30))
+    fixture.sleepUntil(new Date(2026, 11, 26, 9, 0, 0))
+    fixture.scheduler.resumed()
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 0, 20))
+    fixture.scheduler.resumed()
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 0, 29))
+    expect(fixture.due).toHaveLength(0)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 0, 30))
+    expect(fixture.due).toMatchObject([{ slot: '2026-12-26 09:00', late: false }])
+  })
+
+  it('still notices the sleep when a task is changed first after waking up', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 0))
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 30, 10))
+    fixture.sleepUntil(new Date(2026, 11, 26, 9, 30))
+    fixture.scheduler.arm('b', { schedule: daily, after: '2026-12-26 08:00' })
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 30, 29))
+    expect(fixture.due).toHaveLength(0)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 30, 31))
+    expect(fixture.due).toHaveLength(2)
+  })
+
+  it('does not take a timer that is a second or two late for a sleep', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 59))
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 59, 30))
+    await fixture.jumpTo(new Date(2026, 11, 26, 9, 0, 2))
+    expect(fixture.due).toMatchObject([{ slot: '2026-12-26 09:00', late: false }])
+  })
+
+  it('does not wait for a moment that moved a year away when the clock is set back right after waking up', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 0))
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 30))
+    await fixture.jumpTo(new Date(2027, 11, 26, 8, 40))
+    fixture.sleepUntil(new Date(2026, 11, 26, 8, 40, 5))
+    fixture.scheduler.wake()
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 0))
+    expect(fixture.due).toMatchObject([{ slot: '2026-12-26 09:00', late: false }])
   })
 
   it('does not make up slots from before the task was enabled', async () => {
@@ -165,7 +229,7 @@ describe('task scheduler', () => {
       stored = mark
     })
     first.scheduler.arm('a', { schedule: daily, ...stored })
-    await first.jumpTo(new Date(2026, 11, 27, 10, 1))
+    await first.advanceTo(new Date(2026, 11, 27, 10, 1))
     await vi.waitFor(() => expect(first.due).toHaveLength(1))
     expect(stored).toEqual({ after: '2026-12-27 09:00' })
     const second = createFixture(new Date(2026, 11, 27, 11, 0), claimSlot)
@@ -177,7 +241,7 @@ describe('task scheduler', () => {
   it('still claims when the correction cannot be stored', async () => {
     const fixture = createFixture(new Date(2026, 11, 27, 10, 0), undefined, 0, () => { throw new Error('disk') })
     fixture.scheduler.arm('a', { schedule: daily, after: '2020-01-01 00:00', before: '2026-12-26 09:00' })
-    await fixture.jumpTo(new Date(2026, 11, 27, 10, 1))
+    await fixture.advanceTo(new Date(2026, 11, 27, 10, 1))
     expect(fixture.errors).toHaveLength(1)
     expect(fixture.due.map(({ slot }) => slot)).toEqual(['2026-12-27 09:00'])
   })
