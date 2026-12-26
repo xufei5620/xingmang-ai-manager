@@ -34,6 +34,8 @@ export interface GrantedProject extends Project {
 export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjectFolder'> {
   defaultProjectFolder(lease: UiAccountLease): ChatProjectFolderRef
   resolve(lease: UiAccountLease, folderId?: string | null, conversationId?: string): Promise<UiResult<GrantedProject, ChatErrorCode>>
+  /** Gives the choice back to the customer if the conversation could not be created after all. */
+  release(lease: UiAccountLease, conversationId: string): void
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   /** The same, but fails with the reason to tell the customer. */
   confirm(lease: UiAccountLease, conversation: IndexedConversation): Promise<void>
@@ -315,6 +317,15 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
         }
       } catch {
         return invalid()
+      }
+    },
+    release(lease, conversationId) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return
+      for (const [id, grant] of scope.bound) {
+        if (grant.conversationId !== conversationId) continue
+        scope.bound.delete(id)
+        remember(scope.staged, { ...grant, conversationId: undefined }, maxPending)
       }
     },
     verify,

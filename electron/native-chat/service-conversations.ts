@@ -174,21 +174,29 @@ export function createConversations({
         const selected = changes(id, input)
         const conversationId = scope.nextId()
         const project = take(await folders.resolve(lease, input.projectFolderId, conversationId))
-        scope.check(lease)
-        const defaults = (await store.read(lease)).defaults[id] ?? null
-        scope.check(lease)
-        const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath))
-        const createdAt = scope.now()
-        const record: IndexedConversation = {
-          ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
-          title, titleSource: input.title === undefined ? 'default' : 'customer', pinned: false, preview: null, projectLabel, billingSourceKind: 'xingmang-account', receipts: [],
-          nativeSessionId: null, activeTurnId: null, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
-        }
-        const dropped = await store.update(lease, draft => {
+        let record: IndexedConversation
+        let dropped: string[]
+        try {
           scope.check(lease)
-          draft.conversations.push(structuredClone(record))
-          return dropOldConversations(draft, keepRecords, id => id === conversationId || rooms.rooms.has(id))
-        })
+          const defaults = (await store.read(lease)).defaults[id] ?? null
+          scope.check(lease)
+          const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath))
+          const createdAt = scope.now()
+          record = {
+            ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
+            title, titleSource: input.title === undefined ? 'default' : 'customer', pinned: false, preview: null, projectLabel, billingSourceKind: 'xingmang-account', receipts: [],
+            nativeSessionId: null, activeTurnId: null, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
+          }
+          dropped = await store.update(lease, draft => {
+            scope.check(lease)
+            draft.conversations.push(structuredClone(record))
+            return dropOldConversations(draft, keepRecords, id => id === conversationId || rooms.rooms.has(id))
+          })
+        } catch (error) {
+          // The network may have been down. Nobody should have to pick the folder again for that.
+          folders.release(lease, conversationId)
+          throw error
+        }
         scope.check(lease)
         await forget(lease, dropped)
         const room = newRoom(record)

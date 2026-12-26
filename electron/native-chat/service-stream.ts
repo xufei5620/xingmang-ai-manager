@@ -296,6 +296,16 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     options.emit({ type: 'question-recorded', ...scope, message })
   }
 
+  // Between two steps nothing is being written, so nothing got marked above. The
+  // turn would look finished as soon as the next one starts.
+  function markStopped(reason: ChatTurnStopReason, requestSent: boolean): void {
+    const said = [...messages.values()].filter(message => message.role !== 'user')
+    if (said.some(message => message.stopReason)) return
+    const messageId = `${turnId}-end`
+    const last = said.at(-1) ?? { messageId, turnId, role: 'system' as const, content: '', createdAt: now() }
+    messages.set(last.messageId, { ...last, status: 'stopped', stopReason: reason, hasProgress: progress, requestSent })
+  }
+
   function finish(result: NativeChatStreamResult, unconfirmed = false, requestSent = unconfirmed): void {
     if (!started || closed || !current()) return
     closed = true
@@ -317,6 +327,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
         if (!current()) return
       }
     }
+    if (result.status === 'stopped') markStopped(result.reason, requestSent)
     if (contextUsage.status !== 'known' && contextUsage.reason === 'before-first-reply') {
       updateUsage({})
       if (!current()) return

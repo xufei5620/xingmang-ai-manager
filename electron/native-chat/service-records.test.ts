@@ -134,6 +134,23 @@ describe('conversations after a restart', () => {
     expect(take(await again.getConversation({ conversationId: id })).messages).toHaveLength(1)
   })
 
+  it('lets the customer use the same choice of a folder again if a conversation could not be created', async () => {
+    const f = fixture(answer)
+    const project = path.join(f.root, 'mine')
+    mkdirSync(project)
+    const chat = f.build({ chooseFolder: async () => project })
+    const { folder } = take(await chat.selectProjectFolder())
+    const input = { providerId: 'codex', permissionMode: 'ask', projectFolderId: folder!.folderId } as const
+    const update = vi.spyOn(f.store, 'update').mockRejectedValueOnce(new Error('disk'))
+    expect(await chat.createConversation(input)).toMatchObject({ ok: false })
+    expect(update).toHaveBeenCalledOnce()
+    expect(await chat.createConversation({ ...input, modelId: 'nobody-has-this' })).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE' } })
+    const { conversationId } = take(await chat.createConversation(input))
+    take(await chat.sendMessage(f.input(conversationId)))
+    // Still good for one conversation only.
+    expect(await chat.createConversation(input)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+  })
+
   it('opens the same folder again, but not another one in its place, and says so if it is gone', async () => {
     const f = fixture(answer)
     const project = path.join(f.root, 'mine')
