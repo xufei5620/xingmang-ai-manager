@@ -60,6 +60,8 @@ export interface StoredGroup {
   folderKind: GroupChatFolderInput['kind']
   folderId: string | null
   folderName: string | null
+  /** 原来的文件夹不在了，另建过一个。写入时整份写，不只写改过的。没有就是旧记录，当作没换过。 */
+  wholeVersions?: boolean
   readonly includeSecretFiles: boolean
   omitted: readonly GroupChatOmission[]
   members: StoredMember[]
@@ -139,6 +141,7 @@ function parseGroup(text: string, groupId: string): StoredGroup {
     || !Array.isArray(value.attachments) || !value.attachments.every((file) => isRecord(file) && typeof file.name === 'string' && typeof file.kind === 'string')
     || !['new', 'project', 'none'].includes(String(value.folderKind))
     || !isNullableString(value.folderId) || !isNullableString(value.folderName)
+    || !(value.wholeVersions === undefined || typeof value.wholeVersions === 'boolean')
     || typeof value.includeSecretFiles !== 'boolean' || !Array.isArray(value.omitted)
     || !Array.isArray(value.members) || !value.members.every(isStoredMember)
     || !Array.isArray(value.adoptions) || !value.adoptions.every(isStoredAdoption)

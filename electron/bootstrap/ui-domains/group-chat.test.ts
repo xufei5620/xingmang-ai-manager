@@ -1,0 +1,216 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { PagePictureMaker } from '../../group-chat/page-picture'
+import { createFakeHostedChatPort, type FakeHostedChatPort } from '../../native-chat/internal/fake.test-support'
+import type { HostedChats } from '../../native-chat/internal/types'
+import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
+import type { GroupChatDomainService, GroupChatEvent, GroupChatView } from '../../ui-bridge/core/group-chat-contract'
+import { groupChatDomain } from '../../ui-bridge/domains/group-chat'
+import { createGroupChatRuntime } from './group-chat'
+import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+vi.mock('electron', () => ({ dialog: {}, shell: {} }))
+
+let root: string
+let lease: UiAccountLease | null
+let switching: boolean
+let chats: FakeHostedChatPort
+let runtime: UiDomainRuntime<GroupChatDomainService>
+let events: GroupChatEvent[]
+let picked: string | null
+let revealed: string[]
+
+const pictures: PagePictureMaker = { draw: async () => ({ url: 'data:image/webp;base64,AA==', width: 10, height: 10 }) as never, dispose: vi.fn() }
+
+function createEnvironment(hostedChats: HostedChats | null): UiDomainEnvironment {
+  const environment: Partial<UiDomainEnvironment> = {
+    userDataDirectory: path.join(root, 'data'),
+    platform: process.platform,
+    runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    accountSessionReady: Promise.resolve(),
+    readAccountLease: () => lease,
+    captureAccount: () => lease && !switching ? { lease, isCurrent: () => true } : null,
+    hostedChats: () => hostedChats,
+    mainWindow: () => null,
+    hostOptions: {
+      documentsDirectory: () => path.join(root, 'documents'),
+      chatAttachments: {
+        pick: async () => [{ assetId: 'asset-1', localUrl: '', mimeType: 'image/png', fileName: 'asset-1.png' }],
+        readDataUri: async () => 'data:image/png;base64,AQID',
+      },
+    } as never,
+  }
+  return environment as UiDomainEnvironment
+}
+
+function data<TData>(result: UiResult<TData, string>): TData {
+  if (!result.ok) throw new Error(`${result.error.code} ${result.error.customerMessage}`)
+  return result.data
+}
+
+beforeEach(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'group-domain-')))
+  lease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  switching = false
+  chats = createFakeHostedChatPort({ origin: 'group', lease })
+  // 示例的假服务只给名字，这里补上可用和扣费来源。
+  chats.port.listProviders = async () => ({
+    ok: true,
+    data: { providers: ['dsh', 'codex', 'claude'].map((id) => ({ id, displayName: id, availability: 'ready', billingSource: { activeSource: 'xingmang-account' } })) } as never,
+  })
+  events = []
+  revealed = []
+  picked = path.join(root, 'shop')
+  fs.mkdirSync(picked)
+  fs.writeFileSync(path.join(picked, 'index.html'), 'old')
+  runtime = createGroupChatRuntime(createEnvironment({ port: () => chats.port } as unknown as HostedChats), {
+    pictures, pickFolder: async () => picked, reveal: (target) => { revealed.push(target) }, home: root, stopTimeoutMs: 200,
+  })!
+  runtime.service.subscribe((event) => events.push(event))
+})
+
+afterEach(async () => {
+  await runtime.prepareToQuit?.()
+  runtime.dispose?.()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+async function start(): Promise<GroupChatView> {
+  const folder = data(await runtime.service.chooseFolder())!
+  const attachments = data(await runtime.service.chooseImages({ attached: 0 }))
+  const group = data(await runtime.service.start({
+    clientRequestId: 'request-1', text: '做网页', providerIds: ['dsh', 'codex', 'claude'], folder: { kind: 'project', folderId: folder.folderId }, attachments,
+  }))
+  await vi.waitFor(() => expect(chats.turns).toHaveLength(3), { timeout: 3000 })
+  return group
+}
+
+function turnOf(providerId: string) {
+  const index = chats.opened().findIndex((conversation) => conversation.providerId === providerId)
+  const { projectPath } = chats.opened()[index]
+  const turn = chats.turns.find((candidate) => candidate.input.conversationId === conversationIds()[index])!
+  return { turn, folder: projectPath! }
+}
+
+function conversationIds(): string[] {
+  const texts = fs.readdirSync(path.join(root, 'data', 'group-chats', 'xm-7'))
+    .map((name) => JSON.parse(fs.readFileSync(path.join(root, 'data', 'group-chats', 'xm-7', name, 'group.json'), 'utf8')) as { members: Array<{ providerId: string; conversationId: string }> })
+  return chats.opened().map(({ providerId }) => texts[0].members.find((member) => member.providerId === providerId)!.conversationId)
+}
+
+async function state(): Promise<GroupChatView> {
+  return data(await runtime.service.getSnapshot()).groups[0]
+}
+
+describe('the group chat domain', () => {
+  it('runs three AIs at once, survives one failing, and adopts one without the interface ever seeing a full path', async () => {
+    const { groupId } = await start()
+    expect(runtime.activeWork?.()).toEqual([{ label: 'AI 群聊', count: 3, mayCost: true }])
+    expect(chats.turns.every((turn) => turn.input.images?.[0].bytes.byteLength === 3)).toBe(true)
+    const { turn, folder } = turnOf('codex')
+    fs.writeFileSync(path.join(folder, 'index.html'), 'new')
+    turn.complete('好了')
+    turnOf('dsh').turn.fail()
+    await vi.waitFor(async () => expect((await state()).members.map((member) => member.state)).toEqual(['failed', 'ready', 'running']))
+    const stopped = data(await runtime.service.stop({ groupId }))
+    expect(stopped).toMatchObject({ stopped: ['claude'], unconfirmed: [] })
+    expect(runtime.activeWork?.()).toEqual([])
+    const page = path.join(root, 'shop', 'index.html')
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    const preview = data(await runtime.service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    const adopted = data(await runtime.service.adopt({ previewId: preview.previewId }))
+    expect(fs.readFileSync(page, 'utf8')).toBe('new')
+    data(await runtime.service.showInFolder({ groupId }))
+    data(await runtime.service.showInFolder({ groupId, relativePath: 'index.html', version: { providerId: 'codex', version: 1 } }))
+    expect(revealed[0]).toBe(path.join(root, 'shop'))
+    expect(fs.readFileSync(revealed[1], 'utf8')).toBe('new')
+    expect(JSON.stringify([events, stopped, preview, adopted, data(await runtime.service.listFolders())])).not.toContain(JSON.stringify(root).slice(1, -1))
+  })
+
+  it('stops while the account is changing, tells nobody in between, and catches up afterwards', async () => {
+    await start()
+    // 换账号一开始代次就变了，对话服务那边也只认新的。
+    lease = { ...lease!, sessionRevision: 2 }
+    chats.changeLease(lease)
+    switching = true
+    events.length = 0
+    await runtime.quiesce?.()
+    expect(chats.turns.map((turn) => turn.settled)).toEqual(['stopped', 'stopped', 'stopped'])
+    expect(events).toEqual([])
+    switching = false
+    runtime.transitionSettled?.()
+    await vi.waitFor(() => expect(events.length).toBeGreaterThan(0))
+    expect(events.every((event) => event.sessionRevision === 2)).toBe(true)
+  })
+
+  it('shows nothing of one account to another', async () => {
+    await start()
+    await runtime.quiesce?.()
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    chats.accountSwitched(lease)
+    events.length = 0
+    runtime.transitionSettled?.()
+    expect(data(await runtime.service.getSnapshot()).groups).toEqual([])
+    expect(data(await runtime.service.listFolders())).toEqual([])
+    expect(events).toEqual([])
+  })
+
+  it('refuses a whole desktop, home or disk as a project folder', async () => {
+    for (const folder of [root, path.join(root, 'Desktop'), path.parse(root).root]) {
+      fs.mkdirSync(folder, { recursive: true })
+      picked = folder
+      expect(await runtime.service.chooseFolder(), folder).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE' } })
+    }
+    picked = null
+    expect(data(await runtime.service.chooseFolder())).toBeNull()
+  })
+
+  it('has no entry without the service that talks to the AIs', () => {
+    expect(createGroupChatRuntime(createEnvironment(null), { pictures })).toBeNull()
+  })
+})
+
+describe('what the interface may send', () => {
+  const groupId = '0123456789ab'
+  const version = { groupId, providerId: 'codex', version: 1 }
+  const inputs: Record<string, Record<string, unknown>> = {
+    chooseImages: { attached: 0 },
+    showInFolder: { groupId },
+    inspectFolder: { folderId: 'folder-1' },
+    start: { clientRequestId: 'request-1', text: '做网页', providerIds: ['codex'], folder: { kind: 'new' } },
+    cancelStart: { groupId },
+    followUp: { groupId, clientRequestId: 'request-1', text: '改', providerIds: ['codex'] },
+    resume: { groupId, providerId: 'codex', clientRequestId: 'request-1' },
+    stop: { groupId },
+    respond: { groupId, providerId: 'codex', response: { kind: 'permission', requestId: 'r', conversationId: 'c', decision: 'deny' } },
+    readAnswers: { groupId },
+    selectVersion: version,
+    describeVersion: version,
+    getPagePicture: { ...version, device: 'phone' },
+    previewAdoption: version,
+    adopt: { previewId: groupId },
+    undoAdoption: { groupId },
+    previewDeletion: { groupId },
+    deleteGroup: { groupId },
+  }
+
+  it('refuses a missing or an extra field in every request', () => {
+    for (const [name, definition] of Object.entries(groupChatDomain.methods)) {
+      if (definition.input === 'none') continue
+      const read = definition.input as (value: unknown) => unknown
+      const good = inputs[name]
+      expect(() => read(good), name).not.toThrow()
+      expect(() => read({ ...good, extra: 1 }), name).toThrow()
+      expect(() => read(Object.fromEntries(Object.entries(good).slice(1))), name).toThrow()
+    }
+  })
+
+  it('refuses a place outside the project and an answer for always', () => {
+    const { showInFolder, respond } = groupChatDomain.methods
+    expect(() => showInFolder.input({ groupId, relativePath: '../secret' })).toThrow()
+    expect(() => showInFolder.input({ groupId, relativePath: path.resolve('/etc/passwd') })).toThrow()
+    expect(() => respond.input({ ...inputs.respond, response: { ...inputs.respond.response as object, decision: 'allow-always' } })).toThrow()
+  })
+})

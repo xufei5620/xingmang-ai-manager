@@ -1,0 +1,217 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { GroupChatEvent, GroupChatView } from '../../../core/group-chat-contract'
+import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatAdoptionPreview, mockGroupChatInspection, mockGroupChatMembers } from '../../../core/mocks/group-chat-mock'
+import type { ToastMessage } from '../../ui/Toast'
+import { createGroupChatKeeper, createGroupChatStore, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
+
+const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
+const group = createMockGroupChatView()
+const members = mockGroupChatMembers.map((member) => ({ ...member, available: true, unavailableReason: null }))
+const ref = { providerId: 'codex', version: 1 }
+
+function ok<TData>(data: TData) {
+  return { ok: true as const, data }
+}
+
+function failed(code: string, customerMessage = '没有做成') {
+  return { ok: false as const, error: { code, customerMessage, retryable: true } }
+}
+
+function createDomain(known: Partial<Record<keyof GroupChatDomain, unknown>> = {}) {
+  const listeners = new Set<(event: GroupChatEvent) => void>()
+  const methods = {
+    getSnapshot: vi.fn(async () => ok({ lease, groups: [group], unreadable: 0 })),
+    listMembers: vi.fn(async () => ok(members)),
+    listFolders: vi.fn(async () => ok([{ folderId: 'flower-shop', name: '花店' }])),
+    readAnswers: vi.fn(async () => ok(group)),
+    subscribe: (listener: (event: GroupChatEvent) => void) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    ...known,
+  }
+  return { domain: methods as unknown as GroupChatDomain, listeners, emit: (event: GroupChatEvent) => [...listeners].forEach((listener) => listener(event)) }
+}
+
+let store: GroupChatStore | undefined
+let toasts: ToastMessage[] = []
+
+async function open(domain: GroupChatDomain, keeper: GroupChatKeeper = createGroupChatKeeper()) {
+  let count = 0
+  toasts = []
+  store = createGroupChatStore({ domain, keeper, notify: (message) => toasts.push(message), createId: () => `request-${count += 1}` })
+  await store.load()
+  return store
+}
+
+function later(change: Partial<GroupChatView>, updatedAt = '2030-01-01T00:00:00.000Z'): GroupChatView {
+  return { ...group, ...change, updatedAt }
+}
+
+afterEach(() => store?.dispose())
+
+describe('the group chat page on real data', () => {
+  it('says that reading failed instead of showing an empty list', async () => {
+    const { domain } = createDomain({ getSnapshot: async () => failed('STORAGE_FAILED', '群聊读取失败') })
+    expect((await open(domain)).getState()).toMatchObject({ phase: 'failed', failure: '群聊读取失败' })
+  })
+
+  it('keeps the newer of an event and a result, whichever comes first', async () => {
+    const events = createDomain()
+    const live = await open(events.domain)
+    events.emit({ sessionRevision: 1, type: 'group-updated', group: later({ title: '新的' }) })
+    events.emit({ sessionRevision: 1, type: 'group-updated', group: { ...group, title: '旧的' } })
+    expect(live.getState().groups.map(({ title }) => title)).toEqual(['新的'])
+    expect(placeGroup([later({})], { ...group, groupId: 'b' }).map(({ groupId }) => groupId)).toEqual([group.groupId, 'b'])
+    events.emit({ sessionRevision: 1, type: 'group-removed', groupId: group.groupId })
+    expect(live.getState().groups).toEqual([])
+  })
+
+  it('does not bring back a group that was removed while the list was being read', async () => {
+    const events = createDomain({
+      getSnapshot: async () => {
+        events.emit({ sessionRevision: 1, type: 'group-removed', groupId: group.groupId })
+        return ok({ lease, groups: [group], unreadable: 0 })
+      },
+    })
+    expect((await open(events.domain)).getState().groups).toEqual([])
+  })
+
+  it('sends the same words under one number until they are accepted, and other words under a new one', async () => {
+    const start = vi.fn<(input: { clientRequestId: string }) => Promise<unknown>>(async () => failed('STORAGE_FAILED'))
+    const live = await open(createDomain({ start }).domain)
+    live.changeDraft({ text: '做网页' })
+    await live.start()
+    await live.start()
+    expect(live.getState().draft?.text).toBe('做网页')
+    live.changeDraft({ text: '做海报' })
+    start.mockResolvedValueOnce(ok(group))
+    await live.start()
+    live.openNew()
+    live.changeDraft({ text: '做海报' })
+    await live.start()
+    expect(start.mock.calls.map(([input]) => input.clientRequestId)).toEqual(['request-1', 'request-1', 'request-2', 'request-3'])
+  })
+
+  it('counts a double click once', async () => {
+    const start = vi.fn(async () => ok(group))
+    const live = await open(createDomain({ start }).domain)
+    live.changeDraft({ text: '做网页' })
+    await Promise.all([live.start(), live.start()])
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(live.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+  })
+
+  it('forgets a consent about files as soon as another folder is chosen', async () => {
+    const live = await open(createDomain({ inspectFolder: async ({ folderId }: { folderId: string }) => ok({ ...mockGroupChatInspection, folderId }) }).domain)
+    live.changeDraft({ folder: { kind: 'project', folderId: 'a' } })
+    live.changeDraft({ includeSecretFiles: true, downloadCloudFiles: true })
+    live.changeDraft({ folder: { kind: 'project', folderId: 'b' } })
+    expect(live.getState().draft).toMatchObject({ includeSecretFiles: false, downloadCloudFiles: false })
+    await vi.waitFor(() => expect(live.getState().inspection?.folderId).toBe('b'))
+  })
+
+  it('keeps unfinished words for the same person after a renewed sign-in, and drops them for anybody else', async () => {
+    const keeper = createGroupChatKeeper()
+    const first = await open(createDomain().domain, keeper)
+    first.changeDraft({ text: '写到一半' })
+    first.changeFollowUp(group.groupId, { text: '改颜色' })
+    first.dispose()
+    const again = await open(createDomain({ getSnapshot: async () => ok({ lease: { ...lease, sessionRevision: 2 }, groups: [group], unreadable: 0 }) }).domain, keeper)
+    expect(again.getState()).toMatchObject({ draft: { text: '写到一半' }, followUps: { [group.groupId]: { text: '改颜色' } } })
+    again.dispose()
+    const other = await open(createDomain({ getSnapshot: async () => ok({ lease: { ...lease, userId: 8 }, groups: [], unreadable: 0 }) }).domain, keeper)
+    expect(other.getState()).toMatchObject({ draft: null, followUps: {} })
+  })
+
+  it('draws nothing and says nothing once the page is gone', async () => {
+    let finish: (value: unknown) => void = () => undefined
+    const events = createDomain({ undoAdoption: () => new Promise((resolve) => { finish = resolve }) })
+    const live = await open(events.domain)
+    const pending = live.undo(group.groupId)
+    live.dispose()
+    finish(failed('FILE_IN_USE'))
+    await pending
+    expect(toasts).toEqual([])
+    expect(events.listeners.size).toBe(0)
+  })
+
+  it('asks again when the files changed after the customer agreed', async () => {
+    const adopt = vi.fn(async (): Promise<unknown> => failed('PREVIEW_EXPIRED', '文件已变化，请重新确认'))
+    let count = 0
+    const previewAdoption = vi.fn(async () => ok({ ...mockGroupChatAdoptionPreview, groupId: group.groupId, ...ref, previewId: `preview-${count += 1}` }))
+    const live = await open(createDomain({ adopt, previewAdoption }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: 'preview-1' })
+    expect(live.getState().dialog).toMatchObject({ kind: 'adopt', preview: { previewId: 'preview-2' } })
+    // 上一份已经不算数了。
+    await live.adopt({ previewId: 'preview-1' })
+    expect(adopt).toHaveBeenCalledTimes(1)
+    adopt.mockResolvedValueOnce(ok(later({ adoption: ref })))
+    await live.adopt({ previewId: 'preview-2' })
+    expect(live.getState().dialog).toBeNull()
+    expect(toasts.at(-1)).toMatchObject({ actionLabel: '撤销' })
+  })
+
+  it('lists the files that were not undone, and only then', async () => {
+    const undoAdoption = vi.fn(async () => ok({ restored: 2, kept: ['价目表.csv'], blocked: [] as string[], group }))
+    const live = await open(createDomain({ undoAdoption }).domain)
+    await live.undo(group.groupId)
+    expect(live.getState().dialog).toMatchObject({ kind: 'undo', kept: ['价目表.csv'] })
+    undoAdoption.mockResolvedValueOnce({ ...ok({ restored: 3, kept: [], blocked: [], group }) })
+    await live.undo(group.groupId)
+    expect(live.getState().dialog).toBeNull()
+    expect(toasts).toEqual([{ text: '已撤销，恢复了 3 个文件' }])
+  })
+
+  it('can stop while something else is being submitted', async () => {
+    const stop = vi.fn(async () => ok({ stopped: ['codex'], unconfirmed: [], group }))
+    const live = await open(createDomain({ stop, followUp: () => new Promise(() => undefined) }).domain)
+    void live.followUp(group.groupId, { text: '改', providerIds: ['codex'], attachments: [], references: [] })
+    expect(live.getState().busy).toBe(true)
+    await live.stop(group.groupId)
+    expect(stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks once for a picture, and tells no page from one that could not be drawn', async () => {
+    const getPagePicture = vi.fn(async ({ providerId }: { providerId: string }): Promise<unknown> => providerId === 'codex' ? ok(null) : failed('STORAGE_FAILED'))
+    const live = await open(createDomain({ getPagePicture }).domain)
+    live.openGroup(group.groupId)
+    expect(live.pictureOf(group.groupId, ref, 'desktop')).toEqual({ status: 'loading' })
+    live.pictureOf(group.groupId, ref, 'desktop')
+    live.pictureOf(group.groupId, { providerId: 'claude', version: 1 }, 'desktop')
+    await vi.waitFor(() => expect(live.pictureOf(group.groupId, { providerId: 'claude', version: 1 }, 'desktop')).toEqual({ status: 'failed' }))
+    expect(live.pictureOf(group.groupId, ref, 'desktop')).toEqual({ status: 'none' })
+    expect(getPagePicture).toHaveBeenCalledTimes(2)
+    expect(toasts).toEqual([])
+  })
+
+  it('reads replies back once after a restart', async () => {
+    const lost = later({ members: [createMockGroupChatMember('codex', { state: 'ready', answer: null })] })
+    const readAnswers = vi.fn(async () => failed('STORAGE_FAILED'))
+    const events = createDomain({ readAnswers, getSnapshot: async () => ok({ lease, groups: [lost], unreadable: 0 }) })
+    const live = await open(events.domain)
+    live.openGroup(lost.groupId)
+    events.emit({ sessionRevision: 1, type: 'group-updated', group: lost })
+    expect(readAnswers).toHaveBeenCalledTimes(1)
+  })
+
+  it('puts the words back after sending was taken back', async () => {
+    const live = await open(createDomain({ cancelStart: async () => ok({ removed: true }) }).domain)
+    live.openGroup(group.groupId)
+    await live.cancelStart(group.groupId)
+    expect(live.getState()).toMatchObject({ currentGroupId: null, groups: [], draft: { text: group.requestText } })
+  })
+
+  it('sends an added image by its own number', async () => {
+    const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image', sizeBytes: 3 } as const
+    const start = vi.fn(async () => ok(group))
+    const chooseImages = vi.fn(async () => ok([image]))
+    const live = await open(createDomain({ start, chooseImages }).domain)
+    live.changeDraft({ text: '做网页' })
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments).toEqual([{ id: 'asset-1', name: '图片 1', icon: 'image', image: true }])
+    await live.start()
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ attachments: [image] }))
+  })
+})
