@@ -41,7 +41,13 @@ export function createFolderBook({ userDataPath, storage }: { readonly userDataP
   let queue: Promise<unknown> = Promise.resolve()
 
   async function read(owner: RealmAccountOwner): Promise<readonly BookEntry[]> {
-    return (await file.read(owner, ({ folders }) => (Array.isArray(folders) && folders.every(isEntry) ? folders : null)))?.value ?? []
+    try {
+      return (await file.read(owner, ({ folders }) => (Array.isArray(folders) && folders.every(isEntry) ? folders : null)))?.value ?? []
+    } catch (error) {
+      // 确定坏了的当作没选过，不然怎么重新选都是同一句「读取失败」。只是一时打不开的照样报错，不能把好的换掉。
+      if (error instanceof AutomationStoreError && error.code === 'STORAGE_DAMAGED') return []
+      throw error
+    }
   }
 
   async function find(owner: RealmAccountOwner, folderId: string): Promise<BookEntry | null> {

@@ -54,11 +54,13 @@ describe('automation store', () => {
     await store.write({ ...owner, userId: '8' }, { tasks: [task], runs: [] })
     fs.mkdirSync(path.dirname(findFile()), { recursive: true })
     fs.copyFileSync(findFile().replace('user-7', 'user-8'), findFile())
-    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
-    for (const value of ['x', '{}', JSON.stringify({ version: 2, ...owner, tasks: [], runs: [] }), JSON.stringify({ version: 1, ...owner, tasks: [{ ...task, schedule: null }], runs: [] })]) {
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    for (const value of ['x', '{}', JSON.stringify({ version: 1, ...owner, tasks: [{ ...task, schedule: null }], runs: [] })]) {
       fs.writeFileSync(findFile(), storage.encryptString(value).toString('base64'))
-      await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+      await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
     }
+    fs.writeFileSync(findFile(), storage.encryptString(JSON.stringify({ version: 2, ...owner, tasks: [], runs: [] })).toString('base64'))
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
   })
 
   it('uses the save before the last one when the last one is damaged or gone, and keeps the damaged one', async () => {
@@ -103,9 +105,22 @@ describe('automation store', () => {
     await store.write(owner, { tasks: [task], runs: [] })
     await store.write(owner, { tasks: [task], runs: [] })
     for (const file of [findFile(), `${findFile()}.previous`]) fs.writeFileSync(file, 'x')
-    await expect(createAutomationStore({ userDataPath, storage }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    await expect(createAutomationStore({ userDataPath, storage }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
     await fs.promises.rm(findFile())
-    await expect(createAutomationStore({ userDataPath, storage }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    const reopened = createAutomationStore({ userDataPath, storage })
+    await expect(reopened.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    await reopened.write(owner, { tasks: [task], runs: [] })
+    expect(fs.readFileSync(`${findFile()}.damaged`, 'utf8')).toBe('x')
+    expect(await reopened.read(owner)).toEqual({ tasks: [task], runs: [] })
+  })
+
+  it('does not call a file damaged while the system cannot decrypt anything', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    await store.write(owner, { tasks: [task], runs: [] })
+    const locked = { ...storage, decryptString: () => { throw new Error('locked') } }
+    await expect(createAutomationStore({ userDataPath, storage: locked }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    expect(await createAutomationStore({ userDataPath, storage }).read(owner)).toEqual({ tasks: [task], runs: [] })
   })
 
   it('never falls back to plain text', async () => {

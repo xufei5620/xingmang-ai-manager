@@ -96,7 +96,7 @@ const uiBridgeEventChannels = {
 const uiDomainMethods = {
   // 自动任务（automations）
   automations: [
-    'getOverview', 'createTask', 'updateTask', 'setEnabled', 'removeTask', 'restoreTask', 'tryTask', 'continueRun', 'stopRun',
+    'getOverview', 'startOver', 'createTask', 'updateTask', 'setEnabled', 'removeTask', 'restoreTask', 'tryTask', 'continueRun', 'stopRun',
     'declineRequest', 'rememberAnswer', 'forgetAnswer', 'chooseFolder', 'setLaunchAtLogin',
   ],
 

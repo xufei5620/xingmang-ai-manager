@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { AutomationNotice } from './conversation-port'
 import { createFakeConversations } from './fake-conversations.test-support'
+import { AutomationStoreError } from './account-file'
 import { createAutomationService } from './service'
 import type { AutomationStore, LoadedAutomationState } from './store'
 import type { AutomationOverview, AutomationTaskDraft } from '../ui-bridge/core/automation-contract'
@@ -28,6 +29,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
     async read(owner) {
       const content = files.get(owner.userId)
       if (content === 'broken') throw new Error('unreadable')
+      if (content === 'damaged') throw new AutomationStoreError('STORAGE_DAMAGED', '自动任务读取失败，原有内容未修改。')
       return content ? JSON.parse(content) as LoadedAutomationState : { tasks: [], runs: [] }
     },
     async write(owner, state) {
@@ -779,13 +781,41 @@ describe('automation service', () => {
     expect((await fixture.overview()).restored).toBeUndefined()
   })
 
-  it('never saves over a file it could not read', async () => {
+  it('never saves over a file it could not read, not even when asked to start over', async () => {
     const fixture = createFixture()
     fixture.files.set('1', 'broken')
     await fixture.service.switchAccount(alice)
     expect((await fixture.service.getOverview()).ok).toBe(false)
     expect((await fixture.service.createTask({ draft })).ok).toBe(false)
+    expect((await fixture.service.startOver()).ok).toBe(false)
     expect(fixture.files.get('1')).toBe('broken')
+  })
+
+  it('starts over with an empty list only when the file is damaged for good and the customer asks', async () => {
+    const { fixture } = await createWithTask()
+    const content = fixture.files.get('1')!
+    await fixture.service.dispose()
+    fixture.files.set('1', 'damaged')
+    await fixture.crash()
+    expect(await fixture.service.getOverview()).toMatchObject({ ok: false, error: { code: 'STORAGE_DAMAGED', retryable: false } })
+    expect(await fixture.service.createTask({ draft })).toMatchObject({ ok: false, error: { code: 'STORAGE_DAMAGED' } })
+    // 存不进去不算重新开始，页面不能装作好了。
+    fixture.disk.failing = true
+    expect((await fixture.service.startOver()).ok).toBe(false)
+    expect((await fixture.service.getOverview()).ok).toBe(false)
+    expect(fixture.files.get('1')).toBe('damaged')
+    fixture.disk.failing = false
+    expect(await fixture.service.startOver()).toMatchObject({ ok: true, data: { tasks: [], runs: [] } })
+    expect(await fixture.service.createTask({ draft })).toMatchObject({ ok: true })
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.sent).toHaveLength(1)
+
+    // 点的时候又读得出来了：照常用，一个也不丢。
+    fixture.files.set('1', 'damaged')
+    await fixture.crash()
+    fixture.files.set('1', content)
+    expect(await fixture.service.startOver()).toMatchObject({ ok: true, data: { tasks: [{ title: draft.title }] } })
+    expect(await fixture.service.startOver()).toMatchObject({ ok: true, data: { tasks: [{ title: draft.title }] } })
   })
 
   it.each([

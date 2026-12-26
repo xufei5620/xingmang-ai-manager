@@ -43,6 +43,7 @@ export const automationsDomain = defineUiDomain<AutomationDomainService>()({
   events: 'account',
   methods: {
     getOverview: { log: 'quiet-success', input: 'none' },
+    startOver: { log: 'normal', input: 'none' },
     createTask: {
       log: 'secret',
       input: (value) => ({ draft: requireDraft(requirePlainObject(value, ['draft'], '任务').draft) }),

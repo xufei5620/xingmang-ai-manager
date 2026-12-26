@@ -9,6 +9,7 @@ import {
 } from './run-state'
 import { correctMark, isAutomationSchedule, localSlot, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
+import { AutomationStoreError } from './account-file'
 import { isStoredRun, isStoredTask, pruneRuns, type AutomationState, type AutomationStore, type StoredRun, type StoredTask } from './store'
 import {
   AUTOMATION_LIMITS,
@@ -44,6 +45,8 @@ export interface AutomationSession {
   getLease(): UiAccountLease
   /** 读完、核对完上次没跑完的，才算好。上次没读出来的，再叫就再读一次；读不出来报错，不当作空的。 */
   ready(): Promise<void>
+  /** 客户自己点的「重新开始」：确定打不开的挪到一边，从空的开始。 */
+  startOver(): Promise<void>
   /** 客户打开页面时叫：重新打开软件以后才回答的，对话那边不来报，要自己去问。 */
   refresh(): Promise<void>
   getState(): AutomationState
@@ -713,9 +716,17 @@ export function createAutomationSession(
   let restored = false
   let cancelReload = () => {}
 
-  async function load(): Promise<void> {
-    const loaded = await store.read(owner)
+  async function load(startOver: boolean): Promise<void> {
+    const loaded = await store.read(owner).catch((error: unknown) => {
+      if (startOver && error instanceof AutomationStoreError && error.code === 'STORAGE_DAMAGED') return null
+      throw error
+    })
     if (closed) return
+    if (!loaded) {
+      // 存成了才算重新开始。
+      await saveHalted({ tasks: [], runs: [] })
+      return
+    }
     const endedAt = isoNow()
     const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
     await record({ tasks, runs: runs.map((run) => interruptRun(run, 'app-restarted', endedAt)) })
@@ -727,10 +738,10 @@ export function createAutomationSession(
   }
 
   /** 读失败的（比如正被别的软件占着）过一会儿再读，客户打开页面时也再读一次。读到以前不许写，免得把原来的冲掉。 */
-  function ready(): Promise<void> {
+  function ready(startOver = false): Promise<void> {
     if (loading) return loading
     cancelReload()
-    const own = enqueue(load)
+    const own = enqueue(() => load(startOver))
     loading = own
     own.catch((error: unknown) => {
       loading = null
@@ -754,6 +765,12 @@ export function createAutomationSession(
 
   void ready().catch(() => undefined)
 
+  async function startOver(): Promise<void> {
+    // 正在自动重读的先等它读完。那一次读得出来，就用不着重新开始。
+    await loading?.catch(() => undefined)
+    await ready(true)
+  }
+
   /** 改动前先等读完；读失败的一律报那个错，不能在空的上面保存，把原来的冲掉。 */
   async function mutate<T>(work: () => Promise<T>): Promise<T> {
     await ready()
@@ -771,7 +788,8 @@ export function createAutomationSession(
     owner,
     getLease: () => lease,
     renew: (next) => { lease = next },
-    ready,
+    ready: () => ready(),
+    startOver,
     refresh: () => enqueue(() => settleAnswered(() => true)),
     getState: () => state,
     wasRestored: () => restored,

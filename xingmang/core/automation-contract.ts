@@ -31,6 +31,8 @@ export type AutomationErrorCode =
   | 'REQUEST_EXPIRED'
   | 'STORAGE_UNAVAILABLE'
   | 'STORAGE_FAILED'
+  /** 任务文件坏了，留着的上一份也打不开。只有客户点「重新开始」才会好。 */
+  | 'STORAGE_DAMAGED'
   | 'OPERATION_FAILED'
 
 export interface AutomationFolder {
@@ -157,6 +159,8 @@ type Reply<TData> = Promise<UiResult<TData, AutomationErrorCode>>
 
 export interface AutomationDomainService {
   getOverview(): Reply<AutomationOverview>
+  /** 客户看过说明、自己点了「重新开始」才叫：把打不开的旧文件挪到一边，从空的开始。又打得开了就照常用，什么都不动。 */
+  startOver(): Reply<AutomationOverview>
   createTask(input: { readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
   updateTask(input: { readonly taskId: string; readonly revision: number; readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
   /** 停用时正在跑的也停下。 */

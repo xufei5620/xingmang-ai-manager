@@ -121,6 +121,10 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       void current.refresh().catch(environment.onError)
       return overview
     }),
+    startOver: () => answer(async (current) => {
+      await current.startOver()
+      return buildOverview(current)
+    }),
     createTask: ({ draft }) => answer((current) => current.createTask(draft)),
     updateTask: ({ taskId, revision, draft }) => answer((current) => current.updateTask(taskId, revision, draft)),
     setEnabled: ({ taskId, enabled }) => answer((current) => current.setEnabled(taskId, enabled)),

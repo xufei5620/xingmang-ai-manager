@@ -43,6 +43,33 @@ describe('automation folder book', () => {
     expect(await book.pathOf(bob, folderId)).toBeNull()
   })
 
+  it('takes a new choice when the list is damaged for good, and keeps the damaged one', async () => {
+    const { userDataPath, book, reopen } = createBook()
+    const shop = path.join(userDataPath, '店里')
+    const { folderId } = await book.add(alice, shop)
+    const file = path.join(userDataPath, 'automations', 'v1', 'xm-account', 'user-1', 'folders.dat')
+    fs.writeFileSync(file, 'broken')
+    const later = reopen()
+    expect(await later.pathOf(alice, folderId)).toBeNull()
+    expect(fs.readFileSync(file, 'utf8')).toBe('broken')
+    const again = await later.add(alice, shop)
+    expect(fs.readFileSync(`${file}.damaged`, 'utf8')).toBe('broken')
+    expect(await reopen().pathOf(alice, again.folderId)).toBe(shop)
+  })
+
+  it('does not start a new list while the old one is only out of reach', async () => {
+    const { userDataPath, book, reopen } = createBook()
+    const shop = path.join(userDataPath, '店里')
+    const { folderId } = await book.add(alice, shop)
+    const file = path.join(userDataPath, 'automations', 'v1', 'xm-account', 'user-1', 'folders.dat')
+    fs.linkSync(file, `${file}.second`)
+    const later = reopen()
+    await expect(later.add(alice, path.join(userDataPath, '家里'))).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    await fs.promises.rm(`${file}.second`)
+    expect(await later.pathOf(alice, folderId)).toBe(shop)
+    expect(fs.existsSync(`${file}.damaged`)).toBe(false)
+  })
+
   it('refuses a whole drive', async () => {
     const { book } = createBook()
     await expect(book.add(alice, path.parse(process.cwd()).root)).rejects.toThrow('不能选择整个磁盘')

@@ -10,7 +10,8 @@ import {
 import { isSafeStorageUsable } from '../safe-storage-backend'
 
 export class AutomationStoreError extends Error {
-  constructor(readonly code: 'STORAGE_UNAVAILABLE' | 'STORAGE_FAILED', message: string) {
+  /** STORAGE_DAMAGED：两份都确定解不开了，再读多少次也一样。只是一时打不开的不算。 */
+  constructor(readonly code: 'STORAGE_UNAVAILABLE' | 'STORAGE_FAILED' | 'STORAGE_DAMAGED', message: string) {
     super(message)
   }
 }
@@ -72,6 +73,15 @@ export function createAccountFile(options: AccountFileOptions) {
     return parsed.version === 1 ? parse(parsed) : null
   }
 
+  /** 解不开也可能是系统的安全存储这会儿不好用。现存现取一次是好的，才敢说是文件坏了。 */
+  function isStorageWorking(): boolean {
+    try {
+      return storage.decryptString(storage.encryptString('ok')) === 'ok'
+    } catch {
+      return false
+    }
+  }
+
   function fail(error: unknown, message: string): never {
     // 系统和 JSON 的报错里会带路径和内容，只放行自己写的那几句。
     if (error instanceof AutomationStoreError) throw error
@@ -79,7 +89,10 @@ export function createAccountFile(options: AccountFileOptions) {
   }
 
   return {
-    /** 还没有这份文件是 null；有但两份都读不懂的报错。只是一时打不开的也报错，不拿旧的顶替。 */
+    /**
+     * 还没有这份文件是 null；只是一时打不开的报错，不拿旧的顶替。两份都解不开的报 STORAGE_DAMAGED，
+     * 这以后再 write，就是从新的内容开始，坏的那份挪到一边。
+     */
     async read<T>(input: RealmAccountOwner, parse: (value: Record<string, unknown>) => T | null): Promise<AccountFileContent<T> | null> {
       try {
         const { owner, file } = locate(input)
@@ -88,15 +101,22 @@ export function createAccountFile(options: AccountFileOptions) {
         const value = content === null ? null : decode(content, owner, parse)
         if (content !== null && value !== null) {
           readable.set(file, content)
+          damaged.delete(file)
           return { value, restored: false }
         }
         const previous = await readSafeUtf8File(`${file}.previous`, label, maxBytes)
-        if (previous === null && content === null && !localPathPresentSync(`${file}.previous`)) return null
+        if (previous === null && localPathPresentSync(`${file}.previous`)) throw new Error()
+        if (previous === null && content === null) return null
         // 上一份解得开，说明系统的安全存储是好的，坏的确实是那一份。
         const restored = previous === null ? null : decode(previous, owner, parse)
-        if (previous === null || restored === null) throw new Error()
+        if (previous === null || restored === null) {
+          if (!isStorageWorking()) throw new Error()
+          damaged.add(file)
+          throw new AutomationStoreError('STORAGE_DAMAGED', options.readFailedMessage)
+        }
         readable.set(file, previous)
-        if (content !== null) damaged.add(file)
+        if (content === null) damaged.delete(file)
+        else damaged.add(file)
         return { value: restored, restored: true }
       } catch (error) {
         return fail(error, options.readFailedMessage)
@@ -121,8 +141,9 @@ export function createAccountFile(options: AccountFileOptions) {
         if (content.length > maxBytes) throw new Error()
         ensureSafeDataDirectory(path.dirname(file), label)
         if (damaged.has(file)) {
-          // 坏的那份挪到一边留着，不盖掉，以后还有机会找回。
-          if (localPathPresentSync(file)) await renameWithTransientRetry(file, `${file}.damaged`, () => assertNoLink(file))
+          // 坏的那份挪到一边留着，不盖掉，以后还有机会找回。只剩上一份的，留上一份。
+          const broken = [file, `${file}.previous`].find(localPathPresentSync)
+          if (broken) await renameWithTransientRetry(broken, `${file}.damaged`, () => assertNoLink(broken))
           damaged.delete(file)
         }
         const previous = readable.get(file)
