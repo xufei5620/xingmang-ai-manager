@@ -252,6 +252,10 @@ export default function register({ check, open }) {
     assert.equal(await page.locator('.canvas-output', { hasText: '可能已扣费' }).getByRole('button', { name: '查询结果' }).count(), 1)
     await openExtra(page, 'editUnconfirmed', '.canvas-edit')
     assert.equal(await page.locator('.canvas-edit-result').count(), 2)
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openExtra(page, 'editUnconfirmed', '.canvas-edit-result')
+    const result = await page.locator('.canvas-edit-result').first().boundingBox()
+    assert.ok(result.y + result.height <= 560)
     await openExtra(page, 'nodeStates')
     assert.match(await node(page, 'failed').innerText(), /未扣费/)
     assert.match(await node(page, 'unconfirmed').innerText(), /可能已扣费/)
@@ -283,10 +287,12 @@ export default function register({ check, open }) {
             wide: document.documentElement.scrollWidth > innerWidth,
             scrolled: [...document.querySelectorAll('.canvas-section, .canvas-edit, .canvas-board, main')].filter((element) => element.scrollTop || element.scrollLeft).length,
             sideways: [...document.querySelectorAll('.xm-scroll-view')].filter((view) => view.scrollWidth > view.clientWidth + 1).length,
+            // 花钱、保存这类主要按钮不用滚就要看得见。
+            primary: [...document.querySelectorAll('.canvas-section .xm-button.primary, .canvas-board .xm-button.primary')].filter((element) => { const box = element.getBoundingClientRect(); return box.right > innerWidth || box.bottom > innerHeight }).map((element) => element.textContent),
             outside: buttons.filter((element) => { const box = element.getBoundingClientRect(); return box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1 }).map((element) => element.getAttribute('aria-label') ?? element.textContent),
           }
         })
-        assert.deepEqual(lost, { wide: false, scrolled: 0, sideways: 0, outside: [] }, `${scenario} ${viewport.width}x${viewport.height}`)
+        assert.deepEqual(lost, { wide: false, scrolled: 0, sideways: 0, primary: [], outside: [] }, `${scenario} ${viewport.width}x${viewport.height}`)
       }
     }
   })

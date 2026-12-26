@@ -93,6 +93,7 @@ const promptHeight = 122
 const blockedPromptHeight = 166
 const assistantWidth = 340
 const nodeToolsWidth = 368
+const compactToolsWidth = 184
 const clipType = 'application/x-xingmang-board'
 const nothing: ReadonlySet<string> = new Set()
 
@@ -451,6 +452,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     })
   }
 
+  const underHeader = shown.nodes.some((node) => node.y * view.scale + view.y < 58 && (node.y + node.height + titleHeight) * view.scale + view.y > 0)
   let connecting: ReactNode = null
   if (gesture?.kind === 'connect') {
     const from = nodes.find(({ id }) => id === gesture.id)
@@ -552,6 +554,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         )}
       </div>
 
+      {underHeader && <i className="canvas-header-fade" />}
       {prompting && (
         <div className="canvas-board-prompt" data-board-control style={placePrompt(single, view, size, options.block ? blockedPromptHeight : promptHeight, empty)}>
           <PromptBar
@@ -636,19 +639,21 @@ interface NodeToolsProps extends Pick<CanvasBoardProps, 'features' | 'onEditImag
 function NodeTools({ node, assetId, view, size, coveredRight, features, onEditImage, onUpscaleImage }: NodeToolsProps) {
   // 缩小画布时工具条少缩一点，还点得到。
   const scale = view.scale ** .445
-  const half = nodeToolsWidth * scale / 2
   const right = size.width - coveredRight
+  // 助手开着、窗口又小时，四个带字的按钮放不下，只留图标。
+  const compact = right - 96 < nodeToolsWidth * scale
+  const half = (compact ? compactToolsWidth : nodeToolsWidth) * scale / 2
   const box = { x: node.x * view.scale + view.x, y: node.y * view.scale + view.y, width: node.width * view.scale, height: (node.height + titleHeight) * view.scale }
   if (!overlaps(box, { x: 0, y: 0, width: right, height: size.height })) return null
   // 图靠边时工具条往里收，四个按钮都露在外面。
   const center = Math.max(84 + half, Math.min(right - 12 - half, box.x + box.width / 2))
   const bottom = Math.max(62 + 44 * scale, box.y - 4 * view.scale)
   return (
-    <div className="canvas-node-tools" data-board-control role="toolbar" aria-label={`修改${node.title}`} style={{ left: (center - view.x) / view.scale, top: (bottom - view.y) / view.scale, transform: `translate(-50%, -100%) scale(${view.scale ** -.555})` }}>
-      {features.image && <button type="button" onClick={() => onEditImage(assetId, 'mask')}><Icon name="brush" size={16} />局部修改</button>}
-      {features.image && <button type="button" onClick={() => onEditImage(assetId, 'angle')}><Icon name="rotate-3d" size={16} />调整角度</button>}
-      <button type="button" onClick={() => onEditImage(assetId, 'crop')}><Icon name="crop" size={16} />裁剪</button>
-      {features.upscale && <button type="button" onClick={() => onUpscaleImage(assetId)}><Icon name="maximize-2" size={16} />放大</button>}
+    <div className={compact ? 'canvas-node-tools compact' : 'canvas-node-tools'} data-board-control role="toolbar" aria-label={`修改${node.title}`} style={{ left: (center - view.x) / view.scale, top: (bottom - view.y) / view.scale, transform: `translate(-50%, -100%) scale(${view.scale ** -.555})` }}>
+      {features.image && <button type="button" title={compact ? '局部修改' : undefined} onClick={() => onEditImage(assetId, 'mask')}><Icon name="brush" size={16} /><span>局部修改</span></button>}
+      {features.image && <button type="button" title={compact ? '调整角度' : undefined} onClick={() => onEditImage(assetId, 'angle')}><Icon name="rotate-3d" size={16} /><span>调整角度</span></button>}
+      <button type="button" title={compact ? '裁剪' : undefined} onClick={() => onEditImage(assetId, 'crop')}><Icon name="crop" size={16} /><span>裁剪</span></button>
+      {features.upscale && <button type="button" title={compact ? '放大' : undefined} onClick={() => onUpscaleImage(assetId)}><Icon name="maximize-2" size={16} /><span>放大</span></button>}
     </div>
   )
 }

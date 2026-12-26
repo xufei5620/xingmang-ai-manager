@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
@@ -183,6 +183,11 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
     else if (tool === 'extend') onSubmit({ tool, prompt: text, sides })
     else if (tool === 'angle') onSubmit({ tool, ...angle })
   }
+  // 窗口矮时结果在下面，有了新动静就滚到眼前，客户不会以为没反应又点一次。
+  const news = outputs.map(({ id, status }) => `${id} ${status}`).join()
+  useEffect(() => {
+    if (news) side.current?.querySelector('.canvas-edit-result')?.scrollIntoView({ block: 'nearest' })
+  }, [news])
   const waiting = outputs.filter(({ status }) => status === 'running' || status === 'queued').length
   const incomplete = (tool === 'mask' && (strokes.length === 0 || !prompt.trim())) || (tool === 'background' && !prompt.trim() && !backgroundId) || (tool === 'extend' && sides.length === 0)
 
