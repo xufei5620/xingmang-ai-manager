@@ -57,6 +57,44 @@ describe('web reader', () => {
     expect(asked.some((url) => url.includes('evil'))).toBe(false)
   })
 
+  it('still reads the page when robots.txt never answers', async () => {
+    const timers: AbortController[] = []
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const timer = new AbortController()
+      timers.push(timer)
+      return timer.signal
+    })
+    try {
+      const web = createWebReader({
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        async send(url) {
+          if (url.pathname !== '/robots.txt') return html(`<title>公开</title><p>${words}</p>`)
+          for (const timer of timers) timer.abort(new Error('到时间了'))
+          throw new Error('到时间了')
+        },
+      })
+      expect((await web.readPage('example.com', 500, signal)).title).toBe('公开')
+    } finally {
+      timeout.mockRestore()
+    }
+  })
+
+  it('checks robots.txt again wherever a redirect leads', async () => {
+    const robots: WebAnswer = { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from('User-agent: *\nDisallow: /private') }
+    const { web, asked } = setup({
+      'https://example.com/robots.txt': robots,
+      'https://www.example.com/robots.txt': robots,
+      'https://example.com/public': { status: 302, headers: { location: '/private' }, body: Buffer.alloc(0) },
+      'https://example.com/other': { status: 302, headers: { location: 'https://www.example.com/private' }, body: Buffer.alloc(0) },
+      'https://example.com/moved': { status: 302, headers: { location: '/open' }, body: Buffer.alloc(0) },
+      'https://example.com/open': html(`<title>公开</title><p>${words}</p>`),
+    })
+    await expect(web.readPage('example.com/public', 500, signal)).rejects.toThrow('无法读取 example.com')
+    await expect(web.readPage('example.com/other', 500, signal)).rejects.toThrow('无法读取 example.com')
+    expect(asked.filter((url) => url.endsWith('/private'))).toEqual([])
+    expect((await web.readPage('example.com/moved', 500, signal)).title).toBe('公开')
+  })
+
   it('reads article links when there is no feed, and respects robots.txt', async () => {
     const { web, asked } = setup({
       'https://example.com/robots.txt': { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from('User-agent: *\nDisallow: /private') },

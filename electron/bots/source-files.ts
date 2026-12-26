@@ -7,7 +7,7 @@ import { BotStepError } from './bot-errors'
 import { COMPANION_LIMITS, type CompanionSourceFile } from './contract'
 import { FormulaResultMissingError, readWordText, readWorkbook } from './office-files'
 import { buildTable, parseDelimited, tableLimits, TableLimitError, type DataTable } from './tables'
-import { isPlainFileName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
+import { isPlainFileName, readHiddenNames, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
 
 export const sourceLimits = { fileBytes: 10 * 1024 * 1024, totalBytes: 30 * 1024 * 1024, listed: 200, textLength: 80_000, tableLetters: 5 * 1024 * 1024 } as const
 
@@ -38,7 +38,8 @@ export async function listSourceFiles(folder: string, context: FolderGuardContex
     if (error instanceof DirectoryEntryLimitError) throw new BotStepError('folder-not-allowed', '读取文件夹', '文件夹里的文件太多，请选择小一些的文件夹')
     throw new BotStepError('folder-unavailable', '读取文件夹', '无法读取这个文件夹')
   }
-  const files = await Promise.all(entries.filter((entry) => entry.isFile() && isPlainFileName(entry.name) && !entry.name.startsWith('.') && !entry.name.startsWith('~$')).map(async ({ name }): Promise<CompanionSourceFile | null> => {
+  const hidden = await readHiddenNames(resolved, context)
+  const files = await Promise.all(entries.filter((entry) => entry.isFile() && !hidden.has(entry.name) && isPlainFileName(entry.name) && !entry.name.startsWith('.') && !entry.name.startsWith('~$')).map(async ({ name }): Promise<CompanionSourceFile | null> => {
     const stats = await fs.promises.lstat(path.join(resolved, name)).catch(() => null)
     if (!stats?.isFile() || stats.nlink !== 1) return null
     return { fileId: sourceFileId(name), name, sizeBytes: stats.size, selected: selected.has(name), unsupportedReason: describeUnsupported(path.extname(name).toLowerCase(), stats.size) }
