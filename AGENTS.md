@@ -123,6 +123,8 @@ Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ig
 
 *已登记的例外*：明文跨 IPC 只走这几条专用通道，全都在 `ipc-channel-policy.ts` 里标了成功不记日志（同 I13）：`config:reveal-api-key`；`account:reveal-key`（复制账号密钥时取一次明文）；`account:reset-password` 的返回值（服务端生成的新密码）与 `account:copy-reset-password` 的入参；`config:check-deepseek-key` 的入参（Codex「DeepSeek 开放平台」来源验证客户自带的 DeepSeek 密钥，主进程只拿它去问 DeepSeek 的 `/models`，见 `docs/CODEX-ACCOUNT-CONFIG.md`）；「记住密码」的 `account:get-remembered-login` / `account:set-remembered-login`——这一对是**有意的产品取舍**（勾了就要看见填好的登录框，渲染层没别的途径拿到它），落盘由 `account-credential-store.ts` 以 `safeStorage` 加密。**只能是专用通道**，明文永不许搭普通查询（登录态快照、账号资料、诊断导出）的便车；新增一条要在这里登记。
 
+*另一条，在 1.0 界面桥上*（yoyo 2026-12-27 同意）：每日邮件的 `mail.connectMailbox`，入参里有客户填的邮箱授权码（`electron/ui-bridge/domains/mail.ts`，标了 `log: 'secret'`，成功失败都不记入参）。它**只进不出**：契约里没有任何返回值带它，要重新连接只能由客户再填一次。落盘由 `mail-store.ts` 跟汇报一起以 `safeStorage` 加密；系统不能加密时只留在内存，退出就没了。断开邮箱时一起删。
+
 **I4. 所有 `ipcMain.handle` 必须经 `registerTrustedHandler`。**
 主窗口业务通道（`ipc.ts`）与 1.0 新界面隔离桥（`ui-bridge/register.ts`）共用 `ipc/trusted-handler.ts`（`createTrustedIpcRegistrar` / `registerTrustedHandler`），统一做 sender URL 校验、账号隔离、结构化日志与 dispose 注册。**两处例外，都只服务一个窗口、且校验比它更窄**：`canvas-host:*` 由 `canvas-window.ts` 的 `registerCanvasHandler` 注册（`assertTrustedCanvasSender` 只放行画布窗口自身的 sender，主窗口调会被拒）；`xingmang-platform:*` 由 `platform/ipc.ts` 的 `registerPlatformHandlers` 注册（`assertPlatformOwner` 只放行主窗口主框架）。两者都要自己补齐日志这一半：platform 侧走 `registerPlatformHandlers` 的 `log` 回调，由 `platform/runtime-log-bridge.ts` 接到 `runtimeLog`（handler 比 `RuntimeLogStore` 先注册，中间这段缓冲后补发）。新通道不许效仿，除非同样只服务一个隔离窗口。
 
