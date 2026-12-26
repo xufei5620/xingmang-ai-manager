@@ -60,6 +60,14 @@ describe('teamwork page session', () => {
     expect(f.session.getState().snapshot?.revision).toBe(2)
   })
 
+  it('does not claim nothing happened when the reply is lost, and reads the newest state first', async () => {
+    let revision = 2
+    const f = await fixture({ getByConversation: async () => ({ ok: true, data: snapshot(revision) }) })
+    expect(await f.session.act('resume', async () => { revision = 5; throw new Error('gone') })).toBe(false)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith('未能确认是否已完成，请以页面显示为准')
+    expect(f.session.getState().snapshot?.revision).toBe(5)
+  })
+
   it('undoes exactly what was chosen from the list on screen', async () => {
     const executeRollback = vi.fn(async (_input: unknown) => ({ ok: true, data: { snapshot: { taskId: 't' }, customerNotice: '已撤销 1 项修改' } }))
     const f = await fixture({}, {
