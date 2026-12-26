@@ -1,0 +1,205 @@
+import type { UiAccountLease } from '../../ui-bridge/core/common'
+import type { UiBridgeConnection } from '../../ui-bridge/registrar'
+import * as definitionRegistry from '../../ui-bridge/domains/registry'
+import { registerUiDomainHandlers, type UiDomainDefinitions } from '../../ui-bridge/domains/register'
+import * as factoryRegistry from './registry'
+import type {
+  UiDomainActiveWork,
+  UiDomainEnvironment,
+  UiDomainFactories,
+  UiDomainHostParts,
+  UiDomainRuntime,
+} from './types'
+
+/** 比账号服务自己的 30 秒短得多：一个领域收不了尾，不该让换账号报超时。 */
+const QUIESCE_TIMEOUT_MS = 10_000
+/** 跟退出前其余收尾用的是同一段时间。 */
+const QUIT_TIMEOUT_MS = 2_000
+
+type AnyRuntime = UiDomainRuntime<object>
+type AnyFactory = (environment: UiDomainEnvironment) => AnyRuntime | null
+
+export interface UiDomainsHostOptions extends UiDomainHostParts, Pick<UiBridgeConnection, 'urlPolicy' | 'isRendererReleased' | 'ipcMain'> {
+  /** 只给用例换成示例领域。 */
+  readonly definitions?: UiDomainDefinitions
+  readonly factories?: Readonly<Record<string, AnyFactory>>
+  readonly quiesceTimeoutMs?: number
+}
+
+export interface UiDomainsHost {
+  /** 换账号一开始就叫：在做的活从这一刻起都不算当前账号的了。 */
+  beginQuiesce(): void
+  /** 等各领域停下来，最多 10 秒。 */
+  quiesced(): Promise<void>
+  onAccountChanged(): void
+  onTransitionSettled(): void
+  onOnline(): void
+  onResumed(): void
+  onRendererReleased(): void
+  activeWork(): readonly UiDomainActiveWork[]
+  prepareToQuit(): Promise<void>
+  dispose(): void
+}
+
+// 编译时核对：主进程这边登记的每一个，都要在总表里有、服务也对得上。
+const shippedFactories = factoryRegistry satisfies UiDomainFactories
+
+function isSameUser(left: UiAccountLease | null, right: UiAccountLease | null): boolean {
+  if (!left || !right) return left === right
+  return left.siteId === right.siteId && left.userId === right.userId
+}
+
+export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHost {
+  const definitions = options.definitions ?? (definitionRegistry as UiDomainDefinitions)
+  const factories = options.factories ?? (shippedFactories as Readonly<Record<string, AnyFactory>>)
+  const { runtimeLog, readAccountLease } = options
+  const runtimes = new Map<string, AnyRuntime>()
+  let transitioning = false
+  let disposed = false
+  let previousLease = readAccountLease()
+  // 换没换人看这个，不看登录代次：密码输错、同一个人重新登录也会让代次加一，那时做完的活还是他的。
+  let personEpoch = 0
+  let quiescing: Promise<void> = Promise.resolve()
+
+  const environment: UiDomainEnvironment = {
+    userDataDirectory: options.userDataDirectory,
+    platform: options.platform,
+    runtimeLog,
+    accountWork: options.accountWork,
+    accountSessionReady: options.accountSessionReady,
+    readAccountLease,
+    mainWindow: options.mainWindow,
+    showMainWindow: options.showMainWindow,
+    systemService: options.systemService,
+    accountClient: options.accountClient,
+    billing: options.billing,
+    hostOptions: options.hostOptions,
+    authorizeAccountRequest: options.authorizeAccountRequest,
+    currentBusiness: options.currentBusiness,
+    notify: options.notify,
+    notifyCustomer: options.notifyCustomer,
+    sessionFetch: options.sessionFetch,
+    routedRelayFetch: options.routedRelayFetch,
+    captureAccount() {
+      const captured = transitioning || disposed ? null : readAccountLease()
+      if (!captured) return null
+      const epoch = personEpoch
+      function isCurrent(): boolean {
+        return !transitioning && !disposed && epoch === personEpoch && isSameUser(readAccountLease(), captured)
+      }
+      return {
+        get lease() {
+          return (isCurrent() ? readAccountLease() : null) ?? captured!
+        },
+        isCurrent,
+      }
+    },
+  }
+
+  function noteFailure(id: string, step: string, error: unknown): void {
+    runtimeLog.exception('main', 'ui-domain.failed', error, { domain: id, step })
+  }
+
+  // 一个领域出错只影响它自己：别的照建，照样能换账号、能退出。
+  for (const [id, factory] of Object.entries(factories)) {
+    if (!Object.hasOwn(definitions, id)) throw new Error(`领域 ${id} 没有登记到 ui-bridge/domains/registry.ts`)
+    try {
+      const runtime = factory(environment)
+      if (runtime) runtimes.set(id, runtime)
+    } catch (error) {
+      noteFailure(id, 'create', error)
+    }
+  }
+
+  function forEachRuntime(step: string, run: (runtime: AnyRuntime) => void): void {
+    for (const [id, runtime] of runtimes) {
+      try {
+        run(runtime)
+      } catch (error) {
+        noteFailure(id, step, error)
+      }
+    }
+  }
+
+  async function settleAll(
+    step: string,
+    timeoutMs: number,
+    run: (runtime: AnyRuntime) => void | Promise<void>,
+  ): Promise<void> {
+    const waiting = new Set(runtimes.keys())
+    const all = Promise.all([...runtimes].map(async ([id, runtime]) => {
+      try {
+        await run(runtime)
+      } catch (error) {
+        noteFailure(id, step, error)
+      } finally {
+        waiting.delete(id)
+      }
+    }))
+    let timer: NodeJS.Timeout | undefined
+    await Promise.race([all, new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs) })])
+    clearTimeout(timer)
+    if (waiting.size > 0) {
+      runtimeLog.log('warn', 'main', 'ui-domain.slow', '有领域没在期限内停下，不再等', { step, domains: [...waiting].join(', ') })
+    }
+  }
+
+  const unregister = registerUiDomainHandlers({
+    mainWindow: options.mainWindow,
+    isRendererReleased: options.isRendererReleased,
+    urlPolicy: options.urlPolicy,
+    runtimeLog,
+    accountWork: options.accountWork,
+    accountSessionReady: options.accountSessionReady,
+    ipcMain: options.ipcMain,
+    definitions,
+    services: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime.service as Readonly<Record<string, unknown>>])),
+    readAccountLease,
+  })
+
+  return {
+    beginQuiesce() {
+      if (disposed) return
+      transitioning = true
+      quiescing = settleAll('quiesce', options.quiesceTimeoutMs ?? QUIESCE_TIMEOUT_MS, (runtime) => runtime.quiesce?.())
+    },
+    quiesced: () => quiescing,
+    onAccountChanged() {
+      if (disposed) return
+      const lease = readAccountLease()
+      const previous = previousLease
+      previousLease = lease
+      const change = { lease, previous, userChanged: !isSameUser(lease, previous) }
+      if (change.userChanged) personEpoch += 1
+      forEachRuntime('account-changed', (runtime) => runtime.accountChanged?.(change))
+    },
+    onTransitionSettled() {
+      if (disposed) return
+      transitioning = false
+      forEachRuntime('transition-settled', (runtime) => runtime.transitionSettled?.())
+    },
+    onOnline() {
+      if (!disposed) forEachRuntime('online', (runtime) => runtime.online?.())
+    },
+    onResumed() {
+      if (!disposed) forEachRuntime('resumed', (runtime) => runtime.resumed?.())
+    },
+    onRendererReleased() {
+      if (!disposed) forEachRuntime('renderer-released', (runtime) => runtime.rendererReleased?.())
+    },
+    activeWork() {
+      const work: UiDomainActiveWork[] = []
+      if (!disposed) forEachRuntime('active-work', (runtime) => {
+        work.push(...(runtime.activeWork?.() ?? []).filter(({ count }) => count > 0))
+      })
+      return work
+    },
+    prepareToQuit: () => (disposed ? Promise.resolve() : settleAll('prepare-to-quit', QUIT_TIMEOUT_MS, (runtime) => runtime.prepareToQuit?.())),
+    dispose() {
+      if (disposed) return
+      disposed = true
+      unregister()
+      forEachRuntime('dispose', (runtime) => runtime.dispose?.())
+    },
+  }
+}
