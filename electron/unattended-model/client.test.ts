@@ -127,6 +127,43 @@ describe('unattended model client', () => {
     await expect(gateway.client.complete(request())).rejects.toMatchObject({ kind: 'unknown' })
   })
 
+  it.each([[403, '该令牌无权访问模型 y'], [503, '当前分组 x 下对于模型 y 无可用渠道']] as const)('calls the model unavailable on HTTP %d and reads the list again next time', async (status, message) => {
+    const { client, fetch, listModels } = setup(async () => new Response(JSON.stringify({ error: { message } }), { status, headers: { 'content-type': 'application/json' } }))
+    await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason: 'unavailable' })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    const read = listModels.mock.calls.length
+    await client.listOptions()
+    expect(listModels.mock.calls.length).toBeGreaterThan(read)
+  })
+
+  it('does not blame the model for a protection page', async () => {
+    const { client } = setup(async () => new Response('<html>Just a moment...</html>', { status: 403, headers: { 'content-type': 'text/html' } }))
+    await expect(client.complete(request())).rejects.toMatchObject({ reason: 'other' })
+  })
+
+  it('does not blame the model for a key that is renewed on the next request', async () => {
+    const { client } = setup(async () => new Response('{"error":{"message":"无效的令牌"}}', { status: 401, headers: { 'content-type': 'application/json' } }))
+    await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason: 'other' })
+  })
+
+  it('waits three minutes for the first sign of an answer, then calls the outcome unknown', async () => {
+    vi.useFakeTimers()
+    try {
+      const { client, fetch } = setup((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      }))
+      const settled = vi.fn()
+      const outcome = client.complete(request()).catch((error: unknown) => { settled(); return error })
+      await vi.advanceTimersByTimeAsync(179_000)
+      expect(settled).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(await outcome).toMatchObject({ kind: 'unknown', reason: 'other' })
+      expect(fetch).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('refuses a family the account cannot use', async () => {
     const { client, fetch } = setup(async () => sse('好'))
     await expect(client.complete(request({ family: 'gemini' }))).rejects.toMatchObject({ kind: 'not-sent', reason: 'unavailable' })
