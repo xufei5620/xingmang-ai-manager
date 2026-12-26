@@ -149,7 +149,8 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
 
   function drawCard(member: GroupChatMemberView, layout: VersionCardLayout) {
     const version = currentVersionOf(member)
-    const reply = member.versions.at(-1)?.request && member.answer !== closedReply ? member.answer ?? undefined : undefined
+    // 接着问了一句、没动文件的，不会多出一版，所以不看版本，有话就显示。
+    const reply = member.answer !== null && member.answer !== closedReply ? member.answer : undefined
     return (
       <VersionCard
         key={member.providerId}
@@ -172,7 +173,11 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
         onOpenFile={(path) => version && props.onOpenVersionFile(groupId, version, path)}
         onStop={() => props.onStop(groupId, member.providerId)}
         onResume={() => props.onResume(groupId, member.providerId)}
-        onShowRequest={() => setPromptId(member.providerId)}
+        onShowRequest={() => {
+          // 要答的那张卡片在下面，全屏时被盖着点不到，先退出来。
+          onZoom(null)
+          setPromptId(member.providerId)
+        }}
         onCopy={props.onCopy}
       />
     )
@@ -208,7 +213,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
         )}
       <div className="group-chat-footer" inert={covered}>
         {prompt
-          ? <MemberPrompt key={`${prompt.member.providerId}/${prompt.member.pendingRequest?.requestId}`} prompt={prompt} busy={props.busy} onRespond={(response) => props.onRespond(groupId, prompt.member.providerId, response)} onStop={() => props.onStop(groupId, prompt.member.providerId)} />
+          ? <MemberPrompt key={`${prompt.member.providerId}/${prompt.member.pendingRequest?.requestId}`} prompt={prompt} busy={props.busy} onRespond={(response) => props.onRespond(groupId, prompt.member.providerId, response)} onStop={() => props.onStop(groupId, prompt.member.providerId)} onOpenLink={props.onOpenLink} onCopy={props.onCopy} />
           : (
             <FollowUpComposer
               openFeatures={props.openFeatures}

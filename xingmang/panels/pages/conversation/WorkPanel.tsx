@@ -17,6 +17,9 @@ interface WorkPanelProps extends Pick<FileChangesProps, 'diffs' | 'isSystemOpena
   activeTurnId?: string
   questionsByTurn: ReadonlyMap<string, ReadonlyArray<QuestionLogEntry>>
   actions: TranscriptActions
+  /** 更早的内容读到哪一步。都读完了不给。 */
+  earlier?: 'idle' | 'loading' | 'failed'
+  onLoadEarlier(): void
 }
 
 const tabs: ReadonlyArray<SegmentedOption<PanelTab>> = [{ value: 'files', label: '文件' }, { value: 'process', label: '过程' }]
@@ -46,7 +49,7 @@ function TurnSteps({ turnId, messages, active, questions, actions }: TurnProcess
 const TurnProcess = memo(TurnSteps, (previous, next) => previous.turnId === next.turnId && previous.active === next.active && previous.questions === next.questions && previous.actions === next.actions && sameMessages(previous.messages, next.messages))
 
 /** 对话右边那一块：整段对话改过的文件，和每一轮做了什么。 */
-export function WorkPanel({ turns, changes, activeTurnId, questionsByTurn, actions, ...rest }: WorkPanelProps) {
+export function WorkPanel({ turns, changes, activeTurnId, questionsByTurn, actions, earlier, onLoadEarlier, ...rest }: WorkPanelProps) {
   const [tab, setTab] = useState<PanelTab>('files')
   return (
     <aside className="conversation-panel" aria-label="文件和过程">
@@ -61,6 +64,7 @@ export function WorkPanel({ turns, changes, activeTurnId, questionsByTurn, actio
             {tab === 'files'
               ? <>{changes.items.map((item) => <ChangeRow key={item.changeId} item={item} {...rest} {...actions} />)}{!changes.complete && <div className="conversation-file note">可能还有其他改动</div>}</>
               : turns.map(({ turnId, messages }) => <TurnProcess key={turnId} turnId={turnId} messages={messages} active={turnId === activeTurnId} questions={questionsByTurn.get(turnId)} actions={actions} />)}
+            {earlier && <div className="conversation-file note" role="status"><span>{earlier === 'loading' ? '正在读取较早的内容' : earlier === 'failed' ? '较早的内容读取失败' : '较早的内容未显示'}</span><span className="xm-spacer" />{earlier !== 'loading' && <Button small onClick={onLoadEarlier}>{earlier === 'failed' ? '重新读取' : '读取'}</Button>}</div>}
           </div>
         </ScrollArea>
       </div>

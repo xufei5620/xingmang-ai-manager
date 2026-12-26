@@ -12,7 +12,7 @@ const actions: GroupChatActions = {
   onNew: doNothing, onOpenGroup: doNothing, onDraftChange: doNothing, onBrowseFolder: doNothing, onUpload: doNothing, onStart: doNothing,
   onCancelStart: doNothing, onFollowUpDraftChange: doNothing, onFollowUp: doNothing, onResume: doNothing, onStop: doNothing, onRespond: doNothing, onSelectVersion: doNothing,
   onPreviewAdoption: doNothing, onBrowseDestination: doNothing, onAdopt: doNothing, onUndo: doNothing, onRequestDelete: doNothing, onDelete: doNothing,
-  onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onVoice: doNothing,
+  onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
 }
 
 function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0): string {
@@ -82,6 +82,19 @@ describe('GroupChatPage', () => {
 
   it('offers the newer version of the member that was adopted earlier', () => {
     expect(card(draw(groupChatUndrawnFixtures.newVersion), 'Codex')).toContain('采用新版本')
+  })
+
+  it('shows what an adopted member answered even when no new version came of it', () => {
+    const [group, ...others] = groupChatFixtures.adopted.groups
+    const answered = { ...group, members: group.members.map((member) => member.providerId === 'codex' ? { ...member, answer: '营业时间写在页面最下面。' } : member) }
+    const html = card(draw({ ...groupChatFixtures.adopted, groups: [answered, ...others] }), 'Codex')
+    expect(html).toContain('营业时间写在页面最下面。')
+  })
+
+  it('shows what the plan says before offering to carry it out', () => {
+    const html = draw(groupChatUndrawnFixtures.planned)
+    expect(html).toContain('先做首页，再做价目表')
+    expect(html.indexOf('先做首页')).toBeLessThan(html.indexOf('开始执行'))
   })
 
   it('shows a words-only reply to copy and other results as a file list', () => {

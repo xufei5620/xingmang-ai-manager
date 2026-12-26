@@ -1,10 +1,11 @@
 import type { ChatInteractiveResponseInput } from '../../../core/chat-contract'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ApprovalCard, PlanCard } from '../conversation/ApprovalCard'
+import { Markdown, type MarkdownActions } from '../conversation/Markdown'
 import { QuestionCard } from '../conversation/QuestionCard'
 import { logoOf, type PendingPrompt } from './group-chat-state'
 
-interface MemberPromptProps {
+interface MemberPromptProps extends MarkdownActions {
   prompt: PendingPrompt
   busy?: boolean
   onRespond(response: ChatInteractiveResponseInput): void
@@ -12,7 +13,7 @@ interface MemberPromptProps {
 }
 
 /** 几家同时在问时一次处理一个。换了一家或者换了一条要换 key，防误点的半秒才会重新算。 */
-export function MemberPrompt({ prompt: { member, position, total }, busy, onRespond, onStop }: MemberPromptProps) {
+export function MemberPrompt({ prompt: { member, position, total }, busy, onRespond, onStop, onOpenLink, onCopy }: MemberPromptProps) {
   const { pendingRequest: request, displayName, providerId } = member
   if (!request) return null
   const logo = logoOf(providerId)
@@ -33,12 +34,16 @@ export function MemberPrompt({ prompt: { member, position, total }, busy, onResp
         />
       )}
       {request.kind === 'plan' && (
-        <PlanCard
-          busy={busy}
-          onStop={onStop}
-          onRefine={() => onRespond({ kind: 'plan', conversationId, requestId, decision: 'continue-refining' })}
-          onExecute={() => onRespond({ kind: 'plan', conversationId, requestId, decision: 'start-execution' })}
-        />
+        <>
+          {/* 群聊里没有一条条的对话，计划写了什么只能放在这里看。 */}
+          <div className="group-chat-plan" tabIndex={0} role="group" aria-label="计划内容"><Markdown text={request.planMarkdown} onOpenLink={onOpenLink} onCopy={onCopy} /></div>
+          <PlanCard
+            busy={busy}
+            onStop={onStop}
+            onRefine={() => onRespond({ kind: 'plan', conversationId, requestId, decision: 'continue-refining' })}
+            onExecute={() => onRespond({ kind: 'plan', conversationId, requestId, decision: 'start-execution' })}
+          />
+        </>
       )}
       {request.kind === 'question' && (
         <QuestionCard

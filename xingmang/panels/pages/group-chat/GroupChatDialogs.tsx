@@ -69,6 +69,7 @@ export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onA
   const listId = useId()
   const logo = logoOf(providerId)
   const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
+  // 没有要写的也能采用：记下选的是哪一家，接着改才改它的。
   const nothing = added.length + modified.length === 0 && !asking
   const adopt = () => onAdopt({
     previewId: preview.previewId,
@@ -115,7 +116,7 @@ export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onA
       )}
       <div className="group-chat-dialog-actions">
         <Button data-autofocus onClick={onClose}>取消</Button>
-        <Button variant="primary" disabled={busy || nothing} onClick={adopt}>写入</Button>
+        <Button variant="primary" disabled={busy} onClick={adopt}>{nothing ? '采用' : '写入'}</Button>
       </div>
     </Dialog>
   )

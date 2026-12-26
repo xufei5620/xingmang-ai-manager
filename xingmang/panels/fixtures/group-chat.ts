@@ -150,6 +150,8 @@ function deletionRequest(requestId: string, file: string, second: number): ChatI
   }
 }
 
+const planRequest: ChatInteractiveRequest = { kind: 'plan', requestId: 'plan', conversationId: 'group-plan', turnId: 'turn-plan', sessionRevision: 1, planMarkdown: '### 计划\n\n1. 先做首页，再做价目表\n2. 换成深红色', createdAt: '2026-12-26T02:00:00.000Z' }
+
 function version(number: number, request: string | null = null): GroupChatVersionView {
   return { number, request, createdAt: '2026-12-26T02:00:00.000Z', added: 7, modified: 2, deleted: 0 }
 }
@@ -157,6 +159,8 @@ function version(number: number, request: string | null = null): GroupChatVersio
 /** 界面稿没画、照规矩补的几种状况。只给用例和比对时临时看，不进示例清单。 */
 export const groupChatUndrawnFixtures = {
   awaiting: showing(flowerShop([awaiting('dsh', deletionRequest('one', '旧首页.html', 1)), awaiting('codex', deletionRequest('two', '价目表.xlsx', 2)), working('claude', '正在排版')])),
+  /** 已经有一版，又在等客户看计划。 */
+  planned: showing(flowerShop([createMockGroupChatMember('codex', { state: 'awaiting', answer: null, pendingRequest: planRequest }), ...ready('dsh', 'claude')])),
   unrestored: showing(flowerShop(doneMembers, { unrestoredFiles: ['index.html', '价目表.xlsx', '门头.jpg'] })),
   undoBlocked: showing(chosen, { dialog: { kind: 'undo', groupId: flowerId, restored: 5, kept: ['订花.html'], blocked: ['价目表.xlsx'] } }),
   newVersion: showing(flowerShop([createMockGroupChatMember('codex', { versions: [version(1), version(2, '标题换成深红')], currentVersion: 2, answer: '已将标题换成深红色。' }), ...ready('dsh', 'claude')], { adoption: adopted('codex') })),

@@ -159,6 +159,7 @@
 .group-chat-tuning button:is(:hover, [aria-expanded='true']) { background: var(--fill); }
 .group-chat-prompt { container: conversation / inline-size; }
 .group-chat-prompt-owner { display: flex; align-items: center; gap: 8px; padding: 0 8px 8px; font-size: 14px; }
+.group-chat-plan { max-height: min(300px, 32vh); overflow: hidden auto; overscroll-behavior: contain; margin-bottom: 8px; padding: 14px 18px; border-radius: 16px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
 .group-chat-prompt-owner small { font-size: 13px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 
 /* 准备文件 */

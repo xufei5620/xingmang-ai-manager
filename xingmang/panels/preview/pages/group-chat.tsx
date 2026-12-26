@@ -72,6 +72,7 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
       onOpenFolder={context.notYet}
       onOpenProjectFile={context.notYet}
       onOpenVersionFile={context.notYet}
+      onOpenLink={context.notYet}
       onCopy={() => context.notify({ text: '已复制' })}
       onVoice={context.notYet}
     />

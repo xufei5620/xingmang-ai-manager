@@ -54,6 +54,39 @@ export default function register({ check, open }) {
     assert.equal(await page.locator('.group-chat-card.featured').count(), 0)
   })
 
+  check('a request can be answered after opening it from the enlarged version', async (page) => {
+    await openGroupChat('5已完成')
+    // 界面稿没画“已有一版又在等确认”，把示例换成它，再切一次对话让页面重画。
+    await page.evaluate(async () => {
+      const { groupChatFixtures, groupChatUndrawnFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+      groupChatFixtures.done.groups[0] = groupChatUndrawnFixtures.planned.groups[0]
+    })
+    await page.getByRole('button', { name: '市集海报', exact: true }).click()
+    await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+    await page.getByRole('button', { name: '展开 花店官网', exact: true }).click()
+    await page.getByTitle('查看 Codex', { exact: true }).first().click()
+    const zoomed = page.locator('.group-chat-card.zoomed')
+    await zoomed.getByTitle('查看请求', { exact: true }).click()
+    await zoomed.waitFor({ state: 'detached' })
+    await page.getByText('先做首页，再做价目表').waitFor()
+    await page.setViewportSize({ width: 960, height: 560 })
+    // 真点一下，被盖着或者掉到窗口外面都会在这里红。
+    await page.getByRole('button', { name: '继续完善', exact: true }).click({ timeout: 3000 })
+  })
+
+  check('a version the project already matches can still be chosen', async (page) => {
+    await openGroupChat('5已完成')
+    await page.evaluate(async () => {
+      const { mockGroupChatAdoptionPreview } = await import('/xingmang/core/mocks/group-chat-mock.ts')
+      Object.assign(mockGroupChatAdoptionPreview, { added: [], modified: [], conflicts: [], deletions: [] })
+    })
+    await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByText('项目中的文件与此版本一致').waitFor()
+    await dialog.getByRole('button', { name: '采用', exact: true }).click({ timeout: 3000 })
+    await page.locator('.group-chat-card.featured').waitFor()
+  })
+
   check('deleting a group says how much goes away and which versions were never adopted', async (page) => {
     await openGroupChat('6已采用')
     await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()

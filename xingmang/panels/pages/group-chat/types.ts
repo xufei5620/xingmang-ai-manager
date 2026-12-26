@@ -99,6 +99,8 @@ export interface GroupChatActions {
   onOpenProjectFile(relativePath: string): void
   onOpenVersionFile(groupId: string, version: GroupChatVersionRef, relativePath: string): void
   onCopy(text: string): void
+  /** 计划里的网址，只会是 http 和 https。 */
+  onOpenLink(url: string): void
   onVoice(groupId: string | null): void
 }
 
