@@ -1,0 +1,99 @@
+import { useRef, useState, type FormEvent } from 'react'
+import { PageHeader } from '../../app/PageHeader'
+import { classNames } from '../../ui/class-names'
+import { Button } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { Popover, PopoverCard } from '../../ui/Popover'
+import { ScrollArea } from '../../ui/ScrollArea'
+import { findTool } from './code-view'
+import { CodeLayout, type CodeFrameProps } from './CodeColumn'
+import { ToolMark } from './ToolMark'
+import { FolderPicker } from './ToolsPage'
+import type { CodeTask, CodeTool, CodeToolId } from './types'
+
+export interface TasksPageProps extends CodeFrameProps {
+  tasks: ReadonlyArray<CodeTask>
+  projectId?: string
+  onProjectChange(projectId: string): void
+  onAddFolder(): void
+  onAddTask(title: string): void
+  onDoneChange(taskId: string, done: boolean): void
+  /** 只是打开一段新对话、把任务写进输入框，发不发由客户定。 */
+  onAssign(taskId: string, toolId: CodeToolId): void
+  onOpenTask(taskId: string): void
+}
+
+const groups = [{ state: 'running', title: '进行中' }, { state: 'todo', title: '待处理' }, { state: 'done', title: '已完成' }] as const
+
+function AssignButton({ task, tools, onAssign }: { task: CodeTask; tools: ReadonlyArray<CodeTool>; onAssign(toolId: CodeToolId): void }) {
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  return (
+    <>
+      <button ref={anchor} type="button" className="xm-button code-assign" aria-label={`指派：${task.title}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>指派<Icon name="chevron-down" size={15} /></button>
+      {open && (
+        <Popover compact anchor={anchor} width={240} label="指派" onClose={() => setOpen(false)}>
+          <PopoverCard>
+            {tools.map(({ id, fullName, logo, installed }) => <button key={id} type="button" role="menuitem" className="xm-menu-row" disabled={!installed} onClick={() => { setOpen(false); onAssign(id) }}><ToolMark logo={logo} size={26} /><span className="xm-spacer xm-nowrap">{fullName}</span>{!installed && <span className="xm-menu-hint">未安装</span>}</button>)}
+          </PopoverCard>
+        </Popover>
+      )}
+    </>
+  )
+}
+
+/** 记下来，交给一个 AI 做，做完划掉。 */
+export function TasksPage(props: TasksPageProps) {
+  const { tasks, tools } = props
+  const [text, setText] = useState('')
+  const input = useRef<HTMLInputElement>(null)
+
+  function add(event: FormEvent) {
+    event.preventDefault()
+    const title = text.trim()
+    if (title) {
+      props.onAddTask(title)
+      setText('')
+    }
+    input.current?.focus()
+  }
+
+  return (
+    <CodeLayout {...props} section="tasks" projectId={undefined}>
+      <PageHeader title="任务清单" />
+      <div className="code-page"><ScrollArea><div className="code-running">
+        <form className="code-task-form" onSubmit={add}>
+          <Icon name="plus" size={19} />
+          <input ref={input} value={text} maxLength={200} placeholder="输入任务" aria-label="输入任务" onChange={(event) => setText(event.target.value)} />
+          <FolderPicker projects={props.projects} projectId={props.projectId} iconSize={16} onChange={props.onProjectChange} onAddFolder={props.onAddFolder} />
+          <Button type="submit">添加</Button>
+        </form>
+        {groups.map(({ state, title }) => {
+          const members = tasks.filter((task) => task.state === state)
+          if (members.length === 0) return null
+          return (
+            <section key={state}>
+              <h2>{title}</h2>
+              <div className="code-list">
+                {members.map((task) => {
+                  const tool = task.toolId && findTool(tools, task.toolId)
+                  const done = state === 'done'
+                  return (
+                    <div key={task.id} className={classNames('code-task', state)}>
+                      <button type="button" role="checkbox" aria-checked={done} aria-label={task.title} title={done ? '标为未完成' : '标为已完成'} onClick={() => props.onDoneChange(task.id, !done)}>{done && <Icon name="check" size={14} />}</button>
+                      <span className="text"><b>{task.title}</b><small><Icon name={task.projectIcon} size={14} />{task.projectName}{task.source && <span><Icon name="circle-dot" size={14} />{task.source}</span>}</small></span>
+                      {state === 'running' && tool && <span className="tool"><ToolMark logo={tool.logo} size={26} />{tool.name}</span>}
+                      {done && <time>{task.timeLabel}</time>}
+                      {state === 'running' && <Button className="code-assign" onClick={() => props.onOpenTask(task.id)}>查看</Button>}
+                      {state === 'todo' && <AssignButton task={task} tools={tools} onAssign={(toolId) => props.onAssign(task.id, toolId)} />}
+                    </div>
+                  )
+                })}
+              </div>
+            </section>
+          )
+        })}
+      </div></ScrollArea></div>
+    </CodeLayout>
+  )
+}
