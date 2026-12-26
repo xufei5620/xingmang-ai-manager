@@ -9,10 +9,12 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MailEvent } from '../../ui-bridge/core/mail-contract'
 import { createMailRuntime, describeReminder } from './mail'
 
+const system = vi.hoisted(() => ({ canEncrypt: true }))
+
 vi.mock('electron', () => ({
   shell: {},
   safeStorage: {
-    isEncryptionAvailable: () => true,
+    isEncryptionAvailable: () => system.canEncrypt,
     getSelectedStorageBackend: () => 'gnome_libsecret',
     encryptString: (text: string) => Buffer.from(Buffer.from(text).toString('hex')),
     decryptString: (data: Buffer) => Buffer.from(data.toString(), 'hex').toString(),
@@ -71,6 +73,7 @@ async function createFixture() {
 }
 
 afterEach(async () => {
+  system.canEncrypt = true
   for (const directory of directories.splice(0)) await fs.promises.rm(directory, { recursive: true, force: true })
 })
 
@@ -114,6 +117,18 @@ describe('mail runtime', () => {
     expect(fixture.model.calls).toHaveLength(1)
     await fixture.switchTo(null)
     expect(await fixture.runtime.service.getState()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+  })
+
+  it('keeps the mailbox after a mistyped password on a computer that cannot encrypt', async () => {
+    system.canEncrypt = false
+    const fixture = await createFixture()
+    await fixture.connect()
+    await fixture.switchTo(alice)
+    expect(unwrap(await fixture.runtime.service.getState())).toMatchObject({ sessionOnly: true, mailboxes: [{ health: 'ok' }] })
+    await fixture.switchTo(null)
+    await fixture.switchTo(alice)
+    expect(unwrap(await fixture.runtime.service.getState()).mailboxes).toEqual([])
+    expect(fs.readdirSync(fixture.userDataDirectory)).toEqual([])
   })
 
   it('goes on when the same customer renews the sign-in', async () => {

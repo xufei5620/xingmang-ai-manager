@@ -85,7 +85,7 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
 
   return {
     service,
-    quiesce: () => service.switchAccount(null),
+    quiesce: () => service.pause(),
     accountChanged({ lease, userChanged }) {
       // 同一个人续期不停在做的，马上换成新的代次，不然接下来发的事件界面收不到。
       if (!disposed && !userChanged && lease) void service.switchAccount(lease)

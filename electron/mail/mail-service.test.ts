@@ -849,6 +849,40 @@ describe('disconnecting and switching accounts', () => {
     expect((await bench.latest()).status).toBe('result-unknown')
   })
 
+  it('keeps memory-only data for the same person when the switch did not happen', async () => {
+    const bench = await createConnected(2, { disk: { ...createFakeDisk(), isEncrypted: false } })
+    const report = await bench.accept()
+    // 输错了密码：先停下，再回到同一个人。
+    void bench.service.pause()
+    await bench.service.switchAccount({ ...leaseA, sessionRevision: 5 })
+    expect(unwrap(await bench.service.getState())).toMatchObject({ mailboxes: [{ health: 'ok' }], enabled: true, sessionOnly: true })
+    expect(await bench.latest()).toEqual(report)
+    arrive(bench, 9)
+    expect((await bench.runNow()).receivedCount).toBe(3)
+    // 正在等模型时也一样：那一批算结果不明，不自动再发。
+    arrive(bench, 10)
+    bench.model.answer = () => 'hang'
+    unwrap(await bench.service.runNow({ clientRequestId: nextRequestId() }))
+    await bench.until(() => bench.model.calls.length === 3)
+    await bench.service.pause()
+    await bench.service.switchAccount(leaseA)
+    expect(await bench.latest()).toMatchObject({ status: 'result-unknown', receivedCount: 4 })
+    expect(bench.model.calls).toHaveLength(3)
+  })
+
+  it('throws memory-only data away when the person changed or signed out', async () => {
+    for (const next of [leaseB, null]) {
+      const bench = await createConnected(1, { disk: { ...createFakeDisk(), isEncrypted: false } })
+      await bench.accept()
+      await bench.service.pause()
+      await bench.service.switchAccount(next)
+      if (next) expect(unwrap(await bench.service.getState())).toMatchObject({ mailboxes: [], reports: [] })
+      await bench.service.pause()
+      await bench.service.switchAccount(leaseA)
+      expect(unwrap(await bench.service.getState())).toMatchObject({ mailboxes: [], reports: [], enabled: false })
+    }
+  })
+
   it('does not stop when the same person only renewed the login', async () => {
     const bench = await createConnected()
     let finish = (_answer: string) => { /* 等下面换掉。 */ }

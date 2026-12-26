@@ -18,7 +18,7 @@ import { normalizeKeyword, type MailRuleSettings } from './mail-rules'
 import {
   adoptConclusions, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type MailboxOutcome,
 } from './mail-run'
-import { MailStoreError, type MailStore } from './mail-store'
+import { MailStoreError, type MailStore, type StoredMailData } from './mail-store'
 import { normalizeSpace, splitMailParagraphs } from './mail-text'
 import { mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential, resolveMailHost } from './providers'
 
@@ -42,8 +42,13 @@ export interface MailServiceOptions {
 }
 
 export interface MailService extends MailDomainService {
-  /** null 是退出或正在换账号：在做的立即中止，内存清空。同一个人续期只换登录代次，不停在做的。 */
+  /** null 是退出：在做的立即中止，内存清空。同一个人续期只换登录代次，不停在做的。 */
   switchAccount(lease: UiAccountLease | null): Promise<void>
+  /**
+   * 要换账号了，还不知道换不换得成：在做的立即中止。接着一定会再叫一次 `switchAccount`。
+   * 不能加密的电脑上数据只在内存里，先留着；回来的还是同一个人就接着用，换了人、退出了就丢掉。
+   */
+  pause(): Promise<void>
   /** 网络恢复、电脑唤醒：马上核对一遍时间，没收成的再收一次。 */
   wake(): void
   countRunning(): number
@@ -65,6 +70,8 @@ interface Session {
   readonly taskId: string
   readonly controller: AbortController
   readonly store: MailStore
+  /** 没换成账号、又回来的同一个人：接着用留下的这份，不去硬盘读。 */
+  readonly kept: StoredMailData | null
   profile: StoredProfile
   readonly reports: Map<string, StoredReport>
   reminders: readonly StoredReminder[]
@@ -153,6 +160,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   const listeners = new Set<(event: MailEvent) => void>()
   let current: Session | null = null
   let switching: Promise<void> = Promise.resolve()
+  let kept: { readonly ownerKey: string; readonly data: StoredMailData } | null = null
   let isDisposed = false
   let cancelHeartbeat: (() => void) | null = null
 
@@ -324,7 +332,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   async function readStored(session: Session): Promise<void> {
-    const { profile, reports, reminders } = await session.store.load()
+    const { profile, reports, reminders } = session.kept ?? await session.store.load()
     requireCurrent(session)
     session.profile = profile ?? defaultMailProfile
     const connected = new Set(session.profile.mailboxes.map(({ mailboxId }) => mailboxId))
@@ -352,8 +360,9 @@ export function createMailService(options: MailServiceOptions): MailService {
   function openSession(lease: UiAccountLease): void {
     const owner = ownerOfLease(lease)
     const ownerKey = realmOwnerKey(owner)
+    const restored = kept?.ownerKey === ownerKey ? kept.data : null
     const session: Session = {
-      lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session),
+      lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored,
       profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
       mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY,
     }
@@ -362,7 +371,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     startHeartbeat()
   }
 
-  async function closeSession(session: Session): Promise<void> {
+  async function closeSession(session: Session, isPause: boolean): Promise<void> {
     session.isClosing = true
     scheduler.cancel(session.taskId)
     cancelHeartbeat?.()
@@ -370,10 +379,15 @@ export function createMailService(options: MailServiceOptions): MailService {
     session.controller.abort()
     // 客户刚点的“处理好了”写完再走；在等模型的已经断了，结果不明会在下次打开时认出来。
     await waitAtMost(session.queue, 1_500)
+    if (isPause && session.store.sessionOnly && session.isLoaded) {
+      // 还没收到信的那份是空的，留着会变成一份“分析未完成”。
+      const reports = [...session.reports.values()].filter(({ status, mails, filtered }) => status !== 'running' || mails.length + filtered.length > 0)
+      kept = { ownerKey: session.ownerKey, data: { profile: session.profile, reports, reminders: session.reminders } }
+    }
     if (current === session) current = null
   }
 
-  function switchAccount(lease: UiAccountLease | null): Promise<void> {
+  function changeAccount(lease: UiAccountLease | null, isPause: boolean): Promise<void> {
     const session = current
     if (session && lease && !session.isClosing && isSameOwner(session, lease)) {
       session.lease = lease
@@ -386,9 +400,11 @@ export function createMailService(options: MailServiceOptions): MailService {
           current.lease = lease
           return
         }
-        await closeSession(current)
+        await closeSession(current, isPause)
       }
+      if (isPause) return
       if (lease && !isDisposed) openSession(lease)
+      kept = null
     }).catch(onError)
     // 不等排队，马上停：正在发的、正在收的都不该再往下走。
     if (session) {
@@ -1138,7 +1154,8 @@ export function createMailService(options: MailServiceOptions): MailService {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    switchAccount,
+    switchAccount: (lease) => changeAccount(lease, false),
+    pause: () => changeAccount(null, true),
     wake() {
       scheduler.wake()
       if (current?.isLoaded) {
@@ -1150,7 +1167,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     mayHaveCharged: () => current !== null && (current.run?.phase === 'analyzing' || current.requests.size > 0),
     async dispose() {
       isDisposed = true
-      await switchAccount(null)
+      await changeAccount(null, false)
       scheduler.dispose()
       listeners.clear()
     },
