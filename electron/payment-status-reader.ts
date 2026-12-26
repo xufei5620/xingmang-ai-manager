@@ -6,7 +6,7 @@ import type { RealmAccountSiteId } from './realm-account-service'
 export type PaymentOrderStatusReader = () => Promise<NewApiTopupOrderStatus>
 
 export interface PaymentOrderStatusReaderOptions {
-  client: RelayBackendClient
+  client: Pick<RelayBackendClient, 'getSessionState' | 'getSessionRevision' | 'getTopupOrderStatus' | 'listTopupOrders'>
   getSiteId(): RealmAccountSiteId
   assertReady(): void
 }

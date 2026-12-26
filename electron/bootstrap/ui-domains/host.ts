@@ -71,6 +71,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     accountClient: options.accountClient,
     billing: options.billing,
     currentBusiness: options.currentBusiness,
+    ...(options.authorizeAccountRequest ? { authorizeAccountRequest: options.authorizeAccountRequest } : {}),
     notify: options.notify,
     sessionFetch: options.sessionFetch,
     routedRelayFetch: options.routedRelayFetch,

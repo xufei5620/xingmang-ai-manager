@@ -117,10 +117,13 @@ const uiDomainMethods = {
   // 公告和通知（announcements）
 
   // 用量（usage）
+  usage: ['getOverview', 'listRequests', 'listConversations', 'exportRecords'],
 
   // 充值付款（payments）
+  payments: ['getCurrent', 'check', 'reopen', 'acknowledge'],
 
   // 发票（invoice）
+  invoice: ['getOverview', 'listRequests', 'saveProfile', 'removeProfile', 'updateDefaults', 'submitRequest', 'withdrawRequest', 'saveDocument', 'sendDocument'],
 
   // 邀请（invites）
 

@@ -37,6 +37,8 @@ export interface UiDomainHostParts {
   readonly billing: ReturnType<typeof createBillingAdapter>
   /** 当前账号那个站的对话、出图、密钥服务。每次用的时候现取，不要存着。 */
   readonly currentBusiness: () => ReturnType<ReturnType<typeof createRealmBusinesses>['ensureBusiness']>
+  /** 把当前登录借给一次请求，去问星芒自己的另一个服务（开票）。凭据不交给界面，也不要存着。没接上就没有这一项，用到它的功能照“暂时不能用”处理。 */
+  readonly authorizeAccountRequest?: <T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean) => Promise<T>
   /** 发系统通知。 */
   readonly notify: HostNotifier
   /** 走系统代理的普通请求。超时、大小上限、跳转、地址核对自己加（I10）。 */
