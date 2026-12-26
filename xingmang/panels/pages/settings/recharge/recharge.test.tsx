@@ -1,0 +1,116 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { canPayAgain, describeKeptOrder, describePayment, type PaymentRecord } from '../purchase/payment-view'
+import { RechargePage, type RechargeData, type RechargePageProps } from './RechargePage'
+import { cleanCustomAmount, findCustomAmountProblem, resolveTopupAmount, resolveTopupStep, type TopupMethod } from './recharge-view'
+
+const alipay: TopupMethod = { id: 'alipay', label: '支付宝', mark: 'alipay', minimum: 10 }
+const ready: Extract<RechargeData, { status: 'ready' }> = { status: 'ready', amounts: [20, 100], minimum: 5, methods: [alipay], supportsCodes: true, recentOrders: [] }
+
+function draw(change: Partial<RechargePageProps> = {}): string {
+  const noop = () => undefined
+  return renderToStaticMarkup(
+    <RechargePage
+      data={ready}
+      today="2026-12-23"
+      amountCurrency="CNY"
+      balance={128.5}
+      balanceCurrency="CNY"
+      choice={100}
+      customAmount=""
+      methodId="alipay"
+      quote={{ status: 'ready', payable: 90, credited: 100 }}
+      paying={false}
+      onChoose={noop}
+      onCustomAmountChange={noop}
+      onSelectMethod={noop}
+      onRetryQuote={noop}
+      onPay={noop}
+      onUseCode={noop}
+      onShowOrders={noop}
+      onOpenOrder={noop}
+      onContinuePayment={noop}
+      onRetry={noop}
+      {...change}
+    />,
+  )
+}
+
+describe('recharge amount', () => {
+  it('keeps only whole positive amounts', () => {
+    expect(cleanCustomAmount('¥ 1,200')).toBe('1200')
+    expect(cleanCustomAmount('0080')).toBe('80')
+    expect(resolveTopupAmount('custom', '')).toBeNull()
+    expect(resolveTopupAmount('custom', '80')).toBe(80)
+    expect(resolveTopupAmount(null, '80')).toBeNull()
+  })
+
+  it.each(['8.5', '100.00', '8。5', '1234567', '.5', '0.5'])('never turns %s into another amount', (typed) => {
+    const text = cleanCustomAmount(typed)
+    expect(findCustomAmountProblem('custom', text)).not.toBeNull()
+    expect(resolveTopupAmount('custom', text)).toBeNull()
+    const html = draw({ choice: 'custom', customAmount: text })
+    expect(html).not.toContain('立即支付')
+    expect(html).toContain(findCustomAmountProblem('custom', text) ?? '')
+  })
+
+  it('never offers to pay before the exact price is known', () => {
+    const base = { amount: 100, problem: null, minimum: 5, method: alipay, quote: { status: 'ready', payable: 90, credited: 100 }, paying: false, currency: 'CNY' } as const
+    expect(resolveTopupStep(base)).toEqual({ kind: 'pay', label: '立即支付 ¥90' })
+    expect(resolveTopupStep({ ...base, quote: { status: 'loading' } }).kind).toBe('working')
+    expect(resolveTopupStep({ ...base, quote: { status: 'failed' } }).kind).toBe('retry-quote')
+    expect(resolveTopupStep({ ...base, paying: true }).kind).toBe('working')
+    expect(resolveTopupStep({ ...base, method: null }).kind).toBe('blocked')
+    expect(resolveTopupStep({ ...base, amount: 8 })).toEqual({ kind: 'blocked', label: '最低充值 ¥10' })
+    expect(resolveTopupStep({ ...base, amount: null }).kind).toBe('enter-amount')
+  })
+})
+
+describe('recharge page', () => {
+  it('shows what the site returned and the price on the button', () => {
+    const html = draw()
+    expect(html).toContain('¥228.50')
+    expect(html).toContain('立即支付 ¥90')
+    expect(html).not.toContain('充值记录')
+  })
+
+  it('does not invent numbers when the balance or the price is unknown', () => {
+    expect(draw({ balance: null })).not.toContain('¥128.50')
+    expect(draw({ quote: { status: 'loading' } })).not.toContain('¥228.50')
+  })
+
+  it('leaves out codes and ordering when the site does not offer them', () => {
+    expect(draw({ data: { ...ready, supportsCodes: false } })).not.toContain('使用充值码')
+    const html = draw({ data: { ...ready, methods: [] } })
+    expect(html).toContain('暂时无法充值')
+    expect(html).not.toContain('立即支付')
+    expect(draw({ data: { status: 'failed' } })).toContain('重试')
+  })
+})
+
+describe('payment result', () => {
+  const payment: PaymentRecord = { stage: 'waiting', method: 'alipay', methodLabel: '支付宝', payable: 100, payableCurrency: 'CNY', tradeNo: 'XM1', purpose: { kind: 'topup', credited: 100, currency: 'CNY', newBalance: null } }
+
+  it('only calls a payment failed when the site said so', () => {
+    expect(describePayment({ ...payment, stage: 'confirming' }).title).toBe('正在确认')
+    expect(describePayment({ ...payment, stage: 'unconfirmed' }).title).toBe('暂未确认到账')
+    expect((['waiting', 'confirming', 'crediting', 'unconfirmed', 'review', 'success', 'failed', 'expired'] as const).filter(canPayAgain)).toEqual(['failed', 'expired'])
+  })
+
+  it('never tells the customer that nothing was charged', () => {
+    for (const stage of ['confirming', 'crediting', 'unconfirmed', 'review', 'failed', 'expired'] as const) {
+      expect(describePayment({ ...payment, stage }).description).not.toMatch(/未扣款|未支付/)
+    }
+    expect(describePayment({ ...payment, stage: 'review' }).description).toContain('联系客服')
+  })
+
+  it('does not add the balance up by itself', () => {
+    expect(describePayment({ ...payment, stage: 'success' }).description).toBe('已到账，余额正在更新')
+    expect(describePayment({ ...payment, stage: 'success', purpose: { kind: 'topup', credited: 100, currency: 'CNY', newBalance: 228.5 } }).description).toBe('已到账 ¥100.00')
+  })
+
+  it('only mentions how long an order is kept when it is known', () => {
+    expect(describeKeptOrder(null)).toBe('订单已保留')
+    expect(describeKeptOrder(14.9)).toBe('订单已保留，14 分钟内有效')
+  })
+})

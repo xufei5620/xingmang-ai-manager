@@ -405,6 +405,12 @@ export interface NewApiTopupOrdersQuery {
 
 export type NewApiTopupOrderStatus = 'pending' | 'success' | 'failed' | 'expired' | 'unknown'
 
+/**
+ * 付款状态之外，把「没付成」和「付了但没到账」分开。
+ * processing：钱已收到，正在入账。review：入账没成或分不清收没收到钱，不能当成没付。
+ */
+export type PaymentOrderProgress = NewApiTopupOrderStatus | 'processing' | 'review'
+
 export interface NewApiTopupOrder {
   id: number
   amount: number
@@ -415,6 +421,8 @@ export interface NewApiTopupOrder {
   createdAt: string
   completedAt: string | null
   status: NewApiTopupOrderStatus
+  /** 收款和到账分两步的账号才有：钱收到了、还没到账的停在哪一步。缺省 = 没有要另外说明的。 */
+  settlement?: 'processing' | 'review'
 }
 
 export interface NewApiTopupOrdersPage {
@@ -469,6 +477,11 @@ export interface NewApiSubscriptionPaymentInput {
   paymentMethod?: string
 }
 
+export interface CheckoutPayable {
+  amount: number
+  currency: string
+}
+
 export type NewApiSubscriptionCheckout =
   | {
       kind: 'form'
@@ -481,6 +494,7 @@ export type NewApiSubscriptionCheckout =
       url: string
       tradeNo: string | null
       expiresAt: string | null
+      payable?: CheckoutPayable
     }
   // Only the history-account backend answers some channels (WeChat Native)
   // with a code to scan; new-api subscription checkout never does.
@@ -491,6 +505,7 @@ export type NewApiSubscriptionCheckout =
       expiresAt: string | null
       amount: number
       currency: string
+      payable?: CheckoutPayable
     }
 
 export interface SubscriptionQuotaPeriod {
@@ -684,6 +699,8 @@ export interface NewApiAccountUsagePage {
 export interface NewApiAccountDashboardQuery {
   startTimestamp: number
   endTimestamp: number
+  /** 跨度再长也按小时分桶，调用方自己按本地日合。缺省按跨度定：一天以内按小时，更长按 UTC 日。 */
+  hourly?: boolean
 }
 
 // Parsed row is kept as an internal intermediate so malformed upstream rows
@@ -2331,7 +2348,8 @@ export function parseAccountDashboardData(
   const discardedCount = Math.max(0, entries.length - maxRows)
   // 用量账单的「24 小时」从 24 小时前所在的整点问起（new-api 的看板行只记到整点，起点落在半点上
   // 最早那一小时整行不回，#1093 第 4 条），跨度最多 24 小时 59 分 59 秒，仍要按小时分桶画图。
-  const bucketSeconds = Math.max(0, query.endTimestamp - query.startTimestamp) <= 25 * 60 * 60
+  const { hourly, ...range } = query
+  const bucketSeconds = hourly || Math.max(0, query.endTimestamp - query.startTimestamp) <= 25 * 60 * 60
     ? 60 * 60
     : 24 * 60 * 60
   const buckets = new Map<number, NewApiAccountDashboardBucket>()
@@ -2383,7 +2401,7 @@ export function parseAccountDashboardData(
   }
 
   return {
-    ...query,
+    ...range,
     buckets: [...buckets.values()].sort((left, right) => left.timestamp - right.timestamp),
     models: [...modelTotals.values()].sort((left, right) => (
       right.quota - left.quota
@@ -3952,6 +3970,10 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         { method: 'POST', body: { plan_id: planId }, headers: authHeaders(current) },
         '余额购买订阅',
       )
+      // 回了 200 却没说成没成，钱可能已经扣了，按没收到结果算，不能当成被拒绝。
+      if (raw.ok && isRecord(raw.payload) && typeof raw.payload.success !== 'boolean') {
+        throw new NewApiNetworkError('intercepted', '余额购买订阅返回的内容不完整')
+      }
       unwrapEnvelope(raw, '余额购买订阅', [current.accessToken], 'INSUFFICIENT_BALANCE')
       return { purchased: true }
     })

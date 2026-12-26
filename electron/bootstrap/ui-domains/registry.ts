@@ -25,10 +25,13 @@
 // 公告和通知（announcements）
 
 // 用量（usage）
+export { createUsageRuntime as usage } from './usage'
 
 // 充值付款（payments）
+export { createPaymentsRuntime as payments } from './payments'
 
 // 发票（invoice）
+export { createInvoiceRuntime as invoice } from './invoice'
 
 // 邀请（invites）
 
@@ -49,5 +52,3 @@
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）
-
-export {}

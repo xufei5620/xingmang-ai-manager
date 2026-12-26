@@ -1,0 +1,21 @@
+.pay-dialog { overflow: hidden; }
+.pay-body { display: flex; flex-direction: column; align-items: center; padding: 38px 28px 26px; text-align: center; }
+.pay-body h2 { margin-top: 16px; }
+.pay-body > p { color: var(--ink-2); }
+.pay-logo { width: 64px; height: 64px; border-radius: 19px; background: #fff; box-shadow: 0 0 0 1px #14284a1f, 0 8px 20px #12294d14; display: grid; place-items: center; }
+.pay-done { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; background: #2f9d721f; color: var(--success); }
+.pay-body.done .pay-done { animation: pay-arrive .42s cubic-bezier(.2, 1.5, .4, 1); }
+.pay-amount { font-size: 44px; line-height: 1.35; font-variant-numeric: tabular-nums; letter-spacing: -.5px; }
+.pay-amount small { display: block; font-size: 14px; font-weight: 400; letter-spacing: 0; color: var(--ink-3); }
+.pay-progress { display: block; position: relative; width: 190px; height: 4px; border-radius: 4px; margin-top: 20px; background: var(--track); overflow: hidden; }
+.pay-progress::after { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 34%; border-radius: 4px; background: #4a86d8; animation: pay-waiting 1.3s ease-in-out infinite alternate; }
+.pay-number { display: flex; align-items: center; gap: 10px; max-width: 100%; margin-top: 20px; font-size: 13px; color: var(--ink-3); }
+.pay-number > span { flex: none; }
+.pay-number .rec-copy { gap: 7px; min-width: 0; font-weight: 500; color: var(--ink-2); }
+.pay-actions { display: flex; align-items: center; gap: 8px; padding: 0 26px 24px; }
+
+@keyframes pay-waiting { to { left: 66%; } }
+@keyframes pay-arrive { from { transform: scale(.4); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .pay-body.done .pay-done, .pay-progress::after { animation: none; }
+}

@@ -1,0 +1,50 @@
+.usage-conversations { --record-columns: 72px minmax(0, 1fr) 138px 62px 112px 84px 16px; --record-narrow-columns: 46px minmax(0, 1fr) 120px 46px 84px 62px 16px; }
+.usage-requests { --record-columns: 72px minmax(0, 1fr) 172px 128px 112px 84px 16px; --record-narrow-columns: 62px minmax(0, 1fr) 144px 88px 66px 16px; --record-narrow-indent: 90px; }
+/* 放不下时先收起字数，展开那一条照样能看 */
+@container (max-width: 800px) {
+  .usage-requests :is(.rec-head, .rec-line) > :nth-child(4) { display: none; }
+}
+:is(.usage-conversations, .usage-requests) :is(.rec-line > b, .rec-head > :nth-child(6)) { text-align: right; }
+.usage-circle { display: grid; place-items: center; flex: none; border-radius: 50%; background: #fff; color: #22375a; box-shadow: 0 0 0 1px #14284a1f; }
+.xm-app .xm-menu-row .usage-circle svg { color: #22375a; }
+.xm-app .xm-menu-row .xm-app-tile svg { color: #fff; }
+.usage-other { color: var(--ink-3); font-weight: 400; }
+.usage-tag { font-style: normal; font-size: 12px; font-weight: 500; padding: 1px 7px; border-radius: 6px; margin-left: 8px; background: #3d9f7822; color: var(--success); }
+.usage-tag.failed { background: #cf3f331a; color: var(--danger); }
+
+.usage-overview { display: flex; align-items: stretch; gap: 16px; }
+.usage-total { flex: 1.6; padding: 16px 20px 12px; }
+.usage-total > div:first-child { display: flex; align-items: flex-start; }
+.usage-total > div:first-child > span { flex: 1; }
+.usage-total small { display: block; font-size: 14px; line-height: 22.5px; color: var(--ink-3); }
+.usage-total > div:first-child b { display: block; font-size: 28px; line-height: 1.25; }
+.usage-shares { flex: 1; padding: 16px 20px; }
+.usage-shares > div:first-child { display: flex; align-items: center; }
+.usage-shares > div:first-child > b { flex: 1; }
+.usage-shares > p { padding: 40px 0; text-align: center; font-size: 14px; color: var(--ink-3); }
+.usage-share { display: block; width: calc(100% + 16px); margin: 7px -8px 0; padding: 6px 8px 8px; border-radius: 11px; text-align: left; transition: .12s; }
+.usage-share:hover { background: var(--fill); }
+.usage-share-name { display: flex; align-items: center; gap: 9px; font-size: 14px; }
+.usage-share-name > span:nth-child(2) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-share-bar { display: block; height: 5px; margin: 7px 0 0 35px; border-radius: 9px; background: var(--track); }
+.usage-share-bar i { display: block; height: 5px; border-radius: 9px; background: #4a86d8; transition: width .3s; }
+
+.usage-chart { position: relative; margin-top: 18px; }
+.usage-grid-line { position: absolute; left: 0; right: 0; height: 0; display: flex; align-items: center; }
+.usage-grid-line span { width: 36px; font-size: 12px; font-weight: 500; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.usage-grid-line i { flex: 1; height: 1px; background: var(--line); }
+.usage-grid-line.base i { background: var(--line-2); }
+.usage-bars { position: absolute; left: 40px; right: 4px; top: 0; height: var(--chart-height); display: flex; align-items: center; }
+.usage-bars button { flex: 1; position: relative; height: 100%; }
+.usage-bars button[disabled] { cursor: default; }
+.usage-bars button > i { position: absolute; left: 50%; translate: -50% 0; bottom: 0; width: min(var(--bar-width), 90%); border-radius: min(5px, calc(var(--bar-width) / 2.4)) min(5px, calc(var(--bar-width) / 2.4)) 0 0; background: #4a86d8; transition: .15s; }
+.usage-bars button:hover > i { background: #2f6fce; }
+.usage-bars button > span { position: absolute; left: 50%; translate: -50% 0; font-size: 13px; font-weight: 600; opacity: 0; background: var(--card); border-radius: 7px; padding: 0 5px; z-index: 2; pointer-events: none; white-space: nowrap; }
+.usage-bars button > span em { font-style: normal; font-weight: 400; color: var(--ink-3); margin-right: 6px; }
+.usage-bars button:is(.labeled, :hover, :focus-visible) > span { opacity: 1; }
+.usage-bars button.labeled:not(:hover, :focus-visible) > span em { display: none; }
+.usage-bars:has(button:hover) button.labeled:not(:hover) > span { opacity: 0; }
+.usage-bars small { position: absolute; left: 50%; translate: -50% 0; bottom: -26px; font-size: 13px; color: var(--ink-3); white-space: nowrap; }
+.usage-bars small.today { color: var(--ink); font-weight: 600; }
+
+.usage-partial { margin-bottom: 14px; font-size: 14px; color: var(--ink-3); }

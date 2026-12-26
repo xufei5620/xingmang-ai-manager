@@ -1,0 +1,22 @@
+.recharge-amounts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 11px 0 20px; }
+.recharge-amounts > button { display: grid; place-items: center; height: 58px; border-radius: 13px; font-size: 18px; font-weight: 600; box-shadow: inset 0 0 0 1px var(--line-2); }
+.recharge-amounts > button.other { font-size: 15px; }
+.recharge-amounts > button:disabled { cursor: default; }
+.recharge-amounts > :is(button[aria-pressed='true'], label) { background: var(--selected); box-shadow: inset 0 0 0 2px #3a78d0; }
+.recharge-custom { display: flex; align-items: center; height: 58px; border-radius: 13px; padding: 0 14px; gap: 4px; font-size: 18px; font-weight: 600; }
+.recharge-custom:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.recharge-custom input { width: 100%; color: var(--ink); }
+.recharge-custom input::placeholder { font-size: 15px; font-weight: 400; }
+
+.code-dialog { padding: 28px 30px 26px; }
+.code-field { display: flex; align-items: center; height: 48px; border-radius: 13px; padding: 0 14px; gap: 11px; margin-top: 20px; font-size: 15px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
+.code-field > svg { color: var(--ink-3); flex: none; }
+.code-field:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.code-field.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
+.code-field input { flex: 1; width: 100%; height: 100%; color: var(--ink); font-family: 'JetBrains Mono Variable', 'JetBrains Mono', Consolas, monospace; }
+.code-error { min-height: 21px; margin: 7px 0 13px 2px; font-size: 14px; line-height: 21px; color: var(--danger); }
+.code-actions { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
+.code-done { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 22px 0 6px; text-align: center; }
+.code-done > b { font-size: 18px; margin-top: 12px; }
+.code-done > p { margin-bottom: 18px; max-width: 380px; line-height: 1.65; color: var(--ink-2); }
+.code-done > div { display: flex; align-items: center; gap: 8px; }

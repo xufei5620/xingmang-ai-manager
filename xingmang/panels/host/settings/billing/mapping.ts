@@ -1,0 +1,234 @@
+import type { InvoiceOrder } from '../../../../core/invoice-contract'
+import type { PaymentSnapshot } from '../../../../core/payment-contract'
+import type { BillingCapabilities, SubscriptionPlan, SubscriptionRecord, TopupInfo, TopupOrder, TopupPaymentMethod } from '../../../../core/index'
+import type { OrderKind, OrderPaymentMethod, OrderRecord, OrderStatus } from '../../../pages/settings/orders/orders-view'
+import type { PaymentRecord } from '../../../pages/settings/purchase/payment-view'
+import { toLocalDay, toLocalTime, type Day } from '../../../pages/settings/records/calendar'
+import { formatMoney, type Currency } from '../../../pages/settings/records/money'
+import type { TopupMethod } from '../../../pages/settings/recharge/recharge-view'
+import { balancePaymentId, type PlanOption, type PlanPaymentMethod } from '../../../pages/settings/subscription/SubscriptionPage'
+import { describeEndDay, describePlanPeriod, quotaPeriodNames, type CurrentSubscription, type PlanQuota } from '../../../pages/settings/subscription/subscription-view'
+
+/** 余额、用量、套餐额度，两种账号都按美元记。 */
+export const accountCurrency: Currency = 'USD'
+const quotaPerUsd = 500_000
+
+const methodMarks: Readonly<Record<string, OrderPaymentMethod>> = { alipay: 'alipay', wxpay: 'wechat', wechat: 'wechat', wechatpay: 'wechat', balance: 'balance' }
+const methodLabels: Readonly<Record<string, string>> = { alipay: '支付宝', wxpay: '微信支付', wechat: '微信支付', wechatpay: '微信支付', qqpay: 'QQ 钱包' }
+/** 这几种收的是人民币。别的渠道没说收什么，不乱标。 */
+const yuanChannels: ReadonlySet<string> = new Set(['epay', 'alipay', 'wxpay', 'wechat', 'wechatpay', 'qqpay'])
+
+function normalizeMethod(type: string): string {
+  return type.trim().toLowerCase().replace(/[\s_-]/g, '')
+}
+
+export function resolveMethodMark(type: string): OrderPaymentMethod {
+  return methodMarks[normalizeMethod(type)] ?? 'other'
+}
+
+/** 后台没填名字时回来的是渠道代码，认得的换成中文名；自己填了名字的照用。 */
+export function resolveMethodLabel(type: string, displayName: string): string {
+  const name = displayName.trim() || type.trim()
+  return methodLabels[normalizeMethod(name)] ?? name
+}
+
+export function toCurrency(code: string): Currency | null {
+  const currency = code.trim().toUpperCase()
+  return currency === 'CNY' || currency === 'USD' ? currency : null
+}
+
+/** 余额充值只走能先算出实付的那一类渠道，别的渠道只给支持它们的套餐用。 */
+export function toTopupMethods(info: TopupInfo): TopupMethod[] {
+  return info.paymentMethods
+    .filter(({ provider }) => provider === 'epay')
+    .map(({ type, displayName, minTopup }) => ({ id: type, label: resolveMethodLabel(type, displayName), mark: resolveMethodMark(type), minimum: minTopup }))
+}
+
+/** 带倍数的账号，档位是实付的人民币；其余账号，档位就是到账的美元。 */
+export function resolveTopupCurrency(info: Pick<TopupInfo, 'creditMultiplier'>): Currency {
+  return info.creditMultiplier === undefined ? accountCurrency : 'CNY'
+}
+
+export function resolveCreditedUsd(amount: number, creditMultiplier: number | undefined): number {
+  return creditMultiplier === undefined ? amount : Math.round(amount * creditMultiplier * 100) / 100
+}
+
+const paymentPurposeFallback = '订阅'
+
+function describePurchasedQuota(plan: PlanOption | null): { quotaLabel: string; quota: string } {
+  if (!plan || plan.quota.amount === null) return { quotaLabel: '', quota: '已生效' }
+  const { amount, resetPeriod } = plan.quota
+  return { quotaLabel: quotaPeriodNames[resetPeriod], quota: amount === 'unlimited' ? '不限' : formatMoney(amount, accountCurrency, Number.isInteger(amount) ? 0 : 2) }
+}
+
+export interface PaymentContext {
+  /** 到账以后重新读到的余额，没读到是 null。 */
+  readonly newBalance: number | null
+  readonly plan: PlanOption | null
+  readonly today: Day
+}
+
+export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, today }: PaymentContext): PaymentRecord {
+  const currency = payment.payable && toCurrency(payment.payable.currency)
+  return {
+    stage: payment.stage,
+    method: resolveMethodMark(payment.methodType),
+    methodLabel: resolveMethodLabel(payment.methodType, payment.methodName),
+    // 不认得的货币不写数，写成 ¥ 会看错。
+    payable: payment.payable && currency ? payment.payable.amount : null,
+    payableCurrency: currency || 'CNY',
+    // 用余额买的没有订单号，手上那个只是主进程用来认的。
+    tradeNo: payment.methodType === 'balance' ? null : payment.tradeNo,
+    purpose: payment.kind === 'topup'
+      ? { kind: 'topup', credited: payment.creditedUsd, currency: accountCurrency, newBalance }
+      : {
+          kind: 'subscription',
+          planTitle: payment.planTitle ?? plan?.title ?? paymentPurposeFallback,
+          ...describePurchasedQuota(plan),
+          endsLabel: plan?.validUntil ? `${describeEndDay(plan.validUntil, today)}到期` : null,
+        },
+  }
+}
+
+const orderStatusNames: Readonly<Record<TopupOrder['status'], OrderStatus>> = { pending: 'pending', success: 'paid', failed: 'failed', expired: 'expired', unknown: 'unknown' }
+
+/** 星芒账号的订阅单只能靠单号开头认；历史账号的单号是另一套，不按这个认。 */
+const subscriptionTradeNoPrefixes = ['SUBUSR', 'sub_ref_', 'WAFFO_PANCAKE_SUB-']
+
+function resolveOrderKind(order: TopupOrder, siteId: BillingCapabilities['siteId']): OrderKind {
+  return siteId === 'xm' && subscriptionTradeNoPrefixes.some((prefix) => order.tradeNo.startsWith(prefix)) ? 'subscription' : 'topup'
+}
+
+/** 先比订单号，没有再比编号；都没有就对不上，当作不能开。 */
+export function findInvoiceOrder(order: Pick<TopupOrder, 'id' | 'tradeNo'>, invoiceOrders: readonly InvoiceOrder[]): InvoiceOrder | undefined {
+  return invoiceOrders.find(({ tradeNo }) => tradeNo !== null && tradeNo === order.tradeNo)
+    ?? invoiceOrders.find(({ tradeNo, topupOrderId }) => tradeNo === null && topupOrderId === order.id)
+}
+
+function describePaidTime({ createdAt, completedAt, status }: TopupOrder): string | null {
+  if (status !== 'success' || !completedAt || !Number.isFinite(Date.parse(completedAt))) return null
+  const day = toLocalDay(completedAt)
+  const time = toLocalTime(completedAt)
+  return day === toLocalDay(createdAt) ? time : `${day} ${time}`
+}
+
+export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['siteId'], invoiceOrders: readonly InvoiceOrder[], openTradeNo: string | null): OrderRecord {
+  const kind = resolveOrderKind(order, siteId)
+  const mark = resolveMethodMark(order.paymentMethod)
+  const inYuan = yuanChannels.has(normalizeMethod(order.paymentProvider || order.paymentMethod))
+  const invoiceOrder = findInvoiceOrder(order, invoiceOrders)
+  return {
+    id: order.tradeNo || String(order.id),
+    kind,
+    planTitle: invoiceOrder?.planTitle ?? null,
+    method: mark,
+    // 用余额买的扣的是余额；其余渠道没说货币的不写数。
+    amount: order.paidAmount > 0 && (inYuan || mark === 'balance') ? order.paidAmount : null,
+    currency: mark === 'balance' ? accountCurrency : 'CNY',
+    creditCurrency: accountCurrency,
+    status: orderStatusNames[order.status],
+    canContinue: order.status === 'pending' && openTradeNo !== null && order.tradeNo === openTradeNo,
+    day: toLocalDay(order.createdAt),
+    time: toLocalTime(order.createdAt),
+    paidTime: describePaidTime(order),
+    number: order.tradeNo || String(order.id),
+    // 历史账号的订单只记了付的那一档，倍数可能早就改过，不拿现在的去乘。
+    creditedAmount: siteId === 'xm' && kind === 'topup' && order.status === 'success' && order.amount > 0 ? order.amount : null,
+    monthlyQuota: null,
+    invoice: invoiceOrder?.state === 'available' ? 'available' : invoiceOrder?.state === 'issued' || invoiceOrder?.state === 'held' ? 'issued' : 'none',
+  }
+}
+
+/** 现在买能用到哪天，跟站点一样按日历往后推。自定义时长按秒算。 */
+export function resolvePlanEndDay(plan: Pick<SubscriptionPlan, 'durationUnit' | 'durationValue' | 'customSeconds'>, now: Date): Day | null {
+  const { durationUnit, durationValue, customSeconds } = plan
+  const end = new Date(now)
+  if (durationUnit === 'custom') {
+    if (!(customSeconds > 0)) return null
+    end.setTime(end.getTime() + customSeconds * 1000)
+  } else {
+    if (!(durationValue > 0)) return null
+    if (durationUnit === 'year') end.setFullYear(end.getFullYear() + durationValue)
+    if (durationUnit === 'month') end.setMonth(end.getMonth() + durationValue)
+    if (durationUnit === 'day') end.setDate(end.getDate() + durationValue)
+    if (durationUnit === 'hour') end.setTime(end.getTime() + durationValue * 3_600_000)
+  }
+  return Number.isFinite(end.getTime()) ? toLocalDay(end.toISOString()) : null
+}
+
+function toPlanAmount(totalAmount: number | null): PlanQuota['amount'] {
+  if (totalAmount === null) return null
+  return totalAmount === 0 ? 'unlimited' : totalAmount / quotaPerUsd
+}
+
+export interface PlanOptionInput {
+  readonly plan: SubscriptionPlan
+  readonly methods: readonly TopupPaymentMethod[]
+  readonly siteId: BillingCapabilities['siteId']
+  readonly subscribed: boolean
+  readonly now: Date
+}
+
+/** 界面上的支付方式编号。站点按“渠道 + 方式”认，两样都写进去。 */
+export function planMethodId({ provider, type }: Pick<TopupPaymentMethod, 'provider' | 'type'>): string {
+  return `${provider}:${type}`
+}
+
+/** 价格用的货币认不出来的套餐不列：标错符号比少列一个更糟。 */
+export function toPlanOption({ plan, methods, siteId, subscribed, now }: PlanOptionInput): PlanOption | null {
+  const priceCurrency = toCurrency(plan.currency || accountCurrency)
+  if (!priceCurrency) return null
+  const online: PlanPaymentMethod[] = methods
+    .filter(({ provider }) => provider !== 'waffo' && plan.supportedProviders.includes(provider))
+    .map((method) => ({ id: planMethodId(method), label: resolveMethodLabel(method.type, method.displayName), mark: resolveMethodMark(method.type) }))
+  return {
+    id: String(plan.id),
+    title: plan.title,
+    price: plan.priceAmount,
+    priceCurrency,
+    periodLabel: describePlanPeriod(plan),
+    quota: { resetPeriod: plan.quotaResetPeriod, amount: toPlanAmount(plan.totalAmount) },
+    // 星芒账号每买一次都从今天另算一份；历史账号已有订阅时可能接在后面，算不准就不写。
+    validUntil: siteId === 'xm' || !subscribed ? resolvePlanEndDay(plan, now) : null,
+    purchase: 'buy',
+    paymentMethods: [...online, ...(plan.allowBalancePay ? [{ id: balancePaymentId, label: '余额', mark: 'balance' as const }] : [])],
+  }
+}
+
+interface QuotaUse {
+  readonly quota: PlanQuota
+  readonly usedAmount: number | null
+}
+
+function resolveSubscriptionQuota(record: SubscriptionRecord, plan: SubscriptionPlan | undefined): QuotaUse {
+  if (!record.quotaPeriods) {
+    return {
+      quota: { resetPeriod: plan?.quotaResetPeriod ?? 'never', amount: toPlanAmount(record.amountTotal) },
+      usedAmount: record.amountUsed === null ? null : record.amountUsed / quotaPerUsd,
+    }
+  }
+  // 日、周、月几道限制同时管着，写剩得最少的那一道，客户最先碰到的就是它。
+  const limited = record.quotaPeriods.flatMap(({ period, limit, limitState, used }) => (limitState === 'limited' && limit !== null ? [{ period, limit, used }] : []))
+  const [tightest] = limited.sort((left, right) => (left.limit - (left.used ?? 0)) - (right.limit - (right.used ?? 0)))
+  if (tightest) return { quota: { resetPeriod: tightest.period, amount: tightest.limit }, usedAmount: tightest.used }
+  const unlimited = record.quotaPeriods.length > 0 && record.quotaPeriods.every(({ limitState }) => limitState === 'unlimited')
+  return { quota: { resetPeriod: 'never', amount: unlimited ? 'unlimited' : null }, usedAmount: null }
+}
+
+export function toCurrentSubscription(record: SubscriptionRecord, plans: readonly SubscriptionPlan[]): CurrentSubscription | null {
+  if (!Number.isFinite(Date.parse(record.endsAt))) return null
+  return {
+    id: String(record.id),
+    planTitle: record.planTitle || record.groupName || paymentPurposeFallback,
+    endsOn: toLocalDay(record.endsAt),
+    ended: record.status !== 'active',
+    // 历史账号的 planId 不是套餐编号，它带着 quotaPeriods，走不到按编号找套餐那一步。
+    ...resolveSubscriptionQuota(record, plans.find(({ id }) => id === record.planId)),
+  }
+}
+
+/** 生效中的都列；一份都没有时，列最近到期的那一份，告诉客户为什么从余额扣了。 */
+export function listShownSubscriptions(active: readonly SubscriptionRecord[], all: readonly SubscriptionRecord[]): readonly SubscriptionRecord[] {
+  if (active.length > 0) return active
+  return all.filter(({ endsAt }) => Number.isFinite(Date.parse(endsAt))).sort((left, right) => Date.parse(right.endsAt) - Date.parse(left.endsAt)).slice(0, 1)
+}

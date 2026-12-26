@@ -1,0 +1,172 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { uiOk } from '../result'
+import type { InvoiceOverview } from '../../../../core/invoice-contract'
+import type { PaymentSnapshot } from '../../../../core/payment-contract'
+import { OrdersPage, type OrdersData } from '../../../pages/settings/orders/OrdersPage'
+import { defaultOrdersFilter, filterOrders, summarizeOrders, type OrderKind, type OrderRecord } from '../../../pages/settings/orders/orders-view'
+import type { UiDomainApis } from '../../bridge'
+import { defineSettingsPage, type HostSettingsProps } from '../define'
+import { useLatestRequest } from '../../latest-request'
+import { countPages } from '../../../pages/settings/records/pagination'
+import { settle, useLoaded } from '../use-loaded'
+import { copyText } from './copy'
+import type {} from './domains'
+import { InvoicesTab } from './InvoicesTab'
+import { findInvoiceOrder } from './mapping'
+import { readAllOrders, toOrderRecords } from './orders-source'
+import { useToday } from './today'
+import { revealPayment } from './use-payment'
+
+/** 充值码的兑换不在订单接口里，查不到，筛选里不列。 */
+const listedKinds: ReadonlyArray<OrderKind> = ['topup', 'subscription']
+
+interface InvoiceTarget {
+  readonly startOrderRef: string | null
+  readonly showOrderRef: string | null
+}
+
+const settledStages: ReadonlySet<PaymentSnapshot['stage']> = new Set(['success', 'failed', 'expired'])
+
+const noTarget: InvoiceTarget = { startOrderRef: null, showOrderRef: null }
+
+/** 还能回到付款页的那一单。付款在别处有了结果，这里跟着变，订单也要重新读。 */
+function useOpenTradeNo(payments: UiDomainApis['payments'] | null, onSettled: () => void): string | null {
+  const [payment, setPayment] = useState<PaymentSnapshot | null>(null)
+  useEffect(() => {
+    if (!payments) return undefined
+    let current = true
+    let changedByEvent = false
+    const unsubscribe = payments.subscribe((event) => {
+      if (event.type !== 'payment-changed') return
+      changedByEvent = true
+      setPayment(event.payment)
+      if (event.payment && settledStages.has(event.payment.stage)) onSettled()
+    })
+    void settle(() => payments.getCurrent()).then((result) => { if (current && result.ok && !changedByEvent) setPayment(result.data) })
+    return () => {
+      current = false
+      unsubscribe()
+    }
+  }, [payments, onSettled])
+  return payment?.canReopen ? payment.tradeNo : null
+}
+
+function OrdersSettings(props: HostSettingsProps) {
+  const { billing, domains, readyDomains, intent, showToast, openSection } = props
+  const today = useToday()
+  const invoice: UiDomainApis['invoice'] | null = readyDomains.includes('invoice') ? domains.invoice : null
+  const payments: UiDomainApis['payments'] | null = readyDomains.includes('payments') ? domains.payments : null
+  const load = useCallback(async () => {
+    const [orders, capabilities] = await Promise.all([readAllOrders(billing), billing.getCapabilities()])
+    if (!orders.ok) return orders
+    if (!capabilities.ok) return capabilities
+    return uiOk({ orders: orders.data, siteId: capabilities.data.siteId })
+  }, [billing])
+  const { data: loaded, refresh: refreshOrders, retry } = useLoaded(load)
+
+  const [fresh, setFresh] = useState<InvoiceOverview | null>(null)
+  /** 第一次读和后台重读共用一个号，晚回来的旧结果不能盖掉新的。 */
+  const latestOverview = useLatestRequest()
+  const loadOverview = useCallback(async () => {
+    if (!invoice) return uiOk(null)
+    const current = latestOverview.begin()
+    const result = await invoice.getOverview()
+    if (result.ok && current()) setFresh(result.data)
+    return result
+  }, [invoice, latestOverview])
+  const { data: readOverview, retry: retryOverview } = useLoaded<InvoiceOverview | null, string>(loadOverview)
+  const refreshOverview = useCallback(async () => {
+    if (!invoice) return null
+    const current = latestOverview.begin()
+    const result = await settle(() => invoice.getOverview())
+    if (!result.ok || !current()) return null
+    setFresh(result.data)
+    return result.data
+  }, [invoice, latestOverview])
+  const onSettled = useCallback(() => {
+    refreshOrders()
+    void refreshOverview()
+  }, [refreshOrders, refreshOverview])
+  const openTradeNo = useOpenTradeNo(payments, onSettled)
+  // 第一次没读到，后来付完款重读到了，也用读到的。
+  const overview = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
+
+  const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && (intent?.kind === 'invoice-order' || intent?.kind === 'show-invoices') ? 'invoices' : 'orders')
+  const [target, setTarget] = useState(noTarget)
+  const [filter, setFilter] = useState(intent?.kind === 'show-order' ? { ...defaultOrdersFilter, search: intent.tradeNo } : defaultOrdersFilter)
+  const [expandedId, setExpandedId] = useState(intent?.kind === 'show-order' ? intent.tradeNo : null)
+
+  const value = loaded.status === 'ready' ? loaded.value : null
+  const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, openTradeNo, overview?.orders) : []), [value, overview, openTradeNo])
+  const filtered = filterOrders(orders, filter, today)
+  // 重新读过以后可能少了几笔，停在没有的那一页会是空的，退到最后一页。
+  const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
+  const data: OrdersData = value
+    ? { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0 }
+    : { status: loaded.status === 'failed' ? 'failed' : 'loading' }
+
+  // 付完款直接点“开发票”过来的，要等能开的订单读到了才知道是哪一笔。
+  const paidTradeNo = intent?.kind === 'invoice-order' ? intent.tradeNo : null
+  const paidOrder = paidTradeNo === null ? undefined : overview?.orders.find(({ tradeNo }) => tradeNo === paidTradeNo)
+  const startOrderRef = target.startOrderRef ?? (paidOrder?.state === 'available' ? paidOrder.orderRef : null)
+
+  function showInvoices(next: InvoiceTarget) {
+    if (invoice) {
+      setTarget(next)
+      return setTab('invoices')
+    }
+    // 新的开票还没接通时，照旧打开原来的开票窗口。
+    void settle(() => billing.topup.openInvoicePortal()).then((result) => { if (!result.ok) showToast({ text: result.error.customerMessage }) })
+  }
+
+  function openOrderInvoice(order: OrderRecord) {
+    const original = value?.orders.find(({ id, tradeNo }) => (tradeNo || String(id)) === order.id)
+    const match = original && overview ? findInvoiceOrder(original, overview.orders) : undefined
+    if (match) showInvoices(match.state === 'available' ? { ...noTarget, startOrderRef: match.orderRef } : { ...noTarget, showOrderRef: match.orderRef })
+  }
+
+  /** 只回到原来那一单，绝不在这里另下一单。结果在付款那一页看。 */
+  async function continuePayment(order: OrderRecord) {
+    if (!payments) return
+    revealPayment(order.number)
+    const reopened = await settle(() => payments.reopen({ tradeNo: order.number }))
+    if (!reopened.ok) return showToast({ text: reopened.error.customerMessage })
+    openSection(order.kind === 'subscription' ? 'subscription' : 'recharge')
+  }
+
+  if (tab === 'invoices' && invoice) {
+    return (
+      <InvoicesTab
+        invoice={invoice}
+        overview={overview ? { status: 'ready', value: overview } : readOverview.status === 'failed' ? readOverview : { status: 'loading' }}
+        today={today}
+        startOrderRef={startOrderRef}
+        showOrderRef={target.showOrderRef}
+        refreshOverview={refreshOverview}
+        retryOverview={retryOverview}
+        onShowOrders={() => { setTarget(noTarget); setTab('orders') }}
+        showToast={showToast}
+      />
+    )
+  }
+  return (
+    <OrdersPage
+      data={data}
+      filter={filter}
+      kinds={listedKinds}
+      today={today}
+      earliest={orders.at(-1)?.day ?? today}
+      expandedId={expandedId}
+      onExpand={setExpandedId}
+      onFilterChange={setFilter}
+      onShowInvoices={() => showInvoices(noTarget)}
+      onRecharge={() => openSection('recharge')}
+      onContinuePayment={(order) => void continuePayment(order)}
+      onOpenInvoice={openOrderInvoice}
+      onCopy={(text) => copyText(text, showToast)}
+      onRetry={retry}
+    />
+  )
+}
+
+export const ordersSettings = defineSettingsPage({ section: 'orders', requires: [], Page: OrdersSettings })

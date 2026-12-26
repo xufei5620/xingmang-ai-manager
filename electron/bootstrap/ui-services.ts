@@ -2,9 +2,13 @@ import path from 'node:path'
 import type { BrowserWindow } from 'electron'
 import type { AccountWorkGate } from '../account-work-gate'
 import { createBillingAdapter, type BillingAdapterOptions } from '../adapters/billing'
+import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
+import { createPaymentOrderProgressReader } from '../payment-status-reader'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
+import { RealmAccountError } from '../realm-account'
+import type { RelayBackendClient } from '../relay-backend'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { ApplicationUrlPolicy } from '../security'
 import {
@@ -75,7 +79,7 @@ export interface UiWindowTarget extends UiBridgeMainWindow {
   removeListener(event: UiWindowEventName, listener: () => void): unknown
 }
 
-export type UiBillingClient = BillingAdapterOptions['client'] & {
+export type UiBillingClient = BillingAdapterOptions['client'] & Pick<RelayBackendClient, 'getTopupOrderStatus' | 'getTopupOrderProgress' | 'getUsage' | 'getDashboard' | 'listKeys'> & {
   getSessionRevision?(): number
 }
 
@@ -376,6 +380,19 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     onBalanceRead: (_lease, balance) => {
       options.onAccountBalance(balance)
+    },
+    payments: {
+      store: createBillingPaymentStore(path.join(options.userDataDirectory, 'billing-payments')),
+      readStatus: async (tradeNo) => {
+        const read = createPaymentOrderProgressReader({
+          client: options.accountClient,
+          assertReady: options.assertReady,
+          getSiteId: () => options.accountClient.getActiveSiteId?.() === 'solov-api' ? 'solov-api' : 'solov',
+        }, tradeNo)
+        if (!read) throw new RealmAccountError('SIGNED_OUT')
+        return read()
+      },
+      onStoreError: (error) => options.runtimeLog.exception('main', 'billing-payments.store-failed', error),
     },
   })
 

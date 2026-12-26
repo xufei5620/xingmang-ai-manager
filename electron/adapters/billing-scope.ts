@@ -49,6 +49,13 @@ export function rejectChangedPlan(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '请刷新套餐列表，核对金额和权益后再确认购买。')
 }
 
+export function rejectUnfinishedPayment(): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
+}
+export function rejectReopen(): never {
+  throw new BillingError('PAYMENT_WINDOW_REJECTED', '这一单不能继续付款，请在订单里查看。')
+}
+
 export function mapBillingError(cause: unknown): Code {
   if (cause instanceof BillingRejection) return cause.code
   if (cause instanceof BillingError) return cause.code

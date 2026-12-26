@@ -1,6 +1,7 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { AppShell } from '../app/AppShell'
 import type { SidebarPageId } from '../app/features'
+import type { SettingsSectionId } from '../app/settings'
 import type { WindowActions } from '../app/WindowControls'
 import { HomePage } from '../pages/home/HomePage'
 import type { HeroPreferences } from '../pages/home/types'
@@ -19,14 +20,19 @@ import {
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
+import { findSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
+import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
+import * as shippedSettings from './settings/registry'
 
 export interface HostAppProps {
   readonly bridge?: XingmangUiBridgeApi | null
   readonly initialState?: HostUiState
   /** 只给用例换成示例页面、直接打开某一页。 */
   readonly pages?: readonly HostPage[]
+  readonly settingsPages?: readonly HostSettingsPage[]
   readonly initialReadyDomains?: readonly string[]
   readonly initialPageId?: SidebarPageId
+  readonly initialSettingsSection?: SettingsSectionId
 }
 
 function doNothing() {}
@@ -45,7 +51,16 @@ export function HostApp(props: HostAppProps) {
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const pages = readyHostPages(props.pages ?? Object.values<HostPage>(shippedPages), readyDomains)
-  const openFeatures = resolveOpenFeatures(pages)
+  const settingsPages = readySettingsPages(props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings), readyDomains)
+  const openFeatures = resolveOpenFeatures(pages, settingsPages)
+  const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
+  const settingsKey = useRef(0)
+  // 退出登录、换了人就把设置关掉，不然下一个人登录时它自己弹开，还带着上一个人的订单号。
+  const [settingsOwner, setSettingsOwner] = useState(hostState.accountUserId)
+  if (settingsOwner !== hostState.accountUserId) {
+    setSettingsOwner(hostState.accountUserId)
+    if (settingsOwner !== null) setOpenSettings(null)
+  }
   const activePage = pages.find(({ id }) => id === activeId)
   const domains = useMemo(
     () => activeBridge?.domains.forSession(hostState.sessionRevision),
@@ -111,11 +126,20 @@ export function HostApp(props: HostAppProps) {
       })
   }
 
+  function openSection(section: SettingsSectionId, intent: SettingsIntent | null = null): void {
+    if (!findSettingsPage(settingsPages, section)) return showPendingFeatureNotice()
+    if (!hostState.authenticated) return showToast({ text: '请先登录' })
+    settingsKey.current += 1
+    setOpenSettings({ section, intent, key: settingsKey.current })
+  }
+
   function handleNavigate(id: SidebarPageId): void {
     if (id === 'home' || pages.some((page) => page.id === id)) {
       setActiveId(id)
       return
     }
+    const settingsPage = findSettingsPage(settingsPages, id)
+    if (settingsPage) return openSection(settingsPage.section)
     showPendingFeatureNotice()
   }
 
@@ -212,6 +236,24 @@ export function HostApp(props: HostAppProps) {
         onMoreIdeas={showPendingFeatureNotice}
         onAllWorks={doNothing}
       />}
+      {openSettings && activeBridge && domains && hostState.authenticated && (
+        <HostSettingsDialog
+          pages={settingsPages}
+          open={openSettings}
+          accountName={hostState.accountName}
+          accountKey={String(hostState.accountUserId)}
+          domains={domains}
+          billing={activeBridge.billing}
+          readyDomains={readyDomains}
+          dark={hostState.theme === 'dark'}
+          platform={hostState.platform}
+          openFeatures={openFeatures}
+          showToast={showToast}
+          navigate={(id) => { setOpenSettings(null); handleNavigate(id) }}
+          openSection={openSection}
+          onClose={() => setOpenSettings(null)}
+        />
+      )}
     </AppShell>
   )
 }
