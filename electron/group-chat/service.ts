@@ -1059,8 +1059,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       folderName: folder?.name ?? group.record.folderName ?? group.record.title,
       added: plan.writes.filter((write) => write.before === null).map((write) => write.path),
       modified: plan.writes.filter((write) => write.before !== null).map((write) => write.path),
-      conflicts: plan.conflicts.map(({ path: name, reason, modifiedAt, copyName }) => ({ path: name, reason, modifiedAt, copyName })),
-      deletions: plan.deletions.map(({ path: name, editedByCustomer }) => ({ path: name, editedByCustomer })),
+      conflicts: plan.conflicts.map(({ relativePath, reason, modifiedAt, copyName }) => ({ relativePath, reason, modifiedAt, copyName })),
+      deletions: plan.deletions.map(({ relativePath, editedByCustomer }) => ({ relativePath, editedByCustomer })),
     }
   }
 
@@ -1287,8 +1287,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         providerId: input.providerId,
         version: input.version,
         files: [
-          ...delta.files.map((file) => ({ path: file.path, change: base.has(file.path) ? 'modified' as const : 'added' as const, sizeBytes: file.size })),
-          ...delta.deleted.map((name) => ({ path: name, change: 'deleted' as const, sizeBytes: null })),
+          ...delta.files.map((file) => ({ relativePath: file.path, change: base.has(file.path) ? 'modified' as const : 'added' as const, sizeBytes: file.size })),
+          ...delta.deleted.map((name) => ({ relativePath: name, change: 'deleted' as const, sizeBytes: null })),
         ],
         pages: listPreviewPages(files.keys(), delta.files.map((file) => file.path)),
       }

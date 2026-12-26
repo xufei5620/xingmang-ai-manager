@@ -141,7 +141,7 @@ export async function planAdoption(input: {
       const copyName = findCopyPath(targetRoot, name, input.displayName, copyNames)
       copyNames.add(copyName)
       conflicts.push({
-        path: name,
+        relativePath: name,
         reason: target === null ? 'removed' : baseDigest === null && written === undefined ? 'exists' : 'edited',
         modifiedAt,
         copyName,
@@ -149,7 +149,7 @@ export async function planAdoption(input: {
         before: target,
       })
     } else if ((verdict === 'delete' || verdict === 'delete-edited') && target !== null) {
-      deletions.push({ path: name, editedByCustomer: verdict === 'delete-edited', before: target })
+      deletions.push({ relativePath: name, editedByCustomer: verdict === 'delete-edited', before: target })
     }
   }
   return { writes, conflicts, deletions }
@@ -344,17 +344,17 @@ export function resolveDecisions(plan: AdoptionPlan, decisions: AdoptionDecision
   const settled: Record<string, Fingerprint> = { ...ledger.settled }
   for (const conflict of plan.conflicts) {
     // 没选就按最不伤东西的来：两份都留。
-    const choice = decisions.conflicts[conflict.path] ?? 'both'
+    const choice = decisions.conflicts[conflict.relativePath] ?? 'both'
     if (choice === 'new') {
-      operations.push({ path: conflict.path, before: conflict.before, file: conflict.file })
+      operations.push({ path: conflict.relativePath, before: conflict.before, file: conflict.file })
       continue
     }
-    settled[conflict.path] = conflict.file.sha256
+    settled[conflict.relativePath] = conflict.file.sha256
     if (choice === 'both') operations.push({ path: conflict.copyName, before: null, file: conflict.file })
   }
   for (const deletion of plan.deletions) {
-    if (decisions.deletePaths.has(deletion.path)) operations.push({ path: deletion.path, before: deletion.before, file: null })
-    else settled[deletion.path] = null
+    if (decisions.deletePaths.has(deletion.relativePath)) operations.push({ path: deletion.relativePath, before: deletion.before, file: null })
+    else settled[deletion.relativePath] = null
   }
   for (const operation of operations) {
     written[operation.path] = operation.file?.sha256 ?? null

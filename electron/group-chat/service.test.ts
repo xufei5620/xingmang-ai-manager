@@ -325,7 +325,7 @@ describe('versions', () => {
     port.finish('codex', { 'index.html': 'codex 2', 'extra.css': null })
     const second = await untilStates(groupId, { codex: 'ready' })
     expect(second.members[0].versions).toMatchObject([{ number: 1, request: null }, { number: 2, request: '使用 Claude Code 的配色' }])
-    expect(data(await service.describeVersion({ groupId, providerId: 'codex', version: 2 }))).toMatchObject({ files: [{ path: 'index.html', change: 'modified' }], pages: ['index.html'] })
+    expect(data(await service.describeVersion({ groupId, providerId: 'codex', version: 2 }))).toMatchObject({ files: [{ relativePath: 'index.html', change: 'modified' }], pages: ['index.html'] })
 
     data(await service.selectVersion({ groupId, providerId: 'codex', version: 1 }))
     data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '放大字号', providerIds: ['codex'] }))
@@ -387,7 +387,7 @@ describe('writing a version into the project', () => {
     const { groupId, page } = await twoVersions()
     fs.writeFileSync(page, 'mine')
     const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
-    expect(preview.conflicts).toMatchObject([{ path: 'index.html', reason: 'edited' }])
+    expect(preview.conflicts).toMatchObject([{ relativePath: 'index.html', reason: 'edited' }])
     data(await service.adopt({ previewId: preview.previewId }))
     expect(fs.readFileSync(page, 'utf8')).toBe('mine')
   })

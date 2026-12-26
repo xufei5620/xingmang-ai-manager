@@ -89,7 +89,7 @@ describe('adopting a version', () => {
     const version = put(versionFiles, { '价目表.xlsx': 'ai' })
     fs.writeFileSync(path.join(target, '价目表.xlsx'), 'mine')
     const { plan } = await adopt(base, version)
-    expect(plan.conflicts).toMatchObject([{ path: '价目表.xlsx', reason: 'edited', copyName: '价目表（Codex）.xlsx' }])
+    expect(plan.conflicts).toMatchObject([{ relativePath: '价目表.xlsx', reason: 'edited', copyName: '价目表（Codex）.xlsx' }])
     expect(read('价目表.xlsx')).toBe('mine')
     expect(read('价目表（Codex）.xlsx')).toBe('ai')
   })
@@ -118,7 +118,7 @@ describe('adopting a version', () => {
     fs.rmSync(path.join(versionFiles, 'only-codex.css'))
     const { plan } = await adopt(base, put(versionFiles, { 'index.html': 'claude' }), first.journal.ledgerAfter)
     expect(plan.conflicts).toEqual([])
-    expect(plan.deletions).toEqual([{ path: 'only-codex.css', editedByCustomer: false, before: expect.any(String) }])
+    expect(plan.deletions).toEqual([{ relativePath: 'only-codex.css', editedByCustomer: false, before: expect.any(String) }])
     expect(read('index.html')).toBe('claude')
   })
 

@@ -227,7 +227,7 @@ export interface GroupChatVersionInput extends GroupChatVersionRef {
 }
 
 export interface GroupChatVersionFile {
-  readonly path: string
+  readonly relativePath: string
   readonly change: 'added' | 'modified' | 'deleted'
   readonly sizeBytes: number | null
 }
@@ -246,7 +246,7 @@ export interface GroupChatPreviewAdoptionInput extends GroupChatVersionInput {
 export type GroupChatConflictChoice = 'both' | 'new' | 'mine'
 
 export interface GroupChatConflict {
-  readonly path: string
+  readonly relativePath: string
   /** edited：客户改过；exists：客户那边已有同名文件；removed：客户已经删了。 */
   readonly reason: 'edited' | 'exists' | 'removed'
   readonly modifiedAt: string | null
@@ -255,7 +255,7 @@ export interface GroupChatConflict {
 }
 
 export interface GroupChatDeletion {
-  readonly path: string
+  readonly relativePath: string
   /** 这一版没有它了，可客户后来又改过。 */
   readonly editedByCustomer: boolean
 }

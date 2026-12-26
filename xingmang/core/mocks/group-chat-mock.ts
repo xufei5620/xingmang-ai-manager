@@ -73,8 +73,8 @@ export const mockGroupChatAdoptionPreview: GroupChatAdoptionPreview = {
   added: ['订花.html', '样式.css', '脚本.js', '图片/杏子.jpg', '图片/郁金香.jpg', '图片/向日葵.jpg', '图片/大波斯菊.jpg'],
   modified: [],
   conflicts: [
-    { path: 'index.html', reason: 'edited', modifiedAt: '2026-12-26T02:42:00.000Z', copyName: 'index（Codex）.html' },
-    { path: '价目表.xlsx', reason: 'edited', modifiedAt: '2026-12-26T02:15:00.000Z', copyName: '价目表（Codex）.xlsx' },
+    { relativePath: 'index.html', reason: 'edited', modifiedAt: '2026-12-26T02:42:00.000Z', copyName: 'index（Codex）.html' },
+    { relativePath: '价目表.xlsx', reason: 'edited', modifiedAt: '2026-12-26T02:15:00.000Z', copyName: '价目表（Codex）.xlsx' },
   ],
-  deletions: [{ path: '旧首页.html', editedByCustomer: false }],
+  deletions: [{ relativePath: '旧首页.html', editedByCustomer: false }],
 }
