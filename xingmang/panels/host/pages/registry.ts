@@ -18,6 +18,7 @@ export { teamworkPage } from './TeamworkPage'
 // AI 群聊（groupChat）
 
 // 机器人（bots）
+export { botsPage } from './BotsPage'
 
 // AI 智能体（agents）
 export { agentsPage } from './AgentsPage'
