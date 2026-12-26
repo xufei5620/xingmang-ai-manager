@@ -1,0 +1,61 @@
+// 不要改这里。这一份抄自 xingmang/core/works-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
+import type { UiResult, UiUnsubscribe } from './common'
+
+/** web 是能点能填的网页小工具，另外两种是生成出来的图片和视频。 */
+export type WorkKind = 'web' | 'image' | 'video'
+
+export interface AddedWork {
+  /** 只在界面和主程序之间用的编号，不是本地路径。 */
+  readonly id: string
+  readonly title: string
+  readonly kind: WorkKind
+  readonly inSidebar: boolean
+  /** 小预览图的地址。没有就画一块底色。 */
+  readonly previewUrl?: string
+}
+
+export interface RecentWork {
+  readonly id: string
+  readonly title: string
+  readonly kind: WorkKind
+}
+
+export interface WorksOverview {
+  readonly added: readonly AddedWork[]
+  /** 最近生成、还没放进应用中心的，新的在前。 */
+  readonly recent: readonly RecentWork[]
+  /** 最近生成的没读出来：放进来的照常能用，只是暂时没有可添加的。 */
+  readonly recentUnavailable: boolean
+}
+
+/** 作品那一层摆在主窗口里的位置，跟网页里量到的一样，单位是 CSS 像素。 */
+export interface WorkViewBounds {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+export type WorksErrorCode = 'NOT_FOUND' | 'BUSY' | 'TOO_MANY' | 'NOT_A_PAGE' | 'FAILED'
+
+export type WorksDomainEvent = { readonly sessionRevision: number } & (
+  | { readonly type: 'changed' }
+  | { readonly type: 'view'; readonly workId: string; readonly state: 'open' }
+  | { readonly type: 'view'; readonly workId: string; readonly state: 'failed'; readonly message: string }
+)
+
+export interface WorksDomainService {
+  getWorks(): Promise<UiResult<WorksOverview, WorksErrorCode>>
+  addWork(input: { readonly workId: string }): Promise<UiResult<{ readonly workId: string }, WorksErrorCode>>
+  /** 客户在系统的选择框里挑一个网页文件或网页文件夹，抄一份放进来。workId 为 null 表示没选。 */
+  importPage(input: { readonly from: 'file' | 'folder' }): Promise<UiResult<{ readonly workId: string | null }, WorksErrorCode>>
+  /** 只从应用中心拿掉。原来的图片、视频、网页文件都不动。 */
+  removeWork(input: { readonly workId: string }): Promise<UiResult<{ readonly removed: true }, WorksErrorCode>>
+  setInSidebar(input: { readonly workId: string; readonly inSidebar: boolean }): Promise<UiResult<{ readonly inSidebar: boolean }, WorksErrorCode>>
+  /** 在隔离、断网的一层里打开。登记好就回，打开了没有走 view 事件。同一时间只开一个。 */
+  openWork(input: { readonly workId: string; readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly opening: true }, WorksErrorCode>>
+  /** 窗口大小变了、弹窗出来了：挪位置，或者先藏起来。 */
+  placeWork(input: { readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly placed: boolean }, WorksErrorCode>>
+  closeWork(): Promise<UiResult<{ readonly closed: true }, WorksErrorCode>>
+  subscribe(listener: (event: WorksDomainEvent) => void): UiUnsubscribe
+}

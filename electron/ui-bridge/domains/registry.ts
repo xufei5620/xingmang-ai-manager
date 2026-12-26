@@ -35,6 +35,7 @@
 export { invitesDomain as invites } from './invites'
 
 // 灵感和作品（inspiration）
+export { worksDomain as works } from './works'
 
 // 插件和技能（skills）
 export { skillsDomain as skills } from './skills'

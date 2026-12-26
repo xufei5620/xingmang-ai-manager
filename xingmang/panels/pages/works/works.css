@@ -3,6 +3,8 @@
 /* 作品的图标底色浅，线条用深色，深色界面里底色不变，线条也不变 */
 .work-page .xm-app-tile { color: #22375a; }
 .work-frame { position: absolute; left: 20px; right: 20px; top: 66px; bottom: 18px; border-radius: 18px; overflow: hidden; background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 10px 30px #12294d14; }
+/* 主程序照着它的大小摆作品那一层 */
+.work-slot { position: absolute; inset: 0; }
 .work-message { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; background: var(--card); }
 .work-message > b { margin-top: 8px; font-size: 16px; }
 .work-message > span { color: var(--ink-3); }
