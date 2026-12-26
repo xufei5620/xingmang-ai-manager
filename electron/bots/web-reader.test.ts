@@ -1,0 +1,87 @@
+import zlib from 'node:zlib'
+import { describe, expect, it } from 'vitest'
+import { createWebReader, htmlToText, isAllowedByRobots, isPublicAddress, parseSiteAddress, type WebAnswer } from './web-reader'
+
+const signal = new AbortController().signal
+const limits = { articles: 20, textLength: 1_500, now: Date.parse('2026-12-24T00:00:00Z') }
+const html = (body: string, headers: Record<string, string> = {}): WebAnswer => ({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8', ...headers }, body: Buffer.from(body) })
+const missing: WebAnswer = { status: 404, headers: {}, body: Buffer.alloc(0) }
+const words = '这是一段足够长的正文，用来说明这篇文章讲了什么内容，里面没有别的东西，只是凑够字数。'.repeat(8)
+
+function setup(pages: Record<string, WebAnswer>, addresses: Record<string, string[]> = {}) {
+  const asked: string[] = []
+  const web = createWebReader({
+    resolve: async (host) => (addresses[host] ?? ['93.184.216.34']).map((address) => ({ address, family: address.includes(':') ? 6 : 4 })),
+    async send(url) {
+      asked.push(url.href)
+      return pages[url.href] ?? missing
+    },
+  })
+  return { web, asked }
+}
+
+describe('web reader', () => {
+  it('accepts ordinary sites only', () => {
+    expect(parseSiteAddress('example.com')?.href).toBe('https://example.com/')
+    expect(parseSiteAddress('http://news.example.com/a')?.href).toBe('https://news.example.com/a')
+    for (const address of ['localhost', '192.168.1.1', 'https://[::1]/', 'example.com:8080', 'file:///etc/passwd', 'https://a:b@example.com', 'router.local', 'javascript:alert(1)', '例子', '']) expect(parseSiteAddress(address), address).toBeNull()
+  })
+
+  it('knows which addresses are on the inside', () => {
+    for (const address of ['127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.0.9', '169.254.169.254', '100.64.1.1', '::1', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '2002:7f00:1::', '0.0.0.0']) expect(isPublicAddress(address), address).toBe(false)
+    for (const address of ['93.184.216.34', '198.18.0.5', '2606:4700::1111']) expect(isPublicAddress(address), address).toBe(true)
+  })
+
+  it('does not connect when any of the addresses is on the local network', async () => {
+    const { web, asked } = setup({}, { 'example.com': ['93.184.216.34', '192.168.1.1'] })
+    await expect(web.readPage('example.com', 100, signal)).rejects.toThrow('无法读取 example.com')
+    expect(asked).toEqual([])
+  })
+
+  it('does not follow a redirect to another site or to the local network', async () => {
+    for (const location of ['https://evil.example/x', 'http://192.168.1.1/']) {
+      const { web, asked } = setup({ 'https://example.com/': { status: 302, headers: { location }, body: Buffer.alloc(0) } })
+      await expect(web.readPage('example.com', 100, signal)).rejects.toThrow()
+      expect(asked.every((url) => url.startsWith('https://example.com/'))).toBe(true)
+    }
+  })
+
+  it('reads the feed of a site and only follows links on that site', async () => {
+    const item = (title: string, link: string, date: string, text = words) => `<item><title>${title}</title><link>${link}</link><pubDate>${date}</pubDate><description><![CDATA[<p>${text}</p>]]></description></item>`
+    const { web, asked } = setup({
+      'https://example.com/': html('<head><link rel="alternate" type="application/rss+xml" href="/feed"></head>'),
+      'https://example.com/feed': { status: 200, headers: { 'content-type': 'application/rss+xml' }, body: Buffer.from(`<rss><channel>${item('新的', 'https://example.com/1', 'Wed, 23 Dec 2026 00:00:00 GMT')}${item('别人的', 'https://evil.example/2', 'Wed, 23 Dec 2026 00:00:00 GMT')}${item('旧的', 'https://example.com/3', 'Wed, 01 Jan 2025 00:00:00 GMT')}</channel></rss>`) },
+    })
+    expect((await web.collect('example.com', limits, signal)).map(({ title, url }) => [title, url])).toEqual([['新的', 'https://example.com/1']])
+    expect(asked.some((url) => url.includes('evil'))).toBe(false)
+  })
+
+  it('reads article links when there is no feed, and respects robots.txt', async () => {
+    const { web, asked } = setup({
+      'https://example.com/robots.txt': { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from('User-agent: *\nDisallow: /private') },
+      'https://example.com/': html('<a href="/a">一篇标题足够长的文章</a><a href="/private/b">另一篇标题足够长的文章</a><a href="/about">关于</a>'),
+      'https://example.com/a': html(`<nav>导航</nav><article><p>${words}</p></article><aside>推荐</aside>`),
+    })
+    const articles = await web.collect('example.com', limits, signal)
+    expect(articles).toHaveLength(1)
+    expect(articles[0]!.text).not.toMatch(/导航|推荐/)
+    expect(asked).not.toContain('https://example.com/private/b')
+  })
+
+  it('gives up on a page that unpacks into something huge', async () => {
+    const { web } = setup({ 'https://example.com/': { status: 200, headers: { 'content-type': 'text/html', 'content-encoding': 'gzip' }, body: zlib.gzipSync(Buffer.alloc(8 * 1024 * 1024, 97)) } })
+    await expect(web.readPage('example.com', 100, signal)).rejects.toThrow('无法读取')
+  })
+
+  it('applies the longest robots rule and is not slowed down by a hostile one', () => {
+    expect(isAllowedByRobots('User-agent: *\nDisallow: /a\nAllow: /a/b', '/a/b/c')).toBe(true)
+    expect(isAllowedByRobots('User-agent: *\nDisallow: /*.pdf$', '/x.pdf')).toBe(false)
+    const start = Date.now()
+    isAllowedByRobots(`User-agent: *\nDisallow: /${'*a'.repeat(5_000)}$`, `/${'a'.repeat(20_000)}b`)
+    expect(Date.now() - start).toBeLessThan(1_000)
+  })
+
+  it('leaves scripts and styles out of the text', () => {
+    expect(htmlToText('<style>a{}</style><p>你好</p><script>alert("<p>坏</p>")</script>')).toBe('你好')
+  })
+})

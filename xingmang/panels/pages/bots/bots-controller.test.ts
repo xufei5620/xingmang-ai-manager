@@ -1,0 +1,159 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { CompanionDetail, CompanionDomainEvent, CompanionDomainService, CompanionDraft } from '../../../core/companion-contract'
+import { allowedDraft, newsSetupBot, overview, reviewDraft, salesDoneBot, tidyBot } from '../../fixtures/bots'
+import type { ToastMessage } from '../../ui/Toast'
+import { createBotsController } from './bots-controller'
+
+const ok = <TData>(data: TData) => ({ ok: true as const, data })
+const refused = (code: string, customerMessage: string) => ({ ok: false as const, error: { code, customerMessage, retryable: false } })
+const settle = () => new Promise((resolve) => { setTimeout(resolve, 0) })
+
+function setUp(methods: Partial<Record<keyof CompanionDomainService, (input: never) => unknown>>) {
+  const calls: [string, Record<string, unknown>][] = []
+  const toasts: ToastMessage[] = []
+  let emit: (event: CompanionDomainEvent) => void = () => undefined
+  let id = 0
+  const service = new Proxy({}, {
+    get: (_, name: keyof CompanionDomainService) => (input: never) => {
+      if (name === 'subscribe') {
+        emit = input as typeof emit
+        return () => undefined
+      }
+      if (name === 'getOverview') return Promise.resolve(ok(overview))
+      calls.push([name, input])
+      return Promise.resolve(methods[name]?.(input))
+    },
+  }) as CompanionDomainService
+  const controller = createBotsController({ service: () => service, newId: () => `id-${id += 1}`, showToast: (toast) => { toasts.push(toast) }, onOpenMail: vi.fn(), onRecharge: vi.fn(), onChangeStartAtLogin: vi.fn() })
+  controller.connect()
+  const names = () => calls.map(([name]) => name)
+  return { controller, actions: controller.actions, calls, names, toasts, emit: (event: CompanionDomainEvent) => emit(event) }
+}
+
+async function openBot(bot: CompanionDetail, methods: Parameters<typeof setUp>[0]) {
+  const setup = setUp({ getCompanion: () => ok(bot), ...methods })
+  await setup.actions.onOpenBot(bot.companionId)
+  setup.calls.length = 0
+  return setup
+}
+
+async function openDraft(draft: CompanionDraft, methods: Parameters<typeof setUp>[0]) {
+  const setup = setUp({ describeDraft: () => ok(draft), ...methods })
+  await setup.actions.onDescribe('核对销售表')
+  setup.calls.length = 0
+  return setup
+}
+
+function shownBot(controller: ReturnType<typeof setUp>['controller']): CompanionDetail {
+  const { view } = controller.getState()
+  if (view.page !== 'detail') throw new Error('expected a bot')
+  return view.bot
+}
+
+describe('createBotsController', () => {
+  it('saves the edit first and tries with the new revision', async () => {
+    const { actions, calls } = await openDraft({ ...allowedDraft, revision: 4 }, {
+      updateDraft: ({ name }: { name: string }) => ok({ ...allowedDraft, name, revision: 5 }),
+      tryDraft: () => ok({ ...allowedDraft, phase: 'trying', revision: 6 }),
+    })
+    void actions.onChangeDraft({ name: '新名字' })
+    await actions.onTryDraft()
+    expect(calls).toMatchObject([['updateDraft', { revision: 4, name: '新名字' }], ['tryDraft', { revision: 5 }]])
+  })
+
+  it('does not try, enable or confirm after an edit was refused', async () => {
+    const draft = await openDraft({ ...reviewDraft, revision: 4 }, { updateDraft: () => refused('INVALID_INPUT', '名称太长') })
+    void draft.actions.onChangeDraft({ name: 'x' })
+    expect(await draft.actions.onEnableDraft()).toBe(false)
+    expect(draft.names()).toEqual(['updateDraft'])
+    expect(draft.toasts).toEqual([{ text: '名称太长' }])
+
+    const tidy = await openBot(tidyBot, { updateTidyPlan: () => refused('INVALID_INPUT', '已有同名的文件夹') })
+    const renamed = tidy.actions.onRenameTidyFolder('tidy', 'images', '文档')
+    const confirmed = tidy.actions.onConfirmTidy('tidy')
+    expect(await renamed).toBe(false)
+    expect(await confirmed).toBe(false)
+    expect(tidy.names()).toEqual(['updateTidyPlan'])
+  })
+
+  it('starts paid work once however often it is clicked', async () => {
+    let answer: (value: unknown) => void = () => undefined
+    const { actions, calls } = await openBot(salesDoneBot, { runNow: () => new Promise((resolve) => { answer = resolve }) })
+    const clicks = [actions.onRun('sales'), actions.onRun('sales'), actions.onRun('sales')]
+    await settle()
+    answer(ok(salesDoneBot))
+    expect(await Promise.all(clicks)).toEqual([true, true, true])
+    expect(calls).toHaveLength(1)
+  })
+
+  it('keeps the same number only while it is unsure whether the request arrived', async () => {
+    const replies: (() => unknown)[] = [
+      () => Promise.reject(new Error('gone')),
+      () => refused('OPERATION_FAILED', '请重试'),
+      () => refused('INSUFFICIENT_BALANCE', '余额不足'),
+      () => ok(salesDoneBot),
+      () => ok(salesDoneBot),
+    ]
+    const { actions, calls } = await openBot(salesDoneBot, { runNow: () => replies.shift()?.() })
+    for (let click = 0; click < 5; click += 1) await actions.onRun('sales')
+    expect(calls.map(([, { clientRequestId }]) => clientRequestId)).toEqual(['id-1', 'id-1', 'id-1', 'id-2', 'id-3'])
+  })
+
+  it('counts every quick click on the time and on the topics', async () => {
+    const sales = await openBot(salesDoneBot, { updateSettings: ({ schedule }: { schedule: CompanionDetail['schedule'] }) => ok({ ...salesDoneBot, schedule }) })
+    const minutes = ['22:00', '22:30', '23:00']
+    const saves = minutes.map((time) => {
+      const saved = sales.actions.onChangeSettings('sales', { schedule: { ...shownBot(sales.controller).schedule, time } })
+      expect(shownBot(sales.controller).schedule.time).toBe(time)
+      return saved
+    })
+    await Promise.all(saves)
+    expect(shownBot(sales.controller).schedule.time).toBe('23:00')
+
+    const news = await openBot({ ...newsSetupBot, news: { ...newsSetupBot.news!, topics: [] } }, { updateNewsSettings: ({ topics }: { topics: string[] }) => ok({ ...newsSetupBot, news: { ...newsSetupBot.news!, topics } }) })
+    const added = ['陶艺', '茶具'].map((topic) => news.actions.onChangeNews('news', { topics: [...shownBot(news.controller).news!.topics, topic] }))
+    await Promise.all(added)
+    expect(news.calls.at(-1)?.[1]).toMatchObject({ topics: ['陶艺', '茶具'] })
+  })
+
+  it('shows the stored value again when a change was refused', async () => {
+    const { controller, actions } = await openBot(salesDoneBot, { updateSettings: () => refused('AI_UNAVAILABLE', '所选 AI 暂不可用') })
+    await actions.onChangeSettings('sales', { ai: 'grok' })
+    expect(shownBot(controller).ai).toBe(salesDoneBot.ai)
+  })
+
+  it('puts a deleted memory back', async () => {
+    const [memory] = salesDoneBot.memories
+    const { actions, calls, toasts } = await openBot(salesDoneBot, { removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot) })
+    await actions.onRemoveMemory('sales', memory!.memoryId)
+    expect(toasts[0]?.actionLabel).toBe('撤销')
+    toasts[0]?.onAction?.()
+    await settle()
+    expect(calls.at(-1)).toEqual(['saveMemory', { companionId: 'sales', text: memory!.text }])
+  })
+
+  it('comes back to the same draft, and starts over with the same words after stopping', async () => {
+    const writing: CompanionDraft = { ...allowedDraft, phase: 'writing', revision: 1 }
+    const { controller, actions, emit } = await openDraft(writing, { discardDraft: () => ok(null) })
+    actions.onOpenOverview()
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: { ...writing, phase: 'configuring', revision: 2 } })
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: writing })
+    expect(controller.getState().view.page).toBe('overview')
+    actions.onCreate()
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'configuring' } })
+    await actions.onDiscardDraft()
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null, request: writing.request })
+  })
+
+  it('does not jump back to a bot opened before another one', async () => {
+    const waiting = new Map<string, (value: unknown) => void>()
+    const { controller, actions } = setUp({ getCompanion: ({ companionId }: { companionId: string }) => new Promise((resolve) => { waiting.set(companionId, resolve) }) })
+    void actions.onOpenBot('news')
+    void actions.onOpenBot('sales')
+    waiting.get('sales')?.(ok(salesDoneBot))
+    await settle()
+    waiting.get('news')?.(ok(newsSetupBot))
+    await settle()
+    expect(shownBot(controller).companionId).toBe('sales')
+  })
+})
