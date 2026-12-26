@@ -5,7 +5,7 @@ import { trustedCommandEnvironment } from '../command-runner'
 import type { UiAccountLease, UiPlatformId } from '../ui-bridge/core/common'
 import { findSpeechEngine, speechEngineDirectories } from './engine-package'
 import { createMicrophoneAccess, describesMicrophoneUse } from './microphone-access'
-import { speechDetectorModel, speechModelBucketDirectory, speechModelFiles, speechVoiceModel } from './model-files'
+import { speechDetectorModel, speechModelFiles, speechVoiceModel } from './model-files'
 import { createSpeechModelStore } from './model-store'
 import { createRecognizerProcess } from './recognizer-process'
 import { openRecorder } from './recorder-window'
@@ -50,6 +50,11 @@ function describesMicrophone(platform: NodeJS.Platform): boolean {
   }
 }
 
+/** Windows 上收到任务栏的窗口也算 visible，要连着最小化一起看。 */
+export function isMainWindowVisible(window: BrowserWindow | null): boolean {
+  return window !== null && !window.isDestroyed() && window.isVisible() && !window.isMinimized()
+}
+
 export function watchMainWindow(window: BrowserWindow | null, listener: (change: SpeechOwnerChange) => void): () => void {
   if (!window || window.isDestroyed()) {
     listener('gone')
@@ -86,15 +91,15 @@ export function createSpeechService(options: SpeechServiceOptions): SpeechServic
   const engineDirectory = findSpeechEngine(speechEngineDirectories({
     isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath(),
   }), platform, arch)
-  const open = engineDirectory !== null && speechModelBucketDirectory !== null && describesMicrophone(platform)
+  const open = engineDirectory !== null && describesMicrophone(platform)
   options.log('info', 'speech.availability', open ? '语音听写可以用' : '语音听写没开放',
-    `识别库${engineDirectory ? '在' : '不在'}，语音包地址${speechModelBucketDirectory ? '已定' : '待定'}`)
+    `识别库${engineDirectory ? '在' : '不在'}`)
 
   return createSpeechServiceFromParts<MessagePortMain>({
     open,
     platform: uiPlatform(platform),
     currentLease: options.currentLease,
-    models: createSpeechModelStore({ directory, files: speechModelFiles, bucketDirectory: speechModelBucketDirectory, fetch: options.fetch }),
+    models: createSpeechModelStore({ directory, files: speechModelFiles, fetch: options.fetch }),
     recognizer: createRecognizerProcess({
       fork: () => utilityProcess.fork(path.join(__dirname, 'recognizer-worker.js'), [], {
         serviceName: 'Speech recognizer',
@@ -118,6 +123,7 @@ export function createSpeechService(options: SpeechServiceOptions): SpeechServic
       askSystem: () => systemPreferences.askForMediaAccess('microphone'),
       openAddress: (address) => shell.openExternal(address),
     }),
+    isOwnerVisible: () => isMainWindowVisible(options.mainWindow()),
     createAudioChannel() {
       const { port1, port2 } = new MessageChannelMain()
       return { recorder: port1, recognizer: port2 }

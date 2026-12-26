@@ -1,14 +1,22 @@
 import { randomUUID } from 'node:crypto'
-import type { BrowserWindow, BrowserWindowConstructorOptions, MessageChannelMain, MessagePortMain } from 'electron'
+import type { BrowserWindow, BrowserWindowConstructorOptions, MessageChannelMain, MessagePortMain, Session, WebContents } from 'electron'
 import { isRecorderFile, recorderOrigin, recorderPageUrl, serveRecorderFile } from './recorder-page'
 import { classifyMicrophoneError, parseRecorderReport, recorderChannel, type RecorderCommand, type RecorderFailure } from './recorder-protocol'
 
 /**
  * 录音窗口。整个软件里只有它拿得到麦克风，听写开始才建，停了马上销毁；主界面、画布照旧拿不到。
  *
- * 它只加载写死在代码里的那一页，分区每次随机、不落盘，别的地址一律不通。录到的声音从端口直接
+ * 它只加载写死在代码里的那一页，分区不落盘，别的地址一律不通。录到的声音从端口直接
  * 给识别进程，主进程不经手，也没有哪一步写进文件。
  */
+
+/**
+ * 每次启动随机一个，几次听写共用。Electron 没有收回分区的办法，每听写一次就换一个的话，
+ * 软件开着不关会越攒越多；那一页什么都不存，共用不会把上一次的东西带到下一次。
+ */
+const recorderPartition = `xingmang-speech-${randomUUID()}`
+/** 现在开着的录音窗口。分区是共用的，麦克风只认这里面的，关掉的那一刻就拿掉。 */
+const openRecorders = new Set<WebContents>()
 
 /** 开麦这么久还没成，当打不开。Mac 上问客户的那一步在开窗口之前，不算在里面。 */
 const startTimeoutMs = 10_000
@@ -46,7 +54,7 @@ export function recorderWindowOptions(preloadPath: string): BrowserWindowConstru
     title: '语音听写',
     webPreferences: {
       preload: preloadPath,
-      partition: `xingmang-speech-${randomUUID()}`,
+      partition: recorderPartition,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -76,6 +84,7 @@ export function openRecorder(parts: RecorderWindowParts, audio: MessagePortMain,
 
   function destroy(): void {
     state = 'over'
+    openRecorders.delete(contents)
     clearTimeout(startTimer)
     // 没交出去的端口留着就是一头开着的通道，识别进程会一直等声音。
     if (!handedOver) audio.close()
@@ -98,7 +107,8 @@ export function openRecorder(parts: RecorderWindowParts, audio: MessagePortMain,
     events.onLost(detail)
   }
 
-  secureRecorderSession(window)
+  secureRecorderSession(contents.session)
+  openRecorders.add(contents)
   contents.setWindowOpenHandler(() => ({ action: 'deny' }))
   contents.on('will-navigate', (event) => event.preventDefault())
   contents.on('will-redirect', (event) => event.preventDefault())
@@ -157,16 +167,15 @@ export function openRecorder(parts: RecorderWindowParts, audio: MessagePortMain,
   }
 }
 
-/** 这个分区里只有两个写死的地址通，只有麦克风给，而且只给这个窗口自己的那一页。 */
-function secureRecorderSession(window: BrowserWindow): void {
-  const contents = window.webContents
-  const { session } = contents
+/** 这个分区里只有两个写死的地址通，只有麦克风给，而且只给开着的录音窗口自己的那一页。 */
+function secureRecorderSession(session: Session): void {
+  // 同一个分区只能登记一次，再登记会报错。登记放在最后做：它在，前面几道就都在。
+  if (session.protocol.isProtocolHandled('https')) return
 
-  function isOwnPage(requester: Electron.WebContents | null, url: string | undefined): boolean {
-    return requester === contents && url !== undefined && URL.canParse(url) && new URL(url).origin === recorderOrigin
+  function isOwnPage(requester: WebContents | null, url: string | undefined): boolean {
+    return requester !== null && openRecorders.has(requester) && url !== undefined && URL.canParse(url) && new URL(url).origin === recorderOrigin
   }
 
-  session.protocol.handle('https', (request) => serveRecorderFile(request.url))
   session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isRecorderFile(details.url) }))
   session.setPermissionRequestHandler((requester, permission, callback, details) => {
     const mediaTypes = 'mediaTypes' in details ? details.mediaTypes : undefined
@@ -178,4 +187,5 @@ function secureRecorderSession(window: BrowserWindow): void {
   session.setDevicePermissionHandler(() => false)
   session.setDisplayMediaRequestHandler(null)
   session.on('will-download', (event) => event.preventDefault())
+  session.protocol.handle('https', (request) => serveRecorderFile(request.url))
 }

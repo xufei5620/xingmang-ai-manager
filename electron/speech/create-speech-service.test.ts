@@ -25,7 +25,7 @@ vi.mock('electron', () => ({
   utilityProcess: { fork: electron.fork },
 }))
 
-import { createSpeechService, recognizerEnvironment, watchMainWindow } from './create-speech-service'
+import { createSpeechService, isMainWindowVisible, recognizerEnvironment, watchMainWindow } from './create-speech-service'
 
 afterEach(() => vi.clearAllMocks())
 
@@ -58,6 +58,18 @@ describe('speech service on Electron', () => {
     for (const name of Object.keys(result)) {
       expect(['systemroot', 'windir', 'systemdrive', 'path', 'temp', 'tmp', 'tmpdir', 'lang', 'lc_all']).toContain(name.toLowerCase())
     }
+  })
+
+  it.each([
+    ['on screen', { visible: true, minimized: false, destroyed: false }, true],
+    ['minimized, which Windows still calls visible', { visible: true, minimized: true, destroyed: false }, false],
+    ['hidden in the tray', { visible: false, minimized: false, destroyed: false }, false],
+    ['closed', { visible: true, minimized: false, destroyed: true }, false],
+  ])('knows whether the main window can be seen: %s', (_name, window, expected) => {
+    expect(isMainWindowVisible({
+      isVisible: () => window.visible, isMinimized: () => window.minimized, isDestroyed: () => window.destroyed,
+    } as unknown as BrowserWindow)).toBe(expected)
+    expect(isMainWindowVisible(null)).toBe(false)
   })
 
   it('follows the main window and lets go of it again', () => {
