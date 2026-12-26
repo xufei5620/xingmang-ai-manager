@@ -74,6 +74,7 @@ function createRuntime(userDataDirectory: string) {
     captureAccount: () => ({ lease: alice, isCurrent: () => true }),
     readLaunchAtLogin: async () => null,
     writeLaunchAtLogin: async () => undefined,
+    externalShell: { openPath: unused, openExternal: unused }, connectedDomainIds: unused, readAppActivity: unused,
   }
   return { runtime: createAutomationsRuntime(environment) }
 }
