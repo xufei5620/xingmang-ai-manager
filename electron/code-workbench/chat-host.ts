@@ -9,7 +9,7 @@ import type { UiResult } from '../ui-bridge/core/common'
  * 每个项目的文件夹是客户在系统选择框里选的，由这边记着：对话服务给的文件夹许可只能用一次，
  * 重新打开软件以后也不认，所以每开一段新对话、每接回一段旧对话，都拿这边记着的路径再要一次。
  */
-export interface CodeWorkbenchChat extends Pick<ChatDomainService, 'createConversation' | 'subscribe'>, Pick<NativeChatService, 'getActiveTurns'> {
+export interface CodeWorkbenchChat extends Pick<ChatDomainService, 'createConversation' | 'getProviderOptions' | 'subscribe'>, Pick<NativeChatService, 'getActiveTurns'> {
   /** 这两样收完整路径，只在主进程里用。 */
   readonly hosted: {
     grantFolder(projectPath: string): Promise<UiResult<ChatProjectFolderRef, ChatErrorCode>>

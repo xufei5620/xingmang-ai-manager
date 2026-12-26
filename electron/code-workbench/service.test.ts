@@ -226,6 +226,15 @@ describe('code workbench conversations', () => {
     expect(fixture.events[0].snapshot.projects[0].conversations[0].detail).toBe('修改文件')
   })
 
+  it('opens with the permission the customer chose for this AI, or else the most careful one', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    await fixture.open(projectId)
+    fixture.fake.controls.savedPermission = 'full-access'
+    await fixture.open(projectId)
+    expect(fixture.fake.created).toMatchObject([{ permissionMode: 'ask' }, { permissionMode: 'full-access' }])
+  })
+
   it('passes on why an AI cannot be used, and never keeps a conversation that was not opened', async () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()
@@ -394,6 +403,21 @@ describe('code workbench account changes', () => {
     fixture.fake.active.clear()
     await fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 2 })
     expect(fixture.events.at(-1)).toMatchObject({ sessionRevision: 2, snapshot: { projects: [{ conversations: [{ state: 'failed', detail: '已中断' }] }] } })
+  })
+
+  it('never opens a folder of the person who left for the next one', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { chat } = fixture.fake
+    const readOptions = chat.getProviderOptions
+    chat.getProviderOptions = async (input) => {
+      fixture.beginSwitch()
+      await fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+      return readOptions(input)
+    }
+    expect(await fixture.service.createConversation({ projectId, providerId: 'codex' })).toMatchObject({ ok: false })
+    expect(fixture.fake.created).toEqual([])
+    expect((await fixture.workspace()).projects).toEqual([])
   })
 
   it('does nothing while signed out and leaves nothing behind once disposed', async () => {

@@ -1,5 +1,5 @@
 import path from 'node:path'
-import type { ChatConversationDetail, ChatDomainEvent, ChatErrorCode, ChatMessageRecord } from '../ui-bridge/core/chat-contract'
+import type { ChatConversationDetail, ChatDomainEvent, ChatErrorCode, ChatMessageRecord, ChatPermissionMode, ChatProviderOptionsSnapshot } from '../ui-bridge/core/chat-contract'
 import type { UiResult } from '../ui-bridge/core/common'
 import type { CodeWorkbenchChat } from './chat-host'
 
@@ -9,7 +9,7 @@ function refused(code: ChatErrorCode, customerMessage = `对话服务拒绝：${
 
 /**
  * 照对话服务的规矩来的假的一份：文件夹许可只能用一次；重新打开软件以后（restart），以前的对话
- * 要拿原来的文件夹接回来才认得。
+ * 要拿原来的文件夹接回来才认得；没说用哪一档权限的不让开。
  */
 export function createFakeChat() {
   let nextId = 0
@@ -18,13 +18,15 @@ export function createFakeChat() {
   const grants = new Map<string, string>()
   const active = new Set<string>()
   const listeners = new Set<(event: ChatDomainEvent) => void>()
-  const created: Array<{ readonly providerId: string; readonly title?: string; readonly folder: string }> = []
+  const created: Array<{ readonly providerId: string; readonly title?: string; readonly folder: string; readonly permissionMode: ChatPermissionMode }> = []
   const controls = {
     created,
     listeners,
     active,
     /** 换一种结果给下一次新开对话。 */
     refuseCreate: null as UiResult<never, ChatErrorCode> | null,
+    /** 客户在首页给这个工具定过的那一档。 */
+    savedPermission: null as ChatPermissionMode | null,
     refusedFolders: new Set<string>(),
     sessionRevision: 1,
     emit(event: ChatDomainEvent) {
@@ -47,16 +49,22 @@ export function createFakeChat() {
     },
   }
   const chat: CodeWorkbenchChat = {
-    async createConversation({ providerId, title, projectFolderId }) {
+    async getProviderOptions() {
+      return { ok: true, data: {
+        selectedPermissionMode: controls.savedPermission, permissionSupport: { supported: true, modes: ['ask', 'full-access'], defaultMode: 'ask' },
+      } as unknown as ChatProviderOptionsSnapshot }
+    },
+    async createConversation({ providerId, title, projectFolderId, permissionMode }) {
       if (controls.refuseCreate) return controls.refuseCreate
       const folder = grants.get(projectFolderId ?? '')
       if (folder === undefined) return refused('INVALID_INPUT')
       grants.delete(projectFolderId ?? '')
       if (title?.includes('不合适')) return refused('INVALID_INPUT')
+      if (!permissionMode) return refused('PERMISSION_MODE_REQUIRED')
       const conversationId = `chat-${nextId += 1}`
       saved.set(conversationId, folder)
       rooms.add(conversationId)
-      created.push({ providerId, title, folder })
+      created.push({ providerId, title, folder, permissionMode })
       return { ok: true, data: { conversationId } as ChatConversationDetail }
     },
     getActiveTurns: () => [...active].map((conversationId) => ({ conversationId, turnId: 't1', origin: 'home' as const })),

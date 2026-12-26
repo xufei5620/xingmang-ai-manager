@@ -260,9 +260,15 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   }
 
   async function startConversation(target: Session, project: StoredProject, providerId: CodeWorkbenchProviderId, title?: string): Promise<StoredConversation> {
+    // 对话服务不替客户定权限：客户在首页定过的用那一个，没定过的用这个工具最稳妥的一档，开出来以后格子里能改。
+    const options = await chat.getProviderOptions({ providerId })
+    if (!options.ok) refuseChat(options.error)
+    if (!isLive(target)) refuse('OPEN_FAILED', true)
+    const { selectedPermissionMode, permissionSupport } = options.data
+    const permissionMode = selectedPermissionMode ?? (permissionSupport.supported ? permissionSupport.defaultMode : undefined)
     const input = async () => {
       const folder = await chat.hosted.grantFolder(project.path)
-      return folder.ok ? { providerId, projectFolderId: folder.data.folderId } : refuseChat(folder.error)
+      return folder.ok ? { providerId, permissionMode, projectFolderId: folder.data.folderId } : refuseChat(folder.error)
     }
     let created = await chat.createConversation(title === undefined ? await input() : { ...await input(), title })
     // 对话服务对名字查得更细，名字不合适不该让对话开不了。新开一段不花钱，许可要重新拿。
