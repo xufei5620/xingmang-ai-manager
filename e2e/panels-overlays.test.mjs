@@ -36,7 +36,8 @@ function check(name, run) {
       await run(page)
     } finally {
       await page.setViewportSize(viewport)
-      await page.emulateMedia({ reducedMotion: null })
+      // null 是“跟着电脑的设置走”，不是恢复：Windows 的检查机器关着动画，纸飞机那类动画就不出来了。
+      await page.emulateMedia({ reducedMotion: 'no-preference' })
     }
   })
 }
