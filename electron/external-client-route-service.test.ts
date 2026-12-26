@@ -107,7 +107,7 @@ describe('external clients follow the route in the main process', () => {
     const fetchAvailableModels = vi.fn(async () => ['test-model'])
     const readCurrentManagedCliKeys = vi.fn(async () => [])
     const externalClientsChanged = vi.fn()
-    const runAccountWork = vi.fn((task: () => Promise<void>) => task())
+    const runAccountWork = vi.fn(<T,>(task: () => Promise<T>) => task())
     const routeTimers: { callback: () => void; delayMs: number }[] = []
     const { context, runtime, service } = createService(fetchAvailableModels, {
       getRelaySiteId: () => session.site,

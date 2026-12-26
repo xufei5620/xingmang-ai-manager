@@ -397,6 +397,8 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): () => void {
       return service.fillToolTemplateDefaults((provider) => { options.backupStore.create(provider, 'pre-save', undefined, context) }, retry)
     },
   })
-  void ctx.accountSessionReady.then(() => setup?.accountChanged())
+  // 恢复成败都算结束；没恢复成的那种 account() 自己会答「还没有账号」。
+  const sessionSettled = () => setup?.accountChanged()
+  void ctx.accountSessionReady.then(sessionSettled, sessionSettled)
   return () => setup?.bind(null)
 }
