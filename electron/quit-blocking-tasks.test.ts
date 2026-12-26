@@ -166,9 +166,9 @@ describe('unfinished work before restarting to install an update', () => {
   })
 
   it('adds up unfinished work reported by the 1.0 domains and names it in both questions', () => {
-    const work = [{ label: '自动任务', count: 1, mayCost: true }, { label: '群聊', count: 1 }, { label: '自动任务', count: 2 }]
+    const work = [{ label: '自动任务', count: 1, mayCost: true }, { label: '群聊', count: 1, mayCost: false }, { label: '自动任务', count: 2, mayCost: false }]
     expect(buildUnfinishedRestartWorkPrompt([], work)).toMatchObject({ kinds: [], detail: '自动任务还有 3 项未完成，或群聊还有 1 项未完成。现在重启将停止这些任务，可能已产生扣费。' })
-    const free = [{ label: '下载', count: 1 }]
+    const free = [{ label: '下载', count: 1, mayCost: false }]
     expect(buildUnfinishedRestartWorkPrompt([], free)?.detail).toBe('下载还有 1 项未完成。现在重启将停止这些任务。')
     expect(buildChatReplyQuitPrompt([], free)?.message).toBe('下载还有 1 项未完成，现在退出将停止。')
     expect(buildChatReplyQuitPrompt([], [])).toBeNull()
