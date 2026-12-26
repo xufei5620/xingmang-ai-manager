@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set(), window: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -17,7 +17,7 @@ function installFakeBridge() {
     calls.push([name, ...args])
     return act(...args)
   }
-  const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true, supportsDisplayNameUpdate: true, supportsChangePassword: true, supportsRememberLogin: true, supportsLoginDevices: true, passwordMinLength: 8, passwordMaxLength: 20, ...setup.capabilities }
+  const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true, supportsDisplayNameUpdate: true, supportsChangePassword: true, supportsRememberLogin: true, supportsLoginDevices: true, supportsSavedAccountSwitch: true, passwordMinLength: 8, passwordMaxLength: 20, ...setup.capabilities }
   let displayName = '示例'
   let remembered = true
   let devices = [
@@ -62,6 +62,14 @@ function installFakeBridge() {
       cancelTwoFactorLogin: record('cancelCode', async () => ok({ cancelled: true, customerMessage: '原密码已失效，新密码还没有设置成功。' })),
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
+      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: true }),
+      listSavedAccounts: async () => ok([
+        { savedAccountId: 's7', username: 'demo', displayName: '示例', isCurrent: true, sessionExpired: false },
+        { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
+        { savedAccountId: 's9', username: 'old', displayName: null, isCurrent: false, sessionExpired: true },
+      ]),
+      switchSavedAccount: record('switchAccount', async () => ok({ switched: true })),
+      login: record('login', async () => ok({ status: 'needs-two-factor' })),
       listLoginDevices: async () => ok(devices),
       revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
       logout: record('logout', async () => {
@@ -71,7 +79,7 @@ function installFakeBridge() {
       subscribe: listen('account'),
     },
     chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), subscribe: quiet },
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
       list: async () => ok(setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates']),
@@ -147,10 +155,12 @@ export default function register({ check, open }) {
     await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
     await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
     await page.locator('.composer').waitFor()
-    await page.getByRole('button', { name: '示例', exact: false }).first().click()
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '设置' }).click()
     await settings(page).waitFor()
     if (section) await settings(page).getByRole('button', { name: section, exact: true }).click()
   }
+  const openAccountMenu = (page) => page.getByRole('button', { name: '示例', exact: false }).first().click()
   const settings = (page) => page.getByRole('dialog', { name: '设置' })
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
 
@@ -430,5 +440,39 @@ export default function register({ check, open }) {
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
     await settings(page).getByRole('button', { name: '重启更新' }).click()
     assert.equal((await called(page, 'install')).length, 1)
+  })
+
+  check('switching accounts, or going to sign in to another one, can always be backed out of', async (page) => {
+    await openSettings(page)
+    await page.keyboard.press('Escape')
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.getByText('已切换到 小林').waitFor()
+    assert.deepEqual(await called(page, 'switchAccount'), [[{ savedAccountId: 's8' }]])
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /old/ }).click()
+    // 存着的密码是当前这个账号的，不能拿去登另一个。
+    const password = page.getByLabel('密码', { exact: true })
+    await password.fill('demo-password')
+    assert.equal(await page.locator('.login-form input').first().inputValue(), 'old')
+    await password.press('Enter')
+    await page.getByRole('heading', { name: '两步验证' }).waitFor()
+    await page.getByRole('button', { name: '返回', exact: true }).click()
+    await page.getByText('原密码已失效').waitFor()
+    assert.equal((await called(page, 'cancelCode')).length, 1)
+    await page.getByRole('button', { name: '返回 示例' }).click()
+    await page.locator('.composer').waitFor()
+  })
+
+  check('the tray and the menu open the settings on the page that was asked for', async (page) => {
+    await openSettings(page)
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+    await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
+    // 充值还没接进设置，左边不能列一个点了没反应的。
+    assert.equal(await settings(page).getByRole('button', { name: '余额充值' }).count(), 0)
   })
 }

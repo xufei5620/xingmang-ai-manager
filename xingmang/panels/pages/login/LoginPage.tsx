@@ -969,7 +969,10 @@ export function LoginPage(props: LoginPageProps) {
     const codeFieldError = errorForTarget('c6')
     return (
       <>
-        <Button variant="quiet" className="login-back" onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { purpose: '', allowWhileBusy: true })}>
+        <Button variant="quiet" className="login-back" onClick={() => {
+          if (twoFactor) props.onLeaveTwoFactor?.()
+          goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { purpose: '', allowWhileBusy: true })
+        }}>
           <Icon name="chevron-left" size={17} />
           返回
         </Button>

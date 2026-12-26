@@ -28,7 +28,7 @@ import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, o
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
-import { findSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
+import { findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
 import { useAvatar } from './settings/local/use-avatar'
@@ -216,8 +216,7 @@ export function HostApp(props: HostAppProps) {
 
   function openPage(id: SidebarPageId, from: 'sidebar' | 'page'): void {
     if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id))
-    // 账号菜单、托盘里的“设置”没说是哪一页，从第一页开始。
-    const settingsPage = id === 'settings' ? settingsPages[0] : findSettingsPage(settingsPages, id)
+    const settingsPage = id === 'settings' ? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
     if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
     if (id === 'recharge') openLink('account-website')

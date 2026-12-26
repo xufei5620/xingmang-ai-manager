@@ -119,6 +119,8 @@ export interface LoginPageProps {
   readonly submitting?: boolean
   readonly verifyingCode?: boolean
   onReturnToAccount?(): void
+  /** 两步验证没输完就返回：这次登录不算了。 */
+  onLeaveTwoFactor?(): void
   onContactSupport?(): void
   onOpenWebsite?(purpose: 'reset-password' | 'two-factor' | 'mailbox' | 'terms' | 'privacy', email?: string): void
   onPasteResetLink?(): Promise<string | null> | string | null

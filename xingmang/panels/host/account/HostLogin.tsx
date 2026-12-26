@@ -74,6 +74,13 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
     }
   }, [opened])
 
+  // 主进程还留着输到一半的登录，不放掉的话要等它自己过期。
+  function leaveTwoFactor(): void {
+    void bridge.account.cancelTwoFactorLogin()
+      .then((result) => { if (result.ok && result.data.customerMessage) onNotify(result.data.customerMessage) })
+      .catch(() => undefined)
+  }
+
   if (!start) return null
   return (
     <LoginPage
@@ -87,7 +94,11 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
       initialState={start.initialState}
       savedAccounts={start.savedAccounts}
       returningAccountName={returnTo?.name}
-      onReturnToAccount={returnTo?.onReturn}
+      onReturnToAccount={returnTo && (() => {
+        leaveTwoFactor()
+        returnTo.onReturn()
+      })}
+      onLeaveTwoFactor={leaveTwoFactor}
       // 各家邮箱的网址不在允许打开的名单里，先请客户自己打开。
       onNotify={(text) => onNotify(text === mailboxOpenedText ? '请在浏览器中打开邮箱查看' : text)}
       onContactSupport={() => onOpenLink('support')}

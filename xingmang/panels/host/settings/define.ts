@@ -1,7 +1,7 @@
 import { createElement, type ComponentType, type ReactElement } from 'react'
 import type { AccountDomainService, BillingDomainService } from '../../../core/index'
 import type { FeatureId } from '../../app/features'
-import { settingsSections, type SettingsSectionId } from '../../app/settings'
+import { settingsSectionIds, settingsSections, type SettingsSectionId } from '../../app/settings'
 import type { UiDomainApis } from '../bridge'
 import type { HostPageProps, UiDomainId } from '../pages/define'
 
@@ -50,6 +50,11 @@ export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomai
 
 export function settingsFeatures(pages: readonly HostSettingsPage[]): FeatureId[] {
   return pages.map(({ section }) => settingsSections[section].feature)
+}
+
+/** 只说“打开设置”时到哪一页：左边列在最前面的那一页，不看登记的先后。 */
+export function firstSettingsPage(pages: readonly HostSettingsPage[]): HostSettingsPage | undefined {
+  return settingsSectionIds.flatMap((id) => findSettingsPage(pages, id) ?? [])[0]
 }
 
 /** 点的是设置里的哪一页。别处的入口（左侧栏的充值）和设置里的名字对得上才算。 */
