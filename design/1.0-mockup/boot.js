@@ -43,7 +43,7 @@ function doit(a){if(chAct(a)||qAct(a)||f1Act(a)||pcAct(a)||rpAct(a)||edAct(a)||t
  if(v=='pause'||v=='stop'||v=='run'){const o=S.ov[id];S.said[id]='';S.ov[id]=v=='run'?(id=='price'?'run':''):v;draw();S.back=()=>S.ov[id]=o;return toast(v=='run'?`${PD[id].t}已继续|撤销`:v=='pause'?'已暂停|继续':'已停止|继续')}
  if(a=='alltl'){S.all=!S.all;return draw()}
  if(v=='edm'){S.sg.edm=+id;S.ed.cd=null;return draw()} if(v=='kitx'){S.tg['kit'+id]=!(S.tg['kit'+id]??id!='详情图');return draw()}
- if(v=='im'){const o=S.tg['im'+id]??id=='飞书';S.tg['im'+id]=!o;draw();S.back=()=>S.tg['im'+id]=o;return toast(o?'已断开|撤销':'请在'+id+'中完成授权|撤销')}
+ if(v=='phm'){S.phn=id;S.pop='phone';return draw()} if(v=='im'){S.pop='';const o=S.tg['im'+id]??id=='飞书';S.tg['im'+id]=!o;draw();S.back=()=>S.tg['im'+id]=o;return toast(o?'已断开|撤销':'请在'+id+'中完成授权|撤销')}
  if(a=='dsin'){S.dsok=1;draw();return toast('已安装并完成配置')}
  if(v=='fi'){S.fi[id]=+n;return draw()}
  if(v=='seen'){const f=S.fi[id]||0,L=PD[id].f.length;S.seen[id+f]=1;const nx=[...Array(L).keys()].find(k=>!S.seen[id+k]);if(nx!=null)S.fi[id]=nx;draw();return toast(nx!=null?'已标为已读':'全部已读')}
