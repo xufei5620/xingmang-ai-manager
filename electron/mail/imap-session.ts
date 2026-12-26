@@ -26,6 +26,8 @@ export interface MailHeader {
   readonly uid: number
   readonly receivedAt: Date | null
   readonly header: Buffer
+  /** 标题栏太长，没拿全。 */
+  readonly truncated: boolean
   readonly parts: readonly MailTextPart[]
 }
 
@@ -33,6 +35,7 @@ export type OpenMailSocket = (host: string) => Duplex
 
 const MAX_LINE_BYTES = 256 * 1024
 const MAX_TEXT_BYTES = 256 * 1024
+const MAX_HEADER_BYTES = 16 * 1024
 // 服务器不理会要求的长度、一直往外灌时的界线。
 const MAX_LITERAL_BYTES = 512 * 1024
 const MAX_SESSION_BYTES = 16 * 1024 * 1024
@@ -125,7 +128,7 @@ export interface ReadOnlyMailSession {
   searchSince(date: Date): Promise<readonly number[]>
   fetchDates(uids: readonly number[]): Promise<ReadonlyMap<number, Date>>
   fetchHeaders(uids: readonly number[]): Promise<readonly MailHeader[]>
-  fetchSenders(uids: readonly number[]): Promise<readonly Buffer[]>
+  fetchSenders(uids: readonly number[]): Promise<readonly Pick<MailHeader, 'receivedAt' | 'header'>[]>
   fetchText(uid: number, part: MailTextPart): Promise<{ readonly bytes: Buffer; readonly truncated: boolean }>
   close(): void
 }
@@ -282,22 +285,20 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
           const numbers = /^\* SEARCH((?: \d{1,10})*)\s*$/i.exec(text)?.[1].trim()
           for (const value of numbers ? numbers.split(' ') : []) uids.add(Number(value))
         }
-        return [...uids].filter((uid) => uid > 0).sort((left, right) => right - left).slice(0, 2_000)
+        return [...uids].filter((uid) => uid > 0).sort((left, right) => right - left)
       },
       async fetchDates(uids) {
         const dates = await fetchBatches(uids, 200, 'UID INTERNALDATE', (uid, fields) => [uid, parseInternalDate(imapText(fields.get('INTERNALDATE')))] as const)
         return new Map(dates.flatMap(([uid, date]) => date ? [[uid, date] as const] : []))
       },
       fetchHeaders(uids) {
-        return fetchBatches(uids, FETCH_BATCH, 'UID INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.16384>', (uid, fields) => ({
-          uid,
-          receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))),
-          header: toBuffer(fields.get('BODY[]')),
-          parts: findMailTextParts(fields.get('BODYSTRUCTURE')),
-        }))
+        return fetchBatches(uids, FETCH_BATCH, `UID INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.${MAX_HEADER_BYTES}>`, (uid, fields) => {
+          const header = toBuffer(fields.get('BODY[]'))
+          return { uid, receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header, truncated: header.length >= MAX_HEADER_BYTES, parts: findMailTextParts(fields.get('BODYSTRUCTURE')) }
+        })
       },
       fetchSenders(uids) {
-        return fetchBatches(uids, 100, 'UID BODY.PEEK[HEADER.FIELDS (FROM)]<0.2048>', (_uid, fields) => toBuffer(fields.get('BODY[]')))
+        return fetchBatches(uids, 100, 'UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)]<0.2048>', (_uid, fields) => ({ receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header: toBuffer(fields.get('BODY[]')) }))
       },
       async fetchText(uid, part) {
         if (!/^\d{1,3}(\.\d{1,3}){0,40}$/.test(part.section)) throw new ImapProtocolError()

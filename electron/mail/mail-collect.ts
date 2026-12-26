@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
+import { localDay } from './mail-dates'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
 import { toFilteredMail } from './mail-run'
@@ -16,6 +17,7 @@ const DAY_MS = 86_400_000
 /** 汇报留七天，今天算一天。再往回就认不出哪些已经整理过，会重列、重扣一次费。 */
 const MAX_MISSED_DAYS = 6
 const HOUR_MS = 3_600_000
+const MAX_SUBJECT = 300
 
 export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential'>
 
@@ -72,6 +74,7 @@ export interface ReceivedMail {
   readonly receivedAt: Date
   readonly subject: string
   readonly fullText: string
+  /** 太大，没有下载全：后面还有什么不知道。 */
   readonly truncated: boolean
   readonly linkCount: number
 }
@@ -131,7 +134,7 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
           const { sender, subject } = parseMailHeader(header.header)
           const title = maskLinks(subject)
           const { text, linkCount, truncated } = await readText(session, header)
-          onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated, linkCount: linkCount + title.count })
+          onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated: truncated || header.truncated, linkCount: linkCount + title.count })
           downloaded += 1
         }
       }
@@ -145,7 +148,7 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
   }
 }
 
-/** 先拿全文过滤，再裁：账单的字样、客户加的关键词常在最后一段。 */
+/** 标题和正文都先拿全文过滤，再裁：账单的字样、客户加的关键词常在最后一段。没下载全的不敢说查过。 */
 export function screenMail(mailbox: MailboxAccess, mail: ReceivedMail, rules: MailRuleSettings, isImportant: (address: string) => boolean): StoredMail | StoredFilteredMail {
   const { mailId, sender, subject, fullText } = mail
   const matched = classifyMail(subject, fullText, sender)
@@ -154,9 +157,9 @@ export function screenMail(mailbox: MailboxAccess, mail: ReceivedMail, rules: Ma
   const text = trimToLength(fullText, MAX_MAIL_TEXT).trimEnd()
   return {
     mailId, mailboxId: mailbox.mailboxId, providerId: mailbox.providerId,
-    senderName: sender.name, senderAddress: sender.address, receivedAt: mail.receivedAt.toISOString(), subject, text,
-    truncated: mail.truncated || fullText.length > MAX_MAIL_TEXT, linkCount: mail.linkCount,
-    matched, checkedKeywords: rules.blockedKeywords, foreignLanguage: detectForeignLanguage(`${subject}\n${fullText}`), impersonation: detectImpersonation(sender, subject, fullText),
+    senderName: sender.name, senderAddress: sender.address, receivedAt: mail.receivedAt.toISOString(), subject: trimToLength(subject, MAX_SUBJECT), text,
+    truncated: mail.truncated || fullText.length > MAX_MAIL_TEXT || subject.length > MAX_SUBJECT, ...(mail.truncated ? { isPartial: true as const } : {}), linkCount: mail.linkCount,
+    matched, checkedKeywords: mail.truncated ? [] : rules.blockedKeywords, foreignLanguage: detectForeignLanguage(`${subject}\n${fullText}`), impersonation: detectImpersonation(sender, subject, fullText),
     state: 'waiting', conclusion: null, done: false, bucketOverride: null, important: isImportant(sender.address), drafts: [], translation: null, pendingRequests: [],
   }
 }
@@ -165,13 +168,33 @@ const SENDER_DAYS = 30
 const MAX_SENDER_MAILS = 2_000
 const MAX_SENDERS = 500
 
+/** 最近 30 天来了几封。没有新信的日子也要按今天算，不能等下一次数的时候才减掉。 */
+export function readSenderCount({ days }: Pick<StoredSender, 'days'>, now: Date): number {
+  const first = localDay(now) - SENDER_DAYS + 1
+  return days.reduce((total, [day, count]) => day >= first ? total + count : total, 0)
+}
+
+/** 把新到的加进去，满 30 天的去掉，一封都不剩的人也去掉。 */
+export function countSenders(senders: readonly StoredSender[], mails: readonly { readonly address: string; readonly name: string; readonly receivedAt: Date }[], now: Date): readonly StoredSender[] {
+  const first = localDay(now) - SENDER_DAYS + 1
+  const counted = new Map(senders.map(({ address, name, days }) => [address, { name, days: new Map(days) }] as const))
+  for (const { address, name, receivedAt } of mails) {
+    if (!address.includes('@')) continue
+    const sender = counted.get(address) ?? { name, days: new Map<number, number>() }
+    const day = localDay(receivedAt)
+    sender.days.set(day, (sender.days.get(day) ?? 0) + 1)
+    counted.set(address, sender)
+  }
+  return [...counted]
+    .map(([address, { name, days }]) => ({ address, name, days: [...days].filter(([day]) => day >= first) }))
+    .filter(({ days }) => days.length > 0)
+    .sort((left, right) => readSenderCount(right, now) - readSenderCount(left, now))
+    .slice(0, MAX_SENDERS)
+}
+
 /** 只读发件人那一栏，数一数谁常来信，给客户挑“不发给 AI”的人用。 */
 export async function collectFrequentSenders(session: ReadOnlyMailSession, now: Date): Promise<readonly StoredSender[]> {
   const uids = (await session.searchSince(new Date(now.getTime() - SENDER_DAYS * DAY_MS))).slice(0, MAX_SENDER_MAILS)
-  const senders = new Map<string, StoredSender>()
-  for (const header of uids.length > 0 ? await session.fetchSenders(uids) : []) {
-    const { address, name } = parseMailHeader(header).sender
-    if (address.includes('@')) senders.set(address, { address, name: senders.get(address)?.name ?? name, count: (senders.get(address)?.count ?? 0) + 1 })
-  }
-  return [...senders.values()].sort((left, right) => right.count - left.count).slice(0, MAX_SENDERS)
+  const mails = uids.length > 0 ? await session.fetchSenders(uids) : []
+  return countSenders([], mails.map(({ header, receivedAt }) => ({ ...parseMailHeader(header).sender, receivedAt: receivedAt ?? now })), now)
 }

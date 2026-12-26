@@ -1,6 +1,6 @@
 import type { MailAiFamily, MailDraftPart, MailTranslation } from '../ui-bridge/core/mail-contract'
 import type { AiChatMessage } from '../ai-chat-protocol'
-import { buildDraftParts, maskUnknownFacts, numbersDiffer } from './mail-facts'
+import { buildDraftParts, hasUnknownFacts, maskUnknownFacts, numbersDiffer } from './mail-facts'
 import { containsLink, normalizeSpace } from './mail-text'
 import { removeInvisibleCharacters, trimToLength } from './mime-decode'
 
@@ -150,8 +150,9 @@ function readConclusion(item: Record<string, unknown>, mail: MailForAi): MailCon
   if (!quote || !summary || containsLink(summary)) return null
   if (item.category !== 'reply' && item.category !== 'due' && item.category !== 'other') return null
   const deadline = readLine(item.deadline, 60)
+  // 回法点一下就当成客户说的话去写回信，编出来的价钱、日期不能从这里混进去。
   const replies = item.category === 'reply' && Array.isArray(item.replies)
-    ? [...new Set(item.replies.slice(0, 10).map((reply) => readLine(reply, 30)).filter((reply) => reply !== null && !containsLink(reply)))].slice(0, 3) as string[]
+    ? [...new Set(item.replies.slice(0, 10).map((reply) => readLine(reply, 30)).filter((reply) => reply !== null && !containsLink(reply) && !hasUnknownFacts(reply, [mail.subject, mail.text])))].slice(0, 3) as string[]
     : []
   const { quote: scamQuote, reason } = (typeof item.scam === 'object' && item.scam !== null ? item.scam : {}) as { quote?: unknown; reason?: unknown }
   const provenScam = verifyQuote(scamQuote, original)
@@ -203,12 +204,13 @@ export interface MailDraftResult {
   readonly chineseMeaning: string | null
 }
 
-export function readDraftAnswer(answer: string, mail: MailForAi, intent: string, language: string | null): MailDraftResult | null {
+/** `told` 是客户自己写的那句话；点的是 AI 给的回法就是空的，AI 写的字不能拿来证明 AI 写的字。 */
+export function readDraftAnswer(answer: string, mail: MailForAi, told: string, language: string | null): MailDraftResult | null {
   const value = readJsonObject(answer)
   if (!value || typeof value.draft !== 'string') return null
   const draft = trimToLength(removeInvisibleCharacters(value.draft.slice(0, 20_000)).replace(/\r\n?/g, '\n').replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim(), 6_000)
   if (!draft) return null
-  const sources = [mail.subject, mail.text, intent]
+  const sources = [mail.subject, mail.text, told]
   const meaning = language ? readLine(value.meaning, 4_000) : null
   return { parts: buildDraftParts(draft, sources), chineseMeaning: meaning && maskUnknownFacts(meaning, sources) }
 }

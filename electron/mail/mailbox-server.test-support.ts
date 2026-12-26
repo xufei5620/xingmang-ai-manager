@@ -79,10 +79,10 @@ export function createFakeMailbox(options: FakeMailboxOptions): FakeMailbox {
       const fields = [`UID ${uid}`]
       if (items!.includes('INTERNALDATE')) fields.push(`INTERNALDATE "${internalDate(mail.receivedAt)}"`)
       if (items!.includes('BODYSTRUCTURE')) fields.push(`BODYSTRUCTURE ${structure}`)
-      const header = /BODY\.PEEK\[HEADER\.FIELDS \(([A-Z ]+)\)\]/.exec(items!)
+      const header = /BODY\.PEEK\[HEADER\.FIELDS \(([A-Z ]+)\)\]<0\.(\d+)>/.exec(items!)
       if (header) {
         const text = [header[1]!.includes('FROM') ? `From: ${encodeFrom(mail.from)}` : '', header[1]!.includes('SUBJECT') ? `Subject: ${encodeWord(mail.subject)}` : ''].filter(Boolean).join('\r\n')
-        fields.push(`BODY[HEADER.FIELDS (${header[1]})]<0> ${literal(`${text}\r\n\r\n`)}`)
+        fields.push(`BODY[HEADER.FIELDS (${header[1]})]<0> ${literal(`${text}\r\n\r\n`.slice(0, Number(header[2])))}`)
       }
       const part = /BODY\.PEEK\[(\d+)\]<0\.(\d+)>/.exec(items!)
       if (part) fields.push(`BODY[${part[1]}]<0> ${literal((sections as Record<string, string>)[part[1]!]!.slice(0, Number(part[2])))}`)

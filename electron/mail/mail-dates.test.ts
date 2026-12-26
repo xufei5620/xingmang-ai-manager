@@ -55,6 +55,20 @@ describe('resolveDeadline', () => {
     expect(resolve('明年底')).toBe('2027-12-31')
   })
 
+  it('takes the year that was written, and guesses only when there is none', () => {
+    const yearEnd = new Date(2026, 11, 26)
+    const cases: Readonly<Record<string, string | null>> = {
+      '今年1月5日前': '2026-01-05', '今年一月五日': '2026-01-05', '本年 1 月 5 日': '2026-01-05', '1月5日前': '2027-01-05',
+      '明年12月31日': '2027-12-31', '明年的 1 月 5 号': '2027-01-05', '明年12/31': '2027-12-31', '后年1月5日': '2028-01-05', '去年12月30日': '2025-12-30', '2027年一月五日': '2027-01-05',
+      '今年1月底': '2026-01-31', '1月底': '2027-01-31', '明年3月底前': '2027-03-31', '2027年12月底': '2027-12-31', '2028 年 2 月末': '2028-02-29',
+      '今年底': '2026-12-31', '明年年底': '2027-12-31', '去年底': '2025-12-31', '2027年底': '2027-12-31', '2027 年年底': '2027-12-31',
+      'January 5 this year': '2026-01-05', 'December 31, next year': '2027-12-31', '5th of January of next year': '2027-01-05', 'by January 5': '2027-01-05',
+      // 写了年份、却说不清是给哪一天的，不猜。
+      'next year, on December 31': null, '2027, December 31': null, '12 月 31 日（明年）': null, '前年 13 月 5 日': null, '大后年1月5日': null, '大后年底': null,
+    }
+    for (const [text, expected] of Object.entries(cases)) expect(resolve(text, yearEnd), text).toBe(expected)
+  })
+
   it('accepts a weekday next to a date only when both agree', () => {
     expect(resolve('12 月 26 日（周六）')).toBe('2026-12-26')
     expect(resolve('1 月 5 日（周二）')).toBe('2027-01-05')

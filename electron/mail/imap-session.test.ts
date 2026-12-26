@@ -40,7 +40,9 @@ describe('reading a mailbox', () => {
     const { bytes, truncated } = await session.fetchText(11, first!.parts[0]!)
     expect(decodeMailPart(bytes, first!.parts[0]!)).toBe('请在周五下班前提供报价。')
     expect(truncated).toBe(false)
-    expect((await session.fetchSenders([11, 12])).map((header) => parseMailHeader(header).sender.address)).toEqual(['chen@example.test', 'mia@mag.test'])
+    const senders = await session.fetchSenders([11, 12])
+    expect(senders.map(({ header }) => parseMailHeader(header).sender.address)).toEqual(['chen@example.test', 'mia@mag.test'])
+    expect(senders[0]!.receivedAt).toEqual(receivedAt)
     session.close()
     expect(mailbox.forbidden).toEqual([])
     expect(mailbox.commands.map((line) => /^UID \S+|^\S+/.exec(line)![0])).toEqual(['LOGIN', 'ID', 'EXAMINE', 'UID SEARCH', 'UID FETCH', 'UID FETCH', 'UID FETCH', 'UID FETCH', 'LOGOUT'])
@@ -125,9 +127,9 @@ describe('hostile or broken servers', () => {
     expect(budget.remainingBytes).toBeLessThan(0)
   })
 
-  it('caps the number of mails a server may list', async () => {
+  it('lists every mail the server names, so that none goes missing without a word', async () => {
     const session = await open(flood(`* SEARCH ${Array.from({ length: 5_000 }, (_value, index) => index + 1).join(' ')}\r\nOK done`))
-    expect((await session.searchSince(new Date())).length).toBe(2_000)
+    expect((await session.searchSince(new Date())).length).toBe(5_000)
     session.close()
   })
 

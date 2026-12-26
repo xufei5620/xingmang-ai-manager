@@ -2,7 +2,7 @@ import type { MailAiFamily, MailReportStatus } from '../ui-bridge/core/mail-cont
 import type { MailConnectionFailure } from './imap-session'
 import { countMailsWithinLimit, type MailConclusion, type MailModelFailure } from './mail-ai'
 import { resolveDeadline } from './mail-dates'
-import type { StoredConclusion, StoredFilteredMail, StoredMail, StoredReminder, StoredReport } from './mail-records'
+import type { StoredConclusion, StoredFilteredMail, StoredMail, StoredMailState, StoredReminder, StoredReport } from './mail-records'
 import { findBlockReason, type MailBlockReason, type MailRuleSettings } from './mail-rules'
 
 /** 一次整理里怎么合并、挑哪些发、结果怎么记，全是纯函数；写盘和发请求在 mail-service.ts。 */
@@ -17,9 +17,19 @@ export function reviewMail(mail: StoredMail, rules: MailRuleSettings): 'allowed'
   return mail.truncated && rules.blockedKeywords.some((keyword) => !mail.checkedKeywords.includes(keyword)) ? 'unverifiable' : 'allowed'
 }
 
-/** 还没发给 AI 的裁过的信，加了关键词以后要重新下载全文查一遍。 */
+/** 已经交给过 AI，钱可能花了。这样的信只有客户点了“重新分析”才能再发。 */
+function wasHandedOver(mail: StoredMail | StoredFilteredMail): boolean {
+  return isKept(mail) ? mail.state !== 'waiting' && mail.state !== 'unsent' : mail.wasSent === true
+}
+
+/** 还没发给 AI 的裁过的信，加了关键词以后要重新下载全文查一遍。本来就下载不全的，再下一次也没用。 */
 export function canReuseMail(mail: StoredMail, rules: MailRuleSettings): boolean {
-  return (mail.state !== 'waiting' && mail.state !== 'unsent') || reviewMail(mail, rules) !== 'unverifiable'
+  return wasHandedOver(mail) || mail.isPartial === true || reviewMail(mail, rules) !== 'unverifiable'
+}
+
+/** 有没有客户的关键词查不了，重新整理也查不了。 */
+export function isUncheckable(mail: StoredMail, rules: MailRuleSettings): boolean {
+  return reviewMail(mail, rules) === 'unverifiable' && canReuseMail(mail, rules)
 }
 
 /** 挡下来的信没留内容，规则放宽了就得重新下载；客户自己挡的说不准是哪一条，那一套变过就重新看。 */
@@ -28,9 +38,10 @@ export function canReuseFiltered({ reason, customRules }: StoredFilteredMail, ru
   return reason === 'custom' ? customRules === rules.customRules : rules.filtered[reason]
 }
 
-/** 只记编号和挡下来的原因，不留内容。 */
-export function toFilteredMail({ mailId, mailboxId }: Pick<StoredFilteredMail, 'mailId' | 'mailboxId'>, reason: MailBlockReason, rules: MailRuleSettings): StoredFilteredMail {
-  return { mailId, mailboxId, reason, ...(reason === 'custom' ? { customRules: rules.customRules } : {}) }
+/** 只记编号、挡下来的原因和有没有发过，不留内容。 */
+export function toFilteredMail(mail: StoredMail | Pick<StoredFilteredMail, 'mailId' | 'mailboxId'>, reason: MailBlockReason, rules: MailRuleSettings): StoredFilteredMail {
+  const { mailId, mailboxId } = mail
+  return { mailId, mailboxId, reason, ...(reason === 'custom' ? { customRules: rules.customRules } : {}), ...('state' in mail && wasHandedOver(mail) ? { wasSent: true as const } : {}) }
 }
 
 export interface MailboxOutcome {
@@ -60,7 +71,13 @@ export function mergeReceived(
       const known = findKnown(mailId)
       if (known) merged.set(mailId, known)
     }
-    for (const mail of received) merged.set(mail.mailId, mail)
+    for (const mail of received) {
+      const known = merged.get(mail.mailId) ?? findKnown(mail.mailId)
+      if (!known || !wasHandedOver(known)) merged.set(mail.mailId, mail)
+      else if (isKept(known)) merged.set(mail.mailId, known)
+      // 发过以后被挡下、规则又放宽了重新下载回来的：钱可能已经花过了，不能当成新信自动再发。
+      else merged.set(mail.mailId, isKept(mail) ? { ...mail, state: 'unknown' } : { ...mail, wasSent: true })
+    }
   }
   const mails: StoredMail[] = []
   const filtered: StoredFilteredMail[] = []
@@ -88,13 +105,17 @@ export interface MailBatch {
   readonly mails: readonly StoredMail[]
 }
 
-/** 挑这次要发的，从新到旧。规则刚收紧的当场挡下，超出一天字数的不发，请客户自己看。 */
-export function selectBatch(report: StoredReport, rules: MailRuleSettings): MailBatch {
+/**
+ * 挑这次要发的，从新到旧。规则刚收紧的当场挡下，超出一天字数的不发，请客户自己看。
+ * 结果不明的只有客户点了“重新分析”（`isRerun`）才挑进来；这次没轮到的照旧是结果不明，不能变成没发过，
+ * 不然下一次整理会不打招呼地再花一次钱。
+ */
+export function selectBatch(report: StoredReport, rules: MailRuleSettings, isRerun = false): MailBatch {
   const filtered = [...report.filtered]
   const candidates: StoredMail[] = []
   const unsent = new Set<string>()
   for (const mail of report.mails) {
-    if (mail.state !== 'waiting') continue
+    if (mail.state !== 'waiting' && !(isRerun && mail.state === 'unknown')) continue
     const review = reviewMail(mail, rules)
     if (review === 'allowed') candidates.push(mail)
     else if (review === 'unverifiable') unsent.add(mail.mailId)
@@ -105,7 +126,7 @@ export function selectBatch(report: StoredReport, rules: MailRuleSettings): Mail
   for (const { mailId } of candidates.slice(mails.length)) unsent.add(mailId)
   const blocked = new Set(filtered.map(({ mailId }) => mailId))
   return {
-    report: { ...report, filtered, mails: report.mails.filter(({ mailId }) => !blocked.has(mailId)).map((mail) => unsent.has(mail.mailId) ? { ...mail, state: 'unsent' } : mail) },
+    report: { ...report, filtered, mails: report.mails.filter(({ mailId }) => !blocked.has(mailId)).map((mail) => unsent.has(mail.mailId) && mail.state === 'waiting' ? { ...mail, state: 'unsent' } : mail) },
     mails,
   }
 }
@@ -153,8 +174,10 @@ export function resolveFailedStatus({ kind, reason }: MailModelFailure): MailRep
   return kind === 'rejected' && reason === 'other' ? 'model-busy' : 'analysis-failed'
 }
 
+/** `batch` 是挑出来时的样子。这次肯定没扣费的，回到这次以前的状态：以前结果不明的还是不明。 */
 export function applyModelFailure(report: StoredReport, batch: readonly StoredMail[], failure: MailModelFailure): StoredReport {
-  return { ...changeMails(report, idsOf(batch), (mail) => ({ ...mail, state: failure.kind === 'unknown' ? 'unknown' : 'waiting' })), status: resolveFailedStatus(failure) }
+  const before = new Map(batch.map(({ mailId, state }) => [mailId, state] as const))
+  return settle({ ...changeMails(report, idsOf(batch), (mail) => ({ ...mail, state: failure.kind === 'unknown' ? 'unknown' : before.get(mail.mailId) ?? mail.state })), status: resolveFailedStatus(failure) })
 }
 
 /** 重做的就是上次没有结果的那一批，不加新到的信。 */
@@ -162,15 +185,16 @@ export function listRerunMails(report: StoredReport): readonly StoredMail[] {
   return report.mails.filter(({ state }) => state === 'waiting' || state === 'unknown')
 }
 
+/** 每封信是什么状态先不动：真正交出去的那一刻才改，中间软件退出了也还认得出哪些可能扣过费。 */
 export function prepareRerun(report: StoredReport, family: MailAiFamily): StoredReport {
-  return { ...report, status: 'running', aiFamily: family, mails: report.mails.map((mail) => mail.state === 'unknown' ? { ...mail, state: 'waiting' } : mail) }
+  return { ...report, status: 'running', aiFamily: family }
 }
 
 /** 重开软件时看到没做完的：交出去过的结果不明，没交出去的只是没做完。两种都不自动再发。 */
 export function recoverReport(report: StoredReport): StoredReport {
   if (report.status !== 'running') return report
-  const sent = idsOf(report.mails.filter(({ state }) => state === 'sent'))
-  return { ...changeMails(report, sent, (mail) => ({ ...mail, state: 'unknown' })), status: sent.size > 0 ? 'result-unknown' : 'analysis-failed' }
+  const mails = report.mails.map((mail): StoredMail => mail.state === 'sent' ? { ...mail, state: 'unknown' } : mail)
+  return { ...report, mails, status: mails.some(({ state }) => state === 'unknown') ? 'result-unknown' : 'analysis-failed' }
 }
 
 function settle(report: StoredReport): StoredReport {
@@ -179,23 +203,43 @@ function settle(report: StoredReport): StoredReport {
   return isStopped && listRerunMails(report).length === 0 ? { ...report, status: 'ready' } : report
 }
 
-/** 同一封信可能也在昨天那份里：今天整理好了，昨天那份跟着有结论，不让客户再花一次钱。没有变化就原样返回。 */
-export function adoptConclusions(report: StoredReport, analyzed: StoredReport): StoredReport {
-  const finished = new Map(analyzed.mails.filter(({ state }) => state === 'done').map((mail) => [mail.mailId, mail] as const))
-  const adopted = idsOf(report.mails.filter((mail) => mail.state !== 'done' && finished.has(mail.mailId)))
-  if (adopted.size === 0) return report
-  return settle(changeMails(report, adopted, (mail) => ({ ...mail, state: 'done', conclusion: finished.get(mail.mailId)?.conclusion ?? null })))
+const progress: Readonly<Record<StoredMailState, number>> = { waiting: 0, unsent: 0, sent: 1, unknown: 1, missed: 2, done: 3 }
+
+/**
+ * 同一封信可能也在昨天那份里。今天整理好了，昨天那份跟着有结论；今天发了没结果，昨天那份也要说可能已经扣过费，
+ * 不然在昨天那份里点“重新分析”就没有提醒。只往前走，没有变化就原样返回。
+ */
+export function adoptOutcomes(report: StoredReport, analyzed: StoredReport): StoredReport {
+  const known = new Map(analyzed.mails.map((mail) => [mail.mailId, mail] as const))
+  let isChanged = false
+  const mails = report.mails.map((mail) => {
+    const other = known.get(mail.mailId)
+    if (!other || progress[other.state] <= progress[mail.state]) return mail
+    isChanged = true
+    return { ...mail, state: other.state, conclusion: other.conclusion }
+  })
+  const filtered = report.filtered.map((mail) => {
+    const other = known.get(mail.mailId)
+    if (mail.wasSent || !other || !wasHandedOver(other)) return mail
+    isChanged = true
+    return { ...mail, wasSent: true as const }
+  })
+  if (!isChanged) return report
+  const next = { ...report, mails, filtered }
+  return next.status === 'ready' ? finishReport(next) : settle(next)
 }
 
 export function listMailboxIds(reports: readonly StoredReport[], reminders: readonly StoredReminder[]): ReadonlySet<string> {
   return new Set([...reports.flatMap(({ mails, filtered, failedMailboxIds }) => [...[...mails, ...filtered].map(({ mailboxId }) => mailboxId), ...failedMailboxIds]), ...reminders.map(({ mailboxId }) => mailboxId)])
 }
 
-/** 断开邮箱：它的信从每份汇报里拿走，返回 null 是这份已经没有内容了。 */
-export function removeMailbox(report: StoredReport, mailboxId: string): StoredReport | null {
+/** 断开邮箱：它的信从每份汇报里拿走。剩下的可能是空的，见 isEmptyReport。 */
+export function removeMailbox(report: StoredReport, mailboxId: string): StoredReport {
   const others = <T extends { readonly mailboxId: string }>(items: readonly T[]) => items.filter((item) => item.mailboxId !== mailboxId)
   const skipped = Object.fromEntries(Object.entries(report.skipped).filter(([id]) => id !== mailboxId))
-  const next = { ...report, mails: others(report.mails), filtered: others(report.filtered), skipped, failedMailboxIds: report.failedMailboxIds.filter((id) => id !== mailboxId) }
-  if (next.mails.length + next.filtered.length + next.failedMailboxIds.length === 0) return null
-  return settle(next)
+  return settle({ ...report, mails: others(report.mails), filtered: others(report.filtered), skipped, failedMailboxIds: report.failedMailboxIds.filter((id) => id !== mailboxId) })
+}
+
+export function isEmptyReport({ mails, filtered, failedMailboxIds }: StoredReport): boolean {
+  return mails.length + filtered.length + failedMailboxIds.length === 0
 }

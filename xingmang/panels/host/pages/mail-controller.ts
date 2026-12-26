@@ -54,6 +54,7 @@ const latestView: MailView = { screen: 'report', reportId: null, mailId: null }
 const lostReply = '操作未完成，请重试'
 /** 会花钱的几个不能叫客户重试：可能已经开始了，再点一次就多扣一次。 */
 const lostStart = '未能确认是否已开始，请先查看汇报'
+const lostAnswer = '未收到结果，可能已扣费。再次点击将重新发送并扣费。'
 
 export function createMailPageMemory(): MailPageMemory {
   return { view: latestView, replyWork: createReplyWorkStore() }
@@ -232,7 +233,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   /** 点的时候还在存的设置，存好了才发；没存成的（比如刚打开的过滤）不能当没事接着发。 */
-  async function afterSaving<T>(work: () => Promise<Reply<T>>, reportId?: string): Promise<Reply<T>> {
+  async function afterSaving<T>(work: () => Promise<Reply<T>>, lost: string): Promise<Reply<T>> {
     const before = saveFailures
     let waited: Promise<void> | null = null
     while (waited !== saving) {
@@ -240,7 +241,11 @@ export function createMailController(options: MailControllerOptions): MailContro
       await waited
     }
     if (saveFailures !== before) return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '设置未保存，本次未发送，请重试' } }
-    const result = await settle(work(), lostStart)
+    return settle(work(), lost)
+  }
+
+  async function startRun<T>(work: () => Promise<Reply<T>>, reportId?: string): Promise<Reply<T>> {
+    const result = await afterSaving(work, lostStart)
     if (!result.ok && result.isLost && isRunning) {
       // 开没开始以主进程为准，重新读一遍现状给客户看。
       if (reportId !== undefined) reports.delete(reportId)
@@ -251,7 +256,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   async function begin(work: () => Promise<Reply<MailReport>>): Promise<Reply<MailReport>> {
-    const result = await afterSaving(work)
+    const result = await startRun(work)
     if (result.ok && isRunning) {
       if (!reports.has(result.data.reportId)) reports.set(result.data.reportId, result.data)
       memory.view = latestView
@@ -330,7 +335,7 @@ export function createMailController(options: MailControllerOptions): MailContro
     runNow() { void begin(() => api.runNow({ clientRequestId: crypto.randomUUID() })).then(tell) },
     rerun(reportId, aiFamily) {
       const isSwitched = reports.get(reportId)?.aiFamily !== aiFamily
-      void afterSaving(() => api.rerun({ reportId, aiFamily, clientRequestId: crypto.randomUUID(), ...(isSwitched ? { switchConfirmed: true as const } : {}) }), reportId).then((result) => {
+      void startRun(() => api.rerun({ reportId, aiFamily, clientRequestId: crypto.randomUUID(), ...(isSwitched ? { switchConfirmed: true as const } : {}) }), reportId).then((result) => {
         if (result.ok && isRunning && !reports.has(reportId)) takeReport(result.data)
         tell(result)
       })
@@ -353,9 +358,9 @@ export function createMailController(options: MailControllerOptions): MailContro
       const result = await changeMail(mail, { kind: 'reminder', on })
       return result.ok ? { data: null } : { error: result.error.customerMessage }
     },
-    draftReply: async (mail, source) => toAction(await settle(api.draftReply({ ...locate(mail), source }), '未收到结果，可能已扣费。再次点击将重新发送并扣费。')),
+    draftReply: async (mail, source) => toAction(await afterSaving(() => api.draftReply({ ...locate(mail), source }), lostAnswer)),
     async translate(mail) {
-      const result = await settle(api.translateMail(locate(mail)), '未收到结果，可能已扣费。再次点击将重新发送并扣费。')
+      const result = await afterSaving(() => api.translateMail(locate(mail)), lostAnswer)
       const body = bodies.get(mail.mailId)
       if (result.ok && body) {
         bodies.set(mail.mailId, { ...body, translation: result.data })
