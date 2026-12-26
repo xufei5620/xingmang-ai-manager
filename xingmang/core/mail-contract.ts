@@ -77,7 +77,7 @@ export type MailReportStatus =
   | 'model-busy'
   | 'model-unavailable'
   | 'insufficient-balance'
-  /** 请求发出去了但没等到结果，可能已经扣过费。 */
+  /** 有发出去了但没等到结果的，可能已经扣过费。后来又更新过的话，里面也有整理好的信。 */
   | 'result-unknown'
   | 'analysis-failed'
 
@@ -148,7 +148,7 @@ export interface MailReport {
   readonly phase: MailRunPhase | null
   /** 收到的总数，等于 `items` 加上 `filtered` 各项。 */
   readonly receivedCount: number
-  /** 超过每天能处理的封数、没有读的。 */
+  /** 超过一次能读的封数、或者一分钟内没收完的。再点“立即更新”会接着收。 */
   readonly skippedCount: number
   readonly items: readonly MailItem[]
   readonly filtered: MailFilteredCounts

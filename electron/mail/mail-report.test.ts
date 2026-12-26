@@ -56,9 +56,12 @@ describe('what leaves the main process', () => {
   })
 
   it('allows doing it again only where that makes sense', () => {
-    expect(['running', 'ready', 'mailbox-failed'].map((status) => resolveRerun(status as 'ready').kind)).toEqual(['none', 'none', 'none'])
-    expect(resolveRerun('insufficient-balance')).toEqual({ kind: 'same-model', mayHaveCharged: false })
-    expect(resolveRerun('result-unknown')).toEqual({ kind: 'any-model', mayHaveCharged: true })
+    expect((['running', 'ready', 'mailbox-failed'] as const).map((status) => resolveRerun({ status, mails: [] }).kind)).toEqual(['none', 'none', 'none'])
+    const mails = [storedMail('1')]
+    expect(resolveRerun({ status: 'insufficient-balance', mails })).toEqual({ kind: 'same-model', mayHaveCharged: false })
+    expect(resolveRerun({ status: 'result-unknown', mails })).toEqual({ kind: 'any-model', mayHaveCharged: true })
+    // 早上那批结果不明，中午这次余额不足：重新分析会把两批一起发。
+    expect(resolveRerun({ status: 'insufficient-balance', mails: [...mails, storedMail('2', { state: 'unknown' })] })).toEqual({ kind: 'same-model', mayHaveCharged: true })
   })
 
   it('puts the newest report first', () => {

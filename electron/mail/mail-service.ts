@@ -16,7 +16,7 @@ import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, type Store
 import { buildMailBody, buildReportSummary, buildReportView, canRemind, isSuspicious, resolveRerun, sortReports } from './mail-report'
 import { normalizeKeyword, type MailRuleSettings } from './mail-rules'
 import {
-  adoptConclusions, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type MailboxOutcome,
+  adoptConclusions, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type MailboxOutcome,
 } from './mail-run'
 import { MailStoreError, type MailStore } from './mail-store'
 import { normalizeSpace, splitMailParagraphs } from './mail-text'
@@ -641,7 +641,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         const report = session.reports.get(run.reportId)
         if (!report) return null
         const batch = selectBatch(report, buildRules(session))
-        await writeReport(session, batch.mails.length === 0 ? { ...batch.report, status: 'ready' } : batch.report)
+        await writeReport(session, batch.mails.length === 0 ? finishReport(batch.report) : batch.report)
         return { mails: batch.mails, version: session.rulesVersion, family: report.aiFamily }
       })
       if (!selected || selected.mails.length === 0) return
@@ -1068,7 +1068,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       if (session.started.has(clientRequestId)) return viewReport(session, requireReport(session, reportId))
       if (session.run) throw new MailFailure('RUN_IN_PROGRESS', '正在整理，请稍候')
       const report = requireReport(session, reportId)
-      const allowed = resolveRerun(report.status)
+      const allowed = resolveRerun(report)
       if (allowed.kind === 'none' || (allowed.kind === 'same-model' && aiFamily !== report.aiFamily)) throw new MailFailure('RERUN_NOT_ALLOWED', '这份汇报不能重新分析，请点击“立即更新”')
       if (aiFamily !== report.aiFamily && switchConfirmed !== true) throw new MailFailure('CONFIRMATION_REQUIRED', '请先确认更换模型')
       const mails = listRerunMails(report)

@@ -1,4 +1,4 @@
-import type { MailBody, MailBucket, MailItem, MailReport, MailReportStatus, MailReportSummary, MailRerunOption, MailRunPhase } from '../ui-bridge/core/mail-contract'
+import type { MailBody, MailBucket, MailItem, MailReport, MailReportSummary, MailRerunOption, MailRunPhase } from '../ui-bridge/core/mail-contract'
 import { localDay, parseDayText } from './mail-dates'
 import type { MailBlockReason } from './mail-rules'
 import type { StoredFilteredMail, StoredMail, StoredReminder, StoredReport } from './mail-records'
@@ -51,19 +51,20 @@ export function buildMailItem(mail: StoredMail, reminders: readonly StoredRemind
   }
 }
 
-/** 重做只看状态：余额不足只能用原来的型号，结果不明的可能已经扣过费。 */
-export function resolveRerun(status: MailReportStatus): MailRerunOption {
+/** 余额不足只能用原来的型号。这一批里有结果不明的，不管这次停在哪，都要说清可能已经扣过费。 */
+export function resolveRerun({ status, mails }: Pick<StoredReport, 'status' | 'mails'>): MailRerunOption {
+  const mayHaveCharged = mails.some(({ state }) => state === 'unknown')
   switch (status) {
     case 'running':
     case 'ready':
     case 'mailbox-failed':
       return { kind: 'none' }
     case 'insufficient-balance':
-      return { kind: 'same-model', mayHaveCharged: false }
+      return { kind: 'same-model', mayHaveCharged }
     case 'model-busy':
     case 'model-unavailable':
     case 'analysis-failed':
-      return { kind: 'any-model', mayHaveCharged: false }
+      return { kind: 'any-model', mayHaveCharged }
     case 'result-unknown':
       return { kind: 'any-model', mayHaveCharged: true }
   }
@@ -85,7 +86,7 @@ export function buildReportView(report: StoredReport, phase: MailRunPhase | null
     failedMailboxIds: report.failedMailboxIds,
     lateGeneratedAt: report.lateGeneratedAt,
     aiFamily: report.aiFamily,
-    rerun: resolveRerun(report.status),
+    rerun: resolveRerun(report),
   }
 }
 

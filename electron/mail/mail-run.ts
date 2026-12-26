@@ -125,16 +125,18 @@ function toStoredConclusion({ bucket, summary, quote, deadline, replies, scam }:
   }
 }
 
+/** 这一次做完了。以前发过、结果不明的还在的话，那份就还不算整理好，要留着“重新分析”。 */
+export function finishReport(report: StoredReport): StoredReport {
+  return { ...report, status: report.mails.some(({ state }) => state === 'unknown') ? 'result-unknown' : 'ready' }
+}
+
 /** `conclusions` 跟 `batch` 一一对应。没有结论的列出来请客户自己看，不说成“无需处理”。 */
 export function applyConclusions(report: StoredReport, batch: readonly StoredMail[], conclusions: readonly (MailConclusion | null)[]): StoredReport {
   const found = new Map(batch.map(({ mailId }, index) => [mailId, conclusions[index]] as const))
-  return {
-    ...changeMails(report, idsOf(batch), (mail) => {
-      const conclusion = found.get(mail.mailId)
-      return conclusion ? { ...mail, state: 'done', conclusion: toStoredConclusion(conclusion, mail.receivedAt) } : { ...mail, state: 'missed' }
-    }),
-    status: 'ready',
-  }
+  return finishReport(changeMails(report, idsOf(batch), (mail) => {
+    const conclusion = found.get(mail.mailId)
+    return conclusion ? { ...mail, state: 'done', conclusion: toStoredConclusion(conclusion, mail.receivedAt) } : { ...mail, state: 'missed' }
+  }))
 }
 
 export function resolveFailedStatus({ kind, reason }: MailModelFailure): MailReportStatus {

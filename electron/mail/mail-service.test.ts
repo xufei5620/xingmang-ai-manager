@@ -368,6 +368,23 @@ describe('when the model does not answer', () => {
     expect(report.items.map(({ needsLook }) => needsLook)).toEqual([false, true, true])
   })
 
+  it('still offers to analyse an unknown batch after an update brought other mail', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => ({ kind: 'unknown', reason: 'other' })
+    await bench.accept()
+    bench.model.answer = answerNormally
+    const stillUnknown = { status: 'result-unknown', rerun: { kind: 'any-model', mayHaveCharged: true } }
+    // 没有新信时也一样。
+    expect(await bench.runNow()).toMatchObject(stillUnknown)
+    arrive(bench, 9)
+    const report = await bench.runNow()
+    expect(report).toMatchObject({ ...stillUnknown, items: [{ subject: '茶杯 9', summary: '处理 茶杯 9' }, { summary: null }, { summary: null }] })
+    unwrap(await bench.service.rerun({ reportId: report.reportId, aiFamily: 'deepseek', clientRequestId: nextRequestId() }))
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({ status: 'ready', rerun: { kind: 'none' } })
+    expect(bench.model.calls.map(({ mails }) => mails.length)).toEqual([2, 1, 2])
+  })
+
   it('sends again what surely was not charged', async () => {
     const bench = await createConnected()
     bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
