@@ -7,6 +7,7 @@ import type { CustomerNotification, DesktopNotificationResult } from '../../desk
 import type { IpcRegistrationOptions } from '../../ipc'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
 import type { InstalledRelease } from '../../installed-release'
+import type { HostedChats } from '../../native-chat/internal/types'
 import type { NativeChatService } from '../../native-chat/service'
 import type { RuntimeLogStore } from '../../runtime-log'
 import type { SystemService } from '../../system-service'
@@ -38,6 +39,11 @@ export interface UiDomainHostParts {
   readonly systemService: SystemService
   /** 首页和对话页用的那一份对话服务，不要另建。经典界面里是 null。换账号时先停它、先换它，再轮到各领域。 */
   readonly nativeChat: NativeChatService | null
+  /**
+   * 替客户在后台发消息用的入口（分工、群聊、自动任务、遥控），各拿自己那一个 `port`。经典界面里是 null。
+   * 停、换账号、退出都由首页那一份带着做，领域里不要叫；在跑几个要自己用 `activeWork` 报，首页不替你数。
+   */
+  readonly hostedChats: () => HostedChats | null
   /** 这次打开时是哪一版、以前有没有用过。 */
   readonly launch: {
     readonly currentVersion: string

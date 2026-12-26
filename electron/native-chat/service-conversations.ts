@@ -24,6 +24,12 @@ export interface ChatRoom {
   // history reader is available. Never serialize this cache with the index.
   messages: ChatMessageRecord[]
   usage: ChatContextUsage
+  /** The last answer that was given in full while this app was running. */
+  answer?: { text: string; turnId: string }
+  /** Something was sent before this app was started. Its messages are not here. */
+  earlierTurns?: boolean
+  /** Closed by its owner and not used since. */
+  released?: boolean
   live?: { stream: NativeChatStream; turnId: string; pending(): ChatInteractiveRequest | null; stopping: boolean }
   editing: boolean
   failed: boolean
@@ -119,11 +125,18 @@ interface Dependencies {
   folders: NativeChatFolders
   rooms: Map<string, ChatRoom>
   busy(id: string): boolean
+  /** Lets go of the oldest records beyond this number instead of refusing a new conversation. */
+  keepRecords?: number
 }
 
 type Conversations = Pick<ChatDomainService, 'createConversation' | 'listConversations' | 'getConversation' | 'updateConversationOptions'>
 
-export function createConversations({ scope, catalog, store, rooms, folders, busy }: Dependencies): Conversations {
+interface HostedConversations {
+  /** Brings a conversation back after a restart, with the folder it was opened with. */
+  restore(lease: UiAccountLease, conversationId: string, projectPath: string | null): Promise<IndexedConversation>
+}
+
+export function createConversations({ scope, catalog, store, rooms, folders, busy, keepRecords }: Dependencies): Conversations & HostedConversations {
   async function change(lease: UiAccountLease, room: ChatRoom, input: ChatUpdateConversationOptionsInput) {
     if (!(await folders.verify(lease, room.record))) reject('BACKEND_GUARD_BLOCKED')
     scope.check(lease)
@@ -144,6 +157,22 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
   }
 
   return {
+    async restore(lease, conversationId, projectPath) {
+      const record = indexEntry(await store.read(lease), conversationId)
+      scope.check(lease)
+      if (!await folders.regrant(lease, record, projectPath)) reject('INVALID_INPUT', '无法使用这段对话原来的文件夹。')
+      scope.check(lease)
+      let room = rooms.get(conversationId)
+      if (!room) {
+        room = {
+          record, messages: [], usage: { status: 'unknown', reason: 'before-first-reply' }, editing: false, failed: false,
+          earlierTurns: record.nativeSessionId !== null || record.receipts.length > 0,
+        }
+        rooms.set(conversationId, room)
+      }
+      room.released = false
+      return room.record
+    },
     createConversation(input) {
       return scope.scoped(async lease => {
         checkFields(input, ['providerId', 'billingSourceKind', 'title', 'projectLabel', 'projectFolderId', ...optionFields])
@@ -168,6 +197,11 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
         await store.update(lease, draft => {
           scope.check(lease)
           draft.conversations.push(structuredClone(record))
+          for (const item of keepRecords ? draft.conversations.slice(0, -keepRecords) : []) {
+            if (item.activeTurnId || (rooms.has(item.conversationId) && !rooms.get(item.conversationId)?.released)) continue
+            rooms.delete(item.conversationId)
+            draft.conversations.splice(draft.conversations.indexOf(item), 1)
+          }
         })
         scope.check(lease)
         const room: ChatRoom = {

@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
+  ChatDomainEvent,
   ChatDomainService,
   ChatErrorCode,
   ChatInteractiveResponseInput,
@@ -10,6 +12,8 @@ import type {
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { changes, checkRoom, indexEntry, preferences, updated, type ChatRoom } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
+import type { NativeChatSupportedImageMime } from './attachments'
+import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
@@ -32,6 +36,21 @@ export type NativeChatSubmitOutcome =
 export interface NativeChatActiveTurn {
   readonly conversationId: string
   readonly origin: NativeChatTurnOrigin
+}
+
+/** What a caller inside the main process can ask of a turn, beyond the home page. */
+export interface NativeChatTurnExtras {
+  /** Ask before every single write, also where `ask` would let the tool write inside the project. */
+  readonly askBeforeEveryWrite?: boolean
+  /** The permission is for this turn only and must not change the conversation. */
+  readonly keepPermission?: boolean
+  /** Already checked by the caller. */
+  readonly images?: readonly { readonly mimeType: NativeChatSupportedImageMime; readonly bytes: Buffer }[]
+  /** Exactly the events of this turn, also while the account is being changed. */
+  onEvent?(event: ChatDomainEvent): void
+  onWriteTargets?(requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null): void
+  /** The last call for this turn. Only `toolClosed` proves that the tool can no longer touch a file. */
+  onSettled?(result: { readonly toolClosed: boolean; readonly progress: boolean }): void
 }
 
 interface TurnDeps {
@@ -86,12 +105,16 @@ type PromptQueue = ReturnType<typeof createNativeChatPrompts>
 
 function begin(
   deps: TurnDeps, unclosed: ReturnType<typeof createUnclosedTools>,
-  lease: UiAccountLease, request: Submission, origin: NativeChatTurnOrigin, release: () => void,
+  lease: UiAccountLease, request: Submission, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras, release: () => void,
 ) {
   const { scope, rooms, catalog, store, folders } = deps
   const { input } = request
   const { conversationId, clientRequestId: requestId } = input
   const room = rooms.get(conversationId)
+  if (room) room.released = false
+  const images = new Map(extras.images?.map((image, index) => ['image-' + (index + 1), image]))
+  const attachments = [...images].map(([attachmentId, { mimeType, bytes }]) =>
+    ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType, sizeBytes: bytes.byteLength }))
   const controller = new AbortController()
   let guard: NativeChatGuard | undefined
   let runtime: NativeChatRuntime | undefined
@@ -109,6 +132,7 @@ function begin(
   let draining = false
   let unconfirmed = false
   let progress = false
+  let toolClosed = false
   let terminal: NativeChatStreamResult | undefined
   let closing: Promise<void> | undefined
   let stopWork: Promise<void> | undefined
@@ -117,6 +141,10 @@ function begin(
 
   function current() {
     return !closing && scope.isCurrent(lease)
+  }
+
+  function observe(event: ChatDomainEvent) {
+    try { extras.onEvent?.(structuredClone(event)) } catch { /* A caller cannot stop a turn by failing. */ }
   }
 
   // Looking up a key, the models or the folder has its own time limit, but no
@@ -186,11 +214,10 @@ function begin(
     prompts?.close(result?.status === 'completed' ? 'completed' : undefined)
     if (acknowledged || observed) publish(result)
     closing = Promise.resolve().then(async () => {
-      let toolClosed = false
       try {
         await stopWork
         const closed = await guard?.shutdown()
-        toolClosed = !!closed?.ok && closed.data.closed
+        toolClosed = !guard || (!!closed?.ok && closed.data.closed)
       } finally {
         if (guard && !toolClosed) unclosed.add(conversationId, guard)
         if (reserved && log) {
@@ -218,6 +245,7 @@ function begin(
     }).finally(() => {
       retire()
       release()
+      try { extras.onSettled?.({ toolClosed, progress: progress || unconfirmed }) } catch { /* See observe(). */ }
       resolveDone()
       if (room && reserved) updated(scope, lease, room)
     })
@@ -233,6 +261,9 @@ function begin(
     room.failed = result.status === 'failed'
     room.messages.push(...stream.messages())
     room.usage = stream.usage()
+    // An older answer must not pass for the result of this turn.
+    room.answer = result.status === 'completed' ? { text: stream.answer(), turnId: room.live.turnId } : undefined
+    room.earlierTurns = false
     room.live = undefined
   }
 
@@ -293,12 +324,19 @@ function begin(
     check()
     const selection = preferences(options, scope.now())
     const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
-    log = journal(store, scope, lease, room, request, selection)
+    log = journal(store, scope, lease, room, request, selection, extras.keepPermission)
     const duplicate = await log.reserve()
     if (duplicate) return duplicate
     reserved = true
     check()
-    runtime = deps.createRuntime({ lease, providerId, conversationId, isCurrent: () => current() && !stopping && !terminal })
+    runtime = deps.createRuntime({
+      lease, providerId, conversationId, isCurrent: () => current() && !stopping && !terminal,
+      askBeforeEveryWrite: extras.askBeforeEveryWrite,
+      ...(extras.images ? { resolveAttachment: ({ attachmentId }) => {
+        const image = images.get(attachmentId)
+        return image ? { kind: 'image', ...image } : null
+      } } : {}),
+    })
     guard = createNativeChatGuard(runtime.adapter, {
       initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues,
     })
@@ -322,7 +360,7 @@ function begin(
     stream = createNativeChatStream({
       ...context, providerId,
       isCurrent: () => room.live?.turnId === turnId,
-      emit: event => { if (scope.isCurrent(lease)) scope.emit(event) },
+      emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
       contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
       userMessage: {
         turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: scope.now(), status: 'completed',
@@ -330,6 +368,8 @@ function begin(
     })
     prompts = createNativeChatPrompts({
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
+      emit: event => { observe(event); scope.emit(event) },
+      onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
       onChange: () => {
         stream?.awaitApproval(prompts?.awaiting())
         updated(scope, lease, room)
@@ -338,7 +378,7 @@ function begin(
     room.live = { turnId, stream, stopping: false, pending: prompts.pending }
     unsubscribe = guard.subscribe(receive)
     dispatched = true
-    const response = await guard.sendMessage({ ...params, nativeSessionId: sessionId, requestId, text: input.text })
+    const response = await guard.sendMessage({ ...params, nativeSessionId: sessionId, requestId, text: input.text, ...(attachments.length ? { attachments } : {}) })
     if (!response.ok || !response.data.accepted) {
       // A tool can disconnect after executing an action but before its RPC returns.
       if (!terminal || !stream.hasProgress()) {
@@ -385,9 +425,9 @@ function begin(
     /** The answer is complete on screen; only the tool is still being put away. */
     finishing: () => acknowledged && !!terminal,
     done,
-    respond(input: ChatInteractiveResponseInput) {
+    respond(input: ChatInteractiveResponseInput, reason?: string) {
       if (!prompts || !current() || terminal || stopping) reject('INTERACTIVE_REQUEST_EXPIRED')
-      return prompts.respond(input)
+      return prompts.respond(input, reason)
     },
   }
 }
@@ -400,14 +440,14 @@ export function createTurns(deps: TurnDeps) {
   const unclosed = createUnclosedTools()
   // Messages that wait for the last tool to be put away. Nothing of them has
   // left yet, so stopping the conversation has to stop them as well.
-  const waiting = new Map<string, Set<() => void>>()
+  const waiting = new Map<string, Map<() => void, NativeChatTurnOrigin>>()
 
-  async function wait(conversationId: string, work: Promise<unknown>): Promise<void> {
-    const waiters = waiting.get(conversationId) ?? new Set()
+  async function wait(conversationId: string, work: Promise<unknown>, origin: NativeChatTurnOrigin): Promise<void> {
+    const waiters = waiting.get(conversationId) ?? new Map<() => void, NativeChatTurnOrigin>()
     waiting.set(conversationId, waiters)
     let cancel = () => {}
     const cancelled = new Promise<true>(resolve => { cancel = () => resolve(true) })
-    waiters.add(cancel)
+    waiters.set(cancel, origin)
     try {
       if (await Promise.race([cancelled, work.then(() => false)])) reject('TURN_NOT_RUNNING')
     } finally {
@@ -416,18 +456,22 @@ export function createTurns(deps: TurnDeps) {
     }
   }
 
-  function cancelWaiting(conversationId: string): void {
-    for (const cancel of waiting.get(conversationId) ?? []) cancel()
+  function cancelWaiting(conversationId: string, origin?: NativeChatTurnOrigin): void {
+    for (const [cancel, by] of [...waiting.get(conversationId) ?? []]) if (!origin || by === origin) cancel()
   }
 
-  async function submit(lease: UiAccountLease, value: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<Accepted> {
-    const request = submission(value)
+  async function submit(
+    lease: UiAccountLease, value: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras = {},
+  ): Promise<Accepted> {
+    const { askBeforeEveryWrite, images } = extras
+    const request = submission(value, askBeforeEveryWrite || images?.length
+      ? JSON.stringify([!!askBeforeEveryWrite, ...(images ?? []).map(({ bytes }) => createHash('sha256').update(bytes).digest('hex'))]) : undefined)
     const { conversationId, clientRequestId } = request.input
     // The customer sees a finished answer, so the next message just waits a moment.
     for (;;) {
       const last = active.get(conversationId)
       if (!last?.finishing() || last.lease !== lease || last.requestId === clientRequestId) break
-      await wait(conversationId, last.done)
+      await wait(conversationId, last.done, origin)
       scope.check(lease)
     }
     const running = active.get(conversationId)
@@ -442,11 +486,20 @@ export function createTurns(deps: TurnDeps) {
       if (previous) return replay(previous, request)
       reject('TURN_ALREADY_RUNNING')
     }
-    const turn = begin(deps, unclosed, lease, request, origin, () => {
+    const turn = begin(deps, unclosed, lease, request, origin, extras, () => {
       if (active.get(conversationId) === turn) active.delete(conversationId)
     })
     active.set(conversationId, turn)
     return turn.result
+  }
+
+  async function respond(input: ChatInteractiveResponseInput, by?: { origin: NativeChatTurnOrigin; reason?: string }) {
+    return scope.scoped(async lease => {
+      if (!validId(input?.conversationId)) reject('INVALID_INPUT')
+      const turn = active.get(input.conversationId)
+      if (!turn || turn.lease !== lease || (by && by.origin !== turn.origin)) reject('INTERACTIVE_REQUEST_EXPIRED')
+      return take(await turn.respond(input, by?.reason))
+    })
   }
 
   const methods: TurnMethods = {
@@ -468,23 +521,27 @@ export function createTurns(deps: TurnDeps) {
         return { conversationId, stoppedTurnId, runState: 'idle' as const }
       })
     },
-    respondInteractiveRequest(input) {
-      return scope.scoped(async lease => {
-        if (!validId(input?.conversationId)) reject('INVALID_INPUT')
-        const turn = active.get(input.conversationId)
-        if (!turn || turn.lease !== lease) reject('INTERACTIVE_REQUEST_EXPIRED')
-        return take(await turn.respond(input))
-      })
-    },
+    respondInteractiveRequest: input => respond(input),
   }
   return {
-    methods,
+    methods, respond,
+    /** Ends whatever runs in this conversation and says whether its tool is gone. */
+    async halt(conversationId: string, origin: NativeChatTurnOrigin) {
+      const turn = active.get(conversationId)
+      if (turn && turn.origin !== origin) reject('TURN_NOT_RUNNING')
+      const stoppedTurnId = turn?.turnId() ?? null
+      cancelWaiting(conversationId, origin)
+      await turn?.stop()
+      return { stoppedTurnId, toolClosed: await unclosed.close(conversationId) }
+    },
     /** For callers inside the main process, which must tell the three outcomes apart. */
-    async submitTurn(value: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<NativeChatSubmitOutcome> {
+    async submitTurn(
+      value: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras?: NativeChatTurnExtras,
+    ): Promise<NativeChatSubmitOutcome> {
       let unknown = false
       const result = await scope.scoped(async lease => {
         try {
-          const accepted = await submit(lease, value, origin)
+          const accepted = await submit(lease, value, origin, extras)
           // The account may change before this result gets out. It is still sent.
           unknown = true
           return accepted
