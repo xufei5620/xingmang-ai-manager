@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
-import { createFakeChannel, createFakeChats, other, xiaoming, type FakeChannel } from '../../remote-control/remote-control.test-support'
+import { countRealTimers, createFakeChannel, createFakeChats, other, xiaoming, type FakeChannel } from '../../remote-control/remote-control.test-support'
 import { sharedRemoteSystemLock } from '../../remote-control/system-lock'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { RemoteControlSnapshot } from '../../ui-bridge/core/remote-control-contract'
@@ -316,6 +316,35 @@ describe('remote control in the 1.0 host', () => {
     expect(fixture.featureListeners.size).toBe(0)
   })
 
+  it('says goodbye when quitting, and comes back when the app did not quit after all', async () => {
+    const feishu = createFakeChannel('feishu')
+    channels.fake = feishu
+    const fixture = createFixture()
+    const connected = await fixture.connect()
+    feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
+    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const quitting = fixture.host.prepareToQuit()
+      await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('电脑上的星芒已退出，遥控已停止。'))
+      await quitting
+      expect(feishu.isRunning()).toBe(false)
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(feishu.starts).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('遥控已开启，现在可以发送消息。'))
+      expect(feishu.starts).toBe(2)
+      // 真退出了就不再接回来。
+      await fixture.host.prepareToQuit()
+      fixture.host.dispose()
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(feishu.starts).toBe(2)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('opens only the fixed Feishu address', async () => {
     const fixture = createFixture()
     expect(await fixture.call('openFeishuConsole')).toEqual({ ok: true, data: { opened: true } })
@@ -325,13 +354,13 @@ describe('remote control in the 1.0 host', () => {
   })
 
   it('leaves no timer, listener or sleep blocker behind', async () => {
-    const before = process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length
+    const before = countRealTimers()
     const fixture = createFixture()
     await fixture.connect()
     expect(fixture.chats.listenerCount()).toBe(1)
     fixture.host.dispose()
     await vi.waitFor(() => {
-      expect(process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length).toBeLessThanOrEqual(before + 1)
+      expect(countRealTimers()).toBeLessThanOrEqual(before)
       expect(sharedRemoteSystemLock.holder()).toBeNull()
     }, { timeout: 5000 })
     expect(fixture.chats.listenerCount()).toBe(0)

@@ -28,6 +28,9 @@ export type RemoteControlEnvironment = UiDomainEnvironment & {
   readonly hostedChats: () => { port(origin: 'remote'): PhoneChats } | null
 }
 
+/** 退出最多等 2 秒。过了这么久软件还在，就是没退成（安装程序没起来），把刚关掉的遥控接回来。 */
+const quitAbandonedMs = 10_000
+
 const elevationUnknownMessage = '无法确认星芒是否以管理员身份运行，为保障安全，此时无法开启遥控。请重新打开星芒后重试。'
 
 function setTimer(callback: () => void, delayMs: number): () => void {
@@ -54,6 +57,7 @@ export function createRemoteControlRuntime(environment: RemoteControlEnvironment
   let sleepBlocker: number | null = null
   let transitioning = false
   let disposed = false
+  let cancelComeback: (() => void) | null = null
 
   function log(level: RemoteChannelLogLevel, event: string, detail?: RemoteChannelLogDetail): void {
     runtimeLog.log(level, 'main', event, `手机遥控：${event}`, detail)
@@ -139,10 +143,15 @@ export function createRemoteControlRuntime(environment: RemoteControlEnvironment
     },
     resumed: () => remote.woke(),
     activeWork: () => [{ label: '手机遥控任务', count: remote.runningCount(), mayCost: true }],
-    prepareToQuit: () => remote.quit(),
+    prepareToQuit() {
+      cancelComeback?.()
+      cancelComeback = disposed ? null : setTimer(followAccount, quitAbandonedMs)
+      return remote.quit()
+    },
     dispose() {
       if (disposed) return
       disposed = true
+      cancelComeback?.()
       unsubscribeFeatures?.()
       keepAwake(false)
       remote.dispose().catch(noteFailure('dispose'))

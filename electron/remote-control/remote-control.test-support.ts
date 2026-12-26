@@ -77,6 +77,11 @@ async function trackFiles(): Promise<void> {
   countWhileRunning(prototype, ['read', 'readFile', 'write', 'writeFile'])
 }
 
+/** 被测代码手上还有几个真的定时器；vitest 自己的不算。 */
+export function countRealTimers(): number {
+  return realTimers.size
+}
+
 trackRealTimers()
 const trackingFiles = trackFiles()
 
