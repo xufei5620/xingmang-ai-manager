@@ -88,7 +88,11 @@ function installFakeBridge() {
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), restartApp: record('restartApp', async () => ok({ restarting: true })), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
-    billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
+    // 没有账号那一栏时，设置一打开先停在订单上。
+    billing: {
+      getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet,
+      topup: { listTopupOrders: async () => fail('NETWORK_ERROR', '没有') },
+    },
     domains: {
       list: async () => ok(setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates']),
       forSession: () => ({
