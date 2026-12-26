@@ -11,7 +11,7 @@ import { chatKeyQuotaExhaustedMessage } from './account-key-quota'
 import { ChatKeyQuotaExhaustedError, type ChatCredentialCoordinator } from './chat-credential-coordinator'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
 import { classifyNetworkFailure, isHtmlContentType, isJsonContentType, isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
-import { classifyRelayQuotaFailure, classifySub2apiBillingFailure, extractRelayErrorDetail, relayQuotaFailureMessages } from './relay-quota-failure'
+import { classifyRelayQuotaFailure, classifySub2apiBillingFailure, extractRelayErrorDetail, relayQuotaFailureMessages, type RelayQuotaFailure } from './relay-quota-failure'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import type { AiRelayBillingObserver } from './ai-operation-progress'
@@ -142,6 +142,31 @@ export interface CompleteAiChatOnceInput {
    * and before anything is sent; a throw stops the request unpaid.
    */
   readImages?(userId: number, signal: AbortSignal): Promise<ReadonlyMap<string, string>>
+  /**
+   * 凭据和内容都备好、付费请求发出去之前等它做完；抛错就不发。没人看着的任务在这里把「已交出」写进硬盘，
+   * 以后断电、断线才分得清这一次到底发没发。
+   */
+  beforeSend?(): Promise<void>
+  /** 等响应头最多多久，缺省跟聊天一样。 */
+  connectionTimeoutMs?: number
+}
+
+/**
+ * completeOnce 的失败。文字跟以前一样；code 给没人看着的任务分辨「确定没发出去」「对方拒绝」「结果不明」，
+ * 光看文字分不出来。answered 是对方回了一个明确的错误状态，那种不扣费。
+ */
+export class AiChatOnceError extends Error {
+  readonly code: AiChatStreamErrorCode
+  readonly answered: boolean
+  readonly quota: RelayQuotaFailure | null
+
+  constructor(message: string, code: AiChatStreamErrorCode, answered: boolean, quota: RelayQuotaFailure | null) {
+    super(message)
+    this.name = 'AiChatOnceError'
+    this.code = code
+    this.answered = answered
+    this.quota = quota
+  }
 }
 
 export interface AiChatService {
@@ -206,11 +231,13 @@ type ActiveRequest = {
 
 class StreamFailure extends Error {
   readonly code: AiChatStreamErrorCode
+  readonly quota: RelayQuotaFailure | null
 
-  constructor(code: AiChatStreamErrorCode, message: string) {
+  constructor(code: AiChatStreamErrorCode, message: string, quota: RelayQuotaFailure | null = null) {
     super(message)
     this.name = 'StreamFailure'
     this.code = code
+    this.quota = quota
   }
 }
 
@@ -414,7 +441,7 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
   // 历史账号站开流之前计费复查没过也是 403，原话那套认不出（#1240）。
   const quota = classifyRelayQuotaFailure(status, detail)
     ?? (backend === 'sub2api' && status === 403 ? classifySub2apiBillingFailure(payload) : null)
-  if (quota) return new StreamFailure('upstream-http-error', relayQuotaFailureMessages[quota])
+  if (quota) return new StreamFailure('upstream-http-error', relayQuotaFailureMessages[quota], quota)
   if (status === 401 || status === 403) {
     return new StreamFailure('upstream-http-error', '当前密钥无权使用所选模型或分组')
   }
@@ -1027,6 +1054,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
     // 放宽到半小时后一个不出声的连接会把画布节点挂住半小时。
     let timedOut: 'connection-timeout' | StreamTimeoutCode | null = null
     let stageTimer: unknown | null = null
+    let answered = false
     function stopFor(code: 'connection-timeout' | StreamTimeoutCode): void {
       if (timedOut || controller.signal.aborted) return
       timedOut = code
@@ -1071,7 +1099,11 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       }
       if (controller.signal.aborted) throw controller.signal.reason
       const wireBody = JSON.stringify(toChatCompletionsWireBody(body, images))
-      armStageTimer('connection-timeout', limits.connectionTimeoutMs)
+      if (input.beforeSend) {
+        await input.beforeSend()
+        if (controller.signal.aborted) throw controller.signal.reason
+      }
+      armStageTimer('connection-timeout', input.connectionTimeoutMs ?? limits.connectionTimeoutMs)
       reportRelayDispatch(input.billing, true)
       let response: Response
       try {
@@ -1098,6 +1130,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
         throw new StreamFailure('network-error', SAFE_ERROR_MESSAGES['network-error'])
       }
       if (!response.ok) {
+        answered = true
         throw safeHttpFailure(response.status, response.headers, await readBoundedErrorPayload(response, limits.errorBytes), options.backend)
       }
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
@@ -1152,11 +1185,12 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
     } catch (error) {
       // 时限先认：超时后取消读取会让读取以「连接提前结束」收尾，那不是真正的原因。
       // 这条路径从不交回半截结果，所以只用「什么都没拿到」那一句。
-      if (timedOut) throw new Error(SAFE_ERROR_MESSAGES[timedOut])
+      if (timedOut) throw new AiChatOnceError(SAFE_ERROR_MESSAGES[timedOut], timedOut, answered, null)
       if (error instanceof AiAnswerCutOffError) throw error
-      if (error instanceof StreamFailure) throw new Error(error.message)
+      if (error instanceof StreamFailure) throw new AiChatOnceError(error.message, error.code, answered, error.quota)
       if (input.signal?.aborted || controller.signal.aborted) throw new Error('已取消')
-      throw new Error(connectionFailure(error).message)
+      const failure = connectionFailure(error)
+      throw new AiChatOnceError(failure.message, failure.code, answered, null)
     } finally {
       clock.clearTimeout(totalTimer)
       if (stageTimer !== null) clock.clearTimeout(stageTimer)
