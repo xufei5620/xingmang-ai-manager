@@ -337,9 +337,8 @@ describe('remote control in the 1.0 host', () => {
       // 真退出了就不再接回来。
       await fixture.host.prepareToQuit()
       fixture.host.dispose()
-      await vi.advanceTimersByTimeAsync(20_000)
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0))
       expect(feishu.starts).toBe(2)
-      expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
     }

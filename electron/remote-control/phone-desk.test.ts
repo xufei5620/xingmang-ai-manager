@@ -447,6 +447,17 @@ describe('stopping', () => {
     expect(lastSaid()).toBe('当前没有手机上发起的任务。')
   })
 
+  it('can be asked to stop again when the answer to the first try came before any event', async () => {
+    await say('做很久')
+    const { stop } = rig.chats.port
+    rig.chats.port.stop = async () => ({ ok: true, data: { stoppedTurnId: null, toolClosed: false } })
+    await say('停止')
+    expect(lastSaid()).toContain('没有确认停下')
+    rig.chats.port.stop = stop
+    await say('停止')
+    expect(lastSaid()).toBe('已停止。')
+  })
+
   it('stops a turn again that turns up after stopping an unclear one', async () => {
     const { send } = rig.chats.port
     let number = ''

@@ -216,6 +216,8 @@ describe('starting with the app', () => {
     await opened.remote.follow(xiaoming)
     await opened.clock.settle()
     expect((await channel(opened)).state).toBe('connected')
+    // 每天开机自己连上的不用说；只有刚说过「已关闭」又接回来的才说。
+    expect(opened.feishu.said()).toEqual([])
     await opened.remote.dispose()
   })
 
@@ -411,6 +413,17 @@ describe('quitting', () => {
     await stuck.clock.pass(1)
     await leaving
     expect(gone).toBe(true)
+  })
+
+  it('says goodbye even while the task cannot be stopped', async () => {
+    await pairFeishu(rig)
+    await say('做很久')
+    rig.chats.stopping = 'silent'
+    const quitting = rig.remote.quit()
+    await rig.clock.settle()
+    expect(rig.feishu.said().at(-1)).toContain('已退出')
+    expect(rig.feishu.isRunning()).toBe(false)
+    await Promise.all([quitting, rig.clock.pass(30_000)])
   })
 
   it('does not wait forever for a channel that hangs', async () => {
