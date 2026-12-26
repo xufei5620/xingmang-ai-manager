@@ -54,8 +54,8 @@
 
 **助手**收到以后自己从头再核一遍同样的东西，外加：控件的名字和种类跟主进程看到的一样、画面编号是最近那一次的、坐标在窗口里、需要客户点头的动作带了点头。读弹窗里的字可能要一两秒，所以核完还要再读一遍要动的那个控件，然后才动手：
 
-- 点：那个位置上现在是什么，种类、名字、能不能点都要跟刚核的一样。点到目标里面的另一个东西上，从那里往外一层层看到目标为止，每一层都要过：自己就能按的（按钮、链接、勾选框这类）不点，让 AI 直接点那一个；别的（字、图、自己画的块、一格）看它写着什么，写着付款的不点，写着删除、提交的要客户点过这一种头。点一行、一格时，里面的图、自己画的块、只有符号的字，说不出是干什么用的，也不点。有一层读不出来、超过 12 层，都不点。
-- 按钮上的字跟按钮同名的，就是它自己的名字，按那个按钮判过的算，不再单独判。反过来，AI 要点的是按钮上的那张图、那段字，要问客户的还是外面那个按钮：让 AI 直接去点按钮，付款的不点。
+- 点：那个位置上现在是什么，种类、名字、能不能点都要跟刚核的一样。点到目标里面的另一个东西上，从那里往外一层层看到目标为止，每一层都要过：自己就能按的（按钮、链接、勾选框这类）不点，让 AI 直接点那一个；别的（字、图、自己画的块、一格）看它写着什么，写着付款的不点，写着删除、提交的要客户点过这一种头。点一行、一格时，里面的图、自己画的块、只有符号的字，说不出是干什么用的，也不点；一行里面又套着一行的（树形列表展开以后就是），落在里面那一行上就是点了别的，也不点，让 AI 直接点想点的那一行，或者点这一行自己的文字。有一层读不出来、超过 12 层，都不点。
+- 按钮上的字跟按钮同名的，就是它自己的名字，按那个按钮判过的算，不再单独判。反过来，AI 要点的是按钮上、自己画的一整块上的那张图、那段字，要问客户的还是外面那一个：让 AI 直接去点外面那个，付款的不点。
 - 填字：格子要先点一下才选得中，那一下照上面同样的办法看。输入框放不进光标、要补点一下的，补之前再看一遍那个位置。
 - 照着图点：拍图时记下主窗口和小窗口各在哪，挪过、改过大小就回“画面过期”，拍的工夫里挪了的图不交出去。
 - 按键：核的是光标所在的哪个控件，按下去之前就还得是那一个，名字也没变；核的时候读不到光标在哪的，最后也得还是读不到。
@@ -95,7 +95,8 @@
 | 填密码、点密码框 | 同上 |
 | 删除、清空、不保存；问“要不要保存”时的“否”；问“要不要覆盖”时的“保存”；在输入框以外按删除键或退格键 | 每次在操作条上问 |
 | 提交、发送、确定、审核、核销、结转、登录、打印；任何一次回车 | 每次在操作条上问 |
-| 不在“不用问的”那张单子上的按钮、菜单、链接；双击（输入框和表格里的格子除外）；没有名字的、画出来的一整块、只有坐标的 | 问。有名字的，客户点过一次头，这一次操控里同一个窗口的同一个按钮不再问 |
+| 不在“不用问的”那张单子上的按钮、菜单、链接；双击（输入框和表格里的格子除外）；没有名字的、只有坐标的 | 问。有名字的，客户点过一次头，这一次操控里同一个窗口的同一个按钮不再问 |
+| 软件自己画出来的一整块 | 写着付款、删除、提交的，照上面几行办，问的时候说出它的名字。写着别的（哪怕是“保存”）也说明不了点到的是什么，每次都问 |
 | 读不到光标在哪时，除了移动以外的按键 | 每次都问 |
 | 单子上的（新增、查询、取消、展开、上一页、保存这些），选中一行，填普通的字 | 不问 |
 
@@ -206,14 +207,169 @@ node verify-imports.cjs $CARGO_TARGET_DIR/release/xm-cu-agent.exe
 
 助手会真的动鼠标键盘，所以**只在专门的测试机上试，不在有人在用的电脑上试**。
 
-要什么样的机器：能看到桌面的 Windows 10 或 11；**用普通账号登录**，有管理员权限的它会拒绝操作，这是对的；桌面要一直连着，远程桌面一断开就等于锁屏；一开始没有记事本开着。
+要什么样的机器：能看到桌面的 Windows 10、11 或者 Windows Server 2022；**助手要用普通账号跑**，有管理员权限的它会拒绝操作，这是对的；桌面要一直连着，远程桌面一断开就等于锁屏；一开始没有记事本开着。
 
-1. 拿 CI 编好的 `xm-cu-agent.exe`，或者在那台机器上按第 10 节编，先跑 `verify-imports.cjs`。
-2. `npm ci`，`npx tsc -p tsconfig.electron.json`。
-3. `node native/xm-cu-agent/trial.cjs <xm-cu-agent.exe> --this-is-a-test-machine --save-picture <图.png>`。它自己开一个记事本，只碰这一个，已经有记事本开着就不试；依次试认软件、最小化以后放回来、写两行、照图点、全选换字、敲到一半叫停、按 Ctrl+A 按到一半叫停、一边晃鼠标一边点 200 下、客户动鼠标、按 Esc、按到一半强行结束助手 30 次、断管道，最后关掉自己开的那个。中间会打印要人做什么（把记事本最小化、一直晃鼠标、动一下鼠标、按一下 Esc），30 秒内要有人（或者操作那台机器的 AI）照做。
-4. 看它打印的结果，有一样“不对”就把整段发回来。再看存下来的那张图：只有记事本、没有别的窗口，字看得清。
-5. 屏幕缩放改成 150% 再跑一遍；有第二个显示器的，把主显示器换到另一边再跑一遍。左右键对调的再跑一遍。
-6. 跑的时候杀毒软件有没有拦、有没有提示，记下来。跑完看任务管理器里没有剩下的 `xm-cu-agent.exe`。
+脚本 `native/xm-cu-agent/trial.cjs` 自己开一个记事本，只碰这一个，已经有记事本开着就不试。依次试：认软件、最小化以后放回来、写两行、照图点、全选换字、敲到一半叫停、按 Ctrl+A 按到一半叫停、一边晃鼠标一边点 200 下、客户动鼠标、按 Esc、按到一半强行结束助手 30 次、断管道，最后关掉自己开的那个。
+
+### 照抄的命令
+
+按“管理员登录的 Windows Server 2022，已有 Node 22 和 Git，没有 Rust”写的，机器用完就扔。在那台机器的**桌面上**打开 PowerShell（管理员），从上到下一块一块贴，一块跑完再贴下一块。从 SSH 或者远程命令里跑不行，那里没有桌面。标着 **【要人】** 的几步要有人（或者能操作那台机器的 AI）看着、动手，别的不用管。
+
+**第 1 步，看看有没有桌面。** 换了新的 PowerShell 窗口，先把这一块再贴一遍。会话号不能是 0，有桌面要是 True，锁屏要是 False，Node 要是 v22。
+
+```powershell
+$w = 'C:\xm-trial'
+$ProgressPreference = 'SilentlyContinue'
+New-Item -ItemType Directory -Force $w, "$w\out" | Out-Null
+icacls $w /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+$session = (Get-Process -Id $PID).SessionId
+"会话号 $session，有桌面 $([Environment]::UserInteractive)，锁屏 $([bool](Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session))"
+node -v
+git --version
+```
+
+**第 2 步，装微软的链接工具。** 编 Rust 要用。已经有的会直接说一声，不重装。结果是 0 就好了，3010 是要重启一次再接着来。
+
+```powershell
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$found = if (Test-Path $vswhere) { & $vswhere -products * -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
+if ($found) { '已经有了' } else {
+  Invoke-WebRequest https://aka.ms/vs/17/release/vs_BuildTools.exe -OutFile "$w\vs_BuildTools.exe" -UseBasicParsing
+  "签名 $((Get-AuthenticodeSignature "$w\vs_BuildTools.exe").Status)"
+  $setup = Start-Process "$w\vs_BuildTools.exe" '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -Wait -PassThru
+  "结果 $($setup.ExitCode)"
+}
+```
+
+**第 3 步，装 Rust 1.93.0。** 校验值要是 True 才往下，最后打印 `cargo 1.93.0`。
+
+```powershell
+$rustup = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
+Invoke-WebRequest $rustup -OutFile "$w\rustup-init.exe" -UseBasicParsing
+Invoke-WebRequest "$rustup.sha256" -OutFile "$w\rustup-init.exe.sha256" -UseBasicParsing
+$same = (Get-FileHash "$w\rustup-init.exe").Hash -eq (Get-Content "$w\rustup-init.exe.sha256" -Raw).Trim().Substring(0, 64)
+"校验值 $same"
+if ($same) { & "$w\rustup-init.exe" -y --profile minimal --default-toolchain 1.93.0 }
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo --version
+```
+
+**第 4 步，取代码。** 最后打印的提交号记下来。分支合掉以后，把名字换成合进去的那个。
+
+```powershell
+$branch = 'xufei5620/claude-win/m1-17c-desktop-control'
+git clone --depth 1 --branch $branch https://github.com/xufei5620/xingmang-ai-manager.git "$w\src"
+Set-Location "$w\src"
+git rev-parse HEAD
+npm.cmd ci --ignore-scripts --no-audit --no-fund
+```
+
+**第 5 步，编译，先拿假桌面跑一遍。** 这一步不动鼠标键盘。cargo 的用例要 0 failed；`verify-imports.cjs` 要说都在单子上；vitest 要全过，跳过不算过。有一样不对就停在这里，把打印的贴回来。
+
+```powershell
+$env:CARGO_TARGET_DIR = "$w\target"
+Set-Location "$w\src\native\xm-cu-agent"
+cargo test --locked --lib --features fake
+cargo build --locked --example dry --features fake
+cargo build --locked --release
+node verify-imports.cjs "$w\target\release\xm-cu-agent.exe"
+Set-Location "$w\src"
+npx.cmd tsc -p tsconfig.electron.json
+$env:XINGMANG_CU_AGENT_DRY = "$w\target\debug\examples\dry.exe"
+npx.cmd vitest run electron/desktop-control/agent-program.test.ts --testTimeout 20000
+```
+
+**第 6 步，建一个普通账号。** 助手用它来跑，密码是当场随机的，不显示也不存。重启过、换过窗口的，这一步再贴一遍就行。
+
+```powershell
+$name = 'xm-trial'
+$secret = ConvertTo-SecureString ('Xm1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+if (Get-LocalUser $name -ErrorAction SilentlyContinue) { Set-LocalUser $name -Password $secret } else { New-LocalUser $name -Password $secret | Out-Null }
+Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name -ErrorAction SilentlyContinue
+icacls "$w\out" /grant "${name}:(OI)(CI)M" | Out-Null
+Copy-Item (node -p 'process.execPath') "$w\node.exe" -Force
+Set-Content "$w\run.cmd" -Encoding Ascii -Value @(
+  '@echo off'
+  "set TEMP=$w\out"
+  "set TMP=$w\out"
+  "cd /d $w\src"
+  "$w\node.exe native\xm-cu-agent\trial.cjs $w\target\release\xm-cu-agent.exe --this-is-a-test-machine --save-picture $w\out\notepad.png > $w\out\result.txt 2>&1"
+  "echo exit %errorlevel% >> $w\out\result.txt"
+)
+```
+
+**第 7 步【要人】，真的跑。** 会真的动鼠标键盘。先关掉所有记事本，把这个 PowerShell 窗口挪到屏幕边上。贴下去以后会弹出一个黑窗口和一个记事本，打印的字也会一行行出现在这里，出现 `exit` 就是跑完了。
+
+```powershell
+$log = "$w\out\result.txt"
+Remove-Item $log, "$w\out\notepad.png" -ErrorAction SilentlyContinue
+$who = New-Object System.Management.Automation.PSCredential "$env:COMPUTERNAME\$name", $secret
+Start-Process "$env:SystemRoot\System32\cmd.exe" "/c $w\run.cmd" -WorkingDirectory $w -Credential $who -LoadUserProfile
+$shown = 0
+do {
+  Start-Sleep 1
+  $lines = @(Get-Content $log -Encoding UTF8 -ErrorAction SilentlyContinue)
+  $lines | Select-Object -Skip $shown
+  $shown = $lines.Count
+} until ($lines -match '^exit ')
+```
+
+中间有四次要人动手，除了这四次，手不要碰鼠标键盘。每次都让记事本留在最前面，鼠标在它上面动；点到别的窗口上，助手可能看不见。
+
+| 打印出来的 | 要人做什么 |
+| --- | --- |
+| `>>> 把那个记事本最小化` | 点一下记事本右上角的最小化。放回来以后看一眼，窗口真的在屏幕上，不是只剩任务栏上一个图标 |
+| `>>> 一直轻轻晃鼠标，晃到说“停”为止` | 在记事本上面一直晃，不要按键，看到 `>>> 停` 再松手 |
+| `>>> 现在动一下鼠标` | 动一下 |
+| `>>> 现在按一下 Esc` | 按一下 Esc |
+
+没有人的时候不用改什么：每次等 30 秒没看到有人动，这一样自己记“没试”，接着往下，不算不对，最后写着几样没试。**动过手却写着没试的，就是不对，要写明。** 这四样都没试过，不能算真机试过了。
+
+打印“没到最前面”的，点一下记事本的标题栏，关掉它，把第 7 步再贴一遍。一分钟一个字都没有的，按 Ctrl+C，把弹出来的黑窗口里写的贴回来。
+
+**第 8 步，看有没有键一直按着。** 六个都要是没按着。
+
+```powershell
+Add-Type -Namespace XmTrial -Name Keys -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);'
+$keys = [ordered]@{ Ctrl = 0x11; Shift = 0x10; Alt = 0x12; Win = 0x5B; '鼠标左键' = 0x01; '鼠标右键' = 0x02 }
+$held = $keys.Keys | ForEach-Object { "$_ $(if ([XmTrial.Keys]::GetAsyncKeyState($keys[$_]) -band 0x8000) { '还按着' } else { '没按着' })" }
+$held -join '，'
+```
+
+**【要人】** 再自己开一个记事本，按一下字母键 a，应该正好多出一个 a；动一下鼠标，不会拖着东西走。
+
+**第 9 步，把结果贴回来。** 整段贴回来，`C:\xm-trial\out\notepad.png` 能传就一起传。**【要人】** 传不了的，看一眼那张图，写明是不是只有记事本、没有别的窗口、字看不看得清。
+
+```powershell
+$exe = "$w\target\release\xm-cu-agent.exe"
+$report = @(
+  "系统：$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
+  "缩放：$([int]((Get-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics').AppliedDPI / 0.96))%"
+  "提交：$(git -C "$w\src" rev-parse HEAD)"
+  "助手：$((Get-Item $exe).Length) 字节，SHA-256 $((Get-FileHash $exe).Hash)"
+  "自带的杀毒拦过：$(if (Get-Command Get-MpThreatDetection -ErrorAction SilentlyContinue) { @(Get-MpThreatDetection -ErrorAction SilentlyContinue).Count } else { '没装' })"
+  "还没退的助手：$(@(Get-Process xm-cu-agent -ErrorAction SilentlyContinue).Count)"
+  "按键：$($held -join '，')"
+  Get-Content $log -Encoding UTF8
+)
+$report = $report -replace [regex]::Escape($env:USERNAME), '<账号>' -replace [regex]::Escape($env:COMPUTERNAME), '<电脑>'
+Set-Content "$w\out\report.txt" $report -Encoding UTF8
+$report
+```
+
+**第 10 步【要人】，换个样子再跑。** 每换一次，从第 7 步到第 9 步再来一遍（重新登录过的，先贴第 1 步和第 6 步）。
+
+- 设置里把屏幕缩放改成 150%，注销再登录。
+- 有第二个显示器的，把主显示器换到另一边。
+- 设置里把鼠标左右键对调。
+
+**最后收尾。** 机器马上就删的可以不做。
+
+```powershell
+Remove-LocalUser 'xm-trial'
+```
+
+### 要写下来的
 
 用例测不到、只有真机能说清的，每一样都要写下看到了什么：
 

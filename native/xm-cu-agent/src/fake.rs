@@ -56,6 +56,9 @@ pub struct World {
     pub session: Session,
     #[serde(default)]
     pub minimized: bool,
+    /// 最小化之前在哪，带到最前面时放回这里。
+    #[serde(default)]
+    pub restores_to: Option<Rect>,
     #[serde(default = "nothing")]
     pub classes: Option<Vec<String>>,
     #[serde(default = "no")]
@@ -381,6 +384,10 @@ impl Desktop for FakeDesktop {
     fn bring_to_front(&mut self, _id: &str) {
         let mut world = self.0.enter("bring_to_front");
         if world.comes_to_front {
+            if let Some(bounds) = world.restores_to.take() {
+                world.windows[0].bounds = bounds;
+                world.minimized = false;
+            }
             let main = world.main();
             world.foreground = Some(Owner { window_id: main.window_id.clone(), process_id: main.process_id });
         }

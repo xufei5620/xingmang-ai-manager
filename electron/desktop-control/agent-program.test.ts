@@ -9,7 +9,7 @@ import { AgentError, startAgentProcess, type AgentLoss, type AgentMode, type Age
 import { inventoryWindow } from './fixtures.test-support'
 import { buildProgramIdentity } from './program-identity'
 import type { DesktopToolReply } from './operator'
-import type { AgentTarget } from './protocol'
+import type { AgentTarget, AgentWindow } from './protocol'
 import { createSession, findAppId, openApp, snapshotOf, until, type Session } from './session.test-support'
 
 /**
@@ -39,6 +39,8 @@ interface Desk {
   readonly file: string
   /** 换掉假桌面上的几样，助手下一次看就是新的。 */
   change(change: Record<string, unknown>): void
+  /** 坐在电脑前的人在做什么：`mouse` 是一直晃鼠标。 */
+  person(does: 'mouse' | 'escape' | ''): void
   /** 做过的事。打的字连成一段。 */
   journal(): string[]
 }
@@ -53,6 +55,7 @@ function createDesk(change: Record<string, unknown> = {}): Desk {
   write(change)
   return {
     file,
+    person: (does) => writeFileSync(`${file}.person`, does),
     change: (next) => write({ foreground: { windowId: '1001', processId: 4200 }, ...next }),
     journal: () => readFileSync(journalFile, 'utf8').split('\n').filter(Boolean).reduce<string[]>((lines, line) => {
       const last = lines.at(-1)
@@ -229,38 +232,68 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     await allGone()
   })
 
-  it('runs the script for the test machine from the first line to the last', async () => {
-    // The real one is only ever run on a machine that is there for it. Here its notepad and its mouse are made up.
+  it.each([
+    { who: 'somebody who does as asked', there: true, elevated: false },
+    { who: 'nobody', there: false, elevated: false },
+    { who: 'an administrator', there: false, elevated: true },
+  ])('runs the script for the test machine from the first line to the last, with $who in front of it', async ({ there, elevated }) => {
+    // The real one is only ever run on a machine that is there for it. Here its notepad, its mouse and the person are made up.
     const { runTrial } = createRequire(__filename)('../../native/xm-cu-agent/trial.cjs') as { runTrial(parts: Record<string, unknown>): Promise<boolean> }
     const desk = createDesk({ windows: [], controls: [] })
     const said: string[] = []
     const closed: number[] = []
+    let title = ''
+    const show = (change: Partial<AgentWindow> = {}, more: Record<string, unknown> = {}): void => desk.change({
+      ...more,
+      // Slow keys, so that there is an in-between to stop in.
+      keyMs: 4,
+      foreground: null,
+      windows: [inventoryWindow({ executablePath: 'C:\\Windows\\System32\\notepad.exe', windowClass: 'Notepad', title, productName: '记事本', description: '记事本', elevated, ...change })],
+      controls: [
+        { id: 1, role: 'container', name: '记事本', bounds: area(100, 80, 1200, 800) },
+        { id: 2, parent: 1, role: 'document', name: '文本编辑器', value: title, takesLines: true, bounds: area(100, 120, 1200, 700) },
+        { id: 3, parent: 1, role: 'edit', name: '查找', value: '', bounds: area(900, 90, 200) },
+      ],
+    })
     const passed = await runTrial({
       startAgentProcess, buildProgramIdentity,
       launch: (mode: AgentMode) => launch(desk, mode, ['--tell-presses']),
       killRounds: 6,
-      openNotepad: (marker: string) => desk.change({
-        // Slow keys, so that there is an in-between to stop in.
-        keyMs: 4,
-        foreground: null,
-        windows: [inventoryWindow({ executablePath: 'C:\\Windows\\System32\\notepad.exe', windowClass: 'Notepad', title: `${marker}.txt - 记事本`, productName: '记事本', description: '记事本' })],
-        controls: [
-          { id: 1, role: 'container', name: '记事本', bounds: area(100, 80, 1200, 800) },
-          { id: 2, parent: 1, role: 'document', name: '文本编辑器', value: marker, takesLines: true, bounds: area(100, 120, 1200, 700) },
-          { id: 3, parent: 1, role: 'edit', name: '查找', value: '', bounds: area(900, 90, 200) },
-        ],
-      }),
+      personMs: there ? 5_000 : 300,
+      openNotepad(marker: string) {
+        title = `${marker}.txt - 记事本`
+        show()
+      },
       closeNotepad: (processId: number) => closed.push(processId),
-      ask: async () => false,
-      say: (line: string) => said.push(line),
+      async ask(what: string) {
+        if (!there) return true
+        if (what.includes('最小化')) {
+          show({ bounds: { x: -32_000, y: -32_000, width: 160, height: 28 } }, { minimized: true, restoresTo: inventoryWindow().bounds })
+        } else {
+          desk.person(what.includes('Esc') ? 'escape' : 'mouse')
+        }
+        return true
+      },
+      say(line: string) {
+        said.push(line)
+        if (line === '>>> 停' || line.includes('客户动了鼠标就停') || line.includes('按 Esc 就')) desk.person('')
+      },
     })
-    expect(said.filter((line) => line.startsWith('[不对]'))).toEqual([])
-    expect(passed).toBe(true)
-    expect(said.filter((line) => line.startsWith('[好]'))).toHaveLength(9)
-    expect(said.filter((line) => line.startsWith('[没试]'))).toHaveLength(4)
-    expect(said.find((line) => line.includes('Ctrl 不会一直按着'))).toMatch(/^\[好\].*按下 Ctrl、没按 A 5/)
+    const [good, untried, wrong] = ['好', '没试', '不对'].map((mark) => said.filter((line) => line.startsWith(`[${mark}]`)))
     expect(closed).toEqual([4200])
     await allGone()
+    if (elevated) {
+      expect(wrong).toEqual([expect.stringContaining('普通账号')])
+      expect(desk.journal()).toEqual([])
+      return
+    }
+    expect(wrong).toEqual([])
+    expect(passed).toBe(true)
+    expect(good).toHaveLength(there ? 13 : 9)
+    expect(untried).toHaveLength(there ? 0 : 4)
+    expect(said.at(-1)).toBe(there ? '都对。' : '试过的都对，4 样没试。')
+    expect(good.find((line) => line.includes('Ctrl 不会一直按着'))).toMatch(/按下 Ctrl、没按 A 5/)
+    expect([...good, ...untried].find((line) => line.includes('点 200 下'))).toContain('点成 200')
   })
 
   it('quits when nobody listens any more, and when it is told nonsense', async () => {

@@ -28,7 +28,7 @@ type ControlRoles = ReadonlySet<AgentControl['role']>
 const passiveRoles: ControlRoles = new Set(['edit', 'document', 'combo-box', 'tab', 'tree-item', 'header', 'spinner', 'slider', 'scroll-bar'])
 /** 读不出名字也能点的。别的没有名字就是认不出来。 */
 const namelessRoles: ControlRoles = new Set(['edit', 'document', 'combo-box', 'spinner', 'slider', 'scroll-bar', 'cell'])
-/** 一整块画出来的东西，点到的到底是什么读不出来，它自己叫什么名字都说明不了。 */
+/** 一整块画出来的东西，点到的到底是什么读不出来。它自己写着付款、删除、提交的照着办，写着别的说明不了什么。 */
 const opaqueRoles: ControlRoles = new Set(['container', 'custom'])
 /** 点下去就是叫软件做一件事的。文字和图片也算：不少软件的按钮就是一段字、一张图。 */
 const commandRoles: ControlRoles = new Set(['button', 'split-button', 'menu-item', 'link', 'text', 'image'])
@@ -58,7 +58,12 @@ function classifyPress(control: AgentControl | null, dialogText: string | null):
   if (!control) return unrecognized
   const { role } = control
   if (role === 'password') return passwordBox
-  if (opaqueRoles.has(role)) return unrecognized
+  const risk = classifyNamed(control, dialogText)
+  return risk.level === 'plain' && opaqueRoles.has(role) ? unrecognized : risk
+}
+
+function classifyNamed(control: AgentControl, dialogText: string | null): ActionRisk {
+  const { role } = control
   const name = compactScreenText(control.name)
   if (!name) return namelessRoles.has(role) ? plain : unrecognized
   if (passiveRoles.has(role)) return plain
@@ -155,7 +160,8 @@ export function describeConfirmation(input: {
   readonly note: string | null
 }): ConfirmationText {
   const { kind, gesture, control } = input
-  const name = control && !opaqueRoles.has(control.role) ? displayScreenText(control.name, 20) : ''
+  // 画出来的一整块，因为它写着什么才问的，就说出来；写着别的，说出来反而让人以为点的就是那个。
+  const name = control && (kind !== 'unrecognized' || !opaqueRoles.has(control.role)) ? displayScreenText(control.name, 20) : ''
   const dialog = input.dialogText ? displayScreenText(input.dialogText, 24) : ''
   const details = [`窗口“${displayScreenText(input.windowTitle, 24) || '没有标题'}”`]
 

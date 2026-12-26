@@ -92,10 +92,28 @@ describe('classifyActionRisk for clicks', () => {
     expect(classifyActionRisk({ type: 'click', control: null, dialogText: null, count: 1 })).toEqual(unsure)
     expect(click('', 'button')).toEqual(unsure)
     expect(click('\u200b ', 'link')).toEqual(unsure)
-    // A drawn surface says nothing about what is painted on that spot, whatever it calls itself.
-    expect(click('保存', 'custom')).toEqual(unsure)
-    expect(click('主面板', 'container')).toEqual(unsure)
+    // A drawn surface says nothing about what is painted on that spot, however harmless it calls itself.
+    for (const role of ['custom', 'container'] as const) {
+      for (const name of ['保存', '新增', '取消', '主面板', '']) expect(click(name, role), `${role} ${name}`).toEqual(unsure)
+    }
     expect(click('', 'check-box')).toEqual(unsure)
+  })
+
+  it('takes a drawn surface at its word when that is paying, deleting or submitting', () => {
+    for (const role of ['custom', 'container'] as const) {
+      for (const name of ['付款', '立即支付 ¥816.00', '付款单', 'Pay now']) expect(click(name, role), `${role} ${name}`).toEqual(handOver)
+      for (const name of ['删除', '清空列表', '不保存']) expect(click(name, role), `${role} ${name}`).toEqual(deletes)
+      for (const name of ['提交', '发送(S)', '确定']) expect(click(name, role), `${role} ${name}`).toEqual({ level: 'confirm', kind: 'submit' })
+      // Together with what the window asks, the same as a button.
+      expect(click('确定', role, '确定要删除这 3 条记录吗？'), role).toEqual(deletes)
+      expect(click('确定', role, '确认付款 ¥816.00？'), role).toEqual(handOver)
+      expect(click('否', role, '是否将更改保存到 出库单？'), role).toEqual(deletes)
+      expect(click('取消', role, '确定要删除这 3 条记录吗？'), role).toEqual(unsure)
+      for (const effect of ['press', 'submit'] as const) {
+        expect(press(effect, role, null, '付款'), `${role} ${effect}`).toEqual(handOver)
+        expect(press(effect, role, null, '删除'), `${role} ${effect}`).toEqual(deletes)
+      }
+    }
   })
 
   it('leaves password boxes to the customer', () => {
@@ -174,7 +192,7 @@ describe('buildRepeatKey', () => {
 
   it('never remembers paying, deleting, submitting, or anything without a name of its own', () => {
     for (const name of ['付款', '删除', '提交', '保存', '']) expect(key(name), name).toBeNull()
-    expect(key('主面板', { role: 'container' })).toBeNull()
+    for (const name of ['主面板', '删除', '提交']) expect(key(name, { role: 'container' }), name).toBeNull()
     expect(key('就这么办', { dialogText: '将删除全部订单' })).toBeNull()
   })
 })
@@ -190,6 +208,15 @@ describe('describeConfirmation', () => {
     expect(describeConfirmation({ ...base, kind: 'unrecognized', control: control({ role: 'container', name: '主面板' }) }).question).toBe('认不出要点的是什么，替您点吗？')
     expect(describeConfirmation({ ...base, kind: 'unrecognized', control: control({ name: '一键处理' }) }).question).toBe('替您点“一键处理”吗？')
     expect(describeConfirmation({ ...base, kind: 'unrecognized', gesture: { type: 'click', count: 2 }, control: control({ role: 'list-item', name: '一月报表' }) }).question).toBe('替您双击“一月报表”吗？')
+  })
+
+  it('names a drawn surface when its name is why it asks', () => {
+    for (const role of ['custom', 'container'] as const) {
+      expect(describeConfirmation({ ...base, kind: 'delete', control: control({ role, name: '删除订单' }) })).toMatchObject({ question: '替您点“删除订单”吗？', accept: '删除', refuse: '不删除' })
+      expect(describeConfirmation({ ...base, control: control({ role, name: '提交出库单' }) })).toMatchObject({ question: '替您点“提交出库单”吗？', accept: '提交', refuse: '不提交' })
+      expect(describeConfirmation({ ...base, gesture: enter, kind: 'delete', control: control({ role, name: '删除订单' }) }).question).toBe('替您在“删除订单”上按回车吗？')
+      expect(describeConfirmation({ ...base, kind: 'unrecognized', control: control({ role, name: '保存' }) }).question).toBe('认不出要点的是什么，替您点吗？')
+    }
   })
 
   it('says what Enter would answer, not only that Enter is pressed', () => {

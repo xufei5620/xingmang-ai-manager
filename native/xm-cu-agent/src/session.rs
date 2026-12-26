@@ -182,17 +182,13 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
         Purpose::Write if layer.role == Role::Text && !row => return Ok(()),
         Purpose::Write => None,
         // 按钮上的字就是它自己的名字，连着弹窗那句话已经判过一遍，不再单独判。差一个字都不算。
-        // 目标是自己画的一整块，或者是一行数据时，它的名字不一定判过，照样判。
-        Purpose::Press(_) if layer.name == target.name && !is_drawn(target.role) && !row => return Ok(()),
+        // 目标是一行数据时，它的名字不一定判过，照样判。
+        Purpose::Press(_) if layer.name == target.name && !row => return Ok(()),
         Purpose::Press(confirmed) => confirmed,
     };
     // 有的软件拿一段字、一张图、自己画的一块当按钮，种类上看不出来，就看它写着什么：写着付款、删除、提交的，照它自己问。
     // 不认得的字不算：一行里、一个按钮上本来就有字，目标已经判过一遍了。
-    let mut shown = describe(layer, String::new(), 0);
-    if is_drawn(layer.role) {
-        shown.role = Role::Text;
-    }
-    let risk = rules::classify(&Act::Click { control: Some(&shown), count: 1, dialog: None });
+    let risk = rules::classify(&Act::Click { control: Some(&describe(layer, String::new(), 0)), count: 1, dialog: None });
     if risk != Risk::Confirm(Confirmation::Unrecognized) {
         rules::check_confirmation(risk, confirmed)?;
     }
@@ -203,6 +199,8 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
         // 装着字的框框到处都有；正好落在它身上，那里就什么字都没有。
         Role::Container => lowest,
         Role::Text => is_glyph(&layer.name),
+        // 一行里面又套着一行：树展开以后，上一级的正中间就是下面的哪一级，点下去选中的是它。格子在行里，不算。
+        Role::ListItem | Role::DataItem | Role::TreeItem => true,
         _ => false,
     };
     if row && unclear { Err(Failure::TargetCovered) } else { Ok(()) }
@@ -210,11 +208,6 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
 
 fn is_row(role: Role) -> bool {
     matches!(role, Role::ListItem | Role::DataItem | Role::TreeItem | Role::Cell)
-}
-
-/// 一整块画出来的，种类说明不了它是什么。
-fn is_drawn(role: Role) -> bool {
-    matches!(role, Role::Custom | Role::Container)
 }
 
 /// 只有符号，一个字、一个数都没有。空着的、拿横线占着位置的格子不算。
@@ -629,21 +622,27 @@ impl<D: Desktop> Operator<D> {
     }
 
     /// 要点的是按钮上的字、图时，办的是外面那个按钮的事。那个按钮要问客户、不能点的，让 AI 直接去点那个按钮：
-    /// 客户看到的得是按钮的名字，不是上面那张图的。
+    /// 客户看到的得是按钮的名字，不是上面那张图的。自己画的一整块也一样，不过它可能是整页，所以只看紧挨着的那几层。
     fn check_button_around(&mut self, control: &Element<D::Node>, dialog: Option<&str>, confirmed: Option<Confirmation>) -> Result<(), Failure> {
         if check_inside(control.role).is_err() {
             return Ok(());
         }
         let mut at = self.desktop.parent(&control.node);
+        let mut painted = true;
         for _ in 0..MAX_LAYERS {
             let Some(around) = at else { return Ok(()) };
-            if matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link) {
-                return match rules::classify(&Act::Click { control: Some(&describe(&around, String::new(), 0)), count: 1, dialog }) {
-                    Risk::Plain | Risk::Confirm(Confirmation::Unrecognized) => Ok(()),
-                    Risk::Confirm(kind) if confirmed == Some(kind) => Ok(()),
-                    Risk::Confirm(_) => Err(Failure::NeedsConfirmation),
-                    risk => rules::check_confirmation(risk, confirmed),
-                };
+            let button = matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link);
+            painted = painted && matches!(around.role, Role::Custom | Role::Image | Role::Text);
+            if button || painted {
+                match rules::classify(&Act::Click { control: Some(&describe(&around, String::new(), 0)), count: 1, dialog }) {
+                    Risk::Plain | Risk::Confirm(Confirmation::Unrecognized) => {}
+                    Risk::Confirm(kind) if confirmed == Some(kind) => {}
+                    Risk::Confirm(_) => return Err(Failure::NeedsConfirmation),
+                    risk => rules::check_confirmation(risk, confirmed)?,
+                }
+            }
+            if button {
+                return Ok(());
             }
             at = self.desktop.parent(&around.node);
         }

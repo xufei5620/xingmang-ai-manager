@@ -634,9 +634,12 @@ fn classify_press(control: Option<&Control>, dialog: Option<&str>) -> Risk {
     if control.role == Role::Password {
         return Risk::Password;
     }
-    if roles.opaque_roles.contains(&control.role) {
-        return UNRECOGNIZED;
-    }
+    let risk = classify_named(control, dialog);
+    if risk == Risk::Plain && roles.opaque_roles.contains(&control.role) { UNRECOGNIZED } else { risk }
+}
+
+fn classify_named(control: &Control, dialog: Option<&str>) -> Risk {
+    let roles = &RULES.source.risks;
     let name = compact(&control.name);
     if name.is_empty() {
         return if roles.nameless_roles.contains(&control.role) { Risk::Plain } else { UNRECOGNIZED };

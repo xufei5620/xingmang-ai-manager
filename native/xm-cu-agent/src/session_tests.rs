@@ -434,7 +434,14 @@ fn takes_the_words_on_a_button_for_its_own_name() {
             assert_eq!(answer, expected, "{asked} {button} {words:?}");
         }
     }
-    // Something painted was never judged by its name. The same name on it says nothing.
+    // The same for something that is painted altogether.
+    let mut desk = asking(delete);
+    desk.control(92).role = Role::Custom;
+    desk.controls.push(extra(json!({ "id": 94, "parent": 92, "window": "1009", "role": "text", "name": "确定", "bounds": { "x": 620, "y": 455, "width": 40, "height": 20 } })));
+    let mut bench = Bench::begun(desk);
+    let (id, nodes) = bench.tree();
+    let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.name == "确定" && node.role == Role::Custom).unwrap().reference });
+    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "custom", "name": "确定" }, "confirmed": "delete" })), Ok(Payload::Ack));
     let mut desk = world();
     desk.controls.push(extra(json!({ "id": 40, "parent": 1, "role": "custom", "name": "付款", "bounds": { "x": 200, "y": 700, "width": 400, "height": 40 } })));
     desk.controls.push(extra(json!({ "id": 41, "parent": 40, "role": "text", "name": "付款", "bounds": { "x": 360, "y": 705, "width": 80, "height": 30 } })));
@@ -443,6 +450,119 @@ fn takes_the_words_on_a_button_for_its_own_name() {
     let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.role == Role::Custom).unwrap().reference });
     assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "custom", "name": "付款" }, "confirmed": "unrecognized" })), Err(Failure::BlockedPayment));
     assert!(bench.journal().is_empty());
+}
+
+/// Clicks the only thing of this kind, by its number or by where it is on a picture.
+fn click_the(bench: &mut Bench, role: Role, by_picture: bool, confirmed: Value) -> Result<Payload, Failure> {
+    let (id, nodes) = bench.tree();
+    let node = nodes.iter().find(|node| node.role == role && node.bounds.is_some_and(|bounds| bounds.y >= 690)).unwrap().clone();
+    let at = if by_picture {
+        let bounds = node.bounds.unwrap();
+        json!({ "snapshotId": take_picture(bench), "x": (bounds.x + bounds.width / 2 - 100) / 2, "y": (bounds.y + bounds.height / 2 - 80) / 2 })
+    } else {
+        json!({ "snapshotId": id, "ref": node.reference })
+    };
+    bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": role, "name": node.name }, "confirmed": confirmed }))
+}
+
+#[test]
+fn judges_something_painted_by_what_it_calls_itself() {
+    let paid = Err(Failure::BlockedPayment);
+    for (name, confirmed, expected) in [
+        ("付款", json!(null), paid.clone()),
+        ("付款", json!("unrecognized"), paid.clone()),
+        ("付款", json!("submit"), paid.clone()),
+        ("删除", json!(null), Err(Failure::NeedsConfirmation)),
+        ("删除", json!("unrecognized"), Err(Failure::ControlChanged)),
+        ("删除", json!("delete"), Ok(Payload::Ack)),
+        ("提交", json!("unrecognized"), Err(Failure::ControlChanged)),
+        ("提交", json!("submit"), Ok(Payload::Ack)),
+        // A harmless name says nothing about what is painted in the middle of it.
+        ("保存", json!(null), Err(Failure::NeedsConfirmation)),
+        ("保存", json!("unrecognized"), Ok(Payload::Ack)),
+    ] {
+        for role in [Role::Custom, Role::Container] {
+            for by_picture in [false, true] {
+                let mut desk = world();
+                desk.controls.push(FakeControl { role, ..extra(json!({ "id": 40, "parent": 1, "role": "custom", "name": name, "bounds": { "x": 200, "y": 700, "width": 400, "height": 40 } })) });
+                let mut bench = Bench::begun(desk);
+                assert_eq!(click_the(&mut bench, role, by_picture, confirmed.clone()), expected, "{role:?} {name} {confirmed} {by_picture}");
+                assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{role:?} {name} {confirmed} {by_picture}");
+            }
+        }
+    }
+}
+
+#[test]
+fn does_not_press_something_painted_by_the_picture_on_it() {
+    let nod = || json!("unrecognized");
+    // What is around the picture, from the outside in.
+    for (around, expected) in [
+        (vec![("custom", "付款")], Err(Failure::BlockedPayment)),
+        (vec![("custom", "删除")], Err(Failure::NeedsConfirmation)),
+        (vec![("custom", "付款"), ("text", "816.00")], Err(Failure::BlockedPayment)),
+        (vec![("button", "付款"), ("custom", "")], Err(Failure::BlockedPayment)),
+        (vec![("button", "付款"), ("container", "")], Err(Failure::BlockedPayment)),
+        (vec![("button", "删除"), ("custom", "图标")], Err(Failure::NeedsConfirmation)),
+        (vec![("custom", "图标")], Ok(Payload::Ack)),
+        // The page it is on is not a button.
+        (vec![("container", "付款单")], Ok(Payload::Ack)),
+        (vec![("custom", "付款单"), ("container", "")], Ok(Payload::Ack)),
+    ] {
+        for by_picture in [false, true] {
+            let mut desk = world();
+            let mut parent = 1;
+            for (index, (role, name)) in around.iter().chain(&[("image", "")]).enumerate() {
+                let (id, inset) = (40 + index as u32, 10 * index as i32);
+                desk.controls.push(extra(json!({ "id": id, "parent": parent, "role": role, "name": name, "bounds": { "x": 200 + inset, "y": 700, "width": 400 - 2 * inset, "height": 40 } })));
+                parent = id;
+            }
+            let mut bench = Bench::begun(desk);
+            assert_eq!(click_the(&mut bench, Role::Image, by_picture, nod()), expected, "{around:?} {by_picture}");
+            assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{around:?} {by_picture}");
+        }
+    }
+}
+
+#[test]
+fn does_not_pick_the_branch_below_the_one_it_was_told_to_click() {
+    // A branch that is open is as high as everything in it, so its middle is somewhere further down.
+    for row in ["tree-item", "list-item", "data-item"] {
+        for (inside, expected) in [
+            (vec![(row, "上海")], Err(Failure::TargetCovered)),
+            (vec![(row, "总部")], Err(Failure::TargetCovered)),
+            (vec![(row, "上海"), ("text", "上海")], Err(Failure::TargetCovered)),
+            (vec![("container", ""), (row, "上海"), ("text", "上海")], Err(Failure::TargetCovered)),
+            // Its own words and its own picture.
+            (vec![("text", "总部")], Ok(Payload::Ack)),
+            (vec![("text", "12 人")], Ok(Payload::Ack)),
+            (vec![("image", "总部")], Ok(Payload::Ack)),
+            (vec![("container", ""), ("text", "总部")], Ok(Payload::Ack)),
+        ] {
+            let mut desk = world();
+            desk.controls.push(extra(json!({ "id": 40, "parent": 1, "role": row, "name": "总部", "bounds": { "x": 200, "y": 700, "width": 400, "height": 90 } })));
+            let mut parent = 40;
+            for (index, (role, name)) in inside.iter().enumerate() {
+                let id = 41 + index as u32;
+                desk.controls.push(extra(json!({ "id": id, "parent": parent, "role": role, "name": name, "bounds": { "x": 220, "y": 730, "width": 360, "height": 30 } })));
+                parent = id;
+            }
+            // The words of the branch itself, further up.
+            desk.controls.push(extra(json!({ "id": 49, "parent": 40, "role": "text", "name": "总部门", "bounds": { "x": 220, "y": 702, "width": 100, "height": 20 } })));
+            let mut bench = Bench::begun(desk);
+            let (id, nodes) = bench.tree();
+            let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.name == "总部").unwrap().reference });
+            assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": row, "name": "总部" }, "confirmed": null })), expected, "{row} {inside:?}");
+            assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{row} {inside:?}");
+            // Its own words always do, and so does the one below, when that is the one that is wanted.
+            for (role, name, confirmed) in [("text", "总部门", json!("unrecognized")), (row, "上海", json!(null))] {
+                let (id, nodes) = bench.tree();
+                let Some(node) = nodes.iter().find(|node| node.name == name && json!(node.role) == json!(role)) else { continue };
+                let click = json!({ "at": { "snapshotId": id, "ref": node.reference }, "count": 1, "expect": { "role": role, "name": name }, "confirmed": confirmed });
+                assert_eq!(bench.run("click", true, click), Ok(Payload::Ack), "{row} {inside:?} {name}");
+            }
+        }
+    }
 }
 
 #[test]

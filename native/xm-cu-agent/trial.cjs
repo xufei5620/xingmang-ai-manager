@@ -17,12 +17,19 @@ function pause(ms) {
   return new Promise((resolve) => { setTimeout(resolve, ms) })
 }
 
-async function until(read, ms, what) {
+/** 到点了还没有就给 `null`。 */
+async function waitFor(read, ms) {
   for (const began = Date.now(); Date.now() - began < ms; await pause(100)) {
     const found = await read()
     if (found) return found
   }
-  throw new Error(`等了 ${ms / 1000} 秒：${what}`)
+  return null
+}
+
+async function until(read, ms, what) {
+  const found = await waitFor(read, ms)
+  check(found, `等了 ${ms / 1000} 秒：${what}`)
+  return found
 }
 
 /** 等到不满一毫秒的地方。叫停要停在两下按键中间，差一毫秒就错过了。 */
@@ -36,21 +43,26 @@ function check(condition, message) {
 
 /**
  * 一样样试过去，一样不对接着试下一样，给回有没有全对。
- * `ask` 请旁边的人动一下手，没有人就给 `false`，那几样记成没试。
+ * `ask` 请旁边的人动一下手。知道没有人就给 `false`；给 `true` 的等 `personMs`，没看到有人动，那几样也记成没试，不算不对。
  * `launch` 起助手时，操作的那种要带上 `--tell-presses`，错误输出接成管道：叫停停在哪一下，只有助手自己数得出来。
  */
-async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openNotepad, closeNotepad, savePicture, ask, say, stopRounds = 300, killRounds = 30 }) {
+async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openNotepad, closeNotepad, savePicture, ask, say, stopRounds = 300, killRounds = 30, personMs = 30_000 }) {
   const marker = `xm-trial-${randomBytes(4).toString('hex')}`
   const seen = { inputs: [], losses: [] }
   const children = []
   let failed = 0
+  let skipped = 0
   let own = null
+
+  /** 脚本分不清“没有人动”和“动了没看见”，所以写清楚，让动过手的人自己对一下。 */
+  const nobody = (what) => ({ untried: `等了 ${personMs / 1000} 秒，没看到${what}。要是真的动过，就是不对，照实记下来` })
 
   async function step(name, run) {
     try {
       const note = await run()
       const untried = note === false || note?.untried
       const detail = typeof note === 'string' ? note : note?.untried
+      if (untried) skipped += 1
       say(`[${untried ? '没试' : '好'}] ${name}${detail ? `：${detail}` : ''}`)
       return true
     } catch (error) {
@@ -80,6 +92,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       openNotepad(marker)
       own = await until(async () => (await list(agent)).find(({ title }) => title.includes(marker)), 15_000, '没有等到自己开的那个记事本')
       say(`记事本：${own.executablePath}，签名 ${own.signatureTrusted ? own.signer : '没有，认校验值'}，管理员权限 ${own.elevated === null ? '读不出来' : own.elevated ? '有' : '没有'}`)
+      check(own.elevated === false, '不是用普通账号跑的，助手不会动手。换成普通账号，见做法页第 11 节')
       const identity = buildProgramIdentity({ platform: 'win32', ...own })
       check(identity, '认不出是哪个软件')
       const { program, signer, digest } = identity
@@ -136,7 +149,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
 
     await step('最小化着也放得回来，不会藏没了', async () => {
       if (!await ask('把那个记事本最小化')) return false
-      await until(async () => (await list(agent)).some(({ windowId, bounds }) => windowId === target.windowId && bounds.x < -10_000), 30_000, '没有看到它最小化')
+      if (!await waitFor(async () => (await list(agent)).some(({ windowId, bounds }) => windowId === target.windowId && bounds.x < -10_000), personMs)) return nobody('它最小化')
       await request('begin', { pauseOnInput: false })
       const { window } = await until(async () => {
         const seen = await observe()
@@ -216,7 +229,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
         const after = await press('end')
         check(after === 'done', `第 ${rounds + 1} 次以后再按别的键：${after}`)
         // 后面那个 End 只有一下，等它也说了，前面那一次的就到齐了。
-        const complete = await until(() => told.some(({ presses }) => presses === 1), 1_000, '').catch(() => false)
+        const complete = await waitFor(() => told.some(({ presses }) => presses === 1), 1_000)
         const sent = told.find(({ presses }) => presses === 2)
         const place = !complete ? '数不出来' : !sent ? '还没走到按键' : ['走到了，一下没按', middle, '两下都按了'][sent.pressed]
         check(sent?.pressed === 2 || answer === 'aborted', `第 ${rounds + 1} 次停在“${place}”，回的却是：${answer}`)
@@ -230,8 +243,16 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       return places[middle] ? counts : { untried: `${counts}。一次都没停在两下中间，不算验过` }
     })
     await step('一边晃鼠标一边点 200 下，不会点到别处', async () => {
+      // 助手只在“客户一动就停”的时候才报有人动了。前后各看一眼，确实有人一直在晃，中间那 200 下才算数。
+      const isShaking = async (ms) => {
+        await request('begin', { pauseOnInput: true })
+        seen.inputs.length = 0
+        const moved = await waitFor(() => seen.inputs.includes(false), ms)
+        await request('begin', { pauseOnInput: false })
+        return moved
+      }
       if (!await ask('一直轻轻晃鼠标，晃到说“停”为止')) return false
-      await request('begin', { pauseOnInput: false })
+      const shaken = await isShaking(personMs)
       const answers = {}
       for (let count = 0; count < 200; count += 1) {
         const { at, expect } = await find(['document'])
@@ -239,18 +260,20 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
         answers[code] = (answers[code] ?? 0) + 1
         check(['点成', 'input_rejected', 'customer_input'].includes(code), `第 ${count + 1} 下：${code}`)
       }
+      const stillShaken = shaken && await isShaking(3_000)
       say('>>> 停')
       check(answers['点成'], '一下都没点成')
       const { window, popup } = await observe()
       check(popup === null && window.windowId === target.windowId, '点着点着冒出来别的窗口')
       // `input_rejected` 就是“挪”和“按下”之间真的插进来过别人的，被自己吞掉了。
-      return `点成 ${answers['点成']}，中间被人挪走、自己吞掉 ${answers.input_rejected ?? 0}，手上按着键 ${answers.customer_input ?? 0}`
+      const counts = `点成 ${answers['点成']}，中间被人挪走、自己吞掉 ${answers.input_rejected ?? 0}，手上按着键 ${answers.customer_input ?? 0}`
+      return stillShaken ? counts : { untried: `${shaken ? '没有一直晃到说“停”' : '没看到有人晃鼠标'}，不算验过。${counts}` }
     })
     await step('客户动了鼠标就停', async () => {
       await request('begin', { pauseOnInput: true })
       seen.inputs.length = 0
       if (!await ask('现在动一下鼠标')) return false
-      await until(() => seen.inputs.includes(false), 30_000, '没有发现有人动了鼠标')
+      if (!await waitFor(() => seen.inputs.includes(false), personMs)) return nobody('有人动鼠标')
       const { at, expect } = await find(['edit', 'document'])
       const code = await request('type_text', { at, text: '不该写进去', replace: false, expect, confirmed: null }).then(() => 'done', (error) => error.code)
       check(code === 'customer_input', `还接着做：${code}`)
@@ -258,7 +281,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
     })
     await step('按 Esc 就再也不动', async () => {
       if (!await ask('现在按一下 Esc')) return false
-      await until(() => seen.inputs.includes(true), 30_000, '没有发现按了 Esc')
+      if (!await waitFor(() => seen.inputs.includes(true), personMs)) return nobody('有人按 Esc')
       const code = await observe().then(() => 'done', (error) => error.code)
       check(code === 'aborted' || code === 'agent_gone', `还接着做：${code}`)
     })
@@ -321,7 +344,8 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
     await agent.close()
   })
   if (own) closeNotepad(own.processId)
-  say(failed === 0 ? '都对。' : `${failed} 样不对。`)
+  const missing = skipped === 0 ? '' : `${skipped} 样没试。`
+  say(failed > 0 ? `${failed} 样不对。${missing}` : missing ? `试过的都对，${missing}` : '都对。')
   return failed === 0
 }
 
