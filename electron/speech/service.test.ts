@@ -395,7 +395,7 @@ describe('speech service', () => {
       const starting = f.service.startVoiceInput()
       await settle()
       f.streams[0].fail('model-damaged')
-      await expect(starting).resolves.toMatchObject({ ok: false, error: { code: 'VOICE_MODEL_NOT_DOWNLOADED' } })
+      await expect(starting).resolves.toMatchObject({ ok: false, error: { code: 'VOICE_MODEL_NOT_DOWNLOADED', customerMessage: '语音包损坏，请重新下载。' } })
     }
     expect(f.removed).toHaveBeenCalledTimes(1)
     expect(await f.currentState()).toMatchObject({ state: 'not-downloaded', customerMessage: expect.stringContaining('重新下载') })

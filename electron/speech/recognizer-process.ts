@@ -153,7 +153,8 @@ export function createRecognizerProcess<TPort>(options: RecognizerProcessOptions
       if (stream?.id !== message.streamId) return
       if (message.type === 'cancelled') release()
       else if (message.type === 'finished') release()?.settle?.resolve(message.text)
-      else if (message.type === 'failed') fail(release(), new RecognizerError('failed', message.detail))
+      // 出过错的本机库里面是什么样说不准，可能还有一次识别卡在里面：整个收掉，下次起新的。
+      else if (message.type === 'failed') end(new RecognizerError('failed', message.detail))
       else if (stream.cancelled) return
       else if (message.type === 'speech') stream.events.onSpeech()
       else stream.events.onText(message.text)

@@ -28,6 +28,7 @@ export const speechErrors = {
   accountSwitched: uiErr<ChatErrorCode>('ACCOUNT_SWITCHED', '账号已切换，请再试一次。', { retryable: true, actionHint: 'retry' }),
   invalidInput: uiErr<ChatErrorCode>('INVALID_INPUT', '语音输入没有启动，请再试一次。'),
   notDownloaded: uiErr<ChatErrorCode>('VOICE_MODEL_NOT_DOWNLOADED', '还没下载语音包，先下载再说话。'),
+  modelDamaged: uiErr<ChatErrorCode>('VOICE_MODEL_NOT_DOWNLOADED', speechNotices.modelDamaged),
   downloading: uiErr<ChatErrorCode>('VOICE_MODEL_DOWNLOADING', '语音包还在下载，下完再说话。'),
   noPermission: uiErr<ChatErrorCode>('MICROPHONE_PERMISSION_DENIED', speechNotices.noPermission),
   alreadyListening: uiErr<ChatErrorCode>('VOICE_ALREADY_LISTENING', '已经在听了。'),

@@ -247,7 +247,7 @@ export function createSpeechServiceFromParts<TPort>(parts: SpeechServiceParts<TP
         if (error.reason === 'model-damaged') await models.remove().catch(() => undefined)
         notice = error.reason === 'model-damaged' ? speechNotices.modelDamaged : null
         refuse(error.reason === 'model-damaged'
-          ? speechErrors.notDownloaded
+          ? speechErrors.modelDamaged
           : unavailable(describeRecognizerFailure(error.reason, false)))
       }
     })

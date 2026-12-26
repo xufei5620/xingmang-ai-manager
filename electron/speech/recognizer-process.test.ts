@@ -86,10 +86,10 @@ describe('speech recognizer process', () => {
     expect(events.onReady).toHaveBeenCalledTimes(1)
     beat(child, 10 * 60_000)
     expect(child.killed).toBe(0)
-    child.emit('message', { type: 'failed', streamId: child.streamId(), detail: '' })
+    child.emit('message', { type: 'cancelled', streamId: child.streamId() })
     beat(child, 5 * 60_000 + 1)
     expect(child.killed).toBe(1)
-    expect(events.onFailure).toHaveBeenCalledTimes(1)
+    expect(events.onFailure).not.toHaveBeenCalled()
   })
 
   function beat(child: FakeChild, milliseconds: number): void {
@@ -102,6 +102,7 @@ describe('speech recognizer process', () => {
   it.each([
     ['exits', (child: FakeChild) => child.emit('exit', 3221225477), 'crashed'],
     ['cannot load', (child: FakeChild) => child.emit('message', { type: 'load-failed', reason: 'model-damaged', detail: 'x' }), 'model-damaged'],
+    ['fails to recognize', (child: FakeChild) => child.emit('message', { type: 'failed', streamId: child.streamId(), detail: 'stuck' }), 'failed'],
     ['stops answering', () => vi.advanceTimersByTime(20_000), 'stalled'],
     ['never finishes loading', (child: FakeChild) => beat(child, 61_000), 'stalled'],
   ])('tells the caller once when the process %s, and starts a new one next time', (_name, breakIt, reason) => {
