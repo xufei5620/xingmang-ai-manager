@@ -1,0 +1,100 @@
+import { describe, expect, it } from 'vitest'
+import { speechSampleRate } from './engine'
+import { silence, tone } from './fake-engine.test-support'
+import { createPhraseCutter, findQuietCut } from './phrase-cutter'
+
+const frameSamples = 512
+const frameSeconds = frameSamples / speechSampleRate
+
+function cutter() {
+  return createPhraseCutter({ sampleRate: speechSampleRate, frameSamples })
+}
+
+function push(target: ReturnType<typeof cutter>, seconds: number, probability: number, level = 0.3): Float32Array[] {
+  const finished: Float32Array[] = []
+  for (let elapsed = 0; elapsed < seconds; elapsed += frameSeconds) {
+    finished.push(...target.push(new Float32Array(frameSamples).fill(level), probability))
+  }
+  return finished
+}
+
+function seconds(audio: Float32Array): number {
+  return audio.length / speechSampleRate
+}
+
+describe('speech phrase cutter', () => {
+  it('keeps a phrase open through short gaps and ends it at a pause', () => {
+    const target = cutter()
+    expect(push(target, 1, 0.9)).toEqual([])
+    expect(push(target, 0.3, 0.1)).toEqual([])
+    expect(push(target, 1, 0.9)).toEqual([])
+    const finished = push(target, 0.8, 0.1)
+    expect(finished).toHaveLength(1)
+    expect(seconds(finished[0])).toBeGreaterThan(2.8)
+    expect(seconds(finished[0])).toBeLessThan(3.1)
+    expect(target.current()).toBeNull()
+  })
+
+  it('does not end a phrase on a probability between the two thresholds', () => {
+    const target = cutter()
+    push(target, 1, 0.9)
+    expect(push(target, 2, 0.42)).toEqual([])
+    expect(target.current()).not.toBeNull()
+  })
+
+  it('keeps a little audio from before the first word and drops the rest of the silence', () => {
+    const target = cutter()
+    push(target, 10, 0.1, 0.01)
+    push(target, 1, 0.9)
+    const [phrase] = push(target, 0.8, 0.1)
+    expect(seconds(phrase)).toBeGreaterThan(1.8)
+    expect(seconds(phrase)).toBeLessThan(2.2)
+    expect(phrase[0]).toBeCloseTo(0.01)
+  })
+
+  it('holds a click until real speech follows it', () => {
+    const target = cutter()
+    target.push(new Float32Array(frameSamples).fill(0.9), 0.9)
+    expect(push(target, 1.5, 0.05)).toEqual([])
+    expect(target.current()).toBeNull()
+    push(target, 1, 0.9)
+    expect(push(target, 0.8, 0.05)).toHaveLength(1)
+  })
+
+  it('splits a very long phrase at its quietest point and keeps every sample', () => {
+    const target = cutter()
+    const finished = [...push(target, 17, 0.9), ...push(target, 0.3, 0.9, 0.001), ...push(target, 3, 0.9)]
+    expect(finished).toHaveLength(1)
+    expect(seconds(finished[0])).toBeGreaterThan(16.9)
+    expect(seconds(finished[0])).toBeLessThan(17.5)
+    const rest = target.flush()
+    expect(rest).not.toBeNull()
+    expect(seconds(finished[0]) + seconds(rest!)).toBeCloseTo(Math.ceil(17 / frameSeconds) * frameSeconds
+      + Math.ceil(0.3 / frameSeconds) * frameSeconds + Math.ceil(3 / frameSeconds) * frameSeconds, 1)
+  })
+
+  it('gives back an unfinished phrase once and nothing when nobody spoke', () => {
+    const target = cutter()
+    push(target, 1, 0.1)
+    expect(target.flush()).toBeNull()
+    push(target, 0.5, 0.9)
+    expect(target.flush()).not.toBeNull()
+    expect(target.flush()).toBeNull()
+  })
+
+  it('never reuses the caller buffer', () => {
+    const target = cutter()
+    const frame = new Float32Array(frameSamples).fill(0.5)
+    for (let index = 0; index < 20; index += 1) target.push(frame, 0.9)
+    frame.fill(0)
+    expect(target.current()?.every((sample) => sample === 0.5)).toBe(true)
+  })
+
+  it('finds the quiet spot and always takes at least one sample', () => {
+    const audio = new Float32Array([...tone(400, 2), ...silence(0.5), ...tone(400, 1)])
+    const cut = findQuietCut(audio, speechSampleRate) / speechSampleRate
+    expect(cut).toBeGreaterThan(2)
+    expect(cut).toBeLessThan(2.5)
+    expect(findQuietCut(new Float32Array(1), speechSampleRate)).toBe(1)
+  })
+})
