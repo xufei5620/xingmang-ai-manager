@@ -1,7 +1,7 @@
 .usage-conversations { --record-columns: 72px minmax(0, 1fr) 138px 62px 112px 84px 16px; --record-narrow-columns: 46px minmax(0, 1fr) 120px 46px 84px 62px 16px; }
 .usage-requests { --record-columns: 72px minmax(0, 1fr) 172px 128px 112px 84px 16px; --record-narrow-columns: 62px minmax(0, 1fr) 144px 88px 66px 16px; --record-narrow-indent: 90px; }
 /* 放不下时先收起字数，展开那一条照样能看 */
-@container (max-width: 700px) {
+@container (max-width: 800px) {
   .usage-requests :is(.rec-head, .rec-line) > :nth-child(4) { display: none; }
 }
 :is(.usage-conversations, .usage-requests) :is(.rec-line > b, .rec-head > :nth-child(6)) { text-align: right; }

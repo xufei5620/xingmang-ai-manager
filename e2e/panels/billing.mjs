@@ -23,6 +23,18 @@ export default function register({ check, open }) {
     }
   })
 
+  check('nothing in the order and usage lists is cut off at the narrow window sizes', async (page) => {
+    for (const width of [960, 1024, 1100, 1200]) {
+      await page.setViewportSize({ width, height: 700 })
+      for (const scenario of ['设置_订单发票_1订单', '设置_用量明细_3使用记录', '设置_用量明细_5按请求']) {
+        await openSettings(scenario)
+        await page.locator('.rec-line').first().waitFor()
+        const cut = await page.evaluate(() => [...document.querySelectorAll('.rec-line > *, .rec-line > * > *')].filter((cell) => cell.clientWidth > 0 && cell.scrollWidth > cell.clientWidth + 1).map((cell) => cell.textContent))
+        assert.deepEqual(cut, [], `${scenario} ${width}`)
+      }
+    }
+  })
+
   check('recharging asks for an amount first, then waits for one payment and shows the new balance', async (page) => {
     await openSettings('设置_余额充值')
     await page.getByRole('button', { name: '自定义金额' }).click()

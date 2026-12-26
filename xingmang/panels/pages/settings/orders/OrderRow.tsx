@@ -1,10 +1,10 @@
 import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
-import { describeFullDay, describeRecentDay, type Day } from '../records/calendar'
+import { describeFullDay, type Day } from '../records/calendar'
 import { formatMoney } from '../records/money'
 import { CopyableText, Facts, RecordRow, SectionTitle, StateLabel } from '../records/RecordParts'
-import { orderKindLabels, orderStatuses, type OrderRecord } from './orders-view'
+import { describeOrderTime, orderKindLabels, orderStatuses, type OrderRecord } from './orders-view'
 import { PaymentMark, paymentMethodLabels } from './PaymentMethod'
 import '../records/records.css'
 import './orders.css'
@@ -34,7 +34,7 @@ export function OrderRow({ order, today, recent, expanded, onToggle, onContinueP
       action={status === 'pending' && canContinue && <Button variant="primary" className="order-continue" onClick={() => onContinuePayment(order)}>继续支付</Button>}
       summary={(
         <>
-          <span className="faint">{recent ? describeRecentDay(day, today) : `${describeRecentDay(day, today)} ${time}`}</span>
+          <span className="faint">{describeOrderTime({ day, time }, today, recent)}</span>
           <span className="title">{orderKindLabels[kind]}{planTitle && ` · ${planTitle}`}</span>
           {method ? <span className="marked"><PaymentMark method={method} size={method === 'balance' ? 19 : 20} /><span>{paymentMethodLabels[method]}</span></span> : <span className="faint">—</span>}
           <b className={classNames(status !== 'paid' && status !== 'pending' && 'faint')}>{amount === null ? '—' : formatMoney(amount, currency)}</b>

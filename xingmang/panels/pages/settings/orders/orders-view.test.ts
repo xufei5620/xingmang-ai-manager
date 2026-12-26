@@ -3,13 +3,19 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { sampleOrders } from '../../../fixtures/billing'
 import { OrderRow } from './OrderRow'
-import { defaultOrdersFilter, filterOrders, isOrdersFiltered, summarizeOrders, type OrderRecord } from './orders-view'
+import { defaultOrdersFilter, describeOrderTime, filterOrders, isOrdersFiltered, summarizeOrders, type OrderRecord } from './orders-view'
 
 const order: OrderRecord = { id: '1', kind: 'topup', planTitle: null, method: 'alipay', amount: 100, status: 'paid', currency: 'CNY', creditCurrency: 'CNY', canContinue: false, day: '2026-12-20', time: '14:32', paidTime: '14:34', number: 'XM1', creditedAmount: 100, monthlyQuota: null, invoice: 'available' }
 
 describe('orders', () => {
   it('counts only money that left Alipay or WeChat, so balance purchases are not counted twice', () => {
     expect(summarizeOrders([order, { ...order, method: 'balance' }, { ...order, method: null, kind: 'code' }, { ...order, status: 'pending' }])).toEqual({ paidAmount: 100, paidCount: 3 })
+  })
+
+  it('leaves the clock out once the year has to be written', () => {
+    expect(describeOrderTime(order, '2026-12-23')).toBe('12 月 20 日 14:32')
+    expect(describeOrderTime(order, '2028-01-01')).toBe('2026 年 12 月 20 日')
+    expect(describeOrderTime(order, '2026-12-20', true)).toBe('今天')
   })
 
   it('combines every filter and searches the number regardless of case', () => {

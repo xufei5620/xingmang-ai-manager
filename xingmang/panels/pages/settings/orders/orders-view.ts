@@ -1,4 +1,4 @@
-import { resolveDayRange, type Day, type DayRange } from '../records/calendar'
+import { describeFullDay, describeRecentDay, resolveDayRange, type Day, type DayRange } from '../records/calendar'
 import type { Currency } from '../records/money'
 import type { StateTone } from '../records/RecordParts'
 
@@ -65,6 +65,12 @@ export function filterOrders(orders: ReadonlyArray<OrderRecord>, { range, kind, 
     && (kind === null || order.kind === kind)
     && (status === null || order.status === status)
     && (wanted === '' || order.number.toUpperCase().includes(wanted)))
+}
+
+/** 一年以前的要写年份，窄窗口放不下钟点；钟点展开以后看得到。 */
+export function describeOrderTime({ day, time }: Pick<OrderRecord, 'day' | 'time'>, today: Day, dayOnly = false): string {
+  const label = describeRecentDay(day, today)
+  return dayOnly || label === describeFullDay(day) ? label : `${label} ${time}`
 }
 
 export interface OrdersSummary {

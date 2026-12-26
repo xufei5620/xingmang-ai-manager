@@ -44,7 +44,7 @@
 .rec-day b span { font-weight: 400; color: var(--ink-3); margin-left: 8px; }
 .rec-details { padding: 4px 20px 18px var(--record-indent, 104px); }
 /* 窗口缩到最小时表格只剩 600 出头，各页在自己的样式里换一套窄的列宽 */
-@container (max-width: 700px) {
+@container (max-width: 800px) {
   .rec-head, .rec-line { column-gap: 8px; grid-template-columns: var(--record-narrow-columns); }
   .rec-details { padding-left: var(--record-narrow-indent, 74px); }
 }
