@@ -47,8 +47,18 @@ export { firstRunDomain as firstRun } from './first-run'
 // 语音（voice）
 
 // 设置（settings）
+export { settingsDomain as settings } from './settings'
+
+// 关闭窗口时问一次（closeWindow）
+export { closeWindowDomain as closeWindow } from './close-window'
+
+// 账号头像（avatars）
+export { accessDomain as access } from './access'
+export { avatarsDomain as avatars } from './avatars'
 
 // 软件更新（updates）
+export { deviceDataDomain as deviceData } from './device-data'
+export { updatesDomain as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
 

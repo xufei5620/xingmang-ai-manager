@@ -41,6 +41,7 @@ import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
 import { calculateUiZoom, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
+import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
 import { fitOversizedWindow, recoverOffscreenWindow } from './window-recovery'
@@ -430,7 +431,8 @@ let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
   reducedMotion: boolean
 } = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
 
-function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons = false): void {
+// 必须传：新界面没有系统标题栏，去改它的颜色 Electron 会抛错，设置明明存了却报失败。
+function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons: boolean): void {
   const target = windowForContents(contents)
   const resolved = resolveInitialWindowAppearance(theme)
   const palette = resolveWindowPalette(theme, resolved.highContrast)
@@ -1355,11 +1357,6 @@ if (!hasSingleInstanceLock) {
     })
     if (uiShell.activeUi === '1.0') {
       setWindowChrome(v1WindowChrome)
-      // 1.0 的设置和更新页接上之前，Mac 应用菜单里先不出这两项。
-      for (const id of ['open-updates', 'open-settings']) {
-        const item = Menu.getApplicationMenu()?.getMenuItemById(id)
-        if (item) item.visible = false
-      }
     }
     const urlPolicy = applicationUrlPolicy(uiShell)
     let uiServices: UiServicesHost | null = null
@@ -3277,7 +3274,7 @@ if (!hasSingleInstanceLock) {
       onAccountSubscription: (subscription) => { latestTraySubscription = subscription; applicationTray?.updateSnapshot() },
       setWindowMode,
       setWindowTheme: (contents, theme) => {
-        setWindowTheme(contents, theme)
+        setWindowTheme(contents, theme, uiShell.customWindowButtons)
         const appearance = systemService.readStoredConfig()
         const resolved = resolveInitialWindowAppearance(theme)
         canvasController.setAppearance({
@@ -3463,6 +3460,7 @@ if (!hasSingleInstanceLock) {
         realmAccounts: accounts,
         credentialsStore: (siteId) => ensureBusiness(siteId).accountCredentialStore,
         supportsRememberLogin: () => credentialPersistence === 'durable',
+        writeSensitiveClipboard: (text) => sensitiveClipboard.write(text),
         // 跟经典界面的「退出登录」（ipc/handlers/account.ts）停的是同一批。
         stopAccountWork: () => {
           const business = currentBusiness()
@@ -3871,6 +3869,13 @@ if (!hasSingleInstanceLock) {
       trayAvailable: () => applicationTray?.available ?? false,
       requestCloseDecision: async () => {
         const trayReady = applicationTray?.available ?? false
+        // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
+        if (trayReady) {
+          const running = uiServices?.activeWork().reduce((total, { count }) => total + count, 0) ?? 0
+          const installing = resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
+          const choice = await askUiCloseChoice({ runningTaskCount: running + installing })
+          if (choice) return choice
+        }
         const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady)
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: '关闭星芒AI管理工具', message: '关闭窗口后如何处理？',
@@ -3883,6 +3888,7 @@ if (!hasSingleInstanceLock) {
         const decision = trayReady ? result.response === 0 ? 'hide' : result.response === 1 ? 'quit' : 'cancel' : result.response === 0 ? 'quit' : 'cancel'
         return { decision, remember: result.checkboxChecked }
       },
+      dismissCloseDecision: dismissUiCloseChoice,
       rememberCloseBehavior: async (closeBehavior) => {
         await systemService.updateStoredConfig({ version: 2, closeBehavior })
         runtimeLog.log('info', 'window', 'close.remembered', closeBehavior === 'tray' ? '以后点关闭直接缩到托盘' : '以后点关闭直接退出')
@@ -4350,7 +4356,7 @@ if (!hasSingleInstanceLock) {
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },
-      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup'] as const, offersToolLaunch: false } : {}),
+      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup', 'settings', 'updates'] as const, offersToolLaunch: false } : {}),
       ...(uiShell.trayUiSwitch
         ? {
             uiSwitchLabel: uiShell.trayUiSwitch.label,

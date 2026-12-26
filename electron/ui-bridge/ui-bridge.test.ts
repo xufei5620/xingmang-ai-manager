@@ -10,6 +10,8 @@ import {
   type BillingDomainService as CoreBillingDomainService,
   type ChatDomainService as CoreChatDomainService,
 } from '../../xingmang/core/index'
+// 各领域的接口由用到它的界面自己加，这里要一起读进来才对得上账。
+import type {} from '../../xingmang/panels/host/settings/local/domains'
 import type { XingmangUiBridgeApi } from '../../xingmang/panels/host/bridge'
 import { createAccountWorkGate } from '../account-work-gate'
 import { RealmAccountError } from '../realm-account'
@@ -58,6 +60,8 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:account.reauthenticate': [{ identifier: 'user@example.test', loginPassword: 'reauth-secret-2' }],
   'xingmang-ui:account.getRememberedLogin': [],
   'xingmang-ui:account.clearRememberedLogin': [],
+  'xingmang-ui:account.copyResetTemporaryPassword': [],
+  'xingmang-ui:account.cancelTwoFactorLogin': [],
   'xingmang-ui:account.sendRegistrationCode': [{ email: 'new@example.test' }],
   'xingmang-ui:account.register': [{ username: 'newuser', email: 'new@example.test', registerPassword: 'register-secret-3' }],
   'xingmang-ui:account.sendPasswordResetCode': [{ email: 'reset@example.test' }],
@@ -192,6 +196,8 @@ function createBridgeFixture(overrides?: {
     reauthenticate: okAsync() as never,
     getRememberedLogin: okAsync() as never,
     clearRememberedLogin: okAsync() as never,
+    copyResetTemporaryPassword: okAsync() as never,
+    cancelTwoFactorLogin: okAsync() as never,
     sendRegistrationCode: okAsync() as never,
     register: okAsync() as never,
     sendPasswordResetCode: okAsync() as never,
@@ -346,14 +352,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 7 window and 6 recovery methods (78 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 7 window and 6 recovery methods (80 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(78)
+    expect(registeredChannels).toHaveLength(80)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:recovery.exportReport',
@@ -383,7 +389,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(78)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(80)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)

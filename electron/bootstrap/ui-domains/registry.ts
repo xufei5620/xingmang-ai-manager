@@ -45,8 +45,18 @@
 // 语音（voice）
 
 // 设置（settings）
+export { createSettingsRuntime as settings } from './settings'
+
+// 关闭窗口时问一次（closeWindow）
+export { createCloseWindowRuntime as closeWindow } from './close-window'
+
+// 账号头像（avatars）
+export { createAccessRuntime as access } from './access'
+export { createAvatarsRuntime as avatars } from './avatars'
 
 // 软件更新（updates）
+export { createDeviceDataRuntime as deviceData } from './device-data'
+export { createUpdatesRuntime as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
 

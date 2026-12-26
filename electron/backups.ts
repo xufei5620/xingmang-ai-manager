@@ -181,7 +181,7 @@ const MAX_MANIFEST_BYTES = 1024 * 1024
 const MAX_BACKUP_FILE_BYTES = 2 * 1024 * 1024
 const MAX_BACKUP_ENTRIES = 2_000
 // 低于 MAX_BACKUP_ENTRIES，保证目录不会增长到 list() 永久不可用。
-const MAX_RETAINED_BACKUPS = 200
+export const MAX_RETAINED_BACKUPS = 200
 const STALE_TEMPORARY_PATTERN = /^\..*\.tmp$/
 const BACKUP_REASONS: readonly ConfigBackupReason[] = ['manual', 'pre-save', 'pre-restore']
 const MAX_ACCOUNT_ID_LENGTH = 256
@@ -801,6 +801,11 @@ export class ConfigBackupStore {
   preSaveFingerprint(id: string, provider: ProviderId, sourceRoot: string, includeDeepSeekSnapshot = false): string {
     const backup = validateBackup(this.userDataDirectory, this.providerRoots, id, { provider, sourceRoot, includeDeepSeekSnapshot })
     return manifestFingerprint(backup.manifest)
+  }
+
+  /** 这个工具有没有写过配置。没有的话备份出来是空的。 */
+  hasConfig(provider: ProviderId): boolean {
+    return inspectProviderConfig(provider, this.providerRoots).files.some((file) => fs.existsSync(file.path))
   }
 
   create(

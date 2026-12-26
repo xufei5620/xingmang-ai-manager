@@ -76,6 +76,9 @@ export interface UiDomainHostParts {
 export interface UiDomainEnvironment extends UiDomainHostParts {
   /** 没登录、正在换账号时给 null。 */
   captureAccount(): UiAccountTicket | null
+  /** 开机启动跟设置页是同一个开关。读不到、这台电脑设不了是 null。 */
+  readLaunchAtLogin(): Promise<boolean | null>
+  writeLaunchAtLogin(enabled: boolean): Promise<void>
 }
 
 export interface UiDomainAccountChange {

@@ -10,7 +10,7 @@
 | `sendRegistrationCode`、`register`、`sendPasswordResetCode`、`resetPassword` | 第二份。只有星芒账号有；历史账号返回 `REGISTRATION_DISABLED`、`PASSWORD_RESET_UNSUPPORTED`，由界面引导去官网。 |
 | `changePassword`、`getProfile`、`updateDisplayName`、`listLoginDevices`、`revokeLoginDevice`、`revokeOtherLoginDevices`、`listSavedAccounts`、`switchSavedAccount`、`removeSavedAccount` | 第三份。历史账号没有登录设备列表。 |
 
-验证码登录（`supportsVerificationCodeLogin`）始终关着，打开前要先问 Alex。头像不在账号契约里，另外做。
+验证码登录（`supportsVerificationCodeLogin`）始终关着，打开前要先问 Alex。头像不在账号契约里，见下面“头像”一节。
 
 ## 几条界面会用到的规矩
 
@@ -22,13 +22,22 @@
   - `authenticated: true`：已经用临时密码登录，`pendingNewPasswordSetup` 为 `true`，界面让客户再填一次新密码，调 `changePassword({ useResetTemporaryCredential: true, newPassword })`。
   - `authenticated: false`：还没登上。让客户用同一个链接再提交一次 `resetPassword` 即可，主进程接着用手里那串临时密码，不会把链接用第二遍。
   - `activeCredentialKind: 'unknown'`：不知道新密码生效没有，照 `customerMessage` 说，不要替客户下结论。
-- **复制临时密码**：`adapter.copyResetTemporaryPassword()` 由主进程直接写进敏感剪贴板，界面拿不到明文。它不在账号契约里，宿主另接一条专用入口。开了两步验证的账号，账号服务可能不让只凭密码改密码，这时它是客户唯一能拿到可用密码的办法。
-- **两步验证那一页点返回**：不管登没登录，都调 `adapter.cancelTwoFactorLogin()`。待验证的那次登录和暂存的密码一起清掉，登录着的账号照旧在线。别用 `logout()`：它不带「原密码已失效」那句，还会把当前账号退掉；它同样不在账号契约里，跟复制临时密码走同一条专用入口。
-- **找回途中停下来**：重置链接用掉以后原密码已经作废。验证码超时、点了返回、本机存不下时，返回的那句话都会说明「原密码已失效，新密码还没有设置成功」，界面照着显示；`cancelTwoFactorLogin()` 这时另带 `customerMessage`。原来的登录在等验证码时失效，不清掉这次找回，验证码接着输就行。
+- **复制临时密码**：`copyResetTemporaryPassword()` 由主进程直接写进敏感剪贴板，界面拿不到明文。开了两步验证的账号，账号服务可能不让只凭密码改密码，这时它是客户唯一能拿到可用密码的办法。
+- **两步验证那一页点返回**：不管登没登录，都调 `cancelTwoFactorLogin()`。待验证的那次登录和暂存的密码一起清掉，登录着的账号照旧在线。别用 `logout()`：它不带「原密码已失效」那句，还会把当前账号退掉。
+- **找回途中停下来**：重置链接用掉以后原密码已经作废。验证码超时、点了返回、本机存不下时，返回的那句话都会说明「原密码已失效，新密码还没有设置成功」，界面照着显示；`cancelTwoFactorLogin()` 这时另带 `customerMessage`。待验证的是别的账号时不说这句。原来的登录在等验证码时失效，不清掉这次找回，验证码接着输就行。
 - **找回途中客户又退出、登录或换了账号**：以客户后做的为准，找回不再替客户登录，只回 `newPasswordApplyFailed`、`authenticated: false`。
 - **改密码没等到回话**（`PASSWORD_CHANGE_UNCONFIRMED`）：不自动重试，也不再记着原密码。
 - **历史账号改密码**：改完本机也会退出，按 `requiresRelogin` 处理；它的服务端拒绝时不说原因，只能请客户核对当前密码。
 - **已保存账号的 `updatedAt`** 是空串：本机账号库没有存这个时间，界面不要显示。`sessionExpired` 只在这次运行里切换失败过才知道。
+
+## 头像
+
+头像是单独的领域 `avatars`，接口是 [AvatarDomainService](../../xingmang/core/avatar-contract.ts)，建服务在 [ui-domains/avatars.ts](../../electron/bootstrap/ui-domains/avatars.ts)，存取在 [account-avatar.ts](../../electron/adapters/account-avatar.ts)。
+
+- 只存在本机的 `avatars/` 文件夹，每个账号一个文件，文件名是站点和账号的散列；不上传，退出和移除账号时不删。
+- 界面用画布把照片裁成 256 × 256 的 PNG 再交过来（这样 WebP 和手机照片的方向都不用主进程管），主进程先看文件头里的尺寸，再解开重新压一遍，存的是重新压过的那份，拍照地点之类的信息不会留下。
+- 预设的六只鸟只记编号。改回名字首字也记一条，旧头像不会再盖回来。
+- 旧界面的头像在它自己的 `localStorage` 里，键以 `xingmang-v2-avatar:` 开头。第一次打开 1.0 时把这些键和值原样交给 `importLegacyAvatars`，一次最多 64 条；坏的、别的站点的、1.0 里已经设过的都跳过，重复交没有副作用。
 
 ## 宿主负责的调用
 
