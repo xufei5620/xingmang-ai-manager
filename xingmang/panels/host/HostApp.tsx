@@ -5,6 +5,7 @@ import type { WindowActions } from '../app/WindowControls'
 import { HomePage } from '../pages/home/HomePage'
 import type { HeroPreferences } from '../pages/home/types'
 import { useToast } from '../ui/Toast'
+import { AnnouncementPopup } from './announcements/AnnouncementPopup'
 import { readXingmangUiBridge, type XingmangUiBridgeApi } from './bridge'
 import {
   applyBalanceSnapshot,
@@ -212,6 +213,15 @@ export function HostApp(props: HostAppProps) {
         onMoreIdeas={showPendingFeatureNotice}
         onAllWorks={doNothing}
       />}
+      {hostState.authenticated && domains && readyDomains.includes('announcements') && (
+        // 换了人重新来，上一个人的弹窗不留在屏幕上。
+        <AnnouncementPopup
+          key={`${hostState.accountSiteId ?? ''}:${hostState.accountUserId ?? ''}`}
+          announcements={domains.announcements}
+          canRecharge={pages.some(({ id }) => id === 'recharge')}
+          onRecharge={() => handleNavigate('recharge')}
+        />
+      )}
     </AppShell>
   )
 }
