@@ -4,7 +4,11 @@ export default function register({ check, open }) {
   const openConversation = (scenario) => open(scenario, '.conversation-column')
   const textarea = (page) => page.locator('.conversation textarea')
   const view = (page) => page.locator('.conversation-view .xm-scroll-view')
-  const distance = (page) => view(page).evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight)
+  // 新内容写进页面到页面跟着滚下去，中间隔着一小段（还没画出来，客户看不见），所以等一下再判断。
+  const settlesAtBottom = (page) => page.waitForFunction(() => {
+    const element = document.querySelector('.conversation-view .xm-scroll-view')
+    return element.scrollHeight - element.scrollTop - element.clientHeight <= 60
+  }, undefined, { timeout: 1000 })
   const focused = (locator) => locator.evaluate((element) => element === document.activeElement)
 
   check('every conversation state fits a 960x560 window without sideways scrolling or buttons out of reach', async (page) => {
@@ -54,7 +58,7 @@ export default function register({ check, open }) {
     await textarea(page).fill('长回答')
     await textarea(page).press('Enter')
     await page.locator('.conversation-turn h2').nth(2).waitFor()
-    assert.ok(await distance(page) <= 60, '新内容出来时应当停在底部')
+    await settlesAtBottom(page)
     assert.equal(await page.getByRole('button', { name: '回到最新' }).count(), 0)
 
     await view(page).hover()
@@ -67,7 +71,7 @@ export default function register({ check, open }) {
     assert.ok(Math.abs(await view(page).evaluate((element) => element.scrollTop) - top) <= 1, '往上翻以后不能被新内容带走')
 
     await latest.click()
-    assert.ok(await distance(page) <= 60)
+    await settlesAtBottom(page)
     await latest.waitFor({ state: 'detached' })
     await page.getByRole('button', { name: '停止', exact: true }).click()
   })
