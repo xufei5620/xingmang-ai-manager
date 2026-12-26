@@ -91,6 +91,7 @@ export interface UnfinishedRestartWorkPrompt {
 export interface UnfinishedDomainWork {
   readonly label: string
   readonly count: number
+  readonly mayCost: boolean
 }
 
 function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
@@ -100,7 +101,7 @@ function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
 }
 
 /** 重启装更新前那一问（D10）。一样都没在跑时返回 null，不问。 */
-export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: Iterable<UnfinishedDomainWork> = []): UnfinishedRestartWorkPrompt | null {
+export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: readonly UnfinishedDomainWork[] = []): UnfinishedRestartWorkPrompt | null {
   const present = new Set(running)
   const listed = unfinishedRestartWorkPhrases.filter(([kind]) => present.has(kind))
   const phrases = [...listed.map(([, phrase]) => phrase), ...describeDomainWork(domainWork)]
@@ -110,7 +111,7 @@ export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRes
   return {
     kinds: listed.map(([kind]) => kind),
     message: '仍有任务未完成',
-    detail: `${sentence}。现在重启将停止这些任务，生成中的图片可能已产生扣费。`,
+    detail: `${sentence}。现在重启将停止这些任务${listed.length > 0 ? '，生成中的图片可能已产生扣费' : domainWork.some(({ mayCost }) => mayCost) ? '，可能已产生扣费' : ''}。`,
     buttons: ['等待完成', '仍然重启'],
   }
 }
@@ -188,13 +189,13 @@ export interface ChatReplyQuitPrompt {
  * 出图时退出同样会中断、钱可能已经扣了，所以字里带上出图和扣费，跟重启那一问说法一致
  * （yoyo 2026-12-09 同意「退出提示补出图」）。
  */
-export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: Iterable<UnfinishedDomainWork> = []): ChatReplyQuitPrompt | null {
+export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: readonly UnfinishedDomainWork[] = []): ChatReplyQuitPrompt | null {
   const others = describeDomainWork(domainWork).join('，')
   const prompt = buildRendererQuitPrompt(running)
   if (!others) return prompt
   // 一次只弹一个框：对话那句后面接着说，点「仍然退出」就是都停。
   if (prompt) return { ...prompt, message: `${prompt.message}\n${others}，也会一起停止。` }
-  return { message: `${others}，现在退出将停止，可能已产生扣费。`, buttons: ['等待完成', '仍然退出'] }
+  return { message: `${others}，现在退出将停止${domainWork.some(({ mayCost }) => mayCost) ? '，可能已产生扣费' : ''}。`, buttons: ['等待完成', '仍然退出'] }
 }
 
 function buildRendererQuitPrompt(running: Iterable<UnfinishedRestartWork>): ChatReplyQuitPrompt | null {

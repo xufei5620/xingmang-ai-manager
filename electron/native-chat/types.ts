@@ -503,6 +503,8 @@ export interface NativeChatApprovalRequestedEvent {
   readonly turnId?: string
   readonly requestId?: string
   readonly approvalId: string
+  /** The announced action this is about, when the tool says so. */
+  readonly actionId?: string
   readonly toolName: string
   readonly summary: string
   readonly server?: string
