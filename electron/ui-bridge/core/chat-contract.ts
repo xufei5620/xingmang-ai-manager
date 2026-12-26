@@ -737,7 +737,7 @@ export type ChatErrorCode =
   | 'CONVERSATION_RECORDS_UNREADABLE'
   /** 项目文件夹被改名、移走或删掉了，或者要由客户重新选一次。 */
   | 'PROJECT_FOLDER_NOT_FOUND'
-  /** 说不准这一条有没有发到站点，可能已经扣费。不自动再发，由客户先核对对话内容。 */
+  /** 说不准这一条有没有发出去，可能已经扣费。不自动再发，由客户先核对对话内容。 */
   | 'SEND_UNCONFIRMED'
   | 'FILE_CHANGE_NOT_FOUND'
   | 'FILE_CHANGE_NOT_TEXT'
@@ -771,7 +771,7 @@ export interface ChatMessageRecord {
   readonly stopReason?: ChatTurnStopReason
   /** 该轮结束前是否已产生实质进展（做过一步或出过任意字含思考）；老记录缺省时界面按 `true` 处理。 */
   readonly hasProgress?: boolean
-  /** 中止或失败之前，这一轮有没有向站点放出过请求；为 `true` 时可能已经扣费，再发一次要先告诉客户。 */
+  /** 中止或失败之前，这一轮有没有发出过请求；为 `true` 时可能已经扣费，再发一次要先告诉客户。 */
   readonly requestSent?: boolean
   readonly failure?: UiDomainError<ChatErrorCode>
   /** `role === 'system'` 时的一次提问与回答，按时间排在原来的位置。 */

@@ -256,6 +256,25 @@ describe('native chat catalog', () => {
     expect(list.ok && list.data.providers.map((entry) => entry.availability)).toEqual(['not-configured', 'not-installed', 'not-installed'])
   })
 
+  it('does not call a tool missing before it knows whether the account could use it', async () => {
+    const { service, readOptions, listAccountModels } = fixture()
+    readOptions.mockResolvedValue({ ok: false, error: mapErrorToNativeChatError({ code: 'TOOL_NOT_INSTALLED' }) })
+    listAccountModels.mockRejectedValueOnce(new Error('/private/raw'))
+    expect(await service.getDefaults(codex)).toMatchObject({ error: { code: 'NETWORK_ERROR', customerMessage: '暂时无法读取当前账号的可用模型，请稍后重试。' } })
+    expect(await service.getDefaults(codex)).toMatchObject({ error: { code: 'TOOL_NOT_INSTALLED' } })
+  })
+
+  it('asks for a new installation when the one on this computer cannot be used, in its own words', async () => {
+    const { service, readOptions } = fixture()
+    readOptions.mockResolvedValue({
+      ok: false, error: { ...mapErrorToNativeChatError({ code: 'PROVIDER_UNAVAILABLE' }), customerMessage: '/private/raw', actionHint: 'install-tool' },
+    })
+    const customerMessage = '请在星芒里重新安装 Claude Code。'
+    expect(await service.getDefaults({ providerId: 'claude' })).toMatchObject({ error: { code: 'PROVIDER_UNAVAILABLE', customerMessage, retryable: false, actionHint: 'install-tool' } })
+    const list = await service.listProviders()
+    expect(list.ok && list.data.providers.at(-1)).toMatchObject({ id: 'claude', availability: 'unavailable', unavailableReason: customerMessage })
+  })
+
   it('shares one answer per tool and folder for a few minutes, but never a failure', async () => {
     const { service, readOptions } = fixture()
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)

@@ -1026,6 +1026,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         resolveCommand: options.resolveCommand,
       })
     } catch (error) {
+      if (error instanceof NativeChatAdapterError && error.actionHint === 'install-tool') throw error
       if (isToolNotInstalledError(error)) {
         throw new NativeChatAdapterError('TOOL_NOT_INSTALLED', NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_NOT_INSTALLED, {
           retryable: false,
