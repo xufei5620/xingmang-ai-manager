@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
-import type { SidebarPageId } from '../app/features'
+import type { SidebarAppId, SidebarPageId } from '../app/features'
 import { pageSearchEntries, sidebarApps, sidebarEntries } from '../app/navigation'
 import { PageBoundary } from '../app/PageBoundary'
 import { describePage, enterPage, leavePage, pageBehind, switchPage, type PageTrail } from '../app/page-trail'
@@ -224,7 +224,7 @@ export function HostApp(props: HostAppProps) {
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
 
-  function openPage(id: SidebarPageId, from: 'sidebar' | 'page'): void {
+  function openPage(id: SidebarAppId, from: 'sidebar' | 'page'): void {
     if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id))
     const settingsPage = id === 'settings' ? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
     if (settingsPage) return openSection(settingsPage.section)

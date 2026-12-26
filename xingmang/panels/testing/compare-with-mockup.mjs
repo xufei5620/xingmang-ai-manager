@@ -59,7 +59,8 @@ function readTexts() {
   while (walker.nextNode()) {
     const node = walker.currentNode
     const parent = node.parentElement
-    if (!parent || parent.closest('script,style')) continue
+    // `.art` 是封面图里画的字，图对得上就行。
+    if (!parent || parent.closest('script,style,.art')) continue
     // 界面稿给“…”单独包了一层，一句话成了三段；真实界面靠字体画引号，还是一段。两边都在引号处断开再比。
     let start = 0
     for (const piece of (node.textContent ?? '').split(/(“[^”]*”)/)) {
