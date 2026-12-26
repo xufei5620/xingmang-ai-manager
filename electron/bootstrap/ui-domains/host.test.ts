@@ -2,6 +2,7 @@ import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
+import { platformSystemService } from '../../platform/system-service-bridge'
 import { uiDomainListChannel } from '../../ui-bridge/domains/define'
 import { exampleDomain, exampleLease, type ExampleItem } from '../../ui-bridge/domains/example.test-support'
 import type { UiBridgeMainWindow, UiBridgeTargetFrame } from '../../ui-bridge/registrar'
@@ -9,6 +10,7 @@ import { createExampleRuntime, type ExampleStore } from './example.test-support'
 import { createUiDomainsHost, type UiDomainsHost } from './host'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
+vi.mock('../../platform/system-service-bridge', () => ({ platformSystemService: vi.fn(() => null) }))
 vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() } }))
 
 const listChannel = 'xingmang-ui:example.listItems'
@@ -283,5 +285,22 @@ describe('1.0 UI domains host', () => {
     saving.resolve({ id: '甲', title: '甲' })
     await pending
     expect(fixture.host.activeWork()).toEqual([])
+  })
+
+  it('reads and writes the launch-at-login switch through the system settings', async () => {
+    const fixture = createFixture()
+    await fixture.call(listChannel, 1)
+    const { readLaunchAtLogin, writeLaunchAtLogin } = fixture.environment()
+    await expect(readLaunchAtLogin()).resolves.toBeNull()
+    await expect(writeLaunchAtLogin(true)).rejects.toThrow('当前运行环境不能设置开机自动启动。')
+
+    const setStartup = vi.fn(async () => undefined)
+    const startup = { supported: true, requested: true }
+    vi.mocked(platformSystemService).mockReturnValue({ getState: () => ({ startup }), setStartup } as unknown as ReturnType<typeof platformSystemService>)
+    await expect(readLaunchAtLogin()).resolves.toBe(true)
+    await writeLaunchAtLogin(false)
+    expect(setStartup).toHaveBeenCalledWith(false)
+    startup.supported = false
+    await expect(readLaunchAtLogin()).resolves.toBeNull()
   })
 })

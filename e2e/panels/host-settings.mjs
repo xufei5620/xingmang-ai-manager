@@ -41,7 +41,7 @@ function installFakeBridge() {
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
-      getProfile: async () => setup.profileFails && calls.filter(([name]) => name === 'getProfile').length === 0 ? (calls.push(['getProfile']), fail('NETWORK_ERROR', '网络连接失败，请稍后重试。')) : ok(profile()),
+      getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
       getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: remembered }),
       clearRememberedLogin: record('clearRemembered', async () => { remembered = false; return ok({ cleared: true }) }),
       updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
@@ -87,7 +87,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { calls, setUpdate }
+  window.fakeHost = { calls, setUpdate, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open }) {
@@ -126,6 +126,7 @@ export default function register({ check, open }) {
   check('a profile that could not be read can be read again', async (page) => {
     await openSettings(page, { profileFails: true })
     await settings(page).getByText('网络连接失败，请稍后重试。').waitFor()
+    await page.evaluate(() => window.fakeHost.reconnect())
     await settings(page).getByRole('button', { name: '重试' }).click()
     await settings(page).getByText('demo@example.com').waitFor()
   })

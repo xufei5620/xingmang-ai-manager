@@ -1,0 +1,105 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { AccountDomainService, AccountSavedEntry } from '../../../core/account-contract'
+import { AccountSwitcher } from '../../pages/account/AccountSwitcher'
+import type { SavedAccount } from '../../pages/account/types'
+import { useSettingsAction } from '../../pages/settings/use-settings-action'
+import type { UiDomainApis } from '../bridge'
+import { buildAvatarUrl } from '../settings/local/avatar-image'
+import { settle, useLoaded } from '../settings/use-loaded'
+
+/** 要去登录页的两种情况：加一个新账号，或者存着的那一个登录已经过期。 */
+export type SignInRequest = { readonly kind: 'add' } | { readonly kind: 'expired'; readonly username: string }
+
+interface HostAccountSwitcherProps {
+  readonly account: AccountDomainService
+  /** 头像领域没接通时给 null，显示名字首字。 */
+  readonly avatars: UiDomainApis['avatars'] | null
+  onBack(): void
+  onSwitched(name: string): void
+  onSignIn(request: SignInRequest): void
+}
+
+export function toSavedAccount(entry: AccountSavedEntry, avatarUrl: string | undefined): SavedAccount {
+  return {
+    id: entry.savedAccountId,
+    name: entry.displayName?.trim() || entry.username,
+    email: entry.username,
+    avatarUrl,
+    current: entry.isCurrent,
+    expired: entry.sessionExpired,
+  }
+}
+
+function useSavedAvatars(avatars: HostAccountSwitcherProps['avatars'], entries: readonly AccountSavedEntry[]): ReadonlyMap<string, string> {
+  const [urls, setUrls] = useState<ReadonlyMap<string, string>>(new Map())
+  const ids = entries.map(({ savedAccountId }) => savedAccountId).join('\n')
+  useEffect(() => {
+    if (!avatars || !ids) return undefined
+    let current = true
+    void settle(() => avatars.listSavedAvatars({ savedAccountIds: ids.split('\n') })).then(async (result) => {
+      if (!result.ok) return
+      const pictures = await Promise.all(result.data.map(async ({ savedAccountId, avatar }) => [savedAccountId, await buildAvatarUrl(avatar)] as const))
+      if (current) setUrls(new Map(pictures.flatMap(([id, url]) => url ? [[id, url] as const] : [])))
+    })
+    return () => {
+      current = false
+    }
+  }, [avatars, ids])
+  return urls
+}
+
+export function HostAccountSwitcher({ account, avatars, onBack, onSwitched, onSignIn }: HostAccountSwitcherProps) {
+  const load = useCallback(() => account.listSavedAccounts(), [account])
+  const { data, refresh } = useLoaded(load)
+  const entries = data.status === 'ready' ? data.value : []
+  const urls = useSavedAvatars(avatars, entries)
+  const [switchingId, setSwitchingId] = useState<string>()
+  const [failure, setFailure] = useState<string>()
+  const { run } = useSettingsAction()
+
+  useEffect(() => account.subscribe((event) => { if (event.type === 'saved-accounts-changed') refresh() }), [account, refresh])
+
+  async function switchTo(entry: AccountSavedEntry) {
+    if (entry.sessionExpired) return onSignIn({ kind: 'expired', username: entry.username })
+    setFailure(undefined)
+    setSwitchingId(entry.savedAccountId)
+    let expired = false
+    const result = await run(async () => {
+      const outcome = await settle(() => account.switchSavedAccount({ savedAccountId: entry.savedAccountId }))
+      if (outcome.ok) return { ok: true }
+      expired = outcome.error.code === 'SAVED_ACCOUNT_EXPIRED'
+      return { ok: false, message: outcome.error.customerMessage }
+    })
+    if (!result) return
+    setSwitchingId(undefined)
+    if (result.ok) onSwitched(entry.displayName?.trim() || entry.username)
+    else if (expired) onSignIn({ kind: 'expired', username: entry.username })
+    else setFailure(result.message)
+  }
+
+  async function remove(savedAccountId: string) {
+    setFailure(undefined)
+    const result = await run(async () => {
+      const outcome = await settle(() => account.removeSavedAccount({ savedAccountId }))
+      return outcome.ok ? { ok: true } : { ok: false, message: outcome.error.customerMessage }
+    })
+    if (!result) return
+    if (result.ok) refresh()
+    else setFailure(result.message)
+  }
+
+  return (
+    <AccountSwitcher
+      accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
+      switchingId={switchingId}
+      failure={failure ?? (data.status === 'failed' ? data.message : undefined)}
+      onBack={onBack}
+      onSwitch={(id) => {
+        const entry = entries.find(({ savedAccountId }) => savedAccountId === id)
+        if (entry) void switchTo(entry)
+      }}
+      onRemove={(id) => void remove(id)}
+      onAdd={() => onSignIn({ kind: 'add' })}
+    />
+  )
+}

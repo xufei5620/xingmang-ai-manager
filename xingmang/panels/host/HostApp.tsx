@@ -169,7 +169,7 @@ export function HostApp(props: HostAppProps) {
         onSearch: showPendingFeatureNotice,
         onRecharge: () => handleNavigate('recharge'),
         onReloadBalance: handleReloadBalance,
-        onOpenAccount: showPendingFeatureNotice,
+        onOpenAccount: () => openSection('profile'),
         onOpenMessages: () => handleNavigate('messages'),
       }}
     >
