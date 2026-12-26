@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { diagnosisFixed, diagnosisIssues, helpServicesNormal, helpServicesSlowImage } from '../../fixtures/help'
+import { diagnosisFixed, diagnosisIssues, helpServicesNormal, helpServicesMaintenance } from '../../fixtures/help'
 import { helpArticles, helpCategories } from './help-content'
 import { HelpArticlePage } from './HelpArticlePage'
 import { HelpPage } from './HelpPage'
@@ -64,14 +64,16 @@ describe('HelpPage', () => {
   })
 
   it('keeps an unread service status apart from a healthy one', () => {
-    expect(renderHome()).toContain('全部正常')
-    const slow = renderHome({ services: { status: 'ready', data: helpServicesSlowImage } })
-    expect(slow).toContain('响应较慢')
-    expect(slow).toContain('更新于 20:05')
+    expect(renderHome()).toContain('<p class="good">当前没有维护</p>')
+    const maintenance = renderHome({ services: { status: 'ready', data: helpServicesMaintenance } })
+    expect(maintenance).toContain('<p class="warning">正在维护</p>')
+    expect(maintenance).toContain('预计 22:00 恢复')
+    expect(maintenance).toContain('更新于 20:05')
+    expect(renderHome({ services: { status: 'ready', data: { maintenance: true } } })).not.toMatch(/恢复<|更新于/)
     const failed = renderHome({ services: { status: 'failed' } })
     expect(failed).toContain('服务状态读取失败')
     expect(failed).toContain('重新读取')
-    expect(failed).not.toContain('全部正常')
+    expect(failed).not.toContain('当前没有维护')
   })
 
   it('shows the matching problem of this computer first while searching', () => {

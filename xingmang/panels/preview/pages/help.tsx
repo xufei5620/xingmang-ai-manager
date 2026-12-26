@@ -1,4 +1,4 @@
-import { helpServicesNormal, helpServicesSlowImage, supportKeyRequest, supportPaymentRequest, supportQrSample, supportScreenshotSample } from '../../fixtures/help'
+import { helpServicesNormal, helpServicesMaintenance, supportKeyRequest, supportPaymentRequest, supportQrSample, supportScreenshotSample } from '../../fixtures/help'
 import { changeSession, fixSampleIssue, openSupport, startDiagnosis, summarizeDiagnosis, useSupportSession, type SupportSession } from '../../fixtures/support-session'
 import { SupportDialogSample } from '../../fixtures/SupportDialogSample'
 import { helpArticles, helpCategories } from '../../pages/help/help-content'
@@ -17,7 +17,7 @@ function HelpPreview({ initial, context }: { initial: Partial<SupportSession>; c
         articles={helpArticles}
         view={session.view}
         diagnosis={summarizeDiagnosis(session)}
-        services={{ status: 'ready', data: session.imageServiceSlow ? helpServicesSlowImage : helpServicesNormal }}
+        services={{ status: 'ready', data: session.serviceMaintenance ? helpServicesMaintenance : helpServicesNormal }}
         supportQrUrl={supportQrSample}
         onViewChange={(change) => changeSession(({ view }) => ({ view: { ...view, ...change } }))}
         onOpenDiagnosis={() => goTo('diagnosis')}
@@ -52,7 +52,7 @@ export default definePreviewPage<Partial<SupportSession>>({
   scenarios: {
     帮助与客服1_首页: {},
     帮助与客服2_搜索问题: { data: { view: { query: '连不上网', categoryId: null } } },
-    帮助与客服4_服务异常: { data: { imageServiceSlow: true } },
+    帮助与客服4_服务异常: { data: { serviceMaintenance: true } },
     帮助与客服5_联系客服: { data: { supportOpen: true, draft: { ...supportPaymentRequest, includeReport: true } } },
     帮助与客服5_联系客服_诊断报告: { data: { supportOpen: true, draft: { ...supportKeyRequest, includeReport: true, screenshot: supportScreenshotSample } }, open: '预览' },
     帮助与客服5_联系客服_已复制: { data: { supportOpen: true, draft: { ...supportPaymentRequest, includeReport: true } }, open: '复制并联系客服' },

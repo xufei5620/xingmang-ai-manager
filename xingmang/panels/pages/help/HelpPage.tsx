@@ -10,10 +10,8 @@ import { WorkingLabel } from '../shared/PageStatus'
 import { useHostActions } from '../shared/use-host-actions'
 import { findArticles, findLocalIssue } from './help-search'
 import { LocalIssueCard, useIssueFix } from './LocalIssueCard'
-import type { DiagnosisSummary, HelpPageProps, HelpService } from './types'
+import type { DiagnosisSummary, HelpPageProps } from './types'
 import './help.css'
-
-const serviceNotes: Readonly<Record<HelpService['state'], string | null>> = { normal: null, slow: '响应较慢', maintenance: '维护中' }
 
 function describeSummary(diagnosis: DiagnosisSummary): { readonly text: string; readonly tone: 'warning' | 'good' | 'plain'; readonly button: string } {
   if (diagnosis.status !== 'done') {
@@ -40,15 +38,12 @@ function ServiceCard({ services, onReloadServices }: Pick<HelpPageProps, 'servic
   function renderBody() {
     if (services.status === 'loading') return <div className="help-services-state"><WorkingLabel>正在读取</WorkingLabel></div>
     if (services.status === 'failed') return <div className="help-services-state">{services.message ?? '服务状态读取失败'}<Button small onClick={onReloadServices}>重新读取</Button></div>
-    const { services: list, updatedLabel, note } = services.data
-    if (note !== undefined) return <><div className="help-services-state">{note}</div>{updatedLabel !== undefined && <small>{`更新于 ${updatedLabel}`}</small>}</>
-    const allNormal = list.every(({ state }) => state === 'normal')
+    const { maintenance, recoveryLabel, updatedLabel } = services.data
     return (
       <>
-        <ul>
-          {list.map(({ id, label, state }) => <li key={id}><i className={state} />{label}{serviceNotes[state] !== null && <em>{serviceNotes[state]}</em>}</li>)}
-        </ul>
-        {allNormal ? <small>全部正常</small> : updatedLabel !== undefined && <small>{`更新于 ${updatedLabel}`}</small>}
+        <p className={maintenance ? 'warning' : 'good'}>{maintenance ? '正在维护' : '当前没有维护'}</p>
+        {maintenance && recoveryLabel !== undefined && <span className="help-recovery">{`预计 ${recoveryLabel} 恢复`}</span>}
+        {updatedLabel !== undefined && <small>{`更新于 ${updatedLabel}`}</small>}
       </>
     )
   }

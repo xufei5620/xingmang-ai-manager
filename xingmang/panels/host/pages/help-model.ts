@@ -99,9 +99,9 @@ export function presentLogs(entries: readonly DiagnosticsLogEntry[], now: Date):
   return entries.map(({ at, ...entry }) => ({ ...entry, timeLabel: timeLabel(at, now) }))
 }
 
-/** 只知道有没有在维护，不替各项服务说“正常”。 */
+/** 维护通知里的截止时间是忘了关时兜底用的，不是预计恢复的时间，所以不写“预计几点恢复”。 */
 export function presentServices({ maintenance, checkedAt }: DiagnosticsServiceStatus, now: Date): HelpServiceStatus {
-  return { services: [], note: maintenance ? '正在维护，部分功能可能用不了' : '当前没有维护', updatedLabel: timeLabel(checkedAt, now) }
+  return { maintenance, updatedLabel: timeLabel(checkedAt, now) }
 }
 
 // 解决步骤里的按钮去哪一页。没写的（正在运行的任务、素材）还没有单独的页面。

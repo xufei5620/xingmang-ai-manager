@@ -62,17 +62,12 @@ export type DiagnosisSummary =
   | { readonly status: 'idle' | 'running' | 'failed' }
   | { readonly status: 'done'; readonly issues: ReadonlyArray<DiagnosisIssue>; readonly fixed: ReadonlyArray<DiagnosisFixedItem> }
 
-export interface HelpService {
-  readonly id: string
-  readonly label: string
-  readonly state: 'normal' | 'slow' | 'maintenance'
-}
-
+/** 只读得到有没有在维护，分不出各项服务，所以不写“全部正常”。 */
 export interface HelpServiceStatus {
-  readonly services: ReadonlyArray<HelpService>
+  readonly maintenance: boolean
+  /** 预计几点恢复，例如“22:00”。没人说过就不传，不替客户猜。 */
+  readonly recoveryLabel?: string
   readonly updatedLabel?: string
-  /** 分不出各项时只写这一句，不列各项。 */
-  readonly note?: string
 }
 
 export type SupportTopic = 'problem' | 'billing' | 'suggestion'

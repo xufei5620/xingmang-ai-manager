@@ -38,18 +38,8 @@ export const diagnosisHealthy: ReadonlyArray<DiagnosisHealthyItem> = [
 /** 检测的先后顺序，进行到哪一项就写哪一项。 */
 export const diagnosisOrder: ReadonlyArray<string> = ['系统代理', 'Codex 配置', ...diagnosisHealthy.map(({ name }) => name), ...diagnosisOptional.map(({ name }) => name)]
 
-const normalServices: HelpServiceStatus['services'] = [
-  { id: 'chat', label: '对话', state: 'normal' },
-  { id: 'image', label: '图片生成', state: 'normal' },
-  { id: 'video', label: '视频生成', state: 'normal' },
-  { id: 'recharge', label: '充值', state: 'normal' },
-]
-
-export const helpServicesNormal: HelpServiceStatus = { services: normalServices, updatedLabel: '20:05' }
-export const helpServicesSlowImage: HelpServiceStatus = {
-  services: normalServices.map((service) => service.id === 'image' ? { ...service, state: 'slow' } : service),
-  updatedLabel: '20:05',
-}
+export const helpServicesNormal: HelpServiceStatus = { maintenance: false, updatedLabel: '20:05' }
+export const helpServicesMaintenance: HelpServiceStatus = { maintenance: true, recoveryLabel: '22:00', updatedLabel: '20:05' }
 
 export const supportAccountLines: ReadonlyArray<string> = ['星芒 AI 1.0.0，Windows 11', '账号 alex']
 export const supportScreenshotSample: SupportScreenshot = { id: 'sample', url: screenshot }
