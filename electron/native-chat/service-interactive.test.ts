@@ -85,6 +85,15 @@ describe('native chat interactive prompts', () => {
     expect(p.onChange).toHaveBeenCalled()
   })
 
+  it('says which helper asks, with the same choices as for the main AI', () => {
+    const p = fixture()
+    p.add({ ...permission, subagentNumber: 2 })
+    expect(p.pending()).toMatchObject({
+      allowAlwaysSupported: false,
+      approval: { command: 'git status', complete: true, subagent: { subagentId: 'public-turn-helper-2', displayName: '帮手 2' } },
+    })
+  })
+
   it('rejects long-lived grants, wrong scopes and forged fields without consuming a valid denial', async () => {
     const p = fixture()
     p.add(permission)

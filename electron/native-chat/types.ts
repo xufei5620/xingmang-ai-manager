@@ -512,6 +512,8 @@ export interface NativeChatApprovalRequestedEvent {
   readonly summary: string
   readonly server?: string
   readonly arguments?: unknown
+  /** A helper asks, not the main AI: its number in this turn, from 1. */
+  readonly subagentNumber?: number
   readonly detailsTruncated?: boolean
   readonly allowedDecisions: readonly NativeChatApprovalDecision[]
   readonly timestamp?: string
