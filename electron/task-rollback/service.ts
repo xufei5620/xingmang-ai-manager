@@ -129,6 +129,8 @@ export interface PrepareWriteInput {
 export interface CommandCheck {
   readonly complete: boolean
   readonly changed: ReadonlyArray<FolderScanChange>
+  /** 命令期间变了，可同一时间也答应过别的写入去改它，分不清是谁改的。 */
+  readonly contested: ReadonlyArray<string>
 }
 
 export interface TaskReviewer {
@@ -505,23 +507,28 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return describeFailure(change, reason, failureMessages[reason], true)
   }
 
+  /** 两组可以各选上下级的文件夹，同一个文件要按完整位置认，不能按各自文件夹里的位置认。 */
+  function locationKey(folder: StoredTask['folder'], relative: string): string {
+    return fileKey(path.join(folder.real, relative))
+  }
+
   async function laterEdits(task: StoredTask, change: StoredChange): Promise<ReadonlyArray<{ readonly task: StoredTask; readonly change: StoredChange }>> {
-    const keys = new Set(changePaths(change).map(fileKey))
+    const keys = new Set(changePaths(change).map((value) => locationKey(task.folder, value)))
     const later: { task: StoredTask; change: StoredChange }[] = []
     for (const other of (await tasksOf(task.owner)).values()) {
-      if (other === task || fileKey(other.folder.real) !== fileKey(task.folder.real)) continue
+      if (other === task) continue
       for (const item of other.changes) {
         if (item.operation !== null || item.status === 'rolled-back' || item.supersededBy !== null || item.updatedAt <= change.updatedAt) continue
-        if (changePaths(item).some((value) => keys.has(fileKey(value)))) later.push({ task: other, change: item })
+        if (changePaths(item).some((value) => keys.has(locationKey(other.folder, value)))) later.push({ task: other, change: item })
       }
     }
     return later
   }
 
   /** 磁盘上的既不是 AI 改完的样子，也不是原来的样子，那就是客户后来动过。 */
-  async function wasEdited(folder: ProjectFolder, change: StoredChange, later: ReadonlyArray<StoredChange>): Promise<boolean> {
+  async function wasEdited(folder: ProjectFolder, change: StoredChange, later: Awaited<ReturnType<typeof laterEdits>>): Promise<boolean> {
     for (const relative of changePaths(change)) {
-      const accepted = [expectedAt(change, relative), originalAt(change, relative), ...later.filter((item) => changePaths(item).some((value) => fileKey(value) === fileKey(relative))).map((item) => expectedAt(item, relative))]
+      const accepted = [expectedAt(change, relative), originalAt(change, relative), ...later.flatMap((item) => changePaths(item.change).filter((value) => locationKey(item.task.folder, value) === locationKey(folder, relative)).map((value) => expectedAt(item.change, value)))]
       let known = false
       for (const fingerprint of accepted) {
         if (await matches(folder, relative, fingerprint)) {
@@ -544,10 +551,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
   /** 正在做的别的任务也在改这个文件：这时动它，那边的 AI 会拿着变了的内容接着写。 */
   async function isUsedByRunningTask(task: StoredTask, change: StoredChange): Promise<boolean> {
-    const keys = new Set(changePaths(change).map(fileKey))
+    const keys = new Set(changePaths(change).map((value) => locationKey(task.folder, value)))
     for (const other of (await tasksOf(task.owner)).values()) {
-      if (other === task || other.status !== 'running' || fileKey(other.folder.real) !== fileKey(task.folder.real)) continue
-      if (other.changes.some((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && changePaths(item).some((value) => keys.has(fileKey(value))))) return true
+      if (other === task || other.status !== 'running') continue
+      if (other.changes.some((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && changePaths(item).some((value) => keys.has(locationKey(other.folder, value))))) return true
     }
     return false
   }
@@ -583,7 +590,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const applied = task.rollbacks.flatMap(({ files }) => files).filter(({ changeId, state }) => changeId === change.changeId && state === 'done').at(-1)
     const settled = folder !== null && change.operation === null && change.pending === null
     const edited = settled && change.status !== 'rolled-back' && change.supersededBy === null
-      && (change.uncertain || await wasEdited(folder, change, later.map((item) => item.change)).catch(() => true))
+      && (change.uncertain || await wasEdited(folder, change, later).catch(() => true))
     const editedAfterRollback = settled && applied !== undefined && await wasEditedAfterRollback(folder, change, applied).catch(() => true)
     const relativeLocation = shownPath(change)
     const operation = describeOperation(change)
@@ -978,23 +985,32 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const after = await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
       if (!before.complete || !after.complete) {
         await announce(task)
-        return { complete: false, changed: [] }
+        return { complete: false, changed: [], contested: [] }
       }
       const tracked = new Map<string, StoredChange>()
       const elsewhere = new Set<string>()
+      const unsettled = new Set<string>()
       for (const other of (await tasksOf(task.owner)).values()) {
-        if (fileKey(other.folder.real) !== fileKey(task.folder.real)) continue
+        const home = other === task ? folder : openFolder(other)
+        if (!home) continue
         for (const change of other.changes) {
           if (change.operation !== null || change.status === 'rolled-back') continue
           for (const relative of [...changePaths(change), ...change.pending?.destination ? [change.pending.destination] : []]) {
-            if (other === task && change.pending === null) tracked.set(fileKey(relative), change)
-            else if (change.pending !== null || await matches(folder, relative, expectedAt(change, relative)).catch(() => false)) elsewhere.add(fileKey(relative))
+            const key = locationKey(other.folder, relative)
+            if (change.pending !== null) unsettled.add(key)
+            else if (other === task) tracked.set(key, change)
+            else if (await matches(home, relative, expectedAt(change, relative)).catch(() => false)) elsewhere.add(key)
           }
         }
       }
       const changed: FolderScanChange[] = []
+      const contested: string[] = []
       for (const item of compareScans(before, after)) {
-        const key = fileKey(item.relative)
+        const key = locationKey(task.folder, item.relative)
+        if (unsettled.has(key)) {
+          contested.push(item.relative)
+          continue
+        }
         if (elsewhere.has(key)) continue
         const change = tracked.get(key)
         if (change && await matches(folder, item.relative, expectedAt(change, item.relative)).catch(() => false)) continue
@@ -1005,7 +1021,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           await discardIfUnchanged(task, change)
           continue
         }
-        const known = task.changes.find((entry) => entry.operation !== null && fileKey(shownPath(entry)) === key)
+        const known = task.changes.find((entry) => entry.operation !== null && locationKey(task.folder, shownPath(entry)) === key)
         if (known) {
           known.operation = item.operation
           known.updatedAt = timestamp()
@@ -1033,7 +1049,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       task.uncheckedCommands -= 1
       await save(task)
       await announce(task)
-      return { complete: true, changed }
+      return { complete: true, changed, contested }
     }),
 
     recordExternal: (taskId, item) => enqueue(async () => {

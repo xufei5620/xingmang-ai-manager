@@ -555,8 +555,35 @@ describe('commands', () => {
     await begin(service)
     const run = await service.recorder.beginCommand(taskId)
     write('new.txt', 'x')
-    expect(await service.recorder.finishCommand(run)).toEqual({ complete: false, changed: [] })
+    expect(await service.recorder.finishCommand(run)).toEqual({ complete: false, changed: [], contested: [] })
     expect(unwrap(await service.domain.getTaskSnapshot({ taskId })).commandSummary.notice).toBe('文件太多，没有逐个核对')
+  })
+
+  it('reports a file that changed while another write to it was still open', async () => {
+    write('b.txt', '原文')
+    const service = create()
+    await begin(service)
+    await begin(service, 'team-2')
+    await service.recorder.prepareWrite({ taskId: 'team-2', path: 'b.txt', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+    const run = await service.recorder.beginCommand(taskId)
+    write('b.txt', '命令写的内容')
+    expect(await service.recorder.finishCommand(run)).toEqual({ complete: true, changed: [], contested: ['b.txt'] })
+  })
+
+  it('recognises the same file when two tasks were given a folder and its parent', async () => {
+    write('sub/a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'sub/a.txt', '上级写的')
+    await service.recorder.finishTask(taskId, 'completed')
+    await service.recorder.beginTask({ taskId: 'team-2', projectId: 'sub', conversationId: 'other', title: '下级', folder: at('sub'), providerId: 'grok', providerName: 'grok' })
+    const prepared = await service.recorder.prepareWrite({ taskId: 'team-2', path: 'a.txt', kind: 'write', providerId: 'grok', providerName: 'grok' })
+    if (!prepared.ok) throw new Error(prepared.reason)
+    write('sub/a.txt', '下级后来写的')
+    await service.recorder.settleWrite('team-2', prepared.changeId)
+    expect(await fileOf(service, 'sub/a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'task-still-running' })
+    await service.recorder.finishTask('team-2', 'completed')
+    expect(await fileOf(service, 'sub/a.txt')).toMatchObject({ canRollback: true, modifiedByCustomerAfterTask: false, subsequentAiEdits: [{ laterTaskId: 'team-2' }] })
   })
 
   it('does not walk through links or blame a command for another write', async () => {
@@ -568,7 +595,7 @@ describe('commands', () => {
     const run = await service.recorder.beginCommand(taskId)
     await change(service, 'b.txt', 'x', { taskId: 'team-2' })
     fs.writeFileSync(path.join(base, 'outside/c.txt'), 'x')
-    expect(await service.recorder.finishCommand(run)).toEqual({ complete: true, changed: [] })
+    expect(await service.recorder.finishCommand(run)).toEqual({ complete: true, changed: [], contested: [] })
   })
 })
 

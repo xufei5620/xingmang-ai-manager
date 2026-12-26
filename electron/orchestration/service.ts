@@ -6,7 +6,7 @@ import { copyBoundedFileExclusive } from '../bounded-file'
 import { CHAT_PERMISSION_MODES, type ChatPermissionMode } from '../ui-bridge/core/chat-contract'
 import type { TaskChangeRecorder, TaskReviewRunner } from '../task-rollback'
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
-import { openProjectFolder, reopenProjectFolder, resolveFolderFile } from '../task-rollback/file-state'
+import { fileKey, openProjectFolder, reopenProjectFolder, resolveFolderFile } from '../task-rollback/file-state'
 import type { AgentEvent, AgentFailureKind, AgentPort, AgentProvider } from './agent-port'
 import { cleanLine, cleanLines, createBlockId, readAnswerBlock, stripAnswerBlock } from './answer-block'
 import {
@@ -302,7 +302,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   function lockKey(team: StoredTeamwork, key: string): string {
-    return `${team.folder.real}|${key}`
+    // 别的组可能选的是上一级或下一级文件夹，按完整位置认才是同一个文件。
+    return fileKey(path.join(team.folder.real, key))
   }
 
   async function refreshProviders(team: StoredTeamwork): Promise<void> {
@@ -508,6 +509,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const other = locks.holderOf(lockKey(team, resolveKey(team, relative)))
       if (other !== null && other !== holder) collided.add(other)
       else locks.acquire(holder, [lockKey(team, resolveKey(team, relative))])
+    }
+    for (const relative of check.contested) {
+      const other = locks.holderOf(lockKey(team, resolveKey(team, relative)))
+      if (other !== null && other !== holder) collided.add(other)
     }
     for (const other of collided) {
       const [otherTeamId, otherTaskId] = other.split('/')

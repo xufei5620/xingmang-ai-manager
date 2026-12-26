@@ -539,6 +539,50 @@ describe('teamwork file queueing', () => {
     const stuck = await until(world, (snapshot) => snapshot.tasks.every(({ status }) => status === 'needs-decision'))
     expect(stuck.tasks.map(({ decision }) => decision?.kind)).toEqual(['file-conflict', 'file-conflict'])
   })
+
+  it('stops both when a command changed a file whose write by another task was still open', async () => {
+    let writing = false
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }, { title: '乙', writes: ['乙.md'] }), {
+      work: async (turn) => {
+        if (titleOf(turn) === '甲') {
+          await turn.request({ kind: 'files', files: [{ path: '甲.md', operation: 'write' }] })
+          writing = true
+          return
+        }
+        await until(world, () => writing)
+        const answer = await turn.request({ kind: 'command', command: 'format .' })
+        fs.writeFileSync(at('甲.md'), '被命令改了')
+        answer.done()
+      },
+    }))
+    await start(world, 'auto')
+    const asking = await until(world, ({ approvals }) => approvals.length > 0)
+    unwrap(await world.domain.respondApproval({ teamworkId: asking.teamworkId, approvalId: asking.approvals[0].approvalId, choice: 'allow-once' }))
+    const stuck = await until(world, (snapshot) => snapshot.tasks.every(({ status }) => status === 'needs-decision'))
+    expect(stuck.tasks.map(({ decision }) => decision?.kind)).toEqual(['file-conflict', 'file-conflict'])
+  })
+
+  it('lets only one team write a file when their folders contain each other', async () => {
+    fs.mkdirSync(at('下级'))
+    const order: string[] = []
+    const world = create(async (turn) => {
+      const parent = turn.purpose === 'plan' ? rounds(world, 'plan').length === 1 : titleOf(turn) === '上级'
+      const target = parent ? '下级/共用.md' : '共用.md'
+      if (turn.purpose !== 'work') return behaveWell(plan({ title: parent ? '上级' : '下级', writes: [target] }), { review: () => undefined })(turn)
+      const answer = await turn.request({ kind: 'files', files: [{ path: target, operation: 'write' }] })
+      if (answer.allow) order.push(parent ? '上级' : '下级')
+    }, { resolveProject: async (projectId) => ({ folder: projectId === 'child' ? at('下级') : folder, displayName: '经营数据' }) })
+    await start(world)
+    await until(world, () => order.length === 1)
+    const child = unwrap(await world.domain.create({ clientRequestId: 'second', conversationId: 'child', projectId: 'child', coordinatorProviderId: 'claude', permissionMode: 'auto', text: '写周报' }))
+    await settle()
+    const ready = unwrap(await world.domain.getByConversation({ conversationId: 'child' }))
+    expect(ready?.status).toBe('awaiting-start')
+    unwrap(await world.domain.start({ teamworkId: child.teamworkId, revision: ready?.revision ?? 0 }))
+    await settle()
+    expect(rounds(world, 'work')).toHaveLength(2)
+    expect(order).toEqual(['上级'])
+  })
 })
 
 describe('teamwork checks', () => {
