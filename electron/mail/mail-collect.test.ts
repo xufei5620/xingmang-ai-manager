@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { collectFrequentSenders, collectMailbox, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, resolveMissedSince, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
 import type { MailRuleSettings } from './mail-rules'
+import { canReuseMail, reviewMail } from './mail-run'
 import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
 
 const mailbox: MailboxAccess = { mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'code-123456' }
@@ -35,6 +36,12 @@ describe('collectMailbox', () => {
     expect(knownIds).toEqual([known])
     expect(received).toHaveLength(1)
     expect(server.commands.filter((line) => line.includes('BODY.PEEK') && line.includes(' 3 '))).toEqual([])
+  })
+
+  it('hands over the whole subject, however long', async () => {
+    const { received } = await collect([mail(1, 5, '请看。', { subject: `${'茶'.repeat(301)}离婚` })])
+    expect(received[0]!.subject.endsWith('离婚')).toBe(true)
+    expect(screenMail(mailbox, received[0]!, rules, () => false)).toMatchObject({ reason: 'custom' })
   })
 
   it('takes the newest 50 and counts the rest', async () => {
@@ -128,6 +135,21 @@ describe('screenMail', () => {
     const kept = screen({ fullText: padding })
     expect(kept).toMatchObject({ state: 'waiting', truncated: true })
     expect('text' in kept && kept.text.length).toBeLessThanOrEqual(4_000)
+  })
+
+  it('checks the whole subject before cutting it', () => {
+    const padding = '茶'.repeat(301)
+    expect(screen({ subject: `${padding}离婚` })).toMatchObject({ reason: 'custom' })
+    expect(screen({ subject: `${padding}本期账单已出` })).toMatchObject({ reason: 'bank' })
+    const kept = screen({ subject: `${padding}最后` })
+    expect(kept).toMatchObject({ state: 'waiting', truncated: true })
+    expect('subject' in kept && kept.subject).toBe('茶'.repeat(300))
+  })
+
+  it('does not vouch for a part that was never downloaded', () => {
+    const kept = screen({ truncated: true })
+    expect(kept).toMatchObject({ truncated: true, isPartial: true, checkedKeywords: [] })
+    expect('state' in kept && [reviewMail(kept, rules), canReuseMail(kept, rules), reviewMail(kept, { ...rules, blockedKeywords: [] })]).toEqual(['unverifiable', true, 'allowed'])
   })
 
   it('keeps nothing but the reason of a blocked mail', () => {

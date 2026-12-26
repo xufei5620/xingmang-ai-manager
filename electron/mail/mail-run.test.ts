@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import type { StoredReport } from './mail-records'
 import { mailboxA, mailboxB, mailRules, storedConclusion, storedMail, storedReport } from './mail-records.test-support'
 import {
-  adoptConclusions, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, resolveFailedStatus, reviewMail, selectBatch,
+  adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, isEmptyReport, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, resolveFailedStatus, reviewMail, selectBatch,
 } from './mail-run'
 
 const bankOff = mailRules({ filtered: { bank: false, medical: true, payroll: true } })
@@ -55,7 +56,7 @@ describe('putting a day together', () => {
   it('takes out what a stricter rule now covers and takes back what a looser one allows', () => {
     const previous = storedReport({ mails: [storedMail('1', { matched: ['bank'], state: 'done' })], filtered: [{ mailId: 'mail-000002', mailboxId: mailboxA, reason: 'custom' }] })
     const merged = mergeReceived(storedReport(), previous, [outcome({ received: [storedMail('2')] })], () => undefined, mailRules())
-    expect(merged.filtered).toEqual([{ mailId: 'mail-000001', mailboxId: mailboxA, reason: 'bank' }])
+    expect(merged.filtered).toEqual([{ mailId: 'mail-000001', mailboxId: mailboxA, reason: 'bank', wasSent: true }])
     expect(merged.mails.map(({ mailId }) => mailId)).toEqual(['mail-000002'])
   })
 
@@ -129,14 +130,52 @@ describe('writing down the result', () => {
     expect(listRerunMails(failed).map(({ mailId }) => mailId)).toEqual(['mail-000001', 'mail-000002'])
     const again = prepareRerun(failed, 'claude')
     expect(again).toMatchObject({ status: 'running', aiFamily: 'claude' })
-    expect(selectBatch(again, mailRules()).mails.map(({ mailId }) => mailId)).toEqual(['mail-000001', 'mail-000002'])
+    expect(selectBatch(again, mailRules(), true).mails.map(({ mailId }) => mailId)).toEqual(['mail-000001', 'mail-000002'])
+  })
+
+  it('never forgets that a mail may have been charged, whatever happens to the next try', () => {
+    const states = ({ mails }: StoredReport) => mails.map(({ state }) => state)
+    const unknown = storedReport({ status: 'result-unknown', mails: [storedMail('1', { state: 'unknown' }), storedMail('2')] })
+    const again = prepareRerun(unknown, 'claude')
+    // 还没交出去软件就退出了。
+    expect(recoverReport(again)).toMatchObject({ status: 'result-unknown', mails: [{ state: 'unknown' }, { state: 'waiting' }] })
+    const selected = selectBatch(again, mailRules(), true)
+    expect(selected.mails).toHaveLength(2)
+    for (const [kind, reason] of [['rejected', 'insufficient-balance'], ['rejected', 'other'], ['not-sent', 'canceled']] as const) {
+      const failed = applyModelFailure(markSent(selected.report, selected.mails), selected.mails, { kind, reason })
+      expect(states(failed), reason).toEqual(['unknown', 'waiting'])
+      expect(selectBatch(failed, mailRules()).mails.map(({ mailId }) => mailId), reason).toEqual(['mail-000002'])
+    }
+    // 规则后来收紧、裁掉的那段查不了的，也还是结果不明。
+    const cut = prepareRerun(storedReport({ mails: [storedMail('1', { state: 'unknown', truncated: true })] }), 'claude')
+    expect(states(selectBatch(cut, mailRules({ blockedKeywords: ['官司'] }), true).report)).toEqual(['unknown'])
+  })
+
+  it('keeps what did not fit into the second try as it was', () => {
+    const mails = Array.from({ length: 22 }, (_value, index) => storedMail(String(index), { state: 'unknown', text: '字'.repeat(4_000), receivedAt: new Date(Date.UTC(2026, 11, 23, 0, index)).toISOString() }))
+    const batch = selectBatch(prepareRerun(storedReport({ status: 'result-unknown', mails }), 'claude'), mailRules(), true)
+    expect(batch.mails.length).toBeLessThan(22)
+    const finished = applyConclusions(markSent(batch.report, batch.mails), batch.mails, batch.mails.map(() => ({ bucket: 'other', summary: '好', quote: '字字字字字字', deadline: null, replies: [], scam: null })))
+    expect(finished.status).toBe('result-unknown')
+    expect(finished.mails.filter(({ state }) => state === 'unknown')).toHaveLength(22 - batch.mails.length)
+    const next = mergeReceived(storedReport({ reportId: 'report-0002' }), finished, [outcome()], () => undefined, mailRules())
+    expect(selectBatch(next, mailRules()).mails).toEqual([])
   })
 
   it('lets yesterday use what was concluded today', () => {
     const yesterday = storedReport({ status: 'result-unknown', mails: [storedMail('1', { state: 'unknown' })] })
     const today = storedReport({ status: 'ready', mails: [storedMail('1', { state: 'done', conclusion: storedConclusion() })] })
-    expect(adoptConclusions(yesterday, today)).toMatchObject({ status: 'ready', mails: [{ state: 'done', conclusion: storedConclusion() }] })
-    expect(adoptConclusions(yesterday, storedReport({ mails: [storedMail('2', { state: 'done' })] }))).toBe(yesterday)
+    expect(adoptOutcomes(yesterday, today)).toMatchObject({ status: 'ready', mails: [{ state: 'done', conclusion: storedConclusion() }] })
+    expect(adoptOutcomes(yesterday, storedReport({ mails: [storedMail('2', { state: 'done' })] }))).toBe(yesterday)
+  })
+
+  it('lets yesterday know what today may have been charged for', () => {
+    const yesterday = storedReport({ status: 'model-busy', mails: [storedMail('1'), storedMail('2', { state: 'unsent' })] })
+    const today = storedReport({ mails: [storedMail('1', { state: 'unknown' }), storedMail('2', { state: 'missed' })] })
+    expect(adoptOutcomes(yesterday, today)).toMatchObject({ status: 'model-busy', mails: [{ state: 'unknown' }, { state: 'missed' }] })
+    expect(adoptOutcomes({ ...yesterday, status: 'ready', mails: [storedMail('1', { state: 'unsent' })] }, today)).toMatchObject({ status: 'result-unknown' })
+    // 反过来不行：没发过的不能盖掉发过的。
+    expect(adoptOutcomes(today, yesterday)).toBe(today)
   })
 })
 
@@ -147,7 +186,14 @@ describe('disconnecting a mailbox', () => {
     expect(removeMailbox(report, mailboxB)).toMatchObject({ status: 'result-unknown' })
   })
 
+  it('leaves nothing to ask about when the mail that failed is gone', () => {
+    const batch = [storedMail('1')]
+    expect(applyModelFailure(storedReport({ mails: [] }), batch, { kind: 'unknown', reason: 'canceled' })).toMatchObject({ status: 'ready', mails: [] })
+  })
+
   it('says when nothing is left', () => {
-    expect(removeMailbox(storedReport({ status: 'ready', mails: [storedMail('1')] }), mailboxA)).toBeNull()
+    const report = storedReport({ status: 'ready', mails: [storedMail('1')] })
+    expect(isEmptyReport(report)).toBe(false)
+    expect(isEmptyReport(removeMailbox(report, mailboxA))).toBe(true)
   })
 })

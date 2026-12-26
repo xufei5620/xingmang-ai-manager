@@ -82,7 +82,7 @@ describe('random input', () => {
     fc.assert(fc.property(fc.oneof(bytes, words.map((text) => Buffer.from(text, 'latin1'))), (header) => {
       const { sender, subject } = parseMailHeader(header)
       expect(`${sender.name}${sender.address}${subject}`).not.toMatch(/[\u0000-\u001f\u200b-\u200f\u202a-\u202e]/)
-      expect(subject.length).toBeLessThanOrEqual(300)
+      expect(subject.length).toBeLessThanOrEqual(Math.max(header.length, '无标题'.length))
     }), { numRuns: 400 })
   })
 

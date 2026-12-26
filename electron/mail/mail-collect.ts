@@ -16,6 +16,7 @@ const DAY_MS = 86_400_000
 /** 汇报留七天，今天算一天。再往回就认不出哪些已经整理过，会重列、重扣一次费。 */
 const MAX_MISSED_DAYS = 6
 const HOUR_MS = 3_600_000
+const MAX_SUBJECT = 300
 
 export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential'>
 
@@ -72,6 +73,7 @@ export interface ReceivedMail {
   readonly receivedAt: Date
   readonly subject: string
   readonly fullText: string
+  /** 太大，没有下载全：后面还有什么不知道。 */
   readonly truncated: boolean
   readonly linkCount: number
 }
@@ -131,7 +133,7 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
           const { sender, subject } = parseMailHeader(header.header)
           const title = maskLinks(subject)
           const { text, linkCount, truncated } = await readText(session, header)
-          onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated, linkCount: linkCount + title.count })
+          onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated: truncated || header.truncated, linkCount: linkCount + title.count })
           downloaded += 1
         }
       }
@@ -145,7 +147,7 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
   }
 }
 
-/** 先拿全文过滤，再裁：账单的字样、客户加的关键词常在最后一段。 */
+/** 标题和正文都先拿全文过滤，再裁：账单的字样、客户加的关键词常在最后一段。没下载全的不敢说查过。 */
 export function screenMail(mailbox: MailboxAccess, mail: ReceivedMail, rules: MailRuleSettings, isImportant: (address: string) => boolean): StoredMail | StoredFilteredMail {
   const { mailId, sender, subject, fullText } = mail
   const matched = classifyMail(subject, fullText, sender)
@@ -154,9 +156,9 @@ export function screenMail(mailbox: MailboxAccess, mail: ReceivedMail, rules: Ma
   const text = trimToLength(fullText, MAX_MAIL_TEXT).trimEnd()
   return {
     mailId, mailboxId: mailbox.mailboxId, providerId: mailbox.providerId,
-    senderName: sender.name, senderAddress: sender.address, receivedAt: mail.receivedAt.toISOString(), subject, text,
-    truncated: mail.truncated || fullText.length > MAX_MAIL_TEXT, linkCount: mail.linkCount,
-    matched, checkedKeywords: rules.blockedKeywords, foreignLanguage: detectForeignLanguage(`${subject}\n${fullText}`), impersonation: detectImpersonation(sender, subject, fullText),
+    senderName: sender.name, senderAddress: sender.address, receivedAt: mail.receivedAt.toISOString(), subject: trimToLength(subject, MAX_SUBJECT), text,
+    truncated: mail.truncated || fullText.length > MAX_MAIL_TEXT || subject.length > MAX_SUBJECT, ...(mail.truncated ? { isPartial: true as const } : {}), linkCount: mail.linkCount,
+    matched, checkedKeywords: mail.truncated ? [] : rules.blockedKeywords, foreignLanguage: detectForeignLanguage(`${subject}\n${fullText}`), impersonation: detectImpersonation(sender, subject, fullText),
     state: 'waiting', conclusion: null, done: false, bucketOverride: null, important: isImportant(sender.address), drafts: [], translation: null, pendingRequests: [],
   }
 }

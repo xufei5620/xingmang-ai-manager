@@ -132,7 +132,7 @@ export function removeInvisibleCharacters(text: string): string {
   return text.replace(invisibleCharacters, '')
 }
 
-function cleanLine(text: string, maximum: number): string {
+function cleanLine(text: string, maximum = Number.POSITIVE_INFINITY): string {
   return trimToLength(removeInvisibleCharacters(text).replace(/\s+/g, ' ').trim(), maximum)
 }
 
@@ -189,7 +189,7 @@ export function parseMailSender(raw: string): MailSender {
   return { address: cleanAddress, name: cleanName || cleanAddress || '未知发件人' }
 }
 
-/** 标题栏只取这两项。折行的下一行以空白开头。 */
+/** 标题栏只取这两项。折行的下一行以空白开头。标题不在这里裁：客户加的关键词可能在很后面，要先过滤再裁。 */
 export function parseMailHeader(header: Buffer): { readonly sender: MailSender; readonly subject: string } {
   const fields = new Map<string, string>()
   const lines = header.toString('latin1').replace(/\r?\n(?=[ \t])/g, '').split(/\r?\n/)
@@ -201,6 +201,6 @@ export function parseMailHeader(header: Buffer): { readonly sender: MailSender; 
   }
   return {
     sender: parseMailSender(fields.get('from') ?? ''),
-    subject: cleanLine(decodeHeaderText(fields.get('subject') ?? ''), 300) || '无标题',
+    subject: cleanLine(decodeHeaderText(fields.get('subject') ?? '')) || '无标题',
   }
 }

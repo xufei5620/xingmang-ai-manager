@@ -33,6 +33,7 @@ export type OpenMailSocket = (host: string) => Duplex
 
 const MAX_LINE_BYTES = 256 * 1024
 const MAX_TEXT_BYTES = 256 * 1024
+const MAX_HEADER_BYTES = 16 * 1024
 // 服务器不理会要求的长度、一直往外灌时的界线。
 const MAX_LITERAL_BYTES = 512 * 1024
 const MAX_SESSION_BYTES = 16 * 1024 * 1024
@@ -289,12 +290,10 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
         return new Map(dates.flatMap(([uid, date]) => date ? [[uid, date] as const] : []))
       },
       fetchHeaders(uids) {
-        return fetchBatches(uids, FETCH_BATCH, 'UID INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.16384>', (uid, fields) => ({
-          uid,
-          receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))),
-          header: toBuffer(fields.get('BODY[]')),
-          parts: findMailTextParts(fields.get('BODYSTRUCTURE')),
-        }))
+        return fetchBatches(uids, FETCH_BATCH, `UID INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.${MAX_HEADER_BYTES}>`, (uid, fields) => {
+          const header = toBuffer(fields.get('BODY[]'))
+          return { uid, receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header, truncated: header.length >= MAX_HEADER_BYTES, parts: findMailTextParts(fields.get('BODYSTRUCTURE')) }
+        })
       },
       fetchSenders(uids) {
         return fetchBatches(uids, 100, 'UID BODY.PEEK[HEADER.FIELDS (FROM)]<0.2048>', (_uid, fields) => toBuffer(fields.get('BODY[]')))
