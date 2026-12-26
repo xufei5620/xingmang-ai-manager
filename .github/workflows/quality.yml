@@ -179,11 +179,16 @@ jobs:
             command: npm run test:vitest:6
             timeout: 15
             electron: true
-          # The node --test half of `npm test`: the build and release script
-          # suites, then the two browser suites that ride along with them. Under
-          # a minute together, so they share one runner rather than a shard each.
+          # The node --test half of `npm test`, one runner for the build and
+          # release script suites and one for the browser suites. They shared a
+          # runner while the browser half took under a minute; the 1.0 pages in
+          # e2e/panels brought it past five, and on 2026-12-26 #2719 ran out the
+          # 10 minutes with every test passing.
           - shard: node
-            command: npm run test:scripts && npm run test:browser
+            command: npm run test:scripts
+            timeout: 10
+          - shard: node-browser
+            command: npm run test:browser
             timeout: 10
           # test:v2's browser half stays on the shipping platform, split below;
           # the legacy test:ui suites live in linux-test, because they assert
