@@ -1,0 +1,185 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import antigravityCover from '../../assets/agents/cover-antigravity.webp'
+import claudeCover from '../../assets/agents/cover-claude.webp'
+import codexCover from '../../assets/agents/cover-codex.webp'
+import deepseekCover from '../../assets/agents/cover-deepseek.webp'
+import grokCover from '../../assets/agents/cover-grok.webp'
+import heroImage from '../../assets/agents/hero.webp'
+import emptyBird from '../../assets/illustrations/empty-bird.png'
+import { Button, IconButton } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { ScrollArea } from '../../ui/ScrollArea'
+import { AgentDialog } from './AgentDialog'
+import { AgentTile, MoreToolTile, ProgressBar } from './AgentParts'
+import { describeProgress, filterMoreTools, filterTools, isBusy, missingToolIds } from './agents-state'
+import { moreToolCatalog } from './more-tools'
+import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
+import './agents.css'
+
+export const agentCovers: Readonly<Record<AgentCover, string>> = {
+  deepseek: deepseekCover,
+  codex: codexCover,
+  claude: claudeCover,
+  grok: grokCover,
+  antigravity: antigravityCover,
+}
+
+/** 收着时露三行。 */
+const moreToolsShown = 15
+/** 滚过多少以后，窗口按钮底下已经不是大图了。 */
+const heroLeftBehind = 20
+
+type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck'>
+
+function ManageButton({ tool, onOpenTool }: { tool: AgentTool } & Pick<CardActions, 'onOpenTool'>) {
+  return <IconButton icon="ellipsis" label={`管理 ${tool.name}`} title="管理" onClick={() => onOpenTool(tool.id)} />
+}
+
+function CancelButton({ tool, onCancel }: { tool: AgentTool } & Pick<CardActions, 'onCancel'>) {
+  if (!isBusy(tool.status) || tool.status.uncancellable) return null
+  return <IconButton icon="x" iconSize={16} label={`取消安装 ${tool.name}`} title="取消" onClick={() => onCancel(tool.id)} />
+}
+
+function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActions) {
+  const { status } = tool
+  switch (status.kind) {
+    case 'checking': return <span className="agents-note">正在检测</span>
+    case 'unknown': return <><Button onClick={() => actions.onRecheck(tool.id)}>重新检测</Button><span className="xm-spacer" /><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+    case 'waiting':
+    case 'running': return (
+      <>
+        <div className="agents-card-progress"><div className="agents-percent">{describeProgress(status)}</div><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /></div>
+        <CancelButton tool={tool} onCancel={actions.onCancel} />
+      </>
+    )
+    case 'failed': return (
+      <>
+        <Button variant="primary" className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+        <span className="xm-spacer" />
+        <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>
+      </>
+    )
+    case 'not-installed': return <><Button variant="primary" onClick={() => actions.onInstall(tool.id)}>安装</Button><span className="xm-spacer" /><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+    case 'installed': return (
+      <>
+        <Button onClick={() => actions.onLaunch(tool.id)}>打开</Button>
+        {status.updateVersion && <Button variant="quiet" className="agents-update" title={`更新到 ${status.updateVersion}`} onClick={() => actions.onUpdate(tool.id)}>更新</Button>}
+        <span className="xm-spacer" />
+        <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />
+      </>
+    )
+  }
+}
+
+function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
+  return (
+    <article className="agents-card agents-command-line" aria-label={tool.name}>
+      <div className="agents-cover" style={tool.cover && { backgroundImage: `url(${agentCovers[tool.cover]})` }}><AgentTile logo={tool.logo} size={58} /></div>
+      <div className="agents-command-line-body">
+        <b>{tool.name}</b>
+        <div className="agents-actions"><CommandLineActions tool={tool} {...actions} /></div>
+      </div>
+    </article>
+  )
+}
+
+function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions) {
+  const { status } = tool
+  switch (status.kind) {
+    case 'checking': return null
+    case 'unknown': return <Button onClick={() => actions.onRecheck(tool.id)}>重新检测</Button>
+    case 'waiting':
+    case 'running': return <CancelButton tool={tool} onCancel={actions.onCancel} />
+    case 'failed': return <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+    case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>安装</Button>
+    case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>打开</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+  }
+}
+
+function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
+  const { status } = tool
+  return (
+    <article className="agents-card agents-desktop" aria-label={tool.name}>
+      <AgentTile logo={tool.logo} size={40} />
+      <div className="agents-desktop-name">
+        <b>{tool.shortName ?? tool.name}</b>
+        {isBusy(status) && <div className="agents-desktop-progress"><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /><span className="agents-percent">{status.percent === null ? '' : `${status.percent}%`}</span></div>}
+        {status.kind === 'checking' && <span className="agents-note">正在检测</span>}
+        {status.kind === 'failed' && <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>}
+      </div>
+      <span className="agents-desktop-actions"><DesktopActions tool={tool} {...actions} /></span>
+    </article>
+  )
+}
+
+function MoreToolMark({ status }: { status: AgentStatus }) {
+  if (status.kind === 'installed') return <Icon name="circle-check" size={17} className="agents-done" />
+  if (status.kind === 'waiting') return <span className="agents-percent">等待</span>
+  if (status.kind === 'running') return <span className="agents-percent">{status.percent === null ? '安装中' : `${status.percent}%`}</span>
+  if (status.kind === 'failed') return <Icon name="circle-alert" size={16} className="agents-failed" />
+  return <Icon name="download" size={16} className="agents-faint" />
+}
+
+function MoreToolCard({ tool, onOpen }: { tool: MoreTool; onOpen(): void }) {
+  const { name } = moreToolCatalog[tool.id]
+  return (
+    <button type="button" className="agents-card agents-more-tool" title={name} onClick={onOpen}>
+      <MoreToolTile id={tool.id} /><span>{name}</span><MoreToolMark status={tool.status} />
+    </button>
+  )
+}
+
+function Section({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
+  return <section aria-label={title}><div className="agents-section-title"><h2>{title}</h2><span className="xm-spacer" />{action}</div>{children}</section>
+}
+
+export function AgentsPage(props: AgentsPageProps) {
+  const { tools, moreTools, openToolId, onOpenTool } = props
+  const [query, setQuery] = useState('')
+  const [showAll, setShowAll] = useState(false)
+  const [scrolled, setScrolled] = useState(false)
+  const view = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const element = view.current
+    if (!element) return undefined
+    const read = () => setScrolled(element.scrollTop > heroLeftBehind)
+    element.addEventListener('scroll', read, { passive: true })
+    return () => element.removeEventListener('scroll', read)
+  }, [])
+
+  const searching = query.trim() !== ''
+  const found = filterTools(tools, query)
+  const commandLine = found.filter(({ group }) => group === 'command-line')
+  const desktop = found.filter(({ group }) => group === 'desktop')
+  const more = filterMoreTools(moreTools, query)
+  const canFold = !searching && more.length > moreToolsShown
+  const openTool = tools.find(({ id }) => id === openToolId)
+  const openMoreTool = moreTools.find(({ id }) => id === openToolId)
+
+  return (
+    <div className="agents-page" data-scrolled={scrolled}>
+      <ScrollArea viewRef={view}>
+        <div className="agents-hero" style={{ backgroundImage: `radial-gradient(330px 120px at 100% 0, #0a2450b8, #0000), url(${heroImage})` }} />
+        <h1>AI 智能体</h1>
+        <label className="agents-search">
+          <Icon name="search" size={20} />
+          <input value={query} placeholder="搜索 AI 工具" aria-label="搜索 AI 工具" onChange={(event) => setQuery(event.target.value)} />
+          <Button variant="primary" onClick={() => props.onInstallAll(missingToolIds(tools))}><Icon name="download" size={16} />全部安装</Button>
+        </label>
+        <div className="agents-lists">
+          {commandLine.length > 0 && <Section title="命令行"><div className="agents-grid command-line">{commandLine.map((tool) => <CommandLineCard key={tool.id} {...props} tool={tool} />)}</div></Section>}
+          {desktop.length > 0 && <Section title="桌面应用"><div className="agents-grid desktop">{desktop.map((tool) => <DesktopCard key={tool.id} {...props} tool={tool} />)}</div></Section>}
+          {more.length > 0 && (
+            <Section title="更多工具" action={canFold && <Button variant="quiet" className="agents-fold" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? '收起' : '查看全部'}<Icon name={showAll ? 'chevron-up' : 'chevron-down'} size={16} /></Button>}>
+              <div className="agents-grid more">{(canFold && !showAll ? more.slice(0, moreToolsShown) : more).map((tool) => <MoreToolCard key={tool.id} tool={tool} onOpen={() => onOpenTool(tool.id)} />)}</div>
+            </Section>
+          )}
+          {found.length + more.length === 0 && searching && <div className="agents-empty" role="status"><img src={emptyBird} alt="" /><b>未找到相关工具</b><span>请尝试其他关键词</span></div>}
+        </div>
+      </ScrollArea>
+      {openTool && <AgentDialog key={openTool.id} {...props} tool={openTool} title={openTool.name} tile={<AgentTile logo={openTool.logo} size={62} />} coverUrl={openTool.cover && agentCovers[openTool.cover]} />}
+      {openMoreTool && <AgentDialog key={openMoreTool.id} {...props} tool={openMoreTool} title={moreToolCatalog[openMoreTool.id].name} tile={<MoreToolTile id={openMoreTool.id} size={62} />} />}
+    </div>
+  )
+}
