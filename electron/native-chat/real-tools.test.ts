@@ -1,0 +1,241 @@
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
+import type { CodexhostHost } from '../codexhost-host'
+import { createNativeChatService } from './service'
+import type { ChatDomainEvent } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import { decodeNativeChatIndex } from './service-index-codec'
+import { take } from './service-scope'
+
+// Drives the released command line tools against a model on this machine. It is
+// not part of `npm test`: point XINGMANG_REAL_TOOLS at a folder in which the
+// recommended versions are installed, and run it as an ordinary user:
+//   npm i -g --prefix /tmp/tools @openai/codex@… @anthropic-ai/claude-code@…
+//   cp "$(which node)" /tmp/tools/bin/    # or an older tool next to node is found first
+//   XINGMANG_REAL_TOOLS=/tmp/tools npx vitest run electron/native-chat/real-tools.test.ts
+const tools = process.env.XINGMANG_REAL_TOOLS
+const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+const cleanups: (() => Promise<void> | void)[] = []
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
+
+type Provider = 'codex' | 'claude'
+type Reply = { text?: string; command?: string; patch?: string; write?: string; status?: number; hang?: boolean; cut?: boolean }
+
+function frames(provider: Provider, turn: number, reply: Reply): string[] {
+  const sse = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+  const id = `call_${turn}`
+  if (provider === 'claude') {
+    const useTool = reply.command ?? reply.write
+    const input = reply.command ? { command: reply.command, description: '看一眼' } : { file_path: path.join(process.env.HOME!, 'project', reply.write ?? ''), content: 'hello\n' }
+    return [
+      sse('message_start', { message: { id: `msg_${turn}`, type: 'message', role: 'assistant', model: 'claude-sonnet-5-6', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
+      ...(reply.text ? [
+        sse('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+        ...[...reply.text].map(text => sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text } })),
+        sse('content_block_stop', { index: 0 }),
+      ] : []),
+      ...(useTool ? [
+        sse('content_block_start', { index: 1, content_block: { type: 'tool_use', id, name: reply.command ? 'Bash' : 'Write', input: {} } }),
+        sse('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }),
+        sse('content_block_stop', { index: 1 }),
+      ] : []),
+      sse('message_delta', { delta: { stop_reason: useTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } }),
+      sse('message_stop', {}),
+    ]
+  }
+  const message = { id: `msg_${turn}`, type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply.text, annotations: [] }] }
+  const call = reply.command
+    ? { id: `fc_${turn}`, type: 'function_call', call_id: id, name: 'exec_command', arguments: JSON.stringify({ cmd: reply.command, sandbox_permissions: 'require_escalated', justification: '看一眼' }) }
+    : reply.patch ? { id: `ct_${turn}`, type: 'custom_tool_call', call_id: id, name: 'apply_patch', input: reply.patch } : null
+  return [
+    sse('response.created', { response: { id: `resp_${turn}` } }),
+    ...(reply.text ? [
+      sse('response.output_item.added', { output_index: 0, item: { ...message, content: [] } }),
+      ...[...reply.text].map(delta => sse('response.output_text.delta', { item_id: message.id, output_index: 0, content_index: 0, delta })),
+      sse('response.output_item.done', { output_index: 0, item: message }),
+    ] : []),
+    ...(call ? [sse('response.output_item.done', { output_index: 1, item: call })] : []),
+    sse('response.completed', { response: { id: `resp_${turn}`, usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } }),
+  ]
+}
+
+async function start(provider: Provider, replies: Reply[]) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-real-')))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }))
+  const home = path.join(root, 'home')
+  // Where customers keep theirs: below the home directory, which gets shortened in logs.
+  const project = path.join(home, 'project')
+  fs.mkdirSync(project, { recursive: true })
+  fs.writeFileSync(path.join(project, 'notes.txt'), 'one\n')
+  for (const key of ['HOME', 'USERPROFILE']) vi.stubEnv(key, home)
+  vi.stubEnv('PATH', [path.join(tools!, 'bin'), '/usr/bin', '/bin'].join(path.delimiter))
+  for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY']) vi.stubEnv(key, undefined)
+  cleanups.push(() => { vi.unstubAllEnvs() })
+
+  const requests: string[] = []
+  const site = http.createServer((request, response) => {
+    let body = ''
+    request.on('data', chunk => { body += chunk })
+    request.on('end', () => {
+      requests.push(request.url + ' ' + body)
+      const reply = replies.shift() ?? { text: '没有更多回答' }
+      if (reply.cut) { response.destroy(); return }
+      if (reply.status) {
+        response.writeHead(reply.status, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: { message: '用户额度不足', code: 'insufficient_user_quota', type: 'new_api_error' } }))
+        return
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      const all = frames(provider, requests.length, reply)
+      if (reply.hang) all.slice(0, -3).forEach(frame => response.write(frame))
+      else response.end(all.join(''))
+    })
+  })
+  await new Promise<void>(resolve => site.listen(0, '127.0.0.1', resolve))
+  cleanups.push(() => { site.closeAllConnections(); site.close() })
+  const { port } = site.address() as { port: number }
+
+  const model = provider === 'codex' ? DEFAULT_CODEX_MODEL : 'claude-sonnet-5-5'
+  const group = provider === 'codex' ? 'GPT' : 'Claude-MAX'
+  const models = [model]
+  const chat = createNativeChatService({
+    currentLease: () => lease, chooseFolder: async () => project, userDataPath: path.join(root, 'data'),
+    accountService: {
+      getActiveSiteId: () => 'solov', listUsableGroups: async () => [{ name: group }], listGroupModels: async () => models,
+    } as never,
+    coordinator: { resolveCredential: async () => ({ userId: lease.userId, group, apiKey: 'sk-local-fixture-only', models }) as never },
+    codexhostHost: { subscribe: () => () => {} } as unknown as CodexhostHost,
+    routes: { lines: () => ({ solov: { line: 'primary', settled: true }, 'solov-api': { line: 'primary', settled: true } }) } as never,
+    windowsExecutionMode: 'same-user',
+    // Everything meant for the site stays on this machine.
+    fetchImpl: (url, init) => {
+      const target = new URL(String(url))
+      return fetch(`http://127.0.0.1:${port}${target.pathname}${target.search}`, init)
+    },
+  })
+  cleanups.push(() => chat.dispose())
+  const events: ChatDomainEvent[] = []
+  chat.subscribe(event => events.push(event))
+  const options = take(await chat.getProviderOptions({ providerId: provider }))
+  const folder = take(await chat.selectProjectFolder()).folder!
+  async function create(permissionMode: 'ask' | 'accept-edits' = 'ask') {
+    return take(await chat.createConversation({ providerId: provider, permissionMode, projectFolderId: folder.folderId })).conversationId
+  }
+  let count = 0
+  function send(conversationId: string, text = '你好') {
+    return chat.submitTurn({ conversationId, clientRequestId: `send-${++count}`, text }, 'home')
+  }
+  async function until(check: () => boolean | Promise<boolean>) {
+    await vi.waitFor(async () => { if (!await check()) throw new Error(JSON.stringify(events.slice(-4))) }, { timeout: 20_000, interval: 2 })
+  }
+  async function idle() { await until(() => chat.getActiveTurnCount() === 0) }
+  async function answer(conversationId: string, decision: 'allow-once' | 'deny') {
+    await until(async () => !!take(await chat.getConversation({ conversationId })).pendingRequest)
+    const request = take(await chat.getConversation({ conversationId })).pendingRequest!
+    const result = await chat.respondInteractiveRequest({ kind: 'permission', conversationId, requestId: request.requestId, decision })
+    return { request, result }
+  }
+  async function shown(conversationId: string) {
+    return take(await chat.getConversation({ conversationId })).messages.map(({ role, content }) => [role, content])
+  }
+  function saved() {
+    const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
+    return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations[0]
+  }
+  return { chat, options, project, saved, requests, events, create, send, idle, answer, shown, until }
+}
+
+describe.runIf(tools)('released tools against a model on this machine', () => {
+  for (const provider of ['codex', 'claude'] as const) {
+    describe(provider, { timeout: 180_000 }, () => {
+      it('answers, uses a tool after a yes, and continues in the same conversation', async () => {
+        const f = await start(provider, [
+          { text: '我看一下文件s', command: 'echo hi > made.txt' }, { text: '看完了sk' }, { text: '第二句s' },
+        ])
+        const id = await f.create()
+        expect(await f.send(id)).toMatchObject({ outcome: 'accepted' })
+        const { request, result } = await f.answer(id, 'allow-once')
+        await f.idle()
+        expect(request).toMatchObject({ kind: 'permission', approval: { kind: 'command', complete: true, aiPurpose: '看一眼' } })
+        expect(result.ok).toBe(true)
+        expect(f.events.some(event => event.type === 'tool-activity' && event.message.activity?.awaitingApproval)).toBe(true)
+        expect(fs.readFileSync(path.join(f.project, 'made.txt'), 'utf8')).toBe('hi\n')
+        expect(await f.send(id)).toMatchObject({ outcome: 'accepted' })
+        await f.idle()
+        const messages = await f.shown(id)
+        expect(messages.filter(([role]) => role === 'assistant').map(([, content]) => content)).toEqual(['我看一下文件s', '看完了sk', '第二句s'])
+        expect(f.requests).toHaveLength(3)
+        expect(f.requests[2]).toContain('我看一下文件s')
+      })
+
+      it('names the files before changing them', async () => {
+        const f = await start(provider, [
+          { text: '写一个', patch: '*** Begin Patch\n*** Add File: made.txt\n+hello\n*** End Patch\n', write: 'made.txt' }, { text: '写好了' },
+        ])
+        const id = await f.create()
+        await f.send(id)
+        // Codex writes inside the project by itself in this mode, and only asks for the rest.
+        if (provider === 'claude') {
+          const { request } = await f.answer(id, 'allow-once')
+          expect(request).toMatchObject({ kind: 'permission', approval: { complete: true, files: [{ displayName: 'made.txt' }] } })
+        }
+        await f.idle()
+        expect(fs.readFileSync(path.join(f.project, 'made.txt'), 'utf8')).toBe('hello\n')
+      })
+
+      it.runIf(provider === 'codex')('names a file that Codex may only change after a yes', async () => {
+        const f = await start(provider, [{ text: '改一个', patch: '*** Begin Patch\n*** Add File: .codex/made.txt\n+hello\n*** End Patch\n' }, { text: '改好了' }])
+        fs.mkdirSync(path.join(f.project, '.codex'))
+        const id = await f.create()
+        await f.send(id)
+        const { request, result } = await f.answer(id, 'allow-once')
+        expect(request).toMatchObject({ kind: 'permission', approval: { complete: true, files: [{ displayName: expect.stringContaining('made.txt') }] } })
+        expect(result.ok).toBe(true)
+        await f.idle()
+        expect(fs.readFileSync(path.join(f.project, '.codex', 'made.txt'), 'utf8')).toBe('hello\n')
+      })
+
+      it('stops, and asks nothing more of the site', async () => {
+        const f = await start(provider, [{ text: '说到一半', hang: true }])
+        const id = await f.create()
+        await f.send(id)
+        await f.until(() => f.events.some(event => event.type === 'message-delta'))
+        take(await f.chat.stopTurn({ conversationId: id }))
+        await new Promise(resolve => setTimeout(resolve, 3000))
+        expect(f.requests).toHaveLength(1)
+        expect(f.events.filter(event => event.type === 'turn-stopped')).toHaveLength(1)
+      })
+
+      it('starts over after the very first message was stopped before it left', async () => {
+        const f = await start(provider, [{ text: '新的回答' }])
+        const id = await f.create()
+        const first = f.send(id)
+        await f.until(() => f.saved()?.nativeSessionId != null)
+        await f.chat.stopTurn({ conversationId: id })
+        expect(await first).toMatchObject({ outcome: 'not-sent' })
+        await f.idle()
+        expect(f.saved()?.nativeSessionId).toBeNull()
+        expect(await f.send(id)).toMatchObject({ outcome: 'accepted' })
+        await f.idle()
+        expect((await f.shown(id)).at(-1)).toEqual(['assistant', '新的回答'])
+        expect(f.requests).toHaveLength(1)
+      })
+
+      it.each([
+        ['a lost connection', { cut: true }, 'network-disconnected'], ['an empty balance', { status: 403 }, 'insufficient-balance'],
+      ] as const)('reports %s once and does not try again', async (_name, reply, stopReason) => {
+        const f = await start(provider, [reply])
+        const id = await f.create()
+        await f.send(id)
+        await f.idle()
+        await new Promise(resolve => setTimeout(resolve, 3000))
+        expect(f.requests).toHaveLength(1)
+        expect(f.events.filter(event => event.type === 'turn-failed')).toMatchObject([{ stopReason, hasProgress: false }])
+      })
+    })
+  }
+})

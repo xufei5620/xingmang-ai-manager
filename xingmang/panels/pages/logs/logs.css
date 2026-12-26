@@ -1,0 +1,31 @@
+/* 运行日志 */
+.logs-search { width: 220px; height: 36px; padding: 0 4px 0 12px; border-radius: 10px; display: flex; align-items: center; gap: 9px; background: var(--card); color: var(--ink-3); box-shadow: 0 0 0 1px var(--line-2); }
+.logs-search:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.logs-search > input { flex: 1; height: 100%; color: var(--ink); }
+.logs-search > .xm-icon-button { width: 28px; height: 28px; border-radius: 8px; color: var(--ink-3); }
+@container xm-main (max-width: 799px) { .page-header > .logs-search { flex: 0 1 220px; } }
+
+.logs-filters { position: absolute; left: 24px; right: 24px; top: 72px; display: flex; align-items: center; gap: 10px; }
+.logs-source-button { height: 36px; padding: 0 13px; border-radius: 11px; background: var(--fill); display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; white-space: nowrap; transition: .14s; }
+.logs-source-button:hover { background: var(--fill-2); }
+.logs-source-button > svg { color: var(--ink-2); }
+
+.logs-card { position: absolute; left: 24px; right: 24px; top: 124px; bottom: 24px; overflow: hidden; }
+/* 滚动层自己要有底色，不然浏览器不敢用细腻的字形，字会发虚 */
+.logs-card .xm-scroll-view { background: var(--card); border-radius: inherit; }
+.logs-empty { height: 380px; display: grid; place-items: center; }
+.logs-list { list-style: none; padding: 0; }
+.logs-list > li + li { border-top: 1px solid var(--line); }
+.logs-line { width: 100%; height: 48px; padding: 0 18px; display: flex; align-items: center; gap: 14px; }
+.logs-line:is(button):hover { background: var(--fill); }
+.logs-line:is(button):focus-visible { outline-offset: -2px; }
+.logs-line > time { width: 46px; flex: none; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.logs-level { flex: none; color: var(--ink-3); }
+.logs-level.error { color: var(--danger); }
+.logs-level.warning { color: var(--gold); }
+.logs-source { width: 92px; flex: none; color: var(--ink-3); font-size: 14px; }
+.logs-message { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.logs-chevron { color: var(--ink-3); transition: transform .16s; }
+.logs-line[aria-expanded='true'] > .logs-chevron { transform: rotate(180deg); }
+.logs-detail { display: flex; align-items: flex-end; gap: 12px; padding: 2px 18px 16px 131px; }
+.logs-detail > pre { flex: 1; padding: 12px 16px; border-radius: 12px; background: var(--fill); color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

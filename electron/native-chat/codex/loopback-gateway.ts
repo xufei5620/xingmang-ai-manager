@@ -803,7 +803,8 @@ export async function startCodexLoopbackGateway(
             const msg = redactSecret(detailParts.join(': '), targetApiKey)
             setErrorForRequest({
               statusCode: 502,
-              code: rawCode ?? 'NETWORK_ERROR',
+              code: 'NETWORK_ERROR',
+              ...(rawCode ? { kind: rawCode } : {}),
               message: msg || 'Upstream request failed',
             })
           }

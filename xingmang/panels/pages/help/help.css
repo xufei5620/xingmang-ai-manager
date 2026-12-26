@@ -1,0 +1,101 @@
+/* 帮助与客服。主面板 1196 宽时跟界面稿一致，别的宽度按比例排 */
+.help-hero { position: absolute; left: 0; right: 0; top: 0; height: 300px; background-size: auto, max(1300px, 108.7cqi) auto; background-position: 0 0, 50% 32%; mask: linear-gradient(#000 46%, #0000 90%); }
+.xm-app[data-theme='dark'] .help-hero { filter: brightness(.48) saturate(.72) contrast(1.05); }
+.help-back { position: absolute; left: 16px; top: 15px; z-index: 1; }
+/* 返回按钮压在大图上，垫一层底 */
+.help-back > .xm-back { height: 36px; padding: 0 13px 0 8px; border-radius: 11px; background: #ffffffeb; color: #22375a; box-shadow: 0 4px 14px #0c1a3324; }
+.help-back > .xm-back:hover { background: #fff; }
+.xm-app[data-theme='dark'] .help-back > .xm-back { background: #16243de6; color: #e4ecf8; }
+.xm-app[data-theme='dark'] .help-back > .xm-back:hover { background: #1d3050; }
+.help-title { position: absolute; left: 0; right: 0; top: 40px; text-align: center; font-size: 36px; letter-spacing: 1px; color: #fff; text-shadow: 0 2px 26px #0a2a6659; pointer-events: none; }
+.xm-app[data-theme='dark'] .help-title { text-shadow: 0 2px 24px #0a1430; }
+.help-search { position: absolute; left: 50%; top: 108px; width: min(640px, 100% - 48px); height: 60px; transform: translateX(-50%); z-index: 1; border-radius: 18px; padding: 0 10px 0 20px; display: flex; align-items: center; gap: 13px; background: var(--card); color: var(--ink-3); box-shadow: 0 0 0 1px var(--line), 0 14px 40px #0b2a5e38; }
+.help-search:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.help-search > input { flex: 1; height: 100%; font-size: 16px; color: var(--ink); }
+.help-search > .xm-icon-button { color: var(--ink-3); }
+
+.help-content { position: relative; display: flex; flex-direction: column; padding: 204px 24px 30px; }
+.help-cards { display: grid; grid-template-columns: 300fr 336fr 484fr; gap: 14px; }
+.help-card { height: 180px; padding: 18px 20px; display: flex; flex-direction: column; }
+.xm-app .help-card h2 { display: flex; align-items: center; gap: 12px; font-size: 17px; line-height: 1.5; }
+.help-card-icon { width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; background: var(--selected); color: var(--blue); flex: none; }
+.help-card > p { margin-top: 12px; font-size: 20px; font-weight: 600; }
+.help-card > p.warning { color: var(--gold); }
+.help-card > p.good { color: var(--success); }
+.help-card > p.plain { color: var(--ink-2); }
+.help-card > .xm-button { margin-top: auto; height: 38px; }
+.help-card > ul { list-style: none; padding: 0; margin: 15px 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 9px 14px; font-size: 14px; }
+.help-card li { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.help-card li > i { width: 8px; height: 8px; border-radius: 50%; background: #2f9d72; flex: none; }
+.help-card li > i.slow { background: #d39a2c; }
+.help-card li > i.maintenance { background: #cf5a4e; }
+.help-card li > em { font-style: normal; font-size: 12px; color: var(--ink-3); }
+.help-card > small { font-size: 14px; color: var(--ink-3); }
+.help-services-state { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 14px; color: var(--ink-2); }
+.help-card.contact { flex-direction: row; gap: 16px; }
+.help-card.contact > div:first-child { flex: 1; display: flex; flex-direction: column; }
+.help-contact-actions { display: flex; gap: 8px; margin-top: auto; }
+.help-qr { display: flex; flex-direction: column; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-3); flex: none; }
+/* 二维码在深色里也要白底黑码，不然扫不出来 */
+.help-qr > img { width: 120px; height: 120px; padding: 8px; border-radius: 14px; background: #fff; box-shadow: 0 0 0 1px #14284a1a; }
+
+.help-results { margin-top: 26px; }
+.help-local-issue { display: flex; align-items: center; gap: 14px; padding: 14px 18px 14px 14px; background: var(--gold-fill); box-shadow: 0 0 0 1px var(--gold-line); }
+.help-local-issue > div { flex: 1; line-height: 1.4; }
+.help-local-issue small { display: block; font-size: 13px; color: var(--gold); }
+.help-local-issue b { font-size: 16px; }
+.help-local-icon { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; background: color-mix(in srgb, var(--card) 60%, transparent); color: var(--gold); flex: none; }
+.help-local-issue.fixed { background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
+.help-local-issue.fixed > .help-local-icon { background: var(--fill); color: var(--success); }
+.help-results-heading { display: flex; align-items: center; justify-content: space-between; height: 36px; margin-bottom: 10px; }
+.help-results-heading.after-issue { margin-top: 22px; }
+.help-articles { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.help-articles button { width: 100%; height: 58px; padding: 0 16px 0 12px; border-radius: 15px; display: flex; align-items: center; gap: 13px; transition: .14s; }
+.help-articles button:hover { box-shadow: 0 0 0 1px var(--line-2), 0 6px 18px #12294d14; }
+.help-articles b { flex: 1; font-size: 15px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.help-articles button > svg { color: var(--ink-3); }
+.help-article-icon { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--fill); color: var(--ink-2); flex: none; }
+.help-nothing { height: 250px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; }
+.help-nothing > b { font-size: 16px; margin-top: 8px; }
+.help-nothing > .xm-button { margin-top: 12px; }
+.help-links { margin-top: 22px; }
+.help-links > span { display: flex; align-items: center; gap: 4px; }
+.help-links .page-rule { margin-right: 3px; }
+
+/* 三张卡片挤在一行会把客服按钮顶出去，窄了就把客服那张放到下一行 */
+@container xm-main (max-width: 1119px) {
+  .help-cards { grid-template-columns: 1fr 1fr; }
+  .help-card.contact { grid-column: 1 / -1; }
+}
+/* 窗口矮的时候，搜到的结果会落在三张卡片下面看不见，像是没反应，所以挪到上面来 */
+@container xm-main (max-height: 720px) {
+  .help-content.searching > .help-results { order: -1; margin: 0 0 26px; }
+}
+@container xm-main (min-width: 1500px) { .help-articles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+/* 一篇步骤 */
+.help-siblings { position: absolute; left: 14px; top: 72px; bottom: 20px; width: 270px; }
+.help-siblings-title { padding: 4px 11px 6px; font-size: 13px; color: var(--ink-3); }
+.help-siblings button { width: 100%; height: 40px; margin-bottom: 2px; padding: 0 11px; border-radius: 11px; display: flex; align-items: center; font-size: 14px; transition: background .14s; }
+.help-siblings button:hover { background: var(--hover-soft); }
+.help-siblings button:focus-visible { outline-offset: -2px; }
+.help-siblings button.current { background: var(--nav-selected); font-weight: 600; }
+.help-siblings button > span { overflow: hidden; text-overflow: ellipsis; }
+.help-article { position: absolute; left: 300px; right: 0; top: 64px; bottom: 0; }
+.help-article article { max-width: 734px; padding: 14px 40px 40px 34px; }
+.help-article h1 { font-size: 28px; }
+.help-article .help-local-issue { margin-top: 22px; }
+.help-article-missing { height: 100%; display: grid; place-items: center; }
+.help-steps { list-style: none; padding: 0; margin: 26px 0 0; }
+.help-steps > li { position: relative; display: flex; gap: 16px; padding-bottom: 24px; }
+.help-steps > li:not(:last-child)::before { content: ''; position: absolute; left: 14.5px; top: 36px; bottom: 4px; width: 1px; background: var(--line-2); }
+.help-steps i { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-style: normal; font-size: 14px; font-weight: 600; background: var(--selected); color: var(--blue); flex: none; }
+.help-steps p { padding-top: 1px; font-size: 16px; line-height: 1.7; }
+.help-steps .xm-button { margin-top: 10px; }
+.help-feedback { display: flex; align-items: center; gap: 8px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--ink-2); }
+.help-feedback > span:first-child { flex: 1; }
+.help-thanks { display: flex; align-items: center; gap: 8px; color: var(--success); }
+@container xm-main (max-width: 959px) {
+  .help-siblings { width: 226px; }
+  .help-article { left: 248px; }
+}
