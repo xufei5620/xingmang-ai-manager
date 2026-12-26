@@ -1,0 +1,200 @@
+.conversation { position: absolute; inset: 0; container: conversation / size; }
+.conversation > .xm-page-header > .xm-icon-button + .xm-icon-button { margin-left: 0; }
+
+.conversation-column { position: absolute; top: 64px; bottom: 20px; left: 50%; width: min(800px, 100% - 32px); translate: -50% 0; display: flex; flex-direction: column; }
+/* 滚动区两边各让出一点，提示框的描边和表格的阴影才不会被裁掉 */
+.conversation-view { position: relative; flex: 1; min-height: 0; margin: 0 -8px 0 0; }
+.conversation-view .xm-scroll-view > div, .conversation-transcript { min-height: 100%; }
+.conversation-view .xm-scroll-view > div { display: flex; flex-direction: column; }
+.conversation-transcript { flex: 1; display: flex; flex-direction: column; gap: 24px; padding: 22px 10px 24px 4px; }
+.conversation-turn { display: flex; flex-direction: column; gap: 24px; }
+.conversation-turn > * { flex: none; }
+
+.conversation-floating { position: relative; height: 0; z-index: 4; display: flex; justify-content: center; flex: none; }
+.conversation-floating > button { position: absolute; bottom: 12px; display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 15px 0 12px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); font-size: 14px; font-weight: 500; white-space: nowrap; animation: xm-rise .16s ease-out; }
+.conversation-floating > button:hover { background: var(--fill); }
+.conversation-floating i { width: 7px; height: 7px; border-radius: 50%; background: #2f6fce; margin-left: 2px; }
+
+/* 客户说的话 */
+.conversation-user { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
+.conversation-user-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; max-width: 100%; }
+.conversation-user-files > span { display: inline-flex; align-items: center; gap: 7px; height: 32px; max-width: 260px; padding: 0 11px 0 10px; border-radius: 9px; background: var(--fill); font-size: 13px; font-weight: 500; }
+.conversation-user-files span > span { overflow: hidden; text-overflow: ellipsis; }
+.conversation-user-files svg { color: var(--ink-2); }
+.conversation-user-message { max-width: 70%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.conversation-user-text { background: var(--selected); border-radius: 16px 16px 5px 16px; padding: 10px 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.conversation-user-text.collapsed { max-height: 219px; overflow: hidden; mask: linear-gradient(#000 62%, transparent); }
+.conversation-user .xm-button { height: 30px; padding: 0 9px; font-size: 13.5px; gap: 4px; }
+.conversation-unsent { display: flex; align-items: center; gap: 6px; margin-top: -2px; font-size: 13.5px; color: var(--danger); }
+
+/* 回答 */
+.conversation-assistant { display: flex; align-items: flex-start; gap: 12px; }
+.conversation-reply { flex: 1; display: flex; flex-direction: column; gap: 12px; padding-top: 4px; }
+.conversation-reply > * { flex: none; }
+.conversation-reply-footer { display: flex; align-items: center; gap: 4px; margin: -4px 0 0 -8px; color: var(--ink-3); font-size: 13px; }
+.conversation-reply-footer .xm-icon-button { width: 32px; height: 32px; color: var(--ink-3); }
+.conversation-reply-footer time:first-child { margin-left: 8px; }
+.conversation-stopped { display: flex; align-items: center; gap: 12px; }
+.conversation-stopped > span { color: var(--ink-3); }
+
+.conversation-shimmer { align-self: flex-start; font-weight: 500; background: linear-gradient(90deg, var(--ink-3) 35%, var(--ink) 50%, var(--ink-3) 65%) 0 0 / 260% 100%; background-clip: text; color: transparent; animation: xm-shimmer 1.9s linear infinite; }
+.conversation-spin { color: var(--blue); animation: xm-spin 1.1s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .conversation-shimmer { background: none; color: var(--ink-2); }
+}
+
+/* 一步一行，点开看细节 */
+.conversation-step { display: flex; flex-direction: column; align-items: flex-start; margin: -3px 0; }
+.conversation-step-row { display: flex; align-items: center; gap: 10px; height: 32px; max-width: calc(100% + 9px); color: var(--ink-2); font-size: 14px; border-radius: 9px; padding: 0 9px; margin-left: -9px; }
+.conversation-step-row > .xm-nowrap:first-of-type { overflow: hidden; text-overflow: ellipsis; }
+.conversation-step-row svg:not(.conversation-spin) { color: var(--ink-3); }
+.conversation-step-row .conversation-shimmer { align-self: center; }
+button.conversation-step-row:hover { background: var(--fill); color: var(--ink); }
+.conversation-step-row.waiting { align-self: flex-start; height: 30px; color: var(--gold); }
+.conversation-step-row.waiting svg { color: var(--gold); }
+.conversation-step-details { align-self: stretch; margin: 4px 0 6px 7px; padding: 2px 0 2px 18px; border-left: 1.5px solid var(--line-2); font-size: 14px; display: flex; flex-direction: column; gap: 8px; }
+.conversation-process { display: flex; flex-direction: column; gap: 12px; margin: -6px 0 2px 7px; padding: 2px 0 2px 18px; border-left: 1.5px solid var(--line-2); }
+.conversation-step-file { display: flex; align-items: center; gap: 9px; line-height: 22px; color: var(--ink-2); }
+.conversation-step-file > span { overflow-wrap: anywhere; }
+.conversation-step-file svg:not(.conversation-spin) { color: var(--ink-3); }
+.conversation-step-file.subagent > span { flex: 0 1 220px; }
+.conversation-step-file small { font-size: 14px; color: var(--ink-3); white-space: nowrap; }
+.conversation-step-file.waiting :is(small, svg) { color: var(--gold); }
+.conversation-thinking { color: var(--ink-2); line-height: 1.7; display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.conversation-command, .conversation-output { font: 13px/1.7 var(--font-mono); font-variant-ligatures: none; padding: 9px 13px; border-radius: 10px; white-space: pre; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.conversation-command { background: var(--fill); overflow: auto hidden; }
+.conversation-output { max-height: 172px; overflow: auto; margin-top: -4px; color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line-2); }
+.conversation-output > span { color: var(--ink-3); }
+.conversation :is(.conversation-command, .conversation-output, .conversation-diff, .conversation-prompt-command, .conversation-prompt-files):focus-visible { outline: 2px solid #4a86d8; outline-offset: -2px; }
+
+/* 改了哪些文件 */
+.conversation-files { border-radius: 14px; box-shadow: 0 0 0 1px var(--line-2); background: var(--card); overflow: hidden; }
+.conversation-files-title { display: flex; align-items: center; height: 46px; padding: 0 6px 0 16px; }
+.conversation-files-title b { flex: 1; }
+.conversation-files-title .xm-button { height: 34px; }
+.conversation-file { display: flex; align-items: center; gap: 11px; width: 100%; height: 42px; padding: 0 14px 0 16px; border-top: 1px solid var(--line); font-size: 14.5px; }
+button.conversation-file:hover { background: var(--fill); }
+.conversation button.conversation-file:focus-visible { outline-offset: -2px; border-radius: 9px; }
+.conversation-file > svg { color: var(--ink-3); }
+.conversation-file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.conversation-file.deleted .conversation-file-name { color: var(--ink-3); text-decoration: line-through; }
+.conversation-file-lines { display: flex; gap: 8px; }
+.conversation-file-lines i, .conversation-diff i { font-style: normal; }
+.conversation-file-lines .added { color: var(--success); }
+.conversation-file-lines .removed { color: var(--danger); }
+.conversation-file-kind { width: 46px; text-align: right; font-size: 13px; color: var(--ink-2); flex: none; }
+.conversation-file-kind.added { color: var(--success); }
+.conversation-file-kind.deleted { color: var(--danger); }
+.conversation-file-size { flex: none; }
+.conversation-file-gap { width: 16px; }
+.conversation-file.more { justify-content: center; gap: 6px; font-size: 14px; color: var(--ink-2); }
+.conversation-file.note { font-size: 13.5px; color: var(--ink-3); }
+.conversation-diff { border-top: 1px solid var(--line); font: 13px/24px var(--font-mono); font-variant-ligatures: none; padding: 6px 0; max-height: 252px; overflow: auto; background: var(--fill); overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.conversation-diff > div { width: max-content; min-width: 100%; }
+.conversation-diff > div > div { white-space: pre; padding-right: 16px; }
+.conversation-diff i { display: inline-block; width: 46px; padding-right: 10px; text-align: right; color: var(--ink-3); user-select: none; }
+.conversation-diff u { display: inline-block; width: 20px; text-decoration: none; user-select: none; }
+.conversation-diff .added { background: color-mix(in srgb, var(--success) 12%, transparent); }
+.conversation-diff .removed { background: color-mix(in srgb, var(--danger) 11%, transparent); }
+.conversation-diff .added u { color: var(--success); }
+.conversation-diff .removed u { color: var(--danger); }
+.conversation-diff .gap { padding-left: 46px; color: var(--ink-3); }
+.conversation-diff-note { border-top: 1px solid var(--line); padding: 10px 16px; font-size: 13.5px; color: var(--ink-3); background: var(--fill); }
+
+/* 停下来的原因 */
+.conversation-notice { border-radius: 16px; padding: 15px 16px; background: color-mix(in srgb, var(--danger) 6%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 24%, transparent); animation: xm-rise .2s ease-out; }
+.conversation-notice-title { display: flex; align-items: center; gap: 12px; }
+.conversation-notice-title.with-detail { align-items: flex-start; }
+.conversation-notice-title > svg { color: var(--danger); margin-top: 1px; }
+.conversation-notice b { display: block; font-size: 16px; line-height: 1.4; }
+.conversation-notice .xm-spacer > span { display: block; font-size: 14px; color: var(--ink-2); }
+.conversation-notice-actions { display: flex; gap: 8px; margin: 14px 0 0 33px; }
+.conversation-notice.warning { background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); }
+.conversation-notice.warning .conversation-notice-title > svg { color: var(--gold); }
+.conversation-notice.success { background: color-mix(in srgb, var(--success) 8%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--success) 28%, transparent); }
+.conversation-notice.success .conversation-notice-title > svg { color: var(--success); }
+.conversation-notice.busy { background: var(--fill); box-shadow: inset 0 0 0 1px var(--line-2); }
+.conversation-notice.busy .conversation-notice-title > svg { color: var(--blue); }
+.conversation-notice-track { height: 6px; border-radius: 9px; background: var(--track); margin: 12px 0 2px 33px; overflow: hidden; }
+.conversation-notice-track i { display: block; height: 6px; border-radius: 9px; background: #4a86d8; transition: width .2s; }
+
+/* 读旧对话 */
+.conversation-earlier { align-self: center; display: flex; align-items: center; gap: 9px; height: 32px; font-size: 14px; color: var(--ink-3); flex: none; }
+.conversation-earlier .xm-button { height: 32px; }
+/* 读得快就不显示，免得一闪 */
+.conversation-skeleton { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; animation: xm-fade .15s .3s backwards; }
+.conversation-skeleton i { height: 16px; border-radius: 8px; background: linear-gradient(90deg, var(--fill-2) 30%, var(--fill) 50%, var(--fill-2) 70%) 0 0 / 300% 100%; animation: xm-shimmer 1.9s linear infinite; }
+.conversation-skeleton i:nth-child(1) { width: 46%; }
+.conversation-skeleton i:nth-child(2) { width: 82%; }
+.conversation-skeleton i:nth-child(3) { width: 90%; }
+.conversation-skeleton i:nth-child(4) { width: 58%; }
+.conversation-skeleton i:nth-child(5) { width: 34%; }
+.conversation-skeleton i:nth-child(6) { width: 76%; }
+.conversation-skeleton i:nth-child(7) { width: 64%; }
+.conversation-skeleton .bubble { align-self: flex-end; height: 44px; border-radius: 16px; }
+.conversation-skeleton .second { margin-top: 18px; }
+.conversation-unreadable { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--ink-3); }
+.conversation-unreadable b { color: var(--ink); font-size: 17px; margin: 6px 0 12px; }
+
+/* 输入框 */
+.conversation-composer { position: relative; flex: none; background: var(--card); border-radius: 20px; padding: 13px 10px 10px 18px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); }
+.conversation-composer:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.conversation-composer button:focus-visible { outline-offset: 1px; }
+.conversation-composer > textarea { display: block; width: 100%; min-height: 34px; max-height: min(190px, 30cqb); padding: 6.5px 8px 5px 0; resize: none; field-sizing: content; font-size: 15px; line-height: 22.5px; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.conversation-composer .composer-attachments { margin: 0 0 8px; padding: 0; }
+.conversation-composer .composer-notice { margin: 4px 0 2px; padding: 0; }
+.conversation-composer-toolbar { display: flex; align-items: center; gap: 4px; margin: 8px 0 0 -10px; }
+.conversation-composer .composer-model-bar { background: none; }
+.conversation-composer .composer-model-bar button { padding: 0 8px; color: var(--ink-2); }
+.conversation-composer .composer-model-bar .model { flex: 0 1 auto; }
+.conversation-composer .composer-model-bar button:is(:hover, [aria-expanded='true']) { background: var(--fill); }
+.conversation-composer .composer-send { margin-left: 3px; }
+.conversation-usage .composer-context-title .xm-number { font-weight: 500; }
+.conversation-stop-mark { display: block; width: 12px; height: 12px; border-radius: 3px; background: currentColor; }
+
+/* 等客户决定：装在输入框的位置 */
+.conversation-prompt { flex: none; background: var(--card); border-radius: 20px; padding: 16px 16px 12px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); outline: 0; animation: xm-rise .18s ease-out; }
+.conversation-prompt:focus-visible { outline: 0; }
+.conversation-prompt-owner { display: flex; align-items: center; gap: 9px; padding: 0 8px 10px; font-size: 14px; color: var(--ink-2); }
+.conversation-prompt-owner > span:first-child { width: 26px; height: 26px; border-radius: 8px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), var(--shadow-card); display: grid; place-items: center; flex: none; }
+.conversation-prompt-owner .xm-spacer { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conversation-prompt-owner b { color: var(--ink); margin-right: 8px; }
+.conversation-prompt-owner small { font-size: 14px; color: var(--ink-3); }
+.conversation-prompt-title { display: flex; align-items: center; gap: 12px; padding: 0 0 10px 8px; }
+.conversation-prompt-title b { display: block; font-size: 16px; line-height: 1.45; overflow-wrap: anywhere; }
+.conversation-prompt-title .xm-spacer > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; color: var(--ink-2); }
+.conversation-prompt-title .xm-spacer > span i { font-style: normal; color: var(--ink-3); }
+.conversation-prompt-title .xm-spacer > span.incomplete { color: var(--gold); }
+.conversation-prompt-icon { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; flex: none; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); color: var(--gold); }
+.conversation-prompt.danger .conversation-prompt-icon { background: color-mix(in srgb, var(--danger) 8%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 28%, transparent); color: var(--danger); }
+.conversation-prompt-folder { display: flex; align-items: center; gap: 7px; height: 30px; max-width: 220px; padding: 0 10px; border-radius: 9px; font-size: 13.5px; color: var(--ink-2); align-self: flex-start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.conversation-prompt-folder:hover { background: var(--fill); }
+.conversation-prompt-tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 8px 9px; }
+.conversation-prompt-tags span { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 8px; font-size: 13px; color: var(--ink-2); background: var(--fill-2); }
+.conversation-prompt-tags .warning { color: var(--gold); background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); }
+.conversation-prompt-files { margin: 2px 8px 0; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line-2); max-height: min(300px, 40cqb); overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.conversation-prompt-files .conversation-file { height: 40px; }
+.conversation-prompt-files > .conversation-file:first-child { border-top: 0; }
+.conversation-prompt-command { font: 13px/1.7 var(--font-mono); font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; overflow: hidden auto; max-height: min(132px, 26cqb); margin: 2px 8px 0; padding: 10px 14px; border-radius: 10px; background: var(--fill); scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.conversation-prompt-files + .conversation-prompt-command { margin-top: 10px; }
+.conversation-prompt-command.incomplete { border-bottom-left-radius: 0; border-bottom-right-radius: 0; mask: linear-gradient(#000 55%, #0004); }
+.conversation-prompt-actions { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+.conversation-prompt-actions > .xm-spacer ~ .xm-button { min-width: 88px; }
+.conversation-prompt-actions .conversation-stop-mark { width: 10px; height: 10px; border-radius: 2.5px; }
+.conversation-prompt.danger .xm-button.primary { background: linear-gradient(180deg, #c5493f, #a83029); color: #fff; }
+
+/* 窄的时候：让出地方给内容 */
+@container conversation (max-width: 860px) {
+  .conversation-user-message { max-width: 82%; }
+}
+@container conversation (max-height: 600px) {
+  .conversation-transcript { padding-top: 10px; gap: 18px; }
+  .conversation-column { top: 58px; bottom: 14px; }
+}
+/* 只占一格的时候：没有标题栏，两边少留一点，按钮只剩图标 */
+.conversation.headless > .conversation-column { top: 0; bottom: 10px; width: min(800px, 100% - 20px); }
+@container conversation (max-width: 560px) {
+  .conversation-composer .composer-permission > span, .conversation-composer .context > .xm-number { display: none; }
+  .conversation-prompt-title { flex-wrap: wrap; }
+  .conversation-prompt-actions > .xm-spacer ~ .xm-button { min-width: 0; }
+}

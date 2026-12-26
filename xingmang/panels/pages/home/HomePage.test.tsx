@@ -1,12 +1,13 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { OpenFeatures } from '../../app/features'
-import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../../fixtures/home'
+import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, recentWorks } from '../../fixtures/home'
 import { allFeatures, firstReleaseFeatures } from '../../fixtures/open-features'
 import { BackgroundMenu } from './BackgroundMenu'
 import type { ComposerProps } from './Composer'
 import { AddMenu, ProviderMenu } from './ComposerMenus'
 import { HomePage } from './HomePage'
+import { quickStartItems } from './quick-start-items'
 
 function doNothing() {}
 

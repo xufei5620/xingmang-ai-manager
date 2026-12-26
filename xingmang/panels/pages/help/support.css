@@ -1,0 +1,39 @@
+/* 联系客服弹窗。窗口矮的时候先往上挪，再让左边中间一段自己滚，“复制并联系客服”一直看得见 */
+.xm-dialog.support-dialog { position: relative; display: flex; min-height: min(486px, 100cqb - 48px); overflow: hidden; margin-top: clamp(24px - 21.1111cqb, 100cqb - 534px - 21.1111cqb, 0px); }
+.support-main { flex: 1; padding: 28px 28px 26px; display: flex; flex-direction: column; }
+.support-main > h2 { margin-bottom: 18px; flex: none; }
+/* 四周多留 6 像素再收回去，不然输入框的描边和截图上的小叉会被切掉 */
+.support-form { background: var(--card); flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; margin: -6px; padding: 6px; }
+.support-form > * { flex: none; }
+.support-form > .xm-segmented { align-self: flex-start; margin-bottom: 14px; }
+.support-box { border-radius: 15px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
+.support-box:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.support-box.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
+.support-box > textarea { display: block; width: 100%; height: 118px; padding: 14px 16px; resize: none; line-height: 1.65; }
+.support-box > div { display: flex; align-items: center; gap: 8px; padding: 0 10px 10px; }
+.support-screenshot { position: relative; width: 56px; height: 36px; border-radius: 9px; background-size: cover; background-position: 50%; box-shadow: 0 0 0 1px #14284a24; flex: none; }
+.support-screenshot > button { position: absolute; right: -6px; top: -6px; width: 18px; height: 18px; border-radius: 50%; background: #22375a; color: #fff; display: grid; place-items: center; }
+.support-error { margin: 6px 0 0 2px; font-size: 14px; line-height: 21px; color: var(--danger); }
+.support-report { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
+.support-report > div { flex: 1; }
+.support-report b { display: block; font-weight: 500; }
+.support-report small { font-size: 13px; color: var(--ink-3); }
+.support-report small.page-failure { color: var(--danger); }
+.support-report-text { margin-top: 10px; max-height: 112px; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; padding: 11px 14px; border-radius: 12px; background: var(--fill); color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.xm-button.support-submit { height: 44px; margin-top: 16px; font-size: 15px; }
+
+.support-copied { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; text-align: center; outline: 0; }
+.support-copied > span { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; background: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success); }
+.support-copied > b { font-size: 18px; margin-top: 12px; }
+.support-copied > p { max-width: 380px; margin-bottom: 18px; line-height: 1.65; color: var(--ink-2); }
+.support-copied > div { display: flex; gap: 8px; }
+
+.support-side { width: 272px; flex: none; padding: 0 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: var(--fill); }
+/* 二维码在深色里也要白底黑码，不然扫不出来 */
+.support-side > img { width: 192px; height: 192px; padding: 12px; border-radius: 20px; background: #fff; box-shadow: 0 0 0 1px #14284a1a, 0 10px 26px #12294d14; }
+.support-account { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 1.6; color: var(--ink-3); text-align: center; }
+.support-account > span > span { display: block; }
+.support-account > .xm-icon-button { width: 28px; height: 28px; }
+
+.support-close { position: absolute; right: 16px; top: 16px; width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: var(--card); color: var(--ink); box-shadow: 0 0 0 1px var(--line), 0 3px 10px #0a1c3a24; }
+.support-close:hover { background: var(--fill-2); }

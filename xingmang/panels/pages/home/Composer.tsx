@@ -6,7 +6,7 @@ import { IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
-import { AddMenu, ContextMenu, EffortMenu, ModelMenu, PermissionMenu, ProviderMenu, VoiceMenu, type AddMenuActions, type AddMenuOptions } from './ComposerMenus'
+import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, ProviderMenu, VoiceMenu, type AddMenuActions, type AddMenuOptions } from './ComposerMenus'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip, type ResolvedComposer } from './composer-state'
 import type { ComposerAttachment, ComposerProvider, ComposerSelection, VoiceInputState } from './types'
 
@@ -16,7 +16,7 @@ export interface ComposerActions extends AddMenuActions {
   onSelectionChange(change: Partial<ComposerSelection>): void
   onSend(): void
   onRemoveAttachment(id: string): void
-  onCompact(): void
+  onCompact?(): void
   onTeamworkChange(enabled: boolean): void
   onVoiceDownload(): void
   onVoiceCancelDownload(): void
@@ -37,6 +37,8 @@ export interface ComposerProps extends ComposerActions, AddMenuOptions {
   attachments: ReadonlyArray<ComposerAttachment>
   teamworkEnabled: boolean
   voice: VoiceInputState
+  /** AI 名单还没读到、正在建对话这类，现在一律不能发送的原因。 */
+  sendBlockedBy?: string
   /** 输入框底边的一条，例如默认工具装到哪了。 */
   footer?: ReactNode
   /** 带着示例数据时的一句，例如“示例数据，3 个文件”。 */
@@ -68,9 +70,9 @@ export function Composer(props: ComposerProps) {
   const anchor = useRef<HTMLButtonElement>(null)
   const provider = props.providers.find(({ id }) => id === props.providerId)
   const { model, efforts, effort, permission } = provider ? resolveComposer(provider, props.selection) : nothingResolved
-  const { openFeatures, voice } = props
+  const { openFeatures, voice, onUpload, onFolderChange, onCompact } = props
   const chips = buildComposerChips({ ...props, planMode: Boolean(props.selection.planMode) })
-  const sendBlock = findSendBlock(provider, props.selection, props.attachments)
+  const sendBlock = props.sendBlockedBy ?? findSendBlock(provider, props.selection, props.attachments)
   const ready = props.text.trim().length > 0 && sendBlock === undefined
   const effortNotice = provider && efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
   const notice = sendBlock ?? props.selection.notice ?? effortNotice
@@ -99,7 +101,7 @@ export function Composer(props: ComposerProps) {
   }
 
   function removeChip({ id, remove }: ComposerChip) {
-    if (remove === 'folder') props.onFolderChange(null)
+    if (remove === 'folder') props.onFolderChange?.(null)
     else if (remove === 'attachment') props.onRemoveAttachment(id)
     else if (remove === 'skill') props.onSkillToggle(id)
     else if (remove === 'plan-mode') props.onSelectionChange({ planMode: false })
@@ -145,7 +147,7 @@ export function Composer(props: ComposerProps) {
       </div>
       {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="composer-toolbar">
-        <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>
+        {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider?.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
         {provider && provider.permissions.length > 0 && (
           <button {...trigger('permission')} className={classNames('composer-permission', (!permission || permission.risky) && 'risky')}>
             <Icon name={permission?.icon ?? 'hand'} size={17} />{permission?.name ?? '选择权限'}<Icon name="chevron-down" size={14} />
@@ -189,7 +191,7 @@ export function Composer(props: ComposerProps) {
             {menu === 'model' && provider && <ModelMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, change.fast !== undefined)} />}
             {menu === 'effort' && provider && <EffortMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, true)} />}
             {menu === 'permission' && provider && <PermissionMenu provider={provider} selection={props.selection} onChange={(change) => choose(change)} />}
-            {menu === 'context' && <ContextMenu contextThousands={model?.contextThousands} usedPercent={props.selection.usedPercent} onCompact={() => act(props.onCompact)} />}
+            {menu === 'context' && <ContextMenu contextThousands={model?.contextThousands} usedPercent={props.selection.usedPercent} onCompact={onCompact && (() => act(onCompact))} />}
             {menu === 'add' && (
               <AddMenu
                 openFeatures={openFeatures}
@@ -201,8 +203,8 @@ export function Composer(props: ComposerProps) {
                 chosenSkillIds={props.chosenSkillIds}
                 desktopControl={props.desktopControl}
                 planMode={provider?.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(props.selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
-                onUpload={() => act(props.onUpload)}
-                onFolderChange={(id) => act(() => props.onFolderChange(id))}
+                onUpload={onUpload && (() => act(onUpload))}
+                onFolderChange={onFolderChange && ((id) => act(() => onFolderChange(id)))}
                 onBrowseFolder={() => act(props.onBrowseFolder)}
                 onSkillToggle={props.onSkillToggle}
                 onDesktopControl={() => act(props.onDesktopControl)}

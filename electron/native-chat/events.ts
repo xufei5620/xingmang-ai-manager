@@ -20,6 +20,8 @@ const STREAM_CHANNELS = ['text', 'reasoning'] as const
 export interface NativeChatStreamBuffers {
   text: string
   reasoning: string
+  /** 工具动作之前先交出去的那几个字。后面若拼出完整敏感值，仍要连着它一起判断。 */
+  released: { text: string; reasoning: string }
 }
 
 export interface ContentRedactionContext {
@@ -30,12 +32,19 @@ export interface ContentRedactionContext {
 }
 
 export function createStreamBuffers(): NativeChatStreamBuffers {
-  return { text: '', reasoning: '' }
+  return { text: '', reasoning: '', released: { text: '', reasoning: '' } }
 }
 
 export function clearStreamBuffers(buffers: NativeChatStreamBuffers): void {
   buffers.text = ''
   buffers.reasoning = ''
+  buffers.released = { text: '', reasoning: '' }
+}
+
+function withoutReleased(safe: string, released: string): string {
+  let common = 0
+  while (common < released.length && safe[common] === released[common]) common += 1
+  return safe.slice(common)
 }
 
 export function redactChatContentText(value: string, secrets: readonly string[]): string {
@@ -90,7 +99,9 @@ export function redactStreamDelta(
   delta: string,
   secrets: readonly string[],
 ): string {
-  let combined = buffers[channel] + delta
+  const released = buffers.released[channel]
+  const pending = buffers[channel] + delta
+  let combined = released + pending
   buffers[channel] = ''
   for (const secret of secrets) {
     combined = combined.split(secret).join('[REDACTED]')
@@ -112,10 +123,36 @@ export function redactStreamDelta(
   }
 
   if (holdLen > 0) {
+    if (released && combined.length - holdLen < released.length) {
+      buffers[channel] = pending
+      return ''
+    }
     buffers[channel] = combined.slice(combined.length - holdLen)
     combined = combined.slice(0, combined.length - holdLen)
   }
-  return combined ? redactSecretShapes(combined) : ''
+  buffers.released[channel] = ''
+  return combined ? withoutReleased(redactSecretShapes(combined), released) : ''
+}
+
+// 一轮收尾时留着的那段是某个敏感值的开头。八个字符以内多半只是碰巧相同，照原样补给客户；
+// 再长就可能真是密钥的前半截，只能遮住。
+const MAX_PLAIN_SECRET_PREFIX = 8
+
+function heldSecretPrefixLength(text: string, secrets: readonly string[]): number {
+  let held = 0
+  for (const secret of secrets) {
+    for (let length = Math.min(text.length, secret.length - 1); length > held; length -= 1) {
+      if (text.endsWith(secret.slice(0, length))) held = length
+    }
+  }
+  return held
+}
+
+/** 清洗一段不会再有后续的文字：完整敏感值照旧遮住，结尾停在敏感值中途且超过八个字符的也遮住。 */
+export function redactFinishedText(value: string, secrets: readonly string[]): string {
+  const safe = redactChatContentText(value, secrets)
+  const held = heldSecretPrefixLength(safe, secrets)
+  return held > MAX_PLAIN_SECRET_PREFIX ? `${safe.slice(0, safe.length - held)}[REDACTED]` : safe
 }
 
 export function flushStreamBuffers(
@@ -128,9 +165,11 @@ export function flushStreamBuffers(
 ): void {
   for (const channel of STREAM_CHANNELS) {
     const buffered = buffers[channel]
+    const released = buffers.released[channel]
     buffers[channel] = ''
+    buffers.released[channel] = ''
     if (!buffered) continue
-    const safe = redactChatContentText(buffered, secrets)
+    const safe = withoutReleased(redactFinishedText(released + buffered, secrets), released)
     if (!safe) continue
     emit({
       type: 'text-delta',
@@ -138,6 +177,34 @@ export function flushStreamBuffers(
       turnId,
       ...(requestId ? { requestId } : {}),
       delta: safe,
+      ...(channel === 'reasoning' ? { channel } : {}),
+    })
+  }
+}
+
+/**
+ * 工具动作前面的话要排在动作前面，留着的几个字先交出去，不然会落到动作后面那一段里。
+ * 交出去的仍记着，后续拼成敏感值时照样遮住；超过八个字符的不提前交。
+ */
+export function releaseStreamTails(
+  buffers: NativeChatStreamBuffers,
+  nativeSessionId: string,
+  turnId: string,
+  requestId: string | undefined,
+  emit: (event: NativeChatGuardEvent) => void,
+): void {
+  for (const channel of STREAM_CHANNELS) {
+    const delta = buffers[channel]
+    const released = buffers.released[channel] + delta
+    if (!delta || released.length > MAX_PLAIN_SECRET_PREFIX) continue
+    buffers[channel] = ''
+    buffers.released[channel] = released
+    emit({
+      type: 'text-delta',
+      nativeSessionId,
+      turnId,
+      ...(requestId ? { requestId } : {}),
+      delta,
       ...(channel === 'reasoning' ? { channel } : {}),
     })
   }
@@ -439,6 +506,7 @@ export function buildWhitelistedAdapterEvent(
         type: 'approval-requested',
         ...(raw.turnId !== undefined ? { turnId: raw.turnId } : {}),
         approvalId: raw.approvalId,
+        ...(typeof raw.actionId === 'string' ? { actionId: raw.actionId } : {}),
         toolName: redactText(raw.toolName),
         summary: redactText(raw.summary),
         ...(raw.server !== undefined ? { server: redactText(raw.server) } : {}),
@@ -461,7 +529,7 @@ export function buildWhitelistedAdapterEvent(
         ...base,
         type: 'turn-completed',
         turnId: raw.turnId,
-        ...(raw.text !== undefined ? { text: redactText(raw.text) } : {}),
+        ...(raw.text !== undefined ? { text: redactFinishedText(raw.text, secrets) } : {}),
         ...(usage !== undefined ? { usage } : {}),
         ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
       }
