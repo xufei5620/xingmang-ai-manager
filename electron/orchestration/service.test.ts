@@ -908,6 +908,43 @@ describe('teamwork conversation with the customer', () => {
     expect(done.tasks[0].customerNote).toBe('金额保留两位小数')
   })
 
+  it('keeps the order when the customer resumes after skipping the task that ran out of balance', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }, { title: '乙', writes: ['乙.md'], after: [1] }, { title: '丙', writes: ['丙.md'], after: [2] }), {
+      work: (turn) => {
+        if (titleOf(turn) === '甲') turn.fail('insufficient-balance', false)
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const broken = await until(world, (snapshot) => task(snapshot, '甲').status === 'interrupted')
+    unwrap(await world.domain.actOnTask({ teamworkId, taskId: task(broken, '甲').taskId, revision: broken.revision, action: { kind: 'skip' } }))
+    const skipped = await until(world, (snapshot) => task(snapshot, '乙').status === 'interrupted')
+    unwrap(await world.domain.resume({ teamworkId, revision: skipped.revision }))
+    await until(world, () => rounds(world, 'work').length === 2)
+    await settle()
+    expect(rounds(world, 'work').map(titleOf)).toEqual(['甲', '乙'])
+    expect(task(await current(world), '丙').status).toBe('waiting')
+  })
+
+  it('keeps a new record when the old one has passed its retention period', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      message: (turn) => turn.finish({ reply: '马上改', tasks: [1] }),
+      work: async (turn) => {
+        await writeFile(turn, '甲.md', `第 ${rounds(world, 'work').length} 次`)
+        turn.finish({ summary: '好' })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ status }) => status === 'completed')
+    clock += 40 * 24 * 60 * 60 * 1000
+    await world.rollback.recorder.prune()
+    expect(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).toMatchObject({ ok: false })
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再改一下' }))
+    await until(world, ({ status }) => status === 'completed' && rounds(world, 'work').length === 2)
+    expect(read('甲.md')).toBe('第 2 次')
+    expect(unwrap(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).files.map(({ relativeLocation }) => relativeLocation)).toEqual(['甲.md'])
+    expect(world.errors).toEqual([])
+  })
+
   it('redoes tasks in their order, so that the later one uses the new result', async () => {
     let release = (): void => undefined
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }, { title: '乙', writes: ['乙.md'], provider: 'grok', after: [1] }), {

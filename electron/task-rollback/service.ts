@@ -169,7 +169,8 @@ export interface TaskChangeRecorder {
   recordExternal(taskId: string, item: Readonly<{ kind: 'outside-folder' | 'external-action-sent'; summary: string }>): Promise<void>
   updateProgress(taskId: string, completedSteps: number): Promise<void>
   finishTask(taskId: string, status: 'completed' | 'interrupted' | 'failed', reason?: TaskInterruptionProgress['interruptionReason']): Promise<void>
-  resumeTask(taskId: string): Promise<void>
+  /** 记录过了保留期、已经清掉时是 false，要重新 beginTask。 */
+  resumeTask(taskId: string): Promise<boolean>
   recordReview(taskId: string, review: TaskReviewRecord): Promise<void>
   handleAccountChange(): void
   prune(): Promise<void>
@@ -1081,12 +1082,14 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }),
 
     resumeTask: (taskId) => enqueue(async () => {
-      const task = await requireTask(taskId)
+      const task = await currentTask(taskId)
+      if (!task) return false
       task.status = 'running'
       task.interruptionReason = null
       await save(task)
       running.add(keyOf(task))
       await announce(task)
+      return true
     }),
 
     recordReview: (taskId, review) => enqueue(async () => {

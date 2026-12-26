@@ -752,16 +752,37 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   /** 前面几项都结束了的就开工；全部结束就写总结。 */
+  async function beginRecord(team: StoredTeamwork): Promise<void> {
+    await recorder.beginTask({
+      taskId: team.teamworkId,
+      projectId: team.projectId,
+      conversationId: team.conversationId,
+      title: team.title,
+      folder: team.folder.real,
+      providerId: team.coordinatorProviderId,
+      providerName: providerOf(team, team.coordinatorProviderId)?.displayName ?? team.coordinatorProviderId,
+      totalSteps: activeTasks(team).length,
+    })
+  }
+
+  /** 隔了很久再接着做，改动记录可能已经过了保留期：重新记一份，新改的文件照样退得回去。 */
+  async function resumeRecord(team: StoredTeamwork): Promise<void> {
+    if (!await recorder.resumeTask(team.teamworkId)) await beginRecord(team)
+  }
+
+  function isReady(team: StoredTeamwork, task: StoredTask): boolean {
+    return task.blockedBy.every((id) => {
+      const earlier = team.tasks.find(({ plan }) => plan.taskId === id)
+      return !earlier || earlier.removed || finishedStatuses.has(earlier.status)
+    })
+  }
+
   async function pump(team: StoredTeamwork): Promise<void> {
     if (team.status !== 'running') return
     for (const task of activeTasks(team)) {
       if (task.status !== 'waiting') continue
-      const ready = task.blockedBy.every((id) => {
-        const earlier = team.tasks.find(({ plan }) => plan.taskId === id)
-        return !earlier || earlier.removed || finishedStatuses.has(earlier.status)
-      })
       // 网断了、余额不够时，还没开工的先等着，不用一项项都标成中断。
-      if (ready && !isHeld(team, task.providerId)) await startWork(team, task)
+      if (isReady(team, task) && !isHeld(team, task.providerId)) await startWork(team, task)
     }
     const tasks = activeTasks(team)
     if (!tasks.every(({ status }) => finishedStatuses.has(status))) {
@@ -923,7 +944,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await pump(team)
       return
     }
-    if (team.status === 'completed') await recorder.resumeTask(team.teamworkId)
+    if (team.status === 'completed') await resumeRecord(team)
     team.status = 'running'
     team.summary = []
     for (const task of reopened) {
@@ -1315,7 +1336,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   /** 从停下来的地方接着做。 */
   async function continueTask(team: StoredTeamwork, task: StoredTask, whenLost: LaunchInput['whenLost']): Promise<void> {
     if (task.phase === 'review') await startReview(team, task)
-    else await startWork(team, task, whenLost)
+    else if (isReady(team, task)) await startWork(team, task, whenLost)
+    else {
+      // 前一项还没做完：回到等待，轮到它时再派。
+      task.status = 'waiting'
+      task.interruption = null
+      task.decision = null
+      await commit(team)
+    }
   }
 
   function allowMore(team: StoredTeamwork): void {
@@ -1558,16 +1586,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       }
       arrange(team)
       const tasks = activeTasks(team)
-      await recorder.beginTask({
-        taskId: team.teamworkId,
-        projectId: team.projectId,
-        conversationId: team.conversationId,
-        title: team.title,
-        folder: team.folder.real,
-        providerId: team.coordinatorProviderId,
-        providerName: providerOf(team, team.coordinatorProviderId)?.displayName ?? team.coordinatorProviderId,
-        totalSteps: tasks.length,
-      })
+      await beginRecord(team)
       for (const task of tasks) task.consented = task.plan.writes.map(({ key }) => key)
       team.status = 'running'
       team.hold = null
@@ -1698,7 +1717,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         arrange(team)
         addEntry(team, { kind: 'notice', icon: 'switched', text: `「${task.plan.title}」已由 ${previous?.displayName ?? '原来的 AI'} 换成 ${provider.displayName}` })
         allowMore(team)
-        await startWork(team, task)
+        await continueTask(team, task, 'use-new')
         return
       }
       // 客户点了才算：之前因为断网、余额不足停着的，这一下全部放开重新试。
@@ -1721,7 +1740,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const waiting = activeTasks(team).filter(({ status }) => status === 'stopped' || status === 'interrupted')
       if (!wasStopped && waiting.length === 0) return notNow()
       await refreshProviders(team)
-      if (wasStopped) await recorder.resumeTask(team.teamworkId)
+      if (wasStopped) await resumeRecord(team)
       team.status = 'running'
       team.hold = null
       for (const task of waiting) {
