@@ -18,6 +18,7 @@ export const sidebarApps: ReadonlyArray<SidebarApp> = [
   { id: 'bots', label: 'Bot', icon: 'bird', background: 'linear-gradient(150deg, #f7c04a, #c9770c)' },
   { id: 'group-chat', label: 'AI 群聊', icon: 'messages-square', background: 'linear-gradient(150deg, #58bfa6, #1c7768)' },
   { id: 'mail', label: '邮件汇报', icon: 'mail-open', background: 'linear-gradient(150deg, #86bdf0, #2f6fce)' },
+  { id: 'phone', label: '手机遥控', icon: 'smartphone', background: 'linear-gradient(150deg, #b6a0ee, #6a50bd)' },
 ]
 
 function toSearchEntry({ id, label, icon }: SidebarEntry): SearchEntry {
