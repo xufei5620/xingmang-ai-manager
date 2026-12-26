@@ -25,7 +25,14 @@ declare global {
       sent: Array<{ readonly conversationId: string; readonly text: string }>
       restored: string[]
       folders: string[]
-      ask(conversationId: string): void
+      /** 答过的每一条批准。 */
+      answers: Array<{ readonly requestId: string; readonly decision: string }>
+      removed: string[]
+      /** 打开以后，存不进东西。 */
+      failSaves: boolean
+      /** quiet：主程序那边已经换了一条，界面还没收到。 */
+      ask(conversationId: string, requestId?: string, quiet?: boolean): void
+      release(): void
       finish(conversationId: string, text?: string): void
       setChanges(names: readonly string[]): void
     }
@@ -43,9 +50,19 @@ const known = new Set<string>()
 const codeListeners = new Set<(event: CodeWorkbenchDomainEvent) => void>()
 let changed: readonly string[] = ['src/首页.tsx', 'README.md']
 const viewed = new Set<string>()
+/** 移除的只是不再列出来。 */
+const hidden = new Map<string, SavedProject>()
+/** 批准过、已经动过手的那几轮。 */
+const worked = new Set<string>()
+let release: () => void = () => undefined
+const released = new URLSearchParams(location.search).has('slow') ? new Promise<void>((resolve) => { release = resolve }) : Promise.resolve()
 
 function ok<T>(data: T) {
   return { ok: true, data } as const
+}
+
+function refused(code: 'SAVE_FAILED' | 'PROJECT_NOT_FOUND', customerMessage: string) {
+  return { ok: false, error: { code, customerMessage, retryable: true } } as const
 }
 
 function missing() {
@@ -90,23 +107,29 @@ const fake = createFakeBridge({
       if (!detail) return missing()
       const turnId = `turn-${window.codeHost.sent.push({ conversationId, text })}`
       const message = createFakeMessage(`${turnId}-user`, turnId, 'user', text)
-      details.set(conversationId, { ...detail, runState: 'running', activeTurnId: turnId, messages: [...detail.messages, message] })
+      details.set(conversationId, { ...detail, runState: 'running', activeTurnId: turnId, lastStopReason: null, lastStopHasProgress: false, messages: [...detail.messages, message] })
       emitChat({ type: 'turn-started', sessionRevision: 1, conversationId, turnId, message })
-      patch(conversationId, { state: 'running', title: text.slice(0, 40) })
+      patch(conversationId, { state: 'running', hasProgress: undefined, title: text.slice(0, 40) })
       return ok({ accepted: true as const, clientRequestId, turnId, userMessageId: message.messageId }) as never
     },
     stopTurn: async ({ conversationId }) => {
       const detail = details.get(conversationId)
       if (!detail?.activeTurnId) return missing()
       const turnId = detail.activeTurnId
-      details.set(conversationId, { ...detail, runState: 'idle', activeTurnId: null })
-      emitChat({ type: 'turn-stopped', sessionRevision: 1, conversationId, turnId, reason: 'user-stopped', hasProgress: false })
-      patch(conversationId, { state: 'stopped', detail: undefined })
+      const hasProgress = worked.has(turnId)
+      details.set(conversationId, { ...detail, runState: 'idle', activeTurnId: null, lastStopReason: 'user-stopped', lastStopHasProgress: hasProgress })
+      emitChat({ type: 'turn-stopped', sessionRevision: 1, conversationId, turnId, reason: 'user-stopped', hasProgress })
+      patch(conversationId, { state: 'stopped', detail: undefined, approval: undefined, hasProgress })
       return ok({ stoppedTurnId: turnId }) as never
     },
-    respondInteractiveRequest: async ({ conversationId, requestId }) => {
+    respondInteractiveRequest: async (input) => {
+      const { conversationId, requestId } = input
+      const decision = input.kind === 'permission' ? input.decision : ''
+      window.codeHost.answers.push({ requestId, decision })
       const detail = details.get(conversationId)
-      if (detail) details.set(conversationId, { ...detail, runState: 'running', pendingRequest: null })
+      if (detail?.pendingRequest?.requestId !== requestId) return { ok: false, error: { code: 'INTERACTIVE_REQUEST_EXPIRED', customerMessage: '这次确认已过期', retryable: false } } as const
+      if (decision === 'allow-once' && detail.activeTurnId) worked.add(detail.activeTurnId)
+      details.set(conversationId, { ...detail, runState: 'running', pendingRequest: null })
       emitChat({ type: 'interactive-request-resolved', sessionRevision: 1, conversationId, requestId })
       patch(conversationId, { state: 'running', approval: undefined })
       return ok({ accepted: true }) as never
@@ -119,7 +142,10 @@ function emitChat(event: ChatDomainEvent) {
 }
 
 const coding: CodingApi = {
-  getWorkspace: async () => ok(structuredClone({ projects: saved.projects, tasks: saved.tasks })),
+  getWorkspace: async () => {
+    await released
+    return ok(structuredClone({ projects: saved.projects, tasks: saved.tasks }))
+  },
   addProject: async () => {
     const name = ['小店官网', '订单表格'][saved.projects.length] ?? `项目 ${saved.projects.length + 1}`
     const project: CodeWorkbenchProject = { projectId: `project-${saved.projects.length + 1}`, name, folderLabel: `文档\\${name}`, conversations: [], layout: null, lastUsedAt: new Date().toISOString() }
@@ -127,7 +153,23 @@ const coding: CodingApi = {
     commit()
     return ok({ canceled: false, project })
   },
-  removeProject: async () => ok({ removed: true }),
+  removeProject: async ({ projectId }) => {
+    const project = saved.projects.find((candidate) => candidate.projectId === projectId)
+    if (!project) return refused('PROJECT_NOT_FOUND', '未找到这个项目')
+    hidden.set(projectId, project)
+    window.codeHost.removed.push(projectId)
+    saved.projects = saved.projects.filter((candidate) => candidate !== project)
+    commit()
+    return ok({ removed: true })
+  },
+  restoreProject: async ({ projectId }) => {
+    const project = hidden.get(projectId)
+    if (!project) return refused('PROJECT_NOT_FOUND', '未找到这个项目')
+    hidden.delete(projectId)
+    saved.projects.push(project)
+    commit()
+    return ok({ restored: true })
+  },
   createConversation: async ({ projectId, providerId }) => ok({ conversationId: create(projectId, providerId) }),
   openConversation: async ({ conversationId }) => {
     if (known.has(conversationId)) return ok({ resumed: window.codeHost.restored.includes(conversationId) })
@@ -158,6 +200,7 @@ const coding: CodingApi = {
     return ok({ viewed: value })
   },
   addTask: async ({ projectId, title }) => {
+    if (window.codeHost.failSaves) return refused('SAVE_FAILED', '保存失败，请重试')
     const task: CodeWorkbenchTask = { taskId: `task-${saved.tasks.length + 1}`, projectId, title, state: 'todo', updatedAt: time }
     saved.tasks = [task, ...saved.tasks]
     commit()
@@ -185,16 +228,21 @@ window.codeHost = {
   sent: [],
   restored: [],
   folders: [],
-  ask(conversationId) {
+  answers: [],
+  removed: [],
+  failSaves: false,
+  release: () => release(),
+  ask(conversationId, requestId = 'request-1', quiet = false) {
     const detail = details.get(conversationId)
     if (!detail?.activeTurnId) return
     const request = {
-      kind: 'permission', requestId: 'request-1', conversationId, turnId: detail.activeTurnId, sessionRevision: 1, toolName: 'shell', allowAlwaysSupported: false, createdAt: time,
+      kind: 'permission', requestId, conversationId, turnId: detail.activeTurnId, sessionRevision: 1, toolName: 'shell', allowAlwaysSupported: false, createdAt: time,
       approval: { kind: 'command', command: 'npm install', files: [], folderName: '小店官网', trashDisposition: 'unknown', queuePosition: 1, queueTotal: 1, showCommandReasons: [], complete: true },
     } as ChatInteractiveRequest
     details.set(conversationId, { ...detail, pendingRequest: request })
+    if (quiet) return
     emitChat({ type: 'interactive-request-opened', sessionRevision: 1, conversationId, request })
-    patch(conversationId, { state: 'awaiting-approval', approval: { requestId: 'request-1', command: 'npm install' } })
+    patch(conversationId, { state: 'awaiting-approval', approval: { requestId, runsCommand: true } })
   },
   finish(conversationId, text = '做好了') {
     const detail = details.get(conversationId)

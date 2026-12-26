@@ -4,6 +4,7 @@ import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { resumeAction } from '../conversation/stop-notice'
 import { findTool } from './code-view'
 import { CodeLayout, type CodeFrameProps } from './CodeColumn'
 import { ToolMark } from './ToolMark'
@@ -13,8 +14,9 @@ export interface RunningPageProps extends CodeFrameProps {
   works: ReadonlyArray<RunningWork>
   onOpenWork(work: RunningWork): void
   onStop(work: RunningWork): void
+  /** 做过事的接着做，什么都没做的重来一次。 */
   onContinue(work: RunningWork): void
-  onApprove(work: RunningWork): void
+  /** 允许要在对话里看全了再点，这里只能拒绝。 */
   onDeny(work: RunningWork): void
 }
 
@@ -33,13 +35,13 @@ function openable(onOpen: () => void) {
 }
 
 function RunningCard({ work, tools, onOpen, onStop, onContinue }: { work: RunningWork; tools: ReadonlyArray<CodeTool>; onOpen(): void; onStop(): void; onContinue(): void }) {
-  const { title, projectName, state, detail, progress, toolId } = work
+  const { title, projectName, state, detail, progress, toolId, hasProgress = true } = work
   const running = state === 'running'
   return (
     <article className={classNames('code-running-card', state)} aria-label={title} {...openable(onOpen)}>
       <div className="title"><ToolMark logo={findTool(tools, toolId).logo} size={42} /><span className="text"><b>{title}</b>{projectName !== title && <small>{projectName}</small>}</span></div>
       <div className={classNames('track', running && progress === undefined && 'unknown')}><i style={progress === undefined ? undefined : { width: `${Math.max(4, progress * 100)}%` }} /></div>
-      <div className="state"><span>{detail ?? (running ? '进行中' : '已停止')}</span>{running ? <Button className="stop" onClick={onStop}>停止</Button> : <Button onClick={onContinue}>继续</Button>}</div>
+      <div className="state"><span>{detail ?? (running ? '进行中' : '已停止')}</span>{running ? <Button className="stop" onClick={onStop}>停止</Button> : <Button onClick={onContinue}>{resumeAction(hasProgress) === 'continue' ? '继续' : '重试'}</Button>}</div>
     </article>
   )
 }
@@ -58,10 +60,11 @@ export function RunningPage(props: RunningPageProps) {
         {approvals.length > 0 && <h2>待确认</h2>}
         {approvals.map((work) => {
           const { name, logo } = findTool(tools, work.toolId)
+          const title = `${name} ${work.approval?.runsCommand ? '请求运行命令' : '等待确认'}`
           return (
-            <article key={work.id} className="code-approval" aria-label={`${name} 请求运行命令`} {...openable(() => props.onOpenWork(work))}>
-              <ToolMark logo={logo} size={46} /><span className="text"><b>{name} {work.command ? '请求运行命令' : '等待确认'}</b><small>{work.projectName}{work.command && <code>{work.command}</code>}</small></span>
-              <Button onClick={() => props.onDeny(work)}>拒绝</Button><Button variant="primary" onClick={() => props.onApprove(work)}>允许一次</Button>
+            <article key={work.id} className="code-approval" aria-label={title} {...openable(() => props.onOpenWork(work))}>
+              <ToolMark logo={logo} size={46} /><span className="text"><b>{title}</b><small>{work.projectName}</small></span>
+              <Button onClick={() => props.onDeny(work)}>拒绝</Button><Button variant="primary" onClick={() => props.onOpenWork(work)}>查看</Button>
             </article>
           )
         })}

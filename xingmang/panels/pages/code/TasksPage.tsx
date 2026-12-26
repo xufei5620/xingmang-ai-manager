@@ -16,7 +16,8 @@ export interface TasksPageProps extends CodeFrameProps {
   projectId?: string
   onProjectChange(projectId: string): void
   onAddFolder(): void
-  onAddTask(title: string): void
+  /** 存好了回 true。没存成的，写好的字留在输入框里。 */
+  onAddTask(title: string): Promise<boolean>
   onDoneChange(taskId: string, done: boolean): void
   /** 只是打开一段新对话、把任务写进输入框，发不发由客户定。 */
   onAssign(taskId: string, toolId: CodeToolId): void
@@ -47,24 +48,27 @@ export function TasksPage(props: TasksPageProps) {
   const { tasks, tools } = props
   const [text, setText] = useState('')
   const input = useRef<HTMLInputElement>(null)
+  const saving = useRef(false)
 
-  function add(event: FormEvent) {
+  async function add(event: FormEvent) {
     event.preventDefault()
     const title = text.trim()
     // 还没选文件夹时先选，写好的字留着。
     if (title && props.projectId === undefined) return props.onAddFolder()
-    if (title) {
-      props.onAddTask(title)
-      setText('')
-    }
     input.current?.focus()
+    if (title === '' || saving.current) return
+    saving.current = true
+    const saved = await props.onAddTask(title)
+    saving.current = false
+    // 等的时候又接着改了的，留着。
+    if (saved) setText((current) => current === text ? '' : current)
   }
 
   return (
     <CodeLayout {...props} section="tasks" projectId={undefined}>
       <PageHeader title="任务清单" />
       <div className="code-page"><ScrollArea><div className="code-running">
-        <form className="code-task-form" onSubmit={add}>
+        <form className="code-task-form" onSubmit={(event) => void add(event)}>
           <Icon name="plus" size={19} />
           <input ref={input} value={text} maxLength={200} placeholder="输入任务" aria-label="输入任务" onChange={(event) => setText(event.target.value)} />
           <FolderPicker projects={props.projects} projectId={props.projectId} iconSize={16} onChange={props.onProjectChange} onAddFolder={props.onAddFolder} />

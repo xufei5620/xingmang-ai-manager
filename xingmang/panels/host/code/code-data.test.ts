@@ -32,12 +32,13 @@ describe('coding page data', () => {
   it('lists what is running, waiting or recently stopped, never what was not started', () => {
     const works = toRunningWorks(snapshot([
       conversation('idle', 'idle'), conversation('asks', 'awaiting-answer'), conversation('stopped-long-ago', 'failed', '2026-12-01T00:00:00.000Z'),
-      conversation('broke', 'failed', undefined, { detail: '网络中断' }), conversation('wants', 'awaiting-approval', undefined, { approval: { requestId: 'r1', command: 'npm test' } }),
+      conversation('broke', 'failed', undefined, { detail: '网络中断' }), conversation('wants', 'awaiting-approval', undefined, { approval: { requestId: 'r1', runsCommand: true } }),
+      conversation('cut', 'stopped', undefined, { hasProgress: false }),
       ...Array.from({ length: 30 }, (_, index) => conversation(`done-${index}`, 'done')),
     ]), now)
     expect(works.filter(({ state }) => state === 'done')).toHaveLength(20)
     expect(works.filter(({ state }) => state !== 'done')).toMatchObject([
-      { id: 'asks', state: 'running', detail: '等待回答' }, { id: 'broke', state: 'failed', detail: '网络中断' }, { id: 'wants', state: 'approval', command: 'npm test', projectName: '小店' },
+      { id: 'asks', state: 'running', detail: '等待回答' }, { id: 'broke', state: 'failed', detail: '网络中断', hasProgress: undefined }, { id: 'wants', state: 'approval', approval: { requestId: 'r1', runsCommand: true }, projectName: '小店' }, { id: 'cut', state: 'stopped', hasProgress: false },
     ])
     expect(toRecentWorks(snapshot([conversation('idle', 'idle'), conversation('a', 'done')]), now)).toEqual([{ id: 'a', toolId: 'codex', title: 'a', projectName: '小店', timeLabel: '刚刚' }])
   })

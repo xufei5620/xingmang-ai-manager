@@ -1,11 +1,12 @@
-import { useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { AppLayout, ColumnEntry, ColumnFolder, ColumnSection } from '../../app/AppLayout'
 import type { BackTarget } from '../../ui/BackButton'
 import { classNames } from '../../ui/class-names'
-import { IconButton } from '../../ui/controls'
+import { IconButton, MenuRow } from '../../ui/controls'
 import type { IconName } from '../../ui/Icon'
 import { mostUrgent, PendingTag, StatusMark } from '../../ui/marks'
-import { buildConversationTree, findTool, markOf } from './code-view'
+import { Popover, PopoverCard } from '../../ui/Popover'
+import { buildConversationTree, describeProjectActivity, findTool, markOf } from './code-view'
 import { NewWindowButton, type NewWindowActions } from './NewWindowMenu'
 import { ToolMark } from './ToolMark'
 import type { CodeCapabilities, CodeConversation, CodeProject, CodeSectionId, CodeTool } from './types'
@@ -19,6 +20,9 @@ export interface CodeFrameProps extends NewWindowActions {
   onOpenSection(section: CodeSectionId): void
   onOpenProject(projectId: string): void
   onOpenConversation(projectId: string, conversationId: string): void
+  onOpenProjectFolder?(projectId: string): void
+  /** 只是不再列出来，文件和对话都不动。 */
+  onRemoveProject?(projectId: string): void
 }
 
 interface CodeLayoutProps extends CodeFrameProps {
@@ -49,9 +53,35 @@ export function ConversationMark({ conversation: { state }, showRunning = true }
   return state === 'running' && showRunning ? <StatusMark status="running" /> : null
 }
 
+function ProjectMenu({ project, onOpenFolder, onRemove }: { project: CodeProject; onOpenFolder?(): void; onRemove?(): void }) {
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  const activity = describeProjectActivity(project)
+  if (!onOpenFolder && !onRemove) return null
+
+  function choose(action: () => void) {
+    setOpen(false)
+    action()
+  }
+
+  return (
+    <>
+      <IconButton ref={anchor} className="code-project-more" icon="ellipsis" iconSize={15} label="更多" aria-label={`${project.name}，更多`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} />
+      {open && (
+        <Popover compact anchor={anchor} width={230} label="更多" onClose={() => setOpen(false)}>
+          <PopoverCard>
+            {onOpenFolder && <MenuRow icon="folder-open" label="打开文件夹" onSelect={() => choose(onOpenFolder)} />}
+            {onRemove && <MenuRow icon="circle-minus" label="从列表移除" hint={activity} disabled={activity !== undefined} onSelect={() => choose(onRemove)} />}
+          </PopoverCard>
+        </Popover>
+      )}
+    </>
+  )
+}
+
 /** 智能编程的外框：左边是几个功能页和按项目分组的对话，右边是内容。 */
 export function CodeLayout(props: CodeLayoutProps) {
-  const { projects, projectId, tools, capabilities, visibleConversationIds = [], focusedConversationId, collapsed = false } = props
+  const { projects, projectId, tools, capabilities, visibleConversationIds = [], focusedConversationId, collapsed = false, onOpenProjectFolder, onRemoveProject } = props
   const [openProjects, setOpenProjects] = useState<Readonly<Record<string, boolean>>>({})
   const [openGroups, setOpenGroups] = useState<{ recent?: boolean; older?: boolean }>({})
   const isProjectOpen = (id: string) => openProjects[id] ?? id === projectId
@@ -88,7 +118,12 @@ export function CodeLayout(props: CodeLayoutProps) {
         status={mostUrgent(conversations.map(markOf))}
         onToggle={() => setOpenProjects({ ...openProjects, [id]: !open })}
         onOpen={current ? undefined : () => props.onOpenProject(id)}
-        action={<NewWindowButton compact projectId={id} tools={tools} capabilities={capabilities} onNewWindow={props.onNewWindow} onMoreTools={props.onMoreTools} defaultView={props.defaultView} />}
+        action={(
+          <>
+            <ProjectMenu project={project} onOpenFolder={onOpenProjectFolder && (() => onOpenProjectFolder(id))} onRemove={onRemoveProject && (() => onRemoveProject(id))} />
+            <NewWindowButton compact projectId={id} tools={tools} capabilities={capabilities} onNewWindow={props.onNewWindow} onMoreTools={props.onMoreTools} defaultView={props.defaultView} />
+          </>
+        )}
       >
         <div className="code-records">
           {buildConversationTree(conversations).map(({ conversation, depth }) => {

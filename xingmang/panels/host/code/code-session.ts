@@ -6,6 +6,7 @@ import type { UiDomainApi } from '../bridge'
 import type { ChatSession } from '../chat/chat-session'
 import { createObservable } from '../observable'
 import { toChangesState, toCodeProject, toLayout, toWorkspace } from './code-data'
+import { decideTakeUp } from './take-up'
 
 export type CodingApi = UiDomainApi<CodeWorkbenchDomainService>
 
@@ -25,7 +26,7 @@ export interface CodeSessionState {
 }
 
 export interface CodeSessionOptions {
-  readonly chat: Pick<ChatSession, 'open' | 'reload' | 'say' | 'setText' | 'getState'>
+  readonly chat: Pick<ChatSession, 'open' | 'reload' | 'say' | 'retry' | 'resend' | 'setText' | 'getState'>
   now(): Date
   notify(text: string): void
   /** 等一会再做，返回取消用的函数。 */
@@ -50,6 +51,10 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
   const pendingSaves = new Map<string, () => void>()
   const opening = new Map<string, Promise<boolean>>()
   const resuming = new Set<string>()
+  /** 指派时要写进输入框的那句话，对话打开了才写得进去。 */
+  const drafts = new Map<string, string>()
+  /** 每个项目正在等的那一次读改动，只认最后一次，晚到的旧结果不要。 */
+  const changeReads = new Map<string, symbol>()
   let api: CodingApi | null = null
   let reads = 0
   let choosing = false
@@ -59,11 +64,12 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     store.setState((current) => ({ ...current, ...change }))
   }
 
-  async function ask<T>(run: (coding: CodingApi) => Promise<UiResult<T, string>>): Promise<UiResult<T, string>> {
+  async function ask<T>(run: (coding: CodingApi) => Promise<UiResult<T, string>>, fallback: CodingApi | null = null): Promise<UiResult<T, string>> {
     const unfinished = { ok: false, error: { code: 'NO_ANSWER', customerMessage: unfinishedMessage, retryable: true } } as const
-    if (!api) return unfinished
+    const coding = api ?? fallback
+    if (!coding) return unfinished
     try {
-      return await run(api)
+      return await run(coding)
     } catch {
       return unfinished
     }
@@ -93,18 +99,18 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     return store.getState().layouts[project.projectId] ?? (project.layout ? toWorkspace(project.layout) : openProject(toCodeProject(project, now())))
   }
 
-  function save(projectId: string) {
+  async function save(projectId: string): Promise<void> {
     pendingSaves.get(projectId)?.()
     pendingSaves.delete(projectId)
     const layout = store.getState().layouts[projectId]
     // 没记住摆法不打扰客户，下一次挪动会再存。
-    if (layout) void ask((coding) => coding.saveLayout({ projectId, layout: toLayout(layout) }))
+    if (layout) await ask((coding) => coding.saveLayout({ projectId, layout: toLayout(layout) }))
   }
 
   function setLayout(projectId: string, layout: CodeWorkspaceState) {
     store.setState((current) => ({ ...current, layouts: { ...current.layouts, [projectId]: layout } }))
     pendingSaves.get(projectId)?.()
-    pendingSaves.set(projectId, setTimer(() => save(projectId), saveDelayMs))
+    pendingSaves.set(projectId, setTimer(() => void save(projectId), saveDelayMs))
   }
 
   function show(projectId: string, conversationId: string) {
@@ -125,11 +131,29 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     noteOpened(conversationId, { status: 'opening' })
     const run = ask((coding) => coding.openConversation({ projectId, conversationId })).then((result) => {
       noteOpened(conversationId, result.ok ? { status: 'ready', resumed: result.data.resumed } : { status: 'failed', text: result.error.customerMessage })
-      if (result.ok) chat.open(conversationId)
-      return result.ok
+      if (!result.ok) return false
+      chat.open(conversationId)
+      const draft = drafts.get(conversationId)
+      drafts.delete(conversationId)
+      if (draft !== undefined) chat.setText(conversationId, draft)
+      return true
     }).finally(() => opening.delete(conversationId))
     opening.set(conversationId, run)
     return run
+  }
+
+  async function loadChanges(projectId: string): Promise<void> {
+    const read = Symbol(projectId)
+    changeReads.set(projectId, read)
+    const put = (changes: ChangesState) => store.setState((current) => ({ ...current, changes: { ...current.changes, [projectId]: changes } }))
+    const before = store.getState().changes[projectId]
+    if (!before || before.status === 'failed') put({ status: 'loading' })
+    const result = await ask((coding) => coding.listChanges({ projectId }))
+    if (changeReads.get(projectId) !== read) return
+    changeReads.delete(projectId)
+    if (result.ok) put(toChangesState(result.data))
+    // 已经画出来的，不因为后来一次没读到就收走。
+    else if (store.getState().changes[projectId]?.status !== 'ready') put({ status: 'failed' })
   }
 
   return {
@@ -140,6 +164,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     show,
     prepare,
     reload,
+    loadChanges,
 
     /** 接上这一次登录的接口。同一个人重新登录会再来一次，已经打开的不动。 */
     connect(next: CodingApi): () => void {
@@ -152,7 +177,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       void reload()
       return () => {
         unsubscribe()
-        for (const projectId of [...pendingSaves.keys()]) save(projectId)
+        for (const projectId of [...pendingSaves.keys()]) void save(projectId)
         reads += 1
         if (api === next) api = null
       }
@@ -170,6 +195,15 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       return project.projectId
     },
 
+    /** 移除成了就给一个撤销用的函数。客户离开这一页以后再点撤销也要管用，所以记着当时的接口。 */
+    async removeProject(projectId: string): Promise<(() => Promise<void>) | undefined> {
+      const coding = api
+      // 刚挪过的窗口先存下来，撤销以后还是那个摆法。
+      if (pendingSaves.has(projectId)) await save(projectId)
+      if (!take(await ask((current) => current.removeProject({ projectId })))) return undefined
+      return async () => { take(await ask((current) => current.restoreProject({ projectId }), coding)) }
+    },
+
     async startConversation(projectId: string, providerId: CodeWorkbenchProviderId): Promise<string | undefined> {
       // 连点两下只开一格。
       if (starting) return undefined
@@ -180,7 +214,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       return conversationId
     },
 
-    /** 让断在半路的接着做。点一次只发一句，正在接的时候再点不算。 */
+    /** 让断在半路的接着做：做过事的说「继续」，没做过事的把原话再发一次。点一次只发一句，正在接的时候再点不算。 */
     async resume(projectId: string, conversationId: string): Promise<void> {
       if (resuming.has(conversationId)) return
       resuming.add(conversationId)
@@ -188,8 +222,14 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         show(projectId, conversationId)
         if (!await prepare(projectId, conversationId)) return
         await chat.reload(conversationId)
-        if (chat.getState().conversations[conversationId]?.status === 'ready') chat.say(conversationId, '继续')
-        else notify(unfinishedMessage)
+        const view = chat.getState().conversations[conversationId]
+        if (view?.status !== 'ready') return notify(unfinishedMessage)
+        const known = store.getState().snapshot.projects.flatMap(({ conversations }) => conversations).find((entry) => entry.conversationId === conversationId)
+        const next = decideTakeUp(view, known?.hasProgress)
+        if (next.kind === 'continue') chat.say(conversationId, '继续')
+        else if (next.kind === 'retry') chat.retry(conversationId, next.turnId)
+        else if (next.kind === 'resend') chat.resend(conversationId)
+        else if (next.kind === 'retype') notify('原来的内容无法显示，请重新输入')
       } finally {
         resuming.delete(conversationId)
       }
@@ -199,16 +239,6 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       take(await ask((coding) => coding.openFolder({ projectId })))
     },
 
-    async loadChanges(projectId: string): Promise<void> {
-      const put = (changes: ChangesState) => store.setState((current) => ({ ...current, changes: { ...current.changes, [projectId]: changes } }))
-      const before = store.getState().changes[projectId]
-      if (!before || before.status === 'failed') put({ status: 'loading' })
-      const result = await ask((coding) => coding.listChanges({ projectId }))
-      if (result.ok) put(toChangesState(result.data))
-      // 已经画出来的，不因为后来一次没读到就收走。
-      else if (store.getState().changes[projectId]?.status !== 'ready') put({ status: 'failed' })
-    },
-
     async setViewed(projectId: string, changeId: string, viewed: boolean): Promise<void> {
       const mark = (value: boolean) => store.setState((current) => {
         const changes = current.changes[projectId]
@@ -216,11 +246,14 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         return { ...current, changes: { ...current.changes, [projectId]: { ...changes, files: changes.files.map((file) => file.id === changeId ? { ...file, viewed: value } : file) } } }
       })
       mark(viewed)
+      // 正在读的那一次可能是点之前的样子，拿来画会把刚点的盖回去：不要了，存好以后重新读。
+      const interrupted = changeReads.delete(projectId)
       if (take(await ask((coding) => coding.setChangeViewed({ projectId, changeId, viewed }))) === undefined) mark(!viewed)
+      if (interrupted) await loadChanges(projectId)
     },
 
-    async addTask(projectId: string, title: string): Promise<void> {
-      take(await ask((coding) => coding.addTask({ projectId, title })))
+    async addTask(projectId: string, title: string): Promise<boolean> {
+      return take(await ask((coding) => coding.addTask({ projectId, title }))) !== undefined
     },
 
     async setTaskDone(taskId: string, done: boolean): Promise<void> {
@@ -233,8 +266,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       const assigned = take(await ask((coding) => coding.assignTask({ taskId, providerId })))
       if (!assigned) return undefined
       const { projectId, conversationId } = assigned
+      if (title !== undefined) drafts.set(conversationId, title)
       show(projectId, conversationId)
-      if (await prepare(projectId, conversationId) && title !== undefined) chat.setText(conversationId, title)
+      await prepare(projectId, conversationId)
       return projectId
     },
   }

@@ -121,9 +121,14 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     else notify('未找到这段对话')
   }
 
-  function respond({ conversationId }: RunningWork, decision: 'allow-once' | 'deny') {
-    const requestId = findConversation(snapshot, conversationId)?.conversation.approval?.requestId
-    if (requestId !== undefined) void chat.respondToApproval(conversationId, requestId, decision)
+  /** 只答画出来的那一条：点之前换了一条的，由主程序说已经过期。 */
+  function deny({ conversationId, approval }: RunningWork) {
+    if (approval) void chat.respondToApproval(conversationId, approval.requestId, 'deny')
+  }
+
+  async function removeProject(id: string) {
+    const undo = await code.removeProject(id)
+    if (undo) showToast({ text: '已从列表移除', actionLabel: '撤销', onAction: () => void undo() })
   }
 
   async function assign(taskId: string, toolId: CodeToolId) {
@@ -142,11 +147,14 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     onOpenSection: (section) => setView({ section }),
     onOpenProject: (id) => setView({ projectId: id }),
     onOpenConversation: openConversation,
+    onOpenProjectFolder: (id) => void code.openFolder(id),
+    onRemoveProject: (id) => void removeProject(id),
   }
 
   if (state.status !== 'ready') {
     return (
       <CodeLayout {...frame}>
+        {state.status === 'loading' && <div className="code-panel-note" role="status">正在读取</div>}
         {state.status === 'failed' && <div className="code-panel-note" role="alert"><span>项目读取失败</span><Button onClick={() => void code.reload()}><Icon name="refresh-cw" size={16} />重新读取</Button></div>}
       </CodeLayout>
     )
@@ -202,8 +210,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
           setView({ projectId: found.project.projectId })
           void code.resume(found.project.projectId, conversationId)
         }}
-        onApprove={(work) => respond(work, 'allow-once')}
-        onDeny={(work) => respond(work, 'deny')}
+        onDeny={deny}
       />
     )
   }
@@ -216,7 +223,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
         projectId={projectId}
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}
-        onAddTask={(title) => { if (projectId !== undefined) void code.addTask(projectId, title) }}
+        onAddTask={async (title) => projectId !== undefined && await code.addTask(projectId, title)}
         onDoneChange={(taskId, done) => void code.setTaskDone(taskId, done)}
         onAssign={(taskId, toolId) => void assign(taskId, toolId)}
         onOpenTask={(taskId) => openById(snapshot.tasks.find((task) => task.taskId === taskId)?.conversationId)}

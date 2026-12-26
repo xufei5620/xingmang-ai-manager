@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodeWorkbenchChanges, CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
-import { settle } from '../fake-bridge'
+import { createFakeConversation, createFakeMessage, settle } from '../fake-bridge'
 import { createCodeSession, type CodingApi } from './code-session'
 
 const time = '2026-12-26T00:00:00.000Z'
@@ -28,6 +28,7 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
     getWorkspace: vi.fn(async () => ok(snapshot)),
     addProject: vi.fn(async () => ok({ canceled: false, project: project('new') })),
     removeProject: vi.fn(async () => ok({ removed: true as const })),
+    restoreProject: vi.fn(async () => ok({ restored: true as const })),
     createConversation: vi.fn(async () => ok({ conversationId: 'fresh' })),
     openConversation: vi.fn(async () => ok({ resumed: false })),
     saveLayout: vi.fn(async () => ok({ saved: true as const })),
@@ -40,11 +41,13 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
     subscribe: vi.fn((listener: typeof emit) => { emit = listener; return unsubscribe }),
     ...change,
   } satisfies CodingApi
-  const conversations: Record<string, { status: string }> = {}
+  const conversations: Record<string, { status: string; detail?: ReturnType<typeof createFakeConversation> }> = {}
   const chat = {
-    open: vi.fn((id: string) => { conversations[id] = { status: 'ready' } }),
+    open: vi.fn((id: string) => { conversations[id] = { status: 'ready', detail: createFakeConversation(id) } }),
     reload: vi.fn(async () => undefined),
     say: vi.fn(),
+    retry: vi.fn(),
+    resend: vi.fn(),
     setText: vi.fn(),
     getState: () => ({ conversations }) as never,
   }
@@ -138,6 +141,21 @@ describe('coding page session', () => {
     expect(notify).toHaveBeenCalledTimes(1)
   })
 
+  it('sends the last words again when nothing had been done, and says so when they are gone', async () => {
+    const { session, api, chat, conversations, notify } = createFixture({ projects: [project('shop', [conversation('a', { state: 'failed', hasProgress: false }), conversation('b', { state: 'failed', hasProgress: false })])], tasks: [] })
+    session.connect(api)
+    await settle()
+    const asked = createFakeMessage('m1', 't1', 'user', '把首页改成蓝色')
+    chat.open.mockImplementationOnce((id) => { conversations[id] = { status: 'ready', detail: createFakeConversation(id, { messages: [asked], lastStopReason: 'network-disconnected', lastStopHasProgress: false }) } })
+    await Promise.all([session.resume('shop', 'a'), session.resume('shop', 'a')])
+    expect(chat.retry.mock.calls).toEqual([['a', 't1']])
+    expect(notify).not.toHaveBeenCalled()
+    await session.resume('shop', 'b')
+    expect(notify).toHaveBeenCalledExactlyOnceWith('原来的内容无法显示，请重新输入')
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).toHaveBeenCalledTimes(1)
+  })
+
   it('writes an assigned task into the composer without sending it', async () => {
     const { session, api, chat, layout } = createFixture({
       projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],
@@ -148,6 +166,53 @@ describe('coding page session', () => {
     expect(layout().focusedId).toBe('fresh')
     expect(chat.setText).toHaveBeenCalledExactlyOnceWith('fresh', '改首页颜色')
     expect(chat.say).not.toHaveBeenCalled()
+  })
+
+  it('still writes the assigned task once the conversation opens on a later try, and only then', async () => {
+    const { session, api, chat } = createFixture({
+      projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],
+    })
+    vi.mocked(api.openConversation).mockResolvedValueOnce(refused('FOLDER_MISSING', '无法使用该文件夹'))
+    session.connect(api)
+    await settle()
+    expect(await session.assignTask('t1', 'claude')).toBe('shop')
+    expect(session.getState().opened.fresh).toEqual({ status: 'failed', text: '无法使用该文件夹' })
+    expect(chat.setText).not.toHaveBeenCalled()
+    expect(await session.prepare('shop', 'fresh')).toBe(true)
+    await session.prepare('shop', 'fresh')
+    expect(chat.setText).toHaveBeenCalledExactlyOnceWith('fresh', '改首页颜色')
+  })
+
+  it('tells the page whether a task was saved', async () => {
+    const { session, api, notify } = createFixture()
+    session.connect(api)
+    await settle()
+    expect(await session.addTask('shop', '改首页颜色')).toBe(false)
+    expect(notify).toHaveBeenCalledExactlyOnceWith('保存失败')
+    vi.mocked(api.addTask).mockResolvedValueOnce(ok({ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }) as never)
+    expect(await session.addTask('shop', '改首页颜色')).toBe(true)
+  })
+
+  it('takes a removal back with the windows as they were, also after the page was left', async () => {
+    const { session, api, notify } = createFixture()
+    const disconnect = session.connect(api)
+    await settle()
+    session.setLayout('shop', { windowIds: ['b'], views: {} })
+    const undo = await session.removeProject('shop')
+    expect(api.saveLayout).toHaveBeenCalledExactlyOnceWith({ projectId: 'shop', layout: { windowIds: ['b'] } })
+    expect(vi.mocked(api.saveLayout).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.removeProject).mock.invocationCallOrder[0])
+    disconnect()
+    await undo?.()
+    expect(api.restoreProject).toHaveBeenCalledExactlyOnceWith({ projectId: 'shop' })
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('offers no undo when a project was not removed, and says why', async () => {
+    const { session, api, notify } = createFixture(undefined, { removeProject: async () => refused('PROJECT_BUSY', '项目里还有对话在进行') })
+    session.connect(api)
+    await settle()
+    expect(await session.removeProject('shop')).toBeUndefined()
+    expect(notify).toHaveBeenCalledExactlyOnceWith('项目里还有对话在进行')
   })
 
   it('keeps the changes on screen when a later reading fails, and takes back a mark that was not saved', async () => {
@@ -173,6 +238,37 @@ describe('coding page session', () => {
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
     await session.loadChanges('site')
     expect(session.getState().changes.site).toEqual({ status: 'failed' })
+  })
+
+  it('draws only the last reading of the changes, and reads again when a mark was made meanwhile', async () => {
+    const { session, api } = createFixture()
+    session.connect(api)
+    const file = (viewed: boolean) => ({ changeId: 'c1', name: 'a.txt', kind: 'modified' as const, added: 1, removed: 0, lines: [], viewed })
+    const answers: Array<(files: ReturnType<typeof file>[]) => void> = []
+    vi.mocked(api.listChanges).mockImplementation(() => new Promise((resolve) => { answers.push((files) => resolve(ok({ status: 'ready', truncated: false, files }))) }))
+    const names = () => {
+      const changes = session.getState().changes.shop
+      return changes.status === 'ready' ? changes.files.map(({ id, viewed }) => [id, viewed]) : changes.status
+    }
+    void session.loadChanges('shop')
+    void session.loadChanges('shop')
+    expect(names()).toBe('loading')
+    answers[1]([file(false)])
+    await settle()
+    answers[0]([])
+    await settle()
+    expect(names()).toEqual([['c1', false]])
+
+    void session.loadChanges('shop')
+    const marking = session.setViewed('shop', 'c1', true)
+    await settle()
+    answers[2]([file(false)])
+    await settle()
+    expect(names()).toEqual([['c1', true]])
+    answers[3]([file(true)])
+    await marking
+    expect(names()).toEqual([['c1', true]])
+    expect(answers).toHaveLength(4)
   })
 
   it('never lets an older reading replace a newer event, and stays quiet while the sign-in changes', async () => {

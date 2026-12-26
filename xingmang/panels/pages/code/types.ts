@@ -132,8 +132,10 @@ export interface RunningWork {
   state: 'approval' | 'running' | 'failed' | 'stopped' | 'done'
   /** 正在做哪一步，或者为什么停了。 */
   detail?: string
-  /** 等批准时要运行的命令。 */
-  command?: string
+  /** 只在等批准时有。要做的是什么到对话里看全，这里只说是不是运行命令。 */
+  approval?: { requestId: string; runsCommand: boolean }
+  /** 断掉的那一轮做没做过事。不知道就不给，当作做过。 */
+  hasProgress?: boolean
   /** 0 到 1。不知道就不给，不编一个数。 */
   progress?: number
   timeLabel?: string

@@ -20,6 +20,12 @@ export function isUnfinished({ state }: Pick<CodeConversation, 'state'>): boolea
   return state !== 'done' && state !== 'idle'
 }
 
+/** 里面还有事没完的项目不能从列表里拿掉。等客户处理的先说。 */
+export function describeProjectActivity({ conversations }: Pick<CodeProject, 'conversations'>): string | undefined {
+  if (conversations.some((conversation) => markOf(conversation) === 'waiting')) return '待处理'
+  return conversations.some(({ state }) => state === 'running') ? '进行中' : undefined
+}
+
 export interface ConversationRow {
   conversation: CodeConversation
   depth: number

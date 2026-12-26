@@ -5,8 +5,10 @@ import { CodePreview } from '../../fixtures/CodePreview'
 import { allFeatures } from '../../fixtures/open-features'
 import { ChangesPanel, type ChangesState } from './ChangesPanel'
 import type { CodeFrameProps } from './CodeColumn'
+import { describeProjectActivity } from './code-view'
+import { RunningPage } from './RunningPage'
 import { ToolsPage } from './ToolsPage'
-import type { CodeCapabilities } from './types'
+import type { CodeCapabilities, CodeConversationState, RunningWork } from './types'
 import { WorkspacePage } from './WorkspacePage'
 
 const back = { label: '首页', onBack: () => undefined }
@@ -42,7 +44,43 @@ function changes(state: ChangesState, onRevert?: () => void): string {
   return renderToStaticMarkup(<ChangesPanel state={state} onReload={doNothing} onRevert={onRevert} onViewedChange={doNothing} />)
 }
 
+function running(...works: ReadonlyArray<Partial<RunningWork>>): string {
+  return renderToStaticMarkup(
+    <RunningPage
+      {...frame({})}
+      works={works.map((work, index) => ({ id: `w${index}`, conversationId: `w${index}`, toolId: 'codex', title: '预约功能', projectName: '陶艺课预约', state: 'approval', ...work }))}
+      onOpenWork={doNothing}
+      onStop={doNothing}
+      onContinue={doNothing}
+      onDeny={doNothing}
+    />,
+  )
+}
+
 describe('the coding pages', () => {
+  it('only lets a customer refuse from the running page, or look at what is asked', () => {
+    const html = running({ approval: { requestId: 'r1', runsCommand: true } })
+    expect(html).toContain('Codex 请求运行命令')
+    for (const shown of ['拒绝', '查看']) expect(html, shown).toContain(shown)
+    expect(html).not.toContain('允许')
+    expect(running({ approval: { requestId: 'r1', runsCommand: false } })).toContain('Codex 等待确认')
+  })
+
+  it('offers to try again only when nothing had been done before it stopped', () => {
+    const again = (work: Partial<RunningWork>) => [...running(work).matchAll(/继续|重试/g)].map(([label]) => label)
+    expect(again({ state: 'failed', hasProgress: false })).toEqual(['重试'])
+    expect(again({ state: 'stopped', hasProgress: true })).toEqual(['继续'])
+    expect(again({ state: 'failed' })).toEqual(['继续'])
+  })
+
+  it('names what keeps a project in the list, what waits for the customer first', () => {
+    const activity = (...states: CodeConversationState[]) => describeProjectActivity({ conversations: states.map((state) => ({ id: state, toolId: 'codex', title: state, state })) as never })
+    expect(activity('done', 'idle', 'failed')).toBeUndefined()
+    expect(activity('done', 'running')).toBe('进行中')
+    expect(activity('running', 'approval')).toBe('待处理')
+    expect(activity('answer')).toBe('待处理')
+  })
+
   it('draws every screen without an undefined value', () => {
     for (const [name, scenario] of Object.entries(codeScenarios)) {
       const html = renderToStaticMarkup(<CodePreview scenario={scenario} openFeatures={allFeatures} back={back} onNotify={doNothing} />)

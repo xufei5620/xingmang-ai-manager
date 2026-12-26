@@ -25,6 +25,11 @@
 .code-record.nested + .code-record.nested::before { top: -17px; height: 34px; }
 .code-record .xm-pending-tag { height: 18px; line-height: 18px; padding: 0 4px; border-radius: 5px; }
 
+/* 项目那一行的“更多”，在“新建窗口”左边。菜单开着时不跟着鼠标消失。 */
+.xm-column-folder > .code-project-more { right: 35px; }
+.xm-column-folder > .code-project-more[aria-expanded='true'] { opacity: 1; }
+.xm-column-folder:is(:hover, :focus-within):has(> .code-project-more) > .xm-column-name { padding-right: 66px; }
+
 /* 顶上一排 */
 .code-bar { position: absolute; left: 18px; right: 146px; top: 10px; height: 44px; display: flex; align-items: center; gap: 9px; }
 .code-bar.wide { left: 12px; }
@@ -267,7 +272,6 @@
 .code-approval + .code-approval { margin-top: 10px; }
 .code-approval > .text { margin-left: 5px; }
 .code-app .code-approval .text > small { color: var(--ink-2); }
-.code-approval code { font: 12px var(--font-mono); font-variant-ligatures: none; margin-left: 14px; }
 .code-running-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .code-running-card { padding: 17px 16px 15px 18px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); cursor: pointer; transition: box-shadow .18s; }
 .code-running-card:hover { box-shadow: 0 0 0 1px var(--line-2), 0 10px 26px #12294d1f; }

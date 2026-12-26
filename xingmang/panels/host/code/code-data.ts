@@ -109,16 +109,16 @@ export function toRecentWorks(snapshot: CodeWorkbenchSnapshot, now: Date): Reado
 export function toRunningWorks(snapshot: CodeWorkbenchSnapshot, now: Date): ReadonlyArray<RunningWork> {
   let finished = 0
   return listEntries(snapshot).flatMap(({ project, conversation }): RunningWork[] => {
-    const { conversationId, providerId, title, state, detail, approval, updatedAt } = conversation
+    const { conversationId, providerId, title, state, detail, approval, hasProgress, updatedAt } = conversation
     if (state === 'idle') return []
     // 停下来很久的不一直挂在「进行中」下面，对话还在左边。
     if ((state === 'failed' || state === 'stopped') && !isRecent(updatedAt, now)) return []
     if (state === 'done' && (finished += 1) > maxFinished) return []
     const work = { id: conversationId, conversationId, toolId: toolIds[providerId], title, projectName: project.name, timeLabel: formatUpdatedAt(updatedAt, now) }
-    if (state === 'awaiting-approval') return [{ ...work, state: 'approval', command: approval?.command }]
+    if (state === 'awaiting-approval') return [{ ...work, state: 'approval', approval }]
     // 提问要在对话里答，这里只提醒一句。
     if (state === 'awaiting-answer') return [{ ...work, state: 'running', detail: '等待回答' }]
-    return [{ ...work, state, detail }]
+    return [{ ...work, state, detail, hasProgress }]
   })
 }
 

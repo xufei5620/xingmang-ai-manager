@@ -300,12 +300,12 @@ export const recentCodeWorks: ReadonlyArray<RecentWork> = [
   { id: 'orders-merge', toolId: 'deepseek', title: '合并三张订单表', projectName: '订单表格', timeLabel: '昨天' },
 ]
 
-function running(conversationId: string, toolId: CodeToolId, title: string, projectName: string, rest: Pick<RunningWork, 'state' | 'detail' | 'command' | 'progress' | 'timeLabel'>): RunningWork {
+function running(conversationId: string, toolId: CodeToolId, title: string, projectName: string, rest: Pick<RunningWork, 'state' | 'detail' | 'approval' | 'progress' | 'timeLabel'>): RunningWork {
   return { id: conversationId, conversationId, toolId, title, projectName, ...rest }
 }
 
 export const runningWorks: ReadonlyArray<RunningWork> = [
-  running('pottery-booking', 'codex', '预约功能', '陶艺课预约', { state: 'approval', command: 'npm install sms-kit' }),
+  running('pottery-booking', 'codex', '预约功能', '陶艺课预约', { state: 'approval', approval: { requestId: 'sms-kit', runsCommand: true } }),
   running('pottery-page', 'claude-code', '陶艺课预约网页', '陶艺课预约', { state: 'running', detail: '等待子任务结果', progress: .66 }),
   running('pottery-copy', 'deepseek', '撰写页面文案', '陶艺课预约', { state: 'running', detail: '正在撰写约满提示', progress: .5 }),
   running('sales-report', 'claude-code', '每日销售报表', '每日销售报表', { state: 'running', detail: '正在生成近 7 天图表', progress: .5 }),

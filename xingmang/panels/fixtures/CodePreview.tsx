@@ -255,7 +255,7 @@ export function CodePreview({ scenario, openFeatures, back, onNotify }: CodePrev
       />
     )
   }
-  if (view.section === 'running') return <RunningPage {...frame} works={runningWorks} onOpenWork={notYet} onStop={notYet} onContinue={notYet} onApprove={notYet} onDeny={notYet} />
+  if (view.section === 'running') return <RunningPage {...frame} works={runningWorks} onOpenWork={notYet} onStop={notYet} onContinue={notYet} onDeny={notYet} />
   if (view.section === 'tasks') {
     return (
       <TasksPage
@@ -264,7 +264,10 @@ export function CodePreview({ scenario, openFeatures, back, onNotify }: CodePrev
         projectId={toolProjectId}
         onProjectChange={setToolProjectId}
         onAddFolder={notYet}
-        onAddTask={(title) => setTasks((before) => [{ id: `task-${before.length}`, title, projectName: '陶艺课预约', projectIcon: 'calendar-check', state: 'todo', timeLabel: '刚刚' }, ...before])}
+        onAddTask={async (title) => {
+          setTasks((before) => [{ id: `task-${before.length}`, title, projectName: '陶艺课预约', projectIcon: 'calendar-check', state: 'todo', timeLabel: '刚刚' }, ...before])
+          return true
+        }}
         onDoneChange={(id, done) => setTasks((before) => before.map((task) => task.id === id ? { ...task, state: done ? 'done' : 'todo' } : task))}
         onAssign={notYet}
         onOpenTask={notYet}
