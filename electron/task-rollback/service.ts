@@ -66,6 +66,7 @@ import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/
 
 const previewLifetimeMs = 5 * 60_000
 const maximumCommandItems = 200
+const stillWritingMessage = '未能确认程序已关闭，文件可能仍在变化，请稍后再试。仍然不行时，请重启电脑。'
 const uncheckedCommandNotice = '文件太多，没有逐个核对'
 
 const failureMessages: Readonly<Record<TaskRollbackFailureReason, string>> = {
@@ -171,6 +172,8 @@ export interface TaskChangeRecorder {
   finishTask(taskId: string, status: 'completed' | 'interrupted' | 'failed', reason?: TaskInterruptionProgress['interruptionReason']): Promise<void>
   /** 记录过了保留期、已经清掉时是 false，要重新 beginTask。 */
   resumeTask(taskId: string): Promise<boolean>
+  /** 任务停了，但有工具没确认关掉：在它关掉之前，这个任务改过的文件不能撤销，也不能恢复。 */
+  setMayStillWrite(taskId: string, value: boolean): void
   recordReview(taskId: string, review: TaskReviewRecord): Promise<void>
   handleAccountChange(): void
   prune(): Promise<void>
@@ -321,6 +324,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   const owners = new Map<string, Map<string, StoredTask>>()
   /** 这次打开以后开始、还没做完的。只有它们的副本不许清。 */
   const running = new Set<string>()
+  /** 只在内存里：重开电脑以后，没关掉的工具也没了。 */
+  const stillWriting = new Set<string>()
   const versions = new Map<string, number>()
   const previews = new Map<string, IssuedPreview>()
   const candidates = new Map<string, IssuedCandidate>()
@@ -554,7 +559,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function isUsedByRunningTask(task: StoredTask, change: StoredChange): Promise<boolean> {
     const keys = new Set(changePaths(change).map((value) => locationKey(task.folder, value)))
     for (const other of (await tasksOf(task.owner)).values()) {
-      if (other === task || other.status !== 'running') continue
+      if (other === task || other.status !== 'running' && !stillWriting.has(other.taskId)) continue
       if (other.changes.some((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && changePaths(item).some((value) => keys.has(locationKey(other.folder, value))))) return true
     }
     return false
@@ -576,6 +581,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function findBlock(task: StoredTask, change: StoredChange): Promise<readonly [TaskRollbackBlockReason, string] | null> {
     if (change.operation !== null) return ['ran-by-command', TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE]
     if (task.status === 'running') return ['task-still-running', '任务仍在进行，请等待完成或停止后再撤销。']
+    if (stillWriting.has(task.taskId)) return ['task-still-running', stillWritingMessage]
     if (change.status === 'rolled-back') return ['already-rolled-back', '已撤销，可以恢复。']
     if (change.supersededBy !== null) return ['already-rolled-back', '已随更早的修改一起撤销。']
     if (await isUsedByRunningTask(task, change)) return ['task-still-running', '另一个任务正在修改此文件，请等待完成或停止后再撤销。']
@@ -897,16 +903,22 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           status: 'active',
           updatedAt: timestamp(),
         }
+        // 副本为了腾地方清掉了，最初的样子已经找不回：从现在这一版重新记起，不能当成还留着。
+        const lostCopy = !isNew && change.copy !== null && !await store.hasCopy(task, change.copy)
         // Only the very first version is kept. Whatever changed after the last write we
         // checked is in no copy, so it must not be overwritten without asking. While a write
         // is still pending the file is supposed to look different.
         if (!isNew && stats && input.kind !== 'move' && !change.pending && !await matches(folder, file.relative, change.after)) {
           const present = await inspect(file)
-          const keptAlready = change.copy !== null && sameContent(present, change.before)
+          const keptAlready = change.copy !== null && !lostCopy && sameContent(present, change.before)
           const currentVersion = versionOf(present)
           if (!keptAlready && currentVersion !== input.customerAcceptedEdit) {
             return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion }
           }
+        }
+        if (lostCopy) {
+          const present = stats ? await inspect(file) : null
+          Object.assign(change, { originalPath: stats ? file.relative : null, currentPath: file.relative, before: present, after: present, copy: null })
         }
         const needsCopy = stats !== null && input.kind !== 'move' && change.originalPath !== null && !change.oversized && change.copy === null
         if (needsCopy && stats.size > limits.maxSingleFileBytes) {
@@ -1081,6 +1093,16 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       await announce(task)
     }),
 
+    setMayStillWrite(taskId, value) {
+      if (value) stillWriting.add(taskId)
+      else stillWriting.delete(taskId)
+      // 能不能撤销跟着变了，打开着的画面要重新显示。
+      void enqueue(async () => {
+        const task = await currentTask(taskId)
+        if (task) await announce(task)
+      }).catch(() => undefined)
+    },
+
     resumeTask: (taskId) => enqueue(async () => {
       const task = await currentTask(taskId)
       if (!task) return false
@@ -1147,6 +1169,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const retryIds = parseIds(input.retryFileChangeIds)
       if (retryIds === null || !['whole-task', 'single-file', 'retry-failed'].includes(input.scope)) return refuse('INVALID_INPUT', '操作未完成，请重试。')
       if (task.status === 'running') return refuse('TASK_STILL_RUNNING', '任务仍在进行，请等待完成或停止后再撤销。')
+      if (stillWriting.has(task.taskId)) return refuse('TASK_STILL_RUNNING', stillWritingMessage)
       const items = await buildItems(task)
       let targets = items
       if (input.scope === 'single-file') {
@@ -1221,6 +1244,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const retryIds = parseIds(input.retryFileChangeIds)
       if (!choices || retryIds === null) return refuse('INVALID_INPUT', '操作未完成，请重试。')
       if (task.status === 'running') return refuse('TASK_STILL_RUNNING', '任务仍在进行，请等待完成或停止后再撤销。')
+      if (stillWriting.has(task.taskId)) return refuse('TASK_STILL_RUNNING', stillWritingMessage)
       const expired = refuse('PREVIEW_INVALID_OR_EXPIRED', '文件有变化，请重新确认。', { retryable: true, actionHint: 'retry' })
       const preview = previews.get(input.previewId)
       if (
@@ -1314,6 +1338,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const retryIds = parseIds(input.retryFileChangeIds)
       if (!choices || retryIds === null) return refuse('INVALID_INPUT', '操作未完成，请重试。')
       if (task.status === 'running') return refuse('TASK_STILL_RUNNING', '任务仍在进行，请等待完成或停止后再恢复。')
+      if (stillWriting.has(task.taskId)) return refuse('TASK_STILL_RUNNING', stillWritingMessage)
       const rollback = task.rollbacks.find(({ rollbackId }) => rollbackId === input.rollbackRecordId)
       if (!rollback) return refuse('ROLLBACK_RECORD_NOT_FOUND', '没有找到这次撤销的记录。')
       const before = toRecordSummary(task, rollback)
