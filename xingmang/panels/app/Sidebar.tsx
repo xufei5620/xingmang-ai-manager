@@ -9,6 +9,7 @@ import { classNames } from '../ui/class-names'
 import { Button, IconButton } from '../ui/controls'
 import { Icon } from '../ui/Icon'
 import { formatBalance } from './balance'
+import { isPageOpen } from './features'
 import { useSidebarTooltip } from './use-sidebar-tooltip'
 import type { SidebarNotice, SidebarProps } from './types'
 
@@ -19,6 +20,9 @@ interface SidebarRefs {
 
 function Notice({ notice, collapsed, onAction }: { notice: SidebarNotice; collapsed: boolean; onAction?(): void }) {
   if (collapsed) {
+    if (!onAction) {
+      return <span className={classNames('xm-notice', notice.tone)} role="status" tabIndex={0} data-tip={notice.title} aria-label={notice.title}><Icon name={notice.icon} /></span>
+    }
     const hint = `${notice.title}，${notice.actionLabel}`
     return (
       <button type="button" className={classNames('xm-notice', notice.tone)} data-tip={hint} aria-label={hint} onClick={onAction}>
@@ -30,13 +34,15 @@ function Notice({ notice, collapsed, onAction }: { notice: SidebarNotice; collap
     <div className={classNames('xm-notice', notice.tone)} role="status">
       <Icon name={notice.icon} />
       <span className="xm-spacer"><b>{notice.title}</b><small>{notice.detail}</small></span>
-      <button type="button" onClick={onAction}>{notice.actionLabel}</button>
+      {onAction && <button type="button" onClick={onAction}>{notice.actionLabel}</button>}
     </div>
   )
 }
 
 export function Sidebar(props: SidebarProps & SidebarRefs) {
-  const { entries, apps, account, activeId, collapsed, theme, notice, openPanel } = props
+  const { openFeatures, account, activeId, collapsed, theme, notice, openPanel } = props
+  const entries = props.entries.filter(({ id }) => isPageOpen(id, openFeatures))
+  const apps = props.apps.filter(({ id }) => isPageOpen(id, openFeatures))
   const tooltip = useSidebarTooltip(collapsed)
   const dark = theme === 'dark'
   const balance = formatBalance(account.balance)
@@ -68,36 +74,42 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
             </button>
           ))}
         </nav>
-        <div className="xm-sidebar-heading"><span>我的应用</span></div>
-        <nav aria-label="我的应用">
-          {apps.map((app) => (
-            <button
-              key={app.id}
-              type="button"
-              className="xm-nav-item app"
-              aria-current={app.id === activeId ? 'page' : undefined}
-              aria-label={app.label}
-              data-tip={app.label}
-              onClick={() => props.onNavigate(app.id)}
-            >
-              <AppTile icon={app.icon} background={app.background} size={30} /><span className="xm-nav-label">{app.label}</span>
-            </button>
-          ))}
-        </nav>
+        {apps.length > 0 && (
+          <>
+            <div className="xm-sidebar-heading"><span>我的应用</span></div>
+            <nav aria-label="我的应用">
+              {apps.map((app) => (
+                <button
+                  key={app.id}
+                  type="button"
+                  className="xm-nav-item app"
+                  aria-current={app.id === activeId ? 'page' : undefined}
+                  aria-label={app.label}
+                  data-tip={app.label}
+                  onClick={() => props.onNavigate(app.id)}
+                >
+                  <AppTile icon={app.icon} background={app.background} size={30} /><span className="xm-nav-label">{app.label}</span>
+                </button>
+              ))}
+            </nav>
+          </>
+        )}
       </div>
       <span className="xm-spacer" />
       {notice && <Notice notice={notice} collapsed={collapsed} onAction={props.onNoticeAction} />}
-      <button
-        type="button"
-        className="xm-nav-item minor"
-        aria-current={activeId === 'tools' ? 'page' : undefined}
-        aria-label="AI 智能体"
-        data-tip="AI 智能体"
-        onClick={() => props.onNavigate('tools')}
-      >
-        <Icon name="bot" size={18} /><span className="xm-nav-label">AI 智能体</span>
-      </button>
-      {collapsed ? balanceLow && (
+      {openFeatures.has('agents') && (
+        <button
+          type="button"
+          className="xm-nav-item minor"
+          aria-current={activeId === 'agents' ? 'page' : undefined}
+          aria-label="AI 智能体"
+          data-tip="AI 智能体"
+          onClick={() => props.onNavigate('agents')}
+        >
+          <Icon name="bot" size={18} /><span className="xm-nav-label">AI 智能体</span>
+        </button>
+      )}
+      {collapsed ? balanceLow && openFeatures.has('recharge') && (
         <button type="button" className="xm-nav-item low-balance" data-tip={`余额 ${balance}，去充值`} aria-label={`余额 ${balance}，去充值`} onClick={props.onRecharge}>
           <Icon name="wallet" />
         </button>
@@ -108,7 +120,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
           {account.balance === null && (account.balanceLoading
             ? <span className="loading" role="status" title="正在读取余额" aria-label="正在读取余额"><Icon name="loader-circle" size={16} /></span>
             : <IconButton icon="refresh-cw" iconSize={16} className="reload" label="余额读取失败，重新读取" onClick={props.onReloadBalance} />)}
-          <Button variant={balanceLow ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>
+          {openFeatures.has('recharge') && <Button variant={balanceLow ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>}
         </div>
       )}
       <div className="xm-account-row">
@@ -124,20 +136,22 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
         >
           <Avatar name={account.name} size={36} imageUrl={account.avatarUrl} /><b className="xm-nav-label">{account.name}</b>
         </button>
-        <button
-          ref={props.messagesRef}
-          type="button"
-          className="xm-icon-button messages"
-          title={collapsed ? undefined : '消息'}
-          aria-haspopup="menu"
-          aria-expanded={openPanel === 'messages'}
-          aria-label={account.unreadCount ? `消息，${account.unreadCount} 条未读` : '消息'}
-          data-tip="消息"
-          onClick={props.onOpenMessages}
-        >
-          <Icon name="bell" />
-          {account.unreadCount > 0 && <i className="xm-unread">{unread}</i>}
-        </button>
+        {openFeatures.has('messages') && (
+          <button
+            ref={props.messagesRef}
+            type="button"
+            className="xm-icon-button messages"
+            title={collapsed ? undefined : '消息'}
+            aria-haspopup="menu"
+            aria-expanded={openPanel === 'messages'}
+            aria-label={account.unreadCount ? `消息，${account.unreadCount} 条未读` : '消息'}
+            data-tip="消息"
+            onClick={props.onOpenMessages}
+          >
+            <Icon name="bell" />
+            {account.unreadCount > 0 && <i className="xm-unread">{unread}</i>}
+          </button>
+        )}
       </div>
       {tooltip.element}
     </aside>

@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react'
+import type { OpenFeatures } from '../../app/features'
 import { classNames } from '../../ui/class-names'
 import { Button, MenuRow, Segmented, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
@@ -204,6 +205,7 @@ export interface AddMenuOptions {
 }
 
 interface AddMenuProps extends AddMenuActions, AddMenuOptions {
+  openFeatures: OpenFeatures
   acceptsImages: boolean
   modelName: string
   planMode?: { label: string; enabled: boolean; onChange(enabled: boolean): void }
@@ -222,6 +224,7 @@ function SubmenuHeading({ title, onBack }: { title: string; onBack(): void }) {
 }
 
 export function AddMenu(props: AddMenuProps) {
+  const { openFeatures } = props
   const [submenu, setSubmenu] = useState<'folder' | 'skills' | null>(null)
   const checked = <Icon name="check" size={16} className="xm-menu-check" />
   if (submenu === 'folder') {
@@ -257,9 +260,9 @@ export function AddMenu(props: AddMenuProps) {
       <MenuRow icon="paperclip" label={props.acceptsImages ? '上传图片和文件' : '上传文件'} onSelect={props.onUpload} />
       {!props.acceptsImages && <MenuRow icon="image-off" label="图片" hint={`${props.modelName} 不支持图片`} disabled />}
       <MenuRow icon="folder" label="工作文件夹" hint={folder?.name ?? newFolderLabel} opensMore onSelect={() => setSubmenu('folder')} />
-      <MenuRow icon="wand-sparkles" label="使用技能" hint={skillCount ? `${skillCount} 个` : ''} opensMore onSelect={() => setSubmenu('skills')} />
-      <MenuRow icon="mouse-pointer-click" label="电脑操控" hint={desktopControlHints[props.desktopControl]} opensMore={props.desktopControl === 'off'} onSelect={props.onDesktopControl} />
-      <MenuRow icon="lightbulb" label="从灵感开始" opensMore onSelect={props.onInspiration} />
+      {openFeatures.has('skills') && <MenuRow icon="wand-sparkles" label="使用技能" hint={skillCount ? `${skillCount} 个` : ''} opensMore onSelect={() => setSubmenu('skills')} />}
+      {openFeatures.has('desktop-control') && <MenuRow icon="mouse-pointer-click" label="电脑操控" hint={desktopControlHints[props.desktopControl]} opensMore={props.desktopControl === 'off'} onSelect={props.onDesktopControl} />}
+      {openFeatures.has('inspiration') && <MenuRow icon="lightbulb" label="从灵感开始" opensMore onSelect={props.onInspiration} />}
       {props.planMode && (
         <>
           <div className="xm-menu-rule" />

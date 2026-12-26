@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { allFeatures, firstReleaseFeatures } from '../fixtures/open-features'
 import { loadingBalanceAccount, lowBalanceAccount, offlineNotice, sidebarAccount, sidebarApps, sidebarEntries, unreadBalanceAccount } from '../fixtures/shell'
 import { Sidebar } from './Sidebar'
 import type { SidebarProps } from './types'
@@ -9,6 +10,7 @@ function doNothing() {}
 function render(change: Partial<SidebarProps> = {}): string {
   return renderToStaticMarkup(
     <Sidebar
+      openFeatures={allFeatures}
       entries={sidebarEntries}
       apps={sidebarApps}
       account={sidebarAccount}
@@ -22,9 +24,15 @@ function render(change: Partial<SidebarProps> = {}): string {
       onReloadBalance={doNothing}
       onOpenAccount={doNothing}
       onOpenMessages={doNothing}
+      onNoticeAction={doNothing}
       {...change}
     />,
   )
+}
+
+/** 每个按钮读出来叫什么。 */
+function readButtons(html: string): string[] {
+  return [...html.matchAll(/<button([^>]*)>(.*?)<\/button>/g)].map(([, attributes = '', content = '']) => /aria-label="([^"]*)"/.exec(attributes)?.[1] ?? content.replace(/<[^>]*>/g, ''))
 }
 
 describe('sidebar', () => {
@@ -79,5 +87,27 @@ describe('sidebar', () => {
   it('shows a service notice with its action in both widths', () => {
     expect(render({ notice: offlineNotice })).toContain('正在重新连接')
     expect(render({ notice: offlineNotice, collapsed: true })).toContain('网络已断开，检测')
+  })
+
+  it('shows a notice without a button when nothing can be done about it', () => {
+    const html = render({ notice: offlineNotice, onNoticeAction: undefined })
+    expect(html).toContain('网络已断开')
+    expect(html).not.toContain('检测')
+    const collapsed = render({ notice: offlineNotice, collapsed: true, onNoticeAction: undefined })
+    expect(collapsed).toContain('aria-label="网络已断开"')
+    expect(collapsed).not.toContain('检测')
+  })
+
+  it('keeps only the brand, search, home and the account when nothing else is open', () => {
+    expect(readButtons(render({ openFeatures: new Set() }))).toEqual(['星芒 AI，返回首页', '搜索', '首页', 'Alex 的账号'])
+    expect(readButtons(render({ openFeatures: new Set(), collapsed: true, account: lowBalanceAccount }))).toEqual(['星芒 AI，返回首页', '搜索', '首页', 'Alex 的账号'])
+    expect(render({ openFeatures: new Set() })).not.toContain('我的应用')
+  })
+
+  it('leaves the open entries in their usual order and the balance in place', () => {
+    const html = render({ openFeatures: firstReleaseFeatures })
+    expect(readButtons(html)).toEqual(['星芒 AI，返回首页', '搜索', '首页', '历史对话', '充值', 'Alex 的账号'])
+    expect(html).toContain('¥128.50')
+    expect(readButtons(render({ openFeatures: new Set(['skills', 'mail', 'apps', 'coding']) }))).toEqual(['星芒 AI，返回首页', '搜索', '首页', '应用中心', '技能插件', '智能编程', '邮件汇报', 'Alex 的账号'])
   })
 })

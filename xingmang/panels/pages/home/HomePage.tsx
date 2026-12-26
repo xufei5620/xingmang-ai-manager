@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
+import type { OpenFeatures } from '../../app/features'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
@@ -14,13 +15,15 @@ import { WeatherLayer } from './WeatherLayer'
 import './home.css'
 
 export interface HomePageProps {
+  /** 首页和输入框里通往别处的入口，没在里面的不显示。 */
+  openFeatures: OpenFeatures
   dark: boolean
   now: Date
   hero: HeroPreferences
   /** 截图比对和设置里预览时，直接指定画面。 */
   sceneOverride?: Partial<HeroScene>
   cities: ReadonlyArray<HeroCity>
-  composer: Omit<ComposerProps, 'containerRef'>
+  composer: Omit<ComposerProps, 'containerRef' | 'openFeatures'>
   quickStart: ReadonlyArray<QuickStartItem>
   recentWorks: ReadonlyArray<RecentWork>
   onHeroChange(change: Partial<HeroPreferences>): void
@@ -36,7 +39,7 @@ export function HomePage(props: HomePageProps) {
   const backgroundButton = useRef<HTMLButtonElement>(null)
   const [choosingBackground, setChoosingBackground] = useState(false)
   const [typingCount, setTypingCount] = useState(0)
-  const { cities, dark, hero, now, sceneOverride } = props
+  const { cities, dark, hero, now, openFeatures, sceneOverride } = props
   const scene = useMemo<HeroScene>(() => {
     const weather = cities.find(({ name }) => name === hero.city)?.weather ?? 'clear'
     return { ...resolveHeroScene({ now, preferences: hero, weather, dark }), ...sceneOverride }
@@ -60,6 +63,7 @@ export function HomePage(props: HomePageProps) {
             <h1>想做什么，交给星芒</h1>
             <Composer
               {...props.composer}
+              openFeatures={openFeatures}
               containerRef={composerBox}
               onTextChange={(text) => {
                 setTypingCount((count) => count + 1)
@@ -69,12 +73,12 @@ export function HomePage(props: HomePageProps) {
           </div>
           <WeatherLayer effect={resolveWeatherEffect(scene)} dark={dark} composer={composerBox} typingCount={typingCount} />
           <section className="home-section" aria-labelledby="home-quick-start-title">
-            <header><h2 id="home-quick-start-title">快速开始</h2><Button variant="quiet" onClick={props.onMoreIdeas}>更多灵感<Icon name="chevron-right" size={16} /></Button></header>
-            <QuickStart items={props.quickStart} onSelect={props.onQuickStart} />
+            <header><h2 id="home-quick-start-title">快速开始</h2>{openFeatures.has('inspiration') && <Button variant="quiet" onClick={props.onMoreIdeas}>更多灵感<Icon name="chevron-right" size={16} /></Button>}</header>
+            <QuickStart items={props.quickStart} showHelpers={openFeatures.has('teamwork')} onSelect={props.onQuickStart} />
           </section>
           {props.recentWorks.length > 0 && (
             <section className="home-section works" aria-labelledby="home-works-title">
-              <header><h2 id="home-works-title">最近作品</h2><Button variant="quiet" onClick={props.onAllWorks}>全部<Icon name="chevron-right" size={16} /></Button></header>
+              <header><h2 id="home-works-title">最近作品</h2>{openFeatures.has('history') && <Button variant="quiet" onClick={props.onAllWorks}>全部<Icon name="chevron-right" size={16} /></Button>}</header>
               <RecentWorks works={props.recentWorks} onOpen={props.onOpenWork} />
             </section>
           )}
