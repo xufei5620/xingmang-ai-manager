@@ -236,6 +236,29 @@ async function verifyRecoveryPage() {
   await reload()
 }
 
+// 正在回答时退出：只问一次，点「等待完成」就不退，回答接着写完。系统弹框点不到，换成记下来、替客户选。
+async function verifyQuitWhileAnswering(providerName) {
+  await mainWindow.getByRole('button', { name: '首页', exact: true }).first().click({ timeout: stepBudgetMs })
+  await mainWindow.locator('.composer textarea').fill(chatQuestion, { timeout: stepBudgetMs })
+  await mainWindow.locator('.composer button.provider').click({ timeout: stepBudgetMs })
+  await mainWindow.getByRole('menuitemradio', { name: providerName }).click({ timeout: stepBudgetMs })
+  await mainWindow.locator('.composer-send').click({ timeout: stepBudgetMs })
+  await mainWindow.locator('.composer-send[aria-label="停止"]').waitFor({ state: 'visible', timeout: 60_000 })
+  await evaluateInMain('quit while answering', ({ app, dialog }) => {
+    globalThis.askedBeforeQuit = []
+    dialog.showMessageBox = async (...args) => {
+      globalThis.askedBeforeQuit.push(args.at(-1).message)
+      return { response: 0, checkboxChecked: false }
+    }
+    app.quit()
+  })
+  await mainWindow.locator('.conversation-page, .conversation').first().getByText('写代码、改文件、整理资料').waitFor({ state: 'visible', timeout: 90_000 })
+  await mainWindow.locator('.composer-send[aria-label="停止"]').waitFor({ state: 'detached', timeout: 60_000 })
+  const asked = await evaluateInMain('questions before quit', () => globalThis.askedBeforeQuit)
+  assert.equal(asked.length, 1, `退出前问了 ${asked.length} 次：${asked.join('；')}`)
+  assert.match(asked[0], /对话还有 1 项未完成/)
+}
+
 async function verifyDarkFirstRender() {
   const darkPageErrors = []
   const darkConsoleErrors = []
@@ -363,6 +386,14 @@ async function main() {
           throw error
         })
       }
+    }
+
+    if (tools) {
+      progress('quitting while an answer is being written')
+      await withDeadline('quit question', 180_000, () => verifyQuitWhileAnswering('Codex')).catch(async (error) => {
+        await capture('failed-quit').catch(() => undefined)
+        throw error
+      })
     }
 
     progress('verifying the page shown when the whole interface cannot load')
