@@ -47,7 +47,7 @@ pub fn read_text(edit: &NativeEdit) -> Option<String> {
     Some(from_wide(&buffer[..length.min(MAX_READ)]).replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-pub fn insert_lines(edit: &NativeEdit, text: &str, replace: bool) -> Inserted {
+pub fn insert_lines(edit: &NativeEdit, text: &str, replace: bool, still: &dyn Fn() -> bool) -> Inserted {
     if !edit.lines || edit.read_only || edit.password {
         return Inserted::Unsupported;
     }
@@ -55,6 +55,10 @@ pub fn insert_lines(edit: &NativeEdit, text: &str, replace: bool) -> Inserted {
     // 到这里还只是选中，一个字都没动。
     if chosen.is_none() {
         return Inserted::Unsupported;
+    }
+    // 对方慢的时候，上面要等一两秒，这中间可能叫停了。
+    if !still() {
+        return Inserted::Stopped;
     }
     let lines = wide(&text.replace('\n', "\r\n"));
     // 第一个 1 是“能撤回”。

@@ -83,7 +83,7 @@ pub struct World {
     #[serde(default)]
     pub journal_file: Option<PathBuf>,
     #[serde(skip)]
-    cursor: (i32, i32),
+    pub cursor: (i32, i32),
     #[serde(skip)]
     selected: bool,
     #[serde(skip)]
@@ -237,6 +237,11 @@ impl Desktop for FakeDesktop {
         world.windows.iter().chain(&world.popup).find(|window| window.window_id == id).cloned()
     }
 
+    fn bounds(&mut self, id: &str) -> Option<Rect> {
+        let world = self.0.enter("bounds");
+        world.windows.iter().chain(&world.popup).find(|window| window.window_id == id).map(|window| window.bounds)
+    }
+
     fn popup(&mut self, _id: &str) -> Option<String> {
         self.0.enter("popup").popup.as_ref().map(|popup| popup.window_id.clone())
     }
@@ -357,11 +362,14 @@ impl Desktop for FakeDesktop {
         true
     }
 
-    fn insert_lines(&mut self, node: &u32, text: &str, replace: bool) -> Inserted {
+    fn insert_lines(&mut self, node: &u32, text: &str, replace: bool, still: &dyn Fn() -> bool) -> Inserted {
         let mut world = self.0.enter("insert_lines");
         let control = world.control(*node);
         if !control.takes_lines {
             return Inserted::Unsupported;
+        }
+        if !still() {
+            return Inserted::Stopped;
         }
         let value = control.value.get_or_insert_default();
         if replace {
@@ -380,7 +388,14 @@ impl Hands for FakeHands {
     fn send(&mut self, events: &[Event]) -> usize {
         let mut world = self.0.enter("send");
         let taken = world.accepts.take().unwrap_or(events.len()).min(events.len());
+        drop(world);
         for event in &events[..taken] {
+            // 每一下按下去之前也停一次：真的系统里，这中间也可能有别的事。
+            let mut world = if matches!(event, Event::Button { down: true } | Event::Key { down: true, .. } | Event::Unit { down: true, .. } | Event::Wheel { .. }) {
+                self.0.enter("press")
+            } else {
+                self.0.lock()
+            };
             apply(&mut world, event);
         }
         taken

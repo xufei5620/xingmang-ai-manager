@@ -200,10 +200,10 @@ impl Controls {
         unsafe { node.SetFocus() }.is_ok()
     }
 
-    pub fn insert_lines(&self, node: &Node, text: &str, replace: bool) -> Inserted {
+    pub fn insert_lines(&self, node: &Node, text: &str, replace: bool, still: &dyn Fn() -> bool) -> Inserted {
         // SAFETY: 只问它是不是一个单独的窗口。
         let edit = unsafe { node.CurrentNativeWindowHandle() }.ok().and_then(inspect_edit);
-        edit.map_or(Inserted::Unsupported, |edit| insert_lines(&edit, text, replace))
+        edit.map_or(Inserted::Unsupported, |edit| insert_lines(&edit, text, replace, still))
     }
 }
 

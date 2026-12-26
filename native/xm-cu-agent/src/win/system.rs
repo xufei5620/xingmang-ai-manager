@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use xm_cu_agent::desktop::{Desktop, Element, Inserted, Picture};
-use xm_cu_agent::protocol::{Owner, Session, Window};
+use xm_cu_agent::protocol::{Owner, Rect, Session, Window};
 use xm_cu_agent::rules::blocked_program;
 use xm_cu_agent::server::Watcher;
 
@@ -88,6 +88,10 @@ impl Desktop for SystemDesktop {
         let process = inspect_process(windows_list::process_of(window))?;
         let signature = self.trust.signature(&process);
         self.describe(window, &process, signature)
+    }
+
+    fn bounds(&mut self, id: &str) -> Option<Rect> {
+        windows_list::bounds(windows_list::from_id(id)?)
     }
 
     fn popup(&mut self, id: &str) -> Option<String> {
@@ -174,7 +178,7 @@ impl Desktop for SystemDesktop {
         self.controls.as_ref().is_some_and(|controls| controls.focus(node))
     }
 
-    fn insert_lines(&mut self, node: &Node, text: &str, replace: bool) -> Inserted {
-        self.controls.as_ref().map_or(Inserted::Unsupported, |controls| controls.insert_lines(node, text, replace))
+    fn insert_lines(&mut self, node: &Node, text: &str, replace: bool, still: &dyn Fn() -> bool) -> Inserted {
+        self.controls.as_ref().map_or(Inserted::Unsupported, |controls| controls.insert_lines(node, text, replace, still))
     }
 }

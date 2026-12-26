@@ -25,6 +25,8 @@ pub enum Inserted {
     Unsupported,
     /// 对方没有回话，写没写进去说不准。
     Unanswered,
+    /// 选中以后、写之前说不能做了。一个字都没写。
+    Stopped,
 }
 
 pub struct Picture {
@@ -45,6 +47,8 @@ pub trait Desktop {
     /// 屏幕上能看见的主窗口。不许读窗口里面的东西：这时客户还没答应。
     fn windows(&mut self) -> Vec<Window>;
     fn window(&mut self, id: &str) -> Option<Window>;
+    /// 只问它现在在哪，比上面那个快得多。跟 `Window` 里写的是同一个量法。
+    fn bounds(&mut self, id: &str) -> Option<Rect>;
     /// 主窗口弹出来、挡在前面的那个小窗口。菜单、提示这类不算另一个窗口。
     fn popup(&mut self, id: &str) -> Option<String>;
     /// 最前面的是谁。`id` 弹出来的小窗口也算 `id` 的，进程号写它自己的。
@@ -80,7 +84,8 @@ pub trait Desktop {
     fn bring_to_front(&mut self, id: &str);
     fn focus(&mut self, node: &Self::Node) -> bool;
     /// 用系统的写入接口把带换行的字一次写进正文框，不经过键盘。
-    fn insert_lines(&mut self, node: &Self::Node, text: &str, replace: bool) -> Inserted;
+    /// 要先选中、再写，每一步都要等对方回话，所以写之前再问一次 `still`：说不行就到此为止。
+    fn insert_lines(&mut self, node: &Self::Node, text: &str, replace: bool, still: &dyn Fn() -> bool) -> Inserted;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -33,15 +33,14 @@ pub fn popup_of(target: u64, windows: &[Placed]) -> Option<u64> {
     windows[..index].iter().find(|window| is_part(window, &windows[index]) && !is_passing(window)).map(|window| window.id)
 }
 
-/// 这个窗口算谁的：是要操作的那个的一部分就算它的，不然算自己最上面那个主人的。
+/// 这个窗口算谁的。只有主窗口自己和 `popup_of` 找到的那一个算 `target` 的：动手之前核过的就是这两个。
+/// 同一个软件再弹出来的别的窗口，里面是什么没有看过，不能照着点、照着打字。
 pub fn owner_of(id: u64, target: u64, windows: &[Placed]) -> u64 {
-    let find = |id: u64| windows.iter().find(|window| window.id == id);
-    match (find(id), find(target)) {
-        (Some(window), Some(target)) if is_part(window, target) => target.id,
-        (Some(window), _) => window.main,
-        // 刚冒出来、还没数到的，只能算它自己。
-        (None, _) => id,
+    if id == target || popup_of(target, windows) == Some(id) {
+        return target;
     }
+    // 刚冒出来、还没数到的，和没核过的那几个，都只能算它自己。
+    windows.iter().find(|window| window.id == id).map(|window| window.main).filter(|main| *main != target).unwrap_or(id)
 }
 
 #[cfg(test)]
@@ -56,7 +55,11 @@ mod tests {
     fn finds_the_window_that_came_up_from_the_target() {
         let windows = [placed(1, 9, 1), placed(12, 5, 10), placed(11, 5, 10), placed(10, 5, 10), placed(13, 5, 10)];
         assert_eq!(popup_of(10, &windows), Some(12));
-        assert_eq!(owner_of(11, 10, &windows), 10);
+        // Only the one in front was looked at. The other one may hold anything.
+        assert_eq!(owner_of(12, 10, &windows), 10);
+        assert_eq!(owner_of(10, 10, &windows), 10);
+        assert_ne!(owner_of(11, 10, &windows), 10);
+        assert_ne!(owner_of(13, 10, &windows), 10);
         assert_eq!(owner_of(1, 10, &windows), 1);
         assert_eq!(owner_of(99, 10, &windows), 99);
         assert_eq!(popup_of(1, &windows), None);

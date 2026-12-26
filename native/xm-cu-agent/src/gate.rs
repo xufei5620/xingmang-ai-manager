@@ -153,13 +153,14 @@ impl Gate {
     }
 
     /// 握着闸门做一下。`step` 里先核最后一眼，再把手上的事一次送出去；叫停的人要等它，所以里面不许有慢的。
-    pub fn act<T>(&self, seq: u64, step: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+    /// 给它的那个是“还能不能做”：核最后一眼要一会儿，真的动手之前要再问一次。
+    pub fn act<T>(&self, seq: u64, step: impl FnOnce(&dyn Fn() -> Result<(), Failure>) -> Result<T, Failure>) -> Result<T, Failure> {
         let state = self.lock();
         self.check_moving(&state, seq)?;
         if state.hands.is_none() {
             return Err(Failure::BadRequest);
         }
-        step()
+        step(&|| self.check_moving(&state, seq))
     }
 
     /// 动鼠标键盘。`guard` 是最后一眼，跟送出去之间没有别的事。
@@ -340,7 +341,7 @@ mod tests {
         let stuck = gate.clone();
         let (entered, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            stuck.act(1, || {
+            stuck.act(1, |_| {
                 entered.send(()).unwrap();
                 std::thread::sleep(Duration::from_secs(3));
                 Ok(())
@@ -367,7 +368,7 @@ mod tests {
         time.fetch_add(1, Ordering::SeqCst);
         // In the middle of a long text as well, not only at the start of a step.
         assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::LimitReached));
-        assert_eq!(gate.act(1, || Ok(())), Err(Failure::LimitReached));
+        assert_eq!(gate.act(1, |_| Ok(())), Err(Failure::LimitReached));
         gate.begin(true);
         assert_eq!(gate.send(1, &save(), || Ok(())), Ok(()));
     }
@@ -379,12 +380,12 @@ mod tests {
         gate.begin(true);
         assert!(!gate.can_act());
         assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::BadRequest));
-        assert_eq!(gate.act(1, || Ok(())), Err(Failure::BadRequest));
+        assert_eq!(gate.act(1, |_| Ok(())), Err(Failure::BadRequest));
         let calls = AtomicUsize::new(0);
         let gate = Gate::new(Some(Box::new(RecordingHands { log: Log::default(), first: None, modifier: false })), Box::new(|| 0));
         gate.open(1);
         assert_eq!(
-            gate.act(1, || {
+            gate.act(1, |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }),

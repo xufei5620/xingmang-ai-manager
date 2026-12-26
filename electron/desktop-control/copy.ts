@@ -92,7 +92,7 @@ const recoverable: Partial<Readonly<Record<AgentFailureCode, string>>> = {
   control_changed: '要点的东西跟刚才不一样了，没有点。先用 desktop_look 重新看。',
   control_disabled: '那个控件现在是灰的，点不了。',
   line_break: '这个框写不进换行，没有填。去掉换行，或者换一个能写好几行的框。',
-  needs_confirmation: '这一步要客户点头，没有做。',
+  needs_confirmation: '那个位置上是要客户点头才能点的东西，没有点。先用 desktop_look 重新看，要点它就直接点它自己那一个。',
   capture_failed: '没有截到图，改用控件列表。',
   input_rejected: '软件没有全部接收，可能只做了一半。先用 desktop_look 看一眼，不要直接重做。',
   blocked_key: '这个键不能按。',
