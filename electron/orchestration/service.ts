@@ -53,6 +53,9 @@ const maximumLiveText = 24_000
 const maximumEntries = 1_000
 const maximumLargeCopyBytes = 256 * 1024 * 1024 * 1024
 const stopTimeoutMs = 15_000
+const closeCheckDelaysMs = [2_000, 10_000, 30_000, 60_000]
+/** 占着文件的那一项已经停了，只差确认工具关掉：不用等满平常的十分钟才让客户决定。 */
+const unclosedWaitTimeoutMs = 60_000
 /** 一项最多：做 1 轮、退回 2 轮、每次做完检查 1 轮。 */
 const automaticRoundsPerTask = 2 * (1 + TEAMWORK_LIMITS.maxAutoReworkRounds)
 
@@ -73,6 +76,8 @@ export interface TeamworkServiceOptions {
   readonly showInFolder?: (folder: string, file: string | null) => Promise<void>
   readonly now?: () => Date
   readonly fileWaitTimeoutMs?: number
+  /** 没确认关掉的工具隔多久再问一次；用完以后照最后一个数一直问。 */
+  readonly closeCheckDelaysMs?: ReadonlyArray<number>
   /** 只记编号和种类，不记文件名和内容。 */
   readonly onError?: (event: string, error: unknown) => void
 }
@@ -102,6 +107,14 @@ interface LiveRound {
   readonly sessionId: string
   text: string
   readonly granted: Map<string, GrantedAction>
+}
+
+/** 叫停了、却没能确认关掉的工具。 */
+interface UnclosedTool {
+  readonly holder: string
+  readonly teamworkId: string
+  readonly lease: UiAccountLease
+  timer: NodeJS.Timeout | null
 }
 
 /** 客户看过提醒、点了同意的那几样，只对这一次请求有效。 */
@@ -203,6 +216,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const store: TeamworkStore = createTeamworkStore(options.rootDirectory)
   const now = options.now ?? (() => new Date())
   const locks = createFileLocks()
+  /** 按对话记。只在内存里：重开软件以后工具和锁都没了。 */
+  const unclosed = new Map<string, UnclosedTool>()
+  /** 已经停下、只等工具确认关掉才放文件的那几项。 */
+  const leftovers = new Set<string>()
+  /** 因为等它们等太久、交给客户决定的那几项。 */
+  const blockedByLeftovers = new Map<string, ReadonlyArray<string>>()
   const teams = new Map<string, StoredTeamwork>()
   const loadedOwners = new Map<string, Promise<void>>()
   const queues = new Map<string, Promise<unknown>>()
@@ -379,6 +398,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return
     }
     team.allowance -= 1
+    // 又开工了，文件照平常的规矩占着，不再是停下以后剩的。
+    if (input.task) leftovers.delete(holderOf(team, input.task))
     team.rounds.push(round)
     await commit(team)
     void perform(team, round, input).catch((error) => report('teamwork-round-failed', error))
@@ -457,12 +478,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (round.state !== 'sending') return
       if (sent.outcome === 'accepted') {
         round.state = 'accepted'
+        // 同一个对话要先把上一个工具关掉才收得下新的一轮。
+        forgetUnclosed(opened.sessionId)
         await commit(team)
         return
       }
       const live = lives.get(opened.sessionId)
       if (live?.round === round) {
-        if (sent.outcome === 'unknown') await stopSession(team, opened.sessionId, lease)
+        if (sent.outcome === 'unknown') await stopSession(team, live)
         await retire(team, live)
       }
       if (!isCurrent(lease)) {
@@ -564,10 +587,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     return [...lives.values()].filter(({ teamworkId, round }) => teamworkId === team.teamworkId && (taskId === undefined || round.taskId === taskId))
   }
 
-  async function stopSession(team: StoredTeamwork, sessionId: string, lease: UiAccountLease): Promise<void> {
-    const result = await withTimeout(agents.stop({ lease, sessionId }), stopTimeoutMs)
+  async function stopSession(team: StoredTeamwork, live: LiveRound): Promise<void> {
+    const result = await withTimeout(agents.stop({ lease: live.lease, sessionId: live.sessionId }), stopTimeoutMs)
     // 没法证明工具关掉了，它就还可能在改文件：照实告诉客户，不说成已经停好。
-    if (!result?.toolClosed) addEntry(team, { kind: 'notice', icon: 'kept', text: unclosedNotice })
+    if (!result?.toolClosed) noteUnclosed(team, live)
   }
 
   /** 停住一轮。停之前先把它从表里拿掉，晚到的请求一律不认。 */
@@ -575,7 +598,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (lives.get(live.sessionId) !== live) return
     lives.delete(live.sessionId)
     live.round.state = 'stopped'
-    await stopSession(team, live.sessionId, live.lease)
+    await stopSession(team, live)
     await retire(team, live)
   }
 
@@ -740,7 +763,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     task.decision = null
     task.next = 'continue'
     addEntry(team, { kind: 'task-completed', taskId: task.plan.taskId })
-    locks.release(holderOf(team, task))
+    releaseHolder(holderOf(team, task))
     await commit(team)
     void recorder.updateProgress(team.teamworkId, activeTasks(team).filter(({ status }) => status === 'completed').length).catch((error) => report('teamwork-progress-failed', error))
     retryWaitingWrites()
@@ -752,16 +775,37 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   /** 前面几项都结束了的就开工；全部结束就写总结。 */
+  async function beginRecord(team: StoredTeamwork): Promise<void> {
+    await recorder.beginTask({
+      taskId: team.teamworkId,
+      projectId: team.projectId,
+      conversationId: team.conversationId,
+      title: team.title,
+      folder: team.folder.real,
+      providerId: team.coordinatorProviderId,
+      providerName: providerOf(team, team.coordinatorProviderId)?.displayName ?? team.coordinatorProviderId,
+      totalSteps: activeTasks(team).length,
+    })
+  }
+
+  /** 隔了很久再接着做，改动记录可能已经过了保留期：重新记一份，新改的文件照样退得回去。 */
+  async function resumeRecord(team: StoredTeamwork): Promise<void> {
+    if (!await recorder.resumeTask(team.teamworkId)) await beginRecord(team)
+  }
+
+  function isReady(team: StoredTeamwork, task: StoredTask): boolean {
+    return task.blockedBy.every((id) => {
+      const earlier = team.tasks.find(({ plan }) => plan.taskId === id)
+      return !earlier || earlier.removed || finishedStatuses.has(earlier.status)
+    })
+  }
+
   async function pump(team: StoredTeamwork): Promise<void> {
     if (team.status !== 'running') return
     for (const task of activeTasks(team)) {
       if (task.status !== 'waiting') continue
-      const ready = task.blockedBy.every((id) => {
-        const earlier = team.tasks.find(({ plan }) => plan.taskId === id)
-        return !earlier || earlier.removed || finishedStatuses.has(earlier.status)
-      })
       // 网断了、余额不够时，还没开工的先等着，不用一项项都标成中断。
-      if (ready && !isHeld(team, task.providerId)) await startWork(team, task)
+      if (isReady(team, task) && !isHeld(team, task.providerId)) await startWork(team, task)
     }
     const tasks = activeTasks(team)
     if (!tasks.every(({ status }) => finishedStatuses.has(status))) {
@@ -923,7 +967,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await pump(team)
       return
     }
-    if (team.status === 'completed') await recorder.resumeTask(team.teamworkId)
+    if (team.status === 'completed') await resumeRecord(team)
     team.status = 'running'
     team.summary = []
     for (const task of reopened) {
@@ -1018,19 +1062,26 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const wanted = files.flatMap(({ file, destination }) => destination ? [file.key, destination.key] : [file.key]).map((key) => lockKey(team, key))
     const blockers = locks.acquire(holder, wanted)
     if (blockers.length > 0) {
-      const conflict = '要修改的文件正被另一项任务使用，请等那一项完成后继续。'
+      const haltForConflict = async (): Promise<void> => {
+        const left = [...new Set(wanted.map((key) => locks.holderOf(key)))].filter((value): value is string => value !== null && value !== holder && leftovers.has(value))
+        if (left.length > 0) blockedByLeftovers.set(holder, left)
+        await haltTask(team, task, 'file-conflict', left.length > 0
+          ? '另一项任务已停止，但未能确认其程序已关闭，文件可能仍在变化。请查看文件，确认无误后继续。'
+          : '要修改的文件正被另一项任务使用，请等那一项完成后继续。')
+      }
       if (!locks.wait(holder, blockers)) {
         await answerPort(live, portApprovalId, false, '此文件正被另一项任务使用。')
-        await haltTask(team, task, 'file-conflict', conflict)
+        await haltForConflict()
         return
       }
+      const limit = options.fileWaitTimeoutMs ?? TEAMWORK_LIMITS.fileWaitTimeoutMs
       const timer = setTimeout(() => {
         void enqueue(team.teamworkId, async () => {
           if (!waitingWrites.delete(waiting) || lives.get(live.sessionId) !== live) return
           await answerPort(live, portApprovalId, false, '等待时间过长，此文件仍被另一项任务使用。')
-          await haltTask(team, task, 'file-conflict', conflict)
+          await haltForConflict()
         }).catch((error) => report('teamwork-wait-failed', error))
-      }, options.fileWaitTimeoutMs ?? TEAMWORK_LIMITS.fileWaitTimeoutMs)
+      }, blockers.some((blocker) => leftovers.has(blocker)) ? Math.min(limit, unclosedWaitTimeoutMs) : limit)
       timer.unref()
       const waiting: WaitingWrite = { live, portApprovalId, files, accepted, timer }
       waitingWrites.add(waiting)
@@ -1245,7 +1296,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         await commit(team)
       } else if (event.type === 'round-completed' && (event.toolClosed || !mayWrite(live))) await finishRound(team, live, event.text)
       else {
-        if (!event.toolClosed && mayWrite(live)) addEntry(team, { kind: 'notice', icon: 'kept', text: unclosedNotice })
+        if (!event.toolClosed && mayWrite(live)) noteUnclosed(team, live)
         await retire(team, live)
         const task = taskOf(team, live.round.taskId)
         // 答应过改文件、跑命令的，不管工具怎么说都算做过事。
@@ -1271,8 +1322,69 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   // ---- 停 ----
 
+  /**
+   * A tool that was told to stop but never confirmed it may still be writing. Its files stay
+   * reserved until it is known to be gone, or until the customer has looked and says go on.
+   */
+  function noteUnclosed(team: StoredTeamwork, live: LiveRound): void {
+    addEntry(team, { kind: 'notice', icon: 'kept', text: unclosedNotice })
+    const task = taskOf(team, live.round.taskId)
+    if (!task || !mayWrite(live)) return
+    forgetUnclosed(live.sessionId)
+    const entry: UnclosedTool = { holder: holderOf(team, task), teamworkId: team.teamworkId, lease: live.lease, timer: null }
+    unclosed.set(live.sessionId, entry)
+    scheduleCloseCheck(live.sessionId, entry, 0)
+  }
+
+  function scheduleCloseCheck(sessionId: string, entry: UnclosedTool, attempt: number): void {
+    const delays = options.closeCheckDelaysMs ?? closeCheckDelaysMs
+    entry.timer = setTimeout(() => {
+      // 跟这一组的发送排同一条队：同一个对话正在跑新的一轮时，不能把它停掉。
+      void enqueue(entry.teamworkId, async () => {
+        if (unclosed.get(sessionId) !== entry) return
+        // 重新登录过的，要用现在这次登录去问，旧的会被拒绝。
+        const current = options.getLease()
+        const lease = current && ownerKey(current) === ownerKey(entry.lease) ? current : entry.lease
+        const result = lives.has(sessionId) ? null : await withTimeout(agents.stop({ lease, sessionId }), stopTimeoutMs)
+        if (unclosed.get(sessionId) !== entry) return
+        if (result?.toolClosed) forgetUnclosed(sessionId)
+        else scheduleCloseCheck(sessionId, entry, attempt + 1)
+      }).catch((error) => report('teamwork-close-check-failed', error))
+    }, delays[Math.min(attempt, delays.length - 1)])
+    entry.timer.unref()
+  }
+
+  function forgetUnclosed(sessionId: string): void {
+    const entry = unclosed.get(sessionId)
+    if (!entry) return
+    if (entry.timer) clearTimeout(entry.timer)
+    unclosed.delete(sessionId)
+    if (!leftovers.has(entry.holder)) return
+    releaseHolder(entry.holder)
+    retryWaitingWrites()
+  }
+
+  function releaseHolder(holder: string): void {
+    if ([...unclosed.values()].some((entry) => entry.holder === holder) && locks.filesOf(holder).length > 0) {
+      locks.stopWaiting(holder)
+      leftovers.add(holder)
+      return
+    }
+    leftovers.delete(holder)
+    locks.release(holder)
+  }
+
+  /** 客户看过文件、点了继续：不再等那个确认不了的工具。 */
+  function giveUpLeftovers(holder: string): void {
+    for (const blocker of blockedByLeftovers.get(holder) ?? []) {
+      if (!leftovers.has(blocker)) continue
+      for (const [sessionId, entry] of [...unclosed]) if (entry.holder === blocker) forgetUnclosed(sessionId)
+    }
+    blockedByLeftovers.delete(holder)
+  }
+
   function releaseLocks(team: StoredTeamwork): void {
-    for (const task of team.tasks) locks.release(holderOf(team, task))
+    for (const task of team.tasks) releaseHolder(holderOf(team, task))
     retryWaitingWrites()
   }
 
@@ -1286,7 +1398,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       lives.delete(live.sessionId)
       live.round.state = 'stopped'
     }
-    await Promise.all(running.map((live) => stopSession(team, live.sessionId, live.lease)))
+    await Promise.all(running.map((live) => stopSession(team, live)))
     for (const live of running) {
       await retire(team, live)
       if (live.round.purpose === 'extra-review') await recordExtraReview(team, live.round, 'failed', '检查已停止。').catch((error) => report('teamwork-review-stop-failed', error))
@@ -1315,7 +1427,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   /** 从停下来的地方接着做。 */
   async function continueTask(team: StoredTeamwork, task: StoredTask, whenLost: LaunchInput['whenLost']): Promise<void> {
     if (task.phase === 'review') await startReview(team, task)
-    else await startWork(team, task, whenLost)
+    else if (isReady(team, task)) await startWork(team, task, whenLost)
+    else {
+      // 前一项还没做完：回到等待，轮到它时再派。
+      task.status = 'waiting'
+      task.interruption = null
+      task.decision = null
+      await commit(team)
+    }
   }
 
   function allowMore(team: StoredTeamwork): void {
@@ -1558,16 +1677,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       }
       arrange(team)
       const tasks = activeTasks(team)
-      await recorder.beginTask({
-        taskId: team.teamworkId,
-        projectId: team.projectId,
-        conversationId: team.conversationId,
-        title: team.title,
-        folder: team.folder.real,
-        providerId: team.coordinatorProviderId,
-        providerName: providerOf(team, team.coordinatorProviderId)?.displayName ?? team.coordinatorProviderId,
-        totalSteps: tasks.length,
-      })
+      await beginRecord(team)
       for (const task of tasks) task.consented = task.plan.writes.map(({ key }) => key)
       team.status = 'running'
       team.hold = null
@@ -1650,7 +1760,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         task.interruption = null
         task.decision = null
         addEntry(team, { kind: 'notice', icon: 'skipped', text: `已跳过「${task.plan.title}」` })
-        locks.release(holderOf(team, task))
+        releaseHolder(holderOf(team, task))
         allowMore(team)
         await commit(team)
         retryWaitingWrites()
@@ -1698,11 +1808,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         arrange(team)
         addEntry(team, { kind: 'notice', icon: 'switched', text: `「${task.plan.title}」已由 ${previous?.displayName ?? '原来的 AI'} 换成 ${provider.displayName}` })
         allowMore(team)
-        await startWork(team, task)
+        giveUpLeftovers(holderOf(team, task))
+        await continueTask(team, task, 'use-new')
         return
       }
       // 客户点了才算：之前因为断网、余额不足停着的，这一下全部放开重新试。
       const lost = task.decision?.kind === 'session-lost'
+      giveUpLeftovers(holderOf(team, task))
       const held = team.hold
       team.hold = null
       allowMore(team)
@@ -1721,7 +1833,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const waiting = activeTasks(team).filter(({ status }) => status === 'stopped' || status === 'interrupted')
       if (!wasStopped && waiting.length === 0) return notNow()
       await refreshProviders(team)
-      if (wasStopped) await recorder.resumeTask(team.teamworkId)
+      if (wasStopped) await resumeRecord(team)
       team.status = 'running'
       team.hold = null
       for (const task of waiting) {
@@ -1811,6 +1923,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     },
     async dispose() {
       await stopEverything('app-crash-or-power-loss')
+      for (const sessionId of [...unclosed.keys()]) forgetUnclosed(sessionId)
       unsubscribe()
       listeners.clear()
     },
