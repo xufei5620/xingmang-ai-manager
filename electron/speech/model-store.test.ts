@@ -1,11 +1,14 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DesktopBucketAccessDeniedError, desktopPackageBucketOrigin, fetchDesktopBucketResource, setDesktopBucketObjectAccess, validateDesktopBucketUrl } from '../desktop-package-bucket'
-import { speechModelBucketDirectory, speechModelFiles, speechModelUrl, type SpeechModelFile } from './model-files'
-import { createSpeechModelStore, SpeechModelError, type SpeechModelStoreOptions } from './model-store'
+import { DesktopBucketAccessDeniedByServiceError } from '../desktop-bucket-ticket'
+import { DesktopBucketAccessDeniedError, desktopPackageBucketOrigin, setDesktopBucketObjectSigner, validateDesktopBucketUrl } from '../desktop-package-bucket'
+import { speechModelFiles, speechModelUrl, type SpeechModelFile } from './model-files'
+import { createSpeechModelStore, type SpeechModelStoreOptions } from './model-store'
 
 const contents = [Buffer.from('small detector'), Buffer.from('a much larger voice model '.repeat(40))]
 const files: readonly SpeechModelFile[] = contents.map((content, index) => ({
@@ -14,9 +17,14 @@ const files: readonly SpeechModelFile[] = contents.map((content, index) => ({
   sha256: createHash('sha256').update(content).digest('hex'),
 }))
 const directories: string[] = []
+const servers: Server[] = []
 
 afterEach(async () => {
-  setDesktopBucketObjectAccess(null)
+  setDesktopBucketObjectSigner(null)
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections()
+    server.close()
+  }
   for (const directory of directories.splice(0)) await fs.promises.rm(directory, { recursive: true, force: true })
 })
 
@@ -56,7 +64,7 @@ async function setup(request: Request, options: Partial<SpeechModelStoreOptions>
   const directory = path.join(root, 'speech-models')
   const waits: number[] = []
   const store = createSpeechModelStore({
-    directory, files, bucketDirectory: 'xingmang/offline/speech/1', fetch: vi.fn(), request,
+    directory, files, fetch: vi.fn(), request,
     wait: async (milliseconds, signal) => { waits.push(milliseconds); signal.throwIfAborted() },
     ...options,
   })
@@ -106,7 +114,7 @@ describe('speech model store', () => {
     const { size } = await fs.promises.stat(partPath(first.directory, files[1]))
     expect(size).toBeGreaterThan(200)
     const again = bucket()
-    const second = createSpeechModelStore({ directory: first.directory, files, bucketDirectory: 'xingmang/offline/speech/1', fetch: vi.fn(), request: again.request })
+    const second = createSpeechModelStore({ directory: first.directory, files, fetch: vi.fn(), request: again.request })
     const progress: number[] = []
     await second.download(never(), (transferred) => progress.push(transferred))
     expect(again.requests.map(({ headers }) => headers.Range)).toEqual([`bytes=${size}-`])
@@ -146,11 +154,15 @@ describe('speech model store', () => {
   ])('hangs up at once when %s', async (_name, reason) => {
     const closed = vi.fn()
     const abort = new AbortController()
-    // 给完这一块就一直开着，跟真的连接一样：不去取消它，它自己不会断。
-    const { request, requests } = bucket(() => new Response(new ReadableStream<Uint8Array>({
-      start(controller) { controller.enqueue(new Uint8Array(contents[0].length + (reason === 'damaged' ? 1 : 0))) },
-      cancel: closed,
-    }), { status: 200 }))
+    const connections: AbortSignal[] = []
+    // 给完这一块就一直开着，跟真的连接一样：不去断它，它自己不会断。
+    const { request } = bucket(({ signal }) => {
+      connections.push(signal)
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new Uint8Array(contents[0].length + (reason === 'damaged' ? 1 : 0))) },
+        cancel: closed,
+      }), { status: 200 })
+    })
     const { store } = await setup(request)
     const open = fs.promises.open
     const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
@@ -166,7 +178,8 @@ describe('speech model store', () => {
       spy.mockRestore()
     }
     expect(closed).toHaveBeenCalledTimes(1)
-    expect(requests).toHaveLength(1)
+    // 光取消正文，Electron 的 net.fetch 不会断开连接。
+    expect(connections.map(({ aborted }) => aborted)).toEqual([true])
   })
 
   it('writes from the start when the server ignores the range', async () => {
@@ -200,6 +213,7 @@ describe('speech model store', () => {
     ['a missing file', () => new Response(null, { status: 404 }), 'missing'],
     ['a refused account', () => new Response(null, { status: 403 }), 'denied'],
     ['an account without balance', () => { throw new DesktopBucketAccessDeniedError() }, 'denied'],
+    ['an account the address service turns away', () => { throw new DesktopBucketAccessDeniedByServiceError('balance-empty') }, 'denied'],
     ['another size', () => new Response('x', { status: 200, headers: { 'content-length': '999999' } }), 'damaged'],
   ])('gives up at once on %s and keeps what it has', async (_name, answer, reason) => {
     const { request, requests } = bucket(answer)
@@ -286,12 +300,140 @@ describe('speech model store', () => {
     await store.remove()
     expect(store.isReady()).toBe(false)
   })
+})
 
-  it('asks nobody while the address is still open', async () => {
-    const { request, requests } = bucket()
-    const { store } = await setup(request, { bucketDirectory: null })
-    await expect(store.download(never(), () => undefined)).rejects.toBeInstanceOf(SpeechModelError)
-    expect(requests).toEqual([])
+/**
+ * 从头到尾走真的读桶代码和真的网络连接，只是桶换成本机的一个小服务器，不碰外网。
+ * 服务器认 Range；locked 时跟改成私有读以后的桶一样，没带有效签名的一律 403。
+ */
+describe('speech model download over a real connection', () => {
+  const mib = 1024 ** 2
+  const served = [contents[0], randomBytes(3 * mib)]
+  const table: readonly SpeechModelFile[] = files.map((file, index) => ({
+    name: file.name, bytes: served[index].length, sha256: createHash('sha256').update(served[index]).digest('hex'),
+  }))
+  const [detector, voice] = table
+
+  async function localBucket() {
+    const state = { mode: 'open' as 'open' | 'half' | 'down', locked: false, signature: 'good' }
+    /** status 为 0 是没回话就断了。 */
+    const requests: Array<{ range: string | undefined, status: number }> = []
+    let held: ServerResponse | null = null
+    function answer(request: IncomingMessage, response: ServerResponse): void {
+      const url = new URL(request.url ?? '', 'http://127.0.0.1')
+      const { range } = request.headers
+      const index = table.findIndex((file) => url.pathname === `/xingmang/offline/speech/1/${file.name}`)
+      if (state.mode === 'down') {
+        requests.push({ range, status: 0 })
+        request.socket.destroy()
+        return
+      }
+      if (index < 0 || (state.locked && url.searchParams.get('q-signature') !== state.signature)) {
+        const status = index < 0 ? 404 : 403
+        requests.push({ range, status })
+        response.writeHead(status).end()
+        return
+      }
+      const content = served[index]
+      const offset = Number(/^bytes=(\d+)-$/.exec(range ?? '')?.[1] ?? 0)
+      const status = offset > 0 ? 206 : 200
+      requests.push({ range, status })
+      response.writeHead(status, {
+        'content-length': content.length - offset,
+        ...(offset > 0 ? { 'content-range': `bytes ${offset}-${content.length - 1}/${content.length}` } : {}),
+      })
+      if (index === 1 && state.mode === 'half') {
+        // 给 1 MB 就停在那里，等用例把线掐断。
+        held = response
+        response.write(content.subarray(offset, offset + mib))
+      } else response.end(content.subarray(offset))
+    }
+    const server = createServer(answer)
+    servers.push(server)
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    async function send(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+      const response = await fetch(String(input).replace(desktopPackageBucketOrigin, base), init)
+      // 跟 Electron 的 net.fetch 一样不报最后的地址，主机换过只有用例知道。
+      Object.defineProperty(response, 'url', { value: '' })
+      return response
+    }
+    return { state, requests, send, cut: () => { held?.socket?.destroy() } }
+  }
+
+  async function open(send: typeof fetch) {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'xm-speech-model-'))
+    directories.push(root)
+    const directory = path.join(root, 'speech-models')
+    return { directory, start: (list = table) => createSpeechModelStore({ directory, files: list, fetch: send, wait: async () => undefined }) }
+  }
+
+  it('continues after the line was cut and after the app was closed offline, and ends with the exact files', async () => {
+    const local = await localBucket()
+    const { directory, start } = await open(local.send)
+    local.state.mode = 'half'
+    let cuts = 0
+    const first = start()
+    await expect(first.download(never(), (transferred) => {
+      if (transferred < detector.bytes + (cuts + 1) * mib) return
+      // 断一次，自己接上；再断一次，这回连不上了。
+      cuts += 1
+      if (cuts === 2) local.state.mode = 'down'
+      local.cut()
+    })).rejects.toMatchObject({ reason: 'network' })
+    expect(first.isReady()).toBe(false)
+    expect((await fs.promises.stat(partPath(directory, voice))).size).toBe(2 * mib)
+
+    local.state.mode = 'open'
+    const progress: number[] = []
+    const second = start()
+    await second.download(never(), (transferred) => progress.push(transferred))
+    expect([progress[0], progress.at(-1)]).toEqual([detector.bytes + 2 * mib, detector.bytes + 3 * mib])
+    expect(second.isReady()).toBe(true)
+    expect((await fs.promises.readFile(path.join(directory, voice.name))).equals(served[1])).toBe(true)
+    expect((await fs.promises.readdir(directory)).sort()).toEqual([detector.name, voice.name])
+    expect(local.requests.filter(({ status }) => status !== 0)).toEqual([
+      { range: undefined, status: 200 }, { range: undefined, status: 200 },
+      { range: `bytes=${mib}-`, status: 206 }, { range: `bytes=${2 * mib}-`, status: 206 },
+    ])
+  })
+
+  it('never gives its real name to a file with another checksum', async () => {
+    const local = await localBucket()
+    const { directory, start } = await open(local.send)
+    const store = start([detector, { ...voice, sha256: '0'.repeat(64) }])
+    await expect(store.download(never(), () => undefined)).rejects.toMatchObject({ reason: 'damaged' })
+    expect(store.isReady()).toBe(false)
+    expect(await fs.promises.readdir(directory)).not.toContain(voice.name)
+  })
+
+  it('still works once the bucket only answers signed addresses, also when a signature runs out halfway', async () => {
+    const local = await localBucket()
+    Object.assign(local.state, { locked: true, mode: 'half' })
+    const asked: Array<[string, boolean]> = []
+    setDesktopBucketObjectSigner({
+      async signedUrlFor(key, { renew }) {
+        asked.push([path.posix.basename(key), renew])
+        return `${desktopPackageBucketOrigin}/${key}?q-sign-algorithm=sha1&q-signature=${renew ? 'newer' : 'good'}`
+      },
+    })
+    const { directory, start } = await open(local.send)
+    await start().download(never(), (transferred) => {
+      if (local.state.mode !== 'half' || transferred < detector.bytes + mib) return
+      Object.assign(local.state, { mode: 'open', signature: 'newer' })
+      local.cut()
+    })
+    expect((await fs.promises.readFile(path.join(directory, voice.name))).equals(served[1])).toBe(true)
+    expect(asked).toEqual([[detector.name, false], [voice.name, false], [voice.name, false], [voice.name, true]])
+    expect(local.requests.map(({ status }) => status)).toEqual([200, 200, 403, 206])
+  })
+
+  it('stops at once when the bucket is locked and nobody hands out signed addresses', async () => {
+    const local = await localBucket()
+    local.state.locked = true
+    const { start } = await open(local.send)
+    await expect(start().download(never(), () => undefined)).rejects.toMatchObject({ reason: 'denied' })
+    expect(local.requests).toHaveLength(1)
   })
 })
 
@@ -304,17 +446,12 @@ describe('speech model address', () => {
     }
   })
 
-  it('is accepted by the bucket allow-list as soon as it is set', () => {
-    if (speechModelBucketDirectory === null) return
-    for (const file of speechModelFiles) {
-      expect(validateDesktopBucketUrl(speechModelUrl(file, speechModelBucketDirectory)).href).toBe(speechModelUrl(file, speechModelBucketDirectory))
-    }
-  })
-
-  it('goes through the bucket reader, which refuses an address outside the list', async () => {
-    setDesktopBucketObjectAccess(async () => true)
-    const send = vi.fn()
-    await expect(fetchDesktopBucketResource(speechModelUrl(speechModelFiles[0], '../elsewhere'), {}, send)).rejects.toThrow()
-    expect(send).not.toHaveBeenCalled()
+  it('points at the two published objects, and the bucket reader lets them through', () => {
+    const urls = speechModelFiles.map(speechModelUrl)
+    expect(urls).toEqual([
+      'https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/xingmang/offline/speech/1/silero-vad-v6.2-F32.gguf',
+      'https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/xingmang/offline/speech/1/SenseVoiceSmall-Q8_0.gguf',
+    ])
+    for (const url of urls) expect(validateDesktopBucketUrl(url).href).toBe(url)
   })
 })

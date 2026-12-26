@@ -5,7 +5,7 @@ import { trustedCommandEnvironment } from '../command-runner'
 import type { UiAccountLease, UiPlatformId } from '../ui-bridge/core/common'
 import { findSpeechEngine, speechEngineDirectories } from './engine-package'
 import { createMicrophoneAccess, describesMicrophoneUse } from './microphone-access'
-import { speechDetectorModel, speechModelBucketDirectory, speechModelFiles, speechVoiceModel } from './model-files'
+import { speechDetectorModel, speechModelFiles, speechVoiceModel } from './model-files'
 import { createSpeechModelStore } from './model-store'
 import { createRecognizerProcess } from './recognizer-process'
 import { openRecorder } from './recorder-window'
@@ -91,15 +91,15 @@ export function createSpeechService(options: SpeechServiceOptions): SpeechServic
   const engineDirectory = findSpeechEngine(speechEngineDirectories({
     isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath(),
   }), platform, arch)
-  const open = engineDirectory !== null && speechModelBucketDirectory !== null && describesMicrophone(platform)
+  const open = engineDirectory !== null && describesMicrophone(platform)
   options.log('info', 'speech.availability', open ? '语音听写可以用' : '语音听写没开放',
-    `识别库${engineDirectory ? '在' : '不在'}，语音包地址${speechModelBucketDirectory ? '已定' : '待定'}`)
+    `识别库${engineDirectory ? '在' : '不在'}`)
 
   return createSpeechServiceFromParts<MessagePortMain>({
     open,
     platform: uiPlatform(platform),
     currentLease: options.currentLease,
-    models: createSpeechModelStore({ directory, files: speechModelFiles, bucketDirectory: speechModelBucketDirectory, fetch: options.fetch }),
+    models: createSpeechModelStore({ directory, files: speechModelFiles, fetch: options.fetch }),
     recognizer: createRecognizerProcess({
       fork: () => utilityProcess.fork(path.join(__dirname, 'recognizer-worker.js'), [], {
         serviceName: 'Speech recognizer',
