@@ -597,8 +597,9 @@ describe('teamwork file queueing', () => {
   }
 
   it('keeps a file reserved after a stop until the tool is known to be closed', async () => {
-    const { world, allowed } = await stopWithoutClosing({ closeCheckDelaysMs: [20] })
+    const { world, allowed, one } = await stopWithoutClosing({ closeCheckDelaysMs: [20] })
     expect(world.stops.length).toBeGreaterThan(1)
+    expect(await world.rollback.domain.previewRollback({ taskId: one.teamworkId, scope: 'whole-task' })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
     world.control.toolCloses = true
     await until(world, () => allowed.length === 2)
     expect(allowed).toEqual(['第一组', '第二组'])
@@ -805,6 +806,32 @@ describe('teamwork stop, restart and account change', () => {
     unwrap(await world.domain.resume({ teamworkId: stopped.teamworkId, revision: stopped.revision }))
     await until(world, ({ status }) => status === 'completed')
     expect(rounds(world, 'work').slice(2).every(({ prompt }) => prompt.startsWith('刚才中断了'))).toBe(true)
+  })
+
+  it('sends nothing after a stop that arrived while the round was being written down', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: never }))
+    const ready = await prepare(world)
+    const sequence: string[] = []
+    const { send: sendRound, stop: stopTool } = world.port
+    world.port.send = async (input) => {
+      sequence.push('send')
+      return await sendRound(input)
+    }
+    world.port.stop = async (input) => {
+      sequence.push('stop')
+      return await stopTool(input)
+    }
+    let stopping: Promise<unknown> | null = null
+    world.domain.subscribe(() => {
+      // 这一轮记成“正在发”的那次保存一出来，就点停止。
+      if (stopping || world.opens.length < 2) return
+      stopping = world.domain.stop({ teamworkId: ready.teamworkId })
+    })
+    unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
+    await until(world, ({ status }) => status === 'stopped')
+    await settle()
+    expect(stopping).not.toBeNull()
+    expect(sequence.lastIndexOf('send')).toBeLessThan(sequence.indexOf('stop'))
   })
 
   it('says so when it cannot prove that a tool has gone', async () => {
