@@ -318,8 +318,8 @@ export interface AccountDomainService {
   getSession(): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
   login(input: AccountLoginInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
   submitTwoFactorCode(input: AccountTwoFactorInput): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
-  /** 输验证码那一页点了返回。登录着别的账号时，那个账号照旧在线。 */
-  cancelTwoFactorLogin(): Promise<UiResult<{ readonly cancelled: true }, AccountErrorCode>>
+  /** 输验证码那一页点了返回。登录着别的账号时，那个账号照旧在线。有 `customerMessage` 就要显示：找回密码途中，原密码已经作废。 */
+  cancelTwoFactorLogin(): Promise<UiResult<{ readonly cancelled: true; readonly customerMessage?: string }, AccountErrorCode>>
   reauthenticate(input: AccountReauthenticateInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
   getRememberedLogin(): Promise<UiResult<AccountRememberedLoginSnapshot, AccountErrorCode>>
   clearRememberedLogin(): Promise<UiResult<{ readonly cleared: true }, AccountErrorCode>>

@@ -23,6 +23,8 @@ export interface PasswordDialogProps {
   /** 上一封邮件是什么时候发的，关掉再开也接着算。 */
   resendAvailableAt?: number | null
   onChangePassword(current: string, next: string): Promise<SettingsActionResult>
+  /** 找回密码后新密码没设上，账号眼下只认一串临时密码：不问当前密码，直接设新的。内容由主进程写进剪贴板，界面拿不到。 */
+  temporaryPassword?: { onCopy(): Promise<SettingsActionResult> }
   /** 历史账号没有，那边在官网重置。 */
   onSendResetMail?(): Promise<SettingsActionResult>
   /** `link` 是认出来的那一条，是不是本站的、过没过期由主进程和账号服务判断。 */
@@ -60,8 +62,11 @@ function useRemainingSeconds(availableAt: number | null): number {
 
 export function PasswordDialog(props: PasswordDialogProps) {
   const { profile, minLength, maxLength, onSendResetMail, onResetPassword, onOpenWebsite } = props
-  const title = profile.hasPassword ? '修改密码' : '设置密码'
-  const [step, setStep] = useState<PasswordStep>(props.initialStep ?? (profile.hasPassword ? 'current' : 'mail'))
+  const { temporaryPassword } = props
+  const title = temporaryPassword ? '设置新密码' : profile.hasPassword ? '修改密码' : '设置密码'
+  const [shownStep, setStep] = useState<PasswordStep>(props.initialStep ?? (profile.hasPassword ? 'current' : 'mail'))
+  // 重置到一半才变成临时密码的，链接已经用完，回到直接设新密码这一步。
+  const step = temporaryPassword ? 'current' : shownStep
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [mailText, setMailText] = useState('')
@@ -110,7 +115,7 @@ export function PasswordDialog(props: PasswordDialogProps) {
       setError({ field: 'link', message: describeResetLinkProblem(readResetLink(mailText)) ?? '请粘贴邮件中的重置链接' })
       return
     }
-    const problem = findPasswordProblem({ current: step === 'current' ? current : undefined, next, minLength, maxLength })
+    const problem = findPasswordProblem({ current: step === 'current' && !temporaryPassword ? current : undefined, next, minLength, maxLength })
     if (problem) {
       setError(problem)
       return
@@ -124,6 +129,12 @@ export function PasswordDialog(props: PasswordDialogProps) {
     // 链接过期或用过了，要回去换一条，光在密码那一格报错客户没有出路。
     if (result.field === 'link') setLink('')
     setError({ field: result.field === 'current' || result.field === 'link' ? result.field : 'next', message: result.message })
+  }
+
+  async function copyTemporary() {
+    if (!temporaryPassword) return
+    const result = await run(temporaryPassword.onCopy)
+    setError(result && !result.ok ? { field: 'next', message: result.message } : undefined)
   }
 
   async function paste() {
@@ -183,7 +194,9 @@ export function PasswordDialog(props: PasswordDialogProps) {
       footer={<><span className="xm-spacer" /><Button variant="quiet" onClick={props.onClose}>取消</Button><Button variant="primary" className="account-password-save" type="submit" disabled={pending}>保存</Button></>}
     >
       <h2>{title}</h2>
-      {step === 'link'
+      {temporaryPassword
+        ? <p className="account-mail-note">原密码已失效，请重新设置密码。无法设置时，可用临时密码登录<br /><button type="button" className="xm-link" disabled={pending} onClick={() => void copyTemporary()}><Icon name="copy" size={15} />复制临时密码</button></p>
+        : step === 'link'
         ? <div className="account-link-ready" role="status"><Icon name="circle-check" size={18} />已识别重置链接</div>
         : (
           <Field
@@ -203,7 +216,7 @@ export function PasswordDialog(props: PasswordDialogProps) {
         )}
       <Field
         password
-        autoFocus={step === 'link'}
+        autoFocus={step === 'link' || temporaryPassword !== undefined}
         icon="lock"
         label="新密码"
         autoComplete="new-password"

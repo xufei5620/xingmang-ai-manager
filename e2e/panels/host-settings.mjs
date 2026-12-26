@@ -24,7 +24,8 @@ function installFakeBridge() {
     { deviceSessionId: 'here', current: true, userAgent: 'xingmang-ai-manager/1.0.0 (Windows NT 10.0)', lastActiveAt: new Date().toISOString() },
     { deviceSessionId: 'other', current: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', lastActiveAt: new Date().toISOString() },
   ]
-  const session = () => ({ authenticated: true, sessionRevision: 1, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
+  let pendingNewPasswordSetup = setup.pendingNewPasswordSetup ?? false
+  const session = () => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
@@ -50,7 +51,17 @@ function installFakeBridge() {
       getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: remembered }),
       clearRememberedLogin: record('clearRemembered', async () => { remembered = false; return ok({ cleared: true }) }),
       updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
-      changePassword: record('changePassword', async ({ currentPassword }) => currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
+      sendPasswordResetCode: record('sendResetMail', async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' })),
+      resetPassword: record('resetPassword', async () => ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' })),
+      submitTwoFactorCode: record('submitCode', async ({ twoFactorCode }) => {
+        if (twoFactorCode !== '123456') return fail('TWO_FACTOR_INVALID_CODE', '验证码不正确')
+        if (!setup.newPasswordRefused) return ok(session())
+        pendingNewPasswordSetup = true
+        return fail('SERVER_ERROR', '已登录，但新密码没有设置成功。')
+      }),
+      cancelTwoFactorLogin: record('cancelCode', async () => ok({ cancelled: true, customerMessage: '原密码已失效，新密码还没有设置成功。' })),
+      copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
+      changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
       listLoginDevices: async () => ok(devices),
       revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
       logout: record('logout', async () => {
@@ -229,6 +240,45 @@ export default function register({ check, open }) {
     await settings(page).getByRole('button', { name: '确认退出' }).click()
     await settings(page).getByText('Mac · Chrome').waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'revoke'), [[{ deviceSessionId: 'other' }]])
+  })
+
+  async function resetFromSettings(page) {
+    await settings(page).getByRole('button', { name: '修改密码' }).click()
+    const dialog = page.getByRole('dialog', { name: '修改密码' })
+    await dialog.getByRole('button', { name: '忘记密码？' }).click()
+    await dialog.getByRole('textbox', { name: '邮件里的链接' }).fill(`https://xm.solov.cc/user/reset?email=demo@example.com&token=${'a'.repeat(32)}`)
+    await dialog.getByLabel('新密码').fill('new-password-1')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    return page.getByRole('dialog', { name: '两步验证' })
+  }
+
+  check('a password reset with two-factor finishes in the settings, and leaving it says what happened', async (page) => {
+    await openSettings(page)
+    let code = await resetFromSettings(page)
+    await code.getByLabel('验证码').fill('000000')
+    await code.getByRole('button', { name: '验证' }).click()
+    await code.getByText('验证码不正确').waitFor()
+    await code.getByRole('button', { name: '取消' }).click()
+    await page.getByText('原密码已失效').waitFor()
+    code = await resetFromSettings(page)
+    await code.getByLabel('验证码').fill('123456')
+    await code.getByRole('button', { name: '验证' }).click()
+    await page.getByText('密码已重置').waitFor()
+    assert.equal((await called(page, 'cancelCode')).length, 1)
+  })
+
+  check('a new password that was not set can be set again without the old one', async (page) => {
+    await openSettings(page, { pendingNewPasswordSetup: true })
+    await settings(page).getByText('新密码尚未设置成功').waitFor()
+    await settings(page).getByRole('button', { name: '设置新密码' }).click()
+    const dialog = page.getByRole('dialog', { name: '设置新密码' })
+    assert.equal(await dialog.getByLabel('当前密码').count(), 0)
+    await dialog.getByRole('button', { name: '复制临时密码' }).click()
+    await dialog.getByLabel('新密码').fill('new-password-1')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'copyTemporary')).length, 1)
+    assert.deepEqual(await called(page, 'changePassword'), [[{ useResetTemporaryCredential: true, newPassword: 'new-password-1' }]])
   })
 
   check('signing out closes the settings', async (page) => {

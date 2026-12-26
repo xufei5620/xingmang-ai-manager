@@ -4,6 +4,7 @@ import { uiOk, type UiResult } from '../../../../core/common'
 import { AccountPage } from '../../../pages/account/AccountPage'
 import { AvatarDialog } from '../../../pages/account/AvatarDialog'
 import { PasswordDialog } from '../../../pages/account/PasswordDialog'
+import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
 import type { AccountDevices } from '../../../pages/account/types'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
@@ -60,7 +61,8 @@ function ProfileSettings({ account, domains, platform, showToast }: HostSettings
   const { data, retry, refresh } = useLoaded(load)
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft] = useSettingsDraft('display-name')
-  const [dialog, setDialog] = useState<'avatar' | 'password' | 'sign-out'>()
+  const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
+  const [codeNote, setCodeNote] = useState('')
   const [photo, setPhoto] = useState<{ file: File }>()
   const [mailSentAt, setMailSentAt] = useState<number | null>(null)
   const capabilities = data.status === 'ready' ? data.value.session.capabilities : null
@@ -69,7 +71,8 @@ function ProfileSettings({ account, domains, platform, showToast }: HostSettings
   useEffect(() => account.subscribe((event) => { if (event.type === 'profile-changed') refresh() }), [account, refresh])
 
   if (data.status !== 'ready' || !capabilities) return <SettingsState section="profile" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
-  const { profile, remembered } = data.value
+  const { profile, remembered, session } = data.value
+  const needsNewPassword = session.pendingNewPasswordSetup
   const name = profile.displayName?.trim() || profile.username
   const email = profile.email ?? undefined
   const kind = capabilities.accountKind
@@ -77,6 +80,13 @@ function ProfileSettings({ account, domains, platform, showToast }: HostSettings
 
   function copyUsername() {
     void navigator.clipboard.writeText(profile.username).then(() => showToast({ text: '已复制' }), () => showToast({ text: '复制失败，请手动选择后复制' }))
+  }
+
+  async function cancelResetCode() {
+    closeDialog()
+    const result = await settle(() => account.cancelTwoFactorLogin())
+    const message = result.ok ? result.data.customerMessage : result.error.customerMessage
+    if (message) showToast({ text: message })
   }
 
   async function changeRemember(remember: boolean) {
@@ -112,6 +122,7 @@ function ProfileSettings({ account, domains, platform, showToast }: HostSettings
           setDialog('avatar')
         }}
         onCopyUsername={copyUsername}
+        needsNewPassword={needsNewPassword}
         onChangePassword={capabilities.supportsChangePassword ? () => setDialog('password') : undefined}
         onRememberPasswordChange={(remember) => void changeRemember(remember)}
         onReloadDevices={reloadDevices}
@@ -146,8 +157,15 @@ function ProfileSettings({ account, domains, platform, showToast }: HostSettings
           maxLength={capabilities.passwordMaxLength}
           otherDeviceNames={devices?.status === 'ready' ? devices.others.map((device) => device.name) : undefined}
           resendAvailableAt={mailSentAt}
+          temporaryPassword={needsNewPassword ? { onCopy: async () => {
+            const result = await toAction(() => account.copyResetTemporaryPassword())
+            if (result.ok) showToast({ text: '已复制，60 秒后自动清除' })
+            return result
+          } } : undefined}
           onChangePassword={async (currentPassword, newPassword) => {
-            const result = await toAction(() => account.changePassword({ currentPassword, newPassword }), (code) => findPasswordField(code, 'change'))
+            const input = needsNewPassword ? { useResetTemporaryCredential: true as const, newPassword } : { currentPassword, newPassword }
+            const result = await toAction(() => account.changePassword(input), (code) => needsNewPassword ? undefined : findPasswordField(code, 'change'))
+            if (needsNewPassword) refresh()
             if (result.ok) showToast({ text: '密码已修改' })
             return result
           }}
@@ -161,11 +179,34 @@ function ProfileSettings({ account, domains, platform, showToast }: HostSettings
             const result = await settle(() => account.resetPassword({ email, resetInput, newLoginPassword }))
             if (!result.ok) return { ok: false, message: result.error.customerMessage, field: findPasswordField(result.error.code, 'reset') }
             // 链接已经用掉了，新密码没设上也不能再用同一条；怎么办由那一句说清楚。
-            if (result.data.status === 'newPasswordApplyFailed') return { ok: false, message: result.data.customerMessage }
+            if (result.data.status === 'needs-two-factor') {
+              setCodeNote(result.data.customerMessage)
+              setDialog('reset-code')
+              return { ok: true }
+            }
+            if (result.data.status === 'newPasswordApplyFailed') {
+              refresh()
+              return { ok: false, message: result.data.customerMessage }
+            }
             showToast({ text: result.data.customerMessage })
             return { ok: true }
           } : undefined}
-          onClose={closeDialog}
+          onClose={() => setDialog((current) => current === 'password' ? undefined : current)}
+        />
+      )}
+      {dialog === 'reset-code' && (
+        <ResetCodeDialog
+          note={codeNote}
+          onSubmit={async (twoFactorCode) => {
+            const result = await toAction(() => account.submitTwoFactorCode({ twoFactorCode }))
+            refresh()
+            return result
+          }}
+          onCancel={() => void cancelResetCode()}
+          onDone={() => {
+            closeDialog()
+            showToast({ text: '密码已重置' })
+          }}
         />
       )}
       {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={0} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}

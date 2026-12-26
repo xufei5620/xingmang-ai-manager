@@ -141,5 +141,10 @@ describe('server refusals', () => {
     expect(requestMayHaveLanded(new Error('重置链接非法或已过期'))).toBe(false)
     expect(requestMayHaveLanded(new RealmAccountError('TIMEOUT'))).toBe(true)
     expect(requestMayHaveLanded(new RealmAccountError('NETWORK'))).toBe(false)
+    // 网络切换断的是正在走的请求；没连网、域名解析不了是真的没送到。两种账号一样算。
+    expect(requestMayHaveLanded(new NewApiNetworkError('offline', undefined, undefined, 'ERR_NETWORK_CHANGED'))).toBe(true)
+    const legacy = (message: string) => requestMayHaveLanded(new RealmAccountError('NETWORK', new Error(message)))
+    expect([legacy('net::ERR_INTERNET_DISCONNECTED'), legacy('net::ERR_NAME_NOT_RESOLVED')]).toEqual([false, false])
+    expect([legacy('net::ERR_NETWORK_CHANGED'), legacy('net::ERR_CONNECTION_RESET'), legacy('terminated')]).toEqual([true, true, true])
   })
 })

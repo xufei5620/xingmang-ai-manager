@@ -102,7 +102,8 @@ export interface AccountAdapterOptions {
 
 /**
  * 找回密码那一步服务端已经把原密码换成一串临时密码、客户自己的新密码还没设上时，那串临时密码只在这里
- * 放着：丢了客户就只能再收一封邮件。不落盘、不进事件和返回值；设好新密码、换账号、退出时清掉。
+ * 放着：丢了客户就只能再收一封邮件。不进事件和返回值；设好新密码、换账号、退出时清掉。只有客户勾了
+ * 记住密码时，才跟平常一样进系统加密的那一份：账号眼下只认它，不记下来，下次打开就登不上。
  */
 interface HeldResetCredential {
   readonly siteId: RealmAccountSiteId
@@ -136,16 +137,18 @@ interface CachedProfile {
 
 const codeCooldownSeconds = 60
 const usernameAttempts = 4
-const temporaryPasswordSignedInMessage = '已登录，但新密码没有设置成功。请在账号设置中重新设置密码。'
+const temporaryPasswordSignedInMessage = '已登录，但新密码没有设置成功。请先复制临时密码，再到账号设置中重新设置密码。'
 const temporaryPasswordSignedOutMessage = '原密码已失效，新密码还没有设置成功。请再次提交，或重新获取重置邮件。'
 const newPasswordUnknownSignedInMessage = '已登录，但未能确认新密码是否生效。请在账号设置中重新设置密码。'
 const newPasswordUnknownMessage = '未能确认新密码是否生效。请先用新密码登录，登录不上再重新获取重置邮件。'
+const temporaryPasswordChangeUnknownMessage = '未收到账号服务的答复，新密码可能已生效。请先用新密码登录，登录不上再重新获取重置邮件。'
 const passwordChangeUnknownMessage = '未收到账号服务的答复，新密码可能已生效。请勿重复修改：下次登录先用新密码，登录不上再用原密码。'
 
 interface PendingTwoFactorChallenge {
   readonly siteId: RealmAccountSiteId
   readonly uiSiteId: AccountSiteId
-  readonly baselineOwner: { readonly siteId: RealmAccountSiteId; readonly userId: number } | null
+  // 找回密码途中原来的登录会失效，那时改成 null，待验证的这次照旧留着。
+  baselineOwner: { readonly siteId: RealmAccountSiteId; readonly userId: number } | null
   readonly identifier: string
   readonly expiresAtMs: number
   readonly expiresAt: string
@@ -156,6 +159,8 @@ interface PendingTwoFactorChallenge {
   pendingCredential: string | null
   // 找回密码途中遇到两步验证：验证通过后接着把临时密码换成客户自己的新密码。清除时机同上。
   pendingReset: PendingResetPassword | null
+  // 客户自己拿那串临时密码来登录的：登上以后仍然算没设过新密码。
+  readonly usesHeldReset: boolean
 }
 
 interface ClientSessionRestoring {
@@ -263,6 +268,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   const scope = createAccountScope(() => realmAccounts.client.getSessionRevision?.())
 
   let pendingTwoFactor: PendingTwoFactorChallenge | null = null
+  let twoFactorSubmitting = false
   let pendingTwoFactorTimer: ReturnType<typeof setTimeout> | null = null
   let expiredNotice: AccountSessionExpiredNotice | null = null
   let lastAuthenticatedOwner: TrackedOwner | null = null
@@ -378,6 +384,16 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       }
     }
     return null
+  }
+
+  /**
+   * 重置以后旧登录本来就会失效。这时正等着输的若是找回密码的验证码，就让客户接着输完：清掉它，
+   * 原密码、新密码就都登不上了。换成别的账号登录、客户自己退出时照旧清。
+   */
+  function keepResetChallenge(uiSite: AccountSiteId): boolean {
+    if (!pendingTwoFactor?.pendingReset || pendingTwoFactor.uiSiteId !== uiSite) return false
+    pendingTwoFactor.baselineOwner = null
+    return true
   }
 
   function expireTwoFactorIfStale(): boolean {
@@ -497,10 +513,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     ) {
       const lostOwner = lastAuthenticatedOwner
       lastAuthenticatedOwner = null
-      if (!preservingNewChallenge) {
-        clearPendingTwoFactor()
-      }
-      if (lostOwner.uiSiteId === uiSite && rev !== lostOwner.sessionRevision) {
+      // 正等着输验证码的若是这次找回，不提“登录已过期”：验证完就是新的登录。
+      const finishingReset = keepResetChallenge(uiSite)
+      if (!finishingReset && !preservingNewChallenge) clearPendingTwoFactor()
+      if (!finishingReset && lostOwner.uiSiteId === uiSite && rev !== lostOwner.sessionRevision) {
         const reason = emitOptions.reason ?? 'sessionExpired'
         expiredNotice = {
           expiredUserId: lostOwner.userId,
@@ -509,7 +525,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           customerMessage: defaultExpiredMessage(reason),
         }
       }
-    } else if (!preservingNewChallenge && pendingTwoFactor && (pendingTwoFactor.uiSiteId !== uiSite || pendingTwoFactor.baselineOwner !== null)) {
+    } else if (!preservingNewChallenge && pendingTwoFactor && !keepResetChallenge(uiSite) && (pendingTwoFactor.uiSiteId !== uiSite || pendingTwoFactor.baselineOwner !== null)) {
       clearPendingTwoFactor()
     }
 
@@ -701,6 +717,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       pendingRememberLogin: rememberLogin,
       pendingCredential: canStageCredential ? credential : null,
       pendingReset,
+      usesHeldReset: pendingReset === null && isHeldResetPassword(siteId, credential),
     }
     const pendingView = toPendingView(pendingTwoFactor, now())
     if (!pendingView) {
@@ -731,6 +748,19 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       // 通知回调异常不应否决已提交的登录。
     }
     return snapshot
+  }
+
+  function isHeldResetPassword(siteId: RealmAccountSiteId, password: string): boolean {
+    return heldReset !== null && heldReset.siteId === siteId && heldReset.password === password
+  }
+
+  /**
+   * 重置链接已经用掉、新密码还没设上：原密码肯定不能用了，光说“请重新输入密码登录”会让客户拿着哪个都登不上。
+   * 手里还有那串临时密码时，不管这一步因为什么停下，都说清楚现在是什么情况、接下来怎么办。
+   */
+  function explainHeldReset<T>(result: AccountResult<T>): AccountResult<T> {
+    if (result.ok || !heldReset || heldReset.siteId !== activeSiteId()) return result
+    return { ok: false, error: { ...result.error, customerMessage: temporaryPasswordSignedOutMessage } }
   }
 
   /** 改密码、注册、找回这几步一次只做一件：连点两下会把同一个请求发两遍。 */
@@ -788,7 +818,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   }
 
   // 密码已经改了（或可能改了）才走到这里，所以不抛错：记住密码没跟上，不能把改成了说成没改成。
-  async function replaceRememberedPassword(owner: ActiveOwner, password: string | null): Promise<void> {
+  async function replaceRememberedPassword(owner: Pick<ActiveOwner, 'siteId' | 'userId' | 'username'>, password: string | null): Promise<void> {
     const store = options.credentialsStore?.(owner.siteId)
     const remembered = await store?.read().catch(() => null)
     if (!store || !remembered) return
@@ -891,6 +921,11 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     newPassword: string,
     rememberLogin: boolean | undefined,
   ): Promise<void> {
+    // 换临时密码时只认得出按邮箱记的那份；登上以后知道了用户名，按用户名记着的旧密码也要清掉。
+    if (applied.kind !== 'two-factor' && applied.snapshot.account && applied.snapshot.account.userId === held.userId) {
+      const { userId, username } = applied.snapshot.account
+      await replaceRememberedPassword({ siteId: held.siteId, userId, username }, null)
+    }
     if (applied.kind === 'applied') {
       await persistRememberedLogin(held.siteId, held.email, newPassword, rememberLogin, applied.snapshot.sessionOnly)
     } else if (applied.kind === 'temporary' && rememberLogin === true) {
@@ -974,7 +1009,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
    * 客户在输验证码那一页点了返回。登录着别的账号时那个账号照旧在线。找回密码途中的临时密码留着：
    * 原密码已经作废，它是客户这时唯一能用的密码。
    */
-  async function cancelTwoFactorLogin(): Promise<AccountResult<{ readonly cancelled: true }>> {
+  async function cancelTwoFactorLogin(): Promise<AccountResult<{ readonly cancelled: true; readonly customerMessage?: string }>> {
     try {
       assertNotDisposed()
       if (authOperationDepth > 0) return accountErr('BUSY')
@@ -983,7 +1018,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         clearPendingTwoFactor()
         syncAndEmit()
       }
-      return accountOk({ cancelled: true })
+      return accountOk({
+        cancelled: true,
+        ...(heldReset && heldReset.siteId === activeSiteId() ? { customerMessage: temporaryPasswordSignedOutMessage } : {}),
+      })
     } catch (cause) {
       return toAccountFailure(cause)
     }
@@ -1119,7 +1157,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
               return { kind: 'done', result: accountErr('ACCOUNT_SWITCHED') }
             }
 
-            const snapshot = finalizeLoginSuccess(siteId, result.account.userId, identifier)
+            const usesHeldReset = isHeldResetPassword(siteId, password)
+            if (usesHeldReset && heldReset) heldReset.userId = result.account.userId
+            const snapshot = finalizeLoginSuccess(siteId, result.account.userId, identifier, usesHeldReset)
             return { kind: 'authenticated', snapshot }
           },
         )
@@ -1143,15 +1183,18 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         if (uiSite !== 'xm') {
           return accountErr('UNSUPPORTED', '当前账号暂不支持在客户端内完成两步验证。')
         }
+        // 连点两下时第二下不去碰待验证的那次，不然会把正在成功的说成超时。
+        if (twoFactorSubmitting) return accountErr('BUSY')
         if (expireTwoFactorIfStale()) {
           syncAndEmit({ detectExpiry: true })
-          return accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' })
+          return explainHeldReset(accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' }))
         }
         const challenge = pendingTwoFactor
         if (!challenge || challenge.siteId !== siteId) {
-          return accountErr('TWO_FACTOR_EXPIRED', '当前没有待验证的登录请求，请重新输入密码登录。', { actionHint: 'sign-in' })
+          return explainHeldReset(accountErr('TWO_FACTOR_EXPIRED', '当前没有待验证的登录请求，请重新输入密码登录。', { actionHint: 'sign-in' }))
         }
 
+        twoFactorSubmitting = true
         const committed = await withAuthTransitionGuard(
           async (): Promise<
             | { readonly kind: 'done'; readonly result: AccountResult<AccountSessionSnapshot> }
@@ -1179,7 +1222,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
               if (cause instanceof NewApiTwoFactorExpiredError) {
                 clearPendingTwoFactor()
                 syncAndEmit({ detectExpiry: true })
-                return { kind: 'done', result: accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' }) }
+                return { kind: 'done', result: explainHeldReset(accountErr('TWO_FACTOR_EXPIRED', '两步验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' })) }
               }
               if (
                 cause instanceof RealmAccountError &&
@@ -1188,7 +1231,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
                 clearPendingTwoFactor()
               }
               syncAndEmit({ detectExpiry: true })
-              return { kind: 'done', result: toAccountFailure(cause) }
+              const failure: AccountResult<AccountSessionSnapshot> = toAccountFailure(cause)
+              // 待验证的这次还在，就是验证码输错或网络断了一下，接着输就行。
+              return { kind: 'done', result: pendingTwoFactor === challenge ? failure : explainHeldReset(failure) }
             }
 
             if (!isActiveOwner(siteId, result.account.userId)) {
@@ -1196,25 +1241,26 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
               return { kind: 'done', result: accountErr('ACCOUNT_SWITCHED') }
             }
 
-            const pendingReset = challenge.pendingReset
+            // 验证码只能用一次。马上清掉待验证的这次，后面哪一步没成都不会再要一遍验证码，里面的密码也不多留。
+            const { pendingReset, pendingCredential: rememberPassword, pendingRememberLogin: rememberChoice, identifier, usesHeldReset } = challenge
+            clearPendingTwoFactor()
             if (pendingReset) {
               const { held, newPassword } = pendingReset
-              const applied = await applyResetPassword(held, newPassword, result.account.userId, challenge.pendingRememberLogin)
-              return { kind: 'reset', applied, held, newPassword, remember: challenge.pendingRememberLogin }
+              const applied = await applyResetPassword(held, newPassword, result.account.userId, rememberChoice)
+              return { kind: 'reset', applied, held, newPassword, remember: rememberChoice }
             }
 
-            const rememberPassword = challenge.pendingCredential
-            const rememberChoice = challenge.pendingRememberLogin
-            const snapshot = finalizeLoginSuccess(siteId, result.account.userId, challenge.identifier)
+            if (usesHeldReset && heldReset) heldReset.userId = result.account.userId
+            const snapshot = finalizeLoginSuccess(siteId, result.account.userId, identifier, usesHeldReset)
             return {
               kind: 'authenticated',
               snapshot,
               rememberChoice,
               rememberPassword,
-              identifier: challenge.identifier,
+              identifier,
             }
           },
-        )
+        ).finally(() => { twoFactorSubmitting = false })
         if (committed.kind === 'done') {
           return committed.result
         }
@@ -1276,7 +1322,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
             return accountErr('ACCOUNT_SWITCHED')
           }
 
-          const snapshot = finalizeLoginSuccess(siteId, result.account.userId, resolved.identifier)
+          const usesHeldReset = isHeldResetPassword(siteId, parsed.loginPassword)
+          if (usesHeldReset && heldReset) heldReset.userId = result.account.userId
+          const snapshot = finalizeLoginSuccess(siteId, result.account.userId, resolved.identifier, usesHeldReset)
           return accountOk<AccountLoginOutcome>({ status: 'authenticated', session: snapshot })
         })
       } catch (cause) {
@@ -1516,16 +1564,28 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       return runCredentialOperation(async () => {
         const parsed = parseAccountResetPasswordInput(input)
         const siteId = activeSiteId()
-        const startRevision = scope.revision()
         const publicClient = realmAccounts.getPublicClient?.(siteId)
         const capabilities = capabilitiesNow(siteId)
         if (!capabilities.supportsPasswordReset || !publicClient?.resetPassword) return accountErr('PASSWORD_RESET_UNSUPPORTED')
         assertPasswordLength(parsed.newPassword, capabilities)
         const token = resolveResetToken(parsed.resetInput, accountRealms[realmForExplicitSite(siteId)].origin, parsed.email)
         const current = readSessionFlags(realmAccounts.client.getSessionState())
-        const knownEmail = current.authenticated && current.account
-          ? profileByOwner.get(ownerHintKey(siteId, current.account.userId))?.email?.toLowerCase()
-          : undefined
+        let knownEmail: string | undefined
+        if (current.authenticated && current.account) {
+          const ownerKey = ownerHintKey(siteId, current.account.userId)
+          if (!profileByOwner.has(ownerKey)) {
+            try {
+              await runForActiveOwner(readProfile)
+            } catch (cause) {
+              assertNotDisposed()
+              // 读不到资料就核对不了邮箱。链接只能用一次，先停下；读的途中发现登录已经失效，就跟没登录一样往下走。
+              if (readSessionFlags(realmAccounts.client.getSessionState()).authenticated) return toAccountFailure(cause)
+            }
+          }
+          knownEmail = profileByOwner.get(ownerKey)?.email?.toLowerCase()
+        }
+        const startRevision = scope.revision()
+        if (activeSiteId() !== siteId) return accountErr('ACCOUNT_SWITCHED')
         // 登录以后忘了原密码走的也是这里：填了别人的邮箱会把当前账号换掉，先拦下来。
         if (knownEmail?.includes('@') && !knownEmail.includes('*') && knownEmail !== parsed.email) {
           return accountErr('INVALID_INPUT', '请使用当前账号的邮箱找回密码。')
@@ -1548,6 +1608,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
             }
             if (!requestMayHaveLanded(cause)) return toAccountFailure(cause)
             // 没等到回话：原密码可能已经被换掉，那串临时密码也没拿到，再点一次这个链接没有用。
+            // 手里若还有上一回换出的那串，这时也说不准能不能用了，不留给客户去复制。
+            if (heldReset?.siteId === siteId && heldReset.email === parsed.email) heldReset = null
             await forgetRememberedForEmail(siteId, parsed.email)
             return accountErr('NETWORK_ERROR', '未收到账号服务的答复，原密码可能已失效。请重新获取重置邮件。')
           }
@@ -1555,7 +1617,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           assertNotDisposed()
         }
         const credential = held
-        if (scope.revision() !== startRevision || activeSiteId() !== siteId) return accountErr('ACCOUNT_SWITCHED')
+        if (scope.revision() !== startRevision || activeSiteId() !== siteId) return accountErr('ACCOUNT_SWITCHED', temporaryPasswordSignedOutMessage)
 
         clearPendingTwoFactor()
         const applied = await withAuthTransitionGuard(async (): Promise<AppliedResetPassword> => {
@@ -1740,14 +1802,16 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           const refusal = resolveAccountRefusal(failure)
           if (!unconfirmed && refusal === 'original-password' && parsed.useResetTemporaryCredential) heldReset = null
           syncAndEmit({ detectExpiry: true })
-          if (unconfirmed) return accountErr('PASSWORD_CHANGE_UNCONFIRMED', passwordChangeUnknownMessage)
+          if (unconfirmed) return accountErr('PASSWORD_CHANGE_UNCONFIRMED', parsed.useResetTemporaryCredential ? temporaryPasswordChangeUnknownMessage : passwordChangeUnknownMessage)
           switch (refusal) {
             case 'original-password':
               return accountErr('INVALID_CREDENTIALS', parsed.useResetTemporaryCredential
                 ? '临时密码已不能使用，新密码可能已经生效。请用新密码重新登录，或重新获取重置邮件。'
                 : '当前密码不正确。')
             case 'no-password': return accountErr('INVALID_INPUT', '该账号尚未设置密码，请通过「忘记当前密码」设置。')
-            case 'needs-other-proof': return accountErr('UNSUPPORTED', '该账号需要完成安全验证，请前往官网修改密码。')
+            case 'needs-other-proof': return accountErr('UNSUPPORTED', parsed.useResetTemporaryCredential
+              ? '该账号需要完成安全验证，请先复制临时密码，再前往官网用它作为原密码修改。'
+              : '该账号需要完成安全验证，请前往官网修改密码。')
             case 'too-frequent': return accountErr('BUSY', '操作过于频繁，请稍后重试。', { retryable: true, actionHint: 'retry' })
           }
           // 历史账号的服务端明确拒绝时只给一个状态码，分不出是哪一项；最常见的是当前密码填错。

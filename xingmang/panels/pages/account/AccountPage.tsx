@@ -27,6 +27,8 @@ export interface AccountPageProps {
   onCopyUsername(): void
   /** 不给就不能在软件里改密码。 */
   onChangePassword?(): void
+  /** 找回密码后新密码没设上，要提醒客户再设一次。 */
+  needsNewPassword?: boolean
   onRememberPasswordChange(remember: boolean): void
   onReloadDevices(): void
   onSignOutDevice(id: string): Promise<SettingsActionResult>
@@ -160,7 +162,7 @@ export function AccountPage(props: AccountPageProps) {
         <>
           <SettingsHeading>安全</SettingsHeading>
           <SettingsCard>
-            {onChangePassword && <SettingsRow title="密码" description={profile.hasPassword ? undefined : '未设置'}><Button onClick={onChangePassword}>{profile.hasPassword ? '修改密码' : '设置密码'}</Button></SettingsRow>}
+            {onChangePassword && <SettingsRow title="密码" description={props.needsNewPassword ? '新密码尚未设置成功' : profile.hasPassword ? undefined : '未设置'}><Button onClick={onChangePassword}>{props.needsNewPassword ? '设置新密码' : profile.hasPassword ? '修改密码' : '设置密码'}</Button></SettingsRow>}
             {profile.hasPassword && props.rememberPassword !== undefined && <SettingsRow title="记住密码"><Switch label="记住密码" checked={props.rememberPassword} onChange={props.onRememberPasswordChange} /></SettingsRow>}
           </SettingsCard>
         </>
