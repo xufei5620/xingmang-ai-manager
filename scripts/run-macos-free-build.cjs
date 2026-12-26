@@ -58,6 +58,7 @@ const BUILD_MODE_ENVIRONMENT_NAMES = new Set([
   // 跟 electron-builder 看到的是同一个站。各个加载打包配置的测试也靠这张表清环境：历史站那套的
   // 发布门禁带着 XINGMANG_PACKAGE_SITE=api 跑 npm test，不清的话那些用例看到的就是历史站的配置。
   'XINGMANG_PACKAGE_SITE',
+  'XINGMANG_UI',
 ])
 
 function normalizeFingerprint(value, byteLength = 32) {

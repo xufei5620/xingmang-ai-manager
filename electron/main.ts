@@ -194,7 +194,7 @@ import { createCliHookEventMonitor } from './cli-hook-events'
 import { createCliKeepAwake } from './cli-keep-awake'
 import { createInstallKeepAwake } from './install-keep-awake'
 import { resolveProjectInstructionsTemplatePath } from './project-instructions'
-import { ipcEventChannels, type AccountBalance, type AccountSubscriptionSelf, type AppUninstallRequest, type IpcEventPayload, type RendererNavigationTarget, type SettingsSaveIssue, type UiScaleShortcut, type UnexpectedExitNotice, type XingmangEventContract } from './ipc-contract'
+import { ipcEventChannels, type AccountBalance, type AccountSubscriptionSelf, type AppUninstallRequest, type IpcEventPayload, type RendererNavigationTarget, type RendererRestartWork, type SettingsSaveIssue, type UiScaleShortcut, type UnexpectedExitNotice, type XingmangEventContract } from './ipc-contract'
 import {
   shouldUseManualUninstallVisualFixture,
   withManualUninstallVisualFixture,
@@ -233,9 +233,12 @@ import {
   platformWindowOptions,
   rendererCrashRecoveryDetail,
   resolveWindowPalette,
+  setWindowChrome,
   titleBarOverlayHeight,
+  v1WindowChrome,
   windowIconFileName,
 } from './window-presentation'
+import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
@@ -261,6 +264,7 @@ const applicationPackage = require('../package.json') as {
   xingmangTestingBuild?: unknown
   xingmangUnsignedRelease?: unknown
   xingmangPackageSite?: unknown
+  xingmangUi?: unknown
 }
 // 哪个站的包（package-site.ts）：只有历史站那套在包里写了这一项，读不到就是星芒站，跟以前一样。
 const packageSite = resolvePackageSite(applicationPackage.xingmangPackageSite)
@@ -357,12 +361,14 @@ protocol.registerSchemesAsPrivileged([{
   },
 }])
 
-function applicationUrlPolicy(): ApplicationUrlPolicy {
+function applicationUrlPolicy(uiShell: UiShellSelection): ApplicationUrlPolicy {
   return {
-    rendererRoot: path.join(__dirname, '..', 'dist'),
+    rendererRoot: uiShell.rendererRoot,
     // A packaged binary must never accept an environment-provided renderer.
     // That value is intentionally limited to the local development process.
-    devServerUrl: app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL,
+    devServerUrl: app.isPackaged
+      ? undefined
+      : (uiShell.activeUi === '1.0' ? process.env.XINGMANG_PANELS_DEV_SERVER_URL : process.env.VITE_DEV_SERVER_URL),
     packagedBaseUrl: packagedApplicationBaseUrl,
   }
 }
@@ -418,11 +424,11 @@ let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
   reducedMotion: boolean
 } = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
 
-function setWindowTheme(contents: WebContents, theme: AppTheme): void {
+function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons = false): void {
   const target = windowForContents(contents)
   const resolved = resolveInitialWindowAppearance(theme)
   const palette = resolveWindowPalette(theme, resolved.highContrast)
-  applyWindowTheme(target, palette, process.platform)
+  applyWindowTheme(target, palette, process.platform, { customWindowButtons })
   windowPreferenceAppliers.get(contents)?.()
 }
 
@@ -445,6 +451,7 @@ function createWindow(
   urlPolicy: ApplicationUrlPolicy,
   runtimeLog: RuntimeLogStore,
   revealOnReady: () => boolean,
+  uiShell: UiShellSelection,
 ): BrowserWindow {
   const stored = systemService.readStoredConfig()
   const initialAppearance = resolveInitialWindowAppearance(stored.theme)
@@ -457,10 +464,10 @@ function createWindow(
     minHeight: placement.minimumSize.height,
     show: false,
     backgroundColor: palette.background,
-    ...platformWindowOptions(process.platform, palette, windowIcon),
+    ...platformWindowOptions(process.platform, palette, windowIcon, { customWindowButtons: uiShell.customWindowButtons }),
     title: '星芒AI管理工具',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: uiShell.preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -502,7 +509,7 @@ function createWindow(
     const current = systemService.readStoredConfig()
     const zoom = calculateUiZoom(window.getContentBounds().width, current.uiScale)
     if (Math.abs(window.webContents.getZoomFactor() - zoom) > 0.0001) window.webContents.setZoomFactor(zoom)
-    if (process.platform !== 'darwin') window.setTitleBarOverlay({ height: titleBarOverlayHeight(zoom) })
+    if (process.platform !== 'darwin' && !uiShell.customWindowButtons) window.setTitleBarOverlay({ height: titleBarOverlayHeight(zoom) })
   }
   windowPreferenceAppliers.set(window.webContents, applyPreferences)
   let boundsTimer: ReturnType<typeof setTimeout> | undefined
@@ -535,7 +542,7 @@ function createWindow(
   // 重新加载也按此刻存的深浅色拼地址：webContents.reload() 带的是开窗那一刻的 ?theme=，
   // 中途换过深浅色的，重新加载出来第一帧又是旧的那套。缩到托盘后重新加载早就这么做了。
   const reloadPage = (recovered?: string) => {
-    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, recovered)).catch((error) => {
+    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, recovered, uiShell)).catch((error) => {
       runtimeLog.exception('renderer', 'page.load.failed', error)
     })
   }
@@ -635,7 +642,7 @@ function createWindow(
   })
   window.once('closed', () => { responsiveness.dispose() })
 
-  void window.loadURL(resolveMainWindowUrl(stored.theme)).catch((error) => {
+  void window.loadURL(resolveMainWindowUrl(stored.theme, undefined, uiShell)).catch((error) => {
     runtimeLog.exception('renderer', 'page.load.failed', error)
   })
   return window
@@ -666,7 +673,12 @@ const rendererReleaseLogMessages: Record<RendererReleaseLogEvent, string> = {
 // 主题按那一刻的设置，免得先闪一下旧主题。
 // recovered：界面进程中断后自动重新加载的这一次，值是退出原因（已过 rendererRecoveryReason）。
 // 界面读到就回到中断前那一页并说一句，读完从地址里去掉（renderer-v2 features/app/renderer-recovery.ts）。
-function resolveMainWindowUrl(theme: AppTheme, recovered?: string): string {
+function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, uiShell: UiShellSelection): string {
+  if (uiShell.activeUi === '1.0') {
+    const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
+    const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
+    return url.toString()
+  }
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
@@ -1298,7 +1310,17 @@ if (!hasSingleInstanceLock) {
       filePath: path.join(managerDataDirectory, 'acceleration-preferences.json'),
     })
     // 线路探测可能先于主窗口完成。每次发送时再取窗口，缩到托盘释放后由新页面自己读状态。
-    const urlPolicy = applicationUrlPolicy()
+    const uiShell = resolveUiShellSelection({
+      isPackaged: app.isPackaged,
+      metadata: applicationPackage,
+      env: process.env,
+      userDataDirectory: managerDataDirectory,
+      appRootDirectory: path.join(__dirname, '..'),
+      mainDirectory: __dirname,
+    })
+    if (uiShell.activeUi === '1.0') setWindowChrome(v1WindowChrome)
+    const urlPolicy = applicationUrlPolicy(uiShell)
+    let uiServices: UiServicesHost | null = null
     let managedMainWindow: BrowserWindow | null = null
     let mainRendererRelease: RendererRelease | null = null
     // 账号、订单、更新只发主窗口（#1069），聊天回复还得是发起请求的那一个。
@@ -1550,6 +1572,7 @@ if (!hasSingleInstanceLock) {
     const { unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
       systemService,
       readAccountSiteId: () => readAccountSiteId(),
+      onOnline: () => uiServices?.onOnline(),
     })
     const codexPayloadWatch = startCodexPayloadWatch({
       managerDataDirectory,
@@ -2141,6 +2164,7 @@ if (!hasSingleInstanceLock) {
         if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
         // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
+        uiServices?.onQuiesceBeforePaymentSuspend()
         paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
@@ -2177,6 +2201,7 @@ if (!hasSingleInstanceLock) {
       onTransitionSettled: () => {
         const currentSiteId = accounts.getSiteId()
         const currentSession = accounts.client.getSessionState()
+        uiServices?.onTransitionSettledBeforePaymentResume()
         paymentWindow.resume(resolvePaymentAccountOwner(currentSiteId, currentSession))
         const currentLease = resolveOrcaAccountLeaseFromSession(
           currentSiteId,
@@ -2193,6 +2218,7 @@ if (!hasSingleInstanceLock) {
         if (state.restoring) relayRouteController.ensureWatching(state.restoring.account.siteId)
         const sessionRevision = accounts.client.getSessionRevision!()
         const identity = buildAccountIdentity(siteId, state.account?.userId, sessionRevision)
+        uiServices?.onAccountChanged()
         sendToMainWindow('onAccountSessionChanged', state)
         noteAccountChangedForVersionReport?.()
         // 换了人或退出：开票窗口关掉，上一个人的开票登录清掉；续期这类同一个人的变化它自己会略过。
@@ -2417,8 +2443,14 @@ if (!hasSingleInstanceLock) {
     const detachAppearanceListener = attachAppearanceChangeListener((appearance) => {
       latestPlatformAppearance = appearance
       if (managedMainWindow && !managedMainWindow.isDestroyed()) {
-        applyWindowTheme(managedMainWindow, resolveWindowPalette(appearance.theme, appearance.highContrast), process.platform)
+        applyWindowTheme(
+          managedMainWindow,
+          resolveWindowPalette(appearance.theme, appearance.highContrast),
+          process.platform,
+          { customWindowButtons: uiShell.customWindowButtons },
+        )
       }
+      uiServices?.onThemeChanged(appearance.theme)
       const storedConfig = systemService.readStoredConfig()
       canvasController.setAppearance({
         theme: appearance.theme,
@@ -2478,7 +2510,10 @@ if (!hasSingleInstanceLock) {
       projectRoot: path.join(__dirname, '..'),
       accounts,
       mainWindow: () => resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released'),
-      onAccountUsageChanged: (event) => sendToMainWindow('onAccountUsageChanged', event),
+      onAccountUsageChanged: (event) => {
+        sendToMainWindow('onAccountUsageChanged', event)
+        uiServices?.onAccountUsageChanged(event)
+      },
       sendChatStream: (senderId, event) => sendToMainWindow('onAiChatStream', event, senderId),
       credentialPersistence,
       systemService,
@@ -2645,6 +2680,7 @@ if (!hasSingleInstanceLock) {
             ...(context.autoClosed ? { autoClosed: context.autoClosed } : {}),
           })
         sendToMainWindow('onAccountPaymentWindowTerminal', event)
+        uiServices?.onPaymentTerminal(event)
         // 关窗后才到账：人多半已经去干别的了。正看着星芒时界面上那条提示自己会变，不再弹。
         if (context.afterClose && event.status === 'success' && event.tradeNo) {
           const main = managedMainWindow
@@ -3019,7 +3055,8 @@ if (!hasSingleInstanceLock) {
         isExecutableFile: async (filePath) => Boolean(await findExecutable(filePath, { env: process.env })),
       })
     }
-    const unregisterIpcHandlers = registerIpcHandlers({
+    const unregisterIpcHandlers = uiShell.activeUi === 'classic'
+      ? registerIpcHandlers({
       orcaWorkbenchHost,
       videoStudioRequests,
       storageUsage,
@@ -3263,6 +3300,32 @@ if (!hasSingleInstanceLock) {
             ),
           }
         : {}),
+      })
+      : () => {}
+    uiServices = createUiServicesHost({
+      uiShell,
+      userDataDirectory: managerDataDirectory,
+      urlPolicy,
+      runtimeLog,
+      mainWindow: () => managedMainWindow,
+      isRendererReleased: () => mainRendererRelease?.state === 'released',
+      readTheme: () => latestPlatformAppearance?.theme ?? resolveInitialWindowAppearance(systemService.readStoredConfig().theme).theme,
+      platform: process.platform,
+      accountClient: accountService,
+      assertReady: accounts.assertReady,
+      accountWork,
+      accountSessionReady,
+      paymentWindow,
+      invoicePortalWindow,
+      hiddenPaymentMethods,
+      onAccountBalance: observeAccountBalance,
+      onRendererActivity: (activity) => {
+        const work = activity.work.filter((item): item is RendererRestartWork => (
+          item === 'chat' || item === 'video-compose' || item === 'video-image'
+        ))
+        mainRendererRelease?.reportActivity(activity.busy, work)
+      },
+      relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
     })
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())
     quitCleanup.add('keep-awake', () => {
@@ -3311,7 +3374,10 @@ if (!hasSingleInstanceLock) {
       unsubscribeAutoUpdateInstall()
       desktopNotifications.dispose()
     })
-    quitCleanup.add('ipc', () => unregisterIpcHandlers())
+    quitCleanup.add('ipc', () => {
+      unregisterIpcHandlers()
+      uiServices?.dispose()
+    })
     // 等你同意的一律拒绝，停掉渠道连接和 Codex 进程；放在 IPC 之后，界面不会再点到它。
     quitCleanup.add('codex-remote', () => {
       unsubscribeRemoteFeatureFollowers()
@@ -3366,8 +3432,9 @@ if (!hasSingleInstanceLock) {
     const mainWindow = createWindow(systemService, urlPolicy, runtimeLog, () => shouldRevealInitialWindow({
       launchedAtLogin,
       trayAvailable: applicationTray?.available ?? false,
-    }))
+    }), uiShell)
     managedMainWindow = mainWindow
+    uiServices?.attachWindow(mainWindow)
     mainWindow.webContents.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) mainRendererAnswering = false
     })
@@ -3825,8 +3892,11 @@ if (!hasSingleInstanceLock) {
       },
       release: () => releaseRendererProcess(mainWindow.webContents),
       // 加载结果交回去：没成的话控制器记一笔（renderer.restore.failed），下次叫出窗口再加载一次（U05）。
-      reload: () => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme)),
-      onReleased: () => { releasedWatch.start() },
+      reload: () => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, undefined, uiShell)),
+      onReleased: () => {
+        if (uiShell.activeUi === 'classic') releasedWatch.start()
+        uiServices?.onRendererReleased()
+      },
       onRestoring: () => { releasedWatch.stop() },
       log: (event, detail) => { runtimeLog.log(event === 'restore.failed' ? 'warn' : 'info', 'window', `renderer.${event}`, rendererReleaseLogMessages[event], detail) },
       onError: (cause) => runtimeLog.exception('window', 'renderer.release.failed', cause),
@@ -4081,6 +4151,12 @@ if (!hasSingleInstanceLock) {
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },
+      ...(uiShell.trayUiSwitch
+        ? {
+            uiSwitchLabel: uiShell.trayUiSwitch.label,
+            onSwitchUi: async () => { await uiServices?.switchTrialUi() },
+          }
+        : {}),
       onQuit: () => lifecycle.requestQuit(),
       onError: (cause) => runtimeLog.exception('window', 'tray.failed', cause),
     })

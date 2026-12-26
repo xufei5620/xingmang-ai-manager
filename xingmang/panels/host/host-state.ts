@@ -1,0 +1,293 @@
+import type { DesktopPlatform, SidebarEntry } from '../app/types'
+import type { ComposerProvider, ComposerSelection, HeroCity, HeroPreferences, VoiceInputState } from '../pages/home/types'
+import type { ProviderLogoName } from '../ui/ProviderLogo'
+import type {
+  AccountDomainEvent,
+  AccountSessionSnapshot,
+  BillingBalanceSnapshot,
+  BillingDomainEvent,
+  ChatDomainEvent,
+  ChatProviderOption,
+} from '../../core/index'
+import type { XingmangUiBridgeApi } from './bridge'
+
+export interface HostUiState {
+  readonly platform: DesktopPlatform
+  readonly maximized: boolean
+  readonly theme: 'light' | 'dark'
+  readonly accountName: string
+  readonly authenticated: boolean
+  readonly balance: string | null
+  readonly balanceLoading: boolean
+  readonly providers: readonly ComposerProvider[]
+  readonly providerId: string
+  readonly selection: ComposerSelection
+}
+
+export const defaultHostSidebarEntries: ReadonlyArray<SidebarEntry> = [
+  { id: 'home', label: '首页', icon: 'house' },
+]
+
+export const defaultHostHeroPreferences: HeroPreferences = {
+  choice: 'auto',
+  followTime: true,
+  followWeather: true,
+  followFestivals: true,
+  city: '杭州',
+}
+
+export const defaultHostHeroCities: ReadonlyArray<HeroCity> = [
+  { name: '北京', weather: 'clear' },
+  { name: '上海', weather: 'rain' },
+  { name: '广州', weather: 'clear' },
+  { name: '深圳', weather: 'clear' },
+  { name: '杭州', weather: 'clear' },
+]
+
+export const defaultHostVoiceState: VoiceInputState = {
+  status: 'ready',
+}
+
+export function initialThemeFromLocation(search: string): 'light' | 'dark' {
+  const theme = new URLSearchParams(search).get('theme')
+  return theme === 'dark' ? 'dark' : 'light'
+}
+
+export function initialPlatformFromNavigator(): DesktopPlatform {
+  if (typeof navigator === 'undefined') return 'windows'
+  const platform = navigator.platform.toLowerCase()
+  if (platform.includes('mac')) return 'macos'
+  if (platform.includes('linux')) return 'linux'
+  return 'windows'
+}
+
+export function createInitialHostState(search = ''): HostUiState {
+  return {
+    platform: initialPlatformFromNavigator(),
+    maximized: false,
+    theme: initialThemeFromLocation(search),
+    accountName: '未登录',
+    authenticated: false,
+    balance: null,
+    balanceLoading: false,
+    providers: [],
+    providerId: '',
+    selection: { usedPercent: null },
+  }
+}
+
+export function providerLogoFor(providerId: string): ProviderLogoName {
+  switch (providerId) {
+    case 'dsh':
+    case 'deepseek':
+      return 'deepseek'
+    case 'claude':
+    case 'claude-code':
+      return 'claude-code'
+    case 'codex':
+    case 'openai':
+      return 'openai'
+    case 'grok':
+      return 'grok'
+    case 'antigravity':
+      return 'antigravity'
+    default:
+      return 'openai'
+  }
+}
+
+export function toComposerProvider(option: ChatProviderOption): ComposerProvider {
+  return {
+    id: option.id,
+    name: option.displayName,
+    logo: providerLogoFor(option.id),
+    models: [],
+    effortsByModel: {},
+    permissions: [],
+    stateLabel: option.availability === 'ready' ? undefined : option.unavailableReason ?? '暂不可用',
+    unavailable: option.availability !== 'ready',
+  }
+}
+
+export function applySessionSnapshot(
+  current: HostUiState,
+  session: AccountSessionSnapshot,
+): HostUiState {
+  if (!session.authenticated || !session.account) {
+    return {
+      ...current,
+      accountName: '未登录',
+      authenticated: false,
+      balance: null,
+      balanceLoading: false,
+    }
+  }
+  const accountName = session.account.displayName?.trim() || session.account.username
+  return {
+    ...current,
+    accountName,
+    authenticated: true,
+  }
+}
+
+export function applyBalanceSnapshot(
+  current: HostUiState,
+  balance: BillingBalanceSnapshot,
+): HostUiState {
+  return {
+    ...current,
+    balance: balance.displayAmount.toFixed(2),
+    balanceLoading: false,
+  }
+}
+
+export function resetAccountScope(current: HostUiState): HostUiState {
+  return {
+    ...current,
+    accountName: '未登录',
+    authenticated: false,
+    balance: null,
+    balanceLoading: false,
+    providers: [],
+    providerId: '',
+    selection: { usedPercent: null },
+  }
+}
+
+export function scheduleNextPaint(callback: () => void): () => void {
+  if (typeof requestAnimationFrame !== 'function' || typeof cancelAnimationFrame !== 'function') {
+    const timer = setTimeout(callback, 0)
+    return () => clearTimeout(timer)
+  }
+  let inner = 0
+  const outer = requestAnimationFrame(() => {
+    inner = requestAnimationFrame(callback)
+  })
+  return () => {
+    cancelAnimationFrame(outer)
+    if (inner) cancelAnimationFrame(inner)
+  }
+}
+
+export interface MountHostSessionOptions {
+  readonly updateState: (updater: (current: HostUiState) => HostUiState) => void
+  readonly scheduleReadyFrame?: (callback: () => void) => () => void
+}
+
+/**
+ * 挂载 1.0 正式壳层与主进程的通信（M1-26a 第 8 条 / 14-renderer-duties §2.1）：
+ * 先挂订阅，再读初始状态；等全部首屏请求落定并完成首帧绘制后，才调用一次 window.reportReady。
+ */
+export function mountHostSession(
+  bridge: XingmangUiBridgeApi,
+  options: MountHostSessionOptions,
+): () => void {
+  let disposed = false
+  let readyReported = false
+  let cancelFrame: (() => void) | null = null
+  const scheduleFrame = options.scheduleReadyFrame ?? scheduleNextPaint
+
+  const applyIfAlive = (updater: (current: HostUiState) => HostUiState) => {
+    if (!disposed) options.updateState(updater)
+  }
+
+  const unsubscribes = [
+    bridge.window.subscribe((event) => {
+      if (event.type === 'state-changed') {
+        applyIfAlive((current) => ({
+          ...current,
+          platform: event.state.platform,
+          maximized: event.state.maximized,
+          theme: event.state.theme,
+        }))
+      }
+    }),
+    bridge.account.subscribe((event: AccountDomainEvent) => {
+      if (event.type === 'session-changed') {
+        applyIfAlive((current) => applySessionSnapshot(current, event.session))
+      } else if (event.type === 'account-scope-reset' || event.type === 'session-expired') {
+        applyIfAlive((current) => resetAccountScope(current))
+      }
+    }),
+    bridge.billing.subscribe((event: BillingDomainEvent) => {
+      if (event.type === 'balance-changed') {
+        applyIfAlive((current) => applyBalanceSnapshot(current, event.balance))
+      } else if (event.type === 'account-scope-reset') {
+        applyIfAlive((current) => resetAccountScope(current))
+      }
+    }),
+    bridge.chat.subscribe((event: ChatDomainEvent) => {
+      if (event.type === 'providers-changed') {
+        const mapped = event.snapshot.providers.map(toComposerProvider)
+        applyIfAlive((current) => ({
+          ...current,
+          providers: mapped,
+          providerId: mapped.some(({ id }) => id === current.providerId)
+            ? current.providerId
+            : event.snapshot.defaultProviderId ?? '',
+        }))
+      } else if (event.type === 'account-scope-reset') {
+        applyIfAlive((current) => resetAccountScope(current))
+      }
+    }),
+  ]
+
+  async function bootstrap(): Promise<void> {
+    const [windowResult, sessionResult, balanceResult, providersResult] = await Promise.allSettled([
+      bridge.window.getState(),
+      bridge.account.getSession(),
+      bridge.billing.getBalance(),
+      bridge.chat.listProviders(),
+    ])
+    if (disposed) return
+
+    applyIfAlive((current) => {
+      let next = current
+      if (windowResult.status === 'fulfilled' && windowResult.value.ok) {
+        next = {
+          ...next,
+          platform: windowResult.value.data.platform,
+          maximized: windowResult.value.data.maximized,
+          theme: windowResult.value.data.theme,
+        }
+      }
+      if (sessionResult.status === 'fulfilled' && sessionResult.value.ok) {
+        next = applySessionSnapshot(next, sessionResult.value.data)
+      }
+      if (balanceResult.status === 'fulfilled' && balanceResult.value.ok) {
+        next = applyBalanceSnapshot(next, balanceResult.value.data)
+      } else if (balanceResult.status === 'fulfilled' && !balanceResult.value.ok) {
+        next = { ...next, balanceLoading: false }
+      }
+      if (providersResult.status === 'fulfilled' && providersResult.value.ok) {
+        const mapped = providersResult.value.data.providers.map(toComposerProvider)
+        next = {
+          ...next,
+          providers: mapped,
+          providerId: providersResult.value.data.defaultProviderId ?? '',
+        }
+      }
+      return next
+    })
+
+    cancelFrame = scheduleFrame(() => {
+      if (disposed || readyReported) return
+      readyReported = true
+      void bridge.window.reportReady({ busy: false, work: [] }).catch(() => undefined)
+    })
+  }
+
+  void bootstrap()
+
+  return () => {
+    disposed = true
+    cancelFrame?.()
+    for (const unsubscribe of unsubscribes) {
+      try {
+        unsubscribe()
+      } catch {
+        // Unmount cleanup continues even when a mocked subscription throws.
+      }
+    }
+  }
+}

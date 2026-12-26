@@ -111,7 +111,7 @@ describe('main process window events', () => {
       ts.forEachChild(node, visit)
     }
     visit(source)
-    expect(reloads).toEqual(['() => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme))'])
+    expect(reloads).toEqual(['() => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, undefined, uiShell))'])
   })
 
   it('passes the macOS View zoom commands to the main window interface only while it is the focused window', () => {
@@ -335,7 +335,7 @@ describe('main process quit cleanup', () => {
         'unsubscribeAutoUpdateInstall()',
         'desktopNotifications.dispose()',
       ],
-      ipc: ['unregisterIpcHandlers()'],
+      ipc: ['unregisterIpcHandlers()', 'uiServices?.dispose()'],
       'codex-remote': ['unsubscribeRemoteFeatureFollowers()', 'codexRemote.dispose()'],
       'business-services': [
         'systemService.antigravity?.dispose()',
@@ -1000,5 +1000,36 @@ describe('main process orca workbench wiring', () => {
     expect(sourceText).toContain('orcaWorkbenchHost.suspendForQuit()')
     expect(sourceText).toContain('orcaWorkbenchHost.resumeAfterAbortedQuit(')
     expect(sourceText).toContain('receiveCanvasProjectFile')
+  })
+})
+
+describe('main process 1.0 UI shell wiring', () => {
+  it('isolates classic IPC handlers, suppresses native titleBarOverlay, and forwards billing lifecycle hooks before payment suspend/resume', () => {
+    const sourceText = readMainWiringSource()
+    expect(sourceText).toContain("uiShell.activeUi === 'classic'\n      ? registerIpcHandlers(")
+    expect(sourceText).toContain('!uiShell.customWindowButtons')
+    expect(sourceText).toContain('customWindowButtons: uiShell.customWindowButtons')
+    expect(sourceText).toContain('preload: uiShell.preloadPath')
+    expect(sourceText).toContain('resolveUiShellSelection(')
+    expect(sourceText).toContain('createUiServicesHost(')
+    expect(sourceText).toContain('uiServices?.attachWindow(mainWindow)')
+    expect(sourceText).toContain('uiServices?.onPaymentTerminal(event)')
+    expect(sourceText).toContain('uiServices?.onAccountUsageChanged(event)')
+    expect(sourceText).toContain('uiServices?.onOnline()')
+
+    const suspendHookAt = sourceText.indexOf('uiServices?.onQuiesceBeforePaymentSuspend()')
+    const paymentSuspendAt = sourceText.indexOf('paymentWindow.suspend(')
+    expect(suspendHookAt).toBeGreaterThan(-1)
+    expect(paymentSuspendAt).toBeGreaterThan(suspendHookAt)
+
+    const resumeHookAt = sourceText.indexOf('uiServices?.onTransitionSettledBeforePaymentResume()')
+    const paymentResumeAt = sourceText.indexOf('paymentWindow.resume(')
+    expect(resumeHookAt).toBeGreaterThan(-1)
+    expect(paymentResumeAt).toBeGreaterThan(resumeHookAt)
+
+    const changedHookAt = sourceText.indexOf('uiServices?.onAccountChanged()')
+    const advanceGuardAt = sourceText.indexOf('if (!accountIdentity.advance(identity)) return')
+    expect(changedHookAt).toBeGreaterThan(-1)
+    expect(advanceGuardAt).toBeGreaterThan(changedHookAt)
   })
 })
