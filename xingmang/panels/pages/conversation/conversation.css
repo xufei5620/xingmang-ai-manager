@@ -4,7 +4,7 @@
 .conversation-column { position: absolute; top: 64px; bottom: 20px; left: 50%; width: min(800px, 100% - 32px); translate: -50% 0; display: flex; flex-direction: column; }
 /* 右边摊开“文件、过程”时，对话让到左半边 */
 .conversation.with-aside > .conversation-column { left: 20px; width: calc(50% - 42px); translate: none; }
-@container conversation (min-width: 860px) { .conversation.with-aside .conversation-transcript { padding: 7px 8px 24px 4px; } }
+@container conversation (min-width: 900px) { .conversation.with-aside .conversation-transcript { padding: 7px 8px 24px 4px; } }
 .conversation-panel { position: absolute; top: 68px; right: 20px; bottom: 20px; left: calc(50% - 2px); display: flex; flex-direction: column; background: var(--card); border-radius: 18px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); overflow: hidden; }
 .conversation-panel > header { display: flex; align-items: center; height: 54px; padding: 0 12px; flex: none; }
 /* 图标是左侧栏那一个，左右翻过来就是右边的 */
@@ -16,7 +16,8 @@
 .conversation-panel-turn:first-child { border-top: 0; padding-top: 4px; }
 .conversation-panel-turn > * { flex: none; }
 .conversation-panel-turn > b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-@container conversation (max-width: 859px) {
+/* 最小的窗口（960 宽）里左侧栏收成图标，对话区还有 884 宽，摊开两半都太挤，所以界线要比它高。 */
+@container conversation (max-width: 899px) {
   .conversation-panel, .conversation-panel-toggle { display: none; }
   .conversation.with-aside > .conversation-column { left: 50%; width: min(800px, 100% - 32px); translate: -50% 0; }
 }
