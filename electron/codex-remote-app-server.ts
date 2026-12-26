@@ -62,12 +62,27 @@ export class AppServerTimeoutError extends AppServerRequestError {
   }
 }
 
+export interface AppServerClientInfo {
+  readonly name: string
+  readonly title: string
+  readonly version?: string
+}
+
+export interface AppServerRequestOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
 export interface AppServerClientOptions {
   spawn(): Promise<AppServerProcess>
   clientVersion: string
   /** 单次请求的超时；turn/start 只等它确认收到，不等这一轮做完。 */
   requestTimeoutMs?: number
   maxLineBytes?: number
+  optOutNotificationMethods?: readonly string[]
+  clientInfo?: AppServerClientInfo
+  stopGraceMs?: number
+  forceKillTimeoutMs?: number
   log(level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>): void
 }
 
@@ -90,7 +105,15 @@ export const appServerOptOutNotifications = [
 const defaultRequestTimeoutMs = 60_000
 const defaultMaxLineBytes = 16 * 1024 * 1024
 const stderrTailBytes = 4096
-const stopGraceMs = 5000
+const defaultStopGraceMs = 5000
+const defaultForceKillTimeoutMs = 5000
+
+function toAbortError(reason: unknown, fallbackMessage: string): Error {
+  if (reason instanceof Error) return reason
+  const error = new Error(typeof reason === 'string' && reason.trim() ? reason : fallbackMessage)
+  error.name = 'AbortError'
+  return error
+}
 
 interface PendingRequest {
   resolve(value: unknown): void
@@ -121,6 +144,7 @@ export class CodexAppServerClient {
   private exited = false
   private stopping = false
   private exitWaiters: Array<() => void> = []
+  private escalateTimer: NodeJS.Timeout | null = null
 
   constructor(private readonly options: AppServerClientOptions) {}
 
@@ -145,8 +169,24 @@ export class CodexAppServerClient {
     child.stdin.on('error', () => this.fail('stdin-error'))
     child.on('error', () => this.fail('spawn-error'))
     child.on('exit', (code, signal) => this.onExit(code, signal))
+    const configuredClientInfo = this.options.clientInfo
+    const clientInfo = configuredClientInfo
+      ? {
+          name: configuredClientInfo.name,
+          title: configuredClientInfo.title,
+          version: configuredClientInfo.version ?? this.options.clientVersion,
+        }
+      : {
+          name: 'xingmang_remote',
+          title: '星芒手机遥控',
+          version: this.options.clientVersion,
+        }
+    const optOutNotificationMethods = this.options.optOutNotificationMethods
+      ? [...this.options.optOutNotificationMethods]
+      : [...appServerOptOutNotifications]
+
     const result = await this.request('initialize', {
-      clientInfo: { name: 'xingmang_remote', title: '星芒手机遥控', version: this.options.clientVersion },
+      clientInfo,
       capabilities: {
         // 接着电脑上已有的对话时，遥控的规矩只能靠试验字段写进去（Codex 0.169 实测，resume 带 developerInstructions 不生效）：
         // thread/settings/update 的 collaborationMode 写一次、再接一次核过 Codex 认它（codex-remote-service 的 applyRemoteRules），
@@ -154,29 +194,80 @@ export class CodexAppServerClient {
         // 开了只是让 Codex 认试验字段、多发几样字段，遥控只在接已有对话时用这两个，别的照旧。
         experimentalApi: true,
         requestAttestation: false,
-        optOutNotificationMethods: [...appServerOptOutNotifications],
+        optOutNotificationMethods,
       },
     })
     this.write({ method: 'initialized' })
     return result
   }
 
-  request(method: string, params: unknown, timeoutMs = this.options.requestTimeoutMs ?? defaultRequestTimeoutMs): Promise<unknown> {
+  request(method: string, params: unknown, timeoutOrOptions?: number | AppServerRequestOptions): Promise<unknown> {
     if (!this.child || this.exited) return Promise.reject(new AppServerRequestError('Codex 未运行', null))
+    const timeoutMs = typeof timeoutOrOptions === 'number'
+      ? timeoutOrOptions
+      : (timeoutOrOptions?.timeoutMs ?? this.options.requestTimeoutMs ?? defaultRequestTimeoutMs)
+    const signal = typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null
+      ? timeoutOrOptions.signal
+      : undefined
+    if (signal?.aborted) {
+      return Promise.reject(toAbortError(signal.reason, `Codex 请求已取消（${method}）`))
+    }
     const id = `xm-${this.nextId}`
     this.nextId += 1
     return new Promise<unknown>((resolve, reject) => {
+      let settled = false
+      let onAbort: (() => void) | null = null
+      const cleanup = () => {
+        if (onAbort && signal) {
+          signal.removeEventListener('abort', onAbort)
+          onAbort = null
+        }
+      }
       const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
         this.pending.delete(id)
+        cleanup()
         reject(new AppServerTimeoutError(`Codex 未响应（${method}）`))
       }, timeoutMs)
       timer.unref?.()
-      this.pending.set(id, { resolve, reject, timer, method })
+
+      if (signal) {
+        onAbort = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          this.pending.delete(id)
+          cleanup()
+          reject(toAbortError(signal.reason, `Codex 请求已取消（${method}）`))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      this.pending.set(id, {
+        resolve: (value) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve(value)
+        },
+        reject: (error) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        },
+        timer,
+        method,
+      })
       try {
         this.write({ id, method, params })
       } catch (error) {
+        if (settled) return
+        settled = true
         clearTimeout(timer)
         this.pending.delete(id)
+        cleanup()
         reject(error instanceof Error ? error : new Error(String(error)))
       }
     })
@@ -203,10 +294,69 @@ export class CodexAppServerClient {
     }
     if (this.exited) return
     child.kill('SIGTERM')
-    const escalate = setTimeout(() => {
+    const graceMs = Math.max(0, this.options.stopGraceMs ?? defaultStopGraceMs)
+    if (this.escalateTimer) clearTimeout(this.escalateTimer)
+    this.escalateTimer = setTimeout(() => {
+      this.escalateTimer = null
       if (!this.exited) child.kill('SIGKILL')
-    }, stopGraceMs)
-    escalate.unref?.()
+    }, graceMs)
+    this.escalateTimer.unref?.()
+  }
+
+  async forceKill(timeoutMs?: number): Promise<void> {
+    const child = this.child
+    if (!child) return
+    this.stopping = true
+    if (this.escalateTimer) {
+      clearTimeout(this.escalateTimer)
+      this.escalateTimer = null
+    }
+    this.rejectAll('Codex 已停止')
+    try {
+      child.stdin.end()
+    } catch {
+      // Already closed.
+    }
+    if (this.exited) return
+
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.max(1, Math.floor(timeoutMs))
+        : (typeof this.options.forceKillTimeoutMs === 'number'
+            && Number.isFinite(this.options.forceKillTimeoutMs)
+            && this.options.forceKillTimeoutMs > 0
+            ? Math.max(1, Math.floor(this.options.forceKillTimeoutMs))
+            : defaultForceKillTimeoutMs)
+
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve
+    })
+    this.exitWaiters.push(resolveExit)
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, effectiveTimeoutMs)
+      timer.unref?.()
+    })
+
+    try {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // Process may have exited concurrently.
+      }
+      await Promise.race([exitPromise, timeoutPromise])
+    } finally {
+      if (timer) clearTimeout(timer)
+      const idx = this.exitWaiters.indexOf(resolveExit)
+      if (idx >= 0) {
+        this.exitWaiters.splice(idx, 1)
+      }
+    }
+
+    if (!this.exited) {
+      throw new AppServerTimeoutError(`Codex 强制终止超时（${String(effectiveTimeoutMs)}ms）`)
+    }
   }
 
   private write(message: Record<string, unknown>): void {
@@ -317,6 +467,10 @@ export class CodexAppServerClient {
   private onExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.exited) return
     this.exited = true
+    if (this.escalateTimer) {
+      clearTimeout(this.escalateTimer)
+      this.escalateTimer = null
+    }
     // 退出前最后半个字也冲出来：stderr 尾巴要进日志给客服看。stdout 没有换行的半行本来就不算一条消息，丢掉。
     this.appendStderr(this.stderrDecoder.end())
     this.stdoutDecoder.end()

@@ -18,7 +18,29 @@ export function assertNoReparseComponents(targetPath: string, label: string): vo
   const parsed = path.parse(resolved)
   const relative = resolved.slice(parsed.root.length)
   let current = parsed.root
-  for (const segment of relative.split(path.sep).filter(Boolean)) {
+  const segments = relative.split(path.sep).filter(Boolean)
+  if (process.platform === 'win32') {
+    let deepestExisting: string | null = null
+    for (const segment of segments) {
+      current = path.join(current, segment)
+      let stats: fs.Stats
+      try {
+        stats = fs.lstatSync(current)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') break
+        throw new Error(`${label}无法验证路径组件`)
+      }
+      if (stats.isSymbolicLink()) {
+        throw new Error(`${label}不能经过符号链接或目录联接`)
+      }
+      deepestExisting = current
+    }
+    if (deepestExisting !== null && existingPathIsReparsePoint(deepestExisting)) {
+      throw new Error(`${label}不能经过符号链接或目录联接`)
+    }
+    return
+  }
+  for (const segment of segments) {
     current = path.join(current, segment)
     try {
       fs.lstatSync(current)

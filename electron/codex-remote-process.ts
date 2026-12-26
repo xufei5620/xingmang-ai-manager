@@ -23,10 +23,16 @@ export interface CodexAppServerSpawnOptions {
   platform?: NodeJS.Platform
   spawnProcess?: SpawnAppServerProcess
   resolveWindowsSystemExecutable?(fileName: string): string
+  prefixArgs?: readonly string[]
+  cwd?: string
+  detachedProcessGroup?: boolean
 }
 
-export function buildCodexAppServerArgv(base: Pick<ResolvedCliCommand, 'argv'>): string[] {
-  return [...base.argv, 'app-server', '--listen', 'stdio://']
+export function buildCodexAppServerArgv(
+  base: Pick<ResolvedCliCommand, 'argv'>,
+  prefixArgs: readonly string[] = [],
+): string[] {
+  return [...base.argv, ...prefixArgs, 'app-server', '--listen', 'stdio://']
 }
 
 class SpawnedAppServer implements AppServerProcess {
@@ -56,7 +62,18 @@ class SpawnedAppServer implements AppServerProcess {
   kill(signal?: NodeJS.Signals): boolean {
     const platform = this.options.platform ?? process.platform
     const pid = this.child.pid
-    if (platform !== 'win32' || !pid || this.exited) return this.child.kill(signal)
+    if (!pid || this.exited) return this.child.kill(signal)
+    if (platform !== 'win32') {
+      if (this.options.detachedProcessGroup === true) {
+        try {
+          process.kill(-pid, signal)
+          return true
+        } catch {
+          return this.child.kill(signal)
+        }
+      }
+      return this.child.kill(signal)
+    }
     const fallback = () => { this.child.kill(signal) }
     try {
       const resolve = this.options.resolveWindowsSystemExecutable ?? ((fileName: string) => windowsSystemExecutable(fileName))
@@ -79,13 +96,23 @@ class SpawnedAppServer implements AppServerProcess {
 export async function spawnCodexAppServer(options: CodexAppServerSpawnOptions): Promise<AppServerProcess> {
   const command = await options.resolveCommand()
   const spawnProcess: SpawnAppServerProcess = options.spawnProcess ?? spawn
+  const platform = options.platform ?? process.platform
+  const spawnOptions: SpawnOptionsWithoutStdio = {
+    env: options.env,
+    windowsHide: true,
+    shell: false,
+  }
+  if (options.cwd !== undefined) spawnOptions.cwd = options.cwd
+  if (platform !== 'win32' && options.detachedProcessGroup === true) {
+    spawnOptions.detached = true
+  }
   let child: ChildProcessWithoutNullStreams
   try {
-    child = spawnProcess(command.executable, buildCodexAppServerArgv(command), {
-      env: options.env,
-      windowsHide: true,
-      shell: false,
-    })
+    child = spawnProcess(
+      command.executable,
+      buildCodexAppServerArgv(command, options.prefixArgs),
+      spawnOptions,
+    )
   } catch (error) {
     await command.release?.()
     throw error

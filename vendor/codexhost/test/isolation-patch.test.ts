@@ -10,6 +10,7 @@ import { withNodeRuntimeOnPath } from "@codexhost/harness-discovery";
 import {
   DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS,
   DSH_DISABLED_PLUGIN_IDS,
+  DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS,
   DSH_OFFICIAL_PLUGIN_IDS,
   XINGMANG_DSH_AGENT_PRESET,
   XINGMANG_DSH_PATCH_FILENAME,
@@ -383,4 +384,218 @@ test("M1-22 Step 2: session-query-sqlite memory/openAt=never, shared sessionsDir
   } finally {
     Object.defineProperty(process, "versions", { value: originalVersions, configurable: true });
   }
+});
+
+test("PR 2681: xingmang-isolated disables llm-retry and sets zero-retry policy; native-workspace enables native coding tools and preserves stock preset resume compatibility", () => {
+  const isolatedYaml = buildDeepSeekIsolationPatchYaml({
+    allowedTools: ["mcp__xingmang__xingmang_list_files"],
+    customProvider: {
+      provider: "xingmang-gateway",
+      api: "openai-completions",
+      baseURL: "http://127.0.0.1:4123/v1",
+      apiKeyEnv: "XINGMANG_MODEL_API_KEY",
+      models: [{ id: "deepseek-chat", input: ["text"] }],
+    },
+  });
+  const isolatedRows = parsePatchRows(isolatedYaml);
+  const isolatedById = new Map(
+    isolatedRows
+      .filter((row) => typeof row.id === "string")
+      .map((row) => [row.id as string, row]),
+  );
+  assert.ok((DSH_DISABLED_PLUGIN_IDS as readonly string[]).includes("llm-retry"));
+  assert.deepEqual(isolatedById.get("llm-retry"), { id: "llm-retry", disabled: true });
+  const isolatedInserts = (isolatedRows.find((row) => Array.isArray(row.insert))?.insert ?? []) as Array<
+    Record<string, unknown>
+  >;
+  const isolatedProvider = isolatedInserts.find((item) => item.id === "llm-pi-ai-xingmang");
+  assert.deepEqual((isolatedProvider?.config as Record<string, unknown>).retryPolicy, {
+    mode: "normal",
+    maxRetries: 0,
+  });
+
+  const nativeYaml = buildDeepSeekIsolationPatchYaml({
+    mode: "native-workspace",
+    platform: "win32",
+    customProvider: {
+      provider: "xingmang-gateway",
+      api: "openai-completions",
+      baseURL: "http://127.0.0.1:4123/v1",
+      apiKeyEnv: "XINGMANG_MODEL_API_KEY",
+      models: [
+        {
+          id: "deepseek-reasoner",
+          input: ["text", "image"],
+          reasoningEfforts: { off: null, low: "low", high: "high" },
+        },
+        {
+          id: "deepseek-chat",
+          input: ["text"],
+          reasoningEfforts: false,
+        },
+      ],
+    },
+  });
+  const nativeRows = parsePatchRows(nativeYaml);
+  const nativeById = new Map(
+    nativeRows
+      .filter((row) => typeof row.id === "string")
+      .map((row) => [row.id as string, row]),
+  );
+
+  // Disabled in native-workspace: rules, skills, telemetry, official DeepSeek plugins, llm-retry
+  for (const blocked of [
+    "agent-instructions",
+    "skill-filesystem",
+    "tool-skill",
+    "llm-retry",
+    "session-telemetry-otel",
+    "otel",
+    "deepseek-account",
+    "llm-deepseek",
+  ]) {
+    assert.deepEqual(nativeById.get(blocked), { id: blocked, disabled: true });
+  }
+  assert.ok((DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS as readonly string[]).includes("llm-retry"));
+
+  // Native tools must NOT be disabled at root in native-workspace, and tool-registry-native must not be locked to allow:[]
+  for (const keepTool of ["tool-fs", "tool-pwsh", "tool-bash", "tool-todo", "plan-mode", "tool-ask-user"]) {
+    assert.equal(nativeById.get(keepTool), undefined, `${keepTool} must not be disabled in native-workspace`);
+  }
+  assert.equal(nativeById.get("tool-registry-native"), undefined);
+
+  const nativeInserts = (nativeRows.find((row) => Array.isArray(row.insert))?.insert ?? []) as Array<
+    Record<string, unknown>
+  >;
+  const providerCfg = (nativeInserts.find((item) => item.id === "llm-pi-ai-xingmang")?.config ??
+    {}) as Record<string, unknown>;
+  assert.deepEqual(providerCfg.retryPolicy, { mode: "normal", maxRetries: 0 });
+  const configuredModels = providerCfg.models as Array<Record<string, unknown>>;
+  assert.equal(configuredModels.length, 2);
+  assert.deepEqual(configuredModels[0]?.input, ["text", "image"]);
+  assert.deepEqual(configuredModels[0]?.reasoningEfforts, { off: null, low: "low", high: "high" });
+  assert.equal(configuredModels[1]?.reasoningEfforts, false);
+
+  // Preset checks: native coding tools present; no agent-instructions/skill-filesystem/tool-skill
+  const presetXingmang = nativeInserts.find((item) => item.id === `preset-${XINGMANG_DSH_AGENT_PRESET}`);
+  const xingmangPlugins = ((presetXingmang?.config as Record<string, unknown>)?.plugins ??
+    []) as Array<Record<string, unknown>>;
+  const xingmangPluginIds = xingmangPlugins.map((p) => p.id);
+  assert.ok(xingmangPluginIds.includes("tool-fs"));
+  assert.ok(xingmangPluginIds.includes("tool-pwsh"));
+  assert.ok(xingmangPluginIds.includes("tool-ask-user"));
+  assert.ok(xingmangPluginIds.includes("tool-todo"));
+  assert.ok(xingmangPluginIds.includes("planning"));
+  const planningGroup = xingmangPlugins.find((p) => p.id === "planning");
+  const planningEntries = (planningGroup?.config ?? []) as Array<Record<string, unknown>>;
+  const planModeEntry = planningEntries.find((p) => p.id === "plan-mode");
+  assert.ok(planModeEntry, "Expected plan-mode entry inside planning group");
+  const planModeCfg = (planModeEntry?.config ?? {}) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(planModeCfg), ["section"]);
+  assert.equal(typeof planModeCfg.section, "string");
+  assert.equal(String(planModeCfg.section).trim().length > 0, true);
+  assert.ok(xingmangPluginIds.includes("compaction"));
+  assert.equal(xingmangPluginIds.includes("agent-instructions"), false);
+  assert.equal(xingmangPluginIds.includes("skill-filesystem"), false);
+  assert.equal(xingmangPluginIds.includes("tool-skill"), false);
+
+  // Official stock presets are overridden (enabled, clean plugin list) so official dsh resume still works
+  for (const stockId of ["preset-standard", "preset-chat", "preset-ptc", "preset-minimal", "preset-cordis"]) {
+    const row = nativeById.get(stockId);
+    assert.ok(row, `Expected stock preset override for ${stockId}`);
+    assert.equal(row.disabled, false);
+    const plugins = ((row.config as Record<string, unknown>).plugins ?? []) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(plugins.some((p) => p.id === "agent-instructions" || p.id === "skill-filesystem" || p.id === "tool-skill"), false);
+  }
+});
+
+test("PR 2681-14 & 2681-20: disables goal/schedule wakeup plugins, sets tool-jobs completionDelivery=quiet, and accepts every bundled model reasoning level including max", () => {
+  const disabledSet = new Set<string>(DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS);
+  for (const requiredDisabled of ["goal", "goal-round-driver", "command-goal", "tool-goal", "tool-schedule"]) {
+    assert.equal(
+      disabledSet.has(requiredDisabled),
+      true,
+      `Expected ${requiredDisabled} in DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS`,
+    );
+  }
+
+  const modelsCatalogPath = resolve(VENDOR_ROOT, "..", "..", "bundled-catalog", "deepseek-codex-models", "models.json");
+  const catalogRaw = JSON.parse(readFileSync(modelsCatalogPath, "utf8")) as {
+    readonly models: Array<{
+      readonly slug: string;
+      readonly display_name?: string;
+      readonly context_window?: number;
+      readonly supported_reasoning_levels?: ReadonlyArray<{ readonly effort: string }>;
+    }>;
+  };
+  assert.ok(catalogRaw.models.length > 0, "Expected non-empty bundled DeepSeek model catalog");
+
+  for (const entry of catalogRaw.models) {
+    const effortMap: Record<string, string> = {};
+    for (const lvl of entry.supported_reasoning_levels ?? []) {
+      effortMap[lvl.effort] = lvl.effort;
+    }
+    assert.equal(Object.hasOwn(effortMap, "max"), true, `Expected bundled model ${entry.slug} to include max effort`);
+
+    for (const lvl of entry.supported_reasoning_levels ?? []) {
+      const yaml = buildDeepSeekIsolationPatchYaml({
+        mode: "native-workspace",
+        platform: "win32",
+        customProvider: {
+          provider: "xingmang-gateway",
+          api: "openai-completions",
+          baseURL: "http://127.0.0.1:4123/v1",
+          apiKeyEnv: "XINGMANG_MODEL_API_KEY",
+          models: [
+            {
+              id: entry.slug,
+              name: entry.display_name ?? entry.slug,
+              ...(typeof entry.context_window === "number" ? { contextWindow: entry.context_window } : {}),
+              input: ["text", "image"],
+              reasoningEfforts: effortMap,
+            },
+          ],
+        },
+        defaultModel: {
+          provider: "xingmang-gateway",
+          model: entry.slug,
+        },
+      });
+      const rows = parsePatchRows(yaml);
+      const inserts = (rows.find((r) => Array.isArray(r.insert))?.insert ?? []) as Array<Record<string, unknown>>;
+      const providerCfg = (inserts.find((item) => item.id === "llm-pi-ai-xingmang")?.config ?? {}) as Record<string, unknown>;
+      const models = (providerCfg.models ?? []) as Array<Record<string, unknown>>;
+      assert.equal(models.length, 1);
+      const configuredEfforts = (models[0]?.reasoningEfforts ?? {}) as Record<string, unknown>;
+      assert.equal(configuredEfforts[lvl.effort], lvl.effort, `Expected ${entry.slug} level ${lvl.effort} preserved`);
+
+      const preset = inserts.find((item) => item.id === `preset-${XINGMANG_DSH_AGENT_PRESET}`);
+      const presetPlugins = ((preset?.config as Record<string, unknown>)?.plugins ?? []) as Array<Record<string, unknown>>;
+      const pluginIds = presetPlugins.map((p) => p.id);
+      assert.equal(pluginIds.includes("tool-schedule"), false);
+      assert.equal(pluginIds.includes("command-goal"), false);
+      assert.equal(pluginIds.includes("tool-goal"), false);
+      const jobsPlugin = presetPlugins.find((p) => p.id === "tool-jobs");
+      assert.ok(jobsPlugin, "Expected tool-jobs plugin in native-workspace preset");
+      assert.deepEqual(jobsPlugin.config, { completionDelivery: "quiet" });
+    }
+  }
+});
+
+test("PR #2684: vendor/codexhost disables Claude Code implicit retries across transport, inspector, and worker", () => {
+  const sdkTransport = readFileSync(
+    join(VENDOR_ROOT, "packages", "adapters", "claude-code", "src", "sdk-transport.ts"),
+    "utf8",
+  );
+  const workerSrc = readFileSync(join(VENDOR_ROOT, "runtime", "worker.ts"), "utf8");
+  const sdkMatches = sdkTransport.match(/CLAUDE_CODE_MAX_RETRIES:\s*"0"/gu) ?? [];
+  const workerMatches = workerSrc.match(/CLAUDE_CODE_MAX_RETRIES:\s*"0"/gu) ?? [];
+  const sdkFallbackMatches = sdkTransport.match(/CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK:\s*"1"/gu) ?? [];
+  const workerFallbackMatches = workerSrc.match(/CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK:\s*"1"/gu) ?? [];
+  assert.equal(sdkMatches.length, 2, "Expected start() and inspector #createQuery() to set CLAUDE_CODE_MAX_RETRIES=\"0\"");
+  assert.equal(workerMatches.length, 2, "Expected #handleCheck() and #createClaudeAdapter() to set CLAUDE_CODE_MAX_RETRIES=\"0\"");
+  assert.equal(sdkFallbackMatches.length, 2, "Expected start() and inspector #createQuery() to disable nonstreaming fallback");
+  assert.equal(workerFallbackMatches.length, 2, "Expected #handleCheck() and #createClaudeAdapter() to disable nonstreaming fallback");
 });

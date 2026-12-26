@@ -147,10 +147,30 @@ export interface HostTextInput {
   text: string;
 }
 
+export type HostTurnAttachment =
+  | {
+      readonly type: "image";
+      readonly path: string;
+      readonly mimeType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+      readonly name?: string;
+    }
+  | {
+      readonly type: "file";
+      readonly path: string;
+      readonly mimeType?: string;
+      readonly name?: string;
+    }
+  | {
+      readonly type: "text";
+      readonly text: string;
+      readonly name?: string;
+    };
+
 export interface TurnStartCommand {
   type: "turn.start";
   turnId: HostTurnId;
   input: HostTextInput[];
+  attachments?: readonly HostTurnAttachment[];
 }
 
 /**
@@ -226,6 +246,9 @@ export interface HostApprovalInteraction {
   turnId: HostTurnId;
   title: string;
   description?: string;
+  toolName?: string;
+  callId?: string;
+  arguments?: JsonValue;
   subject: { type: "nativeAction" };
   actions: HostApprovalAction[];
   expiresAt?: string;

@@ -77,6 +77,7 @@ export type {
   HostThreadSnapshot,
   HostToolExecutionItem,
   HostToolOutput,
+  HostTurnAttachment,
   HostTurnSnapshot,
   HostUserMessageItem,
   HostWebSearchItem,

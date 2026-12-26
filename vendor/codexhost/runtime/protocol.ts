@@ -13,6 +13,54 @@ export type WorkerProfile = z.infer<typeof profileSchema>;
 export const sessionScopeSchema = z.enum(["home", "subagent"]);
 export type WorkerSessionScope = z.infer<typeof sessionScopeSchema>;
 
+export const deepSeekPermissionModeSchema = z.enum([
+  "read-only",
+  "workspace-write",
+  "danger-full-access",
+]);
+export type DeepSeekWorkerPermissionMode = z.infer<typeof deepSeekPermissionModeSchema>;
+
+export const workerModelSpecSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1).optional(),
+    contextWindow: z.number().int().positive().max(10_000_000).optional(),
+    maxTokens: z.number().int().positive().max(1_000_000).optional(),
+    input: z.array(z.enum(["text", "image"])).optional(),
+    reasoningEfforts: z
+      .union([z.literal(false), z.record(z.string().min(1), z.union([z.string().min(1), z.null()]))])
+      .optional(),
+  })
+  .strict();
+export type WorkerModelSpec = z.infer<typeof workerModelSpecSchema>;
+
+export const workerAttachmentSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("image"),
+      path: z.string().min(1),
+      mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+      name: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("file"),
+      path: z.string().min(1),
+      mimeType: z.string().min(1).optional(),
+      name: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("text"),
+      text: z.string(),
+      name: z.string().min(1).optional(),
+    })
+    .strict(),
+]);
+export type WorkerAttachmentInput = z.infer<typeof workerAttachmentSchema>;
+
 export const sessionIdSchema = z
   .string()
   .regex(SAFE_SESSION_ID_REGEX, "Invalid sessionId format");
@@ -65,6 +113,12 @@ export const checkCommandSchema = z
     endpoint: z.string().url().optional(),
     environment: environmentMapSchema.optional(),
     cwd: z.string().min(1).optional(),
+    provider: z.string().min(1).optional(),
+    apiKey: z.string().min(1).optional(),
+    baseUrl: z.string().url().optional(),
+    apiProtocol: z.enum(["openai-completions", "anthropic-messages"]).optional(),
+    models: z.array(workerModelSpecSchema).optional(),
+    dshHomeDir: z.string().min(1).optional(),
   })
   .strict();
 
@@ -77,7 +131,10 @@ export const openCommandSchema = z
     cwd: z.string().min(1),
     profile: profileSchema.default("default"),
     sessionScope: sessionScopeSchema.optional(),
+    permissionMode: deepSeekPermissionModeSchema.optional(),
     model: z.string().min(1).optional(),
+    thinkingOptionId: z.string().min(1).optional(),
+    models: z.array(workerModelSpecSchema).optional(),
     contextWindow: z.number().int().positive().max(10_000_000).optional(),
     maxTokens: z.number().int().positive().max(1_000_000).optional(),
     provider: z.string().min(1).optional(),
@@ -86,6 +143,8 @@ export const openCommandSchema = z
     apiProtocol: z.enum(["openai-completions", "anthropic-messages"]).optional(),
     mcpServers: mcpServersMapSchema.optional(),
     allowedTools: z.array(z.string().min(1)).optional(),
+    allowedAttachmentDir: z.string().min(1).optional(),
+    nativeSessionId: z.string().min(1).optional(),
     systemPrompt: z.string().optional(),
     command: z.string().min(1).optional(),
     commandArgs: z.array(z.string()).optional(),
@@ -103,10 +162,14 @@ export const resumeCommandSchema = z
     id: nonEmptyIdSchema,
     type: z.literal("resume"),
     sessionId: sessionIdSchema,
+    engine: engineSchema.optional(),
     cwd: z.string().min(1).optional(),
     profile: profileSchema.optional(),
     sessionScope: sessionScopeSchema.optional(),
+    permissionMode: deepSeekPermissionModeSchema.optional(),
     model: z.string().min(1).optional(),
+    thinkingOptionId: z.string().min(1).optional(),
+    models: z.array(workerModelSpecSchema).optional(),
     contextWindow: z.number().int().positive().max(10_000_000).optional(),
     maxTokens: z.number().int().positive().max(1_000_000).optional(),
     provider: z.string().min(1).optional(),
@@ -115,6 +178,8 @@ export const resumeCommandSchema = z
     apiProtocol: z.enum(["openai-completions", "anthropic-messages"]).optional(),
     mcpServers: mcpServersMapSchema.optional(),
     allowedTools: z.array(z.string().min(1)).optional(),
+    allowedAttachmentDir: z.string().min(1).optional(),
+    nativeSessionId: z.string().min(1).optional(),
     systemPrompt: z.string().optional(),
     command: z.string().min(1).optional(),
     commandArgs: z.array(z.string()).optional(),
@@ -132,7 +197,11 @@ export const sendCommandSchema = z
     id: nonEmptyIdSchema,
     type: z.literal("send"),
     sessionId: sessionIdSchema,
-    text: z.string().min(1),
+    text: z.string(),
+    model: z.string().min(1).optional(),
+    thinkingOptionId: z.string().min(1).nullable().optional(),
+    permissionMode: deepSeekPermissionModeSchema.optional(),
+    attachments: z.array(workerAttachmentSchema).optional(),
   })
   .strict();
 
@@ -154,6 +223,16 @@ export const respondApprovalCommandSchema = z
   })
   .strict();
 
+export const respondQuestionCommandSchema = z
+  .object({
+    id: nonEmptyIdSchema,
+    type: z.literal("respondQuestion"),
+    questionId: nonEmptyIdSchema,
+    answers: z.record(z.string().min(1), z.array(z.string())).optional(),
+    cancelled: z.boolean().optional(),
+  })
+  .strict();
+
 export const closeCommandSchema = z
   .object({
     id: nonEmptyIdSchema,
@@ -170,17 +249,32 @@ export const deleteSessionCommandSchema = z
   })
   .strict();
 
-export const workerCommandSchema = z.discriminatedUnion("type", [
-  pingCommandSchema,
-  checkCommandSchema,
-  openCommandSchema,
-  resumeCommandSchema,
-  sendCommandSchema,
-  stopCommandSchema,
-  respondApprovalCommandSchema,
-  closeCommandSchema,
-  deleteSessionCommandSchema,
-]);
+export const workerCommandSchema = z
+  .discriminatedUnion("type", [
+    pingCommandSchema,
+    checkCommandSchema,
+    openCommandSchema,
+    resumeCommandSchema,
+    sendCommandSchema,
+    stopCommandSchema,
+    respondApprovalCommandSchema,
+    respondQuestionCommandSchema,
+    closeCommandSchema,
+    deleteSessionCommandSchema,
+  ])
+  .superRefine((cmd, ctx) => {
+    if (
+      cmd.type === "send" &&
+      cmd.text.trim().length === 0 &&
+      (cmd.attachments === undefined || cmd.attachments.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["text"],
+        message: "send requires non-empty text or at least one attachment",
+      });
+    }
+  });
 
 export type WorkerCommand = z.infer<typeof workerCommandSchema>;
 export type OpenWorkerCommand = z.infer<typeof openCommandSchema>;
@@ -191,7 +285,52 @@ export interface WorkerTextDeltaEvent {
   readonly sessionId: string;
   readonly requestId?: string;
   readonly turnId?: string;
+  readonly channel?: "text" | "reasoning";
   readonly delta: string;
+}
+
+export interface WorkerQuestionChoiceOption {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string;
+}
+
+export interface WorkerQuestionItem {
+  readonly id: string;
+  readonly type: "choice" | "text";
+  readonly prompt: string;
+  readonly options?: readonly WorkerQuestionChoiceOption[];
+  readonly multiple?: boolean;
+  readonly allowOther?: boolean;
+  readonly optional?: boolean;
+  readonly secret?: boolean;
+}
+
+export interface WorkerQuestionRequestEvent {
+  readonly type: "questionRequest";
+  readonly questionId: string;
+  readonly sessionId: string;
+  readonly requestId?: string;
+  readonly turnId?: string;
+  readonly title?: string;
+  readonly questions: readonly WorkerQuestionItem[];
+}
+
+export interface WorkerUsageSnapshot {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
+  readonly contextWindowTokens?: number;
+}
+
+export interface WorkerUsageEvent {
+  readonly type: "usage";
+  readonly sessionId: string;
+  readonly requestId?: string;
+  readonly turnId?: string;
+  readonly usage: WorkerUsageSnapshot;
 }
 
 export interface WorkerActionEvent {
@@ -217,6 +356,7 @@ export interface WorkerApprovalRequestEvent {
   readonly sessionId: string;
   readonly requestId?: string;
   readonly toolName: string;
+  readonly callId?: string;
   readonly server?: string;
   readonly arguments?: unknown;
   readonly summary: string;
@@ -270,6 +410,25 @@ export interface WorkerChildProcessEvent {
   readonly sessionId?: string;
 }
 
+export interface WorkerSessionClosedEvent {
+  readonly type: "sessionClosed";
+  readonly sessionId: string;
+  readonly reason: "faulted" | "exited" | "closed";
+  readonly code?: string;
+  readonly message?: string;
+}
+
+export interface WorkerInteractionClosedEvent {
+  readonly type: "interactionClosed";
+  readonly sessionId: string;
+  readonly interactionId: string;
+  readonly kind: "approval" | "question";
+  readonly approvalId?: string;
+  readonly questionId?: string;
+  readonly callId?: string;
+  readonly reason?: string;
+}
+
 export type WorkerEvent =
   | WorkerReadyEvent
   | WorkerShutdownAckEvent
@@ -277,6 +436,10 @@ export type WorkerEvent =
   | WorkerTextDeltaEvent
   | WorkerActionEvent
   | WorkerApprovalRequestEvent
+  | WorkerQuestionRequestEvent
+  | WorkerInteractionClosedEvent
+  | WorkerUsageEvent
   | WorkerChildProcessEvent
+  | WorkerSessionClosedEvent
   | WorkerDoneEvent
   | WorkerErrorEvent;
