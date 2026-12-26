@@ -91,7 +91,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
     if (!await flow.controller.clearPrevious()) return setBuying(false)
     const result = await settle(() => billing.subscription.purchaseWithBalance({ planId: Number(option.id) }))
     setBuying(false)
-    showToast({ text: result.ok ? `${option.title} 已开通` : result.error.customerMessage })
+    // 没收到结果的，主进程会把这一次摆成弹窗，不再另说一句。
+    if (result.ok || !flow.controller.getState().open) showToast({ text: result.ok ? `${option.title} 已开通` : result.error.customerMessage })
     // 没成也重读：可能是价格刚改过，或者其实已经扣了。
     refresh()
     refreshOrders()

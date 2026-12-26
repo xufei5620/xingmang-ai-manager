@@ -62,7 +62,11 @@ function installFakeBridge() {
       subscription: {
         listPlans: async () => ok([plan]),
         getSelf: async () => ok({ state: 'unsubscribed', billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [] }),
-        purchaseWithBalance: record('buyWithBalance', async () => ok({ purchased: true })),
+        purchaseWithBalance: record('buyWithBalance', async () => {
+          if (!setup.lostBalancePurchase) return ok({ purchased: true })
+          setPayment(newPayment({ tradeNo: `balance-${calls.length}`, kind: 'subscription', stage: 'review', methodType: 'balance', methodName: '余额', planId: 3, planTitle: plan.title, payable: { amount: 10, currency: 'USD' }, canReopen: false }))
+          return fail('NETWORK_ERROR', '暂时连不上服务')
+        }),
         createSubscriptionPayment: record('createSubscription', async () => { orderNumber += 1; setPayment(newPayment({ kind: 'subscription', planId: 3, planTitle: plan.title, payable: { amount: 10, currency: 'USD' } })); return ok({ opened: true, tradeNo: payment.tradeNo, expiresAt: null }) }),
       },
     },
@@ -390,6 +394,22 @@ export default function register({ check, open }) {
     await settings(page).getByText('¥27.00').first().waitFor()
   })
 
+  check('settling the only order on the last page falls back to the page before it', async (page) => {
+    const payment = { tradeNo: 'USR950', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 27, currency: 'CNY' }, topupAmount: 30, creditedUsd: 30, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: true }
+    await openRecharge(page, { payment })
+    await page.evaluate(() => {
+      const { orders } = window.fakeHost
+      const sample = { ...orders[0], status: 'success' }
+      orders.splice(0, orders.length, ...Array.from({ length: 21 }, (_, index) => ({ ...sample, id: 100 + index, tradeNo: `USR1${String(index).padStart(2, '0')}`, paidAmount: 100 + index })))
+    })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByRole('button', { name: '第 2 页' }).click()
+    await settings(page).getByText('¥120.00').waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.orders.shift())
+    await push(page, { stage: 'success' })
+    await settings(page).getByText('¥119.00').waitFor()
+  })
+
   check('a slow first read of the invoice list does not undo a newer one', async (page) => {
     const payment = { tradeNo: 'USR950', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 27, currency: 'CNY' }, topupAmount: 30, creditedUsd: 30, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: true }
     await openRecharge(page, { payment, slowOverview: true })
@@ -406,6 +426,27 @@ export default function register({ check, open }) {
     await page.waitForTimeout(200)
     await settings(page).getByText('¥27.00').first().click()
     await settings(page).getByRole('button', { name: '开发票' }).waitFor({ timeout: 3000 })
+  })
+
+  check('a balance purchase without an answer is not sent twice unless the customer says so', async (page) => {
+    await openRecharge(page, { lostBalancePurchase: true })
+    await settings(page).getByRole('button', { name: '订阅套餐' }).click()
+    await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+    const buy = settings(page).getByRole('button', { name: '立即支付 $10' })
+    await buy.click()
+    const dialog = page.getByRole('dialog', { name: '支付', exact: true })
+    await dialog.getByText('暂未确认开通').waitFor()
+    assert.equal(await dialog.getByText('订单号').count(), 0)
+    await dialog.getByRole('button', { name: '关闭' }).last().click()
+    await buy.click()
+    const twice = page.getByRole('dialog', { name: '确认再次付款' })
+    await twice.getByText('上一次购买未收到结果').waitFor()
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+    await twice.getByRole('button', { name: '先不付款' }).click()
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+    await buy.click()
+    await twice.getByRole('button', { name: '仍要付款' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'buyWithBalance').length === 2)
   })
 
   check('pages whose domain is not connected are not offered', async (page) => {

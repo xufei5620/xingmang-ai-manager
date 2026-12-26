@@ -60,7 +60,7 @@ export function findRequestProfile(profiles: ReadonlyArray<InvoiceProfile>, { ti
 /** 撤回、未通过、作废以后再申请：原来那几笔还能开的先勾上，一笔都不能开就跟新开一样。 */
 export function createRepeatDraft(overview: InvoiceOverview, request: InvoiceRequest): InvoiceDraft {
   const draft = createInvoiceDraft(overview)
-  const again = draft.selectedRefs.filter((ref) => request.orderRefs.includes(ref))
+  const again = draft.orders.map(({ orderRef }) => orderRef).filter((ref) => request.orderRefs.includes(ref))
   const profile = findRequestProfile(overview.profiles, request)
   return { ...draft, selectedRefs: again.length > 0 ? again : draft.selectedRefs, profileId: profile?.id ?? null, email: request.email, type: settleInvoiceType(request.type ?? 'ordinary', profile, overview) }
 }

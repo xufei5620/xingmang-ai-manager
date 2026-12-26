@@ -4,6 +4,8 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PaymentDomainEvent, PaymentDomainService } from '../../xingmang/core/payment-contract'
 import { createAccountWorkGate } from '../account-work-gate'
+import { BillingRejection } from '../billing-rejection'
+import { noteRequestDiagnostics } from '../request-diagnostics'
 import { NewApiNetworkError, type NewApiSubscriptionSelf, type NewApiTopupInfo, type PaymentOrderProgress } from '../new-api-client'
 import { checkoutPayable, createBillingAdapter } from './billing'
 import { createBillingPaymentStore, parseStoredPayment, type BillingPaymentStore, type StoredPayment } from './billing-payment-store'
@@ -64,6 +66,18 @@ function fixture(store: BillingPaymentStore = memoryStore(), siteId: 'solov' | '
   }
   const pay = () => adapter.service.topup.createTopupPayment({ amount: 10, paymentMethod: 'alipay' })
   return { state, client, window, readStatus, adapter, payments, events, closeWindow, pay, store }
+}
+
+async function balanceFixture(store: BillingPaymentStore = memoryStore()) {
+  const f = fixture(store)
+  f.client.capabilities = { ...f.client.capabilities, supportsSubscriptionBalancePurchase: true } as typeof f.client.capabilities
+  f.client.listSubscriptionPlans.mockResolvedValue([{
+    id: 5, title: '套餐一', subtitle: '', priceAmount: 1, currency: 'USD', durationUnit: 'month', durationValue: 1, customSeconds: 0,
+    enabled: true, totalAmount: 1, quotaResetPeriod: 'monthly', quotaResetCustomSeconds: 0, allowBalancePay: true, maxPurchasePerUser: 0, upgradeGroup: null,
+  }] as never)
+  await f.adapter.service.subscription.listPlans()
+  f.client.purchaseSubscriptionWithBalance.mockResolvedValue({ purchased: true })
+  return { ...f, buy: () => f.adapter.service.subscription.purchaseWithBalance({ planId: 5 }) }
 }
 
 async function currentStage(payments: PaymentDomainService) {
@@ -351,6 +365,83 @@ describe('billing payments that are not simply unpaid', () => {
     expect(await f.adapter.service.subscription.purchaseWithBalance({ planId: 5 })).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
     expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
     f.adapter.dispose()
+  })
+
+  it('sends a balance purchase once when its answer is lost, until the customer agrees to pay again', async () => {
+    const f = await balanceFixture()
+    f.client.purchaseSubscriptionWithBalance.mockRejectedValueOnce(new NewApiNetworkError('timeout'))
+    expect(await f.buy()).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
+    const current = await f.payments.getCurrent()
+    expect(current).toMatchObject({ ok: true, data: { stage: 'review', methodType: 'balance', planId: 5, canReopen: false, acknowledged: false } })
+    expect(await f.buy()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(f.client.purchaseSubscriptionWithBalance).toHaveBeenCalledTimes(1)
+    if (!current.ok || !current.data) throw new Error('missing purchase')
+    // 查过、没看到开通，也不能说没扣钱。
+    expect(await f.payments.check({ tradeNo: current.data.tradeNo })).toMatchObject({ ok: true, data: { stage: 'review' } })
+    await f.payments.acknowledge({ tradeNo: current.data.tradeNo })
+    expect((await f.buy()).ok).toBe(true)
+    expect(f.client.purchaseSubscriptionWithBalance).toHaveBeenCalledTimes(2)
+    expect(await currentStage(f.payments)).toBeNull()
+    expect(await f.store.read({ siteId: 'xm', userId: 3 })).toEqual([])
+    f.adapter.dispose()
+  })
+
+  it('finds out that the plan was opened after all', async () => {
+    const f = await balanceFixture()
+    f.client.purchaseSubscriptionWithBalance.mockRejectedValueOnce(new NewApiNetworkError('timeout'))
+    await f.buy()
+    const current = await f.payments.getCurrent()
+    if (!current.ok || !current.data) throw new Error('missing purchase')
+    const row = (planId: number, startedAtText: string) => ({ id: 1, planId, status: 'active', source: 'balance', amountTotal: 1, amountUsed: 0, startedAt: startedAtText, endsAt: '2027-01-26T10:00:00.000Z', nextResetAt: null })
+    f.client.getSubscriptionSelf.mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [row(5, '2026-12-01T10:00:00.000Z'), row(6, '2026-12-26T10:00:01.000Z')] })
+    expect(await f.payments.check({ tradeNo: current.data.tradeNo })).toMatchObject({ ok: true, data: { stage: 'review' } })
+    f.client.getSubscriptionSelf.mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [row(5, '2026-12-26T10:00:01.000Z')] })
+    expect(await f.payments.check({ tradeNo: current.data.tradeNo })).toMatchObject({ ok: true, data: { stage: 'success' } })
+    expect(await f.store.read({ siteId: 'xm', userId: 3 })).toEqual([])
+    f.adapter.dispose()
+  })
+
+  it('asks nothing extra after the site clearly refused a balance purchase', async () => {
+    const f = await balanceFixture()
+    const limit = new Error('已达购买上限')
+    noteRequestDiagnostics(limit, { status: 200 })
+    for (const refusal of [new BillingRejection('INSUFFICIENT_BALANCE', '余额不足'), limit]) {
+      f.client.purchaseSubscriptionWithBalance.mockRejectedValueOnce(refusal)
+      expect((await f.buy()).ok).toBe(false)
+      expect(await currentStage(f.payments)).toBeNull()
+      expect(await f.store.read({ siteId: 'xm', userId: 3 })).toEqual([])
+    }
+    const broken = new Error('服务出错')
+    noteRequestDiagnostics(broken, { status: 502 })
+    f.client.purchaseSubscriptionWithBalance.mockRejectedValueOnce(broken)
+    await f.buy()
+    expect(await currentStage(f.payments)).toBe('review')
+    f.adapter.dispose()
+  })
+
+  it('remembers an unanswered balance purchase across a restart and never for another account', async () => {
+    const store = memoryStore()
+    const before = await balanceFixture(store)
+    before.client.purchaseSubscriptionWithBalance.mockImplementationOnce(async () => {
+      expect(await store.read({ siteId: 'xm', userId: 3 })).toMatchObject([{ methodType: 'balance' }])
+      return new Promise(() => undefined)
+    })
+    void before.buy()
+    await vi.advanceTimersByTimeAsync(0)
+    before.adapter.dispose()
+    const after = await balanceFixture(store)
+    expect(await currentStage(after.payments)).toBe('review')
+    expect((await after.buy()).ok).toBe(false)
+    expect(after.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    after.state.userId = 4
+    after.state.revision += 1
+    after.adapter.onSessionChanged()
+    expect(await currentStage(after.payments)).toBeNull()
+    await after.adapter.service.subscription.listPlans()
+    expect((await after.buy()).ok).toBe(true)
+    expect(await store.read({ siteId: 'xm', userId: 3 })).toHaveLength(1)
+    after.adapter.dispose()
   })
 
   it('remembers across a restart that the customer has already seen the order', async () => {

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { isRecord } from '../input-guards'
 import type { PaymentOrderProgress } from '../new-api-client'
 import { paymentFollowUpDelayMs, type PaymentWindowTerminalEvent } from '../payment-window'
@@ -10,6 +11,12 @@ const creditingFollowUpMs = 5 * 60 * 1_000
 /** 站点说钱已经收到，或者分不清收没收到。 */
 function mayBePaid(stage: Stage): boolean {
   return stage === 'crediting' || stage === 'review'
+}
+
+/** 用余额买套餐没有订单号，自己编一个记着，只用来认这一次，不给客户看。 */
+const balancePurchasePrefix = 'balance-'
+function isBalancePurchase({ tradeNo }: Pick<StoredPayment, 'tradeNo'>): boolean {
+  return tradeNo.startsWith(balancePurchasePrefix)
 }
 
 type Stage = 'waiting' | 'confirming' | 'crediting' | 'unconfirmed' | 'review' | 'success' | 'failed' | 'expired'
@@ -31,6 +38,8 @@ export interface BillingPaymentsOptions {
   store: BillingPaymentStore
   /** 去账号后端问这一单的结果。付款页上显示什么都不算数。 */
   readStatus(tradeNo: string): Promise<PaymentOrderProgress>
+  /** 用余额买套餐没收到结果的，看套餐开通了没有。只有真看到开通了才回 true。 */
+  hasBalancePurchase(lease: BillingLease, payment: StoredPayment): Promise<boolean>
   /** 到账以后重读余额和订阅。 */
   onPaid(lease: BillingLease): void
   onStoreError?(error: unknown): void
@@ -123,6 +132,13 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
 
   /** 问一次。站点没给出结果时返回 false。 */
   async function ask(target: Tracked, lease: BillingLease): Promise<boolean> {
+    if (isBalancePurchase(target.payment)) {
+      const opened = await options.hasBalancePurchase(lease, target.payment)
+      scope.check(lease)
+      // 没看到开通不等于没扣钱，一直留在「待核对」。
+      if (opened) move(target, 'success', lease)
+      return true
+    }
     const status = await options.readStatus(target.payment.tradeNo)
     scope.check(lease)
     if (status === 'processing') {
@@ -171,7 +187,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     const fresh = payments.filter(({ createdAt }) => now() - Date.parse(createdAt) < storedPaymentLifetimeMs)
     if (fresh.length !== payments.length) void updateStore(lease, current => current.filter(({ tradeNo }) => fresh.some(item => item.tradeNo === tradeNo)))
     loadedOwner = owner
-    const targets = fresh.map((payment): Tracked => ({ owner, payment, stage: 'confirming', reopen: null, timer: null }))
+    const targets = fresh.map((payment): Tracked => ({ owner, payment, stage: isBalancePurchase(payment) ? 'review' : 'confirming', reopen: null, timer: null }))
     const last = targets.pop()
     if (!last) return
     tracked = last
@@ -189,6 +205,19 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     }
     await loading.done
     scope.check(lease)
+  }
+
+  /** 换成跟新的这一单，前一单还没有结果的转到后面接着查。 */
+  function replaceTracked(next: Tracked) {
+    const previous = tracked
+    tracked = next
+    if (previous?.owner === next.owner && !settled(previous.stage) && previous.payment.tradeNo !== next.payment.tradeNo) {
+      background.add(previous)
+      // 窗口关了、新窗口又开了，前一单的结果只能在这里等。
+      if (previous.stage === 'waiting') previous.stage = 'confirming'
+      if (following(previous) && !previous.timer) follow(previous)
+    }
+    emit()
   }
 
   function requireTracked(lease: BillingLease, input: unknown): Tracked {
@@ -217,15 +246,43 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       await updateStore(lease, payments => [...payments.filter(item => item.tradeNo !== tradeNo), payment])
       scope.check(lease)
       loadedOwner = ownerKey(lease)
-      const previous = tracked
-      tracked = { owner: loadedOwner, payment, stage: 'waiting', reopen, timer: null }
-      if (previous?.owner === loadedOwner && !settled(previous.stage) && previous.payment.tradeNo !== tradeNo) {
-        background.add(previous)
-        // 窗口关了、新窗口又开了，前一单的结果只能在这里等。
-        if (previous.stage === 'waiting') previous.stage = 'confirming'
-        if (following(previous) && !previous.timer) follow(previous)
+      replaceTracked({ owner: loadedOwner, payment, stage: 'waiting', reopen, timer: null })
+    },
+    /**
+     * 用余额买套餐：点了就扣，没有订单可查。先记下来再发，没收到结果的（断网、超时、中途退出）
+     * 留着，下一次付款之前要客户先看过。站点明确拒绝的不留。
+     */
+    async spendBalance<T>(lease: BillingLease, draft: Omit<PaymentDraft, 'methodType' | 'methodName'>, purchase: () => Promise<T>, isRefused: (error: unknown) => boolean): Promise<T> {
+      const payment: StoredPayment = {
+        ...draft, methodType: 'balance', methodName: '余额', planTitle: draft.planTitle?.slice(0, storedPlanTitleLength) || null,
+        acknowledged: false, tradeNo: `${balancePurchasePrefix}${randomUUID()}`, expiresAt: null, createdAt: new Date(now()).toISOString(),
       }
-      emit()
+      const forget = () => updateStore(lease, payments => payments.filter(({ tradeNo }) => tradeNo !== payment.tradeNo))
+      await updateStore(lease, payments => [...payments, payment])
+      if (!scope.active(lease)) {
+        await forget()
+        scope.check(lease)
+      }
+      try {
+        const result = await purchase()
+        // 这次买成了，之前没收到结果的那几次客户也都看过了，不用再问。
+        await updateStore(lease, payments => payments.filter(item => !isBalancePurchase(item)))
+        for (const target of background) if (isBalancePurchase(target.payment)) background.delete(target)
+        if (tracked && isBalancePurchase(tracked.payment) && scope.active(lease)) {
+          tracked = null
+          emit()
+        }
+        return result
+      } catch (error) {
+        if (isRefused(error)) await forget()
+        else if (!disposed && scope.active(lease)) {
+          const target: Tracked = { owner: ownerKey(lease), payment, stage: 'review', reopen: null, timer: null }
+          loadedOwner = target.owner
+          replaceTracked(target)
+          askThenFollow(target, lease)
+        }
+        throw error
+      }
     },
     /** 付款窗口没能打开。订单已经在站点上，只能说还没确认，不能说失败。 */
     openFailed(lease: BillingLease, tradeNo: string) {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { buildInvoiceOverview, issuedInvoices, sampleProfiles } from '../../../fixtures/billing'
 import { checkInvoiceDraft, createInvoiceDraft, createReplacementDraft, createRepeatDraft, settleInvoiceType, toggleOrders } from './invoice-draft'
 import { groupOrdersByMonth, isValidEmail } from './invoice-view'
-import { applyPastedText, canSaveProfile, createProfileDraft, findTaxIdProblem } from './profile-draft'
+import { applyPastedText, canSaveProfile, createProfileDraft, findTaxIdProblem, recognizeInvoiceText } from './profile-draft'
 
 const overview = buildInvoiceOverview()
 const issued = issuedInvoices[0]
@@ -92,6 +92,18 @@ describe('invoice title', () => {
     expect(applyPastedText(createProfileDraft('demo@example.com'), text).taxId).toBe(taxId)
   })
 
+  it('splits a line that has nothing between its details', () => {
+    expect(recognizeInvoiceText('名称：示例科技有限公司税号：91360200MA0000000X地址：示例市示例路1号电话：0790-6666666开户行：工商银行账号：6222000011112222')).toEqual({
+      title: '示例科技有限公司', taxId: '91360200MA0000000X', address: '示例市示例路1号', phone: '0790-6666666', bankName: '工商银行', bankAccount: '6222000011112222',
+    })
+  })
+
+  it('keeps the phone out of the address when a bank follows on the same line', () => {
+    expect(recognizeInvoiceText('名称：示例科技有限公司 税号：91360200MA0000000X 地址、电话：示例市示例路1号 0790-6666666 开户行及账号：工商银行 6222000011112222')).toMatchObject({
+      address: '示例市示例路1号', phone: '0790-6666666', bankName: '工商银行', bankAccount: '6222000011112222',
+    })
+  })
+
   it('splits details that were pasted as one line', () => {
     const draft = applyPastedText(createProfileDraft('demo@example.com'), '名称：示例工作室 税号：91360200MA0000000X 地址：示例路 1 号 电话：0798-1234567 开户行：示例银行 账号：622200000000000000')
     expect(draft).toMatchObject({ title: '示例工作室', taxId: '91360200MA0000000X', address: '示例路 1 号', phone: '0798-1234567', bankName: '示例银行', bankAccount: '622200000000000000' })
@@ -107,6 +119,10 @@ describe('invoice title', () => {
     expect(checkInvoiceDraft(draft, many)).toMatchObject({ canSubmit: true, tooManyOrders: false })
     const all = { ...draft, selectedRefs: orders.map(({ orderRef }) => orderRef) }
     expect(checkInvoiceDraft(all, many)).toMatchObject({ canSubmit: false, tooManyOrders: true })
+    const request = issued
+    if (!request) throw new Error('missing sample')
+    const lastRef = draft.orders.at(-1)?.orderRef ?? ''
+    expect(createRepeatDraft(many, { ...request, orderRefs: [lastRef] }).selectedRefs).toEqual([lastRef])
   })
 
   it('asks for an email only when there is none to use', () => {

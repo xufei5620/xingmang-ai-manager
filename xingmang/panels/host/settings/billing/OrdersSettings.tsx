@@ -7,6 +7,7 @@ import { defaultOrdersFilter, filterOrders, summarizeOrders, type OrderKind, typ
 import type { UiDomainApis } from '../../bridge'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { useLatestRequest } from '../../latest-request'
+import { countPages } from '../../../pages/settings/records/pagination'
 import { settle, useLoaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
@@ -97,7 +98,8 @@ function OrdersSettings(props: HostSettingsProps) {
   const value = loaded.status === 'ready' ? loaded.value : null
   const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, openTradeNo, overview?.orders) : []), [value, overview, openTradeNo])
   const filtered = filterOrders(orders, filter, today)
-  const start = (filter.page - 1) * filter.pageSize
+  // 重新读过以后可能少了几笔，停在没有的那一页会是空的，退到最后一页。
+  const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
   const data: OrdersData = value
     ? { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0 }
     : { status: loaded.status === 'failed' ? 'failed' : 'loading' }

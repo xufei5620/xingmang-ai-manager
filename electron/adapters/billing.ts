@@ -1,5 +1,6 @@
 import type { BrowserWindow } from 'electron'
 import type { AccountWorkGate } from '../account-work-gate'
+import { BillingRejection } from '../billing-rejection'
 import { openSubscriptionCheckout, openTopupCheckout, type BillingPaymentWindow } from '../billing-checkout'
 import { isRecord } from '../input-guards'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
@@ -10,8 +11,10 @@ import {
 import { requiredString } from '../ipc/parsers/common'
 import {
   withRawNewApiSubscriptionQuotas,
+  NewApiAuthenticationError, NewApiNetworkError,
   type NewApiSubscriptionCheckout, type NewApiSubscriptionPaymentProvider, type NewApiTopupInfo, type NewApiTopupPaymentMethod, type PaymentOrderProgress,
 } from '../new-api-client'
+import { requestDiagnosticsOf } from '../request-diagnostics'
 import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import type { RelayBackendClient, RelayBackendCapabilities, RelayTopupCheckout } from '../relay-backend'
@@ -48,6 +51,17 @@ export interface BillingAdapterOptions extends BillingReadObservers {
     readStatus(tradeNo: string): Promise<PaymentOrderProgress>
     onStoreError?(error: unknown): void
   }
+}
+
+/** 看套餐是不是这次买的时，允许客户电脑的时钟快这么多。 */
+const purchaseClockSkewMs = 2 * 60 * 1_000
+
+/** 服务明确回了话、说没办成的，才算没扣钱。断网、超时、服务出错、回话看不懂的都说不准。 */
+function isPurchaseRefused(error: unknown): boolean {
+  if (error instanceof BillingRejection || error instanceof NewApiAuthenticationError) return true
+  if (error instanceof NewApiNetworkError) return false
+  const status = requestDiagnosticsOf(error)?.status
+  return status !== undefined && status >= 200 && status < 500 && status !== 408
 }
 
 function fields(value: unknown, keys: readonly string[]) {
@@ -218,6 +232,10 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
 
   const payments = options.payments && createBillingPayments({
     ...options.payments, scope,
+    hasBalancePurchase: async (_lease, { planId, createdAt }) => {
+      const { allSubscriptions } = await client.getSubscriptionSelf()
+      return allSubscriptions.some(item => item.planId === planId && Date.parse(item.startedAt) >= Date.parse(createdAt) - purchaseClockSkewMs)
+    },
     onPaid: lease => { if (scope.active(lease)) void run(() => refresh(lease, true, true), true) },
   })
 
@@ -444,8 +462,16 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         }
       }
       checkPlan(seen, plan)
-      const result = await client.purchaseSubscriptionWithBalance(id)
-      if (!result.purchased) rejectBilling('SERVER_ERROR')
+      const purchase = async () => {
+        const result = await client.purchaseSubscriptionWithBalance(id)
+        if (!result.purchased) rejectBilling('SERVER_ERROR')
+      }
+      if (payments) {
+        await payments.spendBalance(lease, {
+          kind: 'subscription', payable: { amount: plan.priceAmount, currency: plan.currency },
+          topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
+        }, purchase, isPurchaseRefused)
+      } else await purchase()
       await refresh(lease, true, true)
       return { purchased: true as const }
     }),

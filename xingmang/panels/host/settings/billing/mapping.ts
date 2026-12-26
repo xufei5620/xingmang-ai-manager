@@ -77,7 +77,8 @@ export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, to
     // 不认得的货币不写数，写成 ¥ 会看错。
     payable: payment.payable && currency ? payment.payable.amount : null,
     payableCurrency: currency || 'CNY',
-    tradeNo: payment.tradeNo,
+    // 用余额买的没有订单号，手上那个只是主进程用来认的。
+    tradeNo: payment.methodType === 'balance' ? null : payment.tradeNo,
     purpose: payment.kind === 'topup'
       ? { kind: 'topup', credited: payment.creditedUsd, currency: accountCurrency, newBalance }
       : {

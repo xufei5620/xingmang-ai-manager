@@ -17,6 +17,7 @@ export interface PaymentPrice {
 }
 
 export interface PaymentSnapshot {
+  /** 订单号。用余额买套餐没收到结果的那一次没有订单号，这里是内部编号（methodType 是 balance），不要给客户看。 */
   readonly tradeNo: string
   readonly kind: 'topup' | 'subscription'
   readonly stage: PaymentStage

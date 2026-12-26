@@ -42,13 +42,13 @@ export function canPayAgain(stage: PaymentStage): boolean {
   return stage === 'failed' || stage === 'expired'
 }
 
-export function describePayment({ stage, methodLabel, purpose }: PaymentRecord): PaymentText {
+export function describePayment({ stage, method, methodLabel, purpose }: PaymentRecord): PaymentText {
   const arrival = purpose.kind === 'topup' ? '确认后余额将自动更新' : '确认后订阅将自动开通'
   switch (stage) {
     case 'waiting': return { title: `等待${methodLabel}付款`, description: '请在支付窗口中完成付款' }
     case 'confirming': return { title: '正在确认', description: `支付窗口已关闭。如已付款，${arrival}` }
     case 'crediting': return { title: '已收到付款', description: `正在入账，${purpose.kind === 'topup' ? '完成后余额将自动更新' : '完成后订阅将自动开通'}，请勿重复支付` }
-    case 'review': return { title: '暂未确认到账', description: '如已付款，请联系客服核对，不要重复支付' }
+    case 'review': return method === 'balance' ? { title: '暂未确认开通', description: '余额可能已经扣除，请核对订阅和余额，不要重复购买' } : { title: '暂未确认到账', description: '如已付款，请联系客服核对，不要重复支付' }
     case 'unconfirmed': return { title: '暂未确认到账', description: `如已付款，${arrival}` }
     case 'failed': return { title: '支付失败', description: '如已扣款，请先联系客服，不要重复支付' }
     case 'expired': return { title: '支付已超时', description: '如已扣款，请先联系客服，不要重复支付' }
@@ -59,7 +59,8 @@ export function describePayment({ stage, methodLabel, purpose }: PaymentRecord):
 }
 
 /** 上一笔的钱可能已经收到，客户又点了付款。说清楚再付会怎样，由客户定。 */
-export function describePayTwice({ stage }: Pick<PaymentRecord, 'stage'>): PaymentText {
+export function describePayTwice({ stage, method }: Pick<PaymentRecord, 'stage' | 'method'>): PaymentText {
+  if (method === 'balance') return { title: '上一次购买未收到结果', description: '余额可能已经扣除。再次付款将另外扣款' }
   return {
     title: stage === 'crediting' ? '上一笔付款已收到' : '上一笔付款待核对',
     description: stage === 'crediting' ? '正在入账。再次付款将另外扣款' : '钱款可能已经收到。再次付款将另外扣款',
