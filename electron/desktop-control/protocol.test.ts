@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest'
+import { control, inventoryWindow, observation } from './fixtures.test-support'
+import { agentLineLimits, agentPayloadKinds, agentTimeoutMs, buildAgentRequest, encodeAgentRequest, type AgentCommand, type AgentOperation } from './protocol'
+import { createAgentLineReader, parseAgentMessage } from './protocol-parse'
+
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+function answer(operation: AgentOperation, payload: unknown) {
+  return parseAgentMessage(JSON.stringify({ seq: 7, id: 'cu-7', ok: true, payload }), (seq, id) => seq === 7 && id === 'cu-7' ? operation : null)
+}
+
+describe('desktop agent requests', () => {
+  const typing: AgentCommand = {
+    op: 'type_text',
+    target: { windowId: '1001', processId: 4200, processStartedAt: '1', program: 'd:\\inventory\\inventory.exe', signer: 'CN=Sample', digest: null },
+    params: { at: { snapshotId: 's1', ref: 'e3' }, text: '第一行\n第二行', replace: false, expect: { role: 'edit', name: '备注' } },
+  }
+
+  it('writes one line per request and carries its own time limit', () => {
+    const line = encodeAgentRequest(buildAgentRequest(typing, 3, 'cu-3'))
+    expect(line.endsWith('\n')).toBe(true)
+    expect(line.trimEnd()).not.toContain('\n')
+    expect(JSON.parse(line)).toMatchObject({ seq: 3, id: 'cu-3', op: 'type_text', timeoutMs: agentTimeoutMs.type_text })
+  })
+
+  it('refuses a request that is too long or has a bad number', () => {
+    expect(() => encodeAgentRequest(buildAgentRequest({ ...typing, params: { ...typing.params, text: '字'.repeat(agentLineLimits.requestBytes / 3) } }, 1, 'a'))).toThrow()
+    expect(() => buildAgentRequest(typing, 0, 'a')).toThrow()
+    expect(() => buildAgentRequest(typing, 1, 'a b')).toThrow()
+  })
+
+  it('gives stopping far less time than the 300 ms it must finish in', () => {
+    expect(agentTimeoutMs.abort).toBeLessThanOrEqual(100)
+  })
+})
+
+describe('desktop agent answers', () => {
+  it('reads every kind of answer', () => {
+    expect(answer('click', { kind: 'ack' })).toEqual({ type: 'done', seq: 7, id: 'cu-7', payload: { kind: 'ack' } })
+    expect(answer('observe', observation())).toMatchObject({ type: 'done', payload: observation() })
+    expect(answer('list_windows', { kind: 'windows', windows: [inventoryWindow()] })).toMatchObject({ payload: { windows: [inventoryWindow()] } })
+    expect(answer('inspect_tree', { kind: 'tree', snapshotId: 's1', nodes: [control()], truncated: false })).toMatchObject({ payload: { nodes: [control()] } })
+    expect(answer('capture_region', { kind: 'image', snapshotId: 's2', mimeType: 'image/png', width: 1, height: 1, data: png })).toMatchObject({ payload: { width: 1 } })
+    expect(answer('hello', { kind: 'hello', protocol: 1, version: '1.0.0', elevated: false, permissions: null })).toMatchObject({ payload: { version: '1.0.0' } })
+  })
+
+  it('rejects an answer of another kind for every operation', () => {
+    for (const operation of Object.keys(agentPayloadKinds) as AgentOperation[]) {
+      const other = agentPayloadKinds[operation] === 'ack' ? { kind: 'windows', windows: [] } : { kind: 'ack' }
+      expect(answer(operation, other), operation).toBeNull()
+    }
+  })
+
+  it('rejects an answer nobody is waiting for', () => {
+    expect(parseAgentMessage(JSON.stringify({ seq: 8, id: 'cu-8', ok: true, payload: { kind: 'ack' } }), () => null)).toBeNull()
+  })
+
+  it('rejects the whole message when one field is wrong', () => {
+    const missing: Record<string, unknown> = { ...observation() }
+    delete missing.passwordVisible
+    expect(answer('observe', missing)).toBeNull()
+    expect(answer('observe', { ...observation(), session: 'fine' })).toBeNull()
+    expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), windowId: '-1' } })).toBeNull()
+    expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), elevated: 'no' } })).toBeNull()
+    expect(answer('inspect_tree', { kind: 'tree', snapshotId: 's1', nodes: Array.from({ length: 801 }, () => control()), truncated: true })).toBeNull()
+    for (const line of ['', 'null', '[]', '{', '{"event":"customer_input"}', '{"seq":7,"id":"cu-7","ok":false,"code":"whatever"}']) {
+      expect(parseAgentMessage(line, () => 'click'), line).toBeNull()
+    }
+  })
+
+  it('never lets the content of a password box through', () => {
+    const leaked = control({ role: 'password', name: '密码', value: 'hunter2' })
+    expect(answer('inspect_tree', { kind: 'tree', snapshotId: 's1', nodes: [leaked], truncated: false })).toBeNull()
+    expect(answer('observe', observation({ focused: leaked }))).toBeNull()
+  })
+
+  it('only takes real pictures within the size limit', () => {
+    const picture = { kind: 'image', snapshotId: 's2', mimeType: 'image/png', width: 1, height: 1, data: png }
+    expect(answer('capture_region', { ...picture, data: Buffer.from('<svg/>').toString('base64') })).toBeNull()
+    expect(answer('capture_region', { ...picture, mimeType: 'image/svg+xml' })).toBeNull()
+    expect(answer('capture_region', { ...picture, width: 5_000 })).toBeNull()
+    expect(answer('capture_region', { ...picture, data: `${png.slice(0, -4)}\n==` })).toBeNull()
+  })
+
+  it('reads failures and the two unprompted messages', () => {
+    expect(parseAgentMessage('{"seq":7,"id":"cu-7","ok":false,"code":"target_covered"}', () => 'click')).toEqual({ type: 'failed', seq: 7, id: 'cu-7', code: 'target_covered' })
+    expect(parseAgentMessage('{"event":"beat"}', () => null)).toEqual({ type: 'beat' })
+    expect(parseAgentMessage('{"event":"customer_input","escape":true}', () => null)).toEqual({ type: 'customer_input', escape: true })
+  })
+})
+
+describe('desktop agent line reader', () => {
+  function read(chunks: readonly Buffer[], maximum?: number) {
+    const lines: string[] = []
+    let overflows = 0
+    const reader = createAgentLineReader({ onLine: (line) => lines.push(line), onOverflow: () => { overflows += 1 } }, maximum)
+    for (const chunk of chunks) reader.push(chunk)
+    return { lines, overflows }
+  }
+
+  it('joins split lines without breaking characters cut in half', () => {
+    const bytes = Buffer.from('{"a":"进销存"}\r\n\n{"b":1}\n{"c"')
+    expect(read([...bytes].map((byte) => Buffer.from([byte])))).toEqual({ lines: ['{"a":"进销存"}', '{"b":1}'], overflows: 0 })
+    expect(read([bytes])).toEqual({ lines: ['{"a":"进销存"}', '{"b":1}'], overflows: 0 })
+  })
+
+  it('keeps what it held when the pipe reuses its buffer', () => {
+    const shared = Buffer.from('ab')
+    const lines: string[] = []
+    const reader = createAgentLineReader({ onLine: (line) => lines.push(line), onOverflow() {} })
+    reader.push(shared)
+    shared.write('zz')
+    reader.push(Buffer.from('c\n'))
+    expect(lines).toEqual(['abc'])
+  })
+
+  it('gives up once on an endless line and reads nothing after it', () => {
+    expect(read([Buffer.from('ok\n12345'), Buffer.from('67890'), Buffer.from('\nlate\n')], 8)).toEqual({ lines: ['ok'], overflows: 1 })
+  })
+})
