@@ -71,6 +71,8 @@ function NameEditor({ name, draft, onDraftChange, onRename, onDone }: { name: st
             aria-label="昵称"
             aria-invalid={Boolean(error)}
             autoComplete="off"
+            // 存好以后草稿就清掉，存的时候不能再改。
+            readOnly={pending}
             value={draft}
             onChange={(event) => {
               onDraftChange(event.target.value)

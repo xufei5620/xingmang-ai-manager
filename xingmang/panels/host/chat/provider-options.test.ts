@@ -37,6 +37,7 @@ describe('provider options', () => {
   it('blocks sending to an AI that is not installed', () => {
     const missing = toComposerProvider(createFakeProvider('claude', { availability: 'not-installed', models: [] }))
     expect(missing).toMatchObject({ unavailable: true, stateLabel: '未安装' })
-    expect(findSendBlock(missing, toSelection(missing, emptyChoice, null), [])).toBeDefined()
+    expect(findSendBlock(missing, toSelection(missing, emptyChoice, null), [])).toMatch(/ 暂无可用模型$/)
+    expect(findSendBlock({ ...missing, stateLabel: '未安装' }, toSelection(missing, emptyChoice, null), [])).toMatch(/ 未安装$/)
   })
 })
