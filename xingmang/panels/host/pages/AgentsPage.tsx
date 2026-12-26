@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AgentsDomainService, AgentsSnapshot, AgentToolId } from '../../../core/agents-contract'
+import type { AgentsDomainService, AgentToolId } from '../../../core/agents-contract'
 import type { UiResult } from '../../../core/common'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
 import type { UiDomainApi } from '../bridge'
-import { checkingSnapshot, isAgentToolId, toAgentTools } from './agents-view'
+import { blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -14,13 +14,17 @@ function doNothing() {}
 
 function AgentsHostPage({ domains, showToast, navigate }: HostPageProps<'agents'>) {
   const { agents } = domains
-  const [snapshot, setSnapshot] = useState<AgentsSnapshot>(checkingSnapshot)
+  const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
   const [models, setModels] = useState<Partial<Record<AgentToolId, readonly string[]>>>({})
   const toast = useRef(showToast)
   useEffect(() => { toast.current = showToast })
 
   useEffect(() => {
+    function showUnread(text: string): void {
+      setSnapshot((shown) => (shown.tools.some(({ status }) => status.kind !== 'checking') ? shown : blankSnapshot('unknown')))
+      toast.current({ text })
+    }
     let current = true
     let pushed = false
     const unsubscribe = agents.subscribe((event) => {
@@ -32,11 +36,11 @@ function AgentsHostPage({ domains, showToast, navigate }: HostPageProps<'agents'
       }
     })
     void agents.getSnapshot().then((result) => {
-      if (!current) return
       // 等它回来的时候已经推来更新的一份了，不拿旧的盖回去。
-      if (result.ok && !pushed) setSnapshot(result.data)
-      else if (!result.ok) toast.current({ text: result.error.customerMessage })
-    }, () => { if (current) toast.current({ text: '暂时无法读取工具，请重试' }) })
+      if (!current || pushed) return
+      if (result.ok) setSnapshot(result.data)
+      else showUnread(result.error.customerMessage)
+    }, () => { if (current && !pushed) showUnread('暂时无法读取工具，请重试') })
     return () => {
       current = false
       unsubscribe()

@@ -75,19 +75,21 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
   })
 }
 
-/** 还没读到第一份时的样子：九个都在检测。 */
-export const checkingSnapshot: AgentsSnapshot = {
-  accountLabel: '当前账号',
-  tools: (Object.keys(agentLooks) as AgentToolId[]).map((id) => ({
-    id,
-    status: { kind: 'checking' },
-    sources: [],
-    source: null,
-    needsRestart: false,
-    modelId: null,
-    locationLabel: null,
-    canOpenLocation: false,
-    canReinstall: false,
-    canUninstall: false,
-  })),
+/** 九个都是同一种状态：还没读到第一份时是检测中，读不到时是未知，卡片上能点重新检测。 */
+export function blankSnapshot(kind: 'checking' | 'unknown'): AgentsSnapshot {
+  return {
+    accountLabel: '当前账号',
+    tools: (Object.keys(agentLooks) as AgentToolId[]).map((id) => ({
+      id,
+      status: { kind },
+      sources: [],
+      source: null,
+      needsRestart: false,
+      modelId: null,
+      locationLabel: null,
+      canOpenLocation: false,
+      canReinstall: false,
+      canUninstall: false,
+    })),
+  }
 }

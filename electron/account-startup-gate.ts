@@ -53,11 +53,14 @@ export function createAccountStartupGate(options: AccountStartupGateOptions): Ac
       early = true
       resolve()
     }
-    void options.settled.catch(() => undefined).then(() => {
+    // 直接挂在 settled 上，中间不多隔一拍：别处也等这同一个 promise，等到以后马上来问 pending()，
+    // 晚一拍会答成「还在恢复」（1.0 登录后自动写密钥就这样一次都没开始过）。
+    function onSettled() {
       settled = true
       if (timer !== null) clearTimer(timer)
       resolve()
-    })
+    }
+    void options.settled.then(onSettled, onSettled)
     if (options.offline) releaseEarly()
     else timer = setTimer(releaseEarly, Math.max(0, options.budgetMs))
   })
