@@ -82,7 +82,7 @@ describe('canvas runtime', () => {
     expect(await runtime.service.exportPictures({ assetIds: [assetId] })).toMatchObject({ ok: false, error: { code: 'CANCELLED' } })
     const target = path.join(stored.userData, 'out.png')
     electron.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: target })
-    expect(dataOf(await runtime.service.exportPictures({ assetIds: [assetId] }))).toEqual({ saved: 1 })
+    expect(dataOf(await runtime.service.exportPictures({ assetIds: [assetId] }))).toEqual({ saved: 1, failed: 0 })
     expect(electron.showSaveDialog).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath: '杯子.png' }))
   })
 })
