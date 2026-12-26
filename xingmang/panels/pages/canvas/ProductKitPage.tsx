@@ -51,7 +51,7 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
     if (!next.delete(id)) next.add(id)
     setChosen(next)
   }
-  const outputs = new Map(items.map(({ id, output }) => [id, output]))
+  const made = new Map(items.map((item) => [item.id, item]))
   const waiting = items.some(({ output }) => output?.status === 'running' || output?.status === 'queued')
   const finished = items.some(({ output }) => output?.status === 'done')
   return (
@@ -78,7 +78,7 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
             </div>
             <div className="canvas-kit-results">
               {kitKinds.map(({ id, label }) => {
-                const output = outputs.get(id)
+                const { output, earlierIds = [] } = made.get(id) ?? {}
                 if (!output) {
                   return (
                     <div key={id} className={`canvas-kit-slot ${id}`}>
@@ -100,11 +100,13 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
                       ]}
                       blocked={options.block !== undefined}
                       onRetry={() => onGenerate([id])}
-                      onEditPrompt={() => onPickPicture('style')}
+                      editLabel={styleUrl ? '更换参考风格' : '更换商品图'}
+                      onEditPrompt={() => onPickPicture(styleUrl ? 'style' : 'product')}
                       onRecharge={options.onRecharge}
                       onCheck={() => onCheck(output.id)}
                     />
                     <span className="canvas-kit-label">{label}</span>
+                    {earlierIds.length > 0 && <span className="canvas-kit-earlier" role="status" title="可能已扣费，查询不会再扣">之前有 {earlierIds.length} 张没拿到<button type="button" onClick={() => earlierIds.forEach(onCheck)}>查询结果</button></span>}
                   </div>
                 )
               })}

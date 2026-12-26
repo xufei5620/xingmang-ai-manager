@@ -49,6 +49,7 @@ function BoardTitle({ name, onRename, onDuplicate, onSaveTemplate, onDelete }: B
 }
 
 interface BoardHeaderProps extends BoardTitleProps {
+  undoShortcut: string
   empty: boolean
   canUndo: boolean
   saveProblem?: SaveProblem
@@ -60,13 +61,13 @@ interface BoardHeaderProps extends BoardTitleProps {
   onExport(): void
 }
 
-export function BoardHeader({ empty, canUndo, saveProblem, assistantOpen, onRetrySave, onUndo, onAssistantToggle, onExport, ...title }: BoardHeaderProps) {
+export function BoardHeader({ undoShortcut, empty, canUndo, saveProblem, assistantOpen, onRetrySave, onUndo, onAssistantToggle, onExport, ...title }: BoardHeaderProps) {
   return (
     <div className="canvas-board-header" data-board-control>
       <BoardTitle {...title} />
       {saveProblem && <button type="button" className="canvas-save-failed" onClick={onRetrySave}><Icon name="circle-alert" size={16} />{saveProblem === 'failed' ? '未能保存，点此重试' : '这个画布在别处改过，点此重新打开'}</button>}
       <span className="xm-spacer" />
-      <IconButton icon="undo-2" label="撤销" title="撤销 Ctrl Z" aria-disabled={!canUndo} onClick={onUndo} />
+      <IconButton icon="undo-2" label="撤销" title={`撤销 ${undoShortcut}`} aria-disabled={!canUndo} onClick={onUndo} />
       {onAssistantToggle && <Button aria-pressed={assistantOpen} disabled={empty} onClick={() => onAssistantToggle(!assistantOpen)}><Icon name="message-circle" size={16} />创作助手</Button>}
       <Button variant="primary" disabled={empty} onClick={onExport}><Icon name="download" size={16} />导出</Button>
     </div>

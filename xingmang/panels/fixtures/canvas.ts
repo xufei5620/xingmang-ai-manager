@@ -237,7 +237,7 @@ export interface CanvasScreen {
   view?: BoardView
   planned?: 'planned' | 'running' | 'done'
   output?: GenerationOutput
-  edit?: EditImageStart & { wide?: boolean }
+  edit?: EditImageStart & { wide?: boolean; cropped?: boolean }
   assetId?: string
   /** 关掉哪几样，看入口是不是整个不见。 */
   features?: Partial<CanvasFeatures>
@@ -250,6 +250,10 @@ export interface CanvasScreen {
   unresolved?: boolean
   /** 素材一页一页拿。 */
   pagedAssets?: boolean
+  /** 已经放大好了。 */
+  upscaled?: boolean
+  /** 有一种做了新的，之前那张还没查清。 */
+  kitEarlier?: boolean
   /** 从应用中心进来的；不写就是从首页。 */
   fromApps?: boolean
 }
@@ -274,7 +278,7 @@ export const canvasScreens = {
   editMask: { section: 'edit', edit: { tool: 'mask', prompts: { mask: '替换为薄荷叶' }, strokes: sampleMask } },
   editBrush: { section: 'edit', edit: { tool: 'mask', maskTool: 'brush', prompts: { mask: '替换为薄荷叶' }, strokes: sampleMask } },
   editCrop: { section: 'edit', edit: { tool: 'crop', crop: sampleCrop } },
-  editCropped: { section: 'edit', edit: { tool: 'crop', crop: sampleCrop, cropped: sampleCrop } },
+  editCropped: { section: 'edit', edit: { tool: 'crop', crop: sampleCrop, cropped: true } },
   editAngle: { section: 'edit', edit: { tool: 'angle' } },
   editBackground: { section: 'edit', edit: { tool: 'background', prompts: { background: '傍晚海边，微风' } } },
   editExtend: { section: 'edit', edit: { tool: 'extend', wide: true } },
@@ -302,6 +306,8 @@ export const canvasExtraScreens: Readonly<Record<string, CanvasScreen>> = {
   imageUnconfirmed: { section: 'image', output: { id: 'second-2', status: 'unconfirmed' } },
   editUnconfirmed: { section: 'edit', edit: { tool: 'angle' }, editOutputs: [{ id: 'edit-1', status: 'unconfirmed' }, { id: 'edit-2', status: 'failed', charge: 'not-charged', message: '图片太大，换一张再试' }] },
   nodeStates: { ...board, boardId: 'states' },
+  upscaled: { section: 'upscale', upscaled: true },
+  kitEarlier: { section: 'kit', kitEarlier: true },
   classic: { section: 'all', classic: [{ id: 'old-1', name: '春季海报', editedLabel: '11 月 3 日', nodeCount: 18 }, { id: 'old-2', name: '门店菜单，第二版', editedLabel: '10 月 21 日', nodeCount: 7 }] },
   unresolved: { section: 'image', unresolved: true },
   pagedAssets: { section: 'assets', pagedAssets: true },

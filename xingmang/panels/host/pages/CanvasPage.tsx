@@ -14,7 +14,7 @@ import { Icon } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
 import { createCanvasController, type CanvasController, type CanvasViewState } from './canvas/canvas-controller'
 import {
-  blankPicture, latestKitOutputs, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toClassicBoards, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems,
+  blankPicture, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toClassicBoards, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems,
 } from './canvas/canvas-mapping'
 import type {} from './canvas/domains'
 import { defineHostPage, type HostPageProps } from './define'
@@ -39,17 +39,17 @@ function CanvasNotice({ text, detail, actionLabel, onAction }: { text: string; d
 interface CanvasScreenProps {
   controller: CanvasController
   state: CanvasViewState
+  platform: HostPageProps['platform']
   navigate: HostPageProps['navigate']
   notify(message: ToastMessage): void
 }
 
 /** 右边那一页。每次画的时候才去要这一页看得见的图。 */
-function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps): ReactNode {
+function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasScreenProps): ReactNode {
   const { picture } = controller
   const now = new Date()
   const { section, overview, turns } = state
   const features: CanvasFeatures = overview?.features ?? nothingReady
-  const cropped = useRef(false)
   const options: GenerationOptions = {
     block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : undefined,
     onRecharge: () => navigate('recharge'),
@@ -74,6 +74,7 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
         <CanvasBoard
           key={board.key}
           features={features}
+          platform={platform}
           name={board.name}
           history={controller.paintBoard(board.history)}
           onHistoryChange={controller.board.update}
@@ -129,11 +130,11 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
         />
       )
     case 'edit': {
-      const { rootId, currentId, tool, local, cutout } = state.edit
+      const { rootId, currentId, tool, local, cutout, cropping } = state.edit
       const versions = rootId === undefined ? [] : listVersions(rootId, turns.edit, local)
       return (
         <EditImagePage
-          key={currentId ?? 'none'}
+          key={rootId ?? 'none'}
           features={features}
           image={editable(currentId)}
           versions={currentId === undefined ? [] : toImageVersions(versions, currentId, picture)}
@@ -143,26 +144,21 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
           submitting={state.submitting}
           outputs={pendingEdits(turns.edit, versions).map((output) => toGenerationOutput(output, picture))}
           cutout={cutout}
+          cropping={cropping}
+          cropped={local.some((version) => version.assetId === currentId && version.tool === 'crop')}
           start={{ tool }}
           onPickImage={() => void controller.edit.pick()}
           onStop={() => void controller.edit.stop()}
           onRetry={(id) => void controller.edit.retry(id)}
           onCheck={(id) => void controller.edit.check(id)}
           onSubmit={(request) => void controller.edit.submit(request)}
-          onCrop={(box) => {
-            cropped.current = true
-            void controller.edit.crop(box)
-          }}
+          onCrop={(box) => void controller.edit.crop(box)}
+          onRecrop={controller.edit.recrop}
           onUndo={controller.edit.undo}
           onOpenVersion={controller.edit.openVersion}
           onAddToBoard={() => void controller.edit.addToBoard()}
           onDownload={() => void controller.edit.download()}
-          onNotify={(message) => {
-            // 裁好的已经是新的一版，「撤销」要回到上一版，不只是把框去掉。
-            const undoCrop = cropped.current ? controller.edit.undo : undefined
-            cropped.current = false
-            notify(undoCrop && message.onAction ? { ...message, onAction: () => { message.onAction?.(); undoCrop() } } : message)
-          }}
+          onNotify={notify}
         />
       )
     }
@@ -172,7 +168,7 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
         <ProductKitPage
           productUrl={productId && (picture(productId) ?? blankPicture)}
           styleUrl={styleId && (picture(styleId) ?? blankPicture)}
-          items={toKitItems(latestKitOutputs(turns.kit, productId), picture)}
+          items={toKitItems(turns.kit, productId, picture)}
           options={options}
           submitting={state.submitting}
           onPickPicture={(slot) => void controller.kit.pick(slot)}
@@ -186,11 +182,12 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
       )
     }
     case 'upscale': {
-      const { assetId, enlargedId, running, problem } = state.upscale
+      const { assetId, enlarged, running, problem } = state.upscale
+      const enlargedUrl = enlarged && picture(enlarged.assetId, 'preview')
       return (
         <UpscalePage
           image={editable(assetId)}
-          enlargedUrl={picture(enlargedId, 'preview')}
+          enlarged={enlarged && enlargedUrl ? { url: enlargedUrl, width: enlarged.width, height: enlarged.height } : undefined}
           recent={state.assets.filter(({ kind }) => kind === 'image').slice(0, recentPictures).map((asset) => ({ id: asset.assetId, url: picture(asset.assetId) ?? blankPicture }))}
           running={running}
           problem={problem}
@@ -232,7 +229,7 @@ function CanvasScreen({ controller, state, navigate, notify }: CanvasScreenProps
   }
 }
 
-export function CanvasHostPage({ domains, signedIn, showToast, navigate }: HostPageProps<'canvas'>) {
+export function CanvasHostPage({ domains, signedIn, platform, showToast, navigate }: HostPageProps<'canvas'>) {
   const toast = useRef(showToast)
   useEffect(() => { toast.current = showToast })
   const [controller] = useState(() => createCanvasController({ notify: (message) => toast.current(message) }))
@@ -259,7 +256,7 @@ export function CanvasHostPage({ domains, signedIn, showToast, navigate }: HostP
   if (!signedIn) content = <CanvasNotice text="登录后使用无限画布" detail="画布和图片按账号分开保存" />
   else if (state.problem !== undefined) content = <CanvasNotice text={state.problem} actionLabel="重试" onAction={controller.retry} />
   else if (!state.overview) content = null
-  else content = <CanvasScreen controller={controller} state={state} navigate={navigate} notify={showToast} />
+  else content = <CanvasScreen controller={controller} state={state} platform={platform} navigate={navigate} notify={showToast} />
 
   return (
     <CanvasPage

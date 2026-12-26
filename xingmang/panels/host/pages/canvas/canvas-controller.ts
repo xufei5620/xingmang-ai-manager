@@ -8,7 +8,7 @@ import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection
 import type { ToastMessage } from '../../../ui/Toast'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
-  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureUrl,
+  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
@@ -28,11 +28,13 @@ export interface EditState {
   readonly tool: EditTool
   readonly local: readonly LocalVersion[]
   readonly cutout: { readonly running: boolean; readonly problem?: string }
+  readonly cropping?: boolean
 }
 
 export interface UpscaleState {
   readonly assetId?: string
-  readonly enlargedId?: string
+  /** `assetId` 这一张放大好的样子，宽高是做出来的，不是按倍数算的。 */
+  readonly enlarged?: Pick<CanvasAssetSummary, 'assetId' | 'width' | 'height'>
   readonly running: boolean
   readonly problem?: string
 }
@@ -86,6 +88,10 @@ function withCover(projects: readonly CanvasProjectSummary[], { projectId, histo
   const coverAssetId = history.present.nodes.filter(({ kind, assetId, state }) => kind === 'image' && assetId !== undefined && state === undefined).at(-1)?.assetId
   if (!projects.some((project) => project.projectId === projectId && project.coverAssetId !== coverAssetId)) return projects
   return projects.map((project) => project.projectId === projectId ? { ...project, coverAssetId } : project)
+}
+
+function describeSkipped(count: number, reason: string): string {
+  return `有 ${count} 张没有加进来。${reason}`
 }
 
 function only(assetId: string | undefined): string[] {
@@ -352,7 +358,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   async function importTo(accept: (assets: readonly CanvasAssetSummary[]) => void, multiple: boolean): Promise<void> {
-    await load((current) => current.importPictures({ source: 'files', multiple }), accept)
+    await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped }) => {
+      accept(added)
+      if (skipped > 0) notify({ text: describeSkipped(skipped, '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。') })
+    })
   }
 
   async function importFiles(files: readonly File[], accept: (assets: readonly CanvasAssetSummary[]) => void): Promise<void> {
@@ -366,12 +375,14 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       else refused = result.error.customerMessage
     }
     if (added.length > 0) accept(added)
-    if (refused) notify({ text: refused })
+    if (refused) notify({ text: added.length > 0 ? describeSkipped(files.length - added.length, refused) : refused })
   }
 
   async function download(assetIds: readonly string[]): Promise<void> {
     if (assetIds.length === 0) return
-    await load((current) => current.exportPictures({ assetIds: [...new Set(assetIds)].slice(0, 100) }), ({ saved }) => notify({ text: saved > 1 ? `已保存 ${saved} 张图片` : '已保存' }))
+    await load((current) => current.exportPictures({ assetIds: [...new Set(assetIds)].slice(0, 100) }), ({ saved, failed }) => notify({
+      text: failed > 0 ? `已保存 ${saved} 张，还有 ${failed} 张没有存成` : saved > 1 ? `已保存 ${saved} 张图片` : '已保存',
+    }))
   }
 
   const board = {
@@ -435,13 +446,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (!words) return notify({ text: '先写一句想要什么样的图。' })
       const choice = choose(task === 'image' ? 'image' : 'edit')
       if (!choice) return
+      // 选中的那一格还没查清：带上它，主进程会先问客户要不要再花一次钱。新图放在旁边，那一格留着接着查。
+      const target = current.read().history.present.nodes.find(({ id }) => id === targetId)
+      const retryOutputId = target?.state === 'unconfirmed' ? current.findTurn(target.id)?.outputId : undefined
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
       await pay(
         // 先存画布也算在「正在提交」里：存得慢的时候再点一下，不能变成两次。
         async (latest, ticket) => {
           const projectId = await current.save()
           if (!projectId) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '画布没有存上，先不生成。请看看硬盘空间，再试一次。', retryable: true } }
-          return latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences) })
+          return latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
         },
         (turn) => current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio),
       )
@@ -542,23 +556,27 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
 
   function editAsset(assetId: string | undefined, tool: EditTool = 'mask'): void {
     if (assetId === undefined) return
-    set({ section: 'edit', edit: { ...idleEdit, rootId: assetId, currentId: assetId, tool, local: state.edit.local } })
+    set({ section: 'edit', edit: { ...idleEdit, rootId: assetId, currentId: assetId, tool, local: state.edit.local, cropping: state.edit.cropping } })
     void loadTurns('edit')
     void pictures.load(assetId, 'preview').then((loaded) => {
       if (loaded || state.edit.currentId !== assetId) return
       notify({ text: '这张图片打不开，可能已经移走了。' })
-      set({ edit: idleEdit })
+      set({ edit: { ...idleEdit, cropping: state.edit.cropping } })
     })
   }
 
-  function addLocalVersion(fromId: string, asset: CanvasAssetSummary, tool: EditTool): void {
-    const local = [...state.edit.local, { fromId, assetId: asset.assetId, createdAt: asset.createdAt }]
+  function openVersion(currentId: string): void {
+    set({ edit: { ...state.edit, currentId, cutout: { running: state.edit.cutout.running } } })
+  }
+
+  function addLocalVersion(fromId: string, { assetId, createdAt, width, height }: CanvasAssetSummary, tool: LocalVersion['tool']): void {
+    const local = [...state.edit.local, { fromId, assetId, createdAt, tool, width, height }]
     // 客户已经换到别的图了，就只记下来，不把画面抢过去。
-    set({ edit: { ...state.edit, local, ...(state.edit.currentId === fromId ? { currentId: asset.assetId, tool } : {}) } })
+    set({ edit: { ...state.edit, local, ...(state.edit.currentId === fromId ? { currentId: assetId, tool } : {}) } })
   }
 
   let cutoutWork: { readonly workId: string; readonly fromId: string } | undefined
-  let upscaleWork: { readonly workId: string } | undefined
+  let upscaleWork: { readonly workId: string; readonly fromId: string } | undefined
   /** 本机处理做得快时，做完的事件会比编号先到，先留着等编号来认。 */
   const earlyWork = new Map<string, Extract<CanvasDomainEvent, { readonly type: 'local-work-finished' }>>()
 
@@ -598,7 +616,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   const edit = {
     pick: () => importTo(([asset]) => { if (asset) editAsset(asset.assetId, state.edit.tool) }, false),
     open: editAsset,
-    openVersion: (currentId: string) => set({ edit: { ...state.edit, currentId, cutout: { running: state.edit.cutout.running } } }),
+    openVersion,
     async submit(request: EditRequest) {
       const { currentId } = state.edit
       if (currentId) await submitEdit(currentId, request)
@@ -617,8 +635,21 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       for (const { turnId, outputs } of state.turns.edit) if (outputs.some(({ status }) => status === 'running' || status === 'queued')) await turnActions('edit').stop(turnId)
     },
     async crop(box: CropBox) {
-      const { currentId } = state.edit
-      if (currentId) await load((current) => current.cropPicture({ assetId: currentId, box }), (asset) => addLocalVersion(currentId, asset, 'crop'))
+      const { currentId, cropping } = state.edit
+      if (!currentId || cropping) return
+      set({ edit: { ...state.edit, cropping: true } })
+      await load((current) => current.cropPicture({ assetId: currentId, box }), (asset) => {
+        addLocalVersion(currentId, asset, 'crop')
+        // 提示停着的时候客户可能又往下改了，这时的「撤销」不能把后面做的也退掉。
+        notify({ text: '已裁剪', actionLabel: '撤销', onAction: () => { if (state.edit.currentId === asset.assetId) openVersion(currentId) } })
+      })
+      set({ edit: { ...state.edit, cropping: false } })
+    },
+    /** 回到裁剪以前的那一张，重新框一次。裁好的那版还留在版本里。 */
+    recrop() {
+      const { currentId, local } = state.edit
+      const from = local.find(({ assetId, tool }) => assetId === currentId && tool === 'crop')?.fromId
+      if (from !== undefined) openVersion(from)
     },
     /** 回到这一版是从哪张改出来的。新的一版还在，点一下又能回去。 */
     undo() {
@@ -660,7 +691,11 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     addToBoard: () => addToBoard(finishedKit()),
     async check(outputId: string) {
       const found = findOutput(state.turns.kit, outputId)
-      if (found) await turnActions('kit').check(found.turn.turnId, outputId)
+      if (!found) return
+      await turnActions('kit').check(found.turn.turnId, outputId)
+      const assetId = kitAsset(outputId)
+      // 查到的是更早的一次，页面上摆的是后来那张，得说一声图在哪。
+      if (assetId !== undefined && !finishedKit().includes(assetId)) notify({ text: '找到了，这张图片在「我的素材」里' })
     },
   }
 
@@ -681,7 +716,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       set({ upscale: { assetId, running: true } })
       const result = await ask(() => requireApi().upscalePicture({ assetId, factor }))
       if (!result.ok) return set({ upscale: { ...state.upscale, running: false, problem: result.error.customerMessage } })
-      upscaleWork = { workId: result.data.workId }
+      upscaleWork = { workId: result.data.workId, fromId: assetId }
       settleEarly(result.data.workId)
     },
   }
@@ -700,9 +735,12 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       set({ edit: { ...state.edit, cutout: { running: false, ...(asset ? {} : { problem }) } } })
       if (asset) addLocalVersion(fromId, asset, 'cutout')
     } else if (upscaleWork?.workId === workId) {
+      // 放大到一半客户换了一张：图照样给他存，但不能摆到新选的这张旁边比。
+      const shown = state.upscale.assetId === upscaleWork.fromId
       upscaleWork = undefined
-      set({ upscale: { ...state.upscale, running: false, ...(asset ? { enlargedId: asset.assetId } : { problem }) } })
+      set({ upscale: { ...state.upscale, running: false, ...(!shown ? {} : asset ? { enlarged: asset } : { problem }) } })
       if (asset) void download([asset.assetId])
+      else if (!shown) notify({ text: problem })
     } else {
       earlyWork.set(workId, event)
     }
@@ -789,7 +827,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     picture,
     paintBoard: createBoardPainter(picture),
     /** 原图有多大。大图、小图哪一份先到都写着。 */
-    describePicture: (assetId: string) => pictures.get(assetId, 'preview') ?? pictures.get(assetId, 'thumbnail'),
+    describePicture: (assetId: string): PictureSize | undefined => pictures.get(assetId, 'preview') ?? pictures.get(assetId, 'thumbnail') ?? state.edit.local.find((version) => version.assetId === assetId),
     /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
     connect(next: CanvasApi) {
       const again = state.overview !== undefined

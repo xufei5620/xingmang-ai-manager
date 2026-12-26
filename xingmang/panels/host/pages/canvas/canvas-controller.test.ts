@@ -91,9 +91,9 @@ function createFakeCanvas() {
       return uiOk({ assets: page, ...(assets.length > from + limit ? { nextCursor: page.at(-1)!.assetId } : {}) })
     }),
     getAssetImage: vi.fn<CanvasDomainService['getAssetImage']>(async ({ assetId, size }) => uiOk({ assetId, dataUrl: `data:image/png;base64,${size}-${assetId}`, width: 800, height: 400 })),
-    importPictures: vi.fn<CanvasDomainService['importPictures']>(async () => uiOk([sampleAsset(nextId('asset'))])),
+    importPictures: vi.fn<CanvasDomainService['importPictures']>(async () => uiOk({ assets: [sampleAsset(nextId('asset'))], skipped: 0 })),
     importPictureBytes: vi.fn<CanvasDomainService['importPictureBytes']>(async ({ name }) => uiOk(sampleAsset(nextId('asset'), { title: name }))),
-    exportPictures: vi.fn<CanvasDomainService['exportPictures']>(async ({ assetIds }) => uiOk({ saved: assetIds.length })),
+    exportPictures: vi.fn<CanvasDomainService['exportPictures']>(async ({ assetIds }) => uiOk({ saved: assetIds.length, failed: 0 })),
     removeAsset: vi.fn<CanvasDomainService['removeAsset']>(async () => uiOk(null)),
     restoreAsset: vi.fn<CanvasDomainService['restoreAsset']>(async () => uiOk(null)),
     getGenerationOptions: vi.fn<CanvasDomainService['getGenerationOptions']>(async () => uiOk(sampleOptions)),
@@ -413,6 +413,25 @@ describe('canvas controller, paid work on a board', () => {
     expect(toasts.at(-1)).toEqual({ text: '这张还在做，做完再试。' })
   })
 
+  it('puts a new picture beside one that is still unclear, asks first, and still finds the old one', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed' })
+    const [{ id: unclear }] = nodes()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。'))
+    await controller.board.generate({ ...draw, prompt: '换成茶', targetId: unclear })
+    expect(fake.service.generateImages.mock.calls[1][0]).toMatchObject({ prompt: '换成茶', retryOutputId: outputId })
+    expect(controller.getState().unresolved).toBe(true)
+    expect(nodes()).toHaveLength(1)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(nodes()).toEqual([
+      expect.objectContaining({ id: unclear, state: 'unconfirmed', operationId: outputId }), expect.objectContaining({ state: 'running', operationId: fake.turns[1].outputs[0].outputId }),
+    ])
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'coffee' })
+    expect(nodes()[0]).toMatchObject({ id: unclear, assetId: 'coffee', state: undefined })
+  })
+
   it('does not send again when the main process gave no answer', async () => {
     const { fake, texts, controller, nodes } = await openWithBoard()
     fake.service.generateImages.mockRejectedValueOnce(new Error('ipc closed'))
@@ -458,6 +477,46 @@ describe('canvas controller, single pages', () => {
     expect(controller.getState().edit.currentId).toBe('cup')
   })
 
+  it('works on the cropped picture from then on, and goes back to the one before when asked', async () => {
+    const { fake, toasts, controller } = await open()
+    const box = { x: 0, y: 0, width: 10, height: 10 }
+    controller.edit.open('cup', 'crop')
+    await Promise.all([controller.edit.crop(box), controller.edit.crop(box)])
+    expect(fake.service.cropPicture).toHaveBeenCalledOnce()
+    const cropped = controller.getState().edit.currentId!
+    expect(cropped).not.toBe('cup')
+    expect(controller.getState().edit).toMatchObject({ cropping: false, local: [{ fromId: 'cup', assetId: cropped, tool: 'crop' }] })
+    await controller.edit.download()
+    expect(fake.service.exportPictures).toHaveBeenLastCalledWith({ assetIds: [cropped] })
+    await controller.edit.submit({ tool: 'background', prompt: '海边' })
+    expect(fake.service.editImage).toHaveBeenLastCalledWith(expect.objectContaining({ assetId: cropped }))
+
+    controller.edit.recrop()
+    expect(controller.getState().edit.currentId).toBe('cup')
+    controller.edit.recrop()
+    expect(controller.getState().edit.currentId).toBe('cup')
+
+    await controller.edit.crop(box)
+    const again = controller.getState().edit.currentId
+    const undo = toasts.at(-1)
+    expect(undo).toMatchObject({ text: '已裁剪', actionLabel: '撤销' })
+    undo?.onAction?.()
+    expect(controller.getState().edit.currentId).toBe('cup')
+    controller.edit.openVersion(cropped)
+    undo?.onAction?.()
+    expect([cropped, again]).toContain(controller.getState().edit.currentId)
+    expect(controller.getState().edit.currentId).toBe(cropped)
+  })
+
+  it('says the picture could not be cropped and stays on it', async () => {
+    const { fake, texts, controller } = await open()
+    controller.edit.open('cup', 'crop')
+    fake.service.cropPicture.mockResolvedValueOnce(uiErr('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能裁剪，请换成 PNG 或 JPG。'))
+    await controller.edit.crop({ x: 0, y: 0, width: 10, height: 10 })
+    expect(controller.getState().edit).toMatchObject({ currentId: 'cup', cropping: false, local: [] })
+    expect(texts()).toEqual(['这张图片的格式暂时不能裁剪，请换成 PNG 或 JPG。'])
+  })
+
   it('redoes one failed edit with what was drawn, and asks to redo it by hand once that is gone', async () => {
     const { fake, texts, controller } = await open()
     controller.edit.open('cup')
@@ -489,9 +548,79 @@ describe('canvas controller, single pages', () => {
     fake.emit({ type: 'local-work-finished', sessionRevision: 1, workId: (await fake.service.upscalePicture.mock.results[0].value).data.workId, asset: sampleAsset('large') })
     await settleWork()
     expect(fake.service.exportPictures).toHaveBeenCalledWith({ assetIds: ['large'] })
+    expect(controller.getState().upscale.enlarged).toMatchObject({ assetId: 'large', width: 800, height: 400 })
     await controller.upscale.start(2)
+    expect(controller.getState().upscale.enlarged).toBeUndefined()
     fake.emit({ type: 'local-work-finished', sessionRevision: 1, workId: (await fake.service.upscalePicture.mock.results[1].value).data.workId, customerMessage: '显存不够。' })
     expect(controller.getState().upscale).toMatchObject({ assetId: 'cup', running: false, problem: '显存不够。' })
+  })
+
+  it('never shows an enlarged picture beside another one that was chosen meanwhile', async () => {
+    const { fake, texts, controller } = await open()
+    const finish = async (index: number, change: Partial<Extract<CanvasDomainEvent, { type: 'local-work-finished' }>>) => {
+      fake.emit({ type: 'local-work-finished', sessionRevision: 1, workId: (await fake.service.upscalePicture.mock.results[index].value).data.workId, ...change })
+      await settleWork()
+    }
+    controller.upscale.choose('cup')
+    await controller.upscale.start(4)
+    controller.upscale.choose('shoe')
+    expect(controller.getState().upscale).toMatchObject({ assetId: 'shoe', running: true })
+    await finish(0, { asset: sampleAsset('large') })
+    expect(controller.getState().upscale).toEqual({ assetId: 'shoe', running: false })
+    expect(fake.service.exportPictures).toHaveBeenCalledWith({ assetIds: ['large'] })
+    await controller.upscale.start(4)
+    controller.upscale.choose('cup')
+    await finish(1, { customerMessage: '显存不够。' })
+    expect(controller.getState().upscale).toEqual({ assetId: 'cup', running: false })
+    expect(texts().at(-1)).toBe('显存不够。')
+  })
+
+  it('says how many pictures were stored and taken in when some were not', async () => {
+    const { fake, texts, controller } = await open()
+    fake.service.exportPictures.mockResolvedValueOnce(uiOk({ saved: 3, failed: 2 }))
+    await controller.assets.download('cup')
+    fake.service.importPictures.mockResolvedValueOnce(uiOk({ assets: [sampleAsset('a')], skipped: 2 }))
+    await controller.assets.upload()
+    controller.board.create()
+    fake.service.importPictureBytes.mockResolvedValueOnce(uiErr('PICTURE_UNSUPPORTED', '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。'))
+    await controller.board.importPictures([new File(['x'], 'a.gif', { type: 'image/gif' }), new File(['x'], 'b.png', { type: 'image/png' })], { x: 0, y: 0 })
+    expect(texts()).toEqual([
+      '已保存 3 张，还有 2 张没有存成', '有 2 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。', '有 1 张没有加进来。这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
+    ])
+  })
+
+  it('brings a deleted picture back when the customer takes it back', async () => {
+    const { fake, toasts, controller } = await open()
+    fake.assets.push(sampleAsset('a'), sampleAsset('b'))
+    controller.open('assets')
+    await settleWork()
+    controller.assets.open('a')
+    await controller.assets.remove('a')
+    expect(controller.getState()).toMatchObject({ openAssetId: 'b', assets: [{ assetId: 'b' }] })
+    expect(toasts.at(-1)).toMatchObject({ text: '已删除', actionLabel: '撤销' })
+    toasts.at(-1)?.onAction?.()
+    await settleWork()
+    expect(fake.service.restoreAsset).toHaveBeenCalledWith({ assetId: 'a' })
+    expect(controller.getState().assets.map(({ assetId }) => assetId)).toEqual(['a', 'b'])
+  })
+
+  it('can still look up an earlier kit picture after a newer one was made, and says where it is', async () => {
+    const { fake, texts, controller } = await open()
+    await controller.kit.pick('product')
+    await controller.kit.generate(['main'])
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed' })
+    fake.service.generateKit.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。'))
+    await controller.kit.generate(['main', 'poster'])
+    expect(controller.getState().unresolved).toBe(true)
+    expect(fake.turns).toHaveLength(1)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateKit).toHaveBeenLastCalledWith(expect.objectContaining({ startNew: true, items: ['main', 'poster'] }))
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'new-main' })
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'old-main' })
+    await controller.kit.check(outputId)
+    expect(fake.service.checkOutput).toHaveBeenLastCalledWith({ turnId: fake.turns[0].turnId, outputId })
+    expect(texts()).toEqual(['找到了，这张图片在「我的素材」里'])
   })
 
   it('shows the newest picture of each kind for the chosen product', async () => {

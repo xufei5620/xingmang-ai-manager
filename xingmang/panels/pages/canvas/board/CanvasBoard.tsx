@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type PointerEvent, type ReactNode, type SyntheticEvent } from 'react'
+import type { DesktopPlatform } from '../../../app/types'
 import emptyBird from '../../../assets/illustrations/empty-bird.png'
 import { classNames } from '../../../ui/class-names'
 import { IconButton, MenuRow } from '../../../ui/controls'
@@ -34,6 +35,8 @@ export interface BoardGenerateRequest {
 }
 
 export interface CanvasBoardProps {
+  /** 快捷键的写法跟着系统走。 */
+  platform: DesktopPlatform
   name: string
   features: CanvasFeatures
   history: BoardHistory
@@ -125,7 +128,9 @@ function ToolButton({ icon, label, pressed, onClick }: { icon: IconName; label: 
 }
 
 export function CanvasBoard(props: CanvasBoardProps) {
-  const { features, history, onHistoryChange, options, onNotify, onRetryNode, onCheckNode } = props
+  const { platform, features, history, onHistoryChange, options, onNotify, onRetryNode, onCheckNode } = props
+  const macos = platform === 'macos'
+  const shortcut = (key: string) => macos ? `⌘${key}` : `Ctrl ${key}`
   const board = history.present
   const { nodes } = board
   const empty = nodes.length === 0
@@ -515,6 +520,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
       <i className={motion === 'moving' ? 'canvas-grid moving' : 'canvas-grid'} style={{ transform: `translate(${grid.x % 22}px, ${grid.y % 22}px)` }} />
       <BoardHeader
         name={props.name}
+        undoShortcut={shortcut('Z')}
         empty={empty}
         canUndo={history.past.length > 0}
         saveProblem={props.saveProblem}
@@ -589,12 +595,12 @@ export function CanvasBoard(props: CanvasBoardProps) {
             <PopoverCard>
               {existing.length > 0 && (
                 <>
-                  <MenuRow icon="copy" label="创建副本" hint="Ctrl D" onSelect={() => { setMenuAt(null); paste(pickNodes(board, selected), 28) }} />
-                  <MenuRow icon="frame" label="编为一组" hint="Ctrl G" disabled={!existing.some(({ kind }) => kind !== 'group')} onSelect={() => { setMenuAt(null); addNode('group') }} />
+                  <MenuRow icon="copy" label="创建副本" hint={shortcut('D')} onSelect={() => { setMenuAt(null); paste(pickNodes(board, selected), 28) }} />
+                  <MenuRow icon="frame" label="编为一组" hint={shortcut('G')} disabled={!existing.some(({ kind }) => kind !== 'group')} onSelect={() => { setMenuAt(null); addNode('group') }} />
                   <div className="xm-menu-rule" />
                 </>
               )}
-              <MenuRow icon="trash-2" label="删除" hint="Delete" onSelect={() => { setMenuAt(null); removeSelected() }} />
+              <MenuRow icon="trash-2" label="删除" hint={macos ? '⌫' : 'Delete'} onSelect={() => { setMenuAt(null); removeSelected() }} />
             </PopoverCard>
           </Popover>
         </>

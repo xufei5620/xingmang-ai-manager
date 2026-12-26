@@ -28,6 +28,8 @@ export interface OutputRecovery {
   blocked: boolean
   /** 只重做这一张，会再扣一次费。 */
   onRetry(): void
+  /** 没过审核时去改哪里。套图没有描述可改，按钮上的字要跟点了做的事对得上。 */
+  editLabel?: string
   onEditPrompt(): void
   onRecharge(): void
   /** 结果没查清、图没存下来时，只去查和取回，不再提交一次。 */
@@ -59,7 +61,7 @@ function withMessage({ charge, message }: { charge: ChargeState; message?: strin
 export function describeProblem(output: GenerationOutput, recovery: OutputRecovery): Problem | null {
   switch (output.status) {
     case 'failed': return { icon: 'circle-alert', title: '生成失败', detail: withMessage(output), action: '重试', spends: true, onAction: recovery.onRetry }
-    case 'rejected': return { icon: 'shield-alert', title: '内容未通过审核', detail: withMessage(output), action: '修改描述', onAction: recovery.onEditPrompt }
+    case 'rejected': return { icon: 'shield-alert', title: '内容未通过审核', detail: withMessage(output), action: recovery.editLabel ?? '修改描述', onAction: recovery.onEditPrompt }
     case 'insufficient-balance': return { icon: 'wallet', title: '余额不足', detail: '已暂停生成', action: '充值', onAction: recovery.onRecharge }
     case 'unconfirmed': return { icon: 'hourglass', title: '结果待核对', detail: '可能已扣费，查询不会再扣', action: '查询结果', onAction: recovery.onCheck }
     case 'unsaved': return { icon: 'circle-alert', title: '图片没有存下来', detail: '已经生成并扣费，重新保存不会再扣', action: '重新保存', onAction: recovery.onCheck }

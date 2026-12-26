@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { idleAssistant, sampleAssistant, sampleAssets, sampleBoards, sampleEditable, sampleImageProviders, sampleKit, samplePrompts, sampleSelections, sampleTurns, sampleVersions, sampleVideoProviders } from '../../fixtures/canvas'
@@ -29,7 +29,7 @@ function button(html: string, label: string): string {
 }
 function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<BoardNode> = [picture]): string {
   const props: CanvasBoardProps = {
-    name: '香水新品', features: everything, history: startHistory({ nodes, edges: [] }), onHistoryChange: nothing, prompt: '改成傍晚', onPromptChange: nothing, options, initialSelection: ['a'], assistantOpen: false,
+    platform: 'windows', name: '香水新品', features: everything, history: startHistory({ nodes, edges: [] }), onHistoryChange: nothing, prompt: '改成傍晚', onPromptChange: nothing, options, initialSelection: ['a'], assistantOpen: false,
     assistant: { state: idleAssistant, provider: { name: 'DeepSeek', logo: 'deepseek' }, onAsk: nothing, onAdd: nothing, onGenerate: nothing },
     onAssistantToggle: nothing, onRetrySave: nothing, onRename: nothing, onDuplicate: nothing, onSaveTemplate: nothing, onDelete: nothing, onGenerate: nothing, onRetryNode: nothing, onCheckNode: nothing, onImport: nothing,
     onEditImage: nothing, onUpscaleImage: nothing, onExport: nothing, onNotify: nothing, ...change,
@@ -39,7 +39,7 @@ function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<
 function drawEdit(change: Partial<EditImagePageProps> = {}): string {
   const props: EditImagePageProps = {
     features: everything, image: sampleEditable, versions: sampleVersions, currentVersionId: 'current', backgrounds: [], options, onPickImage: nothing, onStop: nothing, onRetry: nothing, onCheck: nothing, onSubmit: nothing,
-    onCrop: nothing, onUndo: nothing, onOpenVersion: nothing, onAddToBoard: nothing, onDownload: nothing, onNotify: nothing, ...change,
+    onCrop: nothing, onRecrop: nothing, onUndo: nothing, onOpenVersion: nothing, onAddToBoard: nothing, onDownload: nothing, onNotify: nothing, ...change,
   }
   return draw(<EditImagePage {...props} />)
 }
@@ -123,6 +123,52 @@ describe('canvas money wording', () => {
   })
 })
 
+describe('canvas pictures shown as they are', () => {
+  const upscale = (change: Partial<ComponentProps<typeof UpscalePage>> = {}) => draw(<UpscalePage image={{ id: 'room', url: 'room.webp', width: 700, height: 467 }} recent={[]} onPickImage={nothing} onChoose={nothing} onUpscale={nothing} {...change} />)
+
+  it('compares nothing before the picture is enlarged, then uses the size that was really made', () => {
+    const before = upscale()
+    expect(before).toContain('原图，700 × 467')
+    expect(before).toContain('放大后会变成 2800 × 1868')
+    expect(before).not.toMatch(/放大前|拖动对比/)
+    expect(before.match(/<img/g)).toHaveLength(1)
+    const after = upscale({ enlarged: { url: 'large.webp', width: 1400, height: 934 } })
+    expect(after).toContain('放大前，700 × 467')
+    expect(after).toContain('放大后，1400 × 934')
+    // 倍数还停在 4 倍，那是下一次的事，不改眼前这张的尺寸。
+    expect(after).toContain('放大后会变成 2800 × 1868')
+    expect(upscale({ enlarged: { url: 'large.webp', width: 2800, height: 1868 } })).not.toContain('会变成')
+  })
+
+  it('shows the cropped picture without the old frame, and cannot crop twice at once', () => {
+    const crop = { x: 0, y: 0, width: 300, height: 300 }
+    expect(drawEdit({ start: { tool: 'crop', crop } })).toContain('300 × 300')
+    const cropped = drawEdit({ start: { tool: 'crop', crop }, cropped: true })
+    expect(cropped).toContain('已裁剪为 1024 × 1536')
+    expect(cropped).toContain('重新裁剪')
+    expect(cropped).not.toContain('300 × 300')
+    expect(button(drawEdit({ start: { tool: 'crop' }, cropping: true }), '正在裁剪')).toContain('disabled=""')
+  })
+
+  it('offers a way out of a refused picture that really exists on that page', () => {
+    const refused: GenerationOutput = { id: '1', status: 'rejected', charge: 'not-charged' }
+    const kit = (styleUrl: string | undefined) => draw(<ProductKitPage {...sampleKit} styleUrl={styleUrl} items={[{ id: 'main', output: refused }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+    expect(button(kit('style.webp'), '更换参考风格')).not.toBe('')
+    expect(button(kit(undefined), '更换商品图')).not.toBe('')
+    expect(kit('style.webp')).not.toContain('修改描述')
+    expect(button(drawTurn(refused), '修改描述')).not.toBe('')
+    expect(button(drawEdit({ start: { tool: 'mask' }, outputs: [refused] }), '修改描述')).not.toBe('')
+    expect(button(drawEdit({ start: { tool: 'angle' }, outputs: [refused] }), '更换图片')).not.toBe('')
+  })
+
+  it('keeps an earlier kit picture that is still unclear within reach', () => {
+    const html = draw(<ProductKitPage {...sampleKit} items={[{ id: 'main', output: { id: 'new', status: 'done', url: 'a.webp' }, earlierIds: ['old'] }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+    expect(html).toContain('之前有 1 张没拿到')
+    expect(html).toContain('可能已扣费，查询不会再扣')
+    expect(button(html, '查询结果')).not.toBe('')
+  })
+})
+
 describe('canvas saving', () => {
   it('never claims to be saved, and says so when it is not', () => {
     expect(drawBoard()).not.toMatch(/已保存|未能保存/)
@@ -154,6 +200,13 @@ describe('canvas board', () => {
     const html = drawBoard({}, [picture, { ...picture, id: 'b', x: 300 }, { ...picture, id: 'c', x: 600 }])
     expect(html.match(/data-node="\w+" role="group" tabindex="0"/gi)).toHaveLength(1)
     expect(html).toContain('海报，已选中')
+  })
+
+  it('writes shortcuts the way the system does', () => {
+    expect(drawBoard()).toContain('title="撤销 Ctrl Z"')
+    expect(drawBoard({ platform: 'linux' })).toContain('title="撤销 Ctrl Z"')
+    expect(drawBoard({ platform: 'macos' })).toContain('title="撤销 ⌘Z"')
+    expect(drawBoard({ platform: 'macos' })).not.toContain('Ctrl')
   })
 
   it('hides the prompt when a video, a sound or a group is selected', () => {

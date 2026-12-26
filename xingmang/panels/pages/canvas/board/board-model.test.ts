@@ -160,6 +160,20 @@ describe('placing generated pictures', () => {
     expect(placed.edges.filter(({ to }) => to === '2').map(({ from }) => from)).toEqual(['a', 'note'])
   })
 
+  it('never fills a picture that is still unclear or being made, it goes beside with the same sources', () => {
+    for (const state of ['unconfirmed', 'running'] as const) {
+      const board = { ...chain, nodes: chain.nodes.map((item) => item.id === 'b' ? { ...item, state, operationId: 'output-1' } : item) }
+      const placed = placePictures(board, { pictures: [{ id: '1', state: 'running', operationId: 'output-2' }], targetId: 'b', center: { x: 0, y: 0 } }, counter())
+      expect(placed.nodes.find(({ id }) => id === 'b')).toBe(board.nodes[1])
+      const added = placed.nodes.find(({ id }) => id === '1')!
+      expect(added).toMatchObject({ state: 'running', operationId: 'output-2' })
+      for (const other of board.nodes) expect(overlaps(nodeRect(added), nodeRect(other))).toBe(false)
+      expect(placed.edges.filter(({ to }) => to === '1').map(({ from }) => from)).toEqual(['a', 'note'])
+    }
+    const failed = placePictures({ ...chain, nodes: chain.nodes.map((item) => item.id === 'b' ? { ...item, state: 'failed' as const } : item) }, { pictures: [{ id: '1', state: 'running' }], targetId: 'b', center: { x: 0, y: 0 } }, counter())
+    expect(failed.nodes.some(({ id }) => id === '1')).toBe(false)
+  })
+
   it('puts pictures in the middle when nothing is selected', () => {
     const placed = placePictures({ nodes: [], edges: [] }, { pictures: [{ id: '1', ratio: '16:9' }], center: { x: 500, y: 300 } }, counter())
     expect(placed.nodes[0]).toMatchObject({ x: 380, width: 240, height: 135 })

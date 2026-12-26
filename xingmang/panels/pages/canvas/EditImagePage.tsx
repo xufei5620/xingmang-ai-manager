@@ -7,13 +7,14 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
 import { useBoardSize } from './board/use-board-size'
 import { cropRatios, dragCrop, fitCrop, type CropHandle } from './crop'
+import { marksFor, restoreStrokes, type EditMarks } from './edit-marks'
 import { editToolAvailable } from './features'
 import { BlockNotice, ModelBar, pictureWork, SizePicker, SpendButton } from './GenerationControls'
 import { maximumPrompt } from './generation-options'
 import { MaskSurface, MaskToolbar } from './MaskEditor'
 import { describeProblem, ProblemButton } from './OutputTile'
 import { useSubmitOnce } from './use-submit-once'
-import type { CanvasFeatures, CropBox, EditableImage, EditBackground, EditRequest, EditTool, ExtendSide, GenerationOptions, GenerationOutput, ImageVersion, MaskStroke } from './types'
+import type { CanvasFeatures, CropBox, EditableImage, EditBackground, EditRequest, EditTool, GenerationOptions, GenerationOutput, ImageVersion, MaskStroke } from './types'
 
 const tools: ReadonlyArray<{ tool: EditTool; icon: IconName; label: string }> = [
   { tool: 'mask', icon: 'brush', label: '局部修改' },
@@ -43,8 +44,6 @@ export interface EditImageStart {
   strokes?: ReadonlyArray<MaskStroke>
   maskTool?: MaskStroke['tool']
   crop?: CropBox
-  /** 已经裁好、还没存的样子。 */
-  cropped?: CropBox
   angle?: { horizontal: number; vertical: number }
 }
 
@@ -65,13 +64,20 @@ export interface EditImagePageProps {
   /** 这张图上还没出来、没成的几张；做好的进了 `versions` 就不用再给。 */
   outputs?: ReadonlyArray<GenerationOutput>
   cutout?: LocalWork
+  /** 正在裁，这时再点不算。 */
+  cropping?: boolean
+  /** 眼前这张就是裁出来的。裁好的是新的一版，裁剪以后的修改、下载都对着它做。 */
+  cropped?: boolean
   start?: EditImageStart
   onPickImage(): void
   onStop(): void
   onRetry(outputId: string): void
   onCheck(outputId: string): void
   onSubmit(request: EditRequest): void
+  /** 裁好以后由外面换成裁出来的那一张，再告诉客户能撤销。 */
   onCrop(box: CropBox): void
+  /** 回到裁剪以前的那一张。 */
+  onRecrop(): void
   onUndo(): void
   onOpenVersion(id: string): void
   onAddToBoard(): void
@@ -122,24 +128,29 @@ function CropFrame({ box, factor, ratio, size, onChange }: CropFrameProps) {
   )
 }
 
-export function EditImagePage({ features, image, versions, currentVersionId, backgrounds, options, submitting, outputs = [], cutout, start, onPickImage, onStop, onRetry, onCheck, onSubmit, onCrop, onUndo, onOpenVersion, onAddToBoard, onDownload, onNotify }: EditImagePageProps) {
+export function EditImagePage({ features, image, versions, currentVersionId, backgrounds, options, submitting, outputs = [], cutout, cropping, cropped, start, onPickImage, onStop, onRetry, onCheck, onSubmit, onCrop, onRecrop, onUndo, onOpenVersion, onAddToBoard, onDownload, onNotify }: EditImagePageProps) {
   const available = tools.filter((item) => editToolAvailable(item.tool, features))
   const [tool, setTool] = useState<EditTool>(() => available.find((item) => item.tool === start?.tool)?.tool ?? available[0]?.tool ?? 'crop')
-  const once = useSubmitOnce(cutout?.running)
+  const once = useSubmitOnce(cutout?.running || cropping)
   const [prompts, setPrompts] = useState<Partial<Record<EditTool, string>>>(start?.prompts ?? {})
-  const [strokes, setStrokes] = useState(start?.strokes ?? [])
+  const imageId = image?.id
+  const [kept, setKept] = useState<EditMarks>({ imageId, strokes: start?.strokes ?? [], sides: [], crop: start?.crop })
+  // 画这一遍就换掉，不等画完再清：旧选区一眼都不能出现在新图上。
+  const { strokes, sides, crop } = marksFor(kept, imageId)
+  if (kept.imageId !== imageId) setKept(marksFor(kept, imageId))
   const [maskTool, setMaskTool] = useState<MaskStroke['tool']>(start?.maskTool ?? 'lasso')
   const [brushSize, setBrushSize] = useState(34)
   const [backgroundId, setBackgroundId] = useState<string | undefined>(backgrounds[0]?.id)
-  const [sides, setSides] = useState<ReadonlyArray<ExtendSide>>([])
   const [ratioId, setRatioId] = useState('1:1')
-  /** 都按原图的像素记，窗口变大变小时框还圈着同一块。 */
-  const [crop, setCrop] = useState<CropBox | undefined>(start?.crop)
-  const [cropped, setCropped] = useState<CropBox | undefined>(start?.cropped)
   const [angle, setAngle] = useState(start?.angle ?? { horizontal: -28, vertical: 12 })
   const stage = useRef<HTMLDivElement>(null)
   const side = useRef<HTMLDivElement>(null)
   const stageSize = useBoardSize(stage)
+  // 窗口矮时结果在下面，有了新动静就滚到眼前，客户不会以为没反应又点一次。
+  const news = outputs.map(({ id, status }) => `${id} ${status}`).join()
+  useEffect(() => {
+    if (news) side.current?.querySelector('.canvas-edit-result')?.scrollIntoView({ block: 'nearest' })
+  }, [news])
 
   if (!image) {
     return (
@@ -149,32 +160,30 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
       </div>
     )
   }
-  const masking = tool === 'mask' && !cropped
+  const masking = tool === 'mask'
   // 窗口窄的时候选区工具只留图标，图才不会缩成一小条。
   const compact = stageSize.width < 420
   const room = { width: Math.max(80, stageSize.width - (masking ? compact ? 84 : 160 : 32)), height: Math.max(80, stageSize.height - 42) }
-  const shown = cropped ?? { x: 0, y: 0, width: image.width, height: image.height }
-  const scale = Math.min(room.width / shown.width, room.height / shown.height)
-  const size = { width: shown.width * scale, height: shown.height * scale }
+  const scale = Math.min(room.width / image.width, room.height / image.height)
+  const size = { width: image.width * scale, height: image.height * scale }
   const factor = 1 / scale
   const ratio = cropRatios.find(({ id }) => id === ratioId)?.value
   const cropOnScreen = crop
     ? { x: crop.x * scale, y: crop.y * scale, width: crop.width * scale, height: crop.height * scale }
     : fitCrop({ x: 12, y: 12, width: size.width - 24, height: size.height - 24 }, ratio, size)
-  const keepCrop = (box: CropBox) => setCrop({ x: box.x / scale, y: box.y / scale, width: box.width / scale, height: box.height / scale })
+  const mark = (change: Partial<EditMarks>) => setKept((current) => ({ ...marksFor(current, imageId), ...change }))
+  const keepCrop = (box: CropBox) => mark({ crop: { x: box.x / scale, y: box.y / scale, width: box.width / scale, height: box.height / scale } })
   const wholePixels = (box: CropBox): CropBox => ({ x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) })
   const prompt = prompts[tool] ?? ''
+  const describing = tool === 'mask' || tool === 'background' || tool === 'extend'
 
   function applyCrop() {
-    const box = { x: cropOnScreen.x * factor, y: cropOnScreen.y * factor, width: cropOnScreen.width * factor, height: cropOnScreen.height * factor }
-    setCropped(box)
-    onCrop(wholePixels(box))
-    onNotify({ text: '已裁剪', actionLabel: '撤销', onAction: () => setCropped(undefined) })
+    onCrop(wholePixels({ x: cropOnScreen.x * factor, y: cropOnScreen.y * factor, width: cropOnScreen.width * factor, height: cropOnScreen.height * factor }))
   }
   function clearStrokes() {
-    const before = strokes
-    setStrokes([])
-    onNotify({ text: '已清除选区', actionLabel: '撤销', onAction: () => setStrokes(before) })
+    const before: EditMarks = { imageId, strokes, sides }
+    mark({ strokes: [] })
+    onNotify({ text: '已清除选区', actionLabel: '撤销', onAction: () => setKept((current) => restoreStrokes(current, before)) })
   }
   function submit() {
     const text = prompt.trim()
@@ -184,11 +193,6 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
     else if (tool === 'extend') onSubmit({ tool, prompt: text, sides })
     else if (tool === 'angle') onSubmit({ tool, ...angle })
   }
-  // 窗口矮时结果在下面，有了新动静就滚到眼前，客户不会以为没反应又点一次。
-  const news = outputs.map(({ id, status }) => `${id} ${status}`).join()
-  useEffect(() => {
-    if (news) side.current?.querySelector('.canvas-edit-result')?.scrollIntoView({ block: 'nearest' })
-  }, [news])
   const waiting = outputs.filter(({ status }) => status === 'running' || status === 'queued').length
   const incomplete = (tool === 'mask' && (strokes.length === 0 || !prompt.trim())) || (tool === 'background' && !prompt.trim() && !backgroundId) || (tool === 'extend' && sides.length === 0)
 
@@ -201,7 +205,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
     panel = (
       <div className="canvas-card canvas-edit-panel">
         {cropped
-          ? <div className="canvas-cropped"><Icon name="circle-check" size={18} /><b>已裁剪为 {Math.round(cropped.width)} × {Math.round(cropped.height)}</b><Button onClick={() => setCropped(undefined)}>重新裁剪</Button></div>
+          ? <div className="canvas-cropped"><Icon name="circle-check" size={18} /><b>已裁剪为 {image.width} × {image.height}</b><Button onClick={onRecrop}>重新裁剪</Button></div>
           : (
             <>
               <div className="canvas-crop-ratios" role="radiogroup" aria-label="裁剪比例">
@@ -209,7 +213,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
                   <button key={item.id} type="button" role="radio" aria-checked={item.id === ratioId} onClick={() => { setRatioId(item.id); keepCrop(fitCrop(cropOnScreen, item.value, size)) }}><b>{item.label}</b><small>{item.detail}</small></button>
                 ))}
               </div>
-              <Button variant="primary" className="canvas-crop-button" onClick={applyCrop}>裁剪</Button>
+              <Button variant="primary" className="canvas-crop-button" disabled={cropping} onClick={() => once(applyCrop)}>{cropping ? '正在裁剪' : '裁剪'}</Button>
             </>
           )}
       </div>
@@ -257,19 +261,19 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
       </PageHeader>
       <div className="canvas-edit">
         <div className="canvas-stage" ref={stage}>
-          {masking && <MaskToolbar compact={compact} tool={maskTool} brushSize={brushSize} hasStrokes={strokes.length > 0} onToolChange={setMaskTool} onBrushSizeChange={setBrushSize} onUndo={() => setStrokes(strokes.slice(0, -1))} onClear={clearStrokes} />}
+          {masking && <MaskToolbar compact={compact} tool={maskTool} brushSize={brushSize} hasStrokes={strokes.length > 0} onToolChange={setMaskTool} onBrushSizeChange={setBrushSize} onUndo={() => mark({ strokes: strokes.slice(0, -1) })} onClear={clearStrokes} />}
           <div className={classNames('canvas-edited', masking && (compact ? 'masking compact' : 'masking'), tool === 'crop' && !cropped && 'cropping')} style={size}>
-            <img src={image.url} alt="正在修改的图片" draggable={false} style={{ left: -shown.x * scale, top: -shown.y * scale, width: image.width * scale, height: image.height * scale }} />
-            {masking && <MaskSurface size={size} strokes={strokes} tool={maskTool} brushSize={brushSize} onStroke={(stroke) => setStrokes([...strokes, stroke])} />}
-            {tool === 'background' && !cropped && (
+            <img src={image.url} alt="正在修改的图片" draggable={false} style={{ left: 0, top: 0, ...size }} />
+            {masking && <MaskSurface key={imageId} size={size} strokes={strokes} tool={maskTool} brushSize={brushSize} onStroke={(stroke) => mark({ strokes: [...strokes, stroke] })} />}
+            {tool === 'background' && (
               <div className="canvas-backgrounds" role="radiogroup" aria-label="新背景">
                 {backgrounds.map((background) => <button key={background.id} type="button" role="radio" aria-checked={background.id === backgroundId} aria-label={background.label} title="使用此背景" onClick={() => setBackgroundId(background.id === backgroundId ? undefined : background.id)}><img src={background.url} alt="" /></button>)}
               </div>
             )}
             {tool === 'extend' && (['left', 'right'] as const).map((side) => (
-              <button key={side} type="button" className={`canvas-extend ${side}`} aria-pressed={sides.includes(side)} aria-label={side === 'left' ? '向左延伸' : '向右延伸'} onClick={() => setSides(sides.includes(side) ? sides.filter((item) => item !== side) : [...sides, side])}><Icon name={sides.includes(side) ? 'check' : 'plus'} size={24} /></button>
+              <button key={side} type="button" className={`canvas-extend ${side}`} aria-pressed={sides.includes(side)} aria-label={side === 'left' ? '向左延伸' : '向右延伸'} onClick={() => mark({ sides: sides.includes(side) ? sides.filter((item) => item !== side) : [...sides, side] })}><Icon name={sides.includes(side) ? 'check' : 'plus'} size={24} /></button>
             ))}
-            {tool === 'crop' && !cropped && <CropFrame box={cropOnScreen} factor={factor} ratio={ratio} size={size} onChange={keepCrop} />}
+            {tool === 'crop' && !cropped && <CropFrame key={imageId} box={cropOnScreen} factor={factor} ratio={ratio} size={size} onChange={keepCrop} />}
           </div>
         </div>
         <div className="canvas-versions">
@@ -285,7 +289,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
             {panel}
             {waiting > 0 && <div className="canvas-card canvas-edit-result" role="status"><span className="canvas-spin"><Icon name="loader-circle" size={18} /></span><b>正在生成，还有 {waiting} 张</b><Button small onClick={onStop}>停止</Button></div>}
             {outputs.map((output) => {
-              const problem = describeProblem(output, { blocked: options.block !== undefined, onRetry: () => onRetry(output.id), onEditPrompt: () => side.current?.querySelector('textarea')?.focus(), onRecharge: options.onRecharge, onCheck: () => onCheck(output.id) })
+              const problem = describeProblem(output, { blocked: options.block !== undefined, onRetry: () => onRetry(output.id), ...(describing ? { onEditPrompt: () => side.current?.querySelector('textarea')?.focus() } : { editLabel: '更换图片', onEditPrompt: onPickImage }), onRecharge: options.onRecharge, onCheck: () => onCheck(output.id) })
               return problem && <div key={output.id} className="canvas-card canvas-edit-result" role="status"><Icon name={problem.icon} size={20} /><span><b>{problem.title}</b><small>{problem.detail}</small></span><ProblemButton problem={problem} blocked={options.block !== undefined} /></div>
             })}
           </ScrollArea>

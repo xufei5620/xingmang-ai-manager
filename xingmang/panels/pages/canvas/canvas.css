@@ -321,6 +321,8 @@
 .canvas-kit-result > .canvas-output { height: 100%; border-radius: 18px; box-shadow: 0 0 0 1px #14284a1a, 0 10px 26px #12294d1f; }
 .canvas-kit-result .canvas-picture-actions { left: 11px; right: 11px; bottom: 11px; height: 52px; }
 .canvas-kit-label { position: absolute; left: 11px; top: 11px; background: #fffffff0; color: #16243d; border-radius: 9px; font-size: 13px; font-weight: 600; padding: 4px 11px; }
+.canvas-kit-earlier { position: absolute; right: 11px; top: 11px; display: flex; align-items: center; gap: 8px; background: #fffffff0; color: #16243d; border-radius: 9px; font-size: 13px; padding: 4px 11px; }
+.canvas-kit-earlier > button { color: #2560b8; font-weight: 600; }
 .canvas-kit-slot { border-radius: 18px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--ink-3); box-shadow: inset 0 0 0 1.5px var(--line-2); }
 .canvas-kit-slot b { color: var(--ink); margin-top: 6px; }
 .canvas-kit-slot .xm-button { color: var(--ink); margin-top: 8px; }
@@ -331,8 +333,6 @@
 .canvas-compare { position: relative; height: min(592px, max(260px, 100cqb - 190px)); border-radius: 20px; overflow: hidden; box-shadow: 0 0 0 1px #14284a1a, 0 12px 34px #12294d24; }
 .canvas-compare > img, .canvas-compare .before { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .canvas-compare .before > img { width: 100%; height: 100%; object-fit: cover; }
-/* 还没放大时，先示意一下差别 */
-.canvas-compare .preview > img { position: absolute; left: -14px; top: -14px; width: calc(100% + 28px); height: calc(100% + 28px); max-width: none; filter: blur(5px); }
 .canvas-compare > span { position: absolute; top: 16px; background: #fffffff0; color: #16243d; border-radius: 10px; font-size: 13px; font-weight: 600; padding: 6px 13px; }
 .canvas-compare .before-label { left: 16px; }
 .canvas-compare .after-label { right: 16px; }
@@ -341,6 +341,7 @@
 .canvas-compare > input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; }
 .canvas-compare:has(input:focus-visible) .handle span { outline: 2px solid #4a86d8; }
 .canvas-upscale-options { margin-top: 18px; height: 74px; padding: 0 18px 0 20px; display: flex; align-items: center; gap: 16px; }
+.canvas-upscale-size { font-size: 14px; color: var(--ink-3); }
 .canvas-recent-pictures { margin-top: 18px; display: flex; gap: 12px; }
 .canvas-recent-pictures button { width: 176px; border-radius: 14px; box-shadow: 0 0 0 1px #14284a1a; }
 .canvas-recent-pictures button[aria-pressed='true'] { box-shadow: 0 0 0 2.5px #4a86d8; }

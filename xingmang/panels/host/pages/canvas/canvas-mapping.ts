@@ -200,15 +200,21 @@ export function resolveChoice(providers: readonly GenerationProvider[], task: 'i
   }
 }
 
-/** 在本机改出来的一版（裁剪、抠图）。 */
-export interface LocalVersion {
+export interface PictureSize {
+  readonly width: number
+  readonly height: number
+}
+
+/** 在本机改出来的一版。 */
+export interface LocalVersion extends PictureSize {
   readonly fromId: string
   readonly assetId: string
   readonly createdAt: string
+  readonly tool: 'crop' | 'cutout'
 }
 
 /** 从一张图改出来的都算它的几个版本，改出来的再改也算。新的在前，原图在最后。 */
-export function listVersions(rootId: string, turns: readonly CanvasTurn[], local: readonly LocalVersion[]): { readonly assetId: string; readonly createdAt?: string }[] {
+export function listVersions(rootId: string, turns: readonly CanvasTurn[], local: readonly Pick<LocalVersion, 'fromId' | 'assetId' | 'createdAt'>[]): { readonly assetId: string; readonly createdAt?: string }[] {
   const made = [
     ...turns.flatMap(({ referenceAssetIds: [fromId], outputs, createdAt }) => outputs.flatMap(({ assetId }) => fromId !== undefined && assetId !== undefined ? [{ fromId, assetId, createdAt }] : [])),
     ...local,
@@ -257,9 +263,15 @@ export function latestKitOutputs(turns: readonly CanvasTurn[], productId: string
   return latest
 }
 
-export function toKitItems(outputs: ReadonlyMap<CanvasKitItemId, CanvasOutput>, picture: PictureUrl): KitItem[] {
+export function toKitItems(turns: readonly CanvasTurn[], productId: string | undefined, picture: PictureUrl): KitItem[] {
+  const latest = latestKitOutputs(turns, productId)
+  const made = turns.filter(({ referenceAssetIds }) => referenceAssetIds[0] === productId).flatMap(({ outputs }) => outputs)
   return kitItemIds.map((id) => {
-    const output = outputs.get(id)
-    return { id, ...(output ? { output: toGenerationOutput(output, picture, 'preview') } : {}) }
+    const output = latest.get(id)
+    // 问过客户、又做了一张以后，之前那张可能也扣过费，不能因为有了新的就再也查不到。
+    const earlier = made.filter((item) => item.kitItem === id && item !== output && (item.status === 'unconfirmed' || item.status === 'unsaved'))
+    return {
+      id, ...(output ? { output: toGenerationOutput(output, picture, 'preview') } : {}), ...(earlier.length > 0 ? { earlierIds: earlier.map(({ outputId }) => outputId) } : {}),
+    }
   })
 }

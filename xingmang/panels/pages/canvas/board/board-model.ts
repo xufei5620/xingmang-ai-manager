@@ -340,7 +340,9 @@ function pictureHeight(ratio: string | undefined): number {
 /** 点了“生成”、添加规划、从素材拿过来，都用它摆，不压在已有的内容上。 */
 export function placePictures(document: BoardDocument, { pictures, targetId, fromIds = [], center }: PicturePlacement, createId: () => string): BoardDocument {
   const target = document.nodes.find(({ id }) => id === targetId)
-  const blank = target?.kind === 'image' && target.assetId === undefined && target.previewUrl === undefined && target.state !== 'running'
+  const empty = target?.kind === 'image' && target.assetId === undefined && target.previewUrl === undefined
+  // 没查清的那一格可能已经扣过费，还等着客户点「查询结果」。盖掉就再也查不到了，新的放旁边。
+  const blank = empty && target.state !== 'running' && target.state !== 'unconfirmed'
   const [first, ...others] = pictures
   if (!first) return document
   let { nodes } = document
@@ -349,7 +351,8 @@ export function placePictures(document: BoardDocument, { pictures, targetId, fro
     nodes = nodes.map((node) => node === target ? { ...node, state, operationId, assetId, previewUrl, charge: undefined } : node)
   }
   const added = blank ? others : pictures
-  const sources = blank ? document.edges.filter(({ to }) => to === target.id).map(({ from }) => from) : target ? [target.id, ...fromIds] : fromIds
+  // 空格子里没有图可以参考，新的几格跟它连着同样的来源。
+  const sources = empty ? document.edges.filter(({ to }) => to === target.id).map(({ from }) => from) : target ? [target.id, ...fromIds] : fromIds
   const columns = Math.ceil(Math.sqrt(added.length))
   const height = Math.max(0, ...added.map(({ ratio }) => pictureHeight(ratio))) + titleHeight
   const width = columns * (pictureWidth + pictureGap) - pictureGap

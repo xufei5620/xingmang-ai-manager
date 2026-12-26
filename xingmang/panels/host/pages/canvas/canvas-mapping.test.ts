@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CanvasGenerationOptions, CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
 import { startHistory } from '../../../pages/canvas/board/board-history'
 import {
-  createBoardPainter, describeDay, latestKitOutputs, listVersions, pendingEdits, resolveChoice, settleSelections, toCanvasEntries, toClassicBoards, toGenerationOutput, toGenerationTurns, toNodeResult,
+  createBoardPainter, describeDay, latestKitOutputs, listVersions, pendingEdits, resolveChoice, settleSelections, toCanvasEntries, toClassicBoards, toGenerationOutput, toGenerationTurns, toKitItems, toNodeResult,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
@@ -93,6 +93,14 @@ describe('canvas mapping', () => {
     const kit = (id: string, product: string, output: Partial<CanvasOutput>) => turn(id, { place: 'kit', referenceAssetIds: [product], outputs: [{ outputId: id, status: 'done', kitItem: 'main', ...output }] })
     const latest = latestKitOutputs([kit('t1', 'cup', {}), kit('t2', 'cup', { status: 'running' }), kit('t3', 'shoe', {})], 'cup')
     expect([...latest.values()].map(({ outputId }) => outputId)).toEqual(['t2'])
+  })
+
+  it('keeps an earlier kit picture that is still unclear within reach under the newer one', () => {
+    const kit = (id: string, status: CanvasOutput['status'], product = 'cup') => turn(id, { place: 'kit', referenceAssetIds: [product], outputs: [{ outputId: id, status, kitItem: 'main' }] })
+    const [main, poster] = toKitItems([kit('t1', 'unconfirmed'), kit('t2', 'failed'), kit('t3', 'unsaved'), kit('t4', 'unconfirmed', 'shoe'), kit('t5', 'done')], 'cup', () => undefined)
+    expect(main).toMatchObject({ id: 'main', output: { id: 't5', status: 'done' }, earlierIds: ['t1', 't3'] })
+    expect(poster).toEqual({ id: 'poster' })
+    expect(toKitItems([kit('t1', 'unconfirmed')], 'cup', () => undefined)[0]).toEqual({ id: 'main', output: { id: 't1', status: 'unconfirmed' } })
   })
 
   it('hands the board the very same nodes until something about them changes', () => {

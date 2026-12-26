@@ -10,8 +10,8 @@ type UpscaleFactor = '2' | '4'
 
 interface UpscalePageProps {
   image: EditableImage | undefined
-  /** 放大好的那一张；没有时右边用原图。 */
-  enlargedUrl?: string
+  /** 放大好的那一张，宽高是真做出来的。没有时只放原图，不拿原图冒充放大后的样子。 */
+  enlarged?: Omit<EditableImage, 'id'>
   recent: ReadonlyArray<{ id: string; url: string }>
   running?: boolean
   /** 上一次没放大成，主程序写好的原因。 */
@@ -21,7 +21,7 @@ interface UpscalePageProps {
   onUpscale(factor: 2 | 4): void
 }
 
-export function UpscalePage({ image, enlargedUrl, recent, running, problem, onPickImage, onChoose, onUpscale }: UpscalePageProps) {
+export function UpscalePage({ image, enlarged, recent, running, problem, onPickImage, onChoose, onUpscale }: UpscalePageProps) {
   const [factor, setFactor] = useState<UpscaleFactor>('4')
   const [split, setSplit] = useState(50)
   if (!image) {
@@ -32,7 +32,8 @@ export function UpscalePage({ image, enlargedUrl, recent, running, problem, onPi
       </div>
     )
   }
-  const scale = Number(factor)
+  const width = image.width * Number(factor)
+  const height = image.height * Number(factor)
   return (
     <div className="canvas-section">
       <PageHeader title="高清放大">
@@ -41,17 +42,22 @@ export function UpscalePage({ image, enlargedUrl, recent, running, problem, onPi
       <div className="canvas-scroll">
         <ScrollArea>
           <div className="canvas-upscale">
-            <div className="canvas-compare">
-              <img src={enlargedUrl ?? image.url} alt="放大后" />
-              <div className={enlargedUrl ? 'before' : 'before preview'} style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}><img src={image.url} alt="放大前" /></div>
-              <span className="before-label">放大前，{image.width} × {image.height}</span>
-              <span className="after-label">放大后，{image.width * scale} × {image.height * scale}</span>
-              <div className="handle" style={{ left: `${split}%` }}><span><Icon name="unfold-horizontal" size={20} /></span></div>
-              <input type="range" min={4} max={96} value={split} aria-label="拖动对比" onChange={(event) => setSplit(Number(event.target.value))} />
-            </div>
+            {enlarged
+              ? (
+                <div className="canvas-compare">
+                  <img src={enlarged.url} alt="放大后" />
+                  <div className="before" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}><img src={image.url} alt="放大前" /></div>
+                  <span className="before-label">放大前，{image.width} × {image.height}</span>
+                  <span className="after-label">放大后，{enlarged.width} × {enlarged.height}</span>
+                  <div className="handle" style={{ left: `${split}%` }}><span><Icon name="unfold-horizontal" size={20} /></span></div>
+                  <input type="range" min={4} max={96} value={split} aria-label="拖动对比" onChange={(event) => setSplit(Number(event.target.value))} />
+                </div>
+              )
+              : <div className="canvas-compare"><img src={image.url} alt="要放大的图片" /><span className="before-label">原图，{image.width} × {image.height}</span></div>}
             <div className="canvas-card canvas-upscale-options">
               <b>放大倍数</b>
               <Segmented<UpscaleFactor> label="放大倍数" options={[{ value: '2', label: '2 倍' }, { value: '4', label: '4 倍' }]} value={factor} onChange={setFactor} />
+              {(enlarged?.width !== width || enlarged.height !== height) && <span className="canvas-upscale-size">放大后会变成 {width} × {height}</span>}
               <span className="xm-spacer" />
               <Button onClick={onPickImage}><Icon name="image-plus" size={16} />更换图片</Button>
             </div>

@@ -171,6 +171,8 @@ export type KitItemId = 'main' | 'poster' | 'banner' | 'detail'
 export interface KitItem {
   id: KitItemId
   output?: GenerationOutput
+  /** 这一种更早做过、到现在还没拿到的。新的一张盖在上面以后，也要能接着查。 */
+  earlierIds?: ReadonlyArray<string>
 }
 
 export interface CanvasAsset {

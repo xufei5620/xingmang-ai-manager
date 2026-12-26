@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   canvasExtraScreens, canvasScreens, idleAssistant, sampleAssets, sampleAssistant, sampleBackgrounds, sampleBoard, sampleBoards, sampleEditable, sampleFeatured, sampleImageProviders, sampleKit, sampleKitItems, samplePrompts,
   sampleSelections, sampleTemplates, sampleTurns, sampleUpscale, sampleUpscaleRecent, sampleVersions, sampleVideoProviders, sampleVideoTurns, sampleWideImage, withPlannedNodes, type CanvasScreen,
@@ -13,7 +13,7 @@ import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from '../
 import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
 import { UnresolvedDialog } from '../../pages/canvas/UnresolvedDialog'
 import { UpscalePage } from '../../pages/canvas/UpscalePage'
-import type { AssistantState, CanvasFeatures, CanvasSection, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
+import type { AssistantState, CanvasFeatures, CanvasSection, CropBox, EditableImage, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
 const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
@@ -27,6 +27,17 @@ function openBoard(id: string | undefined, planned?: CanvasScreen['planned']): {
 function extraScreen(): CanvasScreen | undefined {
   const name = new URLSearchParams(window.location.search).get('canvas')
   return name === null ? undefined : canvasExtraScreens[name]
+}
+
+/** 真的裁一张出来，跟装好的软件里一样是新的一版。 */
+async function cropSample({ url, width: across }: EditableImage, { x, y, width, height }: CropBox): Promise<EditableImage> {
+  const source = new Image()
+  source.src = url
+  await source.decode()
+  const canvas = Object.assign(document.createElement('canvas'), { width: Math.round(width), height: Math.round(height) })
+  const scale = source.naturalWidth / across
+  canvas.getContext('2d')?.drawImage(source, x * scale, y * scale, width * scale, height * scale, 0, 0, canvas.width, canvas.height)
+  return { id: 'cropped', url: canvas.toDataURL(), width: canvas.width, height: canvas.height }
 }
 
 /** 点着看用的：生成、存盘都是假的，只在这个窗口里记着。 */
@@ -46,7 +57,9 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
   const [editTool, setEditTool] = useState<EditTool>()
   const [assets, setAssets] = useState(screen.pagedAssets ? sampleAssets.slice(0, 5) : sampleAssets)
   const [assetId, setAssetId] = useState(screen.assetId)
-  const [kitItems, setKitItems] = useState(sampleKitItems)
+  const [kitItems, setKitItems] = useState(() => screen.kitEarlier ? sampleKitItems.map((item) => item.id === 'banner' ? { ...item, earlierIds: ['kit-banner-old'] } : item) : sampleKitItems)
+  const [cropped, setCropped] = useState<EditableImage>()
+  const [versionId, setVersionId] = useState('current')
   const [prompts, setPrompts] = useState(samplePrompts)
 
   const features: CanvasFeatures = { ...everything, ...screen.features }
@@ -61,6 +74,13 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     setAssistant(idleAssistant)
     setSection('board')
   }
+  const sampleImage = screen.edit?.wide && !editTool ? sampleWideImage : sampleEditable
+  const version = sampleVersions.find(({ id }) => id === versionId)
+  const editing = cropped ?? (version && versionId !== 'current' ? { ...sampleImage, id: versionId, url: version.url } : sampleImage)
+  const startCrop = screen.edit?.cropped ? screen.edit.crop : undefined
+  useEffect(() => {
+    if (startCrop) void cropSample(sampleEditable, startCrop).then(setCropped)
+  }, [startCrop])
   function editImage(tool: EditTool = 'mask') {
     setEditTool(tool)
     setSection('edit')
@@ -102,6 +122,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
       <CanvasBoard
         key={boardId ?? 'new'}
         features={features}
+        platform={context.platform}
         name={entry?.name ?? '新画布'}
         history={board.history}
         onHistoryChange={setHistory}
@@ -172,9 +193,10 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
       <EditImagePage
         features={features}
         key={editTool}
-        image={screen.edit?.wide && !editTool ? sampleWideImage : sampleEditable}
+        image={editing}
+        cropped={cropped !== undefined}
         versions={sampleVersions}
-        currentVersionId="current"
+        currentVersionId={versionId}
         backgrounds={sampleBackgrounds}
         options={options}
         start={editTool ? { tool: editTool } : screen.edit}
@@ -184,9 +206,13 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         onRetry={notYet}
         onCheck={notYet}
         onSubmit={submitted}
-        onCrop={() => {}}
+        onCrop={(box) => void cropSample(editing, box).then((image) => {
+          setCropped(image)
+          notify({ text: '已裁剪', actionLabel: '撤销', onAction: () => setCropped(undefined) })
+        })}
+        onRecrop={() => setCropped(undefined)}
         onUndo={notYet}
-        onOpenVersion={notYet}
+        onOpenVersion={(id) => { setCropped(undefined); setVersionId(id) }}
         onAddToBoard={() => showBoard('perfume')}
         onDownload={notYet}
         onNotify={notify}
@@ -206,7 +232,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         onCheck={notYet}
       />
     ),
-    upscale: () => <UpscalePage image={sampleUpscale} recent={sampleUpscaleRecent} onPickImage={notYet} onChoose={notYet} onUpscale={notYet} />,
+    upscale: () => <UpscalePage image={sampleUpscale} enlarged={screen.upscaled ? { url: sampleUpscale.url, width: sampleUpscale.width * 4, height: sampleUpscale.height * 4 } : undefined} recent={sampleUpscaleRecent} onPickImage={notYet} onChoose={notYet} onUpscale={notYet} />,
     assets: () => (
       <AssetsPage
         kinds={(['image', 'video', 'audio', 'text'] as const).filter((kind) => kind !== 'video' || features.video)}

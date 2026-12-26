@@ -263,6 +263,35 @@ export default function register({ check, open }) {
     assert.equal(await page.getByRole('button', { name: '未能保存，点此重试' }).count(), 1)
   })
 
+  check('a selection or a crop frame never moves on to another picture, and cropping can be taken back', async (page) => {
+    await open('应用2_修改图片1_圈选', '.canvas-edit')
+    const drawn = page.locator('.canvas-mask')
+    assert.match(await drawn.getAttribute('aria-label'), /已画/)
+    await page.locator('.canvas-versions button').nth(1).click()
+    assert.doesNotMatch(await drawn.getAttribute('aria-label'), /已画/)
+    await page.locator('.canvas-versions button').nth(0).click()
+    assert.doesNotMatch(await drawn.getAttribute('aria-label'), /已画/)
+
+    await open('应用2_修改图片2_裁剪', '.canvas-crop')
+    const size = await page.locator('.canvas-crop > span').textContent()
+    await page.getByRole('button', { name: '裁剪', exact: true }).click()
+    await page.locator('.canvas-cropped', { hasText: size }).waitFor()
+    assert.equal(await page.locator('.canvas-crop').count(), 0)
+    await page.locator('.xm-toast', { hasText: '已裁剪' }).getByRole('button', { name: '撤销' }).click()
+    await page.locator('.canvas-crop').waitFor()
+    assert.equal(await page.locator('.canvas-cropped').count(), 0)
+  })
+
+  check('the enlarge page compares only after the picture is really enlarged', async (page) => {
+    await open('应用2_高清放大', '.canvas-upscale')
+    assert.equal(await page.getByRole('slider', { name: '拖动对比' }).count(), 0)
+    await page.getByRole('radio', { name: '2 倍' }).click()
+    assert.match(await page.locator('.canvas-upscale-options').innerText(), /1400 × 934/)
+    await openExtra(page, 'upscaled', '.canvas-upscale')
+    await page.getByRole('radio', { name: '2 倍' }).click()
+    assert.match(await page.locator('.canvas-compare .after-label').innerText(), /2800 × 1868/)
+  })
+
   check('canvas asks before paying again when the last result is still unclear, and imports old canvases once', async (page) => {
     await openExtra(page, 'unresolved', '.canvas-unresolved')
     assert.equal(await page.evaluate(() => document.activeElement.textContent), '先不生成')
