@@ -9,7 +9,7 @@ import { redactChatContentText } from '../events'
 import { createClaudeHistorySource, type ClaudeHistoryOptions } from './claude'
 import { createCodexHistorySource, type CodexHistoryOptions } from './codex'
 import { createDeepSeekHistorySource, type DeepSeekHistoryOptions } from './deepseek'
-import { historyReadFailed, throwIfAborted } from './history-files'
+import { historyReadFailed } from './history-files'
 import {
   NATIVE_CHAT_HISTORY_PROVIDER_IDS,
   type HistoryMessageRecord,
@@ -102,8 +102,8 @@ export function createNativeChatHistoryReader(options: NativeChatHistoryReaderOp
       return end >= limit
     }
     const transcript = await source({ nativeSessionId, projectFolder, signal, isEnough })
-    // Whoever asked may have left while the record was read, or read again.
-    throwIfAborted(signal)
+    // 等文件写稳、解压都要一会儿，这中间客户可能已经切走，甚至换了账号：读完了也不能再交出去。
+    if (signal?.aborted) throw historyReadFailed('history read aborted')
     if (transcript.messages.length === 0) throw historyReadFailed('record holds no messages')
     return cutPage(transcript, beforeMessageId, limit)
   }

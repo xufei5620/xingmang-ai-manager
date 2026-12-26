@@ -43,6 +43,8 @@ const TURNS_PER_PAGE = 5
 const MAX_TURN_PAGES = 2_000
 const DEFAULT_TIMEOUT_MS = 30_000
 const STOP_GRACE_MS = 1_000
+// 拒绝一步时附的原因由 codex/adapter.ts 当成一句话送进去，Codex 记成了客户说的。
+const DENIAL_NOTE_RE = /^（刚才那一步没有同意。原因：[\s\S]*）$/
 
 export interface CodexHistoryOptions {
   readonly env?: NodeJS.ProcessEnv
@@ -238,7 +240,8 @@ export function readCodexTurn(raw: unknown, scope: HistoryPathScope): { messages
   const startedAt = secondsToIso(raw.startedAt, UNKNOWN_TIME)
   const turn = createHistoryTurn(text(raw.id), scope)
   let recognized = true
-  for (const item of raw.items) {
+  for (const [index, item] of raw.items.entries()) {
+    if (index > 0 && isRecord(item) && item.type === 'userMessage' && DENIAL_NOTE_RE.test(readUserInput(item, '').text.trim())) continue
     if (!addCodexItem(turn, item, startedAt)) recognized = false
   }
   return { messages: turn.finish(codexTurnEnd(raw), secondsToIso(raw.completedAt, startedAt)), recognized }
@@ -344,31 +347,39 @@ export function createCodexHistorySource(options: CodexHistoryOptions): NativeCh
         throw new Error('history reads never reach an upstream')
       },
     })
+    function stopEarly(): void {
+      void client.stop().catch(() => undefined)
+    }
     const client = new CodexAppServerClient({
-      spawn: () => spawnCodexAppServer({
-        env: buildCodexLaunchEnv({
-          baseEnv: home.codexEnv,
-          codexHome: home.codexHome,
-          loopbackToken: gateway.token,
-          platform,
-          trustedOnly: windowsExecutionMode === 'trusted-only',
-        }),
-        resolveCommand: async () => command,
-        platform,
-        // 不从项目文件夹里起：那样 Codex 会去读项目自带的设置。
-        cwd: home.codexHome,
-        spawnProcess: options.spawnProcess,
-        resolveWindowsSystemExecutable: options.resolveWindowsSystemExecutable,
-        prefixArgs: [
-          ...buildCodexLaunchPrefixArgs({
-            baseUrl: gateway.baseUrl,
-            modelProviderName: detectCodexModelProviderFromConfig(home.codexHome),
+      spawn: async () => {
+        const child = await spawnCodexAppServer({
+          env: buildCodexLaunchEnv({
+            baseEnv: home.codexEnv,
+            codexHome: home.codexHome,
+            loopbackToken: gateway.token,
+            platform,
+            trustedOnly: windowsExecutionMode === 'trusted-only',
           }),
-          // 只读记录用不上插件；开着的话一启动就去连插件市场，还会在客户的目录里写下载缓存。
-          '-c', 'features.plugins=false',
-        ],
-        detachedProcessGroup: platform !== 'win32',
-      }),
+          resolveCommand: async () => command,
+          platform,
+          // 不从项目文件夹里起：那样 Codex 会去读项目自带的设置。
+          cwd: home.codexHome,
+          spawnProcess: options.spawnProcess,
+          resolveWindowsSystemExecutable: options.resolveWindowsSystemExecutable,
+          prefixArgs: [
+            ...buildCodexLaunchPrefixArgs({
+              baseUrl: gateway.baseUrl,
+              modelProviderName: detectCodexModelProviderFromConfig(home.codexHome),
+            }),
+            // 只读记录用不上插件；开着的话一启动就去连插件市场，还会在客户的目录里写下载缓存。
+            '-c', 'features.plugins=false',
+          ],
+          detachedProcessGroup: platform !== 'win32',
+        })
+        // 正在起的那一下切走了，这时还没有进程可关，等它起来马上补关。
+        if (input.signal?.aborted) setImmediate(stopEarly)
+        return child
+      },
       clientVersion: '1.0.0',
       clientInfo: { name: 'xingmang_native_chat', title: '星芒原生对话', version: '1.0.0' },
       requestTimeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -377,7 +388,6 @@ export function createCodexHistorySource(options: CodexHistoryOptions): NativeCh
       log: () => undefined,
     })
     // 启动那一步自己不认取消：客户已经切走了，就直接把它关掉，不等它起完。
-    const stopEarly = () => void client.stop().catch(() => undefined)
     input.signal?.addEventListener('abort', stopEarly, { once: true })
     try {
       await client.start({
