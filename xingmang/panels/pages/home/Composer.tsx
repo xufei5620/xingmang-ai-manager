@@ -1,4 +1,5 @@
 import { useRef, useState, type KeyboardEvent, type RefObject } from 'react'
+import type { OpenFeatures } from '../../app/features'
 import { classNames } from '../../ui/class-names'
 import { ContextRing } from '../../ui/ContextRing'
 import { IconButton } from '../../ui/controls'
@@ -25,6 +26,8 @@ export interface ComposerActions extends AddMenuActions {
 }
 
 export interface ComposerProps extends ComposerActions, AddMenuOptions {
+  /** 技能、电脑操控、灵感、语音输入和多 AI 分工，没在里面的不显示。只管入口：已经选上的照样显示，因为它会发出去。 */
+  openFeatures: OpenFeatures
   /** 首页的雪要落在输入框上沿，得知道它在哪。 */
   containerRef?: RefObject<HTMLDivElement | null>
   text: string
@@ -61,7 +64,7 @@ export function Composer(props: ComposerProps) {
   const anchor = useRef<HTMLButtonElement>(null)
   const provider = props.providers.find(({ id }) => id === props.providerId)
   const { model, efforts, effort, permission } = provider ? resolveComposer(provider, props.selection) : nothingResolved
-  const { voice } = props
+  const { openFeatures, voice } = props
   const chips = buildComposerChips({ ...props, planMode: Boolean(props.selection.planMode) })
   const sendBlock = findSendBlock(provider, props.selection, props.attachments)
   const ready = props.text.trim().length > 0 && sendBlock === undefined
@@ -157,7 +160,7 @@ export function Composer(props: ComposerProps) {
         </span>
         {voice.status === 'listening'
           ? <Listening elapsedSeconds={voice.elapsedSeconds} onFinish={props.onVoiceFinish} />
-          : <IconButton {...trigger('voice')} icon="mic" iconSize={19} label="语音输入" onClick={voice.status === 'ready' ? props.onVoiceStart : trigger('voice').onClick} />}
+          : openFeatures.has('voice') && <IconButton {...trigger('voice')} icon="mic" iconSize={19} label="语音输入" onClick={voice.status === 'ready' ? props.onVoiceStart : trigger('voice').onClick} />}
         <button type="button" className="composer-send" title={sendBlock ?? '开始'} aria-label="开始" disabled={!ready} onClick={props.onSend}><Icon name="arrow-up" size={20} /></button>
       </div>
       {menu && (
@@ -167,7 +170,7 @@ export function Composer(props: ComposerProps) {
               <ProviderMenu
                 providers={props.providers}
                 selectedId={provider?.id}
-                teamwork={{ enabled: props.teamworkEnabled, onChange: props.onTeamworkChange }}
+                teamwork={openFeatures.has('teamwork') ? { enabled: props.teamworkEnabled, onChange: props.onTeamworkChange } : undefined}
                 onSelect={(id) => act(() => props.onProviderChange(id))}
               />
             )}
@@ -177,6 +180,7 @@ export function Composer(props: ComposerProps) {
             {menu === 'context' && <ContextMenu contextThousands={model?.contextThousands} usedPercent={props.selection.usedPercent} onCompact={() => act(props.onCompact)} />}
             {menu === 'add' && (
               <AddMenu
+                openFeatures={openFeatures}
                 acceptsImages={model?.acceptsImages ?? true}
                 modelName={model?.name ?? ''}
                 folders={props.folders}
