@@ -166,7 +166,7 @@ import {
   buildMacosInstallLocationNotice, buildMacosMoveFailureNotice, inspectMacosInstallLocation,
   moveMacosAppToApplications, type MacosInstallLocationChoice, type MacosInstallLocationNotice,
 } from './macos-install-location'
-import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
+import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, resolveRelaySite, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
 import { createManualRedirectFetch } from './manual-redirect-fetch'
 import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
@@ -201,6 +201,7 @@ import {
 } from './manual-uninstall-visual-fixture'
 import {
   isAllowedAppNavigationUrl,
+  resolveAllowedExternalUrl,
   resolvePackagedApplicationFile,
   resolveTrustedMainWindow,
   type ApplicationUrlPolicy,
@@ -3333,6 +3334,44 @@ if (!hasSingleInstanceLock) {
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
       relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      account: {
+        realmAccounts: accounts,
+        credentialsStore: (siteId) => ensureBusiness(siteId).accountCredentialStore,
+        supportsRememberLogin: () => credentialPersistence === 'durable',
+        // 跟经典界面的「退出登录」（ipc/handlers/account.ts）停的是同一批。
+        stopAccountWork: () => {
+          const business = currentBusiness()
+          videoStudioRequests.cancelPending()
+          business.chatService.cancelAll()
+          business.imageService.cancelAll()
+          business.videoService.cancelAll()
+          paymentWindow.destroy()
+        },
+        clearSkillSecrets: () => clearXingmangAiSkillSecrets(os.homedir()).then(() => undefined, (error) => {
+          runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败')
+        }),
+      },
+      readThemeChoice: () => {
+        const preference = new PlatformSettingsStore(platformPreferencesPath, systemService.readStoredConfig().theme).read().themePreference
+        return preference === 'system' ? 'auto' : preference
+      },
+      saveThemeChoice: async (choice) => {
+        const themePreference = choice === 'auto' ? 'system' : choice
+        await new PlatformSettingsStore(platformPreferencesPath, systemService.readStoredConfig().theme).update({ themePreference })
+        // 颜色真的变了，installPlatformAppearanceObserver 会把新的一套发给界面和窗口按钮。
+        nativeTheme.themeSource = themePreference
+      },
+      openLink: async (target) => {
+        const site = resolveRelaySite(accounts.getSiteId())
+        const url = resolveAllowedExternalUrl({
+          'account-website': site.websiteUrl,
+          terms: userAgreementUrl,
+          privacy: privacyPolicyUrl,
+          support: accounts.getSiteId() === 'solov' ? supportServiceUrl : sub2ApiSupportServiceUrl,
+        }[target], externalUrlAllowlist)
+        if (!url) throw new Error('网址不在允许打开的范围里')
+        await shell.openExternal(url)
+      },
       // 1.0 各领域都从这一份里拿东西，加领域不用再改这里（docs/1.0/17-add-a-domain.md）。
       domains: {
         userDataDirectory: managerDataDirectory,

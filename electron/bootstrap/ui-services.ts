@@ -18,11 +18,14 @@ import type {
   UiDomainError,
   UiPlatformId,
   UiResult,
+  UiThemeChoice,
+  UiWindowLinkTarget,
   UiWindowActivity,
   UiWindowEvent,
   UiWindowService,
   UiWindowState,
 } from '../ui-bridge/contract'
+import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 import { createUiDomainsHost } from './ui-domains/host'
 import type { UiDomainActiveWork, UiDomainHostParts } from './ui-domains/types'
 import { clearUiTrialPreference, readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
@@ -81,6 +84,16 @@ export type UiBillingClient = BillingAdapterOptions['client'] & {
 
 export type UiAccountBalanceSnapshot = Parameters<NonNullable<BillingAdapterOptions['onBalanceRead']>>[1]
 
+/** 原生对话服务里宿主要叫的那几样（native-chat/service.ts）。 */
+export interface UiChatHost {
+  readonly service: ChatDomainService
+  getActiveTurnCount(): number
+  /** 停掉在回复的，等它们停稳。停着的时候所有请求都拒绝，直到 accountSwitched。 */
+  quiesce(): Promise<void>
+  accountSwitched(): Promise<void>
+  dispose(): Promise<void>
+}
+
 export interface UiServicesHostOptions {
   readonly uiShell: UiShellSelection
   readonly userDataDirectory: string
@@ -100,6 +113,13 @@ export interface UiServicesHostOptions {
   readonly onAccountBalance: (balance: UiAccountBalanceSnapshot) => void
   readonly onRendererActivity: (activity: UiWindowActivity) => void
   readonly relaunchApp: () => Promise<boolean>
+  /** 不给就照旧回「暂时不可用」。 */
+  readonly account?: UiAccountHostOptions
+  readonly createChat?: () => UiChatHost
+  readonly readThemeChoice?: () => UiThemeChoice
+  readonly saveThemeChoice?: (choice: UiThemeChoice) => Promise<void>
+  /** 网址由主进程自己定，过外链白名单再打开；打不开就抛。 */
+  readonly openLink?: (target: UiWindowLinkTarget) => Promise<void>
   readonly billingAdapterFactory?: (options: BillingAdapterOptions) => ReturnType<typeof createBillingAdapter>
   readonly registerBridge?: typeof registerUiBridgeHandlers
   /** 各领域公用的环境（ui-domains/types.ts）。不给就一个领域都不接。 */
@@ -115,7 +135,7 @@ export interface UiServicesHost {
   onOnline(): void
   onAccountUsageChanged(event: { readonly scope: string }): void
   onQuiesceBeforePaymentSuspend(): void
-  /** 换账号前等各领域停下，最多 10 秒。 */
+  /** 换账号前等对话和各领域停下；各领域最多 10 秒。 */
   domainsQuiesced(): Promise<void>
   onAccountChanged(): void
   onTransitionSettledBeforePaymentResume(): void
@@ -274,7 +294,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     await writeUiTrialPreference(options.userDataDirectory, previous)
   }
 
-  async function switchTrialUi(): Promise<boolean> {
+  // 重开之前会问「还在回复」，框开着时再点托盘那一行，跟着头一次走。各写各的，
+  // 后一次读到的「旧选择」就是头一次刚写进去的新选择，点了「等待完成」也还原不回去。
+  let switchingTrialUi: Promise<boolean> | null = null
+  function switchTrialUi(): Promise<boolean> {
+    switchingTrialUi ??= runTrialUiSwitch().finally(() => { switchingTrialUi = null })
+    return switchingTrialUi
+  }
+
+  async function runTrialUiSwitch(): Promise<boolean> {
     if (!uiShell.trayUiSwitch) return false
     const previous = readUiTrialPreferenceSync(options.userDataDirectory)
     await writeUiTrialPreference(options.userDataDirectory, uiShell.trayUiSwitch.targetUi)
@@ -336,6 +364,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
         ? (target as UiWindowTarget).isMaximized()
         : false,
       theme: currentTheme,
+      themeChoice: options.readThemeChoice?.() ?? currentTheme,
     }
   }
 
@@ -403,6 +432,28 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       ;(target as UiWindowTarget).close()
       return { ok: true, data: { closed: true } }
     },
+    async setThemeChoice({ choice }) {
+      if (disposed || !options.saveThemeChoice) return unavailableWindowResult('外观设置暂时无法保存')
+      try {
+        await options.saveThemeChoice(choice)
+      } catch (error) {
+        options.runtimeLog.exception('window', 'ui-bridge.theme.save-failed', error)
+        return unavailableWindowResult('外观设置未能保存，请重试')
+      }
+      // 从深色换成「跟随系统」、系统也正好是深色时，实际颜色没变，系统不会通知，这里自己报一次。
+      emitWindowState()
+      return { ok: true, data: { saved: true } }
+    },
+    async openLink({ target }) {
+      if (disposed || !options.openLink) return unavailableWindowResult('网页暂时无法打开')
+      try {
+        await options.openLink(target)
+      } catch (error) {
+        options.runtimeLog.exception('window', 'ui-bridge.link.open-failed', error, { target })
+        return unavailableWindowResult('网页未能打开，请检查默认浏览器')
+      }
+      return { ok: true, data: { opened: true } }
+    },
     async reportReady(activity) {
       const target = options.mainWindow()
       if (disposed || !isWindowTarget(target)) return unavailableWindowResult('主窗口当前不可用')
@@ -418,6 +469,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
   }
 
+  const account = options.account ? createUiAccountHost(options.account) : null
+  const chat = options.createChat?.() ?? null
+
   const registerBridge = options.registerBridge ?? registerUiBridgeHandlers
   const unregisterBridge = registerBridge({
     mainWindow: options.mainWindow,
@@ -427,9 +481,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     accountWork: options.accountWork,
     accountSessionReady: options.accountSessionReady,
     getSessionRevision: () => options.accountClient.getSessionRevision?.() ?? 0,
-    account: createUnsupportedAccountService(),
+    account: account?.service ?? createUnsupportedAccountService(),
     billing: billingAdapter.service,
-    chat: createUnsupportedChatService(),
+    chat: chat?.service ?? createUnsupportedChatService(),
     windowService,
   })
 
@@ -446,9 +500,45 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   // 账单宿主接入要求 1：启动恢复完成后同步一次前后台状态并开启余额刷新节拍。
   void options.accountSessionReady.then(() => {
     if (disposed) return
+    // 没有保存过账号、或者恢复时登录已失效，账号服务不一定再报变化；补一次，界面才不会停在「正在恢复」。
+    account?.onSessionChanged()
     billingAdapter.setForeground(computeForeground())
     billingAdapter.startBalanceRefresh()
   })
+
+  // 换账号时先 quiesce，换完、没换成都要叫一次 accountSwitched 放开。登录过期不走那一段，
+  // 只报账号变化，所以也看一眼当前是谁：站、人、登录代次有一样变了就叫。静默续期代次不变，不会打断回复。
+  let chatPaused = false
+  let chatOwner = readChatOwner()
+  let chatStopped: Promise<void> = Promise.resolve()
+
+  function readChatOwner(): string {
+    const state = options.accountClient.getSessionState()
+    return JSON.stringify([
+      options.accountClient.getActiveSiteId?.() ?? null,
+      state.authenticated ? state.account?.userId ?? null : null,
+      options.accountClient.getSessionRevision?.() ?? 0,
+    ])
+  }
+
+  function settleChat(): void {
+    if (!chat) return
+    const owner = readChatOwner()
+    if (!chatPaused && owner === chatOwner) return
+    chatPaused = false
+    chatOwner = owner
+    void chat.accountSwitched().catch((error) => {
+      options.runtimeLog.exception('ipc', 'ui-chat.account-switched.failed', error)
+    })
+  }
+
+  function pauseChat(): void {
+    if (!chat) return
+    chatPaused = true
+    chatStopped = chat.quiesce().catch((error) => {
+      options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
+    })
+  }
 
   function attachWindow(window: BrowserWindow | UiWindowTarget): void {
     if (disposed) return
@@ -512,19 +602,33 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     onQuiesceBeforePaymentSuspend() {
       if (disposed) return
       billingAdapter.suspendPayment()
+      pauseChat()
       domains?.beginQuiesce()
     },
-    domainsQuiesced: () => domains?.quiesced() ?? Promise.resolve(),
-    activeWork: () => domains?.activeWork() ?? [],
-    prepareToQuit: () => domains?.prepareToQuit() ?? Promise.resolve(),
+    async domainsQuiesced() {
+      await Promise.all([chatStopped, domains?.quiesced()])
+    },
+    activeWork() {
+      const replying = chat?.getActiveTurnCount() ?? 0
+      return [...(replying > 0 ? [{ label: '对话', count: replying }] : []), ...(domains?.activeWork() ?? [])]
+    },
+    async prepareToQuit() {
+      if (!disposed) pauseChat()
+      await Promise.all([chatStopped, domains?.prepareToQuit()])
+    },
     onAccountChanged() {
       if (disposed) return
+      // 界面先知道是谁，后面余额、对话、各领域的消息才对得上。
+      account?.onSessionChanged()
       billingAdapter.onSessionChanged()
+      if (!chatPaused) settleChat()
       domains?.onAccountChanged()
     },
     onTransitionSettledBeforePaymentResume() {
       if (disposed) return
+      account?.onSessionChanged()
       billingAdapter.resumePayment()
+      settleChat()
       domains?.onTransitionSettled()
     },
     onPaymentTerminal(event) {
@@ -543,6 +647,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       domains?.dispose()
       detachWindowListeners?.()
       windowListeners.clear()
+      account?.dispose()
+      void chat?.dispose().catch(() => undefined)
       billingAdapter.dispose()
     },
   }

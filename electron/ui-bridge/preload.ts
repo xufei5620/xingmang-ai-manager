@@ -81,6 +81,8 @@ const uiBridgeInvokeChannels = {
   windowMinimize: 'xingmang-ui:window.minimize',
   windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
   windowClose: 'xingmang-ui:window.close',
+  windowSetThemeChoice: 'xingmang-ui:window.setThemeChoice',
+  windowOpenLink: 'xingmang-ui:window.openLink',
   windowReportReady: 'xingmang-ui:window.reportReady',
 } as const
 
@@ -261,6 +263,8 @@ const api: XingmangUiApi = {
     minimize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowMinimize),
     toggleMaximize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowToggleMaximize),
     close: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowClose),
+    setThemeChoice: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowSetThemeChoice, input),
+    openLink: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowOpenLink, input),
     reportReady: (activity) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowReportReady, activity),
     subscribe: (listener) => subscribeDomainEvent<UiWindowEvent>(uiBridgeEventChannels.windowEvent, listener),
   },

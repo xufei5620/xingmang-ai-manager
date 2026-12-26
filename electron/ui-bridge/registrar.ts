@@ -2,8 +2,10 @@ import { ipcMain as electronIpcMain, type BrowserWindow, type IpcMainInvokeEvent
 import { staleAccountMessage, type AccountWorkGate } from '../account-work-gate'
 import { isRecord } from '../input-guards'
 import { createTrustedIpcRegistrar, type TrustedIpcRegistrar } from '../ipc/trusted-handler'
+import { classifyNetworkFailure } from '../network-failure'
 import { NewApiSessionChangedError } from '../new-api-client'
 import { RealmAccountError } from '../realm-account'
+import { requestDiagnosticsOf } from '../request-diagnostics'
 import type { RuntimeLogStore } from '../runtime-log'
 import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
 import type { UiBridgeChannelPolicy } from './policy'
@@ -144,12 +146,24 @@ export function createUiBridgeRegistrar<Channel extends string>(
         ...summary,
       })
     },
-    onFailure: (channel, _policy, _args, error, startedAt) => {
+    onFailure: (channel, policy, _args, error, startedAt) => {
       const durationMs = Date.now() - startedAt
-      const mapped = mapFailure(channel, error)
-      options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', {
+      const errorCode = mapFailure(channel, error).error.code
+      // 带密码、对话正文的通道，错误里可能有客户写的内容，只记错误码；其余跟经典界面一样把原因记下来，
+      // 网址、密钥、路径由 runtimeLog 统一脱敏。
+      if (policy.log === 'secret') {
+        options.runtimeLog.log('error', 'ipc', channel, '1.0 通道调用异常', { durationMs, errorCode })
+        return
+      }
+      const reason = error instanceof Error ? error.message : String(error)
+      const networkFailure = classifyNetworkFailure(error)
+      const request = requestDiagnosticsOf(error)
+      options.runtimeLog.log('error', 'ipc', channel, `1.0 通道调用异常：${reason || '未知错误'}`, {
         durationMs,
-        errorCode: mapped.error.code,
+        errorCode,
+        error,
+        ...(networkFailure ? { networkFailure } : {}),
+        ...(request ? { request } : {}),
       })
     },
     mapError: (channel, _policy, _args, error) => mapFailure(channel, error),

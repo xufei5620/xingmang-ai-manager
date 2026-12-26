@@ -11,7 +11,14 @@ export interface UiWindowState {
   readonly platform: UiPlatformId
   readonly maximized: boolean
   readonly theme: 'light' | 'dark'
+  /** 客户选的外观；theme 是现在实际显示的那一种。 */
+  readonly themeChoice: UiThemeChoice
 }
+
+export type UiThemeChoice = 'light' | 'dark' | 'auto'
+
+/** 只说要开哪一个，网址由主进程定。 */
+export type UiWindowLinkTarget = 'account-website' | 'terms' | 'privacy' | 'support'
 
 export type UiWindowEvent =
   | {
@@ -29,6 +36,8 @@ export interface UiWindowService {
   minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
   toggleMaximize(): Promise<UiResult<{ readonly maximized: boolean }, 'UNAVAILABLE'>>
   close(): Promise<UiResult<{ readonly closed: true }, 'UNAVAILABLE'>>
+  setThemeChoice(input: { readonly choice: UiThemeChoice }): Promise<UiResult<{ readonly saved: true }, 'UNAVAILABLE'>>
+  openLink(input: { readonly target: UiWindowLinkTarget }): Promise<UiResult<{ readonly opened: true }, 'UNAVAILABLE'>>
   reportReady(activity: UiWindowActivity): Promise<UiResult<{ readonly recorded: true }, 'UNAVAILABLE' | 'INVALID_INPUT'>>
   subscribe(listener: (event: UiWindowEvent) => void): UiUnsubscribe
 }

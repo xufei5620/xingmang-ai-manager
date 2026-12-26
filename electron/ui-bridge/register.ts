@@ -160,6 +160,8 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.windowMinimize, () => windowService.minimize())
   handle(uiBridgeInvokeChannels.windowToggleMaximize, () => windowService.toggleMaximize())
   handle(uiBridgeInvokeChannels.windowClose, () => windowService.close())
+  handle(uiBridgeInvokeChannels.windowSetThemeChoice, (input: Parameters<UiWindowService['setThemeChoice']>[0]) => windowService.setThemeChoice(input))
+  handle(uiBridgeInvokeChannels.windowOpenLink, (input: Parameters<UiWindowService['openLink']>[0]) => windowService.openLink(input))
   handle(uiBridgeInvokeChannels.windowReportReady, (input: Parameters<UiWindowService['reportReady']>[0]) => windowService.reportReady(input))
 
   const unsubscribes = [
