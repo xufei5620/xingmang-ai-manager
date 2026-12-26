@@ -175,10 +175,8 @@ function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<Cha
       hasProgress: marked.hasProgress ?? findLast(messages, ({ hasProgress }) => hasProgress !== undefined)?.hasProgress ?? true,
     }
   }
-  // 中间说完的一句不算做完：说完以后又去干活、停在半路的，仍要写已停止、给继续。
-  const last = messages.at(-1)
-  const answered = last?.role === 'assistant' && last.status === 'completed'
-  if (!fallback?.lastStopReason || answered) return undefined
+  // 对话上这一份在下一轮开始时就清掉，有它就是这一轮停在半路。前面有没有说完的话都不影响。
+  if (!fallback?.lastStopReason) return undefined
   return { byCustomer: fallback.lastStopReason === 'user-stopped', reason: fallback.lastStopReason, hasProgress: fallback.lastStopHasProgress ?? true }
 }
 

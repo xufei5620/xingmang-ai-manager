@@ -3276,6 +3276,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         ...entry.detail,
         runState: 'running',
         activeTurnId: turnId,
+        // 停下的原因只属于上一轮，开始新一轮就清掉。
+        lastStopReason: null,
         modelId: modelCheck.modelId,
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,

@@ -14,7 +14,7 @@ import { writeLateAnswer, type QuestionResponse } from './question-draft'
 import type { QuestionLogEntry } from './question-log'
 import { QuestionCard } from './QuestionCard'
 import type { NoticeActionId } from './stop-notice'
-import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './Transcript'
+import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './TranscriptView'
 import { groupTurns } from './transcript'
 import { useTranscriptScroll } from './use-transcript-scroll'
 

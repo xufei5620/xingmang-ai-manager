@@ -121,7 +121,13 @@ describe('stopped turns', () => {
     expect(turn.process).toEqual([])
   })
 
-  it('ignores an old stop reason once the answer is complete', () => {
-    expect(build([message({ content: '好了' })], false, { lastStopReason: 'user-stopped' }).stop).toBeUndefined()
+  it('trusts the stop kept on the conversation even when the last sentence was finished', () => {
+    const turn = build([step('read-file'), message({ content: '先看一下文件' })], false, { lastStopReason: 'user-stopped', lastStopHasProgress: true })
+    expect(turn.stop).toMatchObject({ byCustomer: true, hasProgress: true })
+    expect(turn.process).toEqual([])
+  })
+
+  it('shows no stop once the conversation has cleared it', () => {
+    expect(build([message({ content: '好了' })], false, { lastStopReason: null }).stop).toBeUndefined()
   })
 })
