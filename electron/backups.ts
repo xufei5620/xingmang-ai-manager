@@ -12,6 +12,7 @@ import { noteToolConfigWrite } from './config-read-cache'
 import { resolveRelocatedPath } from './relocated-folders'
 import { assertNoReparseComponents, ensureSafeDataDirectory, renameWithTransientRetrySync } from './safe-local-data'
 import { measureDirectoryBytes } from './storage-usage'
+import { removeTreeSync } from './remove-tree'
 
 export type ConfigBackupReason = 'manual' | 'pre-save' | 'pre-restore'
 
@@ -181,7 +182,7 @@ const MAX_MANIFEST_BYTES = 1024 * 1024
 const MAX_BACKUP_FILE_BYTES = 2 * 1024 * 1024
 const MAX_BACKUP_ENTRIES = 2_000
 // 低于 MAX_BACKUP_ENTRIES，保证目录不会增长到 list() 永久不可用。
-const MAX_RETAINED_BACKUPS = 200
+export const MAX_RETAINED_BACKUPS = 200
 const STALE_TEMPORARY_PATTERN = /^\..*\.tmp$/
 const BACKUP_REASONS: readonly ConfigBackupReason[] = ['manual', 'pre-save', 'pre-restore']
 const MAX_ACCOUNT_ID_LENGTH = 256
@@ -340,7 +341,8 @@ function removeIfPresent(filePath: string, recursiveDirectory = false): void {
     if (stats.isDirectory() && !stats.isSymbolicLink() && !recursiveDirectory) {
       throw new Error(`拒绝将备份文件清理扩大为目录删除：${filePath}`)
     }
-    fs.rmSync(filePath, { recursive: recursiveDirectory, force: false })
+    if (recursiveDirectory) removeTreeSync(filePath)
+    else fs.rmSync(filePath, { force: false })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
@@ -803,6 +805,11 @@ export class ConfigBackupStore {
     return manifestFingerprint(backup.manifest)
   }
 
+  /** 这个工具有没有写过配置。没有的话备份出来是空的。 */
+  hasConfig(provider: ProviderId): boolean {
+    return inspectProviderConfig(provider, this.providerRoots).files.some((file) => fs.existsSync(file.path))
+  }
+
   create(
     provider: ProviderId,
     reason: ConfigBackupReason = 'manual',
@@ -919,7 +926,7 @@ export class ConfigBackupStore {
 
   delete(id: string): void {
     const directory = validateBackupDirectory(this.userDataDirectory, id)
-    fs.rmSync(directory, { recursive: true, force: false })
+    removeTreeSync(directory)
   }
 
   /** 所有备份放在哪个文件夹里；「星芒占用空间」量这一行的大小用，只读。 */
@@ -957,7 +964,7 @@ export class ConfigBackupStore {
         const stalePath = path.join(root, entry.name)
         try {
           if (fs.lstatSync(stalePath).isSymbolicLink()) continue
-          fs.rmSync(stalePath, { recursive: true, force: true })
+          removeTreeSync(stalePath)
         } catch {
           // 单条清理失败（如并发竞态 ENOENT）不能中止其余清理。
         }
@@ -970,7 +977,7 @@ export class ConfigBackupStore {
         // keepId 正在被 restore 读取：校验通过不等于文件还在，删掉它会让恢复中途 ENOENT 且数据丢失。
         if (name === keepId) continue
         try {
-          fs.rmSync(path.join(root, name), { recursive: true, force: false })
+          removeTreeSync(path.join(root, name))
         } catch {
           // 单条清理失败（如并发竞态 ENOENT）不能中止其余清理。
         }

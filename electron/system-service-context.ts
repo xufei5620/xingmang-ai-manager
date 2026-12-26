@@ -4,6 +4,7 @@
 // 都拿这一份，不再各自去翻 serviceOptions，簇与簇之间也不互相 import。
 //
 // 这里只 import system-service.ts 的类型：值要是也从那边拿，两个文件就互相 require 了。
+import { runtimeRestartState } from './runtime-restart-state'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -77,6 +78,7 @@ import { launchCliPowerShell } from './windows-elevation'
 import { readWindowsLivePath } from './windows-live-path'
 import { resolveWindowsMachinePaths } from './windows-machine-paths'
 import { inspectWindowsExecutableMachine } from './windows-processor'
+import { createWorkbenchCliPathReader } from './workbench-cli-paths'
 
 /** 刚跑完的一轮扫描在这么久以内可以直接复用（见 createScanCoalescer）。 */
 export const scanReuseMs = 15_000
@@ -174,7 +176,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   }
   function providerRelaySite(provider: ProviderId, current: NativeConfigInspection, removal = false): RelaySite {
     const selected = activeRelaySite()
-    // 星芒账号接了工具线路以后一直是定下来的，「还没定、认得出的旧地址原样留着」只剩历史账号会走（xm 三线路 5.1.0）。
+    // 任一站点还在自动选线时，保留工具已经在用的同站地址。
     if (!removal && relayRouting.selection(selected.id) !== undefined) return selected
     return relaySiteForProviderBaseUrl(selected.id, provider, current.actualBaseUrl) ?? selected
   }
@@ -190,7 +192,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   const launchLinuxTerminalForService = serviceOptions.launchLinuxTerminal ?? launchLinuxTerminal
   const launchCliPowerShellForService = serviceOptions.launchCliPowerShell ?? launchCliPowerShell
   const launchMacosTerminalForService = serviceOptions.launchMacosTerminal ?? launchMacosTerminal
-  const resolveCliInstallationForService = serviceOptions.resolveCliInstallation ?? resolveCliInstallation
+  const resolveInstallation = serviceOptions.resolveCliInstallation ?? resolveCliInstallation
   const findExecutableForService = serviceOptions.findExecutable ?? findExecutable
   const executeCommand = serviceOptions.runCommand ?? runCommand
   const detectMacosCodexApp = serviceOptions.macosCodexAppDetector ?? inspectMacosCodexApp
@@ -199,10 +201,16 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   const inspectWindowsRestartRequiredForService = serviceOptions.inspectWindowsRestartRequired ?? inspectWindowsRestartRequired
   // macOS 上不跑 Windows 那套 winget / MSI：把官方压缩包解进本软件自己的文件夹（第十六批 2）。
   // Linux 同理（linux-node-runtime.ts，Linux 版拆分 ②）；两边的版本和校验值都钉在软件里（S02）。
-  const installNodeRuntimeForService = serviceOptions.installNodeRuntime
+  const runNodeRuntimeInstall = serviceOptions.installNodeRuntime
     ?? (platform === 'darwin'
       ? installDarwinNodeRuntime
       : platform === 'win32' ? installNodeRuntimeLts : installLinuxNodeRuntime)
+  // 首页点的、装工具时顺手补装的，都从这里过：装完要重启电脑的，在这一处记下（runtime-restart-state.ts）。
+  const installNodeRuntimeForService = async (request: Parameters<typeof installNodeRuntimeLts>[0]) => {
+    const result = await runNodeRuntimeInstall(request)
+    if (result.systemRestartRequired) runtimeRestartState.mark()
+    return result
+  }
   const installGitRuntimeForService = serviceOptions.installGitRuntime ?? installGitForWindows
   const installMacGitRuntimeWith = serviceOptions.installMacGitRuntime ?? installMacGitRuntime
   // 安装下载曾经完全无视机器上的代理：产物下载走 Node 自带网络栈、npm 子进程
@@ -243,6 +251,20 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   // 布尔：两个工具同时装时，先装完的那个不能把后一个的官方优先撤掉。
   let acceleratedDownloads = 0
   const resolveWindowsMachinePathsForService = serviceOptions.resolveWindowsMachinePaths ?? resolveWindowsMachinePaths
+  const readWorkbenchPaths = createWorkbenchCliPathReader(platform, providerRoots.userHome, async () =>
+    (serviceOptions.readWindowsLivePath ?? readWindowsLivePath)(resolveWindowsMachinePathsForService().system32, process.env))
+  const resolveCliInstallationForService: typeof resolveCliInstallation = async (provider, options) => {
+    if (!options?.readOnly) return resolveInstallation(provider, options)
+    // Codex 的环境在启动时已固定。只把后来刷新的搜索目录交给这次文件检查，不改变启动或提权环境。
+    const { directories, complete } = await readWorkbenchPaths()
+    const env = options.env ?? process.env
+    const original = env.PATH ?? env.Path ?? env.path ?? ''
+    const installation = await resolveInstallation(provider, {
+      ...options, env: { ...env, PATH: [original, ...directories].join(path.delimiter) },
+    })
+    if (!installation && !complete) throw new Error('无法确认命令行工具是否已安装。')
+    return installation
+  }
   const installing = new Set<ProviderId>()
   // 互不相干的装、卸、打开同时做（resolveInstallationQueueClaims）：装着 Codex 桌面端也能打开、装别的工具。
   const installationQueue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
@@ -443,7 +465,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   // 让用户在自己开的 PowerShell / cmd 里直接敲工具名就能用：删掉 npm 写的 .ps1
   // 启动文件（默认执行策略下它会报「禁止运行脚本」），装完时再确认工具目录在
   // 当前用户的 PATH 里。两步都只动当前用户自己的东西，不改执行策略、不提权；
-  // 失败只记日志，不影响安装结果。
+  // 普通安装失败只记日志。工作台改当前用户 PATH 失败时，原生 Grok 交由安装事务回滚。
   const cliTerminalAccess = createCliTerminalAccess({
     platform,
     executionMode: windowsExecutionMode,

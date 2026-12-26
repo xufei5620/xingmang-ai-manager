@@ -512,6 +512,7 @@ export function buildWhitelistedAdapterEvent(
         ...(raw.server !== undefined ? { server: redactText(raw.server) } : {}),
         ...(args !== undefined ? { arguments: args.value } : {}),
         ...(args?.truncated ? { detailsTruncated: true } : {}),
+        ...(Number.isSafeInteger(raw.subagentNumber) && Number(raw.subagentNumber) > 0 ? { subagentNumber: Number(raw.subagentNumber) } : {}),
         allowedDecisions: filtered.length > 0 ? filtered : ['deny'],
       }
     }
@@ -530,6 +531,7 @@ export function buildWhitelistedAdapterEvent(
         type: 'turn-completed',
         turnId: raw.turnId,
         ...(raw.text !== undefined ? { text: redactFinishedText(raw.text, secrets) } : {}),
+        ...(raw.lastMessageOnly === true ? { lastMessageOnly: true } : {}),
         ...(usage !== undefined ? { usage } : {}),
         ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
       }

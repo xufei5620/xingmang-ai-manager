@@ -277,6 +277,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   let explicitLogoutDepth = 0
   let authOperationDepth = 0
   let customerAuthActions = 0
+  /** 最近一次要验证码的登录，是不是用找回密码换出来的那串临时密码。验证码过期清掉以后还要用它说明情况。 */
+  let lastChallengeIsReset = false
   let heldReset: HeldResetCredential | null = null
   let credentialOperationRunning = false
   const profileByOwner = new Map<string, CachedProfile>()
@@ -712,6 +714,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     const currentState = readSessionFlags(realmAccounts.client.getSessionState())
     const baselineOwner = currentState.authenticated && currentState.account ? { siteId: activeSiteId(), userId: currentState.account.userId } : null
     const canStageCredential = rememberLogin === true && rememberLoginSupported(currentState.sessionOnly)
+    lastChallengeIsReset = pendingReset !== null || isHeldResetPassword(siteId, credential)
     pendingTwoFactor = {
       siteId,
       uiSiteId: uiSite,
@@ -723,7 +726,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       pendingRememberLogin: rememberLogin,
       pendingCredential: canStageCredential ? credential : null,
       pendingReset,
-      usesHeldReset: pendingReset === null && isHeldResetPassword(siteId, credential),
+      usesHeldReset: pendingReset === null && lastChallengeIsReset,
     }
     const pendingView = toPendingView(pendingTwoFactor, now())
     if (!pendingView) {
@@ -760,12 +763,17 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     return heldReset !== null && heldReset.siteId === siteId && heldReset.password === password
   }
 
+  /** 客户找回到一半去登录别的账号，那个账号的原密码没动过，不能说它失效了。 */
+  function mustExplainHeldReset(): boolean {
+    return heldReset !== null && heldReset.siteId === activeSiteId() && lastChallengeIsReset
+  }
+
   /**
    * 重置链接已经用掉、新密码还没设上：原密码肯定不能用了，光说“请重新输入密码登录”会让客户拿着哪个都登不上。
    * 手里还有那串临时密码时，不管这一步因为什么停下，都说清楚现在是什么情况、接下来怎么办。
    */
   function explainHeldReset<T>(result: AccountResult<T>): AccountResult<T> {
-    if (result.ok || !heldReset || heldReset.siteId !== activeSiteId()) return result
+    if (result.ok || !mustExplainHeldReset()) return result
     return { ok: false, error: { ...result.error, customerMessage: temporaryPasswordSignedOutMessage } }
   }
 
@@ -1029,7 +1037,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       }
       return accountOk({
         cancelled: true,
-        ...(heldReset && heldReset.siteId === activeSiteId() ? { customerMessage: temporaryPasswordSignedOutMessage } : {}),
+        ...(mustExplainHeldReset() ? { customerMessage: temporaryPasswordSignedOutMessage } : {}),
       })
     } catch (cause) {
       return toAccountFailure(cause)
@@ -1038,7 +1046,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
 
   /**
    * 找回密码后新密码没设上、账号眼下只认那串临时密码时，让客户能把它拿走。由主进程直接写进剪贴板，
-   * 界面自始至终拿不到它；账号契约里没有这一项，宿主另接一条专用入口。
+   * 界面自始至终拿不到它。
    */
   async function copyResetTemporaryPassword(): Promise<AccountResult<{ readonly copied: true }>> {
     try {
@@ -1055,6 +1063,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   }
 
   const service = {
+    cancelTwoFactorLogin,
+    copyResetTemporaryPassword,
+
     async getCapabilities(): Promise<AccountResult<AccountCapabilitiesSnapshot>> {
       try {
         assertNotDisposed()
@@ -1882,6 +1893,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           assertNotDisposed()
           if (result.current && !isActiveOwner(owner.siteId, owner.userId)) {
             // 退出的就是本机，等于客户自己点了退出登录，不该再弹一句「登录已失效」。
+            clearPendingTwoFactor()
             heldReset = null
             expiredNotice = null
             lastAuthenticatedOwner = null
@@ -1923,8 +1935,6 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
 
   return {
     service,
-    cancelTwoFactorLogin,
-    copyResetTemporaryPassword,
     onSessionChanged,
     dispose,
   }

@@ -185,6 +185,46 @@ describe('git-runtime-install', () => {
     expect(events.every((event) => !/PowerShell|bash|PATH/.test(event.message))).toBe(true)
   })
 
+  it.each([
+    ['gate', '已停用'],
+    ['window', '窗口已关闭'],
+    ['tampering', '被修改'],
+    ['installed by the end of hashing', 'Git 安装状态已变化'],
+    ['replaced before dispatch', '被修改'],
+  ] as const)('rechecks permissions, the installer and the owner before running (%s)', async (change, expected) => {
+    const body = installerBytes(1)
+    const digest = createHash('sha256').update(body).digest('hex')
+    const fetch = vi.fn<typeof globalThis.fetch>(async input => streamResponse(body, String(input)))
+    const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-git-runtime-test-'))
+    temporaryDirectories.push(directory)
+    const deps = dependencies({ fetch, expectedSha256: () => digest, createTemporaryDirectory: async () => directory })
+    let closed = false
+    let installedElsewhere = false
+    const beforeNewInstall = vi.fn(async () => {
+      if (change === 'gate') throw new Error('已停用')
+      if (installedElsewhere) throw new Error('Git 安装状态已变化')
+      if (change === 'tampering') {
+        for (const file of fs.readdirSync(directory)) fs.truncateSync(path.join(directory, file), 1)
+      }
+    })
+    await expect(installGitRuntimeWith('x64', {
+      networkRegion: 'unknown', temporaryDirectoryMode: 'same-user', environment: userEnvironment,
+      beforeNewInstall,
+      onProgress: ({ phase }) => {
+        if (phase !== 'installing') return
+        if (change === 'window') closed = true
+        if (change === 'installed by the end of hashing') installedElsewhere = true
+        if (change === 'replaced before dispatch') {
+          for (const file of fs.readdirSync(directory)) fs.writeFileSync(path.join(directory, file), installerBytes(2))
+        }
+      },
+      assertCurrent: () => { if (closed) throw new Error('窗口已关闭') },
+    }, deps)).rejects.toThrow(expected)
+    expect(deps.runProcess).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fs.existsSync(directory)).toBe(false)
+  })
+
   it('hands off a rejected mirror to the official source once without deleting a preexisting target', async () => {
     const good = installerBytes(4)
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-git-runtime-test-'))

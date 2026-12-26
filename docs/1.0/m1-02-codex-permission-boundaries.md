@@ -23,6 +23,7 @@
   - **额外放行说明**：选「每次询问」时，因 `excludeTmpdirEnvVar: false` 与 `excludeSlashTmp: false`，系统的临时文件夹也能直接写；客户以前在 Codex 自己的客户端里点过「总是允许」的命令不会再问。
 - **为什么 `readScope` 诚实标为 `unconstrained-machine`**：
   - `on-request` + `workspace-write` 仅限制写目录范围与默认禁用出站联网；**在沙箱范围以内的只读命令和读取操作不会每次弹窗询问用户**，且部分平台/未开启强沙箱条件下仍可读取项目目录之外的其他文件。因此界面必须显示 `DEFAULT_UNCONSTRAINED_READ_WARNING`。
+  - Windows 上的沙箱约束较弱，不保证每次联网都先问。遥控、自动任务、分工、群聊用的“每次写文件都先问”在 Windows 上改用 `approvalPolicy: "untrusted"`，每条命令都先问。
 - **单次审批、反问客户与 fail-closed 防提权校验**：
   - `assessAppliedCodexPermission` 与 `electron/native-chat/guard.ts` 在 `thread/start`、`thread/resume` 与每次 `thread/settings/updated` 均执行严格 fail-closed 核验：缺字段、非对象、`approvalsReviewer !== 'user'`、`networkAccess !== false` 或越界 `writableRoots`（经 `realpathSync.native` / `\\?\` 剥离 / `/private` 规范化后不在项目目录内）一律判失配并强杀子进程（`forceKill(timeoutMs)` 限时必抛错，不吞错）。在 Windows 未启用系统沙箱时，真实 Codex 在 `thread/start` 可能收紧回报 `readOnly (networkAccess: false)`，因严格窄于 `workspaceWrite` 而放行。
   - `thread/resume` 与 `thread/start` 同步校验 `cwd` 与当前项目目录匹配；恢复时缺失或错目录立即拒收。

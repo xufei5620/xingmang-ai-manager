@@ -19,6 +19,10 @@ export interface GeneralPreferences {
 interface GeneralPageProps {
   platform: DesktopPlatform
   preferences: GeneralPreferences
+  /** 这台电脑上改不了的几项，不显示。 */
+  unavailable?: ReadonlyArray<string>
+  /** 登记了、系统还没放行这类要客户自己处理的。 */
+  launchNote?: string
   onChange(change: Partial<GeneralPreferences>): void
 }
 
@@ -37,12 +41,12 @@ export function backgroundLabel(platform: DesktopPlatform): string {
   return platform === 'macos' ? '收到菜单栏' : '最小化到托盘'
 }
 
-export function GeneralPage({ platform, preferences, onChange }: GeneralPageProps) {
+export function GeneralPage({ platform, preferences, unavailable = [], launchNote, onChange }: GeneralPageProps) {
   return (
     <SettingsPage section="general">
       <SettingsHeading>启动与关闭</SettingsHeading>
       <SettingsCard>
-        <SettingsRow title="开机自动启动"><Switch label="开机自动启动" checked={preferences.launchAtLogin} onChange={(launchAtLogin) => onChange({ launchAtLogin })} /></SettingsRow>
+        {!unavailable.includes('launchAtLogin') && <SettingsRow title="开机自动启动" description={launchNote}><Switch label="开机自动启动" checked={preferences.launchAtLogin} onChange={(launchAtLogin) => onChange({ launchAtLogin })} /></SettingsRow>}
         <SettingsRow title="关闭窗口时" className="wraps">
           <Segmented<CloseBehavior>
             label="关闭窗口时"
@@ -56,7 +60,7 @@ export function GeneralPage({ platform, preferences, onChange }: GeneralPageProp
       <SettingsHeading>通知</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="桌面通知"><Switch label="桌面通知" checked={preferences.desktopNotifications} onChange={(desktopNotifications) => onChange({ desktopNotifications })} /></SettingsRow>
-        {preferences.desktopNotifications && notificationRows.map(({ key, label }) => (
+        {preferences.desktopNotifications && notificationRows.filter(({ key }) => !unavailable.includes(key)).map(({ key, label }) => (
           <SettingsRow key={key} title={label}><Switch label={label} checked={preferences[key]} onChange={(checked) => onChange({ [key]: checked })} /></SettingsRow>
         ))}
       </SettingsCard>

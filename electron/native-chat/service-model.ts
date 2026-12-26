@@ -1,3 +1,4 @@
+import type { NativeChatAttachmentResolver } from './attachments'
 import type { NativeChatProviderAdapter } from './types'
 import type {
   ChatBillingSourceKind,
@@ -34,13 +35,22 @@ export interface IndexedConversation extends ServicePreferences {
   providerId: ServiceProviderId
   billingSourceKind: ChatBillingSourceKind
   title: string
+  /** Where the title comes from. Only a title nobody has chosen may be replaced by one made up from the first message. */
+  titleSource: 'default' | 'message' | 'customer'
+  pinned: boolean
+  /** The last thing said, shortened and without secrets, so that the list needs no history. */
+  preview: string | null
   projectLabel: string | null
   projectFolder: ChatProjectFolderRef
   projectPath: string
+  /** Tells the folder the customer chose from another one put in its place. Null for the default workspace. */
+  folderIdentity: string | null
   createdAt: string
   activeTurnId: string | null
   lastStopReason: ChatTurnStopReason | null
   lastStopHasProgress: boolean
+  /** Something of the last turn was handed to the site, so it may have been charged. */
+  lastStopRequestSent: boolean
   receipts: ChatSendReceipt[]
 }
 
@@ -53,6 +63,8 @@ export interface NativeChatIndex {
 export interface NativeChatIndexStore {
   read(lease: UiAccountLease): Promise<NativeChatIndex>
   update<T>(lease: UiAccountLease, change: (draft: NativeChatIndex) => T): Promise<T>
+  /** Only for records that cannot be read: puts them aside under another name. False if they can be read after all. */
+  reset(lease: UiAccountLease): Promise<boolean>
 }
 
 export interface NativeChatRuntime {
@@ -69,4 +81,8 @@ export type NativeChatRuntimeFactory = (input: {
   lease: UiAccountLease
   conversationId: string | null
   isCurrent: () => boolean
+  /** Ask before every single write, also where `ask` would let the tool write inside the project. */
+  askBeforeEveryWrite?: boolean
+  /** For images that the main process hands over together with this turn. */
+  resolveAttachment?: NativeChatAttachmentResolver
 }) => NativeChatRuntime

@@ -30,6 +30,7 @@ export interface WorkPreferences {
 }
 
 interface ConversationPageProps {
+  /** 没有能选的就不显示“新对话”这一段。 */
   providers: ReadonlyArray<ComposerProvider>
   /** 能当默认的几家，按这个先后显示。 */
   defaultCandidateIds: ReadonlyArray<string>
@@ -37,15 +38,18 @@ interface ConversationPageProps {
   selections: Readonly<Record<string, ComposerSelection>>
   /** 不给就不显示这一段。 */
   teamwork?: TeamworkPreferences
-  style: ConversationStyle
+  /** 不给就不显示这一段。 */
+  style?: ConversationStyle
   /** 单独设过的几家。 */
-  styleOverrides: Readonly<Record<string, ConversationStyle>>
+  styleOverrides?: Readonly<Record<string, ConversationStyle>>
   work: WorkPreferences
+  /** 这台电脑上改不了的几项，不显示。 */
+  unavailable?: ReadonlyArray<string>
   onDefaultProviderChange(id: string): void
   onSelectionChange(providerId: string, change: Partial<ComposerSelection>): void
-  onTeamworkChange(change: Partial<TeamworkPreferences>): void
-  onStyleChange(style: ConversationStyle): void
-  onStyleOverride(providerId: string, style: ConversationStyle): void
+  onTeamworkChange?(change: Partial<TeamworkPreferences>): void
+  onStyleChange?(style: ConversationStyle): void
+  onStyleOverride?(providerId: string, style: ConversationStyle): void
   onWorkChange(change: Partial<Pick<WorkPreferences, 'omitAiSignature' | 'autoUpdateTools'>>): void
   onPickFolder(): void
   /** 没存就关掉的自定义指令。放在外面，去看别的页再回来还在。 */
@@ -90,7 +94,7 @@ function StylePicture({ style }: { style: ConversationStyle }) {
 }
 
 export function ConversationPage(props: ConversationPageProps) {
-  const { providers, teamwork, style, styleOverrides, work } = props
+  const { providers, teamwork, style, styleOverrides = {}, work, unavailable = [] } = props
   const [menu, setMenu] = useState<{ providerId: string; kind: SelectionMenuKind } | null>(null)
   const [stylesOpen, setStylesOpen] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -113,39 +117,43 @@ export function ConversationPage(props: ConversationPageProps) {
 
   return (
     <SettingsPage section="conversation">
-      <SettingsHeading>新对话</SettingsHeading>
-      <SettingsCard>
-        <SettingsRow title="默认 AI" className="wraps">
-          <span className="xm-segmented" role="radiogroup" aria-label="默认 AI">
-            {props.defaultCandidateIds.flatMap((id) => providers.filter((provider) => provider.id === id)).map((provider) => (
-              <button key={provider.id} type="button" role="radio" aria-checked={provider.id === props.defaultProviderId} onClick={() => props.onDefaultProviderChange(provider.id)}>
-                <ProviderLogo name={provider.logo} size={16} />{provider.name}
-              </button>
-            ))}
-          </span>
-        </SettingsRow>
-        <div className="settings-row settings-defaults heading" aria-hidden="true"><span>默认配置</span><span>模型</span><span>思考强度</span><span>权限</span></div>
-        {providers.map((provider) => {
-          const { model, effort, efforts, permission } = resolveComposer(provider, props.selections[provider.id] ?? { usedPercent: null })
-          const isOpen = (kind: SelectionMenuKind) => menu?.providerId === provider.id && menu.kind === kind
-          return (
-            <div key={provider.id} className="settings-row settings-defaults" role="group" aria-label={provider.name}>
-              <ProviderName provider={provider} />
-              <SelectionButton kind="model" providerName={provider.name} value={model?.name ?? '未选择'} open={isOpen('model')} onOpen={openMenu(provider.id, 'model')} />
-              {efforts.length > 0
-                ? <SelectionButton kind="effort" providerName={provider.name} value={effort?.name ?? '默认'} open={isOpen('effort')} onOpen={openMenu(provider.id, 'effort')} />
-                : <span />}
-              <SelectionButton kind="permission" providerName={provider.name} value={permission?.name ?? '未选择'} risky={permission?.risky} open={isOpen('permission')} onOpen={openMenu(provider.id, 'permission')} />
-            </div>
-          )
-        })}
-      </SettingsCard>
+      {providers.length > 0 && (
+        <>
+          <SettingsHeading>新对话</SettingsHeading>
+          <SettingsCard>
+            <SettingsRow title="默认 AI" className="wraps">
+              <span className="xm-segmented" role="radiogroup" aria-label="默认 AI">
+                {props.defaultCandidateIds.flatMap((id) => providers.filter((provider) => provider.id === id)).map((provider) => (
+                  <button key={provider.id} type="button" role="radio" aria-checked={provider.id === props.defaultProviderId} onClick={() => props.onDefaultProviderChange(provider.id)}>
+                    <ProviderLogo name={provider.logo} size={16} />{provider.name}
+                  </button>
+                ))}
+              </span>
+            </SettingsRow>
+            <div className="settings-row settings-defaults heading" aria-hidden="true"><span>默认配置</span><span>模型</span><span>思考强度</span><span>权限</span></div>
+            {providers.map((provider) => {
+              const { model, effort, efforts, permission } = resolveComposer(provider, props.selections[provider.id] ?? { usedPercent: null })
+              const isOpen = (kind: SelectionMenuKind) => menu?.providerId === provider.id && menu.kind === kind
+              return (
+                <div key={provider.id} className="settings-row settings-defaults" role="group" aria-label={provider.name}>
+                  <ProviderName provider={provider} />
+                  <SelectionButton kind="model" providerName={provider.name} value={model?.name ?? '未选择'} open={isOpen('model')} onOpen={openMenu(provider.id, 'model')} />
+                  {efforts.length > 0
+                    ? <SelectionButton kind="effort" providerName={provider.name} value={effort?.name ?? '默认'} open={isOpen('effort')} onOpen={openMenu(provider.id, 'effort')} />
+                    : <span />}
+                  <SelectionButton kind="permission" providerName={provider.name} value={permission?.name ?? '未选择'} risky={permission?.risky} open={isOpen('permission')} onOpen={openMenu(provider.id, 'permission')} />
+                </div>
+              )
+            })}
+          </SettingsCard>
+        </>
+      )}
       {teamwork && (
         <>
           <SettingsHeading>多 AI 分工</SettingsHeading>
           <SettingsCard>
-            <SettingsRow title="自动分工" description="任务较复杂时，由主 AI 分配给其他 AI"><Switch label="自动分工" checked={teamwork.enabled} onChange={(enabled) => props.onTeamworkChange({ enabled })} /></SettingsRow>
-            <SettingsRow title="由另一个 AI 检查"><Switch label="由另一个 AI 检查" checked={teamwork.crossCheck} onChange={(crossCheck) => props.onTeamworkChange({ crossCheck })} /></SettingsRow>
+            <SettingsRow title="自动分工" description="任务较复杂时，由主 AI 分配给其他 AI"><Switch label="自动分工" checked={teamwork.enabled} onChange={(enabled) => props.onTeamworkChange?.({ enabled })} /></SettingsRow>
+            <SettingsRow title="由另一个 AI 检查"><Switch label="由另一个 AI 检查" checked={teamwork.crossCheck} onChange={(crossCheck) => props.onTeamworkChange?.({ crossCheck })} /></SettingsRow>
             <SettingsRow title="参与分工的 AI">
               <span className="settings-members">
                 {providers.map((provider) => {
@@ -159,7 +167,7 @@ export function ConversationPage(props: ConversationPageProps) {
                       aria-label={missing ? `${provider.name}，${provider.stateLabel}` : provider.name}
                       aria-pressed={joined}
                       disabled={missing}
-                      onClick={() => props.onTeamworkChange({ memberIds: joined ? teamwork.memberIds.filter((id) => id !== provider.id) : [...teamwork.memberIds, provider.id] })}
+                      onClick={() => props.onTeamworkChange?.({ memberIds: joined ? teamwork.memberIds.filter((id) => id !== provider.id) : [...teamwork.memberIds, provider.id] })}
                     >
                       <ProviderLogo name={provider.logo} size={20} />
                     </button>
@@ -170,33 +178,37 @@ export function ConversationPage(props: ConversationPageProps) {
           </SettingsCard>
         </>
       )}
-      <SettingsHeading>AI 对话方式</SettingsHeading>
-      <div className="settings-styles" role="radiogroup" aria-label="AI 对话方式">
-        {styleChoices.map(({ value, label, detail }) => (
-          <button key={value} type="button" role="radio" aria-checked={value === style} aria-label={`${label}，${detail}`} className="settings-card settings-style" onClick={() => props.onStyleChange(value)}>
-            <StylePicture style={value} />
-            <span className="settings-style-name"><i className="settings-radio" /><span><b>{label}</b><small>{detail}</small></span></span>
-          </button>
-        ))}
-      </div>
-      <SettingsCard className="settings-separate-styles">
-        <button type="button" className="settings-row settings-disclosure" aria-expanded={stylesOpen} onClick={() => setStylesOpen(!stylesOpen)}>
-          <span>单独设置</span>
-          {separate.length > 0 && <small>{separate.map(({ name }) => name).join('、')} 已单独设置</small>}
-          <Icon name="chevron-down" size={17} />
-        </button>
-        {stylesOpen && providers.map((provider) => (
-          <div key={provider.id} className="settings-row">
-            <ProviderName provider={provider} />
-            <Segmented<ConversationStyle> label={`${provider.name} 的对话方式`} options={styleChoices.map(({ value, label }) => ({ value, label }))} value={styleOverrides[provider.id] ?? style} onChange={(value) => props.onStyleOverride(provider.id, value)} />
+      {style && (
+        <>
+          <SettingsHeading>AI 对话方式</SettingsHeading>
+          <div className="settings-styles" role="radiogroup" aria-label="AI 对话方式">
+            {styleChoices.map(({ value, label, detail }) => (
+              <button key={value} type="button" role="radio" aria-checked={value === style} aria-label={`${label}，${detail}`} className="settings-card settings-style" onClick={() => props.onStyleChange?.(value)}>
+                <StylePicture style={value} />
+                <span className="settings-style-name"><i className="settings-radio" /><span><b>{label}</b><small>{detail}</small></span></span>
+              </button>
+            ))}
           </div>
-        ))}
-      </SettingsCard>
+          <SettingsCard className="settings-separate-styles">
+            <button type="button" className="settings-row settings-disclosure" aria-expanded={stylesOpen} onClick={() => setStylesOpen(!stylesOpen)}>
+              <span>单独设置</span>
+              {separate.length > 0 && <small>{separate.map(({ name }) => name).join('、')} 已单独设置</small>}
+              <Icon name="chevron-down" size={17} />
+            </button>
+            {stylesOpen && providers.map((provider) => (
+              <div key={provider.id} className="settings-row">
+                <ProviderName provider={provider} />
+                <Segmented<ConversationStyle> label={`${provider.name} 的对话方式`} options={styleChoices.map(({ value, label }) => ({ value, label }))} value={styleOverrides[provider.id] ?? style} onChange={(value) => props.onStyleOverride?.(provider.id, value)} />
+              </div>
+            ))}
+          </SettingsCard>
+        </>
+      )}
       <SettingsHeading>工作设置</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="工作文件夹" description={work.folderLabel}><Button onClick={props.onPickFolder}><Icon name="folder-open" size={16} />更改</Button></SettingsRow>
         <SettingsRow title="自定义指令" description={props.instructionsDraft !== undefined && props.instructionsDraft.trim() !== work.instructions.trim() ? '有未保存的修改' : work.instructions || '未设置'} className="settings-one-line"><Button onClick={() => setEditing(true)}>编辑</Button></SettingsRow>
-        <SettingsRow title="提交代码时不添加 AI 署名"><Switch label="提交代码时不添加 AI 署名" checked={work.omitAiSignature} onChange={(omitAiSignature) => props.onWorkChange({ omitAiSignature })} /></SettingsRow>
+        {!unavailable.includes('omitAiSignature') && <SettingsRow title="提交代码时不添加 AI 署名"><Switch label="提交代码时不添加 AI 署名" checked={work.omitAiSignature} onChange={(omitAiSignature) => props.onWorkChange({ omitAiSignature })} /></SettingsRow>}
         <SettingsRow title="命令行工具自动更新到最新版本"><Switch label="命令行工具自动更新到最新版本" checked={work.autoUpdateTools} onChange={(autoUpdateTools) => props.onWorkChange({ autoUpdateTools })} /></SettingsRow>
       </SettingsCard>
       {menu && openProvider && (

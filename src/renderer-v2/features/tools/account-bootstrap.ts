@@ -20,6 +20,7 @@ import { activeProviderIds, isActiveProviderId, type ActiveProviderId } from '..
 import {
   applyManualSourceMarker,
   getSourceMarkerStorage,
+  readConfigWithLegacyManualMarkers,
   type SourceMarkerStorage,
 } from './source-marker'
 
@@ -41,7 +42,7 @@ export interface AccountBootstrapProgress {
   percent: number
   /**
    * 开机恢复这一档问完服务端以后才填：已经连好的工具里，这一轮还要换 Key 的那几家
-   * （Key 换了分组，或用户选的连接线路已重启生效）。没填 = 还不知道，或者是会重写已连好工具的登录、点名重写两档。
+   * （换了分组，或上一轮换了没写成）。没填 = 还不知道，或者是会重写已连好工具的登录、点名重写两档。
    */
   connectedKeyChanges?: ProviderId[]
 }
@@ -65,7 +66,7 @@ export function accountKeyChangePending(
 }
 
 /**
- * 检测跑完以后：这一轮账号同步正在给这个工具换 Key、改线路，这时打开工具会读走旧配置。
+ * 检测跑完以后：这一轮账号同步正在给这个工具换 Key，这时打开工具会读走旧配置。
  * 和上面不同，同步还没开始的不算——切完账号不再跑这一轮，开机恢复联不上时登录会一直搁着，
  * 照上面那样算「说不准」，这几种情况下工具就一直打不开，得重开星芒。
  */
@@ -141,11 +142,6 @@ export interface AccountBootstrapPlan {
   preferredModels: Partial<Record<ActiveProviderId, string>>
   /** targets 里那几个 Codex 认不出连接设置、没有归属记录也照样自动修的工具（第十七批 1b）。 */
   shadowRepairs?: ActiveProviderId[]
-  /**
-   * targets 里只因为换了连接线路才写、Key 沿用配置里那把的几家（#1159）：配置里那把既不是缓存里的托管 Key，
-   * 也不是缓存换掉过的，是客户在密钥页、配置窗口自己选的。缺省 = 没有。
-   */
-  keepKeys?: ActiveProviderId[]
 }
 
 export interface AccountBootstrapResult {
@@ -280,8 +276,8 @@ function settledRouteLine(settings: AppSettingsV2, siteId: 'solov' | 'solov-api'
   return route?.settled ? route.line : null
 }
 
-/** Alias recognition restores identity; only an applied, settled line permits migration. */
-function accountRouteMigrationNeeded(
+/** 登录或补写密钥时恰好也要换线路，沿用原来的地址复核。单独换线不由这里发起。 */
+function keyWriteNeedsRouteCheck(
   current: AppConfigSummary['providers'][ProviderId],
   provider: ProviderId,
   settings: AppSettingsV2,
@@ -291,8 +287,7 @@ function accountRouteMigrationNeeded(
     || settings.officialProviders?.includes(provider)) return false
   const siteId = settings.relaySiteId ?? 'solov'
   if (siteId !== 'solov' && siteId !== 'solov-api') return false
-  // 星芒账号换线路由主进程定点只改地址（xm 三线路 C9，tool-route-follow-service.ts 的 followToolRoutes），这里不再因为
-  // 「线路不同」整份重写；服务状态文件切回老办法（R6）时照旧。历史账号不变。
+  // 星芒账号定点改地址时依旧由主进程复核。
   if (siteId === 'solov' && settings.toolRouteRewrite !== 'merge') return false
   const selected = settledRouteLine(settings, siteId)
   if (!selected) return false
@@ -301,18 +296,6 @@ function accountRouteMigrationNeeded(
     || relaySiteEndpointIdForBaseUrl(siteId, provider, current.actualBaseUrl) === null) return false
   // The retired IP test entry shares the direct id with the domain; the actual address must still migrate.
   return !sameNativeRelayUrl(current.actualBaseUrl, expected)
-}
-
-/**
- * 有没有星芒替当前账号写的工具配置还停在这个站另一条线路上、该迁过去（规矩同上）。「自动」
- * 换了线路时用它挑要不要跑一轮迁移：没有要迁的就不去同步 Key。没装的工具也算，多跑一轮不改什么。
- */
-export function accountRoutesPending(
-  config: AppConfigSummary,
-  settings: AppSettingsV2,
-  storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
-): boolean {
-  return activeProviderIds.some((provider) => accountRouteMigrationNeeded(config.providers[provider], provider, settings, storage))
 }
 
 /**
@@ -351,7 +334,6 @@ export function accountBootstrapPlan(
   const skipped: AccountBootstrapSkip[] = []
   const preferredModels: Partial<Record<ActiveProviderId, string>> = {}
   const shadowRepairs: ActiveProviderId[] = []
-  const keepKeys: ActiveProviderId[] = []
 
   // 已下线的工具（Gemini）配置里还留着，这里一概不碰：不签 Key、不写配置、不算「没装」。
   for (const provider of activeProviderIds) {
@@ -440,21 +422,15 @@ export function accountBootstrapPlan(
       })
       continue
     }
-    // 已连好的工具开机时不重写，除非 Key 换了分组或上一轮没写成（keyChanges），或显式选择的线路已经重启生效。
+    // 两个站的换线都由主进程保留原密钥处理（含 merge）。这里仅为真实的分组变化或上次没写成的密钥补写。
     if (source === 'account' && mode === 'restore' && connectionReady(current, provider, storage)
       && !keyChanges.includes(provider)) {
-      if (!accountRouteMigrationNeeded(current, provider, settings, storage)) {
-        skipped.push({
-          provider,
-          reason: 'configured',
-          message: `${nameOf(provider)} 已连接当前账号`,
-        })
-        continue
-      }
-      // 只为换线路写的这一轮，配置里那把不是自动签的（缓存里眼下那把、缓存换掉过的都不是）：客户在密钥页、
-      // 配置窗口自己选的，Key 原样留着只换地址，不然额度上限、扣费分组跟着线路一换就悄悄变了（#1159）。
-      // 换了分组的（keyChanges）不走这里，买了订阅照旧换进订阅分组。
-      if (current.configurationAccountMatched !== true && current.configurationKeyReplaced !== true) keepKeys.push(provider)
+      skipped.push({
+        provider,
+        reason: 'configured',
+        message: `${nameOf(provider)} 已连接当前账号`,
+      })
+      continue
     }
 
     targets.push(provider)
@@ -467,7 +443,6 @@ export function accountBootstrapPlan(
     skipped,
     preferredModels,
     ...(shadowRepairs.length ? { shadowRepairs } : {}),
-    ...(keepKeys.length ? { keepKeys } : {}),
   }
 }
 
@@ -532,7 +507,7 @@ export async function bootstrapAccountTools(
   // Key sync may issue server tokens and update the bundled Skill. If the
   // existing config cannot be read, stop before either side effect; discard
   // this preview and read again after sync when planning local writes.
-  await api.getConfig()
+  await readConfigWithLegacyManualMarkers(api, storage, expectedSiteId)
   await assertAccount(api, expectedUserId, expectedSiteId)
   onProgress({ phase: 'syncing', label: '正在同步账号专属密钥', percent: 15 })
 
@@ -548,13 +523,11 @@ export async function bootstrapAccountTools(
   }
 
   await assertAccount(api, expectedUserId, expectedSiteId)
-  // 先读本次启动的线路与新鲜配置，再宣布哪些工具能先打开，避免带着旧地址抢跑。
   const [config, settings] = await Promise.all([api.getConfig(), api.getSettings()])
-  const routeChanges = activeProviderIds.filter((provider) => accountRouteMigrationNeeded(config.providers[provider], provider, settings, storage))
   // 这一轮换了分组的，加上上一轮换了 Key 没写进配置的（#1079）：开机恢复时已连好也照样重写。登录、点名重写两档本来就重写。
   const stale = mode === 'restore' ? staleAccountKeys(config, synchronized) : []
   const keyChanges = [...new Set([...(synchronized?.regrouped ?? []), ...stale])]
-  const connectedChanges = mode === 'restore' ? { connectedKeyChanges: [...new Set([...keyChanges, ...routeChanges])] } : {}
+  const connectedChanges = mode === 'restore' ? { connectedKeyChanges: keyChanges } : {}
   onProgress({ phase: 'inspecting', label: '正在检查已安装工具和连接来源', percent: 40, ...connectedChanges })
   // scanSystem 从不缓存安装状态，无需强制清掉下载源与网络位置缓存。
   const system = await api.scanSystem()
@@ -562,16 +535,10 @@ export async function bootstrapAccountTools(
   const planned = accountBootstrapPlan(system, config, settings, mode, storage, keyChanges)
   const permitted = onlyProviders ? new Set(onlyProviders) : null
   const plan = permitted
-    ? {
-        ...planned,
-        targets: planned.targets.filter((provider) => permitted.has(provider)),
-        keepKeys: planned.keepKeys?.filter((provider) => permitted.has(provider)),
-      }
+    ? { ...planned, targets: planned.targets.filter((provider) => permitted.has(provider)) }
     : planned
-  const keepKeys = plan.keepKeys?.length ? { keepKeys: plan.keepKeys } : {}
+  const routeChanges = plan.targets.filter((provider) => keyWriteNeedsRouteCheck(config.providers[provider], provider, settings, storage))
 
-  // 换了连接线路的工具开着也照样改（#941）：以前开着的先不改，客户不关工具、不点「重新同步」，它就一直
-  // 停在原来那条线路上。开着的进程重开以后就走新地址；线路的事不在首页提示（yoyo 10-8）。
   let outcome: Awaited<ReturnType<AccountBootstrapBridge['configureManagedCliKeys']>> = {
     configured: [],
     failed: [],
@@ -590,7 +557,6 @@ export async function bootstrapAccountTools(
       // 用户点名的这一次要说清楚是他自己要求的，才能穿过那道闸。
       ...(mode === 'rewrite' ? { intent: 'explicit' as const } : {}),
       ...(confirming ? { confirmExpiredReplacement: true as const } : {}),
-      ...keepKeys,
     })
   }
 
