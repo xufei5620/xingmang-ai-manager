@@ -12,7 +12,7 @@
 // - 主进程的生产依赖（原样进 app.asar，从 package.json 的 dependencies 往下走）；
 // - 构建工具看不见、只能手工登记的几项（BUNDLED_EXTRAS）：Electron 与 Chromium、源码里抄的
 //   lobe-icons 图标、画布抠图用的 OpenCV 运行时、Codex 型号名单、Windows 安装程序里的
-//   Nsis7z 解压插件、随加速组件分发的 Mihomo。
+//   Nsis7z 解压插件、随加速组件分发的 Mihomo、语音输入的识别库和它用的模型。
 //
 // 画布那一半绕开 canvas-v2/ 另收（D97）：不改 canvas-v2/vite.config.ts，由根目录的
 // build-canvas.mjs 用同一份配置构建，只多挂一个只读名单的插件。
@@ -524,6 +524,93 @@ function buildBundledExtras(projectRoot) {
       ],
     },
     ...buildCodexhostExtras(projectRoot),
+    ...buildSpeechEngineExtras(projectRoot),
+  ]
+}
+
+/**
+ * 语音输入：识别库和 koffi 放在 resources/node_modules（scripts/stage-speech-engine.cjs），模型客户用到时
+ * 才下，都不在构建工具看得到的地方。许可原文和来源记在 bundled-catalog/speech-engine/。
+ * 识别库的平台包名字里带着 cpu-vulkan，但显卡那一份（ggml-vulkan）没有随包，所以不列。
+ */
+function buildSpeechEngineExtras(projectRoot) {
+  const directory = path.join(projectRoot, 'bundled-catalog', 'speech-engine')
+  const manifest = readJsonFile(path.join(directory, 'manifest.json'), '语音识别库的来源记录')
+  const { devDependencies = {} } = readJsonFile(path.join(projectRoot, 'package.json'), '根目录 package.json')
+  for (const [name, recorded] of [['transcribe-cpp', manifest.engine.version], ['koffi', manifest.ffi.version]]) {
+    if (devDependencies[name] !== recorded) {
+      throw new Error(`${name} ${devDependencies[name]} 与 bundled-catalog/speech-engine 里许可文件的版本 ${recorded} 不一致：升级识别库要一起换许可文件`)
+    }
+  }
+  const license = (name, file) => ({ name, text: readRequiredText(path.join(directory, file), `语音识别的许可 ${file}`) })
+  const shipped = 'Shipped only in packages whose resources/node_modules is present. It runs in a separate recognition process.'
+  const [senseVoice, sileroVad] = manifest.models
+  return [
+    {
+      name: 'transcribe-cpp',
+      version: manifest.engine.version,
+      license: 'MIT',
+      source: `${manifest.engine.repository}/tree/${manifest.engine.tag}`,
+      usedIn: ['speech input'],
+      texts: [
+        license('LICENSE', 'LICENSE.transcribe-cpp'),
+        license('LICENSE.ggml', 'LICENSE.ggml'),
+        license('LICENSE.miniz', 'LICENSE.miniz'),
+        license('LICENSE.silero_vad', 'LICENSE.silero-vad'),
+      ],
+      notes: [
+        shipped,
+        'Includes the prebuilt library for this platform (@transcribe-cpp/*), which links ggml, miniz and code translated from Silero VAD.',
+        'The files are unmodified; the Vulkan backend, type declarations and sources are left out.',
+      ],
+    },
+    {
+      name: 'koffi',
+      version: manifest.ffi.version,
+      license: 'MIT',
+      source: `${manifest.ffi.repository}/tree/${manifest.ffi.commit}/src/koffi`,
+      usedIn: ['speech input'],
+      texts: [license('LICENSE.txt', 'LICENSE.koffi')],
+      notes: [shipped, 'Includes the prebuilt addon for this platform (@koromix/koffi-*). The files are unmodified; sources and type declarations are left out.'],
+    },
+    {
+      name: `${senseVoice.name} speech recognition model`,
+      version: senseVoice.file,
+      license: senseVoice.license,
+      source: `${senseVoice.original} ; GGUF conversion: ${senseVoice.source}`,
+      usedIn: ['speech input'],
+      texts: [license('MODEL_LICENSE', senseVoice.licenseFile)],
+      notes: [
+        `Model name: ${senseVoice.name}. Author: ${senseVoice.author}. Converted to GGUF (8-bit) by handy-computer.`,
+        'Not part of the installer: the application downloads it, unmodified, when speech input is first used.',
+        `License source: ${senseVoice.licenseSource}`,
+      ],
+    },
+    {
+      name: `${sileroVad.name} voice activity model`,
+      version: sileroVad.file,
+      license: sileroVad.license,
+      source: `${sileroVad.original} ; GGUF conversion: ${sileroVad.source}`,
+      usedIn: ['speech input'],
+      texts: [],
+      notes: [
+        `Author: ${sileroVad.author}. Converted to GGUF by handy-computer.`,
+        'Not part of the installer: the application downloads it, unmodified, together with the model above.',
+        'Its MIT license is reproduced under "transcribe-cpp" (LICENSE.silero_vad).',
+      ],
+    },
+    {
+      name: 'Microsoft Visual C++ Runtime',
+      version: 'x64, as signed by Microsoft; see the version details of each file',
+      license: 'Microsoft Software License Terms (Visual Studio distributable code)',
+      source: manifest.windowsRuntime.source,
+      usedIn: ['speech input (Windows only)'],
+      texts: [],
+      notes: [
+        `${manifest.windowsRuntime.files.join(', ')} from the ${manifest.windowsRuntime.product}, distributed unmodified next to the recognition library.`,
+        'Copyright (c) Microsoft Corporation. All rights reserved.',
+      ],
+    },
   ]
 }
 
@@ -882,7 +969,29 @@ function assertPackagedThirdPartyNotices({ resourcesDirectory, electronLicenseDi
   if (hasPackagedCodexhost) {
     assertCodexhostNoticesPresent(notices)
   }
+  assertSpeechEngineNoticesPresent(resourcesDirectory, notices, listed)
   return { noticesPath, listedCount: listed.size }
+}
+
+/**
+ * 带了语音识别库的包：装进去的那个版本要在清单上，识别模型的出处、作者、原名和许可原文也要在——
+ * FunASR 的模型许可要求写明这几样，违反就自动失效，而模型是装好以后才下的，别的核对都看不到它。
+ */
+function assertSpeechEngineNoticesPresent(resourcesDirectory, notices, listed) {
+  const packagesDirectory = path.join(resourcesDirectory, 'node_modules')
+  if (!fs.existsSync(packagesDirectory)) return
+  for (const name of ['transcribe-cpp', 'koffi']) {
+    const { version } = readJsonFile(path.join(packagesDirectory, name, 'package.json'), `安装包里 ${name} 的 package.json`)
+    if (!listed.has(`${name} ${version}`)) throw new Error(`安装包里的 ${name} ${version} 不在第三方许可清单上`)
+  }
+  for (const [label, marker] of [
+    ['语音模型的名字', 'Model name: SenseVoiceSmall'],
+    ['语音模型的作者', 'Author: FunAudioLLM (Alibaba Group)'],
+    ['语音模型的出处', 'https://huggingface.co/FunAudioLLM/SenseVoiceSmall'],
+    ['语音模型的许可原文', 'FunASR Model Open Source License Agreement\n\nVersion: 1.1'],
+  ]) {
+    if (!notices.includes(marker)) throw new Error(`第三方许可清单缺少${label}`)
+  }
 }
 
 function assertCodexhostNoticesPresent(notices) {
@@ -938,6 +1047,7 @@ module.exports = {
   assertPackagedThirdPartyNotices,
   buildBundleManifest,
   buildBundledExtras,
+  buildSpeechEngineExtras,
   buildThirdPartyNotices,
   collectProductionPackageDirectories,
   collectThirdPartyEntries,

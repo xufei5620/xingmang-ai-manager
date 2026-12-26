@@ -269,7 +269,7 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@anthropic-ai/claude-agent-sdk', '@lobehub/icons', 'Antigravity', 'BytePioneer-AI/codex-host', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'StablyAI', 'jpeg-js', 'lucide-static', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@anthropic-ai/claude-agent-sdk', '@lobehub/icons', 'Antigravity', 'BytePioneer-AI/codex-host', 'Chromium', 'DeepSeek', 'Electron', 'Microsoft', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'SenseVoiceSmall', 'Silero', 'StablyAI', 'jpeg-js', 'koffi', 'lucide-static', 'onnxruntime-common', 'onnxruntime-web', 'transcribe-cpp'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
@@ -316,6 +316,65 @@ test('registers by hand what no build step can see, each with text read from the
   assert.match(byName.StablyAI.texts[0].text, /Lovecast Inc/)
 })
 
+test('speech input names the model, its author and its source, and reproduces the texts the licenses ask for', () => {
+  const directory = path.join(projectRoot, 'bundled-catalog', 'speech-engine')
+  const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'))
+  const recorded = [
+    ...Object.entries({ ...manifest.engine.licenses, ...manifest.ffi.licenses }).map(([file, { sha256 }]) => [file, sha256]),
+    ...manifest.models.map((model) => [model.licenseFile, model.licenseSha256]),
+  ]
+  for (const [file, sha256] of recorded) {
+    assert.equal(createHash('sha256').update(fs.readFileSync(path.join(directory, file))).digest('hex'), sha256, file)
+  }
+  const extras = buildBundledExtras(projectRoot)
+  const find = (name) => extras.find((extra) => extra.name.startsWith(name))
+  const { devDependencies } = require('../package.json')
+  assert.equal(find('transcribe-cpp').version, devDependencies['transcribe-cpp'])
+  assert.equal(find('koffi').version, devDependencies.koffi)
+  assert.deepEqual(find('transcribe-cpp').texts.map(({ name }) => name), ['LICENSE', 'LICENSE.ggml', 'LICENSE.miniz', 'LICENSE.silero_vad'])
+  // FunASR Model License 1.1, section 2.2: name the source and the author and keep the model name.
+  // Section 5 ends the license by itself when that is missing.
+  const model = find('SenseVoiceSmall')
+  assert.match(model.license, /FunASR Model Open Source License Agreement 1\.1/)
+  assert.match(model.source, /huggingface\.co\/FunAudioLLM\/SenseVoiceSmall/)
+  assert.match(model.source, /handy-computer\/SenseVoiceSmall-gguf\/tree\/[0-9a-f]{40}/)
+  assert.ok(model.notes.some((note) => note.includes('Model name: SenseVoiceSmall. Author: FunAudioLLM (Alibaba Group)')))
+  assert.match(model.texts[0].text, /^FunASR Model Open Source License Agreement\n\nVersion: 1\.1\n/)
+  assert.match(find('Microsoft Visual C++').notes[0], /msvcp140\.dll, vcruntime140\.dll, vcruntime140_1\.dll .*unmodified/)
+})
+
+test('a package that carries the speech recognizer must list that version and the model attribution', async (t) => {
+  const { writePackagedSpeechEngine } = require('./speech-engine-fixture.test-support.cjs')
+  const { devDependencies } = require('../package.json')
+  const versionOf = (name) => devDependencies[name.includes('koffi') ? 'koffi' : 'transcribe-cpp']
+  const speech = buildBundledExtras(projectRoot).filter((extra) => extra.usedIn.some((use) => use.startsWith('speech input')))
+  const text = buildThirdPartyNotices({ packages: [], extras: speech })
+  const fixture = await createPackagedFixture(t)
+  const noticesPath = path.join(fixture.resources, NOTICES_FILE_NAME)
+  const asarNotices = fs.readFileSync(noticesPath, 'utf8')
+  writePackagedSpeechEngine(fixture.resources, 'linux-x64', versionOf)
+  assert.throws(() => checkPackaged(fixture), /transcribe-cpp .*不在第三方许可清单上/)
+  fs.writeFileSync(noticesPath, `${asarNotices}\n${text}`)
+  assert.doesNotThrow(() => checkPackaged(fixture))
+  for (const [marker, expected] of [
+    ['Model name: SenseVoiceSmall', /名字/],
+    ['Author: FunAudioLLM (Alibaba Group)', /作者/],
+    ['https://huggingface.co/FunAudioLLM/SenseVoiceSmall', /出处/],
+    ['FunASR Model Open Source License Agreement\n\nVersion: 1.1', /许可原文/],
+  ]) {
+    fs.writeFileSync(noticesPath, `${asarNotices}\n${text.replaceAll(marker, 'removed')}`)
+    assert.throws(() => checkPackaged(fixture), expected, marker)
+  }
+})
+
+test('refuses to register speech license files from another version than the pinned recognizer', (t) => {
+  const { buildSpeechEngineExtras } = require('./third-party-notices.cjs')
+  const root = temporaryDirectory(t, 'xingmang-notices-speech-')
+  fs.cpSync(path.join(projectRoot, 'bundled-catalog', 'speech-engine'), path.join(root, 'bundled-catalog', 'speech-engine'), { recursive: true })
+  writeFile(path.join(root, 'package.json'), JSON.stringify({ devDependencies: { 'transcribe-cpp': '0.6.0', koffi: '3.5.1' } }))
+  assert.throws(() => buildSpeechEngineExtras(root), /koffi 3\.5\.1 .*3\.3\.6 不一致/)
+})
+
 test('refuses to register onnxruntime license files from another version than the installed runtime', (t) => {
   const fixtureRoot = temporaryDirectory(t, 'xingmang-notices-onnxruntime-')
   const read = [
@@ -331,6 +390,8 @@ test('refuses to register onnxruntime license files from another version than th
     'vendor/codexhost/LICENSE', 'vendor/codexhost/COPYING.GPL-3.0',
     'vendor/orca/package.json', 'vendor/orca/LICENSE',
     'xingmang/panels/ui/icon-data.ts', 'node_modules/lucide-react/LICENSE',
+    'package.json',
+    ...fs.readdirSync(path.join(projectRoot, 'bundled-catalog', 'speech-engine')).map((name) => `bundled-catalog/speech-engine/${name}`),
   ]
   for (const relative of read) {
     fs.mkdirSync(path.dirname(path.join(fixtureRoot, relative)), { recursive: true })
