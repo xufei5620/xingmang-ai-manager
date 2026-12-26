@@ -3304,6 +3304,13 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       ATTACHMENT_NOT_FOUND: true,
       SKILL_UNSUPPORTED: true,
       CONVERSATION_NOT_FOUND: true,
+      CONVERSATION_READ_FAILED: true,
+      FILE_CHANGE_NOT_FOUND: true,
+      FILE_CHANGE_NOT_TEXT: true,
+      FILE_CHANGE_DELETED: true,
+      FILE_CHANGE_DIFF_UNAVAILABLE: true,
+      TOOL_EXITED: true,
+      APP_RESTARTED: true,
       TURN_ALREADY_RUNNING: true,
       TURN_NOT_RUNNING: true,
       TURN_MISMATCH: true,
@@ -3332,6 +3339,12 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
         expect(normalized.customerMessage).toBe(NATIVE_CHAT_CUSTOMER_MESSAGES[code])
       }
       expect(toChatUiError(normalized).code).toBe(code)
+    }
+
+    for (const continueOnlyCode of ['TOOL_EXITED', 'APP_RESTARTED'] as const) {
+      const normalized = mapErrorToNativeChatError({ code: continueOnlyCode })
+      expect(normalized.retryable).toBe(false)
+      expect(normalized.actionHint).toBe('continue')
     }
   })
 

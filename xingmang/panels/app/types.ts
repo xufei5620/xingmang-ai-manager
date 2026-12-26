@@ -1,10 +1,11 @@
 import type { IconName } from '../ui/Icon'
+import type { OpenFeatures, SidebarPageId } from './features'
 
 export type ThemeChoice = 'light' | 'dark' | 'auto'
 export type DesktopPlatform = 'windows' | 'macos' | 'linux'
 
 export interface SidebarEntry {
-  id: string
+  id: SidebarPageId
   label: string
   icon: IconName
 }
@@ -34,6 +35,8 @@ export interface SidebarNotice {
 }
 
 export interface SidebarProps {
+  /** 没在里面的入口不显示，连同“我的应用”标题、AI 智能体、消息和充值按钮。 */
+  openFeatures: OpenFeatures
   entries: ReadonlyArray<SidebarEntry>
   apps: ReadonlyArray<SidebarApp>
   account: SidebarAccount
@@ -44,12 +47,13 @@ export interface SidebarProps {
   openPanel?: 'account' | 'messages'
   /** 搜索的快捷键怎么写，Mac 和别的系统不一样。 */
   searchShortcut?: string
-  onNavigate(id: string): void
+  onNavigate(id: SidebarPageId): void
   onBrand(): void
   onSearch(): void
   onRecharge(): void
   onReloadBalance(): void
   onOpenAccount(): void
   onOpenMessages(): void
+  /** 不给就只显示提示，不出按钮。 */
   onNoticeAction?(): void
 }

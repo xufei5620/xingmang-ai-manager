@@ -18,11 +18,13 @@ export type UiActionHint =
   | 'configure-tool'
   | 'choose-other-payment'
   | 'retry'
+  | 'continue'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {
   readonly code: TCode
   readonly customerMessage: string
+  /** 仅表示换个时间或网络恢复后有可能成功，严禁据此自动重发；对话页给出「继续」还是「重试」按钮以该轮的 `hasProgress` 为准。 */
   readonly retryable: boolean
   readonly actionHint?: UiActionHint
 }
@@ -104,6 +106,13 @@ export type ChatErrorCode =
   | 'ATTACHMENT_NOT_FOUND'
   | 'SKILL_UNSUPPORTED'
   | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_READ_FAILED'
+  | 'FILE_CHANGE_NOT_FOUND'
+  | 'FILE_CHANGE_NOT_TEXT'
+  | 'FILE_CHANGE_DELETED'
+  | 'FILE_CHANGE_DIFF_UNAVAILABLE'
+  | 'TOOL_EXITED'
+  | 'APP_RESTARTED'
   | 'TURN_ALREADY_RUNNING'
   | 'TURN_NOT_RUNNING'
   | 'TURN_MISMATCH'
@@ -664,6 +673,13 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   ATTACHMENT_NOT_FOUND: true,
   SKILL_UNSUPPORTED: true,
   CONVERSATION_NOT_FOUND: true,
+  CONVERSATION_READ_FAILED: true,
+  FILE_CHANGE_NOT_FOUND: true,
+  FILE_CHANGE_NOT_TEXT: true,
+  FILE_CHANGE_DELETED: true,
+  FILE_CHANGE_DIFF_UNAVAILABLE: true,
+  TOOL_EXITED: true,
+  APP_RESTARTED: true,
   TURN_ALREADY_RUNNING: true,
   TURN_NOT_RUNNING: true,
   TURN_MISMATCH: true,
@@ -763,6 +779,13 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   ATTACHMENT_NOT_FOUND: '指定的附件不存在或已失效，请重新添加。',
   SKILL_UNSUPPORTED: '当前对话工具不支持以该方式附带技能。',
   CONVERSATION_NOT_FOUND: '对话已关闭，请重新打开。',
+  CONVERSATION_READ_FAILED: '对话内容读取失败，请重新读取。',
+  FILE_CHANGE_NOT_FOUND: '未找到对应的文件改动记录。',
+  FILE_CHANGE_NOT_TEXT: '该文件不是纯文本格式，请在系统中打开查看。',
+  FILE_CHANGE_DELETED: '该文件已被删除，无法查看或打开。',
+  FILE_CHANGE_DIFF_UNAVAILABLE: '该文件的改动暂无对比内容，可直接用系统软件打开查看。',
+  TOOL_EXITED: '当前对话工具已退出，未完成的部分需要手动继续。',
+  APP_RESTARTED: '软件已退出过，未完成的部分需要手动继续。',
   TURN_ALREADY_RUNNING: '正在回答上一条消息，请等待完成或先停止。',
   TURN_NOT_RUNNING: '当前没有正在回答的内容。',
   TURN_MISMATCH: '当前回答状态已变化，请重试。',
@@ -827,6 +850,9 @@ const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, 
   VOICE_INPUT_UNAVAILABLE: 'retry',
   NETWORK_ERROR: 'retry',
   PROVIDER_RESPONSE_FAILED: 'retry',
+  CONVERSATION_READ_FAILED: 'retry',
+  TOOL_EXITED: 'continue',
+  APP_RESTARTED: 'continue',
 }
 
 const RETRYABLE_ERROR_CODES = new Set<NativeChatErrorCode>([
@@ -835,6 +861,7 @@ const RETRYABLE_ERROR_CODES = new Set<NativeChatErrorCode>([
   'PROVIDER_UNAVAILABLE',
   'COMPACTION_FAILED',
   'VOICE_INPUT_UNAVAILABLE',
+  'CONVERSATION_READ_FAILED',
 ])
 
 export function isPermissionMode(value: unknown): value is ChatPermissionMode {

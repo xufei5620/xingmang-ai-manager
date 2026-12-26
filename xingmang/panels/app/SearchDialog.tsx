@@ -3,27 +3,43 @@ import emptyBird from '../assets/illustrations/empty-bird.png'
 import { classNames } from '../ui/class-names'
 import { Dialog } from '../ui/Dialog'
 import { Icon, type IconName } from '../ui/Icon'
+import { isPageOpen, type OpenFeatures, type SidebarPageId } from './features'
 
 export interface SearchEntry {
   id: string
   label: string
   icon: IconName
+  /** 选中以后打开哪一页，那一页没开放就搜不到。对话写 history。 */
+  page: SidebarPageId
   /** 名字里没有、但客户可能会搜的词。 */
   keywords?: string
 }
 
 const maximumResults = 7
 
-export function matchSearchEntries(entries: ReadonlyArray<SearchEntry>, query: string): ReadonlyArray<SearchEntry> {
+export function matchSearchEntries(allEntries: ReadonlyArray<SearchEntry>, openFeatures: OpenFeatures, query: string): ReadonlyArray<SearchEntry> {
+  const entries = allEntries.filter(({ page }) => isPageOpen(page, openFeatures))
   const wanted = query.trim().toLowerCase()
   if (!wanted) return entries.slice(0, maximumResults)
   return entries.filter(({ label, keywords }) => label.toLowerCase().includes(wanted) || keywords?.toLowerCase().includes(wanted)).slice(0, maximumResults)
 }
 
-export function SearchDialog({ entries, onOpen, onClose }: { entries: ReadonlyArray<SearchEntry>; onOpen(id: string): void; onClose(): void }) {
+export function describeSearch(openFeatures: OpenFeatures): string {
+  const parts = ['页面', ...(openFeatures.has('settings') ? ['设置'] : []), ...(openFeatures.has('history') ? ['对话'] : [])]
+  return `搜索${parts.length > 2 ? `${parts[0]}、${parts.slice(1).join('和')}` : parts.join('和')}`
+}
+
+interface SearchDialogProps {
+  entries: ReadonlyArray<SearchEntry>
+  openFeatures: OpenFeatures
+  onOpen(id: string): void
+  onClose(): void
+}
+
+export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchDialogProps) {
   const [query, setQuery] = useState('')
   const [highlighted, setHighlighted] = useState(0)
-  const matches = matchSearchEntries(entries, query)
+  const matches = matchSearchEntries(entries, openFeatures, query)
   const current = Math.min(highlighted, matches.length - 1)
 
   function chooseByKeyboard(event: KeyboardEvent<HTMLInputElement>) {
@@ -47,7 +63,7 @@ export function SearchDialog({ entries, onOpen, onClose }: { entries: ReadonlyAr
           aria-expanded
           aria-controls="xm-search-results"
           aria-activedescendant={matches[current] && `xm-search-${matches[current].id}`}
-          placeholder="搜索页面、设置和对话"
+          placeholder={describeSearch(openFeatures)}
           value={query}
           onChange={(event) => {
             setQuery(event.target.value)
