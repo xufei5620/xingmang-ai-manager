@@ -49,6 +49,23 @@ describe('invoice draft', () => {
     expect(createRepeatDraft(overview, issued).purpose).toEqual({ kind: 'new' })
   })
 
+  it('never swaps the title of an earlier invoice for the default one', () => {
+    if (!issued) throw new Error('missing sample')
+    const [first] = sampleProfiles
+    if (!first) throw new Error('missing sample')
+    const other = { ...first, id: 'other', title: '乙公司', taxId: '91360200MA1111111X' }
+    const both = { ...overview, profiles: [first, other], defaults: { ...overview.defaults, profileId: first.id } }
+    const request = { ...issued, title: '乙公司', taxId: other.taxId }
+    expect(createRepeatDraft(both, request).profileId).toBe('other')
+    expect(createReplacementDraft(both, request, 'resubmit').profileId).toBe('other')
+    // The customer fixed the tax number before submitting again.
+    expect(createReplacementDraft(both, { ...request, taxId: '91360200MA2222222X' }, 'resubmit').profileId).toBe('other')
+    for (const draft of [createRepeatDraft(both, { ...request, title: '丙公司' }), createReplacementDraft(both, { ...request, title: '丙公司' }, 'reissue')]) {
+      expect(draft.profileId).toBeNull()
+      expect(checkInvoiceDraft(draft, both).canSubmit).toBe(false)
+    }
+  })
+
   it('never gives a special invoice to a personal title', () => {
     const personal = sampleProfiles.find(({ kind }) => kind === 'personal') ?? null
     expect(settleInvoiceType('special', personal, overview)).toBe('ordinary')
@@ -58,17 +75,38 @@ describe('invoice draft', () => {
 
 describe('invoice title', () => {
   it('recognizes a pasted block and leaves the rest alone', () => {
-    const draft = { ...createProfileDraft(), address: '原来的地址' }
+    const draft = { ...createProfileDraft('demo@example.com'), address: '原来的地址' }
     const next = applyPastedText(draft, '名称：青禾陶艺工作室\n税号：91360200MA0000000X\n开户行：示例银行  账号：6222 0000 0000 0000')
     expect(next).toMatchObject({ title: '青禾陶艺工作室', taxId: '91360200MA0000000X', address: '原来的地址', bankAccount: '6222000000000000' })
     expect(canSaveProfile(next)).toBe(true)
+  })
+
+  it.each([
+    ['银行账号：622200000000000000\n税号：91360200MA0000000X', '91360200MA0000000X'],
+    ['开户行及账号：示例银行 622200000000000\n纳税人识别号：9136 0200 MA00 0000 0X 地址：示例路', '91360200MA0000000X'],
+    ['统一社会信用代码（税号） 91360200MA0000000X', '91360200MA0000000X'],
+    ['青禾陶艺工作室\n91360200MA0000000X', '91360200MA0000000X'],
+    ['银行账号：622200000000000000', ''],
+    ['622200000000000000', ''],
+  ])('takes the tax number and not the bank account from %j', (text, taxId) => {
+    expect(applyPastedText(createProfileDraft('demo@example.com'), text).taxId).toBe(taxId)
+  })
+
+  it('asks for an email only when there is none to use', () => {
+    const [first] = sampleProfiles
+    if (!first) throw new Error('missing sample')
+    expect(createProfileDraft('demo@example.com').asksEmail).toBe(false)
+    const draft = { ...createProfileDraft('', { ...first, email: '' }) }
+    expect(draft.asksEmail).toBe(true)
+    expect(canSaveProfile(draft)).toBe(false)
+    expect(canSaveProfile({ ...draft, email: 'demo@example.com' })).toBe(true)
   })
 
   it('checks the tax number and required details', () => {
     expect(findTaxIdProblem('91360200MA0000000X')).toBeNull()
     expect(findTaxIdProblem('9136')).toContain('当前 4 位')
     expect(findTaxIdProblem('9136-')).toContain('仅含')
-    const business = createProfileDraft(sampleProfiles[0])
+    const business = createProfileDraft('', sampleProfiles[0])
     expect(canSaveProfile(business)).toBe(true)
     expect(canSaveProfile({ ...business, requiredFields: ['phone'] })).toBe(false)
     expect(canSaveProfile({ ...business, taxId: '' })).toBe(false)

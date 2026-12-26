@@ -18,9 +18,13 @@
 .invoice-more { display: flex; margin: 14px auto 0; }
 
 /* 弹窗 */
-.invoice-dialog { padding: 26px 28px 24px; }
-.invoice-dialog.request { display: flex; flex-direction: column; max-height: 80cqb; }
-.invoice-dialog.request > * { flex: none; }
+/* 外面只管圆角，里面那层滚动，下面的按钮一直看得到 */
+.xm-dialog.invoice-dialog { display: flex; flex-direction: column; overflow: hidden; }
+.invoice-dialog > * { flex: none; }
+.invoice-dialog > .invoice-scroll { flex: 0 1 auto; min-height: 0; padding: 26px 28px 0; overflow: hidden auto; scrollbar-width: none; }
+.invoice-dialog > :is(.invoice-submit, .invoice-footer) { padding: 0 28px 24px; }
+.invoice-dialog > .invoice-error { margin: 14px 28px 0; }
+.invoice-dialog.request { max-height: 80cqb; }
 .invoice-dialog h3 { font-size: 15px; margin: 20px 0 9px; }
 .invoice-close { position: absolute; right: 16px; top: 16px; z-index: 1; width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: var(--card); color: var(--ink-2); box-shadow: 0 0 0 1px var(--line), 0 3px 10px #0a1c3a24; }
 .invoice-note { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--ink-2); font-size: 14px; }
@@ -28,7 +32,7 @@
 .invoice-error { display: flex; align-items: center; gap: 8px; margin-top: 14px; color: var(--danger); font-size: 14px; }
 
 .invoice-orders { position: relative; overflow: hidden; }
-.invoice-dialog.request > .invoice-orders { overflow: visible; }
+.invoice-dialog.request .invoice-orders { overflow: visible; }
 .invoice-orders .xm-scroll { border-radius: 18px; overflow: hidden; }
 .invoice-month + .invoice-month { border-top: 1px solid var(--line); }
 .invoice-month > div { display: flex; align-items: center; height: 52px; padding-right: 8px; }
@@ -66,8 +70,8 @@
 
 .invoice-title { display: flex; align-items: center; padding-right: 44px; }
 .invoice-title h2 { flex: 1; }
-.invoice-dialog > p { margin-top: 6px; font-size: 14px; }
-.invoice-dialog textarea { display: inline-block; width: 100%; height: 78px; margin-top: 18px; border-radius: 14px; background: var(--fill); padding: 12px 14px; resize: none; color: var(--ink); box-shadow: inset 0 0 0 1px var(--line); transition: .2s; }
+.invoice-scroll > p { margin-top: 6px; font-size: 14px; }
+.invoice-dialog textarea { display: inline-block; width: 100%; height: 78px; margin-top: 18px; border-radius: 14px; background: var(--fill); padding: 12px 14px; resize: none; scrollbar-width: none; color: var(--ink); box-shadow: inset 0 0 0 1px var(--line); transition: .2s; }
 .invoice-dialog textarea:focus-visible { outline: 2px solid #4a86d8; outline-offset: 2px; }
 .invoice-dialog textarea.recognized { background: color-mix(in srgb, var(--success) 11%, var(--card)); box-shadow: inset 0 0 0 1px #3d9f7855; }
 .invoice-recognized { display: flex; align-items: center; gap: 6px; color: var(--success); font-size: 13px; margin: 7px 0 0 3px; }
@@ -83,7 +87,8 @@
 .invoice-footer { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
 .invoice-footer > .xm-button.danger { color: var(--danger); }
 
-.invoice-dialog.email { padding: 30px 28px 26px; }
+.invoice-dialog.email > .invoice-scroll { padding-top: 30px; }
+.invoice-dialog.email > .invoice-footer { padding-bottom: 26px; }
 .invoice-dialog.email .invoice-field { height: 48px; margin-top: 18px; padding-right: 6px; font-size: 15px; }
 .invoice-dialog.email .invoice-problem { margin-top: 8px; }
 .invoice-dialog.email .invoice-footer > .xm-button { flex: 1; height: 40px; }

@@ -63,6 +63,21 @@ export function describeSubscriptionEnd({ endsOn }: CurrentSubscription, phase: 
   return daysLeft > 0 ? `${day}到期，剩余 ${daysLeft} 天` : `${day}到期，今天是最后一天`
 }
 
+/**
+ * 这一份用不了以后从哪里扣，照客户选的扣费顺序说。
+ * 还有别的订阅能用、或者站点没有这项设置，都不说从余额扣。
+ */
+export function describeChargeSource(subscription: CurrentSubscription, all: ReadonlyArray<CurrentSubscription>, preference: SubscriptionBillingPreference | null, today: Day): string | null {
+  const usable = all.some((other) => {
+    if (other.id === subscription.id) return false
+    const phase = resolveSubscriptionPhase(other, today)
+    return phase === 'active' || phase === 'ending-soon'
+  })
+  if (preference === 'subscription_only') return usable ? '当前使用其他订阅' : '当前不从余额扣费'
+  if (preference === 'subscription_first') return usable ? '当前使用其他订阅' : '当前从余额扣费'
+  return preference === null ? null : '当前从余额扣费'
+}
+
 export interface BillingPreferenceOption {
   value: SubscriptionBillingPreference
   label: string

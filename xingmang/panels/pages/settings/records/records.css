@@ -55,7 +55,7 @@
 .rec-facts b { font-weight: 500; overflow-wrap: anywhere; }
 .rec-facts div:has(.rec-copy) { grid-column: span 2; }
 .rec-copy { display: flex; align-items: center; max-width: 100%; gap: 6px; border-radius: 6px; font-weight: 500; }
-.rec-facts .rec-copy span { color: var(--ink); font: 500 13px 'JetBrains Mono Variable', 'JetBrains Mono', monospace; overflow: hidden; text-overflow: ellipsis; }
+.rec-facts .rec-copy span { color: var(--ink); font: 500 13px 'JetBrains Mono Variable', 'JetBrains Mono', Consolas, monospace; overflow: hidden; text-overflow: ellipsis; }
 .rec-copy svg { color: var(--ink-3); }
 .rec-copy:hover svg { color: var(--blue); }
 

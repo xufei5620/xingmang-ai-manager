@@ -4,7 +4,7 @@ import type { InvoiceDefaults, InvoiceOverview, InvoiceProfile, InvoiceRequest, 
 import { InvoiceEmailDialog, InvoiceProfileDialog, InvoiceProfilesDialog, InvoiceRequestDialog } from '../../../pages/settings/invoices/InvoiceDialogs'
 import { InvoicesPage, type InvoicesData } from '../../../pages/settings/invoices/InvoicesPage'
 import { checkInvoiceDraft, createInvoiceDraft, createRepeatDraft, createReplacementDraft, findProfile, settleInvoiceType, type InvoiceDraft } from '../../../pages/settings/invoices/invoice-draft'
-import { canUseSpecialInvoice, listAvailableOrders } from '../../../pages/settings/invoices/invoice-view'
+import { canUseSpecialInvoice, isValidEmail, listAvailableOrders } from '../../../pages/settings/invoices/invoice-view'
 import { createProfileDraft, type InvoiceProfileDraft } from '../../../pages/settings/invoices/profile-draft'
 import type { Day } from '../../../pages/settings/records/calendar'
 import type { ToastMessage } from '../../../ui/Toast'
@@ -38,13 +38,13 @@ export interface InvoicesTabProps {
 }
 
 /** 把界面上填的换成接口要的。个人抬头不带税号和开户资料，免得把上一次填企业时的也存进去。 */
-export function buildProfileInput(draft: InvoiceProfileDraft, previous: InvoiceProfile | null, email: string): Omit<InvoiceSaveProfileInput, 'clientRequestId'> {
+export function buildProfileInput(draft: InvoiceProfileDraft, previous: InvoiceProfile | null): Omit<InvoiceSaveProfileInput, 'clientRequestId'> {
   const { kind, title, taxId, address, phone, bankName, bankAccount } = draft
   return {
     ...(previous ? { profileId: previous.id, expectedRevision: previous.revision } : {}),
     kind,
     title: title.trim(),
-    email: previous?.email || email,
+    email: draft.email.trim(),
     ...(kind === 'business' ? { taxId, address: address.trim(), phone: phone.trim(), bankName: bankName.trim(), bankAccount: bankAccount.trim() } : {}),
   }
 }
@@ -92,6 +92,8 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   const [savingProfile, setSavingProfile] = useState(false)
   const [profileError, setProfileError] = useState<string | null>(null)
   const [operations] = useState(() => createOperationIds())
+  const draftEmail = draft?.email.trim() ?? ''
+  const knownEmail = overview?.defaults.email || (isValidEmail(draftEmail) ? draftEmail : '')
 
   useEffect(() => invoice.subscribe((event) => {
     if (event.type !== 'invoices-changed') return
@@ -135,7 +137,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   }
 
   function requireDetails(profile: InvoiceProfile | null, from: 'request' | 'settings') {
-    if (profile && overview) editProfile(from, createProfileDraft(profile, overview.capabilities.specialRequiredFields))
+    if (profile && overview) editProfile(from, createProfileDraft(knownEmail, profile, overview.capabilities.specialRequiredFields))
   }
 
   async function submit() {
@@ -180,7 +182,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
     if (step?.kind !== 'profile' || !overview || savingProfile) return
     const { from, draft: edited } = step
     const previous = findProfile(overview.profiles, edited.id)
-    const content = buildProfileInput(edited, previous, overview.defaults.email ?? draft?.email ?? '')
+    const content = buildProfileInput(edited, previous)
     setSavingProfile(true)
     setProfileError(null)
     const result = await settle(() => invoice.saveProfile({ ...content, clientRequestId: operations.idFor(content) }))
@@ -310,7 +312,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
             setDraft({ ...draft, profileId: profile.id, type, email: draft.email || profile.email })
             if (type === 'special' && !canUseSpecialInvoice(profile, overview.capabilities.specialRequiredFields)) requireDetails(profile, 'request')
           }}
-          onAddProfile={() => editProfile('request', createProfileDraft())}
+          onAddProfile={() => editProfile('request', createProfileDraft(knownEmail))}
           onSubmit={() => void submit()}
           onShowRequests={() => { setStep(null); refreshRequests() }}
           onClose={() => { if (!submitting) setStep(null) }}
@@ -320,8 +322,8 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
         <InvoiceProfilesDialog
           overview={overview}
           onMakeDefault={(profile) => void updateDefaults({ profileId: profile.id, type: settleInvoiceType(overview.defaults.type, profile, overview) })}
-          onEdit={(profile) => editProfile('profiles', createProfileDraft(profile))}
-          onAdd={() => editProfile('profiles', createProfileDraft())}
+          onEdit={(profile) => editProfile('profiles', createProfileDraft(knownEmail, profile))}
+          onAdd={() => editProfile('profiles', createProfileDraft(knownEmail))}
           onClose={() => setStep(null)}
         />
       )}

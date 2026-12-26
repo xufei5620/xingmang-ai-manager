@@ -5,7 +5,7 @@ import { Segmented } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
 import type { Day, DayRange } from '../records/calendar'
 import { DayRangeChip } from '../records/DayRangeMenu'
-import { formatMoney, type Currency } from '../records/money'
+import { formatMoney, formatSpent, type Currency } from '../records/money'
 import { EmptyRecords, SectionTitle } from '../records/RecordParts'
 import { buildUsageChart, type UsageChart } from './usage-chart'
 import { describePartialUsage, summarizeShares, type UsageShare } from './usage-view'
@@ -34,7 +34,7 @@ function UsageBars({ chart, tall, currency, onOpenDays }: { chart: UsageChart; t
             disabled={!bar.amount}
             onClick={() => onOpenDays(bar.span)}
           >
-            <span style={{ bottom: bar.ratio * height + 4 }}>{chart.namesBars && <em>{bar.label}</em>}{formatMoney(bar.amount, currency)}</span>
+            <span style={{ bottom: bar.ratio * height + 4 }}>{chart.namesBars && <em>{bar.label}</em>}{formatSpent(bar.amount, currency)}</span>
             <i style={{ height: bar.amount ? Math.max(2, bar.ratio * height) : 0 }} />
             {bar.showAxisLabel && <small className={classNames(bar.isToday && 'today')}>{bar.axisLabel}</small>}
           </button>
@@ -51,7 +51,7 @@ function ShareRow({ share, highest, currency, onOpen }: { share: UsageShare | { 
       <span className="usage-share-name">
         {known ? <UsageMark sourceId={known.sourceId} size={26} /> : <UsageCircle size={26}><Icon name="ellipsis" size={15} /></UsageCircle>}
         <span>{known ? known.model ?? describeUsageSource(known.sourceId) : '其他'}</span>
-        <b>{formatMoney(share.amount, currency)}</b>
+        <b>{formatSpent(share.amount, currency)}</b>
       </span>
       <span className="usage-share-bar"><i style={{ width: `${share.amount / highest * 100}%` }} /></span>
     </button>
@@ -90,7 +90,7 @@ export function UsageOverview({ overview, recent, range, span, today, earliest, 
       <div className="usage-overview">
         <div className="rec-card usage-total">
           <div>
-            <span><small>总用量</small><b>{formatMoney(overview.totalAmount, currency)}</b></span>
+            <span><small>总用量</small><b>{formatSpent(overview.totalAmount, currency)}</b></span>
             <DayRangeChip range={range} today={today} earliest={earliest} onChange={onRangeChange} />
           </div>
           <UsageBars chart={buildUsageChart({ span, today, daily: overview.daily, hourly: overview.hourly })} tall={rowCount > 4} currency={currency} onOpenDays={onOpenDays} />

@@ -83,7 +83,10 @@ export function describeWeekday(day: Day): string {
 
 export function describeDayRange(range: DayRange): string {
   if ('preset' in range) return presetLabels[range.preset]
-  return range.from === range.to ? describeDay(range.from) : `${describeDay(range.from)} 至 ${describeDay(range.to)}`
+  if (range.from === range.to) return describeDay(range.from)
+  // 跨年的不写年份，会出现“12 月 20 日 至 12 月 20 日”。
+  const describe = range.from.slice(0, 4) === range.to.slice(0, 4) ? describeDay : describeFullDay
+  return `${describe(range.from)} 至 ${describe(range.to)}`
 }
 
 export interface CalendarMonth {

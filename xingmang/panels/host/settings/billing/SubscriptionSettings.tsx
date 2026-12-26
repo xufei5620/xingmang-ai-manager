@@ -87,6 +87,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
 
   async function buyWithBalance(option: PlanOption) {
     setBuying(true)
+    // 在线付的那一单可能只是到账晚了，先弄清楚再扣余额，免得同一个套餐买两次。
+    if (!await flow.controller.clearPrevious()) return setBuying(false)
     const result = await settle(() => billing.subscription.purchaseWithBalance({ planId: Number(option.id) }))
     setBuying(false)
     showToast({ text: result.ok ? `${option.title} 已开通` : result.error.customerMessage })
@@ -110,11 +112,6 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
     refresh()
   }
 
-  function continuePayment(order: OrderRecord) {
-    if (flow.controller.getState().payment?.tradeNo === order.number) flow.controller.resume()
-    else showToast({ text: '原支付页面已关闭，请选择套餐后重新支付' })
-  }
-
   const data: SubscriptionData = !value
     ? { status: loaded.status === 'failed' ? 'failed' : 'loading' }
     : {
@@ -122,7 +119,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         plans,
         subscriptions,
         preference: value.capabilities.supportsSubscriptionPreference ? preference ?? value.self?.billingPreference ?? null : null,
-        recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId).filter(({ kind }) => kind === 'subscription') : [],
+        recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNo).filter(({ kind }) => kind === 'subscription') : [],
       }
   return (
     <>
@@ -141,7 +138,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         onRecharge={() => openSection('recharge')}
         onShowOrders={() => openSection('orders')}
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
-        onContinuePayment={continuePayment}
+        onContinuePayment={flow.resume}
         onRetry={retry}
       />
       {flow.dialog}

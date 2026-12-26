@@ -113,8 +113,8 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   })
 
   const recentOrders = useMemo(
-    () => (orders.status === 'ready' && siteId ? toOrderRecords(orders.value, siteId).filter(({ kind }) => kind !== 'subscription') : []),
-    [orders, siteId],
+    () => (orders.status === 'ready' && siteId ? toOrderRecords(orders.value, siteId, flow.openTradeNo).filter(({ kind }) => kind !== 'subscription') : []),
+    [orders, siteId, flow.openTradeNo],
   )
   const data: RechargeData = !info || !siteId
     ? { status: loaded.status === 'failed' ? 'failed' : 'loading' }
@@ -130,16 +130,6 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     const latest = snapshot.ok ? snapshot.data : null
     setCode({ ...emptyCode, done: describeRedemption(result.data.quotaAdded, result.data.type, latest?.quotaPerUnit ?? null, latest?.displayAmount ?? null) })
     refreshOrders()
-  }
-
-  function continuePayment(order: OrderRecord) {
-    const { payment } = flow.controller.getState()
-    if (payment?.tradeNo === order.number) return flow.controller.resume()
-    const original = orders.status === 'ready' ? orders.value.find(({ tradeNo }) => tradeNo === order.number) : undefined
-    if (!original || !info) return
-    setPicked(pickAmount(original.amount, info.amountOptions))
-    setPickedMethodId(original.paymentMethod)
-    showToast({ text: '原支付页面已关闭，请确认金额后重新支付' })
   }
 
   return (
@@ -163,7 +153,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         onUseCode={() => setCode(emptyCode)}
         onShowOrders={() => openSection('orders')}
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
-        onContinuePayment={continuePayment}
+        onContinuePayment={flow.resume}
         onRetry={retry}
       />
       {flow.dialog}

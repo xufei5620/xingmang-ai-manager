@@ -1,3 +1,4 @@
+import { isValidEmail } from './invoice-view'
 import type { InvoiceProfile, InvoiceProfileDetailField, InvoiceProfileKind } from '../../../../core/invoice-contract'
 
 export interface InvoiceProfileDraft extends Record<InvoiceProfileDetailField, string> {
@@ -6,6 +7,9 @@ export interface InvoiceProfileDraft extends Record<InvoiceProfileDetailField, s
   kind: InvoiceProfileKind
   title: string
   taxId: string
+  /** 收发票的邮箱。已经有能用的就不问，存的时候沿用那个。 */
+  email: string
+  asksEmail: boolean
   pasted: string
   /** 从粘贴的那段里认出几项。 */
   recognizedCount: number
@@ -16,12 +20,16 @@ export interface InvoiceProfileDraft extends Record<InvoiceProfileDetailField, s
   requiredFields: ReadonlyArray<InvoiceProfileDetailField>
 }
 
-export function createProfileDraft(profile?: InvoiceProfile, requiredFields: ReadonlyArray<InvoiceProfileDetailField> = []): InvoiceProfileDraft {
+/** knownEmail 是客户已经设过的接收邮箱；抬头必须带邮箱，一个都没有时才出那一栏。 */
+export function createProfileDraft(knownEmail: string, profile?: InvoiceProfile, requiredFields: ReadonlyArray<InvoiceProfileDetailField> = []): InvoiceProfileDraft {
+  const email = profile?.email || knownEmail
   return {
     id: profile?.id ?? null,
     kind: profile?.kind ?? 'business',
     title: profile?.title ?? '',
     taxId: profile?.taxId ?? '',
+    email,
+    asksEmail: email === '',
     address: profile?.address ?? '',
     phone: profile?.phone ?? '',
     bankName: profile?.bankName ?? '',
@@ -47,6 +55,28 @@ function firstMatch(text: string, pattern: RegExp): string {
   return pattern.exec(text)?.[1]?.trim() ?? ''
 }
 
+const bankLabel = /(?:账号|帐号|账户|帐户|卡号|开户|银行)/
+const taxLabel = /(?:税号|纳税人识别号|信用代码|税务登记号)[^:：\n0-9A-Za-z]*[:：]?\s*((?:[0-9A-Za-z]+[ \t-]*)+)/
+
+/** 先认写明“税号”的那一串，中间有空格也接起来；没写明的，像银行账号的不算。 */
+function recognizeTaxId(text: string): string {
+  let joined = ''
+  let shorter = ''
+  for (const part of firstMatch(text, taxLabel).split(/[ \t-]+/)) {
+    joined += part
+    if (joined.length === 18) return joined.toUpperCase()
+    if (joined.length === 15) shorter = joined.toUpperCase()
+  }
+  if (shorter) return shorter
+  for (const line of text.split(/\n|[;；]/)) {
+    if (bankLabel.test(line)) continue
+    const found = firstMatch(line, /(?:^|[^0-9A-Za-z])([0-9A-Za-z]{18}|[0-9A-Za-z]{15})(?![0-9A-Za-z])/).toUpperCase()
+    // 统一社会信用代码以 91、92 这类开头；别的一长串纯数字多半是银行账号，不猜。
+    if (/[A-Z]/.test(found) || /^9[1-3]\d{16}$/.test(found)) return found
+  }
+  return ''
+}
+
 export interface RecognizedProfile extends Record<InvoiceProfileDetailField, string> {
   title: string
   taxId: string
@@ -58,7 +88,7 @@ export function recognizeInvoiceText(text: string): RecognizedProfile {
   return {
     title: firstMatch(text, /(?:名称|抬头|单位|公司名)[^:：\n]*[:：]\s*([^\n;；]+)/)
       || lines.find((line) => /(?:公司|工作室|商行|店|厂|中心|学校|合作社|事务所)[）)]?$/.test(line)) || '',
-    taxId: firstMatch(text, /(?:^|[^0-9A-Za-z])([0-9A-Za-z]{18}|[0-9A-Za-z]{15})(?![0-9A-Za-z])/).toUpperCase(),
+    taxId: recognizeTaxId(text),
     address: firstMatch(text, /地址[^:：\n]*[:：]\s*([^\n;；]*?)(?:\s+[\d-]{7,})?\s*(?:\n|[;；]|$)/),
     phone: firstMatch(text, /(?:电话|地址[^\n]*?)[^\d\n]*?(\d{3,4}-?\d{7,8}|1\d{10})(?!\d)/),
     bankName: firstMatch(text, /(?:开户行|开户银行)[^:：\n]*[:：]\s*([^\d\n;；]+)/),
@@ -81,7 +111,7 @@ export function applyPastedText(draft: InvoiceProfileDraft, pasted: string): Inv
 }
 
 export function canSaveProfile(draft: InvoiceProfileDraft): boolean {
-  if (draft.title.trim() === '') return false
+  if (draft.title.trim() === '' || (draft.asksEmail && !isValidEmail(draft.email.trim()))) return false
   if (draft.kind === 'personal') return draft.requiredFields.length === 0
   return draft.taxId !== '' && findTaxIdProblem(draft.taxId) === null && draft.requiredFields.every((field) => draft[field].trim() !== '')
 }

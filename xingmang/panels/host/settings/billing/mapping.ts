@@ -76,7 +76,7 @@ export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, to
     methodLabel: resolveMethodLabel(payment.methodType, payment.methodName),
     // 不认得的货币不写数，写成 ¥ 会看错。
     payable: payment.payable && currency ? payment.payable.amount : null,
-    ...(currency ? { payableCurrency: currency } : {}),
+    payableCurrency: currency || 'CNY',
     tradeNo: payment.tradeNo,
     purpose: payment.kind === 'topup'
       ? { kind: 'topup', credited: payment.creditedUsd, currency: accountCurrency, newBalance }
@@ -111,7 +111,7 @@ function describePaidTime({ createdAt, completedAt, status }: TopupOrder): strin
   return day === toLocalDay(createdAt) ? time : `${day} ${time}`
 }
 
-export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['siteId'], invoiceOrders: readonly InvoiceOrder[]): OrderRecord {
+export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['siteId'], invoiceOrders: readonly InvoiceOrder[], openTradeNo: string | null): OrderRecord {
   const kind = resolveOrderKind(order, siteId)
   const mark = resolveMethodMark(order.paymentMethod)
   const inYuan = yuanChannels.has(normalizeMethod(order.paymentProvider || order.paymentMethod))
@@ -126,6 +126,7 @@ export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['si
     currency: mark === 'balance' ? accountCurrency : 'CNY',
     creditCurrency: accountCurrency,
     status: orderStatusNames[order.status],
+    canContinue: order.status === 'pending' && openTradeNo !== null && order.tradeNo === openTradeNo,
     day: toLocalDay(order.createdAt),
     time: toLocalTime(order.createdAt),
     paidTime: describePaidTime(order),

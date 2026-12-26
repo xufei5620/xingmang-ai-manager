@@ -8,7 +8,7 @@ import { MethodPicker, PayPanel } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
 import { EmptyRecords, RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
-import { cleanCustomAmount, formatTidyMoney, resolveTopupAmount, resolveTopupStep, type AmountChoice, type TopupMethod, type TopupQuote } from './recharge-view'
+import { cleanCustomAmount, findCustomAmountProblem, formatTidyMoney, resolveTopupAmount, resolveTopupStep, type AmountChoice, type TopupMethod, type TopupQuote } from './recharge-view'
 import '../records/records.css'
 import './recharge.css'
 
@@ -59,7 +59,8 @@ export function RechargePage(props: RechargePageProps) {
   const { amounts, minimum, methods, supportsCodes, recentOrders } = data
   const method = methods.find(({ id }) => id === methodId) ?? null
   const amount = resolveTopupAmount(choice, customAmount)
-  const step = resolveTopupStep({ amount, minimum, method, quote, paying, currency: amountCurrency })
+  const problem = findCustomAmountProblem(choice, customAmount)
+  const step = resolveTopupStep({ amount, problem, minimum, method, quote, paying, currency: amountCurrency })
   const showsResult = balance !== null && quote.status === 'ready' && (step.kind === 'pay' || paying)
 
   function act() {
@@ -86,7 +87,7 @@ export function RechargePage(props: RechargePageProps) {
                     ? (
                         <label className="recharge-custom">
                           <span>{amountCurrency === 'CNY' ? '¥' : '$'}</span>
-                          <input ref={customInput} autoFocus inputMode="numeric" autoComplete="off" aria-label="自定义金额" placeholder="输入金额" value={customAmount} disabled={paying} onChange={(event) => props.onCustomAmountChange(cleanCustomAmount(event.target.value))} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && step.kind !== 'enter-amount') act() }} />
+                          <input ref={customInput} autoFocus inputMode="numeric" autoComplete="off" aria-label="自定义金额" aria-invalid={problem !== null} placeholder="输入金额" value={customAmount} disabled={paying} onChange={(event) => props.onCustomAmountChange(cleanCustomAmount(event.target.value))} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && step.kind !== 'enter-amount') act() }} />
                         </label>
                       )
                     : <button type="button" className="other" disabled={paying} onClick={() => props.onChoose('custom')}>自定义金额</button>}

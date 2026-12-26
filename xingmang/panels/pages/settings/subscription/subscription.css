@@ -34,3 +34,5 @@
   .plan-option > b { font-size: 21px; }
   .plan-option small { margin-left: 3px; }
 }
+.plan-short { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; font-size: 14px; color: var(--ink-2); }
+.plan-short button { color: var(--blue); font-weight: 500; border-radius: 6px; }

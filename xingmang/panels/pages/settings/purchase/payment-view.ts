@@ -4,10 +4,12 @@ import { formatMoney, type Currency } from '../records/money'
 /**
  * waiting：支付窗口开着。
  * confirming：窗口关了，正在查这一单付没付成；关窗口不等于没付。
+ * crediting：站点说钱已经收到，正在入账。不能再付一次。
  * unconfirmed：查了一段时间还没结果，要客户自己再查。
+ * review：站点入账没成，分不清钱收没收到，要客服核对。
  * expired：过了支付时间，站点说这一单没付成。
  */
-export type PaymentStage = 'waiting' | 'confirming' | 'unconfirmed' | 'success' | 'failed' | 'expired'
+export type PaymentStage = 'waiting' | 'confirming' | 'crediting' | 'unconfirmed' | 'review' | 'success' | 'failed' | 'expired'
 
 export interface PaymentRecord {
   stage: PaymentStage
@@ -16,8 +18,7 @@ export interface PaymentRecord {
   methodLabel: string
   /** 实付多少。没读到是 null，写“—”，不猜。 */
   payable: number | null
-  /** 不给就是人民币。 */
-  payableCurrency?: Currency
+  payableCurrency: Currency
   tradeNo: string | null
   purpose:
     | {
@@ -46,9 +47,11 @@ export function describePayment({ stage, methodLabel, purpose }: PaymentRecord):
   switch (stage) {
     case 'waiting': return { title: `等待${methodLabel}付款`, description: '请在支付窗口中完成付款' }
     case 'confirming': return { title: '正在确认', description: `支付窗口已关闭。如已付款，${arrival}` }
+    case 'crediting': return { title: '已收到付款', description: `正在入账，${purpose.kind === 'topup' ? '完成后余额将自动更新' : '完成后订阅将自动开通'}，请勿重复支付` }
+    case 'review': return { title: '暂未确认到账', description: '如已付款，请联系客服核对，不要重复支付' }
     case 'unconfirmed': return { title: '暂未确认到账', description: `如已付款，${arrival}` }
-    case 'failed': return { title: '支付失败', description: '本次未扣款，请重新支付' }
-    case 'expired': return { title: '支付已超时', description: '订单未支付，请重新支付；如已扣款，请联系客服' }
+    case 'failed': return { title: '支付失败', description: '如已扣款，请先联系客服，不要重复支付' }
+    case 'expired': return { title: '支付已超时', description: '如已扣款，请先联系客服，不要重复支付' }
     case 'success': return purpose.kind === 'topup'
       ? { title: '充值成功', description: purpose.newBalance === null ? '已到账，余额正在更新' : purpose.credited === null ? '余额已更新' : `已到账 ${formatMoney(purpose.credited, purpose.currency)}` }
       : { title: `${purpose.planTitle} 已开通`, description: purpose.endsLabel ?? '' }

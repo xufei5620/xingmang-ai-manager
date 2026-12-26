@@ -18,7 +18,7 @@ function installFakeBridge() {
   let orderNumber = 0
   const snapshot = () => ({ siteId: 'xm', quota: balance * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: balance })
   const setPayment = (next) => { payment = next; emit('payments', { type: 'payment-changed', sessionRevision: 1, payment }) }
-  const newPayment = (change) => ({ tradeNo: `USR${orderNumber}`, stage: 'waiting', methodType: 'alipay', methodName: '支付宝', payable: null, topupAmount: null, creditedUsd: null, planId: null, planTitle: null, createdAt: new Date().toISOString(), expiresAt: null, canReopen: true, ...change })
+  const newPayment = (change) => ({ tradeNo: `USR${orderNumber}`, stage: 'waiting', methodType: 'alipay', methodName: '支付宝', payable: null, topupAmount: null, creditedUsd: null, planId: null, planTitle: null, createdAt: new Date().toISOString(), expiresAt: null, canReopen: true, acknowledged: false, ...change })
   const plan = { id: 3, title: '进阶套餐', subtitle: '', priceAmount: 10, currency: 'USD', durationUnit: 'month', durationValue: 1, customSeconds: 0, allowBalancePay: true, allowWalletOverflow: true, maxPurchasePerUser: 0, totalAmount: 10_000_000, upgradeGroup: '', downgradeGroup: '', quotaResetPeriod: 'monthly', quotaResetCustomSeconds: 0, supportedProviders: ['epay'] }
   const orders = [
     { id: 9, amount: 20, paidAmount: 18, tradeNo: 'USR900', paymentMethod: 'alipay', paymentProvider: 'epay', createdAt: '2026-12-20T03:00:00Z', completedAt: '2026-12-20T03:01:00Z', status: 'success' },
@@ -71,8 +71,8 @@ function installFakeBridge() {
         payments: {
           getCurrent: async () => ok(payment),
           check: record('check', async () => ok(payment)),
-          reopen: record('reopen', async () => { setPayment({ ...payment, stage: 'waiting' }); return ok(payment) }),
-          acknowledge: record('acknowledge', async () => ok({ acknowledged: true })),
+          reopen: record('reopen', async () => { setPayment({ ...payment, stage: 'waiting', acknowledged: false }); return ok(payment) }),
+          acknowledge: record('acknowledge', async () => { if (payment) setPayment(['success', 'failed', 'expired'].includes(payment.stage) ? null : { ...payment, acknowledged: true }); return ok({ acknowledged: true }) }),
           subscribe: listen('payments'),
         },
         usage: {
@@ -93,7 +93,7 @@ function installFakeBridge() {
     },
   }
   window.xingmangUi = api
-  window.fakeHost = { calls, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost = { calls, setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
 export default function register({ check, open }) {
@@ -161,7 +161,7 @@ export default function register({ check, open }) {
   })
 
   check('after a restart the unfinished order is shown first and a new one needs another click', async (page) => {
-    const payment = { tradeNo: 'USR-restart', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false }
+    const payment = { tradeNo: 'USR-restart', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: false }
     await openRecharge(page, { payment })
     await payDialog(page).waitFor()
     assert.match(await payDialog(page).innerText(), /正在确认[\s\S]*USR-restart/)
@@ -174,6 +174,57 @@ export default function register({ check, open }) {
     await payDialog(page).getByText('等待支付宝付款').waitFor()
     assert.deepEqual(await called(page, 'acknowledge'), [[{ tradeNo: 'USR-restart' }]])
     assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  check('an order the customer has already closed stays quiet after a restart', async (page) => {
+    const payment = { tradeNo: 'USR-seen', kind: 'topup', stage: 'unconfirmed', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: true }
+    await openRecharge(page, { payment })
+    await settings(page).getByRole('button', { name: '$20', exact: true }).waitFor()
+    await push(page, { stage: 'expired' })
+    await page.waitForTimeout(300)
+    assert.equal(await payDialog(page).count(), 0)
+    await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
+    await payDialog(page).getByText('等待支付宝付款').waitFor()
+  })
+
+  check('a payment that may have been taken can be closed but not paid again', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
+    await payDialog(page).waitFor()
+    for (const stage of ['crediting', 'review', 'unconfirmed']) {
+      await push(page, { stage, canReopen: false })
+      assert.equal(await payDialog(page).getByRole('button', { name: '关闭' }).count(), 1)
+      assert.equal(await payDialog(page).getByRole('button', { name: /重新支付|重新打开/ }).count(), 0)
+      assert.doesNotMatch(await payDialog(page).innerText(), /未扣款/)
+    }
+    await payDialog(page).getByRole('button', { name: '关闭' }).click()
+    assert.equal(await payDialog(page).count(), 0)
+  })
+
+  check('the balance is not spent on a plan while an online payment has no result', async (page) => {
+    const payment = { tradeNo: 'USR-plan', kind: 'subscription', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 71.5, currency: 'CNY' }, topupAmount: null, creditedUsd: null, planId: 3, planTitle: '进阶套餐', createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: false }
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '订阅套餐' }).click()
+    await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+    // The page has not heard about it yet; the main process already knows.
+    await page.evaluate((value) => window.fakeHost.setQuietly(value), payment)
+    await settings(page).getByRole('button', { name: '立即支付 $10' }).click()
+    await payDialog(page).waitFor()
+    assert.match(await payDialog(page).innerText(), /¥71\.50/)
+    assert.equal((await called(page, 'buyWithBalance')).length, 0)
+  })
+
+  check('a decimal amount is refused instead of being rounded into another one', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '自定义金额' }).click()
+    const input = settings(page).getByRole('textbox', { name: '自定义金额' })
+    await input.fill('8.5')
+    assert.equal(await input.inputValue(), '8.5')
+    assert.equal(await settings(page).getByRole('button', { name: '只能填整数' }).isDisabled(), true)
+    await input.press('Enter')
+    assert.equal((await called(page, 'createTopup')).length, 0)
   })
 
   check('an order that could not be placed is reported once and never retried by itself', async (page) => {

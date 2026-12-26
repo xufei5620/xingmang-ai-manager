@@ -11,7 +11,7 @@ import { formatMoney, type Currency } from '../records/money'
 import { RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsHeading } from '../records/SettingsRows'
-import { billingPreferences, describeEndDay, describePlanQuota, describeSubscriptionEnd, resolveSubscriptionPhase, type CurrentSubscription, type PlanQuota } from './subscription-view'
+import { billingPreferences, describeChargeSource, describeEndDay, describePlanQuota, describeSubscriptionEnd, resolveSubscriptionPhase, type CurrentSubscription, type PlanQuota } from './subscription-view'
 import '../records/records.css'
 import './subscription.css'
 
@@ -24,8 +24,7 @@ export interface PlanOption {
   /** 名字照站点返回的写，不自己编等级。 */
   title: string
   price: number
-  /** 价格是哪种货币。不给就是人民币。 */
-  priceCurrency?: Currency
+  priceCurrency: Currency
   /** 例如“/ 月”，见 describePlanPeriod。 */
   periodLabel: string
   quota: PlanQuota
@@ -72,11 +71,11 @@ export interface SubscriptionPageProps {
 
 const purchaseLabels = { buy: '立即支付', renew: '续订', switch: '更换套餐' } as const
 
-function formatPrice({ price, priceCurrency = 'CNY' }: Pick<PlanOption, 'price' | 'priceCurrency'>): string {
+function formatPrice({ price, priceCurrency }: Pick<PlanOption, 'price' | 'priceCurrency'>): string {
   return formatMoney(price, priceCurrency, Number.isInteger(price) ? 0 : 2)
 }
 
-function SubscriptionCard({ subscription, today, currency }: { subscription: CurrentSubscription; today: Day; currency: Currency }) {
+function SubscriptionCard({ subscription, source, today, currency }: { subscription: CurrentSubscription; source: string | null; today: Day; currency: Currency }) {
   const phase = resolveSubscriptionPhase(subscription, today)
   const { quota, usedAmount, planTitle } = subscription
   const limit = typeof quota.amount === 'number' ? quota.amount : null
@@ -86,12 +85,12 @@ function SubscriptionCard({ subscription, today, currency }: { subscription: Cur
       <span className="plan-mark"><Icon name={phase === 'ended' ? 'calendar-x-2' : 'badge-check'} size={22} /></span>
       <div className="plan-current-name"><b>{planTitle}</b><small>{describeSubscriptionEnd(subscription, phase, today)}</small></div>
       {phase === 'ended'
-        ? <span className="plan-current-note">当前从余额扣费</span>
+        ? <span className="plan-current-note">{source}</span>
         : (
             <div className="plan-current-usage">
               <div>
-                <span>{phase === 'exhausted' ? `${period}额度已用完，当前从余额扣费` : usedAmount === null ? '已使用 —' : `${period}已使用 ${formatMoney(usedAmount, currency)}`}</span>
-                <small>{quota.amount === 'unlimited' ? '不限量' : limit === null ? '' : `共 ${formatMoney(limit, currency, Number.isInteger(limit) ? 0 : 2)}`}</small>
+                <span>{phase === 'exhausted' ? `${period}额度已用完${source === null ? '' : `，${source}`}` : usedAmount === null ? '已使用 —' : `${period}已使用 ${formatMoney(usedAmount, currency)}`}</span>
+                <small>{quota.amount === 'unlimited' ? '不限量' : limit === null ? '' : `${phase === 'exhausted' ? `${period}额度共` : '共'} ${formatMoney(limit, currency, Number.isInteger(limit) ? 0 : 2)}`}</small>
               </div>
               {limit !== null && limit > 0 && usedAmount !== null && <span className="plan-progress"><i style={{ width: `${Math.min(100, usedAmount / limit * 100)}%` }} /></span>}
             </div>
@@ -104,21 +103,37 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
   if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed onRetry={onRetry} /></SettingsPage>
   const { plans, subscriptions, preference, recentOrders } = data
-  const current = subscriptions.map((subscription) => <SubscriptionCard key={subscription.id} subscription={subscription} today={today} currency={quotaCurrency} />)
+  const current = subscriptions.map((subscription) => <SubscriptionCard key={subscription.id} subscription={subscription} source={describeChargeSource(subscription, subscriptions, preference, today)} today={today} currency={quotaCurrency} />)
+  const chosenPreference = billingPreferences.find(({ value }) => value === preference)
+  const settings = (
+    <>
+      {preference !== null && subscriptions.length > 0 && (
+        <>
+          <SettingsHeading>扣费顺序</SettingsHeading>
+          <div className="rec-card plan-preference">
+            <span>{chosenPreference?.description}</span>
+            <Segmented label="扣费顺序" options={billingPreferences} value={preference} onChange={onPreferenceChange} />
+          </div>
+        </>
+      )}
+      <RecentOrders title="订阅记录" orders={recentOrders} today={today} onShowAll={onShowOrders} onOpenOrder={onOpenOrder} onContinuePayment={onContinuePayment} />
+    </>
+  )
   if (plans.length === 0) {
     return (
       <SettingsPage section="subscription">
         {current}
         <div className="rec-card plan-none"><img src={emptyBird} height={150} alt="" /><b>暂无可购买的套餐</b><Button onClick={onRecharge}>余额充值</Button></div>
+        {settings}
       </SettingsPage>
     )
   }
 
   const plan = plans.find(({ id }) => id === selectedPlanId) ?? null
   // 价格和余额不是同一种货币时够不够由站点算，这里不换算、不拦。
-  const canAfford = plan !== null && balance !== null && ((plan.priceCurrency ?? 'CNY') !== quotaCurrency || balance >= plan.price)
+  const canAfford = plan !== null && balance !== null && (plan.priceCurrency !== quotaCurrency || balance >= plan.price)
   const method = plan?.paymentMethods.find(({ id }) => id === paymentMethodId && (id !== balancePaymentId || canAfford)) ?? null
-  const chosenPreference = billingPreferences.find(({ value }) => value === preference)
+  const missing = plan !== null && balance !== null && plan.priceCurrency === quotaCurrency && plan.paymentMethods.some(({ id }) => id === balancePaymentId) ? plan.price - balance : 0
   return (
     <SettingsPage section="subscription">
       {current}
@@ -145,6 +160,7 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
             value={method?.id ?? null}
             onChange={onSelectPaymentMethod}
           />
+          {missing > 0 && <div className="plan-short"><span>余额不足，还差 {formatMoney(Math.ceil(missing * 100) / 100, quotaCurrency)}</span><button type="button" onClick={onRecharge}>去充值</button></div>}
         </div>
         <PayPanel
           title={plan?.title ?? '请选择套餐'}
@@ -157,16 +173,7 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
           {paying ? <Working label="正在下单" /> : !plan ? '请选择套餐' : !method ? '请选择支付方式' : `${purchaseLabels[plan.purchase]} ${formatPrice(plan)}`}
         </PayPanel>
       </div>
-      {preference !== null && subscriptions.length > 0 && (
-        <>
-          <SettingsHeading>扣费顺序</SettingsHeading>
-          <div className="rec-card plan-preference">
-            <span>{chosenPreference?.description}</span>
-            <Segmented label="扣费顺序" options={billingPreferences} value={preference} onChange={onPreferenceChange} />
-          </div>
-        </>
-      )}
-      <RecentOrders title="订阅记录" orders={recentOrders} today={today} onShowAll={onShowOrders} onOpenOrder={onOpenOrder} onContinuePayment={onContinuePayment} />
+      {settings}
     </SettingsPage>
   )
 }

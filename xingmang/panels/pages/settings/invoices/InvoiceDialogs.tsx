@@ -22,14 +22,17 @@ interface InvoiceDialogProps {
   topPercent: number
   className?: string
   onClose(): void
+  /** 内容再长，这一行也一直看得到。 */
+  footer: ReactNode
   children: ReactNode
 }
 
-function InvoiceDialog({ label, width, topPercent, className, onClose, children }: InvoiceDialogProps) {
+function InvoiceDialog({ label, width, topPercent, className, onClose, footer, children }: InvoiceDialogProps) {
   return (
     <Dialog label={label} width={width} topPercent={topPercent} className={classNames('invoice-dialog', className)} onClose={onClose}>
       <button type="button" className="invoice-close" title="关闭 Esc" aria-label="关闭" onClick={onClose}><Icon name="x" size={19} /></button>
-      {children}
+      <div className="invoice-scroll">{children}</div>
+      {footer}
     </Dialog>
   )
 }
@@ -88,13 +91,13 @@ function OrderPicker({ months, draft, today, locked, onChange }: { months: Reado
   )
 }
 
-function ProfilePicker({ profiles, value, onChoose, onAdd }: { profiles: ReadonlyArray<InvoiceProfile>; value: InvoiceProfile | null; onChoose(profile: InvoiceProfile): void; onAdd(): void }) {
+function ProfilePicker({ profiles, value, locked, onChoose, onAdd }: { profiles: ReadonlyArray<InvoiceProfile>; value: InvoiceProfile | null; locked: boolean; onChoose(profile: InvoiceProfile): void; onAdd(): void }) {
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const close = () => setOpen(false)
   return (
     <>
-      <button ref={button} type="button" className="rec-chip invoice-picker" aria-haspopup="menu" aria-expanded={open} aria-label={`发票抬头，${value?.title ?? '选择抬头'}`} onClick={() => setOpen(true)}>
+      <button ref={button} type="button" className="rec-chip invoice-picker" disabled={locked} aria-haspopup="menu" aria-expanded={open} aria-label={`发票抬头，${value?.title ?? '选择抬头'}`} onClick={() => setOpen(true)}>
         <span>{value?.title ?? '选择抬头'}</span><Icon name="chevron-down" size={15} />
       </button>
       {open && (
@@ -143,14 +146,28 @@ export function InvoiceRequestDialog({ draft, overview, today, submitting, error
   const { kind } = draft.purpose
   const title = requestTitles[kind]
   return (
-    <InvoiceDialog label={title} width={620} topPercent={104 / 9} className="request" onClose={onClose}>
+    <InvoiceDialog
+      label={title} width={620} topPercent={104 / 9} className="request" onClose={onClose}
+      footer={(
+        <>
+          <DialogError message={outcomeUnknown ? '未收到结果，请先查看开票记录' : error} />
+          <div className="invoice-submit">
+            <span><small>开票金额</small><b>{formatFen(check.totalMinor)}</b>{check.shortByMinor > 0 && <small className="short">还差 {formatFen(check.shortByMinor)} 可开票</small>}</span>
+            <Button disabled={submitting} onClick={onClose}>取消</Button>
+            {outcomeUnknown
+              ? <Button variant="primary" onClick={onShowRequests}>查看开票记录</Button>
+              : <Button variant="primary" disabled={!check.canSubmit || submitting} onClick={onSubmit}>{submitting ? <Working label="正在提交" /> : '提交申请'}</Button>}
+          </div>
+        </>
+      )}
+    >
       <h2>{title}</h2>
       {kind === 'resubmit' && draft.reason && <div className="invoice-note danger"><Icon name="triangle-alert" size={17} /><span>{draft.reason}</span></div>}
       {kind === 'reissue' && <div className="invoice-note"><Icon name="info" size={17} /><span>{draft.replacesSpecial ? '开具后，原发票将红冲；已抵扣的，需在电子税务局确认' : '开具后，原发票将红冲'}</span></div>}
       <h3>订单</h3>
       <OrderPicker months={groupOrdersByMonth(draft.orders, today)} draft={draft} today={today} locked={kind !== 'new' || submitting} onChange={onChange} />
       <div className="rec-card invoice-form">
-        <div><span>发票抬头</span><ProfilePicker profiles={overview.profiles} value={profile} onChoose={onChooseProfile} onAdd={onAddProfile} /></div>
+        <div><span>发票抬头</span><ProfilePicker profiles={overview.profiles} value={profile} locked={submitting} onChoose={onChooseProfile} onAdd={onAddProfile} /></div>
         {profile?.kind === 'business' && <div><span>税号</span><span className="value">{profile.taxId}</span></div>}
         {types.length > 1 && (
           <div>
@@ -162,14 +179,6 @@ export function InvoiceRequestDialog({ draft, overview, today, submitting, error
           <span>接收邮箱{check.updatesProfileEmail && <small>提交后，此抬头的邮箱会一起更改</small>}</span>
           <input className={classNames(!check.emailValid && 'invalid')} aria-label="接收邮箱" aria-invalid={!check.emailValid} autoComplete="off" value={draft.email} disabled={submitting} onChange={(event) => onChange({ ...draft, email: event.target.value.trim() })} />
         </div>
-      </div>
-      <DialogError message={outcomeUnknown ? '未收到结果，请先查看开票记录' : error} />
-      <div className="invoice-submit">
-        <span><small>开票金额</small><b>{formatFen(check.totalMinor)}</b>{check.shortByMinor > 0 && <small className="short">还差 {formatFen(check.shortByMinor)} 可开票</small>}</span>
-        <Button onClick={onClose}>取消</Button>
-        {outcomeUnknown
-          ? <Button variant="primary" onClick={onShowRequests}>查看开票记录</Button>
-          : <Button variant="primary" disabled={!check.canSubmit || submitting} onClick={onSubmit}>{submitting ? <Working label="正在提交" /> : '提交申请'}</Button>}
       </div>
     </InvoiceDialog>
   )
@@ -185,7 +194,16 @@ export interface InvoiceProfilesDialogProps {
 
 export function InvoiceProfilesDialog({ overview, onMakeDefault, onEdit, onAdd, onClose }: InvoiceProfilesDialogProps) {
   return (
-    <InvoiceDialog label="发票抬头" width={520} topPercent={150 / 9} onClose={onClose}>
+    <InvoiceDialog
+      label="发票抬头" width={520} topPercent={150 / 9} onClose={onClose}
+      footer={(
+        <div className="invoice-footer">
+          <Button onClick={onAdd}><Icon name="plus" size={16} />新增抬头</Button>
+          <span className="xm-spacer" />
+          <Button variant="primary" onClick={onClose}>完成</Button>
+        </div>
+      )}
+    >
       <h2>发票抬头</h2>
       {overview.profiles.length > 0 && (
         <div className="rec-card invoice-profiles">
@@ -199,11 +217,6 @@ export function InvoiceProfilesDialog({ overview, onMakeDefault, onEdit, onAdd, 
           ))}
         </div>
       )}
-      <div className="invoice-footer">
-        <Button onClick={onAdd}><Icon name="plus" size={16} />新增抬头</Button>
-        <span className="xm-spacer" />
-        <Button variant="primary" onClick={onClose}>完成</Button>
-      </div>
     </InvoiceDialog>
   )
 }
@@ -251,7 +264,20 @@ export function InvoiceProfileDialog({ draft, canRemove, saving, error, onChange
   const showProblem = draft.taxIdChecked && problem !== null
   const firstMissing = draft.requiredFields.find((field) => draft[field] === '')
   return (
-    <InvoiceDialog label="发票抬头" width={520} topPercent={150 / 9} onClose={onCancel}>
+    <InvoiceDialog
+      label="发票抬头" width={520} topPercent={150 / 9} onClose={onCancel}
+      footer={(
+        <>
+          <DialogError message={error} />
+          <div className="invoice-footer">
+            {canRemove && draft.id !== null && !completing && <Button variant="quiet" className="danger" disabled={saving} onClick={onRemove}>删除</Button>}
+            <span className="xm-spacer" />
+            <Button onClick={onCancel}>取消</Button>
+            <Button variant="primary" disabled={!canSaveProfile(draft) || saving} onClick={onSave}>{saving ? <Working label="正在保存" /> : '保存'}</Button>
+          </div>
+        </>
+      )}
+    >
       <div className="invoice-title">
         <h2>{completing ? '补充开票信息' : draft.id === null ? '新增抬头' : '编辑抬头'}</h2>
         {!completing && (
@@ -285,13 +311,7 @@ export function InvoiceProfileDialog({ draft, canRemove, saving, error, onChange
               : <Button variant="quiet" onClick={() => onChange({ ...draft, showDetails: true })}><Icon name="plus" size={15} />地址、电话和开户行</Button>}
           </>
         )}
-      </div>
-      <DialogError message={error} />
-      <div className="invoice-footer">
-        {canRemove && draft.id !== null && !completing && <Button variant="quiet" className="danger" disabled={saving} onClick={onRemove}>删除</Button>}
-        <span className="xm-spacer" />
-        <Button onClick={onCancel}>取消</Button>
-        <Button variant="primary" disabled={!canSaveProfile(draft) || saving} onClick={onSave}>{saving ? <Working label="正在保存" /> : '保存'}</Button>
+        {draft.asksEmail && <ProfileField icon="mail" label="接收邮箱" value={draft.email} onChange={(email) => onChange({ ...draft, email })} />}
       </div>
     </InvoiceDialog>
   )
@@ -305,14 +325,18 @@ export function InvoiceEmailDialog({ email, onSave, onClose }: { email: string; 
     else setRejected(true)
   }
   return (
-    <InvoiceDialog label="接收邮箱" width={440} topPercent={210 / 9} className="email" onClose={onClose}>
+    <InvoiceDialog
+      label="接收邮箱" width={440} topPercent={210 / 9} className="email" onClose={onClose}
+      footer={(
+        <div className="invoice-footer"><Button onClick={onClose}>取消</Button><Button variant="primary" onClick={save}>保存</Button></div>
+      )}
+    >
       <h2>接收邮箱</h2>
       <label className={classNames('invoice-field', rejected && 'invalid')}>
         <Icon name="mail" size={18} />
         <input data-autofocus aria-label="接收邮箱" aria-invalid={rejected} autoComplete="off" value={value} onChange={(event) => { setValue(event.target.value); setRejected(false) }} onKeyDown={(event) => event.key === 'Enter' && !event.nativeEvent.isComposing && save()} />
       </label>
       {rejected && <div className="invoice-problem" role="alert">请输入正确的邮箱</div>}
-      <div className="invoice-footer"><Button onClick={onClose}>取消</Button><Button variant="primary" onClick={save}>保存</Button></div>
     </InvoiceDialog>
   )
 }

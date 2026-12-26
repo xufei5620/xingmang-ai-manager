@@ -16,17 +16,18 @@ export interface OrderRecord {
   method: OrderPaymentMethod | null
   /** 实际付的钱。站点没给是 null，写“—”。 */
   amount: number | null
-  /** 付的是哪种货币，不给就是人民币。 */
-  currency?: Currency
+  currency: Currency
   status: OrderStatus
+  /** 待支付的这一单还能不能回到原来的付款页。不能的不出“继续支付”。 */
+  canContinue: boolean
   day: Day
   time: string
   paidTime: string | null
   /** 订单号或兑换编号。 */
   number: string
   creditedAmount: number | null
-  /** 到账金额和每月额度用的货币，不给就是人民币。 */
-  creditCurrency?: Currency
+  /** 到账金额和每月额度用的货币。 */
+  creditCurrency: Currency
   monthlyQuota: number | null
   /** 能不能去开发票：available 可以开，issued 开过或正在开，none 开不了。 */
   invoice: 'available' | 'issued' | 'none'
@@ -76,6 +77,6 @@ export function summarizeOrders(orders: ReadonlyArray<OrderRecord>): OrdersSumma
   const paid = orders.filter(({ status }) => status === 'paid')
   return {
     paidCount: paid.length,
-    paidAmount: paid.filter(({ method, currency = 'CNY' }) => method !== null && method !== 'balance' && currency === 'CNY').reduce((sum, { amount }) => sum + (amount ?? 0), 0),
+    paidAmount: paid.filter(({ method, currency }) => method !== null && method !== 'balance' && currency === 'CNY').reduce((sum, { amount }) => sum + (amount ?? 0), 0),
   }
 }

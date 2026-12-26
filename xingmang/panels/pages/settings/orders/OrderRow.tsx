@@ -23,7 +23,7 @@ interface OrderRowProps {
 }
 
 export function OrderRow({ order, today, recent, expanded, onToggle, onContinuePayment, onOpenInvoice, onContactSupport, onCopy }: OrderRowProps) {
-  const { kind, planTitle, method, amount, status, currency = 'CNY', creditCurrency = 'CNY', day, time, paidTime, number, creditedAmount, monthlyQuota, invoice } = order
+  const { kind, planTitle, method, amount, status, canContinue, currency, creditCurrency, day, time, paidTime, number, creditedAmount, monthlyQuota, invoice } = order
   const { tone, label } = orderStatuses[status]
   const isCode = kind === 'code'
   return (
@@ -31,7 +31,7 @@ export function OrderRow({ order, today, recent, expanded, onToggle, onContinueP
       expanded={expanded}
       opensElsewhere={recent}
       onToggle={onToggle}
-      action={status === 'pending' && <Button variant="primary" className="order-continue" onClick={() => onContinuePayment(order)}>继续支付</Button>}
+      action={status === 'pending' && canContinue && <Button variant="primary" className="order-continue" onClick={() => onContinuePayment(order)}>继续支付</Button>}
       summary={(
         <>
           <span className="faint">{recent ? describeRecentDay(day, today) : `${describeRecentDay(day, today)} ${time}`}</span>

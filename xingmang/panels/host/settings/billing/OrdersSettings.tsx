@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { uiOk } from '../../../../core/common'
 import type { InvoiceOverview } from '../../../../core/invoice-contract'
+import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import { OrdersPage, type OrdersData } from '../../../pages/settings/orders/OrdersPage'
 import { defaultOrdersFilter, filterOrders, summarizeOrders, type OrderKind, type OrderRecord } from '../../../pages/settings/orders/orders-view'
 import type { UiDomainApis } from '../../bridge'
@@ -23,10 +24,33 @@ interface InvoiceTarget {
 
 const noTarget: InvoiceTarget = { startOrderRef: null, showOrderRef: null }
 
+/** 还能回到付款页的那一单。付款在别处有了结果，这里跟着变。 */
+function useOpenTradeNo(payments: UiDomainApis['payments'] | null): string | null {
+  const [payment, setPayment] = useState<PaymentSnapshot | null>(null)
+  useEffect(() => {
+    if (!payments) return undefined
+    let current = true
+    let changedByEvent = false
+    const unsubscribe = payments.subscribe((event) => {
+      if (event.type !== 'payment-changed') return
+      changedByEvent = true
+      setPayment(event.payment)
+    })
+    void settle(() => payments.getCurrent()).then((result) => { if (current && result.ok && !changedByEvent) setPayment(result.data) })
+    return () => {
+      current = false
+      unsubscribe()
+    }
+  }, [payments])
+  return payment?.canReopen ? payment.tradeNo : null
+}
+
 function OrdersSettings(props: HostSettingsProps) {
   const { billing, domains, readyDomains, intent, showToast, openSection } = props
   const today = useToday()
   const invoice: UiDomainApis['invoice'] | null = readyDomains.includes('invoice') ? domains.invoice : null
+  const payments: UiDomainApis['payments'] | null = readyDomains.includes('payments') ? domains.payments : null
+  const openTradeNo = useOpenTradeNo(payments)
   const load = useCallback(async () => {
     const [orders, capabilities] = await Promise.all([readAllOrders(billing), billing.getCapabilities()])
     if (!orders.ok) return orders
@@ -60,7 +84,7 @@ function OrdersSettings(props: HostSettingsProps) {
   const [expandedId, setExpandedId] = useState(intent?.kind === 'show-order' ? intent.tradeNo : null)
 
   const value = loaded.status === 'ready' ? loaded.value : null
-  const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, overview?.orders) : []), [value, overview])
+  const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, openTradeNo, overview?.orders) : []), [value, overview, openTradeNo])
   const filtered = filterOrders(orders, filter, today)
   const start = (filter.page - 1) * filter.pageSize
   const data: OrdersData = value
@@ -87,17 +111,12 @@ function OrdersSettings(props: HostSettingsProps) {
     if (match) showInvoices(match.state === 'available' ? { ...noTarget, startOrderRef: match.orderRef } : { ...noTarget, showOrderRef: match.orderRef })
   }
 
+  /** 只回到原来那一单，绝不在这里另下一单。结果在付款那一页看。 */
   async function continuePayment(order: OrderRecord) {
-    // 还能回到原来那一单的，回去就行；回不去的把金额先选好，让客户看过再付。
-    const current = readyDomains.includes('payments') ? await settle(() => domains.payments.getCurrent()) : null
-    if (current?.ok && current.data?.tradeNo === order.number && current.data.canReopen) {
-      const reopened = await settle(() => domains.payments.reopen({ tradeNo: order.number }))
-      if (!reopened.ok) showToast({ text: reopened.error.customerMessage })
-      return openSection(order.kind === 'subscription' ? 'subscription' : 'recharge')
-    }
-    const original = value?.orders.find(({ tradeNo }) => tradeNo === order.number)
-    if (order.kind === 'subscription' || !original) return openSection(order.kind === 'subscription' ? 'subscription' : 'recharge')
-    openSection('recharge', { kind: 'prefill-topup', amount: original.amount, methodId: original.paymentMethod })
+    if (!payments) return
+    const reopened = await settle(() => payments.reopen({ tradeNo: order.number }))
+    if (!reopened.ok) return showToast({ text: reopened.error.customerMessage })
+    openSection(order.kind === 'subscription' ? 'subscription' : 'recharge')
   }
 
   if (tab === 'invoices' && invoice) {

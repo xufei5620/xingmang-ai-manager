@@ -43,16 +43,28 @@ export function createInvoiceDraft(overview: InvoiceOverview, onlyOrderRef?: str
   }
 }
 
+/**
+ * 原来那张发票开给谁。税号改过的按名称找，同名不止一个就不猜。
+ * 找不到留空让客户选，不拿默认抬头顶上，不然发票会开给别人。
+ */
+export function findRequestProfile(profiles: ReadonlyArray<InvoiceProfile>, { title, taxId }: Pick<InvoiceRequest, 'title' | 'taxId'>): InvoiceProfile | null {
+  const exact = profiles.find((profile) => profile.title === title && profile.taxId === taxId)
+  if (exact) return exact
+  const named = profiles.filter((profile) => profile.title === title)
+  return named.length === 1 ? named[0] ?? null : null
+}
+
 /** 撤回、未通过、作废以后再申请：原来那几笔还能开的先勾上，一笔都不能开就跟新开一样。 */
 export function createRepeatDraft(overview: InvoiceOverview, request: InvoiceRequest): InvoiceDraft {
   const draft = createInvoiceDraft(overview)
   const again = draft.selectedRefs.filter((ref) => request.orderRefs.includes(ref))
-  return { ...draft, selectedRefs: again.length > 0 ? again : draft.selectedRefs, email: request.email, type: settleInvoiceType(request.type ?? 'ordinary', findProfile(overview.profiles, draft.profileId), overview) }
+  const profile = findRequestProfile(overview.profiles, request)
+  return { ...draft, selectedRefs: again.length > 0 ? again : draft.selectedRefs, profileId: profile?.id ?? null, email: request.email, type: settleInvoiceType(request.type ?? 'ordinary', profile, overview) }
 }
 
 /** 修改和重开都是同一批订单，不能增减。 */
 export function createReplacementDraft(overview: InvoiceOverview, request: InvoiceRequest, kind: 'resubmit' | 'reissue'): InvoiceDraft {
-  const profile = overview.profiles.find(({ title, taxId }) => title === request.title && taxId === request.taxId) ?? findProfile(overview.profiles, overview.defaults.profileId)
+  const profile = findRequestProfile(overview.profiles, request)
   return {
     purpose: { kind, requestId: request.id },
     reason: kind === 'resubmit' ? request.reason : null,

@@ -1,6 +1,6 @@
 import type { UsageBillingKind, UsageBillingSource, UsageConversation, UsageOrigin, UsageRequest, UsageSourceId } from '../../../../core/usage-contract'
 import { describeRecentDay, toLocalDay, toLocalTime, type Day } from '../records/calendar'
-import { formatMoney, type Currency } from '../records/money'
+import { formatMoney, formatSpent, type Currency } from '../records/money'
 
 export type UsageBillingFilter = UsageBillingKind | 'refunded'
 
@@ -79,7 +79,7 @@ export function describeUsageTitle({ origin, title, keyName }: TitledUsage): { t
 /** 没扣钱写“—”，退回来的写成“+”。 */
 export function describeUsageAmount(amount: number, currency: Currency, digits = 2): string {
   if (amount === 0) return '—'
-  return amount < 0 ? `+${formatMoney(-amount, currency, digits)}` : formatMoney(amount, currency, digits)
+  return amount < 0 ? `+${formatMoney(-amount, currency, digits)}` : formatSpent(amount, currency, digits)
 }
 
 export function describeDuration(milliseconds: number): string {

@@ -4,7 +4,7 @@ import { createInvoiceDraft, createReplacementDraft } from '../../pages/settings
 import { applyPastedText, createProfileDraft } from '../../pages/settings/invoices/profile-draft'
 import { definePreviewPage } from '../preview-page'
 import { monday } from '../sample-scenes'
-import { BillingPreview, type BillingLook, type InvoiceStep } from './orders'
+import { BillingPreview, type BillingLook, type InvoiceStep, sampleEmail } from './orders'
 
 const newestInvoice = issuedInvoices[0]
 const [, , wechatOrder] = sampleOrders
@@ -12,7 +12,7 @@ const ordinaryOnly = { capabilities: { ...buildInvoiceOverview().capabilities, t
 const completeProfile: InvoiceProfile = { id: 'studio', kind: 'business', title: '青禾陶艺工作室（示例）', taxId: '91360200MA0000000X', email: 'alex@example.com', address: '江西省景德镇市示例路 8 号', phone: '0798-1234567', bankName: '示例银行景德镇支行', bankAccount: '6222000000000000', revision: 2 }
 const pastedText = '名称：青禾陶艺工作室（示例）\n税号：91360200MA0000000X\n地址、电话：江西省景德镇市示例路 8 号 0798-1234567\n开户行及账号：示例银行景德镇支行 6222 0000 0000 0000'
 const requestStep: InvoiceStep = { kind: 'request' }
-const newProfileStep: InvoiceStep = { kind: 'profile', from: 'profiles', draft: createProfileDraft() }
+const newProfileStep: InvoiceStep = { kind: 'profile', from: 'profiles', draft: createProfileDraft(sampleEmail) }
 
 function redInvoices(): ReadonlyArray<InvoiceRequest> {
   if (!newestInvoice) return issuedInvoices
@@ -55,8 +55,8 @@ export default definePreviewPage<BillingLook>({
     发票04_选择抬头: { ...light({ step: requestStep }), open: '发票抬头' },
     发票05_抬头管理: light({ step: { kind: 'profiles' } }),
     发票06_新增抬头: light({ step: newProfileStep }),
-    发票07_粘贴自动填写: light({ step: { ...newProfileStep, draft: applyPastedText(createProfileDraft(), pastedText) } }),
-    发票08_税号有误: light({ step: { ...newProfileStep, draft: { ...createProfileDraft(), title: '青禾陶艺工作室（示例）', taxId: '91360200MA000000X', taxIdChecked: true } } }),
+    发票07_粘贴自动填写: light({ step: { ...newProfileStep, draft: applyPastedText(createProfileDraft(sampleEmail), pastedText) } }),
+    发票08_税号有误: light({ step: { ...newProfileStep, draft: { ...createProfileDraft(sampleEmail), title: '青禾陶艺工作室（示例）', taxId: '91360200MA000000X', taxIdChecked: true } } }),
     发票09_待审核: today('pending-review'),
     发票10_已开具: light({ expandedRequestId: newestInvoice?.id }),
     发票11_未通过: today('rejected', { reason: '开票信息不完整' }),

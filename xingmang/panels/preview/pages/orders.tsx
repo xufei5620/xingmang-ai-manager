@@ -11,6 +11,8 @@ import { defaultOrdersFilter, filterOrders, summarizeOrders, type OrderRecord, t
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 import { monday } from '../sample-scenes'
 
+export const sampleEmail = buildInvoiceOverview().defaults.email ?? ''
+
 export type InvoiceStep =
   | { kind: 'request' }
   | { kind: 'profiles' }
@@ -67,7 +69,7 @@ export function BillingPreview({ look, context }: { look: BillingLook; context: 
   }
 
   function requireDetails(profile: InvoiceProfile | null, from: 'request' | 'settings') {
-    if (profile) setStep({ kind: 'profile', from, draft: createProfileDraft(profile, overview.capabilities.specialRequiredFields) })
+    if (profile) setStep({ kind: 'profile', from, draft: createProfileDraft(sampleEmail, profile, overview.capabilities.specialRequiredFields) })
   }
 
   function chooseProfile(profile: InvoiceProfile) {
@@ -179,7 +181,7 @@ export function BillingPreview({ look, context }: { look: BillingLook; context: 
             if (!canUseSpecialInvoice(profile, overview.capabilities.specialRequiredFields)) requireDetails(profile, 'request')
           }}
           onChooseProfile={chooseProfile}
-          onAddProfile={() => setStep({ kind: 'profile', from: 'request', draft: createProfileDraft() })}
+          onAddProfile={() => setStep({ kind: 'profile', from: 'request', draft: createProfileDraft(sampleEmail) })}
           onSubmit={submit}
           onClose={() => setStep(null)}
         />
@@ -188,8 +190,8 @@ export function BillingPreview({ look, context }: { look: BillingLook; context: 
         <InvoiceProfilesDialog
           overview={overview}
           onMakeDefault={(profile) => setOverview({ ...overview, defaults: { ...overview.defaults, profileId: profile.id, type: settleInvoiceType(overview.defaults.type, profile, overview) } })}
-          onEdit={(profile) => setStep({ kind: 'profile', from: 'profiles', draft: createProfileDraft(profile) })}
-          onAdd={() => setStep({ kind: 'profile', from: 'profiles', draft: createProfileDraft() })}
+          onEdit={(profile) => setStep({ kind: 'profile', from: 'profiles', draft: createProfileDraft(sampleEmail, profile) })}
+          onAdd={() => setStep({ kind: 'profile', from: 'profiles', draft: createProfileDraft(sampleEmail) })}
           onClose={() => setStep(null)}
         />
       )}

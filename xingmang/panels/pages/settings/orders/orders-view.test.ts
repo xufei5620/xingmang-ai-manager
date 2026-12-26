@@ -1,8 +1,11 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { sampleOrders } from '../../../fixtures/billing'
+import { OrderRow } from './OrderRow'
 import { defaultOrdersFilter, filterOrders, isOrdersFiltered, summarizeOrders, type OrderRecord } from './orders-view'
 
-const order: OrderRecord = { id: '1', kind: 'topup', planTitle: null, method: 'alipay', amount: 100, status: 'paid', day: '2026-12-20', time: '14:32', paidTime: '14:34', number: 'XM1', creditedAmount: 100, monthlyQuota: null, invoice: 'available' }
+const order: OrderRecord = { id: '1', kind: 'topup', planTitle: null, method: 'alipay', amount: 100, status: 'paid', currency: 'CNY', creditCurrency: 'CNY', canContinue: false, day: '2026-12-20', time: '14:32', paidTime: '14:34', number: 'XM1', creditedAmount: 100, monthlyQuota: null, invoice: 'available' }
 
 describe('orders', () => {
   it('counts only money that left Alipay or WeChat, so balance purchases are not counted twice', () => {
@@ -15,5 +18,15 @@ describe('orders', () => {
     expect(isOrdersFiltered(filter)).toBe(true)
     expect(isOrdersFiltered(defaultOrdersFilter)).toBe(false)
     expect(filterOrders(sampleOrders, defaultOrdersFilter, '2026-12-23')).toHaveLength(sampleOrders.length)
+  })
+
+  it('offers to continue only the order whose payment page can still be reached', () => {
+    const noop = () => undefined
+    const draw = (change: Partial<OrderRecord>) => renderToStaticMarkup(createElement(OrderRow, { order: { ...order, ...change }, today: '2026-12-23', expanded: false, onToggle: noop, onContinuePayment: noop }))
+    expect(draw({ status: 'pending', canContinue: true })).toContain('继续支付')
+    expect(draw({ status: 'pending', canContinue: false })).not.toContain('继续支付')
+    expect(draw({ status: 'unknown', canContinue: false })).toContain('待确认')
+    expect(draw({ currency: 'USD' })).toContain('$100.00')
+    expect(draw({ amount: null })).not.toContain('¥0.00')
   })
 })

@@ -24,9 +24,10 @@ export async function readRecentOrders(billing: Pick<BillingDomainService, 'topu
   return result.ok ? uiOk(result.data.orders) : result
 }
 
-export function toOrderRecords(orders: readonly TopupOrder[], siteId: BillingCapabilities['siteId'], invoiceOrders: readonly InvoiceOrder[] = []): OrderRecord[] {
+/** openTradeNo 是还能回到付款页的那一单，别的待支付订单都接不上了。 */
+export function toOrderRecords(orders: readonly TopupOrder[], siteId: BillingCapabilities['siteId'], openTradeNo: string | null, invoiceOrders: readonly InvoiceOrder[] = []): OrderRecord[] {
   return [...orders]
     .filter(({ createdAt }) => Number.isFinite(Date.parse(createdAt)))
     .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt) || right.id - left.id)
-    .map((order) => toOrderRecord(order, siteId, invoiceOrders))
+    .map((order) => toOrderRecord(order, siteId, invoiceOrders, openTradeNo))
 }

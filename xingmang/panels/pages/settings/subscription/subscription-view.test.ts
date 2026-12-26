@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { activeSubscription } from '../../../fixtures/billing'
-import { describeEndDay, describePlanPeriod, describePlanQuota, describeSubscriptionEnd, resolveSubscriptionPhase } from './subscription-view'
+import { describeChargeSource, describeEndDay, describePlanPeriod, describePlanQuota, describeSubscriptionEnd, resolveSubscriptionPhase } from './subscription-view'
 
 describe('subscription wording', () => {
   it('describes how long a plan lasts', () => {
@@ -26,5 +26,16 @@ describe('subscription wording', () => {
     expect(resolveSubscriptionPhase({ ...activeSubscription, ended: true }, today)).toBe('ended')
     expect(describeSubscriptionEnd({ ...activeSubscription, endsOn: today }, 'ending-soon', today)).toContain('今天是最后一天')
     expect(describeEndDay('2027-12-22', today)).toContain('2027')
+  })
+
+  it('says where money comes from the way the customer chose', () => {
+    const today = '2026-12-23'
+    const used = { ...activeSubscription, usedAmount: 140 }
+    const other = { ...activeSubscription, id: 'other' }
+    expect(describeChargeSource(used, [used], 'subscription_first', today)).toBe('当前从余额扣费')
+    expect(describeChargeSource(used, [used], 'subscription_only', today)).toBe('当前不从余额扣费')
+    expect(describeChargeSource(used, [used, other], 'subscription_first', today)).toBe('当前使用其他订阅')
+    expect(describeChargeSource(used, [used, { ...other, ended: true }], 'subscription_first', today)).toBe('当前从余额扣费')
+    expect(describeChargeSource(used, [used], null, today)).toBeNull()
   })
 })

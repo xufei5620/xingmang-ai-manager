@@ -6,7 +6,7 @@ import { Icon } from '../../../ui/Icon'
 import { addDays, describeRecentDay, describeWeekday, toLocalDay, type Day, type DayRange } from '../records/calendar'
 import { DayRangeChip } from '../records/DayRangeMenu'
 import { ChoiceMenu, FilterChip } from '../records/FilterMenu'
-import { formatCount, formatMoney, type Currency } from '../records/money'
+import { formatCount, formatMoney, formatSpent, type Currency } from '../records/money'
 import { Pager } from '../records/Pager'
 import { EmptyRecords, ExportButton, RecordTableHead, RecordsFailed, RecordsSkeleton, SearchBox } from '../records/RecordParts'
 import { billingFilterLabels, clearUsageFilter, describePartialUsage, describeUsageAmount, describeUsageTitle, isUsageFiltered, refineUsageFilter, type UsageBillingFilter, type UsageRecordsFilter } from './usage-view'
@@ -120,7 +120,7 @@ export function UsageRecords({ data, filter, sources, supportsConversations, cur
         <ExportButton disabled={!page?.total} onExport={onExport} />
       </div>
       <div className="rec-summary">
-        <b>{counted ? formatMoney(counted.totalAmount, currency) : '—'}</b>
+        <b>{counted ? formatSpent(counted.totalAmount, currency) : '—'}</b>
         <span>
           {counted && (focus ? `${focus}，` : counted.conversationCount === null ? '' : `${formatCount(counted.conversationCount)} 个对话，`)}{volume}
           {filtered && <Button variant="quiet" onClick={clear}>清除筛选</Button>}

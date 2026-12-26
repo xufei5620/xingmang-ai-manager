@@ -18,12 +18,21 @@ export type TopupQuote =
 
 const mostCustomDigits = 5
 
+/** 只去掉不是数字的东西。小数点、多出来的位数都原样留着：悄悄改掉，8.5 就成了 85。 */
 export function cleanCustomAmount(text: string): string {
-  return text.replace(/\D/g, '').replace(/^0+/, '').slice(0, mostCustomDigits)
+  return text.replace(/[。．]/g, '.').replace(/[^\d.]/g, '').replace(/^0+(?=\d)/, '').slice(0, 12)
 }
 
-/** 没选、没填都是 null。 */
+/** 填的数为什么不能用；能用或者还没填就是 null。 */
+export function findCustomAmountProblem(choice: AmountChoice | null, customText: string): string | null {
+  if (choice !== 'custom' || customText === '') return null
+  if (!/^\d+$/.test(customText)) return '只能填整数'
+  return customText.length > mostCustomDigits ? '金额过大' : null
+}
+
+/** 没选、没填、填得不对都是 null。 */
 export function resolveTopupAmount(choice: AmountChoice | null, customText: string): number | null {
+  if (findCustomAmountProblem(choice, customText) !== null) return null
   const amount = choice === 'custom' ? Number(customText) : choice
   return amount !== null && Number.isSafeInteger(amount) && amount > 0 ? amount : null
 }
@@ -41,6 +50,8 @@ export type TopupStep =
 
 export interface TopupStepInput {
   amount: number | null
+  /** 自己填的数用不了的原因。 */
+  problem: string | null
   minimum: number
   method: TopupMethod | null
   quote: TopupQuote
@@ -49,8 +60,9 @@ export interface TopupStepInput {
 }
 
 /** 按钮上写什么、点了做什么。只有报价读到了才能付，按钮上写的就是要付的数。 */
-export function resolveTopupStep({ amount, minimum, method, quote, paying, currency }: TopupStepInput): TopupStep {
+export function resolveTopupStep({ amount, problem, minimum, method, quote, paying, currency }: TopupStepInput): TopupStep {
   if (paying) return { kind: 'working', label: '正在下单' }
+  if (problem !== null) return { kind: 'blocked', label: problem }
   if (amount === null) return { kind: 'enter-amount', label: '请输入金额' }
   const least = Math.max(minimum, method?.minimum ?? 0)
   if (amount < least) return { kind: 'blocked', label: `最低充值 ${formatTidyMoney(least, currency)}` }

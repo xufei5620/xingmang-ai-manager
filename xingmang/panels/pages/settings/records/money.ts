@@ -12,6 +12,12 @@ export function formatMoney(value: number, currency: Currency, digits = 2): stri
   return value < 0 && /[1-9]/.test(text) ? `-${text}` : text
 }
 
+/** 不到一分的用量写“< $0.01”：写成 0.00 像没扣钱。 */
+export function formatSpent(value: number, currency: Currency, digits = 2): string {
+  const least = 10 ** -digits
+  return value > 0 && value < least / 2 ? `< ${formatMoney(least, currency, digits)}` : formatMoney(value, currency, digits)
+}
+
 /** 发票的金额用“分”算，加起来不会差一分。 */
 export function formatFen(value: number): string {
   return formatMoney(value / 100, 'CNY')

@@ -76,7 +76,7 @@ export function UsagePage({ state, overview, records, sources, today, onStateCha
       )}
       {!neverUsed && tab === 'records' && (
         <UsageRecords
-          data={records}
+          data={overview.status === 'ready' ? records : { status: overview.status, known: null }}
           filter={filter}
           sources={sources}
           supportsConversations={ready?.capabilities.supportsConversations ?? false}

@@ -59,14 +59,20 @@ function PaidAmount({ payment, previousBalance }: { payment: PaymentRecord; prev
   const target = purpose.kind === 'topup' ? purpose.newBalance ?? purpose.credited : 0
   const amount = useCountedAmount(purpose.kind === 'topup' && purpose.newBalance !== null ? previousBalance : null, target ?? 0)
   if (purpose.kind === 'subscription') return <b className="pay-amount">{purpose.quota}<small>{purpose.quotaLabel}</small></b>
-  return <b className="pay-amount">{target === null ? '—' : formatMoney(amount, purpose.currency)}</b>
+  return (
+    <b className="pay-amount">
+      {target === null ? '—' : formatMoney(amount, purpose.currency)}
+      {target !== null && <small>{purpose.newBalance === null ? '到账金额' : '当前余额'}</small>}
+    </b>
+  )
 }
 
 export function PaymentDialog({ payment, previousBalance = null, canReopen, busy, onReturnToConversation, onOpenInvoice, onReopen, onCheckAgain, onPayAgain, onShowOrders, onContactSupport, onCopy, onClose }: PaymentDialogProps) {
-  const { stage, method, payable, payableCurrency = 'CNY', tradeNo } = payment
+  const { stage, method, payable, payableCurrency, tradeNo } = payment
   const { title, description } = describePayment(payment)
   const done = stage === 'success'
-  const inProgress = stage === 'waiting' || stage === 'confirming'
+  const inProgress = stage === 'waiting' || stage === 'confirming' || stage === 'crediting'
+  const needsCheck = stage === 'unconfirmed' || stage === 'review'
   return (
     <Dialog label="支付" width={460} topPercent={206 / 9} className="pay-dialog" onClose={onClose}>
       <div className={classNames('pay-body', done && 'done')} role="status">
@@ -80,13 +86,13 @@ export function PaymentDialog({ payment, previousBalance = null, canReopen, busy
         {!done && tradeNo && <div className="pay-number"><span>订单号</span><CopyableText text={tradeNo} onCopy={onCopy} /></div>}
       </div>
       <div className="pay-actions">
-        {inProgress && <Button variant="quiet" onClick={onClose}>{stage === 'waiting' ? '取消' : '关闭'}</Button>}
-        {onContactSupport && (stage === 'unconfirmed' || canPayAgain(stage)) && <Button variant="quiet" onClick={onContactSupport}>联系客服</Button>}
+        {!done && <Button variant="quiet" onClick={onClose}>{stage === 'waiting' ? '取消' : '关闭'}</Button>}
+        {onContactSupport && (needsCheck || canPayAgain(stage)) && <Button variant="quiet" onClick={onContactSupport}>联系客服</Button>}
         {done && onOpenInvoice && <Button variant="quiet" onClick={onOpenInvoice}>开发票</Button>}
         <span className="xm-spacer" />
         {inProgress && canReopen && <Button disabled={busy} onClick={onReopen}><Icon name="external-link" size={16} />重新打开支付窗口</Button>}
-        {(stage === 'confirming' || stage === 'unconfirmed') && <Button onClick={onShowOrders}>查看订单</Button>}
-        {stage === 'unconfirmed' && <Button variant="primary" disabled={busy} onClick={onCheckAgain}>{busy ? <Working label="正在查询" /> : '重新查询'}</Button>}
+        {(stage === 'confirming' || stage === 'crediting' || needsCheck) && <Button onClick={onShowOrders}>查看订单</Button>}
+        {needsCheck && <Button variant="primary" disabled={busy} onClick={onCheckAgain}>{busy ? <Working label="正在查询" /> : '重新查询'}</Button>}
         {canPayAgain(stage) && <Button variant="primary" disabled={busy} onClick={onPayAgain}>{busy ? <Working label="正在下单" /> : '重新支付'}</Button>}
         {done && <Button variant={onReturnToConversation ? 'plain' : 'primary'} onClick={onClose}>完成</Button>}
         {done && onReturnToConversation && <Button variant="primary" onClick={onReturnToConversation}>返回对话</Button>}

@@ -61,11 +61,20 @@ export function createPaymentController(options: PaymentControllerOptions) {
     if (!payment) return patch({ payment: null, open: false, busy: false })
     const isNew = previous?.tradeNo !== payment.tradeNo
     const settled = isPaymentSettled(payment.stage)
-    // 关掉弹窗以后才有结果的，重新摆出来：客户等的就是它。
+    const seen = payment.acknowledged || dismissed.has(payment.tradeNo)
+    const wasOpen = !isNew && store.getState().open
+    // 关掉弹窗以后到账的，重新摆出来：客户等的就是它。没付、过期的不再打扰，直接收起。
+    if (settled && seen && !wasOpen && payment.stage !== 'success') {
+      dismissed.delete(payment.tradeNo)
+      patch({ payment: null, open: false, busy: false })
+      options.onSettled(payment)
+      void settle(() => payments.acknowledge({ tradeNo: payment.tradeNo }))
+      return
+    }
     if (settled) dismissed.delete(payment.tradeNo)
     patch({
       payment,
-      open: !dismissed.has(payment.tradeNo),
+      open: settled || !seen || wasOpen,
       ...(isNew ? { previousBalance: lastBalance, newBalance: null } : {}),
     })
     if (!settled || settledTradeNo === payment.tradeNo) return
@@ -104,24 +113,38 @@ export function createPaymentController(options: PaymentControllerOptions) {
     return result.ok
   }
 
+  /** 上一单还没有结果、客户也没看过，就把它摆出来，不往下走。 */
+  async function clearPrevious(): Promise<boolean> {
+    const current = await settle(() => payments.getCurrent())
+    if (disposed) return false
+    if (!current.ok) {
+      options.notify(current.error.customerMessage)
+      return false
+    }
+    const unfinished = current.data
+    if (!unfinished) return true
+    if (!isPaymentSettled(unfinished.stage)) {
+      if (unfinished.acknowledged) return true
+      if (!dismissed.has(unfinished.tradeNo)) {
+        show(unfinished)
+        return false
+      }
+    }
+    return await acknowledge(unfinished.tradeNo) && !disposed
+  }
+
   async function place(order: PlaceOrder) {
     if (disposed || store.getState().placing) return
     patch({ placing: true })
     try {
-      const current = await settle(() => payments.getCurrent())
-      if (disposed) return
-      if (!current.ok) return options.notify(current.error.customerMessage)
-      const unfinished = current.data
-      if (unfinished) {
-        if (!isPaymentSettled(unfinished.stage) && !dismissed.has(unfinished.tradeNo)) return show(unfinished)
-        if (!await acknowledge(unfinished.tradeNo) || disposed) return
-      }
+      if (!await clearPrevious()) return
+      const previousTradeNo = store.getState().payment?.tradeNo
       const result = await settle(order)
       if (disposed) return
       if (!result.ok) {
         // 订单已经建好、只是付款窗口没打开的，主进程会报「未确认」，弹窗已经出来了，不再说一遍。
         const { payment, open } = store.getState()
-        if (!open || payment?.tradeNo === unfinished?.tradeNo) options.notify(result.error.customerMessage)
+        if (!open || payment?.tradeNo === previousTradeNo) options.notify(result.error.customerMessage)
         return
       }
       if (result.data.tradeNo === null) options.notify('付款页面已打开，完成付款后将自动到账')
@@ -151,6 +174,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
       return
     }
     dismissed.add(payment.tradeNo)
+    void settle(() => payments.acknowledge({ tradeNo: payment.tradeNo }))
     if (payment.stage !== 'waiting') return
     void options.closePaymentWindow().catch(() => undefined)
     options.onKept(payment)
@@ -162,6 +186,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     /** 开始听主进程的消息，并读一次还没看完结果的那一单。返回的函数用来停。 */
     connect,
     place,
+    clearPrevious,
     close,
     /** 从提示、订单里点“继续支付”：回到同一单，不能回去就只把它摆出来。 */
     resume() {

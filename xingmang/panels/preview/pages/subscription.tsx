@@ -19,7 +19,7 @@ interface SubscriptionLook {
   stage?: PaymentStage
 }
 
-const newPlanOrder: OrderRecord = { id: 'today-plan', kind: 'subscription', planTitle: '套餐二', method: 'alipay', amount: 99, status: 'paid', day: billingToday, time: '19:47', paidTime: '19:48', number: 'XM202612231946318204', creditedAmount: null, monthlyQuota: 140, invoice: 'available' }
+const newPlanOrder: OrderRecord = { id: 'today-plan', kind: 'subscription', planTitle: '套餐二', method: 'alipay', amount: 99, status: 'paid', currency: 'CNY', creditCurrency: 'CNY', canContinue: false, day: billingToday, time: '19:47', paidTime: '19:48', number: 'XM202612231946318204', creditedAmount: null, monthlyQuota: 140, invoice: 'available' }
 
 function SubscriptionPreview({ look, context }: { look: SubscriptionLook; context: PreviewContext }) {
   const [planId, setPlanId] = useState('套餐二')
@@ -50,7 +50,7 @@ function SubscriptionPreview({ look, context }: { look: SubscriptionLook; contex
       />
       {stage && (
         <PaymentDialog
-          payment={{ stage, method, methodLabel: paymentMethodLabels[method], payable: (look.plans ?? buildPlans()).find(({ id }) => id === planId)?.price ?? 0, tradeNo: newPlanOrder.number, purpose: { kind: 'subscription', planTitle: '套餐二', quotaLabel: '每月额度', quota: '¥140', endsLabel: '1 月 23 日到期' } }}
+          payment={{ stage, method, methodLabel: paymentMethodLabels[method], payable: (look.plans ?? buildPlans()).find(({ id }) => id === planId)?.price ?? 0, payableCurrency: 'CNY', tradeNo: newPlanOrder.number, purpose: { kind: 'subscription', planTitle: '套餐二', quotaLabel: '每月额度', quota: '¥140', endsLabel: '1 月 23 日到期' } }}
           canReopen
           busy={false}
           onOpenInvoice={() => context.goTo('orders')}

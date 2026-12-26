@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore, type ReactElement } from 'react'
 import { PaymentDialog } from '../../../pages/settings/purchase/PaymentDialog'
 import { describeKeptOrder } from '../../../pages/settings/purchase/payment-view'
+import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
 import type { PlanOption } from '../../../pages/settings/subscription/SubscriptionPage'
 import type { Day } from '../../../pages/settings/records/calendar'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
@@ -25,7 +26,10 @@ export interface PaymentFlow {
   readonly state: PaymentState
   readonly controller: PaymentController
   readonly dialog: ReactElement | null
+  /** 还能回到付款页的那一单；订单列表只给它出“继续支付”。 */
+  readonly openTradeNo: string | null
   pay(order: PlaceOrder): void
+  resume(order: Pick<OrderRecord, 'number'>): void
 }
 
 export function minutesUntil(expiresAt: string | null, now: number): number | null {
@@ -82,5 +86,14 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
         />
       )
     : null
-  return { state, controller, dialog, pay }
+  return {
+    state,
+    controller,
+    dialog,
+    openTradeNo: payment?.canReopen ? payment.tradeNo : null,
+    pay,
+    resume({ number }) {
+      if (controller.getState().payment?.tradeNo === number) controller.resume()
+    },
+  }
 }
