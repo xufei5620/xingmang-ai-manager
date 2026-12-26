@@ -32,7 +32,7 @@ const waiting = {
 
 function drawHome(firstRun: FirstRunHome | null): string {
   return renderToStaticMarkup(
-    <HostHome chat={chat} state={state} firstRun={firstRun} platform="windows" openFeatures={new Set()} dark={false} hero={defaultHostHeroPreferences} onHeroChange={() => undefined} onOpenConversation={() => undefined} onOpenPending={() => undefined} onNotify={() => undefined} />,
+    <HostHome chat={chat} state={state} firstRun={firstRun} platform="windows" openFeatures={new Set()} dark={false} hero={defaultHostHeroPreferences} onHeroChange={() => undefined} onOpenConversation={() => undefined} onOpenPending={() => undefined} onNotify={() => undefined} onOpenTeamwork={() => undefined} />,
   )
 }
 

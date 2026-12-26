@@ -22,6 +22,8 @@ export interface HostHomeProps {
   readonly firstRun: FirstRunHome | null
   readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
+  /** 没接上时没有「多 AI 分工」开关。 */
+  readonly startTeamwork?: () => Promise<string | undefined>
   readonly dark: boolean
   readonly hero: HeroPreferences
   onHeroChange(change: Partial<HeroPreferences>): void
@@ -29,6 +31,7 @@ export interface HostHomeProps {
   onOpenConversation(id: string): void
   /** 去看装好之前就点了发送的那一条。 */
   onOpenPending(): void
+  onOpenTeamwork(conversationId: string): void
   onNotify(text: string): void
 }
 
@@ -53,7 +56,7 @@ function readImage(file: File): Promise<string | undefined> {
   })
 }
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
@@ -65,7 +68,20 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, dark, 
   const pending = firstRun?.snapshot.pendingSend
   const [queueing, setQueueing] = useState(false)
 
+  const [teamworkEnabled, setTeamworkEnabled] = useState(false)
+  const [startingTeamwork, setStartingTeamwork] = useState(false)
+  async function sendToTeam(start: () => Promise<string | undefined>) {
+    if (startingTeamwork) return
+    setStartingTeamwork(true)
+    const id = await start()
+    setStartingTeamwork(false)
+    if (id !== undefined) onOpenTeamwork(id)
+  }
+
+  const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
+
   async function send() {
+    if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
     if (queues && firstRun) {
       setQueueing(true)
       await firstRun.control.send()
@@ -88,18 +104,21 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, dark, 
       recentWorks={[]}
       composer={{
         ...unfinishedComposerProps,
+        teamworkEnabled,
+        onTeamworkChange: setTeamworkEnabled,
         text: homeText,
         attachments: homeAttachments.map(toComposerAttachment),
-        // 装好之前先收着的那一条带不了附件。
-        ...(!queues && state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste') } : {}),
+        // 装好之前先收着的那一条、开分工的那一条都带不了附件。
+        ...(attachmentBlock === undefined && state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste') } : {}),
         onRemoveAttachment: (attachmentId) => chat.removeAttachment(null, attachmentId),
         providers,
         providerId,
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating || queueing ? 'creating' : catalog] ?? (queues && homeAttachments.length > 0 ? `${provider.name} 就绪后才能发送附件` : undefined),
-        sendsWhenReady: queues,
+        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined),
+        // 分工要主 AI 现在就能用，不排到装好以后。
+        sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
             {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}

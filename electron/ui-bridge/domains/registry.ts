@@ -11,6 +11,7 @@ export { automationsDomain as automations } from './automations'
 // 手机遥控（remoteControl）
 
 // 多 AI 分工（teamwork）
+export { teamworkDomain as teamwork } from './teamwork'
 
 // AI 群聊（groupChat）
 
@@ -27,6 +28,7 @@ export { appCenterDomain as appCenter } from './app-center'
 export { firstRunDomain as firstRun } from './first-run'
 
 // 任务撤回（taskRollback）
+export { taskRollbackDomain as taskRollback } from './task-rollback'
 
 // 公告和通知（announcements）
 export { announcementsDomain as announcements } from './announcements'

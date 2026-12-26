@@ -32,6 +32,9 @@ import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
+import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
+import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
+import { useTeamworkList } from './pages/teamwork/teamwork-list'
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
@@ -69,7 +72,7 @@ function startAt(owner: string | null, pageId: string = 'home'): Place {
 }
 
 function visitKeyOf(trail: PageTrail, conversationId: string | null): string {
-  return trail.current === 'conversation' ? `conversation:${conversationId ?? ''}` : trail.current
+  return trail.current === 'conversation' || trail.current === 'teamwork' ? `${trail.current}:${conversationId ?? ''}` : trail.current
 }
 
 const pendingFeatureText = '该功能正在接入中'
@@ -116,6 +119,7 @@ export function HostApp(props: HostAppProps) {
     now: () => new Date(),
     notify,
   }), [activeBridge, notify])
+  const startTeamwork = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify])
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
 
   const owner = ownerOf(hostState)
@@ -146,6 +150,8 @@ export function HostApp(props: HostAppProps) {
     owner,
     activeId: place.trail.current,
   })
+  const teamwork = openFeatures.has('teamwork') ? domains?.teamwork : undefined
+  const teamworks = useTeamworkList(teamwork)
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
@@ -254,7 +260,12 @@ export function HostApp(props: HostAppProps) {
   })
 
   function openConversation(id: string): void {
+    if (id.startsWith(teamworkEntryPrefix)) return openTeamwork(id.slice(teamworkEntryPrefix.length))
     moveTo((trail) => enterPage(trail, 'conversation'), id)
+  }
+
+  function openTeamwork(id: string): void {
+    moveTo((trail) => enterPage(trail, 'teamwork'), id)
   }
 
   function goBack(): void {
@@ -355,6 +366,8 @@ export function HostApp(props: HostAppProps) {
         dark: hostState.theme === 'dark',
         platform: hostState.platform,
         openFeatures,
+        openedId: conversationId,
+        back,
         showToast,
         navigate: (id) => openPage(id, 'page'),
         fillComposer: (offered) => {
@@ -365,7 +378,7 @@ export function HostApp(props: HostAppProps) {
       })
     }
     if (!chat) return null
-    if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
+    if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} others={teamworks.map(toTeamworkHistoryEntry)} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
     if (showingPending) {
       return firstRun && (
         <HostPendingMessage
@@ -404,11 +417,13 @@ export function HostApp(props: HostAppProps) {
         firstRun={firstRun}
         platform={hostState.platform}
         openFeatures={openFeatures}
+        startTeamwork={teamwork && startTeamwork ? () => startTeamwork(teamwork, owner) : undefined}
         dark={hostState.theme === 'dark'}
         hero={hero}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}
         onOpenConversation={openConversation}
         onOpenPending={() => openConversation(pendingMessageId)}
+        onOpenTeamwork={openTeamwork}
         onNotify={notify}
       />
     )
@@ -422,6 +437,7 @@ export function HostApp(props: HostAppProps) {
   const searchEntries = [
     ...pageSearchEntries.filter(({ id }) => isReady(id)),
     ...chatState.list.items.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${id}`, label: title, icon: 'message-circle' as const, page: 'history' as const })),
+    ...teamworks.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${teamworkEntryPrefix}${id}`, label: title, icon: 'workflow' as const, page: 'history' as const })),
   ]
 
   return (
@@ -431,14 +447,14 @@ export function HostApp(props: HostAppProps) {
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
-      onBack={trail.current === 'conversation' ? goBack : undefined}
+      onBack={trail.current === 'conversation' || trail.current === 'teamwork' ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),
         openFeatures,
         counts: { automations: automationCount },
         account,
-        activeId: trail.current === 'conversation' ? 'history' : trail.current,
+        activeId: trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
         agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
         agentsHighlighted: upgradeNotice,

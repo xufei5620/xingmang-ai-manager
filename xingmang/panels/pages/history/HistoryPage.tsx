@@ -97,11 +97,11 @@ function isUnfinished(status: HistoryEntry['status']): boolean {
   return status?.kind === 'running' || status?.kind === 'waiting'
 }
 
-function RowMenu({ entry: { id, title, pinned, status }, onRenamingChange, onRemoving, actions }: Omit<RowProps, 'updatedLabel' | 'renaming'>) {
+function RowMenu({ entry: { id, title, pinned, status, menu }, onRenamingChange, onRemoving, actions }: Omit<RowProps, 'updatedLabel' | 'renaming'>) {
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
   const { onRename, onPin, onExport, onRemove } = actions
-  if (!onRename && !onPin && !onExport && !onRemove) return null
+  if (menu === false || (!onRename && !onPin && !onExport && !onRemove)) return null
   function choose(action: () => void) {
     setOpen(false)
     action()

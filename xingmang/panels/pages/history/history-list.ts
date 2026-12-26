@@ -21,6 +21,8 @@ export interface HistoryEntry {
   status?: HistoryStatus
   updatedAt: string
   pinned?: boolean
+  /** 不归对话管的那几条（多 AI 分工）改不了名、置不了顶、也移不走，不给「更多」。 */
+  menu?: false
 }
 
 export type HistoryFilter = 'all' | 'waiting' | 'active' | 'finished'

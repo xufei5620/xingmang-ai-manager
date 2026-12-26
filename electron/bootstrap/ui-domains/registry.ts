@@ -10,6 +10,7 @@ export { createAutomationsRuntime as automations } from './automations'
 // 手机遥控（remoteControl）
 
 // 多 AI 分工（teamwork）
+export { createTeamworkRuntime as teamwork } from './teamwork'
 
 // AI 群聊（groupChat）
 
@@ -26,6 +27,7 @@ export { createAppCenterRuntime as appCenter } from './app-center'
 export { createRegisteredFirstRunRuntime as firstRun } from './first-run'
 
 // 任务撤回（taskRollback）
+export { createTaskRollbackRuntime as taskRollback } from './teamwork'
 
 // 公告和通知（announcements）
 export { createAnnouncementsRuntime as announcements } from './announcements'
