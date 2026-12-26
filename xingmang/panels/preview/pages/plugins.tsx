@@ -1,0 +1,56 @@
+import { useState } from 'react'
+import { sampleBundles, samplePlugins, sampleSkills } from '../../fixtures/plugins'
+import { PluginsPage, type PluginsPageProps } from '../../pages/plugins/PluginsPage'
+import type { ExtensionItem } from '../../pages/plugins/types'
+import { definePreviewPage, type PreviewContext } from '../preview-page'
+
+type PluginsPreviewData = Pick<PluginsPageProps, 'initialTab' | 'initialItemId'>
+
+function PluginsPreview({ data, context }: { data: PluginsPreviewData; context: PreviewContext }) {
+  const [items, setItems] = useState<ReadonlyArray<ExtensionItem>>([...samplePlugins, ...sampleSkills])
+
+  function change(ids: ReadonlyArray<string>, update: (item: ExtensionItem) => ExtensionItem) {
+    setItems((current) => current.map((item) => ids.includes(item.id) ? update(item) : item))
+  }
+
+  function add(ids: ReadonlyArray<string>) {
+    change(ids, (item) => item.installs.length > 0
+      ? item
+      : { ...item, installs: [{ id: `codex:${item.id}`, toolName: 'Codex', enabled: true, canToggle: true, canRemove: true }] })
+    context.notify({ text: '已添加' })
+  }
+
+  return (
+    <PluginsPage
+      {...data}
+      state={{ status: 'ready', items, bundles: sampleBundles, problems: [] }}
+      onReload={context.notYet}
+      onAdd={(id) => add([id])}
+      onAddBundle={(bundleId) => add(sampleBundles.find(({ id }) => id === bundleId)?.itemIds ?? [])}
+      onToggle={(id, installIds, enabled) => change([id], (item) => ({ ...item, installs: item.installs.map((install) => installIds.includes(install.id) ? { ...install, enabled } : install) }))}
+      onRemove={(id, installIds) => {
+        change([id], (item) => ({ ...item, installs: item.installs.filter((install) => !installIds.includes(install.id)) }))
+        context.notify({ text: '已移除' })
+      }}
+      onUseExample={context.notYet}
+      onCreateByConversation={context.notYet}
+      onImportFolder={context.notYet}
+      onImportArchive={context.notYet}
+      onConnectServer={async () => {
+        context.notify({ text: '已连接' })
+        return null
+      }}
+    />
+  )
+}
+
+export default definePreviewPage<PluginsPreviewData>({
+  id: 'skills',
+  place: 'main',
+  data: {},
+  scenarios: {
+    技能插件: {},
+    技能插件_详情: { data: { initialItemId: 'figma' } },
+  },
+  draw: (data, context) => <PluginsPreview data={data} context={context} />,
+})
