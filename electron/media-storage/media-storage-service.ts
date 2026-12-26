@@ -1,0 +1,342 @@
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { describeMediaRootFolder, suggestMediaRootFolders, type MediaRootChoiceContext, type MediaRootPlace } from '../media-root-choice'
+import { RecoveryBusy } from '../recovery-account'
+import type { RecoveryInbox, RecoveryTakeoverReport } from '../recovery-inbox'
+import type { UiResult } from '../native-chat/types'
+import type {
+  StorageChooseFolderInput, StorageDomainEvent, StorageDomainService, StorageErrorCode, StorageFolderState,
+  StorageFoundFolder, StorageMoveOutcome, StorageMoveProgress, StoragePlace, StorageSnapshot, UiAccountLease,
+} from './types'
+
+export interface MediaStorageServiceOptions {
+  readonly recovery: Pick<RecoveryInbox, 'takeOver' | 'chooseFirstRoot' | 'mediaRoots'>
+  readonly getLease: () => UiAccountLease | null
+  readonly choice: MediaRootChoiceContext
+  /** The system's own folder window. Null when the customer closed it. */
+  readonly pickFolder: (title: string) => Promise<string | null>
+  readonly openDirectory: (directory: string) => Promise<void>
+  /** Works can be stored now: fetch what is waiting. Never submits anything. */
+  readonly onFolderReady: (userId: number) => void
+  readonly log?: (level: 'info' | 'warn', event: string, error?: unknown) => void
+  readonly now?: () => Date
+  /** Older work that is still running delays the takeover. Tried again after this long. */
+  readonly retryDelayMs?: number
+}
+
+export interface MediaStorageHost {
+  readonly service: StorageDomainService
+  /** After login, before anything old is resumed. Never rejects: what went wrong is in the snapshot. */
+  onAccountChanged(): Promise<void>
+  dispose(): void
+}
+
+interface Session {
+  readonly lease: UiAccountLease
+  state: StorageFolderState
+  displayLocation: string | null
+  progress: StorageMoveProgress | null
+  lastMove: StorageMoveOutcome | null
+  waiting: number
+  needsReview: number
+  places: Map<string, MediaRootPlace>
+  found: Map<string, string>
+  move: AbortController | null
+  /** Choosing, adopting and cancelling change the same table, one at a time. */
+  busy: boolean
+  retry: ReturnType<typeof setTimeout> | null
+}
+
+type Failure = UiResult<never, StorageErrorCode>
+
+const generalMessage = '素材文件夹暂时不可用，请稍后重试。'
+const cancelledMessage = '已取消搬家，仍在使用原来的文件夹。'
+const progressIntervalMs = 250
+
+function fail(code: StorageErrorCode, customerMessage: string, retryable = false): Failure {
+  return { ok: false, error: { code, customerMessage, retryable, actionHint: retryable ? 'retry' : 'none' } }
+}
+
+/** Our own refusals are plain Chinese sentences. Anything else may carry a path or system wording. */
+export function storageCustomerMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : ''
+  return /^[\u4e00-\u9fff][^\\/:\n]{0,120}$/.test(message) ? message : generalMessage
+}
+
+/** Enough to recognise the folder, never the path itself. */
+export function describeStorageLocation(directory: string, platform: NodeJS.Platform, home: string): string {
+  const impl = platform === 'win32' ? path.win32 : path.posix
+  const parts: string[] = []
+  if (platform === 'win32') parts.push(directory.slice(0, 1).toUpperCase() + ' 盘')
+  const relative = impl.relative(home, directory)
+  if (relative !== '' && relative.split(impl.sep)[0] !== '..' && !impl.isAbsolute(relative)) parts.push('个人文件夹')
+  parts.push(impl.basename(directory))
+  return parts.join(' · ')
+}
+
+function sameLease(left: UiAccountLease | null, right: UiAccountLease): boolean {
+  return left !== null && left.siteId === right.siteId && left.userId === right.userId && left.sessionRevision === right.sessionRevision
+}
+
+function isIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value)
+}
+
+function parseChooseInput(value: unknown): StorageChooseFolderInput | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const input = value as Record<string, unknown>
+  if (Object.keys(input).some((key) => key !== 'placeId' && key !== 'syncedConfirmed')) return null
+  if (!isIdentifier(input.placeId)) return null
+  if (input.syncedConfirmed !== undefined && typeof input.syncedConfirmed !== 'boolean') return null
+  return { placeId: input.placeId, syncedConfirmed: input.syncedConfirmed === true }
+}
+
+export function createMediaStorageService(options: MediaStorageServiceOptions): MediaStorageHost {
+  const { recovery, choice } = options
+  const now = options.now ?? (() => new Date())
+  const listeners = new Set<(event: StorageDomainEvent) => void>()
+  let current: Session | null = null
+  let disposed = false
+
+  function emit(event: StorageDomainEvent): void {
+    for (const listener of [...listeners]) {
+      try { listener(event) } catch (error) { options.log?.('warn', 'storage.listener.failed', error) }
+    }
+  }
+
+  function alive(session: Session): boolean {
+    return !disposed && current === session && sameLease(options.getLease(), session.lease)
+  }
+
+  function snapshot(session: Session): StorageSnapshot {
+    return {
+      sessionRevision: session.lease.sessionRevision, state: session.state, displayLocation: session.displayLocation,
+      progress: session.progress, lastMove: session.lastMove,
+      waitingWorks: session.waiting, needsReviewWorks: session.needsReview,
+    }
+  }
+
+  function changed(session: Session): void {
+    if (alive(session)) emit({ type: 'storage-changed', snapshot: snapshot(session) })
+  }
+
+  function display(directory: string): string {
+    return describeStorageLocation(directory, choice.platform, choice.home)
+  }
+
+  function close(session: Session): void {
+    if (session.retry) clearTimeout(session.retry)
+    session.retry = null
+    session.move?.abort()
+  }
+
+  /** Reads everything again from disk. The state shown is never guessed from what a call was meant to do. */
+  async function refresh(session: Session): Promise<void> {
+    const { userId } = session.lease
+    if (session.retry) clearTimeout(session.retry)
+    session.retry = null
+    let report: RecoveryTakeoverReport
+    try {
+      report = await recovery.takeOver(userId)
+    } catch (error) {
+      if (!alive(session)) return
+      session.state = 'checking'
+      const waitingForWork = error instanceof RecoveryBusy
+      if (!waitingForWork) options.log?.('warn', 'storage.takeover.failed', error)
+      session.retry = setTimeout(() => { void refresh(session) }, (options.retryDelayMs ?? 30_000) * (waitingForWork ? 1 : 10))
+      session.retry.unref()
+      changed(session)
+      return
+    }
+    if (!alive(session)) return
+    const place = report.mediaRoot === 'missing' ? null : await recovery.mediaRoots.describe(userId).catch(() => null)
+    if (!alive(session)) return
+    session.waiting = report.waiting
+    session.needsReview = report.needsReview
+    session.state = report.mediaRoot === 'moving' ? 'move-paused' : report.mediaRoot
+    session.displayLocation = place?.directory ? display(place.directory) : place?.name ?? null
+    changed(session)
+    if (session.state === 'ready') options.onFolderReady(userId)
+  }
+
+  async function onAccountChanged(): Promise<void> {
+    const lease = options.getLease()
+    if (disposed || (current && sameLease(lease, current.lease))) return
+    if (current) close(current)
+    current = null
+    emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease })
+    if (!lease) return
+    const session: Session = {
+      lease, state: 'checking', displayLocation: null, progress: null, lastMove: null, waiting: 0, needsReview: 0,
+      places: new Map(), found: new Map(), move: null, busy: false, retry: null,
+    }
+    current = session
+    await refresh(session)
+  }
+
+  async function run<T>(work: (session: Session) => Promise<UiResult<T, StorageErrorCode>>): Promise<UiResult<T, StorageErrorCode>> {
+    const session = current
+    if (!session || !alive(session)) return fail('UNAUTHENTICATED', '请先登录。')
+    let result: UiResult<T, StorageErrorCode>
+    try {
+      result = await work(session)
+    } catch (error) {
+      const customerMessage = storageCustomerMessage(error)
+      options.log?.('warn', 'storage.request.failed', error)
+      result = customerMessage === generalMessage ? fail('SERVER_ERROR', customerMessage, true) : fail('FOLDER_REJECTED', customerMessage)
+    }
+    return alive(session) ? result : fail('ACCOUNT_SWITCHED', '账号已切换，请重新操作。')
+  }
+
+  function exclusive<T>(work: (session: Session) => Promise<UiResult<T, StorageErrorCode>>): Promise<UiResult<T, StorageErrorCode>> {
+    return run(async (session) => {
+      if (session.busy || session.move) return fail('MOVE_IN_PROGRESS', '素材文件夹正在处理，请稍候。')
+      session.busy = true
+      try { return await work(session) } finally { session.busy = false }
+    })
+  }
+
+  function remember(session: Session, place: MediaRootPlace): StoragePlace {
+    const placeId = randomUUID()
+    session.places.set(placeId, place)
+    return {
+      placeId, displayLocation: display(place.directory), availableBytes: place.availableBytes,
+      onSystemDisk: place.onSystemDisk, syncedBy: place.syncedBy,
+    }
+  }
+
+  function startMove(session: Session, work: (options: {
+    signal: AbortSignal
+    onProgress(progress: StorageMoveProgress): void
+  }) => Promise<unknown>): void {
+    const controller = new AbortController()
+    session.move = controller
+    session.state = 'moving'
+    session.progress = null
+    session.lastMove = null
+    changed(session)
+    let reported = 0
+    void (async () => {
+      let outcome: StorageMoveOutcome
+      try {
+        await work({
+          signal: controller.signal,
+          onProgress(progress) {
+            session.progress = { ...progress }
+            const at = Date.now()
+            if (at - reported < progressIntervalMs) return
+            reported = at
+            changed(session)
+          },
+        })
+        outcome = { result: 'finished', customerMessage: '已换到新的素材文件夹。原来的文件夹没有改动。', finishedAt: now().toISOString() }
+      } catch (error) {
+        const cancelled = controller.signal.aborted
+        if (!cancelled) options.log?.('warn', 'storage.move.failed', error)
+        outcome = {
+          result: cancelled ? 'cancelled' : 'failed', finishedAt: now().toISOString(),
+          customerMessage: cancelled ? cancelledMessage : storageCustomerMessage(error),
+        }
+      }
+      session.move = null
+      session.progress = null
+      session.lastMove = outcome
+      if (alive(session)) await refresh(session)
+    })()
+  }
+
+  const service: StorageDomainService = {
+    getState: () => run(async (session) => ({ ok: true, data: snapshot(session) })),
+    listPlaces: () => run(async (session) => {
+      const places = await suggestMediaRootFolders(choice)
+      return { ok: true, data: places.map((place) => remember(session, place)) }
+    }),
+    browseForPlace: () => run<StoragePlace | null>(async (session) => {
+      const directory = await options.pickFolder('选择素材文件夹')
+      if (directory === null || !alive(session)) return { ok: true, data: null }
+      return { ok: true, data: remember(session, await describeMediaRootFolder(directory, choice)) }
+    }),
+    chooseFolder: (input) => exclusive<StorageSnapshot>(async (session) => {
+      const parsed = parseChooseInput(input)
+      if (!parsed) return fail('INVALID_INPUT', '请重新选择素材文件夹。')
+      const place = session.places.get(parsed.placeId)
+      if (!place) return fail('PLACE_NOT_FOUND', '请重新选择素材文件夹。')
+      if (place.syncedBy && !parsed.syncedConfirmed) {
+        return fail('SYNC_CONFIRMATION_REQUIRED', '这个位置会被「' + place.syncedBy + '」同步，作品可能被上传、移走或占用。确认后仍可使用。')
+      }
+      if (session.state === 'missing') {
+        await recovery.chooseFirstRoot(session.lease.userId, place.directory)
+        if (alive(session)) await refresh(session)
+      } else if (session.state === 'ready') {
+        startMove(session, (move) => recovery.mediaRoots.move(session.lease.userId, place.directory, move))
+      } else if (session.state === 'unavailable') {
+        return fail('FOLDER_REJECTED', '原来的素材文件夹没有找到，请先找回它。')
+      } else if (session.state === 'move-paused') {
+        return fail('MOVE_IN_PROGRESS', '上次换文件夹还没有完成，请先继续或取消那一次。')
+      } else {
+        return fail('SERVER_ERROR', '正在核对原来的作品，请稍候再试。', true)
+      }
+      return { ok: true, data: snapshot(session) }
+    }),
+    continueMove: () => exclusive<StorageSnapshot>(async (session) => {
+      if (session.state !== 'move-paused') return fail('NOTHING_TO_CONTINUE', '没有需要继续的搬家。')
+      startMove(session, (move) => recovery.mediaRoots.continueMove(session.lease.userId, move))
+      return { ok: true, data: snapshot(session) }
+    }),
+    cancelMove: () => run<StorageSnapshot>(async (session) => {
+      if (session.move) {
+        session.move.abort()
+        return { ok: true, data: snapshot(session) }
+      }
+      if (session.busy) return fail('MOVE_IN_PROGRESS', '素材文件夹正在处理，请稍候。')
+      if (session.state !== 'move-paused') return fail('NOTHING_TO_CONTINUE', '没有需要取消的搬家。')
+      session.busy = true
+      try {
+        await recovery.mediaRoots.cancelMove(session.lease.userId)
+        session.lastMove = { result: 'cancelled', customerMessage: cancelledMessage, finishedAt: now().toISOString() }
+        if (alive(session)) await refresh(session)
+      } finally {
+        session.busy = false
+      }
+      return { ok: true, data: snapshot(session) }
+    }),
+    browseForExistingFolder: () => exclusive<StorageFoundFolder | null>(async (session) => {
+      const directory = await options.pickFolder('找回原来的素材文件夹')
+      if (directory === null || !alive(session)) return { ok: true, data: null }
+      const found = await recovery.mediaRoots.inspect(session.lease.userId, directory)
+      const foundId = randomUUID()
+      session.found.set(foundId, directory)
+      const data: StorageFoundFolder = { foundId, displayLocation: display(directory), works: found.works }
+      return { ok: true, data }
+    }),
+    useExistingFolder: (input) => exclusive<StorageSnapshot>(async (session) => {
+      const directory = isIdentifier(input?.foundId) ? session.found.get(input.foundId) : undefined
+      if (!directory) return fail('PLACE_NOT_FOUND', '请重新选择素材文件夹。')
+      await recovery.mediaRoots.adopt(session.lease.userId, directory)
+      if (alive(session)) await refresh(session)
+      return { ok: true, data: snapshot(session) }
+    }),
+    openFolder: () => run<null>(async (session) => {
+      if (session.move) return fail('MOVE_IN_PROGRESS', '正在搬家，完成后再打开。')
+      const { directory } = await recovery.mediaRoots.describe(session.lease.userId)
+      if (!alive(session)) return { ok: true, data: null }
+      if (!directory) return fail('FOLDER_REJECTED', '素材文件夹没有找到。')
+      await options.openDirectory(directory)
+      return { ok: true, data: null }
+    }),
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+
+  return {
+    service, onAccountChanged,
+    dispose() {
+      disposed = true
+      if (current) close(current)
+      current = null
+      listeners.clear()
+    },
+  }
+}

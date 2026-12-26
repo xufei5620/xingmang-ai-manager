@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { createRecoveryAccount, readCurrentRecord, readRecoveryState, recoverySnapshot, requireEvidence,
   reviewMessage, RecoveryBusy, type RecoveryAccountOptions, type RecoverySession,
   type RecoverySnapshot, type VideoSource } from './recovery-account'
@@ -16,6 +17,7 @@ import {
   cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, settleInterruptedMove,
   type MediaRootMoveOptions, type MediaRootMoveResult,
 } from './media-root-move'
+import { readMediaRootTable } from './media-root-registry'
 import { takeOverRecovery, type RecoveryTakeoverOptions } from './recovery-takeover'
 import { localPathPresentSync } from './safe-local-data'
 
@@ -316,6 +318,16 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
   }
 
   const mediaRoots = {
+    /** The folder in use, or only its name while it cannot be found. For showing, never as permission to write. */
+    describe: (userId: number): Promise<{ directory: string | null; name: string | null }> =>
+      withMediaRoot(userId, async (session) => {
+        const saved = await readMediaRootTable(session, mediaRootTablePath(session)).catch(() => null)
+        const hint = saved?.table.locations.get(saved.table.activeRootId)?.pathHint
+        const root = await recoveryRoot(session).catch(() => null)
+        session.assertCurrent()
+        // The root itself ends in the account's own subfolder. The customer chose the folder around it.
+        return { directory: root ? path.dirname(path.dirname(root.directory)) : null, name: hint?.split('/').at(-1) ?? null }
+      }),
     move: (userId: number, directory: string, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult> =>
       withMediaRoot(userId, async (session) => {
         // Whatever is being generated right now still has to be written to the old folder.
