@@ -61,6 +61,12 @@ export interface NativeChatService extends ChatDomainService {
   getProviderHistory(): Promise<ChatResult<{ chosen: ServiceProviderId | null; newest: ServiceProviderId | null }>>
   /** Call after installing, updating or removing a tool, changing its settings, or changing the line. */
   toolsChanged(): Promise<void>
+  /**
+   * Take no new message while something else is still being stopped, or it would
+   * be stopped, and paid for, right after. Running answers go on. Call the result
+   * to let go; `accountSwitched` lets go as well.
+   */
+  holdNewTurns(): () => void
   /** Stop everything and wait. Before quitting or updating the app, call this and then `dispose`. */
   quiesce(): Promise<void>
   /**
@@ -270,6 +276,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
         scope.emit({ type: 'providers-changed', sessionRevision: lease.sessionRevision, snapshot: result.data })
       }
     },
+    holdNewTurns: turns.hold,
     quiesce,
     async accountSwitched() {
       const waiting = quiesce()
@@ -277,6 +284,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       await waiting
       if (transition !== id) return
       scope.settle((next, same) => {
+        turns.letGo()
         catalog.forget()
         folders.clear(next)
         if (!same) {

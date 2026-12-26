@@ -458,6 +458,8 @@ function begin(
   }
 }
 
+const heldMessage = '正在切换账号或准备退出，这一条没有发出去，请稍后再发。'
+
 type TurnMethods = Pick<ChatDomainService, 'sendMessage' | 'stopTurn' | 'respondInteractiveRequest'>
 
 export function createTurns(deps: TurnDeps) {
@@ -488,6 +490,13 @@ export function createTurns(deps: TurnDeps) {
     for (const cancel of waiting.get(conversationId) ?? []) cancel()
   }
 
+  const holds = new Set<symbol>()
+
+  async function receipt(lease: UiAccountLease, conversationId: string, requestId: string) {
+    return (await store.read(lease)).conversations.find(item => item.conversationId === conversationId)
+      ?.receipts.find(item => item.requestId === requestId)
+  }
+
   async function submit(
     lease: UiAccountLease, value: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras = {},
   ): Promise<Accepted> {
@@ -511,10 +520,15 @@ export function createTurns(deps: TurnDeps) {
         if (running.digest !== request.digest) reject('INVALID_INPUT')
         return running.result
       }
-      const previous = (await store.read(lease)).conversations.find(item => item.conversationId === conversationId)
-        ?.receipts.find(item => item.requestId === clientRequestId)
+      const previous = await receipt(lease, conversationId, clientRequestId)
       if (previous) return replay(previous, request)
       reject('TURN_ALREADY_RUNNING')
+    }
+    if (holds.size) {
+      // Asked about a message that did go out, the answer is still what became of it.
+      const previous = await receipt(lease, conversationId, clientRequestId)
+      if (previous) return replay(previous, request)
+      reject('BACKEND_GUARD_BLOCKED', heldMessage)
     }
     const turn = begin(deps, unclosed, lease, request, origin, extras, () => {
       if (active.get(conversationId) === turn) active.delete(conversationId)
@@ -562,6 +576,12 @@ export function createTurns(deps: TurnDeps) {
   }
   return {
     methods, respond,
+    hold() {
+      const id = Symbol('hold')
+      holds.add(id)
+      return () => { holds.delete(id) }
+    },
+    letGo: () => holds.clear(),
     /** Ends whatever runs in this conversation and says whether its tool is gone. */
     async halt(conversationId: string) {
       cancelWaiting(conversationId)

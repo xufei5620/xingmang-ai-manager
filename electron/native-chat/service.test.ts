@@ -206,6 +206,32 @@ describe('M1-27 native chat service', () => {
     expect(await f.chat.listConversations()).toMatchObject({ error: { code: 'UNAUTHENTICATED' } })
   })
 
+  it('can refuse new messages while running ones go on, without recording them', async () => {
+    const f = fixture({ defaultScript: ask })
+    const id = await f.create()
+    const other = await f.create()
+    const accepted = await f.send(id)
+    take(accepted)
+    const letGo = f.chat.holdNewTurns()
+    const again = f.chat.holdNewTurns()
+    expect(await f.send(other, 'second')).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: '正在切换账号或准备退出，这一条没有发出去，请稍后再发。' } })
+    expect(await f.chat.submitTurn(f.input(other, 'third'), 'automation')).toMatchObject({ outcome: 'not-sent' })
+    expect(await f.send(id)).toEqual(accepted)
+    const approval = (await f.read(id)).pendingRequest!
+    take(await f.chat.respondInteractiveRequest({ kind: 'permission', conversationId: id, requestId: approval.requestId, decision: 'allow-once' }))
+    await f.idle()
+    // A message that did go out is not called unsent now that its turn is over.
+    expect(await f.send(id)).toEqual(accepted)
+    letGo()
+    letGo()
+    expect(await f.send(other, 'second')).toMatchObject({ ok: false })
+    again()
+    take(await f.send(other, 'second'))
+    f.chat.holdNewTurns()
+    await f.switchTo({ ...account, sessionRevision: 7 })
+    take(await f.send(other, 'fourth'))
+  })
+
   it('does not hand a message to a tool when blocked on credentials during a switch', async () => {
     const f = fixture()
     const id = await f.create()
