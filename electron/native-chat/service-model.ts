@@ -5,8 +5,8 @@ import type {
   ChatPermissionMode,
   ChatProjectFolderRef,
   ChatTurnStopReason,
-  UiAccountLease,
-} from './service-contract'
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 
 export type ServiceProviderId = 'dsh' | 'codex' | 'claude'
 

@@ -1,14 +1,19 @@
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
-  ChatDomainService, ChatErrorCode, ChatInteractiveResponseInput, ChatSendMessageInput, ChatTurnStopReason, UiAccountLease,
-} from './service-contract'
+  ChatDomainService,
+  ChatErrorCode,
+  ChatInteractiveResponseInput,
+  ChatSendMessageInput,
+  ChatTurnStopReason,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { changes, checkRoom, indexEntry, preferences, updated, type ChatRoom } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
-import { checkFields, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
+import { checkFields, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
 import { createNativeChatStream, type NativeChatStream, type NativeChatStreamResult } from './service-stream'
 import { mapErrorToNativeChatError, toChatUiError, type NativeChatGuardEvent } from './types'
 
@@ -84,6 +89,22 @@ function begin(
     return !closing && scope.isCurrent(lease)
   }
 
+  // Looking up a key, the models or the folder has its own time limit, but no
+  // customer should sit through that after pressing stop. What comes back
+  // afterwards is dropped. Never use this around a write to the index.
+  function unlessStopped<T>(work: Promise<T>): Promise<T> {
+    const { signal } = controller
+    if (signal.aborted) {
+      work.catch(() => undefined)
+      reject('TURN_NOT_RUNNING')
+    }
+    return new Promise<T>((resolve, fail) => {
+      const abort = () => { fail(new ServiceFault(failure('TURN_NOT_RUNNING'))) }
+      signal.addEventListener('abort', abort, { once: true })
+      void work.then(resolve, fail).finally(() => { signal.removeEventListener('abort', abort) })
+    })
+  }
+
   function check() {
     scope.check(lease)
     if (stopping) reject('TURN_NOT_RUNNING')
@@ -149,7 +170,9 @@ function begin(
           if (unconfirmed) publish(result, true)
           const reason = result && result.status !== 'completed' ? result.reason : null
           try {
-            await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', { reason, progress: progress || unconfirmed })
+            await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
+              reason, progress: progress || unconfirmed, unopened: !sessionId && !!result && result.status === 'failed',
+            })
           } catch (error) {
             // The number is still taken on disk, whatever happened to the message.
             if (!acknowledged) unconfirmed = true
@@ -230,10 +253,10 @@ function begin(
     if (!room) reject('CONVERSATION_NOT_FOUND')
     checkRoom(record, room)
     if (room.editing || room.live) reject('TURN_ALREADY_RUNNING')
-    if (!await folders.verify(lease, record)) reject('BACKEND_GUARD_BLOCKED')
+    if (!await unlessStopped(folders.verify(lease, record))) reject('BACKEND_GUARD_BLOCKED')
     check()
     const { providerId, projectPath } = record
-    const options = take(await catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath))
+    const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath)))
     check()
     const selection = preferences(options, scope.now())
     const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
@@ -246,9 +269,9 @@ function begin(
     guard = createNativeChatGuard(runtime.adapter, {
       initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues,
     })
-    await runtime.beginTurn({ requestId, modelId })
+    await unlessStopped(runtime.beginTurn({ requestId, modelId }))
     check()
-    if (!await folders.verify(lease, record)) reject('BACKEND_GUARD_BLOCKED')
+    if (!await unlessStopped(folders.verify(lease, record))) reject('BACKEND_GUARD_BLOCKED')
     check()
     const params = { permissionMode, modelId, interactionMode, reasoningEffort, signal: controller.signal }
     const opened = take(await guard.openOrResumeSession({
@@ -326,6 +349,9 @@ function begin(
   return {
     lease, requestId, origin, digest: request.digest, result: Promise.resolve().then(dispatch), stop,
     turnId: () => log?.receipt.turnId,
+    /** The answer is complete on screen; only the tool is still being put away. */
+    finishing: () => acknowledged && !!terminal,
+    done,
     respond(input: ChatInteractiveResponseInput) {
       if (!prompts || !current() || terminal || stopping) reject('INTERACTIVE_REQUEST_EXPIRED')
       return prompts.respond(input)
@@ -342,6 +368,13 @@ export function createTurns(deps: TurnDeps) {
   async function submit(lease: UiAccountLease, value: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<Accepted> {
     const request = submission(value)
     const { conversationId, clientRequestId } = request.input
+    // The customer sees a finished answer, so the next message just waits a moment.
+    for (;;) {
+      const last = active.get(conversationId)
+      if (!last?.finishing() || last.lease !== lease || last.requestId === clientRequestId) break
+      await last.done
+      scope.check(lease)
+    }
     const running = active.get(conversationId)
     if (running) {
       if (lease !== running.lease) reject('ACCOUNT_SWITCHED')

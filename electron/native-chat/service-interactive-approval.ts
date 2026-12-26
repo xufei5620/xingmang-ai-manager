@@ -4,8 +4,12 @@ import { isRecord, isStringArray } from '../input-guards'
 import { credentialArgumentValues, redactSecretPatterns } from '../redaction-patterns'
 import { assertSafeDataFile, findReparseComponent } from '../safe-local-data'
 import type {
-  ChatApprovalDetails, ChatApprovalFileItem, ChatApprovalKind, ChatApprovalShowCommandReason,
-} from './service-contract'
+  ChatApprovalDetails,
+  ChatApprovalFileItem,
+  ChatApprovalKind,
+  ChatApprovalShowCommandReason,
+} from '../ui-bridge/core/chat-contract'
+import { commandReasons } from './service-interactive-commands'
 import type { NativeChatApprovalRequestedEvent } from './types'
 
 interface FileScope {
@@ -103,13 +107,19 @@ function fileScope(project: string | undefined, args: Record<string, unknown>, m
   }
 }
 
+function knownFields(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Reflect.ownKeys(value).every(key => typeof key === 'string' && allowed.includes(key))
+}
+
 // Codex asks about a whole patch, naming its files in the step it belongs to.
 // One file that cannot be confirmed makes the entire request unconfirmed.
 function patchScopes(project: string | undefined, changes: unknown): FileScope[] | null {
   if (!Array.isArray(changes) || !changes.length || changes.length > 64) return null
   const scopes: FileScope[] = []
   for (const change of changes) {
-    if (!isRecord(change) || !isRecord(change.kind) || change.kind.move_path != null) return null
+    // A field we do not know may widen the change. Never ask about half of it.
+    if (!isRecord(change) || !isRecord(change.kind) || !knownFields(change, ['path', 'kind'])
+      || !knownFields(change.kind, ['type', 'move_path']) || change.kind.move_path != null) return null
     const { type } = change.kind
     if (type !== 'add' && type !== 'update') return null
     const scope = fileScope(project, { path: change.path }, type === 'add')
@@ -126,18 +136,6 @@ function commandText(value: unknown): string | undefined {
     || !value.every(arg => visible(arg)) || credentialArgumentValues(value).length) return
   const json = JSON.stringify(value)
   if (visible(json, 8192)) return json
-}
-
-function commandReasons(command: string, purpose?: string): ChatApprovalShowCommandReason[] {
-  const reasons: ChatApprovalShowCommandReason[] = []
-  if (!purpose || purpose === command) reasons.push({ code: 'missing-purpose' })
-  const count = command.split(/&&|\|\||[|;&\n]/).filter(part => part.trim()).length
-  if (count > 1) reasons.push({ code: 'chained-commands', commandCount: count })
-  if (/\b(?:sudo|doas|runas|Start-Process\s+.*-Verb\s+RunAs)\b/i.test(command)) reasons.push({ code: 'requires-elevation' })
-  if (/(?:^|[\s"'|;&])(?:rm|rmdir|del|erase|unlink|remove-item|git\s+(?:rm|clean))(?=$|[\s"',])/i.test(command)) {
-    reasons.push({ code: 'ambiguous-delete' })
-  }
-  return reasons
 }
 
 const commonFields = ['threadId', 'turnId', 'itemId', 'callId', 'approvalId', 'description', 'reason', 'message']

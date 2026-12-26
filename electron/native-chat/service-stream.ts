@@ -5,9 +5,8 @@ import type {
   ChatErrorCode,
   ChatMessageRecord,
   ChatTurnStopReason,
-  UiAccountLease,
-  UiDomainError,
-} from './service-contract'
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiDomainError } from '../ui-bridge/core/common'
 import type { ServiceProviderId } from './service-model'
 import { buildActivityMessage, buildStreamUsage, buildStreamUserMessage } from './service-stream-records'
 import { missingFinalText, takeStreamDelta } from './service-stream-text'

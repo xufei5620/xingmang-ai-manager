@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
 import { createNativeChatService } from './service'
-import type { ChatDomainEvent, UiAccountLease } from './service-contract'
+import type { ChatDomainEvent } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import { decodeNativeChatIndex } from './service-index-codec'
 import { take } from './service-scope'
 
 // Drives the released command line tools against a model on this machine. It is
@@ -128,7 +130,7 @@ async function start(provider: Provider, replies: Reply[]) {
     return chat.submitTurn({ conversationId, clientRequestId: `send-${++count}`, text }, 'home')
   }
   async function until(check: () => boolean | Promise<boolean>) {
-    await vi.waitFor(async () => { if (!await check()) throw new Error(JSON.stringify(events.slice(-4))) }, { timeout: 20_000, interval: 50 })
+    await vi.waitFor(async () => { if (!await check()) throw new Error(JSON.stringify(events.slice(-4))) }, { timeout: 20_000, interval: 2 })
   }
   async function idle() { await until(() => chat.getActiveTurnCount() === 0) }
   async function answer(conversationId: string, decision: 'allow-once' | 'deny') {
@@ -140,7 +142,11 @@ async function start(provider: Provider, replies: Reply[]) {
   async function shown(conversationId: string) {
     return take(await chat.getConversation({ conversationId })).messages.map(({ role, content }) => [role, content])
   }
-  return { chat, options, project, requests, events, create, send, idle, answer, shown, until }
+  function saved() {
+    const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
+    return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations[0]
+  }
+  return { chat, options, project, saved, requests, events, create, send, idle, answer, shown, until }
 }
 
 describe.runIf(tools)('released tools against a model on this machine', () => {
@@ -190,6 +196,21 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         await new Promise(resolve => setTimeout(resolve, 3000))
         expect(f.requests).toHaveLength(1)
         expect(f.events.filter(event => event.type === 'turn-stopped')).toHaveLength(1)
+      })
+
+      it('starts over after the very first message was stopped before it left', async () => {
+        const f = await start(provider, [{ text: '新的回答' }])
+        const id = await f.create()
+        const first = f.send(id)
+        await f.until(() => f.saved()?.nativeSessionId != null)
+        await f.chat.stopTurn({ conversationId: id })
+        expect(await first).toMatchObject({ outcome: 'not-sent' })
+        await f.idle()
+        expect(f.saved()?.nativeSessionId).toBeNull()
+        expect(await f.send(id)).toMatchObject({ outcome: 'accepted' })
+        await f.idle()
+        expect((await f.shown(id)).at(-1)).toEqual(['assistant', '新的回答'])
+        expect(f.requests).toHaveLength(1)
       })
 
       it.each([

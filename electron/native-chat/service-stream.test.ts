@@ -1,7 +1,7 @@
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatStream } from './service-stream'
-import type { ChatDomainEvent, ChatMessageRecord } from './service-contract'
+import type { ChatDomainEvent, ChatMessageRecord } from '../ui-bridge/core/chat-contract'
 import type { ServiceProviderId } from './service-model'
 import type { NativeChatGuardEvent } from './types'
 

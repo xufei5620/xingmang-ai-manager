@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason, UiAccountLease } from './service-contract'
+import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, indexEntry, optionFields, type ChatRoom } from './service-conversations'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
@@ -102,7 +103,7 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; reason?: ChatTurnStopReason | null; progress?: boolean } = {},
+    details: { nativeSessionId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -121,6 +122,13 @@ export function journal(
         if (status === 'unused') {
           if (pending.status !== 'pending') reject('BACKEND_GUARD_BLOCKED')
           item.receipts.splice(item.receipts.indexOf(pending), 1)
+          // A tool keeps a session only once it has been given a message.
+          // Before that the number leads nowhere and would block this
+          // conversation for good. The same goes for one it cannot open, if
+          // all it could hold is a message nobody can confirm.
+          if (!item.receipts.length || (details.unopened && !item.receipts.some(r => r.status === 'accepted'))) {
+            item.nativeSessionId = null
+          }
         } else {
           if (status === 'unknown' && pending.status !== 'accepted') pending.status = 'interrupted'
           item.lastStopReason = details.reason ?? null

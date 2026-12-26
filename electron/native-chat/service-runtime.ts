@@ -10,7 +10,7 @@ import type { NativeChatAttachmentResolver } from './attachments'
 import { createClaudeNativeChatAdapter } from './claude'
 import { createCodexNativeChatAdapter } from './codex'
 import { createDeepSeekNativeChatAdapter, type DeepSeekModelDefinition } from './deepseek'
-import type { UiAccountLease } from './service-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatRuntimeFactory } from './service-model'
 import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
 import type { NativeChatAccountModels } from './service-runtime-groups'
@@ -192,6 +192,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         case 'codex':
           return createCodexNativeChatAdapter({
             resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged,
+            windowsExecutionMode: deps.windowsExecutionMode,
             resolveCommand: () => resolveCliCommand('codex', process.env, deps.windowsExecutionMode),
           })
         case 'claude':
