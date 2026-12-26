@@ -1,4 +1,4 @@
-import { app, dialog, safeStorage, shell } from 'electron'
+import { app, dialog, safeStorage } from 'electron'
 import os from 'node:os'
 import { createBotStore } from '../../bots/bot-store'
 import { createBotsService } from '../../bots/bots-service'
@@ -7,6 +7,7 @@ import { printHtml } from '../../print-page-window'
 import { createWebReader } from '../../bots/web-reader'
 import { realmForExplicitSite } from '../../realm-account'
 import { inspectStartAtLogin } from '../../start-at-login'
+import { createExternalShellLauncher } from '../../system-shell'
 import { inspectCurrentWindowsProcessAdministrator } from '../../windows-elevation'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveAccountSiteId, resolveUnattendedParts } from './unattended'
@@ -30,6 +31,15 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
   const elevationChecked = platform === 'win32'
     ? inspectCurrentWindowsProcessAdministrator().then((administrator) => { elevated = administrator }, (error) => runtimeLog.exception('main', 'bots.elevation.failed', error))
     : Promise.resolve()
+  const brokeredShell = createExternalShellLauncher()
+  const directShell = createExternalShellLauncher({ platform: 'linux' })
+  /**
+   * 用管理员身份运行时交给资源管理器去开：自己直接开，会把管理员权限带给客户的浏览器和表格软件。
+   * 平常直接开，带逗号的文件名和网址资源管理器会认错。
+   */
+  function externalShell() {
+    return elevated ? brokeredShell : directShell
+  }
 
   const service = createBotsService({
     ...resolveUnattendedParts(environment),
@@ -54,9 +64,10 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
       return canceled ? null : filePaths[0] ?? null
     },
     async openPath(target) {
-      if (await shell.openPath(target) !== '') throw new Error('系统没有打开这个位置')
+      // 系统给的原因里可能带着完整路径，不往外传。
+      await externalShell().openPath(target).catch(() => { throw new Error('系统没有打开这个位置') })
     },
-    openExternal: (url) => shell.openExternal(url),
+    openExternal: (url) => externalShell().openExternal(url),
     printHtml: (html) => printHtml(html, mainWindow()),
     startsWithComputer: () => inspectStartAtLogin({ app, platform, executablePath: process.execPath, env: process.env }),
     log: ({ level, message }) => runtimeLog.log(level, 'main', 'bots.failed', message),
