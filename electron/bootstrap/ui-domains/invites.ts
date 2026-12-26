@@ -128,7 +128,7 @@ export function buildInvitesSummary(
 
 /**
  * 这次发给后台多少。历史账号只收和可转返利一分不差的全额，所以「全部」一律用后台给的原数；
- * 星芒账号按填的金额换成整数额度，四舍五入后比可转的多一点点时按全部算，差得多就不发。
+ * 星芒账号按填的金额换成整数额度，比可转的多一点点也不发，回 null。要转全部由界面明确说「全部」，这里不猜。
  */
 export function resolveTransferQuota(
   input: InviteTransferInput,
@@ -303,7 +303,8 @@ export function createInvitesRuntime(
       const account = environment.captureAccount()
       if (account) announce(account)
     },
-    activeWork: () => [{ label: '返利转入', count: transferring }],
+    // 返利转进余额是客户自己的钱换个地方，中途停下也不会扣钱。
+    activeWork: () => [{ label: '返利转入', count: transferring, mayCost: false }],
     dispose() {
       disposed = true
       listeners.clear()

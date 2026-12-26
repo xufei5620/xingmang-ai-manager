@@ -38,7 +38,7 @@ describe('invite page', () => {
     const markup = draw({ status: 'ready', summary: invitedSummary })
     expect(markup).toContain('XMAI2026')
     expect(markup).toContain('好友充值后，您可获得 10% 返利')
-    expect(markup).toContain('¥12.00')
+    expect(markup).toContain('$12.00')
     expect(isDisabled(markup, '转入余额')).toBe(false)
     expect(markup).toContain('返利规则')
     expect(markup).not.toContain('邀请记录')
@@ -46,7 +46,7 @@ describe('invite page', () => {
 
   it('does not pretend to know anything before the account has been read', () => {
     const markup = draw({ status: 'loading' })
-    expect(markup).not.toContain('¥0.00')
+    expect(markup).not.toContain('$0.00')
     expect(markup).not.toContain('0 人')
     expect(isDisabled(markup, '复制邀请链接')).toBe(true)
     expect(isDisabled(markup, '复制图片')).toBe(true)

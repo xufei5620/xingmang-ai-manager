@@ -65,6 +65,13 @@ export function removableInstalls(item: ExtensionItem): ReadonlyArray<string> {
   return item.installs.filter(({ canRemove }) => canRemove).map(({ id }) => id)
 }
 
+/** 已经加进几个工具、还差几个的（有的没装成，或者后来又装了一个工具），写明这一下是加到哪里。 */
+export function addLabel({ installs, addsTo, busy, needsFolder }: Pick<ExtensionItem, 'installs' | 'addsTo' | 'busy' | 'needsFolder'>): string {
+  if (installs.length > 0) return `添加到 ${addsTo.join('、')}`
+  if (busy) return '正在添加'
+  return needsFolder ? '选择文件夹并添加' : '添加'
+}
+
 /** 名字会写进工具自己的配置，工具只认这几种字符。返回一句话就是不对，返回对象就是能发出去的。 */
 export function readServerConnection(name: string, url: string): ServerConnection | { field: 'name' | 'url'; message: string } {
   const trimmedName = name.trim()

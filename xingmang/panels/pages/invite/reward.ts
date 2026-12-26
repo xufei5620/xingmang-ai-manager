@@ -5,15 +5,22 @@ function floorToCents(amount: number): number {
   return Math.floor(Math.round(amount * 1e6) / 1e4) / 100
 }
 
+/** 账号里的钱一律是美元，跟余额、充值页（accountCurrency）一样。人民币只用在客户付出去的钱上。 */
+export const accountMoneySign = '$'
+
+function formatAccountMoney(amount: number): string {
+  return `${accountMoneySign}${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
 export function formatReward(amount: number): string {
-  return `¥${floorToCents(amount).toFixed(2)}`
+  return formatAccountMoney(floorToCents(amount))
 }
 
 export function wholeAmountText(availableReward: number): string {
   return floorToCents(availableReward).toFixed(2)
 }
 
-/** 不到一分的零头显示出来是 ¥0.00，没有可转的，按钮不能亮着。 */
+/** 不到一分的零头显示出来是 $0.00，没有可转的，按钮不能亮着。 */
 export function canTransfer({ availableReward }: Pick<InviteSummary, 'availableReward'>): boolean {
   return floorToCents(availableReward) > 0
 }
@@ -37,5 +44,5 @@ export function readTransfer(text: string, { availableReward, transferAllOnly }:
 export function balanceAfterTransfer(text: string, summary: Pick<InviteSummary, 'availableReward' | 'transferAllOnly'>, balance: number | null): string {
   const request = readTransfer(text, summary)
   if (balance === null || typeof request === 'string') return '—'
-  return `¥${(balance + (request.kind === 'all' ? floorToCents(summary.availableReward) : request.amount)).toFixed(2)}`
+  return formatAccountMoney(balance + (request.kind === 'all' ? floorToCents(summary.availableReward) : request.amount))
 }

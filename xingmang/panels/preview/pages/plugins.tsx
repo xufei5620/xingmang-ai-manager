@@ -14,9 +14,11 @@ function PluginsPreview({ data, context }: { data: PluginsPreviewData; context: 
   }
 
   function add(ids: ReadonlyArray<string>) {
-    change(ids, (item) => item.installs.length > 0
-      ? item
-      : { ...item, installs: [{ id: `codex:${item.id}`, toolName: 'Codex', enabled: true, canToggle: true, canRemove: true }] })
+    change(ids, (item) => ({
+      ...item,
+      installs: [...item.installs, ...item.addsTo.map((toolName) => ({ id: `${toolName}:${item.id}`, toolName, enabled: true, canToggle: true, canRemove: true }))],
+      addsTo: [],
+    }))
     context.notify({ text: '已添加' })
   }
 
@@ -29,7 +31,10 @@ function PluginsPreview({ data, context }: { data: PluginsPreviewData; context: 
       onAddBundle={(bundleId) => add(sampleBundles.find(({ id }) => id === bundleId)?.itemIds ?? [])}
       onToggle={(id, installIds, enabled) => change([id], (item) => ({ ...item, installs: item.installs.map((install) => installIds.includes(install.id) ? { ...install, enabled } : install) }))}
       onRemove={(id, installIds) => {
-        change([id], (item) => ({ ...item, installs: item.installs.filter((install) => !installIds.includes(install.id)) }))
+        change([id], (item) => {
+          const removed = item.installs.filter((install) => installIds.includes(install.id))
+          return { ...item, installs: item.installs.filter((install) => !removed.includes(install)), addsTo: [...item.addsTo, ...removed.map(({ toolName }) => toolName)] }
+        })
         context.notify({ text: '已移除' })
       }}
       onUseExample={context.notYet}

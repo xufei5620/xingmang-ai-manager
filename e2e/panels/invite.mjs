@@ -31,12 +31,14 @@ export default function register({ check, open }) {
     await dialog.getByText('不能超过可用返利').waitFor()
     await amount.fill('5')
     assert.equal(await dialog.getByRole('alert').textContent(), '')
-    await dialog.getByText('¥133.50').waitFor()
+    await dialog.getByText('$133.50').waitFor()
+    // 账号里的钱是美元，页面和弹窗里一处人民币都不能有。
+    for (const place of [dialog, page.locator('.invite-page')]) assert.doesNotMatch(await place.innerText(), /[¥￥]/)
     await amount.press('Enter')
     await amount.press('Enter', { timeout: 300 }).catch(() => undefined)
-    await page.locator('.xm-toast', { hasText: '已转入 ¥5.00' }).waitFor()
+    await page.locator('.xm-toast', { hasText: '已转入 $5.00' }).waitFor()
     assert.equal(await dialog.count(), 0)
-    await page.locator('.invite-available', { hasText: '¥7.00' }).waitFor()
+    await page.locator('.invite-available', { hasText: '$7.00' }).waitFor()
   })
 
   check('an account that can only move everything cannot edit the amount', async (page) => {
@@ -46,7 +48,7 @@ export default function register({ check, open }) {
     assert.equal(await dialog.getByLabel('转入金额').getAttribute('readonly'), '')
     assert.equal(await dialog.getByRole('button', { name: '全部' }).count(), 0)
     await dialog.getByRole('button', { name: '转入', exact: true }).click()
-    await page.locator('.xm-toast', { hasText: '已转入 ¥12.00' }).waitFor()
+    await page.locator('.xm-toast', { hasText: '已转入 $12.00' }).waitFor()
     assert.equal(await page.getByRole('button', { name: '已全部转入' }).isDisabled(), true)
   })
 

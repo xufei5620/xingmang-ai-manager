@@ -186,7 +186,7 @@ describe('skills domain', () => {
     expect(await fixture.call('addItem', { itemId: id })).toEqual({ ok: true, data: { started: true } })
     expect(await fixture.call('addItem', { itemId: id })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
     expect(fixture.item('代码审查').busy).toBe(true)
-    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 1 }])
+    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 1, mayCost: false }])
     installing.resolve()
     await vi.waitFor(() => expect(fixture.finished()).toEqual([{ type: 'finished', ok: true, message: '已添加“代码审查”' }]))
     expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'plugin', action: 'install', source: 'code-review@claude-plugins-official' })
@@ -214,6 +214,34 @@ describe('skills domain', () => {
     await fixture.call('addItem', { itemId: fixture.item('GitHub').id })
     await vi.waitFor(() => expect(fixture.finished()).toEqual([{ type: 'finished', ok: false, message: 'Codex 已完成，Grok 没有成功，请稍后再试' }]))
     expect(fixture.runtimeLog.exception).toHaveBeenCalledWith('main', 'skills.add-failed', expect.any(Error), { provider: 'grok' })
+  })
+
+  it('adds the rest later without touching the tools that already have it', async () => {
+    const installed = new Set<string>(['claude'])
+    const own = (provider: ActiveProviderId) => async () => snapshot(provider, installed.has(provider) ? [extension(provider, 'mcp', 'github')] : [])
+    let broken = true
+    const fixture = createFixture({
+      lists: { claude: own('claude'), codex: own('codex'), grok: own('grok') },
+      mutate: async ({ provider }) => {
+        if (broken) throw new Error('ENOENT')
+        installed.add(provider)
+      },
+    })
+    fixture.codex.addMcpServer.mockImplementation(async () => { installed.add('codex'); return [] })
+    await fixture.open()
+    expect(fixture.item('GitHub').addsTo).toEqual(['Codex', 'Grok'])
+    await fixture.call('addItem', { itemId: fixture.item('GitHub').id })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.item('GitHub')).toMatchObject({ addsTo: ['Grok'], installs: [{ toolName: 'Claude Code' }, { toolName: 'Codex' }] })
+
+    broken = false
+    expect(await fixture.call('addItem', { itemId: fixture.item('GitHub').id })).toEqual({ ok: true, data: { started: true } })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(2))
+    expect(fixture.finished()[1]).toMatchObject({ ok: true })
+    expect(fixture.codex.addMcpServer).toHaveBeenCalledOnce()
+    expect(fixture.mutate.mock.calls.map(([{ provider }]) => provider)).toEqual(['grok', 'grok'])
+    expect(fixture.item('GitHub').addsTo).toEqual([])
+    expect(await fixture.call('addItem', { itemId: fixture.item('GitHub').id })).toMatchObject({ ok: false, error: { code: 'NO_TOOL' } })
   })
 
   it('toggles and removes only copies that belong to the item and allow it', async () => {

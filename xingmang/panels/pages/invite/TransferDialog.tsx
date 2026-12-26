@@ -2,7 +2,7 @@ import { useId, useRef, useState, type FormEvent } from 'react'
 import { Button } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
-import { balanceAfterTransfer, formatReward, readTransfer, wholeAmountText } from './reward'
+import { accountMoneySign, balanceAfterTransfer, formatReward, readTransfer, wholeAmountText } from './reward'
 import type { InviteSummary, TransferOutcome, TransferRequest } from './types'
 
 interface TransferDialogProps {
@@ -51,7 +51,7 @@ export function TransferDialog({ summary, balance, initialText, initialError = '
       <form onSubmit={(event) => void submit(event)}>
         <h2>转入余额</h2>
         <label className="invite-input">
-          <b>¥</b>
+          <b>{accountMoneySign}</b>
           <input
             ref={input}
             data-autofocus

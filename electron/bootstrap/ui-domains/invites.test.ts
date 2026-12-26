@@ -86,6 +86,11 @@ describe('invite summary', () => {
     expect(buildInviteLink('solov', 'A+B 1')).toMatch(/^https:\/\/[^/]+\/register\?aff=A%2BB\+1$/)
   })
 
+  it('counts 500000 quota as one dollar', () => {
+    const summary = buildInvitesSummary('xm', profile({ affQuota: 500_000, affHistoryQuota: 1_000_000 }), { quotaPerUnit: 500_000, displayAmount: 1 })
+    expect(summary).toMatchObject({ balance: 1, availableReward: 1, totalReward: 2 })
+  })
+
   it('lists friends and allows only a full transfer for historical accounts', () => {
     const summary = buildInvitesSummary('api', historyProfile, { quotaPerUnit: 1, displayAmount: 5 })
     expect(summary).toMatchObject({ availableReward: 4.123456, transferAllOnly: true, joinedSinceLastVisit: false })
@@ -111,6 +116,8 @@ describe('resolveTransferQuota', () => {
   it('refuses amounts above what is available', () => {
     expect(resolveTransferQuota({ kind: 'amount', amount: 3 }, 6_000_000, 500_000, false)).toBe(1_500_000)
     expect(resolveTransferQuota({ kind: 'amount', amount: 12.01 }, 6_000_000, 500_000, false)).toBeNull()
+    // 只多出不到一分也不当成「全部」。
+    expect(resolveTransferQuota({ kind: 'amount', amount: 12 }, 5_999_999, 500_000, false)).toBeNull()
     expect(resolveTransferQuota({ kind: 'amount', amount: 0.0000001 }, 6_000_000, 500_000, false)).toBeNull()
     expect(resolveTransferQuota({ kind: 'all' }, 0, 500_000, false)).toBeNull()
   })
@@ -123,7 +130,7 @@ describe('invites domain', () => {
     await fixture.call('getSummary')
     const first = fixture.call('transferReward', { kind: 'amount', amount: 3 })
     await vi.waitFor(() => expect(fixture.transfer).toHaveBeenCalledOnce())
-    expect(fixture.host.activeWork()).toEqual([{ label: '返利转入', count: 1 }])
+    expect(fixture.host.activeWork()).toEqual([{ label: '返利转入', count: 1, mayCost: false }])
     expect(await fixture.call('transferReward', { kind: 'amount', amount: 3 })).toMatchObject({ ok: false, error: { code: 'TRANSFER_REJECTED' } })
     pending.resolve({ ok: true, data: { transferred: true } })
     expect(await first).toEqual({ ok: true, data: { transferred: true } })

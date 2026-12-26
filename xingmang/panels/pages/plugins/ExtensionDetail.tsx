@@ -3,7 +3,7 @@ import { Button, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ExtensionArtwork } from './ExtensionArtwork'
-import { removableInstalls } from './plugins-state'
+import { addLabel, removableInstalls } from './plugins-state'
 import type { ExtensionItem } from './types'
 
 interface ExtensionDetailProps {
@@ -30,17 +30,13 @@ function RemoveDialog({ item, installIds, onRemove, onClose }: { item: Extension
   )
 }
 
-function addLabel(item: ExtensionItem): string {
-  if (item.busy) return '正在添加'
-  return item.needsFolder ? '选择文件夹并添加' : '添加'
-}
-
 export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample, onClose }: ExtensionDetailProps) {
   const [removing, setRemoving] = useState<ReadonlyArray<string> | null>(null)
   const added = item.installs.length > 0
   const removable = removableInstalls(item)
-  // 只有一份、也没有别的可说时不列，跟界面稿一样只写“已添加”。
-  const listInstalls = item.installs.length > 1 || item.installs.some(({ note, enabled }) => note !== undefined || !enabled)
+  const canAdd = item.addsTo.length > 0
+  // 只有一份、别的工具也不用再加、没有别的可说时不列，跟界面稿一样只写“已添加”。
+  const listInstalls = item.installs.length > 1 || (added && canAdd) || item.installs.some(({ note, enabled }) => note !== undefined || !enabled)
 
   return (
     <Dialog label={item.name} width={660} topPercent={16.67} className="plugins-detail" closeOnScrim onClose={onClose}>
@@ -79,13 +75,13 @@ export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample,
           </div>
         </>
       )}
-      {!added && item.caution && <><h2>添加前请留意</h2><p className="plugins-caution">{item.caution}</p></>}
+      {(!added || canAdd) && item.caution && <><h2>添加前请留意</h2><p className="plugins-caution">{item.caution}</p></>}
       <footer>
         {added && <span className="plugins-added"><Icon name="circle-check" size={18} />已添加</span>}
         <span className="xm-spacer" />
         {added && removable.length > 0 && <Button className="remove" disabled={item.busy} onClick={() => setRemoving(removable)}>{removable.length > 1 ? '全部移除' : '移除'}</Button>}
-        {!added && item.addsTo.length === 0 && <span className="plugins-unavailable">请先在“AI 智能体”中安装能使用它的工具</span>}
-        {!added && item.addsTo.length > 0 && <Button variant="primary" className="add" disabled={item.busy} onClick={onAdd}>{addLabel(item)}</Button>}
+        {!added && !canAdd && <span className="plugins-unavailable">请先在“AI 智能体”中安装能使用它的工具</span>}
+        {canAdd && <Button variant="primary" className="add" disabled={item.busy} onClick={onAdd}>{addLabel(item)}</Button>}
       </footer>
       {removing && <RemoveDialog item={item} installIds={removing} onClose={() => setRemoving(null)} onRemove={() => { setRemoving(null); onRemove(removing) }} />}
     </Dialog>

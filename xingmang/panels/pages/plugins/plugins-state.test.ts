@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { samplePlugins, sampleSkills } from '../../fixtures/plugins'
-import { addedItems, combinedSwitch, filledCategories, installsToToggle, readServerConnection, removableInstalls, searchItems, visibleTabs } from './plugins-state'
+import { addLabel, addedItems, combinedSwitch, filledCategories, installsToToggle, readServerConnection, removableInstalls, searchItems, visibleTabs } from './plugins-state'
 import type { ExtensionInstall, ExtensionItem } from './types'
 
 const install = (id: string, change: Partial<ExtensionInstall> = {}): ExtensionInstall => ({ id, toolName: 'Codex', enabled: true, canToggle: true, canRemove: true, ...change })
@@ -38,6 +38,15 @@ describe('plugins state', () => {
     // 工具自带的那份开着，也不能让客户以为关掉的那份还开着。
     expect(combinedSwitch(withInstalls(install('a', { enabled: false }), install('c', { canToggle: false })))).toBe(false)
     expect(combinedSwitch(withInstalls(install('c', { canToggle: false })))).toBeNull()
+  })
+
+  it('names the tools that are still missing once some of them have it', () => {
+    const missing = { ...withInstalls(install('a')), addsTo: ['Claude Code', 'Grok'] }
+    expect(addLabel(missing)).toBe('添加到 Claude Code、Grok')
+    expect(addLabel({ ...missing, busy: true })).toBe('添加到 Claude Code、Grok')
+    expect(addLabel({ ...missing, installs: [] })).toBe('添加')
+    expect(addLabel({ ...missing, installs: [], needsFolder: true })).toBe('选择文件夹并添加')
+    expect(addLabel({ ...missing, installs: [], busy: true })).toBe('正在添加')
   })
 
   it('checks a server before anything is sent', () => {

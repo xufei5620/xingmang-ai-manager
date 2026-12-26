@@ -25,14 +25,16 @@ import shopBundle from '../assets/plugins/bundle-shop.webp'
 interface Sample extends Pick<ExtensionItem, 'id' | 'name' | 'summary' | 'category' | 'abilities' | 'examples'> {
   art: ExtensionArt
   added?: boolean
+  /** 已经在 Codex 里了，还能加进这几个。 */
+  alsoAddsTo?: ReadonlyArray<string>
 }
 
-function item(kind: ExtensionKind, { added, ...sample }: Sample): ExtensionItem {
+function item(kind: ExtensionKind, { added, alsoAddsTo = [], ...sample }: Sample): ExtensionItem {
   return {
     ...sample,
     kind,
     listed: true,
-    addsTo: ['Claude Code', 'Codex'],
+    addsTo: added ? alsoAddsTo : ['Codex'],
     installs: added ? [{ id: `codex:${sample.id}`, toolName: 'Codex', enabled: true, canToggle: true, canRemove: true }] : [],
   }
 }
@@ -43,7 +45,7 @@ export const samplePlugins: ReadonlyArray<ExtensionItem> = [
   item('plugin', { id: 'notion', name: 'Notion', summary: '读写页面与数据库', category: 'office', art: { kind: 'logo', url: notionLogo, framed: true }, abilities: ['搜索和读取页面', '新建和编辑页面', '写入数据库记录'], examples: ['将会议记录保存到 Notion', '列出本周未完成事项'] }),
   item('plugin', { id: 'todoist', name: 'Todoist', summary: '任务创建与优先级管理', category: 'office', art: { kind: 'logo', url: todoistLogo, framed: true }, abilities: ['新建任务', '调整时间和优先级', '标记任务完成'], examples: ['将邮件内容转为待办', '列出今天最重要的三项任务'] }),
   item('plugin', { id: 'airtable', name: 'Airtable', summary: '查询与更新表格记录', category: 'office', art: { kind: 'logo', url: airtableLogo, framed: true }, abilities: ['按条件查询记录', '单条或批量更新', '新建数据表'], examples: ['将新客户添加到客户表', '筛选未回访的客户'] }),
-  item('plugin', { id: 'github', name: 'GitHub', summary: '代码、议题与合并请求', category: 'development', art: { kind: 'logo', url: githubLogo, framed: true }, abilities: ['读取仓库代码', '创建议题和评论', '创建合并请求（合并需确认）'], examples: ['分析这个议题的解决方案', '为改动创建合并请求'], added: true }),
+  item('plugin', { id: 'github', name: 'GitHub', summary: '代码、议题与合并请求', category: 'development', art: { kind: 'logo', url: githubLogo, framed: true }, abilities: ['读取仓库代码', '创建议题和评论', '创建合并请求（合并需确认）'], examples: ['分析这个议题的解决方案', '为改动创建合并请求'], added: true, alsoAddsTo: ['Claude Code'] }),
   item('plugin', { id: 'gitee', name: 'Gitee', summary: '仓库与合并请求管理', category: 'development', art: { kind: 'logo', url: giteeLogo, framed: true }, abilities: ['读取仓库代码', '创建议题和评论', '创建合并请求'], examples: ['查看最近的代码变更', '为仓库编写说明文档'] }),
   item('plugin', { id: 'chrome', name: '谷歌浏览器', summary: '网页浏览、操作与截图', category: 'development', art: { kind: 'logo', url: googlechromeLogo, framed: true }, abilities: ['打开网页并预览效果', '点击按钮、填写表单', '截图和读取控制台错误'], examples: ['测试完整预约流程', '检查移动端布局'], added: true }),
   item('plugin', { id: 'supabase', name: 'Supabase', summary: '数据表管理与查询', category: 'development', art: { kind: 'logo', url: supabaseLogo, framed: true }, abilities: ['创建和修改数据表', '查询数据', '查看运行日志'], examples: ['为预约网页创建数据表', '查询昨天的预约人数'] }),

@@ -5,9 +5,9 @@ const xingmang = { availableReward: 12, transferAllOnly: false }
 
 describe('invite reward amounts', () => {
   it('never shows more than what is really there', () => {
-    expect(formatReward(12)).toBe('¥12.00')
-    expect(formatReward(1.999)).toBe('¥1.99')
-    expect(formatReward(0.1 + 0.2)).toBe('¥0.30')
+    expect(formatReward(12)).toBe('$12.00')
+    expect(formatReward(1.999)).toBe('$1.99')
+    expect(formatReward(0.1 + 0.2)).toBe('$0.30')
     expect(wholeAmountText(36.4567)).toBe('36.45')
   })
 
@@ -35,8 +35,8 @@ describe('invite reward amounts', () => {
   })
 
   it('does not guess the balance after a transfer', () => {
-    expect(balanceAfterTransfer('12', xingmang, 128.5)).toBe('¥140.50')
-    expect(balanceAfterTransfer('2', xingmang, 128.5)).toBe('¥130.50')
+    expect(balanceAfterTransfer('12', xingmang, 128.5)).toBe('$140.50')
+    expect(balanceAfterTransfer('2', xingmang, 128.5)).toBe('$130.50')
     expect(balanceAfterTransfer('99', xingmang, 128.5)).toBe('—')
     expect(balanceAfterTransfer('12', xingmang, null)).toBe('—')
   })

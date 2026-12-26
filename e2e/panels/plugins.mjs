@@ -38,6 +38,19 @@ export default function register({ check, open }) {
     await button(detail, '添加').waitFor()
   })
 
+  check('a plugin that is only in some tools can be added to the rest without removing it first', async (page) => {
+    await openPlugins()
+    await page.locator('.plugins-card').getByRole('button', { name: 'GitHub', exact: true }).click()
+    const detail = page.getByRole('dialog', { name: 'GitHub', exact: true })
+    assert.deepEqual(await detail.locator('.plugins-installs b').allTextContents(), ['Codex'])
+    assert.equal(await button(detail, '移除').count(), 1)
+    await button(detail, '添加到 Claude Code').click()
+    await page.locator('.xm-toast', { hasText: '已添加' }).waitFor()
+    assert.deepEqual(await detail.locator('.plugins-installs b').allTextContents(), ['Codex', 'Claude Code'])
+    assert.equal(await detail.getByRole('button', { name: /^添加/ }).count(), 0)
+    await button(detail, '全部移除').waitFor()
+  })
+
   check('a category narrows the list and searching looks everywhere', async (page) => {
     await openPlugins()
     await button(page.getByRole('group', { name: '分类' }), '电商').click()
