@@ -1,5 +1,7 @@
 import { loginFixtures, type LoginFixtureConfig } from '../fixtures/login'
 import { loadingBalanceAccount, lowBalanceAccount, maintenanceNotice, offlineNotice, unreadBalanceAccount } from '../fixtures/shell'
+import { firstReleaseFeatures } from '../fixtures/open-features'
+import type { OpenFeatures } from '../app/features'
 import type { SidebarAccount, SidebarNotice } from '../app/types'
 import type { ComposerAttachment, HeroScene, VoiceInputState } from '../pages/home/types'
 import type { ToastMessage } from '../ui/Toast'
@@ -11,6 +13,8 @@ export interface PreviewScenario {
   scene?: Partial<HeroScene>
   account?: SidebarAccount
   notice?: SidebarNotice
+  /** 不写就是全部开放。 */
+  openFeatures?: OpenFeatures
   text?: string
   attachments?: ReadonlyArray<ComposerAttachment>
   /** 打开画面以后依次点哪些按钮，按它们的读屏名字或字找。 */
@@ -65,6 +69,11 @@ export const scenarios: Readonly<Record<string, PreviewScenario>> = {
   状况5_页面加载失败: { pageFailed: true },
   状况6_余额读取失败: { scene: monday, account: unreadBalanceAccount },
   状况7_余额读取中: { scene: monday, account: loadingBalanceAccount },
+  先开放1_首页: { scene: monday, openFeatures: firstReleaseFeatures },
+  先开放3_账号菜单: { scene: monday, openFeatures: firstReleaseFeatures, open: 'Alex 的账号' },
+  先开放4_添加内容: { scene: monday, openFeatures: firstReleaseFeatures, open: '添加内容' },
+  先开放5_搜索: { scene: monday, openFeatures: firstReleaseFeatures, dialog: 'search' },
+  先开放_深色: { theme: 'dark', scene: { ...monday, time: 'night' }, openFeatures: firstReleaseFeatures },
   菜单_模型: { scene: monday, open: '模型' },
   菜单_思考强度: { scene: monday, open: '思考强度' },
   菜单_权限: { scene: monday, open: '权限' },

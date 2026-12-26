@@ -1,6 +1,7 @@
 import { cloneElement, isValidElement, useContext, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { allFeatures } from '../fixtures/open-features'
 import { sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
 import { Dialog } from '../ui/Dialog'
 import { OverlayRootContext } from '../ui/Popover'
@@ -308,6 +309,7 @@ describe('SignedOutShell', () => {
         windowActions={windowActions}
         toast={{ key: 1, text: '已保存' }}
         sidebar={{
+          openFeatures: allFeatures,
           entries: sidebarEntries,
           apps: sidebarApps,
           account: sidebarAccount,
@@ -385,6 +387,7 @@ describe('SignedOutShell', () => {
         theme="light"
         windowActions={windowActions}
         sidebar={{
+          openFeatures: allFeatures,
           entries: sidebarEntries,
           apps: sidebarApps,
           account: sidebarAccount,
