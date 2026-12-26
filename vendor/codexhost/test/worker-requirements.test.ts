@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm as fsRm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -16,7 +16,11 @@ import {
   CodexHostWorker,
   XINGMANG_MCP_TOOL_TIMEOUT_MS,
   buildSubprocessEnvironment,
+  resolveResumeNativeSessionId,
+  resolveSafeAttachmentRootDir,
   selectAdapterApprovalAction,
+  toWorkerUsage,
+  validateAttachmentPathWithinDir,
 } from "../runtime/worker.js";
 import { FakeModelServer } from "./fake-model-server.js";
 
@@ -1088,5 +1092,284 @@ test("2657-6, 2657-7, 2657-3: DeepSeek omits guessed maxTokens, keeps sibling pa
   } finally {
     await worker.closeCleanly().catch(() => undefined);
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("PR 2681: deepseek home session requires explicit permissionMode on open and resume", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-2681-perm-"));
+  const workspace = mkdtempSync(join(tmpdir(), "xm-worker-2681-ws-"));
+  const worker = new WorkerClient(stateDir);
+  try {
+    const missingOpen = await worker.request({
+      type: "open",
+      sessionId: "dsh-home-missing-perm-open",
+      engine: "deepseek",
+      cwd: workspace,
+      profile: "default",
+      sessionScope: "home",
+      command: process.execPath,
+    });
+    assert.equal(missingOpen.type, "error");
+    assert.equal(missingOpen.code, "PERMISSION_MODE_REQUIRED");
+
+    const missingResume = await worker.request({
+      type: "resume",
+      sessionId: "dsh-home-missing-perm-resume",
+      engine: "deepseek",
+      cwd: workspace,
+      profile: "default",
+      sessionScope: "home",
+      nativeSessionId: "official-dsh-session-1",
+      command: process.execPath,
+    });
+    assert.equal(missingResume.type, "error");
+    assert.equal(missingResume.code, "PERMISSION_MODE_REQUIRED");
+  } finally {
+    await worker.closeCleanly().catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("PR 2681: allowedAttachmentDir enforces containment, rejects hardlinks/dirs/symlinks, and blocks bad send attachments pre-turn", async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), "xm-worker-2681-att-"));
+  const attachmentDir = join(baseDir, "attachments");
+  const subDir = join(attachmentDir, "nested");
+  const outsideFile = join(baseDir, "outside.txt");
+  const okDotFile = join(attachmentDir, "..foo.png");
+  const nestedFile = join(subDir, "note.txt");
+  const hardlinkTarget = join(baseDir, "hardlink-src.txt");
+  const hardlinkInside = join(attachmentDir, "hardlink.txt");
+  const symlinkInside = join(attachmentDir, "link.txt");
+
+  mkdirSync(subDir, { recursive: true });
+  writeFileSync(outsideFile, "outside", "utf8");
+  writeFileSync(okDotFile, "png-bytes", "utf8");
+  writeFileSync(nestedFile, "nested", "utf8");
+  writeFileSync(hardlinkTarget, "hl", "utf8");
+  linkSync(hardlinkTarget, hardlinkInside);
+
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-2681-att-state-"));
+  const workspace = mkdtempSync(join(tmpdir(), "xm-worker-2681-att-ws-"));
+  const modelServer = new FakeModelServer();
+  await modelServer.start();
+  const worker = new WorkerClient(stateDir);
+
+  try {
+    const safeRoot = await resolveSafeAttachmentRootDir(attachmentDir);
+    const resolvedDot = await validateAttachmentPathWithinDir(okDotFile, safeRoot);
+    assert.ok(resolvedDot.endsWith("..foo.png"));
+
+    // Simulate a rawDir alias (e.g. non-canonical root string pointing to same root dir)
+    const resolvedViaAlias = await validateAttachmentPathWithinDir(
+      join(safeRoot.rawDir, "nested", "note.txt"),
+      safeRoot,
+    );
+    assert.ok(resolvedViaAlias.endsWith("note.txt"));
+
+    await assert.rejects(() => validateAttachmentPathWithinDir(outsideFile, safeRoot), {
+      code: "pathUnsafe",
+    });
+    await assert.rejects(() => validateAttachmentPathWithinDir(subDir, safeRoot), {
+      code: "pathUnsafe",
+    });
+    await assert.rejects(() => validateAttachmentPathWithinDir(hardlinkInside, safeRoot), {
+      code: "pathUnsafe",
+    });
+    await assert.rejects(() => validateAttachmentPathWithinDir(nestedFile, undefined), {
+      code: "pathUnsafe",
+    });
+
+    let symlinkCreated = false;
+    try {
+      symlinkSync(outsideFile, symlinkInside);
+      symlinkCreated = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EACCES") throw err;
+    }
+    if (symlinkCreated) {
+      await assert.rejects(() => validateAttachmentPathWithinDir(symlinkInside, safeRoot), {
+        code: "pathUnsafe",
+      });
+    }
+
+    // Worker session send rejects escaping attachment BEFORE calling the model turn
+    const openRes = await worker.request({
+      type: "open",
+      sessionId: "claude-att-guard-1",
+      engine: "claude",
+      cwd: workspace,
+      profile: "read-only",
+      model: "claude-sonnet-4-6",
+      apiKey: "sk-ant-test-att",
+      baseUrl: modelServer.baseUrl,
+      command: FAKE_CLAUDE_CLI,
+      allowedAttachmentDir: attachmentDir,
+      mcpServers: mcpServersForTest(),
+      allowedTools: EXPECTED_TOOLS,
+    });
+    assert.equal(openRes.type, "done");
+
+    let hitModel = false;
+    modelServer.setResponder(() => {
+      hitModel = true;
+      return { type: "text", text: "should not reach" };
+    });
+
+    const badSend = await worker.request({
+      type: "send",
+      sessionId: "claude-att-guard-1",
+      text: "check attachment",
+      attachments: [{ type: "file", path: outsideFile, mimeType: "text/plain" }],
+    });
+    assert.equal(badSend.type, "error");
+    assert.equal(badSend.code, "pathUnsafe");
+    assert.equal(hitModel, false);
+  } finally {
+    await worker.closeCleanly().catch(() => undefined);
+    await modelServer.close();
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test("PR 2681: toWorkerUsage preserves real positive fields and rejects unknown or empty usage without zero fill", () => {
+  assert.equal(toWorkerUsage(undefined), undefined);
+  assert.equal(toWorkerUsage({ tokenUsageUnknown: true, inputTokens: 100 }), undefined);
+  assert.equal(
+    toWorkerUsage({
+      inputTokens: Number.NaN,
+      outputTokens: -5,
+    }),
+    undefined,
+  );
+  assert.equal(toWorkerUsage({}), undefined);
+  const partial = toWorkerUsage({
+    inputTokens: 120,
+    cachedInputTokens: 30,
+  });
+  assert.deepEqual(partial, {
+    inputTokens: 120,
+    cacheReadTokens: 30,
+  });
+  assert.equal(Object.hasOwn(partial!, "outputTokens"), false);
+  assert.equal(Object.hasOwn(partial!, "totalTokens"), false);
+});
+
+test("PR 2681: resume preserves stored vendorSessionId when nativeSessionId equals sessionId and falls back when unstored", async () => {
+  const modelServer = new FakeModelServer();
+  await modelServer.start();
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-2681-resume-state-"));
+  const workspace = mkdtempSync(join(tmpdir(), "xm-worker-2681-resume-ws-"));
+  let worker = new WorkerClient(stateDir);
+
+  try {
+    modelServer.setResponder(() => ({ type: "text", text: "TURN_OK" }));
+
+    const sessionId = "xm-same-resume-2681";
+    const opened = await worker.request({
+      type: "open",
+      sessionId,
+      engine: "claude",
+      cwd: workspace,
+      profile: "default",
+      model: "claude-sonnet-4-6",
+      apiKey: "sk-ant-test-resume-2681",
+      baseUrl: modelServer.baseUrl,
+      command: FAKE_CLAUDE_CLI,
+      mcpServers: mcpServersForTest(),
+      allowedTools: EXPECTED_TOOLS,
+    });
+    assert.equal(opened.type, "done", JSON.stringify(opened));
+
+    const firstSend = await worker.request({
+      type: "send",
+      sessionId,
+      text: "initial turn to persist vendor session id",
+    });
+    assert.equal(firstSend.type, "done", JSON.stringify(firstSend));
+
+    await worker.killForce();
+
+    const historyStore = new WorkerHistoryStore(stateDir);
+    const saved = await historyStore.load(sessionId);
+    assert.ok(saved?.vendorSessionId, "expected vendorSessionId persisted after turn");
+    assert.notEqual(saved.vendorSessionId, sessionId);
+
+    worker = new WorkerClient(stateDir);
+    const resumedSameId = await worker.request({
+      type: "resume",
+      sessionId,
+      nativeSessionId: sessionId,
+      apiKey: "sk-ant-test-resume-2681",
+      command: FAKE_CLAUDE_CLI,
+      mcpServers: mcpServersForTest(),
+    });
+    assert.equal(resumedSameId.type, "done", JSON.stringify(resumedSameId));
+    assert.equal(
+      (resumedSameId.result as { vendorSessionId?: string }).vendorSessionId,
+      saved.vendorSessionId,
+    );
+
+    const closeRes = await worker.request({
+      type: "close",
+      sessionId,
+    });
+    assert.equal(closeRes.type, "done", JSON.stringify(closeRes));
+
+    const resumedOverride = await worker.request({
+      type: "resume",
+      sessionId,
+      nativeSessionId: "explicit-override-vendor-2681",
+      apiKey: "sk-ant-test-resume-2681",
+      command: FAKE_CLAUDE_CLI,
+      mcpServers: mcpServersForTest(),
+    });
+    assert.equal(resumedOverride.type, "done", JSON.stringify(resumedOverride));
+    assert.equal(
+      (resumedOverride.result as { vendorSessionId?: string }).vendorSessionId,
+      "explicit-override-vendor-2681",
+    );
+
+    const officialId = "official-cli-session-2681";
+    assert.equal(
+      resolveResumeNativeSessionId({
+        sessionId: officialId,
+        commandNativeSessionId: officialId,
+        storedVendorSessionId: undefined,
+      }),
+      officialId,
+    );
+    assert.equal(
+      resolveResumeNativeSessionId({
+        sessionId,
+        commandNativeSessionId: sessionId,
+        storedVendorSessionId: saved.vendorSessionId,
+      }),
+      saved.vendorSessionId,
+    );
+    assert.equal(
+      resolveResumeNativeSessionId({
+        sessionId,
+        commandNativeSessionId: "explicit-override-vendor-2681",
+        storedVendorSessionId: saved.vendorSessionId,
+      }),
+      "explicit-override-vendor-2681",
+    );
+    assert.equal(
+      resolveResumeNativeSessionId({
+        sessionId,
+        commandNativeSessionId: undefined,
+        storedVendorSessionId: saved.vendorSessionId,
+      }),
+      saved.vendorSessionId,
+    );
+  } finally {
+    await worker.closeCleanly().catch(() => undefined);
+    await modelServer.close();
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
   }
 });

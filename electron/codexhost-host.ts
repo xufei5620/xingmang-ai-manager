@@ -19,6 +19,7 @@ import { resolveWindowsCliExecutionModeDetailed } from './windows-elevation'
 export type CodexhostEngine = 'claude' | 'deepseek'
 export type CodexhostProfile = 'default' | 'read-only'
 export type CodexhostSessionScope = 'home' | 'subagent'
+export type CodexhostDeepSeekPermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access'
 export type CodexhostWorkerCommandType =
   | 'ping'
   | 'check'
@@ -27,8 +28,56 @@ export type CodexhostWorkerCommandType =
   | 'send'
   | 'stop'
   | 'respondApproval'
+  | 'respondQuestion'
   | 'close'
   | 'deleteSession'
+
+export interface CodexhostWorkerModelSpec {
+  readonly id: string
+  readonly name?: string
+  readonly contextWindow?: number
+  readonly maxTokens?: number
+  readonly input?: readonly ('text' | 'image')[]
+  readonly reasoningEfforts?: false | Readonly<Record<string, string | null>>
+}
+
+export type CodexhostTurnAttachmentInput =
+  | { readonly type: 'text'; readonly text: string; readonly name?: string }
+  | { readonly type: 'image'; readonly path: string; readonly mimeType: string; readonly name?: string }
+  | { readonly type: 'file'; readonly path: string; readonly mimeType?: string; readonly name?: string }
+
+export interface CodexhostQuestionOption {
+  readonly value: string
+  readonly label: string
+  readonly description?: string
+}
+
+export type CodexhostQuestionItem =
+  | {
+      readonly id: string
+      readonly type: 'choice'
+      readonly prompt: string
+      readonly options: readonly CodexhostQuestionOption[]
+      readonly multiple: boolean
+      readonly allowOther: boolean
+      readonly optional: boolean
+    }
+  | {
+      readonly id: string
+      readonly type: 'text'
+      readonly prompt: string
+      readonly optional: boolean
+      readonly secret: boolean
+    }
+
+export interface CodexhostUsageSnapshot {
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly totalTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly contextWindowTokens?: number
+}
 
 export type CodexhostMcpServerConfig =
   | {
@@ -49,6 +98,7 @@ export interface CodexhostTextDeltaEvent {
   readonly sessionId: string
   readonly requestId?: string
   readonly turnId?: string
+  readonly channel?: 'text' | 'reasoning'
   readonly delta: string
 }
 
@@ -75,10 +125,29 @@ export interface CodexhostApprovalRequestEvent {
   readonly sessionId: string
   readonly requestId?: string
   readonly toolName: string
+  readonly callId?: string
   readonly server?: string
   readonly arguments?: unknown
   readonly summary: string
   readonly source: 'xingmang-mcp' | 'adapter'
+}
+
+export interface CodexhostQuestionRequestEvent {
+  readonly type: 'questionRequest'
+  readonly questionId: string
+  readonly sessionId: string
+  readonly requestId?: string
+  readonly turnId?: string
+  readonly title?: string
+  readonly questions: readonly CodexhostQuestionItem[]
+}
+
+export interface CodexhostUsageEvent {
+  readonly type: 'usage'
+  readonly sessionId: string
+  readonly requestId?: string
+  readonly turnId?: string
+  readonly usage: CodexhostUsageSnapshot
 }
 
 export interface CodexhostWorkerErrorEvent {
@@ -101,6 +170,8 @@ export type CodexhostHostEvent =
   | CodexhostTextDeltaEvent
   | CodexhostActionEvent
   | CodexhostApprovalRequestEvent
+  | CodexhostQuestionRequestEvent
+  | CodexhostUsageEvent
   | CodexhostWorkerErrorEvent
   | CodexhostWorkerCrashedEvent
 
@@ -207,6 +278,12 @@ export interface CodexhostCheckInput {
   readonly engine: CodexhostEngine
   readonly cwd?: string
   readonly endpoint?: string
+  readonly dshHomeDir?: string
+  readonly baseUrl?: string
+  readonly apiKey?: string
+  readonly provider?: string
+  readonly apiProtocol?: 'openai-completions' | 'anthropic-messages'
+  readonly models?: readonly CodexhostWorkerModelSpec[]
   readonly environment?: Readonly<Record<string, string>>
   readonly executablePath?: string | null
   readonly harnessLaunch?: CodexhostHarnessLaunch | null
@@ -218,6 +295,9 @@ export interface CodexhostCheckResult {
   readonly engine: CodexhostEngine
   readonly status: string
   readonly models?: readonly string[]
+  readonly catalogModels?: readonly Record<string, unknown>[]
+  readonly permissionModes?: readonly string[]
+  readonly thinkingOptions?: readonly string[]
   readonly message?: string
 }
 
@@ -227,7 +307,10 @@ export interface CodexhostOpenInput {
   readonly cwd: string
   readonly profile?: CodexhostProfile
   readonly sessionScope?: CodexhostSessionScope
+  readonly permissionMode?: CodexhostDeepSeekPermissionMode
   readonly model?: string
+  readonly thinkingOptionId?: string
+  readonly models?: readonly CodexhostWorkerModelSpec[]
   readonly contextWindow?: number
   readonly maxTokens?: number
   readonly provider?: string
@@ -236,6 +319,8 @@ export interface CodexhostOpenInput {
   readonly apiProtocol?: 'openai-completions' | 'anthropic-messages'
   readonly mcpServers?: Readonly<Record<string, CodexhostMcpServerConfig>>
   readonly allowedTools?: readonly string[]
+  readonly allowedAttachmentDir?: string
+  readonly nativeSessionId?: string
   readonly systemPrompt?: string
   readonly endpoint?: string
   readonly environment?: Readonly<Record<string, string>>
@@ -255,7 +340,10 @@ export interface CodexhostResumeInput {
   readonly cwd?: string
   readonly profile?: CodexhostProfile
   readonly sessionScope?: CodexhostSessionScope
+  readonly permissionMode?: CodexhostDeepSeekPermissionMode
   readonly model?: string
+  readonly thinkingOptionId?: string
+  readonly models?: readonly CodexhostWorkerModelSpec[]
   readonly contextWindow?: number
   readonly maxTokens?: number
   readonly provider?: string
@@ -264,6 +352,8 @@ export interface CodexhostResumeInput {
   readonly apiProtocol?: 'openai-completions' | 'anthropic-messages'
   readonly mcpServers?: Readonly<Record<string, CodexhostMcpServerConfig>>
   readonly allowedTools?: readonly string[]
+  readonly allowedAttachmentDir?: string
+  readonly nativeSessionId?: string
   readonly systemPrompt?: string
   readonly endpoint?: string
   readonly environment?: Readonly<Record<string, string>>
@@ -286,11 +376,19 @@ export interface CodexhostSessionResult {
   readonly cwd?: string
   readonly sessionScope?: CodexhostSessionScope
   readonly vendorSessionId?: string
+  readonly effectiveModel?: string
+  readonly effectiveThinkingOptionId?: string
+  readonly effectivePermissionModeId?: string
+  readonly availableModels?: readonly string[]
 }
 
 export interface CodexhostSendInput {
   readonly sessionId: string
   readonly text: string
+  readonly attachments?: readonly CodexhostTurnAttachmentInput[]
+  readonly model?: string
+  readonly thinkingOptionId?: string
+  readonly permissionMode?: CodexhostDeepSeekPermissionMode
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
 }
@@ -301,12 +399,21 @@ export interface CodexhostSendResult {
   readonly outcome?: string
   readonly text: string
   readonly actions?: readonly Record<string, unknown>[]
+  readonly usage?: CodexhostUsageSnapshot
 }
 
 export interface CodexhostApprovalDecisionInput {
   readonly approvalId: string
   readonly decision: 'allow' | 'deny'
   readonly reason?: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+export interface CodexhostQuestionResponseInput {
+  readonly questionId: string
+  readonly answers: Readonly<Record<string, readonly string[]>>
+  readonly cancelled?: boolean
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
 }
@@ -506,6 +613,142 @@ export function sanitizeCodexhostMessage(
     userHome: options.userHome ?? os.homedir(),
     sensitiveValues: options.sensitiveValues,
   })
+}
+
+interface HostAttachmentRoot {
+  readonly rawDir: string
+  readonly realDir: string
+}
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPathWithinDir(rootDir: string, candidatePath: string, platform: NodeJS.Platform): boolean {
+  const pathFlavor = platform === 'win32' ? path.win32 : path.posix
+  const resolvedRoot = pathFlavor.resolve(rootDir)
+  const resolvedCandidate = pathFlavor.resolve(candidatePath)
+  const rel = pathFlavor.relative(resolvedRoot, resolvedCandidate)
+  if (
+    rel === '' ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith(`..${pathFlavor.sep}`) ||
+    rel.startsWith('../') ||
+    pathFlavor.isAbsolute(rel)
+  ) {
+    return false
+  }
+  return true
+}
+
+function resolveRealpathOrSelf(targetPath: string, platform: NodeJS.Platform): string {
+  const pathFlavor = platform === 'win32' ? path.win32 : path.posix
+  const resolved = pathFlavor.resolve(targetPath)
+  try {
+    const realFs = loadUnpatchedFs()
+    const fn = typeof realFs.realpathSync?.native === 'function' ? realFs.realpathSync.native : realFs.realpathSync
+    return fn(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+function sanitizeWorkerUsageSnapshot(raw: unknown): CodexhostUsageSnapshot | undefined {
+  if (!isPlainObjectRecord(raw)) return undefined
+  const keys = [
+    'inputTokens',
+    'outputTokens',
+    'totalTokens',
+    'cacheReadTokens',
+    'cacheWriteTokens',
+    'contextWindowTokens',
+  ] as const
+  const result: Record<string, number> = {}
+  let definedCount = 0
+  for (const key of keys) {
+    if (!Object.hasOwn(raw, key) || raw[key] === undefined) continue
+    const val = raw[key]
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
+      return undefined
+    }
+    result[key] = val
+    definedCount += 1
+  }
+  if (definedCount === 0) return undefined
+  return result as CodexhostUsageSnapshot
+}
+
+function sanitizeQuestionItem(
+  raw: unknown,
+  sanitizeText: (value: unknown) => string,
+): CodexhostQuestionItem | null {
+  if (!isPlainObjectRecord(raw)) return null
+  if (typeof raw.id !== 'string' || !raw.id.trim() || typeof raw.prompt !== 'string') return null
+  if (raw.type === 'choice') {
+    if (!Array.isArray(raw.options) || raw.options.length === 0) return null
+    const optionsList: CodexhostQuestionOption[] = []
+    for (const opt of raw.options) {
+      if (!isPlainObjectRecord(opt) || typeof opt.value !== 'string' || typeof opt.label !== 'string') {
+        return null
+      }
+      optionsList.push({
+        value: opt.value,
+        label: sanitizeText(opt.label),
+        ...(typeof opt.description === 'string' ? { description: sanitizeText(opt.description) } : {}),
+      })
+    }
+    return {
+      id: raw.id,
+      type: 'choice',
+      prompt: sanitizeText(raw.prompt),
+      options: optionsList,
+      multiple: raw.multiple === true,
+      allowOther: raw.allowOther === true,
+      optional: raw.optional === true,
+    }
+  }
+  if (raw.type === 'text') {
+    return {
+      id: raw.id,
+      type: 'text',
+      prompt: sanitizeText(raw.prompt),
+      optional: raw.optional === true,
+      secret: raw.secret === true,
+    }
+  }
+  return null
+}
+
+function sanitizeQuestionRequestEvent(
+  raw: Record<string, unknown>,
+  sanitizeText: (value: unknown) => string,
+): CodexhostQuestionRequestEvent | null {
+  if (
+    typeof raw.questionId !== 'string' ||
+    !raw.questionId.trim() ||
+    typeof raw.sessionId !== 'string' ||
+    !raw.sessionId.trim() ||
+    !Array.isArray(raw.questions) ||
+    raw.questions.length === 0
+  ) {
+    return null
+  }
+  const questions: CodexhostQuestionItem[] = []
+  for (const item of raw.questions) {
+    const sanitized = sanitizeQuestionItem(item, sanitizeText)
+    if (!sanitized) return null
+    questions.push(sanitized)
+  }
+  return {
+    type: 'questionRequest',
+    questionId: raw.questionId,
+    sessionId: raw.sessionId,
+    ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
+    ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
+    ...(typeof raw.title === 'string' && raw.title.trim() ? { title: sanitizeText(raw.title) } : {}),
+    questions,
+  }
 }
 
 export function resolveCodexhostWorkerBundlePath(appRoot: string): string {
@@ -1427,6 +1670,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   const pendingRequests = new Map<string, PendingRequest>()
   const activeSessions = new Set<string>()
   const sessionReleasers = new Map<string, () => Promise<void>>()
+  const sessionAttachmentDirs = new Map<string, HostAttachmentRoot>()
   const sensitiveSecrets = new Set<string>()
   const trackedChildren = new Map<number, { readonly workerEpoch: number; readonly info: CodexhostTrackedChildProcess }>()
   const pendingCrashCleanups = new Set<Promise<void>>()
@@ -1594,6 +1838,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     if (sessionId) {
       const release = sessionReleasers.get(sessionId)
       sessionReleasers.delete(sessionId)
+      sessionAttachmentDirs.delete(sessionId)
       activeSessions.delete(sessionId)
       if (release) {
         await release().catch(() => undefined)
@@ -1602,6 +1847,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     }
     const releasers = [...sessionReleasers.values()]
     sessionReleasers.clear()
+    sessionAttachmentDirs.clear()
     activeSessions.clear()
     await Promise.allSettled(releasers.map((fn) => fn()))
   }
@@ -1648,11 +1894,13 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   function sanitizeIncomingEvent(raw: Record<string, unknown>): CodexhostHostEvent | null {
     const type = raw.type
     if (type === 'textDelta' && typeof raw.sessionId === 'string' && typeof raw.delta === 'string') {
+      const channel = raw.channel === 'reasoning' || raw.channel === 'text' ? raw.channel : undefined
       return {
         type: 'textDelta',
         sessionId: raw.sessionId,
         ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
         ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
+        ...(channel ? { channel } : {}),
         delta: raw.delta,
       }
     }
@@ -1686,10 +1934,25 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         sessionId: raw.sessionId,
         ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
         toolName: raw.toolName,
+        ...(typeof raw.callId === 'string' && raw.callId.trim() ? { callId: sanitize(raw.callId) } : {}),
         ...(typeof raw.server === 'string' ? { server: raw.server } : {}),
         ...(raw.arguments !== undefined ? { arguments: raw.arguments } : {}),
         summary: sanitize(typeof raw.summary === 'string' ? raw.summary : raw.toolName),
         source: raw.source === 'xingmang-mcp' ? 'xingmang-mcp' : 'adapter',
+      }
+    }
+    if (type === 'questionRequest') {
+      return sanitizeQuestionRequestEvent(raw, sanitize)
+    }
+    if (type === 'usage' && typeof raw.sessionId === 'string') {
+      const usage = sanitizeWorkerUsageSnapshot(raw.usage)
+      if (!usage) return null
+      return {
+        type: 'usage',
+        sessionId: raw.sessionId,
+        ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
+        ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
+        usage,
       }
     }
     if (type === 'error' && typeof raw.code === 'string' && typeof raw.message === 'string') {
@@ -1907,9 +2170,15 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
                 deleted: true,
               })
             } else if (entry.command === 'send' && msg.result && typeof msg.result === 'object') {
+              const rawResult = msg.result as Record<string, unknown>
+              const sanitizedUsage = Object.hasOwn(rawResult, 'usage')
+                ? sanitizeWorkerUsageSnapshot(rawResult.usage)
+                : undefined
+              const { usage: _ignoredUsage, ...restResult } = rawResult
               entry.resolve({
                 ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
-                ...(msg.result as Record<string, unknown>),
+                ...restResult,
+                ...(sanitizedUsage ? { usage: sanitizedUsage } : {}),
               })
             } else {
               entry.resolve(msg.result)
@@ -2168,6 +2437,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     }
     if (command === 'open' || command === 'resume') {
       activeSessions.delete(sessionId)
+      sessionAttachmentDirs.delete(sessionId)
       const release = sessionReleasers.get(sessionId)
       if (release) {
         sessionReleasers.delete(sessionId)
@@ -2375,8 +2645,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     })
 
     assertGenerationActive(entryGeneration, 'check')
+    registerSensitiveSecret(input.apiKey)
     if (input.cwd !== undefined) {
       assertPathSafe(input.cwd, 'CodexHost 检查工作目录')
+    }
+    if (input.dshHomeDir !== undefined) {
+      assertPathSafe(input.dshHomeDir, 'CodexHost DSH 主目录')
     }
 
     const resolvedExe = await resolveCodexhostEngineExecutable(input.engine, {
@@ -2401,6 +2675,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           ...(resolvedExe.commandArgs ? { commandArgs: [...resolvedExe.commandArgs] } : {}),
           ...(resolvedExe.nodeRuntimePath ? { nodeRuntimePath: resolvedExe.nodeRuntimePath } : {}),
           ...(input.endpoint ? { endpoint: input.endpoint } : {}),
+          ...(input.dshHomeDir ? { dshHomeDir: input.dshHomeDir } : {}),
+          ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+          ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+          ...(input.provider ? { provider: input.provider } : {}),
+          ...(input.apiProtocol ? { apiProtocol: input.apiProtocol } : {}),
+          ...(input.models ? { models: input.models } : {}),
           ...(input.environment ? { environment: { ...input.environment } } : {}),
           ...(input.cwd ? { cwd: input.cwd } : {}),
         },
@@ -2444,6 +2724,14 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
     assertGenerationActive(entryGeneration, 'open', effectiveSessionId)
     assertPathSafe(input.cwd, 'CodexHost 会话工作目录')
+    let attachmentRoot: HostAttachmentRoot | undefined
+    if (input.allowedAttachmentDir !== undefined) {
+      assertPathSafe(input.allowedAttachmentDir, 'CodexHost 附件目录')
+      attachmentRoot = {
+        rawDir: (platform === 'win32' ? path.win32 : path.posix).resolve(input.allowedAttachmentDir),
+        realDir: resolveRealpathOrSelf(input.allowedAttachmentDir, platform),
+      }
+    }
 
     const sessionScope: CodexhostSessionScope = input.sessionScope ?? 'subagent'
     const harnessDirs = await resolveHarnessDirsForSession(input.engine, sessionScope, input)
@@ -2477,7 +2765,10 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           cwd: input.cwd,
           profile: input.profile ?? 'default',
           sessionScope,
+          ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
           ...(input.model ? { model: input.model } : {}),
+          ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+          ...(input.models ? { models: input.models } : {}),
           ...(modelContext.contextWindow !== undefined ? { contextWindow: modelContext.contextWindow } : {}),
           ...(modelContext.maxTokens !== undefined ? { maxTokens: modelContext.maxTokens } : {}),
           ...(input.provider ? { provider: input.provider } : {}),
@@ -2486,6 +2777,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           ...(input.apiProtocol ? { apiProtocol: input.apiProtocol } : {}),
           ...(input.mcpServers ? { mcpServers: input.mcpServers } : {}),
           ...(input.allowedTools ? { allowedTools: [...input.allowedTools] } : {}),
+          ...(input.allowedAttachmentDir ? { allowedAttachmentDir: input.allowedAttachmentDir } : {}),
+          ...(input.nativeSessionId ? { nativeSessionId: input.nativeSessionId } : {}),
           ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
           command: resolvedExe.command,
           ...(resolvedExe.commandArgs ? { commandArgs: [...resolvedExe.commandArgs] } : {}),
@@ -2503,11 +2796,15 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
       assertGenerationActive(entryGeneration, 'open', result.sessionId)
       activeSessions.add(result.sessionId)
+      if (attachmentRoot) {
+        sessionAttachmentDirs.set(result.sessionId, attachmentRoot)
+      }
       if (resolvedExe.release) {
         sessionReleasers.set(result.sessionId, resolvedExe.release)
       }
       return result
     } catch (error) {
+      sessionAttachmentDirs.delete(effectiveSessionId)
       await resolvedExe.release?.().catch(() => undefined)
       throw error
     }
@@ -2539,6 +2836,14 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     assertGenerationActive(entryGeneration, 'resume', input.sessionId)
     if (input.cwd !== undefined) {
       assertPathSafe(input.cwd, 'CodexHost 会话工作目录')
+    }
+    let attachmentRoot: HostAttachmentRoot | undefined
+    if (input.allowedAttachmentDir !== undefined) {
+      assertPathSafe(input.allowedAttachmentDir, 'CodexHost 附件目录')
+      attachmentRoot = {
+        rawDir: (platform === 'win32' ? path.win32 : path.posix).resolve(input.allowedAttachmentDir),
+        realDir: resolveRealpathOrSelf(input.allowedAttachmentDir, platform),
+      }
     }
 
     const sessionScope: CodexhostSessionScope | undefined = input.sessionScope
@@ -2573,10 +2878,14 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         sessionId: input.sessionId,
         payload: {
           sessionId: input.sessionId,
+          engine: input.engine,
           ...(input.cwd ? { cwd: input.cwd } : {}),
           ...(input.profile ? { profile: input.profile } : {}),
           ...(sessionScope ? { sessionScope } : {}),
+          ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
           ...(input.model ? { model: input.model } : {}),
+          ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+          ...(input.models ? { models: input.models } : {}),
           ...(modelContext.contextWindow !== undefined ? { contextWindow: modelContext.contextWindow } : {}),
           ...(modelContext.maxTokens !== undefined ? { maxTokens: modelContext.maxTokens } : {}),
           ...(input.provider ? { provider: input.provider } : {}),
@@ -2585,6 +2894,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           ...(input.apiProtocol ? { apiProtocol: input.apiProtocol } : {}),
           ...(input.mcpServers ? { mcpServers: input.mcpServers } : {}),
           ...(input.allowedTools ? { allowedTools: [...input.allowedTools] } : {}),
+          ...(input.allowedAttachmentDir ? { allowedAttachmentDir: input.allowedAttachmentDir } : {}),
+          ...(input.nativeSessionId ? { nativeSessionId: input.nativeSessionId } : {}),
           ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
           command: resolvedExe.command,
           ...(resolvedExe.commandArgs ? { commandArgs: [...resolvedExe.commandArgs] } : {}),
@@ -2602,11 +2913,15 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
       assertGenerationActive(entryGeneration, 'resume', result.sessionId)
       activeSessions.add(result.sessionId)
+      if (attachmentRoot) {
+        sessionAttachmentDirs.set(result.sessionId, attachmentRoot)
+      }
       if (resolvedExe.release) {
         sessionReleasers.set(result.sessionId, resolvedExe.release)
       }
       return result
     } catch (error) {
+      sessionAttachmentDirs.delete(input.sessionId)
       await resolvedExe.release?.().catch(() => undefined)
       throw error
     }
@@ -2614,12 +2929,39 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
   async function send(input: CodexhostSendInput): Promise<CodexhostSendResult> {
     const entryGeneration = hostGeneration
+    if (input.attachments && input.attachments.length > 0) {
+      const allowedRoot = sessionAttachmentDirs.get(input.sessionId)
+      for (const att of input.attachments) {
+        if (att.type === 'text') continue
+        assertPathSafe(att.path, 'CodexHost 附件文件')
+        if (!allowedRoot) {
+          throw new CodexhostHostError('pathUnsafe', '当前会话未配置受信任的附件目录', {
+            command: 'send',
+            sessionId: input.sessionId,
+          })
+        }
+        const resolvedCandidate = (platform === 'win32' ? path.win32 : path.posix).resolve(att.path)
+        const realCandidate = resolveRealpathOrSelf(att.path, platform)
+        const withinRaw = isPathWithinDir(allowedRoot.rawDir, resolvedCandidate, platform)
+        const withinReal = isPathWithinDir(allowedRoot.realDir, realCandidate, platform)
+        if (!withinRaw && !withinReal) {
+          throw new CodexhostHostError('pathUnsafe', '附件路径超出当前会话允许的目录范围', {
+            command: 'send',
+            sessionId: input.sessionId,
+          })
+        }
+      }
+    }
     return await sendCommand<CodexhostSendResult>({
       command: 'send',
       sessionId: input.sessionId,
       payload: {
         sessionId: input.sessionId,
         text: input.text,
+        ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
       },
       timeoutMs: input.timeoutMs,
       signal: input.signal,
@@ -2643,6 +2985,21 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         approvalId: input.approvalId,
         decision: input.decision,
         ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      },
+      timeoutMs: input.timeoutMs ?? controlCommandTimeoutMs,
+      signal: input.signal,
+    })
+  }
+
+  async function respondQuestion(
+    input: CodexhostQuestionResponseInput,
+  ): Promise<{ readonly questionId: string; readonly cancelled: boolean }> {
+    return await sendCommand({
+      command: 'respondQuestion',
+      payload: {
+        questionId: input.questionId,
+        answers: input.answers,
+        ...(input.cancelled !== undefined ? { cancelled: input.cancelled } : {}),
       },
       timeoutMs: input.timeoutMs ?? controlCommandTimeoutMs,
       signal: input.signal,
@@ -2759,6 +3116,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     send,
     stop,
     respondApproval,
+    respondQuestion,
     close,
     deleteSession,
     quiesce,

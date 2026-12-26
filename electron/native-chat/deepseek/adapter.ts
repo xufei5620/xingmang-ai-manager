@@ -1,22 +1,40 @@
-import type { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type {
+  CodexhostDeepSeekPermissionMode,
+  CodexhostHarnessAccountScope,
+  CodexhostHarnessLaunch,
+  CodexhostHost,
+  CodexhostHostEvent,
+  CodexhostQuestionItem,
+  CodexhostTurnAttachmentInput,
+  CodexhostWorkerModelSpec,
+} from '../../codexhost-host'
 import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { redactSecretShapes } from '../../redaction-patterns'
-import { extractRelayErrorDetail } from '../../relay-quota-failure'
-import type { WindowsCliExecutionMode } from '../../windows-elevation'
-import { normalizeNativeChatTokenUsage } from '../options'
+import { assertNoReparseComponents } from '../../safe-local-data'
+import {
+  isSupportedNativeChatImageMime,
+  validateTrustedAttachmentLocalPath,
+  validateTrustedImageDataUrl,
+  type NativeChatAttachmentResolver,
+  type NativeChatSupportedImageMime,
+} from '../attachments'
+import {
+  formatNativeChatEffortLabel,
+  normalizeNativeChatProviderOptions,
+  normalizeNativeChatTokenUsage,
+} from '../options'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   NATIVE_CHAT_CUSTOMER_MESSAGES,
-  NATIVE_CHAT_GUARD_MESSAGES,
   NativeChatAdapterError,
   mapErrorToNativeChatError,
-  type ChatInteractionMode,
-  type ChatInteractionModeSupport,
   type ChatPermissionMode,
+  type ChatQuestionItem,
+  type ChatQuestionOption,
   type NativeChatAdapterEvent,
   type NativeChatAdapterOpenOrResumeSessionInput,
   type NativeChatAdapterSendMessageInput,
@@ -31,59 +49,41 @@ import {
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
+  type NativeChatRespondQuestionInput,
+  type NativeChatRespondQuestionResult,
   type NativeChatSessionHandle,
   type NativeChatStopTurnInput,
   type NativeChatStopTurnResult,
-  type NativeChatTokenUsage,
   type UiUnsubscribe,
 } from '../types'
-import {
-  AcpJsonRpcError,
-  dshWireEffortToNormalized,
-  dshWireModelToDisplayId,
-  flattenAcpSelectChoices,
-  normalizedEffortToDshWire,
-  parseDshModelTuple,
-  resolveDshWireModelValue,
-  spawnDeepSeekAcpClient,
-  type AcpConfigOption,
-  type AcpModesState,
-  type AcpModelsState,
-  type AcpPermissionOptionWire,
-  type AcpRequestPermissionParams,
-  type AcpSelectConfigOption,
-  type DeepSeekAcpClient,
-} from './acp-client'
 import {
   startDeepSeekLoopbackGateway,
   type DeepSeekLoopbackGateway,
   type DeepSeekLoopbackUpstreamError,
   type DeepSeekLoopbackUpstreamTarget,
 } from './loopback-gateway'
-import {
-  buildDeepSeekAcpEnvironment,
-  writeDeepSeekSessionPatchFile,
-  type DeepSeekPatchHandle,
-  type DeepSeekPatchModelSpec,
-} from './patch-config'
 
-const DEFAULT_INIT_TIMEOUT_MS = 15_000
+const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const DEFAULT_STOP_TIMEOUT_MS = 3_000
-const DEFAULT_CLOSE_GRACE_MS = 1_000
-const MAX_PROBED_MODELS = 16
+const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
+const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 
-/**
- * 与 docs/1.0/m1-02-permission-boundaries.md 严格对齐的 DeepSeek Harness 权限边界说明：
- * 全部可用权限档位诚实标注 readScope 为 'unconstrained-machine' 并附带「可能读到这台电脑上的其他文件」警示；
- * 未实证普通写文件、跑命令与客户自装 MCP 均先询问前，绝不谎报支持 'ask'（「每次询问」）。
- */
 export const DEEPSEEK_PERMISSION_BOUNDARIES: readonly NativeChatPermissionBoundaryEntry[] = Object.freeze([
+  {
+    mode: 'ask',
+    readScope: 'unconstrained-machine',
+    readScopeDescription: '无目录沙箱读隔离，AI 可读取当前电脑上的其他目录与文件',
+    writeScope: 'ask-each-time',
+    writeScopeDescription: '对应 DSH read-only（native-workspace）：写文件、删除、补丁与执行命令前均经宿主请求单次审批，拒绝则不落盘',
+    evidenceRef: 'docs/1.0/m1-02-permission-boundaries.md#deepseek-harness-read-only',
+    unconstrainedWarning: DEFAULT_UNCONSTRAINED_READ_WARNING,
+  },
   {
     mode: 'accept-edits',
     readScope: 'unconstrained-machine',
     readScopeDescription: '无目录沙箱读隔离，AI 可读取当前电脑上的其他目录与文件',
     writeScope: 'workspace-only',
-    writeScopeDescription: '对应 DSH workspace-write：项目目录内写入不弹窗，越界或高风险操作仍受限或询问',
+    writeScopeDescription: '对应 DSH workspace-write（native-workspace）：当前工作区目录内写入与命令直接放行，工作区外或提权操作仍经宿主单次审批',
     evidenceRef: 'docs/1.0/m1-02-permission-boundaries.md#deepseek-harness-workspace-write',
     unconstrainedWarning: DEFAULT_UNCONSTRAINED_READ_WARNING,
   },
@@ -103,343 +103,231 @@ export interface DeepSeekModelDefinition {
   readonly displayName?: string
   readonly supportsImages?: boolean
   readonly contextWindowTokens?: number | null
+  readonly maxTokens?: number | null
+  readonly reasoningEfforts?: false | Readonly<Record<string, string | null>>
+  readonly defaultReasoningEffort?: string | null
 }
 
 export type DeepSeekUpstreamResolution = DeepSeekLoopbackUpstreamTarget
 
-export interface DeepSeekDirectoryResolution {
-  readonly dshHome: string
-  readonly sessionsDirectory: string
-  readonly patchDirectory?: string
-  readonly probeTempRoot?: string
-}
-
-export interface DeepSeekRuntimeLaunchSpec {
-  readonly executable?: string
-  readonly args?: readonly string[]
-  readonly nodeExecutable?: string
-  readonly entrypoint?: string
+export interface DeepSeekRuntimeSpec {
+  readonly harnessLaunch?: CodexhostHarnessLaunch | null
+  readonly executablePath?: string | null
   readonly providerId?: string
   readonly models?: readonly (string | DeepSeekModelDefinition)[]
   readonly defaultModelId?: string | null
-  readonly windowsExecutionMode?: WindowsCliExecutionMode
-  readonly trustedOnly?: boolean
-  readonly baseEnv?: NodeJS.ProcessEnv
+  readonly dshHomeDir?: string
+  readonly sessionsDir?: string
+  readonly harnessAccount?: CodexhostHarnessAccountScope
+  readonly environment?: Readonly<Record<string, string>>
 }
 
 export interface DeepSeekNativeChatAdapterDeps {
-  readonly launchRuntime: (input: {
+  readonly codexhostHost: CodexhostHost
+  readonly resolveRuntime: (input: {
     readonly purpose: 'read-options' | 'session'
     readonly projectFolder?: string
     readonly nativeSessionId?: string | null
     readonly signal?: AbortSignal
-  }) => Promise<DeepSeekRuntimeLaunchSpec>
+  }) => Promise<DeepSeekRuntimeSpec>
   readonly resolveUpstream: (input: {
-    readonly purpose: 'read-options' | 'session' | 'request'
+    readonly purpose: 'session' | 'request'
     readonly nativeSessionId?: string
     readonly modelId?: string | null
     readonly signal?: AbortSignal
   }) => Promise<DeepSeekUpstreamResolution>
-  readonly resolveDirectory: (input: {
-    readonly purpose: 'read-options' | 'session'
-    readonly nativeSessionId?: string | null
-  }) => Promise<DeepSeekDirectoryResolution>
-  readonly spawnProcess?: typeof spawn
-  readonly resolveWindowsSystemExecutable?: (fileName: string) => string
-  readonly signalProcessGroup?: (pid: number, signal: NodeJS.Signals) => void
+  readonly resolveAttachment?: NativeChatAttachmentResolver
+  readonly attachmentTempRoot?: string
   readonly userHome?: string
   readonly getSensitiveValues?: () => readonly string[]
-  readonly verifiedAskSupported?: boolean
+  readonly allowLoopbackUpstream?: boolean
+  readonly connectTimeoutMs?: number
+  readonly idleTimeoutMs?: number
   readonly rpcTimeoutMs?: number
   readonly stopTimeoutMs?: number
-  readonly closeGraceMs?: number
-  readonly upstreamRequestTimeoutMs?: number
-  readonly allowLoopbackUpstream?: boolean
-}
-
-interface PendingApprovalEntry {
-  readonly approvalId: string
-  readonly rpcId: string | number
-  readonly allowOnceOption: AcpPermissionOptionWire | null
-  readonly rejectOnceOption: AcpPermissionOptionWire | null
-}
-
-interface TrackedToolCall {
-  actionType: string
-  title: string
-  toolName?: string
-  started: boolean
-  completed: boolean
+  readonly closeTimeoutMs?: number
 }
 
 interface ActiveTurnState {
-  readonly turnId: string
   readonly requestId: string
+  readonly turnId: string
   stopped: boolean
   settled: boolean
-  readonly toolCalls: Map<string, TrackedToolCall>
-  readonly pendingApprovals: Map<string, PendingApprovalEntry>
-  readonly promptPromise: Promise<void>
+  readonly startedActionIds: Set<string>
+  readonly pendingApprovals: Set<string>
+  readonly pendingQuestions: Set<string>
 }
 
 interface ActiveDeepSeekSession {
   readonly nativeSessionId: string
-  readonly acpSessionId: string
   readonly projectFolder: string
+  readonly providerId: string
+  readonly allowedAttachmentDir: string
+  readonly gateway: DeepSeekLoopbackGateway
+  readonly modelCatalogMap: ReadonlyMap<string, DeepSeekModelDefinition>
   modelId: string | null
   reasoningEffort: string | null
   permissionMode: ChatPermissionMode
-  interactionMode: ChatInteractionMode | null
-  readonly acpClient: DeepSeekAcpClient
-  readonly gateway: DeepSeekLoopbackGateway
-  readonly patchHandle: DeepSeekPatchHandle
   activeTurn: ActiveTurnState | null
   closing: boolean
   disconnected: boolean
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function normalizeModelDefs(
-  rawModels: readonly (string | DeepSeekModelDefinition)[] | undefined,
-): DeepSeekPatchModelSpec[] {
-  if (!rawModels || rawModels.length === 0) return []
-  return rawModels.map((item) =>
-    typeof item === 'string'
-      ? { id: item }
-      : {
-          id: item.id,
-          ...(item.displayName ? { displayName: item.displayName } : {}),
-          ...(item.supportsImages !== undefined ? { supportsImages: item.supportsImages } : {}),
-        },
-  )
-}
-
-function isSelectOption(option: AcpConfigOption): option is AcpSelectConfigOption {
-  return option.type === 'select'
-}
-
-function findModelConfigOption(configOptions: readonly AcpConfigOption[]): AcpSelectConfigOption | null {
-  return (
-    configOptions.find((o): o is AcpSelectConfigOption => isSelectOption(o) && o.category === 'model')
-    ?? configOptions.find((o): o is AcpSelectConfigOption => isSelectOption(o) && o.id === 'model')
-    ?? null
-  )
-}
-
-function findEffortConfigOption(configOptions: readonly AcpConfigOption[]): AcpSelectConfigOption | null {
-  return (
-    configOptions.find((o): o is AcpSelectConfigOption => isSelectOption(o) && o.category === 'thought_level')
-    ?? configOptions.find((o): o is AcpSelectConfigOption => isSelectOption(o) && o.id === 'reasoning_effort')
-    ?? null
-  )
-}
-
-const PERMISSION_OPTION_IDS = new Set([
-  'permission_mode',
-  'permissionMode',
-  'permissions',
-  'approval_policy',
-  'approval_mode',
-])
-
-const PERMISSION_WIRE_VALUES = new Set([
-  'read-only',
-  'workspace-write',
-  'danger-full-access',
-  'accept-edits',
-  'full-access',
-])
-
-function findPermissionConfigOption(configOptions: readonly AcpConfigOption[]): AcpSelectConfigOption | null {
-  const byCategoryOrId = configOptions.find(
-    (o): o is AcpSelectConfigOption =>
-      isSelectOption(o) && (o.category === 'permission' || PERMISSION_OPTION_IDS.has(o.id)),
-  )
-  if (byCategoryOrId) return byCategoryOrId
-
-  return configOptions.find((o): o is AcpSelectConfigOption => {
-    if (!isSelectOption(o)) return false
-    if (o.category !== 'mode' && o.id !== 'mode') return false
-    const values = flattenAcpSelectChoices(o.options).map((c) => c.value)
-    return values.some((v) => PERMISSION_WIRE_VALUES.has(v))
-  }) ?? null
-}
-
-function findInteractionModeConfigOption(
-  configOptions: readonly AcpConfigOption[],
-  permissionOption: AcpSelectConfigOption | null,
-): AcpSelectConfigOption | null {
-  return (
-    configOptions.find(
-      (o): o is AcpSelectConfigOption =>
-        isSelectOption(o)
-        && o !== permissionOption
-        && (o.category === 'mode' || o.id === 'mode' || o.id === 'interaction_mode'),
-    ) ?? null
-  )
-}
-
-function mapWirePermissionToChatMode(
-  wireValue: string,
-  verifiedAskSupported: boolean,
-): ChatPermissionMode | null {
-  switch (wireValue) {
-    case 'workspace-write':
-    case 'accept-edits':
-      return 'accept-edits'
-    case 'danger-full-access':
-    case 'full-access':
-      return 'full-access'
-    case 'ask':
-      return verifiedAskSupported ? 'ask' : null
-    default:
-      return null
-  }
-}
-
-function resolveWirePermissionForChatMode(
-  mode: ChatPermissionMode,
-  permissionOption: AcpSelectConfigOption,
-): string | null {
-  const values = flattenAcpSelectChoices(permissionOption.options).map((c) => c.value)
-  if (mode === 'accept-edits') {
-    if (values.includes('workspace-write')) return 'workspace-write'
-    if (values.includes('accept-edits')) return 'accept-edits'
-  }
-  if (mode === 'full-access') {
-    if (values.includes('danger-full-access')) return 'danger-full-access'
-    if (values.includes('full-access')) return 'full-access'
-  }
-  if (mode === 'ask' && values.includes('ask')) {
-    return 'ask'
-  }
+function mapChatPermissionToDeepSeek(mode: ChatPermissionMode | null | undefined): CodexhostDeepSeekPermissionMode | null {
+  if (mode === 'ask') return 'read-only'
+  if (mode === 'accept-edits') return 'workspace-write'
+  if (mode === 'full-access') return 'danger-full-access'
   return null
 }
 
-function extractEffortsFromConfigOptions(configOptions: readonly AcpConfigOption[]): {
-  readonly supportsReasoningEffort: boolean
-  readonly reasoningEfforts: readonly NativeChatEffortOption[] | null
-  readonly defaultReasoningEffort: string | null
-} {
-  const effortOpt = findEffortConfigOption(configOptions)
-  if (!effortOpt) {
-    return {
-      supportsReasoningEffort: false,
-      reasoningEfforts: null,
-      defaultReasoningEffort: null,
-    }
-  }
-  const flat = flattenAcpSelectChoices(effortOpt.options)
-  if (flat.length === 0) {
-    return {
-      supportsReasoningEffort: false,
-      reasoningEfforts: null,
-      defaultReasoningEffort: null,
-    }
-  }
-  const seen = new Set<string>()
-  const options: NativeChatEffortOption[] = []
-  const normalizedDefault = dshWireEffortToNormalized(effortOpt.currentValue)
-  for (const choice of flat) {
-    const id = dshWireEffortToNormalized(choice.value)
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    options.push({
-      id,
-      displayName: choice.name.trim() || (choice.value === '' ? '默认' : id),
-      ...(id === normalizedDefault ? { isDefault: true } : {}),
-    })
+function normalizeModelDefinition(item: string | DeepSeekModelDefinition): DeepSeekModelDefinition {
+  if (typeof item === 'string') {
+    return { id: item.trim() }
   }
   return {
-    supportsReasoningEffort: options.length > 0,
-    reasoningEfforts: options.length > 0 ? options : null,
-    defaultReasoningEffort: options.some((o) => o.id === normalizedDefault) ? normalizedDefault : null,
+    ...item,
+    id: item.id.trim(),
   }
 }
 
-function extractPositiveContextWindow(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null
+function buildWorkerModelSpecs(defs: readonly DeepSeekModelDefinition[]): CodexhostWorkerModelSpec[] {
+  return defs
+    .filter((d) => d.id.length > 0)
+    .map((d) => ({
+      id: d.id,
+      ...(d.displayName ? { name: d.displayName } : {}),
+      ...(typeof d.contextWindowTokens === 'number' && Number.isSafeInteger(d.contextWindowTokens) && d.contextWindowTokens > 0
+        ? { contextWindow: d.contextWindowTokens }
+        : {}),
+      ...(typeof d.maxTokens === 'number' && Number.isSafeInteger(d.maxTokens) && d.maxTokens > 0
+        ? { maxTokens: d.maxTokens }
+        : {}),
+      input: d.supportsImages === true ? ['text', 'image'] : ['text'],
+      ...(d.reasoningEfforts !== undefined ? { reasoningEfforts: d.reasoningEfforts } : {}),
+    }))
 }
 
-function extractToolOutput(update: Record<string, unknown>): unknown {
-  if (Array.isArray(update.content)) {
-    const textParts: string[] = []
-    for (const block of update.content) {
-      if (
-        isPlainRecord(block)
-        && block.type === 'content'
-        && isPlainRecord(block.content)
-        && block.content.type === 'text'
-        && typeof block.content.text === 'string'
-      ) {
-        textParts.push(block.content.text)
+function buildModelOption(def: DeepSeekModelDefinition, defaultModelId: string | null): NativeChatModelOption {
+  let effortList: NativeChatEffortOption[] | null = null
+  if (def.reasoningEfforts && typeof def.reasoningEfforts === 'object') {
+    const entries = Object.keys(def.reasoningEfforts).filter((k) => k.trim().length > 0)
+    if (entries.length > 0) {
+      effortList = entries.map((id) => ({
+        id,
+        displayName: formatNativeChatEffortLabel(id),
+        ...(def.defaultReasoningEffort === id ? { isDefault: true } : {}),
+      }))
+    }
+  }
+  return {
+    id: def.id,
+    displayName: def.displayName?.trim() || def.id,
+    isDefault: def.id === defaultModelId,
+    supportsImages: def.supportsImages === true,
+    contextWindowTokens: typeof def.contextWindowTokens === 'number' && def.contextWindowTokens > 0
+      ? def.contextWindowTokens
+      : null,
+    supportsReasoningEffort: effortList !== null && effortList.length > 0,
+    ...(effortList ? { reasoningEfforts: effortList } : { reasoningEfforts: null }),
+    ...(def.defaultReasoningEffort !== undefined ? { defaultReasoningEffort: def.defaultReasoningEffort } : {}),
+  }
+}
+
+function sanitizeAttachmentFileName(rawName: string | undefined, fallbackExt: string): string {
+  const base = rawName ? path.basename(rawName).replace(/[^A-Za-z0-9._-]+/g, '_') : ''
+  const cleaned = base && base !== '.' && base !== '..' ? base.slice(-80) : `attachment${fallbackExt}`
+  return `${randomUUID().slice(0, 8)}-${cleaned}`
+}
+
+function mimeToExt(mimeType: string | undefined): string {
+  if (mimeType === 'image/png') return '.png'
+  if (mimeType === 'image/jpeg') return '.jpg'
+  if (mimeType === 'image/webp') return '.webp'
+  if (mimeType === 'image/gif') return '.gif'
+  return '.bin'
+}
+
+function decodeTrustedImageDataUrl(dataUrl: string, expectedMime: NativeChatSupportedImageMime): Buffer {
+  const commaIdx = dataUrl.indexOf(',')
+  if (commaIdx <= 0) {
+    throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT)
+  }
+  const header = dataUrl.slice(0, commaIdx).toLowerCase()
+  const base64 = dataUrl.slice(commaIdx + 1)
+  const expectedToken = expectedMime === 'image/jpeg' ? 'image/jpe' : expectedMime
+  if (!header.includes(expectedToken) && !(expectedMime === 'image/jpeg' && header.includes('image/jpg'))) {
+    throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT)
+  }
+  const bytes = Buffer.from(base64, 'base64')
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+    throw new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED)
+  }
+  return bytes
+}
+
+function readTrustedLocalAttachmentBytes(localPath: string): Buffer {
+  const safePath = validateTrustedAttachmentLocalPath(localPath)
+  if (!safePath) {
+    throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT)
+  }
+  try {
+    assertNoReparseComponents(safePath, 'DeepSeek 附件文件')
+    const stat = fs.lstatSync(safePath)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+      throw new NativeChatAdapterError('BACKEND_GUARD_BLOCKED', NATIVE_CHAT_CUSTOMER_MESSAGES.BACKEND_GUARD_BLOCKED)
+    }
+    if (stat.size > MAX_ATTACHMENT_BYTES) {
+      throw new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED)
+    }
+    return fs.readFileSync(safePath)
+  } catch (error) {
+    if (error instanceof NativeChatAdapterError) throw error
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
+    }
+    throw new NativeChatAdapterError('BACKEND_GUARD_BLOCKED', NATIVE_CHAT_CUSTOMER_MESSAGES.BACKEND_GUARD_BLOCKED, { cause: error })
+  }
+}
+
+function convertWorkerQuestionsToChatItems(items: readonly CodexhostQuestionItem[]): ChatQuestionItem[] {
+  // DSH ask_user_question 无必答约束，ModernHarnessSession 固定上报 optional: false；
+  // 与 Claude/Codex 适配器保持一致不标 required: true，确保用户可通过 unanswered: true 跳过而由底层 reject 结算。
+  return items.map((q) => {
+    if (q.type === 'choice') {
+      const options: ChatQuestionOption[] = q.options.map((opt) => ({
+        label: opt.label,
+        ...(opt.description ? { description: opt.description } : {}),
+      }))
+      return {
+        id: q.id,
+        question: q.prompt,
+        multiSelect: q.multiple,
+        options,
+        ...(q.allowOther ? { allowFreeText: true } : {}),
       }
     }
-    if (textParts.length > 0) return textParts.join('\n')
-  }
-  if (update.rawOutput !== undefined) {
-    return update.rawOutput
-  }
-  return undefined
-}
-
-function extractUsageFromPromptResult(rawUsage: unknown): NativeChatTokenUsage | undefined {
-  if (!isPlainRecord(rawUsage)) return undefined
-  return normalizeNativeChatTokenUsage({
-    inputTokens: rawUsage.inputTokens ?? rawUsage.input_tokens ?? rawUsage.prompt_tokens,
-    outputTokens: rawUsage.outputTokens ?? rawUsage.output_tokens ?? rawUsage.completion_tokens,
-    totalTokens: rawUsage.totalTokens ?? rawUsage.total_tokens,
-    cacheReadTokens: rawUsage.cachedReadTokens ?? rawUsage.cacheReadTokens ?? rawUsage.cache_read_input_tokens,
-    cacheWriteTokens: rawUsage.cachedWriteTokens ?? rawUsage.cacheWriteTokens ?? rawUsage.cache_creation_input_tokens,
+    return {
+      id: q.id,
+      question: q.prompt,
+      multiSelect: false,
+      options: [],
+      allowFreeText: true,
+      ...(q.secret ? { secretInput: true } : {}),
+    }
   })
 }
 
-function buildSpawnInvocation(
-  runtime: DeepSeekRuntimeLaunchSpec,
-  patchFilePath: string,
-): { readonly executable: string; readonly args: string[] } {
-  const executable = runtime.executable?.trim() || runtime.nodeExecutable?.trim() || ''
-  if (!executable) {
-    throw new NativeChatAdapterError('TOOL_NOT_INSTALLED', NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_NOT_INSTALLED)
-  }
-  let baseArgs: string[]
-  if (runtime.args && runtime.args.length > 0) {
-    baseArgs = [...runtime.args]
-  } else if (runtime.entrypoint && runtime.entrypoint.trim()) {
-    baseArgs = ['--no-global-search-paths', runtime.entrypoint.trim(), '--profile', 'acp']
-  } else {
-    baseArgs = ['--profile', 'acp']
-  }
-  return {
-    executable,
-    args: [...baseArgs, '--patch', patchFilePath],
-  }
-}
-
-function resolveProbeTempParent(probeTempRoot?: string): string {
-  const candidate = probeTempRoot?.trim() || os.tmpdir()
-  return fs.realpathSync.native(candidate)
-}
-
-/**
- * 创建纯 electron/ 自研的 DeepSeek Harness (`dsh --profile acp`) 原生对话适配器：
- * - 零 vendor/ 或 @codexhost/* 源码/包依赖
- * - 每次会话独享 127.0.0.1 回环 HTTP 转发网关 + 一次性令牌，真实密钥永不进子进程 env
- * - 严格读写边界声明（DEEPSEEK_PERMISSION_BOUNDARIES）与诚实降级
- */
 export function createDeepSeekNativeChatAdapter(
   deps: DeepSeekNativeChatAdapterDeps,
 ): NativeChatProviderAdapter {
-  const rpcTimeoutMs = deps.rpcTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS
+  const rpcTimeoutMs = deps.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
   const stopTimeoutMs = deps.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
-  const closeGraceMs = deps.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS
-  const verifiedAskSupported = deps.verifiedAskSupported === true
+  const closeTimeoutMs = deps.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
 
   const listeners = new Set<(event: NativeChatAdapterEvent) => void>()
   const sessions = new Map<string, ActiveDeepSeekSession>()
+  const approvalToSessionId = new Map<string, string>()
+  const questionToSessionId = new Map<string, string>()
   const observedSecrets = new Set<string>()
 
   function trackSecret(secret: string | undefined): void {
@@ -466,7 +354,11 @@ export function createDeepSeekNativeChatAdapter(
 
   function emitEvent(event: NativeChatAdapterEvent): void {
     for (const listener of [...listeners]) {
-      listener(event)
+      try {
+        listener(event)
+      } catch {
+        // 订阅者异常不得中断事件泵
+      }
     }
   }
 
@@ -498,21 +390,6 @@ export function createDeepSeekNativeChatAdapter(
 
     const rawMsg = error instanceof Error ? error.message : String(error)
     const safeMsg = sanitizeText(rawMsg)
-    if (error instanceof AcpJsonRpcError) {
-      const normalized = mapErrorToNativeChatError(
-        {
-          code: error.rpcCode,
-          message: [safeMsg, extractRelayErrorDetail(error.data)].filter(Boolean).join(' '),
-        },
-        { fallbackCode: 'PROVIDER_RESPONSE_FAILED', redact: sanitizeText },
-      )
-      return new NativeChatAdapterError(normalized.code, safeMsg, {
-        customerMessage: normalized.customerMessage,
-        retryable: normalized.retryable,
-        ...(normalized.actionHint !== undefined ? { actionHint: normalized.actionHint } : {}),
-      })
-    }
-
     const normalized = mapErrorToNativeChatError(
       error && typeof error === 'object' ? error : safeMsg,
       { redact: sanitizeText },
@@ -524,426 +401,319 @@ export function createDeepSeekNativeChatAdapter(
     })
   }
 
-  async function readOptions(input: NativeChatReadOptionsInput = {}): Promise<NativeChatProviderOptions> {
-    if (input.signal?.aborted) {
-      throw new NativeChatAdapterError('ABORT_ERR', 'readOptions aborted')
+  function toNormalizedError(error: unknown, upstreamError?: DeepSeekLoopbackUpstreamError) {
+    const adapterErr = toAdapterError(error, upstreamError)
+    return mapErrorToNativeChatError(adapterErr, { redact: sanitizeText })
+  }
+
+  function handleHostEvent(event: CodexhostHostEvent): void {
+    if (event.type === 'workerCrashed') {
+      const safeError = toNormalizedError(new Error(event.message))
+      for (const session of [...sessions.values()]) {
+        if (session.disconnected) continue
+        session.disconnected = true
+        const activeTurn = session.activeTurn
+        emitEvent({
+          type: 'disconnected',
+          nativeSessionId: session.nativeSessionId,
+          ...(activeTurn ? { turnId: activeTurn.turnId, requestId: activeTurn.requestId } : {}),
+          reason: event.message,
+          error: safeError,
+        })
+      }
+      return
     }
 
-    const timeoutMs = input.timeoutMs ?? rpcTimeoutMs
-    const runtime = await deps.launchRuntime({
-      purpose: 'read-options',
-      ...(input.projectFolder ? { projectFolder: input.projectFolder } : {}),
-      ...(input.signal ? { signal: input.signal } : {}),
-    })
-    const dirs = await deps.resolveDirectory({ purpose: 'read-options' })
+    if (!event.sessionId) return
+    const session = sessions.get(event.sessionId)
+    if (!session || session.closing || session.disconnected) return
+    const turn = session.activeTurn
 
-    const probeParent = resolveProbeTempParent(dirs.probeTempRoot)
-    const probeRoot = fs.mkdtempSync(path.join(probeParent, 'xingmang-dsh-probe-'))
-    const probeDshHome = path.join(probeRoot, 'home')
-    const probeSessionsDir = path.join(probeRoot, 'sessions')
-    const probeWorkspace = path.join(probeRoot, 'workspace')
-    fs.mkdirSync(probeDshHome, { recursive: true, mode: 0o700 })
-    fs.mkdirSync(probeSessionsDir, { recursive: true, mode: 0o700 })
-    fs.mkdirSync(probeWorkspace, { recursive: true, mode: 0o700 })
-
-    const modelDefs = normalizeModelDefs(runtime.models)
-    const providerId = runtime.providerId?.trim() || 'xingmang-deepseek'
-
-    let probeGateway: DeepSeekLoopbackGateway | null = null
-    let patchHandle: DeepSeekPatchHandle | null = null
-    let acpClient: DeepSeekAcpClient | null = null
-
-    try {
-      probeGateway = await startDeepSeekLoopbackGateway({
-        allowedModels: modelDefs.map((m) => m.id),
-        resolveUpstream: async () => {
-          throw new Error('探测选项期间禁止向模型发送请求')
-        },
-      })
-
-      patchHandle = await writeDeepSeekSessionPatchFile({
-        patchRootDirectory: probeDshHome,
-        sessionsDirectory: probeSessionsDir,
-        providerId,
-        loopbackBaseUrl: probeGateway.baseUrl,
-        models: modelDefs,
-        defaultModelId: runtime.defaultModelId ?? modelDefs[0]?.id ?? null,
-        sessionTag: 'probe',
-      })
-
-      const env = buildDeepSeekAcpEnvironment({
-        dshHome: probeDshHome,
-        loopbackToken: probeGateway.token,
-        baseEnv: runtime.baseEnv,
-        trustedOnly: runtime.trustedOnly ?? runtime.windowsExecutionMode === 'trusted-only',
-      })
-
-      const invocation = buildSpawnInvocation(runtime, patchHandle.patchFilePath)
-      acpClient = spawnDeepSeekAcpClient({
-        executable: invocation.executable,
-        args: invocation.args,
-        cwd: probeDshHome,
-        env,
-        spawnProcess: deps.spawnProcess,
-        resolveWindowsSystemExecutable: deps.resolveWindowsSystemExecutable,
-        signalProcessGroup: deps.signalProcessGroup,
-        userHome: deps.userHome,
-        getSensitiveValues: currentSensitiveValues,
-        defaultRpcTimeoutMs: timeoutMs,
-      })
-
-      await acpClient.initialize(timeoutMs)
-      const started = await acpClient.newSession({
-        cwd: input.projectFolder?.trim() || probeWorkspace,
-        timeoutMs,
-      })
-
-      const initialState = acpClient.getObservedState()
-      let currentConfig = started.configOptions ?? initialState.configOptions
-      const modesState = started.modes ?? initialState.modes
-      const modelsState = started.models ?? initialState.models
-
-      const modelOption = findModelConfigOption(currentConfig)
-      const flatModelChoices = modelOption ? flattenAcpSelectChoices(modelOption.options) : []
-      const allWireValues = flatModelChoices.length > 0
-        ? flatModelChoices.map((c) => c.value)
-        : (modelsState?.availableModels.map((m) => m.modelId) ?? modelDefs.map((m) => m.id))
-
-      const modelDefById = new Map(modelDefs.map((m) => [m.id, m]))
-      const discoveredEntries: Array<{
-        readonly wireValue: string
-        readonly id: string
-        readonly displayName: string
-        readonly supportsImages: boolean
-        readonly contextWindowTokens: number | null
-      }> = []
-
-      if (flatModelChoices.length > 0) {
-        for (const choice of flatModelChoices) {
-          const displayId = dshWireModelToDisplayId(choice.value, allWireValues)
-          const tuple = parseDshModelTuple(choice.value)
-          const runtimeDef = modelDefById.get(displayId) ?? (tuple ? modelDefById.get(tuple[1]) : undefined)
-          const wireCtx = extractPositiveContextWindow((choice as unknown as { contextWindowTokens?: unknown; contextWindow?: unknown }).contextWindowTokens
-            ?? (choice as unknown as { contextWindow?: unknown }).contextWindow)
-          discoveredEntries.push({
-            wireValue: choice.value,
-            id: displayId,
-            displayName: runtimeDef?.displayName ?? (choice.name.trim() || displayId),
-            supportsImages: runtimeDef?.supportsImages ?? false,
-            contextWindowTokens: wireCtx,
-          })
-        }
-      } else if (modelsState?.availableModels.length) {
-        for (const entry of modelsState.availableModels) {
-          const displayId = dshWireModelToDisplayId(entry.modelId, allWireValues)
-          const tuple = parseDshModelTuple(entry.modelId)
-          const runtimeDef = modelDefById.get(displayId) ?? (tuple ? modelDefById.get(tuple[1]) : undefined)
-          const wireCtx = extractPositiveContextWindow((entry as unknown as { contextWindowTokens?: unknown; contextWindow?: unknown }).contextWindowTokens
-            ?? (entry as unknown as { contextWindow?: unknown }).contextWindow)
-          discoveredEntries.push({
-            wireValue: entry.modelId,
-            id: displayId,
-            displayName: runtimeDef?.displayName ?? (entry.name.trim() || displayId),
-            supportsImages: runtimeDef?.supportsImages ?? false,
-            contextWindowTokens: wireCtx,
-          })
-        }
-      } else {
-        for (const def of modelDefs) {
-          discoveredEntries.push({
-            wireValue: def.id,
-            id: def.id,
-            displayName: def.displayName ?? def.id,
-            supportsImages: def.supportsImages ?? false,
-            contextWindowTokens: null,
-          })
-        }
+    switch (event.type) {
+      case 'textDelta': {
+        if (!turn || turn.stopped || turn.settled) return
+        emitEvent({
+          type: 'text-delta',
+          nativeSessionId: session.nativeSessionId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          delta: event.delta,
+          ...(event.channel ? { channel: event.channel } : {}),
+        })
+        return
       }
-
-      const effortByWireValue = new Map<string, ReturnType<typeof extractEffortsFromConfigOptions>>()
-      const initialWireModel = modelOption?.currentValue ?? modelsState?.currentModelId ?? discoveredEntries[0]?.wireValue
-      if (initialWireModel) {
-        effortByWireValue.set(initialWireModel, extractEffortsFromConfigOptions(currentConfig))
-      }
-
-      if (modelOption && started.sessionId) {
-        for (const entry of discoveredEntries.slice(0, MAX_PROBED_MODELS)) {
-          if (effortByWireValue.has(entry.wireValue)) continue
-          try {
-            const updated = await acpClient.setConfigOption({
-              sessionId: started.sessionId,
-              configId: modelOption.id,
-              value: entry.wireValue,
-              timeoutMs,
+      case 'action': {
+        if (!turn || turn.stopped || turn.settled) return
+        if (event.phase === 'started') {
+          turn.startedActionIds.add(event.itemId)
+          emitEvent({
+            type: 'action-started',
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+            requestId: turn.requestId,
+            actionId: event.itemId,
+            actionType: event.itemType,
+            title: sanitizeText(event.title || event.tool || event.itemType),
+            ...(event.tool ? { toolName: event.tool } : {}),
+            ...(event.server ? { server: event.server } : {}),
+            ...(event.arguments !== undefined ? { arguments: event.arguments } : {}),
+          })
+          return
+        }
+        if (event.phase === 'completed') {
+          if (!turn.startedActionIds.has(event.itemId)) {
+            turn.startedActionIds.add(event.itemId)
+            emitEvent({
+              type: 'action-started',
+              nativeSessionId: session.nativeSessionId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              actionId: event.itemId,
+              actionType: event.itemType,
+              title: sanitizeText(event.title || event.tool || event.itemType),
+              ...(event.tool ? { toolName: event.tool } : {}),
+              ...(event.server ? { server: event.server } : {}),
+              ...(event.arguments !== undefined ? { arguments: event.arguments } : {}),
             })
-            currentConfig = updated.configOptions
-            effortByWireValue.set(entry.wireValue, extractEffortsFromConfigOptions(currentConfig))
-          } catch {
-            // 探测单个型号失败时诚实留空思考强度
           }
+          const status = event.status === 'failed'
+            ? 'failed'
+            : event.status === 'cancelled' || event.status === 'canceled'
+              ? 'canceled'
+              : 'completed'
+          emitEvent({
+            type: 'action-completed',
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+            requestId: turn.requestId,
+            actionId: event.itemId,
+            actionType: event.itemType,
+            ...(event.title ? { title: sanitizeText(event.title) } : {}),
+            ...(event.tool ? { toolName: event.tool } : {}),
+            status,
+            ...(event.output !== undefined ? { output: event.output } : {}),
+            ...(event.error ? { error: sanitizeText(event.error) } : {}),
+          })
         }
+        return
       }
-
-      const rawDefaultWire = runtime.defaultModelId
-        ? (resolveDshWireModelValue(runtime.defaultModelId, modelOption, modelsState) ?? runtime.defaultModelId)
-        : (initialWireModel ?? discoveredEntries[0]?.wireValue ?? null)
-      const defaultDisplayId = rawDefaultWire
-        ? (discoveredEntries.find((e) => e.wireValue === rawDefaultWire || e.id === rawDefaultWire)?.id ?? discoveredEntries[0]?.id ?? null)
-        : (discoveredEntries[0]?.id ?? null)
-
-      const builtModels: NativeChatModelOption[] = discoveredEntries.map((entry) => {
-        const effortInfo = effortByWireValue.get(entry.wireValue) ?? {
-          supportsReasoningEffort: false,
-          reasoningEfforts: null,
-          defaultReasoningEffort: null,
+      case 'approvalRequest': {
+        if (!turn || turn.stopped || turn.settled) {
+          void deps.codexhostHost.respondApproval({
+            approvalId: event.approvalId,
+            decision: 'deny',
+            reason: 'Turn no longer active',
+          }).catch(() => undefined)
+          return
         }
-        return {
-          id: entry.id,
-          displayName: entry.displayName,
-          isDefault: entry.id === defaultDisplayId,
-          supportsImages: entry.supportsImages,
-          contextWindowTokens: entry.contextWindowTokens,
-          supportsReasoningEffort: effortInfo.supportsReasoningEffort,
-          reasoningEfforts: effortInfo.reasoningEfforts,
-          defaultReasoningEffort: effortInfo.defaultReasoningEffort,
+        turn.pendingApprovals.add(event.approvalId)
+        approvalToSessionId.set(event.approvalId, session.nativeSessionId)
+        emitEvent({
+          type: 'approval-requested',
+          nativeSessionId: session.nativeSessionId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          approvalId: event.approvalId,
+          toolName: event.toolName,
+          summary: sanitizeText(event.summary),
+          ...(event.server ? { server: event.server } : {}),
+          ...(event.arguments !== undefined ? { arguments: event.arguments } : {}),
+          allowedDecisions: ['allow-once', 'deny'],
+        })
+        return
+      }
+      case 'questionRequest': {
+        if (!turn || turn.stopped || turn.settled) {
+          void deps.codexhostHost.respondQuestion({
+            questionId: event.questionId,
+            answers: {},
+            cancelled: true,
+          }).catch(() => undefined)
+          return
         }
-      })
-
-      const selectedModel = input.modelId
-        ? (builtModels.find((m) => m.id === input.modelId) ?? builtModels.find((m) => m.isDefault) ?? builtModels[0])
-        : (builtModels.find((m) => m.isDefault) ?? builtModels[0])
-
-      const permissionOption = findPermissionConfigOption(currentConfig)
-      let permissionModes: ChatPermissionMode[]
-      if (permissionOption) {
-        const mapped = flattenAcpSelectChoices(permissionOption.options)
-          .map((choice) => mapWirePermissionToChatMode(choice.value, verifiedAskSupported))
-          .filter((mode): mode is ChatPermissionMode => mode !== null)
-        permissionModes = [...new Set(mapped)]
-      } else {
-        permissionModes = verifiedAskSupported
-          ? ['ask', 'accept-edits', 'full-access']
-          : ['accept-edits', 'full-access']
+        turn.pendingQuestions.add(event.questionId)
+        questionToSessionId.set(event.questionId, session.nativeSessionId)
+        emitEvent({
+          type: 'question-requested',
+          nativeSessionId: session.nativeSessionId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          questionId: event.questionId,
+          questions: convertWorkerQuestionsToChatItems(event.questions),
+        })
+        return
       }
-
-      const permissionBoundaries = DEEPSEEK_PERMISSION_BOUNDARIES.filter((entry) =>
-        permissionModes.includes(entry.mode),
-      )
-
-      const interactionOption = findInteractionModeConfigOption(currentConfig, permissionOption)
-      const hasPlanInModes = Boolean(modesState?.availableModes.some((m) => m.id === 'plan'))
-      const hasPlanInConfig = Boolean(
-        interactionOption && flattenAcpSelectChoices(interactionOption.options).some((c) => c.value === 'plan'),
-      )
-      const supportsPlanMode = hasPlanInModes || hasPlanInConfig
-      const interactionModeSupport: ChatInteractionModeSupport = supportsPlanMode
-        ? { supported: true, modes: ['default', 'plan'], defaultMode: 'default' }
-        : { supported: false }
-
-      return {
-        providerId: 'deepseek',
-        models: builtModels,
-        defaultModelId: defaultDisplayId,
-        effortOptions: selectedModel?.supportsReasoningEffort ? (selectedModel.reasoningEfforts ?? null) : null,
-        defaultEffort: selectedModel?.supportsReasoningEffort ? (selectedModel.defaultReasoningEffort ?? null) : null,
-        contextWindowTokens: selectedModel?.contextWindowTokens ?? null,
-        permissionModes,
-        defaultPermissionMode: verifiedAskSupported && permissionModes.includes('ask') ? 'ask' : null,
-        permissionBoundaries,
-        interactionModeSupport,
-        supportsPlanMode,
+      case 'usage': {
+        if (!turn || turn.stopped || turn.settled) return
+        const validUsage = normalizeNativeChatTokenUsage(event.usage)
+        if (!validUsage) return
+        emitEvent({
+          type: 'usage',
+          nativeSessionId: session.nativeSessionId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          usage: validUsage,
+        })
+        return
       }
-    } catch (error) {
-      throw toAdapterError(error)
-    } finally {
-      if (acpClient) {
-        const exited = await acpClient.close(300).catch(() => false)
-        if (!exited) {
-          await acpClient.forceKill().catch(() => undefined)
-        }
+      case 'error': {
+        // 请求级错误在 runHostSendTurn 的 catch 中收口，此处只保留断连检测
+        return
       }
-      if (probeGateway) {
-        await probeGateway.close().catch(() => undefined)
-      }
-      if (patchHandle) {
-        await patchHandle.cleanup().catch(() => undefined)
-      }
-      await fs.promises.rm(probeRoot, { recursive: true, force: true }).catch(() => undefined)
     }
   }
 
-  async function applySessionOptions(
-    acpClient: DeepSeekAcpClient,
-    acpSessionId: string,
-    opts: {
-      readonly modelId?: string | null
-      readonly reasoningEffort?: string | null
-      readonly permissionMode?: ChatPermissionMode
-      readonly interactionMode?: ChatInteractionMode | null
-      readonly timeoutMs: number
-    },
-  ): Promise<{
-    readonly modelId: string | null
-    readonly reasoningEffort: string | null
-    readonly observedPermissionMode: ChatPermissionMode | undefined
-    readonly interactionMode: ChatInteractionMode | null
-  }> {
-    let state = acpClient.getObservedState()
-    let configOptions = state.configOptions
+  const unsubscribeHost = deps.codexhostHost.subscribe(handleHostEvent)
 
-    // 1. 先切模型（切换模型后会刷新该模型专属的 reasoning_effort 选项列表）
-    if (opts.modelId !== undefined && opts.modelId !== null) {
-      const modelOption = findModelConfigOption(configOptions)
-      if (modelOption) {
-        const wireModel = resolveDshWireModelValue(opts.modelId, modelOption, state.models)
-        if (!wireModel) {
-          throw new NativeChatAdapterError('MODEL_UNAVAILABLE', NATIVE_CHAT_GUARD_MESSAGES.unsupportedModel)
-        }
-        if (modelOption.currentValue !== wireModel) {
-          const updated = await acpClient.setConfigOption({
-            sessionId: acpSessionId,
-            configId: modelOption.id,
-            value: wireModel,
-            timeoutMs: opts.timeoutMs,
-          })
-          configOptions = updated.configOptions
-        }
-      }
-    }
+  async function readOptions(input?: NativeChatReadOptionsInput): Promise<NativeChatProviderOptions> {
+    const runtime = await deps.resolveRuntime({
+      purpose: 'read-options',
+      projectFolder: input?.projectFolder,
+      signal: input?.signal,
+    })
 
-    // 2. 再设置思考强度（兼容 DSH '' <-> 'default'）
-    if (opts.reasoningEffort !== undefined && opts.reasoningEffort !== null) {
-      const effortOption = findEffortConfigOption(configOptions)
-      if (!effortOption) {
-        throw new NativeChatAdapterError('EFFORT_UNSUPPORTED', NATIVE_CHAT_GUARD_MESSAGES.unsupportedEffort)
-      }
-      const choices = flattenAcpSelectChoices(effortOption.options)
-      const wireEffort = normalizedEffortToDshWire(opts.reasoningEffort, choices)
-      if (!choices.some((c) => c.value === wireEffort)) {
-        throw new NativeChatAdapterError('EFFORT_UNSUPPORTED', NATIVE_CHAT_GUARD_MESSAGES.unsupportedEffort)
-      }
-      if (effortOption.currentValue !== wireEffort) {
-        const updated = await acpClient.setConfigOption({
-          sessionId: acpSessionId,
-          configId: effortOption.id,
-          value: wireEffort,
-          timeoutMs: opts.timeoutMs,
-        })
-        configOptions = updated.configOptions
-      }
-    }
+    const defs = (runtime.models ?? []).map(normalizeModelDefinition).filter((d) => d.id.length > 0)
+    const workerModels = buildWorkerModelSpecs(defs)
+    const checkResult = await deps.codexhostHost.check({
+      engine: 'deepseek',
+      ...(input?.projectFolder ? { cwd: input.projectFolder } : {}),
+      ...(runtime.dshHomeDir ? { dshHomeDir: runtime.dshHomeDir } : {}),
+      ...(runtime.providerId ? { provider: runtime.providerId } : {}),
+      ...(workerModels.length > 0 ? { models: workerModels } : {}),
+      ...(runtime.executablePath !== undefined ? { executablePath: runtime.executablePath } : {}),
+      ...(runtime.harnessLaunch !== undefined ? { harnessLaunch: runtime.harnessLaunch } : {}),
+      ...(runtime.environment ? { environment: runtime.environment } : {}),
+      timeoutMs: input?.timeoutMs ?? rpcTimeoutMs,
+      signal: input?.signal,
+    })
 
-    // 3. 写入并核对权限档位
-    if (opts.permissionMode !== undefined) {
-      const permissionOption = findPermissionConfigOption(configOptions)
-      if (permissionOption) {
-        const wirePerm = resolveWirePermissionForChatMode(opts.permissionMode, permissionOption)
-        if (!wirePerm) {
-          throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', NATIVE_CHAT_GUARD_MESSAGES.unsupportedPermissionMode)
-        }
-        if (permissionOption.currentValue !== wirePerm) {
-          const updated = await acpClient.setConfigOption({
-            sessionId: acpSessionId,
-            configId: permissionOption.id,
-            value: wirePerm,
-            timeoutMs: opts.timeoutMs,
-          })
-          configOptions = updated.configOptions
-        }
-      }
-    }
-
-    // 4. 写入交互模式（仅当支持 plan 或需从 plan 切回 default）
-    if (opts.interactionMode !== undefined && opts.interactionMode !== null) {
-      state = acpClient.getObservedState()
-      const permissionOption = findPermissionConfigOption(configOptions)
-      const interactionOption = findInteractionModeConfigOption(configOptions, permissionOption)
-      const hasPlanInConfig = Boolean(
-        interactionOption && flattenAcpSelectChoices(interactionOption.options).some((c) => c.value === 'plan'),
+    if (checkResult.status === 'notInstalled') {
+      throw new NativeChatAdapterError(
+        'TOOL_NOT_INSTALLED',
+        checkResult.message ? sanitizeText(checkResult.message) : NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_NOT_INSTALLED,
       )
-      const hasPlanInModes = Boolean(state.modes?.availableModes.some((m) => m.id === 'plan'))
-      if (opts.interactionMode === 'plan') {
-        if (hasPlanInConfig && interactionOption) {
-          if (interactionOption.currentValue !== 'plan') {
-            const updated = await acpClient.setConfigOption({
-              sessionId: acpSessionId,
-              configId: interactionOption.id,
-              value: 'plan',
-              timeoutMs: opts.timeoutMs,
-            })
-            configOptions = updated.configOptions
+    }
+    if (checkResult.status !== 'ready' && defs.length === 0) {
+      throw new NativeChatAdapterError(
+        'PROVIDER_UNAVAILABLE',
+        checkResult.message ? sanitizeText(checkResult.message) : NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE,
+      )
+    }
+
+    const defaultModelId = runtime.defaultModelId && defs.some((d) => d.id === runtime.defaultModelId)
+      ? runtime.defaultModelId
+      : defs[0]?.id ?? null
+    const modelOptions = defs.map((d) => buildModelOption(d, defaultModelId))
+    const selectedTarget =
+      (input?.modelId ? modelOptions.find((m) => m.id === input.modelId) : undefined)
+      ?? (defaultModelId ? modelOptions.find((m) => m.id === defaultModelId) : undefined)
+      ?? modelOptions[0]
+
+    return normalizeNativeChatProviderOptions({
+      providerId: 'deepseek',
+      models: modelOptions,
+      defaultModelId,
+      effortOptions: selectedTarget?.reasoningEfforts ?? null,
+      defaultEffort: selectedTarget?.defaultReasoningEffort ?? null,
+      contextWindowTokens: selectedTarget?.contextWindowTokens ?? null,
+      permissionModes: ['ask', 'accept-edits', 'full-access'],
+      defaultPermissionMode: 'ask',
+      permissionBoundaries: DEEPSEEK_PERMISSION_BOUNDARIES,
+      interactionModeSupport: { supported: false },
+      supportsPlanMode: false,
+    })
+  }
+
+  async function createSessionAttachmentDir(): Promise<string> {
+    const baseRoot = deps.attachmentTempRoot ?? os.tmpdir()
+    const created = await fs.promises.mkdtemp(path.join(baseRoot, 'xm-dsh-att-'))
+    assertNoReparseComponents(created, 'DeepSeek 附件临时目录')
+    return created
+  }
+
+  async function stageTurnAttachments(
+    session: ActiveDeepSeekSession,
+    attachments: NativeChatAdapterSendMessageInput['attachments'],
+  ): Promise<CodexhostTurnAttachmentInput[]> {
+    if (!attachments || attachments.length === 0) return []
+    const resolveAtt = deps.resolveAttachment
+    if (!resolveAtt) {
+      throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
+    }
+
+    const results: CodexhostTurnAttachmentInput[] = []
+    for (const att of attachments) {
+      const resolved = await resolveAtt(att)
+      if (!resolved) {
+        throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
+      }
+      if (resolved.kind === 'text') {
+        results.push({
+          type: 'text',
+          text: resolved.text,
+          ...(att.name ? { name: att.name } : {}),
+        })
+        continue
+      }
+      if (resolved.kind === 'image') {
+        if (!isSupportedNativeChatImageMime(resolved.mimeType)) {
+          throw new NativeChatAdapterError('ATTACHMENT_IMAGES_UNSUPPORTED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_IMAGES_UNSUPPORTED)
+        }
+        const selectedDef = session.modelId ? session.modelCatalogMap.get(session.modelId) : undefined
+        if (selectedDef && selectedDef.supportsImages !== true && session.modelCatalogMap.size > 0) {
+          throw new NativeChatAdapterError('ATTACHMENT_IMAGES_UNSUPPORTED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_IMAGES_UNSUPPORTED)
+        }
+        let bytes: Buffer
+        if (resolved.bytes) {
+          bytes = resolved.bytes
+        } else if (resolved.dataUrl) {
+          const validUrl = validateTrustedImageDataUrl(resolved.dataUrl)
+          if (!validUrl) {
+            throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT)
           }
-        } else if (hasPlanInModes) {
-          if (state.modes?.currentModeId !== 'plan') {
-            await acpClient.setMode({ sessionId: acpSessionId, modeId: 'plan', timeoutMs: opts.timeoutMs })
-          }
+          bytes = decodeTrustedImageDataUrl(validUrl, resolved.mimeType)
+        } else if (resolved.localPath) {
+          bytes = readTrustedLocalAttachmentBytes(resolved.localPath)
         } else {
-          throw new NativeChatAdapterError('INTERACTION_MODE_UNSUPPORTED', NATIVE_CHAT_GUARD_MESSAGES.unsupportedInteractionMode)
+          throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
         }
-      } else if (opts.interactionMode === 'default') {
-        if (hasPlanInConfig && interactionOption && interactionOption.currentValue === 'plan') {
-          const choices = flattenAcpSelectChoices(interactionOption.options).map((c) => c.value)
-          const fallbackMode = choices.includes('default') ? 'default' : choices.find((c) => c !== 'plan')
-          if (fallbackMode) {
-            const updated = await acpClient.setConfigOption({
-              sessionId: acpSessionId,
-              configId: interactionOption.id,
-              value: fallbackMode,
-              timeoutMs: opts.timeoutMs,
-            })
-            configOptions = updated.configOptions
-          }
-        } else if (hasPlanInModes && state.modes?.currentModeId === 'plan') {
-          const fallbackMode = state.modes.availableModes.find((m) => m.id === 'default')?.id
-            ?? state.modes.availableModes.find((m) => m.id !== 'plan')?.id
-          if (fallbackMode) {
-            await acpClient.setMode({ sessionId: acpSessionId, modeId: fallbackMode, timeoutMs: opts.timeoutMs })
-          }
+        if (bytes.byteLength === 0 || bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+          throw new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED)
         }
+        const stagedPath = path.join(session.allowedAttachmentDir, sanitizeAttachmentFileName(att.name, mimeToExt(resolved.mimeType)))
+        await fs.promises.writeFile(stagedPath, bytes)
+        results.push({
+          type: 'image',
+          path: stagedPath,
+          mimeType: resolved.mimeType,
+          ...(att.name ? { name: att.name } : {}),
+        })
+        continue
       }
-    }
 
-    state = acpClient.getObservedState()
-    configOptions = state.configOptions
-    const finalModelOpt = findModelConfigOption(configOptions)
-    const finalEffortOpt = findEffortConfigOption(configOptions)
-    const finalPermOpt = findPermissionConfigOption(configOptions)
-    const finalInterOpt = findInteractionModeConfigOption(configOptions, finalPermOpt)
-
-    const allModelWireValues = finalModelOpt
-      ? flattenAcpSelectChoices(finalModelOpt.options).map((c) => c.value)
-      : (state.models?.availableModels.map((m) => m.modelId) ?? [])
-    const rawCurrentModel = finalModelOpt?.currentValue ?? state.models?.currentModelId
-    const landedModelId = rawCurrentModel
-      ? dshWireModelToDisplayId(rawCurrentModel, allModelWireValues)
-      : (opts.modelId ?? null)
-
-    const landedEffort = finalEffortOpt
-      ? dshWireEffortToNormalized(finalEffortOpt.currentValue)
-      : (opts.reasoningEffort ?? null)
-
-    let observedPermissionMode: ChatPermissionMode | undefined
-    if (finalPermOpt) {
-      const mapped = mapWirePermissionToChatMode(finalPermOpt.currentValue, verifiedAskSupported)
-      if (mapped) {
-        observedPermissionMode = mapped
-      } else if (finalPermOpt.currentValue === 'read-only' && opts.permissionMode !== undefined) {
-        // read-only 不可充当 accept-edits / full-access，显式返回让守卫识别不一致并关停
-        observedPermissionMode = 'ask'
+      let fileBytes: Buffer
+      if (resolved.bytes) {
+        fileBytes = resolved.bytes
+      } else if (resolved.text !== undefined) {
+        fileBytes = Buffer.from(resolved.text, 'utf8')
+      } else if (resolved.localPath) {
+        fileBytes = readTrustedLocalAttachmentBytes(resolved.localPath)
+      } else {
+        throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
       }
+      if (fileBytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        throw new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED)
+      }
+      const stagedPath = path.join(session.allowedAttachmentDir, sanitizeAttachmentFileName(att.name, '.txt'))
+      await fs.promises.writeFile(stagedPath, fileBytes)
+      results.push({
+        type: 'file',
+        path: stagedPath,
+        ...(resolved.mimeType ? { mimeType: resolved.mimeType } : att.mimeType ? { mimeType: att.mimeType } : {}),
+        ...(att.name ? { name: att.name } : {}),
+      })
     }
-
-    const landedInteractionMode: ChatInteractionMode | null =
-      finalInterOpt?.currentValue === 'plan' || state.modes?.currentModeId === 'plan'
-        ? 'plan'
-        : (opts.interactionMode ?? null)
-
-    return {
-      modelId: landedModelId,
-      reasoningEffort: landedEffort,
-      observedPermissionMode,
-      interactionMode: landedInteractionMode,
-    }
+    return results
   }
 
   async function openOrResumeSession(
@@ -952,482 +722,283 @@ export function createDeepSeekNativeChatAdapter(
     if (input.signal?.aborted) {
       throw new NativeChatAdapterError('ABORT_ERR', 'openOrResumeSession aborted')
     }
-    if (input.permissionMode === 'ask' && !verifiedAskSupported) {
-      throw new NativeChatAdapterError('PERMISSION_MODE_REQUIRED', NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_REQUIRED)
+    const wirePermission = mapChatPermissionToDeepSeek(input.permissionMode)
+    if (!wirePermission) {
+      throw new NativeChatAdapterError(
+        'PERMISSION_MODE_REQUIRED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_REQUIRED,
+      )
     }
 
-    const timeoutMs = input.timeoutMs ?? rpcTimeoutMs
-    const runtime = await deps.launchRuntime({
+    const runtime = await deps.resolveRuntime({
       purpose: 'session',
       projectFolder: input.projectFolder,
       nativeSessionId: input.nativeSessionId,
       signal: input.signal,
     })
-    const dirs = await deps.resolveDirectory({
-      purpose: 'session',
-      nativeSessionId: input.nativeSessionId,
-    })
 
-    const modelDefs = normalizeModelDefs(runtime.models)
-    const patchModels: DeepSeekPatchModelSpec[] = modelDefs.length > 0
-      ? modelDefs
-      : (input.modelId ? [{ id: input.modelId }] : [])
-    const providerId = runtime.providerId?.trim() || 'xingmang-deepseek'
+    const defs = (runtime.models ?? []).map(normalizeModelDefinition).filter((d) => d.id.length > 0)
+    const modelCatalogMap = new Map<string, DeepSeekModelDefinition>(defs.map((d) => [d.id, d]))
+    const selectedModelId = input.modelId?.trim() || runtime.defaultModelId?.trim() || defs[0]?.id || null
+    const workerModels = buildWorkerModelSpecs(
+      defs.length > 0 ? defs : (selectedModelId ? [{ id: selectedModelId }] : []),
+    )
+    const providerId = runtime.providerId?.trim() || 'xingmang-gateway'
+    const requestedNativeId = typeof input.nativeSessionId === 'string' && input.nativeSessionId.trim()
+      ? input.nativeSessionId.trim()
+      : null
+    const sessionId = requestedNativeId ?? `xm-dsh-${randomUUID()}`
 
+    const allowedAttachmentDir = await createSessionAttachmentDir()
     let gateway: DeepSeekLoopbackGateway | null = null
-    let patchHandle: DeepSeekPatchHandle | null = null
-    let acpClient: DeepSeekAcpClient | null = null
-    let sessionRef: ActiveDeepSeekSession | null = null
+    let sessionObj: ActiveDeepSeekSession | null = null
+    let hostSessionOpened = false
 
     try {
       gateway = await startDeepSeekLoopbackGateway({
-        allowedModels: patchModels.map((m) => m.id),
+        allowedModels: workerModels.map((m) => m.id),
         allowLoopbackUpstream: deps.allowLoopbackUpstream,
-        requestTimeoutMs: deps.upstreamRequestTimeoutMs,
+        connectTimeoutMs: deps.connectTimeoutMs,
+        idleTimeoutMs: deps.idleTimeoutMs,
         resolveUpstream: async () => {
           const target = await deps.resolveUpstream({
             purpose: 'request',
-            nativeSessionId: sessionRef?.nativeSessionId ?? input.nativeSessionId ?? undefined,
-            modelId: sessionRef?.modelId ?? input.modelId ?? null,
+            nativeSessionId: sessionObj?.nativeSessionId ?? sessionId,
+            modelId: sessionObj?.modelId ?? selectedModelId,
           })
           trackSecret(target.apiKey)
           return target
         },
       })
+      gateway.setExpectedModel(selectedModelId)
 
-      patchHandle = await writeDeepSeekSessionPatchFile({
-        patchRootDirectory: dirs.patchDirectory ?? path.join(dirs.dshHome, 'xingmang-sessions'),
-        sessionsDirectory: dirs.sessionsDirectory,
-        providerId,
-        loopbackBaseUrl: gateway.baseUrl,
-        models: patchModels,
-        defaultModelId: input.modelId ?? runtime.defaultModelId ?? patchModels[0]?.id ?? null,
-        sessionTag: input.nativeSessionId ?? undefined,
-      })
-
-      const env = buildDeepSeekAcpEnvironment({
-        dshHome: dirs.dshHome,
-        loopbackToken: gateway.token,
-        baseEnv: runtime.baseEnv,
-        trustedOnly: runtime.trustedOnly ?? runtime.windowsExecutionMode === 'trusted-only',
-      })
-
-      const invocation = buildSpawnInvocation(runtime, patchHandle.patchFilePath)
-      const handleSessionUpdate = (notification: { readonly sessionId: string; readonly update: Record<string, unknown> }) => {
-        const s = sessionRef
-        if (!s || s.closing || s.disconnected) return
-        const turn = s.activeTurn
-        if (!turn || turn.stopped) return
-        const update = notification.update
-        const updateType = update.sessionUpdate
-
-        if (updateType === 'agent_message_chunk' || updateType === 'agent_thought_chunk') {
-          const content = isPlainRecord(update.content) ? update.content : null
-          if (content && content.type === 'text' && typeof content.text === 'string' && content.text.length > 0) {
-            emitEvent({
-              type: 'text-delta',
-              nativeSessionId: s.nativeSessionId,
-              turnId: turn.turnId,
-              requestId: turn.requestId,
-              delta: content.text,
-              channel: updateType === 'agent_thought_chunk' ? 'reasoning' : 'text',
-            })
-          }
-          return
-        }
-
-        if (updateType === 'tool_call') {
-          const actionId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
-          if (!actionId) return
-          const actionType = typeof update.kind === 'string' && update.kind ? update.kind : 'other'
-          const toolName = typeof update.name === 'string' && update.name ? update.name : undefined
-          const title = typeof update.title === 'string' && update.title
-            ? update.title
-            : (toolName ?? actionType)
-          const tracked: TrackedToolCall = {
-            actionType,
-            title,
-            ...(toolName ? { toolName } : {}),
-            started: true,
-            completed: false,
-          }
-          turn.toolCalls.set(actionId, tracked)
-          emitEvent({
-            type: 'action-started',
-            nativeSessionId: s.nativeSessionId,
-            turnId: turn.turnId,
-            requestId: turn.requestId,
-            actionId,
-            actionType,
-            title,
-            ...(toolName ? { toolName } : {}),
-            ...(update.rawInput !== undefined ? { arguments: update.rawInput } : {}),
-          })
-          if (update.status === 'completed' || update.status === 'failed' || update.status === 'cancelled' || update.status === 'canceled') {
-            tracked.completed = true
-            const output = extractToolOutput(update)
-            const status = update.status === 'failed'
-              ? 'failed'
-              : update.status === 'cancelled' || update.status === 'canceled'
-                ? 'canceled'
-                : 'completed'
-            emitEvent({
-              type: 'action-completed',
-              nativeSessionId: s.nativeSessionId,
-              turnId: turn.turnId,
-              requestId: turn.requestId,
-              actionId,
-              actionType,
-              title,
-              ...(toolName ? { toolName } : {}),
-              status,
-              ...(output !== undefined ? { output } : {}),
-              ...(status === 'failed' && typeof output === 'string' ? { error: output } : {}),
-            })
-          }
-          return
-        }
-
-        if (updateType === 'tool_call_update') {
-          const actionId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
-          if (!actionId) return
-          let tracked = turn.toolCalls.get(actionId)
-          const actionType = typeof update.kind === 'string' && update.kind ? update.kind : (tracked?.actionType ?? 'other')
-          const toolName = typeof update.name === 'string' && update.name ? update.name : tracked?.toolName
-          const title = typeof update.title === 'string' && update.title ? update.title : (tracked?.title ?? toolName ?? actionType)
-          if (!tracked) {
-            tracked = { actionType, title, ...(toolName ? { toolName } : {}), started: true, completed: false }
-            turn.toolCalls.set(actionId, tracked)
-            emitEvent({
-              type: 'action-started',
-              nativeSessionId: s.nativeSessionId,
-              turnId: turn.turnId,
-              requestId: turn.requestId,
-              actionId,
-              actionType,
-              title,
-              ...(toolName ? { toolName } : {}),
-              ...(update.rawInput !== undefined ? { arguments: update.rawInput } : {}),
-            })
-          } else {
-            tracked.actionType = actionType
-            tracked.title = title
-            if (toolName) tracked.toolName = toolName
-          }
-
-          if (!tracked.completed && (update.status === 'completed' || update.status === 'failed' || update.status === 'cancelled' || update.status === 'canceled')) {
-            tracked.completed = true
-            const output = extractToolOutput(update)
-            const status = update.status === 'failed'
-              ? 'failed'
-              : update.status === 'cancelled' || update.status === 'canceled'
-                ? 'canceled'
-                : 'completed'
-            emitEvent({
-              type: 'action-completed',
-              nativeSessionId: s.nativeSessionId,
-              turnId: turn.turnId,
-              requestId: turn.requestId,
-              actionId,
-              actionType,
-              title,
-              ...(toolName ? { toolName } : {}),
-              status,
-              ...(output !== undefined ? { output } : {}),
-              ...(status === 'failed' && typeof output === 'string' ? { error: output } : {}),
-            })
-          }
-        }
-      }
-
-      const handlePermissionRequest = (rpcId: string | number, params: AcpRequestPermissionParams) => {
-        const s = sessionRef
-        if (!s || s.closing || s.disconnected || !s.activeTurn || s.activeTurn.stopped) {
-          void s?.acpClient.replyPermissionRequest(rpcId, { outcome: 'cancelled' }).catch(() => undefined)
-          return
-        }
-        const allowOnceOption = params.options.find((o) => o.kind === 'allow_once') ?? null
-        const rejectOnceOption = params.options.find((o) => o.kind === 'reject_once') ?? null
-
-        if (s.permissionMode === 'full-access' && allowOnceOption) {
-          void s.acpClient.replyPermissionRequest(rpcId, {
-            outcome: 'selected',
-            optionId: allowOnceOption.optionId,
-          }).catch(() => undefined)
-          return
-        }
-
-        const approvalId = `apr-${params.toolCall.toolCallId}-${String(rpcId)}`
-        const allowedDecisions = allowOnceOption ? (['allow-once', 'deny'] as const) : (['deny'] as const)
-        s.activeTurn.pendingApprovals.set(approvalId, {
-          approvalId,
-          rpcId,
-          allowOnceOption,
-          rejectOnceOption,
-        })
-        const toolName = (typeof params.toolCall.name === 'string' && params.toolCall.name)
-          || (typeof params.toolCall.kind === 'string' && params.toolCall.kind)
-          || (typeof params.toolCall.title === 'string' && params.toolCall.title)
-          || 'tool'
-        const summary = (typeof params.toolCall.title === 'string' && params.toolCall.title)
-          || toolName
-        emitEvent({
-          type: 'approval-requested',
-          nativeSessionId: s.nativeSessionId,
-          turnId: s.activeTurn.turnId,
-          requestId: s.activeTurn.requestId,
-          approvalId,
-          toolName,
-          summary,
-          ...(params.toolCall.rawInput !== undefined ? { arguments: params.toolCall.rawInput } : {}),
-          allowedDecisions: [...allowedDecisions],
-        })
-      }
-
-      const handleUnexpectedExit = (info: {
-        readonly code: number | null
-        readonly signal: NodeJS.Signals | null
-        readonly error?: Error
-        readonly stderr: string
-      }) => {
-        const s = sessionRef
-        if (!s || s.closing || s.disconnected) return
-        s.disconnected = true
-        const activeTurn = s.activeTurn
-        s.activeTurn = null
-        if (sessions.get(s.nativeSessionId) === s) {
-          sessions.delete(s.nativeSessionId)
-        }
-        void s.gateway.close().catch(() => undefined)
-        void s.patchHandle.cleanup().catch(() => undefined)
-        const rawReason = [
-          info.error?.message ?? `dsh exited (code=${String(info.code)}, signal=${String(info.signal)})`,
-          info.stderr.trim(),
-        ].filter(Boolean).join(': ')
-        emitEvent({
-          type: 'disconnected',
-          nativeSessionId: s.nativeSessionId,
-          ...(activeTurn ? { turnId: activeTurn.turnId, requestId: activeTurn.requestId } : {}),
-          reason: sanitizeText(rawReason),
-        })
-      }
-
-      acpClient = spawnDeepSeekAcpClient({
-        executable: invocation.executable,
-        args: invocation.args,
-        cwd: dirs.dshHome,
-        env,
-        spawnProcess: deps.spawnProcess,
-        resolveWindowsSystemExecutable: deps.resolveWindowsSystemExecutable,
-        signalProcessGroup: deps.signalProcessGroup,
-        userHome: deps.userHome,
-        getSensitiveValues: currentSensitiveValues,
-        defaultRpcTimeoutMs: timeoutMs,
-        onSessionUpdate: handleSessionUpdate,
-        onPermissionRequest: handlePermissionRequest,
-        onUnexpectedExit: handleUnexpectedExit,
-      })
-
-      await acpClient.initialize(timeoutMs)
-      const requestedId = typeof input.nativeSessionId === 'string' && input.nativeSessionId.trim()
-        ? input.nativeSessionId.trim()
-        : undefined
-      const started = requestedId
-        ? await acpClient.resumeSession({ sessionId: requestedId, cwd: input.projectFolder, timeoutMs })
-        : await acpClient.newSession({ cwd: input.projectFolder, timeoutMs })
-
-      if (input.signal?.aborted) {
-        throw new NativeChatAdapterError('ABORT_ERR', 'openOrResumeSession aborted')
-      }
-
-      const applied = await applySessionOptions(acpClient, started.sessionId, {
-        modelId: input.modelId,
-        reasoningEffort: input.reasoningEffort,
-        permissionMode: input.permissionMode,
-        interactionMode: input.interactionMode,
-        timeoutMs,
-      })
-
-      const nativeSessionId = requestedId ?? started.sessionId
-      sessionRef = {
-        nativeSessionId,
-        acpSessionId: started.sessionId,
+      sessionObj = {
+        nativeSessionId: sessionId,
         projectFolder: input.projectFolder,
-        modelId: applied.modelId,
-        reasoningEffort: applied.reasoningEffort,
-        permissionMode: applied.observedPermissionMode ?? input.permissionMode,
-        interactionMode: applied.interactionMode,
-        acpClient,
+        providerId,
+        allowedAttachmentDir,
         gateway,
-        patchHandle,
+        modelCatalogMap,
+        modelId: selectedModelId,
+        reasoningEffort: input.reasoningEffort ?? null,
+        permissionMode: input.permissionMode,
         activeTurn: null,
         closing: false,
         disconnected: false,
       }
+      sessions.set(sessionId, sessionObj)
 
-      const existing = sessions.get(nativeSessionId)
-      if (existing && existing !== sessionRef) {
-        const closedCleanly = await closeSingleSession(existing, closeGraceMs).catch(() => false)
-        if (!closedCleanly) {
-          await forceTerminateSingleSession(existing)
-        }
+      const commonHostPayload = {
+        sessionId,
+        engine: 'deepseek' as const,
+        cwd: input.projectFolder,
+        profile: 'default' as const,
+        sessionScope: 'home' as const,
+        permissionMode: wirePermission,
+        ...(selectedModelId ? { model: selectedModelId } : {}),
+        ...(input.reasoningEffort ? { thinkingOptionId: input.reasoningEffort } : {}),
+        ...(workerModels.length > 0 ? { models: workerModels } : {}),
+        provider: providerId,
+        baseUrl: gateway.baseUrl,
+        apiKey: gateway.token,
+        apiProtocol: 'openai-completions' as const,
+        allowedAttachmentDir,
+        ...(runtime.dshHomeDir ? { dshHomeDir: runtime.dshHomeDir } : {}),
+        ...(runtime.sessionsDir ? { sessionsDir: runtime.sessionsDir } : {}),
+        ...(runtime.harnessAccount ? { harnessAccount: runtime.harnessAccount } : {}),
+        ...(runtime.executablePath !== undefined ? { executablePath: runtime.executablePath } : {}),
+        ...(runtime.harnessLaunch !== undefined ? { harnessLaunch: runtime.harnessLaunch } : {}),
+        ...(runtime.environment ? { environment: runtime.environment } : {}),
+        timeoutMs: input.timeoutMs ?? rpcTimeoutMs,
+        requestTimeoutMs: input.timeoutMs ?? rpcTimeoutMs,
+        signal: input.signal,
       }
-      sessions.set(nativeSessionId, sessionRef)
+
+      const result = requestedNativeId
+        ? await deps.codexhostHost.resume({
+            ...commonHostPayload,
+            nativeSessionId: requestedNativeId,
+          })
+        : await deps.codexhostHost.open(commonHostPayload)
+
+      hostSessionOpened = true
+      if (result.effectivePermissionModeId && result.effectivePermissionModeId !== wirePermission) {
+        throw new NativeChatAdapterError(
+          'PERMISSION_MODE_UNSUPPORTED',
+          NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
+        )
+      }
 
       return {
-        nativeSessionId,
-        resumed: Boolean(requestedId),
+        nativeSessionId: sessionId,
+        resumed: Boolean(requestedNativeId),
         projectFolder: input.projectFolder,
-        modelId: applied.modelId,
-        reasoningEffort: applied.reasoningEffort,
-        permissionMode: applied.observedPermissionMode ?? input.permissionMode,
-        interactionMode: applied.interactionMode,
+        modelId: selectedModelId,
+        reasoningEffort: result.effectiveThinkingOptionId ?? input.reasoningEffort ?? null,
+        permissionMode: input.permissionMode,
+        interactionMode: null,
       }
     } catch (error) {
-      if (acpClient) {
-        const exited = await acpClient.close(300).catch(() => false)
-        if (!exited) await acpClient.forceKill().catch(() => undefined)
+      sessions.delete(sessionId)
+      if (hostSessionOpened) {
+        await deps.codexhostHost.close(sessionId, closeTimeoutMs).catch(() => undefined)
       }
-      if (gateway) await gateway.close().catch(() => undefined)
-      if (patchHandle) await patchHandle.cleanup().catch(() => undefined)
+      if (gateway) {
+        await gateway.close().catch(() => undefined)
+      }
+      await fs.promises.rm(allowedAttachmentDir, { recursive: true, force: true }).catch(() => undefined)
       throw toAdapterError(error)
+    }
+  }
+
+  function clearTurnPendingMaps(turn: ActiveTurnState): void {
+    for (const aprId of turn.pendingApprovals) {
+      approvalToSessionId.delete(aprId)
+    }
+    for (const qId of turn.pendingQuestions) {
+      questionToSessionId.delete(qId)
+    }
+    turn.pendingApprovals.clear()
+    turn.pendingQuestions.clear()
+  }
+
+  async function runHostSendTurn(
+    session: ActiveDeepSeekSession,
+    turn: ActiveTurnState,
+    payload: {
+      readonly text: string
+      readonly attachments: CodexhostTurnAttachmentInput[]
+      readonly modelId: string | null
+      readonly reasoningEffort: string | null
+      readonly wirePermission: CodexhostDeepSeekPermissionMode
+      readonly signal?: AbortSignal
+      readonly timeoutMs?: number
+    },
+  ): Promise<void> {
+    try {
+      const sendResult = await deps.codexhostHost.send({
+        sessionId: session.nativeSessionId,
+        text: payload.text,
+        ...(payload.attachments.length > 0 ? { attachments: payload.attachments } : {}),
+        ...(payload.modelId ? { model: payload.modelId } : {}),
+        ...(payload.reasoningEffort ? { thinkingOptionId: payload.reasoningEffort } : {}),
+        permissionMode: payload.wirePermission,
+        ...(payload.timeoutMs !== undefined ? { timeoutMs: payload.timeoutMs } : {}),
+        ...(payload.signal ? { signal: payload.signal } : {}),
+      })
+
+      turn.settled = true
+      clearTurnPendingMaps(turn)
+      if (session.activeTurn === turn) {
+        session.activeTurn = null
+      }
+      if (session.closing || session.disconnected || turn.stopped) return
+
+      const upstreamErr = session.gateway.getLastUpstreamError()
+      if (sendResult.outcome === 'failed' || upstreamErr) {
+        emitEvent({
+          type: 'turn-failed',
+          nativeSessionId: session.nativeSessionId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          error: toNormalizedError(new Error(upstreamErr?.message || 'Upstream response failed'), upstreamErr),
+        })
+        return
+      }
+
+      const finalUsage =
+        normalizeNativeChatTokenUsage(sendResult.usage)
+        ?? normalizeNativeChatTokenUsage(session.gateway.getLastObservedUsage())
+      emitEvent({
+        type: 'turn-completed',
+        nativeSessionId: session.nativeSessionId,
+        turnId: turn.turnId,
+        requestId: turn.requestId,
+        ...(sendResult.text ? { text: sendResult.text } : {}),
+        ...(finalUsage ? { usage: finalUsage } : {}),
+        ...(sendResult.outcome ? { stopReason: sendResult.outcome } : {}),
+      })
+    } catch (error) {
+      turn.settled = true
+      clearTurnPendingMaps(turn)
+      if (session.activeTurn === turn) {
+        session.activeTurn = null
+      }
+      if (session.closing || session.disconnected || turn.stopped) return
+
+      const upstreamErr = session.gateway.getLastUpstreamError()
+      emitEvent({
+        type: 'turn-failed',
+        nativeSessionId: session.nativeSessionId,
+        turnId: turn.turnId,
+        requestId: turn.requestId,
+        error: toNormalizedError(error, upstreamErr),
+      })
     }
   }
 
   async function sendMessage(
     input: NativeChatAdapterSendMessageInput,
   ): Promise<NativeChatAdapterSendMessageResult> {
+    if (input.skillIds && input.skillIds.length > 0) {
+      throw new NativeChatAdapterError('SKILL_UNSUPPORTED', NATIVE_CHAT_CUSTOMER_MESSAGES.SKILL_UNSUPPORTED)
+    }
     const session = sessions.get(input.nativeSessionId)
     if (!session || session.closing || session.disconnected) {
       throw new NativeChatAdapterError('CONVERSATION_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.CONVERSATION_NOT_FOUND)
     }
-    if (session.activeTurn) {
+    if (session.activeTurn && !session.activeTurn.settled) {
       throw new NativeChatAdapterError('TURN_ALREADY_RUNNING', NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING)
     }
-    if (input.signal?.aborted) {
-      throw new NativeChatAdapterError('ABORT_ERR', 'sendMessage aborted')
-    }
-    if (input.permissionMode === 'ask' && !verifiedAskSupported) {
-      throw new NativeChatAdapterError('PERMISSION_MODE_REQUIRED', NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_REQUIRED)
-    }
-
-    const timeoutMs = input.timeoutMs ?? rpcTimeoutMs
-    session.gateway.resetObservedTurnState()
-
-    const applied = await applySessionOptions(session.acpClient, session.acpSessionId, {
-      modelId: input.modelId,
-      reasoningEffort: input.reasoningEffort,
-      permissionMode: input.permissionMode,
-      interactionMode: input.interactionMode,
-      timeoutMs,
-    })
-
-    if (session.closing || session.disconnected || input.signal?.aborted) {
-      return {
-        requestId: input.requestId,
-        nativeSessionId: session.nativeSessionId,
-        turnId: input.turnId?.trim() || `turn-${randomUUID()}`,
-        accepted: false,
-      }
+    const wirePermission = mapChatPermissionToDeepSeek(input.permissionMode)
+    if (!wirePermission) {
+      throw new NativeChatAdapterError(
+        'PERMISSION_MODE_UNSUPPORTED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
+      )
     }
 
-    session.modelId = applied.modelId
-    session.reasoningEffort = applied.reasoningEffort
-    session.interactionMode = applied.interactionMode
-    const effectivePermissionMode = applied.observedPermissionMode ?? input.permissionMode
-    session.permissionMode = effectivePermissionMode
+    const nextModelId = input.modelId !== undefined ? input.modelId : session.modelId
+    const nextEffort = input.reasoningEffort !== undefined ? input.reasoningEffort : session.reasoningEffort
+    session.modelId = nextModelId
+    session.reasoningEffort = nextEffort
+    session.permissionMode = input.permissionMode
 
+    const stagedAttachments = await stageTurnAttachments(session, input.attachments)
     const turnId = input.turnId?.trim() || `turn-${randomUUID()}`
     const turnState: ActiveTurnState = {
-      turnId,
       requestId: input.requestId,
+      turnId,
       stopped: false,
       settled: false,
-      toolCalls: new Map(),
-      pendingApprovals: new Map(),
-      promptPromise: Promise.resolve(),
+      startedActionIds: new Set(),
+      pendingApprovals: new Set(),
+      pendingQuestions: new Set(),
     }
+
     session.activeTurn = turnState
+    session.gateway.resetObservedTurnState()
+    session.gateway.setExpectedModel(nextModelId)
 
     emitEvent({
       type: 'turn-started',
       nativeSessionId: session.nativeSessionId,
       turnId,
       requestId: input.requestId,
-      modelId: session.modelId,
-      permissionMode: effectivePermissionMode,
-      interactionMode: session.interactionMode,
+      ...(nextModelId !== undefined ? { modelId: nextModelId } : {}),
+      permissionMode: input.permissionMode,
+      interactionMode: null,
     })
 
-    if (effectivePermissionMode !== input.permissionMode) {
-      turnState.stopped = true
-      turnState.settled = true
-      session.activeTurn = null
-      return {
-        requestId: input.requestId,
-        nativeSessionId: session.nativeSessionId,
-        turnId,
-        accepted: true,
-      }
-    }
-
-    const promptRpcPromise = session.acpClient.prompt({
-      sessionId: session.acpSessionId,
-      prompt: [{ type: 'text', text: input.text }],
-      timeoutMs: null,
+    void runHostSendTurn(session, turnState, {
+      text: input.text,
+      attachments: stagedAttachments,
+      modelId: nextModelId,
+      reasoningEffort: nextEffort,
+      wirePermission,
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     })
-
-    const settledPromise = promptRpcPromise.then(
-      (promptResp) => {
-        turnState.settled = true
-        if (session.activeTurn === turnState) {
-          session.activeTurn = null
-        }
-        if (turnState.stopped || session.closing || session.disconnected) return
-
-        const gatewayUsage = session.gateway.getLastObservedUsage()
-        const acpUsage = extractUsageFromPromptResult(promptResp.usage)
-        const usage = gatewayUsage ?? acpUsage
-        if (usage !== undefined) {
-          emitEvent({
-            type: 'usage',
-            nativeSessionId: session.nativeSessionId,
-            turnId,
-            requestId: input.requestId,
-            usage,
-          })
-        }
-
-        emitEvent({
-          type: 'turn-completed',
-          nativeSessionId: session.nativeSessionId,
-          turnId,
-          requestId: input.requestId,
-          ...(usage !== undefined ? { usage } : {}),
-          ...(promptResp.stopReason ? { stopReason: promptResp.stopReason } : {}),
-        })
-      },
-      (error) => {
-        turnState.settled = true
-        if (session.activeTurn === turnState) {
-          session.activeTurn = null
-        }
-        if (turnState.stopped || session.closing || session.disconnected) return
-
-        const upstreamErr = session.gateway.getLastUpstreamError()
-        const adapterError = toAdapterError(error, upstreamErr)
-        const normalizedError = mapErrorToNativeChatError(adapterError, { redact: sanitizeText })
-        emitEvent({
-          type: 'turn-failed',
-          nativeSessionId: session.nativeSessionId,
-          turnId,
-          requestId: input.requestId,
-          error: normalizedError,
-        })
-      },
-    )
-
-    ;(turnState as { promptPromise: Promise<void> }).promptPromise = settledPromise
 
     return {
       requestId: input.requestId,
@@ -1447,193 +1018,157 @@ export function createDeepSeekNativeChatAdapter(
         stopped: false,
       }
     }
-
     const turn = session.activeTurn
-    const stoppedTurnId = turn?.turnId ?? input.turnId ?? null
-    if (turn) {
-      turn.stopped = true
-      for (const pending of [...turn.pendingApprovals.values()]) {
-        void session.acpClient.replyPermissionRequest(pending.rpcId, {
-          outcome: 'cancelled',
-        }).catch(() => undefined)
-      }
-      turn.pendingApprovals.clear()
-    }
-
     session.gateway.abortActiveRequests()
-    await session.acpClient.cancel({ sessionId: session.acpSessionId }).catch(() => undefined)
-
-    if (!turn || turn.settled) {
-      if (session.activeTurn === turn) session.activeTurn = null
+    if (!turn) {
       return {
         nativeSessionId: session.nativeSessionId,
-        stoppedTurnId,
+        stoppedTurnId: input.turnId ?? null,
         abortedUpstream: true,
         stopped: true,
       }
     }
-
-    const waitMs = (input.timeoutMs ?? stopTimeoutMs) + 250
-    const settledBeforeTimeout = await Promise.race([
-      turn.promptPromise.then(() => true),
-      new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), waitMs)
-        timer.unref?.()
-      }),
-    ])
-
-    if (!settledBeforeTimeout) {
+    turn.stopped = true
+    clearTurnPendingMaps(turn)
+    try {
+      await deps.codexhostHost.stop(session.nativeSessionId, input.timeoutMs ?? stopTimeoutMs)
       return {
         nativeSessionId: session.nativeSessionId,
-        stoppedTurnId,
-        abortedUpstream: false,
-        stopped: false,
+        stoppedTurnId: turn.turnId,
+        abortedUpstream: true,
+        stopped: true,
       }
-    }
-
-    if (session.activeTurn === turn) session.activeTurn = null
-    return {
-      nativeSessionId: session.nativeSessionId,
-      stoppedTurnId,
-      abortedUpstream: true,
-      stopped: true,
+    } catch (error) {
+      throw toAdapterError(error)
     }
   }
 
   async function respondApproval(
     input: NativeChatRespondApprovalInput,
   ): Promise<NativeChatRespondApprovalResult> {
-    if (input.decision !== 'allow-once' && input.decision !== 'deny') {
-      throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', NATIVE_CHAT_GUARD_MESSAGES.allowAlwaysUnsupported)
-    }
-
-    const session = sessions.get(input.nativeSessionId)
-    if (!session || session.closing || session.disconnected || !session.activeTurn) {
+    const sessionId = approvalToSessionId.get(input.approvalId) ?? input.nativeSessionId
+    const session = sessions.get(sessionId)
+    if (!session || session.closing) {
       throw new NativeChatAdapterError(
         'INTERACTIVE_REQUEST_EXPIRED',
         NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
       )
     }
-
-    const pending = session.activeTurn.pendingApprovals.get(input.approvalId)
-    if (!pending) {
-      throw new NativeChatAdapterError(
-        'INTERACTIVE_REQUEST_EXPIRED',
-        NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
-      )
-    }
-
-    if (input.decision === 'allow-once') {
-      if (!pending.allowOnceOption) {
-        throw new NativeChatAdapterError(
-          'PERMISSION_MODE_UNSUPPORTED',
-          NATIVE_CHAT_GUARD_MESSAGES.disallowedApprovalDecision,
-        )
-      }
-      session.activeTurn.pendingApprovals.delete(input.approvalId)
-      await session.acpClient.replyPermissionRequest(pending.rpcId, {
-        outcome: 'selected',
-        optionId: pending.allowOnceOption.optionId,
-      })
-      return {
-        approvalId: input.approvalId,
-        decision: 'allow-once',
-        accepted: true,
-      }
-    }
-
-    session.activeTurn.pendingApprovals.delete(input.approvalId)
-    await session.acpClient.replyPermissionRequest(
-      pending.rpcId,
-      pending.rejectOnceOption
-        ? { outcome: 'selected', optionId: pending.rejectOnceOption.optionId }
-        : { outcome: 'cancelled' },
-    )
+    const decision = input.decision === 'allow-once' ? 'allow' : 'deny'
+    await deps.codexhostHost.respondApproval({
+      approvalId: input.approvalId,
+      decision,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
+    approvalToSessionId.delete(input.approvalId)
+    session.activeTurn?.pendingApprovals.delete(input.approvalId)
     return {
       approvalId: input.approvalId,
-      decision: 'deny',
+      decision: input.decision,
       accepted: true,
     }
   }
 
-  async function closeSingleSession(
-    session: ActiveDeepSeekSession,
-    graceMs: number,
-  ): Promise<boolean> {
-    session.closing = true
-    if (session.activeTurn) {
-      session.activeTurn.stopped = true
-      for (const pending of [...session.activeTurn.pendingApprovals.values()]) {
-        void session.acpClient.replyPermissionRequest(pending.rpcId, {
-          outcome: 'cancelled',
-        }).catch(() => undefined)
+  async function respondQuestion(
+    input: NativeChatRespondQuestionInput,
+  ): Promise<NativeChatRespondQuestionResult> {
+    const sessionId = questionToSessionId.get(input.questionId) ?? input.nativeSessionId
+    const session = sessions.get(sessionId)
+    if (!session || session.closing) {
+      throw new NativeChatAdapterError(
+        'INTERACTIVE_REQUEST_EXPIRED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
+      )
+    }
+
+    const mergedAnswers: Record<string, string[]> = {}
+    if (input.answers) {
+      for (const [qId, selected] of Object.entries(input.answers)) {
+        if (Array.isArray(selected) && selected.length > 0) {
+          mergedAnswers[qId] = [...selected]
+        }
       }
-      session.activeTurn.pendingApprovals.clear()
     }
-    await session.gateway.close().catch(() => undefined)
-    const exited = await session.acpClient.close(graceMs).catch(() => false)
-    if (!exited) {
-      return false
+    if (input.freeTextAnswers) {
+      for (const [qId, freeText] of Object.entries(input.freeTextAnswers)) {
+        const trimmed = typeof freeText === 'string' ? freeText.trim() : ''
+        if (!trimmed) continue
+        const existing = mergedAnswers[qId] ?? []
+        mergedAnswers[qId] = [...existing, trimmed]
+      }
     }
-    await session.patchHandle.cleanup().catch(() => undefined)
-    if (sessions.get(session.nativeSessionId) === session) {
-      sessions.delete(session.nativeSessionId)
+    const hasAnyAnswer = Object.keys(mergedAnswers).length > 0
+    const isUnanswered = input.unanswered === true || !hasAnyAnswer
+
+    await deps.codexhostHost.respondQuestion({
+      questionId: input.questionId,
+      answers: isUnanswered ? {} : mergedAnswers,
+      cancelled: isUnanswered,
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
+    questionToSessionId.delete(input.questionId)
+    session.activeTurn?.pendingQuestions.delete(input.questionId)
+    return {
+      questionId: input.questionId,
+      accepted: true,
+      unanswered: isUnanswered,
     }
-    return true
   }
 
-  async function forceTerminateSingleSession(session: ActiveDeepSeekSession): Promise<void> {
+  async function cleanupSession(session: ActiveDeepSeekSession, timeoutMs: number): Promise<boolean> {
     session.closing = true
     if (session.activeTurn) {
       session.activeTurn.stopped = true
-      session.activeTurn.pendingApprovals.clear()
+      clearTurnPendingMaps(session.activeTurn)
+      session.activeTurn = null
     }
-    await Promise.allSettled([
-      session.gateway.close(),
-      session.acpClient.forceKill(),
-    ])
-    await session.patchHandle.cleanup().catch(() => undefined)
-    if (sessions.get(session.nativeSessionId) === session) {
-      sessions.delete(session.nativeSessionId)
+    session.gateway.abortActiveRequests()
+    let closedCleanly = true
+    try {
+      const res = await deps.codexhostHost.close(session.nativeSessionId, timeoutMs)
+      closedCleanly = res.closed !== false
+    } catch {
+      closedCleanly = false
     }
+    await session.gateway.close().catch(() => undefined)
+    await fs.promises.rm(session.allowedAttachmentDir, { recursive: true, force: true }).catch(() => undefined)
+    sessions.delete(session.nativeSessionId)
+    return closedCleanly
   }
 
   async function close(options?: NativeChatCloseOptions): Promise<NativeChatCloseResult> {
-    const graceMs = options?.timeoutMs
-      ? Math.max(20, Math.min(closeGraceMs, Math.floor(options.timeoutMs * 0.6)))
-      : closeGraceMs
-
+    const timeoutMs = options?.timeoutMs ?? closeTimeoutMs
     if (options?.nativeSessionId) {
       const target = sessions.get(options.nativeSessionId)
       if (!target) {
         return { closed: true, forced: false, timedOut: false }
       }
-      const closedCleanly = await closeSingleSession(target, graceMs)
-      return { closed: closedCleanly, forced: false, timedOut: false }
+      const ok = await cleanupSession(target, timeoutMs)
+      return { closed: ok, forced: false, timedOut: !ok }
     }
 
     const targets = [...sessions.values()]
-    if (targets.length === 0) {
-      return { closed: true, forced: false, timedOut: false }
-    }
-    const results = await Promise.all(targets.map((s) => closeSingleSession(s, graceMs)))
-    return {
-      closed: results.every(Boolean),
-      forced: false,
-      timedOut: false,
-    }
+    const results = await Promise.all(targets.map((s) => cleanupSession(s, timeoutMs)))
+    unsubscribeHost()
+    const allClosed = results.every(Boolean)
+    return { closed: allClosed, forced: false, timedOut: !allClosed }
   }
 
   async function forceTerminate(options?: NativeChatCloseOptions): Promise<void> {
+    const timeoutMs = options?.timeoutMs ?? closeTimeoutMs
     if (options?.nativeSessionId) {
       const target = sessions.get(options.nativeSessionId)
       if (target) {
-        await forceTerminateSingleSession(target)
+        await cleanupSession(target, Math.min(timeoutMs, 1_500))
       }
       return
     }
     const targets = [...sessions.values()]
-    await Promise.all(targets.map((s) => forceTerminateSingleSession(s)))
+    await Promise.allSettled(targets.map((s) => cleanupSession(s, Math.min(timeoutMs, 1_500))))
+    unsubscribeHost()
+    await deps.codexhostHost.quiesce().catch(() => undefined)
   }
 
   function subscribe(listener: (event: NativeChatAdapterEvent) => void): UiUnsubscribe {
@@ -1650,6 +1185,7 @@ export function createDeepSeekNativeChatAdapter(
     sendMessage,
     stopTurn,
     respondApproval,
+    respondQuestion,
     close,
     forceTerminate,
     subscribe,

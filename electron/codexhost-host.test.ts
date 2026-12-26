@@ -1353,4 +1353,236 @@ describe('codexhost-host', () => {
       }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(userBash).toLowerCase())
     }
   })
+
+  it('sanitizes reasoning channel, callId, questionRequest/respondQuestion, usage without zero-fill, and enforces allowedAttachmentDir containment (2681)', async () => {
+    const appRoot = makeTempDir('codexhost-2681-app-')
+    const stateDir = makeTempDir('codexhost-2681-state-')
+    const workDir = makeTempDir('codexhost-2681-ws-')
+    const attachDir = makeTempDir('codexhost-2681-att-')
+    const outsideDir = makeTempDir('codexhost-2681-out-')
+    fs.mkdirSync(path.join(appRoot, 'dist-codexhost'), { recursive: true })
+    fs.writeFileSync(path.join(appRoot, 'dist-codexhost', 'worker.cjs'), '// stub\n', 'utf8')
+    const validImg = path.join(attachDir, 'shot.png')
+    const escapedFile = path.join(outsideDir, 'secret.txt')
+    fs.writeFileSync(validImg, 'png-bytes', 'utf8')
+    fs.writeFileSync(escapedFile, 'nope', 'utf8')
+
+    const fakeClaude = path.join(appRoot, 'fake-claude.exe')
+    fs.writeFileSync(fakeClaude, 'stub', 'utf8')
+
+    const events: CodexhostHostEvent[] = []
+    let currentChild: MockUtilityChild | null = null
+
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      resolveClaudeCommand: async () => ({
+        executable: fakeClaude,
+        argv: [],
+      }),
+      forkWorker: () => {
+        const child = new MockUtilityChild(52681)
+        currentChild = child
+        const originalPost = child.postMessage.bind(child)
+        child.postMessage = (msg: unknown) => {
+          originalPost(msg)
+          const req = msg as Record<string, unknown>
+          if (req.type === 'open' || req.type === 'resume') {
+            queueMicrotask(() => child.emitWorkerMessage({
+              type: 'done',
+              requestId: req.id,
+              command: req.type,
+              sessionId: req.sessionId,
+              result: {
+                sessionId: req.sessionId,
+                engine: req.engine,
+                profile: req.profile ?? 'default',
+                sessionScope: req.sessionScope,
+                vendorSessionId: 'native-dsh-1',
+                effectiveModel: 'xingmang-gateway/deepseek-chat',
+                effectivePermissionModeId: req.permissionMode,
+              },
+            }))
+          } else if (req.type === 'send') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'textDelta',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                channel: 'reasoning',
+                delta: 'thinking step',
+              })
+              child.emitWorkerMessage({
+                type: 'approvalRequest',
+                approvalId: 'apr-2681',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                toolName: 'edit',
+                callId: 'call-1-sk-secret999',
+                arguments: { file_path: 'a.txt' },
+                summary: 'Edit a.txt',
+                source: 'adapter',
+              })
+              child.emitWorkerMessage({
+                type: 'questionRequest',
+                questionId: 'q-2681',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                title: '选择方案',
+                questions: [
+                  {
+                    id: 'q1',
+                    type: 'choice',
+                    prompt: 'Choose one',
+                    options: [{ value: 'A', label: 'Plan A' }],
+                    multiple: false,
+                    allowOther: false,
+                    optional: false,
+                  },
+                ],
+              })
+              // Invalid/empty usage events must be dropped, never filled with 0
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: {},
+              })
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: { inputTokens: Number.NaN, outputTokens: 5 },
+              })
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: { inputTokens: -1 },
+              })
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: { inputTokens: 120, outputTokens: 45 },
+              })
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'send',
+                sessionId: req.sessionId,
+                result: {
+                  sessionId: req.sessionId,
+                  turnId: 'turn-1',
+                  text: 'done',
+                  usage: { inputTokens: 120, outputTokens: 45 },
+                },
+              })
+            })
+          } else if (req.type === 'respondQuestion') {
+            queueMicrotask(() => child.emitWorkerMessage({
+              type: 'done',
+              requestId: req.id,
+              command: 'respondQuestion',
+              result: { questionId: req.questionId, cancelled: req.cancelled === true },
+            }))
+          } else if (req.type === 'close') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'close',
+                ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+              })
+              if (!req.sessionId) child.emit('exit', 0)
+            })
+          }
+        }
+        queueMicrotask(() => child.emitWorkerMessage({ type: 'ready', pid: child.pid }))
+        return child
+      },
+      platform: 'win32',
+    })
+
+    const unsub = host.subscribe((ev) => { events.push(ev) })
+    try {
+      await expect(host.open({
+        sessionId: 'bad-rel-att',
+        engine: 'claude',
+        cwd: workDir,
+        allowedAttachmentDir: 'relative/attachments',
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+
+      const opened = await host.open({
+        sessionId: 'sess-2681-host',
+        engine: 'claude',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        apiKey: 'sk-secret999',
+        allowedAttachmentDir: attachDir,
+      })
+      expect(opened.vendorSessionId).toBe('native-dsh-1')
+
+      // Escaping attachment rejected on host side before posting worker command
+      await expect(host.send({
+        sessionId: 'sess-2681-host',
+        text: 'escape',
+        attachments: [{ type: 'file', path: escapedFile, mimeType: 'text/plain' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+
+      // Unknown session attachment dir rejected on host side
+      await expect(host.send({
+        sessionId: 'sess-no-dir',
+        text: 'escape',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+
+      const sent = await host.send({
+        sessionId: 'sess-2681-host',
+        text: 'ok',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png', name: 'shot.png' }],
+        model: 'deepseek-chat',
+        thinkingOptionId: 'high',
+        permissionMode: 'workspace-write',
+      })
+      expect(sent.usage).toEqual({ inputTokens: 120, outputTokens: 45 })
+
+      const qRes = await host.respondQuestion({
+        questionId: 'q-2681',
+        answers: { q1: ['A'] },
+      })
+      expect(qRes).toEqual({ questionId: 'q-2681', cancelled: false })
+
+      const deltaEv = events.find((e) => e.type === 'textDelta')
+      expect(deltaEv).toMatchObject({ type: 'textDelta', channel: 'reasoning', delta: 'thinking step' })
+      const apprEv = events.find((e) => e.type === 'approvalRequest')
+      expect(apprEv?.type === 'approvalRequest' && apprEv.callId).toBeTruthy()
+      expect(apprEv?.type === 'approvalRequest' && apprEv.callId?.includes('sk-secret999')).toBe(false)
+      const qEv = events.find((e) => e.type === 'questionRequest')
+      expect(qEv).toMatchObject({ type: 'questionRequest', questionId: 'q-2681', title: '选择方案' })
+      const usageEvents = events.filter((e) => e.type === 'usage')
+      expect(usageEvents).toHaveLength(1)
+      expect(usageEvents[0]).toMatchObject({ type: 'usage', usage: { inputTokens: 120, outputTokens: 45 } })
+
+      await host.close('sess-2681-host')
+      // Closing removes session attachment dir mapping
+      await expect(host.send({
+        sessionId: 'sess-2681-host',
+        text: 'after-close',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+    } finally {
+      unsub()
+      await host.dispose().catch(() => undefined)
+      void currentChild
+    }
+  })
 })

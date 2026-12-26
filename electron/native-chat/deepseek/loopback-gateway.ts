@@ -8,6 +8,11 @@ import {
 } from '../../bounded-response'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
+import {
+  DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
+  DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
+  createLoopbackRequestTimeout,
+} from '../loopback-timeout'
 import { normalizeNativeChatTokenUsage } from '../options'
 import type { NativeChatTokenUsage } from '../types'
 
@@ -16,7 +21,6 @@ const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_JSON_INSPECT_BYTES = 2 * 1024 * 1024
-const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 
 const ALLOWED_POST_PATHS = new Set(['/v1/chat/completions', '/chat/completions'])
 const ALLOWED_GET_PATHS = new Set(['/v1/models', '/models'])
@@ -53,10 +57,13 @@ export interface DeepSeekLoopbackUpstreamError {
 export interface DeepSeekLoopbackGatewayOptions {
   readonly resolveUpstream: () => Promise<DeepSeekLoopbackUpstreamTarget>
   readonly allowedModels?: readonly string[]
+  readonly getExpectedModel?: () => string | null | undefined
   readonly allowLoopbackUpstream?: boolean
   readonly maxRequestBytes?: number
   readonly maxResponseBytes?: number
   readonly maxErrorBodyBytes?: number
+  readonly connectTimeoutMs?: number
+  readonly idleTimeoutMs?: number
   readonly requestTimeoutMs?: number
   readonly fetchImpl?: typeof fetch
 }
@@ -65,6 +72,7 @@ export interface DeepSeekLoopbackGateway {
   readonly port: number
   readonly baseUrl: string
   readonly token: string
+  setExpectedModel(modelId: string | null): void
   getLastObservedUsage(): NativeChatTokenUsage | undefined
   getLastUpstreamError(): DeepSeekLoopbackUpstreamError | undefined
   resetObservedTurnState(): void
@@ -320,10 +328,14 @@ export async function startDeepSeekLoopbackGateway(
   const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
   const maxErrorBodyBytes = options.maxErrorBodyBytes ?? DEFAULT_MAX_ERROR_BODY_BYTES
-  const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+  const connectTimeoutMs =
+    options.connectTimeoutMs ?? options.requestTimeoutMs ?? DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
+  const idleTimeoutMs =
+    options.idleTimeoutMs ?? options.requestTimeoutMs ?? DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
   const allowedModels = [...(options.allowedModels ?? [])]
 
   let closed = false
+  let expectedModel: string | null = null
   let requestCounter = 0
   let activeRequestSeq = 0
   let lastObservedUsage: NativeChatTokenUsage | undefined
@@ -396,12 +408,34 @@ export async function startDeepSeekLoopbackGateway(
       return
     }
 
+    const expected = expectedModel ?? (options.getExpectedModel?.()?.trim() || null)
+    if (expected || allowedModels.length > 0) {
+      const requestedModel = typeof parsedBody.model === 'string' ? parsedBody.model.trim() : ''
+      if (!requestedModel) {
+        writeJsonResponse(res, 400, {
+          error: { message: 'Request body must include a valid model', type: 'invalid_request_error' },
+        })
+        return
+      }
+      if (expected && requestedModel !== expected) {
+        writeJsonResponse(res, 400, {
+          error: { message: 'Requested model does not match expected session model', type: 'invalid_request_error' },
+        })
+        return
+      }
+      if (allowedModels.length > 0 && !allowedModels.includes(requestedModel)) {
+        writeJsonResponse(res, 400, {
+          error: { message: 'Requested model is not allowed', type: 'invalid_request_error' },
+        })
+        return
+      }
+    }
+
     const reqSeq = ++requestCounter
     activeRequestSeq = reqSeq
     lastObservedUsage = undefined
     lastUpstreamError = undefined
 
-    let timedOut = false
     let recordedThisRequestError = false
 
     const setUsageForRequest = (usage: NativeChatTokenUsage) => {
@@ -418,11 +452,11 @@ export async function startDeepSeekLoopbackGateway(
 
     const controller = new AbortController()
     activeRequests.set(controller, res)
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true
-      controller.abort(new Error('Upstream request timed out'))
-    }, requestTimeoutMs)
-    timeoutTimer.unref?.()
+    const timeout = createLoopbackRequestTimeout({
+      connectTimeoutMs,
+      idleTimeoutMs,
+      parentSignal: controller.signal,
+    })
 
     const onResponseClose = () => {
       if (!res.writableEnded) {
@@ -434,7 +468,7 @@ export async function startDeepSeekLoopbackGateway(
     let targetApiKey: string | undefined
     try {
       const target = await options.resolveUpstream()
-      controller.signal.throwIfAborted()
+      timeout.signal.throwIfAborted()
       if (closed) {
         writeJsonResponse(res, 503, { error: { message: 'Gateway closed', type: 'service_unavailable' } })
         return
@@ -470,8 +504,9 @@ export async function startDeepSeekLoopbackGateway(
         headers: outboundHeaders,
         body: bodyRead.text,
         redirect: 'manual',
-        signal: controller.signal,
+        signal: timeout.signal,
       })
+      timeout.onHeadersReceived()
 
       if ((upstreamResponse.status >= 300 && upstreamResponse.status < 400) || upstreamResponse.type === 'opaqueredirect') {
         discardResponseBody(upstreamResponse.body)
@@ -491,7 +526,7 @@ export async function startDeepSeekLoopbackGateway(
           upstreamResponse,
           maxErrorBodyBytes,
           'DeepSeek 回环网关上游错误',
-          { guard: { signal: controller.signal } },
+          { guard: { signal: timeout.signal } },
         ).catch(() => '')
         const recorded = buildUpstreamErrorRecord(upstreamResponse.status, errText, targetApiKey)
         setErrorForRequest(recorded)
@@ -540,6 +575,7 @@ export async function startDeepSeekLoopbackGateway(
         maxResponseBytes,
         'DeepSeek 回环网关上游流',
         async (chunk) => {
+          timeout.onChunk()
           if (isSse && sseDecoder) {
             let remaining = sseDecoder.write(chunk)
             if (sseLineOverflow) {
@@ -576,9 +612,9 @@ export async function startDeepSeekLoopbackGateway(
             }
           }
 
-          await writeChunkWithBackpressure(res, chunk, controller.signal)
+          await writeChunkWithBackpressure(res, chunk, timeout.signal)
         },
-        { guard: { signal: controller.signal } },
+        { guard: { signal: timeout.signal } },
       )
 
       if (isSse && sseDecoder) {
@@ -602,8 +638,9 @@ export async function startDeepSeekLoopbackGateway(
         res.end()
       }
     } catch (error) {
-      if (!(controller.signal.aborted && !timedOut) && !recordedThisRequestError) {
-        if (timedOut) {
+      const isTimedOut = timeout.isTimedOut()
+      if (!(timeout.signal.aborted && !isTimedOut) && !recordedThisRequestError) {
+        if (isTimedOut) {
           setErrorForRequest({
             statusCode: 408,
             code: 'NETWORK_ERROR',
@@ -636,7 +673,7 @@ export async function startDeepSeekLoopbackGateway(
         res.destroy()
       }
     } finally {
-      clearTimeout(timeoutTimer)
+      timeout.dispose()
       res.removeListener('close', onResponseClose)
       activeRequests.delete(controller)
     }
@@ -733,10 +770,15 @@ export async function startDeepSeekLoopbackGateway(
     })
   }
 
+  function setExpectedModel(modelId: string | null): void {
+    expectedModel = typeof modelId === 'string' && modelId.trim() ? modelId.trim() : null
+  }
+
   return {
     port,
     baseUrl: `http://127.0.0.1:${String(port)}/v1`,
     token,
+    setExpectedModel,
     getLastObservedUsage: () => lastObservedUsage,
     getLastUpstreamError: () => lastUpstreamError,
     resetObservedTurnState: () => {

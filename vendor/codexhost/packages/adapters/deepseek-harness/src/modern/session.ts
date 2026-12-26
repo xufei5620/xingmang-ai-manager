@@ -4,7 +4,15 @@ import {
   parseModernTokenUsage,
 } from "./usage.js";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
+
+const MAX_ATTACHMENT_READ_BYTES = 32 * 1024 * 1024;
+
+type ModernPromptContentPart =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly mediaType: string; readonly data: string; readonly name?: string }
+  | { readonly type: "file"; readonly receiptId: string };
 
 function sanitizeSessionTitle(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -82,6 +90,7 @@ import {
   type HarnessThinkingOptionId,
   type HostInteractionId,
   type HostTurnId,
+  type JsonValue,
   type NativeSessionRef,
 } from "@codexhost/shared-contracts";
 
@@ -167,6 +176,7 @@ import {
   unsupportedError,
 } from "./session-errors.js";
 import { MODERN_STEER_CONFIRMATION_TIMEOUT_MS, ModernSteerCoordinator } from "./steer.js";
+import { ModernRemoteConnectionError } from "./remote-connection.js";
 import { redactModernCredential } from "./wire.js";
 
 export { MODERN_STEER_CONFIRMATION_TIMEOUT_MS };
@@ -328,6 +338,11 @@ interface ActiveInteraction {
    * `null` when the interaction closes first.
    */
   heldAnswer?: (outcome: TimedQuestionOutcome | null) => void;
+  readonly questionApprovalIntent?: {
+    readonly questionId: string;
+    readonly approveLabel: string;
+    readonly rejectLabel: string;
+  };
 }
 
 interface ActiveCommand {
@@ -345,8 +360,16 @@ interface CommandAdmission {
   cancellationRequested: boolean;
 }
 
-export interface ModernHarnessSessionOptions {
-  readonly remote: ModernJournalRemote & ModernConfigurationRemote;
+  export interface ModernHarnessSessionOptions {
+  readonly remote: ModernJournalRemote &
+    ModernConfigurationRemote & {
+      readonly uploadFileBinary?: (
+        sessionId: string,
+        bytes: Uint8Array,
+        name?: string,
+        signal?: AbortSignal,
+      ) => Promise<string>;
+    };
   readonly journal: ModernJournal;
   readonly control: ModernSessionControl;
   readonly modelCatalog: ModernModelCatalogSnapshot;
@@ -394,7 +417,7 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
   readonly outputs: AsyncIterable<HarnessOutput>;
   readonly commands: HarnessCommandCapability;
 
-  readonly #remote: ModernJournalRemote & ModernConfigurationRemote;
+  readonly #remote: ModernHarnessSessionOptions["remote"];
   #journal: ModernJournal;
   readonly #profile: DeepSeekModernProfile;
   readonly #control: ModernSessionControl;
@@ -873,6 +896,15 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
         await pending.delivery.respond(
           command.response.actionId === "allow-once" ? "allowed-once" : "rejected",
         );
+      } else if (pending.questionApprovalIntent) {
+        if (command.response.type !== "approval") throw new Error("unreachable response type");
+        const selectedLabel =
+          command.response.actionId === "allow-once"
+            ? pending.questionApprovalIntent.approveLabel
+            : pending.questionApprovalIntent.rejectLabel;
+        await pending.delivery.respond({
+          answers: [{ id: pending.questionApprovalIntent.questionId, selected: [selectedLabel] }],
+        });
       } else {
         if (command.response.type !== "question") throw new Error("unreachable response type");
         if (command.response.cancelled) await pending.delivery.reject();
@@ -1125,22 +1157,67 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
       );
     }
     let interaction: HostInteraction;
+    let questionApprovalIntent: ActiveInteraction["questionApprovalIntent"];
     if (delivery.type === "approval") {
+      const callId = delivery.request.callId;
+      const toolArgs = callId ? resolveApprovalToolArguments(active, callId) : undefined;
+      const detailSummary = summarizeApprovalArguments(toolArgs);
+      const baseDesc = callId
+        ? `${delivery.request.toolName} (${callId})`
+        : delivery.request.toolName;
+      const description = detailSummary
+        ? `${delivery.request.toolName}: ${detailSummary}`
+        : baseDesc;
+      const title =
+        delivery.request.displayReason?.zh ??
+        delivery.request.displayReason?.en ??
+        delivery.request.reason ??
+        (detailSummary
+          ? `Allow ${delivery.request.toolName}: ${detailSummary}`
+          : `Allow ${delivery.request.toolName}?`);
       interaction = {
         type: "approval",
         interactionId,
         turnId: active.turnId,
-        title:
-          delivery.request.displayReason?.en ??
-          delivery.request.reason ??
-          `Allow ${delivery.request.toolName}?`,
-        description: delivery.request.callId
-          ? `${delivery.request.toolName} (${delivery.request.callId})`
-          : delivery.request.toolName,
+        title,
+        description,
+        toolName: delivery.request.toolName,
+        ...(callId ? { callId } : {}),
+        ...(toolArgs !== undefined ? { arguments: toolArgs } : {}),
         subject: { type: "nativeAction" },
         actions: [
           { id: "allow-once", label: "Allow once", effect: "allowOnce" },
           { id: "reject", label: "Reject", effect: "deny" },
+        ],
+      };
+    } else if (
+      delivery.request.questions.length === 1 &&
+      delivery.request.questions[0]?.intent?.kind === "approval"
+    ) {
+      const first = delivery.request.questions[0];
+      const intent = first.intent;
+      if (!intent || intent.kind !== "approval") {
+        throw new ModernEventGatewayError(
+          "protocolError",
+          "DeepSeek Harness Question approval intent missing",
+        );
+      }
+      questionApprovalIntent = {
+        questionId: first.id,
+        approveLabel: intent.approve,
+        rejectLabel: intent.reject,
+      };
+      interaction = {
+        type: "approval",
+        interactionId,
+        turnId: active.turnId,
+        title: first.question,
+        description: first.detail ?? first.question,
+        toolName: first.header ?? "permission",
+        subject: { type: "nativeAction" },
+        actions: [
+          { id: "allow-once", label: intent.approve, effect: "allowOnce" },
+          { id: "reject", label: intent.reject, effect: "deny" },
         ],
       };
     } else {
@@ -1187,7 +1264,12 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
     }
     this.#queuedDeliveries.delete(delivery.eventId);
     this.#usedInteractionIds.add(interactionId);
-    this.#interactions.set(interactionId, { delivery, interaction, responding: false });
+    this.#interactions.set(interactionId, {
+      delivery,
+      interaction,
+      responding: false,
+      ...(questionApprovalIntent ? { questionApprovalIntent } : {}),
+    });
     this.#interactionByEventId.set(delivery.eventId, interactionId);
     active.interactions.add(interactionId);
     this.#channel.emit({ kind: "interaction", interaction });
@@ -1412,17 +1494,17 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
   }
 
   async #start(command: TurnStartCommand): Promise<HarnessResult<TurnStartAccepted>> {
-    if (
-      !Array.isArray(command.input) ||
-      command.input.length === 0 ||
-      command.input.some((part) => part.type !== "text" || typeof part.text !== "string") ||
-      !command.input.some(({ text }) => text.trim().length > 0)
-    ) {
+    const validInputs =
+      Array.isArray(command.input) &&
+      command.input.every((part) => part.type === "text" && typeof part.text === "string");
+    const hasTextInput = validInputs && command.input.some(({ text }) => text.trim().length > 0);
+    const hasAttachments = Array.isArray(command.attachments) && command.attachments.length > 0;
+    if (!validInputs || (!hasTextInput && !hasAttachments)) {
       return {
         ok: false,
         error: {
           code: "invalidRequest",
-          message: "DeepSeek Harness Turn input must contain text",
+          message: "DeepSeek Harness Turn input must contain text or attachments",
           retryable: false,
         },
       };
@@ -1465,6 +1547,31 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
       };
     }
     const abort = new AbortController();
+    this.#operationControllers.add(abort);
+    let contentParts: ModernPromptContentPart[];
+    try {
+      contentParts = await this.#buildPromptContentParts(command, abort.signal);
+    } catch (error) {
+      this.#operationControllers.delete(abort);
+      if (error instanceof ModernRemoteConnectionError) {
+        return {
+          ok: false,
+          error: {
+            code: error.code === "authenticationRequired" ? "authenticationRequired" : "unavailable",
+            message: error.message,
+            retryable: false,
+          },
+        };
+      }
+      return {
+        ok: false,
+        error: {
+          code: "invalidRequest",
+          message: error instanceof Error ? error.message : String(error),
+          retryable: false,
+        },
+      };
+    }
     const pending: PendingPrompt = {
       command,
       requestId,
@@ -1478,7 +1585,6 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
       correlationTimer: undefined,
     };
     this.#pendingByRequestId.set(requestId, pending);
-    this.#operationControllers.add(abort);
     try {
       const response = await callAbortable(
         this.#remote.call<unknown>(
@@ -1488,7 +1594,7 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
               requestId,
               sessionId: this.#sessionId,
               mode: "queue",
-              content: command.input.map(({ text }) => ({ type: "text", text })),
+              content: contentParts,
             },
           },
           abort.signal,
@@ -1549,6 +1655,57 @@ export class ModernHarnessSession implements HarnessSession, ModernEventSink {
     } finally {
       this.#operationControllers.delete(abort);
     }
+  }
+
+  async #buildPromptContentParts(
+    command: TurnStartCommand,
+    signal: AbortSignal,
+  ): Promise<ModernPromptContentPart[]> {
+    const parts: ModernPromptContentPart[] = command.input
+      .filter(({ text }) => text.length > 0)
+      .map(({ text }) => ({ type: "text", text }));
+    for (const attachment of command.attachments ?? []) {
+      if (signal.aborted) {
+        throw new ModernRemoteConnectionError("cancelled", "DeepSeek Harness prompt was cancelled");
+      }
+      if (attachment.type === "text") {
+        if (attachment.text.length > 0) {
+          parts.push({ type: "text", text: attachment.text });
+        }
+        continue;
+      }
+      if (attachment.type === "image") {
+        const bytes = await readFile(attachment.path);
+        if (bytes.byteLength === 0 || bytes.byteLength > MAX_ATTACHMENT_READ_BYTES) {
+          throw new Error("DeepSeek Harness image attachment byte size is out of bounds");
+        }
+        parts.push({
+          type: "image",
+          mediaType: attachment.mimeType,
+          data: bytes.toString("base64"),
+          ...(attachment.name ? { name: attachment.name } : {}),
+        });
+        continue;
+      }
+      if (!this.#remote.uploadFileBinary) {
+        throw new Error("DeepSeek Harness remote connection does not support file uploads");
+      }
+      const bytes = await readFile(attachment.path);
+      if (bytes.byteLength > MAX_ATTACHMENT_READ_BYTES) {
+        throw new Error("DeepSeek Harness file attachment byte size is out of bounds");
+      }
+      const receiptId = await this.#remote.uploadFileBinary(
+        this.#sessionId,
+        bytes,
+        attachment.name,
+        signal,
+      );
+      parts.push({ type: "file", receiptId });
+    }
+    if (parts.length === 0) {
+      parts.push({ type: "text", text: " " });
+    }
+    return parts;
   }
 
   #acceptPrompt(pending: PendingPrompt): HarnessResult<TurnStartAccepted> {
@@ -3506,6 +3663,36 @@ function safeLimit(value: number, name: string, minimum: number): number {
     throw new TypeError(`${name} must be a safe integer greater than or equal to ${minimum}`);
   }
   return value;
+}
+
+function resolveApprovalToolArguments(
+  active: ActiveHostTurn,
+  callId: string,
+): JsonValue | undefined {
+  const live = active.tools.get(callId);
+  if (live && live.item.type === "toolExecution") {
+    return live.item.arguments;
+  }
+  const advertised = active.advertisedTools.get(callId);
+  if (advertised) {
+    return parseArguments(advertised.arguments);
+  }
+  return undefined;
+}
+
+function summarizeApprovalArguments(args: JsonValue | undefined): string | undefined {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    return trimmed ? trimmed.slice(0, 160) : undefined;
+  }
+  if (!isRecord(args)) return undefined;
+  for (const key of ["file_path", "path", "targetPath", "command", "cmd", "input", "url", "query"]) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim().slice(0, 160);
+    }
+  }
+  return undefined;
 }
 
 function safeTimerDelay(value: number, name: string): number {

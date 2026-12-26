@@ -620,4 +620,127 @@ describe('DeepSeek loopback HTTP gateway', () => {
     await r2.text()
     expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 4, outputTokens: 2 })
   })
+
+  it('rejects missing or mismatched POST body model before touching upstream when expectedModel or allowedModels is set', async () => {
+    let upstreamHits = 0
+    const relay = await startFakeRelay((_req, res) => {
+      upstreamHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ id: 'ok', choices: [], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+    })
+    cleanups.push(() => relay.close())
+
+    const gateway = await startDeepSeekLoopbackGateway({
+      allowLoopbackUpstream: true,
+      allowedModels: ['deepseek-chat', 'deepseek-reasoner'],
+      resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-model-guard' }),
+    })
+    cleanups.push(() => gateway.close())
+    gateway.setExpectedModel('deepseek-reasoner')
+
+    const missingModel = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [] }),
+    })
+    expect(missingModel.status).toBe(400)
+
+    const wrongModel = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [] }),
+    })
+    expect(wrongModel.status).toBe(400)
+    expect(upstreamHits).toBe(0)
+
+    const matched = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-reasoner', messages: [] }),
+    })
+    expect(matched.status).toBe(200)
+    await matched.text()
+    expect(upstreamHits).toBe(1)
+  })
+
+  it('uses two-phase connect + idle timeout so continuous slow chunks outlive connect timeout while idle stalls abort', async () => {
+    let mode: 'slow-stream' | 'idle-stall' | 'connect-stall' = 'slow-stream'
+    const timers: Array<ReturnType<typeof setTimeout>> = []
+    const relay = await startFakeRelay((_req, res) => {
+      if (mode === 'connect-stall') {
+        // Hold response headers until connect timeout aborts
+        const t = setTimeout(() => {
+          if (!res.destroyed && !res.writableEnded) res.end()
+        }, 5_000)
+        timers.push(t)
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (mode === 'slow-stream') {
+        // Total duration ~210ms (> connectTimeoutMs 80ms and > idleTimeoutMs 120ms), each gap ~50ms (< idleTimeoutMs 120ms)
+        let step = 0
+        const sendNext = () => {
+          if (res.destroyed || res.writableEnded) return
+          step += 1
+          if (step <= 4) {
+            res.write(`data: {"choices":[{"delta":{"content":"c${String(step)}"}}]}\n\n`)
+            timers.push(setTimeout(sendNext, 50))
+            return
+          }
+          res.end('data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4}}\ndata: [DONE]\n\n')
+        }
+        timers.push(setTimeout(sendNext, 30))
+        return
+      }
+      // idle-stall: send headers + first chunk, then stall past idleTimeoutMs
+      res.write('data: {"choices":[{"delta":{"content":"part1"}}]}\n\n')
+      timers.push(setTimeout(() => {
+        if (!res.destroyed && !res.writableEnded) res.end()
+      }, 5_000))
+    })
+    cleanups.push(async () => {
+      while (timers.length > 0) clearTimeout(timers.pop()!)
+      await relay.close()
+    })
+
+    const gateway = await startDeepSeekLoopbackGateway({
+      allowLoopbackUpstream: true,
+      connectTimeoutMs: 80,
+      idleTimeoutMs: 120,
+      resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-two-phase-timeout' }),
+    })
+    cleanups.push(() => gateway.close())
+
+    mode = 'slow-stream'
+    const slowRes = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    })
+    expect(slowRes.status).toBe(200)
+    const slowText = await slowRes.text()
+    expect(slowText).toContain('c4')
+    expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 3, outputTokens: 4 })
+
+    mode = 'connect-stall'
+    const connectRes = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    })
+    expect(connectRes.status).toBe(502)
+    expect(gateway.getLastUpstreamError()?.statusCode).toBe(408)
+    expect(gateway.getLastUpstreamError()?.code).toBe('NETWORK_ERROR')
+
+    mode = 'idle-stall'
+    gateway.resetObservedTurnState()
+    const idleRes = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    })
+    await expect(idleRes.text()).rejects.toThrow()
+    expect(gateway.getLastUpstreamError()?.statusCode).toBe(408)
+    expect(gateway.getLastUpstreamError()?.code).toBe('NETWORK_ERROR')
+  })
 })
