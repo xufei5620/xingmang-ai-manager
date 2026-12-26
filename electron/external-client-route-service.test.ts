@@ -107,6 +107,7 @@ describe('external clients follow the route in the main process', () => {
     const fetchAvailableModels = vi.fn(async () => ['test-model'])
     const readCurrentManagedCliKeys = vi.fn(async () => [])
     const externalClientsChanged = vi.fn()
+    const runAccountWork = vi.fn((task: () => Promise<void>) => task())
     const routeTimers: { callback: () => void; delayMs: number }[] = []
     const { context, runtime, service } = createService(fetchAvailableModels, {
       getRelaySiteId: () => session.site,
@@ -114,6 +115,7 @@ describe('external clients follow the route in the main process', () => {
       getExternalClientSessionRevision: () => session.revision,
       relayEndpointRouting: createRelayEndpointRoutingSnapshot({}, () => ({ solov: line })),
       readCurrentManagedCliKeys,
+      runAccountWork,
       onExternalClientsChanged: externalClientsChanged,
       scheduleToolRoute: (callback, delayMs) => {
         const timer = { callback, delayMs }
@@ -136,7 +138,7 @@ describe('external clients follow the route in the main process', () => {
       url === 'https://xm.solov.cc/v1' && belongs?.('sk-test') ? { apiKey: 'sk-test', model: 'test-model' } : null)
     const write = vi.spyOn(externalToolConfig, 'followExternalToolRoute').mockResolvedValue({ path: '', files: [], backups: [], supportsRelay: true })
     const follow = () => service.followExternalClientRoutesNow(() => session.current)
-    return { service, runtime, session, line, workbuddy, fetchAvailableModels, readCurrentManagedCliKeys, follow, recorded,
+    return { service, runtime, session, line, workbuddy, fetchAvailableModels, readCurrentManagedCliKeys, runAccountWork, follow, recorded,
       matches, write, rewrite, externalClientsChanged, routeTimers }
   }
 
@@ -194,6 +196,20 @@ describe('external clients follow the route in the main process', () => {
     callback()
     expect(f.runtime.stillRunning).toHaveBeenCalledTimes(1)
     expect(f.readCurrentManagedCliKeys).not.toHaveBeenCalled()
+  })
+
+  it('checks a client that quit as tracked account work', async () => {
+    const f = headlessFixture()
+    f.workbuddy.running = true
+    await f.follow()
+    f.workbuddy.running = false
+    vi.mocked(f.runtime.stillRunning!).mockResolvedValue(false)
+    f.runAccountWork.mockClear()
+    f.routeTimers.splice(0)[0].callback()
+    await vi.waitFor(() => expect(f.write).toHaveBeenCalledTimes(1))
+    expect(f.runAccountWork).toHaveBeenCalledTimes(1)
+    await f.runAccountWork.mock.results[0].value
+    expect(f.routeTimers).toEqual([])
   })
 
   it('does not start a scan without a current session, a settled route and active client ownership', async () => {

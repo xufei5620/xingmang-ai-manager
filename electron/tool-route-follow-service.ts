@@ -146,7 +146,9 @@ export function createToolRouteFollowService(context: ServiceContext, dependenci
       runtimeLog?.log('warn', 'config', 'route.follow-failed', '工具配置这次没读成，稍后再换线路', { provider, kind: 'tool', reason: credentialFailureReason(error), attempt })
       return 'retry'
     }
-    if (plan.status === 'unlocated') {
+    // 定点改写认不出这种写法，整份合并照样能改：地址已经核对过是本站的线路。
+    const mergeable = mode === 'merge' && plan.status === 'unlocated' && plan.from !== undefined
+    if (plan.status === 'unlocated' && !mergeable) {
       runtimeLog?.log('info', 'config', 'route.unlocated', '工具配置里找不到要改的那一处地址，这次不改', { provider })
     }
     if (reverted) {
@@ -166,7 +168,7 @@ export function createToolRouteFollowService(context: ServiceContext, dependenci
         return 'on-target'
       }
     }
-    if (plan.status !== 'rewrite') return plan.status === 'on-target' ? 'on-target' : 'skipped'
+    if (plan.status !== 'rewrite' && !mergeable) return plan.status === 'on-target' ? 'on-target' : 'skipped'
     // 目标恰好是客户要求保留的手填版本。两种模式都在备份、查型号之前停下，不能当成临时故障反复重试。
     if (configOwnership.read(provider, { ...before, actualBaseUrl: target }, owner) === 'manual') return 'skipped'
     const revision = serviceOptions.getExternalClientSessionRevision?.()
@@ -212,11 +214,12 @@ export function createToolRouteFollowService(context: ServiceContext, dependenci
       await writeToolRouteRecord(provider, (entry) => ({ ...entry, revertIdentity: undefined, originalKept, originalScope }))
       runtimeLog?.log('info', 'config', 'route.followed', '工具配置已换到当前线路', {
         provider, kind: 'tool', mode, reason: request.reason, attempt, readback: true,
-        from: relaySiteEndpointIdForBaseUrl(site.id, provider, plan.from),
+        from: !('from' in plan) || plan.from === undefined ? null : relaySiteEndpointIdForBaseUrl(site.id, provider, plan.from),
         to: relaySiteEndpointIdForBaseUrl(site.id, provider, target),
       })
       return 'rewritten'
     }
+    if (plan.status !== 'rewrite') return 'skipped'
     const pending = await beginToolRouteRecovery({
       configOwnership, provider, providerRoots, owner, before, target, plan, assertCurrent,
       ...(reverted ? { revertIdentity: record.revertIdentity } : {}),
@@ -237,7 +240,8 @@ export function createToolRouteFollowService(context: ServiceContext, dependenci
         return 'skipped'
       }
       pending.assertPending()
-      applyProviderRouteFollow(provider, plan, providerRoots)
+      // 备份、临时文件写好以后到替换之前还隔着几次读写：这期间同一家的登录文件或来源记录变了，也不能写。
+      applyProviderRouteFollow(provider, plan, providerRoots, () => pending.assertPending())
     } catch (error) {
       if (untouchedSince(provider, before)) await putOwnershipBack()
       runtimeLog?.log('warn', 'config', 'route.follow-failed', '工具配置这次没换成线路，稍后再试', { ...detail, reason: credentialFailureReason(error) })

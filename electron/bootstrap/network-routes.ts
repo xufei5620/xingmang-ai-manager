@@ -308,12 +308,16 @@ function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], optio
   let current: FollowTarget | null = null
   let pending: { target: FollowTarget; request: ToolRouteFollowRequest } | null = null
   let running: Promise<void> | null = null
+  let following = false
+  // Codex 对话太大（413）的那一次：客户正等着，排在所有还没开始的检查前面；已经在写的那一轮写完再轮到它。
+  const urgent: { run: () => Promise<void>; drop: () => void }[] = []
 
   function notifyReadyAccount(value: string | null): void {
     try { options.onReadyAccount?.(value, value ? notBefore : undefined) } catch (error) { onFollowError(error) }
   }
 
   function invalidate(): void {
+    for (const entry of urgent.splice(0)) entry.drop()
     if (!current) return
     current = null
     pending = null
@@ -322,7 +326,13 @@ function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], optio
 
   async function drain(): Promise<void> {
     try {
-      while (pending) {
+      while (urgent.length || pending) {
+        const next = urgent.shift()
+        if (next) {
+          await next.run()
+          continue
+        }
+        if (!pending) break
         const { target, request } = pending
         pending = null
         // 保留同一轮的对象身份：A → B → A 也要让第一轮失效，延后重试同样要核对。
@@ -330,6 +340,7 @@ function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], optio
           && readAccountSiteId() === target.siteId && routing.selection(target.siteId) === target.line
         try {
           if (!isCurrent()) continue
+          following = true
           await runAccountWork(async () => {
             if (!isCurrent()) return
             try {
@@ -342,6 +353,8 @@ function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], optio
           })
         } catch (error) {
           onFollowError(error)
+        } finally {
+          following = false
         }
       }
     } finally {
@@ -360,7 +373,7 @@ function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], optio
     }
     if (current?.owner === owner && current.siteId === siteId && current.line === line) {
       // 唤醒和网络恢复即便线路没换也要补查，但同一轮还没跑完就合并。
-      if (running || (request.reason !== 'network' && request.reason !== 'resume')) return
+      if (following || pending || (request.reason !== 'network' && request.reason !== 'resume')) return
     } else {
       const resumed = !current
       current = { owner, siteId, line }
@@ -370,7 +383,31 @@ function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], optio
     running ??= Promise.resolve().then(drain)
   }
 
+  /**
+   * 413 的跟线和提示走同一条队，不跟换线那一轮同时写：以前两边各跑各的，换线那一轮一开始就把 413 那次作废，
+   * 配置已经写好了却说「没换成」。排着的时候换了账号、线路又没定下来，或者正在退出，都当这次没做成。
+   */
+  function runPayload(task: () => Promise<boolean>): Promise<boolean> {
+    if (disposed || !ready || !owner) return Promise.resolve(false)
+    return new Promise<boolean>((resolve, reject) => {
+      urgent.push({
+        drop: () => resolve(false),
+        async run() {
+          try {
+            let done = false
+            await runAccountWork(async () => { done = await task() })
+            resolve(done)
+          } catch (error) {
+            reject(error)
+          }
+        },
+      })
+      running ??= Promise.resolve().then(drain)
+    })
+  }
+
   return {
+    runPayload,
     setReady() {
       ready = true
       enqueue()

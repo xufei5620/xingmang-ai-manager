@@ -97,6 +97,15 @@ export function requireRawConfigText(
   label: string,
   maximumBytes = MAX_NATIVE_CONFIG_BYTES,
 ): string | null {
+  return requireRawConfigBytes(filePath, label, maximumBytes)?.toString('utf8') ?? null
+}
+
+/** 同 requireRawConfigText，交回没解码的字节：要核对文件动没动过的，文字和摘要得出自同一次读取。 */
+export function requireRawConfigBytes(
+  filePath: string,
+  label: string,
+  maximumBytes = MAX_NATIVE_CONFIG_BYTES,
+): Buffer | null {
   let info: fs.Stats
   try {
     info = fs.lstatSync(filePath)
@@ -109,7 +118,7 @@ export function requireRawConfigText(
     throw new Error(`${label} 必须是单链接普通文件，未执行修改`)
   }
   try {
-    return readBoundedUtf8FileSync(filePath, maximumBytes, label)
+    return readBoundedFileSync(filePath, maximumBytes, label)
   } catch (error) {
     throw explainConfigWriteFailure(error, [filePath], path.dirname(filePath), 'read')
   }

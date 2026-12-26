@@ -14,24 +14,17 @@ describe('toolRouteLabel', () => {
     expect(toolRouteLabel(undefined, 'manual')).toBeNull()
   })
 
-  it.each(['unknown', 'changed'] as const)('requires a clear choice for %s when ownership could not be verified', (source) => {
+  it.each(['unknown', 'changed', 'account'] as const)('explains once why a %s config of unverified origin was left on its line', (source) => {
     expect(toolRouteLabel({ relayLine: 'direct', relayRouteState: 'needs-confirmation' }, source)).toEqual({
-      text: '线路2 · 需确认来源',
-      hint: '无法确认配置来源，已保留原配置。如需使用当前账号的线路，请在工具配置中选择「当前账号」。',
-    })
-  })
-
-  it('directs a matching key with unverified ownership to an explicit key choice instead of the checked account item', () => {
-    expect(toolRouteLabel({ relayLine: 'direct', relayRouteState: 'needs-confirmation' }, 'account')).toEqual({
-      text: '线路2 · 需确认来源',
-      hint: '密钥与当前账号匹配，配置来源尚未确认，已保留原配置。如需切换线路，请在工具卡片的「…」菜单中打开「配置…」，从「密钥」列表选定要用的账号密钥并保存。',
+      text: '线路2 · 没有自动换',
+      hint: '分不清这份配置是不是星芒写的，所以没有改它。要让它跟着当前账号走，打开「…」里的「配置…」，选好密钥后保存。',
     })
   })
 
   it('respects a manual source marker without suggesting an account switch', () => {
     expect(toolRouteLabel({ relayLine: 'primary', relayRouteState: 'needs-confirmation' }, 'manual')).toEqual({
       text: '线路1 · 手动配置',
-      hint: '此工具使用手动填写的密钥，已保留原配置，未自动切换线路。',
+      hint: '这份配置里的密钥是手动填的，星芒不会改。',
     })
   })
 

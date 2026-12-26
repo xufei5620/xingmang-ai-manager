@@ -332,6 +332,60 @@ describe('tool route following', () => {
     expect(f.followExternalClientRoutesNow.mock.calls[0][0]()).toBe(true)
   })
 
+  it('runs a waiting payload follow right after the round in progress, ahead of every queued check', async () => {
+    const f = follow()
+    const order: string[] = []
+    let release!: () => void
+    f.followToolRoutes.mockImplementationOnce(async () => {
+      order.push('first start')
+      await new Promise<void>((resolve) => { release = resolve })
+      order.push('first end')
+    })
+    f.followToolRoutes.mockImplementation(async (request) => { order.push(request.reason) })
+    f.activate()
+    await Promise.resolve()
+    f.emit({ line: 'primary', lastChange: { reason: 'payload-too-large' } })
+    const payload = f.queue.runPayload(async () => { order.push('payload'); return true })
+    expect(order).toEqual(['first start'])
+    release()
+    expect(await payload).toBe(true)
+    await f.queue.whenIdle()
+    expect(order).toEqual(['first start', 'first end', 'payload', 'route-changed'])
+  })
+
+  it('still queues a wake recheck while only a payload follow is running', async () => {
+    const f = follow()
+    f.activate()
+    await f.queue.whenIdle()
+    f.followToolRoutes.mockClear()
+    let release!: () => void
+    const payload = f.queue.runPayload(async () => { await new Promise<void>((resolve) => { release = resolve }); return true })
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    f.handles.onRouteResume()
+    expect(f.followToolRoutes).not.toHaveBeenCalled()
+    release()
+    await payload
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reason: 'resume' }))
+  })
+
+  it('drops waiting payload follows with the account and hands a failure back without stopping the queue', async () => {
+    const f = follow()
+    const never = vi.fn(async () => true)
+    expect(await f.queue.runPayload(never)).toBe(false)
+    f.activate()
+    const waiting = f.queue.runPayload(never)
+    f.queue.setAccount(null)
+    expect(await waiting).toBe(false)
+    f.queue.setAccount('owner')
+    await expect(f.queue.runPayload(async () => { throw new Error('config busy') })).rejects.toThrow('config busy')
+    await f.queue.whenIdle()
+    expect(f.followToolRoutes).toHaveBeenCalled()
+    f.handles.unsubscribeToolRoutes()
+    expect(await f.queue.runPayload(never)).toBe(false)
+    expect(never).not.toHaveBeenCalled()
+  })
+
   it('checks the already confirmed history line once when a stalled restore finally promotes the account', async () => {
     const f = follow('solov-api', false)
     f.setLiveAccount(null)

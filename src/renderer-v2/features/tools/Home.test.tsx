@@ -1731,8 +1731,8 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
         snapshot: foreignSnapshot({ configurationOwnership: ownership, relayLine: 'primary', relayRouteState: 'needs-confirmation' }),
         onSwitchAccount: () => undefined, onRewriteKey: () => undefined,
       })
-      expect(markup).toContain(`>${warning} · 线路1 · 需确认来源<`)
-      expect(markup).toContain(`title="${warning}。无法确认配置来源，已保留原配置。如需使用当前账号的线路，请在工具配置中选择「当前账号」。"`)
+      expect(markup).toContain(`>${warning} · 线路1 · 没有自动换<`)
+      expect(markup).toContain(`title="${warning}。分不清这份配置是不是星芒写的，所以没有改它。要让它跟着当前账号走，打开「…」里的「配置…」，选好密钥后保存。"`)
       expect(markup).toContain(`data-testid="tool-claude-${action}"`)
     })
 
@@ -1743,7 +1743,7 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       })
       expect(markup).toContain('正在使用 CC Switch 中选择的连接，未使用当前账号')
       expect(markup).toContain('data-testid="tool-claude-replace-cc-switch"')
-      expect(markup).not.toContain('请在工具配置中选择「当前账号」')
+      expect(markup).not.toContain('分不清这份配置')
     })
 
     it('leaves the switch button out when the host offers no switch action', () => {

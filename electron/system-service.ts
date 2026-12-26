@@ -808,6 +808,8 @@ export interface SystemServiceOptions {
    * 读不到给 null。缺省 = 只用程序自带的那份（cli-model-defaults.ts）。
    */
   cliModelHints?: () => Promise<CliModelHints | null>
+  /** 桌面客户端退出后的那次补查算账号工作（main.ts 的 accountWork）：换账号要等它写完。缺省 = 直接跑。 */
+  runAccountWork?: (task: () => Promise<void>) => Promise<void>
   /** 换线路自动改了工具配置、出了重开提示、外部客户端换成了：叫一声，界面重读（main.ts 发 network:relay-route-changed）。 */
   onToolRouteFollowed?: () => void
   /** 换账号、换线路以后替 Antigravity 改完了设置：叫一声，界面只重读那两张卡（main.ts 发 antigravity:settings-followed）。 */

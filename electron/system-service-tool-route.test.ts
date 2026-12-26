@@ -294,6 +294,76 @@ describe('tool route follow', () => {
     expect(f.inspectRunning).not.toHaveBeenCalled()
   })
 
+  it.each(['login file', 'source record'] as const)('drops the staged write if the %s changes right before the replacement', async (reason) => {
+    const f = await fixture()
+    f.service.bindToolRouteAccount?.({ backup: async () => undefined })
+    const before = f.read()
+    const [config, login] = providerConfigPaths('codex', f.roots)
+    const settled = new Set(fs.readdirSync(path.dirname(config)))
+    const records = path.join(f.root, 'tool-config-ownership')
+    let changed = false
+    // 备份、临时文件已经写在旁边、还没替换的那一刻，客户换了登录文件，或者选了别的来源。
+    const isCurrent = () => {
+      if (!changed && fs.readdirSync(path.dirname(config)).some((name) => !settled.has(name))) {
+        changed = true
+        if (reason === 'login file') fs.writeFileSync(login, JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-customer-own' }))
+        else for (const name of fs.readdirSync(records)) fs.writeFileSync(path.join(records, name), '{}')
+      }
+      return true
+    }
+    expect(await f.follow({ reason: 'route-changed', isCurrent })).toEqual({ rewritten: [] })
+    expect(changed).toBe(true)
+    expect(f.read()).toBe(before)
+    if (reason === 'login file') expect(fs.readFileSync(login, 'utf8')).toContain('sk-customer-own')
+    expect(f.followed).not.toHaveBeenCalled()
+  })
+
+  // 转义过的地址：读得出是本站线路，定点改写认不出这种写法。
+  it('leaves an escaped address alone in targeted mode and moves it in merge mode', async () => {
+    const escaped = primary.codex.replace('https', '\\u0068ttps')
+    for (const mode of ['targeted', 'merge'] as const) {
+      const f = await fixture({ mode })
+      const backup = vi.fn(async () => undefined)
+      f.service.bindToolRouteAccount?.({ backup })
+      f.overwrite(f.read().replaceAll(primary.codex, escaped))
+      const before = f.read()
+      expect(before).toContain('\\u0068ttps')
+      expect(inspectProviderConfig('codex', f.roots, primary).actualBaseUrl).toBe(primary.codex)
+      const merged = mode === 'merge'
+      expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: merged ? ['codex'] : [] })
+      expect(backup).toHaveBeenCalledTimes(merged ? 1 : 0)
+      if (!merged) {
+        expect(f.read()).toBe(before)
+        continue
+      }
+      const after = inspectProviderConfig('codex', f.roots, direct)
+      expect(after).toMatchObject({ actualBaseUrl: direct.codex, apiKey: 'sk-route-fixture', model: 'fixture-model' })
+      expect(f.ownership.read('codex', after, owner)).toBe('account')
+    }
+  })
+
+  it('does not merge a config whose address was never located', async () => {
+    const f = await fixture({ mode: 'merge', providers: ['grok'] })
+    const backup = vi.fn(async () => undefined)
+    f.service.bindToolRouteAccount?.({ backup })
+    f.overwrite(f.read('grok').replace(/^default = .*$/m, ''), 'grok')
+    const before = f.read('grok')
+    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: [] })
+    expect(f.read('grok')).toBe(before)
+    expect(backup).not.toHaveBeenCalled()
+  })
+
+  it('follows a config whose comments are not UTF-8', async () => {
+    const f = await fixture({ providers: ['grok'] })
+    f.service.bindToolRouteAccount?.({ backup: async () => undefined })
+    const [file] = providerConfigPaths('grok', f.roots)
+    // 「# 备注」的 GBK 字节。
+    fs.writeFileSync(file, Buffer.concat([Buffer.from([0x23, 0x20, 0xb1, 0xb8, 0xd7, 0xa2, 0x0a]), fs.readFileSync(file)]))
+    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: ['grok'] })
+    expect(f.service.getConfig(false).providers.grok).toMatchObject({ actualBaseUrl: direct.grok, configurationOwnership: 'account' })
+    expect(f.timers.map((timer) => timer.delayMs)).toEqual([60_000])
+  })
+
   it('moves a reverted config again once, then stops after the second revert within a day', async () => {
     const log = vi.fn()
     const f = await fixture({ log })

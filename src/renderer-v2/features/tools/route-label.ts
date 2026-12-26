@@ -26,14 +26,12 @@ export function toolRouteLabel(
   if (config.relayRouteState === 'needs-confirmation') {
     // 老版本留下的手填标记可能只在界面能读到，不引导客户把这份配置换成账号密钥。
     if (source === 'manual') {
-      return { text: `${lineNames[line]} · 手动配置`, hint: '此工具使用手动填写的密钥，已保留原配置，未自动切换线路。' }
+      return { text: `${lineNames[line]} · 手动配置`, hint: '这份配置里的密钥是手动填的，星芒不会改。' }
     }
     return {
-      text: `${lineNames[line]} · 需确认来源`,
-      // 缓存匹配时「当前账号」已经勾选。保持原密钥直接点「完成」只会关窗，要从列表主动选一把才会写入。
-      hint: source === 'account'
-        ? '密钥与当前账号匹配，配置来源尚未确认，已保留原配置。如需切换线路，请在工具卡片的「…」菜单中打开「配置…」，从「密钥」列表选定要用的账号密钥并保存。'
-        : '无法确认配置来源，已保留原配置。如需使用当前账号的线路，请在工具配置中选择「当前账号」。',
+      text: `${lineNames[line]} · 没有自动换`,
+      // 密钥跟当前账号对得上也一样说：配置窗口里「当前账号」已经勾着，直接点「完成」只会关窗，要选一把密钥才会写入。
+      hint: '分不清这份配置是不是星芒写的，所以没有改它。要让它跟着当前账号走，打开「…」里的「配置…」，选好密钥后保存。',
     }
   }
   if (config.relayRouteState === 'restart') parts.push('需重开生效')

@@ -21,7 +21,7 @@ export interface CodexPayloadWatchOptions {
   readAccountSiteId: () => string
   /** 当前登录会话的标识（站点、用户编号和会话版本），没登录给 null。同账号重登也要作废旧结果。 */
   readAccountOwner?: () => string | null
-  /** 只有确认配置、提示重开这段占账号工作，探测线路不占。 */
+  /** 确认配置、提示重开这段排进跟线的队伍、占账号工作（network-routes.ts 的 runPayload），探测线路不占。 */
   runAccountWork?: (task: () => Promise<boolean>) => Promise<boolean>
   routes: Pick<NetworkRoutes, 'relayRouteController' | 'toolRouteController' | 'toolRouting' | 'notifyRelayRouteChanged'>
   systemService: Pick<SystemService, 'followToolRoutes' | 'noteCodexPayloadRestart' | 'readStoredConfig'>

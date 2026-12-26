@@ -958,30 +958,44 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     }
   }
 
+  function externalRouteCheckDue(entry: { checkedAt: number }, trigger: 'timer' | 'focus', now: number): boolean {
+    return trigger === 'timer' || now - entry.checkedAt >= externalRouteFocusGapMs
+  }
+
+  /** 挨个看等着的客户端退出没有。一起退出的都在这一次里处理完，后一家不用再等五分钟。 */
+  async function checkQuitExternalClients(trigger: 'timer' | 'focus'): Promise<void> {
+    const now = toolRouteNow()
+    for (const tool of [...externalRoutePending.keys()]) {
+      // 前一家那轮检测会把记录换成新的一份，所以每次现取；那一轮里顺带换好的已经不在了。
+      const entry = externalRoutePending.get(tool)
+      if (!entry || !externalRouteCheckDue(entry, trigger, now)) continue
+      entry.checkedAt = now
+      const running = entry.path ? await externalClientRuntime.stillRunning?.(tool, entry.path) ?? null : null
+      // 进程检查期间可能退出、重登或另一次检测替换了待办。旧回调不能替新任务发起一次检测。
+      syncExternalRouteTimer()
+      if (externalRoutePending.get(tool) !== entry) continue
+      if (running === true || (running === null && now - entry.scannedAt < externalRouteFullScanMs)) continue
+      // 整轮检测顺带看了别家：看不出开没开的那几家不用紧接着再检测一遍。
+      for (const other of externalRoutePending.values()) if (entry.keyPending || !other.keyPending) other.scannedAt = now
+      const waiting = [...externalRoutePending.keys()]
+      if (entry.keyPending) await scanExternalClients(true)
+      else await checkExternalClientRoutes(entry.attempt)
+      if (entry.attempt.currentSession() && waiting.some((id) => !externalRoutePending.has(id))) {
+        serviceOptions.onToolRouteFollowed?.()
+        if (entry.keyPending) serviceOptions.onExternalClientsChanged?.()
+      }
+    }
+  }
+
   async function recheckExternalRoutes(trigger: 'timer' | 'focus'): Promise<void> {
     if (externalRoutesDisposed || recheckingExternalRoutes) return
     recheckingExternalRoutes = true
     try {
       syncExternalRouteTimer()
-      const now = toolRouteNow()
-      const waiting = new Map(externalRoutePending)
-      for (const [tool, entry] of waiting) {
-        if (externalRoutePending.get(tool) !== entry) continue
-        if (trigger === 'focus' && now - entry.checkedAt < externalRouteFocusGapMs) continue
-        entry.checkedAt = now
-        const running = entry.path ? await externalClientRuntime.stillRunning?.(tool, entry.path) ?? null : null
-        // 进程检查期间可能退出、重登或另一次检测替换了待办。旧回调不能替新任务发起一次检测。
-        syncExternalRouteTimer()
-        if (externalRoutePending.get(tool) !== entry) continue
-        if (running === true || (running === null && now - entry.scannedAt < externalRouteFullScanMs)) continue
-        entry.scannedAt = now
-        if (entry.keyPending) await scanExternalClients(true)
-        else await checkExternalClientRoutes(entry.attempt)
-        if (entry.attempt.currentSession() && [...waiting.keys()].some((id) => !externalRoutePending.has(id))) {
-          serviceOptions.onToolRouteFollowed?.()
-          if (entry.keyPending) serviceOptions.onExternalClientsChanged?.()
-        }
-        break
+      const runAccountWork = serviceOptions.runAccountWork ?? ((task: () => Promise<void>) => task())
+      // 没有到点要看的就不占账号工作：窗口来回切时这里走得很勤。
+      if ([...externalRoutePending.values()].some((entry) => externalRouteCheckDue(entry, trigger, toolRouteNow()))) {
+        await runAccountWork(() => checkQuitExternalClients(trigger))
       }
     } catch (error) {
       runtimeLog?.log('warn', 'config', 'external-client.route.recheck-failed', '外部客户端这次没检测成，稍后再看', { reason: credentialFailureReason(error) })

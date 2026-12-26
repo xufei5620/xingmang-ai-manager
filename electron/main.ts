@@ -1460,6 +1460,7 @@ if (!hasSingleInstanceLock) {
       appVersion: app.getVersion(),
       getRelaySiteId: () => readAccountSiteId(),
       relayEndpointRouting: toolRouting,
+      runAccountWork: (task) => accountWork.run(task),
       relayToolRouting: {
         applicationLines: () => relayRouting.lines(),
         // 历史账号没有工具线路，也就没有这几样提示。
@@ -1570,7 +1571,7 @@ if (!hasSingleInstanceLock) {
       runtimeLog,
       readAccountSiteId: () => readAccountSiteId(),
       readAccountOwner: () => readRouteAccount(),
-      runAccountWork: (task) => accountWork.run(task),
+      runAccountWork: (task) => toolRouteFollowing.runPayload(task),
       routes: networkRoutes,
       systemService,
       notices: codexPayloadNotices,
@@ -2160,8 +2161,8 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
-        if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         toolRouteFollowing.setAccount(null)
+        if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
         // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
         paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))

@@ -948,7 +948,7 @@ describe('main process startup order', () => {
     visit(startupCallback(source))
     expect(links.sort()).toEqual([
       'startCodexPayloadWatch.readAccountOwner = () => readRouteAccount()',
-      'startCodexPayloadWatch.runAccountWork = (task) => accountWork.run(task)',
+      'startCodexPayloadWatch.runAccountWork = (task) => toolRouteFollowing.runPayload(task)',
       'startToolRouteFollowing.onReadyAccount = codexPayloadWatch.setAccount',
       'startToolRouteFollowing.readAccountOwner = () => readRouteAccount()',
       'startToolRouteFollowing.runAccountWork = (task) => accountWork.run(task)',

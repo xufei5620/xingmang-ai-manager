@@ -71,6 +71,7 @@ import {
   planProviderPickerRefresh,
   planProviderRouteFollow,
   providerConfigPaths,
+  type ProviderRoutePlan,
   relayTemplateDefaultsPending,
   relayTemplateRevision,
   removeRetiredGeminiIntegrations,
@@ -123,6 +124,11 @@ import { resolveRememberedWorkspace } from './workspace-guard'
 import { applyStandingInstructions, type StandingInstructionsSaveResult } from './standing-instructions'
 
 type AccountSave = { source: 'account'; automatic: boolean }
+
+/** Grok 的对话已在目标线路上时，出图地址还停在本站另一条线路的两种：定点改得了的，和写法特别、只能整份合并的。 */
+function routeMergeStillNeeded(plan: ProviderRoutePlan): boolean {
+  return plan.status === 'rewrite' || (plan.status === 'unlocated' && plan.from !== undefined)
+}
 
 /** 换线只沿用原来的密钥和型号，不能顺手切换来源、修坏文件或接管冲突的配置。 */
 function permitsToolRouteMerge(current: NativeConfigInspection): boolean {
@@ -1276,7 +1282,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     const onTarget = relayProviderBaseUrlEquals(before.actualBaseUrl, target)
     if (!isActiveProviderId(provider) || !permitsToolRouteMerge(before)
       || relaySiteEndpointIdForBaseUrl(site.id, provider, before.actualBaseUrl) === null
-      || line === 'other' || (onTarget && (provider !== 'grok' || planProviderRouteFollow(provider, site.id, target, providerRoots).status !== 'rewrite'))) {
+      || line === 'other' || (onTarget && (provider !== 'grok' || !routeMergeStillNeeded(planProviderRouteFollow(provider, site.id, target, providerRoots))))) {
       throw new Error('工具配置无需换线路或无法确认原线路')
     }
     const check = () => {

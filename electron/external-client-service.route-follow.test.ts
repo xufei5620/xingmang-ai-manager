@@ -184,6 +184,27 @@ describe('external clients follow the connection route the user selected (batch 
     expect(f.routeTimers).toEqual([])
   })
 
+  it('moves two clients that quit one after another within the same check', async () => {
+    const f = fixture()
+    const { files, before } = await configureAll(f)
+    const service = await restartOn(f, 'direct')
+    const pair = f.runtimeStatuses.filter((status) => status.tool === 'claudeDesktop' || status.tool === 'workbuddy')
+    for (const status of pair) Object.assign(status, { running: true, path: status.path ?? path.join(path.dirname(files.get(status.tool)!), 'app') })
+    await service.scanExternalClients()
+    expect(f.routeTimers).toHaveLength(1)
+    // 看到哪一家时哪一家才刚退：后一家是在前一家那轮检测之后退的，不能再等五分钟。
+    vi.mocked(f.runtime.stillRunning!).mockImplementation(async (tool) => {
+      pair.find((status) => status.tool === tool)!.running = false
+      return false
+    })
+    f.routeTimers.splice(0)[0].callback()
+    await vi.waitFor(() => expect(f.routeFollowed).toHaveBeenCalledTimes(2), { timeout: 10_000 })
+    for (const { tool } of pair) {
+      expect(fs.readFileSync(files.get(tool)!, 'utf8')).toBe(before.get(tool)!.replaceAll(primaryOrigin, directOrigin))
+    }
+    await vi.waitFor(() => expect(f.routeTimers).toEqual([]), { timeout: 10_000 })
+  }, 30_000)
+
   it('looks again when the window comes back, at most once every two minutes', async () => {
     const f = fixture()
     await configureAll(f)

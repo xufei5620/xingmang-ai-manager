@@ -109,7 +109,7 @@ export async function beginToolRouteRecovery(options: ToolRouteRecoveryOptions) 
   }
   const hashes = readFileHashes(paths)
   if (toolConfigIdentity(inspectProviderConfig(provider, providerRoots)) !== identity
-    || (plan && (paths[0] !== plan.file || hashes[0] !== digest(plan.original)))) {
+    || (plan && (paths[0] !== plan.file || hashes[0] !== plan.originalDigest))) {
     throw new Error('工具配置已变化，已保留原配置')
   }
   const staged = routeRecord(prior, identity)

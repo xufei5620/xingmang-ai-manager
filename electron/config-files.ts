@@ -1,4 +1,5 @@
 import { isUtf8 } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -39,6 +40,7 @@ import {
   providerConfigPaths,
   readText,
   requireConfigText,
+  requireRawConfigBytes,
   requireRawConfigText,
   resolveConfigWriteBlocker,
   trustedFolderKey,
@@ -4330,11 +4332,14 @@ export function saveProviderConfig(
  * 换线路时定点改写的打算。rewrite = 要改，from 是改之前的地址；其余都是一个字不动：
  * on-target 已经在目标线路上；not-on-site 写的不是本站的线路（客户自己填的别的地址）；
  * unlocated 在文件里找不到要改的那一处（Codex 用的是保留名、Grok 默认模型那张表不在、
- * 写法认不出）；missing 配置文件不在。
+ * 写法认不出）；missing 配置文件不在。originalDigest 是改之前那份的原始字节摘要：注释不是 UTF-8 的文件，
+ * 解码后的文字跟磁盘上的字节对不上，核对有没有被别人改过只能比字节。
+ * unlocated 带 from 的那种：地址读得出、也是本站的线路，只是写法定点改不了，整份合并还能改。
  */
 export type ProviderRoutePlan =
-  | { status: 'rewrite'; from: string; file: string; original: string; content: string }
-  | { status: 'on-target' | 'not-on-site' | 'unlocated' | 'missing' }
+  | { status: 'rewrite'; from: string; file: string; original: string; originalDigest: string; content: string }
+  | { status: 'unlocated'; from?: string }
+  | { status: 'on-target' | 'not-on-site' | 'missing' }
 
 export type ProviderRouteRewrite = Extract<ProviderRoutePlan, { status: 'rewrite' }>
 
@@ -4430,8 +4435,9 @@ export function planProviderRouteFollow(
   const paths = providerConfigPaths(provider, roots)
   for (const filePath of paths) assertSafeConfigPath(filePath, providerRoot, 'file')
   const file = provider === 'gemini' ? paths[1] : paths[0]
-  const original = requireRawConfigText(file, '工具配置')
-  if (original === null) return { status: 'missing' }
+  const bytes = requireRawConfigBytes(file, '工具配置')
+  if (bytes === null) return { status: 'missing' }
+  const original = bytes.toString('utf8')
   const location = locateProviderRoute(provider, paths, withoutByteOrderMark(original), target, siteId)
   if (location === 'unlocated' || location.current === null) return { status: 'unlocated' }
   const from = location.current
@@ -4439,19 +4445,21 @@ export function planProviderRouteFollow(
   if (baseOnTarget && location.edits.length === 1) return { status: 'on-target' }
   if (!baseOnTarget && relaySiteEndpointIdForBaseUrl(siteId, provider, from) === null) return { status: 'not-on-site' }
   const content = location.rewrite(original, baseOnTarget ? location.edits.slice(1) : location.edits)
-  if (content === null) return { status: 'unlocated' }
-  return { status: 'rewrite', from, file: location.file, original, content }
+  if (content === null) return { status: 'unlocated', from }
+  return { status: 'rewrite', from, file: location.file, original, originalDigest: createHash('sha256').update(bytes).digest('hex'), content }
 }
 
 /**
  * 照 planProviderRouteFollow 算好的写下去。照旧走两阶段提交（I9），这次的 .bak 写成就删，不挤占
  * 客户自己保存时留下的备份（原文不是 UTF-8 的那份例外，见 executeFilePlans 的 discard）；替换前再读
- * 一遍原文，被别的程序改过就整个放弃，留给下一次重试。
+ * 一遍原文，被别的程序改过就整个放弃，留给下一次重试。beforeReplace 在同一刻另外核对调用方自己的那几样
+ * （同一家的登录文件、来源记录），抛错同样整个放弃。
  */
 export function applyProviderRouteFollow(
   provider: ProviderId,
   plan: ProviderRouteRewrite,
   rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
+  beforeReplace?: () => void,
 ): void {
   const roots = normalizeProviderConfigRoots(rootsInput)
   const providerRoot = providerConfigRoot(provider, roots)
@@ -4461,6 +4469,7 @@ export function applyProviderRouteFollow(
   executeFilePlans([{ path: plan.file, content: plan.content }], {
     beforeReplace: () => {
       if (requireRawConfigText(plan.file, '工具配置') !== plan.original) throw new Error('工具配置在切换线路时被其他程序修改，本次暂不修改')
+      beforeReplace?.()
     },
   }, providerRoot, 'discard')
 }
