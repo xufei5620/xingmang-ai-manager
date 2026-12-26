@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { teamworkProviders, teamworkSamples, undoAll } from '../../fixtures/teamwork'
-import { countReturns, describeProgress, describeTask, describeUndone, findPrimaryTask, groupByStage, listReviewers, planUndo } from './task-state'
+import { countReturns, describeConsent, describeProgress, describeTask, describeUndone, findPrimaryTask, groupByStage, listReviewers, planUndo } from './task-state'
 import type { TeamworkTask } from './types'
 
 function labels(tasks: ReadonlyArray<TeamworkTask>, reviewEnabled = true): ReadonlyArray<string> {
@@ -14,6 +14,17 @@ describe('teamwork task state', () => {
     if (!first || !second || !third || !last) throw new Error('missing sample tasks')
     const stages = groupByStage([{ ...last, stage: 7 }, { ...first, status: 'skipped' }, second, third])
     expect(stages.map((stage) => stage.map(({ id }) => id))).toEqual([[second.id, third.id], [last.id]])
+  })
+
+  it('names every existing file that starting will change, and every new one the list does not show', () => {
+    const { tasks } = teamworkSamples.planned
+    const create = (location: string) => ({ location, change: 'create' as const })
+    expect(describeConsent({ tasks })).toBeNull()
+    expect(describeConsent({ tasks, consentedFiles: [create('订单汇总.xlsx'), create('经营周报.docx')] })).toBe('将新建以上 2 个文件')
+    expect(describeConsent({ tasks, consentedFiles: [create('订单汇总.xlsx'), create('明细.xlsx')] })).toBe('将新建 订单汇总.xlsx、明细.xlsx')
+    expect(describeConsent({ tasks, consentedFiles: [{ location: '旧账.xlsx', change: 'modify' }] })).toBe('将修改 旧账.xlsx')
+    expect(describeConsent({ tasks: tasks.map((task) => ({ ...task, status: 'skipped' as const })), consentedFiles: [create('订单汇总.xlsx')] })).toBe('将新建 订单汇总.xlsx')
+    expect(describeConsent({ tasks, consentedFiles: [create('订单汇总.xlsx'), { location: '旧账.xlsx' }] })).toBe('开始后将写入：订单汇总.xlsx、旧账.xlsx')
   })
 
   it('names the current step, the check, and the stage being waited for', () => {

@@ -41,6 +41,31 @@ export default function register({ check, open }) {
     assert.equal(await page.locator('.teamwork-flight').count(), 0)
   })
 
+  check('two AIs asking at once are answered one after the other, and the composer comes back', async (page) => {
+    await openTeamwork('AI提问17_多个AI同时提问')
+    const owner = page.locator('.conversation-prompt-owner')
+    await owner.getByText('1 / 2').waitFor()
+    await page.waitForTimeout(550)
+    await page.getByRole('radio', { name: /物流问题/ }).click()
+    await page.getByRole('button', { name: '提交' }).click()
+    await owner.getByText('汇总订单和退款').waitFor()
+    assert.equal(await page.locator('.question').getByRole('radio', { checked: true }).count(), 0)
+    await page.waitForTimeout(550)
+    await page.getByRole('radio', { name: /^\d?\s*不计入/ }).click()
+    await page.getByRole('button', { name: '提交' }).click()
+    await page.locator('.conversation-composer').waitFor()
+    assert.equal(await page.locator('.question-record').count(), 2)
+  })
+
+  check('a small window keeps the model name readable, and menus stay inside the page', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openTeamwork('多AI分工06_进行中')
+    assert.ok(await page.locator('.composer-model-bar .model span').evaluate((name) => name.getBoundingClientRect().width) >= 40)
+    await openTeamwork('多AI分工13_由其他AI检查')
+    const [menu, trigger] = await Promise.all([page.getByRole('menu').boundingBox(), page.getByRole('button', { name: '由其他 AI 检查' }).boundingBox()])
+    assert.ok(menu.x + menu.width <= trigger.x + trigger.width + 1)
+  })
+
   check('undo asks which files, counts them, and can be brought back', async (page) => {
     await openTeamwork('多AI分工11_完成')
     await page.getByRole('button', { name: '撤销本次修改' }).click()

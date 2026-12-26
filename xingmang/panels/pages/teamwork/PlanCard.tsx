@@ -2,7 +2,7 @@ import { IconButton, Switch, Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ProviderMenu, ProviderStack } from './ProviderMenu'
-import { findProvider, groupByStage, listProvidersInUse } from './task-state'
+import { describeConsent, findProvider, groupByStage, listProvidersInUse } from './task-state'
 import type { Teamwork } from './types'
 
 export interface PlanActions {
@@ -17,6 +17,7 @@ export function PlanCard({ teamwork, onChangeProvider, onRemoveTask, onReviewCha
   const { tasks, providers, reviewAvailable, startBlockedReason } = teamwork
   const stages = groupByStage(tasks)
   const count = stages.reduce((total, stage) => total + stage.length, 0)
+  const consent = describeConsent(teamwork)
   const missing = (teamwork.suggestedInstallIds ?? []).flatMap((id) => findProvider(providers, id) ?? [])
   return (
     <section className="teamwork-plan" aria-label="任务清单">
@@ -59,9 +60,9 @@ export function PlanCard({ teamwork, onChangeProvider, onRemoveTask, onReviewCha
           <Button onClick={onInstallProviders}>安装</Button>
         </div>
       )}
-      {teamwork.consentedFiles && teamwork.consentedFiles.length > 0 && (
+      {consent !== null && (
         <div className="teamwork-plan-consent">
-          <p>开始后将写入：{teamwork.consentedFiles.join('、')}</p>
+          <p>{consent}</p>
           <p>写入其他文件、删除文件和运行命令前，仍需您确认</p>
         </div>
       )}

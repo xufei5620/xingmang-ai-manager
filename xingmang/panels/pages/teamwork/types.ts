@@ -107,6 +107,12 @@ export interface TeamworkFileChange {
   blockedReason?: string
 }
 
+export interface ConsentedFile {
+  location: string
+  /** 没写就是分不清，按写入算。 */
+  change?: 'create' | 'modify'
+}
+
 export type TeamworkPhase = 'planning' | 'plan-failed' | 'awaiting-start' | 'running' | 'stopped' | 'summarizing' | 'completed'
 
 export interface Teamwork {
@@ -124,7 +130,7 @@ export interface Teamwork {
    * 点「开始」就等于同意写入的文件，由主进程核对过再给，逐个写出名字。
    * 没写明的不在里面，做到时照样每次问。没有就不显示这一段。
    */
-  consentedFiles?: ReadonlyArray<string>
+  consentedFiles?: ReadonlyArray<ConsentedFile>
   /** 还不能开始的原因。 */
   startBlockedReason?: string
   /** 还没装的那几家，清单下面提示装上可以分给更多 AI。 */

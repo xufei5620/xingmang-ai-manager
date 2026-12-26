@@ -190,6 +190,12 @@ export function ConversationPage(props: ConversationPageProps) {
     previousPromptId.current = promptId
   }, [promptId])
 
+  // 打开一段对话就能直接打字。焦点已经在别的地方（例如一路按 Tab 过来）时不抢；一页放好几格的由外面决定落在哪一格。
+  const openedId = props.header && detail?.conversationId
+  useEffect(() => {
+    if (openedId !== undefined && (document.activeElement === null || document.activeElement === document.body)) textarea.current?.focus({ preventScroll: true })
+  }, [openedId])
+
   const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
   const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
 

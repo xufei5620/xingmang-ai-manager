@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import type { OpenFeatures } from '../app/features'
 import { ConversationComposer } from '../pages/conversation/ConversationComposer'
+import { QuestionCard } from '../pages/conversation/QuestionCard'
+import { buildRecordEntries, type QuestionResponse } from '../pages/conversation/question-draft'
 import { settleSelection } from '../pages/home/composer-state'
 import type { ComposerSelection } from '../pages/home/types'
 import { SaveAsBotDialog } from '../pages/teamwork/SaveAsBotDialog'
@@ -10,7 +12,7 @@ import type { BotDraft, Teamwork, TeamworkTab } from '../pages/teamwork/types'
 import type { BackTarget } from '../ui/BackButton'
 import type { ToastMessage } from '../ui/Toast'
 import { composerFolders, composerProviders, composerSelections, composerSkills } from './home'
-import { sampleBotDraft, sampleBotMemory, teamworkSamples, undoAll, type TeamworkSampleName } from './teamwork'
+import { sampleBotDraft, sampleBotMemory, sampleQuestions, teamworkSamples, undoAll, type TeamworkSampleName } from './teamwork'
 import './teamwork-preview.css'
 
 export interface TeamworkScenario {
@@ -22,7 +24,7 @@ export interface TeamworkScenario {
   withMemory?: boolean
 }
 
-function SampleComposer({ openFeatures, running, onSend, onStop, onUnavailable }: { openFeatures: OpenFeatures; running: boolean; onSend(text: string): void; onStop(): void; onUnavailable(): void }) {
+function SampleComposer({ openFeatures, running, placeholder, onSend, onStop, onUnavailable }: { openFeatures: OpenFeatures; running: boolean; placeholder?: string; onSend(text: string): void; onStop(): void; onUnavailable(): void }) {
   const provider = composerProviders.find(({ id }) => id === 'deepseek')
   const [text, setText] = useState('')
   const [selection, setSelection] = useState<ComposerSelection>({ ...composerSelections['deepseek'], usedPercent: 6 })
@@ -33,6 +35,7 @@ function SampleComposer({ openFeatures, running, onSend, onStop, onUnavailable }
       text={text}
       selection={selection}
       running={running}
+      placeholder={placeholder}
       openFeatures={openFeatures}
       attachments={[]}
       folders={composerFolders}
@@ -94,6 +97,21 @@ export function TeamworkPreview({ scenario, openFeatures, back, onNotify }: { sc
   const [dialog, setDialog] = useState(scenario.dialog)
   const [draft, setDraft] = useState<BotDraft>(scenario.withMemory ? { ...sampleBotDraft, memory: sampleBotMemory } : sampleBotDraft)
   const changeTask = (taskId: string, change: Partial<Teamwork['tasks'][number]>) => setTeamwork((current) => ({ ...current, tasks: current.tasks.map((task) => task.id === taskId ? { ...task, ...change } : task) }))
+  const [questions, setQuestions] = useState(sampleQuestions[scenario.sample] ?? [])
+  const [question] = questions
+  const asked = question && teamwork.tasks.find(({ id }) => id === question.taskId)
+  const asker = teamwork.providers.find(({ id }) => id === asked?.providerId)
+  const send = (text: string) => setTeamwork((current) => ({ ...current, entries: [...current.entries, { id: String(current.entries.length), kind: 'customer-message', text }] }))
+  const stop = () => {
+    setQuestions([])
+    setTeamwork((current) => ({ ...current, phase: 'stopped' }))
+  }
+  const answer = (response: QuestionResponse) => {
+    if (!question) return
+    setQuestions((current) => current.slice(1))
+    changeTask(question.taskId, { status: 'running' })
+    setTeamwork((current) => ({ ...current, entries: [...current.entries, { id: question.id, kind: 'question-answered', skipped: response.unanswered === true, answers: buildRecordEntries(question.questions, response) }] }))
+  }
   const notYet = () => onNotify({ text: '这一步还没做' })
   return (
     <>
@@ -101,7 +119,9 @@ export function TeamworkPreview({ scenario, openFeatures, back, onNotify }: { sc
         teamwork={teamwork}
         tab={tab}
         selectedTaskId={selectedTaskId}
-        composer={<SampleComposer openFeatures={openFeatures} running={teamwork.phase === 'running' || teamwork.phase === 'planning'} onSend={(text) => setTeamwork((current) => ({ ...current, entries: [...current.entries, { id: String(current.entries.length), kind: 'customer-message', text }] }))} onStop={() => setTeamwork((current) => ({ ...current, phase: 'stopped' }))} onUnavailable={notYet} />}
+        composer={question && asked && asker
+          ? <QuestionCard key={question.id} questions={question.questions} providerName={asker.name} owner={{ name: asker.name, logo: asker.logo, task: asked.title, position: 1, total: questions.length }} onSubmit={answer} onStop={stop} />
+          : <SampleComposer openFeatures={openFeatures} running={teamwork.phase === 'running' || teamwork.phase === 'planning'} placeholder={teamwork.phase === 'awaiting-start' ? '调整清单' : undefined} onSend={send} onStop={stop} onUnavailable={notYet} />}
         result={scenario.sample === 'webFinished' || scenario.sample === 'photoFinished' ? undefined : <SampleReport />}
         back={back}
         onNewConversation={back.onBack}

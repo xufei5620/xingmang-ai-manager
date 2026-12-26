@@ -1741,7 +1741,7 @@
   },
   "设置_用量明细_6选择日期": {
     "page": "set-use",
-    "script": "S.us.tab=1;S.us.r=[4,16];S.dd={k:'ur:us',x:415,y:140,r:1428}"
+    "script": "S.us.tab=1;S.us.r=[4,16];draw();document.querySelector('[data-dd=\"ur:us\"]').click()"
   },
   "设置_用量明细_7按AI筛选": {
     "page": "set-use",
@@ -1781,7 +1781,7 @@
   },
   "设置_订单发票_3按状态筛选": {
     "page": "set-bill",
-    "script": "S.dd={k:'ob',x:640,y:140,r:1428}"
+    "script": "document.querySelector('[data-dd=\"ob\"]').click()"
   },
   "设置_订单发票_深色": {
     "page": "set-bill",
@@ -1801,7 +1801,7 @@
   },
   "发票04_选择抬头": {
     "page": "set-fp",
-    "script": "fpAct('fpo');S.dd={k:'fpt',x:760,y:400,r:1012}"
+    "script": "fpAct('fpo');document.querySelector('[data-dd=\"fpt\"]').click()"
   },
   "发票05_抬头管理": {
     "page": "set-fp",

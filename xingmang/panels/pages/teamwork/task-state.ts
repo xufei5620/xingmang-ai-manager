@@ -1,4 +1,4 @@
-import type { FileChangeKind, Teamwork, TeamworkFileChange, TeamworkProvider, TeamworkTask, TeamworkTaskStatus } from './types'
+import type { ConsentedFile, FileChangeKind, Teamwork, TeamworkFileChange, TeamworkProvider, TeamworkTask, TeamworkTaskStatus } from './types'
 
 export type TaskTone = 'waiting' | 'stopped' | 'running' | 'attention' | 'reworking' | 'error' | 'done'
 
@@ -97,6 +97,20 @@ export function describeUndone(changes: ReadonlyArray<TeamworkFileChange>): stri
   const undone = changes.filter((change) => change.undone).length
   if (undone === 0) return null
   return undone < changes.length ? `已撤销 ${undone} 项修改` : '已撤销本次修改'
+}
+
+/** 点「开始」就等于同意写哪些文件。会动到客户原有的必须写出名字；新建的只有上面每行都写着名字时才只写个数。 */
+export function describeConsent({ consentedFiles = [], tasks }: Pick<Teamwork, 'consentedFiles' | 'tasks'>): string | null {
+  if (consentedFiles.length === 0) return null
+  const join = (files: ReadonlyArray<ConsentedFile>) => files.map(({ location }) => location).join('、')
+  if (consentedFiles.some(({ change }) => change === undefined)) return `开始后将写入：${join(consentedFiles)}`
+  const modified = consentedFiles.filter(({ change }) => change === 'modify')
+  const created = consentedFiles.filter(({ change }) => change === 'create')
+  const shown = new Set(tasks.filter(({ status }) => status !== 'skipped').map(({ artifact }) => artifact?.name))
+  const listedAbove = created.every(({ location }) => shown.has(location))
+  const createdText = listedAbove ? `新建以上 ${created.length} 个文件` : `新建 ${join(created)}`
+  if (modified.length === 0) return `将${createdText}`
+  return `将修改 ${join(modified)}${created.length > 0 ? `，并${createdText}` : ''}`
 }
 
 export function countReturns(tasks: ReadonlyArray<TeamworkTask>): number {

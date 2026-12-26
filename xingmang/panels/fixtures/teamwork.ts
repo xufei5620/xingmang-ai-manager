@@ -1,4 +1,5 @@
 import crane from '../assets/bots/yz_crane_rest.webp'
+import type { ChatQuestionItem } from '../../core/chat-contract'
 import type { IconName } from '../ui/Icon'
 import type { BotDraft, Teamwork, TeamworkEntry, TeamworkFileChange, TeamworkProvider, TeamworkRequest, TeamworkStepStatus, TeamworkTask, TeamworkTaskStatus } from '../pages/teamwork/types'
 
@@ -256,7 +257,10 @@ const planned = buildTeamwork(weekly, { phase: 'awaiting-start' })
 export const teamworkSamples = {
   planning: buildTeamwork(weekly, { phase: 'planning' }),
   planned,
-  consenting: { ...planned, consentedFiles: ['订单汇总.xlsx', '2026 年汇总.xlsx', '评价摘要.docx', '同行价格.xlsx', '经营周报.docx'] },
+  consenting: { ...planned, consentedFiles: [
+    { location: '2026 年汇总.xlsx', change: 'modify' },
+    ...['订单汇总.xlsx', '评价摘要.docx', '同行价格.xlsx', '经营周报.docx'].map((location) => ({ location, change: 'create' as const })),
+  ] },
   planFailed: buildTeamwork(weekly, { phase: 'plan-failed' }),
   noted: {
     ...planned,
@@ -277,6 +281,7 @@ export const teamworkSamples = {
   undone: undoAll(finishedWeekly),
   stopped: buildTeamwork(weekly, { phase: 'stopped', progress: { orders: ['stopped', 2], reviews: ['completed', 3], prices: ['stopped', 1] }, entries: [deletedNotice, completed('reviews')] }),
   questioned: buildTeamwork(weekly, { phase: 'running', progress: { orders: ['running', 1], reviews: ['awaiting-answer', 1], prices: ['running', 1] } }),
+  questionedTwice: buildTeamwork(weekly, { phase: 'running', progress: { orders: ['awaiting-answer', 1], reviews: ['awaiting-answer', 1], prices: ['running', 1] } }),
   answered: buildTeamwork(weekly, { phase: 'running', progress: { orders: ['running', 1], reviews: ['running', 1], prices: ['running', 1] }, entries: [{ id: 'answer', kind: 'question-answered', skipped: false, answers: [{ question: '差评中的“快递破损”归入哪一类？', answer: '物流问题' }] }] }),
   webFinished: finish(web, ['copy', 'research', 'page', 'test']),
   photoFinished: finish(photo, ['duplicates', 'places', 'move']),
@@ -286,6 +291,26 @@ export const teamworkSamples = {
 } as const satisfies Readonly<Record<string, Teamwork>>
 
 export type TeamworkSampleName = keyof typeof teamworkSamples
+
+export interface SampleQuestion {
+  id: string
+  taskId: string
+  questions: ReadonlyArray<ChatQuestionItem>
+}
+
+const damagedParcels: SampleQuestion = {
+  id: 'damaged-parcels',
+  taskId: 'reviews',
+  questions: [{ id: 'category', header: '快递破损', question: '差评中的“快递破损”归入哪一类？', multiSelect: false, allowFreeText: true, options: [{ label: '物流问题', description: '5 条，不影响商品评分', recommended: true }, { label: '商品问题', description: '计入商品评分' }] }],
+}
+const refunds: SampleQuestion = {
+  id: 'refunds',
+  taskId: 'orders',
+  questions: [{ id: 'refund', header: '退款订单', question: '退款订单是否计入销售额？', multiSelect: false, allowFreeText: true, options: [{ label: '不计入', description: '销售额 ¥18,640' }, { label: '计入', description: '销售额 ¥19,352' }] }],
+}
+
+/** 正在等客户回答的，按提问的先后。 */
+export const sampleQuestions: Partial<Record<TeamworkSampleName, ReadonlyArray<SampleQuestion>>> = { questioned: [damagedParcels], questionedTwice: [damagedParcels, refunds] }
 
 /** 撤销以后每个文件、每份成果都标成已撤销。 */
 export function undoAll(teamwork: Teamwork, changeIds: ReadonlyArray<string> = teamwork.changes.map(({ id }) => id)): Teamwork {

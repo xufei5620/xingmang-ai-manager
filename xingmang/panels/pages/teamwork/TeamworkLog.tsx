@@ -1,3 +1,4 @@
+import { QuestionRecord } from '../conversation/QuestionRecord'
 import type { ReactNode } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
@@ -48,19 +49,6 @@ export function TraceRow({ icon, text, detail, wrap, onOpen }: { icon: IconName;
     : <div className={classNames('teamwork-trace', wrap && 'returned')}>{content}</div>
 }
 
-function AnsweredQuestion({ entry }: { entry: Extract<TeamworkEntry, { kind: 'question-answered' }> }) {
-  return (
-    <dl className="teamwork-answers">
-      {entry.answers.map(({ question, answer, secret }) => (
-        <div key={question}>
-          <dt>{question}</dt>
-          <dd className={answer ? undefined : 'skipped'}>{answer ? <>{secret && <Icon name="lock" size={14} />}{secret ? '已填写' : answer}</> : '已跳过'}</dd>
-        </div>
-      ))}
-    </dl>
-  )
-}
-
 function CoordinatorEntryRow({ entry, teamwork, onOpenTask }: { entry: CoordinatorEntry; teamwork: Teamwork; onOpenTask(taskId: string): void }) {
   if (entry.kind === 'coordinator-message') return <div className="teamwork-text">{entry.text}</div>
   if (entry.kind === 'notice') return <TraceRow icon={entry.icon} text={entry.text} />
@@ -86,7 +74,7 @@ export function TeamworkEntries({ teamwork, onOpenTask }: { teamwork: Teamwork; 
     }
     return block.entry.kind === 'customer-message'
       ? <CustomerBubble key={block.entry.id}>{block.entry.text}</CustomerBubble>
-      : <AnsweredQuestion key={block.entry.id} entry={block.entry} />
+      : <QuestionRecord key={block.entry.id} entries={block.entry.answers.map((answer) => answer.secret && answer.answer ? { ...answer, answer: '已填写' } : answer)} />
   })
 }
 

@@ -48,9 +48,9 @@ describe('teamwork page', () => {
 
   it('names every file that starting agrees to, and says what still asks', () => {
     const html = render(teamworkSamples.consenting)
-    expect(html).toContain('开始后将写入：订单汇总.xlsx、2026 年汇总.xlsx、评价摘要.docx、同行价格.xlsx、经营周报.docx')
+    expect(html).toContain('将修改 2026 年汇总.xlsx，并新建以上 4 个文件')
     expect(html).toContain('写入其他文件、删除文件和运行命令前，仍需您确认')
-    expect(render(teamworkSamples.planned)).not.toContain('开始后将写入')
+    expect(render(teamworkSamples.planned)).not.toContain('teamwork-plan-consent')
   })
 
   it('cannot start while something is missing, and says what', () => {

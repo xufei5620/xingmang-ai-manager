@@ -52,7 +52,7 @@ export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewA
           <>
             <div className="teamwork-review-heading">
               <h3>检查</h3>
-              {completed && <ProviderMenu className="xm-button quiet" label="检查此任务的 AI" width={248} providers={listReviewers(task, providers)} selectedId={task.reviewerId} onSelect={(id) => onReviewAgain(task.id, id)}>由其他 AI 检查</ProviderMenu>}
+              {completed && <ProviderMenu alignRight className="xm-button quiet" label="检查此任务的 AI" width={248} providers={listReviewers(task, providers)} selectedId={task.reviewerId} onSelect={(id) => onReviewAgain(task.id, id)}>由其他 AI 检查</ProviderMenu>}
             </div>
             <div className="teamwork-card teamwork-reviews">
               {task.reviews.map((review) => {

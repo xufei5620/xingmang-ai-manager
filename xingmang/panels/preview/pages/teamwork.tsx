@@ -31,6 +31,7 @@ export default definePreviewPage<TeamworkScenario>({
     多AI分工25_大文件确认: { data: { sample: 'oversized' } },
     多AI分工26_大文件无法撤销: { data: { sample: 'videoFinished', tab: 'result', dialog: 'undo' } },
     AI提问16_分工中的提问: { data: { sample: 'questioned' } },
+    AI提问17_多个AI同时提问: { data: { sample: 'questionedTwice' } },
     AI提问18_分工中已回答: { data: { sample: 'answered' } },
     多AI分工27_设为Bot带记忆: { data: { sample: 'finished', tab: 'result', dialog: 'bot', withMemory: true } },
     多AI分工_深色1_任务清单: { theme: 'dark', data: { sample: 'planned' } },

@@ -11,6 +11,8 @@ interface ProviderMenuProps {
   className: string
   triggerLabel?: string
   disabled?: boolean
+  /** 按钮在右边时用，菜单的右边跟按钮对齐。 */
+  alignRight?: boolean
   providers: ReadonlyArray<TeamworkProvider>
   selectedId?: string
   coordinatorId?: string
@@ -35,7 +37,7 @@ export function ProviderMenu(props: ProviderMenuProps) {
         {props.children}<Icon name="chevron-down" size={15} />
       </button>
       {open && (
-        <Popover compact anchor={anchor} width={props.width} label={props.label} onClose={() => setOpen(false)}>
+        <Popover compact anchor={anchor} boundary={props.alignRight ? anchor : undefined} width={props.width} label={props.label} onClose={() => setOpen(false)}>
           <PopoverCard>
             <div className="teamwork-menu-heading">{props.label}</div>
             {props.providers.map(({ id, name, logo, unavailableLabel }) => {
