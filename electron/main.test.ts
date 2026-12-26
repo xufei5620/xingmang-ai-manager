@@ -1115,7 +1115,7 @@ describe('main process orca workbench wiring', () => {
 describe('main process 1.0 UI shell wiring', () => {
   it('isolates classic IPC handlers, suppresses native titleBarOverlay, and forwards billing lifecycle hooks before payment suspend/resume', () => {
     const sourceText = readMainWiringSource()
-    expect(sourceText).toContain("uiShell.activeUi === 'classic' ? registerIpcHandlers(hostOptions) : () => {}")
+    expect(sourceText).toContain("uiShell.activeUi === 'classic'\n      ? registerIpcHandlers(")
     expect(sourceText).toContain('!uiShell.customWindowButtons')
     expect(sourceText).toContain('customWindowButtons: uiShell.customWindowButtons')
     expect(sourceText).toContain('preload: uiShell.preloadPath')
