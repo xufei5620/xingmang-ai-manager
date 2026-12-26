@@ -337,15 +337,173 @@ export type ChatContextUsage =
       readonly windowTokens: number
       readonly reason: 'before-first-reply' | 'usage-unreported'
     }
-  | {
-      readonly status: 'known'
-      readonly usedTokens: number
-      readonly windowTokens: number
-      readonly percentage: number
-      readonly estimated: boolean
-      readonly critical: boolean
-      readonly breakdown: readonly ChatContextUsageBreakdownRow[]
-    }
+    | {
+        readonly status: 'known'
+        readonly usedTokens: number
+        readonly windowTokens: number
+        readonly percentage: number
+        readonly estimated: boolean
+        readonly critical: boolean
+        readonly excludesSubagents?: boolean
+        readonly breakdown: readonly ChatContextUsageBreakdownRow[]
+      }
+
+export const CHAT_ACTIVITY_KINDS = [
+  'thinking',
+  'read-file',
+  'list-directory',
+  'search',
+  'command',
+  'edit-file',
+  'web',
+  'connector',
+  'subagent',
+  'other',
+] as const
+
+export type ChatActivityKind = (typeof CHAT_ACTIVITY_KINDS)[number]
+
+export const CHAT_ACTIVITY_STATUSES = ['running', 'completed', 'failed', 'denied', 'stopped'] as const
+
+export type ChatActivityStatus = (typeof CHAT_ACTIVITY_STATUSES)[number]
+
+export interface ChatSubagentRef {
+  readonly subagentId: string
+  readonly displayName: string
+  readonly taskSummary: string
+  readonly status?: ChatActivityStatus
+}
+
+export interface ChatActivityRecord {
+  readonly activityId: string
+  readonly sequence: number
+  readonly kind: ChatActivityKind
+  readonly status: ChatActivityStatus
+  readonly label?: string
+  readonly awaitingApproval?: true
+  readonly durationMs?: number
+  readonly fileNames?: readonly string[]
+  readonly command?: string
+  readonly output?: string
+  readonly outputTruncated?: boolean
+  readonly connectorName?: string
+  readonly subagent?: ChatSubagentRef
+}
+
+export const CHAT_FILE_CHANGE_KINDS = ['added', 'modified', 'deleted', 'renamed'] as const
+
+export type ChatFileChangeKind = (typeof CHAT_FILE_CHANGE_KINDS)[number]
+
+export const CHAT_FILE_CHANGE_SCAN_LIMITS = {
+  maxScannedFiles: 20_000,
+  maxDiffPreviewBytes: 256 * 1024,
+  maxDiffPreviewLines: 2_000,
+} as const
+
+export interface ChatFileChangeItem {
+  readonly changeId: string
+  readonly relativePath: string
+  readonly previousRelativePath?: string
+  readonly kind: ChatFileChangeKind
+  readonly linesAdded?: number
+  readonly linesRemoved?: number
+  readonly isText: boolean
+  readonly outsideProjectFolder: boolean
+  readonly sizeBytes?: number
+}
+
+export interface ChatTurnFileChanges {
+  readonly turnId: string
+  readonly items: readonly ChatFileChangeItem[]
+  readonly totalCount: number
+  readonly complete: boolean
+}
+
+export interface ChatFileChangeRefInput {
+  readonly conversationId: string
+  readonly changeId: string
+}
+
+export interface ChatFileChangeDiffResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly relativePath: string
+  readonly previousRelativePath?: string
+  readonly kind: ChatFileChangeKind
+  readonly diffText: string
+  readonly truncated: boolean
+  readonly linesAdded?: number
+  readonly linesRemoved?: number
+}
+
+export interface ChatOpenFileChangeResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly action: 'opened-in-system-app' | 'revealed-in-folder'
+  readonly customerMessage?: string
+}
+
+export interface ChatRevealFileChangeResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly revealed: true
+}
+
+export const CHAT_APPROVAL_KINDS = [
+  'command',
+  'edit-file',
+  'delete-file',
+  'ambiguous-delete',
+  'network',
+  'external-folder',
+  'connector',
+  'other',
+] as const
+
+export type ChatApprovalKind = (typeof CHAT_APPROVAL_KINDS)[number]
+
+export const CHAT_TRASH_DISPOSITIONS = ['trash', 'permanent', 'unknown'] as const
+
+export type ChatTrashDisposition = (typeof CHAT_TRASH_DISPOSITIONS)[number]
+
+export interface ChatApprovalFileItem {
+  readonly displayName: string
+  readonly sizeBytes?: number
+  readonly outsideProjectFolder: boolean
+  readonly previewDiff?: string
+}
+
+export interface ChatApprovalDetails {
+  readonly kind: ChatApprovalKind
+  readonly aiPurpose?: string
+  readonly command?: string
+  readonly commandIncomplete?: boolean
+  readonly files: readonly ChatApprovalFileItem[]
+  readonly folderName?: string
+  readonly folderHoverLabel?: string
+  readonly connectorName?: string
+  readonly trashDisposition: ChatTrashDisposition
+  readonly subagent?: ChatSubagentRef
+  readonly queuePosition: number
+  readonly queueTotal: number
+  readonly mustShowCommand: boolean
+  readonly allowOnceSupported: boolean
+}
+
+export const CHAT_PLAN_DECISIONS = ['continue-refining', 'start-execution'] as const
+
+export type ChatPlanDecision = (typeof CHAT_PLAN_DECISIONS)[number]
+
+export const CHAT_TURN_STOP_REASONS = [
+  'user-stopped',
+  'network-disconnected',
+  'tool-exited',
+  'app-restarted',
+  'insufficient-balance',
+  'context-full',
+] as const
+
+export type ChatTurnStopReason = (typeof CHAT_TURN_STOP_REASONS)[number]
 
 export interface ChatPermissionPromptRequest {
   readonly kind: 'permission'
@@ -356,6 +514,7 @@ export interface ChatPermissionPromptRequest {
   readonly toolName: string
   readonly summary?: string
   readonly allowAlwaysSupported: boolean
+  readonly approval?: ChatApprovalDetails
   readonly createdAt: string
 }
 
@@ -395,7 +554,19 @@ export interface ChatQuestionPromptRequest {
   readonly createdAt: string
 }
 
-export type ChatInteractiveRequest = ChatPermissionPromptRequest | ChatQuestionPromptRequest
+export interface ChatPlanPromptRequest {
+  readonly kind: 'plan'
+  readonly requestId: string
+  readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
+  readonly title?: string
+  readonly planMarkdown: string
+  readonly summary?: string
+  readonly createdAt: string
+}
+
+export type ChatInteractiveRequest = ChatPermissionPromptRequest | ChatQuestionPromptRequest | ChatPlanPromptRequest
 
 export type ChatInteractiveResponseInput =
   | {
@@ -416,6 +587,14 @@ export type ChatInteractiveResponseInput =
       readonly unanswered?: boolean
       /** 按题号存放客户自行输入的文字回答（仅用于允许自由输入的题目；若 answers 与 freeTextAnswers 中均未包含某个题号即表示该题未回答；单选题不可同时提交选项与自由输入，多选题允许同时提交）。 */
       readonly freeTextAnswers?: Readonly<Record<string, string>>
+      readonly sessionRevision?: number
+    }
+  | {
+      readonly kind: 'plan'
+      readonly conversationId: string
+      readonly requestId: string
+      readonly decision: ChatPlanDecision
+      readonly feedback?: string
       readonly sessionRevision?: number
     }
 
@@ -468,6 +647,12 @@ export type ChatErrorCode =
   | 'ATTACHMENT_NOT_FOUND'
   | 'SKILL_UNSUPPORTED'
   | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_READ_FAILED'
+  | 'FILE_CHANGE_NOT_FOUND'
+  | 'FILE_CHANGE_NOT_TEXT'
+  | 'FILE_CHANGE_DELETED'
+  | 'TOOL_EXITED'
+  | 'APP_RESTARTED'
   | 'TURN_ALREADY_RUNNING'
   | 'TURN_NOT_RUNNING'
   | 'TURN_MISMATCH'
@@ -488,6 +673,9 @@ export interface ChatMessageRecord {
   readonly createdAt: string
   readonly status: 'streaming' | 'completed' | 'stopped' | 'failed'
   readonly toolName?: string
+  readonly activity?: ChatActivityRecord
+  readonly fileChanges?: ChatTurnFileChanges
+  readonly stopReason?: ChatTurnStopReason
   readonly failure?: UiDomainError<ChatErrorCode>
 }
 
@@ -508,14 +696,28 @@ export interface ChatConversationSummary {
   readonly fastMode: boolean | null
   readonly contextUsage: ChatContextUsage
   readonly hasPendingRequest: boolean
+  readonly lastStopReason?: ChatTurnStopReason | null
   readonly nativeAppAccess: ChatNativeAppAccessInfo
   readonly createdAt: string
   readonly updatedAt: string
 }
 
+export interface ChatGetConversationInput {
+  readonly conversationId: string
+  readonly beforeMessageId?: string
+  readonly limit?: number
+}
+
+export interface ChatConversationHistoryPagination {
+  readonly hasEarlier: boolean
+  readonly nextBeforeMessageId: string | null
+  readonly earlierLoadError?: UiDomainError<ChatErrorCode> | null
+}
+
 export interface ChatConversationDetail extends ChatConversationSummary {
   readonly messages: readonly ChatMessageRecord[]
   readonly pendingRequest: ChatInteractiveRequest | null
+  readonly historyPagination?: ChatConversationHistoryPagination
 }
 
 export interface ChatConversationListPage {
@@ -734,6 +936,7 @@ export type ChatDomainEvent =
       readonly turnId: string
       readonly message: ChatMessageRecord
       readonly contextUsage: ChatContextUsage
+      readonly fileChanges?: ChatTurnFileChanges
     }
   | {
       readonly type: 'turn-stopped'
@@ -741,6 +944,7 @@ export type ChatDomainEvent =
       readonly conversationId: string
       readonly turnId: string
       readonly partialMessageId?: string
+      readonly reason?: ChatTurnStopReason
     }
   | {
       readonly type: 'turn-failed'
@@ -748,6 +952,7 @@ export type ChatDomainEvent =
       readonly conversationId: string
       readonly turnId: string
       readonly error: UiDomainError<ChatErrorCode>
+      readonly stopReason?: ChatTurnStopReason
     }
   | {
       readonly type: 'voice-input-state-changed'
@@ -792,7 +997,10 @@ export interface ChatDomainService {
     readonly cursor?: string
     readonly limit?: number
   }): Promise<UiResult<ChatConversationListPage, ChatErrorCode>>
-  getConversation(input: { readonly conversationId: string }): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
+  getConversation(input: ChatGetConversationInput): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
+  getFileChangeDiff(input: ChatFileChangeRefInput): Promise<UiResult<ChatFileChangeDiffResult, ChatErrorCode>>
+  openFileChangeInSystemApp(input: ChatFileChangeRefInput): Promise<UiResult<ChatOpenFileChangeResult, ChatErrorCode>>
+  revealFileChangeInFolder(input: ChatFileChangeRefInput): Promise<UiResult<ChatRevealFileChangeResult, ChatErrorCode>>
   createConversation(input: ChatCreateConversationInput): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
   updateConversationOptions(
     input: ChatUpdateConversationOptionsInput,

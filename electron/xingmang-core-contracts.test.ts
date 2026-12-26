@@ -11,7 +11,10 @@ import {
   UI_BACKEND_METHOD_IDS,
   createMockUiBackend,
   type BillingDomainEvent,
+  type ChatContextUsage,
   type ChatDomainEvent,
+  type ChatMessageRecord,
+  type ChatTurnFileChanges,
   type SubscriptionPaymentInput,
 } from '../xingmang/core'
 
@@ -571,7 +574,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.firstRun).map((m) => `firstRun.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(114)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(117)
     expect(Object.keys(backend.taskRollback)).toHaveLength(10)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)
@@ -2811,5 +2814,331 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(partialOk.ok).toBe(true)
     const afterPartial = await partialBackend.chat.getConversation({ conversationId: pConvId })
     expect(afterPartial.ok && afterPartial.data.runState).toBe('idle')
+  })
+
+  it('M1-27a: covers activity, fileChanges (ID-only diff/open/reveal), approval safety gates, plan confirmation, stopReasons, historyPagination & excludesSubagents', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm', platform: 'windows' })
+    const events: ChatDomainEvent[] = []
+    backend.chat.subscribe((ev) => events.push(ev))
+
+    const convRes = await backend.chat.createConversation({ providerId: 'codex', modelId: 'gpt-5.4' })
+    expect(convRes.ok).toBe(true)
+    if (!convRes.ok) return
+    const convId = convRes.data.conversationId
+
+    // 1. 分页读取（historyPagination）、10 种 activity 状态、fileChanges、excludesSubagents 与 3 个纯 ID 接口
+    const seededMessages: ChatMessageRecord[] = []
+    const expectedKinds = [
+      'thinking',
+      'read-file',
+      'list-directory',
+      'search',
+      'command',
+      'edit-file',
+      'web',
+      'connector',
+      'subagent',
+      'other',
+    ] as const
+    for (let i = 0; i < expectedKinds.length; i += 1) {
+      const kind = expectedKinds[i]!
+      seededMessages.push({
+        messageId: `msg-page-${i + 1}`,
+        turnId: `turn-page-${Math.floor(i / 2) + 1}`,
+        role: 'tool',
+        content: `执行步骤 ${kind}`,
+        createdAt: new Date(Date.now() + i * 1000).toISOString(),
+        status: i === 2 ? 'failed' : 'completed',
+        activity: {
+          activityId: `act-${i + 1}`,
+          sequence: i + 1,
+          kind,
+          status: i === 2 ? 'failed' : 'completed',
+          durationMs: 1200 + i * 100,
+          ...(i === 1 ? { fileNames: ['src/app.ts'] } : {}),
+          ...(i === 4 ? { command: 'npm test', output: 'ok', outputTruncated: true } : {}),
+          ...(i === 7 ? { connectorName: '飞书' } : {}),
+          ...(i === 8
+            ? {
+                awaitingApproval: true as const,
+                subagent: {
+                  subagentId: 'sub-1',
+                  displayName: 'Codex 子智能体',
+                  taskSummary: '核对接口改动',
+                  status: 'running' as const,
+                },
+              }
+            : {}),
+        },
+      })
+    }
+
+    const longDiff = Array.from({ length: 2100 }, (_, idx) => `+line-${idx + 1}`).join('\n')
+    const turnChanges: ChatTurnFileChanges = {
+      turnId: 'turn-page-5',
+      totalCount: 4,
+      complete: true,
+      items: [
+        {
+          changeId: 'chg-doc-1',
+          relativePath: 'docs/report.md',
+          kind: 'added',
+          linesAdded: 12,
+          linesRemoved: 0,
+          isText: true,
+          outsideProjectFolder: false,
+        },
+        {
+          changeId: 'chg-script-2',
+          relativePath: 'scripts/deploy.ps1',
+          kind: 'modified',
+          linesAdded: 2100,
+          linesRemoved: 1,
+          isText: true,
+          outsideProjectFolder: false,
+        },
+        {
+          changeId: 'chg-bin-3',
+          relativePath: 'assets/preview.png',
+          kind: 'modified',
+          isText: false,
+          outsideProjectFolder: true,
+          sizeBytes: 4096,
+        },
+        {
+          changeId: 'chg-del-4',
+          relativePath: 'old-temp.txt',
+          kind: 'deleted',
+          isText: true,
+          outsideProjectFolder: false,
+        },
+      ],
+    }
+    seededMessages.push({
+      messageId: 'msg-page-final',
+      turnId: 'turn-page-5',
+      role: 'assistant',
+      content: '全部步骤已完成。',
+      createdAt: new Date(Date.now() + 20_000).toISOString(),
+      status: 'completed',
+      fileChanges: turnChanges,
+    })
+
+    backend.mockChat.seedMessagesAndFileChanges(convId, seededMessages, {
+      'chg-doc-1': {
+        item: turnChanges.items[0]!,
+        diffText: '--- /dev/null\n+++ b/docs/report.md\n@@ -0,0 +1,2 @@\n+# Report\n',
+      },
+      'chg-script-2': {
+        item: turnChanges.items[1]!,
+        diffText: longDiff,
+      },
+      'chg-bin-3': {
+        item: turnChanges.items[2]!,
+        diffText: '',
+      },
+      'chg-del-4': {
+        item: turnChanges.items[3]!,
+        diffText: '',
+      },
+    })
+
+    // 分页拉取最新 4 条，再向前拉取 4 条；listConversations 摘要绝不包含 historyPagination
+    const page1 = await backend.chat.getConversation({ conversationId: convId, limit: 4 })
+    expect(page1.ok).toBe(true)
+    if (!page1.ok) return
+    expect(page1.data.messages).toHaveLength(4)
+    expect(page1.data.historyPagination?.hasEarlier).toBe(true)
+    expect(page1.data.historyPagination?.nextBeforeMessageId).toBe(page1.data.messages[0]!.messageId)
+    expect(page1.data.messages.at(-1)?.fileChanges?.items).toHaveLength(4)
+
+    const page2 = await backend.chat.getConversation({
+      conversationId: convId,
+      beforeMessageId: page1.data.historyPagination!.nextBeforeMessageId!,
+      limit: 4,
+    })
+    expect(page2.ok && page2.data.messages).toHaveLength(4)
+    expect(page2.ok && page2.data.historyPagination?.hasEarlier).toBe(true)
+
+    const summaryList = await backend.chat.listConversations()
+    expect(summaryList.ok).toBe(true)
+    if (summaryList.ok) {
+      const targetSummary = summaryList.data.items.find((c) => c.conversationId === convId)
+      expect(targetSummary && 'historyPagination' in targetSummary).toBe(false)
+    }
+
+    // 整段读取失败 & 较早段读取失败各自独立返回 CONVERSATION_READ_FAILED
+    backend.mockChat.setNextFailure('getConversation', {
+      code: 'CONVERSATION_READ_FAILED',
+      customerMessage: '对话内容读取失败',
+      retryable: true,
+      actionHint: 'retry',
+    })
+    const wholeReadFail = await backend.chat.getConversation({ conversationId: convId })
+    expect(!wholeReadFail.ok && wholeReadFail.error.code).toBe('CONVERSATION_READ_FAILED')
+
+    backend.mockChat.setNextFailure('getConversationEarlier', {
+      code: 'CONVERSATION_READ_FAILED',
+      customerMessage: '较早的内容读取失败',
+      retryable: true,
+      actionHint: 'retry',
+    })
+    const earlierReadFail = await backend.chat.getConversation({
+      conversationId: convId,
+      beforeMessageId: page1.data.historyPagination!.nextBeforeMessageId!,
+      limit: 4,
+    })
+    expect(!earlierReadFail.ok && earlierReadFail.error.code).toBe('CONVERSATION_READ_FAILED')
+
+    // 3 个纯 ID 接口校验：目录穿越拒收、截断预览、非文本/已删除报错、脚本安全降级、文件夹定位
+    for (const badChangeId of ['../secret.txt', 'C:\\Windows\\win.ini', 'a/b.ts', 'file:///etc/passwd']) {
+      const badDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: badChangeId })
+      const badOpen = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: badChangeId })
+      const badReveal = await backend.chat.revealFileChangeInFolder({ conversationId: convId, changeId: badChangeId })
+      expect(!badDiff.ok && badDiff.error.code).toBe('INVALID_INPUT')
+      expect(!badOpen.ok && badOpen.error.code).toBe('INVALID_INPUT')
+      expect(!badReveal.ok && badReveal.error.code).toBe('INVALID_INPUT')
+    }
+
+    const docDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-doc-1' })
+    expect(docDiff.ok && docDiff.data.truncated).toBe(false)
+    const scriptDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-script-2' })
+    expect(scriptDiff.ok && scriptDiff.data.truncated).toBe(true)
+    const binDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-bin-3' })
+    expect(!binDiff.ok && binDiff.error.code).toBe('FILE_CHANGE_NOT_TEXT')
+    const delDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-del-4' })
+    expect(!delDiff.ok && delDiff.error.code).toBe('FILE_CHANGE_DELETED')
+
+    const openDoc = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: 'chg-doc-1' })
+    expect(openDoc.ok && openDoc.data.action).toBe('opened-in-system-app')
+    const openScript = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: 'chg-script-2' })
+    expect(openScript.ok && openScript.data.action).toBe('revealed-in-folder')
+    const revealDoc = await backend.chat.revealFileChangeInFolder({ conversationId: convId, changeId: 'chg-doc-1' })
+    expect(revealDoc.ok && revealDoc.data.revealed).toBe(true)
+
+    // 2. 批准卡片硬规则：commandIncomplete 或 allowOnceSupported === false 时严禁批准，且保留原 pendingRequest
+    const rev = backend.getSessionRevision()
+    backend.mockChat.injectPendingRequest(convId, {
+      kind: 'permission',
+      requestId: 'req-incomplete-1',
+      conversationId: convId,
+      turnId: 'turn-incomplete-1',
+      sessionRevision: rev,
+      toolName: 'Bash',
+      allowAlwaysSupported: false,
+      approval: {
+        kind: 'ambiguous-delete',
+        aiPurpose: undefined,
+        command: 'rm -rf "$TARGET"',
+        commandIncomplete: true,
+        files: [],
+        folderName: 'workspace-demo',
+        trashDisposition: 'unknown',
+        subagent: {
+          subagentId: 'sub-2',
+          displayName: 'Codex 子智能体',
+          taskSummary: '清理构建临时目录',
+        },
+        queuePosition: 1,
+        queueTotal: 2,
+        mustShowCommand: true,
+        allowOnceSupported: false,
+      },
+      createdAt: new Date().toISOString(),
+    })
+
+    const blockedAllowOnce = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-incomplete-1',
+      decision: 'allow-once',
+    })
+    expect(!blockedAllowOnce.ok && blockedAllowOnce.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+    const stillPending = await backend.chat.getConversation({ conversationId: convId })
+    expect(stillPending.ok && stillPending.data.pendingRequest?.requestId).toBe('req-incomplete-1')
+
+    const denyRes = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-incomplete-1',
+      decision: 'deny',
+    })
+    expect(denyRes.ok && denyRes.data.runState).toBe('idle')
+
+    // 3. 计划确认卡片：continue-refining 回到输入框 & start-execution 完成本轮
+    backend.mockChat.injectPendingRequest(convId, {
+      kind: 'plan',
+      requestId: 'req-plan-1',
+      conversationId: convId,
+      turnId: 'turn-plan-1',
+      sessionRevision: rev,
+      title: '计划已制定',
+      planMarkdown: '1. 新增契约类型\n2. 补充离线测试',
+      createdAt: new Date().toISOString(),
+    })
+    const refineRes = await backend.chat.respondInteractiveRequest({
+      kind: 'plan',
+      conversationId: convId,
+      requestId: 'req-plan-1',
+      decision: 'continue-refining',
+      feedback: '先保留现有字段兼容',
+    })
+    expect(refineRes.ok && refineRes.data.runState).toBe('idle')
+    expect(events.some((ev) => ev.type === 'turn-completed' && ev.turnId === 'turn-plan-1')).toBe(false)
+
+    backend.mockChat.injectPendingRequest(convId, {
+      kind: 'plan',
+      requestId: 'req-plan-2',
+      conversationId: convId,
+      turnId: 'turn-plan-2',
+      sessionRevision: rev,
+      title: '计划已制定',
+      planMarkdown: '1. 定稿方案\n2. 推进执行',
+      createdAt: new Date().toISOString(),
+    })
+    const execPlanRes = await backend.chat.respondInteractiveRequest({
+      kind: 'plan',
+      conversationId: convId,
+      requestId: 'req-plan-2',
+      decision: 'start-execution',
+    })
+    expect(execPlanRes.ok && execPlanRes.data.runState).toBe('idle')
+    expect(events.some((ev) => ev.type === 'turn-completed' && ev.turnId === 'turn-plan-2')).toBe(true)
+
+    // 4. 停止/中断原因区分：user-stopped vs network-disconnected vs tool-exited vs app-restarted & excludesSubagents
+    const stopSend = await backend.chat.sendMessage({ conversationId: convId, text: '测试停止原因' })
+    expect(stopSend.ok && stopSend.data.accepted).toBe(true)
+    const stopped = await backend.chat.stopTurn({ conversationId: convId })
+    expect(stopped.ok).toBe(true)
+    const stopEvent = events.filter((ev) => ev.type === 'turn-stopped').at(-1)
+    expect(stopEvent?.type === 'turn-stopped' && stopEvent.reason).toBe('user-stopped')
+
+    backend.mockChat.simulateTurnInterruption(convId, 'tool-exited', {
+      code: 'TOOL_EXITED',
+      customerMessage: 'Codex 已退出，未完成的部分需要手动继续',
+      retryable: true,
+      actionHint: 'retry',
+    })
+    const toolFailEvent = events.filter((ev) => ev.type === 'turn-failed').at(-1)
+    expect(toolFailEvent?.type === 'turn-failed' && toolFailEvent.stopReason).toBe('tool-exited')
+    const afterToolExit = await backend.chat.getConversation({ conversationId: convId })
+    expect(afterToolExit.ok && afterToolExit.data.lastStopReason).toBe('tool-exited')
+
+    const knownUsageWithFlag: ChatContextUsage = {
+      status: 'known',
+      usedTokens: 10_000,
+      windowTokens: 200_000,
+      percentage: 5,
+      estimated: false,
+      critical: false,
+      excludesSubagents: true,
+      breakdown: [{ name: '对话正文', tokens: 10_000, percentage: 5 }],
+    }
+    expect(knownUsageWithFlag.excludesSubagents).toBe(true)
+
+    // 5. 切号隔离：切换账号后旧 changeId 无法访问
+    backend.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: 1 })
+    const crossAccountDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-doc-1' })
+    expect(!crossAccountDiff.ok && crossAccountDiff.error.code).toBe('ACCOUNT_SWITCHED')
   })
 })

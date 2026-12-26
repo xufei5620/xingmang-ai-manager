@@ -1,7 +1,10 @@
 import {
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+  CHAT_FILE_CHANGE_SCAN_LIMITS,
+  CHAT_PLAN_DECISIONS,
   CHAT_QUESTION_LIMITS,
   CHAT_VOICE_INPUT_STATES,
+  type ChatApprovalDetails,
   type ChatAttachmentCompatibilityWarning,
   type ChatAttachmentKind,
   type ChatAttachmentLimits,
@@ -24,7 +27,11 @@ import {
   type ChatErrorCode,
   type ChatFastModeState,
   type ChatFastModeSupport,
+  type ChatFileChangeDiffResult,
+  type ChatFileChangeItem,
+  type ChatFileChangeRefInput,
   type ChatForkToCliResult,
+  type ChatGetConversationInput,
   type ChatInteractionMode,
   type ChatInteractiveRequest,
   type ChatInteractiveResponseInput,
@@ -33,10 +40,12 @@ import {
   type ChatMessageRecord,
   type ChatMissingDefaultNotice,
   type ChatModelOption,
+  type ChatOpenFileChangeResult,
   type ChatOpenInNativeAppResult,
   type ChatOpenSystemMicrophoneSettingsResult,
   type ChatPermissionMode,
   type ChatPermissionSupport,
+  type ChatPlanDecision,
   type ChatProjectFolderRef,
   type ChatProviderCatalogSnapshot,
   type ChatProviderOption,
@@ -44,6 +53,7 @@ import {
   type ChatQuestionPromptRequest,
   type ChatRemoveAttachmentInput,
   type ChatRemoveAttachmentResult,
+  type ChatRevealFileChangeResult,
   type ChatSelectAttachmentsInput,
   type ChatSelectAttachmentsResult,
   type ChatSelectProjectFolderInput,
@@ -57,6 +67,8 @@ import {
   type ChatStopTurnResult,
   type ChatStopVoiceInputInput,
   type ChatStopVoiceInputResult,
+  type ChatTurnFileChanges,
+  type ChatTurnStopReason,
   type ChatUpdateConversationOptionsInput,
   type ChatUpdateDefaultsInput,
   type ChatVoiceInputSnapshot,
@@ -169,6 +181,9 @@ const DEFAULT_ATTACHMENT_LIMITS: ChatAttachmentLimits = {
 
 const VALID_ATTACHMENT_SOURCES = new Set<ChatAttachmentSource>(['dialog', 'paste', 'drop'])
 const SKILL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
+const OPAQUE_CHANGE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
+const EXECUTABLE_FILE_SUFFIX_PATTERN =
+  /\.(?:exe|bat|cmd|ps1|psm1|psd1|sh|bash|zsh|vbs|vbe|wsf|wsh|msi|msp|scr|com|pif|hta|app|command|js|mjs|cjs|ts|mts|cts|py|rb|pl)$/i
 const SAFE_MIME_TYPE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,127}$/
 const SENSITIVE_DISPLAY_PREFIX_PATTERN = /(?:^|\b)(?:sk-|ghp_|gho_|ghu_|ghs_|AKIA|Bearer\s+)/i
 const NON_TEXT_BINARY_MIME_PREFIXES = ['audio/', 'video/', 'font/'] as const
@@ -179,6 +194,44 @@ const NON_TEXT_BINARY_MIME_EXACT = new Set([
   'application/gzip',
   'application/x-tar',
 ])
+
+interface SeededFileDiffEntry {
+  readonly item: ChatFileChangeItem
+  readonly diffText: string
+}
+
+function parseOpaqueChangeId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !OPAQUE_CHANGE_ID_PATTERN.test(trimmed)) return null
+  if (trimmed.includes('..') || /[\\/]/.test(trimmed)) return null
+  if (/^[a-zA-Z]:/.test(trimmed) || /^file:/i.test(trimmed)) return null
+  return trimmed
+}
+
+function isExecutableRelativeName(relativeName: string): boolean {
+  const normalized = relativeName.replaceAll('\\', '/')
+  const baseName = normalized.split('/').pop() ?? normalized
+  return EXECUTABLE_FILE_SUFFIX_PATTERN.test(baseName)
+}
+
+function buildTruncatedDiffResult(diffText: string): { readonly text: string; readonly truncated: boolean } {
+  const lines = diffText.split(/\r?\n/)
+  let truncated = false
+  let candidate = diffText
+  if (lines.length > CHAT_FILE_CHANGE_SCAN_LIMITS.maxDiffPreviewLines) {
+    candidate = lines.slice(0, CHAT_FILE_CHANGE_SCAN_LIMITS.maxDiffPreviewLines).join('\n')
+    truncated = true
+  }
+  const encoder = new TextEncoder()
+  const encoded = encoder.encode(candidate)
+  if (encoded.byteLength > CHAT_FILE_CHANGE_SCAN_LIMITS.maxDiffPreviewBytes) {
+    const decoder = new TextDecoder('utf-8', { fatal: false })
+    candidate = decoder.decode(encoded.slice(0, CHAT_FILE_CHANGE_SCAN_LIMITS.maxDiffPreviewBytes))
+    truncated = true
+  }
+  return { text: candidate, truncated }
+}
 
 function isImageMimeType(mimeType: string | undefined): boolean {
   return typeof mimeType === 'string' && mimeType.trim().toLowerCase().startsWith('image/')
@@ -684,7 +737,12 @@ function resolveDefaultEffort(model: ChatModelOption): string | null {
 }
 
 function toSummary(detail: ChatConversationDetail): ChatConversationSummary {
-  const { messages: _messages, pendingRequest: _pendingRequest, ...summary } = detail
+  const {
+    messages: _messages,
+    pendingRequest: _pendingRequest,
+    historyPagination: _historyPagination,
+    ...summary
+  } = detail
   return summary
 }
 
@@ -807,6 +865,19 @@ function buildSeedConversations(
   if (scenario === 'awaiting-answer') {
     const permConvId = scopedId('conv-await-permission', rev)
     const permTurnId = `turn-perm-r${rev}-1`
+    const permApproval: ChatApprovalDetails = {
+      kind: 'command',
+      aiPurpose: '检查当前工作区改动与暂存状态',
+      command: 'git status --short',
+      commandIncomplete: false,
+      files: [],
+      folderName: 'workspace-demo',
+      trashDisposition: 'unknown',
+      queuePosition: 1,
+      queueTotal: 1,
+      mustShowCommand: false,
+      allowOnceSupported: true,
+    }
     const permissionReq: ChatInteractiveRequest = {
       kind: 'permission',
       requestId: `req-perm-r${rev}-1`,
@@ -816,6 +887,7 @@ function buildSeedConversations(
       toolName: 'Bash',
       summary: '运行本地只读状态检查命令',
       allowAlwaysSupported: false,
+      approval: permApproval,
       createdAt: nowIso,
     }
 
@@ -1277,6 +1349,17 @@ export interface MockChatController {
   setAsyncGate(hook: ChatMockAsyncGateHook | null): void
   setNextFailure(operation: string, error: UiDomainError<ChatErrorCode> | null): void
   setNextTurnFailure(error: UiDomainError<ChatErrorCode> | null): void
+  injectPendingRequest(conversationId: string, request: ChatInteractiveRequest): void
+  seedMessagesAndFileChanges(
+    conversationId: string,
+    messages: readonly ChatMessageRecord[],
+    fileDiffs?: Readonly<Record<string, { readonly item: ChatFileChangeItem; readonly diffText: string }>>,
+  ): void
+  simulateTurnInterruption(
+    conversationId: string,
+    reason: ChatTurnStopReason,
+    error?: UiDomainError<ChatErrorCode>,
+  ): void
   flushTurns(): Promise<void>
 }
 
@@ -1297,6 +1380,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const activeTurns = new Map<string, ActiveTurnHandle>()
   const retiredConversations = new Map<string, number>()
   const retiredRequests = new Map<string, number>()
+  let seededFileDiffs = new Map<string, Map<string, SeededFileDiffEntry>>()
   const nextFailures = new Map<string, UiDomainError<ChatErrorCode>>()
   let nextTurnFailure: UiDomainError<ChatErrorCode> | null = null
   let asyncGate: ChatMockAsyncGateHook | null = null
@@ -1519,6 +1603,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       currentPermissionSupportOverrides(),
     )
     conversations = new Map()
+    seededFileDiffs = new Map()
 
     if (clearStoredUserOverrides) {
       savedDefaults = new Map()
@@ -2017,6 +2102,51 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     if (activeTurns.get(handle.conversationId) === handle) {
       activeTurns.delete(handle.conversationId)
     }
+  }
+
+  function resolveOwnedFileChange(
+    input: unknown,
+    lease: UiAccountLease,
+  ):
+    | { readonly ok: true; readonly entry: MutableConversationState; readonly change: SeededFileDiffEntry }
+    | { readonly ok: false; readonly error: UiResult<never, ChatErrorCode> } {
+    if (!input || typeof input !== 'object') {
+      return { ok: false, error: uiErr('INVALID_INPUT', '文件改动查询参数格式有误。') }
+    }
+    const rec = input as { readonly conversationId?: unknown; readonly changeId?: unknown }
+    if (typeof rec.conversationId !== 'string' || !rec.conversationId.trim()) {
+      return { ok: false, error: uiErr('INVALID_INPUT', '请指定有效的对话标识。') }
+    }
+    const cleanChangeId = parseOpaqueChangeId(rec.changeId)
+    if (!cleanChangeId) {
+      return {
+        ok: false,
+        error: uiErr('INVALID_INPUT', '文件改动编号无效，不允许包含目录层级或本地位置字符串。'),
+      }
+    }
+    const lookup = resolveOwnedConversation(rec.conversationId.trim(), lease)
+    if (!lookup.ok) {
+      return { ok: false, error: lookup.error }
+    }
+    const convDiffs = seededFileDiffs.get(lookup.entry.detail.conversationId)
+    const seeded = convDiffs?.get(cleanChangeId)
+    if (seeded) {
+      return { ok: true, entry: lookup.entry, change: seeded }
+    }
+    for (const msg of lookup.entry.detail.messages) {
+      const matched = msg.fileChanges?.items.find((item) => item.changeId === cleanChangeId)
+      if (matched) {
+        return {
+          ok: true,
+          entry: lookup.entry,
+          change: {
+            item: matched,
+            diffText: matched.isText ? `--- ${matched.relativePath}\n+++ ${matched.relativePath}\n@@ -1 +1 @@\n+// 模拟改动预览\n` : '',
+          },
+        }
+      }
+    }
+    return { ok: false, error: uiErr('FILE_CHANGE_NOT_FOUND', '未找到对应的文件改动记录。') }
   }
 
   const service: ChatDomainService = {
@@ -2519,12 +2649,127 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       })
     },
 
-    async getConversation(input) {
+    async getConversation(input: ChatGetConversationInput) {
+      if (!input || typeof input !== 'object' || typeof input.conversationId !== 'string' || !input.conversationId.trim()) {
+        return uiErr('INVALID_INPUT', '请指定要读取的对话标识。')
+      }
+      if (input.beforeMessageId !== undefined && (typeof input.beforeMessageId !== 'string' || !input.beforeMessageId.trim())) {
+        return uiErr('INVALID_INPUT', '较早消息游标格式无效。')
+      }
+      if (
+        input.limit !== undefined &&
+        (typeof input.limit !== 'number' || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 200)
+      ) {
+        return uiErr('INVALID_INPUT', '单页读取消息条数须为 1 至 200 的整数。')
+      }
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
+      const injectedErr = takeNextFailure('getConversation')
+      if (injectedErr) return injectedErr
       const lookup = resolveOwnedConversation(input.conversationId, lease)
       if (!lookup.ok) return lookup.error
-      return uiOk(lookup.entry.detail)
+
+      const hasPaginationArg = input.beforeMessageId !== undefined || input.limit !== undefined
+      if (!hasPaginationArg) {
+        return uiOk(lookup.entry.detail)
+      }
+
+      if (input.beforeMessageId !== undefined) {
+        const earlierInjected = takeNextFailure('getConversationEarlier')
+        if (earlierInjected) return earlierInjected
+      }
+
+      const allMessages = lookup.entry.detail.messages
+      let endIdx = allMessages.length
+      if (input.beforeMessageId !== undefined) {
+        const anchorIdx = allMessages.findIndex((msg) => msg.messageId === input.beforeMessageId)
+        if (anchorIdx < 0) {
+          return uiErr('INVALID_INPUT', '指定的较早消息锚点不存在于当前对话。')
+        }
+        endIdx = anchorIdx
+      }
+      const pageSize = input.limit ?? 50
+      const startIdx = Math.max(0, endIdx - pageSize)
+      const sliced = allMessages.slice(startIdx, endIdx)
+      const hasEarlier = startIdx > 0
+      return uiOk<ChatConversationDetail>({
+        ...lookup.entry.detail,
+        messages: sliced,
+        historyPagination: {
+          hasEarlier,
+          nextBeforeMessageId: hasEarlier ? (sliced[0]?.messageId ?? null) : null,
+          earlierLoadError: null,
+        },
+      })
+    },
+
+    async getFileChangeDiff(input: ChatFileChangeRefInput): Promise<UiResult<ChatFileChangeDiffResult, ChatErrorCode>> {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const resolved = resolveOwnedFileChange(input, lease)
+      if (!resolved.ok) return resolved.error
+      const { item, diffText } = resolved.change
+      if (item.kind === 'deleted') {
+        return uiErr('FILE_CHANGE_DELETED', '该文件已被删除，无法就地查看改动内容。')
+      }
+      if (!item.isText) {
+        return uiErr('FILE_CHANGE_NOT_TEXT', '该文件不是纯文本格式，请在系统中打开查看。')
+      }
+      const truncatedResult = buildTruncatedDiffResult(diffText)
+      return uiOk<ChatFileChangeDiffResult>({
+        conversationId: resolved.entry.detail.conversationId,
+        changeId: item.changeId,
+        relativePath: item.relativePath,
+        ...(item.previousRelativePath ? { previousRelativePath: item.previousRelativePath } : {}),
+        kind: item.kind,
+        diffText: truncatedResult.text,
+        truncated: truncatedResult.truncated,
+        ...(item.linesAdded !== undefined ? { linesAdded: item.linesAdded } : {}),
+        ...(item.linesRemoved !== undefined ? { linesRemoved: item.linesRemoved } : {}),
+      })
+    },
+
+    async openFileChangeInSystemApp(
+      input: ChatFileChangeRefInput,
+    ): Promise<UiResult<ChatOpenFileChangeResult, ChatErrorCode>> {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const resolved = resolveOwnedFileChange(input, lease)
+      if (!resolved.ok) return resolved.error
+      const { item } = resolved.change
+      if (item.kind === 'deleted') {
+        return uiErr('FILE_CHANGE_DELETED', '该文件已被删除，无法打开。')
+      }
+      if (isExecutableRelativeName(item.relativePath)) {
+        return uiOk<ChatOpenFileChangeResult>({
+          conversationId: resolved.entry.detail.conversationId,
+          changeId: item.changeId,
+          action: 'revealed-in-folder',
+          customerMessage: '为保障安全，脚本或可执行文件不直接运行，已在文件夹中为你定位。',
+        })
+      }
+      return uiOk<ChatOpenFileChangeResult>({
+        conversationId: resolved.entry.detail.conversationId,
+        changeId: item.changeId,
+        action: 'opened-in-system-app',
+      })
+    },
+
+    async revealFileChangeInFolder(
+      input: ChatFileChangeRefInput,
+    ): Promise<UiResult<ChatRevealFileChangeResult, ChatErrorCode>> {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const resolved = resolveOwnedFileChange(input, lease)
+      if (!resolved.ok) return resolved.error
+      if (resolved.change.item.kind === 'deleted') {
+        return uiErr('FILE_CHANGE_DELETED', '该文件已被删除，无法在文件夹中定位。')
+      }
+      return uiOk<ChatRevealFileChangeResult>({
+        conversationId: resolved.entry.detail.conversationId,
+        changeId: resolved.change.item.changeId,
+        revealed: true,
+      })
     },
 
     async createConversation(input: ChatCreateConversationInput) {
@@ -3387,7 +3632,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const updatedMessages = entry.detail.messages.map((message) => {
         if (message.turnId === activeTurnId && message.status === 'streaming') {
           partialMessageId = message.messageId
-          return { ...message, status: 'stopped' as const }
+          return { ...message, status: 'stopped' as const, stopReason: 'user-stopped' as const }
         }
         return message
       })
@@ -3398,6 +3643,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         activeTurnId: null,
         hasPendingRequest: false,
         pendingRequest: null,
+        lastStopReason: 'user-stopped',
         updatedAt: nowIso(),
         messages: updatedMessages,
       }
@@ -3411,6 +3657,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             conversationId: entry.detail.conversationId,
             turnId: activeTurnId,
             ...(partialMessageId ? { partialMessageId } : {}),
+            reason: 'user-stopped',
           },
         },
         {
@@ -3461,10 +3708,19 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         if (pending.kind !== 'permission') {
           return uiErr('INTERACTIVE_REQUEST_EXPIRED', '请求类型不匹配。')
         }
+        if (input.decision !== 'allow-once' && input.decision !== 'allow-always' && input.decision !== 'deny') {
+          return uiErr('INVALID_INPUT', '无效的权限确认选项。')
+        }
+        if (input.decision !== 'deny' && pending.approval?.commandIncomplete) {
+          return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作命令信息不完整，为保障安全不允许批准，仅可选择拒绝。')
+        }
+        if (input.decision !== 'deny' && pending.approval && !pending.approval.allowOnceSupported) {
+          return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作暂不支持批准执行，仅可选择拒绝。')
+        }
         if (input.decision === 'allow-always' && !pending.allowAlwaysSupported) {
           return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作不支持“始终允许”，请选择单次允许或拒绝。')
         }
-      } else {
+      } else if (input.kind === 'question') {
         if (pending.kind !== 'question') {
           return uiErr('INTERACTIVE_REQUEST_EXPIRED', '请求类型不匹配。')
         }
@@ -3476,6 +3732,23 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         if (validationError) {
           return uiErr('INVALID_INPUT', validationError)
         }
+      } else if (input.kind === 'plan') {
+        if (pending.kind !== 'plan') {
+          return uiErr('INTERACTIVE_REQUEST_EXPIRED', '请求类型不匹配。')
+        }
+        if (!CHAT_PLAN_DECISIONS.includes(input.decision as ChatPlanDecision)) {
+          return uiErr('INVALID_INPUT', '计划确认选择无效，仅支持继续完善或开始执行。')
+        }
+        if (input.feedback !== undefined) {
+          if (typeof input.feedback !== 'string') {
+            return uiErr('INVALID_INPUT', '计划修改建议必须为文本。')
+          }
+          if (input.feedback.length > CHAT_QUESTION_LIMITS.maxTextLength) {
+            return uiErr('INVALID_INPUT', '计划修改建议长度超出上限，请精简后再试。')
+          }
+        }
+      } else {
+        return uiErr('INVALID_INPUT', '不支持的交互响应类型。')
       }
 
       retiredRequests.set(pending.requestId, pending.sessionRevision)
@@ -3483,6 +3756,58 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const rev = lease.sessionRevision
       const timestamp = nowIso()
       const turnId = pending.turnId
+      const isSameScope = (): boolean =>
+        currentRevision() === rev &&
+        requireAuthenticated()?.userId === lease.userId &&
+        conversations.get(entry.detail.conversationId) === entry
+
+      if (input.kind === 'plan' && input.decision === 'continue-refining') {
+        const cleanFeedback = typeof input.feedback === 'string' ? input.feedback.trim() : ''
+        const refineMessage: ChatMessageRecord = {
+          messageId: `msg-plan-refine-r${rev}-${sequence}`,
+          turnId,
+          role: 'system',
+          content: cleanFeedback
+            ? `已记录你对当前计划的补充意见（${cleanFeedback}），请继续在输入框完善需求。`
+            : '已退回计划确认，请继续在输入框补充或调整要求。',
+          createdAt: timestamp,
+          status: 'completed',
+        }
+        entry.detail = {
+          ...entry.detail,
+          runState: 'idle',
+          activeTurnId: null,
+          hasPendingRequest: false,
+          pendingRequest: null,
+          updatedAt: timestamp,
+          messages: [...entry.detail.messages, refineMessage],
+        }
+        emitSequence(rev, [
+          {
+            event: {
+              type: 'interactive-request-resolved',
+              sessionRevision: rev,
+              conversationId: entry.detail.conversationId,
+              requestId: input.requestId,
+            },
+          },
+          {
+            event: {
+              type: 'conversation-updated',
+              sessionRevision: rev,
+              conversation: toSummary(entry.detail),
+            },
+            stillValid: isSameScope,
+          },
+        ])
+        return uiOk<ChatInteractiveResponseResult>({
+          conversationId: entry.detail.conversationId,
+          requestId: input.requestId,
+          accepted: true,
+          runState: 'idle',
+        })
+      }
+
       // 若题目带遮罩私密输入标记，仅记录固定确认文案，绝不将自由输入内容写入对话记录或事件。
       const allQuestionsUnanswered =
         input.kind === 'question'
@@ -3494,9 +3819,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           ? input.decision === 'deny'
             ? '已按你的要求取消该操作。'
             : '已获得你的授权，操作执行完成。'
-          : allQuestionsUnanswered
-            ? '已按未回答跳过该问题，将继续后续步骤。'
-            : '已收到你的选择，将继续执行后续步骤。'
+          : input.kind === 'plan'
+            ? '已按既定计划开始执行并完成本轮处理。'
+            : allQuestionsUnanswered
+              ? '已按未回答跳过该问题，将继续后续步骤。'
+              : '已收到你的选择，将继续执行后续步骤。'
       const assistantMessage: ChatMessageRecord = {
         messageId: `msg-resolved-r${rev}-${sequence}`,
         turnId,
@@ -3524,11 +3851,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         updatedAt: timestamp,
         messages: [...entry.detail.messages, assistantMessage],
       }
-
-      const isSameScope = (): boolean =>
-        currentRevision() === rev &&
-        requireAuthenticated()?.userId === lease.userId &&
-        conversations.get(entry.detail.conversationId) === entry
 
       emitSequence(rev, [
         {
@@ -4201,6 +4523,112 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     },
     setNextTurnFailure(error) {
       nextTurnFailure = error
+    },
+    injectPendingRequest(conversationId, request) {
+      const entry = conversations.get(conversationId)
+      if (!entry) return
+      const existingHandle = activeTurns.get(conversationId)
+      if (existingHandle) {
+        clearHandle(existingHandle)
+      }
+      entry.detail = {
+        ...entry.detail,
+        runState: 'awaiting-answer',
+        activeTurnId: request.turnId,
+        hasPendingRequest: true,
+        pendingRequest: request,
+        updatedAt: nowIso(),
+      }
+    },
+    seedMessagesAndFileChanges(conversationId, messages, fileDiffs) {
+      const entry = conversations.get(conversationId)
+      if (!entry) return
+      entry.detail = {
+        ...entry.detail,
+        messages: [...messages],
+        updatedAt: nowIso(),
+      }
+      if (fileDiffs) {
+        const diffMap = new Map<string, SeededFileDiffEntry>()
+        for (const [changeId, val] of Object.entries(fileDiffs)) {
+          diffMap.set(changeId, val)
+        }
+        seededFileDiffs.set(conversationId, diffMap)
+      }
+    },
+    simulateTurnInterruption(conversationId, reason, error) {
+      const entry = conversations.get(conversationId)
+      if (!entry) return
+      const rev = currentRevision()
+      const handle = activeTurns.get(conversationId)
+      const turnId = handle?.turnId ?? entry.detail.activeTurnId ?? `turn-interrupt-r${rev}-${++sequence}`
+      if (handle) {
+        clearHandle(handle)
+      }
+      if (entry.detail.pendingRequest) {
+        retiredRequests.set(entry.detail.pendingRequest.requestId, entry.detail.pendingRequest.sessionRevision)
+      }
+      const timestamp = nowIso()
+      const isFailure = Boolean(error)
+      const updatedMessages = entry.detail.messages.map((msg) =>
+        msg.turnId === turnId && msg.status === 'streaming'
+          ? { ...msg, status: (isFailure ? 'failed' : 'stopped') as 'failed' | 'stopped', stopReason: reason }
+          : msg,
+      )
+      const extraMessages = error
+        ? [
+            ...updatedMessages,
+            {
+              messageId: `msg-interrupt-r${rev}-${++sequence}`,
+              turnId,
+              role: 'system' as const,
+              content: error.customerMessage,
+              createdAt: timestamp,
+              status: 'failed' as const,
+              stopReason: reason,
+              failure: error,
+            },
+          ]
+        : updatedMessages
+      entry.detail = {
+        ...entry.detail,
+        runState: isFailure ? 'failed' : 'idle',
+        activeTurnId: null,
+        hasPendingRequest: false,
+        pendingRequest: null,
+        lastStopReason: reason,
+        updatedAt: timestamp,
+        messages: extraMessages,
+      }
+      emitSequence(rev, [
+        error
+          ? {
+              event: {
+                type: 'turn-failed',
+                sessionRevision: rev,
+                conversationId,
+                turnId,
+                error,
+                stopReason: reason,
+              },
+            }
+          : {
+              event: {
+                type: 'turn-stopped',
+                sessionRevision: rev,
+                conversationId,
+                turnId,
+                reason,
+              },
+            },
+        {
+          event: {
+            type: 'conversation-updated',
+            sessionRevision: rev,
+            conversation: toSummary(entry.detail),
+          },
+        },
+      ])
     },
     async flushTurns() {
       const handles = [...activeTurns.values()]

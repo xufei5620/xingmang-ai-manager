@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 114 项：对话 26、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 22、第一次打开 11）。
+ * M1-01 界面与后端统一接口方法全集（共 117 项：对话 29、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 22、第一次打开 11）。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -16,6 +16,9 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.selectProjectFolder',
   'chat.listConversations',
   'chat.getConversation',
+  'chat.getFileChangeDiff',
+  'chat.openFileChangeInSystemApp',
+  'chat.revealFileChangeInFolder',
   'chat.createConversation',
   'chat.updateConversationOptions',
   'chat.sendMessage',
@@ -181,7 +184,22 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'chat.getConversation': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '读取单一会话详情、消息列表、活动轮次及待确认交互请求。',
+    note: '读取单一会话详情、消息列表、活动轮次、待确认交互请求及较早消息分页。',
+  },
+  'chat.getFileChangeDiff': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按会话与改动编号读取文本文件改动内容并执行大小截断，不接收本地目录串。',
+  },
+  'chat.openFileChangeInSystemApp': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按会话与改动编号使用系统默认程序打开非可执行改动文件；脚本与可执行文件强制降级为在文件夹中定位。',
+  },
+  'chat.revealFileChangeInFolder': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按会话与改动编号在系统文件管理器中定位改动文件，严禁传递目录串。',
   },
   'chat.createConversation': {
     sites: { xm: 'supported', api: 'supported' },
