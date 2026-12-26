@@ -211,6 +211,26 @@ describe('keeping the original before a write', () => {
     expect(await service.domain.undoRollback({ taskId, rollbackRecordId: record.rollbackRecordId })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
   })
 
+  it('still asks next time when the customer said yes but nothing was written', async () => {
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI 写的')
+    write('a.txt', '客户改的')
+    const input = { taskId, path: 'a.txt', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    const refused = await service.recorder.prepareWrite(input)
+    if (refused.ok || !refused.currentVersion) throw new Error('should ask')
+    const accepted = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: refused.currentVersion })
+    if (!accepted.ok) throw new Error('not allowed')
+    expect(await service.recorder.settleWrite(taskId, accepted.changeId)).toBe(false)
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'edited-since' })
+    // 真写成了的，照常记成 AI 的那一版。
+    const again = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: refused.currentVersion })
+    if (!again.ok) throw new Error('not allowed')
+    write('a.txt', 'AI 又写的')
+    expect(await service.recorder.settleWrite(taskId, again.changeId)).toBe(true)
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: true })
+  })
+
   it('stops before touching anything when an undo cannot keep the current files, and works once there is room', async () => {
     const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 24, retentionDays: 30 } })
     for (const name of ['a.txt', 'b.txt', 'c.txt', 'd.txt']) write(name, '123456')
