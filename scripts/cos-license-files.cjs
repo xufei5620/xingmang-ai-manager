@@ -26,8 +26,8 @@ const LICENSE_SETS = Object.freeze({
   'grok-cli': Object.freeze({ spdx: 'Apache-2.0', files: Object.freeze(['LICENSE.txt', 'THIRD_PARTY_NOTICES.md']) }),
   'opencode-desktop': Object.freeze({ spdx: 'MIT', files: Object.freeze(['LICENSE.txt']) }),
   // 语音输入的两个模型。SenseVoiceSmall 用的 FunASR 模型许可要求写明出处、作者、保留原名，违反就自动失效，
-  // 所以除了两份许可原文，再放一份写着这几样的 NOTICE.txt。
-  'speech-models': Object.freeze({ spdx: 'LicenseRef-FunASR-Model-License-1.1', files: Object.freeze(['NOTICE.txt', 'SenseVoiceSmall-MODEL_LICENSE.txt', 'silero-vad-LICENSE.txt']) }),
+  // 所以除了两份许可原文，再放一份写着这几样的 NOTICE.txt，和模型作者写明可以商用、可以转发的那份说明。
+  'speech-models': Object.freeze({ spdx: 'LicenseRef-FunASR-Model-License-1.1', files: Object.freeze(['NOTICE.txt', 'SenseVoiceSmall-MODEL_LICENSE.txt', 'SenseVoiceSmall-MODEL_LICENSE.md', 'silero-vad-LICENSE.txt']) }),
 })
 
 function isRecord(value) {

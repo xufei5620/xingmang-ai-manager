@@ -242,7 +242,7 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 - **只手动跑，跑成一次就行。** 模型不会自己变，没有定时，也就没有下一节的报警作业；失败直接看那次运行。再点一次只把桶里的两个文件完整读一遍核对，不下载、不上传。
 - 来源是 Hugging Face 上的两个仓库（`handy-computer/SenseVoiceSmall-gguf`、`handy-computer/silero-vad-v6.2-gguf`），修订号写死完整的 40 位，不用会变的分支名。Hugging Face 回一跳转到它自己的存储，脚本只读那一跳的响应头、只认 `hf.co` 或 `huggingface.co` 下面的 https 地址，再照共用的下载函数下（不再跟跳转）。大小和 SHA-256 写死，差一个字节就停，不上传。
 - 传到 `xingmang/offline/speech/1/<文件名>`（`application/octet-stream`，不可覆盖），完整回读、HEAD 核过才算完。桶里已有同名文件时整份读回来核：一样就跳过，不一样就停下，不覆盖，由人去看是怎么来的。
-- 许可和署名先传、再传模型：`scripts/cos-licenses/speech-models/` 的三份放在 `xingmang/offline/speech/1/licenses/sha256-<摘要>/`，来历见该目录 README。
+- 许可和署名先传、再传模型：`scripts/cos-licenses/speech-models/` 的四份放在 `xingmang/offline/speech/1/licenses/sha256-<摘要>/`，来历见该目录 README。
 - 换模型：改脚本里的修订号、大小、SHA-256，同时把目录号 `1` 换成下一个；旧目录不删不改，老版本客户端还在用。客户端 `electron/speech/model-files.ts` 是同一份数字，两边一起改。
 - 1 MiB 起就分块传，理由和 Claude 工作区那条一样，要 `XINGMANG_COS_MULTIPART_ENABLED` 是 `true`。按往上海 190~300 KB/s 算，253 MB 要一二十分钟，作业限 120 分钟。
 
