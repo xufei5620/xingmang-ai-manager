@@ -137,6 +137,7 @@ const upgradeSmokeFiles = new Set([
   'electron/app-settings.ts',
   'electron-builder.config.cjs',
   'build/installer.nsh',
+  'build/installer-relocation.nsh',
   'scripts/windows-installer-package-entries.cjs',
   'package.json',
   'package-lock.json',
@@ -155,6 +156,7 @@ function touchesUpgradeSmoke(files) {
 
 const uninstallSmokeFiles = new Set([
   'build/installer.nsh',
+  'build/installer-relocation.nsh',
   'electron-builder.config.cjs',
   'electron/platform/entry.ts',
   'electron/platform/windows-system-proxy.ts',
