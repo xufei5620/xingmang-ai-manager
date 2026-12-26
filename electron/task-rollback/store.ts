@@ -225,6 +225,8 @@ export interface TaskStore {
   hasCopy(task: StoredTask, copy: StoredCopy): Promise<boolean>
   dropCopies(task: StoredTask, copies: ReadonlyArray<StoredCopy>): Promise<void>
   /** 清掉过期的，返回清了哪几份。 */
+  /** 先腾出这么多地方。腾不出来就抛 CopySpaceError，什么都不清。 */
+  makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void>
   prune(now: Date, isProtected: (taskKey: string) => boolean): Promise<ReadonlyArray<string>>
 }
 
@@ -366,6 +368,7 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
     },
 
     copyPath,
+    makeRoom,
 
     async hasCopy(task, copy) {
       try {

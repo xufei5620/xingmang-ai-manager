@@ -333,6 +333,8 @@ describe('teamwork permissions', () => {
     await until(world, ({ status }) => status === 'completed')
     expect(answers).toEqual([false])
 
+    // 看到「已完成」时可能还在记最后一笔，等它收完再删。
+    await world.service.dispose()
     fs.rmSync(path.join(base, 'data'), { recursive: true })
     const windows = create(world.control.behave)
     windows.control.providers = providers.map((provider) => ({ ...provider, readsByCommand: true }))

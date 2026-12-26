@@ -57,7 +57,7 @@ export const taskRollbackDomain = defineUiDomain<TaskRollbackDomainService>()({
           projectId: readOptionalId(input.projectId, '文件夹编号'),
           conversationId: readOptionalId(input.conversationId, '对话编号'),
           cursor: input.cursor === undefined ? undefined : requireSingleLineId(input.cursor, '位置', 256),
-          limit: input.limit === undefined ? undefined : requireSafeIntInRange(input.limit, '数量', 1, 200),
+          limit: input.limit === undefined ? undefined : requireSafeIntInRange(input.limit, '数量', 1, 100),
         }
       },
     },

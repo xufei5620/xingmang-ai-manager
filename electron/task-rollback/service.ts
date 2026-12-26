@@ -324,8 +324,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return result
   }
 
+  /** 正在撤销的任务和它牵连的几个。它们的原文件马上要用，不能为了腾地方清掉。 */
+  let rollingBack: ReadonlySet<string> = new Set()
+
   function isProtected(key: string): boolean {
-    return running.has(key)
+    return running.has(key) || rollingBack.has(key)
   }
 
   function keyOf(task: StoredTask): string {
@@ -486,7 +489,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
   function explainFailure(change: StoredChange, error: unknown, folder: ProjectFolder): TaskRollbackFailedFile {
     if (error instanceof UnrecoverableFileError) return describeFailure(change, 'other', error.message, false)
-    if (error instanceof CopySpaceError) return describeFailure(change, 'insufficient-space', '保存的原文件已达到 5 GB 上限，请等其他任务完成后重试。', true)
+    if (error instanceof CopySpaceError) return describeFailure(change, 'insufficient-space', '保存原文件的空间不足，文件没有改动。', true)
     if (error instanceof FileChangedError || error instanceof SourceChangedError) return describeFailure(change, 'other', '文件刚刚有变化，请重新确认后重试。', true)
     if (error instanceof FolderFileError) return describeFailure(change, 'other', '文件的位置已经变化，无法处理。', true)
     const reason = classifyFileFailure(error, path.join(folder.real, shownPath(change)))
@@ -660,6 +663,42 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       throw new UnrecoverableFileError('文件太大，撤销前无法先保存一份。')
     }
     return { path: file.relative, saved, savedCopy: await store.keepCopy(task, file.absolute, isProtected), target }
+  }
+
+  /** 撤销这一项之前要另存多少。算不出来的先当 0，真要存的时候会照实报出来。 */
+  async function sizeToKeep(folder: ProjectFolder, change: StoredChange): Promise<number> {
+    if (isMoveOnly(change)) return 0
+    let bytes = 0
+    for (const relative of changePaths(change)) {
+      const saved = await inspect(resolveFolderFile(folder, relative)).catch(() => null)
+      if (saved && saved.size <= limits.maxSingleFileBytes && !sameContent(saved, originalAt(change, relative))) bytes += saved.size
+    }
+    return bytes
+  }
+
+  /** 每一项都先留好一份再一起动手。放不下就整次不做，已经留的也收走。 */
+  async function planRollback(task: StoredTask, folder: ProjectFolder, changes: ReadonlyArray<StoredChange>, rollback: StoredRollback): Promise<void> {
+    const kept = new Set(task.rollbacks.flatMap(({ files }) => files.flatMap(({ steps }) => steps.flatMap(({ savedCopy }) => savedCopy ? [savedCopy.copyId] : []))))
+    let bytes = 0
+    for (const change of changes) bytes += await sizeToKeep(folder, change).catch(() => 0)
+    await store.makeRoom(bytes, isProtected)
+    for (const change of changes) {
+      try {
+        rollback.files.push(await planFile(task, folder, change))
+      } catch (error) {
+        if (error instanceof CopySpaceError) {
+          const unused = rollback.files.flatMap(({ steps }) => steps.flatMap(({ savedCopy }) => savedCopy && !kept.has(savedCopy.copyId) ? [savedCopy] : []))
+          await store.dropCopies(task, unused).catch(() => undefined)
+          throw error
+        }
+        rollback.failed.push(explainFailure(change, error, folder))
+      }
+    }
+  }
+
+  function describeNoRoom(fileCount: number): string {
+    const advice = running.size > 0 ? '请等其他任务完成后重试。' : fileCount > 1 ? '请一次少选几个文件。' : '请先把现在的文件移到其他位置，再撤销。'
+    return `保存原文件的空间不足，文件没有改动。${advice}`
   }
 
   /** 动手前先把现在的样子留一份。上一次做了一半的，已经放好的那几处沿用上一次留的。 */
@@ -1128,7 +1167,6 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (wanted.length === 0) return refuse('NOTHING_TO_ROLLBACK', '没有选择要撤销的文件。')
       if (wanted.some(({ subsequentAiEdits }) => subsequentAiEdits.length > 0) && input.confirmCascadeLaterAiEdits !== true) return refuse('CASCADE_CONFIRMATION_REQUIRED', '有文件之后又被修改过，会一起撤销，请先确认。')
       if (wanted.some(({ operation }) => operation === 'created') && input.confirmRecycleBinDelete !== true) return refuse('RECYCLE_BIN_CONFIRMATION_REQUIRED', '新建的文件将放入回收站，请先确认。')
-      previews.delete(input.previewId)
 
       const wantedIds = new Set(wanted.map(({ fileChangeId }) => fileChangeId))
       const changes = task.changes.filter(({ changeId }) => wantedIds.has(changeId))
@@ -1141,13 +1179,18 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         failed: [],
         undoFailed: [],
       }
-      for (const change of changes) {
-        try {
-          rollback.files.push(await planFile(task, folder, change))
-        } catch (error) {
-          rollback.failed.push(explainFailure(change, error, folder))
-        }
+      const involved = new Set([keyOf(task)])
+      for (const change of changes) for (const later of await laterEdits(task, change)) involved.add(keyOf(later.task))
+      rollingBack = involved
+      try {
+        await planRollback(task, folder, changes, rollback)
+      } catch (error) {
+        if (error instanceof CopySpaceError) return refuse('FILE_NOT_ROLLBACKABLE', describeNoRoom(changes.length), { retryable: true, actionHint: 'retry' })
+        throw error
+      } finally {
+        rollingBack = new Set()
       }
+      previews.delete(input.previewId)
       task.rollbacks.push(rollback)
       // The plan is on disk before the first file moves, so a power cut halfway still
       // leaves a record of what each file looked like.

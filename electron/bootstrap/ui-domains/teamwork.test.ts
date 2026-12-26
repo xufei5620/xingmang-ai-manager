@@ -179,7 +179,8 @@ describe('task rollback domain', () => {
   it('refuses missing, extra and malformed fields', () => {
     const { listTasks, previewRollback, executeRollback, undoRollback, requestReview } = taskRollbackDomain.methods
     expect(listTasks.input(undefined)).toBeUndefined()
-    expect(() => listTasks.input({ limit: 0 })).toThrow()
+    expect(listTasks.input({ limit: 100 })).toMatchObject({ limit: 100 })
+    for (const limit of [0, 101]) expect(() => listTasks.input({ limit })).toThrow()
     expect(previewRollback.input({ taskId: 't', scope: 'whole-task' })).toMatchObject({ taskId: 't', scope: 'whole-task' })
     for (const value of [undefined, { taskId: 't' }, { taskId: 't', scope: 'disk' }, { taskId: 't', scope: 'whole-task', path: '/x' }]) expect(() => previewRollback.input(value)).toThrow()
     for (const value of [{ taskId: 't', scope: 'whole-task' }, { taskId: 't', scope: 'whole-task', previewId: 'p', customerFileChoices: [{ fileChangeId: 'f', decision: 'force' }] }, { taskId: 't', scope: 'whole-task', previewId: 'p', confirmRecycleBinDelete: 1 }]) expect(() => executeRollback.input(value)).toThrow()
