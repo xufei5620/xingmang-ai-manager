@@ -1,7 +1,7 @@
 // 像客户那样装、打开、关掉、再打开，可选再走一遍「升上来 → 退回旧版 → 再升上来」。只在一次性的 CI 机器上跑。
 //
 //   node e2e/installed-app-smoke.mjs --installer <Setup.exe|dmg> --version <版本号> --expected-ui 1.0 \
-//     [--old-installer <Setup.exe|dmg> --old-version 0.2.27] [--require login,chat] [--out output/installed-app]
+//     [--old-installer <Setup.exe|dmg> --old-version 0.2.27] [--require login,chat --tools <目录>] [--out output/installed-app]
 //
 // This starts the shipped executable exactly as it is installed: no switches, no
 // environment, the real data directory. It therefore cannot click anything
@@ -24,7 +24,7 @@ const packageName = 'xingmang-ai-manager'
 const readyBudgetMs = 120_000
 const stayAliveMs = 5_000
 
-const options = parseOptions(process.argv.slice(2), ['--installer', '--version', '--expected-ui', '--old-installer', '--old-version', '--require', '--out'])
+const options = parseOptions(process.argv.slice(2), ['--installer', '--version', '--expected-ui', '--old-installer', '--old-version', '--require', '--tools', '--out'])
 for (const name of ['--installer', '--version']) if (!options[name]) throw new Error(`缺 ${name}`)
 if (Boolean(options['--old-installer']) !== Boolean(options['--old-version'])) throw new Error('--old-installer 和 --old-version 要一起给')
 const expectedUi = parseExpectedUi(options['--expected-ui'] ?? '1.0')
@@ -177,6 +177,7 @@ async function roundTrip(platform, next) {
 function walk(platform) {
   const script = path.join(import.meta.dirname, 'installed-app-walk.mjs')
   const args = [script, '--resources', platform.resources, '--expected-ui', expectedUi, '--require', requiredSteps.join(','), '--out', path.join(out, 'walk')]
+  if (options['--tools']) args.push('--tools', path.resolve(options['--tools']))
   const result = spawnSync(process.execPath, args, { stdio: 'inherit', shell: false, timeout: 480_000 })
   assert.equal(result.status, 0, '登录、对话那一遍没走通')
 }

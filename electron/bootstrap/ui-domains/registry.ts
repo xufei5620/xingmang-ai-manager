@@ -14,6 +14,7 @@ export { createAutomationsRuntime as automations } from './automations'
 // AI 群聊（groupChat）
 
 // 机器人（bots）
+export { createBotsRuntime as bots } from './bots'
 
 // AI 智能体（agents）
 export { createAgentsRuntime as agents } from './agents'

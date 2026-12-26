@@ -15,6 +15,7 @@ export { automationsDomain as automations } from './automations'
 // AI 群聊（groupChat）
 
 // 机器人（bots）
+export { botsDomain as bots } from './bots'
 
 // AI 智能体（agents）
 export { agentsDomain as agents } from './agents'
