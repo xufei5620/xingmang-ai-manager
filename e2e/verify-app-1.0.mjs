@@ -1,6 +1,9 @@
 // 1.0 新界面实测脚本（M1-26a）：以 XINGMANG_UI=1.0 拉起编译后的真实 Electron 客户端，
 // 对接本地假账号站，核验 window.xingmangUi 隔离桥、首页正常渲染且零控制台/页面报错、
 // 保存截图与可见文本，并实测自定义最大化/还原/最小化/关闭到托盘按钮链路。
+// 打开先是登录页；用假账号登录以后到首页，再从账号菜单退出。
+// 加 --tools <目录> 再走一遍对话：那个目录的 bin 里装着真的 codex、claude，从首页发第一句，
+// 工具请求假账号站，收到写死的一句回答。装法见 electron/native-chat/real-tools.test.ts 开头。
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -15,9 +18,13 @@ import { normaliseScreenText } from './verify-app-plan.mjs'
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const fixturePath = path.join(projectRoot, 'e2e', 'verify-app-fixture.cjs')
+const { loginAccount, loginPassword } = await import('./verify-app-fixture.cjs').then((module) => module.default ?? module)
+const chatQuestion = '用一句话介绍你自己'
+const chatAnswer = '你好，我可以帮你**写代码、改文件、整理资料**。想从哪一件开始？'
 
-function parseOutDirectory(argv) {
+function parseOptions(argv) {
   let out = 'output/verify-app-1.0'
+  let tools
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]
     if (token === '--out') {
@@ -33,9 +40,15 @@ function parseOutDirectory(argv) {
       out = value
       continue
     }
+    if (token === '--tools') {
+      tools = argv[i + 1]
+      if (!tools) throw new Error('--tools 需要指定装着 codex、claude 的目录')
+      i += 1
+      continue
+    }
     throw new Error(`未知参数：${token}`)
   }
-  return path.resolve(process.cwd(), out)
+  return { out: path.resolve(process.cwd(), out), tools: tools === undefined ? undefined : path.resolve(process.cwd(), tools) }
 }
 
 if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY && process.env.XINGMANG_VERIFY_APP_XVFB !== '1') {
@@ -50,7 +63,7 @@ if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND
   process.exit(wrapped.status ?? 1)
 }
 
-const out = parseOutDirectory(process.argv.slice(2))
+const { out, tools } = parseOptions(process.argv.slice(2))
 
 for (const required of [
   'dist-electron/platform/entry.js',
@@ -67,7 +80,7 @@ for (const required of [
 const { stepBudgetMs, progress, withDeadline, trackProcessIds, releaseProcessIds, run } = createSmokeRuntime({
   name: 'verify-app-1.0',
   stepBudgetMs: Number(process.env.XINGMANG_SMOKE_STEP_TIMEOUT_MS ?? 60_000),
-  totalBudgetMs: 240_000,
+  totalBudgetMs: tools ? 480_000 : 240_000,
 })
 
 const pageErrors = []
@@ -123,10 +136,12 @@ async function prepareSandbox(theme = 'light') {
       projectRoot,
       balance: 25,
       packageSite: 'xm',
+      ...(tools ? { chatAnswer, chatFrameDelayMs: 60, chooseFolder: workspace } : {}),
       entry: path.join(projectRoot, 'dist-electron/platform/entry.js'),
       catalog: path.join(projectRoot, 'dist-electron/catalog.js'),
     }),
   }
+  if (tools) env.PATH = [process.platform === 'win32' ? tools : path.join(tools, 'bin'), env.PATH].filter(Boolean).join(path.delimiter)
   delete env.ELECTRON_RUN_AS_NODE
   delete env.XINGMANG_VERIFY_APP_XVFB
   for (const key of Object.keys(env)) {
@@ -160,6 +175,43 @@ async function shutdown(pid) {
   await withDeadline('main process exit', 20_000, () => application.evaluate(({ app }) => app.exit(0))).catch(() => undefined)
   await withDeadline('close', 20_000, () => application.close()).catch(() => undefined)
   if (pid) releaseProcessIds([pid])
+}
+
+let shotIndex = 0
+async function capture(label) {
+  await settle(mainWindow)
+  shotIndex += 1
+  const base = `${String(shotIndex).padStart(2, '0')}-${label}`
+  progress(`capturing ${base}`)
+  await withDeadline(`screenshot ${base}`, stepBudgetMs, () => mainWindow.screenshot({ path: path.join(out, `${base}.png`), animations: 'disabled' }))
+  const text = normaliseScreenText(await mainWindow.evaluate(() => document.body.innerText))
+  await fs.writeFile(path.join(out, `${base}.txt`), `${text}\n`, 'utf8')
+  return text
+}
+
+async function signIn() {
+  await mainWindow.getByRole('heading', { name: '登录星芒 AI' }).waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+  await capture('login')
+  await mainWindow.locator('input[autocomplete="username"]').fill(loginAccount)
+  await mainWindow.locator('input[autocomplete="current-password"]').fill(loginPassword)
+  await mainWindow.getByRole('button', { name: '登录', exact: true }).click({ timeout: stepBudgetMs })
+  await mainWindow.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+}
+
+// 从首页发第一句，到看见回答为止。选哪一家由调用的人定，免得默认换了这里悄悄改测别家。
+async function chatFromHome(providerName) {
+  await mainWindow.getByRole('button', { name: '首页', exact: true }).first().click({ timeout: stepBudgetMs })
+  const composer = mainWindow.locator('.composer textarea')
+  await composer.fill(chatQuestion, { timeout: stepBudgetMs })
+  await mainWindow.locator('.composer button.provider').click({ timeout: stepBudgetMs })
+  await mainWindow.getByRole('menuitemradio', { name: providerName }).click({ timeout: stepBudgetMs })
+  await capture(`home-${providerName}`)
+  await mainWindow.locator('.composer-send').click({ timeout: stepBudgetMs })
+  const answered = '写代码、改文件、整理资料'
+  await mainWindow.locator('.conversation-page, .conversation').first().getByText(answered).waitFor({ state: 'visible', timeout: 90_000 })
+  const text = await capture(`answer-${providerName}`)
+  assert.ok(text.includes(chatQuestion))
+  assert.ok(text.includes(answered))
 }
 
 async function verifyDarkFirstRender() {
@@ -197,8 +249,8 @@ async function verifyDarkFirstRender() {
     ))
     assert.equal(await withDeadline('dark theme attr', fixtureReadyTimeoutMs, () => darkRoot.getAttribute('data-theme')), 'dark')
 
-    await withDeadline('dark home heading visible', fixtureReadyTimeoutMs, () => (
-      mainWindow.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+    await withDeadline('dark login heading visible', fixtureReadyTimeoutMs, () => (
+      mainWindow.getByRole('heading', { name: '登录星芒 AI' }).waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
     ))
     await evaluateInMain('set dark initial size', ({ BrowserWindow }) => {
       const win = BrowserWindow.getAllWindows().find((entry) => entry.webContents.getURL().startsWith('xingmang://app/'))
@@ -210,9 +262,9 @@ async function verifyDarkFirstRender() {
     })
     await settle(mainWindow)
 
-    progress('capturing 02-home-dark screenshot')
-    await withDeadline('screenshot 02-home-dark', stepBudgetMs, () => (
-      mainWindow.screenshot({ path: path.join(out, '02-home-dark.png'), animations: 'disabled' })
+    progress('capturing 00-login-dark screenshot')
+    await withDeadline('screenshot 00-login-dark', stepBudgetMs, () => (
+      mainWindow.screenshot({ path: path.join(out, '00-login-dark.png'), animations: 'disabled' })
     ))
     assert.deepEqual(darkPageErrors, [], `深色首帧页面运行异常：${darkPageErrors.join('；')}`)
     assert.deepEqual(darkConsoleErrors, [], `深色首帧控制台错误：${darkConsoleErrors.join('；')}`)
@@ -265,10 +317,6 @@ async function main() {
       hasUiBridge: true,
     })
 
-    await withDeadline('home heading visible', fixtureReadyTimeoutMs, () => (
-      mainWindow.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
-    ))
-
     const initialStateResult = await mainWindow.evaluate(() => window.xingmangUi.window.getState())
     assert.equal(initialStateResult.ok, true)
 
@@ -282,15 +330,22 @@ async function main() {
     })
     await settle(mainWindow)
 
-    progress('capturing 01-home screenshot and text')
-    await withDeadline('screenshot 01-home', stepBudgetMs, () => (
-      mainWindow.screenshot({ path: path.join(out, '01-home.png'), animations: 'disabled' })
-    ))
-    const homeText = normaliseScreenText(await mainWindow.evaluate(() => document.body.innerText))
-    await fs.writeFile(path.join(out, '01-home.txt'), `${homeText}\n`, 'utf8')
-    assert.ok(homeText.includes('想做什么，交给星芒'))
+    progress('signing in against the fixture')
+    await withDeadline('sign-in', fixtureReadyTimeoutMs * 2, signIn)
+    assert.ok((await capture('home')).includes('想做什么，交给星芒'))
+    if (tools) {
+      for (const providerName of ['Codex', 'Claude Code']) {
+        progress(`chatting with ${providerName}`)
+        await withDeadline(`chat with ${providerName}`, 150_000, () => chatFromHome(providerName)).catch(async (error) => {
+          await capture(`failed-${providerName}`).catch(() => undefined)
+          throw error
+        })
+      }
+    }
 
-    if (process.platform !== 'darwin') {
+    // 自己起的 Xvfb 里没有窗口管理器，最大化、最小化谁也不会去做，等多久都一样。
+    if (process.env.XINGMANG_VERIFY_APP_XVFB === '1') progress('skipping the window buttons: this virtual display has no window manager')
+    else if (process.platform !== 'darwin') {
       progress('verifying custom maximize, restore, minimize, and close-to-tray buttons')
       await mainWindow.locator('button[aria-label="最大化"]').filter({ visible: true }).first().click({ timeout: stepBudgetMs })
       await waitForMainWindowCondition('window maximized', ({ BrowserWindow }) => {
@@ -362,7 +417,7 @@ async function main() {
     `- 开始：${startedAt}`,
     `- 结束：${finishedAt}`,
     `- 平台：${process.platform}`,
-    '- 检查项：`window.xingmang === undefined`、`window.xingmangUi` 就绪、首页展示「想做什么，交给星芒」、深色首次启动即呈暗色（无浅色闪烁）、0 页面/控制台报错、自定义窗口按钮链路正常。',
+    `- 检查项：旧桥不在、新桥就绪、登录页、假账号登录以后的首页${tools ? '、Codex 和 Claude Code 各发一句收到回答' : ''}、深色首次启动即呈暗色（无浅色闪烁）、0 页面/控制台报错、${process.env.XINGMANG_VERIFY_APP_XVFB === '1' ? '窗口按钮这次没测（虚拟屏幕没有窗口管理器）' : '自定义窗口按钮链路正常'}。`,
     '',
   ].join('\n'), 'utf8')
   await fs.writeFile(path.join(out, 'steps.json'), `${JSON.stringify({ ok: true, startedAt, finishedAt, pageErrors, consoleErrors }, null, 2)}\n`, 'utf8')

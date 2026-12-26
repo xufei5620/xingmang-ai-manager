@@ -38,6 +38,11 @@ test('verifyPanelsDistDirectory accepts clean host output and rejects preview/fi
   fs.writeFileSync(path.join(withFixtureText, 'assets', 'app.js'), 'export const demo = "陶艺课预约"\n')
   assert.throws(() => verifyPanelsDistDirectory(withFixtureText), /陶艺课预约/)
 
+  const withQuickStart = temporaryDir(t)
+  writeCleanDist(withQuickStart)
+  fs.writeFileSync(path.join(withQuickStart, 'assets', 'app.js'), 'export const prompt = "制作一个陶艺课预约网页，支持在线选择时间"\n')
+  assert.doesNotThrow(() => verifyPanelsDistDirectory(withQuickStart))
+
   const withLegacyBridge = temporaryDir(t)
   writeCleanDist(withLegacyBridge)
   fs.writeFileSync(path.join(withLegacyBridge, 'assets', 'app.js'), 'window.xingmang.getSettings()\n')

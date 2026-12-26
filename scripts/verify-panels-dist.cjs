@@ -14,6 +14,7 @@ const FORBIDDEN_TEXT_PATTERNS = [
   { label: '预览环境变量 XINGMANG_PREVIEW_QUERY', re: /XINGMANG_PREVIEW_QUERY/ },
   { label: '界面稿比对状态 mockup-states', re: /mockup-states/ },
   { label: '界面稿比对脚本 compare-with-mockup', re: /compare-with-mockup/ },
+  // “制作一个陶艺课预约网页…”是首页快捷开始里真会给客户看的那句话，不算示例数据。
   { label: '预览示例数据标记（陶艺课预约）', re: /陶艺课预约(?!网页)/ },
   { label: '预览示例账号（alex@example.com）', re: /alex@example\.com/ },
   { label: '预览示例数据标记（小店官网）', re: /小店官网/ },
