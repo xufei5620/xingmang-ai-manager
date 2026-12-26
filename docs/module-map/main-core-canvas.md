@@ -123,6 +123,8 @@
 - `media-storage/` — 素材文件夹给新界面用的主进程服务：登录后接管、选位置、搬家进度、继续或取消、找回；只把盘符和文件夹名给界面，契约在 `xingmang/core/storage-contract.ts`，接线在 `bootstrap/ui-domains/storage.ts`
 - `vault-copy-target.ts` — 历史保险箱「另存一份」接到真的素材文件夹，用同一把锁、同一份清单
 - `generation-desk.ts` — 1.0 扣费生图、生视频的唯一出口：先登记再发，一单只发一次；自动任务每分钟 12 次用共用的计数器排队、连败 3 次或满 1 小时停下；没存下的作品重新保存或取回，不重发
+- `canvas-projects/` — 1.0 画布的主进程（不是经典画布窗口）：`canvas-service.ts` 是界面用的服务；`canvas-board-store.ts` / `kept-json-file.ts` 存工程和模板，`canvas-library.ts` 管图片，`canvas-generation.ts` 排队和轮次、`canvas-picture-sender.ts` 把请求交给 `ai-image-service.ts`，`canvas-recipes.ts` / `canvas-pixels.ts` 做改图和本机像素处理，`canvas-classic-import.ts` 把旧画布抄过来。契约在 `xingmang/core/canvas-contract.ts`，接线在 `bootstrap/ui-domains/canvas.ts`
+- `cloud-config/` — 画布的模型能力表、模板表：`envelope.ts` 验签名，`model-capabilities.ts` / `canvas-templates.ts` 核对内容，`store.ts` 取、存、撤回，读不到用 `bundled-catalog/` 随包那份
 - `generation-records.ts` / `generation-store.ts` — 请求记录（跟素材文件夹走）、防重账本（留在应用数据里）、自动运行状态的格式和读写
 - `generation-results.ts` — 生成结果先暂存、再存进素材文件夹并登记；发请求前真写一次试目录能不能写
 - `canvas-node-executors.ts` — 把运行引擎的 text / image / video 节点接到主进程的文本补全、图片服务、视频服务上；漫剧解析节点用 `drama-parse-prompt.ts` 发提示、`drama-parse.ts` 校验结果
