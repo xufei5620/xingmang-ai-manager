@@ -1,0 +1,266 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { setRelocatedFolderPolicy } from '../relocated-folders'
+import type { ChatProjectFolderRef, UiAccountLease } from './service-contract'
+import { createNativeChatFolders } from './service-folders'
+import { createNativeChatIndexStore } from './service-index'
+import type { IndexedConversation } from './service-model'
+
+const xm: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+const roots: string[] = []
+const invalid = { ok: false, error: { code: 'INVALID_INPUT' } }
+const switched = { ok: false, error: { code: 'ACCOUNT_SWITCHED' } }
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  setRelocatedFolderPolicy(null)
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+})
+
+function fixture() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(__dirname, 'folder-test-')))
+  roots.push(root)
+  const project = path.join(root, '样本项目-42')
+  fs.mkdirSync(project)
+  const store = createNativeChatIndexStore(path.join(root, 'data'))
+  const state: { lease: UiAccountLease | null } = { lease: { ...xm } }
+  const chooseFolder = vi.fn<() => Promise<string | null>>(async () => project)
+  const defaultProjectPath = vi.fn((lease: UiAccountLease) =>
+    path.join(root, 'workspaces', lease.siteId, 'user-' + lease.userId))
+  const deps = {
+    store, getLease: () => state.lease, chooseFolder, defaultProjectPath,
+    isCurrent: (lease: UiAccountLease) => state.lease?.siteId === lease.siteId
+      && state.lease.userId === lease.userId && state.lease.sessionRevision === lease.sessionRevision,
+  }
+  const service = createNativeChatFolders(deps)
+  async function select(conversationId?: string): Promise<ChatProjectFolderRef> {
+    const result = await service.selectProjectFolder(conversationId ? { conversationId } : undefined)
+    if (!result.ok || !result.data.folder) throw new Error('expected a selected project')
+    return result.data.folder
+  }
+  async function save(id: string, folderId?: string) {
+    const result = await service.resolve(xm, folderId, id)
+    if (!result.ok) throw new Error(result.error.customerMessage)
+    const now = '2026-12-26T10:00:00.000Z'
+    const item: IndexedConversation = {
+      ...result.data, conversationId: id, providerId: 'codex', title: '新对话', billingSourceKind: 'xingmang-account',
+      projectLabel: null, modelId: null, nativeSessionId: null, reasoningEffort: null, permissionMode: 'ask',
+      interactionMode: null, fastMode: null, updatedAt: now, createdAt: now, activeTurnId: null,
+      lastStopReason: null, lastStopHasProgress: false, receipts: [],
+    }
+    await store.update(xm, draft => { draft.conversations.push(item) })
+    return item
+  }
+  return { root, project, store, deps, state, service, select, save, chooseFolder, defaultProjectPath }
+}
+
+describe('native chat project folders', () => {
+  it('keeps the default reference stable without creating a directory until resolution', async () => {
+    const { service, deps, chooseFolder, defaultProjectPath, save, state } = fixture()
+    const ref = service.defaultProjectFolder(xm)
+    expect(ref).toEqual({ folderId: expect.any(String), displayName: '默认工作目录', isDefaultWorkspace: true })
+    expect(service.defaultProjectFolder({ ...xm })).toEqual(ref)
+    expect(defaultProjectPath).not.toHaveBeenCalled()
+    const item = await save('conversation', ref.folderId)
+    expect(item.projectPath).toBe(defaultProjectPath(xm))
+    expect(fs.lstatSync(item.projectPath).isDirectory()).toBe(true)
+    expect(await service.verify(xm, item)).toBe(true)
+    expect(await createNativeChatFolders(deps).verify(xm, item)).toBe(true)
+    expect(chooseFolder).not.toHaveBeenCalled()
+    for (const lease of [{ ...xm, siteId: 'api' } as const, { ...xm, userId: 8 }, { ...xm, sessionRevision: 2 }]) {
+      state.lease = lease
+      expect(service.defaultProjectFolder(lease).folderId).not.toBe(ref.folderId)
+      expect((await service.resolve(lease, ref.folderId)).ok).toBe(false)
+      expect(await service.resolve(lease, null)).toMatchObject({ ok: true, data: { projectPath: defaultProjectPath(lease) } })
+      expect(await service.verify(lease, item)).toBe(lease.sessionRevision === 2)
+    }
+  })
+
+  it('returns only an opaque reference and binds each resolved choice to its own conversation', async () => {
+    const { service, project, select, save, store } = fixture()
+    const ref = await select()
+    expect(ref).toEqual({ folderId: expect.any(String), displayName: path.basename(project), isDefaultWorkspace: false })
+    expect((await select()).folderId).not.toBe(ref.folderId)
+    expect(JSON.stringify(ref)).not.toContain(path.dirname(project))
+    const item = await save('first', ref.folderId)
+    expect(item.projectPath).toBe(project)
+    expect(await service.resolve(xm, ref.folderId, 'second')).toMatchObject(invalid)
+    expect(await service.verify(xm, item)).toBe(true)
+    expect(await service.verify(xm, { ...item, projectPath: path.dirname(project) })).toBe(false)
+    const copy = { ...item, conversationId: 'copy' }
+    await store.update(xm, draft => { draft.conversations.push(copy) })
+    expect(await service.verify(xm, copy)).toBe(false)
+    await store.update(xm, draft => { draft.conversations = [] })
+    expect(await service.verify(xm, item)).toBe(false)
+  })
+
+  it('requires explicit re-selection of the stored project after a restart or account reset', async () => {
+    const { service, deps, chooseFolder, project, save, select, root } = fixture()
+    const item = await save('first', (await select()).folderId)
+    const restarted = createNativeChatFolders(deps)
+    expect(await restarted.verify(xm, item)).toBe(false)
+    chooseFolder.mockResolvedValueOnce(root)
+    await restarted.selectProjectFolder({ conversationId: 'first' })
+    expect(await restarted.verify(xm, item)).toBe(false)
+    const choice = await restarted.selectProjectFolder({ conversationId: 'first' })
+    if (!choice.ok || !choice.data.folder) throw new Error('expected a selected folder')
+    expect(await restarted.resolve(xm, choice.data.folder.folderId, 'other')).toMatchObject(invalid)
+    expect(await restarted.verify(xm, item)).toBe(true)
+    expect(await restarted.resolve(xm, item.projectFolder.folderId)).toMatchObject(invalid)
+    expect(await restarted.resolve(xm, choice.data.folder.folderId, 'first')).toMatchObject({ data: { projectPath: project } })
+    service.clear()
+    expect(await service.verify(xm, item)).toBe(false)
+  })
+
+  it('rejects OS paths, mock input and unknown fields before entering the native chooser', async () => {
+    const { service, project, chooseFolder, state } = fixture()
+    const getter = vi.fn(() => 'first')
+    for (const input of [null, [], { projectPath: project }, { folderId: project }, { simulateCancel: true },
+      { simulatedDisplayName: 'name' }, { get conversationId() { return getter() } },
+      { conversationId: project }, { conversationId: '' }, Object.create({ conversationId: 'first' })]) {
+      expect(await service.selectProjectFolder(input)).toMatchObject(invalid)
+    }
+    await fc.assert(fc.asyncProperty(fc.string(), async value => {
+      expect(await service.resolve(xm, value)).toMatchObject(invalid)
+    }))
+    expect(getter).not.toHaveBeenCalled()
+    expect(await service.selectProjectFolder({ conversationId: 'missing' })).toMatchObject({
+      error: { code: 'CONVERSATION_NOT_FOUND' },
+    })
+    state.lease = null
+    expect(await service.selectProjectFolder()).toMatchObject({ error: { code: 'UNAUTHENTICATED' } })
+    expect(chooseFolder).not.toHaveBeenCalled()
+  })
+
+  it('handles cancellation and never echoes a rejected dialog path or system error', async () => {
+    const { chooseFolder, project, service, root } = fixture()
+    chooseFolder.mockResolvedValueOnce(null)
+    expect(await service.selectProjectFolder()).toEqual({ ok: true, data: { canceled: true, folder: null } })
+    const file = path.join(root, 'example.txt')
+    fs.writeFileSync(file, 'sample')
+    for (const value of [file, path.join(root, 'missing'), path.parse(root).root, 'relative', '', project + '\0',
+      root + path.sep + '..' + path.sep + path.basename(root), '\\\\server\\share\\folder']) {
+      chooseFolder.mockResolvedValueOnce(value)
+      expect(await service.selectProjectFolder()).toMatchObject(invalid)
+    }
+    chooseFolder.mockRejectedValueOnce(new Error(project))
+    const failure = await service.selectProjectFolder()
+    expect(failure).toMatchObject(invalid)
+    expect(JSON.stringify(failure)).not.toContain(path.basename(project))
+  })
+
+  it('drops late dialog results on clear or switch, including an in-place lease mutation', async () => {
+    const { service, project, chooseFolder, state } = fixture()
+    for (const change of [service.clear, () => Object.assign(state.lease!, { sessionRevision: 2 })]) {
+      let finish!: (value: string) => void
+      chooseFolder.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      const pending = service.selectProjectFolder()
+      expect((await service.selectProjectFolder()).ok).toBe(false)
+      change()
+      finish(project)
+      expect(await pending).toMatchObject(switched)
+    }
+    expect(chooseFolder).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects a changed owner or expired handle even when the same directory is still available', async () => {
+    const { service, state, select } = fixture()
+    const initial = await select()
+    state.lease = { ...xm, siteId: 'api' }
+    expect(await service.resolve(xm, initial.folderId)).toMatchObject(switched)
+    expect((await service.resolve(state.lease, initial.folderId)).ok).toBe(false)
+    state.lease = { ...xm, sessionRevision: 2 }
+    const ref = await select()
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + 86_400_000)
+    expect(await service.resolve(state.lease, ref.folderId)).toMatchObject(invalid)
+  })
+
+  it('keeps only bound directory proofs across a same-owner renewal and drops them on sign-out', async () => {
+    const { service, select, save, state } = fixture()
+    const item = await save('first', (await select()).folderId)
+    const pending = await select()
+    const defaultId = service.defaultProjectFolder(xm).folderId
+    const next = { ...xm, sessionRevision: 2 }
+    state.lease = next
+    service.clear(next)
+    expect(await service.verify(xm, item)).toBe(false)
+    expect(await service.verify(next, item)).toBe(true)
+    expect(await service.resolve(next, pending.folderId)).toMatchObject(invalid)
+    expect(await service.resolve(next, defaultId)).toMatchObject(invalid)
+    expect(await service.resolve(next, item.projectFolder.folderId)).toMatchObject(invalid)
+    service.clear(null)
+    expect(await service.verify(next, item)).toBe(false)
+  })
+
+  it.each([{ ...xm, siteId: 'api' } as const, { ...xm, userId: 8 }])(
+    'cannot recover a previous account proof by switching to %o and back', async other => {
+      const { service, select, save, state } = fixture()
+      const item = await save('first', (await select()).folderId)
+      state.lease = other
+      service.clear(other)
+      state.lease = { ...xm, sessionRevision: 3 }
+      service.clear(state.lease)
+      expect(await service.verify(state.lease, item)).toBe(false)
+    },
+  )
+
+  it('rejects an in-flight index read from before renewal even if the project is retained', async () => {
+    const { service, state, store, select, save } = fixture()
+    const item = await save('first', (await select()).folderId)
+    const current = await store.read(xm)
+    const next = { ...xm, sessionRevision: 2 }
+    vi.spyOn(store, 'read').mockImplementationOnce(async () => {
+      state.lease = next
+      service.clear(next)
+      return current
+    })
+    expect(await service.verify(xm, item)).toBe(false)
+    expect(await service.verify(next, item)).toBe(true)
+  })
+
+  it('does not approve a different conversation substituted while the index read is pending', async () => {
+    const { service, select, save } = fixture()
+    const item = await save('first', (await select()).folderId)
+    const pending = service.verify(xm, item)
+    item.conversationId = 'replacement'
+    expect(await pending).toBe(false)
+  })
+
+  it('bounds abandoned selections without evicting a conversation already in use', async () => {
+    const { service, save, select } = fixture()
+    const item = await save('first', (await select()).folderId)
+    const first = await select()
+    for (let i = 0; i < 32; i += 1) await select()
+    expect(await service.resolve(xm, first.folderId)).toMatchObject(invalid)
+    expect(await service.verify(xm, item)).toBe(true)
+  })
+
+  it('rejects replacement directories both before binding and before every send', async () => {
+    const { service, project, save, select } = fixture()
+    const first = await select()
+    fs.renameSync(project, project + '-original')
+    fs.mkdirSync(project)
+    expect(await service.resolve(xm, first.folderId)).toMatchObject(invalid)
+    const item = await save('first', (await select()).folderId)
+    fs.writeFileSync(path.join(project, 'message.txt'), 'ok')
+    expect(await service.verify(xm, item)).toBe(true)
+    fs.renameSync(project, project + '-second')
+    fs.mkdirSync(project)
+    expect(await service.verify(xm, item)).toBe(false)
+  })
+
+  it('rejects a junction even when relocation policy would follow it, without writing through it', async () => {
+    const { root, project, service, chooseFolder, defaultProjectPath } = fixture()
+    const alias = path.join(root, 'alias')
+    fs.symlinkSync(project, alias, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
+    chooseFolder.mockResolvedValueOnce(alias)
+    expect(await service.selectProjectFolder()).toMatchObject(invalid)
+    defaultProjectPath.mockReturnValueOnce(path.join(alias, 'workspace'))
+    expect(await service.resolve(xm)).toMatchObject(invalid)
+    expect(fs.readdirSync(project)).toEqual([])
+  })
+})

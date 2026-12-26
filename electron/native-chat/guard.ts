@@ -5,6 +5,8 @@ import {
   clearStreamBuffers,
   createStreamBuffers,
   flushStreamBuffers,
+  isBufferedTextFlush,
+  redactStreamDelta,
   formatDiagnosticFailure,
   redactChatContentText,
   type ContentRedactionContext,
@@ -461,6 +463,8 @@ export function createNativeChatGuard(
     }
   }
 
+  let draining: { session: ActiveSessionState; turnId: string; requestId?: string; secrets: readonly string[] } | undefined
+
   const unsubscribeUpstream = adapter.subscribe((rawEvent) => {
     if (closed || !rawEvent || typeof rawEvent !== 'object') return
     if (typeof rawEvent.type !== 'string' || !VALID_EVENT_TYPE_SET.has(rawEvent.type)) return
@@ -468,6 +472,16 @@ export function createNativeChatGuard(
 
     const session = activeSessions.get(rawEvent.nativeSessionId)
     if (!session) return
+    if (draining?.session === session && rawEvent.type === 'text-delta' && isBufferedTextFlush(rawEvent)
+        && rawEvent.turnId === draining.turnId && (!rawEvent.requestId || rawEvent.requestId === draining.requestId)) {
+      const channel = rawEvent.channel === 'reasoning' ? 'reasoning' : 'text'
+      const delta = redactStreamDelta(session.streamBuffers, channel, rawEvent.delta, draining.secrets)
+      if (delta) emitToListeners({
+        type: 'text-delta', nativeSessionId: session.nativeSessionId, turnId: draining.turnId,
+        ...(draining.requestId ? { requestId: draining.requestId } : {}), channel, delta,
+      })
+      return
+    }
     if (rawEvent.turnId && terminatedTurnKeys.has(scopeKey(session.sessionEpoch, rawEvent.turnId))) return
     if (rawEvent.requestId && terminatedRequestKeys.has(scopeKey(session.sessionEpoch, rawEvent.requestId))) return
 
@@ -492,8 +506,14 @@ export function createNativeChatGuard(
       logFailure: (ev, err, det) => logUpstreamFailure(ev, err, det, session),
     }
 
-    if (rawEvent.type === 'turn-completed') {
-      flushStreamBuffers(session.streamBuffers, rawEvent.nativeSessionId, rawEvent.turnId, rawEvent.requestId, getSensitiveValuesForSession(session), emitToListeners)
+    if (rawEvent.type === 'turn-completed' || rawEvent.type === 'turn-failed' || rawEvent.type === 'disconnected') {
+      const turnId = currentTurn.kind === 'running' ? currentTurn.turnId : null
+      const matches = isTurnActive && (!rawEvent.requestId || rawEvent.requestId === currentTurn.requestId)
+        && (!rawEvent.turnId || !turnId || rawEvent.turnId === turnId)
+      if (matches && (turnId || rawEvent.turnId)) {
+        flushStreamBuffers(session.streamBuffers, session.nativeSessionId, (turnId || rawEvent.turnId)!,
+          currentTurn.requestId, getSensitiveValuesForSession(session), emitToListeners)
+      }
     }
 
     let sanitized: NativeChatGuardEvent | null = null
@@ -626,7 +646,6 @@ export function createNativeChatGuard(
         rawOptionLabels: rawOptionLabelsForQuestion,
       })
     } else if (sanitized.type === 'turn-completed' || sanitized.type === 'turn-failed') {
-      if (sanitized.type === 'turn-failed') clearStreamBuffers(session.streamBuffers)
       const currentTurnId = session.turn.kind === 'running' ? session.turn.turnId : null
       const activeReqId = session.turn.kind === 'sending' || session.turn.kind === 'running' ? session.turn.requestId : undefined
       const resolvedTurnId = sanitized.turnId ?? currentTurnId ?? undefined
@@ -815,16 +834,32 @@ export function createNativeChatGuard(
     session: ActiveSessionState,
     input: { readonly turnId?: string; readonly requestId?: string; readonly reason?: string; readonly timeoutMs?: number },
     deferSensitiveClear = false,
+    flushOnStop = false,
   ): Promise<NativeChatResult<NativeChatStopTurnResult>> {
     const timeoutMs = normalizeTimeoutMs(input.timeoutMs, defaultStopTimeoutMs)
+    const secrets = flushOnStop ? getSensitiveValuesForSession(session) : []
     const outcome = await raceWithTimeout(
-      Promise.resolve().then(() => adapter.stopTurn({
-        nativeSessionId: session.nativeSessionId,
-        ...(input.turnId ? { turnId: input.turnId } : {}),
-        ...(input.requestId ? { requestId: input.requestId } : {}),
-        ...(input.reason !== undefined ? { reason: input.reason } : {}),
-        timeoutMs,
-      })),
+      Promise.resolve().then(() => {
+        const canDrain = () => !closed && session.revision === sessionRevision
+          && activeSessions.get(session.nativeSessionId) === session && session.turn.kind === 'stopping'
+        const drain = flushOnStop && input.turnId && canDrain()
+          ? { session, turnId: input.turnId, requestId: input.requestId, secrets } : undefined
+        draining = drain
+        try {
+          return adapter.stopTurn({
+            nativeSessionId: session.nativeSessionId,
+            ...(input.turnId ? { turnId: input.turnId } : {}),
+            ...(input.requestId ? { requestId: input.requestId } : {}),
+            ...(input.reason !== undefined ? { reason: input.reason } : {}),
+            timeoutMs,
+          })
+        } finally {
+          draining = undefined
+          if (drain && canDrain()) {
+            flushStreamBuffers(session.streamBuffers, session.nativeSessionId, drain.turnId, drain.requestId, secrets, emitToListeners)
+          } else if (flushOnStop) clearStreamBuffers(session.streamBuffers)
+        }
+      }),
       timeoutMs,
     )
     const mustForceTerminate =
@@ -913,7 +948,6 @@ export function createNativeChatGuard(
   ): Promise<NativeChatResult<NativeChatStopTurnResult>> {
     session.acceptingEvents = false
     session.stopSequence += 1
-    clearStreamBuffers(session.streamBuffers)
     if (stopInput.turnId) terminatedTurnKeys.add(scopeKey(session.sessionEpoch, stopInput.turnId))
     if (stopInput.requestId) terminatedRequestKeys.add(scopeKey(session.sessionEpoch, stopInput.requestId))
     clearPendingInteractivesForTurn(session.sessionEpoch, stopInput.turnId, stopInput.requestId)
@@ -921,7 +955,7 @@ export function createNativeChatGuard(
     let stopPromise!: Promise<NativeChatResult<NativeChatStopTurnResult>>
     stopPromise = (async () => {
       try {
-        return await stopSessionTurnUpstream(session, stopInput)
+        return await stopSessionTurnUpstream(session, stopInput, false, true)
       } finally {
         if (
           activeSessions.get(session.nativeSessionId) === session

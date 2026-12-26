@@ -1,0 +1,372 @@
+import path from 'node:path'
+import fc from 'fast-check'
+import { describe, expect, it, vi } from 'vitest'
+import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
+import { createNativeChatGuard, type NativeChatGuard } from './guard'
+import * as safeLocal from '../safe-local-data'
+import type { ChatDomainEvent, ChatInteractiveResponseInput } from './service-contract'
+import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
+import { createNativeChatPrompts } from './service-interactive'
+
+const native = { nativeSessionId: 'internal-session', turnId: 'internal-turn', requestId: 'internal-send' }
+const conversationId = 'conversation'
+const lease = { siteId: 'xm', userId: 8, sessionRevision: 7 } as const
+const permission: NativeChatApprovalRequestedEvent = {
+  ...native, type: 'approval-requested', approvalId: 'internal-approval', toolName: 'bash',
+  summary: '检查状态', arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'],
+}
+const question: NativeChatQuestionRequestedEvent = {
+  ...native, type: 'question-requested', questionId: 'internal-question', replyAsMessage: true,
+  questions: [
+    { id: 'private-id', question: '选哪一个？', options: [{ label: '甲', recommended: true }, { label: '乙' }], multiSelect: false },
+    { id: '__proto__', question: '请补充', options: [], allowFreeText: true, multiSelect: false, secretInput: true },
+  ],
+}
+
+function fixture() {
+  const events: ChatDomainEvent[] = []
+  const guard = {
+    respondApproval: vi.fn<NativeChatGuard['respondApproval']>(async ({ approvalId, decision }) =>
+      ({ ok: true, data: { approvalId, decision, accepted: true } })),
+    respondQuestion: vi.fn<NativeChatGuard['respondQuestion']>(async ({ questionId, unanswered }) =>
+      ({ ok: true, data: { questionId, unanswered: !!unanswered, accepted: true } })),
+  }
+  const onChange = vi.fn()
+  let current = true
+  const prompts = createNativeChatPrompts({
+    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(),
+    isCurrent: () => current, isAccountCurrent: () => current,
+    now: () => '2026-12-20T01:00:00Z', emit: event => events.push(event), onChange,
+  })
+  function ref() {
+    return { conversationId, requestId: prompts.pending()!.requestId, sessionRevision: lease.sessionRevision }
+  }
+  function allow() {
+    return { ...ref(), kind: 'permission', decision: 'allow-once' } as const
+  }
+  return { ...prompts, events, guard, onChange, ref, allow, expire: () => { current = false } }
+}
+
+describe('native chat interactive prompts', () => {
+  it('exposes only the head, advances once after explicit approval and never leaks native ids', async () => {
+    const p = fixture()
+    p.add(permission)
+    p.add(question)
+    expect(p.pending()).toMatchObject({
+      kind: 'permission', turnId: 'public-turn', sessionRevision: 7, allowAlwaysSupported: false,
+      approval: { kind: 'command', command: 'git status', complete: true, queuePosition: 1, queueTotal: 2 },
+    })
+    expect(p.guard.respondApproval).not.toHaveBeenCalled()
+    expect(p.guard.respondQuestion).not.toHaveBeenCalled()
+    expect(p.events.map(e => e.type)).toEqual(['interactive-request-opened'])
+    const first = p.allow()
+    const delivery = p.respond(first)
+    expect(await p.respond(first)).toMatchObject({ ok: false })
+    expect(await delivery).toMatchObject({ ok: true, data: { accepted: true, runState: 'awaiting-answer' } })
+    expect(p.guard.respondApproval).toHaveBeenCalledExactlyOnceWith({
+      nativeSessionId: native.nativeSessionId, turnId: native.turnId, approvalId: permission.approvalId, decision: 'allow-once',
+    })
+    expect(await p.respond(first)).toMatchObject({ ok: false })
+    expect(p.pending()).toMatchObject({ kind: 'question', replyAsMessage: true })
+    expect(JSON.stringify(p.events)).not.toMatch(/internal-|private-id|__proto__/)
+    expect(await p.respond({ ...p.ref(), kind: 'question', unanswered: true, answers: {} }))
+      .toMatchObject({ ok: true, data: { runState: 'running' } })
+    expect(p.guard.respondQuestion).toHaveBeenCalledExactlyOnceWith({
+      nativeSessionId: native.nativeSessionId, turnId: native.turnId,
+      questionId: question.questionId, answers: {}, unanswered: true,
+    })
+    expect(p.pending()).toBeNull()
+    expect(p.events.map(e => e.type)).toEqual([
+      'interactive-request-opened', 'interactive-request-resolved', 'interactive-request-opened', 'interactive-request-resolved',
+    ])
+    expect(p.onChange).toHaveBeenCalled()
+  })
+
+  it('rejects long-lived grants, wrong scopes and forged fields without consuming a valid denial', async () => {
+    const p = fixture()
+    p.add(permission)
+    for (const extra of [
+      { decision: 'allow-always' }, { decision: 'yes' }, { kind: 'question' }, { kind: 'plan' },
+      { conversationId: 'other' }, { requestId: 'other' }, { sessionRevision: 3 },
+      { turnId: 'other' }, { nativeSessionId: 'other' }, { complete: true },
+    ]) {
+      expect(await p.respond({ ...p.allow(), ...extra } as ChatInteractiveResponseInput)).toMatchObject({ ok: false })
+    }
+    expect(p.guard.respondApproval).not.toHaveBeenCalled()
+    expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
+    expect(p.guard.respondApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ decision: 'deny' }))
+  })
+
+  it('never approves an incomplete, unverified, redirected or truncated scope', async () => {
+    for (const fields of [
+      { detailsTruncated: true }, { allowedDecisions: ['deny'] as const },
+      { arguments: { command: 'git [REDACTED]' } }, { arguments: { command: 'git status', env: { key: '[TRUNCATED]' } } },
+      { arguments: { command: 'git status', commandActions: [{ arguments: ['[TRUNCATED]'] }] } },
+      { arguments: { command: ['git', '--token', 'do-not-show'] } },
+      { arguments: { command: 'git status', availableDecisions: ['acceptForSession', 'decline'] } },
+      { toolName: 'edit', arguments: { file_path: 'AGENTS.md', old_string: '[CIRCULAR]' } },
+      { arguments: {} }, { toolName: 'edit', arguments: { command: 'git status' } },
+      { toolName: 'edit', arguments: { path: '../outside.txt' } },
+      { toolName: 'edit', arguments: { path: 'AGENTS.md', file_path: 'other.txt' } },
+      { toolName: 'edit', arguments: { path: 'AGENTS.md', files: ['other.txt'] } },
+      { toolName: 'delete_file', arguments: { file_path: '*' } },
+      { toolName: 'network', arguments: { host: 'example.invalid?secret=hidden' } },
+      { toolName: 'network', arguments: { host: 'foo.invalid', url: 'https://bar.invalid/' } },
+      { toolName: 'WebFetch', arguments: { url: 'https://user:pass@example.invalid/' } },
+      { toolName: 'permissions', arguments: { permissions: { network: { enabled: true } } } },
+      { toolName: 'unknown', arguments: { command: 'git status' } },
+      { server: 'custom', arguments: { command: 'git status' } },
+    ]) {
+      const p = fixture()
+      p.add({ ...permission, ...fields })
+      expect(p.pending()).toMatchObject({ approval: { complete: false } })
+      expect(JSON.stringify(p.events)).not.toContain('do-not-show')
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false, error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+      expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
+    }
+  })
+
+  it('reveals only a verified relative filename or pure network host', async () => {
+    const p = fixture()
+    p.add({ ...permission, toolName: 'edit', arguments: { file_path: path.join(process.cwd(), 'AGENTS.md'), old_string: 'private-body' } })
+    p.add({ ...permission, approvalId: 'net', toolName: 'WebFetch', arguments: { url: 'https://docs.example.invalid/private-body' } })
+    expect(p.pending()).toMatchObject({
+      approval: { kind: 'edit-file', files: [{ displayName: 'AGENTS.md', outsideProjectFolder: false }], complete: true },
+    })
+    expect(await p.respond(p.allow())).toMatchObject({ ok: true })
+    expect(p.pending()).toMatchObject({
+      approval: { kind: 'network', networkHost: 'docs.example.invalid', complete: true, queuePosition: 2, queueTotal: 2 },
+    })
+    expect(JSON.stringify(p.events)).not.toContain('private-body')
+    expect(await p.respond(p.allow())).toMatchObject({ ok: true })
+  })
+
+  it('shows command warnings without treating a description as the command', () => {
+    const p = fixture()
+    p.add({ ...permission, arguments: { command: 'sudo git status && git diff' }, summary: '' })
+    expect(p.pending()).toMatchObject({ approval: {
+      command: 'sudo git status && git diff', complete: true,
+      showCommandReasons: [{ code: 'missing-purpose' }, { code: 'chained-commands', commandCount: 2 }, { code: 'requires-elevation' }],
+    } })
+    const ambiguous = fixture()
+    ambiguous.add({ ...permission, arguments: { command: 'rm -r *.tmp' } })
+    expect(ambiguous.pending()).toMatchObject({ approval: {
+      kind: 'ambiguous-delete', complete: false, showCommandReasons: [{ code: 'ambiguous-delete' }],
+    } })
+  })
+
+  it('does not reopen a prompt added synchronously when the last item resolves', async () => {
+    const events: ChatDomainEvent[] = []
+    const p = createNativeChatPrompts({
+      lease, guard: fixture().guard, conversationId, turnId: 'public-turn', now: () => '2026-12-20T01:00:00Z',
+      isCurrent: () => true, emit(event) {
+        events.push(event)
+        if (event.type === 'interactive-request-resolved') p.add(question)
+      },
+    })
+    p.add(permission)
+    await p.respond({ kind: 'permission', decision: 'deny', conversationId, requestId: p.pending()!.requestId })
+    expect(events.map(e => e.type)).toEqual(['interactive-request-opened', 'interactive-request-resolved', 'interactive-request-opened'])
+  })
+
+  it('cannot turn a duplicate native id into a second grant, including a changed operation', async () => {
+    const p = fixture()
+    p.add(permission)
+    const old = p.allow()
+    p.add({ ...permission, arguments: { command: 'different' } })
+    expect(await p.respond(old)).toMatchObject({ ok: false })
+    if (p.pending()) expect(await p.respond(p.allow())).toMatchObject({ ok: false })
+    expect(p.guard.respondApproval).not.toHaveBeenCalled()
+    const finished = fixture()
+    finished.add(permission)
+    await finished.respond(finished.allow())
+    finished.add(permission)
+    expect(finished.pending()).toBeNull()
+  })
+
+  it('does not accept a stale account or reopen anything after closure while awaiting a reply', async () => {
+    const p = fixture()
+    p.add(permission)
+    p.add(question)
+    const replying = p.respond(p.allow())
+    p.close()
+    p.close()
+    p.add(permission)
+    expect(await replying).toMatchObject({ ok: false })
+    expect(p.pending()).toBeNull()
+    expect(p.events.map(e => e.type)).toEqual(['interactive-request-opened', 'interactive-request-resolved'])
+    expect(p.guard.respondQuestion).not.toHaveBeenCalled()
+    const old = fixture()
+    old.add(permission)
+    const beforeSwitch = old.allow()
+    old.expire()
+    expect(await old.respond(beforeSwitch)).toMatchObject({ ok: false })
+    expect(old.pending()).toBeNull()
+    expect(old.guard.respondApproval).not.toHaveBeenCalled()
+  })
+
+  it('rejects invalid or skipped required answers, preserves a private response and never selects a default', async () => {
+    const p = fixture()
+    p.add({ ...question, questions: [question.questions[0], { ...question.questions[1], required: true }] })
+    const card = p.pending()
+    if (card?.kind !== 'question') throw new Error('missing prompt')
+    const [choice, secret] = card.questions.map(q => q.id)
+    const answer = { ...p.ref(), kind: 'question', answers: {}, freeTextAnswers: { [secret]: 'local-secret' } } as const
+    for (const invalid of [
+      { freeTextAnswers: {} }, { unanswered: true }, { answers: { [choice]: ['甲', '乙'] } },
+      { answers: { [choice]: ['丙'] } }, { answers: { unknown: [] } },
+      { freeTextAnswers: { [choice]: '文字', [secret]: 'local-secret' } },
+    ]) {
+      expect(await p.respond({ ...answer, ...invalid })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(p.guard.respondQuestion).not.toHaveBeenCalled()
+    const result = await p.respond(answer)
+    expect(result.ok).toBe(true)
+    expect(p.guard.respondQuestion.mock.calls[0][0]).toMatchObject({
+      answers: {}, freeTextAnswers: { ['__proto__']: 'local-secret' },
+    })
+    expect(JSON.stringify([p.events, result])).not.toContain('local-secret')
+  })
+
+  it('never returns provider details or retries an unacknowledged grant', async () => {
+    const p = fixture()
+    p.add(permission)
+    const input = p.allow()
+    p.guard.respondApproval.mockRejectedValueOnce(new Error('private-failure'))
+    const result = await p.respond(input)
+    expect(result.ok).toBe(false)
+    expect(JSON.stringify(result)).not.toContain('private-failure')
+    expect(await p.respond(input)).toMatchObject({ ok: false })
+    expect(p.guard.respondApproval).toHaveBeenCalledTimes(1)
+  })
+
+  it('expires every earlier turn even if a native request id is reused', async () => {
+    const first = fixture()
+    first.add(permission)
+    const stale = first.allow()
+    const later = fixture()
+    later.add(permission)
+    expect(later.allow().requestId).not.toBe(stale.requestId)
+    expect(await later.respond(stale)).toMatchObject({ ok: false })
+    later.add({ ...question, nativeSessionId: 'different' })
+    expect(later.pending()).toMatchObject({ approval: { queueTotal: 1 } })
+    expect(later.guard.respondApproval).not.toHaveBeenCalled()
+  })
+
+  it('checks the file again at consent time and ignores mutations to public snapshots', async () => {
+    const p = fixture()
+    p.add({ ...permission, toolName: 'edit', arguments: { path: 'AGENTS.md' } })
+    const current = p.pending()
+    if (current?.kind !== 'permission') throw new Error('missing permission')
+    expect(current.approval.complete).toBe(true)
+    Object.assign(current.approval, { files: [], command: 'different' })
+    expect(p.pending()).toMatchObject({ approval: { files: [{ displayName: 'AGENTS.md' }] } })
+    const changed = vi.spyOn(safeLocal, 'assertSafeDataFile').mockImplementation(() => { throw new Error('internal-path') })
+    try {
+      const result = await p.respond(p.allow())
+      expect(result).toMatchObject({ ok: false })
+      expect(JSON.stringify(result)).not.toContain('internal-path')
+      expect(p.pending()).toMatchObject({ approval: { complete: false } })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+    } finally {
+      changed.mockRestore()
+    }
+  })
+
+  it('requires a matching affirmative receipt and never echoes private guard messages', async () => {
+    for (const mismatch of [{ accepted: false }, { decision: 'deny' as const }, { approvalId: 'other' }]) {
+      const p = fixture()
+      p.add(permission)
+      p.guard.respondApproval.mockResolvedValueOnce({
+        ok: true, data: { accepted: true, decision: 'allow-once', approvalId: permission.approvalId, ...mismatch },
+      })
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false })
+    }
+    const p = fixture()
+    p.add(question)
+    p.guard.respondQuestion.mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'NETWORK_ERROR', chatErrorCode: 'NETWORK_ERROR', customerMessage: 'private-error', retryable: true },
+    })
+    const result = await p.respond({ kind: 'question', ...p.ref(), answers: {} })
+    expect(result).toMatchObject({ ok: false, error: { retryable: false } })
+    expect(JSON.stringify(result)).not.toContain('private-error')
+  })
+
+  it('cannot acknowledge a completed request after the account is replaced', async () => {
+    const p = fixture()
+    p.add(permission)
+    const pending = p.respond(p.allow())
+    p.close('completed')
+    p.expire()
+    expect(await pending).toMatchObject({ ok: false })
+  })
+
+  it('does not dispatch after the owner changes even if turn cleanup has not yet run', async () => {
+    const guard = fixture().guard
+    let owner = true
+    const p = createNativeChatPrompts({
+      lease, guard, conversationId, turnId: 'public-turn', now: () => '2026-12-20T01:00:00Z',
+      isCurrent: () => true, isAccountCurrent: () => owner, emit: () => undefined,
+    })
+    p.add(permission)
+    const requestId = p.pending()!.requestId
+    owner = false
+    expect(p.pending()).toBeNull()
+    expect(await p.respond({ kind: 'permission', conversationId, requestId, decision: 'allow-once' }))
+      .toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(guard.respondApproval).not.toHaveBeenCalled()
+  })
+
+  it('preserves the native turn and handles a completion before the real guard acknowledges the answer', async () => {
+    const adapter = createFakeNativeChatAdapter({ defaultScript: {
+      turnId: native.turnId, requireApproval: permission, requireQuestion: question, completionText: '完成',
+    } })
+    const guard = createNativeChatGuard(adapter, { initialSessionRevision: lease.sessionRevision })
+    let live = true
+    const p = createNativeChatPrompts({
+      lease, guard, conversationId, turnId: 'public-turn', now: () => '2026-12-20T01:00:00Z',
+      isCurrent: () => live, isAccountCurrent: () => true, emit: () => undefined,
+    })
+    const off = guard.subscribe(event => {
+      if (event.type === 'approval-requested' || event.type === 'question-requested') p.add(event)
+      if (event.type === 'turn-completed') {
+        p.close('completed')
+        live = false
+      }
+    })
+    try {
+      const session = await guard.openOrResumeSession({ projectFolder: process.cwd(), permissionMode: 'ask' })
+      if (!session.ok) throw new Error('no session')
+      const sent = guard.sendMessage({ nativeSessionId: session.data.nativeSessionId, text: 'test', requestId: native.requestId })
+      await vi.waitFor(() => expect(p.pending()?.kind).toBe('permission'))
+      const approved = await p.respond({ kind: 'permission', conversationId, requestId: p.pending()!.requestId, decision: 'allow-once' })
+      expect(approved.ok).toBe(true)
+      await vi.waitFor(() => expect(p.pending()?.kind).toBe('question'))
+      const card = p.pending()
+      if (card?.kind !== 'question') throw new Error('no question')
+      const answered = await p.respond({
+        kind: 'question', conversationId, requestId: card.requestId,
+        answers: { [card.questions[0].id]: ['乙'] },
+      })
+      expect(answered).toMatchObject({ ok: true, data: { accepted: true, runState: 'idle' } })
+      expect((await sent).ok).toBe(true)
+      expect(adapter.getCalls().respondApproval).toMatchObject([{ turnId: native.turnId, decision: 'allow-once' }])
+      expect(adapter.getCalls().respondQuestion).toMatchObject([{ turnId: native.turnId, answers: { 'private-id': ['乙'] } }])
+    } finally {
+      off()
+      await guard.shutdown()
+      adapter.disposeTimers()
+    }
+  })
+
+  it('does not deliver any foreign revision with random inputs', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer().filter(n => n !== lease.sessionRevision), async sessionRevision => {
+      const p = fixture()
+      p.add(permission)
+      expect(await p.respond({ ...p.allow(), sessionRevision })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+    }))
+  })
+})

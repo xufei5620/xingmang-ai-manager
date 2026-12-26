@@ -199,6 +199,8 @@ interface ActiveCodexTurn {
   readonly streamBuffers: NativeChatStreamBuffers
   readonly pendingApprovals: Map<string, PendingCodexApproval>
   readonly pendingQuestions: Map<string, PendingCodexQuestion>
+  readonly subagents: Map<string, { number?: number; turnId?: string }>
+  nextSubagentNumber: number
   readonly settleWaiter: Promise<void>
   readonly resolveSettle: () => void
 }
@@ -744,6 +746,8 @@ function createTurnState(
     streamBuffers: createStreamBuffers(),
     pendingApprovals: new Map(),
     pendingQuestions: new Map(),
+    subagents: new Map(),
+    nextSubagentNumber: 1,
     settleWaiter,
     resolveSettle,
   }
@@ -880,12 +884,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       turnId,
       turn.requestId,
       gatherSensitiveValues(session),
-      (flushed) => {
-        const safeDelta: NativeChatAdapterEvent = flushed.type === 'text-delta'
-          ? { ...flushed, delta: redactStringForContext(flushed.delta, session) }
-          : flushed
-        dispatchListenerEvent(safeDelta)
-      },
+      // The guard must receive the exact sanitized event that drained the buffer.
+      dispatchListenerEvent,
     )
   }
 
@@ -1240,6 +1240,21 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     void forceTerminateSingleSession(session).catch(() => undefined)
   }
 
+  // The session registry is for interrupts and survives parent turns. Only
+  // a receiver named by this turn (or a confirmed child) gets a display number.
+  function registerTurnSubagent(
+    session: ActiveCodexSession, senderId: string | null, senderTurnId: unknown, receiverId: string,
+  ): void {
+    const turn = session.activeTurn
+    if (!turn?.startedEmitted || turn.stopped || turn.settled || !senderId || !senderTurnId) return
+    const parent = turn.subagents.get(senderId)
+    const expectedTurnId = senderId === session.threadId ? turn.turnId : parent?.number && parent.turnId
+    if (senderTurnId !== expectedTurnId || receiverId === session.threadId) return
+    const child = turn.subagents.get(receiverId) ?? {}
+    child.number ??= turn.nextSubagentNumber++
+    turn.subagents.set(receiverId, child)
+  }
+
   function handleSessionNotification(
     session: ActiveCodexSession,
     method: string,
@@ -1270,14 +1285,17 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       && (eventThreadId === null || eventThreadId === session.threadId || session.subagentThreads.has(eventThreadId))
     ) {
       const receiverIds = Array.isArray(params.item.receiverThreadIds) ? params.item.receiverThreadIds : []
+      const senderMatches = params.item.senderThreadId === undefined || params.item.senderThreadId === eventThreadId
       for (const rawReceiver of receiverIds) {
         const subThreadId = readNonEmptyString(rawReceiver)
+        if (subThreadId && senderMatches) registerTurnSubagent(session, eventThreadId, params.turnId, subThreadId)
         if (subThreadId && subThreadId !== session.threadId && !session.subagentThreads.has(subThreadId)) {
           session.subagentThreads.set(subThreadId, null)
         }
       }
     } else if (method === 'thread/closed' && eventThreadId && eventThreadId !== session.threadId) {
       session.subagentThreads.delete(eventThreadId)
+      session.activeTurn?.subagents.delete(eventThreadId)
       return
     }
 
@@ -1297,10 +1315,15 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
                 .catch(() => undefined)
             } else {
               session.subagentThreads.set(eventThreadId, subTurnId)
+              // A child may start before the spawn item reports its receivers.
+              const children = session.activeTurn.subagents
+              children.set(eventThreadId, { ...children.get(eventThreadId), turnId: subTurnId })
             }
           }
         } else if (method === 'turn/completed') {
           session.subagentThreads.set(eventThreadId, null)
+          const child = session.activeTurn?.subagents.get(eventThreadId)
+          if (child) delete child.turnId
         }
       }
       return
@@ -1413,7 +1436,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     if (method === 'item/agentMessage/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
-      if (!delta) return
+      if (!delta || turn.stopped) return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       turn.streamedAgentDelta = true
       turn.accumulatedText += delta
@@ -1430,7 +1453,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     if (method === 'item/plan/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
-      if (!delta) return
+      if (!delta || turn.stopped) return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       emitAdapterEvent({
         type: 'text-delta',
@@ -1445,7 +1468,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     if (method === 'item/reasoning/textDelta' || method === 'item/reasoning/summaryTextDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
-      if (!delta) return
+      if (!delta || turn.stopped) return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       emitAdapterEvent({
         type: 'text-delta',
@@ -1529,6 +1552,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       if (itemType === 'userMessage' || itemType === 'reasoning') return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       if (itemType === 'agentMessage') {
+        if (turn.stopped) return
         if (typeof item.text === 'string' && item.text) {
           turn.finalAnswer = item.text
           if (!turn.streamedAgentDelta) {
@@ -1600,8 +1624,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
       turn.pendingQuestions.clear()
 
+      flushTurnStreamBuffers(session, turn, turnId)
       if (status === 'failed') {
-        clearStreamBuffers(turn.streamBuffers)
         turn.settled = true
         if (session.activeTurn === turn) {
           session.activeTurn = null
@@ -1618,12 +1642,6 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         }, session)
         turn.resolveSettle()
         return
-      }
-
-      if (!turn.stopped) {
-        flushTurnStreamBuffers(session, turn, turnId)
-      } else {
-        clearStreamBuffers(turn.streamBuffers)
       }
 
       turn.settled = true
@@ -1782,6 +1800,30 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (isRecord(params)) {
       const reqThreadId = readNonEmptyString(params.threadId)
       if (reqThreadId && reqThreadId !== session.threadId) {
+        const child = turn.subagents.get(reqThreadId)
+        const actionType =
+          method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval'
+            ? 'subagent_command_denied'
+            : method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval'
+              ? 'subagent_file_change_denied'
+              : null
+        if (
+          actionType && child?.number && child.turnId && child.turnId === params.turnId
+          && turn.turnId && turn.startedEmitted && turn.permissionVerified && !turn.settled
+        ) {
+          // Never forward a helper's command, paths or native identifiers, and
+          // never put this denial in the set of approvals the user can answer.
+          emitAdapterEvent({
+            type: 'action-completed',
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+            requestId: turn.requestId,
+            actionId: randomUUID(),
+            actionType,
+            status: 'canceled',
+            output: { subagentNumber: child.number },
+          }, session)
+        }
         return declineMethodDefault(method)
       }
       const reqTurnId = readNonEmptyString(params.turnId)
@@ -1915,7 +1957,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     void session.gateway.close().catch(() => undefined)
     const turn = session.activeTurn
     if (turn) {
-      clearStreamBuffers(turn.streamBuffers)
+      if (!detail.expected && !session.closing && !turn.settled && turn.turnId) {
+        flushTurnStreamBuffers(session, turn, turn.turnId)
+      } else {
+        clearStreamBuffers(turn.streamBuffers)
+      }
       for (const pending of [...turn.pendingApprovals.values()]) {
         declinePendingApprovalSync(pending)
       }
@@ -2449,7 +2495,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     const stoppedTurnId = turn?.turnId ?? input.turnId ?? null
     if (turn) {
       turn.stopped = true
-      clearStreamBuffers(turn.streamBuffers)
+      // Drain before the interrupt can time out. Later fragments must not
+      // complete a sensitive prefix that has already left the buffer.
+      if (turn.turnId) flushTurnStreamBuffers(session, turn, turn.turnId)
       for (const pending of [...turn.pendingApprovals.values()]) {
         declinePendingApprovalSync(pending)
       }

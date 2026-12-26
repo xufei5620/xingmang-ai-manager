@@ -6,7 +6,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
-import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatGuardEvent } from '../types'
+import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatAdapterEvent, type NativeChatGuardEvent } from '../types'
 import {
   CODEX_PERMISSION_BOUNDARIES,
   assessAppliedCodexPermission,
@@ -889,6 +889,78 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     await gSecret.close()
   })
 
+  it.each(['completed', 'failed', 'stopped', 'disconnected'] as const)(
+    '2684-16 flushes both redaction tails exactly once when a Codex turn is %s',
+    async (ending) => {
+      // Both final fragments are literal prefixes of a known sensitive value.
+      // A different, complete occurrence crosses the text chunk boundary.
+      const secret = 'sk-fixed-test-credential-2684'
+      const { adapter } = makeAdapterForScenario({
+        getSensitiveValues: () => [secret],
+        scenario: {
+          streamDeltas: [
+            { channel: 'reasoning', delta: '思路 s' },
+            { channel: 'text', delta: '回答 sk-' },
+            { channel: 'text', delta: 'fixed-test-credential-2684 末尾 sk' },
+          ],
+          ...(ending === 'failed' ? { failTurnError: { message: 'synthetic failure' } } : {}),
+          ...(ending === 'disconnected' ? { exitAfterStream: true } : {}),
+          ...(ending === 'stopped' ? { waitForInterrupt: { lateText: '-fixed-test-credential-2684' } } : {}),
+        },
+      })
+      const direct: NativeChatAdapterEvent[] = []
+      const guarded: NativeChatGuardEvent[] = []
+      adapter.subscribe((event) => direct.push(event))
+      const guard = createNativeChatGuard(adapter, { getSensitiveValues: () => [secret] })
+      guard.subscribe((event) => guarded.push(event))
+      const joined = (events: readonly NativeChatAdapterEvent[], reasoning: boolean) => events
+        .filter((e) => e.type === 'text-delta')
+        .filter((e) => (e.channel === 'reasoning') === reasoning)
+        .map((e) => e.delta).join('')
+      try {
+        const opened = await guard.openOrResumeSession({
+          projectFolder: trackTempDir('xm-codex-tail-'), modelId: 'gpt-5', permissionMode: 'ask',
+        })
+        expect(opened.ok).toBe(true)
+        if (!opened.ok) return
+        const { nativeSessionId } = opened.data
+        const sent = await guard.sendMessage({ nativeSessionId, requestId: 'req-tail', text: 'test' })
+        expect(sent).toMatchObject({ ok: true, data: { accepted: true } })
+        if (!sent.ok || !sent.data.accepted) return
+        const { turnId } = sent.data
+        const expected = '回答 [REDACTED] 末尾 sk'
+        if (ending === 'stopped') {
+          await vi.waitFor(() => expect(joined(guarded, false)).toBe('回答 [REDACTED] 末尾 '))
+          await expect(guard.stopTurn({ nativeSessionId, turnId })).resolves.toMatchObject({
+            ok: true, data: { stopped: true, forced: false },
+          })
+        }
+        const failed = ending === 'failed' || ending === 'disconnected'
+        const terminalType = failed ? 'turn-failed' : 'turn-completed'
+        await vi.waitFor(() => expect(direct.some((e) => e.type === terminalType)).toBe(true))
+        for (const events of [direct, guarded]) {
+          expect(joined(events, false)).toBe(expected)
+          expect(joined(events, true)).toBe('思路 s')
+          expect(JSON.stringify(events)).not.toContain('fixed-test-credential-2684')
+          const terminalIndex = events.findIndex((e) => e.type === 'turn-completed' || e.type === 'turn-failed')
+          if (ending === 'stopped' && events === guarded) {
+            expect(terminalIndex).toBe(-1)
+            continue
+          }
+          const terminal = events[terminalIndex]
+          expect(terminal).toMatchObject({ type: terminalType, turnId, requestId: 'req-tail' })
+          if (terminal?.type === 'turn-completed') {
+            expect(terminal.text).toBe(joined(events, false))
+            expect(terminal.stopReason).toBe(ending === 'stopped' ? 'interrupted' : 'completed')
+          }
+          expect(events.slice(terminalIndex + 1).some((e) => e.type === 'text-delta')).toBe(false)
+        }
+      } finally {
+        await guard.close()
+      }
+    },
+  )
+
   it('prioritizes insufficient_quota and context_length_exceeded by upstream err.code/kind before status fallback', async () => {
     const projectDir = trackTempDir('xm-codex-errcode-')
 
@@ -1391,6 +1463,97 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
         params?: { threadId?: string; turnId?: string }
       }>
       expect(interrupts.some((i) => i.params?.threadId === 'thr_sub_99' && i.params?.turnId === 'turn_sub_99')).toBe(true)
+    } finally {
+      await guard.close()
+    }
+  })
+
+  it('2682-16 declines every helper request and only reports current command and file denials on the parent turn', async () => {
+    const first = { threadId: 'private-helper-1', turnId: 'private-turn-1', command: 'private-command' }
+    const second = { threadId: 'private-helper-2', turnId: 'private-turn-2', reason: 'private-reason' }
+    const command = 'item/commandExecution/requestApproval'
+    const fileChange = 'item/fileChange/requestApproval'
+    // Replay the same notifications during turn_2. Neither the old parent registration
+    // nor a delayed child turn/started may attribute these requests to the new turn.
+    const { adapter, logFile } = makeAdapterForScenario({
+      scenario: {
+        approvalSequence: [
+          { method: command, params: { ...first, threadId: 'private-unknown' } },
+          {
+            method: command, params: first,
+            notificationsBefore: [
+              {
+                method: 'item/started',
+                params: {
+                  item: {
+                    type: 'collabAgentToolCall', id: 'mismatch', senderThreadId: 'private-unknown',
+                    receiverThreadIds: [first.threadId],
+                  },
+                },
+              },
+              { method: 'turn/started', params: first },
+            ],
+          },
+          {
+            method: command, params: first,
+            notificationsBefore: [
+              {
+                method: 'item/started',
+                params: {
+                  turnId: 'turn_1',
+                  item: { type: 'collabAgentToolCall', id: 'spawn', receiverThreadIds: [first.threadId, second.threadId] },
+                },
+              },
+              { method: 'turn/started', params: first },
+            ],
+          },
+          { method: fileChange, params: first },
+          { method: fileChange, params: second },
+          { method: 'applyPatchApproval', params: second, notificationsBefore: [{ method: 'turn/started', params: second }] },
+          { method: 'execCommandApproval', params: second },
+          { method: 'item/permissions/requestApproval', params: first },
+          { method: 'item/tool/requestUserInput', params: first },
+          { method: command, params: { ...first, turnId: 'private-stale' } },
+          { method: command, params: { ...first, turnId: null } },
+          { method: command, params: first, notificationsBefore: [{ method: 'turn/completed', params: first }] },
+          { method: fileChange, params: second, notificationsBefore: [{ method: 'thread/closed', params: second }] },
+        ],
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((event) => events.push(event))
+    try {
+      const opened = await guard.openOrResumeSession({
+        projectFolder: trackTempDir('xm-codex-helper-'), permissionMode: 'ask', modelId: 'gpt-5',
+      })
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) return
+      const { nativeSessionId } = opened.data
+      for (const requestId of ['req-helper-1', 'req-helper-2']) {
+        expect((await guard.sendMessage({ nativeSessionId, requestId, text: 'test' })).ok).toBe(true)
+        await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed' && e.requestId === requestId)).toBe(true))
+      }
+      const decline = { decision: 'decline' }
+      const replies = [
+        decline, decline, decline, decline, decline, { decision: 'denied' }, { decision: 'denied' },
+        { permissions: {}, scope: 'turn' }, { answers: {} }, decline, decline, decline, decline,
+      ]
+      expect(readJsonLines(logFile).filter((l) => l.type === 'approval-reply').map((l) => l.reply)).toEqual([...replies, ...replies])
+      expect(events.some((e) => e.type === 'approval-requested' || e.type === 'question-requested')).toBe(false)
+      expect(JSON.stringify(events)).not.toContain('private-')
+      const actions = events.filter((e) => e.type === 'action-completed')
+      const base = {
+        type: 'action-completed', nativeSessionId, turnId: 'turn_1', requestId: 'req-helper-1',
+        status: 'canceled', actionId: expect.any(String),
+      }
+      expect(actions).toEqual([
+        { ...base, actionType: 'subagent_command_denied', output: { subagentNumber: 1 } },
+        { ...base, actionType: 'subagent_file_change_denied', output: { subagentNumber: 1 } },
+        { ...base, actionType: 'subagent_file_change_denied', output: { subagentNumber: 2 } },
+        { ...base, actionType: 'subagent_command_denied', output: { subagentNumber: 2 } },
+      ])
+      expect(new Set(actions.map((e) => e.actionId)).size).toBe(4)
     } finally {
       await guard.close()
     }

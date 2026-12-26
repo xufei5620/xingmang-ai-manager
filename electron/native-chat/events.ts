@@ -118,6 +118,13 @@ export function redactStreamDelta(
   return combined ? redactSecretShapes(combined) : ''
 }
 
+// Synchronous only. A stop may drain an adapter's already-buffered text,
+// but no ordinary delta (including a late worker callback) can opt into it.
+const flushing = new WeakSet<NativeChatGuardEvent>()
+export function isBufferedTextFlush(event: NativeChatAdapterEvent): boolean {
+  return event.type === 'text-delta' && flushing.has(event)
+}
+
 export function flushStreamBuffers(
   buffers: NativeChatStreamBuffers,
   nativeSessionId: string,
@@ -132,14 +139,16 @@ export function flushStreamBuffers(
     if (!buffered) continue
     const safe = redactChatContentText(buffered, secrets)
     if (!safe) continue
-    emit({
+    const event: NativeChatGuardEvent = {
       type: 'text-delta',
       nativeSessionId,
       turnId,
       ...(requestId ? { requestId } : {}),
       delta: safe,
       ...(channel === 'reasoning' ? { channel } : {}),
-    })
+    }
+    flushing.add(event)
+    try { emit(event) } finally { flushing.delete(event) }
   }
 }
 

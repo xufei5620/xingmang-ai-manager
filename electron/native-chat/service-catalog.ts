@@ -1,0 +1,319 @@
+import {
+  availableProvider,
+  buildOptions,
+  buildPreferences,
+  catalogAttachmentLimits,
+  CatalogFault,
+  emptyProvider,
+  isCatalogId,
+  isCatalogModel,
+  resolvePreferences,
+} from './service-catalog-options'
+import type {
+  ChatDefaultProviderSnapshot,
+  ChatDomainEvent,
+  ChatDomainService,
+  ChatErrorCode,
+  ChatProjectFolderRef,
+  ChatProviderCatalogSnapshot,
+  ChatProviderOption,
+  ChatProviderOptionsSnapshot,
+  ChatUpdateDefaultsInput,
+  UiAccountLease,
+  UiResult,
+} from './service-contract'
+import type { IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
+import {
+  isChatErrorCode,
+  isInteractionMode,
+  isPermissionMode,
+  mapErrorToNativeChatError,
+  NativeChatAdapterError,
+  toChatUiError,
+  type NativeChatProviderOptions,
+  type NativeChatResult,
+} from './types'
+
+export interface NativeChatCatalogDeps {
+  store: NativeChatIndexStore
+  getLease(): UiAccountLease | null
+  isCurrent(lease: UiAccountLease): boolean
+  emit(event: ChatDomainEvent): void
+  now(): string
+  defaultProjectFolder(lease: UiAccountLease): ChatProjectFolderRef
+  verifyProject(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
+  readOptions(lease: UiAccountLease, provider: ServiceProviderId, folder?: string): Promise<NativeChatResult<NativeChatProviderOptions>>
+  listAccountModels(lease: UiAccountLease, provider: ServiceProviderId): Promise<readonly string[]>
+}
+
+type CatalogResult<T> = Promise<UiResult<T, ChatErrorCode>>
+
+export interface NativeChatCatalog extends Pick<ChatDomainService,
+  'listProviders' | 'getDefaultProvider' | 'setDefaultProvider' | 'getProviderOptions' | 'getDefaults' | 'updateDefaults'> {
+  resolve(
+    lease: UiAccountLease, providerId: ServiceProviderId, base: ServicePreferences | null,
+    changes: ChatUpdateDefaultsInput, projectFolder?: string,
+  ): CatalogResult<ChatProviderOptionsSnapshot>
+}
+
+const providers: readonly ServiceProviderId[] = ['dsh', 'codex', 'claude']
+const preferenceFields = [
+  'providerId', 'modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'pendingAttachmentIds',
+]
+
+function invalid(): never {
+  throw new CatalogFault('INVALID_INPUT')
+}
+
+function request<T extends object>(input: T, allowed: readonly string[]): T {
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) invalid()
+  for (const key of Reflect.ownKeys(input)) {
+    const field = Object.getOwnPropertyDescriptor(input, key)
+    if (typeof key !== 'string' || !allowed.includes(key) || !field?.enumerable || !('value' in field)) invalid()
+  }
+  // Snapshot the request before any async dependency can yield or re-enter.
+  return Object.assign(Object.create(null), input)
+}
+
+function providerId(value: unknown): ServiceProviderId {
+  if (!isCatalogId(value)) invalid()
+  if (value === 'dsh' || value === 'codex' || value === 'claude') return value
+  throw new CatalogFault('UNSUPPORTED', '暂不支持这个对话工具。')
+}
+
+function checkAttachments(value: unknown): void {
+  if (value === undefined) return
+  if (!Array.isArray(value)) invalid()
+  if (value.length) throw new CatalogFault('UNSUPPORTED', '暂不支持随消息发送附件。')
+}
+
+function parseChanges(input: ChatUpdateDefaultsInput): ChatUpdateDefaultsInput {
+  const changes = request(input, preferenceFields)
+  checkAttachments(changes.pendingAttachmentIds)
+  if (changes.modelId != null && !isCatalogModel(changes.modelId)) invalid()
+  if (changes.reasoningEffort != null && (!isCatalogId(changes.reasoningEffort) || changes.reasoningEffort.length > 64)) invalid()
+  if (changes.fastMode != null && typeof changes.fastMode !== 'boolean') invalid()
+  if (changes.permissionMode != null && !isPermissionMode(changes.permissionMode)) invalid()
+  if (changes.interactionMode != null && !isInteractionMode(changes.interactionMode)) invalid()
+  return changes
+}
+
+function selectDefault(
+  entries: readonly ChatProviderOption[],
+  saved: ServiceProviderId | null,
+  updatedAt: string,
+): ChatDefaultProviderSnapshot {
+  const target = entries.find((entry) => entry.id === (saved ?? 'dsh'))
+  if (target && (target.availability === 'ready' || target.availability === 'not-installed'
+    || (saved && target.availability === 'not-configured'))) {
+    return { defaultProviderId: target.id, missingNotice: null, updatedAt }
+  }
+  const fallback = entries.find((entry) => entry.availability === 'ready') ?? null
+  return {
+    defaultProviderId: fallback?.id ?? null, updatedAt,
+    missingNotice: {
+      field: 'provider', previousValue: saved ?? 'dsh', fallbackValue: fallback?.id ?? null,
+      customerMessage: fallback
+        ? '原默认工具暂不可用，已为你选择' + fallback.displayName + '。'
+        : '当前暂无可用的默认对话工具，请检查账号和工具状态。',
+    },
+  }
+}
+
+function failure(fault: CatalogFault): UiResult<never, ChatErrorCode> {
+  const safe = toChatUiError(mapErrorToNativeChatError({ code: fault.code }))
+  return { ok: false, error: { ...safe, customerMessage: fault.message } }
+}
+
+export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChatCatalog {
+  function current(lease: UiAccountLease): boolean {
+    try { return deps.isCurrent(lease) } catch { return false }
+  }
+
+  function check(lease: UiAccountLease): void {
+    if (!current(lease)) throw new CatalogFault('ACCOUNT_SWITCHED')
+  }
+
+  async function scoped<T>(work: (lease: UiAccountLease) => Promise<T>, expected?: UiAccountLease): CatalogResult<T> {
+    let lease: UiAccountLease | null = null
+    try {
+      const active = expected === undefined ? deps.getLease() : expected
+      if (!active || (active.siteId !== 'xm' && active.siteId !== 'api')
+        || !Number.isSafeInteger(active.userId) || active.userId <= 0
+        || !Number.isSafeInteger(active.sessionRevision) || active.sessionRevision < 0) {
+        throw new CatalogFault('UNAUTHENTICATED')
+      }
+      lease = Object.isFrozen(active) ? active : Object.freeze({ siteId: active.siteId, userId: active.userId, sessionRevision: active.sessionRevision })
+      check(lease)
+      const data = await work(lease)
+      check(lease)
+      return { ok: true, data }
+    } catch (error) {
+      if (lease && !current(lease)) return failure(new CatalogFault('ACCOUNT_SWITCHED'))
+      return failure(error instanceof CatalogFault ? error : new CatalogFault('CONVERSATION_READ_FAILED'))
+    }
+  }
+
+  async function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
+    check(lease)
+    let native: NativeChatResult<NativeChatProviderOptions>
+    try {
+      native = await deps.readOptions(lease, id, folder)
+    } catch (error) {
+      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw new CatalogFault(error.code)
+      throw new CatalogFault('PROVIDER_UNAVAILABLE')
+    }
+    check(lease)
+    if (!native.ok) {
+      const code = isChatErrorCode(native.error.code) ? native.error.code : 'PROVIDER_UNAVAILABLE'
+      throw new CatalogFault(code)
+    }
+    let models: readonly string[]
+    try {
+      models = await deps.listAccountModels(lease, id)
+    } catch (error) {
+      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw new CatalogFault(error.code)
+      throw new CatalogFault('NETWORK_ERROR', '暂时无法读取当前账号的可用模型，请稍后重试。')
+    }
+    check(lease)
+    if (!Array.isArray(models) || models.some((entry) => typeof entry !== 'string')) {
+      throw new CatalogFault('PROVIDER_RESPONSE_FAILED', '暂时无法读取当前账号的可用模型，请稍后重试。')
+    }
+    if (models.length === 0) throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
+    return availableProvider(id, native.data, models)
+  }
+
+  async function entries(lease: UiAccountLease): Promise<ChatProviderOption[]> {
+    return Promise.all(providers.map(async (id) => {
+      try {
+        return await probe(lease, id)
+      } catch (error) {
+        check(lease)
+        const fault = error instanceof CatalogFault ? error : new CatalogFault('PROVIDER_UNAVAILABLE')
+        if (fault.code === 'ACCOUNT_SWITCHED' || fault.code === 'UNAUTHENTICATED') throw fault
+        return emptyProvider(id, fault)
+      }
+    }))
+  }
+
+  function snapshot(
+    lease: UiAccountLease,
+    items: readonly ChatProviderOption[],
+    selection: ChatDefaultProviderSnapshot,
+  ): ChatProviderCatalogSnapshot {
+    const { folderId, displayName, isDefaultWorkspace } = deps.defaultProjectFolder(lease)
+    return {
+      lease, providers: items, defaultProviderId: selection.defaultProviderId,
+      missingDefaultProviderNotice: selection.missingNotice, refreshedAt: selection.updatedAt,
+      attachmentLimits: catalogAttachmentLimits(), defaultProjectFolder: { folderId, displayName, isDefaultWorkspace },
+    }
+  }
+
+  async function catalog(lease: UiAccountLease, input?: { readonly includeUnverified?: boolean }) {
+    const view = request(input === undefined ? { includeUnverified: false } : input, ['includeUnverified'])
+    if (view.includeUnverified !== undefined && typeof view.includeUnverified !== 'boolean') invalid()
+    const items = (await entries(lease)).filter((entry) => view.includeUnverified || entry.homepageFeatured)
+    check(lease)
+    const index = await deps.store.read(lease)
+    check(lease)
+    return { items, selection: selectDefault(items, index.defaultProviderId, deps.now()) }
+  }
+
+  return {
+    listProviders(input) {
+      return scoped(async (lease) => {
+        const { items, selection } = await catalog(lease, input)
+        check(lease)
+        return snapshot(lease, items, selection)
+      })
+    },
+    getDefaultProvider(input) {
+      return scoped(async (lease) => (await catalog(lease, input)).selection)
+    },
+    setDefaultProvider(input) {
+      return scoped(async (lease) => {
+        const id = providerId(request(input, ['providerId']).providerId)
+        const items = await entries(lease)
+        check(lease)
+        const selected = selectDefault(items, id, deps.now())
+        if (selected.defaultProviderId !== id) throw new CatalogFault('PROVIDER_UNAVAILABLE')
+        const next = snapshot(lease, items, selected)
+        await deps.store.update(lease, (draft) => {
+          check(lease)
+          draft.defaultProviderId = id
+        })
+        check(lease)
+        deps.emit({ type: 'default-provider-changed', sessionRevision: lease.sessionRevision, snapshot: selected })
+        check(lease)
+        deps.emit({ type: 'providers-changed', sessionRevision: lease.sessionRevision, snapshot: next })
+        return selected
+      })
+    },
+    getProviderOptions(input) {
+      return scoped(async (lease) => {
+        const query = request(input, ['providerId', 'conversationId', 'pendingAttachmentIds'])
+        const id = providerId(query.providerId)
+        if (query.conversationId !== undefined && !isCatalogId(query.conversationId)) invalid()
+        checkAttachments(query.pendingAttachmentIds)
+        const index = await deps.store.read(lease)
+        check(lease)
+        const conversation = query.conversationId === undefined ? undefined
+          : index.conversations.find((entry) => entry.conversationId === query.conversationId)
+        if (query.conversationId !== undefined) {
+          // A stored path alone is never authorization to run a capability probe there.
+          if (!conversation || conversation.providerId !== id || !await deps.verifyProject(lease, conversation)) {
+            throw new CatalogFault('CONVERSATION_NOT_FOUND')
+          }
+          check(lease)
+          if (conversation.billingSourceKind !== 'xingmang-account') throw new CatalogFault('UNSUPPORTED')
+        }
+        const provider = await probe(lease, id, conversation?.projectPath)
+        const saved = conversation ?? index.defaults[id] ?? buildPreferences(null, query, deps.now())
+        return buildOptions(provider, resolvePreferences(provider, saved, query, false))
+      })
+    },
+    getDefaults(input) {
+      return scoped(async (lease) => {
+        const id = providerId(request(input, ['providerId']).providerId)
+        const provider = await probe(lease, id)
+        check(lease)
+        const index = await deps.store.read(lease)
+        const changes = { providerId: id }
+        const saved = index.defaults[id] ?? buildPreferences(null, changes, deps.now())
+        return resolvePreferences(provider, saved, changes, false)
+      })
+    },
+    updateDefaults(input) {
+      return scoped(async (lease) => {
+        const changes = parseChanges(input)
+        const id = providerId(changes.providerId)
+        const provider = await probe(lease, id)
+        check(lease)
+        // Merge against the latest draft inside the account store's serialized update.
+        const defaults = await deps.store.update(lease, (draft) => {
+          check(lease)
+          const saved = buildPreferences(draft.defaults[id] ?? null, changes, deps.now())
+          const result = resolvePreferences(provider, saved, changes, false)
+          draft.defaults[id] = saved
+          return result
+        })
+        check(lease)
+        deps.emit({ type: 'defaults-changed', sessionRevision: lease.sessionRevision, defaults })
+        return defaults
+      })
+    },
+    resolve(lease, id, base, input, folder) {
+      return scoped(async (owner) => {
+        const changes = parseChanges(input)
+        if (providerId(changes.providerId) !== id) invalid()
+        const saved = buildPreferences(base, changes, deps.now())
+        if (changes.modelId !== undefined && changes.modelId !== base?.modelId && changes.reasoningEffort === undefined) {
+          saved.reasoningEffort = null
+        }
+        const provider = await probe(owner, id, folder)
+        return buildOptions(provider, resolvePreferences(provider, saved, changes, true))
+      }, lease)
+    },
+  }
+}

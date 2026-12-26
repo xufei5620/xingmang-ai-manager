@@ -1,0 +1,154 @@
+import path from 'node:path'
+import { resolveRelocatedPath } from '../relocated-folders'
+import {
+  ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, readSafeUtf8FileSync,
+  removeSafeDataFileSync, SafeDataReadLimitError, writeAtomicSafeUtf8File,
+} from '../safe-local-data'
+import type { UiAccountLease } from './service-contract'
+import {
+  decodeNativeChatIndex, encodeNativeChatIndex, NativeChatIndexError, nativeChatIndexLimits,
+} from './service-index-codec'
+import type { NativeChatIndex, NativeChatIndexStore } from './service-model'
+
+export { NativeChatIndexError, nativeChatIndexLimits }
+
+const label = '对话记录'
+const queues = new Map<string, Promise<void>>()
+type Owner = Pick<UiAccountLease, 'siteId' | 'userId'>
+
+// Copies of the store in the main process must share the whole read/change/save
+// transaction. Queuing just the writes would allow two stale drafts to win.
+function enqueue<T>(file: string, operation: () => Promise<T>): Promise<T> {
+  const key = file.toLowerCase()
+  const previous = queues.get(key) ?? Promise.resolve()
+  const result = previous.then(operation)
+  const tail = result.then(() => undefined, () => undefined)
+  queues.set(key, tail)
+  void tail.then(() => {
+    if (queues.get(key) === tail) queues.delete(key)
+  })
+  return result
+}
+
+async function storage<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
+  } catch (error) {
+    if (error instanceof NativeChatIndexError) throw error
+    // Native errors can quote a path or include a fragment of the record.
+    throw new NativeChatIndexError(error instanceof SafeDataReadLimitError ? 'limit' : 'storage')
+  }
+}
+
+function assertPrivatePath(file: string): void {
+  // The app data root may have been relocated. No component *within* the
+  // private tree may redirect to another account, even in same-user mode.
+  if (findReparseComponent(file)) throw new NativeChatIndexError('storage')
+}
+
+async function readFile(file: string): Promise<string | null> {
+  assertPrivatePath(file)
+  const content = await readSafeUtf8File(file, label, nativeChatIndexLimits.bytes)
+  // Windows may return ENOENT when an ancestor is a regular file.
+  if (content === null && localPathPresentSync(file)) throw new NativeChatIndexError('storage')
+  return content
+}
+
+function assertSnapshot(file: string, expected: string | null): void {
+  assertPrivatePath(file)
+  if (readSafeUtf8FileSync(file, label, nativeChatIndexLimits.bytes) !== expected
+    || (expected === null && localPathPresentSync(file))) throw new NativeChatIndexError('changed')
+}
+
+async function restore(file: string, previous: string | null, replacement: string): Promise<void> {
+  const beforeReplace = () => assertSnapshot(file, replacement)
+  // Roll back our own write only. A later edit must survive even if verification failed.
+  if (previous === null) {
+    beforeReplace()
+    removeSafeDataFileSync(file, label)
+  } else {
+    await writeAtomicSafeUtf8File(file, previous, label, { beforeReplace })
+  }
+  assertSnapshot(file, previous)
+}
+
+async function commit(file: string, owner: Owner, previous: string | null, next: string): Promise<void> {
+  const backup = file + '.bak'
+  const older = await readFile(backup)
+  if (older !== null) {
+    if (previous === null) throw new NativeChatIndexError('changed')
+    decodeNativeChatIndex(owner, older)
+  }
+  assertPrivatePath(file)
+  ensureSafeDataDirectory(path.dirname(file), label)
+  let backedUp = false
+  let replaced = false
+  try {
+    if (previous !== null && older !== previous) {
+      await writeAtomicSafeUtf8File(backup, previous, label, {
+        beforeReplace() {
+          assertSnapshot(file, previous)
+          assertSnapshot(backup, older)
+        },
+      })
+      backedUp = true
+    }
+    // Preferences and receipts share one atomic publication point. The
+    // backup must hold the verified preimage before this rename can proceed.
+    await writeAtomicSafeUtf8File(file, next, label, {
+      beforeReplace() {
+        assertSnapshot(backup, previous)
+        assertSnapshot(file, previous)
+      },
+    })
+    replaced = true
+    assertSnapshot(file, next)
+  } catch (error) {
+    if (replaced) await restore(file, previous, next)
+    if (backedUp && previous !== null) await restore(backup, older, previous)
+    throw error
+  }
+}
+
+async function load(file: string, owner: Owner): Promise<{ previous: string | null; draft: NativeChatIndex }> {
+  const previous = await readFile(file)
+  if (previous !== null) return { previous, draft: decodeNativeChatIndex(owner, previous) }
+  // A backup alone is not proof of a new account. It can predate an accepted
+  // send, so silently resuming from it would make a replay possible.
+  if (localPathPresentSync(file + '.bak')) throw new NativeChatIndexError('invalid')
+  return { previous, draft: { defaultProviderId: null, defaults: {}, conversations: [] } }
+}
+
+export function createNativeChatIndexStore(dataDirectory: string): NativeChatIndexStore {
+  if (typeof dataDirectory !== 'string' || !path.isAbsolute(dataDirectory) || dataDirectory.includes('\0')
+    || path.resolve(dataDirectory) === path.parse(path.resolve(dataDirectory)).root || dataDirectory.split(/[\\/]/).includes('..')
+    || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(dataDirectory))) throw new NativeChatIndexError('invalid')
+  const root = resolveRelocatedPath(dataDirectory)
+
+  async function access<T>(lease: UiAccountLease, change: (draft: NativeChatIndex) => T, write: boolean): Promise<T> {
+    const { siteId, userId, sessionRevision } = lease ?? {}
+    if ((siteId !== 'xm' && siteId !== 'api') || !Number.isSafeInteger(userId) || userId <= 0
+      || !Number.isSafeInteger(sessionRevision) || sessionRevision < 0) throw new NativeChatIndexError('invalid')
+    const owner = { siteId, userId }
+    const file = path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'index.json')
+    return enqueue(file, async () => {
+      const { previous, draft } = await storage(() => load(file, owner))
+      // Let domain errors raised by the service retain their original identity.
+      const result = await change(draft)
+      if (write) {
+        await storage(async () => {
+          const next = encodeNativeChatIndex(owner, draft)
+          if (previous === next || (previous === null && draft.defaultProviderId === null
+            && !draft.conversations.length && !Object.keys(draft.defaults).length)) return
+          await commit(file, owner, previous, next)
+        })
+      }
+      return result
+    })
+  }
+
+  return {
+    read: lease => access(lease, draft => draft, false),
+    update: (lease, change) => access(lease, change, true),
+  }
+}

@@ -8,8 +8,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatGuard } from '../guard'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
+  NATIVE_CHAT_CUSTOMER_MESSAGES,
   NATIVE_CHAT_GUARD_MESSAGES,
   NativeChatAdapterError,
+  mapErrorToNativeChatError,
+  type NativeChatAdapterEvent,
   type NativeChatGuardEvent,
 } from '../types'
 import {
@@ -21,6 +24,8 @@ import {
   writeFakeClaudeCliScript,
   type FakeAnthropicRelayServer,
 } from './fake-claude-cli.test-support'
+import * as loopback from './loopback-gateway'
+import * as streamClient from './stream-client'
 
 const cleanups: Array<() => Promise<void> | void> = []
 
@@ -469,6 +474,77 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       outputTokens: 19,
       totalTokens: 354,
     })
+  })
+
+  it.each(['complete', 'fail', 'stop'])('2684-16: flushes held text and reasoning once on %s without leaking split secrets', async (outcome) => {
+    const sb = makeSandbox()
+    // Both channels end in "y", a prefix of the fake credential regardless of the random loopback token.
+    const secret = 'y-private-stream-test'
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: secret }),
+      allowLoopbackUpstream: true,
+      fetchImpl: async () => Response.json({}),
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'buffered-stream-tail',
+        FAKE_CLAUDE_STREAM_SECRET: secret,
+      },
+    })
+    const guard = createNativeChatGuard(adapter, { userHome: sb.homeDir, sensitiveValues: [secret] })
+    cleanups.push(() => guard.close({ reason: 'shutdown' }).then(() => undefined))
+    const adapterEvents: NativeChatAdapterEvent[] = []
+    const guardEvents: NativeChatGuardEvent[] = []
+    adapter.subscribe((event) => adapterEvents.push(event))
+    guard.subscribe((event) => guardEvents.push(event))
+    const opened = await guard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    if (!opened.ok) throw new Error('expected open')
+    const { nativeSessionId } = opened.data
+    const requestId = `tail-${outcome}`
+    const sent = await guard.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: outcome })
+    if (!sent.ok || !sent.data.accepted) throw new Error('expected accepted message')
+    const { turnId } = sent.data
+    const joined = (events: readonly NativeChatAdapterEvent[], channel: 'text' | 'reasoning') => events.map((event) =>
+      event.type === 'text-delta' && (event.channel ?? 'text') === channel ? event.delta : '',
+    ).join('')
+    const expectedText = '回答 [REDACTED] 末字y'
+    const expectedReasoning = '思考 [REDACTED] 尾字y'
+    if (outcome === 'stop') {
+      await vi.waitFor(() => expect(joined(guardEvents, 'text')).toBe(expectedText.slice(0, -1)))
+      expect(joined(guardEvents, 'reasoning')).toBe(expectedReasoning.slice(0, -1))
+      const stopTurn = adapter.stopTurn
+      let synchronousEvents: NativeChatAdapterEvent[] = []
+      vi.spyOn(adapter, 'stopTurn').mockImplementationOnce((input) => {
+        const stopping = stopTurn(input)
+        synchronousEvents = adapterEvents.slice()
+        return stopping
+      })
+      await expect(guard.stopTurn({ nativeSessionId, requestId, turnId })).resolves.toMatchObject({
+        ok: true, data: { stopped: true, forced: false },
+      })
+      expect(joined(synchronousEvents, 'text')).toBe(expectedText)
+      expect(joined(synchronousEvents, 'reasoning')).toBe(expectedReasoning)
+    }
+    const terminal = outcome === 'fail' ? 'turn-failed' : 'turn-completed'
+    await vi.waitFor(() => expect(adapterEvents.at(-1)?.type).toBe(terminal))
+    for (const events of [adapterEvents, guardEvents]) {
+      expect(joined(events, 'text')).toBe(expectedText)
+      expect(joined(events, 'reasoning')).toBe(expectedReasoning)
+      if (outcome === 'stop' && events === guardEvents) {
+        expect(events.some((event) => event.type === 'turn-completed')).toBe(false)
+      } else {
+        expect(events.at(-1)?.type).toBe(terminal)
+        if (outcome !== 'fail') expect(events.at(-1)).toMatchObject({ text: joined(events, 'text') })
+      }
+      const tails = events.filter((event) => event.type === 'text-delta' && event.delta === 'y')
+      expect(tails).toHaveLength(2)
+      for (const tail of tails) expect(tail).toMatchObject({ nativeSessionId, requestId, turnId })
+      expect(JSON.stringify(events)).not.toContain(secret)
+    }
   })
 
   it('isolates subagent frames, filters quiet <synthetic>, maps <synthetic> errors safely without leaking secrets, and supports single-turn exclusivity', async () => {
@@ -2013,5 +2089,68 @@ rl.on('line', async (line) => {
     })
     expect(relay.records.length - hitsBeforeRecover).toBe(1)
     await fullGuard.close({ nativeSessionId: fullSid, reason: 'close' })
+  })
+
+  it('2684-15: distinguishes set_model failures, closes forwarding and never exposes raw errors', async () => {
+    const sb = makeSandbox()
+    const gateways = vi.spyOn(loopback, 'startClaudeLoopbackGateway')
+    const clients = vi.spyOn(streamClient, 'spawnClaudeStreamClient')
+    cleanups.push(() => {
+      gateways.mockRestore()
+      clients.mockRestore()
+    })
+    const raw = 'private-upstream-detail'
+    const fetchImpl = vi.fn<typeof fetch>()
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'sk-ant-fake' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: { ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir },
+      fetchImpl,
+    })
+    cleanups.push(() => adapter.close({ reason: 'shutdown' }).then(() => undefined))
+    const { nativeSessionId } = await adapter.openOrResumeSession({
+      projectFolder: sb.projectFolder, permissionMode: 'ask', modelId: 'claude-opus-4-6',
+    })
+    const client: streamClient.ClaudeStreamClient | undefined = await clients.mock.results.at(-1)?.value
+    const gateway: loopback.ClaudeLoopbackGateway | undefined = await gateways.mock.results.at(-1)?.value
+    const gate = gateways.mock.calls.at(-1)?.[0].turnGate
+    if (!client || !gateway || !gate) throw new Error('missing Claude session')
+    const sendUserMessage = vi.spyOn(client, 'sendUserMessage')
+    const setModel = vi.spyOn(client, 'setModel')
+
+    for (const [reason, code, actionHint] of [
+      ['TIMEOUT', 'NETWORK_ERROR', 'retry'],
+      ['PROCESS_EXITED', 'TOOL_EXITED', 'continue'],
+      ['STDIN_CLOSED', 'TOOL_EXITED', 'continue'],
+      ['INSUFFICIENT_BALANCE', 'INSUFFICIENT_BALANCE', 'topup'],
+      [408, 'NETWORK_ERROR', 'retry'],
+      [402, 'INSUFFICIENT_BALANCE', 'topup'],
+      [404, 'MODEL_UNAVAILABLE', undefined],
+    ] as const) {
+      const generation = gate.getGeneration()
+      if (typeof reason === 'number') {
+        fetchImpl.mockResolvedValueOnce(Response.json({ error: { message: raw } }, { status: reason }))
+      } else {
+        setModel.mockRejectedValueOnce(new streamClient.ClaudeControlRequestError(raw, reason))
+      }
+      const failure = await adapter.sendMessage({
+        nativeSessionId, requestId: `switch-${reason}`, permissionMode: 'ask',
+        text: 'must not be sent', modelId: 'claude-sonnet-4-6',
+      }).catch((error: unknown) => error)
+      const message = code === 'MODEL_UNAVAILABLE' ? '这个型号现在用不了，请换一个' : NATIVE_CHAT_CUSTOMER_MESSAGES[code]
+      expect(failure).toBeInstanceOf(NativeChatAdapterError)
+      expect(failure).toMatchObject({ code, message })
+      const normalized = mapErrorToNativeChatError(failure)
+      expect(normalized).toMatchObject({ code, customerMessage: message, retryable: code === 'NETWORK_ERROR' })
+      expect(normalized.actionHint).toBe(actionHint)
+      expect(JSON.stringify([failure, normalized])).not.toContain(raw)
+      expect(gate.getGeneration()).toBe(generation + 1)
+      expect(gate.isOpen()).toBe(false)
+      expect(gateway.getLastObservedFailure()).toBeUndefined()
+      expect(sendUserMessage).not.toHaveBeenCalled()
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
   })
 })
