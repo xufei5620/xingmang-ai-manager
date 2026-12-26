@@ -41,6 +41,7 @@ function ServiceCard({ services, onReloadServices }: Pick<HelpPageProps, 'servic
     if (services.status === 'loading') return <div className="help-services-state"><WorkingLabel>正在读取</WorkingLabel></div>
     if (services.status === 'failed') return <div className="help-services-state">{services.message ?? '服务状态读取失败'}<Button small onClick={onReloadServices}>重新读取</Button></div>
     const { services: list, updatedLabel } = services.data
+    if (list.length === 0) return <div className="help-services-state">暂无服务状态</div>
     const allNormal = list.every(({ state }) => state === 'normal')
     return (
       <>

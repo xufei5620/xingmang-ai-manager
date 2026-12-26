@@ -133,9 +133,9 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     id: 'image-failed',
     categoryId: 'image',
     title: '图片生成失败',
-    keywords: '画图 没扣费 审核 违规',
+    keywords: '画图 扣费 审核 违规',
     steps: [
-      { text: '生成失败不扣费，可直接重试。', action: { label: '生成图片', target: 'image-generation' } },
+      { text: '重新生成前，可先在用量明细中确认本次是否已扣费。', action: { label: '用量明细', target: 'usage' } },
       { text: '提示内容未通过审核时，请修改描述后重新生成。' },
     ],
   },

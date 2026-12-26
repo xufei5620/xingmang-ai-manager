@@ -55,6 +55,12 @@ function renderArticle(change: Partial<HelpArticlePageProps> = {}): string {
 }
 
 describe('HelpPage', () => {
+  it('does not claim every service is fine when it was told about none', () => {
+    const html = renderHome({ services: { status: 'ready', data: { services: [] } } })
+    expect(html).toContain('暂无服务状态')
+    expect(html).not.toContain('全部正常')
+  })
+
   it('does not claim the computer is fine before a finished check', () => {
     expect(renderHome({ diagnosis: { status: 'idle' } })).toContain('尚未检测')
     expect(renderHome({ diagnosis: { status: 'running' } })).toContain('查看进度')
