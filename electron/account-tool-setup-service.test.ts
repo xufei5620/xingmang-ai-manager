@@ -320,6 +320,24 @@ describe('account tool setup service', () => {
     expect(f.written).toEqual(['a:claude'])
   })
 
+  it('writes on the next try what failed the first time or was installed later, and nothing that is connected', async () => {
+    const f = fixture()
+    f.configs.codex = summary('account')
+    f.configure.mockResolvedValueOnce({ configured: [], failed: [{ provider: 'claude', message: 'EBUSY: resource busy or locked' }] })
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    expect(await f.setup.whenReady('claude')).toMatchObject({ status: 'needs-attention', action: 'retry' })
+    await f.setup.retry('claude')
+    expect(await f.setup.whenReady('claude')).toEqual({ status: 'ready' })
+    f.installed.add('grok')
+    expect(await f.setup.whenReady('grok')).toMatchObject({ status: 'needs-attention', action: 'retry' })
+    await f.setup.retry('grok')
+    expect(await f.setup.whenReady('grok')).toEqual({ status: 'ready' })
+    await f.setup.retry('codex')
+    expect(f.written).toEqual(['a:claude', 'a:grok'])
+  })
+
   it('replaces an expired key only after the customer confirms', async () => {
     const f = fixture()
     f.configs.claude = summary('account')

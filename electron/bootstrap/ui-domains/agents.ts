@@ -1,12 +1,15 @@
-import { app } from 'electron'
+import { app, dialog, type MessageBoxOptions } from 'electron'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createAgentsService } from '../../agents/agents-service'
+import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-service'
 import { createHostOperations } from '../../agents/host-operations'
 import { createExternalShellLauncher } from '../../system-shell'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+// 顺序就是按钮的顺序；Esc、关掉弹框都算取消。
+const expiredKeyChoices: readonly ExpiredKeyChoice[] = ['replace', 'keep', 'cancel']
 
 export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainRuntime<AgentsDomainService> {
   const { systemService, hostOptions } = environment
@@ -28,6 +31,21 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     captureAccount: environment.captureAccount,
     beginAccountWork: () => environment.accountWork.queue(),
     windowTarget: () => environment.mainWindow()?.webContents ?? null,
+    async confirmExpiredKey(toolName) {
+      const options: MessageBoxOptions = {
+        type: 'question',
+        title: '更换密钥',
+        message: `${toolName} 的密钥已到期`,
+        detail: `更换后，${toolName} 将使用当前账号的新密钥，其他设置不变。`,
+        buttons: ['更换并打开', '直接打开', '取消'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      }
+      const window = environment.mainWindow()
+      const { response } = await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))
+      return expiredKeyChoices[response] ?? 'cancel'
+    },
     async openDirectory(directory) {
       // 只打开文件夹。路径来自检测结果，这里再确认一次它不是能运行的文件。
       if (!path.isAbsolute(directory) || !(await fs.promises.stat(directory)).isDirectory()) throw new Error('安装位置不是文件夹')

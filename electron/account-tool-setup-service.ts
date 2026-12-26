@@ -71,7 +71,7 @@ export interface AccountToolSetup {
   networkRecovered(): void
   keyRevoked(provider: ActiveProviderId): void
   foreground(): void
-  /** 客户点的「重试」。只做自动那一档，不会覆盖客户自己的配置。 */
+  /** 客户点「打开」「重新检测」时再补一次。只补没接好的，接好的一个不动，免得换掉客户自己挑的密钥。 */
   retry(provider?: ActiveProviderId): Promise<void>
   confirmReplacement(provider: ActiveProviderId): Promise<void>
   /** 客户点了取消：正在写的写到当前这一步为止，后面的不再写。 */
@@ -459,7 +459,7 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
     },
     retry(provider) {
       networkAttempts = 0
-      return enqueue({ mode: 'login', ...(provider ? { only: [provider] } : {}) })
+      return enqueue({ mode: 'restore', ...(provider ? { only: [provider] } : {}) })
     },
     async confirmReplacement(provider) {
       const state = states[provider]

@@ -50,17 +50,21 @@ export interface AgentsServiceDependencies {
     officialProviders(): readonly string[]
     subscribeToolsChanged?(listener: () => void): UiUnsubscribe
     readonly harness: Pick<HarnessRuntimeService, 'inspect' | 'install'>
-    readonly toolSetup?: Pick<AccountToolSetup, 'whenReady'>
+    readonly toolSetup?: Pick<AccountToolSetup, 'whenReady' | 'retry' | 'confirmReplacement' | 'states'>
   }
   /** 点的那一刻是哪个账号；没登录、正在换时是 null。 */
   captureAccount(): { readonly lease: UiAccountLease; isCurrent(): boolean } | null
   beginAccountWork(): QueuedAccountWork & { release(): void }
   /** 打开工具时可能要弹系统对话框，得有主窗口。 */
   windowTarget(): RendererMessageTarget | null
+  /** 正在用的那把到期了，问客户换不换。 */
+  confirmExpiredKey(toolName: string): Promise<ExpiredKeyChoice>
   openDirectory(directory: string): Promise<void>
   readonly runtimeLog: Pick<RuntimeLogStore, 'log' | 'exception'>
   now?(): number
 }
+
+export type ExpiredKeyChoice = 'replace' | 'keep' | 'cancel'
 
 export interface AgentsService extends AgentsDomainService {
   accountChanged(userChanged: boolean): void
@@ -113,6 +117,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const aborts = new Map<AgentToolId, AbortController>()
   const opening = new Set<AgentToolId>()
   const changing = new Set<string>()
+  /** 到期以后客户选了「直接打开」的，这次登录里不再问。 */
+  const keptExpiredKeys = new Set<ActiveProviderId>()
   const needsRestart = new Set<AgentToolId>()
   const connectAfterLogin = new Set<ExternalClientStatus['tool']>()
   const connectAttempts = new Set<string>()
@@ -421,12 +427,55 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return accepted
   }
 
-  async function readyToLaunch(provider: ActiveProviderId): Promise<string | null> {
-    const readiness = await deps.system.toolSetup?.whenReady(provider)
-    if (!readiness || readiness.status === 'ready') return null
+  /** 重新检测时顺带补：装着、却还没接好账号的。 */
+  async function retryMissingKeys(): Promise<void> {
+    const setup = deps.system.toolSetup
+    if (!setup || disposed) return
+    const states = setup.states()
+    const waiting = new Set<ActiveProviderId>()
+    for (const { id } of snapshot().tools) {
+      const provider = configProvider(id)
+      if (!provider || detectedStatus(id, facts).kind !== 'installed') continue
+      const state = states[provider]
+      if (state.kind === 'not-installed' || (state.kind === 'needs-attention' && state.action === 'retry')) waiting.add(provider)
+    }
+    if (!waiting.size) return
+    await Promise.all([...waiting].map((provider) => setup.retry(provider)))
+    await refresh(['config'])
+  }
+
+  /** 能打开回 true，客户选了不打开回 false，打不开抛出原因。 */
+  async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<boolean> {
+    const setup = deps.system.toolSetup
+    if (!setup) return true
+    let readiness = await setup.whenReady(provider)
+    assertSameAccount()
+    // 上一次没写成，或者登录以后客户自己才装上：先补一次，别把旧的结果交给客户。
+    if (readiness.status === 'needs-attention' && readiness.action === 'retry') {
+      await setup.retry(provider)
+      readiness = await setup.whenReady(provider)
+      assertSameAccount()
+      await refresh(['config'])
+    }
+    if (readiness.status === 'needs-attention' && readiness.action === 'confirm-key' && !keptExpiredKeys.has(provider)) {
+      const choice = await deps.confirmExpiredKey(toolName)
+      assertSameAccount()
+      if (choice === 'cancel') return false
+      if (choice === 'keep') keptExpiredKeys.add(provider)
+      else {
+        await setup.confirmReplacement(provider)
+        readiness = await setup.whenReady(provider)
+        // 客户点了更换却没换成，不能当没事一样用旧的打开。
+        if (readiness.status === 'needs-attention') throw new Error(customerSentence(readiness.reason, '密钥未能更换，请重试。'))
+        await refresh(['config'])
+      }
+      assertSameAccount()
+    }
+    if (readiness.status === 'ready') return true
     // 客户自己接的、用官方登录的照样能打开，只拦真的什么账号都没有的。
     const config = facts.config?.providers[provider]
-    return config?.hasApiKey || config?.officialLoginPresent ? null : customerSentence(readiness.reason, '账号尚未配置，请稍后重试。')
+    if (config?.hasApiKey || config?.officialLoginPresent) return true
+    throw new Error(customerSentence(readiness.reason, '账号尚未配置，请稍后重试。'))
   }
 
   async function chooseWorkspace(target: RendererMessageTarget): Promise<string | null> {
@@ -444,11 +493,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const switched = account ? !account.isCurrent() : deps.captureAccount() !== null
       if (switched) throw new Error('账号已更换，请重新打开。')
     }
-    if (provider) {
-      const problem = await readyToLaunch(provider)
-      if (problem) throw new Error(problem)
-      assertSameAccount()
-    }
+    if (provider && !await prepareAccount(provider, agentTools[id].name, assertSameAccount)) return null
     switch (target.kind) {
       case 'cli': {
         const workspace = await chooseWorkspace(window)
@@ -489,7 +534,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     async recheck() {
       for (const [id, task] of tasks) if (task.kind === 'failed') tasks.delete(id)
-      void refresh(allParts, true)
+      void refresh(allParts, true).then(retryMissingKeys).catch((error) => {
+        deps.runtimeLog.exception('config', 'agents.key-retry-failed', error)
+      })
       return accepted
     },
     async install({ toolIds }) {
@@ -620,6 +667,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!userChanged) return
       facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined }
       needsRestart.clear()
+      keptExpiredKeys.clear()
       connectAfterLogin.add('claudeDesktop')
     },
     accountSettled() {
