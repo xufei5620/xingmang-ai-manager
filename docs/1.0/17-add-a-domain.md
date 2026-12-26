@@ -34,7 +34,7 @@ export interface MailDomainService {
 - 必须有 `subscribe`。跟账号有关的事件都要带 `sessionRevision`。
 - 四种错误码由公用部分统一给，不用写进 `MailErrorCode`：`INVALID_INPUT`、`ACCOUNT_SWITCHED`、`UNAUTHENTICATED`、`UNAVAILABLE`。
 - 密钥、密码、完整的本地路径不出现在返回内容和事件里。文件用编号。
-- 方法很快就回。要做很久的（下载、跑任务）先回“开始了”，进度走事件：请求没回来之前，换账号得等它。
+- 方法很快就回。安装、下载、跑 AI 这类要做很久的，方法只登记，马上回“开始了”，进度走事件，`quiesce` 里要能停。默认要登录的方法没回来之前，换账号、退出登录都得等它。写法照示例领域的 `startImport`。
 
 写完抄一份给主进程，忘了跑用例会红：
 
@@ -86,7 +86,7 @@ mail: ['getSettings', 'updateSettings'],
 
 ```ts
 export function createMailRuntime(environment: UiDomainEnvironment): UiDomainRuntime<MailDomainService> | null {
-  return { service: { … }, quiesce() { … }, activeWork: () => [{ label: '邮件', count: sending }] }
+  return { service: { … }, quiesce() { … }, activeWork: () => [{ label: '邮件', count: sending, mayCost: true }] }
 }
 ```
 
@@ -96,10 +96,10 @@ export { createMailRuntime as mail } from './mail'
 ```
 
 - **没接通之前不要登记这一行。** 没登记就不建服务，界面上也没有入口，不会让客户点了才看到“暂时用不了”。这台电脑用不了的，返回 `null`，效果一样。
-- 要用的东西都从 `environment` 拿，有哪些看 `types.ts`。不够用先找主线程，不要自己去改 `main.ts`。
+- 要用的东西都从 `environment` 拿，有哪些看 `types.ts`。设置、更新、备份、诊断、剪贴板这些经典界面已经在用的，在 `environment.hostOptions` 里；它只在主进程里用，不要整个交给界面。不够用先找主线程，不要自己去改 `main.ts`。
 - 建的时候不要联网、不要读大文件，等 `accountSessionReady` 或者第一次用到再做。
-- 除了 `service` 都是可选的：`quiesce`、`accountChanged`、`transitionSettled`、`online`、`rendererReleased`、`activeWork`、`prepareToQuit`、`dispose`，各自什么时候叫写在 `types.ts` 里。
-- `activeWork` 只报真在做的。客户退出、重启更新时会看到“自动任务还有 2 项未完成”，电脑闲着时也不会自己重启。
+- 除了 `service` 都是可选的：`quiesce`、`accountChanged`、`transitionSettled`、`online`、`resumed`、`rendererReleased`、`activeWork`、`prepareToQuit`、`dispose`，各自什么时候叫写在 `types.ts` 里。
+- `activeWork` 只报真在做的，`mayCost` 必须写：停下来钱可能已经扣了的写 `true`，下载、整理文件这类写 `false`。客户退出、重启更新时会看到“自动任务还有 2 项未完成”，电脑闲着时也不会自己重启。
 
 ### 换账号
 
@@ -118,7 +118,11 @@ const result = await doWork(account.lease)
 if (!account.isCurrent()) return
 ```
 
-换账号时 `quiesce` 先叫，最多等 10 秒，过了就不等。从那一刻起，之前记下的 `isCurrent()` 都是 `false`。账号没换成（比如密码输错）会恢复成 `true`。新账号的活放在 `transitionSettled` 里开始。
+换账号时 `quiesce` 先叫，最多等 10 秒，过了就不等。从那一刻起，之前记下的 `isCurrent()` 都是 `false`。没换成（比如密码输错）、同一个人重新登录的，做完会恢复成 `true`；退出过、换过别人的，就算又换回来也不恢复。新账号的活放在 `transitionSettled` 里开始。
+
+正在换的那几秒 `isCurrent()` 一律是 `false`，哪怕最后没换成。花过钱的结果这时候做完，不要直接扔：先留着，等 `transitionSettled` 再问一次，还是他就交出去，换了人才丢。写法照示例领域的 `held`。
+
+发事件时现取 `account.lease.sessionRevision`，不要提前存下来：同一个人重新登录以后代次会变，用旧的发，界面收不到。
 
 本地数据按站点和账号分开放，读写照 AGENTS.md 的 I8、I9。
 

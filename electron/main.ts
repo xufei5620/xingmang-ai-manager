@@ -167,7 +167,7 @@ import {
   moveMacosAppToApplications, type MacosInstallLocationChoice, type MacosInstallLocationNotice,
 } from './macos-install-location'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
-import { createManualRedirectFetch } from './manual-redirect-fetch'
+import { createChromiumSessionFetch } from './chromium-session-fetch'
 import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
@@ -820,17 +820,11 @@ let noteUsageEvent: ((event: UsageStatsEvent) => void) | null = null
 // 客户端版本上报（client-version-report.ts）也建得比账号服务晚；在那之前、和退出以后，登录态变了不用管。
 let noteAccountChangedForVersionReport: (() => void) | null = null
 
-/**
- * 一个 Chromium 会话的 fetch。net.fetch 碰到 redirect: 'manual' 不交回跳转，直接报「Redirect was
- * cancelled」，账号、AI、探测请求靠拿到跳转本身认出门户认证、拒绝被带去别的主机，全都看不见它（#1064）。
- * 主进程交出去的会话 fetch 一律包这一层，跳转照 Node 的 fetch 那样交回去（manual-redirect-fetch.ts）。
- */
-function chromiumSessionFetch(target: Electron.Session): typeof fetch {
-  return createManualRedirectFetch(
-    (input, init) => target.fetch(input instanceof URL ? input.href : input, init),
-    (options) => net.request({ ...options, session: target }),
-  )
-}
+/** 一个 Chromium 会话的 fetch（chromium-session-fetch.ts）：跳转原样交回，会扣费的请求不会被系统自己多发一次。 */
+const chromiumSessionFetch = createChromiumSessionFetch({
+  request: (options) => net.request(options),
+  fromPartition: (partition) => session.fromPartition(partition),
+})
 
 /** `app` metadata is a nicety here; never let reading it become the crash. */
 function appValue<T>(read: () => T, fallback: T): T {
@@ -928,6 +922,9 @@ const linuxImeSwitches = process.platform === 'linux'
   ? appValue(() => resolveLinuxImeSwitches({ env: process.env, hasSwitch: (name) => app.commandLine.hasSwitch(name) }), [])
   : []
 for (const imeSwitch of linuxImeSwitches) app.commandLine.appendSwitch(imeSwitch.name, imeSwitch.value)
+// QUIC 断了 Chromium 会自己换成 TCP 再发一次，新建的连接也一样，会扣费的请求可能扣两次
+// （fresh-connection-fetch.ts）。这条没有按会话关的办法，只能整个不用，一律走 HTTP/2 或 HTTP/1.1。
+app.commandLine.appendSwitch('disable-quic')
 // 窗口没响应时要问得出界面卡在哪（collectJavaScriptCallStack）：Chromium 这项要在 ready 之前打开，页面还要
 // 带 Document-Policy 头（app-protocol.ts）。只是让这一个接口能用，页面能做的事不变。已经有人给了
 // --enable-features 就接在后面，不把人家的冲掉。
@@ -2927,11 +2924,14 @@ if (!hasSingleInstanceLock) {
     // 网络加速下线以后不会再有连着的加速：醒来不再替他读一次加速状态，那会白白拉起加速辅助进程。
     const onSuspend = () => { if (developmentAcceleration && accelerationOffered) accelerationPower.suspended() }
     const onResume = () => { if (developmentAcceleration && accelerationOffered) accelerationPower.resumed() }
+    const onUiResume = () => { uiServices?.onResumed() }
     powerMonitor.on('suspend', onSuspend)
     powerMonitor.on('resume', onResume)
+    powerMonitor.on('resume', onUiResume)
     quitCleanup.add('acceleration-power', () => {
       powerMonitor.off('suspend', onSuspend)
       powerMonitor.off('resume', onResume)
+      powerMonitor.off('resume', onUiResume)
     })
     attachProxyBypassState(() => proxyBypass.active(), () => proxyBypass.siteDirect())
     const chatHistoryStore = createAiChatHistoryStore({ root: path.join(managerDataDirectory, 'chat-history') })
@@ -3062,8 +3062,8 @@ if (!hasSingleInstanceLock) {
         isExecutableFile: async (filePath) => Boolean(await findExecutable(filePath, { env: process.env })),
       })
     }
-    const unregisterIpcHandlers = uiShell.activeUi === 'classic'
-      ? registerIpcHandlers({
+    // 两种界面都建这一份：经典界面拿去登记通道，1.0 的各领域从里面取现成的服务和连带动作。
+    const hostOptions: IpcRegistrationOptions = {
       orcaWorkbenchHost,
       videoStudioRequests,
       storageUsage,
@@ -3307,7 +3307,9 @@ if (!hasSingleInstanceLock) {
             ),
           }
         : {}),
-      })
+    }
+    const unregisterIpcHandlers = uiShell.activeUi === 'classic'
+      ? registerIpcHandlers(hostOptions)
       : () => {}
     uiServices = createUiServicesHost({
       uiShell,
@@ -3348,7 +3350,10 @@ if (!hasSingleInstanceLock) {
         mainWindow: () => managedMainWindow,
         showMainWindow: () => showMainWindow(),
         systemService,
+        hostOptions,
         currentBusiness,
+        authorizeAccountRequest: accounts.withServiceAuthorization,
+        notifyCustomer: (notice) => desktopNotifications.notifyCustomer(notice),
         notify: (request) => hostNotifier()(request),
         sessionFetch,
         routedRelayFetch,
