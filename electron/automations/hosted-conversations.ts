@@ -79,11 +79,14 @@ export function toConversationEvent(event: HostedChatEvent): AutomationConversat
     case 'approval-opened':
       return { conversationId, type: 'waiting', kind: 'confirmation', requestId: event.request.requestId, canRemember: false }
     case 'question-opened':
-      return { conversationId, type: 'waiting', kind: 'answer', requestId: event.request.requestId, canRemember: true }
+      return {
+        conversationId, type: 'waiting', kind: 'answer', requestId: event.request.requestId,
+        canRemember: !event.request.questions.some(({ secretInput }) => secretInput),
+      }
     case 'request-closed':
       return { conversationId, type: 'resolved' }
     case 'completed':
-      return { conversationId, type: 'completed', text: event.answer }
+      return { conversationId, type: 'completed', text: event.answer, stillOpen: !event.toolClosed }
     case 'stopped':
       return toStopEvent(event)
     case 'failed':

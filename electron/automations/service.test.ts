@@ -290,6 +290,65 @@ describe('automation service', () => {
     }
   })
 
+  it('keeps the folder after an answer whose tool was not confirmed closed', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.service.createTask({ draft: { ...draft, title: '另一个', schedule: { frequency: 'daily', time: '09:30' } } })
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '做好了', stillOpen: true })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'completed', summary: '做好了' })
+    expect(fixture.service.countRunning()).toBe(0)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 59))
+    expect(fixture.conversations.sent).toHaveLength(1)
+    await fixture.advanceTo(new Date(2026, 11, 26, 10, 1))
+    expect(fixture.conversations.sent).toHaveLength(2)
+  })
+
+  it('keeps the folder when the customer continues while the last tool may still be open', async () => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.behavior.send = async () => ({ outcome: 'not-sent', reason: 'network' })
+    await fixture.advanceTo(new Date(2026, 11, 27, 9, 0))
+    fixture.conversations.behavior.send = async () => ({ outcome: 'accepted' })
+    await fixture.advanceTo(new Date(2026, 11, 28, 9, 0))
+    const { conversationId } = fixture.conversations.sent.at(-1)!
+    fixture.conversations.emit(conversationId, { type: 'failed', reason: 'tool-exited', hasProgress: true, stillOpen: true })
+    const { runs: [{ runId, status }] } = await fixture.overview()
+    expect(status).toBe('paused')
+    await fixture.service.createTask({ draft: { ...draft, title: '另一个', schedule: { frequency: 'daily', time: '09:20' } } })
+    // 旧的关不掉，这一条没发出去：位置还得占着。
+    fixture.conversations.behavior.send = async () => ({ outcome: 'not-sent', reason: 'other' })
+    expect(await fixture.service.continueRun({ clientRequestId: requestId(1), runId })).toMatchObject({ ok: true })
+    await fixture.advanceTo(new Date(2026, 11, 28, 9, 30))
+    expect(fixture.conversations.sent.at(-1)).toMatchObject({ conversationId, clientRequestId: requestId(1) })
+    // 再点一次，旧的关掉了：做的时候照样占着，不受先前那一小时影响，做完才让出来。
+    fixture.conversations.behavior.send = async () => ({ outcome: 'accepted' })
+    expect(await fixture.service.continueRun({ clientRequestId: requestId(2), runId })).toMatchObject({ ok: true })
+    await fixture.advanceTo(new Date(2026, 11, 28, 10, 20))
+    expect(fixture.conversations.sent.at(-1)).toMatchObject({ conversationId, clientRequestId: requestId(2) })
+    fixture.conversations.emit(conversationId, { type: 'completed', text: '做好了' })
+    await fixture.settle()
+    expect(fixture.conversations.sent.at(-1)?.conversationId).not.toBe(conversationId)
+  })
+
+  it('leaves no trace of a secret answer, even when the AI repeats it', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: false })
+    const { runs: [{ runId }] } = await fixture.overview()
+    const text = '密码：hunter2'
+    expect(await fixture.service.rememberAnswer({ runId, text })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q2', canRemember: true })
+    await fixture.settle()
+    expect((await fixture.service.rememberAnswer({ runId, text })).ok).toBe(false)
+    fixture.conversations.behavior.readNewAnswer = async () => '已用密码 hunter2 登录。'
+    await fixture.crash()
+    await fixture.overview()
+    const overview = await fixture.overview()
+    expect(overview.runs[0]).toMatchObject({ status: 'completed', summary: '' })
+    expect(overview.tasks[0]).toMatchObject({ taskId, content: draft.content })
+    expect(JSON.stringify([...fixture.files, fixture.notices, fixture.errors, overview])).not.toContain('hunter2')
+  })
+
   it('waits for the outcome of the send before it believes a failure that comes first', async () => {
     for (const outcome of ['unknown', 'accepted'] as const) {
       const { fixture } = await createWithTask()

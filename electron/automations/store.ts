@@ -58,6 +58,8 @@ export interface StoredRun {
   readonly hasProgress: boolean
   readonly pendingRequestId: string | null
   readonly canRemember: boolean
+  /** 问过保密的问题。AI 可能把答案又说一遍，所以回答不留摘要。 */
+  readonly askedSecret?: boolean
   readonly costLabel: string | null
 }
 
@@ -135,7 +137,8 @@ export function isStoredRun(value: unknown): value is StoredRun {
     && Array.isArray(value.requestIds) && value.requestIds.every((id) => isText(id, 200))
     && Number.isSafeInteger(value.sentCount)
     && typeof value.hasProgress === 'boolean' && isNullable(value.pendingRequestId, isShortText)
-    && typeof value.canRemember === 'boolean' && isNullable(value.costLabel, isShortText)
+    && typeof value.canRemember === 'boolean' && (value.askedSecret === undefined || typeof value.askedSecret === 'boolean')
+    && isNullable(value.costLabel, isShortText)
 }
 
 /** 还要客户处理的一直留着；结果没确认的不因为数量满了被挤掉，满 90 天才清。 */

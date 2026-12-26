@@ -75,6 +75,8 @@ interface Flight {
   readonly folderKey: string
   /** 占着一个位置。停下来等客户时让出来。 */
   occupying: boolean
+  /** 上一次的工具没确认关掉，客户就点了「继续」。这次没发出去的话，它还开着。 */
+  toolLeft: boolean
   /** 已经交出去、还没有结果的那一次。 */
   sent: Promise<AutomationSendResult> | null
   /** 交出去的结果。没有结果就先报了「没做成」的，要等它来了才知道钱有没有可能已经扣。 */
@@ -307,6 +309,7 @@ export function createAutomationSession(
       requestedByCustomer,
       folderKey: run.folderId ?? '',
       occupying: false,
+      toolLeft: false,
       sent: null,
       outcome: 'pending',
       earlyEnd: null,
@@ -330,7 +333,16 @@ export function createAutomationSession(
   }
 
   function launch(run: StoredRun, requestedByCustomer: boolean): void {
-    addFlight(run, requestedByCustomer)
+    const held = flights.get(run.runId)
+    const flight = addFlight(run, requestedByCustomer)
+    if (held) {
+      // 位置接着用，不能让给别的任务：对话那边要先把旧的工具关掉，关不掉就不发。
+      stopClock(held)
+      flight.occupying = true
+      flight.toolLeft = true
+      void start(run.runId, flight).catch(environment.onError)
+      return
+    }
     if (requestedByCustomer) waiting.unshift(run.runId)
     else waiting.push(run.runId)
     pump()
@@ -369,6 +381,11 @@ export function createAutomationSession(
   function land(runId: string): void {
     const flight = flights.get(runId)
     if (!flight) return
+    if (flight.toolLeft) {
+      flight.toolLeft = false
+      holdPlace(runId, flight)
+      return
+    }
     stopClock(flight)
     flights.delete(runId)
     pump()
@@ -506,6 +523,7 @@ export function createAutomationSession(
     const sent = await withDeadline(sending, SEND_TIMEOUT_MS, { outcome: 'timed-out' as const })
     flight.outcome = sent.outcome
     flight.sent = null
+    if (sent.outcome !== 'not-sent') flight.toolLeft = false
     if (signal.aborted) {
       // 停的那边会等它有结果再停。等不及、已经记了「结果未确认」的，到这里才停得下来；
       // 又重新开始过的不归这一次管，不能把新的停掉。
@@ -543,12 +561,13 @@ export function createAutomationSession(
     else notify(findRun(runId), 'failed', '结果未确认，请查看')
   }
 
-  async function finishCompleted(run: StoredRun, text: string, costLabel: string | null): Promise<void> {
+  async function finishCompleted(run: StoredRun, text: string, costLabel: string | null, stillOpen = false): Promise<void> {
     await record(replaceTask(replaceRun(state, run.runId, (item) => ({
-      ...item, status: 'completed', summary: summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
+      ...item, status: 'completed', summary: item.askedSecret ? '' : summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
       costLabel: costLabel ?? item.costLabel, endedAt: isoNow(),
     })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
-    land(run.runId)
+    if (stillOpen) holdPlace(run.runId, flights.get(run.runId))
+    else land(run.runId)
   }
 
   /**
@@ -596,11 +615,14 @@ export function createAutomationSession(
         return
       case 'waiting':
         if (!inTurn || run.pendingRequestId === event.requestId) return
+        const askedSecret = run.askedSecret === true || (event.kind === 'answer' && !event.canRemember)
         await record(replaceRun(state, runId, (item) => ({
           ...item,
           status: event.kind === 'answer' ? 'awaiting-answer' : 'awaiting-confirmation',
           pendingRequestId: event.requestId,
-          canRemember: event.kind === 'answer' && event.canRemember,
+          // 界面传来的那句话对不上是哪一题的答案，问过保密的以后都不给记。
+          canRemember: event.kind === 'answer' && !askedSecret,
+          askedSecret,
           hasProgress: true,
           endedAt: null,
         })))
@@ -620,7 +642,7 @@ export function createAutomationSession(
         return
       case 'completed':
         if (!inTurn) return
-        await finishCompleted(run, event.text, event.costLabel ?? null)
+        await finishCompleted(run, event.text, event.costLabel ?? null, event.stillOpen)
         // 不把回答的内容放进通知：锁屏、投屏时别人也看得到。
         if (run.notifyOnCompletion) notify(run, 'completed', '已完成')
         return
