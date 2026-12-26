@@ -279,6 +279,10 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
 
   const service: StorageDomainService = {
     getState: () => run(async (session) => ({ ok: true, data: snapshot(session) })),
+    recheck: () => exclusive<StorageSnapshot>(async (session) => {
+      await refresh(session)
+      return { ok: true, data: snapshot(session) }
+    }),
     listPlaces: () => run(async (session) => {
       const places = await suggestMediaRootFolders(choice)
       return { ok: true, data: places.map((place) => remember(session, place)) }

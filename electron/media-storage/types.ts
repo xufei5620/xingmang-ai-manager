@@ -30,7 +30,7 @@ export const STORAGE_FOLDER_STATES = [
   /** 没能自动建好，少见。给「选择位置」，另给一个「找回原来的文件夹」。 */
   'missing',
   'ready',
-  /** 选过，但现在找不到。给「找回原来的文件夹」，不给「选择位置」。 */
+  /** 选过，但现在找不到。给「重新检查」和「找回原来的文件夹」，不给「选择位置」。 */
   'unavailable',
   'moving',
   /** 上次搬到一半停了。给「继续」和「取消」。 */
@@ -93,6 +93,8 @@ export type StorageDomainEvent =
 
 export interface StorageDomainService {
   getState(): Promise<UiResult<StorageSnapshot, StorageErrorCode>>
+  /** 找不到文件夹时再看一次，例如客户把它放回原处以后。 */
+  recheck(): Promise<UiResult<StorageSnapshot, StorageErrorCode>>
   /** 推荐的位置，第一个最合适。空的就只给「选择其他位置」。 */
   listPlaces(): Promise<UiResult<readonly StoragePlace[], StorageErrorCode>>
   /** 弹系统的选文件夹窗口。客户取消时 data 是 null。 */

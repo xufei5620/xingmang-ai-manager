@@ -46,6 +46,7 @@ export function createStorageMock(options: StorageMockOptions = {}): StorageMock
   return {
     show,
     async getState() { return answer() },
+    async recheck() { return answer() },
     async listPlaces() { return uiOk(places) },
     async browseForPlace() { return uiOk(syncedPlace) },
     async chooseFolder(input) {
