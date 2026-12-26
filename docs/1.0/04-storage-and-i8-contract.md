@@ -76,7 +76,7 @@
 
 ### 4.2 收件箱、锁与原子交接
 
-首次接管先建空 `records/`，再提交 `state.json` 的 `scanning`，全量盘点登记后才切 `active`。中断续扫，只有目录无有效状态、只有媒体根表而缺收件箱等异常均待核对。按 [08 §1](08-upgrade-and-rollback-sop.md) 和 [v1 解析器](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/electron/recovery-inbox-v1.ts) 双向校验。
+首次接管在同级暂存目录 `.user-<userId>.<UUID>.takeover/` 里建 `records/`、全量盘点登记并写好 `active` 的 `state.json`，各自刷盘后一次改名启用（`electron/recovery-takeover.ts`）。改名前断电，账号仍由旧流程管，下次重来；改名后就是完整的一份，正常不会出现半份收件箱。遇到已有的 `scanning` 仍要中断续扫，只有目录无有效状态、只有媒体根表而缺收件箱等异常均待核对。按 [08 §1](08-upgrade-and-rollback-sop.md) 和 [v1 解析器](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/electron/recovery-inbox-v1.ts) 双向校验。
 
 - 状态含 `version, siteId, userId, revision, updatedAt, phase`。交付回执 `records/<前两位>/<deliveryId>.json` 在这六项外必含 `deliveryId, source, taskId, requestId, projectId, imageSha256, reason, attempt, asset`，空值写 `null`。`updatedAt` 为可往返的 UTC 毫秒 ISO 时间，修订号从 1 逐次加 1。交付号只分配一次，取前两位分片，始终与文件名一致。
 - `stashed-image` 只填图片摘要，任务、请求和项目号均为空。`canvas-video`、`chat-video` 的图片摘要为空。视频无任务号须有合法请求号，保持 `pending`，`attempt` 为空且 `reason` 非空。按账号分别对图片摘要、视频任务号和 `(source, projectId, requestId)` 非空别名查重。`reason` 正常为 `null`，其余 `unconfirmed`、`conflict`、`unavailable`、`invalid` 均保留待核对。不得存入凭据、临时 URL、正文、绝对路径或会话版本。

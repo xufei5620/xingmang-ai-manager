@@ -10,9 +10,24 @@ import type { RecoveryLegacyAsset, RecoveryRecord } from './recovery-inbox-v1'
 import type { GeneratedAiVideoAsset, RecoveryVideoFetch } from './ai-video-service'
 import type { RecoveryRoot } from './recovery-media-root'
 import { hasRecoveryVideoPrefix, recoveryVideoId } from './recovery-video-id'
+import { createFirstMediaRoot, mediaRootTablePath } from './media-root-setup'
+import { takeOverRecovery, type RecoveryTakeoverOptions } from './recovery-takeover'
+import { localPathPresentSync } from './safe-local-data'
 
 interface RecoveryInboxOptions extends RecoveryAccountOptions {
   resolveLegacyVideo(userId: number, source: VideoSource, projectId: string | null, assetId: string): Promise<string>
+  /** Present only in the version that takes over. 0.2.28 reads and completes, but never starts a takeover. */
+  takeover?: RecoveryTakeoverOptions
+}
+
+export interface RecoveryTakeoverReport {
+  /** Switched over just now, rather than at an earlier login. */
+  created: boolean
+  /** Paid work that can still be fetched, once a media folder is available. */
+  waiting: number
+  /** Kept with its evidence. Never fetched or submitted again on its own. */
+  needsReview: number
+  mediaRoot: 'ready' | 'missing' | 'unavailable'
 }
 
 type RecoveryMode = 'classic' | 'review' | 'complete'
@@ -94,7 +109,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
   function snapshot(session: RecoverySession) {
     session.assertCurrent()
     if (reading?.inbox === session.inbox && reading.revision === session.revision) return reading.result
-    const result = recoverySnapshot(session, inspectLegacy).finally(() => { if (reading?.result === result) reading = undefined })
+    const result = recoverySnapshot(session, inspectLegacy, options.takeover).finally(() => { if (reading?.result === result) reading = undefined })
     reading = { inbox: session.inbox, revision: session.revision, result }
     return result
   }
@@ -242,9 +257,36 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     }
   }
 
+  async function takeOver(userId: number): Promise<RecoveryTakeoverReport> {
+    requireEvidence(options.takeover)
+    const session = capture(userId)
+    const created = await takeOverRecovery(session, inspectLegacy, options.takeover)
+    const scan = await snapshot(session)
+    requireEvidence(scan)
+    const records = [...scan.index.byId.values()]
+    let mediaRoot: RecoveryTakeoverReport['mediaRoot'] = 'missing'
+    if (localPathPresentSync(mediaRootTablePath(session))) {
+      mediaRoot = await rootFor(session).then(() => 'ready' as const, () => 'unavailable' as const)
+    }
+    session.assertCurrent()
+    return {
+      created, mediaRoot,
+      waiting: records.filter((record) => record.phase !== 'delivered' && !record.reason).length,
+      needsReview: records.filter((record) => record.reason).length,
+    }
+  }
+
+  async function chooseFirstRoot(userId: number, directory: string): Promise<void> {
+    requireEvidence(options.takeover)
+    const session = capture(userId)
+    media = undefined
+    await createFirstMediaRoot(session, directory)
+    session.assertCurrent()
+  }
+
   function captureAuthorization(userId: number) { return capture(userId).assertCurrent }
   return {
-    capture, snapshot, video, resolveVideo, captureAuthorization,
+    capture, snapshot, video, resolveVideo, captureAuthorization, takeOver, chooseFirstRoot,
     images: { currentUserId, capture: captureAuthorization, inspect, flush },
   }
 }

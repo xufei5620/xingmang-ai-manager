@@ -14,6 +14,7 @@ import { activeRelocatedFolderPolicy } from './relocated-folders'
 import { tryRecoveryLock } from './recovery-lock'
 import { readRecoveryIndex, recoveryRecordPath, type RecoveryIndex } from './recovery-record-index'
 import { listRecoveryImages, readRecoverySources, type RecoverySources } from './recovery-sources'
+import type { StoredAiVideoTask } from './ai-video-task-store'
 import type { RecoveryRootOptions } from './recovery-media-root'
 
 export const reviewMessage = '这笔作品待核对，已保留原记录。请勿重新提交，以免重复扣费。'
@@ -28,9 +29,23 @@ export function requireEvidence(condition: unknown): asserts condition {
 }
 
 export type VideoSource = 'canvas-video' | 'chat-video'
-type InspectLegacy = (
+export type InspectLegacy = (
   session: RecoverySession, source: VideoSource, projectId: string | null, assetId: string,
 ) => Promise<RecoveryLegacyAsset>
+
+/**
+ * Supplied only by the version that takes over (1.0). Without it an unlisted
+ * task is always kept for review, exactly as 0.2.28 does.
+ */
+export interface RecoveryTakeoverPolicy {
+  /**
+   * True when a clip nobody lists may already be this task's result: the old
+   * app saved the file and stopped before writing its finished row.
+   */
+  mayAlreadyBeStored(
+    session: RecoverySession, source: VideoSource, task: StoredAiVideoTask, sources: RecoverySources,
+  ): Promise<boolean>
+}
 
 export interface RecoverySession {
   owner: RecoveryOwner
@@ -255,12 +270,13 @@ export async function updateRecoveryRecord(
 // If the upgrade stopped half way through inventory, record uncertain tasks
 // without inferring a second delivery from a leftover task. The old finished
 // table may have evicted the proof, or the app may have died before writing it.
-async function finishInventory(
-  session: RecoverySession, state: RecoveryState, raw: Buffer, sources: RecoverySources, index: RecoveryIndex,
-  inspectLegacy: InspectLegacy,
-): Promise<RecoveryIndex> {
+export async function registerRecoverySources(
+  session: RecoverySession, sources: RecoverySources, index: RecoveryIndex,
+  inspectLegacy: InspectLegacy, policy?: RecoveryTakeoverPolicy,
+): Promise<number> {
   requireEvidence(!index.hasUncommittedRecords)
   const { inbox, owner, assertCurrent } = session
+  let added = 0
   const images = await listRecoveryImages(session.oldRoot, Number(owner.userId), assertCurrent)
   const byImage = new Set(index.byImage.keys())
   const byTask = new Set(index.byTask.keys())
@@ -279,6 +295,7 @@ async function finishInventory(
     ensureRecoveryDirectory(path.dirname(file))
     await writeRecoveryJson(file, null, data, assertCurrent)
     assertCurrent()
+    added++
   }
   for (const name of images) {
     const imageSha256 = name.slice(0, 64)
@@ -293,9 +310,13 @@ async function finishInventory(
       if (byTask.has(task.taskId)) continue
       const projectId = 'projectId' in task ? task.projectId ?? null : null
       const key = JSON.stringify([source, projectId, task.requestId])
-      requireEvidence(!byRequest.has(key))
+      // After going back to a version that ignores the inbox, a shot can be
+      // submitted again under its old id. That order was paid for as well: keep
+      // it for review by task id instead of refusing the whole account.
+      const reused = byRequest.has(key)
+      requireEvidence(!reused || policy)
       const done = finished.filter((row) => row.taskId === task.taskId)
-      const conflict = [...other.tasks, ...other.finished].some((row) => row.taskId === task.taskId)
+      const conflict = reused || [...other.tasks, ...other.finished].some((row) => row.taskId === task.taskId)
         || [...tasks, ...finished].some((row) => (row.requestId === task.requestId) !== (row.taskId === task.taskId))
         || unconfirmed.some((row) => row.requestId === task.requestId)
         || tasks.filter((row) => row.taskId === task.taskId).length > 1 || done.length > 1
@@ -304,9 +325,14 @@ async function finishInventory(
         try { asset = await inspectLegacy(session, source, projectId, done[0].assetId) }
         catch { assertCurrent() } // No proof of ownership or bytes. Keep a review record instead.
       }
+      let reason: RecoveryRecord['reason'] = asset ? null : conflict ? 'conflict' : 'unavailable'
+      if (reason === 'unavailable' && policy && !done.length && 'createdAt' in task) {
+        const suspected = await policy.mayAlreadyBeStored(session, source, task, sources)
+        assertCurrent()
+        if (!suspected) reason = null
+      }
       await add({
-        source, taskId: task.taskId, requestId: task.requestId, imageSha256: null,
-        projectId, reason: asset ? null : conflict ? 'conflict' : 'unavailable',
+        source, taskId: task.taskId, requestId: reused ? null : task.requestId, imageSha256: null, projectId, reason,
       }, asset)
       byTask.add(task.taskId)
       byRequest.add(key)
@@ -318,6 +344,52 @@ async function finishInventory(
       byRequest.add(key)
     }
   }
+  return added
+}
+
+// A classic version that ignores the inbox may have collected a clip after we
+// registered it as waiting. Its finished row and file are proof enough: point
+// the receipt at that file instead of downloading the same clip again.
+async function adoptClassicClips(
+  session: RecoverySession, sources: RecoverySources, index: RecoveryIndex, inspectLegacy: InspectLegacy,
+): Promise<number> {
+  let adopted = 0
+  for (const source of ['canvas-video', 'chat-video'] as const) {
+    for (const done of sources[source].finished) {
+      const record = index.byTask.get(done.taskId)
+      if (!record || record.source !== source || record.phase !== 'pending'
+        || (record.reason !== null && record.reason !== 'unavailable') || record.requestId !== done.requestId
+        || (source === 'canvas-video') !== (record.projectId !== null)
+        || [sources['canvas-video'], sources['chat-video']].some(({ tasks }) => tasks.some((task) => task.taskId === done.taskId))
+        || sources[source === 'canvas-video' ? 'chat-video' : 'canvas-video'].finished.some((row) => row.taskId === done.taskId)) continue
+      let release: (() => void) | null = null
+      if (record.attempt) {
+        const attempts = path.join(session.inbox, 'attempts')
+        ensureRecoveryDirectory(attempts)
+        release = tryRecoveryLock(path.join(attempts, record.attempt.attemptId + '.lock'))
+        if (!release) continue // Another window is still downloading it.
+      }
+      try {
+        let asset: RecoveryLegacyAsset
+        try { asset = await inspectLegacy(session, source, record.projectId, done.assetId) }
+        catch {
+          session.assertCurrent()
+          continue
+        }
+        await updateRecoveryRecord(session, record, { ...record, phase: 'delivered', reason: null, attempt: null, asset })
+        adopted++
+      } finally { release?.() }
+    }
+  }
+  return adopted
+}
+
+async function finishInventory(
+  session: RecoverySession, state: RecoveryState, raw: Buffer, sources: RecoverySources, index: RecoveryIndex,
+  inspectLegacy: InspectLegacy, policy?: RecoveryTakeoverPolicy,
+): Promise<RecoveryIndex> {
+  await registerRecoverySources(session, sources, index, inspectLegacy, policy)
+  const { inbox, owner, assertCurrent } = session
   const completed = await readRecoveryIndex(inbox, owner, assertCurrent)
   const active = parseRecoveryState(Buffer.from(JSON.stringify({
     ...state, phase: 'active', revision: state.revision + 1, updatedAt: new Date().toISOString(),
@@ -326,7 +398,9 @@ async function finishInventory(
   return completed
 }
 
-export async function recoverySnapshot(session: RecoverySession, inspectLegacy: InspectLegacy): Promise<RecoverySnapshot | null> {
+export async function recoverySnapshot(
+  session: RecoverySession, inspectLegacy: InspectLegacy, policy?: RecoveryTakeoverPolicy,
+): Promise<RecoverySnapshot | null> {
   if (session.isClassic()) return null
   return session.locked(async () => {
     const { state, raw } = await readRecoveryState(session)
@@ -336,9 +410,14 @@ export async function recoverySnapshot(session: RecoverySession, inspectLegacy: 
     assertCurrent()
     const sources = await readRecoverySources(session.oldRoot, Number(owner.userId), assertCurrent)
     assertCurrent()
-    return {
-      sources,
-      index: state.phase === 'active' ? index : await finishInventory(session, state, raw, sources, index, inspectLegacy),
+    if (state.phase !== 'active') {
+      return { sources, index: await finishInventory(session, state, raw, sources, index, inspectLegacy, policy) }
     }
+    // Only an older version still writes these tables after takeover. A receipt
+    // that may be missing blocks new rows, but never the ones already readable.
+    if (!policy || index.hasUncommittedRecords) return { sources, index }
+    const changed = await adoptClassicClips(session, sources, index, inspectLegacy)
+      + await registerRecoverySources(session, sources, index, inspectLegacy, policy)
+    return { sources, index: changed ? await readRecoveryIndex(inbox, owner, assertCurrent) : index }
   })
 }

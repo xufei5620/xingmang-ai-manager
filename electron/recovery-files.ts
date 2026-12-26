@@ -177,6 +177,24 @@ function publishExclusive(source: string, target: string, parent: fs.BigIntStats
     || result.mtimeNs !== sourceStats.mtimeNs) changed()
 }
 
+// Everything in the staged directory is already synced. One rename makes the
+// complete set visible, so an interrupted preparation leaves no partial state.
+export function publishRecoveryDirectory(stage: string, target: string, assertCurrent: () => void): void {
+  const dir = path.dirname(target)
+  if (path.dirname(stage) !== dir) throw new Error('找回目录只能在同一位置启用。')
+  const parent = directoryAt(dir)
+  const staged = directoryAt(stage)
+  renameWithTransientRetrySync(stage, target, () => {
+    assertCurrent()
+    directoryAt(dir, parent)
+    directoryAt(stage, staged)
+    // POSIX rename silently replaces an empty directory.
+    if (inspectPath(target)) throw new Error('找回目录已存在，请核对。')
+  })
+  syncDirectory(dir, parent)
+  directoryAt(target, staged)
+}
+
 interface JsonSnapshot {
   stats: fs.BigIntStats
   bytes: Buffer
