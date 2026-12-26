@@ -135,6 +135,7 @@ function installFakeBridge() {
         storage: {
           getState: async () => ok(folder),
           listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
+          browseForExistingFolder: record('findStorage', async () => ok(null)),
           chooseFolder: record('chooseStorage', async () => { setFolder({ state: 'moving', progress: { files: 3, totalFiles: 12, bytes: 25, totalBytes: 100 } }); return ok(folder) }),
           subscribe: listen('storage'),
         },
@@ -445,6 +446,14 @@ export default function register({ check, open }) {
     assert.equal((await called(page, 'chooseStorage'))[0][0].placeId, 'place-d')
     await page.evaluate(() => window.fakeHost.setFolder({ progress: { files: 12, totalFiles: 12, bytes: 100, totalBytes: 100 } }))
     await settings(page).getByText('文件已复制，正在核对').waitFor()
+  })
+
+  check('a newer folder can still be pointed at when an earlier one was found', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'] }, '数据隐私')
+    await page.evaluate(() => window.fakeHost.setFolder({ state: 'missing', displayLocation: null, earlierFolder: { foundId: 'found-1', displayLocation: 'D 盘 · 星芒AI素材', works: 36 } }))
+    await settings(page).getByRole('button', { name: '选择其他位置' }).click()
+    await page.getByRole('dialog', { name: '选择素材文件夹' }).getByRole('button', { name: '找回原文件夹' }).click({ timeout: 5000 })
+    assert.equal((await called(page, 'findStorage')).length, 1)
   })
 
   check('a settings page without the works folder ready leaves it out', async (page) => {

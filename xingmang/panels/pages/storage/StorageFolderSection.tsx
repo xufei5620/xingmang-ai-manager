@@ -157,7 +157,8 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
           isWindows={isWindows}
           replacing={snapshot?.state === 'ready'}
           lost={choosing === 'lost'}
-          onFind={snapshot?.state === 'ready' ? () => {
+          // 自动找到的可能不是最后用的那个，选位置时也要能指回自己的文件夹。
+          onFind={choosing === 'choose' ? () => {
             setChoosing(undefined)
             find()
           } : undefined}
