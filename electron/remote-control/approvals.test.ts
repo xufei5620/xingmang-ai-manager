@@ -157,7 +157,7 @@ describe('whoever answers first', () => {
     rig.feishu.press(card, 'accept')
     await rig.clock.settle()
     expect(rig.chats.responses).toHaveLength(0)
-    expect(lastSaid()).toBe('第 1 条已在电脑上处理。')
+    expect(card.outcome).toBe('第 1 条已在电脑上处理。')
   })
 })
 

@@ -35,6 +35,8 @@ export interface ChannelLinkOptions {
   onMessage(message: RemoteInbound): void
   /** 换了一部手机绑上，旧的马上失效。 */
   onRebound(): void
+  /** 绑上了一个人，已经存好。 */
+  onBound(userId: string): void
 }
 
 interface Pairing {
@@ -54,8 +56,11 @@ export interface ChannelLink {
   isOpen(): boolean
   /** 连着或者正在自己重连；停在要重新登录、要客户点重新连接上的不算。 */
   isWorking(): boolean
-  /** 要先等上一条连接收完尾；那时已经不想开了（换了账号、又关了）就不开。 */
-  open(isWanted: () => boolean): Promise<void>
+  /**
+   * 要先等上一条连接收完尾；那时已经不想开了（换了账号、又关了）就不开。
+   * `greeting` 等连上了再发一次。
+   */
+  open(isWanted: () => boolean, greeting?: string): Promise<void>
   /** 这一刻起不再收，等着发的也不发了；还能用 `close` 的道别和更新卡片收尾。 */
   stopReceiving(): void
   close(farewell?: string): Promise<void>
@@ -72,11 +77,12 @@ export interface ChannelLink {
    * `handle` 是之后改卡片用的，改不了的渠道是 null。
    */
   sendApproval(message: RemoteOutboundApproval): Promise<{ readonly handle: string | null } | null>
-  updateApproval(handle: string, message: RemoteOutboundApproval, outcome: RemoteApprovalOutcome): Promise<void>
+  /** 交回有没有改成。 */
+  updateApproval(handle: string, message: RemoteOutboundApproval, outcome: RemoteApprovalOutcome): Promise<boolean>
   hasButtons(): boolean
   showsProgressCard(): boolean
   sendProgress(card: RemoteProgressCard): Promise<string | null>
-  updateProgress(handle: string, card: RemoteProgressCard): Promise<void>
+  updateProgress(handle: string, card: RemoteProgressCard): Promise<boolean>
   fetchImage(ref: string, maximumBytes: number): Promise<RemoteImageFetchResult>
 }
 
@@ -89,6 +95,7 @@ interface Session {
   everConnected: boolean
   status: RemoteChannelStatus
   replyContext: string | undefined
+  greeting: string | null
 }
 
 function describeState(session: Session | null, hasCredential: boolean, bound: boolean): RemoteControlChannelState {
@@ -199,6 +206,7 @@ export function createChannelLink(options: ChannelLinkOptions): ChannelLink {
     pairingLocked = false
     log('info', 'remote.paired', { channel })
     void say(phoneMessages.paired)
+    options.onBound(person.userId)
     if (changedPhone) options.onRebound()
     options.onChanged()
     return true
@@ -282,6 +290,11 @@ export function createChannelLink(options: ChannelLinkOptions): ChannelLink {
         opened.status = status
         if (status.state === 'connected') opened.everConnected = true
         if (before !== status.state) log('info', 'remote.status', { channel, state: status.state })
+        const { greeting } = opened
+        if (status.state === 'connected' && greeting && opened.receiving) {
+          opened.greeting = null
+          void say(greeting)
+        }
         options.onChanged()
       },
     }).catch((error: unknown) => {
@@ -299,6 +312,19 @@ export function createChannelLink(options: ChannelLinkOptions): ChannelLink {
     pairingLocked = false
     session.adapter.cancelPendingSends?.()
     options.onChanged()
+  }
+
+  /** 改一张已经发出去的卡片；连接已经关了、改不成都交回 false。 */
+  async function amend(event: string, work: (adapter: RemoteChannelAdapter) => Promise<void> | undefined): Promise<boolean> {
+    try {
+      const working = session ? work(session.adapter) : undefined
+      if (!working) return false
+      await working
+      return true
+    } catch (error) {
+      report(event, error)
+      return false
+    }
   }
 
   return {
@@ -327,11 +353,12 @@ export function createChannelLink(options: ChannelLinkOptions): ChannelLink {
     hasCredential: () => credentialPresent,
     isOpen: () => session?.receiving ?? false,
     isWorking: () => Boolean(session?.receiving && session.status.state !== 'needs-login' && !session.status.halted),
-    async open(isWanted) {
+    async open(isWanted, greeting) {
       await closing
       if (session || !isWanted()) return
       const opened: Session = {
         adapter: options.createAdapter(), openedAt: now(), startedAt: now(), receiving: true, everConnected: false, status: { state: 'connecting' }, replyContext: undefined,
+        greeting: greeting ?? null,
       }
       session = opened
       lastStaleNoticeAt = Number.NEGATIVE_INFINITY
@@ -392,9 +419,7 @@ export function createChannelLink(options: ChannelLinkOptions): ChannelLink {
         }
       })
     },
-    async updateApproval(handle, message, outcome) {
-      await session?.adapter.updateApproval?.(handle, message, outcome).catch((error: unknown) => report('remote.approval-update-failed', error))
-    },
+    updateApproval: (handle, message, outcome) => amend('remote.approval-update-failed', (adapter) => adapter.updateApproval?.(handle, message, outcome)),
     hasButtons: () => session?.adapter.capabilities.approvalButtons ?? false,
     showsProgressCard: () => Boolean(session?.adapter.sendProgress && session.adapter.updateProgress),
     async sendProgress(card) {
@@ -405,9 +430,7 @@ export function createChannelLink(options: ChannelLinkOptions): ChannelLink {
         return null
       })
     },
-    async updateProgress(handle, card) {
-      await session?.adapter.updateProgress?.(handle, card).catch((error: unknown) => report('remote.progress-failed', error))
-    },
+    updateProgress: (handle, card) => amend('remote.progress-failed', (adapter) => adapter.updateProgress?.(handle, card)),
     async fetchImage(ref, maximumBytes) {
       const adapter = session?.adapter
       if (!adapter?.fetchImage) return { ok: false, reason: 'failed' }

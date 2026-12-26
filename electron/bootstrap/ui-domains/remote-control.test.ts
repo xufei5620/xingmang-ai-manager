@@ -10,7 +10,7 @@ import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { RemoteControlSnapshot } from '../../ui-bridge/core/remote-control-contract'
 import { remoteControlDomain } from '../../ui-bridge/domains/remote-control'
 import type { UiBridgeMainWindow, UiBridgeTargetFrame } from '../../ui-bridge/registrar'
-import type { CodexRemoteWindowsExecution } from '../codex-remote'
+import { resolveCodexRemoteAvailability, type CodexRemoteWindowsExecution } from '../codex-remote'
 import { createUiDomainsHost } from './host'
 import { createRemoteControlRuntime } from './remote-control'
 
@@ -57,7 +57,7 @@ afterEach(async () => {
   await fs.promises.rm(userDataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
 
-function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch; readonly classicOn?: boolean } = {}) {
+function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch; readonly classicOn?: boolean; readonly withoutChats?: boolean } = {}) {
   let lease: UiAccountLease | null = xiaoming
   let switching = false
   let featureOff = false
@@ -89,7 +89,19 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     showMainWindow: vi.fn(),
     systemService: {} as never,
     accountClient: {} as never,
-    hostOptions: { codexRemote: { hasEnabledChannel: () => classicOn } } as never,
+    hostOptions: {
+      codexRemote: {
+        hasEnabledChannel: () => classicOn,
+        elevationReason: () => resolveCodexRemoteAvailability('win32', options.execution ?? ordinary),
+      },
+      remoteFeatures: {
+        isOff: (feature: string) => featureOff && feature === 'remote-control',
+        subscribe(listener: (features: readonly never[]) => void) {
+          featureListeners.add(listener)
+          return () => { featureListeners.delete(listener) }
+        },
+      },
+    } as never,
     authorizeAccountRequest: vi.fn(),
     billing: {} as never,
     currentBusiness: (() => ({})) as never,
@@ -101,17 +113,7 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     ipcMain: { handle: (channel, handler) => { handlers.set(channel, handler) }, removeHandler: (channel) => { handlers.delete(channel) } },
     definitions: { remoteControl: remoteControlDomain },
     factories: {
-      remoteControl: (environment) => createRemoteControlRuntime(environment, {
-        chats: chats.port,
-        windowsExecution: options.execution ?? ordinary,
-        features: {
-          isOff: (feature) => featureOff && feature === 'remote-control',
-          subscribe(listener) {
-            featureListeners.add(listener)
-            return () => { featureListeners.delete(listener) }
-          },
-        },
-      }),
+      remoteControl: (environment) => createRemoteControlRuntime({ ...environment, hostedChats: () => (options.withoutChats ? null : { port: () => chats.port }) }),
     },
   })
   disposals.push(() => host.dispose())

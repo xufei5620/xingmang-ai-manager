@@ -22,15 +22,15 @@ describe('remote control settings on disk', () => {
   it('starts empty and keeps what was written', async () => {
     expect(await open().read()).toEqual({ version: 1, owners: {}, accounts: {} })
     await open().update((state) => {
-      state.owners.feishu = 'xm:7'
+      state.owners.feishu = { account: 'xm:7', person: 'ou_owner' }
       state.accounts['xm:7'].preferences = { notifyOnRequest: false, notifyOnComplete: true, viewOnly: true, autoStart: true }
     }, 'xm:7')
     const read = await open().read()
-    expect(read.owners).toEqual({ feishu: 'xm:7' })
+    expect(read.owners).toEqual({ feishu: { account: 'xm:7', person: 'ou_owner' } })
     expect(read.accounts['xm:7'].preferences).toMatchObject({ viewOnly: true, autoStart: true, notifyOnRequest: false })
   })
 
-  it.each(['{', '{"version":2}', '{"version":1,"owners":{"feishu":"x"},"accounts":{}}', '{"version":1,"owners":{},"accounts":{"xm:7":{}}}'])(
+  it.each(['{', '{"version":2}', '{"version":1,"owners":{"feishu":"x"},"accounts":{}}', '{"version":1,"owners":{"feishu":{"account":"xm:7"}},"accounts":{}}', '{"version":1,"owners":{},"accounts":{"xm:7":{}}}'])(
     'does not read or overwrite %s', async (content) => {
       await fs.promises.mkdir(path.dirname(file), { recursive: true })
       await fs.promises.writeFile(file, content)
@@ -42,12 +42,12 @@ describe('remote control settings on disk', () => {
 
   it('changes nothing when the change is given up halfway', async () => {
     const store = open()
-    await store.update((state) => { state.owners.weixin = 'xm:7' }, 'xm:7')
+    await store.update((state) => { state.owners.weixin = { account: 'xm:7', person: null } }, 'xm:7')
     await expect(store.update((state) => {
       delete state.owners.weixin
       throw new Error('换了账号')
     }, 'xm:7')).rejects.toThrow('换了账号')
-    expect((await store.read()).owners).toEqual({ weixin: 'xm:7' })
+    expect((await store.read()).owners).toEqual({ weixin: { account: 'xm:7', person: null } })
   })
 
   it('keeps only the latest request numbers', async () => {

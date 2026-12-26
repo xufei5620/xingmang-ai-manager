@@ -246,6 +246,82 @@ describe('when it is unclear whether a message arrived', () => {
     expect(lastSaid()).toBe('做好了')
   })
 
+  it('stops waiting after three minutes and says it is unclear', async () => {
+    rig.chats.port.send = () => new Promise(() => undefined)
+    await say('做一件事')
+    await rig.clock.pass(2 * 60_000)
+    expect(rig.feishu.said()).toHaveLength(0)
+    await rig.clock.pass(60_000)
+    expect(lastSaid()).toContain('不确定是否已送达')
+    expect((await readState()).accounts['xm:7'].sends[0].outcome).toBe('unknown')
+    await say('再说一句')
+    expect(lastSaid()).not.toContain('正在回答')
+  })
+
+  it('takes over a turn that starts after it had stopped waiting, whatever was said in between', async () => {
+    const { send } = rig.chats.port
+    let arrive: () => void = () => undefined
+    rig.chats.port.send = async (input) => {
+      await new Promise<void>((resolve) => { arrive = resolve })
+      return send(input)
+    }
+    await say('做一件事')
+    await rig.clock.pass(3 * 60_000)
+    rig.chats.port.send = send
+    rig.chats.nextSend = { outcome: 'not-sent', code: 'TURN_ALREADY_RUNNING' }
+    await say('再说一句')
+    expect(lastSaid()).toContain('电脑上正在进行这个对话')
+    rig.chats.nextSend = null
+    arrive()
+    await rig.clock.settle()
+    rig.chats.turn().askApproval()
+    await rig.clock.settle()
+    expect(rig.feishu.cards).toHaveLength(1)
+    await say('停止')
+    expect(lastSaid()).toBe('已停止。')
+  })
+
+  it.each(['listProviders', 'open'] as const)('does not wait forever for %s, and has sent nothing', async (step) => {
+    rig.chats.port[step] = () => new Promise<never>(() => undefined)
+    await say('做一件事')
+    await rig.clock.pass(60_000)
+    expect(lastSaid()).toBe('没有发送：电脑上的 AI 暂时没有回应，请稍后重试。')
+    expect(rig.chats.sends).toHaveLength(0)
+  })
+
+  it.each(['fail', 'stop'] as const)('lets go when asking again finds a turn that had already ended with %s', async (ending) => {
+    const { send } = rig.chats.port
+    rig.chats.port.send = async (input) => {
+      rig.chats.port.send = send
+      const events = rig.chats.mute()
+      await send(input)
+      rig.chats.turn()[ending]()
+      events.resume()
+      return { outcome: 'unknown', error: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } }
+    }
+    await say('做一件事')
+    await say('重试')
+    expect(rig.chats.turns).toHaveLength(1)
+    expect(lastSaid()).toContain('可能没有完成')
+    await say('重试')
+    expect(lastSaid()).toContain('从头再做一遍')
+    await say('确认重试')
+    expect(rig.chats.turns).toHaveLength(2)
+  })
+
+  it('goes on waiting when asking again finds the turn still running', async () => {
+    rig.chats.nextSend = { outcome: 'unknown', code: 'NETWORK_ERROR', arrives: true }
+    const events = rig.chats.mute()
+    await say('做一件事')
+    await say('重试')
+    expect(lastSaid()).toBe('已收到，Codex 开始处理。')
+    // 之后它停了，可是停的那一下没有传到。
+    rig.chats.turn().stop()
+    events.resume()
+    await rig.clock.pass(5 * 60_000)
+    expect(lastSaid()).toContain('可能没有完成')
+  })
+
   it('treats a thrown error as unclear', async () => {
     rig.chats.port.send = async () => { throw new Error('socket hang up') }
     await say('做一件事')
@@ -314,22 +390,156 @@ describe('stopping', () => {
     expect(lastSaid()).toBe('当前没有手机上发起的任务。')
   })
 
-  it('stops a turn that was still being handed over', async () => {
+  /** 发送先压着，`release` 以后才真的交出去；`result` 是交回给手机遥控的那句。 */
+  function holdSending(result?: { readonly outcome: 'unknown' | 'not-sent' }) {
     const { send } = rig.chats.port
     let release: () => void = () => undefined
     rig.chats.port.send = async (input) => {
       await new Promise<void>((resolve) => { release = resolve })
-      return send(input)
+      if (!result) return send(input)
+      return { outcome: result.outcome, error: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } }
+    }
+    return {
+      release: async () => {
+        release()
+        await rig.clock.settle()
+      },
+    }
+  }
+  const sent = { lease: xiaoming, conversationId: 'conversation-1', clientRequestId: '', text: '做很久', permission: 'ask-every-write' } as const
+
+  it('stops a turn that was still being handed over, and says so only then', async () => {
+    const sending = holdSending()
+    await say('做很久')
+    await say('停止')
+    expect(lastSaid()).toBe('正在停止，停下后会告诉您。')
+    await say('停止')
+    expect(rig.feishu.said()).not.toContain('已停止。')
+    await sending.release()
+    expect(rig.chats.turns).toHaveLength(1)
+    expect(lastSaid()).toBe('已停止。')
+    expect(rig.feishu.said()).not.toContain('已收到，Codex 开始处理。')
+    await say('下一件')
+    await sending.release()
+    expect(rig.chats.turns).toHaveLength(2)
+  })
+
+  it('says it was never sent when stopping came first', async () => {
+    const sending = holdSending({ outcome: 'not-sent' })
+    await say('做很久')
+    await say('停止')
+    await sending.release()
+    expect(lastSaid()).toBe('已停止，这条消息没有发出去。')
+  })
+
+  it('does not call it stopped when the tool was not proven closed after the message was taken', async () => {
+    const sending = holdSending()
+    await say('做很久')
+    await say('停止')
+    rig.chats.stopping = 'left-open'
+    await sending.release()
+    expect(lastSaid()).toContain('没有确认停下')
+    expect(rig.feishu.said()).not.toContain('已停止。')
+    rig.chats.stopping = 'closed'
+    await say('停止')
+    expect(lastSaid()).toBe('已停止。')
+    await say('停止')
+    expect(lastSaid()).toBe('当前没有手机上发起的任务。')
+  })
+
+  it('stops a turn again that turns up after stopping an unclear one', async () => {
+    const { send } = rig.chats.port
+    let number = ''
+    let release: () => void = () => undefined
+    rig.chats.port.send = async ({ clientRequestId }) => {
+      number = clientRequestId
+      await new Promise<void>((resolve) => { release = resolve })
+      return { outcome: 'unknown', error: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } }
     }
     await say('做很久')
     await say('停止')
     release()
     await rig.clock.settle()
-    expect(rig.chats.stops.length).toBeGreaterThanOrEqual(2)
-    await say('下一件')
-    release()
+    expect(lastSaid()).toContain('不确定这条消息是否已送达')
+    expect(rig.feishu.said()).not.toContain('已停止。')
+    const before = rig.chats.stops.length
+    await send({ ...sent, clientRequestId: number })
     await rig.clock.settle()
-    expect(rig.chats.turns).toHaveLength(2)
+    expect(rig.chats.stops.length).toBeGreaterThan(before)
+    expect(lastSaid()).toBe('已停止。')
+    await say('下一件')
+    expect(lastSaid()).not.toContain('正在回答')
+  })
+
+  it('goes on managing a turn it could not stop: asks again, stops again, and keeps the hour', async () => {
+    await say('做很久')
+    rig.chats.turn().askApproval()
+    await rig.clock.settle()
+    rig.chats.stopping = 'refused'
+    await say('停止')
+    expect(lastSaid()).toContain('没有确认停下')
+    expect(rig.feishu.cards).toHaveLength(2)
+    expect(rig.feishu.cards[0].outcome).toBe('第 1 条已作废。')
+    rig.feishu.press(rig.feishu.cards[1], 'accept')
+    await rig.clock.settle()
+    expect(rig.chats.responses).toHaveLength(1)
+    await say('别的事')
+    expect(lastSaid()).toContain('正在回答')
+    const before = rig.chats.stops.length
+    await rig.clock.pass(60 * 60_000)
+    expect(rig.chats.stops.length).toBeGreaterThan(before)
+    rig.chats.stopping = 'closed'
+    await rig.clock.pass(5 * 60_000)
+    expect(lastSaid()).toContain('已经做了 1 小时')
+    await say('继续')
+    expect(rig.chats.sends).toHaveLength(2)
+  })
+
+  it('does not wait forever for a stop that never answers', async () => {
+    await say('做很久')
+    rig.chats.stopping = 'silent'
+    await say('停止')
+    await say('停止')
+    expect(lastSaid()).toBe('正在停止，停下后会告诉您。')
+    await rig.clock.pass(30_000)
+    expect(lastSaid()).toContain('没有确认停下')
+    rig.chats.turn().stop()
+    await rig.clock.settle()
+    expect(lastSaid()).toBe('已停止。')
+  })
+
+  it('asks the question again when the turn could not be stopped', async () => {
+    await say('做很久')
+    rig.chats.stopping = 'refused'
+    const stopped = say('停止')
+    rig.chats.turn().ask([{ id: 'q', question: '用哪个颜色？', multiSelect: false, options: [{ label: '红' }, { label: '蓝' }] }])
+    await stopped
+    expect(rig.feishu.said().some((text) => text.includes('用哪个颜色'))).toBe(true)
+    await say('2')
+    expect(rig.chats.answers).toEqual([{ answers: { q: ['蓝'] } }])
+  })
+
+  it('gives the answer instead of calling it stopped when it had just finished', async () => {
+    await say('做很久')
+    rig.chats.port.stop = async () => {
+      rig.chats.turn().complete('刚好做完')
+      return { ok: true, data: { stoppedTurnId: null, toolClosed: true } }
+    }
+    await say('停止')
+    expect(lastSaid()).toBe('刚好做完')
+  })
+
+  it('stops an unclear message that starts after the phone was switched off', async () => {
+    rig.chats.nextSend = { outcome: 'unknown', code: 'NETWORK_ERROR' }
+    await say('做很久')
+    const { clientRequestId } = rig.chats.sends[0]
+    await say('关闭遥控')
+    await rig.clock.pass(2000)
+    const before = rig.chats.stops.length
+    await rig.chats.port.send({ ...sent, clientRequestId })
+    await rig.clock.settle()
+    expect(rig.chats.stops.length).toBeGreaterThan(before)
+    expect(rig.remote.runningCount()).toBe(0)
   })
 })
 

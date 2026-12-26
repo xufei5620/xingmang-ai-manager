@@ -17,6 +17,10 @@ export interface QuestionDesk {
   takesAnswer(): boolean
   answer(text: string): Promise<void>
   show(): Promise<void>
+  /** 这一轮在停：先不问了，停着的时候来的也先记着。 */
+  hold(): void
+  /** 没停成，这一轮还在做：从第一题重新问。 */
+  restore(): void
   clear(): void
 }
 
@@ -65,6 +69,8 @@ export function createQuestionDesk(options: QuestionDeskOptions): QuestionDesk {
   let current: { readonly request: HostedQuestionRequest; readonly onPhone: boolean; index: number; shown: boolean; submitting: boolean } | null = null
   let answers: Record<string, readonly string[]> = {}
   let texts: Record<string, string> = {}
+  let held: HostedQuestionRequest | null = null
+  let isHeld = false
 
   async function show(): Promise<void> {
     const asked = current
@@ -77,14 +83,24 @@ export function createQuestionDesk(options: QuestionDeskOptions): QuestionDesk {
     if (await options.say(questionText(questions[asked.index], asked.index, questions.length))) asked.shown = true
   }
 
+  function open(request: HostedQuestionRequest): void {
+    if (isHeld) {
+      held = request
+      return
+    }
+    answers = {}
+    texts = {}
+    current = { request, onPhone: canAnswerOnPhone(request), index: 0, shown: false, submitting: false }
+    if (options.notifies()) void show()
+  }
+
   return {
-    open(request) {
-      answers = {}
-      texts = {}
-      current = { request, onPhone: canAnswerOnPhone(request), index: 0, shown: false, submitting: false }
-      if (options.notifies()) void show()
-    },
+    open,
     requestClosed(requestId) {
+      if (held?.requestId === requestId) {
+        held = null
+        return true
+      }
       if (current?.request.requestId !== requestId) return false
       if (!current.submitting) current = null
       return true
@@ -114,7 +130,20 @@ export function createQuestionDesk(options: QuestionDeskOptions): QuestionDesk {
       if (!result?.ok) await options.say(phoneMessages.answerNotApplied)
     },
     show,
+    hold() {
+      isHeld = true
+      // 答案正在交的不再问第二遍。
+      if (current && !current.submitting) held = current.request
+      current = null
+    },
+    restore() {
+      isHeld = false
+      const waiting = held
+      held = null
+      if (waiting) open(waiting)
+    },
     clear() {
+      held = null
       current = null
     },
   }

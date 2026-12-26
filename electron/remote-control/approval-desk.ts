@@ -2,7 +2,7 @@ import type { RemoteApprovalOutcome, RemoteChannelLogDetail, RemoteChannelLogLev
 import { describeApproval, type ApprovalView } from './approval-text'
 import type { ChannelLink, SetTimer } from './channel-link'
 import type { RemoteDecision } from './commands'
-import type { HostedApprovalRequest, HostedChatProviderId, HostedChatResult, HostedChatWriteTarget } from './hosted-chat-port'
+import type { HostedApprovalRequest, HostedApprovalTargets, HostedChatProviderId, HostedChatResult } from './hosted-chat-port'
 import {
   approvalAcceptedMessage, approvalAlreadyHandledMessage, approvalDeclinedMessage, approvalExpiredMessage, approvalExpiringMessage,
   approvalHandledElsewhereMessage, approvalOnlyDeclinableMessage, phoneMessages, unknownApprovalMessage,
@@ -35,7 +35,7 @@ interface Pending {
   readonly nonce: string
   readonly expiresAt: number
   readonly request: HostedApprovalRequest
-  readonly writeTargets: readonly HostedChatWriteTarget[] | null
+  readonly targets: HostedApprovalTargets
   approvalId: string | null
   view: ApprovalView | null
   /** 整段内容真的发到手机上了。没发到的，手机上回「同意」不算数。 */
@@ -50,7 +50,7 @@ interface Pending {
 
 /** 一轮里等客户点头的那几条：编号、发卡片、收回答、到点自动拒绝。只管手机发起的这一轮。 */
 export interface ApprovalDesk {
-  open(request: HostedApprovalRequest, writeTargets: readonly HostedChatWriteTarget[] | null): void
+  open(request: HostedApprovalRequest, targets: HostedApprovalTargets): void
   /** 对话服务说这条已经不在等了。不是我们答的就是在电脑上处理的。交回是不是这里管的。 */
   requestClosed(requestId: string): boolean
   /** 按钮点的带着 `nonce`，打字回的没有。 */
@@ -60,8 +60,10 @@ export interface ApprovalDesk {
   showAll(): Promise<void>
   /** 换了一部手机：旧卡片全部作废，重新编号发到新手机上。 */
   reissue(): void
-  /** 这一轮停了、换账号了：不再等，手机上的卡片变成作废。 */
+  /** 这一轮在停、换账号了：不再等，手机上的卡片变成作废。之后来的先记着，不拿去问客户。 */
   void(): Promise<void>
+  /** 没停成，这一轮还在做：作废的和之后来的重新编号，再问一遍。 */
+  restore(): void
 }
 
 type Ending = RemoteApprovalOutcome | 'elsewhere' | 'void'
@@ -70,6 +72,9 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
   const { link } = options
   const pending: Pending[] = []
   const handled = new Set<string>()
+  /** 停的时候作废的、停着的时候来的。真停下了就都不要了。 */
+  const withdrawn = new Map<string, Pick<Pending, 'request' | 'targets' | 'expiresAt'>>()
+  let isWithdrawn = false
 
   function remove(entry: Pending): void {
     entry.phase = 'closed'
@@ -86,8 +91,9 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
     options.onChanged()
   }
 
-  async function updateCard(card: Pending['card'], ending: Ending): Promise<void> {
-    if (!card) return
+  /** 交回卡片有没有真的改过来：改过来的，手机上不用再补一句。 */
+  async function updateCard(card: Pending['card'], ending: Ending): Promise<boolean> {
+    if (!card) return false
     if (ending !== 'elsewhere' && ending !== 'void') return link.updateApproval(card.handle, card.message, ending)
     // 审批卡只有同意、拒绝、超时三种样子，借进度卡把它换成一句话、去掉按钮：说成同意或拒绝都可能不对。
     const id = card.message.request.approvalId
@@ -97,9 +103,9 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
     })
   }
 
-  async function close(entry: Pending, ending: Ending): Promise<void> {
+  async function close(entry: Pending, ending: Ending): Promise<boolean> {
     remove(entry)
-    await updateCard(entry.card, ending)
+    return updateCard(entry.card, ending)
   }
 
   async function show(entry: Pending): Promise<void> {
@@ -132,7 +138,7 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
     entry.approvalId = approvalId
     entry.view = describeApproval({
       approval: entry.request.approval,
-      writeTargets: entry.writeTargets,
+      targets: entry.targets,
       approvalId,
       provider: options.provider,
       maxLength: link.maximumTextLength(),
@@ -157,8 +163,9 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
 
   async function settleElsewhere(entry: Pending): Promise<void> {
     const { approvalId, shown } = entry
-    await close(entry, 'elsewhere')
-    if (approvalId && shown) await link.say(approvalHandledElsewhereMessage(approvalId))
+    const isOnCard = await close(entry, 'elsewhere')
+    // 一句话里 AI 可能连着问几十次，卡片上已经写了的不再多发一条。
+    if (approvalId && shown && !isOnCard) await link.say(approvalHandledElsewhereMessage(approvalId))
   }
 
   async function expire(entry: Pending): Promise<void> {
@@ -177,9 +184,9 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
     void link.say(approvalExpiringMessage(entry.approvalId, entry.view?.allowable ?? false))
   }
 
-  function add(request: HostedApprovalRequest, writeTargets: readonly HostedChatWriteTarget[] | null, expiresAt: number): void {
+  function add(request: HostedApprovalRequest, targets: HostedApprovalTargets, expiresAt: number): void {
     const entry: Pending = {
-      requestId: request.requestId, nonce: options.createNonce(), expiresAt, request, writeTargets,
+      requestId: request.requestId, nonce: options.createNonce(), expiresAt, request, targets,
       approvalId: null, view: null, shown: false, showing: false, card: null, phase: 'open', goneMeanwhile: false, timers: [],
     }
     pending.push(entry)
@@ -192,8 +199,13 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
   }
 
   return {
-    open: (request, writeTargets) => add(request, writeTargets, options.now() + approvalLifetimeMs),
+    open(request, targets) {
+      const expiresAt = options.now() + approvalLifetimeMs
+      if (isWithdrawn) withdrawn.set(request.requestId, { request, targets, expiresAt })
+      else add(request, targets, expiresAt)
+    },
     requestClosed(requestId) {
+      if (withdrawn.delete(requestId)) return true
       const entry = pending.find((candidate) => candidate.requestId === requestId)
       if (!entry) return false
       if (entry.phase === 'answering') entry.goneMeanwhile = true
@@ -233,7 +245,9 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
         await link.say(phoneMessages.approvalNotApplied)
         return
       }
-      await close(entry, decision === 'accept' ? 'accepted' : 'declined')
+      const isOnCard = await close(entry, decision === 'accept' ? 'accepted' : 'declined')
+      // 点的是卡片上的按钮，卡片自己会变；打字回的要有一句回话。
+      if (fromCard && isOnCard) return
       await link.say(decision === 'accept' ? approvalAcceptedMessage(approvalId) : approvalDeclinedMessage(approvalId))
     },
     count: () => pending.length,
@@ -244,13 +258,24 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
       for (const entry of [...pending]) {
         if (entry.phase !== 'open') continue
         void close(entry, 'void')
-        add(entry.request, entry.writeTargets, entry.expiresAt)
+        add(entry.request, entry.targets, entry.expiresAt)
       }
     },
     async void() {
+      isWithdrawn = true
       const cards = pending.map(({ card }) => card)
-      for (const entry of [...pending]) remove(entry)
+      for (const entry of [...pending]) {
+        // 正在交回答的不再问第二遍。
+        if (entry.phase === 'open') withdrawn.set(entry.requestId, entry)
+        remove(entry)
+      }
       await Promise.all(cards.map((card) => updateCard(card, 'void')))
+    },
+    restore() {
+      isWithdrawn = false
+      const waiting = [...withdrawn.values()]
+      withdrawn.clear()
+      for (const { request, targets, expiresAt } of waiting) add(request, targets, expiresAt)
     },
   }
 }

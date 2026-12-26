@@ -331,7 +331,8 @@ export interface IpcRegistrationOptions {
   hiddenPaymentMethods?: () => Promise<readonly string[]>
   // 服务状态文件里关掉的功能（service-status.ts 的 featuresOff，remote-feature-gate.ts）：装工具、打开工具、
   // 视频剪辑写分镜和出片之前先问一声，关着就拦下，说一句「暂时停用了」。缺省 = 什么都不关。
-  remoteFeatures?: Pick<RemoteFeatureGate, 'assertOn'>
+  // 新界面的领域还要看关没关、跟着变（isOff、subscribe），main.ts 给的那一份都有。
+  remoteFeatures?: Pick<RemoteFeatureGate, 'assertOn'> & Partial<Pick<RemoteFeatureGate, 'isOff' | 'subscribe'>>
   // 装工具之前看一眼当前账号（install-account-gate.ts，yoyo 2026-12-13「不让装」）：没登录、余额为 $0 就拦下，
   // 说一句先登录、先充值。余额一时读不到照样放行。缺省 = 不看（测试、旧的组装）。
   installAccountCheck?: Pick<InstallAccountCheck, 'assertCanInstall'>

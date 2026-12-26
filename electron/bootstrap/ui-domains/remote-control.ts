@@ -1,5 +1,6 @@
 // 1.0 手机遥控的组装。凭据和绑定的人跟经典界面用同一个 <userData>/codex-remote，别的放 <userData>/remote-control。
-// 还没登记到同目录的 registry.ts：要等对话服务的内部入口合进来，见 RemoteControlRuntimeParts。
+// 还没登记到同目录的 registry.ts。登记以前要做的几件写在 docs/1.0/18-remote-control-wiring.md，
+// 其中 main.ts 那几行没有的话，经典界面那一套会跟这一套同时连着。
 import { randomInt } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,45 +14,43 @@ import { CodexRemoteStore } from '../../codex-remote-store'
 import { buildWeixinBotAgent } from '../../codex-remote-weixin-api'
 import { createWeixinLoginController } from '../../codex-remote-weixin-login'
 import { createChannelVault } from '../../remote-control/channel-vault'
-import type { HostedChatPort } from '../../remote-control/hosted-chat-port'
 import { phoneMessages } from '../../remote-control/messages'
+import type { PhoneChats } from '../../remote-control/phone-desk'
 import { createRemoteControl, type RemoteControl } from '../../remote-control/service'
-import { createRemoteControlStateStore, type PhoneConversation } from '../../remote-control/state-store'
+import { createRemoteControlStateStore } from '../../remote-control/state-store'
 import { sharedRemoteSystemLock, type RemoteSystemLock } from '../../remote-control/system-lock'
-import type { RemoteFeatureGate } from '../../remote-feature-gate'
 import { codexRemoteOffMessage } from '../../remote-features'
-import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { RemoteControlDomainService } from '../../ui-bridge/core/remote-control-contract'
-import { resolveCodexRemoteAvailability, type CodexRemoteWindowsExecution } from '../codex-remote'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
-/** 公用环境里还没有的几样，由登记的地方补上。 */
-export interface RemoteControlRuntimeParts {
-  /** 对话服务给手机遥控的那一个入口（来源 `remote`），跟首页对话是同一个实例。 */
-  readonly chats: HostedChatPort
-  /** 启动时那次权限探测的结论，跟经典界面的手机遥控用同一份。 */
-  readonly windowsExecution: CodexRemoteWindowsExecution
-  readonly features: Pick<RemoteFeatureGate, 'isOff' | 'subscribe'>
-  /** 电脑上最近的对话。不给时手机上只列在手机上开过的。 */
-  readonly listComputerConversations?: (lease: UiAccountLease) => Promise<readonly PhoneConversation[]>
+/** `hostedChats` 是对话服务的内部入口，还没合进公用环境；合进来以后这里只写 `UiDomainEnvironment`。 */
+export type RemoteControlEnvironment = UiDomainEnvironment & {
+  readonly hostedChats: () => { port(origin: 'remote'): PhoneChats } | null
 }
+
+const elevationUnknownMessage = '无法确认星芒是否以管理员身份运行，为保障安全，此时无法开启遥控。请重新打开星芒后重试。'
 
 function setTimer(callback: () => void, delayMs: number): () => void {
   const timer = setTimeout(callback, delayMs)
   return () => clearTimeout(timer)
 }
 
-/** 经典界面那一套不认得这把锁，直接看它有没有渠道开着。 */
+/** 经典界面那一套开着时不拿这把锁，直接看它有没有渠道开着；它打开以前会来看这把锁（见 ../codex-remote.ts）。 */
 function lockAgainstClassic(classicIsOpen: () => boolean): RemoteSystemLock {
   return {
-    acquire: (system) => !classicIsOpen() && sharedRemoteSystemLock.acquire(system),
+    acquire: (system, turnOff) => !classicIsOpen() && sharedRemoteSystemLock.acquire(system, turnOff),
     release: (system) => sharedRemoteSystemLock.release(system),
     holder: () => (classicIsOpen() ? 'classic' : sharedRemoteSystemLock.holder()),
+    turnOff: () => sharedRemoteSystemLock.turnOff(),
+    subscribe: (listener) => sharedRemoteSystemLock.subscribe(listener),
   }
 }
 
-export function createRemoteControlRuntime(environment: UiDomainEnvironment, parts: RemoteControlRuntimeParts): UiDomainRuntime<RemoteControlDomainService> {
-  const { userDataDirectory, platform, runtimeLog, sessionFetch } = environment
+export function createRemoteControlRuntime(environment: RemoteControlEnvironment): UiDomainRuntime<RemoteControlDomainService> | null {
+  const chats = environment.hostedChats()?.port('remote')
+  if (!chats) return null
+  const { userDataDirectory, platform, runtimeLog, sessionFetch, hostOptions } = environment
+  const { codexRemote: classic, remoteFeatures } = hostOptions
   let sleepBlocker: number | null = null
   let transitioning = false
   let disposed = false
@@ -79,9 +78,9 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment, par
   const remote: RemoteControl = createRemoteControl({
     vault: createChannelVault(() => new CodexRemoteStore(path.join(userDataDirectory, 'codex-remote'), safeStorage, platform)),
     state: createRemoteControlStateStore(path.join(userDataDirectory, 'remote-control')),
-    chats: parts.chats,
+    chats,
     limiter: sharedUnattendedRateLimiter,
-    lock: lockAgainstClassic(() => environment.hostOptions.codexRemote?.hasEnabledChannel() ?? false),
+    lock: lockAgainstClassic(() => classic?.hasEnabledChannel() ?? false),
     createAdapter: createRemoteChannelAdapter,
     createWeixinLogin: (dependencies) => createWeixinLoginController({
       ...dependencies,
@@ -98,10 +97,10 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment, par
       await shell.openExternal(feishuDeveloperConsoleUrl)
       return true
     },
-    unavailableReason: () => resolveCodexRemoteAvailability(platform, parts.windowsExecution)
-      ?? (parts.features.isOff('remote-control') ? codexRemoteOffMessage : null),
+    // 是不是管理员身份跟经典界面那一套用同一个结论；问不到就当说不清，不开。
+    unavailableReason: () => (classic ? classic.elevationReason() : elevationUnknownMessage)
+      ?? (remoteFeatures?.isOff?.('remote-control') ? codexRemoteOffMessage : null),
     keepAwake,
-    ...(parts.listComputerConversations ? { listComputerConversations: parts.listComputerConversations } : {}),
     fetch: sessionFetch,
     appVersion: app.getVersion(),
     homeDirectory: os.homedir(),
@@ -118,7 +117,7 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment, par
     remote.follow(environment.captureAccount()?.lease ?? null).catch(noteFailure('follow-account'))
   }
 
-  const unsubscribeFeatures = parts.features.subscribe(() => {
+  const unsubscribeFeatures = remoteFeatures?.subscribe?.(() => {
     remote.availabilityChanged().catch(noteFailure('availability'))
   })
   void environment.accountSessionReady.then(followAccount, followAccount)
@@ -139,11 +138,11 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment, par
     },
     resumed: () => remote.woke(),
     activeWork: () => [{ label: '手机遥控任务', count: remote.runningCount(), mayCost: true }],
-    prepareToQuit: () => remote.leave(phoneMessages.quitting),
+    prepareToQuit: () => remote.quit(),
     dispose() {
       if (disposed) return
       disposed = true
-      unsubscribeFeatures()
+      unsubscribeFeatures?.()
       keepAwake(false)
       remote.dispose().catch(noteFailure('dispose'))
     },

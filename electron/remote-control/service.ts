@@ -13,9 +13,8 @@ import type {
 } from '../ui-bridge/core/remote-control-contract'
 import { createChannelLink, type ChannelLink, type SetTimer } from './channel-link'
 import type { ChannelVault } from './channel-vault'
-import type { HostedChatPort } from './hosted-chat-port'
 import { phoneMessages } from './messages'
-import { createPhoneDesk, type AccountBook, type PhoneDesk } from './phone-desk'
+import { createPhoneDesk, type AccountBook, type PhoneChats, type PhoneDesk } from './phone-desk'
 import { toPhoneText, type PhoneTextOptions } from './phone-text'
 import {
   emptyAccountState, RemoteStateError, stateUnreadableMessage, type AccountState, type PhoneConversation, type RemoteControlState, type RemoteControlStateStore,
@@ -26,7 +25,7 @@ import { createWeixinScan, type WeixinScan } from './weixin-scan'
 export interface RemoteControlOptions {
   readonly vault: ChannelVault
   readonly state: RemoteControlStateStore
-  readonly chats: HostedChatPort
+  readonly chats: PhoneChats
   readonly limiter: UnattendedRateLimiter
   readonly lock: RemoteSystemLock
   createAdapter(channel: RemoteChannelId, dependencies: RemoteChannelDependencies): RemoteChannelAdapter
@@ -58,6 +57,8 @@ export interface RemoteControl {
   renew(lease: UiAccountLease | null): void
   /** 要换账号、要退出登录了：先停收发，卡片作废，再停对话。 */
   leave(farewell?: string): Promise<void>
+  /** 要退出软件了：跟 `leave` 一样停下，另外等手机上那句道别发完（最多 1.5 秒）。 */
+  quit(): Promise<void>
   /** 电脑从睡眠醒来。 */
   woke(): void
   /** 能不能开变了（例如远程关掉了这个功能）。不能开时当场停下。 */
@@ -142,6 +143,7 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
       onChanged: publish,
       onMessage: (message) => account?.desk.receive(channel, message),
       onRebound: () => account?.desk.phoneChanged(channel),
+      onBound: () => notePerson(channel),
     })
   }
 
@@ -149,7 +151,13 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
 
   function isMine(channel: RemoteChannelId): boolean {
     const owner = owners[channel]
-    return owner === undefined || owner === account?.key
+    return owner === undefined || owner.account === account?.key
+  }
+
+  /** 记着的那个人就是现在绑着的人。在别处换绑过的，不算这个账号点过头。 */
+  function isSamePerson(channel: RemoteChannelId): boolean {
+    const person = owners[channel]?.person ?? null
+    return person !== null && person === links[channel].boundUserId()
   }
 
   function viewChannel(channel: RemoteChannelId): RemoteControlChannelSnapshot {
@@ -231,7 +239,7 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
       textOptions,
       toPhoneText: (text) => toPhoneText(text, textOptions()),
       now, setTimer, log,
-      onCloseRequested: () => void closeFromPhone(),
+      onCloseRequested: () => void closeAll(phoneMessages.closedOnPhone).catch(() => log('warn', 'remote.stop-failed')),
       onChanged: publish,
     })
     const created: Account = { key, lease, state, desk }
@@ -265,22 +273,28 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     interrupted = null
     for (const channel of remoteChannelIds) {
       const link = links[channel]
-      // 只替他打开自己绑过人的：以前在经典界面绑的没记是谁的，要他在电脑上点一次。
-      const isBoundToMe = owners[channel] === entered.key && link.hasCredential() && link.boundUserId() !== null
-      if (!isBoundToMe || !(entered.state.preferences.autoStart || resumed.includes(channel))) continue
-      if (options.unavailableReason() !== null || !lock.acquire('current')) continue
-      await link.open(() => mine === epoch)
+      const isResumed = resumed.includes(channel)
+      // 只替他打开自己绑过、绑的还是那个人的：在经典界面绑的、换过人的，要他在电脑上点一次。
+      const isBoundToMe = owners[channel]?.account === entered.key && link.hasCredential() && isSamePerson(channel)
+      if (!isBoundToMe || !(entered.state.preferences.autoStart || isResumed)) continue
+      if (options.unavailableReason() !== null || !acquireLock()) continue
+      // 刚才跟手机说过「遥控已关闭」，自己又接回来的也要说一句。
+      await link.open(() => mine === epoch, isResumed ? phoneMessages.opened : undefined)
       if (mine !== epoch) return
     }
     releaseWhenClosed()
     publish()
   }
 
+  function acquireLock(): boolean {
+    return lock.acquire('current', closeFromComputer)
+  }
+
   function releaseWhenClosed(): void {
     if (remoteChannelIds.every((channel) => !links[channel].isOpen())) lock.release('current')
   }
 
-  function leave(farewell: string | undefined): Promise<void> {
+  function leave(farewell: string | undefined, isQuitting = false): Promise<void> {
     epoch += 1
     entering = null
     unreadable = false
@@ -292,14 +306,16 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     // 先停收：从这一刻起手机上说什么都不算。
     for (const channel of remoteChannelIds) links[channel].stopReceiving()
     const stopped = left.desk.dispose()
+    const settled = stopped.catch(() => log('warn', 'remote.stop-failed'))
     leaving = (async () => {
-      await stopped.catch(() => log('warn', 'remote.stop-failed'))
-      await Promise.all(remoteChannelIds.map((channel) => links[channel].close(farewell)))
+      // 退出只留 2 秒：停对话和道别一起做，先后做就来不及。
+      if (!isQuitting) await settled
+      await Promise.all([settled, ...remoteChannelIds.map((channel) => links[channel].close(farewell))])
       releaseWhenClosed()
       options.keepAwake(false)
     })()
-    // 停对话要等着，道别不用让换账号等。
-    return stopped.catch(() => undefined)
+    // 停对话要等着，道别不用让换账号等；退出时进程一没就发不出去了，要等。
+    return isQuitting ? leaving : settled
   }
 
   // ---- 界面和手机上的操作 ----
@@ -371,11 +387,27 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     mine.state = next.accounts[mine.key]
   }
 
+  async function recordOwner(mine: Account, channel: RemoteChannelId, person: string | null): Promise<void> {
+    const known = owners[channel]
+    if (known?.account === mine.key && known.person === person) return
+    await changeState(mine, (state) => { state.owners[channel] = { account: mine.key, person } })
+  }
+
+  /** 配对成了：记下是谁。没记成的，下次不替他自动打开，在电脑上点一次就好。 */
+  function notePerson(channel: RemoteChannelId): void {
+    const mine = account
+    if (!mine) return
+    enqueue(async () => {
+      const person = links[channel].boundUserId()
+      if (account === mine && isMine(channel) && person !== null) await recordOwner(mine, channel, person)
+    }).catch(() => log('warn', 'remote.owner-not-saved', { channel }))
+  }
+
   async function openChannel(mine: Account, channel: RemoteChannelId): Promise<void> {
     requireAvailable()
-    if (!lock.acquire('current')) refuse('UNAVAILABLE', classicMessage)
+    if (!acquireLock()) refuse('UNAVAILABLE', classicMessage)
     try {
-      if (owners[channel] !== mine.key) await changeState(mine, (state) => { state.owners[channel] = mine.key })
+      await recordOwner(mine, channel, links[channel].boundUserId())
       await links[channel].open(() => account === mine)
     } finally {
       releaseWhenClosed()
@@ -389,14 +421,18 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     releaseWhenClosed()
   }
 
-  async function closeFromPhone(): Promise<void> {
+  async function closeAll(farewell: string): Promise<void> {
     const mine = account
     if (!mine) return
     for (const channel of remoteChannelIds) links[channel].stopReceiving()
     await enqueue(async () => {
       if (account !== mine) return
-      await Promise.all(remoteChannelIds.map((channel) => closeChannel(mine, channel, phoneMessages.closedOnPhone)))
+      await Promise.all(remoteChannelIds.map((channel) => closeChannel(mine, channel, farewell)))
     })
+  }
+
+  function closeFromComputer(): Promise<void> {
+    return closeAll(phoneMessages.closedOnComputer)
   }
 
   function requireOwn(channel: RemoteChannelId): void {
@@ -412,8 +448,9 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     const before = await vault.read(channel)
     const loggedIn = (await vault.readCredential(channel)) !== null
     check(mine)
-    const isSameLogin = loggedIn && owners[channel] === mine.key && before.accountLabel === label
-    const keepsPerson = verifiedUserId === null ? isSameLogin : before.boundPeer?.userId === verifiedUserId && owners[channel] === mine.key
+    const wasMine = owners[channel]?.account === mine.key
+    const isSameLogin = loggedIn && wasMine && before.accountLabel === label
+    const keepsPerson = verifiedUserId === null ? isSameLogin : wasMine && before.boundPeer?.userId === verifiedUserId
     await closeChannel(mine, channel)
     check(mine)
     await vault.update(channel, (record) => {
@@ -421,7 +458,7 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
       if (!keepsPerson) record.boundPeer = null
       record.accountLabel = label
     })
-    await changeState(mine, (state) => { state.owners[channel] = mine.key })
+    await recordOwner(mine, channel, keepsPerson ? before.boundPeer?.userId ?? null : null)
     await vault.writeCredential(channel, value)
     await link.load()
     await readSecrets(channel)
@@ -604,18 +641,14 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
       return enqueue(() => (mine === epoch ? enter(lease, mine) : Promise.resolve()))
     },
     leave: (farewell = phoneMessages.accountChanged) => leave(farewell),
+    quit: () => leave(phoneMessages.quitting, true),
     woke() {
       for (const channel of remoteChannelIds) links[channel].ignoreEarlierMessages()
     },
     async availabilityChanged() {
-      const mine = account
-      if (options.unavailableReason() !== null && mine) {
+      if (options.unavailableReason() !== null) {
         scan.cancel()
-        for (const channel of remoteChannelIds) links[channel].stopReceiving()
-        await enqueue(async () => {
-          if (account !== mine) return
-          for (const channel of remoteChannelIds) await closeChannel(mine, channel, phoneMessages.closedOnComputer)
-        })
+        await closeFromComputer()
       }
       publish()
     },
@@ -623,11 +656,10 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     runningCount: () => account?.desk.runningCount() ?? 0,
     async dispose() {
       if (disposed) return leaving
-      const stopped = leave(phoneMessages.quitting)
+      const left = leave(phoneMessages.quitting, true)
       disposed = true
       listeners.clear()
-      await stopped
-      await leaving
+      await left
     },
   }
 }

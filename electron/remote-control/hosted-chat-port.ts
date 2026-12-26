@@ -1,13 +1,45 @@
+import type {
+  ChatContextUsage, ChatErrorCode, ChatInteractiveRequest, ChatMessageRecord, ChatPermissionMode,
+  ChatPermissionPromptRequest, ChatProviderCatalogSnapshot, ChatProviderOptionsSnapshot, ChatQuestionPromptRequest, ChatTurnStopReason,
+} from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 
-// 对话服务的内部入口还没合进来，这里先照它的接口抄一份最小的，只有类型。
-// 合进来以后删掉这个文件，改成 import '../native-chat/internal/types'；这里没有多写它没有的东西。
+// 对话服务的内部入口（electron/native-chat/internal/types.ts）还没合进来，下面照它原样抄了一份，只有类型。
+// 合进来以后把抄的整段换成一行：export type * from '../native-chat/internal/types'，末尾那几个简称留着。
 
+/**
+ * The entrance for features of the main process that hold conversations of
+ * their own: teamwork, group chats, scheduled tasks and remote control. They
+ * never start a tool or see a key. Nothing here may be handed to a renderer:
+ * `writeTargets` carries full paths.
+ *
+ * Conversations of scheduled tasks and remote control are ordinary ones and
+ * show up in the list on the home page. Teamwork and group chats keep theirs
+ * in a separate index and never show up there.
+ */
+export type HostedChatOrigin = 'remote' | 'automation' | 'teamwork' | 'group'
 export type HostedChatProviderId = 'dsh' | 'codex' | 'claude'
-export type HostedChatPermission = 'ask-every-write'
-export type HostedChatError = UiDomainError<string>
-export type HostedChatResult<T> = UiResult<T, string>
 
+/**
+ * `ask-every-write` asks before every single write and before every command
+ * that could do more than read. It exists because the `ask` of Codex writes
+ * inside the project without asking. The other two providers already behave
+ * that way under `ask`. With Codex, a command that only reads runs without a
+ * question on Linux and macOS, where nothing else gets through; on Windows
+ * every command is asked for, also one that only reads. The customer's
+ * connectors and hooks are left out for the turn, and no command can be given
+ * further input once it runs.
+ */
+export type HostedChatPermission = 'ask-every-write' | ChatPermissionMode
+
+export type HostedChatError = UiDomainError<ChatErrorCode>
+export type HostedChatResult<T> = UiResult<T, ChatErrorCode>
+
+/**
+ * The account a task belongs to, on every call. Read it when the task is
+ * created or resumed, never right before the call: a lease that no longer is
+ * the one signed in is refused, and nothing is sent.
+ */
 interface Owned {
   readonly lease: UiAccountLease
 }
@@ -18,124 +50,182 @@ interface OwnedConversation extends Owned {
 
 export interface HostedChatOpenInput extends Owned {
   readonly providerId: HostedChatProviderId
+  /** Full path of an existing folder on this computer. `null` uses the default workspace of the home page. */
   readonly projectPath: string | null
   readonly title?: string
   readonly permission: HostedChatPermission
+  readonly modelId?: string
+  readonly reasoningEffort?: string | null
 }
 
+export interface HostedChatResumeInput extends OwnedConversation {
+  /** Must be the folder the conversation was opened with, or `null` for the default workspace. */
+  readonly projectPath: string | null
+}
+
+/** PNG, JPEG or WebP, told by its content. At most 8 per message and 2 MB each. */
 export interface HostedChatImage {
   readonly bytes: Uint8Array
 }
 
 export interface HostedChatSendInput extends OwnedConversation {
+  /**
+   * Letters, digits and hyphens, at most 64. Save it before calling. The same
+   * number with the same content never starts a second turn.
+   */
   readonly clientRequestId: string
   readonly text: string
+  /** For this turn only. It is not written back to the settings of the conversation. */
   readonly permission: HostedChatPermission
   readonly images?: readonly HostedChatImage[]
 }
 
+/**
+ * `not-sent`: certainly nothing has left. `unknown`: it may have arrived and
+ * been charged, so never send it again on your own; let the customer decide.
+ */
 export type HostedChatSendResult =
   | { readonly outcome: 'accepted'; readonly turnId: string }
   | { readonly outcome: 'not-sent' | 'unknown'; readonly error: HostedChatError }
 
 export interface HostedChatStopResult {
   readonly stoppedTurnId: string | null
+  /**
+   * Without `true` the tool may still be writing. With it, the tool and what it
+   * runs are gone, except on Windows for a program that an allowed command has
+   * left behind before it ended. So look at the files again before relying on them.
+   */
   readonly toolClosed: boolean
 }
 
+export interface HostedChatApprovalInput extends OwnedConversation {
+  readonly requestId: string
+  readonly decision: 'allow-once' | 'deny'
+  /** Told to the AI together with a denial, at most 2000 characters. */
+  readonly reason?: string
+}
+
+export interface HostedChatAnswerInput extends OwnedConversation {
+  readonly requestId: string
+  readonly answers: Readonly<Record<string, readonly string[]>>
+  readonly freeTextAnswers?: Readonly<Record<string, string>>
+  readonly unanswered?: boolean
+}
+
 export type HostedChatLatestAnswer =
+  /** `turnId` is null when the answer was read from the tool's own record after a restart. */
   | { readonly status: 'found'; readonly text: string; readonly turnId: string | null }
-  | { readonly status: 'none' | 'unreadable' }
+  | { readonly status: 'none' }
+  /** The record exists but cannot be read. Do not treat this as an empty answer. */
+  | { readonly status: 'unreadable' }
 
-export interface HostedApprovalFile {
-  readonly displayName: string
-  readonly outsideProjectFolder: boolean
-}
-
-export interface HostedApprovalDetails {
-  readonly kind:
-    | 'command' | 'edit-file' | 'delete-file' | 'ambiguous-delete' | 'network' | 'external-folder' | 'connector' | 'other'
-  readonly aiPurpose?: string
-  readonly command?: string
-  readonly files: readonly HostedApprovalFile[]
-  readonly folderName?: string
-  readonly networkHost?: string
-  readonly trashDisposition: 'trash' | 'permanent' | 'unknown'
-  readonly showCommandReasons: ReadonlyArray<{ readonly code: string; readonly commandCount?: number }>
-  readonly complete: boolean
-}
-
-export interface HostedApprovalRequest {
-  readonly requestId: string
-  readonly approval: HostedApprovalDetails
-}
-
-export interface HostedQuestion {
-  readonly id: string
-  readonly question: string
-  readonly multiSelect: boolean
-  readonly options: ReadonlyArray<{ readonly label: string; readonly description?: string }>
-  readonly allowFreeText?: boolean
-  readonly secretInput?: boolean
-}
-
-export interface HostedQuestionRequest {
-  readonly requestId: string
-  readonly questions: readonly HostedQuestion[]
-}
-
+/**
+ * Exactly one file that a request wants to write. A request for anything else
+ * (commands, deletions, renames) or with details that are cut short or cannot
+ * be confirmed has no targets at all, and can only be denied or asked about.
+ */
 export interface HostedChatWriteTarget {
   readonly absolutePath: string
   readonly change: 'create' | 'modify'
 }
 
-export type HostedStopReason =
-  | 'user-stopped' | 'network-disconnected' | 'tool-exited' | 'app-restarted' | 'insufficient-balance' | 'context-full'
+/**
+ * Every file that a request touches, deletions and renames included. Such a
+ * request can still only be denied: this is for naming the files, or for doing
+ * the same thing yourself after the customer has agreed.
+ */
+export type HostedChatFileChange = HostedChatWriteTarget
+  | { readonly absolutePath: string; readonly change: 'delete' }
+  | { readonly absolutePath: string; readonly change: 'move'; readonly movedTo: string }
 
-interface TurnScope {
+interface EventScope {
+  readonly origin: HostedChatOrigin
+  readonly sessionRevision: number
   readonly conversationId: string
+}
+
+interface TurnScope extends EventScope {
   readonly turnId: string
-  /** `send` 时给的编号。事件可能比 `send` 的回应先到。 */
+  /** The number given to `send`. Events can arrive before `send` returns. */
   readonly clientRequestId: string
 }
 
+/**
+ * A port hears only of the turns that it has sent itself. Every turn that has
+ * started ends with exactly one of `completed`, `stopped` and `failed`, once
+ * its tool has been closed. `toolClosed: false` means that it could not be
+ * proven gone and may still be writing.
+ */
 export type HostedChatEvent =
-  | (TurnScope & { readonly type: 'turn-started' | 'text' | 'reasoning' | 'step' })
+  | (TurnScope & { readonly type: 'turn-started' })
+  | (TurnScope & { readonly type: 'text' | 'reasoning'; readonly messageId: string; readonly delta: string })
+  /** `requestId` while this step waits for the answer to that request. */
+  | (TurnScope & { readonly type: 'step'; readonly message: ChatMessageRecord; readonly requestId?: string })
   | (TurnScope & {
       readonly type: 'approval-opened'
-      readonly request: HostedApprovalRequest
+      /** `approval.complete === false` means the content is incomplete: only a denial is accepted. */
+      readonly request: ChatPermissionPromptRequest
       readonly writeTargets: readonly HostedChatWriteTarget[] | null
+      /** `null` if it touches no files, or not all of them are certain. Commands never have any. */
+      readonly fileChanges: readonly HostedChatFileChange[] | null
     })
-  | (TurnScope & { readonly type: 'question-opened'; readonly request: HostedQuestionRequest })
+  | (TurnScope & { readonly type: 'question-opened'; readonly request: ChatQuestionPromptRequest })
   | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string })
-  | (TurnScope & { readonly type: 'completed'; readonly toolClosed: boolean; readonly answer: string })
-  | (TurnScope & { readonly type: 'stopped'; readonly toolClosed: boolean; readonly reason: HostedStopReason | null; readonly hasProgress: boolean })
-  | (TurnScope & { readonly type: 'failed'; readonly toolClosed: boolean; readonly error: HostedChatError; readonly reason: HostedStopReason | null; readonly hasProgress: boolean })
-  | { readonly type: 'account-reset'; readonly lease: UiAccountLease | null }
-
-export interface HostedProviderEntry {
-  readonly id: string
-  readonly displayName: string
-  readonly availability: string
-  readonly unavailableReason?: string
-}
+  | (TurnScope & { readonly type: 'completed'; readonly toolClosed: boolean; readonly answer: string; readonly contextUsage: ChatContextUsage })
+  | (TurnScope & { readonly type: 'stopped'; readonly toolClosed: boolean; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
+  | (TurnScope & { readonly type: 'failed'; readonly toolClosed: boolean; readonly error: HostedChatError; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
+  /** All turns are stopped and earlier leases are refused from here on. */
+  | { readonly type: 'account-reset'; readonly origin: HostedChatOrigin; readonly lease: UiAccountLease | null }
 
 export interface HostedChatPort {
-  listProviders(input: Owned): Promise<HostedChatResult<{ readonly providers: readonly HostedProviderEntry[] }>>
+  readonly origin: HostedChatOrigin
+  listProviders(input: Owned): Promise<HostedChatResult<ChatProviderCatalogSnapshot>>
+  getProviderOptions(input: Owned & { readonly providerId: HostedChatProviderId; readonly modelId?: string }): Promise<HostedChatResult<ChatProviderOptionsSnapshot>>
+  /** Starts no tool and sends nothing. */
   open(input: HostedChatOpenInput): Promise<HostedChatResult<{ readonly conversationId: string }>>
-  resume(input: OwnedConversation & { readonly projectPath: string | null }): Promise<HostedChatResult<{ readonly conversationId: string }>>
+  /** Needed once per conversation after the app has been restarted. Sends nothing. */
+  resume(input: HostedChatResumeInput): Promise<HostedChatResult<{
+    readonly conversationId: string
+    /** What the last turn left behind if it did not finish. */
+    readonly lastStopReason: ChatTurnStopReason | null
+    readonly lastStopHasProgress: boolean
+  }>>
+  /** Resolves once the tool has taken the message, not when the answer is complete. Never repeats a message itself. */
   send(input: HostedChatSendInput): Promise<HostedChatSendResult>
+  /** Resolves when the tool is gone. Also succeeds when nothing was running. */
   stop(input: OwnedConversation): Promise<HostedChatResult<HostedChatStopResult>>
-  respondApproval(input: OwnedConversation & {
-    readonly requestId: string
-    readonly decision: 'allow-once' | 'deny'
-    readonly reason?: string
-  }): Promise<HostedChatResult<{ readonly requestId: string }>>
-  respondQuestion(input: OwnedConversation & {
-    readonly requestId: string
-    readonly answers: Readonly<Record<string, readonly string[]>>
-    readonly freeTextAnswers?: Readonly<Record<string, string>>
-  }): Promise<HostedChatResult<{ readonly requestId: string }>>
+  getPendingRequest(input: OwnedConversation): Promise<HostedChatResult<ChatInteractiveRequest | null>>
+  respondApproval(input: HostedChatApprovalInput): Promise<HostedChatResult<{ readonly requestId: string }>>
+  respondQuestion(input: HostedChatAnswerInput): Promise<HostedChatResult<{ readonly requestId: string }>>
+  /** Of the last turn only: `none` if it has failed or was stopped, even if one before it had an answer. */
   readLatestAnswer(input: OwnedConversation): Promise<HostedChatResult<HostedChatLatestAnswer>>
+  /** Stops a running turn and lets go of the conversation. Records stay; `resume` brings it back. */
+  close(input: OwnedConversation): Promise<HostedChatResult<HostedChatStopResult>>
+  /** Turns of this origin that are still running. */
+  getActiveTurnCount(): number
   subscribe(listener: (event: HostedChatEvent) => void): () => void
 }
+
+/** Kept by the composition root. Each feature is given only the port of its own origin. */
+export interface HostedChats {
+  port(origin: HostedChatOrigin): HostedChatPort
+  /** Everything that runs, the home page included, for the reminder before quitting or changing the account. */
+  getActiveTurnCount(): number
+  quiesce(): Promise<void>
+  /**
+   * Pass what `accountSwitched` of the home page's service returned: nobody may
+   * hear of the new account before its half is ready as well.
+   */
+  accountSwitched(homeSwitched: Promise<void>): Promise<void>
+  toolsChanged(): void
+  dispose(): Promise<void>
+}
+
+// ---- 手机遥控里用的简称 ----
+
+export type HostedApprovalRequest = ChatPermissionPromptRequest
+export type HostedApprovalDetails = ChatPermissionPromptRequest['approval']
+export type HostedQuestionRequest = ChatQuestionPromptRequest
+export type HostedQuestion = ChatQuestionPromptRequest['questions'][number]
+/** 一条要客户点头的，真正要写哪几个文件、一共动到哪几个。 */
+export type HostedApprovalTargets = Pick<Extract<HostedChatEvent, { readonly type: 'approval-opened' }>, 'writeTargets' | 'fileChanges'>

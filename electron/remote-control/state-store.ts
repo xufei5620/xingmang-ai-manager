@@ -46,10 +46,17 @@ export interface AccountState {
   sends: SendRecord[]
 }
 
+export interface ChannelOwner {
+  /** `站点:用户编号`。 */
+  readonly account: string
+  /** 在电脑上点开时绑着的那个人在平台上的编号；还没配对是 null。换成了别人就不替他自动打开。 */
+  readonly person: string | null
+}
+
 export interface RemoteControlState {
   version: 1
-  /** 每个渠道的绑定属于哪个账号（`站点:用户编号`）。以前绑的没有记，谁先在电脑上打开算谁的。 */
-  owners: Partial<Record<RemoteChannelId, string>>
+  /** 每个渠道的绑定属于哪个账号、绑的是谁。以前绑的没有记，谁先在电脑上打开算谁的。 */
+  owners: Partial<Record<RemoteChannelId, ChannelOwner>>
   accounts: Record<string, AccountState>
 }
 
@@ -71,6 +78,12 @@ function isBoundedString(value: unknown, maximum: number): value is string {
 
 function isAccountKey(value: unknown): value is string {
   return typeof value === 'string' && /^(?:xm|api):[1-9]\d{0,15}$/.test(value)
+}
+
+function parseOwner(value: unknown): ChannelOwner | null {
+  if (!isRecord(value)) return null
+  const { account, person } = value
+  return isAccountKey(account) && (person === null || isBoundedString(person, 256)) ? { account, person } : null
 }
 
 function isTime(value: unknown): value is number {
@@ -130,8 +143,9 @@ function parseAccount(value: unknown): AccountState | null {
 export function parseRemoteControlState(value: unknown): RemoteControlState | null {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.owners) || !isRecord(value.accounts)) return null
   const state = emptyState()
-  for (const [channel, owner] of Object.entries(value.owners)) {
-    if (!isRemoteChannelId(channel) || !isAccountKey(owner)) return null
+  for (const [channel, raw] of Object.entries(value.owners)) {
+    const owner = parseOwner(raw)
+    if (!isRemoteChannelId(channel) || !owner) return null
     state.owners[channel] = owner
   }
   for (const [key, raw] of Object.entries(value.accounts)) {
@@ -145,7 +159,7 @@ export function parseRemoteControlState(value: unknown): RemoteControlState | nu
 /** 用过很多账号时只留最近的几个；正在改的那个和还绑着渠道的一定留着。 */
 function trimAccounts(state: RemoteControlState, keep: string): void {
   const keys = Object.keys(state.accounts)
-  const owners = new Set(Object.values(state.owners))
+  const owners = new Set(Object.values(state.owners).map(({ account }) => account))
   const lastUsed = (key: string) => Math.max(0, ...state.accounts[key].sends.map(({ at }) => at), ...state.accounts[key].conversations.map(({ updatedAt }) => updatedAt))
   const removable = keys.filter((key) => key !== keep && !owners.has(key)).sort((left, right) => lastUsed(left) - lastUsed(right))
   for (const key of removable.slice(0, Math.max(0, keys.length - maximumAccounts))) delete state.accounts[key]

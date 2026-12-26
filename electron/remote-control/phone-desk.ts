@@ -26,7 +26,17 @@ export const progressEveryMs = 5 * 60_000
 export const imageLimitBytes = 2 * 1024 * 1024
 const heldImagesLifetimeMs = 10 * 60_000
 const retryConfirmationMs = 10 * 60_000
+/** 对话服务一直不回话，等到这时就按说不准算，跟自动任务一样长。 */
+export const sendTimeoutMs = 3 * 60_000
+/** 找 AI、开对话、接回对话最多等这么久。这几步什么都没发出去。 */
+export const prepareTimeoutMs = 60_000
+/** 叫停最多等这么久没有回音就照实说没确认，客户能再停一次。 */
+export const stopTimeoutMs = 30_000
+/** 满 1 小时那一次没停成，隔这么久再停。 */
+const stopAgainMs = 5 * 60_000
 const maximumFailures = 3
+/** 说不准发没发出去的，最多记着这么多条，等它们自己有动静。 */
+const rememberedUncertain = 5
 const listedConversations = 10
 /** 刚换好账号那一下，对话服务可能还没认出这次登录，隔一会儿再试一次。 */
 const accountSettleMs = 500
@@ -40,8 +50,13 @@ export interface AccountBook {
   update(mutate: (account: AccountState) => void): Promise<void>
 }
 
+/** 内部入口里手机遥控用得到的那几样。 */
+export type PhoneChats =
+  & Pick<HostedChatPort, 'open' | 'resume' | 'send' | 'stop' | 'respondApproval' | 'respondQuestion' | 'readLatestAnswer' | 'getActiveTurnCount' | 'subscribe'>
+  & { listProviders(input: { readonly lease: UiAccountLease }): Promise<HostedChatResult<{ readonly providers: ReadonlyArray<{ readonly id: string; readonly availability: string }> }>> }
+
 export interface PhoneDeskOptions {
-  readonly chats: HostedChatPort
+  readonly chats: PhoneChats
   readonly limiter: UnattendedRateLimiter
   readonly lease: UiAccountLease
   readonly book: AccountBook
@@ -62,6 +77,10 @@ export interface PhoneDeskOptions {
 
 type TurnPhase = 'preparing' | 'queued' | 'sending' | 'running' | 'ended'
 
+type StopReason = 'customer' | 'time-limit' | 'closing'
+/** 工具确认关了、对话服务说停了但工具没确认关、没停成（还在做）。 */
+type StopOutcome = 'closed' | 'left-open' | 'refused'
+
 interface PhoneTurn {
   readonly channel: RemoteChannelId
   readonly number: string
@@ -74,7 +93,16 @@ interface PhoneTurn {
   outcome: SendOutcome | null
   result: 'completed' | 'stopped' | 'failed' | null
   hasProgress: boolean
-  stopping: 'customer' | 'time-limit' | 'closing' | null
+  /** 正在停。没停成的会改回 null，这一轮还算在做，能再停。 */
+  stopping: StopReason | null
+  /** 手机上或者满 1 小时叫停过，那次没确认停下。 */
+  stopAsked: boolean
+  /** 结束时工具有没有确认关掉。 */
+  toolClosed: boolean
+  /** 收下时给的编号。用原编号问回来的，靠它认是不是这一条的回答。 */
+  turnId: string | null
+  /** 收到过这一轮的动静。 */
+  seen: boolean
   readonly abort: AbortController
   readonly timers: Array<() => void>
   approvals: ApprovalDesk | null
@@ -131,6 +159,10 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
   let closingCards: Promise<void> = Promise.resolve()
   /** 用原编号重试过的。 */
   const repeatedNumbers = new Set<string>()
+  /** 说不准发没发出去的那几条。其中哪一条其实跑起来了，就接着管它。 */
+  const uncertain = new Map<string, PhoneTurn>()
+  /** 停过、但工具没确认关掉的那一轮：再发「停止」时接着停它。 */
+  let leftOpen: PhoneTurn | null = null
   const unsubscribe = chats.subscribe(onEvent)
 
   function preferences(): RemoteControlPreferences {
@@ -215,6 +247,7 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
   }
 
   function finishCompleted(turn: PhoneTurn, answer: string): void {
+    // 叫停晚了一步，它已经做完了：回答照样给，停的那一边不再说「已停止」。
     end(turn, 'completed')
     failures = 0
     log('info', 'remote.turn', { channel: turn.channel, result: 'completed' })
@@ -226,6 +259,8 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
   function finishBroken(turn: PhoneTurn, event: Extract<HostedChatEvent, { type: 'stopped' | 'failed' }>): void {
     const { stopping } = turn
     turn.hasProgress = event.hasProgress
+    turn.toolClosed = event.toolClosed
+    if (!event.toolClosed) leftOpen = turn
     end(turn, event.type)
     log('info', 'remote.turn', { channel: turn.channel, result: event.type })
     // 是手机上叫停的、满 1 小时停的、关遥控停的，停下的那一边自己会说。
@@ -239,7 +274,8 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     }
     switch (event.reason) {
       case 'user-stopped':
-        void say(turn.channel, `任务已在电脑上停止。${stillOpen}`)
+        // 手机上叫停过、当时没确认停下，现在才停下来的，不能说成是电脑上停的。
+        void say(turn.channel, (turn.stopAsked ? phoneMessages.stopped : phoneMessages.stoppedOnComputer) + stillOpen)
         return
       case 'context-full':
         void say(turn.channel, failedMessage('这个对话太长了，请发送「新对话」后重新说明。') + stillOpen + countFailure())
@@ -261,13 +297,27 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
   function turnOf(number: string): PhoneTurn | null {
     if (active?.number === number) return active
     // 说不准发没发出去的那条，其实在电脑上跑起来了：接着管它，别让它等确认等到没人理。
-    if (!active && last?.number === number && last.outcome === 'unknown' && last.result === null) {
-      active = last
-      last.phase = 'running'
-      watch(last)
-      return last
+    const found = active ? undefined : uncertain.get(number)
+    if (!found) return null
+    uncertain.delete(number)
+    active = found
+    last = found
+    noteOutcome(found, 'accepted')
+    found.phase = 'running'
+    watch(found)
+    options.onChanged()
+    // 说不准那会儿就叫停过的，跑起来了也要停。
+    const { stopping } = found
+    if (stopping) void stopRunning(found, stopping)
+    return found
+  }
+
+  function rememberUncertain(turn: PhoneTurn): void {
+    uncertain.set(turn.number, turn)
+    for (const number of uncertain.keys()) {
+      if (uncertain.size <= rememberedUncertain) break
+      uncertain.delete(number)
     }
-    return null
   }
 
   function onEvent(event: HostedChatEvent): void {
@@ -275,6 +325,7 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     if (event.type === 'account-reset') return accountReset()
     const turn = turnOf(event.clientRequestId)
     if (!turn) return
+    turn.seen = true
     if (turn.phase !== 'running') {
       turn.phase = 'running'
       watch(turn)
@@ -288,13 +339,13 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
       case 'reasoning':
         return
       case 'approval-opened':
-        // 正在停的那一轮又来要确认的，对话服务停下时会一起收掉，不拿去问客户。
-        if (turn.stopping) return
         turn.hasProgress = true
-        approvalsOf(turn).open(event.request, event.writeTargets)
+        // 正在停的那一轮又来要确认的，对话服务停下时会一起收掉，先不拿去问客户；没停成再问。
+        if (turn.stopping) void approvalsOf(turn).void()
+        approvalsOf(turn).open(event.request, { writeTargets: event.writeTargets, fileChanges: event.fileChanges })
         return
       case 'question-opened':
-        if (turn.stopping) return
+        if (turn.stopping) questionsOf(turn).hold()
         questionsOf(turn).open(event.request)
         options.onChanged()
         return
@@ -314,6 +365,8 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
   /** 对话服务换账号时把它那边的都停了，接上的对话也要重新接。 */
   function accountReset(): void {
     connected.clear()
+    uncertain.clear()
+    leftOpen = null
     if (active?.phase !== 'running') return
     const turn = active
     end(turn, 'stopped')
@@ -364,6 +417,7 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
   }
 
   async function reportProgress(turn: PhoneTurn): Promise<void> {
+    if (await settleRepeated(turn)) return
     if (!isLive(turn) || (turn.approvals?.count() ?? 0) > 0 || turn.questions?.isWaiting()) return
     const link = links[turn.channel]
     const text = progressMessage(now() - turn.startedAt)
@@ -399,52 +453,112 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     })
   }
 
-  async function requestStop(turn: PhoneTurn): Promise<boolean> {
-    if (!turn.conversation) return true
-    const result = await chats.stop({ lease, conversationId: turn.conversation.id }).catch(() => null)
-    return result?.ok === true && result.data.toolClosed
+  /** 到点还没等到，或者出了错，交回 null。 */
+  async function within<T>(delayMs: number, work: () => Promise<T>): Promise<{ readonly value: T } | null> {
+    const box: { value?: { readonly value: T } } = {}
+    const running = new Promise<T>((resolve) => { resolve(work()) })
+    await waitAtMost(delayMs, running.then((value) => { box.value = { value } }))
+    return box.value ?? null
   }
 
-  /** 交回有没有确认停下。还没交给对话服务的，就地取消。 */
-  async function halt(turn: PhoneTurn, why: NonNullable<PhoneTurn['stopping']>): Promise<'cancelled' | 'stopped' | 'unconfirmed'> {
-    const { phase } = turn
-    turn.stopping = why
-    turn.abort.abort()
-    // 先作废手机上的卡片，再停对话；改卡片要走网络，不让它拖住停下。
+  async function requestStop(turn: PhoneTurn): Promise<StopOutcome> {
+    const { conversation } = turn
+    if (!conversation) return 'closed'
+    const answered = await within(stopTimeoutMs, () => chats.stop({ lease, conversationId: conversation.id }))
+    if (!answered?.value.ok) return 'refused'
+    return answered.value.data.toolClosed ? 'closed' : 'left-open'
+  }
+
+  /** 先作废手机上的卡片，再停对话；改卡片要走网络，不让它拖住停下。 */
+  function withdrawRequests(turn: PhoneTurn): void {
     const cards = turn.approvals?.void()
     if (cards) closingCards = waitAtMost(farewellTimeoutMs, cards)
-    turn.questions?.clear()
-    if (phase === 'preparing' || phase === 'queued') {
+    turn.questions?.hold()
+  }
+
+  /** 停在跑的那一轮，停没停成照实告诉手机。关遥控、退出时停的不说，另有一句道别。 */
+  async function stopRunning(turn: PhoneTurn, why: StopReason): Promise<void> {
+    turn.stopping = why
+    withdrawRequests(turn)
+    const outcome = await requestStop(turn)
+    if (turn.phase !== 'ended') {
+      if (outcome === 'refused' && why !== 'closing' && !disposed) return keepRunning(turn, why)
+      turn.toolClosed = outcome === 'closed'
+      end(turn, 'stopped')
+    } else if (outcome !== 'refused') turn.toolClosed = outcome === 'closed'
+    leftOpen = turn.toolClosed ? null : turn
+    // 叫停以前就做完了的，回答已经发过去了。
+    if (disposed || why === 'closing' || turn.result === 'completed') return
+    await say(turn.channel, !turn.toolClosed ? phoneMessages.stopUnconfirmed : why === 'time-limit' ? phoneMessages.pausedAfterHour : phoneMessages.stopped)
+  }
+
+  /** 没停成的不能当作停了：它还在做、还在扣费，要能再停，等确认的也要接着问。 */
+  function keepRunning(turn: PhoneTurn, why: StopReason): void {
+    const isFirst = !turn.stopAsked
+    turn.stopAsked = true
+    turn.stopping = null
+    turn.approvals?.restore()
+    turn.questions?.restore()
+    options.onChanged()
+    if (why === 'time-limit') turn.timers.push(setTimer(() => void stopAtLimit(turn), stopAgainMs))
+    if (why === 'customer' || isFirst) void say(turn.channel, phoneMessages.stopUnconfirmed)
+  }
+
+  /** 还没交给对话服务的，就地取消；正在交的收不回来，等它有了结果由 `submit` 接着停。 */
+  function cancelBeforeRunning(turn: PhoneTurn, why: StopReason): 'cancelled' | 'handing-over' {
+    turn.stopping = why
+    turn.abort.abort()
+    if (turn.phase !== 'sending') {
       end(turn, null)
       return 'cancelled'
     }
-    const stopped = await requestStop(turn)
-    if (turn.phase === 'sending') {
-      // 正在交出去的那一下收不回来：等它有了结果，`run` 会再停一次。
-      return stopped ? 'stopped' : 'unconfirmed'
-    }
-    end(turn, 'stopped')
-    return stopped ? 'stopped' : 'unconfirmed'
+    return 'handing-over'
+  }
+
+  /** 关遥控、换账号、退出：不等客户，也不说停没停成。 */
+  async function closeTurn(turn: PhoneTurn): Promise<void> {
+    if (turn.phase === 'running') await stopRunning(turn, 'closing')
+    else if (cancelBeforeRunning(turn, 'closing') === 'handing-over') await requestStop(turn)
   }
 
   async function stopAtLimit(turn: PhoneTurn): Promise<void> {
     if (!isLive(turn)) return
     paused = 'time-limit'
-    const stopped = await halt(turn, 'time-limit')
-    if (disposed) return
-    await say(turn.channel, stopped === 'unconfirmed' ? phoneMessages.stopUnconfirmed : phoneMessages.pausedAfterHour)
+    await stopRunning(turn, 'time-limit')
   }
 
   async function stopFromPhone(channel: RemoteChannelId): Promise<void> {
     const turn = active
-    if (!turn) {
+    if (!turn) return stopLeftOver(channel)
+    if (turn.stopping) {
+      if (turn.stopping !== 'closing') await say(channel, phoneMessages.stopping)
+      return
+    }
+    if (turn.phase === 'running') return stopRunning(turn, 'customer')
+    if (cancelBeforeRunning(turn, 'customer') === 'cancelled') {
+      await say(channel, phoneMessages.stoppedBeforeSending)
+      return
+    }
+    // 先叫一次：对话服务要是正在起工具，这一下就省得它真的发出去。停没停成等 `submit` 有了结果再说。
+    void requestStop(turn)
+    await say(channel, phoneMessages.stopping)
+  }
+
+  /** 手机这边没有在做的，可电脑上也许还有：上次没停干净的，或者说不准发没发出去的那条。 */
+  async function stopLeftOver(channel: RemoteChannelId): Promise<void> {
+    const suspect = leftOpen ?? [...uncertain.values()].at(-1)
+    if (!suspect?.conversation) {
       await say(channel, phoneMessages.nothingToStop)
       return
     }
-    if (turn.stopping) return
-    const outcome = await halt(turn, 'customer')
-    if (disposed) return
-    await say(channel, outcome === 'cancelled' ? phoneMessages.stoppedBeforeSending : outcome === 'stopped' ? phoneMessages.stopped : phoneMessages.stopUnconfirmed)
+    const wasOpen = suspect === leftOpen
+    // 说不准的那条要是还没跑起来，等它一跑起来就停。
+    if (!wasOpen) suspect.stopping = 'customer'
+    const outcome = await requestStop(suspect)
+    // 等的时候它跑起来了，或者又开始了一件：那边自己会说。
+    if (disposed || active || (wasOpen ? leftOpen !== suspect : uncertain.get(suspect.number) !== suspect)) return
+    if (outcome === 'closed' && wasOpen) leftOpen = null
+    await say(channel, outcome !== 'closed' ? phoneMessages.stopUnconfirmed : wasOpen ? phoneMessages.stopped : phoneMessages.nothingToStop)
   }
 
   // ---- 发一句 ----
@@ -535,8 +649,9 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     if (!isLive(turn)) return
     if (imageProblem) return endUnsent(turn, imageProblem)
     const known = turn.conversation ?? currentConversation()
-    const refused = known ? await resumeConversation(turn, known) : await openConversation(turn)
+    const prepared = await within(prepareTimeoutMs, () => (known ? resumeConversation(turn, known) : openConversation(turn)))
     if (!isLive(turn)) return
+    const refused = prepared ? prepared.value : { code: 'UNSUPPORTED', customerMessage: phoneMessages.notResponding, retryable: true } as const
     if (refused) return endNotSent(turn, refused)
     const { conversation } = turn
     if (!conversation) return
@@ -577,62 +692,80 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
 
   async function submit(turn: PhoneTurn, conversation: PhoneConversation): Promise<void> {
     const images = turn.images ?? []
-    let sent: HostedChatSendResult | null
-    try {
-      sent = await afterAccountSettles(
-        () => isLive(turn),
-        () => chats.send({
-          lease, conversationId: conversation.id, clientRequestId: turn.number, text: turn.text, permission, ...(images.length > 0 ? { images } : {}),
-        }),
-        (result) => result.outcome === 'not-sent' && result.error.code === 'ACCOUNT_SWITCHED',
-      )
-    } catch {
-      sent = null
-    }
+    // 到点还没回话也是说不准：可能已经送到了，不能当成没发。
+    const answered = await within(sendTimeoutMs, () => afterAccountSettles<HostedChatSendResult>(
+      () => isLive(turn),
+      () => chats.send({
+        lease, conversationId: conversation.id, clientRequestId: turn.number, text: turn.text, permission, ...(images.length > 0 ? { images } : {}),
+      }),
+      (result) => result.outcome === 'not-sent' && result.error.code === 'ACCOUNT_SWITCHED',
+    ))
+    const sent = answered?.value ?? null
     if (disposed) return
-    if (sent?.outcome === 'accepted') return accepted(turn, conversation, sent.turnId)
     // 回应没拿到，可是已经看到它在电脑上跑起来了：那就是收下了，以那边为准。
-    if (turn.phase !== 'sending') {
-      noteOutcome(turn, 'accepted')
-      if (isLive(turn)) void say(turn.channel, receivedMessage(conversation.providerId, images.length))
+    if (sent?.outcome === 'accepted' || turn.phase !== 'sending') return accepted(turn, conversation, sent?.outcome === 'accepted' ? sent.turnId : null)
+    noteOutcome(turn, sent?.outcome ?? 'unknown')
+    if (sent?.outcome === 'not-sent') {
+      if (!turn.stopping) return endNotSent(turn, sent.error)
+      end(turn, null)
+      if (turn.stopping === 'customer') void say(turn.channel, phoneMessages.stoppedBeforeSending)
       return
     }
-    if (turn.stopping) {
-      noteOutcome(turn, sent?.outcome ?? 'unknown')
-      return end(turn, null)
-    }
-    if (sent?.outcome === 'not-sent') return endNotSent(turn, sent.error)
-    noteOutcome(turn, 'unknown')
     end(turn, null)
+    rememberUncertain(turn)
     log('info', 'remote.turn', { channel: turn.channel, result: 'unknown' })
+    if (turn.stopping) {
+      if (turn.stopping === 'customer') void say(turn.channel, phoneMessages.stopUncertain)
+      return
+    }
     void say(turn.channel, phoneMessages.uncertain + countFailure())
   }
 
-  async function accepted(turn: PhoneTurn, conversation: PhoneConversation, turnId: string): Promise<void> {
+  async function accepted(turn: PhoneTurn, conversation: PhoneConversation, turnId: string | null): Promise<void> {
     noteOutcome(turn, 'accepted')
-    if (turn.phase === 'ended') return
-    if (turn.stopping) {
-      await requestStop(turn)
-      return end(turn, 'stopped')
-    }
+    turn.turnId = turnId
     if (turn.phase === 'sending') {
       turn.phase = 'running'
       watch(turn)
     }
+    // 交出去的那会儿就叫停了：先前那一下不一定停得到，收下以后再停一次，停没停成由它去说。
+    if (turn.stopping) return stopRunning(turn, turn.stopping)
+    if (turn.phase === 'ended') return
     void say(turn.channel, receivedMessage(conversation.providerId, turn.images?.length ?? 0))
-    if (!repeatedNumbers.has(turn.number)) return
-    // 用原来的编号问出来的：可能早就做完了，不会再有新的消息来。
-    const answer = await chats.readLatestAnswer({ lease, conversationId: conversation.id }).catch(() => null)
-    if (isLive(turn) && answer?.ok && answer.data.status === 'found' && answer.data.turnId === turnId) finishCompleted(turn, answer.data.text)
+    await settleRepeated(turn)
+  }
+
+  /**
+   * 用原来的编号问回来的，可能早就做完了、停了、没做成，不会再有新的消息来。做完的把回答给他；
+   * 没在跑、也没有回答的照实说，不让手机一直等着。交回这一轮是不是已经有结果了。
+   */
+  async function settleRepeated(turn: PhoneTurn): Promise<boolean> {
+    if (!repeatedNumbers.has(turn.number) || turn.seen || !turn.conversation || !isLive(turn)) return false
+    const answer = await chats.readLatestAnswer({ lease, conversationId: turn.conversation.id }).catch(() => null)
+    if (!isLive(turn) || turn.seen) return turn.phase === 'ended'
+    if (answer?.ok && answer.data.status === 'found' && turn.turnId !== null && answer.data.turnId === turn.turnId) {
+      finishCompleted(turn, answer.data.text)
+      return true
+    }
+    if (chats.getActiveTurnCount() > 0) return false
+    // 可能做过一部分，再重试要先问一句。
+    turn.hasProgress = true
+    end(turn, 'failed')
+    log('info', 'remote.turn', { channel: turn.channel, result: 'failed' })
+    void say(turn.channel, phoneMessages.repeatUnfinished)
+    return true
   }
 
   function start(input: Pick<PhoneTurn, 'channel' | 'number' | 'text' | 'imageRefs' | 'images' | 'conversation'>): void {
     const turn: PhoneTurn = {
-      ...input, startedAt: now(), phase: 'preparing', outcome: null, result: null, hasProgress: false, stopping: null,
+      ...input, startedAt: now(), phase: 'preparing', outcome: null, result: null, hasProgress: false,
+      stopping: null, stopAsked: false, toolClosed: true, turnId: null, seen: false,
       abort: new AbortController(), timers: [], approvals: null, questions: null, progress: null,
     }
     active = turn
     last = turn
+    leftOpen = null
+    uncertain.delete(turn.number)
     retryAsked = null
     unreadAnswer = null
     options.onChanged()
@@ -907,8 +1040,9 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
     },
     async channelClosed(channel) {
       held.delete(channel)
-      if (active?.channel !== channel) return
-      await halt(active, 'closing')
+      // 说不准的那几条，关了遥控以后才跑起来的也要停。
+      for (const turn of uncertain.values()) if (turn.channel === channel) turn.stopping = 'closing'
+      if (active?.channel === channel) await closeTurn(active)
       await closingCards
     },
     runningCount: () => (active ? 1 : 0),
@@ -916,7 +1050,7 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
       const turn = active
       disposed = true
       unsubscribe()
-      if (turn) await halt(turn, 'closing')
+      if (turn) await closeTurn(turn)
       await closingCards
       for (const finish of [...pauses]) finish()
     },

@@ -14,9 +14,10 @@ import type { WeixinLoginSnapshot } from '../codex-remote-weixin-login-state'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createChannelVault } from './channel-vault'
 import type {
-  HostedApprovalDetails, HostedChatError, HostedChatEvent, HostedChatOpenInput, HostedChatPort, HostedChatSendInput, HostedChatSendResult,
-  HostedChatWriteTarget, HostedQuestion, HostedStopReason,
+  HostedApprovalDetails, HostedApprovalTargets, HostedChatError, HostedChatEvent, HostedChatFileChange, HostedChatOpenInput, HostedChatSendInput,
+  HostedChatSendResult, HostedChatWriteTarget, HostedQuestion,
 } from './hosted-chat-port'
+import type { PhoneChats } from './phone-desk'
 import { createRemoteControl, type RemoteControlOptions } from './service'
 import { createRemoteControlStateStore } from './state-store'
 import { createRemoteSystemLock } from './system-lock'
@@ -30,21 +31,70 @@ const storage: SafeStorageLike = {
   decryptString: (value) => value.toString('utf8').slice('locked:'.length),
 }
 
-function countResources(kind: 'Req' | 'Timeout'): number {
-  return process.getActiveResourcesInfo().filter((name) => name.includes(kind)).length
+/** 被测代码真的在等的定时器（换文件被占用时隔一会儿再试）。测试框架自己的不走这里，数总数分不清是谁的。 */
+const realTimers = new Set<NodeJS.Timeout>()
+
+function trackRealTimers(): void {
+  const { setTimeout: start, clearTimeout: stop } = globalThis
+  globalThis.setTimeout = Object.assign((callback: (...args: unknown[]) => void, delayMs?: number, ...args: unknown[]) => {
+    const timer = start(() => {
+      realTimers.delete(timer)
+      callback(...args)
+    }, delayMs)
+    realTimers.add(timer)
+    return timer
+  }, { __promisify__: start.__promisify__ }) as typeof globalThis.setTimeout
+  globalThis.clearTimeout = (timer) => {
+    if (typeof timer === 'object' && timer !== null) realTimers.delete(timer as NodeJS.Timeout)
+    stop(timer)
+  }
+}
+
+let filesInUse = 0
+
+function countWhileRunning<T extends object>(target: T, names: ReadonlyArray<keyof T>): void {
+  for (const name of names) {
+    const original = target[name] as unknown as (...args: unknown[]) => Promise<unknown>
+    Object.assign(target, {
+      async [name](this: unknown, ...args: unknown[]) {
+        filesInUse += 1
+        try {
+          return await original.apply(this, args)
+        } finally {
+          filesInUse -= 1
+        }
+      },
+    })
+  }
+}
+
+/** 整份读、整份写的那几个，Node 列在用的东西时有时不算进去，只好自己数。 */
+async function trackFiles(): Promise<void> {
+  countWhileRunning(fs.promises, ['readFile', 'writeFile'])
+  const handle = await fs.promises.open(__filename, 'r')
+  const prototype = Object.getPrototypeOf(handle) as typeof handle
+  await handle.close()
+  countWhileRunning(prototype, ['read', 'readFile', 'write', 'writeFile'])
+}
+
+trackRealTimers()
+const trackingFiles = trackFiles()
+
+function isReadingOrWriting(): boolean {
+  return filesInUse > 0 || process.getActiveResourcesInfo().some((name) => name.includes('Req'))
 }
 
 /** 自己拨的钟：定时器到点才响，响的先后跟真的一样。 */
 export function createFakeClock(start = Date.parse('2026-12-26T12:00:00Z')) {
   let current = start
   const timers = new Set<{ readonly at: number; readonly callback: () => void }>()
-  const ownTimeouts = countResources('Timeout')
   /** 用例里写的是真的盘：等到没有在读写的、连着几轮都没有新动静才算停当，不靠猜要等多久。 */
   async function settle(): Promise<void> {
+    await trackingFiles
     let quiet = 0
     for (let round = 0; quiet < 6 && round < 20_000; round += 1) {
       await new Promise((resolve) => setImmediate(resolve))
-      quiet = countResources('Req') === 0 && countResources('Timeout') <= ownTimeouts ? quiet + 1 : 0
+      quiet = realTimers.size === 0 && !isReadingOrWriting() ? quiet + 1 : 0
     }
   }
   return {
@@ -167,10 +217,14 @@ export function createFakeChannel(id: RemoteChannelId, options: { readonly butto
 export type FakeChannel = ReturnType<typeof createFakeChannel>
 
 export const plainApproval: HostedApprovalDetails = {
-  kind: 'command', command: 'npm test', aiPurpose: '运行测试', files: [], trashDisposition: 'unknown', showCommandReasons: [], complete: true,
+  kind: 'command', command: 'npm test', aiPurpose: '运行测试', files: [], trashDisposition: 'unknown', showCommandReasons: [],
+  queuePosition: 1, queueTotal: 1, complete: true,
 }
 
-function error(code: string, customerMessage = '电脑上的原因'): HostedChatError {
+type StopReason = Extract<HostedChatEvent, { type: 'stopped' }>['reason']
+type Decision = Parameters<PhoneChats['respondApproval']>[0]['decision']
+
+function error(code: HostedChatError['code'], customerMessage = '电脑上的原因'): HostedChatError {
   return { code, customerMessage, retryable: false }
 }
 
@@ -183,7 +237,7 @@ export function createFakeChats(initial: UiAccountLease | null) {
   const resumed: string[] = []
   const sends: HostedChatSendInput[] = []
   const stops: string[] = []
-  const responses: Array<{ readonly requestId: string; readonly decision: string }> = []
+  const responses: Array<{ readonly requestId: string; readonly decision: Decision }> = []
   const answers: Array<{ readonly answers: Readonly<Record<string, readonly string[]>>; readonly freeTextAnswers?: Readonly<Record<string, string>> }> = []
   const conversations = new Set<string>()
   const running = new Map<string, FakeTurn>()
@@ -195,13 +249,13 @@ export function createFakeChats(initial: UiAccountLease | null) {
     readonly turnId: string
     pending: string | null
     text(): void
-    askApproval(approval?: Partial<HostedApprovalDetails>, writeTargets?: readonly HostedChatWriteTarget[] | null): string
+    askApproval(approval?: Partial<HostedApprovalDetails>, targets?: { readonly write?: readonly HostedChatWriteTarget[]; readonly changes?: readonly HostedChatFileChange[] }): string
     ask(questions: readonly HostedQuestion[]): string
     /** 有人在电脑上先答了。 */
     answeredOnComputer(): void
     complete(answer?: string): void
-    stop(reason?: HostedStopReason, hasProgress?: boolean, toolClosed?: boolean): void
-    fail(code?: string, message?: string, hasProgress?: boolean): void
+    stop(reason?: StopReason, hasProgress?: boolean, toolClosed?: boolean): void
+    fail(code?: HostedChatError['code'], message?: string, hasProgress?: boolean): void
   }
 
   const fake = {
@@ -213,16 +267,18 @@ export function createFakeChats(initial: UiAccountLease | null) {
       { id: 'dsh', displayName: 'DeepSeek', availability: 'unavailable' },
     ],
     /** 下一次发送不真的发，按这个回。`arrives` 是其实已经到了。 */
-    nextSend: null as { readonly outcome: 'not-sent' | 'unknown'; readonly code: string; readonly message?: string; readonly arrives?: boolean } | null,
+    nextSend: null as { readonly outcome: 'not-sent' | 'unknown'; readonly code: HostedChatError['code']; readonly message?: string; readonly arrives?: boolean } | null,
     /** 换账号的通知比登录早到时，先说几次「账号已切换」。 */
     refusals: 0,
     respondFails: false,
+    /** 叫停时怎么回：停干净了、停了但工具没确认关、没停成、一直不回。 */
+    stopping: 'closed' as 'closed' | 'left-open' | 'refused' | 'silent',
     changeLease(next: UiAccountLease | null) {
       lease = next
     },
     reset() {
       running.clear()
-      for (const listener of [...listeners]) listener({ type: 'account-reset', lease })
+      for (const listener of [...listeners]) listener({ type: 'account-reset', origin: 'remote', lease })
     },
     turn(index = -1): FakeTurn {
       const turn = fake.turns.at(index)
@@ -251,7 +307,10 @@ export function createFakeChats(initial: UiAccountLease | null) {
   function begin(input: HostedChatSendInput): FakeTurn {
     count += 1
     const turnId = `turn-${count}`
-    const scope = { conversationId: input.conversationId, turnId, clientRequestId: input.clientRequestId }
+    const scope = {
+      origin: 'remote', sessionRevision: input.lease.sessionRevision, conversationId: input.conversationId, turnId, clientRequestId: input.clientRequestId,
+    } as const
+    const card = { conversationId: scope.conversationId, turnId, sessionRevision: scope.sessionRevision, createdAt: '2026-12-26T12:00:00.000Z' } as const
     function finish(event: HostedChatEvent): void {
       if (running.get(input.conversationId) !== turn) return
       if (turn.pending) turn.answeredOnComputer()
@@ -260,15 +319,19 @@ export function createFakeChats(initial: UiAccountLease | null) {
     }
     const turn: FakeTurn = {
       input, turnId, pending: null,
-      text: () => emit({ ...scope, type: 'text' }),
-      askApproval(approval = {}, writeTargets = null) {
+      text: () => emit({ ...scope, type: 'text', messageId: 'message', delta: '正在看' }),
+      askApproval(approval = {}, targets = {}) {
+        const shown: HostedApprovalTargets = { writeTargets: targets.write ?? null, fileChanges: targets.changes ?? targets.write ?? null }
         turn.pending = `request-${count}-${Math.random().toString(16).slice(2)}`
-        emit({ ...scope, type: 'approval-opened', writeTargets, request: { requestId: turn.pending, approval: { ...plainApproval, ...approval } } })
+        emit({
+          ...scope, type: 'approval-opened', ...shown,
+          request: { ...card, kind: 'permission', requestId: turn.pending, toolName: 'shell', allowAlwaysSupported: false, approval: { ...plainApproval, ...approval } },
+        })
         return turn.pending
       },
       ask(questions) {
         turn.pending = `question-${count}-${Math.random().toString(16).slice(2)}`
-        emit({ ...scope, type: 'question-opened', request: { requestId: turn.pending, questions } })
+        emit({ ...scope, type: 'question-opened', request: { ...card, kind: 'question', requestId: turn.pending, questions } })
         return turn.pending
       },
       answeredOnComputer() {
@@ -278,7 +341,7 @@ export function createFakeChats(initial: UiAccountLease | null) {
       },
       complete(answer = '做好了') {
         latest.set(input.conversationId, { text: answer, turnId })
-        finish({ ...scope, type: 'completed', toolClosed: true, answer })
+        finish({ ...scope, type: 'completed', toolClosed: true, answer, contextUsage: { status: 'unknown', reason: 'provider-unreported' } })
       },
       stop: (reason = 'user-stopped', hasProgress = false, toolClosed = true) => finish({ ...scope, type: 'stopped', toolClosed, reason, hasProgress }),
       fail: (code = 'PROVIDER_RESPONSE_FAILED', message, hasProgress = false) =>
@@ -298,7 +361,7 @@ export function createFakeChats(initial: UiAccountLease | null) {
     return turn?.pending === input.requestId ? null : error('INTERACTIVE_REQUEST_EXPIRED')
   }
 
-  const port: HostedChatPort = {
+  const port: PhoneChats = {
     async listProviders(input) {
       const refused = refusal(input)
       return refused ? { ok: false, error: refused } : { ok: true, data: { providers: fake.providers } }
@@ -316,7 +379,7 @@ export function createFakeChats(initial: UiAccountLease | null) {
       if (refused) return { ok: false, error: refused }
       if (!conversations.has(input.conversationId)) return { ok: false, error: error('CONVERSATION_NOT_FOUND') }
       resumed.push(input.conversationId)
-      return { ok: true, data: { conversationId: input.conversationId } }
+      return { ok: true, data: { conversationId: input.conversationId, lastStopReason: null, lastStopHasProgress: false } }
     },
     async send(input) {
       sends.push(input)
@@ -336,9 +399,12 @@ export function createFakeChats(initial: UiAccountLease | null) {
       const refused = refusal(input)
       if (refused) return { ok: false, error: refused }
       stops.push(input.conversationId)
+      if (fake.stopping === 'silent') return new Promise<never>(() => undefined)
+      if (fake.stopping === 'refused') return { ok: false, error: error('BACKEND_GUARD_BLOCKED') }
+      const toolClosed = fake.stopping === 'closed'
       const turn = running.get(input.conversationId)
-      turn?.stop()
-      return { ok: true, data: { stoppedTurnId: turn?.turnId ?? null, toolClosed: true } }
+      turn?.stop('user-stopped', false, toolClosed)
+      return { ok: true, data: { stoppedTurnId: turn?.turnId ?? null, toolClosed } }
     },
     async respondApproval(input) {
       const refused = respond(input)
@@ -360,6 +426,7 @@ export function createFakeChats(initial: UiAccountLease | null) {
       const answer = latest.get(input.conversationId)
       return { ok: true, data: answer ? { status: 'found', ...answer } : { status: 'none' } }
     },
+    getActiveTurnCount: () => running.size,
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
