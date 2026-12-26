@@ -128,8 +128,13 @@ describe('desktop control on Electron', () => {
     expect(electron.screenToDipRect).toHaveBeenCalledWith(null, { x: 100, y: 80, width: 1200, height: 800 })
     expect(f.windows).toHaveLength(1)
     expect(f.windows[0].options).toMatchObject({ focusable: false, webPreferences: { preload: path.join(__dirname, 'operation-bar-preload.js'), sandbox: true } })
-    for (const [file, args, options] of electron.spawn.mock.calls) {
-      expect([file, args]).toEqual(['D:\\Agent\\xm-cu-agent.exe', []])
+    // Only the one started after the customer agreed gets to move anything.
+    const started = electron.spawn.mock.calls.map(([, args]) => args)
+    expect(started.at(-1)).toEqual(['--operate'])
+    expect(started.slice(0, -1).flat()).toEqual([])
+    expect(started.length).toBeGreaterThan(2)
+    for (const [file, , options] of electron.spawn.mock.calls) {
+      expect(file).toBe('D:\\Agent\\xm-cu-agent.exe')
       expect(options).toMatchObject({ cwd: path.dirname('D:\\Agent\\xm-cu-agent.exe'), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
       expect(options.shell).toBeUndefined()
     }

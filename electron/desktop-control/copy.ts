@@ -94,7 +94,7 @@ const recoverable: Partial<Readonly<Record<AgentFailureCode, string>>> = {
   line_break: '这个框写不进换行，没有填。去掉换行，或者换一个能写好几行的框。',
   needs_confirmation: '这一步要客户点头，没有做。',
   capture_failed: '没有截到图，改用控件列表。',
-  input_rejected: '软件没有接收这一步。',
+  input_rejected: '软件没有全部接收，可能只做了一半。先用 desktop_look 看一眼，不要直接重做。',
   blocked_key: '这个键不能按。',
 }
 

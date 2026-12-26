@@ -128,12 +128,12 @@ export function createDesktopControl(options: DesktopControlOptions): DesktopCon
         own: { installDirectory: path.dirname(app.getPath('exe')), bundleIdPrefix: 'com.xingmang.' },
         browsers: desktopControlChoices.browsers,
       },
-      startAgent: (events) => startAgentProcess({
+      startAgent: ({ mode, ...events }) => startAgentProcess({
         ...events,
         hostProcessId: process.pid,
         launch() {
           const program = component.executablePath()
-          return spawn(program, [], {
+          return spawn(program, mode === 'operate' ? ['--operate'] : [], {
             stdio: ['pipe', 'pipe', 'ignore'],
             env: agentEnvironment(process.env),
             // 不用当前目录和临时目录：别人能往那里放同名的库。

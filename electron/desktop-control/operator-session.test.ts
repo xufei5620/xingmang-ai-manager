@@ -474,6 +474,36 @@ describe('limits', () => {
     expect(await late).toMatchObject({ failed: true })
   })
 
+  it('asks as well when the helper has counted enough by itself, and lets it start over when the customer goes on', async () => {
+    const session = createSession()
+    const { tools, reply } = await session.begin()
+    session.world.before = ({ op }) => (op === 'click' ? 'limit_reached' : undefined)
+    const clicking = tools.call('click', at(reply, 'e1'))
+    expect(await session.shows('paused')).toMatchObject({ reason: 'limit-reached', message: '已经做了很久，还要接着做吗？' })
+    session.world.before = null
+    const before = session.world.requests.length
+    session.press('resume')
+    const latest = await clicking
+    expect(latest.text).toContain('这一步没有做')
+    expect(session.world.actions).toEqual([])
+    expect(session.world.requests.slice(before).filter(({ op }) => op !== 'abort').map(({ op }) => op)).toEqual(['begin', 'observe', 'inspect_tree'])
+    await tools.call('click', at(latest, 'e1'))
+    // Once is enough.
+    expect(session.world.requests.filter(({ op }) => op === 'begin')).toHaveLength(2)
+    expect(session.world.actions).toHaveLength(1)
+  })
+
+  it('hands the mouse and the keyboard only to the helper that was started after the customer agreed', async () => {
+    const session = createSession()
+    const { tools } = await session.begin()
+    await tools.call('list', {})
+    expect(session.modes.filter((mode) => mode === 'operate')).toHaveLength(1)
+    expect(session.modes.indexOf('operate')).toBe(session.modes.length - 2)
+    const refused = createSession()
+    await openApp(refused, refused.turn(), 'refuse')
+    expect(new Set(refused.modes)).toEqual(new Set(['look']))
+  })
+
   it('gives up after three tries that did not work, and starts counting again after one that did', async () => {
     const session = createSession()
     const { tools } = await session.begin()
@@ -490,6 +520,17 @@ describe('limits', () => {
     expect(await session.activity('stopped')).toMatchObject({ reason: 'failed', message: '试了几次都没做成，已停止。' })
     expect(session.world.actions).toEqual([])
     await expectReleased(session)
+  })
+
+  it('still shows what was typed when the program did not take all of it', async () => {
+    const session = createSession()
+    const { tools, reply } = await session.begin()
+    session.world.before = ({ op }) => (op === 'type_text' ? 'input_rejected' : undefined)
+    const filled = await tools.call('type', at(reply, 'e2', { text: '退货三十件', replace: true }))
+    expect(filled).toMatchObject({ failed: true, text: expect.stringContaining('可能只做了一半') })
+    session.world.before = null
+    void tools.call('click', at(await tools.call('look', {}), 'e3'))
+    expect(await session.shows('confirming')).toMatchObject({ detail: expect.stringContaining('退货三十件') })
   })
 
   it('takes only a few calls at a time', async () => {

@@ -3,7 +3,7 @@ import type {
   DesktopApp, DesktopControlActivity, DesktopOperationProgress, DesktopPauseReason, DesktopRequestAnswer, DesktopStopReason,
 } from '../ui-bridge/core/desktop-control-contract'
 import { DesktopToolInputError, parseDesktopToolInput, type DesktopProgressInput, type DesktopToolAction, type DesktopToolName } from './action-input'
-import { AgentError, type AgentLoss, type AgentProcess } from './agent-process'
+import { AgentError, type AgentLoss, type AgentMode, type AgentProcess } from './agent-process'
 import { customerCopy, describeBlocked, describeRecoverable, providerCopy, screenContentNotice } from './copy'
 import type { OperationBarAction, OperationBarView } from './operation-bar'
 import { describeDesktopKey } from './keys'
@@ -62,7 +62,8 @@ export interface OperatorParts {
   readonly timing?: Partial<OperatorTiming>
   isOn(): boolean
   readPauseOnInput(): boolean
-  startAgent(events: { onCustomerInput(escape: boolean): void, onGone(loss: AgentLoss): void }): Promise<AgentProcess>
+  /** 客户答应以后起的那一个才是 `operate`，别的都只能看。 */
+  startAgent(options: { readonly mode: AgentMode, onCustomerInput(escape: boolean): void, onGone(loss: AgentLoss): void }): Promise<AgentProcess>
   /** 开成了才回来，开不成抛错。 */
   openBar(near: AgentRect, events: { onAction(action: OperationBarAction): void, onLost(): void }): Promise<OperationBarHandle>
   /** 占不上给 null。 */
@@ -204,6 +205,8 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       latest?: 'tree' | 'image'
     } = {}
     let runningSince = 0
+    /** 客户说了接着做，助手那边也要从头数。 */
+    let recount = false
     const changes = new Set<{ resolve(): void, reject(error: Error): void }>()
 
     function isOver(): boolean {
@@ -287,7 +290,10 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
 
     function resume(): boolean {
       if (phase.status !== 'paused') return false
-      if (phase.reason === 'limit-reached') owner.usage = noUsage
+      if (phase.reason === 'limit-reached') {
+        owner.usage = noUsage
+        recount = true
+      }
       settle()
       return true
     }
@@ -354,6 +360,9 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         case 'blocked_payment':
           pause('hand-over', customerCopy.handOverPayment)
           return
+        case 'limit_reached':
+          pause('limit-reached', customerCopy.limitReached)
+          return
         case 'target_not_foreground':
           pause('window-changed', customerCopy.windowChanged(app.name))
           return
@@ -380,6 +389,10 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       }
     }
 
+    function buildBegin(): Extract<AgentCommand, { readonly op: 'begin' }> {
+      return { op: 'begin', target, params: { pauseOnInput: parts.readPauseOnInput() } }
+    }
+
     /** 发一条给助手。给 `yielded` 是没做完，已经停好了等客户。 */
     async function attempt<TCommand extends OperationCommand>(command: TCommand): Promise<{ readonly payload: AgentPayloadOf<TCommand['op']> } | { readonly yielded: AgentFailureCode }> {
       const since = epoch
@@ -389,6 +402,12 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       if (epoch !== since || phase.status !== 'running') return { yielded: 'busy' }
       if (!agent) throw new AgentError('agent_gone')
       try {
+        if (recount) {
+          await agent.request(buildBegin())
+          recount = false
+          assertGoing()
+          if (epoch !== since) return { yielded: 'busy' }
+        }
         const payload = await agent.request(command)
         assertGoing()
         return { payload }
@@ -537,9 +556,9 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       }
 
       const command = buildCommand(action, seen, confirmed)
-      const answer = await attempt(command)
-      // 填到一半被打断的也记着：可能已经写进去一部分，问客户时宁可多写。
+      // 先记着再发：填到一半被打断、说没填成的，可能已经写进去一部分，问客户时宁可多写。
       if (action.type === 'type') typed = withTyped(action, aimed)
+      const answer = await attempt(command)
       if ('yielded' in answer) {
         snapshots = {}
         return look(answer.yielded === 'aborted' || answer.yielded === 'customer_input' ? providerCopy.partlyDone : providerCopy.notDone)
@@ -620,6 +639,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
           throw new OperationStopped()
         }
         const started = await parts.startAgent({
+          mode: 'operate',
           onCustomerInput,
           onGone: () => stop('failed', customerCopy.componentLost),
         })
@@ -647,7 +667,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         bar = opened
         assertGoing()
         try {
-          await agent.request({ op: 'begin', target, params: { pauseOnInput: parts.readPauseOnInput() } })
+          await agent.request(buildBegin())
         } catch (error) {
           assertGoing()
           if (error instanceof AgentError && error.code !== 'agent_gone') yieldTo({ ok: false, code: error.code })
@@ -664,7 +684,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
 
   /** 只看不动的事临时起一个助手，看完就结束。 */
   async function withAgent<T>(use: (agent: AgentProcess) => Promise<T>): Promise<T> {
-    const agent = await parts.startAgent({ onCustomerInput: () => undefined, onGone: () => undefined })
+    const agent = await parts.startAgent({ mode: 'look', onCustomerInput: () => undefined, onGone: () => undefined })
     try {
       return await use(agent)
     } finally {

@@ -54,6 +54,8 @@ export type DesktopControlState =
   | { readonly status: 'unavailable', readonly message: string }
 
 export interface DesktopControlSettings {
+  /** 入口要不要放出来。Mac 上还没做，设置里那一页、输入框旁边那一项都不出现；为 false 时别的几项不用看。 */
+  readonly offered: boolean
   readonly state: DesktopControlState
   readonly pauseOnInput: boolean
   /** 这个账号在这台电脑上打开过没有。没打开过的，打开之前先让客户看一遍 `DESKTOP_CONTROL_NOTICE`。 */

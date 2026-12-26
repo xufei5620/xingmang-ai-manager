@@ -16,7 +16,7 @@ function draw<TKind extends DesktopControlActivity['kind']>(kind: TKind, rest: A
 }
 
 function drawSettings(state: DesktopControlState | null, failed = false): string {
-  const settings: DesktopControlSettings | null = state && { state, pauseOnInput: true, openedBefore: false }
+  const settings: DesktopControlSettings | null = state && { offered: true, state, pauseOnInput: true, openedBefore: false }
   return renderToStaticMarkup(<HostDesktopControlSettings session={session} state={{ ...emptyDesktopState, settings, settingsFailed: failed }} dark={false} provider="claude" />)
 }
 
@@ -49,7 +49,7 @@ describe('what a conversation shows about desktop control', () => {
 
   it('knows every kind of blocked program, and offers the tool only when it is on', () => {
     expect(DESKTOP_BLOCKED_APP_KINDS.map(toBlockedKind)).toEqual(['payment', 'password', 'system'])
-    const on: DesktopControlSettings = { state: { status: 'on' }, pauseOnInput: true, openedBefore: true }
+    const on: DesktopControlSettings = { offered: true, state: { status: 'on' }, pauseOnInput: true, openedBefore: true }
     expect([toComposerState(null, true), toComposerState({ ...on, state: { status: 'off' } }, true), toComposerState(on, false), toComposerState(on, true)]).toEqual(['off', 'off', 'ready', 'on'])
   })
 })
@@ -64,6 +64,11 @@ describe('desktop control settings', () => {
     const html = drawSettings({ status: 'unavailable', message: 'Linux 上暂时用不了电脑操控。' })
     expect(html).toContain('Linux 上暂时用不了电脑操控。')
     expect(html).not.toContain('<button')
+  })
+
+  it('is not there at all where it is not offered', () => {
+    const settings: DesktopControlSettings = { offered: false, state: { status: 'unavailable', message: '电脑操控还没有开放。' }, pauseOnInput: true, openedBefore: false }
+    expect(renderToStaticMarkup(<HostDesktopControlSettings session={session} state={{ ...emptyDesktopState, settings, settingsFailed: false }} dark={false} provider="claude" />)).toBe('')
   })
 
   it('shows nothing while reading, and a way to try again when that failed', () => {

@@ -1,6 +1,6 @@
 import type { DesktopApp, DesktopControlActivity } from '../ui-bridge/core/desktop-control-contract'
 import type { DesktopToolName } from './action-input'
-import { startAgentProcess } from './agent-process'
+import { startAgentProcess, type AgentMode } from './agent-process'
 import { createFakeAgentChild, createFakeWorld, type FakeAgentChild, type FakeWorld } from './fake-agent.test-support'
 import { ownProgram } from './fixtures.test-support'
 import type { OperationBarAction, OperationBarView } from './operation-bar'
@@ -21,6 +21,8 @@ export interface Session {
   readonly operator: DesktopOperator
   readonly world: FakeWorld
   readonly children: FakeAgentChild[]
+  /** 每起一个助手，说好它能做什么。 */
+  readonly modes: AgentMode[]
   readonly bars: FakeBar[]
   readonly activities: DesktopControlActivity[]
   readonly escape: { held: number, press(): void }
@@ -55,6 +57,7 @@ export function snapshotOf({ text }: DesktopToolReply): string {
 export function createSession(change: Partial<FakeWorld> = {}, parts: Partial<OperatorParts> = {}): Session {
   const world = createFakeWorld(change)
   const children: FakeAgentChild[] = []
+  const modes: AgentMode[] = []
   const bars: FakeBar[] = []
   const activities: DesktopControlActivity[] = []
   const state = { on: true, current: true, escapeFree: true, barOpens: true, interrupted: false, now: 0 }
@@ -67,7 +70,8 @@ export function createSession(change: Partial<FakeWorld> = {}, parts: Partial<Op
     timing: { settleMs: 0, quietMs: 1, quietLimitMs: 200, redrawMs: 0 },
     isOn: () => state.on,
     readPauseOnInput: () => true,
-    startAgent(events) {
+    startAgent({ mode, ...events }) {
+      modes.push(mode)
       return startAgentProcess({
         hostProcessId: 1,
         launch() {
@@ -107,7 +111,7 @@ export function createSession(change: Partial<FakeWorld> = {}, parts: Partial<Op
 
   let turns = 0
   const session: Session = {
-    operator, world, children, bars, activities, escape, state,
+    operator, world, children, modes, bars, activities, escape, state,
     interrupt: () => [...interruptions].forEach((notify) => notify()),
     turn: (conversationId = 'c1') => operator.openTurn({ conversationId, turnId: `t${turns += 1}`, providerName: 'Claude', isCurrent: () => state.current }),
     async begin(tools = session.turn()) {

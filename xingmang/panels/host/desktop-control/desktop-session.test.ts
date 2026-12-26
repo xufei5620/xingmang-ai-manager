@@ -3,8 +3,8 @@ import type { DesktopControlActivity, DesktopControlEvent, DesktopControlService
 import type { UiDomainApi } from '../bridge'
 import { createDesktopSession } from './desktop-session'
 
-const off: DesktopControlSettings = { state: { status: 'off' }, pauseOnInput: true, openedBefore: false }
-const on: DesktopControlSettings = { state: { status: 'on' }, pauseOnInput: true, openedBefore: true }
+const off: DesktopControlSettings = { offered: true, state: { status: 'off' }, pauseOnInput: true, openedBefore: false }
+const on: DesktopControlSettings = { offered: true, state: { status: 'on' }, pauseOnInput: true, openedBefore: true }
 
 function operating(conversationId: string, status: 'running' | 'paused' = 'running'): DesktopControlActivity {
   return { conversationId, turnId: 't1', app: { id: 'app-1', name: '进销存' }, kind: 'operating', operationId: 'o1', status }

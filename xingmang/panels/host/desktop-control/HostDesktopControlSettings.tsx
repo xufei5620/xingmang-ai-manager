@@ -28,6 +28,7 @@ export function HostDesktopControlSettings({ session, state, dark, provider }: H
   const [explaining, setExplaining] = useState(false)
   const { settings } = state
   if (!settings) return state.settingsFailed ? <Reason text="没有读到电脑操控的设置" onRetry={() => void session.reloadSettings()} /> : null
+  if (!settings.offered) return null
   const pageState = toPageState(settings.state)
   if (pageState.status === 'unavailable') return <Reason text={pageState.message} />
 

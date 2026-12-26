@@ -102,7 +102,9 @@ export function createDesktopControlHost(parts: DesktopControlHostParts): Deskto
 
   function readSettings(): DesktopControlSettings {
     const { pauseOnInput, openedBefore } = account?.preferences ?? defaultPreferences
-    return { state: readState(), pauseOnInput, openedBefore }
+    // Mac 上等组件放出来了才露面，在那之前连“用不了”都不说。Linux 照旧写明用不了。
+    const offered = parts.platform !== 'darwin' || componentStatus !== 'unavailable'
+    return { offered, state: readState(), pauseOnInput, openedBefore }
   }
 
   function emit(event: DesktopControlEvent): void {

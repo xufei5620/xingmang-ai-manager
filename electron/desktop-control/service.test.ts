@@ -101,8 +101,8 @@ describe('turning desktop control on and off', () => {
   it('starts off, remembers what the customer chose, and keeps it for this account only', async () => {
     const f = setup()
     expect(f.host.isOn()).toBe(false)
-    expect(await f.service.getSettings()).toEqual({ ok: true, data: { state: { status: 'off' }, pauseOnInput: true, openedBefore: false } })
-    expect(await f.service.enable()).toEqual({ ok: true, data: { state: { status: 'on' }, pauseOnInput: true, openedBefore: true } })
+    expect(await f.service.getSettings()).toEqual({ ok: true, data: { offered: true, state: { status: 'off' }, pauseOnInput: true, openedBefore: false } })
+    expect(await f.service.enable()).toEqual({ ok: true, data: { offered: true, state: { status: 'on' }, pauseOnInput: true, openedBefore: true } })
     expect(await f.service.setPauseOnInput({ enabled: false })).toMatchObject({ data: { pauseOnInput: false } })
     expect(f.host.isOn()).toBe(true)
     expect(f.hooks().readPauseOnInput()).toBe(false)
@@ -185,6 +185,21 @@ describe('turning desktop control on and off', () => {
     expect(f.events.at(-1)).toMatchObject({ settings: { state: { status: 'unavailable', message: '电脑操控暂时停用。' } } })
     f.setRemote(false)
     expect(f.host.isOn()).toBe(true)
+  })
+
+  it('does not show itself at all on a Mac until there is something to use there', async () => {
+    const f = setup({ platform: 'darwin' })
+    f.world.status = 'unavailable'
+    expect(await f.service.getSettings()).toMatchObject({ data: { offered: false } })
+    expect(await f.service.enable()).toMatchObject({ ok: false, error: { code: 'DESKTOP_CONTROL_UNSUPPORTED' } })
+    f.world.status = 'ready'
+    expect(await f.service.getSettings()).toMatchObject({ data: { offered: true, state: { status: 'off' } } })
+    // Linux says that it cannot be used, Windows that it is not out yet.
+    for (const platform of ['linux', 'win32'] as const) {
+      const other = setup({ platform })
+      other.world.status = 'unavailable'
+      expect(await other.service.getSettings()).toMatchObject({ data: { offered: true, state: { status: 'unavailable' } } })
+    }
   })
 
   it('waits for both macOS permissions, and opens the right settings page', async () => {

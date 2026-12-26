@@ -28,6 +28,9 @@ export interface AgentChild {
   on(event: 'error', listener: (error: Error) => void): unknown
 }
 
+/** 起助手时说好它能做什么。`look` 的那种手里没有鼠标键盘，叫它点它也点不了。 */
+export type AgentMode = 'look' | 'operate'
+
 export type AgentLoss =
   /** 起不来、自己退了、管道断了。 */
   | 'exited'
