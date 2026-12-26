@@ -117,7 +117,7 @@ function isIsoDate(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 40 && !Number.isNaN(Date.parse(value))
 }
 
-function isStoredTask(value: unknown): value is StoredTask {
+export function isStoredTask(value: unknown): value is StoredTask {
   return isRecord(value) && isText(value.taskId, 64) && Number.isSafeInteger(value.revision)
     && isNullable(value.templateId, isShortText) && isText(value.title) && isText(value.content, 100_000)
     && isAutomationSchedule(value.schedule) && typeof value.enabled === 'boolean' && isText(value.providerId)
@@ -126,7 +126,7 @@ function isStoredTask(value: unknown): value is StoredTask {
     && (value.before === undefined || isLocalSlot(value.before)) && Number.isSafeInteger(value.failures)
 }
 
-function isStoredRun(value: unknown): value is StoredRun {
+export function isStoredRun(value: unknown): value is StoredRun {
   return isRecord(value) && isText(value.runId, 64) && isNullable(value.taskId, isShortText) && isText(value.title)
     && isText(value.content, 100_000) && isText(value.providerId) && isNullable(value.folderId, isShortText)
     && isNullable(value.folderName, isShortText) && typeof value.notifyOnCompletion === 'boolean'

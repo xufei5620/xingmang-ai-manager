@@ -58,7 +58,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   }
 
   async function buildOverview(current: AutomationSession): Promise<AutomationOverview> {
-    await current.ready
+    await current.ready()
     const [aiOptions, launchAtLogin] = await Promise.all([
       environment.conversations.listAiOptions(current.getLease()).catch((error: unknown) => {
         environment.onError(error)

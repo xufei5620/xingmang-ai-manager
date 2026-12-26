@@ -11,6 +11,8 @@ export interface ArmedTask extends SlotMark {
 export interface DueTask {
   readonly taskId: string
   readonly slot: LocalSlot
+  /** 按哪一份时间算出来的。领号时拿它核对：客户可能刚好改了时间。 */
+  readonly schedule: AutomationSchedule
   readonly scheduledFor: Date
   /** 关机、睡眠错过以后补的那一次。错过几次都只给最近一次。 */
   readonly late: boolean
@@ -73,6 +75,7 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
       const outcome = await options.onDue({
         taskId,
         slot: found.slot,
+        schedule: task.schedule,
         scheduledFor: found.at,
         late: current.getTime() - found.at.getTime() > LATE_AFTER_MS,
       })
