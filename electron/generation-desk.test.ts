@@ -672,6 +672,24 @@ describe('checking the real charge afterwards', () => {
     expect(task).not.toHaveBeenCalled()
   })
 
+  it('lets go of an unclear order once it is proven to have cost nothing', async () => {
+    const f = await fixture()
+    const broken = async (): Promise<GenerationReply> => { throw new Error('reset') }
+    for (const [settlement, phase] of [
+      [{ debitQuota: 0, refundQuota: 0, checkedAt }, 'failed_confirmed_zero'],
+      [{ debitQuota: 9, refundQuota: 9, checkedAt }, 'failed_refunded_zero'],
+      [{ debitQuota: 9, refundQuota: 0, checkedAt }, 'pending_reconcile'],
+    ] as const) {
+      const value = f.input()
+      await expect(f.desk.generate(7, value, broken)).rejects.toThrow('reset')
+      await f.desk.settle(7, f.key(value), settlement, { source: null, micros: 0 })
+      expect(f.request(value).phase).toBe(phase)
+      const again = f.desk.generate(7, f.input({ operationId: value.operationId }), picture)
+      if (phase === 'pending_reconcile') await expect(again).rejects.toThrow(/还没有核对清楚/)
+      else expect(await again).toMatchObject({ sent: true })
+    }
+  })
+
   it('stays unverified while nothing is proven', async () => {
     const f = await fixture()
     const value = f.input()
@@ -778,7 +796,7 @@ describe('automatic work', () => {
     expect(await desk.generate(7, automatic(f, runId), send)).toMatchObject({ sent: true })
   })
 
-  it('ends a row of failures with a task that is fetched later, and counts one that cannot be stored', async () => {
+  it('ends a row of failures with a task that is fetched later, and counts one work only once', async () => {
     const f = await fixture()
     const runId = randomUUID()
     const fail = async (): Promise<GenerationReply> => ({ kind: 'failed', reason: '内容不符合要求' })
@@ -797,7 +815,12 @@ describe('automatic work', () => {
     // Asked for once more: this success was already counted.
     await f.desk.recover(7, f.key(first), { task: async () => [mp4] })
     expect(await failures()).toBe(1)
-    await f.desk.generate(7, second, task)
+    // The answer broke off after its number had come. That was counted, storing it later is not counted again.
+    await expect(f.desk.generate(7, second, async (context) => {
+      await task(context)
+      throw new Error('reset')
+    })).rejects.toThrow('reset')
+    expect(await failures()).toBe(2)
     vi.spyOn(results, 'stashGenerationResult').mockRejectedValueOnce(new Error('disk'))
     await f.desk.recover(7, f.key(second), { task: async () => [mp4] })
     expect(await failures()).toBe(2)

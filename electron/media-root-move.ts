@@ -688,10 +688,16 @@ async function enterRows(session: RecoverySession, older: string, account: strin
  * After a new installation the customer first went on with an older folder and
  * then points at the one it had been moved to. What was made in the older one
  * since then goes along: its rows, and its files that the newer one never had.
- * Only adds. Caller holds the locks of both.
+ * Only adds. Caller holds the locks of the older folder and of the inbox.
  */
 export async function carryIntoNewerRoot(session: RecoverySession, older: string, newer: string, to: MediaRootManifest): Promise<void> {
   const [from, target] = [older, newer].map((custom) => path.join(custom, accountScope(session)))
+  const release = tryRecoveryLock(path.join(target, '.canvas.lock'))
+  if (!release) throw new RecoveryBusy()
+  try { await carry(session, from, target, to) } finally { release() }
+}
+
+async function carry(session: RecoverySession, from: string, target: string, to: MediaRootManifest): Promise<void> {
   const since = fs.statSync(path.join(target, 'manifest.json')).mtimeMs
   const present = new Set((await listSource(target, session.assertCurrent)).files.map((file) => file.path))
   for (const file of (await listSource(from, session.assertCurrent)).files) {
@@ -821,6 +827,58 @@ async function inspectTarget(session: RecoverySession, table: MediaRootTable, cu
     || manifest.generation >= table.generation) refuse(usedFolderMessage)
 }
 
+/**
+ * A change of folder was cancelled while its target was not connected. What it
+ * had already done there is taken back once the folder is seen again. Without a
+ * journal and a credential nothing ever used it. Caller holds the inbox lock.
+ */
+async function restoreAbandoned(session: RecoverySession, table: MediaRootTable, custom: string): Promise<void> {
+  if (localPathPresentSync(transactionPath(session))) unverifiable()
+  const live = path.join(custom, accountScope(session))
+  const realm = path.dirname(live)
+  if (!recoveryDirectoryExists(realm)) return
+  const prefix = '.' + path.basename(live) + '.'
+  const left = (name: string, suffix: string) => name.startsWith(prefix) && name.endsWith(suffix)
+    ? [name.slice(prefix.length, -suffix.length)].filter(isRecoveryUuid) : []
+  const names = async () => {
+    const found = (await readDirectoryEntries(realm, 10_000, '素材文件夹')).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+    session.assertCurrent()
+    return found
+  }
+  const moves = path.join(live, 'moves', 'v1')
+  if (recoveryDirectoryExists(moves)) {
+    const manifest = parseMediaRootManifest(
+      await readMediaRootDocument(path.join(live, 'manifest.json'), session.assertCurrent), session.owner)
+    for (const entry of await readDirectoryEntries(moves, 1000, '搬家记录')) {
+      if (!manifest || manifest.rootId === table.activeRootId || !entry.isDirectory() || !isRecoveryUuid(entry.name)) continue
+      const move = await readMediaRootDocument(path.join(moves, entry.name, 'move.json'), session.assertCurrent)
+      if (localPathPresentSync(path.join(moves, entry.name, 'commit.json')) || !isRealmRecord(move)
+        || move.toRootId !== manifest.rootId || move.generation !== manifest.generation) continue
+      publishRecoveryDirectory(live, targetPaths(session, custom, entry.name).stage, session.assertCurrent)
+      break
+    }
+  }
+  const staged = (await names()).flatMap((name) => left(name, '.move'))
+  if (!recoveryDirectoryExists(live)) {
+    const aside = staged.map((id) => targetPaths(session, custom, id).previous).filter((directory) => recoveryDirectoryExists(directory))
+    if (aside.length > 1) unverifiable()
+    if (aside.length) publishRecoveryDirectory(aside[0], live, session.assertCurrent)
+  }
+  for (const id of staged) await removeStaged(targetPaths(session, custom, id).stage, id)
+}
+
+/** Called at login. An older folder that cannot be put right only stays out of reach itself. */
+export async function restoreAbandonedRoots(session: RecoverySession): Promise<void> {
+  const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+  if (!saved || localPathPresentSync(transactionPath(session))) return
+  for (const rootId of saved.table.fallbackRootIds) {
+    const location = saved.table.locations.get(rootId)
+    const found = location ? await findMediaRootDirectories(session, location) : []
+    if (found.length !== 1) continue
+    await session.locked(() => restoreAbandoned(session, saved.table, found[0])).catch(() => session.assertCurrent())
+  }
+}
+
 /** Copies this account's folder to a new place, checks every file, and only then uses the new one. */
 export async function moveMediaRoot(
   session: RecoverySession, directory: string, assertQuiet: () => void, options: MediaRootMoveOptions = {},
@@ -850,6 +908,7 @@ export async function moveMediaRoot(
       const toRootId = await claimMediaRootFolder(directory, assertCurrent)
       const places = known.get(toRootId) ?? []
       if (places.some((place) => path.relative(place, directory) !== '')) refuse('这个文件夹是另一个素材文件夹的复制件，请换一个。')
+      await restoreAbandoned(session, table, directory)
       await inspectTarget(session, table, directory, toRootId)
       const listing = await reading(session, () => listSource(source, assertCurrent))
       const space = await (options.readSpace ?? readDiskSpace)(directory)
@@ -895,6 +954,7 @@ export async function replaceLostMediaRoot(
       requireEvidence(!index.hasUncommittedRecords)
       const toRootId = await claimMediaRootFolder(directory, assertCurrent)
       if (table.locations.has(toRootId)) refuse('这个文件夹是另一个素材文件夹的复制件，请换一个。')
+      await restoreAbandoned(session, table, directory)
       await inspectTarget(session, table, directory, toRootId)
       const receipts = [...index.byId.values()]
       const transaction: MoveTransaction = {

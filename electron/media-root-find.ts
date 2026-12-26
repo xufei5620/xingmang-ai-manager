@@ -6,7 +6,7 @@ import { readRecoveryState, requireEvidence, type RecoverySession } from './reco
 import { ensureRecoveryDirectory, recoveryDirectoryExists, writeRecoveryJson } from './recovery-files'
 import { isRecoveryUuid } from './recovery-inbox-v1'
 import { objectIndex, validHint, volumeId, type Location } from './recovery-media-root'
-import { readRecoveryIndex } from './recovery-record-index'
+import { readRecoveryIndex, type RecoveryIndex } from './recovery-record-index'
 import { settleRecoveryAttempts, recoveryRoot } from './recovery-delivery'
 import { carryIntoNewerRoot } from './media-root-move'
 import { accountScope, locateMediaRoot, mediaRootTablePath } from './media-root-setup'
@@ -46,6 +46,14 @@ async function readManifest(session: RecoverySession, directory: string): Promis
     await readMediaRootDocument(path.join(account, 'manifest.json'), session.assertCurrent), session.owner)
 }
 
+/** Whether the catalogue of a folder has every work that was delivered to it, or to any folder when it is the one in use. */
+function holdsReceipts(session: RecoverySession, index: RecoveryIndex, directory: string, rootId: string, active: boolean): boolean {
+  const rows = objectIndex(path.join(directory, accountScope(session)))
+  return [...index.byId.values()].every(({ phase, asset, deliveryId }) =>
+    phase !== 'delivered' || asset.origin !== 'media' || !(active || asset.rootId === rootId)
+    || localPathPresentSync(path.join(rows, deliveryId.slice(0, 2), deliveryId + '.json')))
+}
+
 /**
  * Brings the recorded volume numbers up to date after the system numbered its
  * disks differently. The path is the recorded one, the marker and manifest must
@@ -59,6 +67,7 @@ export async function refreshMediaRootLocations(session: RecoverySession): Promi
   const saved = await readMediaRootTable(session, file)
   if (!saved) return false
   const { raw, table } = saved
+  const index = await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent)
   const locations = new Map(table.locations)
   for (const location of table.locations.values()) {
     const found = await findMediaRootDirectories(session, location)
@@ -67,7 +76,8 @@ export async function refreshMediaRootLocations(session: RecoverySession): Promi
     const matches = manifest?.rootId === location.rootId && (location.rootId === table.activeRootId
       ? manifest.generation === table.generation && isDeepStrictEqual(manifest.predecessorRootIds, table.fallbackRootIds)
       : manifest.generation < table.generation)
-    if (matches) locations.set(location.rootId, { ...location, volumeId: volumeId(found[0]) })
+    // A disk restored from an old image has the right marker and generation, but not what came later.
+    if (matches && holdsReceipts(session, index, found[0], location.rootId, location.rootId === table.activeRootId)) locations.set(location.rootId, { ...location, volumeId: volumeId(found[0]) })
   }
   if (isDeepStrictEqual(locations, table.locations)) return false
   await session.locked(async () => {
@@ -168,6 +178,9 @@ async function inspect(session: RecoverySession, directory: string) {
     requireEvidence(recorded)
     const present = await findMediaRootDirectories(session, recorded)
     if (present.some((entry) => path.relative(entry, directory) !== '')) refuse('原来的素材文件夹还在，这一个是复制件。')
+    if (!holdsReceipts(session, await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent), directory, rootId, true)) {
+      refuse('这个文件夹里缺少后来的作品，可能是以前的备份，请选最近使用的那一个。')
+    }
     table = { ...saved.table, locations: new Map(saved.table.locations).set(rootId, { rootId, ...location }) }
   } else {
     const predecessors = await predecessorLocations(session, directory, manifest)

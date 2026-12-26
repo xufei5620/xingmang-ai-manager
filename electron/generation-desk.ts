@@ -366,11 +366,15 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     await locked(desk, (store) => countOutcome(store, runId, failure)).catch(() => desk.session.assertCurrent())
   }
 
-  /** A task that ended after its run had gone on. A run nobody started automatically has nothing to count. */
-  async function countTask(desk: Desk, key: GenerationKey, result: GenerationRequest): Promise<void> {
+  /**
+   * A task that was fetched after its run had gone on ends a row of failures.
+   * One that cannot be stored is not counted: it may have been when the answer
+   * broke off, and a disk that takes nothing stops the next order anyway.
+   */
+  async function countFetchedTask(desk: Desk, key: GenerationKey): Promise<void> {
     await locked(desk, async (store) => {
       const runId = (await store.readEntry(key))?.runId
-      if (runId) await countOutcome(store, runId, result.phase === 'saved' ? null : notStoredReason)
+      if (runId) await countOutcome(store, runId, null)
     }).catch(() => desk.session.assertCurrent())
   }
 
@@ -710,7 +714,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         desk.session.assertCurrent()
         const result = await keep(desk, request, files)
         // Its outcome was still open when the run went on. A result that is already there was counted then.
-        if (request.phase === 'pending_reconcile') await countTask(desk, key, result)
+        if (request.phase === 'pending_reconcile' && result.phase === 'saved') await countFetchedTask(desk, key)
         return result
       }
       if (request.recovery !== saved.recovery || request.phase !== saved.phase) {
@@ -732,7 +736,10 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       requireEvidence(!desk.active.has(keyOf(key)) && request.phase !== 'not_submitted' && request.phase !== 'unconfirmed'
         && (!request.settlement || (request.settlement.debitQuota === settlement.debitQuota
           && request.settlement.refundQuota === settlement.refundQuota)))
-      const ended = request.phase.startsWith('failed_')
+      // An unclear order that brought nothing is over once it is proven to have cost nothing.
+      const held = desk.volatile.get(keyOf(key))
+      const empty = request.phase === 'pending_reconcile' && !request.assets.length && !held?.files && !held?.url
+      const ended = request.phase.startsWith('failed_') || empty
       return {
         settlement: request.settlement ?? settlement, chargeSource: charge.source, nextCheckAt: null,
         phase: ended && settlement.debitQuota === 0 ? 'failed_confirmed_zero'

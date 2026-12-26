@@ -686,6 +686,53 @@ describe('when a move cannot finish', () => {
     expect(f.table()).toMatchObject({ generation: 1 })
   })
 
+  it.each(['copy', 'verified', 'aside', 'placed'] as const)('takes back a cancelled move once its missing target is connected again (%s)', async (step) => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    const [oldA, oldB] = [tree(f.a), tree(f.b)]
+    cutPower(f, step)
+    await expect(f.move(f.a)).rejects.toThrow()
+    vi.restoreAllMocks()
+    await f.login()
+    fs.renameSync(f.a, f.a + '-unplugged')
+    await f.manager.mediaRoots.cancelMove(7)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    fs.renameSync(f.a + '-unplugged', f.a)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(tree(f.a)).toEqual(oldA)
+    expect(tree(f.b)).toEqual(oldB)
+    await f.move(f.a)
+    expect(f.table()).toMatchObject({ generation: 3, activeRootId: f.markerOf(f.a) })
+  })
+
+  it.each(['copy', 'placed'] as const)('uses a new folder again after its move was cancelled without it (%s)', async (step) => {
+    const f = fixture()
+    await f.deliver()
+    cutPower(f, step)
+    await expect(f.move(f.b)).rejects.toThrow()
+    vi.restoreAllMocks()
+    await f.login()
+    fs.renameSync(f.b, f.b + '-unplugged')
+    await f.manager.mediaRoots.cancelMove(7)
+    fs.renameSync(f.b + '-unplugged', f.b)
+    await f.login()
+    await f.move(f.b)
+    expect(works(f.account(f.b))).toEqual(works(f.account(f.a)))
+    expect(fs.readdirSync(path.dirname(f.account(f.b)))).toEqual(['user-7'])
+  })
+
+  it('never takes a folder apart that a finished move uses or used', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    await f.move(f.a)
+    await f.move(f.c)
+    const before = [f.a, f.b, f.c].map(tree)
+    await f.login()
+    expect([f.a, f.b, f.c].map(tree)).toEqual(before)
+  })
+
   it('respects a lock held by another process, and recovers when that process is killed', async () => {
     const f = fixture()
     await f.deliver()
@@ -726,6 +773,23 @@ describe('finding the media folder again', () => {
       ...table, locations: table.locations.map((entry: object) => ({ ...entry, volumeId: '9999999' })),
     })
     expect(await f.login()).toMatchObject({ mediaRoot: 'unavailable' })
+  })
+
+  it('neither follows nor accepts a disk that was restored from an old image', async () => {
+    const f = fixture()
+    await f.deliver()
+    copyTree(f.a, f.c)
+    await f.service().resumeVideoTask(1, 7, 'two')
+    fs.rmSync(f.a, { recursive: true })
+    // The image at the recorded place, its disk with another number.
+    copyTree(f.c, f.a)
+    const table = f.table()
+    save(path.join(f.registry, 'roots.json'), {
+      ...table, locations: table.locations.map((entry: object) => ({ ...entry, volumeId: '9999999' })),
+    })
+    expect(await f.login()).toMatchObject({ mediaRoot: 'unavailable' })
+    fs.rmSync(f.a, { recursive: true })
+    await expect(f.manager.mediaRoots.adopt(7, f.c)).rejects.toThrow(/缺少后来的作品/)
   })
 
   it('finds an earlier folder again when only its own disk got another number', async () => {
