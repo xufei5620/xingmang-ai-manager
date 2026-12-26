@@ -281,6 +281,7 @@ describe('canvas controller, boards', () => {
       await settleWork()
       return { ...opened, slow, quick, async finish() { answer(); await settleWork() } }
     }
+
     it('stays on the board that was chosen last, also when that one was open before', async () => {
       const { controller, quick, slow, finish } = await slowBoard()
       controller.board.open(quick)
