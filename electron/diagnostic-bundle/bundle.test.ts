@@ -263,7 +263,7 @@ describe('bundle redactor', () => {
   it('reads a long line once', () => {
     const redactor = createBundleRedactor(windowsContext)
     const started = Date.now()
-    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-', '~/a ', '%25', ' /a/b', '~\\', 'C:\\a b', '~a', `${windowsContext.userHome}x `, `${windowsContext.userHome} `]) redactor.text(filler.repeat(20_000))
+    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-', 'q-sign-', '~/a ', '%25', ' /a/b', '~\\', 'C:\\a b', '~a', `${windowsContext.userHome}x `, `${windowsContext.userHome} `]) redactor.text(filler.repeat(20_000))
     expect(Date.now() - started).toBeLessThan(5_000)
   })
 })

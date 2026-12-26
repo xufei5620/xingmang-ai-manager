@@ -28,8 +28,9 @@ const redacted = '[REDACTED]'
 const userLabel = '[USER]'
 
 // 对象存储的临时签名（COS 的 q-*、S3 / R2 的 X-Amz-*）。整段网址的查询参数前面已经整个拿掉，
-// 这里管的是单独打印出来的参数。
-const signedUrlParameter = /\b((?:q-(?:sign-[a-z-]+|signature|ak|key-time|header-list|url-param-list)|x-amz-[a-z-]+|x-cos-security-token|OSSAccessKeyId|Signature)=)[^&\s"'<>]+/gi
+// 这里管的是单独打印出来的参数。参数名限了长度：不限的话，一长串 `x-amz-x-amz-…` 每一段都要读到末尾，
+// 长度翻一倍、时间翻四倍。
+const signedUrlParameter = /\b((?:q-(?:sign-[a-z-]{1,255}|signature|ak|key-time|header-list|url-param-list)|x-amz-[a-z-]{1,255}|x-cos-security-token|OSSAccessKeyId|Signature)=)[^&\s"'<>]+/gi
 
 // 飞书的 app id 和按前缀认的 tenant / user access token。app_secret、tenant_access_token、bot_token
 // 这类带名字的由公用表的字段规则管。
