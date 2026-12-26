@@ -9,6 +9,24 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import type {
+  HarnessAdapter,
+  HarnessOutput,
+  HarnessResult,
+  HarnessSession,
+  HarnessSessionState,
+  HostCommand,
+  HostInteraction,
+  OpenSessionInput,
+  TurnCancelAccepted,
+} from "@codexhost/harness-adapter";
+import {
+  harnessIdSchema,
+  harnessModelRefSchema,
+  harnessPermissionModeIdSchema,
+  harnessThinkingOptionIdSchema,
+  hostInteractionIdSchema,
+} from "@codexhost/shared-contracts";
 import { XINGMANG_DSH_PATCH_FILENAME } from "@codexhost/adapter-deepseek-harness";
 import { WorkerHistoryStore } from "../runtime/history-store.js";
 import type { WorkerEvent } from "../runtime/protocol.js";
@@ -1369,6 +1387,342 @@ test("PR 2681: resume preserves stored vendorSessionId when nativeSessionId equa
   } finally {
     await worker.closeCleanly().catch(() => undefined);
     await modelServer.close();
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("PR 2681-15, 2681-16, 2681-17 & Small-2: evicts crashed session cleanly for resume, avoids pump deadlock on interaction.closed/respond errors, forbids swallowed stop/close failures, and resets thinkingOptionId=null", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-2681-r3-"));
+  const workspace = mkdtempSync(join(tmpdir(), "xm-worker-2681-r3-ws-"));
+  const events: WorkerEvent[] = [];
+
+  class AsyncEventQueue<T> {
+    readonly #items: Array<IteratorResult<T>> = [];
+    readonly #waiters: Array<(res: IteratorResult<T>) => void> = [];
+    #closed = false;
+
+    push(value: T): void {
+      if (this.#closed) return;
+      const res: IteratorResult<T> = { done: false, value };
+      const w = this.#waiters.shift();
+      if (w) w(res);
+      else this.#items.push(res);
+    }
+
+    end(): void {
+      if (this.#closed) return;
+      this.#closed = true;
+      while (this.#waiters.length > 0) {
+        this.#waiters.shift()?.({ done: true, value: undefined });
+      }
+    }
+
+    iterable(): AsyncIterable<T> {
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: () => {
+            const item = this.#items.shift();
+            if (item) return Promise.resolve(item);
+            if (this.#closed) return Promise.resolve({ done: true, value: undefined });
+            return new Promise((resolve) => this.#waiters.push(resolve));
+          },
+        }),
+      };
+    }
+  }
+
+  let openCount = 0;
+  let scenario: "interaction-closed" | "respond-fail-and-fault" | "stop-fail" | "close-fail" | "reset-effort" = "interaction-closed";
+  let lastQueue: AsyncEventQueue<HarnessOutput> | null = null;
+  let executedCommands: HostCommand[] = [];
+  let adapterCloseCount = 0;
+
+  const worker = new CodexHostWorker(stateDir, {
+    strictAbsoluteExecutables: false,
+    emit: (ev) => events.push(ev),
+    adapterFactory: () => {
+      openCount += 1;
+      const queue = new AsyncEventQueue<HarnessOutput>();
+      lastQueue = queue;
+      const harnessId = harnessIdSchema.parse("deepseek-harness");
+      const initialState: HarnessSessionState = {
+        effectiveModel: harnessModelRefSchema.parse({ id: "xingmang-gateway/deepseek-chat" }),
+        ...(scenario === "reset-effort"
+          ? { effectiveThinkingOptionId: harnessThinkingOptionIdSchema.parse("high") }
+          : {}),
+        effectivePermissionModeId: harnessPermissionModeIdSchema.parse("read-only"),
+      };
+      const session: HarnessSession = {
+        harnessId,
+        capabilities: {
+          streaming: true,
+          structuredActions: true,
+          approvals: true,
+          questions: true,
+          steer: { supported: false, transport: "unsupported", confirmation: "none" },
+          permissionModes: { supported: true, modes: [] },
+          models: { supported: true, staticCatalog: undefined },
+          thinking: { supported: true, staticOptions: [] },
+        } as unknown as HarnessSession["capabilities"],
+        initialState,
+        initialUsage: null,
+        outputs: queue.iterable(),
+        readSnapshot: async () => ({ ok: false, error: { code: "unsupported", message: "unsupported", retryable: false } }),
+        execute: (async (cmd: HostCommand): Promise<HarnessResult<TurnCancelAccepted | { completed: true } | { accepted: true } | { turnId: string }>> => {
+          executedCommands.push(cmd);
+          if (cmd.type === "model.select") {
+            return { ok: true, value: { completed: true } };
+          }
+          if (cmd.type === "thinking.select") {
+            return { ok: true, value: { completed: true } };
+          }
+          if (cmd.type === "permissionMode.select") {
+            return { ok: true, value: { completed: true } };
+          }
+          if (cmd.type === "turn.start") {
+            if (scenario === "interaction-closed") {
+              const interaction: HostInteraction = {
+                type: "approval",
+                interactionId: hostInteractionIdSchema.parse("int-close-1"),
+                turnId: cmd.turnId,
+                title: "Write file",
+                toolName: "edit",
+                subject: { type: "nativeAction" },
+                actions: [{ id: "allow-once", label: "Allow", effect: "allowOnce" }],
+              };
+              queue.push({ kind: "interaction", interaction });
+              queueMicrotask(() => {
+                queue.push({
+                  kind: "event",
+                  event: {
+                    type: "interaction.closed",
+                    interactionId: interaction.interactionId,
+                    turnId: cmd.turnId,
+                    reason: "cancelled",
+                  },
+                });
+                queue.push({
+                  kind: "event",
+                  event: {
+                    type: "turn.completed",
+                    turnId: cmd.turnId,
+                    outcome: { status: "succeeded" },
+                  },
+                });
+              });
+            } else if (scenario === "respond-fail-and-fault") {
+              const interaction: HostInteraction = {
+                type: "approval",
+                interactionId: hostInteractionIdSchema.parse("int-fail-resp"),
+                turnId: cmd.turnId,
+                title: "Run cmd",
+                toolName: "pwsh",
+                subject: { type: "nativeAction" },
+                actions: [{ id: "allow-once", label: "Allow", effect: "allowOnce" }],
+              };
+              queue.push({ kind: "interaction", interaction });
+            } else if (scenario === "reset-effort") {
+              queueMicrotask(() => {
+                queue.push({
+                  kind: "event",
+                  event: {
+                    type: "turn.completed",
+                    turnId: cmd.turnId,
+                    outcome: { status: "succeeded" },
+                  },
+                });
+              });
+            }
+            return { ok: true, value: { turnId: cmd.turnId } };
+          }
+          if (cmd.type === "interaction.respond") {
+            if (scenario === "respond-fail-and-fault") {
+              return { ok: false, error: { code: "invalidState", message: "interaction expired", retryable: false } };
+            }
+            return { ok: true, value: { accepted: true } };
+          }
+          if (cmd.type === "turn.cancel") {
+            if (scenario === "stop-fail") {
+              return { ok: false, error: { code: "nativeFailure", message: "cancel rejected", retryable: false } };
+            }
+            return { ok: true, value: { cancellationRequested: true } };
+          }
+          return { ok: true, value: { completed: true } };
+        }) as HarnessSession["execute"],
+        close: async () => {
+          if (scenario === "close-fail") {
+            throw new Error("session close failed");
+          }
+          queue.end();
+        },
+      };
+
+      const adapter: HarnessAdapter = {
+        harnessId,
+        inspect: async () => ({ status: "ready", catalog: { defaultModel: { id: "xingmang-gateway/deepseek-chat" }, models: [] }, permissionModes: [] } as never),
+        open: async (_input: OpenSessionInput) => ({ ok: true, value: session }),
+        close: async () => {
+          adapterCloseCount += 1;
+          if (scenario === "close-fail") {
+            throw new Error("adapter close failed");
+          }
+        },
+      };
+      return adapter;
+    },
+  });
+
+  try {
+    // 1. 2681-16: pump reads interaction.closed while approval is unanswered -> emits interactionClosed + late respond fails with INTERACTIVE_REQUEST_EXPIRED
+    await worker.handleCommandObject({
+      id: "open-1",
+      type: "open",
+      sessionId: "s-int-closed",
+      engine: "deepseek",
+      cwd: workspace,
+      sessionScope: "home",
+      permissionMode: "read-only",
+      provider: "xingmang-gateway",
+      baseUrl: "http://127.0.0.1:4123/v1",
+      apiKey: "sk-fake",
+    });
+    const send1Promise = worker.handleCommandObject({
+      id: "send-1",
+      type: "send",
+      sessionId: "s-int-closed",
+      text: "run",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await send1Promise;
+    const aprReq = events.find((e) => e.type === "approvalRequest" && e.sessionId === "s-int-closed");
+    assert.ok(aprReq && aprReq.type === "approvalRequest");
+    assert.ok(events.some((e) => e.type === "interactionClosed" && e.sessionId === "s-int-closed"));
+    await worker.handleCommandObject({
+      id: "late-apr",
+      type: "respondApproval",
+      approvalId: aprReq.approvalId,
+      decision: "allow",
+    });
+    assert.ok(events.some((e) => e.type === "error" && e.requestId === "late-apr" && e.code === "INTERACTIVE_REQUEST_EXPIRED"));
+
+    // 2. 2681-15 & 2681-16: interaction.respond error is NOT reported as done; session.faulted + EOF evicts session, closes adapter, emits sessionClosed, allows resume
+    scenario = "respond-fail-and-fault";
+    await worker.handleCommandObject({
+      id: "open-2",
+      type: "open",
+      sessionId: "s-fault",
+      engine: "deepseek",
+      cwd: workspace,
+      sessionScope: "home",
+      permissionMode: "read-only",
+      provider: "xingmang-gateway",
+      baseUrl: "http://127.0.0.1:4123/v1",
+      apiKey: "sk-fake",
+    });
+    const send2Promise = worker.handleCommandObject({
+      id: "send-2",
+      type: "send",
+      sessionId: "s-fault",
+      text: "trigger respond fail",
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    const apr2 = events.find((e) => e.type === "approvalRequest" && e.sessionId === "s-fault");
+    assert.ok(apr2 && apr2.type === "approvalRequest");
+    await worker.handleCommandObject({
+      id: "resp-fail",
+      type: "respondApproval",
+      approvalId: apr2.approvalId,
+      decision: "allow",
+    });
+    assert.ok(events.some((e) => e.type === "error" && e.requestId === "resp-fail"));
+    assert.equal(events.some((e) => e.type === "done" && e.requestId === "resp-fail"), false);
+
+    // DSH process crashes / EOF while active turn exists
+    lastQueue!.push({
+      kind: "event",
+      event: {
+        type: "session.faulted",
+        error: { code: "processExited", message: "DSH killed unexpectedly", retryable: false },
+      },
+    });
+    lastQueue!.end();
+    await send2Promise;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(events.some((e) => e.type === "sessionClosed" && e.sessionId === "s-fault"));
+    assert.ok(adapterCloseCount >= 1);
+
+    // Same sessionId resumes cleanly (must NOT throw "already active")
+    await worker.handleCommandObject({
+      id: "resume-2",
+      type: "resume",
+      sessionId: "s-fault",
+      engine: "deepseek",
+      cwd: workspace,
+      sessionScope: "home",
+      permissionMode: "read-only",
+      nativeSessionId: "s-fault",
+      provider: "xingmang-gateway",
+      baseUrl: "http://127.0.0.1:4123/v1",
+      apiKey: "sk-fake",
+    });
+    assert.ok(events.some((e) => e.type === "done" && e.requestId === "resume-2"));
+
+    // 3. 2681-17: stop failure and close failure emit error instead of fake done
+    scenario = "stop-fail";
+    const send3Promise = worker.handleCommandObject({
+      id: "send-stop-fail",
+      type: "send",
+      sessionId: "s-fault",
+      text: "hang for failed stop",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    await worker.handleCommandObject({
+      id: "stop-fail-req",
+      type: "stop",
+      sessionId: "s-fault",
+    });
+    assert.ok(events.some((e) => e.type === "error" && e.requestId === "stop-fail-req"));
+    assert.equal(events.some((e) => e.type === "done" && e.requestId === "stop-fail-req"), false);
+
+    scenario = "close-fail";
+    await worker.handleCommandObject({
+      id: "close-fail-req",
+      type: "close",
+      sessionId: "s-fault",
+    });
+    assert.ok(events.some((e) => e.type === "error" && e.requestId === "close-fail-req"));
+    assert.equal(events.some((e) => e.type === "done" && e.requestId === "close-fail-req"), false);
+    lastQueue!.end();
+    await send3Promise;
+
+    // 4. Small-2: thinkingOptionId: null resets effort to model default via model.select
+    scenario = "reset-effort";
+    executedCommands = [];
+    await worker.handleCommandObject({
+      id: "open-reset",
+      type: "open",
+      sessionId: "s-reset",
+      engine: "deepseek",
+      cwd: workspace,
+      sessionScope: "home",
+      permissionMode: "read-only",
+      provider: "xingmang-gateway",
+      baseUrl: "http://127.0.0.1:4123/v1",
+      apiKey: "sk-fake",
+    });
+    await worker.handleCommandObject({
+      id: "send-reset",
+      type: "send",
+      sessionId: "s-reset",
+      text: "reset thinking",
+      thinkingOptionId: null,
+    });
+    assert.ok(events.some((e) => e.type === "done" && e.requestId === "send-reset"));
+    assert.ok(executedCommands.some((c) => c.type === "model.select"));
+    assert.ok(openCount >= 3);
+  } finally {
+    await worker.shutdown().catch(() => undefined);
     rmSync(stateDir, { recursive: true, force: true });
     rmSync(workspace, { recursive: true, force: true });
   }

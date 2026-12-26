@@ -1,5 +1,9 @@
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  createLoopbackTurnGate,
+  LOOPBACK_TURN_GATE_REJECT_STATUS,
+} from '../loopback-turn-gate'
 import { mapErrorToNativeChatError } from '../types'
 import { startDeepSeekLoopbackGateway, type DeepSeekLoopbackGateway } from './loopback-gateway'
 
@@ -63,6 +67,12 @@ async function startFakeRelay(
   }
 }
 
+function createOpenTurnGate(turnKey = 'test-turn') {
+  const gate = createLoopbackTurnGate()
+  gate.openTurn(turnKey)
+  return gate
+}
+
 describe('DeepSeek loopback HTTP gateway', () => {
   const cleanups: Array<() => Promise<void>> = []
 
@@ -81,6 +91,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
       resolveUpstream,
       allowedModels: ['deepseek-flash', 'deepseek-v4-pro'],
       maxRequestBytes: 1024,
+      turnGate: createOpenTurnGate(),
     })
     cleanups.push(() => gateway.close())
 
@@ -180,6 +191,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({
         baseUrl: relay.baseUrl,
         apiKey: realKey,
@@ -249,6 +261,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gwStrict = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: false,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({
         baseUrl: relay.baseUrl,
         apiKey: realKey,
@@ -266,6 +279,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gwLoopback = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({
         baseUrl: relay.baseUrl,
         apiKey: realKey,
@@ -308,6 +322,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: secret }),
     })
     cleanups.push(() => gateway.close())
@@ -348,6 +363,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const zeroGateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({ baseUrl: zeroRelay.baseUrl, apiKey: secret }),
     })
     cleanups.push(() => zeroGateway.close())
@@ -375,6 +391,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-stream-key-123456' }),
     })
     cleanups.push(() => gateway.close())
@@ -447,6 +464,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
       requestTimeoutMs: 70,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({ baseUrl: upstreamUrl, apiKey: 'sk-state-seq-key' }),
     })
     cleanups.push(() => gateway.close())
@@ -544,6 +562,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: opaqueSecret }),
     })
     cleanups.push(() => gateway.close())
@@ -596,6 +615,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-sse-overflow-test' }),
     })
     cleanups.push(() => gateway.close())
@@ -632,6 +652,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       allowedModels: ['deepseek-chat', 'deepseek-reasoner'],
       resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-model-guard' }),
     })
@@ -705,6 +726,7 @@ describe('DeepSeek loopback HTTP gateway', () => {
 
     const gateway = await startDeepSeekLoopbackGateway({
       allowLoopbackUpstream: true,
+      turnGate: createOpenTurnGate(),
       connectTimeoutMs: 80,
       idleTimeoutMs: 120,
       resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-two-phase-timeout' }),
@@ -742,5 +764,186 @@ describe('DeepSeek loopback HTTP gateway', () => {
     await expect(idleRes.text()).rejects.toThrow()
     expect(gateway.getLastUpstreamError()?.statusCode).toBe(408)
     expect(gateway.getLastUpstreamError()?.code).toBe('NETWORK_ERROR')
+  })
+
+  it('2681-14: defaults turnGate fail-closed on POST (GET /v1/models allowed), returns non-retriable 403 TURN_NOT_ACTIVE without upstream hits or error pollution, and aborts in-flight requests when closed', async () => {
+    const relay = await startFakeRelay((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n')
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+    cleanups.push(() => relay.close())
+
+    // 1. No explicit turnGate -> fail-closed by default
+    const defaultClosed = await startDeepSeekLoopbackGateway({
+      allowLoopbackUpstream: true,
+      allowedModels: ['deepseek-chat'],
+      resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-gate-default-closed' }),
+    })
+    cleanups.push(() => defaultClosed.close())
+
+    const idleModels = await fetch(`${defaultClosed.baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${defaultClosed.token}` },
+    })
+    expect(idleModels.status).toBe(200)
+
+    const idlePost = await fetch(`${defaultClosed.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${defaultClosed.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [] }),
+    })
+    expect(idlePost.status).toBe(LOOPBACK_TURN_GATE_REJECT_STATUS)
+    expect(idlePost.headers.get('x-should-retry')).toBe('false')
+    expect(await idlePost.json()).toMatchObject({
+      error: {
+        type: 'permission_error',
+        code: 'TURN_NOT_ACTIVE',
+      },
+    })
+    expect(relay.records).toHaveLength(0)
+    expect(defaultClosed.getLastUpstreamError()).toBeUndefined()
+    expect(defaultClosed.getLastObservedUsage()).toBeUndefined()
+
+    // 2. Explicit turnGate: open -> forward -> close -> pre-headers abort returns 403 without failure pollution
+    const turnGate = createLoopbackTurnGate()
+    const gated = await startDeepSeekLoopbackGateway({
+      allowLoopbackUpstream: true,
+      turnGate,
+      connectTimeoutMs: 5_000,
+      idleTimeoutMs: 5_000,
+      resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-gate-explicit' }),
+    })
+    cleanups.push(() => gated.close())
+
+    turnGate.openTurn('turn-open-1')
+    const okPost = await fetch(`${gated.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gated.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [] }),
+    })
+    expect(okPost.status).toBe(200)
+    await okPost.text()
+    expect(relay.records).toHaveLength(1)
+
+    turnGate.closeTurn('completed', 'turn-open-1')
+    const postTurnIdle = await fetch(`${gated.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gated.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [] }),
+    })
+    expect(postTurnIdle.status).toBe(403)
+    expect(postTurnIdle.headers.get('x-should-retry')).toBe('false')
+    expect(relay.records).toHaveLength(1)
+    expect(gated.getLastObservedUsage()).toEqual({ inputTokens: 5, outputTokens: 3 })
+    expect(gated.getLastUpstreamError()).toBeUndefined()
+
+    // 3. Closing turnGate mid-flight aborts upstream before headers and emits 403 TURN_NOT_ACTIVE without recording failure
+    let abortedUpstream = false
+    let notifyHang!: () => void
+    const hangReached = new Promise<void>((resolve) => { notifyHang = resolve })
+    const hangRelay = await startFakeRelay((req, res) => {
+      res.on('close', () => {
+        if (!res.writableEnded) abortedUpstream = true
+      })
+      req.on('close', () => {
+        abortedUpstream = true
+      })
+      notifyHang()
+    })
+    cleanups.push(() => hangRelay.close())
+
+    const abortGate = createLoopbackTurnGate()
+    const abortGw = await startDeepSeekLoopbackGateway({
+      allowLoopbackUpstream: true,
+      turnGate: abortGate,
+      resolveUpstream: async () => ({ baseUrl: hangRelay.baseUrl, apiKey: 'sk-gate-abort' }),
+    })
+    cleanups.push(() => abortGw.close())
+
+    abortGate.openTurn('turn-abort-1')
+    const inflight = fetch(`${abortGw.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${abortGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    await hangReached
+    abortGate.closeTurn('stopped', 'turn-abort-1')
+    const abortedRes = await inflight
+    expect(abortedRes.status).toBe(403)
+    expect(abortedRes.headers.get('x-should-retry')).toBe('false')
+    expect(await abortedRes.json()).toMatchObject({
+      error: {
+        type: 'permission_error',
+        code: 'TURN_NOT_ACTIVE',
+      },
+    })
+    expect(abortGw.getLastUpstreamError()).toBeUndefined()
+    await vi.waitFor(() => expect(abortedUpstream).toBe(true))
+  })
+
+  it('2681 Small-3 & Small-5: records 413 body limit as ATTACHMENT_LIMIT_EXCEEDED and preserves prior turn success + usage when trailing request fails', async () => {
+    let phase: 'ok-usage' | 'trailing-fail' = 'ok-usage'
+    const relay = await startFakeRelay((_req, res) => {
+      if (phase === 'ok-usage') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('data: {"choices":[{"delta":{"content":"answer"}}]}\n\n')
+        res.write('data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":12,"total_tokens":52}}\n\n')
+        res.write('data: [DONE]\n\n')
+        res.end()
+        return
+      }
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'trailing background failure' } }))
+    })
+    cleanups.push(() => relay.close())
+
+    const turnGate = createLoopbackTurnGate()
+    const gateway = await startDeepSeekLoopbackGateway({
+      allowLoopbackUpstream: true,
+      turnGate,
+      maxRequestBytes: 512,
+      resolveUpstream: async () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-small-3-5' }),
+    })
+    cleanups.push(() => gateway.close())
+
+    turnGate.openTurn('t-limit-and-success')
+    const hugeRes = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ big: 'x'.repeat(1024) }),
+    })
+    expect(hugeRes.status).toBe(413)
+    const hugeJson = await hugeRes.json() as { error: { code?: string; message: string } }
+    expect(hugeJson.error.code).toBe('ATTACHMENT_LIMIT_EXCEEDED')
+    expect(gateway.getLastUpstreamError()).toMatchObject({
+      statusCode: 413,
+      code: 'ATTACHMENT_LIMIT_EXCEEDED',
+    })
+
+    gateway.resetObservedTurnState()
+    expect(gateway.hasSucceededRequestInTurn()).toBe(false)
+
+    phase = 'ok-usage'
+    const okRes = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [] }),
+    })
+    expect(okRes.status).toBe(200)
+    await okRes.text()
+    expect(gateway.hasSucceededRequestInTurn()).toBe(true)
+    expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 40, outputTokens: 12, totalTokens: 52 })
+
+    phase = 'trailing-fail'
+    const failRes = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [] }),
+    })
+    expect(failRes.status).toBe(500)
+    await failRes.text()
+    expect(gateway.hasSucceededRequestInTurn()).toBe(true)
+    expect(gateway.getTurnUsageSnapshot()).toEqual({ inputTokens: 40, outputTokens: 12, totalTokens: 52 })
   })
 })

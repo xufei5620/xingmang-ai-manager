@@ -12,6 +12,7 @@ import type {
   CodexhostTurnAttachmentInput,
   CodexhostWorkerModelSpec,
 } from '../../codexhost-host'
+import { readBoundedFile } from '../../bounded-file'
 import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { assertNoReparseComponents } from '../../safe-local-data'
@@ -22,6 +23,10 @@ import {
   type NativeChatAttachmentResolver,
   type NativeChatSupportedImageMime,
 } from '../attachments'
+import {
+  createLoopbackTurnGate,
+  type LoopbackTurnGate,
+} from '../loopback-turn-gate'
 import {
   formatNativeChatEffortLabel,
   normalizeNativeChatProviderOptions,
@@ -65,8 +70,8 @@ import {
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const DEFAULT_STOP_TIMEOUT_MS = 3_000
-const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
-const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
+const DEFAULT_CLOSE_TIMEOUT_MS = 8_000
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
 export const DEEPSEEK_PERMISSION_BOUNDARIES: readonly NativeChatPermissionBoundaryEntry[] = Object.freeze([
   {
@@ -153,9 +158,20 @@ interface ActiveTurnState {
   readonly turnId: string
   stopped: boolean
   settled: boolean
+  receivedAssistantText: boolean
   readonly startedActionIds: Set<string>
   readonly pendingApprovals: Set<string>
   readonly pendingQuestions: Set<string>
+}
+
+interface PendingQuestionOptionRow {
+  readonly displayedLabel: string
+  readonly rawValue: string
+}
+
+interface PendingQuestionMeta {
+  readonly sessionId: string
+  readonly optionRowsByQuestionId: ReadonlyMap<string, readonly PendingQuestionOptionRow[]>
 }
 
 interface ActiveDeepSeekSession {
@@ -164,10 +180,13 @@ interface ActiveDeepSeekSession {
   readonly providerId: string
   readonly allowedAttachmentDir: string
   readonly gateway: DeepSeekLoopbackGateway
+  readonly turnGate: LoopbackTurnGate
   readonly modelCatalogMap: ReadonlyMap<string, DeepSeekModelDefinition>
   modelId: string | null
   reasoningEffort: string | null
+  lastAppliedEffort: string | null
   permissionMode: ChatPermissionMode
+  stagingTurn: boolean
   activeTurn: ActiveTurnState | null
   closing: boolean
   disconnected: boolean
@@ -265,25 +284,34 @@ function decodeTrustedImageDataUrl(dataUrl: string, expectedMime: NativeChatSupp
   return bytes
 }
 
-function readTrustedLocalAttachmentBytes(localPath: string): Buffer {
+function resolveDefaultAttachmentTempRoot(platform: NodeJS.Platform = process.platform): string {
+  const baseTmp = os.tmpdir()
+  if (platform === 'win32') return baseTmp
+  try {
+    return fs.realpathSync(baseTmp)
+  } catch {
+    return baseTmp
+  }
+}
+
+async function readTrustedLocalAttachmentBytes(localPath: string): Promise<Buffer> {
   const safePath = validateTrustedAttachmentLocalPath(localPath)
   if (!safePath) {
     throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT)
   }
   try {
     assertNoReparseComponents(safePath, 'DeepSeek 附件文件')
-    const stat = fs.lstatSync(safePath)
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
-      throw new NativeChatAdapterError('BACKEND_GUARD_BLOCKED', NATIVE_CHAT_CUSTOMER_MESSAGES.BACKEND_GUARD_BLOCKED)
-    }
-    if (stat.size > MAX_ATTACHMENT_BYTES) {
-      throw new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED)
-    }
-    return fs.readFileSync(safePath)
+    return await readBoundedFile(safePath, MAX_ATTACHMENT_BYTES, 'DeepSeek 附件文件', {
+      originalPath: true,
+      assertCurrent: () => undefined,
+    })
   } catch (error) {
     if (error instanceof NativeChatAdapterError) throw error
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
       throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
+    }
+    if (error instanceof Error && /超过\s+\d+\s+KB\s+安全上限/u.test(error.message)) {
+      throw new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED)
     }
     throw new NativeChatAdapterError('BACKEND_GUARD_BLOCKED', NATIVE_CHAT_CUSTOMER_MESSAGES.BACKEND_GUARD_BLOCKED, { cause: error })
   }
@@ -327,7 +355,8 @@ export function createDeepSeekNativeChatAdapter(
   const listeners = new Set<(event: NativeChatAdapterEvent) => void>()
   const sessions = new Map<string, ActiveDeepSeekSession>()
   const approvalToSessionId = new Map<string, string>()
-  const questionToSessionId = new Map<string, string>()
+  const pendingQuestionMeta = new Map<string, PendingQuestionMeta>()
+  const pendingCleanups = new Set<Promise<void>>()
   const observedSecrets = new Set<string>()
 
   function trackSecret(secret: string | undefined): void {
@@ -369,6 +398,14 @@ export function createDeepSeekNativeChatAdapter(
     if (error instanceof NativeChatAdapterError) return error
 
     if (upstreamError) {
+      if (upstreamError.code === 'ATTACHMENT_LIMIT_EXCEEDED') {
+        const msg = sanitizeText(upstreamError.message) || NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED
+        return new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', msg, {
+          customerMessage: msg,
+          retryable: false,
+          statusCode: upstreamError.statusCode,
+        })
+      }
       const normalized = mapErrorToNativeChatError(
         {
           statusCode: upstreamError.statusCode,
@@ -406,20 +443,48 @@ export function createDeepSeekNativeChatAdapter(
     return mapErrorToNativeChatError(adapterErr, { redact: sanitizeText })
   }
 
+  function disconnectSession(
+    session: ActiveDeepSeekSession,
+    reason: string,
+    rawError: unknown,
+  ): void {
+    if (session.disconnected || session.closing) return
+    session.disconnected = true
+    session.closing = true
+    session.turnGate.dispose('session-disconnected')
+    session.gateway.abortActiveRequests()
+
+    const prevTurn = session.activeTurn
+    if (prevTurn) {
+      prevTurn.stopped = true
+      prevTurn.settled = true
+      clearTurnPendingMaps(prevTurn)
+      session.activeTurn = null
+    }
+    sessions.delete(session.nativeSessionId)
+
+    const cleanupTask = (async () => {
+      await session.gateway.close().catch(() => undefined)
+      await fs.promises.rm(session.allowedAttachmentDir, { recursive: true, force: true }).catch(() => undefined)
+    })().finally(() => {
+      pendingCleanups.delete(cleanupTask)
+    })
+    pendingCleanups.add(cleanupTask)
+
+    emitEvent({
+      type: 'disconnected',
+      nativeSessionId: session.nativeSessionId,
+      ...(prevTurn ? { turnId: prevTurn.turnId, requestId: prevTurn.requestId } : {}),
+      reason: sanitizeText(reason),
+      error: toNormalizedError(rawError),
+    })
+  }
+
   function handleHostEvent(event: CodexhostHostEvent): void {
     if (event.type === 'workerCrashed') {
-      const safeError = toNormalizedError(new Error(event.message))
+      const safeErrorObj = new Error(event.message)
       for (const session of [...sessions.values()]) {
-        if (session.disconnected) continue
-        session.disconnected = true
-        const activeTurn = session.activeTurn
-        emitEvent({
-          type: 'disconnected',
-          nativeSessionId: session.nativeSessionId,
-          ...(activeTurn ? { turnId: activeTurn.turnId, requestId: activeTurn.requestId } : {}),
-          reason: event.message,
-          error: safeError,
-        })
+        disconnectSession(session, event.message, safeErrorObj)
       }
       return
     }
@@ -430,8 +495,16 @@ export function createDeepSeekNativeChatAdapter(
     const turn = session.activeTurn
 
     switch (event.type) {
+      case 'sessionClosed': {
+        const msg = event.message || 'DeepSeek 会话进程已退出'
+        disconnectSession(session, msg, new Error(msg))
+        return
+      }
       case 'textDelta': {
         if (!turn || turn.stopped || turn.settled) return
+        if (event.channel !== 'reasoning' && event.delta.length > 0) {
+          turn.receivedAssistantText = true
+        }
         emitEvent({
           type: 'text-delta',
           nativeSessionId: session.nativeSessionId,
@@ -532,7 +605,22 @@ export function createDeepSeekNativeChatAdapter(
           return
         }
         turn.pendingQuestions.add(event.questionId)
-        questionToSessionId.set(event.questionId, session.nativeSessionId)
+        const optionRowsByQuestionId = new Map<string, readonly PendingQuestionOptionRow[]>()
+        for (const q of event.questions) {
+          if (q.type === 'choice') {
+            optionRowsByQuestionId.set(
+              q.id,
+              q.options.map((opt) => ({
+                displayedLabel: opt.label,
+                rawValue: opt.value,
+              })),
+            )
+          }
+        }
+        pendingQuestionMeta.set(event.questionId, {
+          sessionId: session.nativeSessionId,
+          optionRowsByQuestionId,
+        })
         emitEvent({
           type: 'question-requested',
           nativeSessionId: session.nativeSessionId,
@@ -541,6 +629,33 @@ export function createDeepSeekNativeChatAdapter(
           questionId: event.questionId,
           questions: convertWorkerQuestionsToChatItems(event.questions),
         })
+        return
+      }
+      case 'interactionClosed': {
+        if (event.kind === 'approval' && event.approvalId) {
+          approvalToSessionId.delete(event.approvalId)
+          turn?.pendingApprovals.delete(event.approvalId)
+        } else if (event.kind === 'question' && event.questionId) {
+          pendingQuestionMeta.delete(event.questionId)
+          turn?.pendingQuestions.delete(event.questionId)
+        }
+        if (turn && !turn.settled) {
+          const canceledActionId =
+            event.callId
+            || event.approvalId
+            || event.questionId
+            || event.interactionId
+          emitEvent({
+            type: 'action-completed',
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+            requestId: turn.requestId,
+            actionId: canceledActionId,
+            actionType: event.kind === 'question' ? 'question' : 'approval',
+            status: 'canceled',
+            error: '工具已撤回本次确认，未执行该操作',
+          })
+        }
         return
       }
       case 'usage': {
@@ -557,7 +672,12 @@ export function createDeepSeekNativeChatAdapter(
         return
       }
       case 'error': {
-        // 请求级错误在 runHostSendTurn 的 catch 中收口，此处只保留断连检测
+        if (
+          !event.requestId &&
+          (event.code === 'processExited' || event.code === 'unavailable' || event.code === 'sessionNotFound')
+        ) {
+          disconnectSession(session, event.message, new Error(event.message))
+        }
         return
       }
     }
@@ -625,15 +745,21 @@ export function createDeepSeekNativeChatAdapter(
   }
 
   async function createSessionAttachmentDir(): Promise<string> {
-    const baseRoot = deps.attachmentTempRoot ?? os.tmpdir()
+    const baseRoot = deps.attachmentTempRoot ?? resolveDefaultAttachmentTempRoot()
     const created = await fs.promises.mkdtemp(path.join(baseRoot, 'xm-dsh-att-'))
-    assertNoReparseComponents(created, 'DeepSeek 附件临时目录')
-    return created
+    try {
+      assertNoReparseComponents(created, 'DeepSeek 附件临时目录')
+      return created
+    } catch (error) {
+      await fs.promises.rm(created, { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
   }
 
   async function stageTurnAttachments(
     session: ActiveDeepSeekSession,
     attachments: NativeChatAdapterSendMessageInput['attachments'],
+    targetModelId: string | null,
   ): Promise<CodexhostTurnAttachmentInput[]> {
     if (!attachments || attachments.length === 0) return []
     const resolveAtt = deps.resolveAttachment
@@ -659,7 +785,7 @@ export function createDeepSeekNativeChatAdapter(
         if (!isSupportedNativeChatImageMime(resolved.mimeType)) {
           throw new NativeChatAdapterError('ATTACHMENT_IMAGES_UNSUPPORTED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_IMAGES_UNSUPPORTED)
         }
-        const selectedDef = session.modelId ? session.modelCatalogMap.get(session.modelId) : undefined
+        const selectedDef = targetModelId ? session.modelCatalogMap.get(targetModelId) : undefined
         if (selectedDef && selectedDef.supportsImages !== true && session.modelCatalogMap.size > 0) {
           throw new NativeChatAdapterError('ATTACHMENT_IMAGES_UNSUPPORTED', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_IMAGES_UNSUPPORTED)
         }
@@ -673,7 +799,7 @@ export function createDeepSeekNativeChatAdapter(
           }
           bytes = decodeTrustedImageDataUrl(validUrl, resolved.mimeType)
         } else if (resolved.localPath) {
-          bytes = readTrustedLocalAttachmentBytes(resolved.localPath)
+          bytes = await readTrustedLocalAttachmentBytes(resolved.localPath)
         } else {
           throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
         }
@@ -697,7 +823,7 @@ export function createDeepSeekNativeChatAdapter(
       } else if (resolved.text !== undefined) {
         fileBytes = Buffer.from(resolved.text, 'utf8')
       } else if (resolved.localPath) {
-        fileBytes = readTrustedLocalAttachmentBytes(resolved.localPath)
+        fileBytes = await readTrustedLocalAttachmentBytes(resolved.localPath)
       } else {
         throw new NativeChatAdapterError('ATTACHMENT_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND)
       }
@@ -714,6 +840,14 @@ export function createDeepSeekNativeChatAdapter(
       })
     }
     return results
+  }
+
+  async function cleanupStagedAttachmentFiles(staged: readonly CodexhostTurnAttachmentInput[]): Promise<void> {
+    await Promise.allSettled(
+      staged
+        .filter((att): att is Extract<CodexhostTurnAttachmentInput, { type: 'image' | 'file' }> => att.type !== 'text')
+        .map((att) => fs.promises.rm(att.path, { force: true })),
+    )
   }
 
   async function openOrResumeSession(
@@ -749,17 +883,20 @@ export function createDeepSeekNativeChatAdapter(
       : null
     const sessionId = requestedNativeId ?? `xm-dsh-${randomUUID()}`
 
-    const allowedAttachmentDir = await createSessionAttachmentDir()
+    let allowedAttachmentDir: string | null = null
     let gateway: DeepSeekLoopbackGateway | null = null
     let sessionObj: ActiveDeepSeekSession | null = null
     let hostSessionOpened = false
+    const turnGate = createLoopbackTurnGate()
 
     try {
+      allowedAttachmentDir = await createSessionAttachmentDir()
       gateway = await startDeepSeekLoopbackGateway({
         allowedModels: workerModels.map((m) => m.id),
         allowLoopbackUpstream: deps.allowLoopbackUpstream,
         connectTimeoutMs: deps.connectTimeoutMs,
         idleTimeoutMs: deps.idleTimeoutMs,
+        turnGate,
         resolveUpstream: async () => {
           const target = await deps.resolveUpstream({
             purpose: 'request',
@@ -778,15 +915,17 @@ export function createDeepSeekNativeChatAdapter(
         providerId,
         allowedAttachmentDir,
         gateway,
+        turnGate,
         modelCatalogMap,
         modelId: selectedModelId,
         reasoningEffort: input.reasoningEffort ?? null,
+        lastAppliedEffort: input.reasoningEffort ?? null,
         permissionMode: input.permissionMode,
+        stagingTurn: false,
         activeTurn: null,
         closing: false,
         disconnected: false,
       }
-      sessions.set(sessionId, sessionObj)
 
       const commonHostPayload = {
         sessionId,
@@ -829,24 +968,33 @@ export function createDeepSeekNativeChatAdapter(
         )
       }
 
+      const openedEffort = result.effectiveThinkingOptionId ?? input.reasoningEffort ?? null
+      sessionObj.lastAppliedEffort = openedEffort
+      sessions.set(sessionId, sessionObj)
+
       return {
         nativeSessionId: sessionId,
         resumed: Boolean(requestedNativeId),
         projectFolder: input.projectFolder,
         modelId: selectedModelId,
-        reasoningEffort: result.effectiveThinkingOptionId ?? input.reasoningEffort ?? null,
+        reasoningEffort: openedEffort,
         permissionMode: input.permissionMode,
         interactionMode: null,
       }
     } catch (error) {
-      sessions.delete(sessionId)
+      if (sessionObj && sessions.get(sessionId) === sessionObj) {
+        sessions.delete(sessionId)
+      }
+      turnGate.dispose('open-failed')
       if (hostSessionOpened) {
         await deps.codexhostHost.close(sessionId, closeTimeoutMs).catch(() => undefined)
       }
       if (gateway) {
         await gateway.close().catch(() => undefined)
       }
-      await fs.promises.rm(allowedAttachmentDir, { recursive: true, force: true }).catch(() => undefined)
+      if (allowedAttachmentDir) {
+        await fs.promises.rm(allowedAttachmentDir, { recursive: true, force: true }).catch(() => undefined)
+      }
       throw toAdapterError(error)
     }
   }
@@ -856,7 +1004,7 @@ export function createDeepSeekNativeChatAdapter(
       approvalToSessionId.delete(aprId)
     }
     for (const qId of turn.pendingQuestions) {
-      questionToSessionId.delete(qId)
+      pendingQuestionMeta.delete(qId)
     }
     turn.pendingApprovals.clear()
     turn.pendingQuestions.clear()
@@ -869,7 +1017,7 @@ export function createDeepSeekNativeChatAdapter(
       readonly text: string
       readonly attachments: CodexhostTurnAttachmentInput[]
       readonly modelId: string | null
-      readonly reasoningEffort: string | null
+      readonly reasoningEffort: string | null | undefined
       readonly wirePermission: CodexhostDeepSeekPermissionMode
       readonly signal?: AbortSignal
       readonly timeoutMs?: number
@@ -881,12 +1029,14 @@ export function createDeepSeekNativeChatAdapter(
         text: payload.text,
         ...(payload.attachments.length > 0 ? { attachments: payload.attachments } : {}),
         ...(payload.modelId ? { model: payload.modelId } : {}),
-        ...(payload.reasoningEffort ? { thinkingOptionId: payload.reasoningEffort } : {}),
+        ...(payload.reasoningEffort !== undefined ? { thinkingOptionId: payload.reasoningEffort } : {}),
         permissionMode: payload.wirePermission,
         ...(payload.timeoutMs !== undefined ? { timeoutMs: payload.timeoutMs } : {}),
         ...(payload.signal ? { signal: payload.signal } : {}),
       })
 
+      session.turnGate.closeTurn('completed', turn.requestId)
+      session.gateway.abortActiveRequests()
       turn.settled = true
       clearTurnPendingMaps(turn)
       if (session.activeTurn === turn) {
@@ -895,7 +1045,11 @@ export function createDeepSeekNativeChatAdapter(
       if (session.closing || session.disconnected || turn.stopped) return
 
       const upstreamErr = session.gateway.getLastUpstreamError()
-      if (sendResult.outcome === 'failed' || upstreamErr) {
+      const hasMainOutput =
+        Boolean(sendResult.text?.trim())
+        || turn.receivedAssistantText
+        || session.gateway.hasSucceededRequestInTurn()
+      if (sendResult.outcome === 'failed' || (upstreamErr && !hasMainOutput)) {
         emitEvent({
           type: 'turn-failed',
           nativeSessionId: session.nativeSessionId,
@@ -909,6 +1063,7 @@ export function createDeepSeekNativeChatAdapter(
       const finalUsage =
         normalizeNativeChatTokenUsage(sendResult.usage)
         ?? normalizeNativeChatTokenUsage(session.gateway.getLastObservedUsage())
+        ?? normalizeNativeChatTokenUsage(session.gateway.getTurnUsageSnapshot())
       emitEvent({
         type: 'turn-completed',
         nativeSessionId: session.nativeSessionId,
@@ -919,6 +1074,8 @@ export function createDeepSeekNativeChatAdapter(
         ...(sendResult.outcome ? { stopReason: sendResult.outcome } : {}),
       })
     } catch (error) {
+      session.turnGate.closeTurn('failed', turn.requestId)
+      session.gateway.abortActiveRequests()
       turn.settled = true
       clearTurnPendingMaps(turn)
       if (session.activeTurn === turn) {
@@ -943,11 +1100,14 @@ export function createDeepSeekNativeChatAdapter(
     if (input.skillIds && input.skillIds.length > 0) {
       throw new NativeChatAdapterError('SKILL_UNSUPPORTED', NATIVE_CHAT_CUSTOMER_MESSAGES.SKILL_UNSUPPORTED)
     }
+    if (input.signal?.aborted) {
+      throw new NativeChatAdapterError('ABORT_ERR', 'sendMessage aborted')
+    }
     const session = sessions.get(input.nativeSessionId)
     if (!session || session.closing || session.disconnected) {
       throw new NativeChatAdapterError('CONVERSATION_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.CONVERSATION_NOT_FOUND)
     }
-    if (session.activeTurn && !session.activeTurn.settled) {
+    if ((session.activeTurn && !session.activeTurn.settled) || session.stagingTurn) {
       throw new NativeChatAdapterError('TURN_ALREADY_RUNNING', NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING)
     }
     const wirePermission = mapChatPermissionToDeepSeek(input.permissionMode)
@@ -960,17 +1120,48 @@ export function createDeepSeekNativeChatAdapter(
 
     const nextModelId = input.modelId !== undefined ? input.modelId : session.modelId
     const nextEffort = input.reasoningEffort !== undefined ? input.reasoningEffort : session.reasoningEffort
+    const wireEffortToSend: string | null | undefined =
+      input.reasoningEffort === null
+        ? null
+        : nextEffort !== null
+          ? nextEffort
+          : session.lastAppliedEffort !== null
+            ? null
+            : undefined
+
+    session.stagingTurn = true
+    let stagedAttachments: CodexhostTurnAttachmentInput[] = []
+    try {
+      stagedAttachments = await stageTurnAttachments(session, input.attachments, nextModelId)
+    } finally {
+      session.stagingTurn = false
+    }
+
+    if (input.signal?.aborted) {
+      await cleanupStagedAttachmentFiles(stagedAttachments)
+      throw new NativeChatAdapterError('ABORT_ERR', 'sendMessage aborted after attachment staging')
+    }
+    if (sessions.get(input.nativeSessionId) !== session || session.closing || session.disconnected) {
+      await cleanupStagedAttachmentFiles(stagedAttachments)
+      throw new NativeChatAdapterError('CONVERSATION_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.CONVERSATION_NOT_FOUND)
+    }
+    if (session.activeTurn && !session.activeTurn.settled) {
+      await cleanupStagedAttachmentFiles(stagedAttachments)
+      throw new NativeChatAdapterError('TURN_ALREADY_RUNNING', NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING)
+    }
+
     session.modelId = nextModelId
     session.reasoningEffort = nextEffort
+    session.lastAppliedEffort = nextEffort
     session.permissionMode = input.permissionMode
 
-    const stagedAttachments = await stageTurnAttachments(session, input.attachments)
     const turnId = input.turnId?.trim() || `turn-${randomUUID()}`
     const turnState: ActiveTurnState = {
       requestId: input.requestId,
       turnId,
       stopped: false,
       settled: false,
+      receivedAssistantText: false,
       startedActionIds: new Set(),
       pendingApprovals: new Set(),
       pendingQuestions: new Set(),
@@ -979,6 +1170,7 @@ export function createDeepSeekNativeChatAdapter(
     session.activeTurn = turnState
     session.gateway.resetObservedTurnState()
     session.gateway.setExpectedModel(nextModelId)
+    session.turnGate.openTurn(input.requestId)
 
     emitEvent({
       type: 'turn-started',
@@ -994,7 +1186,7 @@ export function createDeepSeekNativeChatAdapter(
       text: input.text,
       attachments: stagedAttachments,
       modelId: nextModelId,
-      reasoningEffort: nextEffort,
+      reasoningEffort: wireEffortToSend,
       wirePermission,
       ...(input.signal ? { signal: input.signal } : {}),
       ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
@@ -1019,6 +1211,7 @@ export function createDeepSeekNativeChatAdapter(
       }
     }
     const turn = session.activeTurn
+    session.turnGate.closeTurn('stopped', turn?.requestId)
     session.gateway.abortActiveRequests()
     if (!turn) {
       return {
@@ -1031,12 +1224,12 @@ export function createDeepSeekNativeChatAdapter(
     turn.stopped = true
     clearTurnPendingMaps(turn)
     try {
-      await deps.codexhostHost.stop(session.nativeSessionId, input.timeoutMs ?? stopTimeoutMs)
+      const stopRes = await deps.codexhostHost.stop(session.nativeSessionId, input.timeoutMs ?? stopTimeoutMs)
       return {
         nativeSessionId: session.nativeSessionId,
         stoppedTurnId: turn.turnId,
         abortedUpstream: true,
-        stopped: true,
+        stopped: stopRes.stopped !== false,
       }
     } catch (error) {
       throw toAdapterError(error)
@@ -1046,9 +1239,9 @@ export function createDeepSeekNativeChatAdapter(
   async function respondApproval(
     input: NativeChatRespondApprovalInput,
   ): Promise<NativeChatRespondApprovalResult> {
-    const sessionId = approvalToSessionId.get(input.approvalId) ?? input.nativeSessionId
-    const session = sessions.get(sessionId)
-    if (!session || session.closing) {
+    const trackedSessionId = approvalToSessionId.get(input.approvalId)
+    const session = trackedSessionId ? sessions.get(trackedSessionId) : undefined
+    if (!session || session.closing || trackedSessionId !== input.nativeSessionId) {
       throw new NativeChatAdapterError(
         'INTERACTIVE_REQUEST_EXPIRED',
         NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
@@ -1074,9 +1267,10 @@ export function createDeepSeekNativeChatAdapter(
   async function respondQuestion(
     input: NativeChatRespondQuestionInput,
   ): Promise<NativeChatRespondQuestionResult> {
-    const sessionId = questionToSessionId.get(input.questionId) ?? input.nativeSessionId
+    const meta = pendingQuestionMeta.get(input.questionId)
+    const sessionId = meta?.sessionId ?? input.nativeSessionId
     const session = sessions.get(sessionId)
-    if (!session || session.closing) {
+    if (!session || session.closing || !meta) {
       throw new NativeChatAdapterError(
         'INTERACTIVE_REQUEST_EXPIRED',
         NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
@@ -1087,7 +1281,23 @@ export function createDeepSeekNativeChatAdapter(
     if (input.answers) {
       for (const [qId, selected] of Object.entries(input.answers)) {
         if (Array.isArray(selected) && selected.length > 0) {
-          mergedAnswers[qId] = [...selected]
+          const optionRows = meta.optionRowsByQuestionId.get(qId)
+          if (!optionRows || optionRows.length === 0) {
+            mergedAnswers[qId] = [...selected]
+            continue
+          }
+          const usedIndices = new Set<number>()
+          mergedAnswers[qId] = selected.map((choice) => {
+            const unusedIdx = optionRows.findIndex(
+              (row, idx) => !usedIndices.has(idx) && row.displayedLabel === choice,
+            )
+            if (unusedIdx !== -1) {
+              usedIndices.add(unusedIdx)
+              return optionRows[unusedIdx]!.rawValue
+            }
+            const firstMatch = optionRows.find((row) => row.displayedLabel === choice)
+            return firstMatch ? firstMatch.rawValue : choice
+          })
         }
       }
     }
@@ -1108,7 +1318,7 @@ export function createDeepSeekNativeChatAdapter(
       cancelled: isUnanswered,
       ...(input.signal ? { signal: input.signal } : {}),
     })
-    questionToSessionId.delete(input.questionId)
+    pendingQuestionMeta.delete(input.questionId)
     session.activeTurn?.pendingQuestions.delete(input.questionId)
     return {
       questionId: input.questionId,
@@ -1117,8 +1327,12 @@ export function createDeepSeekNativeChatAdapter(
     }
   }
 
-  async function cleanupSession(session: ActiveDeepSeekSession, timeoutMs: number): Promise<boolean> {
+  async function cleanupSession(
+    session: ActiveDeepSeekSession,
+    timeoutMs: number,
+  ): Promise<{ readonly closed: boolean; readonly timedOut: boolean; readonly error?: unknown }> {
     session.closing = true
+    session.turnGate.dispose('session-closed')
     if (session.activeTurn) {
       session.activeTurn.stopped = true
       clearTurnPendingMaps(session.activeTurn)
@@ -1126,16 +1340,29 @@ export function createDeepSeekNativeChatAdapter(
     }
     session.gateway.abortActiveRequests()
     let closedCleanly = true
+    let timedOut = false
+    let closeError: unknown
     try {
       const res = await deps.codexhostHost.close(session.nativeSessionId, timeoutMs)
       closedCleanly = res.closed !== false
-    } catch {
+      if (!closedCleanly) {
+        timedOut = true
+      }
+    } catch (error) {
       closedCleanly = false
+      closeError = error
+      const errCode = (error as { code?: unknown } | null)?.code
+      const errMsg = error instanceof Error ? error.message : String(error)
+      timedOut = errCode === 'workerTimeout' || /timed?\s*out|超时/iu.test(errMsg)
     }
     await session.gateway.close().catch(() => undefined)
     await fs.promises.rm(session.allowedAttachmentDir, { recursive: true, force: true }).catch(() => undefined)
     sessions.delete(session.nativeSessionId)
-    return closedCleanly
+    return {
+      closed: closedCleanly,
+      timedOut,
+      ...(closeError !== undefined ? { error: closeError } : {}),
+    }
   }
 
   async function close(options?: NativeChatCloseOptions): Promise<NativeChatCloseResult> {
@@ -1143,32 +1370,69 @@ export function createDeepSeekNativeChatAdapter(
     if (options?.nativeSessionId) {
       const target = sessions.get(options.nativeSessionId)
       if (!target) {
+        await Promise.allSettled([...pendingCleanups])
         return { closed: true, forced: false, timedOut: false }
       }
-      const ok = await cleanupSession(target, timeoutMs)
-      return { closed: ok, forced: false, timedOut: !ok }
+      const res = await cleanupSession(target, timeoutMs)
+      await Promise.allSettled([...pendingCleanups])
+      return { closed: res.closed, forced: false, timedOut: res.timedOut }
     }
 
     const targets = [...sessions.values()]
     const results = await Promise.all(targets.map((s) => cleanupSession(s, timeoutMs)))
+    await Promise.allSettled([...pendingCleanups])
     unsubscribeHost()
-    const allClosed = results.every(Boolean)
-    return { closed: allClosed, forced: false, timedOut: !allClosed }
+    const allClosed = results.every((r) => r.closed)
+    const anyTimedOut = results.some((r) => r.timedOut)
+    return { closed: allClosed, forced: false, timedOut: anyTimedOut }
   }
 
   async function forceTerminate(options?: NativeChatCloseOptions): Promise<void> {
     const timeoutMs = options?.timeoutMs ?? closeTimeoutMs
     if (options?.nativeSessionId) {
-      const target = sessions.get(options.nativeSessionId)
+      const targetId = options.nativeSessionId
+      const target = sessions.get(targetId)
+      let needsForceKill = true
       if (target) {
-        await cleanupSession(target, Math.min(timeoutMs, 1_500))
+        const res = await cleanupSession(target, timeoutMs)
+        needsForceKill = !res.closed
       }
+      let firstError: unknown
+      if (needsForceKill) {
+        try {
+          await deps.codexhostHost.forceTerminateSession(targetId)
+        } catch (killErr) {
+          firstError = killErr
+        }
+      }
+      await Promise.allSettled([...pendingCleanups])
+      if (firstError) throw firstError
       return
     }
+
     const targets = [...sessions.values()]
-    await Promise.allSettled(targets.map((s) => cleanupSession(s, Math.min(timeoutMs, 1_500))))
+    const cleanResults = await Promise.all(targets.map((s) => cleanupSession(s, timeoutMs)))
+    let firstError: unknown
+    for (let i = 0; i < targets.length; i += 1) {
+      const res = cleanResults[i]!
+      if (!res.closed) {
+        try {
+          await deps.codexhostHost.forceTerminateSession(targets[i]!.nativeSessionId)
+        } catch (killErr) {
+          if (!firstError) firstError = killErr
+        }
+      }
+    }
     unsubscribeHost()
-    await deps.codexhostHost.quiesce().catch(() => undefined)
+    await Promise.allSettled([...pendingCleanups])
+    try {
+      await deps.codexhostHost.quiesce()
+    } catch (quiesceErr) {
+      if (!firstError) firstError = quiesceErr
+    }
+    if (firstError) {
+      throw firstError
+    }
   }
 
   function subscribe(listener: (event: NativeChatAdapterEvent) => void): UiUnsubscribe {

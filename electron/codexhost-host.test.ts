@@ -1585,4 +1585,160 @@ describe('codexhost-host', () => {
       void currentChild
     }
   })
+
+  it('2681-15/16/17 & Small-2: forwards sessionClosed/interactionClosed, releases session resources, passes thinkingOptionId=null, and enforces forceTerminateSession', async () => {
+    const { appRoot, stateDir, workDir } = createFixtureDirs()
+    const attachDir = path.join(workDir, 'att-session')
+    fs.mkdirSync(attachDir, { recursive: true })
+    const validImg = path.join(attachDir, 'a.png')
+    fs.writeFileSync(validImg, 'png-bytes', 'utf8')
+    const fakeNode = path.join(workDir, 'fake-node.exe')
+    const fakeDsh = path.join(workDir, 'fake-dsh.mjs')
+    fs.writeFileSync(fakeNode, 'stub', 'utf8')
+    fs.writeFileSync(fakeDsh, '// stub\n', 'utf8')
+
+    let childRef: MockUtilityChild | null = null
+    let killBehavior: 'succeed' | 'throw' | 'still-alive' = 'succeed'
+    let inspectAlive = true
+    const killCalls: number[] = []
+    const events: CodexhostHostEvent[] = []
+
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      inspectProcessIdentity: async (pid) => ({
+        pid,
+        exists: inspectAlive,
+        commandLine: pid === 91001 ? 'dsh.exe --session s1' : 'other.exe',
+      }),
+      killTrackedChild: async (entry) => {
+        killCalls.push(entry.pid)
+        if (killBehavior === 'throw') {
+          throw new Error('kill blocked')
+        }
+        if (killBehavior === 'succeed') {
+          inspectAlive = false
+        }
+      },
+      forkWorker: () => {
+        const child = new MockUtilityChild(90001)
+        childRef = child
+        child.postMessage = (msg: unknown) => {
+          child.sentMessages.push(msg)
+          const req = msg as Record<string, unknown>
+          if (req.type === 'open') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'childProcess',
+                phase: 'spawned',
+                pid: 91001,
+                engine: 'deepseek',
+                detached: true,
+                command: 'dsh.exe',
+                startedAtMs: 1_000,
+                sessionId: req.sessionId,
+              })
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'open',
+                sessionId: req.sessionId,
+                result: { sessionId: req.sessionId, engine: 'deepseek', profile: 'default' },
+              })
+            })
+          } else if (req.type === 'send') {
+            queueMicrotask(() => child.emitWorkerMessage({
+              type: 'done',
+              requestId: req.id,
+              command: 'send',
+              sessionId: req.sessionId,
+              result: { sessionId: req.sessionId, turnId: 't-1', text: 'ok' },
+            }))
+          }
+        }
+        queueMicrotask(() => child.emitReady())
+        return child
+      },
+      platform: 'win32',
+    })
+
+    const unsub = host.subscribe((ev) => { events.push(ev) })
+    try {
+      await host.open({
+        sessionId: 'sess-host-r3',
+        engine: 'deepseek',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        allowedAttachmentDir: attachDir,
+        harnessLaunch: { nodeExecutable: fakeNode, entrypoint: fakeDsh },
+      })
+
+      // Small-2: null thinkingOptionId is preserved in wire message rather than dropped
+      await host.send({
+        sessionId: 'sess-host-r3',
+        text: 'reset effort',
+        thinkingOptionId: null,
+      })
+      const sendMsg = childRef!.sentMessages.find((m) => (m as { type?: string }).type === 'send') as Record<string, unknown>
+      expect(sendMsg.thinkingOptionId).toBeNull()
+
+      // 2681-16: interactionClosed forwarded with sanitized reason
+      childRef!.emitWorkerMessage({
+        type: 'interactionClosed',
+        sessionId: 'sess-host-r3',
+        interactionId: 'int-1',
+        kind: 'approval',
+        approvalId: 'apr-1',
+        reason: 'expired by runtime',
+      })
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'interactionClosed' && e.approvalId === 'apr-1')).toBe(true)
+      })
+
+      // 2681-17: forceTerminateSession rejects when kill throws or process still exists, succeeds when gone
+      killBehavior = 'throw'
+      await expect(host.forceTerminateSession('sess-host-r3')).rejects.toThrow()
+      killBehavior = 'still-alive'
+      inspectAlive = true
+      await expect(host.forceTerminateSession('sess-host-r3')).rejects.toThrow()
+      killBehavior = 'succeed'
+      await host.forceTerminateSession('sess-host-r3')
+      expect(killCalls).toContain(91001)
+
+      // 2681-15: sessionClosed evicts activeSessions & sessionAttachmentDirs
+      await host.open({
+        sessionId: 'sess-host-closed',
+        engine: 'deepseek',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        allowedAttachmentDir: attachDir,
+        harnessLaunch: { nodeExecutable: fakeNode, entrypoint: fakeDsh },
+      })
+      expect(host.getState().activeSessions).toContain('sess-host-closed')
+      childRef!.emitWorkerMessage({
+        type: 'sessionClosed',
+        sessionId: 'sess-host-closed',
+        reason: 'faulted',
+        code: 'processExited',
+        message: 'DSH crashed cleanly',
+      })
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'sessionClosed' && e.sessionId === 'sess-host-closed')).toBe(true)
+      })
+      await vi.waitFor(() => {
+        expect(host.getState().activeSessions).not.toContain('sess-host-closed')
+      })
+      await expect(host.send({
+        sessionId: 'sess-host-closed',
+        text: 'after sessionClosed',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+    } finally {
+      unsub()
+      await host.dispose().catch(() => undefined)
+    }
+  })
 })

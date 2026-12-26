@@ -510,3 +510,76 @@ test("PR 2681: xingmang-isolated disables llm-retry and sets zero-retry policy; 
     assert.equal(plugins.some((p) => p.id === "agent-instructions" || p.id === "skill-filesystem" || p.id === "tool-skill"), false);
   }
 });
+
+test("PR 2681-14 & 2681-20: disables goal/schedule wakeup plugins, sets tool-jobs completionDelivery=quiet, and accepts every bundled model reasoning level including max", () => {
+  const disabledSet = new Set<string>(DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS);
+  for (const requiredDisabled of ["goal", "goal-round-driver", "command-goal", "tool-goal", "tool-schedule"]) {
+    assert.equal(
+      disabledSet.has(requiredDisabled),
+      true,
+      `Expected ${requiredDisabled} in DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS`,
+    );
+  }
+
+  const modelsCatalogPath = resolve(VENDOR_ROOT, "..", "..", "bundled-catalog", "deepseek-codex-models", "models.json");
+  const catalogRaw = JSON.parse(readFileSync(modelsCatalogPath, "utf8")) as {
+    readonly models: Array<{
+      readonly slug: string;
+      readonly display_name?: string;
+      readonly context_window?: number;
+      readonly supported_reasoning_levels?: ReadonlyArray<{ readonly effort: string }>;
+    }>;
+  };
+  assert.ok(catalogRaw.models.length > 0, "Expected non-empty bundled DeepSeek model catalog");
+
+  for (const entry of catalogRaw.models) {
+    const effortMap: Record<string, string> = {};
+    for (const lvl of entry.supported_reasoning_levels ?? []) {
+      effortMap[lvl.effort] = lvl.effort;
+    }
+    assert.equal(Object.hasOwn(effortMap, "max"), true, `Expected bundled model ${entry.slug} to include max effort`);
+
+    for (const lvl of entry.supported_reasoning_levels ?? []) {
+      const yaml = buildDeepSeekIsolationPatchYaml({
+        mode: "native-workspace",
+        platform: "win32",
+        customProvider: {
+          provider: "xingmang-gateway",
+          api: "openai-completions",
+          baseURL: "http://127.0.0.1:4123/v1",
+          apiKeyEnv: "XINGMANG_MODEL_API_KEY",
+          models: [
+            {
+              id: entry.slug,
+              name: entry.display_name ?? entry.slug,
+              ...(typeof entry.context_window === "number" ? { contextWindow: entry.context_window } : {}),
+              input: ["text", "image"],
+              reasoningEfforts: effortMap,
+            },
+          ],
+        },
+        defaultModel: {
+          provider: "xingmang-gateway",
+          model: entry.slug,
+        },
+      });
+      const rows = parsePatchRows(yaml);
+      const inserts = (rows.find((r) => Array.isArray(r.insert))?.insert ?? []) as Array<Record<string, unknown>>;
+      const providerCfg = (inserts.find((item) => item.id === "llm-pi-ai-xingmang")?.config ?? {}) as Record<string, unknown>;
+      const models = (providerCfg.models ?? []) as Array<Record<string, unknown>>;
+      assert.equal(models.length, 1);
+      const configuredEfforts = (models[0]?.reasoningEfforts ?? {}) as Record<string, unknown>;
+      assert.equal(configuredEfforts[lvl.effort], lvl.effort, `Expected ${entry.slug} level ${lvl.effort} preserved`);
+
+      const preset = inserts.find((item) => item.id === `preset-${XINGMANG_DSH_AGENT_PRESET}`);
+      const presetPlugins = ((preset?.config as Record<string, unknown>)?.plugins ?? []) as Array<Record<string, unknown>>;
+      const pluginIds = presetPlugins.map((p) => p.id);
+      assert.equal(pluginIds.includes("tool-schedule"), false);
+      assert.equal(pluginIds.includes("command-goal"), false);
+      assert.equal(pluginIds.includes("tool-goal"), false);
+      const jobsPlugin = presetPlugins.find((p) => p.id === "tool-jobs");
+      assert.ok(jobsPlugin, "Expected tool-jobs plugin in native-workspace preset");
+      assert.deepEqual(jobsPlugin.config, { completionDelivery: "quiet" });
+    }
+  }
+});

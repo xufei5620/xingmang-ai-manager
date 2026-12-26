@@ -243,7 +243,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/modern/deepseek-harness-adapter.ts": {
-      "sha256": "56ded7447a5287b6fd9c9dbca570cf1ce474cbb9bf24156007638c673dd1c6bc",
+      "sha256": "74c996ee67dbd8bfec60284152ce2dd6e05f7e26e7c2e867e697f6e84126efaf",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/modern/event-gateway.ts": {
@@ -279,7 +279,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/modern/session.ts": {
-      "sha256": "fdd86b84bb769f6bd5dd153e5e492257fef03f12767352046772fa5c05bfb575",
+      "sha256": "a042b86fe23d17b68064458d3d7b2323e671a4ccc3a0da09d49bf7007e756ac5",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/modern/steer.ts": {
@@ -315,7 +315,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/xingmang-isolation.ts": {
-      "sha256": "d3432bb2541f2ee0a564a4bb6bc05ed2bf10751f3cca570d18e6c974605176ee",
+      "sha256": "f483bcc2bf4962a14405e43e93cdbf16c6b95e5b986be6126531f97b400ad4e2",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/tsconfig.json": {
@@ -491,11 +491,11 @@
       "origin": "xingmang-added"
     },
     "runtime/protocol.ts": {
-      "sha256": "20a340c4aa604cc132d87117fece76c8d8ac33c1e4bbf86dfefaafe837bca3fe",
+      "sha256": "3ff2a97e8eb37142f3766694ba9ea27f244999d503f9f8f7218d94636ad7ab3f",
       "origin": "xingmang-added"
     },
     "runtime/worker.ts": {
-      "sha256": "c07e9c6679fb1257134a0dedc0335aec13d22e90465d78aa425d468911faaaf3",
+      "sha256": "ec607d5a89de6b21a7d1109a836e5cc7bedc954beca167a46255a90fc439289e",
       "origin": "xingmang-added"
     },
     "test/deepseek-home-session.test.ts": {
@@ -515,7 +515,7 @@
       "origin": "xingmang-added"
     },
     "test/isolation-patch.test.ts": {
-      "sha256": "f6387b3fddf21492c0c9498809a2af99c38fc9cd7137ae6d01e899fbcfbb9bee",
+      "sha256": "1e7b98440069d43d7634daf75d8e16a7826819c1be8d89a50eafcdea6c2da6de",
       "origin": "xingmang-added"
     },
     "test/real-dsh-fake-model.real.test.ts": {
@@ -523,7 +523,7 @@
       "origin": "xingmang-added"
     },
     "test/worker-requirements.test.ts": {
-      "sha256": "784bf541ec107ec28bd46b57e65400c779ec817718eec959e0235dce1acbfcc4",
+      "sha256": "ff492ae354c78749bce4851cbb08530e1f29143a71a7a69a910e310645adb9e0",
       "origin": "xingmang-added"
     },
     "tsconfig.base.json": {

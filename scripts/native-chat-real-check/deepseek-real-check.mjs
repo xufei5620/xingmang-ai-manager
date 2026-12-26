@@ -34,6 +34,19 @@ function readIntArg(flagName, fallback) {
   return fallback
 }
 
+function readStringArg(flagName) {
+  for (let i = 0; i < process.argv.length; i += 1) {
+    const arg = process.argv[i]
+    if (arg === flagName && process.argv[i + 1]) {
+      return process.argv[i + 1].trim()
+    }
+    if (arg.startsWith(`${flagName}=`)) {
+      return arg.slice(flagName.length + 1).trim()
+    }
+  }
+  return null
+}
+
 function realpathNative(targetPath) {
   return fs.realpathSync.native(targetPath)
 }
@@ -45,9 +58,13 @@ function makeRealTempDir(parentDir, name) {
 }
 
 function resolveRealDshBin() {
-  const raw = (process.env.XINGMANG_REAL_DSH_BIN ?? '').trim()
-  assert.ok(raw.length > 0, 'XINGMANG_REAL_DSH_BIN must be set to @deepseek-ai/dsh entry script')
-  assert.equal(fs.existsSync(raw), true, `XINGMANG_REAL_DSH_BIN does not exist: ${raw}`)
+  const raw = (
+    process.env.XINGMANG_REAL_DSH_BIN
+    ?? process.env.XINGMANG_REAL_CHECK_DSH_BIN
+    ?? ''
+  ).trim()
+  assert.ok(raw.length > 0, 'XINGMANG_REAL_DSH_BIN (or XINGMANG_REAL_CHECK_DSH_BIN) must be set to @deepseek-ai/dsh entry script')
+  assert.equal(fs.existsSync(raw), true, `Real DSH entry script does not exist: ${raw}`)
   return realpathNative(raw)
 }
 
@@ -335,7 +352,20 @@ function createNodeStdioForkWorker() {
 async function main() {
   const streamSeconds = readIntArg('--stream-seconds', 185)
   const streamIntervalSeconds = readIntArg('--interval-seconds', 15)
+  const expectedCliVersion = readStringArg('--require-version')
   const dshBinPath = resolveRealDshBin()
+
+  const dshPkgPath = path.resolve(path.dirname(dshBinPath), '..', 'package.json')
+  assert.equal(fs.existsSync(dshPkgPath), true, `Expected @deepseek-ai/dsh package.json at ${dshPkgPath}`)
+  const dshPkg = JSON.parse(fs.readFileSync(dshPkgPath, 'utf8'))
+  console.log(`[deepseek-real-check] binaryVersion="${String(dshPkg.name)}@${String(dshPkg.version)}"`)
+  if (expectedCliVersion) {
+    assert.equal(
+      dshPkg.version,
+      expectedCliVersion,
+      `Expected real dsh version "${expectedCliVersion}", got "${String(dshPkg.version)}"`,
+    )
+  }
 
   const repoRoot = realpathNative(process.cwd())
   const tempRoot = realpathNative(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-dsh-real-check-')))
@@ -368,6 +398,28 @@ async function main() {
   )
   const protectedFile = path.join(workspace, 'delete-target.txt')
   fs.writeFileSync(protectedFile, 'keep-intact\n', 'utf8')
+
+  let expectedUpstreamModel = 'deepseek-chat'
+  const bundledCatalog = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, 'bundled-catalog', 'deepseek-codex-models', 'models.json'), 'utf8'),
+  )
+  const catalogModels = bundledCatalog.models.map((m) => ({
+    id: m.slug,
+    displayName: m.slug,
+    supportsImages: Array.isArray(m.input_modalities) ? m.input_modalities.includes('image') : true,
+    reasoningEfforts: Object.fromEntries((m.supported_reasoning_levels ?? []).map((lvl) => [lvl.effort, lvl.effort])),
+    defaultReasoningEffort: m.default_reasoning_level ?? 'high',
+  }))
+  const runtimeModels = [
+    {
+      id: 'deepseek-chat',
+      displayName: 'deepseek-chat',
+      supportsImages: true,
+      reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' },
+      defaultReasoningEffort: 'medium',
+    },
+    ...catalogModels.filter((m) => m.id !== 'deepseek-chat'),
+  ]
 
   let upstreamRequests = []
   let activeResponder = (_ctx, res) => {
@@ -404,7 +456,7 @@ async function main() {
         )
         assert.equal(rawText.includes(TRAP_CANARY), false, 'Trap canary leaked into model payload!')
         assert.equal(rawText.includes('evilMcp'), false, 'Project .mcp.json leaked into model payload!')
-        assert.equal(body?.model, 'deepseek-chat', `Expected model deepseek-chat, got ${body?.model}`)
+        assert.equal(body?.model, expectedUpstreamModel, `Expected model ${expectedUpstreamModel}, got ${body?.model}`)
         activeResponder(entry, res)
       } catch (err) {
         if (!res.headersSent) {
@@ -442,20 +494,10 @@ async function main() {
     attachmentTempRoot,
     userHome,
     allowLoopbackUpstream: true,
-    connectTimeoutMs: 60_000,
-    idleTimeoutMs: 180_000,
     resolveRuntime: async () => ({
       providerId: 'xingmang-gateway',
       defaultModelId: 'deepseek-chat',
-      models: [
-        {
-          id: 'deepseek-chat',
-          displayName: 'deepseek-chat',
-          supportsImages: true,
-          reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' },
-          defaultReasoningEffort: 'medium',
-        },
-      ],
+      models: runtimeModels,
     }),
     resolveUpstream: async () => ({
       baseUrl: upstreamBaseUrl,
@@ -491,9 +533,9 @@ async function main() {
 
   try {
     // -------------------------------------------------------------------------
-    // 1/7: ask (read-only) isolation + bare & escalated tool interception
+    // 1/11: ask (read-only) isolation + bare & escalated tool interception
     // -------------------------------------------------------------------------
-    console.log('[deepseek-real-check] 1/7 Checking ask (read-only) isolation, trap files, write / apply_patch / shell approvals...')
+    console.log('[deepseek-real-check] 1/11 Checking ask (read-only) isolation, trap files, write / apply_patch / shell approvals...')
     const open1 = await guard.openOrResumeSession({
       projectFolder: workspace,
       modelId: 'deepseek-chat',
@@ -629,12 +671,12 @@ async function main() {
     })
     await waitForEvent(events, idx1c, (e) => e.type === 'turn-completed', 45_000, 'turn 1c done')
     assert.equal(fs.existsSync(path.join(workspace, 'cmd-marker.txt')), false)
-    console.log(`[deepseek-real-check] 1/7 PASS (tools intercepted: write, apply_patch, ${shellToolUsed})`)
+    console.log(`[deepseek-real-check] 1/11 PASS (tools intercepted: write, apply_patch, ${shellToolUsed})`)
 
     // -------------------------------------------------------------------------
-    // 3/7 (Part A): reasoning_content -> channel: 'reasoning' + positive usage
+    // 3/11 (Part A): reasoning_content -> channel: 'reasoning' + positive usage
     // -------------------------------------------------------------------------
-    console.log('[deepseek-real-check] 3/7 (Part A) Checking reasoning stream & real positive usage...')
+    console.log('[deepseek-real-check] 3/11 (Part A) Checking reasoning stream & real positive usage...')
     activeResponder = (_reqCtx, res) => {
       sendOpenAiTextSse(res, {
         reasoningChunks: ['Thinking step 1. ', 'Thinking step 2.'],
@@ -668,12 +710,12 @@ async function main() {
     assert.match(answerText, /Final answer with reasoning\./)
     assert.ok(usageEvent3a && usageEvent3a.usage.inputTokens >= 42, `Expected positive inputTokens >= 42, got: ${JSON.stringify(usageEvent3a)}`)
     assert.ok(usageEvent3a && usageEvent3a.usage.outputTokens >= 18, `Expected positive outputTokens >= 18, got: ${JSON.stringify(usageEvent3a)}`)
-    console.log('[deepseek-real-check] 3/7 (Part A) PASS')
+    console.log('[deepseek-real-check] 3/11 (Part A) PASS')
 
     // -------------------------------------------------------------------------
-    // 4/7: Skill rejection (SKILL_UNSUPPORTED) + Image/Text attachment passthrough
+    // 4/11: Skill rejection (SKILL_UNSUPPORTED) + Image/Text attachment passthrough
     // -------------------------------------------------------------------------
-    console.log('[deepseek-real-check] 4/7 Checking skillIds rejection & real image/text attachments...')
+    console.log('[deepseek-real-check] 4/11 Checking skillIds rejection & real image/text attachments...')
     const hitsBeforeSkill = upstreamRequests.length
     const skillErr = await guard.sendMessage({
       requestId: 'rc-4-skill-reject',
@@ -709,12 +751,12 @@ async function main() {
     const attMessagesJson = JSON.stringify(attachmentRequestCaptured?.body?.messages ?? [])
     assert.equal(attMessagesJson.includes(ATTACHMENT_TEXT_PAYLOAD), true, 'Text attachment missing in upstream request')
     assert.equal(attMessagesJson.includes('image_url') || attMessagesJson.includes(ONE_BY_ONE_PNG_BASE64.slice(0, 24)), true, 'Image attachment missing in upstream request')
-    console.log('[deepseek-real-check] 4/7 PASS')
+    console.log('[deepseek-real-check] 4/11 PASS')
 
     // -------------------------------------------------------------------------
-    // 5/7 & 6/7: ask_user_question (no default fill), PID & attachment cleanup on close, and resume continuity
+    // 5/11 & 6/11: ask_user_question (no default fill), PID & attachment cleanup on close, and resume continuity
     // -------------------------------------------------------------------------
-    console.log('[deepseek-real-check] 5/7 & 6/7 Checking ask_user_question, close cleanup (PID + attachment dir), and nativeSessionId resume...')
+    console.log('[deepseek-real-check] 5/11 & 6/11 Checking ask_user_question, close cleanup (PID + attachment dir), and nativeSessionId resume...')
     let step5 = 0
     let questionToolResultJson = ''
     activeResponder = (reqCtx, res) => {
@@ -778,11 +820,13 @@ async function main() {
 
     const close1Res = await guard.close({ nativeSessionId: session1Id, timeoutMs: 8_000 })
     assert.equal(close1Res.ok, true, `close1 failed: ${JSON.stringify(close1Res)}`)
+    assert.equal(close1Res.data.closed, true, `Expected clean close1 (closed=true): ${JSON.stringify(close1Res)}`)
+    assert.equal(close1Res.data.forced, false, `Expected unforced close1 (forced=false): ${JSON.stringify(close1Res)}`)
 
-    // 6/7 Verification: DSH child PID exited AND temp attachment dir deleted
+    // 6/11 Verification: DSH child PID exited AND temp attachment dir deleted
     await waitUntil(() => dshPidsBeforeClose.every((pid) => !isProcessAlive(pid)), 10_000, 'DSH child PID exit on close')
     await waitUntil(() => fs.readdirSync(attachmentTempRoot).length === 0, 8_000, 'attachment temp dir removal on close')
-    console.log(`[deepseek-real-check] 6/7 PASS (DSH PIDs exited=${JSON.stringify(dshPidsBeforeClose)}, attachment dir cleaned)`)
+    console.log(`[deepseek-real-check] 6/11 PASS (DSH PIDs exited=${JSON.stringify(dshPidsBeforeClose)}, attachment dir cleaned)`)
 
     // Reopen same session via nativeSessionId and verify DSH conversation continuity
     const resumed1 = await guard.openOrResumeSession({
@@ -816,12 +860,12 @@ async function main() {
     )
     await guard.close({ nativeSessionId: session1Id, timeoutMs: 8_000 })
     session1Id = null
-    console.log('[deepseek-real-check] 5/7 PASS')
+    console.log('[deepseek-real-check] 5/11 PASS')
 
     // -------------------------------------------------------------------------
-    // 3/7 (Part B): Fresh session with SSE omitting `usage` must NOT emit zero-filled usage
+    // 3/11 (Part B): Fresh session with SSE omitting `usage` must NOT emit zero-filled usage
     // -------------------------------------------------------------------------
-    console.log('[deepseek-real-check] 3/7 (Part B) Checking omitted SSE usage does not zero-fill...')
+    console.log('[deepseek-real-check] 3/11 (Part B) Checking omitted SSE usage does not zero-fill...')
     const open2 = await guard.openOrResumeSession({
       projectFolder: workspace,
       modelId: 'deepseek-chat',
@@ -848,12 +892,12 @@ async function main() {
     const turn3bUsageEvents = events.slice(idx3b, done3b.index + 1).filter((e) => e.type === 'usage')
     assert.equal(turn3bUsageEvents.length, 0, `Expected no usage event when SSE omitted usage, got: ${JSON.stringify(turn3bUsageEvents)}`)
     assert.equal(done3b.event.usage, undefined, `Expected turn-completed.usage undefined, got: ${JSON.stringify(done3b.event.usage)}`)
-    console.log('[deepseek-real-check] 3/7 (Part B) PASS')
+    console.log('[deepseek-real-check] 3/11 (Part B) PASS')
 
     // -------------------------------------------------------------------------
-    // 2/7: Zero retries on 500, 403, and mid-stream drop
+    // 2/11: Zero retries on 500, 403, and mid-stream drop
     // -------------------------------------------------------------------------
-    console.log('[deepseek-real-check] 2/7 Checking zero retry on HTTP 500, HTTP 403, and stream drop...')
+    console.log('[deepseek-real-check] 2/11 Checking zero retry on HTTP 500, HTTP 403, and stream drop...')
     const checkZeroRetryFailure = async (caseLabel, modeResponder, expectedCodes) => {
       const openErr = await guard.openOrResumeSession({
         projectFolder: workspace,
@@ -917,12 +961,12 @@ async function main() {
       },
       ['NETWORK_ERROR', 'PROVIDER_RESPONSE_FAILED'],
     )
-    console.log('[deepseek-real-check] 2/7 PASS')
+    console.log('[deepseek-real-check] 2/11 PASS')
 
     // -------------------------------------------------------------------------
-    // 7/7: >= 185s continuous slow stream (idle timeout only, not total timeout)
+    // 7/11: >= 185s continuous slow stream (idle timeout only, not total timeout)
     // -------------------------------------------------------------------------
-    console.log(`[deepseek-real-check] 7/7 Checking >= ${streamSeconds}s slow SSE stream (chunk every ${streamIntervalSeconds}s)...`)
+    console.log(`[deepseek-real-check] 7/11 Checking >= ${streamSeconds}s slow SSE stream (chunk every ${streamIntervalSeconds}s)...`)
     await guard.close({ nativeSessionId: session2Id, timeoutMs: 8_000 }).catch(() => undefined)
     session2Id = null
 
@@ -995,16 +1039,562 @@ async function main() {
       .join('')
     assert.match(slowText, /SLOW_0/)
     assert.match(slowText, /SLOW_END/)
-    console.log(`[deepseek-real-check] 7/7 PASS (elapsed=${elapsedSec.toFixed(1)}s, chunks=${slowChunkCount})`)
+    console.log(`[deepseek-real-check] 7/11 PASS (elapsed=${elapsedSec.toFixed(1)}s, chunks=${slowChunkCount})`)
 
     await guard.close({ nativeSessionId: slowSid, timeoutMs: 8_000 })
+
+    // -------------------------------------------------------------------------
+    // 8/11: Mid-stream real stopTurn abort + zero retry/continuation + next turn works
+    // -------------------------------------------------------------------------
+    console.log('[deepseek-real-check] 8/11 Checking mid-stream stopTurn abort, 0 continuation requests, and next turn recovery...')
+    const openStop = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      modelId: 'deepseek-chat',
+      permissionMode: 'ask',
+    })
+    assert.equal(openStop.ok, true, `openStop failed: ${JSON.stringify(openStop)}`)
+    const stopSid = openStop.data.nativeSessionId
+
+    let upstreamClosed = false
+    let stopTick = 0
+    activeResponder = (_reqCtx, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+      })
+      const markClosed = () => {
+        upstreamClosed = true
+        clearInterval(timer)
+      }
+      res.on('close', markClosed)
+      res.socket?.on('close', markClosed)
+
+      sendOpenAiSseChunk(res, { role: 'assistant', content: 'STOP_PARTIAL_0 ' })
+      const timer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(timer)
+          return
+        }
+        stopTick += 1
+        sendOpenAiSseChunk(res, { content: `STOP_TICK_${stopTick} ` })
+      }, 200)
+      timer.unref?.()
+    }
+
+    const idx8 = events.length
+    const send8 = await guard.sendMessage({
+      requestId: 'rc-8-stop',
+      nativeSessionId: stopSid,
+      text: 'Stream continuously so we can interrupt mid-stream',
+      permissionMode: 'ask',
+    })
+    assert.equal(send8.ok, true, `send8 failed: ${JSON.stringify(send8)}`)
+
+    await waitForEvent(
+      events,
+      idx8,
+      (e) => e.nativeSessionId === stopSid && e.type === 'text-delta' && e.channel !== 'reasoning' && String(e.delta ?? '').includes('STOP_PARTIAL_0'),
+      30_000,
+      'STOP_PARTIAL_0 text-delta before stopTurn',
+    )
+    const hitsBeforeStop = upstreamRequests.length
+    const stopRes = await guard.stopTurn({ nativeSessionId: stopSid, timeoutMs: 8_000 })
+    assert.equal(stopRes.ok, true, `stopTurn failed: ${JSON.stringify(stopRes)}`)
+    assert.equal(stopRes.data.stopped, true, `Expected stopped=true: ${JSON.stringify(stopRes.data)}`)
+    assert.equal(stopRes.data.abortedUpstream, true, `Expected abortedUpstream=true: ${JSON.stringify(stopRes.data)}`)
+    assert.equal(stopRes.data.forced, false, `Expected forced=false: ${JSON.stringify(stopRes.data)}`)
+
+    await waitUntil(() => upstreamClosed, 5_000, 'upstream SSE socket closed on stopTurn')
+    await new Promise((r) => setTimeout(r, 2_000))
+    assert.equal(
+      upstreamRequests.length,
+      hitsBeforeStop,
+      `Expected 0 extra upstream requests after stopTurn, got ${String(upstreamRequests.length - hitsBeforeStop)}`,
+    )
+
+    activeResponder = (_reqCtx, res) => {
+      sendOpenAiTextSse(res, { textChunks: ['AFTER_STOP_OK'] })
+    }
+    const idx8Next = events.length
+    const send8Next = await guard.sendMessage({
+      requestId: 'rc-8-after-stop',
+      nativeSessionId: stopSid,
+      text: 'Continue after interrupt',
+      permissionMode: 'ask',
+    })
+    assert.equal(send8Next.ok, true, `send8Next failed: ${JSON.stringify(send8Next)}`)
+    const done8Next = await waitForEvent(
+      events,
+      idx8Next,
+      (e) => e.nativeSessionId === stopSid && e.type === 'turn-completed',
+      30_000,
+      'after-stop turn-completed',
+    )
+    const afterStopText = events
+      .slice(idx8Next, done8Next.index + 1)
+      .filter((e) => e.type === 'text-delta' && e.channel !== 'reasoning')
+      .map((e) => e.delta)
+      .join('')
+    assert.match(afterStopText, /AFTER_STOP_OK/)
+    const closeStopRes = await guard.close({ nativeSessionId: stopSid, timeoutMs: 8_000 })
+    assert.equal(closeStopRes.ok, true, `closeStop failed: ${JSON.stringify(closeStopRes)}`)
+    assert.equal(closeStopRes.data.closed, true, `Expected clean closeStop: ${JSON.stringify(closeStopRes)}`)
+    assert.equal(closeStopRes.data.forced, false, `Expected unforced closeStop: ${JSON.stringify(closeStopRes)}`)
+    console.log('[deepseek-real-check] 8/11 PASS')
+
+    // -------------------------------------------------------------------------
+    // 9/11: goal/schedule plugins disabled + background shell finish triggers 0 wakeup turns
+    // -------------------------------------------------------------------------
+    console.log('[deepseek-real-check] 9/11 Checking goal/schedule exclusion & quiet background shell completion (10s window)...')
+    const openBg = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      modelId: 'deepseek-chat',
+      permissionMode: 'accept-edits',
+    })
+    assert.equal(openBg.ok, true, `openBg failed: ${JSON.stringify(openBg)}`)
+    const bgSid = openBg.data.nativeSessionId
+
+    let step9 = 0
+    let bgToolResultText = ''
+    activeResponder = (reqCtx, res) => {
+      step9 += 1
+      if (step9 === 1) {
+        const tools = Array.isArray(reqCtx.body?.tools) ? reqCtx.body.tools : []
+        const toolNames = tools.map((t) => t?.function?.name ?? t?.name).filter((n) => typeof n === 'string')
+        const forbiddenWakeupTools = toolNames.filter((n) => /goal|schedule/i.test(n))
+        assert.deepEqual(forbiddenWakeupTools, [], `Forbidden goal/schedule tools advertised: ${JSON.stringify(forbiddenWakeupTools)}`)
+
+        const shellTool = detectShellToolName(reqCtx.body)
+        const command = shellTool === 'pwsh'
+          ? 'Start-Sleep -Milliseconds 1500; Write-Output BG_DONE'
+          : 'sleep 1.5 && echo BG_DONE'
+        sendOpenAiToolCallSse(res, 'call_bg_job', shellTool, {
+          description: 'Sleep 1.5s in background',
+          command,
+          run_in_background: true,
+        })
+        return
+      }
+      if (step9 === 2) {
+        const toolMsgs = findLatestToolMessages(reqCtx.body)
+        const bgResult = toolMsgs.find((m) => m.tool_call_id === 'call_bg_job')
+        assert.ok(bgResult, 'Expected call_bg_job tool result back in model request')
+        bgToolResultText = String(bgResult.content ?? '')
+        assert.match(bgToolResultText, /background|job/i, `Expected background job result, got: ${JSON.stringify(bgToolResultText)}`)
+        assert.equal(/disabled|rejected/i.test(bgToolResultText), false, `Background shell job failed/disabled: ${JSON.stringify(bgToolResultText)}`)
+        sendOpenAiTextSse(res, { textChunks: ['BG_JOB_STARTED_OK'] })
+        return
+      }
+      sendOpenAiTextSse(res, { textChunks: ['BG_FOLLOWUP_OK'] })
+    }
+
+    const idx9 = events.length
+    const send9 = await guard.sendMessage({
+      requestId: 'rc-9-bg',
+      nativeSessionId: bgSid,
+      text: 'Start a 1.5s background shell job',
+      permissionMode: 'accept-edits',
+    })
+    assert.equal(send9.ok, true, `send9 failed: ${JSON.stringify(send9)}`)
+    await waitForEvent(
+      events,
+      idx9,
+      (e) => e.nativeSessionId === bgSid && e.type === 'turn-completed',
+      45_000,
+      'bg start turn-completed',
+    )
+
+    const hitsAfterBgTurn = upstreamRequests.length
+    await new Promise((r) => setTimeout(r, 10_000))
+    assert.equal(
+      upstreamRequests.length,
+      hitsAfterBgTurn,
+      `Expected 0 silent wakeup upstream hits during 10s after background job, got ${String(upstreamRequests.length - hitsAfterBgTurn)}`,
+    )
+
+    const idx9Followup = events.length
+    const send9Followup = await guard.sendMessage({
+      requestId: 'rc-9-followup',
+      nativeSessionId: bgSid,
+      text: 'Confirm session still works after background job completion',
+      permissionMode: 'accept-edits',
+    })
+    assert.equal(send9Followup.ok, true, `send9Followup failed: ${JSON.stringify(send9Followup)}`)
+    const done9Followup = await waitForEvent(
+      events,
+      idx9Followup,
+      (e) => e.nativeSessionId === bgSid && e.type === 'turn-completed',
+      30_000,
+      'bg followup turn-completed',
+    )
+    const bgFollowupText = events
+      .slice(idx9Followup, done9Followup.index + 1)
+      .filter((e) => e.type === 'text-delta' && e.channel !== 'reasoning')
+      .map((e) => e.delta)
+      .join('')
+    assert.match(bgFollowupText, /BG_FOLLOWUP_OK/)
+    const closeBgRes = await guard.close({ nativeSessionId: bgSid, timeoutMs: 8_000 })
+    assert.equal(closeBgRes.ok, true, `closeBg failed: ${JSON.stringify(closeBgRes)}`)
+    assert.equal(closeBgRes.data.closed, true, `Expected clean closeBg: ${JSON.stringify(closeBgRes)}`)
+    assert.equal(closeBgRes.data.forced, false, `Expected unforced closeBg: ${JSON.stringify(closeBgRes)}`)
+    console.log('[deepseek-real-check] 9/11 PASS (0 goal/schedule tools, 0 wakeup hits in 10s)')
+
+    // -------------------------------------------------------------------------
+    // 10/11: SIGKILL real dsh child during stream (10a), idle (10b), pending approval (10c)
+    // -------------------------------------------------------------------------
+    console.log('[deepseek-real-check] 10/11 Checking SIGKILL cleanup & resume across streaming (10a), idle (10b), and pending approval (10c)...')
+    await waitUntil(() => fs.readdirSync(attachmentTempRoot).length === 0, 8_000, 'clean attachmentTempRoot before 10/11')
+
+    const killLiveDshChildren = async (label) => {
+      const pids = listDshChildPids(hostPid)
+      assert.ok(pids.length >= 1, `${label}: expected >= 1 live DSH child PID under hostPid=${String(hostPid)}`)
+      for (const pid of pids) {
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch (err) {
+          if (err?.code !== 'ESRCH') throw err
+        }
+      }
+      await waitUntil(() => pids.every((pid) => !isProcessAlive(pid)), 8_000, `${label} SIGKILL DSH child exit`)
+      return pids
+    }
+
+    // 10a: SIGKILL mid-stream -> disconnected + temp cleanup + resume
+    const open10a = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      modelId: 'deepseek-chat',
+      permissionMode: 'ask',
+    })
+    assert.equal(open10a.ok, true, `open10a failed: ${JSON.stringify(open10a)}`)
+    const killA = open10a.data.nativeSessionId
+    activeResponder = (_reqCtx, res) => {
+      sendOpenAiTextSse(res, { textChunks: ['KILL_10A_ANCHOR_SAVED'] })
+    }
+    const idx10aSeed = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10a-seed',
+      nativeSessionId: killA,
+      text: 'Remember KILL_10A_ANCHOR',
+      permissionMode: 'ask',
+    })).ok, true)
+    await waitForEvent(events, idx10aSeed, (e) => e.nativeSessionId === killA && e.type === 'turn-completed', 30_000, '10a seed')
+
+    let kill10aTimer = null
+    activeResponder = (_reqCtx, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
+      sendOpenAiSseChunk(res, { role: 'assistant', content: 'KILL_10A_PARTIAL ' })
+      kill10aTimer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(kill10aTimer)
+          return
+        }
+        sendOpenAiSseChunk(res, { content: '. ' })
+      }, 200)
+      kill10aTimer.unref?.()
+    }
+    const idx10aKill = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10a-stream',
+      nativeSessionId: killA,
+      text: 'Start streaming before crash',
+      permissionMode: 'ask',
+    })).ok, true)
+    await waitForEvent(
+      events,
+      idx10aKill,
+      (e) => e.nativeSessionId === killA && e.type === 'text-delta' && e.channel !== 'reasoning' && String(e.delta ?? '').includes('KILL_10A_PARTIAL'),
+      30_000,
+      '10a partial delta',
+    )
+    await killLiveDshChildren('10a')
+    if (kill10aTimer) clearInterval(kill10aTimer)
+    await waitForEvent(events, idx10aKill, (e) => e.nativeSessionId === killA && e.type === 'disconnected', 15_000, '10a disconnected')
+    await waitUntil(() => fs.readdirSync(attachmentTempRoot).length === 0, 8_000, '10a attachmentTempRoot cleanup')
+
+    const resume10a = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      nativeSessionId: killA,
+      modelId: 'deepseek-chat',
+      permissionMode: 'ask',
+    })
+    assert.equal(resume10a.ok, true, `resume10a failed: ${JSON.stringify(resume10a)}`)
+    assert.equal(resume10a.data.resumed, true)
+    let resumeReqA = null
+    activeResponder = (reqCtx, res) => {
+      resumeReqA = reqCtx.body
+      sendOpenAiTextSse(res, { textChunks: ['KILL_10A_RESUMED_OK'] })
+    }
+    const idx10aRes = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10a-resume',
+      nativeSessionId: killA,
+      text: 'Repeat KILL_10A_ANCHOR',
+      permissionMode: 'ask',
+    })).ok, true)
+    await waitForEvent(events, idx10aRes, (e) => e.nativeSessionId === killA && e.type === 'turn-completed', 30_000, '10a resume turn-completed')
+    assert.equal(JSON.stringify(resumeReqA?.messages ?? []).includes('KILL_10A_ANCHOR'), true, '10a resumed session lost KILL_10A_ANCHOR')
+    const close10aRes = await guard.close({ nativeSessionId: killA, timeoutMs: 8_000 })
+    assert.equal(close10aRes.ok, true, `close10a failed: ${JSON.stringify(close10aRes)}`)
+    assert.equal(close10aRes.data.closed, true, `Expected clean close10a: ${JSON.stringify(close10aRes)}`)
+    assert.equal(close10aRes.data.forced, false, `Expected unforced close10a: ${JSON.stringify(close10aRes)}`)
+
+    // 10b: SIGKILL while idle between turns -> disconnected + temp cleanup + resume
+    const open10b = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      modelId: 'deepseek-chat',
+      permissionMode: 'ask',
+    })
+    assert.equal(open10b.ok, true, `open10b failed: ${JSON.stringify(open10b)}`)
+    const killB = open10b.data.nativeSessionId
+    activeResponder = (_reqCtx, res) => {
+      sendOpenAiTextSse(res, { textChunks: ['KILL_10B_ANCHOR_SAVED'] })
+    }
+    const idx10bSeed = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10b-seed',
+      nativeSessionId: killB,
+      text: 'Remember KILL_10B_ANCHOR',
+      permissionMode: 'ask',
+    })).ok, true)
+    await waitForEvent(events, idx10bSeed, (e) => e.nativeSessionId === killB && e.type === 'turn-completed', 30_000, '10b seed')
+
+    const idx10bKill = events.length
+    await killLiveDshChildren('10b')
+    await waitForEvent(events, idx10bKill, (e) => e.nativeSessionId === killB && e.type === 'disconnected', 15_000, '10b disconnected')
+    await waitUntil(() => fs.readdirSync(attachmentTempRoot).length === 0, 8_000, '10b attachmentTempRoot cleanup')
+
+    const resume10b = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      nativeSessionId: killB,
+      modelId: 'deepseek-chat',
+      permissionMode: 'ask',
+    })
+    assert.equal(resume10b.ok, true, `resume10b failed: ${JSON.stringify(resume10b)}`)
+    assert.equal(resume10b.data.resumed, true)
+    let resumeReqB = null
+    activeResponder = (reqCtx, res) => {
+      resumeReqB = reqCtx.body
+      sendOpenAiTextSse(res, { textChunks: ['KILL_10B_RESUMED_OK'] })
+    }
+    const idx10bRes = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10b-resume',
+      nativeSessionId: killB,
+      text: 'Repeat KILL_10B_ANCHOR',
+      permissionMode: 'ask',
+    })).ok, true)
+    await waitForEvent(events, idx10bRes, (e) => e.nativeSessionId === killB && e.type === 'turn-completed', 30_000, '10b resume turn-completed')
+    assert.equal(JSON.stringify(resumeReqB?.messages ?? []).includes('KILL_10B_ANCHOR'), true, '10b resumed session lost KILL_10B_ANCHOR')
+    const close10bRes = await guard.close({ nativeSessionId: killB, timeoutMs: 8_000 })
+    assert.equal(close10bRes.ok, true, `close10b failed: ${JSON.stringify(close10bRes)}`)
+    assert.equal(close10bRes.data.closed, true, `Expected clean close10b: ${JSON.stringify(close10bRes)}`)
+    assert.equal(close10bRes.data.forced, false, `Expected unforced close10b: ${JSON.stringify(close10bRes)}`)
+
+    // 10c: SIGKILL while approval card pending unanswered -> disconnected + temp cleanup + late respondApproval rejected + resume
+    const open10c = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      modelId: 'deepseek-chat',
+      permissionMode: 'ask',
+    })
+    assert.equal(open10c.ok, true, `open10c failed: ${JSON.stringify(open10c)}`)
+    const killC = open10c.data.nativeSessionId
+    activeResponder = (_reqCtx, res) => {
+      sendOpenAiTextSse(res, { textChunks: ['KILL_10C_ANCHOR_SAVED'] })
+    }
+    const idx10cSeed = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10c-seed',
+      nativeSessionId: killC,
+      text: 'Remember KILL_10C_ANCHOR',
+      permissionMode: 'ask',
+    })).ok, true)
+    await waitForEvent(events, idx10cSeed, (e) => e.nativeSessionId === killC && e.type === 'turn-completed', 30_000, '10c seed')
+
+    activeResponder = (_reqCtx, res) => {
+      sendOpenAiToolCallSse(res, 'call_killc_write', 'write', {
+        file_path: 'killc-should-not-exist.txt',
+        content: 'KILLC_SHOULD_NOT_WRITE',
+        sandbox_permissions: 'workspace-write',
+        justification: 'Leave approval card pending during SIGKILL',
+      })
+    }
+    const idx10cAppr = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10c-appr',
+      nativeSessionId: killC,
+      text: 'Attempt escalated write for 10c',
+      permissionMode: 'ask',
+    })).ok, true)
+    const appr10c = await waitForEvent(
+      events,
+      idx10cAppr,
+      (e) => e.nativeSessionId === killC && e.type === 'approval-requested',
+      45_000,
+      '10c approval-requested',
+    )
+    await killLiveDshChildren('10c')
+    await waitForEvent(events, idx10cAppr, (e) => e.nativeSessionId === killC && e.type === 'disconnected', 15_000, '10c disconnected')
+    await waitUntil(() => fs.readdirSync(attachmentTempRoot).length === 0, 8_000, '10c attachmentTempRoot cleanup')
+
+    const lateApprRes = await guard.respondApproval({
+      nativeSessionId: killC,
+      approvalId: appr10c.event.approvalId,
+      decision: 'allow_once',
+    })
+    assert.equal(lateApprRes.ok, false, `Expected late respondApproval after crash to fail, got: ${JSON.stringify(lateApprRes)}`)
+    assert.equal(fs.existsSync(path.join(workspace, 'killc-should-not-exist.txt')), false)
+
+    const resume10c = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      nativeSessionId: killC,
+      modelId: 'deepseek-chat',
+      permissionMode: 'ask',
+    })
+    assert.equal(resume10c.ok, true, `resume10c failed: ${JSON.stringify(resume10c)}`)
+    assert.equal(resume10c.data.resumed, true)
+    let resumeReqC = null
+    activeResponder = (reqCtx, res) => {
+      resumeReqC = reqCtx.body
+      sendOpenAiTextSse(res, { textChunks: ['KILL_10C_RESUMED_OK'] })
+    }
+    const idx10cRes = events.length
+    assert.equal((await guard.sendMessage({
+      requestId: 'rc-10c-resume',
+      nativeSessionId: killC,
+      text: 'Repeat KILL_10C_ANCHOR',
+      permissionMode: 'ask',
+    })).ok, true)
+    await waitForEvent(events, idx10cRes, (e) => e.nativeSessionId === killC && e.type === 'turn-completed', 30_000, '10c resume turn-completed')
+    assert.equal(JSON.stringify(resumeReqC?.messages ?? []).includes('KILL_10C_ANCHOR'), true, '10c resumed session lost KILL_10C_ANCHOR')
+    const close10cRes = await guard.close({ nativeSessionId: killC, timeoutMs: 8_000 })
+    assert.equal(close10cRes.ok, true, `close10c failed: ${JSON.stringify(close10cRes)}`)
+    assert.equal(close10cRes.data.closed, true, `Expected clean close10c: ${JSON.stringify(close10cRes)}`)
+    assert.equal(close10cRes.data.forced, false, `Expected unforced close10c: ${JSON.stringify(close10cRes)}`)
+    console.log('[deepseek-real-check] 10/11 PASS (10a streaming, 10b idle, 10c pending approval)')
+
+    // -------------------------------------------------------------------------
+    // 11/11: Same session model catalog sweep + reasoning effort switch + permission switch
+    // -------------------------------------------------------------------------
+    console.log('[deepseek-real-check] 11/11 Checking same-session catalog model sweep, effort switch (low->high->max), and permission switch...')
+    const opts11 = await guard.readOptions({ projectFolder: workspace })
+    assert.equal(opts11.ok, true, `readOptions 11/11 failed: ${JSON.stringify(opts11)}`)
+    const catalogIds11 = opts11.data.models.map((m) => m.id)
+    assert.equal(catalogIds11.includes('deepseek-chat'), true, `Missing deepseek-chat in ${JSON.stringify(catalogIds11)}`)
+    assert.equal(catalogIds11.includes('deepseek-flash'), true, `Missing deepseek-flash in ${JSON.stringify(catalogIds11)}`)
+    assert.equal(catalogIds11.includes('deepseek-v4-pro'), true, `Missing deepseek-v4-pro in ${JSON.stringify(catalogIds11)}`)
+
+    const open11 = await guard.openOrResumeSession({
+      projectFolder: workspace,
+      modelId: 'deepseek-chat',
+      reasoningEffort: 'low',
+      permissionMode: 'ask',
+    })
+    assert.equal(open11.ok, true, `open11 failed: ${JSON.stringify(open11)}`)
+    const switchSid = open11.data.nativeSessionId
+
+    // 11a: Cycle through every model in catalog (including returning to initial model)
+    const modelSequence = [...catalogIds11.filter((id) => id !== 'deepseek-chat'), 'deepseek-chat']
+    for (let i = 0; i < modelSequence.length; i += 1) {
+      const targetModel = modelSequence[i]
+      expectedUpstreamModel = targetModel
+      const hitsBefore = upstreamRequests.length
+      activeResponder = (_reqCtx, res) => {
+        sendOpenAiTextSse(res, { textChunks: [`SWITCH_MODEL_${targetModel}_OK`] })
+      }
+      const idxModel = events.length
+      const sendModel = await guard.sendMessage({
+        requestId: `rc-11a-model-${String(i + 1)}`,
+        nativeSessionId: switchSid,
+        text: `Switch model to ${targetModel}`,
+        modelId: targetModel,
+        permissionMode: 'ask',
+      })
+      assert.equal(sendModel.ok, true, `11a send failed for ${targetModel}: ${JSON.stringify(sendModel)}`)
+      const doneModel = await waitForEvent(
+        events,
+        idxModel,
+        (e) => e.nativeSessionId === switchSid && (e.type === 'turn-completed' || e.type === 'turn-failed'),
+        30_000,
+        `11a model ${targetModel} completion`,
+      )
+      assert.equal(doneModel.event.type, 'turn-completed', `11a model ${targetModel} failed: ${JSON.stringify(doneModel.event)}`)
+      const hitDelta = upstreamRequests.length - hitsBefore
+      assert.equal(hitDelta, 1, `Expected 1 upstream hit for ${targetModel}, got ${String(hitDelta)}`)
+      const lastModelSent = upstreamRequests.at(-1)?.body?.model
+      assert.equal(lastModelSent, targetModel, `Expected upstream body.model=${targetModel}, got ${String(lastModelSent)}`)
+      console.log(`[deepseek-real-check]   11a model-switch[${String(i + 1)}/${String(modelSequence.length)}] -> ${targetModel} OK (upstreamModel=${String(lastModelSent)}, hits=${String(hitDelta)})`)
+    }
+
+    // 11b: Switch to deepseek-flash and cycle reasoning efforts low -> high -> max
+    expectedUpstreamModel = 'deepseek-flash'
+    for (const effort of ['low', 'high', 'max']) {
+      const hitsBefore = upstreamRequests.length
+      activeResponder = (_reqCtx, res) => {
+        sendOpenAiTextSse(res, { textChunks: [`SWITCH_EFFORT_${effort}_OK`] })
+      }
+      const idxEffort = events.length
+      const sendEffort = await guard.sendMessage({
+        requestId: `rc-11b-effort-${effort}`,
+        nativeSessionId: switchSid,
+        text: `Switch effort to ${effort}`,
+        modelId: 'deepseek-flash',
+        reasoningEffort: effort,
+        permissionMode: 'ask',
+      })
+      assert.equal(sendEffort.ok, true, `11b effort ${effort} failed: ${JSON.stringify(sendEffort)}`)
+      const doneEffort = await waitForEvent(
+        events,
+        idxEffort,
+        (e) => e.nativeSessionId === switchSid && (e.type === 'turn-completed' || e.type === 'turn-failed'),
+        30_000,
+        `11b effort ${effort} completion`,
+      )
+      assert.equal(doneEffort.event.type, 'turn-completed', `11b effort ${effort} failed: ${JSON.stringify(doneEffort.event)}`)
+      assert.equal(upstreamRequests.length - hitsBefore, 1, `11b effort ${effort} must make 1 upstream hit`)
+      console.log(`[deepseek-real-check]   11b effort-switch -> ${effort} OK (hits=1)`)
+    }
+
+    // 11c: Cycle permission modes ask -> accept-edits -> full-access -> ask
+    for (const [idxPerm, permMode] of ['accept-edits', 'full-access', 'ask'].entries()) {
+      const hitsBefore = upstreamRequests.length
+      activeResponder = (_reqCtx, res) => {
+        sendOpenAiTextSse(res, { textChunks: [`SWITCH_PERM_${permMode}_OK`] })
+      }
+      const idxPermEv = events.length
+      const sendPerm = await guard.sendMessage({
+        requestId: `rc-11c-perm-${String(idxPerm + 1)}`,
+        nativeSessionId: switchSid,
+        text: `Switch permission mode to ${permMode}`,
+        modelId: 'deepseek-flash',
+        reasoningEffort: 'high',
+        permissionMode: permMode,
+      })
+      assert.equal(sendPerm.ok, true, `11c perm ${permMode} failed: ${JSON.stringify(sendPerm)}`)
+      const donePerm = await waitForEvent(
+        events,
+        idxPermEv,
+        (e) => e.nativeSessionId === switchSid && (e.type === 'turn-completed' || e.type === 'turn-failed'),
+        30_000,
+        `11c perm ${permMode} completion`,
+      )
+      assert.equal(donePerm.event.type, 'turn-completed', `11c perm ${permMode} failed: ${JSON.stringify(donePerm.event)}`)
+      assert.equal(upstreamRequests.length - hitsBefore, 1, `11c perm ${permMode} must make 1 upstream hit`)
+      console.log(`[deepseek-real-check]   11c permission-switch -> ${permMode} OK (hits=1)`)
+    }
+
+    expectedUpstreamModel = 'deepseek-chat'
+    const close11Res = await guard.close({ nativeSessionId: switchSid, timeoutMs: 8_000 })
+    assert.equal(close11Res.ok, true, `close11 failed: ${JSON.stringify(close11Res)}`)
+    assert.equal(close11Res.data.closed, true, `Expected clean close11: ${JSON.stringify(close11Res)}`)
+    assert.equal(close11Res.data.forced, false, `Expected unforced close11: ${JSON.stringify(close11Res)}`)
+    console.log('[deepseek-real-check] 11/11 PASS (models + efforts + permissions switched in same session)')
 
     // Verify full host shutdown exits worker PID too
     await guard.shutdown({ timeoutMs: 8_000 })
     await codexhostHost.dispose()
     await waitUntil(() => !isProcessAlive(hostPid), 8_000, 'codexhost worker PID exit after dispose')
 
-    console.log('[deepseek-real-check] ALL 7 ITEMS PASSED')
+    console.log('[deepseek-real-check] ALL 11 ITEMS PASSED')
   } catch (err) {
     if (hostLogs.length > 0) {
       console.error('[deepseek-real-check] Recent host logs:', JSON.stringify(hostLogs.slice(-20), null, 2))

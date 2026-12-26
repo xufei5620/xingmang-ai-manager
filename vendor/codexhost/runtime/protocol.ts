@@ -199,7 +199,7 @@ export const sendCommandSchema = z
     sessionId: sessionIdSchema,
     text: z.string(),
     model: z.string().min(1).optional(),
-    thinkingOptionId: z.string().min(1).optional(),
+    thinkingOptionId: z.string().min(1).nullable().optional(),
     permissionMode: deepSeekPermissionModeSchema.optional(),
     attachments: z.array(workerAttachmentSchema).optional(),
   })
@@ -410,6 +410,25 @@ export interface WorkerChildProcessEvent {
   readonly sessionId?: string;
 }
 
+export interface WorkerSessionClosedEvent {
+  readonly type: "sessionClosed";
+  readonly sessionId: string;
+  readonly reason: "faulted" | "exited" | "closed";
+  readonly code?: string;
+  readonly message?: string;
+}
+
+export interface WorkerInteractionClosedEvent {
+  readonly type: "interactionClosed";
+  readonly sessionId: string;
+  readonly interactionId: string;
+  readonly kind: "approval" | "question";
+  readonly approvalId?: string;
+  readonly questionId?: string;
+  readonly callId?: string;
+  readonly reason?: string;
+}
+
 export type WorkerEvent =
   | WorkerReadyEvent
   | WorkerShutdownAckEvent
@@ -418,7 +437,9 @@ export type WorkerEvent =
   | WorkerActionEvent
   | WorkerApprovalRequestEvent
   | WorkerQuestionRequestEvent
+  | WorkerInteractionClosedEvent
   | WorkerUsageEvent
   | WorkerChildProcessEvent
+  | WorkerSessionClosedEvent
   | WorkerDoneEvent
   | WorkerErrorEvent;

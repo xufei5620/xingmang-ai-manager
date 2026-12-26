@@ -159,6 +159,25 @@ export interface CodexhostWorkerErrorEvent {
   readonly message: string
 }
 
+export interface CodexhostSessionClosedEvent {
+  readonly type: 'sessionClosed'
+  readonly sessionId: string
+  readonly reason: 'faulted' | 'exited' | 'closed'
+  readonly code?: string
+  readonly message?: string
+}
+
+export interface CodexhostInteractionClosedEvent {
+  readonly type: 'interactionClosed'
+  readonly sessionId: string
+  readonly interactionId: string
+  readonly kind: 'approval' | 'question'
+  readonly approvalId?: string
+  readonly questionId?: string
+  readonly callId?: string
+  readonly reason?: string
+}
+
 export interface CodexhostWorkerCrashedEvent {
   readonly type: 'workerCrashed'
   readonly pid: number | null
@@ -171,8 +190,10 @@ export type CodexhostHostEvent =
   | CodexhostActionEvent
   | CodexhostApprovalRequestEvent
   | CodexhostQuestionRequestEvent
+  | CodexhostInteractionClosedEvent
   | CodexhostUsageEvent
   | CodexhostWorkerErrorEvent
+  | CodexhostSessionClosedEvent
   | CodexhostWorkerCrashedEvent
 
 export type CodexhostErrorCode =
@@ -387,7 +408,7 @@ export interface CodexhostSendInput {
   readonly text: string
   readonly attachments?: readonly CodexhostTurnAttachmentInput[]
   readonly model?: string
-  readonly thinkingOptionId?: string
+  readonly thinkingOptionId?: string | null
   readonly permissionMode?: CodexhostDeepSeekPermissionMode
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
@@ -1955,6 +1976,28 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         usage,
       }
     }
+    if (type === 'interactionClosed' && typeof raw.sessionId === 'string' && typeof raw.interactionId === 'string') {
+      return {
+        type: 'interactionClosed',
+        sessionId: raw.sessionId,
+        interactionId: raw.interactionId,
+        kind: raw.kind === 'question' ? 'question' : 'approval',
+        ...(typeof raw.approvalId === 'string' ? { approvalId: raw.approvalId } : {}),
+        ...(typeof raw.questionId === 'string' ? { questionId: raw.questionId } : {}),
+        ...(typeof raw.callId === 'string' && raw.callId.trim() ? { callId: sanitize(raw.callId) } : {}),
+        ...(typeof raw.reason === 'string' ? { reason: sanitize(raw.reason) } : {}),
+      }
+    }
+    if (type === 'sessionClosed' && typeof raw.sessionId === 'string') {
+      const reason = raw.reason === 'exited' || raw.reason === 'closed' ? raw.reason : 'faulted'
+      return {
+        type: 'sessionClosed',
+        sessionId: raw.sessionId,
+        reason,
+        ...(typeof raw.code === 'string' ? { code: raw.code } : {}),
+        ...(typeof raw.message === 'string' ? { message: sanitize(raw.message) } : {}),
+      }
+    }
     if (type === 'error' && typeof raw.code === 'string' && typeof raw.message === 'string') {
       return {
         type: 'error',
@@ -2207,6 +2250,9 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
         const hostEvent = sanitizeIncomingEvent(msg)
         if (hostEvent) {
+          if (hostEvent.type === 'sessionClosed') {
+            void releaseSessionResources(hostEvent.sessionId)
+          }
           emitEvent(hostEvent)
         }
       }
@@ -2960,7 +3006,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         text: input.text,
         ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
         ...(input.model ? { model: input.model } : {}),
-        ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+        ...(input.thinkingOptionId !== undefined ? { thinkingOptionId: input.thinkingOptionId } : {}),
         ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
       },
       timeoutMs: input.timeoutMs,
@@ -3030,6 +3076,89 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     } finally {
       await releaseSessionResources(sessionId)
     }
+  }
+
+  async function forceTerminateSession(sessionId: string): Promise<void> {
+    const entries: CodexhostTrackedChildProcess[] = []
+    for (const tracked of trackedChildren.values()) {
+      if (tracked.info.sessionId === sessionId) {
+        entries.push(tracked.info)
+      }
+    }
+
+    const inspectIdentities = async (pids: readonly number[]): Promise<Map<number, CodexhostProcessIdentity | null>> => {
+      if (pids.length === 0) return new Map()
+      if (options.inspectProcessIdentity) {
+        return new Map<number, CodexhostProcessIdentity | null>(
+          await Promise.all(
+            pids.map(async (pid): Promise<[number, CodexhostProcessIdentity | null]> => {
+              try {
+                return [pid, await options.inspectProcessIdentity!(pid)]
+              } catch {
+                return [pid, null]
+              }
+            }),
+          ),
+        )
+      }
+      return await defaultInspectProcessIdentitiesBatch(pids, platform, baseEnv)
+    }
+
+    let firstFailure: unknown = null
+    if (entries.length > 0) {
+      const initialIdentities = await inspectIdentities(entries.map((entry) => entry.pid))
+      const liveTargets = entries.filter((entry) => {
+        const identity = initialIdentities.get(entry.pid) ?? null
+        return matchesTrackedChildIdentity(entry, identity)
+      })
+
+      for (const entry of liveTargets) {
+        try {
+          if (options.killTrackedChild) {
+            await options.killTrackedChild(entry)
+          } else {
+            await defaultKillTrackedChild(entry, platform, baseEnv)
+          }
+        } catch (error) {
+          if (!firstFailure) firstFailure = error
+        }
+      }
+
+      if (!firstFailure && liveTargets.length > 0) {
+        let recheckIdentities = await inspectIdentities(liveTargets.map((entry) => entry.pid))
+        let stillAlive = liveTargets.filter((entry) => {
+          const identity = recheckIdentities.get(entry.pid) ?? null
+          return identity?.exists === true && matchesTrackedChildIdentity(entry, identity)
+        })
+        if (stillAlive.length > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 120)
+            timer.unref?.()
+          })
+          recheckIdentities = await inspectIdentities(stillAlive.map((entry) => entry.pid))
+          stillAlive = stillAlive.filter((entry) => {
+            const identity = recheckIdentities.get(entry.pid) ?? null
+            return identity?.exists === true && matchesTrackedChildIdentity(entry, identity)
+          })
+        }
+        if (stillAlive.length > 0) {
+          firstFailure = new CodexhostHostError(
+            'workerTimeout',
+            `未能结束会话关联进程：${stillAlive.map((e) => String(e.pid)).join(', ')}`,
+            { sessionId },
+          )
+        }
+      }
+    }
+
+    if (firstFailure) {
+      throw firstFailure
+    }
+
+    for (const entry of entries) {
+      trackedChildren.delete(entry.pid)
+    }
+    await releaseSessionResources(sessionId)
   }
 
   async function quiesce(): Promise<void> {
@@ -3118,6 +3247,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     respondApproval,
     respondQuestion,
     close,
+    forceTerminateSession,
     deleteSession,
     quiesce,
     suspendForQuit,

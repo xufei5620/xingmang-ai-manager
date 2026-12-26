@@ -118,7 +118,7 @@ function normalizeClaudeCommandSpec(params: {
 }
 
 const BRIDGE_MAX_BODY_BYTES = 256 * 1024;
-const MAX_ATTACHMENT_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_ATTACHMENT_FILE_BYTES = 10 * 1024 * 1024;
 export const XINGMANG_MCP_TOOL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const BRIDGE_REQUEST_SCHEMA = z
   .object({
@@ -130,17 +130,47 @@ const BRIDGE_REQUEST_SCHEMA = z
   })
   .strict();
 
+type InteractiveDeliveryOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+type PendingApprovalResolution =
+  | {
+      readonly kind: "user";
+      readonly decision: "allow" | "deny";
+      readonly reason?: string;
+      readonly settleDelivery?: (res: InteractiveDeliveryOutcome) => void;
+    }
+  | {
+      readonly kind: "dismissed";
+      readonly reason: string;
+    };
+
 interface PendingApproval {
   readonly approvalId: string;
   readonly sessionId: string;
   readonly source: "xingmang-mcp" | "adapter";
-  readonly resolve: (result: { decision: "allow" | "deny"; reason?: string }) => void;
+  readonly interactionId?: string;
+  readonly resolve: (result: PendingApprovalResolution) => void;
 }
+
+type PendingQuestionResolution =
+  | {
+      readonly kind: "user";
+      readonly answers: Record<string, string[]>;
+      readonly cancelled?: boolean;
+      readonly settleDelivery?: (res: InteractiveDeliveryOutcome) => void;
+    }
+  | {
+      readonly kind: "dismissed";
+      readonly reason: string;
+    };
 
 interface PendingQuestion {
   readonly questionId: string;
   readonly sessionId: string;
-  readonly resolve: (result: { answers: Record<string, string[]>; cancelled?: boolean }) => void;
+  readonly interactionId?: string;
+  readonly resolve: (result: PendingQuestionResolution) => void;
 }
 
 interface PendingTurn {
@@ -155,6 +185,13 @@ interface PendingTurn {
   readonly actions: Map<string, StoredActionRecord>;
   readonly itemTypes: Map<string, HostItem["type"]>;
   resolve: () => void;
+  readonly settledPromise: Promise<void>;
+}
+
+interface PendingInteractionRef {
+  readonly kind: "approval" | "question";
+  readonly id: string;
+  readonly callId?: string;
 }
 
 interface ActiveSession {
@@ -172,9 +209,12 @@ interface ActiveSession {
   readonly closedPromise: Promise<void>;
   effectiveState: HarnessSessionState;
   readonly stateWaiters: Set<() => void>;
+  readonly interactionTasks: Set<Promise<void>>;
+  readonly pendingInteractionById: Map<string, PendingInteractionRef>;
   activeTurn: PendingTurn | null;
   lastError: HarnessError | null;
   closing: boolean;
+  faulted: boolean;
 }
 
 const BASE_ALLOWED_INHERITED_ENV_KEYS = new Set([
@@ -617,17 +657,28 @@ function resolveTargetModelRef(
   return harnessModelRefSchema.parse({ id });
 }
 
-async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+type TimeoutRaceResult<T> =
+  | { readonly kind: "resolved"; readonly value: T }
+  | { readonly kind: "rejected"; readonly error: unknown }
+  | { readonly kind: "timeout" };
+
+async function raceWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<TimeoutRaceResult<T>> {
+  const settled: Promise<TimeoutRaceResult<T>> = promise.then(
+    (value) => ({ kind: "resolved", value }),
+    (error) => ({ kind: "rejected", error }),
+  );
   if (timeoutMs <= 0) {
-    await promise.catch(() => undefined);
-    return;
+    return await settled;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
-      promise.catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
+    return await Promise.race([
+      settled,
+      new Promise<TimeoutRaceResult<T>>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
         timer.unref?.();
       }),
     ]);
@@ -640,15 +691,21 @@ export interface CodexHostWorkerOptions {
   readonly historyStore?: WorkerHistoryStore;
   readonly emit?: (event: WorkerEvent) => void;
   readonly strictAbsoluteExecutables?: boolean;
+  readonly adapterFactory?: (params: {
+    readonly sessionId: string;
+    readonly engine: WorkerEngine;
+  }) => HarnessAdapter;
 }
 
 export class CodexHostWorker {
   readonly #history: WorkerHistoryStore;
   readonly #writeEvent: (event: WorkerEvent) => void;
   readonly #strictAbsoluteExecutables: boolean;
+  readonly #adapterFactory?: CodexHostWorkerOptions["adapterFactory"];
   readonly #startedAtMs = Date.now();
   readonly #sessions = new Map<string, ActiveSession>();
   readonly #openingSessions = new Map<string, OpeningSession>();
+  readonly #evictingSessions = new Map<string, Promise<void>>();
   readonly #pendingApprovals = new Map<string, PendingApproval>();
   readonly #pendingQuestions = new Map<string, PendingQuestion>();
   readonly #bridgeToken = randomBytes(32).toString("hex");
@@ -668,6 +725,7 @@ export class CodexHostWorker {
       options.strictAbsoluteExecutables ??
       (Boolean(process.versions.electron) ||
         process.env.XINGMANG_CODEXHOST_REQUIRE_ABSOLUTE_EXECUTABLES === "1");
+    this.#adapterFactory = options.adapterFactory;
     this.#secrets.add(this.#bridgeToken);
   }
 
@@ -736,11 +794,11 @@ export class CodexHostWorker {
 
     for (const [approvalId, pending] of this.#pendingApprovals.entries()) {
       this.#pendingApprovals.delete(approvalId);
-      pending.resolve({ decision: "deny", reason: "Worker shutting down" });
+      pending.resolve({ kind: "dismissed", reason: "Worker shutting down" });
     }
     for (const [questionId, pending] of this.#pendingQuestions.entries()) {
       this.#pendingQuestions.delete(questionId);
-      pending.resolve({ answers: {}, cancelled: true });
+      pending.resolve({ kind: "dismissed", reason: "Worker shutting down" });
     }
 
     const opening = [...this.#openingSessions.values()];
@@ -753,7 +811,7 @@ export class CodexHostWorker {
     await Promise.allSettled([
       ...opening.map((entry) =>
         entry.adapter
-          ? raceWithTimeout(entry.adapter.close().catch(() => undefined), 600)
+          ? raceWithTimeout(entry.adapter.close(), 600)
           : Promise.resolve(),
       ),
       ...active.map((entry) => this.#closeSessionEntry(entry, 500)),
@@ -972,8 +1030,15 @@ export class CodexHostWorker {
     }
   }
 
+  async #waitForPendingEviction(sessionId: string): Promise<void> {
+    while (this.#evictingSessions.has(sessionId)) {
+      await this.#evictingSessions.get(sessionId);
+    }
+  }
+
   async #handleOpen(command: OpenWorkerCommand): Promise<void> {
     const sessionId = command.sessionId ?? randomUUID();
+    await this.#waitForPendingEviction(sessionId);
     if (this.#sessions.has(sessionId) || this.#openingSessions.has(sessionId)) {
       throw new Error(`Session ${sessionId} is already open`);
     }
@@ -1040,6 +1105,7 @@ export class CodexHostWorker {
   }
 
   async #handleResume(command: ResumeWorkerCommand): Promise<void> {
+    await this.#waitForPendingEviction(command.sessionId);
     if (this.#sessions.has(command.sessionId) || this.#openingSessions.has(command.sessionId)) {
       throw new Error(`Session ${command.sessionId} is already active`);
     }
@@ -1252,9 +1318,10 @@ export class CodexHostWorker {
 
       const providerId = params.provider ?? "xingmang-gateway";
       const adapter =
-        params.engine === "claude"
+        this.#adapterFactory?.({ sessionId: params.sessionId, engine: params.engine }) ??
+        (params.engine === "claude"
           ? this.#createClaudeAdapter(params)
-          : this.#createDeepSeekAdapter(params);
+          : this.#createDeepSeekAdapter(params));
       openingState.adapter = adapter;
 
       if (openingState.cancelled || this.#shutdownRequested) {
@@ -1280,8 +1347,8 @@ export class CodexHostWorker {
       }
 
       if (openingState.cancelled || this.#shutdownRequested) {
-        await raceWithTimeout(result.value.close().catch(() => undefined), 500);
-        await raceWithTimeout(adapter.close().catch(() => undefined), 500);
+        await raceWithTimeout(result.value.close(), 500);
+        await raceWithTimeout(adapter.close(), 500);
         return;
       }
 
@@ -1311,9 +1378,12 @@ export class CodexHostWorker {
         closedPromise: Promise.resolve(),
         effectiveState: { ...session.initialState },
         stateWaiters: new Set(),
+        interactionTasks: new Set(),
+        pendingInteractionById: new Map(),
         activeTurn: null,
         lastError: null,
         closing: false,
+        faulted: false,
       };
 
       const closedPromise = this.#pumpSessionOutputs(entry);
@@ -1333,13 +1403,15 @@ export class CodexHostWorker {
         }
       } catch (configError) {
         this.#sessions.delete(params.sessionId);
-        await this.#closeSessionEntry(entry, params.sessionScope === "home" ? 2_500 : 500);
+        await this.#closeSessionEntry(entry, params.sessionScope === "home" ? 2_500 : 500).catch(
+          () => undefined,
+        );
         throw configError;
       }
 
       if (openingState.cancelled || this.#shutdownRequested) {
         this.#sessions.delete(params.sessionId);
-        await this.#closeSessionEntry(entry, 500);
+        await this.#closeSessionEntry(entry, 500).catch(() => undefined);
         return;
       }
 
@@ -1692,10 +1764,11 @@ export class CodexHostWorker {
     entry: ActiveSession,
     target: {
       readonly model?: string;
-      readonly thinkingOptionId?: string;
+      readonly thinkingOptionId?: string | null;
       readonly permissionMode?: DeepSeekWorkerPermissionMode;
     },
   ): Promise<void> {
+    let switchedModel = false;
     if (target.model !== undefined) {
       const modelMatches = (): boolean =>
         entry.engine === "deepseek"
@@ -1718,10 +1791,23 @@ export class CodexHostWorker {
             `Model ${target.model} did not take effect`,
           );
         }
+        switchedModel = true;
       }
     }
 
-    if (target.thinkingOptionId !== undefined) {
+    if (target.thinkingOptionId === null) {
+      if (!switchedModel && entry.effectiveState.effectiveThinkingOptionId !== undefined) {
+        const ref = target.model
+          ? resolveTargetModelRef(entry, target.model)
+          : entry.effectiveState.effectiveModel;
+        if (ref) {
+          const res = await entry.session.execute({ type: "model.select", model: ref });
+          if (!res.ok) {
+            throw new WorkerRequestError(res.error.code, res.error.message);
+          }
+        }
+      }
+    } else if (target.thinkingOptionId !== undefined) {
       const thinkingMatches = (): boolean =>
         entry.effectiveState.effectiveThinkingOptionId === target.thinkingOptionId;
       if (!thinkingMatches()) {
@@ -1793,6 +1879,10 @@ export class CodexHostWorker {
     const turnId = `turn-${randomUUID()}`;
     const brandedTurnId = hostTurnIdSchema.parse(turnId);
 
+    let resolveTurn!: () => void;
+    const completed = new Promise<void>((resolve) => {
+      resolveTurn = resolve;
+    });
     const turnState: PendingTurn = {
       turnId,
       requestId: command.id,
@@ -1803,12 +1893,9 @@ export class CodexHostWorker {
       reasoningItemText: new Map(),
       actions: new Map(),
       itemTypes: new Map(),
-      resolve: () => undefined,
+      resolve: resolveTurn,
+      settledPromise: completed,
     };
-
-    const completed = new Promise<void>((resolve) => {
-      turnState.resolve = resolve;
-    });
     entry.activeTurn = turnState;
 
     const result = await entry.session.execute({
@@ -1820,6 +1907,7 @@ export class CodexHostWorker {
 
     if (!result.ok) {
       entry.activeTurn = null;
+      resolveTurn();
       this.#emit({
         type: "error",
         requestId: command.id,
@@ -1839,13 +1927,24 @@ export class CodexHostWorker {
     if (!entry) {
       throw new Error(`Session ${command.sessionId} is not open`);
     }
-    this.#cancelPendingApprovalsForSession(command.sessionId, "Turn stopped by user");
-    this.#cancelPendingQuestionsForSession(command.sessionId);
+    this.#cancelPendingApprovalsForSession(command.sessionId, "Turn stopped by user", "deny-mcp-dismiss-adapter");
+    this.#cancelPendingQuestionsForSession(command.sessionId, "Turn stopped by user");
     if (entry.activeTurn) {
-      await entry.session.execute({
+      const turn = entry.activeTurn;
+      const cancelRes = await entry.session.execute({
         type: "turn.cancel",
-        turnId: hostTurnIdSchema.parse(entry.activeTurn.turnId),
+        turnId: hostTurnIdSchema.parse(turn.turnId),
       });
+      if (!cancelRes.ok) {
+        throw new WorkerRequestError(cancelRes.error.code, cancelRes.error.message);
+      }
+      const settledRes = await raceWithTimeout(turn.settledPromise, 2_500);
+      if (settledRes.kind === "timeout") {
+        throw new WorkerRequestError("workerTimeout", "Turn did not confirm stop before deadline");
+      }
+      if (settledRes.kind === "rejected") {
+        throw settledRes.error;
+      }
     }
     this.#emit({
       type: "done",
@@ -1860,13 +1959,34 @@ export class CodexHostWorker {
   ): Promise<void> {
     const pending = this.#pendingApprovals.get(command.approvalId);
     if (!pending) {
-      throw new Error(`No pending approval request with id ${command.approvalId}`);
+      throw new WorkerRequestError(
+        "INTERACTIVE_REQUEST_EXPIRED",
+        `No pending approval request with id ${command.approvalId}`,
+      );
     }
     this.#pendingApprovals.delete(command.approvalId);
-    pending.resolve({
-      decision: command.decision,
-      ...(command.reason ? { reason: command.reason } : {}),
-    });
+    if (pending.source === "adapter") {
+      let settleDelivery!: (res: InteractiveDeliveryOutcome) => void;
+      const deliveryPromise = new Promise<InteractiveDeliveryOutcome>((resolve) => {
+        settleDelivery = resolve;
+      });
+      pending.resolve({
+        kind: "user",
+        decision: command.decision,
+        ...(command.reason ? { reason: command.reason } : {}),
+        settleDelivery,
+      });
+      const delivery = await deliveryPromise;
+      if (!delivery.ok) {
+        throw new WorkerRequestError(delivery.code, delivery.message);
+      }
+    } else {
+      pending.resolve({
+        kind: "user",
+        decision: command.decision,
+        ...(command.reason ? { reason: command.reason } : {}),
+      });
+    }
     this.#emit({
       type: "done",
       requestId: command.id,
@@ -1881,14 +2001,27 @@ export class CodexHostWorker {
   ): Promise<void> {
     const pending = this.#pendingQuestions.get(command.questionId);
     if (!pending) {
-      throw new Error(`No pending question request with id ${command.questionId}`);
+      throw new WorkerRequestError(
+        "INTERACTIVE_REQUEST_EXPIRED",
+        `No pending question request with id ${command.questionId}`,
+      );
     }
     this.#pendingQuestions.delete(command.questionId);
     const cancelled = command.cancelled === true;
+    let settleDelivery!: (res: InteractiveDeliveryOutcome) => void;
+    const deliveryPromise = new Promise<InteractiveDeliveryOutcome>((resolve) => {
+      settleDelivery = resolve;
+    });
     pending.resolve({
+      kind: "user",
       answers: command.answers ?? {},
       ...(cancelled ? { cancelled: true } : {}),
+      settleDelivery,
     });
+    const delivery = await deliveryPromise;
+    if (!delivery.ok) {
+      throw new WorkerRequestError(delivery.code, delivery.message);
+    }
     this.#emit({
       type: "done",
       requestId: command.id,
@@ -1903,13 +2036,19 @@ export class CodexHostWorker {
       const entry = this.#sessions.get(command.sessionId);
       if (entry) {
         this.#sessions.delete(command.sessionId);
-        await this.#closeSessionEntry(entry, entry.sessionScope === "home" ? 3_500 : 500);
+        await this.#closeSessionEntry(entry, entry.sessionScope === "home" ? 4_000 : 1_500);
       } else {
         const opening = this.#openingSessions.get(command.sessionId);
         if (opening) {
           opening.cancelled = true;
           if (opening.adapter) {
-            await raceWithTimeout(opening.adapter.close().catch(() => undefined), 600);
+            const closeOpeningRes = await raceWithTimeout(opening.adapter.close(), 600);
+            if (closeOpeningRes.kind === "timeout") {
+              throw new WorkerRequestError("workerTimeout", "Timed out closing opening adapter");
+            }
+            if (closeOpeningRes.kind === "rejected") {
+              throw closeOpeningRes.error;
+            }
           }
         }
       }
@@ -1922,7 +2061,20 @@ export class CodexHostWorker {
       return;
     }
 
+    const active = [...this.#sessions.values()];
+    const failures: unknown[] = [];
+    for (const entry of active) {
+      this.#sessions.delete(entry.sessionId);
+      try {
+        await this.#closeSessionEntry(entry, entry.sessionScope === "home" ? 4_000 : 1_500);
+      } catch (err) {
+        failures.push(err);
+      }
+    }
     await this.shutdown();
+    if (failures.length > 0) {
+      throw failures[0];
+    }
     this.#emit({
       type: "done",
       requestId: command.id,
@@ -1936,13 +2088,19 @@ export class CodexHostWorker {
     const entry = this.#sessions.get(command.sessionId);
     if (entry) {
       this.#sessions.delete(command.sessionId);
-      await this.#closeSessionEntry(entry, entry.sessionScope === "home" ? 3_500 : 500);
+      await this.#closeSessionEntry(entry, entry.sessionScope === "home" ? 4_000 : 1_500);
     } else {
       const opening = this.#openingSessions.get(command.sessionId);
       if (opening) {
         opening.cancelled = true;
         if (opening.adapter) {
-          await raceWithTimeout(opening.adapter.close().catch(() => undefined), 600);
+          const closeOpeningRes = await raceWithTimeout(opening.adapter.close(), 600);
+          if (closeOpeningRes.kind === "timeout") {
+            throw new WorkerRequestError("workerTimeout", "Timed out closing opening adapter");
+          }
+          if (closeOpeningRes.kind === "rejected") {
+            throw closeOpeningRes.error;
+          }
         }
       }
     }
@@ -1959,9 +2117,10 @@ export class CodexHostWorker {
     try {
       for await (const output of entry.session.outputs) {
         await this.#handleHarnessOutput(entry, output);
+        if (entry.faulted) break;
       }
     } catch (error) {
-      if (!entry.closing) {
+      if (!entry.closing && !entry.faulted) {
         this.#emit({
           type: "error",
           ...(entry.activeTurn ? { requestId: entry.activeTurn.requestId, command: "send" as const } : {}),
@@ -1971,8 +2130,9 @@ export class CodexHostWorker {
         });
       }
     } finally {
-      this.#cancelPendingApprovalsForSession(entry.sessionId, "Session disconnected");
-      this.#cancelPendingQuestionsForSession(entry.sessionId);
+      this.#cancelPendingApprovalsForSession(entry.sessionId, "Session disconnected", "dismiss");
+      this.#cancelPendingQuestionsForSession(entry.sessionId, "Session disconnected");
+      await Promise.allSettled([...entry.interactionTasks]);
       if (entry.activeTurn) {
         const dangling = entry.activeTurn;
         entry.activeTurn = null;
@@ -1986,12 +2146,35 @@ export class CodexHostWorker {
         });
         dangling.resolve();
       }
+      if (!entry.closing) {
+        entry.closing = true;
+        if (this.#sessions.get(entry.sessionId) === entry) {
+          this.#sessions.delete(entry.sessionId);
+        }
+        const evictPromise = (async () => {
+          await raceWithTimeout(entry.session.close(), 300);
+          await raceWithTimeout(entry.adapter.close(), 1_500);
+        })().finally(() => {
+          if (this.#evictingSessions.get(entry.sessionId) === evictPromise) {
+            this.#evictingSessions.delete(entry.sessionId);
+          }
+        });
+        this.#evictingSessions.set(entry.sessionId, evictPromise);
+        await evictPromise;
+        this.#emit({
+          type: "sessionClosed",
+          sessionId: entry.sessionId,
+          reason: entry.lastError ? "faulted" : "exited",
+          code: entry.lastError?.code ?? "processExited",
+          message: this.#redact(entry.lastError?.message ?? "Session process exited unexpectedly"),
+        });
+      }
     }
   }
 
   async #handleHarnessOutput(entry: ActiveSession, output: HarnessOutput): Promise<void> {
     if (output.kind === "interaction") {
-      await this.#handleAdapterInteraction(entry, output.interaction);
+      this.#handleAdapterInteraction(entry, output.interaction);
       return;
     }
 
@@ -2248,10 +2431,48 @@ export class CodexHostWorker {
         turn.resolve();
         return;
       }
+      case "interaction.closed": {
+        const pendingRef = entry.pendingInteractionById.get(event.interactionId);
+        if (pendingRef) {
+          entry.pendingInteractionById.delete(event.interactionId);
+          if (pendingRef.kind === "approval") {
+            const pending = this.#pendingApprovals.get(pendingRef.id);
+            if (pending) {
+              this.#pendingApprovals.delete(pendingRef.id);
+              pending.resolve({ kind: "dismissed", reason: event.reason });
+            }
+            this.#emit({
+              type: "interactionClosed",
+              sessionId: entry.sessionId,
+              interactionId: event.interactionId,
+              kind: "approval",
+              approvalId: pendingRef.id,
+              ...(pendingRef.callId ? { callId: pendingRef.callId } : {}),
+              reason: event.reason,
+            });
+          } else {
+            const pending = this.#pendingQuestions.get(pendingRef.id);
+            if (pending) {
+              this.#pendingQuestions.delete(pendingRef.id);
+              pending.resolve({ kind: "dismissed", reason: event.reason });
+            }
+            this.#emit({
+              type: "interactionClosed",
+              sessionId: entry.sessionId,
+              interactionId: event.interactionId,
+              kind: "question",
+              questionId: pendingRef.id,
+              reason: event.reason,
+            });
+          }
+        }
+        return;
+      }
       case "session.faulted": {
         entry.lastError = event.error;
-        this.#cancelPendingApprovalsForSession(entry.sessionId, "Session disconnected");
-        this.#cancelPendingQuestionsForSession(entry.sessionId);
+        entry.faulted = true;
+        this.#cancelPendingApprovalsForSession(entry.sessionId, "Session disconnected", "dismiss");
+        this.#cancelPendingQuestionsForSession(entry.sessionId, "Session disconnected");
         if (entry.activeTurn) {
           const turn = entry.activeTurn;
           entry.activeTurn = null;
@@ -2279,27 +2500,38 @@ export class CodexHostWorker {
     }
   }
 
-  async #handleAdapterInteraction(entry: ActiveSession, interaction: HostInteraction): Promise<void> {
+  #handleAdapterInteraction(entry: ActiveSession, interaction: HostInteraction): void {
     if (interaction.type === "question") {
       if (entry.sessionScope !== "home") {
-        await entry.session.execute({
-          type: "interaction.respond",
-          interactionId: interaction.interactionId,
-          response: { type: "question", answers: {}, cancelled: true },
-        });
+        const autoDismissTask = entry.session
+          .execute({
+            type: "interaction.respond",
+            interactionId: interaction.interactionId,
+            response: { type: "question", answers: {}, cancelled: true },
+          })
+          .catch(() => undefined)
+          .then(() => undefined)
+          .finally(() => {
+            entry.interactionTasks.delete(autoDismissTask);
+          });
+        entry.interactionTasks.add(autoDismissTask);
         return;
       }
 
       const questionId = `question-${randomUUID()}`;
-      const decisionPromise = new Promise<{
-        answers: Record<string, string[]>;
-        cancelled?: boolean;
-      }>((resolve) => {
-        this.#pendingQuestions.set(questionId, {
-          questionId,
-          sessionId: entry.sessionId,
-          resolve,
-        });
+      let resolveQuestion!: (outcome: PendingQuestionResolution) => void;
+      const decisionPromise = new Promise<PendingQuestionResolution>((resolve) => {
+        resolveQuestion = resolve;
+      });
+      this.#pendingQuestions.set(questionId, {
+        questionId,
+        sessionId: entry.sessionId,
+        interactionId: interaction.interactionId,
+        resolve: resolveQuestion,
+      });
+      entry.pendingInteractionById.set(interaction.interactionId, {
+        kind: "question",
+        id: questionId,
       });
 
       this.#emit({
@@ -2311,26 +2543,56 @@ export class CodexHostWorker {
         questions: toWorkerQuestions(interaction.questions),
       });
 
-      const outcome = await decisionPromise;
-      await entry.session.execute({
-        type: "interaction.respond",
-        interactionId: interaction.interactionId,
-        response: outcome.cancelled
-          ? { type: "question", answers: {}, cancelled: true }
-          : { type: "question", answers: outcome.answers },
-      });
+      const task = (async () => {
+        const outcome = await decisionPromise;
+        if (outcome.kind === "dismissed") return;
+        try {
+          const res = await entry.session.execute({
+            type: "interaction.respond",
+            interactionId: interaction.interactionId,
+            response: outcome.cancelled
+              ? { type: "question", answers: {}, cancelled: true }
+              : { type: "question", answers: outcome.answers },
+          });
+          if (!res.ok) {
+            outcome.settleDelivery?.({ ok: false, code: res.error.code, message: res.error.message });
+          } else {
+            outcome.settleDelivery?.({ ok: true });
+          }
+        } catch (err) {
+          outcome.settleDelivery?.({
+            ok: false,
+            code: "internalError",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          entry.interactionTasks.delete(task);
+          entry.pendingInteractionById.delete(interaction.interactionId);
+          this.#pendingQuestions.delete(questionId);
+        });
+      entry.interactionTasks.add(task);
       return;
     }
 
     const approvalId = `adapter-${randomUUID()}`;
-
-    const decisionPromise = new Promise<{ decision: "allow" | "deny"; reason?: string }>((resolve) => {
-      this.#pendingApprovals.set(approvalId, {
-        approvalId,
-        sessionId: entry.sessionId,
-        source: "adapter",
-        resolve,
-      });
+    let resolveApproval!: (outcome: PendingApprovalResolution) => void;
+    const decisionPromise = new Promise<PendingApprovalResolution>((resolve) => {
+      resolveApproval = resolve;
+    });
+    this.#pendingApprovals.set(approvalId, {
+      approvalId,
+      sessionId: entry.sessionId,
+      source: "adapter",
+      interactionId: interaction.interactionId,
+      resolve: resolveApproval,
+    });
+    entry.pendingInteractionById.set(interaction.interactionId, {
+      kind: "approval",
+      id: approvalId,
+      ...(interaction.callId ? { callId: interaction.callId } : {}),
     });
 
     this.#emit({
@@ -2345,24 +2607,55 @@ export class CodexHostWorker {
       source: "adapter",
     });
 
-    const outcome = await decisionPromise;
-    const selection = selectAdapterApprovalAction(interaction.actions, outcome.decision);
-    if (selection.deniedReason) {
-      this.#emit({
-        type: "error",
-        sessionId: entry.sessionId,
-        ...(entry.activeTurn ? { requestId: entry.activeTurn.requestId } : {}),
-        code: "approvalScopeRejected",
-        message: selection.deniedReason,
+    const task = (async () => {
+      const outcome = await decisionPromise;
+      if (outcome.kind === "dismissed") return;
+      const selection = selectAdapterApprovalAction(interaction.actions, outcome.decision);
+      if (selection.deniedReason) {
+        outcome.settleDelivery?.({
+          ok: false,
+          code: "approvalScopeRejected",
+          message: selection.deniedReason,
+        });
+        this.#emit({
+          type: "error",
+          sessionId: entry.sessionId,
+          ...(entry.activeTurn ? { requestId: entry.activeTurn.requestId } : {}),
+          code: "approvalScopeRejected",
+          message: selection.deniedReason,
+        });
+        return;
+      }
+      if (!selection.action) {
+        outcome.settleDelivery?.({ ok: true });
+        return;
+      }
+      try {
+        const res = await entry.session.execute({
+          type: "interaction.respond",
+          interactionId: interaction.interactionId,
+          response: { type: "approval", actionId: selection.action.id },
+        });
+        if (!res.ok) {
+          outcome.settleDelivery?.({ ok: false, code: res.error.code, message: res.error.message });
+        } else {
+          outcome.settleDelivery?.({ ok: true });
+        }
+      } catch (err) {
+        outcome.settleDelivery?.({
+          ok: false,
+          code: "internalError",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        entry.interactionTasks.delete(task);
+        entry.pendingInteractionById.delete(interaction.interactionId);
+        this.#pendingApprovals.delete(approvalId);
       });
-    }
-    if (selection.action) {
-      await entry.session.execute({
-        type: "interaction.respond",
-        interactionId: interaction.interactionId,
-        response: { type: "approval", actionId: selection.action.id },
-      });
-    }
+    entry.interactionTasks.add(task);
   }
 
   #augmentMcpServers(
@@ -2482,7 +2775,16 @@ export class CodexHostWorker {
         approvalId,
         sessionId: payload.sessionId,
         source: "xingmang-mcp",
-        resolve,
+        resolve: (resolution) => {
+          if (resolution.kind === "user") {
+            resolve({
+              decision: resolution.decision,
+              ...(resolution.reason ? { reason: resolution.reason } : {}),
+            });
+          } else {
+            resolve({ decision: "deny", reason: resolution.reason });
+          }
+        },
       });
 
       this.#emit({
@@ -2509,41 +2811,58 @@ export class CodexHostWorker {
     res.end(JSON.stringify(body));
   }
 
-  #cancelPendingApprovalsForSession(sessionId: string, reason: string): void {
+  #cancelPendingApprovalsForSession(
+    sessionId: string,
+    reason: string,
+    mode: "dismiss" | "deny-mcp-dismiss-adapter" = "dismiss",
+  ): void {
+    const entry = this.#sessions.get(sessionId);
     for (const [approvalId, pending] of this.#pendingApprovals.entries()) {
       if (pending.sessionId === sessionId) {
         this.#pendingApprovals.delete(approvalId);
-        pending.resolve({ decision: "deny", reason });
+        if (pending.interactionId) {
+          entry?.pendingInteractionById.delete(pending.interactionId);
+        }
+        if (mode === "deny-mcp-dismiss-adapter" && pending.source === "xingmang-mcp") {
+          pending.resolve({ kind: "user", decision: "deny", reason });
+        } else {
+          pending.resolve({ kind: "dismissed", reason });
+        }
       }
     }
   }
 
-  #cancelPendingQuestionsForSession(sessionId: string): void {
+  #cancelPendingQuestionsForSession(sessionId: string, reason = "Session disconnected"): void {
+    const entry = this.#sessions.get(sessionId);
     for (const [questionId, pending] of this.#pendingQuestions.entries()) {
       if (pending.sessionId === sessionId) {
         this.#pendingQuestions.delete(questionId);
-        pending.resolve({ answers: {}, cancelled: true });
+        if (pending.interactionId) {
+          entry?.pendingInteractionById.delete(pending.interactionId);
+        }
+        pending.resolve({ kind: "dismissed", reason });
       }
     }
   }
 
   async #closeSessionEntry(entry: ActiveSession, closeTimeoutMs = 500): Promise<void> {
     entry.closing = true;
-    this.#cancelPendingApprovalsForSession(entry.sessionId, "Session closed");
-    this.#cancelPendingQuestionsForSession(entry.sessionId);
+    this.#cancelPendingApprovalsForSession(entry.sessionId, "Session closed", "dismiss");
+    this.#cancelPendingQuestionsForSession(entry.sessionId, "Session closed");
+    await Promise.allSettled([...entry.interactionTasks]);
     if (entry.activeTurn) {
       await raceWithTimeout(
-        entry.session
-          .execute({
-            type: "turn.cancel",
-            turnId: hostTurnIdSchema.parse(entry.activeTurn.turnId),
-          })
-          .catch(() => undefined),
+        entry.session.execute({
+          type: "turn.cancel",
+          turnId: hostTurnIdSchema.parse(entry.activeTurn.turnId),
+        }),
         250,
       );
     }
-    await raceWithTimeout(entry.session.close().catch(() => undefined), closeTimeoutMs);
-    await raceWithTimeout(entry.closedPromise.catch(() => undefined), 200);
+    const sessionBudget = Math.min(1_500, Math.max(250, Math.floor(closeTimeoutMs * 0.5)));
+    const adapterBudget = Math.max(250, closeTimeoutMs - sessionBudget);
+    const sessionCloseRes = await raceWithTimeout(entry.session.close(), sessionBudget);
+    await raceWithTimeout(entry.closedPromise, 200);
     if (entry.activeTurn) {
       const dangling = entry.activeTurn;
       entry.activeTurn = null;
@@ -2557,7 +2876,19 @@ export class CodexHostWorker {
       });
       dangling.resolve();
     }
-    await raceWithTimeout(entry.adapter.close().catch(() => undefined), closeTimeoutMs);
+    const adapterCloseRes = await raceWithTimeout(entry.adapter.close(), adapterBudget);
+    if (sessionCloseRes.kind === "timeout") {
+      throw new WorkerRequestError("workerTimeout", "Timed out closing harness session");
+    }
+    if (adapterCloseRes.kind === "timeout") {
+      throw new WorkerRequestError("workerTimeout", "Timed out closing harness adapter");
+    }
+    if (sessionCloseRes.kind === "rejected") {
+      throw sessionCloseRes.error;
+    }
+    if (adapterCloseRes.kind === "rejected") {
+      throw adapterCloseRes.error;
+    }
   }
 
   #isActionItem(item: HostItem): boolean {

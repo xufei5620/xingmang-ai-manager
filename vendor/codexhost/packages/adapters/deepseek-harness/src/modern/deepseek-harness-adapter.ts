@@ -504,7 +504,7 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         refreshModelCatalog: () => this.#loadCatalog(true),
         permissionModes,
         sessionId,
-        flushSession: () => this.#connection.flushSession(sessionId),
+        ...(this.#options.isolation ? {} : { flushSession: () => this.#connection.flushSession(sessionId) }),
         managedProcessStop: () => this.#faultStopPromise,
         randomUUID: this.#dependencies.randomUUID,
         now: this.#dependencies.now,

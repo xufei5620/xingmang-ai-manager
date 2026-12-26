@@ -128,6 +128,12 @@ export const DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS = [
   "tool-skill",
   "tool-plugin-manager",
   "tool-plugin-market",
+  // Disable autonomous goal/schedule wakeup loops while keeping manual background jobs quiet
+  "goal",
+  "goal-round-driver",
+  "command-goal",
+  "tool-goal",
+  "tool-schedule",
   // Disable retry executor so failures never silently retry
   "llm-retry",
 ] as const;
@@ -242,7 +248,7 @@ function renderYamlDocument(rows: readonly unknown[]): string {
   return `${lines.join("\n")}\n`;
 }
 
-const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 function validateReasoningEfforts(
   modelId: string,
@@ -318,18 +324,7 @@ function buildNativeWorkspacePresetPlugins(
     {
       id: "tool-jobs",
       name: "@deepseek-ai/dsh-tool-jobs",
-    },
-    {
-      id: "tool-schedule",
-      name: "@deepseek-ai/dsh-tool-schedule",
-    },
-    {
-      id: "command-goal",
-      name: "@deepseek-ai/dsh-command-goal",
-    },
-    {
-      id: "tool-goal",
-      name: "@deepseek-ai/dsh-tool-goal",
+      config: { completionDelivery: "quiet" },
     },
     {
       id: "planning",

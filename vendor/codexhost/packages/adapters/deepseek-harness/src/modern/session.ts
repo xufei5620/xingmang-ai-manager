@@ -7,7 +7,7 @@ import { randomUUID as nodeRandomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
-const MAX_ATTACHMENT_READ_BYTES = 32 * 1024 * 1024;
+const MAX_ATTACHMENT_READ_BYTES = 10 * 1024 * 1024;
 
 type ModernPromptContentPart =
   | { readonly type: "text"; readonly text: string }

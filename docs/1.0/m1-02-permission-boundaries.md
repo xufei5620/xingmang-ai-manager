@@ -38,7 +38,8 @@
 
 ### 附件、提问、重试与凭据隔离
 
-- **附件沙箱 containment**：每会话分配受 `allowedAttachmentDir` 约束的独立目录，逐段检查无符号链接/联接/硬链接（`nlink === 1`）、普通文件且 `<= 32MB`，支持图片 base64 与二进制文件上传；携带 `skillIds` 时显式拒绝并返回 `SKILL_UNSUPPORTED`。
+- **附件沙箱 containment**：每会话分配受 `allowedAttachmentDir` 约束的独立目录（非 Windows 预解析真实临时根目录），经 `assertNoReparseComponents` 与 `readBoundedFile` 检查无符号链接/联接/硬链接（`nlink === 1`）、普通文件且 `<= 10 MB`，支持图片 base64 与二进制文件上传；携带 `skillIds` 时显式拒绝并返回 `SKILL_UNSUPPORTED`。
 - **交互提问不代填**：宿主桥接 `questionRequest` / `respondQuestion`；用户跳过时不编造默认值，向 DSH 诚实取消。
-- **零重试与分段超时**：回环网关采用「60 秒连接超时 + 180 秒分片空闲超时」，并在 `cordis` patch 与模型配置双重禁用重试（`llm-retry` + `retryPolicy: { mode: 'normal', maxRetries: 0 }`），同时校验 `POST` 请求体模型字段匹配。
+- **零重试与分段超时**：回环网关采用「180 秒连接超时 + 180 秒分片空闲超时」，并在 `cordis` patch 与模型配置双重禁用重试（`llm-retry` + `retryPolicy: { mode: 'normal', maxRetries: 0 }`），同时校验 `POST` 请求体模型字段匹配。
+- **轮次活动门禁与单附件上限**：回环网关仅在用户主动发起的当前轮次进行中放行 `POST /v1/chat/completions`，轮次未开始、已完成、停止或失败后本机直接返回 `403 TURN_NOT_ACTIVE`（`x-should-retry: false`），并禁用 `goal` / `goal-round-driver` / `command-goal` / `tool-goal` / `tool-schedule` 及将 `tool-jobs` 配置为 `completionDelivery: "quiet"`；单附件上限收口为 10 MB（匹配 16 MB 本机回环请求体与 base64 开销），超限返回 `ATTACHMENT_LIMIT_EXCEEDED`。
 - **凭据与真实用量**：真实中转密钥仅保存在主进程回环网关中，通过 `Authorization` 动态注入上游，绝不写入 DSH 配置或环境变量；用量过滤全 `0` 占位，未知则省略。
