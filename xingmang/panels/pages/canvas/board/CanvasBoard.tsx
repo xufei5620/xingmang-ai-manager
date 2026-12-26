@@ -442,6 +442,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const shownSingle = single && shown.nodes.find(({ id }) => id === single.id)
   const target = single?.kind === 'image' ? single : undefined
   const references = target ? referencesOf(board, target.id) : []
+  const words = target ? linkedTexts(board, target.id) : single?.text?.trim() ? [single.text.trim()] : []
   const task = references.length > 0 ? 'edit' : 'image'
   const busy = gesture !== null && gesture.kind !== 'marquee'
   const prompting = features.image && !assistantOpen && !busy && existing.length < 2 && (!single || single.kind === 'image' || single.kind === 'text')
@@ -450,7 +451,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (!hasRoom(options.selections[task].amount)) return
     props.onGenerate({
       prompt: props.prompt.trim(),
-      linkedTexts: target ? linkedTexts(board, target.id) : single?.text?.trim() ? [single.text.trim()] : [],
+      linkedTexts: words,
       task,
       targetId: target?.id,
       fromIds: single && !target ? [single.id] : [],
@@ -569,6 +570,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
             task={task}
             options={options}
             text={props.prompt}
+            hasLinkedText={words.length > 0}
             multiline
             submitting={props.submitting}
             onTextChange={props.onPromptChange}

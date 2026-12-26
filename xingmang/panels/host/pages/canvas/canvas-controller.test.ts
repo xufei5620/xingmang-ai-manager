@@ -373,6 +373,15 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.service.saveProject).not.toHaveBeenCalled()
   })
 
+  it('generates from linked words alone, and stops words that are too long before anything is sent', async () => {
+    const { fake, texts, controller } = await openWithBoard()
+    await controller.board.generate({ ...draw, prompt: '', linkedTexts: ['橙香'] })
+    expect(fake.service.generateImages).toHaveBeenCalledWith(expect.objectContaining({ prompt: '橙香' }))
+    await controller.board.generate({ ...draw, prompt: '傍晚', linkedTexts: ['字'.repeat(8_000)] })
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(texts()).toEqual(['描述太长了，连着的文字和这里写的合起来最多 8000 字。'])
+  })
+
   it('checks without paying, and pays again only after the customer insists', async () => {
     const { fake, toasts, controller, nodes, projectId } = await openWithBoard()
     await controller.board.generate(draw)

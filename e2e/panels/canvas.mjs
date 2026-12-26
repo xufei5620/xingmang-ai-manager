@@ -151,6 +151,26 @@ export default function register({ check, open }) {
     assert.deepEqual(await selectedIds(page), ['poster'])
   })
 
+  check('words already linked on the canvas are enough to generate, an empty box alone is not', async (page) => {
+    await openBoard()
+    const count = await nodeCount(page)
+    const words = page.locator('.canvas-board-prompt textarea')
+    const generate = page.locator('.canvas-board-prompt').getByRole('button', { name: '生成', exact: true })
+    await words.fill('')
+    assert.equal(await generate.isEnabled(), true)
+    // 没选中东西时没有连着的文字，空着照旧点不了。
+    await page.keyboard.press('Escape')
+    await page.locator('.canvas-tools').getByRole('button', { name: '图片' }).click()
+    assert.equal(await generate.isDisabled(), true)
+    await words.fill('傍晚')
+    assert.equal(await generate.isEnabled(), true)
+    await words.fill('')
+    await node(page, 'text').click()
+    assert.equal(await generate.isEnabled(), true)
+    await words.press('Control+Enter')
+    assert.ok(await nodeCount(page) > count + 1)
+  })
+
   check('canvas copy, cut, paste and text editing work from the keyboard', async (page) => {
     await openBoard()
     const count = await nodeCount(page)

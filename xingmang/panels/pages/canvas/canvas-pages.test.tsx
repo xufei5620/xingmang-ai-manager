@@ -36,6 +36,11 @@ function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<
   }
   return draw(<CanvasBoard {...props} />)
 }
+/** 选中「海报」，再连上一段文字。 */
+function drawLinked(text: string, prompt: string): string {
+  const note: BoardNode = { id: 'note', kind: 'text', title: '画面描述', x: 0, y: 300, width: 200, height: 88, text }
+  return drawBoard({ prompt, history: startHistory({ nodes: [picture, note], edges: [{ id: 'e', from: 'note', to: 'a' }] }) })
+}
 function drawEdit(change: Partial<EditImagePageProps> = {}): string {
   const props: EditImagePageProps = {
     features: everything, image: sampleEditable, versions: sampleVersions, currentVersionId: 'current', backgrounds: [], options, onPickImage: nothing, onStop: nothing, onRetry: nothing, onCheck: nothing, onSubmit: nothing,
@@ -53,6 +58,20 @@ function drawTurn(output: GenerationOutput, change: Partial<GenerationOptions> =
     />,
   )
 }
+
+describe('generating from words that are already on the board', () => {
+  it('needs no typing when the selected picture or text already has words, and still needs some otherwise', () => {
+    expect(button(drawLinked('橙香，傍晚的水面', ''), '生成')).not.toContain('disabled')
+    expect(button(drawLinked('  ', ''), '生成')).toContain('disabled')
+    expect(button(drawLinked('  ', '改成傍晚'), '生成')).not.toContain('disabled')
+    const note: BoardNode = { id: 'note', kind: 'text', title: '文字', x: 0, y: 0, width: 200, height: 88, text: '橙香' }
+    expect(button(drawBoard({ prompt: '', initialSelection: ['note'] }, [note]), '生成')).not.toContain('disabled')
+    expect(button(drawBoard({ prompt: '' }), '生成')).toContain('disabled')
+    expect(button(drawBoard({ prompt: '', initialSelection: [] }, [picture, note]), '生成')).toContain('disabled')
+    const standalone = drawTurn({ id: 'o', status: 'done', url: 'a.webp' })
+    expect(button(standalone.slice(standalone.indexOf('canvas-floating-prompt')), '生成')).toContain('disabled')
+  })
+})
 
 describe('canvas features switched off from outside', () => {
   const off: CanvasFeatures = { ...everything, video: false, audio: false }

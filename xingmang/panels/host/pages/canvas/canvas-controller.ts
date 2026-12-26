@@ -4,6 +4,7 @@ import type {
 import type { UiResult } from '../../../../core/common'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import { boardFullText, maximumNodes, type Point } from '../../../pages/canvas/board/board-model'
+import { maximumPrompt } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
@@ -475,6 +476,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const words = [...linkedTexts, prompt].filter(Boolean).join('\n')
       if (!current || state.submitting) return
       if (!words) return notify({ text: '先写一句想要什么样的图。' })
+      if (words.length > maximumPrompt) return notify({ text: `描述太长了，连着的文字和这里写的合起来最多 ${maximumPrompt} 字。` })
       const choice = choose(task === 'image' ? 'image' : 'edit')
       if (!choice) return
       // 选中的那一格还没查清：带上它，主进程会先问客户要不要再花一次钱。新图放在旁边，那一格留着接着查。

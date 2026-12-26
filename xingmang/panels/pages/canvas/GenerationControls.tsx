@@ -178,6 +178,8 @@ export interface PromptReference {
 
 interface PromptBarProps extends GenerationControlProps {
   text: string
+  /** 画布上已经连着文字，会一起算进描述里，这里空着也能生成。 */
+  hasLinkedText?: boolean
   references?: ReadonlyArray<PromptReference>
   multiline?: boolean
   /** 正在交给主程序，这时再点不算数。 */
@@ -191,7 +193,7 @@ interface PromptBarProps extends GenerationControlProps {
 }
 
 /** 画布里几处写描述的框：参考图、比例、型号、生成。 */
-export function PromptBar({ task, options, text, references = [], multiline, submitting, onTextChange, onAddReference, onRemoveReference, onVoice, onSubmit }: PromptBarProps) {
+export function PromptBar({ task, options, text, hasLinkedText, references = [], multiline, submitting, onTextChange, onAddReference, onRemoveReference, onVoice, onSubmit }: PromptBarProps) {
   const video = task === 'video'
   const placeholder = video ? '描述你想生成的视频' : '描述你想生成的图片'
   const { provider } = useGeneration({ task, options })
@@ -220,7 +222,7 @@ export function PromptBar({ task, options, text, references = [], multiline, sub
         <span className="xm-spacer" />
         <ModelBar task={task} options={options} />
         {onVoice && <IconButton icon="mic" iconSize={multiline ? 18 : 19} label="语音输入" onClick={onVoice} />}
-        <SpendButton task={task} options={options} label="生成" work={task === 'video' ? `生成 ${amountLabel(task, options.selections.video.amount)}视频` : pictureWork(options, task)} incomplete={!text.trim()} submitting={submitting} onSubmit={onSubmit} />
+        <SpendButton task={task} options={options} label="生成" work={task === 'video' ? `生成 ${amountLabel(task, options.selections.video.amount)}视频` : pictureWork(options, task)} incomplete={!hasLinkedText && !text.trim()} submitting={submitting} onSubmit={onSubmit} />
       </div>
     </div>
   )
