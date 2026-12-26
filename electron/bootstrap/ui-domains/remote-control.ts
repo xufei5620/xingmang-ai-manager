@@ -3,7 +3,7 @@
 import { randomInt } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { app, powerSaveBlocker, safeStorage, shell } from 'electron'
+import { app, powerSaveBlocker, safeStorage } from 'electron'
 import { feishuDeveloperConsoleUrl, type RemoteChannelLogDetail, type RemoteChannelLogLevel } from '../../codex-remote-channel'
 import { createRemoteChannelAdapter } from '../../codex-remote-channels'
 import { verifyFeishuCredential } from '../../codex-remote-feishu'
@@ -18,6 +18,8 @@ import { createRemoteControl, type RemoteControl } from '../../remote-control/se
 import { createRemoteControlStateStore } from '../../remote-control/state-store'
 import { sharedRemoteSystemLock, type RemoteSystemLock } from '../../remote-control/system-lock'
 import { codexRemoteOffMessage } from '../../remote-features'
+import { isAllowedExternalUrl } from '../../security'
+import { createExternalShellLauncher } from '../../system-shell'
 import type { RemoteControlDomainService } from '../../ui-bridge/core/remote-control-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveUnattendedParts } from './unattended'
@@ -49,7 +51,9 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment): Ui
   const chats = environment.hostedChats()?.port('remote')
   if (!chats) return null
   const { userDataDirectory, platform, runtimeLog, sessionFetch, remoteFeatures } = environment
-  const { codexRemote: classic } = environment.hostOptions
+  const { codexRemote: classic, externalUrlAllowlist } = environment.hostOptions
+  const brokeredShell = createExternalShellLauncher()
+  const directShell = createExternalShellLauncher({ platform: 'linux' })
   let sleepBlocker: number | null = null
   let transitioning = false
   let disposed = false
@@ -75,6 +79,11 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment): Ui
     }
   }
 
+  /** 是不是管理员身份跟经典界面那一套用同一个结论；问不到就当说不清，不开。 */
+  function elevationReason(): string | null {
+    return classic ? classic.elevationReason() : elevationUnknownMessage
+  }
+
   const remote: RemoteControl = createRemoteControl({
     vault: createChannelVault(() => new CodexRemoteStore(path.join(userDataDirectory, 'codex-remote'), safeStorage, platform)),
     state: createRemoteControlStateStore(path.join(userDataDirectory, 'remote-control')),
@@ -94,12 +103,13 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment): Ui
     }),
     verifyFeishuCredential: (credential) => verifyFeishuCredential({ fetch: sessionFetch, now: Date.now, log }, credential),
     async openFeishuConsole() {
-      // 固定网址，不收界面给的地址（I12）。
-      await shell.openExternal(feishuDeveloperConsoleUrl)
+      // 固定网址，不收界面给的地址，也照外链名单全等核对（I12）。
+      if (!isAllowedExternalUrl(feishuDeveloperConsoleUrl, externalUrlAllowlist)) return false
+      // 管理员身份或者说不清时交给资源管理器去开：自己直接开，会把管理员权限带给客户的浏览器。
+      await (elevationReason() === null ? directShell : brokeredShell).openExternal(feishuDeveloperConsoleUrl)
       return true
     },
-    // 是不是管理员身份跟经典界面那一套用同一个结论；问不到就当说不清，不开。
-    unavailableReason: () => (classic ? classic.elevationReason() : elevationUnknownMessage)
+    unavailableReason: () => elevationReason()
       ?? (remoteFeatures.isOff('remote-control') ? codexRemoteOffMessage : null),
     keepAwake,
     fetch: sessionFetch,

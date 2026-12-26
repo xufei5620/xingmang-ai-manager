@@ -19,19 +19,28 @@ import { createRemoteControlRuntime } from './remote-control'
 import type { UiDomainEnvironment } from './types'
 import { resolveUnattendedParts } from './unattended'
 
-const electron = vi.hoisted(() => ({ isPackaged: false, start: vi.fn(() => 41), stop: vi.fn(), openExternal: vi.fn(async (_url: string) => undefined) }))
+const electron = vi.hoisted(() => ({ isPackaged: false, start: vi.fn(() => 41), stop: vi.fn(), openExternal: vi.fn(async (_url: string) => undefined), brokered: vi.fn(async (_url: string) => undefined) }))
 
 vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
   app: { getVersion: () => '1.0.0', get isPackaged() { return electron.isPackaged } },
   powerSaveBlocker: { start: electron.start, stop: electron.stop },
-  shell: { openExternal: electron.openExternal },
+  shell: { openExternal: electron.openExternal, openPath: vi.fn() },
   safeStorage: {
     isEncryptionAvailable: () => true,
     encryptString: (value: string) => Buffer.from(value, 'utf8').reverse(),
     decryptString: (value: Buffer) => Buffer.from(value).reverse().toString('utf8'),
   },
 }))
+
+// 交给资源管理器的那条路在用例里不真的打开，只记下来；直接开的走假的 shell。
+vi.mock('../../system-shell', async (importActual) => {
+  const { createExternalShellLauncher } = await importActual<typeof import('../../system-shell')>()
+  return {
+    createExternalShellLauncher: (options: { platform?: NodeJS.Platform } = {}) => (options.platform
+      ? createExternalShellLauncher(options) : { openPath: vi.fn(), openExternal: electron.brokered }),
+  }
+})
 
 const channels = vi.hoisted(() => ({ fake: null as FakeChannel | null }))
 
@@ -70,7 +79,7 @@ afterEach(async () => {
   await fs.promises.rm(userDataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
 
-function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch; readonly classicOn?: boolean; readonly classic?: { hasEnabledChannel(): boolean }; readonly withoutChats?: boolean; onEnvironment?(environment: UiDomainEnvironment): void } = {}) {
+function createFixture(options: { readonly execution?: CodexRemoteWindowsExecution; readonly fetch?: typeof fetch; readonly classicOn?: boolean; readonly classic?: { hasEnabledChannel(): boolean }; readonly withoutChats?: boolean; readonly withoutClassic?: boolean; readonly allowlist?: readonly string[]; onEnvironment?(environment: UiDomainEnvironment): void } = {}) {
   let lease: UiAccountLease | null = xiaoming
   let switching = false
   let featureOff = false
@@ -105,7 +114,8 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
     accountClient: {} as never,
     hostOptions: {
-      codexRemote: {
+      externalUrlAllowlist: options.allowlist ?? ['https://open.feishu.cn/app'],
+      codexRemote: options.withoutClassic ? undefined : {
         hasEnabledChannel: () => options.classic?.hasEnabledChannel() ?? classicOn,
         elevationReason: () => resolveCodexRemoteAvailability('win32', options.execution ?? ordinary),
       },
@@ -353,6 +363,26 @@ describe('remote control in the 1.0 host', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it.each<[string, Parameters<typeof createFixture>[0], 'directly' | 'through the shell of the customer']>([
+    ['an ordinary start', {}, 'directly'],
+    ['run as administrator', { execution: { mode: 'trusted-only', highIntegrity: true } }, 'through the shell of the customer'],
+    ['not knowing whether it runs as administrator', { execution: { mode: 'same-user' } }, 'through the shell of the customer'],
+    ['nobody to ask', { withoutClassic: true }, 'through the shell of the customer'],
+  ])('opens the Feishu page without passing on administrator rights: %s', async (_name, options, how) => {
+    const fixture = createFixture(options)
+    expect(await fixture.call('openFeishuConsole')).toEqual({ ok: true, data: { opened: true } })
+    const [used, unused] = how === 'directly' ? [electron.openExternal, electron.brokered] : [electron.brokered, electron.openExternal]
+    expect(used).toHaveBeenCalledExactlyOnceWith('https://open.feishu.cn/app')
+    expect(unused).not.toHaveBeenCalled()
+  })
+
+  it.each([[[]], [['https://open.feishu.cn/']], [['https://open.feishu.cn/app/other']]])('opens nothing that is not on the list exactly as it is: %j', async (allowlist) => {
+    const fixture = createFixture({ allowlist })
+    expect(await fixture.call('openFeishuConsole')).toEqual({ ok: true, data: { opened: false } })
+    expect(electron.openExternal).not.toHaveBeenCalled()
+    expect(electron.brokered).not.toHaveBeenCalled()
   })
 
   it('opens only the fixed Feishu address', async () => {
