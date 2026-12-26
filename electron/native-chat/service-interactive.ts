@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { isRecord, isStringArray } from '../input-guards'
-import { buildNativeApproval } from './service-interactive-approval'
+import { redactSecretPatterns } from '../redaction-patterns'
+import { helperRef } from './service-stream-records'
+import { buildNativeApproval, type NativeFileChange, type NativeWriteTarget } from './service-interactive-approval'
 import type { NativeChatGuard } from './guard'
 import type {
   ChatDomainEvent,
@@ -31,6 +33,12 @@ export interface NativeChatPromptOptions {
   readonly now: () => string
   readonly emit: (event: ChatDomainEvent) => void
   readonly onChange?: () => void
+  /** Called once for every question that was on screen, with the answer that the tool has been given, if any. */
+  readonly onQuestion?: (request: ChatQuestionPromptRequest, answer: QuestionAnswer | null, state?: 'expired') => void
+  /** The turn was not sent from the home page: there is no card for a plan, and deleting files can only be refused. */
+  readonly unattended?: boolean
+  /** Called before the request opens. For callers inside the main process only. */
+  readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null) => void
 }
 
 export interface NativeChatPrompts {
@@ -38,7 +46,8 @@ export interface NativeChatPrompts {
   pending(): ChatInteractiveRequest | null
   /** The native action the card on screen is about. */
   awaiting(): string | undefined
-  respond(input: ChatInteractiveResponseInput): Promise<Response>
+  /** `reason` is told to the AI together with a denial. */
+  respond(input: ChatInteractiveResponseInput, reason?: string): Promise<Response>
   close(reason?: 'completed'): void
 }
 
@@ -53,6 +62,8 @@ interface Entry {
   readonly canDeny?: boolean
   changed?: boolean
   responding?: boolean
+  answer?: QuestionAnswer
+  recorded?: boolean
   completed?: boolean
 }
 
@@ -78,6 +89,18 @@ function guardFailure(code: ChatErrorCode): Response {
     default:
       return failed('PROVIDER_RESPONSE_FAILED')
   }
+}
+
+// Told to the AI, not to the customer.
+const refinePlan = '客户想继续完善计划，先不要执行。请停下来，等客户说明要改哪里。'
+
+/** A plan that cannot be read in full is no plan to agree to. It stays an ordinary request, which can only be refused. */
+function readPlan(event: NativeChatApprovalRequestedEvent): string | null {
+  if (event.toolName !== 'ExitPlanMode' || event.server !== undefined || event.detailsTruncated || !isRecord(event.arguments)
+    || !event.allowedDecisions.includes('allow-once') || !event.allowedDecisions.includes('deny')) return null
+  const { plan } = event.arguments
+  if (typeof plan !== 'string' || !plan.trim() || plan.length > 200_000) return null
+  return redactSecretPatterns(plan).replace(/[\0-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '')
 }
 
 function plainFields(value: unknown, fields: readonly string[]): boolean {
@@ -155,7 +178,15 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     if (request) emit({ ...eventScope, type: 'interactive-request-opened', request })
   }
 
+  function record(current: Entry, answer: QuestionAnswer | null): void {
+    if (current.request.kind !== 'question' || current.recorded) return
+    current.recorded = true
+    options.onQuestion?.(current.request, answer, answer ? undefined : 'expired')
+  }
+
   function resolve(current: Entry): void {
+    if (queue[0] !== current) return
+    record(current, null)
     if (queue[0] !== current) return
     queue.shift()
     position = queue.length ? position + 1 : 1
@@ -185,8 +216,19 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     seen.add(nativeId)
     const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
     const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
-    if (event.type === 'approval-requested') {
-      const { approval, toolName, unchanged } = buildNativeApproval(event, options.projectPath)
+    const plan = event.type === 'approval-requested' && !options.unattended ? readPlan(event) : null
+    if (event.type === 'approval-requested' && plan) {
+      queue.push({
+        ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], canDeny: true,
+        request: { ...base, kind: 'plan', planMarkdown: plan },
+      })
+    } else if (event.type === 'approval-requested') {
+      const { approval: details, toolName, unchanged, writeTargets, fileChanges } = buildNativeApproval(event, options.projectPath)
+      const approval = {
+        ...details, complete: details.complete && !(options.unattended && details.kind === 'delete-file'),
+        ...(event.subagentNumber ? { subagent: helperRef(turnId, event.subagentNumber) } : {}),
+      }
+      options.onWriteTargets?.(base.requestId, writeTargets, fileChanges)
       queue.push({
         ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),
         request: { ...base, kind: 'permission', toolName, approval, allowAlwaysSupported: false },
@@ -202,13 +244,13 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     onChange?.()
   }
 
-  async function respond(input: ChatInteractiveResponseInput): Promise<Response> {
+  async function respond(input: ChatInteractiveResponseInput, reason?: string): Promise<Response> {
     const current = queue[0]
     if (isAccountCurrent && !isAccountCurrent()) return failed('ACCOUNT_SWITCHED')
     if (!current || current.responding || closed || !options.isCurrent()) return failed('INTERACTIVE_REQUEST_EXPIRED')
     const { request, nativeSessionId, nativeId } = current
     const fields = ['conversationId', 'requestId', 'sessionRevision', 'kind']
-    if (request.kind === 'permission') fields.push('decision')
+    if (request.kind !== 'question') fields.push('decision')
     else fields.push('answers', 'unanswered', 'freeTextAnswers', 'freeTextNote')
     if (!plainFields(input, fields)) return failed('INVALID_INPUT')
     if (input.sessionRevision !== undefined && input.sessionRevision !== sessionRevision) return failed('ACCOUNT_SWITCHED')
@@ -233,7 +275,22 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
           return failed('PERMISSION_MODE_UNSUPPORTED')
         }
         current.responding = true
-        const result = await guard.respondApproval({ ...ref, approvalId: nativeId, decision })
+        const result = await guard.respondApproval({
+          ...ref, approvalId: nativeId, decision, ...(decision === 'deny' && reason ? { reason } : {}),
+        })
+        if (!result.ok) error = guardFailure(result.error.code)
+        else if (result.data.accepted !== true || result.data.approvalId !== nativeId || result.data.decision !== decision) {
+          error = failed('PROVIDER_RESPONSE_FAILED')
+        }
+      } else if (input.kind === 'plan' && request.kind === 'plan') {
+        // Starting leaves plan mode for this turn. What the AI then does is
+        // still asked about one by one, as the chosen permission says.
+        if (input.decision !== 'start-execution' && input.decision !== 'continue-refining') return failed('INVALID_INPUT')
+        const decision = input.decision === 'start-execution' ? 'allow-once' : 'deny'
+        current.responding = true
+        const result = await guard.respondApproval({
+          ...ref, approvalId: nativeId, decision, ...(decision === 'deny' ? { reason: reason ?? refinePlan } : {}),
+        })
         if (!result.ok) error = guardFailure(result.error.code)
         else if (result.data.accepted !== true || result.data.approvalId !== nativeId || result.data.decision !== decision) {
           error = failed('PROVIDER_RESPONSE_FAILED')
@@ -242,10 +299,12 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
         const answer = questionAnswer(input, request, current.questionIds)
         if (!answer) return failed('INVALID_INPUT')
         current.responding = true
+        current.answer = input
         const result = await guard.respondQuestion({ ...ref, questionId: nativeId, ...answer })
         if (!result.ok) error = guardFailure(result.error.code)
         else if (result.data.accepted !== true || result.data.questionId !== nativeId
           || result.data.unanswered !== !!answer.unanswered) error = failed('PROVIDER_RESPONSE_FAILED')
+        if (!error) record(current, input)
       } else return failed('INVALID_INPUT')
     } catch {
       if (!current.responding) return failed('INVALID_INPUT')
@@ -271,8 +330,12 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
 
   function close(reason?: 'completed'): void {
     if (closed) return
-    closed = true
     const current = queue[0]
+    // A tool may finish the turn before it confirms the answer it went on with.
+    // Otherwise an answer on its way is recorded when the tool has taken it.
+    if (current && !current.responding) record(current, null)
+    else if (current?.answer && reason === 'completed') record(current, current.answer)
+    closed = true
     if (reason === 'completed' && current?.responding) current.completed = true
     queue.length = 0
     seen.clear()

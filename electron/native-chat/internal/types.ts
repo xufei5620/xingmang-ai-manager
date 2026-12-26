@@ -18,11 +18,14 @@ export type HostedChatOrigin = 'remote' | 'automation' | 'teamwork' | 'group'
 export type HostedChatProviderId = 'dsh' | 'codex' | 'claude'
 
 /**
- * `ask-every-write` lets the tool read, and asks before every single write or
- * command. It exists because the `ask` of Codex writes inside the project
- * without asking. The other two providers already behave that way under `ask`.
- * For Codex the customer's connectors and hooks are left out for the turn, and
- * a command cannot be given further input after it was allowed.
+ * `ask-every-write` asks before every single write and before every command
+ * that could do more than read. It exists because the `ask` of Codex writes
+ * inside the project without asking. The other two providers already behave
+ * that way under `ask`. With Codex, a command that only reads runs without a
+ * question on Linux and macOS, where nothing else gets through; on Windows
+ * every command is asked for, also one that only reads. The customer's
+ * connectors and hooks are left out for the turn, and no command can be given
+ * further input once it runs.
  */
 export type HostedChatPermission = 'ask-every-write' | ChatPermissionMode
 
@@ -191,6 +194,7 @@ export interface HostedChatPort {
   getPendingRequest(input: OwnedConversation): Promise<HostedChatResult<ChatInteractiveRequest | null>>
   respondApproval(input: HostedChatApprovalInput): Promise<HostedChatResult<{ readonly requestId: string }>>
   respondQuestion(input: HostedChatAnswerInput): Promise<HostedChatResult<{ readonly requestId: string }>>
+  /** Of the last turn only: `none` if it has failed or was stopped, even if one before it had an answer. */
   readLatestAnswer(input: OwnedConversation): Promise<HostedChatResult<HostedChatLatestAnswer>>
   /** Stops a running turn and lets go of the conversation. Records stay; `resume` brings it back. */
   close(input: OwnedConversation): Promise<HostedChatResult<HostedChatStopResult>>
@@ -210,6 +214,6 @@ export interface HostedChats {
    * hear of the new account before its half is ready as well.
    */
   accountSwitched(homeSwitched: Promise<void>): Promise<void>
-  toolsChanged(): Promise<void>
+  toolsChanged(): void
   dispose(): Promise<void>
 }
