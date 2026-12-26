@@ -1,0 +1,194 @@
+import { createHash, randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { inspectAiImage } from '../ai-asset-store'
+import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
+import { assetRelativePath, type GenerationKey } from '../generation-records'
+import { discardGenerationStash, publishGenerationResult, stashGenerationResult } from '../generation-results'
+import { readRecoveryFile } from '../recovery-files'
+import { isRecoveryUuid, parseStrictJson } from '../recovery-inbox-v1'
+import { objectIndex, type RecoveryRoot } from '../recovery-media-root'
+import type { CanvasAssetOrigin, CanvasAssetPage, CanvasAssetSummary } from '../ui-bridge/core/canvas-contract'
+import { isCanvasTimestamp } from './canvas-document'
+import { CanvasFailure, canvasMessages } from './canvas-failure'
+import type { CanvasFolder } from './canvas-folder'
+import { readKeptJson, writeKeptJson, type KeptJsonFormat } from './kept-json-file'
+
+export const maximumPictureBytes = 64 * 1024 * 1024
+/** 清单只记最近这么多张。再早的图还在文件夹里，用着它的画布照样显示。 */
+const maximumListed = 5_000
+const origins = ['generated', 'edited', 'local', 'imported'] as const
+const extensions = ['png', 'jpg', 'webp'] as const
+
+interface StoredAsset {
+  readonly assetId: string
+  readonly title: string
+  readonly origin: CanvasAssetOrigin
+  readonly modelName: string | null
+  readonly width: number
+  readonly height: number
+  readonly createdAt: string
+  readonly removedAt: string | null
+}
+
+interface StoredLibrary {
+  readonly version: 1
+  /** 新的在前面。 */
+  readonly assets: readonly StoredAsset[]
+}
+
+export interface CanvasPicture {
+  readonly assetId: string
+  readonly bytes: Buffer
+  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+  readonly extension: string
+  readonly width: number
+  readonly height: number
+}
+
+export type NewAsset = Pick<StoredAsset, 'title' | 'origin'> & { readonly modelName?: string }
+
+function isStoredAsset(value: unknown): value is StoredAsset {
+  return hasExactKeys(value, ['assetId', 'title', 'origin', 'modelName', 'width', 'height', 'createdAt', 'removedAt'])
+    && isRecoveryUuid(value.assetId) && isBoundedText(value.title, 1, 120) && isOneOf(value.origin, origins)
+    && (value.modelName === null || isBoundedText(value.modelName, 1, 120))
+    && isIntegerBetween(value.width, 1, 100_000) && isIntegerBetween(value.height, 1, 100_000)
+    && isCanvasTimestamp(value.createdAt) && (value.removedAt === null || isCanvasTimestamp(value.removedAt))
+}
+
+const libraryFormat: KeptJsonFormat<StoredLibrary> = {
+  label: '图片清单',
+  maximumBytes: 8 * 1024 * 1024,
+  read(text) {
+    let value: unknown
+    try { value = JSON.parse(text) } catch { return { state: 'damaged' } }
+    if (typeof value === 'object' && value !== null && 'version' in value && typeof value.version === 'number' && value.version > 1) {
+      return { state: 'newer-version' }
+    }
+    return hasExactKeys(value, ['version', 'assets']) && value.version === 1 && isArrayOf(value.assets, 0, maximumListed, isStoredAsset)
+      && isUnique(value.assets.map(({ assetId }) => assetId))
+      ? { state: 'ready', value: { version: 1, assets: value.assets } } : { state: 'damaged' }
+  },
+}
+
+/** 标题给客户在素材里认图用：取描述的开头，一行，太长的截掉。 */
+export function buildAssetTitle(text: string, fallback: string): string {
+  const line = [...text.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()]
+  return line.length ? line.slice(0, 40).join('') : fallback
+}
+
+function summarize({ assetId, title, origin, modelName, width, height, createdAt }: StoredAsset): CanvasAssetSummary {
+  return { assetId, kind: 'image', title, origin, ...(modelName ? { modelName } : {}), width, height, createdAt }
+}
+
+interface LocatedObject {
+  readonly relativePath: string
+  readonly bytes: number
+  readonly sha256: string
+}
+
+/** 一张图放在哪、多大、指纹是什么，都记在素材文件夹自己的清单里（objects/v1）。只认画布这边的位置。 */
+async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string): Promise<LocatedObject | null> {
+  if (!isRecoveryUuid(assetId)) return null
+  const raw = await readRecoveryFile(path.join(objectIndex(root.directory), assetId.slice(0, 2), assetId + '.json'), 64 * 1024)
+  if (!raw) return null
+  const row = parseStrictJson(raw, 64 * 1024)
+  if (typeof row !== 'object' || row === null || !('relativePath' in row) || typeof row.relativePath !== 'string'
+    || !('objectId' in row) || row.objectId !== assetId || !('siteId' in row) || row.siteId !== folder.owner.siteId
+    || !('userId' in row) || row.userId !== folder.owner.userId || !('deleted' in row) || row.deleted !== false
+    || !('bytes' in row) || !isIntegerBetween(row.bytes, 1, maximumPictureBytes)
+    || !('sha256' in row) || typeof row.sha256 !== 'string') return null
+  const parts = /^assets\/v1\/([a-f0-9-]{36})\/[a-f0-9-]{36}\.(png|jpg|webp)$/.exec(row.relativePath)
+  if (!parts || !isRecoveryUuid(parts[1]) || assetRelativePath(parts[1], assetId, parts[2]) !== row.relativePath) return null
+  return { relativePath: row.relativePath, bytes: row.bytes, sha256: row.sha256 }
+}
+
+export function createCanvasLibrary(options: { now?(): number } = {}) {
+  const now = options.now ?? Date.now
+
+  function filePath(root: RecoveryRoot): string {
+    return path.join(root.directory, 'projects', 'v1', 'library.json')
+  }
+
+  async function load(root: RecoveryRoot): Promise<StoredLibrary> {
+    const kept = await readKeptJson(filePath(root), libraryFormat)
+    if (kept.state === 'ready') return kept.value
+    if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '图片清单是用更新的版本存的，请先更新星芒。')
+    // 清单只是目录，图都还在、画布也认得。坏了就从空的重新记，坏的那份改名留着（kept-json-file.ts）。
+    return { version: 1, assets: [] }
+  }
+
+  async function update(folder: CanvasFolder, change: (assets: readonly StoredAsset[]) => readonly StoredAsset[]): Promise<void> {
+    await folder.change(async (root) => {
+      const { assets } = await load(root)
+      const next = change(assets)
+      if (next === assets) return
+      // 装不下时先丢已经移走的，再丢最早的。
+      const kept = next.length <= maximumListed ? next : next.filter(({ removedAt }) => !removedAt).slice(0, maximumListed)
+      await writeKeptJson(filePath(root), { version: 1, assets: kept }, libraryFormat, folder.assertCurrent)
+    })
+  }
+
+  async function read(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
+    return folder.read(async (root) => {
+      const located = await locate(root, folder, assetId)
+      if (!located) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+      const bytes = await readRecoveryFile(path.join(root.directory, located.relativePath), maximumPictureBytes)
+      folder.assertCurrent()
+      if (!bytes || bytes.length !== located.bytes || createHash('sha256').update(bytes).digest('hex') !== located.sha256) {
+        throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+      }
+      const { mimeType, extension, width, height } = inspectAiImage(bytes)
+      return { assetId, bytes, mimeType, extension, width: width ?? 0, height: height ?? 0 }
+    })
+  }
+
+  /** 已经在素材文件夹里的（生成好的）记进清单。重复记不会变成两条。 */
+  async function register(folder: CanvasFolder, picture: Pick<CanvasPicture, 'assetId' | 'width' | 'height'>, details: NewAsset): Promise<CanvasAssetSummary> {
+    const entry: StoredAsset = {
+      assetId: picture.assetId, title: buildAssetTitle(details.title, '图片'), origin: details.origin, modelName: details.modelName ?? null,
+      width: picture.width, height: picture.height, createdAt: new Date(now()).toISOString(), removedAt: null,
+    }
+    await update(folder, (assets) => assets.some(({ assetId }) => assetId === entry.assetId) ? assets : [entry, ...assets])
+    return summarize(entry)
+  }
+
+  /** 客户自己的图、本机处理出来的图：跟生成的图走同一条路存，先写旁边、核对过再放进去。 */
+  async function add(folder: CanvasFolder, projectId: string, bytes: Buffer, details: NewAsset): Promise<CanvasAssetSummary> {
+    if (bytes.length > maximumPictureBytes) throw new CanvasFailure('PICTURE_UNSUPPORTED', canvasMessages.pictureTooLarge)
+    let size: { readonly width?: number; readonly height?: number; readonly extension: string }
+    try { size = inspectAiImage(bytes) } catch { throw new CanvasFailure('PICTURE_UNSUPPORTED', canvasMessages.pictureUnsupported) }
+    if (!size.width || !size.height || !isOneOf(size.extension, extensions)) {
+      throw new CanvasFailure('PICTURE_UNSUPPORTED', canvasMessages.pictureUnsupported)
+    }
+    const key: GenerationKey = { projectId, requestId: randomUUID() }
+    const assetId = await folder.change(async (root) => {
+      const stashed = await stashGenerationResult(root, key, bytes, folder.assertCurrent)
+      const session = { owner: folder.owner, assertCurrent: folder.assertCurrent }
+      const published = await publishGenerationResult(session, root, key, stashed)
+      try { discardGenerationStash(session, root, key, stashed) } catch { folder.assertCurrent() }
+      return published.objectId
+    })
+    return register(folder, { assetId, width: size.width, height: size.height }, details)
+  }
+
+  return {
+    read, register, add,
+    async list(folder: CanvasFolder, cursor: string | undefined, limit: number): Promise<CanvasAssetPage> {
+      const { assets } = await folder.read(load)
+      const visible = assets.filter(({ removedAt }) => !removedAt)
+      const start = cursor === undefined ? 0 : visible.findIndex(({ assetId }) => assetId === cursor) + 1
+      const page = visible.slice(start, start + limit)
+      return { assets: page.map(summarize), ...(start + limit < visible.length ? { nextCursor: page.at(-1)!.assetId } : {}) }
+    },
+    async describe(folder: CanvasFolder, assetId: string): Promise<CanvasAssetSummary | null> {
+      const found = (await folder.read(load)).assets.find((asset) => asset.assetId === assetId)
+      return found ? summarize(found) : null
+    },
+    setRemoved: (folder: CanvasFolder, assetId: string, removed: boolean) => update(folder, (assets) => {
+      if (!assets.some((asset) => asset.assetId === assetId)) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+      return assets.map((asset) => asset.assetId === assetId ? { ...asset, removedAt: removed ? new Date(now()).toISOString() : null } : asset)
+    }),
+  }
+}
+
+export type CanvasLibrary = ReturnType<typeof createCanvasLibrary>
