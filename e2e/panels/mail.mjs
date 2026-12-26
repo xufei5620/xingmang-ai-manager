@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict'
+
+export default function register({ check, open }) {
+  const openMail = (scenario) => open(scenario, '.mail-steps, .mail-report, .mail-settings')
+
+  check('mail screens fit 960x560, 1100x700 and 1920x1080 without sideways scrolling', async (page) => {
+    const scenarios = ['应用4_邮件汇报_1未连接', '应用4_邮件汇报_2获取授权码', '应用4_邮件汇报_3隐私过滤', '应用4_邮件汇报_5查看原文与回复', '应用4_邮件汇报_7连接失败', '应用4_邮件汇报_设置_深色']
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
+      await page.setViewportSize(viewport)
+      for (const scenario of scenarios) {
+        await openMail(scenario)
+        const outside = await page.evaluate(() => {
+          const main = document.querySelector('main.xm-main').getBoundingClientRect()
+          return [...document.querySelectorAll('.xm-app-content button, .xm-app-content input')]
+            .filter((element) => { const box = element.getBoundingClientRect(); return box.width > 0 && (box.left < main.left || box.right > main.right + 0.5) })
+            .map((element) => element.textContent || element.getAttribute('aria-label') || element.tagName)
+        })
+        assert.deepEqual(outside, [], `${scenario} @ ${viewport.width}x${viewport.height}`)
+        const sideways = await page.evaluate(() => [...document.querySelectorAll('.xm-app-content .xm-scroll-view')].some((view) => view.scrollWidth > view.clientWidth + 1))
+        assert.equal(sideways, false, `${scenario} @ ${viewport.width}x${viewport.height} scrolls sideways`)
+      }
+    }
+  })
+
+  check('the customer connects a mailbox, agrees and gets the first report', async (page) => {
+    await openMail('应用4_邮件汇报_1未连接')
+    await page.getByRole('button', { name: 'QQ 邮箱' }).click()
+    const code = page.getByPlaceholder('16 位授权码')
+    await page.getByLabel('邮箱地址').fill('12345@qq.com')
+    await code.fill('Passw0rd!')
+    await code.press('Enter')
+    assert.match(await page.getByRole('alert').textContent(), /这可能是登录密码/)
+    assert.equal(await code.getAttribute('type'), 'password')
+    await code.fill('abcdefghijklmnop')
+    await code.press('Enter')
+    await page.getByRole('button', { name: '同意并开始' }).click()
+    await page.getByRole('heading', { name: '23 封新邮件，3 封待回复' }).waitFor()
+  })
+
+  check('releasing a private kind of mail is asked first, and Escape keeps it filtered', async (page) => {
+    await openMail('应用4_邮件汇报_8设置')
+    const bank = page.getByRole('switch', { name: '过滤银行与支付' })
+    await bank.click()
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor()
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await bank.getAttribute('aria-checked'), 'true')
+    await bank.click()
+    await dialog.getByRole('button', { name: '停止过滤' }).click()
+    assert.equal(await bank.getAttribute('aria-checked'), 'false')
+  })
+
+  check('a draft with an open blank is not copied until the customer fills it', async (page) => {
+    await openMail('应用4_邮件汇报_5查看原文与回复')
+    await page.getByRole('button', { name: '接受并报价' }).click()
+    const price = page.getByLabel('填写价格')
+    await price.waitFor()
+    await page.getByRole('button', { name: '复制并打开邮箱' }).click()
+    assert.equal(await price.evaluate((element) => element === document.activeElement), true)
+    await price.fill('58')
+    await page.getByLabel('填写日期').fill('1 月 20 日')
+    await page.getByRole('button', { name: '复制并打开邮箱' }).click()
+    await page.getByText('已复制，并打开 QQ 邮箱').waitFor()
+  })
+
+  check('Escape closes the opened mail, and a finished mail can be taken back', async (page) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    const entry = page.getByRole('button', { name: /申请将周六课程改到下午/ })
+    await entry.click()
+    await page.getByRole('region', { name: '周六亲子课时间调整' }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('region', { name: '其他邮件' }).waitFor()
+    await page.getByRole('button', { name: /下季度房租/ }).click()
+    await page.getByRole('button', { name: '标为已处理' }).click()
+    await page.getByRole('button', { name: /下季度房租.*已处理/ }).waitFor()
+    await page.getByRole('button', { name: '撤销' }).click()
+    await page.getByRole('button', { name: /下季度房租.*还有 7 天/ }).waitFor()
+  })
+
+  check('a foreign mail is translated on request only', async (page) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    await page.getByRole('button', { name: /杂志申请刊登茶碗照片/ }).click()
+    await page.getByRole('button', { name: '翻译为中文' }).click()
+    await page.getByText('由 AI 翻译，请以原文为准').waitFor()
+    await page.getByRole('radio', { name: '原文' }).click()
+    await page.getByText('two pages, with your name').waitFor()
+  })
+}

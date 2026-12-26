@@ -1,0 +1,187 @@
+import type { MailBucket, MailDraftPart, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
+
+export const mailProviderIds: ReadonlyArray<MailProviderId> = ['qq', 'netease', 'icloud', 'gmail']
+
+export const mailProviderNames: Readonly<Record<MailProviderId, string>> = { qq: 'QQ 邮箱', netease: '163 邮箱', icloud: 'iCloud', gmail: 'Gmail' }
+
+interface CredentialGuide {
+  host: string
+  credentialName: string
+  addressPlaceholder: string
+  steps: ReadonlyArray<{ title: string; note?: string }>
+  picture: { title: string; subtitle: string; rows: readonly [string, string]; target: 0 | 1; action: string }
+}
+
+/** 各家拿授权码的步骤。菜单名还没有拿真账号走过一遍，见 docs/1.0/13-mail-digest.md 第 8.3 节。 */
+export const credentialGuides: Readonly<Record<MailProviderId, CredentialGuide>> = {
+  qq: {
+    host: 'mail.qq.com', credentialName: '授权码', addressPlaceholder: 'QQ 号@qq.com',
+    steps: [{ title: '登录网页版 QQ 邮箱' }, { title: '进入 设置 › 账号与安全 › 安全设置' }, { title: '开启 IMAP/SMTP 服务', note: '需使用绑定手机发送短信验证' }, { title: '复制 16 位授权码' }],
+    picture: { title: '安全设置', subtitle: 'POP3/IMAP/SMTP 服务', rows: ['POP3/SMTP 服务', 'IMAP/SMTP 服务'], target: 1, action: '开启' },
+  },
+  netease: {
+    host: 'mail.163.com', credentialName: '授权码', addressPlaceholder: '名字@163.com',
+    steps: [{ title: '登录网页版 163 邮箱' }, { title: '进入 设置 › POP3/SMTP/IMAP' }, { title: '开启 IMAP/SMTP 服务', note: '需扫码发送短信验证' }, { title: '复制授权码', note: '仅显示一次，请先粘贴再关闭窗口' }],
+    picture: { title: 'POP3/SMTP/IMAP', subtitle: '开启服务', rows: ['POP3/SMTP 服务', 'IMAP/SMTP 服务'], target: 1, action: '开启' },
+  },
+  icloud: {
+    host: 'account.apple.com', credentialName: 'App 专用密码', addressPlaceholder: '名字@icloud.com',
+    steps: [{ title: '登录 Apple 账户网页' }, { title: '进入“登录与安全 › App 专用密码”' }, { title: '新建密码，名称填写“星芒”' }, { title: '复制生成的密码' }],
+    picture: { title: '登录与安全', subtitle: 'App 专用密码', rows: ['星芒', '其他 App'], target: 0, action: '生成' },
+  },
+  gmail: {
+    host: 'myaccount.google.com', credentialName: '应用专用密码', addressPlaceholder: '名字@gmail.com',
+    steps: [{ title: '登录 Google 账号网页', note: '需能访问 Google' }, { title: '开启两步验证' }, { title: '新建应用专用密码，名称填写“星芒”', note: '企业版 Gmail 可能不支持' }, { title: '复制 16 位授权码' }],
+    picture: { title: '安全性', subtitle: '应用专用密码', rows: ['两步验证', '应用专用密码'], target: 1, action: '开启' },
+  },
+}
+
+/** 填的像不像授权码，先在本机看一眼。最常见的错是填成了登录密码。 */
+export function checkCredential(providerId: MailProviderId, address: string, credential: string): string | null {
+  const { credentialName } = credentialGuides[providerId]
+  const compact = credential.replace(/[\s-]/g, '')
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())) return '请输入完整的邮箱地址'
+  if (compact === '') return `请输入${credentialName}`
+  if (providerId !== 'netease' && /[^a-z]/i.test(compact)) return `这可能是登录密码，请输入 16 位${credentialName}`
+  if (compact.length !== 16) return `${credentialName}应为 16 位，当前 ${compact.length} 位`
+  return null
+}
+
+const weekdayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+/** `YYYY-MM-DD` 是客户当地的日子。用 UTC 算，换时区、夏令时都不会差一天。 */
+export function parseDay(date: string): number {
+  const [year = 0, month = 1, day = 1] = date.split('-').map(Number)
+  return Date.UTC(year, month - 1, day) / 86_400_000
+}
+
+export function localDate(now: Date): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+
+export function describeDay(date: string): { day: number; monthDay: string; weekday: string } {
+  const value = new Date(parseDay(date) * 86_400_000)
+  return { day: value.getUTCDate(), monthDay: `${value.getUTCMonth() + 1} 月 ${value.getUTCDate()} 日`, weekday: weekdayNames[value.getUTCDay()] ?? '' }
+}
+
+/** 左栏和标题里怎么叫这一天。 */
+export function nameDay(date: string, today: string): string {
+  const age = parseDay(today) - parseDay(date)
+  const { monthDay, weekday } = describeDay(date)
+  if (age === 0) return '今天'
+  if (age === 1) return '昨天'
+  return age > 1 && age < 7 ? weekday : monthDay
+}
+
+export function reportTitle(date: string, today: string): string {
+  const name = nameDay(date, today)
+  return name === '今天' ? '今日汇报' : name === '昨天' ? '昨日汇报' : `${describeDay(date).monthDay}汇报`
+}
+
+export function formatReceivedAt(receivedAt: string, now: Date): string {
+  const received = new Date(receivedAt)
+  if (Number.isNaN(received.getTime())) return ''
+  const date = localDate(received)
+  const age = parseDay(localDate(now)) - parseDay(date)
+  const day = age === 0 ? '今天' : age === 1 ? '昨天' : describeDay(date).monthDay
+  return `${day} ${received.getHours()}:${String(received.getMinutes()).padStart(2, '0')}`
+}
+
+export interface DeadlineLabel {
+  text: string
+  urgent: boolean
+}
+
+export function describeDeadline(mail: Pick<MailItem, 'bucket' | 'deadline'>, today: string): DeadlineLabel | null {
+  const { deadline } = mail
+  if (!deadline) return null
+  if (deadline.date === null) return { text: deadline.text, urgent: false }
+  const days = parseDay(deadline.date) - parseDay(today)
+  if (days < 0) return { text: '已过期', urgent: true }
+  if (mail.bucket === 'due') return { text: days === 0 ? '今天到期' : days === 1 ? '明天到期' : `还有 ${days} 天`, urgent: days <= 1 }
+  const beforeOffWork = deadline.text.includes('下班前') ? '下班前' : ''
+  if (days <= 1) return { text: `${days === 0 ? '今天' : '明天'}${beforeOffWork}`, urgent: true }
+  return { text: `${describeDay(deadline.date).monthDay}${beforeOffWork || '前'}`, urgent: false }
+}
+
+export interface MailGroups {
+  reply: ReadonlyArray<MailItem>
+  due: ReadonlyArray<MailItem>
+  other: ReadonlyArray<MailItem>
+}
+
+function byDeadline(left: MailItem, right: MailItem): number {
+  const day = (mail: MailItem) => mail.deadline?.date ? parseDay(mail.deadline.date) : Number.POSITIVE_INFINITY
+  if (left.done !== right.done) return left.done ? 1 : -1
+  const [leftDay, rightDay] = [day(left), day(right)]
+  return leftDay === rightDay ? right.receivedAt.localeCompare(left.receivedAt) : leftDay - rightDay
+}
+
+/** 可疑的和 AI 没说清楚的排在其他邮件最前面，别的照收信的先后。 */
+function byAttention(left: MailItem, right: MailItem): number {
+  const weight = (mail: MailItem) => mail.suspicious ? 0 : mail.needsLook ? 1 : 2
+  return weight(left) - weight(right) || right.receivedAt.localeCompare(left.receivedAt)
+}
+
+export function groupMails(items: ReadonlyArray<MailItem>): MailGroups {
+  const pick = (bucket: MailBucket) => items.filter((mail) => mail.bucket === bucket)
+  return { reply: pick('reply').sort(byDeadline), due: pick('due').sort(byDeadline), other: pick('other').sort(byAttention) }
+}
+
+export function countUnanalyzed({ verification, bank, medical, payroll, custom }: MailReport['filtered']): number {
+  return verification + bank + medical + payroll + custom
+}
+
+export function reportHeadline(report: MailReport): string {
+  if (report.status === 'running') {
+    return report.phase === 'filtering' ? '正在过滤隐私邮件' : report.phase === 'analyzing' ? '正在分析邮件' : '正在收取邮件'
+  }
+  if (report.status === 'mailbox-failed') return '未能收取邮件'
+  if (report.status !== 'ready') return `已收取 ${report.receivedCount} 封，尚未分析`
+  if (report.receivedCount === 0) return '没有新邮件'
+  const { reply, due } = groupMails(report.items)
+  const pending = reply.filter(({ done }) => !done).length
+  const count = `${report.receivedCount} 封新邮件`
+  if (pending > 0) return `${count}，${pending} 封待回复`
+  if (due.some(({ done }) => !done)) return `${count}，${due.filter(({ done }) => !done).length} 项即将到期`
+  return reply.length + due.length > 0 ? '待回复邮件已全部处理' : `${count}，无需处理`
+}
+
+const avatarColors = ['#fbead0', '#dfeaf7', '#e6e2f4', '#dcefea', '#f6e0dc'] as const
+
+/** 同一个人每天都是同一种底色。 */
+export function avatarColor(name: string): string {
+  let hash = 0
+  for (const character of name) hash = (Math.imul(hash, 112_839) + (character.codePointAt(0) ?? 0)) >>> 0
+  return avatarColors[hash % avatarColors.length] ?? avatarColors[0]
+}
+
+export function avatarLetter(name: string): string {
+  return [...name.trim()][0]?.toUpperCase() ?? '?'
+}
+
+export function stepDailyTime(time: string, minutes: number): string {
+  const [hour = 0, minute = 0] = time.split(':').map(Number)
+  const total = (hour * 60 + minute + minutes + 1440) % 1440
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
+}
+
+/** `08:00` 写成 `8:00`。 */
+export function showTime(time: string): string {
+  return time.replace(/^0(?=\d:)/, '')
+}
+
+/** 按日期从新到旧，一天只留最新的一份；`reports` 已经是新的在前。 */
+export function listReportDays(reports: ReadonlyArray<MailReportSummary>): ReadonlyArray<MailReportSummary> {
+  const seen = new Set<string>()
+  return reports.filter(({ date }) => !seen.has(date) && Boolean(seen.add(date))).slice(0, 7)
+}
+
+export function draftBlanks(parts: ReadonlyArray<MailDraftPart>): ReadonlyArray<Extract<MailDraftPart, { kind: 'blank' }>> {
+  return parts.flatMap((part) => part.kind === 'blank' ? [part] : [])
+}
+
+/** 去掉客户那句话里的重复空白，跟主进程认“同一句话”的办法一样。 */
+export function draftKey(source: { optionId: string } | { instruction: string }): string {
+  return 'optionId' in source ? `option:${source.optionId}` : `custom:${source.instruction.trim().replace(/\s+/g, ' ')}`
+}
