@@ -191,6 +191,37 @@ export default function register({ check, open }) {
     assert.equal(await node(page, 'text').locator('.canvas-node-text').textContent(), '橙香，夏日，简洁，预留文字区域')
   })
 
+  check('canvas pictures copied or cut on one board can be pasted on another one, in view', async (page) => {
+    await openBoard()
+    async function switchTo(name) {
+      await page.locator('.canvas-recent', { hasText: name }).click()
+      await page.locator('.canvas-board').focus()
+    }
+    const pictures = (locator) => locator.locator('img').count()
+    await node(page, 'product').click()
+    await page.keyboard.press('Control+c')
+    await switchTo('护肤套装')
+    const count = await nodeCount(page)
+    await page.keyboard.press('Control+v')
+    assert.equal(await nodeCount(page), count + 1)
+    const pasted = page.locator('[data-node].selected')
+    assert.equal(await pasted.count(), 1)
+    assert.equal(await pictures(pasted), 1)
+    const first = await middle(pasted)
+    const area = await page.locator('.canvas-board').boundingBox()
+    assert.ok(first.x > area.x && first.x < area.x + area.width && first.y > area.y && first.y < area.y + area.height)
+    // 再贴一次往旁边挪一点，不压在刚贴的那张上。
+    await page.keyboard.press('Control+v')
+    assert.ok((await middle(pasted)).x > first.x)
+
+    await page.keyboard.press('Control+x')
+    assert.equal(await nodeCount(page), count + 1)
+    await switchTo('跑鞋上新')
+    await page.keyboard.press('Control+v')
+    assert.equal(await nodeCount(page), count + 1)
+    assert.equal(await pictures(page.locator('[data-node].selected')), 1)
+  })
+
   check('canvas can be used without a mouse and Tab stops once for all nodes', async (page) => {
     await openBoard()
     await page.keyboard.press('Escape')

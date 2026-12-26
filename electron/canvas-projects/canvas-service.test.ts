@@ -348,6 +348,40 @@ describe('canvas service: editing and kits', () => {
     expect(dataOf(await service.listAssets({ limit: 1 })).assets[0]).toMatchObject({ origin: 'edited' })
   })
 
+  /** 文件很小、尺寸很大的图：真的画一张要占几百 MB，这里只改文件头。 */
+  async function hugePng(width: number, height: number): Promise<Buffer> {
+    const bytes = await solidPng(1, 1)
+    bytes.writeUInt32BE(width, 16)
+    bytes.writeUInt32BE(height, 20)
+    return bytes
+  }
+
+  it('refuses a picture with too many pixels before taking memory, in plain words and without sending', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, events } = fixture.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '很大', bytes: await hugePng(9_000, 9_000) }))
+    const customerMessage = '这张图片的尺寸太大了，请换一张小一点的。'
+    const refused = { ok: false, error: { code: 'PICTURE_UNSUPPORTED', customerMessage } }
+    const strokes = [{ tool: 'brush' as const, points: [[0.2, 0.5], [0.8, 0.5]] as const, width: 0.1 }]
+    expect(await service.editImage({ assetId, modelId: 'gpt-image-2', count: 1, clientRequestId: randomUUID(), recipe: { tool: 'mask', prompt: '换成蓝色', strokes } }))
+      .toMatchObject(refused)
+    expect(await service.cropPicture({ assetId, box: { x: 0, y: 0, width: 10, height: 10 } })).toMatchObject(refused)
+    const { workId } = dataOf(await service.cutoutPicture({ assetId }))
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: 'local-work-finished', workId, customerMessage })))
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
+  it('refuses to extend a thin picture into a huge one', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const bytes = await hugePng(1, 12_000)
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '细长', bytes }))
+    fixture.decoded.set(bytes.toString('base64'), { width: 1, height: 12_000, rgba: new Uint8Array(48_000) })
+    expect(await service.editImage({ assetId, modelId: 'gpt-image-2', count: 1, clientRequestId: randomUUID(), recipe: { tool: 'extend', prompt: '', sides: ['left', 'right'] } }))
+      .toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED', customerMessage: '扩出来的图会太大，请换一张小一点的。' } })
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
   it('makes one request for each kit picture and labels which one it is', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

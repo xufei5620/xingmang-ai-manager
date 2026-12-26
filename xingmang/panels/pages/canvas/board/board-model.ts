@@ -286,6 +286,19 @@ export function groupNodes(document: BoardDocument, id: string, ids: ReadonlySet
   return { ...document, nodes: [group, ...document.nodes.map((node) => members.includes(node) ? { ...node, groupId: id } : node)] }
 }
 
+/**
+ * 从别的画布复制过来的，贴之前先摆到眼前：原来的位置在这张上多半看不见。
+ * 只复制了组里的一格时不带组：副本画布跟原来那张编号一样，会算进这边不相干的组里。
+ */
+export function bringNodes(clip: BoardDocument, center: Point): BoardDocument {
+  const bounds = boundsOf(clip.nodes)
+  if (!bounds) return clip
+  const ids = new Set(clip.nodes.map(({ id }) => id))
+  const offset = { x: center.x - bounds.x - bounds.width / 2, y: center.y - bounds.y - bounds.height / 2 }
+  const { nodes } = moveNodes(clip, ids, offset)
+  return { ...clip, nodes: nodes.map((node) => node.groupId === undefined || ids.has(node.groupId) ? node : { ...node, groupId: undefined }) }
+}
+
 /** 选中的几格连同它们之间的线，复制和创建副本都从这里拿。 */
 export function pickNodes(document: BoardDocument, ids: ReadonlySet<string>): BoardDocument {
   const picked = withGroupMembers(document.nodes, ids)
@@ -336,10 +349,16 @@ export interface PicturePlacement {
 
 const pictureWidth = 240
 const pictureGap = 24
+const tallestPicture = 20_000
+
+/** 多宽的一格按图的比例该有多高。特别扁的不能算成 0，特别长的也要有个头：有一格主程序不收，整张画布就都存不上。 */
+export function scaledHeight(across: number, width: number, height: number): number {
+  return Math.min(tallestPicture, Math.max(1, Math.round(across * height / width)))
+}
 
 function pictureHeight(ratio: string | undefined): number {
   const [width, height] = (ratio ?? '4:3').split(':').map(Number)
-  return width && height ? Math.round(pictureWidth * height / width) : 180
+  return width && height ? scaledHeight(pictureWidth, width, height) : 180
 }
 
 function isEmptyPicture(node: BoardNode | undefined): boolean {
@@ -420,7 +439,7 @@ export function resizeNode(document: BoardDocument, id: string, offset: Point): 
       if (node.kind === 'image' || node.kind === 'video') {
         const factor = Math.abs(across - 1) > Math.abs(down - 1) ? across : down
         const width = clampSide(node.width * factor, 80)
-        return { ...node, width, height: Math.round(node.height * width / node.width) }
+        return { ...node, width, height: scaledHeight(width, node.width, node.height) }
       }
       const [narrowest, lowest] = node.kind === 'group' ? [160, 100] : [80, 43]
       return { ...node, width: clampSide(node.width + offset.x, narrowest), height: clampSide(node.height + offset.y, lowest) }
@@ -526,9 +545,15 @@ function sourcesOf({ nodes, edges }: BoardDocument, id: string): BoardNode[] {
 /**
  * 选中的那一格，加上连到它的图片，就是这次生成的参考图。
  * 第一张当主图：选中的那一格自己有图就是它，没有就是最先连过来的那张。顺序错了，改的就不是客户要改的那张，钱也花了。
+ * 复制出来的格子跟原来那格是同一张图，都连着也只算一张：重复的主程序整个不收，还白占一张的名额。
  */
 export function referencesOf(document: BoardDocument, id: string): BoardNode[] {
-  return [...document.nodes.filter((node) => node.id === id), ...sourcesOf(document, id)].filter(({ kind, assetId }) => kind === 'image' && assetId !== undefined)
+  const used = new Set<string>()
+  return [...document.nodes.filter((node) => node.id === id), ...sourcesOf(document, id)].filter(({ kind, assetId }) => {
+    if (kind !== 'image' || assetId === undefined || used.has(assetId)) return false
+    used.add(assetId)
+    return true
+  })
 }
 
 /** 连到这一格的文字，客户看得见它们连着，生成时要一起算进描述里。 */

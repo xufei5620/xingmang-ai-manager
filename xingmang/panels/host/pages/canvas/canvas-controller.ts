@@ -2,7 +2,7 @@ import type {
   CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
-import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
+import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import { boardFullText, maximumNodes, type Point } from '../../../pages/canvas/board/board-model'
 import { maximumPrompt } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
@@ -124,6 +124,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   let payAgain: (() => void) | undefined
   const sessions = new Map<string, BoardSession>()
   const listeners = new Set<() => void>()
+  /** 换画布时画板整个重来，复制的那几格放在这里才能贴到另一张上。换了账号这一份也跟着没了。 */
+  const clipboard: BoardClipboard = { current: null }
   /** 改图没成要重做时，涂的位置只有这里还记着。 */
   const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
 
@@ -291,7 +293,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
 
   // ---- 画布 ----
 
+  /** 换画布只听客户最后那一下：之后又打开了别的、去了别的页面，前面没读完的读完也不抢过来。 */
+  function claimOpening(): () => boolean {
+    opening += 1
+    const ticket = opening
+    const { section } = state
+    return () => ticket === opening && state.section === section
+  }
+
   function openSession(next: BoardSession): void {
+    opening += 1
     session = next
     set({ section: 'board', board: next.read() })
   }
@@ -322,23 +333,28 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     }
   }
 
-  async function openBoard(id: string): Promise<boolean> {
+  /** `left` 是读完时客户已经去了别处，没有打开。 */
+  async function openBoard(id: string): Promise<'opened' | 'failed' | 'left'> {
     const known = sessions.get(id)
     if (known && known.read().saveProblem !== 'changed-elsewhere') {
       openSession(known)
-      return true
+      return 'opened'
     }
-    opening += 1
-    const ticket = opening
-    const opened = await load((current) => current.openProject({ projectId: id }), (project) => {
-      if (ticket !== opening) return
+    const stillWanted = claimOpening()
+    let left = false
+    const read = await load((current) => current.openProject({ projectId: id }), (project) => {
+      if (!stillWanted()) {
+        left = true
+        return
+      }
       known?.close()
       const board = createSession(project)
       openSession(board)
       if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
       void load((current) => current.listTurns({ place: 'board', projectId: id }), (turns) => board.applyTurns(turns, []), true)
     })
-    return opened && ticket === opening
+    if (read && !left) return 'opened'
+    return stillWanted() ? 'failed' : 'left'
   }
 
   async function importClassic(classicId: string): Promise<void> {
@@ -362,9 +378,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (assetIds.length === 0) return
     if (!session) {
       const recent = state.projects.find(({ problem }) => problem === undefined)
-      if (!recent || !await openBoard(recent.projectId)) newBoard()
+      if (!recent || await openBoard(recent.projectId) === 'failed') newBoard()
     }
-    if (!session) return
+    if (!session) return notify({ text: '还没有放到画布上，请再点一次。' })
     if (isFull(session)) return notify({ text: boardFullText })
     const left = session.place({
       pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId })), center: besideContent(session.read().history.present, assetIds.length),
@@ -378,7 +394,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   function newBoard(): void {
-    opening += 1
     openSession(createSession())
   }
 
@@ -435,8 +450,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       else await current.save()
     },
     async duplicate() {
+      const stillWanted = claimOpening()
       const projectId = await session?.save()
-      if (projectId) await load((current) => current.duplicateProject({ projectId }), (project) => void openBoard(project.projectId))
+      if (projectId) await load((current) => current.duplicateProject({ projectId }), (project) => void (stillWanted() ? openBoard(project.projectId) : loadProjects()))
     },
     async saveTemplate() {
       const current = session
@@ -635,7 +651,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         editRequests.set(turn.turnId, { assetId, request })
         set({ edit: { ...state.edit, tool: request.tool } })
         acceptTurn('edit')(turn)
-        followEdit(turn)
+        // 图可能比这句回话先做好，那时还不知道是谁要的，没有跟过去；现在照手上最新的那份补上。
+        followEdit(state.turns.edit.find(({ turnId }) => turnId === turn.turnId) ?? turn)
       },
     )
   }
@@ -801,11 +818,13 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   const templates = {
-    use: (templateId: string) => load((current) => current.useTemplate({ templateId }), (project) => {
-      opening += 1
-      openSession(createSession(project))
-      void loadProjects()
-    }),
+    use(templateId: string) {
+      const stillWanted = claimOpening()
+      return load((current) => current.useTemplate({ templateId }), (project) => {
+        if (stillWanted()) openSession(createSession(project))
+        void loadProjects()
+      })
+    },
     saveCurrent: board.saveTemplate,
   }
 
@@ -886,6 +905,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     select: (task: GenerationTask, selection: GenerationSelection) => set({
       selections: { ...state.selections, [task]: settleSelections(state.options, { ...state.selections, [task]: selection })[task] },
     }),
-    board, image, edit, kit, upscale, assets, templates,
+    clipboard, board, image, edit, kit, upscale, assets, templates,
   }
 }

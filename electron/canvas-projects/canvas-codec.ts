@@ -1,10 +1,7 @@
 import type { NativeImage } from 'electron'
 import { inspectAiImage } from '../ai-asset-store'
-import { fromPremultipliedBgra } from './canvas-pixels'
+import { fromPremultipliedBgra, maximumWorkingPixels } from './canvas-pixels'
 import type { CanvasCodec } from './canvas-service'
-
-/** 整张解开要占 4 倍像素数的内存，再大就不解了。 */
-const maximumDecodedPixels = 64 * 1024 * 1024
 
 export interface NativeImageFactory {
   createFromBuffer(bytes: Buffer): Pick<NativeImage, 'isEmpty' | 'getSize' | 'resize' | 'toBitmap' | 'toPNG' | 'toJPEG'>
@@ -15,7 +12,7 @@ export function createCanvasCodec(factory: NativeImageFactory): CanvasCodec {
   function open(bytes: Buffer) {
     try {
       const { width, height } = inspectAiImage(bytes)
-      if (width && height && width * height > maximumDecodedPixels) return null
+      if (width && height && width * height > maximumWorkingPixels) return null
       const image = factory.createFromBuffer(bytes)
       return image.isEmpty() ? null : image
     } catch {

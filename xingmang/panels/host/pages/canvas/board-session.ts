@@ -1,7 +1,7 @@
 import type { CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
 import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
-import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
+import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, scaledHeight, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
 import { ask, findOperationNode, findOutput, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
@@ -131,7 +131,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     const size = await options.pictureSize(assetId)
     const node = snapshot.history.present.nodes.find(({ id }) => id === nodeId)
     if (!size || node?.assetId !== assetId) return
-    const height = Math.max(1, Math.round(node.width * size.height / size.width))
+    const height = scaledHeight(node.width, size.width, size.height)
     if (Math.abs(height - node.height) > 2) update((history) => applyResult(history, nodeId, { height }))
   }
 

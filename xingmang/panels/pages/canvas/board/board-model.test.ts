@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  addNodes, boundsOf, canConnect, connect, createNode, fitView, groupNodes, layoutEdges, linkedTexts, moveNodes, nearestNode, nodeRect, nodesInRect, overlaps, pasteNodes, pickNodes, placePictures, rectBetween,
+  addNodes, boundsOf, bringNodes, canConnect, connect, createNode, fitView, groupNodes, layoutEdges, linkedTexts, moveNodes, nearestNode, nodeRect, nodesInRect, overlaps, pasteNodes, pickNodes, placePictures, rectBetween,
   limitText, maximumEdges, maximumNodes, maximumNodeText, referencesOf, regroup, removeNodes, resizeNode, restoreNodes, savedDocument, textHeight, titleHeight, toBoard, zoomAt, zoomLabel, type BoardDocument, type BoardNode,
 } from './board-model'
 
@@ -114,6 +114,17 @@ describe('board editing', () => {
     expect(document.nodes.at(-1)?.groupId).toBeUndefined()
   })
 
+  it('brings what was copied on another board into view, with its own group only', () => {
+    const grouped = groupNodes(chain, 'g', new Set(['a', 'b']))
+    const all = bringNodes(pickNodes(grouped, new Set(['g'])), { x: 5_000, y: 0 })
+    expect(boundsOf(all.nodes)).toMatchObject({ x: 5_000 - boundsOf(grouped.nodes.filter(({ id }) => id === 'g'))!.width / 2 })
+    expect(all.nodes.map(({ id, groupId }) => [id, groupId])).toEqual([['g', undefined], ['a', 'g'], ['b', 'g']])
+    expect(all.edges.map(({ id }) => id)).toEqual(['ab'])
+    // 副本画布里也有编号一样的组，只带过来一格时不能掉进那个组里。
+    const { document } = pasteNodes(grouped, bringNodes(pickNodes(grouped, new Set(['a'])), { x: 5_000, y: 0 }), 0, counter())
+    expect(document.nodes.at(-1)).toMatchObject({ assetId: 'asset-a', groupId: undefined })
+  })
+
   it('drops lines whose other end is not on the board', () => {
     expect(addNodes(chain, [node('d', 0, 0)], [{ id: 'da', from: 'd', to: 'a' }, { id: 'dx', from: 'd', to: 'x' }]).edges.map(({ id }) => id)).toEqual(['ab', 'bc', 'nb', 'da'])
   })
@@ -194,6 +205,23 @@ describe('placing generated pictures', () => {
     // 选中的那一格自己有图时，改的就是它，它是第一张。
     const again = { ...board, nodes: board.nodes.map((item) => item.id === 'made' ? { ...item, assetId: 'asset-made' } : item) }
     expect(referencesOf(again, 'made').map(({ id }) => id)).toEqual(['made', 'product', 'style'])
+  })
+
+  it('sends a picture only once when a copy of it is linked to the original', () => {
+    const board: BoardDocument = {
+      nodes: [node('made', 0, 0, { assetId: 'asset-made' }), node('copy', 0, 200, { assetId: 'asset-made' }), node('style', 0, 400, { assetId: 'asset-style' }), node('again', 0, 600, { assetId: 'asset-style' })],
+      edges: [{ id: '1', from: 'copy', to: 'made' }, { id: '2', from: 'style', to: 'made' }, { id: '3', from: 'again', to: 'made' }],
+    }
+    expect(referencesOf(board, 'made').map(({ id }) => id)).toEqual(['made', 'style'])
+  })
+
+  it('keeps a very flat or very tall picture at a height that can be stored', () => {
+    const pictures = [{ id: 'flat', assetId: '1', ratio: '1000:1' }, { id: 'tall', assetId: '2', ratio: '1:100000' }, { id: 'usual', assetId: '3', ratio: '3:4' }]
+    const placed = placePictures({ nodes: [], edges: [] }, { pictures, center: { x: 0, y: 0 } }, counter())
+    // 主程序只收大于 0、不超过一百万的，有一格不对就整张画布都存不上。
+    expect(placed.nodes.map(({ height }) => height)).toEqual([1, 20_000, 320])
+    expect(resizeNode(placed, 'flat', { x: -200, y: 0 }).nodes[0]).toMatchObject({ width: 80, height: 1 })
+    expect(resizeNode(placed, 'tall', { x: 3_000, y: 0 }).nodes[1]).toMatchObject({ width: 3_240, height: 20_000 })
   })
 
   it('keeps the first picture first after it was deleted and taken back', () => {

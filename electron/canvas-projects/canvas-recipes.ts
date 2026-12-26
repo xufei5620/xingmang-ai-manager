@@ -4,7 +4,7 @@ import { CanvasFailure } from './canvas-failure'
 import type { CanvasPicture } from './canvas-library'
 import { resolveCanvasSize, resolveMatchingSize, type CanvasImageModel } from './canvas-models'
 import type { CanvasPictureRequest } from './canvas-picture-sender'
-import { encodeMaskPng, encodePng, extendPixels, planExtension, rasterizeMask, type CanvasPixels } from './canvas-pixels'
+import { assertWorkingSize, encodeMaskPng, encodePng, extendPixels, planExtension, rasterizeMask, type CanvasPixels } from './canvas-pixels'
 
 /** 发一张图要的东西，除了账号和分组。 */
 export type PicturePlan = Pick<CanvasPictureRequest, 'prompt' | 'size' | 'resolution' | 'sources' | 'mask'>
@@ -70,6 +70,8 @@ export async function buildEditPlan(
     case 'extend': {
       const plan = planExtension(width, height, recipe.sides)
       if (!plan) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图已经很宽了，不能再往两边扩。')
+      // 又细又长的图自己不大，扩到模型收的比例可能大上万倍。
+      assertWorkingSize(plan.width, plan.height, '扩出来的图会太大，请换一张小一点的。')
       const pixels = decoder.decode(source.bytes)
       if (!pixels) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能扩图，请换成 PNG 或 JPG。')
       const extended = extendPixels(pixels, plan)

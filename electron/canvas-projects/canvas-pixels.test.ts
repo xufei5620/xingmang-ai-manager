@@ -51,6 +51,12 @@ describe('canvas pixels', () => {
     expect(rows(await rasterizeMask([twice], 3, 2), 3)).toEqual(['111', '111'])
   })
 
+  it('refuses a mask for a huge picture before taking any memory for it', async () => {
+    // 不直接 expect 那份结果：真画出来的话有几千万个点，光把它印出来就能撑爆。
+    const outcome = await rasterizeMask([], 9_000, 9_000).then(() => 'painted', (error: unknown) => error)
+    expect(outcome).toMatchObject({ code: 'PICTURE_UNSUPPORTED', message: '这张图片的尺寸太大了，请换一张小一点的。' })
+  })
+
   it('makes only the selected part of the mask see-through', async () => {
     const mask = await encodeMaskPng(Uint8Array.from([1, 0]), 2, 1)
     expect(inspectAiImage(mask)).toMatchObject({ width: 2, height: 1 })
