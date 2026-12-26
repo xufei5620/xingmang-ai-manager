@@ -49,6 +49,13 @@ export interface CodeWorkbenchRuntime {
   dispose(): void
 }
 
+interface ChangesRead {
+  readonly stop: AbortController
+  readonly result: Promise<CodeWorkbenchChanges>
+  /** 读到一半又有人要的，等这一次完了再读一遍，几个人一起等。 */
+  next?: Promise<CodeWorkbenchChanges>
+}
+
 interface Session {
   readonly owner: WorkbenchOwner
   account: WorkbenchAccount
@@ -56,7 +63,7 @@ interface Session {
   loading: Promise<WorkbenchData> | null
   /** 对话服务已经认得的。true 是以前开的、这次接回来的，那之前的内容它给不出来。 */
   readonly opened: Map<string, boolean>
-  readonly reads: Map<string, { readonly stop: AbortController; readonly result: Promise<CodeWorkbenchChanges> }>
+  readonly reads: Map<string, ChangesRead>
   version: number
   savedVersion: number
   saving: Promise<void>
@@ -67,7 +74,6 @@ type Reply<T> = Promise<UiResult<T, CodeWorkbenchErrorCode>>
 
 const progressDelayMs = 400
 const maxDetailLength = 120
-const maxCommandLength = 400
 
 const messages: Readonly<Record<CodeWorkbenchErrorCode, string>> = {
   PROJECT_NOT_FOUND: '未找到这个项目，请重新打开该页面。',
@@ -178,10 +184,11 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     return changed
   }
 
-  function settle(conversation: StoredConversation, state: CodeWorkbenchConversationState, detail?: string): void {
+  function settle(conversation: StoredConversation, state: CodeWorkbenchConversationState, detail?: string, hasProgress?: boolean): void {
     conversation.state = state
     conversation.detail = detail
     conversation.approval = undefined
+    conversation.hasProgress = hasProgress
   }
 
   /** 记一笔「改过了」，排队写进文件。几次连着改的，只写最后那一份。 */
@@ -221,11 +228,25 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   }
 
   function findProject(data: WorkbenchData, projectId: string): StoredProject {
-    return data.projects.find((project) => project.projectId === projectId) ?? refuse('PROJECT_NOT_FOUND')
+    return data.projects.find((project) => project.projectId === projectId && !project.removed) ?? refuse('PROJECT_NOT_FOUND')
   }
 
   function findTask(data: WorkbenchData, taskId: string): StoredTask {
     return data.tasks.find((task) => task.taskId === taskId) ?? refuse('TASK_NOT_FOUND')
+  }
+
+  /** 客户看不见的不能占着名额：满了就让最久没用过的那个已移除的项目真的离开。 */
+  function makeRoom(data: WorkbenchData, isFull: () => boolean): void {
+    while (isFull()) {
+      const [oldest] = data.projects.filter(({ removed }) => removed).sort((left, right) => left.lastUsedAt.localeCompare(right.lastUsedAt))
+      if (!oldest) return
+      data.projects.splice(data.projects.indexOf(oldest), 1)
+      data.tasks = data.tasks.filter((task) => task.projectId !== oldest.projectId)
+    }
+  }
+
+  function isListFull(data: WorkbenchData): boolean {
+    return data.projects.filter(({ removed }) => !removed).length >= limits.maxProjects
   }
 
   /** 先把项目读出来再做事；做到一半换了人，结果由公用部分丢掉。 */
@@ -328,10 +349,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       case 'interactive-request-opened': {
         const { request } = event
         settle(conversation, request.kind === 'permission' ? 'awaiting-approval' : 'awaiting-answer')
-        if (request.kind === 'permission') {
-          const command = clean(request.approval.command, maxCommandLength)
-          conversation.approval = { requestId: request.requestId, ...(command === undefined ? {} : { command }) }
-        }
+        if (request.kind === 'permission') conversation.approval = { requestId: request.requestId, runsCommand: request.approval.kind === 'command' }
         return emit(target)
       }
       case 'interactive-request-resolved':
@@ -342,11 +360,11 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         settle(conversation, 'done')
         break
       case 'turn-stopped':
-        if (event.reason === undefined || event.reason === 'user-stopped') settle(conversation, 'stopped')
-        else settle(conversation, 'failed', stopTexts[event.reason])
+        if (event.reason === undefined || event.reason === 'user-stopped') settle(conversation, 'stopped', undefined, event.hasProgress)
+        else settle(conversation, 'failed', stopTexts[event.reason], event.hasProgress)
         break
       case 'turn-failed':
-        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength))
+        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength), event.hasProgress)
         break
       default:
         return
@@ -356,9 +374,13 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     emit(target)
   }
 
-  async function readChanges(target: Session, project: StoredProject): Promise<CodeWorkbenchChanges> {
+  function readChanges(target: Session, project: StoredProject): Promise<CodeWorkbenchChanges> {
     const known = target.reads.get(project.projectId)
-    if (known) return known.result
+    if (known) {
+      // 正在读的那一次可能已经翻过刚改的文件了，拿它当结果会漏。
+      const again = () => isLive(target) && !project.removed ? readChanges(target, project) : refuse('READ_FAILED', true)
+      return known.next ??= known.result.then(again, again)
+    }
     const stop = new AbortController()
     const result = options.readChanges(project.path, stop.signal).then((changes): CodeWorkbenchChanges => {
       if (changes.status === 'unsupported') return changes
@@ -388,11 +410,12 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         const known = data.projects.find((project) => projectPathKey(project.path) === key)
         if (known) {
           known.lastUsedAt = now()
+          known.removed = undefined
           touch(target)
           emit(target)
           return { canceled: false, project: toProject(known, homeDirectory) }
         }
-        if (data.projects.length >= limits.maxProjects) refuse('LIMIT_REACHED')
+        if (isListFull(data)) refuse('LIMIT_REACHED')
         // 哪些文件夹能交给 AI 由对话服务定（整个磁盘、联接都不行）。先问一次，免得加进来才发现用不了。
         const granted = await chat.hosted.grantFolder(folder)
         if (!isLive(target)) return { canceled: true, project: null }
@@ -400,6 +423,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         const project: StoredProject = {
           projectId: options.createId(), path: folder, lastUsedAt: now(), conversations: [], layout: null, viewedChangeIds: [],
         }
+        makeRoom(data, () => data.projects.length >= limits.maxProjects)
         data.projects.push(project)
         await commit(target, () => { data.projects.splice(data.projects.indexOf(project), 1) })
         return { canceled: false, project: toProject(project, homeDirectory) }
@@ -411,12 +435,20 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     removeProject: ({ projectId }) => using(async (data, target) => {
       const project = findProject(data, projectId)
       if (project.conversations.some(isActive)) refuse('PROJECT_BUSY')
-      const before = { projects: data.projects, tasks: data.tasks }
-      data.projects = data.projects.filter((other) => other !== project)
-      data.tasks = data.tasks.filter((task) => task.projectId !== projectId)
+      project.removed = true
       target.reads.get(projectId)?.stop.abort()
-      await commit(target, () => Object.assign(data, before))
+      await commit(target, () => { project.removed = undefined })
       return { removed: true }
+    }),
+
+    restoreProject: ({ projectId }) => using(async (data, target) => {
+      const project = data.projects.find((candidate) => candidate.projectId === projectId) ?? refuse('PROJECT_NOT_FOUND')
+      if (!project.removed) return { restored: true }
+      // 移除以后又加了别的，列得下才放回来。
+      if (isListFull(data)) refuse('LIMIT_REACHED')
+      project.removed = undefined
+      await commit(target, () => { project.removed = true })
+      return { restored: true }
     }),
 
     createConversation: ({ projectId, providerId }) => using(async (data, target) => {
@@ -465,7 +497,8 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       try {
         return await readChanges(target, project)
       } catch (error) {
-        if (isLive(target)) options.onError('changes', error)
+        // 换人、移除项目时是我们自己叫停的。
+        if (isLive(target) && !project.removed) options.onError('changes', error)
         return refuse('READ_FAILED', true)
       }
     }),
@@ -480,6 +513,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
 
     addTask: ({ projectId, title }) => using(async (data, target) => {
       findProject(data, projectId)
+      makeRoom(data, () => data.tasks.length >= limits.maxTasks)
       if (data.tasks.length >= limits.maxTasks) refuse('LIMIT_REACHED')
       const task: StoredTask = { taskId: options.createId(), projectId, title, done: false, updatedAt: now() }
       data.tasks.unshift(task)

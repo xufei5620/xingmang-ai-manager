@@ -108,7 +108,7 @@ describe('coding workspace on the real chat service', () => {
     await app.say(conversationId, '安装依赖')
     const waiting = await vi.waitFor(async () => {
       const [conversation] = await app.conversations()
-      expect(conversation).toMatchObject({ state: 'awaiting-approval', approval: { command: 'npm install' } })
+      expect(conversation).toMatchObject({ state: 'awaiting-approval', approval: { runsCommand: true } })
       return conversation
     })
     take(await app.chat.respondInteractiveRequest({ kind: 'permission', conversationId, requestId: waiting.approval!.requestId, decision: 'allow-once' }))

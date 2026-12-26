@@ -23,6 +23,7 @@ export interface StoredConversation {
   /** 正在做哪一步、等批准的是什么，只在内存里，不写进文件。 */
   detail?: string
   approval?: CodeWorkbenchConversation['approval']
+  hasProgress?: boolean
   readonly createdAt: string
   updatedAt: string
 }
@@ -31,6 +32,8 @@ export interface StoredProject {
   readonly projectId: string
   /** 完整路径只留在主进程，不进返回内容和事件。 */
   readonly path: string
+  /** 客户从列表里移除的：不再列出来，里面的东西都留着。 */
+  removed?: boolean
   lastUsedAt: string
   conversations: StoredConversation[]
   layout: CodeWorkbenchLayout | null
@@ -148,29 +151,29 @@ function parseLayout(value: unknown): CodeWorkbenchLayout | null | undefined {
 
 function parseConversation(value: unknown): StoredConversation | null {
   if (!isRecord(value)) return null
-  const { conversationId, providerId, title, untitled, state, createdAt, updatedAt } = value
+  const { conversationId, providerId, title, untitled, state, hasProgress, createdAt, updatedAt } = value
   if (!isId(conversationId) || !providers.has(providerId) || !isText(title, maxTitleLength) || typeof untitled !== 'boolean'
-    || !states.has(state) || !isTime(createdAt) || !isTime(updatedAt)) return null
+    || !states.has(state) || (hasProgress !== undefined && typeof hasProgress !== 'boolean') || !isTime(createdAt) || !isTime(updatedAt)) return null
   return {
     conversationId, providerId: providerId as CodeWorkbenchProviderId, title, untitled,
-    state: state as CodeWorkbenchConversationState, createdAt, updatedAt,
+    state: state as CodeWorkbenchConversationState, createdAt, updatedAt, ...(hasProgress === undefined ? {} : { hasProgress }),
   }
 }
 
 function parseProject(value: unknown): StoredProject | null {
   if (!isRecord(value) || !Array.isArray(value.conversations) || !Array.isArray(value.viewedChangeIds)) return null
-  const { projectId, lastUsedAt, viewedChangeIds } = value
+  const { projectId, removed, lastUsedAt, viewedChangeIds } = value
   const conversations = value.conversations.map(parseConversation)
   const layout = parseLayout(value.layout)
   if (!isId(projectId) || !isText(value.path, maxPathLength) || !path.isAbsolute(value.path) || value.path.includes('\0')
-    || !isTime(lastUsedAt) || layout === undefined || conversations.length > limits.maxConversationsPerProject
+    || (removed !== undefined && typeof removed !== 'boolean') || !isTime(lastUsedAt) || layout === undefined || conversations.length > limits.maxConversationsPerProject
     || viewedChangeIds.length > maxViewedChanges || !viewedChangeIds.every(isId)) return null
   const known = conversations.filter((conversation) => conversation !== null)
   const ids = known.map(({ conversationId }) => conversationId)
   if (known.length !== conversations.length || !isUnique(ids)) return null
   return {
     projectId, path: value.path, lastUsedAt, conversations: known, viewedChangeIds: [...viewedChangeIds],
-    layout: layout && settleLayout(layout, new Set(ids)),
+    layout: layout && settleLayout(layout, new Set(ids)), ...(removed ? { removed } : {}),
   }
 }
 
@@ -216,9 +219,9 @@ export function toProject(project: StoredProject, homeDirectory: string): CodeWo
     projectId, layout, lastUsedAt,
     name: path.basename(project.path),
     folderLabel: labelFolder(project.path, homeDirectory),
-    conversations: project.conversations.map(({ conversationId, providerId, title, state, detail, approval, createdAt, updatedAt }) => ({
+    conversations: project.conversations.map(({ conversationId, providerId, title, state, detail, approval, hasProgress, createdAt, updatedAt }) => ({
       conversationId, providerId, title, state, createdAt, updatedAt,
-      ...(detail === undefined ? {} : { detail }), ...(approval === undefined ? {} : { approval }),
+      ...(detail === undefined ? {} : { detail }), ...(approval === undefined ? {} : { approval }), ...(hasProgress === undefined ? {} : { hasProgress }),
     })),
   }
 }
@@ -231,8 +234,10 @@ export function toTask({ taskId, projectId, title, done, providerId, conversatio
 }
 
 export function toSnapshot({ projects, tasks }: WorkbenchData, homeDirectory: string): CodeWorkbenchSnapshot {
+  const listed = projects.filter(({ removed }) => !removed)
+  const ids = new Set(listed.map(({ projectId }) => projectId))
   return {
-    projects: projects.map((project) => toProject(project, homeDirectory)).sort((left, right) => right.lastUsedAt.localeCompare(left.lastUsedAt)),
-    tasks: tasks.map(toTask),
+    projects: listed.map((project) => toProject(project, homeDirectory)).sort((left, right) => right.lastUsedAt.localeCompare(left.lastUsedAt)),
+    tasks: tasks.filter(({ projectId }) => ids.has(projectId)).map(toTask),
   }
 }

@@ -43,6 +43,7 @@ export const codingDomain = defineUiDomain<CodeWorkbenchDomainService>()({
     getWorkspace: { log: 'quiet-success', input: 'none' },
     addProject: { log: 'normal', input: 'none' },
     removeProject: { log: 'normal', input: readProject },
+    restoreProject: { log: 'normal', input: readProject },
     createConversation: {
       log: 'normal',
       input(value) {

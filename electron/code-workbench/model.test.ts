@@ -13,7 +13,7 @@ function workbench(): WorkbenchData {
       layout: { windowIds: ['chat-1'], focusedId: 'chat-1', panel: 'changes', panelWidth: 400 },
       conversations: [{
         conversationId: 'chat-1', providerId: 'codex', title: '改首页', untitled: false, state: 'awaiting-approval',
-        detail: '一步', approval: { requestId: 'r1', command: 'npm test' }, createdAt: time, updatedAt: time,
+        detail: '一步', approval: { requestId: 'r1', runsCommand: true }, createdAt: time, updatedAt: time,
       }],
     }],
     tasks: [{ taskId: 't1', projectId: 'p1', title: '改颜色', done: false, updatedAt: time }],
@@ -44,6 +44,8 @@ describe('code workbench file', () => {
       ({ projects }) => { projects.push(projects[0]) },
       ({ projects }) => { projects[0].conversations = [{}] },
       ({ projects }) => { projects[0].viewedChangeIds = [1] },
+      ({ projects }) => { projects[0].removed = 'yes' },
+      ({ projects }) => { (projects[0].conversations as Array<Record<string, unknown>>)[0].hasProgress = 1 },
       ({ tasks }) => { tasks[0].projectId = 'nobody' },
       ({ tasks }) => { tasks.push(tasks[0]) },
       ({ tasks }) => { tasks[0].title = 'x'.repeat(limits.maxTaskTitleLength + 1) },

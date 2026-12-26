@@ -6,6 +6,7 @@ const layout = { windowIds: ['chat-1', 'chat-2'], focusedId: 'chat-2', maximized
 /** 每个方法一份合格的入参，下面照着多一个、少一个字段。 */
 const inputs: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   removeProject: { projectId: 'p1' },
+  restoreProject: { projectId: 'p1' },
   createConversation: { projectId: 'p1', providerId: 'codex' },
   openConversation: { projectId: 'p1', conversationId: 'chat-1' },
   saveLayout: { projectId: 'p1', layout },

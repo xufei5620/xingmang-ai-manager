@@ -43,8 +43,13 @@ export interface CodeWorkbenchConversation {
   readonly state: CodeWorkbenchConversationState
   /** 正在做哪一步，或者为什么停了。 */
   readonly detail?: string
-  /** 只在 awaiting-approval 时有。批准还是拒绝，交给对话服务。 */
-  readonly approval?: { readonly requestId: string; readonly command?: string }
+  /**
+   * 只在 awaiting-approval 时有。批准还是拒绝，交给对话服务；要做的是什么在对话里看，
+   * 这里不带命令原文。
+   */
+  readonly approval?: { readonly requestId: string; readonly runsCommand: boolean }
+  /** 只在 stopped、failed 时有：断掉的那一轮做没做过事。没有这一项就是说不准，当作做过。 */
+  readonly hasProgress?: boolean
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -150,8 +155,10 @@ export interface CodeWorkbenchDomainService {
   getWorkspace(): Reply<CodeWorkbenchSnapshot>
   /** 打开系统的选择框。选了已经有的文件夹，给回原来那个项目。 */
   addProject(): Reply<{ readonly canceled: boolean; readonly project: CodeWorkbenchProject | null }>
-  /** 只从列表里拿掉，文件夹和对话都不删。还有对话在做时不给拿。 */
+  /** 只是不再列出来，文件夹、对话和任务都留着，再选同一个文件夹就都回来。还有对话在做、在等客户时不给拿。 */
   removeProject(input: { readonly projectId: string }): Reply<{ readonly removed: true }>
+  /** 撤销刚才的移除。没移除过的照样算成。 */
+  restoreProject(input: { readonly projectId: string }): Reply<{ readonly restored: true }>
   /** 在项目文件夹里新开一段对话，不发消息，不产生费用。 */
   createConversation(input: {
     readonly projectId: string

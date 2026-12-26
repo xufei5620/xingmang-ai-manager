@@ -1,7 +1,7 @@
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import type { CodeWorkbenchDomainEvent } from '../ui-bridge/core/code-workbench-contract'
+import { CODE_WORKBENCH_LIMITS as limits, type CodeWorkbenchDomainEvent } from '../ui-bridge/core/code-workbench-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createFakeChat } from './fake-chat.test-support'
 import type { ProjectChanges } from './git-changes'
@@ -155,7 +155,64 @@ describe('code workbench projects', () => {
     fixture.fake.finish('turn-completed', conversationId)
     take(await fixture.service.removeProject({ projectId }))
     expect(await fixture.workspace()).toEqual({ projects: [], tasks: [] })
-    expect(await fixture.service.removeProject({ projectId })).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_FOUND' } })
+    for (const answer of [fixture.service.removeProject({ projectId }), fixture.service.openFolder({ projectId }), fixture.service.openConversation({ projectId, conversationId }), fixture.service.addTask({ projectId, title: '别的' })]) {
+      expect(await answer).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_FOUND' } })
+    }
+  })
+
+  it('takes a removal back with everything that was in the project, also after a restart or when its folder is chosen again', async () => {
+    const first = createFixture()
+    const { projectId } = await first.addProject()
+    const other = await first.addProject(site)
+    const conversationId = await first.open(projectId)
+    take(await first.service.addTask({ projectId, title: '改首页' }))
+    take(await first.service.saveLayout({ projectId, layout: { windowIds: [conversationId], panel: 'changes' } }))
+    const before = await first.workspace()
+    const events = first.events.length
+    take(await first.service.removeProject({ projectId }))
+    expect((await first.workspace()).projects.map((project) => project.projectId)).toEqual([other.projectId])
+    take(await first.service.restoreProject({ projectId }))
+    expect(await first.workspace()).toEqual(before)
+    expect(first.events.slice(events).map(({ snapshot }) => snapshot.projects.length)).toEqual([1, 2])
+    expect(take(await first.service.restoreProject({ projectId }))).toEqual({ restored: true })
+    expect(await first.service.restoreProject({ projectId: 'nobody' })).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_FOUND' } })
+
+    take(await first.service.removeProject({ projectId }))
+    await first.prepareToQuit()
+    first.fake.restart()
+    const second = createFixture({ disk: first.disk, fake: first.fake })
+    expect((await second.workspace()).projects).toHaveLength(1)
+    expect((await second.addProject()).projectId).toBe(projectId)
+    const { projects, tasks } = await second.workspace()
+    expect(projects.find((project) => project.projectId === projectId)).toMatchObject({ conversations: [{ conversationId }], layout: { windowIds: [conversationId] } })
+    expect(tasks).toMatchObject([{ title: '改首页' }])
+  })
+
+  it('leaves a project in the list when its removal could not be saved', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    fixture.disk.state.failing = true
+    expect(await fixture.service.removeProject({ projectId })).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    expect((await fixture.workspace()).projects).toHaveLength(1)
+  })
+
+  it('never lets removed projects use up what a customer may still add', async () => {
+    const fixture = createFixture()
+    const folder = (index: number) => path.join(home, `p${index}`)
+    const ids: string[] = []
+    for (let index = 0; index < limits.maxProjects; index += 1) ids.push((await fixture.addProject(folder(index))).projectId)
+    fixture.folders.push(shop)
+    expect(await fixture.service.addProject()).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+    take(await fixture.service.removeProject({ projectId: ids[1] }))
+    take(await fixture.service.removeProject({ projectId: ids[0] }))
+    await fixture.addProject()
+    // 只让出最久没用的那一个，另一个还能撤销。
+    expect(await fixture.service.restoreProject({ projectId: ids[0] })).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_FOUND' } })
+    take(await fixture.service.restoreProject({ projectId: ids[1] }))
+    expect((await fixture.workspace()).projects).toHaveLength(limits.maxProjects)
+    take(await fixture.service.removeProject({ projectId: ids[1] }))
+    await fixture.addProject(site)
+    expect(await fixture.service.restoreProject({ projectId: ids[1] })).toMatchObject({ ok: false })
   })
 
   it('opens the folder itself and never something that took its place', async () => {
@@ -190,8 +247,9 @@ describe('code workbench conversations', () => {
 
     fixture.fake.start(id, '\n把首页改成蓝色\n再加一个按钮')
     expect(await state()).toMatchObject({ title: '把首页改成蓝色', state: 'running' })
-    fixture.fake.emit({ type: 'interactive-request-opened', sessionRevision: 1, conversationId: id, request: { kind: 'permission', requestId: 'r1', approval: { command: 'npm  install\nx' } } } as never)
-    expect(await state()).toMatchObject({ state: 'awaiting-approval', approval: { requestId: 'r1', command: 'npm install x' } })
+    fixture.fake.emit({ type: 'interactive-request-opened', sessionRevision: 1, conversationId: id, request: { kind: 'permission', requestId: 'r1', approval: { kind: 'command', command: 'npm install' } } } as never)
+    expect(await state()).toMatchObject({ state: 'awaiting-approval', approval: { requestId: 'r1', runsCommand: true } })
+    expect(JSON.stringify(fixture.events)).not.toContain('npm install')
     fixture.fake.emit({ type: 'interactive-request-resolved', sessionRevision: 1, conversationId: id, requestId: 'r1' })
     expect(await state()).not.toHaveProperty('approval')
     fixture.fake.emit({ type: 'interactive-request-opened', sessionRevision: 1, conversationId: id, request: { kind: 'question', requestId: 'r2' } } as never)
@@ -201,10 +259,11 @@ describe('code workbench conversations', () => {
 
     fixture.fake.start(id, '第二句')
     expect(await state()).toMatchObject({ title: '把首页改成蓝色', state: 'running' })
+    expect(await state()).not.toHaveProperty('hasProgress')
     fixture.fake.finish('turn-stopped', id, { reason: 'user-stopped' })
-    expect(await state()).toMatchObject({ state: 'stopped' })
-    fixture.fake.finish('turn-stopped', id, { reason: 'insufficient-balance' })
-    expect(await state()).toMatchObject({ state: 'failed', detail: '余额不足' })
+    expect(await state()).toMatchObject({ state: 'stopped', hasProgress: true })
+    fixture.fake.finish('turn-stopped', id, { reason: 'insufficient-balance', hasProgress: false })
+    expect(await state()).toMatchObject({ state: 'failed', detail: '余额不足', hasProgress: false })
     fixture.fake.finish('turn-failed', id, { error: { code: 'NETWORK_ERROR', customerMessage: '网络连接中断', retryable: true } })
     expect(await state()).toMatchObject({ state: 'failed', detail: '网络连接中断' })
   })
@@ -317,13 +376,28 @@ describe('code workbench changes', () => {
     expect(take(await fixture.service.listChanges({ projectId }))).toMatchObject({ files: [{ viewed: false }, { viewed: false }] })
   })
 
-  it('reads a project once for everyone who asks at the same time, and says so when it fails', async () => {
+  it('starts another reading for whoever asks while one is on its way, one for all of them', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    let answer!: (changes: ProjectChanges) => void
+    vi.mocked(fixture.options.readChanges).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve }))
+    const early = fixture.service.listChanges({ projectId })
+    await vi.waitFor(() => expect(answer).toBeDefined())
+    vi.mocked(fixture.options.readChanges).mockResolvedValue({ status: 'ready', truncated: true, files: [] })
+    const late = [fixture.service.listChanges({ projectId }), fixture.service.listChanges({ projectId })]
+    await Promise.resolve()
+    expect(fixture.options.readChanges).toHaveBeenCalledTimes(1)
+    answer({ status: 'ready', truncated: false, files: [] })
+    expect(take(await early)).toMatchObject({ truncated: false })
+    for (const result of await Promise.all(late)) expect(take(result)).toMatchObject({ truncated: true })
+    expect(fixture.options.readChanges).toHaveBeenCalledTimes(2)
+  })
+
+  it('says so when a reading fails, without the reason of the system', async () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()
     vi.mocked(fixture.options.readChanges).mockImplementationOnce(async () => { throw new Error('C:\\secret') })
-    const results = await Promise.all([fixture.service.listChanges({ projectId }), fixture.service.listChanges({ projectId })])
-    expect(fixture.options.readChanges).toHaveBeenCalledTimes(1)
-    expect(results[0]).toEqual({ ok: false, error: { code: 'READ_FAILED', customerMessage: '读取失败，请重试。', retryable: true } })
+    expect(await fixture.service.listChanges({ projectId })).toEqual({ ok: false, error: { code: 'READ_FAILED', customerMessage: '读取失败，请重试。', retryable: true } })
     expect(take(await fixture.service.listChanges({ projectId }))).toMatchObject({ status: 'ready' })
   })
 })
