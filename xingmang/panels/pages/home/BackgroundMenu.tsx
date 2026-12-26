@@ -87,11 +87,13 @@ export function BackgroundMenu({ preferences, cities, dark, onChange, onUpload }
       </div>
       <div className="xm-menu-rule background-rule" />
       <div className="background-option"><span>随时间变化</span><Switch label="随时间变化" checked={preferences.followTime} onChange={(followTime) => onChange({ followTime })} /></div>
-      <div className="background-option">
-        <span>随天气变化</span>
-        {preferences.followWeather && <Button variant="quiet" small onClick={() => setChoosingCity(true)}>{preferences.city || '选择城市'}<Icon name="chevron-right" size={15} /></Button>}
-        <Switch label="随天气变化" checked={preferences.followWeather} onChange={(followWeather) => onChange({ followWeather })} />
-      </div>
+      {cities.length > 0 && (
+        <div className="background-option">
+          <span>随天气变化</span>
+          {preferences.followWeather && <Button variant="quiet" small onClick={() => setChoosingCity(true)}>{preferences.city || '选择城市'}<Icon name="chevron-right" size={15} /></Button>}
+          <Switch label="随天气变化" checked={preferences.followWeather} onChange={(followWeather) => onChange({ followWeather })} />
+        </div>
+      )}
       <div className="background-option"><span>节日主题</span><Switch label="节日主题" checked={preferences.followFestivals} onChange={(followFestivals) => onChange({ followFestivals })} /></div>
     </>
   )
