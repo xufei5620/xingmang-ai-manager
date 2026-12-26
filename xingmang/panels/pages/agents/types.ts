@@ -1,0 +1,122 @@
+import type { ProviderLogoName } from '../../ui/ProviderLogo'
+
+/** 封面图的编号，图在 `assets/agents/`。 */
+export type AgentCover = 'deepseek' | 'codex' | 'claude' | 'grok' | 'antigravity'
+
+export type InstallStep = 'runtime' | 'download' | 'install' | 'configure'
+
+export interface AgentProgress {
+  kind: 'waiting' | 'running'
+  /** 主程序报不出百分比时传 null，界面只写走到哪一步，不编数字。 */
+  percent: number | null
+  step: InstallStep
+  /** 已经装好，正在换成新版本。 */
+  updating?: boolean
+  /** 已经交给系统安装程序，停不下来了，这时不给取消。 */
+  uncancellable?: boolean
+}
+
+export interface AgentFailure {
+  kind: 'failed'
+  /** 卡片上那几个字，例如“C 盘空间不足”。 */
+  shortLabel: string
+  title: string
+  detail: string
+  /** 再点一次会做什么，例如“重试”“安装到 D 盘”。 */
+  retryLabel: string
+}
+
+export interface AgentInstalled {
+  kind: 'installed'
+  /** 读不出版本时不给。 */
+  version?: string
+  /** 有新版本时给它的版本号。 */
+  updateVersion?: string
+}
+
+export type AgentStatus =
+  | { kind: 'checking' }
+  /** 没检测出来，不等于没装，所以不给安装按钮。 */
+  | { kind: 'unknown' }
+  | { kind: 'not-installed' }
+  | AgentProgress
+  | AgentFailure
+  | AgentInstalled
+
+export type AgentSourceId = 'account' | 'official' | 'own-key'
+
+export interface AgentSource {
+  id: AgentSourceId
+  label: string
+  detail: string
+}
+
+export interface AgentChoice {
+  id: string
+  label: string
+  hint?: string
+}
+
+export interface AgentTool {
+  id: string
+  name: string
+  /** 桌面应用一排里用的短名字，不写就是 `name`。 */
+  shortName?: string
+  group: 'command-line' | 'desktop'
+  logo: ProviderLogoName
+  /** 没有封面的（WorkBuddy）详情顶上是一块素色。 */
+  cover?: AgentCover
+  status: AgentStatus
+  /** 能选的账号来源。只有一种时只写出来，不给选。 */
+  sources: ReadonlyArray<AgentSource>
+  /** 现在用的是哪一种。认不出来时不给，一个都不亮。 */
+  sourceId?: AgentSourceId
+  /** 改过来源、而工具还开着：重新打开才生效。 */
+  needsRestart?: boolean
+  models?: ReadonlyArray<AgentChoice>
+  modelId?: string
+  /** 给客户看的安装位置。能不能打开文件夹由 `canOpenLocation` 定。 */
+  locationLabel?: string
+  canOpenLocation?: boolean
+  /** 例如“最近备份：今天 18:05”。没有备份就不给，不显示这一行。 */
+  backupLabel?: string
+  canReinstall?: boolean
+  canUninstall?: boolean
+}
+
+export interface MoreTool {
+  id: MoreToolId
+  status: AgentStatus
+}
+
+export type MoreToolId = keyof typeof import('./more-tools').moreToolCatalog
+
+export interface AgentsPageProps {
+  tools: ReadonlyArray<AgentTool>
+  /** 自己有账号、不走星芒余额的那些。没接好就传空的，整段不显示。 */
+  moreTools: ReadonlyArray<MoreTool>
+  /** 开着详情的那一个，不给就是没开。 */
+  openToolId?: string
+  /** 能选装到哪个盘时才给；主程序先挑好剩余空间最大的那个。 */
+  drives?: ReadonlyArray<AgentChoice>
+  driveId?: string
+  onOpenTool(id: string | undefined): void
+  onInstall(id: string): void
+  onInstallAll(ids: ReadonlyArray<string>): void
+  onRetry(id: string): void
+  onCancel(id: string): void
+  onUpdate(id: string): void
+  onReinstall(id: string): void
+  onUninstall(id: string): void
+  onLaunch(id: string): void
+  onRestart(id: string): void
+  onRecheck(id: string): void
+  onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>): void
+  /** 去填自有 API Key。填在哪、怎么存由主程序那一层定，这一页不经手密钥。 */
+  onEnterOwnKey(id: string): void
+  onModelChange(id: string, modelId: string): void
+  onDriveChange(driveId: string): void
+  onOpenLocation(id: string): void
+  onShowBackups(id: string): void
+  onSupport(id: string): void
+}
