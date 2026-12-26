@@ -8,7 +8,7 @@ import { resolveWindowsMachinePaths } from './windows-machine-paths'
 import { resolveWindowsPowerShellExecutable } from './windows-elevation'
 
 const execFileAsync = promisify(execFile)
-const folderVariable = 'XINGMANG_HIDDEN_FILES_FOLDER'
+export const hiddenFilesFolderVariable = 'XINGMANG_HIDDEN_FILES_FOLDER'
 const keepMs = 60_000
 
 /**
@@ -18,10 +18,10 @@ const keepMs = 60_000
  */
 export function buildHiddenFilesScript(): string {
   return [
-    '$ErrorActionPreference = "Stop"',
     powerShellUtf8OutputStatement,
+    '$ErrorActionPreference = "Stop"',
     buildPowerShellModuleImportStatement(['Microsoft.PowerShell.Management']),
-    `$folder = $env:${folderVariable}`,
+    `$folder = $env:${hiddenFilesFolderVariable}`,
     '$hidden = @(Get-ChildItem -LiteralPath $folder -Force -File -Hidden | ForEach-Object { $_.Name })',
     '$system = @(Get-ChildItem -LiteralPath $folder -Force -File -System | ForEach-Object { $_.Name })',
     ...buildPowerShellJsonOutputStatements('@{ names = @($hidden + $system) } | ConvertTo-Json -Compress'),
@@ -40,7 +40,7 @@ async function readHiddenFiles(folder: string): Promise<ReadonlySet<string>> {
   const { stdout } = await execFileAsync(
     resolveWindowsPowerShellExecutable({ machinePaths }),
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', buildHiddenFilesScript()],
-    { env: { ...trustedCommandEnvironment(process.env, machinePaths), [folderVariable]: folder }, windowsHide: true, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 },
+    { env: { ...trustedCommandEnvironment(process.env, machinePaths), [hiddenFilesFolderVariable]: folder }, windowsHide: true, timeout: 8_000, maxBuffer: 16 * 1024 * 1024 },
   )
   return parseHiddenFiles(stdout)
 }

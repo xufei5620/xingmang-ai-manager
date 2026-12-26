@@ -1,9 +1,7 @@
-import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { windowsSystemExecutable } from './command-runner'
 import { buildHiddenFilesScript, createHiddenFilesReader, parseHiddenFiles } from './windows-hidden-files'
 
 let folder: string
@@ -11,6 +9,7 @@ let folder: string
 beforeEach(() => { folder = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-hidden-')) })
 afterEach(async () => { await fs.promises.rm(folder, { recursive: true, force: true }) })
 
+// 真的 PowerShell 由 e2e/windows-powershell-probes-smoke.mjs 跑。
 describe('windows hidden files', () => {
   it('keeps the folder out of the script', () => {
     expect(buildHiddenFilesScript()).toContain('-LiteralPath $folder')
@@ -43,15 +42,5 @@ describe('windows hidden files', () => {
     time = 60_000
     expect(await list(folder)).toEqual(new Set(['a']))
     expect(asked).toBe(4)
-  })
-
-  it.runIf(process.platform === 'win32')('finds hidden and system files, whatever their names', async () => {
-    const attrib = windowsSystemExecutable('attrib.exe')
-    const place = path.join(folder, "客户[1] $env:TEMP 'x'")
-    fs.mkdirSync(place)
-    for (const name of ['平常.txt', '隐藏 [a].txt', 'system.dat']) fs.writeFileSync(path.join(place, name), 'x')
-    execFileSync(attrib, ['+h', path.join(place, '隐藏 [a].txt')])
-    execFileSync(attrib, ['+s', path.join(place, 'system.dat')])
-    expect(await createHiddenFilesReader()(place)).toEqual(new Set(['隐藏 [a].txt', 'system.dat']))
   })
 })
