@@ -1,0 +1,95 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import type { AutomationDomainEvent, AutomationDomainService, AutomationOverview } from '../../../core/automation-contract'
+import { uiErr, uiOk } from '../../../core/index'
+import { emptyOverview, sampleOverview } from '../../fixtures/automations'
+import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
+import { HostApp } from '../HostApp'
+import { createInitialHostState } from '../host-state'
+import { watchAutomations } from './AutomationsPage'
+
+type OverviewReply = Awaited<ReturnType<AutomationDomainService['getOverview']>>
+
+function settle(): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, 0) })
+}
+
+function createSource() {
+  const listeners = new Set<(event: AutomationDomainEvent) => void>()
+  let reply!: (result: OverviewReply) => void
+  let fail!: (error: Error) => void
+  const api = {
+    getOverview: () => new Promise<OverviewReply>((resolve, reject) => {
+      reply = resolve
+      fail = reject
+    }),
+    subscribe(listener: (event: AutomationDomainEvent) => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  return {
+    api, listeners,
+    async reply(result: OverviewReply) {
+      reply(result)
+      await settle()
+    },
+    async fail() {
+      fail(new Error('gone'))
+      await settle()
+    },
+    announce(overview: AutomationOverview) {
+      for (const listener of [...listeners]) listener({ type: 'overview-changed', sessionRevision: 1, overview })
+    },
+  }
+}
+
+describe('automations host page', () => {
+  it('does not let a slow first read cover what was announced meanwhile', async () => {
+    const source = createSource()
+    const seen: AutomationOverview[] = []
+    watchAutomations(source.api, (overview) => seen.push(overview), () => { throw new Error('unexpected') })
+    source.announce(sampleOverview)
+    await source.reply(uiOk(emptyOverview))
+    expect(seen).toEqual([sampleOverview])
+    source.announce(emptyOverview)
+    expect(seen).toHaveLength(2)
+  })
+
+  it('shows the reason when the read fails', async () => {
+    const onError = vi.fn()
+    const refused = createSource()
+    watchAutomations(refused.api, vi.fn(), onError)
+    await refused.reply(uiErr('STORAGE_FAILED', '自动任务读取失败，原有内容未修改。'))
+    const lost = createSource()
+    watchAutomations(lost.api, vi.fn(), onError)
+    await lost.fail()
+    expect(onError.mock.calls).toEqual([['自动任务读取失败，原有内容未修改。'], ['自动任务读取失败']])
+  })
+
+  it('reports nothing after the customer has left the page or the sign-in has changed', async () => {
+    const source = createSource()
+    const onOverview = vi.fn()
+    const onError = vi.fn()
+    const leave = watchAutomations(source.api, onOverview, onError)
+    leave()
+    expect(source.listeners.size).toBe(0)
+    source.announce(sampleOverview)
+    await source.reply(uiOk(sampleOverview))
+    expect(onOverview).not.toHaveBeenCalled()
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('has its entry only while the main process serves it', () => {
+    const { api } = createSource()
+    const bridge = {
+      domains: { list: async () => uiOk(['automations']), forSession: () => ({ automations: api }) as unknown as UiDomainApis },
+    } as unknown as XingmangUiBridgeApi
+    const state = { ...createInitialHostState(), authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 1 }
+    const render = (ready: readonly string[]) => renderToStaticMarkup(
+      <HostApp bridge={bridge} initialState={state} initialReadyDomains={ready} initialPageId="automations" />,
+    )
+    expect(render([])).not.toContain('自动任务')
+    expect(render(['automations'])).toContain('正在读取')
+  })
+})

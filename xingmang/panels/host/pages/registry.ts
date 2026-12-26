@@ -7,6 +7,7 @@
 // 对话（chat，不走领域名单）
 
 // 自动任务（automations）
+export { automationsPage } from './AutomationsPage'
 
 // 邮件（mail）
 
@@ -53,5 +54,3 @@
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）
-
-export {}
