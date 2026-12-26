@@ -75,6 +75,13 @@ function startState(): CanvasViewState {
   }
 }
 
+/** 自动存盘不叫列表重读，封面跟着手上的内容走。 */
+function withCover(projects: readonly CanvasProjectSummary[], { projectId, history }: BoardSnapshot): readonly CanvasProjectSummary[] {
+  const coverAssetId = history.present.nodes.filter(({ kind, assetId, state }) => kind === 'image' && assetId !== undefined && state === undefined).at(-1)?.assetId
+  if (!projects.some((project) => project.projectId === projectId && project.coverAssetId !== coverAssetId)) return projects
+  return projects.map((project) => project.projectId === projectId ? { ...project, coverAssetId } : project)
+}
+
 function only(assetId: string | undefined): string[] {
   return assetId === undefined ? [] : [assetId]
 }
@@ -231,7 +238,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       changed() {
         const { projectId } = created.read()
         if (projectId && !sessions.has(projectId)) remember(projectId, created)
-        if (session === created) set({ board: created.read() })
+        set({ ...(session === created ? { board: created.read() } : {}), projects: withCover(state.projects, created.read()) })
       },
       onTextCut: () => notify({ text: '一段文字最多 2 万字，后面的没有放进来。' }),
       pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),

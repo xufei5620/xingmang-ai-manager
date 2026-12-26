@@ -110,6 +110,7 @@ describe('canvas controller, paid work on a board', () => {
   async function openWithBoard() {
     const opened = await open()
     const projectId = opened.fake.addProject('海报')
+    opened.controller.open('all')
     opened.controller.board.open(projectId)
     await settleWork()
     return { ...opened, projectId }
@@ -145,6 +146,7 @@ describe('canvas controller, paid work on a board', () => {
     expect(nodes()[0]).toMatchObject({ assetId: 'made', state: undefined })
     await settleWork()
     expect(fake.projects.get(projectId)!.document.nodes[0]).not.toHaveProperty('state')
+    expect(controller.getState().projects.map(({ coverAssetId }) => coverAssetId)).toEqual(['made'])
   })
 
   it('takes a result that arrives before the answer to the click', async () => {
