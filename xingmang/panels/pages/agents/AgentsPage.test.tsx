@@ -56,6 +56,14 @@ describe('AgentsPage', () => {
     expect(card(committed, 'Grok')).not.toContain('aria-valuenow')
   })
 
+  it('still opens a tool whose update failed, and installs nothing when nothing is missing', () => {
+    const failed = { kind: 'failed', installed: true, shortLabel: '下载失败', title: '更新未完成', detail: '原来的版本仍可使用', retryLabel: '重试' } as const
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(withStatus(agentTools, 'codex', { status: failed }), 'antigravity', { status: { kind: 'installed' } })} />)
+    expect(card(html, 'Codex')).toContain('打开')
+    expect(card(html, 'Codex')).toContain('重试')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*全部安装/)
+  })
+
   it('drops the whole more tools section when nothing is connected yet', () => {
     expect(renderToStaticMarkup(<AgentsPage {...base} moreTools={[]} />)).not.toContain('更多工具')
   })

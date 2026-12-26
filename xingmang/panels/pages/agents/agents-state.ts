@@ -38,8 +38,8 @@ export function describeStatus(status: AgentStatus): string {
   switch (status.kind) {
     case 'checking': return '正在检测'
     case 'unknown': return '未能检测安装状态'
-    case 'not-installed':
-    case 'failed': return '未安装'
+    case 'not-installed': return '未安装'
+    case 'failed': return status.installed ? '已安装' : '未安装'
     case 'waiting':
     case 'running': return status.updating ? '正在更新' : '正在安装'
     case 'installed': {
@@ -61,7 +61,7 @@ export function filterMoreTools(tools: ReadonlyArray<MoreTool>, query: string): 
   return tools.filter(({ id }) => matches(moreToolCatalog[id].name, query))
 }
 
-/** “全部安装”只装上面两排里还没装的。没检测出来的不算，免得把装好的又装一遍。 */
+/** “全部安装”只装上面两排里还没装的。没检测出来的、更新没成但原来那份还在的都不算，免得把装好的又装一遍。 */
 export function missingToolIds(tools: ReadonlyArray<AgentTool>): ReadonlyArray<string> {
-  return tools.filter(({ status }) => status.kind === 'not-installed' || status.kind === 'failed').map(({ id }) => id)
+  return tools.filter(({ status }) => status.kind === 'not-installed' || (status.kind === 'failed' && !status.installed)).map(({ id }) => id)
 }

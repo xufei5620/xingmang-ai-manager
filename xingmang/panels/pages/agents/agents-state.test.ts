@@ -23,6 +23,14 @@ describe('agents state', () => {
     expect(missingToolIds(partly)).toEqual(['grok', 'antigravity'])
   })
 
+  it('treats a failed update as still installed', () => {
+    const failed = { kind: 'failed', shortLabel: '下载失败', title: '更新未完成', detail: '原来的版本仍可使用', retryLabel: '重试' } as const
+    expect(describeStatus({ ...failed, installed: true })).toBe('已安装')
+    expect(describeStatus(failed)).toBe('未安装')
+    expect(missingToolIds(withStatus(agentTools, 'codex', { status: { ...failed, installed: true } }))).toEqual(['antigravity'])
+    expect(missingToolIds(withStatus(agentTools, 'codex', { status: failed }))).toEqual(['codex', 'antigravity'])
+  })
+
   it('searches both lists without caring about case or stray spaces', () => {
     expect(filterTools(agentTools, ' CODEX ').map(({ id }) => id)).toEqual(['codex', 'codex-desktop'])
     expect(filterMoreTools(agentMoreTools, 'kimi').map(({ id }) => id)).toEqual(['kimi'])

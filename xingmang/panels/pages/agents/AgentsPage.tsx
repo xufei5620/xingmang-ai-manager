@@ -54,7 +54,8 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     )
     case 'failed': return (
       <>
-        <Button variant="primary" className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+        {status.installed && <Button onClick={() => actions.onLaunch(tool.id)}>打开</Button>}
+        <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
         <span className="xm-spacer" />
         <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>
       </>
@@ -90,7 +91,9 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
     case 'unknown': return <Button onClick={() => actions.onRecheck(tool.id)}>重新检测</Button>
     case 'waiting':
     case 'running': return <CancelButton tool={tool} onCancel={actions.onCancel} />
-    case 'failed': return <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+    case 'failed': return status.installed
+      ? <><Button onClick={() => actions.onLaunch(tool.id)}>打开</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+      : <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
     case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>安装</Button>
     case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>打开</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   }
@@ -150,6 +153,7 @@ export function AgentsPage(props: AgentsPageProps) {
 
   const searching = query.trim() !== ''
   const found = filterTools(tools, query)
+  const missing = missingToolIds(tools)
   const commandLine = found.filter(({ group }) => group === 'command-line')
   const desktop = found.filter(({ group }) => group === 'desktop')
   const more = filterMoreTools(moreTools, query)
@@ -165,7 +169,7 @@ export function AgentsPage(props: AgentsPageProps) {
         <label className="agents-search">
           <Icon name="search" size={20} />
           <input value={query} placeholder="搜索 AI 工具" aria-label="搜索 AI 工具" onChange={(event) => setQuery(event.target.value)} />
-          <Button variant="primary" onClick={() => props.onInstallAll(missingToolIds(tools))}><Icon name="download" size={16} />全部安装</Button>
+          <Button variant="primary" disabled={missing.length === 0} title={missing.length === 0 ? '没有待安装的工具' : undefined} onClick={() => props.onInstallAll(missing)}><Icon name="download" size={16} />全部安装</Button>
         </label>
         <div className="agents-lists">
           {commandLine.length > 0 && <Section title="命令行"><div className="agents-grid command-line">{commandLine.map((tool) => <CommandLineCard key={tool.id} {...props} tool={tool} />)}</div></Section>}
