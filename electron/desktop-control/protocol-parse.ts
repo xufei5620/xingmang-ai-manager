@@ -167,6 +167,7 @@ function observation(found: Record<string, unknown>): AgentObservation {
     minimized: flag(found.minimized, '窗口状态'),
     webAddress: optionalText(found.webAddress, 4_096, '网址'),
     control: found.control === null ? null : control(found.control),
+    around: found.around === null ? null : control(found.around),
     focused: found.focused === null ? null : control(found.focused),
     dialogText: optionalText(found.dialogText, 1_000, '弹窗里的字'),
   }

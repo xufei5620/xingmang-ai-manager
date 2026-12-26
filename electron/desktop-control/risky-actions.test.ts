@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { control, inventoryWindow } from './fixtures.test-support'
 import type { DesktopKeyEffect } from './keys'
 import type { AgentControlRole } from './protocol'
-import { buildRepeatKey, classifyActionRisk, describeConfirmation, type ActionRisk } from './risky-actions'
+import { buildRepeatKey, classifyActionRisk, describeConfirmation, pickPressed, type ActionRisk } from './risky-actions'
 
 function click(name: string, role: AgentControlRole = 'button', dialogText: string | null = null, count: 1 | 2 = 1): ActionRisk {
-  return classifyActionRisk({ type: 'click', control: control({ name, role }), dialogText, count })
+  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, dialogText, count })
 }
 
 function press(effect: DesktopKeyEffect, role: AgentControlRole | null, dialogText: string | null = null, name = ''): ActionRisk {
@@ -89,7 +89,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   it('asks when it cannot tell what is there', () => {
-    expect(classifyActionRisk({ type: 'click', control: null, dialogText: null, count: 1 })).toEqual(unsure)
+    expect(classifyActionRisk({ type: 'click', control: null, around: null, dialogText: null, count: 1 })).toEqual(unsure)
     expect(click('', 'button')).toEqual(unsure)
     expect(click('\u200b ', 'link')).toEqual(unsure)
     // A drawn surface says nothing about what is painted on that spot, however harmless it calls itself.
@@ -114,6 +114,26 @@ describe('classifyActionRisk for clicks', () => {
         expect(press(effect, role, null, '删除'), `${role} ${effect}`).toEqual(deletes)
       }
     }
+  })
+
+  it('judges words and pictures by the button around them when that one is graver', () => {
+    const on = (name: string, around: string, change: { role?: AgentControlRole, dialogText?: string, count?: 1 | 2 } = {}) => {
+      const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ name: around }), dialogText: change.dialogText ?? null } as const
+      return [classifyActionRisk(action), pickPressed(action)?.name]
+    }
+    expect(on('', '付款', { role: 'image' })).toEqual([handOver, '付款'])
+    expect(on('816.00', '删除')).toEqual([deletes, '删除'])
+    expect(on('新增', '提交')).toEqual([{ level: 'confirm', kind: 'submit' }, '提交'])
+    expect(on('提交', '删除')).toEqual([deletes, '删除'])
+    expect(on('备注', '删除', { role: 'edit' })).toEqual([deletes, '删除'])
+    expect(on('确定', '确定', { dialogText: '确定要删除这 3 条记录吗？' })).toEqual([deletes, '确定'])
+    // What it says itself is as grave, or graver.
+    expect(on('删除', '提交')).toEqual([deletes, '删除'])
+    expect(on('付款', '删除')).toEqual([handOver, '付款'])
+    // One that nobody knows says nothing about what is on it.
+    expect(on('新增', '就这么办')).toEqual([plain, '新增'])
+    expect(on('', '导出', { role: 'image' })).toEqual([unsure, ''])
+    expect(on('新增', '导出', { count: 2 })).toEqual([unsure, '新增'])
   })
 
   it('leaves password boxes to the customer', () => {
@@ -178,7 +198,7 @@ describe('classifyActionRisk for keys and typing', () => {
 describe('buildRepeatKey', () => {
   const seen = { window: inventoryWindow(), popup: null }
   const key = (name: string, change: { role?: AgentControlRole, count?: 1 | 2, dialogText?: string } = {}, at: Parameters<typeof buildRepeatKey>[2] = seen) => {
-    const action = { type: 'click', count: change.count ?? 1, control: control({ name, role: change.role ?? 'button' }), dialogText: change.dialogText ?? null } as const
+    const action = { type: 'click', count: change.count ?? 1, control: control({ name, role: change.role ?? 'button' }), around: null, dialogText: change.dialogText ?? null } as const
     return buildRepeatKey(action, classifyActionRisk(action), at)
   }
 
@@ -199,7 +219,7 @@ describe('buildRepeatKey', () => {
 
 describe('describeConfirmation', () => {
   const button = control({ name: '提交出库单' })
-  const base = { kind: 'submit', gesture: { type: 'click', count: 1 }, control: button, dialogText: null, windowTitle: '出库单 - 进销存', typed: [], providerName: 'Claude', note: null } as const
+  const base = { kind: 'submit', gesture: { type: 'click', count: 1 }, control: button, inside: null, dialogText: null, windowTitle: '出库单 - 进销存', typed: [], providerName: 'Claude', note: null } as const
   const enter = { type: 'key', label: '回车' } as const
 
   it('names the button and the window that were read from the screen', () => {
@@ -217,6 +237,12 @@ describe('describeConfirmation', () => {
       expect(describeConfirmation({ ...base, gesture: enter, kind: 'delete', control: control({ role, name: '删除订单' }) }).question).toBe('替您在“删除订单”上按回车吗？')
       expect(describeConfirmation({ ...base, kind: 'unrecognized', control: control({ role, name: '保存' }) }).question).toBe('认不出要点的是什么，替您点吗？')
     }
+  })
+
+  it('says as well what it is in there that is clicked', () => {
+    const page = { ...base, control: control({ role: 'custom', name: '提交申请' }) }
+    expect(describeConfirmation({ ...page, inside: control({ role: 'text', name: '新增' }) }).question).toBe('替您点“提交申请”里的“新增”吗？')
+    for (const name of ['', '提交申请']) expect(describeConfirmation({ ...page, inside: control({ role: 'text', name }) }).question).toBe('替您点“提交申请”吗？')
   })
 
   it('says what Enter would answer, not only that Enter is pressed', () => {

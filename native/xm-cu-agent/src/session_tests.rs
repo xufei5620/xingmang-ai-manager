@@ -299,12 +299,12 @@ fn does_not_press_something_inside_what_it_was_told_to_click() {
         ("split-button", "导出", Err(Failure::TargetCovered)),
         ("check-box", "加急", Err(Failure::TargetCovered)),
         // Some programs draw their buttons as a piece of text: what it says counts.
-        ("text", "删除", Err(Failure::NeedsConfirmation)),
-        ("image", "提交", Err(Failure::NeedsConfirmation)),
+        ("text", "删除", Err(Failure::TargetCovered)),
+        ("image", "提交", Err(Failure::TargetCovered)),
         ("text", "付款", Err(Failure::BlockedPayment)),
         // Or they paint them altogether, and then the kind says nothing.
-        ("custom", "删除", Err(Failure::NeedsConfirmation)),
-        ("container", "删除", Err(Failure::NeedsConfirmation)),
+        ("custom", "删除", Err(Failure::TargetCovered)),
+        ("container", "删除", Err(Failure::TargetCovered)),
         ("custom", "付款", Err(Failure::BlockedPayment)),
         ("container", "付款", Err(Failure::BlockedPayment)),
         // Painted, and nothing says what it is for. A letter of an icon font says nothing either.
@@ -332,7 +332,7 @@ fn does_not_press_something_inside_what_it_was_told_to_click() {
     let (id, nodes) = bench.tree();
     let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.role == Role::ListItem).unwrap().reference });
     let click = json!({ "at": at, "count": 1, "expect": { "role": "list-item", "name": "删除全部已经选中的订单" }, "confirmed": null });
-    assert_eq!(bench.run("click", true, click), Err(Failure::NeedsConfirmation));
+    assert_eq!(bench.run("click", true, click), Err(Failure::TargetCovered));
     // What the customer said yes to is what is there.
     let mut desk = world();
     desk.controls.push(extra(json!({ "id": 42, "parent": 4, "role": "text", "name": "提交", "bounds": { "x": 310, "y": 605, "width": 60, "height": 20 } })));
@@ -342,7 +342,7 @@ fn does_not_press_something_inside_what_it_was_told_to_click() {
     assert_eq!(bench.run("click", true, click.clone()), Ok(Payload::Ack));
     bench.change(|world| world.control(42).name = "删除".into());
     let at = bench.find("提交");
-    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": "提交" }, "confirmed": "submit" })), Err(Failure::ControlChanged));
+    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": "提交" }, "confirmed": "submit" })), Err(Failure::TargetCovered));
     assert_eq!(bench.journal().len(), 1);
 }
 
@@ -355,10 +355,10 @@ fn looks_at_everything_between_where_it_lands_and_what_it_was_told_to_click() {
         ("button", "付款", "image", "", Err(Failure::TargetCovered)),
         ("button", "导出", "text", "导出", Err(Failure::TargetCovered)),
         ("link", "查看", "text", "查看", Err(Failure::TargetCovered)),
-        ("container", "删除", "text", "张三", Err(Failure::NeedsConfirmation)),
+        ("container", "删除", "text", "张三", Err(Failure::TargetCovered)),
         ("custom", "付款", "text", "张三", Err(Failure::BlockedPayment)),
         ("custom", "", "text", "张三", Err(Failure::TargetCovered)),
-        ("cell", "删除", "text", "张三", Err(Failure::NeedsConfirmation)),
+        ("cell", "删除", "text", "张三", Err(Failure::TargetCovered)),
         // Nothing but what holds the words together.
         ("container", "", "text", "张三", Ok(Payload::Ack)),
         ("cell", "张三", "text", "张三", Ok(Payload::Ack)),
@@ -417,7 +417,7 @@ fn takes_the_words_on_a_button_for_its_own_name() {
     for (asked, button, confirmed) in [(delete, "确定", "delete"), (delete, "是", "delete"), (delete, "确定删除", "delete"), ("第一步", "确定", "submit"), ("退出前要保存吗？", "不保存", "delete")]
     {
         // With no words on it, with its own, and with others.
-        for (words, expected) in [(None, Ok(Payload::Ack)), (Some(button), Ok(Payload::Ack)), (Some("付款"), Err(Failure::BlockedPayment)), (Some("立即提交"), Err(Failure::ControlChanged))] {
+        for (words, expected) in [(None, Ok(Payload::Ack)), (Some(button), Ok(Payload::Ack)), (Some("付款"), Err(Failure::BlockedPayment)), (Some("立即提交"), Err(Failure::TargetCovered))] {
             // It is the same kind of thing the customer said yes to.
             if words == Some("立即提交") && confirmed == "submit" {
                 continue;
@@ -433,6 +433,12 @@ fn takes_the_words_on_a_button_for_its_own_name() {
             let answer = bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": button }, "confirmed": confirmed }));
             assert_eq!(answer, expected, "{asked} {button} {words:?}");
         }
+    }
+    // Other words that say the same thing were nodded to with it.
+    let mut desk = row_with("button", "删除");
+    desk.controls.push(on_it("text", "删除此单"));
+    for (confirmed, expected) in [("delete", Ok(Payload::Ack)), ("submit", Err(Failure::ControlChanged))] {
+        assert_eq!(click_the(&mut Bench::begun(desk.clone()), Role::Button, false, json!(confirmed)), expected);
     }
     // The same for something that is painted altogether.
     let mut desk = asking(delete);
@@ -499,15 +505,14 @@ fn does_not_press_something_painted_by_the_picture_on_it() {
     // What is around the picture, from the outside in.
     for (around, expected) in [
         (vec![("custom", "付款")], Err(Failure::BlockedPayment)),
-        (vec![("custom", "删除")], Err(Failure::NeedsConfirmation)),
+        (vec![("custom", "删除")], Err(Failure::ControlChanged)),
         (vec![("custom", "付款"), ("text", "816.00")], Err(Failure::BlockedPayment)),
         (vec![("button", "付款"), ("custom", "")], Err(Failure::BlockedPayment)),
         (vec![("button", "付款"), ("container", "")], Err(Failure::BlockedPayment)),
-        (vec![("button", "删除"), ("custom", "图标")], Err(Failure::NeedsConfirmation)),
+        (vec![("button", "删除"), ("custom", "图标")], Err(Failure::ControlChanged)),
         (vec![("custom", "图标")], Ok(Payload::Ack)),
-        // The page it is on is not a button.
-        (vec![("container", "付款单")], Ok(Payload::Ack)),
-        (vec![("custom", "付款单"), ("container", "")], Ok(Payload::Ack)),
+        // Something else in between, and it is the page rather than the button.
+        (vec![("custom", "付款单"), ("list-item", "")], Ok(Payload::Ack)),
     ] {
         for by_picture in [false, true] {
             let mut desk = world();
@@ -522,6 +527,165 @@ fn does_not_press_something_painted_by_the_picture_on_it() {
             assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{around:?} {by_picture}");
         }
     }
+}
+
+/// Clicks a place on a fresh picture, given by where it is on the screen.
+fn click_there(bench: &mut Bench, (x, y): (i32, i32), expected: Value, confirmed: Value) -> Result<Payload, Failure> {
+    let at = json!({ "snapshotId": take_picture(bench), "x": (x - 100) / 2, "y": (y - 80) / 2 });
+    bench.run("click", true, json!({ "at": at, "count": 1, "expect": expected, "confirmed": confirmed }))
+}
+
+/// Things one in the other, from the outside in, where nothing else is.
+fn nested(layers: &[(&str, &str, [i32; 4])]) -> World {
+    let mut desk = world();
+    let mut parent = 1;
+    for (id, (role, name, [x, y, width, height])) in (40..).zip(layers) {
+        desk.controls.push(extra(json!({ "id": id, "parent": parent, "role": role, "name": name, "bounds": { "x": x, "y": y, "width": width, "height": height } })));
+        parent = id;
+    }
+    desk
+}
+
+const PAGE: [i32; 4] = [110, 690, 1_000, 180];
+const BUTTON: [i32; 4] = [300, 740, 100, 40];
+const ON_IT: [i32; 4] = [338, 750, 24, 20];
+const PAYS: Result<Payload, Failure> = Err(Failure::BlockedPayment);
+const ASKS: Result<Payload, Failure> = Err(Failure::NeedsConfirmation);
+
+#[test]
+fn does_not_take_the_title_of_the_window_for_the_name_of_a_button() {
+    let blank = (900, 500);
+    for title in ["销售出库单", "付款单", "采购下单", "回收站", "提交申请", "删除记录"] {
+        for role in [Role::Container, Role::Custom] {
+            let mut desk = world();
+            desk.control(1).name = title.into();
+            desk.control(1).role = role;
+            let nameless = json!({ "role": role, "name": "" });
+            for (confirmed, expected) in
+                [(json!(null), ASKS), (json!("submit"), Err(Failure::ControlChanged)), (json!("delete"), Err(Failure::ControlChanged)), (json!("unrecognized"), Ok(Payload::Ack))]
+            {
+                let mut bench = Bench::begun(desk.clone());
+                assert_eq!(click_there(&mut bench, blank, nameless.clone(), confirmed.clone()), expected, "{title} {role:?} {confirmed}");
+                assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{title} {role:?} {confirmed}");
+            }
+            // Nor is it a thing to click that goes by that name.
+            let mut bench = Bench::begun(desk.clone());
+            assert!(bench.tree().1.iter().all(|node| node.name != title), "{title} {role:?}");
+            // The same when the cursor is on the window as a whole.
+            desk.focused = Some(1);
+            let mut bench = Bench::begun(desk.clone());
+            bench.tree();
+            assert_eq!(bench.observe(Value::Null).focused.map(|focused| focused.name), Some(String::new()));
+            let enter = |confirmed: Value| json!({ "keys": "enter", "expect": nameless, "confirmed": confirmed });
+            assert_eq!(bench.run("hotkey", true, enter(json!(null))), ASKS, "{title} {role:?}");
+            assert_eq!(bench.run("hotkey", true, enter(json!("unrecognized"))), Ok(Payload::Ack), "{title} {role:?}");
+            // Or around a picture that lies right on it.
+            desk.controls.push(extra(json!({ "id": 40, "parent": 1, "role": "image", "name": "", "bounds": { "x": 890, "y": 490, "width": 20, "height": 20 } })));
+            let mut bench = Bench::begun(desk);
+            assert_eq!(click_there(&mut bench, blank, json!({ "role": "image", "name": "" }), json!("unrecognized")), Ok(Payload::Ack), "{title} {role:?}");
+        }
+    }
+    // A small window in front may be nothing but one large button.
+    for (name, expected) in [("付款", PAYS), ("删除", ASKS), ("提示", ASKS)] {
+        let mut desk = asking("第一步");
+        desk.control(90).name = name.into();
+        let mut bench = Bench::begun(desk);
+        assert_eq!(click_there(&mut bench, (430, 400), json!({ "role": "container", "name": name }), json!(null)), expected, "{name}");
+        assert!(bench.tree().1.iter().any(|node| node.name == name));
+    }
+}
+
+#[test]
+fn goes_into_the_boxes_and_rows_of_a_page_that_is_painted_altogether() {
+    for page in ["付款单", "提交申请", "删除记录"] {
+        for role in ["edit", "document", "list-item", "data-item", "cell", "tree-item", "tab", "header", "check-box", "radio-button", "combo-box"] {
+            for between in [false, true] {
+                for by_picture in [false, true] {
+                    let mut layers = vec![("custom", page, PAGE), ("container", "", [120, 700, 900, 160]), (role, "备注", [300, 740, 200, 24])];
+                    if !between {
+                        layers.remove(1);
+                    }
+                    let mut bench = Bench::begun(nested(&layers));
+                    assert_eq!(click_the(&mut bench, serde_json::from_value(json!(role)).unwrap(), by_picture, json!(null)), Ok(Payload::Ack), "{page} {role} {between} {by_picture}");
+                }
+            }
+        }
+        // What is written or painted on it is another matter: there the page may be all there is to go by.
+        for (role, name) in [("text", "新增"), ("image", ""), ("custom", ""), ("container", "")] {
+            let mut bench = Bench::begun(nested(&[("custom", page, PAGE), (role, name, ON_IT)]));
+            assert_eq!(click_there(&mut bench, (350, 760), json!({ "role": role, "name": name }), json!(null)), if page == "付款单" { PAYS } else { ASKS }, "{page} {role}");
+        }
+    }
+    // A real button around it counts for all of them.
+    for role in ["edit", "document", "list-item", "cell", "tree-item", "text", "image"] {
+        let mut bench = Bench::begun(nested(&[("button", "付款", PAGE), ("custom", "", PAGE), (role, "备注", ON_IT)]));
+        assert_eq!(click_there(&mut bench, (350, 760), json!({ "role": role, "name": "备注" }), json!("unrecognized")), PAYS, "{role}");
+    }
+}
+
+#[test]
+fn takes_a_box_hardly_larger_than_what_is_in_it_for_the_button() {
+    let nod = |bench: &mut Bench, (role, name): (&str, &str), confirmed: &str| click_there(bench, (350, 760), json!({ "role": role, "name": name }), json!(confirmed));
+    for inside in [("image", ""), ("text", "816.00"), ("custom", ""), ("container", "")] {
+        for between in [vec![], vec![("container", "", BUTTON)], vec![("custom", "", [302, 742, 96, 36])]] {
+            let desk = |name, size| nested(&[&[("container", name, size)], between.as_slice(), &[(inside.0, inside.1, ON_IT)]].concat());
+            let told = format!("{inside:?} {between:?}");
+            assert_eq!(nod(&mut Bench::begun(desk("付款", BUTTON)), inside, "unrecognized"), PAYS, "{told}");
+            for (name, kind) in [("删除", "delete"), ("提交", "submit")] {
+                assert_eq!(nod(&mut Bench::begun(desk(name, BUTTON)), inside, "unrecognized"), Err(Failure::ControlChanged), "{name} {told}");
+                assert_eq!(nod(&mut Bench::begun(desk(name, BUTTON)), inside, kind), Ok(Payload::Ack), "{name} {told}");
+            }
+            // As large as a page, or a bar right across it: that is where things are, not what they do.
+            for size in [PAGE, [110, 740, 1_000, 40], [300, 690, 200, 170], [300, 700, 140, 120]] {
+                assert_eq!(nod(&mut Bench::begun(desk("付款单", size)), inside, "unrecognized"), Ok(Payload::Ack), "{size:?} {told}");
+            }
+        }
+    }
+    // One that says nothing about where it is may be anything.
+    let mut desk = nested(&[("container", "付款", BUTTON), ("image", "", ON_IT)]);
+    desk.control(40).bounds = None;
+    assert_eq!(nod(&mut Bench::begun(desk), ("image", ""), "unrecognized"), Ok(Payload::Ack));
+    // Behind a small box there may still be a page, and there may be a button that is painted.
+    for (size, expected) in [(PAGE, Ok(Payload::Ack)), (BUTTON, PAYS)] {
+        let mut bench = Bench::begun(nested(&[("custom", "付款单", size), ("container", "", [302, 742, 96, 36]), ("image", "", ON_IT)]));
+        assert_eq!(nod(&mut bench, ("image", ""), "unrecognized"), expected, "{size:?}");
+    }
+    // Something large that fills a page is not the picture on a button either.
+    let mut bench = Bench::begun(nested(&[("container", "付款单", PAGE), ("custom", "", [120, 700, 980, 160])]));
+    assert_eq!(nod(&mut bench, ("custom", ""), "unrecognized"), Ok(Payload::Ack));
+    // Boxes to fill and rows to pick stay what they are.
+    for role in ["edit", "list-item", "cell", "tree-item"] {
+        let mut bench = Bench::begun(nested(&[("container", "付款", BUTTON), (role, "备注", ON_IT)]));
+        assert_eq!(click_there(&mut bench, (350, 760), json!({ "role": role, "name": "备注" }), json!(null)), Ok(Payload::Ack), "{role}");
+    }
+}
+
+#[test]
+fn tells_of_the_button_around_what_is_pointed_at() {
+    let shown = |desk: World, confirmed: &str| {
+        let mut bench = Bench::begun(desk);
+        let at = json!({ "snapshotId": take_picture(&mut bench), "x": 125, "y": 340 });
+        let seen = bench.observe(at.clone());
+        let act = rules::Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: 1, dialog: seen.dialog_text.as_deref() };
+        let judged = rules::check_confirmation(rules::classify(&act), None).err();
+        // What is judged there is what is judged here, and the nod it asks for is the one that opens it.
+        let click = |confirmed: Value| json!({ "at": at, "count": 1, "expect": { "role": seen.control.as_ref().unwrap().role, "name": seen.control.as_ref().unwrap().name }, "confirmed": confirmed });
+        assert_eq!(bench.run("click", true, click(json!(null))).err(), judged);
+        assert_eq!(bench.run("click", true, click(json!(confirmed))), Ok(Payload::Ack), "{:?}", seen.around);
+        seen.around.map(|around| (around.role, around.name))
+    };
+    let button = |name: &str| Some((Role::Button, name.to_string()));
+    assert_eq!(shown(nested(&[("button", "删除", BUTTON), ("image", "", ON_IT)]), "delete"), button("删除"));
+    assert_eq!(shown(nested(&[("button", "删除", BUTTON), ("text", "提交", ON_IT)]), "delete"), button("删除"));
+    // The gravest of them, whichever comes first.
+    assert_eq!(shown(nested(&[("button", "删除", PAGE), ("custom", "提交", BUTTON), ("text", "816.00", ON_IT)]), "delete"), button("删除"));
+    assert_eq!(shown(nested(&[("button", "提交", PAGE), ("custom", "删除", BUTTON), ("text", "816.00", ON_IT)]), "delete"), Some((Role::Custom, "删除".to_string())));
+    // Not what is around the button.
+    assert_eq!(shown(nested(&[("custom", "删除", PAGE), ("button", "提交", BUTTON), ("image", "", ON_IT)]), "submit"), button("提交"));
+    assert_eq!(shown(nested(&[("menu-item", "删除记录", PAGE), ("menu-item", "提交", BUTTON), ("image", "", ON_IT)]), "submit"), Some((Role::MenuItem, "提交".to_string())));
+    // Nothing to tell when none of them says what it does.
+    assert_eq!(shown(nested(&[("button", "导出", BUTTON), ("image", "", ON_IT)]), "unrecognized"), None);
+    assert_eq!(shown(nested(&[("custom", "主面板", PAGE), ("text", "816.00", ON_IT)]), "unrecognized"), None);
 }
 
 #[test]
@@ -569,8 +733,8 @@ fn does_not_pick_the_branch_below_the_one_it_was_told_to_click() {
 fn does_not_press_a_button_by_what_is_painted_on_it() {
     for (button, confirmed, expected) in [
         ("付款", "unrecognized", Err(Failure::BlockedPayment)),
-        ("删除", "unrecognized", Err(Failure::NeedsConfirmation)),
-        ("删除", "delete", Err(Failure::ControlChanged)),
+        ("删除", "unrecognized", Err(Failure::ControlChanged)),
+        ("删除", "delete", Ok(Payload::Ack)),
         ("导出", "unrecognized", Ok(Payload::Ack)),
     ] {
         for by_picture in [false, true] {
@@ -595,6 +759,16 @@ fn does_not_press_a_button_by_what_is_painted_on_it() {
     let (id, nodes) = bench.tree();
     let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.name == "确定" && node.role == Role::Text).unwrap().reference });
     assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "text", "name": "确定" }, "confirmed": "delete" })), Ok(Payload::Ack));
+    // So is a picture on a button that says nothing by itself.
+    let mut desk = asking("确定要删除这 3 条记录吗？");
+    desk.control(92).name = "就这么办".into();
+    desk.controls.push(extra(json!({ "id": 94, "parent": 92, "window": "1009", "role": "image", "name": "", "bounds": { "x": 620, "y": 455, "width": 20, "height": 20 } })));
+    let mut bench = Bench::begun(desk);
+    let (id, nodes) = bench.tree();
+    let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.role == Role::Image).unwrap().reference });
+    let around = bench.observe(at.clone()).around.map(|around| (around.role, around.name));
+    assert_eq!(around, Some((Role::Button, "就这么办".to_string())));
+    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "image", "name": "" }, "confirmed": "unrecognized" })), Err(Failure::ControlChanged));
 }
 
 #[test]
@@ -607,7 +781,7 @@ fn does_not_type_into_something_inside_the_box_it_was_told_to_fill() {
     // A cell is filled by clicking it first.
     for (role, name, expected) in [
         ("button", "删除", Err(Failure::TargetCovered)),
-        ("text", "删除", Err(Failure::NeedsConfirmation)),
+        ("text", "删除", Err(Failure::TargetCovered)),
         ("custom", "付款", Err(Failure::BlockedPayment)),
         ("image", "", Err(Failure::TargetCovered)),
         ("text", "8", Ok(Payload::Ack)),
@@ -1095,13 +1269,14 @@ fn lists_what_can_be_seen_and_says_when_it_left_something_out() {
     });
     let (_, nodes) = bench.tree();
     let names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
-    assert_eq!(names, ["出库单", "新增", "数量", "提交", "付款", "备注", "单价", "保存", "导出"]);
-    assert_eq!(nodes.iter().map(|node| node.depth).collect::<Vec<_>>(), [0, 1, 1, 1, 1, 1, 1, 1, 1]);
-    assert_eq!(nodes[2].value.as_deref().map(|value| value.encode_utf16().count()), Some(200));
+    // The window itself goes by its title, which is told anyway.
+    assert_eq!(names, ["新增", "数量", "提交", "付款", "备注", "单价", "保存", "导出"]);
+    assert_eq!(nodes.iter().map(|node| node.depth).collect::<Vec<_>>(), [0; 8]);
+    assert_eq!(nodes[1].value.as_deref().map(|value| value.encode_utf16().count()), Some(200));
     let Ok(Payload::Tree { nodes, truncated, .. }) = bench.run("inspect_tree", true, json!({ "maxNodes": 3, "maxDepth": 40 })) else { panic!() };
     assert!(nodes.len() == 3 && truncated);
-    let Ok(Payload::Tree { nodes, truncated, .. }) = bench.run("inspect_tree", true, json!({ "maxNodes": 800, "maxDepth": 0 })) else { panic!() };
-    assert!(nodes.len() == 1 && truncated);
+    let Ok(Payload::Tree { nodes, truncated, .. }) = bench.run("inspect_tree", true, json!({ "maxNodes": 800, "maxDepth": 1 })) else { panic!() };
+    assert!(nodes.len() == 7 && truncated);
 }
 
 #[test]

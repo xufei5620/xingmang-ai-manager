@@ -609,9 +609,23 @@ pub enum Risk {
 }
 
 pub enum Act<'a> {
-    Click { control: Option<&'a Control>, count: u8, dialog: Option<&'a str> },
-    Key { effect: KeyEffect, focused: Option<&'a Control>, dialog: Option<&'a str> },
-    Type { control: Option<&'a Control>, text: &'a str, replace: bool },
+    /// `around` 是外面那个按钮，见 `Observation`。
+    Click {
+        control: Option<&'a Control>,
+        around: Option<&'a Control>,
+        count: u8,
+        dialog: Option<&'a str>,
+    },
+    Key {
+        effect: KeyEffect,
+        focused: Option<&'a Control>,
+        dialog: Option<&'a str>,
+    },
+    Type {
+        control: Option<&'a Control>,
+        text: &'a str,
+        replace: bool,
+    },
 }
 
 const UNRECOGNIZED: Risk = Risk::Confirm(Confirmation::Unrecognized);
@@ -667,11 +681,26 @@ fn classify_named(control: &Control, dialog: Option<&str>) -> Risk {
     if roles.command_roles.contains(&control.role) && !is_harmless_command(&control.name) { UNRECOGNIZED } else { Risk::Plain }
 }
 
+/// 付款最重，其次删除、提交。说不准的不算。
+pub fn weigh(control: Option<&Control>, dialog: Option<&str>) -> u8 {
+    match classify_press(control, dialog) {
+        Risk::Payment | Risk::Password => 3,
+        Risk::Confirm(Confirmation::Delete) => 2,
+        Risk::Confirm(Confirmation::Submit) => 1,
+        Risk::Confirm(Confirmation::Unrecognized) | Risk::Plain => 0,
+    }
+}
+
+/// 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就算点了它。
+fn pick_pressed<'a>(control: Option<&'a Control>, around: Option<&'a Control>, dialog: Option<&str>) -> Option<&'a Control> {
+    if around.is_some() && weigh(around, dialog) > weigh(control, dialog) { around } else { control }
+}
+
 pub fn classify(act: &Act) -> Risk {
     let roles = &RULES.source.risks;
     match act {
-        Act::Click { control, count, dialog } => {
-            let risk = classify_press(*control, *dialog);
+        Act::Click { control, around, count, dialog } => {
+            let risk = classify_press(pick_pressed(*control, *around, *dialog), *dialog);
             let selects_only = control.is_some_and(|control| roles.double_click_roles.contains(&control.role));
             if risk == Risk::Plain && *count == 2 && !selects_only { UNRECOGNIZED } else { risk }
         }

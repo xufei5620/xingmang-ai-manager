@@ -67,6 +67,60 @@ describe('what is asked before a step', () => {
     await next
   })
 
+  it('goes on showing what was typed after a nod to something that may not have been the button', async () => {
+    const page = control({ ref: 'a1', role: 'custom', name: '提交申请' })
+    for (const [landed, around, question] of [
+      [control({ ref: 'e2', role: 'container', name: '提交申请' }), null, '替您点“提交申请”吗？'],
+      [control({ ref: 'e2', role: 'custom', name: '提交申请' }), null, '替您点“提交申请”吗？'],
+      [control({ ref: 'e2', role: 'text', name: '新增' }), page, '替您点“提交申请”里的“新增”吗？'],
+      [control({ ref: 'e2', role: 'custom', name: '' }), control({ ref: 'a1', name: '提交申请' }), '替您点“提交申请”吗？'],
+    ] as const) {
+      const session = createSession({ controls: [control({ ref: 'e1', role: 'edit', name: '数量', value: '' }), landed, control({ ref: 'e3', name: '提交' })] })
+      const { tools, reply } = await session.begin()
+      let latest = await tools.call('type', at(reply, 'e1', { text: '40' }))
+      session.world.seen = { around }
+      const clicking = tools.call('click', at(latest, 'e2'))
+      expect(await session.shows('confirming')).toMatchObject({ question, accept: '提交', detail: expect.stringContaining('填的字：40') })
+      await session.agree()
+      latest = await clicking
+      session.world.seen = {}
+      for (const typed of [true, false]) {
+        const submitting = tools.call('click', at(latest, 'e3'))
+        const shown = await session.shows('confirming')
+        expect(shown.question).toBe('替您点“提交”吗？')
+        expect(shown.detail.includes('填的字：40'), question).toBe(typed)
+        await session.agree()
+        latest = await submitting
+      }
+      expect(session.world.actions).toHaveLength(4)
+      tools.end('finished')
+    }
+  })
+
+  it('asks about the button around what is clicked, by the name of that button', async () => {
+    const session = createSession({ controls: [control({ ref: 'e1', role: 'image', name: '' }), control({ ref: 'e2', role: 'text', name: '新增' })] })
+    const { tools, reply } = await session.begin()
+    const deleting = control({ ref: 'a1', name: '删除' })
+    session.world.seen = { around: deleting }
+    const first = tools.call('click', at(reply, 'e1'))
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“删除”吗？', accept: '删除' })
+    await session.agree()
+    const latest = await first
+    expect(session.world.actions).toMatchObject([{ op: 'click', params: { expect: { role: 'image', name: '' }, confirmed: 'delete' } }])
+    // Another button by the time the customer nodded.
+    const second = tools.call('click', at(latest, 'e2'))
+    await session.shows('confirming')
+    session.world.seen = { around: { ...deleting, name: '删除全部' } }
+    await session.agree()
+    expect(await second).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
+    session.world.seen = { around: control({ ref: 'a1', name: '付款' }) }
+    const third = tools.call('click', at(await tools.call('look', {}), 'e2'))
+    expect(await session.shows('paused')).toMatchObject({ message: '付款请您自己点，好了再继续' })
+    session.press('stop')
+    await third
+    expect(session.world.actions).toHaveLength(1)
+  })
+
   it('says what Enter answers, and asks about keys when the focus is unknown', async () => {
     const session = createSession({ controls: [control({ ref: 'e1', role: 'edit', name: '备注', value: '' })], seen: { focused: null, dialogText: '确定要删除这 3 条记录吗？' } })
     const { tools } = await session.begin()

@@ -13,7 +13,7 @@ import {
   agentPayloadLimits, type AgentCommand, type AgentConfirmation, type AgentControl, type AgentFailureCode, type AgentObservation, type AgentPayloadOf, type AgentPlace, type AgentRect,
   type AgentTarget, type AgentWindow,
 } from './protocol'
-import { buildRepeatKey, classifyActionRisk, describeConfirmation, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
+import { buildRepeatKey, classifyActionRisk, describeConfirmation, isOpaque, pickPressed, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
 import { describeAppList, describeScreen } from './screen-report'
 import { displayScreenText } from './screen-text'
 import { checkTarget, identifyWindow, inspectOperableWindow, type TargetAction, type TargetRules, type TargetVerdict } from './target-check'
@@ -477,8 +477,8 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       return classifyActionRisk(risky)
     }
 
-    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, dialogText }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
-      return { type: 'click', count, control, dialogText }
+    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, dialogText }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
+      return { type: 'click', count, control, around, dialogText }
     }
 
     /** 在同一个框里接着填的，跟上一段合成一段；`replace` 是把刚填的换掉。隔了别的框就另起一段，宁可多写，不能漏写。 */
@@ -490,11 +490,11 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     }
 
     /** 停在操作条上问。客户点了同意、手停下来才回来；不同意、没回答都是停掉整个操控。 */
-    async function askCustomer(action: Exclude<OperatedAction, { readonly type: 'scroll' }>, kind: AgentConfirmation, control: AgentControl | null, seen: AgentObservation): Promise<void> {
+    async function askCustomer(action: Exclude<OperatedAction, { readonly type: 'scroll' }>, kind: AgentConfirmation, control: AgentControl | null, inside: AgentControl | null, seen: AgentObservation): Promise<void> {
       await ready()
       const gesture: ConfirmedGesture = action.type === 'key' ? { type: 'key', label: describeDesktopKey(action.key) } : action.type === 'click' ? { type: 'click', count: action.count } : { type: 'type' }
       const text = describeConfirmation({
-        kind, gesture, control, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
+        kind, gesture, control, inside, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
         typed: action.type === 'type' ? withTyped(action, control) : typed, providerName: turn.providerName, note,
       })
       const confirmationId = randomUUID()
@@ -539,17 +539,18 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         return look(providerCopy.handedOver)
       }
       let confirmed: AgentConfirmation | null = null
+      const pressed = action.type === 'click' ? pickPressed(describeClick(action, seen)) : aimed
       const repeatKey = action.type === 'click' ? buildRepeatKey(describeClick(action, seen), risk, seen) : null
       if (risk.level === 'confirm' && repeatKey !== null && approved.has(repeatKey)) {
         confirmed = risk.kind
       } else if (risk.level === 'confirm' && action.type !== 'scroll') {
-        await askCustomer(action, risk.kind, aimed, seen)
+        await askCustomer(action, risk.kind, pressed, pressed === aimed ? null : aimed, seen)
         // 点头是对刚才那个画面点的。换了窗口、换了按钮、弹窗里的字变了，这个头就不算。
         const second = await inspect(aim, at)
         const again = assess(action, second.seen)
         if (second.waited) return look(providerCopy.notDone)
         if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || popupOf(second.seen) !== shown.popup
-          || !sameControl(seen.control, second.seen.control) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
+          || !sameControl(seen.control, second.seen.control) || !sameControl(seen.around, second.seen.around) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
         seen = second.seen
         confirmed = risk.kind
         if (repeatKey !== null) approved.add(repeatKey)
@@ -564,7 +565,8 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         return look(answer.yielded === 'aborted' || answer.yielded === 'customer_input' ? providerCopy.partlyDone : providerCopy.notDone)
       }
       snapshots = {}
-      if (action.type !== 'type' && confirmed === 'submit') typed = []
+      // 按过提交，填过的字就不用再说了。点的是一整块说不清是不是按钮的，不算按过：宁可多写。
+      if (action.type !== 'type' && confirmed === 'submit' && !isOpaque(aimed) && !isOpaque(pressed)) typed = []
       parts.log('info', 'desktop-control.action', '做了一步', command.op)
       await wait(timing.redrawMs)
       return look(providerCopy.done)

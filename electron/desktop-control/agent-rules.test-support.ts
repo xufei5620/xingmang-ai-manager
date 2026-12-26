@@ -112,9 +112,12 @@ const existing: ReadonlyArray<readonly [string | null, boolean]> = [['', true], 
 function actions(): readonly RiskyAction[] {
   const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天']
   const presses = agentControlRoles.flatMap((role) => names.map((name) => control({ role, name })))
+  const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', ''].map((name) => control({ role, name })))
+  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', ''].map((name) => control({ role, name })))
   return [
-    ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, dialogText }))),
-    ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, dialogText: null })),
+    ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, dialogText }))),
+    ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, dialogText: null })),
+    ...inside.flatMap((shown) => outside.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: dialogText ? 1 : 2, control: shown, around, dialogText })))),
     ...(['move', 'edit', 'press', 'submit', 'delete'] as const).flatMap((effect) => [...presses.filter(({ name }) => name === '保存' || name === '付款' || name === ''), null]
       .flatMap((focused) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'key', effect, focused, dialogText })))),
     ...agentControlRoles.flatMap((role) => ['12', '=NOPE(1)'].flatMap((text) => [true, false].map((replace): RiskyAction => ({ type: 'type', control: control({ role, name: '备注', value: '' }), text, replace })))),
@@ -132,7 +135,8 @@ function shortControl(shown: AgentControl | null): unknown {
 }
 
 function shortAction(action: RiskyAction): unknown {
-  return withoutNulls(action.type === 'key' ? { ...action, focused: shortControl(action.focused) } : { ...action, control: shortControl(action.control) })
+  if (action.type === 'key') return withoutNulls({ ...action, focused: shortControl(action.focused) })
+  return withoutNulls({ ...action, control: shortControl(action.control), ...(action.type === 'click' ? { around: shortControl(action.around) } : {}) })
 }
 
 const rules = { platform: 'win32', own: ownProgram, browsers: false } as const

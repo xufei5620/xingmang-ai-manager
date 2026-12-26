@@ -167,7 +167,7 @@ struct Shown {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", rename_all_fields = "camelCase")]
 enum Action {
-    Click { count: u8, control: Option<Shown>, dialog_text: Option<String> },
+    Click { count: u8, control: Option<Shown>, around: Option<Shown>, dialog_text: Option<String> },
     Key { effect: KeyEffect, focused: Option<Shown>, dialog_text: Option<String> },
     Type { control: Option<Shown>, text: String, replace: bool },
 }
@@ -182,7 +182,9 @@ fn judges_every_action_the_same_way() {
     assert!(rows.len() > 1_000);
     let judge = |action: &Action| {
         let risk = match action {
-            Action::Click { count, control: shown, dialog_text } => rules::classify(&Act::Click { control: control(shown).as_ref(), count: *count, dialog: dialog_text.as_deref() }),
+            Action::Click { count, control: shown, around, dialog_text } => {
+                rules::classify(&Act::Click { control: control(shown).as_ref(), around: control(around).as_ref(), count: *count, dialog: dialog_text.as_deref() })
+            }
             Action::Key { effect, focused, dialog_text } => rules::classify(&Act::Key { effect: *effect, focused: control(focused).as_ref(), dialog: dialog_text.as_deref() }),
             Action::Type { control: shown, text, replace } => rules::classify(&Act::Type { control: control(shown).as_ref(), text, replace: *replace }),
         };

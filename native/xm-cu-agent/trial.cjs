@@ -60,6 +60,8 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
   async function step(name, run) {
     try {
       const note = await run()
+      // 等不到人动手，也可能是助手早就崩了。它自己没了，这一样怎么都不算对。
+      check(seen.losses.length === 0, `助手自己没了：${seen.losses.join('，')}`)
       const untried = note === false || note?.untried
       const detail = typeof note === 'string' ? note : note?.untried
       if (untried) skipped += 1
@@ -71,14 +73,15 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       return false
     }
   }
-  function start(mode) {
+  /** `ends` 是故意要它没的。别的没了都是出了事。 */
+  function start(mode, { ends = false } = {}) {
     return startAgentProcess({
       launch() {
         const child = launch(mode)
         children.push(child)
         return child
       },
-      hostProcessId: process.pid, onCustomerInput: (escape) => seen.inputs.push(escape), onGone: (loss) => seen.losses.push(loss),
+      hostProcessId: process.pid, onCustomerInput: (escape) => seen.inputs.push(escape), onGone: (loss) => { if (!ends) seen.losses.push(loss) },
     })
   }
   const isNotepad = (window) => /\\notepad\.exe$/i.test(window.executablePath)
@@ -263,6 +266,8 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       const stillShaken = shaken && await isShaking(3_000)
       say('>>> 停')
       check(answers['点成'], '一下都没点成')
+      const strange = (answers.input_rejected ?? 0) + (answers.customer_input ?? 0)
+      check(shaken || !strange, `没看到有人晃鼠标，却有 ${strange} 下没点成，像是中间被人挪走、手上按着键：${JSON.stringify(answers)}`)
       const { window, popup } = await observe()
       check(popup === null && window.windowId === target.windowId, '点着点着冒出来别的窗口')
       // `input_rejected` 就是“挪”和“按下”之间真的插进来过别人的，被自己吞掉了。
@@ -283,9 +288,12 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       if (!await ask('现在按一下 Esc')) return false
       if (!await waitFor(() => seen.inputs.includes(true), personMs)) return nobody('有人按 Esc')
       const code = await observe().then(() => 'done', (error) => error.code)
-      check(code === 'aborted' || code === 'agent_gone', `还接着做：${code}`)
+      check(code === 'aborted', `还接着做：${code}`)
     })
+    await step('从头到尾，助手没有自己退掉', () => pause(500))
     await agent.close()
+    // 往下换新的助手，各算各的。
+    seen.losses.length = 0
   }
 
   /** 助手被强行结束时，自己什么都来不及做。换一个新的来看有没有键还按着。一次只留一个：两个会互相吞掉对方的按键。 */
@@ -294,7 +302,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       const kinds = ['ctrl+a', 'shift+end', '点一下']
       for (let round = 0; round < killRounds; round += 1) {
         const kind = kinds[round % kinds.length]
-        const victim = await start('operate')
+        const victim = await start('operate', { ends: true })
         const child = children.at(-1)
         const { request, find, prepareKeys } = drive(victim, target)
         await request('begin', { pauseOnInput: false })
@@ -337,7 +345,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
     await killHalfway(target)
   }
   await step('管道一断，助手自己就退', async () => {
-    const agent = await start('operate')
+    const agent = await start('operate', { ends: true })
     const child = children.at(-1)
     child.stdin.end()
     await until(() => child.exitCode !== null || child.signalCode !== null, 2_000, '它还在')

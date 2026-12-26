@@ -29,6 +29,10 @@ const MAX_DIALOG_ELEMENTS: usize = 200;
 const MAX_AROUND: usize = 4;
 /// 从落点往外一层层找到目标，最多这么多层。再多就是看不清，不点。
 const MAX_LAYERS: usize = 12;
+/// 一个按钮高不过它上面那段字、那张图的几倍，宽不过那个高度的几倍，最高又是多少（屏幕放大一倍也够）。再大的是一栏、一页。
+const BUTTON_HEIGHTS: i32 = 5;
+const BUTTON_WIDTHS: i32 = 30;
+const BUTTON_HEIGHT: i32 = 160;
 
 struct Tree<Node> {
     id: String,
@@ -142,6 +146,17 @@ fn check_enabled(control: Option<&Control>) -> Result<(), Failure> {
     if control.is_some_and(|control| !control.enabled) { Err(Failure::ControlDisabled) } else { Ok(()) }
 }
 
+/// 自己画的一整块、装东西的框框：种类说明不了它是不是按钮。
+fn is_drawn(role: Role) -> bool {
+    matches!(role, Role::Container | Role::Custom)
+}
+
+/// `around` 比 `inside` 大不了多少，像是同一个按钮。量不出来的不算。
+fn is_button_around<Node>(around: &Element<Node>, inside: &Element<Node>) -> bool {
+    let (Some(around), Some(inside)) = (around.bounds, inside.bounds) else { return false };
+    around.height <= BUTTON_HEIGHT && around.height <= inside.height.saturating_mul(BUTTON_HEIGHTS) && around.width <= inside.height.saturating_mul(BUTTON_WIDTHS)
+}
+
 fn is_alike<Node>(now: &Element<Node>, before: &Element<Node>) -> bool {
     now.role == before.role && now.name == before.name
 }
@@ -186,11 +201,14 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
         Purpose::Press(_) if layer.name == target.name && !row => return Ok(()),
         Purpose::Press(confirmed) => confirmed,
     };
-    // 有的软件拿一段字、一张图、自己画的一块当按钮，种类上看不出来，就看它写着什么：写着付款、删除、提交的，照它自己问。
+    // 有的软件拿一段字、一张图、自己画的一块当按钮，种类上看不出来，就看它写着什么。
     // 不认得的字不算：一行里、一个按钮上本来就有字，目标已经判过一遍了。
-    let risk = rules::classify(&Act::Click { control: Some(&describe(layer, String::new(), 0)), count: 1, dialog: None });
-    if risk != Risk::Confirm(Confirmation::Unrecognized) {
-        rules::check_confirmation(risk, confirmed)?;
+    match rules::classify(&Act::Click { control: Some(&describe(layer, String::new(), 0)), around: None, count: 1, dialog: None }) {
+        Risk::Plain | Risk::Confirm(Confirmation::Unrecognized) => {}
+        Risk::Confirm(kind) if confirmed == Some(kind) => {}
+        // 写着删除、提交，客户没有答应过。主进程只看得到目标，问不到它，所以让 AI 直接去点它自己，那时候再问。
+        Risk::Confirm(_) => return Err(Failure::TargetCovered),
+        risk => rules::check_confirmation(risk, confirmed)?,
     }
     // 一行、一格里面的图、自己画的块、图标字，多半是给这一行用的小按钮，办什么事又说不出来。跟这一行同名的图就是这一行的样子。
     let unclear = match layer.role {
@@ -423,6 +441,7 @@ impl<D: Desktop> Operator<D> {
             file_dialog: false,
             web_address: Some(String::new()),
             control: None,
+            around: None,
             focused: None,
             dialog_text: None,
         };
@@ -458,12 +477,59 @@ impl<D: Desktop> Operator<D> {
             Some(aimed) => aimed.element.clone(),
             None => None,
         };
-        seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| describe(control, aimed.reference.clone(), 0)));
         let focused = self.desktop.focused(target.process_id);
-        seen.focused = focused.as_ref().map(|focused| describe(focused, "f1".into(), 0));
+        let itself = self.desktop.root(&target.window_id).map(|root| root.node);
+        seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| self.describe_shown(control, aimed.reference.clone(), itself.as_ref())));
+        seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
         seen.dialog_text = self.read_dialog(&seen);
+        seen.around = control.as_ref().and_then(|control| self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref()));
         Ok(Look { seen, control, focused })
+    }
+
+    /// 要报给主进程的样子。主窗口自己（`itself`）的名字就是标题，“付款单”说的是这个窗口，不是空白处有个付款的按钮，所以不报。
+    fn describe_shown(&mut self, element: &Element<D::Node>, reference: String, itself: Option<&D::Node>) -> Control {
+        let mut control = describe(element, reference, 0);
+        if is_drawn(element.role) && itself.is_some_and(|itself| self.desktop.same(itself, &element.node)) {
+            control.name.clear();
+        }
+        control
+    }
+
+    /// 要点的是按钮上的字、图时，办的是外面那个按钮的事。往外找到真的按钮为止，把说了算的那一个报给主进程：
+    /// 两边照它判，客户看到的也是它的名字。有好几层就报最重的，都说不出办什么事的不报。
+    ///
+    /// 自己画的一整块、跟按钮差不多大的框框也算按钮，不过只在要点的本来就说不清是什么的时候才算，隔着别的东西的也不算：
+    /// 整页都是画出来的软件，页面叫“付款单”，里面的输入框、列表照样要能点。隔了一层框框的，再往外也只认跟按钮差不多大的。
+    fn look_around(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>, dialog: Option<&str>) -> Option<Control> {
+        if check_inside(control.role).is_err() {
+            return None;
+        }
+        let mut drawn = is_drawn(control.role) || matches!(control.role, Role::Text | Role::Image);
+        let mut boxed = false;
+        let mut gravest: Option<Control> = None;
+        let mut at = self.desktop.parent(&control.node);
+        for _ in 0..MAX_LAYERS {
+            let Some(around) = at else { break };
+            // 主窗口外面就是桌面了。
+            if itself.is_some_and(|itself| self.desktop.same(itself, &around.node)) {
+                break;
+            }
+            let button = matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link);
+            boxed |= around.role == Role::Container;
+            drawn = drawn && matches!(around.role, Role::Custom | Role::Image | Role::Text | Role::Container) && (!boxed || is_button_around(&around, control));
+            if button || drawn {
+                let shown = describe(&around, "a1".into(), 0);
+                if rules::weigh(Some(&shown), dialog) > gravest.as_ref().map_or(0, |gravest| rules::weigh(Some(gravest), dialog)) {
+                    gravest = Some(shown);
+                }
+            }
+            if button {
+                break;
+            }
+            at = self.desktop.parent(&around.node);
+        }
+        gravest
     }
 
     /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。
@@ -509,6 +575,7 @@ impl<D: Desktop> Operator<D> {
         let seen = self.verify(target, None, Aim::Look, None)?.seen;
         let popup = seen.popup.as_ref().map(|popup| popup.window_id.clone());
         let main = self.desktop.root(&target.window_id).ok_or(Failure::TargetGone)?;
+        let itself = main.node.clone();
         // 前面有小窗口、主窗口又点不动的，只看小窗口。
         let mut roots = Vec::new();
         if let Some(id) = &popup {
@@ -530,8 +597,10 @@ impl<D: Desktop> Operator<D> {
                 truncated = true;
                 break;
             }
-            // 看不见的不列，没名字的框框不列，它们里面的照样往下找。
-            let listed = element.bounds.is_some() && (element.role != Role::Container || !element.name.trim().is_empty() || element.value.is_some());
+            // 看不见的不列，没名字的框框不列，主窗口自己也不列（它的名字就是标题），它们里面的照样往下找。
+            let listed = element.bounds.is_some()
+                && (element.role != Role::Container || !element.name.trim().is_empty() || element.value.is_some())
+                && !(is_drawn(element.role) && self.desktop.same(&itself, &element.node));
             if listed {
                 shown.push(describe(&element, format!("e{}", nodes.len() + 1), depth));
                 nodes.push(element.node.clone());
@@ -621,34 +690,6 @@ impl<D: Desktop> Operator<D> {
         None
     }
 
-    /// 要点的是按钮上的字、图时，办的是外面那个按钮的事。那个按钮要问客户、不能点的，让 AI 直接去点那个按钮：
-    /// 客户看到的得是按钮的名字，不是上面那张图的。自己画的一整块也一样，不过它可能是整页，所以只看紧挨着的那几层。
-    fn check_button_around(&mut self, control: &Element<D::Node>, dialog: Option<&str>, confirmed: Option<Confirmation>) -> Result<(), Failure> {
-        if check_inside(control.role).is_err() {
-            return Ok(());
-        }
-        let mut at = self.desktop.parent(&control.node);
-        let mut painted = true;
-        for _ in 0..MAX_LAYERS {
-            let Some(around) = at else { return Ok(()) };
-            let button = matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link);
-            painted = painted && matches!(around.role, Role::Custom | Role::Image | Role::Text);
-            if button || painted {
-                match rules::classify(&Act::Click { control: Some(&describe(&around, String::new(), 0)), count: 1, dialog }) {
-                    Risk::Plain | Risk::Confirm(Confirmation::Unrecognized) => {}
-                    Risk::Confirm(kind) if confirmed == Some(kind) => {}
-                    Risk::Confirm(_) => return Err(Failure::NeedsConfirmation),
-                    risk => rules::check_confirmation(risk, confirmed)?,
-                }
-            }
-            if button {
-                return Ok(());
-            }
-            at = self.desktop.parent(&around.node);
-        }
-        Ok(())
-    }
-
     fn click(&mut self, seq: u64, target: &Target, params: &ClickParams) -> Result<Payload, Failure> {
         if !matches!(params.count, 1 | 2) {
             return Err(Failure::BadRequest);
@@ -657,10 +698,8 @@ impl<D: Desktop> Operator<D> {
         let Look { seen, control, .. } = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&aimed.popup))?;
         check_expected(params.expect.as_ref(), seen.control.as_ref())?;
         check_enabled(seen.control.as_ref())?;
-        rules::check_confirmation(rules::classify(&Act::Click { control: seen.control.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() }), params.confirmed)?;
-        if let Some(control) = &control {
-            self.check_button_around(control, seen.dialog_text.as_deref(), params.confirmed)?;
-        }
+        let act = Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() };
+        rules::check_confirmation(rules::classify(&act), params.confirmed)?;
         let point = self.check_landing(&aimed, control.as_ref(), Purpose::Press(params.confirmed))?;
         self.gate.spend(seq)?;
         self.press_at(seq, target, &Layout::of(&seen), point, params.count)?;

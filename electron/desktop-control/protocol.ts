@@ -253,7 +253,13 @@ export interface AgentObservation {
   readonly minimized: boolean
   /** 窗口里、弹出来的小窗口里有网页时的地址，嵌在普通软件里的也算；有网页、读不出地址的给空字符串。第一版只要有就不操作。 */
   readonly webAddress: string | null
+  /** 要点的是主窗口自己（点在空白处）时，名字给空的：那是窗口标题，不是按钮名字。`focused` 也一样。 */
   readonly control: AgentControl | null
+  /**
+   * 要点的是按钮上的字、图时，点下去办的是外面那个按钮的事。写着付款、删除、提交的报在这里，有好几层就报最重的，没有给 null。
+   * 软件自己画的一块、比要点的大不了多少的框框也算按钮；要点的是输入框、一行、一格的，只算真的按钮。
+   */
+  readonly around: AgentControl | null
   readonly focused: AgentControl | null
   /** 跟要点的控件同一个弹窗里的说明文字，用来分清“确定”是确定什么。不带按钮自己的名字。 */
   readonly dialogText: string | null

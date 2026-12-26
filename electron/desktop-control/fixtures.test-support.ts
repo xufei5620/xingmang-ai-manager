@@ -22,7 +22,7 @@ export function observation(change: Partial<AgentObservation> = {}): AgentObserv
     kind: 'observation', window: inventoryWindow(), popup: null,
     foreground: { windowId: '1001', processId: 4200 }, owner: { windowId: '1001', processId: 4200 },
     session: 'unlocked', passwordVisible: false, fileDialog: false, minimized: false, webAddress: null,
-    control: control(), focused: null, dialogText: null,
+    control: control(), around: null, focused: null, dialogText: null,
     ...change,
   }
 }

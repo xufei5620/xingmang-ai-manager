@@ -332,6 +332,7 @@ pub struct Observation {
     pub minimized: bool,
     pub web_address: Option<String>,
     pub control: Option<Control>,
+    pub around: Option<Control>,
     pub focused: Option<Control>,
     pub dialog_text: Option<String>,
 }

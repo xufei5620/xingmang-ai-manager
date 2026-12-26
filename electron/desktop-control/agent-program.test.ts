@@ -9,7 +9,8 @@ import { AgentError, startAgentProcess, type AgentLoss, type AgentMode, type Age
 import { inventoryWindow } from './fixtures.test-support'
 import { buildProgramIdentity } from './program-identity'
 import type { DesktopToolReply } from './operator'
-import type { AgentTarget, AgentWindow } from './protocol'
+import type { AgentCommand, AgentConfirmation, AgentObservation, AgentPayloadOf, AgentTarget, AgentWindow } from './protocol'
+import { classifyActionRisk } from './risky-actions'
 import { createSession, findAppId, openApp, snapshotOf, until, type Session } from './session.test-support'
 
 /**
@@ -34,6 +35,10 @@ const controls = [
   { id: 4, parent: 1, role: 'button', name: '提交', bounds: area(300, 600) },
   { id: 5, parent: 1, role: 'button', name: '付款', bounds: area(400, 600) },
 ]
+
+const target: AgentTarget = {
+  windowId: '1001', processId: 4200, processStartedAt: '133700000000000000', program: 'd:\\inventory\\inventory.exe', signer: 'CN=Sample Software Ltd', digest: null,
+}
 
 interface Desk {
   readonly file: string
@@ -137,6 +142,63 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     expect(desk.journal()).toEqual(['click 新增', 'click 提交'])
   })
 
+  it.each(['销售出库单', '付款单', '回收站'])('does not know what a blank place in a window called %s is, and keeps what was typed for the real question', async (title) => {
+    const desk = createDesk({ windows: [inventoryWindow({ title })], controls: [{ ...controls[0], name: title }, ...controls.slice(1)] })
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    await tools.call('type', on(reply, '数量', { text: '40', replace: true }))
+    for (let round = 1; round <= 2; round += 1) {
+      const picture = await tools.call('look', { picture: true })
+      const blank = tools.call('click', { snapshot: snapshotOf(picture), x: 400, y: 210 })
+      expect(await session.shows('confirming')).toMatchObject({ question: '认不出要点的是什么，替您点吗？', accept: '点' })
+      await session.agree()
+      expect(await blank).not.toHaveProperty('failed')
+    }
+    const submitting = tools.call('click', on(await tools.call('look', {}), '提交'))
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“提交”吗？', detail: expect.stringContaining('填的字：40') })
+    session.press('stop')
+    await submitting
+  })
+
+  it('is asked here about everything the helper wants a nod for', async () => {
+    const desk = createDesk()
+    const agent = await startAgentProcess({ launch: () => launch(desk, 'operate'), hostProcessId: process.pid, onCustomerInput: () => undefined, onGone: () => undefined })
+    type Asked = Extract<AgentCommand, { readonly op: 'begin' | 'observe' | 'capture_region' | 'click' }>
+    const request = <TOp extends Asked['op']>(op: TOp, params: Extract<Asked, { readonly op: TOp }>['params']) => agent.request({ op, target, params } as Asked) as Promise<AgentPayloadOf<TOp>>
+    const popup = inventoryWindow({ windowId: '1009', windowClass: '#32770', title: '提示', bounds: area(100, 640, 1_200, 240) as AgentWindow['bounds'] })
+    const counts = new Map<string, number>()
+    const wrong: string[] = []
+    for (const window of ['1001', '1009']) {
+      for (const around of ['付款单', '提交申请', '删除记录', '主面板', '']) {
+        for (const kind of ['custom', 'container', 'button', 'list-item']) {
+          for (const place of [area(110, 690, 1_000, 180), area(300, 740, 100, 40)]) {
+            for (const [role, name] of [['text', '新增'], ['text', '816.00'], ['text', '提交'], ['image', ''], ['custom', ''], ['container', '删除'], ['edit', '备注'], ['cell', '单价'], ['tree-item', '总部'], ['button', '导出']]) {
+              const front = window === '1009' ? [{ id: 90, window, role: 'container', name: '提示', bounds: popup.bounds }, { id: 91, parent: 90, window, role: 'text', name: '确定要删除这 3 条记录吗？', bounds: area(120, 650, 300, 20) }] : []
+              desk.change({
+                ...(front.length > 0 ? { popup } : {}),
+                controls: [...controls, ...front, { id: 40, parent: front.length > 0 ? 90 : 1, window, role: kind, name: around, bounds: place }, { id: 41, parent: 40, window, role, name, bounds: area(338, 750, 24, 20) }],
+              })
+              await request('begin', { pauseOnInput: true })
+              const { snapshotId } = await request('capture_region', { maxEdge: 1_600 })
+              const at = { snapshotId, x: 125, y: 340 }
+              const { control, around: outer, dialogText }: AgentObservation = await request('observe', { at })
+              const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, dialogText })
+              const click = (confirmed: AgentConfirmation | null): Promise<string> => request('click', { at, count: 1, expect: control && { role: control.role, name: control.name }, confirmed }).then(() => 'done', codeOf)
+              const expected = risk.level === 'plain' ? ['done'] : risk.level === 'confirm' ? ['needs_confirmation', 'done'] : ['blocked_payment']
+              const answers = [await click(null)]
+              if (risk.level === 'confirm') answers.push(await click(risk.kind))
+              if (answers.join() !== expected.join()) wrong.push(`${window} ${kind} ${around} > ${role} ${name}: ${answers.join()}, expected ${expected.join()}`)
+              counts.set(expected.join(), (counts.get(expected.join()) ?? 0) + 1)
+            }
+          }
+        }
+      }
+    }
+    expect(wrong).toEqual([])
+    expect([...counts.values()].every((count) => count > 50), JSON.stringify([...counts])).toBe(true)
+    await agent.close()
+  })
+
   it('stops in the middle of a long text, and nothing comes after', async () => {
     const desk = createDesk()
     const session = createDeskSession(desk)
@@ -218,9 +280,6 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
 
   it('cannot begin when it was started for looking only', async () => {
     const desk = createDesk()
-    const target: AgentTarget = {
-      windowId: '1001', processId: 4200, processStartedAt: '133700000000000000', program: 'd:\\inventory\\inventory.exe', signer: 'CN=Sample Software Ltd', digest: null,
-    }
     const agents: AgentProcess[] = []
     for (const mode of ['look', 'operate'] as const) {
       agents.push(await startAgentProcess({ launch: () => launch(desk, mode), hostProcessId: process.pid, onCustomerInput: () => undefined, onGone: () => undefined }))
@@ -232,18 +291,16 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     await allGone()
   })
 
-  it.each([
-    { who: 'somebody who does as asked', there: true, elevated: false },
-    { who: 'nobody', there: false, elevated: false },
-    { who: 'an administrator', there: false, elevated: true },
-  ])('runs the script for the test machine from the first line to the last, with $who in front of it', async ({ there, elevated }) => {
-    // The real one is only ever run on a machine that is there for it. Here its notepad, its mouse and the person are made up.
+  type Show = (change?: Partial<AgentWindow>, more?: Record<string, unknown>) => void
+
+  /** The real one is only ever run on a machine that is there for it. Here its notepad, its mouse and the person are made up. */
+  async function rehearse({ there = false, elevated = false, asked }: { there?: boolean, elevated?: boolean, asked?: (what: string, show: Show) => void }) {
     const { runTrial } = createRequire(__filename)('../../native/xm-cu-agent/trial.cjs') as { runTrial(parts: Record<string, unknown>): Promise<boolean> }
     const desk = createDesk({ windows: [], controls: [] })
     const said: string[] = []
     const closed: number[] = []
     let title = ''
-    const show = (change: Partial<AgentWindow> = {}, more: Record<string, unknown> = {}): void => desk.change({
+    const show: Show = (change = {}, more = {}) => desk.change({
       ...more,
       // Slow keys, so that there is an in-between to stop in.
       keyMs: 4,
@@ -266,6 +323,7 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
       },
       closeNotepad: (processId: number) => closed.push(processId),
       async ask(what: string) {
+        asked?.(what, show)
         if (!there) return true
         if (what.includes('最小化')) {
           show({ bounds: { x: -32_000, y: -32_000, width: 160, height: 28 } }, { minimized: true, restoresTo: inventoryWindow().bounds })
@@ -282,6 +340,15 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     const [good, untried, wrong] = ['好', '没试', '不对'].map((mark) => said.filter((line) => line.startsWith(`[${mark}]`)))
     expect(closed).toEqual([4200])
     await allGone()
+    return { passed, said, good, untried, wrong, desk }
+  }
+
+  it.each([
+    { who: 'somebody who does as asked', there: true, elevated: false },
+    { who: 'nobody', there: false, elevated: false },
+    { who: 'an administrator', there: false, elevated: true },
+  ])('runs the script for the test machine from the first line to the last, with $who in front of it', async ({ there, elevated }) => {
+    const { passed, said, good, untried, wrong, desk } = await rehearse({ there, elevated })
     if (elevated) {
       expect(wrong).toEqual([expect.stringContaining('普通账号')])
       expect(desk.journal()).toEqual([])
@@ -289,11 +356,29 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     }
     expect(wrong).toEqual([])
     expect(passed).toBe(true)
-    expect(good).toHaveLength(there ? 13 : 9)
+    expect(good).toHaveLength(there ? 14 : 10)
     expect(untried).toHaveLength(there ? 0 : 4)
     expect(said.at(-1)).toBe(there ? '都对。' : '试过的都对，4 样没试。')
     expect(good.find((line) => line.includes('Ctrl 不会一直按着'))).toMatch(/按下 Ctrl、没按 A 5/)
     expect([...good, ...untried].find((line) => line.includes('点 200 下'))).toContain('点成 200')
+  })
+
+  it.each([
+    { asking: '现在动一下鼠标', step: '客户动了鼠标就停' },
+    { asking: '现在按一下 Esc', step: '按 Esc 就再也不动' },
+  ])('does not put it down as not tried when the helper broke down while it waited: $asking', async ({ asking, step }) => {
+    const { passed, said, untried, wrong } = await rehearse({ asked: (what) => { if (what.includes(asking)) children.at(-1)?.kill('SIGKILL') } })
+    expect(passed).toBe(false)
+    expect(untried.join()).not.toContain(step)
+    expect(wrong.find((line) => line.includes(step))).toContain('助手自己没了')
+    expect(said.at(-1)).toContain('不对')
+  })
+
+  it('takes presses that went astray for wrong when nobody was moving the mouse', async () => {
+    // The first click of the two hundred is only half taken.
+    const { passed, wrong } = await rehearse({ asked: (what, show) => show({}, what.includes('晃鼠标') ? { accepts: 1 } : {}) })
+    expect(wrong).toEqual([expect.stringMatching(/点 200 下.*没看到有人晃.*1/)])
+    expect(passed).toBe(false)
   })
 
   it('quits when nobody listens any more, and when it is told nonsense', async () => {

@@ -17,7 +17,8 @@ export type ActionRisk =
   | { readonly level: 'hand-over', readonly reason: 'payment' | 'password' }
 
 export type RiskyAction =
-  | { readonly type: 'click', readonly count: 1 | 2, readonly control: AgentControl | null, readonly dialogText: string | null }
+  /** `around` 是外面那个按钮，见 `AgentObservation`。 */
+  | { readonly type: 'click', readonly count: 1 | 2, readonly control: AgentControl | null, readonly around: AgentControl | null, readonly dialogText: string | null }
   /** `focused` 是 null 说明读不到光标在哪。 */
   | { readonly type: 'key', readonly effect: DesktopKeyEffect, readonly focused: AgentControl | null, readonly dialogText: string | null }
   | { readonly type: 'type', readonly control: AgentControl | null, readonly text: string, readonly replace: boolean }
@@ -80,9 +81,26 @@ function classifyNamed(control: AgentControl, dialogText: string | null): Action
   return commandRoles.has(role) && !isHarmlessCommand(control.name) ? unrecognized : plain
 }
 
+/** 付款最重，其次删除、提交。说不准的不算。 */
+function weigh(risk: ActionRisk): number {
+  if (risk.level === 'plain') return 0
+  if (risk.level === 'hand-over') return 3
+  return risk.kind === 'delete' ? 2 : risk.kind === 'submit' ? 1 : 0
+}
+
+/** 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就算点了它。判断照它来，问客户时说的也是它的名字。 */
+export function pickPressed({ control, around, dialogText }: Pick<Extract<RiskyAction, { readonly type: 'click' }>, 'control' | 'around' | 'dialogText'>): AgentControl | null {
+  return around && weigh(classifyPress(around, dialogText)) > weigh(classifyPress(control, dialogText)) ? around : control
+}
+
+/** 是不是说不清到底是不是按钮的一整块。 */
+export function isOpaque(control: AgentControl | null): boolean {
+  return control !== null && opaqueRoles.has(control.role)
+}
+
 export function classifyActionRisk(action: RiskyAction): ActionRisk {
   if (action.type === 'click') {
-    const risk = classifyPress(action.control, action.dialogText)
+    const risk = classifyPress(pickPressed(action), action.dialogText)
     return risk.level === 'plain' && action.count === 2 && !(action.control && doubleClickRoles.has(action.control.role)) ? unrecognized : risk
   }
   if (action.type === 'type') {
@@ -152,6 +170,8 @@ export function describeConfirmation(input: {
   readonly kind: AgentConfirmation
   readonly gesture: ConfirmedGesture
   readonly control: Pick<AgentControl, 'role' | 'name'> | null
+  /** 真正点到的是 `control` 里面的哪个。就是它自己的给 null。 */
+  readonly inside: Pick<AgentControl, 'role' | 'name'> | null
   readonly dialogText: string | null
   readonly windowTitle: string
   /** 从上一次提交以后填的，按先后。这一次要填的也在里面。 */
@@ -159,9 +179,11 @@ export function describeConfirmation(input: {
   readonly providerName: string
   readonly note: string | null
 }): ConfirmationText {
-  const { kind, gesture, control } = input
+  const { kind, gesture, control, inside } = input
   // 画出来的一整块，因为它写着什么才问的，就说出来；写着别的，说出来反而让人以为点的就是那个。
   const name = control && (kind !== 'unrecognized' || !opaqueRoles.has(control.role)) ? displayScreenText(control.name, 20) : ''
+  // “提交申请”可能是一整页，里面点的是“新增”，两个都要说，不然客户不知道点的是哪里。
+  const part = inside && inside.name !== control?.name ? displayScreenText(inside.name, 20) : ''
   const dialog = input.dialogText ? displayScreenText(input.dialogText, 24) : ''
   const details = [`窗口“${displayScreenText(input.windowTitle, 24) || '没有标题'}”`]
 
@@ -173,7 +195,7 @@ export function describeConfirmation(input: {
     if (dialog) details.push(`弹窗写着“${dialog}”`)
     if (gesture.type === 'type') question = kind === 'submit' ? '要填的是公式，可能会连到外面，替您填吗？' : '认不出这是不是能填字的地方，替您填吗？'
     else if (!name) question = kind === 'delete' ? '替您删除吗？' : kind === 'submit' ? '替您提交吗？' : '认不出要点的是什么，替您点吗？'
-    else question = `替您${gesture.count === 2 ? '双击' : '点'}“${name}”吗？`
+    else question = `替您${gesture.count === 2 ? '双击' : '点'}“${name}”${part ? `里的“${part}”` : ''}吗？`
   }
 
   const total = input.typed.reduce((sum, { text }) => sum + [...text].length, 0)

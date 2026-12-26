@@ -33,7 +33,7 @@
 | `list_windows` | 无 | 最多 200 个窗口：程序位置、签名和**验过没有**、窗口种类、标题 | 5 秒 |
 | `check_window` | 目标 | 里面有没有网页，看不清给 `null`。问客户之前用，**别的一个字都不回** | 5 秒 |
 | `begin` | 目标；客户动鼠标键盘要不要暂停 | 好了。把窗口带到最前面，带不过来也算好了 | 5 秒 |
-| `observe` | 要点的位置（可以没有） | 窗口和弹窗是谁的、谁在最前、那个位置上面是谁、锁没锁屏、有没有密码框、网址、要点的控件、弹窗里的说明文字 | 3 秒 |
+| `observe` | 要点的位置（可以没有） | 窗口和弹窗是谁的、谁在最前、那个位置上面是谁、锁没锁屏、有没有密码框、网址、要点的控件、它外面那个按钮（要点的是按钮上的字、图时）、弹窗里的说明文字 | 3 秒 |
 | `inspect_tree` | 最多 800 个、40 层 | 控件的编号、种类、名字、内容（各 200 字）；密码框不给内容 | 8 秒 |
 | `capture_region` | 长边最多 1600 | 只截目标窗口和它弹出来的小窗口，不截屏幕；PNG 或 JPEG | 5 秒 |
 | `click` | 控件编号或图里的位置；单击、双击；应该是什么控件；客户点过头的是哪种 | 好了 | 5 秒 |
@@ -54,8 +54,11 @@
 
 **助手**收到以后自己从头再核一遍同样的东西，外加：控件的名字和种类跟主进程看到的一样、画面编号是最近那一次的、坐标在窗口里、需要客户点头的动作带了点头。读弹窗里的字可能要一两秒，所以核完还要再读一遍要动的那个控件，然后才动手：
 
-- 点：那个位置上现在是什么，种类、名字、能不能点都要跟刚核的一样。点到目标里面的另一个东西上，从那里往外一层层看到目标为止，每一层都要过：自己就能按的（按钮、链接、勾选框这类）不点，让 AI 直接点那一个；别的（字、图、自己画的块、一格）看它写着什么，写着付款的不点，写着删除、提交的要客户点过这一种头。点一行、一格时，里面的图、自己画的块、只有符号的字，说不出是干什么用的，也不点；一行里面又套着一行的（树形列表展开以后就是），落在里面那一行上就是点了别的，也不点，让 AI 直接点想点的那一行，或者点这一行自己的文字。有一层读不出来、超过 12 层，都不点。
-- 按钮上的字跟按钮同名的，就是它自己的名字，按那个按钮判过的算，不再单独判。反过来，AI 要点的是按钮上、自己画的一整块上的那张图、那段字，要问客户的还是外面那一个：让 AI 直接去点外面那个，付款的不点。
+- 点：那个位置上现在是什么，种类、名字、能不能点都要跟刚核的一样。点到目标里面的另一个东西上，从那里往外一层层看到目标为止，每一层都要过：自己就能按的（按钮、链接、勾选框这类）不点，让 AI 直接点那一个；别的（字、图、自己画的块、一格）看它写着什么，写着付款的不点，写着删除、提交、客户没答应过的也不点，让 AI 直接去点它。点一行、一格时，里面的图、自己画的块、只有符号的字，说不出是干什么用的，也不点；一行里面又套着一行的（树形列表展开以后就是），落在里面那一行上就是点了别的，也不点，让 AI 直接点想点的那一行，或者点这一行自己的文字。有一层读不出来、超过 12 层，都不点。
+- 按钮上的字跟按钮同名的，就是它自己的名字，按那个按钮判过的算，不再单独判。反过来，AI 要点的是按钮上的那张图、那段字，办的是外面那个按钮的事：助手看一眼的时候就把外面那个一起报给主进程（`around`），两边都照它判，问客户时说的也是它的名字。有好几层就报最重的。所以助手退回说“要客户点头”的，主进程一定问得到。
+  - 软件自己画的一块、装东西的框框，种类上看不出是不是按钮，只在要点的是字、图、自己画的块、框框时才往外看，而且要紧挨着。框框还要比大小：比要点的那个大不了多少，才像是同一个按钮；大得像一栏、一页的不算。
+  - 要点的是输入框、一行、一格、树节点这些的，只看外面有没有真的按钮：整页都是自己画的软件，页面就叫“付款单”，里面的框照样要能填、能点。
+- 点在主窗口自己的空白处，它的名字就是窗口标题，不拿来当按钮名字：报空名字，按“认不出”每次问；也不列给 AI。光标停在整个窗口上时一样。弹出来的小窗口不放开，照它写着什么判。
 - 填字：格子要先点一下才选得中，那一下照上面同样的办法看。输入框放不进光标、要补点一下的，补之前再看一遍那个位置。
 - 照着图点：拍图时记下主窗口和小窗口各在哪，挪过、改过大小就回“画面过期”，拍的工夫里挪了的图不交出去。
 - 按键：核的是光标所在的哪个控件，按下去之前就还得是那一个，名字也没变；核的时候读不到光标在哪的，最后也得还是读不到。
@@ -97,13 +100,15 @@
 | 提交、发送、确定、审核、核销、结转、登录、打印；任何一次回车 | 每次在操作条上问 |
 | 不在“不用问的”那张单子上的按钮、菜单、链接；双击（输入框和表格里的格子除外）；没有名字的、只有坐标的 | 问。有名字的，客户点过一次头，这一次操控里同一个窗口的同一个按钮不再问 |
 | 软件自己画出来的一整块 | 写着付款、删除、提交的，照上面几行办，问的时候说出它的名字。写着别的（哪怕是“保存”）也说明不了点到的是什么，每次都问 |
+| 窗口自己的空白处 | 每次都问“认不出要点的是什么”，不拿窗口标题当按钮名字 |
+| 按钮上的字、图 | 照外面那个按钮办，见第 3 节 |
 | 读不到光标在哪时，除了移动以外的按键 | 每次都问 |
 | 单子上的（新增、查询、取消、展开、上一页、保存这些），选中一行，填普通的字 | 不问 |
 
 - **“确定”“否”看弹窗写的是什么。** 提到删除，“确定”就按删除问；提到付款就不点。“否”只有在弹窗问的是删除、付款时才算退一步，问的是保存、保留时就是把客户的东西丢了，别的弹窗里先问。
 - **公式反过来列**（`formulas.ts`）：每一个字都认得、只在这张表里算的才直接填，不认得的函数、别的表、别的文件、没写完的，都先问。有好几行的每一行都看；接在原来的字后面填、拼起来可能是公式的，也问。
 - **换行**只写进能写好几行的正文框，助手一次写进去；写不进去就退回，**绝不变成敲回车**，聊天框里那就是发出去了。
-- **问的话**（`describeConfirmation`）：用真按钮名。写上是哪个窗口，从上一次提交以后填了几处、一共多少字；一行放不下的，操作条往下长出一块，能翻着看完全文，几次填的合在一起。按回车时带上弹窗那句话，没有弹窗就带上光标停着的那个。AI 的说明要写明“Claude 的说明”。
+- **问的话**（`describeConfirmation`）：用真按钮名。写上是哪个窗口，从上一次提交以后填了几处、一共多少字；一行放不下的，操作条往下长出一块，能翻着看完全文，几次填的合在一起。按回车时带上弹窗那句话，没有弹窗就带上光标停着的那个。点的是“提交申请”那一块里面的“新增”，两个名字都说。客户点头让点的是说不清是不是按钮的一整块，不算提交过，填过的字后面照样写出来，宁可多写。AI 的说明要写明“Claude 的说明”。
 - 同意只在操作条上点，刚出来 0.4 秒内点的不算，10 分钟没回当不同意。点头以后再核一次名字、位置、标题和弹窗，变了就不动。
 
 ## 6. 怎么停
@@ -213,9 +218,9 @@ node verify-imports.cjs $CARGO_TARGET_DIR/release/xm-cu-agent.exe
 
 ### 照抄的命令
 
-按“管理员登录的 Windows Server 2022，已有 Node 22 和 Git，没有 Rust”写的，机器用完就扔。在那台机器的**桌面上**打开 PowerShell（管理员），从上到下一块一块贴，一块跑完再贴下一块。从 SSH 或者远程命令里跑不行，那里没有桌面。标着 **【要人】** 的几步要有人（或者能操作那台机器的 AI）看着、动手，别的不用管。
+按“管理员登录的 Windows Server 2022，已有 Node 22 和 Git，没有 Rust”写的，机器用完就扔。在那台机器的**桌面上**打开 PowerShell（管理员），从上到下一块一块贴，一块跑完再贴下一块。从 SSH 或者远程命令里跑不行，那里没有桌面。**每换一个 PowerShell 窗口（重启过、重新登录过也算），都先把第 1 步再贴一遍**，不然后面的命令不知道文件放在哪。标着 **【要人】** 的几步要有人（或者能操作那台机器的 AI）看着、动手，别的不用管。
 
-**第 1 步，看看有没有桌面。** 换了新的 PowerShell 窗口，先把这一块再贴一遍。会话号不能是 0，有桌面要是 True，锁屏要是 False，Node 要是 v22。
+**第 1 步，看看这台机器行不行。** 打印了“停”就停在这里：系统账号（`nt authority\system`）换不了账号起程序，要换一个管理员账号登录。会话号不能是 0，有桌面要是 True，锁屏要是 False，Node 要是 v22。最后一行的两样都是 True，第 2 步就不用做。
 
 ```powershell
 $w = 'C:\xm-trial'
@@ -226,14 +231,18 @@ $session = (Get-Process -Id $PID).SessionId
 "会话号 $session，有桌面 $([Environment]::UserInteractive)，锁屏 $([bool](Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session))"
 node -v
 git --version
-```
-
-**第 2 步，装微软的链接工具。** 编 Rust 要用。已经有的会直接说一声，不重装。签名要是 Valid，不是的不会装，停下来说一声。结果是 0 就好了，3010 是要重启一次再接着来。
-
-```powershell
+"账号 $(whoami)$(if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { '。停：这是系统账号' })"
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $found = if (Test-Path $vswhere) { & $vswhere -products * -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
-if ($found) { '已经有了' } else {
+$kits = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue).KitsRoot10
+$sdk = [bool]($kits -and (Test-Path (Join-Path $kits 'Lib\*\um\x64\kernel32.lib')))
+"微软的链接工具 $([bool]$found)，Windows SDK $sdk"
+```
+
+**第 2 步，装微软的链接工具和 Windows SDK。** 编 Rust 两样都要。已经有的会直接说一声，不重装。签名要是 Valid，不是的不会装，停下来说一声。结果是 0 就好了，3010 是要重启一次再接着来。装完把第 1 步再贴一遍，最后一行两样都得是 True 才往下。
+
+```powershell
+if ($found -and $sdk) { '两样都有了，不用装' } elseif ($found) { '停：有链接工具，没有 Windows SDK。打开“Visual Studio Installer”，点“修改”，勾上最新的 Windows 11 SDK，装好再从第 1 步贴' } else {
   Invoke-WebRequest https://aka.ms/vs/17/release/vs_BuildTools.exe -OutFile "$w\vs_BuildTools.exe" -UseBasicParsing
   $signed = (Get-AuthenticodeSignature "$w\vs_BuildTools.exe").Status
   "签名 $signed"
@@ -267,22 +276,31 @@ git rev-parse HEAD
 npm.cmd ci --ignore-scripts --no-audit --no-fund
 ```
 
-**第 5 步，编译，先拿假桌面跑一遍。** 这一步不动鼠标键盘。cargo 的用例要 0 failed；`verify-imports.cjs` 要说都在单子上；vitest 要全过，跳过不算过。有一样不对就停在这里，把打印的贴回来。
+**第 5 步，编译，先拿假桌面跑一遍。** 这一步不动鼠标键盘。cargo 的用例要 0 failed；`verify-imports.cjs` 要说都在单子上；vitest 要全过，跳过不算过。前一条没过，后面的不会接着跑，最后打印“停”和是哪一条：停在这里，把打印的贴回来。
 
 ```powershell
 $env:CARGO_TARGET_DIR = "$w\target"
-Set-Location "$w\src\native\xm-cu-agent"
-cargo test --locked --lib --features fake
-cargo build --locked --example dry --features fake
-cargo build --locked --release
-node verify-imports.cjs "$w\target\release\xm-cu-agent.exe"
-Set-Location "$w\src"
-npx.cmd tsc -p tsconfig.electron.json
 $env:XINGMANG_CU_AGENT_DRY = "$w\target\debug\examples\dry.exe"
-npx.cmd vitest run electron/desktop-control/agent-program.test.ts --testTimeout 20000
+$helper = "$w\src\native\xm-cu-agent"
+$steps = @(
+  @($helper, { cargo test --locked --lib --features fake }),
+  @($helper, { cargo build --locked --example dry --features fake }),
+  @($helper, { cargo build --locked --release }),
+  @($helper, { node verify-imports.cjs "$w\target\release\xm-cu-agent.exe" }),
+  @("$w\src", { npx.cmd tsc -p tsconfig.electron.json }),
+  @("$w\src", { npx.cmd vitest run electron/desktop-control/agent-program.test.ts --testTimeout 20000 })
+)
+$bad = $null
+foreach ($step in $steps) {
+  Set-Location $step[0]
+  $global:LASTEXITCODE = 1
+  & $step[1]
+  if ($LASTEXITCODE -ne 0) { $bad = "$($step[1])".Trim(); break }
+}
+if ($bad) { "停：$bad 没过" } else { '这一步全过了' }
 ```
 
-**第 6 步，建一个普通账号。** 助手用它来跑，密码是当场随机的，不显示也不存。重启过、换过窗口的，这一步再贴一遍就行。
+**第 6 步，建一个普通账号。** 助手用它来跑，密码是当场随机的，不显示也不存。重启过、换过窗口的，先贴第 1 步，再把这一步贴一遍。
 
 ```powershell
 $name = 'xm-trial'
@@ -301,10 +319,12 @@ Set-Content "$w\run.cmd" -Encoding Ascii -Value @(
 )
 ```
 
-**第 7 步【要人】，真的跑。** 会真的动鼠标键盘。先关掉所有记事本，把这个 PowerShell 窗口挪到屏幕边上。贴下去以后会弹出一个黑窗口和一个记事本，打印的字也会一行行出现在这里，出现 `exit` 就是跑完了。
+**第 7 步【要人】，真的跑。** 会真的动鼠标键盘。先关掉所有记事本，把这个 PowerShell 窗口挪到屏幕边上。重来一遍的，这一步会先关掉上一次留下的黑窗口和记事本（`xm-trial` 这个账号开的都关），还看得见的自己关掉，两个一起跑会互相抢鼠标。贴下去以后会弹出一个黑窗口和一个记事本，打印的字也会一行行出现在这里，出现 `exit` 就是跑完了。
 
 ```powershell
 $log = "$w\out\result.txt"
+Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -eq "$env:COMPUTERNAME\$name" | Stop-Process -Force
+Start-Sleep 1
 Remove-Item $log, "$w\out\notepad.png" -ErrorAction SilentlyContinue
 $who = New-Object System.Management.Automation.PSCredential "$env:COMPUTERNAME\$name", $secret
 Start-Process "$env:SystemRoot\System32\cmd.exe" "/c $w\run.cmd" -WorkingDirectory $w -Credential $who -LoadUserProfile
@@ -326,7 +346,7 @@ do {
 | `>>> 现在动一下鼠标` | 动一下 |
 | `>>> 现在按一下 Esc` | 按一下 Esc |
 
-没有人的时候不用改什么：每次等 30 秒没看到有人动，这一样自己记“没试”，接着往下，不算不对，最后写着几样没试。**动过手却写着没试的，就是不对，要写明。** 这四样都没试过，不能算真机试过了。
+没有人的时候不用改什么：每次等 30 秒没看到有人动，这一样自己记“没试”，接着往下，不算不对，最后写着几样没试。等的时候助手自己没了的，算不对；没看到有人晃鼠标、却有几下没点成的，也算不对。**动过手却写着没试的，就是不对，要写明。** 这四样都没试过，不能算真机试过了。
 
 打印“没到最前面”的，把第 7 步再贴一遍，记事本一出来就点一下它的标题栏。一分钟一个字都没有的，按 Ctrl+C，把弹出来的黑窗口里写的贴回来。
 
@@ -360,16 +380,24 @@ Set-Content "$w\out\report.txt" $report -Encoding UTF8
 $report
 ```
 
-**第 10 步【要人】，换个样子再跑。** 每换一次，从第 7 步到第 9 步再来一遍（重新登录过的，先贴第 1 步和第 6 步）。
+**第 10 步【要人】，换个样子再跑。** 每换一次，从第 7 步到第 9 步再来一遍（重新登录过、换过窗口的，先贴第 1 步和第 6 步）。
 
 - 设置里把屏幕缩放改成 150%，注销再登录。
 - 有第二个显示器的，把主显示器换到另一边。
 - 设置里把鼠标左右键对调。
 
-**最后收尾。** 机器马上就删的可以不做。
+**最后收尾。** 机器马上就删的可以不做。先把第 9 步的结果留好：这一步把那个账号、它的用户文件夹和 `C:\xm-trial` 一起删掉，删了找不回来。最后说“删干净了”才算完；说还剩哪个的，重启一次，再贴一遍。
 
 ```powershell
-Remove-LocalUser 'xm-trial'
+Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -eq "$env:COMPUTERNAME\xm-trial" | Stop-Process -Force
+Start-Sleep 2
+Set-Location 'C:\'
+$folders = { Get-CimInstance Win32_UserProfile | Where-Object LocalPath -match '\\xm-trial(\.[^\\]+)?$' }
+& $folders | Remove-CimInstance
+Remove-LocalUser 'xm-trial' -ErrorAction SilentlyContinue
+Remove-Item 'C:\xm-trial' -Recurse -Force -ErrorAction SilentlyContinue
+$left = @(& $folders | ForEach-Object LocalPath) + @('C:\xm-trial' | Where-Object { Test-Path $_ })
+if ($left) { "还剩：$($left -join '，')" } else { '删干净了' }
 ```
 
 ### 要写下来的
@@ -387,6 +415,9 @@ Remove-LocalUser 'xm-trial'
 - **密码框会不会漏报**：窗口里有一块卡住不回话、旁边有密码框，应该停住；要是说“没有密码框”就是不对。
 - **出错以后留不留内存**：在测试机上打开系统自带的“程序崩溃时存一份”，跑完整个脚本，看那个文件夹里有没有 `xm-cu-agent` 的。
 - **滚轮**：在数字框、下拉框、滑块上面滚，数值都不变；放下来的那一列能往下翻。
+- **老的表格**：有的把格子也报成“一行”。照 AI 的说法点整行，看是不是每次都被退回（“那个位置上是别的东西”）。每次都退的，记下是哪个软件，这种表格要另外放一条。
+- **Windows 11 的新记事本**：它是按账号装的，用 `xm-trial` 这个账号起不起得来。起不来的，第 7 步会说“没有等到自己开的那个记事本”：不算助手不对，照实记下来，换一台 Windows Server 2022 或者 Windows 10 再试。
+- **空白处**：照图点一下软件的空白处，操作条要问“认不出要点的是什么”，不能说出窗口标题。软件里面又套着一个个小窗口的（老的进销存常见），点小窗口的空白处，记下问的是什么。
 
 记事本以外的（进销存、Excel、微信、老的没跟着缩放的软件）等上面全对了再试，每一个都用新建的空文件或测试账号，不碰真的数据。
 
