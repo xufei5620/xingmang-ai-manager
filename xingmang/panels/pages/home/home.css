@@ -86,7 +86,7 @@
 .composer-attachments button { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; }
 .composer-attachments button:hover { background: var(--fill-2); }
 .composer-input { display: flex; align-items: flex-start; padding: 0 8px; }
-.composer-input textarea { flex: 1; height: 78px; resize: none; font-size: 16px; line-height: 1.6; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.composer-input textarea { flex: 1; height: 78px; resize: none; font-size: 16px; line-height: 1.6; }
 .composer-toolbar { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .composer-add { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none; color: var(--ink-3); transition: .16s; }
 .composer-add:is(:hover, [aria-expanded='true']) { background: var(--fill-2); }
@@ -129,7 +129,7 @@
 .composer-teamwork { display: flex; align-items: center; justify-content: space-between; height: 46px; margin: 5px 4px 0; padding: 0 8px 0 9px; border-top: 1px solid var(--line); font-size: 14px; }
 .xm-menu-row.composer-menu-back { height: 38px; font-weight: 600; padding-left: 6px; }
 .composer-menu-back + .xm-menu-rule { margin: 4px 6px; }
-.composer-skills { max-height: 236px; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.composer-skills { max-height: 236px; overflow: hidden auto; }
 .composer-context > p { color: var(--ink-2); font-size: 14px; margin: 4px 0 14px; }
 .composer-voice-cancel { display: flex; justify-content: flex-end; margin: -3px -8px -4px 0; }
 .composer-menu-option { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 10px 0 12px; font-weight: 500; }
@@ -177,5 +177,5 @@
 .background-city-search label { flex: 1; display: flex; align-items: center; height: 36px; border-radius: 11px; background: var(--fill); padding: 0 11px; gap: 9px; color: var(--ink-3); }
 .background-city-search label:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
 .background-city-search input { flex: 1; color: var(--ink); }
-.background-cities { height: 318px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.background-cities { height: 318px; overflow-y: auto; }
 .background-no-city { color: var(--ink-3); font-size: 14px; padding: 18px 12px; }

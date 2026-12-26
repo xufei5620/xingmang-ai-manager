@@ -1,13 +1,19 @@
-/* 弹窗：变暗的整窗 + 一块卡片。窗口再矮也留得出上下边，放不下时卡片里面自己滚 */
+/* 弹窗：变暗的整窗 + 一块卡片。窗口再矮也留得出上下边，放不下时卡片里面自己滚，下面那排按钮一直看得见 */
 .xm-dialog-layer { position: absolute; inset: 0; z-index: 45; display: flex; flex-direction: column; align-items: center; pointer-events: auto; }
 .xm-dialog-scrim { position: absolute; inset: 0; background: #16294a5c; backdrop-filter: blur(9px); animation: xm-fade .18s; }
 .xm-dialog-layer > :not(.xm-dialog-scrim, .xm-dialog-nested) { position: relative; flex: 0 1 auto; min-height: 0; margin-bottom: 24px; outline: 0; animation: xm-rise .18s ease-out; }
 .xm-dialog-layer[style*='center'] > :not(.xm-dialog-scrim, .xm-dialog-nested) { margin-block: 24px; }
 .xm-dialog-nested { position: absolute; inset: 0; pointer-events: none; }
 .xm-dialog-nested > * { pointer-events: auto; }
-.xm-dialog { background: var(--card); border-radius: 26px; box-shadow: 0 0 0 1px var(--line), 0 40px 100px #0c1a3366; overflow: hidden auto; scrollbar-width: thin; }
+.xm-dialog { background: var(--card); border-radius: 26px; box-shadow: 0 0 0 1px var(--line), 0 40px 100px #0c1a3366; overflow: hidden auto; }
+/* 滚动条让开圆角 */
+.xm-dialog::-webkit-scrollbar-track { margin: 22px 0; }
 .xm-dialog h2 { font-size: 20px; }
 .xm-dialog-actions { display: flex; gap: 8px; margin-top: 24px; }
+.xm-dialog { container-type: scroll-state; }
+@container scroll-state(scrollable: bottom) {
+  .xm-dialog-actions { position: sticky; bottom: 16px; z-index: 1; background: var(--card); box-shadow: 0 0 0 16px var(--card); }
+}
 .xm-dialog-actions > .xm-button { flex: 1; height: 40px; }
 .xm-link { color: var(--blue); font-size: 14px; font-weight: 500; border-radius: 6px; }
 .xm-link:hover { text-decoration: underline; text-underline-offset: 4px; }
@@ -88,7 +94,7 @@
 .xm-search > * { background: var(--card); border-radius: 15px; box-shadow: 0 0 0 1px var(--line); }
 .xm-search-input { display: flex; align-items: center; height: 54px; flex: none; padding: 0 16px; gap: 12px; color: var(--ink-3); }
 .xm-search-input input { flex: 1; min-width: 0; font-size: 16px; color: var(--ink); }
-.xm-search-results { margin-top: 7px; padding: 6px; overflow: hidden auto; scrollbar-width: thin; }
+.xm-search-results { margin-top: 7px; padding: 6px; overflow: hidden auto; }
 .xm-search-results .xm-menu-row { height: 42px; font-size: 15px; flex: none; }
 .xm-search-results .xm-menu-row.highlighted { background: var(--fill); }
 .xm-search-empty { display: flex; flex-direction: column; align-items: center; padding: 26px 0 22px; gap: 4px; }

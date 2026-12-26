@@ -2,6 +2,7 @@ import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
 import { OverlayRootContext } from './Popover'
+import { useTopLayerKeys } from './use-top-layer-keys'
 
 interface DialogProps {
   label: string
@@ -29,6 +30,7 @@ function silenceBackground(root: HTMLElement): () => void {
 
 export function Dialog({ label, width, topPercent, className, bare, closeOnScrim, onClose, children }: DialogProps) {
   const overlayRoot = useContext(OverlayRootContext)
+  const layer = useRef<HTMLDivElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   /** 从弹窗里再打开的弹窗和菜单画在这一层里：一定盖得住这个弹窗，也只让这个弹窗点不到。 */
   const [nestedRoot, setNestedRoot] = useState<HTMLElement | null>(null)
@@ -45,6 +47,8 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
     }
   }, [overlayRoot])
 
+  useTopLayerKeys(layer, overlayRoot !== null, () => onClose?.())
+
   function closeOnEscape(event: KeyboardEvent<HTMLDivElement>) {
     // 正在用输入法打字时，Esc 是取消拼音，不是关弹窗。
     if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
@@ -56,8 +60,9 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
   if (!overlayRoot) return null
   const style: CSSProperties = topPercent === undefined ? { justifyContent: 'center' } : { paddingTop: `${topPercent}cqb` }
   return createPortal(
-    <div className="xm-dialog-layer" style={style} onKeyDown={closeOnEscape}>
-      <div className="xm-dialog-scrim" onClick={closeOnScrim ? onClose : undefined} />
+    <div ref={layer} className="xm-dialog-layer" style={style} onKeyDown={closeOnEscape}>
+      {/* 点空白处不把焦点带走，正在填的输入框接着能打字。 */}
+      <div className="xm-dialog-scrim" onMouseDown={(event) => event.preventDefault()} onClick={closeOnScrim ? onClose : undefined} />
       <div ref={panel} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={classNames(!bare && 'xm-dialog', className)} style={{ width: `min(${width}px, 100% - 48px)` }}>
         <OverlayRootContext.Provider value={nestedRoot}>{children}</OverlayRootContext.Provider>
       </div>

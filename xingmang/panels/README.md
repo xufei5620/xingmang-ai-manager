@@ -51,6 +51,9 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 - 返回按钮写着回到哪里，由外面传进来（`BackTarget`），页面不自己猜。左侧栏里直接能到的页面不放返回按钮。
 - 菜单用 `Popover`，弹窗用 `Dialog`，提示条用 `useToast`。它们已经管好焦点、Esc、点空白处关闭和盖住窗口按钮的问题，别自己再写一套。
 - 要客户做决定的弹窗不写 `closeOnScrim`；不能关的不给 `onClose`。
+- 里面有一块自己滚动的，只写 `overflow: hidden auto`，滚动条的样子在 `styles/base.css` 里统一画。不要写 `scrollbar-width: thin` 和 `scrollbar-color`：写了公用的那几条就不算数，Windows 上会变回带箭头的系统滚动条。弹窗下面那排按钮用 `.xm-dialog-actions`，内容长的时候会一直停在底部。
+- 编号、代码、命令这类等宽字用 `var(--font-mono)`，或者直接写 `<code>`、`<pre>`，不要自己写字体名。
+- 余额、用量、到账、返利、套餐额度是账号里的钱，按美元写 `$`；付出去的钱（下单、订单、发票）按付款时的货币写，多数是 `¥`。
 - 每个只有图标的按钮都要有 `label`。
 - **没开放的入口不显示，不画成灰的，也不留着点了没反应。** 哪些开放由接主程序的那一层定一份名单（`app/features.ts` 的 `OpenFeatures`），同一份传给左侧栏、账号菜单、搜索和首页；名单里没写的一律当作没开放。新加一个会打开别处的入口，先在 `featureIds` 里给它一个编号，再用 `openFeatures.has(…)` 包住。
 - 名单只管入口，不管数据。功能没开放时，传进来的数据也要是关着的（例如 `teamworkEnabled` 传 `false`、`desktopControl` 传 `off`）；已经选上的技能、正在听写照样显示，因为界面显示的就是会发出去的。

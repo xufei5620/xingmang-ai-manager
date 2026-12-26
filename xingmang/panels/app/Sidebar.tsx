@@ -1,4 +1,4 @@
-import type { RefObject } from 'react'
+import { useLayoutEffect, useRef, type RefObject } from 'react'
 import symbolDark from '../assets/brand/symbol-dark.svg'
 import symbolStandard from '../assets/brand/symbol-standard.svg'
 import wordmarkNavy from '../assets/brand/wordmark-navy.svg'
@@ -48,6 +48,11 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const apps = props.apps.filter(({ id }) => isPageOpen(id, openFeatures))
   const tooltip = useSidebarTooltip(collapsed)
   const dark = theme === 'dark'
+  // 窗口矮的时候入口要滚着看，打开的那一个先滚出来。
+  const scroller = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    scroller.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' })
+  }, [activeId, collapsed])
   const balance = formatBalance(account.balance)
   const balanceLow = account.balance !== null && account.balanceLow
   const countOf = (id: SidebarPageId) => props.counts?.[id] ?? 0
@@ -64,7 +69,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
         <span className="xm-spacer" />
         <IconButton icon="search" label="搜索" title={`搜索 ${props.searchShortcut ?? 'Ctrl K'}`} onClick={props.onSearch} />
       </div>
-      <div className="xm-sidebar-scroll">
+      <div ref={scroller} className="xm-sidebar-scroll">
         <nav aria-label="页面">
           {entries.map((entry) => (
             <button

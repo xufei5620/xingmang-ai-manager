@@ -329,7 +329,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
             openFeatures={openFeatures}
             account={account}
             showBalance={narrow}
-            rewardLabel="可用返利 ¥12.00"
+            rewardLabel="可用返利 $12.00"
             updateLabel="1.0.1 可更新"
             themeChoice={themeChoice}
             onThemeChange={setThemeChoice}

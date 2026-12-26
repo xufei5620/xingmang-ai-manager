@@ -2,6 +2,7 @@ import { useContext, useLayoutEffect, useRef, useState, createContext, type Keyb
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
 import { placePopover, type PopoverPlacement } from './popover-placement'
+import { listFocusable, useTopLayerKeys } from './use-top-layer-keys'
 
 /**
  * 弹出层都画在这个元素里，盖得住主面板，又收在 .xm-app 的样式范围内。
@@ -23,7 +24,6 @@ interface PopoverProps {
 }
 
 const sidebarPositions = { expanded: { left: 12, bottom: 66 }, collapsed: { left: 76, bottom: 14 } } as const
-const focusableSelector = 'button:not([disabled]), input, [tabindex="0"]'
 
 export function Popover({ anchor, boundary, width, label, compact, fromSidebar, onClose, children }: PopoverProps) {
   const overlayRoot = useContext(OverlayRootContext)
@@ -73,6 +73,8 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
     return () => trigger?.focus({ preventScroll: true })
   }, [anchor, overlayRoot])
 
+  useTopLayerKeys(panel, overlayRoot !== null, onClose)
+
   function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
     // 正在用输入法选字时，方向键和 Esc 归输入法。
     if (event.nativeEvent.isComposing) return
@@ -81,13 +83,13 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
       onClose()
       return
     }
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-    const items = [...(panel.current?.querySelectorAll<HTMLElement>(focusableSelector) ?? [])]
-    if (!items.length) return
+    const forward = event.key === 'ArrowDown' || (event.key === 'Tab' && !event.shiftKey)
+    if (!forward && event.key !== 'ArrowUp' && event.key !== 'Tab') return
+    // Tab 也只在菜单里转：菜单盖着的后面那些还能接到焦点，走出去就看不见自己在哪了。
     event.preventDefault()
+    const items = listFocusable(panel.current)
     const current = items.indexOf(document.activeElement as HTMLElement)
-    const step = event.key === 'ArrowDown' ? 1 : -1
-    items[current < 0 ? (step > 0 ? 0 : items.length - 1) : (current + step + items.length) % items.length]?.focus()
+    items[current < 0 ? (forward ? 0 : items.length - 1) : (current + (forward ? 1 : -1) + items.length) % items.length]?.focus()
   }
 
   if (!overlayRoot) return null

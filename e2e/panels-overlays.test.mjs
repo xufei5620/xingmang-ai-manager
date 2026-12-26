@@ -109,3 +109,47 @@ test('Escape that cancels Chinese input does not close the dialog around it', as
   await page.keyboard.press('Escape')
   await dialog.waitFor({ state: 'detached' })
 })
+
+// 点过的按钮自己消失了，或者点了弹窗外的空白，焦点就落在页面上。
+check('a dialog that lost the focus still closes with Escape and takes Tab back inside', async () => {
+  await open('状况4_登录过期')
+  const dialog = page.getByRole('dialog')
+  await dialog.locator('input').last().focus()
+  await page.mouse.click(700, 880)
+  assert.equal(await dialog.locator('input').last().evaluate((input) => input === document.activeElement), true)
+  await open('首页7_新建对话')
+  await dialog.waitFor()
+  await page.evaluate(() => document.activeElement.blur())
+  await page.keyboard.press('Tab')
+  assert.equal(await focusIsInside(dialog), true)
+  await page.evaluate(() => document.activeElement.blur())
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'detached' })
+})
+
+check('Tab stays inside an open menu, and a menu that lost the focus still closes with Escape', async () => {
+  await open('首页')
+  await page.getByRole('button', { name: '添加内容' }).click()
+  const menu = page.getByRole('menu', { name: '添加内容' })
+  for (const key of ['Shift+Tab', ...Array(12).fill('Tab')]) {
+    await page.keyboard.press(key)
+    assert.equal(await focusIsInside(menu), true)
+  }
+  await page.evaluate(() => document.activeElement.blur())
+  await page.keyboard.press('Escape')
+  await menu.waitFor({ state: 'detached' })
+})
+
+check('every sidebar entry fits on a 1366×768 laptop, and the open one is scrolled into view on a lower window', async () => {
+  await page.setViewportSize({ width: 1366, height: 720 })
+  await open('首页')
+  assert.equal(await page.locator('.xm-sidebar-scroll').evaluate((area) => area.scrollHeight - area.clientHeight), 0)
+  await page.setViewportSize({ width: 1366, height: 560 })
+  const last = page.locator('.xm-sidebar-scroll .xm-nav-item').last()
+  await last.evaluate((entry) => entry.click())
+  await page.waitForFunction(() => {
+    const area = document.querySelector('.xm-sidebar-scroll').getBoundingClientRect()
+    const entry = document.querySelector('.xm-sidebar-scroll [aria-current]').getBoundingClientRect()
+    return entry.top >= area.top && entry.bottom <= area.bottom
+  }, undefined, { timeout: 2000 })
+})
