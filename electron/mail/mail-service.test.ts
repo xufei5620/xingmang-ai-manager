@@ -222,6 +222,56 @@ describe('updating again', () => {
     expect(await bench.accept()).toMatchObject({ status: 'ready', receivedCount: 2, failedMailboxIds: [netease] })
   })
 
+  it('reads what came while one mailbox was down, once it is back', async () => {
+    const bench = await createConnected()
+    await bench.connect('netease')
+    await bench.accept()
+    await bench.advance(3 * HOUR)
+    bench.servers.netease.options.mails = [mailFrom(1, bench.clock, { subject: '断线时的信' })]
+    bench.servers.netease.options.greeting = '* BYE'
+    // 连着两天都没连上，QQ 那边照常。
+    await bench.advance(2 * DAY)
+    expect(await bench.latest()).toMatchObject({ date: '2026-12-25', status: 'ready', failedMailboxIds: [expect.any(String)] })
+    bench.servers.netease.options.greeting = '* OK'
+    await bench.advance(DAY)
+    const report = await bench.latest()
+    expect(report).toMatchObject({ date: '2026-12-26', failedMailboxIds: [] })
+    // QQ 那两封早就在第一天的汇报里了，不再列一遍。
+    expect(report.items.map(({ subject }) => subject)).toEqual(['断线时的信'])
+    await bench.advance(DAY)
+    expect((await bench.latest()).items).toEqual([])
+  })
+
+  it('goes on from the same place after the password was renewed', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    const { mailboxId } = unwrap(await bench.service.getState()).mailboxes[0]!
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    await bench.advance(3 * HOUR)
+    arrive(bench, 9)
+    await bench.advance(2 * DAY)
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    expect((await bench.runNow()).items.map(({ subject }) => subject)).toContain('茶杯 9')
+  })
+
+  it('keeps what a slow mailbox sent within a minute', async () => {
+    const bench = await createConnected(3)
+    let texts = 0
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.includes('BODY.PEEK[1]')) return undefined
+      texts += 1
+      return texts === 2 ? 'silent' : undefined
+    }
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))
+    await bench.until(() => texts === 2)
+    await bench.advance(60_000)
+    expect(await bench.latest()).toMatchObject({ status: 'ready', receivedCount: 1, skippedCount: 2, failedMailboxIds: [] })
+    // 再点一次接着收剩下的，收过的不重来、不重发。
+    expect(await bench.runNow()).toMatchObject({ receivedCount: 3, skippedCount: 0 })
+    expect(bench.model.calls.map(({ mails }) => mails.length)).toEqual([1, 2])
+  })
+
   it('says the mailbox failed instead of "no new mail"', async () => {
     const bench = await createConnected()
     bench.servers.qq.options.greeting = '* BYE'

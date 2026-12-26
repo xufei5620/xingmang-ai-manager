@@ -9,7 +9,10 @@ import { mailLoginNames, mailProviders, resolveMailHost } from './providers'
 /** 每个邮箱一次最多读这么多封新信，再多的记个数。 */
 export const MAX_NEW_MAILS = 50
 const MAX_RUN_BYTES = 48 * 1024 * 1024
+/** 标题一次要这么多封，跟着就下载正文。一口气全要的话，网络慢时时间全花在标题上。 */
+const HEADER_BATCH = 10
 const DAY_MS = 86_400_000
+const MAX_MISSED_DAYS = 7
 const HOUR_MS = 3_600_000
 
 export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential'>
@@ -34,11 +37,21 @@ export function createMailId(mailboxId: string, uidValidity: string, uid: number
   return createHash('sha256').update(`${mailboxId}\n${uidValidity}\n${uid}`).digest('hex').slice(0, 32)
 }
 
-/** 平时看最近 24 小时。上一次收信稍早了一点的，从那时接着看，免得两次之间漏掉几分钟；停了好几天的不往回补。 */
-export function resolveWindowStart(now: Date, receivedUntil: string | null): Date {
+/**
+ * 平时看最近 24 小时。上一次收信稍早了一点的，从那时接着看，免得两次之间漏掉几分钟；软件停了好几天的不往回补。
+ * 整理过、只是这个邮箱没连上的，从没收到的那时接着看，不然中间那段的信哪一天的汇报里都没有。
+ */
+export function resolveWindowStart(now: Date, { receivedUntil, missedSince }: Pick<StoredMailbox, 'receivedUntil' | 'missedSince'>): Date {
   const usual = now.getTime() - DAY_MS
   const previous = receivedUntil === null ? Number.NaN : Date.parse(receivedUntil)
-  return new Date(previous < usual && previous >= usual - 3 * HOUR_MS ? previous : usual)
+  const start = previous < usual && previous >= usual - 3 * HOUR_MS ? previous : usual
+  return new Date(missedSince === undefined ? start : Math.min(start, Math.max(Date.parse(missedSince), now.getTime() - MAX_MISSED_DAYS * DAY_MS)))
+}
+
+/** 这次没连上：记下从什么时候起的信还没收到。以前收到过的那段不算，连着几天没连上的以第一次为准。 */
+export function resolveMissedSince(now: Date, mailbox: Pick<StoredMailbox, 'receivedUntil' | 'missedSince'>): string {
+  const start = resolveWindowStart(now, mailbox).toISOString()
+  return mailbox.missedSince ?? (mailbox.receivedUntil !== null && mailbox.receivedUntil > start ? mailbox.receivedUntil : start)
 }
 
 /** 解码、去掉网页标签以后的全文，还没过滤，也没裁。只在内存里过一下，不写盘、不进日志。 */
@@ -63,6 +76,8 @@ export interface CollectMailboxOptions extends MailConnection {
   readonly since: Date
   readonly isKnown: (mailId: string) => boolean
   readonly onMail: (mail: ReceivedMail) => void
+  /** 时间用完了：已经下载好的留着，剩下的算到 `skipped`。一封都没下载好的算没连上。 */
+  readonly timeUp?: AbortSignal
 }
 
 async function readText(session: ReadOnlyMailSession, { uid, parts }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean }> {
@@ -77,8 +92,8 @@ async function readText(session: ReadOnlyMailSession, { uid, parts }: MailHeader
 }
 
 export async function collectMailbox(options: CollectMailboxOptions): Promise<MailboxCollection> {
-  const { mailbox, since, isKnown, onMail } = options
-  const session = await openMailbox(mailbox, options)
+  const { mailbox, since, isKnown, onMail, signal, timeUp } = options
+  const session = await openMailbox(mailbox, { ...options, signal: timeUp ? AbortSignal.any([signal, timeUp]) : signal })
   try {
     // SINCE 只看日期，还是服务器那边的日期，先多要一天，再按收到的时间细分。
     const uids = await session.searchSince(new Date(since.getTime() - DAY_MS))
@@ -92,13 +107,22 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
       else fresh.push(uid)
     }
     const wanted = fresh.slice(0, MAX_NEW_MAILS)
-    for (const header of wanted.length > 0 ? await session.fetchHeaders(wanted) : []) {
-      const receivedAt = dates.get(header.uid)
-      if (!receivedAt) continue
-      const { sender, subject } = parseMailHeader(header.header)
-      const title = maskLinks(subject)
-      const { text, linkCount, truncated } = await readText(session, header)
-      onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated, linkCount: linkCount + title.count })
+    let downloaded = 0
+    try {
+      for (let start = 0; start < wanted.length; start += HEADER_BATCH) {
+        for (const header of await session.fetchHeaders(wanted.slice(start, start + HEADER_BATCH))) {
+          const receivedAt = dates.get(header.uid)
+          if (!receivedAt) continue
+          const { sender, subject } = parseMailHeader(header.header)
+          const title = maskLinks(subject)
+          const { text, linkCount, truncated } = await readText(session, header)
+          onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated, linkCount: linkCount + title.count })
+          downloaded += 1
+        }
+      }
+    } catch (error) {
+      if (downloaded === 0 || !timeUp?.aborted || signal.aborted) throw error
+      return { knownIds, skipped: fresh.length - downloaded }
     }
     return { knownIds, skipped: fresh.length - wanted.length }
   } finally {

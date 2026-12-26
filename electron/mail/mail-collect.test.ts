@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { collectFrequentSenders, collectMailbox, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
+import { collectFrequentSenders, collectMailbox, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, resolveMissedSince, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
 import type { MailRuleSettings } from './mail-rules'
 import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
 
@@ -51,6 +51,41 @@ describe('collectMailbox', () => {
     expect(received[0]!.linkCount).toBe(2)
   })
 
+  it('keeps what it has when the time is up, and counts the rest', async () => {
+    for (const { texts, expected } of [{ texts: 0, expected: null }, { texts: 12, expected: 12 }]) {
+      const timeUp = new AbortController()
+      let downloaded = 0
+      const server = createFakeMailbox({
+        mails: Array.from({ length: 60 }, (_value, index) => mail(index + 1, 60 - index)), credential: 'code-123456',
+        answer(command, parameters) {
+          if (command !== 'UID FETCH' || !parameters.includes('BODY.PEEK[1]')) return undefined
+          downloaded += 1
+          if (downloaded <= texts) return undefined
+          timeUp.abort()
+          return 'silent'
+        },
+      })
+      const received: ReceivedMail[] = []
+      const work = collectMailbox({ mailbox, since, isKnown: () => false, onMail: (item) => received.push(item), signal: new AbortController().signal, timeUp: timeUp.signal, openSocket: server.openSocket })
+      if (expected === null) await expect(work).rejects.toMatchObject({ failure: 'unreachable' })
+      else expect(await work).toEqual({ knownIds: [], skipped: 60 - expected })
+      expect(received.map(({ mailId }) => mailId)).toEqual(Array.from({ length: texts }, (_value, index) => createMailId('mailbox-1', '7', 60 - index)))
+    }
+  })
+
+  it('keeps nothing when it was stopped for another reason', async () => {
+    const controller = new AbortController()
+    const server = createFakeMailbox({
+      mails: [mail(1, 9), mail(2, 5)], credential: 'code-123456',
+      answer(command, parameters) {
+        if (command !== 'UID FETCH' || !parameters.startsWith('1 (') || !parameters.includes('BODY.PEEK[1]')) return undefined
+        controller.abort()
+        return 'silent'
+      },
+    })
+    await expect(collectMailbox({ mailbox, since, isKnown: () => false, onMail: () => undefined, signal: controller.signal, timeUp: new AbortController().signal, openSocket: server.openSocket })).rejects.toMatchObject({ failure: 'unreachable' })
+  })
+
   it('refuses an address that does not belong to the provider', async () => {
     const server = createFakeMailbox({ mails: [], credential: 'x' })
     expect(() => openMailbox({ ...mailbox, address: 'lin@evil.test' }, { signal: new AbortController().signal, openSocket: server.openSocket })).toThrow()
@@ -60,10 +95,25 @@ describe('collectMailbox', () => {
 
 describe('resolveWindowStart', () => {
   it('closes a small gap but does not go back days', () => {
-    expect(resolveWindowStart(now, null)).toEqual(since)
-    expect(resolveWindowStart(now, '2026-12-25T07:50:00Z')).toEqual(new Date('2026-12-25T07:50:00Z'))
-    expect(resolveWindowStart(now, '2026-12-20T07:50:00Z')).toEqual(since)
-    expect(resolveWindowStart(now, '2026-12-26T07:50:00Z')).toEqual(since)
+    const startAfter = (receivedUntil: string | null) => resolveWindowStart(now, { receivedUntil })
+    expect(startAfter(null)).toEqual(since)
+    expect(startAfter('2026-12-25T07:50:00Z')).toEqual(new Date('2026-12-25T07:50:00Z'))
+    expect(startAfter('2026-12-20T07:50:00Z')).toEqual(since)
+    expect(startAfter('2026-12-26T07:50:00Z')).toEqual(since)
+  })
+
+  it('goes back to where a mailbox that was down had stopped, a week at most', () => {
+    const received = '2026-12-24T08:00:00.000Z'
+    // 早上收过、下午没连上：收过的那段不算漏掉的。
+    expect(resolveMissedSince(now, { receivedUntil: '2026-12-26T07:00:00.000Z' })).toBe('2026-12-26T07:00:00.000Z')
+    expect(resolveMissedSince(now, { receivedUntil: null })).toBe('2026-12-25T08:00:00.000Z')
+    expect(resolveMissedSince(now, { receivedUntil: '2026-12-25T07:50:00.000Z' })).toBe('2026-12-25T07:50:00.000Z')
+    // 软件停了很多天的照旧不补。
+    expect(resolveMissedSince(now, { receivedUntil: '2026-12-01T08:00:00.000Z' })).toBe('2026-12-25T08:00:00.000Z')
+    expect(resolveMissedSince(now, { receivedUntil: received, missedSince: received })).toBe(received)
+    expect(resolveWindowStart(now, { receivedUntil: received, missedSince: received })).toEqual(new Date(received))
+    expect(resolveWindowStart(now, { receivedUntil: null, missedSince: '2026-12-26T07:00:00.000Z' })).toEqual(since)
+    expect(resolveWindowStart(now, { receivedUntil: null, missedSince: '2026-12-01T07:00:00.000Z' })).toEqual(new Date('2026-12-19T08:00:00.000Z'))
   })
 })
 

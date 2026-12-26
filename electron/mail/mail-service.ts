@@ -10,7 +10,7 @@ import {
 } from '../ui-bridge/core/mail-contract'
 import { MailConnectionError, type OpenMailSocket } from './imap-session'
 import { buildDigestMessages, buildDraftMessages, buildTranslationMessages, readDigestAnswer, readDraftAnswer, readModelFailure, readTranslationAnswer, type MailModelClient, type MailModelFailure } from './mail-ai'
-import { collectFrequentSenders, collectMailbox, createRunBudget, openMailbox, resolveWindowStart, screenMail } from './mail-collect'
+import { collectFrequentSenders, collectMailbox, createRunBudget, openMailbox, resolveMissedSince, resolveWindowStart, screenMail } from './mail-collect'
 import { formatDay, localDay, parseDayText } from './mail-dates'
 import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, type StoredFilteredMail, type StoredMail, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport, type StoredSender } from './mail-records'
 import { buildMailBody, buildReportSummary, buildReportView, canRemind, isSuspicious, resolveRerun, sortReports } from './mail-report'
@@ -539,10 +539,12 @@ export function createMailService(options: MailServiceOptions): MailService {
     const received: (StoredMail | StoredFilteredMail)[] = []
     const rules = buildRules(session)
     const important = new Set(session.profile.importantSenders)
+    const limit = new AbortController()
+    const cancelLimit = options.setTimer(() => { limit.abort() }, CONNECT_TIMEOUT_MS)
     try {
       const { knownIds, skipped } = await collectMailbox({
-        mailbox, since: resolveWindowStart(started, mailbox.receivedUntil), isKnown, budget,
-        signal: combineSignals(session, [mailboxId], [run.controller.signal, AbortSignal.timeout(CONNECT_TIMEOUT_MS)]),
+        mailbox, since: resolveWindowStart(started, mailbox), isKnown, budget,
+        signal: combineSignals(session, [mailboxId], [run.controller.signal]), timeUp: limit.signal,
         onMail: (mail) => { received.push(screenMail(mailbox, mail, rules, (address) => important.has(address))) },
         ...(options.openSocket ? { openSocket: options.openSocket } : {}),
       })
@@ -550,6 +552,8 @@ export function createMailService(options: MailServiceOptions): MailService {
     } catch (error) {
       if (!(error instanceof MailConnectionError)) onError(error)
       return { mailboxId, failure: error instanceof MailConnectionError ? error.failure : 'unreachable', received: [], knownIds: [], skipped: 0 }
+    } finally {
+      cancelLimit()
     }
   }
 
@@ -608,10 +612,11 @@ export function createMailService(options: MailServiceOptions): MailService {
       mailboxes: session.profile.mailboxes.map((mailbox) => {
         const outcome = outcomes.find(({ mailboxId }) => mailboxId === mailbox.mailboxId)
         if (!outcome) return mailbox
-        if (outcome.failure !== null) return { ...mailbox, health: outcome.failure === 'credential' ? 'credential-invalid' as const : 'unreachable' as const }
+        if (outcome.failure !== null) return { ...mailbox, health: outcome.failure === 'credential' ? 'credential-invalid' as const : 'unreachable' as const, missedSince: resolveMissedSince(started, mailbox) }
         // 连接时数过最近 30 天的，第一次收到的这些已经在里面了。
         const isCounted = mailbox.receivedUntil === null && mailbox.senders.length > 0
-        return { ...mailbox, health: 'ok' as const, receivedUntil: started.toISOString(), senders: isCounted ? mailbox.senders : countSenders(mailbox.senders, outcome.received.filter((mail): mail is StoredMail => 'state' in mail)) }
+        const { missedSince: _missedSince, ...rest } = mailbox
+        return { ...rest, health: 'ok' as const, receivedUntil: started.toISOString(), senders: isCounted ? mailbox.senders : countSenders(mailbox.senders, outcome.received.filter((mail): mail is StoredMail => 'state' in mail)) }
       }),
     })
     return isReceived
@@ -913,7 +918,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       try {
         mailbox = await change(session, async () => {
           const existing = findExisting()
-          const next: StoredMailbox = { ...access, health: 'ok', receivedUntil: existing?.receivedUntil ?? null, senders: existing?.senders ?? [] }
+          const next: StoredMailbox = { ...existing, ...access, health: 'ok', receivedUntil: existing?.receivedUntil ?? null, senders: existing?.senders ?? [] }
           const { mailboxes } = session.profile
           await writeProfile(session, { ...session.profile, mailboxes: existing ? mailboxes.map((candidate) => candidate === existing ? next : candidate) : [...mailboxes, next] })
           session.mailboxControllers.get(next.mailboxId)?.abort()
