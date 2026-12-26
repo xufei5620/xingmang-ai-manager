@@ -2,6 +2,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { resolveCliCommand } from '../tool-installation'
+import { resolveHarnessDirectories } from '../harness-directories'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatAttachments, type NativeChatAttachmentHost } from './service-attachments'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
@@ -23,8 +24,8 @@ import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-ind
 import { createNativeChatQuestionLog, type NativeChatQuestionLog } from './service-question-log'
 import { createRooms, type ChatRoom, type NativeChatHistory } from './service-rooms'
 import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
-import { createNativeChatAccountModels, createNativeChatRuntimeFactory, type NativeChatRuntimeDependencies } from './service-runtime'
-import { checkFields, createChatScope, failure, reject, take, validId, type ChatResult } from './service-scope'
+import { createNativeChatAccountModels, createNativeChatRuntimeFactory, deepSeekAccount, type NativeChatRuntimeDependencies } from './service-runtime'
+import { checkFields, createChatScope, failure, reject, sameOwner, take, validId, type ChatResult } from './service-scope'
 import {
   createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
 } from './service-turns'
@@ -93,6 +94,16 @@ export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChat
 // Nobody can tidy up conversations they cannot see.
 const hiddenRecords = 1_000
 
+/** The customer's own folder of the DeepSeek tool, where its conversations are kept. */
+function deepSeekHome(userDataPath: string, lease: UiAccountLease, isCurrent: () => boolean): string | undefined {
+  try {
+    const { sessionsDirectory } = resolveHarnessDirectories({ userDataPath, isCurrent, ...deepSeekAccount(lease) })
+    return path.dirname(sessionsDirectory)
+  } catch {
+    return undefined
+  }
+}
+
 export function createNativeChatService(options: NativeChatServiceOptions): NativeChatService {
   const models = createNativeChatAccountModels(options)
   const root = resolveRelocatedPath(options.userDataPath)
@@ -106,9 +117,13 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
       userHome, isPackaged: options.isPackaged,
       env: options.hidden ? { ...process.env, CODEX_HOME: codexHome(lease) } : process.env,
       resolveCommand: () => resolveCliCommand('codex', process.env, options.windowsExecutionMode),
+      windowsExecutionMode: options.windowsExecutionMode,
     },
     claude: { userHome, env: process.env },
-    ...(options.deepSeekStateDirectory ? { deepseek: { userHome, stateDir: options.deepSeekStateDirectory } } : {}),
+    ...(options.deepSeekStateDirectory ? { deepseek: {
+      userHome, stateDir: options.deepSeekStateDirectory,
+      sharedHomeDir: deepSeekHome(options.userDataPath, lease, () => sameOwner(lease, options.currentLease())),
+    } } : {}),
     log: options.log,
   }).read(input)
   return createChatDomain({

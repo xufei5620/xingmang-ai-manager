@@ -70,6 +70,14 @@ function deepSeekCapabilities(catalogPath?: string): DeepSeekModelDefinition[] {
   })
 }
 
+/** Whose DeepSeek folders these are. Opening and reading back must agree. */
+export function deepSeekAccount(lease: UiAccountLease) {
+  return {
+    source: 'xingmang-account' as const,
+    owner: { realmId: lease.siteId === 'xm' ? 'xm-account' as const : 'api-account' as const, userId: String(lease.userId) },
+  }
+}
+
 export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependencies): NativeChatRuntimeFactory {
   let deepSeekModels: DeepSeekModelDefinition[] | undefined
   return ({ providerId, lease: owner, conversationId, isCurrent, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
@@ -230,8 +238,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
               return {
                 providerId: 'xingmang-deepseek', models,
                 harnessAccount: {
-                  userDataPath: deps.userDataPath, isCurrent: current, source: 'xingmang-account',
-                  owner: { realmId: lease.siteId === 'xm' ? 'xm-account' : 'api-account', userId: String(lease.userId) },
+                  userDataPath: deps.userDataPath, isCurrent: current, ...deepSeekAccount(lease),
                 },
               }
             },
