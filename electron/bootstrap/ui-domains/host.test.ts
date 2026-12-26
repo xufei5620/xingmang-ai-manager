@@ -5,7 +5,7 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { uiDomainListChannel } from '../../ui-bridge/domains/define'
 import { exampleDomain, exampleLease, type ExampleItem } from '../../ui-bridge/domains/example.test-support'
 import type { UiBridgeMainWindow, UiBridgeTargetFrame } from '../../ui-bridge/registrar'
-import { createExampleRuntime, type ExampleStore } from './example.test-support'
+import { createExampleRuntime, type ExampleOwner, type ExampleStore } from './example.test-support'
 import { createUiDomainsHost, type UiDomainsHost } from './host'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -32,11 +32,11 @@ function createFixture(overrides: {
 } = {}) {
   let lease: UiAccountLease | null = exampleLease()
   let switching = false
-  const written: Array<{ userId: number; title: string }> = []
+  const written: Array<ExampleOwner & { title: string }> = []
   const store: ExampleStore = {
-    read: async (userId) => written.filter((item) => item.userId === userId).map(({ title }) => ({ id: title, title })),
-    async add(userId, title) {
-      written.push({ userId, title })
+    read: async (owner) => written.filter((item) => item.siteId === owner.siteId && item.userId === owner.userId).map(({ title }) => ({ id: title, title })),
+    async add({ siteId, userId }, title) {
+      written.push({ siteId, userId, title })
       return { id: title, title }
     },
     ...overrides.store,
@@ -149,7 +149,7 @@ describe('1.0 UI domains host', () => {
     expect(fixture.written).toEqual([])
 
     expect(await fixture.call(addChannel, 2, { title: '新账号' })).toMatchObject({ ok: true })
-    expect(fixture.written).toEqual([{ userId: 8, title: '新账号' }])
+    expect(fixture.written).toEqual([{ siteId: 'xm', userId: 8, title: '新账号' }])
   })
 
   it('checks the sign-in after the restored session is ready, not when the click arrived', async () => {
@@ -328,7 +328,7 @@ describe('1.0 UI domains host', () => {
   it('answers a long job at once and stops it when the account changes', async () => {
     const first = deferred<ExampleItem>()
     const added: string[] = []
-    const fixture = createFixture({ store: { add: (_userId, title) => { added.push(title); return first.promise } } })
+    const fixture = createFixture({ store: { add: (_owner, title) => { added.push(title); return first.promise } } })
     expect(await fixture.call('xingmang-ui:example.startImport', 1, { titles: ['甲', '乙'] })).toEqual({ ok: true, data: { started: true } })
     expect(fixture.host.activeWork()).toEqual([{ label: '示例导入', count: 1, mayCost: true }])
     fixture.beginSwitch()
@@ -352,7 +352,7 @@ describe('1.0 UI domains host', () => {
     await fixture.host.quiesced()
     fixture.finishSwitch(next)
     const sent = vi.mocked(fixture.frame.send).mock.calls.filter(([, event]) => (event as { items: unknown[] }).items.length > 0)
-    expect(sent).toEqual(delivered ? [[eventChannel, { type: 'items-changed', sessionRevision: 2, items: [item] }]] : [])
+    expect(sent).toEqual(delivered ? [[eventChannel, { type: 'import-finished', sessionRevision: 2, items: [item] }]] : [])
   })
 
   it('reports only work that is really running', async () => {
