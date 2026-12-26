@@ -141,16 +141,19 @@ export async function planAdoption(input: {
   const deletions: Array<GroupChatDeletion & { before: string }> = []
   // 这一版自己也可能带着同样的名字，要写进去的位置都先占上。
   const takenNames = new Set([...version.keys()].map(foldName))
+  const baseNames = groupByFoldedName([...new Set([...base.keys(), ...Object.keys(ledger.written)])])
   const names = [...new Set([...base.keys(), ...version.keys(), ...Object.keys(ledger.written)])].sort()
   for (const name of names) {
     if (isVersionControlPath(name)) continue
     const file = version.get(name)
-    const baseDigest = base.get(name)?.sha256 ?? null
-    const written = lookup(ledger.written, name)
+    // 只改了大小写的，磁盘上还是原来那个文件，照原来的名字找它的来历。
+    const origin = file ? findRenamedFrom(targetRoot, name, baseNames, version) ?? name : name
+    const baseDigest = base.get(origin)?.sha256 ?? null
+    const written = lookup(ledger.written, name) ?? lookup(ledger.written, origin)
     // 这一版没动过、我们也没写过的，不管客户现在是什么样都不碰，不用去读。
     if ((file?.sha256 ?? null) === baseDigest && written === undefined) continue
     const { digest: target, modifiedAt } = await fingerprint(targetRoot, name)
-    const verdict = judgePath({ base: baseDigest, version: file?.sha256 ?? null, target, written, settled: lookup(ledger.settled, name) })
+    const verdict = judgePath({ base: baseDigest, version: file?.sha256 ?? null, target, written, settled: lookup(ledger.settled, name) ?? lookup(ledger.settled, origin) })
     if (verdict === 'write' && file) {
       writes.push({ path: name, file, before: target })
     } else if (verdict === 'conflict' && file) {
@@ -182,6 +185,17 @@ function isKeptUnderAnotherName(root: string, name: string, keptNames: ReadonlyM
   if (others.length === 0) return false
   const identity = readIdentity(resolveInside(root, name))
   return identity !== null && others.some((kept) => readIdentity(resolveInside(root, kept)) === identity)
+}
+
+/** 原来叫什么。名字本来就认得、这一版还留着原来那个、或者磁盘上不是同一个文件的，都不算改名。 */
+function findRenamedFrom(root: string, name: string, known: ReadonlyMap<string, readonly string[]>, version: FileIndex): string | null {
+  const others = known.get(foldName(name)) ?? []
+  if (others.includes(name)) return null
+  const candidates = others.filter((other) => !version.has(other))
+  if (candidates.length === 0) return null
+  const identity = readIdentity(resolveInside(root, name))
+  if (identity === null) return null
+  return candidates.find((other) => readIdentity(resolveInside(root, other)) === identity) ?? null
 }
 
 function groupByFoldedName(names: Iterable<string>): Map<string, string[]> {

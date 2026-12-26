@@ -45,6 +45,11 @@ export interface StoredAdoption {
   readonly version: number
 }
 
+/** 写到哪个文件夹跟这一笔一起先记下。写完断电的，下次打开照它补，不会又问一次放到哪里。以前记的没有。 */
+export interface StoredPendingAdoption extends StoredAdoption {
+  readonly folder?: { readonly folderId: string; readonly name: string }
+}
+
 export interface StoredGroup {
   readonly formatVersion: 1
   readonly groupId: string
@@ -61,7 +66,7 @@ export interface StoredGroup {
   /** 写入过的，最后一个是现在项目里的那一版。撤销一次去掉一个。 */
   adoptions: StoredAdoption[]
   /** 正在写入的。打开时还在，说明上次没写完。 */
-  pendingAdoption: StoredAdoption | null
+  pendingAdoption: StoredPendingAdoption | null
   ledger: AdoptionLedger
   /** 用过的发送编号和当时内容的摘要。重复到达的只算一次，重启以后还认得。 */
   requests: Array<{ readonly id: string; readonly digest: string }>
@@ -120,6 +125,12 @@ function isStoredAdoption(value: unknown): value is StoredAdoption {
   return isRecord(value) && isGroupId(value.adoptionId) && isProviderId(value.providerId) && value.version !== null && isNullableVersion(value.version)
 }
 
+function isStoredPendingAdoption(value: unknown): value is StoredPendingAdoption {
+  if (!isStoredAdoption(value)) return false
+  const { folder } = value as { folder?: unknown }
+  return folder === undefined || (isRecord(folder) && typeof folder.folderId === 'string' && typeof folder.name === 'string')
+}
+
 function parseGroup(text: string, groupId: string): StoredGroup {
   const value: unknown = JSON.parse(text)
   if (
@@ -131,7 +142,7 @@ function parseGroup(text: string, groupId: string): StoredGroup {
     || typeof value.includeSecretFiles !== 'boolean' || !Array.isArray(value.omitted)
     || !Array.isArray(value.members) || !value.members.every(isStoredMember)
     || !Array.isArray(value.adoptions) || !value.adoptions.every(isStoredAdoption)
-    || !(value.pendingAdoption === null || isStoredAdoption(value.pendingAdoption))
+    || !(value.pendingAdoption === null || isStoredPendingAdoption(value.pendingAdoption))
     || !isLedger(value.ledger)
     || !Array.isArray(value.requests) || !value.requests.every((request) => isRecord(request) && typeof request.id === 'string' && typeof request.digest === 'string')
     || typeof value.createdAt !== 'string' || typeof value.updatedAt !== 'string'

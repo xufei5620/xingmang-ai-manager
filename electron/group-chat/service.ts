@@ -401,8 +401,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (record.pendingAdoption) {
       if (journal?.phase === 'applying') return 'unfinished'
       if (journal?.phase === 'applied') {
-        record.adoptions.push(record.pendingAdoption)
+        const { folder, ...adoption } = record.pendingAdoption
+        record.adoptions.push(adoption)
         record.ledger = journal.ledgerAfter
+        if (folder) Object.assign(record, { folderKind: 'project', folderId: folder.folderId, folderName: folder.name })
       }
       record.pendingAdoption = null
       return 'recorded'
@@ -1267,7 +1269,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       if (preview.destination.kind === 'folder' && planFingerprint(plan) !== preview.fingerprint) throw new GroupChatError('PREVIEW_EXPIRED')
       const { resolveSource } = await readVersion(scope, group, ref)
       const adoption = { adoptionId: shortId(), providerId: ref.providerId, version: ref.version }
-      record.pendingAdoption = adoption
+      record.pendingAdoption = { ...adoption, folder: { folderId: target.folderId, name: target.name } }
       await save(scope, group)
       try {
         const journal = await applyAdoption({

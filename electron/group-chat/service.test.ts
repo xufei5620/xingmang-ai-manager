@@ -682,6 +682,30 @@ describe('writing a version into the project', () => {
     expect(fs.readFileSync(path.join(project, 'index.html'), 'utf8')).toBe('customer')
   })
 
+  it('remembers which project it wrote to when the last record could not be saved', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    port.finish('codex', { 'index.html': 'x' })
+    await untilStates(groupId, { codex: 'ready' })
+    const project = folders.add('shop', { other: 'y' })
+    folders.add('another', { 'index.html': 'x' })
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1, destination: { kind: 'project', folderId: 'shop' } }))
+    const { rename } = fs.promises
+    const failing = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to).endsWith('group.json') && fs.existsSync(path.join(project, 'index.html'))) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      await rename(from, to)
+    })
+    try {
+      data(await service.adopt({ previewId: preview.previewId }))
+    } finally {
+      failing.mockRestore()
+    }
+    service = createService()
+    expect((await view(groupId)).folder).toMatchObject({ kind: 'project', folderId: 'shop' })
+    // 换不了别的项目：那里同样内容的文件是客户自己的，不能拿上一个项目的账本去认。
+    const next = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1, destination: { kind: 'project', folderId: 'another' } }))
+    expect(next.folderName).toBe('shop')
+  })
+
   it('finishes the books after a restart between writing and recording', async () => {
     const { groupId, page } = await twoVersions()
     data(await adoptVersion(groupId, 'codex'))

@@ -344,6 +344,17 @@ describe('adopting a version', () => {
     expect(read('readme.md')).toBe('text')
   })
 
+  it.runIf(process.platform !== 'linux')('updates a file that was renamed by case and changed, unless the customer changed it too', async () => {
+    const base = put(target, { 'Readme.md': 'old' })
+    const version = put(versionFiles, { 'readme.md': 'new' })
+    const first = await adopt(base, version, emptyLedger)
+    expect(first.plan.conflicts).toEqual([])
+    expect(read('readme.md')).toBe('new')
+    const later = put(versionFiles, { 'readme.md': 'newer' })
+    fs.writeFileSync(path.join(target, 'readme.md'), 'mine')
+    expect((await adopt(base, later, first.journal.ledgerAfter)).plan.conflicts).toMatchObject([{ relativePath: 'readme.md', reason: 'edited' }])
+  })
+
   it('goes back in a project folder that was moved to another disk', async () => {
     const base = put(target, { a: 'old', b: 'old' })
     const version = put(versionFiles, { a: 'new', b: 'new' })
