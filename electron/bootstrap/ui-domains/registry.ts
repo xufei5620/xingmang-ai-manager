@@ -15,6 +15,7 @@
 // 机器人（bots）
 
 // AI 智能体（agents）
+export { createAgentsRuntime as agents } from './agents'
 
 // 应用中心（appCenter）
 

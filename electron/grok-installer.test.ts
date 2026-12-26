@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildGrokArtifactUrls,
@@ -488,6 +489,35 @@ describe('Grok signed binary installer', () => {
       expect(failure).toBe(reason)
       expect(f.requests.map((request) => request.url)).toEqual([firstUrl])
     })
+
+    it('checks workbench access again before a range request and never treats denial as a broken link', async () => {
+      const f = setup((_url, range) => range === null ? binaryResponse(halfBody('reset')) : rangeResponse())
+      let denied = false
+      const reason = new Error('工作台已关闭')
+      await expect(downloadLatestGrokBinary({
+        ...f.options,
+        assertWorkbenchAllowed: async () => { if (denied) throw reason },
+        resumeOptions: { wait: async () => { denied = true } },
+      })).rejects.toBe(reason)
+      expect(f.requests).toEqual([{ url: firstUrl, range: null, ifRange: null }])
+    })
+
+    it('stops a workbench stream on account change before consuming the rest of the response', async () => {
+      const cancel = vi.fn()
+      const f = setup(() => binaryResponse(new ReadableStream<Uint8Array>({
+        pull(controller) { controller.enqueue(binary.subarray(0, 1024)) },
+        cancel,
+      })))
+      const reason = new Error('账号已切换')
+      await expect(downloadLatestGrokBinary({
+        ...f.options,
+        assertWorkbenchAllowed: async () => {},
+        assertWorkbenchCurrent: () => { if (f.progress.length) throw reason },
+      })).rejects.toBe(reason)
+      expect(f.progress).toHaveLength(1)
+      expect(f.requests).toHaveLength(1)
+      expect(cancel).toHaveBeenCalledOnce()
+    })
   })
 
   // 复查第 3 块 G2：以前从 xAI 下只有「20 秒没响应、45 秒没数据」和续传次数，网很慢但一直有数据时会一直下。
@@ -740,6 +770,457 @@ describe('Grok signed binary installer', () => {
       expect(f.routed).toEqual([])
       expect(f.fallbacks).toEqual([])
       expect(fs.existsSync(f.directory)).toBe(false)
+    })
+
+    it('does not start a workbench download or create a directory after authorization expired', async () => {
+      const f = bucketSetup()
+      const create = vi.fn(f.options.createTemporaryDirectory)
+      const reason = new Error('安装权限已失效')
+      await expect(downloadLatestGrokBinary({
+        ...f.options, createTemporaryDirectory: create, assertWorkbenchAllowed: async () => { throw reason },
+      })).rejects.toBe(reason)
+      expect(create).not.toHaveBeenCalled()
+      expect(f.requested).toEqual([])
+    })
+
+    it.each([200, 404])('stops before another workbench request or route change after a %i index response', async status => {
+      const f = bucketSetup({ indexStatus: status })
+      const reason = new Error('安装权限已失效')
+      await expect(downloadLatestGrokBinary({
+        ...f.options,
+        assertWorkbenchAllowed: async () => { if (f.requested.length) throw reason },
+      })).rejects.toBe(reason)
+      expect(f.requested).toEqual([bucketIndexUrl])
+      expect(f.routed).toEqual([])
+      expect(f.options.verifyBinary).not.toHaveBeenCalled()
+      expect(fs.existsSync(f.directory)).toBe(false)
+    })
+
+    it('rechecks the workbench owner before following a stable redirect or using the named fallback', async () => {
+      const f = bucketSetup()
+      const reason = new Error('账号已切换')
+      const fetchImpl = vi.fn<GrokVersionFetch>(async () => new Response(null, {
+        status: 302, headers: { location: 'https://storage.googleapis.com/grok-build-public-artifacts/cli/stable' },
+      }))
+      await expect(downloadLatestGrokBinary({
+        ...f.options, fetchImpl, bucket: undefined,
+        assertWorkbenchAllowed: async () => { if (fetchImpl.mock.calls.length) throw reason },
+      })).rejects.toBe(reason)
+      expect(fetchImpl).toHaveBeenCalledOnce()
+      expect(f.options.verifyBinary).not.toHaveBeenCalled()
+    })
+
+    it('cancels a stalled workbench response body without waiting for the transport or switching sources', async () => {
+      const f = bucketSetup()
+      const owner = new AbortController()
+      const cancel = vi.fn(() => new Promise<void>(() => {}))
+      const reason = new Error('工作台已关闭')
+      f.fetchImpl.mockImplementationOnce(async () => new Response(new ReadableStream<Uint8Array>({
+        pull() { owner.abort(reason); return new Promise<void>(() => {}) },
+        cancel,
+      }, { highWaterMark: 0 })))
+      await expect(downloadLatestGrokBinary({
+        ...f.options, signal: owner.signal, assertWorkbenchAllowed: async () => {},
+      })).rejects.toBe(reason)
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(f.routed).toEqual([])
+      expect(fs.existsSync(f.directory)).toBe(false)
+    })
+
+    it.each(['bucket', 'stable'])('stops reading the %s metadata when the workbench owner changes mid-stream', async source => {
+      const f = bucketSetup()
+      const reason = new Error('账号已切换')
+      let reads = 0
+      const cancel = vi.fn()
+      f.fetchImpl.mockImplementationOnce(async () => new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (++reads === 1) controller.enqueue(new Uint8Array([49]))
+          else controller.close()
+        },
+        cancel,
+      }, { highWaterMark: 0 }), { headers: { 'Content-Type': 'text/plain' } }))
+      await expect(downloadLatestGrokBinary({
+        ...f.options, bucket: source === 'bucket' ? f.options.bucket : undefined,
+        assertWorkbenchAllowed: async () => {},
+        assertWorkbenchCurrent: () => { if (reads) throw reason },
+      })).rejects.toBe(reason)
+      expect(reads).toBe(1)
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(f.fetchImpl).toHaveBeenCalledOnce()
+      expect(f.fallbacks).toEqual([])
+    })
+  })
+
+  describe('workbench fresh installs', () => {
+    function fixture() {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-grok-workbench-'))
+      temporaryDirectories.push(directory)
+      const managedRoot = path.join(directory, 'managed')
+      fs.mkdirSync(managedRoot)
+      const binaryPath = path.join(directory, 'grok.exe')
+      const content = Buffer.from('signed-test-binary')
+      fs.writeFileSync(binaryPath, content)
+      const download: DownloadedGrokBinary = {
+        directory, binaryPath, version: '0.2.112', sourceUrl: buildGrokArtifactUrls('0.2.112', 'x64')[0],
+        size: content.length, sha256Hex: createHash('sha256').update(content).digest('hex'),
+      }
+      const options = {
+        platform: 'win32' as const, managedRoot, protectInstallDirectory: false,
+        verifyBinary: vi.fn(fakeVerification), verifyInstalled: vi.fn(async () => {}),
+        assertWorkbenchAllowed: vi.fn(async () => {}),
+      }
+      return { managedRoot, download, options, content }
+    }
+
+    it('publishes single-link files and never checks for absence after publishing the first one', async () => {
+      const f = fixture()
+      f.options.assertWorkbenchAllowed.mockImplementation(async () => {
+        if (fs.existsSync(path.join(f.managedRoot, 'agent.exe'))) throw new Error('already present')
+      })
+      const installed = await installDownloadedGrokBinary(f.download, f.options)
+      expect(f.options.assertWorkbenchAllowed).toHaveBeenCalled()
+      expect(f.options.verifyInstalled).toHaveBeenCalledOnce()
+      for (const target of [installed.executablePath, installed.agentPath]) {
+        expect(fs.readFileSync(target)).toEqual(f.content)
+        expect(fs.lstatSync(target).nlink).toBe(1)
+      }
+      expect(fs.readdirSync(f.managedRoot).sort()).toEqual(['agent.exe', 'grok.exe', 'version.json'])
+    })
+
+    it('checks again after source verification before changing a protected directory', async () => {
+      const f = fixture()
+      const reason = new Error('登录失效')
+      const applyWindowsAcl = vi.fn(async () => {})
+      f.options.assertWorkbenchAllowed.mockImplementation(async () => {
+        if (f.options.verifyBinary.mock.calls.length) throw reason
+      })
+      await expect(installDownloadedGrokBinary(f.download, {
+        ...f.options, protectInstallDirectory: true, applyWindowsAcl,
+      })).rejects.toBe(reason)
+      expect(applyWindowsAcl).not.toHaveBeenCalled()
+      expect(fs.readdirSync(f.managedRoot)).toEqual([])
+    })
+
+    it('rechecks after staging and refuses to commit when workbench authorization expired', async () => {
+      const f = fixture()
+      const reason = new Error('权限失效')
+      f.options.assertWorkbenchAllowed.mockImplementation(async () => {
+        if (f.options.verifyBinary.mock.calls.length >= 3) throw reason
+      })
+      await expect(installDownloadedGrokBinary(f.download, f.options)).rejects.toBe(reason)
+      expect(f.options.verifyInstalled).not.toHaveBeenCalled()
+      expect(fs.readdirSync(f.managedRoot)).toEqual([])
+    })
+
+    it('stops before verifying a staged executable if the workbench closed during the copy', async () => {
+      const f = fixture()
+      const owner = new AbortController()
+      const reason = new Error('工作台已关闭')
+      const copy = fs.promises.copyFile
+      const spy = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (source, destination, mode) => {
+        await copy(source, destination, mode)
+        owner.abort(reason)
+      })
+      try {
+        await expect(installDownloadedGrokBinary(f.download, { ...f.options, signal: owner.signal })).rejects.toBe(reason)
+      } finally {
+        spy.mockRestore()
+      }
+      expect(f.options.verifyBinary).toHaveBeenCalledOnce()
+      expect(fs.readdirSync(f.managedRoot)).toEqual([])
+    })
+
+    it('never replaces any file that appears while staging, regardless of its contents', async () => {
+      await fc.assert(fc.asyncProperty(
+        fc.constantFrom('agent.exe', 'grok.exe', 'version.json'), fc.uint8Array({ maxLength: 128 }),
+        async (name, bytes) => {
+          const f = fixture()
+          const destination = path.join(f.managedRoot, name)
+          f.options.verifyBinary.mockImplementation(async (provider, file) => {
+            if (path.basename(file) === 'pending-grok.exe') fs.writeFileSync(destination, bytes, { flag: 'wx' })
+            return fakeVerification(provider, file)
+          })
+          await expect(installDownloadedGrokBinary(f.download, f.options)).rejects.toThrow('重新检测')
+          expect(fs.readdirSync(f.managedRoot)).toEqual([name])
+          expect(fs.readFileSync(destination)).toEqual(Buffer.from(bytes))
+          expect(f.options.verifyInstalled).not.toHaveBeenCalled()
+        },
+      ), { numRuns: 12 })
+    })
+
+    it('preserves a competing file created at publication and rolls back only its own files', async () => {
+      const f = fixture()
+      const raced = path.join(f.managedRoot, 'grok.exe')
+      const link = fs.linkSync
+      const spy = vi.spyOn(fs, 'linkSync').mockImplementation((pending, destination) => {
+        if (destination === raced) fs.writeFileSync(raced, 'other installer', { flag: 'wx' })
+        link(pending, destination)
+      })
+      try {
+        await expect(installDownloadedGrokBinary(f.download, f.options)).rejects.toThrow('重新检测')
+      } finally {
+        spy.mockRestore()
+      }
+      expect(fs.readdirSync(f.managedRoot)).toEqual(['grok.exe'])
+      expect(fs.readFileSync(raced, 'utf8')).toBe('other installer')
+      expect(f.options.verifyInstalled).not.toHaveBeenCalled()
+    })
+
+    it('rolls back when the workbench closes during post-install verification', async () => {
+      const f = fixture()
+      const controller = new AbortController()
+      const reason = new Error('工作台已关闭')
+      f.options.verifyInstalled.mockImplementation(async () => controller.abort(reason))
+      await expect(installDownloadedGrokBinary(f.download, {
+        ...f.options, signal: controller.signal,
+      })).rejects.toBe(reason)
+      expect(fs.readdirSync(f.managedRoot)).toEqual([])
+    })
+
+    it.each(['grok.exe', 'agent.exe', 'version.json'])('refuses a replaced %s after preparing PATH and only undoes this installation', async name => {
+      const f = fixture()
+      const target = path.join(f.managedRoot, name)
+      const other = path.join(f.download.directory, 'foreign')
+      const rollback = vi.fn(async () => {})
+      const onCommitted = vi.fn()
+      await expect(installDownloadedGrokBinary(f.download, {
+        ...f.options, onCommitted,
+        verifyInstalled: async (_installed, registerRollback) => {
+          registerRollback?.(rollback)
+          await Promise.resolve()
+          // Byte-for-byte identical, but it belongs to another installer.
+          fs.copyFileSync(target, other)
+          fs.renameSync(other, target)
+        },
+      })).rejects.toThrow('重新检测')
+      expect(onCommitted).not.toHaveBeenCalled()
+      expect(rollback).toHaveBeenCalledOnce()
+      expect(fs.readdirSync(f.managedRoot)).toEqual([name])
+    })
+
+    it('undoes just the registered PATH change when authorization expires before the final check', async () => {
+      const f = fixture()
+      const owner = new AbortController()
+      const reason = new Error('账号已切换')
+      const rollback = vi.fn(async () => {})
+      const onCommitted = vi.fn()
+      await expect(installDownloadedGrokBinary(f.download, {
+        ...f.options, onCommitted, signal: owner.signal,
+        verifyInstalled: async (_installed, registerRollback) => {
+          registerRollback?.(rollback)
+          owner.abort(reason)
+        },
+      })).rejects.toBe(reason)
+      expect(onCommitted).not.toHaveBeenCalled()
+      expect(rollback).toHaveBeenCalledOnce()
+      expect(fs.readdirSync(f.managedRoot)).toEqual([])
+    })
+
+    it('retires the workbench journal before reporting success and ignores a later abort during cleanup', async () => {
+      const f = fixture()
+      const owner = new AbortController()
+      const events: string[] = []
+      const rollback = vi.fn(async () => {})
+      const remove = fs.promises.rmdir
+      const spy = vi.spyOn(fs.promises, 'rmdir').mockImplementation(async (target, options) => {
+        if (String(target).includes('.grok-transaction-') && !owner.signal.aborted) {
+          events.push('cleanup')
+          owner.abort(new Error('账号已切换'))
+        }
+        return remove(target, options)
+      })
+      try {
+        await expect(installDownloadedGrokBinary(f.download, {
+          ...f.options, signal: owner.signal,
+          verifyInstalled: async (_installed, registerRollback) => { registerRollback?.(rollback) },
+          onCommitted: () => {
+            const folder = fs.readdirSync(f.managedRoot).find(name => name.startsWith('.grok-transaction-'))!
+            const manifest = path.join(f.managedRoot, folder, 'transaction.json')
+            events.push(fs.existsSync(manifest) ? 'journal still active' : 'committed')
+          },
+        })).resolves.toMatchObject({ version: f.download.version })
+      } finally {
+        spy.mockRestore()
+      }
+      expect(events).toEqual(['committed', 'cleanup'])
+      expect(rollback).not.toHaveBeenCalled()
+      expect(fs.readdirSync(f.managedRoot).sort()).toEqual(['agent.exe', 'grok.exe', 'version.json'])
+    })
+
+    it('still removes its files and hides private PATH details if terminal rollback fails', async () => {
+      const f = fixture()
+      const rollback = vi.fn(async () => { throw new Error('private PATH detail') })
+      const result = await installDownloadedGrokBinary(f.download, {
+        ...f.options,
+        verifyInstalled: async (_installed, registerRollback) => {
+          registerRollback?.(rollback)
+          throw new Error('sign-out')
+        },
+      }).catch((error: Error) => error.message)
+      expect(result).toContain('终端入口')
+      expect(result).not.toContain('private PATH detail')
+      expect(rollback).toHaveBeenCalledOnce()
+      expect(fs.readdirSync(f.managedRoot)).toEqual([])
+    })
+
+    it.each(['extra-file', 'pending-agent.exe', 'transaction.json'])('preserves a foreign %s through workbench rollback and classic retries', async name => {
+      const f = fixture()
+      let foreign = ''
+      const result = installDownloadedGrokBinary(f.download, {
+        ...f.options,
+        verifyInstalled: async () => {
+          const folder = fs.readdirSync(f.managedRoot).find(entry => entry.startsWith('.grok-transaction-'))!
+          foreign = path.join(f.managedRoot, folder, name)
+          if (name === 'transaction.json') fs.unlinkSync(foreign)
+          fs.writeFileSync(foreign, 'foreign file', { flag: 'wx' })
+          if (name !== 'transaction.json') throw new Error('verification failed')
+        },
+      })
+      await expect(result).rejects.toThrow(name === 'transaction.json' ? '重新检测' : 'verification failed')
+      expect(fs.readFileSync(foreign, 'utf8')).toBe('foreign file')
+      expect(fs.readdirSync(path.dirname(foreign))).toEqual([name])
+      expect(fs.readdirSync(f.managedRoot)).toEqual([path.basename(path.dirname(foreign))])
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const retry = installDownloadedGrokBinary(f.download, { ...f.options, assertWorkbenchAllowed: undefined })
+        if (name === 'transaction.json') await expect(retry).rejects.toThrow('安装事务清单')
+        else await expect(retry).resolves.toMatchObject({ version: f.download.version })
+        expect(fs.readFileSync(foreign, 'utf8')).toBe('foreign file')
+      }
+    })
+
+    it('recovers only owned staged files after a workbench crash and preserves late arrivals on repeated recovery', async () => {
+      const f = fixture()
+      const transaction = path.join(f.managedRoot, '.grok-transaction-crashed')
+      const pendingAgent = path.join(transaction, 'pending-agent.exe')
+      const pendingGrok = path.join(transaction, 'pending-grok.exe')
+      const extra = path.join(transaction, 'extra-file')
+      // Keep the actual journal and staged file identities as if the process stopped mid-publication.
+      await installDownloadedGrokBinary(f.download, {
+        ...f.options,
+        verifyInstalled: async () => {
+          const folder = fs.readdirSync(f.managedRoot).find(entry => entry.startsWith('.grok-transaction-'))!
+          fs.mkdirSync(transaction)
+          fs.copyFileSync(path.join(f.managedRoot, folder, 'transaction.json'), path.join(transaction, 'transaction.json'))
+        },
+      })
+      fs.linkSync(path.join(f.managedRoot, 'agent.exe'), pendingAgent)
+      fs.renameSync(path.join(f.managedRoot, 'grok.exe'), pendingGrok)
+      fs.renameSync(path.join(f.managedRoot, 'version.json'), path.join(transaction, 'pending-version.json'))
+      const other = path.join(f.download.directory, 'foreign')
+      fs.copyFileSync(pendingGrok, other)
+      fs.renameSync(other, pendingGrok)
+      fs.writeFileSync(extra, 'other installer')
+      await expect(recoverInterruptedGrokInstallation(f.managedRoot, 'win32')).resolves.toBe(true)
+      await expect(recoverInterruptedGrokInstallation(f.managedRoot, 'win32')).resolves.toBe(false)
+      expect(fs.readdirSync(f.managedRoot)).toEqual([path.basename(transaction)])
+      expect(fs.readdirSync(transaction).sort()).toEqual(['extra-file', 'pending-grok.exe'])
+      expect(fs.readFileSync(pendingGrok)).toEqual(f.content)
+      expect(fs.readFileSync(extra, 'utf8')).toBe('other installer')
+    })
+
+    it('does not treat a partially identified workbench journal as a classic installation', async () => {
+      const f = fixture()
+      const transaction = path.join(f.managedRoot, '.grok-transaction-crashed')
+      fs.mkdirSync(transaction)
+      const manifest = path.join(transaction, 'transaction.json')
+      const destination = path.join(f.managedRoot, 'grok.exe')
+      fs.writeFileSync(destination, 'other installer')
+      fs.writeFileSync(manifest, JSON.stringify({
+        schemaVersion: 1,
+        targets: [
+          { fileName: 'agent.exe', hadExisting: false, freshIdentity: '1:2:3:4:5' },
+          { fileName: 'grok.exe', hadExisting: false },
+          { fileName: 'version.json', hadExisting: false, freshIdentity: '5:4:3:2:1' },
+        ],
+      }))
+      await expect(recoverInterruptedGrokInstallation(f.managedRoot, 'win32')).rejects.toThrow('安装事务清单')
+      expect(fs.readFileSync(destination, 'utf8')).toBe('other installer')
+      expect(fs.existsSync(manifest)).toBe(true)
+    })
+
+    it('never cleans up a file that won an exclusive staging name in a classic transaction', async () => {
+      const f = fixture()
+      let foreign = ''
+      f.options.verifyBinary.mockImplementation(async (provider, file) => {
+        if (path.basename(file) === 'pending-agent.exe') {
+          foreign = path.join(path.dirname(file), 'pending-grok.exe')
+          fs.writeFileSync(foreign, 'other installer', { flag: 'wx' })
+        }
+        return fakeVerification(provider, file)
+      })
+      await expect(installDownloadedGrokBinary(f.download, {
+        ...f.options, assertWorkbenchAllowed: undefined,
+      })).rejects.toMatchObject({ code: 'EEXIST' })
+      expect(fs.readFileSync(foreign, 'utf8')).toBe('other installer')
+      expect(fs.readdirSync(path.dirname(foreign))).toEqual(['pending-grok.exe'])
+    })
+
+    it('leaves foreign files added to a classic transaction during verification alone', async () => {
+      const f = fixture()
+      let foreign = ''
+      await installDownloadedGrokBinary(f.download, {
+        ...f.options, assertWorkbenchAllowed: undefined,
+        verifyInstalled: async () => {
+          const folder = fs.readdirSync(f.managedRoot).find(entry => entry.startsWith('.grok-transaction-'))!
+          foreign = path.join(f.managedRoot, folder, 'pending-agent.exe')
+          fs.writeFileSync(foreign, 'late arrival', { flag: 'wx' })
+        },
+      })
+      await expect(recoverInterruptedGrokInstallation(f.managedRoot, 'win32')).resolves.toBe(false)
+      expect(fs.readFileSync(foreign, 'utf8')).toBe('late arrival')
+    })
+
+    it('rejects a late hard link in a classic transaction without removing the new name on rollback', async () => {
+      const f = fixture()
+      let foreign = ''
+      await expect(installDownloadedGrokBinary(f.download, {
+        ...f.options, assertWorkbenchAllowed: undefined,
+        verifyInstalled: async ({ executablePath }) => {
+          const folder = fs.readdirSync(f.managedRoot).find(entry => entry.startsWith('.grok-transaction-'))!
+          foreign = path.join(f.managedRoot, folder, 'pending-grok.exe')
+          fs.linkSync(executablePath, foreign)
+        },
+      })).rejects.toThrow('单链接普通文件')
+      expect(fs.readdirSync(path.dirname(foreign))).toEqual(['pending-grok.exe'])
+      await expect(recoverInterruptedGrokInstallation(f.managedRoot, 'win32')).resolves.toBe(false)
+      expect(fs.readdirSync(f.managedRoot)).toEqual([path.basename(path.dirname(foreign))])
+      expect(fs.readFileSync(foreign)).toEqual(f.content)
+      expect(fs.lstatSync(foreign).nlink).toBe(1)
+    })
+
+    it('does not delete a replacement from another writer during rollback or crash recovery', async () => {
+      const f = fixture()
+      const target = path.join(f.managedRoot, 'grok.exe')
+      let manifest = ''
+      f.options.verifyInstalled.mockImplementation(async () => {
+        const folder = fs.readdirSync(f.managedRoot).find(name => name.startsWith('.grok-transaction-'))!
+        manifest = fs.readFileSync(path.join(f.managedRoot, folder, 'transaction.json'), 'utf8')
+        fs.unlinkSync(target)
+        fs.writeFileSync(target, 'other installer')
+        throw new Error('validation failed')
+      })
+      await expect(installDownloadedGrokBinary(f.download, f.options)).rejects.toThrow('validation failed')
+      expect(fs.readdirSync(f.managedRoot)).toEqual(['grok.exe'])
+      const transaction = path.join(f.managedRoot, '.grok-transaction-crashed')
+      fs.mkdirSync(transaction)
+      fs.writeFileSync(path.join(transaction, 'transaction.json'), manifest)
+      await expect(recoverInterruptedGrokInstallation(f.managedRoot, 'win32')).resolves.toBe(true)
+      expect(fs.readFileSync(target, 'utf8')).toBe('other installer')
+    })
+
+    it('leaves another pending installation alone instead of recovering it as a fresh install', async () => {
+      const f = fixture()
+      const transaction = path.join(f.managedRoot, '.grok-transaction-pending')
+      fs.mkdirSync(transaction)
+      const pending = path.join(transaction, 'pending-agent.exe')
+      fs.writeFileSync(pending, 'other installer')
+      const applyWindowsAcl = vi.fn(async () => {})
+      await expect(installDownloadedGrokBinary(f.download, {
+        ...f.options, protectInstallDirectory: true, applyWindowsAcl,
+      })).rejects.toThrow(/未完成的 Grok CLI 安装.*重新检测.*首页/)
+      expect(applyWindowsAcl).not.toHaveBeenCalled()
+      expect(fs.readFileSync(pending, 'utf8')).toBe('other installer')
+      expect(fs.readdirSync(f.managedRoot)).toEqual(['.grok-transaction-pending'])
     })
   })
 

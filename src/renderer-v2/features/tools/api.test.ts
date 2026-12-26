@@ -224,6 +224,22 @@ describe('toolbox read partial failures', () => {
     expect(result.snapshot).toEqual({ system, config, platform })
   })
 
+  it('passes old manual choices on the first toolbox read and keeps empty config reads argument-free', async () => {
+    const getConfig = vi.fn(async () => config)
+    const api = createToolsApi(bridge({ getConfig }))
+    const key = 'xingmang-v2:provider-source:v1:https%3A%2F%2Fxm.solov.cc:codex'
+    const values = new Map([[key, 'manual']])
+    vi.stubGlobal('window', { localStorage: { getItem: (name: string) => values.get(name) ?? null } })
+    try {
+      await api.read(false, true)
+      values.clear()
+      await api.readConfigPartition()
+      expect(getConfig.mock.calls).toEqual([[[{ siteId: 'solov', provider: 'codex' }]], []])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('keeps the tool list when only the CLI configuration fails to read', async () => {
     const result = await createToolsApi(bridge({
       getConfig: async () => { throw new Error('~/.codex/config.toml 解析失败') },

@@ -35,6 +35,7 @@ const {
   parseCodexDesktopSessionProcessIds,
 } = compiled('codex-desktop-service')
 const { parseCodexDesktopPackageProbeJson, parseWindowsProcessesJson } = compiled('codex-desktop')
+const { buildAntigravityDesktopWindowsProcessScript, buildAntigravityWindowsInstallProcessScript, parseAntigravityDesktopWindowsProcesses } = compiled('antigravity-service')
 const { windowsExternalClientInventoryScript } = compiled('external-client-runtime')
 const { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable } = compiled('windows-elevation')
 const { trustedCommandEnvironment, windowsSystemExecutable } = compiled('command-runner')
@@ -81,6 +82,69 @@ const constrainedWrapper = "$ExecutionContext.SessionState.LanguageMode = 'Const
 
 function runConstrained(script) {
   return runPowerShell(['-Command', constrainedWrapper], { ...trustedCommandEnvironment(), XINGMANG_CONSTRAINED_SCRIPT: script })
+}
+
+// Installation needs an explicit empty list. A failed query must never look
+// empty, and a package helper or a copy outside the expected folder can still
+// be using the files. Functions shadow both cmdlets after Import-Module too.
+async function checkWorkbenchInstallProcessProbes() {
+  const mocks = String.raw`
+function Get-Process {
+  [CmdletBinding()] param()
+  if ($scenario -eq 'failed') { Write-Error 'mock process listing failed' }
+  if ($scenario -eq 'running') {
+    @{ Id = 301; ProcessName = 'AGY'; Path = $null }
+    @{ Id = 302; ProcessName = 'Antigravity'; Path = 'D:\Elsewhere\Antigravity.exe' }
+    @{ Id = 303; ProcessName = 'antigravity'; Path = $null }
+    @{ Id = 304; ProcessName = 'AntigravityHelper' }
+  }
+}
+function Get-CimInstance {
+  [CmdletBinding()] param([string]$ClassName, [string]$Filter)
+  if ($ClassName -ne 'Win32_Process') { throw 'unexpected query' }
+  if ($Filter -eq "ProcessId=$PID") { return @{ SessionId = 27 } }
+  if ($Filter -notmatch '^SessionId=(\d+)$') { throw 'expected a session filter' }
+  $session = [int]$Matches[1]
+  if ($scenario -eq 'failed') { Write-Error 'mock process listing failed' }
+  if ($scenario -eq 'unknown') { return @{ ProcessId = 405; SessionId = $session; Name = 'ChatGPT.exe' } }
+  if ($scenario -eq 'running') {
+    $app = 'C:\模拟\WindowsApps\OpenAI.Codex_26.715.0.0_x64__id\app\'
+    @{ ProcessId = 401; SessionId = $session; Name = 'ChatGPT.exe'; CommandLine = ('"' + $app + 'ChatGPT.exe" --type=renderer') }
+    @{ ProcessId = 402; SessionId = $session; ExecutablePath = ($app + 'resources\rg.exe') }
+    @{ ProcessId = 403; SessionId = ($session + 1); ExecutablePath = ($app + 'ChatGPT.exe') }
+    @{ ProcessId = 404; SessionId = $session; ExecutablePath = 'C:\Other\unrelated.exe' }
+  }
+}
+`
+  const app = 'C:\\模拟\\WindowsApps\\OpenAI.Codex_26.715.0.0_x64__id\\app\\'
+  for (const [name, probe, running] of [
+    ['agy', buildAntigravityWindowsInstallProcessScript('cli'), [301]],
+    ['Antigravity', buildAntigravityWindowsInstallProcessScript('desktop'), [302, 303]],
+    ['Codex', buildCodexDesktopSessionProcessProbeScript('workbench'), [
+      { ProcessId: 401, ExecutablePath: app + 'ChatGPT.exe' },
+      { ProcessId: 402, ExecutablePath: app + 'resources\\rg.exe' },
+    ]],
+  ]) {
+    const codex = name === 'Codex'
+    const script = `${mocks}
+      foreach ($scenario in @('empty', 'running', 'failed'${codex ? ", 'unknown'" : ''})) {
+        try { & { ${probe} } } catch { 'refused: ' + $_.Exception.Message }
+      }
+    `
+    for (const mode of ['FullLanguage', 'ConstrainedLanguage']) {
+      const label = `${name} in ${mode}`
+      const output = mode === 'ConstrainedLanguage'
+        ? await runConstrained(script)
+        : await runPowerShell(codex ? ['-Command', script] : ['-EncodedCommand', encodeWindowsPowerShellCommand(script)], trustedCommandEnvironment())
+      if (mode === 'ConstrainedLanguage') assert.match(output, /^[\x00-\x7F]+$/, label)
+      const [empty, found, ...errors] = output.trim().split(/\r?\n/)
+      assert.deepEqual(JSON.parse(empty), [], label)
+      assert.deepEqual(JSON.parse(found), running, label)
+      const refused = ['refused: mock process listing failed']
+      if (codex) refused.push('refused: Codex desktop install probe: missing executable path')
+      assert.deepEqual(errors, refused, label)
+    }
+  }
 }
 
 const codexProcessMocks = String.raw`
@@ -142,6 +206,7 @@ const externalClientSubjects = {
 }
 
 const checks = [
+  ['workbench installation distinguishes empty, running and failed process listings in both language modes', checkWorkbenchInstallProcessProbes],
   ['Codex process probe reads this session and emits bounded JSON', async () => {
     const output = await runScript(buildCodexDesktopProcessProbeScript())
     if (output.trim()) assert.doesNotThrow(() => JSON.parse(output))
@@ -1002,7 +1067,68 @@ try { Get-ItemProperty -LiteralPath 'Registry::${key}' | Out-Null; 'read' } catc
   }
 }])
 
-const { buildEnsureUserPathScript, buildRemoveUserPathScript } = compiled('windows-cli-shell-access')
+const {
+  buildEnsureUserPathScript, buildRemoveUserPathScript, ensureDirectoryOnWindowsUserPath, removeDirectoryFromWindowsUserPath,
+} = compiled('windows-cli-shell-access')
+const { buildPowerShellJsonOutputStatements } = compiled('powershell-constrained-language')
+
+// Exercise the native Grok receipt through both shipped callers. The two
+// registry drives are fictitious even if a mock is lost. Neither reg.exe nor
+// either environment broadcast is allowed to reach the runner.
+checks.push(['Grok PATH receipts restore only an unchanged append in both language modes', async () => {
+  const directory = String.raw`C:\模拟\Grok`
+  const original = String.raw`C:\保留;%USERPROFILE%\bin;;`
+  const receiptId = '11111111-1111-4111-8111-111111111111'
+  for (const mode of ['FullLanguage', 'ConstrainedLanguage']) {
+    let state = { raw: original, receipt: '' }
+    async function runFixture(script, env) {
+      const isolated = script
+        .replaceAll('HKCU:', 'FixtureUser:').replaceAll('HKLM:', 'FixtureMachine:')
+        .replace(/^.*\$query = & .*XINGMANG_REG_EXE.*$/m, '  $query = @(" Path REG_EXPAND_SZ fixture"); $LASTEXITCODE = 0')
+        .replace(/^.*& \$env:XINGMANG_SETX_EXE.*$/m, '  $LASTEXITCODE = 0')
+        .replace(/^.*\[Environment\]::SetEnvironmentVariable.*$/m, '  $null = 0')
+      assert.doesNotMatch(isolated, /HKCU|HKLM|Registry::|XINGMANG_(?:REG|SETX)_EXE|SetEnvironmentVariable/i)
+      const fixture = String.raw`
+if ($ExecutionContext.SessionState.LanguageMode -ne $env:FIXTURE_MODE) { throw 'unexpected language mode' }
+$script:values = @{ Path = $env:FIXTURE_PATH }
+$script:values[$env:XINGMANG_GROK_NAME] = [string]$env:FIXTURE_RECEIPT
+function Test-Path { param($LiteralPath) return $true }
+function Get-ItemProperty {
+  param($LiteralPath, $Name, $ErrorAction)
+  if ($LiteralPath.StartsWith('FixtureMachine:')) { return @{ Path = 'C:\Windows' } }
+  return @{ $Name = $script:values[$Name] }
+}
+function New-ItemProperty {
+  param($LiteralPath, $Name, $Value, $PropertyType, [switch]$Force)
+  if ($Name -eq 'Path' -and ($PropertyType -ne 'ExpandString' -or !$script:values[$env:XINGMANG_GROK_NAME])) { throw 'unowned PATH write' }
+  $script:values[$Name] = $Value
+}
+function Remove-ItemProperty { param($LiteralPath, $Name, $ErrorAction) $script:values.Remove($Name) }
+$answer = & { ${isolated} }
+$result = @{ raw = $script:values.Path; receipt = [string]$script:values[$env:XINGMANG_GROK_NAME]; answer = $answer }
+${buildPowerShellJsonOutputStatements('$result | ConvertTo-Json -Compress').join('\n')}
+`
+      const input = Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('XINGMANG_GROK_')))
+      const output = await runPowerShell(['-Command', mode === 'ConstrainedLanguage' ? constrainedWrapper : fixture], trustedEnv({
+        ...input, FIXTURE_MODE: mode, FIXTURE_PATH: state.raw, FIXTURE_RECEIPT: state.receipt, XINGMANG_CONSTRAINED_SCRIPT: fixture,
+      }))
+      if (mode === 'ConstrainedLanguage') assert.match(output, /^[\x00-\x7F]+$/)
+      const { raw, receipt, answer } = JSON.parse(output)
+      state = { raw, receipt }
+      return answer
+    }
+    assert.equal(await ensureDirectoryOnWindowsUserPath(directory, { receiptId, runPowerShell: runFixture }), 'added')
+    assert.equal(state.raw, original + ';' + directory)
+    assert.ok(state.receipt.includes(receiptId))
+    const added = state
+    assert.equal(await removeDirectoryFromWindowsUserPath(directory, { receiptId, runPowerShell: runFixture }), 'removed')
+    assert.deepEqual(state, { raw: original, receipt: '' })
+    state = { ...added, raw: 'D:\\Other;' + added.raw }
+    assert.equal(await removeDirectoryFromWindowsUserPath(directory, { onlyOwnedGrok: true, runPowerShell: runFixture }), 'absent')
+    assert.deepEqual(state, { raw: 'D:\\Other;' + added.raw, receipt: '' })
+  }
+}])
+
 const { buildClearUserProxyScript } = compiled('stale-proxy-environment')
 const { buildClearProviderOverridesScript, buildFindProviderOverridesScript } = compiled('diagnostic-fixes')
 const {
@@ -1354,8 +1480,6 @@ function runLaunchBroker(shell, script, cwd) {
     child.stdin?.end()
   })
 }
-
-const { buildAntigravityDesktopWindowsProcessScript, parseAntigravityDesktopWindowsProcesses } = compiled('antigravity-service')
 
 // Before opening the Antigravity desktop app the main process asks whether this
 // very Antigravity.exe is already running: a second copy exits at once and the

@@ -200,6 +200,70 @@ describe('Antigravity desktop install location on Windows', () => {
 })
 
 describe('installAntigravityDesktopWindows', () => {
+  it('stops before NSIS when a different copy starts during the asynchronous digest', async () => {
+    let running = false
+    const h = harness('windows-x64', {
+      beforeNewInstall: async () => { setImmediate(() => { running = true }) },
+      assertStoppedForNewInstall: async () => { if (running) throw new Error('正在运行') },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toThrow('正在运行')
+    expect(h.ran).toEqual([])
+    expect(fs.existsSync(cache)).toBe(false)
+  })
+
+  it('checks the synchronous feature gate even after the last process probe and progress notification', async () => {
+    let stopped = false
+    let notified = false
+    const h = harness('windows-x64', {
+      beforeNewInstall: async () => undefined,
+      assertStoppedForNewInstall: async () => { stopped = true },
+      onProgress: ({ phase }) => { if (phase === 'installing') notified = true },
+      assertNewInstallCurrent: () => { if (stopped && notified) throw new Error('安装已停用') },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toThrow('安装已停用')
+    expect(h.ran).toEqual([])
+  })
+
+  it('refuses a same-sized installer modified while the last process probe is pending', async () => {
+    const h = harness('windows-x64', {
+      beforeNewInstall: async () => undefined,
+      assertStoppedForNewInstall: async () => {
+        const installerPath = path.join(cache, 'antigravity-setup.exe')
+        fs.writeFileSync(installerPath, Buffer.alloc(installer.length))
+        fs.utimesSync(installerPath, 1, 1)
+      },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toThrow('校验后被修改')
+    expect(h.ran).toEqual([])
+    expect(fs.existsSync(cache)).toBe(false)
+  })
+
+  it('rechecks a fresh install after verification and stops before NSIS can close a running app', async () => {
+    const h = harness('windows-x64', { beforeNewInstall: async () => { throw new Error('正在运行') } })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toThrow('正在运行')
+    expect(h.verified).toHaveLength(1)
+    expect(h.ran).toEqual([])
+    expect(fs.existsSync(cache)).toBe(false)
+  })
+
+  it('never replaces an app that appeared during the final fresh-install check', async () => {
+    const h = harness('windows-x64', { beforeNewInstall: async () => {
+      fs.mkdirSync(path.dirname(executablePath), { recursive: true })
+      fs.writeFileSync(executablePath, 'other installer')
+    } })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toThrow('已安装')
+    expect(h.ran).toEqual([])
+    expect(fs.readFileSync(executablePath, 'utf8')).toBe('other installer')
+  })
+
+  it('still checks the installer bytes after an asynchronous fresh-install check', async () => {
+    const h = harness('windows-x64', { beforeNewInstall: async () => {
+      fs.writeFileSync(path.join(cache, 'antigravity-setup.exe'), 'changed')
+    } })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toThrow('校验后被修改')
+    expect(h.ran).toEqual([])
+  })
+
   it('reads Google\'s feed, downloads the installer, checks it and runs it silently', async () => {
     const h = harness()
 
@@ -387,6 +451,54 @@ describe('installAntigravityDesktopWindows from the bucket', () => {
     }, { bucketIndex: () => text(bucketIndex()), ...routes })
     return { ...h, fallbacks, routed }
   }
+
+  it('does not enter the vendor route after losing permission while trying the bucket', async () => {
+    const stopped = new Error('登录状态已变化')
+    let current = true
+    const h = bucketHarness('windows-x64', {
+      beforeDownload: async () => { if (!current) throw stopped },
+    }, { bucketIndex: () => { current = false; return text('missing', 404) } })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toBe(stopped)
+    expect(h.routed).toEqual([])
+    expect(requested(h.fetch)).toEqual([bucketIndexUrl])
+    expect(h.ran).toEqual([])
+  })
+
+  it('does not enter the stale bucket after a vendor failure and a window close', async () => {
+    const stopped = new Error('窗口已关闭')
+    let current = true
+    const h = bucketHarness('windows-x64', {
+      beforeDownload: async () => undefined,
+      assertNewInstallCurrent: () => { if (!current) throw stopped },
+    }, {
+      bucketIndex: () => text(bucketIndex('2020-01-01T00:00:00Z')),
+      feed: () => { current = false; throw new TypeError('fetch failed') },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toBe(stopped)
+    expect(requested(h.fetch)).toEqual([bucketIndexUrl, buildAntigravityDesktopFeedUrl('windows-x64')])
+    expect(h.ran).toEqual([])
+    expect(fs.existsSync(cache)).toBe(false)
+  })
+
+  it('stops before the installer request when permission changes after the Google feed', async () => {
+    let allowed = true
+    const stopped = new Error('安装已停用')
+    const h = bucketHarness('windows-x64', {
+      beforeDownload: async () => {
+        if (!allowed) {
+          allowed = true
+          throw stopped
+        }
+      },
+    }, {
+      bucketIndex: () => text(bucketIndex('2020-01-01T00:00:00Z')),
+      feed: () => { allowed = false; return text(feed('windows-x64')) },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toBe(stopped)
+    expect(requested(h.fetch)).toEqual([bucketIndexUrl, buildAntigravityDesktopFeedUrl('windows-x64')])
+    expect(h.verified).toEqual([])
+    expect(h.ran).toEqual([])
+  })
 
   it('installs the Google-signed installer from the bucket without asking Google', async () => {
     const h = bucketHarness()

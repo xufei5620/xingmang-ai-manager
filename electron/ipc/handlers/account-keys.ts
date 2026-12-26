@@ -50,14 +50,15 @@ export function describeImageSkillUpdate(result: XingmangAiSkillUpdateResult): A
   return result.warnings.some((warning) => imageSkillBusyPattern.test(warning)) ? { updated: false, busy: true } : { updated: false }
 }
 
-export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
+export function registerAccountKeyHandlers(ctx: IpcHandlerContext): () => void {
   const {
     options, registerTrustedHandler, service, accountService, sensitiveClipboard, invalidateAccountKeyCaches,
     keyReplacements, replacementSlot, logManagedCliFailures, automaticProvisioning, explicitProvisioning,
     backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
     noteKeyRevoked, assertKeyNotRevoked,
   } = ctx
-  registerTrustedHandler('account:sync-managed-cli-keys', async () => {
+  const setup = service.accountToolSetup
+  async function syncManagedCliKeys() {
     ctx.switchedSkillAccount = undefined
     await options.startupQuiet?.whenOver()
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
@@ -116,7 +117,8 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
       return { ...summary, imageSkillWarning }
     }
-  })
+  }
+  registerTrustedHandler('account:sync-managed-cli-keys', () => syncManagedCliKeys())
   // 首页「画图技能为旧版本」那句的「更新」（「星芒画图 skill 优化需求」A3）。不带参数：换哪几份、换成什么，都由主进程
   // 照这一版随包的文件定，界面给不了路径也给不了内容。客户改过的那份先另存成同名加 .bak 再换，存不成就不换。
   registerTrustedHandler('account:update-image-skill', async () => {
@@ -207,6 +209,9 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:revoke-key', async (_event, id: unknown) => {
     const keyId = parseAccountRevokeKeyId(id)
     const userId = accountService.getSessionState().account?.userId
+    // 撤完缓存就清了，先记下是哪个工具在用。
+    const inUse = userId && setup?.active && options.managedCliKeys
+      ? (await options.managedCliKeys.read(userId).catch(() => [])).find((entry) => entry.id === keyId)?.provider : undefined
     await revokeAccountKey({
       accountService,
       managedCliKeys: options.managedCliKeys,
@@ -217,6 +222,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     if (userId) {
       noteKeyRevoked(userId, keyId)
       await invalidateAccountKeyCaches(userId, keyId)
+      if (inUse && isActiveProviderId(inUse)) setup?.keyRevoked(inUse)
     }
   })
   // 「启用」不动这把密钥的明文、名字和分组，本机记着的工具密钥照旧对得上，所以不清缓存
@@ -292,4 +298,70 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
         previewOnboarding: options.previewOnboarding })
     })()
   })
+
+  // 自动写密钥整套在主进程做（M1-04e），用的是上面同一份签发、同一份写入。撤通道以后不再写。
+  function currentSetupAccount(): { scope: string } | null {
+    if (options.previewOnboarding || ctx.startupGate?.pending() || options.realmAccounts?.stalledAccount()) return null
+    // 正在登录、退出、切换：这时读到的还是上一个账号。
+    try { options.realmAccounts?.assertReady() } catch { return null }
+    const session = accountService.getSessionState()
+    if (!session.authenticated || !session.account) return null
+    const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    return { scope: JSON.stringify([siteId, session.account.userId, accountService.getSessionRevision?.() ?? null]) }
+  }
+  function currentSetupPerson(): string | null | undefined {
+    const stalled = options.realmAccounts?.stalledAccount()
+    if (stalled) return JSON.stringify([stalled.siteId, stalled.userId])
+    if (options.previewOnboarding || ctx.startupGate?.pending()) return undefined
+    try { options.realmAccounts?.assertReady() } catch { return undefined }
+    const session = accountService.getSessionState()
+    if (!session.authenticated || !session.account) return null
+    return JSON.stringify([accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov', session.account.userId])
+  }
+  setup?.bind({
+    account: currentSetupAccount,
+    person: currentSetupPerson,
+    async readConfig() {
+      const scope = currentSetupAccount()?.scope
+      const userId = accountService.getSessionState().account?.userId
+      if (!scope || !userId) return { ...service.getConfig(options.previewOnboarding), ownershipPending: true }
+      const keys = options.managedCliKeys ? await options.managedCliKeys.read(userId).catch(() => []) : []
+      if (currentSetupAccount()?.scope !== scope) return { ...service.getConfig(options.previewOnboarding), ownershipPending: true }
+      return service.getConfig(options.previewOnboarding, keys)
+    },
+    syncKeys: syncManagedCliKeys,
+    async configure({ provider, preferredModel, confirmExpiredReplacement }, assertCurrent) {
+      const outcome = await configureManagedClis(
+        confirmExpiredReplacement ? explicitProvisioning : automaticProvisioning,
+        {
+          fetchAvailableModels: (apiKey, request) => service.fetchAvailableModels(apiKey, request),
+          noteRouteFollowRestart: async (written) => { await service.noteRouteFollowRestart?.(written) },
+          // 客户确认的是「换掉到期的那把」，不是「盖掉我自己的配置」：来源照旧按自动那一档核对。
+          saveConfig: (payload, preview, check, ownership) => service.saveConfig(payload, preview, () => {
+            assertCurrent()
+            check?.()
+          }, ownership ? { ...ownership, automatic: true } : ownership),
+        },
+        [provider],
+        preferredModel ? { [provider]: preferredModel } : {},
+        options.previewOnboarding,
+        options.managedCliKeys,
+        'merge',
+        confirmExpiredReplacement ? 'explicit' : 'automatic',
+        [],
+        confirmExpiredReplacement === true,
+      )
+      logManagedCliFailures(outcome)
+      return outcome
+    },
+    async fillTemplates(retry) {
+      if (!service.fillToolTemplateDefaults) return { filled: [] }
+      const context = await ctx.readBackupAccountContext()
+      return service.fillToolTemplateDefaults((provider) => { options.backupStore.create(provider, 'pre-save', undefined, context) }, retry)
+    },
+  })
+  // 恢复成败都算结束；没恢复成的那种 account() 自己会答「还没有账号」。
+  const sessionSettled = () => setup?.accountChanged()
+  void ctx.accountSessionReady.then(sessionSettled, sessionSettled)
+  return () => setup?.bind(null)
 }

@@ -501,7 +501,144 @@ describe('Antigravity CLI install on a Mac', () => {
   })
 })
 
+describe('Antigravity CLI workbench downloads', () => {
+  it('does not start a vendor route after the bucket failed and the account changed', async () => {
+    const item = artifact('windows_amd64')
+    const route = countingVendorRoute()
+    const fetch = fakeFetch(item, { bucketIndex: () => new Response(null, { status: 404 }) })
+    const stopped = new Error('登录状态已变化')
+    let current = true
+    const options = windowsOptions(item, {
+      fetchImpl: fetch,
+      bucket: { onFallback: () => { current = false } },
+      beforeDownload: async () => { if (!current) throw stopped },
+      withVendorDownloadRoute: route.wrap,
+    })
+    await expect(installAntigravityCli(options)).rejects.toBe(stopped)
+    expect(route.calls).toBe(0)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the window after activating the vendor route, before the first Mac request', async () => {
+    const stopped = new Error('窗口已关闭')
+    let current = true
+    const options = macOptions(artifact('darwin_arm64'), {
+      bucket: undefined,
+      beforeDownload: async () => undefined,
+      assertNewInstallCurrent: () => { if (!current) throw stopped },
+      withVendorDownloadRoute: (operation) => {
+        current = false
+        return operation()
+      },
+    })
+    await expect(installAntigravityCli(options)).rejects.toBe(stopped)
+    expect(options.fetchImpl).not.toHaveBeenCalled()
+    expect(options.runDarwinProcess).not.toHaveBeenCalled()
+  })
+
+  it.each(['bucket', 'google'])('stops after the %s manifest without retrying or changing source when the gate rejects once', async (source) => {
+    const item = artifact('windows_amd64')
+    const fetch = fakeFetch(item)
+    const stopped = new Error('安装已停用')
+    let denied = false
+    const options = windowsOptions(item, {
+      fetchImpl: fetch,
+      bucket: source === 'bucket' ? {} : undefined,
+      beforeDownload: async () => {
+        if (fetch.mock.calls.length === 1 && !denied) {
+          denied = true
+          throw stopped
+        }
+      },
+    })
+    await expect(installAntigravityCli(options)).rejects.toBe(stopped)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(options.verifyWindowsExecutable).not.toHaveBeenCalled()
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+    expect(fs.existsSync(temporaryDirectory)).toBe(false)
+  })
+})
+
 describe('Antigravity CLI placement', () => {
+  it('refuses publication and PATH when the account changes during the final asynchronous digest', async () => {
+    let revoked = false
+    const options = windowsOptions(artifact('windows_amd64'), {
+      beforeNewInstall: async () => { setImmediate(() => { revoked = true }) },
+      assertNewInstallCurrent: () => { if (revoked) throw new Error('登录状态已变化') },
+    })
+    await expect(installAntigravityCli(options)).rejects.toThrow('登录状态已变化')
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+    expect(fs.existsSync(target.executablePath)).toBe(false)
+    expect(leftovers()).toEqual([])
+  })
+
+  it('does not publish a replacement substituted during the last process probe', async () => {
+    const item = artifact('windows_amd64')
+    const options = windowsOptions(item, {
+      beforeNewInstall: async () => undefined,
+      assertStoppedForNewInstall: async () => {
+        const pending = path.join(target.directory, leftovers()[0])
+        fs.renameSync(pending, path.join(temporaryDirectory, 'original'))
+        fs.writeFileSync(pending, Buffer.alloc(item.installed.length))
+      },
+    })
+    await expect(installAntigravityCli(options)).rejects.toThrow('SHA-256')
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+    expect(fs.existsSync(target.executablePath)).toBe(false)
+    expect(leftovers()).toEqual([])
+  })
+
+  it('refuses an agy that started elsewhere during the final digest on a Mac', async () => {
+    let running = false
+    const options = macOptions(artifact('darwin_arm64'), {
+      beforeNewInstall: async () => { setImmediate(() => { running = true }) },
+      assertStoppedForNewInstall: async () => { if (running) throw new Error('正在运行') },
+    })
+    await expect(installAntigravityCli(options)).rejects.toThrow('正在运行')
+    expect(fs.existsSync(target.executablePath)).toBe(false)
+    expect(leftovers()).toEqual([])
+  })
+
+  it('publishes a fresh install once and only then enables the command on Windows', async () => {
+    const item = artifact('windows_amd64')
+    const beforeNewInstall = vi.fn(async () => {
+      expect(fs.existsSync(target.executablePath)).toBe(false)
+    })
+    const options = windowsOptions(item, { beforeNewInstall })
+    await installAntigravityCli(options)
+    expect(beforeNewInstall).toHaveBeenCalledOnce()
+    expect(options.ensureWindowsUserPath).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(target.executablePath).equals(item.installed)).toBe(true)
+    expect(fs.statSync(target.executablePath).nlink).toBe(1)
+    expect(leftovers()).toEqual([])
+  })
+
+  it('keeps an agy that appeared during the download and leaves PATH alone', async () => {
+    const options = windowsOptions(artifact('windows_amd64'), {
+      beforeNewInstall: async () => {
+        fs.mkdirSync(target.directory, { recursive: true })
+        fs.writeFileSync(target.executablePath, 'other installer')
+      },
+    })
+    await expect(installAntigravityCli(options)).rejects.toThrow('已安装')
+    expect(fs.readFileSync(target.executablePath, 'utf8')).toBe('other installer')
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+    expect(leftovers()).toEqual([])
+  })
+
+  it('cancels a fresh install after verification without publishing or touching PATH', async () => {
+    const controller = new AbortController()
+    const options = windowsOptions(artifact('windows_amd64'), {
+      signal: controller.signal,
+      beforeNewInstall: async () => controller.abort(new Error('cancelled')),
+    })
+    await expect(installAntigravityCli(options)).rejects.toThrow('cancelled')
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+    expect(fs.existsSync(target.executablePath)).toBe(false)
+    expect(leftovers()).toEqual([])
+  })
+
   it('replaces an earlier agy in one step', async () => {
     const item = artifact('darwin_arm64')
     fs.mkdirSync(target.directory, { recursive: true })
