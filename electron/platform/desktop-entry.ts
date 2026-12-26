@@ -1,16 +1,27 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { app, ipcMain, nativeTheme } from 'electron'
+import { resolveActiveUiMode, type PackageUiMetadata } from '../package-ui'
+import { readUiTrialPreferenceSync } from '../ui-trial-preference'
 import { installRendererV2Platform } from './renderer-v2'
-import { installPlatformSystemApi } from './install-system-api'
+import { installPlatformAppearanceObserver, installPlatformSystemApi } from './install-system-api'
 import { platformAuditLogger } from './runtime-log-bridge'
 
+const applicationPackage = require('../../package.json') as PackageUiMetadata
+const trialPreference = readUiTrialPreferenceSync(app.getPath('userData'))
+const uiMode = resolveActiveUiMode({
+  isPackaged: app.isPackaged,
+  metadata: applicationPackage,
+  env: process.env,
+  trialPreference,
+})
 const requestedRenderer = process.env.XINGMANG_RENDERER?.trim()
 const usesDevServer = Boolean(process.env.VITE_DEV_SERVER_URL)
 const builtWithV2 = !usesDevServer && fs.existsSync(path.join(__dirname, '..', '..', 'dist', 'renderer-v2.flag'))
 // A file build must follow the renderer that was actually emitted. Only a
 // live dev server can select its renderer from the current environment.
-const rendererV2Enabled = usesDevServer ? requestedRenderer !== 'legacy' : builtWithV2
+// 1.0 新界面自绘窗口按钮，不启用 renderer-v2 与 titleBarOverlay 平台层。
+const rendererV2Enabled = uiMode.activeUi === 'classic' && (usesDevServer ? requestedRenderer !== 'legacy' : builtWithV2)
 if (rendererV2Enabled) {
   installRendererV2Platform(app)
   installPlatformSystemApi({
@@ -22,6 +33,12 @@ if (rendererV2Enabled) {
     }),
     log: platformAuditLogger(),
     onError: (error) => console.error('[renderer-v2 platform]', error instanceof Error ? error.message : 'Platform service failed'),
+  })
+} else if (uiMode.activeUi === '1.0') {
+  installPlatformAppearanceObserver({
+    app,
+    nativeTheme,
+    onError: (error) => console.error('[1.0 platform appearance]', error instanceof Error ? error.message : 'Appearance observer failed'),
   })
 }
 require('../main')

@@ -24,3 +24,8 @@ export const scenarios = collectScenarios(previewPages)
 export function findPreviewPage(id: string): PreviewPage | undefined {
   return Object.values(previewPages).find((page) => page.id === id)
 }
+
+/** 设置弹窗左边点的是设置里的编号，那一页自己的编号可能跟别处的页面重名而另取了。 */
+export function findSettingsPageId(section: string): string {
+  return Object.values(previewPages).find(({ id, place, highlightId }) => place === 'settings' && (highlightId ?? id) === section)?.id ?? section
+}

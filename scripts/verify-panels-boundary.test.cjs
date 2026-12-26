@@ -94,3 +94,51 @@ test('panels styles load nothing from the internet', () => {
     assert.equal(/url\(\s*['"]?(?:https?:)?\/\//.test(source), false, `${relative(file)} 不许从网上加载图片或字体`)
   }
 })
+
+// Windows and macOS ignore case in file names, so there './Transcript' may load transcript.ts instead of Transcript.tsx. Linux never shows it.
+test('no two modules in xingmang differ only by letter case', () => {
+  const seen = new Map()
+  for (const file of walk(path.join(repoRoot, 'xingmang')).filter((name) => /\.(?:tsx?|css)$/.test(name))) {
+    const name = relative(file).replace(/\.tsx?$/, '')
+    const other = seen.get(name.toLowerCase())
+    assert.ok(other === undefined || other === name, `${relative(file)} 和 ${other} 只差大小写，Windows 和 Mac 上会认错`)
+    seen.set(name.toLowerCase(), name)
+  }
+})
+
+function hostFiles(pattern) {
+  return walk(path.join(panelsRoot, 'host')).filter((file) => pattern.test(file) && !/\.test\.tsx?$/.test(file))
+}
+
+test('host/ only imports React, panels internals, and types from xingmang/core (never fixtures/preview)', () => {
+  const hostAllowedPackages = new Set(['react', 'react-dom', 'react-dom/client'])
+  const files = hostFiles(/\.tsx?$/)
+  assert.ok(files.length > 0, 'xingmang/panels/host 里应当有正式入口源码')
+  for (const file of files) {
+    for (const { specifier, typeOnly } of readImports(fs.readFileSync(file, 'utf8'))) {
+      if (!specifier.startsWith('.')) {
+        const core = specifier.startsWith('@xingmang/core/') || specifier === '@xingmang/core'
+        assert.ok(hostAllowedPackages.has(specifier) || (core && typeOnly), `${relative(file)} 不许引入 ${specifier}`)
+        continue
+      }
+      const target = path.relative(panelsRoot, path.resolve(path.dirname(file), specifier)).replaceAll('\\', '/')
+      const [area] = target.split('/')
+      if (target.startsWith('../core/')) assert.ok(typeOnly, `${relative(file)} 只许从 xingmang/core 引入类型`)
+      else assert.ok(['host', ...shippedDirectories, 'assets'].includes(area), `${relative(file)} 不许引入 ${target}`)
+    }
+  }
+})
+
+test('host/ uses window.xingmangUi without touching legacy bridge, network, storage, or credentials', () => {
+  const forbidden = [
+    { label: '直接联网', pattern: /\b(?:fetch|sendBeacon)\s*\(|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b/ },
+    { label: '浏览器存储', pattern: /\b(?:localStorage|sessionStorage|indexedDB)\b/ },
+    { label: '旧主进程桥或预览桥', pattern: /\bwindow\.xingmang(?:\.|\[|\b(?![A-Za-z0-9_]))|\bwindow\.xingmangPlatform\b|\bwindow\.xingmangPreview\b|\bipcRenderer\b/ },
+    { label: '密钥', pattern: /\b(?:apiKey|accessToken|refreshToken)\b|Bearer\s/ },
+    { label: '直接写 HTML', pattern: /\bdangerouslySetInnerHTML\b|\.innerHTML\b/ },
+  ]
+  for (const file of hostFiles(/\.tsx?$/)) {
+    const source = fs.readFileSync(file, 'utf8')
+    for (const { label, pattern } of forbidden) assert.equal(pattern.test(source), false, `${relative(file)} 不许${label}`)
+  }
+})

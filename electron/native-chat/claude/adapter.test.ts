@@ -10,6 +10,7 @@ import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   NATIVE_CHAT_GUARD_MESSAGES,
   NativeChatAdapterError,
+  type NativeChatAdapterEvent,
   type NativeChatGuardEvent,
 } from '../types'
 import {
@@ -469,6 +470,71 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       outputTokens: 19,
       totalTokens: 354,
     })
+  })
+
+  it.each(['complete', 'stop'])('2684-16: flushes held text and reasoning once on %s without leaking split secrets', async (outcome) => {
+    const sb = makeSandbox()
+    // Both channels end in "y", a prefix of the fake credential regardless of the random loopback token.
+    const secret = 'y-private-stream-test'
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: secret }),
+      allowLoopbackUpstream: true,
+      fetchImpl: async () => Response.json({}),
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'buffered-stream-tail',
+        FAKE_CLAUDE_STREAM_SECRET: secret,
+      },
+    })
+    const guard = createNativeChatGuard(adapter, { userHome: sb.homeDir, sensitiveValues: [secret] })
+    cleanups.push(() => guard.close({ reason: 'shutdown' }).then(() => undefined))
+    const adapterEvents: NativeChatAdapterEvent[] = []
+    const guardEvents: NativeChatGuardEvent[] = []
+    adapter.subscribe((event) => adapterEvents.push(event))
+    guard.subscribe((event) => guardEvents.push(event))
+    const opened = await guard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    if (!opened.ok) throw new Error('expected open')
+    const { nativeSessionId } = opened.data
+    const requestId = `tail-${outcome}`
+    const sent = await guard.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: outcome })
+    if (!sent.ok || !sent.data.accepted) throw new Error('expected accepted message')
+    const { turnId } = sent.data
+    const joined = (events: readonly NativeChatAdapterEvent[], channel: 'text' | 'reasoning') => events.map((event) =>
+      event.type === 'text-delta' && (event.channel ?? 'text') === channel ? event.delta : '',
+    ).join('')
+    const expectedText = '回答 [REDACTED] 末字y'
+    const expectedReasoning = '思考 [REDACTED] 尾字y'
+    if (outcome === 'stop') {
+      await vi.waitFor(() => expect(joined(guardEvents, 'text')).toBe(expectedText.slice(0, -1)))
+      expect(joined(guardEvents, 'reasoning')).toBe(expectedReasoning.slice(0, -1))
+      await expect(guard.stopTurn({ nativeSessionId, requestId, turnId })).resolves.toMatchObject({
+        ok: true, data: { stopped: true, forced: false },
+      })
+    }
+    const terminal = outcome === 'fail' ? 'turn-failed' : 'turn-completed'
+    await vi.waitFor(() => expect(adapterEvents.at(-1)?.type).toBe(terminal))
+    if (outcome === 'stop') {
+      // The adapter had not handed over its last held character when the guard
+      // closed the door. Losing it is accepted; reopening the door is not.
+      expect(joined(guardEvents, 'text')).toBe(expectedText.slice(0, -1))
+      expect(joined(guardEvents, 'reasoning')).toBe(expectedReasoning.slice(0, -1))
+      expect(guardEvents.some((event) => event.type === 'turn-completed')).toBe(false)
+    }
+    for (const events of outcome === 'stop' ? [adapterEvents] : [adapterEvents, guardEvents]) {
+      expect(joined(events, 'text')).toBe(expectedText)
+      expect(joined(events, 'reasoning')).toBe(expectedReasoning)
+      expect(events.at(-1)?.type).toBe(terminal)
+      if (outcome !== 'fail') expect(events.at(-1)).toMatchObject({ text: joined(events, 'text') })
+      const tails = events.filter((event) => event.type === 'text-delta' && event.delta === 'y')
+      expect(tails).toHaveLength(2)
+      for (const tail of tails) expect(tail).toMatchObject({ nativeSessionId, requestId, turnId })
+      expect(JSON.stringify(events)).not.toContain(secret)
+    }
   })
 
   it('isolates subagent frames, filters quiet <synthetic>, maps <synthetic> errors safely without leaking secrets, and supports single-turn exclusivity', async () => {

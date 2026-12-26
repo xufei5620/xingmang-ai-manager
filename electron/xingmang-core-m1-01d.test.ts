@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
   CHAT_VOICE_INPUT_STATES,
@@ -979,7 +980,7 @@ describe('xingmang/core M1-01 Batch 3 account, firstRun, chat additions & permis
     })
     expect(claudeInstrCompact.ok && claudeInstrCompact.data.compacted).toBe(true)
 
-    await backend.chat.sendMessage({ conversationId: claudeFastConv.data.conversationId, text: '执行任务' })
+    await backend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: claudeFastConv.data.conversationId, text: '执行任务' })
     const busyCompact = await backend.chat.compactContext({ conversationId: claudeFastConv.data.conversationId })
     expect(!busyCompact.ok && busyCompact.error.code).toBe('TURN_ALREADY_RUNNING')
     await backend.flushTurns()

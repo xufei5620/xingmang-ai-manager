@@ -1,0 +1,775 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import ts from 'typescript'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  UI_BACKEND_METHOD_IDS,
+  uiErr,
+  uiOk,
+  type AccountDomainService as CoreAccountDomainService,
+  type BillingDomainService as CoreBillingDomainService,
+  type ChatDomainService as CoreChatDomainService,
+} from '../../xingmang/core/index'
+import type { XingmangUiBridgeApi } from '../../xingmang/panels/host/bridge'
+import { createAccountWorkGate } from '../account-work-gate'
+import { RealmAccountError } from '../realm-account'
+import type { ApplicationUrlPolicy } from '../security'
+import {
+  uiBridgeEventChannels,
+  uiBridgeInvokeChannels,
+  type AccountDomainService,
+  type BillingDomainService,
+  type ChatDomainService,
+  type UiWindowService,
+  type XingmangUiApi,
+} from './contract'
+import { uiBridgeChannelPolicies } from './policy'
+import { registerUiBridgeHandlers, type UiBridgeMainWindow, type UiBridgeTargetFrame } from './register'
+import { uiBridgeValidators } from './validators'
+
+type AssertTrue<T extends true> = T
+type AssertAssignable<Target, _Source extends Target> = true
+
+// 编译期双向锁定：electron/ui-bridge/contract.ts 与 xingmang/core 及 host/bridge.ts 的方法与数据结构绝不漂移。
+type _AccountForward = AssertTrue<AssertAssignable<CoreAccountDomainService, AccountDomainService>>
+type _AccountBackward = AssertTrue<AssertAssignable<AccountDomainService, CoreAccountDomainService>>
+type _BillingForward = AssertTrue<AssertAssignable<CoreBillingDomainService, BillingDomainService>>
+type _BillingBackward = AssertTrue<AssertAssignable<BillingDomainService, CoreBillingDomainService>>
+type _ChatForward = AssertTrue<AssertAssignable<CoreChatDomainService, ChatDomainService>>
+type _ChatBackward = AssertTrue<AssertAssignable<ChatDomainService, CoreChatDomainService>>
+// `domains` 里每个领域的形状由页面自己的 declare module 补，这里看不到，单独只比它有哪几个入口；
+// 领域的方法由契约副本（core.test.ts）和 defineUiDomain 的类型核对。
+type _BridgeForward = AssertTrue<AssertAssignable<Omit<XingmangUiBridgeApi, 'domains'>, Omit<XingmangUiApi, 'domains'>>>
+type _BridgeBackward = AssertTrue<AssertAssignable<Omit<XingmangUiApi, 'domains'>, Omit<XingmangUiBridgeApi, 'domains'>>>
+type _DomainEntriesForward = AssertTrue<AssertAssignable<keyof XingmangUiBridgeApi['domains'], keyof XingmangUiApi['domains']>>
+type _DomainEntriesBackward = AssertTrue<AssertAssignable<keyof XingmangUiApi['domains'], keyof XingmangUiBridgeApi['domains']>>
+
+const TEST_URL_POLICY: ApplicationUrlPolicy = {
+  rendererRoot: 'C:\\app\\dist-panels',
+  packagedBaseUrl: 'xingmang://app/',
+}
+
+const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiBridgeInvokeChannels], readonly unknown[]> = {
+  'xingmang-ui:account.getCapabilities': [],
+  'xingmang-ui:account.getSession': [],
+  'xingmang-ui:account.login': [{ identifier: 'user@example.test', loginPassword: 'login-secret-1', rememberLogin: true }],
+  'xingmang-ui:account.submitTwoFactorCode': [{ twoFactorCode: '654321' }],
+  'xingmang-ui:account.reauthenticate': [{ identifier: 'user@example.test', loginPassword: 'reauth-secret-2' }],
+  'xingmang-ui:account.getRememberedLogin': [],
+  'xingmang-ui:account.clearRememberedLogin': [],
+  'xingmang-ui:account.sendRegistrationCode': [{ email: 'new@example.test' }],
+  'xingmang-ui:account.register': [{ username: 'newuser', email: 'new@example.test', registerPassword: 'register-secret-3' }],
+  'xingmang-ui:account.sendPasswordResetCode': [{ email: 'reset@example.test' }],
+  'xingmang-ui:account.resetPassword': [{ email: 'reset@example.test', resetInput: 'reset-token-secret-4', newLoginPassword: 'reset-new-secret-5' }],
+  'xingmang-ui:account.listSavedAccounts': [],
+  'xingmang-ui:account.switchSavedAccount': [{ savedAccountId: 'saved-xm-7' }],
+  'xingmang-ui:account.removeSavedAccount': [{ savedAccountId: 'saved-xm-7' }],
+  'xingmang-ui:account.logout': [],
+  'xingmang-ui:account.getProfile': [],
+  'xingmang-ui:account.updateDisplayName': [{ displayName: '客户甲' }],
+  'xingmang-ui:account.changePassword': [{ currentPassword: 'old-secret-6', newPassword: 'new-secret-7' }],
+  'xingmang-ui:account.listLoginDevices': [],
+  'xingmang-ui:account.revokeLoginDevice': [{ deviceSessionId: 'dev-xm-7-other-1' }],
+  'xingmang-ui:account.revokeOtherLoginDevices': [],
+
+  'xingmang-ui:billing.getCapabilities': [],
+  'xingmang-ui:billing.getBalance': [],
+  'xingmang-ui:billing.topup.getTopupInfo': [],
+  'xingmang-ui:billing.topup.quoteTopupAmount': [{ amount: 50 }],
+  'xingmang-ui:billing.topup.createTopupPayment': [{ amount: 50, paymentMethod: 'alipay' }],
+  'xingmang-ui:billing.topup.closePaymentWindow': [],
+  'xingmang-ui:billing.topup.listTopupOrders': [{ page: 1, pageSize: 20, keyword: 'order' }],
+  'xingmang-ui:billing.topup.redeemTopupCode': [{ code: 'REDEEM-SECRET-CODE-88' }],
+  'xingmang-ui:billing.topup.transferAffiliateQuota': [{ quota: 12.5 }],
+  'xingmang-ui:billing.topup.openInvoicePortal': [],
+  'xingmang-ui:billing.subscription.listPlans': [],
+  'xingmang-ui:billing.subscription.getSelf': [],
+  'xingmang-ui:billing.subscription.updateBillingPreference': [{ preference: 'subscription_first' }],
+  'xingmang-ui:billing.subscription.createSubscriptionPayment': [{ planId: 9, provider: 'epay', paymentMethod: 'alipay' }],
+  'xingmang-ui:billing.subscription.purchaseWithBalance': [{ planId: 9 }],
+  'xingmang-ui:billing.subscription.closePaymentWindow': [],
+
+  'xingmang-ui:chat.listProviders': [{ includeUnverified: false }],
+  'xingmang-ui:chat.getDefaultProvider': [],
+  'xingmang-ui:chat.setDefaultProvider': [{ providerId: 'dsh' }],
+  'xingmang-ui:chat.getProviderOptions': [{ providerId: 'claude', conversationId: 'conv-1', pendingAttachmentIds: ['att-1'] }],
+  'xingmang-ui:chat.getDefaults': [{ providerId: 'codex' }],
+  'xingmang-ui:chat.updateDefaults': [{ providerId: 'codex', modelId: 'gpt-5.4', reasoningEffort: 'high', permissionMode: 'ask', interactionMode: 'default', fastMode: false }],
+  'xingmang-ui:chat.selectAttachments': [{ source: 'dialog', providerId: 'claude', allowedKinds: ['image', 'text'] }],
+  'xingmang-ui:chat.removeAttachment': [{ attachmentId: 'att-1', conversationId: 'conv-1' }],
+  'xingmang-ui:chat.selectProjectFolder': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.listConversations': [{ providerId: 'claude', limit: 20 }],
+  'xingmang-ui:chat.getConversation': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.getFileChangeDiff': [{ conversationId: 'conv-1', changeId: 'change-1' }],
+  'xingmang-ui:chat.openFileChangeInSystemApp': [{ conversationId: 'conv-1', changeId: 'change-1' }],
+  'xingmang-ui:chat.revealFileChangeInFolder': [{ conversationId: 'conv-1', changeId: 'change-1' }],
+  'xingmang-ui:chat.createConversation': [{ providerId: 'claude', billingSourceKind: 'xingmang-account', title: '新对话', permissionMode: 'ask', interactionMode: 'default' }],
+  'xingmang-ui:chat.updateConversationOptions': [{ conversationId: 'conv-1', permissionMode: 'accept-edits' }],
+  'xingmang-ui:chat.sendMessage': [{ conversationId: 'conv-1', clientRequestId: '6f3d1c2a-0b7e-4c55-9a0e-1d2f3a4b5c6d', text: 'SECRET_PROMPT_BODY_999', permissionMode: 'ask' }],
+  'xingmang-ui:chat.stopTurn': [{ conversationId: 'conv-1', turnId: 'turn-1' }],
+  'xingmang-ui:chat.respondInteractiveRequest': [{ kind: 'permission', conversationId: 'conv-1', requestId: 'req-1', decision: 'allow-once' }],
+  'xingmang-ui:chat.openInNativeApp': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.forkConversationToCli': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.compactContext': [{ conversationId: 'conv-1', instructions: 'SECRET_COMPACT_INST_101' }],
+  'xingmang-ui:chat.getVoiceInputState': [],
+  'xingmang-ui:chat.downloadVoiceModel': [],
+  'xingmang-ui:chat.cancelVoiceModelDownload': [],
+  'xingmang-ui:chat.openSystemMicrophoneSettings': [],
+  'xingmang-ui:chat.startVoiceInput': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.stopVoiceInput': [{ cancel: false }],
+
+  'xingmang-ui:window.getState': [],
+  'xingmang-ui:window.minimize': [],
+  'xingmang-ui:window.toggleMaximize': [],
+  'xingmang-ui:window.close': [],
+  'xingmang-ui:window.reportReady': [{ busy: false, work: [] }],
+}
+
+function createBridgeFixture(overrides?: {
+  revision?: () => number
+  busy?: () => boolean
+  released?: () => boolean
+  mainWindowDestroyed?: () => boolean
+  frameDetached?: () => boolean
+}) {
+  let revision = 1
+  const revisionFn = overrides?.revision ?? (() => revision)
+  const accountWork = createAccountWorkGate({
+    assertReady() {
+      if (overrides?.busy?.()) throw new Error('账号正在切换')
+    },
+    revision: revisionFn,
+  })
+
+  const handlers = new Map<string, (...args: unknown[]) => unknown>()
+  const handle = vi.fn((channel: string, handler: (...args: unknown[]) => unknown) => {
+    handlers.set(channel, handler)
+  })
+  const removeHandler = vi.fn((channel: string) => {
+    handlers.delete(channel)
+  })
+
+  const mainFrame: UiBridgeTargetFrame & { detached: boolean; isDestroyed(): boolean } = {
+    url: 'xingmang://app/index.html',
+    get detached() {
+      return overrides?.frameDetached?.() ?? false
+    },
+    isDestroyed: () => false,
+    send: vi.fn(),
+  }
+
+  const mainWindow: UiBridgeMainWindow = {
+    isDestroyed: () => overrides?.mainWindowDestroyed?.() ?? false,
+    webContents: {
+      isDestroyed: () => false,
+      getURL: () => 'xingmang://app/index.html',
+      mainFrame,
+    },
+  }
+
+  const listeners = {
+    account: new Set<(event: unknown) => void>(),
+    billing: new Set<(event: unknown) => void>(),
+    chat: new Set<(event: unknown) => void>(),
+    window: new Set<(event: unknown) => void>(),
+  }
+
+  const okAsync = () => vi.fn(async () => uiOk({ ok: true }))
+  const account: AccountDomainService = {
+    getCapabilities: okAsync() as never,
+    getSession: okAsync() as never,
+    login: okAsync() as never,
+    submitTwoFactorCode: okAsync() as never,
+    reauthenticate: okAsync() as never,
+    getRememberedLogin: okAsync() as never,
+    clearRememberedLogin: okAsync() as never,
+    sendRegistrationCode: okAsync() as never,
+    register: okAsync() as never,
+    sendPasswordResetCode: okAsync() as never,
+    resetPassword: okAsync() as never,
+    listSavedAccounts: okAsync() as never,
+    switchSavedAccount: okAsync() as never,
+    removeSavedAccount: okAsync() as never,
+    logout: okAsync() as never,
+    getProfile: okAsync() as never,
+    updateDisplayName: okAsync() as never,
+    changePassword: okAsync() as never,
+    listLoginDevices: okAsync() as never,
+    revokeLoginDevice: okAsync() as never,
+    revokeOtherLoginDevices: okAsync() as never,
+    subscribe(listener) {
+      listeners.account.add(listener as (event: unknown) => void)
+      return () => listeners.account.delete(listener as (event: unknown) => void)
+    },
+  }
+
+  const billing: BillingDomainService = {
+    getCapabilities: okAsync() as never,
+    getBalance: okAsync() as never,
+    topup: {
+      getTopupInfo: okAsync() as never,
+      quoteTopupAmount: okAsync() as never,
+      createTopupPayment: okAsync() as never,
+      closePaymentWindow: okAsync() as never,
+      listTopupOrders: okAsync() as never,
+      redeemTopupCode: okAsync() as never,
+      transferAffiliateQuota: okAsync() as never,
+      openInvoicePortal: okAsync() as never,
+    },
+    subscription: {
+      listPlans: okAsync() as never,
+      getSelf: okAsync() as never,
+      updateBillingPreference: okAsync() as never,
+      createSubscriptionPayment: okAsync() as never,
+      purchaseWithBalance: okAsync() as never,
+      closePaymentWindow: okAsync() as never,
+    },
+    subscribe(listener) {
+      listeners.billing.add(listener as (event: unknown) => void)
+      return () => listeners.billing.delete(listener as (event: unknown) => void)
+    },
+  }
+
+  const chat: ChatDomainService = {
+    listProviders: okAsync() as never,
+    getDefaultProvider: okAsync() as never,
+    setDefaultProvider: okAsync() as never,
+    getProviderOptions: okAsync() as never,
+    getDefaults: okAsync() as never,
+    updateDefaults: okAsync() as never,
+    selectAttachments: okAsync() as never,
+    removeAttachment: okAsync() as never,
+    selectProjectFolder: okAsync() as never,
+    listConversations: okAsync() as never,
+    getConversation: okAsync() as never,
+    getFileChangeDiff: okAsync() as never,
+    openFileChangeInSystemApp: okAsync() as never,
+    revealFileChangeInFolder: okAsync() as never,
+    createConversation: okAsync() as never,
+    updateConversationOptions: okAsync() as never,
+    sendMessage: okAsync() as never,
+    stopTurn: okAsync() as never,
+    respondInteractiveRequest: okAsync() as never,
+    openInNativeApp: okAsync() as never,
+    forkConversationToCli: okAsync() as never,
+    compactContext: okAsync() as never,
+    getVoiceInputState: okAsync() as never,
+    downloadVoiceModel: okAsync() as never,
+    cancelVoiceModelDownload: okAsync() as never,
+    openSystemMicrophoneSettings: okAsync() as never,
+    startVoiceInput: okAsync() as never,
+    stopVoiceInput: okAsync() as never,
+    subscribe(listener) {
+      listeners.chat.add(listener as (event: unknown) => void)
+      return () => listeners.chat.delete(listener as (event: unknown) => void)
+    },
+  }
+
+  const windowService: UiWindowService = {
+    getState: okAsync() as never,
+    minimize: okAsync() as never,
+    toggleMaximize: okAsync() as never,
+    close: okAsync() as never,
+    reportReady: okAsync() as never,
+    subscribe(listener) {
+      listeners.window.add(listener as (event: unknown) => void)
+      return () => listeners.window.delete(listener as (event: unknown) => void)
+    },
+  }
+
+  const runtimeLog = {
+    log: vi.fn(),
+    exception: vi.fn(),
+  }
+
+  const dispose = registerUiBridgeHandlers({
+    mainWindow: () => mainWindow,
+    isRendererReleased: overrides?.released,
+    urlPolicy: TEST_URL_POLICY,
+    runtimeLog,
+    accountWork,
+    accountSessionReady: Promise.resolve(),
+    getSessionRevision: revisionFn,
+    account,
+    billing,
+    chat,
+    windowService,
+    ipcMain: { handle, removeHandler },
+  })
+
+  function trustedEvent(url = 'xingmang://app/index.html', sender?: unknown, senderFrame?: unknown) {
+    const frame = senderFrame ?? mainFrame
+    const webContents = sender ?? mainWindow.webContents
+    return { sender: webContents, senderFrame: frame }
+  }
+
+  return {
+    handlers,
+    handle,
+    removeHandler,
+    mainWindow,
+    mainFrame,
+    listeners,
+    account,
+    billing,
+    chat,
+    windowService,
+    runtimeLog,
+    accountWork,
+    setRevision(next: number) {
+      revision = next
+    },
+    trustedEvent,
+    dispose,
+  }
+}
+
+describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 5 window methods (70 total)', () => {
+    const expectedDomainChannels = UI_BACKEND_METHOD_IDS
+      .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
+      .map((id) => `xingmang-ui:${id}`)
+      .sort()
+    const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
+
+    expect(registeredChannels).toHaveLength(70)
+    expect(registeredChannels).toEqual([
+      ...expectedDomainChannels,
+      'xingmang-ui:window.close',
+      'xingmang-ui:window.getState',
+      'xingmang-ui:window.minimize',
+      'xingmang-ui:window.reportReady',
+      'xingmang-ui:window.toggleMaximize',
+    ].sort())
+
+    expect(Object.keys(uiBridgeChannelPolicies).sort()).toEqual(registeredChannels)
+    expect(Object.keys(uiBridgeValidators).sort()).toEqual(registeredChannels)
+    expect(Object.values(uiBridgeEventChannels).sort()).toEqual([
+      'xingmang-ui:account.event',
+      'xingmang-ui:billing.event',
+      'xingmang-ui:chat.event',
+      'xingmang-ui:window.event',
+    ])
+
+    const fixture = createBridgeFixture()
+    expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
+    fixture.dispose()
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(70)
+    expect(fixture.listeners.account.size).toBe(0)
+    expect(fixture.listeners.billing.size).toBe(0)
+    expect(fixture.listeners.chat.size).toBe(0)
+    expect(fixture.listeners.window.size).toBe(0)
+  })
+
+  it('registers every channel through shared createTrustedIpcRegistrar with zero direct ipcMain.handle exceptions (I4)', () => {
+    const registerSource = fs.readFileSync(path.join(__dirname, 'register.ts'), 'utf8')
+    const domainsSource = fs.readFileSync(path.join(__dirname, 'domains', 'register.ts'), 'utf8')
+    const registrarSource = fs.readFileSync(path.join(__dirname, 'registrar.ts'), 'utf8')
+    expect(registerSource).toContain('createUiBridgeRegistrar(')
+    expect(domainsSource).toContain('createUiBridgeRegistrar(')
+    expect(registrarSource).toContain('return createTrustedIpcRegistrar<')
+    for (const source of [registerSource, domainsSource, registrarSource]) {
+      expect(source).not.toMatch(/ipcMain\.handle|ipc\.handle/)
+    }
+  })
+
+  it('fails TypeScript compilation if any channel is omitted from uiBridgeChannelPolicies', () => {
+    const policyPath = path.join(__dirname, 'policy.ts')
+    const brokenPolicy = fs.readFileSync(policyPath, 'utf8')
+      .replace("  'xingmang-ui:window.close': { log: 'quiet-success', account: 'none' },\n", '')
+    const tsconfig = ts.readConfigFile(path.join(__dirname, '..', '..', 'tsconfig.electron.json'), ts.sys.readFile)
+    const parsed = ts.parseJsonConfigFileContent(tsconfig.config, ts.sys, path.join(__dirname, '..', '..'))
+    const host = ts.createCompilerHost(parsed.options)
+    const origGetSourceFile = host.getSourceFile.bind(host)
+    host.getSourceFile = (fileName, languageVersion, ...rest) => {
+      if (path.resolve(fileName) === path.resolve(policyPath)) {
+        return ts.createSourceFile(fileName, brokenPolicy, languageVersion, true)
+      }
+      return origGetSourceFile(fileName, languageVersion, ...rest)
+    }
+    const program = ts.createProgram([policyPath], parsed.options, host)
+    const sourceFile = program.getSourceFile(policyPath)!
+    const diagnostics = program.getSemanticDiagnostics(sourceFile)
+    expect(diagnostics.some((diag) => diag.code === 2741)).toBe(true)
+  })
+
+  it('rejects other windows, subframes, untrusted URLs, and extra positional arguments on every single channel', async () => {
+    const fixture = createBridgeFixture()
+    const otherWindowContents = { isDestroyed: () => false, getURL: () => 'xingmang://app/index.html', mainFrame: fixture.mainFrame }
+    const subframe = { url: 'xingmang://app/index.html', detached: false, isDestroyed: () => false, send: vi.fn() }
+    const untrustedFrame = { url: 'https://evil.example/payload', detached: false, isDestroyed: () => false, send: vi.fn() }
+
+    for (const channel of Object.values(uiBridgeInvokeChannels)) {
+      const handler = fixture.handlers.get(channel)!
+      expect(() => handler(fixture.trustedEvent('xingmang://app/index.html', otherWindowContents, fixture.mainFrame), ...VALID_SAMPLE_ARGS[channel]))
+        .toThrow('已拒绝来自非应用页面的操作请求')
+      expect(() => handler(fixture.trustedEvent('xingmang://app/index.html', fixture.mainWindow.webContents, subframe), ...VALID_SAMPLE_ARGS[channel]))
+        .toThrow('已拒绝来自非应用页面的操作请求')
+      expect(() => handler(fixture.trustedEvent('https://evil.example/', fixture.mainWindow.webContents, untrustedFrame), ...VALID_SAMPLE_ARGS[channel]))
+        .toThrow('已拒绝来自非应用页面的操作请求')
+
+      const extraArgs = VALID_SAMPLE_ARGS[channel].length === 0
+        ? [undefined, { extraPositional: true }]
+        : [...VALID_SAMPLE_ARGS[channel], { extraPositional: true }]
+      const expectedValidationCode = channel.startsWith('xingmang-ui:window.') && channel !== uiBridgeInvokeChannels.windowReportReady
+        ? 'UNAVAILABLE'
+        : 'INVALID_INPUT'
+      await expect(Promise.resolve().then(() => handler(fixture.trustedEvent(), ...extraArgs)))
+        .resolves.toMatchObject({ ok: false, error: { code: expectedValidationCode, retryable: false, actionHint: 'none' } })
+      await expect(Promise.resolve(handler(fixture.trustedEvent(), ...VALID_SAMPLE_ARGS[channel])))
+        .resolves.toEqual(uiOk({ ok: true }))
+    }
+
+    fixture.dispose()
+  })
+
+  it('rejects extra object fields, oversized strings, out-of-range numbers, and unknown IDs/enums', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const run = (channel: keyof typeof VALID_SAMPLE_ARGS, ...args: unknown[]) => (
+      Promise.resolve().then(() => fixture.handlers.get(channel)!(ev, ...args))
+    )
+
+    await expect(run('xingmang-ui:account.login', { identifier: 'u', loginPassword: 'p', admin: true }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:account.login', { identifier: 'u', loginPassword: 'x'.repeat(4097) }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:account.switchSavedAccount', { savedAccountId: '../etc/passwd' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.topup.quoteTopupAmount', { amount: 0 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.topup.quoteTopupAmount', { amount: 12.5 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.topup.listTopupOrders', { pageSize: 101 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.subscription.updateBillingPreference', { preference: 'free-mode' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:billing.subscription.createSubscriptionPayment', { planId: 1, provider: 'stripe', paymentMethod: 'alipay' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.setDefaultProvider', { providerId: 'bad provider!' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.updateDefaults', { providerId: 'claude', permissionMode: 'root' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.updateDefaults', { providerId: 'claude', interactionMode: 'god' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.createConversation', { providerId: 'claude', billingSourceKind: 'stolen' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.selectAttachments', { allowedKinds: ['executable'] }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.sendMessage', { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'a'.repeat(200_001) }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:chat.respondInteractiveRequest', {
+      kind: 'permission',
+      conversationId: 'conv-1',
+      requestId: 'req-1',
+      decision: 'allow-forever',
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:window.reportReady', { busy: false, work: ['unknown-work'] }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:window.reportReady', { busy: false, work: [], extra: 1 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+
+    fixture.dispose()
+  })
+
+  it('requires a well-formed clientRequestId on every send and passes it through', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const send = fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!
+    for (const clientRequestId of [undefined, '', 'a b', '../x', 'a'.repeat(65), 7]) {
+      await expect(Promise.resolve().then(() => send(ev, { conversationId: 'conv-1', text: 'hi', clientRequestId })))
+        .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(fixture.chat.sendMessage).not.toHaveBeenCalled()
+    await send(ev, { conversationId: 'conv-1', text: 'hi', clientRequestId: 'send-1' })
+    expect(fixture.chat.sendMessage).toHaveBeenCalledExactlyOnceWith({ conversationId: 'conv-1', text: 'hi', clientRequestId: 'send-1' })
+    fixture.dispose()
+  })
+
+  it('accepts plan answers and numbered file-change references but no file paths', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const run = (channel: keyof typeof VALID_SAMPLE_ARGS, arg: unknown) => (
+      Promise.resolve().then(() => fixture.handlers.get(channel)!(ev, arg))
+    )
+    const invalid = { ok: false, error: { code: 'INVALID_INPUT' } }
+    await expect(run('xingmang-ui:chat.respondInteractiveRequest', { kind: 'plan', conversationId: 'conv-1', requestId: 'req-1', decision: 'allow-always' }))
+      .resolves.toMatchObject(invalid)
+    for (const channel of ['xingmang-ui:chat.getFileChangeDiff', 'xingmang-ui:chat.openFileChangeInSystemApp', 'xingmang-ui:chat.revealFileChangeInFolder'] as const) {
+      await expect(run(channel, { conversationId: 'conv-1', changeId: '../../etc/passwd' })).resolves.toMatchObject(invalid)
+      await expect(run(channel, { conversationId: 'conv-1', changeId: 'change-1', path: '/etc/passwd' })).resolves.toMatchObject(invalid)
+      await expect(run(channel, { conversationId: 'conv-1', changeId: 'change-1' })).resolves.toEqual(uiOk({ ok: true }))
+    }
+    fixture.dispose()
+  })
+
+  it('never leaks secret inputs, codes, or error text on secret channels', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const secrets = [
+      'SECRET_PASS_111',
+      '2FA_SECRET_222',
+      'REAUTH_SECRET_333',
+      'REMEMBERED_SECRET_000',
+      'REGISTER_SECRET_444',
+      'RESET_TOKEN_SECRET_555',
+      'CHANGE_OLD_666',
+      'CHANGE_NEW_777',
+      'REDEEM_SECRET_888',
+      'CHAT_SECRET_PROMPT_999',
+    ]
+
+    vi.mocked(fixture.account.login).mockRejectedValueOnce(new Error('bad password SECRET_PASS_111'))
+    vi.mocked(fixture.account.getRememberedLogin).mockRejectedValueOnce(new Error('decrypt failed REMEMBERED_SECRET_000'))
+    vi.mocked(fixture.billing.topup.redeemTopupCode).mockRejectedValueOnce(new Error('invalid code REDEEM_SECRET_888'))
+    vi.mocked(fixture.chat.sendMessage).mockResolvedValueOnce(uiOk({
+      accepted: true,
+      conversationId: 'conv-1',
+      turnId: 't1',
+      userMessageId: 'm1',
+    }))
+
+    await expect(fixture.handlers.get('xingmang-ui:account.login')!(ev, { identifier: 'u', loginPassword: 'SECRET_PASS_111' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    await expect(fixture.handlers.get('xingmang-ui:account.getRememberedLogin')!(ev))
+      .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    await fixture.handlers.get('xingmang-ui:account.submitTwoFactorCode')!(ev, { twoFactorCode: '2FA_SECRET_222' })
+    await fixture.handlers.get('xingmang-ui:account.reauthenticate')!(ev, { loginPassword: 'REAUTH_SECRET_333' })
+    await fixture.handlers.get('xingmang-ui:account.register')!(ev, { username: 'u', email: 'u@example.test', registerPassword: 'REGISTER_SECRET_444' })
+    await fixture.handlers.get('xingmang-ui:account.resetPassword')!(ev, { email: 'u@example.test', resetInput: 'RESET_TOKEN_SECRET_555', newLoginPassword: 'CHANGE_NEW_777' })
+    await fixture.handlers.get('xingmang-ui:account.changePassword')!(ev, { currentPassword: 'CHANGE_OLD_666', newPassword: 'CHANGE_NEW_777' })
+    await expect(fixture.handlers.get('xingmang-ui:billing.topup.redeemTopupCode')!(ev, { code: 'REDEEM_SECRET_888' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    await fixture.handlers.get('xingmang-ui:chat.sendMessage')!(ev, { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'CHAT_SECRET_PROMPT_999' })
+
+    const logged = JSON.stringify(fixture.runtimeLog.log.mock.calls)
+    for (const secret of secrets) {
+      expect(logged).not.toContain(secret)
+    }
+    fixture.dispose()
+  })
+
+  it('logs ok:false responses across normal, quiet-success, and secret policies without leaking inputs or customer messages', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+
+    vi.mocked(fixture.billing.topup.quoteTopupAmount).mockResolvedValueOnce(
+      uiErr('INVALID_INPUT', 'SECRET_MSG_NORMAL_111') as never,
+    )
+    vi.mocked(fixture.billing.getBalance).mockResolvedValueOnce(
+      uiErr('NETWORK_ERROR', 'SECRET_MSG_QUIET_222', { retryable: true, actionHint: 'retry' }) as never,
+    )
+    vi.mocked(fixture.account.login).mockResolvedValueOnce(
+      uiErr('INVALID_CREDENTIALS', 'SECRET_MSG_SECRET_333') as never,
+    )
+
+    await fixture.handlers.get(uiBridgeInvokeChannels.billingTopupQuoteTopupAmount)!(ev, { amount: 50 })
+    await fixture.handlers.get(uiBridgeInvokeChannels.billingGetBalance)!(ev)
+    await fixture.handlers.get(uiBridgeInvokeChannels.accountLogin)!(ev, {
+      identifier: 'INPUT_SECRET_USER_999',
+      loginPassword: 'INPUT_SECRET_PASS_888',
+    })
+
+    const calls = fixture.runtimeLog.log.mock.calls
+    for (const [channel, errorCode] of [
+      [uiBridgeInvokeChannels.billingTopupQuoteTopupAmount, 'INVALID_INPUT'],
+      [uiBridgeInvokeChannels.billingGetBalance, 'NETWORK_ERROR'],
+      [uiBridgeInvokeChannels.accountLogin, 'INVALID_CREDENTIALS'],
+    ]) {
+      expect(calls).toContainEqual([
+        'warn',
+        'ipc',
+        channel,
+        '1.0 通道返回失败结果',
+        expect.objectContaining({ errorCode, durationMs: expect.any(Number) }),
+      ])
+    }
+    const serialized = JSON.stringify(calls)
+    expect(serialized).not.toContain('SECRET_MSG_NORMAL_111')
+    expect(serialized).not.toContain('SECRET_MSG_QUIET_222')
+    expect(serialized).not.toContain('SECRET_MSG_SECRET_333')
+    expect(serialized).not.toContain('INPUT_SECRET_USER_999')
+    expect(serialized).not.toContain('INPUT_SECRET_PASS_888')
+    fixture.dispose()
+  })
+
+  it('returns structured UiResult instead of throwing for validation, busy/mid-flight account switches, and unexpected failures across all 4 domains', async () => {
+    let busy = false
+    const fixture = createBridgeFixture({ busy: () => busy })
+    const ev = fixture.trustedEvent()
+
+    // 1. 校验失败返回 INVALID_INPUT / UNAVAILABLE，不抛错
+    const invoke = (channel: keyof typeof VALID_SAMPLE_ARGS, ...args: unknown[]) => (
+      Promise.resolve().then(() => fixture.handlers.get(channel)!(ev, ...args))
+    )
+    await expect(invoke(uiBridgeInvokeChannels.accountGetProfile, { extra: true }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, { planId: 0 }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.chatSendMessage, { conversationId: 'conv-1', clientRequestId: 'send-1', text: '' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.windowGetState, { extra: true }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: false, actionHint: 'none' } })
+    await expect(invoke(uiBridgeInvokeChannels.windowReportReady, { busy: false, work: ['bad'] }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
+
+    // 2. 正在换账号（BUSY）与做到一半换账号（用购买订阅测试）统一返回 ACCOUNT_SWITCHED 且禁止出现「请重试」
+    busy = true
+    for (const [channel, args] of [
+      [uiBridgeInvokeChannels.accountGetProfile, []],
+      [uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, [{ planId: 9 }]],
+      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', clientRequestId: 'send-1', text: 'hello' }]],
+    ] as const) {
+      const result = await fixture.handlers.get(channel)!(ev, ...args) as { ok: boolean; error: { code: string; customerMessage: string; retryable: boolean } }
+      expect(result).toEqual({
+        ok: false,
+        error: {
+          code: 'ACCOUNT_SWITCHED',
+          customerMessage: '账号已变化，请在原账号中核对操作结果。',
+          retryable: false,
+          actionHint: 'none',
+        },
+      })
+      expect(result.error.customerMessage).not.toContain('请重试')
+    }
+    busy = false
+
+    vi.mocked(fixture.account.getProfile).mockRejectedValueOnce(new RealmAccountError('BUSY'))
+    vi.mocked(fixture.billing.subscription.purchaseWithBalance).mockImplementationOnce(async () => {
+      fixture.setRevision(2)
+      return uiOk({ ok: true } as never)
+    })
+    vi.mocked(fixture.chat.sendMessage).mockImplementationOnce(async () => {
+      fixture.setRevision(3)
+      return uiOk({ accepted: true } as never)
+    })
+
+    for (const [channel, args] of [
+      [uiBridgeInvokeChannels.accountGetProfile, []],
+      [uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, [{ planId: 9 }]],
+      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', clientRequestId: 'send-1', text: 'hello' }]],
+    ] as const) {
+      const result = await fixture.handlers.get(channel)!(ev, ...args) as { ok: boolean; error: { code: string; customerMessage: string; retryable: boolean } }
+      expect(result).toEqual({
+        ok: false,
+        error: {
+          code: 'ACCOUNT_SWITCHED',
+          customerMessage: '账号已变化，请在原账号中核对操作结果。',
+          retryable: false,
+          actionHint: 'none',
+        },
+      })
+      expect(result.error.customerMessage).not.toContain('请重试')
+    }
+
+    // 3. 其余意外按各域已有错误码兜底，不抛错且不含「请重试」
+    vi.mocked(fixture.account.getProfile).mockRejectedValueOnce(new Error('INTERNAL_ACCOUNT_RAW'))
+    vi.mocked(fixture.billing.subscription.purchaseWithBalance).mockRejectedValueOnce(new Error('INTERNAL_BILLING_RAW'))
+    vi.mocked(fixture.chat.sendMessage).mockRejectedValueOnce(new Error('INTERNAL_CHAT_RAW'))
+    vi.mocked(fixture.windowService.getState).mockRejectedValueOnce(new Error('INTERNAL_WINDOW_RAW'))
+
+    const accUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.accountGetProfile)!(ev) as { ok: boolean; error: { code: string; customerMessage: string } }
+    const billUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance)!(ev, { planId: 9 }) as { ok: boolean; error: { code: string; customerMessage: string } }
+    const chatUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!(ev, { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'hello' }) as { ok: boolean; error: { code: string; customerMessage: string } }
+    const winUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.windowGetState)!(ev) as { ok: boolean; error: { code: string; customerMessage: string } }
+
+    expect(accUnexpected).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    expect(billUnexpected).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    expect(chatUnexpected).toMatchObject({ ok: false, error: { code: 'PROVIDER_RESPONSE_FAILED', retryable: false } })
+    expect(winUnexpected).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: false } })
+    const logDump = JSON.stringify(fixture.runtimeLog.log.mock.calls)
+    expect(logDump).not.toContain('INTERNAL_ACCOUNT_RAW')
+    expect(logDump).not.toContain('INTERNAL_BILLING_RAW')
+    expect(logDump).not.toContain('INTERNAL_CHAT_RAW')
+    expect(logDump).not.toContain('INTERNAL_WINDOW_RAW')
+    fixture.dispose()
+  })
+
+  it('allows double dots in attachment and project display names, accepts bracketed model ids like claude-opus-5[1m], and rejects preview-only fields', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+
+    // 附件名与项目显示名允许连续两点，仍拒控制字符
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectAttachments)!(ev, {
+      source: 'dialog',
+      items: [{ name: '合同..docx', kind: 'file', sizeBytes: 1024 }],
+    })).resolves.toEqual(uiOk({ ok: true }))
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!(ev, {
+      conversationId: 'conv-1',
+      clientRequestId: 'send-1',
+      text: 'hi',
+      modelId: 'claude-opus-5[1m]',
+      attachments: [{ attachmentId: 'att-1', name: '合同..docx', kind: 'file', sizeBytes: 1024 }],
+    })).resolves.toEqual(uiOk({ ok: true }))
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatCreateConversation)!(ev, {
+      providerId: 'claude',
+      modelId: 'claude-opus-5[1m]',
+      projectLabel: '星芒..项目',
+    })).resolves.toEqual(uiOk({ ok: true }))
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatUpdateDefaults)!(ev, {
+      providerId: 'claude',
+      modelId: 'claude-opus-5[1m]',
+    })).resolves.toEqual(uiOk({ ok: true }))
+
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectAttachments)!(ev, {
+      source: 'dialog',
+      items: [{ name: '合同\u0007.docx', kind: 'file', sizeBytes: 1024 }],
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatCreateConversation)!(ev, {
+      providerId: 'claude',
+      projectLabel: '星芒\n项目',
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+
+    // 示例专用字段 simulateCancel / simulatedDisplayName 正式通道不收
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectAttachments)!(ev, {
+      source: 'dialog',
+      simulateCancel: true,
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSelectProjectFolder)!(ev, {
+      simulatedDisplayName: 'my-folder',
+      simulateCancel: true,
+    })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+
+    fixture.dispose()
+  })
+
+  it('enforces account scoping by discarding stale scoped results and drops stale sessionRevision domain events', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+
+    vi.mocked(fixture.billing.getBalance).mockImplementationOnce(async () => {
+      fixture.setRevision(2)
+      return uiOk({
+        siteId: 'xm',
+        quota: 0,
+        usedQuota: 0,
+        quotaPerUnit: 500_000,
+        quotaDisplayType: 'USD',
+        usdExchangeRate: 1,
+        displayAmount: 0,
+      })
+    })
+    await expect(fixture.handlers.get('xingmang-ui:billing.getBalance')!(ev))
+      .resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED', retryable: false } })
+
+    vi.mocked(fixture.account.changePassword).mockImplementationOnce(async () => {
+      fixture.setRevision(3)
+      return uiOk({ changed: true as const, requiresRelogin: true, sessionRevision: 3, customerMessage: 'ok' })
+    })
+    await expect(fixture.handlers.get('xingmang-ui:account.changePassword')!(ev, { newPassword: 'new-password-1' }))
+      .resolves.toMatchObject({ ok: true })
+
+    // 事件转发只发向主窗口 mainFrame，并丢弃低于当前 sessionRevision=3 的迟到事件，保留 account-scope-reset
+    for (const listener of fixture.listeners.billing) {
+      listener({ type: 'balance-changed', sessionRevision: 2, balance: { displayAmount: 99 } })
+      listener({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+      listener({ type: 'balance-changed', sessionRevision: 3, balance: { displayAmount: 12 } })
+    }
+    expect(vi.mocked(fixture.mainFrame.send).mock.calls).toEqual([
+      [uiBridgeEventChannels.billingEvent, { type: 'account-scope-reset', sessionRevision: 2, lease: null }],
+      [uiBridgeEventChannels.billingEvent, { type: 'balance-changed', sessionRevision: 3, balance: { displayAmount: 12 } }],
+    ])
+
+    fixture.dispose()
+  })
+})

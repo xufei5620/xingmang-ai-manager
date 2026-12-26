@@ -822,7 +822,11 @@ describe('LoginPage', () => {
     expect(regSubmitBtn?.props.children).toBe('注册')
     expect(regSubmitBtn?.props.disabled).toBe(true)
     const busyRegResendBtn = findElement(regTree, (element) => element.type === 'button' && element.props.children === '正在发送')
-    expect(busyRegResendBtn?.props.disabled).toBe(true)
+    // Only marked as busy: a real `disabled` would throw away the keyboard focus sitting on it.
+    expect(busyRegResendBtn?.props.disabled).toBeUndefined()
+    expect(busyRegResendBtn?.props['aria-disabled']).toBe(true)
+    busyRegResendBtn?.props.onClick?.()
+    expect(onSendCodeReg).toHaveBeenCalledTimes(1)
     const usePwdLink = findElement(regTree, (element) => element.type === 'button' && element.props.children === '使用密码登录')
     expect(usePwdLink?.props.disabled).toBe(true)
     findElement(regTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })

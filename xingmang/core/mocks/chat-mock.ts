@@ -1376,6 +1376,25 @@ export interface MockChatController {
   flushTurns(): Promise<void>
 }
 
+/** 同一个编号下，正文、技能、附件、选项有一样不同就算另一条。 */
+function buildSendFingerprint(input: ChatSendMessageInput): string {
+  return JSON.stringify([
+    input.text,
+    input.skillIds ?? [],
+    (Array.isArray(input.attachments) ? input.attachments : []).map((item) => item?.attachmentId ?? null),
+    input.modelId ?? null,
+    input.reasoningEffort ?? null,
+    input.permissionMode ?? null,
+    input.interactionMode ?? null,
+    input.fastMode ?? null,
+  ])
+}
+
+interface AcceptedSend {
+  readonly fingerprint: string
+  readonly result: Extract<ChatSendMessageResult, { readonly accepted: true }>
+}
+
 export function createMockChatService(reader: MockChatStateReader): MockChatController {
   const listeners = new Set<(event: ChatDomainEvent) => void>()
   let sequence = 10
@@ -1387,6 +1406,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const stagedAttachments = new Map<string, StagedAttachmentState>()
   const consumedAttachments = new Map<string, number>()
   const retiredAttachments = new Map<string, number>()
+  /** 每个对话已经收下的发送编号。没通过检查的不记，同一个编号还能再发。 */
+  const acceptedSends = new WeakMap<MutableConversationState, Map<string, AcceptedSend>>()
   const removedAttachments = new Set<string>()
   const stagedFolders = new Map<string, StagedProjectFolderState>()
   const retiredFolders = new Map<string, number>()
@@ -3023,6 +3044,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const lookup = resolveOwnedConversation(input.conversationId, lease)
       if (!lookup.ok) return lookup.error
       const entry = lookup.entry
+      if (typeof input.clientRequestId !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(input.clientRequestId)) {
+        return uiErr('INVALID_INPUT', '发送编号格式有误。')
+      }
+      const fingerprint = buildSendFingerprint(input)
+      const earlierSend = acceptedSends.get(entry)?.get(input.clientRequestId)
+      if (earlierSend) {
+        if (earlierSend.fingerprint !== fingerprint) {
+          return uiErr('INVALID_INPUT', '这一条的内容与上一次发送时不同，请重新发送。')
+        }
+        return uiOk<ChatSendMessageResult>(earlierSend.result)
+      }
       const provider = findProvider(entry.detail.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '当前对话工具暂不可用。')
 
@@ -3276,6 +3308,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         ...entry.detail,
         runState: 'running',
         activeTurnId: turnId,
+        // 停下的原因只属于上一轮，开始新一轮就清掉。
+        lastStopReason: null,
         modelId: modelCheck.modelId,
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
@@ -3304,6 +3338,12 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         emittedProgress: false,
       }
       activeTurns.set(entry.detail.conversationId, handle)
+      const accepted = acceptedSends.get(entry) ?? new Map<string, AcceptedSend>()
+      accepted.set(input.clientRequestId, {
+        fingerprint,
+        result: { accepted: true, conversationId: entry.detail.conversationId, turnId, userMessageId },
+      })
+      acceptedSends.set(entry, accepted)
 
       const isStillActive = (): boolean =>
         !handle.cancelled &&

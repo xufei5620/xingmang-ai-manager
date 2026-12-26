@@ -92,6 +92,8 @@ export default definePreviewPage({
 - `id`：左侧栏、搜索里有这一页的，用同一个编号（`app/navigation.ts`），点过去就是它；设置里的页用 `app/settings.ts` 的编号；一段对话叫 `conversation`。左边要亮别的一项时写 `highlightId`，例如对话写 `history`。
 - `place`：`main` 换掉主面板；`settings` 是设置弹窗里的一页，只画右边，最外层用 `SettingsPage`；`over` 盖在首页上；`window` 占住整个窗口，例如登录。`settings` 和 `over` 底下垫着首页，每张画面都要写 `scene`（`preview/sample-scenes.ts`），不然首页大图跟着今天的日期变，比不过。
 - `data` 是从别处点进来时用的示例数据，某张画面不一样就在那张里写自己的 `data`。两张画面只差点一下的，写 `open: '按钮的名字'`，打开以后自动去点。
+- 页面顶上是一张大图的写 `overHero: true`。应用中心用 `context.pinnedAppIds` 和 `onPinnedAppsChange` 改左侧栏显示哪几个应用。
+- 画面就是首页、只是多了几样东西的，写 `useHome`：一个 hook，返回安装进度条、小鸟、示例数据标签、左侧栏记号这些（`HomeExtras`），状态放在自己的文件里。消息条数跟平时不一样的写 `messages`。
 - 要记住状态（选了哪项、开着哪个弹窗），在这个文件里写一个组件，`draw` 返回它。
 - 还没做的动作一律接 `context.notYet`。
 
@@ -138,6 +140,7 @@ export default definePreviewPage({
 - 改了公用样式，要把已经做好的画面全部重比一遍。
 - 余额这类从服务器读来的数，还没读到或读失败都传 `null`，画面写“—”。正在读时另传 `balanceLoading: true`，画面转圈；读失败不传，画面给重新读取的按钮。读的那一方要有超时，超时算读失败，不然会一直转圈、点不到重新读取。不要用 0 顶替，客户会以为钱没了。
 - `Dialog` 居中会算出半个像素，字会发虚，用 `topPercent` 对到整数。
+- 编号、代码、命令用 `var(--font-mono)`，同时写 `font-variant-ligatures: none`。
 - 中文引号由单独一份字体画，不要改 `--font` 的顺序。
 
 ## 做完一页怎么算完
@@ -153,7 +156,7 @@ export default definePreviewPage({
 ## 还没做的
 
 - 窗口最大化以后按钮换成“还原”：参数（`maximized`）已经留好，接主程序时传进来。
-- 字体、图标、各家标志写进第三方许可清单：第一次进安装包之前。
+- 字体（含 `assets/fonts/` 里的 JetBrains Mono，OFL 1.1）、图标、各家标志写进第三方许可清单：第一次进安装包之前。
 - 弹窗盖在画布上面：画布是单独的窗口，盖不住，做画布那一批之前先商量办法。
 - 新建对话和帮助的快捷键（搜索的 Ctrl K 已做）。
 - Windows、Mac 真机上的字体粗细和 125%、150% 缩放：还没人看过。

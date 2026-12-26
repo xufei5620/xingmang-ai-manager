@@ -118,6 +118,27 @@ export function redactStreamDelta(
   return combined ? redactSecretShapes(combined) : ''
 }
 
+// 一轮收尾时留着的那段是某个敏感值的开头。八个字符以内多半只是碰巧相同，照原样补给客户；
+// 再长就可能真是密钥的前半截，只能遮住。
+const MAX_PLAIN_SECRET_PREFIX = 8
+
+function heldSecretPrefixLength(text: string, secrets: readonly string[]): number {
+  let held = 0
+  for (const secret of secrets) {
+    for (let length = Math.min(text.length, secret.length - 1); length > held; length -= 1) {
+      if (text.endsWith(secret.slice(0, length))) held = length
+    }
+  }
+  return held
+}
+
+/** 清洗一段不会再有后续的文字：完整敏感值照旧遮住，结尾停在敏感值中途且超过八个字符的也遮住。 */
+export function redactFinishedText(value: string, secrets: readonly string[]): string {
+  const safe = redactChatContentText(value, secrets)
+  const held = heldSecretPrefixLength(safe, secrets)
+  return held > MAX_PLAIN_SECRET_PREFIX ? `${safe.slice(0, safe.length - held)}[REDACTED]` : safe
+}
+
 export function flushStreamBuffers(
   buffers: NativeChatStreamBuffers,
   nativeSessionId: string,
@@ -130,7 +151,7 @@ export function flushStreamBuffers(
     const buffered = buffers[channel]
     buffers[channel] = ''
     if (!buffered) continue
-    const safe = redactChatContentText(buffered, secrets)
+    const safe = redactFinishedText(buffered, secrets)
     if (!safe) continue
     emit({
       type: 'text-delta',
