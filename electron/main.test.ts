@@ -299,7 +299,7 @@ describe('main process quit cleanup', () => {
         'noteAccountChangedForVersionReport = null',
       ],
       'canvas-file-inbox': ['canvasProjectFileInbox.dispose()'],
-      'acceleration-power': ["powerMonitor.off('suspend', onSuspend)", "powerMonitor.off('resume', onResume)"],
+      'acceleration-power': ["powerMonitor.off('suspend', onSuspend)", "powerMonitor.off('resume', onResume)", "powerMonitor.off('resume', onUiResume)"],
       'cli-hook-events': ['cliHookEvents.dispose()'],
       'keep-awake': [
         'cliKeepAwake.dispose()',
