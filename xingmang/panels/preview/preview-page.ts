@@ -77,6 +77,8 @@ export interface PreviewContext {
   back: BackTarget
   /** 设置和盖在上面的页面用它关掉自己。 */
   close(): void
+  /** 整个换到另一张画面，例如登录成功后进首页；空字符串就是首页。 */
+  restart(scenario: string, toast?: ToastMessage): void
 }
 
 /**

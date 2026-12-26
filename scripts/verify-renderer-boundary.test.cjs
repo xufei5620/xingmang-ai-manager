@@ -23,6 +23,9 @@ const valueImportable = [
   // 「必须更新」那层提示的「打开下载页」，与主进程外链白名单共用一条网址。
   'electron/app-download-page',
   'electron/account-key-quota',
+  // 公告时间线的拆分、充值活动的认法和提醒规则，经典界面与 1.0 主进程共用一份；只有字符串和日期运算。
+  'electron/announcement-promos',
+  'electron/announcement-timeline',
   // 视频剪辑读回存着的工程时按片段编号重拼缩略图地址，缩略图一升版旧工程照样显示（#1406 P3-4）；文件本身什么都不 import。
   'electron/asset-thumbnail',
   'electron/ai-chat-protocol',

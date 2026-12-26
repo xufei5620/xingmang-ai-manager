@@ -76,7 +76,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
   const { provider, selection, openFeatures, voice, running, stopping, onUpload, onFolderChange, onCompact } = props
   const { model, efforts, effort, permission } = resolveComposer(provider, selection)
   const chips = buildComposerChips({ ...props, planMode: Boolean(selection.planMode) })
-  const sendBlock = findSendBlock(provider, selection, props.attachments)
+  const sendBlock = props.sendBlockedBy ?? (props.sendsWhenReady ? undefined : findSendBlock(provider, selection, props.attachments))
   const ready = !running && props.text.trim().length > 0 && sendBlock === undefined
   const effortNotice = efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
   const notice = sendBlock ?? selection.notice ?? effortNotice

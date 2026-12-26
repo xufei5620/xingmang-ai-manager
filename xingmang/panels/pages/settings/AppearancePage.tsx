@@ -19,12 +19,17 @@ export interface AppearancePreferences {
 interface AppearancePageProps {
   theme: ThemeChoice
   preferences: AppearancePreferences
-  background: {
+  /** 不给就不显示这一段。 */
+  background?: {
     thumbnailUrl: string
     description: string
     /** 首页那个换背景的菜单，两处用同一份。 */
     menu: ReactNode
   }
+  /** 这台电脑上改不了的几项，不显示。 */
+  unavailable?: ReadonlyArray<string>
+  /** 硬件加速改了，要重开软件才生效。 */
+  accelerationPending?: boolean
   onThemeChange(theme: ThemeChoice): void
   onChange(change: Partial<AppearancePreferences>): void
   onReset(): void
@@ -51,26 +56,30 @@ function ThemePicture({ theme }: { theme: 'light' | 'dark' }) {
   )
 }
 
-export function AppearancePage({ theme, preferences, background, onThemeChange, onChange, onReset }: AppearancePageProps) {
+export function AppearancePage({ theme, preferences, background, unavailable = [], accelerationPending, onThemeChange, onChange, onReset }: AppearancePageProps) {
   const [choosing, setChoosing] = useState(false)
   const changeButton = useRef<HTMLButtonElement>(null)
   return (
     <SettingsPage section="appearance" actions={<Button onClick={onReset}><Icon name="undo-2" size={16} />恢复默认</Button>}>
-      <div className="settings-themes" role="radiogroup" aria-label="主题">
+      {!unavailable.includes('theme') && <div className="settings-themes" role="radiogroup" aria-label="主题">
         {themes.map(({ value, label }) => (
           <button key={value} type="button" role="radio" aria-checked={value === theme} onClick={() => onThemeChange(value)}>
             <span className="settings-theme">{value !== 'dark' && <ThemePicture theme="light" />}{value !== 'light' && <ThemePicture theme="dark" />}</span>
             <span className="settings-theme-name">{value === theme && <Icon name="circle-check" size={17} />}{label}</span>
           </button>
         ))}
-      </div>
-      <SettingsHeading>首页背景</SettingsHeading>
-      <SettingsCard>
-        <SettingsRow title="背景图片" description={background.description}>
-          <span className="settings-background" style={{ backgroundImage: `url("${background.thumbnailUrl}")` }} />
-          <button ref={changeButton} type="button" className="xm-button" aria-haspopup="menu" aria-expanded={choosing} onClick={() => setChoosing(true)}>更改</button>
-        </SettingsRow>
-      </SettingsCard>
+      </div>}
+      {background && (
+        <>
+          <SettingsHeading>首页背景</SettingsHeading>
+          <SettingsCard>
+            <SettingsRow title="背景图片" description={background.description}>
+              <span className="settings-background" style={{ backgroundImage: `url("${background.thumbnailUrl}")` }} />
+              <button ref={changeButton} type="button" className="xm-button" aria-haspopup="menu" aria-expanded={choosing} onClick={() => setChoosing(true)}>更改</button>
+            </SettingsRow>
+          </SettingsCard>
+        </>
+      )}
       <SettingsHeading>字号</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="界面大小"><Segmented<InterfaceScale> label="界面大小" options={scales} value={preferences.scale} onChange={(scale) => onChange({ scale })} /></SettingsRow>
@@ -79,10 +88,10 @@ export function AppearancePage({ theme, preferences, background, onThemeChange, 
       <SettingsHeading>显示</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="减少动画"><Switch label="减少动画" checked={preferences.reduceMotion} onChange={(reduceMotion) => onChange({ reduceMotion })} /></SettingsRow>
-        <SettingsRow title="增强对比度"><Switch label="增强对比度" checked={preferences.highContrast} onChange={(highContrast) => onChange({ highContrast })} /></SettingsRow>
-        <SettingsRow title="硬件加速" description="出现黑屏或花屏时请关闭"><Switch label="硬件加速" checked={preferences.hardwareAcceleration} onChange={(hardwareAcceleration) => onChange({ hardwareAcceleration })} /></SettingsRow>
+        {!unavailable.includes('highContrast') && <SettingsRow title="增强对比度"><Switch label="增强对比度" checked={preferences.highContrast} onChange={(highContrast) => onChange({ highContrast })} /></SettingsRow>}
+        <SettingsRow title="硬件加速" description={accelerationPending ? '重启星芒后生效' : '出现黑屏或花屏时请关闭'}><Switch label="硬件加速" checked={preferences.hardwareAcceleration} onChange={(hardwareAcceleration) => onChange({ hardwareAcceleration })} /></SettingsRow>
       </SettingsCard>
-      {choosing && <Popover anchor={changeButton} width={392} label="首页背景" compact onClose={() => setChoosing(false)}><PopoverCard>{background.menu}</PopoverCard></Popover>}
+      {background && choosing && <Popover anchor={changeButton} width={392} label="首页背景" compact onClose={() => setChoosing(false)}><PopoverCard>{background.menu}</PopoverCard></Popover>}
     </SettingsPage>
   )
 }

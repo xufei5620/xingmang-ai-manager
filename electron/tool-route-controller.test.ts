@@ -176,7 +176,7 @@ describe('tool route controller', () => {
     fixed.controller.recheck('manual')
     fixed.controller.reportFailure('ERR_CONNECTION_RESET')
     await settle()
-    expect(fixed.controller.snapshot()).toMatchObject({ line: 'primary', automatic: false, lastChange: null })
+    expect(fixed.controller.snapshot()).toMatchObject({ line: 'primary', settled: true, automatic: false, lastChange: null })
     expect(fixed.probes).toEqual([])
     expect(fixed.writes).toEqual([])
     expect(harness({ preference: 'direct' }).controller.line()).toBe('direct')
@@ -241,6 +241,29 @@ describe('tool route controller', () => {
     expect(run.notices).toEqual([])
   })
 
+  it('reports the first conclusion even when the provisional direct line stays the same', async () => {
+    const run = harness({ stored: null })
+    expect(run.controller.snapshot().settled).toBe(false)
+    run.controller.start()
+    await settle()
+    expect(run.snapshots).toEqual([expect.objectContaining({ line: 'direct', settled: true, lastChange: null })])
+    run.controller.recheck('network')
+    await settle()
+    expect(run.snapshots).toHaveLength(1)
+  })
+
+  it('also settles the provisional line if the first successful probe ends an incident wait', async () => {
+    const run = harness({ stored: null, status: status({ incident: { line: 'direct', state: 'switching', since: null } }) })
+    run.results.direct = fail()
+    run.controller.start()
+    await settle()
+    expect(run.controller.snapshot()).toMatchObject({ settled: false, serverSwitching: true })
+    run.results.direct = pass()
+    await run.fireNext()
+    expect(run.snapshots.at(-1)).toMatchObject({ line: 'direct', settled: true, serverSwitching: false })
+    expect(run.writes).toEqual([{ line: 'direct', failures: {}, notices: {} }])
+  })
+
   it('keeps checking at the usual pace without a notice while both lines are down on a fresh install', async () => {
     const run = harness({ stored: null })
     run.results.direct = fail('dns', [])
@@ -257,12 +280,18 @@ describe('tool route controller', () => {
     expect(run.controller.snapshot().outage).toMatchObject({ reason: 'dns' })
     expect(run.notices).toEqual([{ kind: 'outage', reason: 'dns' }])
     expect(run.probes.filter((line) => line === 'primary')).toHaveLength(3)
+    // Persisting the notice throttle must not promote an untested default to a confirmed line on restart.
+    const saved = parseToolRouteState(JSON.stringify({ version: 1, ...run.writes.at(-1) }))
+    expect(saved?.notices.outage?.dns).toBe(run.now())
+    expect(harness({ stored: saved }).controller.snapshot().settled).toBe(false)
 
     // Still no conclusion, so CF answering on the next round switches straight away.
     run.results.primary = pass([cloudflare])
     await run.fireNext()
     expect(run.controller.line()).toBe('primary')
     expect(run.controller.snapshot().outage).toBeNull()
+    expect(run.controller.snapshot().settled).toBe(true)
+    expect(harness({ stored: run.writes.at(-1) }).controller.snapshot().settled).toBe(true)
   })
 
   it('waits for three failed rounds again once a fresh install has a conclusion', async () => {
@@ -623,6 +652,17 @@ describe('tool route controller', () => {
   })
 
   describe('moving to Los Angeles for a Codex conversation too large for CF', () => {
+    it('drops the payload probe if its account changed before the result came back', async () => {
+      const run = harness({ stored: { line: 'primary', failures: {}, notices: {} } })
+      let current = true
+      const switching = run.controller.holdDirect('payload-too-large', () => current)
+      current = false
+      expect(await switching).toBe('fixed')
+      expect(run.controller.line()).toBe('primary')
+      expect(run.snapshots).toEqual([])
+      expect(run.writes).toEqual([])
+    })
+
     it('switches on one passing check without waiting out the cooldown and records no failure for CF', async () => {
       const lastFailure = startedAt - 20 * 60_000
       const run = harness({ stored: { line: 'primary', failures: { direct: [startedAt - 2 * dayMs, lastFailure] }, notices: {} } })

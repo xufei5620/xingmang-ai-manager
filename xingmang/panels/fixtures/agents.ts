@@ -9,7 +9,7 @@ export const agentDrives: ReadonlyArray<AgentChoice> = [
 
 function sourcesWith(official: string | undefined, ownKey = '使用其他服务商'): ReadonlyArray<AgentSource> {
   return [
-    { id: 'account', label: '星芒账号', detail: '余额 ¥128.50' },
+    { id: 'account', label: '星芒账号', detail: '余额 $128.50' },
     ...(official ? [{ id: 'official' as const, label: '官方账号', detail: official }] : []),
     { id: 'own-key', label: '自有 API Key', detail: ownKey },
   ]

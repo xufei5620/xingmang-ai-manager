@@ -7,11 +7,11 @@ import { Icon, type IconName } from '../ui/Icon'
 import { StatusMark, type MarkStatus } from '../ui/marks'
 import { ScrollArea } from '../ui/ScrollArea'
 import { sidebarApps } from './navigation'
-import type { SidebarApp } from './types'
+import type { SidebarPageId } from './features'
 
 interface AppLayoutProps {
   /** 名字、图标和底色跟左侧栏里那一项是同一份，所以只给编号。 */
-  appId: SidebarApp['id']
+  appId: SidebarPageId
   back: BackTarget
   /** 应用名右边的按钮。 */
   action?: ReactNode

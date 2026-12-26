@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { readAntigravityCliBucketRelease, maximumAntigravityCliArtifactBytes, minimumAntigravityCliArtifactBytes } from './antigravity-cli-bucket'
-import { extractAntigravityCliArchive, verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
+import { extractAntigravityCliArchive, maximumAntigravityCliExecutableBytes, verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import {
   antigravityCliArtifactOrigin,
   antigravityCliManifestOrigin,
@@ -13,13 +13,14 @@ import {
   resolveAntigravityCliPlatform,
   type AntigravityCliPlatform,
 } from './antigravity-cli-release'
+import { guardAntigravityDownloads, withAntigravityDownloadSource } from './antigravity-download'
 import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import { commandEnvironment, runCommand, type CommandResult } from './command-runner'
 import { downloadDesktopBucketPackage } from './desktop-package-bucket'
 import { downloadWithResume, DownloadStalledError } from './download-retry'
 import { DarwinCliProvenanceError } from './macos-code-signing'
 import { sameLocalPathIdentity } from './path-identity'
-import { assertNoReparseComponents, ensureSafeDataDirectory, renameWithTransientRetry } from './safe-local-data'
+import { assertNoReparseComponents, assertSafeDataFile, ensureSafeDataDirectory, renameWithTransientRetry } from './safe-local-data'
 import { verifyOfficialNativeCliFile, NativeCliPublisherMismatchError } from './trusted-native-cli'
 import { createTrustedTemporaryDirectory } from './trusted-temp'
 import { ensureDirectoryOnWindowsUserPath, type UserPathOutcome } from './windows-cli-shell-access'
@@ -92,7 +93,18 @@ export class AntigravityCliInUseError extends Error {
   }
 }
 
-export interface InstallAntigravityCliOptions {
+export interface AntigravityNewInstallChecks {
+  /** 工作台在换源、启动线路与每次请求前重新检查下载资格。 */
+  beforeDownload?(): Promise<void>
+  /** 工作台只允许新装。下载后再核对资格、目标与运行状态。 */
+  beforeNewInstall?(): Promise<void>
+  /** 读完整个安装包以后再看一次，也要拦住从别处启动的同名进程。 */
+  assertStoppedForNewInstall?(): Promise<void>
+  /** 最后一次交付前只看本机的登录态与开关，不能再等待。 */
+  assertNewInstallCurrent?(): void
+}
+
+export interface InstallAntigravityCliOptions extends AntigravityNewInstallChecks {
   /** 跟 resolveWindowsCliExecutionMode 的结论走；Mac 上恒为 same-user。 */
   executionMode: WindowsCliExecutionMode
   platform?: NodeJS.Platform
@@ -179,6 +191,59 @@ function assertPlainSingleLinkFile(filePath: string, label: string): void {
   const stats = fs.lstatSync(filePath)
   if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1 || !sameLocalPathIdentity(fs.realpathSync(filePath), filePath)) {
     throw new Error(`${label}不是单链接普通文件`)
+  }
+}
+
+/**
+ * Both agy and NSIS need a fresh process probe after hashing a potentially large download.
+ * Hash the open file, keep it open across that probe and bind the final synchronous check
+ * to the same file and change times. A path swap or in-place rewrite invalidates the digest.
+ */
+export async function verifyAntigravityNewInstall(
+  filePath: string,
+  sha256Hex: string,
+  maximumBytes: number,
+  changedMessage: string,
+  options: AntigravityNewInstallChecks & { signal?: AbortSignal },
+): Promise<() => void> {
+  const label = 'Antigravity 安装文件'
+  await options.beforeNewInstall?.()
+  options.signal?.throwIfAborted()
+  if (!assertSafeDataFile(filePath, label)) throw new Error(changedMessage)
+  const handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const opened = fs.fstatSync(handle.fd, { bigint: true })
+    if (!opened.isFile() || opened.nlink !== 1n || opened.size <= 0n || opened.size > BigInt(maximumBytes)) throw new Error(changedMessage)
+    function assertUnchanged(): void {
+      if (!assertSafeDataFile(filePath, label)) throw new Error(changedMessage)
+      const current = fs.lstatSync(filePath, { bigint: true })
+      if (current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1n
+        || current.size !== opened.size || current.mtimeNs !== opened.mtimeNs || current.ctimeNs !== opened.ctimeNs) {
+        throw new Error(changedMessage)
+      }
+    }
+    assertUnchanged()
+    const hash = createHash('sha256')
+    const size = Number(opened.size)
+    const buffer = Buffer.allocUnsafe(Math.min(size, 1024 * 1024))
+    for (let offset = 0; offset < size;) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset)
+      if (!bytesRead) throw new Error(changedMessage)
+      hash.update(buffer.subarray(0, bytesRead))
+      offset += bytesRead
+    }
+    if (hash.digest('hex') !== sha256Hex) throw new Error(changedMessage)
+    options.signal?.throwIfAborted()
+    options.assertNewInstallCurrent?.()
+    await options.assertStoppedForNewInstall?.()
+    assertUnchanged()
+    return () => {
+      options.assertNewInstallCurrent?.()
+      options.signal?.throwIfAborted()
+      assertUnchanged()
+    }
+  } finally {
+    await handle.close()
   }
 }
 
@@ -311,7 +376,12 @@ function isReplaceBlocked(error: unknown): boolean {
  * compared by SHA-256 against what was verified, and renamed over it. An existing entry that is
  * not a plain file (a link, a folder) is somebody's own arrangement and is left alone.
  */
-async function placeVerifiedExecutable(staged: StagedAntigravityCli, target: AntigravityCliInstallTarget, platform: NodeJS.Platform): Promise<void> {
+async function placeVerifiedExecutable(
+  staged: StagedAntigravityCli,
+  target: AntigravityCliInstallTarget,
+  platform: NodeJS.Platform,
+  options: InstallAntigravityCliOptions,
+): Promise<void> {
   const label = 'Antigravity 命令行的安装位置'
   ensureSafeDataDirectory(target.directory, label)
   function assertDestinationReplaceable(): void {
@@ -331,8 +401,25 @@ async function placeVerifiedExecutable(staged: StagedAntigravityCli, target: Ant
   try {
     await fs.promises.copyFile(staged.executablePath, pending, fs.constants.COPYFILE_EXCL)
     if (platform !== 'win32') await fs.promises.chmod(pending, 0o755)
+    const changedMessage = 'Antigravity 命令行复制后 SHA-256 校验失败'
+    if (options.beforeNewInstall) {
+      const assertCurrent = await verifyAntigravityNewInstall(pending, staged.sha256Hex, maximumAntigravityCliExecutableBytes, changedMessage, options)
+      // A rename could overwrite an executable created between the final check and publication.
+      // Publish the complete staged bytes exclusively, then retire the private name before use.
+      assertNoReparseComponents(target.directory, label)
+      assertCurrent()
+      try {
+        fs.linkSync(pending, target.executablePath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('Antigravity 命令行已安装，请重新检测')
+        throw new Error('无法安全放入 Antigravity 命令行，请检查安装位置', { cause: error })
+      }
+      fs.unlinkSync(pending)
+      assertPlainSingleLinkFile(target.executablePath, label)
+      return
+    }
     assertPlainSingleLinkFile(pending, 'Antigravity 命令行的暂存文件')
-    if (await hashFile(pending, 'sha256') !== staged.sha256Hex) throw new Error('Antigravity 命令行复制后 SHA-256 校验失败')
+    if (await hashFile(pending, 'sha256') !== staged.sha256Hex) throw new Error(changedMessage)
     try {
       await renameWithTransientRetry(pending, target.executablePath, assertDestinationReplaceable)
     } catch (error) {
@@ -352,7 +439,8 @@ function createDefaultTemporaryDirectory(platform: NodeJS.Platform): Promise<str
   return createTrustedTemporaryDirectory('antigravity-cli', { platform })
 }
 
-export async function installAntigravityCli(options: InstallAntigravityCliOptions): Promise<InstalledAntigravityCli> {
+export async function installAntigravityCli(input: InstallAntigravityCliOptions): Promise<InstalledAntigravityCli> {
+  const options = guardAntigravityDownloads(input)
   const platform = options.platform ?? process.platform
   const architecture = options.architecture ?? process.arch
   const antigravityPlatform = resolveAntigravityCliPlatform(platform, architecture)
@@ -367,10 +455,16 @@ export async function installAntigravityCli(options: InstallAntigravityCliOption
   try {
     const context: InstallContext = { platform: antigravityPlatform, architecture, directory, fetchImpl: options.fetchImpl ?? fetch, options }
     const staged = await downloadFromBucket(context)
-      ?? await (options.withVendorDownloadRoute ? options.withVendorDownloadRoute(() => downloadFromGoogle(context)) : downloadFromGoogle(context))
+      ?? await withAntigravityDownloadSource(options, () => options.withVendorDownloadRoute
+        ? options.withVendorDownloadRoute(() => downloadFromGoogle(context))
+        : downloadFromGoogle(context))
     options.signal?.throwIfAborted()
-    await placeVerifiedExecutable(staged, target, platform)
+    await placeVerifiedExecutable(staged, target, platform, options)
     const installed: InstalledAntigravityCli = { version: staged.version, executablePath: target.executablePath, source: staged.source }
+    if (options.beforeNewInstall) {
+      options.signal?.throwIfAborted()
+      if (platform === 'win32') options.assertNewInstallCurrent?.()
+    }
     if (platform === 'win32') {
       // 程序已经核过签名放好了。PATH 没加上只影响客户自己开的终端敲 agy，星芒打开它走完整路径；
       // 以前这里一抛整次安装算失败，后面写设置也跳过了（B04）。

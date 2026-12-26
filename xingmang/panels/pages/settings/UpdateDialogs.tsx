@@ -10,7 +10,7 @@ import { useSettingsAction, type SettingsActionResult } from './use-settings-act
 
 export interface ReleaseNote {
   version: string
-  dateLabel: string
+  dateLabel?: string
   changes: ReadonlyArray<string>
 }
 
@@ -20,7 +20,7 @@ export function ReleaseNotesDialog({ releases, currentVersion, onClose }: { rele
       <h2>更新内容</h2>
       {releases.map(({ version, dateLabel, changes }) => (
         <section key={version}>
-          <header><b>{version}</b>{version === currentVersion && <em className="settings-tag current">当前版本</em>}<span className="xm-spacer" /><span className="settings-faint">{dateLabel}</span></header>
+          <header><b>{version}</b>{version === currentVersion && <em className="settings-tag current">当前版本</em>}{dateLabel && <><span className="xm-spacer" /><span className="settings-faint">{dateLabel}</span></>}</header>
           <ul>{changes.map((change) => <li key={change}>{change}</li>)}</ul>
         </section>
       ))}

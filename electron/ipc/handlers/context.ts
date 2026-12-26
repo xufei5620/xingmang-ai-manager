@@ -2,7 +2,8 @@
 // 几个域都要用的小工具（#1070 第 7 步从 ipc.ts 原样搬来）。
 import { clipboard, type IpcMainInvokeEvent } from 'electron'
 import os from 'node:os'
-import { apiKeyDigest, type ConfigBackupAccountContext } from '../../backups'
+import type { ConfigBackupAccountContext } from '../../backups'
+import { currentBackupAccount, readCurrentBackupAccountContext } from '../../backup-account-context'
 import { cliCatalog, providerIds, resolveManagedCliKeyProfiles, type ProviderId } from '../../catalog'
 import {
   inheritedKeySettings,
@@ -12,7 +13,7 @@ import {
   revokedAccountKeyMessage,
 } from '../../account-key-quota'
 import { createMemoryManagedKeyReplacementStore, type ManagedKeyReplacementStore, type PendingKeyLimit } from '../../managed-key-replacement-store'
-import { configureManagedClis, type ManagedCliConfigurationOutcome, type ManagedCliKeyStoreLike } from '../../account-cli-provisioner'
+import { configureManagedClis, type ManagedCliConfigurationOutcome } from '../../account-cli-provisioner'
 import { InstallAccountGateError } from '../../install-account-gate'
 import { requestDiagnosticsOf } from '../../request-diagnostics'
 import { redactHomeDirectory } from '../../startup-log'
@@ -300,28 +301,8 @@ export function createIpcHandlerContext(
    * 签发、不联网；读不到（没登录 / 缓存打不开 / 读的期间换了账号）一律返回 null，
    * 列表退回「不标归属」的旧行为，而不是把所有备份都标成别人的。
    */
-  function currentBackupAccountId(): string | null {
-    const session = accountService.getSessionState()
-    if (options.previewOnboarding || !session.authenticated || !session.account) return null
-    const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
-    return JSON.stringify([siteId, session.account.userId, accountService.getSessionRevision?.() ?? null])
-  }
-  async function readBackupAccountContext(): Promise<ConfigBackupAccountContext | null> {
-    const session = accountService.getSessionState()
-    const account = session.account
-    const identity = currentBackupAccountId()
-    if (!identity || !account || !options.managedCliKeys) return null
-    let keys: Awaited<ReturnType<ManagedCliKeyStoreLike['read']>>
-    try { keys = await options.managedCliKeys.read(account.userId) } catch { return null }
-    if (currentBackupAccountId() !== identity) return null
-    const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
-    return {
-      // 会话版本不进备份清单：重新登录同一个账号，旧备份仍认得是这个账号的。
-      accountId: JSON.stringify([siteId, account.userId]),
-      accountName: account.username,
-      keyDigests: new Set(keys.map((entry) => apiKeyDigest(entry.key))),
-    }
-  }
+  const currentBackupAccountId = () => currentBackupAccount(options, accountService)
+  const readBackupAccountContext = () => readCurrentBackupAccountContext(options, accountService)
   /**
    * 「重置为初始状态」答应过先备份。配置旁的 *.bak.<时间> 每个文件只留 5 份，每次在新
    * 文件夹打开工具写一次信任就挤掉一份，备份页也看不到它（全面检测 Q18）。所以重置前
