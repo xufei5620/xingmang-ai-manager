@@ -1,12 +1,11 @@
 import {
-  latestSlot, nextSlot, resolveAfter, startDelayMs,
-  type AutomationSchedule, type LocalSlot, type ScheduledSlot,
+  correctMark, latestSlot, nextSlot, startDelayMs,
+  type AutomationSchedule, type LocalSlot, type ScheduledSlot, type SlotMark,
 } from './schedule'
 
-export interface ArmedTask {
+/** `after`：启用、恢复、改时间时传 localSlot(now)，领到一次就存成那一次的 slot。`before`：onClockCorrected 给过就一起传回来。 */
+export interface ArmedTask extends SlotMark {
   readonly schedule: AutomationSchedule
-  /** 只跑比它晚的时间点。启用、恢复、改时间时传 localSlot(now)，领到一次就存成那一次的 slot。 */
-  readonly after: LocalSlot
 }
 
 export interface DueTask {
@@ -34,6 +33,8 @@ export interface TaskSchedulerOptions {
   readonly setTimer?: (callback: () => void, delayMs: number) => () => void
   readonly startDelay?: (taskId: string) => number
   readonly onDue: (due: DueTask) => DueTaskOutcome | Promise<DueTaskOutcome>
+  /** 发现电脑时间调错过，时间点换算过了：把 mark 的两项都存进硬盘，重启后原样传给 arm。没有 before 就把存着的那项去掉。 */
+  readonly onClockCorrected?: (taskId: string, mark: SlotMark) => void | Promise<void>
   readonly onError?: (error: unknown) => void
 }
 
@@ -63,7 +64,7 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
 
   function findDue(taskId: string, task: ArmedTask, current: Date): ScheduledSlot | null {
     const found = latestSlot(task.schedule, current, startDelay(taskId))
-    return found && found.slot > resolveAfter(task.after, current) ? found : null
+    return found && found.slot > task.after ? found : null
   }
 
   async function claim(taskId: string, task: ArmedTask, found: ScheduledSlot, current: Date): Promise<void> {
@@ -84,14 +85,25 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
     }
   }
 
+  function correct(taskId: string, task: ArmedTask, current: Date): ArmedTask {
+    const mark = correctMark(task, current)
+    if (mark === task) return task
+    const next: ArmedTask = { ...mark, schedule: task.schedule }
+    tasks.set(taskId, next)
+    // 没存成也不要紧：这次打开期间以内存里的为准，重启后会再换算一次。
+    void Promise.resolve().then(() => options.onClockCorrected?.(taskId, mark)).catch((error: unknown) => options.onError?.(error))
+    return next
+  }
+
   function check(): void {
     if (disposed) return
     const current = now()
     let delay = HEARTBEAT_MS
     const due: { taskId: string; task: ArmedTask; found: ScheduledSlot }[] = []
-    for (const [taskId, task] of tasks) {
+    for (const [taskId, armed] of tasks) {
+      const task = correct(taskId, armed, current)
       const wait = startDelay(taskId)
-      const upcoming = nextSlot(task.schedule, resolveAfter(task.after, current), current, wait)
+      const upcoming = nextSlot(task.schedule, task.after, current, wait)
       if (upcoming) delay = Math.min(delay, Math.max(1, upcoming.at.getTime() + wait - current.getTime()))
       const found = claiming.has(taskId) ? null : findDue(taskId, task, current)
       if (found) due.push({ taskId, task, found })
@@ -107,7 +119,7 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
   return {
     arm(taskId, task) {
       if (disposed) return
-      tasks.set(taskId, { schedule: task.schedule, after: task.after })
+      tasks.set(taskId, { schedule: task.schedule, after: task.after, before: task.before })
       schedule(1)
     },
     cancel(taskId) {

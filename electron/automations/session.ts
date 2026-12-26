@@ -5,7 +5,7 @@ import {
   CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, markUnconfirmed, needsCustomer, rememberedLine,
   replaceRun, replaceTask, resolveResume, resolveSkipReason, summarizeAnswer, toRunView, toTaskView,
 } from './run-state'
-import { isAutomationSchedule, localSlot } from './schedule'
+import { correctMark, isAutomationSchedule, localSlot, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
 import { pruneRuns, type AutomationState, type AutomationStore, type StoredRun, type StoredTask } from './store'
 import {
@@ -100,7 +100,7 @@ export function createAutomationSession(
   const waiting: string[] = []
   const removed = new Map<string, { readonly task: StoredTask; readonly index: number }>()
   const scheduler: TaskScheduler = createTaskScheduler({
-    now, setTimer, startDelay: environment.startDelay, onDue: claimDue, onError: environment.onError,
+    now, setTimer, startDelay: environment.startDelay, onDue: claimDue, onClockCorrected: saveMark, onError: environment.onError,
   })
 
   function isoNow(): string {
@@ -234,6 +234,15 @@ export function createAutomationSession(
       }
       if (!skipReason) launch(run, false)
       return 'claimed'
+    })
+  }
+
+  function saveMark(taskId: string, mark: SlotMark): Promise<void> {
+    return enqueue(async () => {
+      const task = state.tasks.find((item) => item.taskId === taskId)
+      // 客户刚改过时间或重新启用的，以那时存的为准。
+      if (closed || !task || correctMark(task, now()) === task) return
+      await save(replaceTask(state, taskId, (item) => ({ ...item, after: mark.after, before: mark.before })))
     })
   }
 
@@ -490,7 +499,7 @@ export function createAutomationSession(
   }
 
   function armTask(task: StoredTask): void {
-    if (task.enabled && !closed) scheduler.arm(task.taskId, { schedule: task.schedule, after: task.after })
+    if (task.enabled && !closed) scheduler.arm(task.taskId, { schedule: task.schedule, after: task.after, before: task.before })
     else scheduler.cancel(task.taskId)
   }
 
@@ -558,7 +567,7 @@ export function createAutomationSession(
         providerId: draft.providerId,
         folder: await resolveDraftFolder(draft.folderId, task.folder),
         notifyOnCompletion: draft.notifyOnCompletion,
-        after: rescheduled ? localSlot(now()) : task.after,
+        ...(rescheduled ? { after: localSlot(now()), before: undefined } : {}),
       }
       await save(replaceTask(state, taskId, () => next))
       armTask(next)
@@ -567,7 +576,7 @@ export function createAutomationSession(
     setEnabled: (taskId, enabled) => mutate(async () => {
       const task = findTask(taskId)
       if (task.enabled !== enabled) {
-        const next: StoredTask = { ...task, enabled, revision: task.revision + 1, after: localSlot(now()), failures: 0 }
+        const next: StoredTask = { ...task, enabled, revision: task.revision + 1, after: localSlot(now()), before: undefined, failures: 0 }
         // 重新启用就是不再等那一次了，不然它还挡着，到点又不跑。
         await save({
           ...replaceTask(state, taskId, () => next),
@@ -591,7 +600,7 @@ export function createAutomationSession(
     restoreTask: (taskId) => mutate(async () => {
       const entry = removed.get(taskId)
       if (!entry) throw new AutomationError('TASK_NOT_FOUND', '任务找不到了。')
-      const task = { ...entry.task, after: localSlot(now()) }
+      const task = { ...entry.task, after: localSlot(now()), before: undefined }
       const tasks = [...state.tasks]
       tasks.splice(entry.index, 0, task)
       await save({ ...state, tasks })

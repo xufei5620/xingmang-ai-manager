@@ -112,6 +112,26 @@ export function resolveAfter(after: LocalSlot, now: Date): LocalSlot {
   return after > localSlot(new Date(now.getTime() + 26 * 3_600_000)) ? localSlot(now) : after
 }
 
+export interface SlotMark {
+  /** 只跑比它晚的时间点。 */
+  readonly after: LocalSlot
+  /** 时间改正以前存着的那个更晚的时间点。时间真的又走到那里，就仍以它为准。 */
+  readonly before?: LocalSlot
+}
+
+/**
+ * 每次核对时间时换算一次，变了就要存下来，不然每次都从「现在」算起，永远到不了点。
+ * 反过来也会发生：主板没电的电脑开机先是 2020 年，联网后才跳回来。这时要认回原来那个时间点，
+ * 不然今天已经跑过的会再跑一次。
+ */
+export function correctMark(mark: SlotMark, now: Date): SlotMark {
+  const { after, before } = mark
+  if (before !== undefined && localSlot(now) >= before) return { after: after > before ? after : before }
+  const corrected = resolveAfter(after, now)
+  if (corrected === after) return mark
+  return { after: corrected, before: before !== undefined && before > after ? before : after }
+}
+
 export function nextRunAt(schedule: AutomationSchedule, after: LocalSlot, now: Date): string | null {
   return nextSlot(schedule, resolveAfter(after, now), now)?.at.toISOString() ?? null
 }

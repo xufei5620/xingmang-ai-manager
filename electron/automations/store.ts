@@ -26,6 +26,8 @@ export interface StoredTask {
   readonly notifyOnCompletion: boolean
   /** 只跑比它晚的时间点，见 scheduler.ts。 */
   readonly after: LocalSlot
+  /** 电脑时间调错过才有，见 schedule.ts 的 correctMark。 */
+  readonly before?: LocalSlot
   /** 连着没做成几次，做成一次或客户点了继续就清零。 */
   readonly failures: number
 }
@@ -120,7 +122,8 @@ function isStoredTask(value: unknown): value is StoredTask {
     && isNullable(value.templateId, isShortText) && isText(value.title) && isText(value.content, 100_000)
     && isAutomationSchedule(value.schedule) && typeof value.enabled === 'boolean' && isText(value.providerId)
     && (value.folder === null || (isRecord(value.folder) && isText(value.folder.folderId) && isText(value.folder.displayName)))
-    && typeof value.notifyOnCompletion === 'boolean' && isLocalSlot(value.after) && Number.isSafeInteger(value.failures)
+    && typeof value.notifyOnCompletion === 'boolean' && isLocalSlot(value.after)
+    && (value.before === undefined || isLocalSlot(value.before)) && Number.isSafeInteger(value.failures)
 }
 
 function isStoredRun(value: unknown): value is StoredRun {

@@ -326,6 +326,24 @@ describe('automation service', () => {
     expect(fixture.conversations.sent).toHaveLength(1)
   })
 
+  it('stores the corrected time so a task saved under a wrong clock runs once a day', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.service.dispose()
+    const stored = JSON.parse(fixture.files.get('1')!)
+    stored.tasks[0].after = '2027-12-26 09:00'
+    fixture.files.set('1', JSON.stringify(stored))
+    await fixture.crash()
+    for (const day of [26, 27, 28]) {
+      await fixture.advanceTo(new Date(2026, 11, day, 9, 0))
+      fixture.conversations.emit(`conversation-${day - 25}`, { type: 'completed', text: '好了' })
+      await fixture.settle()
+      if (day === 26) await fixture.service.dispose()
+      if (day === 26) await fixture.crash()
+    }
+    expect(fixture.conversations.sent).toHaveLength(3)
+    expect(JSON.parse(fixture.files.get('1')!).tasks[0]).toMatchObject({ after: '2026-12-28 09:00', before: '2027-12-26 09:00' })
+  })
+
   it('runs two at a time and never two in the same folder', async () => {
     const fixture = await createSignedIn()
     for (const folderId of ['a', 'a', 'b', 'c']) await fixture.service.createTask({ draft: { ...draft, folderId } })

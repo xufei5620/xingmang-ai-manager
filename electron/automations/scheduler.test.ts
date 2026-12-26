@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { localSlot, type AutomationSchedule } from './schedule'
+import { localSlot, type AutomationSchedule, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome } from './scheduler'
 
 const daily: AutomationSchedule = { frequency: 'daily', time: '09:00' }
@@ -9,6 +9,7 @@ function createFixture(start: Date, onDue: (due: DueTask) => DueTaskOutcome | Pr
   let timer: { callback: () => void; at: number } | null = null
   const due: DueTask[] = []
   const errors: unknown[] = []
+  const corrected: SlotMark[] = []
   const scheduler = createTaskScheduler({
     now: () => new Date(current),
     setTimer(callback, delayMs) {
@@ -21,6 +22,7 @@ function createFixture(start: Date, onDue: (due: DueTask) => DueTaskOutcome | Pr
       due.push(task)
       return onDue(task)
     },
+    onClockCorrected: (_taskId, mark) => { corrected.push(mark) },
     onError: (error) => errors.push(error),
   })
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -28,6 +30,7 @@ function createFixture(start: Date, onDue: (due: DueTask) => DueTaskOutcome | Pr
     scheduler,
     due,
     errors,
+    corrected,
     hasTimer: () => timer !== null,
     now: () => new Date(current),
     /** 正常过时间：到了哪个定时器就响哪个。 */
@@ -93,6 +96,31 @@ describe('task scheduler', () => {
     await fixture.jumpTo(new Date(2026, 11, 26, 8, 0))
     await fixture.advanceTo(new Date(2026, 11, 26, 12, 0))
     expect(fixture.due).toHaveLength(1)
+  })
+
+  it('keeps running every day after the clock was once a year ahead, across a restart', async () => {
+    const wrong = { schedule: daily, after: '2027-12-26 09:00' }
+    const first = createFixture(new Date(2026, 11, 26, 8, 0))
+    first.scheduler.arm('a', wrong)
+    await first.advanceTo(new Date(2026, 11, 26, 12, 0))
+    expect(first.corrected).toEqual([{ after: '2026-12-26 08:00', before: '2027-12-26 09:00' }])
+    const second = createFixture(new Date(2026, 11, 26, 13, 0))
+    second.scheduler.arm('a', { ...first.corrected[0], schedule: daily, after: first.due[0].slot })
+    await second.advanceTo(new Date(2026, 11, 28, 12, 0))
+    expect([...first.due, ...second.due].map(({ slot, late }) => [slot, late])).toEqual([
+      ['2026-12-26 09:00', false], ['2026-12-27 09:00', false], ['2026-12-28 09:00', false],
+    ])
+    expect(second.corrected).toHaveLength(0)
+  })
+
+  it('does not repeat today when the computer starts years in the past until it is online', async () => {
+    const fixture = createFixture(new Date(2020, 0, 1, 0, 0))
+    fixture.scheduler.arm('a', { schedule: daily, after: '2026-12-26 09:00' })
+    await fixture.advanceTo(new Date(2020, 0, 1, 0, 2))
+    await fixture.jumpTo(new Date(2026, 11, 26, 10, 0))
+    await fixture.advanceTo(new Date(2026, 11, 27, 10, 0))
+    expect(fixture.due.map(({ slot }) => slot)).toEqual(['2026-12-27 09:00'])
+    expect(fixture.corrected.at(-1)).toEqual({ after: '2026-12-26 09:00' })
   })
 
   it('tries again until the claim is stored', async () => {
