@@ -12,6 +12,8 @@ import type { ToastMessage, useToast } from '../ui/Toast'
 export interface ShellLook {
   theme?: 'light' | 'dark'
   account?: SidebarAccount
+  /** 刚注册的客户，铃铛上没有数字。首页也没有作品的，写在 `useHome` 里。 */
+  newCustomer?: boolean
   /** 左侧栏各入口的待处理件数，界面稿里有数字的那几张才写，数字在 `fixtures/shell.ts` 的 `sampleCounts`。 */
   counts?: SidebarProps['counts']
   /** 左下角的消息，不写就是平时那几条。 */
@@ -68,6 +70,9 @@ export interface PreviewContext {
   notYet(): void
   /** 去别的页面，用那一页的 `id`；还没做就提示一句。 */
   goTo(pageId: string): void
+  /** 左侧栏里有哪几个应用。应用中心的“添加到侧边栏”改它。 */
+  pinnedAppIds: ReadonlyArray<string>
+  onPinnedAppsChange(ids: ReadonlyArray<string>): void
   /** 交给 `PageHeader` 或 `AppLayout`，写着回到哪里。 */
   back: BackTarget
   /** 设置和盖在上面的页面用它关掉自己。 */
@@ -96,6 +101,7 @@ export interface PreviewPage {
   place?: PreviewPlace
   /** 停在这一页时左边亮哪一项，不写就是 `id`。例如一段对话亮的是历史对话，开发票亮的是设置里的订单发票。 */
   highlightId?: string
+  overHero?: boolean
   /** 从别处点进来时画什么。 */
   enter?(context: PreviewContext): ReactNode
   scenarios: Readonly<Record<string, PreviewScenario>>
@@ -106,6 +112,8 @@ interface PreviewPageParts<Data> {
   id: string
   place: PreviewPlace
   highlightId?: string
+  /** 页面顶上是一张大图时写上，窗口按钮换成垫在图上的样子。 */
+  overHero?: boolean
   /** 从别处点进来时用的示例数据；画面没写自己的 `data` 时也用它。 */
   data: Data
   /** 键是界面稿里的画面名。 */
@@ -114,10 +122,11 @@ interface PreviewPageParts<Data> {
   draw(data: Data, context: PreviewContext): ReactNode
 }
 
-export function definePreviewPage<Data>({ id, place, highlightId, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
+export function definePreviewPage<Data>({ id, place, highlightId, overHero, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
   return {
     id,
     place,
+    overHero,
     highlightId,
     enter: (context) => draw(usual, context),
     scenarios: Object.fromEntries(Object.entries(scenarios).map(([name, { data = usual, ...look }]) => (

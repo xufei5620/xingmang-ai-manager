@@ -4,7 +4,7 @@ import { AnnouncementDialog } from '../app/AnnouncementDialog'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
-import { sidebarApps } from '../app/navigation'
+import { defaultPinnedAppIds, pinnedSidebarApps, sidebarApps } from '../app/navigation'
 import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
@@ -86,6 +86,7 @@ export function PreviewApp() {
   const [providerId, setProviderId] = useState(scenario.providerId ?? 'deepseek')
   const [selections, setSelections] = useState(composerSelections)
   const [hero, setHero] = useState(heroPreferences)
+  const [pinnedAppIds, setPinnedAppIds] = useState(defaultPinnedAppIds)
   const [messages, setMessages] = useState(scenario.messages ?? sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
@@ -117,7 +118,7 @@ export function PreviewApp() {
   const theme = themeChoice === 'auto' ? (systemDark ? 'dark' : 'light') : themeChoice
   const [balanceReload, setBalanceReload] = useState<'none' | 'loading' | 'done'>('none')
   const balanceAccount = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : home.account ?? scenario.account ?? sidebarAccount
-  const account = { ...balanceAccount, unreadCount: home.newCustomer ? 0 : messages.filter(({ unread }) => unread).length }
+  const account = { ...balanceAccount, unreadCount: home.newCustomer || scenario.newCustomer ? 0 : messages.filter(({ unread }) => unread).length }
   const selection = selections[providerId]
 
   useEffect(() => {
@@ -209,6 +210,8 @@ export function PreviewApp() {
     notify: showToast,
     notYet,
     goTo,
+    pinnedAppIds,
+    onPinnedAppsChange: setPinnedAppIds,
     back: { label: describePage(pageBehind(trail)), shortcut: platform === 'macos' ? '⌘[' : 'Alt ←', onBack: goBack },
     close: () => setOverId(undefined),
   }
@@ -229,7 +232,7 @@ export function PreviewApp() {
       theme={theme}
       insideApp={sidebarApps.some(({ id }) => id === highlightId)}
       onBack={activeId === 'home' ? undefined : goBack}
-      overHero={!pageFailed && activeId === 'home'}
+      overHero={!pageFailed && (activeId === 'home' || Boolean(findPreviewPage(activeId)?.overHero))}
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
@@ -240,7 +243,7 @@ export function PreviewApp() {
       sidebar={{
         openFeatures,
         entries: sidebarEntries,
-        apps: sidebarApps,
+        apps: pinnedSidebarApps(pinnedAppIds, highlightId),
         account,
         activeId: pageFailed ? '' : highlightId,
         counts: scenario.counts,

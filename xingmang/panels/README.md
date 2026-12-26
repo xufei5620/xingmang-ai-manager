@@ -92,6 +92,7 @@ export default definePreviewPage({
 - `id`：左侧栏、搜索里有这一页的，用同一个编号（`app/navigation.ts`），点过去就是它；设置里的页用 `app/settings.ts` 的编号；一段对话叫 `conversation`。左边要亮别的一项时写 `highlightId`，例如对话写 `history`。
 - `place`：`main` 换掉主面板；`settings` 是设置弹窗里的一页，只画右边，最外层用 `SettingsPage`；`over` 盖在首页上；`window` 占住整个窗口，例如登录。`settings` 和 `over` 底下垫着首页，每张画面都要写 `scene`（`preview/sample-scenes.ts`），不然首页大图跟着今天的日期变，比不过。
 - `data` 是从别处点进来时用的示例数据，某张画面不一样就在那张里写自己的 `data`。两张画面只差点一下的，写 `open: '按钮的名字'`，打开以后自动去点。
+- 页面顶上是一张大图的写 `overHero: true`。应用中心用 `context.pinnedAppIds` 和 `onPinnedAppsChange` 改左侧栏显示哪几个应用。
 - 画面就是首页、只是多了几样东西的，写 `useHome`：一个 hook，返回安装进度条、小鸟、示例数据标签、左侧栏记号这些（`HomeExtras`），状态放在自己的文件里。消息条数跟平时不一样的写 `messages`。
 - 要记住状态（选了哪项、开着哪个弹窗），在这个文件里写一个组件，`draw` 返回它。
 - 还没做的动作一律接 `context.notYet`。

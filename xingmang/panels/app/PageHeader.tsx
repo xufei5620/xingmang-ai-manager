@@ -1,7 +1,10 @@
 import type { ReactNode } from 'react'
+import { classNames } from '../ui/class-names'
 import { BackButton, type BackTarget } from '../ui/BackButton'
 
 interface PageHeaderProps {
+  /** 标题前面的图标，例如应用的方块图标。 */
+  media?: ReactNode
   title: string
   /** 紧跟在标题后面的东西。 */
   meta?: ReactNode
@@ -12,10 +15,11 @@ interface PageHeaderProps {
 }
 
 /** 主面板顶上那一行，高 56，右边已经让开窗口按钮。 */
-export function PageHeader({ title, meta, back, children }: PageHeaderProps) {
+export function PageHeader({ media, title, meta, back, children }: PageHeaderProps) {
   return (
-    <header className={back ? 'xm-page-header with-back' : 'xm-page-header'}>
+    <header className={classNames('xm-page-header', back && 'with-back', media !== undefined && 'with-media')}>
       {back && <><BackButton {...back} /><i className="xm-page-divider" /></>}
+      {media}
       <h1>{title}</h1>
       {meta}
       <span className="xm-spacer" />
