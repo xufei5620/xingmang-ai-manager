@@ -92,7 +92,9 @@ export function createFakeClock(start = Date.parse('2026-12-26T12:00:00Z')) {
   async function settle(): Promise<void> {
     await trackingFiles
     let quiet = 0
-    for (let round = 0; quiet < 6 && round < 20_000; round += 1) {
+    // 按时间算上限，不按圈数：电脑忙的时候，写一次盘就够转几万圈。
+    const giveUpAt = performance.now() + 20_000
+    while (quiet < 6 && performance.now() < giveUpAt) {
       await new Promise((resolve) => setImmediate(resolve))
       quiet = realTimers.size === 0 && !isReadingOrWriting() ? quiet + 1 : 0
     }
