@@ -22,7 +22,7 @@ function record(id: number, at: Date, change: Partial<Omit<NewApiAccountUsageRec
   }
 }
 
-function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', unit = 500_000 } = {}) {
+function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', unit = 500_000, dashboardRows = Infinity } = {}) {
   const state = { userId: 7, revision: 1, site, now: now.getTime() }
   const getUsage = vi.fn(async (query: NewApiAccountUsageQuery = {}) => {
     const { page = 1, pageSize = 20 } = query
@@ -39,10 +39,11 @@ function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', uni
   })
   const getBalance = vi.fn(async () => ({ quota: 1, usedQuota: 0, quotaPerUnit: unit, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 1 }))
   const getDashboard = vi.fn(async ({ startTimestamp, endTimestamp }: { startTimestamp: number; endTimestamp: number }) => {
-    const rows = records.filter((item) => item.type === 2 && Date.parse(item.createdAt) / 1000 >= startTimestamp && Date.parse(item.createdAt) / 1000 <= endTimestamp)
+    const every = records.filter((item) => item.type === 2 && Date.parse(item.createdAt) / 1000 >= startTimestamp && Date.parse(item.createdAt) / 1000 <= endTimestamp)
+    const rows = every.slice(0, dashboardRows)
     const quota = rows.reduce((total, item) => total + item.quota, 0)
     return {
-      startTimestamp, endTimestamp, quota, count: rows.length, tokens: 0, discardedCount: 0,
+      startTimestamp, endTimestamp, quota, count: rows.length, tokens: 0, discardedCount: every.length - rows.length,
       buckets: rows.map((item) => ({ timestamp: Math.floor(Date.parse(item.createdAt) / 3_600_000) * 3_600, quota: item.quota, count: 1, tokens: 0, models: {} })),
       models: rows.length ? [{ model: 'gpt-6.2-sol', quota, count: rows.length, tokens: 0 }] : [],
     }
@@ -184,6 +185,17 @@ describe('usage adapter', () => {
     const overview = valueOf(await service.getOverview({ span: week }))
     expect(overview).toMatchObject({ totalAmount: 5_300, coveredFrom: null, bySource: [{ sourceId: 'codex', amount: 5_300 }] })
     expect(getDashboard).toHaveBeenCalledWith(expect.objectContaining({ hourly: true }))
+  })
+
+  it('asks again in smaller pieces when the site totals come back cut short, and never reports a partial sum', async () => {
+    const start = new Date(2026, 11, 20).getTime()
+    const records = Array.from({ length: 5_300 }, (_, index) => record(index + 1, new Date(start + index * 10_000)))
+    const { service, getDashboard } = setup({ records, dashboardRows: 1_000 })
+    expect(valueOf(await service.getOverview({ span: week }))).toMatchObject({ totalAmount: 5_300, coveredFrom: null })
+    expect(getDashboard.mock.calls.length).toBeGreaterThan(1)
+    // 一小时里就有 360 笔，拆到底也收不全。
+    const cut = setup({ records, dashboardRows: 100 })
+    expect(await cut.service.getOverview({ span: week })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR' } })
   })
 
   it('asks the other site by calendar day and keeps its dollar amounts as they are', async () => {

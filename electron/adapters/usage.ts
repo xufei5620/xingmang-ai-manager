@@ -1,4 +1,4 @@
-import type { NewApiAccountUsageQuery, NewApiAccountUsageRecord } from '../new-api-client'
+import type { NewApiAccountDashboardData, NewApiAccountUsageQuery, NewApiAccountUsageRecord } from '../new-api-client'
 import type { RelayBackendClient } from '../relay-backend'
 import { createBillingScope, parseBilling, rejectBilling, type BillingLease } from './billing-scope'
 import { DocumentSaveError, type DocumentSaver } from './save-document'
@@ -292,6 +292,18 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     return Math.min(at, recent.getTime())
   }
 
+  /**
+   * 一段里的行数超过客户端肯收的上限，多出来的会被丢掉，加起来就少算。对半拆开再问，直到收得全；
+   * 统计按整点记，所以只在整点拆，拆到一小时还收不全就当没读到，不报偏少的数。
+   */
+  async function readWholeDashboard(lease: BillingLease, startTimestamp: number, endTimestamp: number): Promise<NewApiAccountDashboardData[]> {
+    const data = await read(lease, () => client.getDashboard({ startTimestamp, endTimestamp, hourly: true }))
+    if (!data.discardedCount) return [data]
+    const middle = Math.floor((startTimestamp + endTimestamp + 1) / 2 / 3_600) * 3_600
+    if (middle <= startTimestamp || endTimestamp - startTimestamp < 3_600) throw new Error('账号服务返回的用量统计不完整')
+    return [...await readWholeDashboard(lease, startTimestamp, middle - 1), ...await readWholeDashboard(lease, middle, endTimestamp)]
+  }
+
   /** 记录多到列不全时，总数改问站点自己的统计，不拿列出来的那部分当全部。 */
   async function summarizeFromServer(lease: BillingLease, span: Span) {
     const unit = await quotaPerUnit(lease)
@@ -300,14 +312,14 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     const models = new Map<string, number>()
     const hourly = span.from === span.to ? Array.from({ length: 24 }, () => 0) : null
     for (let start = startTimestamp; start <= endTimestamp; start += dashboardChunkSeconds) {
-      const chunk = { startTimestamp: start, endTimestamp: Math.min(start + dashboardChunkSeconds - 1, endTimestamp), hourly: true }
-      const { buckets, models: totals } = await read(lease, () => client.getDashboard(chunk))
-      for (const { timestamp, quota } of buckets) {
-        const at = new Date(timestamp * 1000)
-        addTo(days, toLocalDay(at), quota / unit)
-        if (hourly) hourly[at.getHours()] = (hourly[at.getHours()] ?? 0) + quota / unit
+      for (const { buckets, models: totals } of await readWholeDashboard(lease, start, Math.min(start + dashboardChunkSeconds - 1, endTimestamp))) {
+        for (const { timestamp, quota } of buckets) {
+          const at = new Date(timestamp * 1000)
+          addTo(days, toLocalDay(at), quota / unit)
+          if (hourly) hourly[at.getHours()] = (hourly[at.getHours()] ?? 0) + quota / unit
+        }
+        for (const { model, quota } of totals) addTo(models, model, quota / unit)
       }
-      for (const { model, quota } of totals) addTo(models, model, quota / unit)
     }
     const totalAmount = [...days.values()].reduce((total, amount) => total + amount, 0)
     const sources = new Map<UsageSource, number>()
