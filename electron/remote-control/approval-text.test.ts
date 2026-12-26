@@ -35,6 +35,24 @@ describe('what can be allowed on the phone', () => {
     expect(view.body).not.toContain('C:\\work')
   })
 
+  it('says when a file is replaced as a whole', () => {
+    const files = [{ ...file('a.ts'), overwritesExisting: true as const }, file('b.ts')]
+    const view = describeIt({ kind: 'edit-file', files }, {
+      writeTargets: [{ absolutePath: 'C:\\work\\a.ts', change: 'modify' }, { absolutePath: 'C:\\work\\b.ts', change: 'modify' }],
+    })
+    expect(view.allowable).toBe(true)
+    expect(view.body).toContain('覆盖已有的 a.ts\n修改 b.ts')
+  })
+
+  it('says in which folder a command runs, or refuses if that cannot be shown', () => {
+    for (const kind of ['command', 'network'] as const) {
+      const online = kind === 'network' ? { networkHost: 'example.com' } : {}
+      expect(describeIt({ kind, ...online, folderName: 'packages/web' })).toMatchObject({ allowable: true, body: expect.stringContaining('在这个文件夹里运行：packages/web\n') })
+      expect(describeIt({ kind, ...online, folderName: 'packages/web\u202e' })).toMatchObject({ allowable: false, body: expect.stringContaining('运行命令的文件夹在手机上显示不全') })
+    }
+    expect(describeIt({}).body).not.toContain('在这个文件夹里运行')
+  })
+
   it('lists every file moved to the recycle bin', () => {
     const files = Array.from({ length: 30 }, (_, index) => file(`draft-${index}.md`))
     const view = describeIt({ kind: 'delete-file', trashDisposition: 'trash', files })
@@ -83,7 +101,6 @@ describe('what can be allowed on the phone', () => {
 
 describe('what can only be refused on the phone', () => {
   it.each<[string, Partial<HostedApprovalDetails>]>([
-    ['incomplete content', { complete: false }],
     ['administrator rights', { showCommandReasons: [{ code: 'requires-elevation' }] }],
     ['permanent deletion', { kind: 'delete-file', trashDisposition: 'permanent', files: [file('a.md')] }],
     ['a command that deletes for good', { command: 'del a.md', trashDisposition: 'permanent' }],
@@ -105,6 +122,22 @@ describe('what can only be refused on the phone', () => {
     expect(view.text).toContain('不能在手机上同意')
     expect(view.text).toContain('拒绝 3')
     expect(view.text).not.toContain('回复「同意 3」')
+  })
+
+  // 电脑上也只收「拒绝」的，不叫客户去电脑上处理；说得出为什么的先说为什么。
+  it.each<[string, Partial<HostedApprovalDetails>, string]>([
+    ['nothing else to say', {}, '内容不完整'],
+    ['administrator rights', { showCommandReasons: [{ code: 'requires-elevation' }] }, '需要管理员权限'],
+    ['a place outside the project', { showCommandReasons: [{ code: 'missing-purpose' }, { code: 'outside-project-folder' }] }, '命令会用到项目文件夹以外的位置'],
+    ['an unclear deletion', { kind: 'ambiguous-delete', showCommandReasons: [{ code: 'ambiguous-delete' }] }, '不能确定会删除哪些文件'],
+    ['a permanent deletion', { kind: 'delete-file', trashDisposition: 'permanent', files: [file('docs/a.md')] }, '会永久删除，不能恢复'],
+    ['a deletion of unknown kind', { kind: 'delete-file', files: [file('docs/a.md')] }, '不能确定删除后还能不能恢复'],
+  ])('says that incomplete content can only be refused, and why: %s', (_name, approval, reason) => {
+    const view = describeIt({ ...approval, complete: false })
+    expect(view).toMatchObject({ allowable: false, place: 'nowhere' })
+    expect(view.text).toContain(`${reason}，只能拒绝。\n请回复「拒绝 3」。`)
+    expect(view.text).not.toContain('电脑')
+    if (approval.files) expect(view.text).toContain('删除 a.md')
   })
 
   const write = (absolutePath: string): HostedChatWriteTarget => ({ absolutePath, change: 'modify' })
@@ -138,7 +171,7 @@ describe('what can only be refused on the phone', () => {
     ]
     const view = describeIt({ kind: 'edit-file', complete: false }, { fileChanges })
     expect(view.allowable).toBe(false)
-    expect(view.text).toContain('删除 old.md\n移动 draft.md，新的名字是 final.md\n会删除或移动文件，不能在手机上同意')
+    expect(view.text).toContain('删除 old.md\n移动 draft.md，新的名字是 final.md\n会删除或移动文件，只能拒绝')
     expect(view.text).not.toContain('C:\\')
     const many = Array.from({ length: 40 }, (_, index): HostedChatFileChange => ({ absolutePath: `C:\\work\\f${index}.md`, change: 'delete' }))
     const long = describeIt({ kind: 'delete-file', complete: false }, { fileChanges: many })

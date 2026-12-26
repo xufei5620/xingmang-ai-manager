@@ -177,12 +177,19 @@ export function approvalExpiredMessage(id: string): string {
   return `第 ${id} 条 10 分钟内没有回复，已自动拒绝。`
 }
 
-export function approvalExpiringMessage(id: string, allowable: boolean): string {
-  return `第 ${id} 条还在等您确认，3 分钟后自动拒绝。${approvalReplyHint(id, allowable)}`
+/** 这一条在哪里能同意。内容不完整的、会删除文件的，对话服务哪里都只收「拒绝」，不能叫客户白跑一趟电脑。 */
+export type ApprovalPlace = 'phone' | 'computer' | 'nowhere'
+
+export function approvalExpiringMessage(id: string, place: ApprovalPlace): string {
+  return `第 ${id} 条还在等您确认，3 分钟后自动拒绝。${approvalReplyHint(id, place)}`
 }
 
-export function approvalReplyHint(id: string, allowable: boolean): string {
-  return allowable ? `请回复「同意 ${id}」或「拒绝 ${id}」。` : `请到电脑上处理，或回复「拒绝 ${id}」。`
+export function approvalReplyHint(id: string, place: ApprovalPlace): string {
+  switch (place) {
+    case 'phone': return `请回复「同意 ${id}」或「拒绝 ${id}」。`
+    case 'computer': return `请到电脑上处理，或回复「拒绝 ${id}」。`
+    case 'nowhere': return `请回复「拒绝 ${id}」。`
+  }
 }
 
 export function approvalHandledElsewhereMessage(id: string): string {
@@ -193,8 +200,17 @@ export function approvalAlreadyHandledMessage(id: string): string {
   return `第 ${id} 条已经处理过了。`
 }
 
-export function approvalOnlyDeclinableMessage(id: string): string {
-  return `第 ${id} 条不能在手机上同意，请到电脑上处理，或回复「拒绝 ${id}」。`
+export function approvalOnlyDeclinableMessage(id: string, place: ApprovalPlace): string {
+  return `第 ${id} 条${place === 'nowhere' ? '只能拒绝' : '不能在手机上同意'}，${approvalReplyHint(id, place)}`
+}
+
+/** 问的时候和点同意的时候，要写的文件已经不是同一个样子。 */
+export function approvalChangedMessage(id: string): string {
+  return `没有生效：要改的内容刚刚有变化，第 ${id} 条只能拒绝，${approvalReplyHint(id, 'nowhere')}`
+}
+
+export function approvalUnconfirmedMessage(id: string): string {
+  return `不确定第 ${id} 条有没有生效，请到电脑上查看。`
 }
 
 export function unknownApprovalMessage(id: string): string {

@@ -1,6 +1,5 @@
 // 1.0 手机遥控的组装。凭据和绑定的人跟经典界面用同一个 <userData>/codex-remote，别的放 <userData>/remote-control。
-// 还没登记到同目录的 registry.ts。登记以前要做的几件写在 docs/1.0/18-remote-control-wiring.md，
-// 其中 main.ts 那几行没有的话，经典界面那一套会跟这一套同时连着。
+// 现在还不给客户看，怎么打开写在 docs/1.0/18-remote-control-wiring.md。
 import { randomInt } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -14,7 +13,7 @@ import { buildWeixinBotAgent } from '../../codex-remote-weixin-api'
 import { createWeixinLoginController } from '../../codex-remote-weixin-login'
 import { createChannelVault } from '../../remote-control/channel-vault'
 import { phoneMessages } from '../../remote-control/messages'
-import type { PhoneChats } from '../../remote-control/phone-desk'
+import { isRemoteControlOffered } from '../../remote-control/offered'
 import { createRemoteControl, type RemoteControl } from '../../remote-control/service'
 import { createRemoteControlStateStore } from '../../remote-control/state-store'
 import { sharedRemoteSystemLock, type RemoteSystemLock } from '../../remote-control/system-lock'
@@ -22,11 +21,6 @@ import { codexRemoteOffMessage } from '../../remote-features'
 import type { RemoteControlDomainService } from '../../ui-bridge/core/remote-control-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveUnattendedParts } from './unattended'
-
-/** `hostedChats` 是对话服务的内部入口，还没合进公用环境；合进来以后这里只写 `UiDomainEnvironment`。 */
-export type RemoteControlEnvironment = UiDomainEnvironment & {
-  readonly hostedChats: () => { port(origin: 'remote'): PhoneChats } | null
-}
 
 /** 退出最多等 2 秒。过了这么久软件还在，就是没退成（安装程序没起来），把刚关掉的遥控接回来。 */
 const quitAbandonedMs = 10_000
@@ -49,11 +43,13 @@ function lockAgainstClassic(classicIsOpen: () => boolean): RemoteSystemLock {
   }
 }
 
-export function createRemoteControlRuntime(environment: RemoteControlEnvironment): UiDomainRuntime<RemoteControlDomainService> | null {
+export function createRemoteControlRuntime(environment: UiDomainEnvironment): UiDomainRuntime<RemoteControlDomainService> | null {
+  // 要在最前面：没开放时不读存下来的登录、不联网、不占锁，经典界面那一套照旧。
+  if (!isRemoteControlOffered(app.isPackaged)) return null
   const chats = environment.hostedChats()?.port('remote')
   if (!chats) return null
-  const { userDataDirectory, platform, runtimeLog, sessionFetch, hostOptions } = environment
-  const { codexRemote: classic, remoteFeatures } = hostOptions
+  const { userDataDirectory, platform, runtimeLog, sessionFetch, remoteFeatures } = environment
+  const { codexRemote: classic } = environment.hostOptions
   let sleepBlocker: number | null = null
   let transitioning = false
   let disposed = false
@@ -104,7 +100,7 @@ export function createRemoteControlRuntime(environment: RemoteControlEnvironment
     },
     // 是不是管理员身份跟经典界面那一套用同一个结论；问不到就当说不清，不开。
     unavailableReason: () => (classic ? classic.elevationReason() : elevationUnknownMessage)
-      ?? (remoteFeatures?.isOff?.('remote-control') ? codexRemoteOffMessage : null),
+      ?? (remoteFeatures.isOff('remote-control') ? codexRemoteOffMessage : null),
     keepAwake,
     fetch: sessionFetch,
     appVersion: app.getVersion(),
@@ -122,7 +118,7 @@ export function createRemoteControlRuntime(environment: RemoteControlEnvironment
     remote.follow(environment.captureAccount()?.lease ?? null).catch(noteFailure('follow-account'))
   }
 
-  const unsubscribeFeatures = remoteFeatures?.subscribe?.(() => {
+  const unsubscribeFeatures = remoteFeatures.subscribe(() => {
     remote.availabilityChanged().catch(noteFailure('availability'))
   })
   void environment.accountSessionReady.then(followAccount, followAccount)
@@ -152,7 +148,7 @@ export function createRemoteControlRuntime(environment: RemoteControlEnvironment
       if (disposed) return
       disposed = true
       cancelComeback?.()
-      unsubscribeFeatures?.()
+      unsubscribeFeatures()
       keepAwake(false)
       remote.dispose().catch(noteFailure('dispose'))
     },

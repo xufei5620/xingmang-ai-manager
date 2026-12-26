@@ -4,8 +4,9 @@ import type { ChannelLink, SetTimer } from './channel-link'
 import type { RemoteDecision } from './commands'
 import type { HostedApprovalRequest, HostedApprovalTargets, HostedChatProviderId, HostedChatResult } from './hosted-chat-port'
 import {
-  approvalAcceptedMessage, approvalAlreadyHandledMessage, approvalDeclinedMessage, approvalExpiredMessage, approvalExpiringMessage,
-  approvalHandledElsewhereMessage, approvalOnlyDeclinableMessage, phoneMessages, unknownApprovalMessage,
+  approvalAcceptedMessage, approvalAlreadyHandledMessage, approvalChangedMessage, approvalDeclinedMessage, approvalExpiredMessage,
+  approvalExpiringMessage, approvalHandledElsewhereMessage, approvalOnlyDeclinableMessage, approvalUnconfirmedMessage, phoneMessages,
+  unknownApprovalMessage,
 } from './messages'
 import type { PhoneTextOptions } from './phone-text'
 
@@ -147,13 +148,16 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
     if (options.notifies()) await show(entry)
   }
 
-  async function respond(entry: Pending, decision: 'allow-once' | 'deny'): Promise<'done' | 'gone' | 'failed'> {
+  async function respond(entry: Pending, decision: 'allow-once' | 'deny'): Promise<'done' | 'gone' | 'unconfirmed' | 'changed' | 'failed'> {
     entry.phase = 'answering'
     entry.goneMeanwhile = false
     const result = await options.respond(entry.requestId, decision).catch(() => null)
     if (result?.ok) return 'done'
-    if (entry.goneMeanwhile || (result && result.error.code === 'INTERACTIVE_REQUEST_EXPIRED')) return 'gone'
-    return 'failed'
+    const code = result?.error.code
+    if (code === 'INTERACTIVE_REQUEST_EXPIRED') return 'gone'
+    // 已经交给工具了，工具没有照样回话：这一条收掉了，可是有没有照办不知道，不能说成是电脑上处理的。
+    if (entry.goneMeanwhile) return 'unconfirmed'
+    return code === 'PERMISSION_MODE_UNSUPPORTED' && decision === 'allow-once' ? 'changed' : 'failed'
   }
 
   /** 有人在电脑上先答了，或者这一轮已经停了、作废了，都不再往手机上说第二句。 */
@@ -168,11 +172,18 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
     if (approvalId && shown && !isOnCard) await link.say(approvalHandledElsewhereMessage(approvalId))
   }
 
+  async function settleUnconfirmed(entry: Pending): Promise<void> {
+    const { approvalId, shown } = entry
+    await close(entry, 'void')
+    if (approvalId && shown) await link.say(approvalUnconfirmedMessage(approvalId))
+  }
+
   async function expire(entry: Pending): Promise<void> {
     if (entry.phase !== 'open') return
     const result = await respond(entry, 'deny')
     if (isGone(entry)) return
     if (result === 'gone') return settleElsewhere(entry)
+    if (result === 'unconfirmed') return settleUnconfirmed(entry)
     // 没交成也不能再等着：手机上已经过期，电脑上仍看得到，这一轮满 1 小时会停。
     const { approvalId, shown } = entry
     await close(entry, 'expired')
@@ -181,7 +192,7 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
 
   function remind(entry: Pending): void {
     if (entry.phase !== 'open' || !entry.approvalId || !entry.shown || !options.notifies()) return
-    void link.say(approvalExpiringMessage(entry.approvalId, entry.view?.allowable ?? false))
+    void link.say(approvalExpiringMessage(entry.approvalId, entry.view?.place ?? 'computer'))
   }
 
   function add(request: HostedApprovalRequest, targets: HostedApprovalTargets, expiresAt: number): void {
@@ -228,7 +239,7 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
       if (decision === 'accept') {
         const refusal = options.isViewOnly() ? phoneMessages.viewOnlyApproval
           : !entry.shown ? unknownApprovalMessage(approvalId)
-            : !entry.view?.allowable ? approvalOnlyDeclinableMessage(approvalId)
+            : !entry.view?.allowable ? approvalOnlyDeclinableMessage(approvalId, entry.view?.place ?? 'computer')
               : null
         if (refusal) {
           await link.say(refusal)
@@ -238,11 +249,14 @@ export function createApprovalDesk(options: ApprovalDeskOptions): ApprovalDesk {
       const result = await respond(entry, decision === 'accept' ? 'allow-once' : 'deny')
       if (isGone(entry)) return
       if (result === 'gone') return settleElsewhere(entry)
-      if (result === 'failed') {
+      if (result === 'unconfirmed') return settleUnconfirmed(entry)
+      if (result === 'failed' || result === 'changed') {
         entry.phase = 'open'
+        // 对话服务从这一刻起只收「拒绝」，电脑上也一样。
+        if (result === 'changed' && entry.view) entry.view = { ...entry.view, allowable: false, place: 'nowhere' }
         // 到点的那一下正好在交回答，定时器已经用掉了，这里补上。
         if (options.now() >= entry.expiresAt) return expire(entry)
-        await link.say(phoneMessages.approvalNotApplied)
+        await link.say(result === 'changed' ? approvalChangedMessage(approvalId) : phoneMessages.approvalNotApplied)
         return
       }
       const isOnCard = await close(entry, decision === 'accept' ? 'accepted' : 'declined')

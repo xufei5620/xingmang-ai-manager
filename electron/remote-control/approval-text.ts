@@ -2,12 +2,13 @@ import path from 'node:path'
 import type { RemoteApprovalKind } from '../codex-remote-channel'
 import { truncateRemoteText } from '../codex-remote-text'
 import type { HostedApprovalDetails, HostedApprovalTargets, HostedChatFileChange, HostedChatProviderId, HostedChatWriteTarget } from './hosted-chat-port'
-import { approvalReplyHint, providerNames } from './messages'
+import { approvalReplyHint, providerNames, type ApprovalPlace } from './messages'
 import { hideFullPaths, looksDeceptive, toApprovalText, toPhoneText, type PhoneTextOptions } from './phone-text'
 
 export interface ApprovalView {
   /** 能不能在手机上点允许。 */
   readonly allowable: boolean
+  readonly place: ApprovalPlace
   readonly kind: RemoteApprovalKind
   /** 不带「请回复同意 N」的正文，飞书的卡片用它。 */
   readonly body: string
@@ -79,6 +80,12 @@ function isSameFile(target: HostedChatWriteTarget, displayName: string): boolean
   return shown.length > 0 && shown.length < real.length && shown.every((part, index) => part === real[real.length - shown.length + index])
 }
 
+/** 整个换掉的要说清楚：客户以为只改几处，原来的内容就没了。 */
+function writeLabel({ overwritesExisting }: HostedApprovalDetails['files'][number], { change }: HostedChatWriteTarget): string {
+  if (change === 'create') return '新建 '
+  return overwritesExisting ? '覆盖已有的 ' : '修改 '
+}
+
 /** 列出的文件跟真正要写的一个对一个；数目、名字有一样对不上就是 null。 */
 function matchTargets(input: ApprovalViewInput): readonly HostedChatWriteTarget[] | null {
   const { files } = input.approval
@@ -107,7 +114,7 @@ function fileLines(input: ApprovalViewInput): Content {
   for (const [index, file] of approval.files.entries()) {
     const name = fileName(file.displayName, options)
     if (name === null) return refuse('文件名在手机上显示不全')
-    const line = `${targets ? (targets[index].change === 'create' ? '新建 ' : '修改 ') : ''}${name}`
+    const line = `${targets ? writeLabel(file, targets[index]) : ''}${name}`
     if (file.outsideProjectFolder || approval.kind === 'external-folder') outside.push(line)
     else inside.push(line)
   }
@@ -124,14 +131,16 @@ function commandLines(input: ApprovalViewInput): Content {
   if (!command) return refuse('没有给出完整命令')
   if (looksDeceptive(command)) return refuse('命令里有看不见的内容')
   const reasons = new Map<string, HostedApprovalDetails['showCommandReasons'][number]>(approval.showCommandReasons.map((reason) => [reason.code, reason]))
-  if (reasons.has('outside-project-folder')) return refuse('命令会用到项目文件夹以外的位置')
-  if (reasons.has('ambiguous-delete')) return refuse('命令可能会删除文件')
+  // 同一条命令换个文件夹运行，动的就是别的东西。
+  const folder = approval.folderName ? fileName(approval.folderName, options) : null
+  if (approval.folderName && !folder) return refuse('运行命令的文件夹在手机上显示不全')
   const shown = toApprovalText(command, options)
   if (shown === null) return refuse('命令里有不能发到手机的内容')
   const chained = reasons.get('chained-commands')
   return {
     refusal: null,
     lines: [
+      ...(folder ? [`在这个文件夹里运行：${folder}`] : []),
       ...(chained && 'commandCount' in chained ? [`注意，里面连着 ${chained.commandCount} 条命令。`] : []),
       ...(reasons.has('unrecognized-command') ? ['注意，看不出这条命令会做什么，请看清原文。'] : []),
       '命令原文：', shown,
@@ -153,34 +162,46 @@ function isRemoval({ change }: HostedChatFileChange): boolean {
   return change === 'delete' || change === 'move'
 }
 
+/** 说得出为什么的先说：删除、越界这些到这里都标成不完整，只说「内容不完整」客户看不懂。 */
+function refusalOf({ approval, targets }: ApprovalViewInput): string | null {
+  const reasons = new Set<string>(approval.showCommandReasons.map(({ code }) => code))
+  const canUndo = approval.kind === 'delete-file' && approval.trashDisposition === 'trash'
+  if (approval.trashDisposition === 'permanent') return '会永久删除，不能恢复'
+  if (!canUndo && targets.fileChanges?.some(isRemoval)) return '会删除或移动文件'
+  if (approval.kind === 'delete-file' && !canUndo) return '不能确定删除后还能不能恢复'
+  if (approval.kind === 'ambiguous-delete') return '不能确定会删除哪些文件'
+  if (reasons.has('ambiguous-delete')) return '命令可能会删除文件'
+  if (reasons.has('requires-elevation')) return '需要管理员权限'
+  if (reasons.has('outside-project-folder')) return '命令会用到项目文件夹以外的位置'
+  return approval.complete ? null : '内容不完整'
+}
+
 function describeContent(input: ApprovalViewInput): Content {
-  const { approval, targets } = input
-  if (approval.kind !== 'delete-file' && targets.fileChanges?.some(isRemoval)) return refuse('会删除或移动文件')
-  if (!approval.complete) return refuse('内容不完整')
-  if (approval.showCommandReasons.some(({ code }) => code === 'requires-elevation')) return refuse('需要管理员权限')
-  if (approval.trashDisposition === 'permanent') return refuse('会永久删除，不能恢复')
+  const { approval } = input
+  const refusal = refusalOf(input)
+  if (refusal) return refuse(refusal)
   switch (approval.kind) {
     case 'command':
       return commandLines(input)
     case 'edit-file':
     case 'external-folder':
-      return fileLines(input)
     case 'delete-file':
-      return approval.trashDisposition === 'trash' ? fileLines(input) : refuse('不能确定删除后还能不能恢复')
+      return fileLines(input)
     case 'network':
       return networkLines(input)
     case 'ambiguous-delete':
-      return refuse('不能确定会删除哪些文件')
     case 'connector':
     case 'other':
-      return refuse('这类操作只能在电脑上同意')
+      return refuse('这类操作需要您在电脑前确认')
   }
 }
 
 /** 不能在手机上同意的，也让客户知道动的是哪些文件。只有文件名，写不出来的跳过。 */
-function refusedFileLines({ targets, options }: ApprovalViewInput): readonly string[] {
-  const changes = targets.fileChanges
-  if (!changes?.some(isRemoval)) return []
+function refusedFileLines({ approval, targets, options }: ApprovalViewInput): readonly string[] {
+  // 有的工具一次删一个，只写在清单里。
+  const changes = targets.fileChanges ?? (approval.kind === 'delete-file' && approval.trashDisposition !== 'trash'
+    ? approval.files.map(({ displayName }) => ({ absolutePath: displayName, change: 'delete' as const })) : [])
+  if (!changes.some(isRemoval)) return []
   const lines = changes.slice(0, refusedListLimit).flatMap((change) => {
     const name = fileName(path.win32.basename(change.absolutePath), options)
     if (!name) return []
@@ -205,9 +226,13 @@ export function describeApproval(input: ApprovalViewInput): ApprovalView {
   const content = describeContent(input)
   if (content.lines) {
     const body = [title, ...purpose, ...content.lines].join('\n')
-    const text = `${body}\n${approvalReplyHint(approvalId, true)}`
-    if (text.length <= maxLength) return { allowable: true, kind, body, text }
+    const text = `${body}\n${approvalReplyHint(approvalId, 'phone')}`
+    if (text.length <= maxLength) return { allowable: true, place: 'phone', kind, body, text }
   }
-  const body = [title, ...purpose, ...refusedFileLines(input), `${content.refusal ?? '内容太长，手机上放不下'}，不能在手机上同意。`].join('\n')
-  return { allowable: false, kind, body, text: `${body}\n${approvalReplyHint(approvalId, false)}` }
+  const place = approval.complete ? 'computer' : 'nowhere'
+  const body = [
+    title, ...purpose, ...refusedFileLines(input),
+    `${content.refusal ?? '内容太长，手机上放不下'}，${place === 'computer' ? '不能在手机上同意' : '只能拒绝'}。`,
+  ].join('\n')
+  return { allowable: false, place, kind, body, text: `${body}\n${approvalReplyHint(approvalId, place)}` }
 }

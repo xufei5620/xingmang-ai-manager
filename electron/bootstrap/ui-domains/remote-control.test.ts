@@ -4,10 +4,12 @@ import path from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
+import { isRemoteControlOffered } from '../../remote-control/offered'
 import { countRealTimers, createFakeChannel, createFakeChats, other, xiaoming, type FakeChannel } from '../../remote-control/remote-control.test-support'
 import { sharedRemoteSystemLock } from '../../remote-control/system-lock'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { RemoteControlSnapshot } from '../../ui-bridge/core/remote-control-contract'
+import { uiDomainListChannel } from '../../ui-bridge/domains/define'
 import { remoteControlDomain } from '../../ui-bridge/domains/remote-control'
 import type { UiBridgeMainWindow, UiBridgeTargetFrame } from '../../ui-bridge/registrar'
 import { createCodexRemote, resolveCodexRemoteAvailability, type CodexRemoteWindowsExecution } from '../codex-remote'
@@ -17,11 +19,11 @@ import { createRemoteControlRuntime } from './remote-control'
 import type { UiDomainEnvironment } from './types'
 import { resolveUnattendedParts } from './unattended'
 
-const electron = vi.hoisted(() => ({ start: vi.fn(() => 41), stop: vi.fn(), openExternal: vi.fn(async (_url: string) => undefined) }))
+const electron = vi.hoisted(() => ({ isPackaged: false, start: vi.fn(() => 41), stop: vi.fn(), openExternal: vi.fn(async (_url: string) => undefined) }))
 
 vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
-  app: { getVersion: () => '1.0.0' },
+  app: { getVersion: () => '1.0.0', get isPackaged() { return electron.isPackaged } },
   powerSaveBlocker: { start: electron.start, stop: electron.stop },
   shell: { openExternal: electron.openExternal },
   safeStorage: {
@@ -56,11 +58,14 @@ const disposals: Array<() => void> = []
 beforeEach(async () => {
   userDataDirectory = fs.realpathSync.native(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'xingmang-remote-domain-')))
   vi.clearAllMocks()
+  electron.isPackaged = false
+  vi.stubEnv('XINGMANG_REMOTE_CONTROL_PREVIEW', '1')
 })
 
 afterEach(async () => {
   for (const dispose of disposals.splice(0)) dispose()
   channels.fake = null
+  vi.unstubAllEnvs()
   // 渠道收尾的几步还在写盘，写完了才删得掉文件夹。
   await fs.promises.rm(userDataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
@@ -104,14 +109,18 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
         hasEnabledChannel: () => options.classic?.hasEnabledChannel() ?? classicOn,
         elevationReason: () => resolveCodexRemoteAvailability('win32', options.execution ?? ordinary),
       },
-      remoteFeatures: {
-        isOff: (feature: string) => featureOff && feature === 'remote-control',
-        subscribe(listener: (features: readonly never[]) => void) {
-          featureListeners.add(listener)
-          return () => { featureListeners.delete(listener) }
-        },
-      },
     } as never,
+    remoteFeatures: {
+      isOff: (feature: string) => featureOff && feature === 'remote-control',
+      assertOn: () => undefined,
+      subscribe(listener: (features: readonly never[]) => void) {
+        featureListeners.add(listener)
+        return () => { featureListeners.delete(listener) }
+      },
+    },
+    hostedChats: () => (options.withoutChats ? null : { port: () => chats.port } as never),
+    unattendedModel: () => null,
+    windowsExecution: options.execution ?? ordinary,
     authorizeAccountRequest: vi.fn(),
     billing: {} as never,
     currentBusiness: (() => ({})) as never,
@@ -125,8 +134,7 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     factories: {
       remoteControl(environment) {
         options.onEnvironment?.(environment)
-        // 照原样往里加，不另造一份：共用的计数器是按 environment 这个对象找的。
-        return createRemoteControlRuntime(Object.assign(environment, { hostedChats: () => (options.withoutChats ? null : { port: () => chats.port }) }))
+        return createRemoteControlRuntime(environment)
       },
     },
   })
@@ -134,6 +142,8 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
   const trusted = { sender: mainWindow.webContents, senderFrame: frame } as unknown as IpcMainInvokeEvent
   return {
     host, frame, runtimeLog, chats, requested, featureListeners,
+    /** 界面照这份名单出入口。 */
+    offered: () => handlers.get(uiDomainListChannel)!(trusted),
     async call<T = RemoteControlSnapshot>(name: string, ...args: unknown[]): Promise<UiResult<T, string>> {
       const result = await handlers.get(`xingmang-ui:remoteControl.${name}`)!(trusted, lease?.sessionRevision ?? null, ...args)
       return result as UiResult<T, string>
@@ -169,6 +179,7 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
 describe('remote control in the 1.0 host', () => {
   it('connects, keeps the secret out of everything readable, and stays with the account', async () => {
     const fixture = createFixture()
+    expect(await fixture.offered()).toEqual({ ok: true, data: ['remoteControl'] })
     expect(await fixture.state()).toBe('not-connected')
     const connected = await fixture.connect()
     expect(connected).toMatchObject({ ok: true, data: { lease: xiaoming, feishuScanAvailable: false, credentialsSessionOnly: false } })
@@ -398,6 +409,7 @@ describe('the classic remote control and the 1.0 one', () => {
     const connected = await first.connect()
     feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
     await vi.waitFor(async () => expect(await first.state()).toBe('connected'))
+    expect((await first.call('updatePreferences', { autoStart: true })).ok).toBe(true)
     first.host.dispose()
     await vi.waitFor(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
     const workspace = path.join(userDataDirectory, 'project')
@@ -474,12 +486,40 @@ describe('the classic remote control and the 1.0 one', () => {
     expect(channels.fake?.said().at(-1)).toBe('遥控已在电脑上关闭。')
   })
 
+  // 都连过、配对过，两边都设了自动打开：没开放时新的这套要像没有一样，经典那套要跟以前一样。
+  it.each<[string, boolean, string]>([
+    ['the installed app', true, '1'], ['a run from source that did not ask for it', false, ''],
+  ])('stays out of sight until it is offered, and leaves the classic one as it was: %s', async (_name, isPackaged, preview) => {
+    await pairedBefore()
+    electron.isPackaged = isPackaged
+    vi.stubEnv('XINGMANG_REMOTE_CONTROL_PREVIEW', preview)
+    vi.clearAllMocks()
+    const classic = classicRemote(isRemoteControlOffered(isPackaged))
+    const current = createFixture({ classic })
+    expect(await current.offered()).toEqual({ ok: true, data: [] })
+    for (const result of [await current.call('getSnapshot'), await current.connect(), await current.call('setEnabled', { channel: 'feishu', enabled: true })]) {
+      expect(result).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    }
+    current.finishSwitch(other)
+    current.finishSwitch(xiaoming)
+    expect(current.host.activeWork()).toEqual([])
+    await current.host.prepareToQuit()
+    expect(current.requested).toEqual([])
+    expect(channels.fake?.starts).toBe(0)
+    expect(sharedRemoteSystemLock.holder()).toBeNull()
+    expect(electron.start).not.toHaveBeenCalled()
+    expect([current.chats.listenerCount(), current.featureListeners.size]).toEqual([0, 0])
+    await classic.startOnLaunch()
+    expect(classic.hasEnabledChannel()).toBe(true)
+    expect(channels.fake?.starts).toBe(1)
+  })
+
   // 登记了却没接 main.ts 那几行，新界面里两套会各连各的，手机上的一句话做两遍、扣两次费。
-  it('is registered only together with the lines main.ts needs', async () => {
+  it('is registered together with the lines main.ts needs', async () => {
     const registry = await fs.promises.readFile(path.join(__dirname, 'registry.ts'), 'utf8')
-    if (!/^export .*\bremoteControl\b/m.test(registry)) return
+    expect(registry).toContain("export { createRemoteControlRuntime as remoteControl } from './remote-control'")
     const main = readMainWiringSource()
-    expect(main).toContain("newInterface: uiShell.activeUi === '1.0'")
+    expect(main).toContain("newInterface: uiShell.activeUi === '1.0' && isRemoteControlOffered(app.isPackaged)")
     expect(main).toContain('sharedRemoteSystemLock.turnOff()')
     expect(main).toContain('sharedRemoteSystemLock.subscribe(')
   })
