@@ -53,10 +53,13 @@ pub trait Desktop {
     fn popup(&mut self, id: &str) -> Option<String>;
     /// 最前面的是谁。`id` 弹出来的小窗口也算 `id` 的，进程号写它自己的。
     fn foreground(&mut self, id: &str) -> Option<Owner>;
+    /// 这个位置上面是谁。进程号写正下面那一小块自己的：窗口里可以嵌着别的程序的一块，那一块没有核过。
     fn owner_at(&mut self, id: &str, x: i32, y: i32) -> Option<Owner>;
+    /// 滚轮转的是鼠标下面的。客户在系统设置里关掉过的，转的是光标所在的。
+    fn wheel_follows_pointer(&mut self) -> bool;
     fn session(&mut self) -> Session;
     fn minimized(&mut self, id: &str) -> bool;
-    /// 窗口里面每一块的种类。
+    /// 窗口里面每一块的种类。多到没数完的给 `None`：不知道剩下的里面有什么。
     fn child_classes(&mut self, id: &str) -> Option<Vec<String>>;
     /// 窗口里有没有网页，按控件自己说的认。
     fn shows_page(&mut self, id: &str) -> Option<bool>;
@@ -64,6 +67,8 @@ pub trait Desktop {
 
     fn root(&mut self, id: &str) -> Option<Element<Self::Node>>;
     fn children(&mut self, node: &Self::Node) -> Option<Vec<Element<Self::Node>>>;
+    /// 装着它的那一个。到头了、读不出来都给 `None`。
+    fn parent(&mut self, node: &Self::Node) -> Option<Element<Self::Node>>;
     /// 重新读一遍。没了给 `None`。
     fn refresh(&mut self, node: &Self::Node) -> Option<Element<Self::Node>>;
     fn element_at(&mut self, x: i32, y: i32) -> Option<Element<Self::Node>>;

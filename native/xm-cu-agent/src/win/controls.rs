@@ -139,6 +139,11 @@ impl Controls {
         self.describe(unsafe { node.BuildUpdatedCache(&self.cache) }.ok()?)
     }
 
+    pub fn parent(&self, node: &Node) -> Option<Element<Node>> {
+        // SAFETY: 只读，有时限；到头了就是错。
+        self.describe(unsafe { self.parents.GetParentElementBuildCache(node, &self.cache) }.ok()?)
+    }
+
     pub fn at(&self, x: i32, y: i32) -> Option<Element<Node>> {
         // SAFETY: 只读，有时限。
         self.describe(unsafe { self.automation.ElementFromPointBuildCache(POINT { x, y }, &self.cache) }.ok()?)
@@ -185,7 +190,7 @@ impl Controls {
 
     pub fn shows_password(&self, window: HWND) -> Option<bool> {
         // 系统自带的那种从窗口样式上就看得出来，不用问。
-        if children(window).into_iter().filter_map(inspect_edit).any(|edit| edit.password) {
+        if children(window)?.into_iter().filter_map(inspect_edit).any(|edit| edit.password) {
             return Some(true);
         }
         self.has(window, &self.password)

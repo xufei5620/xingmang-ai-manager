@@ -18,12 +18,16 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
+use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use xm_cu_agent::desktop::Hands;
 use xm_cu_agent::gate::Gate;
 use xm_cu_agent::server::{Ending, Watcher, serve};
 use xm_cu_agent::session::Operator;
+
+const BROKEN: i32 = 7;
 
 /// 用完一定关上。
 struct Owned(HANDLE);
@@ -50,7 +54,21 @@ fn is_pipe(handle: std::os::windows::io::RawHandle) -> bool {
     unsafe { GetFileType(HANDLE(handle)) == FILE_TYPE_PIPE }
 }
 
+/// 出错就当场结束，不弹东西，也不让系统把内存存下来：那里面有从窗口里读出来的字和图。
+///
+/// 自己发现的错，在崩之前就退掉；读坏了地址那种，叫系统不要接手。只有系统判定内存已经被写坏的那一种拦不住，
+/// 所以再说一声“报告里不带内存”。电脑的主人自己打开了“每次崩溃都存一份”的，要在真机上看还存不存。
+fn leave_nothing_behind() {
+    std::panic::set_hook(Box::new(|_| std::process::exit(BROKEN)));
+    // SAFETY: 只改本程序自己出错时怎么办，还没有别的线程。
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        let _ = WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
+    }
+}
+
 pub fn run() -> ExitCode {
+    leave_nothing_behind();
     let mut arguments = std::env::args_os().skip(1);
     let operate = match (arguments.next(), arguments.next()) {
         (None, None) => false,

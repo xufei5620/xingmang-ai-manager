@@ -1,6 +1,7 @@
 //! 屏幕上有哪些窗口、叠成什么样、各是谁的。只读窗口自己报出来的几样，不进窗口里面。
 
 use std::ffi::c_void;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -10,7 +11,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, MOUSEWHEEL_ROUTING_MOUSE_POS, SPI_GETMOUSEWHEELROUTING, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, ShowWindowAsync, SystemParametersInfoW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::BOOL;
 use xm_cu_agent::placement::{Placed, owner_of, popup_of};
@@ -18,8 +20,12 @@ use xm_cu_agent::protocol::{NAME_LENGTH, Owner, Rect, Session, TITLE_LENGTH, cli
 
 use super::from_wide;
 
-/// 一个窗口里最多数这么多块。
-const MAX_CHILDREN: usize = 4_000;
+/// 一个窗口里、整个桌面上最多数这么多块。再多就不数了，算看不清。
+const MAX_WINDOWS: usize = 4_000;
+
+/// 放回来要一小会儿，最多等 0.2 秒：叫停的人在等着。
+const RESTORE_LOOKS: u32 = 10;
+const RESTORE_EVERY: Duration = Duration::from_millis(20);
 
 pub fn to_id(window: HWND) -> u64 {
     window.0 as usize as u64
@@ -36,22 +42,28 @@ unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {
     // SAFETY: `found` 是下面两个函数传进来的那个 Vec，枚举没完它就活着，也只在同一个线程里用。
     let found = unsafe { &mut *(found.0 as *mut Vec<HWND>) };
     found.push(window);
-    BOOL::from(found.len() < MAX_CHILDREN)
+    BOOL::from(found.len() < MAX_WINDOWS)
 }
 
-fn top_windows() -> Vec<HWND> {
+/// 没数完的给 `None`：剩下的里面可能正好有要紧的那一个。
+fn unless_cut_short(found: Vec<HWND>) -> Option<Vec<HWND>> {
+    (found.len() < MAX_WINDOWS).then_some(found)
+}
+
+fn top_windows() -> Option<Vec<HWND>> {
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: 见 `collect`。从上往下给。
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize)) };
-    found
+    unless_cut_short(found)
 }
 
-pub fn children(window: HWND) -> Vec<HWND> {
+pub fn children(window: HWND) -> Option<Vec<HWND>> {
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: 见 `collect`。
     let _ = unsafe { EnumChildWindows(Some(window), Some(collect), LPARAM(&raw mut found as isize)) };
+    let mut found = unless_cut_short(found)?;
     found.retain(|child| is_visible(*child));
-    found
+    Some(found)
 }
 
 fn is_visible(window: HWND) -> bool {
@@ -122,10 +134,14 @@ pub fn title_of(window: HWND) -> String {
 }
 
 pub fn process_of(window: HWND) -> u32 {
+    thread_and_process_of(window).1
+}
+
+fn thread_and_process_of(window: HWND) -> (u32, u32) {
     let mut process_id = 0;
     // SAFETY: 只往本地变量里写。
-    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
-    process_id
+    let thread_id = unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    (thread_id, process_id)
 }
 
 fn has_style(window: HWND, style: u32) -> bool {
@@ -149,9 +165,11 @@ fn main_of(window: HWND) -> HWND {
 }
 
 fn place(window: HWND) -> Option<Placed> {
+    let (thread_id, process_id) = thread_and_process_of(window);
     Some(Placed {
         id: to_id(window),
-        process_id: process_of(window),
+        process_id,
+        thread_id,
         main: to_id(main_of(window)),
         class: class_of(window),
         bounds: bounds(window)?,
@@ -162,8 +180,8 @@ fn place(window: HWND) -> Option<Placed> {
 }
 
 /// 屏幕上看得见的，从上往下。
-fn shown_windows() -> Vec<Placed> {
-    top_windows().into_iter().filter(|window| is_shown(*window)).filter_map(place).collect()
+fn shown_windows() -> Option<Vec<Placed>> {
+    Some(top_windows()?.into_iter().filter(|window| is_shown(*window)).filter_map(place).collect())
 }
 
 /// 能拿来问客户的主窗口。最小化的也算。
@@ -171,20 +189,26 @@ pub fn main_windows() -> Vec<HWND> {
     // SAFETY: 只问桌面本身是哪个窗口。
     let shell = unsafe { GetShellWindow() };
     top_windows()
+        .unwrap_or_default()
         .into_iter()
         .filter(|window| *window != shell && is_shown(*window) && main_of(*window) == *window && !has_style(*window, WS_EX_TOOLWINDOW.0) && !title_of(*window).is_empty())
         .collect()
 }
 
 pub fn popup(target: HWND) -> Option<HWND> {
-    popup_of(to_id(target), &shown_windows()).map(|id| HWND(id as usize as *mut c_void))
+    // 数不完的时候这里也给“没有”，不要紧：那时下面的 `owner` 一律说不出是谁的，什么都动不了。
+    popup_of(to_id(target), &shown_windows()?).map(|id| HWND(id as usize as *mut c_void))
 }
 
 fn owner(window: HWND, target: u64) -> Option<Owner> {
     // SAFETY: 只问最外面那一层是哪个窗口。
     let root = unsafe { GetAncestor(window, GA_ROOT) };
-    let process_id = process_of(root);
-    (!root.is_invalid() && process_id != 0).then(|| Owner { window_id: owner_of(to_id(root), target, &shown_windows()).to_string(), process_id })
+    // 进程看它自己的，不看最外面那一层的：窗口里可以嵌着别的程序的一块。
+    let process_id = process_of(window);
+    if root.is_invalid() || process_id == 0 {
+        return None;
+    }
+    Some(Owner { window_id: owner_of(to_id(root), target, &shown_windows()?).to_string(), process_id })
 }
 
 pub fn foreground(target: u64) -> Option<Owner> {
@@ -205,12 +229,28 @@ pub fn is_minimized(window: HWND) -> bool {
 /// 带到最前面，带不过来就算了：不硬抢，由上面请客户点一下。
 pub fn bring_to_front(window: HWND) {
     if is_minimized(window) {
+        // 只托那个软件自己去做，不在这里等：它卡住了不会连我们一起卡住。
+        // 我们是藏着窗口起来的，由我们直接叫，系统可能把“藏着”也套到它身上。
         // SAFETY: 把最小化的窗口放回来，跟客户点一下任务栏一样。
-        let _ = unsafe { ShowWindow(window, SW_RESTORE) };
+        let _ = unsafe { ShowWindowAsync(window, SW_RESTORE) };
+        for _ in 0..RESTORE_LOOKS {
+            if !is_minimized(window) {
+                break;
+            }
+            std::thread::sleep(RESTORE_EVERY);
+        }
     }
     let shown = popup(window).unwrap_or(window);
     // SAFETY: 系统不让就什么也不发生。
     let _ = unsafe { SetForegroundWindow(shown) };
+}
+
+/// 滚轮转的是鼠标下面的，还是光标所在的。读不出来当成后一种，那时光标在哪也要看。
+pub fn wheel_follows_pointer() -> bool {
+    let mut routing = 0_u32;
+    // SAFETY: 要的就是一个 u32，只读不改。
+    let read = unsafe { SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0, Some((&raw mut routing).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    read.is_ok() && routing == MOUSEWHEEL_ROUTING_MOUSE_POS
 }
 
 /// 现在收键盘的是哪个桌面。平时的叫 `Default`；锁屏、管理员确认框在另一个上，普通程序打不开。

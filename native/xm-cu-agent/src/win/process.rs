@@ -2,14 +2,16 @@
 
 use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel};
+use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
     WaitForSingleObject,
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
+use xm_cu_agent::files::{drive_of, is_local_drive};
 use xm_cu_agent::protocol::PATH_LENGTH;
 
-use super::{Owned, from_wide};
+use super::{Owned, from_wide, wide};
 
 /// 从这一级往上就是管理员。
 const HIGH_INTEGRITY: u32 = 0x3000;
@@ -38,6 +40,14 @@ pub fn inspect_process(id: u32) -> Option<ProcessFacts> {
     unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length) }.ok()?;
     let path = from_wide(&buffer[..length as usize]);
     (!path.is_empty()).then(|| ProcessFacts { id, started_at, path, elevated: is_elevated(process.0) })
+}
+
+/// 程序文件是不是在这台电脑自己的盘上。网上的盘不去碰，读一下可能等半天。
+pub fn is_on_this_computer(path: &str) -> bool {
+    let Some(drive) = drive_of(path) else { return false };
+    let drive = wide(&drive);
+    // SAFETY: `drive` 以 0 结尾，活到这一句完；只问是哪种盘，不读盘里的东西。
+    is_local_drive(unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) })
 }
 
 pub fn is_own_process_elevated() -> Option<bool> {

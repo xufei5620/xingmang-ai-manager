@@ -529,7 +529,9 @@ fn presses_a_key_only_on_the_control_it_was_checked_for() {
 #[test]
 fn does_nothing_in_a_window_it_may_not_touch() {
     type Change = fn(&mut World);
-    let cases: [(Change, Failure); 18] = [
+    let cases: [(Change, Failure); 19] = [
+        // More parts than it counts: it cannot tell what is among them.
+        (|world| world.classes = None, Failure::BlockedApp),
         (|world| world.session = Session::Locked, Failure::BlockedSession),
         (|world| world.session = Session::SecureDesktop, Failure::BlockedSession),
         (|world| world.session = Session::Unknown, Failure::BlockedSession),
@@ -1031,6 +1033,94 @@ fn turns_the_wheel_over_its_own_window_only() {
     bench.change(|world| world.cover = Some((Rect { x: 0, y: 0, width: 2_000, height: 2_000 }, stranger())));
     assert_eq!(bench.run("scroll", true, json!({ "at": null, "direction": "down", "amount": 1 })), Err(Failure::TargetCovered));
     assert_eq!(bench.run("scroll", true, json!({ "at": null, "direction": "down", "amount": 11 })), Err(Failure::BadRequest));
+}
+
+#[test]
+fn does_not_turn_the_wheel_where_that_changes_a_value() {
+    let mut desk = world();
+    desk.controls.push(extra(json!({ "id": 50, "parent": 1, "role": "spinner", "name": "件数", "value": "3", "bounds": { "x": 700, "y": 300, "width": 120, "height": 28 } })));
+    desk.controls.push(extra(json!({ "id": 51, "parent": 50, "role": "edit", "name": "件数", "value": "3", "bounds": { "x": 702, "y": 302, "width": 90, "height": 24 } })));
+    desk.controls.push(extra(json!({ "id": 52, "parent": 1, "role": "slider", "name": "音量", "bounds": { "x": 700, "y": 400, "width": 120, "height": 28 } })));
+    // In the middle of the window, where it turns when it was not told where.
+    desk.controls.push(extra(json!({ "id": 53, "parent": 1, "role": "container", "name": "右边", "bounds": { "x": 600, "y": 440, "width": 300, "height": 200 } })));
+    // A list that a box let down: turning it only shows more of it.
+    desk.controls.push(extra(json!({ "id": 54, "parent": 9, "role": "container", "name": "可以选的仓库", "bounds": { "x": 900, "y": 230, "width": 120, "height": 200 } })));
+    desk.controls.push(extra(json!({ "id": 55, "parent": 54, "role": "list-item", "name": "二号仓", "bounds": { "x": 900, "y": 230, "width": 120, "height": 20 } })));
+    let turn = |bench: &mut Bench, at: Value| bench.run("scroll", true, json!({ "at": at, "direction": "down", "amount": 3 }));
+    for (name, expected) in [
+        ("仓库", Err(Failure::TargetCovered)),
+        ("件数", Err(Failure::TargetCovered)),
+        ("音量", Err(Failure::TargetCovered)),
+        ("右边", Ok(Payload::Ack)),
+        ("二号仓", Ok(Payload::Ack)),
+        ("备注", Ok(Payload::Ack)),
+    ] {
+        let mut bench = Bench::begun(desk.clone());
+        let at = bench.find(name);
+        assert_eq!(turn(&mut bench, at), expected, "{name}");
+        assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{name}");
+    }
+    let mut bench = Bench::begun(desk.clone());
+    let at = json!({ "snapshotId": take_picture(&mut bench), "x": (760 - 100) / 2, "y": (214 - 80) / 2 });
+    assert_eq!(turn(&mut bench, at), Err(Failure::TargetCovered), "by picture");
+    bench.change(|world| world.control(52).bounds = Some(Rect { x: 640, y: 440, width: 200, height: 100 }));
+    bench.change(|world| world.controls.swap(11, 12));
+    assert_eq!(turn(&mut bench, Value::Null), Err(Failure::TargetCovered), "in the middle");
+    // Nothing can be read there.
+    bench.change(|world| world.controls.retain(|control| control.id == 2));
+    assert_eq!(turn(&mut bench, Value::Null), Err(Failure::TargetCovered), "unreadable");
+    // The customer set the wheel to turn what the cursor is in.
+    let mut bench = Bench::begun(desk);
+    bench.change(|world| {
+        world.wheel_follows_pointer = false;
+        world.focused = Some(9);
+    });
+    let at = bench.find("右边");
+    assert_eq!(turn(&mut bench, at.clone()), Err(Failure::TargetCovered));
+    bench.change(|world| world.focused = Some(6));
+    assert_eq!(turn(&mut bench, at), Ok(Payload::Ack));
+}
+
+#[test]
+fn stops_for_good_when_it_no_longer_sees_its_own_hands() {
+    for op in ["click", "hotkey", "scroll"] {
+        let mut bench = Bench::begun(world());
+        bench.change(|world| {
+            world.deaf = true;
+            world.focused = Some(3);
+        });
+        let at = bench.find("新增");
+        let answer = match op {
+            "click" => bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": "新增" }, "confirmed": null })),
+            "hotkey" => bench.run("hotkey", true, json!({ "keys": "tab", "expect": { "role": "edit", "name": "数量" }, "confirmed": null })),
+            _ => bench.run("scroll", true, json!({ "at": null, "direction": "down", "amount": 1 })),
+        };
+        assert_eq!(answer, Err(Failure::Internal), "{op}");
+        assert!(bench.gate.is_shut(), "{op}");
+        assert_eq!(bench.run("observe", true, json!({ "at": null })), Err(Failure::Aborted), "{op}");
+    }
+}
+
+#[test]
+fn does_not_click_a_part_of_the_window_that_another_program_runs() {
+    let mut bench = Bench::begun(world());
+    bench.change(|world| world.guest = Some((Rect { x: 110, y: 90, width: 200, height: 60 }, 9)));
+    assert_eq!(bench.click("新增", Value::Null), Err(Failure::TargetCovered));
+    assert!(bench.journal().is_empty());
+    assert_eq!(bench.fill("edit", "数量", "12", true), Ok(Payload::Ack));
+    // Only there at the first look, or only at the last one.
+    for first in [true, false] {
+        let mut bench = Bench::begun(world());
+        let mut looks = 0;
+        bench.shared.before(move |what, world| {
+            if what == "owner_at" {
+                looks += 1;
+                world.guest = ((looks == 1) == first).then_some((Rect { x: 110, y: 90, width: 200, height: 60 }, 9));
+            }
+        });
+        assert!(bench.click("新增", Value::Null).is_err(), "{first}");
+        assert!(bench.journal().is_empty(), "{first}");
+    }
 }
 
 #[test]

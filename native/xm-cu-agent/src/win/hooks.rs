@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEHWHEEL,
@@ -36,12 +37,19 @@ pub fn watch(watcher: &Watcher) -> bool {
     *RUNNING.get_or_init(|| {
         let _ = WATCHER.set((watcher.clone(), Instant::now()));
         let (ready, answer) = sync_channel(1);
-        std::thread::spawn(move || listen(&ready));
+        let watcher = watcher.clone();
+        std::thread::spawn(move || {
+            // 收消息的那一圈一退，钩子就没人叫了：不管为什么退，都不能再动。
+            if listen(&ready) {
+                watcher.lost();
+            }
+        });
         answer.recv().unwrap_or(false)
     })
 }
 
-fn listen(ready: &std::sync::mpsc::SyncSender<bool>) {
+/// 挂上过、现在不听了，给回 `true`。
+fn listen(ready: &std::sync::mpsc::SyncSender<bool>) -> bool {
     // SAFETY: 问的是本程序自己。
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.map(|module| HINSTANCE(module.0)).ok();
     // SAFETY: 两个回调都在本程序里，程序活着它们就在；回调就在这个线程里叫。
@@ -52,14 +60,17 @@ fn listen(ready: &std::sync::mpsc::SyncSender<bool>) {
             let _ = unsafe { UnhookWindowsHookEx(hook) };
         }
         let _ = ready.send(false);
-        return;
+        return false;
     };
+    // SAFETY: 只调这个线程自己的先后。系统等钩子有时限，慢了就把它摘掉，所以不能排在别的后面。调不成也照常用。
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
     let _ = ready.send(true);
     let mut message = MSG::default();
     // SAFETY: 回调要靠这个线程一直收消息才会被叫到。这里自己没有窗口，收到什么都不用管。
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
     // SAFETY: 上面挂的那两个，各撤一次。
     let _ = unsafe { (UnhookWindowsHookEx(keyboard), UnhookWindowsHookEx(mouse)) };
+    true
 }
 
 unsafe extern "system" fn on_key(code: i32, kind: WPARAM, detail: LPARAM) -> LRESULT {
@@ -70,7 +81,7 @@ unsafe extern "system" fn on_key(code: i32, kind: WPARAM, detail: LPARAM) -> LRE
         let key = unsafe { &*(detail.0 as *const KBDLLHOOKSTRUCT) };
         let pressed = matches!(kind.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if is_ours(key.dwExtraInfo, MARK) {
-            if !watcher.lets_own_through(if pressed { Own::Press } else { Own::Other }) {
+            if !watcher.lets_own_through(if pressed { Own::Press } else { Own::Release }) {
                 return SWALLOWED;
             }
         } else if pressed {
@@ -95,9 +106,13 @@ unsafe extern "system" fn on_mouse(code: i32, kind: WPARAM, detail: LPARAM) -> L
         let (x, y, kind) = (event.pt.x, event.pt.y, kind.0 as u32);
         if is_ours(event.dwExtraInfo, MARK) {
             MOUSE.with_borrow_mut(|mouse| mouse.follow(x, y));
-            // 左右键对调过的，我们按的是右边那个。
-            let pressed = matches!(kind, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
-            if !watcher.lets_own_through(if pressed { Own::PressAt { x, y } } else { Own::Other }) {
+            let own = match kind {
+                WM_MOUSEMOVE => Own::Move,
+                // 左右键对调过的，我们按的是右边那个。
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Own::PressAt { x, y },
+                _ => Own::Release,
+            };
+            if !watcher.lets_own_through(own) {
                 return SWALLOWED;
             }
         } else if kind != WM_MOUSEMOVE || MOUSE.with_borrow_mut(|mouse| mouse.moved_to(x, y, began.elapsed().as_millis() as u64)) {

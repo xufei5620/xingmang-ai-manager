@@ -85,7 +85,7 @@ export const providerCopy = {
 
 /** AI 看一眼就能改正的那些。 */
 const recoverable: Partial<Readonly<Record<AgentFailureCode, string>>> = {
-  target_covered: '那个位置被别的窗口盖住了。换个位置，或者先看一眼。',
+  target_covered: '那个位置上是别的东西，没有动。先用 desktop_look 看一眼，换个位置，或者直接点上面那一个。',
   outside_window: '那个位置不在窗口里。',
   snapshot_stale: '画面已经换过了，先用 desktop_look 重新看。',
   control_gone: '那个控件不在了，先用 desktop_look 重新看。',

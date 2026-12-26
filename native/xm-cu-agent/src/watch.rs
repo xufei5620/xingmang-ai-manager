@@ -12,8 +12,10 @@ pub enum Own {
     Press,
     /// 在这个位置按下鼠标，或者转滚轮。
     PressAt { x: i32, y: i32 },
-    /// 松开、挪动。
-    Other,
+    /// 松开。
+    Release,
+    /// 挪动。原地不动的那种系统不一定说一声，所以不拿它来数。
+    Move,
 }
 
 /// 屏幕很大、缩放不是整数时，系统把位置换算来换算去会差一格。
@@ -24,7 +26,7 @@ const ROUNDING: u32 = 1;
 /// 松开的一律放：按下去的已经到了对方那里，吞掉松开就有键卡住。
 pub fn lets_through(own: Own, stopped: bool, aim: Option<(i32, i32)>) -> bool {
     match own {
-        Own::Other => true,
+        Own::Release | Own::Move => true,
         Own::Press => !stopped,
         Own::PressAt { x, y } => !stopped && aim.is_some_and(|(aim_x, aim_y)| x.abs_diff(aim_x) <= ROUNDING && y.abs_diff(aim_y) <= ROUNDING),
     }
@@ -88,8 +90,9 @@ mod tests {
             (Own::Press, false, None, true),
             (Own::Press, false, aim, true),
             (Own::Press, true, None, false),
-            (Own::Other, true, None, true),
-            (Own::Other, false, aim, true),
+            (Own::Release, true, None, true),
+            (Own::Release, false, aim, true),
+            (Own::Move, true, None, true),
         ] {
             assert_eq!(lets_through(own, stopped, aim), through, "{own:?} {stopped} {aim:?}");
         }

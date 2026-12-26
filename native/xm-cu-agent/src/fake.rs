@@ -74,6 +74,15 @@ pub struct World {
     pub accepts: Option<usize>,
     #[serde(default)]
     pub modifier: bool,
+    /// 看着鼠标键盘的那个再也看不见东西了，它自己不知道。
+    #[serde(default)]
+    pub deaf: bool,
+    /// 滚轮转的是鼠标正下面的，不是光标所在的。
+    #[serde(default = "yes")]
+    pub wheel_follows_pointer: bool,
+    /// 窗口里属于别的进程的一块。
+    #[serde(default)]
+    pub guest: Option<(Rect, u32)>,
     /// 能不能把窗口带到最前面。
     #[serde(default = "yes")]
     pub comes_to_front: bool,
@@ -265,6 +274,9 @@ impl Desktop for FakeDesktop {
             return Some(owner.clone());
         }
         let main = world.main();
+        if let Some((_, process_id)) = world.guest.as_ref().filter(|(bounds, _)| bounds.contains(x, y)) {
+            return Some(Owner { window_id: main.window_id.clone(), process_id: *process_id });
+        }
         let shown = world.popup.iter().chain(std::iter::once(main)).find(|window| window.bounds.contains(x, y))?;
         Some(Owner { window_id: main.window_id.clone(), process_id: shown.process_id })
     }
@@ -299,6 +311,16 @@ impl Desktop for FakeDesktop {
     fn children(&mut self, node: &u32) -> Option<Vec<Element<u32>>> {
         let world = self.0.enter("children");
         Some(world.controls.iter().filter(|control| control.parent == Some(*node)).map(|control| world.element(control)).collect())
+    }
+
+    fn parent(&mut self, node: &u32) -> Option<Element<u32>> {
+        let world = self.0.enter("parent");
+        let parent = world.controls.iter().find(|control| control.id == *node)?.parent?;
+        world.controls.iter().find(|control| control.id == parent).map(|control| world.element(control))
+    }
+
+    fn wheel_follows_pointer(&mut self) -> bool {
+        self.0.lock().wheel_follows_pointer
     }
 
     fn refresh(&mut self, node: &u32) -> Option<Element<u32>> {
@@ -403,11 +425,12 @@ impl Hands for FakeHands {
             let mut world = if is_press(event) { self.0.enter("press") } else { self.0.lock() };
             let (x, y) = world.cursor;
             let own = match event {
-                _ if !is_press(event) => Own::Other,
+                Event::Move { .. } => Own::Move,
+                _ if !is_press(event) => Own::Release,
                 Event::Button { .. } | Event::Wheel { .. } => Own::PressAt { x, y },
                 _ => Own::Press,
             };
-            if self.0.watcher.get().is_none_or(|watcher| watcher.lets_own_through(own)) {
+            if world.deaf || self.0.watcher.get().is_none_or(|watcher| watcher.lets_own_through(own)) {
                 apply(&mut world, event);
             }
         }

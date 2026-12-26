@@ -148,7 +148,7 @@ export const agentFailureCodes = [
   'target_gone',
   'target_changed',
   'target_not_foreground',
-  /** 要点的位置上面盖着别的窗口，操作条也算。 */
+  /** 要点的位置上面盖着别的窗口（操作条也算），或者点下去、滚下去会先到别的东西身上。 */
   'target_covered',
   'outside_window',
   'snapshot_stale',

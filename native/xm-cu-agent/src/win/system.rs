@@ -1,16 +1,20 @@
 //! 把上面几块接成 `Desktop`。判断一概不在这里，只有“读到了什么”。
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use xm_cu_agent::desktop::{Desktop, Element, Inserted, Picture};
+use xm_cu_agent::files::in_time;
 use xm_cu_agent::protocol::{Owner, Rect, Session, Window};
 use xm_cu_agent::rules::blocked_program;
 use xm_cu_agent::server::Watcher;
 
 use super::controls::{Controls, Node};
-use super::process::{ProcessFacts, inspect_process};
-use super::trust::{Signature, TrustCache};
+use super::process::{ProcessFacts, inspect_process, is_on_this_computer};
+use super::trust::{FileNames, Program, Signature, TrustCache};
 use super::{capture, hooks, windows_list};
 
 /// 列软件最多花这么久，主进程只等 5 秒。
@@ -28,8 +32,7 @@ impl SystemDesktop {
         SystemDesktop { watcher, trust: TrustCache::default(), controls: Controls::new().ok() }
     }
 
-    fn describe(&mut self, window: HWND, process: &ProcessFacts, signature: Signature) -> Option<Window> {
-        let names = self.trust.names(process);
+    fn describe(window: HWND, process: &ProcessFacts, names: FileNames, signature: Signature) -> Option<Window> {
         Some(Window {
             window_id: windows_list::to_id(window).to_string(),
             process_id: process.id,
@@ -57,27 +60,43 @@ impl Desktop for SystemDesktop {
     fn windows(&mut self) -> Vec<Window> {
         let began = Instant::now();
         let mut found = Vec::new();
+        // 一个软件开着好几个窗口的，文件只开一次；名字、签名从同一次打开的读，读完一起关。
+        let mut programs: HashMap<ProcessFacts, Arc<Program>> = HashMap::new();
         for window in windows_list::main_windows() {
+            if began.elapsed() > LISTING {
+                break;
+            }
             let Some(process) = inspect_process(windows_list::process_of(window)) else { continue };
-            let Some(described) = self.describe(window, &process, Signature::default()) else { continue };
+            if !is_on_this_computer(&process.path) {
+                continue;
+            }
+            let program = match programs.entry(process.clone()) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => {
+                    let Some(program) = Program::open(&process.path) else { continue };
+                    entry.insert(Arc::new(program)).clone()
+                }
+            };
+            let Some(described) = Self::describe(window, &process, program.names(), Signature::default()) else { continue };
             // 反正不给操作的不用验签名，验一个大文件要半秒。浏览器要认出来，好跟客户说清楚。
             let refused = blocked_program(&described, None).is_some_and(|group| group != "browser");
             found.push((described, process, refused));
         }
-        let mut waiting: Vec<ProcessFacts> = Vec::new();
-        for (_, process, refused) in &found {
-            if !refused && !waiting.contains(process) {
-                waiting.push(process.clone());
-            }
+        programs.retain(|process, _| found.iter().any(|(_, shown, refused)| !refused && shown == process));
+        let waiting: Vec<(ProcessFacts, Arc<Program>)> = programs.into_iter().collect();
+        // 到点了还没验完的不等，那些软件这一次不列出来。
+        for ((process, _), (names, signature)) in
+            in_time(waiting, 4, LISTING.saturating_sub(began.elapsed()), |(_, program), late| program.signature(late).map(|signature| (program.names(), signature)))
+        {
+            self.trust.remember(process, names, signature);
         }
-        self.trust.warm(&waiting, || began.elapsed() > LISTING);
         found
             .into_iter()
             .filter_map(|(window, process, refused)| {
                 if refused {
                     return Some(window);
                 }
-                let signature = self.trust.known(&process)?;
+                let (_, signature) = self.trust.known(&process)?;
                 Some(Window { signer: signature.signer, signature_trusted: signature.trusted, digest: signature.digest, ..window })
             })
             .collect()
@@ -86,8 +105,12 @@ impl Desktop for SystemDesktop {
     fn window(&mut self, id: &str) -> Option<Window> {
         let window = windows_list::from_id(id)?;
         let process = inspect_process(windows_list::process_of(window))?;
-        let signature = self.trust.signature(&process);
-        self.describe(window, &process, signature)
+        // 网上的盘列软件时就跳过了，走到这里的不会是它。
+        if !is_on_this_computer(&process.path) {
+            return None;
+        }
+        let (names, signature) = self.trust.read(&process);
+        Self::describe(window, &process, names, signature)
     }
 
     fn bounds(&mut self, id: &str) -> Option<Rect> {
@@ -115,7 +138,7 @@ impl Desktop for SystemDesktop {
     }
 
     fn child_classes(&mut self, id: &str) -> Option<Vec<String>> {
-        Some(windows_list::children(windows_list::from_id(id)?).into_iter().map(windows_list::class_of).collect())
+        Some(windows_list::children(windows_list::from_id(id)?)?.into_iter().map(windows_list::class_of).collect())
     }
 
     fn shows_page(&mut self, id: &str) -> Option<bool> {
@@ -132,6 +155,14 @@ impl Desktop for SystemDesktop {
 
     fn children(&mut self, node: &Node) -> Option<Vec<Element<Node>>> {
         self.controls.as_ref()?.children(node)
+    }
+
+    fn parent(&mut self, node: &Node) -> Option<Element<Node>> {
+        self.controls.as_ref()?.parent(node)
+    }
+
+    fn wheel_follows_pointer(&mut self) -> bool {
+        windows_list::wheel_follows_pointer()
     }
 
     fn refresh(&mut self, node: &Node) -> Option<Element<Node>> {

@@ -76,6 +76,7 @@ fn start() -> Line {
     let began = Instant::now();
     let gate = Arc::new(Gate::new(Some(Box::new(FakeHands(shared.clone()))), Box::new(move || began.elapsed().as_millis() as u64)));
     let watcher = Watcher::new(gate.clone());
+    shared.watched_by(watcher.clone());
     let ending = thread::spawn({
         let (gate, watcher, shared) = (gate.clone(), watcher.clone(), shared.clone());
         move || {
@@ -243,6 +244,23 @@ fn is_shut_before_the_escape_key_is_let_go_on() {
     // Nobody is there to tell the main program yet. It does not wait for that.
     Watcher::new(gate.clone()).escape();
     assert!(gate.is_shut());
+}
+
+#[test]
+fn leaves_altogether_when_nobody_watches_the_mouse_and_the_keyboard_any_more() {
+    let line = start();
+    let at = line.begin();
+    line.fill(4, &at, &"零一二三四五六七八九".repeat(200));
+    thread::sleep(Duration::from_millis(60));
+    line.watcher.lost();
+    assert_eq!(line.hear()["seq"], 4);
+    let typed = line.typed();
+    assert!(typed < 2_000 && line.gate.is_shut() && !line.shared.lock().holds_anything());
+    // Here the program cannot really end. What it does instead is to say nothing any more, not even that it is there.
+    thread::sleep(Duration::from_millis(100));
+    line.output.try_iter().count();
+    assert!(line.output.recv_timeout(Duration::from_millis(1_500)).is_err());
+    assert_eq!(line.typed(), typed);
 }
 
 #[test]

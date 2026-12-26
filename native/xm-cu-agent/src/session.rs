@@ -25,6 +25,8 @@ const FOCUS_WAIT: Duration = Duration::from_millis(30);
 const MAX_VISITED: usize = 6_000;
 const MAX_WALK_MS: u64 = 6_000;
 const MAX_DIALOG_ELEMENTS: usize = 200;
+/// 从鼠标下面那个往外找这么几层，看是不是在下拉框、数字框里面。
+const MAX_AROUND: usize = 4;
 
 struct Tree<Node> {
     id: String,
@@ -303,6 +305,7 @@ impl<D: Desktop> Operator<D> {
         if !self.desktop.watch() {
             return Err(Failure::Internal);
         }
+        self.gate.set_watched();
         self.gate.begin(params.pause_on_input);
         self.gate.look_again();
         self.forget();
@@ -617,11 +620,16 @@ impl<D: Desktop> Operator<D> {
             Some(aimed) => aimed.popup.clone(),
             None => self.desktop.popup(&target.window_id),
         };
-        let Look { seen, .. } = self.verify(target, aimed.as_ref(), Aim::Input { pointed: aimed.is_some() }, Some(&popup))?;
+        let Look { seen, focused, .. } = self.verify(target, aimed.as_ref(), Aim::Input { pointed: aimed.is_some() }, Some(&popup))?;
         let point = match &aimed {
             Some(aimed) => aimed.point.ok_or(Failure::OutsideWindow)?,
             None => seen.popup.as_ref().unwrap_or(&seen.window).bounds.center(),
         };
+        // 核完以后再看这一下会转到谁身上。读不出来的不转。
+        let turned = if self.desktop.wheel_follows_pointer() { self.desktop.element_at(point.0, point.1) } else { focused };
+        if turned.is_none_or(|turned| self.changes_by_wheel(turned)) {
+            return Err(Failure::TargetCovered);
+        }
         let amount = 120 * i32::from(params.amount);
         let (amount, sideways) = match params.direction {
             Direction::Up => (amount, false),
@@ -633,6 +641,20 @@ impl<D: Desktop> Operator<D> {
         self.send(seq, target, &Last { layout: &Layout::of(&seen), point: Some(point), cursor: Cursor::Anywhere }, &[Event::Move { x: point.0, y: point.1 }, Event::Wheel { amount, sideways }])?;
         self.forget();
         Ok(Payload::Ack)
+    }
+
+    /// 滚轮在它身上转，会直接把里面的值换掉：下拉框、数字框、滑块，和它们里面的字、小按钮。
+    /// 已经放下来的那一列不算，在那里转只是往下翻。
+    fn changes_by_wheel(&mut self, element: Element<D::Node>) -> bool {
+        let mut at = Some(element);
+        for _ in 0..MAX_AROUND {
+            match at {
+                Some(Element { role: Role::ComboBox | Role::Spinner | Role::Slider, .. }) => return true,
+                Some(Element { role: Role::Edit | Role::Text | Role::Image | Role::Button | Role::Custom, node, .. }) => at = self.desktop.parent(&node),
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn type_text(&mut self, seq: u64, target: &Target, params: &TypeParams) -> Result<Payload, Failure> {

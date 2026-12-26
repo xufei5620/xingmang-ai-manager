@@ -3,7 +3,7 @@
 //! 叫停的那一头不等手上的活干完：它先把“停”记下，后面的就都过不去了。已经送出去、还没按下的那几下，
 //! 由看着鼠标键盘的钩子来问 `lets_own_through`，不能做了就在那里吞掉。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,9 @@ use crate::watch::{Own, lets_through};
 /// 从 `begin` 算起。主进程自己另数一份，先到的那个先停；客户点了“继续”，主进程再发一次 `begin`。
 pub const MAX_ACTIONS: u32 = 200;
 pub const MAX_RUN_MS: u64 = 30 * 60_000;
+
+/// 送出去的几下，这么久还没在自己的钩子里看见，就是看不见了。
+const ECHO_WAIT: Duration = Duration::from_millis(200);
 
 /// 从程序开始算的毫秒数。用例里换成自己拨的。
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -39,6 +42,9 @@ pub struct Gate {
     yields: AtomicBool,
     /// 叫停的那一条，记在锁外面，叫停的人不用等。
     cancelled: AtomicU64,
+    /// 有人看着鼠标键盘了。从这以后，自己送出去的每一下都该在那里看得见。
+    watched: AtomicBool,
+    blind: AtomicBool,
     flight: Flight,
     clock: Clock,
 }
@@ -51,17 +57,31 @@ struct Flight {
     point: AtomicU64,
     has_point: AtomicBool,
     swallowed: AtomicBool,
+    seen: AtomicUsize,
 }
 
 impl Flight {
     fn start(&self, seq: u64, events: &[Event]) {
         let point = events.iter().find_map(|event| if let Event::Move { x, y } = event { Some((*x, *y)) } else { None });
         self.swallowed.store(false, Ordering::SeqCst);
+        self.seen.store(0, Ordering::SeqCst);
         self.seq.store(seq, Ordering::SeqCst);
         if let Some((x, y)) = point {
             self.point.store(u64::from(x.cast_unsigned()) << 32 | u64::from(y.cast_unsigned()), Ordering::SeqCst);
         }
         self.has_point.store(point.is_some(), Ordering::SeqCst);
+    }
+
+    /// 等这么多下都看见了。平时送完就已经到齐了。
+    fn wait_for(&self, count: usize) -> bool {
+        let began = Instant::now();
+        while self.seen.load(Ordering::SeqCst) < count {
+            if began.elapsed() >= ECHO_WAIT {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     fn point(&self) -> Option<(i32, i32)> {
@@ -73,7 +93,17 @@ impl Flight {
 impl Gate {
     pub fn new(hands: Option<Box<dyn Hands>>, clock: Clock) -> Gate {
         let state = State { current: None, hands, began_at: None, actions: 0, held: Vec::new() };
-        Gate { state: Mutex::new(state), shut: AtomicBool::new(false), touched: AtomicBool::new(false), yields: AtomicBool::new(true), cancelled: AtomicU64::new(0), flight: Flight::default(), clock }
+        Gate {
+            state: Mutex::new(state),
+            shut: AtomicBool::new(false),
+            touched: AtomicBool::new(false),
+            yields: AtomicBool::new(true),
+            cancelled: AtomicU64::new(0),
+            watched: AtomicBool::new(false),
+            blind: AtomicBool::new(false),
+            flight: Flight::default(),
+            clock,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -141,7 +171,26 @@ impl Gate {
         if !through {
             self.flight.swallowed.store(true, Ordering::SeqCst);
         }
+        // 最后才数：那边数够了就去看有没有吞掉过的。
+        if own != Own::Move {
+            self.flight.seen.fetch_add(1, Ordering::SeqCst);
+        }
         through
+    }
+
+    /// 看着鼠标键盘的那个线程准备好了。
+    pub fn set_watched(&self) {
+        self.watched.store(true, Ordering::SeqCst);
+    }
+
+    /// 看不见鼠标键盘了。客户一动就停、按 Esc 就停都做不到了，所以当场关上，程序跟着就退（见 `server.rs`）。
+    pub fn go_blind(&self) {
+        self.blind.store(true, Ordering::SeqCst);
+        self.shut_at_once();
+    }
+
+    pub fn is_blind(&self) -> bool {
+        self.blind.load(Ordering::SeqCst)
     }
 
     pub fn is_shut(&self) -> bool {
@@ -217,11 +266,18 @@ impl Gate {
         self.flight.start(seq, events);
         let taken = hands.send(events).min(events.len());
         if taken == events.len() {
+            drop(state);
+            // 系统会把慢了的钩子悄悄摘掉，不说一声。数得到自己的这几下，才算还看得见客户的。
+            let count = events.iter().filter(|event| !matches!(event, Event::Move { .. })).count();
+            if self.watched.load(Ordering::SeqCst) && !self.flight.wait_for(count) {
+                self.go_blind();
+                return Err(Failure::Internal);
+            }
             if !self.flight.swallowed.load(Ordering::SeqCst) {
                 return Ok(());
             }
             // 有一下在按下之前吞掉了：是叫停了、客户动了，还是位置被挪走了。
-            self.check_moving(&state, seq)?;
+            self.check_moving(&self.lock(), seq)?;
             return Err(Failure::InputRejected);
         }
         // 没送完：已经按下去的要松开，不能留一个按着的 Shift 给客户。
@@ -265,7 +321,6 @@ fn still_down(events: &[Event]) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
 
     use super::*;
     use crate::keys::{Key, press};
@@ -364,16 +419,45 @@ mod tests {
         assert!(!gate.lets_own_through(Own::PressAt { x: -7, y: 640 }), "that was for the click before");
         // Every way to stop holds here as well, and a release always gets through.
         gate.cancel(1);
-        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Other));
+        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Release));
         gate.open(2);
         assert_eq!(gate.send(2, &save(), || Ok(())), Ok(()));
         assert!(gate.lets_own_through(Own::Press));
         gate.touch();
-        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Other));
+        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Release));
         gate.look_again();
         assert!(gate.lets_own_through(Own::Press));
         gate.shut_at_once();
-        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Other));
+        assert!(!gate.lets_own_through(Own::Press) && gate.lets_own_through(Own::Release));
+    }
+
+    #[test]
+    fn shuts_itself_when_what_it_sent_is_not_seen_by_its_own_hook() {
+        let (gate, log, _) = create(None, false);
+        gate.set_watched();
+        let echo = |gate: &Arc<Gate>, own: Own| {
+            let hook = gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                (0..4).for_each(|_| _ = hook.lets_own_through(own));
+            })
+        };
+        // Four of them, and only moving the mouse is seen: that does not count.
+        let watching = echo(&gate, Own::Move);
+        assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::Internal));
+        watching.join().unwrap();
+        assert_eq!(sent(&log), save());
+        assert!(gate.is_blind() && gate.is_shut());
+        assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::Aborted));
+        // Seen a little later is seen.
+        let (gate, _, _) = create(None, false);
+        gate.set_watched();
+        let watching = echo(&gate, Own::Press);
+        assert_eq!(gate.send(1, &save(), || Ok(())), Ok(()));
+        watching.join().unwrap();
+        assert!(!gate.is_blind());
+        // What was seen of those says nothing about the next ones.
+        assert_eq!(gate.send(1, &save(), || Ok(())), Err(Failure::Internal));
     }
 
     #[test]

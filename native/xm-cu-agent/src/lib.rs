@@ -10,6 +10,7 @@ mod base64;
 pub mod desktop;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub mod files;
 pub mod gate;
 pub mod geometry;
 pub mod keys;

@@ -57,6 +57,12 @@ impl Watcher {
         self.gate.lets_own_through(own)
     }
 
+    /// 看不见鼠标键盘了：停手，整个退。
+    pub fn lost(&self) {
+        self.gate.go_blind();
+        self.wake();
+    }
+
     fn wake(&self) {
         if let Some(teller) = self.seen.teller.get() {
             teller.unpark();
@@ -134,11 +140,15 @@ where
     ending
 }
 
-/// 心跳和“客户动了”。写不出去、太久没人理，就整个退。
+/// 心跳和“客户动了”。写不出去、太久没人理、看不见鼠标键盘了，就整个退。
 fn tell<W: Write>(outbox: &Outbox<W>, gate: &Gate, seen: &Seen, heard_at: &AtomicU64) {
     let (mut beat_at, mut told_at) = (gate.now(), 0);
     loop {
         let now = gate.now();
+        if gate.is_blind() {
+            gate.shut();
+            leave();
+        }
         if seen.escape.swap(false, Ordering::SeqCst) {
             // 松开按着的键，别的已经过不去了。
             gate.shut();
