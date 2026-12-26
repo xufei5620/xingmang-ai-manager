@@ -1,0 +1,124 @@
+import { restoreAccountBackup } from '../../account-backup-restore'
+import { readCurrentBackupAccountContext } from '../../backup-account-context'
+import { MAX_RETAINED_BACKUPS, type ConfigBackupReason } from '../../backups'
+import { activeProviderIds, isActiveProviderId } from '../../catalog'
+import { ensureSafeDataDirectory } from '../../safe-local-data'
+import type { StorageUsagePart } from '../../storage-usage'
+import { createExternalShellLauncher } from '../../system-shell'
+import type { UiResult } from '../../ui-bridge/core/common'
+import type {
+  DeviceDataDomainService,
+  UiBackupsChangedEvent,
+  UiDeviceDataErrorCode,
+  UiStoragePartId,
+  UiToolBackup,
+} from '../../ui-bridge/core/device-data-contract'
+import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+/** 界面上一项对着本机的几个文件夹。可清理的只有删了能重新生成、重新下载的两样。 */
+const storageParts: Readonly<Record<UiStoragePartId, readonly StorageUsagePart[]>> = {
+  works: ['works'],
+  conversations: ['chat-history', 'logs', 'backups'],
+  reclaimable: ['thumbnails', 'downloads'],
+}
+
+const reasons: Readonly<Record<ConfigBackupReason, UiToolBackup['reason']>> = {
+  manual: 'manual',
+  'pre-save': 'before-change',
+  'pre-restore': 'before-restore',
+}
+
+class DeviceDataError extends Error {
+  constructor(readonly code: UiDeviceDataErrorCode, message: string, readonly retryable = true) {
+    super(message)
+  }
+}
+
+export function createDeviceDataRuntime(environment: UiDomainEnvironment): UiDomainRuntime<DeviceDataDomainService> | null {
+  const { hostOptions, runtimeLog, systemService } = environment
+  const { storageUsage, backupStore, accountService } = hostOptions
+  if (!storageUsage || !accountService) return null
+  const usage = storageUsage
+  const client = accountService
+  const externalShell = hostOptions.externalShell ?? createExternalShellLauncher()
+  const listeners = new Set<(event: UiBackupsChangedEvent) => void>()
+
+  /** 原话常带本机路径，只进日志。 */
+  async function settle<T>(operation: string, fallback: DeviceDataError, run: () => Promise<T>): Promise<UiResult<T, UiDeviceDataErrorCode>> {
+    try {
+      return { ok: true, data: await run() }
+    } catch (error) {
+      if (!(error instanceof DeviceDataError)) runtimeLog.exception('ui', `device-data-${operation}`, error)
+      const { code, message, retryable } = error instanceof DeviceDataError ? error : fallback
+      return { ok: false, error: { code, customerMessage: message, retryable } }
+    }
+  }
+
+  function announce() {
+    for (const listener of listeners) listener({ type: 'backups-changed' })
+  }
+
+  async function measure(part: UiStoragePartId) {
+    const reports = await Promise.all(storageParts[part].map((entry) => usage.inspect(entry).catch(() => ({ bytes: null }))))
+    // 有一样没算出来就不给数：少算了还写成一个准数，客户会当真。
+    const bytes = reports.reduce<number | null>((total, report) => (total === null || report.bytes === null ? null : total + report.bytes), 0)
+    return { part, bytes }
+  }
+
+  return {
+    service: {
+      getStorageUsage: () => settle('usage', new DeviceDataError('UNAVAILABLE', '暂时无法计算占用空间，请稍后重试'), async () => ({
+        parts: await Promise.all((Object.keys(storageParts) as UiStoragePartId[]).map(measure)),
+      })),
+      cleanUp: () => settle('clean', new DeviceDataError('BUSY', '部分文件正被占用，请稍后重试'), async () => {
+        if ((await usage.inspect('downloads')).installing) throw new DeviceDataError('BUSY', '有工具正在安装，请完成后再清理')
+        const results = [await usage.clean('thumbnails'), await usage.clean('downloads')]
+        const freedBytes = results.reduce((total, result) => total + result.freedBytes, 0)
+        if (freedBytes === 0 && results.some(({ kept }) => kept > 0)) throw new DeviceDataError('BUSY', '文件正被占用，请稍后重试')
+        return { freedBytes }
+      }),
+      listBackups: () => settle('list', new DeviceDataError('UNAVAILABLE', '暂时无法读取备份，请稍后重试'), async () => ({
+        backups: backupStore.list(await readCurrentBackupAccountContext(hostOptions, client)).flatMap((entry): UiToolBackup[] => (
+          entry.valid && isActiveProviderId(entry.provider) && entry.reason && entry.createdAt
+            ? [{ backupId: entry.id, providerId: entry.provider, reason: reasons[entry.reason], createdAt: entry.createdAt }]
+            : []
+        )),
+        limit: MAX_RETAINED_BACKUPS,
+      })),
+      createBackup: () => settle('create', new DeviceDataError('BACKUP_FAILED', '备份未完成，请稍后重试'), async () => {
+        const context = await readCurrentBackupAccountContext(hostOptions, client)
+        let created = 0
+        try {
+          for (const provider of activeProviderIds) {
+            const backup = backupStore.create(provider, 'manual', undefined, context)
+            // 没配置过的工具备份出来是空的，不留。
+            if (backup.existingFileCount > 0) created += 1
+            else await backupStore.delete(backup.id)
+          }
+        } finally {
+          announce()
+        }
+        if (created === 0) throw new DeviceDataError('NOTHING_TO_BACK_UP', '尚未配置任何工具，无需备份', false)
+        return { created }
+      }),
+      restoreBackup: ({ backupId }) => settle('restore', new DeviceDataError('RESTORE_FAILED', '还原未完成，请关闭正在使用的工具后重试'), async () => {
+        try {
+          const { provider } = await restoreAccountBackup({ options: hostOptions, accountService: client, backupStore, service: systemService, runtimeLog }, backupId)
+          return { providerId: provider }
+        } finally {
+          announce()
+        }
+      }),
+      openLogs: () => settle('logs', new DeviceDataError('UNAVAILABLE', '未能打开运行日志，请稍后重试'), async () => {
+        ensureSafeDataDirectory(hostOptions.runtimeLog.directory, '运行日志目录')
+        await externalShell.openPath(hostOptions.runtimeLog.directory)
+        return { opened: true as const }
+      }),
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    },
+    dispose: () => listeners.clear(),
+  }
+}

@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), settings: new Set(), updates: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -41,6 +41,8 @@ function installFakeBridge() {
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, status, expiresAt: null })
   let entries = [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
   const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
+  let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z' }]
+  let reclaimable = 1181116006
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
@@ -61,8 +63,17 @@ function installFakeBridge() {
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
-      list: async () => ok(setup.domains ?? ['access', 'avatars', 'settings', 'updates']),
+      list: async () => ok(setup.domains ?? ['access', 'avatars', 'deviceData', 'settings', 'updates']),
       forSession: () => ({
+        deviceData: {
+          getStorageUsage: async () => ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
+          cleanUp: record('cleanUp', async () => { const freedBytes = reclaimable; reclaimable = 0; return ok({ freedBytes }) }),
+          listBackups: async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 }),
+          createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString() }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
+          restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
+          openLogs: record('openLogs', async () => ok({ opened: true })),
+          subscribe: listen('deviceData'),
+        },
         access: {
           list: async () => ok({ entries, incomplete: false, canEnable: true }),
           listModelScopes: async () => ok([{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
@@ -295,6 +306,30 @@ export default function register({ check, open }) {
     await settings(page).getByRole('button', { name: '删除', exact: true }).click()
     await settings(page).getByText('暂未删除').waitFor()
     assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
+  })
+
+  check('storage is cleaned and a tool backup is made and restored', async (page) => {
+    await openSettings(page, {}, '数据隐私')
+    await settings(page).getByRole('button', { name: '清理 1.1 GB' }).click()
+    await page.getByText('已清理 1.1 GB').waitFor()
+    await settings(page).getByText('2.1 GB').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '导出' }).count(), 0)
+    await settings(page).getByRole('button', { name: '查看备份' }).click()
+    const dialog = page.getByRole('dialog', { name: '工具配置备份' })
+    await dialog.getByRole('button', { name: '立即备份' }).click()
+    await dialog.getByText('手动备份').waitFor()
+    await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).click()
+    await dialog.getByRole('button', { name: '还原', exact: true }).click()
+    await page.getByText('Codex 的配置已还原').waitFor()
+    assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1' }]])
+  })
+
+  check('backups that cannot be read are not called missing', async (page) => {
+    await openSettings(page, { backupsFail: true }, '数据隐私')
+    await settings(page).getByText('暂时无法读取备份').waitFor()
+    assert.equal(await settings(page).getByText('尚未备份').count(), 0)
+    await settings(page).getByRole('button', { name: '查看运行日志' }).click()
+    assert.equal((await called(page, 'openLogs')).length, 1)
   })
 
   check('an update is checked, downloaded and installed from the same page', async (page) => {

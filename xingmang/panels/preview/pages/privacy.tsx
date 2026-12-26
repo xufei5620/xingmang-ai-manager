@@ -35,9 +35,13 @@ function PrivacyPreview({ data, context }: { data: PrivacyScene; context: Previe
       backups={backups}
       lastBackupLabel="今天 18:05"
       backupLimit={30}
-      exportParts={[{ id: 'settings', label: '设置', detail: '偏好、快捷键与自定义指令', selectedByDefault: true }, { id: 'conversations', label: '对话记录', detail: '8 段对话', sizeLabel: '0.5 GB', selectedByDefault: true }, { id: 'works', label: '作品与画布', detail: '128 件作品，5 张画布', sizeLabel: '1.2 GB' }]}
-      exportState={exportState}
-      importState={importState}
+      transfer={{
+        exportParts: [{ id: 'settings', label: '设置', detail: '偏好、快捷键与自定义指令', selectedByDefault: true }, { id: 'conversations', label: '对话记录', detail: '8 段对话', sizeLabel: '0.5 GB', selectedByDefault: true }, { id: 'works', label: '作品与画布', detail: '128 件作品，5 张画布', sizeLabel: '1.2 GB' }],
+        exportState,
+        importState,
+        exportHandlers: { onStart: () => setExportState({ status: 'done', locationLabel: '桌面' }), onCancel: () => setExportState({ status: 'choosing' }), onOpenFolder: context.notYet },
+        importHandlers: { onChoose: () => setImportState({ status: 'ready', preview: importPreview }), onDropFile: () => setImportState({ status: 'ready', preview: importPreview }), onImport: () => setImportState({ status: 'done', summary: '6 段对话、128 件作品已导入。' }), onViewConversations: context.notYet },
+      }}
       {...privacy}
       legalDocuments={previewLegalDocuments}
       onCleanUp={async () => {
@@ -48,8 +52,6 @@ function PrivacyPreview({ data, context }: { data: PrivacyScene; context: Previe
       onPrivacyChange={(change) => setPrivacy({ ...privacy, ...change })}
       onOpenLogs={context.notYet}
       backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }}
-      exportHandlers={{ onStart: () => setExportState({ status: 'done', locationLabel: '桌面' }), onCancel: () => setExportState({ status: 'choosing' }), onOpenFolder: context.notYet }}
-      importHandlers={{ onChoose: () => setImportState({ status: 'ready', preview: importPreview }), onDropFile: () => setImportState({ status: 'ready', preview: importPreview }), onImport: () => setImportState({ status: 'done', summary: '6 段对话、128 件作品已导入。' }), onViewConversations: context.notYet }}
     />
   )
 }

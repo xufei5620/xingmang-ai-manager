@@ -194,10 +194,10 @@
 .settings-storage-legend > span { display: flex; align-items: center; gap: 8px; }
 .settings-storage-legend i { width: 10px; height: 10px; border-radius: 3px; }
 .settings-storage-legend small { font-size: 14px; color: var(--ink-3); }
-.settings-storage i.tools { background: #257de0; }
+.settings-storage i.tools, .settings-storage i.works { background: #257de0; }
 .settings-storage i.conversations { background: #f47230; }
 .settings-storage i.reclaimable { background: #00b894; }
-.xm-app[data-theme='dark'] .settings-storage i.tools { background: #338ced; }
+.xm-app[data-theme='dark'] .settings-storage i.tools, .xm-app[data-theme='dark'] .settings-storage i.works { background: #338ced; }
 .xm-app[data-theme='dark'] .settings-storage i.conversations { background: #e76624; }
 .xm-app[data-theme='dark'] .settings-storage i.reclaimable { background: #00a888; }
 .settings-backups { max-height: 440px; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }

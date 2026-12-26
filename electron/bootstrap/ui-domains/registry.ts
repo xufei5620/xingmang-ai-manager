@@ -52,6 +52,7 @@ export { createAccessRuntime as access } from './access'
 export { createAvatarsRuntime as avatars } from './avatars'
 
 // 软件更新（updates）
+export { createDeviceDataRuntime as deviceData } from './device-data'
 export { createUpdatesRuntime as updates } from './updates'
 
 // 帮助和诊断（diagnostics）

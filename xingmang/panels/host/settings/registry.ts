@@ -24,4 +24,5 @@ export { appearanceSettings, generalSettings, shortcutSettings } from './local/D
 
 // 网络、隐私、版本更新（network、privacy、updates）
 export { networkSettings } from './local/DeviceSettings'
+export { dataSettings } from './local/DataSettings'
 export { updateSettings } from './local/UpdateSettings'

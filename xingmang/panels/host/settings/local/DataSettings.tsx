@@ -1,0 +1,109 @@
+import { useCallback, useEffect } from 'react'
+import type { UiResult } from '../../../../core/common'
+import type { UiStorageUsage, UiToolBackup, UiToolBackupList } from '../../../../core/device-data-contract'
+import type { ToolBackup } from '../../../pages/settings/BackupDialog'
+import { DataPage, type StorageSegment, type StorageUsage } from '../../../pages/settings/DataPage'
+import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
+import { providerLogoFor } from '../../host-state'
+import { defineSettingsPage, type HostSettingsProps } from '../define'
+import { settle, useLoaded } from '../use-loaded'
+import { SettingsState } from './SettingsState'
+import { useSettings } from './use-settings'
+
+const megabyte = 1024 * 1024
+/** 比这还少就不给「清理」，点了也看不出变化。 */
+const minimumReclaimable = megabyte
+const partLabels: Readonly<Record<UiStorageUsage['parts'][number]['part'], string>> = { works: '作品', conversations: '对话、备份与日志', reclaimable: '可清理' }
+const reasonLabels: Readonly<Record<UiToolBackup['reason'], string>> = { manual: '手动备份', 'before-change': '更新配置前', 'before-restore': '还原前' }
+const toolNames: Readonly<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', grok: 'Grok' }
+
+export function formatSize(bytes: number): string {
+  if (bytes >= 1024 * megabyte) return `${(bytes / 1024 / megabyte).toFixed(1)} GB`
+  if (bytes >= megabyte) return `${Math.round(bytes / megabyte)} MB`
+  return bytes > 0 ? '不到 1 MB' : '0 MB'
+}
+
+/** 有一样没算出来，那一样写“未知”，总数也不给，免得少算了还写成准数。 */
+export function toStorageUsage({ parts }: UiStorageUsage): StorageUsage {
+  const known = parts.every(({ bytes }) => bytes !== null)
+  const reclaimable = parts.find(({ part }) => part === 'reclaimable')?.bytes ?? 0
+  return {
+    totalLabel: known ? formatSize(parts.reduce((total, { bytes }) => total + (bytes ?? 0), 0)) : '部分未能计算',
+    segments: parts.map(({ part, bytes }): StorageSegment => ({ id: part, label: partLabels[part], bytes: bytes ?? 0, sizeLabel: bytes === null ? '未知' : formatSize(bytes) })),
+    reclaimableLabel: reclaimable >= minimumReclaimable ? formatSize(reclaimable) : undefined,
+  }
+}
+
+export function describeMoment(iso: string, now: Date): string {
+  const at = new Date(iso)
+  const time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (at >= midnight) return `今天 ${time}`
+  if (at >= yesterday) return `昨天 ${time}`
+  const date = `${at.getMonth() + 1} 月 ${at.getDate()} 日 ${time}`
+  return at.getFullYear() === now.getFullYear() ? date : `${at.getFullYear()} 年 ${date}`
+}
+
+export function toToolBackup({ backupId, providerId, reason, createdAt }: UiToolBackup, now: Date): ToolBackup {
+  return { id: backupId, tool: { name: toolNames[providerId] ?? providerId, logo: providerLogoFor(providerId) }, reason: reasonLabels[reason], timeLabel: describeMoment(createdAt, now) }
+}
+
+function toActionResult(result: UiResult<unknown, string>): SettingsActionResult {
+  return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage }
+}
+
+function DataSettings({ domains, showToast }: HostSettingsProps<'deviceData' | 'settings'>) {
+  const { deviceData } = domains
+  const { data: settings, retry: retrySettings, change } = useSettings(domains.settings, showToast)
+  const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
+  const loadBackups = useCallback(() => deviceData.listBackups(), [deviceData])
+  const usage = useLoaded<UiStorageUsage, string>(loadUsage)
+  const backups = useLoaded<UiToolBackupList, string>(loadBackups)
+  const { refresh: refreshBackups } = backups
+
+  useEffect(() => deviceData.subscribe(() => refreshBackups()), [deviceData, refreshBackups])
+
+  if (settings.status !== 'ready') return <SettingsState section="privacy" failure={settings.status === 'failed' ? settings.message : undefined} onRetry={retrySettings} />
+  const { sendErrorReports, shareUsageStatistics } = settings.value.settings
+  const now = new Date()
+  const listed = backups.data.status === 'ready' ? backups.data.value : null
+  const shown = (listed?.backups ?? []).map((entry) => toToolBackup(entry, now))
+
+  async function cleanUp(): Promise<SettingsActionResult> {
+    const result = await settle(() => deviceData.cleanUp())
+    if (result.ok) showToast({ text: `已清理 ${formatSize(result.data.freedBytes)}` })
+    usage.refresh()
+    return toActionResult(result)
+  }
+
+  async function restore(backupId: string): Promise<SettingsActionResult> {
+    const result = await settle(() => deviceData.restoreBackup({ backupId }))
+    if (result.ok) showToast({ text: `${toolNames[result.data.providerId] ?? '工具'} 的配置已还原，重新打开后生效` })
+    return toActionResult(result)
+  }
+
+  async function openLogs() {
+    const result = await settle(() => deviceData.openLogs())
+    if (!result.ok) showToast({ text: result.error.customerMessage })
+  }
+
+  return (
+    <DataPage
+      storage={usage.data.status === 'ready' ? toStorageUsage(usage.data.value) : null}
+      storageFailure={usage.data.status === 'failed' ? usage.data.message : undefined}
+      backups={shown}
+      backupFailure={backups.data.status === 'failed' ? backups.data.message : backups.data.status === 'loading' ? '正在读取' : undefined}
+      lastBackupLabel={shown[0]?.timeLabel}
+      backupLimit={listed?.limit ?? 0}
+      sendErrorReports={sendErrorReports}
+      shareUsageStatistics={shareUsageStatistics}
+      onCleanUp={cleanUp}
+      onPrivacyChange={change}
+      onOpenLogs={() => void openLogs()}
+      backupHandlers={{ onRestore: restore, onBackUpNow: async () => toActionResult(await settle(() => deviceData.createBackup())) }}
+    />
+  )
+}
+
+export const dataSettings = defineSettingsPage({ section: 'privacy', requires: ['deviceData', 'settings'], Page: DataSettings })

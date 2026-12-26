@@ -53,6 +53,7 @@ export { accessDomain as access } from './access'
 export { avatarsDomain as avatars } from './avatars'
 
 // 软件更新（updates）
+export { deviceDataDomain as deviceData } from './device-data'
 export { updatesDomain as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
