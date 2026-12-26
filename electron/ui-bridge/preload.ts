@@ -138,6 +138,12 @@ const uiDomainMethods = {
 
   // 设置（settings）
 
+  // 素材文件夹（storage）
+  storage: [
+    'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
+    'browseForExistingFolder', 'useExistingFolder', 'openFolder',
+  ],
+
   // 软件更新（updates）
 
   // 帮助和诊断（diagnostics）
