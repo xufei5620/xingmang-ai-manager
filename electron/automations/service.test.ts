@@ -207,6 +207,90 @@ describe('automation service', () => {
     expect(fixture.conversations.sent).toHaveLength(1)
   })
 
+  it('goes on by itself after a restart once the customer has answered in the conversation', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
+    await fixture.settle()
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 27, 9, 0))
+    expect(fixture.conversations.sent).toHaveLength(1)
+    // 客户答的那一轮是对话页发的，对话那边不来报。
+    fixture.conversations.behavior.readNewAnswer = async (conversationId) => (conversationId === 'conversation-1' ? '补好了' : null)
+    await fixture.advanceTo(new Date(2026, 11, 28, 9, 0))
+    expect(fixture.conversations.sent).toHaveLength(2)
+    expect((await fixture.overview()).runs.map(({ status, summary }) => [status, summary])).toEqual([
+      ['running', ''], ['skipped', ''], ['completed', '补好了'],
+    ])
+  })
+
+  it('looks for the answer when the customer opens the page, and never waits long for it', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
+    await fixture.settle()
+    await fixture.crash()
+    fixture.conversations.behavior.readNewAnswer = () => new Promise(() => undefined)
+    expect((await fixture.overview()).runs[0].status).toBe('awaiting-answer')
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 1))
+    fixture.conversations.behavior.readNewAnswer = async () => '补好了'
+    await fixture.overview()
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'completed', summary: '补好了' })
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('ends a turn that the customer started from the conversation', async () => {
+    for (const end of ['stopped', 'failed'] as const) {
+      const { fixture } = await createWithTask()
+      await fixture.advanceTo(nine)
+      fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
+      await fixture.settle()
+      await fixture.crash()
+      fixture.conversations.emit('conversation-1', { type: 'turn-started', clientRequestId: null })
+      fixture.conversations.emit('conversation-1', end === 'stopped' ? { type: end } : { type: end, reason: 'network' })
+      expect((await fixture.overview()).runs[0].status).toBe(end)
+      expect(fixture.service.countRunning()).toBe(0)
+    }
+  })
+
+  it('offers to go on instead of starting over when something had been done', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'failed', reason: 'network', hasProgress: true, stillOpen: false })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'failed', failureReason: 'network', resume: 'continue' })
+  })
+
+  it('keeps the folder and offers no retry while the tool may still be writing', async () => {
+    for (const type of ['stopped', 'failed'] as const) {
+      const { fixture } = await createWithTask()
+      await fixture.service.createTask({ draft: { ...draft, title: '另一个', schedule: { frequency: 'daily', time: '09:30' } } })
+      await fixture.advanceTo(nine)
+      const end = { hasProgress: true, stillOpen: true }
+      fixture.conversations.emit('conversation-1', type === 'stopped' ? { type, ...end } : { type, reason: 'tool-exited', ...end })
+      expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'unconfirmed', resume: null })
+      await fixture.advanceTo(new Date(2026, 11, 26, 9, 45))
+      expect(fixture.conversations.sent).toHaveLength(1)
+      await fixture.advanceTo(new Date(2026, 11, 26, 10, 1))
+      expect(fixture.conversations.sent).toHaveLength(2)
+    }
+  })
+
+  it('waits for the outcome of the send before it believes a failure that comes first', async () => {
+    for (const outcome of ['unknown', 'accepted'] as const) {
+      const { fixture } = await createWithTask()
+      let reply = (_result: { outcome: 'unknown' | 'accepted' }): void => undefined
+      fixture.conversations.behavior.send = () => new Promise((resolve) => { reply = resolve })
+      await fixture.advanceTo(nine)
+      fixture.conversations.emit('conversation-1', { type: 'turn-started', clientRequestId: fixture.conversations.sent[0].clientRequestId })
+      fixture.conversations.emit('conversation-1', { type: 'failed', reason: 'tool-exited', hasProgress: false, stillOpen: false })
+      expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'running', resume: null })
+      reply({ outcome })
+      expect((await fixture.overview()).runs[0]).toMatchObject(outcome === 'unknown'
+        ? { status: 'unconfirmed', resume: null } : { status: 'failed', failureReason: 'tool-exited', resume: 'retry' })
+      expect(fixture.service.countRunning()).toBe(0)
+    }
+  })
+
   it('drops an unanswered approval after a restart', async () => {
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)

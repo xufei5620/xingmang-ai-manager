@@ -7,7 +7,7 @@ import { createAutomationStore, pruneRuns, type AutomationState, type StoredRun,
 
 let userDataPath: string
 beforeEach(() => { userDataPath = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-automations-'))) })
-afterEach(() => fs.rmSync(userDataPath, { recursive: true, force: true }))
+afterEach(() => fs.promises.rm(userDataPath, { recursive: true, force: true }))
 
 const owner = { realmId: 'xm-account', userId: '7' } as const
 

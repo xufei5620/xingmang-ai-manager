@@ -2,15 +2,20 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AutomationNotice } from '../../automations/conversation-port'
+import { createAccountWorkGate } from '../../account-work-gate'
+import type { CustomerNotification } from '../../desktop-notifications'
 import { createFakeHostedChatPort } from '../../native-chat/internal/fake.test-support'
+import type { HostedChats } from '../../native-chat/internal/types'
 import type { AutomationDomainEvent, AutomationTaskDraft } from '../../ui-bridge/core/automation-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
-import { createAutomationsRuntime } from './automations'
+import { automationsDomain } from '../../ui-bridge/domains/automations'
+import { createAutomationsRuntime, type AutomationHostExtras } from './automations'
+import { createUiDomainsHost } from './host'
 
 const picked = vi.hoisted(() => ({ canceled: false, filePaths: [] as string[] }))
 vi.mock('electron', () => ({
   dialog: { showOpenDialog: async () => picked },
+  ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
   safeStorage: {
     isEncryptionAvailable: () => true,
     getSelectedStorageBackend: () => 'gnome_libsecret',
@@ -28,12 +33,27 @@ const draft: AutomationTaskDraft = {
 }
 const directories: string[] = []
 
-async function createFixture() {
-  const userDataDirectory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-automations-')))
-  directories.push(userDataDirectory)
+function createDirectory(): string {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-automations-')))
+  directories.push(directory)
+  return directory
+}
+
+/** 自动任务只拿自己那一个入口，别的都不该碰。 */
+function hosted(chats: ReturnType<typeof createFakeHostedChatPort>): HostedChats {
+  return {
+    port(origin: string) {
+      expect(origin).toBe('automation')
+      return chats.port
+    },
+  } as HostedChats
+}
+
+async function createFixture(extras: AutomationHostExtras = {}) {
+  const userDataDirectory = createDirectory()
   let lease: UiAccountLease | null = alice
   const chats = createFakeHostedChatPort({ origin: 'automation', lease })
-  const notices: AutomationNotice[] = []
+  const notices: CustomerNotification[] = []
   const log = vi.fn()
   const runtime = createAutomationsRuntime({
     userDataDirectory,
@@ -41,9 +61,13 @@ async function createFixture() {
     accountSessionReady: Promise.resolve(),
     captureAccount: () => (lease ? { lease, isCurrent: () => true } : null),
     mainWindow: () => null,
-  }, {
-    chats: chats.port, notify: (notice) => notices.push(notice), readLaunchAtLogin: async () => null, writeLaunchAtLogin: async () => undefined,
-  })
+    notifyCustomer(notice) {
+      notices.push(notice)
+      return 'requested'
+    },
+    hostedChats: () => hosted(chats),
+    ...extras,
+  })!
   await vi.waitFor(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
   return {
     runtime, chats, notices, log, userDataDirectory,
@@ -67,8 +91,8 @@ async function createFixture() {
   }
 }
 
-afterEach(() => {
-  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+afterEach(async () => {
+  for (const directory of directories.splice(0)) await fs.promises.rm(directory, { recursive: true, force: true })
 })
 
 describe('automations runtime', () => {
@@ -84,12 +108,13 @@ describe('automations runtime', () => {
     await service.tryTask({ clientRequestId: number, taskId: null, draft: { ...draft, folderId: folder.data.folderId } })
     await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
     expect(fixture.chats.opened()[0].projectPath).toBe(shop)
-    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1 }])
+    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1, mayCost: true }])
     fixture.chats.turns[0].complete('做好了')
     await vi.waitFor(() => expect(events.at(-1)?.overview.runs[0]).toMatchObject({ status: 'completed', summary: '做好了', folderName: '店里' }))
     expect(events.at(-1)?.sessionRevision).toBe(1)
     expect(JSON.stringify([events, folder, fixture.log.mock.calls])).not.toContain(fixture.userDataDirectory)
-    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 0 }])
+    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 0, mayCost: true }])
+    expect(fixture.notices).toMatchObject([{ title: '日报', body: '已完成' }])
   })
 
   it('stops the work of the previous account and writes nothing of it into the next one', async () => {
@@ -114,7 +139,7 @@ describe('automations runtime', () => {
     await service.tryTask({ clientRequestId: number, taskId: null, draft })
     await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
     fixture.renew({ ...alice, sessionRevision: 4 })
-    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1 }])
+    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1, mayCost: true }])
     const { runs } = await fixture.tasks()
     expect(await service.stopRun({ runId: runs[0].runId })).toMatchObject({ ok: true })
     expect(fixture.chats.turns[0].settled).toBe('stopped')
@@ -124,11 +149,103 @@ describe('automations runtime', () => {
     await vi.waitFor(async () => expect((await service.getOverview()).ok).toBe(true))
   })
 
+  it('runs once at the next time after a wrong password, with the sign-in of now', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 8, 0) })
+    try {
+      let lease: UiAccountLease = alice
+      const chats = createFakeHostedChatPort({ origin: 'automation', lease })
+      const unused = (() => { throw new Error('unused') }) as never
+      let runtime!: NonNullable<ReturnType<typeof createAutomationsRuntime>>
+      const host = createUiDomainsHost({
+        userDataDirectory: createDirectory(),
+        platform: process.platform,
+        runtimeLog: { log: vi.fn(), exception: vi.fn() },
+        accountWork: createAccountWorkGate({ assertReady: () => undefined, revision: () => lease.sessionRevision }),
+        accountSessionReady: Promise.resolve(),
+        readAccountLease: () => lease,
+        mainWindow: () => null,
+        showMainWindow: unused, systemService: unused, accountClient: unused, hostOptions: unused, authorizeAccountRequest: unused,
+        billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
+        notifyCustomer: () => 'requested',
+        urlPolicy: { rendererRoot: '/repo/dist-panels' },
+        definitions: { automations: automationsDomain },
+        factories: {
+          automations(environment) {
+            runtime = createAutomationsRuntime({ ...environment, hostedChats: () => hosted(chats) })!
+            return runtime
+          },
+        },
+      })
+      const { service } = runtime
+      await vi.waitFor(async () => expect((await service.getOverview()).ok).toBe(true))
+      expect(await service.createTask({ draft })).toMatchObject({ ok: true })
+      // 真的账号服务一开始换就把代次加一，密码输错也算。没换成时只叫这两下，不报换了人。
+      lease = { ...alice, sessionRevision: 2 }
+      chats.changeLease(lease)
+      host.beginQuiesce()
+      await host.quiesced()
+      expect((await service.getOverview()).ok).toBe(false)
+      host.onTransitionSettled()
+      await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
+      expect(chats.turns).toHaveLength(0)
+
+      // 每个任务会往后错开几分钟，不全挤在整点。
+      await vi.advanceTimersByTimeAsync(3_600_000 + 4 * 60_000)
+      await vi.waitFor(() => expect(chats.turns).toHaveLength(1))
+      expect(chats.turns[0].input.lease).toEqual(lease)
+      chats.turns[0].complete('做好了')
+      await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ data: { runs: [{ status: 'completed' }] } }))
+      await vi.advanceTimersByTimeAsync(12 * 3_600_000)
+      expect(chats.turns).toHaveLength(1)
+      await host.prepareToQuit()
+      host.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stays away without the entrance to the conversations, and shows only the settings this computer has', async () => {
+    const parts = {
+      userDataDirectory: createDirectory(), runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(),
+      captureAccount: () => null, mainWindow: () => null, notifyCustomer: vi.fn(),
+    }
+    expect(createAutomationsRuntime(parts)).toBeNull()
+
+    const without = await createFixture({ hostedChats: () => null })
+    expect(await without.tasks()).toMatchObject({ aiOptions: [], launchAtLogin: null })
+    expect(await without.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: false, error: { code: 'OPERATION_FAILED' } })
+    await without.runtime.service.tryTask({ clientRequestId: number, taskId: null, draft })
+    await vi.waitFor(async () => expect((await without.tasks()).runs).toMatchObject([{ status: 'failed', failureReason: 'ai-unavailable', requestCount: 0 }]))
+
+    let enabled = false
+    const withIt = await createFixture({ launchAtLogin: { read: async () => enabled, write: async (next) => { enabled = next } } })
+    expect(await withIt.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: true })
+    expect((await withIt.tasks()).launchAtLogin).toBe(true)
+  })
+
+  it('makes up a slot slept through half a minute after waking up, when the network is back', async () => {
+    const fixture = await createFixture()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 8, 0) })
+    try {
+      await fixture.runtime.service.createTask({ draft })
+      vi.setSystemTime(new Date(2026, 11, 26, 10, 0))
+      fixture.runtime.resumed?.()
+      await vi.advanceTimersByTimeAsync(29_000)
+      expect(fixture.chats.turns).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+      await fixture.runtime.prepareToQuit?.()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('leaves no timer behind after quitting', async () => {
     const fixture = await createFixture()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       await fixture.runtime.service.createTask({ draft })
+      fixture.runtime.resumed?.()
       expect(vi.getTimerCount()).toBeGreaterThan(0)
       await fixture.runtime.prepareToQuit?.()
       fixture.runtime.dispose?.()

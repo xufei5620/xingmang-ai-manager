@@ -16,6 +16,8 @@ export interface AutomationConversationPort {
   send(input: AutomationSendInput): Promise<AutomationSendResult>
   /** 返回时已经停下，不会再继续扣费。登录换了人的，对话服务自己已经全部停下，也算停下。 */
   stop(input: AutomationConversationRef): Promise<void>
+  /** 打开软件以后客户自己在这条对话里得到的完整回答；没有为 null。那是客户发的，事件里不报。 */
+  readNewAnswer(input: AutomationConversationRef): Promise<string | null>
   /** 拒绝一项批准；已经不在等了返回 false。 */
   decline(input: AutomationConversationRef & { readonly requestId: string }): Promise<boolean>
   subscribe(listener: (event: AutomationConversationEvent) => void): UiUnsubscribe
@@ -50,6 +52,14 @@ export type AutomationSendResult =
   | { readonly outcome: 'not-sent'; readonly reason: AutomationFailureReason }
   | { readonly outcome: 'unknown' }
 
+/** 停下来的那一刻是什么样。 */
+interface AutomationTurnEnd {
+  /** 出过字、做过事。客户再点时是接着做，不从头来。 */
+  readonly hasProgress?: boolean
+  /** 没能确认工具已经关掉：可能还在写文件、还在扣费。 */
+  readonly stillOpen?: boolean
+}
+
 export type AutomationConversationEvent = { readonly conversationId: string } & (
   /** clientRequestId 是 null 时，是客户自己在对话里发的。 */
   | { readonly type: 'turn-started'; readonly clientRequestId: string | null }
@@ -59,11 +69,13 @@ export type AutomationConversationEvent = { readonly conversationId: string } & 
   /** 客户答了或批准了，AI 接着做。 */
   | { readonly type: 'resolved' }
   | { readonly type: 'completed'; readonly text: string; readonly costLabel?: string | null }
-  | { readonly type: 'stopped' }
-  | { readonly type: 'failed'; readonly reason: AutomationFailureReason }
+  | ({ readonly type: 'stopped' } & AutomationTurnEnd)
+  | ({ readonly type: 'failed'; readonly reason: AutomationFailureReason } & AutomationTurnEnd)
 )
 
 export interface AutomationNotice {
+  /** 同一件事只提醒一次。 */
+  readonly key: string
   readonly kind: 'completed' | 'failed' | 'paused' | 'awaiting-answer' | 'awaiting-confirmation'
   readonly title: string
   readonly body: string

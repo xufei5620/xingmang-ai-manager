@@ -49,20 +49,20 @@ function isGone({ code }: HostedChatError): boolean {
 }
 
 function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): AutomationConversationEvent {
-  const { conversationId } = event
+  const end = { conversationId: event.conversationId, hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
   switch (event.reason) {
     case 'network-disconnected':
-      return { conversationId, type: 'failed', reason: 'network' }
+      return { ...end, type: 'failed', reason: 'network' }
     case 'insufficient-balance':
-      return { conversationId, type: 'failed', reason: 'insufficient-balance' }
+      return { ...end, type: 'failed', reason: 'insufficient-balance' }
     case 'tool-exited':
-      return { conversationId, type: 'failed', reason: 'tool-exited' }
+      return { ...end, type: 'failed', reason: 'tool-exited' }
     case 'app-restarted':
-      return { conversationId, type: 'failed', reason: 'app-restarted' }
+      return { ...end, type: 'failed', reason: 'app-restarted' }
     case 'context-full':
-      return { conversationId, type: 'failed', reason: 'other' }
+      return { ...end, type: 'failed', reason: 'other' }
     default:
-      return { conversationId, type: 'stopped' }
+      return { ...end, type: 'stopped' }
   }
 }
 
@@ -87,14 +87,34 @@ export function toConversationEvent(event: HostedChatEvent): AutomationConversat
     case 'stopped':
       return toStopEvent(event)
     case 'failed':
-      return { conversationId, type: 'failed', reason: toFailureReason(event.error) }
+      return { conversationId, type: 'failed', reason: toFailureReason(event.error), hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
   }
 }
 
-/** 自动任务的那几个动作，落到对话服务的内部入口上。 */
-export function createHostedConversations(chats: HostedChatPort, folders: Pick<FolderBook, 'pathOf'>): AutomationConversationPort {
+/** 自动任务的那几个动作，落到对话服务的内部入口上。入口每次用时现取：还没建好时什么都不做，也不会发出去。 */
+export function createHostedConversations(
+  readChats: () => HostedChatPort | null, folders: Pick<FolderBook, 'pathOf'>,
+): AutomationConversationPort {
   /** 这次打开、这次登录里已经接上的对话。别的要先接回来才能发。 */
   const connected = new Map<string, number>()
+  const listeners = new Set<(event: AutomationConversationEvent) => void>()
+  let source: { readonly chats: HostedChatPort; readonly unsubscribe: () => void } | null = null
+
+  function relay(event: HostedChatEvent): void {
+    const mapped = toConversationEvent(event)
+    if (mapped) for (const listener of [...listeners]) listener(mapped)
+  }
+
+  /** 发之前一定先听着，不然做完了也不知道。 */
+  function connect(): HostedChatPort | null {
+    const chats = readChats()
+    if (chats && listeners.size > 0 && chats !== source?.chats) {
+      source?.unsubscribe()
+      connected.clear()
+      source = { chats, unsubscribe: chats.subscribe(relay) }
+    }
+    return chats
+  }
 
   async function locate(lease: UiAccountLease, folderId: string | null): Promise<{ readonly projectPath: string | null } | null> {
     if (folderId === null) return { projectPath: null }
@@ -109,8 +129,8 @@ export function createHostedConversations(chats: HostedChatPort, folders: Pick<F
 
   return {
     async listAiOptions(lease) {
-      const result = await chats.listProviders({ lease })
-      if (!result.ok) return []
+      const result = await connect()?.listProviders({ lease })
+      if (!result?.ok) return []
       return result.data.providers.filter(({ id }) => isHostedProvider(id)).map(({ id, displayName, availability, unavailableReason }) => ({
         providerId: id,
         displayName,
@@ -119,7 +139,8 @@ export function createHostedConversations(chats: HostedChatPort, folders: Pick<F
       }))
     },
     async open({ lease, title, providerId, folderId }) {
-      if (!isHostedProvider(providerId)) return { ok: false, reason: 'ai-unavailable' }
+      const chats = connect()
+      if (!chats || !isHostedProvider(providerId)) return { ok: false, reason: 'ai-unavailable' }
       const located = await locate(lease, folderId)
       if (!located) return { ok: false, reason: 'folder-unavailable' }
       const { projectPath } = located
@@ -130,6 +151,8 @@ export function createHostedConversations(chats: HostedChatPort, folders: Pick<F
       return { ok: true, conversationId, folderName: projectPath === null ? defaultFolderName : path.basename(projectPath) }
     },
     async send({ lease, conversationId, folderId, clientRequestId, text }) {
+      const chats = connect()
+      if (!chats) return { outcome: 'not-sent', reason: 'ai-unavailable' }
       if (connected.get(conversationId) !== lease.sessionRevision) {
         const located = await locate(lease, folderId)
         if (!located) return { outcome: 'not-sent', reason: 'folder-unavailable' }
@@ -142,18 +165,29 @@ export function createHostedConversations(chats: HostedChatPort, folders: Pick<F
       return { outcome: sent.outcome }
     },
     async stop({ lease, conversationId }) {
-      const result = await chats.stop({ lease, conversationId })
-      if (result.ok ? result.data.toolClosed : isGone(result.error)) return
+      const result = await connect()?.stop({ lease, conversationId })
+      if (result && (result.ok ? result.data.toolClosed : isGone(result.error))) return
       // 没法证明已经停下，任务那边记「结果未确认」。
       throw new Error('没有确认停下')
     },
-    async decline({ lease, conversationId, requestId }) {
-      const result = await chats.respondApproval({ lease, conversationId, requestId, decision: 'deny' })
-      return result.ok
+    async readNewAnswer({ lease, conversationId }) {
+      const result = await connect()?.readLatestAnswer({ lease, conversationId })
+      // 编号是空的，是从工具自己的记录里读出来的旧回答。
+      return result?.ok && result.data.status === 'found' && result.data.turnId !== null ? result.data.text : null
     },
-    subscribe: (listener) => chats.subscribe((event) => {
-      const mapped = toConversationEvent(event)
-      if (mapped) listener(mapped)
-    }),
+    async decline({ lease, conversationId, requestId }) {
+      const result = await connect()?.respondApproval({ lease, conversationId, requestId, decision: 'deny' })
+      return result?.ok === true
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      connect()
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size > 0) return
+        source?.unsubscribe()
+        source = null
+      }
+    },
   }
 }

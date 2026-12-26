@@ -44,6 +44,8 @@ export interface AutomationSession {
   getLease(): UiAccountLease
   /** 读完、核对完上次没跑完的，才算好。上次没读出来的，再叫就再读一次；读不出来报错，不当作空的。 */
   ready(): Promise<void>
+  /** 客户打开页面时叫：重新打开软件以后才回答的，对话那边不来报，要自己去问。 */
+  refresh(): Promise<void>
   getState(): AutomationState
   createTask(draft: AutomationTaskDraft): Promise<AutomationTaskView>
   updateTask(taskId: string, revision: number, draft: AutomationTaskDraft): Promise<AutomationTaskView>
@@ -61,6 +63,8 @@ export interface AutomationSession {
   close(reason: 'app-restarted' | 'account-switched'): Promise<void>
 }
 
+type TurnEndEvent = Extract<AutomationConversationEvent, { type: 'stopped' | 'failed' }>
+
 interface Flight {
   readonly controller: AbortController
   /** 不受 60 秒 12 次限制：客户自己点的。 */
@@ -70,6 +74,9 @@ interface Flight {
   occupying: boolean
   /** 已经交出去、还没有结果的那一次。 */
   sent: Promise<AutomationSendResult> | null
+  /** 交出去的结果。没有结果就先报了「没做成」的，要等它来了才知道钱有没有可能已经扣。 */
+  outcome: AutomationSendResult['outcome'] | 'pending' | 'timed-out'
+  earlyEnd: TurnEndEvent | null
   activeMs: number
   activeSince: number | null
   cancelTimer: (() => void) | null
@@ -81,6 +88,7 @@ const STOP_TIMEOUT_MS = 20_000
 const OPEN_TIMEOUT_MS = 60_000
 /** AI 工具冷启动会慢，给得宽一些；到时还没回应按「不知道发没发出去」算。 */
 const SEND_TIMEOUT_MS = 3 * 60_000
+const READ_ANSWER_TIMEOUT_MS = 3_000
 const RELOAD_DELAY_MS = 60_000
 const REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 
@@ -191,9 +199,11 @@ export function createAutomationSession(
     return toRunView(findRun(runId))
   }
 
-  function notify(run: StoredRun, kind: AutomationNotice['kind'], body: string): void {
+  function notify(run: StoredRun, kind: AutomationNotice['kind'], body: string, requestId?: string): void {
     try {
-      host.notify({ kind, title: run.title, body, conversationId: run.conversationId })
+      // 接着做以后又停下来，是另一件事，要再提醒。
+      const key = [run.runId, run.requestIds.length, kind, requestId ?? ''].join(':')
+      host.notify({ key, kind, title: run.title, body, conversationId: run.conversationId })
     } catch (error) {
       environment.onError(error)
     }
@@ -252,6 +262,7 @@ export function createAutomationSession(
       if (closed || !task?.enabled) return 'claimed'
       // 到点那一刻客户刚好在保存：定时器手里可能还是旧的。领过的、时间已经改掉的都不再跑。
       if (due.slot <= task.after || JSON.stringify(due.schedule) !== JSON.stringify(task.schedule)) return 'claimed'
+      await settleAnswered((run) => run.taskId === task.taskId)
       const skipReason = resolveSkipReason(state, task.taskId)
       const queued = buildRun({
         ...task, task, trigger: due.late ? 'catch-up' : 'schedule', requestId: randomUUID(),
@@ -288,6 +299,8 @@ export function createAutomationSession(
       folderKey: run.folderId ?? '',
       occupying: false,
       sent: null,
+      outcome: 'pending',
+      earlyEnd: null,
       activeMs: 0,
       activeSince: null,
       cancelTimer: null,
@@ -297,9 +310,12 @@ export function createAutomationSession(
   }
 
   /** AI 又在做了：占住位置、接着计时。拦不住它，只能让还没开始的等着，免得又多一个改同一个文件夹。 */
-  function resumeFlight(run: StoredRun): void {
+  function resumeFlight(run: StoredRun, startedByCustomer: boolean): void {
+    const known = flights.get(run.runId)
     // 重新打开软件以后手上没有这一条，补一条。
-    const flight = flights.get(run.runId) ?? addFlight(run, true)
+    const flight = known ?? addFlight(run, true)
+    // 客户自己发的那一轮确实已经在跑，不用再等发送的结果。
+    if (startedByCustomer || !known) flight.outcome = 'accepted'
     flight.occupying = true
     startClock(run.runId, flight)
   }
@@ -349,6 +365,17 @@ export function createAutomationSession(
     pump()
   }
 
+  /**
+   * 没确认停下的，AI 可能还在做：位置和文件夹先不让出去，等它报结束，最多再占 1 小时。
+   * 不然另一个任务会同时改同一个文件夹。
+   */
+  function holdPlace(runId: string, flight: Flight | undefined): void {
+    if (!flight) return
+    stopClock(flight)
+    flight.occupying = true
+    flight.cancelTimer = setTimer(() => land(runId), MAX_ACTIVE_MS)
+  }
+
   function pauseLongRun(runId: string): Promise<void> {
     return enqueue(async () => {
       const run = state.runs.find((item) => item.runId === runId)
@@ -387,10 +414,7 @@ export function createAutomationSession(
     }
   }
 
-  /**
-   * 停下一次还没结束的。没确认停下的，AI 可能还在做、还在扣费：记「结果未确认」，不给重试，
-   * 晚到的结果照常收；位置和文件夹先不让出去，等它报结束，最多再占 1 小时。
-   */
+  /** 停下一次还没结束的。没确认停下的，AI 可能还在做、还在扣费：记「结果未确认」，不给重试，晚到的结果照常收。 */
   async function stopRunning(run: StoredRun): Promise<boolean> {
     const { runId } = run
     const flight = flights.get(runId)
@@ -410,11 +434,7 @@ export function createAutomationSession(
     await record(replaceRun(state, runId, (item) => ({
       ...item, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt: isoNow(),
     })))
-    if (flight) {
-      stopClock(flight)
-      flight.occupying = true
-      flight.cancelTimer = setTimer(() => land(runId), MAX_ACTIVE_MS)
-    }
+    holdPlace(runId, flight)
     return false
   }
 
@@ -474,7 +494,8 @@ export function createAutomationSession(
       return { outcome: 'unknown' as const }
     })
     flight.sent = sending
-    const sent = await withDeadline(sending, SEND_TIMEOUT_MS, { outcome: 'unknown' as const })
+    const sent = await withDeadline(sending, SEND_TIMEOUT_MS, { outcome: 'timed-out' as const })
+    flight.outcome = sent.outcome
     flight.sent = null
     if (signal.aborted) {
       // 停的那边会等它有结果再停。等不及、已经记了「结果未确认」的，到这里才停得下来；
@@ -483,23 +504,58 @@ export function createAutomationSession(
       return
     }
     await enqueue(async () => {
-      // 事件比发送的结果先到时，已经记好了，不要改回去。
-      if (closed || findRun(runId).status !== 'sending') return
+      const { status } = findRun(runId)
+      // 事件比发送的结果先到，做完了、停在那里等客户的，已经记好了，不要改回去。
+      if (closed || (status !== 'sending' && status !== 'running')) return
       if (sent.outcome === 'accepted') {
-        await record(replaceRun(state, runId, (run) => ({ ...run, status: 'running' })))
-        startClock(runId, flight)
+        if (status === 'sending') {
+          await record(replaceRun(state, runId, (run) => ({ ...run, status: 'running' })))
+          startClock(runId, flight)
+        }
+        if (flight.earlyEnd) await applyEvent(flight.earlyEnd)
         return
       }
+      // 发送迟迟没有回应，可是 AI 已经开始做了，等它做完就行。
+      if (sent.outcome === 'timed-out' && status === 'running' && !flight.earlyEnd) return
       if (sent.outcome === 'not-sent') {
         state = replaceRun(state, runId, (run) => ({ ...run, sentCount: run.sentCount - 1 }))
         await finishFailed(runId, sent.reason)
         return
       }
-      await record(markUnconfirmed(state, runId, isoNow()))
-      land(runId)
-      if (findRun(runId).status === 'paused') notifyFailure(runId)
-      else notify(findRun(runId), 'failed', '结果未确认，请查看')
+      await finishUnconfirmed(runId, sent.outcome === 'timed-out' || flight.earlyEnd?.stillOpen === true)
     })
+  }
+
+  async function finishUnconfirmed(runId: string, stillOpen: boolean): Promise<void> {
+    await record(markUnconfirmed(state, runId, isoNow()))
+    if (stillOpen) holdPlace(runId, flights.get(runId))
+    else land(runId)
+    if (findRun(runId).status === 'paused') notifyFailure(runId)
+    else notify(findRun(runId), 'failed', '结果未确认，请查看')
+  }
+
+  async function finishCompleted(run: StoredRun, text: string, costLabel: string | null): Promise<void> {
+    await record(replaceTask(replaceRun(state, run.runId, (item) => ({
+      ...item, status: 'completed', summary: summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
+      costLabel: costLabel ?? item.costLabel, endedAt: isoNow(),
+    })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
+    land(run.runId)
+  }
+
+  /**
+   * 重新打开软件以后还在等客户回答的，客户是在对话里另发一条，对话那边只报自动任务自己发的。
+   * 不去问一句，这个任务会一直写着「待回答」，到点也不再运行。
+   */
+  async function settleAnswered(match: (run: StoredRun) => boolean): Promise<void> {
+    for (const run of state.runs.filter((item) => item.status === 'awaiting-answer' && item.pendingRequestId === null && match(item))) {
+      if (closed || run.conversationId === null) continue
+      const text = await withDeadline(conversations.readNewAnswer({ lease, conversationId: run.conversationId }), READ_ANSWER_TIMEOUT_MS, null)
+        .catch((error: unknown) => {
+          environment.onError(error)
+          return null
+        })
+      if (text !== null && !closed) await finishCompleted(run, text, null)
+    }
   }
 
   /** 客户在对话里自己接着聊，只认这个任务最近的那一次，不把很久以前的又变成进行中。 */
@@ -523,7 +579,7 @@ export function createAutomationSession(
           await record(replaceTask(replaceRun(state, runId, (item) => ({
             ...item, status: 'running', failureReason: null, pauseReason: null, pendingRequestId: null, endedAt: null,
           })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
-          resumeFlight(run)
+          resumeFlight(run, true)
         }
         return
       case 'progress':
@@ -545,31 +601,50 @@ export function createAutomationSession(
           pump()
         }
         // 一个问题只提醒一次，不写问题内容：里面可能有客户不想出现在屏幕角上的东西。
-        notify(run, event.kind === 'answer' ? 'awaiting-answer' : 'awaiting-confirmation', event.kind === 'answer' ? '有问题需要回答' : '有操作需要确认')
+        if (event.kind === 'answer') notify(run, 'awaiting-answer', '有问题需要回答', event.requestId)
+        else notify(run, 'awaiting-confirmation', '有操作需要确认', event.requestId)
         return
       case 'resolved':
         if (!isAwaiting(run)) return
         await record(replaceRun(state, runId, (item) => ({ ...item, status: 'running', pendingRequestId: null })))
-        resumeFlight(run)
+        resumeFlight(run, false)
         return
-      case 'completed': {
+      case 'completed':
         if (!inTurn) return
-        const summary = summarizeAnswer(event.text)
-        await record(replaceTask(replaceRun(state, runId, (item) => ({
-          ...item, status: 'completed', summary, hasProgress: true, pendingRequestId: null,
-          costLabel: event.costLabel ?? item.costLabel, endedAt: isoNow(),
-        })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
-        land(runId)
-        if (run.notifyOnCompletion) notify(run, 'completed', summary || '已完成')
+        await finishCompleted(run, event.text, event.costLabel ?? null)
+        // 不把回答的内容放进通知：锁屏、投屏时别人也看得到。
+        if (run.notifyOnCompletion) notify(run, 'completed', '已完成')
         return
-      }
       case 'stopped':
-        if (!inTurn) return
-        await record(replaceRun(state, runId, (item) => ({ ...item, status: 'stopped', pendingRequestId: null, endedAt: isoNow() })))
-        land(runId)
-        return
       case 'failed':
-        if (inTurn) await finishFailed(runId, event.reason)
+        if (inTurn) await finishTurn(run, event)
+    }
+  }
+
+  async function finishTurn(run: StoredRun, event: TurnEndEvent): Promise<void> {
+    const { runId } = run
+    const flight = flights.get(runId)
+    if (flight && flight.outcome !== 'accepted' && (run.status === 'sending' || run.status === 'running')) {
+      // 发送的结果还没轮到记。说不准发没发出去的也会先报一声「没做成」，照那个写就会给「重试」，再扣一次。
+      flight.earlyEnd = event
+      if (flight.outcome !== 'timed-out') return
+    }
+    if (event.stillOpen || flight?.outcome === 'timed-out') {
+      if (event.type === 'failed') await finishUnconfirmed(runId, event.stillOpen === true)
+      else {
+        await record(replaceRun(state, runId, (item) => ({
+          ...item, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt: isoNow(),
+        })))
+        if (event.stillOpen) holdPlace(runId, flight)
+        else land(runId)
+      }
+      return
+    }
+    if (event.hasProgress) state = replaceRun(state, runId, (item) => ({ ...item, hasProgress: true }))
+    if (event.type === 'failed') await finishFailed(runId, event.reason)
+    else {
+      await record(replaceRun(state, runId, (item) => ({ ...item, status: 'stopped', pendingRequestId: null, endedAt: isoNow() })))
+      land(runId)
     }
   }
 
@@ -635,7 +710,9 @@ export function createAutomationSession(
 
   function announceLoadFailure(): void {
     try {
-      host.notify({ kind: 'failed', title: '自动任务', body: '任务读取失败，暂时不会运行', conversationId: null })
+      host.notify({
+        key: `load:${owner.realmId}:${owner.userId}`, kind: 'failed', title: '自动任务', body: '任务读取失败，暂时不会运行', conversationId: null,
+      })
     } catch (error) {
       environment.onError(error)
     }
@@ -661,6 +738,7 @@ export function createAutomationSession(
     getLease: () => lease,
     renew: (next) => { lease = next },
     ready,
+    refresh: () => enqueue(() => settleAnswered(() => true)),
     getState: () => state,
     createTask: (draft) => mutate(async () => {
       assertDraft(draft)

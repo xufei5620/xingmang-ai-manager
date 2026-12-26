@@ -112,7 +112,12 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   }
 
   return {
-    getOverview: () => answer(buildOverview),
+    getOverview: () => answer(async (current) => {
+      const overview = await buildOverview(current)
+      // 先把看得到的给出去，不让页面等着；问出来有变化时再报一次。
+      void current.refresh().catch(environment.onError)
+      return overview
+    }),
     createTask: ({ draft }) => answer((current) => current.createTask(draft)),
     updateTask: ({ taskId, revision, draft }) => answer((current) => current.updateTask(taskId, revision, draft)),
     setEnabled: ({ taskId, enabled }) => answer((current) => current.setEnabled(taskId, enabled)),

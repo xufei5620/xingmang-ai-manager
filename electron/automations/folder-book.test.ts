@@ -21,8 +21,8 @@ function createBook() {
   return { userDataPath, book: createFolderBook({ userDataPath, storage }), reopen: () => createFolderBook({ userDataPath, storage }) }
 }
 
-afterEach(() => {
-  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+afterEach(async () => {
+  for (const directory of directories.splice(0)) await fs.promises.rm(directory, { recursive: true, force: true })
 })
 
 describe('automation folder book', () => {

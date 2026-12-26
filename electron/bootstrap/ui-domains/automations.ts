@@ -1,36 +1,45 @@
 import { dialog, safeStorage } from 'electron'
-import { ownerOfLease, type AutomationNotice } from '../../automations/conversation-port'
+import { ownerOfLease } from '../../automations/conversation-port'
 import { createFolderBook } from '../../automations/folder-book'
 import { createHostedConversations } from '../../automations/hosted-conversations'
 import { createAutomationService } from '../../automations/service'
 import { createAutomationStore } from '../../automations/store'
 import { sharedUnattendedRateLimiter } from '../../automations/unattended-rate-limiter'
-import type { HostedChatPort } from '../../native-chat/internal/types'
+import type { HostedChats } from '../../native-chat/internal/types'
 import type { AutomationDomainService } from '../../ui-bridge/core/automation-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
-/** 公用的那份环境里还没有的几样，见 #2696 之后的补充。 */
-export interface AutomationHostParts {
-  readonly chats: HostedChatPort
-  notify(notice: AutomationNotice): void
-  readLaunchAtLogin(): Promise<boolean | null>
-  writeLaunchAtLogin(enabled: boolean): Promise<void>
+/** 公用的那份环境里还没有的两样。main.ts 给了就用，没给的那一块不出现。 */
+export interface AutomationHostExtras {
+  /** 对话服务的内部入口。每次用时现取，还没建好时给 null。没有它就没有自动任务。 */
+  readonly hostedChats?: () => HostedChats | null
+  /** 开机自动启动。没有它，页面上就没有那一行。 */
+  readonly launchAtLogin?: {
+    /** 这台电脑上设不了时给 null。 */
+    read(): Promise<boolean | null>
+    write(enabled: boolean): Promise<void>
+  }
 }
 
-type AutomationEnvironmentParts = Pick<UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'mainWindow'>
+type AutomationEnvironmentParts = Pick<
+  UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'mainWindow' | 'notifyCustomer'
+> & AutomationHostExtras
+
+/** 刚醒来时网多半还没连上，马上补跑会白白算一次没做成。先联上网的，由 online 那边叫。 */
+const RESUME_GRACE_MS = 30_000
 
 function startTimer(callback: () => void, delayMs: number): () => void {
   const timer = setTimeout(callback, delayMs)
   return () => clearTimeout(timer)
 }
 
-export function createAutomationsRuntime(
-  environment: AutomationEnvironmentParts, parts: AutomationHostParts,
-): UiDomainRuntime<AutomationDomainService> & { wake(): void } {
-  const { runtimeLog } = environment
+export function createAutomationsRuntime(environment: AutomationEnvironmentParts): UiDomainRuntime<AutomationDomainService> | null {
+  const { runtimeLog, hostedChats, launchAtLogin } = environment
+  if (!hostedChats) return null
   const files = { userDataPath: environment.userDataDirectory, storage: safeStorage }
   const folders = createFolderBook(files)
   let disposed = false
+  let cancelResume = () => {}
 
   async function chooseFolder(): Promise<string | null> {
     const window = environment.mainWindow()
@@ -41,17 +50,20 @@ export function createAutomationsRuntime(
 
   const service = createAutomationService({
     store: createAutomationStore(files),
-    conversations: createHostedConversations(parts.chats, folders),
+    conversations: createHostedConversations(() => hostedChats()?.port('automation') ?? null, folders),
     host: {
-      notify: parts.notify,
+      notify: ({ key, title, body }) => void environment.notifyCustomer({ key: `automations:${key}`, title, body }),
       async chooseFolder(lease) {
         const folder = await chooseFolder()
         // 选的时候换了账号，服务那边会丢掉结果；文件夹仍记在当时那个账号名下。
         return folder === null ? null : folders.add(ownerOfLease(lease), folder)
       },
       resolveFolder: (lease, folderId) => folders.resolve(ownerOfLease(lease), folderId),
-      readLaunchAtLogin: parts.readLaunchAtLogin,
-      writeLaunchAtLogin: parts.writeLaunchAtLogin,
+      readLaunchAtLogin: async () => await launchAtLogin?.read() ?? null,
+      async writeLaunchAtLogin(enabled) {
+        if (!launchAtLogin) throw new Error('这里不能设置开机启动')
+        await launchAtLogin.write(enabled)
+      },
     },
     limiter: sharedUnattendedRateLimiter,
     now: () => new Date(),
@@ -81,11 +93,18 @@ export function createAutomationsRuntime(
     },
     transitionSettled: followAccount,
     online: () => service.wake(),
-    wake: () => service.wake(),
-    activeWork: () => [{ label: '自动任务', count: service.countRunning() }],
-    prepareToQuit: () => service.dispose(),
+    resumed() {
+      cancelResume()
+      if (!disposed) cancelResume = startTimer(() => service.wake(), RESUME_GRACE_MS)
+    },
+    activeWork: () => [{ label: '自动任务', count: service.countRunning(), mayCost: true }],
+    prepareToQuit() {
+      cancelResume()
+      return service.dispose()
+    },
     dispose() {
       disposed = true
+      cancelResume()
       void service.dispose()
     },
   }

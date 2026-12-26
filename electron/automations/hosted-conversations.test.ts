@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import type { HostedChatPort } from '../native-chat/internal/types'
 import { failure } from '../native-chat/service-scope'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { AutomationConversationEvent } from './conversation-port'
@@ -12,7 +13,7 @@ const number = '00000000-0000-4000-8000-000000000001'
 function createFixture() {
   const chats = createFakeHostedChatPort({ origin: 'automation', lease: alice })
   const paths = new Map([['shop', '/home/me/店里']])
-  const port = createHostedConversations(chats.port, { pathOf: async (_owner, folderId) => paths.get(folderId) ?? null })
+  const port = createHostedConversations(() => chats.port, { pathOf: async (_owner, folderId) => paths.get(folderId) ?? null })
   const events: AutomationConversationEvent[] = []
   port.subscribe((event) => events.push(event))
   async function open(folderId: string | null = 'shop'): Promise<string> {
@@ -74,7 +75,7 @@ describe('hosted conversations for scheduled tasks', () => {
     const { chats, paths, open, send } = createFixture()
     const conversationId = await open()
     chats.restart()
-    const later = createHostedConversations(chats.port, { pathOf: async (_owner, folderId) => paths.get(folderId) ?? null })
+    const later = createHostedConversations(() => chats.port, { pathOf: async (_owner, folderId) => paths.get(folderId) ?? null })
     const again = { lease: alice, conversationId, clientRequestId: number, text: '继续' }
     expect(await later.send({ ...again, folderId: 'gone' })).toEqual({ outcome: 'not-sent', reason: 'folder-unavailable' })
     expect(await later.send({ ...again, folderId: 'shop' })).toEqual({ outcome: 'accepted' })
@@ -99,6 +100,62 @@ describe('hosted conversations for scheduled tasks', () => {
     expect(await send(await open())).toEqual({ outcome: 'not-sent', reason: 'network' })
     await send(await open())
     chats.turns[0].fail(failure('INSUFFICIENT_BALANCE'))
-    expect(events.at(-1)).toMatchObject({ type: 'failed', reason: 'insufficient-balance' })
+    expect(events.at(-1)).toMatchObject({ type: 'failed', reason: 'insufficient-balance', hasProgress: false, stillOpen: false })
+  })
+
+  it('says how far a turn got and whether its tool may still be writing', async () => {
+    const { chats, port, events, open, send } = createFixture()
+    const conversationId = await open()
+    await send(conversationId)
+    chats.turns[0].text('做到一半')
+    chats.loseTool()
+    await expect(port.stop({ lease: alice, conversationId })).rejects.toThrow('没有确认停下')
+    expect(events.at(-1)).toEqual({ conversationId, type: 'stopped', hasProgress: true, stillOpen: true })
+    await send(await open())
+    chats.turns[1].fail()
+    expect(events.at(-1)).toMatchObject({ type: 'failed', hasProgress: false, stillOpen: true })
+  })
+
+  it('sends nothing before the entrance is there, and listens to the newest one only', async () => {
+    const first = createFakeHostedChatPort({ origin: 'automation', lease: alice })
+    const second = createFakeHostedChatPort({ origin: 'automation', lease: alice })
+    let current: HostedChatPort | null = null
+    const port = createHostedConversations(() => current, { pathOf: async () => null })
+    const events: AutomationConversationEvent[] = []
+    const unsubscribe = port.subscribe((event) => events.push(event))
+    const input = { lease: alice, title: '日报', providerId: 'codex', folderId: null }
+    const message = { lease: alice, conversationId: 'any', folderId: null, clientRequestId: number, text: '做日报' }
+    expect(await port.open(input)).toEqual({ ok: false, reason: 'ai-unavailable' })
+    expect(await port.send(message)).toEqual({ outcome: 'not-sent', reason: 'ai-unavailable' })
+    await expect(port.stop(message)).rejects.toThrow('没有确认停下')
+    for (const chats of [first, second]) {
+      current = chats.port
+      const opened = await port.open(input)
+      if (!opened.ok) throw new Error(opened.reason)
+      await port.send({ ...message, conversationId: opened.conversationId })
+    }
+    events.length = 0
+    first.turns[0].complete('旧的')
+    expect(events).toEqual([])
+    second.turns[0].complete('新的')
+    expect(events).toMatchObject([{ type: 'completed', text: '新的' }])
+    unsubscribe()
+    const opened = await port.open(input)
+    if (!opened.ok) throw new Error(opened.reason)
+    await port.send({ ...message, conversationId: opened.conversationId })
+    second.turns[1].complete('没人听')
+    expect(events).toHaveLength(1)
+  })
+
+  it('finds an answer only when it was given since the app was opened', async () => {
+    const { chats, port, open, send } = createFixture()
+    const conversationId = await open()
+    expect(await port.readNewAnswer({ lease: alice, conversationId })).toBeNull()
+    await send(conversationId)
+    chats.turns[0].complete('做好了')
+    expect(await port.readNewAnswer({ lease: alice, conversationId })).toBe('做好了')
+    expect(await port.readNewAnswer({ lease: bob, conversationId })).toBeNull()
+    chats.port.readLatestAnswer = async () => ({ ok: true, data: { status: 'found', text: '上次的', turnId: null } })
+    expect(await port.readNewAnswer({ lease: alice, conversationId })).toBeNull()
   })
 })

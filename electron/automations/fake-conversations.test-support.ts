@@ -28,6 +28,8 @@ export function createFakeConversations() {
     send: async (_input: AutomationSendInput): Promise<AutomationSendResult> => ({ outcome: 'accepted' }),
     stop: async (_conversationId: string): Promise<void> => undefined,
     decline: async (): Promise<boolean> => true,
+    /** 打开软件以后客户自己发的那一轮答了什么。 */
+    readNewAnswer: async (_conversationId: string): Promise<string | null> => null,
   }
   const port: AutomationConversationPort = {
     listAiOptions: async () => [{ providerId: 'codex', displayName: 'Codex', available: true, unavailableReason: null }],
@@ -46,6 +48,7 @@ export function createFakeConversations() {
       stopped.push(conversationId)
       return behavior.stop(conversationId)
     },
+    readNewAnswer: async ({ lease, conversationId }) => (refused(lease) ? null : behavior.readNewAnswer(conversationId)),
     async decline({ lease, requestId }) {
       if (refused(lease)) return false
       declined.push(requestId)
