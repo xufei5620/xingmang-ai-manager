@@ -1,0 +1,309 @@
+import tls from 'node:tls'
+import type { Duplex } from 'node:stream'
+import { findMailTextParts, imapText, ImapProtocolError, isImapList, parseImapResponse, type ImapValue, type MailTextPart } from './imap-parse'
+import { buildMailTlsOptions } from './providers'
+
+/**
+ * 只读收信，自己写而不引第三方库：能发出去的命令只有下面这几条，没有一条会改动邮箱。
+ * 打开收件箱用 EXAMINE（只读），取内容用 BODY.PEEK（不会标成已读）。
+ */
+export const allowedMailCommands = ['LOGIN', 'ID', 'EXAMINE', 'UID SEARCH', 'UID FETCH', 'LOGOUT'] as const
+
+export type MailConnectionFailure = 'credential' | 'unreachable'
+
+export class MailConnectionError extends Error {
+  readonly failure: MailConnectionFailure
+
+  constructor(failure: MailConnectionFailure) {
+    // 服务器的原话可能带着邮箱地址，不往外带（I13）。
+    super(failure === 'credential' ? '授权码不正确或已失效' : '暂时无法连接邮箱')
+    this.name = 'MailConnectionError'
+    this.failure = failure
+  }
+}
+
+export interface MailHeader {
+  readonly uid: number
+  readonly receivedAt: Date | null
+  readonly header: Buffer
+  readonly parts: readonly MailTextPart[]
+}
+
+export type OpenMailSocket = (host: string) => Duplex
+
+const MAX_LINE_BYTES = 256 * 1024
+const MAX_TEXT_BYTES = 256 * 1024
+// 服务器不理会要求的长度、一直往外灌时的界线。
+const MAX_LITERAL_BYTES = 512 * 1024
+const MAX_SESSION_BYTES = 16 * 1024 * 1024
+const IDLE_TIMEOUT_MS = 20_000
+const FETCH_BATCH = 25
+
+function openTlsSocket(host: string): Duplex {
+  return tls.connect(buildMailTlsOptions(host))
+}
+
+function quote(value: string): string {
+  // 换行会让服务器看到第二条命令。只收可见的英文字符，别的一律不发。
+  if (!/^[\x20-\x7e]*$/.test(value)) throw new MailConnectionError('credential')
+  return `"${value.replace(/["\\]/g, '\\$&')}"`
+}
+
+const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+function parseInternalDate(value: string): Date | null {
+  const match = /^\s*(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$/.exec(value)
+  if (!match) return null
+  const month = monthNames.findIndex((name) => name.toLowerCase() === match[2].toLowerCase())
+  if (month < 0) return null
+  const offset = (Number(match[8]) * 60 + Number(match[9])) * (match[7] === '-' ? -1 : 1)
+  return new Date(Date.UTC(Number(match[3]), month, Number(match[1]), Number(match[4]), Number(match[5]), Number(match[6])) - offset * 60_000)
+}
+
+interface Response {
+  readonly text: string
+  readonly segments: readonly (string | Buffer)[]
+}
+
+/** 把收到的字节切成一条条响应。声明的长度不可信，超过上限就当场断开。 */
+class ResponseReader {
+  private chunks: Buffer = Buffer.alloc(0)
+  private received = 0
+  private segments: (string | Buffer)[] = []
+  private literalBytes: number | null = null
+
+  push(chunk: Buffer): Response[] {
+    this.received += chunk.length
+    if (this.received > MAX_SESSION_BYTES) throw new ImapProtocolError()
+    this.chunks = this.chunks.length === 0 ? chunk : Buffer.concat([this.chunks, chunk])
+    const complete: Response[] = []
+    for (;;) {
+      if (this.literalBytes !== null) {
+        if (this.chunks.length < this.literalBytes) return complete
+        this.segments.push(Buffer.from(this.chunks.subarray(0, this.literalBytes)))
+        this.chunks = this.chunks.subarray(this.literalBytes)
+        this.literalBytes = null
+      }
+      const end = this.chunks.indexOf('\r\n')
+      if (end < 0) {
+        if (this.chunks.length > MAX_LINE_BYTES) throw new ImapProtocolError()
+        return complete
+      }
+      const line = this.chunks.toString('latin1', 0, end)
+      if (line.length > MAX_LINE_BYTES || this.segments.length > 2_000) throw new ImapProtocolError()
+      this.chunks = this.chunks.subarray(end + 2)
+      const literal = /\{(\d{1,10})\+?\}$/.exec(line)
+      if (literal) {
+        const size = Number(literal[1])
+        if (size > MAX_LITERAL_BYTES) throw new ImapProtocolError()
+        this.segments.push(line.slice(0, literal.index))
+        this.literalBytes = size
+        continue
+      }
+      this.segments.push(line)
+      complete.push({ text: this.segments.filter((segment) => typeof segment === 'string').join(''), segments: this.segments })
+      this.segments = []
+    }
+  }
+}
+
+export interface OpenMailSessionOptions {
+  readonly host: string
+  readonly loginNames: readonly string[]
+  readonly credential: string
+  readonly needsClientId: boolean
+  /** 总时限和“换账号、断开邮箱”都从这里来。 */
+  readonly signal: AbortSignal
+  readonly openSocket?: OpenMailSocket
+}
+
+export interface ReadOnlyMailSession {
+  /** 收件箱重建过它就变，跟 UID 合起来才认得准是哪一封。 */
+  readonly uidValidity: string
+  searchSince(date: Date): Promise<readonly number[]>
+  fetchDates(uids: readonly number[]): Promise<ReadonlyMap<number, Date>>
+  fetchHeaders(uids: readonly number[]): Promise<readonly MailHeader[]>
+  fetchSenders(uids: readonly number[]): Promise<readonly Buffer[]>
+  fetchText(uid: number, part: MailTextPart): Promise<{ readonly bytes: Buffer; readonly truncated: boolean }>
+  close(): void
+}
+
+export async function openMailSession(options: OpenMailSessionOptions): Promise<ReadOnlyMailSession> {
+  const { host, loginNames, credential, needsClientId, signal } = options
+  if (signal.aborted) throw new MailConnectionError('unreachable')
+  const socket = (options.openSocket ?? openTlsSocket)(host)
+  const reader = new ResponseReader()
+  let sequence = 0
+  let closed = false
+  let idleTimer: NodeJS.Timeout | undefined
+  let waiting: { readonly tag: string | null; readonly untagged: Response[]; readonly resolve: (value: { response: Response; untagged: Response[] }) => void; readonly reject: (error: Error) => void } | null = null
+
+  function close(): void {
+    if (closed) return
+    closed = true
+    clearTimeout(idleTimer)
+    signal.removeEventListener('abort', close)
+    socket.destroy()
+    waiting?.reject(new MailConnectionError('unreachable'))
+    waiting = null
+  }
+
+  function resetIdleTimer(): void {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(close, IDLE_TIMEOUT_MS)
+    idleTimer.unref()
+  }
+
+  socket.on('error', close)
+  socket.on('close', close)
+  socket.on('end', close)
+  signal.addEventListener('abort', close, { once: true })
+  socket.on('data', (chunk: Buffer) => {
+    if (closed) return
+    resetIdleTimer()
+    let responses: Response[]
+    try {
+      responses = reader.push(chunk)
+    } catch {
+      close()
+      return
+    }
+    for (const response of responses) {
+      if (!waiting) continue
+      if (response.text.startsWith('+')) continue
+      if (waiting.tag === null || response.text.startsWith(`${waiting.tag} `)) {
+        const { resolve, untagged } = waiting
+        waiting = null
+        clearTimeout(idleTimer)
+        resolve({ response, untagged })
+      } else if (response.text.startsWith('* ')) {
+        waiting.untagged.push(response)
+      }
+    }
+  })
+
+  function wait(tag: string | null): Promise<{ response: Response; untagged: Response[] }> {
+    if (closed) return Promise.reject(new MailConnectionError('unreachable'))
+    resetIdleTimer()
+    return new Promise((resolve, reject) => { waiting = { tag, untagged: [], resolve, reject } })
+  }
+
+  async function run(command: typeof allowedMailCommands[number], parameters: string): Promise<{ ok: boolean; text: string; untagged: Response[] }> {
+    sequence += 1
+    const tag = `X${sequence}`
+    const line = `${tag} ${command}${parameters ? ` ${parameters}` : ''}`
+    if (/[\r\n]/.test(line)) throw new ImapProtocolError()
+    const answer = wait(tag)
+    socket.write(`${line}\r\n`, 'latin1')
+    const { response, untagged } = await answer
+    const text = response.text.slice(tag.length + 1)
+    return { ok: /^OK\b/i.test(text), text, untagged }
+  }
+
+  async function runOrFail(command: typeof allowedMailCommands[number], parameters: string): Promise<Response[]> {
+    const { ok, untagged } = await run(command, parameters)
+    if (!ok) throw new MailConnectionError('unreachable')
+    return untagged
+  }
+
+  async function login(): Promise<void> {
+    for (const [index, name] of loginNames.entries()) {
+      const { ok, text } = await run('LOGIN', `${quote(name)} ${quote(credential)}`)
+      if (ok) return
+      // 服务器忙、连得太多，跟授权码错是两回事：说成授权码错，客户会白白重新生成一个。
+      if (!/^NO\b/i.test(text) || /\[(UNAVAILABLE|INUSE|LIMIT|SERVERBUG)\]/i.test(text)) throw new MailConnectionError('unreachable')
+      if (index === loginNames.length - 1) throw new MailConnectionError('credential')
+    }
+  }
+
+  function uidSet(uids: readonly number[]): string {
+    if (uids.length === 0 || uids.some((uid) => !Number.isSafeInteger(uid) || uid <= 0)) throw new ImapProtocolError()
+    return uids.join(',')
+  }
+
+  /** 只收问过的那几封，别的当没看见。 */
+  async function fetchItems(uids: readonly number[], items: string): Promise<ReadonlyMap<number, ReadonlyMap<string, ImapValue>>> {
+    const wanted = new Set(uids)
+    const found = new Map<number, ReadonlyMap<string, ImapValue>>()
+    for (const { segments } of await runOrFail('UID FETCH', `${uidSet(uids)} (${items})`)) {
+      const values = parseImapResponse(segments)
+      const list = values[3]
+      if (imapText(values[2]).toUpperCase() !== 'FETCH' || !isImapList(list)) continue
+      const fields = new Map<string, ImapValue>()
+      for (let index = 0; index + 1 < list.length; index += 2) {
+        const name = imapText(list[index]).toUpperCase()
+        fields.set(name.startsWith('BODY[') ? 'BODY[]' : name, list[index + 1])
+      }
+      const uid = Number(imapText(fields.get('UID')))
+      if (wanted.has(uid) && !found.has(uid)) found.set(uid, fields)
+    }
+    return found
+  }
+
+  async function fetchBatches<T>(uids: readonly number[], size: number, items: string, read: (uid: number, fields: ReadonlyMap<string, ImapValue>) => T): Promise<T[]> {
+    const results: T[] = []
+    for (let start = 0; start < uids.length; start += size) {
+      const batch = uids.slice(start, start + size)
+      const found = await fetchItems(batch, items)
+      for (const uid of batch) {
+        const fields = found.get(uid)
+        if (fields) results.push(read(uid, fields))
+      }
+    }
+    return results
+  }
+
+  function toBuffer(value: ImapValue | undefined): Buffer {
+    return Buffer.isBuffer(value) ? value : Buffer.from(typeof value === 'string' ? value : '', 'latin1')
+  }
+
+  try {
+    const greeting = await wait(null)
+    if (!/^\* OK\b/i.test(greeting.response.text)) throw new MailConnectionError('unreachable')
+    await login()
+    if (needsClientId) await run('ID', '("name" "Xingmang" "version" "1.0" "vendor" "Xingmang")')
+    const { ok, untagged } = await run('EXAMINE', 'INBOX')
+    const uidValidity = untagged.map(({ text }) => /\[UIDVALIDITY (\d{1,10})\]/i.exec(text)?.[1]).find((value) => value !== undefined)
+    if (!ok || uidValidity === undefined) throw new MailConnectionError('unreachable')
+
+    return {
+      uidValidity,
+      async searchSince(date) {
+        const day = `${date.getUTCDate()}-${monthNames[date.getUTCMonth()]}-${date.getUTCFullYear()}`
+        const uids = new Set<number>()
+        for (const { text } of await runOrFail('UID SEARCH', `SINCE ${day}`)) {
+          const numbers = /^\* SEARCH((?: \d{1,10})*)\s*$/i.exec(text)?.[1].trim()
+          for (const value of numbers ? numbers.split(' ') : []) uids.add(Number(value))
+        }
+        return [...uids].filter((uid) => uid > 0).sort((left, right) => right - left).slice(0, 2_000)
+      },
+      async fetchDates(uids) {
+        const dates = await fetchBatches(uids, 200, 'UID INTERNALDATE', (uid, fields) => [uid, parseInternalDate(imapText(fields.get('INTERNALDATE')))] as const)
+        return new Map(dates.flatMap(([uid, date]) => date ? [[uid, date] as const] : []))
+      },
+      fetchHeaders(uids) {
+        return fetchBatches(uids, FETCH_BATCH, 'UID INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.16384>', (uid, fields) => ({
+          uid,
+          receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))),
+          header: toBuffer(fields.get('BODY[]')),
+          parts: findMailTextParts(fields.get('BODYSTRUCTURE')),
+        }))
+      },
+      fetchSenders(uids) {
+        return fetchBatches(uids, 100, 'UID BODY.PEEK[HEADER.FIELDS (FROM)]<0.2048>', (_uid, fields) => toBuffer(fields.get('BODY[]')))
+      },
+      async fetchText(uid, part) {
+        if (!/^\d{1,3}(\.\d{1,3}){0,40}$/.test(part.section)) throw new ImapProtocolError()
+        const [bytes = Buffer.alloc(0)] = await fetchBatches([uid], 1, `UID BODY.PEEK[${part.section}]<0.${MAX_TEXT_BYTES}>`, (_uid, fields) => toBuffer(fields.get('BODY[]')))
+        return { bytes: bytes.subarray(0, MAX_TEXT_BYTES), truncated: part.size > MAX_TEXT_BYTES || bytes.length >= MAX_TEXT_BYTES }
+      },
+      close() {
+        if (!closed) socket.write('X0 LOGOUT\r\n')
+        close()
+      },
+    }
+  } catch (error) {
+    close()
+    throw error instanceof MailConnectionError ? error : new MailConnectionError('unreachable')
+  }
+}
