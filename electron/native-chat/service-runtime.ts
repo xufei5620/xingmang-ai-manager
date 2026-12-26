@@ -9,14 +9,14 @@ import { resolveCliCommand } from '../tool-installation'
 import { nativeCliSingleLinkMessage } from '../trusted-native-cli'
 import type { WindowsCliExecutionMode } from '../windows-elevation'
 import type { NativeChatAttachmentResolver } from './attachments'
-import { createClaudeNativeChatAdapter } from './claude'
+import { createClaudeNativeChatAdapter, type ClaudeToolKnowledge, type ClaudeToolMemory } from './claude'
 import { createCodexNativeChatAdapter } from './codex'
 import { createDeepSeekNativeChatAdapter, type DeepSeekModelDefinition } from './deepseek'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatRuntimeFactory } from './service-model'
 import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
 import type { NativeChatAccountModels } from './service-runtime-groups'
-import { NativeChatAdapterError, type NativeChatProviderAdapter } from './types'
+import { NativeChatAdapterError, type NativeChatProviderAdapter, type NativeChatTiming } from './types'
 
 export { createNativeChatAccountModels } from './service-runtime-groups'
 
@@ -38,6 +38,8 @@ export interface NativeChatRuntimeDependencies extends NativeChatAccountModels {
     lease: UiAccountLease, conversationId: string, attachment: Parameters<NativeChatAttachmentResolver>[0],
   ) => ReturnType<NativeChatAttachmentResolver>
   fetchImpl?: typeof fetch
+  claudeTools?: ClaudeToolMemory<ClaudeToolKnowledge>
+  onTiming?: (timing: NativeChatTiming) => void
 }
 
 interface Turn {
@@ -233,7 +235,8 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         case 'claude':
           return createClaudeNativeChatAdapter({
             windowsExecutionMode: deps.windowsExecutionMode, resolveAttachment, fetchImpl: guardedFetch(),
-            resolveCommand: resolveTool,
+            resolveCommand: resolveTool, toolMemory: deps.claudeTools,
+            onTiming: (step, milliseconds) => deps.onTiming?.({ providerId, step, milliseconds }),
             resolveCredentials: async () => {
               const { baseUrl, apiKey } = authorized()
               return { baseUrl, apiKey }

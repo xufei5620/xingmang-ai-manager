@@ -46,6 +46,8 @@ export interface NativeChatCatalogDeps {
   readOptions(lease: UiAccountLease, provider: ServiceProviderId, folder?: string): Promise<NativeChatResult<NativeChatProviderOptions>>
   listAccountModels(lease: UiAccountLease, provider: ServiceProviderId): Promise<readonly string[]>
   attachments?: Pick<NativeChatAttachments, 'limits' | 'warnings'>
+  /** Also drops what is kept about the tools below this level. */
+  forgetTool?(providerId?: ServiceProviderId): void
 }
 
 type CatalogResult<T> = Promise<UiResult<T, ChatErrorCode>>
@@ -189,6 +191,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     for (const [key, entry] of known) {
       if (!id || entry.id === id) known.delete(key)
     }
+    deps.forgetTool?.(id)
   }
 
   function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {

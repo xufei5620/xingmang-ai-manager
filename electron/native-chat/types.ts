@@ -226,6 +226,19 @@ export interface NativeChatModelOption {
   readonly defaultReasoningEffort?: string | null
 }
 
+/**
+ * One stretch of the wait between pressing send and the first word. `find` to
+ * `launch` are of the tool itself; `prepare` and `open` contain them.
+ */
+export type NativeChatTimingStep = 'find' | 'version' | 'models' | 'launch' | 'prepare' | 'open' | 'first-output'
+
+/** For the log. Never add anything that comes from the customer, the project or the site. */
+export interface NativeChatTiming {
+  readonly providerId: string
+  readonly step: NativeChatTimingStep
+  readonly milliseconds: number
+}
+
 export interface NativeChatReadOptionsInput {
   readonly projectFolder?: string
   readonly modelId?: string | null
