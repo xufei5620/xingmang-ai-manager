@@ -175,7 +175,9 @@ function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<Cha
       hasProgress: marked.hasProgress ?? findLast(messages, ({ hasProgress }) => hasProgress !== undefined)?.hasProgress ?? true,
     }
   }
-  const answered = messages.some(({ role, status }) => role === 'assistant' && status === 'completed')
+  // 中间说完的一句不算做完：说完以后又去干活、停在半路的，仍要写已停止、给继续。
+  const last = messages.at(-1)
+  const answered = last?.role === 'assistant' && last.status === 'completed'
   if (!fallback?.lastStopReason || answered) return undefined
   return { byCustomer: fallback.lastStopReason === 'user-stopped', reason: fallback.lastStopReason, hasProgress: fallback.lastStopHasProgress ?? true }
 }

@@ -210,14 +210,16 @@ const skeletonRows = 6
 
 export function HistoryPage({ state, loadingMore = false, actions, now = () => new Date() }: HistoryPageProps) {
   const [filter, setFilter] = useState<HistoryFilter>('all')
-  const [providerId, setProviderId] = useState<string>()
+  const [chosenProviderId, setProviderId] = useState<string>()
   const [text, setText] = useState('')
   const [renamingId, setRenamingId] = useState<string>()
   const end = useRef<HTMLDivElement>(null)
   const searchId = useId()
   const entries = state.status === 'ready' ? state.entries : undefined
-  const shown = useMemo(() => entries && selectEntries(entries, { filter, providerId, text }), [entries, filter, providerId, text])
   const providers = useMemo(() => [...new Map((entries ?? []).map(({ provider }) => [provider.id, provider])).values()], [entries])
+  // 选中的那家最后一条删掉以后，菜单里已经没有它，筛选也跟着回到全部，不然列表空着又没法取消。
+  const providerId = providers.some(({ id }) => id === chosenProviderId) ? chosenProviderId : undefined
+  const shown = useMemo(() => entries && selectEntries(entries, { filter, providerId, text }), [entries, filter, providerId, text])
   const hasMore = state.status === 'ready' && Boolean(state.hasMore)
   useLoadMore(end, hasMore && !loadingMore, actions.onLoadMore)
   const current = now()
