@@ -1,0 +1,103 @@
+import { describe, expect, it } from 'vitest'
+import { collectFrequentSenders, collectMailbox, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
+import type { MailRuleSettings } from './mail-rules'
+import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
+
+const mailbox: MailboxAccess = { mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'code-123456' }
+const now = new Date('2026-12-26T08:00:00Z')
+const since = new Date('2026-12-25T08:00:00Z')
+const rules: MailRuleSettings = { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: ['离婚'], isSenderBlocked: (address) => address === 'blocked@a.test' }
+
+function mail(uid: number, minutesAgo: number, text = '请提供报价。', extra: Partial<FakeMail> = {}): FakeMail {
+  return { uid, receivedAt: new Date(now.getTime() - minutesAgo * 60_000), from: '陈越 <chen@example.test>', subject: '茶杯', text, ...extra }
+}
+
+async function collect(mails: FakeMail[], isKnown: (mailId: string) => boolean = () => false) {
+  const server = createFakeMailbox({ mails, credential: 'code-123456' })
+  const received: ReceivedMail[] = []
+  const result = await collectMailbox({ mailbox, since, isKnown, onMail: (item) => received.push(item), signal: new AbortController().signal, openSocket: server.openSocket, budget: createRunBudget() })
+  return { ...result, received, server }
+}
+
+describe('collectMailbox', () => {
+  it('reads the last 24 hours, newest first, and never touches the mailbox', async () => {
+    const { received, skipped, server } = await collect([mail(1, 24 * 60 + 1), mail(2, 24 * 60 - 1), mail(3, 5)])
+    expect(received.map(({ mailId }) => mailId)).toEqual([createMailId('mailbox-1', '7', 3), createMailId('mailbox-1', '7', 2)])
+    expect(received[0]).toMatchObject({ sender: { name: '陈越', address: 'chen@example.test' }, subject: '茶杯', fullText: '请提供报价。', truncated: false, linkCount: 0 })
+    expect(skipped).toBe(0)
+    expect(server.forbidden).toEqual([])
+    expect(server.hosts).toEqual(['imap.qq.com'])
+  })
+
+  it('does not download mail it already has', async () => {
+    const known = createMailId('mailbox-1', '7', 3)
+    const { received, knownIds, server } = await collect([mail(2, 60), mail(3, 5)], (mailId) => mailId === known)
+    expect(knownIds).toEqual([known])
+    expect(received).toHaveLength(1)
+    expect(server.commands.filter((line) => line.includes('BODY.PEEK') && line.includes(' 3 '))).toEqual([])
+  })
+
+  it('takes the newest 50 and counts the rest', async () => {
+    const { received, skipped } = await collect(Array.from({ length: 60 }, (_value, index) => mail(index + 1, 60 - index)))
+    expect(received).toHaveLength(MAX_NEW_MAILS)
+    expect(skipped).toBe(10)
+    expect(received[0]!.mailId).toBe(createMailId('mailbox-1', '7', 60))
+  })
+
+  it('uses the page when the plain text is empty and masks every link', async () => {
+    const { received } = await collect([mail(1, 5, '', { subject: '看 https://a.test/x', html: `<p>打开<a href="https://phish.test/login">这里</a>${'。'.repeat(40)}</p><img src="https://track.bad/1.gif">` })])
+    expect(received[0]!.subject).toBe('看 [链接：a.test]')
+    expect(received[0]!.fullText).toContain('这里[链接：phish.test]')
+    expect(received[0]!.linkCount).toBe(2)
+  })
+
+  it('refuses an address that does not belong to the provider', async () => {
+    const server = createFakeMailbox({ mails: [], credential: 'x' })
+    expect(() => openMailbox({ ...mailbox, address: 'lin@evil.test' }, { signal: new AbortController().signal, openSocket: server.openSocket })).toThrow()
+    expect(server.hosts).toEqual([])
+  })
+})
+
+describe('resolveWindowStart', () => {
+  it('closes a small gap but does not go back days', () => {
+    expect(resolveWindowStart(now, null)).toEqual(since)
+    expect(resolveWindowStart(now, '2026-12-25T07:50:00Z')).toEqual(new Date('2026-12-25T07:50:00Z'))
+    expect(resolveWindowStart(now, '2026-12-20T07:50:00Z')).toEqual(since)
+    expect(resolveWindowStart(now, '2026-12-26T07:50:00Z')).toEqual(since)
+  })
+})
+
+describe('screenMail', () => {
+  const received: ReceivedMail = { mailId: 'a'.repeat(32), sender: { name: '陈越', address: 'chen@example.test' }, receivedAt: now, subject: '茶杯', fullText: '请提供报价。', truncated: false, linkCount: 0 }
+  const screen = (change: Partial<ReceivedMail>) => screenMail(mailbox, { ...received, ...change }, rules, (address) => address === 'boss@a.test')
+
+  it('checks the whole text before cutting it', () => {
+    const padding = '正文。'.repeat(2_000)
+    expect(screen({ fullText: `${padding}本期账单已出` })).toEqual({ mailId: received.mailId, mailboxId: 'mailbox-1', reason: 'bank' })
+    expect(screen({ fullText: `${padding}离婚` })).toMatchObject({ reason: 'custom' })
+    const kept = screen({ fullText: padding })
+    expect(kept).toMatchObject({ state: 'waiting', truncated: true })
+    expect('text' in kept && kept.text.length).toBeLessThanOrEqual(4_000)
+  })
+
+  it('keeps nothing but the reason of a blocked mail', () => {
+    expect(Object.keys(screen({ subject: '您的验证码', fullText: '839201' }))).toEqual(['mailId', 'mailboxId', 'reason'])
+    expect(screen({ sender: { name: 'x', address: 'blocked@a.test' } })).toMatchObject({ reason: 'custom' })
+  })
+
+  it('marks foreign mail, important people and fake official senders', () => {
+    expect(screen({ subject: 'Photos', fullText: 'Could you please let us know by January 5 whether we may print them?' })).toMatchObject({ foreignLanguage: '英文' })
+    expect(screen({ sender: { name: '老板', address: 'boss@a.test' } })).toMatchObject({ important: true })
+    expect(screen({ sender: { name: 'QQ邮箱安全中心', address: 'a@b.test' } })).toMatchObject({ impersonation: expect.stringContaining('QQ 邮箱') as string })
+  })
+})
+
+describe('collectFrequentSenders', () => {
+  it('counts who writes most', async () => {
+    const server = createFakeMailbox({ credential: 'code-123456', mails: [mail(1, 5), mail(2, 6), mail(3, 7, 'x', { from: 'Mia <mia@mag.test>' })] })
+    const session = await openMailbox(mailbox, { signal: new AbortController().signal, openSocket: server.openSocket })
+    expect(await collectFrequentSenders(session, now)).toEqual([{ address: 'chen@example.test', name: '陈越', count: 2 }, { address: 'mia@mag.test', name: 'Mia', count: 1 }])
+    session.close()
+    expect(server.commands.some((line) => /SUBJECT|BODY\.PEEK\[\d/.test(line))).toBe(false)
+  })
+})

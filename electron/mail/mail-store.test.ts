@@ -1,0 +1,158 @@
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { SafeStorageLike } from '../account-session-store'
+import { defaultMailProfile, parseMailProfile, parseMailReminders, parseMailReport, type StoredMail, type StoredProfile, type StoredReport } from './mail-records'
+import { createMailStore, MailStoreError } from './mail-store'
+
+/** 换一把钥匙就解不开，明文也不会出现在文件里。 */
+function fakeStorage(key = 7, available = true): SafeStorageLike {
+  const turn = (bytes: Buffer) => Buffer.from(bytes.map((byte) => byte ^ key))
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: (text) => turn(Buffer.from(`ok${text}`)),
+    decryptString(bytes) {
+      const text = turn(bytes).toString()
+      if (!text.startsWith('ok')) throw new Error('cannot decrypt')
+      return text.slice(2)
+    },
+  }
+}
+
+const owner = { realmId: 'xm-account', userId: '42' } as const
+const mail: StoredMail = {
+  mailId: 'a'.repeat(32), mailboxId: 'mailbox-1', providerId: 'qq', senderName: '陈越', senderAddress: 'chen@example.test', receivedAt: '2026-12-26T03:00:00.000Z', subject: '茶杯报价', text: '请在周五前报价', truncated: false, linkCount: 0,
+  matched: ['bank'], checkedKeywords: ['离婚'], foreignLanguage: null, impersonation: null, state: 'done',
+  conclusion: { bucket: 'reply', summary: '需报价', quote: '请在周五前报价', deadline: { text: '周五前', date: '2027-01-01' }, replies: [{ optionId: 'r1', label: '报价' }], scam: null },
+  done: false, bucketOverride: null, important: false,
+  drafts: [{ key: 'option:r1', source: { optionId: 'r1' }, parts: [{ kind: 'text', text: '您好' }, { kind: 'blank', blankId: 'b1', blank: 'price', label: '价格' }], chineseMeaning: null }],
+  translation: { subject: '标题', paragraphs: [{ text: '段', translated: true }], numbersMismatch: false }, pendingRequests: ['translate'],
+}
+const report: StoredReport = { reportId: 'report-0001', date: '2026-12-26', createdAt: '2026-12-26T08:00:00.000Z', status: 'ready', mails: [mail], filtered: [{ mailId: 'b'.repeat(32), mailboxId: 'mailbox-1', reason: 'verification' }], skipped: { 'mailbox-1': 3 }, failedMailboxIds: [], lateGeneratedAt: null, aiFamily: 'deepseek' }
+const profile: StoredProfile = {
+  ...defaultMailProfile, enabled: true, after: '2026-12-26 08:00', before: '2026-12-27 08:00', blockedSenders: [{ address: 'x@a.test', name: 'X' }], consent: { acceptedAt: '2026-12-26T08:00:00.000Z', aiFamily: 'gpt' },
+  mailboxes: [{ mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'secretcode', health: 'ok', receivedUntil: '2026-12-26T08:00:00.000Z', senders: [{ address: 'chen@example.test', name: '陈越', count: 2 }] }],
+}
+const reminder = { mailId: mail.mailId, mailboxId: 'mailbox-1', dueDate: '2027-01-01', summary: '需报价' }
+
+let directory = ''
+let current = true
+
+function open(options: Partial<Parameters<typeof createMailStore>[0]> = {}) {
+  return createMailStore({ userDataDirectory: directory, storage: fakeStorage(), owner, isCurrent: () => current, ...options })
+}
+
+async function listFiles(): Promise<string[]> {
+  return (await readdir(directory, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name))
+}
+
+beforeEach(async () => {
+  current = true
+  directory = await mkdtemp(path.join(os.tmpdir(), 'xingmang-mail-store-'))
+})
+afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
+
+describe('mail store', () => {
+  it('gives back exactly what was saved', async () => {
+    const store = open()
+    expect(await store.load()).toEqual({ profile: null, reports: [], reminders: [] })
+    await store.saveProfile(profile)
+    await store.saveReport(report)
+    await store.saveReminders([reminder])
+    expect(await open().load()).toEqual({ profile, reports: [report], reminders: [reminder] })
+    await store.saveReminders([])
+    await store.removeReport(report.reportId)
+    expect(await open().load()).toEqual({ profile, reports: [], reminders: [] })
+  })
+
+  it('leaves nothing readable on the disk', async () => {
+    const store = open()
+    await store.saveProfile(profile)
+    await store.saveReport(report)
+    await store.saveReminders([reminder])
+    const files = await listFiles()
+    expect(files).toHaveLength(3)
+    for (const file of files) {
+      const content = await readFile(file, 'utf8')
+      for (const secret of ['secretcode', 'lin@qq.com', 'chen@example.test', '陈越', '茶杯', '需报价', 'mailbox-1']) {
+        expect(content).not.toContain(secret)
+        expect(Buffer.from(content, 'base64').toString()).not.toContain(secret)
+        expect(file).not.toContain(secret)
+      }
+    }
+  })
+
+  it('writes nothing at all when the system cannot encrypt', async () => {
+    for (const storage of [fakeStorage(7, false), { ...fakeStorage(), getSelectedStorageBackend: () => 'basic_text' }]) {
+      const store = open({ storage })
+      expect(store.sessionOnly).toBe(true)
+      await store.saveProfile(profile)
+      await store.saveReport(report)
+      await store.saveReminders([reminder])
+      expect(await store.load()).toEqual({ profile: null, reports: [], reminders: [] })
+    }
+    expect(await listFiles()).toEqual([])
+  })
+
+  it('keeps accounts apart, even when a folder was copied over', async () => {
+    await open().saveReport(report)
+    const other = { realmId: 'xm-account', userId: '43' } as const
+    expect((await open({ owner: other }).load()).reports).toEqual([])
+    await open({ owner: other }).saveReport({ ...report, reportId: 'report-0002' })
+    const files = await listFiles()
+    const [mine, theirs] = [files.find((file) => file.includes('user-42'))!, files.find((file) => file.includes('user-43'))!]
+    await writeFile(theirs, await readFile(mine))
+    expect((await open({ owner: other }).load()).reports).toEqual([])
+    expect(() => open({ owner: { realmId: 'xm-account', userId: '../42' } })).toThrow()
+  })
+
+  it('refuses to write once the account is gone', async () => {
+    const store = open()
+    await store.saveReport(report)
+    current = false
+    await expect(store.saveProfile(profile)).rejects.toBeInstanceOf(MailStoreError)
+    expect(await listFiles()).toHaveLength(1)
+  })
+
+  it('treats what it cannot decrypt as missing and clears it only after a while', async () => {
+    await open().saveReport(report)
+    const locked = open({ storage: fakeStorage(9) })
+    expect(await locked.load()).toEqual({ profile: null, reports: [], reminders: [] })
+    const [file] = await listFiles()
+    expect(file).toBeDefined()
+    const old = new Date(Date.now() - 9 * 86_400_000)
+    await utimes(file!, old, old)
+    await locked.load()
+    expect(await listFiles()).toEqual([])
+  })
+
+  it('refuses report names that could leave the folder', async () => {
+    expect(() => open().removeReport('../../profile')).toThrow(MailStoreError)
+    await expect(async () => open().saveReport({ ...report, reportId: '..' })).rejects.toBeInstanceOf(MailStoreError)
+  })
+
+  it('says so instead of saving something it could not read back', async () => {
+    await expect(open().saveReport({ ...report, date: 'soon' })).rejects.toBeInstanceOf(MailStoreError)
+    expect(await listFiles()).toEqual([])
+  })
+})
+
+describe('record parsing', () => {
+  it('protects a category that is missing from an old file', () => {
+    expect(parseMailProfile({ ...profile, filtered: { bank: false } })!.filtered).toEqual({ bank: false, medical: true, payroll: true })
+    expect(parseMailProfile({ ...profile, filtered: undefined })!.filtered).toEqual({ bank: true, medical: true, payroll: true })
+  })
+
+  it('never throws, whatever is in the file', () => {
+    fc.assert(fc.property(fc.anything(), (value) => {
+      parseMailProfile(value)
+      parseMailReport(value)
+      parseMailReminders(value)
+    }))
+    const keys = Object.keys(report) as (keyof StoredReport)[]
+    fc.assert(fc.property(fc.constantFrom(...keys), fc.anything(), (key, value) => { parseMailReport({ ...report, [key]: value }) }))
+    fc.assert(fc.property(fc.constantFrom(...Object.keys(mail)), fc.jsonValue(), (key, value) => { parseMailReport({ ...report, mails: [{ ...mail, [key]: value }] }) }))
+  })
+})

@@ -1,0 +1,831 @@
+import { describe, expect, it } from 'vitest'
+import { createFakeMailbox } from './mailbox-server.test-support'
+import {
+  addressOf, answerNormally, codeOf, createFakeDisk, createMailBench, credential, digestAnswer, leaseA, leaseB, mailFrom, nextRequestId, unwrap, type MailBench, type MailBenchOptions,
+} from './mail-service.test-support'
+
+const HOUR = 3_600_000
+const DAY = 24 * HOUR
+
+/** 连好 QQ 邮箱，里面有 `count` 封一小时前的信。 */
+async function createConnected(count = 2, options: MailBenchOptions = {}): Promise<MailBench> {
+  const bench = await createMailBench(options)
+  bench.servers.qq.options.mails = Array.from({ length: count }, (_value, index) => mailFrom(index + 1, new Date(bench.clock.getTime() - HOUR - index * 60_000)))
+  await bench.connect()
+  return bench
+}
+
+function arrive(bench: MailBench, uid: number, change: Parameters<typeof mailFrom>[2] = {}, minutesAgo = 1): void {
+  bench.servers.qq.options.mails.push(mailFrom(uid, new Date(bench.clock.getTime() - minutesAgo * 60_000), change))
+}
+
+async function mailOf(bench: MailBench, subject: string) {
+  const report = await bench.latest()
+  const mail = report.items.find((item) => item.subject === subject)
+  if (!mail) throw new Error(`no mail ${subject}`)
+  return { report, mail, ref: { reportId: report.reportId, mailId: mail.mailId } }
+}
+
+async function allow(bench: MailBench, change: { filtered?: { bank?: boolean }; blockedKeywords?: string[] }): Promise<void> {
+  const { settings } = unwrap(await bench.service.getState())
+  unwrap(await bench.service.updateSettings({ expectedRevision: settings.revision, ...change, allowConfirmed: ['bank'] }))
+}
+
+/** 硬盘上所有的字。 */
+function diskText(bench: MailBench): string {
+  return [...bench.disk.files.values()].join('\n')
+}
+
+describe('connecting a mailbox', () => {
+  it('checks the password with the real server and never gives it back', async () => {
+    const bench = await createMailBench()
+    const summary = unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: ' Lin@QQ.com ', credential }))
+    expect(summary).toEqual({ mailboxId: summary.mailboxId, providerId: 'qq', maskedAddress: 'l***n@qq.com', health: 'ok' })
+    await bench.settle()
+    const answers = JSON.stringify([summary, await bench.service.getState(), bench.events])
+    expect(answers).not.toContain(credential)
+    expect(answers).not.toContain('lin@qq.com')
+    expect(bench.servers.qq.forbidden).toEqual([])
+  })
+
+  it('explains what is wrong with what was typed', async () => {
+    const bench = await createMailBench()
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@evil.test', credential }))).toBe('INVALID_INPUT')
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'abc' }))).toBe('INVALID_INPUT')
+    expect(bench.servers.qq.hosts).toEqual([])
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'wrongwrongwrong1' }))).toBe('CREDENTIAL_REJECTED')
+    bench.servers.netease.options.greeting = '* BYE'
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'netease', address: 'lin@163.com', credential }))).toBe('MAILBOX_UNREACHABLE')
+    expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
+    expect(bench.disk.files.size).toBe(0)
+  })
+
+  it('keeps one mailbox per provider and reconnects only the same address', async () => {
+    const bench = await createConnected()
+    const [{ mailboxId } = { mailboxId: '' }] = unwrap(await bench.service.getState()).mailboxes
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'other@qq.com', credential }))).toBe('MAILBOX_ALREADY_CONNECTED')
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'other@qq.com', credential, mailboxId }))).toBe('INVALID_INPUT')
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'netease', address: 'lin@163.com', credential, mailboxId }))).toBe('MAILBOX_NOT_FOUND')
+    expect(unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential, mailboxId })).mailboxId).toBe(mailboxId)
+  })
+
+  it('does not connect twice when clicked twice', async () => {
+    const bench = await createMailBench()
+    const input = { providerId: 'qq', address: 'lin@qq.com', credential } as const
+    const results = await Promise.all([bench.service.connectMailbox(input), bench.service.connectMailbox(input)])
+    expect(results.map(codeOf).sort()).toEqual(['RUN_IN_PROGRESS', 'ok'])
+    expect(unwrap(await bench.service.getState()).mailboxes).toHaveLength(1)
+  })
+
+  it('lists who writes most without asking the model', async () => {
+    const bench = await createConnected(3)
+    expect(unwrap(await bench.service.getState()).frequentSenders).toEqual([expect.objectContaining({ name: '陈越', mailCount: 3, blocked: false })])
+    expect(bench.model.calls).toEqual([])
+    expect(bench.servers.qq.commands.some((line) => /BODY\.PEEK\[\d|SUBJECT/.test(line))).toBe(false)
+  })
+
+  it('opens only the fixed pages of a provider', async () => {
+    const bench = await createMailBench()
+    await bench.service.openWebmail({ providerId: 'gmail', page: 'inbox' })
+    await bench.service.openWebmail({ providerId: 'icloud', page: 'credential' })
+    expect(bench.opened).toEqual(['https://mail.google.com/', 'https://account.apple.com/'])
+  })
+})
+
+describe('a normal day', () => {
+  it('sends nothing before the customer agreed', async () => {
+    const bench = await createConnected()
+    expect(codeOf(await bench.service.runNow({ clientRequestId: 'a' }))).toBe('CONSENT_REQUIRED')
+    await bench.advance(3 * DAY)
+    expect(bench.model.calls).toEqual([])
+    expect(bench.servers.qq.commands.some((line) => line.includes('SUBJECT'))).toBe(false)
+  })
+
+  it('sends subject, text and cut mark only, once, for all mails together', async () => {
+    const bench = await createConnected()
+    const report = await bench.accept()
+    expect(report).toMatchObject({ status: 'ready', phase: null, receivedCount: 2, skippedCount: 0, failedMailboxIds: [], aiFamily: 'deepseek', rerun: { kind: 'none' }, date: '2026-12-23' })
+    expect(report.items.map(({ subject, summary, bucket, needsLook }) => [subject, summary, bucket, needsLook])).toEqual([['茶杯 1', '处理 茶杯 1', 'reply', false], ['茶杯 2', '处理 茶杯 2', 'reply', false]])
+    expect(bench.model.calls).toHaveLength(1)
+    const [call] = bench.model.calls
+    expect(call!.mails.map((mail) => Object.keys(mail))).toEqual([['mailId', 'subject', 'text', 'truncated'], ['mailId', 'subject', 'text', 'truncated']])
+    const sent = JSON.stringify(call!.messages)
+    for (const secret of ['chen@example.test', '陈越', 'lin@qq.com', credential, '2026-12-23', ...report.items.map(({ mailId }) => mailId)]) expect(sent).not.toContain(secret)
+    expect(bench.servers.qq.forbidden).toEqual([])
+    expect(bench.events.flatMap((event) => event.type === 'report' && event.report.phase ? [event.report.phase] : [])).toEqual(['receiving', 'filtering', 'analyzing'])
+  })
+
+  it('does not call the model when nothing is left to send', async () => {
+    const empty = await createConnected(0)
+    expect(await empty.accept()).toMatchObject({ status: 'ready', receivedCount: 0 })
+    const bench = await createConnected(0)
+    arrive(bench, 1, { subject: '您的验证码', text: '839201' })
+    arrive(bench, 2, { subject: '新设备登录提醒' })
+    arrive(bench, 3, { subject: '信用卡账单已出' })
+    arrive(bench, 4, { subject: '交易提醒' })
+    expect(await bench.accept()).toMatchObject({ status: 'ready', receivedCount: 4, items: [], filtered: { verification: 2, bank: 2, medical: 0, payroll: 0, custom: 0 } })
+    expect(empty.model.calls.length + bench.model.calls.length).toBe(0)
+    for (const word of ['839201', '验证码', '信用卡', '新设备', '交易提醒']) expect(diskText(bench)).not.toContain(word)
+  })
+
+  it('handles the newest 50 and says how many it left', async () => {
+    const bench = await createConnected(60)
+    expect(await bench.accept()).toMatchObject({ receivedCount: 50, skippedCount: 10 })
+  })
+
+  it('lets one click start one run', async () => {
+    const bench = await createConnected()
+    const [first, second] = await Promise.all([bench.service.acceptAndStart({ clientRequestId: 'same' }), bench.service.acceptAndStart({ clientRequestId: 'same' })])
+    expect(unwrap(first).reportId).toBe(unwrap(second).reportId)
+    expect(codeOf(await bench.service.runNow({ clientRequestId: 'other' }))).toBe('RUN_IN_PROGRESS')
+    await bench.settle()
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('shows the whole mail as text and marks the quoted words', async () => {
+    const bench = await createConnected(1)
+    bench.servers.qq.options.mails[0] = { ...bench.servers.qq.options.mails[0]!, html: '<p>您好，</p><script>x</script><p>请看<a href="https://phish.test/login">链接</a>，并尽快回复。</p>', text: '' }
+    bench.model.answer = ({ mails }) => digestAnswer(mails, () => ({ quote: '，并尽快回复。' }))
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    expect(unwrap(await bench.service.readMail(ref))).toEqual({
+      mailId: ref.mailId, paragraphs: ['您好，', '请看链接[链接：phish.test]，并尽快回复。'], quote: { paragraph: 1, start: 19, end: 26 }, suspiciousNote: null, suspiciousQuote: null, hiddenLinkCount: 1, translation: null,
+    })
+  })
+})
+
+describe('updating again', () => {
+  it('sends only new mail and keeps conclusions and what the customer changed', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'done', done: true } }))
+    bench.clock = new Date(bench.clock.getTime() + 5 * HOUR)
+    arrive(bench, 9)
+    const report = await bench.runNow()
+    expect(report.items.map(({ subject, done }) => [subject, done])).toEqual([['茶杯 9', false], ['茶杯 1', true], ['茶杯 2', false]])
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 1', '茶杯 2'], ['茶杯 9']])
+    expect(unwrap(await bench.service.getState()).reports).toHaveLength(1)
+    expect(codeOf(await bench.service.getReport({ reportId: ref.reportId }))).toBe('REPORT_NOT_FOUND')
+    expect(report.items[1]!.mailId).toBe(ref.mailId)
+  })
+
+  it('keeps this morning in the report when updating at night', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.mails = []
+    bench.clock = new Date(bench.clock.getTime() + 14 * HOUR)
+    expect((await bench.runNow()).receivedCount).toBe(2)
+  })
+
+  it('does not lose a report because the mailbox could not be reached', async () => {
+    const bench = await createConnected()
+    const before = await bench.accept()
+    bench.servers.qq.options.greeting = '* BYE'
+    const after = await bench.runNow()
+    expect(after).toMatchObject({ reportId: before.reportId, status: 'ready', receivedCount: 2, failedMailboxIds: [expect.any(String)] })
+    expect(unwrap(await bench.service.getState()).mailboxes[0]!.health).toBe('unreachable')
+    bench.servers.qq.options.greeting = '* OK'
+    expect((await bench.runNow()).failedMailboxIds).toEqual([])
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('reads the other mailboxes when one is down', async () => {
+    const bench = await createConnected()
+    const netease = await bench.connect('netease')
+    bench.servers.netease.options.answer = (command) => command === 'UID FETCH' ? 'close' : undefined
+    bench.servers.netease.options.mails = [mailFrom(1, bench.clock)]
+    expect(await bench.accept()).toMatchObject({ status: 'ready', receivedCount: 2, failedMailboxIds: [netease] })
+  })
+
+  it('says the mailbox failed instead of "no new mail"', async () => {
+    const bench = await createConnected()
+    bench.servers.qq.options.greeting = '* BYE'
+    expect(await bench.accept()).toMatchObject({ status: 'mailbox-failed', receivedCount: 0, failedMailboxIds: [expect.any(String)] })
+    expect(bench.model.calls).toEqual([])
+  })
+})
+
+describe('what the model said', () => {
+  it('lists mails it forgot or got wrong for the customer to read', async () => {
+    const bench = await createConnected(5)
+    bench.model.answer = ({ mails }) => digestAnswer(mails, ({ mailId }) => mailId === 'm1' ? {} : mailId === 'm2' ? { quote: '信里根本没有这句话' } : null)
+    const report = await bench.accept()
+    expect(report.items.map(({ summary, needsLook }) => [summary !== null, needsLook])).toEqual([[true, false], [false, true], [false, true], [false, true], [false, true]])
+    expect(unwrap(await bench.service.readMail({ reportId: report.reportId, mailId: report.items[4]!.mailId })).paragraphs).toHaveLength(1)
+  })
+
+  it('shows every mail when the whole answer is unreadable', async () => {
+    const bench = await createConnected(3)
+    bench.model.answer = () => '好的，已经整理完毕。'
+    const report = await bench.accept()
+    expect(report.status).toBe('ready')
+    expect(report.items.every(({ needsLook }) => needsLook)).toBe(true)
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('works out dates, ignores made-up ones and moves scams out of the way', async () => {
+    const bench = await createConnected(4)
+    bench.model.answer = ({ mails }) => digestAnswer(mails, ({ mailId }) => ({
+      m1: { category: 'due', quote: '请在周五下班前提供第 1 份报价', deadline: '周五下班前' }, m2: { category: 'due', quote: '提供第 2 份报价', deadline: '周五下班前' },
+      m3: { scam: { quote: '请在周五下班前提供', reason: '催促操作' } }, m4: { deadline: '1 月 5 日' },
+    })[String(mailId)] ?? {})
+    const [first, second, third, fourth] = (await bench.accept()).items
+    expect(first).toMatchObject({ bucket: 'due', deadline: { text: '周五下班前', date: '2026-12-25' }, reminder: 'off' })
+    expect(second).toMatchObject({ bucket: 'other', deadline: null, needsLook: true })
+    expect(third).toMatchObject({ bucket: 'other', suspicious: true, replyOptions: [] })
+    expect(fourth!.deadline).toBeNull()
+  })
+})
+
+describe('when the model does not answer', () => {
+  it('stops after one request and asks the customer', async () => {
+    for (const [answer, status, rerun] of [
+      [{ kind: 'rejected', reason: 'insufficient-balance' }, 'insufficient-balance', { kind: 'same-model', mayHaveCharged: false }],
+      [{ kind: 'rejected', reason: 'unavailable' }, 'model-unavailable', { kind: 'any-model', mayHaveCharged: false }],
+      [{ kind: 'rejected', reason: 'other' }, 'model-busy', { kind: 'any-model', mayHaveCharged: false }],
+      [{ kind: 'not-sent', reason: 'other' }, 'analysis-failed', { kind: 'any-model', mayHaveCharged: false }],
+      [{ kind: 'unknown', reason: 'other' }, 'result-unknown', { kind: 'any-model', mayHaveCharged: true }],
+    ] as const) {
+      const bench = await createConnected()
+      bench.model.answer = () => answer
+      expect(await bench.accept()).toMatchObject({ status, rerun, receivedCount: 2 })
+      await bench.advance(20 * HOUR)
+      expect(bench.model.calls, status).toHaveLength(1)
+    }
+  })
+
+  it('does the same batch again without reading new mail', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => ({ kind: 'unknown', reason: 'other' })
+    const { reportId } = await bench.accept()
+    arrive(bench, 9)
+    bench.model.answer = answerNormally
+    expect(codeOf(await bench.service.rerun({ reportId, aiFamily: 'claude', clientRequestId: 'r0' }))).toBe('CONFIRMATION_REQUIRED')
+    const connections = bench.servers.qq.hosts.length
+    const results = await Promise.all(['r1', 'r1', 'r2'].map((clientRequestId) => bench.service.rerun({ reportId, aiFamily: 'claude', clientRequestId, switchConfirmed: true })))
+    expect(results.filter(({ ok }) => ok).length).toBeGreaterThan(0)
+    await bench.settle()
+    expect(bench.model.calls.map(({ family, mails }) => [family, mails.length])).toEqual([['deepseek', 2], ['claude', 2]])
+    expect(bench.servers.qq.hosts).toHaveLength(connections)
+    expect(await bench.latest()).toMatchObject({ status: 'ready', aiFamily: 'claude', receivedCount: 2 })
+    expect(codeOf(await bench.service.rerun({ reportId, aiFamily: 'claude', clientRequestId: 'r3' }))).toBe('RERUN_NOT_ALLOWED')
+  })
+
+  it('allows only the same model after topping up', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    const { reportId } = await bench.accept()
+    expect(codeOf(await bench.service.rerun({ reportId, aiFamily: 'claude', clientRequestId: 'r1', switchConfirmed: true }))).toBe('RERUN_NOT_ALLOWED')
+    bench.model.answer = answerNormally
+    unwrap(await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: 'r2' }))
+    await bench.settle()
+    expect((await bench.latest()).status).toBe('ready')
+  })
+
+  it('never sends mail again by itself when the result is unknown', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => ({ kind: 'unknown', reason: 'other' })
+    await bench.accept()
+    bench.model.answer = answerNormally
+    arrive(bench, 9)
+    const report = await bench.runNow()
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 1', '茶杯 2'], ['茶杯 9']])
+    expect(report.items.map(({ needsLook }) => needsLook)).toEqual([false, true, true])
+  })
+
+  it('sends again what surely was not charged', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    await bench.accept()
+    bench.model.answer = answerNormally
+    expect((await bench.runNow()).status).toBe('ready')
+    expect(bench.model.calls.map(({ mails }) => mails.length)).toEqual([2, 2])
+  })
+
+  it('does not send when it could not write down that it is sending', async () => {
+    const bench = await createConnected()
+    bench.model.beforeHandOver = () => { bench.disk.isBroken = true; return Promise.resolve() }
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    await bench.settle()
+    expect(bench.model.calls).toEqual([])
+    expect(bench.service.countRunning()).toBe(0)
+    bench.disk.isBroken = false
+    expect((await bench.latest()).status).toBe('analysis-failed')
+  })
+})
+
+describe('closing and opening the app', () => {
+  it('says "may have been charged" for a batch that was on its way', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => 'hang'
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    await bench.until(() => bench.model.calls.length === 1)
+    const files = new Map(bench.disk.files)
+    await bench.service.dispose()
+    // 断电：只剩当时硬盘上的。
+    const reopened = await createMailBench({ disk: { ...createFakeDisk(), files }, now: bench.clock, servers: bench.servers })
+    await reopened.advance(20 * HOUR)
+    expect(await reopened.latest()).toMatchObject({ status: 'result-unknown', rerun: { kind: 'any-model', mayHaveCharged: true } })
+    expect(reopened.model.calls).toEqual([])
+  })
+
+  it('keeps everything over a normal restart', async () => {
+    const bench = await createConnected()
+    const report = await bench.accept()
+    await bench.service.dispose()
+    expect(bench.timers.size).toBe(0)
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    expect(await reopened.latest()).toEqual(report)
+    expect(reopened.model.calls).toEqual([])
+  })
+
+  it('keeps nothing when the system cannot encrypt', async () => {
+    const bench = await createConnected(2, { disk: { ...createFakeDisk(), isEncrypted: false } })
+    expect((await bench.accept()).status).toBe('ready')
+    expect(unwrap(await bench.service.getState()).sessionOnly).toBe(true)
+    expect(bench.disk.files.size).toBe(0)
+    const reopened = await createMailBench({ disk: bench.disk })
+    expect(unwrap(await reopened.service.getState())).toMatchObject({ mailboxes: [], reports: [], enabled: false })
+  })
+
+  it('tries again instead of starting empty when the disk could not be read', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    await bench.service.dispose()
+    bench.disk.isBroken = true
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(codeOf(await reopened.service.getState())).toBe('SERVER_ERROR')
+    bench.disk.isBroken = false
+    expect(unwrap(await reopened.service.getState()).mailboxes).toHaveLength(1)
+  })
+})
+
+describe('every day at the same time', () => {
+  it('runs once a day and waits its turn', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    expect(unwrap(await bench.service.getState()).nextRunAt).toBe(new Date(2026, 11, 24, 8, 0).toISOString())
+    arrive(bench, 9)
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ date: '2026-12-24', status: 'ready', lateGeneratedAt: null })
+    expect(bench.model.calls).toHaveLength(2)
+    expect(bench.acquired).toEqual([1])
+    await bench.advance(DAY)
+    expect(unwrap(await bench.service.getState()).reports.map(({ date }) => date)).toEqual(['2026-12-25', '2026-12-24', '2026-12-23'])
+    expect(bench.model.calls).toHaveLength(2)
+  })
+
+  it('makes up for one missed day only, and says when', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    await bench.service.dispose()
+    const now = new Date(2026, 11, 26, 10, 15)
+    const reopened = await createMailBench({ disk: bench.disk, now, servers: bench.servers })
+    arrive(reopened, 9)
+    await reopened.advance(HOUR)
+    expect(await reopened.latest()).toMatchObject({ date: '2026-12-26', lateGeneratedAt: expect.stringContaining('T') as string })
+    expect(unwrap(await reopened.service.getState()).reports).toHaveLength(2)
+    expect(reopened.model.calls).toHaveLength(1)
+  })
+
+  it('reads again later when the network was not up yet', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.greeting = '* BYE'
+    await bench.advance(HOUR)
+    arrive(bench, 9)
+    await bench.advance(DAY - HOUR)
+    expect((await bench.latest()).status).toBe('mailbox-failed')
+    bench.servers.qq.options.greeting = '* OK'
+    bench.service.wake()
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({ date: '2026-12-24', status: 'ready' })
+    await bench.advance(3 * HOUR)
+    expect(bench.model.calls).toHaveLength(2)
+    expect(unwrap(await bench.service.getState()).reports).toHaveLength(2)
+  })
+
+  it('stops asking a mailbox that refused the password', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    await bench.advance(DAY)
+    expect(unwrap(await bench.service.getState()).mailboxes[0]!.health).toBe('credential-invalid')
+    const connections = bench.servers.qq.hosts.length
+    await bench.advance(3 * DAY)
+    expect(bench.servers.qq.hosts).toHaveLength(connections)
+    expect((await bench.latest()).status).toBe('mailbox-failed')
+  })
+
+  it('follows a new time from now on, without an extra run today', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    const { settings } = unwrap(await bench.service.getState())
+    unwrap(await bench.service.updateSettings({ expectedRevision: settings.revision, dailyTime: '08:30' }))
+    await bench.advance(HOUR)
+    expect(bench.servers.qq.commands.filter((line) => line.startsWith('EXAMINE'))).toHaveLength(2)
+    expect(unwrap(await bench.service.getState()).nextRunAt).toBe(new Date(2026, 11, 24, 8, 30).toISOString())
+    expect(codeOf(await bench.service.updateSettings({ expectedRevision: settings.revision, dailyTime: '09:00' }))).toBe('SETTINGS_CHANGED')
+    expect(codeOf(await bench.service.updateSettings({ expectedRevision: settings.revision + 1, dailyTime: '09:10' }))).toBe('INVALID_INPUT')
+  })
+
+  it('does not run again after the clock was wrong for a while', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    await bench.advance(DAY)
+    const right = bench.clock
+    bench.clock = new Date(2020, 0, 1, 12, 0)
+    await bench.advance(60_000)
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: right, servers: bench.servers })
+    await reopened.advance(HOUR)
+    expect(reopened.servers.qq.commands.filter((line) => line.startsWith('EXAMINE'))).toHaveLength(3)
+  })
+})
+
+describe('private mail', () => {
+  it('needs a confirmation for each kind before sending it', async () => {
+    const bench = await createConnected(0)
+    arrive(bench, 1, { subject: '信用卡账单已出' })
+    arrive(bench, 2, { subject: '您的验证码', text: '839201' })
+    await bench.accept()
+    const { settings } = unwrap(await bench.service.getState())
+    expect(settings.filtered).toEqual({ bank: true, medical: true, payroll: true })
+    expect(codeOf(await bench.service.updateSettings({ expectedRevision: settings.revision, filtered: { bank: false } }))).toBe('CONFIRMATION_REQUIRED')
+    await allow(bench, { filtered: { bank: false } })
+    const report = await bench.runNow()
+    expect(report).toMatchObject({ receivedCount: 2, filtered: { verification: 1, bank: 0 } })
+    expect(bench.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))).toEqual(['信用卡账单已出'])
+  })
+
+  it('refuses drafts, translations and a second analysis once the rules are stricter', async () => {
+    const bench = await createConnected(0)
+    await allow(bench, { filtered: { bank: false } })
+    arrive(bench, 1, { subject: 'Invoice', text: 'Your credit card statement is ready, please pay the balance by January 5.' })
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'other' })
+    const { reportId, items } = await bench.accept()
+    unwrap(await bench.service.updateSettings({ expectedRevision: 2, filtered: { bank: true } }))
+    const ref = { reportId, mailId: items[0]!.mailId }
+    const results = [await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: 'r' }), await bench.service.draftReply({ ...ref, source: { instruction: '好的' } }), await bench.service.translateMail(ref)]
+    expect(results.map(codeOf)).toEqual(['PRIVACY_RULES_CHANGED', 'PRIVACY_RULES_CHANGED', 'PRIVACY_RULES_CHANGED'])
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('does not trust a cut mail after a new word was added', async () => {
+    const bench = await createConnected(0)
+    arrive(bench, 1, { subject: '长信', text: `${'正文。'.repeat(3_000)}离婚协议` })
+    arrive(bench, 2, { subject: '短信' })
+    await bench.accept()
+    expect((await mailOf(bench, '长信')).mail.truncated).toBe(true)
+    await allow(bench, { blockedKeywords: ['离婚'] })
+    const long = await mailOf(bench, '长信')
+    const short = await mailOf(bench, '短信')
+    expect(codeOf(await bench.service.draftReply({ ...long.ref, source: { instruction: '好的' } }))).toBe('PRIVACY_RULES_CHANGED')
+    expect(codeOf(await bench.service.draftReply({ ...short.ref, source: { instruction: '好的' } }))).toBe('ok')
+  })
+
+  it('checks once more right before sending', async () => {
+    const bench = await createConnected()
+    bench.model.beforeHandOver = async () => {
+      bench.model.beforeHandOver = null
+      const [sender] = unwrap(await bench.service.getState()).frequentSenders
+      unwrap(await bench.service.setSenderBlocked({ senderId: sender!.senderId, blocked: true }))
+    }
+    expect(await bench.accept()).toMatchObject({ status: 'ready', items: [], filtered: { custom: 2 } })
+    expect(bench.model.calls).toEqual([])
+    const [sender] = unwrap(await bench.service.getState()).frequentSenders
+    expect(sender).toMatchObject({ blocked: true })
+    expect(unwrap(await bench.service.setSenderBlocked({ senderId: sender!.senderId, blocked: false }))[0]).toMatchObject({ blocked: false })
+    expect(codeOf(await bench.service.setSenderBlocked({ senderId: 'nobody', blocked: true }))).toBe('INVALID_INPUT')
+  })
+
+  it('cleans up words before saving them', async () => {
+    const bench = await createMailBench()
+    expect(unwrap(await bench.service.updateSettings({ expectedRevision: 1, blockedKeywords: ['  离婚  协议 ', '离婚协议', 'Offer'] })).blockedKeywords).toEqual(['离婚 协议', 'Offer'])
+    expect(codeOf(await bench.service.updateSettings({ expectedRevision: 2, blockedKeywords: ['···'] }))).toBe('INVALID_INPUT')
+    expect(codeOf(await bench.service.updateSettings({ expectedRevision: 2, blockedKeywords: Array.from({ length: 51 }, (_value, index) => `词${index}`) }))).toBe('INVALID_INPUT')
+  })
+})
+
+describe('drafts and translations', () => {
+  it('asks the model once per wording and only when clicked', async () => {
+    const bench = await createConnected(1)
+    const { reportId, items } = await bench.accept()
+    const ref = { reportId, mailId: items[0]!.mailId }
+    const { optionId } = items[0]!.replyOptions[0]!
+    expect(bench.model.calls).toHaveLength(1)
+    const same = await Promise.all([1, 2, 3].map(() => bench.service.draftReply({ ...ref, source: { optionId } })))
+    expect(new Set(same.map((result) => JSON.stringify(unwrap(result)))).size).toBe(1)
+    expect(bench.model.calls).toHaveLength(2)
+    unwrap(await bench.service.draftReply({ ...ref, source: { instruction: '  可以，  下周给 ' } }))
+    unwrap(await bench.service.draftReply({ ...ref, source: { instruction: '可以， 下周给' } }))
+    expect(bench.model.calls).toHaveLength(3)
+    const [call] = bench.model.calls.slice(-1)
+    expect(Object.keys(call!.mails[0]!)).toEqual(['subject', 'text', 'truncated'])
+    expect(JSON.stringify(call!.messages)).not.toMatch(/chen@example|陈越/)
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    unwrap(await reopened.service.draftReply({ ...ref, source: { optionId } }))
+    expect(reopened.model.calls).toEqual([])
+  })
+
+  it('leaves out facts the model made up', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    bench.model.answer = () => JSON.stringify({ draft: '单价 $888，2026-12-30 送到，账号 6222021234567890，见 https://example.invalid', meaning: null })
+    const { parts } = unwrap(await bench.service.draftReply({ ...ref, source: { instruction: '可以做' } }))
+    expect(parts.flatMap((part) => part.kind === 'blank' ? [part.blank] : [])).toEqual(['price', 'date', 'account', 'link'])
+    expect(JSON.stringify(parts)).not.toMatch(/888|12-30|6222|invalid/)
+  })
+
+  it('refuses to answer a scam but still answers mail the model could not sum up', async () => {
+    const bench = await createConnected(0)
+    arrive(bench, 1, { from: 'QQ邮箱安全中心 <a@evil.test>', subject: '账号通知', text: '请点击链接处理。' })
+    arrive(bench, 2, { subject: '正常' })
+    bench.model.answer = () => '无法整理'
+    await bench.accept()
+    bench.model.answer = answerNormally
+    const { ref, mail } = await mailOf(bench, '账号通知')
+    expect(mail.suspicious).toBe(true)
+    expect(unwrap(await bench.service.readMail(ref)).suspiciousNote).toContain('不是 QQ 邮箱官方的')
+    expect(codeOf(await bench.service.draftReply({ ...ref, source: { instruction: '好的' } }))).toBe('NOT_AVAILABLE_FOR_MAIL')
+    expect(codeOf(await bench.service.draftReply({ ...(await mailOf(bench, '正常')).ref, source: { instruction: '好的' } }))).toBe('ok')
+  })
+
+  it('translates foreign mail only, once', async () => {
+    const bench = await createConnected(0)
+    arrive(bench, 1, { subject: 'Photos', text: 'Hi Alex,\n\nCould you let us know by January 5 whether we may print them?' })
+    arrive(bench, 2, { subject: '中文' })
+    await bench.accept()
+    const { ref, mail } = await mailOf(bench, 'Photos')
+    expect(mail.foreignLanguage).toBe('英文')
+    await Promise.all([bench.service.translateMail(ref), bench.service.translateMail(ref)])
+    expect(unwrap(await bench.service.translateMail(ref))).toEqual({ subject: '译文', paragraphs: [{ text: '译文', translated: true }, { text: '译文', translated: true }], numbersMismatch: true })
+    expect(bench.model.calls.filter(({ kind }) => kind === 'translate')).toHaveLength(1)
+    expect(unwrap(await bench.service.readMail(ref)).translation?.subject).toBe('译文')
+    expect(codeOf(await bench.service.translateMail((await mailOf(bench, '中文')).ref))).toBe('NOT_AVAILABLE_FOR_MAIL')
+  })
+
+  it('tells the customer about a possible charge and does not try again by itself', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    const input = { ...ref, source: { instruction: '好的' } } as const
+    bench.model.answer = () => ({ kind: 'unknown', reason: 'other' })
+    const failed = await bench.service.draftReply(input)
+    expect(failed).toMatchObject({ ok: false, error: { code: 'RESULT_UNKNOWN', customerMessage: expect.stringContaining('可能已扣费') as string } })
+    expect(bench.model.calls).toHaveLength(2)
+    for (const [reason, code] of [['insufficient-balance', 'INSUFFICIENT_BALANCE'], ['unavailable', 'MODEL_UNAVAILABLE'], ['other', 'MODEL_BUSY']] as const) {
+      bench.model.answer = () => ({ kind: 'rejected', reason })
+      expect(codeOf(await bench.service.draftReply(input))).toBe(code)
+    }
+    bench.model.answer = () => '不是约定的格式'
+    expect(codeOf(await bench.service.draftReply(input))).toBe('INVALID_AI_RESULT')
+  })
+
+  it('says so first when the app was closed in the middle of a draft', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    const input = { ...ref, source: { instruction: '好的' } } as const
+    bench.model.answer = () => 'hang'
+    const pending = bench.service.draftReply(input)
+    await bench.until(() => bench.model.calls.length === 2)
+    await bench.service.dispose()
+    expect(codeOf(await pending)).toBe('ACCOUNT_SWITCHED')
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(codeOf(await reopened.service.draftReply(input))).toBe('RESULT_UNKNOWN')
+    expect(reopened.model.calls).toEqual([])
+    expect(codeOf(await reopened.service.draftReply(input))).toBe('ok')
+    expect(reopened.model.calls).toHaveLength(1)
+  })
+})
+
+describe('changing a mail', () => {
+  it('moves it between groups without counting it twice', async () => {
+    const bench = await createConnected(1)
+    bench.model.answer = () => '读不懂'
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    const moved = unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'bucket', bucket: 'due' } }))
+    expect(moved.items.map(({ bucket }) => bucket)).toEqual(['due'])
+    expect(moved.receivedCount).toBe(1)
+    expect(unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'bucket', bucket: null } })).items[0]!.bucket).toBe('other')
+    expect(bench.servers.qq.forbidden).toEqual([])
+  })
+
+  it('remembers an important sender for mail that comes later', async () => {
+    const bench = await createConnected(1)
+    bench.model.answer = ({ mails }) => digestAnswer(mails, () => ({ category: 'other' }))
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    expect(unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'important-sender', important: true } })).items[0]).toMatchObject({ bucket: 'reply', importantSender: true })
+    arrive(bench, 9)
+    expect((await bench.runNow()).items[0]).toMatchObject({ subject: '茶杯 9', bucket: 'reply', importantSender: true })
+    const later = await mailOf(bench, '茶杯 9')
+    unwrap(await bench.service.changeMail({ ...later.ref, change: { kind: 'important-sender', important: false } }))
+    arrive(bench, 10, {}, 0)
+    expect((await bench.runNow()).items[0]).toMatchObject({ subject: '茶杯 10', bucket: 'other', importantSender: false })
+  })
+})
+
+describe('reminders', () => {
+  /** 第 10 天到期。 */
+  async function createWithDeadline(deadline = '1 月 2 日前') {
+    const bench = await createConnected(0)
+    arrive(bench, 1, { subject: '续费', text: `请在${deadline}完成续费。` })
+    bench.model.answer = ({ mails }) => digestAnswer(mails, () => ({ category: 'due', summary: '域名续费', quote: `请在${deadline}完成续费`, deadline }))
+    await bench.accept()
+    return { bench, ...await mailOf(bench, '续费') }
+  }
+
+  it('is not offered when the deadline is too close or unclear', async () => {
+    for (const deadline of ['今天', '明天', '月中', '周二']) {
+      const { bench, ref, mail } = await createWithDeadline(deadline)
+      if (deadline === '周二') {
+        expect(mail.reminder).toBe('off')
+        continue
+      }
+      expect(mail.reminder, deadline).toBe('unavailable')
+      expect(codeOf(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))).toBe('NOT_AVAILABLE_FOR_MAIL')
+    }
+  })
+
+  it('outlives the report, reminds once and is gone', async () => {
+    const { bench, ref } = await createWithDeadline()
+    expect(unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } })).items[0]!.reminder).toBe('on')
+    bench.servers.qq.options.mails = []
+    // 1 月 1 日早上八点以前。
+    await bench.advance(9 * DAY - 2 * HOUR)
+    expect(codeOf(await bench.service.getReport({ reportId: ref.reportId }))).toBe('REPORT_NOT_FOUND')
+    expect(bench.notices).toEqual([])
+    await bench.advance(3 * HOUR)
+    expect(bench.notices).toEqual([{ summary: '域名续费', dueDate: '2027-01-02', mail: null }])
+    expect(bench.events.filter(({ type }) => type === 'reminder')).toHaveLength(1)
+    await bench.advance(3 * DAY)
+    expect(bench.notices).toHaveLength(1)
+    expect([...bench.disk.files.keys()].filter((name) => name.endsWith('reminders'))).toEqual([])
+  })
+
+  it('catches up on the last day but not after it', async () => {
+    for (const [day, count] of [[2, 1], [3, 0]] as const) {
+      const { bench, ref } = await createWithDeadline()
+      unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+      await bench.service.dispose()
+      const reopened = await createMailBench({ disk: bench.disk, now: new Date(2027, 0, day, 7, 0), servers: bench.servers })
+      await reopened.settle()
+      expect(reopened.notices).toHaveLength(count)
+      expect(diskText(reopened)).not.toContain('"summary":"域名续费"}')
+    }
+  })
+
+  it('goes away when the mail is done, the reminder is cancelled or the mailbox is gone', async () => {
+    for (const cancel of ['done', 'off', 'disconnect']) {
+      const { bench, ref, mail } = await createWithDeadline()
+      unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+      if (cancel === 'done') unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'done', done: true } }))
+      if (cancel === 'off') unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: false } }))
+      if (cancel === 'disconnect') unwrap(await bench.service.disconnectMailbox({ mailboxId: mail.mailboxId }))
+      expect([...bench.disk.files.keys()].some((name) => name.endsWith('reminders')), cancel).toBe(false)
+      await bench.advance(11 * DAY)
+      expect(bench.notices, cancel).toEqual([])
+    }
+  })
+})
+
+describe('disconnecting and switching accounts', () => {
+  it('stops at once and leaves nothing of the mailbox behind', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => 'hang'
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    await bench.until(() => bench.model.calls.length === 1)
+    const [{ mailboxId } = { mailboxId: '' }] = unwrap(await bench.service.getState()).mailboxes
+    expect(unwrap(await bench.service.disconnectMailbox({ mailboxId }))).toMatchObject({ mailboxes: [], reports: [], enabled: false, nextRunAt: null })
+    await bench.settle()
+    expect(bench.service.countRunning()).toBe(0)
+    for (const secret of [credential, addressOf.qq, 'chen@example.test', '茶杯']) expect(diskText(bench)).not.toContain(secret)
+    const connections = bench.servers.qq.hosts.length
+    await bench.advance(2 * DAY)
+    expect(bench.servers.qq.hosts).toHaveLength(connections)
+    expect(codeOf(await bench.service.disconnectMailbox({ mailboxId }))).toBe('MAILBOX_NOT_FOUND')
+  })
+
+  it('keeps the other mailbox and its mail', async () => {
+    const bench = await createConnected()
+    const netease = await bench.connect('netease')
+    bench.servers.netease.options.mails = [mailFrom(1, bench.clock, { subject: '网易的信' })]
+    bench.clock = new Date(bench.clock.getTime() + 60_000)
+    await bench.accept()
+    const { mailboxes } = unwrap(await bench.service.getState())
+    const state = unwrap(await bench.service.disconnectMailbox({ mailboxId: mailboxes.find(({ mailboxId }) => mailboxId !== netease)!.mailboxId }))
+    expect(state).toMatchObject({ enabled: true, mailboxes: [{ mailboxId: netease }] })
+    expect((await bench.latest()).items.map(({ subject }) => subject)).toEqual(['网易的信'])
+    expect(diskText(bench)).not.toContain('茶杯')
+  })
+
+  it('shows the next account nothing and gives the first one its own back', async () => {
+    const bench = await createConnected()
+    const report = await bench.accept()
+    await bench.service.switchAccount(leaseB)
+    expect(unwrap(await bench.service.getState())).toMatchObject({ mailboxes: [], reports: [], enabled: false })
+    expect(codeOf(await bench.service.getReport({ reportId: report.reportId }))).toBe('REPORT_NOT_FOUND')
+    await bench.advance(DAY)
+    expect(bench.model.calls).toHaveLength(1)
+    await bench.service.switchAccount(leaseA)
+    expect(unwrap(await bench.service.getReport({ reportId: report.reportId })).receivedCount).toBe(2)
+    await bench.service.switchAccount(null)
+    expect(codeOf(await bench.service.getState())).toBe('UNAUTHENTICATED')
+  })
+
+  it('writes and tells nothing after the account changed in the middle', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => 'hang'
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    await bench.until(() => bench.model.calls.length === 1)
+    const files = [...bench.disk.files.keys()]
+    await bench.service.switchAccount(leaseB)
+    bench.events.length = 0
+    await bench.settle()
+    expect(bench.events.filter((event) => event.sessionRevision !== leaseB.sessionRevision)).toEqual([])
+    expect([...bench.disk.files.keys()]).toEqual(files)
+    expect(bench.errors).toEqual([])
+    await bench.service.switchAccount(leaseA)
+    expect((await bench.latest()).status).toBe('result-unknown')
+  })
+
+  it('does not stop when the same person only renewed the login', async () => {
+    const bench = await createConnected()
+    let finish = (_answer: string) => { /* 等下面换掉。 */ }
+    bench.model.answer = () => new Promise<string>((resolve) => { finish = resolve })
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    await bench.until(() => bench.model.calls.length === 1)
+    await bench.service.switchAccount({ ...leaseA, sessionRevision: 9 })
+    finish(digestAnswer(bench.model.calls[0]!.mails))
+    await bench.settle()
+    expect((await bench.latest()).status).toBe('ready')
+    expect(bench.events.at(-1)!.sessionRevision).toBe(9)
+  })
+
+  it('finishes a click that came just before switching', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    const clicked = bench.service.changeMail({ ...ref, change: { kind: 'done', done: true } })
+    await new Promise((resolve) => { setImmediate(resolve) })
+    await bench.service.switchAccount(leaseB)
+    await clicked
+    await bench.service.switchAccount(leaseA)
+    expect((await bench.latest()).items[0]!.done).toBe(true)
+  })
+})
+
+describe('switched off by the server', () => {
+  it('reads and sends nothing until it is back, then catches up', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.featureOff = '功能暂不可用，恢复后可继续使用'
+    const { reportId, items } = await bench.latest()
+    const results = [
+      await bench.service.runNow({ clientRequestId: nextRequestId() }), await bench.service.connectMailbox({ providerId: 'netease', address: 'lin@163.com', credential }),
+      await bench.service.draftReply({ reportId, mailId: items[0]!.mailId, source: { instruction: '好的' } }),
+    ]
+    expect(results.map(codeOf)).toEqual(['FEATURE_OFF', 'FEATURE_OFF', 'FEATURE_OFF'])
+    await bench.advance(HOUR)
+    arrive(bench, 9)
+    await bench.advance(DAY - HOUR)
+    expect(bench.model.calls).toHaveLength(1)
+    bench.featureOff = null
+    await bench.advance(HOUR)
+    expect(bench.model.calls).toHaveLength(2)
+  })
+
+  it('stops a run that is waiting for the model', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => 'hang'
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    await bench.until(() => bench.model.calls.length === 1)
+    bench.featureOff = '功能暂不可用'
+    await bench.advance(10 * 60_000)
+    expect(bench.service.countRunning()).toBe(0)
+    expect((await bench.latest()).status).toBe('result-unknown')
+  })
+})
+
+describe('what is reported about failures', () => {
+  it('carries no address, subject or password', async () => {
+    const bench = await createConnected()
+    bench.servers.qq.options.answer = (command) => command === 'UID FETCH' ? '* 1 FETCH (((\r\nOK' : undefined
+    await bench.accept()
+    bench.disk.isBroken = true
+    await bench.service.updateSettings({ expectedRevision: 1, dailyTime: '10:00' })
+    expect(bench.errors.length).toBeGreaterThan(0)
+    const text = bench.errors.map((error) => error instanceof Error ? `${error.name} ${error.message}` : String(error)).join('\n')
+    for (const secret of [credential, addressOf.qq, 'chen@example.test', '茶杯']) expect(text).not.toContain(secret)
+  })
+})
+
+it('uses a fake mailbox only', () => {
+  expect(createFakeMailbox({ mails: [], credential }).hosts).toEqual([])
+})

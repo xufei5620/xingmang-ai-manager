@@ -1,0 +1,360 @@
+import { isRecord } from '../input-guards'
+import { isLocalSlot, type LocalSlot } from '../automations/schedule'
+import {
+  MAIL_LIMITS, type MailAiFamily, type MailboxHealth, type MailBucket, type MailDeadline, type MailDraftPart, type MailPrivacyCategory, type MailProviderId, type MailReplyDraft, type MailReplyOption,
+  type MailReportStatus, type MailTranslation,
+} from '../ui-bridge/core/mail-contract'
+import { parseDayText } from './mail-dates'
+import type { MailBlockReason, MailSensitivity } from './mail-rules'
+import { isMailProviderId, normalizeMailAddress } from './providers'
+
+export interface StoredMailbox {
+  readonly mailboxId: string
+  readonly providerId: MailProviderId
+  readonly address: string
+  /** 只跟着整份加密文件走，不进日志，也没有任何方法把它返回去（I3）。 */
+  readonly credential: string
+  readonly health: MailboxHealth
+  /** 上一次收信收到什么时候，用来接上两次之间空出来的那几分钟。 */
+  readonly receivedUntil: string | null
+  /** 最近 30 天来信的人，只在本机数，不发给 AI。 */
+  readonly senders: readonly StoredSender[]
+}
+
+export interface StoredSender {
+  readonly address: string
+  readonly name: string
+  readonly count: number
+}
+
+export interface StoredProfile {
+  readonly revision: number
+  readonly dailyTime: string
+  readonly aiFamily: MailAiFamily | null
+  readonly filtered: Readonly<Record<MailPrivacyCategory, boolean>>
+  readonly blockedKeywords: readonly string[]
+  readonly blockedSenders: readonly StoredContact[]
+  readonly importantSenders: readonly string[]
+  readonly consent: { readonly acceptedAt: string; readonly aiFamily: MailAiFamily } | null
+  readonly enabled: boolean
+  /** 定时用的两项，原样存、原样还给 electron/automations/scheduler.ts。 */
+  readonly after: LocalSlot | null
+  readonly before?: LocalSlot
+  /** 领了号、信还没收到的那一次。没碰过 AI，重开软件、网络恢复以后可以再收。 */
+  readonly owed: string | null
+  readonly mailboxes: readonly StoredMailbox[]
+}
+
+export interface StoredContact {
+  readonly address: string
+  readonly name: string
+}
+
+/** waiting 没发；sent 交出去了还没有结果；unknown 结果不明；done 有结论；missed 发了但没有能用的结论；unsent 超出一天的字数。 */
+export type StoredMailState = 'waiting' | 'sent' | 'unknown' | 'done' | 'missed' | 'unsent'
+
+export interface StoredConclusion {
+  readonly bucket: MailBucket
+  readonly summary: string
+  readonly quote: string
+  readonly deadline: MailDeadline | null
+  readonly replies: readonly MailReplyOption[]
+  readonly scam: { readonly quote: string; readonly reason: string } | null
+}
+
+export interface StoredDraft {
+  readonly key: string
+  readonly source: MailReplyDraft['source']
+  readonly parts: readonly MailDraftPart[]
+  readonly chineseMeaning: string | null
+}
+
+export interface StoredMail {
+  /** 邮箱、收件箱编号、信的编号合起来的哈希，在哪一份汇报里都一样。 */
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly providerId: MailProviderId
+  readonly senderName: string
+  readonly senderAddress: string
+  readonly receivedAt: string
+  readonly subject: string
+  readonly text: string
+  readonly truncated: boolean
+  readonly linkCount: number
+  /** 按没裁过的全文认出来的类别，以后收紧规则时照它核对。 */
+  readonly matched: readonly MailSensitivity[]
+  /** 裁之前拿这几个关键词查过全文。裁过的信后来加了新词，就没法再查了。 */
+  readonly checkedKeywords: readonly string[]
+  readonly foreignLanguage: string | null
+  readonly impersonation: string | null
+  readonly state: StoredMailState
+  readonly conclusion: StoredConclusion | null
+  readonly done: boolean
+  readonly bucketOverride: MailBucket | null
+  readonly important: boolean
+  readonly drafts: readonly StoredDraft[]
+  readonly translation: MailTranslation | null
+  /** 交出去了、还没告诉客户结果的草稿或翻译。 */
+  readonly pendingRequests: readonly string[]
+}
+
+/** 挡下来的只记哪一封、为什么，不留发件人、标题和正文。 */
+export interface StoredFilteredMail {
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly reason: MailBlockReason
+}
+
+export interface StoredReport {
+  readonly reportId: string
+  readonly date: string
+  readonly createdAt: string
+  readonly status: MailReportStatus
+  readonly mails: readonly StoredMail[]
+  readonly filtered: readonly StoredFilteredMail[]
+  /** 每个邮箱还有几封没读，键是邮箱编号。 */
+  readonly skipped: Readonly<Record<string, number>>
+  readonly failedMailboxIds: readonly string[]
+  readonly lateGeneratedAt: string | null
+  readonly aiFamily: MailAiFamily | null
+}
+
+/** 跟汇报分开存：汇报七天就清，提醒要活到期限前一天。 */
+export interface StoredReminder {
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly dueDate: string
+  readonly summary: string
+}
+
+export const defaultMailProfile: StoredProfile = {
+  revision: 1, dailyTime: '08:00', aiFamily: null, filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: [], blockedSenders: [], importantSenders: [],
+  consent: null, enabled: false, after: null, owed: null, mailboxes: [],
+}
+
+export const mailAiFamilies: readonly MailAiFamily[] = ['deepseek', 'gpt', 'claude', 'grok', 'gemini']
+const buckets: readonly MailBucket[] = ['reply', 'due', 'other']
+const states: readonly StoredMailState[] = ['waiting', 'sent', 'unknown', 'done', 'missed', 'unsent']
+const statuses: readonly MailReportStatus[] = ['running', 'ready', 'mailbox-failed', 'model-busy', 'model-unavailable', 'insufficient-balance', 'result-unknown', 'analysis-failed']
+const sensitivities: readonly MailSensitivity[] = ['verification', 'bank', 'medical', 'payroll']
+const blockReasons: readonly MailBlockReason[] = [...sensitivities, 'custom']
+const healths: readonly MailboxHealth[] = ['ok', 'credential-invalid', 'unreachable']
+const blankKinds = ['price', 'date', 'quantity', 'phone', 'address', 'account', 'link'] as const
+
+/** 文件是自己加密写的，读不通多半是旧版本留下的。哪里不对就整份不认，不猜。 */
+class InvalidRecord extends Error {}
+
+function fail(): never {
+  throw new InvalidRecord()
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : fail()
+}
+
+function text(value: unknown, maximum: number): string {
+  return typeof value === 'string' && value.length <= maximum ? value : fail()
+}
+
+function flag(value: unknown): boolean {
+  return typeof value === 'boolean' ? value : fail()
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fail()
+}
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T {
+  return allowed.find((candidate) => candidate === value) ?? fail()
+}
+
+function optional<T>(value: unknown, read: (value: unknown) => T): T | null {
+  return value === null || value === undefined ? null : read(value)
+}
+
+function list<T>(value: unknown, maximum: number, read: (value: unknown) => T): readonly T[] {
+  return Array.isArray(value) && value.length <= maximum ? value.map((item: unknown) => read(item)) : fail()
+}
+
+export function isMailRecordId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9-]{8,64}$/.test(value)
+}
+
+function identifier(value: unknown): string {
+  return isMailRecordId(value) ? value : fail()
+}
+
+function moment(value: unknown): string {
+  const written = text(value, 40)
+  return Number.isNaN(Date.parse(written)) ? fail() : written
+}
+
+function day(value: unknown): string {
+  const written = text(value, 10)
+  return parseDayText(written) === null ? fail() : written
+}
+
+export function isDailyTime(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):(?:00|30)$/.test(value)
+}
+
+function slot(value: unknown): LocalSlot {
+  return isLocalSlot(value) ? value : fail()
+}
+
+function parse<T>(read: () => T): T | null {
+  try {
+    return read()
+  } catch (error) {
+    if (error instanceof InvalidRecord) return null
+    throw error
+  }
+}
+
+function readMailbox(value: unknown): StoredMailbox {
+  const { mailboxId, providerId, address, credential, health, receivedUntil, senders } = record(value)
+  return {
+    mailboxId: identifier(mailboxId),
+    providerId: isMailProviderId(providerId) ? providerId : fail(),
+    address: normalizeMailAddress(text(address, 254)) ?? fail(),
+    credential: text(credential, 64),
+    health: oneOf(health, healths),
+    receivedUntil: optional(receivedUntil, moment),
+    senders: list(senders, 500, (item) => {
+      const sender = record(item)
+      return { address: text(sender.address, 254), name: text(sender.name, 200), count: count(sender.count) }
+    }),
+  }
+}
+
+export function parseMailProfile(value: unknown): StoredProfile | null {
+  return parse(() => {
+    const profile = record(value)
+    const { filtered, consent, before } = profile
+    const accepted = optional(consent, record)
+    return {
+      revision: count(profile.revision),
+      dailyTime: isDailyTime(profile.dailyTime) ? profile.dailyTime : defaultMailProfile.dailyTime,
+      aiFamily: optional(profile.aiFamily, (family) => oneOf(family, mailAiFamilies)),
+      // 少写了哪一类，一律当成不发给 AI。
+      filtered: { bank: !isRecord(filtered) || filtered.bank !== false, medical: !isRecord(filtered) || filtered.medical !== false, payroll: !isRecord(filtered) || filtered.payroll !== false },
+      blockedKeywords: list(profile.blockedKeywords, MAIL_LIMITS.maxBlockedKeywords, (keyword) => text(keyword, MAIL_LIMITS.maxKeywordLength)),
+      blockedSenders: list(profile.blockedSenders, MAIL_LIMITS.maxBlockedSenders, (item) => {
+        const sender = record(item)
+        return { address: text(sender.address, 254), name: text(sender.name, 200) }
+      }),
+      importantSenders: list(profile.importantSenders, 1_000, (address) => text(address, 254)),
+      consent: accepted && { acceptedAt: moment(accepted.acceptedAt), aiFamily: oneOf(accepted.aiFamily, mailAiFamilies) },
+      enabled: flag(profile.enabled),
+      after: optional(profile.after, slot),
+      ...(before === undefined ? {} : { before: slot(before) }),
+      owed: optional(profile.owed, moment),
+      mailboxes: list(profile.mailboxes, MAIL_LIMITS.maxMailboxes, readMailbox),
+    }
+  })
+}
+
+function readDraftPart(value: unknown): MailDraftPart {
+  const part = record(value)
+  if (part.kind === 'text') return { kind: 'text', text: text(part.text, 10_000) }
+  if (part.kind !== 'blank') return fail()
+  return { kind: 'blank', blankId: text(part.blankId, 20), blank: oneOf(part.blank, blankKinds), label: text(part.label, 20) }
+}
+
+function readDraft(value: unknown): StoredDraft {
+  const { key, source, parts, chineseMeaning } = record(value)
+  const origin = record(source)
+  return {
+    key: text(key, 300),
+    source: origin.optionId === undefined ? { instruction: text(origin.instruction, MAIL_LIMITS.maxInstructionLength) } : { optionId: text(origin.optionId, 20) },
+    parts: list(parts, 500, readDraftPart),
+    chineseMeaning: optional(chineseMeaning, (meaning) => text(meaning, 20_000)),
+  }
+}
+
+function readConclusion(value: unknown): StoredConclusion {
+  const { bucket, summary, quote, deadline, replies, scam } = record(value)
+  const limit = optional(deadline, record)
+  const warning = optional(scam, record)
+  return {
+    bucket: oneOf(bucket, buckets),
+    summary: text(summary, 400),
+    quote: text(quote, 2_000),
+    deadline: limit && { text: text(limit.text, 200), date: optional(limit.date, day) },
+    replies: list(replies, MAIL_LIMITS.maxReplyOptions, (item) => {
+      const reply = record(item)
+      return { optionId: text(reply.optionId, 20), label: text(reply.label, 100) }
+    }),
+    scam: warning && { quote: text(warning.quote, 2_000), reason: text(warning.reason, 400) },
+  }
+}
+
+function readTranslation(value: unknown): MailTranslation {
+  const { subject, paragraphs, numbersMismatch } = record(value)
+  return {
+    subject: text(subject, 1_000),
+    paragraphs: list(paragraphs, 1_000, (item) => {
+      const paragraph = record(item)
+      return { text: text(paragraph.text, 10_000), translated: flag(paragraph.translated) }
+    }),
+    numbersMismatch: flag(numbersMismatch),
+  }
+}
+
+function readMail(value: unknown): StoredMail {
+  const mail = record(value)
+  return {
+    mailId: identifier(mail.mailId),
+    mailboxId: identifier(mail.mailboxId),
+    providerId: isMailProviderId(mail.providerId) ? mail.providerId : fail(),
+    senderName: text(mail.senderName, 400),
+    senderAddress: text(mail.senderAddress, 400),
+    receivedAt: moment(mail.receivedAt),
+    subject: text(mail.subject, 1_000),
+    text: text(mail.text, 10_000),
+    truncated: flag(mail.truncated),
+    linkCount: count(mail.linkCount),
+    matched: list(mail.matched, 4, (item) => oneOf(item, sensitivities)),
+    checkedKeywords: list(mail.checkedKeywords, MAIL_LIMITS.maxBlockedKeywords, (keyword) => text(keyword, MAIL_LIMITS.maxKeywordLength)),
+    foreignLanguage: optional(mail.foreignLanguage, (language) => text(language, 20)),
+    impersonation: optional(mail.impersonation, (note) => text(note, 200)),
+    state: oneOf(mail.state, states),
+    conclusion: optional(mail.conclusion, readConclusion),
+    done: flag(mail.done),
+    bucketOverride: optional(mail.bucketOverride, (bucket) => oneOf(bucket, buckets)),
+    important: flag(mail.important),
+    drafts: list(mail.drafts, MAX_DRAFTS, readDraft),
+    translation: optional(mail.translation, readTranslation),
+    pendingRequests: list(mail.pendingRequests, 50, (key) => text(key, 300)),
+  }
+}
+
+export const MAX_DRAFTS = 20
+
+export function parseMailReport(value: unknown): StoredReport | null {
+  return parse(() => {
+    const report = record(value)
+    return {
+      reportId: identifier(report.reportId),
+      date: day(report.date),
+      createdAt: moment(report.createdAt),
+      status: oneOf(report.status, statuses),
+      mails: list(report.mails, 5_000, readMail),
+      filtered: list(report.filtered, 20_000, (item) => {
+        const mail = record(item)
+        return { mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), reason: oneOf(mail.reason, blockReasons) }
+      }),
+      skipped: Object.fromEntries(Object.entries(record(report.skipped)).slice(0, 100).map(([mailboxId, skipped]) => [identifier(mailboxId), count(skipped)])),
+      failedMailboxIds: list(report.failedMailboxIds, 100, identifier),
+      lateGeneratedAt: optional(report.lateGeneratedAt, moment),
+      aiFamily: optional(report.aiFamily, (family) => oneOf(family, mailAiFamilies)),
+    }
+  })
+}
+
+export function parseMailReminders(value: unknown): readonly StoredReminder[] | null {
+  return parse(() => list(record(value).reminders, 1_000, (item) => {
+    const reminder = record(item)
+    return { mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000) }
+  }))
+}
