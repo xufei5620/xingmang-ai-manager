@@ -47,11 +47,12 @@ describe('agent tool facts', () => {
 
   it('claims the signed-in account only for a config proven to belong to it', () => {
     expect(tool('claude', facts())?.source).toBe('account')
-    for (const own of [{ configurationOwnership: 'manual' }, { configurationOwnership: 'unknown' }, { configurationOwnership: 'changed' }, { matchesRelay: false }, { hasApiKey: false }]) {
+    for (const own of [{ configurationOwnership: 'unknown' }, { configurationOwnership: 'manual', matchesRelay: false }, { configurationOwnership: 'changed' }, { matchesRelay: false }, { hasApiKey: false }]) {
       const view = tool('claude', facts({ providers: { claude: provider(own) } }))
       expect(view?.source, JSON.stringify(own)).toBeNull()
       expect(view?.modelId).toBeNull()
     }
+    expect(tool('claude', facts({ providers: { claude: provider({ configurationOwnership: 'manual' }) } }))).toMatchObject({ source: 'customer-own-credential', modelId: null })
     expect(tool('claude', facts({ rest: { officialProviders: ['claude'] } }))?.source).toBe('official')
     expect(tool('codex', facts({ providers: { codex: provider({ codexAuthMode: 'chatgpt' }) } }))?.source).toBe('official')
   })
