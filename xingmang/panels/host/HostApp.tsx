@@ -386,6 +386,8 @@ export function HostApp(props: HostAppProps) {
           openPage('home', 'sidebar')
         },
         openConversation,
+        chat,
+        chatState,
       })
     }
     if (!chat) return null
@@ -458,7 +460,7 @@ export function HostApp(props: HostAppProps) {
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
-      onBack={trail.current === 'conversation' || trail.current === 'teamwork' ? goBack : undefined}
+      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || activePage?.insideApp ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),

@@ -193,6 +193,10 @@ const uiDomainMethods = {
   ],
 
   // 智能编程（coding）
+  coding: [
+    'getWorkspace', 'addProject', 'removeProject', 'restoreProject', 'createConversation', 'openConversation', 'saveLayout', 'openFolder',
+    'listChanges', 'setChangeViewed', 'addTask', 'setTaskDone', 'assignTask',
+  ],
 
   // 电脑操控（desktopControl）
 
