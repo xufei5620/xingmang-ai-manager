@@ -192,7 +192,7 @@ describe('the list of frequent senders', () => {
 
   it('says where the names come from, in settings and before the customer agreed', () => {
     expect(draw({ screen: 'settings' })).toContain(note)
-    expect(draw({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' })).toContain(note)
+    expect(draw({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' }, { state: { ...mailState, enabled: false } })).toContain(note)
   })
 
   it('says nothing when there are no names', () => {
