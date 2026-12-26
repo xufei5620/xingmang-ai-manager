@@ -230,7 +230,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
 
   function applyBalance(balance: BillingBalanceSnapshot) {
     apply((current) => applyBalanceSnapshot(current, balance))
-    options.chat?.noteBalance(balance.displayAmount, `¥${balance.displayAmount.toFixed(2)}`)
+    options.chat?.noteBalance(balance.displayAmount, `$${balance.displayAmount.toFixed(2)}`)
   }
 
   async function readBalance(): Promise<string | undefined> {
