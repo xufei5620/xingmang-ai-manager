@@ -203,7 +203,7 @@ function patchChanges(input: unknown): PatchChange[] | null {
   if (lines.length < 3 || lines[0] !== '*** Begin Patch' || lines.pop() !== '*** End Patch') return null
   const changes: PatchChange[] = []
   for (const line of lines.slice(1)) {
-    if (/[\0-\x08\x0b-\x1f\x7f-\x9f]/.test(line)) return null
+    if (/[\0-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]/.test(line)) return null
     if (!line.trim().startsWith('***')) {
       const change = changes.at(-1)
       if (!change) return null

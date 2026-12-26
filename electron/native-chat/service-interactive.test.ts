@@ -297,7 +297,7 @@ describe('native chat interactive prompts', () => {
       patch(...update, '*** Delete File: AGENTS.md'), patch(...update, ' *** Delete File: README.md'), patch('*** Add File: a.txt', '+a', '\t*** Delete File: README.md'),
       patch('*** Update File: AGENTS.md', '*** Move to: b.md', '@@', '+a'), patch('*** Add File:  a.txt', '+a'), patch('*** Add File: a.txt ', '+a'), patch('*** Add File: ../a.txt', '+a'),
       patch(...update, '*** End Patch', '*** Add File: b.txt'), patch(...update, '\u0085*** Delete File: README.md'), patch(...update, '\r*** Delete File: README.md'),
-      patch('*** Environment ID: x', ...update), patch(), patch('+a', ...update), '<<EOF\n' + patch(...update) + '\nEOF', '', undefined, 1,
+      patch('*** Environment ID: x', ...update), patch(...update, '+a\u2028b'), patch(), patch('+a', ...update), '<<EOF\n' + patch(...update) + '\nEOF', '', undefined, 1,
     ]) expect([input, approval('apply_patch', { input, ...wider })?.complete]).toEqual([input, false])
     expect(approval('apply_patch', { input: patch(...update), path: 'x', ...wider })).toMatchObject({ complete: false })
   })
@@ -559,9 +559,11 @@ describe('native chat interactive prompts', () => {
       expect(write.writeTargets).toEqual([{ absolutePath: file, change: 'create' }])
       const patch = build('fileChange', { changes: [{ path: file, kind: { type: 'add' }, diff: 'a\n' }] })
       expect(patch.approval.complete).toBe(true)
-      expect(write.unchanged() && patch.unchanged()).toBe(true)
+      const text = build('apply_patch', { input: '*** Begin Patch\n*** Add File: site/css/main.css\n+a\n*** End Patch', sandbox_permissions: 'workspace-write' })
+      expect(text.approval).toMatchObject({ complete: true, files: [{ displayName: 'site/css/main.css', previewDiff: '+a' }] })
+      expect(write.unchanged() && patch.unchanged() && text.unchanged()).toBe(true)
       fs.mkdirSync(path.join(root, 'site'))
-      expect(write.unchanged() || patch.unchanged()).toBe(false)
+      expect(write.unchanged() || patch.unchanged() || text.unchanged()).toBe(false)
       // Editing needs a file that is there.
       expect(build('Edit', { file_path: file, old_string: 'a', new_string: 'b' }).approval.complete).toBe(false)
     })
