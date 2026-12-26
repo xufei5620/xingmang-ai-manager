@@ -78,6 +78,10 @@ export default function register({ check, open }) {
   })
 
   check('keyboard completes login, registration, and password reset flows while blocking IME Enter', async (page) => {
+    // Switching forms focuses the email field one frame later and moves the caret to
+    // its end. Filling before that would append to the old address instead of replacing it.
+    const emailFocused = () => page.locator('[data-login-field="u"]:focus').waitFor()
+
     // 1. IME Enter (keyCode 229) must never submit.
     await openLogin('登录1_登录')
     const idInput = page.locator('[data-login-field="u"]')
@@ -99,6 +103,7 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '注册' }).focus()
     await page.keyboard.press('Enter')
     await page.getByRole('heading', { name: '创建账号' }).waitFor()
+    await emailFocused()
     await page.locator('[data-login-field="u"]').fill('newbie@example.com')
     await page.keyboard.press('Enter')
     await page.locator('[data-login-field="c6"]').waitFor()
@@ -119,6 +124,7 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '忘记密码？' }).focus()
     await page.keyboard.press('Enter')
     await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    await emailFocused()
     await page.locator('[data-login-field="u"]').fill('alex@example.com')
     await page.keyboard.press('Enter')
     await page.locator('[data-login-field="lnk"]').waitFor()

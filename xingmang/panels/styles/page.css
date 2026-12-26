@@ -8,6 +8,8 @@
 .xm-page-header { position: relative; flex: none; height: 56px; padding: 12px 150px 0 24px; display: flex; align-items: center; gap: 10px; }
 .xm-page-header.with-back { padding-left: 12px; }
 .xm-page-header > h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.xm-page-header.with-media { padding-left: 10px; gap: 8px; }
+.xm-page-header.with-media > h1 { font-size: 20px; margin-left: 6px; }
 [data-platform='macos'] .xm-page-header { padding-right: 24px; }
 .xm-page-divider { width: 1px; height: 18px; background: var(--line-2); flex: none; margin: 0 4px 0 -4px; }
 
