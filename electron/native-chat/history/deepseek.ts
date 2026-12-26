@@ -5,7 +5,8 @@ import type { ChatMessageAttachmentInput } from '../types'
 import {
   forEachJsonLine,
   historyReadFailed,
-  isPathInside,
+  historyTooLarge,
+  isInsideRecordRoot,
   listChildDirectories,
   readHistoryFile,
   sameProjectFolder,
@@ -17,6 +18,7 @@ import {
   createHistoryTurn,
   toIsoTime,
   type HistoryFileChangeInput,
+  buildHistoryPathScope,
   type HistoryPathScope,
   type HistoryStepInput,
   type HistoryStepResult,
@@ -24,7 +26,7 @@ import {
   type HistoryTurnEnd,
 } from './transcript'
 import type { HistoryMessageRecord, NativeChatHistorySource } from './types'
-import { decompressZstdFrames } from './zstd-frames'
+import { ZstdOutputLimitError, decompressZstdFrames } from './zstd-frames'
 
 const WORKER_SESSION_ID_RE = /^xm-dsh-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const VENDOR_SESSION_ID_RE = /^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -309,7 +311,7 @@ export function createDeepSeekHistorySource(options: DeepSeekHistoryOptions): Na
     const home = text(state.dshHomeDir)
     const sessionsDir = text(state.sessionsDir) || path.join(home, 'sessions')
     // 位置是从文件里读来的，只认得出是自己的目录才跟过去。
-    const homeRoot = [options.stateDir, options.sharedHomeDir].find((root) => root !== undefined && path.isAbsolute(sessionsDir) && isPathInside(root, sessionsDir))
+    const homeRoot = [options.stateDir, options.sharedHomeDir].find((root) => root !== undefined && path.isAbsolute(sessionsDir) && isInsideRecordRoot(root, sessionsDir))
     if (!home || !homeRoot) throw historyReadFailed('deepseek record outside of its root')
     return { vendorSessionId: text(state.vendorSessionId), sessionsDir, homeRoot, cwd: state.cwd }
   }
@@ -333,13 +335,11 @@ export function createDeepSeekHistorySource(options: DeepSeekHistoryOptions): Na
     let record: { content: Buffer; truncated: boolean }
     try {
       record = await decompressZstdFrames(compressed, MAX_RECORD_BYTES)
-    } catch {
-      throw historyReadFailed('deepseek record too large')
+    } catch (error) {
+      if (error instanceof ZstdOutputLimitError) throw historyTooLarge('deepseek record too large')
+      throw historyReadFailed('deepseek record malformed')
     }
-    const parser = createDeepSeekTranscriptParser({
-      projectFolders: [input.projectFolder, text(state.cwd)],
-      userHome: options.userHome,
-    })
+    const parser = createDeepSeekTranscriptParser(buildHistoryPathScope([input.projectFolder, text(state.cwd)], options.userHome))
     const lines = await forEachJsonLine(record.content, { maximumLineBytes: MAX_LINE_BYTES, signal: input.signal }, (row) => parser.row(row))
     const { header, unrecognized, ...transcript } = parser.finish()
     if (!header || header.id !== state.vendorSessionId) throw historyReadFailed('deepseek record malformed')

@@ -17,7 +17,7 @@ import {
   NativeChatAdapterError,
   type ChatMessageAttachmentInput,
 } from '../types'
-import { assertHistoryFile, historyReadFailed, sameProjectFolder, throwIfAborted } from './history-files'
+import { assertHistoryFile, historyReadFailed, sameProjectFolder, stripVerbatimPrefix, throwIfAborted } from './history-files'
 import {
   COMPACTED_NOTICE,
   UNKNOWN_TIME,
@@ -26,6 +26,7 @@ import {
   createHistoryTurn,
   toIsoTime,
   type HistoryFileChangeInput,
+  buildHistoryPathScope,
   type HistoryPathScope,
   type HistoryStepResult,
   type HistoryTurnBuilder,
@@ -309,8 +310,8 @@ export function createCodexHistorySource(options: CodexHistoryOptions): NativeCh
     const thread = isRecord(result) && isRecord(result.thread) ? result.thread : null
     if (!thread || thread.id !== input.nativeSessionId) throw historyReadFailed('codex thread malformed')
     if (!sameProjectFolder(thread.cwd, input.projectFolder)) throw historyReadFailed('codex thread belongs to another folder')
-    assertHistoryFile(codexHome, text(thread.path), MAX_ROLLOUT_BYTES)
-    const scope: HistoryPathScope = { projectFolders: [input.projectFolder, text(thread.cwd)], userHome: options.userHome }
+    assertHistoryFile(codexHome, stripVerbatimPrefix(text(thread.path)), MAX_ROLLOUT_BYTES)
+    const scope = buildHistoryPathScope([input.projectFolder, stripVerbatimPrefix(text(thread.cwd))], options.userHome)
     const turns = await readTurns(client, input, scope)
     return {
       ...turns,
