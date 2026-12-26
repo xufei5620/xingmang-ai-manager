@@ -364,6 +364,27 @@ type TurnMethods = Pick<ChatDomainService, 'sendMessage' | 'stopTurn' | 'respond
 export function createTurns(deps: TurnDeps) {
   const { scope, store } = deps
   const active = new Map<string, ReturnType<typeof begin>>()
+  // Messages that wait for the last tool to be put away. Nothing of them has
+  // left yet, so stopping the conversation has to stop them as well.
+  const waiting = new Map<string, Set<() => void>>()
+
+  async function wait(conversationId: string, work: Promise<unknown>): Promise<void> {
+    const waiters = waiting.get(conversationId) ?? new Set()
+    waiting.set(conversationId, waiters)
+    let cancel = () => {}
+    const cancelled = new Promise<true>(resolve => { cancel = () => resolve(true) })
+    waiters.add(cancel)
+    try {
+      if (await Promise.race([cancelled, work.then(() => false)])) reject('TURN_NOT_RUNNING')
+    } finally {
+      waiters.delete(cancel)
+      if (!waiters.size && waiting.get(conversationId) === waiters) waiting.delete(conversationId)
+    }
+  }
+
+  function cancelWaiting(conversationId: string): void {
+    for (const cancel of waiting.get(conversationId) ?? []) cancel()
+  }
 
   async function submit(lease: UiAccountLease, value: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<Accepted> {
     const request = submission(value)
@@ -372,7 +393,7 @@ export function createTurns(deps: TurnDeps) {
     for (;;) {
       const last = active.get(conversationId)
       if (!last?.finishing() || last.lease !== lease || last.requestId === clientRequestId) break
-      await last.done
+      await wait(conversationId, last.done)
       scope.check(lease)
     }
     const running = active.get(conversationId)
@@ -407,6 +428,7 @@ export function createTurns(deps: TurnDeps) {
         if (!turn || turn.lease !== lease) reject('TURN_NOT_RUNNING')
         const stoppedTurnId = turn.turnId() ?? null
         if (turnId && stoppedTurnId !== turnId) reject('TURN_MISMATCH')
+        cancelWaiting(conversationId)
         await turn.stop()
         return { conversationId, stoppedTurnId, runState: 'idle' as const }
       })

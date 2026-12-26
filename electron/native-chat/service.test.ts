@@ -511,6 +511,26 @@ describe('M1-27 native chat service', () => {
     expect(await f.send(id)).toMatchObject({ ok: true })
   })
 
+  it('does not send a message that was stopped while the last tool was still being put away', async () => {
+    const f = fixture({ defaultScript: { deltas: ['好'], completionText: '好' }, closeDelayMs: 300 })
+    const id = await f.create()
+    let next: ReturnType<typeof f.chat.submitTurn> | undefined
+    let stopped: ReturnType<typeof f.chat.stopTurn> | undefined
+    f.chat.subscribe(event => {
+      if (event.type !== 'turn-completed' || next) return
+      next = f.chat.submitTurn(f.input(id, 'second'), 'home')
+      stopped = new Promise(resolve => setTimeout(resolve, 20)).then(() => f.chat.stopTurn({ conversationId: id }))
+    })
+    expect(await f.send(id)).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(stopped).toBeDefined())
+    expect(await stopped).toMatchObject({ ok: true })
+    expect(await next).toMatchObject({ outcome: 'not-sent' })
+    await f.idle()
+    expect(f.operations.flatMap(operation => operation.getCalls().sendMessage)).toHaveLength(1)
+    // Its number was never used, so the customer may send the same draft after all.
+    expect(await f.send(id, 'second')).toMatchObject({ ok: true })
+  })
+
   it('takes the next message as soon as the answer is complete on screen', async () => {
     const f = fixture({ defaultScript: { deltas: ['好'], completionText: '好' } })
     const id = await f.create()
