@@ -1,0 +1,157 @@
+import type { ReactNode } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { idleAssistant, sampleAssistant, sampleAssets, sampleBoards, sampleEditable, sampleImageProviders, sampleKit, samplePrompts, sampleSelections, sampleTurns, sampleVersions, sampleVideoProviders } from '../../fixtures/canvas'
+import { CanvasBoard, type CanvasBoardProps } from './board/CanvasBoard'
+import { startHistory } from './board/board-history'
+import type { BoardNode } from './board/board-model'
+import { CreationAssistant } from './board/CreationAssistant'
+import { CanvasColumn } from './CanvasColumn'
+import { EditImagePage, type EditImagePageProps } from './EditImagePage'
+import { ImageGenerationPage } from './GenerationPages'
+import { AllBoardsPage, AssetsPage, PromptLibraryPage } from './LibraryPages'
+import { ProductKitPage } from './ProductKitPage'
+import type { CanvasFeatures, GenerationOptions, GenerationOutput } from './types'
+import { UpscalePage } from './UpscalePage'
+
+const nothing = vi.fn()
+const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
+const options: GenerationOptions = { image: sampleImageProviders, video: sampleVideoProviders, selections: sampleSelections, onSelectionChange: nothing, onRecharge: nothing, onChooseFolder: nothing }
+const picture: BoardNode = { id: 'a', kind: 'image', title: '海报', x: 0, y: 0, width: 240, height: 180, assetId: 'asset-a', previewUrl: 'a.webp' }
+
+function draw(element: ReactNode): string {
+  return renderToStaticMarkup(element)
+}
+/** 那个字样的按钮能不能点。 */
+function button(html: string, label: string): string {
+  return html.match(new RegExp(`<button[^>]*>(?:(?!</button>).)*${label}</button>`))?.[0] ?? ''
+}
+function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<BoardNode> = [picture]): string {
+  const props: CanvasBoardProps = {
+    name: '香水新品', features: everything, history: startHistory({ nodes, edges: [] }), onHistoryChange: nothing, prompt: '改成傍晚', onPromptChange: nothing, options, initialSelection: ['a'], assistantOpen: false,
+    assistant: { state: idleAssistant, provider: { name: 'DeepSeek', logo: 'deepseek' }, onAsk: nothing, onAdd: nothing, onGenerate: nothing },
+    onAssistantToggle: nothing, onRetrySave: nothing, onRename: nothing, onDuplicate: nothing, onSaveTemplate: nothing, onDelete: nothing, onGenerate: nothing, onRetryNode: nothing, onCheckNode: nothing, onImport: nothing,
+    onEditImage: nothing, onUpscaleImage: nothing, onExport: nothing, onNotify: nothing, ...change,
+  }
+  return draw(<CanvasBoard {...props} />)
+}
+function drawEdit(change: Partial<EditImagePageProps> = {}): string {
+  const props: EditImagePageProps = {
+    features: everything, image: sampleEditable, versions: sampleVersions, currentVersionId: 'current', backgrounds: [], options, onPickImage: nothing, onStop: nothing, onRetry: nothing, onCheck: nothing, onSubmit: nothing,
+    onCrop: nothing, onUndo: nothing, onOpenVersion: nothing, onAddToBoard: nothing, onDownload: nothing, onNotify: nothing, ...change,
+  }
+  return draw(<EditImagePage {...props} />)
+}
+function drawTurn(output: GenerationOutput, change: Partial<GenerationOptions> = {}): string {
+  return draw(
+    <ImageGenerationPage
+      features={everything} turns={[{ id: 'turn', prompt: '水面', detail: '', outputs: [output] }]} options={{ ...options, ...change }}
+      prompt={{ text: '', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }}
+      actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }}
+      onAddToBoard={nothing} onEdit={nothing} onUpscale={nothing} onDownload={nothing}
+    />,
+  )
+}
+
+describe('canvas features switched off from outside', () => {
+  const off: CanvasFeatures = { ...everything, video: false, audio: false }
+
+  it('lists only the pages that work, and no heading without pages', () => {
+    const column = (features: CanvasFeatures) => draw(<CanvasColumn section="all" boardId={undefined} boards={sampleBoards} features={features} onOpen={nothing} onOpenBoard={nothing} />)
+    expect(column(everything)).toContain('生成视频')
+    expect(column(off)).not.toContain('视频')
+    expect(column({ ...off, image: false, kit: false, upscale: false, prompts: false, templates: false })).not.toMatch(/生成图片|商品套图|高清放大|提示词库|画布模板/)
+  })
+
+  it('shows no way into video on the board, in the assistant, or among the assets', () => {
+    expect(drawBoard()).toContain('视频')
+    expect(drawBoard({ features: off })).not.toMatch(/视频|声音/)
+    expect(drawBoard({ features: off, assistantOpen: true })).not.toContain('视频')
+    expect(draw(<AssetsPage kinds={['image']} assets={sampleAssets.filter(({ kind }) => kind === 'image')} onOpen={nothing} onUpload={nothing} onAddToBoard={nothing} onEdit={nothing} onDownload={nothing} onDelete={nothing} />)).not.toContain('素材类型')
+  })
+
+  it('keeps cropping when nothing else works', () => {
+    const bare: CanvasFeatures = { image: false, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false }
+    expect(drawEdit({ features: bare })).toContain('裁剪')
+    expect(drawEdit({ features: bare })).not.toMatch(/抠图<|局部修改|生成<\/button>/)
+    expect(drawBoard({ features: bare })).not.toMatch(/创作助手|描述你想生成的图片|局部修改|放大<\/button>/)
+  })
+})
+
+describe('canvas money wording', () => {
+  it('says what a paid button will do before it is clicked', () => {
+    expect(button(drawBoard(), '生成')).toContain('title="生成 4 张图片，按用量扣费"')
+    expect(button(drawEdit({ start: { tool: 'angle' } }), '生成')).toContain('按用量扣费')
+    expect(button(draw(<UpscalePage image={sampleEditable} recent={[]} onPickImage={nothing} onChoose={nothing} onUpscale={nothing} />), '放大并下载')).toContain('在本机处理，不扣费')
+    expect(drawEdit({ start: { tool: 'cutout' } })).toContain('在本机处理，不扣费')
+  })
+
+  it('turns every paid button off and says why when offline or out of money', () => {
+    for (const [block, reason] of [['offline', '网络已断开'], ['insufficient-balance', '余额不足'], ['folder-not-ready', '素材文件夹']] as const) {
+      const stopped = { ...options, block }
+      const kit = draw(<ProductKitPage {...sampleKit} items={[]} options={stopped} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+      const assistant = draw(<CreationAssistant state={sampleAssistant('added')} provider={{ name: 'DeepSeek', logo: 'deepseek' }} options={stopped} features={everything} onAsk={nothing} onAdd={nothing} onGenerate={nothing} onClose={nothing} />)
+      for (const [html, label] of [[drawBoard({ options: stopped }), '生成'], [drawEdit({ options: stopped, start: { tool: 'angle' } }), '生成'], [kit, '生成套图'], [assistant, '生成 3 张'], [drawTurn({ id: '1', status: 'failed', charge: 'unknown' }, { block }), '重试']] as const) {
+        expect(html).toContain(reason)
+        expect(button(html, label)).toContain('disabled=""')
+      }
+    }
+  })
+
+  it('cannot be submitted without a model that does the job', () => {
+    expect(button(drawBoard({ options: { ...options, image: [] } }), '生成')).toContain('disabled=""')
+    expect(drawBoard({ options: { ...options, image: [] } })).toContain('暂无可用模型')
+  })
+
+  it('never says nothing was charged unless that is known', () => {
+    expect(drawTurn({ id: '1', status: 'failed', charge: 'not-charged' })).toContain('未扣费')
+    for (const html of [drawTurn({ id: '1', status: 'failed', charge: 'unknown' }), drawTurn({ id: '1', status: 'unconfirmed' }), drawBoard({}, [{ ...picture, state: 'failed' }]), drawBoard({}, [{ ...picture, state: 'unconfirmed' }])]) {
+      expect(html).toContain('可能已扣费')
+      expect(html).not.toContain('未扣费')
+    }
+    expect(drawTurn({ id: '1', status: 'unsaved' })).toMatch(/已经生成并扣费.*重新保存/)
+    expect(drawTurn({ id: '1', status: 'failed', charge: 'not-charged', message: '图片太大' })).toContain('图片太大（未扣费）')
+  })
+
+  it('asks only to look the result up when it is unclear, never to generate again', () => {
+    const html = drawEdit({ start: { tool: 'angle' }, outputs: [{ id: '1', status: 'unconfirmed' }, { id: '2', status: 'running' }] })
+    expect(html).toContain('查询结果')
+    expect(html).not.toContain('重试')
+    expect(html).toContain('正在生成，还有 1 张')
+    expect(button(html, '生成')).toContain('disabled=""')
+  })
+})
+
+describe('canvas saving', () => {
+  it('never claims to be saved, and says so when it is not', () => {
+    expect(drawBoard()).not.toMatch(/已保存|未能保存/)
+    expect(drawBoard({ saveProblem: 'failed' })).toContain('未能保存，点此重试')
+    expect(drawBoard({ saveProblem: 'changed-elsewhere' })).toContain('在别处改过')
+  })
+
+  it('lists boards that cannot be opened instead of hiding them', () => {
+    const html = draw(<AllBoardsPage boards={[{ id: 'x', name: '旧画布', editedLabel: '昨天', problem: 'damaged' }]} onNew={nothing} onOpen={nothing} />)
+    expect(html).toContain('旧画布')
+    expect(html).toContain('原文件还留着')
+    expect(html).toMatch(/canvas-board-card" disabled=""/)
+  })
+})
+
+describe('canvas board', () => {
+  it('gives all nodes one Tab stop and names them for screen readers', () => {
+    const html = drawBoard({}, [picture, { ...picture, id: 'b', x: 300 }, { ...picture, id: 'c', x: 600 }])
+    expect(html.match(/data-node="\w+" role="group" tabindex="0"/gi)).toHaveLength(1)
+    expect(html).toContain('海报，已选中')
+  })
+
+  it('hides the prompt when a video, a sound or a group is selected', () => {
+    for (const kind of ['video', 'audio', 'group'] as const) expect(drawBoard({}, [{ ...picture, kind }])).not.toContain('描述你想生成')
+    expect(drawBoard({}, [{ ...picture, kind: 'text' }])).toContain('描述你想生成的图片')
+  })
+
+  it('lets prompts be kept', () => {
+    const html = draw(<PromptLibraryPage prompts={samplePrompts.map((prompt, index) => ({ ...prompt, favorite: index === 0 }))} onUse={nothing} onCopy={nothing} onFavorite={nothing} />)
+    expect(html.match(/aria-label="取消收藏"/g)).toHaveLength(1)
+    expect(sampleTurns().length).toBeGreaterThan(0)
+  })
+})

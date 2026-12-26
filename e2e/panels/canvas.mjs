@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict'
+
+const boardScreen = '应用2_无限画布'
+const sections = ['应用2_生成图片', '应用2_生成视频', '应用2_修改图片1_圈选', '应用2_修改图片4_调整角度', '应用2_修改图片5_更换背景', '应用2_修改图片6_扩展画面', '应用2_商品套图', '应用2_高清放大', '应用2_全部画布', '应用2_我的素材', '应用2_提示词库', '应用2_画布模板']
+
+export default function register({ check, open }) {
+  const openBoard = (scenario = boardScreen) => open(scenario, '.canvas-board')
+  /** 界面稿没有画的几种，见 preview/pages/canvas.tsx 的 extraScreen。 */
+  async function openExtra(page, name, ready = '.canvas-board') {
+    await openBoard()
+    await page.goto(`${page.url()}&canvas=${name}`)
+    await page.locator(ready).first().waitFor()
+  }
+  const node = (page, id) => page.locator(`[data-node="${id}"]`)
+  const nodeCount = (page) => page.locator('[data-node]').count()
+  const lineCount = (page) => page.locator('[data-edge]').count()
+  const selectedIds = (page) => page.locator('[data-node].selected').evaluateAll((nodes) => nodes.map((item) => item.getAttribute('data-node')))
+  const placeOf = (page, id) => node(page, id).evaluate((item) => ({ x: item.offsetLeft, y: item.offsetTop, width: item.offsetWidth, height: item.offsetHeight }))
+  const worldOf = (page) => page.locator('.canvas-world').evaluate((world) => { const { a, e, f } = new DOMMatrix(world.style.transform); return { scale: a, x: e, y: f } })
+  async function middle(locator) {
+    const box = await locator.boundingBox()
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+  }
+  async function drag(page, from, to, release = true) {
+    await page.mouse.move(from.x, from.y)
+    await page.mouse.down()
+    await page.mouse.move(to.x, to.y, { steps: 6 })
+    if (release) await page.mouse.up()
+  }
+
+  check('canvas nodes can be dragged, undone and redone, and Escape cancels a drag halfway', async (page) => {
+    await openBoard()
+    const start = await placeOf(page, 'product')
+    const from = await middle(node(page, 'product'))
+    await drag(page, from, { x: from.x + 60, y: from.y + 40 })
+    assert.deepEqual(await placeOf(page, 'product'), { ...start, x: start.x + 60, y: start.y + 40 })
+    await page.keyboard.press('Control+z')
+    assert.deepEqual(await placeOf(page, 'product'), start)
+    await page.keyboard.press('Control+Shift+z')
+    assert.equal((await placeOf(page, 'product')).x, start.x + 60)
+    await page.keyboard.press('Control+z')
+
+    await drag(page, from, { x: from.x + 90, y: from.y }, false)
+    assert.equal((await placeOf(page, 'product')).x, start.x + 90)
+    await page.keyboard.press('Escape')
+    await page.mouse.up()
+    assert.deepEqual(await placeOf(page, 'product'), start)
+    assert.equal(await page.getByRole('button', { name: '撤销' }).getAttribute('aria-disabled'), 'true')
+  })
+
+  check('canvas lines connect, refuse to go in circles, and can be deleted', async (page) => {
+    await openBoard()
+    const before = await lineCount(page)
+    await drag(page, await middle(page.locator('[data-port="text"]')), await middle(node(page, 'banner')))
+    assert.equal(await lineCount(page), before + 1)
+    await drag(page, await middle(page.locator('[data-port="banner"]')), await middle(node(page, 'product')))
+    assert.equal(await lineCount(page), before + 1)
+    const point = await page.locator('[data-edge="product-poster"] .hit').evaluate((path) => {
+      const at = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM())
+      return { x: at.x, y: at.y }
+    })
+    await page.mouse.click(point.x, point.y)
+    await page.keyboard.press('Delete')
+    assert.equal(await page.locator('[data-edge="product-poster"]').count(), 0)
+  })
+
+  check('canvas zoom keeps the point under the mouse, space pans, and an unsaved view does not run away while dragging', async (page) => {
+    await openBoard()
+    const mouse = await middle(node(page, 'product'))
+    const before = await worldOf(page)
+    await page.mouse.move(mouse.x, mouse.y)
+    await page.keyboard.down('Control')
+    await page.mouse.wheel(0, -200)
+    await page.keyboard.up('Control')
+    await page.waitForFunction((scale) => new DOMMatrix(document.querySelector('.canvas-world').style.transform).a > scale, before.scale)
+    const after = await middle(node(page, 'product'))
+    assert.ok(Math.abs(after.x - mouse.x) < 1 && Math.abs(after.y - mouse.y) < 1)
+
+    const panned = await worldOf(page)
+    await page.keyboard.down(' ')
+    await drag(page, mouse, { x: mouse.x + 50, y: mouse.y + 30 })
+    await page.keyboard.up(' ')
+    const moved = await worldOf(page)
+    assert.deepEqual([Math.round(moved.x - panned.x), Math.round(moved.y - panned.y), moved.scale], [50, 30, panned.scale])
+    assert.deepEqual(await selectedIds(page), ['poster'])
+
+    await open('应用2_全部画布', '.canvas-board-card')
+    await page.locator('.canvas-board-card').nth(1).click()
+    const banner = node(page, 'banner')
+    await banner.waitFor()
+    const start = await middle(banner)
+    await drag(page, start, { x: start.x + 120, y: start.y })
+    assert.ok(Math.abs((await middle(banner)).x - start.x - 120) < 1.5)
+  })
+
+  check('canvas marquee, groups and resizing work together', async (page) => {
+    await openBoard()
+    await page.keyboard.press('Escape')
+    const board = await page.locator('.canvas-board').boundingBox()
+    await drag(page, { x: board.x + 160, y: board.y + 60 }, { x: board.x + 330, y: board.y + 380 })
+    assert.deepEqual((await selectedIds(page)).sort(), ['product', 'reference'])
+    await page.keyboard.press('Control+g')
+    const group = page.locator('.canvas-node.group')
+    assert.equal(await group.count(), 1)
+    const start = await placeOf(page, 'product')
+    const box = await group.boundingBox()
+    await drag(page, { x: box.x + 8, y: box.y + box.height - 6 }, { x: box.x + 8, y: box.y + box.height + 44 })
+    assert.equal((await placeOf(page, 'product')).y, start.y + 50)
+
+    await node(page, 'poster').click()
+    const poster = await placeOf(page, 'poster')
+    const corner = await middle(page.locator('[data-resize="poster"]'))
+    await drag(page, corner, { x: corner.x + 60, y: corner.y + 85 })
+    const larger = await placeOf(page, 'poster')
+    assert.ok(larger.width > poster.width)
+    assert.ok(Math.abs((larger.height - 25) / larger.width - (poster.height - 25) / poster.width) < .01)
+  })
+
+  check('clicking one of several selected canvas nodes keeps only that one', async (page) => {
+    await openBoard()
+    await node(page, 'product').click()
+    await page.keyboard.press('Control+a')
+    assert.equal((await selectedIds(page)).length, 6)
+    await node(page, 'product').click()
+    assert.deepEqual(await selectedIds(page), ['product'])
+    await node(page, 'text').click({ modifiers: ['Shift'] })
+    assert.deepEqual((await selectedIds(page)).sort(), ['product', 'text'])
+  })
+
+  check('canvas right-click menu acts on the node, never on the board behind the menu', async (page) => {
+    await openBoard()
+    const count = await nodeCount(page)
+    const place = await placeOf(page, 'text')
+    await node(page, 'text').click({ button: 'right' })
+    await page.keyboard.press('ArrowDown')
+    assert.deepEqual(await placeOf(page, 'text'), place)
+    await page.getByRole('menu').getByRole('menuitem', { name: '创建副本' }).click()
+    assert.equal(await nodeCount(page), count + 1)
+    await node(page, 'text').click({ button: 'right' })
+    await page.getByRole('menu').getByRole('menuitem', { name: '删除' }).click()
+    assert.equal(await node(page, 'text').count(), 0)
+    await page.keyboard.press('Control+z')
+    assert.equal(await node(page, 'text').count(), 1)
+  })
+
+  check('choosing a size in the canvas prompt does not drop the selected picture', async (page) => {
+    await openBoard()
+    await page.locator('.canvas-board-prompt .canvas-chip').first().click()
+    await page.getByRole('menu').getByRole('radio', { name: '2 张' }).click()
+    assert.deepEqual(await selectedIds(page), ['poster'])
+  })
+
+  check('canvas copy, cut, paste and text editing work from the keyboard', async (page) => {
+    await openBoard()
+    const count = await nodeCount(page)
+    await node(page, 'product').click()
+    await page.keyboard.press('Control+c')
+    await page.keyboard.press('Control+v')
+    assert.equal(await nodeCount(page), count + 1)
+    await page.keyboard.press('Control+x')
+    assert.equal(await nodeCount(page), count)
+    await page.keyboard.press('Control+v')
+    assert.equal(await nodeCount(page), count + 1)
+
+    await node(page, 'text').dblclick()
+    await page.keyboard.type('新的文字')
+    await page.keyboard.press('Escape')
+    assert.equal(await node(page, 'text').locator('.canvas-node-text').textContent(), '新的文字')
+    await page.keyboard.press('Control+z')
+    assert.equal(await node(page, 'text').locator('.canvas-node-text').textContent(), '橙香，夏日，简洁，预留文字区域')
+  })
+
+  check('canvas can be used without a mouse and Tab stops once for all nodes', async (page) => {
+    await openBoard()
+    await page.keyboard.press('Escape')
+    assert.equal(await page.locator('[data-node][tabindex="0"]').count(), 1)
+    await node(page, 'product').focus()
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('data-node')), 'poster')
+    await page.keyboard.press('Enter')
+    assert.deepEqual(await selectedIds(page), ['poster'])
+    const start = await placeOf(page, 'poster')
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('Shift+ArrowRight')
+    assert.equal((await placeOf(page, 'poster')).x, start.x + 26)
+    await page.keyboard.press('Control+z')
+    assert.equal((await placeOf(page, 'poster')).x, start.x + 4)
+
+    const order = []
+    await page.locator('.canvas-board-name').focus()
+    for (let step = 0; step < 24; step += 1) {
+      order.push(await page.evaluate(() => {
+        const current = document.activeElement
+        return current.closest('.canvas-board-header, .canvas-tools, .canvas-node-tools, .canvas-board-prompt, .canvas-zoom, [data-node]')?.className.split(' ')[0]
+      }))
+      await page.keyboard.press('Tab')
+    }
+    assert.deepEqual([...new Set(order)].filter(Boolean).slice(0, 6), ['canvas-board-header', 'canvas-tools', 'canvas-node', 'canvas-node-tools', 'canvas-board-prompt', 'canvas-zoom'])
+  })
+
+  check('deleting a canvas node offers undo that keeps later edits', async (page) => {
+    await openBoard()
+    const count = await nodeCount(page)
+    const lines = await lineCount(page)
+    await node(page, 'product').click()
+    await page.keyboard.press('Delete')
+    await page.locator('.xm-toast', { hasText: '已删除' }).waitFor()
+    await node(page, 'text').click()
+    const place = await placeOf(page, 'text')
+    await page.keyboard.press('ArrowRight')
+    await page.locator('.xm-toast').getByRole('button', { name: '撤销' }).click()
+    assert.equal(await nodeCount(page), count)
+    assert.equal(await lineCount(page), lines)
+    assert.equal((await placeOf(page, 'text')).x, place.x + 4)
+
+    await page.locator('.canvas-board-name').click()
+    await page.getByRole('menuitem', { name: '删除' }).click()
+    await page.locator('.xm-toast', { hasText: '画布已删除' }).getByRole('button', { name: '撤销' }).click()
+    assert.equal(await page.locator('.canvas-board-card', { hasText: '香水新品' }).count(), 1)
+  })
+
+  check('every paid canvas button counts a double click once', async (page) => {
+    await openBoard()
+    const count = await nodeCount(page)
+    const generate = page.locator('.canvas-board-prompt').getByRole('button', { name: '生成' })
+    assert.match(await generate.getAttribute('title'), /按用量扣费/)
+    await generate.dblclick()
+    assert.equal(await nodeCount(page), count + 4)
+
+    for (const [scenario, button] of [['应用2_修改图片1_圈选', '生成'], ['应用2_修改图片4_调整角度', '生成'], ['应用2_生成图片_失败', '重试'], ['应用2_生成图片', '重新生成']]) {
+      await open(scenario, '.canvas-section')
+      await page.getByRole('button', { name: button, exact: true }).first().dblclick()
+      await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+    }
+    await open('应用2_生成视频', '.canvas-section')
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的视频' })
+    await prompt.fill('慢慢旋转')
+    await prompt.press('Enter')
+    await prompt.press('Enter')
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+  })
+
+  check('canvas explains why paid buttons are off and what an unclear result means', async (page) => {
+    await openExtra(page, 'offline')
+    assert.equal(await page.locator('.canvas-block', { hasText: '网络已断开' }).count(), 1)
+    assert.equal(await page.locator('.canvas-board-prompt').getByRole('button', { name: '生成' }).isDisabled(), true)
+    await openExtra(page, 'noBalance', '.canvas-edit')
+    assert.equal(await page.locator('.canvas-block').getByRole('button', { name: '充值' }).count(), 1)
+    assert.equal(await page.locator('.canvas-edit').getByRole('button', { name: '生成', exact: true }).isDisabled(), true)
+    await openExtra(page, 'imageUnconfirmed', '.canvas-turns')
+    assert.equal(await page.locator('.canvas-output', { hasText: '可能已扣费' }).getByRole('button', { name: '查询结果' }).count(), 1)
+    await openExtra(page, 'editUnconfirmed', '.canvas-edit')
+    assert.equal(await page.locator('.canvas-edit-result').count(), 2)
+    await openExtra(page, 'nodeStates')
+    assert.match(await node(page, 'failed').innerText(), /未扣费/)
+    assert.match(await node(page, 'unconfirmed').innerText(), /可能已扣费/)
+    await openExtra(page, 'notSaved')
+    assert.equal(await page.getByRole('button', { name: '未能保存，点此重试' }).count(), 1)
+  })
+
+  check('canvas has no way into video when video is switched off', async (page) => {
+    for (const [name, ready] of [['noVideo', '.canvas-board'], ['noVideoAssets', '.canvas-filters'], ['noVideoAssistant', '.canvas-assistant']]) {
+      await openExtra(page, name, ready)
+      const words = await page.locator('main').innerText()
+      // 示例画布里本来就有一格“短视频”，那是内容，不是入口。
+      assert.doesNotMatch(words.replaceAll(/短视频\n/g, ''), /视频/, name)
+    }
+  })
+
+  check('canvas pages fit 960x560, 1100x700 and 1920x1080 without sideways scrolling or lost buttons', async (page) => {
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
+      await page.setViewportSize(viewport)
+      for (const scenario of [...sections, boardScreen, '应用2_创作助手2_规划']) {
+        await open(scenario, '.canvas-section, .canvas-board')
+        const lost = await page.evaluate(() => {
+          const reachable = (element) => {
+            for (let parent = element.parentElement; parent; parent = parent.parentElement) if (parent.matches('.xm-scroll-view, .canvas-versions, .canvas-world')) return true
+            return false
+          }
+          const buttons = [...document.querySelectorAll('main button, main input, main textarea')].filter((element) => element.getClientRects().length > 0 && !reachable(element))
+          return {
+            wide: document.documentElement.scrollWidth > innerWidth,
+            scrolled: [...document.querySelectorAll('.canvas-section, .canvas-edit, .canvas-board, main')].filter((element) => element.scrollTop || element.scrollLeft).length,
+            sideways: [...document.querySelectorAll('.xm-scroll-view')].filter((view) => view.scrollWidth > view.clientWidth + 1).length,
+            outside: buttons.filter((element) => { const box = element.getBoundingClientRect(); return box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1 }).map((element) => element.getAttribute('aria-label') ?? element.textContent),
+          }
+        })
+        assert.deepEqual(lost, { wide: false, scrolled: 0, sideways: 0, outside: [] }, `${scenario} ${viewport.width}x${viewport.height}`)
+      }
+    }
+  })
+
+  check('five hundred canvas nodes still follow the mouse', async (page) => {
+    await openExtra(page, 'crowded')
+    assert.equal(await nodeCount(page), 500)
+    await page.evaluate(() => {
+      window.__frames = []
+      let last = performance.now()
+      const tick = (now) => {
+        window.__frames.push(now - last)
+        last = now
+        requestAnimationFrame(tick)
+      }
+      requestAnimationFrame(tick)
+    })
+    const from = await middle(node(page, 'node-262'))
+    const start = await placeOf(page, 'node-262')
+    await page.mouse.move(from.x, from.y)
+    await page.mouse.down()
+    for (let step = 1; step <= 40; step += 1) await page.mouse.move(from.x + step * 2, from.y)
+    await page.mouse.up()
+    assert.ok((await placeOf(page, 'node-262')).x > start.x)
+    await page.keyboard.down('Control')
+    for (let step = 0; step < 30; step += 1) await page.mouse.wheel(0, -14)
+    await page.keyboard.up('Control')
+    const frames = (await page.evaluate(() => window.__frames)).sort((first, second) => first - second)
+    // 只防“整块卡住”：测试机忙的时候偶尔慢一两帧不算。
+    assert.ok(frames[Math.floor(frames.length / 2)] < 50, `middle frame ${frames[Math.floor(frames.length / 2)]} ms`)
+  })
+}

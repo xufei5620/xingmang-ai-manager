@@ -1,13 +1,16 @@
 import { Button } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
 import { classNames } from '../../ui/class-names'
-import { chargeLabel } from './generation-options'
+import { chargeLabel, spendTitle } from './generation-options'
 import { Picture } from './Picture'
-import type { GenerationOutput } from './types'
+import { useSubmitOnce } from './use-submit-once'
+import type { ChargeState, GenerationOutput } from './types'
 
 export interface OutputAction {
   icon: IconName
   label: string
+  title?: string
+  disabled?: boolean
   onClick(): void
 }
 
@@ -15,16 +18,19 @@ export interface OutputAction {
 export function PictureActions({ actions }: { actions: ReadonlyArray<OutputAction> }) {
   return (
     <span className="canvas-picture-actions">
-      {actions.map(({ icon, label, onClick }) => <button key={label} type="button" onClick={onClick}><Icon name={icon} size={17} />{label}</button>)}
+      {actions.map(({ icon, label, title, disabled, onClick }) => <button key={label} type="button" title={title} disabled={disabled} onClick={onClick}><Icon name={icon} size={17} />{label}</button>)}
     </span>
   )
 }
 
 export interface OutputRecovery {
+  /** 断网、没余额时重试也按不动。 */
+  blocked: boolean
+  /** 只重做这一张，会再扣一次费。 */
   onRetry(): void
   onEditPrompt(): void
   onRecharge(): void
-  /** 结果没查清时只去查，不再提交一次。 */
+  /** 结果没查清、图没存下来时，只去查和取回，不再提交一次。 */
   onCheck(): void
 }
 
@@ -41,17 +47,29 @@ interface Problem {
   title: string
   detail: string
   action: string
+  /** 点了会再扣一次费。 */
+  spends?: boolean
   onAction(): void
 }
 
-function describeProblem(output: GenerationOutput, recovery: OutputRecovery): Problem | null {
+function withMessage({ charge, message }: { charge: ChargeState; message?: string }): string {
+  return message ? `${message}（${chargeLabel(charge)}）` : chargeLabel(charge)
+}
+
+export function describeProblem(output: GenerationOutput, recovery: OutputRecovery): Problem | null {
   switch (output.status) {
-    case 'failed': return { icon: 'circle-alert', title: '生成失败', detail: chargeLabel(output.charge), action: '重试', onAction: recovery.onRetry }
-    case 'rejected': return { icon: 'shield-alert', title: '内容未通过审核', detail: chargeLabel(output.charge), action: '修改描述', onAction: recovery.onEditPrompt }
+    case 'failed': return { icon: 'circle-alert', title: '生成失败', detail: withMessage(output), action: '重试', spends: true, onAction: recovery.onRetry }
+    case 'rejected': return { icon: 'shield-alert', title: '内容未通过审核', detail: withMessage(output), action: '修改描述', onAction: recovery.onEditPrompt }
     case 'insufficient-balance': return { icon: 'wallet', title: '余额不足', detail: '已暂停生成', action: '充值', onAction: recovery.onRecharge }
-    case 'unconfirmed': return { icon: 'hourglass', title: '结果待核对', detail: '扣费以用量明细为准', action: '查询结果', onAction: recovery.onCheck }
+    case 'unconfirmed': return { icon: 'hourglass', title: '结果待核对', detail: '可能已扣费，查询不会再扣', action: '查询结果', onAction: recovery.onCheck }
+    case 'unsaved': return { icon: 'circle-alert', title: '图片没有存下来', detail: '已经生成并扣费，重新保存不会再扣', action: '重新保存', onAction: recovery.onCheck }
     default: return null
   }
+}
+
+export function ProblemButton({ problem, blocked }: { problem: Problem; blocked: boolean }) {
+  const once = useSubmitOnce()
+  return <Button title={problem.spends ? spendTitle('重做这一张') : undefined} disabled={problem.spends && blocked} onClick={() => once(problem.onAction)}>{problem.action}</Button>
 }
 
 export function OutputTile({ output, highlighted, actions, label, ...recovery }: OutputTileProps) {
@@ -62,7 +80,7 @@ export function OutputTile({ output, highlighted, actions, label, ...recovery }:
   if (problem) {
     return (
       <div className="canvas-output waiting problem" role="status">
-        <Icon name={problem.icon} size={30} /><b>{problem.title}</b><span>{problem.detail}</span><Button onClick={problem.onAction}>{problem.action}</Button>
+        <Icon name={problem.icon} size={30} /><b>{problem.title}</b><span>{problem.detail}</span><ProblemButton problem={problem} blocked={recovery.blocked} />
       </div>
     )
   }

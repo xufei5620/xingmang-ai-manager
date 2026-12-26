@@ -3,6 +3,20 @@ import type { IconName } from '../../ui/Icon'
 /** 画布里的一页。每个打开的画布都是 `board`，具体是哪一个看 `boardId`。 */
 export type CanvasSection = 'all' | 'board' | 'image' | 'edit' | 'kit' | 'video' | 'upscale' | 'assets' | 'prompts' | 'templates'
 
+/** 没做好的功能写 false，它的入口整个不显示。字段跟主程序的 `CanvasFeatures` 对得上。 */
+export interface CanvasFeatures {
+  image: boolean
+  video: boolean
+  kit: boolean
+  upscale: boolean
+  cutout: boolean
+  prompts: boolean
+  templates: boolean
+  assistant: boolean
+  /** 画板里放声音。主程序还不收声音文件，不给就不显示。 */
+  audio?: boolean
+}
+
 export interface CanvasEntry {
   id: string
   name: string
@@ -10,6 +24,8 @@ export interface CanvasEntry {
   coverUrl?: string
   /** 例如“刚刚”“昨天”“12 月 20 日”，由主程序按本机时间写好。 */
   editedLabel: string
+  /** 打不开的也列出来，不能让客户以为丢了。 */
+  problem?: 'damaged' | 'newer-version'
 }
 
 export type GenerationTask = 'image' | 'edit' | 'mask' | 'video'
@@ -45,7 +61,15 @@ export interface GenerationSelection {
   amount: number
 }
 
+/** 现在生成不了的原因。 */
+export type GenerationBlock = 'offline' | 'insufficient-balance' | 'folder-not-ready'
+
 export interface GenerationOptions {
+  /** 有它时，画布里所有会扣费的按钮都按不动，旁边写着为什么。 */
+  block?: GenerationBlock
+  onRecharge(): void
+  /** 去设置里选素材文件夹。 */
+  onChooseFolder(): void
   image: ReadonlyArray<GenerationProvider>
   video: ReadonlyArray<GenerationProvider>
   selections: Readonly<Record<GenerationTask, GenerationSelection>>
@@ -59,9 +83,12 @@ export type GenerationOutput =
   | { id: string; status: 'done'; url: string; position?: string }
   | { id: string; status: 'running'; percent?: number; remainingSeconds?: number }
   | { id: string; status: 'queued'; ahead?: number }
-  | { id: string; status: 'failed'; charge: ChargeState }
-  | { id: string; status: 'rejected'; charge: ChargeState }
+  /** `message` 是主程序写好的一句话：为什么没成。 */
+  | { id: string; status: 'failed'; charge: ChargeState; message?: string }
+  | { id: string; status: 'rejected'; charge: ChargeState; message?: string }
   | { id: string; status: 'unconfirmed' }
+  /** 图已经做好、扣过费，没存进素材文件夹。 */
+  | { id: string; status: 'unsaved' }
   | { id: string; status: 'insufficient-balance' }
 
 export interface GenerationTurn {
@@ -156,7 +183,8 @@ export interface PromptSample {
   category: string
   title: string
   text: string
-  url: string
+  /** 自己存的没有配图。 */
+  url?: string
   favorite?: boolean
 }
 
@@ -171,7 +199,7 @@ export interface AssistantPlanItem {
   id: string
   title: string
   previewUrl: string
-  status: 'planned' | 'running' | 'done' | 'failed'
+  status: 'planned' | 'running' | 'done' | 'failed' | 'unconfirmed'
 }
 
 export interface AssistantState {

@@ -8,7 +8,8 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { Picture } from './Picture'
-import { amountLabel, amountsFor, findModel, findProvider, providerTasks, ratiosFor, settleGeneration, sizeLabel, unavailableReason } from './generation-options'
+import { amountLabel, amountsFor, blockTexts, findModel, findProvider, providerTasks, ratiosFor, settleGeneration, sizeLabel, spendTitle, unavailableReason } from './generation-options'
+import { useSubmitOnce } from './use-submit-once'
 import type { GenerationLogoName, GenerationOptions, GenerationTask } from './types'
 
 const ownLogos = { google, jimeng, minimax } as const
@@ -133,6 +134,42 @@ export function SizePicker({ task, options }: GenerationControlProps) {
   )
 }
 
+/** 断网、没余额时写明原因，能解决的给一个按钮。 */
+export function BlockNotice({ options }: { options: GenerationOptions }) {
+  if (!options.block) return null
+  const { text, action } = blockTexts[options.block]
+  return (
+    <div className="canvas-block" role="status">
+      <Icon name={options.block === 'insufficient-balance' ? 'wallet' : 'circle-alert'} size={16} /><span>{text}</span>
+      {action && <Button small onClick={options.block === 'insufficient-balance' ? options.onRecharge : options.onChooseFolder}>{action}</Button>}
+    </div>
+  )
+}
+
+interface SpendButtonProps extends GenerationControlProps {
+  label: string
+  /** 做几张、几秒，写进按钮的提示里。 */
+  work: string
+  /** 还缺什么，例如没写描述。 */
+  incomplete?: boolean
+  submitting?: boolean
+  className?: string
+  onSubmit(): void
+}
+
+/** 会花钱的按钮都用它：连点只算一次，没有能用的型号、断网、没余额时按不动。 */
+export function SpendButton({ task, options, label, work, incomplete, submitting, className, onSubmit }: SpendButtonProps) {
+  const once = useSubmitOnce(submitting)
+  const { model } = useGeneration({ task, options })
+  const ready = !incomplete && !submitting && !options.block && model?.tasks.includes(task) === true
+  return <Button variant="primary" className={className} title={spendTitle(work)} disabled={!ready} onClick={() => once(onSubmit)}>{label}</Button>
+}
+
+/** 一次做几张。 */
+export function pictureWork(options: GenerationOptions, task: Exclude<GenerationTask, 'video'>): string {
+  return `生成 ${amountLabel(task, options.selections[task].amount)}图片`
+}
+
 export interface PromptReference {
   id: string
   name: string
@@ -158,12 +195,14 @@ export function PromptBar({ task, options, text, references = [], multiline, sub
   const video = task === 'video'
   const placeholder = video ? '描述你想生成的视频' : '描述你想生成的图片'
   const { provider } = useGeneration({ task, options })
-  const ready = text.trim() !== '' && !submitting
+  const bar = useRef<HTMLDivElement>(null)
+  // 回车跟点按钮走同一条路，连点的锁只有一把。
   function submit() {
-    if (ready) onSubmit()
+    bar.current?.querySelector<HTMLButtonElement>('.canvas-prompt-tools > .xm-button')?.click()
   }
   return (
-    <div className={classNames('canvas-prompt', multiline && 'multiline')}>
+    <div ref={bar} className={classNames('canvas-prompt', multiline && 'multiline')}>
+      <BlockNotice options={options} />
       {references.length > 0 && (
         <div className="canvas-references">
           {references.map((reference) => (
@@ -181,7 +220,7 @@ export function PromptBar({ task, options, text, references = [], multiline, sub
         <span className="xm-spacer" />
         <ModelBar task={task} options={options} />
         {onVoice && <IconButton icon="mic" iconSize={multiline ? 18 : 19} label="语音输入" onClick={onVoice} />}
-        <Button variant="primary" disabled={!ready} onClick={submit}>生成</Button>
+        <SpendButton task={task} options={options} label="生成" work={task === 'video' ? `生成 ${amountLabel(task, options.selections.video.amount)}视频` : pictureWork(options, task)} incomplete={!text.trim()} submitting={submitting} onSubmit={onSubmit} />
       </div>
     </div>
   )

@@ -5,9 +5,11 @@ import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { PromptBar, type PromptReference } from './GenerationControls'
+import { spendTitle } from './generation-options'
 import { OutputTile, type OutputAction, type OutputRecovery } from './OutputTile'
 import { Picture } from './Picture'
-import type { EditTool, GenerationOptions, GenerationOutput, GenerationTurn, VideoTurn } from './types'
+import { useSubmitOnce } from './use-submit-once'
+import type { CanvasFeatures, EditTool, GenerationOptions, GenerationOutput, GenerationTurn, VideoTurn } from './types'
 
 interface PromptState {
   text: string
@@ -21,10 +23,12 @@ interface PromptState {
 }
 
 export interface TurnActions {
+  /** 按原来的描述再做整整一轮。 */
   onRegenerate(turnId: string): void
+  /** 只重做没成的那一张，做好的几张不再扣一遍。 */
+  onRetry(turnId: string, outputId: string): void
   onStop(turnId: string): void
-  onCheck(turnId: string): void
-  onRecharge(): void
+  onCheck(turnId: string, outputId: string): void
 }
 
 function isWaiting(output: GenerationOutput): boolean {
@@ -34,17 +38,19 @@ function isWaiting(output: GenerationOutput): boolean {
 interface TurnHeaderProps {
   turn: { id: string; prompt: string; detail: string; referenceUrl?: string }
   outputs: ReadonlyArray<GenerationOutput>
+  options: GenerationOptions
   actions: TurnActions
 }
 
-function TurnHeader({ turn, outputs, actions }: TurnHeaderProps) {
+function TurnHeader({ turn, outputs, options, actions }: TurnHeaderProps) {
+  const once = useSubmitOnce()
   return (
     <div className="canvas-turn-header">
       {turn.referenceUrl && <Picture src={turn.referenceUrl} />}
       <b title={turn.detail}>{turn.prompt}</b>
       {outputs.some(isWaiting)
         ? <Button variant="quiet" onClick={() => actions.onStop(turn.id)}><Icon name="square" size={13} />停止</Button>
-        : outputs.every(({ status }) => status === 'done') && <Button variant="quiet" onClick={() => actions.onRegenerate(turn.id)}><Icon name="refresh-cw" size={15} />重新生成</Button>}
+        : outputs.every(({ status }) => status === 'done') && <Button variant="quiet" title={spendTitle('按这段描述再生成一次')} disabled={options.block !== undefined} onClick={() => once(() => actions.onRegenerate(turn.id))}><Icon name="refresh-cw" size={15} />重新生成</Button>}
     </div>
   )
 }
@@ -77,6 +83,7 @@ function GenerationLayout({ title, video, options, prompt, count, focusRequest, 
 }
 
 interface ImageGenerationPageProps {
+  features: CanvasFeatures
   turns: ReadonlyArray<GenerationTurn>
   options: GenerationOptions
   prompt: PromptState
@@ -87,34 +94,35 @@ interface ImageGenerationPageProps {
   onDownload(outputId: string): void
 }
 
-export function ImageGenerationPage({ turns, options, prompt, actions, onAddToBoard, onEdit, onUpscale, onDownload }: ImageGenerationPageProps) {
+export function ImageGenerationPage({ features, turns, options, prompt, actions, onAddToBoard, onEdit, onUpscale, onDownload }: ImageGenerationPageProps) {
   const [focusRequest, setFocusRequest] = useState(0)
   function outputActions(output: GenerationOutput): OutputAction[] {
     return [
       { icon: 'workflow', label: '添加到画布', onClick: () => onAddToBoard(output.id) },
       { icon: 'brush', label: '局部修改', onClick: () => onEdit(output.id, 'mask') },
-      { icon: 'maximize-2', label: '放大', onClick: () => onUpscale(output.id) },
+      ...(features.upscale ? [{ icon: 'maximize-2' as const, label: '放大', onClick: () => onUpscale(output.id) }] : []),
       { icon: 'download', label: '下载', onClick: () => onDownload(output.id) },
     ]
   }
-  function recovery(turn: GenerationTurn): OutputRecovery {
+  function recovery(turn: GenerationTurn, output: GenerationOutput): OutputRecovery {
     return {
-      onRetry: () => actions.onRegenerate(turn.id),
+      blocked: options.block !== undefined,
+      onRetry: () => actions.onRetry(turn.id, output.id),
       onEditPrompt: () => {
         prompt.onTextChange(turn.prompt)
         setFocusRequest((current) => current + 1)
       },
-      onRecharge: actions.onRecharge,
-      onCheck: () => actions.onCheck(turn.id),
+      onRecharge: options.onRecharge,
+      onCheck: () => actions.onCheck(turn.id, output.id),
     }
   }
   return (
     <GenerationLayout title="生成图片" options={options} prompt={prompt} count={turns.length} focusRequest={focusRequest}>
       {turns.map((turn, index) => (
         <section key={turn.id}>
-          <TurnHeader turn={turn} outputs={turn.outputs} actions={actions} />
+          <TurnHeader turn={turn} outputs={turn.outputs} options={options} actions={actions} />
           <div className="canvas-outputs">
-            {turn.outputs.map((output, position) => <OutputTile key={output.id} output={output} label={`${turn.prompt}，第 ${position + 1} 张`} highlighted={index === 0 && position === 0 && turns.length > 1} actions={outputActions(output)} {...recovery(turn)} />)}
+            {turn.outputs.map((output, position) => <OutputTile key={output.id} output={output} label={`${turn.prompt}，第 ${position + 1} 张`} highlighted={index === 0 && position === 0 && turns.length > 1} actions={outputActions(output)} {...recovery(turn, output)} />)}
           </div>
         </section>
       ))}
@@ -132,13 +140,13 @@ interface VideoGenerationPageProps {
   onDownload(outputId: string): void
 }
 
-function VideoTurnView({ turn, actions, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'actions' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; onEditPrompt(): void }) {
+function VideoTurnView({ turn, options, actions, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'options' | 'actions' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; onEditPrompt(): void }) {
   const [playing, setPlaying] = useState(false)
   const player = useRef<HTMLVideoElement>(null)
   const { output } = turn
   return (
     <section>
-      <TurnHeader turn={turn} outputs={[output]} actions={actions} />
+      <TurnHeader turn={turn} outputs={[output]} options={options} actions={actions} />
       <div className="canvas-video-row">
         {output.status === 'done'
           ? (
@@ -148,7 +156,7 @@ function VideoTurnView({ turn, actions, onEditPrompt, ...handlers }: Pick<VideoG
                 : <><button type="button" className="canvas-play large" aria-label="播放视频" onClick={() => setPlaying(true)}><Icon name="play" size={29} /></button><span className="canvas-duration">{turn.durationLabel}</span></>}
             </Picture>
           )
-          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt} actions={[]} onRetry={() => actions.onRegenerate(turn.id)} onEditPrompt={onEditPrompt} onRecharge={actions.onRecharge} onCheck={() => actions.onCheck(turn.id)} /></div>}
+          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt} actions={[]} blocked={options.block !== undefined} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
         {(turn.firstFrameUrl || turn.lastFrameUrl) && (
           <div className="canvas-frames">
             {turn.firstFrameUrl && <Picture src={turn.firstFrameUrl} alt="首帧"><span>首帧</span></Picture>}
@@ -175,6 +183,7 @@ export function VideoGenerationPage({ turns, options, prompt, ...rest }: VideoGe
         <VideoTurnView
           key={turn.id}
           turn={turn}
+          options={options}
           onEditPrompt={() => {
             prompt.onTextChange(turn.prompt)
             setFocusRequest((current) => current + 1)

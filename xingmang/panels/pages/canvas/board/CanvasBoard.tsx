@@ -1,33 +1,41 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type PointerEvent, type ReactNode, type SyntheticEvent } from 'react'
 import emptyBird from '../../../assets/illustrations/empty-bird.png'
 import { classNames } from '../../../ui/class-names'
-import { Button, IconButton, MenuRow } from '../../../ui/controls'
+import { IconButton, MenuRow } from '../../../ui/controls'
 import { Icon, type IconName } from '../../../ui/Icon'
 import { Popover, PopoverCard } from '../../../ui/Popover'
+import type { ToastMessage } from '../../../ui/Toast'
+import { nodeKindAvailable } from '../features'
 import { PromptBar } from '../GenerationControls'
-import type { EditTool, GenerationOptions, GenerationTask } from '../types'
-import { endGesture, record, redo, undo, type BoardHistory } from './board-history'
+import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask } from '../types'
+import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  canConnect, clampScale, connect, createNode, duplicateNodes, edgePath, fitView, groupNodes, inputPort, layoutEdges, maximumNodes, moveNodes, nodesInRect, outputPort,
-  rectBetween, referencesOf, regroup, removeNodes, titleHeight, toBoard, withGroupMembers, zoomAt, zoomLabel,
+  addNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
+  pasteNodes, pickNodes, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
-import { BoardNodeView } from './BoardNodeView'
+import { BoardHeader, type SaveProblem } from './BoardHeader'
+import { BoardScene } from './BoardScene'
 import { CreationAssistant, type CreationAssistantProps } from './CreationAssistant'
-import { useBoardSize } from './use-board-size'
+import { useBoardView } from './use-board-view'
 import './board.css'
 
 export interface BoardGenerateRequest {
   prompt: string
+  /** 连到选中那张图的几段文字，一起算进描述里。 */
+  linkedTexts: ReadonlyArray<string>
   task: GenerationTask
-  /** 选中的那一格；没选就是新加一格。 */
+  /** 选中的那张图；没选就是新加几格。结果用 `addGenerated` 放上画板。 */
   targetId?: string
+  /** 选中的是一段文字时，新的几格从它连过来。 */
+  fromIds: ReadonlyArray<string>
   referenceAssetIds: ReadonlyArray<string>
   center: Point
 }
 
 export interface CanvasBoardProps {
   name: string
+  features: CanvasFeatures
   history: BoardHistory
   onHistoryChange(update: (history: BoardHistory) => BoardHistory): void
   prompt: string
@@ -37,28 +45,36 @@ export interface CanvasBoardProps {
   initialView?: BoardView
   initialSelection?: ReadonlyArray<string>
   /** 没存进去时告诉客户，不能让人以为已经存好了。 */
-  saveFailed?: boolean
+  saveProblem?: SaveProblem
   assistantOpen: boolean
-  assistant: Omit<CreationAssistantProps, 'onClose'>
+  assistant: Omit<CreationAssistantProps, 'onClose' | 'options' | 'features'>
   onAssistantToggle(open: boolean): void
   onRetrySave(): void
   onRename(name: string): void
   onDuplicate(): void
   onSaveTemplate(): void
+  /** 点了就算，外面要给一个“撤销”。 */
   onDelete(): void
   onGenerate(request: BoardGenerateRequest): void
+  /** 只重做这一格，会再扣一次费。 */
+  onRetryNode(nodeId: string): void
+  /** 只去查已经发出去的那一次，不再发。 */
+  onCheckNode(nodeId: string): void
   /** 点加号选文件时没有 files。 */
   onImport(files: ReadonlyArray<File> | undefined, center: Point): void
   onVoice?(): void
   onEditImage(assetId: string, tool: EditTool): void
   onUpscaleImage(assetId: string): void
+  /** 没选东西时是空的，导出整张画布里的图。 */
   onExport(nodeIds: ReadonlyArray<string>): void
+  onNotify(message: ToastMessage): void
 }
 
+/** 拖着的时候只在画面上动，松手才记一步。按 Esc 就当没拖过。 */
 type Gesture =
   | { kind: 'pan'; from: Point; view: BoardView; grid: Point }
-  | { kind: 'move'; from: Point; document: BoardDocument; ids: ReadonlySet<string>; moved: boolean; key: string }
-  | { kind: 'resize'; from: Point; node: BoardNode; key: string }
+  | { kind: 'move'; from: Point; offset: Point; ids: ReadonlySet<string>; clickedId: string; adding: boolean; moved: boolean }
+  | { kind: 'resize'; from: Point; offset: Point; id: string }
   | { kind: 'connect'; id: string; to: Point; targetId?: string }
   | { kind: 'marquee'; from: Point; to: Point; kept: ReadonlySet<string> }
 
@@ -71,174 +87,186 @@ const nodeTools: ReadonlyArray<{ kind: BoardNodeKind; icon: IconName; label: str
   { kind: 'audio', icon: 'music', label: '声音' },
   { kind: 'group', icon: 'frame', label: '分组' },
 ]
+const steps: Readonly<Record<string, Point>> = { arrowleft: { x: -1, y: 0 }, arrowright: { x: 1, y: 0 }, arrowup: { x: 0, y: -1 }, arrowdown: { x: 0, y: 1 } }
 
 const promptHeight = 122
+const blockedPromptHeight = 166
 const assistantWidth = 340
+const nodeToolsWidth = 368
+const clipType = 'application/x-xingmang-board'
+const nothing: ReadonlySet<string> = new Set()
 
 function newId(): string {
   return crypto.randomUUID()
 }
 
-function nodeIdAt(event: PointerEvent, attribute: 'node' | 'port' | 'resize' | 'edge'): string | undefined {
-  const target = event.target instanceof Element ? event.target.closest(`[data-${attribute}]`) : null
-  return target?.getAttribute(`data-${attribute}`) ?? undefined
+function idAt(target: EventTarget, attribute: 'node' | 'port' | 'resize' | 'edge'): string | undefined {
+  const element = target instanceof Element ? target.closest(`[data-${attribute}]`) : null
+  return element?.getAttribute(`data-${attribute}`) ?? undefined
+}
+
+function isTyping(target: EventTarget): boolean {
+  return target instanceof Element && target.closest('input, textarea') !== null
+}
+
+function sameIds(first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
+  return first.size === second.size && [...first].every((id) => second.has(id))
+}
+
+function previewGesture(board: BoardDocument, gesture: Gesture | null): BoardDocument {
+  if (gesture?.kind === 'move' && gesture.moved) return moveNodes(board, gesture.ids, gesture.offset)
+  if (gesture?.kind === 'resize') return resizeNode(board, gesture.id, gesture.offset)
+  return board
 }
 
 function ToolButton({ icon, label, pressed, onClick }: { icon: IconName; label: string; pressed?: boolean; onClick(): void }) {
   return <button type="button" title={label} aria-pressed={pressed} onClick={onClick}><Icon name={icon} size={18} />{label}</button>
 }
 
-function BoardTitle({ name, onRename, onDuplicate, onSaveTemplate, onDelete }: Pick<CanvasBoardProps, 'name' | 'onRename' | 'onDuplicate' | 'onSaveTemplate' | 'onDelete'>) {
-  const [open, setOpen] = useState(false)
-  const [draft, setDraft] = useState<string>()
-  const anchor = useRef<HTMLButtonElement>(null)
-  function pick(action: () => void) {
-    setOpen(false)
-    action()
-  }
-  function finish() {
-    const next = draft?.trim()
-    if (next && next !== name) onRename(next)
-    setDraft(undefined)
-  }
-  if (draft !== undefined) {
-    return <input className="canvas-rename" aria-label="画布名称" maxLength={40} autoFocus value={draft} onFocus={(event) => event.target.select()} onChange={(event) => setDraft(event.target.value)} onBlur={finish} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) finish(); else if (event.key === 'Escape') setDraft(undefined) }} />
-  }
-  return (
-    <>
-      <button ref={anchor} type="button" className="canvas-board-name" aria-haspopup="menu" aria-expanded={open} aria-label={`更多操作，${name}`} onClick={() => setOpen(true)}><span>{name}</span><Icon name="chevron-down" size={16} /></button>
-      {open && (
-        <Popover anchor={anchor} width={196} label="更多操作" compact onClose={() => setOpen(false)}>
-          <PopoverCard>
-            <MenuRow icon="pencil" label="重命名" onSelect={() => pick(() => setDraft(name))} />
-            <MenuRow icon="copy" label="创建副本" onSelect={() => pick(onDuplicate)} />
-            <MenuRow icon="layout-template" label="保存为模板" onSelect={() => pick(onSaveTemplate)} />
-            <div className="xm-menu-rule" />
-            <MenuRow icon="trash-2" label="删除" onSelect={() => pick(onDelete)} />
-          </PopoverCard>
-        </Popover>
-      )}
-    </>
-  )
-}
-
 export function CanvasBoard(props: CanvasBoardProps) {
-  const { history, onHistoryChange, options, assistantOpen, onAssistantToggle } = props
-  const document = history.present
-  const { nodes } = document
+  const { features, history, onHistoryChange, options, onNotify, onRetryNode, onCheckNode } = props
+  const board = history.present
+  const { nodes } = board
+  const empty = nodes.length === 0
+  const assistantOpen = props.assistantOpen && features.assistant && !empty
   const root = useRef<HTMLDivElement>(null)
-  const size = useBoardSize(root)
-  const [view, setView] = useState<BoardView | null>(props.initialView ?? null)
-  const [grid, setGrid] = useState<Point>({ x: 0, y: 0 })
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(props.initialSelection))
+  const [focusedId, setFocusedId] = useState<string>()
   const [tool, setTool] = useState<BoardTool>('select')
   const [spaceHeld, setSpaceHeld] = useState(false)
   const [editingId, setEditingId] = useState<string>()
   const [gesture, setGesture] = useState<Gesture | null>(null)
   const [menuAt, setMenuAt] = useState<Point | null>(null)
-  const [settling, setSettling] = useState(false)
   const menuAnchor = useRef<HTMLSpanElement>(null)
+  const spacePanned = useRef(false)
+  const hadFocus = useRef(false)
+  const ownChange = useRef(false)
+  const clip = useRef<{ token: string; content: BoardDocument; pasted: number } | null>(null)
 
   function insets(withAssistant: boolean): Insets {
     return { left: 92, top: 70, right: withAssistant ? assistantWidth + 24 : 40, bottom: withAssistant ? 40 : 80 }
   }
-  const currentView = view ?? fitView(nodes, size, insets(assistantOpen))
+  const { size, view, grid, motion, pan, settle, stopSettling } = useBoardView({ root, nodes, insets: insets(assistantOpen), initial: props.initialView })
   const existing = nodes.filter(({ id }) => selected.has(id))
   const single = existing.length === 1 ? existing[0] : undefined
-  const latest = useRef({ view: currentView, document })
-  latest.current = { view: currentView, document }
 
   const edit = useCallback((change: (document: BoardDocument) => BoardDocument, gestureKey?: string) => {
+    ownChange.current = true
     onHistoryChange((current) => record(current, change(current.present), gestureKey))
   }, [onHistoryChange])
 
-  function settle(next: BoardView) {
-    setSettling(true)
-    setView(next)
+  function select(ids: ReadonlySet<string>) {
+    setSelected((before) => sameIds(before, ids) ? before : ids)
   }
 
+  function focusNode(id: string) {
+    root.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`)?.focus({ preventScroll: true })
+  }
+
+  // 正拿着焦点的那一格没了、菜单关了，焦点会掉到窗口外面，接着按 Ctrl Z 就没反应。接回来。
+  useLayoutEffect(() => {
+    if (hadFocus.current && root.current?.ownerDocument.activeElement === root.current?.ownerDocument.body) root.current?.focus({ preventScroll: true })
+  })
+  useEffect(() => {
+    if (document.activeElement === document.body) root.current?.focus({ preventScroll: true })
+    // 按着空格切到别的窗口，松开时这里收不到。
+    function release() {
+      setSpaceHeld(false)
+    }
+    window.addEventListener('blur', release)
+    return () => window.removeEventListener('blur', release)
+  }, [])
+
+  // 外面放上来的（生成的、拖进来的）落在看不见的地方时，缩到都看得见，不让人以为没做成。
+  const seenIds = useRef(new Set(nodes.map(({ id }) => id)))
+  useEffect(() => {
+    const seen = seenIds.current
+    const added = nodes.filter(({ id }) => !seen.has(id))
+    seenIds.current = new Set(nodes.map(({ id }) => id))
+    const own = ownChange.current
+    ownChange.current = false
+    if (own || added.length === 0) return
+    const area = insets(assistantOpen)
+    const corner = toBoard(view, { x: area.left, y: area.top })
+    const visible = { ...corner, width: (size.width - area.left - area.right) / view.scale, height: (size.height - area.top - area.bottom) / view.scale }
+    if (added.some((node) => !overlaps(nodeRect(node), visible))) settle(fitView(nodes, size, area))
+    // 只在内容变了的那一次看；视角、大小用当时的就行。
+  }, [nodes])
+
+  /** 菜单画在别处，但事件会顺着组件传回来；那些不是点在画板上的。 */
+  function onBoard(event: SyntheticEvent): boolean {
+    return event.target instanceof Element && root.current?.contains(event.target) === true
+  }
+  function onSurface(event: SyntheticEvent): boolean {
+    return onBoard(event) && event.target instanceof Element && !event.target.closest('[data-board-control]')
+  }
   function localPoint(event: { clientX: number; clientY: number }): Point {
     const box = root.current?.getBoundingClientRect()
     return { x: event.clientX - (box?.left ?? 0), y: event.clientY - (box?.top ?? 0) }
   }
-
   function centerPoint(): Point {
     const area = insets(assistantOpen)
-    return toBoard(currentView, { x: area.left + (size.width - area.left - area.right) / 2, y: area.top + (size.height - area.top - area.bottom) / 2 })
+    return toBoard(view, { x: area.left + (size.width - area.left - area.right) / 2, y: area.top + (size.height - area.top - area.bottom) / 2 })
+  }
+  function hasRoom(count: number): boolean {
+    if (nodes.length + count <= maximumNodes) return true
+    onNotify({ text: `一张画布最多放 ${maximumNodes} 项，可以新建一张画布继续` })
+    return false
   }
 
-  // React 绑的滚轮事件拦不住整页缩放，只能自己绑。
-  useEffect(() => {
-    const element = root.current
-    if (!element) return undefined
-    function wheel(event: WheelEvent) {
-      if (!element || (event.target instanceof Element && event.target.closest('[data-board-control]'))) return
-      event.preventDefault()
-      const { view: current } = latest.current
-      const box = element.getBoundingClientRect()
-      setSettling(false)
-      if (event.ctrlKey || event.metaKey) {
-        setView(zoomAt(current, { x: event.clientX - box.left, y: event.clientY - box.top }, Math.exp(-event.deltaY * .0022)))
-        return
-      }
-      const x = event.shiftKey && !event.deltaX ? event.deltaY : event.deltaX
-      const y = event.shiftKey && !event.deltaX ? 0 : event.deltaY
-      setView({ ...current, x: current.x - x, y: current.y - y })
-      setGrid((before) => ({ x: before.x - x, y: before.y - y }))
-    }
-    element.addEventListener('wheel', wheel, { passive: false })
-    return () => element.removeEventListener('wheel', wheel)
-  }, [])
-
   function addNode(kind: BoardNodeKind) {
-    if (nodes.length >= maximumNodes) return
+    if (!hasRoom(1)) return
     const id = newId()
     if (kind === 'group' && existing.some((node) => node.kind !== 'group')) edit((current) => groupNodes(current, id, selected))
     else {
       const node = createNode(kind, id, centerPoint())
-      edit((current) => ({ ...current, nodes: kind === 'group' ? [node, ...current.nodes] : [...current.nodes, node] }))
+      edit((current) => kind === 'group' ? regroup({ ...current, nodes: [node, ...current.nodes] }) : addNodes(current, [node], []))
       if (kind === 'text') setEditingId(id)
     }
-    setSelected(new Set([id]))
+    select(new Set([id]))
     setTool('select')
   }
 
   function removeSelected() {
     if (selected.size === 0) return
+    const removed = new Set(existing.map(({ id }) => id))
+    const paid = existing.some(({ state }) => state === 'running' || state === 'unconfirmed')
     edit((current) => removeNodes(current, selected))
-    setSelected(new Set())
+    select(nothing)
+    if (removed.size > 0) onNotify({ text: paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除', actionLabel: '撤销', onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)) })
   }
 
-  function duplicateSelected() {
-    if (existing.length === 0 || nodes.length + existing.length > maximumNodes) return
-    const copy = duplicateNodes(document, selected, newId)
-    edit(() => copy.document)
-    setSelected(copy.ids)
+  function paste(content: BoardDocument, offset: number) {
+    if (content.nodes.length === 0 || !hasRoom(content.nodes.length)) return
+    const pasted = pasteNodes(board, content, offset, newId)
+    edit(() => pasted.document)
+    select(pasted.ids)
   }
 
   function startGesture(event: PointerEvent<HTMLDivElement>) {
-    if (event.target instanceof Element && event.target.closest('[data-board-control]')) return
+    if (!onSurface(event) || gesture) return
     const point = localPoint(event)
-    const at = toBoard(currentView, point)
+    const at = toBoard(view, point)
     const panning = event.button === 1 || (event.button === 0 && (tool === 'hand' || spaceHeld))
     if (!panning && event.button !== 0) return
-    setSettling(false)
-    if (editingId) setEditingId(undefined)
-    event.currentTarget.setPointerCapture(event.pointerId)
+    stopSettling()
+    setEditingId(undefined)
     if (panning) {
       event.preventDefault()
-      setGesture({ kind: 'pan', from: point, view: currentView, grid })
-      return
+      spacePanned.current = true
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return setGesture({ kind: 'pan', from: point, view, grid })
     }
-    const port = nodeIdAt(event, 'port')
-    if (port) return setGesture({ kind: 'connect', id: port, to: at })
-    const resized = nodes.find(({ id }) => id === nodeIdAt(event, 'resize'))
-    if (resized) return setGesture({ kind: 'resize', from: at, node: resized, key: newId() })
-    const id = nodeIdAt(event, 'node') ?? nodeIdAt(event, 'edge')
+    const portId = idAt(event.target, 'port')
+    if (portId) return setGesture({ kind: 'connect', id: portId, to: at })
+    const resizeId = idAt(event.target, 'resize')
+    if (resizeId) return setGesture({ kind: 'resize', from: at, offset: { x: 0, y: 0 }, id: resizeId })
+    const nodeId = idAt(event.target, 'node')
+    const id = nodeId ?? idAt(event.target, 'edge')
     const adding = event.shiftKey || event.ctrlKey || event.metaKey
     if (id === undefined) {
-      if (!adding) setSelected(new Set())
-      return setGesture({ kind: 'marquee', from: at, to: at, kept: adding ? selected : new Set() })
+      if (!adding) select(nothing)
+      return setGesture({ kind: 'marquee', from: at, to: at, kept: adding ? selected : nothing })
     }
     let ids = selected
     if (adding) {
@@ -246,117 +274,152 @@ export function CanvasBoard(props: CanvasBoardProps) {
       if (!next.delete(id)) next.add(id)
       ids = next
     } else if (!selected.has(id)) ids = new Set([id])
-    setSelected(ids)
-    if (nodeIdAt(event, 'node') && ids.has(id)) setGesture({ kind: 'move', from: at, document, ids, moved: false, key: newId() })
+    select(ids)
+    if (nodeId && ids.has(nodeId)) setGesture({ kind: 'move', from: at, offset: { x: 0, y: 0 }, ids, clickedId: nodeId, adding, moved: false })
+  }
+
+  /** 鼠标到了这里，这次拖动变成什么样。松手时也用它算一次，最后那一小段不会丢。 */
+  function track(current: Gesture, event: PointerEvent<HTMLDivElement>): Gesture {
+    const at = toBoard(view, localPoint(event))
+    switch (current.kind) {
+      case 'pan': return current
+      case 'marquee': return { ...current, to: at }
+      case 'connect': {
+        const target = [...nodes].reverse().find((node) => node.kind !== 'group' && at.x >= node.x - 12 && at.x <= node.x + node.width && at.y >= node.y && at.y <= node.y + node.height + titleHeight)
+        return { ...current, to: at, targetId: target && canConnect(board, current.id, target.id) ? target.id : undefined }
+      }
+      case 'resize': return { ...current, offset: { x: at.x - current.from.x, y: at.y - current.from.y } }
+      case 'move': {
+        const offset = { x: at.x - current.from.x, y: at.y - current.from.y }
+        // 手抖一两个像素不算拖，免得点一下也多出一步撤销。
+        return { ...current, offset, moved: current.moved || Math.hypot(offset.x, offset.y) * view.scale >= 3 }
+      }
+    }
   }
 
   function continueGesture(event: PointerEvent<HTMLDivElement>) {
     if (!gesture) return
-    const point = localPoint(event)
+    // 松手的时候窗口没收到，回来时按键已经抬起，就在这里收尾。
+    if (event.buttons === 0) return finishGesture(event)
+    // 一按下就抢走的话，双击会算在整块画板上，点不进那一格。真的动了再抢。
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.setPointerCapture(event.pointerId)
     if (gesture.kind === 'pan') {
-      const x = point.x - gesture.from.x
-      const y = point.y - gesture.from.y
-      setView({ ...gesture.view, x: gesture.view.x + x, y: gesture.view.y + y })
-      setGrid({ x: gesture.grid.x + x, y: gesture.grid.y + y })
-      return
+      const point = localPoint(event)
+      return pan(gesture, { x: point.x - gesture.from.x, y: point.y - gesture.from.y })
     }
-    const at = toBoard(currentView, point)
-    if (gesture.kind === 'marquee') {
-      setGesture({ ...gesture, to: at })
-      setSelected(new Set([...gesture.kept, ...nodesInRect(nodes, rectBetween(gesture.from, at))]))
-      return
-    }
-    if (gesture.kind === 'connect') {
-      const target = [...nodes].reverse().find((node) => node.kind !== 'group' && at.x >= node.x - 12 && at.x <= node.x + node.width && at.y >= node.y && at.y <= node.y + node.height + titleHeight)
-      setGesture({ ...gesture, to: at, targetId: target && canConnect(document, gesture.id, target.id) ? target.id : undefined })
-      return
-    }
-    const offset = { x: at.x - gesture.from.x, y: at.y - gesture.from.y }
-    if (gesture.kind === 'move') {
-      // 手抖一两个像素不算拖，免得点一下也多出一步撤销。
-      if (!gesture.moved && Math.hypot(offset.x, offset.y) * currentView.scale < 3) return
-      if (!gesture.moved) setGesture({ ...gesture, moved: true })
-      const positions = new Map(moveNodes(gesture.document, gesture.ids, offset).nodes.map((node) => [node.id, node]))
-      const moving = withGroupMembers(gesture.document.nodes, gesture.ids)
-      edit((current) => ({ ...current, nodes: current.nodes.map((node) => {
-        const position = moving.has(node.id) ? positions.get(node.id) : undefined
-        return position ? { ...node, x: position.x, y: position.y } : node
-      }) }), gesture.key)
-      return
-    }
-    const { node } = gesture
-    const width = Math.max(80, Math.round(node.width + offset.x))
-    const keepsRatio = node.kind === 'image' || node.kind === 'video'
-    const height = keepsRatio ? Math.round(node.height * width / node.width) : Math.max(43, Math.round(node.height + offset.y))
-    edit((current) => ({ ...current, nodes: current.nodes.map((item) => item.id === node.id ? { ...item, width, height } : item) }), gesture.key)
+    const next = track(gesture, event)
+    setGesture(next)
+    if (next.kind === 'marquee') select(new Set([...next.kept, ...nodesInRect(nodes, rectBetween(next.from, next.to))]))
   }
 
-  function finishGesture() {
+  function finishGesture(event: PointerEvent<HTMLDivElement>) {
     if (!gesture) return
-    if (gesture.kind === 'connect' && gesture.targetId) {
-      const { id, targetId } = gesture
-      edit((current) => connect(current, newId(), id, targetId))
-    }
-    if (gesture.kind === 'move' && gesture.moved) edit((current) => regroup(current, gesture.ids), gesture.key)
-    onHistoryChange(endGesture)
+    setGesture(null)
+    const last = track(gesture, event)
+    if (last.kind === 'connect' && last.targetId) {
+      const { id, targetId } = last
+      const edgeId = newId()
+      edit((current) => connect(current, edgeId, id, targetId))
+    } else if (last.kind === 'resize' && (last.offset.x || last.offset.y)) edit((current) => regroup(resizeNode(current, last.id, last.offset)))
+    else if (last.kind === 'move' && last.moved) edit((current) => regroup(moveNodes(current, last.ids, last.offset), last.ids))
+    // 选了好几格以后点其中一格，就只留这一格。
+    else if (last.kind === 'move' && !last.adding) select(new Set([last.clickedId]))
+  }
+
+  function cancelGesture() {
+    if (gesture?.kind === 'marquee') select(gesture.kept)
     setGesture(null)
   }
 
-  function focusedNode(event: KeyboardEvent): BoardNode | undefined {
-    const id = event.target instanceof Element ? event.target.getAttribute('data-node') : null
-    return id === null ? undefined : nodes.find((node) => node.id === id)
-  }
-
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.target instanceof HTMLElement && event.target.closest('input, textarea')) return
+    if (!onBoard(event) || isTyping(event.target)) return
     const command = event.ctrlKey || event.metaKey
     const key = event.key.toLowerCase()
-    const focused = focusedNode(event)
-    const steps: Readonly<Record<string, Point>> = { arrowleft: { x: -1, y: 0 }, arrowright: { x: 1, y: 0 }, arrowup: { x: 0, y: -1 }, arrowdown: { x: 0, y: 1 } }
+    const onControl = event.target instanceof HTMLButtonElement
+    const focused = nodes.find(({ id }) => event.target instanceof Element && id === event.target.getAttribute('data-node'))
     const step = steps[key]
-    if (command && key === 'z') onHistoryChange(event.shiftKey ? redo : undo)
+    if (gesture) {
+      if (key === 'escape') cancelGesture()
+      else if (key !== ' ') return
+    } else if (command && key === 'z') onHistoryChange(event.shiftKey ? redo : undo)
     else if (command && key === 'y') onHistoryChange(redo)
-    else if (command && key === 'a') setSelected(new Set(nodes.map(({ id }) => id)))
-    else if (command && key === 'd') duplicateSelected()
+    else if (command && key === 'a') select(new Set(nodes.map(({ id }) => id)))
+    else if (command && key === 'd') paste(pickNodes(board, selected), 28)
     else if (command && key === 'g') addNode('group')
     else if (command && (key === '=' || key === '+')) zoom(1.25)
     else if (command && key === '-') zoom(.8)
     else if (command && key === '0') fit()
+    else if (command && step && single && !onControl) edit((current) => resizeNode(current, single.id, { x: step.x * 8, y: step.y * 8 }), 'resize-key')
     else if (command || event.altKey) return
     else if (key === 'delete' || key === 'backspace') removeSelected()
-    else if (key === ' ' && focused) setSelected(new Set([focused.id]))
-    else if (key === ' ' && !(event.target instanceof HTMLButtonElement)) setSpaceHeld(true)
-    else if (key === 'enter' && focused) {
-      setSelected(new Set([focused.id]))
+    else if (key === ' ' && !onControl) {
+      if (!event.repeat) spacePanned.current = false
+      setSpaceHeld(true)
+    } else if (key === 'enter' && focused) {
+      select(new Set([focused.id]))
       if (focused.kind === 'text') setEditingId(focused.id)
-    } else if (key === 'escape' && selected.size > 0) setSelected(new Set())
+    } else if (key === 'escape' && selected.size > 0) select(nothing)
     else if (key === 'v') setTool('select')
     else if (key === 'h') setTool('hand')
-    else if (step && existing.length > 0 && !(event.target instanceof HTMLButtonElement)) {
+    else if (step && !onControl && existing.length > 0) {
       const distance = event.shiftKey ? 22 : 4
       edit((current) => moveNodes(current, selected, { x: step.x * distance, y: step.y * distance }), 'nudge')
+    } else if (step && focused) {
+      const next = nearestNode(nodes, focused, step)
+      if (next) focusNode(next.id)
     } else return
     event.preventDefault()
     event.stopPropagation()
   }
 
-  function zoom(factor: number) {
-    settle(zoomAt(currentView, { x: size.width / 2, y: size.height / 2 }, factor))
+  function onKeyUp(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === ' ' && spaceHeld) {
+      setSpaceHeld(false)
+      const id = event.target instanceof Element ? event.target.getAttribute('data-node') : null
+      if (id !== null && !spacePanned.current) select(new Set([id]))
+    }
+    // 一次按着不放算一步撤销，松开再按是下一步。
+    if (steps[event.key.toLowerCase()]) onHistoryChange(endGesture)
   }
 
+  function copy(event: ClipboardEvent<HTMLDivElement>, cut: boolean) {
+    if (!onBoard(event) || isTyping(event.target) || existing.length === 0) return
+    event.preventDefault()
+    const content = pickNodes(board, selected)
+    const token = newId()
+    clip.current = { token, content, pasted: 0 }
+    event.clipboardData.setData('text/plain', content.nodes.map(({ text, title }) => text ?? title).join('\n'))
+    event.clipboardData.setData(clipType, token)
+    if (cut) removeSelected()
+  }
+
+  function pasteFromClipboard(event: ClipboardEvent<HTMLDivElement>) {
+    if (!onBoard(event) || isTyping(event.target)) return
+    event.preventDefault()
+    const copied = clip.current
+    if (copied && event.clipboardData.getData(clipType) === copied.token) {
+      copied.pasted += 1
+      return paste(copied.content, 28 * copied.pasted)
+    }
+    const files = [...event.clipboardData.files]
+    if (files.length > 0) return props.onImport(files, centerPoint())
+    const text = event.clipboardData.getData('text/plain').trim()
+    if (!text || !hasRoom(1)) return
+    const width = text.length > 120 ? 360 : 200
+    const node = createNode('text', newId(), centerPoint(), { text, width, height: textHeight(text, width) })
+    edit((current) => addNodes(current, [node], []))
+    select(new Set([node.id]))
+  }
+
+  function zoom(factor: number) {
+    settle(zoomAt(view, { x: size.width / 2, y: size.height / 2 }, factor))
+  }
   function fit() {
     settle(fitView(nodes, size, insets(assistantOpen)))
   }
-
   function toggleAssistant(open: boolean) {
-    if (open && nodes.length > 0) settle(fitView(nodes, size, insets(true)))
-    onAssistantToggle(open)
-  }
-
-  function drop(event: DragEvent) {
-    event.preventDefault()
-    const files = [...event.dataTransfer.files]
-    if (files.length > 0) props.onImport(files, toBoard(currentView, localPoint(event)))
+    if (open) settle(fitView(nodes, size, insets(true)))
+    props.onAssistantToggle(open)
   }
 
   const setText = useCallback((id: string, text: string, height: number) => {
@@ -367,28 +430,32 @@ export function CanvasBoard(props: CanvasBoardProps) {
     onHistoryChange(endGesture)
   }, [onHistoryChange])
 
-  const references = single ? referencesOf(document, single.id) : []
-  const task: GenerationTask = references.length > 0 ? 'edit' : 'image'
-  const lines = layoutEdges(document)
-  const linkedSources = new Set(document.edges.map(({ from }) => from))
-  const linkedTargets = new Set(document.edges.map(({ to }) => to))
+  const shown = previewGesture(board, gesture)
+  const shownSingle = single && shown.nodes.find(({ id }) => id === single.id)
+  const target = single?.kind === 'image' ? single : undefined
+  const references = target ? referencesOf(board, target.id) : []
+  const task = references.length > 0 ? 'edit' : 'image'
   const busy = gesture !== null && gesture.kind !== 'marquee'
-  const promptWidth = Math.min(single ? 576 : 602, size.width - 100)
-  const promptTop = nodes.length === 0
-    ? Math.min(520, size.height - promptHeight - 66)
-    : single
-      ? Math.max(66, Math.min(size.height - promptHeight - 66, (single.y + single.height + titleHeight) * currentView.scale + currentView.y + 25))
-      : size.height - promptHeight - 66
-  const promptLeft = single
-    ? Math.max(84, Math.min(size.width - promptWidth - 16, (single.x + single.width / 2) * currentView.scale + currentView.x - promptWidth / 2))
-    : Math.max(84, (size.width - promptWidth) / 2)
-  const selectedAsset = single?.kind === 'image' && !single.state ? single.assetId : undefined
-  const birdRoom = promptTop - 300
+  const prompting = features.image && !assistantOpen && !busy && existing.length < 2 && (!single || single.kind === 'image' || single.kind === 'text')
+
+  function generate() {
+    if (!hasRoom(options.selections[task].amount)) return
+    props.onGenerate({
+      prompt: props.prompt.trim(),
+      linkedTexts: target ? linkedTexts(board, target.id) : single?.text?.trim() ? [single.text.trim()] : [],
+      task,
+      targetId: target?.id,
+      fromIds: single && !target ? [single.id] : [],
+      referenceAssetIds: references.flatMap(({ assetId }) => assetId ?? []),
+      center: centerPoint(),
+    })
+  }
+
   let connecting: ReactNode = null
   if (gesture?.kind === 'connect') {
     const from = nodes.find(({ id }) => id === gesture.id)
-    const target = nodes.find(({ id }) => id === gesture.targetId)
-    if (from) connecting = <path className="draft" d={edgePath({ start: outputPort(from), end: target ? inputPort(target) : gesture.to })} />
+    const to = nodes.find(({ id }) => id === gesture.targetId)
+    if (from) connecting = <svg className="canvas-edges" width="1" height="1" aria-hidden="true"><path className="draft" d={edgePath({ start: outputPort(from), end: to ? inputPort(to) : gesture.to })} /></svg>
   }
   const marquee = gesture?.kind === 'marquee' ? rectBetween(gesture.from, gesture.to) : null
 
@@ -396,98 +463,117 @@ export function CanvasBoard(props: CanvasBoardProps) {
     <div
       ref={root}
       className={classNames('canvas-board', (tool === 'hand' || spaceHeld) && 'hand', gesture?.kind === 'pan' && 'panning', gesture?.kind === 'connect' && 'connecting')}
-      style={{ backgroundPosition: `${grid.x}px ${grid.y}px` }}
+      role="region"
+      aria-label={`画布，${props.name}`}
       tabIndex={-1}
+      onFocus={(event) => {
+        hadFocus.current = true
+        const id = onBoard(event) ? event.target.getAttribute('data-node') : null
+        const node = nodes.find((item) => item.id === id)
+        if (!node) return
+        setFocusedId(node.id)
+        const corner = toBoard(view, { x: 0, y: 0 })
+        // 用键盘走到看不见的那一格时，把它带到中间。
+        if (event.target.matches(':focus-visible') && !overlaps(nodeRect(node), { ...corner, width: size.width / view.scale, height: size.height / view.scale })) {
+          settle({ ...view, x: size.width / 2 - (node.x + node.width / 2) * view.scale, y: size.height / 2 - (node.y + node.height / 2) * view.scale })
+        }
+      }}
+      onBlur={() => { hadFocus.current = false }}
       onPointerDown={startGesture}
       onPointerMove={continueGesture}
       onPointerUp={finishGesture}
-      onPointerCancel={finishGesture}
+      onPointerCancel={cancelGesture}
       onKeyDown={onKeyDown}
-      onKeyUp={(event) => { if (event.key === ' ') setSpaceHeld(false) }}
+      onKeyUp={onKeyUp}
+      onCopy={(event) => copy(event, false)}
+      onCut={(event) => copy(event, true)}
+      onPaste={pasteFromClipboard}
       onDoubleClick={(event) => {
-        const id = event.target instanceof Element ? event.target.closest('[data-node]')?.getAttribute('data-node') : undefined
-        const node = nodes.find((item) => item.id === id)
+        if (!onSurface(event)) return
+        const node = nodes.find(({ id }) => id === idAt(event.target, 'node'))
         if (node?.kind === 'text') setEditingId(node.id)
       }}
       onContextMenu={(event) => {
-        if (event.target instanceof Element && event.target.closest('[data-board-control]')) return
+        if (!onSurface(event)) return
         event.preventDefault()
-        const id = event.target instanceof Element ? event.target.closest('[data-node]')?.getAttribute('data-node') : undefined
-        if (!id) return
-        if (!selected.has(id)) setSelected(new Set([id]))
+        const id = idAt(event.target, 'node') ?? idAt(event.target, 'edge')
+        if (id === undefined) return
+        if (!selected.has(id)) select(new Set([id]))
         setMenuAt(localPoint(event))
       }}
       onDragOver={(event) => event.preventDefault()}
-      onDrop={drop}
+      onDrop={(event: DragEvent) => {
+        event.preventDefault()
+        const files = [...event.dataTransfer.files]
+        if (files.length > 0) props.onImport(files, toBoard(view, localPoint(event)))
+      }}
     >
-      <div className={classNames('canvas-world', settling && 'settling')} style={{ transform: `translate(${currentView.x}px, ${currentView.y}px) scale(${currentView.scale})` }} onTransitionEnd={() => setSettling(false)}>
-        {nodes.filter(({ kind }) => kind === 'group').map(drawNode)}
-        <svg className="canvas-edges" width="1" height="1" aria-hidden="true">
-          {lines.map((line) => (
-            <g key={line.id} data-edge={line.id} className={selected.has(line.id) ? 'selected' : undefined}><path className="hit" d={edgePath(line)} /><path d={edgePath(line)} /></g>
-          ))}
-          {connecting}
-          {nodes.filter(({ id }) => linkedSources.has(id)).map((node) => <circle key={`out-${node.id}`} cx={outputPort(node).x} cy={outputPort(node).y} r="4.5" />)}
-          {nodes.filter(({ id }) => linkedTargets.has(id)).map((node) => <circle key={`in-${node.id}`} cx={inputPort(node).x} cy={inputPort(node).y} r="4.5" />)}
-        </svg>
-        {nodes.filter(({ kind }) => kind !== 'group').map(drawNode)}
-        {marquee && <i className="canvas-marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height }} />}
-        {single && selectedAsset && !busy && (
-          // 缩小画布时工具条少缩一点，还点得到。
-          <div className="canvas-node-tools" data-board-control role="toolbar" aria-label={`修改${single.title}`} style={{ left: single.x + single.width / 2, top: single.y - 4, transform: `translate(-50%, -100%) scale(${currentView.scale ** -.555})` }}>
-            <button type="button" onClick={() => props.onEditImage(selectedAsset, 'mask')}><Icon name="brush" size={16} />局部修改</button>
-            <button type="button" onClick={() => props.onEditImage(selectedAsset, 'angle')}><Icon name="rotate-3d" size={16} />调整角度</button>
-            <button type="button" onClick={() => props.onEditImage(selectedAsset, 'crop')}><Icon name="crop" size={16} />裁剪</button>
-            <button type="button" onClick={() => props.onUpscaleImage(selectedAsset)}><Icon name="maximize-2" size={16} />放大</button>
-          </div>
-        )}
-      </div>
-
-      {nodes.length === 0 && (
-        <div className="canvas-empty" style={{ top: Math.max(76, birdRoom) }}>
-          {birdRoom > 60 && <img src={emptyBird} height={170} alt="" />}
-          <b>空白画布</b><span>拖入图片，或输入描述开始创作</span>
-        </div>
-      )}
-
-      <div className="canvas-board-header" data-board-control>
-        <BoardTitle {...props} />
-        {props.saveFailed && <button type="button" className="canvas-save-failed" onClick={props.onRetrySave}><Icon name="circle-alert" size={16} />未能保存，点此重试</button>}
-        <span className="xm-spacer" />
-        <IconButton icon="undo-2" label="撤销" title="撤销 Ctrl Z" aria-disabled={history.past.length === 0} onClick={() => onHistoryChange(undo)} />
-        <Button aria-pressed={assistantOpen} disabled={nodes.length === 0} onClick={() => toggleAssistant(!assistantOpen)}><Icon name="message-circle" size={16} />创作助手</Button>
-        <Button variant="primary" disabled={nodes.length === 0} onClick={() => props.onExport([...selected])}><Icon name="download" size={16} />导出</Button>
-      </div>
-
-      {assistantOpen && nodes.length > 0
-        ? <CreationAssistant {...props.assistant} onClose={() => toggleAssistant(false)} />
-        : !busy && existing.length < 2 && single?.kind !== 'group' && (
-          <div className="canvas-board-prompt" data-board-control style={{ left: promptLeft, top: promptTop, width: promptWidth }}>
-            <PromptBar
-              task={task}
-              options={options}
-              text={props.prompt}
-              multiline
-              submitting={props.submitting}
-              onTextChange={props.onPromptChange}
-              onAddReference={() => props.onImport(undefined, centerPoint())}
-              onVoice={props.onVoice}
-              onSubmit={() => props.onGenerate({ prompt: props.prompt.trim(), task, targetId: single?.id, referenceAssetIds: references.flatMap(({ assetId }) => assetId ?? []), center: centerPoint() })}
-            />
-          </div>
-        )}
-
+      <i className={motion === 'moving' ? 'canvas-grid moving' : 'canvas-grid'} style={{ transform: `translate(${grid.x % 22}px, ${grid.y % 22}px)` }} />
+      <BoardHeader
+        name={props.name}
+        empty={empty}
+        canUndo={history.past.length > 0}
+        saveProblem={props.saveProblem}
+        assistantOpen={assistantOpen}
+        onRename={props.onRename}
+        onDuplicate={props.onDuplicate}
+        onSaveTemplate={features.templates ? props.onSaveTemplate : undefined}
+        onDelete={props.onDelete}
+        onRetrySave={props.onRetrySave}
+        onUndo={() => onHistoryChange(undo)}
+        onAssistantToggle={features.assistant ? toggleAssistant : undefined}
+        onExport={() => props.onExport(existing.map(({ id }) => id))}
+      />
       <div className="canvas-tools" data-board-control role="toolbar" aria-label="画布工具" aria-orientation="vertical">
         <ToolButton icon="mouse-pointer-2" label="选择" pressed={tool === 'select'} onClick={() => setTool('select')} />
         <ToolButton icon="hand" label="移动" pressed={tool === 'hand'} onClick={() => setTool('hand')} />
         <i />
-        {nodeTools.map((item) => <ToolButton key={item.kind} icon={item.icon} label={item.label} onClick={() => addNode(item.kind)} />)}
+        {nodeTools.filter(({ kind }) => nodeKindAvailable(kind, features)).map((item) => <ToolButton key={item.kind} icon={item.icon} label={item.label} onClick={() => addNode(item.kind)} />)}
       </div>
 
-      <div className="canvas-zoom" data-board-control style={{ right: assistantOpen && nodes.length > 0 ? 354 : 18 }}>
-        <IconButton icon="minus" iconSize={16} label="缩小" disabled={currentView.scale === clampScale(0)} onClick={() => zoom(.8)} />
-        <span>{nodes.length === 0 ? '100%' : zoomLabel(currentView.scale)}</span>
-        <IconButton icon="plus" iconSize={16} label="放大" disabled={currentView.scale === clampScale(99)} onClick={() => zoom(1.25)} />
+      <div className={classNames('canvas-world', motion !== 'still' && motion)} style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }} onTransitionEnd={(event) => { if (event.target === event.currentTarget) stopSettling() }}>
+        <BoardScene
+          document={shown}
+          selected={selected}
+          tabStopId={existing[0]?.id ?? nodes.find(({ id }) => id === focusedId)?.id ?? nodes[0]?.id}
+          resizableId={single?.id}
+          receivingId={gesture?.kind === 'connect' ? gesture.targetId : undefined}
+          editingId={editingId}
+          onText={setText}
+          onEditEnd={endEditing}
+          onRetry={onRetryNode}
+          onCheck={onCheckNode}
+          blocked={options.block !== undefined}
+        />
+        {connecting}
+        {marquee && <i className="canvas-marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height }} />}
+        {shownSingle?.kind === 'image' && !shownSingle.state && shownSingle.assetId !== undefined && !busy && (
+          <NodeTools node={shownSingle} assetId={shownSingle.assetId} view={view} size={size} coveredRight={assistantOpen ? assistantWidth : 0} features={features} onEditImage={props.onEditImage} onUpscaleImage={props.onUpscaleImage} />
+        )}
+      </div>
+
+      {prompting && (
+        <div className="canvas-board-prompt" data-board-control style={placePrompt(single, view, size, options.block ? blockedPromptHeight : promptHeight, empty)}>
+          <PromptBar
+            task={task}
+            options={options}
+            text={props.prompt}
+            multiline
+            submitting={props.submitting}
+            onTextChange={props.onPromptChange}
+            onAddReference={() => props.onImport(undefined, centerPoint())}
+            onVoice={props.onVoice}
+            onSubmit={generate}
+          />
+        </div>
+      )}
+      {empty && <EmptyBoard birdTop={Math.min(520, size.height - promptHeight - 66) - 300} drawing={features.image} />}
+      {assistantOpen && <CreationAssistant {...props.assistant} options={options} features={features} onClose={() => toggleAssistant(false)} />}
+
+      <div className="canvas-zoom" data-board-control style={{ right: assistantOpen ? 354 : 18 }}>
+        <IconButton icon="minus" iconSize={16} label="缩小" disabled={view.scale === clampScale(0)} onClick={() => zoom(.8)} />
+        <span>{empty ? '100%' : zoomLabel(view.scale)}</span>
+        <IconButton icon="plus" iconSize={16} label="放大" disabled={view.scale === clampScale(99)} onClick={() => zoom(1.25)} />
         <IconButton icon="scan" iconSize={16} label="适应画布" onClick={fit} />
       </div>
 
@@ -496,9 +582,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
           <span ref={menuAnchor} className="canvas-menu-anchor" style={{ left: menuAt.x, top: menuAt.y }} />
           <Popover anchor={menuAnchor} width={196} label="所选内容" compact onClose={() => setMenuAt(null)}>
             <PopoverCard>
-              <MenuRow icon="copy" label="创建副本" hint="Ctrl D" onSelect={() => { setMenuAt(null); duplicateSelected() }} />
-              <MenuRow icon="frame" label="编为一组" hint="Ctrl G" disabled={!existing.some(({ kind }) => kind !== 'group')} onSelect={() => { setMenuAt(null); addNode('group') }} />
-              <div className="xm-menu-rule" />
+              {existing.length > 0 && (
+                <>
+                  <MenuRow icon="copy" label="创建副本" hint="Ctrl D" onSelect={() => { setMenuAt(null); paste(pickNodes(board, selected), 28) }} />
+                  <MenuRow icon="frame" label="编为一组" hint="Ctrl G" disabled={!existing.some(({ kind }) => kind !== 'group')} onSelect={() => { setMenuAt(null); addNode('group') }} />
+                  <div className="xm-menu-rule" />
+                </>
+              )}
               <MenuRow icon="trash-2" label="删除" hint="Delete" onSelect={() => { setMenuAt(null); removeSelected() }} />
             </PopoverCard>
           </Popover>
@@ -506,8 +596,59 @@ export function CanvasBoard(props: CanvasBoardProps) {
       )}
     </div>
   )
+}
 
-  function drawNode(node: BoardNode) {
-    return <BoardNodeView key={node.id} node={node} selected={selected.has(node.id)} resizable={single?.id === node.id && !node.state} receiving={gesture?.kind === 'connect' && gesture.targetId === node.id} editing={editingId === node.id} onText={setText} onEditEnd={endEditing} />
+interface BoardSize {
+  width: number
+  height: number
+}
+
+/** 描述框跟在选中的那一格下面，出了画面就往里收。 */
+function placePrompt(single: BoardNode | undefined, view: BoardView, size: BoardSize, height: number, empty: boolean): { left: number; top: number; width: number } {
+  const width = Math.min(single ? 576 : 602, size.width - 100)
+  const lowest = size.height - height - 66
+  if (!single) return { width, left: Math.max(84, (size.width - width) / 2), top: empty ? Math.min(520, lowest) : lowest }
+  return {
+    width,
+    left: Math.max(84, Math.min(size.width - width - 16, (single.x + single.width / 2) * view.scale + view.x - width / 2)),
+    top: Math.max(66, Math.min(lowest, (single.y + single.height + titleHeight) * view.scale + view.y + 25)),
   }
+}
+
+function EmptyBoard({ birdTop, drawing }: { birdTop: number; drawing: boolean }) {
+  return (
+    <div className="canvas-empty" style={{ top: Math.max(76, birdTop) }}>
+      {birdTop > 60 && <img src={emptyBird} height={170} alt="" />}
+      <b>空白画布</b><span>{drawing ? '拖入图片，或输入描述开始创作' : '拖入图片，或从左边添加内容'}</span>
+    </div>
+  )
+}
+
+interface NodeToolsProps extends Pick<CanvasBoardProps, 'features' | 'onEditImage' | 'onUpscaleImage'> {
+  node: BoardNode
+  assetId: string
+  view: BoardView
+  size: BoardSize
+  /** 右边被创作助手盖住的宽度。 */
+  coveredRight: number
+}
+
+function NodeTools({ node, assetId, view, size, coveredRight, features, onEditImage, onUpscaleImage }: NodeToolsProps) {
+  // 缩小画布时工具条少缩一点，还点得到。
+  const scale = view.scale ** .445
+  const half = nodeToolsWidth * scale / 2
+  const right = size.width - coveredRight
+  const box = { x: node.x * view.scale + view.x, y: node.y * view.scale + view.y, width: node.width * view.scale, height: (node.height + titleHeight) * view.scale }
+  if (!overlaps(box, { x: 0, y: 0, width: right, height: size.height })) return null
+  // 图靠边时工具条往里收，四个按钮都露在外面。
+  const center = Math.max(84 + half, Math.min(right - 12 - half, box.x + box.width / 2))
+  const bottom = Math.max(62 + 44 * scale, box.y - 4 * view.scale)
+  return (
+    <div className="canvas-node-tools" data-board-control role="toolbar" aria-label={`修改${node.title}`} style={{ left: (center - view.x) / view.scale, top: (bottom - view.y) / view.scale, transform: `translate(-50%, -100%) scale(${view.scale ** -.555})` }}>
+      {features.image && <button type="button" onClick={() => onEditImage(assetId, 'mask')}><Icon name="brush" size={16} />局部修改</button>}
+      {features.image && <button type="button" onClick={() => onEditImage(assetId, 'angle')}><Icon name="rotate-3d" size={16} />调整角度</button>}
+      <button type="button" onClick={() => onEditImage(assetId, 'crop')}><Icon name="crop" size={16} />裁剪</button>
+      {features.upscale && <button type="button" onClick={() => onUpscaleImage(assetId)}><Icon name="maximize-2" size={16} />放大</button>}
+    </div>
+  )
 }

@@ -1,10 +1,10 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
-  canvasScreens, idleAssistant, sampleAssets, sampleAssistant, sampleBackgrounds, sampleBoard, sampleBoards, sampleEditable, sampleFeatured, sampleImageProviders, sampleKit, sampleKitItems, samplePrompts,
+  canvasExtraScreens, canvasScreens, idleAssistant, sampleAssets, sampleAssistant, sampleBackgrounds, sampleBoard, sampleBoards, sampleEditable, sampleFeatured, sampleImageProviders, sampleKit, sampleKitItems, samplePrompts,
   sampleSelections, sampleTemplates, sampleTurns, sampleUpscale, sampleUpscaleRecent, sampleVersions, sampleVideoProviders, sampleVideoTurns, sampleWideImage, withPlannedNodes, type CanvasScreen,
 } from '../../fixtures/canvas'
-import { startHistory, type BoardHistory } from '../../pages/canvas/board/board-history'
-import { createNode } from '../../pages/canvas/board/board-model'
+import { addGenerated, applyResult, record, startHistory, type BoardHistory } from '../../pages/canvas/board/board-history'
+import { placePictures, type NewPicture } from '../../pages/canvas/board/board-model'
 import { CanvasBoard, type CanvasBoardProps } from '../../pages/canvas/board/CanvasBoard'
 import { CanvasPage } from '../../pages/canvas/CanvasPage'
 import { EditImagePage } from '../../pages/canvas/EditImagePage'
@@ -12,17 +12,26 @@ import { ImageGenerationPage, VideoGenerationPage } from '../../pages/canvas/Gen
 import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
 import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
 import { UpscalePage } from '../../pages/canvas/UpscalePage'
-import type { AssistantState, CanvasSection, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
+import type { AssistantState, CanvasFeatures, CanvasSection, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
+
+const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
 
 function openBoard(id: string | undefined, planned?: CanvasScreen['planned']): { history: BoardHistory; prompt: string } {
   const { document, prompt } = sampleBoard(id ?? '')
   return { prompt, history: startHistory(planned ? withPlannedNodes(document, planned === 'done' ? undefined : planned) : document) }
 }
 
+/** 界面稿没有画的几种（断网、没余额、五百格），网址后面加 `&canvas=名字` 打开。 */
+function extraScreen(): CanvasScreen | undefined {
+  const name = new URLSearchParams(window.location.search).get('canvas')
+  return name === null ? undefined : canvasExtraScreens[name]
+}
+
 /** 点着看用的：生成、存盘都是假的，只在这个窗口里记着。 */
 function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: PreviewContext }) {
   const { notify, notYet } = context
+  const submissions = useRef(0)
   const [section, setSection] = useState<CanvasSection>(screen.section)
   const [boards, setBoards] = useState(sampleBoards)
   const [boardId, setBoardId] = useState(screen.boardId)
@@ -37,8 +46,10 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
   const [assets, setAssets] = useState(sampleAssets)
   const [assetId, setAssetId] = useState(screen.assetId)
   const [kitItems, setKitItems] = useState(sampleKitItems)
+  const [prompts, setPrompts] = useState(samplePrompts)
 
-  const options: GenerationOptions = { image: sampleImageProviders, video: sampleVideoProviders, selections, onSelectionChange: (task, selection) => setSelections((current) => ({ ...current, [task]: selection })) }
+  const features: CanvasFeatures = { ...everything, ...screen.features }
+  const options: GenerationOptions = { block: screen.block, onRecharge: () => context.goTo('recharge'), onChooseFolder: notYet, image: sampleImageProviders, video: sampleVideoProviders, selections, onSelectionChange: (task, selection) => setSelections((current) => ({ ...current, [task]: selection })) }
   const setHistory: CanvasBoardProps['onHistoryChange'] = (update) => setBoard((current) => ({ ...current, history: update(current.history) }))
   const entry = boards.find(({ id }) => id === boardId)
 
@@ -72,6 +83,11 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
       notify({ text: '已生成 3 张图片' })
     }, 1800)
   }
+  /** 演示里不真的发，只让点了几次看得出来。 */
+  function submitted() {
+    submissions.current += 1
+    notify({ text: `已提交 ${submissions.current} 次` })
+  }
   function submitTurn() {
     const id = `turn-${turns.length}`
     setTurns([...turns, { id, prompt: prompt.trim(), detail: 'GPT Image 2.6 Flare', outputs: Array.from({ length: selections.image.amount }, (_, index) => ({ id: `${id}-${index}`, status: 'running' as const })) }])
@@ -83,6 +99,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     board: () => (
       <CanvasBoard
         key={boardId ?? 'new'}
+        features={features}
         name={entry?.name ?? '新画布'}
         history={board.history}
         onHistoryChange={setHistory}
@@ -98,18 +115,26 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         onRename={(name) => setBoards((current) => current.map((item) => item.id === boardId ? { ...item, name } : item))}
         onDuplicate={notYet}
         onSaveTemplate={() => notify({ text: '已保存为模板' })}
-        onDelete={notYet}
-        onGenerate={({ center }) => {
-          const node = createNode('image', crypto.randomUUID(), center, { state: 'running' })
-          setHistory((current) => ({ ...current, past: [...current.past, current.present], present: { ...current.present, nodes: [...current.present.nodes, node] } }))
+        saveProblem={screen.saveProblem}
+        onDelete={() => {
+          const before = boards
+          setBoards(boards.filter(({ id }) => id !== boardId))
+          setSection('all')
+          notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => setBoards(before) })
         }}
+        onNotify={notify}
+        onGenerate={({ task, targetId, fromIds, center }) => {
+          const pictures = Array.from({ length: selections[task].amount }, (): NewPicture => ({ id: crypto.randomUUID(), state: 'running', ratio: task === 'image' ? selections.image.ratio : undefined }))
+          const filled = board.history.present.nodes.some(({ id, previewUrl }) => id === targetId && previewUrl === undefined)
+          setHistory((current) => addGenerated(current, { pictures, targetId, fromIds, center }, () => crypto.randomUUID()))
+          window.setTimeout(() => setHistory((current) => pictures.reduce((history, { id }, index) => applyResult(history, index === 0 && filled && targetId ? targetId : id, { state: undefined, assetId: `asset-${id}`, previewUrl: sampleEditable.url }), current)), 1200)
+        }}
+        onRetryNode={(id) => setHistory((current) => applyResult(current, id, { state: 'running', charge: undefined }))}
+        onCheckNode={(id) => setHistory((current) => applyResult(current, id, { state: undefined, assetId: `asset-${id}`, previewUrl: sampleEditable.url }))}
         onImport={(files, center) => {
-          for (const [index, file] of (files ?? []).entries()) {
-            if (!file.type.startsWith('image/')) continue
-            const node = createNode('image', crypto.randomUUID(), { x: center.x + index * 30, y: center.y + index * 30 }, { title: file.name, previewUrl: URL.createObjectURL(file) })
-            setHistory((current) => ({ ...current, past: [...current.past, current.present], present: { ...current.present, nodes: [...current.present.nodes, node] } }))
-          }
-          if (!files) notYet()
+          if (!files) return notYet()
+          const pictures = files.filter(({ type }) => type.startsWith('image/')).map((file): NewPicture => ({ id: crypto.randomUUID(), title: file.name, assetId: `file-${file.name}`, previewUrl: URL.createObjectURL(file) }))
+          setHistory((current) => record(current, placePictures(current.present, { pictures, center }, () => crypto.randomUUID())))
         }}
         onVoice={notYet}
         onEditImage={(_, tool) => editImage(tool)}
@@ -119,10 +144,11 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     ),
     image: () => (
       <ImageGenerationPage
+        features={features}
         turns={turns}
         options={options}
         prompt={{ text: prompt, references: [], onTextChange: setPrompt, onAddReference: notYet, onRemoveReference: notYet, onVoice: notYet, onSubmit: submitTurn }}
-        actions={{ onRegenerate: notYet, onStop: notYet, onCheck: notYet, onRecharge: () => context.goTo('recharge') }}
+        actions={{ onRegenerate: submitted, onRetry: submitted, onStop: notYet, onCheck: notYet }}
         onAddToBoard={() => showBoard('perfume')}
         onEdit={(_, tool) => editImage(tool)}
         onUpscale={() => setSection('upscale')}
@@ -133,8 +159,8 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
       <VideoGenerationPage
         turns={sampleVideoTurns}
         options={options}
-        prompt={{ text: videoPrompt, references: [], onTextChange: setVideoPrompt, onAddReference: notYet, onRemoveReference: notYet, onVoice: notYet, onSubmit: notYet }}
-        actions={{ onRegenerate: notYet, onStop: notYet, onCheck: notYet, onRecharge: () => context.goTo('recharge') }}
+        prompt={{ text: videoPrompt, references: [], onTextChange: setVideoPrompt, onAddReference: notYet, onRemoveReference: notYet, onVoice: notYet, onSubmit: submitted }}
+        actions={{ onRegenerate: submitted, onRetry: submitted, onStop: notYet, onCheck: notYet }}
         onAddToBoard={() => showBoard('perfume')}
         onGrabFrame={notYet}
         onDownload={notYet}
@@ -142,6 +168,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     ),
     edit: () => (
       <EditImagePage
+        features={features}
         key={editTool}
         image={screen.edit?.wide && !editTool ? sampleWideImage : sampleEditable}
         versions={sampleVersions}
@@ -149,8 +176,12 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         backgrounds={sampleBackgrounds}
         options={options}
         start={editTool ? { tool: editTool } : screen.edit}
+        outputs={screen.editOutputs}
         onPickImage={notYet}
-        onSubmit={notYet}
+        onStop={notYet}
+        onRetry={notYet}
+        onCheck={notYet}
+        onSubmit={submitted}
         onCrop={() => {}}
         onUndo={notYet}
         onOpenVersion={notYet}
@@ -170,13 +201,13 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         onDownload={notYet}
         onAddToBoard={() => showBoard('perfume')}
         onDownloadAll={notYet}
-        onRecharge={() => context.goTo('recharge')}
         onCheck={notYet}
       />
     ),
     upscale: () => <UpscalePage image={sampleUpscale} recent={sampleUpscaleRecent} onPickImage={notYet} onChoose={notYet} onUpscale={notYet} />,
     assets: () => (
       <AssetsPage
+        kinds={(['image', 'video', 'audio', 'text'] as const).filter((kind) => kind !== 'video' || features.video)}
         assets={assets}
         openId={assetId}
         onOpen={setAssetId}
@@ -194,12 +225,12 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         }}
       />
     ),
-    prompts: () => <PromptLibraryPage prompts={samplePrompts} onUse={({ text }) => { setPrompt(text); setSection('image') }} onCopy={() => notify({ text: '已复制' })} />,
+    prompts: () => <PromptLibraryPage prompts={prompts} onFavorite={({ id }, favorite) => setPrompts(prompts.map((item) => item.id === id ? { ...item, favorite } : item))} onUse={({ text }) => { setPrompt(text); setSection('image') }} onCopy={() => notify({ text: '已复制' })} />,
     templates: () => <TemplatesPage featured={sampleFeatured} templates={sampleTemplates} onUse={() => showBoard('perfume')} onSaveCurrent={notYet} />,
   } satisfies Record<CanvasSection, () => React.ReactNode>
 
   return (
-    <CanvasPage back={screen.fromApps ? context.back : { ...context.back, label: '首页' }} section={section} boardId={boardId} boards={boards} onOpen={(next) => { setEditTool(undefined); setSection(next) }} onOpenBoard={showBoard}>
+    <CanvasPage back={screen.fromApps ? context.back : { ...context.back, label: '首页' }} section={section} features={features} boardId={boardId} boards={boards} onOpen={(next) => { setEditTool(undefined); setSection(next) }} onOpenBoard={showBoard}>
       {page[section]()}
     </CanvasPage>
   )
@@ -236,5 +267,5 @@ export default definePreviewPage<CanvasScreen>({
     应用2_创作助手3_添加到画布: { data: canvasScreens.assistantAdded },
     应用2_创作助手4_已生成: { data: canvasScreens.assistantDone },
   },
-  draw: (screen, context) => <CanvasPreview screen={screen} context={context} />,
+  draw: (screen, context) => <CanvasPreview screen={extraScreen() ?? screen} context={context} />,
 })

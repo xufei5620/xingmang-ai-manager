@@ -1,7 +1,8 @@
 import { ColumnEntry, ColumnHeading } from '../../app/AppLayout'
 import { Icon } from '../../ui/Icon'
 import { Picture } from './Picture'
-import type { CanvasEntry, CanvasSection, CanvasToolEntry } from './types'
+import { sectionAvailable } from './features'
+import type { CanvasEntry, CanvasFeatures, CanvasSection, CanvasToolEntry } from './types'
 
 const toolGroups: ReadonlyArray<{ title: string; tools: ReadonlyArray<CanvasToolEntry> }> = [
   {
@@ -34,22 +35,21 @@ interface CanvasColumnProps {
   section: CanvasSection
   boardId: string | undefined
   boards: ReadonlyArray<CanvasEntry>
-  /** 还没做好的几页不列出来。 */
-  hidden?: ReadonlyArray<CanvasSection>
+  features: CanvasFeatures
   onOpen(section: CanvasSection): void
   onOpenBoard(id: string): void
 }
 
-export function CanvasColumn({ section, boardId, boards, hidden = [], onOpen, onOpenBoard }: CanvasColumnProps) {
+export function CanvasColumn({ section, boardId, boards, features, onOpen, onOpenBoard }: CanvasColumnProps) {
   const recent = recentBoards(boards, section === 'board' ? boardId : undefined)
   const unsaved = section === 'board' && !boards.some(({ id }) => id === boardId)
   return (
     <>
       <ColumnEntry icon="layout-grid" label="全部画布" selected={section === 'all'} onOpen={() => onOpen('all')} />
-      {toolGroups.map(({ title, tools }) => (
+      {toolGroups.map(({ title, tools }) => ({ title, tools: tools.filter((tool) => sectionAvailable(tool.section, features)) })).map(({ title, tools }) => tools.length > 0 && (
         <div key={title}>
           <ColumnHeading>{title}</ColumnHeading>
-          {tools.filter((tool) => !hidden.includes(tool.section)).map((tool) => <ColumnEntry key={tool.section} icon={tool.icon} label={tool.label} selected={section === tool.section} onOpen={() => onOpen(tool.section)} />)}
+          {tools.map((tool) => <ColumnEntry key={tool.section} icon={tool.icon} label={tool.label} selected={section === tool.section} onOpen={() => onOpen(tool.section)} />)}
         </div>
       ))}
       {(recent.length > 0 || unsaved) && <ColumnHeading>最近打开</ColumnHeading>}

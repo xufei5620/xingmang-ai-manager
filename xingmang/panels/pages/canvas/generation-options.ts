@@ -1,4 +1,4 @@
-import type { ChargeState, GenerationModel, GenerationProvider, GenerationSelection, GenerationTask } from './types'
+import type { ChargeState, GenerationBlock, GenerationModel, GenerationProvider, GenerationSelection, GenerationTask } from './types'
 
 export interface RatioOption {
   value: string
@@ -66,5 +66,16 @@ export function settleGeneration(providers: ReadonlyArray<GenerationProvider>, t
 }
 
 export function chargeLabel(charge: ChargeState): string {
-  return charge === 'not-charged' ? '未扣费' : '扣费以用量明细为准'
+  return charge === 'not-charged' ? '未扣费' : '可能已扣费，以用量明细为准'
+}
+
+/** 鼠标停在会花钱的按钮上时显示，点之前就知道要做几张、扣不扣费。 */
+export function spendTitle(work: string): string {
+  return `${work}，按用量扣费`
+}
+
+export const blockTexts: Readonly<Record<GenerationBlock, { text: string; action?: string }>> = {
+  offline: { text: '网络已断开，连上后才能生成' },
+  'insufficient-balance': { text: '余额不足，充值后才能生成', action: '充值' },
+  'folder-not-ready': { text: '素材文件夹用不了，生成的图片没有地方放', action: '去设置' },
 }

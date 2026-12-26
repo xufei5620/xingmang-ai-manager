@@ -1,6 +1,6 @@
 import type { BoardDocument, BoardView } from '../pages/canvas/board/board-model'
 import type { EditImageStart } from '../pages/canvas/EditImagePage'
-import type { AssistantState, CanvasAsset, CanvasEntry, CanvasSection, CanvasTemplate, EditableImage, GenerationModel, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, KitItem, PromptSample, VideoTurn } from '../pages/canvas/types'
+import type { AssistantState, CanvasAsset, CanvasEntry, CanvasFeatures, CanvasSection, CanvasTemplate, EditableImage, GenerationBlock, GenerationModel, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, KitItem, PromptSample, VideoTurn } from '../pages/canvas/types'
 import dPer5 from '../assets/canvas/samples/d-per5.webp'
 import fOld1 from '../assets/canvas/samples/f-old1.webp'
 import fOld2 from '../assets/canvas/samples/f-old2.webp'
@@ -51,7 +51,26 @@ const boardPictures: Readonly<Record<string, BoardPictures>> = {
   room: { product: sRoom, reference: pHero, poster: sRoom, banner: sRoom, text: '暖色调，午后光线，家庭场景', prompt: '将沙发改为米白色，其余保持不变' },
 }
 
+/** 五百格、将近五百条线，看拖着卡不卡。 */
+function crowdedBoard(): BoardDocument {
+  const shown = [perfume, dPer5, sSkin2, sShoe, sRoom, sTea, sCake, sHero]
+  const nodes = Array.from({ length: 500 }, (_, index) => ({ id: `node-${index}`, kind: index % 7 === 3 ? 'text' as const : 'image' as const, title: `第 ${index + 1} 格`, x: (index % 25) * 230, y: Math.floor(index / 25) * 230, width: 170, height: 150, text: index % 7 === 3 ? '橙香，夏日，简洁，预留文字区域' : undefined, assetId: index % 7 === 3 ? undefined : `asset-${index}`, previewUrl: index % 7 === 3 ? undefined : shown[index % shown.length] }))
+  return { nodes, edges: nodes.flatMap(({ id }, index) => index % 25 === 24 ? [] : [{ id: `edge-${index}`, from: id, to: `node-${index + 1}` }]) }
+}
+
+const stateBoard: BoardDocument = {
+  nodes: [
+    { id: 'running', kind: 'image', title: '正在生成', x: 92, y: 90, width: 240, height: 180, state: 'running', operationId: 'output-1' },
+    { id: 'failed', kind: 'image', title: '没做成', x: 380, y: 90, width: 240, height: 180, state: 'failed', charge: 'not-charged' },
+    { id: 'unconfirmed', kind: 'image', title: '没查清', x: 668, y: 90, width: 240, height: 180, state: 'unconfirmed', operationId: 'output-2' },
+    { id: 'blank', kind: 'image', title: '图片', x: 92, y: 330, width: 240, height: 180 },
+  ],
+  edges: [],
+}
+
 export function sampleBoard(id: string): { document: BoardDocument; prompt: string } {
+  if (id === 'crowded') return { document: crowdedBoard(), prompt: '' }
+  if (id === 'states') return { document: stateBoard, prompt: '' }
   const pictures = boardPictures[id]
   if (!pictures) return { document: { nodes: [], edges: [] }, prompt: '' }
   return {
@@ -220,6 +239,11 @@ export interface CanvasScreen {
   output?: GenerationOutput
   edit?: EditImageStart & { wide?: boolean }
   assetId?: string
+  /** 关掉哪几样，看入口是不是整个不见。 */
+  features?: Partial<CanvasFeatures>
+  block?: GenerationBlock
+  saveProblem?: 'failed' | 'changed-elsewhere'
+  editOutputs?: ReadonlyArray<GenerationOutput>
   /** 从应用中心进来的；不写就是从首页。 */
   fromApps?: boolean
 }
@@ -259,3 +283,18 @@ export const canvasScreens = {
   assistantAdded: besideOpenAssistant('added', 'planned'),
   assistantDone: besideOpenAssistant('done', 'done'),
 } satisfies Record<string, CanvasScreen>
+
+/** 界面稿没有画的几种，给用例和人工看。 */
+export const canvasExtraScreens: Readonly<Record<string, CanvasScreen>> = {
+  nothingPaid: { ...board, features: { image: false, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, audio: false } },
+  noVideo: { ...board, features: { video: false, audio: false } },
+  noVideoAssets: { section: 'assets', features: { video: false } },
+  noVideoAssistant: { ...board, view: besideAssistant, assistant: idleAssistant, features: { video: false } },
+  offline: { ...board, block: 'offline' },
+  noBalance: { section: 'edit', block: 'insufficient-balance', edit: { tool: 'background', prompts: { background: '傍晚海边，微风' } } },
+  notSaved: { ...board, saveProblem: 'failed' },
+  imageUnconfirmed: { section: 'image', output: { id: 'second-2', status: 'unconfirmed' } },
+  editUnconfirmed: { section: 'edit', edit: { tool: 'angle' }, editOutputs: [{ id: 'edit-1', status: 'unconfirmed' }, { id: 'edit-2', status: 'failed', charge: 'not-charged', message: '图片太大，换一张再试' }] },
+  nodeStates: { ...board, boardId: 'states' },
+  crowded: { section: 'board', boardId: 'crowded' },
+}

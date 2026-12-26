@@ -3,14 +3,22 @@ import { Button, IconButton } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
 import { ProviderBadge, ProviderLogo, type ProviderLogoName } from '../../../ui/ProviderLogo'
 import { ScrollArea } from '../../../ui/ScrollArea'
+import { BlockNotice, SpendButton } from '../GenerationControls'
 import { Picture } from '../Picture'
-import type { AssistantPlanItem, AssistantState } from '../types'
+import { useSubmitOnce } from '../use-submit-once'
+import type { AssistantPlanItem, AssistantState, CanvasFeatures, GenerationOptions } from '../types'
 
-const suggestions = ['再制作 3 种不同构图', '为这张海报撰写标题文案', '将海报制作成 5 秒短视频']
+const suggestions: ReadonlyArray<{ text: string; needs?: 'image' | 'video' }> = [
+  { text: '再制作 3 种不同构图', needs: 'image' },
+  { text: '为这张海报撰写标题文案' },
+  { text: '将海报制作成 5 秒短视频', needs: 'video' },
+]
 
 export interface CreationAssistantProps {
   state: AssistantState
   provider: { name: string; logo: ProviderLogoName }
+  options: GenerationOptions
+  features: CanvasFeatures
   onAsk(text: string): void
   onAdd(): void
   onGenerate(): void
@@ -25,28 +33,31 @@ function PlanRow({ item, faded }: { item: AssistantPlanItem; faded: boolean }) {
       {item.status === 'done' && <span className="canvas-plan-done" role="img" aria-label="已生成"><Icon name="check" size={17} /></span>}
       {item.status === 'running' && <span className="canvas-spin" role="img" aria-label="正在生成"><Icon name="loader-circle" size={16} /></span>}
       {item.status === 'failed' && <span className="canvas-plan-failed">生成失败</span>}
+      {item.status === 'unconfirmed' && <span className="canvas-plan-failed">结果待核对</span>}
     </div>
   )
 }
 
-function AssistantReply({ state, onAdd, onGenerate }: Pick<CreationAssistantProps, 'state' | 'onAdd' | 'onGenerate'>) {
+function AssistantReply({ state, options, onAdd, onGenerate }: Pick<CreationAssistantProps, 'state' | 'options' | 'onAdd' | 'onGenerate'>) {
+  const once = useSubmitOnce()
   if (state.status === 'planning') return <div className="canvas-planning"><span className="canvas-spin"><Icon name="loader-circle" size={16} /></span>正在规划</div>
   if (state.status === 'failed') return <div className="canvas-assistant-summary">没有规划完成，可以换个说法再发一次。</div>
   return (
     <>
       <div className="canvas-assistant-summary">{state.summary}</div>
       {state.items.length > 0 && <div className="canvas-card">{state.items.map((item) => <PlanRow key={item.id} item={item} faded={item.status !== 'done'} />)}</div>}
-      {state.status === 'planned' && state.items.length > 0 && <div><Button variant="primary" onClick={onAdd}><Icon name="plus" size={16} />添加到画布</Button></div>}
-      {state.status === 'added' && <div><Button variant="primary" onClick={onGenerate}>生成 {state.items.length} 张</Button></div>}
+      {state.status === 'planned' && state.items.length > 0 && <div><Button variant="primary" onClick={() => once(onAdd)}><Icon name="plus" size={16} />添加到画布</Button></div>}
+      {state.status === 'added' && <><BlockNotice options={options} /><div><SpendButton task="image" options={options} label={`生成 ${state.items.length} 张`} work={`生成 ${state.items.length} 张图片`} onSubmit={onGenerate} /></div></>}
     </>
   )
 }
 
 /** 说一句，它把要加的内容排好；点了才放上画布，再点一次才生成。 */
-export function CreationAssistant({ state, provider, onAsk, onAdd, onGenerate, onVoice, onClose }: CreationAssistantProps) {
+export function CreationAssistant({ state, provider, options, features, onAsk, onAdd, onGenerate, onVoice, onClose }: CreationAssistantProps) {
   const [text, setText] = useState('')
   const view = useRef<HTMLDivElement>(null)
   const busy = state.status === 'planning' || state.status === 'generating'
+  const once = useSubmitOnce(busy)
   useEffect(() => {
     if (view.current) view.current.scrollTop = view.current.scrollHeight
   }, [state.status])
@@ -62,11 +73,11 @@ export function CreationAssistant({ state, provider, onAsk, onAdd, onGenerate, o
       <div className="canvas-assistant-log">
         <ScrollArea viewRef={view}>
           {state.status === 'idle'
-            ? <div className="canvas-suggestions">{suggestions.map((suggestion) => <Button key={suggestion} onClick={() => onAsk(suggestion)}>{suggestion}</Button>)}</div>
+            ? <div className="canvas-suggestions">{suggestions.filter(({ needs }) => !needs || features[needs]).map((suggestion) => <Button key={suggestion.text} onClick={() => once(() => onAsk(suggestion.text))}>{suggestion.text}</Button>)}</div>
             : (
               <div className="canvas-assistant-turn">
                 <div className="canvas-question">{state.question}</div>
-                <div className="canvas-answer" aria-live="polite"><ProviderBadge name={provider.logo} /><div><AssistantReply state={state} onAdd={onAdd} onGenerate={onGenerate} /></div></div>
+                <div className="canvas-answer" aria-live="polite"><ProviderBadge name={provider.logo} /><div><AssistantReply state={state} options={options} onAdd={onAdd} onGenerate={onGenerate} /></div></div>
               </div>
             )}
         </ScrollArea>

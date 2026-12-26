@@ -21,6 +21,11 @@ function matches(search: string, ...texts: ReadonlyArray<string>): boolean {
   return texts.some((text) => text.toLocaleLowerCase().includes(wanted))
 }
 
+const boardProblems: Readonly<Record<NonNullable<CanvasEntry['problem']>, string>> = {
+  damaged: '文件损坏，暂时打不开。原文件还留着，没有改动。',
+  'newer-version': '这张画布是用更新版本保存的，更新星芒后再打开。',
+}
+
 export function AllBoardsPage({ boards, onNew, onOpen }: { boards: ReadonlyArray<CanvasEntry>; onNew(): void; onOpen(id: string): void }) {
   const [search, setSearch] = useState('')
   const shown = boards.filter(({ name }) => matches(search, name))
@@ -32,8 +37,8 @@ export function AllBoardsPage({ boards, onNew, onOpen }: { boards: ReadonlyArray
           <div className="canvas-boards">
             {!search.trim() && <button type="button" className="canvas-new-board" onClick={onNew}><Icon name="plus" size={26} /><b>新建画布</b></button>}
             {shown.map((board) => (
-              <button key={board.id} type="button" className="canvas-board-card" onClick={() => onOpen(board.id)}>
-                <Picture src={board.coverUrl}>{!board.coverUrl && <Icon name="frame" size={26} />}</Picture><span><b>{board.name}</b><small>{board.editedLabel}</small></span>
+              <button key={board.id} type="button" className="canvas-board-card" disabled={board.problem !== undefined} onClick={() => onOpen(board.id)}>
+                <Picture src={board.coverUrl}>{board.problem ? <em><Icon name="circle-alert" size={20} />{boardProblems[board.problem]}</em> : !board.coverUrl && <Icon name="frame" size={26} />}</Picture><span><b>{board.name}</b><small>{board.editedLabel}</small></span>
               </button>
             ))}
           </div>
@@ -51,6 +56,8 @@ const assetFilters: ReadonlyArray<{ value: AssetFilter; label: string }> = [
 ]
 
 interface AssetsPageProps {
+  /** 素材库里会有哪几种，没有的不给筛选。 */
+  kinds: ReadonlyArray<CanvasAsset['kind']>
   assets: ReadonlyArray<CanvasAsset>
   /** 正在看大图的那一个。 */
   openId?: string
@@ -62,7 +69,7 @@ interface AssetsPageProps {
   onDelete(id: string): void
 }
 
-export function AssetsPage({ assets, openId, onOpen, onUpload, ...actions }: AssetsPageProps) {
+export function AssetsPage({ kinds, assets, openId, onOpen, onUpload, ...actions }: AssetsPageProps) {
   const [filter, setFilter] = useState<AssetFilter>('all')
   const [search, setSearch] = useState('')
   const shown = assets.filter((asset) => (filter === 'all' || asset.kind === filter) && matches(search, asset.title))
@@ -75,7 +82,7 @@ export function AssetsPage({ assets, openId, onOpen, onUpload, ...actions }: Ass
     <div className="canvas-section">
       <PageHeader title="我的素材" />
       <div className="canvas-filters">
-        <Segmented<AssetFilter> label="素材类型" options={assetFilters} value={filter} onChange={setFilter} />
+        {kinds.length > 1 && <Segmented<AssetFilter> label="素材类型" options={assetFilters.filter(({ value }) => value === 'all' || kinds.includes(value))} value={filter} onChange={setFilter} />}
         <span className="xm-spacer" /><SearchField label="搜索素材" value={search} onChange={setSearch} /><Button variant="primary" onClick={onUpload}><Icon name="upload" size={16} />上传</Button>
       </div>
       <div className="canvas-scroll below-filters">
@@ -135,7 +142,14 @@ function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDo
 
 const promptCategories = ['全部', '商品图', '海报', '场景', '食物', '我的收藏'] as const
 
-export function PromptLibraryPage({ prompts, onUse, onCopy }: { prompts: ReadonlyArray<PromptSample>; onUse(prompt: PromptSample): void; onCopy(prompt: PromptSample): void }) {
+interface PromptLibraryPageProps {
+  prompts: ReadonlyArray<PromptSample>
+  onUse(prompt: PromptSample): void
+  onCopy(prompt: PromptSample): void
+  onFavorite(prompt: PromptSample, favorite: boolean): void
+}
+
+export function PromptLibraryPage({ prompts, onUse, onCopy, onFavorite }: PromptLibraryPageProps) {
   const [category, setCategory] = useState<typeof promptCategories[number]>('全部')
   const [search, setSearch] = useState('')
   const shown = prompts.filter((prompt) => (category === '全部' || (category === '我的收藏' ? prompt.favorite : prompt.category === category)) && matches(search, prompt.title, prompt.text))
@@ -153,7 +167,8 @@ export function PromptLibraryPage({ prompts, onUse, onCopy }: { prompts: Readonl
               <div className="canvas-prompts">
                 {shown.map((prompt) => (
                   <div key={prompt.id} className="canvas-card">
-                    <button type="button" aria-label={`使用提示词，${prompt.title}`} onClick={() => onUse(prompt)}><i><img src={prompt.url} alt="" loading="lazy" /></i><span><b>{prompt.title}</b><small>{prompt.text}</small></span></button>
+                    <button type="button" aria-label={`使用提示词，${prompt.title}`} onClick={() => onUse(prompt)}><i>{prompt.url && <img src={prompt.url} alt="" loading="lazy" />}</i><span><b>{prompt.title}</b><small>{prompt.text}</small></span></button>
+                    <IconButton icon="heart" iconSize={16} className="favorite" label={prompt.favorite ? '取消收藏' : '收藏'} aria-pressed={Boolean(prompt.favorite)} onClick={() => onFavorite(prompt, !prompt.favorite)} />
                     <IconButton icon="copy" iconSize={16} label="复制提示词" onClick={() => onCopy(prompt)} />
                   </div>
                 ))}

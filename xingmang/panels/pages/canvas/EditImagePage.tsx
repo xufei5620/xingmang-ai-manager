@@ -7,10 +7,12 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
 import { useBoardSize } from './board/use-board-size'
 import { cropRatios, dragCrop, fitCrop, type CropHandle } from './crop'
-import { ModelBar, SizePicker } from './GenerationControls'
+import { editToolAvailable } from './features'
+import { BlockNotice, ModelBar, pictureWork, SizePicker, SpendButton } from './GenerationControls'
 import { MaskSurface, MaskToolbar } from './MaskEditor'
-import { Picture } from './Picture'
-import type { CropBox, EditableImage, EditBackground, EditRequest, EditTool, ExtendSide, GenerationOptions, ImageVersion, MaskStroke } from './types'
+import { describeProblem, ProblemButton } from './OutputTile'
+import { useSubmitOnce } from './use-submit-once'
+import type { CanvasFeatures, CropBox, EditableImage, EditBackground, EditRequest, EditTool, ExtendSide, GenerationOptions, GenerationOutput, ImageVersion, MaskStroke } from './types'
 
 const tools: ReadonlyArray<{ tool: EditTool; icon: IconName; label: string }> = [
   { tool: 'mask', icon: 'brush', label: '局部修改' },
@@ -45,15 +47,28 @@ export interface EditImageStart {
   angle?: { horizontal: number; vertical: number }
 }
 
+/** 抠图在本机做，要几秒；没做成时主程序写好原因。 */
+export interface LocalWork {
+  running: boolean
+  problem?: string
+}
+
 export interface EditImagePageProps {
+  features: CanvasFeatures
   image: EditableImage | undefined
   versions: ReadonlyArray<ImageVersion>
   currentVersionId: string | undefined
   backgrounds: ReadonlyArray<EditBackground>
   options: GenerationOptions
   submitting?: boolean
+  /** 这张图上还没出来、没成的几张；做好的进了 `versions` 就不用再给。 */
+  outputs?: ReadonlyArray<GenerationOutput>
+  cutout?: LocalWork
   start?: EditImageStart
   onPickImage(): void
+  onStop(): void
+  onRetry(outputId: string): void
+  onCheck(outputId: string): void
   onSubmit(request: EditRequest): void
   onCrop(box: CropBox): void
   onUndo(): void
@@ -106,8 +121,10 @@ function CropFrame({ box, factor, ratio, size, onChange }: CropFrameProps) {
   )
 }
 
-export function EditImagePage({ image, versions, currentVersionId, backgrounds, options, submitting, start, onPickImage, onSubmit, onCrop, onUndo, onOpenVersion, onAddToBoard, onDownload, onNotify }: EditImagePageProps) {
-  const [tool, setTool] = useState<EditTool>(start?.tool ?? 'mask')
+export function EditImagePage({ features, image, versions, currentVersionId, backgrounds, options, submitting, outputs = [], cutout, start, onPickImage, onStop, onRetry, onCheck, onSubmit, onCrop, onUndo, onOpenVersion, onAddToBoard, onDownload, onNotify }: EditImagePageProps) {
+  const available = tools.filter((item) => editToolAvailable(item.tool, features))
+  const [tool, setTool] = useState<EditTool>(() => available.find((item) => item.tool === start?.tool)?.tool ?? available[0]?.tool ?? 'crop')
+  const once = useSubmitOnce(cutout?.running)
   const [prompts, setPrompts] = useState<Partial<Record<EditTool, string>>>(start?.prompts ?? {})
   const [strokes, setStrokes] = useState(start?.strokes ?? [])
   const [maskTool, setMaskTool] = useState<MaskStroke['tool']>(start?.maskTool ?? 'lasso')
@@ -120,6 +137,7 @@ export function EditImagePage({ image, versions, currentVersionId, backgrounds, 
   const [cropped, setCropped] = useState<CropBox | undefined>(start?.cropped)
   const [angle, setAngle] = useState(start?.angle ?? { horizontal: -28, vertical: 12 })
   const stage = useRef<HTMLDivElement>(null)
+  const side = useRef<HTMLDivElement>(null)
   const stageSize = useBoardSize(stage)
 
   if (!image) {
@@ -131,7 +149,9 @@ export function EditImagePage({ image, versions, currentVersionId, backgrounds, 
     )
   }
   const masking = tool === 'mask' && !cropped
-  const room = { width: Math.max(80, stageSize.width - (masking ? 160 : 32)), height: Math.max(80, stageSize.height - 42) }
+  // 窗口窄的时候选区工具只留图标，图才不会缩成一小条。
+  const compact = stageSize.width < 420
+  const room = { width: Math.max(80, stageSize.width - (masking ? compact ? 84 : 160 : 32)), height: Math.max(80, stageSize.height - 42) }
   const shown = cropped ?? { x: 0, y: 0, width: image.width, height: image.height }
   const scale = Math.min(room.width / shown.width, room.height / shown.height)
   const size = { width: shown.width * scale, height: shown.height * scale }
@@ -163,7 +183,12 @@ export function EditImagePage({ image, versions, currentVersionId, backgrounds, 
     else if (tool === 'extend') onSubmit({ tool, prompt: text, sides })
     else if (tool === 'angle') onSubmit({ tool, ...angle })
   }
-  const blocked = submitting || (tool === 'mask' && (strokes.length === 0 || !prompt.trim())) || (tool === 'background' && !prompt.trim() && !backgroundId) || (tool === 'extend' && sides.length === 0)
+  const waiting = outputs.filter(({ status }) => status === 'running' || status === 'queued').length
+  const incomplete = (tool === 'mask' && (strokes.length === 0 || !prompt.trim())) || (tool === 'background' && !prompt.trim() && !backgroundId) || (tool === 'extend' && sides.length === 0)
+
+  function generateButton(task: 'mask' | 'edit') {
+    return <SpendButton task={task} options={options} label="生成" work={pictureWork(options, task)} incomplete={incomplete} submitting={submitting || waiting > 0} onSubmit={submit} />
+  }
 
   let panel: ReactNode
   if (tool === 'crop') {
@@ -193,14 +218,16 @@ export function EditImagePage({ image, versions, currentVersionId, backgrounds, 
         <label className="canvas-angle"><span>水平</span><input type="range" min={-90} max={90} value={angle.horizontal} aria-label="水平角度" onChange={(event) => setAngle({ ...angle, horizontal: Number(event.target.value) })} /><em className="xm-number">{angle.horizontal}°</em></label>
         <label className="canvas-angle"><span>俯仰</span><input type="range" min={-30} max={60} value={angle.vertical} aria-label="俯仰角度" onChange={(event) => setAngle({ ...angle, vertical: Number(event.target.value) })} /><em className="xm-number">{angle.vertical}°</em></label>
         <div className="canvas-edit-models"><ModelBar task="edit" options={options} /></div>
-        <div className="canvas-edit-submit"><SizePicker task="edit" options={options} /><span className="xm-spacer" /><Button variant="primary" disabled={blocked} onClick={submit}>生成</Button></div>
+        <BlockNotice options={options} />
+        <div className="canvas-edit-submit"><SizePicker task="edit" options={options} /><span className="xm-spacer" />{generateButton('edit')}</div>
       </div>
     )
   } else if (tool === 'cutout') {
     panel = (
       <div className="canvas-card canvas-edit-panel">
         <p className="canvas-local-note">去掉背景，保留主体，导出透明底图片。在本机处理，不扣费。</p>
-        <Button variant="primary" className="canvas-crop-button" disabled={blocked} onClick={submit}>开始抠图</Button>
+        {cutout?.problem && !cutout.running && <p className="canvas-problem" role="alert"><Icon name="circle-alert" size={16} />{cutout.problem}</p>}
+        <Button variant="primary" className="canvas-crop-button" disabled={cutout?.running} onClick={() => once(submit)}>{cutout?.running ? '正在抠图' : '开始抠图'}</Button>
       </div>
     )
   } else {
@@ -209,7 +236,8 @@ export function EditImagePage({ image, versions, currentVersionId, backgrounds, 
       <div className="canvas-card canvas-edit-panel describe">
         <textarea aria-label={placeholders[tool]} placeholder={placeholders[tool]} value={prompt} onChange={(event) => setPrompts({ ...prompts, [tool]: event.target.value })} />
         <div className="canvas-edit-models"><ModelBar task={task} options={options} /></div>
-        <div className="canvas-edit-submit"><SizePicker task={task} options={options} /><span className="xm-spacer" /><Button variant="primary" disabled={blocked} onClick={submit}>生成</Button></div>
+        <BlockNotice options={options} />
+        <div className="canvas-edit-submit"><SizePicker task={task} options={options} /><span className="xm-spacer" />{generateButton(task)}</div>
       </div>
     )
   }
@@ -223,8 +251,8 @@ export function EditImagePage({ image, versions, currentVersionId, backgrounds, 
       </PageHeader>
       <div className="canvas-edit">
         <div className="canvas-stage" ref={stage}>
-          {masking && <MaskToolbar tool={maskTool} brushSize={brushSize} hasStrokes={strokes.length > 0} onToolChange={setMaskTool} onBrushSizeChange={setBrushSize} onUndo={() => setStrokes(strokes.slice(0, -1))} onClear={clearStrokes} />}
-          <div className={classNames('canvas-edited', masking && 'masking', tool === 'crop' && !cropped && 'cropping')} style={size}>
+          {masking && <MaskToolbar compact={compact} tool={maskTool} brushSize={brushSize} hasStrokes={strokes.length > 0} onToolChange={setMaskTool} onBrushSizeChange={setBrushSize} onUndo={() => setStrokes(strokes.slice(0, -1))} onClear={clearStrokes} />}
+          <div className={classNames('canvas-edited', masking && (compact ? 'masking compact' : 'masking'), tool === 'crop' && !cropped && 'cropping')} style={size}>
             <img src={image.url} alt="正在修改的图片" draggable={false} style={{ left: -shown.x * scale, top: -shown.y * scale, width: image.width * scale, height: image.height * scale }} />
             {masking && <MaskSurface size={size} strokes={strokes} tool={maskTool} brushSize={brushSize} onStroke={(stroke) => setStrokes([...strokes, stroke])} />}
             {tool === 'background' && !cropped && (
@@ -243,12 +271,17 @@ export function EditImagePage({ image, versions, currentVersionId, backgrounds, 
             <button key={version.id} type="button" aria-current={version.id === currentVersionId ? 'true' : undefined} onClick={() => onOpenVersion(version.id)}><img src={version.url} alt="" /><span>{version.label}</span></button>
           ))}
         </div>
-        <div className="canvas-edit-side">
+        <div className="canvas-edit-side" ref={side}>
           <ScrollArea>
             <div className="canvas-edit-tools" role="tablist" aria-label="修改方式">
-              {tools.map((item) => <button key={item.tool} type="button" role="tab" aria-selected={item.tool === tool} onClick={() => setTool(item.tool)}><Icon name={item.icon} size={21} /><b>{item.label}</b></button>)}
+              {available.map((item) => <button key={item.tool} type="button" role="tab" aria-selected={item.tool === tool} onClick={() => setTool(item.tool)}><Icon name={item.icon} size={21} /><b>{item.label}</b></button>)}
             </div>
             {panel}
+            {waiting > 0 && <div className="canvas-card canvas-edit-result" role="status"><span className="canvas-spin"><Icon name="loader-circle" size={18} /></span><b>正在生成，还有 {waiting} 张</b><Button small onClick={onStop}>停止</Button></div>}
+            {outputs.map((output) => {
+              const problem = describeProblem(output, { blocked: options.block !== undefined, onRetry: () => onRetry(output.id), onEditPrompt: () => side.current?.querySelector('textarea')?.focus(), onRecharge: options.onRecharge, onCheck: () => onCheck(output.id) })
+              return problem && <div key={output.id} className="canvas-card canvas-edit-result" role="status"><Icon name={problem.icon} size={20} /><span><b>{problem.title}</b><small>{problem.detail}</small></span><ProblemButton problem={problem} blocked={options.block !== undefined} /></div>
+            })}
           </ScrollArea>
         </div>
       </div>

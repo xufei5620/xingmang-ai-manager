@@ -1,0 +1,195 @@
+import { describe, expect, it } from 'vitest'
+import {
+  addNodes, boundsOf, canConnect, connect, createNode, fitView, groupNodes, layoutEdges, linkedTexts, moveNodes, nearestNode, nodeRect, nodesInRect, overlaps, pasteNodes, pickNodes, placePictures, rectBetween,
+  referencesOf, regroup, removeNodes, resizeNode, restoreNodes, textHeight, titleHeight, toBoard, zoomAt, zoomLabel, type BoardDocument, type BoardNode,
+} from './board-model'
+
+function node(id: string, x: number, y: number, change: Partial<BoardNode> = {}): BoardNode {
+  return { id, kind: 'image', title: id, x, y, width: 100, height: 75, ...change }
+}
+function counter() {
+  let next = 0
+  return () => `new-${next += 1}`
+}
+const chain: BoardDocument = {
+  nodes: [node('a', 0, 0, { assetId: 'asset-a' }), node('b', 200, 0), node('c', 400, 0), node('note', 0, 200, { kind: 'text', text: ' 橙香 ' })],
+  edges: [{ id: 'ab', from: 'a', to: 'b' }, { id: 'bc', from: 'b', to: 'c' }, { id: 'nb', from: 'note', to: 'b' }],
+}
+
+describe('board view', () => {
+  it('keeps the point under the mouse still while zooming', () => {
+    const view = { x: 40, y: -20, scale: .8 }
+    const mouse = { x: 300, y: 200 }
+    const before = toBoard(view, mouse)
+    const after = toBoard(zoomAt(view, mouse, 1.6), mouse)
+    expect(after.x).toBeCloseTo(before.x)
+    expect(after.y).toBeCloseTo(before.y)
+  })
+
+  it('never zooms past the ends', () => {
+    expect(zoomAt({ x: 0, y: 0, scale: 1 }, { x: 0, y: 0 }, 1000).scale).toBe(2.5)
+    expect(zoomAt({ x: 0, y: 0, scale: 1 }, { x: 0, y: 0 }, 0).scale).toBe(.25)
+    expect(zoomLabel(1)).toBe('80%')
+  })
+
+  it('fits everything inside the free area and never enlarges small boards', () => {
+    const insets = { left: 92, top: 70, right: 40, bottom: 80 }
+    const view = fitView(chain.nodes, { width: 960, height: 560 }, insets)
+    const bounds = boundsOf(chain.nodes)
+    expect(view.scale).toBeLessThanOrEqual(1)
+    expect(bounds && bounds.x * view.scale + view.x).toBeGreaterThanOrEqual(92)
+    expect(bounds && (bounds.y + bounds.height) * view.scale + view.y).toBeLessThanOrEqual(480)
+    expect(fitView([], { width: 960, height: 560 }, insets).scale).toBe(1)
+  })
+})
+
+describe('board editing', () => {
+  it('selects what the marquee touches, dragged in any direction', () => {
+    expect(nodesInRect(chain.nodes, rectBetween({ x: 250, y: 50 }, { x: -10, y: -10 }))).toEqual(['a', 'b'])
+  })
+
+  it('moves the members together with their group', () => {
+    const grouped = groupNodes(chain, 'g', new Set(['a', 'b']))
+    const moved = moveNodes(grouped, new Set(['g']), { x: 10, y: 5 })
+    expect(moved.nodes.filter(({ x }, index) => x !== grouped.nodes[index]?.x).map(({ id }) => id)).toEqual(['g', 'a', 'b'])
+  })
+
+  it('leaves a group once the node is dragged out, and joins the one it lands in', () => {
+    const grouped = groupNodes(chain, 'g', new Set(['a', 'b']))
+    const out = regroup(moveNodes(grouped, new Set(['a']), { x: 0, y: 600 }), new Set(['a']))
+    expect(out.nodes.find(({ id }) => id === 'a')?.groupId).toBeUndefined()
+    const into = regroup(moveNodes(grouped, new Set(['c']), { x: -250, y: 0 }), new Set(['c']))
+    expect(into.nodes.find(({ id }) => id === 'c')?.groupId).toBe('g')
+  })
+
+  it('takes in what a resized group now covers', () => {
+    const grouped = groupNodes(chain, 'g', new Set(['a']))
+    const wider = regroup(resizeNode(grouped, 'g', { x: 260, y: 0 }))
+    expect(wider.nodes.filter(({ groupId }) => groupId === 'g').map(({ id }) => id)).toEqual(['a', 'b'])
+  })
+
+  it('keeps picture proportions while resizing and lets text take any shape', () => {
+    const picture = resizeNode(chain, 'a', { x: 100, y: 0 }).nodes[0]
+    expect([picture?.width, picture?.height]).toEqual([200, 150])
+    const down = resizeNode(chain, 'a', { x: 0, y: 75 }).nodes[0]
+    expect([down?.width, down?.height]).toEqual([200, 150])
+    const text = resizeNode(chain, 'note', { x: 50, y: -500 }).nodes[3]
+    expect([text?.width, text?.height]).toEqual([150, 43])
+  })
+
+  it('removes the lines of a deleted node and frees the members of a deleted group', () => {
+    expect(removeNodes(chain, new Set(['b'])).edges).toEqual([])
+    const ungrouped = removeNodes(groupNodes(chain, 'g', new Set(['a'])), new Set(['g']))
+    expect(ungrouped.nodes.find(({ id }) => id === 'a')?.groupId).toBeUndefined()
+  })
+
+  it('returns the same board when there is nothing to delete, so undo gets no empty step', () => {
+    expect(removeNodes(chain, new Set(['gone']))).toBe(chain)
+  })
+
+  it('refuses to connect twice, to itself, in circles, or to a group', () => {
+    const grouped = groupNodes(chain, 'g', new Set(['a']))
+    expect(canConnect(chain, 'a', 'c')).toBe(true)
+    expect(canConnect(chain, 'a', 'b')).toBe(false)
+    expect(canConnect(chain, 'a', 'a')).toBe(false)
+    expect(canConnect(chain, 'c', 'a')).toBe(false)
+    expect(canConnect(grouped, 'b', 'g')).toBe(false)
+    expect(connect(chain, 'ca', 'c', 'a')).toBe(chain)
+  })
+
+  it('copies nodes with the lines between them but not the unfinished generation', () => {
+    const running = { ...chain, nodes: chain.nodes.map((item) => item.id === 'b' ? { ...item, state: 'running' as const, operationId: 'output-1' } : item) }
+    const { document, ids } = pasteNodes(running, pickNodes(running, new Set(['a', 'b'])), 28, counter())
+    expect(ids.size).toBe(2)
+    expect(document.edges).toHaveLength(4)
+    const copy = document.nodes.at(-1)
+    expect(copy).toMatchObject({ x: 228, y: 28 })
+    expect([copy?.state, copy?.operationId]).toEqual([undefined, undefined])
+  })
+
+  it('pastes back what was cut, even when its old group is gone', () => {
+    const grouped = groupNodes(chain, 'g', new Set(['a']))
+    const clip = pickNodes(grouped, new Set(['a']))
+    const { document } = pasteNodes(removeNodes(grouped, new Set(['a', 'g'])), clip, 28, counter())
+    expect(document.nodes.at(-1)?.groupId).toBeUndefined()
+  })
+
+  it('drops lines whose other end is not on the board', () => {
+    expect(addNodes(chain, [node('d', 0, 0)], [{ id: 'da', from: 'd', to: 'a' }, { id: 'dx', from: 'd', to: 'x' }]).edges.map(({ id }) => id)).toEqual(['ab', 'bc', 'nb', 'da'])
+  })
+
+  it('brings deleted nodes back with their lines and group, and leaves later edits alone', () => {
+    const grouped = groupNodes(chain, 'g', new Set(['a', 'b']))
+    const deleted = moveNodes(removeNodes(grouped, new Set(['b', 'g'])), new Set(['c']), { x: 7, y: 0 })
+    const restored = restoreNodes(deleted, grouped, new Set(['b', 'g']))
+    expect(restored.nodes).toHaveLength(5)
+    expect(restored.edges.map(({ id }) => id).sort()).toEqual(['ab', 'bc', 'nb'])
+    expect(restored.nodes.find(({ id }) => id === 'a')?.groupId).toBe('g')
+    expect(restored.nodes.find(({ id }) => id === 'c')?.x).toBe(407)
+  })
+
+  it('walks to the nearest node in the direction of the arrow key', () => {
+    const [a] = chain.nodes
+    expect(a && nearestNode(chain.nodes, a, { x: 1, y: 0 })?.id).toBe('b')
+    expect(a && nearestNode(chain.nodes, a, { x: 0, y: 1 })?.id).toBe('note')
+    expect(a && nearestNode(chain.nodes, a, { x: -1, y: 0 })).toBeUndefined()
+  })
+
+  it('leaves enough height for pasted text', () => {
+    expect(textHeight('一行', 200)).toBe(43)
+    expect(textHeight('字'.repeat(60), 200)).toBeGreaterThan(43 * 2)
+    expect(textHeight('a\nb\nc', 200)).toBe(89)
+  })
+})
+
+describe('placing generated pictures', () => {
+  it('never puts pictures on top of what is already there', () => {
+    const pictures = ['1', '2', '3', '4'].map((id) => ({ id, ratio: '1:1', state: 'running' as const }))
+    const placed = placePictures(chain, { pictures, targetId: 'a', center: { x: 0, y: 0 } }, counter())
+    const added = placed.nodes.filter(({ id }) => pictures.some((picture) => picture.id === id))
+    expect(added).toHaveLength(4)
+    for (const item of added) for (const other of placed.nodes) if (other !== item) expect(overlaps(nodeRect(item), nodeRect(other))).toBe(false)
+    expect(placed.edges.filter(({ from }) => from === 'a')).toHaveLength(5)
+    expect(placed.nodes.find(({ id }) => id === 'a')).toEqual(chain.nodes[0])
+  })
+
+  it('fills the selected empty picture first and links the rest to the same sources', () => {
+    const placed = placePictures(chain, { pictures: [{ id: '1', state: 'running', operationId: 'output-1' }, { id: '2', state: 'running', operationId: 'output-2' }], targetId: 'b', center: { x: 0, y: 0 } }, counter())
+    expect(placed.nodes.find(({ id }) => id === 'b')).toMatchObject({ state: 'running', operationId: 'output-1', title: 'b' })
+    expect(placed.nodes.some(({ id }) => id === '1')).toBe(false)
+    expect(placed.edges.filter(({ to }) => to === '2').map(({ from }) => from)).toEqual(['a', 'note'])
+  })
+
+  it('puts pictures in the middle when nothing is selected', () => {
+    const placed = placePictures({ nodes: [], edges: [] }, { pictures: [{ id: '1', ratio: '16:9' }], center: { x: 500, y: 300 } }, counter())
+    expect(placed.nodes[0]).toMatchObject({ x: 380, width: 240, height: 135 })
+  })
+
+  it('sends the linked pictures and words along with the selected picture', () => {
+    expect(referencesOf(chain, 'b').map(({ id }) => id)).toEqual(['a'])
+    expect(linkedTexts(chain, 'b')).toEqual(['橙香'])
+  })
+})
+
+describe('board lines', () => {
+  it('spreads lines that share a node without leaving the node', () => {
+    const targets = Array.from({ length: 12 }, (_, index) => node(`t${index}`, 400, index * 120))
+    const document = { nodes: [node('s', 0, 0), ...targets], edges: targets.map(({ id }) => ({ id: `s-${id}`, from: 's', to: id })) }
+    const starts = layoutEdges(document).map(({ start }) => start.y)
+    expect(new Set(starts).size).toBe(12)
+    expect(Math.min(...starts)).toBeGreaterThanOrEqual(titleHeight)
+    expect(Math.max(...starts)).toBeLessThanOrEqual(titleHeight + 75)
+  })
+
+  it('lays out five hundred lines on one node quickly', () => {
+    const nodes = Array.from({ length: 500 }, (_, index) => node(`n${index}`, index * 10, index * 10))
+    const edges = nodes.slice(1).map(({ id }) => ({ id: `e-${id}`, from: 'n0', to: id }))
+    const started = performance.now()
+    for (let round = 0; round < 20; round += 1) layoutEdges({ nodes, edges })
+    expect((performance.now() - started) / 20).toBeLessThan(16)
+  })
+
+  it('creates nodes around the given point', () => {
+    expect(createNode('text', 'x', { x: 100, y: 100 })).toMatchObject({ x: 0, title: '文字', width: 200 })
+  })
+})

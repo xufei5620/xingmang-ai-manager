@@ -4,9 +4,10 @@ import { Button } from '../../ui/controls'
 import { classNames } from '../../ui/class-names'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { ModelBar } from './GenerationControls'
+import { BlockNotice, ModelBar, SpendButton } from './GenerationControls'
 import { OutputTile } from './OutputTile'
-import { Picture } from './Picture'
+import { spendTitle } from './generation-options'
+import { useSubmitOnce } from './use-submit-once'
 import type { GenerationOptions, KitItem, KitItemId } from './types'
 
 const kitKinds: ReadonlyArray<{ id: KitItemId; label: string; ratio: string }> = [
@@ -28,7 +29,6 @@ interface ProductKitPageProps {
   onDownload(outputId: string): void
   onAddToBoard(): void
   onDownloadAll(): void
-  onRecharge(): void
   onCheck(outputId: string): void
 }
 
@@ -43,7 +43,8 @@ function KitPicture({ title, url, onPick }: { title: string; url: string | undef
   )
 }
 
-export function ProductKitPage({ productUrl, styleUrl, items, options, submitting, onPickPicture, onGenerate, onEdit, onDownload, onAddToBoard, onDownloadAll, onRecharge, onCheck }: ProductKitPageProps) {
+export function ProductKitPage({ productUrl, styleUrl, items, options, submitting, onPickPicture, onGenerate, onEdit, onDownload, onAddToBoard, onDownloadAll, onCheck }: ProductKitPageProps) {
+  const once = useSubmitOnce(submitting)
   const [chosen, setChosen] = useState<ReadonlySet<KitItemId>>(new Set(['main', 'poster', 'banner']))
   function toggle(id: KitItemId) {
     const next = new Set(chosen)
@@ -51,6 +52,7 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
     setChosen(next)
   }
   const outputs = new Map(items.map(({ id, output }) => [id, output]))
+  const waiting = items.some(({ output }) => output?.status === 'running' || output?.status === 'queued')
   const finished = items.some(({ output }) => output?.status === 'done')
   return (
     <div className="canvas-section">
@@ -70,7 +72,8 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
                   <button key={id} type="button" role="checkbox" aria-checked={chosen.has(id)} onClick={() => toggle(id)}><i>{chosen.has(id) && <Icon name="check" size={14} />}</i><span>{label}</span><span className="xm-number">{ratio}</span></button>
                 ))}
                 <div className="canvas-kit-model"><ModelBar task="edit" options={options} /></div>
-                <Button variant="primary" className="canvas-kit-submit" disabled={!productUrl || chosen.size === 0 || submitting} onClick={() => onGenerate(kitKinds.map(({ id }) => id).filter((id) => chosen.has(id)))}>生成套图</Button>
+                <BlockNotice options={options} />
+                <SpendButton task="edit" options={options} label="生成套图" work={`生成 ${chosen.size} 张图片`} className="canvas-kit-submit" incomplete={!productUrl || chosen.size === 0} submitting={submitting || waiting} onSubmit={() => onGenerate(kitKinds.map(({ id }) => id).filter((id) => chosen.has(id)))} />
               </div>
             </div>
             <div className="canvas-kit-results">
@@ -92,12 +95,13 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
                       label={label}
                       actions={[
                         { icon: 'brush', label: '局部修改', onClick: () => onEdit(output.id) },
-                        { icon: 'refresh-cw', label: '重新生成', onClick: () => onGenerate([id]) },
+                        { icon: 'refresh-cw', label: '重新生成', title: spendTitle(`重新生成${label}`), disabled: options.block !== undefined || waiting, onClick: () => once(() => onGenerate([id])) },
                         { icon: 'download', label: '下载', onClick: () => onDownload(output.id) },
                       ]}
+                      blocked={options.block !== undefined}
                       onRetry={() => onGenerate([id])}
                       onEditPrompt={() => onPickPicture('style')}
-                      onRecharge={onRecharge}
+                      onRecharge={options.onRecharge}
                       onCheck={() => onCheck(output.id)}
                     />
                     <span className="canvas-kit-label">{label}</span>

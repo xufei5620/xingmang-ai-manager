@@ -74,6 +74,8 @@ export function MaskSurface({ size, strokes, tool, brushSize, onStroke }: MaskSu
 }
 
 interface MaskToolbarProps {
+  /** 只留图标，文字放进提示里。 */
+  compact?: boolean
   tool: MaskStroke['tool']
   brushSize: number
   hasStrokes: boolean
@@ -83,11 +85,11 @@ interface MaskToolbarProps {
   onClear(): void
 }
 
-export function MaskToolbar({ tool, brushSize, hasStrokes, onToolChange, onBrushSizeChange, onUndo, onClear }: MaskToolbarProps) {
+export function MaskToolbar({ compact, tool, brushSize, hasStrokes, onToolChange, onBrushSizeChange, onUndo, onClear }: MaskToolbarProps) {
   const dot = 8 + brushSize / 5
   return (
-    <div className="canvas-mask-tools" role="toolbar" aria-label="选区工具" aria-orientation="vertical">
-      {maskTools.map((item) => <button key={item.tool} type="button" aria-pressed={item.tool === tool} onClick={() => onToolChange(item.tool)}><Icon name={item.icon} size={17} />{item.label}</button>)}
+    <div className={compact ? 'canvas-mask-tools compact' : 'canvas-mask-tools'} role="toolbar" aria-label="选区工具" aria-orientation="vertical">
+      {maskTools.map((item) => <button key={item.tool} type="button" title={item.label} aria-pressed={item.tool === tool} onClick={() => onToolChange(item.tool)}><Icon name={item.icon} size={17} /><span>{item.label}</span></button>)}
       <i />
       <label className={tool === 'lasso' ? 'off' : undefined}><span style={{ width: dot, height: dot }} /><input type="range" min={8} max={90} value={brushSize} aria-label="粗细" disabled={tool === 'lasso'} onChange={(event) => onBrushSizeChange(Number(event.target.value))} /></label>
       <i />

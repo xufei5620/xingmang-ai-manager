@@ -14,12 +14,14 @@ interface UpscalePageProps {
   enlargedUrl?: string
   recent: ReadonlyArray<{ id: string; url: string }>
   running?: boolean
+  /** 上一次没放大成，主程序写好的原因。 */
+  problem?: string
   onPickImage(): void
   onChoose(id: string): void
   onUpscale(factor: 2 | 4): void
 }
 
-export function UpscalePage({ image, enlargedUrl, recent, running, onPickImage, onChoose, onUpscale }: UpscalePageProps) {
+export function UpscalePage({ image, enlargedUrl, recent, running, problem, onPickImage, onChoose, onUpscale }: UpscalePageProps) {
   const [factor, setFactor] = useState<UpscaleFactor>('4')
   const [split, setSplit] = useState(50)
   if (!image) {
@@ -34,7 +36,7 @@ export function UpscalePage({ image, enlargedUrl, recent, running, onPickImage, 
   return (
     <div className="canvas-section">
       <PageHeader title="高清放大">
-        <Button variant="primary" disabled={running} onClick={() => onUpscale(factor === '4' ? 4 : 2)}><Icon name="image-upscale" size={16} />{running ? '正在放大' : '放大并下载'}</Button>
+        <Button variant="primary" title="在本机处理，不扣费" disabled={running} onClick={() => onUpscale(factor === '4' ? 4 : 2)}><Icon name="image-upscale" size={16} />{running ? '正在放大' : '放大并下载'}</Button>
       </PageHeader>
       <div className="canvas-scroll">
         <ScrollArea>
@@ -53,6 +55,7 @@ export function UpscalePage({ image, enlargedUrl, recent, running, onPickImage, 
               <span className="xm-spacer" />
               <Button onClick={onPickImage}><Icon name="image-plus" size={16} />更换图片</Button>
             </div>
+            {problem && !running && <p className="canvas-problem" role="alert"><Icon name="circle-alert" size={16} />{problem}</p>}
             <div className="canvas-recent-pictures">
               {recent.map(({ id, url }) => <button key={id} type="button" title="选择此图" aria-label="选择此图" aria-pressed={id === image.id} onClick={() => onChoose(id)}><Picture src={url} /></button>)}
             </div>
