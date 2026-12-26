@@ -45,7 +45,6 @@ export interface AccountToolSetupPorts {
   readConfig(): Promise<AppConfigSummary>
   syncKeys(): Promise<{
     failed: readonly { provider: ProviderId; message: string }[]
-    regrouped?: readonly ProviderId[]
   }>
   /** assertCurrent 在写文件前的最后一刻再叫一次：客户点了取消、换了账号就停。 */
   configure(request: ToolSetupConfigureRequest, assertCurrent: () => void): Promise<ManagedCliConfigurationOutcome>
@@ -87,8 +86,6 @@ interface Round {
   mode: ToolSetupMode
   only?: ActiveProviderId[]
   confirm?: ActiveProviderId
-  /** 这一轮要当成换过密钥处理的，见 keyRevoked。 */
-  revoked?: ActiveProviderId[]
   done: Promise<void>
   finish(): void
 }
@@ -146,7 +143,7 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
   /** 这一轮开始前各家的样子：客户点了取消，原来接好的还是接好的。 */
   let beforeRound = states
   /** 正在换账号时停下来的那一轮。账号没换成（密码输错）的话要接着做完。 */
-  let interrupted: Pick<Round, 'mode' | 'only' | 'revoked'> | null = null
+  let interrupted: Pick<Round, 'mode' | 'only'> | null = null
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let settleChecks = 0
 
@@ -184,7 +181,6 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
     const waiting = queue.find((round) => round.mode === input.mode && !round.confirm && !input.confirm)
     if (waiting) {
       waiting.only = waiting.only && input.only ? [...new Set([...waiting.only, ...input.only])] : undefined
-      waiting.revoked = [...new Set([...waiting.revoked ?? [], ...input.revoked ?? []])]
       return waiting.done
     }
     let finish = (): void => undefined
@@ -240,14 +236,12 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
       const [config, system] = await step(() => Promise.all([bound.readConfig(), options.scanSystem()]))
       // 账号这一刻说不准时，来源也判不准，一个字都不写。
       if (config.ownershipPending) throw new Error('账号状态尚未确认')
-      const keyChanges = [...synced.regrouped ?? [], ...round.revoked ?? []]
       const plan = buildToolSetupPlan({
         configs: config.providers,
         installs: Object.fromEntries(activeProviderIds.map((id) => [id, installStateOf(system, id)])) as Record<ActiveProviderId, ToolInstallState>,
         officialProviders: options.officialProviders(),
         mode: round.mode,
         ...(round.only ? { only: round.only } : {}),
-        keyChanges,
       })
       const failures = new Map<ActiveProviderId, string>()
       const written: ActiveProviderId[] = []
@@ -295,7 +289,7 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
       if (error instanceof SetupStopped) {
         // 没人叫停、账号却读不到了：正在换账号。换成了由 accountChanged 从头来，没换成就接着做这一轮。
         log?.('info', 'tool-setup.stopped', '账号正在变化，先停下自动写密钥')
-        interrupted = { mode: round.mode, ...(round.only ? { only: round.only } : {}), ...(round.revoked ? { revoked: round.revoked } : {}) }
+        interrupted = { mode: round.mode, ...(round.only ? { only: round.only } : {}) }
         settleChecks = 0
         checkAccountSettled()
         return
@@ -375,7 +369,7 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
     void runTemplateFill(true, ports, epoch)
   }
 
-  function startAccountRound(input: Pick<Round, 'mode' | 'only' | 'revoked'>): void {
+  function startAccountRound(input: Pick<Round, 'mode' | 'only'>): void {
     if (input.mode === 'login') loginUnfinished = true
     const mine = epoch
     void enqueue(input).then(() => {
@@ -453,7 +447,7 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
       networkBlocked = false
       void enqueue({ mode: 'restore' })
     },
-    keyRevoked(provider) { void enqueue({ mode: 'restore', only: [provider], revoked: [provider] }) },
+    keyRevoked(provider) { void enqueue({ mode: 'restore', only: [provider] }) },
     foreground() {
       if (templateTimer !== undefined && Date.now() - templateAt >= templateForegroundGapMs) retryTemplates()
     },

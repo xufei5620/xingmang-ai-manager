@@ -17,6 +17,22 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   const operations = createHostOperations(hostOptions, environment.accountSessionReady)
   const setup = systemService.accountToolSetup
   const shell = hostOptions.externalShell ?? createExternalShellLauncher()
+  async function ask(options: MessageBoxOptions): Promise<number> {
+    const window = environment.mainWindow()
+    return (await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))).response
+  }
+  async function confirmElevatedInstall(): Promise<boolean> {
+    return await ask({
+      type: 'warning',
+      title: '以管理员身份运行',
+      message: '星芒正以管理员身份运行',
+      detail: '现在安装的工具，在普通方式打开的终端中无法使用。建议关闭星芒，直接双击重新打开后再安装。',
+      buttons: ['取消', '继续安装'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    }) === 1
+  }
   const agents = createAgentsService({
     platform: environment.platform,
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
@@ -31,6 +47,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     captureAccount: environment.captureAccount,
     beginAccountWork: () => environment.accountWork.queue(),
     windowTarget: () => environment.mainWindow()?.webContents ?? null,
+    ...(environment.platform === 'win32' && systemService.windowsExecutionMode === 'trusted-only' ? { confirmElevatedInstall } : {}),
     async confirmExpiredKey(toolName) {
       const options: MessageBoxOptions = {
         type: 'question',
@@ -42,8 +59,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
         cancelId: 2,
         noLink: true,
       }
-      const window = environment.mainWindow()
-      const { response } = await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))
+      const response = await ask(options)
       return expiredKeyChoices[response] ?? 'cancel'
     },
     async openDirectory(directory) {

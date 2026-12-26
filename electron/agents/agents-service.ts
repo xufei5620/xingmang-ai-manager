@@ -57,6 +57,8 @@ export interface AgentsServiceDependencies {
   beginAccountWork(): QueuedAccountWork & { release(): void }
   /** 打开工具时可能要弹系统对话框，得有主窗口。 */
   windowTarget(): RendererMessageTarget | null
+  /** 星芒正以管理员身份运行时才给：命令行工具会装进普通终端用不了的位置，装之前问一句。 */
+  confirmElevatedInstall?(): Promise<boolean>
   /** 正在用的那把到期了，问客户换不换。 */
   confirmExpiredKey(toolName: string): Promise<ExpiredKeyChoice>
   openDirectory(directory: string): Promise<void>
@@ -117,6 +119,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const aborts = new Map<AgentToolId, AbortController>()
   const opening = new Set<AgentToolId>()
   const changing = new Set<string>()
+  let elevatedInstallAccepted = false
+  let askingElevatedInstall = false
   /** 到期以后客户选了「直接打开」的，这次登录里不再问。 */
   const keptExpiredKeys = new Set<ActiveProviderId>()
   const needsRestart = new Set<AgentToolId>()
@@ -548,7 +552,22 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           ? accepted
           : refused('NOT_SUPPORTED', idle.some((id) => detectedStatus(id, facts).kind === 'checking') ? '正在检测工具，请稍后再试。' : '所选工具已安装，或未能确认安装状态。', true)
       }
-      for (const id of missing) startInstall(id, 'install')
+      const confirm = deps.confirmElevatedInstall
+      if (!confirm || elevatedInstallAccepted || !missing.some((id) => agentTools[id].target.kind === 'cli')) {
+        for (const id of missing) startInstall(id, 'install')
+        return accepted
+      }
+      // 弹框开着又点一次，不再弹第二个。
+      if (askingElevatedInstall) return accepted
+      askingElevatedInstall = true
+      void confirm().then((confirmed) => {
+        if (!confirmed || disposed) return
+        elevatedInstallAccepted = true
+        for (const id of missing) if (!isBusy(id)) startInstall(id, 'install')
+      }).catch((error) => {
+        deps.runtimeLog.exception('maintenance', 'agents.elevated-install-prompt-failed', error)
+        notify(missing[0], 'problem', '安装未开始，请重试。')
+      }).finally(() => { askingElevatedInstall = false })
       return accepted
     },
     async cancelInstall({ toolId }) {
