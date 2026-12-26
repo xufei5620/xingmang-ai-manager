@@ -101,6 +101,8 @@ function interruption(code: ChatErrorCode): ChatTurnStopReason {
   switch (code) {
     case 'NETWORK_ERROR': return 'network-disconnected'
     case 'INSUFFICIENT_BALANCE': return 'insufficient-balance'
+    // Neither goes away by asking again in the same conversation.
+    case 'ATTACHMENT_LIMIT_EXCEEDED':
     case 'CONTEXT_FULL': return 'context-full'
     case 'APP_RESTARTED': return 'app-restarted'
     default: return 'tool-exited'

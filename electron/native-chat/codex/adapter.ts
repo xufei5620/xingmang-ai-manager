@@ -35,6 +35,7 @@ import { createLoopbackTurnGate, type LoopbackTurnGate } from '../loopback-turn-
 import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
+  conversationTooLargeMessage,
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NATIVE_CHAT_GUARD_MESSAGES,
   NATIVE_CHAT_QUESTION_LIMITS,
@@ -583,6 +584,10 @@ function readGatewayStatusCode(err: CodexLoopbackUpstreamError): NativeChatError
   return 'PROVIDER_RESPONSE_FAILED'
 }
 
+function gatewayFailureMessage(code: NativeChatErrorCode): string {
+  return code === 'ATTACHMENT_LIMIT_EXCEEDED' ? conversationTooLargeMessage : NATIVE_CHAT_CUSTOMER_MESSAGES[code]
+}
+
 interface SanitizedPermissionsRequest {
   readonly network: boolean
   readonly read: string[]
@@ -1011,7 +1016,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (upstreamErr) {
       const code = readGatewayStatusCode(upstreamErr)
       return mapErrorToNativeChatError(
-        new NativeChatAdapterError(code, NATIVE_CHAT_CUSTOMER_MESSAGES[code], {
+        new NativeChatAdapterError(code, gatewayFailureMessage(code), {
+          customerMessage: gatewayFailureMessage(code),
           statusCode: upstreamErr.statusCode,
           kind: upstreamErr.kind ?? null,
           retryable: code === 'NETWORK_ERROR' || code === 'PROVIDER_UNAVAILABLE' || code === 'PROVIDER_RESPONSE_FAILED',
@@ -1035,7 +1041,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       return {
         code,
         normalized: mapErrorToNativeChatError(
-          new NativeChatAdapterError(code, NATIVE_CHAT_CUSTOMER_MESSAGES[code], {
+          new NativeChatAdapterError(code, gatewayFailureMessage(code), {
+            customerMessage: gatewayFailureMessage(code),
             statusCode: upstreamErr.statusCode,
             kind: upstreamErr.kind ?? null,
           }),
@@ -2230,6 +2237,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               sandbox,
               ...(params.input.modelId ? { model: params.input.modelId } : {}),
               config,
+              // The reply is one line. With every picture of a long
+              // conversation in it, it no longer fits and nothing opens.
+              excludeTurns: true,
             },
             { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
           )

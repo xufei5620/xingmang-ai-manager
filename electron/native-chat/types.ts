@@ -812,6 +812,13 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   UNSUPPORTED: '当前工具暂不支持该操作。',
 }
 
+/**
+ * Every message sends the whole conversation again, pictures included. Once
+ * that is over what the loopback relay takes, no later message gets through
+ * either, so this must not ask the customer to try again.
+ */
+export const conversationTooLargeMessage = '这个对话里的图片或内容太多，已经无法继续发送。请新建对话继续。'
+
 export const NATIVE_CHAT_GUARD_MESSAGES = {
   operationFailedRetry: '操作未完成，请重试。',
   serviceClosed: '当前对话服务已关闭，无法继续操作。',
@@ -1034,7 +1041,8 @@ export function mapErrorToNativeChatError(
       && rec.customerMessage.trim()
     ) {
       explicitCustomerMessage = rec.customerMessage.trim()
-    } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim() && rec.code === 'PERMISSION_MODE_REQUIRED') {
+    } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim()
+      && (rec.code === 'PERMISSION_MODE_REQUIRED' || rec.customerMessage === conversationTooLargeMessage)) {
       explicitCustomerMessage = rec.customerMessage.trim()
     }
     if (typeof rec.message === 'string' && rec.message.trim()) {

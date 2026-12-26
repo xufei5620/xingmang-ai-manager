@@ -69,6 +69,9 @@ export function describeStop(cause: StopCause): StopNotice {
       return { tone: 'warning', icon: 'log-in', title: '登录已失效', detail: '重新登录后可继续此对话', actions: actions('sign-in') }
     case 'CONTEXT_FULL':
       return { tone: 'warning', icon: 'fold-vertical', title: '上下文已满', detail: '压缩后可继续，较早的内容将保留摘要', actions: actions('compact', 'new-conversation') }
+    case 'ATTACHMENT_LIMIT_EXCEEDED':
+      // 压缩也要把整段对话发一遍，一样发不出去，所以只给新建。
+      return { tone: 'warning', icon: 'image', title: '对话里的图片或内容太多', detail: '无法继续发送，请新建对话继续', actions: actions('new-conversation') }
     case 'MODEL_UNAVAILABLE':
       return { tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用', detail: '更换模型后可重试', actions: actions('change-model') }
     case 'BACKEND_GUARD_BLOCKED':

@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { crc32, deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
@@ -61,6 +63,24 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
     ...(call ? [sse('response.output_item.done', { output_index: 1, item: call })] : []),
     sse('response.completed', { response: { id: `resp_${turn}`, usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } }),
   ]
+}
+
+/** A picture that cannot be made smaller, just under what is sent as it is. */
+function noisyPicture(): Buffer {
+  const edge = 800
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type), data])
+    const size = Buffer.alloc(4)
+    const sum = Buffer.alloc(4)
+    size.writeUInt32BE(data.length)
+    sum.writeUInt32BE(crc32(body))
+    return Buffer.concat([size, body, sum])
+  }
+  const header = Buffer.from([0, 0, edge >> 8, edge & 255, 0, 0, edge >> 8, edge & 255, 8, 2, 0, 0, 0])
+  const rows = Buffer.concat(Array.from({ length: edge }, () => Buffer.concat([Buffer.alloc(1), randomBytes(edge * 3)])))
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0)),
+  ])
 }
 
 async function start(provider: Provider, replies: (Reply | ((request: string) => Reply))[]) {
@@ -210,6 +230,37 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         cleanups.push(() => again.dispose())
         const [first] = take(await again.getConversation({ conversationId: id })).messages
         expect(first).toMatchObject({ role: 'user', attachments: expect.arrayContaining([expect.objectContaining({ kind: 'image' })]) })
+      })
+
+      it.runIf(provider === 'codex')('says to start a new conversation once its pictures no longer fit, also for plain text', async () => {
+        const f = await start(provider, Array.from({ length: 12 }, () => ({ text: '看到了' })))
+        const id = await f.create()
+        const failures = () => f.events.flatMap(event => event.type === 'turn-failed' ? [event] : [])
+        for (let sent = 0; sent < 10 && !failures().length; sent += 1) {
+          fs.writeFileSync(path.join(f.project, 'picture.png'), noisyPicture())
+          const { added } = take(await f.chat.selectAttachments({ conversationId: id }))
+          expect(await f.send(id, '看看这张', added)).toMatchObject({ outcome: 'accepted' })
+          await f.idle()
+        }
+        const asked = f.requests.length
+        expect(asked).toBeGreaterThan(2)
+        await f.send(id, '那就只说话')
+        await f.idle()
+        expect(f.requests).toHaveLength(asked)
+        expect(failures()).toHaveLength(2)
+        for (const failure of failures()) {
+          expect(failure).toMatchObject({
+            stopReason: 'context-full', requestSent: false,
+            error: { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: expect.stringContaining('请新建对话'), retryable: false },
+          })
+        }
+        // What was said can still be read after a restart.
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        const { messages } = take(await again.getConversation({ conversationId: id }))
+        expect(messages.at(-1)).toMatchObject({ content: expect.any(String) })
+        expect(messages.some(({ content }) => content === '那就只说话')).toBe(true)
       })
 
       it('names the files before changing them', async () => {
