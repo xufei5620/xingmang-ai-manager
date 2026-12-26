@@ -63,7 +63,7 @@ export function createApprovalPreviews() {
     }
     if (!all.length) return null
     const truncated = incomplete || shown.length < safe.length
-    return { previewDiff: shown.join('\n'), ...(truncated ? { previewDiffTruncated: true } : {}) }
+    return { previewDiff: shown.join('\n').replaceAll('[REDACTED]', '（已隐藏）'), ...(truncated ? { previewDiffTruncated: true } : {}) }
   }
 
   function write(content: string, target: string): ApprovalPreview | null {
@@ -82,7 +82,12 @@ export function createApprovalPreviews() {
       const { content, old_string: before, new_string: after } = args
       if (writes) return typeof content === 'string' ? write(content, target) : null
       if (typeof before !== 'string' || typeof after !== 'string') return null
-      return publish(replacement(before, after))
+      if (args.replace_all !== true) return publish(replacement(before, after))
+      // One place would look harmless while the same words change all over the file.
+      const whole = current(target)?.replace(/\r\n?/g, '\n')
+      const old = before.replace(/\r\n?/g, '\n')
+      if (!old || !whole?.includes(old)) return publish(replacement(before, after), true)
+      return publish(replacement(whole, whole.replaceAll(old, () => after)))
     },
   }
 }
