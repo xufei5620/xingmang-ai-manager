@@ -96,7 +96,7 @@ async function start() {
   git('add', '-A')
   git('commit', '--quiet', '-m', 'first')
   for (const key of ['HOME', 'USERPROFILE']) vi.stubEnv(key, home)
-  // Codex 在 Windows 上第一次改文件，会给临时文件夹里的每个文件加一条权限。给它一个空的，不动这台电脑自己的。
+  // 给 Codex 单独一个空的临时文件夹，不动这台电脑自己的，也快。
   fs.mkdirSync(path.join(root, 'tmp'))
   for (const key of ['TMP', 'TEMP', 'TMPDIR']) vi.stubEnv(key, path.join(root, 'tmp'))
   vi.stubEnv('PATH', [path.join(tools!, 'bin'), process.env.PATH].join(path.delimiter))
