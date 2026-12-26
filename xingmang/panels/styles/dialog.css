@@ -29,8 +29,25 @@
 .xm-field-box.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
 .xm-field-error { min-height: 21px; margin: 7px 0 13px 2px; font-size: 14px; line-height: 21px; color: var(--danger); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .xm-field-error.warning { color: var(--gold); }
-.xm-field-error.info { color: var(--ink-2); }
-.xm-field-error.loading { color: var(--ink-3); }
+.xm-field-error.info { color: var(--ink-2); gap: 0; }
+.xm-field-error.info :is(.xm-link, button) { margin-left: 5px; }
+@keyframes xm-shimmer { from { background-position: 130% 0; } to { background-position: -130% 0; } }
+.xm-field-error.loading {
+  font-weight: 500;
+  color: transparent;
+  background: linear-gradient(90deg, var(--ink-3) 35%, var(--ink) 50%, var(--ink-3) 65%) 0 0 / 260% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: xm-shimmer 1.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .xm-field-error.loading { animation: none; background: none; color: var(--ink-2); }
+}
+:is([data-reduce-motion='1'], [data-reduce-motion='true'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .xm-field-error.loading {
+  animation: none;
+  background: none;
+  color: var(--ink-2);
+}
 .xm-field-error :is(.xm-link, button) { color: var(--blue); font-size: inherit; font-weight: 500; line-height: inherit; border-radius: 6px; display: inline-flex; align-items: center; gap: 2px; }
 .xm-field-error :is(.xm-link, button):hover { text-decoration: underline; text-underline-offset: 4px; }
 

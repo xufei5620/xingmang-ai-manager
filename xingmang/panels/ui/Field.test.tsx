@@ -2,10 +2,21 @@ import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const hookHarness = vi.hoisted(() => ({
+interface HookHarness {
+  active: boolean
+  stateIndex: number
+  states: unknown[]
+  refIndex: number
+  refs: { current: unknown }[]
+  idCounter: number
+}
+
+const hookHarness = vi.hoisted<HookHarness>(() => ({
   active: false,
   stateIndex: 0,
-  states: [] as unknown[],
+  states: [],
+  refIndex: 0,
+  refs: [],
   idCounter: 0,
 }))
 
@@ -24,6 +35,12 @@ vi.mock('react', async (importOriginal) => {
         hookHarness.states[index] = typeof next === 'function' ? (next as (prev: T) => T)(previous) : next
       }
       return [hookHarness.states[index] as T, setState] as const
+    },
+    useRef<T>(initial: T) {
+      if (!hookHarness.active) return actual.useRef(initial)
+      const index = hookHarness.refIndex++
+      if (!(index in hookHarness.refs)) hookHarness.refs[index] = { current: initial }
+      return hookHarness.refs[index] as { current: T }
     },
     useId() {
       if (!hookHarness.active) return actual.useId()
@@ -50,6 +67,7 @@ interface ElementProps {
   value?: string
   label?: string
   onClick?(): void
+  onMouseDown?(event: { preventDefault(): void }): void
   onChange?(event: { target: { value: string }; nativeEvent: { inputType?: string } }): void
   onKeyDown?(event: {
     key: string
@@ -76,6 +94,7 @@ function findElement(node: ReactNode, predicate: (element: ReactElement<ElementP
 function renderFieldTree(props: Parameters<typeof Field>[0]): ReactNode {
   hookHarness.active = true
   hookHarness.stateIndex = 0
+  hookHarness.refIndex = 0
   hookHarness.idCounter = 0
   return Field(props)
 }
@@ -84,6 +103,8 @@ afterEach(() => {
   hookHarness.active = false
   hookHarness.stateIndex = 0
   hookHarness.states = []
+  hookHarness.refIndex = 0
+  hookHarness.refs = []
   hookHarness.idCounter = 0
 })
 
@@ -203,6 +224,39 @@ describe('Field', () => {
     expect(precedence).toEqual({ kind: 'error', content: '密码错误' })
   })
 
+  it('keeps error alert semantics without highlighting the input box when highlightBox is false', () => {
+    const html = renderToStaticMarkup(
+      <Field
+        icon="lock"
+        label="密码"
+        password
+        value="12345678"
+        feedback={{ kind: 'error', content: '网络未连接，请检查后重试', highlightBox: false }}
+        onValueChange={doNothing}
+      />,
+    )
+    expect(html).toContain('<div class="xm-field-box">')
+    expect(html).not.toContain('xm-field-box invalid')
+    expect(html).toContain('aria-invalid="false"')
+    expect(html).toMatch(/<div class="xm-field-error" id="[^"]+" role="alert">网络未连接，请检查后重试<\/div>/)
+    expect(html).not.toContain('xm-field-error warning')
+    expect(html).not.toContain('xm-field-error info')
+    expect(html).not.toContain('xm-field-error loading')
+
+    const highlighted = renderToStaticMarkup(
+      <Field
+        icon="lock"
+        label="密码"
+        password
+        value="1234"
+        feedback={{ kind: 'error', content: '账号或密码错误', highlightBox: true }}
+        onValueChange={doNothing}
+      />,
+    )
+    expect(highlighted).toContain('<div class="xm-field-box invalid">')
+    expect(highlighted).toContain('aria-invalid="true"')
+  })
+
   it('omits the reserved feedback row only when reserveFeedbackSpace is false and there is no feedback', () => {
     const collapsed = renderToStaticMarkup(
       <Field icon="mail" label="邮箱" reserveFeedbackSpace={false} onValueChange={doNothing} />,
@@ -237,6 +291,10 @@ describe('Field', () => {
     let eyeButton = findElement(tree, (element) => typeof element.props.onClick === 'function')
     expect(input?.props.type).toBe('password')
     expect(eyeButton?.props.label).toBe('显示密码')
+
+    const preventMouseFocusLoss = vi.fn()
+    eyeButton?.props.onMouseDown?.({ preventDefault: preventMouseFocusLoss })
+    expect(preventMouseFocusLoss).toHaveBeenCalledTimes(1)
 
     eyeButton?.props.onClick?.()
     tree = renderFieldTree({ icon: 'lock', label: '密码', password: true, value: 'secret', onValueChange: doNothing })
@@ -331,5 +389,23 @@ describe('Field', () => {
     expect(isSavedPasswordBoundaryDelete('Backspace', 0, 8, 8)).toBe(false)
     expect(isSavedPasswordBoundaryDelete('Backspace', 0, 0, 8, true)).toBe(false)
     expect(isSavedPasswordBoundaryDelete('a', 0, 0, 8)).toBe(false)
+  })
+
+  it('supports invalid prop to highlight box and mark aria-invalid without rendering an empty error line', () => {
+    const html = renderToStaticMarkup(
+      <Field
+        icon="lock"
+        label="新密码"
+        password
+        invalid
+        reserveFeedbackSpace={false}
+        value="1234"
+        onValueChange={doNothing}
+      />,
+    )
+    expect(html).toContain('xm-field-box invalid')
+    expect(html).toContain('aria-invalid="true"')
+    expect(html).not.toContain('aria-describedby=')
+    expect(html).not.toContain('xm-field-error')
   })
 })
