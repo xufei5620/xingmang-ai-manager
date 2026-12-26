@@ -142,7 +142,7 @@ function joinWords(returned: string, draft: string): string {
   return draft.trim() === '' ? returned : `${returned.trimEnd()}\n${draft}`
 }
 
-/** 上一句停在“未发送”，客户改发了另一句：上一句连附件放回输入框，不能跟着没了。 */
+/** 上一句停在“未发送”或者说不准发没发出去，客户改发了另一句：上一句连附件放回输入框，不能跟着没了。 */
 function keepUnsent(current: OpenConversation, text: string, attachments: ReadonlyArray<ChatMessageAttachmentInput>): Pick<OpenConversation, 'text' | 'attachments'> | undefined {
   const { outgoing, outgoingAttachments = [] } = current
   if (!outgoing) return undefined
@@ -442,7 +442,11 @@ export function createChatSession(options: ChatSessionOptions) {
     if (ledgers.get(id)?.clientRequestId !== ledger.clientRequestId) askedBefore.set(id, lastAsked(view.detail)?.messageId)
     ledgers.set(id, ledger)
     inFlight.add(id)
-    if (keepUnsent(view, text, attachments)) notify('上一句未发送，已放回输入框')
+    if (keepUnsent(view, text, attachments)) {
+      // 说不准的那一句可能已经到了、扣过钱，不能说成没发送，客户会照着再发一遍。
+      const uncertain = view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'SEND_UNCONFIRMED'
+      notify(uncertain ? '上一句未能确认是否已发送，已放回输入框，请先查看对话再发送' : '上一句未发送，已放回输入框')
+    }
     patch(id, (current) => ({ ...current, ...keepUnsent(current, text, attachments), outgoing: { text, attachments: attachments.map(toBubble), status: { kind: 'sending' } }, outgoingAttachments: attachments, rechargedBalanceLabel: undefined }))
     const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}) }))
     if (started !== generation) return

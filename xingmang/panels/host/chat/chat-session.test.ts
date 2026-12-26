@@ -509,6 +509,21 @@ describe('attachments', () => {
     expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture], outgoing: undefined })
   })
 
+  it('does not call a message unsent when it may have arrived', async () => {
+    for (const failure of [async () => uiErr('SEND_UNCONFIRMED' as const, ''), async () => uiErr('ACCOUNT_SWITCHED' as const, ''), async () => { throw new Error('gone') }]) {
+      const { session, sendMessage, notes, view } = await openWithPicture()
+      await session.addAttachments(null, 'dialog')
+      session.setHomeText('看图')
+      sendMessage.mockImplementationOnce(failure)
+      await session.sendFromHome()
+      await settle()
+      session.setText('talk-1', '先说别的')
+      session.send('talk-1')
+      expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture] })
+      expect(notes.at(-1)).toBe('上一句未能确认是否已发送，已放回输入框，请先查看对话再发送')
+    }
+  })
+
   it('loses neither message when the second one comes back as well', async () => {
     const { session, sendMessage, view } = await openWithPicture()
     await session.addAttachments(null, 'dialog')
