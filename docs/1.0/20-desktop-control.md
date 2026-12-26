@@ -228,16 +228,19 @@ node -v
 git --version
 ```
 
-**第 2 步，装微软的链接工具。** 编 Rust 要用。已经有的会直接说一声，不重装。结果是 0 就好了，3010 是要重启一次再接着来。
+**第 2 步，装微软的链接工具。** 编 Rust 要用。已经有的会直接说一声，不重装。签名要是 Valid，不是的不会装，停下来说一声。结果是 0 就好了，3010 是要重启一次再接着来。
 
 ```powershell
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $found = if (Test-Path $vswhere) { & $vswhere -products * -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
 if ($found) { '已经有了' } else {
   Invoke-WebRequest https://aka.ms/vs/17/release/vs_BuildTools.exe -OutFile "$w\vs_BuildTools.exe" -UseBasicParsing
-  "签名 $((Get-AuthenticodeSignature "$w\vs_BuildTools.exe").Status)"
-  $setup = Start-Process "$w\vs_BuildTools.exe" '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -Wait -PassThru
-  "结果 $($setup.ExitCode)"
+  $signed = (Get-AuthenticodeSignature "$w\vs_BuildTools.exe").Status
+  "签名 $signed"
+  if ($signed -eq 'Valid') {
+    $setup = Start-Process "$w\vs_BuildTools.exe" '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -Wait -PassThru
+    "结果 $($setup.ExitCode)"
+  }
 }
 ```
 
@@ -254,7 +257,7 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 cargo --version
 ```
 
-**第 4 步，取代码。** 最后打印的提交号记下来。分支合掉以后，把名字换成合进去的那个。
+**第 4 步，取代码。** 中间打印的那串提交号记下来。分支合掉以后，把名字换成合进去的那个。
 
 ```powershell
 $branch = 'xufei5620/claude-win/m1-17c-desktop-control'
@@ -325,9 +328,9 @@ do {
 
 没有人的时候不用改什么：每次等 30 秒没看到有人动，这一样自己记“没试”，接着往下，不算不对，最后写着几样没试。**动过手却写着没试的，就是不对，要写明。** 这四样都没试过，不能算真机试过了。
 
-打印“没到最前面”的，点一下记事本的标题栏，关掉它，把第 7 步再贴一遍。一分钟一个字都没有的，按 Ctrl+C，把弹出来的黑窗口里写的贴回来。
+打印“没到最前面”的，把第 7 步再贴一遍，记事本一出来就点一下它的标题栏。一分钟一个字都没有的，按 Ctrl+C，把弹出来的黑窗口里写的贴回来。
 
-**第 8 步，看有没有键一直按着。** 六个都要是没按着。
+**第 8 步，看有没有键一直按着。** 贴完，手离开别的键，再按回车。六个都要是没按着。
 
 ```powershell
 Add-Type -Namespace XmTrial -Name Keys -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);'
