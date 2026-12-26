@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { describeStatus, formatUpdatedAt, readNewTitle, selectEntries, type HistoryEntry } from './history-list'
+import { baseDetail } from '../../fixtures/conversation'
+import { buildHistoryEntry, describeStatus, formatUpdatedAt, readNewTitle, selectEntries, type HistoryEntry } from './history-list'
 
 function entry(id: string, change: Partial<HistoryEntry> = {}): HistoryEntry {
   return { id, title: id, provider: { id: 'codex', name: 'Codex', logo: 'openai' }, updatedAt: '2025-12-26T06:00:00.000Z', ...change }
@@ -36,6 +37,13 @@ describe('history list', () => {
     expect(describeStatus(state, 'question')).toEqual({ kind: 'waiting', label: '待回答', answer: true })
   })
 
+  it('builds a row from what the main process gives, with or without the newer fields', () => {
+    const provider = { id: 'codex', name: 'Codex', logo: 'openai' } as const
+    expect(buildHistoryEntry(baseDetail, provider)).toMatchObject({ id: baseDetail.conversationId, title: baseDetail.title, summary: undefined, status: undefined })
+    const waitingForAnswer = { ...baseDetail, runState: 'awaiting-answer', hasPendingRequest: true, pendingRequestKind: 'question', lastMessagePreview: '使用哪种格式？', pinned: true } as const
+    expect(buildHistoryEntry(waitingForAnswer, provider)).toMatchObject({ summary: '使用哪种格式？', pinned: true, status: { label: '待回答' } })
+  })
+
   it('tells a stop by the customer from an interruption, and shows nothing once finished', () => {
     const idle = { runState: 'idle', hasPendingRequest: false } as const
     expect(describeStatus({ ...idle, lastStopReason: 'user-stopped' })?.kind).toBe('stopped')
@@ -60,6 +68,6 @@ describe('history list', () => {
     expect(readNewTitle('  ', '订单')).toBeUndefined()
     expect(readNewTitle(' 订单 ', '订单')).toBeUndefined()
     expect(readNewTitle('订单\n12 月', '订单')).toBe('订单 12 月')
-    expect(readNewTitle('长'.repeat(60), '订单')).toHaveLength(40)
+    expect(readNewTitle('长'.repeat(80), '订单')).toHaveLength(60)
   })
 })

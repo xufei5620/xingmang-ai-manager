@@ -2,6 +2,24 @@
 .conversation > .xm-page-header > .xm-icon-button + .xm-icon-button { margin-left: 0; }
 
 .conversation-column { position: absolute; top: 64px; bottom: 20px; left: 50%; width: min(800px, 100% - 32px); translate: -50% 0; display: flex; flex-direction: column; }
+/* 右边摊开“文件、过程”时，对话让到左半边 */
+.conversation.with-aside > .conversation-column { left: 20px; width: calc(50% - 42px); translate: none; }
+@container conversation (min-width: 860px) { .conversation.with-aside .conversation-transcript { padding: 7px 8px 24px 4px; } }
+.conversation-panel { position: absolute; top: 68px; right: 20px; bottom: 20px; left: calc(50% - 2px); display: flex; flex-direction: column; background: var(--card); border-radius: 18px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); overflow: hidden; }
+.conversation-panel > header { display: flex; align-items: center; height: 54px; padding: 0 12px; flex: none; }
+/* 图标是左侧栏那一个，左右翻过来就是右边的 */
+.conversation-panel-toggle svg { scale: -1 1; }
+.conversation-panel-body { position: relative; flex: 1; min-height: 0; }
+.conversation-panel-list { padding: 4px 12px 16px; }
+.conversation-panel-list > .conversation-file:first-child { border-top: 0; }
+.conversation-panel-turn { display: flex; flex-direction: column; gap: 12px; padding: 14px 10px 16px; border-top: 1px solid var(--line); }
+.conversation-panel-turn:first-child { border-top: 0; padding-top: 4px; }
+.conversation-panel-turn > * { flex: none; }
+.conversation-panel-turn > b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@container conversation (max-width: 859px) {
+  .conversation-panel, .conversation-panel-toggle { display: none; }
+  .conversation.with-aside > .conversation-column { left: 50%; width: min(800px, 100% - 32px); translate: -50% 0; }
+}
 /* 滚动区两边各让出一点，提示框的描边和表格的阴影才不会被裁掉 */
 .conversation-view { position: relative; flex: 1; min-height: 0; margin: 0 -8px 0 0; }
 .conversation-view .xm-scroll-view > div, .conversation-transcript { min-height: 100%; }

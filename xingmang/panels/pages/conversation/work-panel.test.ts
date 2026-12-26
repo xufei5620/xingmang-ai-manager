@@ -1,0 +1,25 @@
+import { describe, expect, it } from 'vitest'
+import type { ChatFileChangeItem, ChatMessageRecord } from '../../../core/chat-contract'
+import { collectChanges } from './work-panel'
+
+function item(relativePath: string, changeId = relativePath): ChatFileChangeItem {
+  return { changeId, relativePath, outsideProjectFolder: false, kind: 'modified', isText: true, linesAdded: 1, linesRemoved: 0, diffAvailable: true }
+}
+
+function turn(turnId: string, items: ReadonlyArray<ChatFileChangeItem>, change: { complete?: boolean; totalCount?: number } = {}): ChatMessageRecord {
+  return { messageId: turnId, turnId, role: 'assistant', content: '', createdAt: '2025-12-26T06:00:00.000Z', status: 'completed', fileChanges: { turnId, items, totalCount: items.length, complete: true, ...change } }
+}
+
+describe('changed files of a conversation', () => {
+  it('keeps the latest change of a file and lists the latest turn first in its own order', () => {
+    const { items, complete } = collectChanges([turn('1', [item('a', 'a1'), item('b', 'b1')]), turn('2', [item('c', 'c2'), item('a', 'a2')])])
+    expect(items.map(({ changeId }) => changeId)).toEqual(['c2', 'a2', 'b1'])
+    expect(complete).toBe(true)
+  })
+
+  it('says so when any turn could not list everything', () => {
+    expect(collectChanges([turn('1', [item('a')], { complete: false }), turn('2', [])]).complete).toBe(false)
+    expect(collectChanges([turn('1', [item('a')], { totalCount: 3 })]).complete).toBe(false)
+    expect(collectChanges([])).toEqual({ items: [], complete: true })
+  })
+})

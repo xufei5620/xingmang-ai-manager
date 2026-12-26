@@ -2,6 +2,7 @@ import type { ChatActivityRecord, ChatApprovalDetails, ChatConversationDetail, C
 import type { ComposerSelection } from '../pages/home/types'
 import type { ConversationPageProps } from '../pages/conversation/ConversationPage'
 import type { FileDiff } from '../pages/conversation/FileChanges'
+import { projectScenarios } from './projects'
 import { questionScenarios } from './questions'
 
 /** 示例数据里的一刻：正在跑的那一步从这时往前算。 */
@@ -229,6 +230,9 @@ export interface ConversationScenario {
   questionLog?: ConversationPageProps['questionLog']
   /** 打开、点完以后往提问卡片里填的字。 */
   typed?: string
+  /** 右边的“文件、过程”摊开。 */
+  workPanelOpen?: boolean
+  diffs?: Readonly<Record<string, FileDiff>>
   selection?: Partial<ComposerSelection>
   state?: ConversationPageProps['state']['status']
   detail?: Partial<ChatConversationDetail>
@@ -345,9 +349,10 @@ export const conversationScenarios: Readonly<Record<string, ConversationScenario
   对话状态_深色6_宽表格: { ...longConversation, scroll: 'table-end', theme: 'dark' },
   对话状态_深色7_批准_内容不完整: { ...incomplete, theme: 'dark' },
   ...questionScenarios,
+  ...projectScenarios,
 }
 
-const baseDetail: ChatConversationDetail = {
+export const baseDetail: ChatConversationDetail = {
   conversationId,
   owner: { siteId: 'xm', userId: 1 },
   providerId: 'codex',
