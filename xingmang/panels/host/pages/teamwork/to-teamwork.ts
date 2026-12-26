@@ -224,4 +224,3 @@ export function toTeamworkHistoryEntry({ conversationId, title, status, coordina
   const { name, logo } = describeMissingProvider(coordinatorProviderId)
   return { id: `${teamworkEntryPrefix}${conversationId}`, title, provider: { id: coordinatorProviderId, name, logo }, icon: 'workflow', status: historyStatuses[status], updatedAt }
 }
-

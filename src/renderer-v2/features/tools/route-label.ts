@@ -9,8 +9,8 @@ const lineNames = { primary: '线路1', direct: '线路2', other: '线路：其�
 export const managedElsewhereHint = '此配置已被其他软件改回两次，星芒将不再自动修改。'
 
 /**
- * 首页每个工具那行小字开头的线路标签（xm 三线路 C12）：配置里实际写的是哪条线路，再加一个
- * 状态。只有主进程认出是星芒账号的地址才给 relayLine，历史账号、官方账号、别家地址都没有这一截。
+ * 星芒账号和历史账号都按主进程读到的实际地址显示线路。未确认来源时保留原配置，
+ * 即使密钥恰好和当前账号匹配，也不能据此认定配置归星芒管理。
  */
 export function toolRouteLabel(
   config: Pick<ProviderConfigSummary, 'relayLine' | 'relayRouteState'> | undefined,
@@ -22,6 +22,17 @@ export function toolRouteLabel(
   if (config.relayRouteState === 'managed-elsewhere') {
     parts.push('由其他工具管理')
     return { text: parts.join(' · '), hint: managedElsewhereHint }
+  }
+  if (config.relayRouteState === 'needs-confirmation') {
+    // 老版本留下的手填标记可能只在界面能读到，不引导客户把这份配置换成账号密钥。
+    if (source === 'manual') {
+      return { text: `${lineNames[line]} · 手动配置`, hint: '这份配置里的密钥是手动填的，星芒不会改。' }
+    }
+    return {
+      text: `${lineNames[line]} · 没有自动换`,
+      // 密钥跟当前账号对得上也一样说：配置窗口里「当前账号」已经勾着，直接点「完成」只会关窗，要选一把密钥才会写入。
+      hint: '分不清这份配置是不是星芒写的，所以没有改它。要让它跟着当前账号走，打开「…」里的「配置…」，选好密钥后保存。',
+    }
   }
   if (config.relayRouteState === 'restart') parts.push('需重开生效')
   else if (source === 'manual') parts.push('手动配置')

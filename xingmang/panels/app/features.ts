@@ -36,6 +36,16 @@ export type OpenFeatures = ReadonlySet<FeatureId>
 /** 首页不在名单里，什么都没开放时也有它。 */
 export type SidebarPageId = 'home' | FeatureId
 
-export function isPageOpen(id: SidebarPageId, openFeatures: OpenFeatures): boolean {
+/** 客户自己的作品也能放进左侧栏，编号前面加 `work:`，跟自带的页面分开。 */
+export type WorkPageId = `work:${string}`
+export type SidebarAppId = SidebarPageId | WorkPageId
+
+function isWorkPage(id: SidebarAppId): id is WorkPageId {
+  return id.startsWith('work:')
+}
+
+/** 作品在应用中心里管，应用中心没开放就不显示。 */
+export function isPageOpen(id: SidebarAppId, openFeatures: OpenFeatures): boolean {
+  if (isWorkPage(id)) return openFeatures.has('apps')
   return id === 'home' || openFeatures.has(id)
 }

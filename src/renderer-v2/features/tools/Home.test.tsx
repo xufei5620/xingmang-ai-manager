@@ -1723,6 +1723,29 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       expect(markup).toContain('data-testid="tool-claude-use-account"')
     })
 
+    it.each([
+      ['unknown', '可以使用，但用量可能计入其他账号', 'use-account'],
+      ['changed', '配置已被其他程序修改，未使用当前账号的密钥', 'rewrite-key'],
+    ] as const)('keeps the %s warning and action when a route also needs confirmation', (ownership, warning, action) => {
+      const markup = render({}, undefined, {
+        snapshot: foreignSnapshot({ configurationOwnership: ownership, relayLine: 'primary', relayRouteState: 'needs-confirmation' }),
+        onSwitchAccount: () => undefined, onRewriteKey: () => undefined,
+      })
+      expect(markup).toContain(`>${warning} · 线路1 · 没有自动换<`)
+      expect(markup).toContain(`title="${warning}。分不清这份配置是不是星芒写的，所以没有改它。要让它跟着当前账号走，打开「…」里的「配置…」，选好密钥后保存。"`)
+      expect(markup).toContain(`data-testid="tool-claude-${action}"`)
+    })
+
+    it('does not replace a CC Switch warning with route confirmation copy', () => {
+      const markup = render({}, undefined, {
+        snapshot: foreignSnapshot({ ccSwitchLeftover: 'provider', relayLine: 'primary', relayRouteState: 'needs-confirmation' }),
+        onSwitchAccount: () => undefined,
+      })
+      expect(markup).toContain('正在使用 CC Switch 中选择的连接，未使用当前账号')
+      expect(markup).toContain('data-testid="tool-claude-replace-cc-switch"')
+      expect(markup).not.toContain('分不清这份配置')
+    })
+
     it('leaves the switch button out when the host offers no switch action', () => {
       const markup = render({}, undefined, { snapshot: foreignSnapshot({ matchesRelay: false, actualBaseUrl: 'https://elsewhere.example/v1' }) })
       expect(markup).toContain('>无法打开<')

@@ -16,17 +16,21 @@ function ShortcutsPreview({ data, context }: { data: ShortcutsScene; context: Pr
   return (
     <KeyboardPage
       platform={context.platform}
-      voice={{ ...voice, microphoneAllowed: !data.microphoneBlocked, pack }}
-      onVoiceEnabledChange={(enabled) => setVoice({ ...voice, enabled })}
-      onSaveShortcut={async (shortcut) => {
-        setVoice((current) => ({ ...current, shortcut }))
-        return { ok: true }
+      voice={{
+        ...voice,
+        microphoneAllowed: !data.microphoneBlocked,
+        pack,
+        onVoiceEnabledChange: (enabled) => setVoice({ ...voice, enabled }),
+        onSaveShortcut: async (shortcut) => {
+          setVoice((current) => ({ ...current, shortcut }))
+          return { ok: true }
+        },
+        onClearShortcut: () => setVoice({ ...voice, shortcut: null }),
+        onMicrophoneSettings: context.notYet,
+        onDownloadPack: () => setPack({ status: 'ready', sizeLabel: '241 MB' }),
+        onCancelPackDownload: () => setPack({ status: 'missing' }),
+        onRemovePack: () => setPack({ status: 'missing' }),
       }}
-      onClearShortcut={() => setVoice({ ...voice, shortcut: null })}
-      onMicrophoneSettings={context.notYet}
-      onDownloadPack={() => setPack({ status: 'ready', sizeLabel: '241 MB' })}
-      onCancelPackDownload={() => setPack({ status: 'missing' })}
-      onRemovePack={() => setPack({ status: 'missing' })}
     />
   )
 }

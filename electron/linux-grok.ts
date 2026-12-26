@@ -62,6 +62,8 @@ export type LinuxGrokCommandRunner = (
 export interface VerifyLinuxGrokPostInstallOptions {
   homeDirectory: string
   expectedVersion: string
+  onAgentLinkWritten?: (previousTarget: string | null) => void
+  assertCurrent?: () => void
   /** Where `npm ci` ran; its node_modules holds the lock-verified platform package. */
   resolutionDirectory: string
   architecture: string
@@ -243,7 +245,7 @@ export async function verifyLinuxGrokPostInstall(
   }
   assertOwnedSingleLinkFile(selection)
   // Same gap as on macOS (internal #16): postinstall only (re)creates `grok`.
-  await ensureDarwinGrokAgentLink(options.homeDirectory, selection)
+  await ensureDarwinGrokAgentLink(options.homeDirectory, selection, options.onAgentLinkWritten, options.assertCurrent)
   const [installed, expected] = await Promise.all([
     hashSelectedExecutable(selection),
     hashDecompressedVendorBinary(vendorPath),

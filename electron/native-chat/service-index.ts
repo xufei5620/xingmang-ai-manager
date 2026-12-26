@@ -1,13 +1,14 @@
 import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import {
-  ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, readSafeUtf8FileSync,
-  removeSafeDataFileSync, SafeDataReadLimitError, writeAtomicSafeUtf8File,
+  assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, readSafeUtf8FileSync,
+  removeSafeDataFileSync, renameWithTransientRetry, SafeDataReadLimitError, writeAtomicSafeUtf8File,
 } from '../safe-local-data'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import {
   decodeNativeChatIndex, encodeNativeChatIndex, NativeChatIndexError, nativeChatIndexLimits,
 } from './service-index-codec'
+import { tidyNativeChatIndex } from './service-index-tidy'
 import type { NativeChatIndex, NativeChatIndexStore } from './service-model'
 
 export { NativeChatIndexError, nativeChatIndexLimits }
@@ -125,18 +126,22 @@ export function createNativeChatIndexStore(dataDirectory: string): NativeChatInd
     || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(dataDirectory))) throw new NativeChatIndexError('invalid')
   const root = resolveRelocatedPath(dataDirectory)
 
-  async function access<T>(lease: UiAccountLease, change: (draft: NativeChatIndex) => T, write: boolean): Promise<T> {
+  function locate(lease: UiAccountLease): { owner: Owner; file: string } {
     const { siteId, userId, sessionRevision } = lease ?? {}
     if ((siteId !== 'xm' && siteId !== 'api') || !Number.isSafeInteger(userId) || userId <= 0
       || !Number.isSafeInteger(sessionRevision) || sessionRevision < 0) throw new NativeChatIndexError('invalid')
-    const owner = { siteId, userId }
-    const file = path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'index.json')
+    return { owner: { siteId, userId }, file: path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'index.json') }
+  }
+
+  async function access<T>(lease: UiAccountLease, change: (draft: NativeChatIndex) => T, write: boolean): Promise<T> {
+    const { owner, file } = locate(lease)
     return enqueue(file, async () => {
       const { previous, draft } = await storage(() => load(file, owner))
       // Let domain errors raised by the service retain their original identity.
       const result = await change(draft)
       if (write) {
         await storage(async () => {
+          tidyNativeChatIndex(draft)
           const next = encodeNativeChatIndex(owner, draft)
           if (previous === next || (previous === null && draft.defaultProviderId === null
             && !draft.conversations.length && !Object.keys(draft.defaults).length)) return
@@ -147,7 +152,31 @@ export function createNativeChatIndexStore(dataDirectory: string): NativeChatInd
     })
   }
 
+  // Moving, never deleting: whatever is in there may still be of use to
+  // somebody. A new list has new conversation numbers, so nothing that was
+  // sent under an old one can be sent again by mistake.
+  function reset(lease: UiAccountLease): Promise<boolean> {
+    const { owner, file } = locate(lease)
+    return enqueue(file, () => storage(async () => {
+      try {
+        await load(file, owner)
+        return false
+      } catch (error) {
+        if (!(error instanceof NativeChatIndexError) || (error.code !== 'invalid' && error.code !== 'limit')) throw error
+      }
+      assertPrivatePath(file)
+      const suffix = '.unreadable-' + Date.now()
+      // The backup goes first. Stopping halfway then leaves a file that still
+      // cannot be read, and not an older copy that might pass for the records.
+      for (const name of [file + '.bak', file]) {
+        if (assertSafeDataFile(name, label)) await renameWithTransientRetry(name, name + suffix)
+      }
+      return true
+    }))
+  }
+
   return {
+    reset,
     read: lease => access(lease, draft => draft, false),
     update: (lease, change) => access(lease, change, true),
   }

@@ -54,6 +54,23 @@ describe('main-window sandbox preload', () => {
     expect(invoke.mock.calls).toEqual([['system:refresh-network-location']])
   })
 
+  it('forwards optional manual-source markers without changing ordinary config reads', async () => {
+    const invoke = vi.fn(async () => undefined)
+    let bridge: XingmangApi | undefined
+    const compiled = ts.transpileModule(preloadSource().sourceText, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
+    vm.runInNewContext(compiled, {
+      exports: {},
+      require: (name: string) => {
+        if (name !== 'electron') throw new Error('Sandbox cannot load runtime modules')
+        return { ipcRenderer: { invoke }, contextBridge: { exposeInMainWorld: (_name: string, api: XingmangApi) => { bridge = api } } }
+      },
+    })
+    const markers = [{ siteId: 'solov', provider: 'codex' }] as const
+    await bridge!.getConfig()
+    await bridge!.getConfig(markers)
+    expect(invoke.mock.calls).toEqual([['config:get'], ['config:get', markers]])
+  })
+
   it('subscribes to account usage hints without invoking privileges and removes its own listener', () => {
     const handlers = new Map<string, (_event: unknown, payload: unknown) => void>()
     let bridge: XingmangApi | undefined

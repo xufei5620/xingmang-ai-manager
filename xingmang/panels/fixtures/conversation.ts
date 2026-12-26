@@ -315,7 +315,7 @@ export const conversationScenarios: Readonly<Record<string, ConversationScenario
   对话状态23_网络中断: interrupted,
   对话状态24_重启后中断: failed([...edited, cut], 'APP_RESTARTED'),
   对话状态25_余额不足: { ...failed(merged, 'INSUFFICIENT_BALANCE'), balance: { text: '0.08', low: true } },
-  对话状态26_充值后继续: { ...failed(merged, 'INSUFFICIENT_BALANCE'), rechargedBalanceLabel: '¥100.08', balance: { text: '100.08' } },
+  对话状态26_充值后继续: { ...failed(merged, 'INSUFFICIENT_BALANCE'), rechargedBalanceLabel: '$100.08', balance: { text: '100.08' } },
   对话状态27_未安装: { detail: { messages: [] }, provider: 'claude-code', selection: noUsage, outgoing: { text: question, attachments: [], status: { kind: 'blocked', code: 'TOOL_NOT_INSTALLED' } } },
   对话状态28_正在安装: { detail: { messages: [] }, provider: 'claude-code', installPercent: 42, outgoing: { text: question, attachments: [], status: { kind: 'blocked', code: 'TOOL_NOT_INSTALLED' } } },
   对话状态29_登录已失效: failed([], 'UNAUTHENTICATED'),

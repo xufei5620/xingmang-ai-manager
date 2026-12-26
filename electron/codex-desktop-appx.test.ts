@@ -84,6 +84,43 @@ describe('Codex Desktop Appx installation flow', () => {
     expect(script).not.toMatch(/-Verb\s+RunAs/i)
   })
 
+  it.each(['codex', 'claude'] as const)('never requests shutdown in either workbench %s deployment attempt', async (tool) => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce(elevationRequired())
+    const beforeElevation = vi.fn(async () => { expect(f.run).toHaveBeenCalledOnce() })
+    const options = { sha256Base64, forbidShutdown: true, beforeElevation }
+    if (tool === 'codex') await addCodexDesktopPackage(packagePath, options, f)
+    else await addWindowsDesktopAppxPackage(packagePath, { ...options, product: claudeAppxProduct }, f)
+    expect(f.run).toHaveBeenCalledTimes(2)
+    expect(beforeElevation).toHaveBeenCalledOnce()
+    const normal = f.run.mock.calls[0][1].at(-1)!
+    const broker = decodeScript(f.run.mock.calls[1][1])
+    for (const script of [normal, broker]) {
+      expect(script).toContain('Add-AppxPackage -Path')
+      expect(script).not.toMatch(/-Force(?:Target)?ApplicationShutdown|Stop-Process/i)
+    }
+    expect(broker).toContain('ComputeHash')
+    expect(broker).toContain('__XINGMANG_ORIGINAL_USER_SID__')
+  })
+
+  it.each(['codex', 'claude'] as const)('keeps a rejected %s recheck out of the UAC broker and its error handling', async (tool) => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce(elevationRequired())
+    const stopped = new Error('安装已停用')
+    const beforeElevation = vi.fn(async () => {
+      expect(f.run).toHaveBeenCalledOnce()
+      throw stopped
+    })
+    const options = { sha256Base64, forbidShutdown: true, beforeElevation, onElevationRequired: f.onElevationRequired }
+    const install = tool === 'codex' ? addCodexDesktopPackage(packagePath, options, f)
+      : addWindowsDesktopAppxPackage(packagePath, { ...options, product: claudeAppxProduct }, f)
+    await expect(install).rejects.toBe(stopped)
+    expect(beforeElevation).toHaveBeenCalledOnce()
+    expect(f.run).toHaveBeenCalledOnce()
+    expect(f.onElevationRequired).not.toHaveBeenCalled()
+    expect(f.inspectElevationCapability).not.toHaveBeenCalled()
+  })
+
   it('keeps an unrelated Appx error diagnostic short and never tries UAC', async () => {
     const f = fixture()
     f.run.mockRejectedValueOnce({ stderr: Buffer.from(`Package conflict 0x80073CF9: ${'detail '.repeat(1000)}`) })
@@ -109,6 +146,7 @@ describe('Codex Desktop Appx installation flow', () => {
     expect(executable).toBe(powershell)
     expect(argv.join(' ')).not.toContain(packagePath)
     expect(decodeScript(argv)).toContain('-Verb RunAs')
+    expect(decodeScript(argv)).toContain('-ForceApplicationShutdown')
   })
 
   it('supports a buffered HRESULT diagnostic and an omitted progress callback', async () => {

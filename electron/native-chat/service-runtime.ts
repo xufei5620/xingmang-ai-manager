@@ -1,3 +1,4 @@
+import type { ProviderId } from '../catalog'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
@@ -5,6 +6,7 @@ import { deepSeekCodexModels } from '../deepseek-platform'
 import { isManagedCliGroupName } from '../managed-cli-groups'
 import { requireRelaySite, type RelayEndpointRoutingSnapshot } from '../relay-sites'
 import { resolveCliCommand } from '../tool-installation'
+import { nativeCliSingleLinkMessage } from '../trusted-native-cli'
 import type { WindowsCliExecutionMode } from '../windows-elevation'
 import type { NativeChatAttachmentResolver } from './attachments'
 import { createClaudeNativeChatAdapter } from './claude'
@@ -14,7 +16,7 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatRuntimeFactory } from './service-model'
 import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
 import type { NativeChatAccountModels } from './service-runtime-groups'
-import type { NativeChatProviderAdapter } from './types'
+import { NativeChatAdapterError, type NativeChatProviderAdapter } from './types'
 
 export { createNativeChatAccountModels } from './service-runtime-groups'
 
@@ -68,6 +70,33 @@ function deepSeekCapabilities(catalogPath?: string): DeepSeekModelDefinition[] {
       ...(typeof defaultLevel === 'string' && levels.includes(defaultLevel) ? { defaultReasoningEffort: defaultLevel } : {}),
     }
   })
+}
+
+/** Whose DeepSeek folders these are. Opening and reading back must agree. */
+export function deepSeekAccount(lease: UiAccountLease) {
+  return {
+    source: 'xingmang-account' as const,
+    owner: { realmId: lease.siteId === 'xm' ? 'xm-account' as const : 'api-account' as const, userId: String(lease.userId) },
+  }
+}
+
+const toolNames: Partial<Record<ProviderId, string>> = { codex: 'Codex', claude: 'Claude Code' }
+
+async function resolveTool(...args: Parameters<typeof resolveCliCommand>): ReturnType<typeof resolveCliCommand> {
+  try {
+    return await resolveCliCommand(...args)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : ''
+    if (message.startsWith('未检测到')) throw runtimeError('TOOL_NOT_INSTALLED')
+    // A copy the customer installed with their own npm is hard linked, and an elevated app
+    // refuses to run that. Waiting does not help; our own installation of the tool does.
+    if (message === nativeCliSingleLinkMessage) {
+      throw new NativeChatAdapterError('PROVIDER_UNAVAILABLE', message, {
+        customerMessage: `请在星芒里重新安装 ${toolNames[args[0]] ?? '这个工具'}。`, retryable: false, actionHint: 'install-tool',
+      })
+    }
+    throw error
+  }
 }
 
 export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependencies): NativeChatRuntimeFactory {
@@ -199,19 +228,12 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
             resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged, askBeforeEveryWrite,
             ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             windowsExecutionMode: deps.windowsExecutionMode,
-            resolveCommand: () => resolveCliCommand('codex', process.env, deps.windowsExecutionMode),
+            resolveCommand: () => resolveTool('codex', process.env, deps.windowsExecutionMode),
           })
         case 'claude':
           return createClaudeNativeChatAdapter({
             windowsExecutionMode: deps.windowsExecutionMode, resolveAttachment, fetchImpl: guardedFetch(),
-            resolveCommand: async (...args) => {
-              try {
-                return await resolveCliCommand(...args)
-              } catch (error) {
-                if (error instanceof Error && error.message.startsWith('未检测到')) throw runtimeError('TOOL_NOT_INSTALLED')
-                throw error
-              }
-            },
+            resolveCommand: resolveTool,
             resolveCredentials: async () => {
               const { baseUrl, apiKey } = authorized()
               return { baseUrl, apiKey }
@@ -230,8 +252,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
               return {
                 providerId: 'xingmang-deepseek', models,
                 harnessAccount: {
-                  userDataPath: deps.userDataPath, isCurrent: current, source: 'xingmang-account',
-                  owner: { realmId: lease.siteId === 'xm' ? 'xm-account' : 'api-account', userId: String(lease.userId) },
+                  userDataPath: deps.userDataPath, isCurrent: current, ...deepSeekAccount(lease),
                 },
               }
             },

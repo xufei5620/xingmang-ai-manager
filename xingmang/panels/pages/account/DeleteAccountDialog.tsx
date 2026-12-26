@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { formatBalance } from '../../app/balance'
 import { CheckLine } from '../settings/SettingsParts'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useSettingsAction, type SettingsActionResult } from '../settings/use-settings-action'
@@ -22,7 +23,7 @@ export function DeleteAccountDialog({ balance, keyCount, onDelete, onClose }: De
   const [error, setError] = useState<string>()
   const { pending, run } = useSettingsAction()
   const consequences: ReadonlyArray<{ icon: IconName; text: string }> = [
-    { icon: 'wallet', text: `余额${balance === null ? '' : ` ¥${balance} `}将清零，不可退回` },
+    { icon: 'wallet', text: `余额${balance === null ? '' : ` ${formatBalance(balance)} `}将清零，不可退回` },
     { icon: 'key-round', text: keyCount === undefined ? '全部 API Key 立即失效' : `${keyCount} 个 API Key 立即失效` },
     { icon: 'user-x', text: '账号无法恢复，用户名不可再次使用' },
   ]

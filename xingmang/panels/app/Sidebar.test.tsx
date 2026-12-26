@@ -55,7 +55,7 @@ describe('sidebar', () => {
 
   it('still warns about a low balance when collapsed, where the balance itself is hidden', () => {
     expect(render({ collapsed: true })).not.toContain('去充值')
-    expect(render({ collapsed: true, account: lowBalanceAccount })).toContain('余额 ¥0.86，去充值')
+    expect(render({ collapsed: true, account: lowBalanceAccount })).toContain('余额 $0.86，去充值')
     expect(render({ account: lowBalanceAccount })).toContain('余额不足')
   })
 
@@ -64,7 +64,7 @@ describe('sidebar', () => {
     const html = render({ account })
     expect(html).toContain('<b class="xm-spacer">—</b>')
     expect(html).toContain('aria-label="余额读取失败，重新读取"')
-    expect(html).not.toContain('¥')
+    expect(html).not.toContain('$')
     expect(html).not.toContain('余额不足')
     expect(render({ account, collapsed: true })).not.toContain('去充值')
     expect(render()).not.toContain('重新读取')
@@ -107,7 +107,7 @@ describe('sidebar', () => {
   it('leaves the open entries in their usual order and the balance in place', () => {
     const html = render({ openFeatures: firstReleaseFeatures })
     expect(readButtons(html)).toEqual(['星芒 AI，返回首页', '搜索', '首页', '历史对话', '充值', 'Alex 的账号'])
-    expect(html).toContain('¥128.50')
+    expect(html).toContain('$128.50')
     expect(readButtons(render({ openFeatures: new Set(['skills', 'mail', 'apps', 'coding']) }))).toEqual(['星芒 AI，返回首页', '搜索', '首页', '应用中心', '技能插件', '智能编程', '邮件汇报', 'Alex 的账号'])
   })
 
