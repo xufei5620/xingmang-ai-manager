@@ -140,8 +140,55 @@ check('Tab stays inside an open menu, and a menu that lost the focus still close
   await menu.waitFor({ state: 'detached' })
 })
 
+// 点过的那一行被下一级换掉，焦点跟着没了，方向键得接着能用。
+check('arrow keys keep working after a menu opens its next level', async () => {
+  await open('首页')
+  await page.getByRole('button', { name: '添加内容' }).click()
+  const menu = page.getByRole('menu', { name: '添加内容' })
+  await menu.getByRole('menuitem', { name: '使用技能' }).focus()
+  await page.keyboard.press('Enter')
+  await menu.getByText('使用技能').waitFor()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  assert.equal(await menu.evaluate((element) => element !== document.activeElement && element.contains(document.activeElement)), true)
+})
+
+// 弹窗放不下时按钮停在底部：下面不能露出滚过去的字，Tab 走到的输入框也不能藏在它后面。
+check('buttons pinned to the bottom of a long dialog cover what scrolls under them and never hide the focused field', async () => {
+  await open('状况4_登录过期')
+  const dialog = page.getByRole('dialog')
+  const actions = dialog.locator('.xm-dialog-actions')
+  await actions.waitFor()
+  await actions.evaluate((element) => {
+    for (let index = 0; index < 30; index += 1) {
+      const row = document.createElement('p')
+      row.className = 'long-row'
+      row.innerHTML = '<input style="height: 40px; width: 100%; background: red">'
+      element.before(row)
+    }
+  })
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const uncovered = await dialog.evaluate((element) => {
+    const box = element.getBoundingClientRect()
+    const pinned = element.querySelector('.xm-dialog-actions').getBoundingClientRect()
+    return { below: box.bottom - pinned.bottom, shadow: getComputedStyle(element.querySelector('.xm-dialog-actions')).boxShadow }
+  })
+  assert.ok(uncovered.below <= 36, `buttons float ${uncovered.below}px above the edge`)
+  assert.match(uncovered.shadow, /0px 20px 0px 16px/)
+  for (let index = 0; index < 32; index += 1) {
+    await page.keyboard.press('Tab')
+    const hidden = await dialog.evaluate((element) => {
+      const field = document.activeElement
+      if (!field.closest('.long-row')) return 0
+      return field.getBoundingClientRect().bottom - element.querySelector('.xm-dialog-actions').getBoundingClientRect().top
+    })
+    assert.ok(hidden <= 0, `the focused field is ${hidden}px behind the buttons`)
+  }
+})
+
+// 窗口宽过 1280 时整页会放大：1366×768 最大化，页面里只有 1280×675；1920×1080 开 150% 缩放还要再矮一点。
 check('every sidebar entry fits on a 1366×768 laptop, and the open one is scrolled into view on a lower window', async () => {
-  await page.setViewportSize({ width: 1366, height: 720 })
+  await page.setViewportSize({ width: 1280, height: 672 })
   await open('首页')
   assert.equal(await page.locator('.xm-sidebar-scroll').evaluate((area) => area.scrollHeight - area.clientHeight), 0)
   await page.setViewportSize({ width: 1366, height: 560 })

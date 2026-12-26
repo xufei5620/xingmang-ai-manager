@@ -14,8 +14,11 @@
 .xm-dialog-actions { display: flex; gap: 8px; margin-top: 24px; }
 .xm-dialog { container-type: scroll-state; }
 @container scroll-state(scrollable: bottom) {
-  .xm-dialog-actions { position: sticky; bottom: 16px; z-index: 1; background: var(--card); box-shadow: 0 0 0 16px var(--card); }
+  /* 停在离底边一个留白的地方，跟滚到底时是同一个位置；底下那道留白也用底色盖住，不露滚过去的字。 */
+  .xm-dialog-actions { position: sticky; bottom: 0; z-index: 1; background: var(--card); box-shadow: 0 0 0 16px var(--card), 0 20px 0 16px var(--card); }
 }
+/* 用 Tab 走到靠下的输入框时，滚到按钮上面，不藏在按钮后面。 */
+.xm-dialog:has(.xm-dialog-actions) { scroll-padding-bottom: 96px; }
 .xm-dialog-actions > .xm-button { flex: 1; height: 40px; }
 .xm-link { color: var(--blue); font-size: 14px; font-weight: 500; border-radius: 6px; }
 .xm-link:hover { text-decoration: underline; text-underline-offset: 4px; }
@@ -76,7 +79,7 @@
 .xm-announcement-text h1 > span { display: block; white-space: nowrap; }
 .xm-announcement-text section { margin-top: 22px; }
 .xm-announcement-text b { font-size: 16px; }
-.xm-announcement-text p { font-size: 14px; line-height: 1.65; margin-top: 3px; color: var(--ink-3); }
+.xm-announcement-text p { font-size: 14px; line-height: 1.65; margin-top: 3px; color: var(--ink-3); white-space: pre-line; }
 .xm-announcement-text .xm-button { height: 48px; border-radius: 14px; font-size: 16px; margin-top: auto; flex: none; position: sticky; bottom: 0; }
 .xm-announcement-text section:last-of-type { margin-bottom: 22px; }
 .xm-announcement-picture { flex: 1; min-width: 0; background-size: cover; background-position: 50% 100%; background-repeat: no-repeat; container-type: inline-size; }

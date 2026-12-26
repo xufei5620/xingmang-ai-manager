@@ -73,6 +73,17 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
     return () => trigger?.focus({ preventScroll: true })
   }, [anchor, overlayRoot])
 
+  // 进下一级、退回上一级时，点过的那一行被换掉，焦点跟着没了，方向键就不管用。这时把焦点放回菜单，按方向键从新列表的第一行开始。
+  useLayoutEffect(() => {
+    const element = panel.current
+    if (!element) return undefined
+    const observer = new MutationObserver(() => {
+      if (document.activeElement === document.body) element.focus({ preventScroll: true })
+    })
+    observer.observe(element, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [overlayRoot])
+
   useTopLayerKeys(panel, overlayRoot !== null, onClose)
 
   function moveFocus(event: KeyboardEvent<HTMLDivElement>) {

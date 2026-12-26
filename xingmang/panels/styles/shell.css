@@ -143,13 +143,19 @@
 .xm-overlay-root > .xm-tooltip { pointer-events: none; }
 
 /* 窗口矮的时候，左侧栏的间距收紧一点 */
-/* 1366×768 的笔记本把窗口最大化，里面高 720 到 728，得放得下全部入口 */
+/* 窗口宽过 1280 时整个页面会跟着放大：1366×768 的笔记本最大化，页面里只有 1280×675，得放得下全部入口 */
 @media (max-height: 760px) {
   .xm-nav-item { height: 37px; }
   .xm-nav-item.app { height: 41px; }
   .xm-sidebar-heading { padding-top: 11px; }
   .xm-sidebar-heading::after { top: 20px; }
   .xm-nav-item.minor { height: 34px; margin-bottom: 4px; }
+}
+@media (max-height: 699px) {
+  .xm-nav-item { height: 35px; }
+  .xm-nav-item.app { height: 39px; }
+  .xm-sidebar-heading { padding-top: 7px; }
+  .xm-sidebar-heading::after { top: 16px; }
 }
 
 /* 账号菜单和消息 */
@@ -172,7 +178,7 @@
 .xm-message-icon.project { color: #22375a; }
 .xm-message-icon.system { background: var(--selected); color: var(--blue); }
 /* 收成图标时，最矮的窗口也要放得下全部入口 */
-@media (max-height: 659px) {
+@media (max-height: 699px) {
   .collapsed .xm-brand-row { height: 40px; margin-bottom: 4px; }
   .collapsed .xm-nav-item:not(.account) { height: 31px; }
   .collapsed .xm-nav-item.app + .app { margin-top: 1px; }

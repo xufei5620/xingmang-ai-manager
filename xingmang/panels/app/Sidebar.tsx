@@ -10,9 +10,9 @@ import { Button, IconButton } from '../ui/controls'
 import { Icon } from '../ui/Icon'
 import { CountBadge } from '../ui/marks'
 import { formatBalance } from './balance'
-import { isPageOpen, type SidebarPageId } from './features'
+import { isPageOpen, type SidebarAppId } from './features'
 import { useSidebarTooltip } from './use-sidebar-tooltip'
-import type { SidebarEntry, SidebarNotice, SidebarProps } from './types'
+import type { SidebarApp, SidebarEntry, SidebarNotice, SidebarProps } from './types'
 
 interface SidebarRefs {
   accountRef?: RefObject<HTMLButtonElement | null>
@@ -55,8 +55,8 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   }, [activeId, collapsed])
   const balance = formatBalance(account.balance)
   const balanceLow = account.balance !== null && account.balanceLow
-  const countOf = (id: SidebarPageId) => props.counts?.[id] ?? 0
-  const describeEntry = ({ id, label }: SidebarEntry) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
+  const countOf = (id: SidebarAppId) => props.counts?.[id] ?? 0
+  const describeEntry = ({ id, label }: SidebarEntry | SidebarApp) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
   const needsRecharge = balanceLow || (account.balance !== null && account.neverRecharged)
   const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
   return (
@@ -99,7 +99,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
                   data-tip={app.label}
                   onClick={() => props.onNavigate(app.id)}
                 >
-                  <AppTile icon={app.icon} background={app.background} size={30} /><span className="xm-nav-label">{app.label}</span>{countOf(app.id) > 0 && <CountBadge count={countOf(app.id)} />}
+                  <AppTile icon={app.icon} background={app.background} color={app.color} size={30} /><span className="xm-nav-label">{app.label}</span>{countOf(app.id) > 0 && <CountBadge count={countOf(app.id)} />}
                 </button>
               ))}
             </nav>
