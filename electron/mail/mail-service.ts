@@ -1033,11 +1033,17 @@ export function createMailService(options: MailServiceOptions): MailService {
       emitState(session)
       return listSenders(session)
     }),
-    acceptAndStart: ({ clientRequestId }) => answer(async (session) => {
+    acceptAndStart: ({ clientRequestId, aiFamily }) => answer(async (session) => {
       await requireFeature(session)
+      if (session.started.has(clientRequestId)) return startForCustomer(session, clientRequestId)
       const family = resolveFamily(session)
       if (session.profile.mailboxes.length === 0) throw new MailFailure('MAILBOX_NOT_FOUND', '请先连接邮箱')
       if (family === null) throw new MailFailure('MODEL_UNAVAILABLE', '当前没有可用的模型，请稍后重试', { retryable: true })
+      if (family !== aiFamily) {
+        // 客户同意的是说明里写着的那一家。名单刚好变了，信不能发给他没看过的另一家。
+        emitState(session)
+        throw new MailFailure('CONFIRMATION_REQUIRED', '分析模型已变更，请重新查看说明')
+      }
       if (!session.profile.enabled) {
         await change(session, async () => {
           const { before: _before, ...profile } = session.profile

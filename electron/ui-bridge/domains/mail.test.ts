@@ -11,7 +11,7 @@ const inputs: { readonly [TName in MethodName]: Parameters<MailDomainService[TNa
   disconnectMailbox: { mailboxId: 'mailbox-0001' },
   updateSettings: { expectedRevision: 3, dailyTime: '08:30', aiFamily: 'claude', filtered: { bank: false, payroll: true }, allowConfirmed: ['bank'], blockedKeywords: ['离婚'] },
   setSenderBlocked: { senderId: 'sender-0001', blocked: true },
-  acceptAndStart: { clientRequestId: 'click-1' },
+  acceptAndStart: { clientRequestId: 'click-1', aiFamily: 'claude' },
   runNow: { clientRequestId: 'click-1' },
   rerun: { reportId: 'report-0001', aiFamily: 'gpt', clientRequestId: 'click-1', switchConfirmed: true },
   getReport: { reportId: 'report-0001' },
@@ -69,6 +69,7 @@ describe('mail domain', () => {
   it('refuses names and addresses it does not know', () => {
     expect(() => parse('connectMailbox', { ...inputs.connectMailbox, providerId: 'outlook' })).toThrow()
     expect(() => parse('openWebmail', { providerId: 'qq', page: 'https://evil.test' })).toThrow()
+    expect(() => parse('acceptAndStart', { ...inputs.acceptAndStart, aiFamily: 'llama' })).toThrow()
     expect(() => parse('readMail', { reportId: '../profile', mailId: 'mail-000001' })).toThrow()
     expect(() => parse('rerun', { ...inputs.rerun, switchConfirmed: false })).toThrow()
   })

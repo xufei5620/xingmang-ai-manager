@@ -92,6 +92,30 @@ describe('connecting a mailbox', () => {
   })
 })
 
+describe('agreeing', () => {
+  it('starts only with the model the customer read about', async () => {
+    const bench = await createConnected()
+    expect(unwrap(await bench.service.getState()).settings.aiFamily).toBe('deepseek')
+    // 客户还看着“发送给 DeepSeek”，名单刚好变了。
+    bench.model.options[0]!.available = false
+    await bench.advance(2 * 60_000)
+    void bench.service.getState()
+    await bench.settle()
+    bench.events.length = 0
+    expect(codeOf(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))).toBe('CONFIRMATION_REQUIRED')
+    await bench.settle()
+    expect(bench.model.calls).toEqual([])
+    expect(bench.events).toMatchObject([{ type: 'state', state: { enabled: false, settings: { aiFamily: 'claude' } } }])
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'b', aiFamily: 'claude' }))
+    await bench.settle()
+    expect(bench.model.calls.map(({ family }) => family)).toEqual(['claude'])
+    // 同意以后就定下来了，名单再变也不换。
+    bench.model.options[0]!.available = true
+    await bench.advance(2 * 60_000)
+    expect(unwrap(await bench.service.getState()).settings.aiFamily).toBe('claude')
+  })
+})
+
 describe('a normal day', () => {
   it('sends nothing before the customer agreed', async () => {
     const bench = await createConnected()
@@ -135,7 +159,7 @@ describe('a normal day', () => {
 
   it('lets one click start one run', async () => {
     const bench = await createConnected()
-    const [first, second] = await Promise.all([bench.service.acceptAndStart({ clientRequestId: 'same' }), bench.service.acceptAndStart({ clientRequestId: 'same' })])
+    const [first, second] = await Promise.all([bench.service.acceptAndStart({ clientRequestId: 'same', aiFamily: 'deepseek' }), bench.service.acceptAndStart({ clientRequestId: 'same', aiFamily: 'deepseek' })])
     expect(unwrap(first).reportId).toBe(unwrap(second).reportId)
     expect(codeOf(await bench.service.runNow({ clientRequestId: 'other' }))).toBe('RUN_IN_PROGRESS')
     await bench.settle()
@@ -306,7 +330,7 @@ describe('when the model does not answer', () => {
   it('does not send when it could not write down that it is sending', async () => {
     const bench = await createConnected()
     bench.model.beforeHandOver = () => { bench.disk.isBroken = true; return Promise.resolve() }
-    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))
     await bench.settle()
     expect(bench.model.calls).toEqual([])
     expect(bench.service.countRunning()).toBe(0)
@@ -319,7 +343,7 @@ describe('closing and opening the app', () => {
   it('says "may have been charged" for a batch that was on its way', async () => {
     const bench = await createConnected()
     bench.model.answer = () => 'hang'
-    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))
     await bench.until(() => bench.model.calls.length === 1)
     const files = new Map(bench.disk.files)
     await bench.service.dispose()
@@ -702,7 +726,7 @@ describe('disconnecting and switching accounts', () => {
   it('stops at once and leaves nothing of the mailbox behind', async () => {
     const bench = await createConnected()
     bench.model.answer = () => 'hang'
-    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))
     await bench.until(() => bench.model.calls.length === 1)
     const [{ mailboxId } = { mailboxId: '' }] = unwrap(await bench.service.getState()).mailboxes
     expect(unwrap(await bench.service.disconnectMailbox({ mailboxId }))).toMatchObject({ mailboxes: [], reports: [], enabled: false, nextRunAt: null })
@@ -745,7 +769,7 @@ describe('disconnecting and switching accounts', () => {
   it('writes and tells nothing after the account changed in the middle', async () => {
     const bench = await createConnected()
     bench.model.answer = () => 'hang'
-    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))
     await bench.until(() => bench.model.calls.length === 1)
     const files = [...bench.disk.files.keys()]
     await bench.service.switchAccount(leaseB)
@@ -762,7 +786,7 @@ describe('disconnecting and switching accounts', () => {
     const bench = await createConnected()
     let finish = (_answer: string) => { /* 等下面换掉。 */ }
     bench.model.answer = () => new Promise<string>((resolve) => { finish = resolve })
-    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))
     await bench.until(() => bench.model.calls.length === 1)
     await bench.service.switchAccount({ ...leaseA, sessionRevision: 9 })
     finish(digestAnswer(bench.model.calls[0]!.mails))
@@ -807,7 +831,7 @@ describe('switched off by the server', () => {
   it('stops a run that is waiting for the model', async () => {
     const bench = await createConnected()
     bench.model.answer = () => 'hang'
-    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a' }))
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: 'a', aiFamily: 'deepseek' }))
     await bench.until(() => bench.model.calls.length === 1)
     bench.featureOff = '功能暂不可用'
     await bench.advance(10 * 60_000)

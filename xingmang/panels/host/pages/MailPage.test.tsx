@@ -136,13 +136,24 @@ describe('mail controller', () => {
     await fixture.settle()
     fixture.controller.actions.setFiltered('bank', true)
     fixture.controller.actions.runNow()
-    const accepted = fixture.controller.actions.acceptAndStart()
+    const accepted = fixture.controller.actions.acceptAndStart('claude')
     await fixture.settle()
     expect(fixture.inputsOf('runNow')).toEqual([])
     expect((await accepted).error).toContain('未发送')
     fixture.controller.actions.runNow()
     await fixture.settle()
     expect(fixture.inputsOf('runNow')).toHaveLength(1)
+  })
+
+  it('agrees to the model named on the page, and stays there when that has changed', async () => {
+    const message = '分析模型已变更，请重新查看说明'
+    const fixture = createFixture({ acceptAndStart: vi.fn<Handler>().mockResolvedValueOnce(fail('CONFIRMATION_REQUIRED', message)).mockResolvedValue(ok(report)) }, { ...mailState, enabled: false })
+    await fixture.settle()
+    fixture.controller.show({ screen: 'settings' })
+    expect(await fixture.controller.actions.acceptAndStart('claude')).toEqual({ error: message })
+    expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'settings' })
+    expect(await fixture.controller.actions.acceptAndStart('gpt')).toEqual({ data: null })
+    expect(fixture.inputsOf('acceptAndStart')).toEqual([expect.objectContaining({ aiFamily: 'claude' }), expect.objectContaining({ aiFamily: 'gpt' })])
   })
 
   it('asks for another model only with the confirmation the page collected', async () => {

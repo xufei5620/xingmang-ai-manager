@@ -80,7 +80,13 @@ export const mailDomain = defineUiDomain<MailDomainService>()({
         return { senderId: requireIdentifier(senderId, '发件人编号'), blocked: requireBoolean(blocked, '屏蔽开关') }
       },
     },
-    acceptAndStart: { log: 'normal', input: readRequestId },
+    acceptAndStart: {
+      log: 'normal',
+      input(value) {
+        const { clientRequestId, aiFamily } = requirePlainObject(value, ['clientRequestId', 'aiFamily'], '同意并开始')
+        return { clientRequestId: requireIdentifier(clientRequestId, '请求编号'), aiFamily: requireEnumValue(aiFamily, families, '模型') }
+      },
+    },
     runNow: { log: 'normal', input: readRequestId },
     rerun: {
       log: 'normal',

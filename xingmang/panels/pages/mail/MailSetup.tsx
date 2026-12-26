@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import mailboxPicture from '../../assets/mail/mailbox.jpg'
-import type { MailProviderId } from '../../../core/mail-contract'
+import type { MailAiFamily, MailProviderId } from '../../../core/mail-contract'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
@@ -189,10 +189,10 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
   const [dailyTime, changeDailyTime] = useSentValue(settings.dailyTime, actions.setDailyTime)
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string>()
-  async function start() {
+  async function start(family: MailAiFamily) {
     setStarting(true)
     setError(undefined)
-    const result = await actions.acceptAndStart()
+    const result = await actions.acceptAndStart(family)
     setStarting(false)
     if (result.error !== undefined) setError(result.error)
     else onView({ screen: 'report', reportId: null, mailId: null })
@@ -211,7 +211,7 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
           <div><span>分析模型</span><ModelPicker data={data} actions={actions} /></div>
           <p>{model ? data.disclosure(model.displayName) : '请选择分析模型。'}</p>
           {error && <p className="mail-start-error" role="alert">{error}</p>}
-          <Button variant="primary" disabled={!model || starting} onClick={() => void start()}>同意并开始</Button>
+          <Button variant="primary" disabled={!model || starting} onClick={() => { if (model) void start(model.family) }}>同意并开始</Button>
           <Button variant="quiet" onClick={onLeave}>暂不使用</Button>
         </div>
       </div>

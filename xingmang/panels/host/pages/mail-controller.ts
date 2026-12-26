@@ -311,8 +311,8 @@ export function createMailController(options: MailControllerOptions): MailContro
       })
     },
     setKeywords: (blockedKeywords) => saveSettings({ blockedKeywords }),
-    async acceptAndStart() {
-      const result = await begin(() => api.acceptAndStart({ clientRequestId: crypto.randomUUID() }))
+    async acceptAndStart(aiFamily) {
+      const result = await begin(() => api.acceptAndStart({ clientRequestId: crypto.randomUUID(), aiFamily }))
       return result.ok ? { data: null } : { error: result.error.customerMessage }
     },
     runNow() { void begin(() => api.runNow({ clientRequestId: crypto.randomUUID() })).then(tell) },

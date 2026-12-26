@@ -284,8 +284,11 @@ export interface MailDomainService {
   disconnectMailbox(input: { readonly mailboxId: string }): MailResult<MailAppState>
   updateSettings(input: MailSettingsChange): MailResult<MailSettings>
   setSenderBlocked(input: { readonly senderId: string; readonly blocked: boolean }): MailResult<readonly MailFrequentSender[]>
-  /** “同意并开始”。记下同意的时间和型号，马上开始整理第一份，不等它做完就返回。 */
-  acceptAndStart(input: { readonly clientRequestId: string }): MailResult<MailReport>
+  /**
+   * “同意并开始”。记下同意的时间和型号，马上开始整理第一份，不等它做完就返回。
+   * `aiFamily` 是客户点的时候说明里写着的那一家；跟主进程现在要用的不一样就不开始，请客户重看。
+   */
+  acceptAndStart(input: { readonly clientRequestId: string; readonly aiFamily: MailAiFamily }): MailResult<MailReport>
   runNow(input: { readonly clientRequestId: string }): MailResult<MailReport>
   /**
    * 只重做已经收好的那一批，不再连邮箱。换一家 AI 等于把整批信发给另一家，客户没在弹窗里确认过就不带

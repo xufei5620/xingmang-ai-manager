@@ -79,7 +79,7 @@ describe('mail runtime', () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime
     await fixture.connect()
-    unwrap(await service.acceptAndStart({ clientRequestId: 'click-1' }))
+    unwrap(await service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
     expect(fixture.runtime.activeWork?.()).toMatchObject([{ label: '每日邮件', count: 1 }])
     await fixture.finish()
     const { reports } = unwrap(await service.getState())
@@ -101,7 +101,7 @@ describe('mail runtime', () => {
     const fixture = await createFixture()
     await fixture.connect()
     fixture.model.answer = () => 'hang'
-    unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1' }))
+    unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
     await vi.waitFor(() => expect(fixture.model.calls).toHaveLength(1))
     expect(fixture.runtime.activeWork?.()).toEqual([{ label: '每日邮件', count: 1, mayCost: true }])
     await fixture.switchTo(bob)
@@ -119,7 +119,7 @@ describe('mail runtime', () => {
   it('goes on when the same customer renews the sign-in', async () => {
     const fixture = await createFixture()
     await fixture.connect()
-    unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1' }))
+    unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
     fixture.renew({ ...alice, sessionRevision: 9 })
     await fixture.finish()
     expect(unwrap(await fixture.runtime.service.getState()).reports).toMatchObject([{ status: 'ready' }])
@@ -144,7 +144,7 @@ describe('mail runtime', () => {
   it('leaves no timer behind', async () => {
     const fixture = await createFixture()
     await fixture.connect()
-    unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1' }))
+    unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
     await fixture.finish()
     const clear = vi.spyOn(globalThis, 'clearTimeout')
     const start = vi.spyOn(globalThis, 'setTimeout')

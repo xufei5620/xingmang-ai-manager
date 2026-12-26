@@ -243,7 +243,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
       return mailboxId
     },
     async accept() {
-      unwrap(await bench.service.acceptAndStart({ clientRequestId: nextRequestId() }))
+      unwrap(await bench.service.acceptAndStart({ clientRequestId: nextRequestId(), aiFamily: 'deepseek' }))
       await bench.settle()
       return bench.latest()
     },

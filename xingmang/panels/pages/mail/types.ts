@@ -26,7 +26,8 @@ export interface MailActions {
   setFiltered(category: MailPrivacyCategory, filtered: boolean): void
   setSenderBlocked(senderId: string, blocked: boolean): void
   setKeywords(keywords: ReadonlyArray<string>): Promise<unknown>
-  acceptAndStart(): Promise<ActionResult>
+  /** 带上说明里写着的那一家，不能让主进程另外挑。 */
+  acceptAndStart(aiFamily: MailAiFamily): Promise<ActionResult>
   runNow(): void
   /** 换了一家的，叫它之前已经让客户确认过。 */
   rerun(reportId: string, family: MailAiFamily): void
