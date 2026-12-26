@@ -1,7 +1,7 @@
-From 3b0740bba33629624481fbeffaee31ef2d3217a7 Mon Sep 17 00:00:00 2001
+From 928b1263238c764da408f569ce494d19b538eb1e Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 11:05:21 +0000
-Subject: [PATCH 1/2] wip: installed app walk
+Subject: [PATCH 1/3] wip: installed app walk
 
 ---
  e2e/installed-app-walk.mjs        | 215 ++++++++++++++++++++++++++++++
@@ -379,10 +379,10 @@ index 000000000..092c208c8
 2.43.0
 
 
-From 80b5bf37473b9db04140b39e1bed9b78714b5568 Mon Sep 17 00:00:00 2001
+From 548be4bd9b40a74359a01090854cef1eda193bdc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 11:12:58 +0000
-Subject: [PATCH 2/2] wip: installed app checks, test-build
+Subject: [PATCH 2/3] wip: installed app checks, test-build
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -875,7 +875,7 @@ index 000000000..be3f9211b
 +
 +await main()
 diff --git a/scripts/ci-ensure-electron-binary.test.cjs b/scripts/ci-ensure-electron-binary.test.cjs
-index c1ac5f97d..a3da8e40d 100644
+index b8a3df733..a0cdfdd18 100644
 --- a/scripts/ci-ensure-electron-binary.test.cjs
 +++ b/scripts/ci-ensure-electron-binary.test.cjs
 @@ -31,6 +31,8 @@ function needsElectronBinary(command) {
@@ -946,6 +946,414 @@ index 75dc12f92..d25e55705 100644
 +    ])
 +  } finally {
 +    fs.rmSync(userData, { recursive: true, force: true })
++  }
++})
+-- 
+2.43.0
+
+
+From ee57c7d1712dc99bd63d41ed3361ea80fd57f961 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:23:42 +0000
+Subject: [PATCH 3/3] =?UTF-8?q?wip:=20=E6=89=93=E5=8C=85=E5=92=8C=E5=AE=89?=
+ =?UTF-8?q?=E8=A3=85=E6=94=BE=E5=9C=A8=E5=90=8C=E4=B8=80=E5=8F=B0=E6=9C=BA?=
+ =?UTF-8?q?=E5=99=A8=EF=BC=8C=E5=8C=85=E4=B8=8D=E4=B8=8A=E4=BC=A0=20[skip?=
+ =?UTF-8?q?=20ci]?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+做到哪：test-build 改成每个平台一个作业，打完就装，typecheck 和七份相关用例全过。
+下一步做什么：#2695、#2696 合并后从最新 v1-orca 开 PR，手动点 test-build 修到两边都过。
+哪几条用例红、哪些没跑：没有红的；npm test 全套和 Windows、Mac 真装没跑。
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J2cWGtraYGt2y3hm2Qn7vb
+---
+ .github/workflows/test-build.yml           | 199 ++++++++-------------
+ changes/unreleased/installed-app-check.md  |   3 +
+ e2e/installed-app-smoke.mjs                |   6 +-
+ scripts/ci-ensure-electron-binary.test.cjs |  21 ++-
+ scripts/package-workflow-config.test.cjs   |  18 ++
+ 5 files changed, 115 insertions(+), 132 deletions(-)
+ create mode 100644 changes/unreleased/installed-app-check.md
+
+diff --git a/.github/workflows/test-build.yml b/.github/workflows/test-build.yml
+index 447d6d941..b681a6dfe 100644
+--- a/.github/workflows/test-build.yml
++++ b/.github/workflows/test-build.yml
+@@ -1,7 +1,8 @@
+ # 1.0 测试包：打出来，像客户那样装上、打开、走一遍。
+ #
+ # v1-orca 每合进一批就跑；也可以手动点（选分支），手动点的再多跑「从 0.2.27、0.2.19 升上来 → 退回去
+-# → 再升上来」。包只挂在本次运行的 artifact 里，七天后删：不发布、不进更新目录、不用正式证书。
++# → 再升上来」。打包和安装放在同一台机器上做，包不离开那台机器，用完跟机器一起没了：不上传、不发布、
++# 不进更新目录、不用正式证书。留下来的只有截图和日志。要在真电脑上装，从写明的提交自己打一份。
+ #   - Windows 不签名，跟客户拿到的一样是无签名模式。
+ #   - Mac 用 runner 现场生成的一次性身份签名，绝不能发给客户。
+ # 版本号是 0.9.<第几次运行>：比客户手上的 0.2.x 高、比正式的 1.0 低，装过测试包也升得上 1.0。
+@@ -53,12 +54,10 @@ jobs:
+           retention-days: 1
+           if-no-files-found: error
+ 
+-  windows-installer:
++  windows:
+     needs: vendor-orca-build
+     runs-on: windows-latest
+-    timeout-minutes: 45
+-    outputs:
+-      version: ${{ steps.version.outputs.version }}
++    timeout-minutes: 150
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+@@ -73,12 +72,14 @@ jobs:
+         with:
+           path: ~/AppData/Local/electron/Cache
+           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/electron/package.json') }}
++      - name: Install the Electron binary the walk drives
++        timeout-minutes: 20
++        run: node scripts/ci-ensure-electron-binary.cjs
+       - name: Stamp the test version
+-        id: version
+         shell: bash
+         run: |
+           npm pkg set "version=0.9.$GITHUB_RUN_NUMBER"
+-          echo "version=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
++          echo "VERSION=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+         with:
+           name: dist-orca-main
+@@ -95,18 +96,50 @@ jobs:
+           XINGMANG_UI: '1.0'
+           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+       - run: node scripts/verify-packaged-hardening.cjs release/win-unpacked
+-      - name: Upload the test package
++      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面。
++      - name: Download the versions customers have
++        if: github.event_name == 'workflow_dispatch'
++        shell: bash
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          for from in 0.2.27 0.2.19; do
++            gh release download "v$from" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$from-Setup.exe" --dir old-release
++          done
++      - name: Keep the launched client off the production servers
++        id: offline
++        run: node scripts/ci-block-production-hosts.cjs
++      # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
++      # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
++      - name: Install, open and walk the package the way a customer does
++        timeout-minutes: 25
++        shell: bash
++        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
++      # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
++      # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
++      - name: Upgrade from 0.2.27, go back and upgrade again
++        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
++        timeout-minutes: 20
++        shell: bash
++        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Setup.exe" --old-version 0.2.27 --out output/installed-app/from-0.2.27
++      - name: Upgrade from 0.2.19, go back and upgrade again
++        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
++        timeout-minutes: 20
++        shell: bash
++        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Setup.exe" --old-version 0.2.19 --out output/installed-app/from-0.2.19
++      - name: Keep the screenshots and logs
++        if: always()
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+         with:
+-          name: windows-test-installer
+-          path: release/*Setup.exe
++          name: installed-app-windows
++          path: output/installed-app
+           retention-days: 7
+-          if-no-files-found: error
++          if-no-files-found: ignore
+ 
+-  macos-package:
++  macos:
+     needs: vendor-orca-build
+     runs-on: macos-15
+-    timeout-minutes: 60
++    timeout-minutes: 150
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+@@ -121,12 +154,14 @@ jobs:
+         with:
+           path: ~/Library/Caches/electron
+           key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
++      - name: Install the Electron binary the walk drives
++        timeout-minutes: 20
++        run: node scripts/ci-ensure-electron-binary.cjs
+       - name: Stamp the test version
+-        id: version
+         shell: bash
+         run: |
+           npm pkg set "version=0.9.$GITHUB_RUN_NUMBER"
+-          echo "version=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
++          echo "VERSION=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+         with:
+           name: dist-orca-main
+@@ -140,126 +175,42 @@ jobs:
+         env:
+           XINGMANG_UI: '1.0'
+         run: node scripts/run-macos-free-build.cjs --ci-temporary-signing --ci-keep-package
+-      - name: Upload the test package
+-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+-        with:
+-          name: macos-CI-SIGNED-DO-NOT-PUBLISH
+-          path: release-free-ci-${{ steps.version.outputs.version }}/*
+-          retention-days: 7
+-          if-no-files-found: error
+-
+-  # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
+-  install:
+-    needs: [windows-installer, macos-package]
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        include:
+-          - platform: windows
+-            runner: windows-latest
+-            artifact: windows-test-installer
+-            suffix: Setup.exe
+-          - platform: macos
+-            runner: macos-15
+-            artifact: macos-CI-SIGNED-DO-NOT-PUBLISH
+-            suffix: Apple-Silicon-arm64.dmg
+-    name: install (${{ matrix.platform }})
+-    runs-on: ${{ matrix.runner }}
+-    timeout-minutes: 50
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-        with:
+-          persist-credentials: false
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+-        with:
+-          node-version: 22
+-          cache: npm
+-      - run: npm ci --registry=https://registry.npmjs.org/
+-      - name: Install the Electron binary the walk drives
+-        timeout-minutes: 20
+-        run: node scripts/ci-ensure-electron-binary.cjs
+-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+-        with:
+-          name: ${{ matrix.artifact }}
+-          path: new-release
+-      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。
++      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面。
++      - name: Download the versions customers have
++        if: github.event_name == 'workflow_dispatch'
++        shell: bash
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          for from in 0.2.27 0.2.19; do
++            gh release download "v$from" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$from-Apple-Silicon-arm64.dmg" --dir old-release
++          done
+       - name: Keep the launched client off the production servers
++        id: offline
+         run: node scripts/ci-block-production-hosts.cjs
++      # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
++      # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
+       - name: Install, open and walk the package the way a customer does
+         timeout-minutes: 25
+         shell: bash
+-        env:
+-          VERSION: ${{ needs.windows-installer.outputs.version }}
+-          SUFFIX: ${{ matrix.suffix }}
+-        # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
+-        run: node e2e/installed-app-smoke.mjs --installer "new-release/XingMang-AI-Manager-$VERSION-$SUFFIX" --version "$VERSION" --expected-ui 1.0 --require classic
+-      - name: Keep the screenshots and logs
+-        if: always()
+-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+-        with:
+-          name: installed-app-${{ matrix.platform }}
+-          path: output/installed-app
+-          retention-days: 7
+-          if-no-files-found: ignore
+-
+-  # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
+-  # （那条路由 upgrade-smoke.yml 测）。
+-  round-trip:
+-    if: github.event_name == 'workflow_dispatch'
+-    needs: [windows-installer, macos-package]
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        from: ['0.2.27', '0.2.19']
+-        platform: [windows, macos]
+-        include:
+-          - platform: windows
+-            runner: windows-latest
+-            artifact: windows-test-installer
+-            suffix: Setup.exe
+-          - platform: macos
+-            runner: macos-15
+-            artifact: macos-CI-SIGNED-DO-NOT-PUBLISH
+-            suffix: Apple-Silicon-arm64.dmg
+-    name: round-trip (${{ matrix.platform }}, ${{ matrix.from }})
+-    runs-on: ${{ matrix.runner }}
+-    timeout-minutes: 45
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-        with:
+-          persist-credentials: false
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+-        with:
+-          node-version: 22
+-          cache: npm
+-      - run: npm ci --registry=https://registry.npmjs.org/
+-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+-        with:
+-          name: ${{ matrix.artifact }}
+-          path: new-release
+-      - name: Download the version customers have
++        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
++      # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
++      # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
++      - name: Upgrade from 0.2.27, go back and upgrade again
++        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
++        timeout-minutes: 20
+         shell: bash
+-        env:
+-          GH_TOKEN: ${{ github.token }}
+-          FROM_VERSION: ${{ matrix.from }}
+-          SUFFIX: ${{ matrix.suffix }}
+-        run: gh release download "v$FROM_VERSION" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$FROM_VERSION-$SUFFIX" --dir old-release
+-      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。
+-      - name: Keep the launched client off the production servers
+-        run: node scripts/ci-block-production-hosts.cjs
+-      - name: Upgrade, go back and upgrade again
+-        timeout-minutes: 30
++        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Apple-Silicon-arm64.dmg" --old-version 0.2.27 --out output/installed-app/from-0.2.27
++      - name: Upgrade from 0.2.19, go back and upgrade again
++        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
++        timeout-minutes: 20
+         shell: bash
+-        env:
+-          VERSION: ${{ needs.windows-installer.outputs.version }}
+-          FROM_VERSION: ${{ matrix.from }}
+-          SUFFIX: ${{ matrix.suffix }}
+-        run: node e2e/installed-app-smoke.mjs --installer "new-release/XingMang-AI-Manager-$VERSION-$SUFFIX" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-$FROM_VERSION-$SUFFIX" --old-version "$FROM_VERSION"
++        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Apple-Silicon-arm64.dmg" --old-version 0.2.19 --out output/installed-app/from-0.2.19
+       - name: Keep the screenshots and logs
+         if: always()
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+         with:
+-          name: round-trip-${{ matrix.platform }}-${{ matrix.from }}
++          name: installed-app-macos
+           path: output/installed-app
+           retention-days: 7
+           if-no-files-found: ignore
+diff --git a/changes/unreleased/installed-app-check.md b/changes/unreleased/installed-app-check.md
+new file mode 100644
+index 000000000..3a89121e6
+--- /dev/null
++++ b/changes/unreleased/installed-app-check.md
+@@ -0,0 +1,3 @@
++## 开发
++
++- 1.0 测试包自动检查（`test-build.yml`）：进 `v1-orca` 的每一批都在 Windows、Mac 上打包、装上、打开新界面、退回经典界面、卸载；手动点的再从 0.2.27、0.2.19 升上来、退回去、再升上来。打包和安装在同一台机器上，包不上传，只留截图和日志。登录、对话没接上时写“还没接上”，不算通过。
+diff --git a/e2e/installed-app-smoke.mjs b/e2e/installed-app-smoke.mjs
+index be3f9211b..846aad0bc 100644
+--- a/e2e/installed-app-smoke.mjs
++++ b/e2e/installed-app-smoke.mjs
+@@ -218,7 +218,11 @@ async function main() {
+     report('全部通过')
+   } finally {
+     platform.kill()
+-    fs.cpSync(path.join(platform.userData, 'logs'), path.join(out, 'logs'), { recursive: true, force: true, errorOnExist: false })
++    const logs = path.join(platform.userData, 'logs')
++    if (fs.existsSync(logs)) fs.cpSync(logs, path.join(out, 'logs'), { recursive: true })
++    // The next run on this machine starts from nothing again, also after a failure.
++    if (platform.installed()) await platform.uninstall()
++    fs.rmSync(platform.userData, { recursive: true, force: true, maxRetries: 5 })
+   }
+ }
+ 
+diff --git a/scripts/ci-ensure-electron-binary.test.cjs b/scripts/ci-ensure-electron-binary.test.cjs
+index a0cdfdd18..d875e1f34 100644
+--- a/scripts/ci-ensure-electron-binary.test.cjs
++++ b/scripts/ci-ensure-electron-binary.test.cjs
+@@ -222,12 +222,20 @@ test('only the Windows shards whose suites load Electron install it', () => {
+ // The vitest halves of macos-test and linux-test load the binary on runners of
+ // their own. They read the entry their other half saves, which is kept warm on
+ // main already, instead of each filling the cache with a second copy.
+-const readOnlyInstallJobs = new Map([['macos-vitest', 'macos-test'], ['linux-vitest', 'linux-test']])
++// The test-build jobs package and then load the binary on the same runner, and
++// read the entry the packaging-only jobs below read.
++const readOnlyInstallJobs = [
++  ['quality.yml', 'macos-vitest', 'macos-test'],
++  ['quality.yml', 'linux-vitest', 'linux-test'],
++  ['test-build.yml', 'windows', 'windows-package'],
++  ['test-build.yml', 'macos', 'macos-test'],
++]
+ 
+-test('the vitest-only jobs read the Electron download their other half keeps, and never write it', () => {
++test('the vitest-only and test-build jobs read the Electron download a quality job keeps, and never write it', () => {
+   const { jobs } = workflows.get('quality.yml')
+-  for (const [name, keeper] of readOnlyInstallJobs) {
+-    const steps = jobs[name].steps
++  for (const [workflow, name, keeper] of readOnlyInstallJobs) {
++    const job = workflows.get(workflow).jobs[name]
++    const steps = job.steps
+     const install = installIndex(steps)
+     assert.notEqual(install, -1, `${name} loads Electron and must install it`)
+     const restore = steps[install - 1]
+@@ -236,14 +244,14 @@ test('the vitest-only jobs read the Electron download their other half keeps, an
+     assert.equal(restore.if, undefined)
+     assert.equal(restore.uses, kept.uses, `${name} must use the same pinned cache action as ${keeper}`)
+     assert.deepEqual(restore.with, kept.with, `${name} must read the very entry ${keeper} saves`)
+-    assert.equal(jobs[name]['runs-on'], jobs[keeper]['runs-on'], 'the entry is per OS and architecture')
++    assert.equal(job['runs-on'], jobs[keeper]['runs-on'], 'the entry is per OS and architecture')
+     assert.equal(steps[install].env?.electron_config_cache, undefined, `${name}: the install must use the default download folder`)
+     assert.equal(steps.some((step) => /^actions\/cache(\/save)?@/.test(String(step.uses || ''))), false, `${name} must not write any cache`)
+   }
+ })
+ 
+ test('quality restores the download by Electron version and only a push to main writes it back', () => {
+-  const qualityJobs = electronJobs().filter(({ file, name }) => file === 'quality.yml' && !readOnlyInstallJobs.has(name))
++  const qualityJobs = electronJobs().filter(({ file, name }) => file === 'quality.yml' && !readOnlyInstallJobs.some(([workflow, reader]) => workflow === file && reader === name))
+   assert.ok(qualityJobs.length > 0)
+ 
+   for (const { name, job, steps } of qualityJobs) {
+@@ -307,7 +315,6 @@ test('the packaging-only jobs read the Electron download the install jobs keep,
+     ['quality.yml', 'linux-package', /^npm run build:linux:ci$/, 'linux-test', ['x64', 'arm64']],
+     ['quality.yml', 'macos-release-rehearsal', /^npm run test:mac:release-path$/, 'macos-test', ['arm64', 'x64']],
+     ['quality.yml', 'macos-intel', /^node scripts\/run-macos-free-build\.cjs\b/, 'macos-test', ['arm64', 'x64']],
+-    ['test-build.yml', 'windows-installer', /^npx --no-install electron-builder\b/, 'windows-package', ['x64']],
+     ['windows-uninstall-smoke.yml', 'uninstall-cleanup', /^npx --no-install electron-builder\b/, 'windows-package', ['x64']],
+     ['upgrade-smoke.yml', 'windows-package', /^node node_modules\/electron-builder\/cli\.js\b/, 'windows-package', ['x64']],
+     ['upgrade-smoke.yml', 'macos-package', /^node scripts\/run-macos-free-build\.cjs\b/, 'macos-test', ['arm64', 'x64']],
+diff --git a/scripts/package-workflow-config.test.cjs b/scripts/package-workflow-config.test.cjs
+index cd8169ea8..c622680a5 100644
+--- a/scripts/package-workflow-config.test.cjs
++++ b/scripts/package-workflow-config.test.cjs
+@@ -295,3 +295,21 @@ test('vendor-orca-build builds declouded dist-orca/main once and hands it to all
+     assert.equal(download.with.path, 'dist-orca/main')
+   }
+ })
++
++test('the 1.0 test packages never leave the machine that builds and installs them', () => {
++  // 仓库是公开的，运行记录里的 artifact 登录过 GitHub 的人都能下。这两份包没给客户看的打算，
++  // Alex 点头之前只许留截图和日志。
++  const testBuild = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'test-build.yml'), 'utf8'))
++  const uploads = Object.entries(testBuild.jobs).flatMap(([name, job]) => job.steps
++    .filter((step) => String(step.uses || '').startsWith('actions/upload-artifact@'))
++    .map((step) => [name, step.with.path]))
++  assert.deepEqual(uploads, [
++    ['vendor-orca-build', 'dist-orca/main'],
++    ['windows', 'output/installed-app'],
++    ['macos', 'output/installed-app'],
++  ])
++  for (const job of Object.values(testBuild.jobs)) {
++    assert.equal(job.steps.some((step) => /actions\/cache\/save@|action-gh-release/.test(String(step.uses || ''))), false)
++    assert.equal(job.steps.some((step) => /gh release (create|upload)|--publish (?!never\b)/.test(String(step.run || ''))), false)
 +  }
 +})
 -- 
