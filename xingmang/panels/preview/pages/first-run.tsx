@@ -37,7 +37,9 @@ function useFirstRunHome(fixture: FirstRunFixture, { platform, agentsRef, goTo }
   return {
     account: fixture.account ?? newAccount,
     newCustomer: !fixture.upgrade,
-    composerPerch: install && <FirstRunBirds layout="home" count={countBirds(install)} mood={mood} />,
+    composerPerch: install
+      ? <FirstRunBirds layout="home" count={countBirds(install)} mood={mood} />
+      : fixture.switchedFrom && <FirstRunBirds layout="home" count={4} mood="calm" />,
     composerFooter: install
       ? <InstallBar target={deepseekTarget} view={install} platform={platform} actions={buildInstallActions(setInstall)} />
       : fixture.switchedFrom && <SwitchedProviderBar from={fixture.switchedFrom} toName="Codex" />,
@@ -75,6 +77,7 @@ function FirstRunConversation({ fixture, context }: { fixture: FirstRunFixture; 
       footer={(
         <ConversationComposer
           text={text}
+          placeholder="补充要求"
           provider={provider}
           selection={selection}
           running={false}

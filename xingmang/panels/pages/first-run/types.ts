@@ -47,7 +47,7 @@ export interface PendingAttachment {
   image?: boolean
 }
 
-/** `unconfirmed` 是没等到回音：可能已经发出去、已经扣了钱，不请客户重新发送。 */
+/** `unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
 export type SendFailure = 'balance' | 'service' | 'network' | 'unconfirmed'
 
 export interface PendingMessageView {

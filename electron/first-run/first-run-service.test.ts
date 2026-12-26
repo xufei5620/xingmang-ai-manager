@@ -1,0 +1,457 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { FirstRunCustomerProfile, FirstRunProvider } from './default-tool'
+import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome } from './dispatch'
+import { createFirstRunService, type FirstRunServiceOptions } from './first-run-service'
+import type { FirstRunInstaller, FirstRunInstallProgress } from './installers'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import type { FirstRunDomainEvent, FirstRunEnqueuePendingSendInput } from '../ui-bridge/core/first-run-contract'
+
+const gib = 1024 ** 3
+const message: FirstRunEnqueuePendingSendInput = {
+  text: '帮我整理这份会议记录', attachmentIds: ['att-1'], skillIds: ['skill-1'], folderId: 'folder-1',
+  modelId: 'model-1', reasoningEffort: 'high', permissionMode: 'ask', interactionMode: null, fastMode: false,
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes
+    reject = no
+  })
+  return { promise, resolve, reject }
+}
+
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 30; turn += 1) await Promise.resolve()
+}
+
+function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
+  const world = {
+    lease: { siteId: 'xm', userId: 7, sessionRevision: 1 } as UiAccountLease | null,
+    balance: 100,
+    availability: { dsh: 'not-installed', codex: 'not-installed', claude: 'not-installed' } as Record<string, FirstRunProvider['availability']>,
+    billing: { dsh: 'xingmang-account' } as Record<string, 'xingmang-account' | 'customer-own-credential'>,
+    profile: { customerKind: 'new', explicitDefaultProviderId: null, lastUsedProviderId: null } as FirstRunCustomerProfile,
+    needsElevation: false,
+    installs: [] as Array<{ id: string; signal: AbortSignal; progress(value: FirstRunInstallProgress): void; done: ReturnType<typeof deferred<void>> }>,
+    /** 站点真正收下、会扣钱的请求。 */
+    paid: [] as Array<{ clientRequestId: string; text: string; attachments: string[] }>,
+    attempts: [] as string[],
+    conversations: 0,
+    events: [] as FirstRunDomainEvent[],
+  }
+  const chat: FirstRunChatPort = {
+    async createConversation() {
+      world.conversations += 1
+      return { ok: true, data: { conversationId: `chat-${world.conversations}` } }
+    },
+    async submitTurn(input) {
+      world.attempts.push(input.clientRequestId)
+      if (world.balance <= 0) {
+        return { outcome: 'not-sent', error: { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足，请充值后再发送。', actionHint: 'topup' } }
+      }
+      world.paid.push({ clientRequestId: input.clientRequestId, text: input.text, attachments: input.attachments.map((item) => item.attachmentId) })
+      return { outcome: 'accepted', turnId: `turn-${world.paid.length}` }
+    },
+  }
+  function installerFor(id: string): FirstRunInstaller {
+    return {
+      needsElevation: async () => world.needsElevation,
+      install({ signal, onProgress }) {
+        const done = deferred<void>()
+        world.installs.push({ id, signal, progress: onProgress, done })
+        return done.promise
+      },
+    }
+  }
+  const host = createFirstRunService({
+    getLease: () => world.lease,
+    listProviders: async () => Object.entries(world.availability).map(([id, availability]) => ({
+      id, displayName: id === 'dsh' ? 'DeepSeek' : id, homepageFeatured: true, availability,
+      billingSource: { activeSource: world.billing[id] ?? 'xingmang-account' },
+    })),
+    readProfile: async () => world.profile,
+    saveExplicitDefault: async (_lease, explicitDefaultProviderId) => { world.profile = { ...world.profile, explicitDefaultProviderId } },
+    installerFor,
+    readInstallDiskSpace: async () => ({ availableBytes: 50 * gib, totalBytes: 100 * gib, measuredPath: 'C:\\Users\\someone', deviceId: 1 }),
+    dispatch: createFirstRunDispatcher({
+      chat,
+      whenToolReady: async () => ({ status: 'ready' }),
+      resolveAttachments: (ids) => ids.map((attachmentId) => ({ attachmentId, name: 'a.txt', kind: 'text', sizeBytes: 3 })),
+    }),
+    upgradeNotice: {
+      snapshot: () => ({
+        visible: false, previousVersion: null, upgradedForMajor: '1.0', seen: false, seenAt: null, relocationLinks: [],
+        rollbackWindowDays: 7, rollbackTargetVersion: null, customerMessage: '',
+      }),
+      markSeen: async () => { throw new Error('not expected') },
+      whenSaved: async () => undefined,
+    },
+    artifacts: { register: () => { throw new Error('not expected') }, list: () => [], open: async () => { throw new Error('not expected') } },
+    ...overrides,
+  })
+  host.service.subscribe((event) => world.events.push(event))
+
+  async function finishInstall(id = 'dsh'): Promise<void> {
+    world.availability[id] = 'ready'
+    world.installs.at(-1)?.done.resolve()
+    await settle()
+  }
+  /** 跟真的一样：先叫停，再换登录，再说换没换人，最后收尾。 */
+  async function switchAccount(lease: UiAccountLease | null, userChanged: boolean): Promise<void> {
+    const stopped = host.quiesce()
+    world.lease = lease
+    host.onAccountChanged({ userChanged })
+    void stopped
+    host.transitionSettled()
+    await settle()
+  }
+  async function state() {
+    const result = await host.service.getState()
+    if (!result.ok) throw new Error(result.error.code)
+    await settle()
+    return result.data
+  }
+  async function enqueue(input: FirstRunEnqueuePendingSendInput = message): Promise<string> {
+    const result = await host.service.enqueuePendingSend(input)
+    if (!result.ok || !result.data.pendingSendId) throw new Error(result.ok ? 'missing id' : result.error.code)
+    return result.data.pendingSendId
+  }
+  return { world, host, service: host.service, state, finishInstall, enqueue, switchAccount }
+}
+
+describe('first run journey', () => {
+  it('walks a zero-balance customer from sign-in through a top-up to exactly one paid message', async () => {
+    const { world, host, service, state, finishInstall, enqueue } = createWorld()
+    world.balance = 0
+    host.onAccountChanged({ userChanged: true })
+    await settle()
+    expect((await state()).homeInputReady).toBe(true)
+    expect(world.installs.map((install) => install.id)).toEqual(['dsh'])
+
+    const pendingSendId = await enqueue()
+    await finishInstall()
+    let pending = (await state()).pendingSend
+    expect(pending).toMatchObject({
+      phase: 'dispatch-failed', failureCode: 'INSUFFICIENT_BALANCE', actionHint: 'topup', canRetryDispatch: true,
+      draft: { text: message.text, attachmentIds: ['att-1'], skillIds: ['skill-1'], folderId: 'folder-1' },
+    })
+    expect(world.paid).toEqual([])
+
+    world.balance = 50
+    await host.onToolsChanged()
+    pending = (await state()).pendingSend
+    expect(pending.phase).toBe('dispatch-failed')
+    expect(world.paid).toEqual([])
+
+    const results = await Promise.all([
+      service.retryDispatchPendingSend({ pendingSendId }), service.retryDispatchPendingSend({ pendingSendId }),
+    ])
+    expect(results.filter((result) => result.ok)).toHaveLength(1)
+    expect(world.paid).toEqual([{ clientRequestId: world.attempts[0], text: message.text, attachments: ['att-1'] }])
+    expect(world.conversations).toBe(1)
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatched', dispatchedConversationId: 'chat-1', dispatchedTurnId: 'turn-1' })
+  })
+
+  it('sends the waiting message once when the install finishes', async () => {
+    const { world, state, finishInstall, enqueue, host } = createWorld()
+    await state()
+    await enqueue()
+    expect((await host.service.enqueuePendingSend(message))).toMatchObject({ ok: false, error: { code: 'PENDING_SEND_SLOT_OCCUPIED' } })
+    await finishInstall()
+    await host.onToolsChanged()
+    await host.onToolsChanged()
+    await settle()
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('never sends while the customer is still editing', async () => {
+    const { world, service, state, finishInstall, enqueue } = createWorld()
+    await state()
+    const pendingSendId = await enqueue()
+    await service.beginEditPendingSend({ pendingSendId })
+    await finishInstall()
+    expect(world.attempts).toEqual([])
+    const committed = await service.commitEditPendingSend({ pendingSendId, text: '改好的一句' })
+    expect(committed).toMatchObject({ ok: true, data: { phase: 'dispatched' } })
+    expect(world.paid.map((item) => item.text)).toEqual(['改好的一句'])
+  })
+
+  it('returns a withdrawn message whole and sends nothing afterwards', async () => {
+    const { world, service, state, finishInstall, enqueue } = createWorld()
+    await state()
+    const pendingSendId = await enqueue()
+    expect(await service.withdrawPendingSend({ pendingSendId })).toMatchObject({
+      ok: true, data: { returnedDraft: { text: message.text, attachmentIds: ['att-1'] } },
+    })
+    await finishInstall()
+    expect(world.attempts).toEqual([])
+  })
+
+  it('pauses the message when the install fails and resumes it after a retry', async () => {
+    const { world, service, state, finishInstall, enqueue } = createWorld()
+    await state()
+    await enqueue()
+    world.installs[0].done.reject(new Error('getaddrinfo ENOTFOUND registry'))
+    await settle()
+    let snapshot = await state()
+    expect(snapshot.installState).toMatchObject({ phase: 'failed', failureKind: 'network', retryable: true })
+    expect(snapshot.installState.customerMessage).not.toMatch(/ENOTFOUND|registry/)
+    expect(snapshot.pendingSend).toMatchObject({ phase: 'paused-on-install-failed', canRetryInstall: true })
+    expect(world.attempts).toEqual([])
+
+    expect((await service.retryDefaultToolInstall()).ok).toBe(true)
+    await settle()
+    await finishInstall()
+    snapshot = await state()
+    expect(snapshot.pendingSend.phase).toBe('dispatched')
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('does not call the tool ready when it is still missing after the installer reports success', async () => {
+    const { world, state, enqueue } = createWorld()
+    await state()
+    await enqueue()
+    world.installs[0].done.resolve()
+    await settle()
+    expect((await state()).installState).toMatchObject({ phase: 'failed', failureKind: 'antivirus-or-permission' })
+    expect(world.attempts).toEqual([])
+  })
+
+  it('keeps the restart requirement across accounts and sends nothing', async () => {
+    const { world, host, state, enqueue } = createWorld()
+    await state()
+    await enqueue()
+    world.installs[0].done.reject(new Error('请重启电脑后再安装 DeepSeek Harness'))
+    await settle()
+    expect((await state()).installState).toMatchObject({ phase: 'needs-restart', restartRequired: true })
+    world.lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    host.onAccountChanged({ userChanged: true })
+    await settle()
+    const next = await state()
+    expect(next.installState.phase).toBe('needs-restart')
+    expect(next.pendingSend.phase).toBe('none')
+    expect(world.installs).toHaveLength(1)
+    expect(world.attempts).toEqual([])
+  })
+
+  it('stops the install at once when a switch begins and carries on when nobody was switched', async () => {
+    const { world, host, state, finishInstall, enqueue } = createWorld()
+    await state()
+    const pendingSendId = await enqueue()
+    let stopped = false
+    const quiesced = host.quiesce().then(() => { stopped = true })
+    expect(world.installs[0].signal.aborted).toBe(true)
+    await settle()
+    expect(stopped).toBe(false)
+    world.installs[0].done.reject(new Error('stopped'))
+    await quiesced
+    // 密码输错：登录的代次变了，人没变。
+    world.lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    host.onAccountChanged({ userChanged: false })
+    await settle()
+    expect(world.installs).toHaveLength(1)
+    host.transitionSettled()
+    await settle()
+    expect(world.installs).toHaveLength(2)
+    expect((await state()).installState.phase).not.toBe('failed')
+    expect((await state()).pendingSend).toMatchObject({ pendingSendId, phase: 'queued-for-install' })
+    await finishInstall()
+    expect((await state()).pendingSend).toMatchObject({ pendingSendId, phase: 'dispatched' })
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('keeps an install running through a renewal of the same sign-in', async () => {
+    const { world, host, state, finishInstall, enqueue } = createWorld()
+    await state()
+    await enqueue()
+    world.lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    host.onAccountChanged({ userChanged: false })
+    expect(world.installs[0].signal.aborted).toBe(false)
+    await finishInstall()
+    expect(world.installs).toHaveLength(1)
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('gives another customer neither the waiting message nor the stopped install', async () => {
+    const { world, host, state, finishInstall, enqueue, switchAccount } = createWorld()
+    await state()
+    await enqueue()
+    await switchAccount({ siteId: 'xm', userId: 8, sessionRevision: 2 }, true)
+    // 上一次还没收尾：等它，不撞上去，也不显示「安装未完成」。
+    expect(world.installs).toHaveLength(1)
+    expect((await state()).installState.phase).toBe('queued')
+    world.installs[0].done.reject(new Error('stopped'))
+    await settle()
+    expect(world.installs).toHaveLength(2)
+    await finishInstall()
+    expect((await state()).installState.phase).toBe('ready')
+    expect((await state()).pendingSend.phase).toBe('none')
+    expect(world.attempts).toEqual([])
+    await switchAccount({ siteId: 'xm', userId: 7, sessionRevision: 3 }, true)
+    expect((await state()).pendingSend.phase).toBe('none')
+    expect(world.attempts).toEqual([])
+    host.dispose()
+  })
+
+  it('does not install again when the stopped install had already finished', async () => {
+    const { world, state, switchAccount } = createWorld()
+    await state()
+    await switchAccount({ siteId: 'xm', userId: 8, sessionRevision: 2 }, true)
+    world.availability.dsh = 'ready'
+    world.installs[0].done.reject(new Error('stopped'))
+    await settle()
+    expect((await state()).installState.phase).toBe('ready')
+    expect(world.installs).toHaveLength(1)
+  })
+
+  it('remembers what happened to a message that was on its way when a switch failed', async () => {
+    const answer = deferred<FirstRunDispatchOutcome>()
+    const { world, host, state, finishInstall, enqueue } = createWorld({ dispatch: () => answer.promise })
+    await state()
+    await enqueue()
+    await finishInstall()
+    const quiesced = host.quiesce()
+    answer.resolve({ ok: false, code: 'DISPATCH_UNCONFIRMED', customerMessage: '未能确认', actionHint: 'none', conversationId: 'chat-1' })
+    await quiesced
+    world.lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    host.onAccountChanged({ userChanged: false })
+    host.transitionSettled()
+    await settle()
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'DISPATCH_UNCONFIRMED' })
+  })
+
+  it('does not reach the site when the account changes after the conversation was created', async () => {
+    const { world, state, finishInstall, enqueue } = createWorld()
+    await state()
+    await enqueue()
+    const originalLease = world.lease
+    const conversations = world.conversations
+    const finished = finishInstall()
+    // 新建对话那一步之后、交出消息之前换了账号。
+    while (world.conversations === conversations) await Promise.resolve()
+    world.lease = { ...originalLease!, sessionRevision: 9 }
+    await finished
+    expect(world.attempts).toEqual([])
+  })
+
+  it('returns the message to the composer when the customer switches tools', async () => {
+    const { world, service, state, finishInstall, enqueue } = createWorld()
+    await state()
+    const pendingSendId = await enqueue()
+    expect((await service.retryDefaultToolInstall({ providerId: 'codex' })).ok).toBe(true)
+    await settle()
+    let snapshot = await state()
+    expect(snapshot.defaultTool.effectiveProviderId).toBe('codex')
+    expect(snapshot.pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text } })
+    world.availability.dsh = 'ready'
+    world.installs[0].done.resolve()
+    await finishInstall('codex')
+    expect(world.attempts).toEqual([])
+    expect((await service.withdrawPendingSend({ pendingSendId })).ok).toBe(true)
+    snapshot = await state()
+    expect(snapshot.pendingSend.phase).toBe('none')
+  })
+
+  it('asks again instead of sending when the billing source changed while installing', async () => {
+    const { world, state, finishInstall, enqueue } = createWorld()
+    await state()
+    await enqueue()
+    world.billing.dsh = 'customer-own-credential'
+    await finishInstall()
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true })
+    expect(world.attempts).toEqual([])
+  })
+
+  it('explains the system prompt first and installs only after the customer agrees', async () => {
+    const { world, service, state } = createWorld()
+    world.needsElevation = true
+    await state()
+    await settle()
+    expect((await state()).installState).toMatchObject({ phase: 'waiting-elevation', requiresElevationConfirmation: true })
+    expect(world.installs).toEqual([])
+    expect(await service.retryDefaultToolInstall()).toMatchObject({ ok: false, error: { code: 'ELEVATION_CONFIRMATION_REQUIRED' } })
+    expect((await service.retryDefaultToolInstall({ elevationConfirmed: true })).ok).toBe(true)
+    await settle()
+    expect(world.installs).toHaveLength(1)
+  })
+
+  it('stops before downloading when the disk is too full and shows no path', async () => {
+    const { world, state } = createWorld({
+      readInstallDiskSpace: async () => ({ availableBytes: gib / 4, totalBytes: 10 * gib, measuredPath: 'C:\\Users\\someone', deviceId: 1 }),
+    })
+    await state()
+    await settle()
+    const { installState } = await state()
+    expect(installState).toMatchObject({ phase: 'failed', failureKind: 'disk-space', diskSpace: { requiredBytes: gib, availableBytes: gib / 4, volumeLabel: 'C 盘' } })
+    expect(JSON.stringify(installState)).not.toContain('someone')
+    expect(world.installs).toEqual([])
+  })
+
+  it('never downloads for a returning customer who already has a tool', async () => {
+    const { world, state } = createWorld()
+    world.profile = { customerKind: 'returning', explicitDefaultProviderId: null, lastUsedProviderId: 'codex' }
+    world.availability.codex = 'ready'
+    expect((await state()).defaultTool).toMatchObject({ effectiveProviderId: 'codex', autoInstallAllowed: false })
+    await settle()
+    expect(world.installs).toEqual([])
+  })
+
+  it('only checks an unconfirmed message again under the same id and never offers to edit it', async () => {
+    const requests: Array<{ id: string; conversationId: string | null }> = []
+    const { service, state, finishInstall, enqueue } = createWorld({
+      dispatch: async (request) => {
+        requests.push({ id: request.clientRequestId, conversationId: request.conversationId })
+        return { ok: false, code: 'DISPATCH_UNCONFIRMED', customerMessage: '未能确认', actionHint: 'none', conversationId: 'chat-1' }
+      },
+    })
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall()
+    expect(requests).toHaveLength(1)
+    expect((await state()).pendingSend).toMatchObject({ canEdit: false, canRetryDispatch: true, dispatchedConversationId: 'chat-1' })
+    expect(await service.beginEditPendingSend({ pendingSendId })).toMatchObject({ ok: false, error: { code: 'PENDING_SEND_INVALID_STATE' } })
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(requests[1]).toEqual({ id: requests[0].id, conversationId: 'chat-1' })
+    const withdrawn = await service.withdrawPendingSend({ pendingSendId })
+    expect(withdrawn).toMatchObject({ ok: true, data: { snapshot: { customerMessage: '内容已退回输入框。上一条可能已经发出，请先查看对话。' } } })
+  })
+
+  it('takes a new request id after an edited message that was certainly not sent', async () => {
+    const { world, service, state, finishInstall, enqueue } = createWorld()
+    world.balance = 0
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall()
+    await service.beginEditPendingSend({ pendingSendId })
+    await service.commitEditPendingSend({ pendingSendId, text: '换一句' })
+    expect(world.attempts).toHaveLength(2)
+    expect(world.attempts[1]).not.toBe(world.attempts[0])
+    expect(world.conversations).toBe(1)
+  })
+
+  it('rejects malformed input without changing anything', async () => {
+    const { service, state } = createWorld()
+    await state()
+    const hostile = [
+      null, { text: 3 }, { text: 'x', attachmentIds: ['../../secret'] }, { text: 'x', folderId: 'C:\\Users' },
+      { text: 'x', permissionMode: 'root' }, { text: 'x', billingSourceKind: 'free' }, { text: 'x', attachmentIds: new Array(3) }, { text: '  ' },
+    ]
+    for (const input of hostile) {
+      expect(await service.enqueuePendingSend(input as unknown as FirstRunEnqueuePendingSendInput), JSON.stringify(input)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect((await state()).pendingSend.phase).toBe('none')
+  })
+
+  it('retries loading after the tool list could not be read', async () => {
+    const listProviders = vi.fn<FirstRunServiceOptions['listProviders']>()
+      .mockRejectedValueOnce(new Error('net::ERR_FAILED https://example.invalid'))
+      .mockResolvedValue([])
+    const { service } = createWorld({ listProviders })
+    const first = await service.getState()
+    expect(first).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+    expect(JSON.stringify(first)).not.toContain('example')
+    expect(await service.getState()).toMatchObject({ ok: true, data: { defaultTool: { effectiveProviderId: null } } })
+  })
+})

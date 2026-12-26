@@ -16,13 +16,15 @@ export interface PendingMessageActions {
 interface PendingMessageProps extends PendingMessageActions {
   message: PendingMessageView
   editing: boolean
+  /** 工具已经就绪：改完一保存就会发出去，按钮上要写明。 */
+  sendsOnSave: boolean
   /** 发不出去或装不上：写“未发送”。 */
   stopped: boolean
   /** 已经在往外发了，这时候改和撤回都来不及。 */
   sending: boolean
 }
 
-function MessageEditor({ text, onSave, onCancel }: { text: string; onSave(text: string): void | Promise<void>; onCancel(): void | Promise<void> }) {
+function MessageEditor({ text, saveLabel, onSave, onCancel }: { text: string; saveLabel: string; onSave(text: string): void | Promise<void>; onCancel(): void | Promise<void> }) {
   const [draft, setDraft] = useState(text)
   const input = useRef<HTMLTextAreaElement>(null)
   const { pending, run } = usePendingAction()
@@ -59,7 +61,7 @@ function MessageEditor({ text, onSave, onCancel }: { text: string; onSave(text: 
       <textarea ref={input} rows={3} readOnly={pending} value={draft} aria-label="修改内容" onChange={(event) => setDraft(event.target.value)} onKeyDown={handleKey} />
       <span>
         <Button aria-disabled={pending || undefined} onClick={() => run(onCancel)}>取消</Button>
-        <Button variant="primary" aria-disabled={pending || !draft.trim() || undefined} onClick={save}>保存</Button>
+        <Button variant="primary" aria-disabled={pending || !draft.trim() || undefined} onClick={save}>{saveLabel}</Button>
       </span>
     </div>
   )
@@ -67,8 +69,7 @@ function MessageEditor({ text, onSave, onCancel }: { text: string; onSave(text: 
 
 /** 还没发出去的那一条，虚线框。始终只有这一条，能改，能撤回。 */
 export function PendingMessage(props: PendingMessageProps) {
-  const { message, editing, stopped, sending } = props
-  // 可能已经发出去了：改了再发会多花一次钱，只留撤回。
+  const { message, editing, sendsOnSave, stopped, sending } = props
   const unconfirmed = message.failure === 'unconfirmed'
   const { pending, run } = usePendingAction()
   const editButton = useRef<HTMLButtonElement>(null)
@@ -84,7 +85,7 @@ export function PendingMessage(props: PendingMessageProps) {
     <>
       {message.sampleLabel && <span className="first-run-sample"><Icon name="flask-conical" size={15} /><span>{message.sampleLabel}</span></span>}
       <div className="first-run-message">
-        {editing ? <MessageEditor text={message.text} onSave={props.onSaveEdit} onCancel={props.onCancelEdit} /> : (
+        {editing ? <MessageEditor text={message.text} saveLabel={sendsOnSave ? '保存并发送' : '保存'} onSave={props.onSaveEdit} onCancel={props.onCancelEdit} /> : (
           <>
             <div className="first-run-bubble">
               {message.text}
@@ -100,7 +101,7 @@ export function PendingMessage(props: PendingMessageProps) {
                 <>
                   <i />
                   {!unconfirmed && <button ref={editButton} type="button" aria-disabled={pending || undefined} onClick={() => run(props.onEdit)}>修改</button>}
-                  <button type="button" aria-disabled={pending || undefined} onClick={() => run(props.onWithdraw)}>撤回</button>
+                  <button type="button" aria-disabled={pending || undefined} onClick={() => run(props.onWithdraw)}>{unconfirmed ? '放回输入框' : '撤回'}</button>
                 </>
               )}
             </div>

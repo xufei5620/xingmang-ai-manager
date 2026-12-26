@@ -74,10 +74,14 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
 }
 
 export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): { title: string; detail: string } {
-  if (failure === 'unconfirmed') return { title: '未能确认是否已发送', detail: '请先在历史对话中查看，避免重复发送。' }
-  return failure === 'network'
-    ? { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
-    : { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
+  switch (failure) {
+    case 'network':
+      return { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
+    case 'service':
+      return { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
+    case 'unconfirmed':
+      return { title: '未能确认是否已发送', detail: '消息可能已经发出，请先核对对话。' }
+  }
 }
 
 /** 装得越多，出来的小鸟越多。报不出百分比时按走到哪一步算。 */

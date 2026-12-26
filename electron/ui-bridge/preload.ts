@@ -119,6 +119,10 @@ const uiDomainMethods = {
   // 应用中心（appCenter）
 
   // 第一次打开（firstRun）
+  firstRun: [
+    'getState', 'getDefaultToolResolution', 'retryDefaultToolInstall', 'enqueuePendingSend', 'beginEditPendingSend', 'commitEditPendingSend',
+    'retryDispatchPendingSend', 'withdrawPendingSend', 'dismissUpgradeNotice', 'openArtifact',
+  ],
 
   // 任务撤回（taskRollback）
 
