@@ -17,4 +17,5 @@ export const canvasMessages = {
   assetMissing: '没有找到这张图片，可能已经移走了。',
   pictureUnsupported: '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
   pictureTooLarge: '图片太大了，请换一张 64 MB 以内的。',
+  pictureTooManyPixels: '这张图片的尺寸太大了，请换一张小一点的。',
 } as const

@@ -15,7 +15,7 @@ import { createCanvasGeneration, type CanvasAccount, type NewOutput, type NewTur
 import { createCanvasLibrary, maximumPictureBytes, type CanvasPicture } from './canvas-library'
 import { buildGenerationOptions, createCanvasModels, resolveCanvasSize, resolveMatchingSize, type CanvasImageModel, type CanvasModelSource } from './canvas-models'
 import type { CanvasPictureSender } from './canvas-picture-sender'
-import { cropPixels, encodePng, normalizeCrop, removePlainBackground } from './canvas-pixels'
+import { assertWorkingSize, cropPixels, encodePng, normalizeCrop, removePlainBackground } from './canvas-pixels'
 import { buildEditPlan, buildKitPlan, describeRecipe, requiredTask, type CanvasPictureDecoder, type PicturePlan } from './canvas-recipes'
 import type { CanvasTemplates } from './canvas-templates'
 import { buildKitOperationId } from './canvas-turns'
@@ -554,6 +554,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
     cropPicture: ({ assetId, box }) => write('crop', async (account) => {
       const picture = await library.read(account.folder, assetId)
+      assertWorkingSize(picture.width, picture.height)
       const pixels = options.codec.decode(picture.bytes)
       if (!pixels) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能裁剪，请换成 PNG 或 JPG。')
       const area = normalizeCrop(box, pixels.width, pixels.height)
@@ -561,6 +562,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return addPicture(account, await encodePng(cropPixels(pixels, area)), `${await titleOf(account, assetId)} 裁剪`, 'local')
     }),
     cutoutPicture: ({ assetId }) => write('cutout', async (account) => startLocalWork(account, '抠图', assetId, async (picture) => {
+      assertWorkingSize(picture.width, picture.height)
       const pixels = options.codec.decode(picture.bytes)
       if (!pixels) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能抠图，请换成 PNG 或 JPG。')
       const cut = await removePlainBackground(pixels)

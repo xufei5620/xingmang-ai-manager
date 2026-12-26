@@ -2,11 +2,19 @@ import { setImmediate as breathe } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { crc32, deflate } from 'node:zlib'
 import type { CanvasCropBox, CanvasExtendSide, CanvasMaskStroke } from '../ui-bridge/core/canvas-contract'
-import { CanvasFailure } from './canvas-failure'
+import { CanvasFailure, canvasMessages } from './canvas-failure'
 
 const compress = promisify(deflate)
 /** 算一会儿就让一让，不然主进程这段时间收不了别的消息，界面像卡住了。 */
 const pixelsPerTurn = 1_000_000
+
+/** 整张解开要占 4 倍像素数的内存，再大就不解、不画蒙版了。 */
+export const maximumWorkingPixels = 64 * 1024 * 1024
+
+/** 纯色的大图压完只有几 MB，按文件大小拦不住；要按像素在占内存以前拦。 */
+export function assertWorkingSize(width: number, height: number, message: string = canvasMessages.pictureTooManyPixels): void {
+  if (width * height > maximumWorkingPixels) throw new CanvasFailure('PICTURE_UNSUPPORTED', message)
+}
 
 /** 一张解开的图：R G B A，不预乘透明度。 */
 export interface CanvasPixels {
@@ -121,6 +129,7 @@ function fillCircle(selected: Uint8Array, width: number, height: number, x: numb
  * 每个像素一个 0 或 1。
  */
 export async function rasterizeMask(strokes: readonly CanvasMaskStroke[], width: number, height: number): Promise<Uint8Array> {
+  assertWorkingSize(width, height)
   const selected = new Uint8Array(width * height)
   let work = 0
   for (const stroke of strokes) {
