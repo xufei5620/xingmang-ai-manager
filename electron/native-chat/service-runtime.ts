@@ -192,6 +192,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         case 'codex':
           return createCodexNativeChatAdapter({
             resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged,
+            windowsExecutionMode: deps.windowsExecutionMode,
             resolveCommand: () => resolveCliCommand('codex', process.env, deps.windowsExecutionMode),
           })
         case 'claude':

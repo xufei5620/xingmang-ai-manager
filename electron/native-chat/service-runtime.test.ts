@@ -57,7 +57,7 @@ function fixture(providerId: ServiceProviderId = 'codex', lease = xm, conversati
   }
   const factory = createNativeChatRuntimeFactory({
     currentLease: () => state.lease, coordinator: { resolveCredential }, listAccountModels, resolveGroup,
-    codexhostHost, userDataPath: 'fixture-root', fetchImpl, bundledDeepSeekCodexModelCatalogPath: catalog,
+    codexhostHost, windowsExecutionMode: 'trusted-only', userDataPath: 'fixture-root', fetchImpl, bundledDeepSeekCodexModelCatalogPath: catalog,
     routes: { lines: () => ({
       solov: { line: state.line, settled: true }, 'solov-api': { line: state.line, settled: true },
     }) },
@@ -85,6 +85,12 @@ afterEach(() => {
 })
 
 describe('native chat runtime', () => {
+  it('starts every tool with the execution mode of this app', () => {
+    const { codex } = fixture('codex')
+    const { claude } = fixture('claude')
+    expect([codex?.windowsExecutionMode, claude?.windowsExecutionMode]).toEqual(['trusted-only', 'trusted-only'])
+  })
+
   it.each([
     ['codex', '/responses'], ['claude', '/v1/messages'], ['dsh', '/chat/completions'],
   ] as const)('forwards one %s request through a real local gateway with a fake transport and rejects late requests', async (provider, suffix) => {

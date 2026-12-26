@@ -796,7 +796,6 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     let stopResult = false
     let closeReturnsClean = false
     let forceKillRejects = true
-    let quiesceRejects = false
     let holdSend!: (res: CodexhostSendResult) => void
 
     const mock = createMockCodexhostHost({
@@ -806,9 +805,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
       onForceTerminateSession: async () => {
         if (forceKillRejects) throw new Error('process refused to die')
       },
-      onQuiesce: async () => {
-        if (quiesceRejects) throw new Error('quiesce failed')
-      },
+      onQuiesce: async () => { throw new Error('the shared process must survive') },
     })
 
     const adapter = createDeepSeekNativeChatAdapter({
@@ -831,8 +828,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
 
     forceKillRejects = false
     closeReturnsClean = true
-    quiesceRejects = true
-    await expect(adapter.forceTerminate({ timeoutMs: 6_000 })).rejects.toThrow('quiesce failed')
+    await adapter.forceTerminate({ timeoutMs: 6_000 })
     holdSend({ sessionId: session.nativeSessionId, turnId: 't-1', outcome: 'cancelled', text: '' })
 
     let guardForceKillRejects = true

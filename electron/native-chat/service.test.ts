@@ -33,12 +33,14 @@ function fixture(config: FakeNativeChatAdapterConfig = {}) {
   // As a rule a fake turn has reached the site, unless a test says otherwise.
   const hasForwarded = vi.fn(() => true)
   const readOptions = vi.fn()
+  const resumedIds: (string | null)[] = []
   let lease: UiAccountLease | null = account
   const createRuntime: NativeChatRuntimeFactory = ({ providerId, conversationId }) => {
     const adapter = createFakeNativeChatAdapter({ ...config, providerId: providerId === 'dsh' ? 'deepseek' : providerId })
     // Separate fake processes otherwise all start their counter at session-1.
     const open = adapter.openOrResumeSession
     adapter.openOrResumeSession = async input => {
+      resumedIds.push(input.nativeSessionId ?? null)
       const opened = await open({ ...input, nativeSessionId: input.nativeSessionId ?? 'native-' + conversationId })
       return { ...opened, resumed: !!input.nativeSessionId }
     }
@@ -76,7 +78,7 @@ function fixture(config: FakeNativeChatAdapterConfig = {}) {
   }
   function send(id: string, request?: string) { return chat.sendMessage(input(id, request)) }
   return {
-    chat, store, operations, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, readOptions, unsubscribe, listAccountModels,
+    chat, store, operations, resumedIds, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, readOptions, unsubscribe, listAccountModels,
     renew() { lease = lease && { ...lease } },
     switchTo(next: UiAccountLease | null) { lease = next; return chat.accountSwitched() },
   }
@@ -472,5 +474,53 @@ describe('M1-27 native chat service', () => {
     await f.idle()
     expect(f.events.at(-1)).toMatchObject({ type: 'conversation-updated', conversation: { runState: 'idle', lastStopReason: null } })
     expect((await f.read(id)).messages.at(-1)).toMatchObject({ content: '还在回答', status: 'completed' })
+  })
+
+  it('opens a fresh session after the very first message was stopped before it left', async () => {
+    const f = fixture()
+    const id = await f.create()
+    f.hasForwarded.mockReturnValue(false)
+    const write = f.store.update
+    const stopping = vi.spyOn(f.store, 'update').mockImplementation(async (lease, change) => {
+      const result = await write(lease, change)
+      const saved = (await f.store.read(account)).conversations[0]
+      // The number of the session is on disk, the message is not yet on its way.
+      if (saved?.nativeSessionId && saved.activeTurnId) void f.chat.stopTurn({ conversationId: id })
+      return result
+    })
+    expect(await f.send(id)).toMatchObject({ ok: false, error: { code: 'TURN_NOT_RUNNING' } })
+    stopping.mockRestore()
+    await f.idle()
+    expect(f.operations[0].getCalls().sendMessage).toEqual([])
+    expect((await f.store.read(account)).conversations[0]).toMatchObject({ nativeSessionId: null, receipts: [], activeTurnId: null })
+    f.hasForwarded.mockReturnValue(true)
+    expect(await f.send(id, 'second')).toMatchObject({ ok: true })
+    expect(f.resumedIds).toEqual([null, null])
+  })
+
+  it('lets go at once when stopped while the key is still being looked up', async () => {
+    const f = fixture()
+    const id = await f.create()
+    f.hasForwarded.mockReturnValue(false)
+    f.beginTurn.mockImplementationOnce(() => new Promise(() => {}))
+    const sending = f.send(id)
+    await vi.waitFor(() => expect(f.beginTurn).toHaveBeenCalled())
+    take(await f.chat.stopTurn({ conversationId: id }))
+    expect(await sending).toMatchObject({ ok: false })
+    expect(await f.send(id)).toMatchObject({ ok: true })
+  })
+
+  it('takes the next message as soon as the answer is complete on screen', async () => {
+    const f = fixture({ defaultScript: { deltas: ['好'], completionText: '好' } })
+    const id = await f.create()
+    let next: Promise<unknown> | undefined
+    f.chat.subscribe(event => {
+      if (event.type === 'turn-completed' && !next) next = f.send(id, 'second')
+    })
+    expect(await f.send(id)).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(next).toBeDefined())
+    expect(await next).toMatchObject({ ok: true })
+    await f.idle()
+    expect((await f.read(id)).messages.filter(message => message.role === 'assistant')).toHaveLength(2)
   })
 })
