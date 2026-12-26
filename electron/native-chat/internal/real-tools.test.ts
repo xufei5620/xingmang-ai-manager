@@ -18,6 +18,8 @@ const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
+const windows = process.platform === 'win32'
+
 type Reply = { text?: string; command?: string; escalate?: boolean; patch?: string; call?: { name: string; arguments: object } }
 
 function frames(turn: number, reply: Reply): string[] {
@@ -197,6 +199,37 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     }
   })
 
+  // Teamwork has a Codex folder of its own, the others share that of the customer.
+  it.runIf(windows).each([
+    ['remote', 'Get-Content notes.txt'], ['remote', 'Get-ChildItem'], ['remote', 'git status'], ['remote', 'Set-Content made.txt hi'],
+    ['remote', 'node -e "fetch(\'http://127.0.0.1:{port}/left\')"'], ['automation', 'git status'], ['teamwork', 'Get-Content notes.txt'],
+  ] as const)('asks before any command on Windows, and runs none that was refused (%s: %s)', async (origin, command) => {
+    let calls = 0
+    const outside = http.createServer((_, response) => { calls++; response.end() })
+    await new Promise<void>(resolve => outside.listen(0, '127.0.0.1', resolve))
+    cleanups.push(() => { outside.close() })
+    const { port } = outside.address() as { port: number }
+    // What this app writes for customers on Windows.
+    const f = await start([{ command: command.replace('{port}', String(port)) }, { text: '好了' }], { origin, settings: '[windows]\nsandbox = "unelevated"\n' })
+    await f.send()
+    const { request } = await f.next('approval-opened')
+    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'deny' }))
+    await f.next('completed')
+    expect(f.requests[1]).toContain('rejected by user')
+    expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(false)
+    expect(calls).toBe(0)
+  })
+
+  it.runIf(windows)('runs a command on Windows once it was allowed, with a single question', async () => {
+    const f = await start([{ command: 'Get-Content notes.txt' }, { text: '好了' }], { origin: 'remote', settings: '[windows]\nsandbox = "unelevated"\n' })
+    await f.send()
+    const { request } = await f.next('approval-opened')
+    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'allow-once' }))
+    await f.next('completed')
+    expect(f.requests[1]).toMatch(/Output:\\n+one/)
+    expect(f.events.filter(event => event.type === 'approval-opened')).toHaveLength(1)
+  })
+
   const allow = 'prefix_rule(pattern=["touch"], decision="allow")\n'
 
   it.each(['~/.codex/rules', '.codex/rules'])('still asks for a command that the customer has let through for good in %s', async place => {
@@ -246,26 +279,32 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     expect(f.requests).toHaveLength(1)
   })
 
-  it('takes no further input for a command after it was allowed', async () => {
+  it.each([true, false])('takes no further input for a command after it was allowed (terminal: %s)', async tty => {
     const f = await start([
       { call: { name: 'exec_command', arguments: {
-        cmd: 'while read line; do eval "$line"; done', tty: true, yield_time_ms: 300, sandbox_permissions: 'require_escalated', justification: '要写文件',
+        cmd: windows ? 'Start-Sleep 4; while ($line = [Console]::In.ReadLine()) { Invoke-Expression $line }' : 'sleep 4; while read line; do eval "$line"; done',
+        tty, yield_time_ms: 300, sandbox_permissions: 'require_escalated', justification: '要写文件',
       } } },
       request => ({ call: { name: 'write_stdin', arguments: {
-        session_id: Number(/session ID (\d+)/i.exec(request)?.[1] ?? 0), chars: 'touch made.txt\n', yield_time_ms: 1000,
+        session_id: Number(/session ID (\d+)/i.exec(request)?.[1] ?? 0), chars: 'echo hi > made.txt\n', yield_time_ms: 6000,
       } } }),
       { text: '好了' },
     ])
     await f.send()
-    const { request } = await f.next('approval-opened')
-    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'allow-once' }))
-    const input = await f.next('approval-opened', 1)
-    // Whoever is asked cannot know which command this would reach.
-    expect(input.request.approval.complete).toBe(false)
-    const answer = { lease, conversationId: f.conversationId, requestId: input.request.requestId }
-    expect(await f.entrance.respondApproval({ ...answer, decision: 'allow-once' })).toMatchObject({ ok: false })
-    take(await f.entrance.respondApproval({ ...answer, decision: 'deny' }))
+    if (!tty) {
+      const { request } = await f.next('approval-opened')
+      take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'allow-once' }))
+    }
+    f.entrance.subscribe(event => {
+      if (event.type !== 'approval-opened') return
+      const answer = { lease, conversationId: f.conversationId, requestId: event.request.requestId }
+      void f.entrance.respondApproval({ ...answer, decision: 'allow-once' }).then(allowed => {
+        expect(allowed.ok).toBe(false)
+        return f.entrance.respondApproval({ ...answer, decision: 'deny' })
+      })
+    })
     expect(await f.next('completed')).toMatchObject({ answer: '好了', toolClosed: true })
+    expect(f.requests[2]).toMatch(tty ? /Unknown process id/ : /stdin is closed|rejected by user/)
     expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(false)
   })
 
