@@ -1,0 +1,223 @@
+// 在专门的测试机上拿真助手操作一个记事本：点得准不准、字填得对不对、停不停得住。它会真的动那台机器的鼠标键盘。
+//
+// 只操作它自己开的那个记事本；开之前要是已经有记事本开着，就不试。要什么样的机器、看什么，见 docs/1.0/20-desktop-control.md 第 11 节。
+//
+//   npx tsc -p tsconfig.electron.json
+//   node native/xm-cu-agent/trial.cjs <xm-cu-agent.exe> --this-is-a-test-machine [--save-picture <图.png>]
+'use strict'
+
+const { spawn, spawnSync } = require('node:child_process')
+const { randomBytes } = require('node:crypto')
+const { mkdtempSync, writeFileSync } = require('node:fs')
+const { rm } = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const path = require('node:path')
+
+function pause(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+async function until(read, ms, what) {
+  for (const began = Date.now(); Date.now() - began < ms; await pause(100)) {
+    const found = await read()
+    if (found) return found
+  }
+  throw new Error(`等了 ${ms / 1000} 秒：${what}`)
+}
+
+function check(condition, message) {
+  if (!condition) throw new Error(message)
+}
+
+/**
+ * 一样样试过去，一样不对接着试下一样，给回有没有全对。
+ * `ask` 请旁边的人动一下手，没有人就给 `false`，那几样记成没试。
+ */
+async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openNotepad, closeNotepad, savePicture, ask, say }) {
+  const marker = `xm-trial-${randomBytes(4).toString('hex')}`
+  const seen = { inputs: [], losses: [] }
+  const children = []
+  let failed = 0
+  let own = null
+
+  async function step(name, run) {
+    try {
+      const note = await run()
+      say(`[${note === false ? '没试' : '好'}] ${name}${typeof note === 'string' ? `：${note}` : ''}`)
+      return true
+    } catch (error) {
+      failed += 1
+      say(`[不对] ${name}：${error.code ?? error.message}`)
+      return false
+    }
+  }
+  function start(mode) {
+    return startAgentProcess({
+      launch() {
+        const child = launch(mode)
+        children.push(child)
+        return child
+      },
+      hostProcessId: process.pid, onCustomerInput: (escape) => seen.inputs.push(escape), onGone: (loss) => seen.losses.push(loss),
+    })
+  }
+  const isNotepad = (window) => /\\notepad\.exe$/i.test(window.executablePath)
+  const list = async (agent) => (await agent.request({ op: 'list_windows', params: {} })).windows.filter(isNotepad)
+
+  async function findOwn() {
+    const agent = await start('look')
+    try {
+      const others = await list(agent)
+      check(others.length === 0, '已经有记事本开着，先自己存好关掉，这里不碰别人的')
+      openNotepad(marker)
+      own = await until(async () => (await list(agent)).find(({ title }) => title.includes(marker)), 15_000, '没有等到自己开的那个记事本')
+      say(`记事本：${own.executablePath}，签名 ${own.signatureTrusted ? own.signer : '没有，认校验值'}，管理员权限 ${own.elevated === null ? '读不出来' : own.elevated ? '有' : '没有'}`)
+      const identity = buildProgramIdentity({ platform: 'win32', ...own })
+      check(identity, '认不出是哪个软件')
+      const { program, signer, digest } = identity
+      const target = { windowId: own.windowId, processId: own.processId, processStartedAt: own.processStartedAt, program, signer, digest }
+      const { webPage } = await agent.request({ op: 'check_window', target, params: {} })
+      check(webPage === false, `里面有没有网页：${webPage === null ? '看不清' : '有'}`)
+      const refused = await agent.request({ op: 'begin', target, params: { pauseOnInput: true } }).then(() => null, (error) => error.code)
+      check(refused === 'bad_request', '只能看的助手居然能开始')
+      return target
+    } finally {
+      await agent.close()
+    }
+  }
+
+  async function operate(target) {
+    const agent = await start('operate')
+    const request = (op, params) => agent.request({ op, target, params })
+    const observe = (at = null) => request('observe', { at })
+    const tree = () => request('inspect_tree', { maxNodes: 800, maxDepth: 40 })
+    async function find(roles) {
+      const { snapshotId, nodes } = await tree()
+      const control = nodes.find(({ role, enabled }) => roles.includes(role) && enabled)
+      check(control, `没有读到${roles.join('、')}`)
+      return { control, at: { snapshotId, ref: control.ref }, expect: { role: control.role, name: control.name } }
+    }
+
+    await step('开始，窗口到了最前面', async () => {
+      await request('begin', { pauseOnInput: true })
+      await until(async () => (await observe()).foreground?.windowId === target.windowId, 20_000, '没到最前面。请点一下那个记事本')
+    })
+    await step('一次写进两行，前面的字还在', async () => {
+      const { at, expect } = await find(['document'])
+      await request('type_text', { at, text: '\n第二行，*试*\n第三行 😀', replace: false, expect, confirmed: null })
+      const { control } = await find(['document'])
+      for (const part of [marker, '第二行，*试*', '第三行 😀']) check(control.value?.includes(part), `读回来少了“${part}”：${control.value}`)
+    })
+    await step('照图里的位置点', async () => {
+      const { control: { bounds } } = await find(['document'])
+      const picture = await request('capture_region', { maxEdge: 1600 })
+      savePicture?.(Buffer.from(picture.data, 'base64'))
+      const { window } = await observe()
+      const scale = picture.width / window.bounds.width
+      const at = {
+        snapshotId: picture.snapshotId,
+        x: Math.round((bounds.x + bounds.width / 2 - window.bounds.x) * scale), y: Math.round((bounds.y + bounds.height / 2 - window.bounds.y) * scale),
+      }
+      const { control } = await observe(at)
+      check(control?.role === 'document', `图里那个位置读到的是 ${control?.role ?? '没有东西'}`)
+      await request('click', { at, count: 1, expect: { role: control.role, name: control.name }, confirmed: null })
+      return `图 ${picture.width}×${picture.height}，窗口 ${window.bounds.width}×${window.bounds.height}`
+    })
+    await step('全选，再换成别的字', async () => {
+      await tree()
+      const { focused } = await observe()
+      await request('hotkey', { keys: 'ctrl+a', expect: focused && { role: focused.role, name: focused.name }, confirmed: null })
+      const { at, expect } = await find(['document'])
+      await request('type_text', { at, text: `${marker} 换过了`, replace: true, expect, confirmed: null })
+      const { control } = await find(['document'])
+      check(control.value?.trim() === `${marker} 换过了`, `读回来是：${control.value}`)
+    })
+    await step('一个字一个字敲到一半叫停', async () => {
+      await tree()
+      const { focused } = await observe()
+      await request('hotkey', { keys: 'ctrl+f', expect: focused && { role: focused.role, name: focused.name }, confirmed: null })
+      const { at, expect } = await until(() => find(['edit']).catch(() => null), 5_000, '没有读到查找的框')
+      const typing = request('type_text', { at, text: Array.from({ length: 480 }, (_, index) => String(index).padStart(4, '0')).join(''), replace: true, expect, confirmed: null }).then(() => 'done', (error) => error.code)
+      await pause(400)
+      const began = Date.now()
+      await agent.abort()
+      const took = Date.now() - began
+      check(await typing === 'aborted', '没有停在半路')
+      await pause(100)
+      const right = (await find(['edit'])).control.value
+      await pause(500)
+      const later = (await find(['edit'])).control.value
+      check(right && right === later, `停了以后还在变：${right} → ${later}`)
+      check(took < 100, `停下来花了 ${took} 毫秒`)
+      return `停下来花了 ${took} 毫秒，最后写到 ${right.slice(-8)}`
+    })
+    await step('客户动了鼠标就停', async () => {
+      seen.inputs.length = 0
+      if (!await ask('现在动一下鼠标')) return false
+      await until(() => seen.inputs.includes(false), 30_000, '没有发现有人动了鼠标')
+      const { at, expect } = await find(['edit', 'document'])
+      const code = await request('type_text', { at, text: '不该写进去', replace: false, expect, confirmed: null }).then(() => 'done', (error) => error.code)
+      check(code === 'customer_input', `还接着做：${code}`)
+      await observe()
+    })
+    await step('按 Esc 就再也不动', async () => {
+      if (!await ask('现在按一下 Esc')) return false
+      await until(() => seen.inputs.includes(true), 30_000, '没有发现按了 Esc')
+      const code = await observe().then(() => 'done', (error) => error.code)
+      check(code === 'aborted' || code === 'agent_gone', `还接着做：${code}`)
+    })
+    await agent.close()
+  }
+
+  let target = null
+  await step('只看：认出自己开的记事本，里面没有网页', async () => { target = await findOwn() })
+  if (target) await operate(target)
+  await step('管道一断，助手自己就退', async () => {
+    const agent = await start('operate')
+    const child = children.at(-1)
+    child.stdin.end()
+    await until(() => child.exitCode !== null || child.signalCode !== null, 2_000, '它还在')
+    await agent.close()
+  })
+  if (own) closeNotepad(own.processId)
+  say(failed === 0 ? '都对。' : `${failed} 样不对。`)
+  return failed === 0
+}
+
+module.exports = { runTrial }
+
+async function main([program, permission, pictureOption, pictureFile]) {
+  if (process.platform !== 'win32' || !program || permission !== '--this-is-a-test-machine') {
+    console.error('这会真的动鼠标键盘，只在专门的测试机上跑。写法见文件开头。')
+    process.exitCode = 2
+    return
+  }
+  const compiled = path.join(__dirname, '..', '..', 'dist-electron', 'desktop-control')
+  const { startAgentProcess } = require(path.join(compiled, 'agent-process.js'))
+  const { buildProgramIdentity } = require(path.join(compiled, 'program-identity.js'))
+  const folder = mkdtempSync(path.join(tmpdir(), 'xm-cu-trial-'))
+  try {
+    const passed = await runTrial({
+      startAgentProcess, buildProgramIdentity,
+      launch: (mode) => spawn(path.resolve(program), mode === 'operate' ? ['--operate'] : [], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, cwd: path.dirname(path.resolve(program)) }),
+      openNotepad(marker) {
+        const file = path.join(folder, `${marker}.txt`)
+        writeFileSync(file, marker)
+        spawn(path.join(process.env.SystemRoot, 'System32', 'notepad.exe'), [file], { stdio: 'ignore', detached: true }).unref()
+      },
+      // 只关自己开的那一个：开始之前核过没有别的记事本。
+      closeNotepad: (processId) => spawnSync(path.join(process.env.SystemRoot, 'System32', 'taskkill.exe'), ['/PID', String(processId), '/F'], { stdio: 'ignore' }),
+      savePicture: pictureOption === '--save-picture' && pictureFile ? (picture) => writeFileSync(pictureFile, picture) : undefined,
+      async ask(what) {
+        console.log(`>>> ${what}，30 秒以内`)
+        return true
+      },
+      say: console.log,
+    })
+    process.exitCode = passed ? 0 : 1
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+}
+
+if (require.main === module) void main(process.argv.slice(2))

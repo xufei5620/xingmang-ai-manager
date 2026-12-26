@@ -2,7 +2,9 @@
 
 客户允许以后，对话里的 Claude、Codex 能看指定软件的窗口、点按钮、填字。这是全软件最危险的一块，规矩只有一条：**拿不准就不动，停下来找客户**。总的约定在 06 号文档第 3 节，这里写怎么落地。
 
-接口在 `xingmang/core/desktop-control-contract.ts`，主进程这一半在 `electron/desktop-control/`。会看屏幕、动鼠标键盘的助手还没有，用例里用一个讲同样话的假助手（`fake-agent.test-support.cjs`）。
+接口在 `xingmang/core/desktop-control-contract.ts`，主进程这一半在 `electron/desktop-control/`，会看屏幕、动鼠标键盘的助手在 `native/xm-cu-agent/`。助手**编得出来，还没有在真机上跑过**；用例接的是讲同样话的假助手（`fake-agent.test-support.cjs`），和拿助手同一套代码编出来、窗口和鼠标都是假的那一个（第 10 节）。
+
+**这一版只做 Windows。** Mac 只留了协议和名单，助手没有写；Mac 上设置里整栏不出现、对话里也没有入口（契约里的 `offered` 是 `false`）。
 
 ## 1. 有哪几块，谁起谁
 
@@ -16,7 +18,7 @@
 | --- | --- | --- |
 | 工具入口：只在本机 127.0.0.1 上听，随机端口，一次性口令 | 起 Claude、Codex 的命令行工具时，一个进程一份 | 那个进程结束。命令行工具要跨好几轮接着用，所以口令跟着进程；客户从主窗口发出一条消息才开门，这一轮一结束就关门，关着时什么都叫不动 |
 | 操控会话：全机同一时刻只有一个，第二条对话来了告诉 AI“正在用” | AI 请求操作一个软件 | 做完、停了、出错 |
-| 助手：单独的程序，标准输入输出说话，没有端口，不写文件 | 列软件时临时起一个，看完就结束；客户答应以后再起一个，不经过 shell，环境变量收紧 | 会话一结束就退；主进程没了、管道断了、15 分钟没事做，它自己退；4 秒没有心跳，主进程结束它 |
+| 助手：单独的程序，标准输入输出说话，没有端口，不写文件 | 列软件时临时起一个，**只能看**，看完就结束；客户答应以后才带着 `--operate` 另起一个能动手的，一个只管一个窗口。不经过 shell，环境变量收紧 | 会话一结束就退；主进程没了、管道断了、15 分钟没事做，它自己退；4 秒没有心跳，主进程结束它 |
 | 操作条：单独的窗口，抢不到焦点，截图里没有它，页面里没有脚本，预加载脚本只收一个消息口 | 会话开始 | 会话结束 |
 
 工具不写进客户的 Claude、Codex 全局配置，只在这一轮启动参数里带上。**拦截都在主进程和助手里做，不指望 AI 听话。**
@@ -40,7 +42,7 @@
 | `scroll` | 方向、1 到 10 格 | 好了 | 5 秒 |
 | `abort` | 无 | 好了 | 0.1 秒，不回就强行结束 |
 
-助手主动说的只有两样：每秒一次心跳；客户自己动了鼠标键盘（带上是不是 Esc），还在动就每 0.2 秒再报一次。没做成的原因是固定的二十几种（`agentFailureCodes`）：`blocked_*` 停下来告诉客户，其余的（窗口变了、被盖住、控件换了）让 AI 重新看一眼，连着 3 次不成就停。
+助手主动说的只有两样：每秒一次心跳；客户自己动了鼠标键盘（带上是不是 Esc），还在动就每 0.2 秒再报一次。没做成的原因是固定的二十几种（`agentFailureCodes`）：`blocked_*` 停下来告诉客户，`limit_reached`（助手自己数到了 200 步、30 分钟）停下来问客户，其余的（窗口变了、被盖住、控件换了）让 AI 重新看一眼，连着 3 次不成就停。填到一半没填成的字，后面问“提交”时照样写给客户看。
 
 ## 3. 每一步动之前核什么
 
@@ -50,7 +52,7 @@
 
 **主进程**每个动作前先 `observe`，按顺序核（`target-check.ts`）：没锁屏、没有管理员确认框 → 还是同一个窗口、同一个进程、同一次启动 → 软件不在禁止名单 → 标题和弹窗标题 → 没有管理员权限 → 签名没变 → **没有网址** → 没有密码框 → 不是选文件的窗口 → 在最前面 → 要点的位置上面就是它（操作条盖着也不点）。再认要点的是什么按钮（第 5 节）。弹出来的小窗口跟主窗口一样核：谁的、标题、管理员权限、密码框、网址都连它一起算。读不出来的一律当成有问题。**只看不动也要过同样的关**，过不了就不读、不截。
 
-**助手**收到以后自己从头再核一遍同样的东西，外加：控件的名字和种类跟主进程看到的一样、画面编号是最近那一次的、坐标在窗口里、需要客户点头的动作带了点头。核完到动手之间只隔一次系统调用；动完再看一眼，变了就报。AI 看完以后冒出来一个小窗口的，那一下不点，先让它重新看。名单和词表只留 TypeScript 那一份，助手用的由脚本生成，不一致就让用例红。
+**助手**收到以后自己从头再核一遍同样的东西，外加：控件的名字和种类跟主进程看到的一样、画面编号是最近那一次的、坐标在窗口里、需要客户点头的动作带了点头。核完到动手之间只隔一次系统调用；动完再看一眼，变了就报。AI 看完以后冒出来一个小窗口的，那一下不点，先让它重新看。名单和词表只留 TypeScript 那一份，助手用的 `native/xm-cu-agent/rules/` 由用例生成：改了规则跑 `vitest run electron/desktop-control/agent-rules.test.ts -u`，再跑助手的用例。没重新生成，两边的用例都会红。
 
 窗口不在最前面时不硬抢，请客户点一下那个软件。
 
@@ -128,19 +130,78 @@
 - Codex：用 `-c` 加 `mcp_servers.xingmang-desktop` 的地址、口令走环境变量、单个工具最多等 900 秒、每个工具不再另问；关掉联网搜索。
 - 对话里显示“看了一眼窗口”“点了‘保存’”，不显示工具的英文名。
 
+主进程里已经接好的：`create-desktop-control.ts` 把上面几块接到 Electron 上，`service.ts` 管开关、设置和状态，`chat-access.ts` 给每个命令行工具进程一份口令。对话服务拿 `openChatAccess({ conversationId, providerName })`，进程退了就关。
+
+界面要的几行登记还没有加，等对话服务接通、真机试过再加：
+
+- `electron/ui-bridge/domains/registry.ts`：`export { desktopControlDomain as desktopControl } from './desktop-control'`
+- `electron/bootstrap/ui-domains/registry.ts`：`export { createDesktopControlRuntime as desktopControl } from './desktop-control'`
+- `electron/ui-bridge/preload.ts` 的 `uiDomainMethods`：`desktopControl: ['getSettings', 'enable', 'disable', 'cancelDownload', 'restartNormally', 'openPermission', 'setPauseOnInput', 'getActivity', 'answerRequest', 'showDesktop', 'continueOperation', 'stopOperation'],`
+- 界面那边引一次 `xingmang/panels/host/desktop-control/domains.ts`，跟存储那一项一样；`ComposerMenus.tsx` 的 `openFeatures` 只在 `offered` 是真的时候才放进 `desktop-control`。
+
 ## 10. 助手怎么写，怎么到客户电脑
 
-**Windows**：新写一个 Rust 程序，放 `native/xm-cu-agent/`，只用系统接口（读控件、截窗口、点和填）和一个 JSON 库；不用 PowerShell，不联网，核签名时也不许上网查。CI 在 Windows 上按锁定的依赖编译、跑它自己的用例，再查导入表：只许出现列好的系统库，多一个就红。本机试编过一个空程序，不带联网的库是做得到的。按 06 第 3.2 节走：不进安装包，客户打开时下载，先验签名清单，再核大小和校验值。
+**Windows**：Rust 程序 `native/xm-cu-agent/`，只用系统接口和一个 JSON 库；不用 PowerShell，不联网，核签名时也不许上网查。分两层：
 
-助手自己的用例至少要有：带换行的字写不进去时一个字都不写、更不敲回车；验不过的签名报“没验过”并给校验值；弹出来的小窗口里的密码框和管理员权限算进去；主进程没了自己退（`agent-process.test.ts` 里那几条换成真助手再跑一遍）。
+| 哪一层 | 里面是什么 |
+| --- | --- |
+| `src/` | 收话、核目标、问没问过、数步数、停手。一处 `unsafe` 都没有（编译时就禁止），不碰系统，用例全在这里 |
+| `src/win/` | 真的去问系统、真的动手的几个接口，里面不做判断。每处 `unsafe` 旁边写着为什么安全，没写就编不过。能动鼠标键盘的只有 `hands.rs` 一个文件，不带 `--operate` 就不会建它 |
 
-**Mac**：从 `vendor/orca/native/computer-use-macos` 改：改成标准输入输出，去掉端口文件、打开软件、粘贴、拖动和它自己的权限窗口；启动时核对起它的是不是星芒，不然别的程序能借用客户给的权限；名单换成我们的。跟主包用同一个身份从里到外签，打包由 Nova 的 27 号改。产物是一个 `.app`，Bundle ID `com.xingmang.ai.manager.computer-use`，两种芯片合在一起；装好以后在 `星芒AI管理工具.app/Contents/Resources/computer-use/` 下面，主进程只从这个位置起它。它要求系统 13.4，主包是 13.0，低的显示用不了。
+几条要记住的：
+
+- 停的办法有五个，哪个先到算哪个：主进程发 `abort`、管道断了、主进程没了、客户按 Esc、到了 200 步或 30 分钟。核最后一眼和动手在同一把锁里，锁外面叫停，下一下就过不去；没送完的按键会补上松开。到了步数和时间，主进程问过客户再发一次 `begin`，助手才重新数。
+- 看不了客户的鼠标键盘就不开始，因为那样停不下来。只看有没有动、是不是 Esc，按的什么键不存也不报。
+- 截图是叫那个窗口自己画，不截屏幕，盖在上面的别的窗口拍不进来；画出来一片空白的当没拍到。图只在内存里。
+- 系统自带的那些小工具有的签名不在文件里、在系统的目录里，助手不去查，当没签名、认校验值。
+- 见到网页不分是哪一页都停，跟主进程一样；以后放开网页时两边一起改。
+
+怎么编、怎么跑用例（Rust 1.93.0，MSVC；产物放仓库外面）：
+
+```bash
+cd native/xm-cu-agent
+export CARGO_TARGET_DIR=<仓库外面的一个文件夹>
+cargo test --locked --lib --features fake          # 助手自己的用例
+cargo build --locked --example dry --features fake  # 窗口和鼠标都是假的那一个
+cargo build --locked --release                      # 真的，只编译，别在自己的电脑上运行
+node verify-imports.cjs $CARGO_TARGET_DIR/release/xm-cu-agent.exe
+```
+
+`verify-imports.cjs` 只读编好的文件：系统库多一个就红，用了起程序、读剪贴板、改注册表这些函数就红，保护没开也红。主进程拿 `dry` 走完整个流程：`XINGMANG_CU_AGENT_DRY=<dry.exe> npx vitest run electron/desktop-control/agent-program.test.ts`，没给这个变量就跳过。
+
+**Mac**（这一版不做，先记着怎么做）：从 `vendor/orca/native/computer-use-macos` 改：改成标准输入输出，去掉端口文件、打开软件、粘贴、拖动和它自己的权限窗口；启动时核对起它的是不是星芒，不然别的程序能借用客户给的权限；名单换成我们的。跟主包用同一个身份从里到外签，打包由 Nova 的 27 号改。产物是一个 `.app`，Bundle ID `com.xingmang.ai.manager.computer-use`，两种芯片合在一起；装好以后在 `星芒AI管理工具.app/Contents/Resources/computer-use/` 下面，主进程只从这个位置起它。它要求系统 13.4，主包是 13.0，低的显示用不了。
 
 **Linux** 不做，设置页写“Linux 上暂时用不了电脑操控”。
 
-## 11. 这一版做到哪，要定什么
+### 打包和签名还差什么
 
-先后：① 不看屏幕、不动鼠标键盘的那一半，配假助手；② Windows 助手的看、点、填、按键；③ 对话服务接上，先 Claude 后 Codex；④ 签名清单和下载；⑤ Mac。时间不够从后面砍，前面的规矩不砍。没在真机上试过的不开入口。
+都要改大家共用的文件，由打包那边做：
+
+1. **CI**：Windows 作业装 Rust 1.93.0，跑上面那几条，再带着 `XINGMANG_CU_AGENT_DRY` 跑一遍 `agent-program.test.ts`，带着 `XINGMANG_CU_AGENT` 跑 `node --test native/xm-cu-agent/verify-imports.test.cjs`。要下载依赖，一律 `--locked`。
+2. **发布产物**：正式的那个 `xm-cu-agent.exe` 只由 CI 编，约 0.7 MB，不进安装包，不进 git。CI 产出文件、大小、SHA-256 和签过名的清单；清单按 06 第 3.2 节用发布的那把私钥签，私钥不进作业日志。
+3. **代码签名**：有证书就给它签上，跟主程序同一张；没有就先送杀毒软件报白，写明它会模拟鼠标键盘、只由星芒起、不联网。
+4. **下载和验**：`component.ts` 现在只有“还没有放出来”这一种。要补下载、验清单、核大小和校验值、放进软件自己的目录、每次起之前再核一次文件；不对就删掉重下，不能带病起。
+5. **`electron-builder` 和工作流**：安装包里不带它；`extraResources`、`files` 不要顺手把 `native/` 收进去。
+6. **Mac**：这一版没有产物。
+
+## 11. 真机怎么试
+
+助手会真的动鼠标键盘，所以**只在专门的测试机上试，不在有人在用的电脑上试**。
+
+要什么样的机器：能看到桌面的 Windows 10 或 11；**用普通账号登录**，有管理员权限的它会拒绝操作，这是对的；桌面要一直连着，远程桌面一断开就等于锁屏；一开始没有记事本开着。
+
+1. 拿 CI 编好的 `xm-cu-agent.exe`，或者在那台机器上按第 10 节编，先跑 `verify-imports.cjs`。
+2. `npm ci`，`npx tsc -p tsconfig.electron.json`。
+3. `node native/xm-cu-agent/trial.cjs <xm-cu-agent.exe> --this-is-a-test-machine --save-picture <图.png>`。它自己开一个记事本，只碰这一个，已经有记事本开着就不试；依次试认软件、写两行、照图点、全选换字、敲到一半叫停、客户动鼠标、按 Esc、断管道，最后关掉自己开的那个。中间会打印“现在动一下鼠标”“现在按一下 Esc”，30 秒内要有人（或者操作那台机器的 AI）照做。
+4. 看它打印的结果，有一样“不对”就把整段发回来。再看存下来的那张图：只有记事本、没有别的窗口，字看得清。
+5. 屏幕缩放改成 150% 再跑一遍；有第二个显示器的，把主显示器换到另一边再跑一遍。左右键对调的再跑一遍。
+6. 跑的时候杀毒软件有没有拦、有没有提示，记下来。跑完看任务管理器里没有剩下的 `xm-cu-agent.exe`。
+
+记事本以外的（进销存、Excel、微信、老的没跟着缩放的软件）等上面全对了再试，每一个都用新建的空文件或测试账号，不碰真的数据。
+
+## 12. 这一版做到哪，要定什么
+
+先后：① 不看屏幕、不动鼠标键盘的那一半，做完了；② Windows 助手，写完、能编译、没上过真机；③ 真机按第 11 节试；④ 对话服务接上，先 Claude 后 Codex；⑤ 签名清单和下载；⑥ Mac，不在这一版。前面的规矩不砍。没在真机上试过的不开入口。
 
 不做：网页（网址读得准不准要真机核过才放开）、拖动、右键、同时两个软件、应用商店那种外壳窗口、恢复中断的操作。DeepSeek 能不能用等它的对话服务接了工具再说。
 

@@ -209,23 +209,30 @@ fn parse_world(text: &str) -> World {
 
 pub struct FakeDesktop(pub Shared);
 
+impl FakeDesktop {
+    fn read_again(&mut self) {
+        let Some((path, before)) = &mut self.0.source else { return };
+        let text = read_text(path);
+        if text == *before {
+            return;
+        }
+        let fresh = parse_world(&text);
+        *before = text;
+        let mut world = self.0.world.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *world = World { journal: std::mem::take(&mut world.journal), ..fresh };
+    }
+}
+
 impl Desktop for FakeDesktop {
     type Node = u32;
 
     fn windows(&mut self) -> Vec<Window> {
+        self.read_again();
         self.0.enter("windows").windows.clone()
     }
 
     fn window(&mut self, id: &str) -> Option<Window> {
-        if let Some((path, before)) = &mut self.0.source {
-            let text = read_text(path);
-            if text != *before {
-                let fresh = parse_world(&text);
-                *before = text;
-                let mut world = self.0.world.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                *world = World { journal: std::mem::take(&mut world.journal), ..fresh };
-            }
-        }
+        self.read_again();
         let world = self.0.enter("window");
         world.windows.iter().chain(&world.popup).find(|window| window.window_id == id).cloned()
     }

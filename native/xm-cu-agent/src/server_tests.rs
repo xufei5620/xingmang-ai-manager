@@ -238,6 +238,14 @@ fn stops_first_and_tells_then_when_the_customer_moves() {
 }
 
 #[test]
+fn is_shut_before_the_escape_key_is_let_go_on() {
+    let gate = Arc::new(Gate::new(None, Box::new(|| 0)));
+    // Nobody is there to tell the main program yet. It does not wait for that.
+    Watcher::new(gate.clone()).escape();
+    assert!(gate.is_shut());
+}
+
+#[test]
 fn stops_for_good_at_escape() {
     let line = start();
     let at = line.begin();

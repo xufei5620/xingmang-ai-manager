@@ -1,18 +1,20 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { AgentError, startAgentProcess, type AgentLoss, type AgentMode, type AgentProcess } from './agent-process'
 import { inventoryWindow } from './fixtures.test-support'
+import { buildProgramIdentity } from './program-identity'
 import type { DesktopToolReply } from './operator'
 import type { AgentTarget } from './protocol'
 import { createSession, findAppId, openApp, snapshotOf, until, type Session } from './session.test-support'
 
 /**
  * 拿编好的助手程序走一遍：收话、核目标、停手都是真的那套代码，鼠标键盘和窗口是它自己编出来的，记在一个文件里。
- * 先编（见 docs/1.0/20 第 9 节），再用 XINGMANG_CU_AGENT_DRY 告诉这里它在哪；没说就跳过。
+ * 先编（见 docs/1.0/20 第 10 节），再用 XINGMANG_CU_AGENT_DRY 告诉这里它在哪；没说就跳过。
  */
 const program = process.env.XINGMANG_CU_AGENT_DRY ?? ''
 
@@ -214,6 +216,36 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     expect(codeOf(await agents[0].request(begin).catch((error: unknown) => error))).toBe('bad_request')
     await expect(agents[1].request(begin)).resolves.toBeDefined()
     await Promise.all(agents.map((agent) => agent.close()))
+    await allGone()
+  })
+
+  it('runs the script for the test machine from the first line to the last', async () => {
+    // The real one is only ever run on a machine that is there for it. Here its notepad and its mouse are made up.
+    const { runTrial } = createRequire(__filename)('../../native/xm-cu-agent/trial.cjs') as { runTrial(parts: Record<string, unknown>): Promise<boolean> }
+    const desk = createDesk({ windows: [], controls: [] })
+    const said: string[] = []
+    const closed: number[] = []
+    const passed = await runTrial({
+      startAgentProcess, buildProgramIdentity,
+      launch: (mode: AgentMode) => launch(desk, mode),
+      openNotepad: (marker: string) => desk.change({
+        foreground: null,
+        windows: [inventoryWindow({ executablePath: 'C:\\Windows\\System32\\notepad.exe', windowClass: 'Notepad', title: `${marker}.txt - 记事本`, productName: '记事本', description: '记事本' })],
+        controls: [
+          { id: 1, role: 'container', name: '记事本', bounds: area(100, 80, 1200, 800) },
+          { id: 2, parent: 1, role: 'document', name: '文本编辑器', value: marker, takesLines: true, bounds: area(100, 120, 1200, 700) },
+          { id: 3, parent: 1, role: 'edit', name: '查找', value: '', bounds: area(900, 90, 200) },
+        ],
+      }),
+      closeNotepad: (processId: number) => closed.push(processId),
+      ask: async () => false,
+      say: (line: string) => said.push(line),
+    })
+    expect(said.filter((line) => line.startsWith('[不对]'))).toEqual([])
+    expect(passed).toBe(true)
+    expect(said.filter((line) => line.startsWith('[好]'))).toHaveLength(7)
+    expect(said.filter((line) => line.startsWith('[没试]'))).toHaveLength(2)
+    expect(closed).toEqual([4200])
     await allGone()
   })
 

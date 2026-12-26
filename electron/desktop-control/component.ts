@@ -1,6 +1,6 @@
 /**
  * 会看屏幕、动鼠标键盘的那个单独的程序（助手）在不在、怎么下载。Windows 上客户打开时才下载，
- * Mac 上随包带着。这里只有接口：程序本身和下载要等规则核过再写（docs/1.0/20 第 10 节）。
+ * Mac 上随包带着。程序在 native/xm-cu-agent；签名清单和下载还没有写，这里先只有接口（docs/1.0/20 第 10 节）。
  */
 
 export type DesktopComponentStatus =

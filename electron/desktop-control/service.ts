@@ -268,7 +268,7 @@ export function createDesktopControlHost(parts: DesktopControlHostParts): Deskto
       cancelDownload()
       return serve(async () => undefined)
     },
-    // 降下权限重新打开自己，要单独做、单独审，先请客户自己重开（docs/1.0/20 第 11 节）。
+    // 降下权限重新打开自己，要单独做、单独审，先请客户自己重开（docs/1.0/20 第 12 节）。
     restartNormally: async () => uiErr('DESKTOP_ACTION_FAILED', customerCopy.restartFailed),
     async openPermission({ permission }) {
       if (parts.platform !== 'darwin') return uiErr('DESKTOP_CONTROL_UNSUPPORTED', customerCopy.otherSystem)

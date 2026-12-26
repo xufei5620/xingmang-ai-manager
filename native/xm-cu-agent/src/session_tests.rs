@@ -457,6 +457,16 @@ fn throws_a_picture_away_when_something_private_came_up_meanwhile() {
         }
     });
     assert_eq!(bench.run("inspect_tree", true, json!({ "maxNodes": 800, "maxDepth": 40 })), Err(Failure::BlockedPassword));
+    // A harmless one as well: what was read or drawn is of the time before it.
+    for (what, op, params) in [("capture", "capture_region", json!({ "maxEdge": 1600 })), ("children", "inspect_tree", json!({ "maxNodes": 800, "maxDepth": 40 }))] {
+        let mut bench = Bench::begun(world());
+        bench.shared.before(move |asked, world| {
+            if asked == what {
+                world.popup = Some(popup(world))
+            }
+        });
+        assert_eq!(bench.run(op, true, params), Err(Failure::SnapshotStale), "{op}");
+    }
     let mut bench = Bench::begun(world());
     bench.change(|world| world.picture_bytes = 4 * 1024 * 1024);
     assert_eq!(bench.run("capture_region", true, json!({ "maxEdge": 1600 })), Err(Failure::CaptureFailed));
@@ -510,6 +520,29 @@ fn clicks_into_a_box_that_does_not_take_the_focus_otherwise_and_gives_up_when_th
     assert_eq!(bench.fill("edit", "数量", "12", true), Err(Failure::InputRejected));
     // One click into it, and not a single letter.
     assert_eq!(bench.journal(), ["click 数量"]);
+}
+
+#[test]
+fn types_nothing_when_the_cursor_ends_up_in_a_password_or_not_in_the_table() {
+    let mut bench = Bench::begun(world());
+    let at = bench.find("数量");
+    bench.shared.before(|what, world| {
+        if what == "focus" {
+            world.control(3).role = Role::Password
+        }
+    });
+    assert_eq!(bench.run("type_text", true, json!({ "at": at, "text": "12", "replace": true, "expect": { "role": "edit", "name": "数量" }, "confirmed": null })), Err(Failure::InputRejected));
+    assert!(bench.journal().iter().all(|line| line.starts_with("click")), "{:?}", bench.journal());
+
+    // A cell that does not get selected: the cursor stays in the box it was in.
+    let mut bench = Bench::begun(world());
+    bench.change(|world| {
+        world.control(7).refuses_focus = true;
+        world.focused = Some(3);
+    });
+    assert_eq!(bench.fill("cell", "单价", "9.9", true), Err(Failure::InputRejected));
+    assert_eq!(bench.journal(), ["click 单价"]);
+    assert_eq!(bench.value(3).as_deref(), Some("1"));
 }
 
 #[test]
