@@ -1,5 +1,37 @@
 import assert from 'node:assert/strict'
 
+/** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。 */
+function installFakeHost() {
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
+  const accountListeners = new Set()
+  /** 没写的方法一律回“不支持”。 */
+  const service = (known) => new Proxy(known, {
+    get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入', retryable: false } })),
+  })
+  const sessionOf = (userId, sessionRevision) => ({
+    authenticated: true, sessionRevision, lease: { siteId: 'xm', userId, sessionRevision }, account: { userId, username: `member-${userId}`, displayName: `客户 ${userId}`, group: 'default' },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
+  })
+  const mail = service({
+    subscribe: quiet,
+    getState: async () => ok((await fixtures()).mailState),
+    getReport: async () => ok((await fixtures()).todayReport),
+    readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
+  })
+  window.signInAs = (userId, sessionRevision) => {
+    for (const listener of [...accountListeners]) listener({ type: 'session-changed', session: sessionOf(userId, sessionRevision) })
+  }
+  window.xingmangUi = {
+    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ getSession: async () => ok(sessionOf(7, 1)), subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) } }),
+    billing: service({ subscribe: quiet }), chat: service({ subscribe: quiet }), recovery: service({}),
+    // 续上登录会换成新的一份，跟真的一样。
+    domains: { list: async () => ok(['mail']), forSession: () => ({ mail }) },
+  }
+}
+
 export default function register({ check, open }) {
   const openMail = (scenario) => open(scenario, '.mail-steps, .mail-report, .mail-settings')
 
@@ -142,6 +174,46 @@ export default function register({ check, open }) {
     assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
     assert.match(await page.getByRole('textbox', { name: '回复草稿，可编辑' }).textContent(), /谢谢/)
     assert.equal(await page.getByLabel('自定义回复要求').inputValue(), '再客气一点')
+  })
+
+  check('a half-written reply survives a renewed sign-in on another page, but not another customer', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
+    try {
+      await page.addInitScript(installFakeHost)
+      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      const entry = page.getByRole('button', { name: '每日邮件' })
+      const instruction = page.getByLabel('自定义回复要求')
+      const openReply = async () => {
+        await entry.click()
+        const mail = page.getByRole('button', { name: /订购 40 只茶杯/ })
+        await mail.waitFor()
+        // 上次停在这封信上的，回来还开着。
+        if (await instruction.count() === 0) await mail.click()
+        await instruction.waitFor()
+      }
+      const leave = async () => {
+        await page.getByRole('button', { name: '首页' }).first().click()
+        await instruction.waitFor({ state: 'detached' })
+      }
+      await openReply()
+      await instruction.fill('再客气一点')
+      await leave()
+      await page.evaluate(() => { window.signInAs(7, 2) })
+      await openReply()
+      assert.equal(await instruction.inputValue(), '再客气一点')
+
+      await leave()
+      await page.evaluate(() => { window.signInAs(8, 3) })
+      await openReply()
+      assert.equal(await instruction.inputValue(), '')
+      await leave()
+      await page.evaluate(() => { window.signInAs(7, 4) })
+      await openReply()
+      assert.equal(await instruction.inputValue(), '')
+    } finally {
+      await page.close()
+    }
   })
 
   check('two quick keywords and three quick time steps all count', async (page) => {

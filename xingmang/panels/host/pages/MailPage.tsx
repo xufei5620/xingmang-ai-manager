@@ -12,12 +12,18 @@ declare module '../bridge' {
 }
 
 const clockMs = 60_000
+/** 停在哪一屏、写到一半的回信跟着人走：换到别的页面时续上登录，回来还在。 */
 const memories = new WeakMap<object, MailPageMemory>()
 const shownReminders = new Set<string>()
 
-function MailHostPage({ domains, platform, showToast, navigate }: HostPageProps<'mail'>) {
-  // 同一个人续期会换成新的一份 domains，停在哪一屏、写到一半的回信跟着带过去。
-  const [memory] = useState(() => memories.get(domains) ?? createMailPageMemory())
+function memoryOf(accountScope: object): MailPageMemory {
+  const memory = memories.get(accountScope) ?? createMailPageMemory()
+  memories.set(accountScope, memory)
+  return memory
+}
+
+function MailHostPage({ domains, accountScope, platform, showToast, navigate }: HostPageProps<'mail'>) {
+  const memory = memoryOf(accountScope)
   const [now, setNow] = useState(() => new Date())
   // navigate 每次画都是新的，写进下面的依赖会让数据一直重新读。
   const go = useRef(navigate)
@@ -31,10 +37,7 @@ function MailHostPage({ domains, platform, showToast, navigate }: HostPageProps<
     openRecharge: () => { go.current('recharge') },
   }), [domains, memory, platform, showToast])
 
-  useEffect(() => {
-    memories.set(domains, memory)
-    return controller.start()
-  }, [controller, domains, memory])
+  useEffect(() => controller.start(), [controller])
   useEffect(() => {
     const timer = window.setInterval(() => { setNow(new Date()) }, clockMs)
     return () => { window.clearInterval(timer) }
