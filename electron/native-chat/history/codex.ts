@@ -83,8 +83,8 @@ function readUserInput(item: Record<string, unknown>, messageId: string): {
   for (const part of list(item.content)) {
     if (!isRecord(part)) continue
     if (part.type === 'text') {
-      // 发送时附带的文本文件跟在客户的话后面，写成 “\n[文件名]\n内容”。
-      const file = texts.length > 0 ? /^\n\[([^\]\n]{1,255})\]\n/.exec(text(part.text)) : null
+      // 发送时附带的文本文件跟在客户的话后面，写成 “\n[文件名]\n内容”，文件名里也可能有“]”。
+      const file = texts.length > 0 ? /^\n\[([^\n]{1,255})\]\n/.exec(text(part.text)) : null
       if (file) attach(file[1]!, 'text', Buffer.byteLength(text(part.text).slice(file[0].length)))
       else texts.push(text(part.text))
     } else if (part.type === 'localImage' || part.type === 'image') {

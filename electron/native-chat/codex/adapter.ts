@@ -203,6 +203,8 @@ interface ActiveCodexTurn {
   permissionMismatch: boolean
   startedEmitted: boolean
   streamedAgentDelta: boolean
+  /** The message that is being said. */
+  agentMessageId: string | null
   accumulatedText: string
   finalAnswer: string | null
   lastError: unknown
@@ -801,6 +803,7 @@ function createTurnState(
     permissionMismatch: false,
     startedEmitted: false,
     streamedAgentDelta: false,
+    agentMessageId: null,
     accumulatedText: '',
     finalAnswer: null,
     lastError: null,
@@ -984,7 +987,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       },
     }
     const buffers = session?.activeTurn?.streamBuffers ?? createStreamBuffers()
-    if (event.type === 'action-started') {
+    if (event.type === 'action-started' || event.type === 'message-ended') {
       releaseStreamTails(buffers, event.nativeSessionId, event.turnId, event.requestId, dispatchListenerEvent)
     }
     const sanitized = buildWhitelistedAdapterEvent(event, buffers, ctx)
@@ -1561,6 +1564,14 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       const delta = typeof params.delta === 'string' ? params.delta : ''
       if (!delta) return
       if (!ensureVerifiedAndEmitTurnStarted()) return
+      const messageId = readNonEmptyString(params.itemId) ?? null
+      // Something said on the way, then the answer. They are not one sentence.
+      if (turn.agentMessageId && messageId && messageId !== turn.agentMessageId) {
+        emitAdapterEvent({
+          type: 'message-ended', nativeSessionId: session.nativeSessionId, turnId: turn.turnId!, requestId: turn.requestId,
+        }, session)
+      }
+      turn.agentMessageId = messageId ?? turn.agentMessageId
       turn.streamedAgentDelta = true
       turn.accumulatedText += delta
       emitAdapterEvent({

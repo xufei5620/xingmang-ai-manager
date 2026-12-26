@@ -67,7 +67,12 @@ export class UnconfirmedSend extends ServiceFault {
 export function settleStaleTurn(item: IndexedConversation, at: string): boolean {
   if (!item.activeTurnId) return false
   const receipt = item.receipts.find(r => r.turnId === item.activeTurnId)
-  if (receipt?.status === 'pending') receipt.status = 'interrupted'
+  if (receipt?.status === 'pending') {
+    receipt.status = 'interrupted'
+    // The tool never confirmed the very first message, and keeps nothing of a
+    // session before that. Its number would lead nowhere for good.
+    if (!item.retiredRequests && !item.receipts.some(({ status }) => status === 'accepted')) item.nativeSessionId = null
+  }
   Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true, updatedAt: at })
   return true
 }

@@ -110,6 +110,28 @@ describe('conversations after a restart', () => {
     expect(history).toHaveBeenCalledOnce()
   })
 
+  it('opens empty and goes on when the app was closed before the tool confirmed the first message', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    const { requestId, digest } = { requestId: 'lost', digest: 'b'.repeat(64) }
+    await f.store.update(account, draft => {
+      Object.assign(draft.conversations[0], {
+        nativeSessionId: 'never-kept', activeTurnId: 'lost-turn',
+        receipts: [{ requestId, digest, turnId: 'lost-turn', userMessageId: 'lost-message', status: 'pending' }],
+      })
+    })
+    const history = record([])
+    const again = f.build({ history })
+    const opened = take(await again.getConversation({ conversationId: id }))
+    expect(opened).toMatchObject({ messages: [], runState: 'idle', lastStopReason: 'app-restarted' })
+    expect(history).not.toHaveBeenCalled()
+    take(await again.sendMessage(f.input(id, 'second')))
+    await vi.waitFor(() => expect(again.getActiveTurnCount()).toBe(0))
+    expect(f.resumedIds).not.toContain('never-kept')
+    const [saved] = (await f.store.read(account)).conversations
+    expect(saved.receipts).toMatchObject([{ requestId, status: 'interrupted' }, { status: 'accepted' }])
+  })
+
   it('is all still there when the same customer signs in again after the sign-in ran out', async () => {
     const approval = { approvalId: 'a', toolName: 'bash', summary: '查看状态', arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'] as const }
     const history = record([said(1, 'user'), said(1, 'assistant')])
@@ -289,12 +311,13 @@ describe('the conversation list', () => {
     const again = f.build({ saveExport, history: record([
       said(1, 'user'), said(1, 'assistant', { messageId: 'r', role: 'reasoning', content: '秘密思考' }),
       said(1, 'assistant', { messageId: 'a', role: 'tool', content: '', activity: { activityId: 'a', sequence: 1, kind: 'command', status: 'failed', label: '检查文件', output: '输出内容' } }),
+      said(1, 'assistant', { messageId: 'b', role: 'tool', toolName: 'read_mcp_resource', content: '', activity: { activityId: 'b', sequence: 2, kind: 'read-file', status: 'completed', fileNames: ['a.txt'] } }),
       said(1, 'assistant', { content: `写在 ${path.join(f.root, 'project', 'xm', '314', 'a.txt')}，密钥 sk-1234567890abcdefghijklmn` }),
     ]) })
     expect(take(await again.exportConversation({ conversationId: id }))).toEqual({ canceled: false })
     const [name, text] = saveExport.mock.calls[0] as unknown as [string, string]
     expect(name).toBe('只作为模拟消息，不能进索引.md')
-    expect(text).toContain('## 我\n\nuser 1\n\n- 检查文件（失败）\n\n## AI\n\n写在 a.txt，密钥 ')
+    expect(text).toContain('## 我\n\nuser 1\n\n- 运行命令：检查文件（失败）\n- 读取文件：a.txt\n\n## AI\n\n写在 a.txt，密钥 ')
     expect(text).not.toMatch(/秘密思考|输出内容|sk-1234567890/)
     expect(text).not.toContain(f.root)
     saveExport.mockResolvedValueOnce(false)

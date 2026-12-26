@@ -167,6 +167,7 @@ export interface ChatQuestionItem {
 export const NATIVE_CHAT_EVENT_TYPES = [
   'turn-started',
   'text-delta',
+  'message-ended',
   'action-started',
   'action-completed',
   'approval-requested',
@@ -469,6 +470,15 @@ export interface NativeChatTextDeltaEvent {
   readonly timestamp?: string
 }
 
+/** What the AI says next is a message of its own, although no step came in between. */
+export interface NativeChatMessageEndedEvent {
+  readonly type: 'message-ended'
+  readonly nativeSessionId: string
+  readonly turnId: string
+  readonly requestId?: string
+  readonly timestamp?: string
+}
+
 export interface NativeChatActionStartedEvent {
   readonly type: 'action-started'
   readonly nativeSessionId: string
@@ -586,6 +596,7 @@ export interface NativeChatDisconnectedEvent {
 export type NativeChatAdapterEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
+  | NativeChatMessageEndedEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
@@ -598,6 +609,7 @@ export type NativeChatAdapterEvent =
 export type NativeChatGuardEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
+  | NativeChatMessageEndedEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent

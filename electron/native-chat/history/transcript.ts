@@ -37,9 +37,13 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/** 同一个位置在命令和输出里可能写成 \、\\ 或 /，都要认出来。 */
+/** 同一个位置在命令和输出里可能写成 \、\\ 或 /，空格也可能写成“\ ”或 %20，都要认出来。 */
 function folderPattern(folder: string): string {
-  return folder.split(/[\\/]+/).map(escapeRegExp).join('[\\\\/]+')
+  const parts = folder.split(/[\\/]+/).map((part) => escapeRegExp(part).replace(/ /g, '(?:\\\\? |%20)'))
+  const [, letter] = /^([a-z]):$/i.exec(parts[0] ?? '') ?? []
+  // Git Bash 写成 /c/…，WSL 写成 /mnt/c/…。
+  if (letter && parts.length > 1) parts[0] = `(?:${letter}:|(?:[\\\\/]mnt)?[\\\\/]${letter})`
+  return parts.join('[\\\\/]+')
 }
 
 /** 命令和输出里的项目文件夹换成相对位置，主目录换成 ~：完整的本地路径不交给界面。 */
@@ -53,7 +57,8 @@ export function hideLocalPaths(text: string, scope: HistoryPathScope): string {
     const trimmed = folder.replace(/[\\/]+$/, '')
     // 空的、或者就是盘符根目录：换掉它等于把所有路径都改乱。
     if (!trimmed || /^[a-z]:$/i.test(trimmed)) continue
-    const pattern = `(?<![\\p{L}\\p{N}_.-])${folderPattern(trimmed)}`
+    // 中文后面常常直接跟路径，中间没有空格。
+    const pattern = `(?<![A-Za-z0-9_.-])${folderPattern(trimmed)}`
     result = result
       .replace(new RegExp(`${pattern}[\\\\/]+(?=[^\\s"'\`<>|;&)])`, `${flags}u`), () => inside)
       .replace(new RegExp(`${pattern}(?![\\p{L}\\p{N}_.-])`, `${flags}u`), () => itself)

@@ -25,7 +25,7 @@ const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 type Provider = 'codex' | 'claude'
-type Reply = { text?: string; command?: string; patch?: string; write?: string; plan?: string; status?: number; hang?: boolean; cut?: boolean }
+type Reply = { text?: string; before?: string; command?: string; patch?: string; write?: string; plan?: string; status?: number; hang?: boolean; cut?: boolean }
 
 function frames(provider: Provider, turn: number, reply: Reply): string[] {
   const sse = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
@@ -55,6 +55,11 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
     : reply.patch ? { id: `ct_${turn}`, type: 'custom_tool_call', call_id: id, name: 'apply_patch', input: reply.patch } : null
   return [
     sse('response.created', { response: { id: `resp_${turn}` } }),
+    ...(reply.before ? [
+      sse('response.output_item.added', { output_index: 0, item: { ...message, id: `pre_${turn}`, phase: 'commentary', content: [] } }),
+      sse('response.output_text.delta', { item_id: `pre_${turn}`, output_index: 0, content_index: 0, delta: reply.before }),
+      sse('response.output_item.done', { output_index: 0, item: { ...message, id: `pre_${turn}`, phase: 'commentary', content: [{ type: 'output_text', text: reply.before, annotations: [] }] } }),
+    ] : []),
     ...(reply.text ? [
       sse('response.output_item.added', { output_index: 0, item: { ...message, content: [] } }),
       ...[...reply.text].map(delta => sse('response.output_text.delta', { item_id: message.id, output_index: 0, content_index: 0, delta })),
@@ -230,6 +235,19 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         cleanups.push(() => again.dispose())
         const [first] = take(await again.getConversation({ conversationId: id })).messages
         expect(first).toMatchObject({ role: 'user', attachments: expect.arrayContaining([expect.objectContaining({ kind: 'image' })]) })
+      })
+
+      it.runIf(provider === 'codex')('keeps what Codex says on the way apart from its answer, now and after a restart', async () => {
+        const f = await start(provider, [{ before: '我先看一下s', text: '看完了s' }])
+        const id = await f.create()
+        await f.send(id)
+        await f.idle()
+        const expected = [['user', '你好'], ['assistant', '我先看一下s'], ['assistant', '看完了s']]
+        expect(await f.shown(id)).toEqual(expected)
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        expect(take(await again.getConversation({ conversationId: id })).messages.map(({ role, content }) => [role, content])).toEqual(expected)
       })
 
       it.runIf(provider === 'codex')('says to start a new conversation once its pictures no longer fit, also for plain text', async () => {
