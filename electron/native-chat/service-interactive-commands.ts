@@ -1,4 +1,4 @@
-import type { ChatApprovalShowCommandReason } from './service-contract'
+import type { ChatApprovalShowCommandReason } from '../ui-bridge/core/chat-contract'
 
 // These labels only help the customer to read a command. They never make one
 // safe: every command is still asked about, and shown in full unless we are

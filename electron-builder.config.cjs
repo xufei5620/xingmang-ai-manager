@@ -2,6 +2,7 @@ const {
   resolvePackageSite,
   resolvePackageUpdateUrl,
 } = require('./scripts/update-release-utils.cjs')
+const { resolvePackageUi } = require('./scripts/package-ui-utils.cjs')
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
@@ -22,6 +23,9 @@ const accelerationBundle = resolveAccelerationBundleResources(process.env.XINGMA
 // 历史站那套不一样的只有两处：更新目录（下面的 publish.url，另开一个目录），和写进包里的 xingmangPackageSite
 // （主进程据此把登录框默认的账号来源、没登录时的客服、下载页换成历史站的，见 electron/package-site.ts）。
 const packageSite = resolvePackageSite(process.env)
+// 这一包默认进经典界面还是 1.0 新界面（M1-26a 第 2 条，scripts/package-ui-utils.cjs）：
+// 不设 XINGMANG_UI 时打出来的包与合并前一模一样；只有设成 '1.0' 才写 xingmangUi 并带上 dist-panels/。
+const packageUi = resolvePackageUi(process.env)
 
 function resolveUpdateUrl() {
   return resolvePackageUpdateUrl(process.env, packageVersion, { allowLocalHttp: process.env.XINGMANG_UPDATE_DEV === '1' })
@@ -291,6 +295,8 @@ module.exports = {
     // History-site packages only (electron/package-site.ts). The default
     // package keeps its package.json exactly as it was before this switch.
     ...(packageSite === 'api' ? { xingmangPackageSite: packageSite } : {}),
+    // 1.0 new UI builds only (electron/package-ui.ts). Default classic packages omit it.
+    ...(packageUi === '1.0' ? { xingmangUi: packageUi } : {}),
     ...(accelerationBundle.metadata ? { xingmangAccelerationBundle: accelerationBundle.metadata } : {}),
     // Linux packages only, so the Windows and macOS payloads stay byte-for-byte
     // what they were.
@@ -308,6 +314,7 @@ module.exports = {
   },
   files: [
     'dist/**/*',
+    ...(packageUi === '1.0' ? ['dist-panels/**/*'] : []),
     'dist-electron/**/*',
     // Generated canvas-v2 build (scripts/copy-canvas-assets.mjs).
     'dist-canvas/**/*',

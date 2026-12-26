@@ -1,7 +1,7 @@
 import {
   matchRelayQuotaFailureMessage, relayQuotaFailureInMessage, relayQuotaFailureMessages,
 } from '../relay-quota-failure'
-import type { UiAccountLease } from './service-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode } from './types'
 
 export function runtimeError(code: NativeChatErrorCode): NativeChatAdapterError {

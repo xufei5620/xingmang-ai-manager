@@ -1,8 +1,13 @@
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
-  ChatDomainService, ChatErrorCode, ChatInteractiveResponseInput, ChatSendMessageInput, ChatTurnStopReason, UiAccountLease,
-} from './service-contract'
+  ChatDomainService,
+  ChatErrorCode,
+  ChatInteractiveResponseInput,
+  ChatSendMessageInput,
+  ChatTurnStopReason,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { changes, checkRoom, indexEntry, preferences, updated, type ChatRoom } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
 import { createNativeChatPrompts } from './service-interactive'

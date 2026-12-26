@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason, UiAccountLease } from './service-contract'
+import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, indexEntry, optionFields, type ChatRoom } from './service-conversations'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'

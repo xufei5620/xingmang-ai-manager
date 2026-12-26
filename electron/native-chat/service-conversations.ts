@@ -1,10 +1,17 @@
 import { redactSecretPatterns } from '../redaction-patterns'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
-  ChatContextUsage, ChatConversationDetail, ChatConversationSummary, ChatDomainService,
-  ChatInteractiveRequest, ChatMessageRecord, ChatProviderOptionsSnapshot,
-  ChatUpdateConversationOptionsInput, ChatUpdateDefaultsInput, UiAccountLease,
-} from './service-contract'
+  ChatContextUsage,
+  ChatConversationDetail,
+  ChatConversationSummary,
+  ChatDomainService,
+  ChatInteractiveRequest,
+  ChatMessageRecord,
+  ChatProviderOptionsSnapshot,
+  ChatUpdateConversationOptionsInput,
+  ChatUpdateDefaultsInput,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatFolders } from './service-folders'
 import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import { settleStaleTurn } from './service-receipts'

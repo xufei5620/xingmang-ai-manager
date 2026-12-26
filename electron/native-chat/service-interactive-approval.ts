@@ -4,8 +4,11 @@ import { isRecord, isStringArray } from '../input-guards'
 import { credentialArgumentValues, redactSecretPatterns } from '../redaction-patterns'
 import { assertSafeDataFile, findReparseComponent } from '../safe-local-data'
 import type {
-  ChatApprovalDetails, ChatApprovalFileItem, ChatApprovalKind, ChatApprovalShowCommandReason,
-} from './service-contract'
+  ChatApprovalDetails,
+  ChatApprovalFileItem,
+  ChatApprovalKind,
+  ChatApprovalShowCommandReason,
+} from '../ui-bridge/core/chat-contract'
 import { commandReasons } from './service-interactive-commands'
 import type { NativeChatApprovalRequestedEvent } from './types'
 

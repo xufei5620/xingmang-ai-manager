@@ -1,7 +1,8 @@
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
-import type { ChatUpdateDefaultsInput, UiAccountLease } from './service-contract'
+import type { ChatUpdateDefaultsInput } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatIndex, ServicePreferences, ServiceProviderId } from './service-model'
 import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatProviderOptions } from './types'
 
