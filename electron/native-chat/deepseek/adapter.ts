@@ -639,6 +639,9 @@ export function createDeepSeekNativeChatAdapter(
           pendingQuestionMeta.delete(event.questionId)
           turn?.pendingQuestions.delete(event.questionId)
         }
+        if (typeof event.reason === 'string' && event.reason.trim().toLowerCase() === 'responded') {
+          return
+        }
         if (turn && !turn.settled) {
           const canceledActionId =
             event.callId

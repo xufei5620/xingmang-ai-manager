@@ -495,7 +495,7 @@
       "origin": "xingmang-added"
     },
     "runtime/worker.ts": {
-      "sha256": "ec607d5a89de6b21a7d1109a836e5cc7bedc954beca167a46255a90fc439289e",
+      "sha256": "dad51d75b1392a4d4d3406c711d2c2d67184069eccc4126dca0ed6e109e5e306",
       "origin": "xingmang-added"
     },
     "test/deepseek-home-session.test.ts": {
@@ -523,7 +523,7 @@
       "origin": "xingmang-added"
     },
     "test/worker-requirements.test.ts": {
-      "sha256": "ff492ae354c78749bce4851cbb08530e1f29143a71a7a69a910e310645adb9e0",
+      "sha256": "c1aebf1352783b5e0bfe0524deaa4d4de534bfb5dfcb2b8d614a972380469f5f",
       "origin": "xingmang-added"
     },
     "tsconfig.base.json": {

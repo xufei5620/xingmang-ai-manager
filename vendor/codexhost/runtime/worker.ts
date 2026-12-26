@@ -1965,6 +1965,9 @@ export class CodexHostWorker {
       );
     }
     this.#pendingApprovals.delete(command.approvalId);
+    if (pending.source === "adapter" && pending.interactionId) {
+      this.#sessions.get(pending.sessionId)?.pendingInteractionById.delete(pending.interactionId);
+    }
     if (pending.source === "adapter") {
       let settleDelivery!: (res: InteractiveDeliveryOutcome) => void;
       const deliveryPromise = new Promise<InteractiveDeliveryOutcome>((resolve) => {
@@ -2007,6 +2010,9 @@ export class CodexHostWorker {
       );
     }
     this.#pendingQuestions.delete(command.questionId);
+    if (pending.interactionId) {
+      this.#sessions.get(pending.sessionId)?.pendingInteractionById.delete(pending.interactionId);
+    }
     const cancelled = command.cancelled === true;
     let settleDelivery!: (res: InteractiveDeliveryOutcome) => void;
     const deliveryPromise = new Promise<InteractiveDeliveryOutcome>((resolve) => {
@@ -2432,6 +2438,8 @@ export class CodexHostWorker {
         return;
       }
       case "interaction.closed": {
+        const isResponded =
+          typeof event.reason === "string" && event.reason.trim().toLowerCase() === "responded";
         const pendingRef = entry.pendingInteractionById.get(event.interactionId);
         if (pendingRef) {
           entry.pendingInteractionById.delete(event.interactionId);
@@ -2441,29 +2449,33 @@ export class CodexHostWorker {
               this.#pendingApprovals.delete(pendingRef.id);
               pending.resolve({ kind: "dismissed", reason: event.reason });
             }
-            this.#emit({
-              type: "interactionClosed",
-              sessionId: entry.sessionId,
-              interactionId: event.interactionId,
-              kind: "approval",
-              approvalId: pendingRef.id,
-              ...(pendingRef.callId ? { callId: pendingRef.callId } : {}),
-              reason: event.reason,
-            });
+            if (!isResponded) {
+              this.#emit({
+                type: "interactionClosed",
+                sessionId: entry.sessionId,
+                interactionId: event.interactionId,
+                kind: "approval",
+                approvalId: pendingRef.id,
+                ...(pendingRef.callId ? { callId: pendingRef.callId } : {}),
+                reason: event.reason,
+              });
+            }
           } else {
             const pending = this.#pendingQuestions.get(pendingRef.id);
             if (pending) {
               this.#pendingQuestions.delete(pendingRef.id);
               pending.resolve({ kind: "dismissed", reason: event.reason });
             }
-            this.#emit({
-              type: "interactionClosed",
-              sessionId: entry.sessionId,
-              interactionId: event.interactionId,
-              kind: "question",
-              questionId: pendingRef.id,
-              reason: event.reason,
-            });
+            if (!isResponded) {
+              this.#emit({
+                type: "interactionClosed",
+                sessionId: entry.sessionId,
+                interactionId: event.interactionId,
+                kind: "question",
+                questionId: pendingRef.id,
+                reason: event.reason,
+              });
+            }
           }
         }
         return;
@@ -2612,6 +2624,13 @@ export class CodexHostWorker {
       if (outcome.kind === "dismissed") return;
       const selection = selectAdapterApprovalAction(interaction.actions, outcome.decision);
       if (selection.deniedReason) {
+        if (selection.action) {
+          await entry.session.execute({
+            type: "interaction.respond",
+            interactionId: interaction.interactionId,
+            response: { type: "approval", actionId: selection.action.id },
+          }).catch(() => undefined);
+        }
         outcome.settleDelivery?.({
           ok: false,
           code: "approvalScopeRejected",

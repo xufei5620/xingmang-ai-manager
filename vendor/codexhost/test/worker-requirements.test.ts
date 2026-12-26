@@ -1727,3 +1727,301 @@ test("PR 2681-15, 2681-16, 2681-17 & Small-2: evicts crashed session cleanly for
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("PR 2681-22 & Small-1: suppresses interactionClosed(responded) on allow/deny/question and sends deny before approvalScopeRejected", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-2681-22-"));
+  const workspace = mkdtempSync(join(tmpdir(), "xm-worker-2681-22-ws-"));
+  const events: WorkerEvent[] = [];
+
+  class LocalEventQueue<T> {
+    readonly #items: Array<IteratorResult<T>> = [];
+    readonly #waiters: Array<(res: IteratorResult<T>) => void> = [];
+    #closed = false;
+
+    push(value: T): void {
+      if (this.#closed) return;
+      const res: IteratorResult<T> = { done: false, value };
+      const w = this.#waiters.shift();
+      if (w) w(res);
+      else this.#items.push(res);
+    }
+
+    end(): void {
+      if (this.#closed) return;
+      this.#closed = true;
+      while (this.#waiters.length > 0) {
+        this.#waiters.shift()?.({ done: true, value: undefined });
+      }
+    }
+
+    iterable(): AsyncIterable<T> {
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: () => {
+            const item = this.#items.shift();
+            if (item) return Promise.resolve(item);
+            if (this.#closed) return Promise.resolve({ done: true, value: undefined });
+            return new Promise((resolve) => this.#waiters.push(resolve));
+          },
+        }),
+      };
+    }
+  }
+
+  let scenario: "allow" | "deny" | "question" | "denied-reason" = "allow";
+  const createdQueues: LocalEventQueue<HarnessOutput>[] = [];
+  let activeTurnId!: Extract<HostCommand, { type: "turn.start" }>["turnId"];
+  const executedCommands: Array<{ readonly type: string; readonly response?: unknown }> = [];
+
+  const worker = new CodexHostWorker(stateDir, {
+    strictAbsoluteExecutables: false,
+    emit: (ev) => events.push(ev),
+    adapterFactory: () => {
+      const queue = new LocalEventQueue<HarnessOutput>();
+      createdQueues.push(queue);
+      const harnessId = harnessIdSchema.parse("deepseek-harness");
+      const initialState: HarnessSessionState = {
+        effectiveModel: harnessModelRefSchema.parse({ id: "xingmang-gateway/deepseek-chat" }),
+        effectivePermissionModeId: harnessPermissionModeIdSchema.parse("read-only"),
+      };
+      const session: HarnessSession = {
+        harnessId,
+        capabilities: {
+          streaming: true,
+          structuredActions: true,
+          approvals: true,
+          questions: true,
+          steer: { supported: false, transport: "unsupported", confirmation: "none" },
+          permissionModes: { supported: true, modes: [] },
+          models: { supported: true, staticCatalog: undefined },
+          thinking: { supported: true, staticOptions: [] },
+        } as unknown as HarnessSession["capabilities"],
+        initialState,
+        initialUsage: null,
+        outputs: queue.iterable(),
+        readSnapshot: async () => ({ ok: false, error: { code: "unsupported", message: "unsupported", retryable: false } }),
+        execute: (async (cmd: HostCommand): Promise<HarnessResult<TurnCancelAccepted | { completed: true } | { accepted: true } | { turnId: string }>> => {
+          executedCommands.push({
+            type: cmd.type,
+            ...(cmd.type === "interaction.respond" ? { response: cmd.response } : {}),
+          });
+          if (cmd.type === "model.select" || cmd.type === "thinking.select" || cmd.type === "permissionMode.select") {
+            return { ok: true, value: { completed: true } };
+          }
+          if (cmd.type === "turn.start") {
+            const turnId = cmd.turnId;
+            const intId = hostInteractionIdSchema.parse(`int-2681-22-${scenario}`);
+            if (scenario === "question") {
+              const qInt: HostInteraction = {
+                type: "question",
+                interactionId: intId,
+                turnId,
+                title: "Pick one",
+                questions: [
+                  {
+                    id: "q1",
+                    type: "choice",
+                    prompt: "Branch?",
+                    multiple: false,
+                    allowOther: false,
+                    optional: false,
+                    options: [{ value: "main", label: "main" }],
+                  },
+                ],
+              };
+              queue.push({ kind: "interaction", interaction: qInt });
+            } else {
+              const aprInt: HostInteraction = {
+                type: "approval",
+                interactionId: intId,
+                turnId,
+                title: "Edit file",
+                toolName: "write",
+                callId: `call-${scenario}-1`,
+                subject: { type: "nativeAction" },
+                actions:
+                  scenario === "denied-reason"
+                    ? [
+                        { id: "allow-always", label: "Always", effect: "allowAlways" },
+                        { id: "reject", label: "Deny", effect: "deny" },
+                      ]
+                    : [
+                        { id: "allow-once", label: "Allow once", effect: "allowOnce" },
+                        { id: "reject", label: "Deny", effect: "deny" },
+                      ],
+              };
+              queue.push({ kind: "interaction", interaction: aprInt });
+            }
+            activeTurnId = turnId;
+            return { ok: true, value: { turnId } };
+          }
+          if (cmd.type === "interaction.respond") {
+            // Exact real-DSH order: tool emits interaction.closed(responded) BEFORE execute resolves
+            queue.push({
+              kind: "event",
+              event: {
+                type: "interaction.closed",
+                interactionId: cmd.interactionId,
+                turnId: activeTurnId,
+                reason: "responded",
+              },
+            });
+            await new Promise((r) => setTimeout(r, 15));
+            queue.push({
+              kind: "event",
+              event: {
+                type: "turn.completed",
+                turnId: activeTurnId,
+                outcome: { status: "succeeded" },
+              },
+            });
+            return { ok: true, value: { accepted: true } };
+          }
+          return { ok: true, value: { completed: true } };
+        }) as HarnessSession["execute"],
+        close: async () => {
+          queue.end();
+        },
+      };
+      const adapter: HarnessAdapter = {
+        harnessId,
+        inspect: async () => ({
+          status: "ready",
+          catalog: { defaultModel: { id: "xingmang-gateway/deepseek-chat" }, models: [] },
+          permissionModes: [],
+        } as never),
+        open: async (_input: OpenSessionInput) => ({ ok: true, value: session }),
+        close: async () => undefined,
+      };
+      return adapter;
+    },
+  });
+
+  try {
+    // 1. Approval allow & deny -> interaction.closed(responded) arrives before execute returns -> NO interactionClosed
+    for (const approvalCase of ["allow", "deny"] as const) {
+      scenario = approvalCase;
+      const sid = `s-2681-22-${approvalCase}`;
+      await worker.handleCommandObject({
+        id: `open-${approvalCase}`,
+        type: "open",
+        sessionId: sid,
+        engine: "deepseek",
+        cwd: workspace,
+        sessionScope: "home",
+        permissionMode: "read-only",
+        provider: "xingmang-gateway",
+        baseUrl: "http://127.0.0.1:4123/v1",
+        apiKey: "sk-fake",
+      });
+      const idxBefore = events.length;
+      const sendP = worker.handleCommandObject({
+        id: `send-${approvalCase}`,
+        type: "send",
+        sessionId: sid,
+        text: "run approval",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const req = events.slice(idxBefore).find((e) => e.type === "approvalRequest" && e.sessionId === sid);
+      assert.ok(req && req.type === "approvalRequest");
+      await worker.handleCommandObject({
+        id: `resp-${approvalCase}`,
+        type: "respondApproval",
+        approvalId: req.approvalId,
+        decision: approvalCase,
+      });
+      await sendP;
+      const slice = events.slice(idxBefore);
+      assert.ok(slice.some((e) => e.type === "done" && e.requestId === `resp-${approvalCase}`));
+      assert.equal(slice.some((e) => e.type === "interactionClosed"), false, `Unexpected interactionClosed on ${approvalCase}`);
+    }
+
+    // 2. Question answer -> interaction.closed(responded) arrives before execute returns -> NO interactionClosed
+    scenario = "question";
+    const qSid = "s-2681-22-question";
+    await worker.handleCommandObject({
+      id: "open-question",
+      type: "open",
+      sessionId: qSid,
+      engine: "deepseek",
+      cwd: workspace,
+      sessionScope: "home",
+      permissionMode: "read-only",
+      provider: "xingmang-gateway",
+      baseUrl: "http://127.0.0.1:4123/v1",
+      apiKey: "sk-fake",
+    });
+    const idxQ = events.length;
+    const sendQP = worker.handleCommandObject({
+      id: "send-question",
+      type: "send",
+      sessionId: qSid,
+      text: "run question",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const qReq = events.slice(idxQ).find((e) => e.type === "questionRequest" && e.sessionId === qSid);
+    assert.ok(qReq && qReq.type === "questionRequest");
+    await worker.handleCommandObject({
+      id: "resp-question",
+      type: "respondQuestion",
+      questionId: qReq.questionId,
+      answers: { q1: ["main"] },
+    });
+    await sendQP;
+    const qSlice = events.slice(idxQ);
+    assert.ok(qSlice.some((e) => e.type === "done" && e.requestId === "resp-question"));
+    assert.equal(qSlice.some((e) => e.type === "interactionClosed"), false, "Unexpected interactionClosed on question");
+
+    // 3. Small-1: deniedReason first executes deny action to unblock tool, then emits approvalScopeRejected
+    scenario = "denied-reason";
+    executedCommands.length = 0;
+    const dSid = "s-2681-22-denied-reason";
+    await worker.handleCommandObject({
+      id: "open-denied-reason",
+      type: "open",
+      sessionId: dSid,
+      engine: "deepseek",
+      cwd: workspace,
+      sessionScope: "home",
+      permissionMode: "read-only",
+      provider: "xingmang-gateway",
+      baseUrl: "http://127.0.0.1:4123/v1",
+      apiKey: "sk-fake",
+    });
+    const idxD = events.length;
+    const sendDP = worker.handleCommandObject({
+      id: "send-denied-reason",
+      type: "send",
+      sessionId: dSid,
+      text: "trigger scope rejection",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const dReq = events.slice(idxD).find((e) => e.type === "approvalRequest" && e.sessionId === dSid);
+    assert.ok(dReq && dReq.type === "approvalRequest");
+    await worker.handleCommandObject({
+      id: "resp-denied-reason",
+      type: "respondApproval",
+      approvalId: dReq.approvalId,
+      decision: "allow",
+    });
+    for (const q of createdQueues) q.end();
+    await sendDP;
+    assert.ok(
+      executedCommands.some(
+        (cmd) =>
+          cmd.type === "interaction.respond" &&
+          typeof cmd.response === "object" &&
+          cmd.response !== null &&
+          (cmd.response as { readonly actionId?: string }).actionId === "reject",
+      ),
+      "Expected deny action to be executed on deniedReason",
+    );
+    assert.ok(
+      events.slice(idxD).some((e) => e.type === "error" && e.requestId === "resp-denied-reason" && e.code === "approvalScopeRejected"),
+    );
+  } finally {
+    await worker.shutdown().catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});

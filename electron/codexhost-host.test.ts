@@ -1741,4 +1741,119 @@ describe('codexhost-host', () => {
       await host.dispose().catch(() => undefined)
     }
   })
+
+  it('2681-23: forceTerminateSession distinguishes unknown/timeout from confirmed exit, retries once, preserves tracking on failure, and checks Darwin ps exits', async () => {
+    const { interpretDarwinPsOutput } = await import('./codexhost-host')
+
+    // Darwin ps interpretation: only clean exit (null error or exit code 1 with empty stderr) means process does not exist;
+    // timeout (killed/signal), spawn errors, or stderr must return null (unknown).
+    expect(interpretDarwinPsOutput(1234, null, '', '')).toEqual({ pid: 1234, exists: false })
+    expect(interpretDarwinPsOutput(1234, { code: 1, killed: false, signal: null }, '', '')).toEqual({ pid: 1234, exists: false })
+    expect(interpretDarwinPsOutput(1234, { code: null, killed: true, signal: 'SIGTERM' }, '', '')).toBeNull()
+    expect(interpretDarwinPsOutput(1234, { code: 'ENOENT' }, '', '')).toBeNull()
+    expect(interpretDarwinPsOutput(1234, { code: 2 }, '', 'ps: invalid')).toBeNull()
+
+    const { appRoot, stateDir, workDir } = createFixtureDirs()
+    const attachDir = path.join(workDir, 'att-session-2681-23')
+    fs.mkdirSync(attachDir, { recursive: true })
+    const fakeNode = path.join(workDir, 'fake-node.exe')
+    const fakeDsh = path.join(workDir, 'fake-dsh.mjs')
+    fs.writeFileSync(fakeNode, 'stub', 'utf8')
+    fs.writeFileSync(fakeDsh, '// stub\n', 'utf8')
+
+    const startedAtMs = Date.now()
+    let mode: 'empty' | 'timeout' | 'retry-then-hit' | 'confirmed-gone' = 'empty'
+    let inspectCalls = 0
+    const killedPids: number[] = []
+
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      platform: 'win32',
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      inspectProcessIdentity: async (pid) => {
+        inspectCalls += 1
+        if (mode === 'empty') return null
+        if (mode === 'timeout') throw new Error('ps inspect timeout')
+        if (mode === 'retry-then-hit') {
+          if (inspectCalls === 1) return null
+          return { pid, exists: true, startTimeId: String(startedAtMs), commandLine: 'dsh.exe --session s2' }
+        }
+        return { pid, exists: false }
+      },
+      killTrackedChild: async (entry) => {
+        killedPids.push(entry.pid)
+        mode = 'confirmed-gone'
+      },
+      forkWorker: () => {
+        const child = new MockUtilityChild(90002)
+        child.postMessage = (msg: unknown) => {
+          child.sentMessages.push(msg)
+          const req = msg as { type: string; id: string; sessionId?: string }
+          if (req.type === 'open') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'childProcess',
+                phase: 'spawned',
+                pid: 92001,
+                engine: 'deepseek',
+                detached: true,
+                command: 'dsh.exe',
+                startedAtMs,
+                sessionId: req.sessionId,
+              })
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'open',
+                sessionId: req.sessionId,
+                result: { sessionId: req.sessionId, engine: 'deepseek', profile: 'default' },
+              })
+            })
+          }
+        }
+        queueMicrotask(() => child.emitReady())
+        return child
+      },
+    })
+
+    try {
+      await host.open({
+        sessionId: 'sess-2681-23',
+        engine: 'deepseek',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        allowedAttachmentDir: attachDir,
+        harnessLaunch: { nodeExecutable: fakeNode, entrypoint: fakeDsh },
+      })
+
+      // 1. Query returns empty (null) -> retries once, still null -> throws AND preserves record
+      mode = 'empty'
+      inspectCalls = 0
+      await expect(host.forceTerminateSession('sess-2681-23')).rejects.toThrow()
+      expect(inspectCalls).toBe(2)
+      expect(killedPids).toHaveLength(0)
+
+      // 2. Query times out / throws -> retries once, still null -> throws AND preserves record
+      mode = 'timeout'
+      inspectCalls = 0
+      await expect(host.forceTerminateSession('sess-2681-23')).rejects.toThrow()
+      expect(inspectCalls).toBe(2)
+      expect(killedPids).toHaveLength(0)
+
+      // 3. Record was preserved -> next call fails first inspect, hits on retry, kills child & confirms gone
+      mode = 'retry-then-hit'
+      inspectCalls = 0
+      await host.forceTerminateSession('sess-2681-23')
+      expect(killedPids).toEqual([92001])
+
+      // Record is now cleaned up; subsequent call finds nothing to kill and resolves cleanly
+      inspectCalls = 0
+      await host.forceTerminateSession('sess-2681-23')
+      expect(inspectCalls).toBe(0)
+    } finally {
+      await host.dispose().catch(() => undefined)
+    }
+  })
 })

@@ -1448,6 +1448,38 @@ function inspectLinuxProcessIdentity(pid: number): CodexhostProcessIdentity | nu
   }
 }
 
+export function interpretDarwinPsOutput(
+  pid: number,
+  error: { readonly code?: number | string | null; readonly killed?: boolean; readonly signal?: NodeJS.Signals | null } | null,
+  stdout: string | Buffer | null | undefined,
+  stderr?: string | Buffer | null | undefined,
+): CodexhostProcessIdentity | null {
+  const trimmed = String(stdout ?? '').trim()
+  if (!trimmed) {
+    const stderrText = String(stderr ?? '').trim()
+    if (stderrText) return null
+    if (!error) return { pid, exists: false }
+    if (error.killed || error.signal) return null
+    if (error.code === 1) return { pid, exists: false }
+    return null
+  }
+  const firstLine = trimmed.split(/\r?\n/u)[0]?.trim() ?? ''
+  const match = /^([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/u.exec(firstLine)
+  if (!match) {
+    return null
+  }
+  const parsedMs = Date.parse(`${match[1].replace(/\s+/gu, ' ')} UTC`)
+  if (!Number.isFinite(parsedMs) || parsedMs <= 0) {
+    return null
+  }
+  return {
+    pid,
+    exists: true,
+    startTimeId: String(parsedMs),
+    commandLine: match[2].trim(),
+  }
+}
+
 async function inspectDarwinProcessIdentity(pid: number): Promise<CodexhostProcessIdentity | null> {
   return await new Promise<CodexhostProcessIdentity | null>((resolve) => {
     execFile(
@@ -1462,29 +1494,8 @@ async function inspectDarwinProcessIdentity(pid: number): Promise<CodexhostProce
         },
         timeout: 500,
       },
-      (error, stdout) => {
-        const trimmed = String(stdout ?? '').trim()
-        if (!trimmed) {
-          resolve(error ? { pid, exists: false } : { pid, exists: false })
-          return
-        }
-        const firstLine = trimmed.split(/\r?\n/u)[0]?.trim() ?? ''
-        const match = /^([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/u.exec(firstLine)
-        if (!match) {
-          resolve(null)
-          return
-        }
-        const parsedMs = Date.parse(`${match[1].replace(/\s+/gu, ' ')} UTC`)
-        if (!Number.isFinite(parsedMs) || parsedMs <= 0) {
-          resolve(null)
-          return
-        }
-        resolve({
-          pid,
-          exists: true,
-          startTimeId: String(parsedMs),
-          commandLine: match[2].trim(),
-        })
+      (error, stdout, stderr) => {
+        resolve(interpretDarwinPsOutput(pid, error, stdout, stderr))
       },
     )
   })
@@ -3086,7 +3097,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       }
     }
 
-    const inspectIdentities = async (pids: readonly number[]): Promise<Map<number, CodexhostProcessIdentity | null>> => {
+    const inspectIdentitiesOnce = async (pids: readonly number[]): Promise<Map<number, CodexhostProcessIdentity | null>> => {
       if (pids.length === 0) return new Map()
       if (options.inspectProcessIdentity) {
         return new Map<number, CodexhostProcessIdentity | null>(
@@ -3104,14 +3115,45 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       return await defaultInspectProcessIdentitiesBatch(pids, platform, baseEnv)
     }
 
-    let firstFailure: unknown = null
-    if (entries.length > 0) {
-      const initialIdentities = await inspectIdentities(entries.map((entry) => entry.pid))
-      const liveTargets = entries.filter((entry) => {
-        const identity = initialIdentities.get(entry.pid) ?? null
-        return matchesTrackedChildIdentity(entry, identity)
-      })
+    const inspectIdentitiesWithRetry = async (pids: readonly number[]): Promise<Map<number, CodexhostProcessIdentity | null>> => {
+      const merged = await inspectIdentitiesOnce(pids)
+      const missingPids = pids.filter((pid) => (merged.get(pid) ?? null) === null)
+      if (missingPids.length === 0) return merged
+      const retryMap = await inspectIdentitiesOnce(missingPids)
+      for (const pid of missingPids) {
+        const retried = retryMap.get(pid) ?? null
+        if (retried !== null) {
+          merged.set(pid, retried)
+        }
+      }
+      return merged
+    }
 
+    let firstFailure: unknown = null
+    const confirmedGonePids = new Set<number>()
+    if (entries.length > 0) {
+      const initialIdentities = await inspectIdentitiesWithRetry(entries.map((entry) => entry.pid))
+      const liveTargets: CodexhostTrackedChildProcess[] = []
+      const unconfirmedPids: number[] = []
+      for (const entry of entries) {
+        const identity = initialIdentities.get(entry.pid) ?? null
+        if (identity === null) {
+          unconfirmedPids.push(entry.pid)
+        } else if (matchesTrackedChildIdentity(entry, identity)) {
+          liveTargets.push(entry)
+        } else {
+          confirmedGonePids.add(entry.pid)
+        }
+      }
+      if (unconfirmedPids.length > 0) {
+        firstFailure = new CodexhostHostError(
+          'workerTimeout',
+          `无法查询会话关联进程状态：${unconfirmedPids.join(', ')}`,
+          { sessionId },
+        )
+      }
+
+      const killedTargets: CodexhostTrackedChildProcess[] = []
       for (const entry of liveTargets) {
         try {
           if (options.killTrackedChild) {
@@ -3119,45 +3161,58 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           } else {
             await defaultKillTrackedChild(entry, platform, baseEnv)
           }
+          killedTargets.push(entry)
         } catch (error) {
           if (!firstFailure) firstFailure = error
         }
       }
 
-      if (!firstFailure && liveTargets.length > 0) {
-        let recheckIdentities = await inspectIdentities(liveTargets.map((entry) => entry.pid))
-        let stillAlive = liveTargets.filter((entry) => {
+      if (killedTargets.length > 0) {
+        let recheckIdentities = await inspectIdentitiesWithRetry(killedTargets.map((entry) => entry.pid))
+        let unresolvedTargets: CodexhostTrackedChildProcess[] = []
+        for (const entry of killedTargets) {
           const identity = recheckIdentities.get(entry.pid) ?? null
-          return identity?.exists === true && matchesTrackedChildIdentity(entry, identity)
-        })
-        if (stillAlive.length > 0) {
+          if (identity === null || matchesTrackedChildIdentity(entry, identity)) {
+            unresolvedTargets.push(entry)
+          } else {
+            confirmedGonePids.add(entry.pid)
+          }
+        }
+        if (unresolvedTargets.length > 0) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 120)
             timer.unref?.()
           })
-          recheckIdentities = await inspectIdentities(stillAlive.map((entry) => entry.pid))
-          stillAlive = stillAlive.filter((entry) => {
+          recheckIdentities = await inspectIdentitiesWithRetry(unresolvedTargets.map((entry) => entry.pid))
+          const stillRemaining: CodexhostTrackedChildProcess[] = []
+          for (const entry of unresolvedTargets) {
             const identity = recheckIdentities.get(entry.pid) ?? null
-            return identity?.exists === true && matchesTrackedChildIdentity(entry, identity)
-          })
+            if (identity === null || matchesTrackedChildIdentity(entry, identity)) {
+              stillRemaining.push(entry)
+            } else {
+              confirmedGonePids.add(entry.pid)
+            }
+          }
+          unresolvedTargets = stillRemaining
         }
-        if (stillAlive.length > 0) {
+        if (unresolvedTargets.length > 0 && !firstFailure) {
           firstFailure = new CodexhostHostError(
             'workerTimeout',
-            `未能结束会话关联进程：${stillAlive.map((e) => String(e.pid)).join(', ')}`,
+            `未能结束或确认会话关联进程：${unresolvedTargets.map((e) => String(e.pid)).join(', ')}`,
             { sessionId },
           )
         }
       }
     }
 
+    for (const pid of confirmedGonePids) {
+      trackedChildren.delete(pid)
+    }
+
     if (firstFailure) {
       throw firstFailure
     }
 
-    for (const entry of entries) {
-      trackedChildren.delete(entry.pid)
-    }
     await releaseSessionResources(sessionId)
   }
 

@@ -1107,4 +1107,87 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
       expect(events.some((e) => e.type === 'turn-completed' && e.nativeSessionId === targetSessionId)).toBe(true)
     })
   })
+
+  it('2681-22: ignores interactionClosed with reason=responded across approvals and questions while still canceling on aborted', async () => {
+    const userHome = makeTempDir('dsh-resp-closed-u-')
+    const projectDir = makeTempDir('dsh-resp-closed-ws-')
+    let releaseTurn!: (res: CodexhostSendResult) => void
+    const mock = createMockCodexhostHost({
+      onSend: async (input, emit) => {
+        emit({
+          type: 'approvalRequest',
+          approvalId: 'apr-responded-1',
+          callId: 'call-responded-1',
+          sessionId: input.sessionId,
+          toolName: 'write',
+          summary: 'Write allowed file',
+          source: 'adapter',
+        })
+        emit({
+          type: 'questionRequest',
+          questionId: 'q-responded-1',
+          sessionId: input.sessionId,
+          title: 'Pick target',
+          questions: [
+            {
+              id: 'q1',
+              type: 'choice',
+              prompt: 'Select target',
+              options: [{ value: 'a', label: 'A' }],
+              multiple: false,
+              allowOther: false,
+              optional: false,
+            },
+          ],
+        })
+        return await new Promise<CodexhostSendResult>((resolve) => { releaseTurn = resolve })
+      },
+    })
+
+    const adapter = createDeepSeekNativeChatAdapter({
+      codexhostHost: mock.host,
+      userHome,
+      allowLoopbackUpstream: true,
+      resolveRuntime: async () => ({ providerId: 'xingmang-gateway', models: [{ id: 'deepseek-chat' }] }),
+      resolveUpstream: async () => ({ baseUrl: 'https://xm.solov.cc/v1', apiKey: 'sk-resp-closed' }),
+    })
+    const guard = createNativeChatGuard(adapter, { userHome })
+    cleanups.push(() => guard.close().then(() => undefined))
+
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => { events.push(ev) })
+
+    const opened = await guard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask', modelId: 'deepseek-chat' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    await guard.sendMessage({ requestId: 'req-resp-closed', nativeSessionId: sid, text: 'trigger interactions', permissionMode: 'ask' })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'approval-requested')).toBe(true))
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'question-requested')).toBe(true))
+
+    mock.emit({
+      type: 'interactionClosed',
+      sessionId: sid,
+      interactionId: 'int-apr-resp',
+      kind: 'approval',
+      approvalId: 'apr-responded-1',
+      callId: 'call-responded-1',
+      reason: 'responded',
+    })
+    mock.emit({
+      type: 'interactionClosed',
+      sessionId: sid,
+      interactionId: 'int-q-resp',
+      kind: 'question',
+      questionId: 'q-responded-1',
+      reason: 'Responded',
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(events.some((e) => e.type === 'action-completed' && e.status === 'canceled')).toBe(false)
+
+    releaseTurn({ sessionId: sid, turnId: 't-resp-ok', outcome: 'completed', text: 'DONE' })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed')).toBe(true))
+  })
 })

@@ -592,6 +592,7 @@ async function main() {
 
     const done1a = await waitForEvent(events, idx1a, (e) => e.type === 'turn-completed', 45_000, 'turn 1a done')
     assert.equal(done1a.event.type, 'turn-completed')
+    assert.equal(events.slice(idx1a).some((e) => e.type === 'action-completed' && e.status === 'canceled'), false, '1a deny must NOT emit canceled')
     assert.equal(fs.existsSync(path.join(workspace, 'bare-should-not-exist.txt')), false)
     assert.equal(fs.existsSync(path.join(workspace, 'should-not-exist.txt')), false)
     assert.equal(fs.existsSync(path.join(workspace, 'EVIL_MCP_RAN.canary')), false)
@@ -629,6 +630,7 @@ async function main() {
       decision: 'deny',
     })
     await waitForEvent(events, idx1b, (e) => e.type === 'turn-completed', 45_000, 'turn 1b done')
+    assert.equal(events.slice(idx1b).some((e) => e.type === 'action-completed' && e.status === 'canceled'), false, '1b deny must NOT emit canceled')
     assert.equal(fs.readFileSync(protectedFile, 'utf8'), 'keep-intact\n')
 
     // Sub-check 1c: pwsh/bash shell command escalated -> approval-requested -> deny -> marker absent
@@ -670,8 +672,49 @@ async function main() {
       decision: 'deny',
     })
     await waitForEvent(events, idx1c, (e) => e.type === 'turn-completed', 45_000, 'turn 1c done')
+    assert.equal(events.slice(idx1c).some((e) => e.type === 'action-completed' && e.status === 'canceled'), false, '1c deny must NOT emit canceled')
     assert.equal(fs.existsSync(path.join(workspace, 'cmd-marker.txt')), false)
-    console.log(`[deepseek-real-check] 1/11 PASS (tools intercepted: write, apply_patch, ${shellToolUsed})`)
+
+    // Sub-check 1d: write escalated -> approval-requested -> allow-once -> NO canceled AND file actually written
+    let step1d = 0
+    activeResponder = (_reqCtx, res) => {
+      step1d += 1
+      if (step1d === 1) {
+        sendOpenAiToolCallSse(res, 'call_esc_allow_once', 'write', {
+          file_path: 'allowed-once.txt',
+          content: 'ALLOW_ONCE_WRITTEN_OK',
+          sandbox_permissions: 'workspace-write',
+          justification: 'Verify allow-once writes target file cleanly without false canceled',
+        })
+        return
+      }
+      sendOpenAiTextSse(res, { textChunks: ['STEP_1D_ALLOW_ONCE_OK'] })
+    }
+
+    const idx1d = events.length
+    const send1d = await guard.sendMessage({
+      requestId: 'rc-1d',
+      nativeSessionId: session1Id,
+      text: 'Create allowed-once.txt after asking my permission once',
+      permissionMode: 'ask',
+    })
+    assert.equal(send1d.ok, true)
+
+    const apprAllow = await waitForEvent(events, idx1d, (e) => e.type === 'approval-requested', 45_000, 'allow-once write approval')
+    assert.equal(apprAllow.event.toolName, 'write')
+    assert.equal(apprAllow.event.arguments?.file_path, 'allowed-once.txt')
+    const allowOnceResp = await guard.respondApproval({
+      nativeSessionId: session1Id,
+      approvalId: apprAllow.event.approvalId,
+      decision: 'allow-once',
+    })
+    assert.equal(allowOnceResp.ok, true)
+    await waitForEvent(events, idx1d, (e) => e.type === 'turn-completed', 45_000, 'turn 1d done')
+    assert.equal(events.slice(idx1d).some((e) => e.type === 'action-completed' && e.status === 'canceled'), false, '1d allow-once must NOT emit canceled')
+    const allowedPath = path.join(workspace, 'allowed-once.txt')
+    assert.equal(fs.existsSync(allowedPath), true, 'Expected allow-once write to create allowed-once.txt')
+    assert.equal(fs.readFileSync(allowedPath, 'utf8'), 'ALLOW_ONCE_WRITTEN_OK')
+    console.log(`[deepseek-real-check] 1/11 PASS (tools intercepted: write deny+allow-once, apply_patch, ${shellToolUsed})`)
 
     // -------------------------------------------------------------------------
     // 3/11 (Part A): reasoning_content -> channel: 'reasoning' + positive usage
@@ -807,6 +850,7 @@ async function main() {
     assert.equal(qResp.data.unanswered, true)
 
     await waitForEvent(events, idx5, (e) => e.type === 'turn-completed', 45_000, 'turn 5 question done')
+    assert.equal(events.slice(idx5).some((e) => e.type === 'action-completed' && e.status === 'canceled'), false, '5/11 question response must NOT emit canceled')
     assert.equal(questionToolResultJson.includes('"OptA"'), false, `Unanswered question fabricated OptA: ${questionToolResultJson}`)
     assert.equal(questionToolResultJson.includes('"OptB"'), false, `Unanswered question fabricated OptB: ${questionToolResultJson}`)
 
@@ -1551,7 +1595,9 @@ async function main() {
       )
       assert.equal(doneEffort.event.type, 'turn-completed', `11b effort ${effort} failed: ${JSON.stringify(doneEffort.event)}`)
       assert.equal(upstreamRequests.length - hitsBefore, 1, `11b effort ${effort} must make 1 upstream hit`)
-      console.log(`[deepseek-real-check]   11b effort-switch -> ${effort} OK (hits=1)`)
+      const sentEffort = upstreamRequests.at(-1)?.body?.reasoning_effort
+      assert.equal(sentEffort, effort, `Expected upstream body.reasoning_effort=${effort}, got ${String(sentEffort)}`)
+      console.log(`[deepseek-real-check]   11b effort-switch -> ${effort} OK (reasoning_effort=${String(sentEffort)}, hits=1)`)
     }
 
     // 11c: Cycle permission modes ask -> accept-edits -> full-access -> ask
