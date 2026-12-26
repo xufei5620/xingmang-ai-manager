@@ -117,12 +117,36 @@ describe('agreeing', () => {
 })
 
 describe('a normal day', () => {
-  it('sends nothing before the customer agreed', async () => {
+  it('collects and sends nothing before the customer agreed, whatever else happens', async () => {
     const bench = await createConnected()
-    expect(codeOf(await bench.service.runNow({ clientRequestId: 'a' }))).toBe('CONSENT_REQUIRED')
-    await bench.advance(3 * DAY)
-    expect(bench.model.calls).toEqual([])
-    expect(bench.servers.qq.commands.some((line) => line.includes('SUBJECT'))).toBe(false)
+    bench.servers.netease.options.mails = [mailFrom(1, bench.clock)]
+    await bench.connect('netease')
+    const tryEverything = async (target: MailBench) => {
+      expect(codeOf(await target.service.runNow({ clientRequestId: 'a' }))).toBe('CONSENT_REQUIRED')
+      expect(codeOf(await target.service.rerun({ reportId: 'report-0001', aiFamily: 'deepseek', clientRequestId: 'b' }))).not.toBe('ok')
+      expect(codeOf(await target.service.draftReply({ reportId: 'report-0001', mailId: 'mail-000001', source: { instruction: '好的' } }))).not.toBe('ok')
+      await allow(target, { filtered: { bank: false }, blockedKeywords: ['离婚'] })
+      const { settings } = unwrap(await target.service.getState())
+      unwrap(await target.service.updateSettings({ expectedRevision: settings.revision, dailyTime: '08:30' }))
+      target.service.wake()
+      await target.advance(3 * DAY)
+    }
+    await tryEverything(bench)
+    await bench.service.dispose()
+    // 没点同意就关了软件，下次开着也一样。
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    await tryEverything(reopened)
+
+    for (const target of [bench, reopened]) {
+      expect(target.model.calls).toEqual([])
+      expect(target.notices).toEqual([])
+    }
+    expect(unwrap(await reopened.service.getState())).toMatchObject({ mailboxes: [{ providerId: 'qq' }, { providerId: 'netease' }], enabled: false, reports: [], runningReportId: null, nextRunAt: null })
+    // 连邮箱那一步只看过发件人，用来列“往来最多的人”；标题和正文一封都没要过。
+    for (const provider of ['qq', 'netease'] as const) {
+      const fetched = bench.servers[provider].commands.filter((line) => line.startsWith('UID FETCH'))
+      expect(fetched.filter((line) => /SUBJECT|BODYSTRUCTURE|BODY\.PEEK\[\d/.test(line))).toEqual([])
+    }
   })
 
   it('sends subject, text and cut mark only, once, for all mails together', async () => {

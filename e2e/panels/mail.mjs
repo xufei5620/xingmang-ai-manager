@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。 */
-function installFakeHost() {
+function installFakeHost({ agreed = true } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -14,11 +14,21 @@ function installFakeHost() {
     authenticated: true, sessionRevision, lease: { siteId: 'xm', userId, sessionRevision }, account: { userId, username: `member-${userId}`, displayName: `客户 ${userId}`, group: 'default' },
     restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
   })
-  const mail = service({
+  const mailCalls = []
+  window.mailCalls = mailCalls
+  const mail = new Proxy(service({
     subscribe: quiet,
-    getState: async () => ok((await fixtures()).mailState),
+    getState: async () => {
+      const { mailState } = await fixtures()
+      return ok(agreed ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null })
+    },
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
+  }), {
+    get: (target, name) => (...values) => {
+      mailCalls.push(name)
+      return target[name](...values)
+    },
   })
   window.signInAs = (userId, sessionRevision) => {
     for (const listener of [...accountListeners]) listener({ type: 'session-changed', session: sessionOf(userId, sessionRevision) })
@@ -211,6 +221,27 @@ export default function register({ check, open }) {
       await page.evaluate(() => { window.signInAs(7, 4) })
       await openReply()
       assert.equal(await instruction.inputValue(), '')
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('leaving the mail setup without agreeing starts nothing, and it still waits there', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
+    try {
+      await page.addInitScript(installFakeHost, { agreed: false })
+      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      const entry = page.getByRole('button', { name: '每日邮件' })
+      const agree = page.getByRole('button', { name: '同意并开始' })
+      await entry.click()
+      await agree.waitFor()
+      await page.getByRole('button', { name: '暂不使用' }).click()
+      await agree.waitFor({ state: 'detached' })
+      await entry.click()
+      await agree.waitFor()
+      const calls = await page.evaluate(() => window.mailCalls)
+      assert.deepEqual([...new Set(calls)].sort(), ['getState', 'subscribe'])
     } finally {
       await page.close()
     }

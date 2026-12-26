@@ -198,7 +198,7 @@ export function draftKey(source: { optionId: string } | { instruction: string })
   return 'optionId' in source ? `option:${source.optionId}` : `custom:${source.instruction.trim().replace(/\s+/g, ' ')}`
 }
 
-/** 同意之前要看的说明。给客户用之前要 Alex 看过，改字也要先问他。 */
+/** 同意之前要看的说明。2026-12-27 原文已同意，一个字都不改；要改先问 Alex。 */
 export function describeDisclosure(modelName: string): string {
   const gap = (side: 'left' | 'right') => /^[a-z0-9]$/i.test((side === 'left' ? modelName[0] : modelName.at(-1)) ?? '') ? ' ' : ''
   return `未过滤的邮件，标题和正文将经星芒服务器发送给${gap('left')}${modelName}${gap('right')}分析。发件人和收件时间不会发送。生成回信草稿或翻译时，会再发送一次该邮件。自动过滤无法保证识别全部隐私邮件。可以随时关闭并删除本机的汇报。`
