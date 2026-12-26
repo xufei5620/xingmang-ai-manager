@@ -96,7 +96,7 @@ export function createFakeDisk(): FakeDisk {
   return { files: new Map(), isBroken: false, isEncrypted: true, isProfileLost: false }
 }
 
-function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean): MailStore {
+function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean, onUse: () => void): MailStore {
   const read = <T>(name: string, parse: (value: unknown) => T | null): T | null => {
     const content = disk.files.get(`${owner}/${name}`)
     if (content === undefined) return null
@@ -105,6 +105,7 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
     return value
   }
   const run = async (work: () => void) => {
+    onUse()
     await Promise.resolve()
     if (!disk.isEncrypted) return
     if (disk.isBroken) throw new MailStoreError('邮件汇报保存失败')
@@ -115,6 +116,7 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
   return {
     sessionOnly: !disk.isEncrypted,
     async load() {
+      onUse()
       await Promise.resolve()
       if (disk.isBroken) throw new MailStoreError('邮件汇报读取失败')
       const reports = [...disk.files.keys()].filter((name) => name.startsWith(`${owner}/reports/`)).map((name) => read(name.slice(owner.length + 1), parseMailReport)!)
@@ -185,6 +187,11 @@ export function codeOf(result: UiResult<unknown, string>): string {
   return result.ok ? 'ok' : result.error.code
 }
 
+/** 一圈能走完这时候排着的所有 promise 和 nextTick。 */
+function waitOneRound(): Promise<void> {
+  return new Promise((resolve) => { setImmediate(resolve) })
+}
+
 let requestCount = 0
 export function nextRequestId(): string {
   requestCount += 1
@@ -201,8 +208,12 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
   const errors: unknown[] = []
   const opened: string[] = []
   const acquired: number[] = []
+  // 碰过几次外面的东西：硬盘、邮箱、模型、开关、通知。
+  let uses = 0
+  const countUse = () => { uses += 1 }
   const limiter: UnattendedRateLimiter = {
     acquire() {
+      countUse()
       acquired.push(model.calls.length)
       return Promise.resolve()
     },
@@ -221,12 +232,12 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
       let quiet = 0
       // 模型一直不回的用例等到头也就几百圈。
       for (let round = 0; round < 500 && quiet < 30; round += 1) {
-        await new Promise((resolve) => { setImmediate(resolve) })
+        await waitOneRound()
         quiet = bench.service.countRunning() === 0 ? quiet + 1 : 0
       }
     },
     async until(condition) {
-      for (let round = 0; round < 5_000 && !condition(); round += 1) await new Promise((resolve) => { setImmediate(resolve) })
+      for (let round = 0; round < 5_000 && !condition(); round += 1) await waitOneRound()
       if (!condition()) throw new Error('condition never became true')
     },
     async advance(ms) {
@@ -236,8 +247,11 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
         if (!next) break
         timers.delete(next)
         bench.clock = new Date(Math.max(next.at, bench.clock.getTime()))
+        const usesBefore = uses
         next.callback()
-        await bench.settle()
+        // 往前拨十几天，心跳要响几千次，几乎都是空响：什么都没碰、没有活在跑，就不用等满那三十圈。
+        for (let round = 0; round < 3; round += 1) await waitOneRound()
+        if (uses !== usesBefore || bench.service.countRunning() > 0) await bench.settle()
       }
       bench.clock = new Date(target)
       await bench.settle()
@@ -263,17 +277,39 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
     },
   }
   const service = createMailService({
-    createStore: (owner, isCurrent) => createDiskStore(disk, realmOwnerKey(owner), isCurrent),
-    model, limiter, setTimer, startDelay: () => 0,
+    createStore: (owner, isCurrent) => createDiskStore(disk, realmOwnerKey(owner), isCurrent, countUse),
+    model: {
+      listOptions(...values) {
+        countUse()
+        return model.listOptions(...values)
+      },
+      complete(...values) {
+        countUse()
+        return model.complete(...values)
+      },
+    },
+    limiter, setTimer, startDelay: () => 0,
     now: () => bench.clock,
-    readFeatureOff: () => Promise.resolve(bench.featureOff),
+    readFeatureOff() {
+      countUse()
+      return Promise.resolve(bench.featureOff)
+    },
     openUrl(url) {
       opened.push(url)
       return Promise.resolve(true)
     },
-    notifyReminder: (notice) => { notices.push(notice) },
-    onError: (error) => { errors.push(error) },
-    openSocket: (host) => servers[hostOf[host]!].openSocket(host),
+    notifyReminder(notice) {
+      countUse()
+      notices.push(notice)
+    },
+    onError(error) {
+      countUse()
+      errors.push(error)
+    },
+    openSocket(host) {
+      countUse()
+      return servers[hostOf[host]!].openSocket(host)
+    },
   })
   Object.assign(bench, { service })
   service.subscribe((event) => { events.push(event) })
