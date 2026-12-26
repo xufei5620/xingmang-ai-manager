@@ -262,6 +262,31 @@ test('the Claude component sync compiles the client parser first and keeps the u
   }
 })
 
+// The two speech models are pinned in the script, so there is nothing to poll for: a person runs it
+// once, and nothing about the run can be chosen from outside.
+test('the speech model sync only runs by hand, on main with the opt-in, with the upload key in its one step', () => {
+  const parsed = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-speech-models-cos.yml'), 'utf8'))
+  assert.deepEqual(parsed.on, { workflow_dispatch: null })
+  assert.deepEqual(parsed.permissions, { contents: 'read' })
+  assert.deepEqual(parsed.concurrency, { group: 'cos-speech-models-publish', 'cancel-in-progress': false })
+  assert.deepEqual(Object.keys(parsed.jobs), ['sync'])
+  const { sync } = parsed.jobs
+  assert.equal(sync.if, "${{ github.repository == 'xufei5620/xingmang-ai-manager' && github.ref == 'refs/heads/main' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' }}")
+  assert.equal(sync.environment, 'cos-sync')
+  assert.equal(sync['runs-on'], 'ubuntu-latest')
+  assert.equal(sync.permissions, undefined)
+  assert.equal(sync.env, undefined)
+  // The same names every other sync reads: no new secret, no new variable.
+  const upload = sync.steps.at(-1)
+  assert.deepEqual(upload.env, Object.fromEntries(Object.entries(componentsWorkflow.jobs.sync.steps.at(-1).env).filter(([name]) => name !== 'CLAUDE_COMPONENTS_PART')))
+  assert.deepEqual(sync.steps.filter((step) => step.run).map((step) => step.run), ['node scripts/sync-speech-models-cos.cjs'])
+  assert.equal(sync.steps.find((step) => /actions\/checkout@/.test(step.uses || '')).with['persist-credentials'], false)
+  for (const step of sync.steps.filter((entry) => entry.uses)) {
+    assert.match(step.uses, /^[^@]+@[a-f0-9]{40}$/)
+    assert.equal(step.env, undefined)
+  }
+})
+
 // agy's Windows binary is checked with Windows' own Authenticode and its Mac archive with codesign
 // and lipo, so the one job runs once on each system. The two runs write different index files
 // (windows.json, macos.json) and checksum-named binaries, so they run side by side; the family
