@@ -65,10 +65,11 @@ export type AutomationConversationEvent = { readonly conversationId: string } & 
   | { readonly type: 'turn-started'; readonly clientRequestId: string | null }
   /** 出了字或做了一步。 */
   | { readonly type: 'progress' }
+  /** 要回答的里面有保密的，canRemember 是 false。 */
   | { readonly type: 'waiting'; readonly kind: 'answer' | 'confirmation'; readonly requestId: string; readonly canRemember: boolean }
   /** 客户答了或批准了，AI 接着做。 */
   | { readonly type: 'resolved' }
-  | { readonly type: 'completed'; readonly text: string; readonly costLabel?: string | null }
+  | { readonly type: 'completed'; readonly text: string; readonly costLabel?: string | null; readonly stillOpen?: boolean }
   | ({ readonly type: 'stopped' } & AutomationTurnEnd)
   | ({ readonly type: 'failed'; readonly reason: AutomationFailureReason } & AutomationTurnEnd)
 )

@@ -52,11 +52,16 @@ describe('hosted conversations for scheduled tasks', () => {
     expect(await port.decline({ lease: alice, conversationId, requestId: waiting.requestId })).toBe(false)
     void turn.ask([])
     expect(events.at(-1)).toMatchObject({ type: 'waiting', kind: 'answer', canRemember: true })
+    const [, , , , asked] = events
+    if (asked?.type !== 'waiting') throw new Error('not waiting')
+    await chats.port.respondQuestion({ lease: alice, conversationId, requestId: asked.requestId, answers: {} })
+    void turn.ask([{ id: 'q1', question: '店铺名', multiSelect: false, options: [] }, { id: 'q2', question: '密码', multiSelect: false, options: [], secretInput: true }])
+    expect(events.at(-1)).toMatchObject({ type: 'waiting', kind: 'answer', canRemember: false })
     turn.complete('做好了')
     expect(events.map(({ type }) => type)).toEqual([
-      'turn-started', 'progress', 'waiting', 'resolved', 'waiting', 'resolved', 'completed',
+      'turn-started', 'progress', 'waiting', 'resolved', 'waiting', 'resolved', 'waiting', 'resolved', 'completed',
     ])
-    expect(events.at(-1)).toEqual({ conversationId, type: 'completed', text: '做好了' })
+    expect(events.at(-1)).toEqual({ conversationId, type: 'completed', text: '做好了', stillOpen: false })
   })
 
   it('refuses every call once the sign-in has changed', async () => {
@@ -114,6 +119,9 @@ describe('hosted conversations for scheduled tasks', () => {
     await send(await open())
     chats.turns[1].fail()
     expect(events.at(-1)).toMatchObject({ type: 'failed', hasProgress: false, stillOpen: true })
+    await send(await open())
+    chats.turns[2].complete('做好了')
+    expect(events.at(-1)).toMatchObject({ type: 'completed', stillOpen: true })
   })
 
   it('sends nothing before the entrance is there, and listens to the newest one only', async () => {
