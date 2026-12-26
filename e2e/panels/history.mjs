@@ -20,6 +20,21 @@ export default function register({ check, open }) {
     await page.locator('.conversation').waitFor()
   })
 
+  check('opening a conversation puts the cursor in the input unless the keyboard is already somewhere else', async (page) => {
+    await openHistory()
+    await row(page, '订单表格').locator('.history-open').click()
+    await page.locator('.conversation textarea').waitFor()
+    await page.keyboard.type('abc')
+    assert.equal(await page.locator('.conversation textarea').inputValue(), 'abc')
+
+    await openHistory()
+    // 点开的同时焦点已经在左侧栏上，不能被抢走。
+    await page.locator('.xm-nav-item').first().focus()
+    await row(page, '订单表格').locator('.history-open').evaluate((element) => element.click())
+    await page.locator('.conversation textarea').waitFor()
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('xm-nav-item')), true)
+  })
+
   check('renaming saves on Enter, ignores Enter while composing, and gives up on Escape', async (page) => {
     await openHistory()
     async function rename(title) {
