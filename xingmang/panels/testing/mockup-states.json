@@ -467,6 +467,10 @@
     "page": "home",
     "script": "tmAct('tmx:video:undo')"
   },
+  "多AI分工27_设为Bot带记忆": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');S.tm.qa=tqd();tmAct('tmbot')"
+  },
   "多AI分工_深色1_任务清单": {
     "page": "home",
     "script": "S.theme='dark';tmAct('tmx:week:plan');"
@@ -487,9 +491,305 @@
     "page": "home",
     "script": "S.theme='dark';tmAct('tmx:week:done');tmAct('tmbot')"
   },
+  "多AI分工_深色6_设为Bot带记忆": {
+    "page": "home",
+    "script": "S.theme='dark';tmAct('tmx:week:done');S.tm.qa=tqd();tmAct('tmbot')"
+  },
   "对话_更多操作": {
     "page": "p-tao",
     "script": "$('[data-dd=\"tmm\"]').click()"
+  },
+  "对话状态01_正在启动": {
+    "page": "p-chat",
+    "script": "chs('con');draw();chpos()"
+  },
+  "对话状态02_正在思考": {
+    "page": "p-chat",
+    "script": "chs('thk');draw();chpos()"
+  },
+  "对话状态03_思考过程展开": {
+    "page": "p-chat",
+    "script": "chs('thkx');draw();chpos()"
+  },
+  "对话状态04_正在运行命令": {
+    "page": "p-chat",
+    "script": "chs('run');draw();chpos()"
+  },
+  "对话状态05_步骤展开": {
+    "page": "p-chat",
+    "script": "chs('runx');draw();chpos()"
+  },
+  "对话状态06_正在回答": {
+    "page": "p-chat",
+    "script": "chs('txt');draw();chpos()"
+  },
+  "对话状态07_已停止": {
+    "page": "p-chat",
+    "script": "chs('stop');draw();chpos()"
+  },
+  "对话状态08_回答完成": {
+    "page": "p-chat",
+    "script": "chs('end');draw();chpos()"
+  },
+  "对话状态09_处理过程展开": {
+    "page": "p-chat",
+    "script": "chs('endp');draw();chpos()"
+  },
+  "对话状态10_命令和输出": {
+    "page": "p-chat",
+    "script": "chs('endc');draw();chpos()"
+  },
+  "对话状态11_文件改动展开": {
+    "page": "p-chat",
+    "script": "chs('endf');draw();chpos()"
+  },
+  "对话状态12_批准运行命令": {
+    "page": "p-chat",
+    "script": "chs('cmd');draw();chpos()"
+  },
+  "对话状态13_批准运行命令_查看命令": {
+    "page": "p-chat",
+    "script": "chs('cmdx');draw();chpos()"
+  },
+  "对话状态14_批准运行命令_无说明": {
+    "page": "p-chat",
+    "script": "chs('raw');draw();chpos()"
+  },
+  "对话状态15_批准修改文件": {
+    "page": "p-chat",
+    "script": "chs('edit');draw();chpos()"
+  },
+  "对话状态16_批准修改文件_查看改动": {
+    "page": "p-chat",
+    "script": "chs('editx');draw();chpos()"
+  },
+  "对话状态17_批准删除文件": {
+    "page": "p-chat",
+    "script": "chs('del');draw();chpos()"
+  },
+  "对话状态18_批准删除_未识别文件": {
+    "page": "p-chat",
+    "script": "chs('delx');draw();chpos()"
+  },
+  "对话状态19_批准_子智能体": {
+    "page": "p-chat",
+    "script": "chs('sub');draw();chpos()"
+  },
+  "对话状态20_已拒绝": {
+    "page": "p-chat",
+    "script": "chs('no');draw();chpos()"
+  },
+  "对话状态21_未发送": {
+    "page": "p-chat",
+    "script": "chs('un');draw();chpos()"
+  },
+  "对话状态22_回答失败": {
+    "page": "p-chat",
+    "script": "chs('res');draw();chpos()"
+  },
+  "对话状态23_网络中断": {
+    "page": "p-chat",
+    "script": "chs('net');draw();chpos()"
+  },
+  "对话状态24_重启后中断": {
+    "page": "p-chat",
+    "script": "chs('cut');draw();chpos()"
+  },
+  "对话状态25_余额不足": {
+    "page": "p-chat",
+    "script": "chs('bal');draw();chpos()"
+  },
+  "对话状态26_充值后继续": {
+    "page": "p-chat",
+    "script": "chs('paid');draw();chpos()"
+  },
+  "对话状态27_未安装": {
+    "page": "p-chat",
+    "script": "chs('ins');draw();chpos()"
+  },
+  "对话状态28_正在安装": {
+    "page": "p-chat",
+    "script": "chs('insr');draw();chpos()"
+  },
+  "对话状态29_登录已失效": {
+    "page": "p-chat",
+    "script": "chs('auth');draw();chpos()"
+  },
+  "对话状态30_上下文已满": {
+    "page": "p-chat",
+    "script": "chs('full');draw();chpos()"
+  },
+  "对话状态31_模型不可用": {
+    "page": "p-chat",
+    "script": "chs('mod');draw();chpos()"
+  },
+  "对话状态32_正在读取对话": {
+    "page": "p-chat",
+    "script": "chs('load');draw();chpos()"
+  },
+  "对话状态33_内容读取失败": {
+    "page": "p-chat",
+    "script": "chs('bad');draw();chpos()"
+  },
+  "对话状态34_较早内容读取失败": {
+    "page": "p-chat",
+    "script": "chs('old');draw();chpos()"
+  },
+  "对话状态35_排版样式": {
+    "page": "p-chat",
+    "script": "chs('md');draw();chpos()"
+  },
+  "对话状态36_长代码": {
+    "page": "p-chat",
+    "script": "chs('long');draw();chpos()"
+  },
+  "对话状态37_宽表格": {
+    "page": "p-chat",
+    "script": "chs('lt');draw();chpos()"
+  },
+  "对话状态38_长提问": {
+    "page": "p-chat",
+    "script": "chs('lq');draw();chpos()"
+  },
+  "对话状态39_回到最新": {
+    "page": "p-chat",
+    "script": "chs('up');draw();chpos()"
+  },
+  "对话状态40_上下文用量": {
+    "page": "p-chat",
+    "script": "chs('end');S.cvs.chat.sb=1;draw();document.querySelector('.cbx .jn [data-dd^=vc]').click()"
+  },
+  "对话状态41_计划待确认": {
+    "page": "p-chat",
+    "script": "chs('plan');draw();chpos()"
+  },
+  "对话状态42_批准删除文件_查看命令": {
+    "page": "p-chat",
+    "script": "chs('delc');draw();chpos()"
+  },
+  "对话状态43_批准运行命令_多条命令": {
+    "page": "p-chat",
+    "script": "chs('multi');draw();chpos()"
+  },
+  "对话状态44_批准运行命令_管理员权限": {
+    "page": "p-chat",
+    "script": "chs('adm');draw();chpos()"
+  },
+  "对话状态45_批准_内容不完整": {
+    "page": "p-chat",
+    "script": "chs('part');draw();chpos()"
+  },
+  "对话状态46_文件改动_可能不全": {
+    "page": "p-chat",
+    "script": "chs('endm');draw();chpos()"
+  },
+  "对话状态_深色1_正在回答": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('txt');draw();chpos()"
+  },
+  "对话状态_深色2_批准删除文件": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('del');draw();chpos()"
+  },
+  "对话状态_深色3_文件改动展开": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('endf');draw();chpos()"
+  },
+  "对话状态_深色4_网络中断": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('net');draw();chpos()"
+  },
+  "对话状态_深色5_排版样式": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('md');draw();chpos()"
+  },
+  "对话状态_深色6_宽表格": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('lt');draw();chpos()"
+  },
+  "对话状态_深色7_批准_内容不完整": {
+    "page": "p-chat",
+    "script": "S.theme='dark';chs('part');draw();chpos()"
+  },
+  "AI提问01_单选": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one')"
+  },
+  "AI提问02_已选择": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{a:{0:[0]}})"
+  },
+  "AI提问03_多题多选": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},i:1})"
+  },
+  "AI提问04_其他答案": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{t:{0:'网页，可转发链接'}})"
+  },
+  "AI提问05_仅填写": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},i:2})"
+  },
+  "AI提问06_保密内容": {
+    "page": "p-tao",
+    "script": "S.asked='yes';qnew('tao','key',{t:{0:'sk12345678901'}})"
+  },
+  "AI提问07_已回答": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},st:'done'})"
+  },
+  "AI提问08_保密内容已填写": {
+    "page": "p-tao",
+    "script": "S.asked='yes';qnew('tao','key',{t:{0:'x'},st:'done'})"
+  },
+  "AI提问09_已跳过": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{st:'skip'})"
+  },
+  "AI提问10_已过期": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{st:'exp'})"
+  },
+  "AI提问11_补充回答": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{was:'skip',late:1,a:{0:[1]}})"
+  },
+  "AI提问12_智能编程窗口": {
+    "page": "home",
+    "script": "to('c-tao');qnew('tao_cc','re')"
+  },
+  "AI提问13_桌面通知": {
+    "page": "desk",
+    "script": "S.dsk.qn=1;qnew('new','one')"
+  },
+  "AI提问14_历史对话待回答": {
+    "page": "project",
+    "script": "S.wq=1;auqs('ask')"
+  },
+  "AI提问15_左侧入口数字": {
+    "page": "home",
+    "script": "S.wq=1"
+  },
+  "AI提问16_分工中的提问": {
+    "page": "home",
+    "script": "tmAct('tmx:week:qst')"
+  },
+  "AI提问17_多个AI同时提问": {
+    "page": "home",
+    "script": "tmAct('tmx:week:qst2')"
+  },
+  "AI提问18_分工中已回答": {
+    "page": "home",
+    "script": "tmAct('tmx:week:qst');qAct('qko:0');qAct('qkgo');tmcl()"
+  },
+  "AI提问_深色1_单选": {
+    "page": "p-new",
+    "script": "S.theme='dark';S.nw.k=1;S.cvs.new.u=2;qnew('new','one')"
+  },
+  "AI提问_深色2_多题多选": {
+    "page": "p-new",
+    "script": "S.theme='dark';S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},i:1})"
   },
   "应用中心": {
     "page": "apps",
@@ -907,9 +1207,33 @@
     "page": "apps",
     "script": "to('bots');btAct('bx:sale:ok');to('bt-sale')"
   },
-  "应用7_Bot_对账2待确认": {
+  "应用7_Bot_对账2待回答": {
     "page": "apps",
     "script": "to('bots');to('bt-sale')"
+  },
+  "应用7_Bot_提问1_以后按此处理": {
+    "page": "apps",
+    "script": "to('bots');to('bt-sale');qAct('qko:0');qAct('qkk')"
+  },
+  "应用7_Bot_提问2_本次未运行": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:ask2');to('bt-sale')"
+  },
+  "应用7_Bot_提问3_重新启动后": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:askl');to('bt-sale');qAct('qko:0')"
+  },
+  "应用7_Bot_提问4_已停止": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:stp');to('bt-sale')"
+  },
+  "应用7_Bot_提问5_桌面通知": {
+    "page": "desk",
+    "script": "S.dsk.qid='bt-sale';bqq();S.dsk.qn=1"
+  },
+  "应用7_Bot_提问_深色": {
+    "page": "apps",
+    "script": "S.theme='dark';to('bots');to('bt-sale')"
   },
   "应用7_Bot_对账3余额不足": {
     "page": "apps",
@@ -946,6 +1270,18 @@
   "自动任务_新建任务_填写中": {
     "page": "auto",
     "script": "doit(\"newauto\");S.ae.say=\"每天整理订单\";S.ae.dirt=1;draw()"
+  },
+  "自动任务_待回答": {
+    "page": "auto",
+    "script": "auqs('ask')"
+  },
+  "自动任务_本次未运行": {
+    "page": "auto",
+    "script": "auqs('skip');draw();document.querySelector('[data-k=au]').scrollTop=9999"
+  },
+  "自动任务_对话中回答": {
+    "page": "auto",
+    "script": "auqs('ask');to('p-sale');qAct('qko:0');qAct('qkk')"
   },
   "技能插件": {
     "page": "skill",
@@ -1666,5 +2002,29 @@
   "停下5_生成图片排队中": {
     "page": "home",
     "script": "S.gst='queue';to('gen');S.fr=null"
+  },
+  "先开放1_首页": {
+    "page": "home",
+    "script": "S.fw=[];"
+  },
+  "先开放2_历史对话": {
+    "page": "project",
+    "script": "S.fw=[];"
+  },
+  "先开放3_账号菜单": {
+    "page": "home",
+    "script": "S.fw=[];S.pop='menu'"
+  },
+  "先开放4_添加内容": {
+    "page": "home",
+    "script": "S.fw=[];draw();document.querySelector('.pls').click()"
+  },
+  "先开放5_搜索": {
+    "page": "home",
+    "script": "S.fw=[];doit('search')"
+  },
+  "先开放_深色": {
+    "page": "home",
+    "script": "S.theme='dark';S.fw=[];"
   }
 }
