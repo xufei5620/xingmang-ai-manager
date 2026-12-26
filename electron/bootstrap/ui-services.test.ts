@@ -1,0 +1,659 @@
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { App, BrowserWindow, IpcMain, NativeTheme } from 'electron'
+import { createAccountWorkGate } from '../account-work-gate'
+import type { BillingAdapterOptions } from '../adapters/billing'
+import type { PaymentWindowTerminalEvent } from '../payment-window'
+import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
+import { installPlatformAppearanceObserver } from '../platform/install-system-api'
+import { uiBridgeEventChannels, uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
+import { registerUiBridgeHandlers } from '../ui-bridge/register'
+import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
+import {
+  createUnsupportedAccountService,
+  createUnsupportedChatService,
+  createUiServicesHost,
+  resolveUiShellSelection,
+  type UiBillingClient,
+  type UiServicesHostOptions,
+  type UiWindowTarget,
+} from './ui-services'
+
+const createdDirs: string[] = []
+
+async function makeTempUserDataDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-ui-services-'))
+  createdDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  await Promise.all(createdDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })))
+})
+
+class FakeWindow extends EventEmitter {
+  destroyed = false
+  visible = true
+  minimized = false
+  maximized = false
+  focused = true
+  minimizeCount = 0
+  closeCount = 0
+  webContents = {
+    isDestroyed: () => false,
+    getURL: () => 'xingmang://app/index.html',
+    mainFrame: { url: 'xingmang://app/index.html', detached: false, isDestroyed: () => false, send: vi.fn() },
+  }
+
+  isDestroyed() { return this.destroyed }
+  isVisible() { return this.visible }
+  isMinimized() { return this.minimized }
+  isMaximized() { return this.maximized }
+  isFocused() { return this.focused }
+  minimize() {
+    this.minimizeCount += 1
+    this.minimized = true
+    this.focused = false
+    this.emit('minimize')
+  }
+  maximize() {
+    this.maximized = true
+    this.emit('maximize')
+  }
+  unmaximize() {
+    this.maximized = false
+    this.emit('unmaximize')
+  }
+  close() {
+    this.closeCount += 1
+    this.emit('closed')
+  }
+}
+
+function createFakeAccountClient(): UiBillingClient {
+  return {
+    capabilities: {
+      supportsBilling: true,
+      supportsSubscriptions: true,
+      supportsSubscriptionPreference: true,
+      supportsSubscriptionPayment: true,
+      supportsSubscriptionBalancePurchase: true,
+    },
+    getActiveSiteId: () => 'solov',
+    getSessionRevision: () => 1,
+    getSessionState: () => ({ authenticated: false, account: null, restoring: null }),
+    getBalance: vi.fn(),
+    getTopupInfo: vi.fn(),
+    quoteTopupAmount: vi.fn(),
+    createTopupPayment: vi.fn(),
+    listTopupOrders: vi.fn(),
+    redeemTopupCode: vi.fn(),
+    transferAffiliateQuota: vi.fn(),
+    listSubscriptionPlans: vi.fn(),
+    getSubscriptionSelf: vi.fn(),
+    updateSubscriptionPreference: vi.fn(),
+    createSubscriptionPayment: vi.fn(),
+    purchaseSubscriptionWithBalance: vi.fn(),
+  }
+}
+
+function createHostHarness(userDataDirectory: string, activeUi: 'classic' | '1.0', trialSwitchAllowed = true, overrides: Partial<UiServicesHostOptions> = {}) {
+  const win = new FakeWindow()
+  let released = false
+  const registered: string[] = []
+  const unregisterSpy = vi.fn()
+  const onAccountBalance = vi.fn()
+  const onRendererActivity = vi.fn()
+  const relaunchApp = vi.fn(async () => true)
+  const billingCalls: Array<{ name: string; arg?: unknown }> = []
+  let capturedAdapterOptions: BillingAdapterOptions | null = null
+
+  const fakeBillingAdapter = {
+    service: {
+      getCapabilities: vi.fn(async () => ({ ok: true as const, data: {} as never })),
+      getBalance: vi.fn(async () => ({ ok: true as const, data: {} as never })),
+      topup: {
+        getTopupInfo: vi.fn(),
+        quoteTopupAmount: vi.fn(),
+        createTopupPayment: vi.fn(),
+        closePaymentWindow: vi.fn(),
+        listTopupOrders: vi.fn(),
+        redeemTopupCode: vi.fn(),
+        transferAffiliateQuota: vi.fn(),
+        openInvoicePortal: vi.fn(),
+      },
+      subscription: {
+        listPlans: vi.fn(),
+        getSelf: vi.fn(),
+        updateBillingPreference: vi.fn(),
+        createSubscriptionPayment: vi.fn(),
+        purchaseWithBalance: vi.fn(),
+        closePaymentWindow: vi.fn(),
+      },
+      subscribe: vi.fn(() => () => {}),
+    },
+    onPaymentTerminal: vi.fn((event: PaymentWindowTerminalEvent) => billingCalls.push({ name: 'onPaymentTerminal', arg: event })),
+    onSessionChanged: vi.fn(() => billingCalls.push({ name: 'onSessionChanged' })),
+    suspendPayment: vi.fn(() => billingCalls.push({ name: 'suspendPayment' })),
+    resumePayment: vi.fn(() => billingCalls.push({ name: 'resumePayment' })),
+    startBalanceRefresh: vi.fn(() => billingCalls.push({ name: 'startBalanceRefresh' })),
+    setForeground: vi.fn((fg: boolean) => billingCalls.push({ name: 'setForeground', arg: fg })),
+    onOnline: vi.fn(() => billingCalls.push({ name: 'onOnline' })),
+    onAccountUsageChanged: vi.fn((ev: { scope: string }) => billingCalls.push({ name: 'onAccountUsageChanged', arg: ev })),
+    dispose: vi.fn(() => billingCalls.push({ name: 'dispose' })),
+  }
+
+  let readyResolve: () => void = () => {}
+  const accountSessionReady = new Promise<void>((resolve) => {
+    readyResolve = resolve
+  })
+
+  const uiShell = resolveUiShellSelection({
+    isPackaged: !trialSwitchAllowed,
+    metadata: { xingmangUi: activeUi === '1.0' ? '1.0' : 'classic', xingmangLocalBuild: trialSwitchAllowed },
+    env: {},
+    userDataDirectory,
+    appRootDirectory: 'C:\\app',
+    mainDirectory: 'C:\\app\\dist-electron',
+  })
+
+  const options: UiServicesHostOptions = {
+    uiShell: {
+      ...uiShell,
+      activeUi,
+      trialSwitchAllowed,
+      customWindowButtons: activeUi === '1.0',
+      trayUiSwitch: trialSwitchAllowed
+        ? { targetUi: activeUi === '1.0' ? 'classic' : '1.0', label: activeUi === '1.0' ? '切回经典界面' : '切回 1.0 新界面' }
+        : null,
+    },
+    userDataDirectory,
+    urlPolicy: { rendererRoot: 'C:\\app\\dist-panels', packagedBaseUrl: 'xingmang://app/' },
+    runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    mainWindow: () => win as unknown as UiWindowTarget,
+    isRendererReleased: () => released,
+    readTheme: () => 'light',
+    platform: 'win32',
+    accountClient: createFakeAccountClient(),
+    assertReady: vi.fn(),
+    accountWork: createAccountWorkGate({ assertReady: () => {}, revision: () => 1 }),
+    accountSessionReady,
+    paymentWindow: { open: vi.fn(), openUrl: vi.fn(), close: vi.fn(), isOpen: () => false },
+    onAccountBalance,
+    onRendererActivity,
+    relaunchApp,
+    billingAdapterFactory: (adapterOptions) => {
+      capturedAdapterOptions = adapterOptions
+      return fakeBillingAdapter as never
+    },
+    registerBridge: (bridgeOptions) => {
+      registered.push(...Object.values(uiBridgeInvokeChannels))
+      void bridgeOptions
+      return unregisterSpy
+    },
+    ...overrides,
+  }
+
+  const host = createUiServicesHost(options)
+  return {
+    win,
+    host,
+    registered,
+    unregisterSpy,
+    onAccountBalance,
+    onRendererActivity,
+    relaunchApp,
+    billingCalls,
+    fakeBillingAdapter,
+    getCapturedAdapterOptions: () => capturedAdapterOptions,
+    resolveSessionReady: () => readyResolve(),
+    setReleased: (next: boolean) => { released = next },
+  }
+}
+
+describe('ui-services bootstrap host', () => {
+  it('resolves renderer root, preload path, custom window buttons, and trial switch rules', async () => {
+    const dir = await makeTempUserDataDir()
+    const classic = resolveUiShellSelection({
+      isPackaged: true,
+      metadata: { xingmangLocalBuild: true },
+      userDataDirectory: dir,
+      appRootDirectory: 'C:\\app',
+      mainDirectory: 'C:\\app\\dist-electron',
+    })
+    expect(classic).toEqual({
+      packagedUi: 'classic',
+      trialSwitchAllowed: false,
+      activeUi: 'classic',
+      rendererRoot: path.join('C:\\app', 'dist'),
+      preloadPath: path.join('C:\\app\\dist-electron', 'preload.js'),
+      customWindowButtons: false,
+      trayUiSwitch: null,
+    })
+
+    const releaseV1 = resolveUiShellSelection({
+      isPackaged: true,
+      metadata: { xingmangUi: '1.0', xingmangLocalBuild: false, xingmangTestingBuild: false },
+      userDataDirectory: dir,
+      appRootDirectory: 'C:\\app',
+      mainDirectory: 'C:\\app\\dist-electron',
+    })
+    expect(releaseV1).toEqual({
+      packagedUi: '1.0',
+      trialSwitchAllowed: false,
+      activeUi: '1.0',
+      rendererRoot: path.join('C:\\app', 'dist-panels'),
+      preloadPath: path.join('C:\\app\\dist-electron', 'ui-bridge', 'preload.js'),
+      customWindowButtons: true,
+      trayUiSwitch: null,
+    })
+
+    const localV1 = resolveUiShellSelection({
+      isPackaged: true,
+      metadata: { xingmangUi: '1.0', xingmangLocalBuild: true },
+      userDataDirectory: dir,
+      appRootDirectory: 'C:\\app',
+      mainDirectory: 'C:\\app\\dist-electron',
+    })
+    expect(localV1.trayUiSwitch).toEqual({ targetUi: 'classic', label: '切回经典界面' })
+
+    await writeUiTrialPreference(dir, 'classic')
+    const switchedToClassic = resolveUiShellSelection({
+      isPackaged: true,
+      metadata: { xingmangUi: '1.0', xingmangLocalBuild: true },
+      userDataDirectory: dir,
+      appRootDirectory: 'C:\\app',
+      mainDirectory: 'C:\\app\\dist-electron',
+    })
+    expect(switchedToClassic.activeUi).toBe('classic')
+    expect(switchedToClassic.trayUiSwitch).toEqual({ targetUi: '1.0', label: '切回 1.0 新界面' })
+  })
+
+  it('restores or clears trial preference when relaunch is cancelled or throws (2691-7)', async () => {
+    const dir = await makeTempUserDataDir()
+    const canceledDir = await makeTempUserDataDir()
+    const fakeAccountClient = createFakeAccountClient()
+    const makeOptions = (userDataDirectory: string, relaunchApp: () => Promise<boolean>) => ({
+      uiShell: resolveUiShellSelection({
+        isPackaged: true,
+        metadata: { xingmangUi: '1.0', xingmangLocalBuild: true },
+        userDataDirectory,
+        appRootDirectory: 'C:\\app',
+        mainDirectory: 'C:\\app\\dist-electron',
+      }),
+      userDataDirectory,
+      urlPolicy: { rendererRoot: path.join(userDataDirectory, 'dist'), packagedBaseUrl: 'xingmang://app/' },
+      runtimeLog: { log: vi.fn(), exception: vi.fn() },
+      mainWindow: () => null,
+      readTheme: () => 'light' as const,
+      platform: 'win32' as const,
+      accountClient: fakeAccountClient,
+      assertReady: vi.fn(),
+      accountWork: createAccountWorkGate({ assertReady: () => {}, revision: () => 1 }),
+      accountSessionReady: Promise.resolve(),
+      paymentWindow: { open: vi.fn(), openUrl: vi.fn(), close: vi.fn(), isOpen: () => false },
+      onAccountBalance: vi.fn(),
+      onRendererActivity: vi.fn(),
+      relaunchApp,
+      billingAdapterFactory: () => ({
+        service: { subscribe: vi.fn(() => () => {}) } as never,
+        onPaymentTerminal: vi.fn(),
+        onSessionChanged: vi.fn(),
+        suspendPayment: vi.fn(),
+        resumePayment: vi.fn(),
+        startBalanceRefresh: vi.fn(),
+        setForeground: vi.fn(),
+        onOnline: vi.fn(),
+        onAccountUsageChanged: vi.fn(),
+        dispose: vi.fn(),
+      }) as never,
+      registerBridge: () => () => undefined,
+    })
+
+    // 无旧偏好时重开返回 false -> 清除刚写入的偏好，下次启动不意外切换
+    const hostFresh = createUiServicesHost(makeOptions(canceledDir, async () => false))
+    expect(await hostFresh.switchTrialUi()).toBe(false)
+    expect(readUiTrialPreferenceSync(canceledDir)).toBeNull()
+    hostFresh.dispose()
+
+    // 原先有 '1.0' 偏好，点击切回经典但重开被取消或抛错 -> 回滚为 '1.0'
+    await writeUiTrialPreference(dir, '1.0')
+    const hostCanceled = createUiServicesHost(makeOptions(dir, async () => false))
+    expect(await hostCanceled.switchTrialUi()).toBe(false)
+    expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+    hostCanceled.dispose()
+
+    const hostFailed = createUiServicesHost(makeOptions(dir, async () => {
+      throw new Error('relaunch blocked')
+    }))
+    await expect(hostFailed.switchTrialUi()).rejects.toThrow('relaunch blocked')
+    expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+    hostFailed.dispose()
+  })
+
+  it('returns UNSUPPORTED for every placeholder account and chat service method', async () => {
+    const account = createUnsupportedAccountService()
+    const chat = createUnsupportedChatService()
+
+    const accountSampleCalls = [
+      account.getCapabilities(),
+      account.getSession(),
+      account.login({ identifier: 'u', loginPassword: 'p' }),
+      account.submitTwoFactorCode({ twoFactorCode: '123456' }),
+      account.reauthenticate({ loginPassword: 'p' }),
+      account.getRememberedLogin(),
+      account.clearRememberedLogin(),
+      account.sendRegistrationCode({ email: 'u@example.test' }),
+      account.register({ username: 'u', email: 'u@example.test', registerPassword: 'p' }),
+      account.sendPasswordResetCode({ email: 'u@example.test' }),
+      account.resetPassword({ email: 'u@example.test', resetInput: 't', newLoginPassword: 'p' }),
+      account.listSavedAccounts(),
+      account.switchSavedAccount({ savedAccountId: 'a1' }),
+      account.removeSavedAccount({ savedAccountId: 'a1' }),
+      account.logout(),
+      account.getProfile(),
+      account.updateDisplayName({ displayName: 'd' }),
+      account.changePassword({ newPassword: 'p' }),
+      account.listLoginDevices(),
+      account.revokeLoginDevice({ deviceSessionId: 'd1' }),
+      account.revokeOtherLoginDevices(),
+    ]
+    for (const res of await Promise.all(accountSampleCalls)) {
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error.code).toBe('UNSUPPORTED')
+    }
+    expect(() => account.subscribe(() => {})()).not.toThrow()
+
+    const chatSampleCalls = [
+      chat.listProviders(),
+      chat.getDefaultProvider(),
+      chat.setDefaultProvider({ providerId: 'claude' }),
+      chat.getProviderOptions({ providerId: 'claude' }),
+      chat.getDefaults({ providerId: 'claude' }),
+      chat.updateDefaults({ providerId: 'claude' }),
+      chat.selectAttachments(),
+      chat.removeAttachment({ attachmentId: 'att-1' }),
+      chat.selectProjectFolder(),
+      chat.listConversations(),
+      chat.getConversation({ conversationId: 'c1' }),
+      chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),
+      chat.updateConversationOptions({ conversationId: 'c1' }),
+      chat.sendMessage({ clientRequestId: '6f3d1c2a-0b7e-4c55-9a0e-1d2f3a4b5c6d', conversationId: 'c1', text: 'hi' }),
+      chat.stopTurn({ conversationId: 'c1' }),
+      chat.respondInteractiveRequest({ kind: 'permission', conversationId: 'c1', requestId: 'r1', decision: 'allow-once' }),
+      chat.openInNativeApp({ conversationId: 'c1' }),
+      chat.forkConversationToCli({ conversationId: 'c1' }),
+      chat.compactContext({ conversationId: 'c1' }),
+      chat.getVoiceInputState(),
+      chat.downloadVoiceModel(),
+      chat.cancelVoiceModelDownload(),
+      chat.openSystemMicrophoneSettings(),
+      chat.startVoiceInput(),
+      chat.stopVoiceInput(),
+    ]
+    for (const res of await Promise.all(chatSampleCalls)) {
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error.code).toBe('UNSUPPORTED')
+    }
+    expect(() => chat.subscribe(() => {})()).not.toThrow()
+  })
+
+  it('registers nothing in classic mode while still allowing trial UI switch back to 1.0', async () => {
+    const dir = await makeTempUserDataDir()
+    const harness = createHostHarness(dir, 'classic', true)
+    expect(harness.registered).toEqual([])
+    expect(harness.host.billingService).toBeNull()
+    expect(harness.host.windowService).toBeNull()
+
+    harness.host.attachWindow(harness.win as unknown as UiWindowTarget)
+    harness.host.onOnline()
+    harness.host.onAccountChanged()
+    expect(harness.billingCalls).toEqual([])
+
+    await expect(harness.host.switchTrialUi()).resolves.toBe(true)
+    expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+    expect(harness.relaunchApp).toHaveBeenCalledOnce()
+
+    harness.host.dispose()
+  })
+
+  it('forwards all 9 billing lifecycle hooks, manages windowService, and disposes cleanly in 1.0 mode', async () => {
+    const dir = await makeTempUserDataDir()
+    const harness = createHostHarness(dir, '1.0', true)
+    expect(harness.registered).toHaveLength(Object.keys(uiBridgeInvokeChannels).length)
+    harness.host.attachWindow(harness.win as unknown as UiWindowTarget)
+
+    // 1. accountSessionReady settled -> setForeground + startBalanceRefresh
+    harness.resolveSessionReady()
+    await Promise.resolve()
+    expect(harness.billingCalls.slice(0, 2)).toEqual([
+      { name: 'setForeground', arg: true },
+      { name: 'startBalanceRefresh' },
+    ])
+
+    // 2. window events + renderer release
+    harness.win.emit('blur')
+    harness.win.focused = true
+    harness.win.emit('focus')
+    harness.setReleased(true)
+    harness.host.onRendererReleased()
+    expect(harness.billingCalls.slice(2)).toEqual([
+      { name: 'setForeground', arg: false },
+      { name: 'setForeground', arg: true },
+      { name: 'setForeground', arg: false },
+    ])
+
+    // 3–8. online, usage, payment suspend/account change/resume/terminal, balance observer
+    harness.host.onOnline()
+    harness.host.onAccountUsageChanged({ scope: 'chat' })
+    harness.host.onQuiesceBeforePaymentSuspend()
+    harness.host.onAccountChanged()
+    harness.host.onTransitionSettledBeforePaymentResume()
+    harness.host.onPaymentTerminal({ status: 'success', tradeNo: 'TN-1' })
+    expect(harness.billingCalls.slice(5)).toEqual([
+      { name: 'onOnline' },
+      { name: 'onAccountUsageChanged', arg: { scope: 'chat' } },
+      { name: 'suspendPayment' },
+      { name: 'onSessionChanged' },
+      { name: 'resumePayment' },
+      { name: 'onPaymentTerminal', arg: { status: 'success', tradeNo: 'TN-1' } },
+    ])
+
+    const balanceSample = {
+      siteId: 'xm' as const,
+      quota: 500_000,
+      usedQuota: 0,
+      quotaPerUnit: 500_000,
+      quotaDisplayType: 'USD',
+      usdExchangeRate: 1,
+      displayAmount: 1,
+    }
+    harness.getCapturedAdapterOptions()?.onBalanceRead?.({ siteId: 'xm', userId: 7, sessionRevision: 1 }, balanceSample)
+    expect(harness.onAccountBalance).toHaveBeenCalledWith(balanceSample)
+
+    // windowService interactions & state events
+    const events: UiWindowEvent[] = []
+    const unsub = harness.host.windowService!.subscribe((event) => events.push(event))
+    await expect(harness.host.windowService!.getState()).resolves.toEqual({
+      ok: true,
+      data: { platform: 'windows', maximized: false, theme: 'light' },
+    })
+    await expect(harness.host.windowService!.toggleMaximize()).resolves.toEqual({ ok: true, data: { maximized: true } })
+    harness.host.onThemeChanged('dark')
+    await expect(harness.host.windowService!.minimize()).resolves.toEqual({ ok: true, data: { minimized: true } })
+    await expect(harness.host.windowService!.reportReady({ busy: false, work: [] })).resolves.toEqual({
+      ok: true,
+      data: { recorded: true },
+    })
+    expect(harness.onRendererActivity).toHaveBeenCalledWith({ busy: false, work: [] })
+    expect(events).toEqual([
+      { type: 'state-changed', state: { platform: 'windows', maximized: true, theme: 'light' } },
+      { type: 'state-changed', state: { platform: 'windows', maximized: true, theme: 'dark' } },
+    ])
+    unsub()
+
+    // trial UI switch writes classic and relaunches
+    await expect(harness.host.switchTrialUi()).resolves.toBe(true)
+    expect(readUiTrialPreferenceSync(dir)).toBe('classic')
+
+    // idempotent dispose unregisters bridge, detaches window listeners, and disposes billing adapter once
+    const listenerCountBefore = harness.win.listenerCount('focus')
+    expect(listenerCountBefore).toBe(1)
+    harness.host.dispose()
+    harness.host.dispose()
+    expect(harness.unregisterSpy).toHaveBeenCalledOnce()
+    expect(harness.fakeBillingAdapter.dispose).toHaveBeenCalledOnce()
+    expect(harness.win.listenerCount('focus')).toBe(0)
+  })
+
+  it('produces a 1.0 window state-changed event when nativeTheme updates under installPlatformAppearanceObserver', async () => {
+    const dir = await makeTempUserDataDir()
+    await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({
+      version: 2,
+      workspace: dir,
+      theme: 'system',
+    }))
+    await fs.writeFile(path.join(dir, 'platform-settings.json'), JSON.stringify({
+      version: 1,
+      themePreference: 'system',
+      highContrast: false,
+    }))
+
+    const app = Object.assign(new EventEmitter(), {
+      getPath: vi.fn(() => dir),
+    })
+    const nativeTheme = Object.assign(new EventEmitter(), {
+      themeSource: 'system' as const,
+      shouldUseDarkColors: false,
+      shouldUseHighContrastColors: false,
+    })
+    const win = new FakeWindow()
+    const fakeMainWindow = Object.assign(win, {
+      webContents: {
+        ...win.webContents,
+        getType: () => 'window',
+      },
+      getTitle: () => '星芒AI管理工具',
+      getParentWindow: () => null,
+    })
+    const fakeIpcMain = {
+      handle: vi.fn(),
+      removeHandler: vi.fn(),
+    } as unknown as IpcMain
+
+    const uiShell = resolveUiShellSelection({
+      isPackaged: false,
+      metadata: { xingmangUi: '1.0' },
+      env: { XINGMANG_UI: '1.0' },
+      userDataDirectory: dir,
+      appRootDirectory: 'C:\\app',
+      mainDirectory: 'C:\\app\\dist-electron',
+    })
+
+    let latestTheme: 'light' | 'dark' = 'light'
+    const host = createUiServicesHost({
+      uiShell,
+      userDataDirectory: dir,
+      urlPolicy: { rendererRoot: 'C:\\app\\dist-panels', packagedBaseUrl: 'xingmang://app/' },
+      runtimeLog: { log: vi.fn(), exception: vi.fn() },
+      mainWindow: () => fakeMainWindow as unknown as UiWindowTarget,
+      readTheme: () => latestTheme,
+      platform: 'win32',
+      accountClient: createFakeAccountClient(),
+      assertReady: vi.fn(),
+      accountWork: createAccountWorkGate({ assertReady: () => {}, revision: () => 1 }),
+      accountSessionReady: Promise.resolve(),
+      paymentWindow: { open: vi.fn(), openUrl: vi.fn(), close: vi.fn(), isOpen: () => false },
+      onAccountBalance: vi.fn(),
+      onRendererActivity: vi.fn(),
+      relaunchApp: async () => true,
+      billingAdapterFactory: () => ({
+        service: {
+          subscribe: vi.fn(() => () => {}),
+        } as never,
+        onPaymentTerminal: vi.fn(),
+        onSessionChanged: vi.fn(),
+        suspendPayment: vi.fn(),
+        resumePayment: vi.fn(),
+        startBalanceRefresh: vi.fn(),
+        setForeground: vi.fn(),
+        onOnline: vi.fn(),
+        onAccountUsageChanged: vi.fn(),
+        dispose: vi.fn(),
+      }) as never,
+      registerBridge: (bridgeOptions) => registerUiBridgeHandlers({ ...bridgeOptions, ipcMain: fakeIpcMain }),
+    })
+
+    const detachAppearance = attachAppearanceChangeListener((appearance) => {
+      latestTheme = appearance.theme
+      host.onThemeChanged(appearance.theme)
+    })
+    const disposeObserver = installPlatformAppearanceObserver({
+      app: app as unknown as App,
+      nativeTheme: nativeTheme as unknown as NativeTheme,
+    })
+
+    try {
+      host.attachWindow(fakeMainWindow as unknown as UiWindowTarget)
+      app.emit('browser-window-created', {}, fakeMainWindow as unknown as BrowserWindow)
+      await Promise.resolve()
+
+      nativeTheme.shouldUseDarkColors = true
+      nativeTheme.emit('updated')
+
+      expect(vi.mocked(win.webContents.mainFrame.send)).toHaveBeenCalledWith(
+        uiBridgeEventChannels.windowEvent,
+        {
+          type: 'state-changed',
+          state: { platform: 'windows', maximized: false, theme: 'dark' },
+        },
+      )
+    } finally {
+      disposeObserver()
+      detachAppearance()
+      host.dispose()
+    }
+  })
+
+  it('gives the domains the shared billing adapter and forwards every lifecycle step, and builds none for the classic UI', async () => {
+    const calls: string[] = []
+    const createDomains = vi.fn(() => ({
+      beginQuiesce: () => { calls.push('begin-quiesce') },
+      quiesced: async () => { calls.push('quiesced') },
+      onAccountChanged: () => { calls.push('account-changed') },
+      onTransitionSettled: () => { calls.push('settled') },
+      onOnline: () => { calls.push('online') },
+      onResumed: () => { calls.push('resumed') },
+      onRendererReleased: () => { calls.push('released') },
+      activeWork: () => [{ label: '自动任务', count: 2 }],
+      prepareToQuit: async () => { calls.push('prepare-to-quit') },
+      dispose: () => { calls.push('dispose') },
+    }))
+    const overrides = { createDomains, domains: {} as NonNullable<UiServicesHostOptions['domains']> }
+
+    const classic = createHostHarness(await makeTempUserDataDir(), 'classic', true, overrides)
+    classic.host.onQuiesceBeforePaymentSuspend()
+    await classic.host.domainsQuiesced()
+    await classic.host.prepareToQuit()
+    expect(classic.host.activeWork()).toEqual([])
+    classic.host.dispose()
+    expect(createDomains).not.toHaveBeenCalled()
+
+    const { host, fakeBillingAdapter } = createHostHarness(await makeTempUserDataDir(), '1.0', true, overrides)
+    expect(createDomains).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ billing: fakeBillingAdapter }))
+    host.onQuiesceBeforePaymentSuspend()
+    await host.domainsQuiesced()
+    host.onAccountChanged()
+    host.onTransitionSettledBeforePaymentResume()
+    host.onOnline()
+    host.onResumed()
+    host.onRendererReleased()
+    await host.prepareToQuit()
+    expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2 }])
+    host.dispose()
+    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
+  })
+})

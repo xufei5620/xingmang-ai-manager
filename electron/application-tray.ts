@@ -165,6 +165,8 @@ export interface ApplicationTrayOptions {
   onRemoteControlOn?: TrayAction
   /** 用户刚打开托盘菜单：用来现读一次会过期的状态，不是定时轮询。 */
   onMenuOpen?: TrayAction
+  uiSwitchLabel?: string
+  onSwitchUi?: TrayAction
   onQuit: TrayAction
   onError(error: unknown): void
   onAvailabilityChange?(available: boolean): void
@@ -305,7 +307,10 @@ function accelerationItems(
 
 export function buildApplicationTrayMenu(
   snapshot: ApplicationTraySnapshot,
-  actions: Pick<ApplicationTrayOptions, 'onOpen' | 'onLaunchTool' | 'onNavigate' | 'onQuit' | 'onAccelerationToggle' | 'onInstallUpdate' | 'onRemoteControlOff' | 'onRemoteControlOn'>,
+  actions: Pick<
+    ApplicationTrayOptions,
+    'onOpen' | 'onLaunchTool' | 'onNavigate' | 'onQuit' | 'onAccelerationToggle' | 'onInstallUpdate' | 'onRemoteControlOff' | 'onRemoteControlOn' | 'uiSwitchLabel' | 'onSwitchUi'
+  >,
   run: (action: TrayAction) => void,
   appName = '星芒AI管理工具',
   now = Date.now(),
@@ -341,6 +346,9 @@ export function buildApplicationTrayMenu(
     { label: '充值', click: () => navigate('topup') },
     updateItem(snapshot.update, actions.onInstallUpdate, navigate, run),
     { label: '设置', click: () => navigate('settings') },
+    ...(actions.uiSwitchLabel && actions.onSwitchUi
+      ? [{ label: actions.uiSwitchLabel, click: () => run(actions.onSwitchUi!) }]
+      : []),
     { type: 'separator' },
     { label: '退出', click: () => run(actions.onQuit) },
   ]

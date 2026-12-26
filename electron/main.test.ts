@@ -111,7 +111,7 @@ describe('main process window events', () => {
       ts.forEachChild(node, visit)
     }
     visit(source)
-    expect(reloads).toEqual(['() => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme))'])
+    expect(reloads).toEqual(['() => mainWindow.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, undefined, uiShell))'])
   })
 
   it('passes the macOS View zoom commands to the main window interface only while it is the focused window', () => {
@@ -299,7 +299,7 @@ describe('main process quit cleanup', () => {
         'noteAccountChangedForVersionReport = null',
       ],
       'canvas-file-inbox': ['canvasProjectFileInbox.dispose()'],
-      'acceleration-power': ["powerMonitor.off('suspend', onSuspend)", "powerMonitor.off('resume', onResume)"],
+      'acceleration-power': ["powerMonitor.off('suspend', onSuspend)", "powerMonitor.off('resume', onResume)", "powerMonitor.off('resume', onUiResume)"],
       'cli-hook-events': ['cliHookEvents.dispose()'],
       'keep-awake': [
         'cliKeepAwake.dispose()',
@@ -335,7 +335,7 @@ describe('main process quit cleanup', () => {
         'unsubscribeAutoUpdateInstall()',
         'desktopNotifications.dispose()',
       ],
-      ipc: ['unregisterIpcHandlers()'],
+      ipc: ['unregisterIpcHandlers()', 'uiServices?.dispose()'],
       'codex-remote': ['unsubscribeRemoteFeatureFollowers()', 'codexRemote.dispose()'],
       'business-services': [
         'systemService.antigravity?.dispose()',
@@ -495,8 +495,9 @@ describe('main process launch install', () => {
     const launchWork = variableInitializer('launchInstallWork')
     expect(launchWork).toContain('runningRestartWork()')
     expect(launchWork).toContain('paymentWindow.isOpen()')
+    expect(launchWork).toContain('uiServices?.activeWork()')
     // 重启装更新前那一问读的也是这一份，两边说的「在忙」不会走样。
-    expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork())')
+    expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork(), uiServices?.activeWork())')
   })
 
   it('takes back the attempt before clearing the notice when it backs off after the notice', () => {
@@ -1000,5 +1001,41 @@ describe('main process orca workbench wiring', () => {
     expect(sourceText).toContain('orcaWorkbenchHost.suspendForQuit()')
     expect(sourceText).toContain('orcaWorkbenchHost.resumeAfterAbortedQuit(')
     expect(sourceText).toContain('receiveCanvasProjectFile')
+  })
+})
+
+describe('main process 1.0 UI shell wiring', () => {
+  it('isolates classic IPC handlers, suppresses native titleBarOverlay, and forwards billing lifecycle hooks before payment suspend/resume', () => {
+    const sourceText = readMainWiringSource()
+    expect(sourceText).toContain("uiShell.activeUi === 'classic'\n      ? registerIpcHandlers(")
+    expect(sourceText).toContain('!uiShell.customWindowButtons')
+    expect(sourceText).toContain('customWindowButtons: uiShell.customWindowButtons')
+    expect(sourceText).toContain('preload: uiShell.preloadPath')
+    expect(sourceText).toContain('resolveUiShellSelection(')
+    expect(sourceText).toContain('createUiServicesHost(')
+    expect(sourceText).toContain('uiServices?.attachWindow(mainWindow)')
+    expect(sourceText).toContain('uiServices?.onPaymentTerminal(event)')
+    expect(sourceText).toContain('uiServices?.onAccountUsageChanged(event)')
+    expect(sourceText).toContain('uiServices?.onOnline()')
+    // 1.0 各领域：换账号要等它们停下，退出、重启、闲时安装都看它们还有没有活。
+    expect(sourceText).toContain('Promise.all([accountWork.whenIdle(), uiServices?.domainsQuiesced(),')
+    expect(sourceText).toContain('uiServices?.prepareToQuit()])')
+    expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork())')
+    expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
+
+    const suspendHookAt = sourceText.indexOf('uiServices?.onQuiesceBeforePaymentSuspend()')
+    const paymentSuspendAt = sourceText.indexOf('paymentWindow.suspend(')
+    expect(suspendHookAt).toBeGreaterThan(-1)
+    expect(paymentSuspendAt).toBeGreaterThan(suspendHookAt)
+
+    const resumeHookAt = sourceText.indexOf('uiServices?.onTransitionSettledBeforePaymentResume()')
+    const paymentResumeAt = sourceText.indexOf('paymentWindow.resume(')
+    expect(resumeHookAt).toBeGreaterThan(-1)
+    expect(paymentResumeAt).toBeGreaterThan(resumeHookAt)
+
+    const changedHookAt = sourceText.indexOf('uiServices?.onAccountChanged()')
+    const advanceGuardAt = sourceText.indexOf('if (!accountIdentity.advance(identity)) return')
+    expect(changedHookAt).toBeGreaterThan(-1)
+    expect(advanceGuardAt).toBeGreaterThan(changedHookAt)
   })
 })

@@ -13,6 +13,7 @@ export const featureIds = [
   'bots',
   'group-chat',
   'mail',
+  'phone',
   'agents',
   'messages',
   'recharge',

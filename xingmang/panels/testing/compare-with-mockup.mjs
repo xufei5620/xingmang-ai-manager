@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 拿界面稿的源码和真实界面在同一个浏览器里各画一遍，比像素，也比每段字的位置、字号、粗细和颜色。
 // 用法：
-//   npx vite build -c xingmang/panels/vite.config.ts
+//   npm run panels:preview:build
 //   node xingmang/panels/testing/compare-with-mockup.mjs --mockup <界面稿文件夹> [--out <放图的文件夹>] [画面名的一部分 ...]
 import { chromium } from '@playwright/test'
 import fs from 'node:fs'
@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { PNG } from 'pngjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const dist = path.resolve(here, '../../../dist-panels')
+const dist = path.resolve(here, '../../../dist-panels-preview')
 const viewport = { width: 1440, height: 900 }
 /** 单个颜色通道差到多少才算不同；照片转成 WebP 以后每个点会差一点点，肉眼看不出来。 */
 const channelTolerance = 24
@@ -58,16 +58,23 @@ function readTexts() {
   const rows = []
   while (walker.nextNode()) {
     const node = walker.currentNode
-    const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim()
     const parent = node.parentElement
-    if (!text || !parent || parent.closest('script,style')) continue
-    const range = document.createRange()
-    range.selectNodeContents(node)
-    const box = range.getBoundingClientRect()
-    if (box.width < 1 || box.height < 1 || box.top >= innerHeight || box.left >= innerWidth || box.bottom <= 0) continue
-    const style = getComputedStyle(parent)
-    if (style.visibility === 'hidden') continue
-    rows.push({ text, x: box.x, y: box.y + box.height / 2, width: box.width, size: style.fontSize, weight: style.fontWeight, color: style.color })
+    if (!parent || parent.closest('script,style')) continue
+    // 界面稿给“…”单独包了一层，一句话成了三段；真实界面靠字体画引号，还是一段。两边都在引号处断开再比。
+    let start = 0
+    for (const piece of (node.textContent ?? '').split(/(“[^”]*”)/)) {
+      const range = document.createRange()
+      range.setStart(node, start)
+      range.setEnd(node, start + piece.length)
+      start += piece.length
+      const text = piece.replace(/\s+/g, ' ').trim()
+      if (!text) continue
+      const box = range.getBoundingClientRect()
+      if (box.width < 1 || box.height < 1 || box.top >= innerHeight || box.left >= innerWidth || box.bottom <= 0) continue
+      const style = getComputedStyle(parent)
+      if (style.visibility === 'hidden') continue
+      rows.push({ text, x: box.x, y: box.y + box.height / 2, width: box.width, size: style.fontSize, weight: style.fontWeight, color: style.color })
+    }
   }
   return rows
 }

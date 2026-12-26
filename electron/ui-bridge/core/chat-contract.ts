@@ -1,0 +1,1124 @@
+// 不要改这里。这一份抄自 xingmang/core/chat-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
+import type { UiAccountLease, UiDomainError, UiPlatformId, UiResult, UiSiteId, UiSupportLevel, UiUnsubscribe } from './common'
+
+/**
+ * 原生对话可选权限档位（与底层工作台能力一一对应，具体支持子集由各工具在运行时返回）。
+ */
+export const CHAT_PERMISSION_MODES = ['ask', 'accept-edits', 'auto', 'full-access'] as const
+
+export type ChatPermissionMode = (typeof CHAT_PERMISSION_MODES)[number]
+
+export type ChatPermissionSupport =
+  | {
+      readonly supported: true
+      readonly modes: readonly ChatPermissionMode[]
+      readonly defaultMode: ChatPermissionMode
+    }
+  | { readonly supported: false }
+
+/**
+ * 原生对话交互方式（与权限档位正交；切换 default <-> plan 不得改写 permissionMode）。
+ */
+export const CHAT_INTERACTION_MODES = ['default', 'plan'] as const
+
+export type ChatInteractionMode = (typeof CHAT_INTERACTION_MODES)[number]
+
+export type ChatInteractionModeSupport =
+  | {
+      readonly supported: true
+      readonly modes: readonly ChatInteractionMode[]
+      readonly defaultMode: ChatInteractionMode
+    }
+  | { readonly supported: false }
+
+export type ChatFastModeState = 'off' | 'cooldown' | 'on'
+
+/** 快速档能力：由工具与模型共同决定；不支持的工具返回 supported: false，界面不展示入口。 */
+export type ChatFastModeSupport =
+  | {
+      readonly supported: true
+      readonly defaultEnabled: boolean
+      readonly perModel: true
+    }
+  | { readonly supported: false }
+
+/** 手动压缩上下文能力：不支持的工具返回 supported: false，界面不展示入口。 */
+export type ChatCompactionSupport =
+  | {
+      readonly supported: true
+      readonly supportsCustomInstructions: boolean
+    }
+  | { readonly supported: false }
+
+/** 首页语音输入 5 态：没下载、下载中、没有麦克风权限、可以用、正在听。 */
+export const CHAT_VOICE_INPUT_STATES = [
+  'not-downloaded',
+  'downloading',
+  'no-microphone-permission',
+  'ready',
+  'listening',
+] as const
+
+export type ChatVoiceInputState = (typeof CHAT_VOICE_INPUT_STATES)[number]
+
+/** 首页与新对话内置默认工具标识，显式指定而不依赖列表排序。 */
+export const CHAT_BUILTIN_DEFAULT_PROVIDER_ID = 'dsh' as const
+
+export interface ChatReasoningEffortOption {
+  readonly id: string
+  readonly displayName: string
+  readonly isDefault?: boolean
+}
+
+export interface ChatModelOption {
+  readonly id: string
+  readonly displayName: string
+  readonly isDefault: boolean
+  /** 为 false 时仅支持文字输入，不允许添加图片或带图发送。 */
+  readonly supportsImages: boolean
+  /** 模型上下文窗口总大小，由底层工具动态读取；未获取到时不返回，绝不写死。 */
+  readonly contextWindowTokens?: number
+  readonly supportsReasoningEffort: boolean
+  /** 当 supportsReasoningEffort 为 false 时缺省，界面不显示思考强度选择项。 */
+  readonly reasoningEfforts?: readonly ChatReasoningEffortOption[]
+  readonly defaultReasoningEffort?: string
+  /** 当前模型是否支持快速档；不支持快速档的厂商可缺省或为 false。 */
+  readonly supportsFastMode?: boolean
+}
+
+export type ChatProviderAvailability =
+  | 'ready'
+  | 'not-installed'
+  | 'not-configured'
+  | 'unsupported-on-platform'
+  | 'unavailable'
+
+export type ChatNativeAppVisibilityStatus = 'visible' | 'resume-by-id-only' | 'not-visible' | 'unverified'
+
+export interface ChatNativeAppAccessInfo {
+  /** tool-native-home 表示使用工具自身默认记录目录；source-isolated 表示按来源分目录；unverified 表示待真机核实。 */
+  readonly storageDirectoryKind: 'tool-native-home' | 'source-isolated' | 'unverified'
+  readonly nativeDesktopVisibility: ChatNativeAppVisibilityStatus
+  readonly nativeCliResumeVisibility: ChatNativeAppVisibilityStatus
+  /** 明确为“复制一份”在命令行继续聊，原对话保持不变。 */
+  readonly canForkToCli: boolean
+  readonly canOpenNativeDesktopApp: boolean
+  readonly nativeDesktopUnavailableReason?: string
+  readonly forkToCliUnavailableReason?: string
+  /** 工具自身桌面端不区分星芒账号时的诚实说明。 */
+  readonly crossAccountNote?: string
+}
+
+/** 计费与额度扣费来源类型（绝不包含明文凭据）。 */
+export type ChatBillingSourceKind = 'xingmang-account' | 'customer-own-credential'
+
+export interface ChatProviderBillingSourceOption {
+  readonly kind: ChatBillingSourceKind
+  readonly displayName: string
+  readonly configured: boolean
+  readonly available: boolean
+  /** 接入核实状态：已接入为 supported，待实测核实为 unverified，当前账号不可用为 unsupported。 */
+  readonly supportStatus: UiSupportLevel
+}
+
+export interface ChatProviderBillingSourceInfo {
+  readonly activeSource: ChatBillingSourceKind | null
+  readonly ownCredentialConfigured: boolean
+  readonly availableSources: readonly ChatProviderBillingSourceOption[]
+}
+
+/** 原生对话发送时附带已选技能的能力声明（技能列表查询将在第二批接入）。 */
+export type ChatSkillInvocationSupport =
+  | {
+      readonly supported: true
+      readonly invocationPrefix: '/' | '$'
+      readonly maxSkillsPerMessage: number
+    }
+  | {
+      readonly supported: false
+      readonly unsupportedReason: string
+    }
+
+export interface ChatProviderOption {
+  /** 厂商标识由后端按运行时探测结果动态给出，不写死字面量联合以支持逐家实测开放。 */
+  readonly id: string
+  readonly displayName: string
+  readonly homepageFeatured: boolean
+  readonly availability: ChatProviderAvailability
+  readonly unavailableReason?: string
+  readonly models: readonly ChatModelOption[]
+  readonly permissionSupport: ChatPermissionSupport
+  readonly interactionModeSupport: ChatInteractionModeSupport
+  readonly fastModeSupport: ChatFastModeSupport
+  readonly compactionSupport: ChatCompactionSupport
+  readonly skillSupport: ChatSkillInvocationSupport
+  readonly billingSource: ChatProviderBillingSourceInfo
+  readonly nativeAppAccess: ChatNativeAppAccessInfo
+}
+
+export type ChatAttachmentKind = 'image' | 'text' | 'file'
+export type ChatAttachmentSource = 'dialog' | 'paste' | 'drop'
+
+export interface ChatAttachmentLimits {
+  readonly maxCount: number
+  readonly maxSingleFileBytes: number
+  readonly maxTotalBytes: number
+  readonly allowedKinds: readonly ChatAttachmentKind[]
+}
+
+export interface ChatStagedAttachmentDraft {
+  readonly name: string
+  readonly kind: ChatAttachmentKind
+  readonly mimeType?: string
+  readonly sizeBytes: number
+}
+
+export interface ChatSelectAttachmentsInput {
+  readonly source?: ChatAttachmentSource
+  readonly conversationId?: string
+  readonly providerId?: string
+  readonly modelId?: string
+  readonly existingAttachmentIds?: readonly string[]
+  readonly allowedKinds?: readonly ChatAttachmentKind[]
+  readonly items?: readonly ChatStagedAttachmentDraft[]
+  readonly simulateCancel?: boolean
+}
+
+export interface ChatSelectAttachmentsResult {
+  readonly canceled: boolean
+  readonly added: readonly ChatMessageAttachmentInput[]
+  readonly limits: ChatAttachmentLimits
+}
+
+export interface ChatRemoveAttachmentInput {
+  readonly attachmentId: string
+  readonly conversationId?: string
+}
+
+export interface ChatRemoveAttachmentResult {
+  readonly attachmentId: string
+  readonly removed: true
+}
+
+export interface ChatAttachmentCompatibilityWarning {
+  readonly code: 'IMAGES_UNSUPPORTED_BY_MODEL'
+  readonly modelId: string
+  readonly incompatibleAttachmentIds: readonly string[]
+  readonly customerMessage: string
+}
+
+export interface ChatProjectFolderRef {
+  readonly folderId: string
+  readonly displayName: string
+  readonly isDefaultWorkspace: boolean
+}
+
+export interface ChatSelectProjectFolderInput {
+  readonly conversationId?: string
+  readonly simulatedDisplayName?: string
+  readonly simulateCancel?: boolean
+}
+
+export interface ChatSelectProjectFolderResult {
+  readonly canceled: boolean
+  readonly folder: ChatProjectFolderRef | null
+}
+
+export interface ChatProviderCatalogSnapshot {
+  readonly lease: UiAccountLease | null
+  readonly providers: readonly ChatProviderOption[]
+  readonly defaultProviderId: string | null
+  readonly missingDefaultProviderNotice: ChatMissingDefaultNotice | null
+  readonly attachmentLimits: ChatAttachmentLimits
+  readonly defaultProjectFolder: ChatProjectFolderRef
+  readonly refreshedAt: string
+}
+
+/**
+ * 默认对话工具状态快照。
+ *
+ * 约定：
+ * - 内置默认工具为显式常量 `dsh`（DeepSeek），仅当其未安装（`not-installed`）时仍保持为默认；
+ * - 若客户显式指定了默认工具（包括通过 `setDefaultProvider` 指定的仍在完整目录中的非首页推荐工具），一律以客户所选为准；
+ * - 若未指定过默认工具，且当前账号未提供 DeepSeek 型号也未填写自有凭据（`not-configured`），
+ *   则自动改用当前请求视图（由 `includeUnverified` 控制）中第一家可用工具并附带说明，同时 DeepSeek 仍保留在列表内供填写自有凭据；
+ * - 自动回落严格仅从当前请求视图可见的工具列表中选取，无可用项时 `defaultProviderId` 与 `fallbackValue` 均为 `null`。
+ */
+export interface ChatDefaultProviderSnapshot {
+  readonly defaultProviderId: string | null
+  readonly missingNotice: ChatMissingDefaultNotice | null
+  readonly updatedAt: string
+}
+
+export interface ChatProviderOptionsSnapshot {
+  readonly providerId: string
+  readonly availability: ChatProviderAvailability
+  readonly models: readonly ChatModelOption[]
+  readonly selectedModelId: string | null
+  readonly selectedReasoningEffort: string | null
+  readonly permissionSupport: ChatPermissionSupport
+  readonly selectedPermissionMode: ChatPermissionMode | null
+  readonly interactionModeSupport: ChatInteractionModeSupport
+  readonly selectedInteractionMode: ChatInteractionMode | null
+  readonly fastModeSupport: ChatFastModeSupport
+  readonly selectedFastMode: boolean | null
+  readonly fastModeState?: ChatFastModeState
+  readonly compactionSupport: ChatCompactionSupport
+  readonly skillSupport: ChatSkillInvocationSupport
+  readonly attachmentLimits: ChatAttachmentLimits
+  readonly attachmentWarnings: readonly ChatAttachmentCompatibilityWarning[]
+  readonly nativeAppAccess: ChatNativeAppAccessInfo
+}
+
+export type ChatMissingDefaultField =
+  | 'provider'
+  | 'model'
+  | 'reasoningEffort'
+  | 'permissionMode'
+  | 'interactionMode'
+  | 'fastMode'
+
+export interface ChatMissingDefaultNotice {
+  readonly field: ChatMissingDefaultField
+  readonly previousValue: string
+  /** 权限档位失效回落时绝不静默提权至高于 ask；无 ask 时回落为 null 留空由客户重选。 */
+  readonly fallbackValue: string | null
+  readonly customerMessage: string
+}
+
+export interface ChatConversationDefaultsSnapshot {
+  readonly providerId: string
+  readonly modelId: string | null
+  readonly reasoningEffort: string | null
+  readonly permissionMode: ChatPermissionMode | null
+  readonly interactionMode: ChatInteractionMode | null
+  readonly fastMode: boolean | null
+  readonly missingNotices: readonly ChatMissingDefaultNotice[]
+  readonly attachmentWarnings: readonly ChatAttachmentCompatibilityWarning[]
+  readonly updatedAt: string
+}
+
+/**
+ * 局部更新指定对话工具的默认配置：
+ * - 字段省略或为 `undefined` 时：保留原有保存值（含未解决的失效提醒，不静默替换）；
+ * - 字段显式传入 `null` 时：清除该字段自定义覆写并恢复工具默认，同时清除该字段失效提醒；
+ * - 切换为不支持图片的模型时，若传入 `pendingAttachmentIds` 中包含图片，仅返回兼容性提醒且不静默丢弃附件；
+ * - 不允许出现报成功却保留旧值的情况，任意字段值非法时整体拒绝写入并返回错误。
+ */
+export interface ChatUpdateDefaultsInput {
+  readonly providerId: string
+  readonly modelId?: string | null
+  readonly reasoningEffort?: string | null
+  readonly permissionMode?: ChatPermissionMode | null
+  readonly interactionMode?: ChatInteractionMode | null
+  readonly fastMode?: boolean | null
+  readonly pendingAttachmentIds?: readonly string[]
+}
+
+export interface ChatContextUsageBreakdownRow {
+  readonly name: string
+  readonly tokens: number
+  readonly percentage: number
+  readonly deferred?: true
+}
+
+/**
+ * 三态上下文占用信息：
+ * - unknown：尚无上下文上限或用量数据；
+ * - window-only：仅已知窗口上限但未上报用量，不提供百分比；
+ * - known：已知已用 token、窗口上限与占比。
+ */
+export type ChatContextUsage =
+  | {
+      readonly status: 'unknown'
+      readonly reason: 'before-first-reply' | 'provider-unreported'
+    }
+  | {
+      readonly status: 'window-only'
+      readonly windowTokens: number
+      readonly reason: 'before-first-reply' | 'usage-unreported'
+    }
+  | {
+      readonly status: 'known'
+      readonly usedTokens: number
+      readonly windowTokens: number
+      readonly percentage: number
+      readonly estimated: boolean
+      readonly critical: boolean
+      readonly excludesSubagents?: boolean
+      readonly breakdown: readonly ChatContextUsageBreakdownRow[]
+    }
+
+export const CHAT_ACTIVITY_KINDS = [
+  'thinking',
+  'read-file',
+  'list-directory',
+  'search',
+  'command',
+  'edit-file',
+  'web',
+  'connector',
+  'subagent',
+  'other',
+] as const
+
+export type ChatActivityKind = (typeof CHAT_ACTIVITY_KINDS)[number]
+
+export const CHAT_ACTIVITY_STATUSES = ['running', 'completed', 'failed', 'denied', 'stopped'] as const
+
+export type ChatActivityStatus = (typeof CHAT_ACTIVITY_STATUSES)[number]
+
+export interface ChatSubagentRef {
+  readonly subagentId: string
+  readonly displayName: string
+  readonly taskSummary: string
+  readonly status?: ChatActivityStatus
+}
+
+export interface ChatActivityRecord {
+  readonly activityId: string
+  readonly sequence: number
+  readonly kind: ChatActivityKind
+  readonly status: ChatActivityStatus
+  readonly label?: string
+  readonly awaitingApproval?: true
+  readonly durationMs?: number
+  readonly fileNames?: readonly string[]
+  readonly command?: string
+  readonly output?: string
+  readonly outputTruncated?: boolean
+  readonly connectorName?: string
+  /** 在 `subagent` 步骤里表示该子智能体自身；在其他步骤里表示该步骤归属于哪个子智能体。 */
+  readonly subagent?: ChatSubagentRef
+}
+
+export const CHAT_FILE_CHANGE_KINDS = ['added', 'modified', 'deleted', 'renamed'] as const
+
+export type ChatFileChangeKind = (typeof CHAT_FILE_CHANGE_KINDS)[number]
+
+export const CHAT_FILE_CHANGE_SCAN_LIMITS = {
+  maxScannedFiles: 20_000,
+  maxDiffPreviewBytes: 256 * 1024,
+  maxDiffPreviewLines: 2_000,
+} as const
+
+/** 允许直接调用系统默认软件打开的只读文件后缀白名单（常见文档、表格、演示、图片、音视频及纯文本），与主进程共享，不在白名单内的改动文件一律降级为在文件夹中定位。 */
+export const CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS = [
+  '.txt',
+  '.md',
+  '.markdown',
+  '.log',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.ini',
+  '.conf',
+  '.rtf',
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.odt',
+  '.xls',
+  '.xlsx',
+  '.ods',
+  '.ppt',
+  '.pptx',
+  '.odp',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.tif',
+  '.tiff',
+  '.heic',
+  '.heif',
+  '.avif',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.oga',
+  '.opus',
+  '.flac',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.m4v',
+] as const
+
+export function isSafeSystemOpenFileName(relativeName: string): boolean {
+  if (typeof relativeName !== 'string') return false
+  const normalized = relativeName.replaceAll('\\', '/').trim()
+  if (!normalized || normalized.endsWith('/') || normalized.includes('..') || normalized.includes('\0')) {
+    return false
+  }
+  const baseName = normalized.split('/').pop() ?? ''
+  const dotIndex = baseName.lastIndexOf('.')
+  if (dotIndex <= 0) return false
+  const extension = baseName.slice(dotIndex).toLowerCase()
+  return (CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS as readonly string[]).includes(extension)
+}
+
+export interface ChatFileChangeItem {
+  readonly changeId: string
+  /** 项目文件夹内的文件放相对位置；当 `outsideProjectFolder === true` 时仅放文件名，绝不放完整目录位置。 */
+  readonly relativePath: string
+  readonly previousRelativePath?: string
+  readonly kind: ChatFileChangeKind
+  readonly linesAdded?: number
+  readonly linesRemoved?: number
+  readonly isText: boolean
+  /** 若为 `false`（例如靠命令前后扫描发现、没有改前内容的文件），界面不展开对比，直接用系统软件打开或定位文件夹。 */
+  readonly diffAvailable: boolean
+  readonly outsideProjectFolder: boolean
+  readonly sizeBytes?: number
+}
+
+export interface ChatTurnFileChanges {
+  readonly turnId: string
+  readonly items: readonly ChatFileChangeItem[]
+  readonly totalCount: number
+  readonly complete: boolean
+}
+
+export interface ChatFileChangeRefInput {
+  readonly conversationId: string
+  readonly changeId: string
+}
+
+export interface ChatFileChangeDiffResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly relativePath: string
+  readonly previousRelativePath?: string
+  readonly kind: ChatFileChangeKind
+  readonly diffText: string
+  readonly truncated: boolean
+  readonly linesAdded?: number
+  readonly linesRemoved?: number
+}
+
+export interface ChatOpenFileChangeResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly action: 'opened-in-system-app' | 'revealed-in-folder'
+  readonly customerMessage?: string
+}
+
+export interface ChatRevealFileChangeResult {
+  readonly conversationId: string
+  readonly changeId: string
+  readonly revealed: true
+}
+
+export const CHAT_APPROVAL_KINDS = [
+  'command',
+  'edit-file',
+  'delete-file',
+  'ambiguous-delete',
+  'network',
+  'external-folder',
+  'connector',
+  'other',
+] as const
+
+export type ChatApprovalKind = (typeof CHAT_APPROVAL_KINDS)[number]
+
+export const CHAT_TRASH_DISPOSITIONS = ['trash', 'permanent', 'unknown'] as const
+
+export type ChatTrashDisposition = (typeof CHAT_TRASH_DISPOSITIONS)[number]
+
+export interface ChatApprovalFileItem {
+  readonly displayName: string
+  readonly sizeBytes?: number
+  readonly outsideProjectFolder: boolean
+  /** 与 `getFileChangeDiff` 共用同一行数与字节上限的只读改动预览；是否被截短由 `previewDiffTruncated` 标出。 */
+  readonly previewDiff?: string
+  readonly previewDiffTruncated?: boolean
+}
+
+export type ChatApprovalShowCommandReason =
+  | { readonly code: 'missing-purpose' }
+  | { readonly code: 'chained-commands'; readonly commandCount: number }
+  | { readonly code: 'requires-elevation' }
+  | { readonly code: 'outside-project-folder' }
+  | { readonly code: 'ambiguous-delete' }
+
+export interface ChatApprovalDetails {
+  readonly kind: ChatApprovalKind
+  readonly aiPurpose?: string
+  readonly command?: string
+  readonly files: readonly ChatApprovalFileItem[]
+  readonly folderName?: string
+  readonly folderHoverLabel?: string
+  /** 当 `kind === 'network'` 时必填纯主机名；缺失或为空视为内容不完整，仅可拒绝。 */
+  readonly networkHost?: string
+  readonly connectorName?: string
+  readonly trashDisposition: ChatTrashDisposition
+  readonly subagent?: ChatSubagentRef
+  readonly queuePosition: number
+  readonly queueTotal: number
+  /** 为空数组时可折叠命令；非空时须直接展开命令原文并逐条展示对应提示标签。 */
+  readonly showCommandReasons: readonly ChatApprovalShowCommandReason[]
+  /** 命令与文件清单等审批详情是否完整；仅当为 `true` 时允许「允许一次」，其余仅可拒绝。 */
+  readonly complete: boolean
+}
+
+export const CHAT_PLAN_DECISIONS = ['continue-refining', 'start-execution'] as const
+
+export type ChatPlanDecision = (typeof CHAT_PLAN_DECISIONS)[number]
+
+export const CHAT_TURN_STOP_REASONS = [
+  'user-stopped',
+  'network-disconnected',
+  'tool-exited',
+  'app-restarted',
+  'insufficient-balance',
+  'context-full',
+] as const
+
+export type ChatTurnStopReason = (typeof CHAT_TURN_STOP_REASONS)[number]
+
+export interface ChatPermissionPromptRequest {
+  readonly kind: 'permission'
+  readonly requestId: string
+  readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
+  readonly toolName: string
+  readonly summary?: string
+  readonly allowAlwaysSupported: boolean
+  readonly approval: ChatApprovalDetails
+  readonly createdAt: string
+}
+
+export const CHAT_QUESTION_LIMITS = {
+  maxQuestions: 8,
+  maxOptionsPerQuestion: 20,
+  maxTextLength: 2_000,
+} as const
+
+export interface ChatQuestionOption {
+  readonly label: string
+  readonly description?: string
+  readonly recommended?: true
+}
+
+export interface ChatQuestionItem {
+  readonly id: string
+  readonly question: string
+  readonly header?: string
+  readonly multiSelect: boolean
+  readonly required?: true
+  readonly options: readonly ChatQuestionOption[]
+  /** 是否允许客户自行输入文字回答。 */
+  readonly allowFreeText?: boolean
+  /** 私密输入标记：界面输入时遮罩展示，不进日志也不进对话记录。 */
+  readonly secretInput?: boolean
+}
+
+export interface ChatQuestionPromptRequest {
+  readonly kind: 'question'
+  readonly requestId: string
+  readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
+  readonly questions: readonly ChatQuestionItem[]
+  readonly replyAsMessage?: true
+  readonly createdAt: string
+}
+
+export interface ChatPlanPromptRequest {
+  readonly kind: 'plan'
+  readonly requestId: string
+  readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
+  readonly title?: string
+  readonly planMarkdown: string
+  readonly summary?: string
+  readonly createdAt: string
+}
+
+export type ChatInteractiveRequest = ChatPermissionPromptRequest | ChatQuestionPromptRequest | ChatPlanPromptRequest
+
+export type ChatInteractiveResponseInput =
+  | {
+      readonly kind: 'permission'
+      readonly conversationId: string
+      readonly requestId: string
+      readonly decision: 'allow-once' | 'allow-always' | 'deny'
+      readonly sessionRevision?: number
+    }
+  | {
+      readonly kind: 'question'
+      readonly conversationId: string
+      readonly requestId: string
+      /** 按题号存放客户选中的选项标签；若 answers 与 freeTextAnswers 中均未包含某个题号，即表示该题未回答（客户端跳过单题时留空该题号，适配器须如实告知工具未回答，不得代选推荐项或默认值）。 */
+      readonly answers: Readonly<Record<string, readonly string[]>>
+      readonly freeTextNote?: string
+      /** 整组问题均未回答（仅当组内不存在 required: true 必答题时允许；含必答题时传入会被拒绝；为 true 时 answers 与 freeTextAnswers 必须为空）。 */
+      readonly unanswered?: boolean
+      /** 按题号存放客户自行输入的文字回答（仅用于允许自由输入的题目；若 answers 与 freeTextAnswers 中均未包含某个题号即表示该题未回答；单选题不可同时提交选项与自由输入，多选题允许同时提交）。 */
+      readonly freeTextAnswers?: Readonly<Record<string, string>>
+      readonly sessionRevision?: number
+    }
+  | {
+      readonly kind: 'plan'
+      readonly conversationId: string
+      readonly requestId: string
+      readonly decision: ChatPlanDecision
+      readonly sessionRevision?: number
+    }
+
+export type ChatConversationRunState = 'idle' | 'running' | 'awaiting-answer' | 'stopping' | 'failed'
+
+export interface ChatInteractiveResponseResult {
+  readonly conversationId: string
+  readonly requestId: string
+  readonly accepted: true
+  readonly runState: ChatConversationRunState
+}
+
+export type ChatMessageRole = 'user' | 'assistant' | 'tool' | 'reasoning' | 'system'
+
+/** 附件由主进程暂存后以引用标识传递，不接收或透传任何本地目录位置。 */
+export interface ChatMessageAttachmentInput {
+  readonly attachmentId: string
+  readonly name: string
+  readonly kind: ChatAttachmentKind
+  readonly mimeType?: string
+  readonly sizeBytes: number
+}
+
+export type ChatErrorCode =
+  | 'UNAUTHENTICATED'
+  | 'ACCOUNT_SWITCHED'
+  | 'INVALID_INPUT'
+  | 'INSUFFICIENT_BALANCE'
+  | 'BACKEND_GUARD_BLOCKED'
+  | 'TOOL_NOT_INSTALLED'
+  | 'TOOL_NOT_CONFIGURED'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'MODEL_UNAVAILABLE'
+  | 'EFFORT_UNSUPPORTED'
+  | 'PERMISSION_MODE_UNSUPPORTED'
+  | 'PERMISSION_MODE_REQUIRED'
+  | 'INTERACTION_MODE_UNSUPPORTED'
+  | 'FAST_MODE_UNSUPPORTED'
+  | 'COMPACTION_UNSUPPORTED'
+  | 'COMPACTION_INSTRUCTIONS_UNSUPPORTED'
+  | 'COMPACTION_FAILED'
+  | 'VOICE_MODEL_NOT_DOWNLOADED'
+  | 'VOICE_MODEL_DOWNLOADING'
+  | 'MICROPHONE_PERMISSION_DENIED'
+  | 'VOICE_INPUT_UNAVAILABLE'
+  | 'VOICE_ALREADY_LISTENING'
+  | 'VOICE_NOT_LISTENING'
+  | 'ATTACHMENT_IMAGES_UNSUPPORTED'
+  | 'ATTACHMENT_LIMIT_EXCEEDED'
+  | 'ATTACHMENT_NOT_FOUND'
+  | 'SKILL_UNSUPPORTED'
+  | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_READ_FAILED'
+  | 'FILE_CHANGE_NOT_FOUND'
+  | 'FILE_CHANGE_NOT_TEXT'
+  | 'FILE_CHANGE_DELETED'
+  | 'FILE_CHANGE_DIFF_UNAVAILABLE'
+  | 'TOOL_EXITED'
+  | 'APP_RESTARTED'
+  | 'TURN_ALREADY_RUNNING'
+  | 'TURN_NOT_RUNNING'
+  | 'TURN_MISMATCH'
+  | 'INTERACTIVE_REQUEST_EXPIRED'
+  | 'CONTEXT_FULL'
+  | 'NETWORK_ERROR'
+  | 'PROVIDER_RESPONSE_FAILED'
+  | 'NATIVE_OPEN_UNSUPPORTED'
+  | 'UNSUPPORTED'
+
+export interface ChatMessageRecord {
+  readonly messageId: string
+  readonly turnId: string
+  readonly role: ChatMessageRole
+  readonly content: string
+  readonly skillIds?: readonly string[]
+  readonly attachments?: readonly ChatMessageAttachmentInput[]
+  readonly createdAt: string
+  readonly status: 'streaming' | 'completed' | 'stopped' | 'failed'
+  readonly toolName?: string
+  readonly activity?: ChatActivityRecord
+  /** 该轮消息附带的文件改动清单，与同类轮次结束事件携带的是同一份数据。 */
+  readonly fileChanges?: ChatTurnFileChanges
+  readonly stopReason?: ChatTurnStopReason
+  /** 该轮结束前是否已产生实质进展（做过一步或出过任意字含思考）；老记录缺省时界面按 `true` 处理。 */
+  readonly hasProgress?: boolean
+  readonly failure?: UiDomainError<ChatErrorCode>
+}
+
+export interface ChatConversationSummary {
+  readonly conversationId: string
+  readonly owner: Readonly<{ siteId: UiSiteId; userId: number }>
+  readonly providerId: string
+  readonly billingSourceKind: ChatBillingSourceKind
+  readonly title: string
+  readonly projectLabel: string | null
+  readonly projectFolder: ChatProjectFolderRef
+  readonly runState: ChatConversationRunState
+  readonly activeTurnId: string | null
+  readonly modelId: string | null
+  readonly reasoningEffort: string | null
+  readonly permissionMode: ChatPermissionMode | null
+  readonly interactionMode: ChatInteractionMode | null
+  readonly fastMode: boolean | null
+  readonly contextUsage: ChatContextUsage
+  readonly hasPendingRequest: boolean
+  readonly lastStopReason?: ChatTurnStopReason | null
+  /** 最近一次中止或失败的轮次在结束前是否已产生实质进展；老记录缺省时界面按 `true` 处理。 */
+  readonly lastStopHasProgress?: boolean
+  readonly nativeAppAccess: ChatNativeAppAccessInfo
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface ChatGetConversationInput {
+  readonly conversationId: string
+  readonly beforeMessageId?: string
+  readonly limit?: number
+}
+
+export interface ChatConversationHistoryPagination {
+  readonly hasEarlier: boolean
+  readonly nextBeforeMessageId: string | null
+}
+
+export interface ChatConversationDetail extends ChatConversationSummary {
+  readonly messages: readonly ChatMessageRecord[]
+  readonly pendingRequest: ChatInteractiveRequest | null
+  readonly historyPagination?: ChatConversationHistoryPagination
+}
+
+export interface ChatConversationListPage {
+  readonly items: readonly ChatConversationSummary[]
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
+}
+
+export interface ChatCreateConversationInput {
+  readonly providerId: string
+  readonly billingSourceKind?: ChatBillingSourceKind
+  readonly title?: string
+  readonly modelId?: string
+  readonly reasoningEffort?: string | null
+  readonly permissionMode?: ChatPermissionMode
+  readonly interactionMode?: ChatInteractionMode
+  readonly fastMode?: boolean
+  readonly projectLabel?: string | null
+  readonly projectFolderId?: string | null
+}
+
+export interface ChatUpdateConversationOptionsInput {
+  readonly conversationId: string
+  readonly modelId?: string
+  readonly reasoningEffort?: string | null
+  readonly permissionMode?: ChatPermissionMode
+  readonly interactionMode?: ChatInteractionMode
+  readonly fastMode?: boolean
+  readonly pendingAttachmentIds?: readonly string[]
+}
+
+export interface ChatSendMessageInput {
+  readonly conversationId: string
+  /**
+   * 这一条的发送编号：1 到 64 个字符，只许字母、数字和 `-`，页面用 `crypto.randomUUID()` 生成。
+   * 编号跟着输入框里那份草稿走，没收到「已接受」之前再点发送还用同一个；改过正文、附件、选项，或点「重试」「继续」才换新的。
+   * 同一个对话里编号相同、内容也相同时不再发，返回当时那一轮；编号相同、内容不同返回 `INVALID_INPUT`；
+   * 说不准上一次有没有送到时返回 `BACKEND_GUARD_BLOCKED`，由客户先核对对话内容，不自动再发。
+   */
+  readonly clientRequestId: string
+  readonly text: string
+  /** 界面选中的技能标识列表（不带前缀，由后端按工具规则转换发送写法）。 */
+  readonly skillIds?: readonly string[]
+  readonly attachments?: readonly ChatMessageAttachmentInput[]
+  readonly modelId?: string
+  readonly reasoningEffort?: string | null
+  readonly permissionMode?: ChatPermissionMode
+  readonly interactionMode?: ChatInteractionMode
+  readonly fastMode?: boolean
+}
+
+export interface ChatCompactContextInput {
+  readonly conversationId: string
+  readonly instructions?: string
+}
+
+export interface ChatCompactContextResult {
+  readonly conversationId: string
+  readonly compacted: true
+  readonly tokensBefore: number | null
+  readonly tokensAfter: number | null
+  readonly contextUsage: ChatContextUsage
+  readonly summaryMessageId: string
+  readonly customerMessage: string
+}
+
+export interface ChatVoiceInputSnapshot {
+  readonly state: ChatVoiceInputState
+  readonly modelSizeBytes: number
+  readonly modelSizeLabel: string
+  readonly downloadProgressPercent?: number
+  readonly partialTranscript?: string
+  readonly customerMessage: string
+}
+
+export interface ChatDownloadVoiceModelResult {
+  readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatCancelVoiceModelDownloadResult {
+  readonly cancelled: boolean
+  readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatOpenSystemMicrophoneSettingsResult {
+  readonly opened: boolean
+  readonly platform: UiPlatformId
+  readonly customerMessage: string
+}
+
+export interface ChatStartVoiceInputInput {
+  readonly conversationId?: string
+}
+
+export interface ChatStartVoiceInputResult {
+  readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatStopVoiceInputInput {
+  readonly cancel?: boolean
+}
+
+export interface ChatStopVoiceInputResult {
+  readonly snapshot: ChatVoiceInputSnapshot
+  readonly transcript: string
+  readonly cancelled: boolean
+}
+
+export interface ChatBlockedDecision {
+  readonly code:
+    | 'UNAUTHENTICATED'
+    | 'INSUFFICIENT_BALANCE'
+    | 'BACKEND_GUARD_BLOCKED'
+    | 'TOOL_NOT_INSTALLED'
+    | 'TOOL_NOT_CONFIGURED'
+  readonly customerMessage: string
+  readonly actionHint: NonNullable<UiDomainError['actionHint']>
+}
+
+export type ChatSendMessageResult =
+  | {
+      readonly accepted: true
+      readonly conversationId: string
+      readonly turnId: string
+      readonly userMessageId: string
+    }
+  | {
+      readonly accepted: false
+      readonly blocked: ChatBlockedDecision
+    }
+
+export interface ChatStopTurnResult {
+  readonly conversationId: string
+  readonly stoppedTurnId: string | null
+  readonly runState: ChatConversationRunState
+}
+
+export type ChatOpenInNativeAppResult =
+  | {
+      readonly opened: true
+      readonly target: 'native-desktop-app'
+      readonly nativeSessionRef: string
+      readonly note?: string
+    }
+  | {
+      readonly opened: false
+      readonly reasonCode: 'NOT_INSTALLED' | 'UNSUPPORTED' | 'UNVERIFIED' | 'SESSION_NOT_READY'
+      readonly customerMessage: string
+    }
+
+export type ChatForkToCliResult =
+  | {
+      readonly forked: true
+      readonly forkedSessionRef: string
+      readonly originalConversationId: string
+      readonly originalUnchanged: true
+      readonly note?: string
+    }
+  | {
+      readonly forked: false
+      readonly reasonCode: 'NOT_INSTALLED' | 'UNSUPPORTED' | 'UNVERIFIED' | 'SESSION_NOT_READY'
+      readonly customerMessage: string
+    }
+
+export type ChatDomainEvent =
+  | { readonly type: 'providers-changed'; readonly sessionRevision: number; readonly snapshot: ChatProviderCatalogSnapshot }
+  | { readonly type: 'default-provider-changed'; readonly sessionRevision: number; readonly snapshot: ChatDefaultProviderSnapshot }
+  | { readonly type: 'defaults-changed'; readonly sessionRevision: number; readonly defaults: ChatConversationDefaultsSnapshot }
+  | { readonly type: 'conversation-created'; readonly sessionRevision: number; readonly conversation: ChatConversationSummary }
+  | { readonly type: 'conversation-updated'; readonly sessionRevision: number; readonly conversation: ChatConversationSummary }
+  | {
+      readonly type: 'turn-started'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly message: ChatMessageRecord
+    }
+  | {
+      readonly type: 'message-delta'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly messageId: string
+      readonly delta: string
+    }
+  | {
+      readonly type: 'reasoning-delta'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly messageId: string
+      readonly delta: string
+    }
+  | {
+      readonly type: 'tool-activity'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly message: ChatMessageRecord
+    }
+  | {
+      readonly type: 'context-usage-updated'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly contextUsage: ChatContextUsage
+    }
+  | {
+      readonly type: 'interactive-request-opened'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly request: ChatInteractiveRequest
+    }
+  | {
+      readonly type: 'interactive-request-resolved'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly requestId: string
+    }
+  | {
+      readonly type: 'turn-completed'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly message: ChatMessageRecord
+      readonly contextUsage: ChatContextUsage
+      readonly fileChanges?: ChatTurnFileChanges
+    }
+  | {
+      readonly type: 'turn-stopped'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly partialMessageId?: string
+      readonly reason?: ChatTurnStopReason
+      readonly fileChanges?: ChatTurnFileChanges
+      readonly hasProgress: boolean
+    }
+  | {
+      readonly type: 'turn-failed'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly error: UiDomainError<ChatErrorCode>
+      readonly stopReason?: ChatTurnStopReason
+      readonly fileChanges?: ChatTurnFileChanges
+      readonly hasProgress: boolean
+    }
+  | {
+      readonly type: 'voice-input-state-changed'
+      readonly sessionRevision: number
+      readonly snapshot: ChatVoiceInputSnapshot
+    }
+  | {
+      readonly type: 'voice-input-transcript'
+      readonly sessionRevision: number
+      readonly text: string
+      readonly final: boolean
+    }
+  | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
+
+export interface ChatDomainService {
+  listProviders(input?: { readonly includeUnverified?: boolean }): Promise<UiResult<ChatProviderCatalogSnapshot, ChatErrorCode>>
+  /**
+   * 获取当前账号的默认对话工具状态；传入 `includeUnverified` 可控制自动选中/自动回落候选池的视图范围。
+   */
+  getDefaultProvider(input?: {
+    readonly includeUnverified?: boolean
+  }): Promise<UiResult<ChatDefaultProviderSnapshot, ChatErrorCode>>
+  /**
+   * 显式设置当前账号的默认对话工具；允许显式选择完整可用目录中的非首页推荐工具，
+   * 该显式选择在该工具未从完整目录移除前会被保留。
+   */
+  setDefaultProvider(input: { readonly providerId: string }): Promise<UiResult<ChatDefaultProviderSnapshot, ChatErrorCode>>
+  getProviderOptions(input: {
+    readonly providerId: string
+    readonly conversationId?: string
+    readonly pendingAttachmentIds?: readonly string[]
+  }): Promise<UiResult<ChatProviderOptionsSnapshot, ChatErrorCode>>
+  getDefaults(input: { readonly providerId: string }): Promise<UiResult<ChatConversationDefaultsSnapshot, ChatErrorCode>>
+  updateDefaults(input: ChatUpdateDefaultsInput): Promise<UiResult<ChatConversationDefaultsSnapshot, ChatErrorCode>>
+  selectAttachments(input?: ChatSelectAttachmentsInput): Promise<UiResult<ChatSelectAttachmentsResult, ChatErrorCode>>
+  removeAttachment(input: ChatRemoveAttachmentInput): Promise<UiResult<ChatRemoveAttachmentResult, ChatErrorCode>>
+  selectProjectFolder(
+    input?: ChatSelectProjectFolderInput,
+  ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
+  listConversations(input?: {
+    readonly providerId?: string
+    readonly cursor?: string
+    readonly limit?: number
+  }): Promise<UiResult<ChatConversationListPage, ChatErrorCode>>
+  getConversation(input: ChatGetConversationInput): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
+  getFileChangeDiff(input: ChatFileChangeRefInput): Promise<UiResult<ChatFileChangeDiffResult, ChatErrorCode>>
+  openFileChangeInSystemApp(input: ChatFileChangeRefInput): Promise<UiResult<ChatOpenFileChangeResult, ChatErrorCode>>
+  revealFileChangeInFolder(input: ChatFileChangeRefInput): Promise<UiResult<ChatRevealFileChangeResult, ChatErrorCode>>
+  createConversation(input: ChatCreateConversationInput): Promise<UiResult<ChatConversationDetail, ChatErrorCode>>
+  updateConversationOptions(
+    input: ChatUpdateConversationOptionsInput,
+  ): Promise<UiResult<ChatProviderOptionsSnapshot, ChatErrorCode>>
+  sendMessage(input: ChatSendMessageInput): Promise<UiResult<ChatSendMessageResult, ChatErrorCode>>
+  stopTurn(input: { readonly conversationId: string; readonly turnId?: string }): Promise<UiResult<ChatStopTurnResult, ChatErrorCode>>
+  respondInteractiveRequest(
+    input: ChatInteractiveResponseInput,
+  ): Promise<UiResult<ChatInteractiveResponseResult, ChatErrorCode>>
+  openInNativeApp(input: {
+    readonly conversationId: string
+  }): Promise<UiResult<ChatOpenInNativeAppResult, ChatErrorCode>>
+  forkConversationToCli(input: {
+    readonly conversationId: string
+  }): Promise<UiResult<ChatForkToCliResult, ChatErrorCode>>
+  compactContext(input: ChatCompactContextInput): Promise<UiResult<ChatCompactContextResult, ChatErrorCode>>
+  getVoiceInputState(): Promise<UiResult<ChatVoiceInputSnapshot, ChatErrorCode>>
+  downloadVoiceModel(): Promise<UiResult<ChatDownloadVoiceModelResult, ChatErrorCode>>
+  cancelVoiceModelDownload(): Promise<UiResult<ChatCancelVoiceModelDownloadResult, ChatErrorCode>>
+  openSystemMicrophoneSettings(): Promise<UiResult<ChatOpenSystemMicrophoneSettingsResult, ChatErrorCode>>
+  startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>>
+  stopVoiceInput(input?: ChatStopVoiceInputInput): Promise<UiResult<ChatStopVoiceInputResult, ChatErrorCode>>
+  subscribe(listener: (event: ChatDomainEvent) => void): UiUnsubscribe
+}
