@@ -60,6 +60,10 @@ describe('readDigestAnswer', () => {
     expect(read({ replies: ['一', '一', 'www.a.test', 5, '二', '三', '四'] })!.replies).toEqual(['一', '二', '三'])
   })
 
+  it('offers no reply with a fact the mail does not have', () => {
+    expect(read({ replies: ['报价888元', '明天回复', '发到 13900139000', '周五前报价', '接受 40 只'] })!.replies).toEqual(['周五前报价', '接受 40 只'])
+  })
+
   it('believes a scam warning only with proof', () => {
     expect(read({ scam: { quote: '希望春节前收到', reason: '催着点链接' } })!.scam).toEqual({ quote: '希望春节前收到', reason: '催着点链接' })
     expect(read({ scam: { quote: '点击链接填写密码', reason: 'x' } })!.scam).toBeNull()

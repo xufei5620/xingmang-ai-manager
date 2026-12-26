@@ -26,7 +26,8 @@ export interface StoredMailbox {
 export interface StoredSender {
   readonly address: string
   readonly name: string
-  readonly count: number
+  /** 哪一天来了几封，天按 localDay 数。分开记才能把满 30 天的去掉。 */
+  readonly days: readonly (readonly [day: number, count: number])[]
 }
 
 export interface StoredProfile {
@@ -233,7 +234,10 @@ function readMailbox(value: unknown): StoredMailbox {
     ...(missedSince === undefined ? {} : { missedSince: moment(missedSince) }),
     senders: list(senders, 500, (item) => {
       const sender = record(item)
-      return { address: text(sender.address, 254), name: text(sender.name, 200), count: count(sender.count) }
+      return {
+        address: text(sender.address, 254), name: text(sender.name, 200),
+        days: list(sender.days, 60, (entry) => Array.isArray(entry) && entry.length === 2 ? [count(entry[0]), count(entry[1])] as const : fail()),
+      }
     }),
   }
 }

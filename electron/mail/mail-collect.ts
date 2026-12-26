@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
+import { localDay } from './mail-dates'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
 import { toFilteredMail } from './mail-run'
@@ -167,13 +168,33 @@ const SENDER_DAYS = 30
 const MAX_SENDER_MAILS = 2_000
 const MAX_SENDERS = 500
 
+/** 最近 30 天来了几封。没有新信的日子也要按今天算，不能等下一次数的时候才减掉。 */
+export function readSenderCount({ days }: Pick<StoredSender, 'days'>, now: Date): number {
+  const first = localDay(now) - SENDER_DAYS + 1
+  return days.reduce((total, [day, count]) => day >= first ? total + count : total, 0)
+}
+
+/** 把新到的加进去，满 30 天的去掉，一封都不剩的人也去掉。 */
+export function countSenders(senders: readonly StoredSender[], mails: readonly { readonly address: string; readonly name: string; readonly receivedAt: Date }[], now: Date): readonly StoredSender[] {
+  const first = localDay(now) - SENDER_DAYS + 1
+  const counted = new Map(senders.map(({ address, name, days }) => [address, { name, days: new Map(days) }] as const))
+  for (const { address, name, receivedAt } of mails) {
+    if (!address.includes('@')) continue
+    const sender = counted.get(address) ?? { name, days: new Map<number, number>() }
+    const day = localDay(receivedAt)
+    sender.days.set(day, (sender.days.get(day) ?? 0) + 1)
+    counted.set(address, sender)
+  }
+  return [...counted]
+    .map(([address, { name, days }]) => ({ address, name, days: [...days].filter(([day]) => day >= first) }))
+    .filter(({ days }) => days.length > 0)
+    .sort((left, right) => readSenderCount(right, now) - readSenderCount(left, now))
+    .slice(0, MAX_SENDERS)
+}
+
 /** 只读发件人那一栏，数一数谁常来信，给客户挑“不发给 AI”的人用。 */
 export async function collectFrequentSenders(session: ReadOnlyMailSession, now: Date): Promise<readonly StoredSender[]> {
   const uids = (await session.searchSince(new Date(now.getTime() - SENDER_DAYS * DAY_MS))).slice(0, MAX_SENDER_MAILS)
-  const senders = new Map<string, StoredSender>()
-  for (const header of uids.length > 0 ? await session.fetchSenders(uids) : []) {
-    const { address, name } = parseMailHeader(header).sender
-    if (address.includes('@')) senders.set(address, { address, name: senders.get(address)?.name ?? name, count: (senders.get(address)?.count ?? 0) + 1 })
-  }
-  return [...senders.values()].sort((left, right) => right.count - left.count).slice(0, MAX_SENDERS)
+  const mails = uids.length > 0 ? await session.fetchSenders(uids) : []
+  return countSenders([], mails.map(({ header, receivedAt }) => ({ ...parseMailHeader(header).sender, receivedAt: receivedAt ?? now })), now)
 }

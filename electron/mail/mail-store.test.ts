@@ -33,7 +33,7 @@ const mail: StoredMail = {
 const report: StoredReport = { reportId: 'report-0001', date: '2026-12-26', createdAt: '2026-12-26T08:00:00.000Z', status: 'ready', mails: [mail], filtered: [{ mailId: 'b'.repeat(32), mailboxId: 'mailbox-1', reason: 'verification' }, { mailId: 'c'.repeat(32), mailboxId: 'mailbox-1', reason: 'custom', customRules: 'd'.repeat(32) }], skipped: { 'mailbox-1': 3 }, failedMailboxIds: [], lateGeneratedAt: null, aiFamily: 'deepseek' }
 const profile: StoredProfile = {
   ...defaultMailProfile, enabled: true, after: '2026-12-26 08:00', before: '2026-12-27 08:00', blockedSenders: [{ address: 'x@a.test', name: 'X' }], consent: { acceptedAt: '2026-12-26T08:00:00.000Z', aiFamily: 'gpt' },
-  mailboxes: [{ mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'secretcode', health: 'ok', receivedUntil: '2026-12-26T08:00:00.000Z', senders: [{ address: 'chen@example.test', name: '陈越', count: 2 }] }],
+  mailboxes: [{ mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'secretcode', health: 'ok', receivedUntil: '2026-12-26T08:00:00.000Z', senders: [{ address: 'chen@example.test', name: '陈越', days: [[20_813, 2], [20_812, 1]] }] }],
 }
 const reminder = { mailId: mail.mailId, mailboxId: 'mailbox-1', dueDate: '2027-01-01', summary: '需报价' }
 

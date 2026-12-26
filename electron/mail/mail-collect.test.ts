@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { collectFrequentSenders, collectMailbox, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, resolveMissedSince, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
+import { collectFrequentSenders, collectMailbox, countSenders, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
+import { localDay } from './mail-dates'
 import type { MailRuleSettings } from './mail-rules'
 import { canReuseMail, reviewMail } from './mail-run'
 import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
@@ -42,6 +43,9 @@ describe('collectMailbox', () => {
     const { received } = await collect([mail(1, 5, '请看。', { subject: `${'茶'.repeat(301)}离婚` })])
     expect(received[0]!.subject.endsWith('离婚')).toBe(true)
     expect(screenMail(mailbox, received[0]!, rules, () => false)).toMatchObject({ reason: 'custom' })
+    // 长得离谱、标题栏没拿全的，后面有没有就不知道了。
+    const long = await collect([mail(1, 5, '请看。', { subject: 'a'.repeat(20_000) })])
+    expect(screenMail(mailbox, long.received[0]!, rules, () => false)).toMatchObject({ state: 'waiting', isPartial: true, checkedKeywords: [] })
   })
 
   it('takes the newest 50 and counts the rest', async () => {
@@ -49,6 +53,12 @@ describe('collectMailbox', () => {
     expect(received).toHaveLength(MAX_NEW_MAILS)
     expect(skipped).toBe(10)
     expect(received[0]!.mailId).toBe(createMailId('mailbox-1', '7', 60))
+  })
+
+  it('counts what it left also when a day brought thousands', async () => {
+    const { received, skipped } = await collect(Array.from({ length: 2_300 }, (_value, index) => mail(index + 1, (2_300 - index) / 2)))
+    expect(received).toHaveLength(MAX_NEW_MAILS)
+    expect(skipped).toBe(2_300 - MAX_NEW_MAILS)
   })
 
   it('uses the page when the plain text is empty and masks every link', async () => {
@@ -164,11 +174,29 @@ describe('screenMail', () => {
   })
 })
 
+describe('countSenders', () => {
+  const day = localDay(now)
+  const chen = { address: 'chen@example.test', name: '陈越' }
+  const from = (daysAgo: number, address = chen.address) => ({ address, name: '新名字', receivedAt: new Date(now.getTime() - daysAgo * 86_400_000) })
+
+  it('keeps thirty days and nothing older', () => {
+    expect(countSenders([{ ...chen, days: [[day - 1, 2], [day - 29, 3], [day - 30, 40]] }], [from(0), from(1)], now)).toEqual([{ ...chen, days: [[day - 1, 3], [day - 29, 3], [day, 1]] }])
+    expect(countSenders([{ ...chen, days: [[day - 30, 40]] }], [from(31, 'old@a.test')], now)).toEqual([])
+    expect(readSenderCount({ ...chen, days: [[day, 1], [day - 29, 3], [day - 30, 40]] }, now)).toBe(4)
+  })
+
+  it('puts who writes most first and leaves out who has no address', () => {
+    const counted = countSenders([], [from(0, 'a@a.test'), from(1, 'b@a.test'), from(2, 'b@a.test'), from(0, '')], now)
+    expect(counted.map(({ address }) => address)).toEqual(['b@a.test', 'a@a.test'])
+  })
+})
+
 describe('collectFrequentSenders', () => {
-  it('counts who writes most', async () => {
-    const server = createFakeMailbox({ credential: 'code-123456', mails: [mail(1, 5), mail(2, 6), mail(3, 7, 'x', { from: 'Mia <mia@mag.test>' })] })
+  it('counts who writes most, day by day', async () => {
+    const server = createFakeMailbox({ credential: 'code-123456', mails: [mail(1, 24 * 60 + 5), mail(2, 5), mail(3, 5, 'x', { from: 'Mia <mia@mag.test>' })] })
+    const today = localDay(mail(2, 5).receivedAt)
     const session = await openMailbox(mailbox, { signal: new AbortController().signal, openSocket: server.openSocket })
-    expect(await collectFrequentSenders(session, now)).toEqual([{ address: 'chen@example.test', name: '陈越', count: 2 }, { address: 'mia@mag.test', name: 'Mia', count: 1 }])
+    expect(await collectFrequentSenders(session, now)).toEqual([{ address: 'chen@example.test', name: '陈越', days: [[today, 1], [today - 1, 1]] }, { address: 'mia@mag.test', name: 'Mia', days: [[today, 1]] }])
     session.close()
     expect(server.commands.some((line) => /SUBJECT|BODY\.PEEK\[\d/.test(line))).toBe(false)
   })

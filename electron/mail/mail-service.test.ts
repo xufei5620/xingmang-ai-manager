@@ -84,6 +84,25 @@ describe('connecting a mailbox', () => {
     expect(bench.servers.qq.commands.some((line) => /BODY\.PEEK\[\d|SUBJECT/.test(line))).toBe(false)
   })
 
+  it('forgets who has not written for thirty days', async () => {
+    const bench = await createMailBench()
+    const tenDaysAgo = new Date(bench.clock.getTime() - 10 * DAY)
+    bench.servers.qq.options.mails = Array.from({ length: 40 }, (_value, index) => mailFrom(index + 1, tenDaysAgo, { from: `旧${index % 20} <old${index % 20}@example.test>` }))
+    await bench.connect()
+    await bench.accept()
+    const names = async () => unwrap(await bench.service.getState()).frequentSenders.map(({ name, mailCount }) => [name, mailCount])
+    expect(await names()).toHaveLength(20)
+    bench.clock = new Date(bench.clock.getTime() + 18 * DAY)
+    arrive(bench, 50, { from: '旧0 <old0@example.test>' })
+    await bench.runNow()
+    expect((await names())[0]).toEqual(['旧0', 3])
+    bench.clock = new Date(bench.clock.getTime() + 3 * DAY)
+    arrive(bench, 51, { from: '新客户 <new@example.test>' })
+    await bench.runNow()
+    expect(new Map(await names() as [string, number][])).toEqual(new Map([['旧0', 1], ['新客户', 1]]))
+    expect(diskText(bench)).not.toContain('old1@example.test')
+  })
+
   it('opens only the fixed pages of a provider', async () => {
     const bench = await createMailBench()
     await bench.service.openWebmail({ providerId: 'gmail', page: 'inbox' })
@@ -882,6 +901,20 @@ describe('drafts and translations', () => {
     const { parts } = unwrap(await bench.service.draftReply({ ...ref, source: { instruction: '可以做' } }))
     expect(parts.flatMap((part) => part.kind === 'blank' ? [part.blank] : [])).toEqual(['price', 'date', 'account', 'link'])
     expect(JSON.stringify(parts)).not.toMatch(/888|12-30|6222|invalid/)
+  })
+
+  it('does not take a price from a reply the model suggested', async () => {
+    const bench = await createConnected(1)
+    bench.model.answer = ({ mails }) => digestAnswer(mails, () => ({ replies: ['报价888元', '可以'] }))
+    const { reportId, items } = await bench.accept()
+    expect(items[0]!.replyOptions.map(({ label }) => label)).toEqual(['可以'])
+    await bench.service.dispose()
+    // 就算存下来的回法里有，也不能当成信里或客户说过的。
+    for (const [name, text] of bench.disk.files) bench.disk.files.set(name, text.replaceAll('"label":"可以"', '"label":"报价888元"'))
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    reopened.model.answer = () => JSON.stringify({ draft: '您好，单价 888 元。', meaning: null })
+    const { parts } = unwrap(await reopened.service.draftReply({ reportId, mailId: items[0]!.mailId, source: { optionId: 'r1' } }))
+    expect(parts.map((part) => part.kind === 'text' ? part.text : part.blank)).toEqual(['您好，单价 ', 'price', '。'])
   })
 
   it('refuses to answer a scam but still answers mail the model could not sum up', async () => {

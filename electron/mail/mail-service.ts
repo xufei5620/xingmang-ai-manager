@@ -10,9 +10,9 @@ import {
 } from '../ui-bridge/core/mail-contract'
 import { MailConnectionError, type OpenMailSocket } from './imap-session'
 import { buildDigestMessages, buildDraftMessages, buildTranslationMessages, readDigestAnswer, readDraftAnswer, readModelFailure, readTranslationAnswer, type MailModelClient, type MailModelFailure } from './mail-ai'
-import { collectFrequentSenders, collectMailbox, createMailboxId, createRunBudget, openMailbox, resolveMissedSince, resolveWindowStart, screenMail } from './mail-collect'
+import { collectFrequentSenders, collectMailbox, countSenders, createMailboxId, createRunBudget, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail } from './mail-collect'
 import { formatDay, localDay, parseDayText } from './mail-dates'
-import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, type StoredFilteredMail, type StoredMail, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport, type StoredSender } from './mail-records'
+import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, type StoredFilteredMail, type StoredMail, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
 import { buildMailBody, buildReportSummary, buildReportView, canRemind, isSuspicious, resolveRerun, sortReports } from './mail-report'
 import { describeCustomRules, normalizeKeyword, type MailRuleSettings } from './mail-rules'
 import {
@@ -147,16 +147,6 @@ function toFailure({ kind, reason }: MailModelFailure): MailFailure {
   }
 }
 
-function countSenders(senders: readonly StoredSender[], mails: readonly { readonly senderAddress: string; readonly senderName: string }[]): readonly StoredSender[] {
-  const counted = new Map(senders.map((sender) => [sender.address, sender] as const))
-  for (const { senderAddress: address, senderName: name } of mails) {
-    if (!address.includes('@')) continue
-    const known = counted.get(address)
-    counted.set(address, known ? { ...known, count: known.count + 1 } : { address, name, count: 1 })
-  }
-  return [...counted.values()].sort((left, right) => right.count - left.count).slice(0, 500)
-}
-
 export function createMailService(options: MailServiceOptions): MailService {
   const { model, now, onError } = options
   const listeners = new Set<(event: MailEvent) => void>()
@@ -196,9 +186,11 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   function listSenders({ profile }: Session): readonly MailFrequentSender[] {
-    const counted = new Map<string, StoredSender>()
-    for (const { address, name, count } of profile.mailboxes.flatMap(({ senders }) => senders)) {
-      counted.set(address, { address, name, count: count + (counted.get(address)?.count ?? 0) })
+    const counted = new Map<string, { readonly address: string; readonly name: string; readonly count: number }>()
+    for (const sender of profile.mailboxes.flatMap(({ senders }) => senders)) {
+      const { address, name } = sender
+      const count = readSenderCount(sender, now())
+      if (count > 0) counted.set(address, { address, name, count: count + (counted.get(address)?.count ?? 0) })
     }
     const blocked = new Set(profile.blockedSenders.map(({ address }) => address))
     const frequent = [...counted.values()].sort((left, right) => right.count - left.count)
@@ -366,7 +358,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       else session.reports.set(report.reportId, report)
     }
     // 上次发到一半就退出了的，别的几份里还写着没发过。
-    for (const reportId of [...session.reports.keys()]) for (const other of adoptFrom(session, reportId)) session.reports.set(other.reportId, other)
+    for (const reportId of [...session.reports.keys()]) for (const other of adoptFrom(session, reportId)) await keepReport(session, other)
     session.reminders = reminders.filter(({ mailboxId }) => connected.has(mailboxId))
     for (const mailboxId of connected) session.mailboxControllers.set(mailboxId, new AbortController())
     session.isLoaded = true
@@ -664,7 +656,7 @@ export function createMailService(options: MailServiceOptions): MailService {
           ...rest, health: 'ok' as const, receivedUntil: started.toISOString(),
           // 还有没收的，下次从同一个地方接着看，不然过了一天就再也翻不到。
           ...(outcome.skipped > 0 ? { missedSince: resolveMissedSince(started, mailbox) } : {}),
-          senders: isCounted ? mailbox.senders : countSenders(mailbox.senders, outcome.received.filter((mail): mail is StoredMail => 'state' in mail)),
+          senders: countSenders(mailbox.senders, isCounted ? [] : outcome.received.flatMap((mail) => 'state' in mail ? [{ address: mail.senderAddress, name: mail.senderName, receivedAt: new Date(mail.receivedAt) }] : []), started),
         }
       }),
     })
@@ -1173,7 +1165,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       const cached = mail.drafts.find((draft) => draft.key === key)
       if (cached) return { mailId, source: cached.source, parts: cached.parts, chineseMeaning: cached.chineseMeaning }
       const { parts, chineseMeaning } = await request(session, {
-        mail, key, messages: (nonce) => buildDraftMessages(mail, intent, mail.foreignLanguage, nonce), read: (answered) => readDraftAnswer(answered, mail, intent, mail.foreignLanguage),
+        mail, key, messages: (nonce) => buildDraftMessages(mail, intent, mail.foreignLanguage, nonce), read: (answered) => readDraftAnswer(answered, mail, 'optionId' in source ? '' : intent, mail.foreignLanguage),
         store: (latest, value) => ({ ...latest, drafts: [...latest.drafts.filter((draft) => draft.key !== key), { key, source: kept, ...value }].slice(-MAX_DRAFTS) }),
       })
       return { mailId, source: kept, parts, chineseMeaning }
