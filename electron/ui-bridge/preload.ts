@@ -84,6 +84,12 @@ const uiBridgeInvokeChannels = {
   windowSetThemeChoice: 'xingmang-ui:window.setThemeChoice',
   windowOpenLink: 'xingmang-ui:window.openLink',
   windowReportReady: 'xingmang-ui:window.reportReady',
+  recoveryReportFailure: 'xingmang-ui:recovery.reportFailure',
+  recoveryGetInfo: 'xingmang-ui:recovery.getInfo',
+  recoveryReload: 'xingmang-ui:recovery.reload',
+  recoveryExportReport: 'xingmang-ui:recovery.exportReport',
+  recoveryOpenReportFolder: 'xingmang-ui:recovery.openReportFolder',
+  recoveryReturnToClassic: 'xingmang-ui:recovery.returnToClassic',
 } as const
 
 const uiBridgeEventChannels = {
@@ -267,6 +273,14 @@ const api: XingmangUiApi = {
     openLink: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowOpenLink, input),
     reportReady: (activity) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowReportReady, activity),
     subscribe: (listener) => subscribeDomainEvent<UiWindowEvent>(uiBridgeEventChannels.windowEvent, listener),
+  },
+  recovery: {
+    reportFailure: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.recoveryReportFailure, input),
+    getInfo: () => ipcRenderer.invoke(uiBridgeInvokeChannels.recoveryGetInfo),
+    reload: () => ipcRenderer.invoke(uiBridgeInvokeChannels.recoveryReload),
+    exportReport: () => ipcRenderer.invoke(uiBridgeInvokeChannels.recoveryExportReport),
+    openReportFolder: () => ipcRenderer.invoke(uiBridgeInvokeChannels.recoveryOpenReportFolder),
+    returnToClassic: () => ipcRenderer.invoke(uiBridgeInvokeChannels.recoveryReturnToClassic),
   },
 }
 

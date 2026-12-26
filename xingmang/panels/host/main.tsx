@@ -2,7 +2,9 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../styles/index.css'
 import { HostApp } from './HostApp'
+import { reportUiFailure } from './report-failure'
 
 const root = document.getElementById('xm-root')
 if (!root) throw new Error('缺少界面挂载点')
-createRoot(root).render(<StrictMode><HostApp /></StrictMode>)
+// 一页坏了由 PageBoundary 接住；走到这里的是整个界面都画不出来。
+createRoot(root, { onUncaughtError: (error) => reportUiFailure('interface', error) }).render(<StrictMode><HostApp /></StrictMode>)

@@ -12,7 +12,7 @@ import type {
   ChatProviderCatalogSnapshot,
   ChatProviderOption,
 } from '../../core/index'
-import type { UiWindowEvent, UiWindowService, UiWindowState, XingmangUiBridgeApi } from './bridge'
+import type { UiRecoveryService, UiWindowEvent, UiWindowService, UiWindowState, XingmangUiBridgeApi } from './bridge'
 
 function uiOk<T>(data: T): { readonly ok: true; readonly data: T } {
   return { ok: true, data }
@@ -71,6 +71,7 @@ export function createFakeBridge(parts: FakeBridgeParts = {}): FakeBridge {
     bridge: {
       window: fillUnsupported<UiWindowService>({ getState: async () => uiOk(fakeWindowState), reportReady: async () => uiOk({ recorded: true }), subscribe: window.subscribe, ...parts.window }),
       account: fillUnsupported<AccountDomainService>({ getSession: async () => uiOk(createFakeSession()), subscribe: account.subscribe, ...parts.account }),
+      recovery: fillUnsupported<UiRecoveryService>({}),
       billing: fillUnsupported<BillingDomainService>({ getBalance: async () => uiOk(createFakeBalance(2.5)), subscribe: billing.subscribe, ...parts.billing }),
       chat: fillUnsupported<ChatDomainService>({ subscribe: chat.subscribe, ...parts.chat }),
       domains: { list: async () => uiOk([]), forSession: () => ({}) as ReturnType<XingmangUiBridgeApi['domains']['forSession']> },

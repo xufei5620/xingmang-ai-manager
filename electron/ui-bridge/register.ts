@@ -7,6 +7,7 @@ import {
   type ChatDomainService,
   type UiBridgeEventChannel,
   type UiBridgeInvokeChannel,
+  type UiRecoveryService,
   type UiWindowService,
 } from './contract'
 import { uiBridgeChannelPolicies } from './policy'
@@ -27,6 +28,7 @@ export interface RegisterUiBridgeOptions extends UiBridgeConnection {
   readonly billing: BillingDomainService
   readonly chat: ChatDomainService
   readonly windowService: UiWindowService
+  readonly recovery: UiRecoveryService
 }
 
 function bridgeDomainOf(channel: UiBridgeInvokeChannel): 'account' | 'billing' | 'chat' | 'window' {
@@ -76,7 +78,7 @@ function sendEventToMainFrame(
 }
 
 export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () => void {
-  const { account, billing, chat, windowService } = options
+  const { account, billing, chat, windowService, recovery } = options
 
   const registrar = createUiBridgeRegistrar(options, uiBridgeChannelPolicies, mapUiBridgeFailure)
 
@@ -163,6 +165,12 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.windowSetThemeChoice, (input: Parameters<UiWindowService['setThemeChoice']>[0]) => windowService.setThemeChoice(input))
   handle(uiBridgeInvokeChannels.windowOpenLink, (input: Parameters<UiWindowService['openLink']>[0]) => windowService.openLink(input))
   handle(uiBridgeInvokeChannels.windowReportReady, (input: Parameters<UiWindowService['reportReady']>[0]) => windowService.reportReady(input))
+  handle(uiBridgeInvokeChannels.recoveryReportFailure, (input: Parameters<UiRecoveryService['reportFailure']>[0]) => recovery.reportFailure(input))
+  handle(uiBridgeInvokeChannels.recoveryGetInfo, () => recovery.getInfo())
+  handle(uiBridgeInvokeChannels.recoveryReload, () => recovery.reload())
+  handle(uiBridgeInvokeChannels.recoveryExportReport, () => recovery.exportReport())
+  handle(uiBridgeInvokeChannels.recoveryOpenReportFolder, () => recovery.openReportFolder())
+  handle(uiBridgeInvokeChannels.recoveryReturnToClassic, () => recovery.returnToClassic())
 
   const unsubscribes = [
     account.subscribe((event) => sendEventToMainFrame(options, uiBridgeEventChannels.accountEvent, event)),

@@ -20,6 +20,7 @@ import {
   type AccountDomainService,
   type BillingDomainService,
   type ChatDomainService,
+  type UiRecoveryService,
   type UiWindowService,
   type XingmangUiApi,
 } from './contract'
@@ -121,6 +122,12 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:window.setThemeChoice': [{ choice: 'auto' }],
   'xingmang-ui:window.openLink': [{ target: 'support' }],
   'xingmang-ui:window.reportReady': [{ busy: false, work: [] }],
+  'xingmang-ui:recovery.exportReport': [],
+  'xingmang-ui:recovery.getInfo': [],
+  'xingmang-ui:recovery.openReportFolder': [],
+  'xingmang-ui:recovery.reload': [],
+  'xingmang-ui:recovery.reportFailure': [{ page: 'interface', message: 'render failed' }],
+  'xingmang-ui:recovery.returnToClassic': [],
 }
 
 function createBridgeFixture(overrides?: {
@@ -277,12 +284,22 @@ function createBridgeFixture(overrides?: {
     },
   }
 
+  const recovery: UiRecoveryService = {
+    reportFailure: okAsync() as never,
+    getInfo: okAsync() as never,
+    reload: okAsync() as never,
+    exportReport: okAsync() as never,
+    openReportFolder: okAsync() as never,
+    returnToClassic: okAsync() as never,
+  }
+
   const runtimeLog = {
     log: vi.fn(),
     exception: vi.fn(),
   }
 
   const dispose = registerUiBridgeHandlers({
+    recovery,
     mainWindow: () => mainWindow,
     isRendererReleased: overrides?.released,
     urlPolicy: TEST_URL_POLICY,
@@ -325,16 +342,22 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 7 window methods (72 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 7 window and 6 recovery methods (78 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(72)
+    expect(registeredChannels).toHaveLength(78)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
+      'xingmang-ui:recovery.exportReport',
+      'xingmang-ui:recovery.getInfo',
+      'xingmang-ui:recovery.openReportFolder',
+      'xingmang-ui:recovery.reload',
+      'xingmang-ui:recovery.reportFailure',
+      'xingmang-ui:recovery.returnToClassic',
       'xingmang-ui:window.close',
       'xingmang-ui:window.getState',
       'xingmang-ui:window.minimize',
@@ -356,7 +379,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(72)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(78)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)
@@ -413,7 +436,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       const extraArgs = VALID_SAMPLE_ARGS[channel].length === 0
         ? [undefined, { extraPositional: true }]
         : [...VALID_SAMPLE_ARGS[channel], { extraPositional: true }]
-      const expectedValidationCode = channel.startsWith('xingmang-ui:window.') && channel !== uiBridgeInvokeChannels.windowReportReady
+      const expectedValidationCode = /^xingmang-ui:(?:window|recovery)\./.test(channel) && channel !== uiBridgeInvokeChannels.windowReportReady
         ? 'UNAVAILABLE'
         : 'INVALID_INPUT'
       await expect(Promise.resolve().then(() => handler(fixture.trustedEvent(), ...extraArgs)))

@@ -35,6 +35,27 @@ export interface UiWindowActivity {
   readonly work: readonly string[]
 }
 
+/** 主界面，或者整个界面画不出来时换上的那一页。 */
+export type UiRecoveryPage = 'interface' | 'crash'
+
+export interface UiRecoveryInfo {
+  /** 问不到就没有这一项，不能当成 0。 */
+  readonly runningTasks?: number
+  /** 按这一包的客服地址生成的二维码图片（data:）。 */
+  readonly supportQrUrl?: string
+}
+
+/** 整个界面画不出来时用。不碰账号、余额，存到哪儿也只说文件夹名。 */
+export interface UiRecoveryService {
+  reportFailure(input: { readonly page: UiRecoveryPage; readonly message: string }): Promise<UiResult<{ readonly recorded: true }, 'UNAVAILABLE' | 'INVALID_INPUT'>>
+  getInfo(): Promise<UiResult<UiRecoveryInfo, 'UNAVAILABLE'>>
+  reload(): Promise<UiResult<{ readonly reloading: true }, 'UNAVAILABLE'>>
+  /** 客户在保存框里点了取消，folderName 是 null。 */
+  exportReport(): Promise<UiResult<{ readonly folderName: string | null }, 'UNAVAILABLE'>>
+  openReportFolder(): Promise<UiResult<{ readonly opened: true }, 'UNAVAILABLE'>>
+  returnToClassic(): Promise<UiResult<{ readonly restarting: true }, 'UNAVAILABLE'>>
+}
+
 export interface UiWindowService {
   getState(): Promise<UiResult<UiWindowState, 'UNAVAILABLE'>>
   minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
@@ -51,6 +72,7 @@ export interface XingmangUiApi {
   readonly billing: BillingDomainService
   readonly chat: ChatDomainService
   readonly window: UiWindowService
+  readonly recovery: UiRecoveryService
   /** 其余领域都从这里拿，见 domains/ 和 docs/1.0/17-add-a-domain.md。 */
   readonly domains: UiDomainAccess
 }
@@ -128,6 +150,12 @@ export const uiBridgeInvokeChannels = {
   windowSetThemeChoice: 'xingmang-ui:window.setThemeChoice',
   windowOpenLink: 'xingmang-ui:window.openLink',
   windowReportReady: 'xingmang-ui:window.reportReady',
+  recoveryReportFailure: 'xingmang-ui:recovery.reportFailure',
+  recoveryGetInfo: 'xingmang-ui:recovery.getInfo',
+  recoveryReload: 'xingmang-ui:recovery.reload',
+  recoveryExportReport: 'xingmang-ui:recovery.exportReport',
+  recoveryOpenReportFolder: 'xingmang-ui:recovery.openReportFolder',
+  recoveryReturnToClassic: 'xingmang-ui:recovery.returnToClassic',
 } as const
 
 export const uiBridgeEventChannels = {

@@ -22,6 +22,7 @@ import type {
   UiWindowLinkTarget,
   UiWindowActivity,
   UiWindowEvent,
+  UiRecoveryService,
   UiWindowService,
   UiWindowState,
 } from '../ui-bridge/contract'
@@ -120,6 +121,8 @@ export interface UiServicesHostOptions {
   readonly saveThemeChoice?: (choice: UiThemeChoice) => Promise<void>
   /** 网址由主进程自己定，过外链白名单再打开；打不开就抛。 */
   readonly openLink?: (target: UiWindowLinkTarget) => Promise<void>
+  /** 整个界面画不出来时用的那几样（ui-recovery.ts）。 */
+  readonly recovery?: UiRecoveryService
   readonly billingAdapterFactory?: (options: BillingAdapterOptions) => ReturnType<typeof createBillingAdapter>
   readonly registerBridge?: typeof registerUiBridgeHandlers
   /** 各领域公用的环境（ui-domains/types.ts）。不给就一个领域都不接。 */
@@ -279,6 +282,18 @@ export function createUnsupportedChatService(): ChatDomainService {
     startVoiceInput: () => unsupportedResult(),
     stopVoiceInput: () => unsupportedResult(),
     subscribe: () => noOpUnsubscribe,
+  }
+}
+
+function createUnavailableRecoveryService(): UiRecoveryService {
+  const unavailable = <T>() => unavailableWindowResult<T>('主窗口当前不可用')
+  return {
+    reportFailure: unavailable,
+    getInfo: unavailable,
+    reload: unavailable,
+    exportReport: unavailable,
+    openReportFolder: unavailable,
+    returnToClassic: unavailable,
   }
 }
 
@@ -488,6 +503,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     billing: billingAdapter.service,
     chat: chat?.service ?? createUnsupportedChatService(),
     windowService,
+    recovery: options.recovery ?? createUnavailableRecoveryService(),
   })
 
   const domains = options.domains

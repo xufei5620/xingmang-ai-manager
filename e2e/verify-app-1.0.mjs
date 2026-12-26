@@ -214,6 +214,28 @@ async function chatFromHome(providerName) {
   assert.ok(text.includes(answered))
 }
 
+// 界面报上来整个画不出来：换成兜底页，点「重新加载」回到首页；紧接着又坏一次，直接摆出客服二维码。
+// 界面进程自己退出的那条路 Playwright 接不住（它的连接会断），由 ui-recovery.test.ts 守。
+async function verifyRecoveryPage() {
+  async function failInterface(title) {
+    await mainWindow.evaluate(() => { void window.xingmangUi.recovery.reportFailure({ page: 'interface', message: 'verify-app' }) })
+    await mainWindow.getByRole('heading', { name: title }).waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+  }
+  async function reload() {
+    await mainWindow.getByRole('button', { name: '重新加载' }).click({ timeout: stepBudgetMs })
+    await mainWindow.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+  }
+  await failInterface('界面加载失败')
+  await capture('recovery-page')
+  await mainWindow.getByRole('button', { name: '联系客服' }).click({ timeout: stepBudgetMs })
+  await mainWindow.getByRole('img', { name: '客服二维码' }).waitFor({ state: 'visible', timeout: stepBudgetMs })
+  await capture('recovery-support')
+  await reload()
+  await failInterface('界面仍无法加载')
+  await capture('recovery-again')
+  await reload()
+}
+
 async function verifyDarkFirstRender() {
   const darkPageErrors = []
   const darkConsoleErrors = []
@@ -342,6 +364,12 @@ async function main() {
         })
       }
     }
+
+    progress('verifying the page shown when the whole interface cannot load')
+    await withDeadline('recovery page', 120_000, verifyRecoveryPage).catch(async (error) => {
+      await capture('failed-recovery').catch(() => undefined)
+      throw error
+    })
 
     // 自己起的 Xvfb 里没有窗口管理器，最大化、最小化谁也不会去做，等多久都一样。
     if (process.env.XINGMANG_VERIFY_APP_XVFB === '1') progress('skipping the window buttons: this virtual display has no window manager')
