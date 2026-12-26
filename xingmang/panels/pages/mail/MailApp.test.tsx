@@ -131,6 +131,14 @@ describe('MailApp', () => {
     expect(readCharge({ ...connecting, mailboxId: 'box-qq' })).toBe('重新连接后，只整理尚未整理的邮件，按实际用量扣费。')
   })
 
+  it('promises encrypted saving only where the computer can encrypt', () => {
+    const connecting: MailView = { screen: 'setup', step: 'credential', providerId: 'qq', from: 'settings' }
+    expect(draw(connecting, { state: mailState })).toContain('加密保存在本机，断开连接时删除')
+    const plain = draw(connecting, { state: { ...mailState, sessionOnly: true } })
+    expect(plain).toContain('当前系统无法加密保存，授权码仅保留到退出软件')
+    expect(plain).not.toContain('加密保存在本机')
+  })
+
   it('brings back the filled blanks and the unsent sentence of a mail opened again', () => {
     const replyWork = createReplyWorkStore()
     const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }] })

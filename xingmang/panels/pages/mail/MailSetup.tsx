@@ -173,7 +173,7 @@ function CredentialStep({ data, view, actions, onView, notify }: Omit<MailSetupP
               <button type="button" onClick={() => void paste()}>粘贴</button>
             </span>
           </label>
-          <div id="mail-connect-note" role={error ? 'alert' : undefined} className={error ? 'mail-connect-error' : 'mail-connect-note'}>{error ?? <><Icon name="lock" size={14} />加密保存在本机，断开连接时删除</>}</div>
+          <div id="mail-connect-note" role={error ? 'alert' : undefined} className={error ? 'mail-connect-error' : 'mail-connect-note'}>{error ?? <><Icon name="lock" size={14} />{data.state.sessionOnly ? '当前系统无法加密保存，授权码仅保留到退出软件' : '加密保存在本机，断开连接时删除'}</>}</div>
           <p id="mail-connect-charge" className="mail-connect-charge">{describeConnectCharge(mailboxId !== undefined, data.state.sessionOnly)}</p>
           <Button type="submit" variant="primary" disabled={connecting} aria-describedby="mail-connect-charge">{connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />连接中</> : '连接'}</Button>
         </form>
