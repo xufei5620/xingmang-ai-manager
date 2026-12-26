@@ -71,6 +71,7 @@ export interface OperatorParts {
   watchInterruptions(onInterrupted: () => void): () => void
   describeApp(window: AgentWindow, identity: ProgramIdentity): Promise<DesktopApp>
   publish(activity: DesktopControlActivity): void
+  /** 只用来量过了多久，要用不随系统时间跳的那种。 */
   now(): number
   log(level: 'info' | 'warn', event: string, message: string, detail?: string): void
 }
@@ -731,7 +732,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       function interrupted(): void { answer('interrupted') }
       request = { id: requestId, shownAt, answer }
       signal?.addEventListener('abort', interrupted)
-      parts.publish({ conversationId, turnId, app, kind: 'request', requestId, task, expiresAt: new Date(shownAt + timing.answerMs).toISOString() })
+      parts.publish({ conversationId, turnId, app, kind: 'request', requestId, task, expiresAt: new Date(Date.now() + timing.answerMs).toISOString() })
       if (signal?.aborted) interrupted()
     })
   }

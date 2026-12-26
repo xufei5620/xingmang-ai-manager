@@ -55,6 +55,11 @@ export const customerCopy = {
   switchedOff: '电脑操控暂时停用。',
   notReady: '电脑操控还没有开放。',
   restartFailed: '请先退出星芒，再像平时那样打开。',
+  actionFailed: '没有成功，请重试。',
+  permissionPageFailed: '系统设置没有打开，请自己打开“系统设置”里的“隐私与安全性”。',
+  requestExpired: '这次请求已经过了，请在对话里重新说一次。',
+  pressAgain: '请再点一次。',
+  operationOver: '这次操控已经结束了。',
 } as const
 
 export const providerCopy = {
