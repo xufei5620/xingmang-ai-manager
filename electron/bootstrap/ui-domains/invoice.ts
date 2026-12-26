@@ -5,9 +5,7 @@ import type { InvoiceDomainService } from '../../ui-bridge/core/invoice-contract
 import { createMainWindowDocumentSaver } from './document-saver'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
-export function createInvoiceRuntime(environment: UiDomainEnvironment): UiDomainRuntime<InvoiceDomainService> | null {
-  const authorize = environment.authorizeAccountRequest
-  if (!authorize) return null
+export function createInvoiceRuntime(environment: UiDomainEnvironment): UiDomainRuntime<InvoiceDomainService> {
   const adapter = createInvoiceAdapter({
     client: environment.accountClient,
     assertReady() {
@@ -16,7 +14,7 @@ export function createInvoiceRuntime(environment: UiDomainEnvironment): UiDomain
     defaults: createInvoiceDefaultsStore(path.join(environment.userDataDirectory, 'invoice-defaults')),
     save: createMainWindowDocumentSaver(environment),
     fetch: environment.sessionFetch,
-    authorize,
+    authorize: environment.authorizeAccountRequest,
   })
   return {
     service: adapter.service,
