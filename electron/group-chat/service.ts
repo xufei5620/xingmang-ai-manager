@@ -1035,7 +1035,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         for (const event of live.earlyEvents ?? []) if ('turnId' in event) live.finishedTurns.add(event.turnId)
         live.turnId = null
         live.listening = false
-        settle(scope, group, member, live, { state: 'stopped', hasProgress: true })
+        // 还没等到「收到了」就停下的，说不准那句话送没送到，继续时要连原话一起带上。
+        const failure = member.sendUnsettled ? groupChatFailure(new GroupChatError('SEND_UNCONFIRMED')) : undefined
+        settle(scope, group, member, live, { state: 'stopped', hasProgress: true, failure })
       })
     }
     let timer: ReturnType<typeof setTimeout> | undefined

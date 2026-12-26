@@ -831,6 +831,23 @@ describe('after a restart', () => {
     expect(snapshot.groups.map((group) => group.groupId)).toEqual([first.groupId])
   })
 
+  it('keeps the request when it was stopped before the send was confirmed', async () => {
+    let settleSend: (outcome: { status: 'unknown' }) => void = () => undefined
+    port.outcome = () => new Promise((resolve) => { settleSend = resolve })
+    const photo = { attachmentId: 'photo-1', name: '花.jpg', kind: 'image', sizeBytes: 9 }
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], attachments: [photo] })))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(1))
+    vi.spyOn(port, 'stop').mockResolvedValue({ closed: true })
+    data(await service.stop({ groupId }))
+    settleSend({ status: 'unknown' })
+    expect((await untilStates(groupId, { codex: 'stopped' })).members[0].failure?.code).toBe('SEND_UNCONFIRMED')
+    port.outcome = null
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('codex').text).toMatch(/^为花店制作官网\n\n这段话可能已经发过一次。/)
+    expect(port.last('codex').attachments).toHaveLength(1)
+  })
+
   it('keeps the request when the app quit just before it was sent', async () => {
     let quit = false
     port.outcome = () => quit ? { status: 'accepted', turnId: 'late' } : new Promise(() => undefined)
