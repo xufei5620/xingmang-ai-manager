@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { uiErr, uiOk, type ChatProviderCatalogSnapshot } from '../../core/index'
 import type { XingmangUiBridgeApi } from './bridge'
 import { HostApp } from './HostApp'
-import { createInitialHostState, mountHostSession, type HostUiState } from './host-state'
+import { createInitialHostState, mountHostSession, resetAccountScope, type HostUiState } from './host-state'
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void
@@ -179,6 +179,16 @@ describe('panels 1.0 host entry', () => {
     expect(listeners.account.size).toBe(0)
     expect(listeners.billing.size).toBe(0)
     expect(listeners.chat.size).toBe(0)
+  })
+
+  it('keeps the page of the same person when a login attempt changes nothing but the revision', () => {
+    const current: HostUiState = { ...createInitialHostState(), accountName: '甲', authenticated: true, accountUserId: 7, accountSiteId: 'xm', sessionRevision: 1 }
+    const lease = { siteId: 'xm' as const, userId: 7, sessionRevision: 2 }
+    expect(resetAccountScope(current, lease)).toEqual({ ...current, sessionRevision: 2 })
+    // 两个站的用户编号会撞上，同号不同站是另一个人。
+    expect(resetAccountScope(current, { ...lease, siteId: 'api' })).toMatchObject({ authenticated: false, accountUserId: null, accountSiteId: null })
+    expect(resetAccountScope(current, { ...lease, userId: 8 })).toMatchObject({ authenticated: false, accountUserId: null })
+    expect(resetAccountScope(current, null)).toMatchObject({ authenticated: false, accountUserId: null })
   })
 
   it('clears account name and balance on account-scope-reset and updates window controls for maximized state', async () => {

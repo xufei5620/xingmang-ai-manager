@@ -69,6 +69,57 @@ describe('desktop update notification content', () => {
   })
 })
 
+describe('notifications a feature writes itself', () => {
+  it('shows each key once and goes to the feature after bringing the window back', async () => {
+    const calls: string[] = []
+    const { controller, notifications, runtime } = fixture({ focusMainWindow: () => { calls.push('focus') } })
+    const notice = { key: 'automation:1', title: '自动任务已完成', body: '每日整理', onClick: () => { calls.push('open') } }
+    expect(controller.notifyCustomer(notice)).toBe('requested')
+    expect(controller.notifyCustomer(notice)).toBe('duplicate')
+    expect(runtime.create).toHaveBeenCalledTimes(1)
+    notifications[0].emit('click')
+    await vi.waitFor(() => expect(calls).toEqual(['focus', 'open']))
+  })
+
+  it('stays silent when the customer turned notifications off and lets a failed one be sent again', () => {
+    expect(fixture({ readEnabled: () => false }).controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('ignored')
+    const { controller, notifications, options } = fixture()
+    controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })
+    notifications[0].emit('failed', {}, 'denied')
+    expect(options.onError).toHaveBeenCalledOnce()
+    expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('requested')
+  })
+
+  it('does not count a key whose notification could not even be created', () => {
+    let broken = true
+    const create = vi.fn(() => {
+      if (broken) throw new Error('native unavailable')
+      return Object.assign(new EventEmitter(), { show: vi.fn(), close: vi.fn() })
+    })
+    const { controller } = fixture({}, { create })
+    expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('failed')
+    broken = false
+    expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('requested')
+  })
+
+  it('caps a burst and never makes an update notification appear again', () => {
+    vi.useFakeTimers()
+    try {
+      const { controller, notifications } = fixture()
+      expect(controller.handleUpdate(update({ phase: 'downloaded' }))).toBe('requested')
+      const results = Array.from({ length: 200 }, (_, index) => controller.notifyCustomer({ key: `k${index}`, title: '甲', body: '乙' }))
+      expect(results.filter((result) => result === 'requested')).toHaveLength(10)
+      expect(results.at(-1)).toBe('limited')
+      expect(notifications[0].close).not.toHaveBeenCalled()
+      expect(controller.handleUpdate(update({ phase: 'downloaded' }))).toBe('duplicate')
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      expect(controller.notifyCustomer({ key: 'k199', title: '甲', body: '乙' })).toBe('requested')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('desktop notification lifecycle', () => {
   it('does not create system notifications before the preference is enabled', () => {
     const { controller, runtime } = fixture({ readEnabled: () => false })

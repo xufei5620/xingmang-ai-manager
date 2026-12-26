@@ -26,6 +26,8 @@ function createFixture(overrides: {
   store?: Partial<ExampleStore>
   extra?: (runtime: UiDomainRuntime<object>, environment: UiDomainEnvironment) => UiDomainRuntime<object>
   factories?: Parameters<typeof createUiDomainsHost>[0]['factories']
+  extraFactories?: Parameters<typeof createUiDomainsHost>[0]['factories']
+  definitions?: Parameters<typeof createUiDomainsHost>[0]['definitions']
   accountSessionReady?: Promise<void>
 } = {}) {
   let lease: UiAccountLease | null = exampleLease()
@@ -62,14 +64,17 @@ function createFixture(overrides: {
     showMainWindow: vi.fn(),
     systemService: {} as never,
     accountClient: {} as never,
+    hostOptions: {} as never,
+    authorizeAccountRequest: vi.fn(),
     billing: {} as never,
     currentBusiness: (() => ({})) as never,
     notify: vi.fn(),
+    notifyCustomer: vi.fn(),
     sessionFetch: vi.fn(),
     routedRelayFetch: vi.fn(),
     urlPolicy: { rendererRoot: '/repo/dist-panels', devServerUrl: 'http://127.0.0.1:5173/' },
     ipcMain: { handle: (channel, handler) => { handlers.set(channel, handler) }, removeHandler: (channel) => { handlers.delete(channel) } },
-    definitions: { example: exampleDomain },
+    definitions: overrides.definitions ?? { example: exampleDomain },
     quiesceTimeoutMs: 20,
     factories: overrides.factories ?? {
       example: (given) => {
@@ -77,6 +82,7 @@ function createFixture(overrides: {
         const runtime = createExampleRuntime(given, store)
         return overrides.extra?.(runtime, given) ?? runtime
       },
+      ...overrides.extraFactories,
     },
   })
   const sender = { ...mainWindow.webContents }
@@ -93,6 +99,8 @@ function createFixture(overrides: {
     call: async (channel: string, ...args: unknown[]) => handlers.get(channel)!(trusted, ...args),
     beginSwitch() {
       switching = true
+      // 真的账号服务一开始换就把代次加一，密码输错也算（realm-account-service.ts 的 transition）。
+      if (lease) lease = { ...lease, sessionRevision: lease.sessionRevision + 1 }
       host.beginQuiesce()
     },
     finishSwitch(next: UiAccountLease | null) {
@@ -209,6 +217,15 @@ describe('1.0 UI domains host', () => {
     expect(said).not.toContain('/home/someone')
   })
 
+  it('records what kind of error a method hit, never its text', async () => {
+    const broken = Object.assign(new Error('/home/someone/private'), { code: 'EACCES' })
+    const fixture = createFixture({ extra: (runtime) => ({ ...runtime, service: { ...runtime.service, listItems: async () => { throw broken } } }) })
+    await fixture.call(listChannel, 1)
+    const said = JSON.stringify(fixture.runtimeLog.log.mock.calls)
+    expect(said).toContain('EACCES')
+    expect(said).not.toContain('/home/someone')
+  })
+
   it('keeps a domain that is missing, unsupported, or failed to start off the list', async () => {
     const boom = vi.fn((): null => { throw new Error('boom') })
     for (const factories of [{}, { example: () => null }, { example: boom }] as Array<Record<string, () => null>>) {
@@ -238,14 +255,49 @@ describe('1.0 UI domains host', () => {
     expect(fixture.environment().captureAccount()?.lease.userId).toBe(8)
   })
 
-  it('tells domains whether the person changed, and lets the old ticket go on when nothing changed', () => {
+  it.each([
+    { name: 'a wrong password', settle: [exampleLease(7, 2)], current: true },
+    { name: 'the same person signing in again', settle: [exampleLease(7, 3)], current: true },
+    { name: 'signing out', settle: [null], current: false },
+    { name: 'signing out and the same person signing back in', settle: [null, exampleLease(7, 4)], current: false },
+    { name: 'someone else and back', settle: [exampleLease(8, 3), exampleLease(7, 4)], current: false },
+  ])('after $name, work started earlier is still current: $current', ({ settle, current }) => {
+    const fixture = createFixture()
+    const ticket = fixture.environment().captureAccount()!
+    for (const next of settle) {
+      fixture.beginSwitch()
+      expect(ticket.isCurrent()).toBe(false)
+      fixture.finishSwitch(next)
+    }
+    expect(ticket.isCurrent()).toBe(current)
+    // 接着做的，发事件要用现在的代次；作废的，留着原来那一份。
+    expect(ticket.lease).toEqual(current ? settle.at(-1) : exampleLease(7, 1))
+  })
+
+  it('switches off only the domain whose subscribe throws, in the main process too', async () => {
+    let lateListener: ((event: unknown) => void) | undefined
+    const online = vi.fn()
+    const dispose = vi.fn()
+    const fixture = createFixture({
+      definitions: { example: exampleDomain, broken: { ...exampleDomain, id: 'broken' } },
+      extraFactories: { broken: () => ({ service: { listItems: async () => ({ ok: true, data: [] }), subscribe: (listener: (event: unknown) => void) => { lateListener = listener; throw new Error('boom') } }, online, dispose }) },
+    })
+    expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: ['example'] })
+    expect(await fixture.call(listChannel, 1)).toEqual({ ok: true, data: [] })
+    expect(await fixture.call('xingmang-ui:broken.listItems', 1)).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(fixture.runtimeLog.exception).toHaveBeenCalledWith('ipc', 'ui-domains.subscribe-failed', expect.any(Error), { domain: 'broken' })
+    // 客户没有入口去停它，所以后台那一半也要停掉，登记到一半加上的监听不能再往界面送。
+    expect(dispose).toHaveBeenCalledOnce()
+    fixture.host.onOnline()
+    expect(online).not.toHaveBeenCalled()
+    vi.mocked(fixture.frame.send).mockClear()
+    lateListener?.({ type: 'items-changed', sessionRevision: 1, items: [] })
+    expect(fixture.frame.send).not.toHaveBeenCalled()
+  })
+
+  it('tells domains whether the person changed', () => {
     const accountChanged = vi.fn()
     const fixture = createFixture({ extra: (runtime) => ({ ...runtime, accountChanged }) })
-    const ticket = fixture.environment().captureAccount()!
-    // 密码输错，账号没换成。
-    fixture.beginSwitch()
-    fixture.host.onTransitionSettled()
-    expect(ticket.isCurrent()).toBe(true)
     fixture.setLease(exampleLease(7, 2))
     fixture.host.onAccountChanged()
     fixture.finishSwitch(null)
@@ -273,12 +325,42 @@ describe('1.0 UI domains host', () => {
     ])
   })
 
+  it('answers a long job at once and stops it when the account changes', async () => {
+    const first = deferred<ExampleItem>()
+    const added: string[] = []
+    const fixture = createFixture({ store: { add: (_userId, title) => { added.push(title); return first.promise } } })
+    expect(await fixture.call('xingmang-ui:example.startImport', 1, { titles: ['甲', '乙'] })).toEqual({ ok: true, data: { started: true } })
+    expect(fixture.host.activeWork()).toEqual([{ label: '示例导入', count: 1, mayCost: true }])
+    fixture.beginSwitch()
+    first.resolve({ id: '甲', title: '甲' })
+    await fixture.host.quiesced()
+    fixture.finishSwitch(exampleLease(8, 3))
+    expect(added).toEqual(['甲'])
+    expect(fixture.host.activeWork()).toEqual([])
+  })
+
+  it.each([
+    { name: 'delivers it when the login did not change', next: exampleLease(7, 2), delivered: true },
+    { name: 'drops it for someone else', next: exampleLease(8, 3), delivered: false },
+  ])('keeps a result finished during a switch and $name', async ({ next, delivered }) => {
+    const first = deferred<ExampleItem>()
+    const item = { id: '甲', title: '甲' }
+    const fixture = createFixture({ store: { read: async () => [], add: () => first.promise } })
+    await fixture.call('xingmang-ui:example.startImport', 1, { titles: ['甲'] })
+    fixture.beginSwitch()
+    first.resolve(item)
+    await fixture.host.quiesced()
+    fixture.finishSwitch(next)
+    const sent = vi.mocked(fixture.frame.send).mock.calls.filter(([, event]) => (event as { items: unknown[] }).items.length > 0)
+    expect(sent).toEqual(delivered ? [[eventChannel, { type: 'items-changed', sessionRevision: 2, items: [item] }]] : [])
+  })
+
   it('reports only work that is really running', async () => {
     const saving = deferred<ExampleItem>()
     const fixture = createFixture({ store: { add: () => saving.promise } })
     expect(fixture.host.activeWork()).toEqual([])
     const pending = fixture.call(addChannel, 1, { title: '甲' })
-    await vi.waitFor(() => expect(fixture.host.activeWork()).toEqual([{ label: '示例保存', count: 1 }]))
+    await vi.waitFor(() => expect(fixture.host.activeWork()).toEqual([{ label: '示例保存', count: 1, mayCost: false }]))
     saving.resolve({ id: '甲', title: '甲' })
     await pending
     expect(fixture.host.activeWork()).toEqual([])
