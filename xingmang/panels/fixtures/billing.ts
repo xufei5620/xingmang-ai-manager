@@ -242,7 +242,7 @@ export function buildUsageOverview(span: UsageDaySpan, supportsConversations = t
   const requests = chosen.flatMap((entry) => entry.requests)
   const modelSources = new Map(requests.map(({ model, sourceId }) => [model, sourceId]))
   return {
-    capabilities: { siteId: 'xm', currency: 'CNY', supportsConversations },
+    capabilities: { siteId: 'xm', currency: 'USD', supportsConversations },
     earliestDay: usageEarliest,
     totalAmount: sumOf(chosen, ({ conversation }) => conversation.amount),
     daily: groupAmounts(chosen.map(({ conversation }) => [toLocalDay(conversation.lastUsedAt), conversation.amount])).map(([day, amount]) => ({ day, amount })),
@@ -301,7 +301,7 @@ function buildOrders(): ReadonlyArray<OrderRecord> {
       method,
       amount,
       currency: 'CNY',
-      creditCurrency: 'CNY',
+      creditCurrency: 'USD',
       status,
       canContinue: status === 'pending',
       day,

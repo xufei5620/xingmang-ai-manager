@@ -32,7 +32,7 @@ const data: Extract<RechargeData, { status: 'ready' }> = {
 }
 
 function paidToday(amount: number, kind: 'topup' | 'code', method: OrderRecord['method']): OrderRecord {
-  return { id: `today-${kind}`, kind, planTitle: null, method, amount, status: 'paid', currency: 'CNY', creditCurrency: 'CNY', canContinue: false, day: billingToday, time: '19:47', paidTime: '19:48', number: sampleTradeNo, creditedAmount: amount, monthlyQuota: null, invoice: kind === 'topup' ? 'available' : 'none' }
+  return { id: `today-${kind}`, kind, planTitle: null, method, amount, status: 'paid', currency: 'CNY', creditCurrency: 'USD', canContinue: false, day: billingToday, time: '19:47', paidTime: '19:48', number: sampleTradeNo, creditedAmount: amount, monthlyQuota: null, invoice: kind === 'topup' ? 'available' : 'none' }
 }
 
 const sampleTradeNo = 'XM202612231946318204'
@@ -101,16 +101,16 @@ function RechargePreview({ look, context }: { look: RechargeLook; context: Previ
     payable: amount ?? 0,
     payableCurrency: 'CNY',
     tradeNo: sampleTradeNo,
-    purpose: { kind: 'topup', credited: amount ?? 0, currency: 'CNY', newBalance: balance },
+    purpose: { kind: 'topup', credited: amount ?? 0, currency: 'USD', newBalance: balance },
   }
   return (
     <>
       <RechargePage
         data={newOrder ? { ...data, recentOrders: [newOrder, ...data.recentOrders] } : data}
         today={billingToday}
-        amountCurrency="CNY"
+        amountCurrency="USD"
         balance={balance}
-        balanceCurrency="CNY"
+        balanceCurrency="USD"
         choice={choice}
         customAmount={customAmount}
         methodId={methodId}
@@ -148,7 +148,7 @@ function RechargePreview({ look, context }: { look: RechargeLook; context: Previ
           code={code.value}
           busy={false}
           error={code.error ?? null}
-          done={code.done ? `¥20.00 已到账，当前余额 ¥${balance.toFixed(2)}` : null}
+          done={code.done ? `$20.00 已到账，当前余额 $${balance.toFixed(2)}` : null}
           onChange={(value) => setCode({ value })}
           onSubmit={redeem}
           onUseAnother={() => setCode({ value: '' })}

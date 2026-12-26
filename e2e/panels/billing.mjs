@@ -36,7 +36,7 @@ export default function register({ check, open }) {
     const dialog = page.getByRole('dialog', { name: '支付', exact: true })
     await dialog.getByRole('heading', { name: '等待微信支付付款' }).waitFor()
     await dialog.getByRole('heading', { name: '充值成功' }).waitFor()
-    await dialog.getByText('¥208.50').waitFor()
+    await dialog.getByText('$208.50').waitFor()
     await dialog.getByRole('button', { name: '完成' }).click()
     assert.equal(await dialog.count(), 0)
   })
@@ -65,7 +65,7 @@ export default function register({ check, open }) {
     await page.getByText('请输入充值码').waitFor()
     await code.fill(' XMAI-2026-8F3K ')
     await page.getByRole('button', { name: '使用', exact: true }).click()
-    await page.getByText('¥20.00 已到账，当前余额 ¥148.50').waitFor()
+    await page.getByText('$20.00 已到账，当前余额 $148.50').waitFor()
   })
 
   check('an invoice can be requested from the orders page and withdrawn again', async (page) => {

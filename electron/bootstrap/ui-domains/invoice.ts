@@ -20,7 +20,7 @@ export function createInvoiceRuntime(environment: UiDomainEnvironment): UiDomain
     service: adapter.service,
     // 不等慢的那几个请求：提交到一半的会按「未收到结果」处理，编号还留着。
     quiesce: () => adapter.interrupt(),
-    activeWork: () => [{ label: '提交开票', count: adapter.submitting() }],
+    activeWork: () => [{ label: '提交开票', count: adapter.submitting(), mayCost: false }],
     accountChanged: () => adapter.resetForAccountSwitch(),
     dispose: () => adapter.dispose(),
   }

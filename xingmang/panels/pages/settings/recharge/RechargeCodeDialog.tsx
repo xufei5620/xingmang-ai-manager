@@ -11,7 +11,7 @@ interface RechargeCodeDialogProps {
   /** 正在兑换，按钮先不让再点。 */
   busy: boolean
   error: string | null
-  /** 兑换成了以后写的那句，例如“¥20.00 已到账，当前余额 ¥148.50”。 */
+  /** 兑换成了以后写的那句，例如“$20.00 已到账，当前余额 $148.50”。 */
   done: string | null
   onChange(code: string): void
   onSubmit(): void
