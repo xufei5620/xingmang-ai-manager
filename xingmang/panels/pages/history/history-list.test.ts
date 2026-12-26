@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { baseDetail } from '../../fixtures/conversation'
-import { buildHistoryEntry, describeStatus, formatUpdatedAt, readNewTitle, selectEntries, type HistoryEntry } from './history-list'
+import { buildHistoryEntry, describeStatus, formatUpdatedAt, readNewTitle, readPreview, selectEntries, type HistoryEntry } from './history-list'
 
 function entry(id: string, change: Partial<HistoryEntry> = {}): HistoryEntry {
   return { id, title: id, provider: { id: 'codex', name: 'Codex', logo: 'openai' }, updatedAt: '2025-12-26T06:00:00.000Z', ...change }
@@ -42,6 +42,13 @@ describe('history list', () => {
     expect(buildHistoryEntry(baseDetail, provider)).toMatchObject({ id: baseDetail.conversationId, title: baseDetail.title, summary: undefined, status: undefined })
     const waitingForAnswer = { ...baseDetail, runState: 'awaiting-answer', hasPendingRequest: true, pendingRequestKind: 'question', lastMessagePreview: '使用哪种格式？', pinned: true } as const
     expect(buildHistoryEntry(waitingForAnswer, provider)).toMatchObject({ summary: '使用哪种格式？', pinned: true, status: { label: '待回答' } })
+  })
+
+  it('shows the preview without the marks used for layout', () => {
+    expect(readPreview('你好，我可以帮你**写代码、改文件**。')).toBe('你好，我可以帮你写代码、改文件。')
+    expect(readPreview('## 结果\n- 改了 `my_file_name.ts`\n- 见[说明](https://example.test/a)')).toBe('结果 改了 my_file_name.ts 见说明')
+    expect(readPreview('先看**这一段还没')).toBe('先看这一段还没')
+    expect(readPreview('2 ** 3 = 8')).toBe('2 ** 3 = 8')
   })
 
   it('tells a stop by the customer from an interruption, and shows nothing once finished', () => {

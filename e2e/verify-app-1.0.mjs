@@ -235,7 +235,7 @@ async function verifyAttachmentAndHistory(exportedFile) {
   }
   await more.waitFor({ state: 'visible', timeout: stepBudgetMs })
   const before = await mainWindow.locator('.history-more').count()
-  await capture('history')
+  assert.ok(!(await capture('history')).includes('**'))
   await chooseInMenu('重命名')
   await mainWindow.getByRole('textbox', { name: '对话名称' }).fill('活动名单')
   await mainWindow.keyboard.press('Enter')

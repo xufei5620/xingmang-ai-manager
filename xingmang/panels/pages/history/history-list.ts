@@ -74,12 +74,23 @@ export function describeStatus({ runState, hasPendingRequest, lastStopReason }: 
   return runState === 'failed' ? { kind: 'failed', label: '未完成' } : undefined
 }
 
+/** 摘要只有一行，不排版。回答里的排版符号去掉，截断后只剩半边的也一样；乘号、文件名里的下划线不动。 */
+export function readPreview(text: string): string {
+  return text
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
+    .replace(/^\s*(?:#{1,6}|>|[-*+])\s+/gm, '')
+    .replace(/```\w*|`/g, '')
+    .replace(/\*\*(?=\S)|(?<=\S)\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 /** 主程序给的一条对话，变成列表里的一行。 */
 export function buildHistoryEntry(summary: ChatConversationSummary, provider: HistoryEntry['provider']): HistoryEntry {
   return {
     id: summary.conversationId,
     title: summary.title,
-    summary: summary.lastMessagePreview?.trim() || undefined,
+    summary: readPreview(summary.lastMessagePreview ?? '') || undefined,
     provider,
     status: describeStatus(summary, summary.pendingRequestKind),
     updatedAt: summary.updatedAt,
