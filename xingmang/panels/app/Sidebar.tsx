@@ -17,6 +17,8 @@ import type { SidebarEntry, SidebarNotice, SidebarProps } from './types'
 interface SidebarRefs {
   accountRef?: RefObject<HTMLButtonElement | null>
   messagesRef?: RefObject<HTMLButtonElement | null>
+  /** “AI 智能体”那一行，升级提示的箭头要指着它。 */
+  agentsRef?: RefObject<HTMLButtonElement | null>
 }
 
 function Notice({ notice, collapsed, onAction }: { notice: SidebarNotice; collapsed: boolean; onAction?(): void }) {
@@ -50,6 +52,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const balanceLow = account.balance !== null && account.balanceLow
   const countOf = (id: SidebarPageId) => props.counts?.[id] ?? 0
   const describeEntry = ({ id, label }: SidebarEntry) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
+  const needsRecharge = balanceLow || (account.balance !== null && account.neverRecharged)
   const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
   return (
     <aside className={classNames('xm-sidebar', collapsed && 'collapsed')} {...tooltip.handlers}>
@@ -102,18 +105,20 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
       {notice && <Notice notice={notice} collapsed={collapsed} onAction={props.onNoticeAction} />}
       {openFeatures.has('agents') && (
         <button
+          ref={props.agentsRef}
           type="button"
-          className="xm-nav-item minor"
+          className={classNames('xm-nav-item minor', props.agentsHighlighted && 'highlighted')}
           aria-current={activeId === 'agents' ? 'page' : undefined}
           aria-label="AI 智能体"
           data-tip="AI 智能体"
           onClick={() => props.onNavigate('agents')}
         >
           <Icon name="bot" size={18} /><span className="xm-nav-label">AI 智能体</span>
+          {props.agentsMark && <span className="xm-nav-mark">{props.agentsMark}</span>}
         </button>
       )}
-      {collapsed ? balanceLow && openFeatures.has('recharge') && (
-        <button type="button" className="xm-nav-item low-balance" data-tip={`余额 ${balance}，去充值`} aria-label={`余额 ${balance}，去充值`} onClick={props.onRecharge}>
+      {collapsed ? needsRecharge && openFeatures.has('recharge') && (
+        <button type="button" className={classNames('xm-nav-item', balanceLow && 'low-balance')} data-tip={`余额 ${balance}，去充值`} aria-label={`余额 ${balance}，去充值`} onClick={props.onRecharge}>
           <Icon name="wallet" />
         </button>
       ) : (
@@ -123,7 +128,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
           {account.balance === null && (account.balanceLoading
             ? <span className="loading" role="status" title="正在读取余额" aria-label="正在读取余额"><Icon name="loader-circle" size={16} /></span>
             : <IconButton icon="refresh-cw" iconSize={16} className="reload" label="余额读取失败，重新读取" onClick={props.onReloadBalance} />)}
-          {openFeatures.has('recharge') && <Button variant={balanceLow ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>}
+          {openFeatures.has('recharge') && <Button variant={needsRecharge ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>}
         </div>
       )}
       <div className="xm-account-row">

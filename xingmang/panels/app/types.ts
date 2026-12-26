@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { IconName } from '../ui/Icon'
 import type { OpenFeatures, SidebarPageId } from './features'
 
@@ -23,6 +24,8 @@ export interface SidebarAccount {
   /** 正在读。只在 balance 是 null 时有用：true 转圈，不给就是读失败，出重新读取的按钮。已有余额时后台刷新照旧显示原来的数。 */
   balanceLoading?: boolean
   balanceLow?: boolean
+  /** 新账号，还没充过值：充值按钮醒目一些，但不当成“余额不足”来提醒。 */
+  neverRecharged?: boolean
   unreadCount: number
 }
 
@@ -46,6 +49,10 @@ export interface SidebarProps {
   collapsed: boolean
   theme: 'light' | 'dark'
   notice?: SidebarNotice
+  /** “AI 智能体”右边的小标记，例如正在安装的进度圆环。 */
+  agentsMark?: ReactNode
+  /** 升级提示指着“AI 智能体”时，把那一行框出来。 */
+  agentsHighlighted?: boolean
   openPanel?: 'account' | 'messages'
   /** 搜索的快捷键怎么写，Mac 和别的系统不一样。 */
   searchShortcut?: string

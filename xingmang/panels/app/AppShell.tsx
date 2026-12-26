@@ -12,6 +12,7 @@ interface AppShellProps {
   sidebar: Omit<SidebarProps, 'collapsed' | 'theme' | 'searchShortcut'>
   accountRef?: RefObject<HTMLButtonElement | null>
   messagesRef?: RefObject<HTMLButtonElement | null>
+  agentsRef?: RefObject<HTMLButtonElement | null>
   /** 进到应用里面时左侧栏收成图标，给应用自己的左栏让位置。 */
   insideApp?: boolean
   /** 页面上有返回按钮时给，快捷键跟按钮是同一个动作：Alt ←，Mac 上是 ⌘ [。 */
@@ -79,7 +80,7 @@ export function AppShell(props: AppShellProps) {
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}
     >
-      <Sidebar {...props.sidebar} accountRef={props.accountRef} messagesRef={props.messagesRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
+      <Sidebar {...props.sidebar} accountRef={props.accountRef} messagesRef={props.messagesRef} agentsRef={props.agentsRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
       <main className={classNames('xm-main', collapsed && 'wide', props.overHero && 'over-hero')}>
         <div className="xm-drag-strip" />
         {props.children}

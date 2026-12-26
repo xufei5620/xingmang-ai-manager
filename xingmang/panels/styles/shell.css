@@ -48,6 +48,11 @@
 .xm-nav-item.minor { height: 38px; font-size: 14px; color: var(--ink-3); margin-bottom: 8px; }
 .xm-nav-item.minor > svg { color: var(--ink-3); }
 .xm-nav-item.minor:is(:hover, [aria-current]) { color: var(--ink); }
+.xm-nav-item.minor.highlighted { background: var(--card); color: var(--ink); box-shadow: 0 0 0 2px #3a78d0, 0 0 0 6px #3a78d024; }
+.xm-nav-item.minor.highlighted > svg { color: var(--blue); }
+.xm-nav-mark { margin-left: auto; }
+.collapsed .xm-nav-item.minor { position: relative; }
+.collapsed .xm-nav-mark { position: absolute; right: 1px; top: 0; }
 .xm-nav-item.account { width: auto; flex: 1; height: 50px; padding: 0 6px; gap: 11px; }
 .xm-nav-item.account b { font-size: 15px; flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .xm-nav-item.account[aria-expanded='true'], .messages[aria-expanded='true'] { background: var(--card); }
