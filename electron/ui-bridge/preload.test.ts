@@ -19,7 +19,7 @@ const uiDomainMethodsStart = 'const uiDomainMethods = {'
 /** 正式的名单里没有示例领域，用例照接法加一行再跑。 */
 function withExampleDomain(sourceText: string): string {
   expect(sourceText).toContain(uiDomainMethodsStart)
-  return sourceText.replace(uiDomainMethodsStart, `${uiDomainMethodsStart}\n  example: ['listItems', 'addItem', 'getHelpText'],`)
+  return sourceText.replace(uiDomainMethodsStart, `${uiDomainMethodsStart}\n  example: ['listItems', 'addItem', 'startImport', 'getHelpText'],`)
 }
 
 function loadPreloadInSandbox(transform: (sourceText: string) => string = (sourceText) => sourceText) {
