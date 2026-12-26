@@ -105,6 +105,7 @@ export default definePreviewPage({
 
 - **画面登记、浏览器用例、示例数据、样式、图片都是一页一个文件**，新建自己的就行：`preview/pages/<页面>.tsx`、`e2e/panels/<页面>.mjs`、`fixtures/<页面>.ts`、`pages/<页面>/<页面>.css`、`assets/<页面>/`。前两样自动收集。
 - 页面的样式由页面组件自己 `import './<页面>.css'`，不加进 `styles/index.css`。类名用自己这一页的前缀，不用 `xm-`，那是公用部件的。
+- 字号照常写 `font-size: 14px`，颜色用 `tokens.css` 里的名字，“大字模式”和“增强对比度”就都有效：打包时 `scripts/large-text.ts` 给 20px 以内的字号加上一个平时为 0 的量，对比度由 `tokens.css` 换一组颜色。所以放字的一行别把宽度写死到刚好，留两个像素的余地；直接写死的颜色不会跟着变。
 - 变更说明一个 PR 一个文件，放 `changes/unreleased/`。
 - 门禁按文件夹扫，没有名单要加。
 - 下面几样只有一份，由界面线程改，要什么发消息给它：图标（`ui/icon-data.ts`，整份重新生成）、画面清单（`testing/mockup-states.json`，跟着界面稿整份换）、入口名单（`app/features.ts`、`app/navigation.ts`、`app/settings.ts`）、颜色（`styles/tokens.css`）。
