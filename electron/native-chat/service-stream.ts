@@ -41,6 +41,22 @@ export interface NativeChatStream {
 }
 
 type Lane = 'assistant' | 'reasoning'
+
+// What the AI says before and after using a tool are separate messages, so
+// that a finished answer does not run together with the steps leading to it.
+interface LaneState {
+  segment: number
+  open: boolean
+  /** Characters accepted in this turn, over all segments. */
+  accepted: number
+  /** Everything published in this lane, and in its current segment. */
+  text: string
+}
+
+function newLane(): LaneState {
+  return { segment: 0, open: false, accepted: 0, text: '' }
+}
+
 const FLUSH_MS = 50
 const MAX_LANE_CHARS = 4 * 1024 * 1024
 const MAX_ACTIONS = 1024
@@ -52,6 +68,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
   const sessionRevision = options.lease.sessionRevision
   const scope = { sessionRevision, conversationId, turnId }
   const messages = new Map<string, ChatMessageRecord>()
+  const lanes: Record<Lane, LaneState> = { assistant: newLane(), reasoning: newLane() }
   const actions = new Map<string, number>()
   const pending = new Map<Lane, string>()
   const truncated = new Set<Lane>()
@@ -94,7 +111,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     options.emit({ type: 'turn-started', ...scope, message })
   }
 
-  function flush(): void {
+  function flush(final = closed): void {
     cancelTimer()
     // Publish before notifying. A listener can synchronously stop this turn,
     // dispose it, or take a snapshot and resubscribe on a different page.
@@ -102,12 +119,20 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       if (!current()) return
       const buffered = pending.get(lane)
       if (!buffered) continue
-      const messageId = `${turnId}-${lane}`
-      const previous = messages.get(messageId)
-      const { delta, remaining } = takeStreamDelta(previous?.content ?? '', buffered, closed)
+      const state = lanes[lane]
+      // Earlier segments still count as context: a credential can be split
+      // by a tool action just like by a 50 ms boundary.
+      const { delta, remaining } = takeStreamDelta(state.text, buffered, final)
       if (remaining) pending.set(lane, remaining)
       else pending.delete(lane)
       if (!delta) continue
+      if (!state.open) {
+        state.open = true
+        state.segment++
+      }
+      state.text += delta
+      const messageId = segmentId(lane)
+      const previous = messages.get(messageId)
       const message: ChatMessageRecord = {
         messageId, turnId, role: lane, content: (previous?.content ?? '') + delta,
         createdAt: previous?.createdAt ?? now(), status: 'streaming',
@@ -117,18 +142,59 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     }
   }
 
+  function segmentId(lane: Lane): string {
+    const { segment } = lanes[lane]
+    return `${turnId}-${lane}` + (segment > 1 ? `-${segment}` : '')
+  }
+
+  // Publishing can re-enter and end this turn, so callers must check again.
+  function closeSegments(): void {
+    flush(true)
+    for (const lane of ['assistant', 'reasoning'] as const) {
+      const state = lanes[lane]
+      if (!state.open) continue
+      state.open = false
+      const message = messages.get(segmentId(lane))
+      if (message?.status === 'streaming') messages.set(message.messageId, { ...message, status: 'completed' })
+    }
+  }
+
   function append(lane: Lane, delta: string): void {
     if (!delta || truncated.has(lane)) return
     progress = true
+    const state = lanes[lane]
     const buffered = pending.get(lane) ?? ''
-    const room = MAX_LANE_CHARS - buffered.length - (messages.get(`${turnId}-${lane}`)?.content.length ?? 0)
+    const room = MAX_LANE_CHARS - state.accepted
     if (delta.length > room) {
       truncated.add(lane)
+      state.accepted = MAX_LANE_CHARS
       pending.set(lane, buffered + delta.slice(0, Math.max(0, room)) + '\n（内容过长，已截短）')
     } else {
+      state.accepted += delta.length
       pending.set(lane, buffered + delta)
     }
-    timer ??= setTimeout(flush, FLUSH_MS)
+    timer ??= setTimeout(() => flush(), FLUSH_MS)
+  }
+
+  // Claude echoes the entire turn, Codex just the last message, and a
+  // non-streaming provider may only send text here.
+  function completeText(text: string): void {
+    if (truncated.has('assistant')) return
+    const state = lanes.assistant
+    const buffered = pending.get('assistant') ?? ''
+    const unseen = takeStreamDelta(state.text, buffered, true).delta
+    const shown = state.text + unseen
+    const last = messages.get(segmentId('assistant'))?.content ?? ''
+    const final = redactSecretPatterns(text.slice(0, MAX_LANE_CHARS + 1))
+    if (final.startsWith(shown)) {
+      const missing = final.slice(shown.length)
+      append('assistant', state.open || unseen ? missing : missing.trimStart())
+    } else if (state.open || unseen) {
+      const segment = (state.open ? last : '') + unseen
+      if (final.startsWith(segment) || !final.endsWith(segment)) append('assistant', missingFinalText(segment, final))
+    } else if (!final.endsWith(last) && !shown.endsWith(final)) {
+      append('assistant', final)
+    }
   }
 
   function updateUsage(sample: NativeChatTokenUsage): void {
@@ -152,6 +218,10 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
         const sequence = prior ?? actions.size + 1
         const previous = messages.get(`${turnId}-activity-${sequence}`)
         if (previous && (event.type === 'action-started' || previous.status !== 'streaming')) return
+        if (!prior) {
+          closeSegments()
+          if (closed || !current()) return
+        }
         actions.set(event.actionId, sequence)
         const message = buildActivityMessage(event, providerId, turnId, sequence, previous?.createdAt ?? now(), previous)
         messages.set(message.messageId, message)
@@ -163,14 +233,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
         return
       case 'turn-completed': {
         receivedFinal = true
-        if (event.text && !truncated.has('assistant')) {
-          // Claude may echo the entire answer, Codex just the last message,
-          // and a non-streaming provider may only send text here.
-          const shown = messages.get(`${turnId}-assistant`)?.content ?? ''
-          const soFar = shown + takeStreamDelta(shown, pending.get('assistant') ?? '', true).delta
-          const final = redactSecretPatterns(event.text.slice(0, MAX_LANE_CHARS + 1))
-          append('assistant', missingFinalText(soFar, final))
-        }
+        if (event.text) completeText(event.text)
         if (event.usage) updateUsage(event.usage)
         return
       }
@@ -210,7 +273,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       updateUsage({})
       if (!current()) return
     }
-    const messageId = `${turnId}-assistant`
+    const messageId = segmentId('assistant')
     const assistant = messages.get(messageId)
     if (result.status === 'completed') {
       const message: ChatMessageRecord = assistant ?? {

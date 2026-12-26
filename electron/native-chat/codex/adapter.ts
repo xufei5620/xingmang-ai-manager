@@ -25,6 +25,7 @@ import {
   clearStreamBuffers,
   createStreamBuffers,
   flushStreamBuffers,
+  releaseStreamTails,
   redactChatContentText,
   type NativeChatStreamBuffers,
 } from '../events'
@@ -884,8 +885,12 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       turnId,
       turn.requestId,
       gatherSensitiveValues(session),
-      // The guard must receive the exact sanitized event that drained the buffer.
-      dispatchListenerEvent,
+      (flushed) => {
+        const safeDelta: NativeChatAdapterEvent = flushed.type === 'text-delta'
+          ? { ...flushed, delta: redactStringForContext(flushed.delta, session) }
+          : flushed
+        dispatchListenerEvent(safeDelta)
+      },
     )
   }
 
@@ -899,6 +904,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       },
     }
     const buffers = session?.activeTurn?.streamBuffers ?? createStreamBuffers()
+    if (event.type === 'action-started') {
+      releaseStreamTails(buffers, event.nativeSessionId, event.turnId, event.requestId, dispatchListenerEvent)
+    }
     const sanitized = buildWhitelistedAdapterEvent(event, buffers, ctx)
     if (!sanitized) return
     const outbound: NativeChatAdapterEvent = sanitized.type === 'disconnected'
@@ -1436,7 +1444,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     if (method === 'item/agentMessage/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
-      if (!delta || turn.stopped) return
+      if (!delta) return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       turn.streamedAgentDelta = true
       turn.accumulatedText += delta
@@ -1453,7 +1461,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     if (method === 'item/plan/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
-      if (!delta || turn.stopped) return
+      if (!delta) return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       emitAdapterEvent({
         type: 'text-delta',
@@ -1468,7 +1476,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     if (method === 'item/reasoning/textDelta' || method === 'item/reasoning/summaryTextDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
-      if (!delta || turn.stopped) return
+      if (!delta) return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       emitAdapterEvent({
         type: 'text-delta',
@@ -1552,7 +1560,6 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       if (itemType === 'userMessage' || itemType === 'reasoning') return
       if (!ensureVerifiedAndEmitTurnStarted()) return
       if (itemType === 'agentMessage') {
-        if (turn.stopped) return
         if (typeof item.text === 'string' && item.text) {
           turn.finalAnswer = item.text
           if (!turn.streamedAgentDelta) {
@@ -1624,7 +1631,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
       turn.pendingQuestions.clear()
 
-      flushTurnStreamBuffers(session, turn, turnId)
+      if (turn.stopped) clearStreamBuffers(turn.streamBuffers)
+      else flushTurnStreamBuffers(session, turn, turnId)
+
       if (status === 'failed') {
         turn.settled = true
         if (session.activeTurn === turn) {
@@ -2495,9 +2504,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     const stoppedTurnId = turn?.turnId ?? input.turnId ?? null
     if (turn) {
       turn.stopped = true
-      // Drain before the interrupt can time out. Later fragments must not
-      // complete a sensitive prefix that has already left the buffer.
-      if (turn.turnId) flushTurnStreamBuffers(session, turn, turn.turnId)
+      clearStreamBuffers(turn.streamBuffers)
       for (const pending of [...turn.pendingApprovals.values()]) {
         declinePendingApprovalSync(pending)
       }

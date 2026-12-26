@@ -16,6 +16,7 @@ import {
   clearStreamBuffers,
   createStreamBuffers,
   flushStreamBuffers,
+  releaseStreamTails,
   redactChatContentText,
   type ContentRedactionContext,
   type NativeChatStreamBuffers,
@@ -1074,6 +1075,9 @@ export function createClaudeNativeChatAdapter(
     raw: NativeChatAdapterEvent,
   ) => {
     const buffers = session?.streamBuffers ?? createStreamBuffers()
+    if (raw.type === 'action-started') {
+      releaseStreamTails(buffers, raw.nativeSessionId, raw.turnId, raw.requestId, dispatchSafeEvent)
+    }
     const secrets = new Set<string>(globalKnownSecrets)
     if (session) {
       secrets.add(session.gateway.token)
@@ -2001,6 +2005,8 @@ export function createClaudeNativeChatAdapter(
           return
         }
         if (block && block.type === 'tool_use') {
+          // 流式开头的参数还是空的，命令和文件名要等同一次调用的完整内容；那一份在工具动手之前就到。
+          if (isPlainRecord(block.input) && Object.keys(block.input).length === 0) return
           const actionId =
             typeof block.id === 'string' && block.id.trim()
               ? block.id.trim()
@@ -3291,8 +3297,6 @@ export function createClaudeNativeChatAdapter(
     turn.stopping = true
     closeTurnGateAndStopBackgroundTasks(session, 'stop-turn', turn.requestId)
     session.gateway.abortActiveRequests()
-    // 守卫只在本次停止调用同步返回前接收这轮已暂存的尾字。
-    flushBufferedStreamText(session, turn)
 
     for (const [approvalId, pending] of session.pendingApprovals.entries()) {
       if (pending.turnId === turn.turnId) {

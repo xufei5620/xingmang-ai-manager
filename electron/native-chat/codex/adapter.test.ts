@@ -938,20 +938,24 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
         const failed = ending === 'failed' || ending === 'disconnected'
         const terminalType = failed ? 'turn-failed' : 'turn-completed'
         await vi.waitFor(() => expect(direct.some((e) => e.type === terminalType)).toBe(true))
+        if (ending === 'stopped') {
+          // Whatever the adapter still held, or receives after the stop, stays behind the closed door.
+          expect(joined(guarded, false)).toBe('回答 [REDACTED] 末尾 ')
+          expect(joined(guarded, true)).toBe('思路 ')
+          expect(guarded.some((e) => e.type === 'turn-completed' || e.type === 'turn-failed')).toBe(false)
+          expect(JSON.stringify(guarded)).not.toContain('fixed-test-credential-2684')
+          return
+        }
         for (const events of [direct, guarded]) {
           expect(joined(events, false)).toBe(expected)
           expect(joined(events, true)).toBe('思路 s')
           expect(JSON.stringify(events)).not.toContain('fixed-test-credential-2684')
           const terminalIndex = events.findIndex((e) => e.type === 'turn-completed' || e.type === 'turn-failed')
-          if (ending === 'stopped' && events === guarded) {
-            expect(terminalIndex).toBe(-1)
-            continue
-          }
           const terminal = events[terminalIndex]
           expect(terminal).toMatchObject({ type: terminalType, turnId, requestId: 'req-tail' })
           if (terminal?.type === 'turn-completed') {
             expect(terminal.text).toBe(joined(events, false))
-            expect(terminal.stopReason).toBe(ending === 'stopped' ? 'interrupted' : 'completed')
+            expect(terminal.stopReason).toBe('completed')
           }
           expect(events.slice(terminalIndex + 1).some((e) => e.type === 'text-delta')).toBe(false)
         }

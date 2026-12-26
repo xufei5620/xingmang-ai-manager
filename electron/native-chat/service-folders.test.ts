@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -20,7 +21,7 @@ afterEach(() => {
 })
 
 function fixture() {
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(__dirname, 'folder-test-')))
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'folder-test-')))
   roots.push(root)
   const project = path.join(root, '样本项目-42')
   fs.mkdirSync(project)

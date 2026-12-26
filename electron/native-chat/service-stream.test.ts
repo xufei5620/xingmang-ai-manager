@@ -102,6 +102,64 @@ describe('createNativeChatStream', () => {
     expect(JSON.stringify(events)).not.toContain(action.actionId)
   })
 
+  function say(delta: string): NativeChatGuardEvent { return { ...scope, type: 'text-delta', delta } }
+  function use(actionId: string): NativeChatGuardEvent[] {
+    const action = { ...scope, actionId, actionType: 'command', toolName: 'shell' }
+    return [{ ...action, type: 'action-started', title: '执行命令' }, { ...action, type: 'action-completed', status: 'completed' }]
+  }
+
+  // Claude repeats the whole turn at the end, Codex only the last message, DeepSeek may join both.
+  it.each([
+    ['claude', '我看一下文件改好了'], ['codex', '改好了'], ['dsh', '我看一下文件\n\n改好了'], ['codex', undefined],
+  ] as const)('keeps words before and after a tool apart on %s with final text %s', (providerId, text) => {
+    const { stream, events } = fixture(providerId)
+    for (const event of [say('我看一下文件'), ...use('one'), say('改好'), say('了')]) stream.accept(event)
+    stream.accept({ ...scope, type: 'turn-completed', ...(text ? { text } : {}) })
+    stream.finish({ status: 'completed' })
+    const shown = stream.messages().slice(1)
+    expect(shown.map(({ role, content }) => [role, content])).toEqual([
+      ['assistant', '我看一下文件'], ['tool', '执行命令'], ['assistant', '改好了'],
+    ])
+    expect(shown.every(message => message.status === 'completed')).toBe(true)
+    expect(new Set(shown.map(message => message.messageId)).size).toBe(3)
+    // The words come before the step in the live events as well, not only in a later snapshot.
+    const order = events.filter(event => event.type === 'message-delta' || event.type === 'tool-activity')
+      .map(event => event.type === 'message-delta' ? event.delta : '|')
+    expect(order).toEqual(['我看一下文件', '|', '|', '改好了'])
+    expect(events.at(-1)).toMatchObject({ type: 'turn-completed', message: { messageId: shown[2].messageId, content: '改好了' } })
+  })
+
+  it.each([
+    ['all of it arrives at the end', [], '答案', ['答案']],
+    ['only the last message arrives at the end', [say('先看看'), ...use('one')], '答案', ['先看看', '答案']],
+    ['the whole turn arrives at the end', [say('先看看'), ...use('one')], '先看看\n\n答案', ['先看看', '答案']],
+    ['the last message was cut short', [say('先看看'), ...use('one'), say('答')], '答案和答', ['先看看', '答案和答']],
+    ['nothing follows the tool', [say('都好了'), ...use('one')], '都好了', ['都好了']],
+    ['two tools run back to back', [say('开始'), ...use('one'), ...use('two'), say('完')], '完', ['开始', '完']],
+  ] as const)('never repeats or drops the answer when %s', (_name, before, text, expected) => {
+    const { stream, events } = fixture('dsh')
+    for (const event of before) stream.accept(event)
+    stream.accept({ ...scope, type: 'turn-completed', text })
+    stream.finish({ status: 'completed' })
+    expect(stream.messages().filter(message => message.role === 'assistant').map(message => message.content)).toEqual(expected)
+    expect(events.at(-1)).toMatchObject({ type: 'turn-completed', message: { content: expected.at(-1) } })
+  })
+
+  it('separates thinking too, and marks only the unfinished segment as stopped', () => {
+    const { stream, delta, events } = fixture('claude')
+    delta('想一', 'reasoning')
+    delta('说一')
+    for (const event of use('one')) stream.accept(event)
+    delta('想二', 'reasoning')
+    delta('说二')
+    stream.finish({ status: 'stopped', reason: 'user-stopped' })
+    const text = stream.messages().filter(message => message.role === 'assistant' || message.role === 'reasoning')
+    expect(text.map(message => [message.content, message.status])).toEqual([
+      ['想一', 'completed'], ['说一', 'completed'], ['想二', 'stopped'], ['说二', 'stopped'],
+    ])
+    expect(events.at(-1)).toMatchObject({ type: 'turn-stopped', partialMessageId: text[3].messageId })
+  })
+
   it.each([
     ['subagent_command_denied', 'command', '帮手想执行命令，没有获准'],
     ['subagent_file_change_denied', 'edit-file', '帮手想修改文件，没有获准'],
