@@ -829,11 +829,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
   const knownThreadProviders = new Map<string, string>()
 
   const platform = options.platform ?? process.platform
-<<<<<<< HEAD
   const trustedOnly = (options.windowsExecutionMode ?? 'trusted-only') === 'trusted-only'
-=======
   const askBeforeEveryWrite = options.askBeforeEveryWrite === true
->>>>>>> 4e83cd79a0ac188c6042e106f1fb8ddbc0fd9fdd
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   const initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS
   const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
