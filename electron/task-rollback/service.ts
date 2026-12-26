@@ -159,8 +159,8 @@ export interface TaskRollbackServiceOptions {
 export interface TaskChangeRecorder {
   beginTask(input: BeginTaskInput): Promise<void>
   prepareWrite(input: PrepareWriteInput): Promise<PrepareWriteResult>
-  /** 写完、没写成、被拒绝都要来一次。以磁盘上看到的为准，不听 AI 说改没改。 */
-  settleWrite(taskId: string, changeId: string): Promise<void>
+  /** 写完、没写成、被拒绝都要来一次。以磁盘上看到的为准，不听 AI 说改没改；返回这个文件现在跟开头比有没有变。 */
+  settleWrite(taskId: string, changeId: string): Promise<boolean>
   beginCommand(taskId: string): Promise<string>
   finishCommand(commandRunId: string): Promise<CommandCheck>
   recordExternal(taskId: string, item: Readonly<{ kind: 'outside-folder' | 'external-action-sent'; summary: string }>): Promise<void>
@@ -852,11 +852,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     settleWrite: (taskId, changeId) => enqueue(async () => {
       const task = await requireTask(taskId)
       const change = task.changes.find((item) => item.changeId === changeId)
-      if (!change?.pending) return
+      if (!change?.pending) return change !== undefined
       await observe(reopenProjectFolder(task.folder), task, change)
       await discardIfUnchanged(task, change)
       await save(task)
       await announce(task)
+      return task.changes.includes(change)
     }),
 
     beginCommand: async (taskId) => {
