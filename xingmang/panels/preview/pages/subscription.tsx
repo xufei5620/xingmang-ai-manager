@@ -33,7 +33,7 @@ function SubscriptionPreview({ look, context }: { look: SubscriptionLook; contex
       <SubscriptionPage
         data={{ status: 'ready', plans: look.plans ?? buildPlans(), subscriptions: look.subscription ? [look.subscription] : [], preference, recentOrders: look.stage === 'success' ? [newPlanOrder, ...orders] : orders }}
         today={billingToday}
-        quotaCurrency="CNY"
+        quotaCurrency="USD"
         balance={look.balance ?? 128.5}
         selectedPlanId={planId}
         paymentMethodId={methodId}

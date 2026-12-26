@@ -70,6 +70,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   let loadedOwner: string | null = null
   let loading: { owner: string; done: Promise<void> } | null = null
   let disposed = false
+  /** 正在用余额买、还没回话的账号。途中同一个人又登录一遍，也不能再买一次。 */
+  const spending = new Set<string>()
 
   function snapshot({ payment, stage, reopen }: Tracked): Snapshot {
     const expired = payment.expiresAt !== null && Date.parse(payment.expiresAt) <= now()
@@ -221,6 +223,19 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     emit()
   }
 
+  /** 这次余额购买有了说法，不用再摆着。途中换过登录的，重读盘上那份时可能已经摆出来了。 */
+  function dropBalancePurchases(owner: string, matches: (payment: StoredPayment) => boolean) {
+    for (const target of background) {
+      if (target.owner !== owner || !isBalancePurchase(target.payment) || !matches(target.payment)) continue
+      stopTimer(target)
+      background.delete(target)
+    }
+    if (tracked?.owner !== owner || !isBalancePurchase(tracked.payment) || !matches(tracked.payment)) return
+    stopTimer(tracked)
+    tracked = null
+    emit()
+  }
+
   function requireTracked(lease: BillingLease, input: unknown): Tracked {
     const tradeNo = parseBilling(() => {
       if (!isRecord(input) || Object.keys(input).length !== 1 || typeof input.tradeNo !== 'string') throw new Error('invalid')
@@ -234,6 +249,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     /** 下单之前问一句：上一单没有结果、客户也没看过，就不再下新的。 */
     async assertCanStart(lease: BillingLease) {
       await ensureLoaded(lease)
+      if (spending.has(ownerKey(lease))) rejectUnfinishedPayment()
       if (tracked && tracked.owner === ownerKey(lease) && !settled(tracked.stage) && !tracked.payment.acknowledged) rejectUnfinishedPayment()
     },
     /** 订单已经在站点建好、付款窗口还没打开时调用：先记下来，中途断电也找得回这一单。 */
@@ -258,31 +274,40 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
         ...draft, methodType: 'balance', methodName: '余额', planTitle: draft.planTitle?.slice(0, storedPlanTitleLength) || null,
         acknowledged: false, tradeNo: `${balancePurchasePrefix}${randomUUID()}`, expiresAt: null, createdAt: new Date(now()).toISOString(),
       }
+      const owner = ownerKey(lease)
       const forget = () => updateStore(lease, payments => payments.filter(({ tradeNo }) => tradeNo !== payment.tradeNo))
       await updateStore(lease, payments => [...payments, payment])
       if (!scope.active(lease)) {
         await forget()
         scope.check(lease)
       }
+      spending.add(owner)
       try {
         const result = await purchase()
         // 这次买成了，之前没收到结果的那几次客户也都看过了，不用再问。
         await updateStore(lease, payments => payments.filter(item => !isBalancePurchase(item)))
-        for (const target of background) if (isBalancePurchase(target.payment)) background.delete(target)
-        if (tracked && isBalancePurchase(tracked.payment) && scope.active(lease)) {
-          tracked = null
-          emit()
-        }
+        dropBalancePurchases(owner, () => true)
         return result
       } catch (error) {
-        if (isRefused(error)) await forget()
-        else if (!disposed && scope.active(lease)) {
-          const target: Tracked = { owner: ownerKey(lease), payment, stage: 'review', reopen: null, timer: null }
-          loadedOwner = target.owner
-          replaceTracked(target)
-          askThenFollow(target, lease)
+        // 途中又登录过一遍的，只要还是这个人就照样摆出来；换成别人的只留在盘上。
+        const latest = scope.current()
+        if (isRefused(error)) {
+          await forget()
+          dropBalancePurchases(owner, ({ tradeNo }) => tradeNo === payment.tradeNo)
+        } else if (!disposed && latest && ownerKey(latest) === owner) {
+          // 正在读盘的先读完，读到的那份里可能已经有这一次。
+          await ensureLoaded(latest).catch(() => undefined)
+          const known = [tracked, ...background].some((target) => target?.payment.tradeNo === payment.tradeNo)
+          const current = scope.current()
+          if (!known && !disposed && current && ownerKey(current) === owner) {
+            const target: Tracked = { owner, payment, stage: 'review', reopen: null, timer: null }
+            replaceTracked(target)
+            askThenFollow(target, current)
+          }
         }
         throw error
+      } finally {
+        spending.delete(owner)
       }
     },
     /** 付款窗口没能打开。订单已经在站点上，只能说还没确认，不能说失败。 */

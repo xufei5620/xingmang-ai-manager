@@ -21,17 +21,17 @@ interface RechargeCodeDialogProps {
 
 export function RechargeCodeDialog({ code, busy, error, done, onChange, onSubmit, onUseAnother, onClose }: RechargeCodeDialogProps) {
   return (
-    <Dialog key={done === null ? 'enter' : 'done'} label="使用充值码" width={480} topPercent={30} className="code-dialog" onClose={busy ? undefined : onClose}>
+    <Dialog key={done === null ? 'enter' : 'done'} label="使用充值码" width={480} topPercent={30} className="redeem-dialog" onClose={busy ? undefined : onClose}>
       {done === null
         ? (
             <form onSubmit={(event) => { event.preventDefault(); if (!busy) onSubmit() }}>
               <h2>使用充值码</h2>
-              <span className={classNames('code-field', error !== null && 'invalid')}>
+              <span className={classNames('redeem-field', error !== null && 'invalid')}>
                 <Icon name="ticket" size={18} />
-                <input data-autofocus aria-label="充值码" aria-invalid={error !== null} aria-describedby="code-error" autoComplete="off" spellCheck={false} maxLength={256} placeholder="粘贴充值码" value={code} readOnly={busy} onChange={(event) => onChange(event.target.value.trim())} />
+                <input data-autofocus aria-label="充值码" aria-invalid={error !== null} aria-describedby="redeem-error" autoComplete="off" spellCheck={false} maxLength={256} placeholder="粘贴充值码" value={code} readOnly={busy} onChange={(event) => onChange(event.target.value.trim())} />
               </span>
-              <div className="code-error" id="code-error" role="alert">{error}</div>
-              <div className="code-actions">
+              <div className="redeem-error" id="redeem-error" role="alert">{error}</div>
+              <div className="redeem-actions">
                 <Button variant="quiet" disabled={busy} onClick={onClose}>取消</Button>
                 <span className="xm-spacer" />
                 <Button variant="primary" type="submit" disabled={busy}>{busy ? <Working label="正在使用" /> : '使用'}</Button>
@@ -39,7 +39,7 @@ export function RechargeCodeDialog({ code, busy, error, done, onChange, onSubmit
             </form>
           )
         : (
-            <div className="code-done" role="status">
+            <div className="redeem-done" role="status">
               <span className="pay-done"><Icon name="check" size={30} /></span>
               <b>充值码已使用</b>
               <p>{done}</p>

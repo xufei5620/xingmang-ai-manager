@@ -8,15 +8,15 @@
 .recharge-custom input { width: 100%; color: var(--ink); }
 .recharge-custom input::placeholder { font-size: 15px; font-weight: 400; }
 
-.code-dialog { padding: 28px 30px 26px; }
-.code-field { display: flex; align-items: center; height: 48px; border-radius: 13px; padding: 0 14px; gap: 11px; margin-top: 20px; font-size: 15px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
-.code-field > svg { color: var(--ink-3); flex: none; }
-.code-field:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
-.code-field.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
-.code-field input { flex: 1; width: 100%; height: 100%; color: var(--ink); font-family: 'JetBrains Mono Variable', 'JetBrains Mono', Consolas, monospace; }
-.code-error { min-height: 21px; margin: 7px 0 13px 2px; font-size: 14px; line-height: 21px; color: var(--danger); }
-.code-actions { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
-.code-done { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 22px 0 6px; text-align: center; }
-.code-done > b { font-size: 18px; margin-top: 12px; }
-.code-done > p { margin-bottom: 18px; max-width: 380px; line-height: 1.65; color: var(--ink-2); }
-.code-done > div { display: flex; align-items: center; gap: 8px; }
+.redeem-dialog { padding: 28px 30px 26px; }
+.redeem-field { display: flex; align-items: center; height: 48px; border-radius: 13px; padding: 0 14px; gap: 11px; margin-top: 20px; font-size: 15px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
+.redeem-field > svg { color: var(--ink-3); flex: none; }
+.redeem-field:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.redeem-field.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
+.redeem-field input { flex: 1; width: 100%; height: 100%; color: var(--ink); font-family: 'JetBrains Mono Variable', 'JetBrains Mono', Consolas, monospace; }
+.redeem-error { min-height: 21px; margin: 7px 0 13px 2px; font-size: 14px; line-height: 21px; color: var(--danger); }
+.redeem-actions { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
+.redeem-done { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 22px 0 6px; text-align: center; }
+.redeem-done > b { font-size: 18px; margin-top: 12px; }
+.redeem-done > p { margin-bottom: 18px; max-width: 380px; line-height: 1.65; color: var(--ink-2); }
+.redeem-done > div { display: flex; align-items: center; gap: 8px; }

@@ -387,6 +387,42 @@ describe('billing payments that are not simply unpaid', () => {
     f.adapter.dispose()
   })
 
+  it('still asks first when the same person signed in again before the purchase went unanswered', async () => {
+    const f = await balanceFixture()
+    let fail: (error: unknown) => void = () => undefined
+    f.client.purchaseSubscriptionWithBalance.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    const first = f.buy()
+    await vi.advanceTimersByTimeAsync(0)
+    f.state.revision += 1
+    f.adapter.onSessionChanged()
+    await f.adapter.service.subscription.listPlans()
+    // 还没回话时也不能再买一次。
+    expect((await f.buy()).ok).toBe(false)
+    fail(new NewApiNetworkError('timeout'))
+    expect((await first).ok).toBe(false)
+    expect(await currentStage(f.payments)).toBe('review')
+    expect(await f.buy()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(f.client.purchaseSubscriptionWithBalance).toHaveBeenCalledTimes(1)
+    f.adapter.dispose()
+  })
+
+  it('never shows an unanswered purchase to whoever signed in meanwhile, and shows it once to its owner', async () => {
+    const f = await balanceFixture()
+    let fail: (error: unknown) => void = () => undefined
+    f.client.purchaseSubscriptionWithBalance.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    const first = f.buy()
+    await vi.advanceTimersByTimeAsync(0)
+    const signIn = (userId: number) => { f.state.userId = userId; f.state.revision += 1; f.adapter.onSessionChanged() }
+    signIn(4)
+    fail(new NewApiNetworkError('timeout'))
+    await first
+    expect(await currentStage(f.payments)).toBeNull()
+    signIn(3)
+    expect(await currentStage(f.payments)).toBe('review')
+    expect(await f.store.read({ siteId: 'xm', userId: 3 })).toHaveLength(1)
+    f.adapter.dispose()
+  })
+
   it('finds out that the plan was opened after all', async () => {
     const f = await balanceFixture()
     const row = (id: number, planId: number) => ({ id, planId, status: 'active', source: 'balance', amountTotal: 1, amountUsed: 0, startedAt: '2026-12-26T09:59:00.000Z', endsAt: '2027-01-26T10:00:00.000Z', nextResetAt: null })
