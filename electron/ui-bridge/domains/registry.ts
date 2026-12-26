@@ -26,6 +26,7 @@ export { firstRunDomain as firstRun } from './first-run'
 // 任务撤回（taskRollback）
 
 // 公告和通知（announcements）
+export { announcementsDomain as announcements } from './announcements'
 
 // 用量（usage）
 
@@ -63,4 +64,6 @@ export { updatesDomain as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
 
-export {}
+// 这台电脑上的提示（deviceNotices）
+export { deviceNoticesDomain as deviceNotices } from './device-notices'
+

@@ -130,6 +130,7 @@ const uiDomainMethods = {
   // 任务撤回（taskRollback）
 
   // 公告和通知（announcements）
+  announcements: ['getSnapshot', 'refresh', 'open', 'markAllRead', 'setPromoReminder'],
 
   // 用量（usage）
 
@@ -170,6 +171,9 @@ const uiDomainMethods = {
   updates: ['getState', 'check', 'download', 'install'],
 
   // 帮助和诊断（diagnostics）
+
+  // 这台电脑上的提示（deviceNotices）
+  deviceNotices: ['getNotices', 'restartComputer'],
 
 } as const satisfies { readonly [TId in keyof UiDomainServices]: ReadonlyArray<UiDomainMethodName<UiDomainServices[TId]>> }
 

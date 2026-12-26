@@ -24,6 +24,7 @@ export { createAgentsRuntime as agents } from './agents'
 // 任务撤回（taskRollback）
 
 // 公告和通知（announcements）
+export { createAnnouncementsRuntime as announcements } from './announcements'
 
 // 用量（usage）
 
@@ -61,4 +62,6 @@ export { createUpdatesRuntime as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
 
-export {}
+// 这台电脑上的提示（deviceNotices）
+export { createDeviceNoticesRuntime as deviceNotices } from './device-notices'
+

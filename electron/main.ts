@@ -1961,6 +1961,7 @@ if (!hasSingleInstanceLock) {
       },
       onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates') },
       onError: (error) => runtimeLog.exception('window', 'notification.failed', error),
+      onCustomerLimited: () => runtimeLog.log('warn', 'window', 'notification.limited', '短时间内系统通知过多，后面的先不弹出'),
       iconPath: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
       readAutoUpdate: () => updaterService.autoUpdateEnabled(),
     })
@@ -3555,6 +3556,11 @@ if (!hasSingleInstanceLock) {
         notify: (request) => hostNotifier()(request),
         sessionFetch,
         routedRelayFetch,
+        // 对话服务的内部入口、没人看着时用的模型接好以后，换成返回那一份。
+        hostedChats: () => null,
+        unattendedModel: () => null,
+        windowsExecution: windowsCliExecution,
+        remoteFeatures,
       },
     })
     // 注册已绑定工具的账号钩子。只等真实的恢复请求，界面可提前显示的超时信号不能解锁配置写入。

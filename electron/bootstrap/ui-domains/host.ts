@@ -92,6 +92,10 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       if (!service) throw new Error('当前运行环境不能设置开机自动启动。')
       await service.setStartup(enabled)
     },
+    hostedChats: options.hostedChats,
+    unattendedModel: options.unattendedModel,
+    windowsExecution: options.windowsExecution,
+    remoteFeatures: options.remoteFeatures,
     captureAccount() {
       const captured = transitioning || disposed ? null : readAccountLease()
       if (!captured) return null

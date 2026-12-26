@@ -102,14 +102,27 @@ describe('notifications a feature writes itself', () => {
     expect(controller.notifyCustomer({ key: 'a', title: '甲', body: '乙' })).toBe('requested')
   })
 
+  it('does not let failed notifications use up the allowance', () => {
+    const { controller, notifications } = fixture()
+    for (let index = 0; index < 12; index += 1) {
+      controller.notifyCustomer({ key: `k${index}`, title: '甲', body: '乙' })
+      notifications[index].emit('failed', {}, 'denied')
+    }
+    expect(controller.notifyCustomer({ key: 'ok', title: '甲', body: '乙' })).toBe('requested')
+  })
+
   it('caps a burst and never makes an update notification appear again', () => {
     vi.useFakeTimers()
     try {
-      const { controller, notifications } = fixture()
+      const onCustomerLimited = vi.fn()
+      const { controller, notifications } = fixture({ onCustomerLimited })
       expect(controller.handleUpdate(update({ phase: 'downloaded' }))).toBe('requested')
       const results = Array.from({ length: 200 }, (_, index) => controller.notifyCustomer({ key: `k${index}`, title: '甲', body: '乙' }))
       expect(results.filter((result) => result === 'requested')).toHaveLength(10)
       expect(results.at(-1)).toBe('limited')
+      expect(onCustomerLimited).toHaveBeenCalledOnce()
+      // 电脑时间往回调不影响。
+      vi.setSystemTime(Date.now() - 24 * 60 * 60 * 1000)
       expect(notifications[0].close).not.toHaveBeenCalled()
       expect(controller.handleUpdate(update({ phase: 'downloaded' }))).toBe('duplicate')
       vi.advanceTimersByTime(10 * 60 * 1000)

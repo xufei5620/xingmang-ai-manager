@@ -18,6 +18,7 @@ import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
+import { AnnouncementPopup } from './announcements/AnnouncementPopup'
 import { HostAccountSwitcher, type SignInRequest } from './account/HostAccountSwitcher'
 import { HostLogin } from './account/HostLogin'
 import { HostRelogin } from './account/HostRelogin'
@@ -521,6 +522,15 @@ export function HostApp(props: HostAppProps) {
               onTwoFactor={() => setLeftRelogin('code')}
               onForgotPassword={() => setLeftRelogin('forgot-password')}
               onSwitchAccount={() => setLeftRelogin('switch-account')}
+            />
+          )}
+          {hostState.authenticated && domains && readyDomains.includes('announcements') && (
+            // 换了人重新来，上一个人的弹窗不留在屏幕上。
+            <AnnouncementPopup
+              key={`announcement:${owner ?? 'signed-out'}`}
+              announcements={domains.announcements}
+              canRecharge={pages.some(({ id }) => id === 'recharge')}
+              onRecharge={() => openPage('recharge', 'page')}
             />
           )}
           {closePrompt}
