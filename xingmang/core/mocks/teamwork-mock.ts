@@ -29,6 +29,7 @@ function createTask(taskId: string, title: string, stage: number, providerId: st
     reviewerProviderId,
     status: 'waiting',
     statusLabel: '等待中',
+    phase: 'work',
     steps: [{ stepId: '1', title: '读取资料', status: 'waiting' }, { stepId: '2', title: '撰写', status: 'waiting' }],
     artifact: { fileChangeId: null, displayName: fileName, location: fileName, kind: 'document', exists: false },
     resultSummary: null,
