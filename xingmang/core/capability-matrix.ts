@@ -23,6 +23,10 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.updateConversationOptions',
   'chat.sendMessage',
   'chat.stopTurn',
+  'chat.updateConversation',
+  'chat.removeConversation',
+  'chat.exportConversation',
+  'chat.resetConversationRecords',
   'chat.respondInteractiveRequest',
   'chat.openInNativeApp',
   'chat.forkConversationToCli',
@@ -222,6 +226,26 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '核对进行中轮次标识后即时中止流式生成，仅发出唯一停止终态事件。',
+  },
+  'chat.updateConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只改星芒列表里的名字和置顶，不改工具自己的记录。',
+  },
+  'chat.removeConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只从星芒列表移除，工具自己的记录不动；正在回答时拒绝。',
+  },
+  'chat.exportConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '主进程弹保存框并写文件，界面拿不到保存位置。',
+  },
+  'chat.resetConversationRecords': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只在本机对话列表打不开时可用，旧文件保留。',
   },
   'chat.respondInteractiveRequest': {
     sites: { xm: 'supported', api: 'supported' },

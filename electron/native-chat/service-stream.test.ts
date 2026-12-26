@@ -162,6 +162,19 @@ describe('createNativeChatStream', () => {
     expect(events.at(-1)).toMatchObject({ type: 'turn-stopped', partialMessageId: text[3].messageId })
   })
 
+  it('remembers that a turn was stopped even if nothing was being written just then', () => {
+    const stopped = { status: 'stopped', stopReason: 'user-stopped', hasProgress: true, requestSent: false }
+    const between = fixture('codex')
+    for (const event of [say('先看看'), ...use('one')]) between.stream.accept(event)
+    between.stream.finish({ status: 'stopped', reason: 'user-stopped' })
+    // What the step itself came to stays as it was.
+    expect(between.stream.messages().at(-1)).toMatchObject({ ...stopped, role: 'tool', activity: { status: 'completed' } })
+    expect(between.stream.messages().filter(message => message.stopReason)).toHaveLength(1)
+    const early = fixture('codex')
+    early.stream.finish({ status: 'stopped', reason: 'user-stopped' })
+    expect(early.stream.messages()).toMatchObject([{ role: 'user', status: 'completed' }, { ...stopped, role: 'system', content: '', hasProgress: false }])
+  })
+
   it.each([
     ['subagent_command_denied', 'command', '帮手想执行命令，没有获准'],
     ['subagent_file_change_denied', 'edit-file', '帮手想修改文件，没有获准'],
@@ -223,7 +236,7 @@ describe('createNativeChatStream', () => {
     expect(stream.hasProgress()).toBe(false)
     expect(events.at(-1)).toMatchObject({ type: 'turn-stopped', hasProgress: false, reason: 'user-stopped' })
     expect(events.filter(event => event.type.includes('interactive'))).toEqual([])
-    expect(stream.messages()).toEqual([userMessage])
+    expect(stream.messages().filter(message => message.role !== 'system')).toEqual([userMessage])
   })
 
   it('preserves final-only text and actual Codex usage while excluding unreported subagents', () => {

@@ -1,0 +1,206 @@
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { CHAT_ATTACHMENT_LIMITS, prepareChatImage, type ChatImageCodec } from '../ai-chat-attachments'
+import { inspectAiImage } from '../ai-asset-store'
+import { redactSecretPatterns } from '../redaction-patterns'
+import type {
+  ChatAttachmentCompatibilityWarning, ChatAttachmentLimits, ChatDomainService, ChatMessageAttachmentInput, ChatModelOption,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import type { ResolvedNativeChatAttachment } from './attachments'
+import { checkFields, failure, reject, sameOwner, ServiceFault, validId, type ChatScope } from './service-scope'
+
+// The renderer only learns a number, a name and a size. Paths and contents
+// come from the system dialog or the clipboard and stay in this process. They
+// are held in memory: a draft that outlives the app has to be given its files again.
+
+export interface NativeChatAttachmentHost {
+  readonly codec: ChatImageCodec
+  readLocalFile(filePath: string, maximumBytes: number): Promise<Buffer>
+  /** Opens the system dialog. Absolute paths, or an empty list if the customer changed their mind. */
+  pickFiles(kinds: ChatAttachmentLimits['allowedKinds']): Promise<readonly string[]>
+  /** PNG bytes, or null when the clipboard holds no picture. */
+  readClipboardImage(): Promise<Buffer | null>
+  /** Files copied in a file manager, or an empty list. */
+  readClipboardFiles(): Promise<readonly string[]>
+}
+
+const megabyte = 1024 * 1024
+const maximumText = 256 * 1024
+// The whole conversation travels with every request, pictures included, and
+// the local gateway takes 16 MB.
+const limits: ChatAttachmentLimits = Object.freeze({
+  maxCount: 5, maxSingleFileBytes: CHAT_ATTACHMENT_LIMITS.sourceBytes, maxTotalBytes: 6 * megabyte,
+  allowedKinds: Object.freeze(['image', 'text'] as const),
+})
+const noLimits: ChatAttachmentLimits = Object.freeze({
+  maxCount: 0, maxSingleFileBytes: 0, maxTotalBytes: 0, allowedKinds: Object.freeze([]),
+})
+const maximumHeld = 64 * megabyte
+
+interface Held {
+  readonly lease: UiAccountLease
+  readonly ref: ChatMessageAttachmentInput
+  readonly content: ResolvedNativeChatAttachment
+}
+
+/** The name is shown and also given to the model, so it holds no folder and nothing that breaks a line. */
+export function attachmentName(filePath: string): string {
+  const name = redactSecretPatterns(path.basename(filePath)).replace(/[\p{Cc}\p{Cf}\u2028\u2029\\/:]+/gu, ' ').trim()
+  const extension = path.extname(name).slice(0, 16)
+  return name.length <= 120 ? name || '附件' : name.slice(0, 119 - extension.length) + '…' + extension
+}
+
+/** Older Windows programs save Chinese text as GB18030. Null for anything that is not text. */
+export function decodeAttachmentText(bytes: Buffer): string | null {
+  const wide = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : null
+  for (const encoding of wide ? [wide] : ['utf-8', 'gb18030']) {
+    try {
+      const text = new TextDecoder(encoding, { fatal: true }).decode(bytes)
+      return /[\u0000-\u0008\u000e-\u001a\u001c-\u001f]/.test(text) ? null : text
+    } catch { /* Not in this encoding. */ }
+  }
+  return null
+}
+
+function isImage(bytes: Buffer): boolean {
+  try {
+    inspectAiImage(bytes)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function readImage(bytes: Buffer, codec: ChatImageCodec): ResolvedNativeChatAttachment & { bytes: Buffer } {
+  try {
+    const prepared = prepareChatImage(bytes, codec)
+    return { kind: 'image', mimeType: inspectAiImage(prepared).mimeType, bytes: prepared }
+  } catch (error) {
+    // These are written for the customer and name no path.
+    reject('ATTACHMENT_LIMIT_EXCEEDED', error instanceof Error ? error.message : undefined)
+  }
+}
+
+export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatAttachmentHost) {
+  const held = new Map<string, Held>()
+
+  function find(lease: UiAccountLease, id: string): Held | undefined {
+    const item = held.get(id)
+    return item && sameOwner(item.lease, lease) ? item : undefined
+  }
+
+  function parseIds(value: unknown): string[] {
+    if (value === undefined) return []
+    if (!Array.isArray(value) || value.length > 32 || !value.every(validId) || new Set(value).size !== value.length) reject('INVALID_INPUT')
+    return [...value]
+  }
+
+  async function read(filePath: string, name: string): Promise<ResolvedNativeChatAttachment> {
+    let bytes: Buffer
+    try {
+      bytes = await (host ?? reject('UNSUPPORTED')).readLocalFile(filePath, limits.maxSingleFileBytes)
+    } catch (error) {
+      if (error instanceof ServiceFault) throw error
+      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”无法读取，或超过 ${limits.maxSingleFileBytes / megabyte} MB。`)
+    }
+    if (isImage(bytes)) return readImage(bytes, host!.codec)
+    const text = decodeAttachmentText(bytes)
+    if (text === null) reject('UNSUPPORTED', `暂不支持添加“${name}”。请将文件放入项目文件夹，再让 AI 读取。`)
+    if (!text.trim()) reject('UNSUPPORTED', `“${name}”没有内容。`)
+    if (bytes.byteLength > maximumText) {
+      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”超过 ${maximumText / 1024} KB。请将文件放入项目文件夹，再让 AI 读取。`)
+    }
+    return { kind: 'text', text }
+  }
+
+  function hold(lease: UiAccountLease, name: string, content: ResolvedNativeChatAttachment): Held {
+    const ref: ChatMessageAttachmentInput = content.kind === 'text'
+      ? { attachmentId: randomUUID(), name, kind: 'text', mimeType: 'text/plain', sizeBytes: Buffer.byteLength(content.text) }
+      : { attachmentId: randomUUID(), name, kind: 'image', mimeType: content.mimeType, sizeBytes: content.bytes?.byteLength ?? 0 }
+    return { lease, ref, content }
+  }
+
+  function size(items: Iterable<Held>): number {
+    return [...items].reduce((total, item) => total + item.ref.sizeBytes, 0)
+  }
+
+  const methods: Pick<ChatDomainService, 'selectAttachments' | 'removeAttachment'> = {
+    selectAttachments(input = {}) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['source', 'conversationId', 'providerId', 'modelId', 'existingAttachmentIds', 'allowedKinds', 'items'])
+        const { source = 'dialog', allowedKinds = limits.allowedKinds } = input
+        if (!Array.isArray(allowedKinds)) reject('INVALID_INPUT')
+        const kinds = limits.allowedKinds.filter(kind => allowedKinds.includes(kind))
+        // The renderer never names a file, so there is nothing to do for `items` and `drop`.
+        if (!host || !kinds.length || input.items?.length || (source !== 'dialog' && source !== 'paste')) reject('UNSUPPORTED')
+        const existing = parseIds(input.existingAttachmentIds).map(id => find(lease, id)).filter(item => item !== undefined)
+        const remaining = limits.maxCount - existing.length
+        const full = `每条消息最多添加 ${limits.maxCount} 个附件。`
+        if (remaining < 1) reject('ATTACHMENT_LIMIT_EXCEEDED', full)
+        const added: Held[] = []
+        const picture = source === 'paste' ? await host.readClipboardImage() : null
+        scope.check(lease)
+        if (picture?.length) added.push(hold(lease, '截图', readImage(picture, host.codec)))
+        else {
+          const files = source === 'paste' ? await host.readClipboardFiles() : await host.pickFiles(kinds)
+          scope.check(lease)
+          if (files.length > remaining) reject('ATTACHMENT_LIMIT_EXCEEDED', full)
+          // All or nothing: one bad file leaves no half-added batch behind.
+          for (const filePath of new Set(files)) {
+            const name = attachmentName(filePath)
+            const content = await read(filePath, name)
+            scope.check(lease)
+            if (!kinds.some(kind => kind === content.kind)) reject('UNSUPPORTED', `暂不支持添加“${name}”。`)
+            added.push(hold(lease, name, content))
+          }
+        }
+        if (size([...existing, ...added]) > limits.maxTotalBytes) {
+          reject('ATTACHMENT_LIMIT_EXCEEDED', `一条消息的附件合计不能超过 ${limits.maxTotalBytes / megabyte} MB。`)
+        }
+        for (const item of added) held.set(item.ref.attachmentId, item)
+        // Forgotten drafts go first.
+        for (const id of held.keys()) {
+          if (size(held.values()) <= maximumHeld) break
+          held.delete(id)
+        }
+        return { canceled: added.length === 0, added: added.map(item => item.ref), limits }
+      })
+    },
+    removeAttachment(input) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['attachmentId', 'conversationId'])
+        const { attachmentId } = input
+        if (!validId(attachmentId) || !find(lease, attachmentId)) reject('ATTACHMENT_NOT_FOUND')
+        held.delete(attachmentId)
+        return { attachmentId, removed: true as const }
+      })
+    },
+  }
+
+  return {
+    methods,
+    limits: () => host ? limits : noLimits,
+    parseIds,
+    /** What goes out with a message. The renderer's own idea of names and sizes is not used. */
+    collect(lease: UiAccountLease, ids: readonly string[]): readonly Held[] {
+      const items = ids.map(id => find(lease, id) ?? reject('ATTACHMENT_NOT_FOUND', '附件已失效，请重新添加。'))
+      if (items.length > limits.maxCount || size(items) > limits.maxTotalBytes) reject('ATTACHMENT_LIMIT_EXCEEDED')
+      return items
+    },
+    forget(ids: readonly string[]): void {
+      for (const id of ids) held.delete(id)
+    },
+    clear: () => held.clear(),
+    warnings(lease: UiAccountLease, model: ChatModelOption | undefined, ids: readonly string[]): ChatAttachmentCompatibilityWarning[] {
+      if (!model || model.supportsImages) return []
+      const images = ids.filter(id => find(lease, id)?.ref.kind === 'image')
+      return images.length ? [{
+        code: 'IMAGES_UNSUPPORTED_BY_MODEL', modelId: model.id, incompatibleAttachmentIds: images,
+        customerMessage: failure('ATTACHMENT_IMAGES_UNSUPPORTED').customerMessage,
+      }] : []
+    },
+  }
+}
+
+export type NativeChatAttachments = ReturnType<typeof createNativeChatAttachments>

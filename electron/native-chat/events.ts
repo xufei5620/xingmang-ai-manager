@@ -512,6 +512,7 @@ export function buildWhitelistedAdapterEvent(
         ...(raw.server !== undefined ? { server: redactText(raw.server) } : {}),
         ...(args !== undefined ? { arguments: args.value } : {}),
         ...(args?.truncated ? { detailsTruncated: true } : {}),
+        ...(Number.isSafeInteger(raw.subagentNumber) && Number(raw.subagentNumber) > 0 ? { subagentNumber: Number(raw.subagentNumber) } : {}),
         allowedDecisions: filtered.length > 0 ? filtered : ['deny'],
       }
     }

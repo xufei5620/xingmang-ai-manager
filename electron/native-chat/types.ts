@@ -107,6 +107,9 @@ export type ChatErrorCode =
   | 'SKILL_UNSUPPORTED'
   | 'CONVERSATION_NOT_FOUND'
   | 'CONVERSATION_READ_FAILED'
+  | 'CONVERSATION_RECORDS_UNREADABLE'
+  | 'PROJECT_FOLDER_NOT_FOUND'
+  | 'SEND_UNCONFIRMED'
   | 'FILE_CHANGE_NOT_FOUND'
   | 'FILE_CHANGE_NOT_TEXT'
   | 'FILE_CHANGE_DELETED'
@@ -509,6 +512,8 @@ export interface NativeChatApprovalRequestedEvent {
   readonly summary: string
   readonly server?: string
   readonly arguments?: unknown
+  /** A helper asks, not the main AI: its number in this turn, from 1. */
+  readonly subagentNumber?: number
   readonly detailsTruncated?: boolean
   readonly allowedDecisions: readonly NativeChatApprovalDecision[]
   readonly timestamp?: string
@@ -676,6 +681,9 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   SKILL_UNSUPPORTED: true,
   CONVERSATION_NOT_FOUND: true,
   CONVERSATION_READ_FAILED: true,
+  CONVERSATION_RECORDS_UNREADABLE: true,
+  PROJECT_FOLDER_NOT_FOUND: true,
+  SEND_UNCONFIRMED: true,
   FILE_CHANGE_NOT_FOUND: true,
   FILE_CHANGE_NOT_TEXT: true,
   FILE_CHANGE_DELETED: true,
@@ -782,6 +790,9 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   SKILL_UNSUPPORTED: '当前对话工具不支持以该方式附带技能。',
   CONVERSATION_NOT_FOUND: '对话已关闭，请重新打开。',
   CONVERSATION_READ_FAILED: '对话内容读取失败，请重新读取。',
+  CONVERSATION_RECORDS_UNREADABLE: '本机的对话列表无法打开，可以保留旧文件并重新开始。',
+  PROJECT_FOLDER_NOT_FOUND: '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。',
+  SEND_UNCONFIRMED: '未能确认上一次发送的结果，请先核对对话内容。',
   FILE_CHANGE_NOT_FOUND: '未找到对应的文件改动记录。',
   FILE_CHANGE_NOT_TEXT: '该文件不是纯文本格式，请在系统中打开查看。',
   FILE_CHANGE_DELETED: '该文件已被删除，无法查看或打开。',

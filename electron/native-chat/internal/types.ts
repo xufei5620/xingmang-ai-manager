@@ -1,6 +1,14 @@
 import type {
-  ChatContextUsage, ChatErrorCode, ChatInteractiveRequest, ChatMessageRecord, ChatPermissionMode,
-  ChatPermissionPromptRequest, ChatProviderCatalogSnapshot, ChatProviderOptionsSnapshot, ChatQuestionPromptRequest, ChatTurnStopReason,
+  ChatContextUsage,
+  ChatErrorCode,
+  ChatInteractiveRequest,
+  ChatMessageRecord,
+  ChatPermissionMode,
+  ChatPermissionPromptRequest,
+  ChatProviderCatalogSnapshot,
+  ChatProviderOptionsSnapshot,
+  ChatQuestionPromptRequest,
+  ChatTurnStopReason,
 } from '../../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiDomainError, UiResult } from '../../ui-bridge/core/common'
 
@@ -21,8 +29,6 @@ export type HostedChatProviderId = 'dsh' | 'codex' | 'claude'
  * `ask-every-write` lets the tool read, and asks before every single write or
  * command. It exists because the `ask` of Codex writes inside the project
  * without asking. The other two providers already behave that way under `ask`.
- * For Codex the customer's connectors and hooks are left out for the turn, and
- * a command cannot be given further input after it was allowed.
  */
 export type HostedChatPermission = 'ask-every-write' | ChatPermissionMode
 
@@ -84,11 +90,7 @@ export type HostedChatSendResult =
 
 export interface HostedChatStopResult {
   readonly stoppedTurnId: string | null
-  /**
-   * Without `true` the tool may still be writing. With it, the tool and what it
-   * runs are gone, except on Windows for a program that an allowed command has
-   * left behind before it ended. So look at the files again before relying on them.
-   */
+  /** Only `true` proves that the tool can no longer touch a file. */
   readonly toolClosed: boolean
 }
 
@@ -123,15 +125,6 @@ export interface HostedChatWriteTarget {
   readonly change: 'create' | 'modify'
 }
 
-/**
- * Every file that a request touches, deletions and renames included. Such a
- * request can still only be denied: this is for naming the files, or for doing
- * the same thing yourself after the customer has agreed.
- */
-export type HostedChatFileChange = HostedChatWriteTarget
-  | { readonly absolutePath: string; readonly change: 'delete' }
-  | { readonly absolutePath: string; readonly change: 'move'; readonly movedTo: string }
-
 interface EventScope {
   readonly origin: HostedChatOrigin
   readonly sessionRevision: number
@@ -153,15 +146,12 @@ interface TurnScope extends EventScope {
 export type HostedChatEvent =
   | (TurnScope & { readonly type: 'turn-started' })
   | (TurnScope & { readonly type: 'text' | 'reasoning'; readonly messageId: string; readonly delta: string })
-  /** `requestId` while this step waits for the answer to that request. */
-  | (TurnScope & { readonly type: 'step'; readonly message: ChatMessageRecord; readonly requestId?: string })
+  | (TurnScope & { readonly type: 'step'; readonly message: ChatMessageRecord })
   | (TurnScope & {
       readonly type: 'approval-opened'
       /** `approval.complete === false` means the content is incomplete: only a denial is accepted. */
       readonly request: ChatPermissionPromptRequest
       readonly writeTargets: readonly HostedChatWriteTarget[] | null
-      /** `null` if it touches no files, or not all of them are certain. Commands never have any. */
-      readonly fileChanges: readonly HostedChatFileChange[] | null
     })
   | (TurnScope & { readonly type: 'question-opened'; readonly request: ChatQuestionPromptRequest })
   | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string })
@@ -205,11 +195,7 @@ export interface HostedChats {
   /** Everything that runs, the home page included, for the reminder before quitting or changing the account. */
   getActiveTurnCount(): number
   quiesce(): Promise<void>
-  /**
-   * Pass what `accountSwitched` of the home page's service returned: nobody may
-   * hear of the new account before its half is ready as well.
-   */
-  accountSwitched(homeSwitched: Promise<void>): Promise<void>
+  accountSwitched(): Promise<void>
   toolsChanged(): Promise<void>
   dispose(): Promise<void>
 }
