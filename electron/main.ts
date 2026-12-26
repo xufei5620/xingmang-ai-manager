@@ -3363,6 +3363,7 @@ if (!hasSingleInstanceLock) {
         routedRelayFetch,
         support: createUiSupportHost({
           diagnostics,
+          packageSite,
           codexContext,
           runtimeLog,
           readServiceStatus: async () => await serviceStatusMonitor?.refresh() ?? null,

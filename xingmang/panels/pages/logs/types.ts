@@ -40,6 +40,6 @@ export interface LogsPageProps {
   onExport?(entryIds: ReadonlyArray<string>): MaybePromise<LogExported | HostActionFailure>
   /** 打开刚导出的文件。 */
   onOpenExported?(): MaybePromise<HostActionResult>
-  onCopy(text: string): MaybePromise<HostActionResult>
+  onCopy(text: string, entryId: string): MaybePromise<HostActionResult>
   onNotify(toast: ToastMessage): void
 }

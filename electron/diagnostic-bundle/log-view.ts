@@ -1,5 +1,6 @@
 import type { RuntimeLogEntry } from '../runtime-log'
 import type { DiagnosticsLogEntry, DiagnosticsLogSourceId } from '../ui-bridge/core/diagnostics-contract'
+import { describeBundleLogEntry } from './bundle'
 import type { BundleRedactor } from './redactor'
 
 /** 页面一次最多画这么多条，导出也只到这里。 */
@@ -61,10 +62,14 @@ export function presentLogEntries(entries: readonly RuntimeLogEntry[], redactor:
     })
 }
 
-const levelLabels: Readonly<Record<DiagnosticsLogEntry['level'], string>> = { error: '错误', warning: '提醒', info: '信息' }
-
-export function buildLogExport(entries: readonly DiagnosticsLogEntry[]): string {
-  return `${entries.map(({ at, level, message, detail }) => (
-    [`${at} [${levelLabels[level]}] ${message}`, ...(detail ? detail.split('\n').map((line) => `    ${line}`) : [])].join('\n')
-  )).join('\n')}\n`
+/**
+ * 导出、复制的日志是要发给别人的，跟诊断包一个写法：聊天、画布这几处只写略去多少字，细节只留那几个键。
+ * 页面上自己看的那份（上面）还照原样。
+ */
+export function buildLogExport(entries: readonly RuntimeLogEntry[], redactor: BundleRedactor): string {
+  return `${entries
+    .filter(({ level }) => level !== 'debug')
+    .sort((left, right) => right.timestamp.localeCompare(left.timestamp))
+    .map((entry) => describeBundleLogEntry(entry, redactor))
+    .join('\n')}\n`
 }

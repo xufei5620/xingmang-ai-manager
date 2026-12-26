@@ -10,6 +10,7 @@ import { readLinuxSystemName } from '../linux-os-release'
 import type { RuntimeLogEntry, RuntimeLogStore } from '../runtime-log'
 import { ensureSafeDataDirectory } from '../safe-local-data'
 import type { ServiceStatus } from '../service-status'
+import type { PackageSite } from '../package-site'
 import type { StaleProxyClearResult } from '../stale-proxy-environment'
 import { createExternalShellLauncher } from '../system-shell'
 
@@ -19,6 +20,8 @@ import { createExternalShellLauncher } from '../system-shell'
  */
 export interface UiSupportHost {
   readonly appVersion: string
+  /** 这一包是哪个站的，没登录时客服按它给。 */
+  readonly packageSite: PackageSite
   readonly systemName: () => Promise<string>
   readonly osRelease: string
   readonly arch: string
@@ -29,11 +32,12 @@ export interface UiSupportHost {
   readonly redactionSecrets: () => readonly string[]
   readonly runCheck: (options: DiagnosticsRunOptions, onProgress?: (progress: DiagnosticsProgress) => void) => Promise<DiagnosticsReport>
   readonly latestReport: () => DiagnosticsReport | null
+  readonly forgetReport: () => void
   readonly fix: (kind: DiagnosticFixKind, onMoved?: (move: SetAsideMove) => void) => Promise<{ fixed: number; machineRemaining: boolean }>
   readonly restoreSetAside: (move: SetAsideMove) => Promise<void>
   readonly clearStaleProxy: () => Promise<StaleProxyClearResult>
   readonly readLogs: (limit: number) => Promise<readonly RuntimeLogEntry[]>
-  readonly buildFeedbackReport: () => Promise<string>
+  readonly buildFeedbackReport: (describeEntry: (entry: RuntimeLogEntry) => string) => Promise<string>
   readonly openLogFolder: () => Promise<void>
   readonly readServiceStatus: () => Promise<ServiceStatus | null>
   readonly openExternal: (url: string) => Promise<void>
@@ -54,8 +58,10 @@ export interface UiSupportHostOptions {
       fix: UiSupportHost['fix']
     }
     readonly latestReport: UiSupportHost['latestReport']
+    readonly forgetReport: UiSupportHost['forgetReport']
     readonly redactionSecrets: UiSupportHost['redactionSecrets']
   }
+  readonly packageSite: PackageSite
   readonly codexContext: { readonly userHome: string; readonly codexHome: string }
   readonly runtimeLog: RuntimeLogStore
   readonly readServiceStatus: UiSupportHost['readServiceStatus']
@@ -85,6 +91,7 @@ export function createUiSupportHost(options: UiSupportHostOptions): UiSupportHos
   const launcher = createExternalShellLauncher()
   return {
     appVersion: app.getVersion(),
+    packageSite: options.packageSite,
     systemName: describeSystem,
     osRelease: os.release(),
     arch: process.arch,
@@ -94,6 +101,7 @@ export function createUiSupportHost(options: UiSupportHostOptions): UiSupportHos
     redactionSecrets: diagnostics.redactionSecrets,
     runCheck: (runOptions, onProgress) => diagnostics.diagnosticsService.run(runOptions, onProgress),
     latestReport: diagnostics.latestReport,
+    forgetReport: diagnostics.forgetReport,
     fix: (kind, onMoved) => diagnostics.diagnosticsService.fix(kind, onMoved),
     async restoreSetAside(move) {
       const { restoreSetAsideFile } = await import('../diagnostic-fixes')
@@ -104,7 +112,7 @@ export function createUiSupportHost(options: UiSupportHostOptions): UiSupportHos
       return clearStaleUserProxyVariables()
     },
     readLogs: async (limit) => (await runtimeLog.snapshot(limit, { excludeDebug: true })).entries,
-    buildFeedbackReport: async () => (await runtimeLog.captureFeedbackReport(200, feedbackReportLimit)).text,
+    buildFeedbackReport: async (describeEntry) => (await runtimeLog.captureFeedbackReport(200, feedbackReportLimit, describeEntry)).text,
     async openLogFolder() {
       ensureSafeDataDirectory(runtimeLog.directory, '运行日志目录')
       await launcher.openPath(runtimeLog.directory)

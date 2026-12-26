@@ -99,15 +99,9 @@ export function presentLogs(entries: readonly DiagnosticsLogEntry[], now: Date):
   return entries.map(({ at, ...entry }) => ({ ...entry, timeLabel: timeLabel(at, now) }))
 }
 
-const serviceLabels: Readonly<Record<DiagnosticsServiceStatus['services'][number]['id'], string>> = {
-  chat: '对话', image: '图片生成', video: '视频生成', recharge: '充值',
-}
-
-export function presentServices(status: DiagnosticsServiceStatus, now: Date): HelpServiceStatus {
-  return {
-    services: status.services.map(({ id, state }) => ({ id, state, label: serviceLabels[id] })),
-    updatedLabel: timeLabel(status.checkedAt, now),
-  }
+/** 只知道有没有在维护，不替各项服务说“正常”。 */
+export function presentServices({ maintenance, checkedAt }: DiagnosticsServiceStatus, now: Date): HelpServiceStatus {
+  return { services: [], note: maintenance ? '正在维护，部分功能可能用不了' : '当前没有维护', updatedLabel: timeLabel(checkedAt, now) }
 }
 
 // 解决步骤里的按钮去哪一页。没写的（正在运行的任务、素材）还没有单独的页面。

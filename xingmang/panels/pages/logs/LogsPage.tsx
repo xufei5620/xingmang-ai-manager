@@ -106,7 +106,7 @@ export function LogsPage(props: LogsPageProps) {
 
   async function copy(entry: LogEntry) {
     const text = `${entry.timeLabel} ${levels[entry.level].label} ${sourceLabel(sources, entry.sourceId)}\n${entry.message}\n${entry.detail ?? ''}`
-    const result = await actions.run('copy', () => props.onCopy(text), '复制失败，请重试')
+    const result = await actions.run('copy', () => props.onCopy(text, entry.id), '复制失败，请重试')
     if (result) onNotify({ text: result.ok ? '已复制' : result.message })
   }
 

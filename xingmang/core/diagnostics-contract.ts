@@ -75,10 +75,9 @@ export interface DiagnosticsExported {
   readonly folderLabel: string
 }
 
-export type DiagnosticsServiceId = 'chat' | 'image' | 'video' | 'recharge'
-
 export interface DiagnosticsServiceStatus {
-  readonly services: readonly { readonly id: DiagnosticsServiceId; readonly state: 'normal' | 'slow' | 'maintenance' }[]
+  /** 只读得到有没有发维护通知。false 是“没在维护”，不等于各项服务都正常。 */
+  readonly maintenance: boolean
   readonly checkedAt: string
 }
 
@@ -149,6 +148,8 @@ export interface DiagnosticsDomainService {
   createSupportReport(): Promise<UiResult<DiagnosticsSupportInfo, DiagnosticsErrorCode>>
   captureWindow(): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
   copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean }, DiagnosticsErrorCode>>
+  /** 复制一条日志。内容由主进程写，跟导出的一样不带聊天内容。 */
+  copyLog(input: { readonly entryId: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>
   copyText(input: { readonly text: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>
   openLink(input: { readonly link: DiagnosticsLink }): Promise<UiResult<{ readonly opened: true }, DiagnosticsErrorCode>>
   subscribe(listener: (event: DiagnosticsDomainEvent) => void): UiUnsubscribe

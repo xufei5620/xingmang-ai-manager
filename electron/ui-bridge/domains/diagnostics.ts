@@ -43,6 +43,11 @@ export const diagnosticsDomain = defineUiDomain<DiagnosticsDomainService>()({
         entryIds: requireBoundedStringArray(requirePlainObject(value, ['entryIds'], '日志').entryIds, '日志', 500, (item) => requireSingleLineId(item, '日志')),
       }),
     },
+    copyLog: {
+      log: 'normal',
+      login: 'optional',
+      input: (value) => ({ entryId: requireSingleLineId(requirePlainObject(value, ['entryId'], '日志').entryId, '日志') }),
+    },
     exportBundle: { log: 'normal', login: 'optional', input: 'none' },
     revealExport: {
       log: 'normal',

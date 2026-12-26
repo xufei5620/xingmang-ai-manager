@@ -83,6 +83,8 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   // 跑出 latestDiagnostics 的那一轮从各家配置里读到的 Key：导出或写反馈报告时哪家配置读不了了，照样按它遮。
   // 只在主进程内存里，不进报告、不过 IPC（I3）。
   let latestDiagnosticsKeys: string[] = []
+  /** 换了人就加一：上一个人开始的那次检测，查完也不留下。 */
+  let reportOwner = 0
   // 「星芒 AI 网络」一项要说清用的是哪条线路；「自动」走先走的那条没查通时它改查备用那条，并把失败报过来。
   // 各工具「连接设置」、电脑里另外设过的工具地址比的是工具线路（xm 三线路）；历史账号两套是同一套，不另给。
   function diagnosticsToolRoute(siteId: string | undefined): DiagnosticsDependencies['toolRoute'] {
@@ -152,6 +154,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   }
   const diagnosticsService = {
     run: async (options: DiagnosticsRunOptions = {}, onProgress?: (progress: DiagnosticsProgress) => void) => {
+      const owner = reportOwner
       const [{ diagnosticsScanReuseMs, runDiagnostics }, { lookupWithPublicDns, lookupWithSystemDns }] = await Promise.all([
         import('../diagnostics'),
         import('../diagnostics-dns-check'),
@@ -214,7 +217,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
         workspace: systemService.readStoredConfig().workspace,
       })
       // 只重查了几项的不顶掉上一份完整的：反馈报告、导出要的是全的。
-      if (options.onlyCodes) return report
+      if (options.onlyCodes || owner !== reportOwner) return report
       latestDiagnostics = report
       latestDiagnosticsKeys = runKeys
       return report
@@ -355,6 +358,12 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
     attachFeedbackDescribers,
     /** 最近一次完整的检测，诊断包拿它，不为了导出重新检测。 */
     latestReport: () => latestDiagnostics,
+    /** 1.0 换了人时叫：上一个人的检测、连接自检结果不留给下一个人的报告。记下的 Key 留着，遮的时候还要认。 */
+    forgetReport() {
+      reportOwner += 1
+      latestDiagnostics = null
+      latestConnectionChecks.clear()
+    },
     /** 脱敏要认的真密钥，只在主进程里用（I3）。 */
     redactionSecrets: () => sensitiveKeyValues('export'),
   }

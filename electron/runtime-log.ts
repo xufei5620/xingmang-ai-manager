@@ -751,7 +751,12 @@ export class RuntimeLogStore {
    * 正是日志最多的时候，用户手里也没有「减少日志」这个动作。只有日志以外的部分
    * 就已经超限时才报错。
    */
-  async captureFeedbackReport(limit = 600, maxLength = Number.POSITIVE_INFINITY): Promise<{ text: string; entries: number }> {
+  async captureFeedbackReport(
+    limit = 600,
+    maxLength = Number.POSITIVE_INFINITY,
+    /** 一条日志怎么写成一行。不给就照原样写（经典界面的报告）。 */
+    describeEntry?: (entry: RuntimeLogEntry) => string,
+  ): Promise<{ text: string; entries: number }> {
     // 调试级主要是每次 IPC 读取的耗时记录，开着加速页一个下午就能有上千条，
     // 按条数取最近 600 条时会把登录、写 Key、拉起工具这些真正有用的记录挤出去。
     // 报告里默认不附，本机日志文件照留，客服要查「为什么慢」时仍可以要文件。
@@ -795,6 +800,7 @@ export class RuntimeLogStore {
     sections.push('', '运行日志:')
     // Newest first, so trimming keeps a prefix; printed oldest first below.
     const logLines = snapshot.entries.map((entry) => {
+      if (describeEntry) return scrubHome(describeEntry(entry))
       const detail = entry.detail ? ` ${JSON.stringify(entry.detail)}` : ''
       return scrubHome(
         `[${entry.timestamp}] [${entry.level.toUpperCase()}] [${entry.source}/${entry.event}] ${entry.message}${detail}`,

@@ -167,12 +167,46 @@ describe('bundle redactor', () => {
 
   it('hides other people\'s folders and keeps API paths and relative paths readable', () => {
     const redactor = createBundleRedactor({ userHome: '/Users/li', codexHome: '/Users/li/.codex', identityNames: ['li'], secrets: [] })
-    expect(redactor.text('open /Users/li/Desktop/a.txt')).toBe('open ~/Desktop/a.txt')
-    expect(redactor.text('open /Users/wang/My Files/a.txt')).toBe('open [ABSOLUTE_PATH]/a.txt')
-    expect(redactor.text('E:\\work\\secret plan\\a.txt')).toBe('[ABSOLUTE_PATH]/a.txt')
-    expect(redactor.text('\\\\nas\\share\\a.txt')).toBe('[ABSOLUTE_PATH]/a.txt')
+    expect(redactor.text('open /Users/li/Desktop/a.txt')).toBe('open ~/…/[文件].txt')
+    expect(redactor.text('open /Users/wang/My Files/a.txt')).toBe('open [ABSOLUTE_PATH]/[文件].txt')
+    expect(redactor.text('E:\\work\\secret plan\\a.txt')).toBe('[ABSOLUTE_PATH]/[文件].txt')
+    expect(redactor.text('\\\\nas\\share\\a.txt')).toBe('[ABSOLUTE_PATH]/[文件].txt')
     expect(redactor.text('POST /v1/messages 502')).toBe('POST /v1/messages 502')
     expect(redactor.text('dist/main.js, 12:30')).toBe('dist/main.js, 12:30')
+  })
+
+  const others = createBundleRedactor({ userHome: 'C:\\Users\\li', codexHome: 'C:\\Users\\li\\.codex', identityNames: ['li'], secrets: [] })
+
+  it('hides someone else\'s name in file URLs, at the personal folder itself, percent-encoded and under other roots', () => {
+    for (const input of [
+      'file:///Users/wangwu/a.png', 'file:///Users/wangwu', 'file://localhost/home/wangwu/a.png', 'file:///C:/Users/wangwu/a.png', 'file://wangwu/share/a.png',
+      'C:\\Users\\wangwu', '/Users/wangwu', '/home/wangwu 不存在', 'D:\\backup\\Users\\wangwu wangwu', '/Volumes/wangwu', '/media/wangwu/disk/a', '"C:\\\\Users\\\\wangwu"',
+      'C%3A%5CUsers%5Cwangwu%5Ca.txt', '%2FUsers%2Fwangwu', 'file%3A%2F%2F%2FUsers%2Fwangwu%2Fa', 'C%253A%255CUsers%255Cwangwu',
+      '/data/wangwu/a', '/srv/wangwu/a', '打开/data/wangwu/a', 'cwd=/projects/wangwu/a', '/mnt/c/Users/wangwu',
+    ]) expect(others.text(input), input).not.toContain('wangwu')
+    expect(others.text('C:\\Users\\wangwu D:\\wangwu\\b.txt')).not.toContain('wangwu')
+  })
+
+  it('keeps only file names the software chose itself', () => {
+    expect(others.text('C:\\Users\\li\\.codex\\config.toml')).toBe('[CODEX_HOME]/config.toml')
+    expect(others.text('C:\\Users\\li\\.claude\\projects\\离婚案\\a.jsonl')).toBe('~/.claude/…/[文件].jsonl')
+    expect(others.text('%USERPROFILE%\\Desktop\\离婚 协议.docx 打不开')).toBe('%USERPROFILE%/…/[文件].docx 打不开')
+    expect(others.text('D:\\合同 2026\\张总 报价.xlsx')).toBe('[ABSOLUTE_PATH]/[文件].xlsx')
+    expect(others.text('C:\\Program Files\\nodejs\\node.exe 退出')).toBe('[ABSOLUTE_PATH]/node.exe 退出')
+  })
+
+  it('leaves slashes in ordinary sentences and web addresses alone', () => {
+    for (const input of ['安装/修复/更新 三项', 'POST /api/token/ 401', 'https://example.com/v1/models', '1/2/3', 'and/or']) expect(others.text(input)).toBe(input)
+  })
+
+  it('never keeps a personal folder name wherever it is written, with random inputs', () => {
+    const name = 'Qzxwv'
+    const lead = fc.constantFrom('C:\\Users\\', 'c:/Users/', '/Users/', '/home/', 'file:///Users/', 'file:///C:/Users/', '/data/home/', 'C%3A%5CUsers%5C', '%2FUsers%2F', '\\\\nas\\Users\\', 'D:\\\\old\\\\Users\\\\')
+    const before = fc.constantFrom('', ' ', '打开', '"', '(', '路径：', 'path=', 'a ', '\n')
+    const after = fc.oneof(fc.constantFrom('', ' ', '"', '\\a.txt', '/b/c.png', '，失败', ')', '%5Cd', ' D:\\x', ' /tmp/y'), fc.string({ maxLength: 8 }))
+    fc.assert(fc.property(before, lead, after, (head, start, tail) => {
+      expect(others.text(`${head}${start}${name}${tail}`)).not.toContain(name)
+    }), { numRuns: 2_000 })
   })
 
   it('never keeps a secret or the home folder, with random inputs', () => {
@@ -193,7 +227,7 @@ describe('bundle redactor', () => {
   it('reads a long line once', () => {
     const redactor = createBundleRedactor(windowsContext)
     const started = Date.now()
-    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-']) redactor.text(filler.repeat(20_000))
+    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-', '~/a ', '%25', ' /a/b', '~\\', 'C:\\a b']) redactor.text(filler.repeat(20_000))
     expect(Date.now() - started).toBeLessThan(5_000)
   })
 })

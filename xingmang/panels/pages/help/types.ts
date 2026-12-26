@@ -71,6 +71,8 @@ export interface HelpService {
 export interface HelpServiceStatus {
   readonly services: ReadonlyArray<HelpService>
   readonly updatedLabel?: string
+  /** 分不出各项时只写这一句，不列各项。 */
+  readonly note?: string
 }
 
 export type SupportTopic = 'problem' | 'billing' | 'suggestion'

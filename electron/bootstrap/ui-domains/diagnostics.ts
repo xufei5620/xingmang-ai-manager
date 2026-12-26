@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { buildDiagnosticBundle, type BundleEnvironment } from '../../diagnostic-bundle/bundle'
+import { buildDiagnosticBundle, describeBundleLogEntry, type BundleEnvironment } from '../../diagnostic-bundle/bundle'
 import {
   checkFixCopies, checkItemId, presentCheckItems, resolveCheckFix, resolveOptionalInstall,
   type CheckFixKind, type OptionalInstallId,
@@ -59,6 +59,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   const { support, runtimeLog, systemService } = environment
   const listeners = new Set<(event: DiagnosticsDomainEvent) => void>()
   let disposed = false
+  /** 换了人就加一：上一个人开始的事照做完，结果不写进下一个人的页面。 */
+  let person = 0
   let revision = 0
   let run: DiagnosticsCheckRun = { status: 'idle' }
   let items: readonly DiagnosticItem[] = []
@@ -155,10 +157,10 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     return ok({ actionId })
   }
 
-  async function recheck(code: string): Promise<DiagnosticItem | null> {
+  async function recheck(code: string, startedBy: number): Promise<DiagnosticItem | null> {
     const result = await support.runCheck({ onlyCodes: [code] })
     const next = result.items.find((item) => item.code === code) ?? null
-    if (next) replaceItem(next)
+    if (next && startedBy === person) replaceItem(next)
     return next
   }
 
@@ -225,7 +227,12 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   }
 
   function supportUrl(): string {
-    return resolveSupportServiceUrl({ authenticated: true, siteId: environment.readAccountLease()?.siteId === 'api' ? 'solov-api' : 'solov' })
+    const lease = environment.readAccountLease()
+    // 没登录按这一包是哪个站的：两套安装包互不提对方。
+    return resolveSupportServiceUrl(
+      lease ? { authenticated: true, siteId: lease.siteId === 'api' ? 'solov-api' : 'solov' } : { authenticated: false },
+      support.packageSite,
+    )
   }
 
   const service: DiagnosticsDomainService = {
@@ -261,12 +268,14 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       const kind = item ? resolveCheckFix(item) : null
       if (!item || !kind) return failed('NOT_FOUND', '该问题已不存在，请重新检测', false)
       changing = true
+      const startedBy = person
       return startAction('fix.failed', async () => {
         try {
           let move: SetAsideMove | null = null
           const applied = await applyFix(kind, (done) => { move = done })
           if (applied.canceled) return { ok: false, canceled: true }
-          const after = await recheck(item.code)
+          const after = await recheck(item.code, startedBy)
+          if (startedBy !== person) return { ok: true }
           if (after && after.state !== 'pass' && resolveCheckFix(after) !== null) return { ok: false, customerMessage: '处理后问题仍然存在，请联系客服' }
           if (applied.machineRemaining) return { ok: false, customerMessage: '还有一份作用于整台电脑的设置，需管理员权限才能修改，请联系客服' }
           if (after && after.state !== 'pass') return { ok: false, customerMessage: after.summary }
@@ -285,12 +294,13 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       if (!entry?.move) return failed('NOT_FOUND', '这一项不能撤销', false)
       const { move } = entry
       changing = true
+      const startedBy = person
       return startAction('undo.failed', async () => {
         try {
           await support.restoreSetAside(move)
-          fixed.delete(issueId)
+          if (startedBy === person) fixed.delete(issueId)
           const code = entry.kind === 'set-aside-codex-dotenv' ? 'CODEX_DOTENV' : 'HOME_FOLDER_LEFTOVERS'
-          await recheck(code)
+          await recheck(code, startedBy)
           return { ok: true }
         } finally {
           changing = false
@@ -303,6 +313,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       if (!item || !id) return failed('NOT_FOUND', '该项已安装或不存在，请重新检测', false)
       if (installs.has(id)) return failed('BUSY', '正在安装，请稍候')
       installs.set(id, { kind: 'installing', percent: null })
+      const startedBy = person
       changed()
       return startAction('install.failed', async () => {
         try {
@@ -314,6 +325,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
             changed()
           }))
           if (!installed) return { ok: false, canceled: true }
+          if (startedBy !== person) return { ok: true }
           items = items.filter(({ code }) => code !== item.code)
           installedNames.set(id, item.title)
           return { ok: true }
@@ -331,10 +343,16 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     }),
     exportLogs: ({ entryIds }) => guarded('logs.export-failed', 'WRITE_FAILED', '导出失败，请检查下载文件夹能否写入', async () => {
       const wanted = new Set(entryIds)
-      const entries = presentLogEntries(await support.readLogs(2_000), createRedactor()).filter(({ id }) => wanted.has(id))
+      const entries = (await support.readLogs(2_000)).filter(({ id }) => wanted.has(id))
       if (!entries.length) return failed('NOT_FOUND', '这些日志已被清理，请刷新后重试', false)
       const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
-      return writeExport(`xingmang-logs-${stamp}Z.txt`, Buffer.from(buildLogExport(entries), 'utf8'), entries.length)
+      return writeExport(`xingmang-logs-${stamp}Z.txt`, Buffer.from(buildLogExport(entries, createRedactor()), 'utf8'), entries.length)
+    }),
+    copyLog: ({ entryId }) => guarded('logs.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
+      const entry = (await support.readLogs(2_000)).find(({ id }) => id === entryId)
+      if (!entry) return failed('NOT_FOUND', '这条日志已被清理，请刷新后重试', false)
+      await support.copy(buildLogExport([entry], createRedactor()).trim())
+      return ok({ copied: true })
     }),
     exportBundle: () => guarded('bundle.failed', 'WRITE_FAILED', '诊断包生成失败，请重试', async () => {
       const bundle = await buildDiagnosticBundle({
@@ -354,11 +372,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       const status = await support.readServiceStatus()
       // 没读到就说没读到，不写“正常”。
       if (!status) return failed('READ_FAILED', '服务状态读取失败')
-      const state = status.maintenance ? 'maintenance' as const : 'normal' as const
-      return ok({
-        services: (['chat', 'image', 'video', 'recharge'] as const).map((id) => ({ id, state })),
-        checkedAt: new Date().toISOString(),
-      })
+      return ok({ maintenance: status.maintenance !== null, checkedAt: new Date().toISOString() })
     }),
     getSupportContact: () => guarded('support.contact-failed', 'READ_FAILED', '客服信息读取失败', async () => {
       const lease = environment.readAccountLease()
@@ -374,11 +388,17 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       })
     }),
     createSupportReport: () => guarded('support.report-failed', 'READ_FAILED', '报告生成失败，可以不带报告继续', async () => {
-      report = { id: randomUUID(), text: createRedactor().text(await support.buildFeedbackReport()) }
-      return ok({ reportId: report.id, report: report.text })
+      const startedBy = person
+      const redactor = createRedactor()
+      const text = redactor.text(await support.buildFeedbackReport((entry) => describeBundleLogEntry(entry, redactor)))
+      if (startedBy !== person) return failed('READ_FAILED', '账号已变化，请重新生成报告')
+      report = { id: randomUUID(), text }
+      return ok({ reportId: report.id, report: text })
     }),
     captureWindow: () => guarded('support.capture-failed', 'READ_FAILED', '截图失败，请重试', async () => {
+      const startedBy = person
       const png = await support.captureWindow()
+      if (startedBy !== person) return failed('READ_FAILED', '账号已变化，请重新截图')
       if (!png) return failed('READ_FAILED', '截图失败，请重试')
       screenshot = { id: randomUUID(), png }
       return ok({ screenshotId: screenshot.id, dataUrl: `data:image/png;base64,${png.toString('base64')}` })
@@ -409,6 +429,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     service,
     accountChanged({ userChanged }) {
       if (!userChanged) return
+      person += 1
+      support.forgetReport()
       // 报告、截图、查出来的配置都是上一个人的，不留给下一个人看。装到一半的照装。
       if (currentRun) currentRun.cancelled = true
       currentRun = null
@@ -420,7 +442,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       run = { status: 'idle' }
       changed()
     },
-    activeWork: () => [{ label: '安装', count: installs.size }, { label: '修复', count: changing ? 1 : 0 }],
+    activeWork: () => [{ label: '安装', count: installs.size, mayCost: false }, { label: '修复', count: changing ? 1 : 0, mayCost: false }],
     dispose() {
       disposed = true
       if (currentRun) currentRun.cancelled = true

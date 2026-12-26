@@ -208,7 +208,8 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
           return { ok: true, count: result.data.count, folderLabel: result.data.folderLabel }
         }}
         onOpenExported={() => exportId.current === null ? { ok: false } : runHostAction(diagnostics.revealExport({ exportId: exportId.current }))}
-        onCopy={(text) => runHostAction(diagnostics.copyText({ text }))}
+        // 页面拼的那份带着原话，复制出去的由主进程另写。
+        onCopy={(_text, entryId) => runHostAction(diagnostics.copyLog({ entryId }))}
         onNotify={showToast}
       />
     )

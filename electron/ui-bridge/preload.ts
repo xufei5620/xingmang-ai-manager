@@ -147,7 +147,7 @@ const uiDomainMethods = {
   // 帮助和诊断（diagnostics）
   diagnostics: [
     'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
-    'listLogs', 'openLogFolder', 'exportLogs', 'exportBundle', 'revealExport',
+    'listLogs', 'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport',
     'getServiceStatus', 'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
   ],
 

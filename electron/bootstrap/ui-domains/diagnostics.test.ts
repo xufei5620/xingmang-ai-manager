@@ -4,6 +4,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DiagnosticItem, DiagnosticsProgress, DiagnosticsReport } from '../../diagnostics'
 import type { RuntimeLogEntry } from '../../runtime-log'
+import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../../relay-sites'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { DiagnosticsDomainEvent } from '../../ui-bridge/core/diagnostics-contract'
 import { diagnosticsDomain } from '../../ui-bridge/domains/diagnostics'
 import type { UiSupportHost } from '../ui-support-host'
@@ -32,11 +34,14 @@ function logEntry(id: string, overridden: Partial<RuntimeLogEntry> = {}): Runtim
   return { id, timestamp: `2026-12-26T11:00:0${id}.000Z`, level: 'info', source: 'install', event: 'x', message: `第 ${id} 条`, detail: null, ...overridden }
 }
 
-function createFixture(overridden: Partial<UiSupportHost> = {}) {
+const chatEntry = logEntry('9', { source: 'chat', event: 'chat.failed', level: 'error', message: '客户写的原话', detail: { prompt: '客户写的原话', status: 500 } })
+
+function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }) {
   const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-support-'))
   directories.push(downloads)
   const support: UiSupportHost = {
     appVersion: '1.0.0',
+    packageSite: 'xm',
     systemName: async () => 'Windows 11',
     osRelease: '10.0.26100',
     arch: 'x64',
@@ -46,6 +51,7 @@ function createFixture(overridden: Partial<UiSupportHost> = {}) {
     redactionSecrets: () => [relayKey],
     runCheck: vi.fn(async () => report([dotenv, overrides, item('DISK_SPACE')])),
     latestReport: () => null,
+    forgetReport: vi.fn(),
     fix: vi.fn(async (_kind, onMoved) => {
       onMoved?.({ source: 'a', target: 'b' })
       return { fixed: 1, machineRemaining: false }
@@ -53,7 +59,7 @@ function createFixture(overridden: Partial<UiSupportHost> = {}) {
     restoreSetAside: vi.fn(async () => undefined),
     clearStaleProxy: vi.fn(async () => ({ cleared: [], machineRemaining: false })),
     readLogs: async () => [logEntry('1'), logEntry('2', { message: `失败 C:\\Users\\Alice\\a.txt ${relayKey}`, level: 'error', detail: { path: 'C:\\Users\\Alice\\b.txt', stack: 'x' } }), logEntry('3', { level: 'debug' })],
-    buildFeedbackReport: async () => `报告 ${relayKey} C:\\Users\\Alice`,
+    buildFeedbackReport: async (describeEntry) => `报告 ${relayKey} C:\\Users\\Alice\n${describeEntry(chatEntry)}`,
     openLogFolder: vi.fn(async () => undefined),
     readServiceStatus: async () => ({ maintenance: null }),
     openExternal: vi.fn(async () => undefined),
@@ -78,7 +84,7 @@ function createFixture(overridden: Partial<UiSupportHost> = {}) {
     systemService,
     platform: 'win32',
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
-    readAccountLease: () => ({ siteId: 'xm', userId: 7, sessionRevision: 1 }),
+    readAccountLease: () => lease,
   } as unknown as UiDomainEnvironment)
   const events: DiagnosticsDomainEvent[] = []
   runtime.service.subscribe((event) => events.push(event))
@@ -179,7 +185,7 @@ describe('diagnostics domain', () => {
     await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
     expect(await fixture.service.fixIssue({ issueId: 'provider-environment-override' })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
     expect(await fixture.service.startCheck()).toMatchObject({ ok: false, error: { code: 'BUSY' } })
-    expect(fixture.runtime.activeWork?.()).toContainEqual({ label: '修复', count: 1 })
+    expect(fixture.runtime.activeWork?.()).toContainEqual({ label: '修复', count: 1, mayCost: false })
     finish()
     await fixture.settled()
   })
@@ -219,8 +225,50 @@ describe('diagnostics domain', () => {
     expect(JSON.stringify(exported)).not.toContain(fixture.downloads)
     const [name] = fs.readdirSync(fixture.downloads)
     const content = fs.readFileSync(path.join(fixture.downloads, name), 'utf8')
-    expect(content).toContain('[错误] 失败 ~')
+    expect(content).toContain('ERROR install/x 失败 ~')
     expect(content).not.toMatch(/Alice|sk-test|第 1 条/)
+  })
+
+  it('exports, copies and reports chat logs without what the customer wrote, while the page still shows it', async () => {
+    const fixture = createFixture({ readLogs: async () => [chatEntry] })
+    expect(JSON.stringify(await fixture.service.listLogs())).toContain('客户写的原话')
+    await fixture.service.exportLogs({ entryIds: ['9'] })
+    const [name] = fs.readdirSync(fixture.downloads)
+    const exported = fs.readFileSync(path.join(fixture.downloads, name), 'utf8')
+    expect(exported).toContain('chat/chat.failed [略去 6 字] {"status":500}')
+    await fixture.service.copyLog({ entryId: '9' })
+    expect(vi.mocked(fixture.support.copy).mock.calls[0][0]).toBe(exported.trim())
+    expect(await fixture.service.copyLog({ entryId: 'gone' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    const info = await fixture.service.createSupportReport()
+    expect(JSON.stringify(info)).toContain('略去 6 字')
+    expect(JSON.stringify(info) + exported).not.toContain('客户写的原话')
+  })
+
+  it.each([
+    ['xm', null, supportServiceUrl], ['api', null, sub2ApiSupportServiceUrl], ['xm', 'xm', supportServiceUrl], ['api', 'api', sub2ApiSupportServiceUrl],
+  ] as const)('opens the support of its own site: package %s, signed in to %s', async (packageSite, siteId, url) => {
+    const fixture = createFixture({ packageSite }, siteId && { siteId, userId: 7, sessionRevision: 1 })
+    await fixture.service.openLink({ link: 'support' })
+    expect(fixture.support.openExternal).toHaveBeenCalledWith(url)
+  })
+
+  it('keeps nothing the previous customer started once someone else is signed in', async () => {
+    const changePerson = () => fixture.runtime.accountChanged?.({ lease: null, previous: null, userChanged: true })
+    let release: Array<() => void> = []
+    const hold = <T,>(value: T) => new Promise<T>((resolve) => { release.push(() => resolve(value)) })
+    const fixture = createFixture({
+      fix: () => hold({ fixed: 1, machineRemaining: false }), buildFeedbackReport: () => hold('报告'), captureWindow: () => hold(Buffer.from('png')),
+    })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
+    const pending = [fixture.service.createSupportReport(), fixture.service.captureWindow()]
+    changePerson()
+    expect(fixture.support.forgetReport).toHaveBeenCalledOnce()
+    for (const finish of release) finish()
+    release = []
+    for (const result of await Promise.all(pending)) expect(result).toMatchObject({ ok: false })
+    await fixture.settled()
+    expect(await fixture.state()).toMatchObject({ run: { status: 'idle' }, issues: [], fixed: [], healthy: [] })
   })
 
   it('exports the bundle and opens only files it exported itself', async () => {
@@ -251,7 +299,8 @@ describe('diagnostics domain', () => {
   it('does not call the service healthy when its status could not be read', async () => {
     expect(await createFixture({ readServiceStatus: async () => null }).service.getServiceStatus()).toMatchObject({ ok: false })
     expect(await createFixture({ readServiceStatus: async () => ({ maintenance: { message: null } }) }).service.getServiceStatus())
-      .toMatchObject({ ok: true, data: { services: expect.arrayContaining([{ id: 'chat', state: 'maintenance' }]) } })
+      .toMatchObject({ ok: true, data: { maintenance: true } })
+    expect(await createFixture().service.getServiceStatus()).toMatchObject({ ok: true, data: { maintenance: false } })
   })
 
   it('leaves no listener and sends nothing after dispose', async () => {
@@ -269,6 +318,7 @@ describe('diagnostics input', () => {
       undoFix: { issueId: 'node' },
       installOptional: { itemId: 'git' },
       exportLogs: { entryIds: ['1'] },
+      copyLog: { entryId: '1' },
       revealExport: { exportId: 'a' },
       copySupportMessage: { topic: 'problem', text: 'x', reportId: null, screenshotId: null },
       copyText: { text: 'x' },
