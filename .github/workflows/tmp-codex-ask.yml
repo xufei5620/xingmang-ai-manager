@@ -1,0 +1,23 @@
+# 临时：核 Codex 0.177.4 在真 Windows 上哪些命令会先来问（任务板 19-16、-17、-18），核完就删
+name: tmp-codex-ask
+on:
+  push:
+    branches: [claude/project-thread-zj5f6s]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tmp-probe
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm install --no-save --prefix "$RUNNER_TEMP/tools" --registry=https://registry.npmjs.org/ @openai/codex@0.177.4
+        shell: bash
+      - run: node tmp-probe/probe.cjs "$(find "$RUNNER_TEMP/tools" -name codex.exe | head -1)"
+        shell: bash
