@@ -141,6 +141,34 @@ describe('speech model store', () => {
     await expect(store.download(never(), () => undefined)).rejects.toMatchObject({ reason: 'damaged' })
   })
 
+  it.each([
+    ['the body is larger than the file', 'damaged'], ['the disk is full', 'disk'], ['the customer cancels', 'cancelled'],
+  ])('hangs up at once when %s', async (_name, reason) => {
+    const closed = vi.fn()
+    const abort = new AbortController()
+    // 给完这一块就一直开着，跟真的连接一样：不去取消它，它自己不会断。
+    const { request, requests } = bucket(() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(contents[0].length + (reason === 'damaged' ? 1 : 0))) },
+      cancel: closed,
+    }), { status: 200 }))
+    const { store } = await setup(request)
+    const open = fs.promises.open
+    const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args)
+      if (reason === 'disk') handle.write = (async () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }) }) as typeof handle.write
+      return handle
+    })
+    try {
+      await expect(store.download(abort.signal, (transferred) => {
+        if (reason === 'cancelled' && transferred > 0) abort.abort(new Error('customer cancelled'))
+      })).rejects.toMatchObject({ reason })
+    } finally {
+      spy.mockRestore()
+    }
+    expect(closed).toHaveBeenCalledTimes(1)
+    expect(requests).toHaveLength(1)
+  })
+
   it('writes from the start when the server ignores the range', async () => {
     const { request } = bucket(({ name }) => serve(name))
     const { store, directory } = await setup(request)
@@ -192,10 +220,12 @@ describe('speech model store', () => {
   })
 
   it('drops a connection that went quiet and connects again', async () => {
-    const { request, requests } = bucket(({ count }) => count === 1 ? new Response(new ReadableStream({ start() { /* 一直不给。 */ } })) : undefined)
+    const closed = vi.fn()
+    const { request, requests } = bucket(({ count }) => count === 1 ? new Response(new ReadableStream({ start() { /* 一直不给。 */ }, cancel: closed })) : undefined)
     const { store } = await setup(request, { stallMs: 20 })
     await store.download(never(), () => undefined)
     expect(requests).toHaveLength(3)
+    expect(closed).toHaveBeenCalledTimes(1)
   })
 
   it('stops a request that never answers as soon as the customer cancels', async () => {

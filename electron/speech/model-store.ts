@@ -190,10 +190,11 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
           signal: connection,
         }, options.fetch))
         const { body, status } = response
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
         try {
           await acceptResponse(response)
           if (!body) throw new Error('没有内容')
-          const reader = body.getReader()
+          reader = body.getReader()
           for (;;) {
             const { done, value } = await raceAbort(reader.read(), connection)
             if (done) return
@@ -201,7 +202,8 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
             await append(value)
           }
         } catch (error) {
-          discardResponseBody(body)
+          // 开始读以后正文归读的那一头管，从正文上取消不了，连接会一直开着。
+          discardResponseBody(reader ?? body)
           throw error instanceof Error ? error : new Error(`HTTP ${status}`)
         }
       } finally {
