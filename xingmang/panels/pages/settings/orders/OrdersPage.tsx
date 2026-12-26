@@ -23,6 +23,8 @@ export interface OrdersPageProps {
   data: OrdersData
   filter: OrdersFilter
   /** 筛选里列哪几种，不给就全列。站点查不到的那种不要列出来。 */
+  /** 只有一部分账号才会有的状态，有的才列进筛选。 */
+  extraStatuses?: ReadonlyArray<OrderStatus>
   kinds?: ReadonlyArray<OrderKind>
   today: Day
   earliest: Day
@@ -42,9 +44,9 @@ export interface OrdersPageProps {
 }
 
 const allKinds = Object.keys(orderKindLabels) as ReadonlyArray<OrderKind>
-const filterableStatuses: ReadonlyArray<OrderStatus> = ['paid', 'pending', 'unknown', 'expired', 'failed']
+const commonStatuses: ReadonlyArray<OrderStatus> = ['paid', 'pending', 'unknown', 'expired', 'failed']
 
-export function OrdersPage({ data, filter, kinds = allKinds, today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
+export function OrdersPage({ data, filter, kinds = allKinds, extraStatuses = [], today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
   const ready = data.status === 'ready' ? data : null
   const filtered = isOrdersFiltered(filter)
   const refine = (change: Partial<OrdersFilter>) => onFilterChange({ ...filter, ...change, page: 1 })
@@ -69,7 +71,7 @@ export function OrdersPage({ data, filter, kinds = allKinds, today, earliest, ex
           label={filter.status ? orderStatuses[filter.status].label : '全部状态'}
           active={filter.status !== null}
           menuWidth={180}
-          menu={(close) => <ChoiceMenu options={[{ value: null, label: '全部状态' }, ...filterableStatuses.map((value) => ({ value, label: orderStatuses[value].label }))]} value={filter.status} onChoose={(status) => { close(); refine({ status }) }} />}
+          menu={(close) => <ChoiceMenu options={[{ value: null, label: '全部状态' }, ...[...commonStatuses, ...extraStatuses].map((value) => ({ value, label: orderStatuses[value].label }))]} value={filter.status} onChoose={(status) => { close(); refine({ status }) }} />}
         />
         <SearchBox placeholder="搜索订单号" value={filter.search} onChange={(search) => refine({ search })} />
         {onExport && <ExportButton disabled={!ready?.total} onExport={onExport} />}

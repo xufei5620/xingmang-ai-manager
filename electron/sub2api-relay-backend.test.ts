@@ -806,6 +806,20 @@ describe('Sub2API RelayBackend adapter', () => {
     const listed = (await f.client.listTopupOrders()).orders[0]
     expect(listed.settlement).toBe(expected === 'processing' || expected === 'review' ? expected : undefined)
   })
+  it.each([
+    ['REFUND_REQUESTED', 'refunding'], ['REFUNDING', 'refunding'], ['REFUND_PENDING', 'refunding'],
+    ['PARTIALLY_REFUNDED', 'partially-refunded'], ['REFUNDED', 'refunded'],
+    ['REFUND_FAILED', undefined], ['COMPLETED', undefined], ['NEW_STATUS', undefined],
+  ])('lists a %s order with refund %s and its kind', async (status, refund) => {
+    const f = fixture()
+    const order = { id: 31, user_id: 7, out_trade_no: 'sub2_trade-31', status }
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/orders/my')
+      ? json({ items: [{ ...order, order_type: 'subscription' }, { ...order, order_type: 'balance' }, { ...order, order_type: 'later' }] }) : undefined
+    await f.client.login(loginInput)
+    const { orders } = await f.client.listTopupOrders()
+    expect(orders.map(({ kind }) => kind)).toEqual(['subscription', 'balance', undefined])
+    expect(orders[0].refund).toBe(refund)
+  })
   it('keeps the amount this order really charges on a payment page', async () => {
     const f = fixture()
     f.state.override = ({ url, init }) => url.pathname.endsWith('/payment/orders') && init.method === 'POST'
