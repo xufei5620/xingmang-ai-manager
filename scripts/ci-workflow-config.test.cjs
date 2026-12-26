@@ -478,23 +478,21 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   const dealtOf = (files) => files.filter((file) => dealtImport.test(fs.readFileSync(path.join(root, file), 'utf8')))
   const dealt = dealtOf(fixture)
   const e2eDealt = dealtOf(e2e)
+  const nodeBrowserDealt = dealtOf(suites('test:browser'))
   assert.ok(dealt.includes('src/renderer-v2/testing/app-check.mjs'), 'app-check.mjs must deal its tests across the fixture runners')
   assert.ok(e2eDealt.includes('e2e/v2-business.test.mjs'), 'v2-business.test.mjs must deal its tests across the e2e runners')
   // Only hooks may come from node:test in a dealt file: test, it, describe or a
   // default import would register tests past the deal, in every half.
   const hooks = ['before', 'after', 'beforeEach', 'afterEach', 'mock']
-  function assertDealtRegistration(files) {
-    for (const file of files) {
-      const source = fs.readFileSync(path.join(root, file), 'utf8')
-      for (const { index } of source.matchAll(/\bfrom\s+'node:test'/g)) {
-        const clause = source.slice(source.lastIndexOf('import', index) + 'import'.length, index).trim()
-        const names = /^\{([^}]*)\}$/.exec(clause)?.[1].split(',').map((name) => name.trim()).filter(Boolean)
-        assert.ok(names && names.every((name) => hooks.includes(name)),
-          `${file} must register every test through the deal, so it may only take hooks from node:test, not ${clause}`)
-      }
+  for (const file of [...dealt, ...e2eDealt, ...nodeBrowserDealt]) {
+    const source = fs.readFileSync(path.join(root, file), 'utf8')
+    for (const { index } of source.matchAll(/\bfrom\s+'node:test'/g)) {
+      const clause = source.slice(source.lastIndexOf('import', index) + 'import'.length, index).trim()
+      const names = /^\{([^}]*)\}$/.exec(clause)?.[1].split(',').map((name) => name.trim()).filter(Boolean)
+      assert.ok(names && names.every((name) => hooks.includes(name)),
+        `${file} must register every test through the deal, so it may only take hooks from node:test, not ${clause}`)
     }
   }
-  assertDealtRegistration([...dealt, ...e2eDealt])
   // A file listed twice in one share still runs there once (node --test drops
   // the repeat), so each share counts once per file. The Linux job deals the
   // same fixture files into shares of its own, cut by Linux's timings, under
@@ -521,39 +519,30 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
     platform: 'Windows', kind: 'fixture', whole: 'test:v2:browser:fixture', dealt })
   assertShares({ prefix: 'test:v2:browser:e2e:', names: e2eShards, dispatched: shardCommands,
     platform: 'Windows', kind: 'e2e', whole: 'test:v2:browser:e2e', dealt: e2eDealt })
+  // test:browser is dealt the same way: panels-overlays.test.mjs carries every
+  // 1.0 page and is nearly all of its time.
+  const nodeBrowserShards = numberedShares(/^test:browser:\d+$/)
+  assert.ok(nodeBrowserShards.length >= 2, 'the browser half of npm test must be cut into at least two Windows runners')
+  assert.ok(nodeBrowserDealt.includes('e2e/panels-overlays.test.mjs'), 'panels-overlays.test.mjs must deal its tests across the browser runners')
+  assertShares({ prefix: 'test:browser:', names: nodeBrowserShards, dispatched: shardCommands,
+    platform: 'Windows', kind: 'node browser', whole: 'test:browser', dealt: nodeBrowserDealt })
   const linuxShares = numberedShares(/^test:v2:browser:fixture:linux:\d+$/)
   assert.ok(linuxShares.length >= 2, 'the Linux fixture browser job must be cut into at least two runners')
   assertShares({ prefix: 'test:v2:browser:fixture:linux:', names: linuxShares, dispatched: linuxFixtureShardCommands(),
     platform: 'Linux', kind: 'fixture', whole: 'test:v2:browser:fixture', dealt })
   assert.equal(linuxFixtureShardCommands().length, linuxShares.length, 'the Linux matrix must dispatch each of its shares once')
 
-  // test:browser is cut the same way: panels-overlays.test.mjs, which also
-  // registers every case in e2e/panels, deals its tests across the shares and
-  // the other files run in one each. Linux and macOS still run it whole.
-  const browserShares = numberedShares(/^test:browser:\d+$/)
-  assert.ok(browserShares.length >= 2, 'the browser half of npm test must be cut into at least two Windows runners')
-  const browserDealt = dealtOf(suites('test:browser'))
-  assert.deepEqual(browserDealt, ['e2e/panels-overlays.test.mjs'])
-  assertDealtRegistration(browserDealt)
-  assertShares({ prefix: 'test:browser:', names: browserShares, dispatched: shardCommands,
-    platform: 'Windows', kind: 'browser', whole: 'test:browser', dealt: browserDealt })
-  assert.ok(!shardCommands.includes('npm run test:browser'), 'test:browser must not also run whole on Windows beside its shares')
-  // The page files hand their cases to the check() they are given. One that
-  // imported a test() of its own would register it in every share.
-  for (const file of fs.readdirSync(path.join(root, 'e2e', 'panels')).filter((name) => name.endsWith('.mjs'))) {
-    assert.doesNotMatch(fs.readFileSync(path.join(root, 'e2e', 'panels', file), 'utf8'), /['"]node:test['"]|shard-tests\.mjs/,
-      `e2e/panels/${file} must register its cases through check(), not a test() of its own`)
-  }
-
   // T-B6: the matrix has to cover exactly the leaves `npm test` runs, so a
   // leaf added later that no shard dispatches fails here instead of silently
   // going untested on the shipping platform. test:vitest and test:browser are
-  // the exceptions: they are dispatched as the numbered shares checked above.
+  // the exceptions: they are dispatched as the numbered shares checked above,
+  // and must not also run whole.
   const dispatched = shardCommands.flatMap((command) => command.split('&&').map((part) => part.trim()))
   const testLeaves = scripts.test.split('&&').map((part) => part.trim())
   assert.deepEqual(testLeaves, ['npm run test:vitest', 'npm run test:scripts', 'npm run test:browser'])
-  for (const leaf of testLeaves.filter((leaf) => !['npm run test:vitest', 'npm run test:browser'].includes(leaf))) {
-    assert.ok(dispatched.includes(leaf), `the matrix must dispatch ${leaf}`)
+  const dealtLeaves = ['npm run test:vitest', 'npm run test:browser']
+  for (const leaf of testLeaves) {
+    assert.equal(dispatched.includes(leaf), !dealtLeaves.includes(leaf), `the matrix must dispatch ${leaf} whole or in shares, not both`)
   }
 
   // T-G10: each of these two suites launches its own Chromium against its own

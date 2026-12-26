@@ -141,12 +141,14 @@ export function sameContent(left: FileFingerprint | null, right: FileFingerprint
   return left.sha256 !== null && right.sha256 !== null ? left.sha256 === right.sha256 : left.mtimeMs === right.mtimeMs
 }
 
-/** 现在磁盘上的还是不是当时那一份。大小和修改时间都没变就不用整个再读一遍。 */
+/**
+ * 现在磁盘上的还是不是当时那一份。大小和修改时间都没变也要比内容：Windows 上挨得很近的两次保存时间会一样，
+ * 有的软件存完还会把时间改回去，只看这两样会把客户的改动当成没有，直接盖掉。太大、没算过内容的才只看时间。
+ */
 export async function matchesFingerprint(filePath: string, expected: FileFingerprint | null, maximumHashBytes: number): Promise<boolean> {
   const stats = await statFolderFile(filePath)
   if (!stats || !expected) return !stats && !expected
   if (stats.size !== expected.size) return false
-  if (stats.mtimeMs === expected.mtimeMs) return true
   return sameContent(await fingerprintFile(filePath, maximumHashBytes), expected)
 }
 

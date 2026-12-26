@@ -260,6 +260,11 @@ describe('bundle redactor', () => {
     }), { numRuns: 2_000 })
   })
 
+  it('still finds a signature after a long run of the same prefix', () => {
+    const shown = createBundleRedactor(windowsContext).text(`${'x-amz-'.repeat(200)}signature=abcdef0123456789`)
+    expect(shown).not.toContain('abcdef0123456789')
+  })
+
   it('reads a long line once', () => {
     const redactor = createBundleRedactor(windowsContext)
     const started = Date.now()

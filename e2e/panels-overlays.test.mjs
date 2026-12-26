@@ -3,8 +3,7 @@ import fs from 'node:fs'
 import { after, before } from 'node:test'
 import { openFixturePage } from './fixture-readiness.mjs'
 import { createBrowserFixture } from './harness.mjs'
-// Windows CI deals this file's tests across runners, the ones registered from
-// e2e/panels included; see e2e/shard-tests.mjs.
+// Windows CI deals this file's tests across runners; see e2e/shard-tests.mjs.
 import { test } from './shard-tests.mjs'
 
 // 这里放外壳和弹出层的用例。某一页自己的用例放在 e2e/panels/<页面>.mjs，默认导出一个登记函数，
