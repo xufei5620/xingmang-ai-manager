@@ -429,6 +429,29 @@ describe('M1-27 native chat service', () => {
     expect(f.resumedIds).toEqual([null, null])
   })
 
+  it('keeps the session when something else than opening it failed', async () => {
+    const f = fixture()
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    // The last result was never confirmed, although the tool may have said something.
+    await f.store.update(account, draft => { draft.conversations[0].receipts[0].status = 'interrupted' })
+    f.beginTurn.mockRejectedValueOnce(new Error('offline'))
+    expect(await f.send(id, 'second')).toMatchObject({ ok: false })
+    await f.idle()
+    expect((await f.store.read(account)).conversations[0].nativeSessionId).toBe('native-' + id)
+  })
+
+  it('cancels a message that is stopped before the conversation has even been read', async () => {
+    const f = fixture()
+    const id = await f.create()
+    const sending = f.chat.submitTurn(f.input(id), 'home')
+    const stopping = f.chat.stopTurn({ conversationId: id })
+    expect(await stopping).toMatchObject({ ok: true })
+    expect(await sending).toMatchObject({ outcome: 'not-sent' })
+    expect(f.operations).toHaveLength(0)
+  })
+
   it('lets go at once when stopped while the key is still being looked up', async () => {
     const f = fixture()
     const id = await f.create()
@@ -439,6 +462,26 @@ describe('M1-27 native chat service', () => {
     take(await f.chat.stopTurn({ conversationId: id }))
     expect(await sending).toMatchObject({ ok: false })
     expect(await f.send(id)).toMatchObject({ ok: true })
+  })
+
+  it('does not send a message that was stopped while the last tool was still being put away', async () => {
+    const f = fixture({ defaultScript: { deltas: ['好'], completionText: '好' }, closeDelayMs: 300 })
+    const id = await f.create()
+    let next: ReturnType<typeof f.chat.submitTurn> | undefined
+    let stopped: ReturnType<typeof f.chat.stopTurn> | undefined
+    f.chat.subscribe(event => {
+      if (event.type !== 'turn-completed' || next) return
+      next = f.chat.submitTurn(f.input(id, 'second'), 'home')
+      stopped = new Promise(resolve => setTimeout(resolve, 20)).then(() => f.chat.stopTurn({ conversationId: id }))
+    })
+    expect(await f.send(id)).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(stopped).toBeDefined())
+    expect(await stopped).toMatchObject({ ok: true })
+    expect(await next).toMatchObject({ outcome: 'not-sent' })
+    await f.idle()
+    expect(f.operations.flatMap(operation => operation.getCalls().sendMessage)).toHaveLength(1)
+    // Its number was never used, so the customer may send the same draft after all.
+    expect(await f.send(id, 'second')).toMatchObject({ ok: true })
   })
 
   it('takes the next message as soon as the answer is complete on screen', async () => {

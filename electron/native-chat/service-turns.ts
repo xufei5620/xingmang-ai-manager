@@ -101,6 +101,7 @@ function begin(
   let prompts: PromptQueue | undefined
   let stream: NativeChatStream | undefined
   let sessionId: string | undefined
+  let openRefused = false
   let nativeTurnId: string | undefined
   let unsubscribe: (() => void) | undefined
   let reserved = false
@@ -208,7 +209,7 @@ function begin(
           const reason = result && result.status !== 'completed' ? result.reason : null
           try {
             await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
-              reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: !sessionId && !!result && result.status === 'failed',
+              reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: openRefused && result?.status === 'failed',
             })
           } catch (error) {
             // The number is still taken on disk, whatever happened to the message.
@@ -329,9 +330,11 @@ function begin(
     await unlessStopped(folders.confirm(lease, record))
     check()
     const params = { permissionMode, modelId, interactionMode, reasoningEffort, signal: controller.signal }
-    const opened = take(await guard.openOrResumeSession({
+    const reply = await guard.openOrResumeSession({
       ...params, nativeSessionId: record.nativeSessionId, projectFolder: projectPath, sessionRevision: lease.sessionRevision,
-    }))
+    })
+    openRefused = !reply.ok
+    const opened = take(reply)
     check()
     sessionId = opened.nativeSessionId
     if (record.nativeSessionId && (!opened.resumed || record.nativeSessionId !== sessionId)) reject('CONVERSATION_READ_FAILED')
@@ -430,6 +433,29 @@ export function createTurns(deps: TurnDeps) {
   const active = new Map<string, ReturnType<typeof begin>>()
   // Conversations whose last tool could not be proven gone.
   const unclosed = new Set<string>()
+  // Messages that wait for the conversation to be read or for the last tool to
+  // be put away. Nothing of them has left yet, so stopping the conversation has to stop them as well.
+  const waiting = new Map<string, Set<() => void>>()
+
+  async function wait(conversationId: string, work: Promise<unknown>): Promise<void> {
+    const waiters = waiting.get(conversationId) ?? new Set()
+    waiting.set(conversationId, waiters)
+    let stopped = false
+    let cancel = () => {}
+    const cancelled = new Promise<void>(resolve => { cancel = () => { stopped = true; resolve() } })
+    waiters.add(cancel)
+    try {
+      await Promise.race([cancelled, work])
+      if (stopped) reject('TURN_NOT_RUNNING')
+    } finally {
+      waiters.delete(cancel)
+      if (!waiters.size && waiting.get(conversationId) === waiters) waiting.delete(conversationId)
+    }
+  }
+
+  function cancelWaiting(conversationId: string): void {
+    for (const cancel of waiting.get(conversationId) ?? []) cancel()
+  }
 
   async function submit(
     lease: UiAccountLease, value: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras = {},
@@ -439,12 +465,12 @@ export function createTurns(deps: TurnDeps) {
       ? JSON.stringify([!!askBeforeEveryWrite, ...(images ?? []).map(({ bytes }) => createHash('sha256').update(bytes).digest('hex'))]) : undefined)
     const { conversationId, clientRequestId } = request.input
     // Somebody may write to a conversation that nobody has looked at yet.
-    await deps.rooms.open(lease, conversationId)
+    await wait(conversationId, deps.rooms.open(lease, conversationId))
     // The customer sees a finished answer, so the next message just waits a moment.
     for (;;) {
       const last = active.get(conversationId)
       if (!last?.finishing() || last.lease !== lease || last.requestId === clientRequestId) break
-      await last.done
+      await wait(conversationId, last.done)
       scope.check(lease)
     }
     const running = active.get(conversationId)
@@ -490,9 +516,14 @@ export function createTurns(deps: TurnDeps) {
         const { conversationId, turnId } = input
         if (!validId(conversationId) || (turnId !== undefined && !validId(turnId))) reject('INVALID_INPUT')
         const turn = active.get(conversationId)
+        if (!turn && waiting.has(conversationId)) {
+          cancelWaiting(conversationId)
+          return { conversationId, stoppedTurnId: null, runState: 'idle' as const }
+        }
         if (!turn || turn.lease !== lease) reject('TURN_NOT_RUNNING')
         const stoppedTurnId = turn.turnId() ?? null
         if (turnId && stoppedTurnId !== turnId) reject('TURN_MISMATCH')
+        cancelWaiting(conversationId)
         await turn.stop()
         return { conversationId, stoppedTurnId, runState: 'idle' as const }
       })
@@ -503,6 +534,7 @@ export function createTurns(deps: TurnDeps) {
     methods, respond,
     /** Ends whatever runs in this conversation and says whether its tool is gone. */
     async halt(conversationId: string) {
+      cancelWaiting(conversationId)
       const turn = active.get(conversationId)
       const stoppedTurnId = turn?.turnId() ?? null
       await turn?.stop()

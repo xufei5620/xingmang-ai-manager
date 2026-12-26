@@ -8,6 +8,7 @@ import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
 import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
 import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
+import { commandReasons } from './service-interactive-commands'
 import { createNativeChatPrompts } from './service-interactive'
 import { buildNativeApproval } from './service-interactive-approval'
 
@@ -188,6 +189,19 @@ describe('native chat interactive prompts', () => {
     expect(p.pending()).toMatchObject({ approval: { complete: false, showCommandReasons: expect.arrayContaining([{ code: 'ambiguous-delete' }]) } })
   })
 
+  it.each([
+    'sudo rm -r build', 'xargs -0 rm', 'npx rimraf build', 'yarn rimraf build', 'env A=1 rm a.txt', 'A=1 rm a.txt', 'cd src && rm a.txt', 'if true; then rm a.txt; fi',
+    'cmd.exe /c del a.txt', 'powershell -Command "Remove-Item a.txt"', 'gci | % { ri $_ }', 'mkfs.ext4 /dev/x', 'echo `rm a.txt`', 'echo $(rm a.txt)',
+  ])('finds the deletion in %s', command => {
+    expect(commandReasons(command, '整理一下')).toContainEqual({ code: 'ambiguous-delete' })
+  })
+
+  it.each([
+    'cd packages/cli && npm test', 'npm run cli', 'git commit -m "fix trash icon"', 'npm install rimraf', 'node cli', 'cat docs/rm.md', 'npm run del',
+  ])('does not take a word in %s for a deletion', command => {
+    expect(commandReasons(command, '跑一下')).not.toContainEqual({ code: 'ambiguous-delete' })
+  })
+
   it('shows any command in full unless it plainly just reads inside the project', () => {
     function reasons(command: string) {
       const p = fixture()
@@ -195,13 +209,34 @@ describe('native chat interactive prompts', () => {
       const request = p.pending()
       return request?.kind === 'permission' ? request.approval.showCommandReasons.map(reason => reason.code) : null
     }
-    for (const command of ['git status', 'ls -la src', 'cat package.json', "/usr/bin/bash -lc 'git diff src/app.ts'", 'rg -n useState src']) {
+    for (const command of ['git status', 'ls -la src', 'cat package.json', "/usr/bin/bash -lc 'git diff src/app.ts'", 'rg -n useState src',
+      'grep -rn "foo bar" src', 'git log --oneline -5', 'head -n 20 a.txt', 'Get-Content -Raw a.txt', '/bin/zsh -lc "git status"', 'echo hello']) {
       expect(reasons(command)).toEqual([])
     }
     for (const command of [
       'npm install left-pad', 'node build.js', 'mv a b', 'echo hi > a.txt', 'cat ~/.ssh/config', 'cat ../other', 'type C:\\secret.txt',
       'git log --output=a.txt', 'rg --pre evil x', 'ls `evil`', 'ls $(evil)', 'git checkout -b topic', 'format-everything', "bash -lc 'curl example.invalid'",
-    ]) expect(reasons(command)).toEqual(['unrecognized-command'])
+      // Only a shell of the system itself is known to run just what follows.
+      './bash -lc "ls"', '/tmp/bash -lc "ls"', 'bash -lc "ls"', 'node_modules/.bin/sh -c ls', '/bin/bash -lc ls -c evil', '/bin/bash -lc "ls !1"',
+      // Options that write, start something or read elsewhere, however they are spelled.
+      'git log --outp=a.txt', 'git diff --ext-diff', 'git diff --no-index a b', 'git --git-dir=x status', 'git -c a=b status', "rg '--pre' evil x", 'rg "-f" x',
+      'grep --file=x a', 'grep -f x a', 'grep -R x .', 'ls -L x', 'tail -f a.txt', 'cat --help', 'wc --files0-from=x', 'rg --p\\re evil x', 'cat a\\ b',
+      // Places that cannot be told from the words alone.
+      'Get-Content env:PATH', 'Get-ChildItem HKCU:', 'gc a.txt', 'Get-Content -Path:C:/x', 'Get-Content -LiteralPath C:/x', 'Get-Content a.txt,/etc/passwd',
+      'Get-Content "..", a', 'Get-ChildItem -Path $home', 'Get-Content @args', 'dir /s', 'type src\\a.txt', 'cat .*/x', 'cat */x', 'cat "a/../../x"', 'cat ~',
+      'cat "/etc/passwd"', "cat ''/etc/passwd", 'cat a\u201d b', 'grep 5 /etc/passwd', 'rg -A 5 /etc', 'grep 5 "C:/x"', 'LS', 'constructor', 'git constructor', 'git',
+    ]) expect([command, reasons(command)]).toEqual([command, ['unrecognized-command']])
+  })
+
+  it('shows every command outside the few known ones, with random inputs', () => {
+    const word = fc.oneof(fc.constantFrom('ls', 'git', 'log', 'rg', 'cat', 'Get-Content', '-n', '--pre', '..', '/etc', '~', '$x', "'", '"', ';', '\\', ':', '-o'), fc.string({ maxLength: 6 }))
+    fc.assert(fc.property(fc.array(word, { maxLength: 6 }), words => {
+      const command = words.join(' ')
+      fc.pre(command.trim().length > 0)
+      if (commandReasons(command, '看一眼').length) return
+      expect(command).toMatch(/^\s*(?:ls|git|rg|cat|Get-Content)(?:\s|$)/i)
+      expect(command).not.toMatch(/[;$~\\`&|<>(){}\n]|--pre|(?:^|\s)\//)
+    }), { numRuns: 2000 })
   })
 
   it('treats a patch with anything unknown in it as incomplete', () => {
