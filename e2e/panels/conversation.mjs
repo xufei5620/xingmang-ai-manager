@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict'
+
+export default function register({ check, open }) {
+  const openConversation = (scenario) => open(scenario, '.conversation-column')
+  const textarea = (page) => page.locator('.conversation textarea')
+  const view = (page) => page.locator('.conversation-view .xm-scroll-view')
+  const distance = (page) => view(page).evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight)
+  const focused = (locator) => locator.evaluate((element) => element === document.activeElement)
+
+  check('every conversation state fits a 960x560 window without sideways scrolling or buttons out of reach', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    for (const scenario of ['对话状态08_回答完成', '对话状态16_批准修改文件_查看改动', '对话状态17_批准删除文件', '对话状态35_排版样式', '对话状态37_宽表格', '对话状态41_计划待确认', '对话状态44_批准运行命令_管理员权限']) {
+      await openConversation(scenario)
+      const result = await page.evaluate(() => {
+        const footer = document.querySelector('.conversation-column').lastElementChild
+        const outside = [...footer.querySelectorAll('button')].filter((button) => {
+          const box = button.getBoundingClientRect()
+          return box.width > 0 && !button.closest('.xm-scroll-view') && (box.left < 0 || box.right > innerWidth || box.bottom > innerHeight)
+        })
+        return { sideways: document.documentElement.scrollWidth > innerWidth, outside: outside.map((button) => button.textContent), transcript: document.querySelector('.conversation-view').clientHeight }
+      })
+      assert.deepEqual({ sideways: result.sideways, outside: result.outside }, { sideways: false, outside: [] }, scenario)
+      assert.ok(result.transcript >= 100, `${scenario} 的对话只剩 ${result.transcript} 像素高`)
+    }
+  })
+
+  check('Enter sends once, not while composing Chinese and not while an answer is running, and focus stays in the input', async (page) => {
+    await openConversation('对话状态08_回答完成')
+    const input = textarea(page)
+    await input.fill('再按长回答整理一次')
+    await input.evaluate((element) => element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true })))
+    assert.equal(await page.locator('.conversation-turn').count(), 1)
+    await input.press('Shift+Enter')
+    assert.equal(await input.inputValue(), '再按长回答整理一次\n')
+    await input.press('Backspace')
+    await input.press('Enter')
+    await page.getByRole('button', { name: '停止', exact: true }).waitFor()
+    assert.equal(await page.locator('.conversation-turn').count(), 2)
+    assert.equal(await focused(input), true)
+
+    // 回答时可以先写下一句，但不会发出去，写好的也不能丢。
+    await input.fill('下一句')
+    await input.press('Enter')
+    assert.equal(await page.locator('.conversation-turn').count(), 2)
+    assert.match(await input.inputValue(), /^下一句/)
+
+    await page.getByRole('button', { name: '停止', exact: true }).click()
+    await page.getByRole('button', { name: '发送', exact: true }).waitFor()
+    assert.match(await input.inputValue(), /^下一句/)
+  })
+
+  check('a growing answer is followed at the bottom, left alone once scrolled up, and joined again on request', async (page) => {
+    await openConversation('对话状态08_回答完成')
+    await textarea(page).fill('长回答')
+    await textarea(page).press('Enter')
+    await page.locator('.conversation-turn h2').nth(2).waitFor()
+    assert.ok(await distance(page) <= 60, '新内容出来时应当停在底部')
+    assert.equal(await page.getByRole('button', { name: '回到最新' }).count(), 0)
+
+    await view(page).hover()
+    await page.mouse.wheel(0, -500)
+    const latest = page.getByRole('button', { name: '回到最新' })
+    await latest.waitFor()
+    const top = await view(page).evaluate((element) => element.scrollTop)
+    const sections = await page.locator('.conversation-turn h2').count()
+    await page.waitForFunction((count) => document.querySelectorAll('.conversation-turn h2').length > count + 1, sections)
+    assert.ok(Math.abs(await view(page).evaluate((element) => element.scrollTop) - top) <= 1, '往上翻以后不能被新内容带走')
+
+    await latest.click()
+    assert.ok(await distance(page) <= 60)
+    await latest.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '停止', exact: true }).click()
+  })
+
+  check('earlier messages arrive above without moving what is being read', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await open('首页1_首页')
+    await page.locator('.composer textarea').fill('你好')
+    await page.locator('.composer textarea').press('Enter')
+    await page.locator('.conversation-column').waitFor()
+    const turn = page.locator('[data-turn="turn-1"]')
+    const start = (await turn.boundingBox()).y
+    await view(page).hover()
+    await page.mouse.wheel(0, -150)
+    await page.waitForFunction((from) => document.querySelector('[data-turn="turn-1"]').getBoundingClientRect().top > from, start)
+    const before = (await turn.boundingBox()).y
+    await page.locator('[data-turn="earlier-0"]').waitFor({ state: 'attached' })
+    assert.ok(Math.abs((await turn.boundingBox()).y - before) <= 1, '接上较早的内容时，正在看的地方不能跳走')
+  })
+
+  check('an approval takes the keyboard, ignores a key pressed too early, and gives the focus back', async (page) => {
+    await openConversation('对话状态12_批准运行命令')
+    const allow = page.getByRole('button', { name: '允许一次' })
+    // 批准突然出现时客户可能正在打字，头半秒按到什么都不算数。
+    await allow.evaluate((button) => button.click())
+    const early = await allow.count()
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('.conversation-column') !== null && document.activeElement?.tagName !== 'BUTTON'), true, '焦点在卡片上，不在任何一个按钮上')
+    assert.equal(early, 1)
+    await page.waitForTimeout(600)
+    await page.keyboard.press('Enter')
+    assert.equal(await allow.count(), 1, '直接按回车不能等于同意')
+    await allow.focus()
+    await page.keyboard.press('Enter')
+    await textarea(page).waitFor()
+    assert.equal(await focused(textarea(page)), true)
+  })
+
+  check('opening a step keeps the page where it is', async (page) => {
+    await openConversation('对话状态08_回答完成')
+    const process = page.getByRole('button', { name: /处理过程/ })
+    const before = (await process.boundingBox()).y
+    await process.focus()
+    await page.keyboard.press('Enter')
+    await page.getByRole('button', { name: /已运行 2 条命令/ }).waitFor()
+    assert.ok(Math.abs((await process.boundingBox()).y - before) <= 1)
+  })
+}

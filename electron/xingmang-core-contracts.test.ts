@@ -3303,7 +3303,13 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     })
     expect(refineRes.ok && refineRes.data.runState).toBe('idle')
     const afterRefineDetail = await backend.chat.getConversation({ conversationId: convId })
-    expect(afterRefineDetail.ok && afterRefineDetail.data.messages).toHaveLength(messageCountBeforeRefine)
+    expect(afterRefineDetail.ok && afterRefineDetail.data.messages).toHaveLength(messageCountBeforeRefine + 1)
+    expect(afterRefineDetail.ok && afterRefineDetail.data.messages.at(-1)).toMatchObject({
+      turnId: 'turn-plan-1',
+      role: 'assistant',
+      status: 'completed',
+      content: '1. 新增契约类型\n2. 补充离线测试',
+    })
     const refineEvents = events.slice(refineEventsStart)
     expect(refineEvents.map((ev) => ev.type)).toEqual([
       'interactive-request-resolved',
@@ -3402,5 +3408,59 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     backend.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: 1 })
     const crossAccountDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-doc-1' })
     expect(!crossAccountDiff.ok && crossAccountDiff.error.code).toBe('ACCOUNT_SWITCHED')
+  })
+
+  it('never carries seeded file changes from a finished turn into the next one (2688-11)', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready' })
+    const created = await backend.chat.createConversation({ providerId: 'codex' })
+    if (!created.ok) throw new Error(created.error.customerMessage)
+    const { conversationId } = created.data
+    const events: ChatDomainEvent[] = []
+    backend.chat.subscribe((event) => events.push(event))
+
+    await backend.chat.sendMessage({ conversationId, text: '第一轮' })
+    backend.mockChat.setTurnFileChanges(conversationId, {
+      turnId: 'turn-first',
+      totalCount: 1,
+      complete: true,
+      items: [{ changeId: 'c1', relativePath: 'a.txt', kind: 'modified', isText: true, diffAvailable: false, outsideProjectFolder: false }],
+    })
+    await backend.flushTurns()
+    expect(events.some(({ type }) => type === 'turn-completed')).toBe(true)
+
+    await backend.chat.sendMessage({ conversationId, text: '第二轮' })
+    await backend.chat.stopTurn({ conversationId })
+    const stopped = events.filter((event) => event.type === 'turn-stopped').at(-1)
+    expect(stopped?.type).toBe('turn-stopped')
+    expect(stopped?.type === 'turn-stopped' && stopped.fileChanges).toBeUndefined()
+  })
+
+  it('keeps the truncated mark that came with a short approval preview (2688-13)', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready' })
+    const created = await backend.chat.createConversation({ providerId: 'codex' })
+    if (!created.ok) throw new Error(created.error.customerMessage)
+    const { conversationId } = created.data
+    backend.mockChat.injectPendingRequest(conversationId, {
+      kind: 'permission',
+      requestId: 'req-short-preview',
+      conversationId,
+      turnId: 'turn-short-preview',
+      sessionRevision: 1,
+      toolName: 'Edit',
+      allowAlwaysSupported: false,
+      approval: {
+        kind: 'edit-file',
+        files: [{ displayName: 'a.txt', outsideProjectFolder: false, previewDiff: '+1', previewDiffTruncated: true }],
+        trashDisposition: 'unknown',
+        queuePosition: 1,
+        queueTotal: 1,
+        showCommandReasons: [],
+        complete: true,
+      },
+      createdAt: new Date().toISOString(),
+    })
+    const detail = await backend.chat.getConversation({ conversationId })
+    const pending = detail.ok ? detail.data.pendingRequest : null
+    expect(pending?.kind === 'permission' && pending.approval.files[0]?.previewDiffTruncated).toBe(true)
   })
 })
