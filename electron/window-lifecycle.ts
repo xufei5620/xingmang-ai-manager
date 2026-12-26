@@ -13,6 +13,8 @@ export interface WindowLifecycleOptions {
   readPreference(): AppCloseBehavior
   trayAvailable(): boolean
   requestCloseDecision(): Promise<WindowCloseDecision | WindowCloseChoice>
+  /** 问着的时候客户又从托盘或菜单点了退出：把那个框收掉，按退出往下走。缺省 = 旧行为，等框答完。 */
+  dismissCloseDecision?(): void
   /**
    * 把询问框里勾了「记住」的那个选择存成关闭偏好，以后不再问。退出前要等它写完，
    * 否则进程先没了，选择就丢了；写失败只记一笔，不否决这次关闭。缺省 = 不记。
@@ -330,7 +332,10 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     if (disposed) return Promise.resolve('cancelled')
     if (quitting) return Promise.resolve('quit-requested')
     if (quit) explicitQuit = true
-    if (inFlight) return inFlight
+    if (inFlight) {
+      if (quit) options.dismissCloseDecision?.()
+      return inFlight
+    }
     const result = Promise.resolve().then(performClose).catch((error): WindowCloseResult => {
       quitting = false
       if (!disposed) { show(); reportError(error) }

@@ -6,7 +6,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
-import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatGuardEvent } from '../types'
+import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatAdapterEvent, type NativeChatGuardEvent } from '../types'
 import {
   CODEX_PERMISSION_BOUNDARIES,
   assessAppliedCodexPermission,
@@ -59,6 +59,8 @@ function makeAdapterForScenario(options: {
   closeGraceMs?: number
   resolveAttachment?: NativeChatAttachmentResolver
   getSensitiveValues?: () => readonly string[]
+  windowsExecutionMode?: 'trusted-only' | 'same-user'
+  env?: NodeJS.ProcessEnv
 }) {
   const workDir = trackTempDir('xm-codex-cli-')
   const logFile = path.join(workDir, 'fake-codex.log.jsonl')
@@ -74,7 +76,9 @@ function makeAdapterForScenario(options: {
     closeGraceMs: options.closeGraceMs ?? 200,
     ...(options.resolveAttachment ? { resolveAttachment: options.resolveAttachment } : {}),
     ...(options.getSensitiveValues ? { getSensitiveValues: options.getSensitiveValues } : {}),
+    ...(options.windowsExecutionMode ? { windowsExecutionMode: options.windowsExecutionMode } : {}),
     env: {
+      ...options.env,
       PATH: process.env.PATH,
       ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}),
       OPENAI_API_KEY: realKey,
@@ -172,8 +176,9 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(o3?.contextWindowTokens).toBe(128000)
     expect(o3?.supportsReasoningEffort).toBe(false)
 
-    // Probe must NEVER write config.toml or auth.json into CODEX_HOME
-    expect(fs.existsSync(path.join(userHome, '.codex'))).toBe(false)
+    // Probe must NEVER write config.toml or auth.json into CODEX_HOME. The
+    // directory itself has to be there, or the released Codex refuses to start.
+    expect(fs.readdirSync(path.join(userHome, '.codex'))).toEqual([])
     await guard.close()
 
     // Missing CLI -> TOOL_NOT_INSTALLED
@@ -375,6 +380,71 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(resumeBoots[1]?.activeModelProvider).toBe('legacy-relay')
 
     await guard.close()
+  })
+
+  it('says exactly which folder and files a request is about, below the home directory too, but no secrets', async () => {
+    const userHome = trackTempDir('xm-codex-home-')
+    const projectDir = path.join(userHome, 'project')
+    fs.mkdirSync(projectDir)
+    const file = path.join(projectDir, 'made.txt')
+    const { adapter, realKey } = makeAdapterForScenario({
+      userHome,
+      scenario: {
+        approvalSequence: [
+          {
+            method: 'item/commandExecution/requestApproval',
+            params: { itemId: 'c1', command: `echo sk-real-secret-upstream-key-999999 > ${file}`, cwd: projectDir },
+          },
+          {
+            method: 'item/fileChange/requestApproval', params: { itemId: 'f1', reason: null },
+            notificationsBefore: [{
+              method: 'item/started',
+              params: { item: { type: 'fileChange', id: 'f1', status: 'inProgress', startedAtMs: 1, completedAtMs: null, changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents' }] } },
+            }],
+          },
+        ],
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const approvals: Array<Extract<NativeChatGuardEvent, { type: 'approval-requested' }>> = []
+    guard.subscribe((event) => { if (event.type === 'approval-requested') approvals.push(event) })
+    const opened = await guard.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
+    if (!opened.ok) throw new Error(opened.error.code)
+    const { nativeSessionId } = opened.data
+    await guard.sendMessage({ requestId: 'req-paths', nativeSessionId, text: 'write it' })
+    await vi.waitFor(() => expect(approvals).toHaveLength(1))
+    expect(approvals[0]).toMatchObject({ actionId: 'c1', arguments: { cwd: projectDir } })
+    expect(JSON.stringify(approvals)).not.toContain(realKey)
+    await guard.respondApproval({ nativeSessionId, approvalId: approvals[0]!.approvalId, decision: 'deny' })
+    await vi.waitFor(() => expect(approvals).toHaveLength(2))
+    expect(approvals[1]).toMatchObject({ actionId: 'f1', arguments: { changes: [{ path: file, kind: { type: 'add' } }] } })
+    expect(JSON.stringify(approvals[1])).not.toContain('the contents')
+    await guard.respondApproval({ nativeSessionId, approvalId: approvals[1]!.approvalId, decision: 'deny' })
+    await guard.close()
+  })
+
+  it('gives Codex nothing inherited that could load foreign code when this app may be elevated', async () => {
+    // Each of these makes some interpreter Codex may start run a file of the caller's choosing.
+    const env = { PYTHONPATH: 'planted-python', PERL5OPT: 'planted-perl', RUBYOPT: 'planted-ruby', GIT_ASKPASS: 'planted-git', BROWSER: 'planted-browser' }
+    for (const windowsExecutionMode of ['trusted-only', undefined] as const) {
+      const { adapter, logFile } = makeAdapterForScenario({ scenario: {}, env, ...(windowsExecutionMode ? { windowsExecutionMode } : {}) })
+      await adapter.readOptions({})
+      const { nativeSessionId } = await adapter.openOrResumeSession({
+        projectFolder: trackTempDir('xm-codex-env-'), permissionMode: 'ask',
+      })
+      const boots = readJsonLines(logFile).filter((line) => line.type === 'boot')
+      expect(boots.length).toBeGreaterThanOrEqual(2)
+      expect(JSON.stringify(boots)).not.toContain('planted-')
+      await adapter.forceTerminate({ nativeSessionId })
+    }
+  })
+
+  it('creates the Codex directory when it is missing, and leaves it empty', async () => {
+    const codexHome = path.join(trackTempDir('xm-codex-first-'), '.codex')
+    const { adapter } = makeAdapterForScenario({ codexHome, scenario: {} })
+    await adapter.readOptions({})
+    expect(fs.readdirSync(codexHome)).toEqual([])
+    await adapter.close?.()
   })
 
   it('handles all 6 approval request methods with allow-once / deny only and rejects allow-always', async () => {
@@ -889,6 +959,82 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     await gSecret.close()
   })
 
+  it.each(['completed', 'failed', 'stopped', 'disconnected'] as const)(
+    '2684-16 flushes both redaction tails exactly once when a Codex turn is %s',
+    async (ending) => {
+      // Both final fragments are literal prefixes of a known sensitive value.
+      // A different, complete occurrence crosses the text chunk boundary.
+      const secret = 'sk-fixed-test-credential-2684'
+      const { adapter } = makeAdapterForScenario({
+        getSensitiveValues: () => [secret],
+        scenario: {
+          streamDeltas: [
+            { channel: 'reasoning', delta: '思路 s' },
+            { channel: 'text', delta: '回答 sk-' },
+            { channel: 'text', delta: 'fixed-test-credential-2684 末尾 sk' },
+          ],
+          ...(ending === 'failed' ? { failTurnError: { message: 'synthetic failure' } } : {}),
+          ...(ending === 'disconnected' ? { exitAfterStream: true } : {}),
+          ...(ending === 'stopped' ? { waitForInterrupt: { lateText: '-fixed-test-credential-2684' } } : {}),
+        },
+      })
+      const direct: NativeChatAdapterEvent[] = []
+      const guarded: NativeChatGuardEvent[] = []
+      adapter.subscribe((event) => direct.push(event))
+      const guard = createNativeChatGuard(adapter, { getSensitiveValues: () => [secret] })
+      guard.subscribe((event) => guarded.push(event))
+      const joined = (events: readonly NativeChatAdapterEvent[], reasoning: boolean) => events
+        .filter((e) => e.type === 'text-delta')
+        .filter((e) => (e.channel === 'reasoning') === reasoning)
+        .map((e) => e.delta).join('')
+      try {
+        const opened = await guard.openOrResumeSession({
+          projectFolder: trackTempDir('xm-codex-tail-'), modelId: 'gpt-5', permissionMode: 'ask',
+        })
+        expect(opened.ok).toBe(true)
+        if (!opened.ok) return
+        const { nativeSessionId } = opened.data
+        const sent = await guard.sendMessage({ nativeSessionId, requestId: 'req-tail', text: 'test' })
+        expect(sent).toMatchObject({ ok: true, data: { accepted: true } })
+        if (!sent.ok || !sent.data.accepted) return
+        const { turnId } = sent.data
+        const expected = '回答 [REDACTED] 末尾 sk'
+        if (ending === 'stopped') {
+          await vi.waitFor(() => expect(joined(guarded, false)).toBe('回答 [REDACTED] 末尾 '))
+          await expect(guard.stopTurn({ nativeSessionId, turnId })).resolves.toMatchObject({
+            ok: true, data: { stopped: true, forced: false },
+          })
+        }
+        const failed = ending === 'failed' || ending === 'disconnected'
+        const terminalType = failed ? 'turn-failed' : 'turn-completed'
+        await vi.waitFor(() => expect(direct.some((e) => e.type === terminalType)).toBe(true))
+        if (ending === 'stopped') {
+          // Whatever the adapter still held, or receives after the stop, stays behind the closed door.
+          expect(joined(guarded, false)).toBe('回答 [REDACTED] 末尾 ')
+          expect(joined(guarded, true)).toBe('思路 ')
+          expect(guarded.some((e) => e.type === 'turn-completed' || e.type === 'turn-failed')).toBe(false)
+          expect(JSON.stringify(guarded)).not.toContain('fixed-test-credential-2684')
+          return
+        }
+        for (const events of [direct, guarded]) {
+          expect(joined(events, false)).toBe(expected)
+          expect(joined(events, true)).toBe('思路 s')
+          expect(JSON.stringify(events)).not.toContain('fixed-test-credential-2684')
+          const terminalIndex = events.findIndex((e) => e.type === 'turn-completed' || e.type === 'turn-failed')
+          const terminal = events[terminalIndex]
+          expect(terminal).toMatchObject({ type: terminalType, turnId, requestId: 'req-tail' })
+          if (terminal?.type === 'turn-completed') {
+            expect(terminal.text).toBe(joined(events, false))
+            expect(terminal.stopReason).toBe('completed')
+          }
+          expect(events.slice(terminalIndex + 1).some((e) => e.type === 'text-delta')).toBe(false)
+        }
+      } finally {
+        await guard.close()
+      }
+    },
+  )
+
   it('prioritizes insufficient_quota and context_length_exceeded by upstream err.code/kind before status fallback', async () => {
     const projectDir = trackTempDir('xm-codex-errcode-')
 
@@ -1391,6 +1537,97 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
         params?: { threadId?: string; turnId?: string }
       }>
       expect(interrupts.some((i) => i.params?.threadId === 'thr_sub_99' && i.params?.turnId === 'turn_sub_99')).toBe(true)
+    } finally {
+      await guard.close()
+    }
+  })
+
+  it('2682-16 declines every helper request and only reports current command and file denials on the parent turn', async () => {
+    const first = { threadId: 'private-helper-1', turnId: 'private-turn-1', command: 'private-command' }
+    const second = { threadId: 'private-helper-2', turnId: 'private-turn-2', reason: 'private-reason' }
+    const command = 'item/commandExecution/requestApproval'
+    const fileChange = 'item/fileChange/requestApproval'
+    // Replay the same notifications during turn_2. Neither the old parent registration
+    // nor a delayed child turn/started may attribute these requests to the new turn.
+    const { adapter, logFile } = makeAdapterForScenario({
+      scenario: {
+        approvalSequence: [
+          { method: command, params: { ...first, threadId: 'private-unknown' } },
+          {
+            method: command, params: first,
+            notificationsBefore: [
+              {
+                method: 'item/started',
+                params: {
+                  item: {
+                    type: 'collabAgentToolCall', id: 'mismatch', senderThreadId: 'private-unknown',
+                    receiverThreadIds: [first.threadId],
+                  },
+                },
+              },
+              { method: 'turn/started', params: first },
+            ],
+          },
+          {
+            method: command, params: first,
+            notificationsBefore: [
+              {
+                method: 'item/started',
+                params: {
+                  turnId: 'turn_1',
+                  item: { type: 'collabAgentToolCall', id: 'spawn', receiverThreadIds: [first.threadId, second.threadId] },
+                },
+              },
+              { method: 'turn/started', params: first },
+            ],
+          },
+          { method: fileChange, params: first },
+          { method: fileChange, params: second },
+          { method: 'applyPatchApproval', params: second, notificationsBefore: [{ method: 'turn/started', params: second }] },
+          { method: 'execCommandApproval', params: second },
+          { method: 'item/permissions/requestApproval', params: first },
+          { method: 'item/tool/requestUserInput', params: first },
+          { method: command, params: { ...first, turnId: 'private-stale' } },
+          { method: command, params: { ...first, turnId: null } },
+          { method: command, params: first, notificationsBefore: [{ method: 'turn/completed', params: first }] },
+          { method: fileChange, params: second, notificationsBefore: [{ method: 'thread/closed', params: second }] },
+        ],
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((event) => events.push(event))
+    try {
+      const opened = await guard.openOrResumeSession({
+        projectFolder: trackTempDir('xm-codex-helper-'), permissionMode: 'ask', modelId: 'gpt-5',
+      })
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) return
+      const { nativeSessionId } = opened.data
+      for (const requestId of ['req-helper-1', 'req-helper-2']) {
+        expect((await guard.sendMessage({ nativeSessionId, requestId, text: 'test' })).ok).toBe(true)
+        await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed' && e.requestId === requestId)).toBe(true))
+      }
+      const decline = { decision: 'decline' }
+      const replies = [
+        decline, decline, decline, decline, decline, { decision: 'denied' }, { decision: 'denied' },
+        { permissions: {}, scope: 'turn' }, { answers: {} }, decline, decline, decline, decline,
+      ]
+      expect(readJsonLines(logFile).filter((l) => l.type === 'approval-reply').map((l) => l.reply)).toEqual([...replies, ...replies])
+      expect(events.some((e) => e.type === 'approval-requested' || e.type === 'question-requested')).toBe(false)
+      expect(JSON.stringify(events)).not.toContain('private-')
+      const actions = events.filter((e) => e.type === 'action-completed')
+      const base = {
+        type: 'action-completed', nativeSessionId, turnId: 'turn_1', requestId: 'req-helper-1',
+        status: 'canceled', actionId: expect.any(String),
+      }
+      expect(actions).toEqual([
+        { ...base, actionType: 'subagent_command_denied', output: { subagentNumber: 1 } },
+        { ...base, actionType: 'subagent_file_change_denied', output: { subagentNumber: 1 } },
+        { ...base, actionType: 'subagent_file_change_denied', output: { subagentNumber: 2 } },
+        { ...base, actionType: 'subagent_command_denied', output: { subagentNumber: 2 } },
+      ])
+      expect(new Set(actions.map((e) => e.actionId)).size).toBe(4)
     } finally {
       await guard.close()
     }

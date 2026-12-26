@@ -56,6 +56,8 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
       <div className="settings-instructions">
         <textarea
           data-autofocus
+          // 存好以后草稿就清掉，存的时候还能改的话，后改的会跟着没了。
+          readOnly={pending}
           aria-label="自定义指令"
           placeholder="回答语言、语气、格式要求，以及需要先征求同意的操作"
           value={draft}
@@ -69,7 +71,7 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
       <div className="settings-suggestions">
         <span>添加</span>
         {suggestions.filter((sentence) => !draft.includes(sentence)).map((sentence) => (
-          <button key={sentence} type="button" onClick={() => onDraftChange(appendInstruction(draft, sentence))}><Icon name="plus" size={14} />{sentence}</button>
+          <button key={sentence} type="button" disabled={pending} onClick={() => onDraftChange(appendInstruction(draft, sentence))}><Icon name="plus" size={14} />{sentence}</button>
         ))}
       </div>
       <FailureLine message={failure} />

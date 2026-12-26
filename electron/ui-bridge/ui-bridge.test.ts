@@ -22,6 +22,7 @@ import {
   type AccountDomainService,
   type BillingDomainService,
   type ChatDomainService,
+  type UiRecoveryService,
   type UiWindowService,
   type XingmangUiApi,
 } from './contract'
@@ -126,7 +127,15 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:window.minimize': [],
   'xingmang-ui:window.toggleMaximize': [],
   'xingmang-ui:window.close': [],
+  'xingmang-ui:window.setThemeChoice': [{ choice: 'auto' }],
+  'xingmang-ui:window.openLink': [{ target: 'support' }],
   'xingmang-ui:window.reportReady': [{ busy: false, work: [] }],
+  'xingmang-ui:recovery.exportReport': [],
+  'xingmang-ui:recovery.getInfo': [],
+  'xingmang-ui:recovery.openReportFolder': [],
+  'xingmang-ui:recovery.reload': [],
+  'xingmang-ui:recovery.reportFailure': [{ page: 'interface', message: 'render failed' }],
+  'xingmang-ui:recovery.returnToClassic': [],
 }
 
 function createBridgeFixture(overrides?: {
@@ -276,11 +285,22 @@ function createBridgeFixture(overrides?: {
     minimize: okAsync() as never,
     toggleMaximize: okAsync() as never,
     close: okAsync() as never,
+    setThemeChoice: okAsync() as never,
+    openLink: okAsync() as never,
     reportReady: okAsync() as never,
     subscribe(listener) {
       listeners.window.add(listener as (event: unknown) => void)
       return () => listeners.window.delete(listener as (event: unknown) => void)
     },
+  }
+
+  const recovery: UiRecoveryService = {
+    reportFailure: okAsync() as never,
+    getInfo: okAsync() as never,
+    reload: okAsync() as never,
+    exportReport: okAsync() as never,
+    openReportFolder: okAsync() as never,
+    returnToClassic: okAsync() as never,
   }
 
   const runtimeLog = {
@@ -289,6 +309,7 @@ function createBridgeFixture(overrides?: {
   }
 
   const dispose = registerUiBridgeHandlers({
+    recovery,
     mainWindow: () => mainWindow,
     isRendererReleased: overrides?.released,
     urlPolicy: TEST_URL_POLICY,
@@ -331,20 +352,28 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 5 window methods (72 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 7 window and 6 recovery methods (80 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(72)
+    expect(registeredChannels).toHaveLength(80)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
+      'xingmang-ui:recovery.exportReport',
+      'xingmang-ui:recovery.getInfo',
+      'xingmang-ui:recovery.openReportFolder',
+      'xingmang-ui:recovery.reload',
+      'xingmang-ui:recovery.reportFailure',
+      'xingmang-ui:recovery.returnToClassic',
       'xingmang-ui:window.close',
       'xingmang-ui:window.getState',
       'xingmang-ui:window.minimize',
+      'xingmang-ui:window.openLink',
       'xingmang-ui:window.reportReady',
+      'xingmang-ui:window.setThemeChoice',
       'xingmang-ui:window.toggleMaximize',
     ].sort())
 
@@ -360,7 +389,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(72)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(80)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)
@@ -417,7 +446,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       const extraArgs = VALID_SAMPLE_ARGS[channel].length === 0
         ? [undefined, { extraPositional: true }]
         : [...VALID_SAMPLE_ARGS[channel], { extraPositional: true }]
-      const expectedValidationCode = channel.startsWith('xingmang-ui:window.') && channel !== uiBridgeInvokeChannels.windowReportReady
+      const expectedValidationCode = /^xingmang-ui:(?:window|recovery)\./.test(channel) && channel !== uiBridgeInvokeChannels.windowReportReady
         ? 'UNAVAILABLE'
         : 'INVALID_INPUT'
       await expect(Promise.resolve().then(() => handler(fixture.trustedEvent(), ...extraArgs)))
@@ -470,6 +499,12 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       requestId: 'req-1',
       decision: 'allow-forever',
     })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
+    await expect(run('xingmang-ui:window.setThemeChoice', { choice: 'system' }))
+      .resolves.toMatchObject({ ok: false })
+    await expect(run('xingmang-ui:window.openLink', { target: 'https://evil.example' }))
+      .resolves.toMatchObject({ ok: false })
+    await expect(run('xingmang-ui:window.openLink', { target: 'support', url: 'https://evil.example' }))
+      .resolves.toMatchObject({ ok: false })
     await expect(run('xingmang-ui:window.reportReady', { busy: false, work: ['unknown-work'] }))
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
     await expect(run('xingmang-ui:window.reportReady', { busy: false, work: [], extra: 1 }))
@@ -684,10 +719,11 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     expect(chatUnexpected).toMatchObject({ ok: false, error: { code: 'PROVIDER_RESPONSE_FAILED', retryable: false } })
     expect(winUnexpected).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: false } })
     const logDump = JSON.stringify(fixture.runtimeLog.log.mock.calls)
-    expect(logDump).not.toContain('INTERNAL_ACCOUNT_RAW')
-    expect(logDump).not.toContain('INTERNAL_BILLING_RAW')
+    // 普通通道把原因记下来（2691-9），排查才有东西看；带正文、密码的通道只记错误码。
+    expect(logDump).toContain('INTERNAL_ACCOUNT_RAW')
+    expect(logDump).toContain('INTERNAL_BILLING_RAW')
+    expect(logDump).toContain('INTERNAL_WINDOW_RAW')
     expect(logDump).not.toContain('INTERNAL_CHAT_RAW')
-    expect(logDump).not.toContain('INTERNAL_WINDOW_RAW')
     fixture.dispose()
   })
 

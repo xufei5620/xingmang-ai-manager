@@ -287,6 +287,7 @@ export {
   type FirstRunCustomerKind,
   type FirstRunDefaultResolutionTier,
   type FirstRunDefaultToolResolution,
+  type FirstRunDiskSpace,
   type FirstRunDismissUpgradeNoticeInput,
   type FirstRunDomainEvent,
   type FirstRunDomainService,

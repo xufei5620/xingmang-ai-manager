@@ -4,7 +4,7 @@ import type { UiStorageUsage, UiToolBackup, UiToolBackupList } from '../../../..
 import type { ToolBackup } from '../../../pages/settings/BackupDialog'
 import { DataPage, type StorageSegment, type StorageUsage } from '../../../pages/settings/DataPage'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
-import { providerLogoFor } from '../../host-state'
+import { resolveProviderLogo } from '../../chat/provider-options'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { SettingsState } from './SettingsState'
@@ -53,7 +53,7 @@ function describeOwner({ owner, ownerName }: UiToolBackup): string | undefined {
 
 export function toToolBackup(backup: UiToolBackup, now: Date): ToolBackup {
   const { backupId, providerId, reason, createdAt } = backup
-  return { id: backupId, warning: describeOwner(backup), tool: { name: toolNames[providerId] ?? providerId, logo: providerLogoFor(providerId) }, reason: reasonLabels[reason], timeLabel: describeMoment(createdAt, now) }
+  return { id: backupId, warning: describeOwner(backup), tool: { name: toolNames[providerId] ?? providerId, logo: resolveProviderLogo(providerId) }, reason: reasonLabels[reason], timeLabel: describeMoment(createdAt, now) }
 }
 
 function toActionResult(result: UiResult<unknown, string>): SettingsActionResult {

@@ -8,6 +8,8 @@ const panelsRoot = path.join(repoRoot, 'xingmang', 'panels')
 /** 会进安装包的目录。preview、testing、scripts、fixtures 只在开发时用。 */
 const shippedDirectories = ['app', 'ui', 'pages', 'styles']
 const allowedPackages = new Set(['react', 'react-dom'])
+/** 排版 AI 写的 Markdown 用的两个包，只许这一个文件用：链接、图片、HTML 怎么处理都收在那里。 */
+const filePackages = new Map([['pages/conversation/Markdown.tsx', new Set(['react-markdown', 'remark-gfm'])]])
 
 function walk(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -49,10 +51,11 @@ test('panels only import React, each other, and types from xingmang/core', () =>
   const files = shippedFiles(/\.tsx?$/)
   assert.ok(files.length > 0, 'xingmang/panels 里应当有界面源码')
   for (const file of files) {
+    const extraPackages = filePackages.get(path.relative(panelsRoot, file).replaceAll('\\', '/'))
     for (const { specifier, typeOnly } of readImports(fs.readFileSync(file, 'utf8'))) {
       if (!specifier.startsWith('.')) {
         const core = specifier.startsWith('@xingmang/core/') || specifier === '@xingmang/core'
-        assert.ok(allowedPackages.has(specifier) || (core && typeOnly), `${relative(file)} 不许引入 ${specifier}`)
+        assert.ok(allowedPackages.has(specifier) || extraPackages?.has(specifier) || (core && typeOnly), `${relative(file)} 不许引入 ${specifier}`)
         continue
       }
       const target = path.relative(panelsRoot, path.resolve(path.dirname(file), specifier)).replaceAll('\\', '/')
@@ -89,6 +92,17 @@ test('panels styles load nothing from the internet', () => {
   for (const file of shippedFiles(/\.css$/)) {
     const source = fs.readFileSync(file, 'utf8')
     assert.equal(/url\(\s*['"]?(?:https?:)?\/\//.test(source), false, `${relative(file)} 不许从网上加载图片或字体`)
+  }
+})
+
+// Windows and macOS ignore case in file names, so there './Transcript' may load transcript.ts instead of Transcript.tsx. Linux never shows it.
+test('no two modules in xingmang differ only by letter case', () => {
+  const seen = new Map()
+  for (const file of walk(path.join(repoRoot, 'xingmang')).filter((name) => /\.(?:tsx?|css)$/.test(name))) {
+    const name = relative(file).replace(/\.tsx?$/, '')
+    const other = seen.get(name.toLowerCase())
+    assert.ok(other === undefined || other === name, `${relative(file)} 和 ${other} 只差大小写，Windows 和 Mac 上会认错`)
+    seen.set(name.toLowerCase(), name)
   }
 })
 

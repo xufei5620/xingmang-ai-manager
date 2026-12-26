@@ -141,6 +141,18 @@ describe('window close coordination', () => {
     expect(options.quit).not.toHaveBeenCalled()
   })
 
+  it('puts the question away and quits when the customer quits from the tray meanwhile', async () => {
+    const decision = deferred<'cancel'>()
+    const { options, lifecycle } = fixture({ requestCloseDecision: () => decision.promise, dismissCloseDecision: vi.fn(() => decision.resolve('cancel')) })
+    const closing = lifecycle.requestClose()
+    await Promise.resolve()
+    void lifecycle.requestClose()
+    expect(options.dismissCloseDecision).not.toHaveBeenCalled()
+    expect(await lifecycle.requestQuit()).toBe('quit-requested')
+    expect(await closing).toBe('quit-requested')
+    expect(options.dismissCloseDecision).toHaveBeenCalledOnce()
+  })
+
   it('runs cleanup and state persistence concurrently before quitting, regardless of the hide preference', async () => {
     const prepare = deferred<void>()
     const flush = deferred<void>()

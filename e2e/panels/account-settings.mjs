@@ -119,4 +119,33 @@ export default function register({ check, open }) {
     await page.keyboard.press('Tab')
     assert.equal(await dialog.getByRole('group').evaluate((box) => box === document.activeElement), false)
   })
+
+  check('instructions cannot be edited while they are being saved', async (page) => {
+    await openSettings('设置_对话偏好')
+    await page.getByRole('button', { name: '编辑' }).click()
+    const dialog = page.getByRole('dialog', { name: '自定义指令' })
+    await dialog.getByRole('textbox').fill('回答尽量简洁')
+    const locked = await dialog.evaluate(async (element) => {
+      [...element.querySelectorAll('button')].find((button) => button.textContent === '保存').click()
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      return element.querySelector('textarea').readOnly && [...element.querySelectorAll('.settings-suggestions button')].every((button) => button.disabled)
+    })
+    assert.equal(locked, true)
+    await dialog.waitFor({ state: 'detached' })
+    await page.getByText('回答尽量简洁').waitFor()
+  })
+
+  check('the nickname cannot be edited while it is being saved', async (page) => {
+    await openSettings('账号2_修改昵称')
+    const input = page.getByRole('textbox', { name: '昵称' })
+    await input.fill('陶小满')
+    const locked = await page.locator('.account-name-editor').evaluate(async (form) => {
+      form.requestSubmit()
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      return form.querySelector('input').readOnly
+    })
+    assert.equal(locked, true)
+    await input.waitFor({ state: 'detached' })
+    await page.getByText('陶小满').first().waitFor()
+  })
 }
