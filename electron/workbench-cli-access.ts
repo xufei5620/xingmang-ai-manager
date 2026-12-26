@@ -183,7 +183,7 @@ export function createWorkbenchCliAccess(options: WorkbenchCliAccessOptions) {
       assertReady()
     }
     if (!await question('同时接入外部 CLI？',
-      '将 ' + tool + ' 切换至' + account + '，后续调用会扣除此账号的余额。' + scope +
+      '将 ' + tool + ' 切换至' + account + '，后续调用的费用算在这个账号上。' + scope +
       '先在本机备份原配置和登录凭据，再写入当前账号的模型、密钥和线路。' +
       (previous ? '另存原 DeepSeek 模型配置，原密钥随本机恢复备份保留，不导入其他工具。' : ''),
       '确认接入')) return { status: 'cancelled' }

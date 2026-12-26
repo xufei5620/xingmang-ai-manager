@@ -124,7 +124,7 @@ export function AgentDialog(props: AgentDialogProps) {
     switch (status.kind) {
       case 'checking': return null
       case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
-      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button></>
+      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <Button onClick={() => props.onLaunch(tool.id)}>打开</Button>}<Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button></>
       case 'not-installed': return <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />安装</Button></>
       case 'installed': return (
         <>
