@@ -48,9 +48,13 @@ export function toAgentStatus(status: AgentToolStatus): AgentStatus {
 }
 
 function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[] {
-  return tool.sources.map((id) => (id === 'account'
-    ? { id, label: accountLabel, detail: '使用账号余额或订阅' }
-    : { id, label: '官方账号', detail: agentLooks[tool.id].official ?? '在工具中登录' }))
+  return tool.sources.map((id) => {
+    switch (id) {
+      case 'account': return { id, label: accountLabel, detail: '使用账号余额或订阅' }
+      case 'official': return { id, label: '官方账号', detail: agentLooks[tool.id].official ?? '在工具中登录' }
+      case 'customer-own-credential': return { id: 'own-key', label: '自有 API Key', detail: '使用指定的密钥' }
+    }
+  })
 }
 
 export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>): AgentTool[] {
@@ -63,7 +67,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       ...look,
       status: toAgentStatus(tool.status),
       sources: toSources(tool, snapshot.accountLabel),
-      sourceId: tool.source ?? undefined,
+      sourceId: tool.source === 'customer-own-credential' ? 'own-key' : tool.source ?? undefined,
       needsRestart: tool.needsRestart,
       models: listed.map((id) => ({ id, label: id })),
       modelId: tool.modelId ?? undefined,

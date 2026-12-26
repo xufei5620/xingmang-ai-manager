@@ -12,14 +12,16 @@ describe('agents page view', () => {
     const [base] = blankSnapshot('checking').tools.filter(({ id }) => id === 'codex')
     const [tool] = toAgentTools({
       accountLabel: '星芒账号',
-      tools: [{ ...base, status: { kind: 'installed', version: '1.2.0', updateVersion: null }, sources: ['account', 'official'], source: 'account', modelId: 'model-b' }],
+      tools: [{ ...base, status: { kind: 'installed', version: '1.2.0', updateVersion: null }, sources: ['account', 'official', 'customer-own-credential'], source: 'account', modelId: 'model-b' }],
     }, { codex: ['model-a'] })
     expect(tool.sources).toEqual([
       { id: 'account', label: '星芒账号', detail: '使用账号余额或订阅' },
       { id: 'official', label: '官方账号', detail: 'ChatGPT 账号' },
+      { id: 'own-key', label: '自有 API Key', detail: '使用指定的密钥' },
     ])
     expect(tool.models?.map(({ id }) => id)).toEqual(['model-b', 'model-a'])
     expect(tool.status).toEqual({ kind: 'installed', version: '1.2.0', updateVersion: undefined })
+    expect(toAgentTools({ accountLabel: '星芒账号', tools: [{ ...base, source: 'customer-own-credential' }] }, {})[0].sourceId).toBe('own-key')
   })
 
   it('tells an update or an uninstall apart from an install', () => {

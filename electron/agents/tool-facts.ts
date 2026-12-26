@@ -30,14 +30,16 @@ export interface AgentToolDefinition {
 }
 
 const bothSources = ['account', 'official'] as const
+/** 能填自己密钥的是配置归星芒写的那几家命令行工具；Codex 两端共用一份。 */
+const withOwnKey = ['account', 'official', 'customer-own-credential'] as const
 
 export const agentTools: Readonly<Record<AgentToolId, AgentToolDefinition>> = {
   deepseek: { name: 'DeepSeek Harness', target: { kind: 'deepseek' }, sources: ['account'] },
-  codex: { name: 'Codex', target: { kind: 'cli', provider: 'codex' }, sources: bothSources },
-  claude: { name: 'Claude Code', target: { kind: 'cli', provider: 'claude' }, sources: bothSources },
-  grok: { name: 'Grok', target: { kind: 'cli', provider: 'grok' }, sources: bothSources },
+  codex: { name: 'Codex', target: { kind: 'cli', provider: 'codex' }, sources: withOwnKey },
+  claude: { name: 'Claude Code', target: { kind: 'cli', provider: 'claude' }, sources: withOwnKey },
+  grok: { name: 'Grok', target: { kind: 'cli', provider: 'grok' }, sources: withOwnKey },
   antigravity: { name: 'Antigravity', target: { kind: 'antigravity', target: 'cli' }, sources: bothSources },
-  'codex-desktop': { name: 'Codex 桌面端', target: { kind: 'codex-desktop' }, sources: bothSources },
+  'codex-desktop': { name: 'Codex 桌面端', target: { kind: 'codex-desktop' }, sources: withOwnKey },
   'claude-desktop': { name: 'Claude Desktop', target: { kind: 'external', tool: 'claudeDesktop' }, sources: bothSources },
   workbuddy: { name: 'WorkBuddy', target: { kind: 'external', tool: 'workbuddy' }, sources: ['account'] },
   'antigravity-desktop': { name: 'Antigravity 桌面端', target: { kind: 'antigravity', target: 'desktop' }, sources: bothSources },
@@ -146,6 +148,7 @@ function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): Agen
   if (!config || facts.config?.ownershipPending) return null
   if (facts.officialProviders.includes(provider) || (provider === 'codex' && config.codexAuthMode === 'chatgpt')) return 'official'
   if (!config.hasApiKey || !config.matchesRelay) return null
+  if (config.configurationOwnership === 'manual') return 'customer-own-credential'
   return config.configurationOwnership === 'account' || config.configurationAccountMatched === true ? 'account' : null
 }
 

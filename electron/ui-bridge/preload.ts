@@ -129,7 +129,7 @@ const uiDomainMethods = {
   ],
 
   // AI 智能体（agents）
-  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'listModels', 'setModel', 'openLocation'],
+  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation'],
 
   // 应用中心（appCenter）
 

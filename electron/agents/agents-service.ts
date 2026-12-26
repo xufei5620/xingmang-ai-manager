@@ -5,11 +5,15 @@ import type { AccountSourceSwitchResult } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
-import { isNonInteractiveCliModel } from '../cli-model-defaults'
+import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
 import { isInstallCancelledError, type InstallCancellationOutcome } from '../install-cancellation'
 import type { AccountKeyOptions, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
+import { classifyNetworkFailure } from '../network-failure'
+import { isMaskedApiKey, maskedApiKeyMessage, normalizePastedApiKey, pastedApiKeyFormatMessage } from '../pasted-api-key'
+import { redactSecretPatterns } from '../redaction-patterns'
+import { isKeyGroupRejectionMessage, modelProbeFailurePrefix, relayQuotaFailureInMessage, type RelayQuotaFailure } from '../relay-quota-failure'
 import type { RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
@@ -108,6 +112,25 @@ function modelsFor(provider: ActiveProviderId, models: readonly string[]): strin
   if (provider === 'claude') return usable.filter((model) => /claude/i.test(model))
   if (provider === 'grok') return usable.filter((model) => /grok/i.test(model))
   return usable.filter((model) => !/claude|grok|gemini/i.test(model))
+}
+
+/** 余额不足、额度用完、真的失效，客户要做的事不一样。额度用到 0 时服务端回的话跟失效一字不差，所以最后一句也提到它。 */
+const ownKeyRefusals: Readonly<Record<RelayQuotaFailure, string>> = {
+  balance: '该 API Key 所属账号余额不足，请充值后重试。',
+  keyLimit: '该 API Key 的额度已用完，请调高额度或更换。',
+  keyInvalid: 'API Key 无效、已停用或额度已用完，请核对后重新填写。',
+}
+
+/** 服务器的回话可能带着密钥，或者一段打码的；凡是带着的整句不要。 */
+export function describeOwnKeyFailure(error: unknown, apiKey: string): string {
+  const fallback = 'API Key 未能保存，仍使用原来的设置。'
+  const text = error instanceof Error ? error.message : ''
+  if (isKeyGroupRejectionMessage(text)) return '该 API Key 所在的分组不可用，请更换后重试。'
+  const refusal = relayQuotaFailureInMessage(text)
+  if (refusal) return ownKeyRefusals[refusal]
+  if (classifyNetworkFailure(error)) return '网络连接失败，API Key 未保存，请稍后重试。'
+  if (text.includes(apiKey) || redactSecretPatterns(text) !== text || text.startsWith(modelProbeFailurePrefix)) return fallback
+  return customerSentence(error, fallback)
 }
 
 export function createAgentsService(deps: AgentsServiceDependencies): AgentsService {
@@ -427,6 +450,33 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return accepted
   }
 
+  /**
+   * 走配置窗口那条现成的保存：核对密钥、先备份再写、写坏了退回，并记成客户自己填的，以后自动写密钥时不动它。
+   * 明文只交给那两条，失败的原因也不原样记日志：服务器的回话里可能带着它。
+   */
+  async function saveOwnKey(id: AgentToolId, provider: ActiveProviderId, apiKey: string): Promise<UiResult<AgentsAccepted, AgentsErrorCode>> {
+    const account = deps.captureAccount()
+    if (!account) return refused('CREDENTIAL_NOT_SAVED', '请先登录账号。')
+    changing.add(provider)
+    try {
+      const listed = modelsFor(provider, await deps.operations.run('models:list', [apiKey], silent) as string[])
+      const model = resolveDefaultCliModel(provider, listed, facts.config?.providers[provider]?.model)
+      if (!model) return refused('CREDENTIAL_NOT_SAVED', `该 API Key 没有适用于 ${agentTools[id].name} 的模型。`)
+      // 核对时账号换了，这把是给上一个账号那边填的，不能写到新账号名下。
+      if (!account.isCurrent()) return refused('CREDENTIAL_NOT_SAVED', '账号已更换，请重新填写。')
+      await deps.operations.run('config:save', [{ provider, apiKey, model, mode: 'merge' }], silent)
+      await markRunning(provider)
+      return accepted
+    } catch (error) {
+      deps.runtimeLog.log('warn', 'config', 'agents.own-key-failed', '客户自己填的密钥没有保存', { tool: id, network: classifyNetworkFailure(error) ?? 'none' })
+      return refused('CREDENTIAL_NOT_SAVED', describeOwnKeyFailure(error, apiKey), true)
+    } finally {
+      changing.delete(provider)
+      await refresh(partsFor(id))
+      publish()
+    }
+  }
+
   /** 重新检测时顺带补：装着、却还没接好账号的。 */
   async function retryMissingKeys(): Promise<void> {
     const setup = deps.system.toolSetup
@@ -634,6 +684,17 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       if (currentSource(toolId, facts) === source) return accepted
       return change(toolId, '账号未能切换，仍使用原来的账号。', () => changeSource(toolId, source))
+    },
+    async saveOwnKey({ toolId, ownApiKey }) {
+      const provider = configProvider(toolId)
+      if (!provider || !agentTools[toolId].sources.includes('customer-own-credential')) return refused('NOT_SUPPORTED', '该工具不支持自有 API Key。')
+      if (isBusy(toolId) || changing.has(provider)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
+      if (detectedStatus(toolId, facts).kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
+      // 空的不能往下传：保存那边把空当成“沿用已保存的那把”。
+      const key = normalizePastedApiKey(ownApiKey)
+      if (!key) return refused('CREDENTIAL_NOT_SAVED', pastedApiKeyFormatMessage)
+      if (isMaskedApiKey(key)) return refused('CREDENTIAL_NOT_SAVED', maskedApiKeyMessage)
+      return saveOwnKey(toolId, provider, key)
     },
     async listModels({ toolId }) {
       const provider = configProvider(toolId)
