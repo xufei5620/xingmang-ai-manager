@@ -1,0 +1,192 @@
+import type { SafeStorageLike } from '../account-session-store'
+import type { RealmAccountOwner } from '../realm-account'
+import { createAccountFile } from './account-file'
+import { isAutomationSchedule, isLocalSlot, type AutomationSchedule, type LocalSlot } from './schedule'
+import {
+  AUTOMATION_LIMITS,
+  type AutomationFailureReason, type AutomationFolder, type AutomationPauseReason, type AutomationPendingChange, type AutomationRunStatus,
+  type AutomationRunView, type AutomationSkipReason,
+} from '../ui-bridge/core/automation-contract'
+
+export interface StoredTask {
+  readonly taskId: string
+  readonly revision: number
+  readonly templateId: string | null
+  readonly title: string
+  readonly content: string
+  readonly schedule: AutomationSchedule
+  readonly enabled: boolean
+  readonly providerId: string
+  readonly folder: AutomationFolder | null
+  readonly notifyOnCompletion: boolean
+  /** 只跑比它晚的时间点，见 scheduler.ts。 */
+  readonly after: LocalSlot
+  /** 电脑时间调错过才有，见 schedule.ts 的 correctMark。 */
+  readonly before?: LocalSlot
+  /** 连着没做成几次，做成一次或客户点了继续就清零。 */
+  readonly failures: number
+}
+
+export type StoredRunStatus = AutomationRunStatus
+  /** 编号已写盘，正在交给对话服务。这时断电，重新打开后是「结果未确认」。 */
+  | 'sending'
+
+export interface StoredRun {
+  readonly runId: string
+  readonly taskId: string | null
+  readonly title: string
+  /** 开始那一刻的内容。任务后来改了，重试的仍是当时那一份。 */
+  readonly content: string
+  readonly providerId: string
+  readonly folderId: string | null
+  readonly folderName: string | null
+  readonly notifyOnCompletion: boolean
+  readonly trigger: AutomationRunView['trigger']
+  readonly status: StoredRunStatus
+  readonly failureReason: AutomationFailureReason | null
+  readonly pauseReason: AutomationPauseReason | null
+  readonly skipReason: AutomationSkipReason | null
+  readonly summary: string
+  readonly scheduledFor: string | null
+  readonly startedAt: string
+  readonly endedAt: string | null
+  readonly conversationId: string | null
+  /** 每次发送用的编号，按先后。编号先写盘再发，用过的不再发第二次。 */
+  readonly requestIds: readonly string[]
+  /** 真的交出去过几次。确定没发出去的不算。 */
+  readonly sentCount: number
+  readonly hasProgress: boolean
+  readonly pendingRequestId: string | null
+  /** 这两项说的是 pendingRequestId 那一项，它没了就不算数。 */
+  readonly pendingChange?: AutomationPendingChange | null
+  readonly declineOnly?: boolean
+  readonly canRemember: boolean
+  /** 问过保密的问题。AI 可能把答案又说一遍，所以回答不留摘要。 */
+  readonly askedSecret?: boolean
+  readonly costLabel: string | null
+}
+
+export interface AutomationState {
+  readonly tasks: readonly StoredTask[]
+  /** 最近的在前。 */
+  readonly runs: readonly StoredRun[]
+}
+
+export interface LoadedAutomationState extends AutomationState {
+  /** 原来那份坏了，这是再上一次保存的。 */
+  readonly restored?: boolean
+}
+
+export interface AutomationStore {
+  read(owner: RealmAccountOwner): Promise<LoadedAutomationState>
+  write(owner: RealmAccountOwner, state: AutomationState): Promise<void>
+  /** 保存成功以后叫：把留着的上一份也换成现在这份。 */
+  refreshPrevious(owner: RealmAccountOwner): Promise<void>
+}
+
+// 50 个任务、300 条记录各带一份最长的内容，加密再转成 base64，仍有余量。
+const maxBytes = 12 * 1024 * 1024
+const keepRunsMs = 90 * 24 * 3_600_000
+
+const runStatuses: ReadonlySet<string> = new Set<StoredRunStatus>([
+  'queued', 'sending', 'running', 'awaiting-answer', 'awaiting-confirmation', 'completed', 'stopped', 'failed',
+  'paused', 'unconfirmed', 'skipped',
+])
+const failureReasons: ReadonlySet<string> = new Set<AutomationFailureReason>([
+  'network', 'insufficient-balance', 'ai-unavailable', 'ai-busy', 'tool-exited', 'folder-unavailable',
+  'app-restarted', 'account-switched', 'other',
+])
+const changeActions: ReadonlySet<string> = new Set<AutomationPendingChange['action']>(['create', 'modify', 'delete', 'move', 'several'])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isText(value: unknown, max = 1_000): value is string {
+  return typeof value === 'string' && value.length <= max
+}
+
+function isNullable<T>(value: unknown, check: (value: unknown) => value is T): value is T | null {
+  return value === null || check(value)
+}
+
+function isShortText(value: unknown): value is string {
+  return isText(value)
+}
+
+function isIsoDate(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 40 && !Number.isNaN(Date.parse(value))
+}
+
+export function isStoredTask(value: unknown): value is StoredTask {
+  return isRecord(value) && isText(value.taskId, 64) && Number.isSafeInteger(value.revision)
+    && isNullable(value.templateId, isShortText) && isText(value.title) && isText(value.content, 100_000)
+    && isAutomationSchedule(value.schedule) && typeof value.enabled === 'boolean' && isText(value.providerId)
+    && (value.folder === null || (isRecord(value.folder) && isText(value.folder.folderId) && isText(value.folder.displayName)))
+    && typeof value.notifyOnCompletion === 'boolean' && isLocalSlot(value.after)
+    && (value.before === undefined || isLocalSlot(value.before)) && Number.isSafeInteger(value.failures)
+}
+
+function isPendingChange(value: unknown): value is AutomationPendingChange {
+  return isRecord(value) && isText(value.fileName) && Number.isSafeInteger(value.fileCount)
+    && typeof value.action === 'string' && changeActions.has(value.action)
+}
+
+export function isStoredRun(value: unknown): value is StoredRun {
+  return isRecord(value) && isText(value.runId, 64) && isNullable(value.taskId, isShortText) && isText(value.title)
+    && isText(value.content, 100_000) && isText(value.providerId) && isNullable(value.folderId, isShortText)
+    && isNullable(value.folderName, isShortText) && typeof value.notifyOnCompletion === 'boolean'
+    && (value.trigger === 'schedule' || value.trigger === 'catch-up' || value.trigger === 'trial')
+    && typeof value.status === 'string' && runStatuses.has(value.status)
+    && (value.failureReason === null || (typeof value.failureReason === 'string' && failureReasons.has(value.failureReason)))
+    && (value.pauseReason === null || value.pauseReason === 'ran-too-long' || value.pauseReason === 'failed-repeatedly')
+    && (value.skipReason === null || value.skipReason === 'still-running' || value.skipReason === 'awaiting-customer' || value.skipReason === 'paused')
+    && isText(value.summary) && isNullable(value.scheduledFor, isIsoDate) && isIsoDate(value.startedAt)
+    && isNullable(value.endedAt, isIsoDate) && isNullable(value.conversationId, isShortText)
+    && Array.isArray(value.requestIds) && value.requestIds.every((id) => isText(id, 200))
+    && Number.isSafeInteger(value.sentCount)
+    && typeof value.hasProgress === 'boolean' && isNullable(value.pendingRequestId, isShortText)
+    && (value.pendingChange === undefined || isNullable(value.pendingChange, isPendingChange))
+    && (value.declineOnly === undefined || typeof value.declineOnly === 'boolean')
+    && typeof value.canRemember === 'boolean' && (value.askedSecret === undefined || typeof value.askedSecret === 'boolean')
+    && isNullable(value.costLabel, isShortText)
+}
+
+/** 还要客户处理的一直留着；结果没确认的不因为数量满了被挤掉，满 90 天才清。 */
+function mustKeep(run: StoredRun, oldest: number): boolean {
+  if (run.status === 'unconfirmed') return Date.parse(run.startedAt) >= oldest
+  return run.status !== 'completed' && run.status !== 'stopped' && run.status !== 'failed' && run.status !== 'skipped'
+}
+
+export function pruneRuns(runs: readonly StoredRun[], now: Date): readonly StoredRun[] {
+  const oldest = now.getTime() - keepRunsMs
+  let room = AUTOMATION_LIMITS.runs - runs.filter((run) => mustKeep(run, oldest)).length
+  return runs.filter((run) => mustKeep(run, oldest) || (Date.parse(run.startedAt) >= oldest && room-- > 0))
+}
+
+/**
+ * 任务内容里会有客户的店铺、家人、文件名，整份用系统安全存储加密。读不懂的、更新版本写的
+ * 只报错，不当作空的，不然下一次保存就把客户的任务全冲掉了。
+ */
+export function createAutomationStore({ userDataPath, storage }: {
+  readonly userDataPath: string
+  readonly storage: SafeStorageLike
+}): AutomationStore {
+  const file = createAccountFile({
+    userDataPath, storage, name: 'state.dat', maxBytes, label: '自动任务',
+    unavailableMessage: '系统安全存储不可用，无法使用自动任务。',
+    readFailedMessage: '自动任务读取失败，原有内容未修改。',
+    writeFailedMessage: '自动任务保存失败，请检查磁盘空间后重试。',
+  })
+  return {
+    async read(owner) {
+      const loaded = await file.read(owner, ({ tasks, runs }) => (
+        Array.isArray(tasks) && tasks.every(isStoredTask) && Array.isArray(runs) && runs.every(isStoredRun) ? { tasks, runs } : null
+      ))
+      if (!loaded) return { tasks: [], runs: [] }
+      return loaded.restored ? { ...loaded.value, restored: true } : loaded.value
+    },
+    write: (owner, { tasks, runs }) => file.write(owner, { tasks, runs }),
+    refreshPrevious: (owner) => file.refreshPrevious(owner),
+  }
+}

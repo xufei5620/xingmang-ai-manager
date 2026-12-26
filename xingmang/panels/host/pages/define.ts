@@ -21,6 +21,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   navigate(id: SidebarPageId): void
   /** 把一段话放进首页输入框并回到首页，由客户自己看过再发。写了一半的话还在，接在后面。 */
   fillComposer(text: string): void
+  /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
+  openConversation?(conversationId: string): void
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {

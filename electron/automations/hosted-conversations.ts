@@ -1,0 +1,220 @@
+import path from 'node:path'
+import type {
+  HostedChatError, HostedChatEvent, HostedChatFileChange, HostedChatPort, HostedChatProviderId,
+} from '../native-chat/internal/types'
+import type { AutomationFailureReason, AutomationPendingChange } from '../ui-bridge/core/automation-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import {
+  ownerOfLease, type AutomationConversationEvent, type AutomationConversationPort,
+} from './conversation-port'
+import type { FolderBook } from './folder-book'
+
+// 没人看着，写文件和会改东西的命令一律先停下等客户。只读的命令，Codex 在 Windows 上也要问，别的系统上直接运行。
+const permission = 'ask-every-write'
+const defaultFolderName = '默认文件夹'
+
+function isHostedProvider(id: string): id is HostedChatProviderId {
+  return id === 'dsh' || id === 'codex' || id === 'claude'
+}
+
+function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
+  switch (code) {
+    case 'ACCOUNT_SWITCHED':
+    case 'UNAUTHENTICATED':
+      return 'account-switched'
+    case 'INSUFFICIENT_BALANCE':
+      return 'insufficient-balance'
+    case 'NETWORK_ERROR':
+      return 'network'
+    case 'TOOL_NOT_INSTALLED':
+    case 'TOOL_NOT_CONFIGURED':
+    case 'PROVIDER_UNAVAILABLE':
+    case 'MODEL_UNAVAILABLE':
+    case 'PERMISSION_MODE_UNSUPPORTED':
+      return 'ai-unavailable'
+    case 'TURN_ALREADY_RUNNING':
+      return 'ai-busy'
+    case 'TOOL_EXITED':
+      return 'tool-exited'
+    case 'APP_RESTARTED':
+      return 'app-restarted'
+    default:
+      return 'other'
+  }
+}
+
+/** 已经不是这次登录了：对话服务换账号时把它的都停了，没有还在跑的。 */
+function isGone({ code }: HostedChatError): boolean {
+  return code === 'ACCOUNT_SWITCHED' || code === 'UNAUTHENTICATED' || code === 'CONVERSATION_NOT_FOUND'
+}
+
+function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): AutomationConversationEvent {
+  const end = { conversationId: event.conversationId, hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
+  switch (event.reason) {
+    case 'network-disconnected':
+      return { ...end, type: 'failed', reason: 'network' }
+    case 'insufficient-balance':
+      return { ...end, type: 'failed', reason: 'insufficient-balance' }
+    case 'tool-exited':
+      return { ...end, type: 'failed', reason: 'tool-exited' }
+    case 'app-restarted':
+      return { ...end, type: 'failed', reason: 'app-restarted' }
+    case 'context-full':
+      return { ...end, type: 'failed', reason: 'other' }
+    default:
+      return { ...end, type: 'stopped' }
+  }
+}
+
+function describeChanges(changes: readonly HostedChatFileChange[]): AutomationPendingChange | null {
+  const [first] = changes
+  if (!first) return null
+  return {
+    action: changes.every(({ change }) => change === first.change) ? first.change : 'several',
+    // 完整路径不出主进程。
+    fileName: path.basename(first.absolutePath),
+    fileCount: changes.length,
+  }
+}
+
+/** 删除、移动只能拒绝，对话服务不收「允许」；内容看不全的也一样。 */
+function toWaitingEvent(
+  { conversationId, request, fileChanges }: Extract<HostedChatEvent, { type: 'approval-opened' }>,
+): AutomationConversationEvent {
+  const changes = fileChanges ?? []
+  const refused = changes.filter(({ change }) => change === 'delete' || change === 'move')
+  return {
+    conversationId, type: 'waiting', kind: 'confirmation', requestId: request.requestId, canRemember: false,
+    change: describeChanges(refused.length > 0 ? refused : changes),
+    declineOnly: refused.length > 0 || !request.approval.complete,
+  }
+}
+
+export function toConversationEvent(event: HostedChatEvent): AutomationConversationEvent | null {
+  if (event.type === 'account-reset') return null
+  const { conversationId } = event
+  switch (event.type) {
+    case 'turn-started':
+      return { conversationId, type: 'turn-started', clientRequestId: event.clientRequestId }
+    case 'text':
+    case 'reasoning':
+    case 'step':
+      return { conversationId, type: 'progress' }
+    case 'approval-opened':
+      return toWaitingEvent(event)
+    case 'question-opened':
+      return {
+        conversationId, type: 'waiting', kind: 'answer', requestId: event.request.requestId,
+        canRemember: !event.request.questions.some(({ secretInput }) => secretInput),
+      }
+    case 'request-closed':
+      return { conversationId, type: 'resolved' }
+    case 'completed':
+      return { conversationId, type: 'completed', text: event.answer, stillOpen: !event.toolClosed }
+    case 'stopped':
+      return toStopEvent(event)
+    case 'failed':
+      return { conversationId, type: 'failed', reason: toFailureReason(event.error), hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
+  }
+}
+
+/** 自动任务的那几个动作，落到对话服务的内部入口上。入口每次用时现取：还没建好时什么都不做，也不会发出去。 */
+export function createHostedConversations(
+  readChats: () => HostedChatPort | null, folders: Pick<FolderBook, 'pathOf'>,
+): AutomationConversationPort {
+  /** 这次打开、这次登录里已经接上的对话。别的要先接回来才能发。 */
+  const connected = new Map<string, number>()
+  const listeners = new Set<(event: AutomationConversationEvent) => void>()
+  let source: { readonly chats: HostedChatPort; readonly unsubscribe: () => void } | null = null
+
+  function relay(event: HostedChatEvent): void {
+    const mapped = toConversationEvent(event)
+    if (mapped) for (const listener of [...listeners]) listener(mapped)
+  }
+
+  /** 发之前一定先听着，不然做完了也不知道。 */
+  function connect(): HostedChatPort | null {
+    const chats = readChats()
+    if (chats && listeners.size > 0 && chats !== source?.chats) {
+      source?.unsubscribe()
+      connected.clear()
+      source = { chats, unsubscribe: chats.subscribe(relay) }
+    }
+    return chats
+  }
+
+  async function locate(lease: UiAccountLease, folderId: string | null): Promise<{ readonly projectPath: string | null } | null> {
+    if (folderId === null) return { projectPath: null }
+    const projectPath = await folders.pathOf(ownerOfLease(lease), folderId)
+    return projectPath === null ? null : { projectPath }
+  }
+
+  function toOpenFailure(error: HostedChatError, folderId: string | null): AutomationFailureReason {
+    // 除了文件夹，别的都是主进程自己填的：说参数不对，就是文件夹被删、被移走了。
+    return folderId !== null && error.code === 'INVALID_INPUT' ? 'folder-unavailable' : toFailureReason(error)
+  }
+
+  return {
+    async listAiOptions(lease) {
+      const result = await connect()?.listProviders({ lease })
+      if (!result?.ok) return []
+      return result.data.providers.filter(({ id }) => isHostedProvider(id)).map(({ id, displayName, availability, unavailableReason }) => ({
+        providerId: id,
+        displayName,
+        available: availability === 'ready',
+        unavailableReason: availability === 'ready' ? null : unavailableReason ?? null,
+      }))
+    },
+    async open({ lease, title, providerId, folderId }) {
+      const chats = connect()
+      if (!chats || !isHostedProvider(providerId)) return { ok: false, reason: 'ai-unavailable' }
+      const located = await locate(lease, folderId)
+      if (!located) return { ok: false, reason: 'folder-unavailable' }
+      const { projectPath } = located
+      const result = await chats.open({ lease, title, providerId, projectPath, permission })
+      if (!result.ok) return { ok: false, reason: toOpenFailure(result.error, folderId) }
+      const { conversationId } = result.data
+      connected.set(conversationId, lease.sessionRevision)
+      return { ok: true, conversationId, folderName: projectPath === null ? defaultFolderName : path.basename(projectPath) }
+    },
+    async send({ lease, conversationId, folderId, clientRequestId, text }) {
+      const chats = connect()
+      if (!chats) return { outcome: 'not-sent', reason: 'ai-unavailable' }
+      if (connected.get(conversationId) !== lease.sessionRevision) {
+        const located = await locate(lease, folderId)
+        if (!located) return { outcome: 'not-sent', reason: 'folder-unavailable' }
+        const resumed = await chats.resume({ lease, conversationId, projectPath: located.projectPath })
+        if (!resumed.ok) return { outcome: 'not-sent', reason: toOpenFailure(resumed.error, folderId) }
+        connected.set(conversationId, lease.sessionRevision)
+      }
+      const sent = await chats.send({ lease, conversationId, clientRequestId, text, permission })
+      if (sent.outcome === 'not-sent') return { outcome: 'not-sent', reason: toFailureReason(sent.error) }
+      return { outcome: sent.outcome }
+    },
+    async stop({ lease, conversationId }) {
+      const result = await connect()?.stop({ lease, conversationId })
+      if (result && (result.ok ? result.data.toolClosed : isGone(result.error))) return
+      // 没法证明已经停下，任务那边记「结果未确认」。
+      throw new Error('没有确认停下')
+    },
+    async readNewAnswer({ lease, conversationId }) {
+      const result = await connect()?.readLatestAnswer({ lease, conversationId })
+      // 编号是空的，是从工具自己的记录里读出来的旧回答。
+      return result?.ok && result.data.status === 'found' && result.data.turnId !== null ? result.data.text : null
+    },
+    async decline({ lease, conversationId, requestId }) {
+      const result = await connect()?.respondApproval({ lease, conversationId, requestId, decision: 'deny' })
+      return result?.ok === true
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      connect()
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size > 0) return
+        source?.unsubscribe()
+        source = null
+      }
+    },
+  }
+}
