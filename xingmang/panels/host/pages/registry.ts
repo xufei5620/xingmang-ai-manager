@@ -23,6 +23,7 @@ export { botsPage } from './BotsPage'
 export { agentsPage } from './AgentsPage'
 
 // 应用中心（appCenter）
+export { appCenterPage } from './AppCenterHostPage'
 
 // 第一次打开（firstRun）
 
@@ -57,5 +58,6 @@ export { skillsPage } from './SkillsPage'
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）
+export { helpPage } from './HelpHostPage'
 
 export {}

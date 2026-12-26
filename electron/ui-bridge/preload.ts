@@ -132,6 +132,10 @@ const uiDomainMethods = {
   agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation'],
 
   // 应用中心（appCenter）
+  appCenter: [
+    'listApps', 'setMyApps', 'getAppResumeSnapshot', 'getOverviewSnapshot',
+    'notifyViewVisibility', 'setOverlayState', 'acknowledgeAlert',
+  ],
 
   // 第一次打开（firstRun）
   firstRun: [
@@ -192,6 +196,11 @@ const uiDomainMethods = {
   updates: ['getState', 'check', 'download', 'install'],
 
   // 帮助和诊断（diagnostics）
+  diagnostics: [
+    'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
+    'listLogs', 'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport',
+    'getServiceStatus', 'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+  ],
 
   // 这台电脑上的提示（deviceNotices）
   deviceNotices: ['getNotices', 'restartComputer'],

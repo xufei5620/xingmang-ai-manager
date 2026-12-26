@@ -19,6 +19,7 @@ export { createBotsRuntime as bots } from './bots'
 export { createAgentsRuntime as agents } from './agents'
 
 // 应用中心（appCenter）
+export { createAppCenterRuntime as appCenter } from './app-center'
 
 // 第一次打开（firstRun）
 export { createRegisteredFirstRunRuntime as firstRun } from './first-run'
@@ -69,7 +70,7 @@ export { createDeviceDataRuntime as deviceData } from './device-data'
 export { createUpdatesRuntime as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
+export { createDiagnosticsRuntime as diagnostics } from './diagnostics'
 
 // 这台电脑上的提示（deviceNotices）
 export { createDeviceNoticesRuntime as deviceNotices } from './device-notices'
-

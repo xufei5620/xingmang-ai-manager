@@ -20,6 +20,7 @@ export { botsDomain as bots } from './bots'
 export { agentsDomain as agents } from './agents'
 
 // 应用中心（appCenter）
+export { appCenterDomain as appCenter } from './app-center'
 
 // 第一次打开（firstRun）
 export { firstRunDomain as firstRun } from './first-run'
@@ -70,7 +71,7 @@ export { deviceDataDomain as deviceData } from './device-data'
 export { updatesDomain as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
+export { diagnosticsDomain as diagnostics } from './diagnostics'
 
 // 这台电脑上的提示（deviceNotices）
 export { deviceNoticesDomain as deviceNotices } from './device-notices'
-

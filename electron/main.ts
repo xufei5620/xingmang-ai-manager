@@ -241,6 +241,7 @@ import {
   v1WindowChrome,
   windowIconFileName,
 } from './window-presentation'
+import { createUiSupportHost } from './bootstrap/ui-support-host'
 import type { UiRequestedPage } from './ui-bridge/contract'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
 import { createChatFileHost } from './bootstrap/chat-files'
@@ -3573,6 +3574,14 @@ if (!hasSingleInstanceLock) {
         unattendedModel: () => null,
         windowsExecution: windowsCliExecution,
         remoteFeatures,
+        support: createUiSupportHost({
+          diagnostics,
+          packageSite,
+          codexContext,
+          runtimeLog,
+          readServiceStatus: async () => await serviceStatusMonitor?.refresh() ?? null,
+          mainWindow: () => managedMainWindow,
+        }),
       },
     })
     // 注册已绑定工具的账号钩子。只等真实的恢复请求，界面可提前显示的超时信号不能解锁配置写入。

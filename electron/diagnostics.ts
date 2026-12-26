@@ -283,6 +283,10 @@ export interface DiagnosticsDependencies {
     message: string,
     detail?: Record<string, unknown>,
   ) => void
+  /** 只跑这几项。缺省 = 全跑。 */
+  onlyCodes?: readonly string[]
+  /** 开始时报一次 0，之后每查完一项报一次。缺省 = 不报（旧行为）。 */
+  onProgress?: (progress: DiagnosticsProgress) => void
 }
 
 export interface DiagnosticRedactionOptions {
@@ -303,6 +307,15 @@ export interface DiagnosticsRunOptions {
    * 那次自动检查传；检查页手动检测不传，照旧全部重探。缺省 = 不复用（旧行为）。
    */
   reuseRecentScan?: boolean
+  /** 只跑这几项（修完一项马上重查它）。缺省 = 全跑（旧行为）。 */
+  onlyCodes?: readonly string[]
+}
+
+export interface DiagnosticsProgress {
+  completed: number
+  total: number
+  /** 刚查完的那一项。 */
+  title: string
 }
 
 // 定义随用它的上下文搬进了 diagnostics-context.ts（#1070 第 9 步），这里照旧导出。
@@ -497,10 +510,17 @@ export async function runDiagnostics(dependencies: DiagnosticsDependencies): Pro
     ...buildProxyChecks(context),
     ...buildProxySoftwareChecks(context),
     ...buildOverrideChecks(context),
-  ]
+  ].filter(({ code }) => !dependencies.onlyCodes || dependencies.onlyCodes.includes(code))
+  let completed = 0
+  dependencies.onProgress?.({ completed, total: checks.length, title: checks[0]?.title ?? '' })
 
   const items = reconcileProxySettingsWithDesktop(reconcileNodeRuntimeWithClis(reconcileCertificateTrustWithNetwork(
-    (await Promise.all(checks.map((check) => runIsolatedCheck(check, timeoutMs, sanitize))))
+    (await Promise.all(checks.map(async (check) => {
+      const item = await runIsolatedCheck(check, timeoutMs, sanitize)
+      completed += 1
+      dependencies.onProgress?.({ completed, total: checks.length, title: check.title })
+      return item
+    })))
       .filter((item): item is DiagnosticItem => item !== null),
   )))
   return {

@@ -1,11 +1,13 @@
 import type { BrowserWindow } from 'electron'
 import type { ExternalShellLauncher } from '../../system-shell'
 import type { AccountWorkGate } from '../../account-work-gate'
+import type { AppActivity, AppActivityReport } from '../../app-center/service'
 import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
 import type { CodexRemoteWindowsExecution } from '../codex-remote'
 import type { UiBillingClient } from '../ui-services'
 import type { AiChatMessage } from '../../ai-chat-protocol'
+import type { UiSupportHost } from '../ui-support-host'
 import type { CustomerNotification, DesktopNotificationResult } from '../../desktop-notifications'
 import type { IpcRegistrationOptions } from '../../ipc'
 import type { HostedChats } from '../../native-chat/internal/types'
@@ -112,6 +114,8 @@ export interface UiDomainHostParts {
   readonly windowsExecution: CodexRemoteWindowsExecution
   /** 服务状态文件里关掉的功能。`hostOptions` 里那份只有 `assertOn`，用这一份。 */
   readonly remoteFeatures: Pick<RemoteFeatureGate, 'isOff' | 'assertOn' | 'subscribe'>
+  /** 检测、日志、联系客服、诊断包用的本机那几样，跟账号无关。 */
+  readonly support: UiSupportHost
 }
 
 export interface UiDomainEnvironment extends UiDomainHostParts {
@@ -122,6 +126,10 @@ export interface UiDomainEnvironment extends UiDomainHostParts {
   /** 开机启动跟设置页是同一个开关。读不到、这台电脑设不了是 null。 */
   readLaunchAtLogin(): Promise<boolean | null>
   writeLaunchAtLogin(enabled: boolean): Promise<void>
+  /** 这次打开建好了哪几个领域。都建完以后再问，建的时候问到的不全。 */
+  connectedDomainIds(): readonly string[]
+  /** 各领域的 `appActivity` 合在一起，给应用中心用。 */
+  readAppActivity(): AppActivityReport
 }
 
 export interface UiDomainAccountChange {
@@ -155,6 +163,8 @@ export interface UiDomainRuntime<TService> {
   /** 缩到托盘久了，界面进程关掉了。主进程的活照常做。 */
   rendererReleased?(): void
   activeWork?(): readonly UiDomainActiveWork[]
+  /** 应用中心要显示的：在做的、等客户点头的、出了什么错。只报当前账号的，从内存里拿，马上就回。 */
+  appActivity?(): AppActivity
   /** 客户已经确定退出：把还没写完的写完，最多等 2 秒。 */
   prepareToQuit?(): void | Promise<void>
   dispose?(): void

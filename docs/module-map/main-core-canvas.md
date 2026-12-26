@@ -28,6 +28,9 @@
 - `ui-bridge/core/` — `xingmang/core` 契约的原样副本，由 `scripts/sync-ui-contracts.cjs` 抄，不要手改（`core.test.ts` 逐份核对）
 - `ui-bridge/domains/` — 1.0 其余领域：`define.ts`（`defineUiDomain`，漏方法、漏日志策略、漏入参核对都是编译错）、`registry.ts`（总表，每个领域一行，列入 CODEOWNERS）、`register.ts`（登记方法和事件，每次请求核对界面显示的是不是当前这次登录）、`types.ts`（从总表推出界面拿到的类型）。加领域照 `docs/1.0/17-add-a-domain.md`
 - `bootstrap/ui-domains/` — 各领域在主进程这一半：`types.ts`（公用环境 `UiDomainEnvironment` 和运行时要实现的几个口子）、`registry.ts`（接通了的才登记）、`host.ts`（建服务、换账号前最多等 10 秒、断网恢复、窗口释放、退出前还有几件在跑、收尾；一个领域出错不影响别的）
+- `bootstrap/ui-support-host.ts` — 帮助、检测、日志、诊断包要用的本机能力（跑检测、读日志、截图、剪贴板、确认框）合成一份，交给 `ui-domains` 的 `support`
+- `app-center/` — 1.0 应用中心：`choice-store.ts`（左侧栏放哪几个，每个账号一个文件）、`service.ts`（各应用在做的和等客户点头的一次取全、哪一页开着、弹窗时画布让位）
+- `diagnostic-bundle/` — 1.0 诊断包和给客户看的检测、日志文字：`bundle.ts`（只收列好的几项）、`redactor.ts`（去密钥、用户名、路径，写出前再整份查）、`zip.ts`、`check-presentation.ts`、`log-view.ts`
 - `bots/` — 1.0 的 Bot：`bots-service.ts`（对界面的接口）、`bot-session.ts`（一个账号的一套：排队、定时、停止、断电恢复）、`bot-store.ts`（加密存盘）、`tidy-*.ts`（文件整理和还原）、`custom-*.ts`（自己建）、`news-engine.ts` 和 `web-reader.ts`（只读客户加的网站）。这个文件夹里不许启动别的程序，用例盯着
 - `bootstrap/ui-domains/unattended.ts` — 没人看着的几个领域共用的模型入口和 60 秒计数器；`print-page-window.ts` 是打印用的隔离窗口，`start-at-login.ts` 只读“开机自动启动”开没开
 

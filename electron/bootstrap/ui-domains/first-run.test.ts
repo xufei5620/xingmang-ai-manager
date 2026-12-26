@@ -72,7 +72,7 @@ function createFixture() {
     accountSessionReady: Promise.resolve(), readAccountLease: () => world.lease,
     mainWindow: () => window as never, showMainWindow: vi.fn(), systemService: systemService as never,
     accountClient: {} as never, billing: {} as never, currentBusiness: (() => ({})) as never, notify: vi.fn(),
-    hostedChats: () => null, unattendedModel: () => null, windowsExecution: { mode: 'same-user' } as never,
+    hostedChats: () => null, support: {} as never, unattendedModel: () => null, windowsExecution: { mode: 'same-user' } as never,
     remoteFeatures: { isOff: () => false, assertOn: () => undefined, subscribe: () => () => undefined } as never,
     launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: true, previousVersion: '0.2.27' } as never }, nativeChat: null, whenChatReady: async () => undefined,
     hostOptions: {} as never, authorizeAccountRequest: vi.fn() as never, notifyCustomer: vi.fn(),

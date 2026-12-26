@@ -81,6 +81,7 @@ function createFixture(overrides: {
     unattendedModel: () => null,
     windowsExecution: { mode: 'same-user' },
     remoteFeatures: { isOff: () => false, assertOn: () => undefined, subscribe: () => () => undefined },
+    support: {} as never,
     urlPolicy: { rendererRoot: '/repo/dist-panels', devServerUrl: 'http://127.0.0.1:5173/' },
     ipcMain: { handle: (channel, handler) => { handlers.set(channel, handler) }, removeHandler: (channel) => { handlers.delete(channel) } },
     definitions: overrides.definitions ?? { example: exampleDomain },

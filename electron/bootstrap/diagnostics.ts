@@ -10,8 +10,8 @@ import { inspectProviderConfig } from '../config-files'
 import { buildConnectionProbe, runConnectionCheck } from '../connection-check'
 // 整套检查（diagnostics.ts 连同它拉进来的各项检查、DNS 查询、就地修复）只在跑检查、点「点这里就好」时才用到，
 // 到那时再 import()，开机不加载；这里只拿它们的类型。导出和脱敏另在 diagnostics-redaction.ts，照旧直接用。
-import type { DiagnosticFixKind } from '../diagnostic-fixes'
-import type { DiagnosticsDependencies, DiagnosticsRelayRoute, DiagnosticsReport, DiagnosticsRunOptions } from '../diagnostics'
+import type { DiagnosticFixKind, SetAsideMove } from '../diagnostic-fixes'
+import type { DiagnosticsDependencies, DiagnosticsProgress, DiagnosticsRelayRoute, DiagnosticsReport, DiagnosticsRunOptions } from '../diagnostics'
 import { createDiagnosticsExport, redactDiagnosticText } from '../diagnostics-redaction'
 import type { ExternalToolId } from '../external-tool-config'
 import { buildFeedbackEnvironmentLines, buildFeedbackRuntimeLines, pickFeedbackRuntimeSnapshot, resolveFeedbackRelayRoute, resolveFeedbackToolRoute, type FeedbackPrivacySwitches } from '../feedback-environment'
@@ -83,6 +83,11 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   // 跑出 latestDiagnostics 的那一轮从各家配置里读到的 Key：导出或写反馈报告时哪家配置读不了了，照样按它遮。
   // 只在主进程内存里，不进报告、不过 IPC（I3）。
   let latestDiagnosticsKeys: string[] = []
+  /** 换了人就加一：上一个人开始的那次检测，查完也不留下。 */
+  let reportOwner = 0
+  // 停掉重新检测时，前一次还在后面跑。它比后一次晚查完，也不能盖掉新的那份。
+  let startedRuns = 0
+  let latestRun = 0
   // 「星芒 AI 网络」一项要说清用的是哪条线路；「自动」走先走的那条没查通时它改查备用那条，并把失败报过来。
   // 各工具「连接设置」、电脑里另外设过的工具地址比的是工具线路（xm 三线路）；历史账号两套是同一套，不另给。
   function diagnosticsToolRoute(siteId: string | undefined): DiagnosticsDependencies['toolRoute'] {
@@ -151,7 +156,9 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
     return [...latestDiagnosticsKeys, ...values]
   }
   const diagnosticsService = {
-    run: async (options: DiagnosticsRunOptions = {}) => {
+    run: async (options: DiagnosticsRunOptions = {}, onProgress?: (progress: DiagnosticsProgress) => void) => {
+      const owner = reportOwner
+      const runNumber = startedRuns += 1
       const [{ diagnosticsScanReuseMs, runDiagnostics }, { lookupWithPublicDns, lookupWithSystemDns }] = await Promise.all([
         import('../diagnostics'),
         import('../diagnostics-dns-check'),
@@ -165,6 +172,8 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
       const runKeys: string[] = []
       const report = await runDiagnostics({
         recentScan,
+        ...(options.onlyCodes ? { onlyCodes: options.onlyCodes } : {}),
+        ...(onProgress ? { onProgress } : {}),
         ...rootedOptions.diagnostics,
         // 跟缺省的读法一样，只是把这一轮读到的 Key 记下来，跟报告一起留着（D12）。
         inspectProvider: (provider, roots) => {
@@ -211,19 +220,22 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
         // 「项目文件夹中的设置」看的是用户最近一次选的项目文件夹，每次检查现读。
         workspace: systemService.readStoredConfig().workspace,
       })
+      // 只重查了几项的不顶掉上一份完整的：反馈报告、导出要的是全的。
+      if (options.onlyCodes || owner !== reportOwner || runNumber < latestRun) return report
+      latestRun = runNumber
       latestDiagnostics = report
       latestDiagnosticsKeys = runKeys
       return report
     },
     // 检查页的一键处理。要删哪几项、挪哪个文件在点的那一刻按当前环境和当前站点重算，
     // 不信渲染层给的任何名字或路径（I5）。
-    fix: async (kind: DiagnosticFixKind) => {
+    fix: async (kind: DiagnosticFixKind, onMoved?: (move: SetAsideMove) => void) => {
       const [{ clearUserProviderOverrides, setAsideCodexDotenv, setAsideHomeProjectInstructions }, { clearableEnvironmentOverrides, environmentAccountBaseUrls }] = await Promise.all([
         import('../diagnostic-fixes'),
         import('../diagnostics'),
       ])
-      if (kind === 'set-aside-codex-dotenv') return setAsideCodexDotenv(codexContext.codexHome)
-      if (kind === 'set-aside-home-agents-md') return setAsideHomeProjectInstructions(codexContext.userHome)
+      if (kind === 'set-aside-codex-dotenv') return setAsideCodexDotenv(codexContext.codexHome, undefined, onMoved)
+      if (kind === 'set-aside-home-agents-md') return setAsideHomeProjectInstructions(codexContext.userHome, undefined, onMoved)
       const siteId = systemService.readStoredConfig().relaySiteId
       // 和检查页那一项同一套「指向当前账号」：「自动」走直连时指着默认线路的不删。星芒账号按工具线路认。
       const toolRoute = diagnosticsToolRoute(siteId)
@@ -346,5 +358,18 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
       })
     })
   }
-  return { diagnosticsService, attachFeedbackDescribers }
+  return {
+    diagnosticsService,
+    attachFeedbackDescribers,
+    /** 最近一次完整的检测，诊断包拿它，不为了导出重新检测。 */
+    latestReport: () => latestDiagnostics,
+    /** 1.0 换了人时叫：上一个人的检测、连接自检结果不留给下一个人的报告。记下的 Key 留着，遮的时候还要认。 */
+    forgetReport() {
+      reportOwner += 1
+      latestDiagnostics = null
+      latestConnectionChecks.clear()
+    },
+    /** 脱敏要认的真密钥，只在主进程里用（I3）。 */
+    redactionSecrets: () => sensitiveKeyValues('export'),
+  }
 }
