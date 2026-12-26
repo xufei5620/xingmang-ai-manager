@@ -8,6 +8,7 @@ import type {
   ChatPlanDecision,
   ChatProviderCatalogSnapshot,
   ChatProviderOption,
+  ChatQuestionPromptRequest,
   UiResult,
 } from '../../../core/index'
 import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
@@ -33,6 +34,8 @@ export interface OpenConversation {
   answeringRequestId?: string
   diffs: Readonly<Record<string, FileDiff>>
   questionLog: ReadonlyArray<QuestionLogEntry>
+  /** 已经收走、还没见到回答的那次提问。停下时主程序先收走提问再说停了，两条之间靠它记着。 */
+  closedQuestion?: ChatQuestionPromptRequest
   rechargedBalanceLabel?: string
 }
 
@@ -84,6 +87,19 @@ const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
   'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
   'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'MODEL_UNAVAILABLE', 'BACKEND_GUARD_BLOCKED',
 ])
+
+/** 跟着每条事件记提问的下场。`detail` 是改之前的那一份。 */
+function followQuestion(view: OpenConversation, detail: ChatConversationDetail, event: ChatDomainEvent): Pick<OpenConversation, 'questionLog' | 'closedQuestion'> {
+  const { questionLog, closedQuestion } = view
+  const pending = detail.pendingRequest
+  if (event.type === 'interactive-request-resolved' && event.conversationId === detail.conversationId) {
+    return { questionLog, closedQuestion: pending?.kind === 'question' && pending.requestId === event.requestId ? pending : closedQuestion }
+  }
+  if (event.type !== 'turn-stopped' && event.type !== 'turn-failed') return { questionLog, closedQuestion }
+  // 已经答过或跳过的，记下来的那一条不改成“没回答”。
+  const unanswered = closedQuestion && !questionLog.some(({ requestId }) => requestId === closedQuestion.requestId) ? closedQuestion : undefined
+  return { questionLog: logQuestionEvent(questionLog, pending || !unanswered ? detail : { ...detail, pendingRequest: unanswered }, event), closedQuestion: undefined }
+}
 
 /** 对话名先取客户说的第一行。看着像密钥的不拿来当名字。 */
 export function deriveTitle(text: string): string | undefined {
@@ -220,10 +236,19 @@ export function createChatSession(options: ChatSessionOptions) {
     })
   }
 
+  function dropFolder(folderId: string | null) {
+    if (folderId === null) return
+    store.setState((current) => ({
+      ...current,
+      folderId: current.folderId === folderId ? null : current.folderId,
+      folders: current.folders.filter(({ id }) => id !== folderId),
+    }))
+  }
+
   function applyEvents(id: string, events: ReadonlyArray<ChatDomainEvent>) {
     patch(id, (current) => events.reduce<OpenConversation>((view, event) => {
       if (!view.detail) return view
-      const next = { ...view, questionLog: logQuestionEvent(view.questionLog, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
+      const next = { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
       return event.type === 'turn-started' ? { ...next, outgoing: undefined, rechargedBalanceLabel: undefined } : next
     }, current))
   }
@@ -277,8 +302,10 @@ export function createChatSession(options: ChatSessionOptions) {
     const detail = replayEvents(result.data, load.events, now)
     patch(id, (current) => {
       const outgoing = settleOutgoing(current.outgoing, detail, id)
-      const questionLog = current.detail ? load.events.reduce((log, event) => logQuestionEvent(log, current.detail ?? detail, event), current.questionLog) : current.questionLog
-      return { ...current, status: 'ready', detail, outgoing, questionLog }
+      const questions = load.events.reduce<OpenConversation>((view, event) => view.detail
+        ? { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
+        : view, current)
+      return { ...current, status: 'ready', detail, outgoing, questionLog: questions.questionLog, closedQuestion: questions.closedQuestion }
     })
   }
 
@@ -504,6 +531,8 @@ export function createChatSession(options: ChatSessionOptions) {
       update({ creating: false })
       if (!result.ok) {
         notify(result.error.customerMessage)
+        // 主程序不认这个文件夹了，再点多少次都一样：收掉，客户照提示重新选。
+        if (result.error.code === 'INVALID_INPUT') dropFolder(folderId)
         return undefined
       }
       const detail = result.data
@@ -511,7 +540,9 @@ export function createChatSession(options: ChatSessionOptions) {
       noteSummary(detail)
       patch(detail.conversationId, (current) => ({ ...current, choice }))
       // 建对话的时候又接着打了字的，留着。
-      store.setState((current) => ({ ...current, homeText: current.homeText === homeText ? '' : current.homeText, folderId: null }))
+      store.setState((current) => ({ ...current, homeText: current.homeText === homeText ? '' : current.homeText }))
+      // 选一次文件夹只够开一段对话，留在菜单里下一次就建不成。
+      dropFolder(folderId)
       void submit(detail.conversationId, homeText, false)
       return detail.conversationId
     },
