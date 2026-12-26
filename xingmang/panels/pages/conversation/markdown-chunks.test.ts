@@ -36,6 +36,14 @@ describe('the part that is still being written', () => {
     expect(closeUnfinished('|')).toBe('')
   })
 
+  it('leaves pipes inside an open code block alone', () => {
+    const code = '```sh\ncat a.txt \\\n| sort'
+    expect(closeUnfinished(code)).toBe(code)
+    expect(closeUnfinished('```\n|')).toBe('```\n|')
+    expect(closeUnfinished('```\n| a | b |\n``')).toBe('```\n| a | b |')
+    expect(closeUnfinished('```\n| a |\n```\n| 客户')).toContain('| --- |')
+  })
+
   it('shows a table from its first cell on, at every point of being written', () => {
     const table = '| 客户 | 订单 |\n|:---|---:|\n| 木南花艺 | 38 |\n| 青山窑 | 31 |'
     for (let length = 1; length <= table.length; length += 1) {
