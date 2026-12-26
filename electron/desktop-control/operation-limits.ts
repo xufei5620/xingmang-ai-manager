@@ -34,7 +34,10 @@ export function evaluateOperationBudget(usage: OperationUsage): OperationBudget 
 }
 
 /** 回答来得对不对：是不是现在问的这一句、有没有点得太快、有没有过期。 */
-export function acceptsAnswer(asked: { readonly id: string, readonly shownAt: number }, answeredId: string, now: number): boolean {
+export function acceptsAnswer(
+  asked: { readonly id: string, readonly shownAt: number }, answeredId: string, now: number,
+  { settleMs, answerMs }: { readonly settleMs: number, readonly answerMs: number } = operationLimits,
+): boolean {
   const waited = now - asked.shownAt
-  return asked.id === answeredId && waited >= operationLimits.settleMs && waited < operationLimits.answerMs
+  return asked.id === answeredId && waited >= settleMs && waited < answerMs
 }

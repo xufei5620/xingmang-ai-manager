@@ -35,7 +35,6 @@ export type AgentOperation =
   | 'type_text'
   | 'hotkey'
   | 'scroll'
-  | 'end'
   | 'abort'
 
 /** 每样最多等多久。过了就当助手坏了，直接结束它，不等第二次。 */
@@ -50,7 +49,6 @@ export const agentTimeoutMs: Readonly<Record<AgentOperation, number>> = {
   type_text: 10_000,
   hotkey: 5_000,
   scroll: 5_000,
-  end: 1_000,
   // 06 第 3.4 节：100 毫秒内没停就强行结束，整个 300 毫秒以内。
   abort: 100,
 }
@@ -126,7 +124,6 @@ export type AgentCommand =
     readonly target: AgentTarget
     readonly params: { readonly at: AgentPlace | null, readonly direction: AgentScrollDirection, readonly amount: number }
   }
-  | { readonly op: 'end', readonly params: Record<string, never> }
   | { readonly op: 'abort', readonly params: Record<string, never> }
 
 export type AgentRequest = AgentCommand & { readonly seq: number, readonly id: string, readonly timeoutMs: number }
@@ -270,7 +267,7 @@ export type AgentPayload =
 export type AgentPayloadKind = AgentPayload['kind']
 
 /** 每样请求只该回这一种，回了别的当助手坏了。 */
-export const agentPayloadKinds: Readonly<Record<AgentOperation, AgentPayloadKind>> = {
+export const agentPayloadKinds = {
   hello: 'hello',
   list_windows: 'windows',
   begin: 'ack',
@@ -281,15 +278,19 @@ export const agentPayloadKinds: Readonly<Record<AgentOperation, AgentPayloadKind
   type_text: 'ack',
   hotkey: 'ack',
   scroll: 'ack',
-  end: 'ack',
   abort: 'ack',
-}
+} as const satisfies Readonly<Record<AgentOperation, AgentPayloadKind>>
+
+export type AgentPayloadOf<TOperation extends AgentOperation> = Extract<AgentPayload, { readonly kind: (typeof agentPayloadKinds)[TOperation] }>
 
 export type AgentMessage =
   | { readonly type: 'done', readonly seq: number, readonly id: string, readonly payload: AgentPayload }
   | { readonly type: 'failed', readonly seq: number, readonly id: string, readonly code: AgentFailureCode }
   | { readonly type: 'beat' }
-  /** 客户自己动了鼠标键盘。助手已经先停了，这一条只是告诉主进程。`escape` 是按了 Esc。 */
+  /**
+   * 客户自己动了鼠标键盘。助手已经先停了手上那一步，这一条只是告诉主进程；还在动就每 0.2 秒再报一次，
+   * 主进程靠它知道手停下来没有。`escape` 是按了 Esc。
+   */
   | { readonly type: 'customer_input', readonly escape: boolean }
 
 const idPattern = /^[A-Za-z0-9-]{1,64}$/

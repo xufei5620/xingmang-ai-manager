@@ -3,7 +3,7 @@ import { inventoryWindow, observation, ownProgram } from './fixtures.test-suppor
 import type { AgentObservation, AgentWindow } from './protocol'
 import { checkTarget, inspectOperableWindow, type TargetRules } from './target-check'
 
-const rules: TargetRules = { platform: 'win32', own: ownProgram }
+const rules: TargetRules = { platform: 'win32', own: ownProgram, browsers: false }
 
 function begin(window: AgentWindow = inventoryWindow()) {
   const found = inspectOperableWindow(window, rules)
@@ -72,6 +72,19 @@ describe('checkTarget', () => {
     expect(popup({ title: '请输入密码' })).toMatchObject({ code: 'blocked_title', blocked: 'sign-in' })
     expect(popup({ windowClass: 'wndclass_desked_gsk' })).toMatchObject({ code: 'blocked_app', group: 'terminal' })
     expect(popup({ processId: 9 })).toMatchObject({ code: 'target_covered' })
+  })
+
+  it('keeps browsers out, and once they are let in still needs a readable, harmless address', () => {
+    const chrome = inventoryWindow({ executablePath: 'D:\\Chrome\\chrome.exe', originalName: 'chrome.exe', productName: 'Google Chrome', description: 'Google Chrome', companyName: 'Google LLC', title: '订单' })
+    expect(inspectOperableWindow(chrome, rules)).toEqual({ blocked: 'system', group: 'browser' })
+    const open = { ...rules, browsers: true }
+    const found = inspectOperableWindow(chrome, open)
+    if (!found || !('target' in found)) throw new Error('expected an operable window')
+    const at = (webAddress: string | null) => checkTarget(found.target, observation({ window: chrome, webAddress }), { type: 'look' }, open)
+    expect(at('https://erp.example.com/orders')).toEqual({ ok: true })
+    expect(at(null)).toMatchObject({ code: 'blocked_title', blocked: 'system' })
+    expect(at('chrome://settings')).toMatchObject({ code: 'blocked_title', blocked: 'system' })
+    expect(at('https://erp.example.com/login')).toMatchObject({ code: 'blocked_title', blocked: 'sign-in' })
   })
 
   it('does nothing while another window is in front', () => {

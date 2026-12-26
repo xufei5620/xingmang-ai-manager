@@ -137,35 +137,6 @@ export type DesktopControlActivity =
   }
   | DesktopActivityBase & { readonly kind: 'finished', readonly operationId: string, readonly progress?: DesktopOperationProgress }
 
-/** 操作条窗口拿到的内容。它只收这一份、只回下面四个动作，别的什么都没有。 */
-export interface DesktopOperationBarView {
-  readonly operationId: string
-  readonly providerId: string
-  readonly providerName: string
-  readonly appName: string
-  readonly progress?: DesktopOperationProgress
-  /** 没报进度时写正在做的那一步；暂停时写客户该做什么。 */
-  readonly step?: string
-  readonly state:
-    | { readonly status: 'running' }
-    | { readonly status: 'paused', readonly reason: DesktopPauseReason }
-    | {
-      readonly status: 'confirming'
-      /** 每问一次换一个，回答时带回来，点到上一次的不算。 */
-      readonly confirmationId: string
-      readonly kind: DesktopConfirmationKind
-      /** 用的是从窗口里读到的按钮名字，不是 AI 说的。 */
-      readonly question: string
-      readonly consequence?: string
-    }
-}
-
-export type DesktopOperationBarAction =
-  | { readonly type: 'pause', readonly operationId: string }
-  | { readonly type: 'resume', readonly operationId: string }
-  | { readonly type: 'stop', readonly operationId: string }
-  | { readonly type: 'confirm', readonly operationId: string, readonly confirmationId: string }
-
 export type DesktopControlEvent =
   | { readonly type: 'settings-changed', readonly sessionRevision: number, readonly settings: DesktopControlSettings }
   | { readonly type: 'activity-changed', readonly sessionRevision: number, readonly activity: DesktopControlActivity }

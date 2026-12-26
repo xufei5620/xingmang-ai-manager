@@ -1,5 +1,5 @@
 import type { DesktopBlockedAppKind } from '../ui-bridge/core/desktop-control-contract'
-import { classifyBlockedProgram, type BlockedProgramGroup, type OwnProgram } from './blocked-programs'
+import { classifyBlockedProgram, type BlockedProgram, type BlockedProgramGroup, type OwnProgram } from './blocked-programs'
 import { buildProgramIdentity, type ProgramIdentity } from './program-identity'
 import type { AgentFailureCode, AgentObservation, AgentTarget, AgentWindow, AgentWindowOwner } from './protocol'
 import { classifyWebAddress, findSensitiveScreenText } from './sensitive-screens'
@@ -12,6 +12,8 @@ import { classifyWebAddress, findSensitiveScreenText } from './sensitive-screens
 export interface TargetRules {
   readonly platform: 'win32' | 'darwin'
   readonly own: OwnProgram
+  /** 许不许操作浏览器，见 settings.ts。许了以后网址读不出来照样不动。 */
+  readonly browsers: boolean
 }
 
 export type TargetAction =
@@ -24,6 +26,15 @@ export type TargetVerdict =
   | { readonly ok: true }
   | { readonly ok: false, readonly code: AgentFailureCode, readonly blocked?: DesktopBlockedAppKind, readonly group?: BlockedProgramGroup }
 
+function findBlockedProgram(window: AgentWindow, rules: TargetRules): BlockedProgram | null {
+  const found = classifyBlockedProgram({ ...window, platform: rules.platform }, rules.own)
+  return found?.group === 'browser' && rules.browsers ? null : found
+}
+
+function isBrowser(window: AgentWindow, rules: TargetRules): boolean {
+  return classifyBlockedProgram({ ...window, platform: rules.platform }, rules.own)?.group === 'browser'
+}
+
 function identityOf(window: AgentWindow, platform: TargetRules['platform']): ProgramIdentity | null {
   return buildProgramIdentity({ platform, executablePath: window.executablePath, bundleId: window.bundleId, signer: window.signer, digest: window.digest })
 }
@@ -35,7 +46,7 @@ export interface OperableWindow {
 
 /** 能不能拿来问客户、放进“还能加的软件”。只看软件本身，不看它现在开着哪一页。 */
 export function inspectOperableWindow(window: AgentWindow, rules: TargetRules): OperableWindow | { readonly blocked: DesktopBlockedAppKind, readonly group: BlockedProgramGroup } | null {
-  const found = classifyBlockedProgram({ ...window, platform: rules.platform }, rules.own)
+  const found = findBlockedProgram(window, rules)
   if (found) return { blocked: found.kind, group: found.group }
   // 有管理员权限的窗口，普通权限的程序本来就动不了它；读不出来的也不碰。
   if (window.elevated !== false) return null
@@ -66,7 +77,7 @@ export function checkTarget(target: AgentTarget, seen: AgentObservation, action:
   if (window.processStartedAt !== target.processStartedAt) return refuse('target_changed')
   // 弹出来的小窗口也照样核：登录框、宏编辑器、付款确认都是这么弹出来的。
   for (const shown of popup ? [window, popup] : [window]) {
-    const program = classifyBlockedProgram({ ...shown, platform: rules.platform }, rules.own)
+    const program = findBlockedProgram(shown, rules)
     if (program) return refuse('blocked_app', program.kind, program.group)
     const title = findSensitiveScreenText(shown.title)
     if (title) return refuse('blocked_title', title)
@@ -75,8 +86,8 @@ export function checkTarget(target: AgentTarget, seen: AgentObservation, action:
   if (window.elevated !== false) return refuse('blocked_elevated', 'system')
   const identity = identityOf(window, rules.platform)
   if (!identity || identity.program !== target.program || identity.signer !== target.signer || identity.digest !== target.digest) return refuse('target_changed')
-  if (seen.webAddress !== null) {
-    const page = classifyWebAddress(seen.webAddress)
+  if (seen.webAddress !== null || isBrowser(window, rules)) {
+    const page = classifyWebAddress(seen.webAddress ?? '')
     if (page) return refuse('blocked_title', page)
   }
   if (seen.passwordVisible !== false) return refuse('blocked_password', 'sign-in')
