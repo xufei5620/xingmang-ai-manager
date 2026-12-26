@@ -872,6 +872,27 @@ describe('disconnecting and switching accounts', () => {
     expect(diskText(bench)).not.toContain('茶杯')
   })
 
+  it('does not blame a mailbox that was connected again for the connection it replaced', async () => {
+    for (const isRemoved of [true, false]) {
+      const bench = await createConnected()
+      await bench.connect('netease')
+      const before = await bench.accept()
+      const { mailboxId } = unwrap(await bench.service.getState()).mailboxes.find(({ providerId }) => providerId === 'qq')!
+      let isStuck = true
+      for (const id of ['qq', 'netease'] as const) bench.servers[id].options.answer = (command) => isStuck && command === 'UID SEARCH' ? 'silent' : undefined
+      unwrap(await bench.service.runNow({ clientRequestId: nextRequestId() }))
+      await bench.until(() => (['qq', 'netease'] as const).every((id) => bench.servers[id].commands.at(-1)?.includes('SEARCH')))
+      isStuck = false
+      if (isRemoved) unwrap(await bench.service.disconnectMailbox({ mailboxId }))
+      unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential, ...(isRemoved ? {} : { mailboxId }) }))
+      await bench.advance(60_000)
+      expect(bench.service.countRunning()).toBe(0)
+      const { mailboxes } = unwrap(await bench.service.getState())
+      expect(new Map(mailboxes.map(({ providerId, health }) => [providerId, health]))).toEqual(new Map([['qq', 'ok'], ['netease', 'unreachable']]))
+      expect((await bench.runNow()).receivedCount).toBe(before.receivedCount)
+    }
+  })
+
   it('shows the next account nothing and gives the first one its own back', async () => {
     const bench = await createConnected()
     const report = await bench.accept()

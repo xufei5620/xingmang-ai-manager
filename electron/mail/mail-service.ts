@@ -595,17 +595,20 @@ export function createMailService(options: MailServiceOptions): MailService {
       return mail !== undefined && ('state' in mail ? canReuseMail(mail, rules) : canReuseFiltered(mail, rules))
     }
     const budget = createRunBudget()
-    const outcomes = await Promise.all(session.profile.mailboxes.map((mailbox) => receiveMailbox(session, run, mailbox, started, budget, isKnown)))
+    const connections = new Map(session.mailboxControllers)
+    const all = await Promise.all(session.profile.mailboxes.map((mailbox) => receiveMailbox(session, run, mailbox, started, budget, isKnown)))
     requireCurrent(session)
     setPhase(session, run, 'filtering')
-    const hasMail = await change(session, () => storeReceived(session, run, outcomes, started))
+    const hasMail = await change(session, () => {
+      // 收信途中断开的邮箱，它的信不要了。断开又连上、换了授权码的也一样：那是另一次连接，不能拿旧的结果说它连不上。
+      const outcomes = all.filter(({ mailboxId }) => connections.get(mailboxId) === session.mailboxControllers.get(mailboxId))
+      return storeReceived(session, run, outcomes, started)
+    })
     if (hasMail) await analyze(session, run)
   }
 
   /** 返回还要不要接着整理。 */
-  async function storeReceived(session: Session, run: Run, all: readonly MailboxOutcome[], started: Date): Promise<boolean> {
-    // 收信途中断开的邮箱，它的信不要了。
-    const outcomes = all.filter(({ mailboxId }) => session.profile.mailboxes.some((mailbox) => mailbox.mailboxId === mailboxId))
+  async function storeReceived(session: Session, run: Run, outcomes: readonly MailboxOutcome[], started: Date): Promise<boolean> {
     const report = session.reports.get(run.reportId)
     if (!report) return false
     const sameDay = findSameDay(session, report)
