@@ -47,6 +47,9 @@ export { createAutomationsRuntime as automations } from './automations'
 
 // 设置（settings）
 
+// 素材文件夹（storage）
+export { createStorageRuntime as storage } from './storage'
+
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）
