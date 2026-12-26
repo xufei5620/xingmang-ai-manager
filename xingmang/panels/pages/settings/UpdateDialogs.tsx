@@ -1,0 +1,125 @@
+import { useContext, useState } from 'react'
+import { createPortal } from 'react-dom'
+import symbolDark from '../../assets/brand/symbol-dark.svg'
+import symbolStandard from '../../assets/brand/symbol-standard.svg'
+import { Button } from '../../ui/controls'
+import { OverlayRootContext } from '../../ui/Popover'
+import { CheckRow, FailureLine, ProgressBar } from './SettingsParts'
+import { SettingsSubdialog } from './SettingsSubdialog'
+import { useSettingsAction, type SettingsActionResult } from './use-settings-action'
+
+export interface ReleaseNote {
+  version: string
+  dateLabel: string
+  changes: ReadonlyArray<string>
+}
+
+export function ReleaseNotesDialog({ releases, currentVersion, onClose }: { releases: ReadonlyArray<ReleaseNote>; currentVersion: string; onClose(): void }) {
+  return (
+    <SettingsSubdialog label="更新内容" width={540} top={140} className="settings-releases" closeOnScrim onClose={onClose}>
+      <h2>更新内容</h2>
+      {releases.map(({ version, dateLabel, changes }) => (
+        <section key={version}>
+          <header><b>{version}</b>{version === currentVersion && <em className="settings-tag current">当前版本</em>}<span className="xm-spacer" /><span className="settings-faint">{dateLabel}</span></header>
+          <ul>{changes.map((change) => <li key={change}>{change}</li>)}</ul>
+        </section>
+      ))}
+      {releases.length === 0 && <p className="settings-empty-list">暂无更新内容</p>}
+    </SettingsSubdialog>
+  )
+}
+
+/** 只在有任务正在进行时才问，没有就直接重启。 */
+export function RestartDialog({ runningTaskCount, onLater, onRestart, onClose }: { runningTaskCount: number; onLater(): void; onRestart(): void; onClose(): void }) {
+  return (
+    <SettingsSubdialog label="重启更新" width={440} top={270} className="small centered" onClose={onClose} footer={<><Button onClick={onLater}>任务完成后更新</Button><Button variant="primary" onClick={onRestart}>立即重启</Button></>}>
+      <h2>重启并更新？</h2>
+      <p>{runningTaskCount} 个任务正在进行，将暂停并在重启后继续。</p>
+    </SettingsSubdialog>
+  )
+}
+
+export type RequiredUpdateState =
+  | { status: 'available' }
+  | { status: 'downloading'; percent: number }
+  | { status: 'ready' }
+  | { status: 'failed'; message: string }
+
+interface RequiredUpdateDialogProps {
+  version: string
+  state: RequiredUpdateState
+  dark: boolean
+  onDownload(): void
+  onRestart(): void
+  onSupport(): void
+}
+
+/** 这一版已经停用，不更新什么都用不了，所以关不掉；出路是更新或联系客服。 */
+export function RequiredUpdateDialog({ version, state, dark, onDownload, onRestart, onSupport }: RequiredUpdateDialogProps) {
+  const ready = state.status === 'ready'
+  return (
+    <SettingsSubdialog
+      label="需要更新"
+      width={440}
+      top={270}
+      className="small centered settings-required"
+      footer={<><Button onClick={onSupport}>联系客服</Button><Button variant="primary" disabled={state.status === 'downloading'} onClick={ready ? onRestart : onDownload}>{ready ? '重启更新' : state.status === 'failed' ? '重新下载' : '立即更新'}</Button></>}
+    >
+      <img src={dark ? symbolDark : symbolStandard} height={66} alt="" />
+      <h2>请更新后继续使用</h2>
+      <p>当前版本已停止支持。对话、文件与设置均会保留。</p>
+      {state.status === 'downloading' && (
+        <div className="settings-required-progress">
+          <ProgressBar percent={state.percent} label="下载进度" />
+          <div><span>正在下载 {version}</span>{state.percent}%</div>
+        </div>
+      )}
+      {state.status === 'failed' && <FailureLine message={state.message} />}
+    </SettingsSubdialog>
+  )
+}
+
+/** 正要退出去装新版的那一会儿，盖住整个窗口。 */
+export function UpdatingScreen({ version }: { version: string }) {
+  const overlayRoot = useContext(OverlayRootContext)
+  if (!overlayRoot) return null
+  return createPortal(<div className="settings-updating" role="status"><img src={symbolDark} height={104} alt="" /><b>正在更新到 {version}</b><i /></div>, overlayRoot)
+}
+
+export interface UninstallChoice {
+  removeData: boolean
+  removeTools: boolean
+}
+
+interface UninstallDialogProps {
+  dataSizeLabel?: string
+  toolsSizeLabel?: string
+  onUninstall(choice: UninstallChoice): Promise<SettingsActionResult>
+  onClose(): void
+}
+
+/** 两样都默认不勾：不勾就什么都不删，重新装回来还在。 */
+export function UninstallDialog({ dataSizeLabel, toolsSizeLabel, onUninstall, onClose }: UninstallDialogProps) {
+  const [removeData, setRemoveData] = useState(false)
+  const [removeTools, setRemoveTools] = useState(false)
+  const [failure, setFailure] = useState<string>()
+  const { pending, run } = useSettingsAction()
+
+  async function uninstall() {
+    setFailure(undefined)
+    const result = await run(() => onUninstall({ removeData, removeTools }))
+    if (result && !result.ok) setFailure(result.message)
+  }
+
+  return (
+    <SettingsSubdialog label="卸载" width={440} top={210} className="small" onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="danger" disabled={pending} onClick={() => void uninstall()}>卸载</Button></>}>
+      <h2>卸载星芒 AI</h2>
+      <div className="settings-card settings-transfer-card">
+        <CheckRow icon="messages-square" label="删除对话、作品与设置" trailing={dataSizeLabel ?? ''} checked={removeData} onChange={setRemoveData} />
+        <CheckRow icon="bot" label="卸载由星芒安装的 AI 工具" trailing={toolsSizeLabel ?? ''} checked={removeTools} onChange={setRemoveTools} />
+      </div>
+      <p className="settings-uninstall-note">{removeData ? <b>删除后无法恢复。</b> : '数据会保留在本机，重新安装后可继续使用。'}账号与余额不受影响。</p>
+      <FailureLine message={failure} />
+    </SettingsSubdialog>
+  )
+}
