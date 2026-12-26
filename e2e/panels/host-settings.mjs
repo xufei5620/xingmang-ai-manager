@@ -1,0 +1,259 @@
+import assert from 'node:assert/strict'
+
+// 设置里跟账号、这台电脑有关的几页接上真数据以后的样子。用的是假接口：不联网，不动真设置。
+
+/** 在页面里跑。只有正式入口认 window.xingmangUi，预览页不受影响。 */
+function installFakeBridge() {
+  if (!window.location.pathname.includes('/panels/host/')) return
+  const setup = JSON.parse(window.name || '{}')
+  const ok = (data) => ({ ok: true, data })
+  const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
+  const calls = []
+  const listeners = { account: new Set(), avatars: new Set(), settings: new Set(), updates: new Set() }
+  const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
+  const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
+  const quiet = () => () => undefined
+  const record = (name, act) => async (...args) => {
+    calls.push([name, ...args])
+    return act(...args)
+  }
+  const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true, supportsDisplayNameUpdate: true, supportsChangePassword: true, supportsRememberLogin: true, supportsLoginDevices: true, passwordMinLength: 8, passwordMaxLength: 20, ...setup.capabilities }
+  let displayName = '示例'
+  let remembered = true
+  let devices = [
+    { deviceSessionId: 'here', current: true, userAgent: 'xingmang-ai-manager/1.0.0 (Windows NT 10.0)', lastActiveAt: new Date().toISOString() },
+    { deviceSessionId: 'other', current: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', lastActiveAt: new Date().toISOString() },
+  ]
+  const session = () => ({ authenticated: true, sessionRevision: 1, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
+  const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
+  let avatar = { kind: 'initial' }
+  let snapshot = {
+    settings: {
+      theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
+      launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
+      route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+    },
+    unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
+  }
+  const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
+  let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false }
+  const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
+  window.xingmangUi = {
+    account: {
+      getSession: async () => ok(session()),
+      getProfile: async () => setup.profileFails && calls.filter(([name]) => name === 'getProfile').length === 0 ? (calls.push(['getProfile']), fail('NETWORK_ERROR', '网络连接失败，请稍后重试。')) : ok(profile()),
+      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: remembered }),
+      clearRememberedLogin: record('clearRemembered', async () => { remembered = false; return ok({ cleared: true }) }),
+      updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
+      changePassword: record('changePassword', async ({ currentPassword }) => currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
+      listLoginDevices: async () => ok(devices),
+      revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
+      logout: record('logout', async () => {
+        emit('account', { type: 'session-changed', sessionRevision: 2, session: { ...session(), authenticated: false, account: null, sessionRevision: 2 } })
+        return ok({ loggedOut: true, sessionRevision: 2 })
+      }),
+      subscribe: listen('account'),
+    },
+    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), subscribe: quiet },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
+    billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
+    domains: {
+      list: async () => ok(setup.domains ?? ['avatars', 'settings', 'updates']),
+      forSession: () => ({
+        avatars: {
+          getAvatar: async () => ok(avatar),
+          setAvatar: record('setAvatar', async (next) => { avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
+          subscribe: listen('avatars'),
+        },
+        settings: {
+          getSettings: async () => ok(snapshot),
+          updateSettings: record('updateSettings', async (input) => {
+            await new Promise((resolve) => setTimeout(resolve, 60))
+            if (setup.saveFails) return fail('SAVE_FAILED', '设置未能保存，请稍后重试。')
+            setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
+            return ok(snapshot)
+          }),
+          saveInstructions: record('saveInstructions', async ({ text }) => { setSnapshot({ ...snapshot, instructions: text }); return ok(snapshot) }),
+          chooseWorkFolder: record('chooseFolder', async () => { setSnapshot({ ...snapshot, workFolderName: '示例项目' }); return ok({ status: 'chosen', snapshot }) }),
+          subscribe: listen('settings'),
+        },
+        updates: {
+          getState: async () => ok(update),
+          check: record('check', async () => { setUpdate({ status: 'available', version: '1.0.1' }); return ok({ started: true }) }),
+          download: record('download', async () => { setUpdate({ status: 'downloading', version: '1.0.1', percent: 25, transferredBytes: 26214400, totalBytes: 104857600, bytesPerSecond: 2097152 }); return ok({ started: true }) }),
+          install: record('install', async () => ok({ started: true })),
+          subscribe: listen('updates'),
+        },
+      }),
+    },
+  }
+  window.fakeHost = { calls, setUpdate }
+}
+
+export default function register({ check, open }) {
+  let installed = false
+
+  async function openSettings(page, setup = {}, section) {
+    if (!installed) {
+      await page.addInitScript(installFakeBridge)
+      installed = true
+    }
+    await open('首页5_消息')
+    await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
+    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
+    await page.locator('.composer').waitFor()
+    await page.getByRole('button', { name: '示例', exact: false }).first().click()
+    await settings(page).waitFor()
+    if (section) await settings(page).getByRole('button', { name: section, exact: true }).click()
+  }
+  const settings = (page) => page.getByRole('dialog', { name: '设置' })
+  const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
+
+  check('the profile shows the account and renames it', async (page) => {
+    await openSettings(page)
+    await settings(page).getByText('demo@example.com').waitFor()
+    await settings(page).getByText('Mac · Chrome').waitFor()
+    await settings(page).getByRole('button', { name: '修改昵称' }).click()
+    await settings(page).getByRole('textbox', { name: '昵称' }).fill('新名字')
+    await settings(page).getByRole('button', { name: '通用设置' }).click()
+    await settings(page).getByRole('button', { name: /账号资料/ }).click()
+    assert.equal(await settings(page).getByRole('textbox', { name: '昵称' }).inputValue(), '新名字')
+    await settings(page).getByRole('button', { name: '保存' }).click()
+    await page.getByText('昵称已修改').waitFor()
+    assert.deepEqual(await called(page, 'rename'), [[{ displayName: '新名字' }]])
+  })
+
+  check('a profile that could not be read can be read again', async (page) => {
+    await openSettings(page, { profileFails: true })
+    await settings(page).getByText('网络连接失败，请稍后重试。').waitFor()
+    await settings(page).getByRole('button', { name: '重试' }).click()
+    await settings(page).getByText('demo@example.com').waitFor()
+  })
+
+  check('a preset avatar and a cropped photo are saved as small pictures and shown at once', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '更换头像' }).click()
+    const dialog = page.getByRole('dialog', { name: '更换头像' })
+    await dialog.getByRole('button', { name: '白鹤' }).click()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await page.waitForFunction(() => document.querySelector('.account-avatar img')?.src.startsWith('data:image/png'))
+
+    await settings(page).getByRole('button', { name: '更换头像' }).click()
+    const photo = await page.evaluate(async () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 900
+      canvas.height = 600
+      const context = canvas.getContext('2d')
+      context.fillStyle = '#c00'
+      context.fillRect(0, 0, 900, 600)
+      return canvas.toDataURL('image/jpeg').split(',')[1]
+    })
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'photo.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(photo, 'base64') })
+    await dialog.getByRole('img', { name: /拖动图片/ }).locator('img').waitFor()
+    assert.match(await dialog.getByRole('img', { name: /拖动图片/ }).locator('img').getAttribute('src'), /^data:/)
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    const saved = await called(page, 'setAvatar')
+    assert.deepEqual(saved[0], [{ kind: 'preset', id: 'crane' }])
+    assert.equal(saved[1][0].kind, 'image')
+    const drawn = await page.evaluate(async (url) => {
+      const image = new Image()
+      image.src = url
+      await image.decode()
+      const canvas = document.createElement('canvas')
+      const context = canvas.getContext('2d')
+      context.drawImage(image, 0, 0)
+      return { width: image.naturalWidth, height: image.naturalHeight, corner: context.getImageData(1, 1, 1, 1).data[0] }
+    }, saved[1][0].imageUrl)
+    assert.deepEqual([drawn.width, drawn.height, drawn.corner > 180], [256, 256, true])
+  })
+
+  check('a picture that cannot be read is refused and nothing is saved', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '更换头像' }).click()
+    const dialog = page.getByRole('dialog', { name: '更换头像' })
+    await dialog.locator('input[type=file]').setInputFiles({ name: 'broken.png', mimeType: 'image/png', buffer: Buffer.from('not a picture') })
+    await dialog.getByText('图片已损坏，请更换图片').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '保存' }).isDisabled(), true)
+    assert.deepEqual(await called(page, 'setAvatar'), [])
+  })
+
+  check('a wrong current password is marked on its own field', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '修改密码' }).click()
+    const dialog = page.getByRole('dialog', { name: '修改密码' })
+    await dialog.getByRole('textbox', { name: '当前密码' }).fill('wrong-password')
+    await dialog.getByRole('textbox', { name: '新密码' }).fill('new-password')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.getByText('当前密码不正确。').waitFor()
+    await dialog.getByRole('textbox', { name: '当前密码' }).fill('old-password')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await page.getByText('密码已修改').waitFor()
+    assert.equal(await dialog.count(), 0)
+  })
+
+  check('another device is signed out only after confirming', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '退出 Mac · Chrome' }).click()
+    assert.deepEqual(await called(page, 'revoke'), [])
+    await settings(page).getByRole('button', { name: '确认退出' }).click()
+    await settings(page).getByText('Mac · Chrome').waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'revoke'), [[{ deviceSessionId: 'other' }]])
+  })
+
+  check('signing out closes the settings', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    await page.getByRole('dialog', { name: '退出登录' }).getByRole('button', { name: '退出登录' }).click()
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'logout')).length, 1)
+  })
+
+  check('changing an appearance setting applies it to the window', async (page) => {
+    await openSettings(page, {}, '外观设置')
+    await settings(page).getByRole('switch', { name: '减少动画' }).click()
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-reduced-motion') === 'true')
+    await settings(page).getByRole('switch', { name: '硬件加速' }).click()
+    await settings(page).getByText('重启星芒后生效').waitFor()
+    await settings(page).getByRole('button', { name: '恢复默认' }).click()
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-reduced-motion'))
+    assert.deepEqual((await called(page, 'updateSettings')).slice(0, 2), [[{ reduceMotion: true }], [{ hardwareAcceleration: false }]])
+  })
+
+  check('a setting that was not saved goes back and says so', async (page) => {
+    await openSettings(page, { saveFails: true }, '网络设置')
+    await settings(page).getByRole('radio', { name: '线路 2' }).click()
+    assert.equal(await settings(page).getByRole('radio', { name: '线路 2' }).getAttribute('aria-checked'), 'true')
+    await page.getByText('设置未能保存，请稍后重试。').waitFor()
+    assert.equal(await settings(page).getByRole('radio', { name: '自动' }).first().getAttribute('aria-checked'), 'true')
+  })
+
+  check('settings this computer cannot change are not shown', async (page) => {
+    await openSettings(page, { unavailable: ['launchAtLogin'] }, '通用设置')
+    await settings(page).getByText('关闭窗口时').first().waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '开机自动启动' }).count(), 0)
+  })
+
+  check('the working folder and the instructions are saved', async (page) => {
+    await openSettings(page, {}, '对话偏好')
+    await settings(page).getByRole('button', { name: '更改' }).click()
+    await settings(page).getByText('示例项目').waitFor()
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const dialog = page.getByRole('dialog', { name: '自定义指令' })
+    await dialog.getByRole('textbox', { name: '自定义指令' }).fill('回答尽量简洁')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await settings(page).getByText('回答尽量简洁').waitFor()
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: '回答尽量简洁' }]])
+  })
+
+  check('an update is checked, downloaded and installed from the same page', async (page) => {
+    await openSettings(page, {}, '版本更新')
+    await settings(page).getByRole('button', { name: '检查更新' }).click()
+    await settings(page).getByRole('button', { name: '下载更新' }).click()
+    await settings(page).getByText('25.0 MB / 100 MB · 2.0 MB/秒').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '取消' }).count(), 0)
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await settings(page).getByRole('button', { name: '重启更新' }).click()
+    assert.equal((await called(page, 'install')).length, 1)
+  })
+}
