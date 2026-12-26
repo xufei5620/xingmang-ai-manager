@@ -31,6 +31,7 @@
 // 发票（invoice）
 
 // 邀请（invites）
+export { createInvitesRuntime as invites } from './invites'
 
 // 灵感和作品（inspiration）
 

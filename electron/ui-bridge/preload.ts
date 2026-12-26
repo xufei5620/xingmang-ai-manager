@@ -123,6 +123,7 @@ const uiDomainMethods = {
   // 发票（invoice）
 
   // 邀请（invites）
+  invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
 

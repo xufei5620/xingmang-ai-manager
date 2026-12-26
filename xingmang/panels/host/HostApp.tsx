@@ -123,7 +123,7 @@ export function HostApp(props: HostAppProps) {
     <AppShell
       platform={hostState.platform}
       theme={hostState.theme}
-      overHero={!activePage}
+      overHero={!activePage || activePage.overHero}
       insideApp={activePage?.insideApp}
       windowActions={windowActions}
       maximized={hostState.maximized}

@@ -35,6 +35,7 @@
 // 发票（invoice）
 
 // 邀请（invites）
+export { invitePage } from './InvitePage'
 
 // 灵感和作品（inspiration）
 
