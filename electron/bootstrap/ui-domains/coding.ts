@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { dialog, shell } from 'electron'
+import { dialog } from 'electron'
 import { createProjectChangesReader } from '../../code-workbench/git-changes'
 import { createCodeWorkbench } from '../../code-workbench/service'
 import { createCodeWorkbenchStore } from '../../code-workbench/store'
 import { activeRelocatedFolderPolicy } from '../../relocated-folders'
+import { createExternalShellLauncher } from '../../system-shell'
 import type { CodeWorkbenchDomainService } from '../../ui-bridge/core/code-workbench-contract'
+import { resolveCodexRemoteAvailability } from '../codex-remote'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** Mac 上有些文件夹双击是运行程序（.app 这一类），不当成项目文件夹打开。 */
@@ -34,13 +36,17 @@ function describeError(error: unknown): string {
 }
 
 type CodingEnvironment = Pick<
-  UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'mainWindow' | 'nativeChat' | 'hostOptions'
+  UiDomainEnvironment,
+  'userDataDirectory' | 'platform' | 'windowsExecution' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'mainWindow' | 'nativeChat'
 >
 
 /** 经典界面里没有首页那一份对话服务，不出入口。 */
 export function createCodingRuntime(environment: CodingEnvironment): UiDomainRuntime<CodeWorkbenchDomainService> | null {
   const { nativeChat: chat, runtimeLog } = environment
   if (!chat) return null
+  // 管理员身份或者说不清时交给资源管理器去开：自己直接开，会把管理员权限带给打开的窗口。跟手机遥控用同一个结论。
+  const elevated = resolveCodexRemoteAvailability(environment.platform, environment.windowsExecution) !== null
+  const folderShell = elevated ? createExternalShellLauncher() : createExternalShellLauncher({ platform: 'linux' })
   let disposed = false
 
   const workbench = createCodeWorkbench({
@@ -57,11 +63,7 @@ export function createCodingRuntime(environment: CodingEnvironment): UiDomainRun
       return result.canceled ? null : result.filePaths[0] ?? null
     },
     isFolder,
-    async openFolder(folder) {
-      const { externalShell } = environment.hostOptions
-      if (externalShell) return externalShell.openPath(folder)
-      if (await shell.openPath(folder) !== '') throw new Error('文件夹未能打开')
-    },
+    openFolder: (folder) => folderShell.openPath(folder),
     now: () => new Date(),
     createId: randomUUID,
     setTimer: startTimer,

@@ -6,10 +6,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeChat } from '../../code-workbench/fake-chat.test-support'
 import { activeRelocatedFolderPolicy, configureRelocatedFolderAccess, setRelocatedFolderPolicy } from '../../relocated-folders'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
+import type { CodexRemoteWindowsExecution } from '../codex-remote'
 import { createCodingRuntime } from './coding'
 
-const electron = vi.hoisted(() => ({ showOpenDialog: vi.fn(), openPath: vi.fn(async () => '') }))
-vi.mock('electron', () => ({ dialog: { showOpenDialog: electron.showOpenDialog }, shell: { openPath: electron.openPath } }))
+const electron = vi.hoisted(() => ({
+  showOpenDialog: vi.fn(), openPath: vi.fn(async (_folder: string) => ''), brokered: vi.fn(async (_folder: string) => undefined),
+}))
+vi.mock('electron', () => ({
+  dialog: { showOpenDialog: electron.showOpenDialog }, shell: { openPath: electron.openPath }, safeStorage: {},
+}))
+
+// 交给资源管理器的那条路在用例里不真的打开，只记下来；直接开的走假的 shell。
+vi.mock('../../system-shell', async (importActual) => {
+  const { createExternalShellLauncher } = await importActual<typeof import('../../system-shell')>()
+  return {
+    createExternalShellLauncher: (options: { platform?: NodeJS.Platform } = {}) => (options.platform
+      ? createExternalShellLauncher(options) : { openPath: electron.brokered, openExternal: vi.fn() }),
+  }
+})
 
 const initialPolicy = activeRelocatedFolderPolicy()
 let root: string
@@ -21,6 +35,7 @@ beforeEach(() => {
   fs.mkdirSync(project)
   electron.showOpenDialog.mockReset().mockResolvedValue({ canceled: false, filePaths: [project] })
   electron.openPath.mockClear()
+  electron.brokered.mockClear()
 })
 
 afterEach(async () => {
@@ -33,20 +48,22 @@ function take<T>(result: UiResult<T>): T {
   return result.data
 }
 
-function createFixture(nativeChat: unknown = createFakeChat().chat) {
+const ordinary: CodexRemoteWindowsExecution = { mode: 'same-user', highIntegrity: false }
+
+function createFixture(nativeChat: unknown = createFakeChat().chat, windowsExecution = ordinary) {
   let lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
-  const externalShell = { openExternal: vi.fn(), openPath: vi.fn(async () => undefined) }
   const runtime = createCodingRuntime({
     userDataDirectory: path.join(root, 'data'),
+    platform: 'win32',
+    windowsExecution,
     runtimeLog,
     accountSessionReady: Promise.resolve(),
     captureAccount: () => lease && { lease, isCurrent: () => true },
     mainWindow: () => ({}) as never,
     nativeChat: nativeChat as never,
-    hostOptions: { externalShell } as never,
   })
-  return { runtime: runtime!, runtimeLog, externalShell, setLease(next: UiAccountLease | null) { lease = next } }
+  return { runtime: runtime!, runtimeLog, setLease(next: UiAccountLease | null) { lease = next } }
 }
 
 describe('coding domain runtime', () => {
@@ -56,18 +73,33 @@ describe('coding domain runtime', () => {
   })
 
   it('adds a chosen folder, writes it under this account, and opens it again', async () => {
-    const { runtime, externalShell } = createFixture()
+    const { runtime } = createFixture()
     const { project: added } = take(await runtime.service.addProject())
     expect(electron.showOpenDialog).toHaveBeenCalledWith({}, { title: '选择项目文件夹', properties: ['openDirectory', 'createDirectory'] })
     expect(added?.name).toBe('shop')
     expect(fs.existsSync(path.join(root, 'data', 'code-workbench', 'v1', 'xm', 'user-7', 'workspace.json'))).toBe(true)
     take(await runtime.service.openFolder({ projectId: added!.projectId }))
-    expect(externalShell.openPath).toHaveBeenCalledWith(project)
+    expect(electron.openPath).toHaveBeenCalledWith(project)
 
     await fs.promises.rm(project, { recursive: true, force: true })
     fs.writeFileSync(project, 'no longer a folder')
     expect(await runtime.service.openFolder({ projectId: added!.projectId })).toMatchObject({ ok: false, error: { code: 'FOLDER_MISSING' } })
-    expect(externalShell.openPath).toHaveBeenCalledTimes(1)
+    expect(electron.openPath).toHaveBeenCalledTimes(1)
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
+  it.each<[string, CodexRemoteWindowsExecution, 'directly' | 'through the shell of the customer']>([
+    ['an ordinary start', ordinary, 'directly'],
+    ['run as administrator', { mode: 'trusted-only', highIntegrity: true }, 'through the shell of the customer'],
+    ['not knowing whether it runs as administrator', { mode: 'same-user' }, 'through the shell of the customer'],
+  ])('opens the folder without passing on administrator rights: %s', async (_name, execution, how) => {
+    const { runtime } = createFixture(undefined, execution)
+    const { projectId } = take(await runtime.service.addProject()).project!
+    expect(take(await runtime.service.openFolder({ projectId }))).toEqual({ opened: true })
+    const [used, unused] = how === 'directly' ? [electron.openPath, electron.brokered] : [electron.brokered, electron.openPath]
+    expect(used).toHaveBeenCalledExactlyOnceWith(project)
+    expect(unused).not.toHaveBeenCalled()
     await runtime.quiesce?.()
     runtime.dispose?.()
   })
@@ -86,9 +118,9 @@ describe('coding domain runtime', () => {
   })
 
   it('never writes a folder name into the log', async () => {
-    const { runtime, runtimeLog, externalShell } = createFixture()
+    const { runtime, runtimeLog } = createFixture()
     const { projectId } = take(await runtime.service.addProject()).project!
-    externalShell.openPath.mockRejectedValueOnce(Object.assign(new Error(`cannot open ${project}`), { code: 'EACCES' }))
+    electron.openPath.mockRejectedValueOnce(Object.assign(new Error(`cannot open ${project}`), { code: 'EACCES' }))
     expect(await runtime.service.openFolder({ projectId })).toMatchObject({ ok: false })
     expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'main', 'coding.step-failed', expect.any(String), { step: 'folder', error: 'Error EACCES' })
     expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain('shop')

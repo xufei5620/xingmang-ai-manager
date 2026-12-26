@@ -128,7 +128,8 @@ async function start() {
   electron.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [project] })
   const runtime = createCodingRuntime({
     userDataDirectory: path.join(root, 'data'), runtimeLog: { log, exception: vi.fn() } as never, accountSessionReady: Promise.resolve(),
-    captureAccount: () => ({ lease, isCurrent: () => true }), mainWindow: () => ({}) as never, nativeChat: chat, hostOptions: {} as never,
+    captureAccount: () => ({ lease, isCurrent: () => true }), mainWindow: () => ({}) as never, nativeChat: chat,
+    platform: process.platform, windowsExecution: { mode: 'same-user', highIntegrity: false },
   })!
   cleanups.push(async () => { await runtime.quiesce?.(); runtime.dispose?.() })
   const { service } = runtime
