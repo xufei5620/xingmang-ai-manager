@@ -4,6 +4,7 @@ import {
   CHAT_PLAN_DECISIONS,
   CHAT_QUESTION_LIMITS,
   CHAT_VOICE_INPUT_STATES,
+  isSafeSystemOpenFileName,
   type ChatApprovalDetails,
   type ChatAttachmentCompatibilityWarning,
   type ChatAttachmentKind,
@@ -159,6 +160,7 @@ interface ActiveTurnHandle {
   scheduled: boolean
   readonly timers: ReturnType<typeof setTimeout>[]
   readonly steps: Array<() => void>
+  emittedProgress: boolean
 }
 
 const CONSERVATIVE_MAX_PERMISSION: ChatPermissionMode = 'ask'
@@ -182,8 +184,6 @@ const DEFAULT_ATTACHMENT_LIMITS: ChatAttachmentLimits = {
 const VALID_ATTACHMENT_SOURCES = new Set<ChatAttachmentSource>(['dialog', 'paste', 'drop'])
 const SKILL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
 const OPAQUE_CHANGE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
-const EXECUTABLE_FILE_SUFFIX_PATTERN =
-  /\.(?:exe|bat|cmd|ps1|psm1|psd1|sh|bash|zsh|vbs|vbe|wsf|wsh|msi|msp|scr|com|pif|hta|app|command|js|mjs|cjs|ts|mts|cts|py|rb|pl)$/i
 const SAFE_MIME_TYPE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,127}$/
 const SENSITIVE_DISPLAY_PREFIX_PATTERN = /(?:^|\b)(?:sk-|ghp_|gho_|ghu_|ghs_|AKIA|Bearer\s+)/i
 const NON_TEXT_BINARY_MIME_PREFIXES = ['audio/', 'video/', 'font/'] as const
@@ -207,12 +207,6 @@ function parseOpaqueChangeId(raw: unknown): string | null {
   if (trimmed.includes('..') || /[\\/]/.test(trimmed)) return null
   if (/^[a-zA-Z]:/.test(trimmed) || /^file:/i.test(trimmed)) return null
   return trimmed
-}
-
-function isExecutableRelativeName(relativeName: string): boolean {
-  const normalized = relativeName.replaceAll('\\', '/')
-  const baseName = normalized.split('/').pop() ?? normalized
-  return EXECUTABLE_FILE_SUFFIX_PATTERN.test(baseName)
 }
 
 function buildTruncatedDiffResult(diffText: string): { readonly text: string; readonly truncated: boolean } {
@@ -750,6 +744,24 @@ function scopedId(base: string, sessionRevision: number): string {
   return sessionRevision === 1 ? base : `${base}-r${sessionRevision}`
 }
 
+function computeTurnHasProgress(
+  detail: ChatConversationDetail,
+  turnId: string,
+  reason?: ChatTurnStopReason,
+  activeHandle?: ActiveTurnHandle,
+): boolean {
+  if (reason === 'app-restarted') return true
+  if (activeHandle?.turnId === turnId && activeHandle.emittedProgress) return true
+  return detail.messages.some(
+    (m) =>
+      m.turnId === turnId &&
+      (m.role === 'reasoning' ||
+        m.role === 'tool' ||
+        m.activity !== undefined ||
+        (m.role === 'assistant' && m.content.trim().length > 0)),
+  )
+}
+
 function buildSeedConversations(
   scenario: MockChatScenarioId,
   lease: UiAccountLease,
@@ -869,14 +881,13 @@ function buildSeedConversations(
       kind: 'command',
       aiPurpose: '检查当前工作区改动与暂存状态',
       command: 'git status --short',
-      commandIncomplete: false,
       files: [],
       folderName: 'workspace-demo',
       trashDisposition: 'unknown',
       queuePosition: 1,
       queueTotal: 1,
-      mustShowCommand: false,
-      allowOnceSupported: true,
+      showCommandReasons: [],
+      complete: true,
     }
     const permissionReq: ChatInteractiveRequest = {
       kind: 'permission',
@@ -1355,10 +1366,12 @@ export interface MockChatController {
     messages: readonly ChatMessageRecord[],
     fileDiffs?: Readonly<Record<string, { readonly item: ChatFileChangeItem; readonly diffText: string }>>,
   ): void
+  setTurnFileChanges(conversationId: string, fileChanges: ChatTurnFileChanges | null): void
   simulateTurnInterruption(
     conversationId: string,
     reason: ChatTurnStopReason,
     error?: UiDomainError<ChatErrorCode>,
+    options?: { readonly hasProgress?: boolean; readonly fileChanges?: ChatTurnFileChanges },
   ): void
   flushTurns(): Promise<void>
 }
@@ -1381,6 +1394,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const retiredConversations = new Map<string, number>()
   const retiredRequests = new Map<string, number>()
   let seededFileDiffs = new Map<string, Map<string, SeededFileDiffEntry>>()
+  let seededTurnFileChanges = new Map<string, ChatTurnFileChanges>()
   const nextFailures = new Map<string, UiDomainError<ChatErrorCode>>()
   let nextTurnFailure: UiDomainError<ChatErrorCode> | null = null
   let asyncGate: ChatMockAsyncGateHook | null = null
@@ -1604,6 +1618,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     )
     conversations = new Map()
     seededFileDiffs = new Map()
+    seededTurnFileChanges = new Map()
 
     if (clearStoredUserOverrides) {
       savedDefaults = new Map()
@@ -2698,7 +2713,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         historyPagination: {
           hasEarlier,
           nextBeforeMessageId: hasEarlier ? (sliced[0]?.messageId ?? null) : null,
-          earlierLoadError: null,
         },
       })
     },
@@ -2714,6 +2728,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       if (!item.isText) {
         return uiErr('FILE_CHANGE_NOT_TEXT', '该文件不是纯文本格式，请在系统中打开查看。')
+      }
+      if (!item.diffAvailable) {
+        return uiErr('FILE_CHANGE_DIFF_UNAVAILABLE', '该文件的改动暂无对比内容，可直接用系统软件打开查看。')
       }
       const truncatedResult = buildTruncatedDiffResult(diffText)
       return uiOk<ChatFileChangeDiffResult>({
@@ -2740,12 +2757,12 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (item.kind === 'deleted') {
         return uiErr('FILE_CHANGE_DELETED', '该文件已被删除，无法打开。')
       }
-      if (isExecutableRelativeName(item.relativePath)) {
+      if (!isSafeSystemOpenFileName(item.relativePath)) {
         return uiOk<ChatOpenFileChangeResult>({
           conversationId: resolved.entry.detail.conversationId,
           changeId: item.changeId,
           action: 'revealed-in-folder',
-          customerMessage: '为保障安全，脚本或可执行文件不直接运行，已在文件夹中为你定位。',
+          customerMessage: '该文件类型不直接用系统软件打开，已在文件夹中为你定位。',
         })
       }
       return uiOk<ChatOpenFileChangeResult>({
@@ -3284,6 +3301,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         scheduled: false,
         timers: [],
         steps: [],
+        emittedProgress: false,
       }
       activeTurns.set(entry.detail.conversationId, handle)
 
@@ -3358,12 +3376,16 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           content: netErr.customerMessage,
           createdAt: nowIso(),
           status: 'failed',
+          stopReason: 'network-disconnected',
+          hasProgress: false,
           failure: netErr,
         }
         entry.detail = {
           ...entry.detail,
           runState: 'failed',
           activeTurnId: null,
+          lastStopReason: 'network-disconnected',
+          lastStopHasProgress: false,
           updatedAt: nowIso(),
           messages: [...entry.detail.messages, failMsg],
         }
@@ -3375,6 +3397,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               conversationId: entry.detail.conversationId,
               turnId,
               error: netErr,
+              stopReason: 'network-disconnected',
+              hasProgress: false,
             },
           },
           {
@@ -3420,12 +3444,14 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             content: turnErr.customerMessage,
             createdAt: failAt,
             status: 'failed',
+            hasProgress: false,
             failure: turnErr,
           }
           entry.detail = {
             ...entry.detail,
             runState: 'failed',
             activeTurnId: null,
+            lastStopHasProgress: false,
             updatedAt: failAt,
             messages: [...entry.detail.messages, failMsg],
           }
@@ -3437,6 +3463,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
                 conversationId: entry.detail.conversationId,
                 turnId,
                 error: turnErr,
+                hasProgress: false,
               },
               stillValid: isSameScope,
             },
@@ -3452,6 +3479,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           return
         }
         if (modelCheck.reasoningEffort) {
+          handle.emittedProgress = true
           emit({
             type: 'reasoning-delta',
             sessionRevision: rev,
@@ -3462,6 +3490,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           })
           if (!isStillActive()) return
         }
+        handle.emittedProgress = true
         const streamingMessage: ChatMessageRecord = {
           messageId: assistantId,
           turnId,
@@ -3628,14 +3657,48 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         retiredRequests.set(entry.detail.pendingRequest.requestId, entry.detail.pendingRequest.sessionRevision)
       }
 
+      const hasProgress = computeTurnHasProgress(entry.detail, activeTurnId, 'user-stopped', handle)
+      const turnFileChanges = seededTurnFileChanges.get(entry.detail.conversationId)
+      if (turnFileChanges) {
+        seededTurnFileChanges.delete(entry.detail.conversationId)
+      }
+      const attachedFileChanges = turnFileChanges
+        ? { ...turnFileChanges, turnId: activeTurnId }
+        : undefined
+
       let partialMessageId: string | undefined
+      let stoppedMessageMarked = false
       const updatedMessages = entry.detail.messages.map((message) => {
         if (message.turnId === activeTurnId && message.status === 'streaming') {
           partialMessageId = message.messageId
-          return { ...message, status: 'stopped' as const, stopReason: 'user-stopped' as const }
+          stoppedMessageMarked = true
+          return {
+            ...message,
+            status: 'stopped' as const,
+            stopReason: 'user-stopped' as const,
+            hasProgress,
+            ...(attachedFileChanges ? { fileChanges: attachedFileChanges } : {}),
+          }
         }
         return message
       })
+      const finalMessages =
+        attachedFileChanges && !stoppedMessageMarked
+          ? [
+              ...updatedMessages,
+              {
+                messageId: `msg-stop-files-r${lease.sessionRevision}-${++sequence}`,
+                turnId: activeTurnId,
+                role: 'assistant' as const,
+                content: '',
+                createdAt: nowIso(),
+                status: 'stopped' as const,
+                stopReason: 'user-stopped' as const,
+                hasProgress,
+                fileChanges: attachedFileChanges,
+              },
+            ]
+          : updatedMessages
 
       entry.detail = {
         ...entry.detail,
@@ -3644,8 +3707,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         hasPendingRequest: false,
         pendingRequest: null,
         lastStopReason: 'user-stopped',
+        lastStopHasProgress: hasProgress,
         updatedAt: nowIso(),
-        messages: updatedMessages,
+        messages: finalMessages,
       }
 
       const rev = lease.sessionRevision
@@ -3658,6 +3722,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             turnId: activeTurnId,
             ...(partialMessageId ? { partialMessageId } : {}),
             reason: 'user-stopped',
+            ...(attachedFileChanges ? { fileChanges: attachedFileChanges } : {}),
+            hasProgress,
           },
         },
         {
@@ -3711,11 +3777,20 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         if (input.decision !== 'allow-once' && input.decision !== 'allow-always' && input.decision !== 'deny') {
           return uiErr('INVALID_INPUT', '无效的权限确认选项。')
         }
-        if (input.decision !== 'deny' && pending.approval?.commandIncomplete) {
-          return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作命令信息不完整，为保障安全不允许批准，仅可选择拒绝。')
-        }
-        if (input.decision !== 'deny' && pending.approval && !pending.approval.allowOnceSupported) {
-          return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作暂不支持批准执行，仅可选择拒绝。')
+        if (input.decision !== 'deny') {
+          const approval = (pending as { readonly approval?: ChatApprovalDetails }).approval
+          if (!approval || approval.complete !== true) {
+            return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作审批信息不完整，为保障安全不允许批准，仅可选择拒绝。')
+          }
+          if ((approval.kind === 'delete-file' || approval.kind === 'edit-file') && approval.files.length === 0) {
+            return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前文件操作缺少涉事文件清单，为保障安全不允许批准，仅可选择拒绝。')
+          }
+          if (approval.kind === 'ambiguous-delete' && approval.files.length === 0 && !approval.command?.trim()) {
+            return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前删除操作既缺少文件清单又缺少完整命令，不允许批准，仅可选择拒绝。')
+          }
+          if (approval.kind === 'network' && !approval.networkHost?.trim()) {
+            return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前联网请求未提供目标主机名，为保障安全不允许批准，仅可选择拒绝。')
+          }
         }
         if (input.decision === 'allow-always' && !pending.allowAlwaysSupported) {
           return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作不支持“始终允许”，请选择单次允许或拒绝。')
@@ -3739,14 +3814,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         if (!CHAT_PLAN_DECISIONS.includes(input.decision as ChatPlanDecision)) {
           return uiErr('INVALID_INPUT', '计划确认选择无效，仅支持继续完善或开始执行。')
         }
-        if (input.feedback !== undefined) {
-          if (typeof input.feedback !== 'string') {
-            return uiErr('INVALID_INPUT', '计划修改建议必须为文本。')
-          }
-          if (input.feedback.length > CHAT_QUESTION_LIMITS.maxTextLength) {
-            return uiErr('INVALID_INPUT', '计划修改建议长度超出上限，请精简后再试。')
-          }
-        }
       } else {
         return uiErr('INVALID_INPUT', '不支持的交互响应类型。')
       }
@@ -3761,18 +3828,25 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         requireAuthenticated()?.userId === lease.userId &&
         conversations.get(entry.detail.conversationId) === entry
 
-      if (input.kind === 'plan' && input.decision === 'continue-refining') {
-        const cleanFeedback = typeof input.feedback === 'string' ? input.feedback.trim() : ''
-        const refineMessage: ChatMessageRecord = {
-          messageId: `msg-plan-refine-r${rev}-${sequence}`,
-          turnId,
-          role: 'system',
-          content: cleanFeedback
-            ? `已记录你对当前计划的补充意见（${cleanFeedback}），请继续在输入框完善需求。`
-            : '已退回计划确认，请继续在输入框补充或调整要求。',
-          createdAt: timestamp,
-          status: 'completed',
-        }
+      if (input.kind === 'plan' && pending.kind === 'plan' && input.decision === 'continue-refining') {
+        const existingAssistant = [...entry.detail.messages]
+          .reverse()
+          .find((m) => m.turnId === turnId && m.role === 'assistant')
+        const updatedMessages = existingAssistant
+          ? entry.detail.messages.map((m) =>
+              m.messageId === existingAssistant.messageId ? { ...m, status: 'completed' as const } : m,
+            )
+          : entry.detail.messages
+        const completedPlanMessage: ChatMessageRecord = existingAssistant
+          ? { ...existingAssistant, status: 'completed' }
+          : {
+              messageId: `msg-plan-r${rev}-${sequence}`,
+              turnId,
+              role: 'assistant',
+              content: pending.planMarkdown,
+              createdAt: timestamp,
+              status: 'completed',
+            }
         entry.detail = {
           ...entry.detail,
           runState: 'idle',
@@ -3780,7 +3854,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           hasPendingRequest: false,
           pendingRequest: null,
           updatedAt: timestamp,
-          messages: [...entry.detail.messages, refineMessage],
+          messages: updatedMessages,
         }
         emitSequence(rev, [
           {
@@ -3790,6 +3864,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               conversationId: entry.detail.conversationId,
               requestId: input.requestId,
             },
+          },
+          {
+            event: {
+              type: 'turn-completed',
+              sessionRevision: rev,
+              conversationId: entry.detail.conversationId,
+              turnId,
+              message: completedPlanMessage,
+              contextUsage: entry.detail.contextUsage,
+            },
+            stillValid: isSameScope,
           },
           {
             event: {
@@ -4531,12 +4616,30 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (existingHandle) {
         clearHandle(existingHandle)
       }
+      const normalizedRequest =
+        request.kind === 'permission' && (request as { readonly approval?: ChatApprovalDetails }).approval
+          ? {
+              ...request,
+              approval: {
+                ...request.approval,
+                files: request.approval.files.map((fileItem) => {
+                  if (typeof fileItem.previewDiff !== 'string') return fileItem
+                  const truncated = buildTruncatedDiffResult(fileItem.previewDiff)
+                  return {
+                    ...fileItem,
+                    previewDiff: truncated.text,
+                    previewDiffTruncated: truncated.truncated,
+                  }
+                }),
+              },
+            }
+          : request
       entry.detail = {
         ...entry.detail,
         runState: 'awaiting-answer',
         activeTurnId: request.turnId,
         hasPendingRequest: true,
-        pendingRequest: request,
+        pendingRequest: normalizedRequest,
         updatedAt: nowIso(),
       }
     },
@@ -4556,12 +4659,22 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         seededFileDiffs.set(conversationId, diffMap)
       }
     },
-    simulateTurnInterruption(conversationId, reason, error) {
+    setTurnFileChanges(conversationId, fileChanges) {
+      if (fileChanges === null) {
+        seededTurnFileChanges.delete(conversationId)
+      } else {
+        seededTurnFileChanges.set(conversationId, fileChanges)
+      }
+    },
+    simulateTurnInterruption(conversationId, reason, error, options) {
       const entry = conversations.get(conversationId)
       if (!entry) return
       const rev = currentRevision()
       const handle = activeTurns.get(conversationId)
       const turnId = handle?.turnId ?? entry.detail.activeTurnId ?? `turn-interrupt-r${rev}-${++sequence}`
+      const computedProgress = computeTurnHasProgress(entry.detail, turnId, reason, handle)
+      const hasProgress = reason === 'app-restarted' ? true : (options?.hasProgress ?? computedProgress)
+      const attachedFileChanges = options?.fileChanges
       if (handle) {
         clearHandle(handle)
       }
@@ -4570,11 +4683,20 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       const timestamp = nowIso()
       const isFailure = Boolean(error)
-      const updatedMessages = entry.detail.messages.map((msg) =>
-        msg.turnId === turnId && msg.status === 'streaming'
-          ? { ...msg, status: (isFailure ? 'failed' : 'stopped') as 'failed' | 'stopped', stopReason: reason }
-          : msg,
-      )
+      let attachedToMessage = false
+      const updatedMessages = entry.detail.messages.map((msg) => {
+        if (msg.turnId === turnId && msg.status === 'streaming') {
+          attachedToMessage = true
+          return {
+            ...msg,
+            status: (isFailure ? 'failed' : 'stopped') as 'failed' | 'stopped',
+            stopReason: reason,
+            hasProgress,
+            ...(attachedFileChanges ? { fileChanges: attachedFileChanges } : {}),
+          }
+        }
+        return msg
+      })
       const extraMessages = error
         ? [
             ...updatedMessages,
@@ -4586,10 +4708,27 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               createdAt: timestamp,
               status: 'failed' as const,
               stopReason: reason,
+              hasProgress,
+              ...(attachedFileChanges && !attachedToMessage ? { fileChanges: attachedFileChanges } : {}),
               failure: error,
             },
           ]
-        : updatedMessages
+        : attachedFileChanges && !attachedToMessage
+          ? [
+              ...updatedMessages,
+              {
+                messageId: `msg-interrupt-files-r${rev}-${++sequence}`,
+                turnId,
+                role: 'assistant' as const,
+                content: '',
+                createdAt: timestamp,
+                status: 'stopped' as const,
+                stopReason: reason,
+                hasProgress,
+                fileChanges: attachedFileChanges,
+              },
+            ]
+          : updatedMessages
       entry.detail = {
         ...entry.detail,
         runState: isFailure ? 'failed' : 'idle',
@@ -4597,6 +4736,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         hasPendingRequest: false,
         pendingRequest: null,
         lastStopReason: reason,
+        lastStopHasProgress: hasProgress,
         updatedAt: timestamp,
         messages: extraMessages,
       }
@@ -4610,6 +4750,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
                 turnId,
                 error,
                 stopReason: reason,
+                ...(attachedFileChanges ? { fileChanges: attachedFileChanges } : {}),
+                hasProgress,
               },
             }
           : {
@@ -4619,6 +4761,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
                 conversationId,
                 turnId,
                 reason,
+                ...(attachedFileChanges ? { fileChanges: attachedFileChanges } : {}),
+                hasProgress,
               },
             },
         {

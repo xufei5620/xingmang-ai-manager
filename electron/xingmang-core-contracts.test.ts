@@ -5,14 +5,17 @@ import {
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
   CHAT_INTERACTION_MODES,
   CHAT_PERMISSION_MODES,
+  CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS,
   MOCK_UI_SCENARIOS,
   UI_BACKEND_CAPABILITY_MATRIX,
   UI_BACKEND_CONTRACT_VERSION,
   UI_BACKEND_METHOD_IDS,
   createMockUiBackend,
+  isSafeSystemOpenFileName,
   type BillingDomainEvent,
   type ChatContextUsage,
   type ChatDomainEvent,
+  type ChatInteractiveRequest,
   type ChatMessageRecord,
   type ChatTurnFileChanges,
   type SubscriptionPaymentInput,
@@ -2876,7 +2879,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const longDiff = Array.from({ length: 2100 }, (_, idx) => `+line-${idx + 1}`).join('\n')
     const turnChanges: ChatTurnFileChanges = {
       turnId: 'turn-page-5',
-      totalCount: 4,
+      totalCount: 6,
       complete: true,
       items: [
         {
@@ -2886,6 +2889,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
           linesAdded: 12,
           linesRemoved: 0,
           isText: true,
+          diffAvailable: true,
           outsideProjectFolder: false,
         },
         {
@@ -2895,13 +2899,15 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
           linesAdded: 2100,
           linesRemoved: 1,
           isText: true,
+          diffAvailable: true,
           outsideProjectFolder: false,
         },
         {
           changeId: 'chg-bin-3',
-          relativePath: 'assets/preview.png',
+          relativePath: 'preview.png',
           kind: 'modified',
           isText: false,
+          diffAvailable: false,
           outsideProjectFolder: true,
           sizeBytes: 4096,
         },
@@ -2910,7 +2916,26 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
           relativePath: 'old-temp.txt',
           kind: 'deleted',
           isText: true,
+          diffAvailable: false,
           outsideProjectFolder: false,
+        },
+        {
+          changeId: 'chg-scanned-5',
+          relativePath: 'outputs/generated-summary.txt',
+          kind: 'added',
+          isText: true,
+          diffAvailable: false,
+          outsideProjectFolder: false,
+          sizeBytes: 512,
+        },
+        {
+          changeId: 'chg-html-6',
+          relativePath: 'outputs/preview.html',
+          kind: 'added',
+          isText: true,
+          diffAvailable: false,
+          outsideProjectFolder: false,
+          sizeBytes: 256,
         },
       ],
     }
@@ -2941,6 +2966,14 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
         item: turnChanges.items[3]!,
         diffText: '',
       },
+      'chg-scanned-5': {
+        item: turnChanges.items[4]!,
+        diffText: '',
+      },
+      'chg-html-6': {
+        item: turnChanges.items[5]!,
+        diffText: '',
+      },
     })
 
     // 分页拉取最新 4 条，再向前拉取 4 条；listConversations 摘要绝不包含 historyPagination
@@ -2949,8 +2982,9 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     if (!page1.ok) return
     expect(page1.data.messages).toHaveLength(4)
     expect(page1.data.historyPagination?.hasEarlier).toBe(true)
+    expect('earlierLoadError' in page1.data.historyPagination!).toBe(false)
     expect(page1.data.historyPagination?.nextBeforeMessageId).toBe(page1.data.messages[0]!.messageId)
-    expect(page1.data.messages.at(-1)?.fileChanges?.items).toHaveLength(4)
+    expect(page1.data.messages.at(-1)?.fileChanges?.items).toHaveLength(6)
 
     const page2 = await backend.chat.getConversation({
       conversationId: convId,
@@ -2990,7 +3024,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     })
     expect(!earlierReadFail.ok && earlierReadFail.error.code).toBe('CONVERSATION_READ_FAILED')
 
-    // 3 个纯 ID 接口校验：目录穿越拒收、截断预览、非文本/已删除报错、脚本安全降级、文件夹定位
+    // 3 个纯 ID 接口校验：目录穿越拒收、diffAvailable:false、白名单系统打开与非白名单定位
     for (const badChangeId of ['../secret.txt', 'C:\\Windows\\win.ini', 'a/b.ts', 'file:///etc/passwd']) {
       const badDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: badChangeId })
       const badOpen = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: badChangeId })
@@ -3008,16 +3042,56 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(!binDiff.ok && binDiff.error.code).toBe('FILE_CHANGE_NOT_TEXT')
     const delDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-del-4' })
     expect(!delDiff.ok && delDiff.error.code).toBe('FILE_CHANGE_DELETED')
+    const scannedDiff = await backend.chat.getFileChangeDiff({ conversationId: convId, changeId: 'chg-scanned-5' })
+    expect(!scannedDiff.ok && scannedDiff.error.code).toBe('FILE_CHANGE_DIFF_UNAVAILABLE')
 
     const openDoc = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: 'chg-doc-1' })
     expect(openDoc.ok && openDoc.data.action).toBe('opened-in-system-app')
+    const openScanned = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: 'chg-scanned-5' })
+    expect(openScanned.ok && openScanned.data.action).toBe('opened-in-system-app')
     const openScript = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: 'chg-script-2' })
     expect(openScript.ok && openScript.data.action).toBe('revealed-in-folder')
+    const openHtml = await backend.chat.openFileChangeInSystemApp({ conversationId: convId, changeId: 'chg-html-6' })
+    expect(openHtml.ok && openHtml.data.action).toBe('revealed-in-folder')
     const revealDoc = await backend.chat.revealFileChangeInFolder({ conversationId: convId, changeId: 'chg-doc-1' })
     expect(revealDoc.ok && revealDoc.data.revealed).toBe(true)
+    expect(CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS.includes('.md')).toBe(true)
+    expect(isSafeSystemOpenFileName('report.pdf')).toBe(true)
+    expect(isSafeSystemOpenFileName('page.html')).toBe(false)
+    expect(isSafeSystemOpenFileName('vector.svg')).toBe(false)
+    expect(isSafeSystemOpenFileName('macro.docm')).toBe(false)
 
-    // 2. 批准卡片硬规则：commandIncomplete 或 allowOnceSupported === false 时严禁批准，且保留原 pendingRequest
+    // 2. 批准卡片硬规则（2688-1, 2688-2, 2688-6, previewDiff 截断）：
+    //    3 个负向用例（缺少 approval、complete:false、delete-file 清单不全且无完整命令）及 network 缺 host 均严禁批准且保留原请求
     const rev = backend.getSessionRevision()
+    const missingApprovalReq = {
+      kind: 'permission',
+      requestId: 'req-missing-approval',
+      conversationId: convId,
+      turnId: 'turn-missing-approval',
+      sessionRevision: rev,
+      toolName: 'Bash',
+      allowAlwaysSupported: false,
+      createdAt: new Date().toISOString(),
+    } as unknown as ChatInteractiveRequest
+    backend.mockChat.injectPendingRequest(convId, missingApprovalReq)
+    const blockedMissingApproval = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-missing-approval',
+      decision: 'allow-once',
+    })
+    expect(!blockedMissingApproval.ok && blockedMissingApproval.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+    const stillMissingApproval = await backend.chat.getConversation({ conversationId: convId })
+    expect(stillMissingApproval.ok && stillMissingApproval.data.pendingRequest?.requestId).toBe('req-missing-approval')
+    const denyMissingApproval = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-missing-approval',
+      decision: 'deny',
+    })
+    expect(denyMissingApproval.ok && denyMissingApproval.data.runState).toBe('idle')
+
     backend.mockChat.injectPendingRequest(convId, {
       kind: 'permission',
       requestId: 'req-incomplete-1',
@@ -3027,11 +3101,16 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       toolName: 'Bash',
       allowAlwaysSupported: false,
       approval: {
-        kind: 'ambiguous-delete',
-        aiPurpose: undefined,
-        command: 'rm -rf "$TARGET"',
-        commandIncomplete: true,
-        files: [],
+        kind: 'command',
+        aiPurpose: '清理构建临时目录',
+        command: 'rm -rf "$TARGET" && echo done',
+        files: [
+          {
+            displayName: 'long.txt',
+            outsideProjectFolder: false,
+            previewDiff: longDiff,
+          },
+        ],
         folderName: 'workspace-demo',
         trashDisposition: 'unknown',
         subagent: {
@@ -3041,11 +3120,18 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
         },
         queuePosition: 1,
         queueTotal: 2,
-        mustShowCommand: true,
-        allowOnceSupported: false,
+        showCommandReasons: [{ code: 'chained-commands', commandCount: 2 }],
+        complete: false,
       },
       createdAt: new Date().toISOString(),
     })
+
+    const injectedPreview = await backend.chat.getConversation({ conversationId: convId })
+    expect(
+      injectedPreview.ok &&
+        injectedPreview.data.pendingRequest?.kind === 'permission' &&
+        injectedPreview.data.pendingRequest.approval.files[0]?.previewDiffTruncated,
+    ).toBe(true)
 
     const blockedAllowOnce = await backend.chat.respondInteractiveRequest({
       kind: 'permission',
@@ -3065,7 +3151,139 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     })
     expect(denyRes.ok && denyRes.data.runState).toBe('idle')
 
-    // 3. 计划确认卡片：continue-refining 回到输入框 & start-execution 完成本轮
+    backend.mockChat.injectPendingRequest(convId, {
+      kind: 'permission',
+      requestId: 'req-incomplete-delete-1',
+      conversationId: convId,
+      turnId: 'turn-incomplete-delete-1',
+      sessionRevision: rev,
+      toolName: 'Bash',
+      allowAlwaysSupported: false,
+      approval: {
+        kind: 'delete-file',
+        aiPurpose: '删除目标文件',
+        files: [],
+        folderName: 'workspace-demo',
+        trashDisposition: 'permanent',
+        queuePosition: 1,
+        queueTotal: 1,
+        showCommandReasons: [{ code: 'missing-purpose' }],
+        complete: true,
+      },
+      createdAt: new Date().toISOString(),
+    })
+    const blockedEmptyDelete = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-incomplete-delete-1',
+      decision: 'allow-once',
+    })
+    expect(!blockedEmptyDelete.ok && blockedEmptyDelete.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+    await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-incomplete-delete-1',
+      decision: 'deny',
+    })
+
+    // ambiguous-delete 清单不全但命令完整且 complete:true -> 直接展开命令，允许批准
+    backend.mockChat.injectPendingRequest(convId, {
+      kind: 'permission',
+      requestId: 'req-ambiguous-delete-ok',
+      conversationId: convId,
+      turnId: 'turn-ambiguous-delete-ok',
+      sessionRevision: rev,
+      toolName: 'Bash',
+      allowAlwaysSupported: false,
+      approval: {
+        kind: 'ambiguous-delete',
+        aiPurpose: '清理临时输出目录',
+        command: 'rm -rf ./dist-temp',
+        files: [],
+        folderName: 'workspace-demo',
+        trashDisposition: 'permanent',
+        queuePosition: 1,
+        queueTotal: 1,
+        showCommandReasons: [{ code: 'ambiguous-delete' }],
+        complete: true,
+      },
+      createdAt: new Date().toISOString(),
+    })
+    const allowedAmbiguousDelete = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-ambiguous-delete-ok',
+      decision: 'allow-once',
+    })
+    expect(allowedAmbiguousDelete.ok && allowedAmbiguousDelete.data.runState).toBe('idle')
+
+    // network 无 networkHost 拒绝批准，有 networkHost 允许批准
+    backend.mockChat.injectPendingRequest(convId, {
+      kind: 'permission',
+      requestId: 'req-network-missing-host',
+      conversationId: convId,
+      turnId: 'turn-network-missing-host',
+      sessionRevision: rev,
+      toolName: 'WebFetch',
+      allowAlwaysSupported: false,
+      approval: {
+        kind: 'network',
+        aiPurpose: '访问外部接口获取文档',
+        files: [],
+        trashDisposition: 'unknown',
+        queuePosition: 1,
+        queueTotal: 1,
+        showCommandReasons: [{ code: 'requires-elevation' }],
+        complete: true,
+      },
+      createdAt: new Date().toISOString(),
+    })
+    const blockedNetwork = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-network-missing-host',
+      decision: 'allow-once',
+    })
+    expect(!blockedNetwork.ok && blockedNetwork.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+    await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-network-missing-host',
+      decision: 'deny',
+    })
+
+    backend.mockChat.injectPendingRequest(convId, {
+      kind: 'permission',
+      requestId: 'req-network-ok',
+      conversationId: convId,
+      turnId: 'turn-network-ok',
+      sessionRevision: rev,
+      toolName: 'WebFetch',
+      allowAlwaysSupported: false,
+      approval: {
+        kind: 'network',
+        aiPurpose: '抓取公开接口说明',
+        networkHost: 'docs.example.com',
+        files: [],
+        trashDisposition: 'unknown',
+        queuePosition: 1,
+        queueTotal: 1,
+        showCommandReasons: [],
+        complete: true,
+      },
+      createdAt: new Date().toISOString(),
+    })
+    const allowedNetwork = await backend.chat.respondInteractiveRequest({
+      kind: 'permission',
+      conversationId: convId,
+      requestId: 'req-network-ok',
+      decision: 'allow-once',
+    })
+    expect(allowedNetwork.ok && allowedNetwork.data.runState).toBe('idle')
+
+    // 3. 计划确认卡片：continue-refining 回到输入框、发出 turn-completed 且不插入系统提示消息
+    const beforeRefineDetail = await backend.chat.getConversation({ conversationId: convId })
+    const messageCountBeforeRefine = beforeRefineDetail.ok ? beforeRefineDetail.data.messages.length : -1
     backend.mockChat.injectPendingRequest(convId, {
       kind: 'plan',
       requestId: 'req-plan-1',
@@ -3076,15 +3294,23 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       planMarkdown: '1. 新增契约类型\n2. 补充离线测试',
       createdAt: new Date().toISOString(),
     })
+    const refineEventsStart = events.length
     const refineRes = await backend.chat.respondInteractiveRequest({
       kind: 'plan',
       conversationId: convId,
       requestId: 'req-plan-1',
       decision: 'continue-refining',
-      feedback: '先保留现有字段兼容',
     })
     expect(refineRes.ok && refineRes.data.runState).toBe('idle')
-    expect(events.some((ev) => ev.type === 'turn-completed' && ev.turnId === 'turn-plan-1')).toBe(false)
+    const afterRefineDetail = await backend.chat.getConversation({ conversationId: convId })
+    expect(afterRefineDetail.ok && afterRefineDetail.data.messages).toHaveLength(messageCountBeforeRefine)
+    const refineEvents = events.slice(refineEventsStart)
+    expect(refineEvents.map((ev) => ev.type)).toEqual([
+      'interactive-request-resolved',
+      'turn-completed',
+      'conversation-updated',
+    ])
+    expect(refineEvents.some((ev) => ev.type === 'turn-completed' && ev.turnId === 'turn-plan-1')).toBe(true)
 
     backend.mockChat.injectPendingRequest(convId, {
       kind: 'plan',
@@ -3105,24 +3331,60 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(execPlanRes.ok && execPlanRes.data.runState).toBe('idle')
     expect(events.some((ev) => ev.type === 'turn-completed' && ev.turnId === 'turn-plan-2')).toBe(true)
 
-    // 4. 停止/中断原因区分：user-stopped vs network-disconnected vs tool-exited vs app-restarted & excludesSubagents
-    const stopSend = await backend.chat.sendMessage({ conversationId: convId, text: '测试停止原因' })
+    // 4. 停止/中断原因区分 + 没做完也有 fileChanges + hasProgress 精确判定 + TOOL_EXITED/APP_RESTARTED 为 continue 且不可重试
+    const partialStopChanges: ChatTurnFileChanges = {
+      turnId: 'turn-partial-stop',
+      totalCount: 1,
+      complete: true,
+      items: [turnChanges.items[0]!],
+    }
+    const stopSend = await backend.chat.sendMessage({ conversationId: convId, text: '测试未产出前停止' })
     expect(stopSend.ok && stopSend.data.accepted).toBe(true)
+    backend.mockChat.setTurnFileChanges(convId, partialStopChanges)
     const stopped = await backend.chat.stopTurn({ conversationId: convId })
     expect(stopped.ok).toBe(true)
     const stopEvent = events.filter((ev) => ev.type === 'turn-stopped').at(-1)
     expect(stopEvent?.type === 'turn-stopped' && stopEvent.reason).toBe('user-stopped')
+    expect(stopEvent?.type === 'turn-stopped' && stopEvent.hasProgress).toBe(false)
+    expect(stopEvent?.type === 'turn-stopped' && stopEvent.fileChanges?.items).toHaveLength(1)
+    const afterEmptyStop = await backend.chat.getConversation({ conversationId: convId })
+    expect(afterEmptyStop.ok && afterEmptyStop.data.lastStopHasProgress).toBe(false)
 
-    backend.mockChat.simulateTurnInterruption(convId, 'tool-exited', {
-      code: 'TOOL_EXITED',
-      customerMessage: 'Codex 已退出，未完成的部分需要手动继续',
-      retryable: true,
-      actionHint: 'retry',
-    })
+    backend.mockChat.simulateTurnInterruption(
+      convId,
+      'tool-exited',
+      {
+        code: 'TOOL_EXITED',
+        customerMessage: 'Codex 已退出，未完成的部分需要手动继续',
+        retryable: false,
+        actionHint: 'continue',
+      },
+      { hasProgress: true, fileChanges: partialStopChanges },
+    )
     const toolFailEvent = events.filter((ev) => ev.type === 'turn-failed').at(-1)
     expect(toolFailEvent?.type === 'turn-failed' && toolFailEvent.stopReason).toBe('tool-exited')
+    expect(toolFailEvent?.type === 'turn-failed' && toolFailEvent.hasProgress).toBe(true)
+    expect(toolFailEvent?.type === 'turn-failed' && toolFailEvent.fileChanges?.items).toHaveLength(1)
     const afterToolExit = await backend.chat.getConversation({ conversationId: convId })
     expect(afterToolExit.ok && afterToolExit.data.lastStopReason).toBe('tool-exited')
+    expect(afterToolExit.ok && afterToolExit.data.lastStopHasProgress).toBe(true)
+
+    backend.mockChat.simulateTurnInterruption(
+      convId,
+      'app-restarted',
+      {
+        code: 'APP_RESTARTED',
+        customerMessage: '软件已退出过，未完成的部分需要手动继续。',
+        retryable: false,
+        actionHint: 'continue',
+      },
+      { hasProgress: false },
+    )
+    const appRestartFailEvent = events.filter((ev) => ev.type === 'turn-failed').at(-1)
+    expect(appRestartFailEvent?.type === 'turn-failed' && appRestartFailEvent.stopReason).toBe('app-restarted')
+    expect(appRestartFailEvent?.type === 'turn-failed' && appRestartFailEvent.hasProgress).toBe(true)
+    const afterAppRestart = await backend.chat.getConversation({ conversationId: convId })
+    expect(afterAppRestart.ok && afterAppRestart.data.lastStopHasProgress).toBe(true)
 
     const knownUsageWithFlag: ChatContextUsage = {
       status: 'known',

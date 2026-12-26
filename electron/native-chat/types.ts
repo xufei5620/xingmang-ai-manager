@@ -18,11 +18,13 @@ export type UiActionHint =
   | 'configure-tool'
   | 'choose-other-payment'
   | 'retry'
+  | 'continue'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {
   readonly code: TCode
   readonly customerMessage: string
+  /** 仅表示换个时间或网络恢复后有可能成功，严禁据此自动重发；对话页给出「继续」还是「重试」按钮以该轮的 `hasProgress` 为准。 */
   readonly retryable: boolean
   readonly actionHint?: UiActionHint
 }
@@ -108,6 +110,7 @@ export type ChatErrorCode =
   | 'FILE_CHANGE_NOT_FOUND'
   | 'FILE_CHANGE_NOT_TEXT'
   | 'FILE_CHANGE_DELETED'
+  | 'FILE_CHANGE_DIFF_UNAVAILABLE'
   | 'TOOL_EXITED'
   | 'APP_RESTARTED'
   | 'TURN_ALREADY_RUNNING'
@@ -674,6 +677,7 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   FILE_CHANGE_NOT_FOUND: true,
   FILE_CHANGE_NOT_TEXT: true,
   FILE_CHANGE_DELETED: true,
+  FILE_CHANGE_DIFF_UNAVAILABLE: true,
   TOOL_EXITED: true,
   APP_RESTARTED: true,
   TURN_ALREADY_RUNNING: true,
@@ -779,6 +783,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   FILE_CHANGE_NOT_FOUND: '未找到对应的文件改动记录。',
   FILE_CHANGE_NOT_TEXT: '该文件不是纯文本格式，请在系统中打开查看。',
   FILE_CHANGE_DELETED: '该文件已被删除，无法查看或打开。',
+  FILE_CHANGE_DIFF_UNAVAILABLE: '该文件的改动暂无对比内容，可直接用系统软件打开查看。',
   TOOL_EXITED: '当前对话工具已退出，未完成的部分需要手动继续。',
   APP_RESTARTED: '软件已退出过，未完成的部分需要手动继续。',
   TURN_ALREADY_RUNNING: '正在回答上一条消息，请等待完成或先停止。',
@@ -846,8 +851,8 @@ const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, 
   NETWORK_ERROR: 'retry',
   PROVIDER_RESPONSE_FAILED: 'retry',
   CONVERSATION_READ_FAILED: 'retry',
-  TOOL_EXITED: 'retry',
-  APP_RESTARTED: 'retry',
+  TOOL_EXITED: 'continue',
+  APP_RESTARTED: 'continue',
 }
 
 const RETRYABLE_ERROR_CODES = new Set<NativeChatErrorCode>([
@@ -857,8 +862,6 @@ const RETRYABLE_ERROR_CODES = new Set<NativeChatErrorCode>([
   'COMPACTION_FAILED',
   'VOICE_INPUT_UNAVAILABLE',
   'CONVERSATION_READ_FAILED',
-  'TOOL_EXITED',
-  'APP_RESTARTED',
 ])
 
 export function isPermissionMode(value: unknown): value is ChatPermissionMode {

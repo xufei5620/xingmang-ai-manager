@@ -21,12 +21,14 @@ export type UiActionHint =
   | 'configure-tool'
   | 'choose-other-payment'
   | 'retry'
+  | 'continue'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {
   readonly code: TCode
   /** 仅返回给客户看得懂的中文原因，严禁包含内部路径、堆栈、技术词或任何凭据。 */
   readonly customerMessage: string
+  /** 仅表示换个时间或网络恢复后有可能成功，严禁据此自动重发；对话页给出「继续」还是「重试」按钮以该轮的 `hasProgress` 为准。 */
   readonly retryable: boolean
   readonly actionHint?: UiActionHint
 }

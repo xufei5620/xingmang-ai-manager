@@ -337,16 +337,16 @@ export type ChatContextUsage =
       readonly windowTokens: number
       readonly reason: 'before-first-reply' | 'usage-unreported'
     }
-    | {
-        readonly status: 'known'
-        readonly usedTokens: number
-        readonly windowTokens: number
-        readonly percentage: number
-        readonly estimated: boolean
-        readonly critical: boolean
-        readonly excludesSubagents?: boolean
-        readonly breakdown: readonly ChatContextUsageBreakdownRow[]
-      }
+  | {
+      readonly status: 'known'
+      readonly usedTokens: number
+      readonly windowTokens: number
+      readonly percentage: number
+      readonly estimated: boolean
+      readonly critical: boolean
+      readonly excludesSubagents?: boolean
+      readonly breakdown: readonly ChatContextUsageBreakdownRow[]
+    }
 
 export const CHAT_ACTIVITY_KINDS = [
   'thinking',
@@ -387,6 +387,7 @@ export interface ChatActivityRecord {
   readonly output?: string
   readonly outputTruncated?: boolean
   readonly connectorName?: string
+  /** 在 `subagent` 步骤里表示该子智能体自身；在其他步骤里表示该步骤归属于哪个子智能体。 */
   readonly subagent?: ChatSubagentRef
 }
 
@@ -400,14 +401,82 @@ export const CHAT_FILE_CHANGE_SCAN_LIMITS = {
   maxDiffPreviewLines: 2_000,
 } as const
 
+/** 允许直接调用系统默认软件打开的只读文件后缀白名单（常见文档、表格、演示、图片、音视频及纯文本），与主进程共享，不在白名单内的改动文件一律降级为在文件夹中定位。 */
+export const CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS = [
+  '.txt',
+  '.md',
+  '.markdown',
+  '.log',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.ini',
+  '.conf',
+  '.rtf',
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.odt',
+  '.xls',
+  '.xlsx',
+  '.ods',
+  '.ppt',
+  '.pptx',
+  '.odp',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.tif',
+  '.tiff',
+  '.heic',
+  '.heif',
+  '.avif',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.oga',
+  '.opus',
+  '.flac',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.m4v',
+] as const
+
+export function isSafeSystemOpenFileName(relativeName: string): boolean {
+  if (typeof relativeName !== 'string') return false
+  const normalized = relativeName.replaceAll('\\', '/').trim()
+  if (!normalized || normalized.endsWith('/') || normalized.includes('..') || normalized.includes('\0')) {
+    return false
+  }
+  const baseName = normalized.split('/').pop() ?? ''
+  const dotIndex = baseName.lastIndexOf('.')
+  if (dotIndex <= 0) return false
+  const extension = baseName.slice(dotIndex).toLowerCase()
+  return (CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS as readonly string[]).includes(extension)
+}
+
 export interface ChatFileChangeItem {
   readonly changeId: string
+  /** 项目文件夹内的文件放相对位置；当 `outsideProjectFolder === true` 时仅放文件名，绝不放完整目录位置。 */
   readonly relativePath: string
   readonly previousRelativePath?: string
   readonly kind: ChatFileChangeKind
   readonly linesAdded?: number
   readonly linesRemoved?: number
   readonly isText: boolean
+  /** 若为 `false`（例如靠命令前后扫描发现、没有改前内容的文件），界面不展开对比，直接用系统软件打开或定位文件夹。 */
+  readonly diffAvailable: boolean
   readonly outsideProjectFolder: boolean
   readonly sizeBytes?: number
 }
@@ -470,24 +539,36 @@ export interface ChatApprovalFileItem {
   readonly displayName: string
   readonly sizeBytes?: number
   readonly outsideProjectFolder: boolean
+  /** 与 `getFileChangeDiff` 共用同一行数与字节上限的只读改动预览；是否被截短由 `previewDiffTruncated` 标出。 */
   readonly previewDiff?: string
+  readonly previewDiffTruncated?: boolean
 }
+
+export type ChatApprovalShowCommandReason =
+  | { readonly code: 'missing-purpose' }
+  | { readonly code: 'chained-commands'; readonly commandCount: number }
+  | { readonly code: 'requires-elevation' }
+  | { readonly code: 'outside-project-folder' }
+  | { readonly code: 'ambiguous-delete' }
 
 export interface ChatApprovalDetails {
   readonly kind: ChatApprovalKind
   readonly aiPurpose?: string
   readonly command?: string
-  readonly commandIncomplete?: boolean
   readonly files: readonly ChatApprovalFileItem[]
   readonly folderName?: string
   readonly folderHoverLabel?: string
+  /** 当 `kind === 'network'` 时必填纯主机名；缺失或为空视为内容不完整，仅可拒绝。 */
+  readonly networkHost?: string
   readonly connectorName?: string
   readonly trashDisposition: ChatTrashDisposition
   readonly subagent?: ChatSubagentRef
   readonly queuePosition: number
   readonly queueTotal: number
-  readonly mustShowCommand: boolean
-  readonly allowOnceSupported: boolean
+  /** 为空数组时可折叠命令；非空时须直接展开命令原文并逐条展示对应提示标签。 */
+  readonly showCommandReasons: readonly ChatApprovalShowCommandReason[]
+  /** 命令与文件清单等审批详情是否完整；仅当为 `true` 时允许「允许一次」，其余仅可拒绝。 */
+  readonly complete: boolean
 }
 
 export const CHAT_PLAN_DECISIONS = ['continue-refining', 'start-execution'] as const
@@ -514,7 +595,7 @@ export interface ChatPermissionPromptRequest {
   readonly toolName: string
   readonly summary?: string
   readonly allowAlwaysSupported: boolean
-  readonly approval?: ChatApprovalDetails
+  readonly approval: ChatApprovalDetails
   readonly createdAt: string
 }
 
@@ -594,7 +675,6 @@ export type ChatInteractiveResponseInput =
       readonly conversationId: string
       readonly requestId: string
       readonly decision: ChatPlanDecision
-      readonly feedback?: string
       readonly sessionRevision?: number
     }
 
@@ -651,6 +731,7 @@ export type ChatErrorCode =
   | 'FILE_CHANGE_NOT_FOUND'
   | 'FILE_CHANGE_NOT_TEXT'
   | 'FILE_CHANGE_DELETED'
+  | 'FILE_CHANGE_DIFF_UNAVAILABLE'
   | 'TOOL_EXITED'
   | 'APP_RESTARTED'
   | 'TURN_ALREADY_RUNNING'
@@ -674,8 +755,11 @@ export interface ChatMessageRecord {
   readonly status: 'streaming' | 'completed' | 'stopped' | 'failed'
   readonly toolName?: string
   readonly activity?: ChatActivityRecord
+  /** 该轮消息附带的文件改动清单，与同类轮次结束事件携带的是同一份数据。 */
   readonly fileChanges?: ChatTurnFileChanges
   readonly stopReason?: ChatTurnStopReason
+  /** 该轮结束前是否已产生实质进展（做过一步或出过任意字含思考）；老记录缺省时界面按 `true` 处理。 */
+  readonly hasProgress?: boolean
   readonly failure?: UiDomainError<ChatErrorCode>
 }
 
@@ -697,6 +781,8 @@ export interface ChatConversationSummary {
   readonly contextUsage: ChatContextUsage
   readonly hasPendingRequest: boolean
   readonly lastStopReason?: ChatTurnStopReason | null
+  /** 最近一次中止或失败的轮次在结束前是否已产生实质进展；老记录缺省时界面按 `true` 处理。 */
+  readonly lastStopHasProgress?: boolean
   readonly nativeAppAccess: ChatNativeAppAccessInfo
   readonly createdAt: string
   readonly updatedAt: string
@@ -711,7 +797,6 @@ export interface ChatGetConversationInput {
 export interface ChatConversationHistoryPagination {
   readonly hasEarlier: boolean
   readonly nextBeforeMessageId: string | null
-  readonly earlierLoadError?: UiDomainError<ChatErrorCode> | null
 }
 
 export interface ChatConversationDetail extends ChatConversationSummary {
@@ -945,6 +1030,8 @@ export type ChatDomainEvent =
       readonly turnId: string
       readonly partialMessageId?: string
       readonly reason?: ChatTurnStopReason
+      readonly fileChanges?: ChatTurnFileChanges
+      readonly hasProgress: boolean
     }
   | {
       readonly type: 'turn-failed'
@@ -953,6 +1040,8 @@ export type ChatDomainEvent =
       readonly turnId: string
       readonly error: UiDomainError<ChatErrorCode>
       readonly stopReason?: ChatTurnStopReason
+      readonly fileChanges?: ChatTurnFileChanges
+      readonly hasProgress: boolean
     }
   | {
       readonly type: 'voice-input-state-changed'
