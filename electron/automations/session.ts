@@ -733,6 +733,7 @@ export function createAutomationSession(
   let loading: Promise<void> | null = null
   let loadFailures = 0
   let restored = false
+  let newer = false
   let cancelReload = () => {}
 
   async function load(startOver: boolean): Promise<void> {
@@ -767,6 +768,12 @@ export function createAutomationSession(
       if (closed) return
       environment.onError(error)
       loadFailures += 1
+      // 新版本写的，更新以前再读多少次也一样：马上说一次，不再每分钟读。
+      if (error instanceof AutomationStoreError && error.code === 'STORAGE_NEWER') {
+        if (!newer) announceFile('load', '任务由新版本保存，更新星芒 AI 后才会运行')
+        newer = true
+        return
+      }
       // 头一次多半自己会好，第二次还不行才打扰客户，只提醒一次。
       if (loadFailures === 2) announceFile('load', '任务读取失败，暂时不会运行')
       cancelReload = setTimer(() => void ready().catch(() => undefined), RELOAD_DELAY_MS)

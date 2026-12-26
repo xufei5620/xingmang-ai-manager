@@ -160,7 +160,8 @@ export function AutomationsPage(props: AutomationsPageProps) {
         <PageHeader title="自动任务" />
         <div className="automations-loading" role="status">
           {loadError === undefined && <><span className="xm-running-mark"><Icon name="loader-circle" size={18} /></span>正在读取</>}
-          {loadError?.damaged === false && <><span>{loadError.text}</span><Button onClick={props.onReload}>重新读取</Button></>}
+          {loadError?.newer && <><span>{loadError.text}</span>{props.onOpenUpdates && <Button onClick={props.onOpenUpdates}>前往更新</Button>}</>}
+          {loadError?.damaged === false && !loadError.newer && <><span>{loadError.text}</span><Button onClick={props.onReload}>重新读取</Button></>}
           {loadError?.damaged && (
             <>
               <span>任务文件已损坏，无法读取<small>重新开始后，之前的自动任务和执行记录会看不到。</small></span>

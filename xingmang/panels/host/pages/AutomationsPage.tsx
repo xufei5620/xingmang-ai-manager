@@ -36,7 +36,10 @@ export function watchAutomations(
     .then((result) => {
       if (!current || heard) return
       if (result.ok) onOverview(result.data)
-      else onError({ text: result.error.customerMessage, damaged: result.error.code === 'STORAGE_DAMAGED' })
+      else {
+        const { code, customerMessage } = result.error
+        onError({ text: customerMessage, damaged: code === 'STORAGE_DAMAGED', ...(code === 'STORAGE_NEWER' ? { newer: true } : {}) })
+      }
     })
     .catch(() => { if (current && !heard) onError({ text: '自动任务读取失败', damaged: false }) })
   return () => {
@@ -45,7 +48,7 @@ export function watchAutomations(
   }
 }
 
-function AutomationsHostPage({ domains, platform, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
+function AutomationsHostPage({ domains, platform, openFeatures, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
   const api = domains.automations
   const [overview, setOverview] = useState<AutomationOverview | null>(null)
   const [loadError, setLoadError] = useState<AutomationLoadError>()
@@ -89,6 +92,7 @@ function AutomationsHostPage({ domains, platform, showToast, navigate, openConve
         setAttempt((count) => count + 1)
       }}
       onOpenConversation={(id) => (openConversation ? openConversation(id) : navigate('history'))}
+      onOpenUpdates={openFeatures.has('updates') ? () => navigate('updates') : undefined}
       onNotify={showToast}
     />
   )
