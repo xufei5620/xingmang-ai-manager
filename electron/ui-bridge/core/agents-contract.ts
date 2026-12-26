@@ -1,0 +1,143 @@
+// 不要改这里。这一份抄自 xingmang/core/agents-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
+import type { UiResult, UiUnsubscribe } from './common'
+
+/** AI 智能体页管的九个工具。命令行和桌面端各算一个。 */
+export const AGENT_TOOL_IDS = [
+  'deepseek',
+  'codex',
+  'claude',
+  'grok',
+  'antigravity',
+  'codex-desktop',
+  'claude-desktop',
+  'workbuddy',
+  'antigravity-desktop',
+] as const
+
+export type AgentToolId = (typeof AGENT_TOOL_IDS)[number]
+
+export type AgentInstallStep = 'runtime' | 'download' | 'install' | 'configure'
+
+export interface AgentToolProgress {
+  readonly kind: 'waiting' | 'running'
+  readonly task: 'install' | 'update' | 'uninstall'
+  readonly step: AgentInstallStep
+  /** 报不出百分比时是 null，不编数字。 */
+  readonly percent: number | null
+  /** 已经交给系统安装程序，或者这个工具本来就停不下来。 */
+  readonly cancellable: boolean
+}
+
+export interface AgentToolFailure {
+  readonly kind: 'failed'
+  /** 失败的是哪一件，“重试”就再做这一件。 */
+  readonly task: 'install' | 'update'
+  readonly shortLabel: string
+  readonly title: string
+  readonly detail: string
+}
+
+export type AgentToolStatus =
+  | { readonly kind: 'checking' }
+  /** 没检测出来，不等于没装。 */
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'not-installed' }
+  | AgentToolProgress
+  | AgentToolFailure
+  | {
+      readonly kind: 'installed'
+      readonly version: string | null
+      readonly updateVersion: string | null
+    }
+
+/** 星芒账号，或者这家自己的官方账号。客户自己填的密钥照旧能用，这里是 null，不替他改。 */
+export type AgentSourceId = 'account' | 'official'
+
+export interface AgentToolSnapshot {
+  readonly id: AgentToolId
+  readonly status: AgentToolStatus
+  readonly sources: readonly AgentSourceId[]
+  readonly source: AgentSourceId | null
+  /** 改过来源或型号时工具还开着，重新打开才生效。 */
+  readonly needsRestart: boolean
+  /** 当前型号；这里改不了的工具是 null。 */
+  readonly modelId: string | null
+  /** 安装位置，用户文件夹已经换成代号，不是完整路径。 */
+  readonly locationLabel: string | null
+  readonly canOpenLocation: boolean
+  readonly canReinstall: boolean
+  readonly canUninstall: boolean
+}
+
+export interface AgentsSnapshot {
+  /** 界面上怎么称呼现在登录的这种账号。 */
+  readonly accountLabel: string
+  readonly tools: readonly AgentToolSnapshot[]
+}
+
+export type AgentsErrorCode =
+  | 'TOOL_BUSY'
+  | 'NOT_SUPPORTED'
+  | 'NOT_CANCELLABLE'
+  | 'READ_FAILED'
+
+export interface AgentToolInput {
+  readonly toolId: AgentToolId
+}
+
+export interface AgentInstallInput {
+  readonly toolIds: readonly AgentToolId[]
+}
+
+export interface AgentSetSourceInput extends AgentToolInput {
+  readonly source: AgentSourceId
+}
+
+export interface AgentSetModelInput extends AgentToolInput {
+  readonly modelId: string
+}
+
+export interface AgentsAccepted {
+  readonly accepted: true
+}
+
+export type AgentsDomainEvent =
+  | {
+      readonly type: 'snapshot-changed'
+      readonly sessionRevision: number
+      readonly snapshot: AgentsSnapshot
+    }
+  /** 做完了、没做成，或者要客户自己动手的一句话。 */
+  | {
+      readonly type: 'notice'
+      readonly sessionRevision: number
+      readonly toolId: AgentToolId
+      readonly tone: 'success' | 'problem'
+      readonly message: string
+    }
+
+/**
+ * AI 智能体页。装、更新、卸载、切换、打开都先回“开始了”，进度走 `snapshot-changed`，结果走 `notice`。
+ * 工具编号只能是上面九个，路径、命令、密钥都不经过这里。
+ */
+export interface AgentsDomainService {
+  /** 手上现有的情况，马上就回；还没检测完的那几个是 `checking`。 */
+  getSnapshot(): Promise<UiResult<AgentsSnapshot, AgentsErrorCode>>
+  /** 重新看一遍装没装、有没有新版本。 */
+  recheck(): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  install(input: AgentInstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  cancelInstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  update(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 只卸程序，工具的配置和历史对话留在本机。 */
+  uninstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 在记着的项目文件夹里打开；没有就新建一个。DeepSeek 没有自己的窗口，在对话里用。 */
+  launch(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 换之前先备份，换不成退回原样。 */
+  setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 当前账号能给这个工具用的型号。 */
+  listModels(input: AgentToolInput): Promise<UiResult<readonly string[], AgentsErrorCode>>
+  setModel(input: AgentSetModelInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  openLocation(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  subscribe(listener: (event: AgentsDomainEvent) => void): UiUnsubscribe
+}

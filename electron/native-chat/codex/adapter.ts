@@ -124,7 +124,7 @@ export const CODEX_PERMISSION_BOUNDARIES: readonly NativeChatPermissionBoundaryE
     readScope: 'unconstrained-machine',
     readScopeDescription: 'Codex on-request + workspace-write 仅约束写边界于项目目录，沙箱内只读命令不会逐条弹窗，AI 仍可读取这台电脑上的其他文件',
     writeScope: 'workspace-only',
-    writeScopeDescription: '对应 approvalPolicy="on-request" + workspace-write（writableRoots 仅限当前项目目录，系统临时目录可写，networkAccess=false；曾在 Codex 里点过「总是允许」的命令不再询问）：越界写入、联网及高风险执行先经单次确认',
+    writeScopeDescription: '对应 approvalPolicy="on-request" + workspace-write（writableRoots 仅限当前项目目录，系统临时目录可写，networkAccess=false；曾在 Codex 里点过「总是允许」的命令不再询问）：越界写入、联网及高风险执行先经单次确认；Windows 上的沙箱约束较弱，不保证每次联网都先问',
     evidenceRef: 'docs/1.0/m1-02-codex-permission-boundaries.md#codex-ask',
     unconstrainedWarning: DEFAULT_UNCONSTRAINED_READ_WARNING,
   },
@@ -165,7 +165,8 @@ export interface CodexNativeChatAdapterOptions {
   readonly resolveAttachment?: NativeChatAttachmentResolver
   /**
    * `ask` normally lets Codex write inside the project without a question.
-   * This keeps the sandbox read-only, so that every single write is asked for.
+   * This keeps the sandbox read-only, so that every single write is asked for,
+   * and on Windows every command as well.
    */
   readonly askBeforeEveryWrite?: boolean
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>) => void
@@ -340,8 +341,44 @@ function buildThreadConfigOverrides(): Record<string, unknown> {
   }
 }
 
-function toCodexApprovalPolicy(mode: 'ask' | 'full-access'): 'on-request' | 'never' {
-  return mode === 'full-access' ? 'never' : 'on-request'
+/**
+ * What of the customer's own settings could act without a question. A hook can
+ * answer for them, a connector tool may call itself harmless, and a command
+ * that keeps running takes further input under the first approval. The
+ * connectors are only known by name after Codex has put its settings together.
+ */
+async function buildAskEveryWriteOverrides(
+  client: CodexAppServerClient, cwd: string, request: { readonly timeoutMs: number; readonly signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const reply = await client.request('config/read', { includeLayers: false, cwd }, request)
+  if (!isRecord(reply) || !isRecord(reply.config)) {
+    throw new NativeChatAdapterError('PROVIDER_RESPONSE_FAILED', 'Codex did not report its settings')
+  }
+  const servers = isRecord(reply.config.mcp_servers) ? Object.keys(reply.config.mcp_servers) : []
+  return {
+    'features.hooks': false,
+    // A helper cannot ask the customer. All its writes would be refused in their name.
+    'agents.enabled': false,
+    // Codex reports input to a running command only after it has arrived, and
+    // without its sandbox it does not ask first. So nothing runs with a
+    // terminal, and then there is nothing that takes input.
+    'features.unified_exec_tty': false,
+    'features.write_stdin_approval': true,
+    'features.skill_mcp_dependency_install': false,
+    ...(servers.length ? { mcp_servers: Object.fromEntries(servers.map(name => [name, { enabled: false }])) } : {}),
+  }
+}
+
+/**
+ * `on-request` leaves whatever fits into the sandbox unasked. On Linux and
+ * macOS a closed sandbox lets a command do nothing but read. The one on Windows
+ * promises less, so there every single command has to be asked for.
+ */
+export function toCodexApprovalPolicy(
+  mode: 'ask' | 'full-access', askBeforeEveryWrite: boolean, platform: NodeJS.Platform,
+): 'on-request' | 'untrusted' | 'never' {
+  if (mode === 'full-access') return 'never'
+  return askBeforeEveryWrite && platform === 'win32' ? 'untrusted' : 'on-request'
 }
 
 function toCodexThreadSandbox(
@@ -435,7 +472,7 @@ export function assessAppliedCodexPermission(
     : normalizeSandboxType(rawSandbox)
 
   if (expectedMode === 'ask') {
-    if (approvalPolicy !== 'on-request') return failResult
+    if (approvalPolicy !== toCodexApprovalPolicy('ask', requireReadOnly, platform)) return failResult
     if (approvalsReviewer !== 'user') return failResult
     if (!sandboxObj || !sandboxType) return failResult
     const networkAccess =
@@ -776,6 +813,11 @@ function createTurnState(
   }
 }
 
+/** Two threads may use the same number for an item. */
+function helperItem(threadId: string, itemId: string): string {
+  return JSON.stringify([threadId, itemId])
+}
+
 function declinePendingApprovalSync(pending: PendingCodexApproval): void {
   try {
     switch (pending.method) {
@@ -809,18 +851,13 @@ function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
   }
 }
 
-// The contents stay out of the approval: they are not what is being asked, and
-// a long patch would otherwise count as a request that cannot be read in full.
-// They are the only thing left out. Any other field must reach the service,
-// which refuses what it does not know.
+// The approval itself names no file, so it takes them from this step. The whole
+// list goes on as it is: the service refuses any field that it does not know.
 function readFileChangeTargets(item: Record<string, unknown>): unknown {
-  const known = ['id', 'type', 'status', 'changes']
+  // The released 0.177.4 adds the two times, though its own types do not list them.
+  const known = ['id', 'type', 'status', 'changes', 'startedAtMs', 'completedAtMs']
   if (!Array.isArray(item.changes) || Object.keys(item).some((key) => !known.includes(key))) return null
-  return item.changes.map((change) => {
-    if (!isRecord(change)) return null
-    const { diff: _contents, ...target } = change
-    return target
-  })
+  return item.changes
 }
 
 export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOptions): CodexNativeChatAdapter {
@@ -1026,6 +1063,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         resolveCommand: options.resolveCommand,
       })
     } catch (error) {
+      if (error instanceof NativeChatAdapterError && error.actionHint === 'install-tool') throw error
       if (isToolNotInstalledError(error)) {
         throw new NativeChatAdapterError('TOOL_NOT_INSTALLED', NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_NOT_INSTALLED, {
           retryable: false,
@@ -1375,12 +1413,34 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               children.set(eventThreadId, { ...children.get(eventThreadId), turnId: subTurnId })
             }
           }
+        } else if (method === 'item/started' && isRecord(params.item) && params.item.type === 'fileChange') {
+          // The request for approval names the item only, not the files.
+          const itemId = readNonEmptyString(params.item.id)
+          if (itemId && session.activeTurn?.subagents.get(eventThreadId)?.number) {
+            session.activeTurn.fileChanges.set(helperItem(eventThreadId, itemId), readFileChangeTargets(params.item))
+          }
         } else if (method === 'turn/completed') {
           session.subagentThreads.set(eventThreadId, null)
           const child = session.activeTurn?.subagents.get(eventThreadId)
           if (child) delete child.turnId
+          for (const [approvalId, pending] of session.activeTurn?.pendingApprovals ?? []) {
+            if (!isRecord(pending.params) || pending.params.threadId !== eventThreadId) continue
+            session.activeTurn?.pendingApprovals.delete(approvalId)
+            declinePendingApprovalSync(pending)
+          }
         }
       }
+      return
+    }
+
+    // Input for a running command can only be refused, so what got through was
+    // never asked about. Another version of Codex may not ask at all.
+    if (
+      askBeforeEveryWrite && method === 'item/commandExecution/terminalInteraction' && params.stdin !== ''
+      && session.activeTurn && !session.activeTurn.settled
+    ) {
+      logEvent('warn', 'codex.adapter.unasked-terminal-input', { nativeSessionId: session.nativeSessionId })
+      failTurnForPermissionMismatch(session, session.activeTurn, 'ask', readNonEmptyString(params.turnId))
       return
     }
 
@@ -1731,6 +1791,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         turnId,
         requestId: turn.requestId,
         ...(finalText ? { text: redactStringForContext(finalText, session) } : {}),
+        ...(turn.finalAnswer !== null ? { lastMessageOnly: true } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         stopReason: status === 'interrupted' ? 'interrupted' : 'completed',
       }, session)
@@ -1855,6 +1916,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       return declineMethodDefault(method)
     }
     const turn = session.activeTurn
+    let helper: { threadId: string; number: number } | undefined
     if (isRecord(params)) {
       const reqThreadId = readNonEmptyString(params.threadId)
       if (reqThreadId && reqThreadId !== session.threadId) {
@@ -1865,12 +1927,15 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
             : method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval'
               ? 'subagent_file_change_denied'
               : null
-        if (
-          actionType && child?.number && child.turnId && child.turnId === params.turnId
-          && turn.turnId && turn.startedEmitted && turn.permissionVerified && !turn.settled
-        ) {
-          // Never forward a helper's command, paths or native identifiers, and
-          // never put this denial in the set of approvals the user can answer.
+        // Only a helper that this very turn has started may ask, and only for
+        // what the main AI could ask for as well.
+        const known = child?.number && child.turnId && child.turnId === params.turnId
+          && turn.turnId && turn.startedEmitted && turn.permissionVerified && !turn.settled ? child.number : undefined
+        if (known && (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval')) {
+          helper = { threadId: reqThreadId, number: known }
+        } else if (known && actionType && turn.turnId) {
+          // The older requests do not say enough for a card. Never forward the
+          // helper's command, paths or native identifiers with the denial.
           emitAdapterEvent({
             type: 'action-completed',
             nativeSessionId: session.nativeSessionId,
@@ -1879,13 +1944,13 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
             actionId: randomUUID(),
             actionType,
             status: 'canceled',
-            output: { subagentNumber: child.number },
+            output: { subagentNumber: known },
           }, session)
         }
-        return declineMethodDefault(method)
+        if (!helper) return declineMethodDefault(method)
       }
       const reqTurnId = readNonEmptyString(params.turnId)
-      if (reqTurnId && turn.turnId && reqTurnId !== turn.turnId) {
+      if (!helper && reqTurnId && turn.turnId && reqTurnId !== turn.turnId) {
         return declineMethodDefault(method)
       }
     }
@@ -1937,7 +2002,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     const approvalId = `${String(rpcId)}-${randomUUID().slice(0, 8)}`
     const reqRecord = isRecord(params) ? params : {}
-    const turnId = readNonEmptyString(reqRecord.turnId) ?? turn.turnId ?? undefined
+    const turnId = (helper ? null : readNonEmptyString(reqRecord.turnId)) ?? turn.turnId ?? undefined
+    const itemId = readNonEmptyString(reqRecord.itemId)
     const toolName =
       method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval'
         ? 'commandExecution'
@@ -1975,7 +2041,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         ...(turnId ? { turnId } : {}),
         requestId: turn.requestId,
         approvalId,
-        ...(readNonEmptyString(reqRecord.itemId) ? { actionId: String(reqRecord.itemId) } : {}),
+        // A helper's steps are not shown, so there is none to point at.
+        ...(helper ? { subagentNumber: helper.number } : itemId ? { actionId: itemId } : {}),
         toolName,
         summary: redactStringForContext(rawSummary, session),
         ...(method === 'mcpServer/elicitation/request' && readNonEmptyString(reqRecord.serverName)
@@ -1985,9 +2052,12 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           // Known secrets are removed on the way out, but paths must stay exact:
           // with the home directory abbreviated, nobody can tell whether this
           // stays inside the project, and the customer could only ever refuse.
-          arguments: method === 'item/fileChange/requestApproval'
-            ? { ...params, changes: turn.fileChanges.get(readNonEmptyString(params.itemId) ?? '') ?? null }
-            : params,
+          arguments: {
+            ...params,
+            ...(helper ? { threadId: session.threadId, turnId } : {}),
+            ...(method === 'item/fileChange/requestApproval'
+              ? { changes: turn.fileChanges.get(helper ? helperItem(helper.threadId, itemId ?? '') : itemId ?? '') ?? null } : {}),
+          },
         } : {}),
         allowedDecisions: ['allow-once', 'deny'] as const,
       }, session)
@@ -2139,8 +2209,14 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     try {
       const requestedThreadId = readNonEmptyString(params.input.nativeSessionId)
       const isResume = requestedThreadId !== null
-      const approvalPolicy = toCodexApprovalPolicy(requestedPermission)
+      const approvalPolicy = toCodexApprovalPolicy(requestedPermission, askBeforeEveryWrite, platform)
       const sandbox = toCodexThreadSandbox(requestedPermission, askBeforeEveryWrite)
+      const config = {
+        ...buildThreadConfigOverrides(),
+        ...(askBeforeEveryWrite ? await buildAskEveryWriteOverrides(client, params.input.projectFolder, {
+          timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal,
+        }) : {}),
+      }
 
       let openReplyRaw: unknown
       if (isResume) {
@@ -2153,7 +2229,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               approvalsReviewer: 'user',
               sandbox,
               ...(params.input.modelId ? { model: params.input.modelId } : {}),
-              config: buildThreadConfigOverrides(),
+              config,
             },
             { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
           )
@@ -2200,7 +2276,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
             approvalPolicy,
             approvalsReviewer: 'user',
             sandbox,
-            config: buildThreadConfigOverrides(),
+            config,
           },
           { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
         )
@@ -2318,7 +2394,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       userHome: options.userHome,
     })
     if (askBeforeEveryWrite && hasStandingCodexApprovals(homeCtx.codexHome, input.projectFolder, homeCtx.userHome)) {
-      const message = '你在 Codex 里允许过一些命令以后不再询问，这里没法做到每次都先问你。请改用 Claude，或在 Codex 里去掉这些允许。'
+      const message = '你的 Codex 或这个项目里有自己的命令规则（以后不再询问），这里没法做到每次都先问你。请改用 Claude，或去掉这些规则。'
       throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', message, { customerMessage: message, retryable: false })
     }
     const command = await resolveCodexExecutableOrThrow()
@@ -2469,7 +2545,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         {
           threadId: session.threadId,
           input: turnInputItems,
-          approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode),
+          approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode, askBeforeEveryWrite, platform),
           approvalsReviewer: 'user',
           sandboxPolicy: toCodexTurnSandboxPolicy(effectivePermissionMode, session.projectFolder, askBeforeEveryWrite),
           model: effectiveModelId,

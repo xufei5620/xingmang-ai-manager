@@ -9,7 +9,7 @@ export interface UiBridgeChannelPolicy {
 }
 
 /**
- * 1.0 隔离 IPC 通道策略全表（M1-26a）：键为全部 70 条 invoke 通道字面量，漏写或拼错即触发编译报错。
+ * 1.0 隔离 IPC 通道策略全表（M1-26a）：键为全部 78 条 invoke 通道字面量，漏写或拼错即触发编译报错。
  *
  * - 登录、注销、注册、重置、切换账号及前置能力探测为 `account: 'none'`，避免与 `accounts.quiesce()` 等待 `accountWork.whenIdle()` 产生死锁；
  * - 改密与踢出当前设备可能结束当前会话，为 `account: 'scoped-may-end-session'`；
@@ -24,6 +24,8 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:account.reauthenticate': { log: 'secret', account: 'none' },
   'xingmang-ui:account.getRememberedLogin': { log: 'secret', account: 'none' },
   'xingmang-ui:account.clearRememberedLogin': { log: 'normal', account: 'none' },
+  'xingmang-ui:account.copyResetTemporaryPassword': { log: 'normal', account: 'none' },
+  'xingmang-ui:account.cancelTwoFactorLogin': { log: 'normal', account: 'none' },
   'xingmang-ui:account.sendRegistrationCode': { log: 'secret', account: 'none' },
   'xingmang-ui:account.register': { log: 'secret', account: 'none' },
   'xingmang-ui:account.sendPasswordResetCode': { log: 'secret', account: 'none' },
@@ -74,6 +76,10 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:chat.updateConversationOptions': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.sendMessage': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.stopTurn': { log: 'normal', account: 'scoped' },
+  'xingmang-ui:chat.updateConversation': { log: 'secret', account: 'scoped' },
+  'xingmang-ui:chat.removeConversation': { log: 'normal', account: 'scoped' },
+  'xingmang-ui:chat.exportConversation': { log: 'normal', account: 'scoped' },
+  'xingmang-ui:chat.resetConversationRecords': { log: 'normal', account: 'scoped' },
   'xingmang-ui:chat.respondInteractiveRequest': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.openInNativeApp': { log: 'normal', account: 'scoped' },
   'xingmang-ui:chat.forkConversationToCli': { log: 'normal', account: 'scoped' },
@@ -89,5 +95,13 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:window.minimize': { log: 'quiet-success', account: 'none' },
   'xingmang-ui:window.toggleMaximize': { log: 'quiet-success', account: 'none' },
   'xingmang-ui:window.close': { log: 'quiet-success', account: 'none' },
+  'xingmang-ui:window.setThemeChoice': { log: 'normal', account: 'none' },
+  'xingmang-ui:window.openLink': { log: 'normal', account: 'none' },
   'xingmang-ui:window.reportReady': { log: 'quiet-success', account: 'none' },
+  'xingmang-ui:recovery.reportFailure': { log: 'normal', account: 'none' },
+  'xingmang-ui:recovery.getInfo': { log: 'quiet-success', account: 'none' },
+  'xingmang-ui:recovery.reload': { log: 'normal', account: 'none' },
+  'xingmang-ui:recovery.exportReport': { log: 'normal', account: 'none' },
+  'xingmang-ui:recovery.openReportFolder': { log: 'normal', account: 'none' },
+  'xingmang-ui:recovery.returnToClassic': { log: 'normal', account: 'none' },
 }

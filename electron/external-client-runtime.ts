@@ -8,6 +8,7 @@ import {
   buildClaudeDesktopInstallFailureMessage, classifyClaudeDesktopInstallFailure, isPlainClaudeDesktopInstallMessage,
 } from './claude-desktop-install-failure'
 import { describeClaudeDesktopMsixDownload, installClaudeDesktopFromBucket, installClaudeDesktopFromOfficial } from './claude-desktop-msix-installer'
+import { addWindowsDesktopAppxPackage } from './codex-desktop-appx'
 import { describeDesktopBucketFallback, DesktopBucketUnavailableError, type DesktopBucketOptions } from './desktop-package-bucket'
 import {
   cleanCommandOutput, CommandRunnerError, runCommand, trustedCommandEnvironment,
@@ -39,6 +40,7 @@ import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } fr
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode } from './windows-elevation'
 import { pathWithinWindowsRoot, resolveWindowsMachinePaths, type WindowsMachinePaths } from './windows-machine-paths'
+import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
 
 // 每一轮检测只看还在管的那几家：已下架的 OpenCode（yoyo 2026-12-06）不再核签名、不再比新版（external-client-contract.ts）。
 const tools: readonly ExternalToolId[] = externalToolIds
@@ -97,6 +99,8 @@ interface LocatedClient {
 }
 interface Inspection { clients: LocatedClient[]; errors: Partial<Record<ExternalToolId, string>>; timings?: ExternalClientInventoryTimings }
 interface InspectionScope {
+  /** 工作台只允许补装缺失的应用。读到过安装痕迹却认不出是哪一份时，不能当作没装。 */
+  requireKnownInstallation?: boolean
   /** 只给展示用的检测：可以认之前验过、文件没变的签名（Mac 上只认几分钟内的）。装、打开从不传。 */
   reuseSignatures?: boolean
   /**
@@ -115,6 +119,27 @@ interface InspectionScope {
 /** 判断应用包变没变要看的那几项；fs.Stats 本身就满足。 */
 interface BundleEntryStats { dev: number; ino: number; mtimeMs: number; size: number; isFile(): boolean }
 interface LaunchPlan extends CommandSpec { cwd?: string; env: NodeJS.ProcessEnv; windowsHide: boolean }
+
+interface WorkbenchClaudeInstallRequest {
+  readonly assertInstallAllowed: () => void | Promise<void>
+  /** 本机探测和落盘前的目录检查也会等待，结束时同步核对发起安装的账号及开关。 */
+  readonly assertInstallCurrent?: () => void
+  readonly signal?: AbortSignal
+  readonly update?: never
+}
+
+// 下载期间客户可能自己装好了，也可能已经换账号。两种情况都不能再试另一个下载源。
+class WorkbenchInstallStopped extends Error {
+  constructor(readonly outcome: { installed: ExternalClientRuntimeStatus } | { error: unknown }) {
+    super('Claude Desktop 安装已停止')
+  }
+}
+
+interface ClaudeDesktopDownload {
+  signal: AbortSignal
+  beforeDownload?: () => Promise<void>
+  assertCurrent?: () => void
+}
 
 export interface ExternalClientRuntimeOptions {
   installationQueue?: InstallationQueue
@@ -747,7 +772,12 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
   const queue = options.installationQueue ?? new InstallationQueue()
   const launchProcess = options.launchProcess ?? launchDetached
   const resolveMachinePaths = options.resolveMachinePaths ?? resolveWindowsMachinePaths
-  const jobs = new Map<ExternalToolId, { promise: Promise<ExternalClientRuntimeStatus>; observers: Set<(event: ExternalClientInstallProgress) => void>; last: ExternalClientInstallProgress | null }>()
+  const jobs = new Map<ExternalToolId, {
+    promise: Promise<ExternalClientRuntimeStatus>
+    observers: Set<(event: ExternalClientInstallProgress) => void>
+    last: ExternalClientInstallProgress | null
+    workbench?: WorkbenchClaudeInstallRequest
+  }>()
   // 正在打开的那几家：连点两下合成一次；同一家的安装要等它打开完再动手（见 install）。
   const launches = new Map<ExternalToolId, Promise<ExternalClientLaunchResult>>()
   const installCancellations = new InstallCancellationRegistry()
@@ -870,6 +900,15 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
       const rawErrors = record(data.errors)
       for (const tool of tools) if (textValue(rawErrors[tool])) errors[tool] = textValue(rawErrors[tool])!
     }
+    if (scope.requireKnownInstallation && scope.only) {
+      const tool = scope.only
+      if (data.errors === undefined || (tool in record(data.errors) && !errors[tool])
+        || data.clients.length > 100 || data.clients.some((item) => record(item).tool !== tool)
+        || (data.rejected !== undefined && !Array.isArray(data.rejected))) throw new Error('客户端安装检测结果不完整')
+      if (Array.isArray(data.rejected) && data.rejected.length > 0) {
+        errors[tool] ??= `已有 ${definitions[tool].name} 安装记录，但无法核实应用位置`
+      }
+    }
     const scriptErrors = { ...errors }
     const details = scriptErrorDetails(data.errorDetails)
     const clients: LocatedClient[] = []
@@ -943,8 +982,10 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
       const programs = tool === 'workbuddy' ? workBuddyPrograms : [{ edition: undefined, bundle: definitions[tool].bundle, bundleId: definitions[tool].bundleId }]
       for (const definition of programs) for (const directory of ['/Applications', path.posix.join(userHome, 'Applications')]) {
         const candidate = path.posix.join(directory, definition.bundle)
+        let foundBundle = false
         try {
           const canonical = await verifyPath(candidate, 'directory')
+          foundBundle = true
           const info = await verifyPath(path.posix.join(canonical, 'Contents', 'Info.plist'), 'file')
           // `systemOptions()` defaults to trustedOnly for the Windows inventory probe,
           // where it resolves the executable from a trusted system directory and rejects
@@ -984,6 +1025,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           if (scope.firstCopy) break
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors[tool] = errorText(error)
+          else if (scope.requireKnownInstallation && foundBundle) errors[tool] = '已找到应用，但无法核实安装信息'
         }
       }
     }
@@ -1069,8 +1111,10 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
    * 整轮结果：接着自动连时主进程读的是那一份，不并进去就还当它没装。这次起跑以后作废过的（刚装、刚卸、刚打开）
    * 不并，免得拿旧的盖了新的。展示用的检测，签名照整轮那样可以认之前验过、文件没变的。
    */
-  async function scanOne(tool: ExternalToolId): Promise<ExternalClientRuntimeStatus> {
+  async function scanOne(tool: ExternalToolId, { requireKnownInstallation }: Pick<InspectionScope, 'requireKnownInstallation'> = {}): Promise<ExternalClientRuntimeStatus> {
     if (!isExternalToolId(tool)) throw new Error('未知客户端')
+    // 工作台据此决定是否展示安装入口，与安装前的检查一致，不借用经典首页的签名、更新或盘点缓存。
+    if (requireKnownInstallation) return status(tool, await inspect({ only: tool, requireKnownInstallation }), { executable: null, reason: null })
     const generation = scanGeneration
     const [inspection, winget] = await Promise.all([inspect({ only: tool, reuseSignatures: true }), resolveWinget()])
     const [entry] = await withUpdateOffers([status(tool, inspection, winget)])
@@ -1085,13 +1129,18 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
    * 放进去是整个改名（跨盘时先拷到旁边的临时名字再改名），哪一步停下都不会留下半个应用，
    * 所以从头到尾都接受取消，不封存。
    */
-  async function installOnMac(tool: ExternalToolId, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void, signal: AbortSignal): Promise<void> {
+  async function installOnMac(
+    tool: ExternalToolId, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void,
+    { signal, beforeDownload, assertCurrent }: ClaudeDesktopDownload, beforeNewInstall?: () => Promise<void>,
+  ): Promise<void> {
     await options.assertDiskSpace?.(`${definitions[tool].name} 安装失败`)
+    assertCurrent?.()
     await (options.installMacosDesktopApp ?? installMacosDesktopApp)({
       tool, architecture, userHome, environment: options.env ?? process.env, fetch: options.fetch ?? fetch,
       runProcess: (plan) => execute({ executable: plan.executable, argv: [...plan.argv] }, { env: environment(), trustedOnly: false, timeoutMs: plan.timeoutMs, maxOutputBytes: 2 * 1024 * 1024, signal }),
       onProgress: (event) => report(event.phase, event.message, event.percent),
       signal,
+      ...(beforeNewInstall ? { beforeDownload, beforeNewInstall, assertNewInstallCurrent: assertCurrent } : {}),
       // Claude Desktop、OpenCode 先从星芒自己的存储桶下（国内直连）；只有问官方那一路接下载线路。
       ...(options.bucketDownloads ? { bucket: options.bucketDownloads } : {}),
       ...(options.withDownloadRoute ? { withVendorDownloadRoute: options.withDownloadRoute } : {}),
@@ -1137,25 +1186,36 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
    * 却没装上时也返回 false：系统自带的安装组件不一定和它是同一种装法，后面几路照存储桶上线前那样走一遍。
    * 只有客户自己取消、取消了授权、盘满了这几样原样交出：换一路也救不了。
    */
-  async function installClaudeDesktopFromBucketOnWindows(report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void, cancellation: InstallCancellationHandle): Promise<boolean> {
+  async function installClaudeDesktopFromBucketOnWindows(
+    report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void,
+    cancellation: InstallCancellationHandle, { signal, beforeDownload, assertCurrent }: ClaudeDesktopDownload,
+    installPackage?: typeof addWindowsDesktopAppxPackage,
+  ): Promise<boolean> {
     const bucket = options.bucketDownloads
     if (!bucket || (architecture !== 'x64' && architecture !== 'arm64')) return false
     try {
       await options.assertDiskSpace?.(`${definitions.claudeDesktop.name} 安装失败`)
+      assertCurrent?.()
       await (options.installClaudeDesktopFromBucket ?? installClaudeDesktopFromBucket)({
-        architecture, fetch: options.fetch ?? fetch,
+        ...(installPackage ? { installPackage } : {}),
+        architecture, fetch: guardedWorkbenchFetch(options.fetch ?? fetch, signal, beforeDownload, assertCurrent),
         windowsExecutionMode: options.windowsExecutionMode ?? 'trusted-only', runCommand: execute, env: options.env,
         resolveMachinePaths, resolvePowerShellExecutable: options.resolvePowerShellExecutable,
         onProgress: (event) => report(event.phase, event.message, event.percent),
         // 下载、核对安装包时点取消就停；交给 Windows 装的那一步不停，同官网那一路。
-        signal: cancellation.signal,
-        onInstallStarting: () => cancellation.seal(installSealReason('claudeDesktop')),
+        signal,
+        onInstallStarting: installPackage ? undefined : () => cancellation.seal(installSealReason('claudeDesktop')),
       })
       return true
     } catch (error) {
-      if (cancellation.cancelled) throw error
+      signal.throwIfAborted()
+      if (error instanceof WorkbenchInstallStopped) throw error
       if (!(error instanceof DesktopBucketUnavailableError) && isPlainClaudeDesktopInstallMessage(errorText(error))) {
         throw installationError(errorText(error), error)
+      }
+      // 工作台的备用来源仍是同一个 MSIX。部署失败后不要再下载一份、再请求一次授权。
+      if (installPackage && !(error instanceof DesktopBucketUnavailableError)) {
+        throw installationError(buildClaudeDesktopInstallFailureMessage(classifyClaudeDesktopInstallFailure(errorText(error)), { wingetTried: false }), error)
       }
       // 交给 Windows 装的那一步封存了取消；换下一路下载时又能取消了。
       cancellation.unseal()
@@ -1168,24 +1228,37 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
    * 从 Claude 官网下离线安装包装。两路都没装上时把原因归成客户分得清的一句，原话挂在
    * originalError 上进运行日志。
    */
-  async function installClaudeDesktopOnWindows(wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void, cancellation: InstallCancellationHandle): Promise<void> {
+  async function installClaudeDesktopOnWindows(
+    wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void,
+    cancellation: InstallCancellationHandle, { signal, beforeDownload, assertCurrent }: ClaudeDesktopDownload,
+    installPackage?: typeof addWindowsDesktopAppxPackage,
+  ): Promise<void> {
     const wingetTried = wingetFailure !== undefined
     try {
       await options.assertDiskSpace?.(`${definitions.claudeDesktop.name} 安装失败`)
       // 接上加速线路要一会儿，先换上这一路的第一句，免得还停在上一路那句。
       report('downloading', describeClaudeDesktopMsixDownload(wingetTried, { percent: 0 }), 0)
-      const run = () => (options.installClaudeDesktopFromOfficial ?? installClaudeDesktopFromOfficial)({
-        architecture, wingetTried, fetch: options.fetch ?? fetch,
-        windowsExecutionMode: options.windowsExecutionMode ?? 'trusted-only', runCommand: execute, env: options.env,
-        resolveMachinePaths, resolvePowerShellExecutable: options.resolvePowerShellExecutable,
-        onProgress: (event) => report(event.phase, event.message, event.percent),
-        // 下载、核对安装包时点取消就停；交给 Windows 装的那一步不停，见 onInstallStarting。
-        signal: cancellation.signal,
-        onInstallStarting: () => cancellation.seal(installSealReason('claudeDesktop')),
-      })
+      const run = async () => {
+        if (beforeDownload) await beforeDownload()
+        assertCurrent?.()
+        return (options.installClaudeDesktopFromOfficial ?? installClaudeDesktopFromOfficial)({
+          ...(installPackage ? { installPackage } : {}),
+          architecture, wingetTried, fetch: guardedWorkbenchFetch(options.fetch ?? fetch, signal, beforeDownload, assertCurrent),
+          windowsExecutionMode: options.windowsExecutionMode ?? 'trusted-only', runCommand: execute, env: options.env,
+          resolveMachinePaths, resolvePowerShellExecutable: options.resolvePowerShellExecutable,
+          onProgress: (event) => report(event.phase, event.message, event.percent),
+          // 下载、核对安装包时点取消就停；交给 Windows 装的那一步不停，见 onInstallStarting。
+          signal,
+          onInstallStarting: installPackage ? undefined : () => cancellation.seal(installSealReason('claudeDesktop')),
+        })
+      }
+      // 启动下载线路和等线路接好是两个时间点，两边都要确认还是发起安装的账号。
+      if (options.withDownloadRoute && beforeDownload) await beforeDownload()
+      assertCurrent?.()
       await (options.withDownloadRoute ? options.withDownloadRoute(run) : run())
     } catch (error) {
-      if (cancellation.cancelled) throw error
+      signal.throwIfAborted()
+      if (error instanceof WorkbenchInstallStopped) throw error
       const detail = error instanceof Error ? error.message : String(error)
       const message = isPlainClaudeDesktopInstallMessage(detail)
         ? errorText(error)
@@ -1193,15 +1266,30 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
       throw installationError(message, wingetTried ? { winget: wingetFailure, official: error } : error)
     }
   }
-  function install(tool: ExternalToolId, onProgress?: (event: ExternalClientInstallProgress) => void, request?: DesktopAppUpdateRequest): Promise<ExternalClientRuntimeStatus> {
+  function install(tool: ExternalToolId, onProgress?: (event: ExternalClientInstallProgress) => void, request?: DesktopAppUpdateRequest | WorkbenchClaudeInstallRequest): Promise<ExternalClientRuntimeStatus> {
     if (!isExternalToolId(tool)) return Promise.reject(new Error('未知客户端'))
+    const workbench = request && 'assertInstallAllowed' in request ? request : undefined
+    if (workbench && (tool !== 'claudeDesktop' || workbench.update !== undefined || typeof workbench.assertInstallAllowed !== 'function')) {
+      return Promise.reject(new Error('工作台仅支持安装 Claude Desktop'))
+    }
+    const busy = () => Promise.reject<ExternalClientRuntimeStatus>(new Error(`${definitions[tool].name} 正在安装或更新，请稍后重试`))
     const existing = jobs.get(tool)
     if (existing) {
+      // 共用同一个工具的队列及取消键，但不能让经典更新、工作台不同账号的安装互相借用授权。
+      if (existing.workbench?.assertInstallAllowed !== workbench?.assertInstallAllowed
+        || existing.workbench?.assertInstallCurrent !== workbench?.assertInstallCurrent
+        || existing.workbench?.signal !== workbench?.signal) return busy()
       if (onProgress) { existing.observers.add(onProgress); if (existing.last) { try { onProgress(existing.last) } catch { /* Observer errors cannot interrupt installation. */ } } }
       return existing.promise
     }
+    // 另一份 runtime 若持有同一队列里的任务，无法验证它的授权。检查与入队之间不能再调外部回调：
+    // enqueue 同键会直接返回对方的结果，连本次任务里的资格复核也不会执行。
+    if (tool === 'claudeDesktop') {
+      const { activeKeys, pendingKeys } = queue.snapshot()
+      if (activeKeys.includes(installKey(tool)) || pendingKeys.includes(installKey(tool))) return busy()
+    }
     const observers = new Set(onProgress ? [onProgress] : [])
-    const job = { promise: null as unknown as Promise<ExternalClientRuntimeStatus>, observers, last: null as ExternalClientInstallProgress | null }
+    const job = { promise: null as unknown as Promise<ExternalClientRuntimeStatus>, observers, last: null as ExternalClientInstallProgress | null, workbench }
     const report = (phase: ExternalClientInstallProgress['phase'], message: string, percent: number | null = null) => {
       job.last = { tool, phase, message, percent }
       for (const observer of observers) { try { observer(job.last) } catch { /* UI failures cannot change an installer outcome. */ } }
@@ -1209,6 +1297,10 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     // 句柄在入队之前登记：排在别的安装后面等待时也要能取消（同命令行工具）。重复点击
     // 走上面的 existing，不会再登记第二个把这一个挤掉。
     const cancellation = installCancellations.begin(installKey(tool))
+    const signal = workbench?.signal ? AbortSignal.any([cancellation.signal, workbench.signal]) : cancellation.signal
+    const download: ClaudeDesktopDownload = workbench
+      ? createWorkbenchDownloadGuard(signal, workbench.assertInstallAllowed, workbench.assertInstallCurrent)
+      : { signal }
     // 取消是客户自己按的，不是装失败：换成统一的一句，界面认得出来，不弹错误框。
     const cancelled = () => {
       const error = new InstallCancelledError(`${definitions[tool].name} 安装已取消`)
@@ -1217,21 +1309,24 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     }
     let started = false
     const launchAhead = launches.get(tool)
-    report('queued', `${definitions[tool].name} 已加入安装队列`)
+    const announceQueued = () => report('queued', `${definitions[tool].name} 已加入安装队列`)
     job.promise = queue.enqueue(installKey(tool), async () => {
       started = true
+      if (!job.last) announceQueued()
       try {
         // 点安装之前这一家已经在打开（打开不排这条队）：等它交给系统再动它的文件。只等点安装之前
         // 那一次：之后点的打开反过来在等这次安装（见 launch），两边都等对方就互相等死了。
         await launchAhead?.catch(() => undefined)
         // 排着队时点的取消已经让这一项直接出队了；这里兜底，这时什么都还没动。
-        cancellation.throwIfCancelled()
+        download.signal.throwIfAborted()
         report('checking', `正在检测 ${definitions[tool].name}`)
-        const [before, winget] = await Promise.all([inspect(), resolveWinget()])
-        cancellation.throwIfCancelled()
+        // Windows 工作台只接受星芒自己核验的 MSIX，外部安装器不能保证不升级、不启动、不关闭已有应用。
+        const scope: InspectionScope = workbench ? { only: tool, requireKnownInstallation: true } : {}
+        const [before, winget] = await Promise.all([inspect(scope), workbench ? { executable: null, reason: null } : resolveWinget()])
+        download.signal.throwIfAborted()
         const current = status(tool, before, winget)
         // 更新只在 Mac 上有：Windows 上点不到「可更新到 v…」，照旧当安装。
-        if (current.installed && request?.update && platform === 'darwin') {
+        if (!workbench && current.installed && request?.update && platform === 'darwin') {
           const { unchanged } = await updateOnMac(tool, current, request, report, cancellation)
           report('checking', '正在验证安装结果')
           const after = (await withUpdateOffers([status(tool, await inspect(), winget)]))[0]
@@ -1242,11 +1337,33 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         }
         if (current.installed) { report('completed', '客户端已安装，无需重复安装', 100); return current }
         if (current.detectionError) throw new Error(installStateMessage(current.detectionError))
+        if (workbench && current.detectionError !== null) throw new Error('无法确认 Claude Desktop 的安装状态，请重新检测')
         if (!current.installSupported) throw new Error(current.installHint || '当前系统不支持一键安装')
-        if (platform === 'darwin') await installOnMac(tool, report, cancellation.signal)
+        const { beforeDownload, assertCurrent } = download
+        if (beforeDownload) await beforeDownload()
+        // 下载和 Windows 第一次部署都可能跨越账号或开关变更。资格检查也要等，之后再现查本机，
+        // 避免在等待期间客户自己装好的那一份上继续部署。
+        const beforeNewInstall = beforeDownload ? async () => {
+          let latest: ExternalClientRuntimeStatus
+          try {
+            await beforeDownload()
+            assertCurrent?.()
+            latest = status(tool, await inspect(scope), winget)
+            assertCurrent?.()
+            if (latest.detectionError !== null) throw new Error(installStateMessage(latest.detectionError))
+          } catch (error) { throw new WorkbenchInstallStopped({ error }) }
+          if (latest.installed) throw new WorkbenchInstallStopped({ installed: latest })
+        } : undefined
+        const installPackage: typeof addWindowsDesktopAppxPackage | undefined = beforeNewInstall ? async (file, spec, dependencies) => {
+          await beforeNewInstall()
+          assertCurrent?.()
+          cancellation.seal(installSealReason(tool))
+          await addWindowsDesktopAppxPackage(file, { ...spec, forbidShutdown: true, beforeElevation: beforeNewInstall }, dependencies)
+        } : undefined
+        if (platform === 'darwin') await installOnMac(tool, report, download, beforeNewInstall)
         // Windows 上 Claude Desktop 先从星芒自己的存储桶装；装上了就不再走后面那几路。
         const bucketInstalled = platform === 'win32' && tool === 'claudeDesktop'
-          && await installClaudeDesktopFromBucketOnWindows(report, cancellation)
+          && await installClaudeDesktopFromBucketOnWindows(report, cancellation, download, installPackage)
         if (!bucketInstalled) cancellation.throwIfCancelled()
         let officialDownloadNeeded = platform === 'win32' && !bucketInstalled && !winget.executable
         let sourceFailure: unknown
@@ -1284,26 +1401,42 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         }
         if (officialDownloadNeeded) cancellation.throwIfCancelled()
         // 只有 Claude Desktop 有星芒自己下官方安装包的这一路；别家没有 winget 时上面就停在「去官网下载」。
-        if (officialDownloadNeeded && tool === 'claudeDesktop') await installClaudeDesktopOnWindows(sourceFailure, report, cancellation)
+        if (officialDownloadNeeded && tool === 'claudeDesktop') {
+          // 桶失败时，客户可能已切号或自己装好。换到官网之前连本机状态一起现查。
+          if (options.bucketDownloads && beforeNewInstall) await beforeNewInstall()
+          assertCurrent?.()
+          await installClaudeDesktopOnWindows(sourceFailure, report, cancellation, download, installPackage)
+        }
         report('checking', '正在验证安装结果')
-        const after = status(tool, await inspect(), winget)
+        const after = status(tool, await inspect(scope), winget)
         if (!after.installed) throw new Error(after.detectionError || '安装命令已结束，但未检测到客户端，请检查安装器结果后重试检测')
         report('completed', `${definitions[tool].name} 安装完成`, 100)
         return after
       } catch (error) {
         if (cancellation.cancelled || isInstallCancelledError(error)) throw cancelled()
+        if (download.signal.aborted) error = download.signal.reason
+        if (error instanceof WorkbenchInstallStopped) {
+          if ('installed' in error.outcome) {
+            report('completed', '客户端已安装，无需重复安装', 100)
+            return error.outcome.installed
+          }
+          error = error.outcome.error
+        }
         report('error', errorText(error))
         throw error
       }
     }, {
-      signal: cancellation.signal,
+      signal: download.signal,
       // 同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」。轮到了任务第一句就是
       //「正在检测」，不用另外换回来。
-      waitNotice: { waiting: () => report('queued', installationQueueWaitingMessage) },
+      waitNotice: { waiting: () => {
+        announceQueued()
+        report('queued', installationQueueWaitingMessage)
+      } },
     })
       // 排着队时点的取消让这一项直接出队，不用等前面那项装完。上面的任务没跑过，
       // 取消的那句在这里补上。
-      .catch((error: unknown) => { throw started ? error : cancelled() })
+      .catch((error: unknown) => { throw started || !cancellation.cancelled ? error : cancelled() })
       .finally(() => cancellation.release())
     jobs.set(tool, job)
     void job.promise.then(() => { jobs.delete(tool) }, () => { jobs.delete(tool) })

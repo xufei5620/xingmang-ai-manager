@@ -35,7 +35,9 @@ export interface NativeChatStream {
   /** Marks the step the card on screen is about; undefined when no card is left. */
   awaitApproval(actionId: string | undefined): void
   /** `unconfirmed`: nobody can tell whether the site has started on this turn. */
-  finish(result: NativeChatStreamResult, unconfirmed?: boolean): void
+  finish(result: NativeChatStreamResult, unconfirmed?: boolean, requestSent?: boolean): void
+  /** Something this app adds, like what the customer answered. It takes its place in time. */
+  note(message: ChatMessageRecord): void
   dispose(): void
   messages(): readonly ChatMessageRecord[]
   usage(): ChatContextUsage
@@ -74,6 +76,11 @@ function markAwaiting(message: ChatMessageRecord, awaiting: boolean): ChatMessag
 
 // The service matches native sessions and request/turn IDs. They need not
 // equal the public turn ID. Only the local IDs below may reach the UI.
+// A provider that joins the messages of a turn puts line breaks between them.
+function withoutSpaces(text: string): string {
+  return text.replace(/\s+/g, '')
+}
+
 export function createNativeChatStream(options: NativeChatStreamOptions): NativeChatStream {
   const { conversationId, turnId, providerId, now } = options
   const sessionRevision = options.lease.sessionRevision
@@ -190,7 +197,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
 
   // Claude echoes the entire turn, Codex just the last message, and a
   // non-streaming provider may only send text here.
-  function completeText(text: string): void {
+  function completeText(text: string, lastMessageOnly: boolean): void {
     if (truncated.has('assistant')) return
     const state = lanes.assistant
     const buffered = pending.get('assistant') ?? ''
@@ -198,13 +205,16 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     const shown = state.text + unseen
     const last = messages.get(segmentId('assistant'))?.content ?? ''
     const final = redactSecretPatterns(text.slice(0, MAX_LANE_CHARS + 1))
-    if (final.startsWith(shown)) {
+    // The last message may happen to begin with the words said before a tool.
+    if (!lastMessageOnly && final.startsWith(shown)) {
       const missing = final.slice(shown.length)
       append('assistant', state.open || unseen ? missing : missing.trimStart())
     } else if (state.open || unseen) {
       const segment = (state.open ? last : '') + unseen
       if (final.startsWith(segment) || !final.endsWith(segment)) append('assistant', missingFinalText(segment, final))
-    } else if (!final.endsWith(last) && !shown.endsWith(final)) {
+    } else if (final !== last && !shown.endsWith(final) && withoutSpaces(final) !== withoutSpaces(shown)) {
+      // Ending with the words shown before the last tool proves nothing: a new
+      // answer may simply finish with them.
       append('assistant', final)
     }
   }
@@ -263,7 +273,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
         return
       case 'turn-completed': {
         receivedFinal = true
-        if (event.text) completeText(event.text)
+        if (event.text) completeText(event.text, event.lastMessageOnly === true)
         if (event.usage) updateUsage(event.usage)
         return
       }
@@ -279,7 +289,25 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     }
   }
 
-  function finish(result: NativeChatStreamResult, unconfirmed = false): void {
+  function note(message: ChatMessageRecord): void {
+    if (!started || closed || !current()) return
+    closeSegments()
+    if (closed || !current()) return
+    messages.set(message.messageId, message)
+    options.emit({ type: 'question-recorded', ...scope, message })
+  }
+
+  // Between two steps nothing is being written, so nothing got marked above. The
+  // turn would look finished as soon as the next one starts.
+  function markStopped(reason: ChatTurnStopReason, requestSent: boolean): void {
+    const said = [...messages.values()].filter(message => message.role !== 'user')
+    if (said.some(message => message.stopReason)) return
+    const messageId = `${turnId}-end`
+    const last = said.at(-1) ?? { messageId, turnId, role: 'system' as const, content: '', createdAt: now() }
+    messages.set(last.messageId, { ...last, status: 'stopped', stopReason: reason, hasProgress: progress, requestSent })
+  }
+
+  function finish(result: NativeChatStreamResult, unconfirmed = false, requestSent = unconfirmed): void {
     if (!started || closed || !current()) return
     closed = true
     if (unconfirmed || (result.status !== 'completed' && result.reason === 'app-restarted')) progress = true
@@ -292,7 +320,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       const message: ChatMessageRecord = {
         ...previous, status: activity ? 'stopped' : result.status,
         ...(activity ? { activity: { ...activity, status: 'stopped' as const } } : {}),
-        ...(result.status !== 'completed' ? { stopReason: result.reason, hasProgress: progress } : {}),
+        ...(result.status !== 'completed' ? { stopReason: result.reason, hasProgress: progress, requestSent } : {}),
       }
       messages.set(id, message)
       if (activity) {
@@ -300,6 +328,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
         if (!current()) return
       }
     }
+    if (result.status === 'stopped') markStopped(result.reason, requestSent)
     if (contextUsage.status !== 'known' && contextUsage.reason === 'before-first-reply') {
       updateUsage({})
       if (!current()) return
@@ -314,7 +343,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       options.emit({ type: 'turn-completed', ...scope, message, contextUsage })
     } else if (result.status === 'stopped') {
       options.emit({
-        type: 'turn-stopped', ...scope, reason: result.reason, hasProgress: progress,
+        type: 'turn-stopped', ...scope, reason: result.reason, hasProgress: progress, requestSent,
         ...(assistant ? { partialMessageId: messageId } : {}),
       })
     } else {
@@ -323,14 +352,14 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       const failureId = `${turnId}-failure`
       messages.set(failureId, {
         messageId: failureId, turnId, role: 'system', content: error.customerMessage, createdAt: now(),
-        status: 'failed', failure: error, stopReason: result.reason, hasProgress: progress,
+        status: 'failed', failure: error, stopReason: result.reason, hasProgress: progress, requestSent,
       })
-      options.emit({ type: 'turn-failed', ...scope, error, stopReason: result.reason, hasProgress: progress })
+      options.emit({ type: 'turn-failed', ...scope, error, stopReason: result.reason, hasProgress: progress, requestSent })
     }
   }
 
   return {
-    start, accept, awaitApproval, finish, dispose, messages: () => [...messages.values()],
+    start, accept, awaitApproval, note, finish, dispose, messages: () => [...messages.values()],
     usage: () => contextUsage, answer: () => messages.get(segmentId('assistant'))?.content ?? '', hasProgress: () => progress,
   }
 }

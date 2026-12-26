@@ -135,6 +135,8 @@ describe('createNativeChatStream', () => {
     ['the whole turn arrives at the end', [say('先看看'), ...use('one')], '先看看\n\n答案', ['先看看', '答案']],
     ['the last message was cut short', [say('先看看'), ...use('one'), say('答')], '答案和答', ['先看看', '答案和答']],
     ['nothing follows the tool', [say('都好了'), ...use('one')], '都好了', ['都好了']],
+    ['the answer ends with words said before the tool', [say('检查文件'), ...use('one')], '修改完成，下一步请检查文件', ['检查文件', '修改完成，下一步请检查文件']],
+    ['the whole turn arrives again after two tools', [say('先看'), ...use('one'), say('都好了'), ...use('two')], '先看\n\n都好了', ['先看', '都好了']],
     ['two tools run back to back', [say('开始'), ...use('one'), ...use('two'), say('完')], '完', ['开始', '完']],
   ] as const)('never repeats or drops the answer when %s', (_name, before, text, expected) => {
     const { stream, events } = fixture('dsh')
@@ -143,6 +145,21 @@ describe('createNativeChatStream', () => {
     stream.finish({ status: 'completed' })
     expect(stream.messages().filter(message => message.role === 'assistant').map(message => message.content)).toEqual(expected)
     expect(events.at(-1)).toMatchObject({ type: 'turn-completed', message: { content: expected.at(-1) } })
+  })
+
+  it('keeps the start of a last message that begins like an earlier one', () => {
+    for (const [before, text, expected] of [
+      [[say('检查文件'), ...use('one')], '检查文件完成，未发现问题', ['检查文件', '检查文件完成，未发现问题']],
+      [[say('检查文件'), ...use('one'), say('检查')], '检查文件完成', ['检查文件', '检查文件完成']],
+      [[say('检查文件'), ...use('one')], '检查文件', ['检查文件']],
+      [[], '答案', ['答案']],
+    ] as const) {
+      const { stream } = fixture('codex')
+      for (const event of before) stream.accept(event)
+      stream.accept({ ...scope, type: 'turn-completed', text, lastMessageOnly: true })
+      stream.finish({ status: 'completed' })
+      expect(stream.messages().filter(message => message.role === 'assistant').map(message => message.content)).toEqual(expected)
+    }
   })
 
   it('separates thinking too, and marks only the unfinished segment as stopped', () => {
@@ -158,6 +175,19 @@ describe('createNativeChatStream', () => {
       ['想一', 'completed'], ['说一', 'completed'], ['想二', 'stopped'], ['说二', 'stopped'],
     ])
     expect(events.at(-1)).toMatchObject({ type: 'turn-stopped', partialMessageId: text[3].messageId })
+  })
+
+  it('remembers that a turn was stopped even if nothing was being written just then', () => {
+    const stopped = { status: 'stopped', stopReason: 'user-stopped', hasProgress: true, requestSent: false }
+    const between = fixture('codex')
+    for (const event of [say('先看看'), ...use('one')]) between.stream.accept(event)
+    between.stream.finish({ status: 'stopped', reason: 'user-stopped' })
+    // What the step itself came to stays as it was.
+    expect(between.stream.messages().at(-1)).toMatchObject({ ...stopped, role: 'tool', activity: { status: 'completed' } })
+    expect(between.stream.messages().filter(message => message.stopReason)).toHaveLength(1)
+    const early = fixture('codex')
+    early.stream.finish({ status: 'stopped', reason: 'user-stopped' })
+    expect(early.stream.messages()).toMatchObject([{ role: 'user', status: 'completed' }, { ...stopped, role: 'system', content: '', hasProgress: false }])
   })
 
   it.each([
@@ -221,7 +251,7 @@ describe('createNativeChatStream', () => {
     expect(stream.hasProgress()).toBe(false)
     expect(events.at(-1)).toMatchObject({ type: 'turn-stopped', hasProgress: false, reason: 'user-stopped' })
     expect(events.filter(event => event.type.includes('interactive'))).toEqual([])
-    expect(stream.messages()).toEqual([userMessage])
+    expect(stream.messages().filter(message => message.role !== 'system')).toEqual([userMessage])
   })
 
   it('preserves final-only text and actual Codex usage while excluding unreported subagents', () => {

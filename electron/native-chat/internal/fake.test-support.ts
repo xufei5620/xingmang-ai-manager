@@ -4,7 +4,7 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { failure } from '../service-scope'
 import type {
   HostedChatError, HostedChatEvent, HostedChatOpenInput, HostedChatOrigin, HostedChatPort, HostedChatResult,
-  HostedChatSendInput, HostedChatSendResult, HostedChatWriteTarget,
+  HostedChatFileChange, HostedChatSendInput, HostedChatSendResult, HostedChatWriteTarget,
 } from './types'
 
 type Settled = 'completed' | 'stopped' | 'failed'
@@ -19,6 +19,8 @@ export interface FakeHostedTurn {
     readonly toolName?: string
     readonly approval?: Partial<ChatPermissionPromptRequest['approval']>
     readonly writeTargets?: readonly HostedChatWriteTarget[] | null
+    /** Defaults to `writeTargets`. Give a deletion or a move here, with `complete: false`. */
+    readonly fileChanges?: readonly HostedChatFileChange[] | null
   }): Promise<{ readonly decision: 'allow-once' | 'deny'; readonly reason?: string } | null>
   ask(questions: readonly ChatQuestionItem[]): Promise<{
     readonly answers: Readonly<Record<string, readonly string[]>>
@@ -140,7 +142,7 @@ export function createFakeHostedChatPort(options: FakeHostedChatOptions) {
         streamed += delta
         emit({ ...scope, type: 'text', messageId, delta })
       },
-      askApproval({ toolName = 'write', approval, writeTargets = null } = {}) {
+      askApproval({ toolName = 'write', approval, writeTargets = null, fileChanges = writeTargets } = {}) {
         const request: ChatPermissionPromptRequest = {
           ...base(), kind: 'permission', toolName, allowAlwaysSupported: false,
           approval: {
@@ -149,7 +151,7 @@ export function createFakeHostedChatPort(options: FakeHostedChatOptions) {
           },
         }
         const targets = request.approval.complete ? writeTargets : null
-        return wait(request, { ...scope, type: 'approval-opened', request, writeTargets: targets })
+        return wait(request, { ...scope, type: 'approval-opened', request, writeTargets: targets, fileChanges })
       },
       ask(questions) {
         const request = { ...base(), kind: 'question' as const, questions }

@@ -1,6 +1,6 @@
 # 17 · 怎么接一个新领域
 
-把一块功能接到 1.0 界面，照这一页做。每个领域各写各的文件，公用的地方只加一行，十几条线程可以同时做。账号、充值、对话、窗口四个最早的领域不走这里。
+把一块功能接到 1.0 界面，照这一页做。每个领域各写各的文件，公用的地方只加一行，十几条线程可以同时做。账号、充值、对话、窗口四个最早的领域不走这里，整个界面打不开时的兜底页（`recovery`）也不走：各领域没建起来，正是要靠它的时候。
 
 下面拿“邮件”（`mail`）举例。能跑的最小例子在 `electron/ui-bridge/domains/example.test-support.ts` 和 `electron/bootstrap/ui-domains/example.test-support.ts`。
 
@@ -100,6 +100,7 @@ export { createMailRuntime as mail } from './mail'
 - 建的时候不要联网、不要读大文件，等 `accountSessionReady` 或者第一次用到再做。
 - 除了 `service` 都是可选的：`quiesce`、`accountChanged`、`transitionSettled`、`online`、`resumed`、`rendererReleased`、`activeWork`、`prepareToQuit`、`dispose`，各自什么时候叫写在 `types.ts` 里。
 - `activeWork` 只报真在做的，`mayCost` 必须写：停下来钱可能已经扣了的写 `true`，下载、整理文件这类写 `false`。客户退出、重启更新时会看到“自动任务还有 2 项未完成”，电脑闲着时也不会自己重启。
+- 要在后台替客户跟 AI 对话的（分工、群聊、自动任务、遥控），从 `environment.hostedChats()` 拿自己那一个 `port`，不要用 `nativeChat`。它跟首页的对话一起停、一起换账号，领域里不用叫；在跑几个要用 `activeWork` 报，首页只数客户自己发的。
 
 ### 换账号
 

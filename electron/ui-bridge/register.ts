@@ -7,6 +7,7 @@ import {
   type ChatDomainService,
   type UiBridgeEventChannel,
   type UiBridgeInvokeChannel,
+  type UiRecoveryService,
   type UiWindowService,
 } from './contract'
 import { uiBridgeChannelPolicies } from './policy'
@@ -27,6 +28,7 @@ export interface RegisterUiBridgeOptions extends UiBridgeConnection {
   readonly billing: BillingDomainService
   readonly chat: ChatDomainService
   readonly windowService: UiWindowService
+  readonly recovery: UiRecoveryService
 }
 
 function bridgeDomainOf(channel: UiBridgeInvokeChannel): 'account' | 'billing' | 'chat' | 'window' {
@@ -76,9 +78,9 @@ function sendEventToMainFrame(
 }
 
 export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () => void {
-  const { account, billing, chat, windowService } = options
+  const { account, billing, chat, windowService, recovery } = options
 
-  const registrar = createUiBridgeRegistrar(options, uiBridgeChannelPolicies, mapUiBridgeFailure)
+  const registrar = createUiBridgeRegistrar(options, uiBridgeChannelPolicies, mapUiBridgeFailure, true)
 
   function handle<TInput>(
     channel: UiBridgeInvokeChannel,
@@ -95,6 +97,8 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.accountReauthenticate, (input: Parameters<AccountDomainService['reauthenticate']>[0]) => account.reauthenticate(input))
   handle(uiBridgeInvokeChannels.accountGetRememberedLogin, () => account.getRememberedLogin())
   handle(uiBridgeInvokeChannels.accountClearRememberedLogin, () => account.clearRememberedLogin())
+  handle(uiBridgeInvokeChannels.accountCopyResetTemporaryPassword, () => account.copyResetTemporaryPassword())
+  handle(uiBridgeInvokeChannels.accountCancelTwoFactorLogin, () => account.cancelTwoFactorLogin())
   handle(uiBridgeInvokeChannels.accountSendRegistrationCode, (input: Parameters<AccountDomainService['sendRegistrationCode']>[0]) => account.sendRegistrationCode(input))
   handle(uiBridgeInvokeChannels.accountRegister, (input: Parameters<AccountDomainService['register']>[0]) => account.register(input))
   handle(uiBridgeInvokeChannels.accountSendPasswordResetCode, (input: Parameters<AccountDomainService['sendPasswordResetCode']>[0]) => account.sendPasswordResetCode(input))
@@ -145,6 +149,10 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.chatUpdateConversationOptions, (input: Parameters<ChatDomainService['updateConversationOptions']>[0]) => chat.updateConversationOptions(input))
   handle(uiBridgeInvokeChannels.chatSendMessage, (input: Parameters<ChatDomainService['sendMessage']>[0]) => chat.sendMessage(input))
   handle(uiBridgeInvokeChannels.chatStopTurn, (input: Parameters<ChatDomainService['stopTurn']>[0]) => chat.stopTurn(input))
+  handle(uiBridgeInvokeChannels.chatUpdateConversation, (input: Parameters<ChatDomainService['updateConversation']>[0]) => chat.updateConversation(input))
+  handle(uiBridgeInvokeChannels.chatRemoveConversation, (input: Parameters<ChatDomainService['removeConversation']>[0]) => chat.removeConversation(input))
+  handle(uiBridgeInvokeChannels.chatExportConversation, (input: Parameters<ChatDomainService['exportConversation']>[0]) => chat.exportConversation(input))
+  handle(uiBridgeInvokeChannels.chatResetConversationRecords, () => chat.resetConversationRecords())
   handle(uiBridgeInvokeChannels.chatRespondInteractiveRequest, (input: Parameters<ChatDomainService['respondInteractiveRequest']>[0]) => chat.respondInteractiveRequest(input))
   handle(uiBridgeInvokeChannels.chatOpenInNativeApp, (input: Parameters<ChatDomainService['openInNativeApp']>[0]) => chat.openInNativeApp(input))
   handle(uiBridgeInvokeChannels.chatForkConversationToCli, (input: Parameters<ChatDomainService['forkConversationToCli']>[0]) => chat.forkConversationToCli(input))
@@ -160,7 +168,16 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.windowMinimize, () => windowService.minimize())
   handle(uiBridgeInvokeChannels.windowToggleMaximize, () => windowService.toggleMaximize())
   handle(uiBridgeInvokeChannels.windowClose, () => windowService.close())
+  handle(uiBridgeInvokeChannels.windowSetThemeChoice, (input: Parameters<UiWindowService['setThemeChoice']>[0]) => windowService.setThemeChoice(input))
+  handle(uiBridgeInvokeChannels.windowOpenLink, (input: Parameters<UiWindowService['openLink']>[0]) => windowService.openLink(input))
   handle(uiBridgeInvokeChannels.windowReportReady, (input: Parameters<UiWindowService['reportReady']>[0]) => windowService.reportReady(input))
+  // 兜底页跟窗口一样写在这里，不进 domains/：各领域没建起来，正是要靠它的时候。
+  handle(uiBridgeInvokeChannels.recoveryReportFailure, (input: Parameters<UiRecoveryService['reportFailure']>[0]) => recovery.reportFailure(input))
+  handle(uiBridgeInvokeChannels.recoveryGetInfo, () => recovery.getInfo())
+  handle(uiBridgeInvokeChannels.recoveryReload, () => recovery.reload())
+  handle(uiBridgeInvokeChannels.recoveryExportReport, () => recovery.exportReport())
+  handle(uiBridgeInvokeChannels.recoveryOpenReportFolder, () => recovery.openReportFolder())
+  handle(uiBridgeInvokeChannels.recoveryReturnToClassic, () => recovery.returnToClassic())
 
   const unsubscribes = [
     account.subscribe((event) => sendEventToMainFrame(options, uiBridgeEventChannels.accountEvent, event)),

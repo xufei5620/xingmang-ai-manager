@@ -17,14 +17,17 @@ export { automationsDomain as automations } from './automations'
 // 机器人（bots）
 
 // AI 智能体（agents）
+export { agentsDomain as agents } from './agents'
 
 // 应用中心（appCenter）
 
 // 第一次打开（firstRun）
+export { firstRunDomain as firstRun } from './first-run'
 
 // 任务撤回（taskRollback）
 
 // 公告和通知（announcements）
+export { announcementsDomain as announcements } from './announcements'
 
 // 用量（usage）
 
@@ -47,10 +50,24 @@ export { automationsDomain as automations } from './automations'
 // 语音（voice）
 
 // 设置（settings）
+export { settingsDomain as settings } from './settings'
+
+// 关闭窗口时问一次（closeWindow）
+export { closeWindowDomain as closeWindow } from './close-window'
+
+// 账号头像（avatars）
+export { accessDomain as access } from './access'
+export { avatarsDomain as avatars } from './avatars'
 
 // 素材文件夹（storage）
 export { storageDomain as storage } from './storage'
 
 // 软件更新（updates）
+export { deviceDataDomain as deviceData } from './device-data'
+export { updatesDomain as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
+
+// 这台电脑上的提示（deviceNotices）
+export { deviceNoticesDomain as deviceNotices } from './device-notices'
+

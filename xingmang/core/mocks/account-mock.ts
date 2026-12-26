@@ -878,6 +878,26 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       })
     },
 
+    async cancelTwoFactorLogin() {
+      const startRev = currentRevision()
+      await waitGate('cancelTwoFactorLogin')
+      if (currentRevision() !== startRev) return switchedErr()
+      const injected = consumeInjectedFailure('cancelTwoFactorLogin')
+      if (injected) return injected
+      pendingTwoFactor = null
+      return uiOk({ cancelled: true as const })
+    },
+
+    async copyResetTemporaryPassword() {
+      const startRev = currentRevision()
+      await waitGate('copyResetTemporaryPassword')
+      if (currentRevision() !== startRev) return switchedErr()
+      const injected = consumeInjectedFailure('copyResetTemporaryPassword')
+      if (injected) return injected
+      if (!pendingResetTemporaryCredential) return uiErr('INVALID_INPUT', '当前没有可复制的临时密码，请重新获取重置邮件。')
+      return uiOk({ copied: true as const })
+    },
+
     async clearRememberedLogin() {
       const startRev = currentRevision()
       const targetSite = reader.getSiteId()

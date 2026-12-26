@@ -309,6 +309,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(events.some((e) => e.type === 'action-completed' && e.status === 'completed')).toBe(true)
 
     const completed = events.find((e) => e.type === 'turn-completed')
+    expect(completed).not.toHaveProperty('lastMessageOnly')
     expect(completed && completed.type === 'turn-completed' ? completed.usage : null).toEqual({
       inputTokens: 210,
       outputTokens: 42,
@@ -399,7 +400,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
             method: 'item/fileChange/requestApproval', params: { itemId: 'f1', reason: null },
             notificationsBefore: [{
               method: 'item/started',
-              params: { item: { type: 'fileChange', id: 'f1', changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents' }] } },
+              params: { item: { type: 'fileChange', id: 'f1', status: 'inProgress', startedAtMs: 1, completedAtMs: null, changes: [{ path: file, kind: { type: 'add' }, diff: 'the contents, sk-real-secret-upstream-key-999999' }] } },
             }],
           },
         ],
@@ -418,7 +419,8 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     await guard.respondApproval({ nativeSessionId, approvalId: approvals[0]!.approvalId, decision: 'deny' })
     await vi.waitFor(() => expect(approvals).toHaveLength(2))
     expect(approvals[1]).toMatchObject({ actionId: 'f1', arguments: { changes: [{ path: file, kind: { type: 'add' } }] } })
-    expect(JSON.stringify(approvals[1])).not.toContain('the contents')
+    expect(JSON.stringify(approvals[1])).toContain('the contents')
+    expect(JSON.stringify(approvals[1])).not.toContain(realKey)
     await guard.respondApproval({ nativeSessionId, approvalId: approvals[1]!.approvalId, decision: 'deny' })
     await guard.close()
   })
@@ -857,6 +859,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
           { channel: 'text', delta: ' final ' },
           { channel: 'text', delta: 's' },
         ],
+        finalMessage: 'cats box ask xm final s, done',
       },
     })
     const gPreserve = createNativeChatGuard(preserveObj.adapter, { getSensitiveValues: () => [splitSecret] })
@@ -883,6 +886,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       .join('')
     expect(fullText).toBe('cats box ask xm final s')
     expect(fullReasoning).toBe('reason step xm')
+    expect(preserveEvents.find((e) => e.type === 'turn-completed')).toMatchObject({ text: 'cats box ask xm final s, done', lastMessageOnly: true })
 
     // Second turn ending with trailing single-char 'x'
     const xObj = makeAdapterForScenario({
@@ -1542,11 +1546,12 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     }
   })
 
-  it('2682-16 declines every helper request and only reports current command and file denials on the parent turn', async () => {
+  it('2682-16 asks the customer for a helper that this turn started, and declines every other request', async () => {
     const first = { threadId: 'private-helper-1', turnId: 'private-turn-1', command: 'private-command' }
     const second = { threadId: 'private-helper-2', turnId: 'private-turn-2', reason: 'private-reason' }
     const command = 'item/commandExecution/requestApproval'
     const fileChange = 'item/fileChange/requestApproval'
+    const added = { type: 'fileChange', id: 'made', changes: [{ path: '/made.txt', kind: { type: 'add' }, diff: 'hello' }] }
     // Replay the same notifications during turn_2. Neither the old parent registration
     // nor a delayed child turn/started may attribute these requests to the new turn.
     const { adapter, logFile } = makeAdapterForScenario({
@@ -1581,7 +1586,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
               { method: 'turn/started', params: first },
             ],
           },
-          { method: fileChange, params: first },
+          { method: fileChange, params: { ...first, itemId: 'made' }, notificationsBefore: [{ method: 'item/started', params: { ...first, item: added } }] },
           { method: fileChange, params: second },
           { method: 'applyPatchApproval', params: second, notificationsBefore: [{ method: 'turn/started', params: second }] },
           { method: 'execCommandApproval', params: second },
@@ -1596,7 +1601,13 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     })
     const guard = createNativeChatGuard(adapter)
     const events: NativeChatGuardEvent[] = []
-    guard.subscribe((event) => events.push(event))
+    guard.subscribe((event) => {
+      events.push(event)
+      if (event.type !== 'approval-requested') return
+      void guard.respondApproval({
+        nativeSessionId: event.nativeSessionId, approvalId: event.approvalId, decision: event.subagentNumber === 1 ? 'allow-once' : 'deny',
+      })
+    })
     try {
       const opened = await guard.openOrResumeSession({
         projectFolder: trackTempDir('xm-codex-helper-'), permissionMode: 'ask', modelId: 'gpt-5',
@@ -1610,24 +1621,30 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       }
       const decline = { decision: 'decline' }
       const replies = [
-        decline, decline, decline, decline, decline, { decision: 'denied' }, { decision: 'denied' },
+        decline, decline, { decision: 'accept' }, { decision: 'accept' }, decline, { decision: 'denied' }, { decision: 'denied' },
         { permissions: {}, scope: 'turn' }, { answers: {} }, decline, decline, decline, decline,
       ]
-      expect(readJsonLines(logFile).filter((l) => l.type === 'approval-reply').map((l) => l.reply)).toEqual([...replies, ...replies])
-      expect(events.some((e) => e.type === 'approval-requested' || e.type === 'question-requested')).toBe(false)
-      expect(JSON.stringify(events)).not.toContain('private-')
+      expect(readJsonLines(logFile).filter((l) => l.type === 'approval-reply').map((l) => l.reply)).toEqual([
+        // The second turn has not started these helpers, so nothing is accepted there.
+        ...replies, ...replies.map((reply) => 'decision' in reply && reply.decision === 'accept' ? decline : reply),
+      ])
+      const turn = { threadId: nativeSessionId, turnId: 'turn_1' }
+      expect(events.filter((e) => e.type === 'approval-requested' && e.requestId === 'req-helper-1')).toMatchObject([
+        { turnId: 'turn_1', subagentNumber: 1, arguments: { ...turn, command: 'private-command' }, allowedDecisions: ['allow-once', 'deny'] },
+        { turnId: 'turn_1', subagentNumber: 1, arguments: { ...turn, changes: [{ path: '/made.txt' }] } },
+      ])
+      expect(events.some((e) => e.type === 'question-requested')).toBe(false)
+      expect(JSON.stringify(events)).not.toMatch(/private-(?:helper|turn|unknown|stale)/)
       const actions = events.filter((e) => e.type === 'action-completed')
       const base = {
         type: 'action-completed', nativeSessionId, turnId: 'turn_1', requestId: 'req-helper-1',
         status: 'canceled', actionId: expect.any(String),
       }
       expect(actions).toEqual([
-        { ...base, actionType: 'subagent_command_denied', output: { subagentNumber: 1 } },
-        { ...base, actionType: 'subagent_file_change_denied', output: { subagentNumber: 1 } },
         { ...base, actionType: 'subagent_file_change_denied', output: { subagentNumber: 2 } },
         { ...base, actionType: 'subagent_command_denied', output: { subagentNumber: 2 } },
       ])
-      expect(new Set(actions.map((e) => e.actionId)).size).toBe(4)
+      expect(new Set(actions.map((e) => e.actionId)).size).toBe(2)
     } finally {
       await guard.close()
     }

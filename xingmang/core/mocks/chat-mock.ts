@@ -1,5 +1,6 @@
 import {
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+  CHAT_CONVERSATION_TITLE_MAX_LENGTH,
   CHAT_FILE_CHANGE_SCAN_LIMITS,
   CHAT_PLAN_DECISIONS,
   CHAT_QUESTION_LIMITS,
@@ -2675,6 +2676,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         .map((c) => toSummary(c.detail))
         .filter((c) => c.owner.siteId === lease.siteId && c.owner.userId === lease.userId)
         .filter((c) => !input?.providerId || c.providerId === input.providerId)
+        .sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false))
       const offset = input?.cursor ? Number(input.cursor) || 0 : 0
       const items = filtered.slice(offset, offset + limit)
       const hasMore = offset + items.length < filtered.length
@@ -2934,6 +2936,50 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       conversations.set(conversationId, { detail })
       emit({ type: 'conversation-created', sessionRevision: rev, conversation: toSummary(detail) })
       return uiOk(detail)
+    },
+
+    async updateConversation(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const title = input.title?.trim()
+      if (title !== undefined && (!title || [...title].length > CHAT_CONVERSATION_TITLE_MAX_LENGTH || /[\u0000-\u001f\u007f]/.test(title))) {
+        return uiErr('INVALID_INPUT', `请填写 1 到 ${CHAT_CONVERSATION_TITLE_MAX_LENGTH} 个字的名称。`)
+      }
+      const entry = lookup.entry
+      entry.detail = {
+        ...entry.detail,
+        ...(title === undefined ? {} : { title }),
+        ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
+      }
+      const conversation = toSummary(entry.detail)
+      emit({ type: 'conversation-updated', sessionRevision: lease.sessionRevision, conversation })
+      return uiOk(conversation)
+    },
+
+    async removeConversation(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const { conversationId, activeTurnId } = lookup.entry.detail
+      if (activeTurnId) return uiErr('TURN_ALREADY_RUNNING', '这段对话正在回答，请先停止再移除。')
+      conversations.delete(conversationId)
+      emit({ type: 'conversation-removed', sessionRevision: lease.sessionRevision, conversationId })
+      return uiOk({ conversationId, removed: true as const })
+    },
+
+    async exportConversation(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      return lookup.ok ? uiOk({ canceled: false }) : lookup.error
+    },
+
+    async resetConversationRecords() {
+      const lease = requireAuthenticated()
+      return lease ? uiErr('INVALID_INPUT', '对话列表可以正常打开，不需要重新开始。') : unauthenticatedErr()
     },
 
     async updateConversationOptions(input: ChatUpdateConversationOptionsInput) {
@@ -3308,6 +3354,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         ...entry.detail,
         runState: 'running',
         activeTurnId: turnId,
+        // 停下的原因只属于上一轮，开始新一轮就清掉。
+        lastStopReason: null,
         modelId: modelCheck.modelId,
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
@@ -3418,6 +3466,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           hasProgress: false,
           failure: netErr,
         }
+        seededTurnFileChanges.delete(entry.detail.conversationId)
         entry.detail = {
           ...entry.detail,
           runState: 'failed',
@@ -3485,6 +3534,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             hasProgress: false,
             failure: turnErr,
           }
+          seededTurnFileChanges.delete(entry.detail.conversationId)
           entry.detail = {
             ...entry.detail,
             runState: 'failed',
@@ -3600,6 +3650,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         const withoutStreaming = entry.detail.messages.filter((m) => m.messageId !== assistantId)
         const modelUnchanged = entry.detail.modelId === modelCheck.modelId
         const finalContext = modelUnchanged ? nextContext : entry.detail.contextUsage
+        seededTurnFileChanges.delete(entry.detail.conversationId)
         entry.detail = {
           ...entry.detail,
           runState: 'idle',
@@ -3885,6 +3936,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               createdAt: timestamp,
               status: 'completed',
             }
+        seededTurnFileChanges.delete(entry.detail.conversationId)
         entry.detail = {
           ...entry.detail,
           runState: 'idle',
@@ -3892,7 +3944,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           hasPendingRequest: false,
           pendingRequest: null,
           updatedAt: timestamp,
-          messages: updatedMessages,
+          messages: existingAssistant ? updatedMessages : [...updatedMessages, completedPlanMessage],
         }
         emitSequence(rev, [
           {
@@ -3964,6 +4016,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         ? buildPostReplyContextUsage(reader.getScenario(), targetModel, 16_200, '对话正文')
         : prevCtx
 
+      seededTurnFileChanges.delete(entry.detail.conversationId)
       entry.detail = {
         ...entry.detail,
         runState: 'idle',
@@ -4666,7 +4719,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
                   return {
                     ...fileItem,
                     previewDiff: truncated.text,
-                    previewDiffTruncated: truncated.truncated,
+                    previewDiffTruncated: fileItem.previewDiffTruncated === true || truncated.truncated,
                   }
                 }),
               },
@@ -4767,6 +4820,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               },
             ]
           : updatedMessages
+      seededTurnFileChanges.delete(conversationId)
       entry.detail = {
         ...entry.detail,
         runState: isFailure ? 'failed' : 'idle',

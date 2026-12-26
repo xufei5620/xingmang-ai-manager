@@ -35,7 +35,7 @@ function createBridge() {
   return { bridge, forSession, listItems }
 }
 
-const signedInState = { ...createInitialHostState(), authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
+const signedInState = { ...createInitialHostState(), phase: 'signed-in' as const, siteId: 'xm' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
 
 describe('host pages', () => {
   it('opens a page only when every domain it needs is connected', () => {
@@ -43,6 +43,11 @@ describe('host pages', () => {
     expect(readyHostPages([examplePage], ['example'])).toEqual([examplePage])
     expect([...resolveOpenFeatures([])]).toEqual(['history', 'recharge'])
     expect(resolveOpenFeatures([examplePage]).has('mail')).toBe(true)
+  })
+
+  it('orders pages like the sidebar design, not by export name', () => {
+    const pages = (['mail', 'skills', 'help', 'automations', 'history'] as const).map((id) => ({ ...examplePage, id }))
+    expect(readyHostPages(pages, ['example']).map(({ id }) => id)).toEqual(['history', 'automations', 'skills', 'mail', 'help'])
   })
 
   it('shows no entry for a page whose domain is not connected, even when asked to open it', () => {
