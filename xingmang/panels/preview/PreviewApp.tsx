@@ -4,7 +4,7 @@ import { AnnouncementDialog } from '../app/AnnouncementDialog'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
-import { sidebarApps } from '../app/navigation'
+import { defaultPinnedAppIds, pinnedSidebarApps, sidebarApps } from '../app/navigation'
 import { PageBoundary } from '../app/PageBoundary'
 import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
 import { ReloginDialog } from '../app/ReloginDialog'
@@ -26,8 +26,8 @@ import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
 import { BrokenPage } from './BrokenPage'
-import type { PreviewContext } from './preview-page'
-import { findPreviewPage, scenarios } from './scenarios'
+import type { HomeExtras, PreviewContext } from './preview-page'
+import { findPreviewPage, findSettingsPageId, scenarios } from './scenarios'
 
 interface PreviewHost extends WindowActions {
   platform: DesktopPlatform
@@ -41,6 +41,10 @@ declare global {
 }
 
 function doNothing() {}
+
+function usePlainHome(): HomeExtras {
+  return {}
+}
 
 const browserHost: PreviewHost = { platform: 'windows', minimize: doNothing, toggleMaximize: doNothing, close: doNothing }
 const darkQuery = '(prefers-color-scheme: dark)'
@@ -82,10 +86,11 @@ export function PreviewApp() {
   const [overId, setOverId] = useState(scenario.place === 'over' || scenario.place === 'settings' ? scenario.pageId : undefined)
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
-  const [providerId, setProviderId] = useState('deepseek')
+  const [providerId, setProviderId] = useState(scenario.providerId ?? 'deepseek')
   const [selections, setSelections] = useState(composerSelections)
   const [hero, setHero] = useState(heroPreferences)
-  const [messages, setMessages] = useState(sampleMessages)
+  const [pinnedAppIds, setPinnedAppIds] = useState(defaultPinnedAppIds)
+  const [messages, setMessages] = useState(scenario.messages ?? sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
   const [pageFailed, setPageFailed] = useState(scenario.pageFailed ?? false)
@@ -96,6 +101,7 @@ export function PreviewApp() {
   const [folderId, setFolderId] = useState(scenario.folderId ?? null)
   const [chosenSkillIds, setChosenSkillIds] = useState<ReadonlyArray<string>>([])
   const [voice, setVoice] = useState<VoiceInputState>(scenario.voice ?? { status: 'needs-download', sizeLabel: '241 MB' })
+  const [desktopControl, setDesktopControl] = useState(scenario.desktopControl ?? 'off')
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
   const notYet = () => showToast({ text: '这一步还没做' })
   function reloadPage() {
@@ -111,14 +117,18 @@ export function PreviewApp() {
       setTrail((current) => from === 'sidebar' ? switchPage(id) : enterPage(current, id))
     } else notYet()
   }
+  const agentsRef = useRef<HTMLButtonElement>(null)
+  // 画面在打开时就定了，之后不会换，所以每次调用的都是同一个 hook。
+  const useHome = scenario.useHome ?? usePlainHome
+  const home = useHome({ platform, agentsRef, goTo })
   const accountRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
   const systemDark = useMediaQuery(darkQuery)
   const narrow = useMediaQuery(narrowWindowQuery)
   const theme = themeChoice === 'auto' ? (systemDark ? 'dark' : 'light') : themeChoice
   const [balanceReload, setBalanceReload] = useState<'none' | 'loading' | 'done'>('none')
-  const balanceAccount = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : scenario.account ?? sidebarAccount
-  const account = { ...balanceAccount, unreadCount: messages.filter(({ unread }) => unread).length }
+  const balanceAccount = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : home.account ?? scenario.account ?? sidebarAccount
+  const account = { ...balanceAccount, unreadCount: home.newCustomer || scenario.newCustomer ? 0 : messages.filter(({ unread }) => unread).length }
   const selection = selections[providerId]
 
   useEffect(() => {
@@ -160,7 +170,7 @@ export function PreviewApp() {
     folderId,
     skills: composerSkills,
     chosenSkillIds,
-    desktopControl: 'off',
+    desktopControl,
     teamworkEnabled,
     voice,
     onTextChange: setText,
@@ -180,7 +190,7 @@ export function PreviewApp() {
     onFolderChange: setFolderId,
     onBrowseFolder: notYet,
     onSkillToggle: (id) => setChosenSkillIds((current) => current.includes(id) ? current.filter((chosen) => chosen !== id) : [...current, id]),
-    onDesktopControl: notYet,
+    onDesktopControl: () => setDesktopControl((current) => current === 'on' ? 'off' : 'on'),
     onInspiration: notYet,
     onVoiceDownload: () => setVoice({ status: 'downloading', percent: 40 }),
     onVoiceCancelDownload: () => setVoice({ status: 'needs-download', sizeLabel: '241 MB' }),
@@ -188,6 +198,8 @@ export function PreviewApp() {
     onVoiceFinish: () => setVoice({ status: 'ready' }),
     onMicrophoneSettings: () => setVoice({ status: 'ready' }),
     onCompact: notYet,
+    footer: home.composerFooter,
+    sample: home.sample,
   }
   const closeDialog = () => setDialog(undefined)
   const pageLabel = searchEntries.find(({ id }) => id === activeId)?.label ?? ''
@@ -208,6 +220,8 @@ export function PreviewApp() {
     notify: showToast,
     notYet,
     goTo,
+    pinnedAppIds,
+    onPinnedAppsChange: setPinnedAppIds,
     back: { label: describePage(pageBehind(trail)), shortcut: platform === 'macos' ? '⌘[' : 'Alt ←', onBack: goBack },
     close: () => setOverId(undefined),
   }
@@ -228,19 +242,23 @@ export function PreviewApp() {
       theme={theme}
       insideApp={sidebarApps.some(({ id }) => id === highlightId)}
       onBack={activeId === 'home' ? undefined : goBack}
-      overHero={!pageFailed && activeId === 'home'}
+      overHero={!pageFailed && (activeId === 'home' || Boolean(findPreviewPage(activeId)?.overHero))}
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
+      agentsRef={agentsRef}
+      overlays={activeId === 'home' && !pageFailed && !dialog && !panel && overId === undefined && home.agentsNotice}
       toast={toast}
       onToastDismiss={dismissToast}
       sidebar={{
         openFeatures,
         entries: sidebarEntries,
-        apps: sidebarApps,
+        apps: pinnedSidebarApps(pinnedAppIds, highlightId),
         account,
         activeId: pageFailed ? '' : highlightId,
         counts: scenario.counts,
+        agentsMark: activeId === 'home' ? undefined : home.agentsMark,
+        agentsHighlighted: activeId === 'home' && Boolean(home.agentsNotice),
         notice: scenario.notice,
         openPanel: panel,
         onNavigate: (id) => goTo(id, 'sidebar'),
@@ -266,7 +284,8 @@ export function PreviewApp() {
         sceneOverride={theme === 'dark' && scenario.theme !== 'dark' ? { ...scenario.scene, time: 'night' } : scenario.scene}
         cities={heroCities}
         quickStart={quickStartItems.slice(0, 6)}
-        recentWorks={recentWorks}
+        recentWorks={home.newCustomer ? [] : recentWorks}
+        composerPerch={home.composerPerch}
         composer={composer}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}
         onHeroUpload={(file) => setHero((current) => ({ ...current, choice: 'custom', customUrl: URL.createObjectURL(file) }))}
@@ -277,7 +296,7 @@ export function PreviewApp() {
       />}
       </PageBoundary>
       {overId !== undefined && (settingsSection
-        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={goTo} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
+        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={(section) => goTo(findSettingsPageId(section))} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}

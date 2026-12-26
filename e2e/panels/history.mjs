@@ -78,6 +78,29 @@ export default function register({ check, open }) {
     await page.getByText('未找到相关对话').waitFor()
   })
 
+  check('deleting the last conversation of the chosen AI goes back to all AIs, and undo keeps what changed in between', async (page) => {
+    await openHistory()
+    const count = () => page.locator('li.history-row').count()
+    async function pick(title, item) {
+      await row(page, title).hover()
+      await page.getByRole('button', { name: `${title}，更多` }).click()
+      await page.getByRole('menuitem', { name: item }).click()
+    }
+    await page.getByRole('button', { name: '全部 AI' }).click()
+    await page.getByRole('menuitemradio', { name: 'DeepSeek' }).click()
+    assert.equal(await count(), 2)
+    await pick('订单表格', '删除')
+    await pick('录入订单', '删除')
+    assert.equal(await count(), 7)
+
+    await pick('小店官网', '重命名')
+    await page.getByLabel('对话名称').fill('香水店官网')
+    await page.keyboard.press('Enter')
+    await page.getByRole('button', { name: '撤销' }).click()
+    assert.equal(await count(), 8)
+    assert.equal(await row(page, '香水店官网').count(), 1)
+  })
+
   check('history fits a 960x560 window and every row can be reached', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openHistory()

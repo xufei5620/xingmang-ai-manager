@@ -3440,26 +3440,6 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(!crossAccountDiff.ok && crossAccountDiff.error.code).toBe('ACCOUNT_SWITCHED')
   })
 
-  it('accepts one clientRequestId once and refuses to reuse it for different content', async () => {
-    const backend = createMockUiBackend({ siteId: 'xm' })
-    const created = await backend.chat.createConversation({ providerId: 'claude' })
-    if (!created.ok) throw new Error(created.error.customerMessage)
-    const conversationId = created.data.conversationId
-    const clientRequestId = randomUUID()
-    const first = await backend.chat.sendMessage({ conversationId, clientRequestId, text: '写一段通知' })
-    expect(first.ok && first.data.accepted).toBe(true)
-
-    // 同一条再点一次拿到同一轮，不多出一条。
-    expect(await backend.chat.sendMessage({ conversationId, clientRequestId, text: '写一段通知' })).toEqual(first)
-    const detail = await backend.chat.getConversation({ conversationId })
-    expect(detail.ok && detail.data.messages.filter(({ role }) => role === 'user')).toHaveLength(1)
-
-    expect(await backend.chat.sendMessage({ conversationId, clientRequestId, text: '换了内容' }))
-      .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
-    expect(await backend.chat.sendMessage({ conversationId, clientRequestId: '带 空格', text: '写一段通知' }))
-      .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
-  })
-
   it('never carries seeded file changes from a finished turn into the next one (2688-11)', async () => {
     const backend = createMockUiBackend({ scenario: 'ready' })
     const created = await backend.chat.createConversation({ providerId: 'codex' })
@@ -3468,7 +3448,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const events: ChatDomainEvent[] = []
     backend.chat.subscribe((event) => events.push(event))
 
-    await backend.chat.sendMessage({ conversationId, clientRequestId: randomUUID(), text: '第一轮' })
+    await backend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId, text: '第一轮' })
     backend.mockChat.setTurnFileChanges(conversationId, {
       turnId: 'turn-first',
       totalCount: 1,
@@ -3478,7 +3458,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     await backend.flushTurns()
     expect(events.some(({ type }) => type === 'turn-completed')).toBe(true)
 
-    await backend.chat.sendMessage({ conversationId, clientRequestId: randomUUID(), text: '第二轮' })
+    await backend.chat.sendMessage({ clientRequestId: randomUUID(), conversationId, text: '第二轮' })
     await backend.chat.stopTurn({ conversationId })
     const stopped = events.filter((event) => event.type === 'turn-stopped').at(-1)
     expect(stopped?.type).toBe('turn-stopped')
@@ -3512,5 +3492,25 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const detail = await backend.chat.getConversation({ conversationId })
     const pending = detail.ok ? detail.data.pendingRequest : null
     expect(pending?.kind === 'permission' && pending.approval.files[0]?.previewDiffTruncated).toBe(true)
+  })
+
+  it('accepts one clientRequestId once and refuses to reuse it for different content', async () => {
+    const backend = createMockUiBackend({ siteId: 'xm' })
+    const created = await backend.chat.createConversation({ providerId: 'claude' })
+    if (!created.ok) throw new Error(created.error.customerMessage)
+    const conversationId = created.data.conversationId
+    const clientRequestId = randomUUID()
+    const first = await backend.chat.sendMessage({ conversationId, clientRequestId, text: '写一段通知' })
+    expect(first.ok && first.data.accepted).toBe(true)
+
+    // 同一条再点一次拿到同一轮，不多出一条。
+    expect(await backend.chat.sendMessage({ conversationId, clientRequestId, text: '写一段通知' })).toEqual(first)
+    const detail = await backend.chat.getConversation({ conversationId })
+    expect(detail.ok && detail.data.messages.filter(({ role }) => role === 'user')).toHaveLength(1)
+
+    expect(await backend.chat.sendMessage({ conversationId, clientRequestId, text: '换了内容' }))
+      .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(await backend.chat.sendMessage({ conversationId, clientRequestId: '带 空格', text: '写一段通知' }))
+      .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
   })
 })

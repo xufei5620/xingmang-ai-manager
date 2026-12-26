@@ -78,6 +78,10 @@ export default function register({ check, open }) {
   })
 
   check('keyboard completes login, registration, and password reset flows while blocking IME Enter', async (page) => {
+    // Switching forms focuses the email field one frame later and moves the caret to
+    // its end. Filling before that would append to the old address instead of replacing it.
+    const emailFocused = () => page.locator('[data-login-field="u"]:focus').waitFor()
+
     // 1. IME Enter (keyCode 229) must never submit.
     await openLogin('登录1_登录')
     const idInput = page.locator('[data-login-field="u"]')
@@ -99,6 +103,7 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '注册' }).focus()
     await page.keyboard.press('Enter')
     await page.getByRole('heading', { name: '创建账号' }).waitFor()
+    await emailFocused()
     await page.locator('[data-login-field="u"]').fill('newbie@example.com')
     await page.keyboard.press('Enter')
     await page.locator('[data-login-field="c6"]').waitFor()
@@ -119,6 +124,7 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '忘记密码？' }).focus()
     await page.keyboard.press('Enter')
     await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    await emailFocused()
     await page.locator('[data-login-field="u"]').fill('alex@example.com')
     await page.keyboard.press('Enter')
     await page.locator('[data-login-field="lnk"]').waitFor()
@@ -170,5 +176,26 @@ export default function register({ check, open }) {
     assert.equal(await backBtn.isDisabled(), false)
     await backBtn.click()
     await page.locator('h1', { hasText: '登录星芒 AI' }).waitFor()
+  })
+
+  check('text selected before the automatic focus arrives stays selected', async (page) => {
+    await openLogin('登录1_登录')
+    await page.locator('[data-login-field="u"]').fill('old@example.com')
+    await page.locator('[data-login-field="u"]').blur()
+    // Everything happens before the frame in which the page moves the focus by itself.
+    await page.evaluate(() => new Promise((resolve) => {
+      const register = [...document.querySelectorAll('button')].find((button) => button.textContent === '注册')
+      register.click()
+      queueMicrotask(() => {
+        const input = document.querySelector('[data-login-field="u"]')
+        input.focus()
+        input.select()
+        requestAnimationFrame(() => requestAnimationFrame(resolve))
+      })
+    }))
+    await page.keyboard.type('newbie@example.com')
+    assert.equal(await page.locator('[data-login-field="u"]').inputValue(), 'newbie@example.com')
+    await page.keyboard.press('Enter')
+    await page.locator('[data-login-field="c6"]').waitFor()
   })
 }

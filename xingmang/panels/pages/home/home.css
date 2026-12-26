@@ -153,7 +153,6 @@
 .composer-context-size { font-size: 24px; font-weight: 600; line-height: 1.5; margin-top: 2px; }
 .composer-context-note { color: var(--ink-3); font-size: 14px; }
 .composer-context-title { display: flex; align-items: center; justify-content: space-between; }
-.composer-context-title .xm-number { font-weight: 600; }
 .composer-context-usage { color: var(--ink-2); font-size: 14px; margin-top: 3px; }
 .composer-context-track { height: 7px; border-radius: 9px; background: var(--track); margin: 11px 0 13px; overflow: hidden; }
 .composer-context-track i { display: block; height: 7px; border-radius: 9px; background: #4a86d8; }

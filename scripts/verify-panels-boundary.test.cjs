@@ -95,6 +95,17 @@ test('panels styles load nothing from the internet', () => {
   }
 })
 
+// Windows and macOS ignore case in file names, so there './Transcript' may load transcript.ts instead of Transcript.tsx. Linux never shows it.
+test('no two modules in xingmang differ only by letter case', () => {
+  const seen = new Map()
+  for (const file of walk(path.join(repoRoot, 'xingmang')).filter((name) => /\.(?:tsx?|css)$/.test(name))) {
+    const name = relative(file).replace(/\.tsx?$/, '')
+    const other = seen.get(name.toLowerCase())
+    assert.ok(other === undefined || other === name, `${relative(file)} 和 ${other} 只差大小写，Windows 和 Mac 上会认错`)
+    seen.set(name.toLowerCase(), name)
+  }
+})
+
 function hostFiles(pattern) {
   return walk(path.join(panelsRoot, 'host')).filter((file) => pattern.test(file) && !/\.test\.tsx?$/.test(file))
 }

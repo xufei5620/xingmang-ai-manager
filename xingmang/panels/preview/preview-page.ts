@@ -1,7 +1,9 @@
-import type { ReactNode } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import type { OpenFeatures } from '../app/features'
+import type { MessageItem } from '../app/MessagesPanel'
 import type { DesktopPlatform, SidebarAccount, SidebarNotice, SidebarProps } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
+import type { ComposerProps } from '../pages/home/Composer'
 import type { ComposerAttachment, HeroScene, VoiceInputState } from '../pages/home/types'
 import type { BackTarget } from '../ui/BackButton'
 import type { ToastMessage, useToast } from '../ui/Toast'
@@ -10,8 +12,12 @@ import type { ToastMessage, useToast } from '../ui/Toast'
 export interface ShellLook {
   theme?: 'light' | 'dark'
   account?: SidebarAccount
+  /** 刚注册的客户，铃铛上没有数字。首页也没有作品的，写在 `useHome` 里。 */
+  newCustomer?: boolean
   /** 左侧栏各入口的待处理件数，界面稿里有数字的那几张才写，数字在 `fixtures/shell.ts` 的 `sampleCounts`。 */
   counts?: SidebarProps['counts']
+  /** 左下角的消息，不写就是平时那几条。 */
+  messages?: ReadonlyArray<MessageItem>
   notice?: SidebarNotice
   /** 不写就是全部开放。 */
   openFeatures?: OpenFeatures
@@ -32,6 +38,23 @@ export interface HomeLook {
   attachments?: ReadonlyArray<ComposerAttachment>
   folderId?: string
   voice?: VoiceInputState
+  desktopControl?: ComposerProps['desktopControl']
+  providerId?: string
+  /** 首页在某种状态下多出来的东西，例如安装进度、升级提示。当 hook 调用，状态放在自己的文件里。 */
+  useHome?(context: { platform: DesktopPlatform; agentsRef: RefObject<HTMLButtonElement | null>; goTo(pageId: string): void }): HomeExtras
+}
+
+export interface HomeExtras {
+  account?: SidebarAccount
+  /** 刚注册的客户，还没有作品和消息。 */
+  newCustomer?: boolean
+  composerPerch?: ReactNode
+  composerFooter?: ReactNode
+  sample?: { label: string; onRemove(): void }
+  /** 离开首页以后左侧栏“AI 智能体”上的记号。 */
+  agentsMark?: ReactNode
+  /** 指着“AI 智能体”的提示，有它时那一行高亮。 */
+  agentsNotice?: ReactNode
 }
 
 /** 画一页时能用到的东西。页面自己的示例数据和状态放在自己的文件里，不往这里加。 */
@@ -47,6 +70,9 @@ export interface PreviewContext {
   notYet(): void
   /** 去别的页面，用那一页的 `id`；还没做就提示一句。 */
   goTo(pageId: string): void
+  /** 左侧栏里有哪几个应用。应用中心的“添加到侧边栏”改它。 */
+  pinnedAppIds: ReadonlyArray<string>
+  onPinnedAppsChange(ids: ReadonlyArray<string>): void
   /** 交给 `PageHeader` 或 `AppLayout`，写着回到哪里。 */
   back: BackTarget
   /** 设置和盖在上面的页面用它关掉自己。 */
@@ -75,6 +101,7 @@ export interface PreviewPage {
   place?: PreviewPlace
   /** 停在这一页时左边亮哪一项，不写就是 `id`。例如一段对话亮的是历史对话，开发票亮的是设置里的订单发票。 */
   highlightId?: string
+  overHero?: boolean
   /** 从别处点进来时画什么。 */
   enter?(context: PreviewContext): ReactNode
   scenarios: Readonly<Record<string, PreviewScenario>>
@@ -85,6 +112,8 @@ interface PreviewPageParts<Data> {
   id: string
   place: PreviewPlace
   highlightId?: string
+  /** 页面顶上是一张大图时写上，窗口按钮换成垫在图上的样子。 */
+  overHero?: boolean
   /** 从别处点进来时用的示例数据；画面没写自己的 `data` 时也用它。 */
   data: Data
   /** 键是界面稿里的画面名。 */
@@ -93,10 +122,11 @@ interface PreviewPageParts<Data> {
   draw(data: Data, context: PreviewContext): ReactNode
 }
 
-export function definePreviewPage<Data>({ id, place, highlightId, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
+export function definePreviewPage<Data>({ id, place, highlightId, overHero, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
   return {
     id,
     place,
+    overHero,
     highlightId,
     enter: (context) => draw(usual, context),
     scenarios: Object.fromEntries(Object.entries(scenarios).map(([name, { data = usual, ...look }]) => (
