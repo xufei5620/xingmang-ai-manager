@@ -21,6 +21,9 @@ export const defaultAppearance: UiUpdateSettingsInput = {
   hardwareAcceleration: true,
 }
 
+/** 选了还没有效果的，样式做好以前不显示。 */
+export const unstyledPreferences = ['largeText', 'highContrast'] as const
+
 /** 这台电脑上改不了的不带上，免得一项不行整次都算没存成。 */
 export function pickResettable(unavailable: UiSettingsSnapshot['unavailable']): UiUpdateSettingsInput {
   return Object.fromEntries(Object.entries(defaultAppearance).filter(([key]) => !unavailable.some((name) => name === key)))
@@ -49,7 +52,7 @@ function AppearanceSettings(props: DevicePageProps) {
         <AppearancePage
           theme={settings.theme === 'system' ? 'auto' : settings.theme}
           preferences={settings}
-          unavailable={unavailable}
+          unavailable={[...unavailable, ...unstyledPreferences]}
           accelerationPending={pendingRestart.includes('hardwareAcceleration')}
           onThemeChange={(theme) => change({ theme: theme === 'auto' ? 'system' : theme })}
           onChange={change}

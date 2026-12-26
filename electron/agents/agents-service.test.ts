@@ -180,6 +180,22 @@ describe('agents service', () => {
     expect(choosing.run).not.toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything())
   })
 
+  it('does not open a desktop app for the next account when the switch comes while the settings are being read again', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    fixture.whenReady.mockResolvedValueOnce({ status: 'needs-attention', reason: '文件被占用，请重试。', action: 'retry' })
+    const reading = deferred<unknown>()
+    fixture.retry.mockImplementationOnce(async () => { fixture.run.mockImplementationOnce(() => reading.promise as never) })
+    const reads = fixture.run.mock.calls.length
+    await fixture.service.launch({ toolId: 'codex-desktop' })
+    await vi.waitFor(() => expect(fixture.run.mock.calls.length).toBeGreaterThan(reads))
+    expect(fixture.run.mock.calls.at(-1)?.[0]).toBe('config:get')
+    fixture.switchUser()
+    reading.resolve(fixture.config)
+    await vi.waitFor(() => expect(fixture.notices()).toEqual([expect.stringContaining('账号已更换，请重新打开')]))
+    expect(fixture.run).not.toHaveBeenCalledWith('desktop:launch-codex', expect.anything(), expect.anything())
+  })
+
   it('connects the account again on open when the last attempt failed, then opens the tool', async () => {
     const fixture = createFixture()
     await fixture.ready()

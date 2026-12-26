@@ -1,4 +1,5 @@
 import type { BrowserWindow } from 'electron'
+import type { ExternalShellLauncher } from '../../system-shell'
 import type { AccountWorkGate } from '../../account-work-gate'
 import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
@@ -114,6 +115,8 @@ export interface UiDomainHostParts {
 }
 
 export interface UiDomainEnvironment extends UiDomainHostParts {
+  /** 打开文件、文件夹、网址都用它，不要直接用 Electron 的 shell。系统打不开时抛错，原因里可能带完整路径，不要传给界面。 */
+  readonly externalShell: ExternalShellLauncher
   /** 没登录、正在换账号时给 null。 */
   captureAccount(): UiAccountTicket | null
   /** 开机启动跟设置页是同一个开关。读不到、这台电脑设不了是 null。 */

@@ -129,6 +129,9 @@
 .composer-teamwork { display: flex; align-items: center; justify-content: space-between; height: 46px; margin: 5px 4px 0; padding: 0 8px 0 9px; border-top: 1px solid var(--line); font-size: 14px; }
 .xm-menu-row.composer-menu-back { height: 38px; font-weight: 600; padding-left: 6px; }
 .composer-menu-back + .xm-menu-rule { margin: 4px 6px; }
+/* 说明写到哪一步先问，长了换行，不能截掉。 */
+.composer-permissions .xm-choice > span { min-width: 0; }
+.composer-permissions .xm-choice small { white-space: normal; }
 .composer-skills { max-height: 236px; overflow: hidden auto; }
 .composer-context > p { color: var(--ink-2); font-size: 14px; margin: 4px 0 14px; }
 .composer-voice-cancel { display: flex; justify-content: flex-end; margin: -3px -8px -4px 0; }

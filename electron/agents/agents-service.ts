@@ -493,7 +493,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const switched = account ? !account.isCurrent() : deps.captureAccount() !== null
       if (switched) throw new Error('账号已更换，请重新打开。')
     }
-    if (provider && !await prepareAccount(provider, agentTools[id].name, assertSameAccount)) return null
+    if (provider) {
+      if (!await prepareAccount(provider, agentTools[id].name, assertSameAccount)) return null
+      // 里面最后一步也要等，桌面端后面没有别的地方再核对。
+      assertSameAccount()
+    }
     switch (target.kind) {
       case 'cli': {
         const workspace = await chooseWorkspace(window)

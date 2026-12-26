@@ -341,6 +341,8 @@ export default function register({ check, open }) {
 
   check('changing an appearance setting applies it to the window', async (page) => {
     await openSettings(page, {}, '外观设置')
+    // 样式还没做的两项，点了没有变化，先不显示。
+    assert.equal(await settings(page).getByRole('switch', { name: /大字模式|增强对比度/ }).count(), 0)
     await settings(page).getByRole('switch', { name: '减少动画' }).click()
     await page.waitForFunction(() => document.documentElement.getAttribute('data-reduced-motion') === 'true')
     await settings(page).getByRole('switch', { name: '硬件加速' }).click()

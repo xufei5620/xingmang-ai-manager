@@ -3,6 +3,7 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { UiBridgeConnection } from '../../ui-bridge/registrar'
 import * as definitionRegistry from '../../ui-bridge/domains/registry'
 import { registerUiDomainHandlers, type UiDomainDefinitions } from '../../ui-bridge/domains/register'
+import { createDomainExternalShell } from './external-shell'
 import * as factoryRegistry from './registry'
 import type {
   UiDomainActiveWork,
@@ -97,6 +98,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     unattendedModel: options.unattendedModel,
     windowsExecution: options.windowsExecution,
     remoteFeatures: options.remoteFeatures,
+    externalShell: createDomainExternalShell(options),
     captureAccount() {
       const captured = transitioning || disposed ? null : readAccountLease()
       if (!captured) return null

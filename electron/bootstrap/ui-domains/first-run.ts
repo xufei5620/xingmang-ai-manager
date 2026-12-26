@@ -83,7 +83,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     upgradeNotice,
     artifacts: createFirstRunArtifacts({
       async openPath(filePath) {
-        if (await shell.openPath(filePath)) throw new Error('系统没有打开这个文件')
+        await environment.externalShell.openPath(filePath).catch(() => { throw new Error('系统没有打开这个文件') })
       },
       showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
     }),

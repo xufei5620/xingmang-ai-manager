@@ -11,7 +11,7 @@ import { createUiDomainsHost, type UiDomainsHost } from './host'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 vi.mock('../../platform/system-service-bridge', () => ({ platformSystemService: vi.fn(() => null) }))
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() } }))
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {} }))
 
 const listChannel = 'xingmang-ui:example.listItems'
 const addChannel = 'xingmang-ui:example.addItem'
