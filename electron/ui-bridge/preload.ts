@@ -144,6 +144,9 @@ const uiDomainMethods = {
   // 账号头像（avatars）
   avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
 
+  // API Key（access）
+  access: ['list', 'listModelScopes', 'create', 'enable', 'remove', 'copyContent', 'copyAddress', 'test'],
+
   // 软件更新（updates）
   updates: ['getState', 'check', 'download', 'install'],
 

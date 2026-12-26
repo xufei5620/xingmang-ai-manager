@@ -1,0 +1,218 @@
+import { clipboard } from 'electron'
+import { accountKeyAmount } from '../../account-key-quota'
+import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
+import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, utf8Length } from '../../catalog'
+import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
+import type { NewApiAccountKey } from '../../new-api-client'
+import type { RelayBackendClient } from '../../relay-backend'
+import { createSensitiveClipboard } from '../../sensitive-clipboard'
+import type {
+  AccessDomainService,
+  UiAccessChangedEvent,
+  UiAccessEntry,
+  UiAccessErrorCode,
+} from '../../ui-bridge/core/access-contract'
+import type { UiResult } from '../../ui-bridge/core/common'
+import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+const pageSize = 100
+const maximumPages = 5
+const tailLength = 4
+const secondsPerDay = 24 * 60 * 60
+
+const statusByCode: Readonly<Record<number, UiAccessEntry['status']>> = { 1: 'enabled', 2: 'disabled', 3: 'expired', 4: 'exhausted' }
+
+class AccessError extends Error {
+  constructor(readonly code: UiAccessErrorCode, message: string, readonly retryable = false) {
+    super(message)
+  }
+}
+
+/** 服务端回的是掩码，取星号后面那一小段；没有星号的不当成末几位，防止把整段带出去。 */
+export function readMaskedTail(masked: string): string {
+  return /[*•.…]([A-Za-z0-9_-]+)$/.exec(masked)?.[1].slice(-tailLength) ?? ''
+}
+
+export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | null): UiAccessEntry {
+  return {
+    entryId: String(entry.id),
+    name: entry.name,
+    tail: readMaskedTail(entry.maskedKey),
+    usedAmount: quotaPerUnit === null ? null : accountKeyAmount(entry.usedQuota, quotaPerUnit),
+    status: statusByCode[entry.status] ?? 'disabled',
+    expiresAt: entry.expiredAt,
+  }
+}
+
+export interface AccessRuntimeParts {
+  readonly writeText: (text: string) => void
+  readonly now: () => number
+}
+
+export function createAccessRuntime(
+  environment: UiDomainEnvironment,
+  parts: AccessRuntimeParts = { writeText: (text) => clipboard.writeText(text), now: Date.now },
+): UiDomainRuntime<AccessDomainService> | null {
+  const { hostOptions, runtimeLog, systemService } = environment
+  const client = hostOptions.accountService
+  if (!client) return null
+  const listeners = new Set<(event: UiAccessChangedEvent) => void>()
+  const sensitiveClipboard = hostOptions.sensitiveClipboard ?? createSensitiveClipboard({ clipboard })
+  const keyReplacements = hostOptions.keyReplacements ?? createMemoryManagedKeyReplacementStore()
+
+  function requireAccount() {
+    const account = environment.captureAccount()
+    if (!account) throw new AccessError('UNAVAILABLE', '账号正在切换，请稍后重试', true)
+    const { userId, sessionRevision } = account.lease
+    return {
+      userId,
+      isCurrent: account.isCurrent,
+      assertCurrent() {
+        if (!account.isCurrent()) throw new AccessError('UNAVAILABLE', '账号已切换，请重新操作', true)
+      },
+      announce() {
+        if (!account.isCurrent()) return
+        for (const listener of listeners) listener({ type: 'access-changed', sessionRevision })
+      },
+    }
+  }
+  type Account = ReturnType<typeof requireAccount>
+
+  /** 服务端和网络的原话只进日志（日志那边统一脱敏），给客户的是这里写好的一句。 */
+  async function settle<T>(operation: string, fallback: AccessError, run: () => Promise<T>): Promise<UiResult<T, UiAccessErrorCode>> {
+    try {
+      return { ok: true, data: await run() }
+    } catch (error) {
+      if (!(error instanceof AccessError)) runtimeLog.exception('account', `access-${operation}`, error)
+      const { code, message, retryable } = error instanceof AccessError ? error : fallback
+      return { ok: false, error: { code, customerMessage: message, retryable } }
+    }
+  }
+
+  async function readEntries(backend: RelayBackendClient): Promise<{ entries: NewApiAccountKey[]; incomplete: boolean }> {
+    const entries = new Map<number, NewApiAccountKey>()
+    let seen = 0
+    for (let page = 1; page <= maximumPages; page += 1) {
+      const batch = await backend.listKeys({ page, pageSize })
+      seen += batch.keys.length
+      for (const entry of batch.keys) entries.set(entry.id, entry)
+      if (!batch.keys.length || seen >= batch.total) return { entries: [...entries.values()], incomplete: false }
+    }
+    return { entries: [...entries.values()], incomplete: true }
+  }
+
+  async function readContent(account: Account, id: number): Promise<string> {
+    // 本机记着的读坏了要照实报错，不能当成没有、再去服务端取一次。
+    const cached = (await hostOptions.managedCliKeys?.read(account.userId))?.find((entry) => entry.id === id)
+    account.assertCurrent()
+    const content = cached?.key ?? await client!.revealKey(id)
+    account.assertCurrent()
+    return content
+  }
+
+  async function forgetEntry(userId: number, id: number): Promise<void> {
+    const results = await Promise.allSettled([
+      hostOptions.managedCliKeys?.remove(userId, id),
+      hostOptions.chatKeyStore?.removeByKeyId(userId, id),
+    ])
+    for (const result of results) {
+      if (result.status === 'rejected') runtimeLog.exception('account', 'access-cache', result.reason)
+    }
+  }
+
+  return {
+    service: {
+      list: () => settle('list', new AccessError('UNAVAILABLE', '暂时无法读取 API Key，请稍后重试', true), async () => {
+        const account = requireAccount()
+        // 金额换算读不到只是少一个数，不耽误列表。
+        const [{ entries, incomplete }, quotaPerUnit] = await Promise.all([
+          readEntries(client),
+          client.getBalance().then((balance) => balance.quotaPerUnit, () => null),
+        ])
+        account.assertCurrent()
+        return { entries: entries.map((entry) => toAccessEntry(entry, quotaPerUnit)), incomplete, canEnable: client.enableKey !== undefined }
+      }),
+      listModelScopes: () => settle('scopes', new AccessError('UNAVAILABLE', '暂时无法读取可用模型，请稍后重试', true), async () => {
+        const account = requireAccount()
+        const groups = await client.listUsableGroups()
+        account.assertCurrent()
+        return groups.map(({ name, description }) => ({ scopeId: name, label: description.trim() || name }))
+      }),
+      create: ({ name, scopeId, validDays }) => settle('create', new AccessError('UNCONFIRMED', '未能确认是否创建成功，请查看列表后再决定是否重试'), async () => {
+        const account = requireAccount()
+        if (client.getActiveSiteId?.() !== 'solov-api' && utf8Length(name) > accountKeyNameMaxBytes) throw new AccessError('NAME_INVALID', accountKeyNameTooLongMessage.replace('密钥名称', '名称'))
+        const before = new Set((await readEntries(client).catch(() => {
+          throw new AccessError('UNAVAILABLE', '暂时无法创建，请稍后重试', true)
+        })).entries.map(({ id }) => id))
+        account.assertCurrent()
+        try {
+          await client.createKey({
+            name,
+            group: scopeId,
+            remainQuota: 0,
+            unlimitedQuota: true,
+            expiredTime: validDays === null ? -1 : Math.floor(parts.now() / 1000) + validDays * secondsPerDay,
+          })
+        } finally {
+          account.announce()
+        }
+        // 创建接口不回编号。照名字找这次多出来的那一把；找不到就让界面重新读列表。
+        const created = await readEntries(client).then(({ entries }) => entries.filter((entry) => entry.name === name && !before.has(entry.id)), () => [])
+        account.assertCurrent()
+        return { entry: created.length === 1 ? toAccessEntry(created[0], null) : null }
+      }),
+      enable: ({ entryId }) => settle('enable', new AccessError('UNCONFIRMED', '未能启用，请确认它没有到期、额度没有用完'), async () => {
+        const account = requireAccount()
+        if (!client.enableKey) throw new AccessError('UNAVAILABLE', '当前账号暂不支持在此启用')
+        await client.enableKey(Number(entryId))
+        account.announce()
+        return { enabled: true as const }
+      }),
+      remove: ({ entryId }) => settle('remove', new AccessError('UNCONFIRMED', '未能确认是否删除成功，请查看列表后再决定是否重试'), async () => {
+        const account = requireAccount()
+        const id = Number(entryId)
+        try {
+          await revokeAccountKey({
+            accountService: client,
+            managedCliKeys: hostOptions.managedCliKeys,
+            keyReplacements,
+            replacementSlot: (userId, provider) => `${client.getActiveSiteId?.() ?? 'solov'}:${userId}:${provider}`,
+            previewOnboarding: hostOptions.previewOnboarding,
+            assertCurrent: account.assertCurrent,
+          }, account.userId, id)
+        } catch (error) {
+          throw error instanceof AccountKeyRevokeRefusedError ? new AccessError('REFUSED', error.message.replaceAll('撤销', '删除')) : error
+        } finally {
+          account.announce()
+        }
+        if (account.isCurrent()) await forgetEntry(account.userId, id)
+        return { removed: true as const }
+      }),
+      copyContent: ({ entryId }) => settle('copy', new AccessError('UNAVAILABLE', '复制失败，请稍后重试', true), async () => {
+        await sensitiveClipboard.write(await readContent(requireAccount(), Number(entryId)))
+        return { copied: true as const }
+      }),
+      copyAddress: ({ kind }) => settle('copy-address', new AccessError('UNAVAILABLE', '复制失败，请稍后重试', true), async () => {
+        const { providers } = systemService.getConfig(false)
+        parts.writeText(kind === 'openai' ? providers.codex.baseUrl : providers.claude.baseUrl)
+        return { copied: true as const }
+      }),
+      test: ({ entryId }) => settle('test', new AccessError('TEST_FAILED', '连接失败，请检查网络和 API Key 状态后重试', true), async () => {
+        const account = requireAccount()
+        const content = await readContent(account, Number(entryId))
+        const startedAt = parts.now()
+        const models = await systemService.fetchAvailableModels(content, { bypassCache: true })
+        account.assertCurrent()
+        return { modelCount: models.length, durationMs: Math.max(0, parts.now() - startedAt) }
+      }),
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    },
+    dispose() {
+      listeners.clear()
+      if (!hostOptions.sensitiveClipboard) sensitiveClipboard.dispose()
+    },
+  }
+}

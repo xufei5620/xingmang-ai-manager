@@ -48,6 +48,7 @@
 export { createSettingsRuntime as settings } from './settings'
 
 // 账号头像（avatars）
+export { createAccessRuntime as access } from './access'
 export { createAvatarsRuntime as avatars } from './avatars'
 
 // 软件更新（updates）

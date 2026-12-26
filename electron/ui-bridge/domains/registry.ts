@@ -49,6 +49,7 @@
 export { settingsDomain as settings } from './settings'
 
 // 账号头像（avatars）
+export { accessDomain as access } from './access'
 export { avatarsDomain as avatars } from './avatars'
 
 // 软件更新（updates）
