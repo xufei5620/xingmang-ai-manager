@@ -697,6 +697,65 @@ describe('teamwork stop, restart and account change', () => {
     expect(world.opens.every((input) => input.lease.userId === 7 && input.lease.sessionRevision === 1)).toBe(true)
   })
 
+  it('stops the whole group when the login runs out before a round is sent', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] })))
+    const ready = await prepare(world)
+    const open = world.port.openSession
+    let expire = true
+    world.port.openSession = async (input) => {
+      const opened = await open(input)
+      if (expire) lease = null
+      return opened
+    }
+    unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
+    await settle()
+    expect(rounds(world, 'work')).toHaveLength(0)
+    expire = false
+    // 没有人来通知过期，同一个人就回来了：也不能还写着「进行中」。
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    const stopped = await current(world)
+    expect(stopped).toMatchObject({ status: 'stopped', tasks: [{ status: 'stopped' }] })
+    expect(unwrap(await world.rollback.domain.getTaskSnapshot({ taskId: ready.teamworkId })).interruptionProgress).toMatchObject({ interrupted: true, interruptionReason: 'stopped-by-customer' })
+  })
+
+  it('stops when the login runs out in the middle, and the same person can carry on', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      work: async (turn) => {
+        if (rounds(world, 'work').length > 1) return turn.finish({ summary: '好' })
+        await writeFile(turn, '甲.md', '写了一半')
+      },
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, () => fs.existsSync(path.join(folder, '甲.md')))
+    await settle()
+    lease = null
+    const told = world.service.handleAccountChange()
+    // 收尾还没做完，人就回来了：等收完再读，不读到旧的那份。
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    const stopped = await current(world)
+    await told
+    expect(stopped).toMatchObject({ status: 'stopped', tasks: [{ status: 'stopped' }] })
+    expect(unwrap(await world.rollback.domain.previewRollback({ taskId: teamworkId, scope: 'whole-task' })).previewId).toBeTruthy()
+    unwrap(await world.domain.resume({ teamworkId, revision: stopped.revision }))
+    await until(world, ({ status }) => status === 'completed')
+    expect(rounds(world, 'work')).toHaveLength(2)
+    expect(world.opens.at(-1)?.lease.sessionRevision).toBe(2)
+    expect(world.errors).toEqual([])
+  })
+
+  it('does not leave a task running when the login ran out while a round was being sent', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] })))
+    const ready = await prepare(world)
+    world.port.send = async () => {
+      lease = null
+      return { outcome: 'not-sent', failure: 'unknown-error' }
+    }
+    unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
+    await settle()
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    expect(await current(world)).toMatchObject({ status: 'stopped', tasks: [{ status: 'stopped' }] })
+  })
+
   it('leaves conversations it did not open alone', async () => {
     const world = create(behaveWell(plan({ writes: ['甲.md'] })))
     await prepare(world)

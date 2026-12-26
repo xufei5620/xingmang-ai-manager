@@ -383,6 +383,16 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return task
   }
 
+  /**
+   * Closing the books must not depend on who is signed in by then: a login can run out
+   * in the middle of the work. This only finds tasks that were already opened here, and
+   * is only for recording what happened, never for allowing a new write or command.
+   */
+  async function requireOpenedTask(taskId: string): Promise<StoredTask> {
+    const opened = [...owners.values()].flatMap((tasks) => tasks.get(taskId) ?? [])
+    return opened.find((task) => running.has(keyOf(task))) ?? await currentTask(taskId) ?? opened[0] ?? await requireTask(taskId)
+  }
+
   /** 上次没正常收尾的：文件以磁盘上现在的样子为准，什么都不替客户改。 */
   async function recover(task: StoredTask): Promise<void> {
     let changed = false
@@ -848,7 +858,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }),
 
     settleWrite: (taskId, changeId) => enqueue(async () => {
-      const task = await requireTask(taskId)
+      const task = await requireOpenedTask(taskId)
       const change = task.changes.find((item) => item.changeId === changeId)
       if (!change?.pending) return change !== undefined
       await observe(reopenProjectFolder(task.folder), task, change)
@@ -941,20 +951,20 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }),
 
     recordExternal: (taskId, item) => enqueue(async () => {
-      const task = await requireTask(taskId)
+      const task = await requireOpenedTask(taskId)
       task.external.push({ itemId: randomUUID(), kind: item.kind, summary: item.summary, reason: item.kind === 'outside-folder' ? '不在所选文件夹内，无法撤销。' : '内容已经发出，无法撤销。' })
       await save(task)
       await announce(task)
     }),
 
     updateProgress: (taskId, completedSteps) => enqueue(async () => {
-      const task = await requireTask(taskId)
+      const task = await requireOpenedTask(taskId)
       task.completedSteps = completedSteps
       await save(task)
     }),
 
     finishTask: (taskId, status, reason) => enqueue(async () => {
-      const task = await requireTask(taskId)
+      const task = await requireOpenedTask(taskId)
       const folder = openFolder(task)
       for (const change of [...task.changes]) {
         if (!change.pending || !folder) continue
@@ -978,14 +988,14 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }),
 
     recordReview: (taskId, review) => enqueue(async () => {
-      const task = await requireTask(taskId)
+      const task = await requireOpenedTask(taskId)
       const index = task.reviews.findIndex(({ reviewId }) => reviewId === review.reviewId)
       // 客户已经停掉的，晚到的结论不能再把它改成通过。
       if (index >= 0 && task.reviews[index].verdict === 'stopped') return
       task.reviews = index >= 0 ? task.reviews.map((item, position) => position === index ? review : item) : [...task.reviews, review]
       await save(task)
       const lease = options.getLease()
-      if (lease) emit({ type: 'review-updated', sessionRevision: lease.sessionRevision, taskId, review, snapshot: await buildSnapshot(task) })
+      if (lease && lease.siteId === task.owner.siteId && lease.userId === task.owner.userId) emit({ type: 'review-updated', sessionRevision: lease.sessionRevision, taskId, review, snapshot: await buildSnapshot(task) })
     }),
 
     handleAccountChange() {

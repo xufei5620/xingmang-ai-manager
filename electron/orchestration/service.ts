@@ -83,7 +83,7 @@ export interface TeamworkService {
   readonly reviewRunner: TaskReviewRunner
   /** 正在花钱的有几组，退出前提醒用。 */
   getActiveCount(): number
-  /** 换账号之前调：先全部停住，再换。 */
+  /** 换账号之前、登录过期或续上新的一次以后都调：全部停住、写成「已停止」，停好以后才放新的进来。 */
   handleAccountChange(): Promise<void>
   dispose(): Promise<void>
 }
@@ -208,6 +208,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const leases = new Map<string, UiAccountLease>()
   /** 同一个对话连点两下只建一组。 */
   const creating = new Map<string, Promise<UiResult<TeamworkSnapshot, TeamworkErrorCode>>>()
+  /** 正在替上一次登录收尾。没收完就读盘会读到旧的那份。 */
+  let leaving: Promise<void> = Promise.resolve()
 
   function report(event: string, error: unknown): void {
     options.onError?.(event, error)
@@ -230,6 +232,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   async function loadOwner(lease: UiAccountLease): Promise<void> {
+    await leaving
     const key = ownerKey(lease)
     let loading = loadedOwners.get(key)
     if (!loading) {
@@ -389,8 +392,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     })
     const text = await enqueue(team.teamworkId, async () => {
       if (round.state !== 'prepared' || !isCurrent(lease)) {
-        round.state = 'stopped'
         if (opened.ok) closeSession(opened.sessionId, lease)
+        // 登录过期或换了人，不一定有谁来通知：整组写成停下，不能留着一项一直「进行中」。
+        if (round.state === 'prepared') await stopTeam(team)
         return null
       }
       if (!opened.ok) {
@@ -444,6 +448,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (live?.round === round) {
         if (sent.outcome === 'unknown') await stopSession(team, opened.sessionId, lease)
         await retire(team, live)
+      }
+      if (!isCurrent(lease)) {
+        const unconfirmed = sent.outcome === 'unknown'
+        round.state = unconfirmed ? 'unconfirmed' : 'failed'
+        if (unconfirmed && input.task?.phase === 'work') input.task.next = 'continue'
+        await stopTeam(team)
+        return
       }
       await failRound(team, round, sent.outcome === 'not-sent' ? sent.failure : 'unknown-error', { hasProgress: sent.outcome === 'unknown', unconfirmed: sent.outcome === 'unknown' })
     })
@@ -1229,7 +1240,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   async function stopTeam(team: StoredTeamwork, reason: StopReason = 'stopped-by-customer'): Promise<void> {
+    const unsentReviews = team.rounds.filter(({ state, purpose }) => state === 'prepared' && purpose === 'extra-review')
     cancelPrepared(team)
+    for (const round of unsentReviews) await recordExtraReview(team, round, 'failed', '检查已停止。').catch((error) => report('teamwork-review-stop-failed', error))
     const running = liveRoundsOf(team)
     // 同时停，不等前一个停好才停下一个。先从表里拿掉，停的过程中再来的请求都不认。
     for (const live of running) {
@@ -1283,7 +1296,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const team = teams.get(teamworkId)
       if (!team || ownerKey(team.owner) !== ownerKey(lease)) return refuse('TEAMWORK_NOT_FOUND', '没有找到这组任务。')
       return await enqueue(teamworkId, async () => {
-        if (!isCurrent(lease)) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
+        if (!isCurrent(lease) || teams.get(teamworkId) !== team) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
         leases.set(teamworkId, lease)
         const refusal = await work(team, lease)
         return refusal ?? { ok: true, data: snapshotOf(team) }
@@ -1446,7 +1459,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     async showInFolder(input) {
       const lease = options.getLease()
       if (!lease) return refuse('UNAUTHENTICATED', '请先登录。', { actionHint: 'sign-in' })
-      const missing = refuse('FILE_NOT_FOUND', '没有找到此文件，可能已被移动或删除。')
+      const missing = refuse('FILE_NOT_FOUND', input.location === null ? '没有找到此文件夹' : '没有找到此文件，可能已被移动或删除。')
       try {
         await loadOwner(lease)
         const team = teams.get(input.teamworkId)
@@ -1738,7 +1751,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function stopEverything(reason: StopReason): Promise<void> {
     await Promise.all([...teams.values()].map((team) => enqueue(team.teamworkId, async () => {
-      const busy = team.status === 'running' || team.status === 'planning' || team.status === 'summarizing' || liveRoundsOf(team).length > 0
+      const busy = team.rounds.some(({ state }) => state === 'prepared') || team.status === 'running' || team.status === 'planning' || team.status === 'summarizing' || liveRoundsOf(team).length > 0
       if (busy) await stopTeam(team, reason)
     }).catch((error) => report('teamwork-stop-failed', error))))
   }
@@ -1748,10 +1761,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     reviewRunner,
     getActiveCount: () => new Set([...lives.values()].map(({ teamworkId }) => teamworkId)).size,
     async handleAccountChange() {
-      await stopEverything('stopped-by-customer')
-      teams.clear()
-      leases.clear()
-      loadedOwners.clear()
+      leaving = leaving.then(async () => {
+        await stopEverything('stopped-by-customer')
+        teams.clear()
+        leases.clear()
+        loadedOwners.clear()
+      })
+      await leaving
       const lease = options.getLease()
       const event: TeamworkEvent = { type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease }
       for (const listener of listeners) listener(event)

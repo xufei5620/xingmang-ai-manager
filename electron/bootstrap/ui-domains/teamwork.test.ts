@@ -35,6 +35,7 @@ function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
   const environment = {
     platform: 'linux', userDataDirectory: base, runtimeLog: { log: vi.fn(), exception: vi.fn() },
     hostedChats: () => ({ port: () => port }), captureAccount: () => lease && { lease, isCurrent: () => true },
+    accountSessionReady: Promise.resolve(), hostOptions: {},
   } as unknown as UiDomainEnvironment
   const teamwork = createTeamworkRuntime(environment)
   const rollback = createTaskRollbackRuntime(environment)
@@ -111,6 +112,60 @@ describe('teamwork domain', () => {
     expect(await f.teamwork.service.getByConversation({ conversationId: 'c' })).toEqual({ ok: true, data: null })
     expect(f.chats.turns).toHaveLength(1)
     f.teamwork.dispose?.()
+  })
+
+  it('stops when the login runs out, which no transition announces', async () => {
+    const f = fixture(() => undefined)
+    await f.teamwork.service.create(request)
+    await vi.waitFor(() => expect(f.chats.turns).toHaveLength(1))
+    f.teamwork.accountChanged?.({ lease: first, previous: first, userChanged: false })
+    expect(f.teamwork.activeWork?.()).toMatchObject([{ count: 1 }])
+    f.signIn(null)
+    f.teamwork.accountChanged?.({ lease: null, previous: first, userChanged: true })
+    f.rollback.accountChanged?.({ lease: null, previous: first, userChanged: true })
+    await vi.waitFor(() => expect(f.teamwork.activeWork?.()).toMatchObject([{ count: 0 }]))
+    f.signIn({ ...first, sessionRevision: 2 })
+    expect((await f.until('plan-failed')).startBlockedReason).toBe('已停止生成任务清单。')
+    f.teamwork.dispose?.()
+    f.rollback.dispose?.()
+  })
+
+  it('opens the folder only while it still is one', async () => {
+    const f = fixture((turn) => finish(turn, plan))
+    await f.teamwork.service.create(request)
+    const { teamworkId } = await f.until('awaiting-start')
+    electron.openPath.mockClear()
+    expect(await f.teamwork.service.showInFolder({ teamworkId, location: null })).toMatchObject({ ok: true })
+    expect(electron.openPath).toHaveBeenCalledWith(folder)
+    electron.openPath.mockClear()
+    fs.rmdirSync(folder)
+    fs.writeFileSync(folder, '不是文件夹')
+    expect(await f.teamwork.service.showInFolder({ teamworkId, location: null })).toMatchObject({ ok: false, error: { customerMessage: '没有找到此文件夹' } })
+    expect(electron.openPath).not.toHaveBeenCalled()
+    // 核对过以后、打开之前才被换掉的，也不打开。
+    fs.rmSync(folder)
+    fs.mkdirSync(folder)
+    const lstat = vi.spyOn(fs.promises, 'lstat').mockResolvedValue(fs.lstatSync(__filename))
+    try {
+      expect(await f.teamwork.service.showInFolder({ teamworkId, location: null })).toMatchObject({ ok: false })
+      expect(lstat).toHaveBeenCalledWith(folder)
+    } finally {
+      lstat.mockRestore()
+    }
+    expect(electron.openPath).not.toHaveBeenCalled()
+    f.teamwork.dispose?.()
+  })
+
+  it('clears old copies once the login is restored, and only logs a failure', async () => {
+    const old = path.join(base, 'task-rollback', 'xm-7', 'old')
+    fs.mkdirSync(old, { recursive: true })
+    fs.writeFileSync(path.join(old, 'task.json'), '{}')
+    const longAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000)
+    fs.utimesSync(path.join(old, 'task.json'), longAgo, longAgo)
+    fs.utimesSync(old, longAgo, longAgo)
+    const f = fixture(() => undefined)
+    await vi.waitFor(() => expect(fs.existsSync(old)).toBe(false))
+    f.rollback.dispose?.()
   })
 
   it('is not there without the chat service', () => {

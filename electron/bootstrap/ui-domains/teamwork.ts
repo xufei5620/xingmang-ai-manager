@@ -1,10 +1,13 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { net, shell } from 'electron'
 import { createHostedAgents, createTeamworkService, type TeamworkService } from '../../orchestration'
 import { createTaskRollbackService, type TaskRollbackService } from '../../task-rollback'
 import type { TaskRollbackDomainService } from '../../ui-bridge/core/task-rollback-contract'
 import type { TeamworkDomainService } from '../../ui-bridge/core/teamwork-contract'
-import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import type { UiDomainAccountChange, UiDomainEnvironment, UiDomainRuntime } from './types'
+
+const pruneIntervalMs = 24 * 60 * 60 * 1000
 
 interface TeamworkParts {
   readonly teamwork: TeamworkService
@@ -15,8 +18,15 @@ interface TeamworkParts {
 const built = new WeakMap<UiDomainEnvironment, TeamworkParts | null>()
 
 async function showInFolder(folder: string, file: string | null): Promise<void> {
-  if (file !== null) shell.showItemInFolder(file)
-  else if (await shell.openPath(folder)) throw new Error('文件夹没有打开。')
+  if (file !== null) return shell.showItemInFolder(file)
+  // openPath 遇到文件会直接运行它：交出去之前再看一眼，这个位置现在还是文件夹。
+  if (!(await fs.promises.lstat(folder)).isDirectory()) throw new Error('这个位置已经不是文件夹。')
+  if (await shell.openPath(folder)) throw new Error('文件夹没有打开。')
+}
+
+/** 登录过期、换人、同一个人重新登录都算换了一次；借用的旧登录这时已经用不了。 */
+function isNewSession({ lease, previous }: UiDomainAccountChange): boolean {
+  return lease?.siteId !== previous?.siteId || lease?.userId !== previous?.userId || lease?.sessionRevision !== previous?.sessionRevision
 }
 
 function buildParts(environment: UiDomainEnvironment): TeamworkParts | null {
@@ -65,6 +75,10 @@ export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomai
   return {
     service: teamwork.domain,
     quiesce: () => teamwork.handleAccountChange(),
+    // 登录过期不走上面那一段，只有这里知道。
+    accountChanged(change) {
+      if (isNewSession(change)) void teamwork.handleAccountChange()
+    },
     activeWork: () => [{ label: '多 AI 分工', count: teamwork.getActiveCount(), mayCost: true }],
     prepareToQuit: () => teamwork.dispose(),
     dispose: () => { void teamwork.dispose() },
@@ -73,5 +87,30 @@ export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomai
 
 export function createTaskRollbackRuntime(environment: UiDomainEnvironment): UiDomainRuntime<TaskRollbackDomainService> | null {
   const parts = partsOf(environment)
-  return parts && { service: parts.rollback.domain }
+  if (!parts) return null
+  const { recorder, domain } = parts.rollback
+  let timer: NodeJS.Timeout | undefined
+  let disposed = false
+
+  function prune(): void {
+    void recorder.prune().catch((error) => environment.runtimeLog.exception('main', 'task-rollback.prune-failed', error))
+  }
+
+  void Promise.all([environment.accountSessionReady, environment.hostOptions.startupQuiet?.whenOver()]).catch(() => undefined).then(() => {
+    if (disposed) return
+    prune()
+    timer = setInterval(prune, pruneIntervalMs)
+    timer.unref()
+  })
+
+  return {
+    service: domain,
+    accountChanged(change) {
+      if (isNewSession(change)) recorder.handleAccountChange()
+    },
+    dispose() {
+      disposed = true
+      clearInterval(timer)
+    },
+  }
 }

@@ -499,6 +499,28 @@ describe('after a restart or an account switch', () => {
     expect(await service.domain.listTasks()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
   })
 
+  it('finishes the record of whoever started it after the login ran out, but allows nothing new', async () => {
+    const service = create()
+    const events: TaskRollbackDomainEvent[] = []
+    await begin(service)
+    const prepared = await service.recorder.prepareWrite({ taskId, path: at('a.txt'), kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+    if (!prepared.ok) throw new Error('not prepared')
+    write('a.txt', '新')
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    service.domain.subscribe((event) => events.push(event))
+    expect(await service.recorder.prepareWrite({ taskId, path: at('b.txt'), kind: 'write', providerId: 'claude', providerName: 'Claude Code' })).toMatchObject({ ok: false })
+    await expect(service.recorder.beginCommand(taskId)).rejects.toThrow()
+    expect(await service.recorder.settleWrite(taskId, prepared.changeId)).toBe(true)
+    await service.recorder.finishTask(taskId, 'interrupted')
+    expect(events).toEqual([])
+    lease = null
+    await service.recorder.updateProgress(taskId, 1)
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect(unwrap(await service.domain.getTaskSnapshot({ taskId }))).toMatchObject({ interruptionProgress: { interrupted: true, completedSteps: 1 }, files: [{ relativeLocation: 'a.txt' }] })
+    await rollBack(service)
+    expect(fs.existsSync(at('a.txt'))).toBe(false)
+  })
+
   it('ignores a damaged record without deleting it or losing the others', async () => {
     const first = create()
     await begin(first)
