@@ -13,6 +13,11 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
    * 同一个人续期时会换成新的一份：读数据、订阅的 effect 把它写进依赖。
    */
   readonly domains: Pick<UiDomainApis, TDomain>
+  /**
+   * 认人用的。同一个人一直是同一个，续上登录也不变；换了人、退出过，就是新的一个。
+   * 换一页再回来要还在的（写到一半的字），用它当 WeakMap 的键存着，换人时自己就没了。
+   */
+  readonly accountScope: object
   readonly signedIn: boolean
   readonly dark: boolean
   readonly platform: DesktopPlatform

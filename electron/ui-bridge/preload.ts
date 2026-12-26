@@ -115,6 +115,9 @@ const uiDomainMethods = {
   ],
 
   // 邮件（mail）
+  mail: [
+    'getState', 'connectMailbox', 'disconnectMailbox', 'updateSettings', 'setSenderBlocked', 'acceptAndStart', 'runNow', 'rerun', 'getReport', 'readMail', 'changeMail', 'draftReply', 'translateMail', 'openWebmail',
+  ],
 
   // 手机遥控（remoteControl）
 

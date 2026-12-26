@@ -10,6 +10,7 @@
 export { automationsPage } from './AutomationsPage'
 
 // 邮件（mail）
+export { mailPage } from './MailPage'
 
 // 手机遥控（remoteControl）
 

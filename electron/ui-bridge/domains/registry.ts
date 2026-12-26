@@ -7,6 +7,7 @@
 export { automationsDomain as automations } from './automations'
 
 // 邮件（mail）
+export { mailDomain as mail } from './mail'
 
 // 手机遥控（remoteControl）
 

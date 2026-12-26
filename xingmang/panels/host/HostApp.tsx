@@ -57,13 +57,15 @@ export interface HostAppProps {
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 interface Place {
   readonly owner: string | null
+  /** 交给页面认人用，见 HostPageProps 的 accountScope。 */
+  readonly scope: object
   readonly trail: PageTrail
   readonly conversationId: string | null
   readonly visit: PageVisit
 }
 
 function startAt(owner: string | null, pageId: string = 'home'): Place {
-  return { owner, trail: switchPage(pageId), conversationId: null, visit: firstVisit(pageId) }
+  return { owner, scope: {}, trail: switchPage(pageId), conversationId: null, visit: firstVisit(pageId) }
 }
 
 function visitKeyOf(trail: PageTrail, conversationId: string | null): string {
@@ -339,6 +341,7 @@ export function HostApp(props: HostAppProps) {
     if (activePage) {
       return domains && activePage.render({
         domains,
+        accountScope: place.scope,
         signedIn: hostState.authenticated,
         dark: hostState.theme === 'dark',
         platform: hostState.platform,

@@ -1,0 +1,201 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import type { MailAppState, MailReport } from '../../../core/mail-contract'
+import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, stoppedReport, todayReport } from '../../fixtures/mail'
+import { MailApp, settleMailView } from './MailApp'
+import { createReplyWorkStore, readDraft, toDraftPieces, type ReplyWorkStore } from './reply-work'
+import type { MailActions, MailData, MailView } from './types'
+
+const nothing = () => {}
+const done = async () => ({ data: null })
+const actions: MailActions = {
+  connect: done, disconnect: done, readClipboard: async () => '', openWebmail: nothing, copy: async () => true, setDailyTime: done, setAiFamily: nothing, setFiltered: nothing,
+  setSenderBlocked: nothing, setKeywords: done, acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing, setDone: nothing, setBucket: nothing, setImportant: nothing,
+  setReminder: done, draftReply: async () => ({ error: '' }), translate: async () => ({ error: '' }),
+}
+const reportView: MailView = { screen: 'report', reportId: null, mailId: null }
+
+function draw(view: MailView = reportView, change: Partial<MailData> = {}, replyWork: ReplyWorkStore = createReplyWorkStore()): string {
+  return renderToStaticMarkup(<MailApp data={{ state: mailState, report: todayReport, reportFailure: null, body: null, bodyFailure: null, now: mailNow, disclosure: (model) => `发送给 ${model}`, ...change }} view={view} actions={actions} replyWork={replyWork} back={{ label: '应用中心', onBack: nothing }} onView={nothing} notify={nothing} />)
+}
+
+function drawStopped(change: Partial<MailReport>): string {
+  return draw(reportView, { report: { ...stoppedReport, ...change } })
+}
+
+describe('settleMailView', () => {
+  const empty: MailAppState = { ...mailState, enabled: false, mailboxes: [] }
+
+  it('stays in setup until the customer agreed, wherever the page was opened from', () => {
+    expect(settleMailView(reportView, empty)).toMatchObject({ screen: 'setup', step: 'choose' })
+    expect(settleMailView({ screen: 'settings' }, { ...mailState, enabled: false })).toMatchObject({ screen: 'setup', step: 'privacy' })
+    expect(settleMailView({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' }, empty)).toMatchObject({ step: 'choose' })
+  })
+
+  it('leaves the first setup once reports are on, but lets another mailbox be added', () => {
+    expect(settleMailView({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' }, mailState)).toEqual(reportView)
+    expect(settleMailView({ screen: 'setup', step: 'credential', providerId: 'icloud', from: 'settings' }, mailState)).toMatchObject({ screen: 'setup' })
+  })
+})
+
+describe('MailApp', () => {
+  it('shows neither the source nor the reply area for a mail nobody opened', () => {
+    const html = draw()
+    expect(html).toContain('23 封新邮件，3 封待回复')
+    expect(html).toContain('5 封未分析')
+    expect(html).not.toContain('回复草稿')
+  })
+
+  it('shows mail text as text, never as markup', () => {
+    const body = { ...mailBodies.chen!, paragraphs: ['<img src=x onerror=alert(1)>'], quote: null }
+    const html = draw({ ...reportView, mailId: 'chen' }, { body })
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;')
+    expect(html).not.toContain('<img src=x')
+  })
+
+  it('never shows the body of another mail while the opened one is loading', () => {
+    const html = draw({ ...reportView, mailId: 'chen' }, { body: mailBodies.lin! })
+    expect(html).toContain('正在读取')
+    expect(html).not.toContain('家长会')
+  })
+
+  it('warns about a suspicious mail and offers no reply to it', () => {
+    const html = draw({ ...reportView, mailId: 'fake' }, { body: mailBodies.fake! })
+    expect(html).toContain('疑似诈骗邮件')
+    expect(html).toContain('链接已屏蔽')
+    expect(html).not.toContain('回复草稿')
+    expect(html).not.toContain('标为重要')
+  })
+
+  it('offers a translation only for foreign mail, and a language switch once there is one', () => {
+    expect(draw({ ...reportView, mailId: 'mia' }, { body: mailBodies.mia! })).toContain('翻译为中文')
+    expect(draw({ ...reportView, mailId: 'chen' }, { body: mailBodies.chen! })).not.toContain('翻译为中文')
+    expect(draw({ ...reportView, mailId: 'mia' }, { body: { ...mailBodies.mia!, translation: miaTranslation } })).toContain('aria-label="语言"')
+  })
+
+  it('names the mailbox that failed and still shows the mail of the others', () => {
+    const state = { ...mailState, mailboxes: mailState.mailboxes.map((box) => box.providerId === 'qq' ? { ...box, health: 'credential-invalid' as const } : box) }
+    const html = draw(reportView, { state, report: partlyFailedReport })
+    expect(html).toContain('QQ 邮箱连接失败')
+    expect(html).toContain('重新连接')
+    expect(html).toContain('杂志申请刊登茶碗照片')
+  })
+
+  it('never offers another model when the balance ran out or the charge is unknown', () => {
+    const balance = drawStopped({ status: 'insufficient-balance', rerun: { kind: 'same-model', mayHaveCharged: false } })
+    expect(balance).toContain('去充值')
+    expect(balance).not.toContain('更换模型')
+    const unknown = drawStopped({ status: 'result-unknown', rerun: { kind: 'same-model', mayHaveCharged: true } })
+    expect(unknown).toContain('上次分析可能已扣费，重新分析会再次扣费。')
+    expect(unknown).not.toContain('更换模型')
+    expect(drawStopped({ status: 'model-busy' })).toContain('更换模型')
+  })
+
+  it('warns about a second charge whatever stopped the last analysis', () => {
+    const failed = drawStopped({ status: 'analysis-failed', rerun: { kind: 'any-model', mayHaveCharged: true } })
+    expect(failed).toContain('上次分析可能已扣费，重新分析会再次扣费。')
+    expect(failed).toContain('更换模型')
+    const busy = drawStopped({ status: 'model-busy', rerun: { kind: 'any-model', mayHaveCharged: false } })
+    expect(busy).toContain('重试')
+    expect(busy).not.toContain('扣费')
+  })
+
+  it('lets a mail be marked as answered without writing a draft first', () => {
+    const html = draw({ ...reportView, mailId: 'mia' }, { body: mailBodies.mia! })
+    expect(html).toContain('标为已回复')
+    expect(html).toContain('提前一天提醒')
+    expect(html).not.toContain('复制并打开邮箱')
+  })
+
+  it('says that the settings were lost, and lets the customer fill in the words again before agreeing', () => {
+    const lost: MailAppState = { ...mailState, enabled: false, mailboxes: [], settingsLost: true }
+    expect(draw(reportView, { state: lost })).toContain('邮箱设置无法读取，每日汇报已停止。以前的汇报仍在本机，重新开始后可查看。')
+    expect(draw(reportView, { state: { ...lost, reports: [] } })).not.toContain('以前的汇报')
+    expect(draw(reportView, { state: { ...lost, settingsLost: false } })).not.toContain('无法读取')
+    const privacy = draw(reportView, { state: { ...lost, mailboxes: mailState.mailboxes } })
+    expect(privacy).toContain('请重新设置过滤')
+    expect(privacy).toContain('添加关键词')
+  })
+
+  it('brings back the filled blanks and the unsent sentence of a mail opened again', () => {
+    const replyWork = createReplyWorkStore()
+    const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }] })
+    replyWork.change('chen', () => ({ chosen: 'option:accept', instruction: '语气客气一点', drafts: { 'option:accept': { status: 'ready', chineseMeaning: null, pieces: pieces.map((piece) => piece.kind === 'blank' ? { ...piece, value: '58' } : piece) } } }))
+    const html = draw({ ...reportView, mailId: 'chen' }, { body: mailBodies.chen! }, replyWork)
+    expect(html).toContain('value="58"')
+    expect(html).toContain('value="语气客气一点"')
+    expect(draw({ ...reportView, mailId: 'lin' }, { body: mailBodies.lin! }, replyWork)).not.toContain('value="58"')
+  })
+
+  it('says a report or a mail could not be read instead of loading forever, and offers no paid run meanwhile', () => {
+    const loading = draw(reportView, { report: null })
+    expect(loading).toContain('正在读取汇报')
+    expect(loading).not.toContain('立即更新')
+    const failed = draw(reportView, { report: null, reportFailure: '未能读取汇报，请重试' })
+    expect(failed).toContain('未能读取汇报，请重试')
+    expect(failed).toContain('重新读取')
+    expect(failed).not.toContain('立即更新')
+    const mail = draw({ ...reportView, mailId: 'chen' }, { bodyFailure: '未能读取这封邮件，请重试' })
+    expect(mail).toContain('未能读取这封邮件，请重试')
+    expect(mail).not.toContain('正在读取')
+  })
+
+  it('shows no mail of a report that was not analysed', () => {
+    const html = drawStopped({ items: todayReport.items.map((mail) => ({ ...mail, summary: null, bucket: 'other' })) })
+    expect(html).toContain('已收取 23 封，尚未分析')
+    expect(html).toContain('分析完成后可查看原文')
+    expect(html).not.toContain('订购 40 只茶杯')
+  })
+
+  it('keeps showing what was analysed earlier the same day when a later run stops', () => {
+    const items = todayReport.items.map((mail) => mail.mailId === 'lin' ? { ...mail, summary: null, bucket: 'other' as const } : { ...mail, summary: mail.summary ?? mail.subject })
+    const html = drawStopped({ status: 'insufficient-balance', rerun: { kind: 'same-model', mayHaveCharged: false }, items })
+    expect(html).toContain('23 封新邮件，1 封尚无分析结果')
+    expect(html).toContain('去充值')
+    expect(html).toContain('订购 40 只茶杯')
+    expect(html).toContain('待回复')
+  })
+
+  it('says so when nothing can be stored safely', () => {
+    expect(draw({ screen: 'settings' }, { state: { ...mailState, sessionOnly: true } })).toContain('仅保留到退出软件')
+  })
+
+  it('cannot be agreed to without a model', () => {
+    const state: MailAppState = { ...mailState, enabled: false, aiOptions: [] }
+    const html = draw(reportView, { state })
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>同意并开始/)
+    expect(html).toContain('请选择分析模型')
+  })
+})
+
+describe('reply drafts in progress', () => {
+  it('names the blanks that are still open and joins the rest in order', () => {
+    const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }, { kind: 'text', text: ' 元' }] })
+    expect(readDraft(pieces)).toMatchObject({ missing: ['价格'] })
+    expect(readDraft(pieces.map((piece) => piece.kind === 'blank' ? { ...piece, value: ' 58 ' } : piece))).toEqual({ text: '单价 58 元', missing: [] })
+  })
+
+  it('tells every open view about a change until it stops listening', () => {
+    const store = createReplyWorkStore()
+    let calls = 0
+    const stop = store.subscribe(() => { calls += 1 })
+    store.change('chen', (work) => ({ ...work, instruction: '好的' }))
+    stop()
+    store.change('chen', (work) => ({ ...work, instruction: '' }))
+    expect(calls).toBe(1)
+    expect(store.get('lin')).toBe(store.get('mia'))
+  })
+})
+
+describe('the list of frequent senders', () => {
+  const note = '名单来自最近来信的发件人，仅在本机读取'
+
+  it('says where the names come from, in settings and before the customer agreed', () => {
+    expect(draw({ screen: 'settings' })).toContain(note)
+    expect(draw({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' }, { state: { ...mailState, enabled: false } })).toContain(note)
+  })
+
+  it('says nothing when there are no names', () => {
+    expect(draw({ screen: 'settings' }, { state: { ...mailState, frequentSenders: [] } })).not.toContain(note)
+  })
+})
