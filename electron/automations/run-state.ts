@@ -43,8 +43,9 @@ export function failRun(state: AutomationState, runId: string, failureReason: Au
   const run = state.runs.find((item) => item.runId === runId)
   if (!run) return state
   const task = run.trigger === 'trial' ? undefined : state.tasks.find((item) => item.taskId === run.taskId)
-  const failures = task ? task.failures + 1 : 0
-  const paused = failures >= MAX_CONSECUTIVE_FAILURES
+  // 换了账号不是任务做不成，不算进连着没做成的次数。
+  const failures = task ? task.failures + (failureReason === 'account-switched' ? 0 : 1) : 0
+  const paused = failureReason !== 'account-switched' && failures >= MAX_CONSECUTIVE_FAILURES
   return replaceTask(replaceRun(state, runId, (item) => ({
     ...item,
     status: paused ? 'paused' : 'failed',

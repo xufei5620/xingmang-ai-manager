@@ -1,6 +1,13 @@
 import type { UiResult, UiUnsubscribe } from '../native-chat/types'
 import type { AutomationSchedule } from './schedule'
 
+/** 跟 xingmang/core/common.ts 的同名类型一样。 */
+export interface UiAccountLease {
+  readonly siteId: 'xm' | 'api'
+  readonly userId: number
+  readonly sessionRevision: number
+}
+
 export type { AutomationSchedule }
 
 /**
@@ -145,7 +152,12 @@ export interface AutomationTaskDraft {
   readonly notifyOnCompletion: boolean
 }
 
-export type AutomationDomainEvent = { readonly type: 'overview-changed'; readonly overview: AutomationOverview }
+export type AutomationDomainEvent = {
+  readonly type: 'overview-changed'
+  /** 是哪一次登录的，换了账号以后晚到的丢掉。 */
+  readonly sessionRevision: number
+  readonly overview: AutomationOverview
+}
 
 type Reply<TData> = Promise<UiResult<TData, AutomationErrorCode>>
 

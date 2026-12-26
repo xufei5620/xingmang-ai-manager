@@ -1,3 +1,4 @@
+import type { UiAccountLease } from './types'
 import type {
   AutomationConversationEvent, AutomationConversationPort, AutomationOpenInput, AutomationOpenResult,
   AutomationSendInput, AutomationSendResult,
@@ -14,6 +15,12 @@ export function createFakeConversations() {
   const sent: AutomationSendInput[] = []
   const stopped: string[] = []
   const declined: string[] = []
+  const signIn = { current: null as UiAccountLease | null }
+  /** 跟真的入口一样：登录的不是这个人、这一次，就什么都不做。 */
+  function refused(lease: UiAccountLease): boolean {
+    const { current } = signIn
+    return current !== null && (lease.siteId !== current.siteId || lease.userId !== current.userId || lease.sessionRevision !== current.sessionRevision)
+  }
   const behavior = {
     open: async (input: AutomationOpenInput): Promise<AutomationOpenResult> => (
       { ok: true, conversationId: `conversation-${opened.length}`, folderName: input.folderId ? '店里' : '默认文件夹' }
@@ -24,19 +31,23 @@ export function createFakeConversations() {
   }
   const port: AutomationConversationPort = {
     listAiOptions: async () => [{ providerId: 'codex', displayName: 'Codex', available: true, unavailableReason: null }],
-    open(input) {
+    async open(input) {
+      if (refused(input.lease)) return { ok: false, reason: 'account-switched' }
       opened.push(input)
       return behavior.open(input)
     },
-    send(input) {
+    async send(input) {
+      if (refused(input.lease)) return { outcome: 'not-sent', reason: 'account-switched' }
       sent.push(input)
       return behavior.send(input)
     },
-    stop(conversationId) {
+    async stop({ lease, conversationId }) {
+      if (refused(lease)) return
       stopped.push(conversationId)
       return behavior.stop(conversationId)
     },
-    decline({ requestId }) {
+    async decline({ lease, requestId }) {
+      if (refused(lease)) return false
       declined.push(requestId)
       return behavior.decline()
     },
@@ -46,7 +57,9 @@ export function createFakeConversations() {
     },
   }
   return {
-    port, behavior, opened, sent, stopped, declined,
+    port, behavior,
+    /** 只有登录变了，自动任务这边还没收到通知。不设就不核对。 */
+    signIn, opened, sent, stopped, declined,
     listenerCount: () => listeners.size,
     emit(conversationId: string, body: EventBody) {
       for (const listener of [...listeners]) listener({ ...body, conversationId } as AutomationConversationEvent)

@@ -144,7 +144,12 @@ export interface AutomationTaskDraft {
   readonly notifyOnCompletion: boolean
 }
 
-export type AutomationDomainEvent = { readonly type: 'overview-changed'; readonly overview: AutomationOverview }
+export type AutomationDomainEvent = {
+  readonly type: 'overview-changed'
+  /** 是哪一次登录的，换了账号以后晚到的丢掉。 */
+  readonly sessionRevision: number
+  readonly overview: AutomationOverview
+}
 
 type Reply<TData> = Promise<UiResult<TData, AutomationErrorCode>>
 

@@ -11,7 +11,7 @@ import { pruneRuns, type AutomationState, type AutomationStore, type StoredRun, 
 import {
   AUTOMATION_LIMITS,
   type AutomationErrorCode, type AutomationFailureReason, type AutomationFolder, type AutomationRunView,
-  type AutomationTaskDraft, type AutomationTaskView,
+  type AutomationTaskDraft, type AutomationTaskView, type UiAccountLease,
 } from './types'
 import type { UnattendedRateLimiter } from './unattended-rate-limiter'
 
@@ -36,6 +36,9 @@ export interface AutomationEnvironment {
 /** 一个账号的自动任务。换账号就关掉这一份，另开一份。 */
 export interface AutomationSession {
   readonly owner: RealmAccountOwner
+  /** 同一个人续期：正在跑的不停，以后的调用用新的登录代次。 */
+  renew(lease: UiAccountLease): void
+  getLease(): UiAccountLease
   /** 读完、核对完上次没跑完的，才算好。读不出来就一直报那个错，不当作空的。 */
   readonly ready: Promise<void>
   getState(): AutomationState
@@ -90,12 +93,15 @@ function assertDraft(draft: AutomationTaskDraft): void {
 export function createAutomationSession(
   environment: AutomationEnvironment,
   owner: RealmAccountOwner,
+  // 只在登录、续期时记下，到点时不去读当前登录：那时可能已经换了人。
+  initialLease: UiAccountLease,
   onChange: () => void,
 ): AutomationSession {
   const { store, conversations, host, limiter, now, setTimer } = environment
   let state: AutomationState = { tasks: [], runs: [] }
   let chain: Promise<unknown> = Promise.resolve()
   let closed = false
+  let lease = initialLease
   const flights = new Map<string, Flight>()
   const waiting: string[] = []
   const removed = new Map<string, { readonly task: StoredTask; readonly index: number }>()
@@ -318,7 +324,7 @@ export function createAutomationSession(
     let cancelTimer = () => {}
     const timeout = new Promise<false>((resolve) => { cancelTimer = setTimer(() => resolve(false), STOP_TIMEOUT_MS) })
     try {
-      return await Promise.race([conversations.stop(conversationId).then(() => true), timeout])
+      return await Promise.race([conversations.stop({ lease, conversationId }).then(() => true), timeout])
     } catch (error) {
       environment.onError(error)
       return false
@@ -338,7 +344,7 @@ export function createAutomationSession(
     const queued = findRun(runId)
     let { conversationId, folderName } = queued
     if (!conversationId) {
-      const opened = await conversations.open({ title: queued.title, providerId: queued.providerId, folderId: queued.folderId })
+      const opened = await conversations.open({ lease, title: queued.title, providerId: queued.providerId, folderId: queued.folderId })
         .catch((error: unknown) => {
           environment.onError(error)
           return { ok: false as const, reason: 'other' as const }
@@ -376,7 +382,7 @@ export function createAutomationSession(
     // 关掉以后就不再写盘，也不能再发。
     if (closed || signal.aborted) return
     const sent = await conversations.send({
-      conversationId, clientRequestId: requestId, text: queued.hasProgress ? CONTINUE_TEXT : queued.content,
+      lease, conversationId, clientRequestId: requestId, text: queued.hasProgress ? CONTINUE_TEXT : queued.content,
     }).catch((error: unknown) => {
       environment.onError(error)
       return { outcome: 'unknown' as const }
@@ -453,7 +459,11 @@ export function createAutomationSession(
       case 'resolved':
         if (!isAwaiting(run)) return
         await record(replaceRun(state, runId, (item) => ({ ...item, status: 'running', pendingRequestId: null })))
-        if (flight) startClock(runId, flight)
+        if (flight) {
+          // 占回位置。AI 已经接着做了，拦不住它，只能让还没开始的等着，免得又多一个改同一个文件夹。
+          flight.occupying = true
+          startClock(runId, flight)
+        }
         return
       case 'completed': {
         if (!inTurn) return
@@ -528,6 +538,8 @@ export function createAutomationSession(
 
   return {
     owner,
+    getLease: () => lease,
+    renew: (next) => { lease = next },
     ready,
     getState: () => state,
     createTask: (draft) => mutate(async () => {
@@ -656,7 +668,7 @@ export function createAutomationSession(
     declineRequest: (runId, requestId) => mutate(async () => {
       const run = findRun(runId)
       if (run.status !== 'awaiting-confirmation' || run.pendingRequestId !== requestId || !run.conversationId
-        || !await conversations.decline({ conversationId: run.conversationId, requestId })) {
+        || !await conversations.decline({ lease, conversationId: run.conversationId, requestId })) {
         throw new AutomationError('REQUEST_EXPIRED', '这一项已经处理过了。')
       }
       return viewRun(runId)

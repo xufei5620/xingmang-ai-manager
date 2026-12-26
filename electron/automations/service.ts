@@ -3,11 +3,11 @@ import type { UiActionHint, UiResult } from '../native-chat/types'
 import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationSession } from './session'
 import { toRunView, toTaskView } from './run-state'
 import { AutomationStoreError } from './store'
-import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCode, AutomationOverview } from './types'
+import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCode, AutomationOverview, UiAccountLease } from './types'
 
 export interface AutomationMainService extends AutomationDomainService {
-  /** 登录、换账号、退出登录都叫它。先把旧账号正在跑的停下、记好，再换。 */
-  switchAccount(owner: RealmAccountOwner | null): Promise<void>
+  /** 登录、续期、换账号、退出登录都叫它。换了人先把旧账号正在跑的停下、记好，再换。 */
+  switchAccount(lease: UiAccountLease | null): Promise<void>
   /** 退出软件前问客户用：还有几件在跑。等客户回答的不算。 */
   countRunning(): number
   /** 唤醒、断网恢复以后叫一下，不叫也会在一分钟内发现错过的。 */
@@ -17,13 +17,17 @@ export interface AutomationMainService extends AutomationDomainService {
 
 const actionHints: Partial<Record<AutomationErrorCode, UiActionHint>> = { UNAUTHENTICATED: 'sign-in' }
 
+function ownerOf({ siteId, userId }: UiAccountLease): RealmAccountOwner {
+  return { realmId: siteId === 'xm' ? 'xm-account' : 'api-account', userId: String(userId) }
+}
+
 export function createAutomationService(environment: AutomationEnvironment): AutomationMainService {
   const listeners = new Set<(event: AutomationDomainEvent) => void>()
   let session: AutomationSession | null = null
   let switching: Promise<void> = Promise.resolve()
   let disposed = false
   let version = 0
-  let target: RealmAccountOwner | null = null
+  let target: UiAccountLease | null = null
   let switchCount = 0
 
   function requireSession(): AutomationSession {
@@ -56,7 +60,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   async function buildOverview(current: AutomationSession): Promise<AutomationOverview> {
     await current.ready
     const [aiOptions, launchAtLogin] = await Promise.all([
-      environment.conversations.listAiOptions().catch((error: unknown) => {
+      environment.conversations.listAiOptions(current.getLease()).catch((error: unknown) => {
         environment.onError(error)
         return []
       }),
@@ -84,7 +88,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     if (session !== current || own !== version) return
     for (const listener of [...listeners]) {
       try {
-        listener({ type: 'overview-changed', overview })
+        listener({ type: 'overview-changed', sessionRevision: current.getLease().sessionRevision, overview })
       } catch (error) {
         environment.onError(error)
       }
@@ -95,17 +99,17 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     void publish().catch(environment.onError)
   }
 
-  function replaceSession(owner: RealmAccountOwner | null, reason: 'app-restarted' | 'account-switched'): Promise<void> {
+  function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched'): Promise<void> {
     switchCount += 1
     const own = switchCount
-    target = owner
+    target = lease
     const previous = session
     session = null
     const closing = previous?.close(reason).catch(environment.onError)
     switching = switching.then(() => closing).then(() => {
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
-      if (disposed || !owner || own !== switchCount) return
-      session = createAutomationSession(environment, owner, announceChange)
+      if (disposed || !target || own !== switchCount) return
+      session = createAutomationSession(environment, ownerOf(target), target, announceChange)
       announceChange()
     })
     return switching
@@ -134,10 +138,14 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
-    switchAccount(owner) {
+    switchAccount(lease) {
       // 同一个账号重新登录、续期，正在跑的不用停。
-      if (owner && target && owner.realmId === target.realmId && owner.userId === target.userId) return switching
-      return replaceSession(owner, 'account-switched')
+      if (lease && target && lease.siteId === target.siteId && lease.userId === target.userId) {
+        target = lease
+        session?.renew(lease)
+        return switching
+      }
+      return replaceSession(lease, 'account-switched')
     },
     countRunning: () => (session ? countBusy(session.getState()) : 0),
     wake: () => session?.wake(),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { RealmAccountOwner } from '../realm-account'
+import type { UiAccountLease } from './types'
 import type { AutomationNotice } from './conversation-port'
 import { createFakeConversations } from './fake-conversations.test-support'
 import { createAutomationService } from './service'
@@ -7,8 +7,8 @@ import type { AutomationState, AutomationStore } from './store'
 import type { AutomationOverview, AutomationTaskDraft } from './types'
 import { createUnattendedRateLimiter } from './unattended-rate-limiter'
 
-const alice: RealmAccountOwner = { realmId: 'xm-account', userId: '1' }
-const bob: RealmAccountOwner = { realmId: 'xm-account', userId: '2' }
+const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
+const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
 
 const draft: AutomationTaskDraft = {
   templateId: null, title: '每日销售报表', content: '把昨天的销售做成报表', schedule: { frequency: 'daily', time: '09:00' },
@@ -302,6 +302,53 @@ describe('automation service', () => {
     expect(fixture.conversations.listenerCount()).toBe(1)
   })
 
+  it('sends nothing with the next account when a task comes due before the switch is announced', async () => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.signIn.current = bob
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.opened).toHaveLength(0)
+    expect(fixture.conversations.sent).toHaveLength(0)
+    await fixture.service.switchAccount(bob)
+    expect((await fixture.overview()).runs).toHaveLength(0)
+    expect(JSON.parse(fixture.files.get('1')!)).toMatchObject({
+      runs: [{ status: 'failed', failureReason: 'account-switched', sentCount: 0 }], tasks: [{ failures: 0 }],
+    })
+  })
+
+  it('records running work as stopped when the sign-in had already changed', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.signIn.current = bob
+    await fixture.service.switchAccount(bob)
+    expect(fixture.conversations.stopped).toHaveLength(0)
+    expect(JSON.parse(fixture.files.get('1')!).runs).toMatchObject([{ status: 'stopped', failureReason: 'account-switched' }])
+  })
+
+  it('refuses a conversation that was opened just before the account changed', async () => {
+    const { fixture } = await createWithTask()
+    const open = fixture.conversations.behavior.open
+    fixture.conversations.behavior.open = async (input) => {
+      const reply = await open(input)
+      fixture.conversations.signIn.current = bob
+      return reply
+    }
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.sent).toHaveLength(0)
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'failed', requestCount: 0 })
+  })
+
+  it('goes on with the new sign-in after the same customer signs in again', async () => {
+    const { fixture } = await createWithTask()
+    const renewed = { ...alice, sessionRevision: 5 }
+    fixture.conversations.signIn.current = renewed
+    await fixture.service.switchAccount(renewed)
+    const seen: number[] = []
+    fixture.service.subscribe(({ sessionRevision }) => seen.push(sessionRevision))
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.sent).toMatchObject([{ lease: renewed }])
+    expect(new Set(seen)).toEqual(new Set([5]))
+  })
+
   it('ends on the last account when switches overlap, and leaves work alone when the same one signs in again', async () => {
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)
@@ -355,6 +402,22 @@ describe('automation service', () => {
     fixture.conversations.emit('conversation-1', { type: 'completed', text: '' })
     await fixture.settle()
     expect(fixture.conversations.opened.map(({ folderId }) => folderId)).toEqual(['a', 'b', 'c', 'a'])
+  })
+
+  it('takes its place back when the customer answers, so nothing new starts in the same folder', async () => {
+    const fixture = await createSignedIn()
+    for (const folderId of ['a', 'b', 'a']) await fixture.service.createTask({ draft: { ...draft, folderId, schedule: { frequency: 'daily', time: folderId === 'b' ? '09:30' : '09:00' } } })
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q', canRemember: false })
+    await fixture.settle()
+    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    await fixture.settle()
+    // 两个都在 a 里跑着，两个位置都占满，b 要等。
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 31))
+    expect(fixture.conversations.opened.map(({ folderId }) => folderId)).toEqual(['a', 'a'])
+    fixture.conversations.emit('conversation-2', { type: 'completed', text: '' })
+    await fixture.settle()
+    expect(fixture.conversations.opened.map(({ folderId }) => folderId)).toEqual(['a', 'a', 'b'])
   })
 
   it('tries a draft right away without saving it as a task', async () => {
