@@ -626,6 +626,7 @@ describe('ui-services bootstrap host', () => {
       onAccountChanged: () => { calls.push('account-changed') },
       onTransitionSettled: () => { calls.push('settled') },
       onOnline: () => { calls.push('online') },
+      onResumed: () => { calls.push('resumed') },
       onRendererReleased: () => { calls.push('released') },
       activeWork: () => [{ label: '自动任务', count: 2 }],
       prepareToQuit: async () => { calls.push('prepare-to-quit') },
@@ -648,10 +649,11 @@ describe('ui-services bootstrap host', () => {
     host.onAccountChanged()
     host.onTransitionSettledBeforePaymentResume()
     host.onOnline()
+    host.onResumed()
     host.onRendererReleased()
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2 }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'released', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
   })
 })
