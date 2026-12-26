@@ -105,7 +105,7 @@ export function createFakeAgents(providers: ReadonlyArray<AgentProvider>, behave
       setImmediate(() => void control.behave(turn))
       return { outcome: 'accepted' }
     },
-    async stop(sessionId) {
+    async stop({ sessionId }) {
       stops.push(sessionId)
     },
     async respondApproval({ approvalId, allow, reason }) {
@@ -122,7 +122,7 @@ export function createFakeAgents(providers: ReadonlyArray<AgentProvider>, behave
       answer({ answers, freeTextAnswers, skipped })
       return true
     },
-    async closeSession(sessionId) {
+    async closeSession({ sessionId }) {
       closes.push(sessionId)
     },
     subscribe(listener) {

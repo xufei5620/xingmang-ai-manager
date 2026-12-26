@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { TaskRollbackDomainEvent, TaskRollbackExecuteInput, TaskRollbackFileItem, UiAccountLease, UiResult } from './contract'
 import { createTaskRollbackService, type PrepareWriteInput, type TaskReviewRunner, type TaskRollbackServiceOptions } from './service'
@@ -588,5 +589,28 @@ describe('checks by another AI', () => {
     const service = create()
     await begin(service)
     expect(unwrap(await service.domain.listReviewCandidates({ taskId }))).toEqual([])
+  })
+})
+
+describe('rollback with random inputs', () => {
+  it('always brings the folder back to where the task found it', async () => {
+    const names = ['a.md', 'b.md', '子/c.md']
+    const step = fc.record({ name: fc.constantFrom(...names), content: fc.option(fc.string({ maxLength: 12 }), { nil: null }), provider: fc.constantFrom('claude', 'grok') })
+    let round = 0
+    await fc.assert(fc.asyncProperty(fc.subarray(names), fc.array(step, { minLength: 1, maxLength: 8 }), async (existing, steps) => {
+      fs.rmSync(folder, { recursive: true, force: true })
+      fs.mkdirSync(folder)
+      for (const name of existing) write(name, `原来的 ${name}`)
+      const service = create()
+      const id = `random-${round += 1}`
+      await begin(service, id)
+      for (const { name, content, provider } of steps) {
+        if (content === null && read(name) === null) continue
+        await change(service, name, content, { taskId: id, providerId: provider })
+      }
+      await service.recorder.finishTask(id, 'completed')
+      if ((await filesOf(service, id)).length > 0) await rollBack(service, { taskId: id })
+      for (const name of names) expect(read(name)).toBe(existing.includes(name) ? `原来的 ${name}` : null)
+    }), { numRuns: 40 })
   })
 })

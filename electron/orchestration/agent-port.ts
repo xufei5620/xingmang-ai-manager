@@ -1,4 +1,5 @@
 import type { ChatQuestionItem, UiUnsubscribe } from '../native-chat/types'
+import type { UiAccountLease } from '../task-rollback/contract'
 import type { TeamworkBillingSource } from './contract'
 
 /**
@@ -25,7 +26,12 @@ export type AgentFailureKind =
   | 'tool-exited'
   | 'unknown-error'
 
-export interface AgentOpenInput {
+/** 每次调用都带上这组分工是谁的、哪一次登录。跟当前登录对不上就拒绝，算确定没发出去。 */
+export interface AgentCaller {
+  readonly lease: UiAccountLease
+}
+
+export interface AgentOpenInput extends AgentCaller {
   readonly providerId: string
   readonly folder: string
   /** 接着用原来那个对话；接不回时返回 resumed: false，由这边决定要不要新开。 */
@@ -77,17 +83,17 @@ export interface AgentPort {
   listProviders(): Promise<ReadonlyArray<AgentProvider>>
   openSession(input: AgentOpenInput): Promise<AgentOpenResult>
   /** 同一个 roundId 只发一次。 */
-  send(input: Readonly<{ sessionId: string; roundId: string; text: string }>): Promise<AgentSendResult>
+  send(input: AgentCaller & Readonly<{ sessionId: string; roundId: string; text: string }>): Promise<AgentSendResult>
   /** 停住这一轮；返回以后不能再有新请求。 */
-  stop(sessionId: string): Promise<void>
-  respondApproval(input: Readonly<{ sessionId: string; approvalId: string; allow: boolean; reason?: string }>): Promise<boolean>
-  respondQuestion(input: Readonly<{
+  stop(input: AgentCaller & Readonly<{ sessionId: string }>): Promise<void>
+  respondApproval(input: AgentCaller & Readonly<{ sessionId: string; approvalId: string; allow: boolean; reason?: string }>): Promise<boolean>
+  respondQuestion(input: AgentCaller & Readonly<{
     sessionId: string
     questionId: string
     answers: Readonly<Record<string, ReadonlyArray<string>>>
     freeTextAnswers: Readonly<Record<string, string>>
     skipped: boolean
   }>): Promise<boolean>
-  closeSession(sessionId: string): Promise<void>
+  closeSession(input: AgentCaller & Readonly<{ sessionId: string }>): Promise<void>
   subscribe(listener: (event: AgentEvent) => void): UiUnsubscribe
 }

@@ -88,6 +88,8 @@ interface GrantedAction {
 
 /** 正在跑的一轮。不写盘，重开软件就没有了。 */
 interface LiveRound {
+  /** 发这一轮时的那次登录。 */
+  readonly lease: UiAccountLease
   readonly teamworkId: string
   readonly round: StoredRound
   readonly sessionId: string
@@ -185,7 +187,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const waitingWrites = new Set<WaitingWrite>()
   const listeners = new Set<(event: TeamworkEvent) => void>()
   /** 这边开过的对话属于哪一组。口子可能跟别的功能共用，不是自己开的一律不碰。 */
-  const sessions = new Map<string, string>()
+  const sessions = new Map<string, { readonly teamworkId: string; readonly lease: UiAccountLease }>()
+  /** 客户最近一次点的时候是哪一次登录；后面自动接着开的几轮都算在它头上。 */
+  const leases = new Map<string, UiAccountLease>()
   /** 同一个对话连点两下只建一组。 */
   const creating = new Map<string, Promise<UiResult<TeamworkSnapshot, TeamworkErrorCode>>>()
 
@@ -298,14 +302,19 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
   }
 
-  function closeSession(sessionId: string): void {
+  function isCurrent(lease: UiAccountLease): boolean {
+    const current = options.getLease()
+    return current !== null && ownerKey(current) === ownerKey(lease) && current.sessionRevision === lease.sessionRevision
+  }
+
+  function closeSession(sessionId: string, lease: UiAccountLease): void {
     sessions.delete(sessionId)
-    void agents.closeSession(sessionId).catch((error) => report('teamwork-close-failed', error))
+    void agents.closeSession({ lease, sessionId }).catch((error) => report('teamwork-close-failed', error))
   }
 
   /** 收尾和停下时把开过的都关掉，要接着做时再按编号接回来。 */
   function closeSessions(team: StoredTeamwork): void {
-    for (const [sessionId, teamworkId] of sessions) if (teamworkId === team.teamworkId) closeSession(sessionId)
+    for (const [sessionId, { teamworkId, lease }] of sessions) if (teamworkId === team.teamworkId) closeSession(sessionId, lease)
   }
 
   // ---- 发一轮 ----
@@ -348,7 +357,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function perform(team: StoredTeamwork, round: StoredRound, input: LaunchInput): Promise<void> {
     const readOnly = round.taskId === null || round.purpose === 'review'
+    const lease = leases.get(team.teamworkId)
+    if (!lease) throw new Error('分工没有登录信息')
     const opened = await agents.openSession({
+      lease,
       providerId: round.providerId,
       folder: team.folder.real,
       sessionId: input.sessionId,
@@ -358,10 +370,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return { ok: false, failure: 'tool-exited' } as const
     })
     const text = await enqueue(team.teamworkId, async () => {
-      const lease = options.getLease()
-      if (round.state !== 'prepared' || !lease || ownerKey(lease) !== ownerKey(team.owner)) {
+      if (round.state !== 'prepared' || !isCurrent(lease)) {
         round.state = 'stopped'
-        if (opened.ok) closeSession(opened.sessionId)
+        if (opened.ok) closeSession(opened.sessionId, lease)
         return null
       }
       if (!opened.ok) {
@@ -371,20 +382,20 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const fresh = !opened.resumed
       if (fresh && input.sessionId !== null && input.whenLost === 'ask' && input.task) {
         round.state = 'stopped'
-        closeSession(opened.sessionId)
+        closeSession(opened.sessionId, lease)
         input.task.sessionId = null
         input.task.next = 'continue'
         await holdForCustomer(team, input.task, 'session-lost', '原来的对话已无法接续。继续后将带上已有结果，在新对话中接着完成。')
         return null
       }
       round.sessionId = opened.sessionId
-      sessions.set(opened.sessionId, team.teamworkId)
+      sessions.set(opened.sessionId, { teamworkId: team.teamworkId, lease })
       if (round.taskId === null) {
         if (round.purpose !== 'extra-review') team.coordinatorSessionId = opened.sessionId
       } else if (round.purpose !== 'review' && input.task) input.task.sessionId = opened.sessionId
       const built = input.buildText(round.blockId, fresh)
       round.state = 'sending'
-      lives.set(opened.sessionId, { teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', granted: new Map() })
+      lives.set(opened.sessionId, { lease, teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', granted: new Map() })
       try {
         await commit(team)
       } catch (error) {
@@ -400,7 +411,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return null
     })
     if (text === null || !opened.ok) return
-    const sent = await agents.send({ sessionId: opened.sessionId, roundId: round.roundId, text }).catch((error: unknown) => {
+    const sent = await agents.send({ lease, sessionId: opened.sessionId, roundId: round.roundId, text }).catch((error: unknown) => {
       report('teamwork-send-failed', error)
       return { outcome: 'unknown' } as const
     })
@@ -413,7 +424,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       }
       const live = lives.get(opened.sessionId)
       if (live?.round === round) {
-        if (sent.outcome === 'unknown') await withTimeout(agents.stop(opened.sessionId), stopTimeoutMs)
+        if (sent.outcome === 'unknown') await withTimeout(agents.stop({ lease, sessionId: opened.sessionId }), stopTimeoutMs)
         await retire(team, live)
       }
       await failRound(team, round, sent.outcome === 'not-sent' ? sent.failure : 'unknown-error', { hasProgress: sent.outcome === 'unknown', unconfirmed: sent.outcome === 'unknown' })
@@ -497,7 +508,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const actions = [...live.granted.values()]
     live.granted.clear()
     for (const action of actions) await settleAction(team, live, action)
-    if (live.round.purpose === 'review' || live.round.purpose === 'extra-review') closeSession(live.sessionId)
+    if (live.round.purpose === 'review' || live.round.purpose === 'extra-review') closeSession(live.sessionId, live.lease)
   }
 
   function liveRoundsOf(team: StoredTeamwork, taskId?: string): ReadonlyArray<LiveRound> {
@@ -509,7 +520,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (lives.get(live.sessionId) !== live) return
     lives.delete(live.sessionId)
     live.round.state = 'stopped'
-    await withTimeout(agents.stop(live.sessionId), stopTimeoutMs)
+    await withTimeout(agents.stop({ lease: live.lease, sessionId: live.sessionId }), stopTimeoutMs)
     await retire(team, live)
   }
 
@@ -871,7 +882,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function answerPort(live: LiveRound, approvalId: string, allow: boolean, reason?: string): Promise<boolean> {
     try {
-      return await agents.respondApproval({ sessionId: live.sessionId, approvalId, allow, ...(reason ? { reason } : {}) })
+      return await agents.respondApproval({ lease: live.lease, sessionId: live.sessionId, approvalId, allow, ...(reason ? { reason } : {}) })
     } catch (error) {
       report('teamwork-approval-failed', error)
       return false
@@ -1101,7 +1112,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const live = lives.get(event.sessionId)
     if (!live || live.round.roundId !== event.roundId) {
       // 已经停掉的一轮还来要权限：一律拒绝，不留着让它等。
-      if (event.type === 'approval-requested' && sessions.has(event.sessionId)) void agents.respondApproval({ sessionId: event.sessionId, approvalId: event.approvalId, allow: false }).catch(() => undefined)
+      const owned = sessions.get(event.sessionId)
+      if (event.type === 'approval-requested' && owned) void agents.respondApproval({ lease: owned.lease, sessionId: event.sessionId, approvalId: event.approvalId, allow: false }).catch(() => undefined)
       return
     }
     const team = teams.get(live.teamworkId)
@@ -1125,7 +1137,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       else if (event.type === 'question-requested') {
         const task = taskOf(team, live.round.taskId)
         if (!task || live.round.purpose === 'review') {
-          await agents.respondQuestion({ sessionId: live.sessionId, questionId: event.questionId, answers: {}, freeTextAnswers: {}, skipped: true })
+          await agents.respondQuestion({ lease: live.lease, sessionId: live.sessionId, questionId: event.questionId, answers: {}, freeTextAnswers: {}, skipped: true })
           return
         }
         const questionId = randomUUID()
@@ -1171,7 +1183,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       lives.delete(live.sessionId)
       live.round.state = 'stopped'
     }
-    await Promise.all(running.map((live) => withTimeout(agents.stop(live.sessionId), stopTimeoutMs)))
+    await Promise.all(running.map((live) => withTimeout(agents.stop({ lease: live.lease, sessionId: live.sessionId }), stopTimeoutMs)))
     for (const live of running) {
       await retire(team, live)
       if (live.round.purpose === 'extra-review') await recordExtraReview(team, live.round, 'failed', '检查已停止。').catch((error) => report('teamwork-review-stop-failed', error))
@@ -1218,8 +1230,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const team = teams.get(teamworkId)
       if (!team || ownerKey(team.owner) !== ownerKey(lease)) return refuse('TEAMWORK_NOT_FOUND', '没有找到这组任务。')
       return await enqueue(teamworkId, async () => {
-        const current = options.getLease()
-        if (!current || ownerKey(current) !== ownerKey(team.owner) || current.sessionRevision !== lease.sessionRevision) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
+        if (!isCurrent(lease)) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
+        leases.set(teamworkId, lease)
         const refusal = await work(team, lease)
         return refusal ?? { ok: true, data: snapshotOf(team) }
       })
@@ -1306,9 +1318,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
           }
           await refreshProviders(team)
           if (!providerOf(team, team.coordinatorProviderId)?.available) return refuse('PROVIDER_UNAVAILABLE', '所选 AI 暂不可用，请更换。')
-          const current = options.getLease()
-          if (!current || ownerKey(current) !== ownerKey(lease) || current.sessionRevision !== lease.sessionRevision) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
+          if (!isCurrent(lease)) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
           teams.set(team.teamworkId, team)
+          leases.set(team.teamworkId, lease)
           try {
             await enqueue(team.teamworkId, () => launchPlan(team, null))
           } catch (error) {
@@ -1440,7 +1452,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const answered = (id: string): boolean => (answers[id]?.length ?? 0) > 0 || Boolean(freeText[id]?.trim())
       if (view.questions.some(({ id, required }) => required && !answered(id))) return refuse('INVALID_INPUT', '请先回答必答的问题。')
       const skipped = input.skipped === true || !view.questions.some(({ id }) => answered(id))
-      const accepted = await agents.respondQuestion({ sessionId: live.sessionId, questionId: pending.portQuestionId, answers: skipped ? {} : answers, freeTextAnswers: skipped ? {} : freeText, skipped })
+      const accepted = await agents.respondQuestion({ lease: live.lease, sessionId: live.sessionId, questionId: pending.portQuestionId, answers: skipped ? {} : answers, freeTextAnswers: skipped ? {} : freeText, skipped })
       questions.delete(input.questionId)
       if (!accepted) {
         leaveWaiting(team, live)
@@ -1577,6 +1589,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const provider = team ? providerOf(team, input.providerId) : null
       if (!team || !provider || !canWork(provider) || team.status !== 'completed' && team.status !== 'stopped') throw new Error('现在不能检查')
       await enqueue(team.teamworkId, async () => {
+        const lease = options.getLease()
+        if (!lease || ownerKey(lease) !== ownerKey(team.owner)) throw new Error('账号已切换')
+        leases.set(team.teamworkId, lease)
         allowMore(team)
         team.hold = null
         await launch(team, {
@@ -1617,6 +1632,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     async handleAccountChange() {
       await stopEverything('stopped-by-customer')
       teams.clear()
+      leases.clear()
       loadedOwners.clear()
       const lease = options.getLease()
       const event: TeamworkEvent = { type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease }

@@ -589,6 +589,20 @@ describe('teamwork stop, restart and account change', () => {
     expect((await current(world)).status).toBe('stopped')
   })
 
+  it('sends nothing for the old account when the login changed and nobody has told it yet', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      work: (turn) => {
+        lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+        turn.finish({ summary: '好' })
+      },
+    }))
+    await start(world)
+    await settle()
+    // 做完以后本来要接着开一轮检查：登录已经换人，一轮都不发。
+    expect(world.turns.map(({ purpose }) => purpose)).toEqual(['plan', 'work'])
+    expect(world.opens.every((input) => input.lease.userId === 7 && input.lease.sessionRevision === 1)).toBe(true)
+  })
+
   it('leaves conversations it did not open alone', async () => {
     const world = create(behaveWell(plan({ writes: ['甲.md'] })))
     await prepare(world)
