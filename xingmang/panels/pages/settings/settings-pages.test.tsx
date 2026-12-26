@@ -1,0 +1,74 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { ApiKeysPage } from './ApiKeysPage'
+import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
+import { GeneralPage } from './GeneralPage'
+import { appendInstruction } from './InstructionsDialog'
+import { describeUpdate } from './UpdatePage'
+import { settleAction } from './use-settings-action'
+
+function doNothing() {}
+
+async function succeed() {
+  return { ok: true } as const
+}
+
+function drawKeys(change: { keys: ReadonlyArray<{ id: string; name: string; tail: string; usedLabel: string; enabled: boolean }> | null; loadFailure?: string }): string {
+  return renderToStaticMarkup(<ApiKeysPage {...change} onReload={doNothing} onCreate={async () => ({ ok: false, message: '' })} onEnabledChange={succeed} onDelete={succeed} onReveal={async () => ({ ok: false, message: '' })} onCopySecret={succeed} onCopyAddress={succeed} onTest={async () => ({ ok: false, message: '' })} />)
+}
+
+function drawControl(state: DesktopControlState): string {
+  return renderToStaticMarkup(<DesktopControlPage state={state} dark={false} provider="deepseek" allowedApps={[]} addableApps={[]} pauseOnInput onEnable={doNothing} onDisable={doNothing} onCancelDownload={doNothing} onRestartNormally={doNothing} onOpenPermission={doNothing} onAppPermissionChange={doNothing} onAddApp={doNothing} onRemoveApp={doNothing} onPauseOnInputChange={doNothing} />)
+}
+
+const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
+
+describe('settings pages', () => {
+  it('tells reading, failed and empty apart in the key list', () => {
+    expect(drawKeys({ keys: null })).toContain('正在读取')
+    expect(drawKeys({ keys: [] })).toContain('暂无 API Key')
+    const failed = drawKeys({ keys: null, loadFailure: '网络中断' })
+    expect(failed).toContain('加载失败')
+    expect(failed).not.toContain('暂无 API Key')
+  })
+
+  it('cannot turn desktop control on while running as administrator or without permission', () => {
+    for (const state of [{ status: 'elevated' }, { status: 'needs-permission', accessibility: true, screenRecording: false }] as const) expect(drawControl(state)).not.toContain('启用</button>')
+    expect(drawControl({ status: 'off' })).toContain('启用</button>')
+  })
+
+  it('names the background choice the way each system does', () => {
+    expect(renderToStaticMarkup(<GeneralPage platform="windows" preferences={preferences} onChange={doNothing} />)).toContain('最小化到托盘')
+    const mac = renderToStaticMarkup(<GeneralPage platform="macos" preferences={preferences} onChange={doNothing} />)
+    expect(mac).toContain('收到菜单栏')
+    expect(mac).not.toContain('托盘')
+  })
+
+  it('hides the single notifications while all of them are off', () => {
+    expect(renderToStaticMarkup(<GeneralPage platform="windows" preferences={preferences} onChange={doNothing} />)).not.toContain('余额不足')
+    expect(renderToStaticMarkup(<GeneralPage platform="windows" preferences={{ ...preferences, desktopNotifications: true }} onChange={doNothing} />)).toContain('余额不足')
+  })
+
+  it('does not call a failed check up to date', () => {
+    expect(describeUpdate({ status: 'check-failed', message: '网络中断' }, '1.0.0')).toEqual({ title: '检查更新失败', detail: '网络中断', failed: true })
+    expect(describeUpdate({ status: 'current' }, '1.0.0').title).toBe('已是最新版本')
+  })
+})
+
+describe('custom instructions', () => {
+  it('joins sentences with one separator and leaves the text alone when it would not fit', () => {
+    expect(appendInstruction('', '使用中文回答')).toBe('使用中文回答')
+    expect(appendInstruction('使用中文回答。', '代码附带注释')).toBe('使用中文回答；代码附带注释')
+    const full = '字'.repeat(1498)
+    expect(appendInstruction(full, '代码附带注释')).toBe(full)
+  })
+})
+
+describe('settings action', () => {
+  it('never shows the original error text', async () => {
+    const result = await settleAction(async () => {
+      throw new Error('ENOENT: C:\\Users\\someone\\key.json')
+    })
+    expect(result).toEqual({ ok: false, message: '操作未完成，请稍后重试' })
+  })
+})

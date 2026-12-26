@@ -5195,6 +5195,40 @@ describe('registerIpcHandlers', () => {
     })
   })
 
+  it('tells the key setup who is signed in, and says nothing while that is being decided', () => {
+    let stalled: { siteId: 'solov-api'; userId: number } | null = null
+    let switching = false
+    const service = serviceStub()
+    const bind = vi.fn<(ports: { account(): { scope: string } | null; person(): string | null | undefined } | null) => void>()
+    Object.assign(service, { accountToolSetup: { bind, accountChanged: vi.fn() } })
+    const accountService = accountServiceStub()
+    let revision = 1
+    let session: ReturnType<NewApiClientService['getSessionState']> = { authenticated: false, account: null }
+    vi.mocked(accountService.getSessionState).mockImplementation(() => session)
+    accountService.getSessionRevision = () => revision
+    register(service, undefined, undefined, accountService, undefined, undefined, undefined, {
+      realmAccounts: {
+        stalledAccount: () => stalled, getSiteId: () => 'solov-api', getSessionRevision: () => revision,
+        assertReady: () => { if (switching) throw new Error('switching') },
+      } as never,
+    })
+    const ports = bind.mock.calls[0][0]!
+    expect([ports.account(), ports.person()]).toEqual([null, null])
+    stalled = { siteId: 'solov-api', userId: 42 }
+    const waiting = ports.person()
+    expect(waiting).toEqual(expect.any(String))
+    expect(ports.account()).toBeNull()
+    stalled = null
+    session = { authenticated: true, account: { userId: 42 } } as never
+    expect(ports.person()).toBe(waiting)
+    const before = ports.account()?.scope
+    revision = 2
+    expect(ports.account()?.scope).not.toBe(before)
+    expect(ports.person()).toBe(waiting)
+    switching = true
+    expect([ports.account(), ports.person()]).toEqual([null, undefined])
+  })
+
   it('leaves a platform-free login undecided for main-process automatic discovery', async () => {
     const login = vi.fn(async () => ({ account: { userId: 7 }, siteId: 'solov-api' }))
     register(undefined, undefined, undefined, undefined, undefined, undefined, { realmAccounts: { login } as never })

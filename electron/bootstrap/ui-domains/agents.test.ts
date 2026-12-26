@@ -36,7 +36,7 @@ function createFixture() {
     accountSessionReady: new Promise<void>((resolve) => { restored = resolve }),
     systemService: { accountToolSetup: setup, scanSystem: vi.fn(), readStoredConfig: () => ({}), harnessRuntime: {} },
     hostOptions: { externalShell: { openPath: vi.fn() } },
-    billing: { subscribe: (listener: (event: unknown) => void) => { billing.add(listener); return () => { billing.delete(listener) } } },
+    billing: { service: { subscribe: (listener: (event: unknown) => void) => { billing.add(listener); return () => { billing.delete(listener) } } } },
     captureAccount: () => null,
     accountWork: { queue: vi.fn() },
     mainWindow: () => null,

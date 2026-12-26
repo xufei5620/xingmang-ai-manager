@@ -14,7 +14,8 @@ const FORBIDDEN_TEXT_PATTERNS = [
   { label: '预览环境变量 XINGMANG_PREVIEW_QUERY', re: /XINGMANG_PREVIEW_QUERY/ },
   { label: '界面稿比对状态 mockup-states', re: /mockup-states/ },
   { label: '界面稿比对脚本 compare-with-mockup', re: /compare-with-mockup/ },
-  { label: '预览示例数据标记（陶艺课预约）', re: /陶艺课预约/ },
+  // “制作一个陶艺课预约网页…”是首页快捷开始里真会给客户看的那句话，不算示例数据。
+  { label: '预览示例数据标记（陶艺课预约）', re: /陶艺课预约(?!网页)/ },
   { label: '预览示例账号（alex@example.com）', re: /alex@example\.com/ },
   { label: '预览示例数据标记（小店官网）', re: /小店官网/ },
   { label: '预览示例数据标记（每日销售报表）', re: /每日销售报表/ },
@@ -52,6 +53,11 @@ function collectDirectoryEntries(directory) {
   return entries
 }
 
+function listEntryScripts(entries, page) {
+  const html = entries.find((entry) => toPosix(entry.relativePath) === page)?.buffer.toString('utf8') ?? ''
+  return [...html.matchAll(/(?:src|href)="\.\/([^"]+\.m?js)"/g)].map((match) => match[1])
+}
+
 function verifyPanelsDistEntries(entries, sourceLabel = PANELS_DIST_DIR) {
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new Error(`${sourceLabel} 为空，请先执行 npm run panels:build`)
@@ -85,9 +91,12 @@ function verifyPanelsDistEntries(entries, sourceLabel = PANELS_DIST_DIR) {
     }
   }
 
-  if (!paths.has('index.html')) {
-    throw new Error(`${sourceLabel} 缺少入口文件 index.html`)
+  // crash.html 是主界面坏了才换上的，少了平时看不出来。
+  for (const entry of ['index.html', 'crash.html']) {
+    if (!paths.has(entry)) throw new Error(`${sourceLabel} 缺少入口文件 ${entry}`)
   }
+  const shared = listEntryScripts(entries, 'crash.html').filter((script) => listEntryScripts(entries, 'index.html').includes(script))
+  if (shared.length > 0) throw new Error(`${sourceLabel} 的 crash.html 和 index.html 不能共用脚本：${shared.join('、')}`)
   if (!hasJs || !hasCss) {
     throw new Error(`${sourceLabel} 缺少构建后的脚本或样式资源`)
   }

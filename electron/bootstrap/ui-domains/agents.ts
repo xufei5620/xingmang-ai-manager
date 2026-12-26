@@ -40,7 +40,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   app.on('browser-window-focus', foreground)
   // 历史账号的套餐是按密钥的分组扣的：买了、到期了，工具里的密钥要跟着换分组，不然接着扣余额。
   let subscriptions: string | null = null
-  const unsubscribeBilling = environment.billing.subscribe((event) => {
+  const unsubscribeBilling = environment.billing.service.subscribe((event) => {
     if (event.type === 'account-scope-reset') subscriptions = null
     if (event.type !== 'subscription-changed') return
     const next = JSON.stringify(event.subscription.activeSubscriptions.map((row) => [row.id, row.groupName ?? '']).sort())

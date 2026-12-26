@@ -1,0 +1,94 @@
+import type { ChatApprovalDetails, ChatApprovalFileItem } from '../../../core/chat-contract'
+import type { IconName } from '../../ui/Icon'
+import { flattenStatement } from './format'
+
+export interface ApprovalTag {
+  label: string
+  warning: boolean
+}
+
+export interface ApprovalView {
+  icon: IconName
+  title: string
+  /** 第二行。AI 自己写的要标明，不能看着像星芒确认过。 */
+  statement?: { text: string; from: 'ai' | 'app' | 'incomplete' }
+  danger: boolean
+  tags: ReadonlyArray<ApprovalTag>
+  command?: string
+  /** 命令必须直接摊开，不给收起。 */
+  commandForced: boolean
+  files: ReadonlyArray<ChatApprovalFileItem>
+  /** 看不全就不能批准，只能拒绝。 */
+  canAllow: boolean
+}
+
+const icons: Readonly<Record<ChatApprovalDetails['kind'], IconName>> = {
+  command: 'terminal', 'edit-file': 'file-pen-line', 'delete-file': 'trash-2', 'ambiguous-delete': 'trash-2', network: 'globe', 'external-folder': 'folder', connector: 'puzzle', other: 'hand',
+}
+
+/** 主进程说完整还不够，要批准的那样东西也得真的在。 */
+function isComplete(details: ChatApprovalDetails): boolean {
+  if (!details.complete) return false
+  const command = Boolean(details.command?.trim())
+  switch (details.kind) {
+    case 'command':
+    case 'ambiguous-delete': return command
+    case 'edit-file':
+    case 'delete-file': return details.files.length > 0
+    case 'network': return Boolean(details.networkHost?.trim())
+    case 'external-folder': return command || details.files.length > 0 || Boolean(details.folderName?.trim())
+    case 'connector': return Boolean(details.connectorName?.trim())
+    case 'other': return command || details.files.length > 0 || Boolean(details.aiPurpose?.trim())
+  }
+}
+
+function titleFor(details: ChatApprovalDetails): string {
+  const count = details.files.length
+  switch (details.kind) {
+    case 'command': return '运行命令'
+    case 'edit-file': return count > 0 ? `修改 ${count} 个文件` : '修改文件'
+    case 'delete-file': return count > 0 ? `删除 ${count} 个文件` : '删除文件'
+    case 'ambiguous-delete': return '运行包含删除操作的命令'
+    case 'network': return details.networkHost?.trim() ? `连接网络：${flattenStatement(details.networkHost)}` : '连接网络'
+    case 'external-folder': return '访问其他文件夹'
+    case 'connector': return details.connectorName?.trim() ? `使用 ${flattenStatement(details.connectorName)}` : '使用连接器'
+    case 'other': return '执行操作'
+  }
+}
+
+function statementFor(details: ChatApprovalDetails, complete: boolean): ApprovalView['statement'] {
+  if (!complete) return { text: '内容不完整，无法批准', from: 'incomplete' }
+  if (details.kind === 'ambiguous-delete') return { text: '未能识别将删除哪些文件', from: 'app' }
+  if (details.kind === 'delete-file' && details.trashDisposition !== 'unknown') {
+    return { text: details.trashDisposition === 'trash' ? '移到回收站' : '直接删除，不进入回收站', from: 'app' }
+  }
+  const purpose = flattenStatement(details.aiPurpose ?? '')
+  return purpose ? { text: purpose, from: 'ai' } : undefined
+}
+
+function tagsFor(details: ChatApprovalDetails): ReadonlyArray<ApprovalTag> {
+  const tags = details.showCommandReasons.flatMap((reason): ReadonlyArray<ApprovalTag> => {
+    if (reason.code === 'chained-commands') return [{ label: `包含 ${reason.commandCount} 条命令`, warning: false }]
+    if (reason.code === 'requires-elevation') return [{ label: '需要管理员权限', warning: true }]
+    return reason.code === 'outside-project-folder' ? [{ label: '涉及项目以外的文件夹', warning: true }] : []
+  })
+  const marked = details.showCommandReasons.some(({ code }) => code === 'outside-project-folder')
+  return !marked && details.files.some(({ outsideProjectFolder }) => outsideProjectFolder) ? [...tags, { label: '涉及项目以外的文件夹', warning: true }] : tags
+}
+
+export function describeApproval(details: ChatApprovalDetails): ApprovalView {
+  const canAllow = isComplete(details)
+  const command = details.command?.trim() ? details.command : undefined
+  const statement = statementFor(details, canAllow)
+  return {
+    icon: icons[details.kind],
+    title: titleFor(details),
+    statement,
+    danger: details.kind === 'delete-file' || details.kind === 'ambiguous-delete',
+    tags: tagsFor(details),
+    command,
+    commandForced: command !== undefined && (!canAllow || !statement || details.kind === 'ambiguous-delete' || details.showCommandReasons.length > 0),
+    files: details.files,
+    canAllow,
+  }
+}

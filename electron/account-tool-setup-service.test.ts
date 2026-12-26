@@ -19,6 +19,7 @@ function fixture() {
   const configs = Object.fromEntries(activeProviderIds.map((id) => [id, summary('missing')])) as Record<ActiveProviderId, NativeConfigSummary>
   const installed = new Set<ProviderId>(['claude', 'codex'])
   const state = { scope: 'a' as string | null, person: undefined as string | null | undefined, synced: { failed: [] } as Awaited<ReturnType<AccountToolSetupPorts['syncKeys']>> }
+  const official: ProviderId[] = []
   const written: string[] = []
   const configure = vi.fn<AccountToolSetupPorts['configure']>(async ({ provider }, assertCurrent) => {
     assertCurrent()
@@ -38,8 +39,8 @@ function fixture() {
   const scanSystem = vi.fn(async () => ({
     clis: Object.fromEntries(activeProviderIds.map((id) => [id, { installed: installed.has(id) }])),
   }) as unknown as SystemSnapshot)
-  const setup = createAccountToolSetup({ scanSystem, officialProviders: () => [] })
-  return { configs, installed, state, written, configure, ports, setup }
+  const setup = createAccountToolSetup({ scanSystem, officialProviders: () => official })
+  return { official, configs, installed, state, written, configure, ports, setup }
 }
 
 async function settle(): Promise<void> {
@@ -307,7 +308,8 @@ describe('account tool setup service', () => {
     f.installed.add('grok')
     f.configs.claude = summary('account')
     f.configs.codex = summary('manual')
-    f.configs.grok = summary('official')
+    f.configs.grok = summary('account')
+    f.official.push('grok')
     f.setup.bind(f.ports)
     f.setup.start()
     await settle()
