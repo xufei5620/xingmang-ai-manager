@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AppShell } from '../app/AppShell'
+import type { OpenFeatures } from '../app/features'
 import type { WindowActions } from '../app/WindowControls'
 import { HomePage } from '../pages/home/HomePage'
 import type { HeroPreferences } from '../pages/home/types'
@@ -20,6 +21,9 @@ export interface HostAppProps {
   readonly bridge?: XingmangUiBridgeApi | null
   readonly initialState?: HostUiState
 }
+
+/** 第一批开放的入口。名单里没有的不显示。 */
+const firstBatchFeatures: OpenFeatures = new Set(['history', 'recharge'])
 
 function doNothing() {}
 
@@ -105,6 +109,7 @@ export function HostApp(props: HostAppProps) {
       sidebar={{
         entries: defaultHostSidebarEntries,
         apps: [],
+        openFeatures: firstBatchFeatures,
         account: {
           name: hostState.accountName,
           balance: hostState.balance,
@@ -122,6 +127,7 @@ export function HostApp(props: HostAppProps) {
       }}
     >
       <HomePage
+        openFeatures={firstBatchFeatures}
         dark={hostState.theme === 'dark'}
         now={now}
         hero={hero}

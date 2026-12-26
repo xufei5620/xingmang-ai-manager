@@ -16,10 +16,13 @@ import type {
   ChatBillingSourceKind,
   ChatCompactContextInput,
   ChatCreateConversationInput,
+  ChatFileChangeRefInput,
+  ChatGetConversationInput,
   ChatInteractionMode,
   ChatInteractiveResponseInput,
   ChatMessageAttachmentInput,
   ChatPermissionMode,
+  ChatPlanDecision,
   ChatRemoveAttachmentInput,
   ChatSelectAttachmentsInput,
   ChatSelectProjectFolderInput,
@@ -80,27 +83,29 @@ const CHAT_BILLING_SOURCES = new Set<ChatBillingSourceKind>([
 const CHAT_ATTACHMENT_SOURCES = new Set<ChatAttachmentSource>(['dialog', 'paste', 'drop'])
 const CHAT_ATTACHMENT_KINDS = new Set<ChatAttachmentKind>(['image', 'text', 'file'])
 const CHAT_PERMISSION_DECISIONS = new Set(['allow-once', 'allow-always', 'deny'] as const)
+const CHAT_PLAN_DECISIONS = new Set<ChatPlanDecision>(['continue-refining', 'start-execution'])
+const CLIENT_REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 const WINDOW_RESTART_WORK = new Set(['chat', 'video-compose', 'video-image'] as const)
 
-function fail(message: string): never {
+export function fail(message: string): never {
   throw new UiBridgeValidationError(message)
 }
 
-function assertNoArgs(args: readonly unknown[]): void {
+export function assertNoArgs(args: readonly unknown[]): void {
   if (args.length > 0) fail('该操作不接受额外参数')
 }
 
-function requireSingleArg(args: readonly unknown[]): unknown {
+export function requireSingleArg(args: readonly unknown[]): unknown {
   if (args.length !== 1) fail('请求参数数量无效')
   return args[0]
 }
 
-function optionalSingleArg(args: readonly unknown[]): unknown {
+export function optionalSingleArg(args: readonly unknown[]): unknown {
   if (args.length > 1) fail('请求参数数量无效')
   return args[0]
 }
 
-function requirePlainObject(value: unknown, allowedKeys: readonly string[], label = '请求参数'): Record<string, unknown> {
+export function requirePlainObject(value: unknown, allowedKeys: readonly string[], label = '请求参数'): Record<string, unknown> {
   if (!isRecord(value)) fail(`${label}格式错误`)
   const proto: unknown = Object.getPrototypeOf(value)
   if (proto !== Object.prototype && proto !== null) fail(`${label}格式错误`)
@@ -111,97 +116,97 @@ function requirePlainObject(value: unknown, allowedKeys: readonly string[], labe
   return value
 }
 
-function requireNonEmptyString(value: unknown, label: string, maximum: number): string {
+export function requireNonEmptyString(value: unknown, label: string, maximum: number): string {
   if (typeof value !== 'string' || !value.trim() || value.length > maximum || value.includes('\0')) {
     fail(`${label}格式错误`)
   }
   return value.trim()
 }
 
-function requireRawSecretString(value: unknown, label: string, maximum = 4_096): string {
+export function requireRawSecretString(value: unknown, label: string, maximum = 4_096): string {
   if (typeof value !== 'string' || !value.length || value.length > maximum || value.includes('\0')) {
     fail(`${label}格式错误`)
   }
   return value
 }
 
-function optionalRawSecretString(value: unknown, label: string, maximum = 4_096): string | undefined {
+export function optionalRawSecretString(value: unknown, label: string, maximum = 4_096): string | undefined {
   if (value === undefined) return undefined
   return requireRawSecretString(value, label, maximum)
 }
 
-function optionalTrimmedString(value: unknown, label: string, maximum: number): string | undefined {
+export function optionalTrimmedString(value: unknown, label: string, maximum: number): string | undefined {
   if (value === undefined) return undefined
   return requireNonEmptyString(value, label, maximum)
 }
 
-function requireIdentifier(value: unknown, label: string): string {
+export function requireIdentifier(value: unknown, label: string): string {
   const trimmed = requireNonEmptyString(value, label, 128)
   if (!ID_PATTERN.test(trimmed) || trimmed.includes('..')) fail(`${label}格式无效`)
   return trimmed
 }
 
-function requireProviderId(value: unknown): string {
+export function requireProviderId(value: unknown): string {
   const trimmed = requireNonEmptyString(value, '工具标识', 64)
   if (!PROVIDER_ID_PATTERN.test(trimmed) || trimmed.includes('..')) fail('工具标识格式无效')
   return trimmed
 }
 
-function requireModelId(value: unknown): string {
+export function requireModelId(value: unknown): string {
   const trimmed = requireNonEmptyString(value, '模型标识', 128)
   if (!MODEL_ID_PATTERN.test(trimmed) || trimmed.includes('..')) fail('模型标识格式无效')
   return trimmed
 }
 
-function requireSingleLineId(value: unknown, label: string, maximum = 128): string {
+export function requireSingleLineId(value: unknown, label: string, maximum = 128): string {
   const trimmed = requireNonEmptyString(value, label, maximum)
   if (CONTROL_CHAR_PATTERN.test(trimmed) || trimmed.includes('..')) fail(`${label}格式无效`)
   return trimmed
 }
 
-function requireDisplayLabel(value: unknown, label: string, maximum = 256): string {
+export function requireDisplayLabel(value: unknown, label: string, maximum = 256): string {
   const trimmed = requireNonEmptyString(value, label, maximum)
   if (CONTROL_CHAR_PATTERN.test(trimmed)) fail(`${label}格式无效`)
   return trimmed
 }
 
-function optionalBoolean(value: unknown, label: string): boolean | undefined {
+export function optionalBoolean(value: unknown, label: string): boolean | undefined {
   if (value === undefined) return undefined
   if (typeof value !== 'boolean') fail(`${label}格式错误`)
   return value
 }
 
-function requireBoolean(value: unknown, label: string): boolean {
+export function requireBoolean(value: unknown, label: string): boolean {
   if (typeof value !== 'boolean') fail(`${label}格式错误`)
   return value
 }
 
-function requireLiteralTrue(value: unknown, label: string): true | undefined {
+export function requireLiteralTrue(value: unknown, label: string): true | undefined {
   if (value === undefined) return undefined
   if (value !== true) fail(`${label}格式错误`)
   return true
 }
 
-function requireSafeIntInRange(value: unknown, label: string, min: number, max: number): number {
+export function requireSafeIntInRange(value: unknown, label: string, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
     fail(`${label}格式错误`)
   }
   return value
 }
 
-function requireFinitePositive(value: unknown, label: string, max = 1_000_000_000): number {
+export function requireFinitePositive(value: unknown, label: string, max = 1_000_000_000): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > max) {
     fail(`${label}格式错误`)
   }
   return value
 }
 
-function requireEnumValue<T extends string>(value: unknown, allowed: ReadonlySet<T>, label: string): T {
+export function requireEnumValue<T extends string>(value: unknown, allowed: ReadonlySet<T>, label: string): T {
   if (typeof value !== 'string' || !allowed.has(value as T)) fail(`${label}格式错误`)
   return value as T
 }
 
-function requireBoundedStringArray(
+export function requireBoundedStringArray(
   value: unknown,
   label: string,
   maxItems: number,
@@ -556,6 +561,25 @@ function validateConversationIdOnly(args: readonly unknown[]): { readonly conver
   return { conversationId: requireIdentifier(obj.conversationId, '对话标识') }
 }
 
+function validateGetConversation(args: readonly unknown[]): ChatGetConversationInput {
+  const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'beforeMessageId', 'limit'], '对话查询参数')
+  const beforeMessageId = obj.beforeMessageId === undefined ? undefined : requireIdentifier(obj.beforeMessageId, '消息标识')
+  const limit = obj.limit === undefined ? undefined : requireSafeIntInRange(obj.limit, '分页大小', 1, 200)
+  return {
+    conversationId: requireIdentifier(obj.conversationId, '对话标识'),
+    ...(beforeMessageId !== undefined ? { beforeMessageId } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  }
+}
+
+function validateFileChangeRef(args: readonly unknown[]): ChatFileChangeRefInput {
+  const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'changeId'], '文件改动参数')
+  return {
+    conversationId: requireIdentifier(obj.conversationId, '对话标识'),
+    changeId: requireIdentifier(obj.changeId, '改动标识'),
+  }
+}
+
 function validateCreateConversation(args: readonly unknown[]): ChatCreateConversationInput {
   const obj = requirePlainObject(
     requireSingleArg(args),
@@ -639,9 +663,12 @@ function parseMessageAttachmentInput(value: unknown): ChatMessageAttachmentInput
 function validateSendMessage(args: readonly unknown[]): ChatSendMessageInput {
   const obj = requirePlainObject(
     requireSingleArg(args),
-    ['conversationId', 'text', 'skillIds', 'attachments', 'modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode'],
+    ['conversationId', 'clientRequestId', 'text', 'skillIds', 'attachments', 'modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode'],
     '发送消息参数',
   )
+  // 不修剪空白：编号要原样拿去去重，改动一个字符就成了另一条。
+  const clientRequestId = obj.clientRequestId
+  if (typeof clientRequestId !== 'string' || !CLIENT_REQUEST_ID_PATTERN.test(clientRequestId)) fail('发送编号格式错误')
   const text = obj.text
   if (typeof text !== 'string' || !text.trim() || text.length > 200_000 || text.includes('\0')) {
     fail('消息内容格式错误')
@@ -668,6 +695,7 @@ function validateSendMessage(args: readonly unknown[]): ChatSendMessageInput {
   const fastMode = optionalBoolean(obj.fastMode, '快速档')
   return {
     conversationId: requireIdentifier(obj.conversationId, '对话标识'),
+    clientRequestId,
     text,
     ...(skillIds !== undefined ? { skillIds } : {}),
     ...(attachments !== undefined ? { attachments } : {}),
@@ -690,7 +718,7 @@ function validateStopTurn(args: readonly unknown[]): { readonly conversationId: 
 
 function validateRespondInteractiveRequest(args: readonly unknown[]): ChatInteractiveResponseInput {
   const raw = requireSingleArg(args)
-  if (!isRecord(raw) || (raw.kind !== 'permission' && raw.kind !== 'question')) {
+  if (!isRecord(raw) || (raw.kind !== 'permission' && raw.kind !== 'question' && raw.kind !== 'plan')) {
     fail('交互确认类型格式错误')
   }
   if (raw.kind === 'permission') {
@@ -707,6 +735,19 @@ function validateRespondInteractiveRequest(args: readonly unknown[]): ChatIntera
       conversationId: requireIdentifier(obj.conversationId, '对话标识'),
       requestId: requireIdentifier(obj.requestId, '请求标识'),
       decision: requireEnumValue(obj.decision, CHAT_PERMISSION_DECISIONS, '权限决定'),
+      ...(sessionRevision !== undefined ? { sessionRevision } : {}),
+    }
+  }
+  if (raw.kind === 'plan') {
+    const obj = requirePlainObject(raw, ['kind', 'conversationId', 'requestId', 'decision', 'sessionRevision'], '计划确认参数')
+    const sessionRevision = obj.sessionRevision === undefined
+      ? undefined
+      : requireSafeIntInRange(obj.sessionRevision, '会话代次', 0, 1_000_000_000)
+    return {
+      kind: 'plan',
+      conversationId: requireIdentifier(obj.conversationId, '对话标识'),
+      requestId: requireIdentifier(obj.requestId, '请求标识'),
+      decision: requireEnumValue(obj.decision, CHAT_PLAN_DECISIONS, '计划决定'),
       ...(sessionRevision !== undefined ? { sessionRevision } : {}),
     }
   }
@@ -808,7 +849,7 @@ function validateWindowReportReady(args: readonly unknown[]): UiWindowActivity {
 }
 
 /**
- * 67 条 1.0 隔离通道入参白名单校验表（I5）：逐条严格校验参数数量、对象白名单键值、类型、长度和枚举范围。
+ * 70 条 1.0 隔离通道入参白名单校验表（I5）：逐条严格校验参数数量、对象白名单键值、类型、长度和枚举范围。
  */
 export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridgeValidator>> = {
   'xingmang-ui:account.getCapabilities': assertNoArgs,
@@ -860,7 +901,10 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.removeAttachment': validateRemoveAttachment,
   'xingmang-ui:chat.selectProjectFolder': validateSelectProjectFolder,
   'xingmang-ui:chat.listConversations': validateListConversations,
-  'xingmang-ui:chat.getConversation': validateConversationIdOnly,
+  'xingmang-ui:chat.getConversation': validateGetConversation,
+  'xingmang-ui:chat.getFileChangeDiff': validateFileChangeRef,
+  'xingmang-ui:chat.openFileChangeInSystemApp': validateFileChangeRef,
+  'xingmang-ui:chat.revealFileChangeInFolder': validateFileChangeRef,
   'xingmang-ui:chat.createConversation': validateCreateConversation,
   'xingmang-ui:chat.updateConversationOptions': validateUpdateConversationOptions,
   'xingmang-ui:chat.sendMessage': validateSendMessage,

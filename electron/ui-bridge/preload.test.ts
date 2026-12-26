@@ -106,7 +106,7 @@ describe('1.0 UI bridge sandbox preload', () => {
     await api.billing.subscription.purchaseWithBalance({ planId: 9 })
     await api.chat.listProviders()
     await api.chat.listProviders({ includeUnverified: true })
-    await api.chat.sendMessage({ conversationId: 'conv-1', text: '你好' })
+    await api.chat.sendMessage({ conversationId: 'conv-1', clientRequestId: '6f3d1c2a-0b7e-4c55-9a0e-1d2f3a4b5c6d', text: '你好' })
 
     expect(invoke.mock.calls).toEqual([
       [uiBridgeInvokeChannels.windowGetState],
@@ -119,7 +119,7 @@ describe('1.0 UI bridge sandbox preload', () => {
       [uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, { planId: 9 }],
       [uiBridgeInvokeChannels.chatListProviders],
       [uiBridgeInvokeChannels.chatListProviders, { includeUnverified: true }],
-      [uiBridgeInvokeChannels.chatSendMessage, { conversationId: 'conv-1', text: '你好' }],
+      [uiBridgeInvokeChannels.chatSendMessage, { conversationId: 'conv-1', clientRequestId: '6f3d1c2a-0b7e-4c55-9a0e-1d2f3a4b5c6d', text: '你好' }],
     ])
   })
 

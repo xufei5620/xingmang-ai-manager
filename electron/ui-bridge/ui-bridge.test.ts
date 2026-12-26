@@ -96,9 +96,12 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.selectProjectFolder': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.listConversations': [{ providerId: 'claude', limit: 20 }],
   'xingmang-ui:chat.getConversation': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.getFileChangeDiff': [{ conversationId: 'conv-1', changeId: 'change-1' }],
+  'xingmang-ui:chat.openFileChangeInSystemApp': [{ conversationId: 'conv-1', changeId: 'change-1' }],
+  'xingmang-ui:chat.revealFileChangeInFolder': [{ conversationId: 'conv-1', changeId: 'change-1' }],
   'xingmang-ui:chat.createConversation': [{ providerId: 'claude', billingSourceKind: 'xingmang-account', title: '新对话', permissionMode: 'ask', interactionMode: 'default' }],
   'xingmang-ui:chat.updateConversationOptions': [{ conversationId: 'conv-1', permissionMode: 'accept-edits' }],
-  'xingmang-ui:chat.sendMessage': [{ conversationId: 'conv-1', text: 'SECRET_PROMPT_BODY_999', permissionMode: 'ask' }],
+  'xingmang-ui:chat.sendMessage': [{ conversationId: 'conv-1', clientRequestId: '6f3d1c2a-0b7e-4c55-9a0e-1d2f3a4b5c6d', text: 'SECRET_PROMPT_BODY_999', permissionMode: 'ask' }],
   'xingmang-ui:chat.stopTurn': [{ conversationId: 'conv-1', turnId: 'turn-1' }],
   'xingmang-ui:chat.respondInteractiveRequest': [{ kind: 'permission', conversationId: 'conv-1', requestId: 'req-1', decision: 'allow-once' }],
   'xingmang-ui:chat.openInNativeApp': [{ conversationId: 'conv-1' }],
@@ -235,6 +238,9 @@ function createBridgeFixture(overrides?: {
     selectProjectFolder: okAsync() as never,
     listConversations: okAsync() as never,
     getConversation: okAsync() as never,
+    getFileChangeDiff: okAsync() as never,
+    openFileChangeInSystemApp: okAsync() as never,
+    revealFileChangeInFolder: okAsync() as never,
     createConversation: okAsync() as never,
     updateConversationOptions: okAsync() as never,
     sendMessage: okAsync() as never,
@@ -315,14 +321,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 5 window methods (67 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 5 window methods (70 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(67)
+    expect(registeredChannels).toHaveLength(70)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:window.close',
@@ -344,7 +350,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(67)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(70)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)
@@ -440,7 +446,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
     await expect(run('xingmang-ui:chat.selectAttachments', { allowedKinds: ['executable'] }))
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
-    await expect(run('xingmang-ui:chat.sendMessage', { conversationId: 'conv-1', text: 'a'.repeat(200_001) }))
+    await expect(run('xingmang-ui:chat.sendMessage', { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'a'.repeat(200_001) }))
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
     await expect(run('xingmang-ui:chat.respondInteractiveRequest', {
       kind: 'permission',
@@ -453,6 +459,37 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     await expect(run('xingmang-ui:window.reportReady', { busy: false, work: [], extra: 1 }))
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false } })
 
+    fixture.dispose()
+  })
+
+  it('requires a well-formed clientRequestId on every send and passes it through', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const send = fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!
+    for (const clientRequestId of [undefined, '', 'a b', '../x', 'a'.repeat(65), 7]) {
+      await expect(Promise.resolve().then(() => send(ev, { conversationId: 'conv-1', text: 'hi', clientRequestId })))
+        .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(fixture.chat.sendMessage).not.toHaveBeenCalled()
+    await send(ev, { conversationId: 'conv-1', text: 'hi', clientRequestId: 'send-1' })
+    expect(fixture.chat.sendMessage).toHaveBeenCalledExactlyOnceWith({ conversationId: 'conv-1', text: 'hi', clientRequestId: 'send-1' })
+    fixture.dispose()
+  })
+
+  it('accepts plan answers and numbered file-change references but no file paths', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const run = (channel: keyof typeof VALID_SAMPLE_ARGS, arg: unknown) => (
+      Promise.resolve().then(() => fixture.handlers.get(channel)!(ev, arg))
+    )
+    const invalid = { ok: false, error: { code: 'INVALID_INPUT' } }
+    await expect(run('xingmang-ui:chat.respondInteractiveRequest', { kind: 'plan', conversationId: 'conv-1', requestId: 'req-1', decision: 'allow-always' }))
+      .resolves.toMatchObject(invalid)
+    for (const channel of ['xingmang-ui:chat.getFileChangeDiff', 'xingmang-ui:chat.openFileChangeInSystemApp', 'xingmang-ui:chat.revealFileChangeInFolder'] as const) {
+      await expect(run(channel, { conversationId: 'conv-1', changeId: '../../etc/passwd' })).resolves.toMatchObject(invalid)
+      await expect(run(channel, { conversationId: 'conv-1', changeId: 'change-1', path: '/etc/passwd' })).resolves.toMatchObject(invalid)
+      await expect(run(channel, { conversationId: 'conv-1', changeId: 'change-1' })).resolves.toEqual(uiOk({ ok: true }))
+    }
     fixture.dispose()
   })
 
@@ -493,7 +530,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     await fixture.handlers.get('xingmang-ui:account.changePassword')!(ev, { currentPassword: 'CHANGE_OLD_666', newPassword: 'CHANGE_NEW_777' })
     await expect(fixture.handlers.get('xingmang-ui:billing.topup.redeemTopupCode')!(ev, { code: 'REDEEM_SECRET_888' }))
       .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
-    await fixture.handlers.get('xingmang-ui:chat.sendMessage')!(ev, { conversationId: 'conv-1', text: 'CHAT_SECRET_PROMPT_999' })
+    await fixture.handlers.get('xingmang-ui:chat.sendMessage')!(ev, { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'CHAT_SECRET_PROMPT_999' })
 
     const logged = JSON.stringify(fixture.runtimeLog.log.mock.calls)
     for (const secret of secrets) {
@@ -559,7 +596,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
     await expect(invoke(uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, { planId: 0 }))
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
-    await expect(invoke(uiBridgeInvokeChannels.chatSendMessage, { conversationId: 'conv-1', text: '' }))
+    await expect(invoke(uiBridgeInvokeChannels.chatSendMessage, { conversationId: 'conv-1', clientRequestId: 'send-1', text: '' }))
       .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', retryable: false, actionHint: 'none' } })
     await expect(invoke(uiBridgeInvokeChannels.windowGetState, { extra: true }))
       .resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: false, actionHint: 'none' } })
@@ -571,7 +608,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     for (const [channel, args] of [
       [uiBridgeInvokeChannels.accountGetProfile, []],
       [uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, [{ planId: 9 }]],
-      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', text: 'hello' }]],
+      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', clientRequestId: 'send-1', text: 'hello' }]],
     ] as const) {
       const result = await fixture.handlers.get(channel)!(ev, ...args) as { ok: boolean; error: { code: string; customerMessage: string; retryable: boolean } }
       expect(result).toEqual({
@@ -600,7 +637,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     for (const [channel, args] of [
       [uiBridgeInvokeChannels.accountGetProfile, []],
       [uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance, [{ planId: 9 }]],
-      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', text: 'hello' }]],
+      [uiBridgeInvokeChannels.chatSendMessage, [{ conversationId: 'conv-1', clientRequestId: 'send-1', text: 'hello' }]],
     ] as const) {
       const result = await fixture.handlers.get(channel)!(ev, ...args) as { ok: boolean; error: { code: string; customerMessage: string; retryable: boolean } }
       expect(result).toEqual({
@@ -623,7 +660,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
 
     const accUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.accountGetProfile)!(ev) as { ok: boolean; error: { code: string; customerMessage: string } }
     const billUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.billingSubscriptionPurchaseWithBalance)!(ev, { planId: 9 }) as { ok: boolean; error: { code: string; customerMessage: string } }
-    const chatUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!(ev, { conversationId: 'conv-1', text: 'hello' }) as { ok: boolean; error: { code: string; customerMessage: string } }
+    const chatUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!(ev, { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'hello' }) as { ok: boolean; error: { code: string; customerMessage: string } }
     const winUnexpected = await fixture.handlers.get(uiBridgeInvokeChannels.windowGetState)!(ev) as { ok: boolean; error: { code: string; customerMessage: string } }
 
     expect(accUnexpected).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
@@ -649,6 +686,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     })).resolves.toEqual(uiOk({ ok: true }))
     await expect(fixture.handlers.get(uiBridgeInvokeChannels.chatSendMessage)!(ev, {
       conversationId: 'conv-1',
+      clientRequestId: 'send-1',
       text: 'hi',
       modelId: 'claude-opus-5[1m]',
       attachments: [{ attachmentId: 'att-1', name: '合同..docx', kind: 'file', sizeBytes: 1024 }],

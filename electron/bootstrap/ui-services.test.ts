@@ -380,7 +380,7 @@ describe('ui-services bootstrap host', () => {
       chat.getConversation({ conversationId: 'c1' }),
       chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),
       chat.updateConversationOptions({ conversationId: 'c1' }),
-      chat.sendMessage({ conversationId: 'c1', text: 'hi' }),
+      chat.sendMessage({ clientRequestId: '6f3d1c2a-0b7e-4c55-9a0e-1d2f3a4b5c6d', conversationId: 'c1', text: 'hi' }),
       chat.stopTurn({ conversationId: 'c1' }),
       chat.respondInteractiveRequest({ kind: 'permission', conversationId: 'c1', requestId: 'r1', decision: 'allow-once' }),
       chat.openInNativeApp({ conversationId: 'c1' }),

@@ -9,7 +9,7 @@ export interface UiBridgeChannelPolicy {
 }
 
 /**
- * 1.0 隔离 IPC 通道策略全表（M1-26a）：键为全部 67 条 invoke 通道字面量，漏写或拼错即触发编译报错。
+ * 1.0 隔离 IPC 通道策略全表（M1-26a）：键为全部 70 条 invoke 通道字面量，漏写或拼错即触发编译报错。
  *
  * - 登录、注销、注册、重置、切换账号及前置能力探测为 `account: 'none'`，避免与 `accounts.quiesce()` 等待 `accountWork.whenIdle()` 产生死锁；
  * - 改密与踢出当前设备可能结束当前会话，为 `account: 'scoped-may-end-session'`；
@@ -67,6 +67,9 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:chat.selectProjectFolder': { log: 'normal', account: 'scoped' },
   'xingmang-ui:chat.listConversations': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getConversation': { log: 'secret', account: 'scoped' },
+  'xingmang-ui:chat.getFileChangeDiff': { log: 'secret', account: 'scoped' },
+  'xingmang-ui:chat.openFileChangeInSystemApp': { log: 'normal', account: 'scoped' },
+  'xingmang-ui:chat.revealFileChangeInFolder': { log: 'normal', account: 'scoped' },
   'xingmang-ui:chat.createConversation': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.updateConversationOptions': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.sendMessage': { log: 'secret', account: 'scoped' },

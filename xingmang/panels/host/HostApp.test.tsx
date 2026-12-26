@@ -213,6 +213,7 @@ describe('panels 1.0 host entry', () => {
           restoring: null,
           expiredNotice: null,
           pendingTwoFactor: null,
+          pendingNewPasswordSetup: false,
           sessionOnly: false,
           capabilities: {
             accountKind: 'xingmang' as const,
@@ -407,6 +408,7 @@ describe('panels 1.0 host entry', () => {
       restoring: null,
       expiredNotice: null,
       pendingTwoFactor: null,
+      pendingNewPasswordSetup: false,
       sessionOnly: false,
       capabilities: {
         accountKind: 'xingmang' as const,
