@@ -44,6 +44,16 @@ export interface DesktopNotificationControllerOptions {
 
 export type DesktopNotificationResult = 'ignored' | 'unsupported' | 'duplicate' | 'requested' | 'failed'
 
+/** 标题和正文由主进程的功能自己写（自动任务做完、邮件汇报这类），不许把界面传来的字原样放进来。 */
+export interface CustomerNotification {
+  /** 同一个编号这次打开软件只提醒一次。 */
+  key: string
+  title: string
+  body: string
+  /** 点开时先叫回主窗口，再做这一步。 */
+  onClick?(): unknown | Promise<unknown>
+}
+
 export interface DesktopNotificationController {
   getCapability(): DesktopNotificationCapability
   handleUpdate(snapshot: UpdateSnapshot): DesktopNotificationResult
@@ -55,6 +65,8 @@ export interface DesktopNotificationController {
    * 自己接下来要做的事，不说一声用户会以为闪退、被病毒弹窗。系统不支持通知时照样静默。
    */
   announce(notice: { title: string; body: string }): DesktopNotificationResult
+  /** 功能自己写字的通知，守客户的通知开关；系统的勿扰由系统自己拦。 */
+  notifyCustomer(notice: CustomerNotification): DesktopNotificationResult
   dispose(): void
 }
 
@@ -215,6 +227,37 @@ export function createDesktopNotificationController(
         })
         notification.show()
         return 'requested'
+      } catch (error) { report(error); return 'failed' }
+    },
+    notifyCustomer(notice) {
+      if (disposed) return 'ignored'
+      try {
+        if (!options.readEnabled()) return 'ignored'
+        if (!getDesktopNotificationCapability(runtime).supported) return 'unsupported'
+        const key = `customer:${notice.key}`
+        if (!remember(key)) return 'duplicate'
+        while (active.size >= 4) close(active.keys().next().value!)
+        const notification = runtime.create({ title: notice.title.slice(0, 80), body: notice.body.slice(0, 240), silent: true, urgency: 'normal', ...(options.iconPath ? { icon: options.iconPath } : {}) })
+        active.set(key, { notification, addedKeys: [key] })
+        const release = (): boolean => {
+          if (active.get(key)?.notification !== notification) return false
+          active.delete(key)
+          notification.removeAllListeners()
+          return true
+        }
+        const failed = (error: unknown) => {
+          if (!release()) return
+          seen.delete(key)
+          report(error)
+        }
+        notification.on('click', () => {
+          if (disposed) return
+          void Promise.resolve().then(async () => { await options.focusMainWindow(); if (!disposed) await notice.onClick?.() }).catch(report)
+        })
+        notification.on('close', () => { release() })
+        notification.on('failed', (_event, message) => failed(new Error(typeof message === 'string' ? message.slice(0, 500) : '系统通知显示失败')))
+        try { notification.show() } catch (error) { failed(error); return 'failed' }
+        return active.has(key) ? 'requested' : 'failed'
       } catch (error) { report(error); return 'failed' }
     },
     dispose() {
