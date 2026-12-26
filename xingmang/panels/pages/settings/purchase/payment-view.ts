@@ -58,6 +58,14 @@ export function describePayment({ stage, methodLabel, purpose }: PaymentRecord):
   }
 }
 
+/** 上一笔的钱可能已经收到，客户又点了付款。说清楚再付会怎样，由客户定。 */
+export function describePayTwice({ stage }: Pick<PaymentRecord, 'stage'>): PaymentText {
+  return {
+    title: stage === 'crediting' ? '上一笔付款已收到' : '上一笔付款待核对',
+    description: stage === 'crediting' ? '正在入账。再次付款将另外扣款' : '钱款可能已经收到。再次付款将另外扣款',
+  }
+}
+
 /** 等付款时关掉弹窗以后的那句提示。站点没说这一单什么时候失效就不写时间。 */
 export function describeKeptOrder(minutesLeft: number | null): string {
   return minutesLeft === null || minutesLeft < 1 ? '订单已保留' : `订单已保留，${Math.floor(minutesLeft)} 分钟内有效`

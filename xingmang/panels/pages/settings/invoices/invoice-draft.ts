@@ -17,6 +17,9 @@ export interface InvoiceDraft {
   openMonth: string | null
 }
 
+/** 开票服务一次最多收这么多笔，多了整张都不收。 */
+export const maximumInvoiceOrders = 100
+
 export function findProfile(profiles: ReadonlyArray<InvoiceProfile>, id: string | null): InvoiceProfile | null {
   return profiles.find((profile) => profile.id === id) ?? null
 }
@@ -35,7 +38,7 @@ export function createInvoiceDraft(overview: InvoiceOverview, onlyOrderRef?: str
     reason: null,
     replacesSpecial: false,
     orders,
-    selectedRefs: (chosen ? [chosen] : orders).map(({ orderRef }) => orderRef),
+    selectedRefs: (chosen ? [chosen] : orders.slice(0, maximumInvoiceOrders)).map(({ orderRef }) => orderRef),
     profileId: profile?.id ?? null,
     type: settleInvoiceType(overview.defaults.type, profile, overview),
     email: overview.defaults.email ?? profile?.email ?? '',
@@ -88,6 +91,7 @@ export interface InvoiceDraftCheck {
   totalMinor: number
   /** 离最低金额还差多少，够了就是 0。 */
   shortByMinor: number
+  tooManyOrders: boolean
   emailValid: boolean
   /** 改过的邮箱会一起存进抬头，要提前告诉客户。 */
   updatesProfileEmail: boolean
@@ -103,8 +107,9 @@ export function checkInvoiceDraft(draft: InvoiceDraft, overview: InvoiceOverview
   return {
     totalMinor,
     shortByMinor,
+    tooManyOrders: selected.length > maximumInvoiceOrders,
     emailValid,
     updatesProfileEmail: emailValid && profile !== null && profile.email !== draft.email.trim(),
-    canSubmit: selected.length > 0 && shortByMinor === 0 && profile !== null && emailValid && settleInvoiceType(draft.type, profile, overview) === draft.type,
+    canSubmit: selected.length > 0 && selected.length <= maximumInvoiceOrders && shortByMinor === 0 && profile !== null && emailValid && settleInvoiceType(draft.type, profile, overview) === draft.type,
   }
 }

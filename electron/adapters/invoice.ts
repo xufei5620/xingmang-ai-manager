@@ -182,6 +182,7 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
   const submissions = new Map<string, Submission>()
   let open: { account: string; api: InvoiceApi } | null = null
 
+  let submitting = 0
   function closeApi() {
     open?.api.close()
     open = null
@@ -349,7 +350,10 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
       const change = readDefaultsChange(input)
       return { ...await defaultsStore.update(lease, change), type: 'ordinary' as const }
     }),
-    submitRequest: (input: unknown) => run((lease) => submit(lease, readSubmitInput(input))),
+    submitRequest: (input: unknown) => run(async (lease) => {
+      submitting += 1
+      try { return await submit(lease, readSubmitInput(input)) } finally { submitting -= 1 }
+    }),
     withdrawRequest: (input: unknown) => run(async (lease) => {
       const value = readObject(input, ['clientRequestId', 'requestId', 'expectedRevision'])
       const params = { idempotency_key: readClientRequestId(value.clientRequestId), request_id: readId(value.requestId), expected_revision: readRevision(value.expectedRevision) }
@@ -382,6 +386,9 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
 
   return {
     service,
+    submitting: () => submitting,
+    /** 要换账号了：正在发的一律断开，不让退出登录陪着等。没换成的话下次用时重新连。 */
+    interrupt: closeApi,
     /** 换账号、登录、退出时由宿主调。 */
     resetForAccountSwitch() {
       closeApi()

@@ -18,6 +18,8 @@ export interface PaymentState {
   readonly previousBalance: number | null
   /** 到账以后重新读到的余额。 */
   readonly newBalance: number | null
+  /** 上一笔的钱可能已经收到，客户又点了付款，等客户说要不要再付。 */
+  readonly payTwice: PaymentSnapshot | null
 }
 
 export interface PaymentControllerOptions {
@@ -34,15 +36,21 @@ export interface PaymentControllerOptions {
   onSettled(payment: PaymentSnapshot): void
 }
 
-const initialState: PaymentState = { payment: null, open: false, placing: false, busy: false, previousBalance: null, newBalance: null }
+const initialState: PaymentState = { payment: null, open: false, placing: false, busy: false, previousBalance: null, newBalance: null, payTwice: null }
 
 export function isPaymentSettled(stage: PaymentStage): boolean {
   return stage === 'success' || stage === 'failed' || stage === 'expired'
 }
 
+/** 站点说钱已经收到，或者分不清收没收到。关掉弹窗不算同意再付一次。 */
+function mayBePaid(stage: PaymentStage): boolean {
+  return stage === 'crediting' || stage === 'review'
+}
+
 /**
  * 充值和订阅共用的付款流程。规矩只有一条：客户点一次，最多下一单。
  * 上一单没有结果时先把它摆出来；客户看过、关掉，再点一次付款，才算同意另下一单。
+ * 钱可能已经收到的，还要再问一句，客户点了「仍要付款」才下。
  */
 export function createPaymentController(options: PaymentControllerOptions) {
   const { payments, dismissed } = options
@@ -50,6 +58,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
   let disposed = false
   let settledTradeNo: string | null = null
   let lastBalance: number | null = null
+  let answerPayTwice: ((payAnyway: boolean) => void) | null = null
 
   function patch(change: Partial<PaymentState>) {
     if (!disposed) store.setState((current) => ({ ...current, ...change }))
@@ -58,6 +67,8 @@ export function createPaymentController(options: PaymentControllerOptions) {
   function show(payment: PaymentSnapshot | null) {
     if (disposed) return
     const previous = store.getState().payment
+    // 问着的这一会儿有了结果，或者换了一单，就不用再问了。
+    if (answerPayTwice && (payment?.tradeNo !== store.getState().payTwice?.tradeNo || (payment && isPaymentSettled(payment.stage)))) answerPayTwice(false)
     if (!payment) return patch({ payment: null, open: false, busy: false })
     const isNew = previous?.tradeNo !== payment.tradeNo
     const settled = isPaymentSettled(payment.stage)
@@ -101,6 +112,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     })
     return () => {
       connected = false
+      answerPayTwice?.(false)
       disposed = true
       unsubscribe()
     }
@@ -113,6 +125,17 @@ export function createPaymentController(options: PaymentControllerOptions) {
     return result.ok
   }
 
+  function askPayTwice(payment: PaymentSnapshot): Promise<boolean> {
+    return new Promise((resolve) => {
+      answerPayTwice = (payAnyway) => {
+        answerPayTwice = null
+        patch({ payTwice: null })
+        resolve(payAnyway)
+      }
+      patch({ payTwice: payment })
+    })
+  }
+
   /** 上一单还没有结果、客户也没看过，就把它摆出来，不往下走。 */
   async function clearPrevious(): Promise<boolean> {
     const current = await settle(() => payments.getCurrent())
@@ -121,14 +144,31 @@ export function createPaymentController(options: PaymentControllerOptions) {
       options.notify(current.error.customerMessage)
       return false
     }
-    const unfinished = current.data
+    let unfinished = current.data
     if (!unfinished) return true
     if (!isPaymentSettled(unfinished.stage)) {
-      if (unfinished.acknowledged) return true
-      if (!dismissed.has(unfinished.tradeNo)) {
+      const { tradeNo } = unfinished
+      if (!unfinished.acknowledged && !dismissed.has(tradeNo)) {
         show(unfinished)
         return false
       }
+      // 客户关掉以后可能刚好付成了，另下一单之前再问一次站点。问不到就照手上的来。
+      const latest = await settle(() => payments.check({ tradeNo }))
+      if (disposed) return false
+      if (latest.ok) unfinished = latest.data
+      if (unfinished.stage === 'success') {
+        show(unfinished)
+        return false
+      }
+      if (isPaymentSettled(unfinished.stage)) {
+        // 没付成的那一单，消息那边多半已经收起了，再说一遍也没关系。
+        await settle(() => payments.acknowledge({ tradeNo }))
+        return !disposed
+      }
+      // 上次说过「仍要付款」也只算那一次。
+      if (mayBePaid(unfinished.stage)) {
+        if (!await askPayTwice(unfinished)) return false
+      } else if (unfinished.acknowledged) return true
     }
     return await acknowledge(unfinished.tradeNo) && !disposed
   }
@@ -174,6 +214,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
       return
     }
     dismissed.add(payment.tradeNo)
+    if (mayBePaid(payment.stage)) return
     void settle(() => payments.acknowledge({ tradeNo: payment.tradeNo }))
     if (payment.stage !== 'waiting') return
     void options.closePaymentWindow().catch(() => undefined)
@@ -196,6 +237,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
       patch({ open: true })
       if (payment.canReopen) void act(payments.reopen)
     },
+    answerPayTwice: (payAnyway: boolean) => answerPayTwice?.(payAnyway),
     reopen: () => act(payments.reopen),
     checkAgain: () => act(payments.check),
     setBalance(balance: number | null) { lastBalance = balance },

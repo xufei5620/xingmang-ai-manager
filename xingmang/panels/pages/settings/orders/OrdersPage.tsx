@@ -42,7 +42,7 @@ export interface OrdersPageProps {
 }
 
 const allKinds = Object.keys(orderKindLabels) as ReadonlyArray<OrderKind>
-const filterableStatuses: ReadonlyArray<OrderStatus> = ['paid', 'pending', 'expired', 'failed']
+const filterableStatuses: ReadonlyArray<OrderStatus> = ['paid', 'pending', 'unknown', 'expired', 'failed']
 
 export function OrdersPage({ data, filter, kinds = allKinds, today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
   const ready = data.status === 'ready' ? data : null

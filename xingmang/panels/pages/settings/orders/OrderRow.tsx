@@ -47,6 +47,7 @@ export function OrderRow({ order, today, recent, expanded, onToggle, onContinueP
             items={[
               [isCode ? '兑换编号' : '订单号', onCopy ? <CopyableText text={number} onCopy={onCopy} /> : number],
               [isCode ? '兑换时间' : '创建时间', `${describeFullDay(day)} ${time}`],
+              ['说明', status === 'unknown' ? '付款结果待确认，请勿重复支付' : null],
               ['支付时间', isCode ? null : paidTime],
               ['每月额度', monthlyQuota === null ? null : formatMoney(monthlyQuota, creditCurrency)],
               ['到账金额', creditedAmount === null ? null : formatMoney(creditedAmount, creditCurrency)],

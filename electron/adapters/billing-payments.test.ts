@@ -269,6 +269,49 @@ describe('billing payments that are not simply unpaid', () => {
     f.adapter.dispose()
   })
 
+  it.each([['processing', 'crediting'], ['review', 'review']] as const)('does not take a closed dialog as consent once the site says %s', async (status, stage) => {
+    const f = fixture(memoryStore(), 'solov-api')
+    await f.pay()
+    f.closeWindow('order-1')
+    await f.payments.acknowledge({ tradeNo: 'order-1' })
+    f.readStatus.mockResolvedValue(status)
+    expect(await f.payments.check({ tradeNo: 'order-1' })).toMatchObject({ ok: true, data: { stage, acknowledged: false } })
+    expect((await f.pay()).ok).toBe(false)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    // Only an explicit "pay anyway" gets here.
+    await f.payments.acknowledge({ tradeNo: 'order-1' })
+    expect((await f.pay()).ok).toBe(true)
+    f.adapter.dispose()
+  })
+
+  it('asks a historical site as soon as the window closes and never takes back that the money arrived', async () => {
+    const f = fixture(memoryStore(), 'solov-api')
+    await f.pay()
+    f.readStatus.mockResolvedValue('processing')
+    f.closeWindow('order-1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await currentStage(f.payments)).toBe('crediting')
+    f.readStatus.mockResolvedValue('pending')
+    f.adapter.onPaymentTerminal({ status: 'unconfirmed', tradeNo: 'order-1' })
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000)
+    expect(await currentStage(f.payments)).toBe('crediting')
+    f.adapter.dispose()
+  })
+
+  it('keeps following money that was first noticed when the customer went back to the order', async () => {
+    const f = fixture(memoryStore(), 'solov-api')
+    await f.pay()
+    f.closeWindow('order-1')
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000)
+    expect(await currentStage(f.payments)).toBe('unconfirmed')
+    f.readStatus.mockResolvedValue('processing')
+    expect(await f.payments.reopen({ tradeNo: 'order-1' })).toMatchObject({ ok: true, data: { stage: 'crediting' } })
+    f.readStatus.mockResolvedValue('success')
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1_000)
+    expect(await currentStage(f.payments)).toBe('success')
+    f.adapter.dispose()
+  })
+
   it('asks the site itself when the payment window gives up waiting', async () => {
     const f = fixture(memoryStore(), 'solov-api')
     await f.pay()

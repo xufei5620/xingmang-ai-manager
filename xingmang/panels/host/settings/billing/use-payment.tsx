@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore, type ReactElement } from 'react'
 import { PaymentDialog } from '../../../pages/settings/purchase/PaymentDialog'
+import { PayTwiceDialog } from '../../../pages/settings/purchase/PayTwiceDialog'
 import { describeKeptOrder } from '../../../pages/settings/purchase/payment-view'
 import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
 import type { PlanOption } from '../../../pages/settings/subscription/SubscriptionPage'
@@ -11,6 +12,11 @@ import { toPaymentRecord } from './mapping'
 import { createPaymentController, isPaymentSettled, type PaymentController, type PaymentState, type PlaceOrder } from './payment-controller'
 
 const dismissedPayments = new Set<string>()
+
+/** 从别的页回到这一单：充值页、订阅页打开时要把它摆出来，没有结果之前也不能另下一单。 */
+export function revealPayment(tradeNo: string): void {
+  dismissedPayments.delete(tradeNo)
+}
 
 interface PaymentFlowOptions {
   readonly balance: number | null
@@ -65,7 +71,17 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   }
 
   const { payment } = state
-  const dialog = payment && state.open
+  const { payTwice } = state
+  const dialog = payTwice
+    ? (
+        <PayTwiceDialog
+          payment={toPaymentRecord(payTwice, { newBalance: null, plan: options.findPlan?.(payTwice) ?? null, today: options.today })}
+          onCopy={(text) => copyText(text, showToast)}
+          onPayAnyway={() => controller.answerPayTwice(true)}
+          onCancel={() => controller.answerPayTwice(false)}
+        />
+      )
+    : payment && state.open
     ? (
         <PaymentDialog
           payment={toPaymentRecord(payment, { newBalance: state.newBalance, plan: options.findPlan?.(payment) ?? null, today: options.today })}

@@ -7,6 +7,11 @@ import { parseBilling, rejectBilling, rejectReopen, rejectUnfinishedPayment, typ
 /** 站点已经收到钱、还没入账的，过了平常的跟单时限以后隔这么久问一次。 */
 const creditingFollowUpMs = 5 * 60 * 1_000
 
+/** 站点说钱已经收到，或者分不清收没收到。 */
+function mayBePaid(stage: Stage): boolean {
+  return stage === 'crediting' || stage === 'review'
+}
+
 type Stage = 'waiting' | 'confirming' | 'crediting' | 'unconfirmed' | 'review' | 'success' | 'failed' | 'expired'
 export type PaymentDraft = Omit<StoredPayment, 'tradeNo' | 'createdAt' | 'expiresAt' | 'acknowledged'>
 interface Snapshot extends StoredPayment { stage: Stage; canReopen: boolean }
@@ -95,6 +100,10 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   }
   function move(target: Tracked, stage: Stage, lease: BillingLease, refreshes = true) {
     if (!live(target) || target.stage === stage || settled(target.stage)) return
+    if (mayBePaid(stage)) {
+      // 关掉弹窗时还不知道钱已经收到，那次不算同意再付一次。
+      if (!mayBePaid(target.stage)) setAcknowledged(target, lease, false)
+    } else if (mayBePaid(target.stage) && !settled(stage)) return // 说过钱可能已收到的，不往回改口。
     target.stage = stage
     if (settled(stage) || stage === 'review') stopTimer(target)
     if (settled(stage)) {
@@ -118,6 +127,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     scope.check(lease)
     if (status === 'processing') {
       move(target, 'crediting', lease)
+      // 付款窗口自己跟的那一轮有时限，重新查、继续支付时才发现的更没有人在跟，这里接着问。
+      if (live(target) && !target.timer) follow(target)
       return false
     }
     if (status === 'review') {
@@ -224,13 +235,14 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       if (!tradeNo || tracked?.payment.tradeNo !== tradeNo || tracked.owner !== ownerKey(lease)) return
       if (lease.siteId === 'api' && (status === 'failed' || status === 'unconfirmed')) {
         // 付款窗口分不出「没付成」「付了、入账出错」和「付了、还在入账」，自己再问一次才算数。
-        if (tracked.stage !== 'crediting') move(tracked, 'confirming', lease)
+        move(tracked, 'confirming', lease)
         if (following(tracked)) askThenFollow(tracked, lease)
         return
       }
       // 付款窗口报上来的成功，账单那边已经重读过余额。
-      if (status === 'closed' && tracked.stage === 'crediting') return
       move(tracked, status === 'closed' ? confirming ? 'confirming' : 'unconfirmed' : status, lease, false)
+      // 付款窗口不分「还没付」和「付了、还在入账」，历史账号的关窗时自己问一次。
+      if (confirming && lease.siteId === 'api') askThenFollow(tracked, lease)
     },
     onSessionChanged() {
       const lease = scope.current()
@@ -257,8 +269,6 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       check: (input: unknown) => scope.run(async lease => {
         const target = requireTracked(lease, input)
         if (!settled(target.stage)) await ask(target, lease)
-        // 付款窗口自己跟的那一轮有时限，到时候这里要有人接着问。
-        if (live(target) && target.stage === 'crediting' && !target.timer) follow(target)
         return snapshot(target)
       }, true),
       reopen: (input: unknown) => scope.run(async lease => {

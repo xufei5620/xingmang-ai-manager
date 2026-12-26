@@ -9,7 +9,7 @@ import { ScrollArea } from '../../../ui/ScrollArea'
 import { describeRecentDay, toLocalDay, type Day } from '../records/calendar'
 import { formatFen } from '../records/money'
 import { Working } from '../records/RecordParts'
-import { checkInvoiceDraft, findProfile, toggleOrders, type InvoiceDraft } from './invoice-draft'
+import { maximumInvoiceOrders, checkInvoiceDraft, findProfile, toggleOrders, type InvoiceDraft } from './invoice-draft'
 import { describeInvoiceOrder, groupOrdersByMonth, isValidEmail, profileFieldLabels, sumOrders, type InvoiceOrderMonth } from './invoice-view'
 import { InvoiceTypeChoice } from './InvoiceTypeChoice'
 import { applyPastedText, canSaveProfile, findTaxIdProblem, normalizeTaxId, type InvoiceProfileDraft } from './profile-draft'
@@ -152,7 +152,7 @@ export function InvoiceRequestDialog({ draft, overview, today, submitting, error
         <>
           <DialogError message={outcomeUnknown ? '未收到结果，请先查看开票记录' : error} />
           <div className="invoice-submit">
-            <span><small>开票金额</small><b>{formatFen(check.totalMinor)}</b>{check.shortByMinor > 0 && <small className="short">还差 {formatFen(check.shortByMinor)} 可开票</small>}</span>
+            <span><small>开票金额</small><b>{formatFen(check.totalMinor)}</b>{check.shortByMinor > 0 && <small className="short">还差 {formatFen(check.shortByMinor)} 可开票</small>}{check.tooManyOrders && <small className="short">单次最多 {maximumInvoiceOrders} 笔订单</small>}</span>
             <Button disabled={submitting} onClick={onClose}>取消</Button>
             {outcomeUnknown
               ? <Button variant="primary" onClick={onShowRequests}>查看开票记录</Button>

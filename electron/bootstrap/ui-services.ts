@@ -392,6 +392,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
         if (!read) throw new RealmAccountError('SIGNED_OUT')
         return read()
       },
+      onStoreError: (error) => options.runtimeLog.exception('main', 'billing-payments.store-failed', error),
     },
   })
 

@@ -13,6 +13,7 @@ import { InvoicesTab } from './InvoicesTab'
 import { findInvoiceOrder } from './mapping'
 import { readAllOrders, toOrderRecords } from './orders-source'
 import { useToday } from './today'
+import { revealPayment } from './use-payment'
 
 /** 充值码的兑换不在订单接口里，查不到，筛选里不列。 */
 const listedKinds: ReadonlyArray<OrderKind> = ['topup', 'subscription']
@@ -62,14 +63,16 @@ function OrdersSettings(props: HostSettingsProps) {
   const { data: loaded, refresh: refreshOrders, retry } = useLoaded(load)
 
   const [fresh, setFresh] = useState<InvoiceOverview | null>(null)
+  /** 第一次读和后台重读共用一个号，晚回来的旧结果不能盖掉新的。 */
+  const refreshes = useRef(0)
   const loadOverview = useCallback(async () => {
     if (!invoice) return uiOk(null)
+    const id = refreshes.current += 1
     const result = await invoice.getOverview()
-    if (result.ok) setFresh(result.data)
+    if (result.ok && id === refreshes.current) setFresh(result.data)
     return result
   }, [invoice])
   const { data: readOverview, retry: retryOverview } = useLoaded<InvoiceOverview | null, string>(loadOverview)
-  const refreshes = useRef(0)
   const refreshOverview = useCallback(async () => {
     if (!invoice) return null
     const id = refreshes.current += 1
@@ -121,6 +124,7 @@ function OrdersSettings(props: HostSettingsProps) {
   /** 只回到原来那一单，绝不在这里另下一单。结果在付款那一页看。 */
   async function continuePayment(order: OrderRecord) {
     if (!payments) return
+    revealPayment(order.number)
     const reopened = await settle(() => payments.reopen({ tradeNo: order.number }))
     if (!reopened.ok) return showToast({ text: reopened.error.customerMessage })
     openSection(order.kind === 'subscription' ? 'subscription' : 'recharge')

@@ -92,6 +92,23 @@ describe('invoice title', () => {
     expect(applyPastedText(createProfileDraft('demo@example.com'), text).taxId).toBe(taxId)
   })
 
+  it('splits details that were pasted as one line', () => {
+    const draft = applyPastedText(createProfileDraft('demo@example.com'), '名称：示例工作室 税号：91360200MA0000000X 地址：示例路 1 号 电话：0798-1234567 开户行：示例银行 账号：622200000000000000')
+    expect(draft).toMatchObject({ title: '示例工作室', taxId: '91360200MA0000000X', address: '示例路 1 号', phone: '0798-1234567', bankName: '示例银行', bankAccount: '622200000000000000' })
+  })
+
+  it('never offers to submit more orders than the service takes at once', () => {
+    const [sample] = overview.orders.filter(({ state }) => state === 'available')
+    if (!sample) throw new Error('missing sample')
+    const orders = Array.from({ length: 101 }, (_, index) => ({ ...sample, orderRef: `many-${index}` }))
+    const many = { ...overview, orders }
+    const draft = createInvoiceDraft(many)
+    expect(draft.selectedRefs).toHaveLength(100)
+    expect(checkInvoiceDraft(draft, many)).toMatchObject({ canSubmit: true, tooManyOrders: false })
+    const all = { ...draft, selectedRefs: orders.map(({ orderRef }) => orderRef) }
+    expect(checkInvoiceDraft(all, many)).toMatchObject({ canSubmit: false, tooManyOrders: true })
+  })
+
   it('asks for an email only when there is none to use', () => {
     const [first] = sampleProfiles
     if (!first) throw new Error('missing sample')

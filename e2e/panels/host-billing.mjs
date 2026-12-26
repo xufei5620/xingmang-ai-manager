@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { billing: new Set(), payments: new Set(), invoice: new Set() }
+  const listeners = { account: new Set(), billing: new Set(), payments: new Set(), invoice: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -34,7 +34,7 @@ function installFakeBridge() {
     return act(...args)
   }
   const api = {
-    account: { getSession: async () => ok({ authenticated: true, sessionRevision: 1, account: { siteId: 'xm', userId: 7, username: '示例', displayName: '示例' } }), subscribe: quiet },
+    account: { getSession: async () => ok({ authenticated: true, sessionRevision: 1, account: { siteId: 'xm', userId: 7, username: '示例', displayName: '示例' } }), subscribe: listen('account') },
     chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), subscribe: quiet },
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
     billing: {
@@ -84,7 +84,11 @@ function installFakeBridge() {
           subscribe: quiet,
         },
         invoice: {
-          getOverview: async () => ok(overview),
+          getOverview: async () => {
+            const answer = structuredClone(overview)
+            if (setup.slowOverview && !window.fakeHost.releaseOverview) await new Promise((resolve) => { window.fakeHost.releaseOverview = resolve })
+            return ok(answer)
+          },
           listRequests: record('listInvoices', async ({ cursor } = {}) => {
             if (!setup.invoicePages) return ok({ requests: [], nextCursor: null })
             const page = Number(cursor ?? 1)
@@ -99,7 +103,7 @@ function installFakeBridge() {
     },
   }
   window.xingmangUi = api
-  window.fakeHost = { calls, orders, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost = { calls, orders, overview, emitAccount: (event) => emit('account', event), emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
 export default function register({ check, open }) {
@@ -222,6 +226,52 @@ export default function register({ check, open }) {
     assert.equal((await called(page, 'buyWithBalance')).length, 0)
   })
 
+  check('an order continued from the orders page is shown again and never paid twice', async (page) => {
+    await openRecharge(page)
+    await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
+    await payDialog(page).getByRole('button', { name: '取消' }).click()
+    await page.evaluate(() => window.fakeHost.orders.unshift({ ...window.fakeHost.orders[0], id: 10, tradeNo: 'USR1', status: 'pending', completedAt: null }))
+    await push(page, { stage: 'confirming', canReopen: true })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByRole('button', { name: '继续支付' }).click()
+    await payDialog(page).waitFor()
+    await push(page, { stage: 'confirming', canReopen: false })
+    await payDialog(page).getByText('正在确认').waitFor()
+    assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  check('money that was already received is not taken again without asking, by card or by balance', async (page) => {
+    const payment = { tradeNo: 'USR-got', kind: 'topup', stage: 'crediting', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: false }
+    await openRecharge(page, { payment })
+    await payDialog(page).getByText('已收到付款').waitFor()
+    await payDialog(page).getByRole('button', { name: '关闭' }).click()
+    const twice = page.getByRole('dialog', { name: '确认再次付款' })
+    await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
+    await twice.getByText('上一笔付款已收到').waitFor()
+    await twice.getByRole('button', { name: '先不付款' }).click()
+    assert.equal((await called(page, 'createTopup')).length, 0)
+    await settings(page).getByRole('button', { name: '订阅套餐' }).click()
+    await payDialog(page).or(settings(page).getByRole('radio', { name: /余额.*\$12\.50/ })).first().waitFor()
+    await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+    await settings(page).getByRole('button', { name: '立即支付 $10' }).click()
+    await twice.waitFor()
+    assert.equal((await called(page, 'buyWithBalance')).length, 0)
+    await twice.getByRole('button', { name: '仍要付款' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'buyWithBalance'))
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+  })
+
+  check('settings close when the account signs out', async (page) => {
+    await openRecharge(page)
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'account-scope-reset', sessionRevision: 2, lease: null }))
+    await settings(page).waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'session-changed', sessionRevision: 3, session: { authenticated: true, sessionRevision: 3, account: { siteId: 'xm', userId: 8, username: '乙', displayName: '乙' } } }))
+    await page.getByText('乙', { exact: true }).first().waitFor()
+    assert.equal(await settings(page).count(), 0)
+  })
+
   check('a decimal amount is refused instead of being rounded into another one', async (page) => {
     await openRecharge(page)
     await settings(page).getByRole('button', { name: '自定义金额' }).click()
@@ -327,6 +377,24 @@ export default function register({ check, open }) {
     await page.evaluate(() => window.fakeHost.orders.unshift({ ...window.fakeHost.orders[0], id: 10, amount: 30, paidAmount: 27, tradeNo: 'USR950' }))
     await push(page, { stage: 'success' })
     await settings(page).getByText('¥27.00').first().waitFor()
+  })
+
+  check('a slow first read of the invoice list does not undo a newer one', async (page) => {
+    const payment = { tradeNo: 'USR950', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 27, currency: 'CNY' }, topupAmount: 30, creditedUsd: 30, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: true }
+    await openRecharge(page, { payment, slowOverview: true })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText('¥18.00').first().waitFor()
+    await page.evaluate(() => {
+      const { orders, overview } = window.fakeHost
+      orders.unshift({ ...orders[0], id: 10, amount: 30, paidAmount: 27, tradeNo: 'USR950' })
+      overview.orders.unshift({ ...overview.orders[0], orderRef: 'o-10', amountMinor: 2700, tradeNo: 'USR950', topupOrderId: 10 })
+    })
+    await push(page, { stage: 'success' })
+    await settings(page).getByText('¥27.00').first().waitFor()
+    await page.evaluate(() => window.fakeHost.releaseOverview())
+    await page.waitForTimeout(200)
+    await settings(page).getByText('¥27.00').first().click()
+    await settings(page).getByRole('button', { name: '开发票' }).waitFor({ timeout: 3000 })
   })
 
   check('pages whose domain is not connected are not offered', async (page) => {

@@ -55,7 +55,9 @@ async function setup(site = 'solov') {
     const url = new URL(String(input))
     const call: Call = { method: init.method ?? 'GET', path: url.pathname.replace('/invoice-api/v1/desktop', '') + url.search, headers: new Headers(init.headers), body: init.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null }
     calls.push(call)
-    const planned = await server.override(call)
+    const { signal } = init
+    const cut = new Promise<never>((_resolve, reject) => { signal?.addEventListener('abort', () => reject(signal.reason), { once: true }) })
+    const planned = await Promise.race([server.override(call), cut])
     if (init.signal?.aborted) throw init.signal.reason
     if (planned instanceof Error) throw planned
     if (planned) return planned
@@ -284,6 +286,20 @@ describe('invoice adapter', () => {
     server.override = () => undefined
     await service.getOverview()
     expect(calls.filter(({ path: called, method }) => called === '/session' && method === 'POST').map(({ body }) => body?.user_id)).toEqual(['7', '8'])
+  })
+
+  it('cuts a submission that is still waiting so that signing out does not wait for it, and can ask again afterwards', async () => {
+    const { service, server, adapter, actions } = await setup()
+    server.override = ({ path: called }) => called.endsWith('/actions') ? new Promise<Answer>(() => undefined) : undefined
+    const pending = service.submitRequest(submission)
+    await vi.waitFor(() => expect(actions()).toHaveLength(1))
+    expect(adapter.submitting()).toBe(1)
+    adapter.interrupt()
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'RESULT_UNKNOWN' } })
+    expect(adapter.submitting()).toBe(0)
+    server.override = () => undefined
+    expect((await service.submitRequest(submission)).ok).toBe(true)
+    expect(actions()[1]?.body).toEqual(actions()[0]?.body)
   })
 
   it('refuses to follow a redirect while carrying the pass', async () => {

@@ -55,6 +55,13 @@ function firstMatch(text: string, pattern: RegExp): string {
   return pattern.exec(text)?.[1]?.trim() ?? ''
 }
 
+/** 粘成一整行时，后面几栏的名字：从这里起都不是这一栏的内容。 */
+const nextLabel = /[\s,，、]+(?:税号|纳税人识别号|统一社会信用代码|信用代码|(?:单位|注册|公司|企业)?地址|(?:联系)?电话|开户|银行账[号户]|账号|帐号|(?:接收)?邮箱)[^:：]{0,12}[:：].*$/
+
+function beforeNextLabel(text: string): string {
+  return text.replace(nextLabel, '').trim()
+}
+
 const bankLabel = /(?:账号|帐号|账户|帐户|卡号|开户|银行)/
 const taxLabel = /(?:税号|纳税人识别号|信用代码|税务登记号)[^:：\n0-9A-Za-z]*[:：]?\s*((?:[0-9A-Za-z]+[ \t-]*)+)/
 
@@ -86,12 +93,12 @@ export interface RecognizedProfile extends Record<InvoiceProfileDetailField, str
 export function recognizeInvoiceText(text: string): RecognizedProfile {
   const lines = text.split(/\n|[;；]/).map((line) => line.trim()).filter(Boolean)
   return {
-    title: firstMatch(text, /(?:名称|抬头|单位|公司名)[^:：\n]*[:：]\s*([^\n;；]+)/)
+    title: beforeNextLabel(firstMatch(text, /(?:名称|抬头|单位|公司名)[^:：\n]*[:：]\s*([^\n;；]+)/))
       || lines.find((line) => /(?:公司|工作室|商行|店|厂|中心|学校|合作社|事务所)[）)]?$/.test(line)) || '',
     taxId: recognizeTaxId(text),
-    address: firstMatch(text, /地址[^:：\n]*[:：]\s*([^\n;；]*?)(?:\s+[\d-]{7,})?\s*(?:\n|[;；]|$)/),
+    address: beforeNextLabel(firstMatch(text, /地址[^:：\n]*[:：]\s*([^\n;；]*?)(?:\s+[\d-]{7,})?\s*(?:\n|[;；]|$)/)),
     phone: firstMatch(text, /(?:电话|地址[^\n]*?)[^\d\n]*?(\d{3,4}-?\d{7,8}|1\d{10})(?!\d)/),
-    bankName: firstMatch(text, /(?:开户行|开户银行)[^:：\n]*[:：]\s*([^\d\n;；]+)/),
+    bankName: beforeNextLabel(firstMatch(text, /(?:开户行|开户银行)[^:：\n]*[:：]\s*([^\d\n;；]+)/)),
     bankAccount: firstMatch(text, /(?:账号|帐号|开户[^\n]*?)[^\d\n]*?(\d[\d ]{9,24}\d)(?!\d)/).replaceAll(' ', ''),
   }
 }

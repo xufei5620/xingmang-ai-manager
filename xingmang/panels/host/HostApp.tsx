@@ -55,6 +55,12 @@ export function HostApp(props: HostAppProps) {
   const openFeatures = resolveOpenFeatures(pages, settingsPages)
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
   const settingsKey = useRef(0)
+  // 退出登录、换了人就把设置关掉，不然下一个人登录时它自己弹开，还带着上一个人的订单号。
+  const [settingsOwner, setSettingsOwner] = useState(hostState.accountUserId)
+  if (settingsOwner !== hostState.accountUserId) {
+    setSettingsOwner(hostState.accountUserId)
+    if (settingsOwner !== null) setOpenSettings(null)
+  }
   const activePage = pages.find(({ id }) => id === activeId)
   const domains = useMemo(
     () => activeBridge?.domains.forSession(hostState.sessionRevision),

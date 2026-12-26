@@ -36,7 +36,7 @@ export interface PaymentSnapshot {
   readonly expiresAt: string | null
   /** 能不能回到这一单原来的付款页。软件重启过就不能了。 */
   readonly canReopen: boolean
-  /** 客户看过、自己关掉的。重启以后不再弹出来。 */
+  /** 客户看过、自己关掉的。重启以后不再弹出来。后来发现钱可能已经收到，会变回 false。 */
   readonly acknowledged: boolean
 }
 
@@ -54,7 +54,8 @@ export interface PaymentDomainService {
   reopen(input: { readonly tradeNo: string }): Promise<UiResult<PaymentSnapshot, BillingErrorCode>>
   /**
    * 客户看过这一单了。有结果的就此收起；还没结果的仍在后台查，同时允许客户另下一单。
-   * 没调用之前，上一单没有结果就不能再下单。
+   * 没调用之前，上一单没有结果就不能再下单。钱可能已经收到的（crediting、review），关掉弹窗不要调，
+   * 客户明确说要再付一次才调。
    */
   acknowledge(input: { readonly tradeNo: string }): Promise<UiResult<{ readonly acknowledged: true }, BillingErrorCode>>
   subscribe(listener: (event: PaymentDomainEvent) => void): UiUnsubscribe

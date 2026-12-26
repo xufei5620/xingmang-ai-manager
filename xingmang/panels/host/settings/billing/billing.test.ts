@@ -117,6 +117,56 @@ describe('payment controller', () => {
     f.stop()
   })
 
+  it.each(['crediting', 'review'] as const)('asks before another order when the last one is %s, every time', async (stage) => {
+    const f = controllerFixture({ ...payment, stage })
+    await flush()
+    f.controller.close()
+    await flush()
+    // Closing the dialog is not consent to pay again.
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    const refused = f.controller.place(f.placed)
+    await flush()
+    expect(f.controller.getState().payTwice?.tradeNo).toBe('USR9')
+    f.controller.answerPayTwice(false)
+    await refused
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ payTwice: null, placing: false })
+
+    const first = f.controller.clearPrevious()
+    await flush()
+    f.controller.answerPayTwice(true)
+    expect(await first).toBe(true)
+    expect(f.payments.acknowledge).toHaveBeenCalledTimes(1)
+    const second = f.controller.clearPrevious()
+    await flush()
+    expect(f.controller.getState().payTwice?.tradeNo).toBe('USR9')
+    f.stop()
+    expect(await second).toBe(false)
+  })
+
+  it('asks the site once more before another order, and shows the money that just arrived instead', async () => {
+    const f = controllerFixture({ ...payment, acknowledged: true })
+    await flush()
+    f.payments.check.mockResolvedValue(uiOk({ ...payment, acknowledged: true, stage: 'success' }))
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: { stage: 'success' } })
+    f.stop()
+  })
+
+  it('stops asking when the last order gets its result meanwhile', async () => {
+    const f = controllerFixture({ ...payment, stage: 'crediting' })
+    await flush()
+    f.controller.close()
+    const asked = f.controller.place(f.placed)
+    await flush()
+    f.push({ ...payment, stage: 'success' })
+    await asked
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payTwice: null })
+    f.stop()
+  })
+
   it('brings back a closed payment only when the money arrived', async () => {
     const f = controllerFixture({ ...payment, acknowledged: true })
     await flush()
