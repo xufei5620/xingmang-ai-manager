@@ -70,6 +70,16 @@ export function describeMediaRootFolder(directory: string, context: MediaRootCho
  * directory, the only place both versions can find again there.
  */
 export async function suggestMediaRootFolders(context: MediaRootChoiceContext): Promise<MediaRootPlace[]> {
+  const folders = await listDefaultMediaRootFolders(context)
+  const places = await Promise.all(folders.map((folder) => describe(folder, context)))
+  return places
+    .filter((place) => place.syncedBy === null && (place.availableBytes ?? 0) >= mediaRootMinimumFreeBytes)
+    .sort((left, right) => Number(left.onSystemDisk) - Number(right.onSystemDisk)
+      || (right.availableBytes ?? 0) - (left.availableBytes ?? 0))
+}
+
+/** Every place where the app would put a folder by itself, whether or not it is suitable right now. */
+export async function listDefaultMediaRootFolders(context: MediaRootChoiceContext): Promise<string[]> {
   const { platform, home, media } = context
   const volumes = await localVolumes(media)
   media.assertCurrent?.()
@@ -77,11 +87,5 @@ export async function suggestMediaRootFolders(context: MediaRootChoiceContext): 
     ? volumes.mounts.map((mount) => mount.slice(0, 2).toUpperCase() === systemDrive(context.env)
       ? path.win32.join(home, mediaRootFolderName) : path.win32.join(mount, mediaRootFolderName))
     : [path.posix.join(home, mediaRootFolderName)]
-  const places = await Promise.all(folders
-    .filter((folder) => !volumes.blocked.some((entry) => overlaps(entry, folder)))
-    .map((folder) => describe(folder, context)))
-  return places
-    .filter((place) => place.syncedBy === null && (place.availableBytes ?? 0) >= mediaRootMinimumFreeBytes)
-    .sort((left, right) => Number(left.onSystemDisk) - Number(right.onSystemDisk)
-      || (right.availableBytes ?? 0) - (left.availableBytes ?? 0))
+  return folders.filter((folder) => !volumes.blocked.some((entry) => overlaps(entry, folder)))
 }

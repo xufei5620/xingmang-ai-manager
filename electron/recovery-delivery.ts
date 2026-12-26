@@ -158,6 +158,22 @@ export async function settleRecoveryAttempts(
   }
 }
 
+/**
+ * The disk an unfinished download was going to is gone for good. Nothing on it
+ * can be finished, so the work is simply waiting again: a clip is fetched and an
+ * image is read from its stash once more. Neither is ever submitted again.
+ * Caller holds the inbox lock.
+ */
+export async function releaseLostAttempts(session: RecoverySession, records: Iterable<RecoveryRecord>): Promise<void> {
+  for (const record of records) {
+    session.assertCurrent()
+    if (record.phase === 'delivered' || !record.attempt) continue
+    const release = attemptLock(session, record.attempt.attemptId)
+    try { await updateRecoveryRecord(session, record, { ...record, phase: 'pending', attempt: null, asset: null }) }
+    finally { release() }
+  }
+}
+
 async function startAttempt(session: RecoverySession, root: RecoveryRoot, record: RecoveryRecord) {
   requireEvidence(record.phase === 'pending' && !record.reason)
   const releaseOld = await reclaimAttempt(session, root, record)

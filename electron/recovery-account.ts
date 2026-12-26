@@ -410,6 +410,8 @@ export async function recoverySnapshot(
     assertCurrent()
     const sources = await readRecoverySources(session.oldRoot, Number(owner.userId), assertCurrent)
     assertCurrent()
+    // Only the version that takes over can come back later for a table that is readable again.
+    requireEvidence(policy || !Object.values(sources).some((source) => source.damaged))
     if (state.phase !== 'active') {
       return { sources, index: await finishInventory(session, state, raw, sources, index, inspectLegacy, policy) }
     }

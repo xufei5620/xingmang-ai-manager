@@ -14,16 +14,21 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { StorageDomainEvent } from '../ui-bridge/core/storage-contract'
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
-const cleanups: Array<() => void> = []
+const cleanups: Array<() => unknown> = []
 
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks()
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
-function fixture(options: { defaultFolder?: boolean } = {}) {
-  const base = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-storage-'))
-  cleanups.push(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }))
+/** Windows scans every new file, so one second is not enough there. */
+function eventually(check: () => Promise<unknown>) {
+  return vi.waitFor(check, { timeout: 15_000, interval: 25 })
+}
+
+function fixture(options: { defaultFolder?: boolean; base?: string } = {}) {
+  const base = options.base ?? fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-storage-'))
+  if (!options.base) cleanups.push(() => fs.promises.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
   const userData = path.join(base, 'app')
   const old = resolveRealmDataRoots(userData, 'xm-account').rootDirectory
   const image = path.join(old, 'ai-unsaved-images', 'user-7', createHash('sha256').update(png).digest('hex') + '.png')
@@ -47,7 +52,10 @@ function fixture(options: { defaultFolder?: boolean } = {}) {
     userData, identities, assertReady() {}, resolveLegacyVideo: async (): Promise<string> => { throw new Error('none') }, media,
     takeover: { hasClassicWork: () => busy, hasActiveGeneration: () => false, mayAlreadyBeStored: async () => false },
   })
-  const onFolderReady = vi.fn((id: number) => { void recovery.images.flush(id) })
+  // The folder can only be removed once nothing is being fetched into it any more.
+  const fetching = new Set<Promise<unknown>>()
+  cleanups.push(() => Promise.allSettled(fetching))
+  const onFolderReady = vi.fn((id: number) => { fetching.add(recovery.images.flush(id)) })
   const openDirectory = vi.fn(async (_directory: string) => {})
   let picked: string | null = null
   const events: StorageDomainEvent[] = []
@@ -61,7 +69,10 @@ function fixture(options: { defaultFolder?: boolean } = {}) {
     },
     pickFolder: async () => picked,
   })
-  cleanups.push(() => host.dispose())
+  cleanups.push(async () => {
+    await host.quiesce()
+    host.dispose()
+  })
   host.service.subscribe((event) => events.push(event))
   const { service } = host
   async function state() {
@@ -90,7 +101,7 @@ describe('media storage service', () => {
     await f.host.onAccountChanged()
     expect(await f.state()).toMatchObject({ state: 'ready', createdByDefault: true, displayLocation: expect.stringContaining('星芒AI素材') })
     expect(f.onFolderReady).toHaveBeenCalledExactlyOnceWith(7)
-    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
     expect(fs.readFileSync(f.image).equals(png)).toBe(true)
     f.switchTo(7)
     await f.host.onAccountChanged()
@@ -105,7 +116,7 @@ describe('media storage service', () => {
     const place = await f.pick('甲')
     expect(await f.service.chooseFolder({ placeId: place.placeId })).toMatchObject({ ok: true, data: { state: 'ready' } })
     expect(f.onFolderReady).toHaveBeenCalledExactlyOnceWith(7)
-    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
     expect(await f.service.openFolder()).toEqual({ ok: true, data: null })
     expect(f.openDirectory).toHaveBeenCalledWith(path.join(f.base, '甲'))
     expect(fs.readFileSync(f.image).equals(png)).toBe(true)
@@ -125,11 +136,11 @@ describe('media storage service', () => {
     const f = fixture()
     await f.host.onAccountChanged()
     await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
-    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
     const next = await f.pick('乙')
     expect(await f.service.chooseFolder({ placeId: next.placeId })).toMatchObject({ ok: true, data: { state: 'moving' } })
     expect(await f.service.chooseFolder({ placeId: next.placeId })).toMatchObject({ ok: false, error: { code: 'MOVE_IN_PROGRESS' } })
-    await vi.waitFor(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'finished' } }))
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'finished' } }))
     expect((await f.state()).displayLocation).toContain('乙')
     expect(fs.existsSync(path.join(f.base, '甲', 'xm-account', 'user-7', 'manifest.json'))).toBe(true)
   })
@@ -138,12 +149,12 @@ describe('media storage service', () => {
     const f = fixture()
     await f.host.onAccountChanged()
     await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
-    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
     vi.spyOn(recoveryFiles, 'publishRecoveryDirectory').mockImplementationOnce(() => {
       throw Object.assign(new Error('ENOSPC: no space left on device, rename /home/me'), { code: 'ENOSPC' })
     })
     await f.service.chooseFolder({ placeId: (await f.pick('乙')).placeId })
-    await vi.waitFor(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'failed' } }))
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'failed' } }))
     const { displayLocation, lastMove } = await f.state()
     expect(displayLocation).toContain('甲')
     expect(lastMove?.customerMessage).not.toMatch(/ENOSPC|home/)
@@ -153,10 +164,10 @@ describe('media storage service', () => {
     const f = fixture()
     await f.host.onAccountChanged()
     await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
-    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
     await f.service.chooseFolder({ placeId: (await f.pick('乙')).placeId })
     expect(await f.service.cancelMove()).toMatchObject({ ok: true })
-    await vi.waitFor(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'cancelled' } }))
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'cancelled' } }))
     expect((await f.state()).displayLocation).toContain('甲')
     expect(await f.service.cancelMove()).toMatchObject({ ok: false, error: { code: 'NOTHING_TO_CONTINUE' } })
   })
@@ -165,7 +176,7 @@ describe('media storage service', () => {
     const f = fixture()
     await f.host.onAccountChanged()
     await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
-    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
     await f.service.chooseFolder({ placeId: (await f.pick('乙')).placeId })
     expect(f.host.moving()).toBe(true)
     f.setSwitching(true)
@@ -198,20 +209,20 @@ describe('media storage service', () => {
     await f.host.onAccountChanged()
     expect(await f.state()).toMatchObject({ state: 'checking' })
     f.setBusy(false)
-    await vi.waitFor(async () => expect(await f.state()).toMatchObject({ state: 'missing' }))
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'missing' }))
   })
 
   it('finds a folder again after the customer moved it by hand', async () => {
     const f = fixture()
     await f.host.onAccountChanged()
     await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
-    await vi.waitFor(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
     fs.renameSync(path.join(f.base, '甲'), path.join(f.base, '搬走了'))
     f.switchTo(7)
     await f.host.onAccountChanged()
     expect(await f.state()).toMatchObject({ state: 'unavailable', displayLocation: '甲' })
     const elsewhere = await f.pick('乙')
-    expect(await f.service.chooseFolder({ placeId: elsewhere.placeId })).toMatchObject({ ok: false, error: { code: 'FOLDER_REJECTED' } })
+    expect(await f.service.chooseFolder({ placeId: elsewhere.placeId })).toMatchObject({ ok: false, error: { code: 'LOST_CONFIRMATION_REQUIRED' } })
     expect(await f.service.browseForExistingFolder()).toMatchObject({ ok: false, error: { code: 'FOLDER_REJECTED' } })
     fs.renameSync(path.join(f.base, '搬走了'), path.join(f.base, '甲'))
     expect(await f.service.recheck()).toMatchObject({ ok: true, data: { state: 'ready' } })
@@ -222,6 +233,90 @@ describe('media storage service', () => {
     if (!found.ok || !found.data) throw new Error('not found')
     expect(found.data.works).toBe(1)
     expect(await f.service.useExistingFolder({ foundId: found.data.foundId })).toMatchObject({ ok: true, data: { state: 'ready' } })
+  })
+
+  it('offers the works of an earlier installation instead of making an empty folder', async () => {
+    const before = fixture({ defaultFolder: true })
+    await before.host.onAccountChanged()
+    await eventually(async () => expect(await before.recovery.images.flush(7)).toBe('complete'))
+    before.host.dispose()
+    await fs.promises.rm(path.join(before.base, 'app'), { recursive: true })
+    const f = fixture({ defaultFolder: true, base: before.base })
+    fs.unlinkSync(f.image)
+    await f.host.onAccountChanged()
+    const { state, earlierFolder, createdByDefault } = await f.state()
+    expect({ state, createdByDefault, works: earlierFolder?.works }).toEqual({ state: 'missing', createdByDefault: false, works: 1 })
+    expect(earlierFolder?.displayLocation).toContain('星芒AI素材')
+    expect(await f.service.useExistingFolder({ foundId: earlierFolder!.foundId })).toMatchObject({ ok: true, data: { state: 'ready', earlierFolder: null } })
+  })
+
+  it('still lets the customer point at the old folder after an empty one was made', async () => {
+    const before = fixture()
+    await before.host.onAccountChanged()
+    await before.service.chooseFolder({ placeId: (await before.pick('以前的')).placeId })
+    await eventually(async () => expect(await before.recovery.images.flush(7)).toBe('complete'))
+    before.host.dispose()
+    await fs.promises.rm(path.join(before.base, 'app'), { recursive: true })
+    await fs.promises.rm(path.join(before.base, '星芒AI素材'), { recursive: true })
+    const f = fixture({ defaultFolder: true, base: before.base })
+    fs.unlinkSync(f.image)
+    await f.host.onAccountChanged()
+    expect(await f.state()).toMatchObject({ state: 'ready', createdByDefault: true })
+    const place = await f.pick('以前的')
+    await f.service.chooseFolder({ placeId: place.placeId })
+    await eventually(async () => expect((await f.state()).lastMove?.customerMessage).toMatch(/找回原来的文件夹/))
+    const found = await f.service.browseForExistingFolder()
+    if (!found.ok || !found.data) throw new Error('not found')
+    expect(found.data.works).toBe(1)
+    expect(await f.service.useExistingFolder({ foundId: found.data.foundId })).toMatchObject({ ok: true, data: { state: 'ready' } })
+    expect((await f.state()).displayLocation).toContain('以前的')
+  })
+
+  it('does not switch away from a folder that already holds something', async () => {
+    const before = fixture()
+    await before.host.onAccountChanged()
+    await before.service.chooseFolder({ placeId: (await before.pick('以前的')).placeId })
+    await eventually(async () => expect(await before.recovery.images.flush(7)).toBe('complete'))
+    before.host.dispose()
+    await fs.promises.rm(path.join(before.base, 'app'), { recursive: true })
+    await fs.promises.rm(path.join(before.base, '星芒AI素材'), { recursive: true })
+    const f = fixture({ defaultFolder: true, base: before.base })
+    await f.host.onAccountChanged()
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    await f.pick('以前的')
+    expect(await f.service.browseForExistingFolder()).toMatchObject({ ok: false, error: { customerMessage: expect.stringMatching(/已经有作品/) } })
+  })
+
+  it('goes on in a new folder once the customer says the old disk is gone for good', async () => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    fs.renameSync(path.join(f.base, '甲'), path.join(f.base, '拔掉了'))
+    expect(await f.service.recheck()).toMatchObject({ ok: true, data: { state: 'unavailable' } })
+    const { placeId } = await f.pick('乙')
+    expect(await f.service.chooseFolder({ placeId })).toMatchObject({ ok: false, error: { code: 'LOST_CONFIRMATION_REQUIRED' } })
+    expect(fs.existsSync(path.join(f.base, '乙'))).toBe(false)
+    expect(await f.service.chooseFolder({ placeId, lostConfirmed: true })).toMatchObject({ ok: true, data: { state: 'ready' } })
+    expect((await f.state()).displayLocation).toContain('乙')
+  })
+
+  it('asks before moving a work that another program changed, and then moves it as it is', async () => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    const recovered = path.join('xm-account', 'user-7', 'recovered', 'v1')
+    const [id] = fs.readdirSync(path.join(f.base, '甲', recovered))
+    fs.writeFileSync(path.join(f.base, '甲', recovered, id, 'asset.png'), 'edited')
+    await f.service.chooseFolder({ placeId: (await f.pick('乙')).placeId })
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'failed' } }))
+    const { lastMove } = await f.state()
+    expect(lastMove?.customerMessage).toContain('asset.png')
+    expect(lastMove?.customerMessage).not.toContain(f.base)
+    await f.service.chooseFolder({ placeId: lastMove!.changedWorkPlaceId!, changedConfirmed: true })
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'finished', changedWorkPlaceId: null } }))
+    expect(fs.readFileSync(path.join(f.base, '乙', recovered, id, 'asset.png'), 'utf8')).toBe('edited')
   })
 
   it('refuses unknown places, extra fields and an unconfirmed synced folder', async () => {

@@ -56,13 +56,13 @@ async function discardStages(realm: string, account: string): Promise<void> {
     const prefix = '.' + account + '.'
     if (!entry.name.startsWith(prefix) || !entry.name.endsWith(STAGE_SUFFIX)
       || !isRecoveryUuid(entry.name.slice(prefix.length, -STAGE_SUFFIX.length))) continue
-    discardStage(path.join(realm, entry.name))
+    await discardStage(path.join(realm, entry.name))
   }
 }
 
-function discardStage(stage: string): void {
+async function discardStage(stage: string): Promise<void> {
   assertRecoveryPath(stage)
-  if (recoveryDirectoryExists(stage)) fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 })
+  if (recoveryDirectoryExists(stage)) await fs.promises.rm(stage, { recursive: true, force: true, maxRetries: 3 })
 }
 
 /**
@@ -112,7 +112,7 @@ export async function takeOverRecovery(
       return true
     } finally {
       if (!published) {
-        try { discardStage(stage) } catch { /* The next attempt removes it under the same lock. */ }
+        try { await discardStage(stage) } catch { /* The next attempt removes it under the same lock. */ }
       }
     }
   } finally { unlock() }

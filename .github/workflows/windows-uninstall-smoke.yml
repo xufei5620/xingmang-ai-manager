@@ -25,6 +25,10 @@
 # 最后查客户自己放进安装目录的文件：连着升级两次再卸载都还在；以前的安装程序已经把它们记进清单的，
 # 从现在发布的那一版升上来也不删（11-18 复核 D05）。步骤见 scripts/windows-upgrade-user-files-smoke.ps1。
 #
+# 还查换一个文件夹重装（2562-9、2562-10）：不打开星芒，当前用户的开始菜单和桌面图标就指到新位置，
+# 客户自己改过的图标不动，旧位置不留空文件夹，客户放在那里的文件还在。
+# 步骤见 scripts/windows-install-move-smoke.ps1。
+#
 # 打一次包要几分钟，所以不是每个 PR 都跑：碰到这条路径的 PR 由 quality.yml 调用（名单在
 # scripts/ci-change-scope.cjs 的 uninstallSmokeFiles），该跑的时候 quality-gate 要它绿才放行；
 # 以前这里自己按 paths 触发，quality-gate 看不见，红着也能合（CI-6）。也可以手动触发。
@@ -84,7 +88,7 @@ jobs:
     needs: vendor-orca-build
     if: ${{ !cancelled() && (needs.vendor-orca-build.result == 'success' || (needs.vendor-orca-build.result == 'skipped' && (inputs.orca_artifact || '') != '')) }}
     runs-on: windows-latest
-    timeout-minutes: 70
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -169,3 +173,13 @@ jobs:
           $released = Get-ChildItem -Path released -Filter '*-Setup.exe' | Select-Object -First 1
           if ($null -eq $released) { throw 'the latest release has no Windows installer' }
           ./scripts/windows-upgrade-user-files-smoke.ps1 -Installer $installer.FullName -ReleasedInstaller $released.FullName
+      - name: Reinstalling into another folder keeps the shortcuts working, clears the empty old folder, leaves the customer's things
+        # 四次安装、一次卸载，卸载要冷启动一次清理。
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Path release -Filter '*Setup*.exe' | Select-Object -First 1
+          if ($null -eq $installer) { throw 'no installer was built' }
+          $released = Get-ChildItem -Path released -Filter '*-Setup.exe' | Select-Object -First 1
+          if ($null -eq $released) { throw 'the latest release has no Windows installer' }
+          ./scripts/windows-install-move-smoke.ps1 -Installer $installer.FullName -ReleasedInstaller $released.FullName
