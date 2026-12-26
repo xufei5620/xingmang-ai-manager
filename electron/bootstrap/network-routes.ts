@@ -289,6 +289,7 @@ export interface ToolRouteFollowingOptions {
   onFollowError: (error: unknown) => void
   /** Codex 对话监测也要等到可以跟线才读。它自己触发的换线不换账号，不能中途把它叫停。 */
   onReadyAccount?: (owner: string | null, notBefore?: number) => void
+  onOnline?: () => void
 }
 
 interface FollowTarget {
@@ -472,6 +473,7 @@ export function startToolRouteFollowing(
   // 监听只在有加速时注册，不能挂在它上面。网络恢复没有现成的事件，隔 15 秒看一眼 net.isOnline()（只读
   // 本机状态，不出网）。
   function recheck(trigger: 'network' | 'resume'): void {
+    if (trigger === 'network' || net.isOnline()) options.onOnline?.()
     recheckRoutes(trigger)
     toolRouteFollowing.recheck(trigger)
   }

@@ -10,6 +10,7 @@ const {
   OUTPUT_DIRECTORY_NAME: CODEXHOST_OUTPUT_DIRECTORY,
   WORKER_OUTPUT_NAME: CODEXHOST_WORKER_NAME,
 } = require('./build-codexhost.cjs')
+const { inspectPackagedPanelsDist } = require('./verify-panels-dist.cjs')
 const { assertPackagedThirdPartyNotices } = require('./third-party-notices.cjs')
 
 const { extractFile, listPackage, statFile } = asarModule
@@ -394,6 +395,7 @@ async function main() {
   const imageUpscale = inspectPackagedImageUpscale(asar)
   const codexhost = inspectPackagedCodexhost(asar)
   const orcaWorkbench = inspectPackagedOrcaWorkbench(asar)
+  const panelsDist = inspectPackagedPanelsDist(asar)
   // Windows、Linux 的 Electron 与 Chromium 许可文件由 electron-builder 留在安装目录根上，
   // 第三方许可清单在 resources 里（D97）。
   const notices = assertPackagedThirdPartyNotices({
@@ -405,7 +407,8 @@ async function main() {
 
   const fuseCount = await assertElectronFuseHardening(executable, '打包主程序')
 
-  console.log(`Electron 加固校验通过：${path.basename(executable)}，${fuseCount} 项 fuse、app.asar、无默认应用回落与普通用户 CLI 启动边界均符合要求；随包更新说明 ${releaseNotes.version}（${releaseNotes.count} 条）；第三方许可清单 ${notices.listedCount} 项；本机放大模型与 ${imageUpscale.runtimeFiles} 个运行库文件；Orca 工作台子包 ${orcaWorkbench.fileCount} 个文件（${orcaWorkbench.totalBytes} 字节）；CodexHost worker (${(codexhost.workerBytes / 1024).toFixed(1)} KiB)`)
+  const panelsNote = panelsDist.enabled ? `；1.0 界面 ${panelsDist.fileCount} 个文件` : ''
+  console.log(`Electron 加固校验通过：${path.basename(executable)}，${fuseCount} 项 fuse、app.asar、无默认应用回落与普通用户 CLI 启动边界均符合要求；随包更新说明 ${releaseNotes.version}（${releaseNotes.count} 条）；第三方许可清单 ${notices.listedCount} 项；本机放大模型与 ${imageUpscale.runtimeFiles} 个运行库文件；Orca 工作台子包 ${orcaWorkbench.fileCount} 个文件（${orcaWorkbench.totalBytes} 字节）；CodexHost worker (${(codexhost.workerBytes / 1024).toFixed(1)} KiB)${panelsNote}`)
 }
 
 if (require.main === module) {

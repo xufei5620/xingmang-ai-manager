@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 拿界面稿的源码和真实界面在同一个浏览器里各画一遍，比像素，也比每段字的位置、字号、粗细和颜色。
 // 用法：
-//   npx vite build -c xingmang/panels/vite.config.ts
+//   npm run panels:preview:build
 //   node xingmang/panels/testing/compare-with-mockup.mjs --mockup <界面稿文件夹> [--out <放图的文件夹>] [画面名的一部分 ...]
 import { chromium } from '@playwright/test'
 import fs from 'node:fs'
@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { PNG } from 'pngjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const dist = path.resolve(here, '../../../dist-panels')
+const dist = path.resolve(here, '../../../dist-panels-preview')
 const viewport = { width: 1440, height: 900 }
 /** 单个颜色通道差到多少才算不同；照片转成 WebP 以后每个点会差一点点，肉眼看不出来。 */
 const channelTolerance = 24

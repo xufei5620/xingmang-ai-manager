@@ -2026,6 +2026,7 @@ test('quality checks cannot publish a release', () => {
 const playwrightElectronSmokes = [
   'e2e/electron-ci-smoke.mjs',
   'e2e/window-close-smoke.mjs',
+  'e2e/ui-tray-switch-smoke.mjs',
   'e2e/realm-account-smoke.mjs',
   'e2e/renderer-v2-native.mjs',
   'e2e/renderer-v2-native-close-race.mjs',

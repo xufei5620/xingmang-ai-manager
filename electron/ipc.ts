@@ -1,4 +1,4 @@
-import { ipcMain, type WebContents } from 'electron'
+import type { WebContents } from 'electron'
 import type { AppSettingsUpdate, AppTheme } from './app-settings'
 import { classifyNetworkFailure } from './network-failure'
 import type { ExternalDeepLink } from './external-deep-links'
@@ -75,6 +75,7 @@ import {
   readsCachedExternalClientsOnly,
   SLOW_POLLING_SUCCESS_MS,
 } from './ipc/handler-log'
+import { createTrustedIpcRegistrar } from './ipc/trusted-handler'
 import { createIpcHandlerContext, type TrustedIpcHandler } from './ipc/handlers/context'
 import { registerSystemHandlers } from './ipc/handlers/system'
 import { registerConfigHandlers } from './ipc/handlers/config'
@@ -392,111 +393,100 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 }
 
 export function registerIpcHandlers(options: IpcRegistrationOptions): () => void {
-  const registeredChannels: string[] = []
   const startupGate = options.accountStartupGate
   const accountSessionReady = options.accountSessionReady ?? Promise.resolve()
   let lastAccelerationStateLogKey: string | null = null
   // 上一次失败了的轮询通道：下一次成功要照记 info，看得出什么时候恢复的。
   const failedPollingChannels = new Set<string>()
-  const registerTrustedHandler = (channel: IpcInvokeChannel, handler: TrustedIpcHandler): void => {
-    registeredChannels.push(channel)
-    const policy = ipcChannelPolicies[channel]
-    ipcMain.handle(channel, (event, ...args) => {
-      const startedAt = Date.now()
-      const observe = (failed: boolean, error?: unknown) => {
-        try {
-          options.observeOperation?.({ channel, args: usageArgumentChannels.has(channel) ? args.slice(0, 1) : [], durationMs: Date.now() - startedAt, failed, ...(failed ? { error } : {}) })
-        } catch {
-          // Counting is best effort; it must never turn a finished operation into a failure.
-        }
+  const observe = (channel: IpcInvokeChannel, args: unknown[], startedAt: number, failed: boolean, error?: unknown) => {
+    try {
+      options.observeOperation?.({ channel, args: usageArgumentChannels.has(channel) ? args.slice(0, 1) : [], durationMs: Date.now() - startedAt, failed, ...(failed ? { error } : {}) })
+    } catch {
+      // Counting is best effort; it must never turn a finished operation into a failure.
+    }
+  }
+  const registrar = createTrustedIpcRegistrar({
+    policies: ipcChannelPolicies,
+    urlPolicy: options.urlPolicy,
+    accountWork: options.accountWork,
+    accountSessionReady,
+    awaitAccountSession: Boolean(options.realmAccounts),
+    isAccountScoped: (policy, channel, args) => policy.account !== 'none' && !readsCachedExternalClientsOnly(channel, args),
+    // scoped-queued 的处理函数一进来就自己拿 accountWork.queue()（#1085、N5），这里不再包一层。
+    shouldWrapAccountWork: (policy) => policy.account !== 'scoped-queued',
+    shouldCheckRevision: (policy) => policy.account !== 'scoped-may-end-session',
+    // Bootstrap requests config and session concurrently. The first
+    // config read must not turn an in-progress restore into a failed boot.
+    // Only the bootstrap config read may stop waiting at the startup
+    // budget; it then runs outside the account work gate (which refuses
+    // work mid-restore) and reports ownership as pending.
+    customInvoke: (channel, event, args, invoke) => {
+      if (channel !== 'config:get' || !startupGate) return { handled: false }
+      const handler = configGetHandler
+      return {
+        handled: true,
+        value: startupGate.released.then(() => (startupGate.pending() ? handler(event, ...args) : accountSessionReady.then(invoke))),
       }
-      const recordSuccess = (result: unknown) => {
-        observe(false)
-        if (policy.log === 'quiet-success' || policy.log === 'silent') return
-        if (channel === 'acceleration:get-state') {
-          const key = accelerationStateLogKey(result)
-          if (key !== null && key === lastAccelerationStateLogKey) return
-          lastAccelerationStateLogKey = key
-        }
-        if (channel === 'acceleration:stop' && isRecord(result) && typeof result.phase === 'string'
-          && ['connecting', 'active', 'stopping', 'error'].includes(result.phase)) {
-          options.runtimeLog.log('warn', 'ipc', channel, '停止加速尚未完成，已保留恢复状态', {
-            durationMs: Date.now() - startedAt, phase: result.phase,
-          })
-          return
-        }
-        const durationMs = Date.now() - startedAt
-        const polling = policy.log === 'polling'
-        const recovered = polling && failedPollingChannels.delete(channel)
-        const routinePoll = polling && !recovered && durationMs < SLOW_POLLING_SUCCESS_MS
-        const loggedArgs = policy.log === 'secret-input' ? [] : args
-        options.runtimeLog.log(
-          routinePoll ? 'debug' : ipcSuccessLevel(channel),
-          'ipc',
-          channel,
-          ipcSuccessMessage(channel, loggedArgs, result),
-          { ...ipcLogDetail(channel, loggedArgs, result, durationMs), ...(recovered ? { recovered: true } : {}) },
-        )
+    },
+    onDenied: (channel) => {
+      options.runtimeLog.log('warn', 'security', 'ipc.denied', '已拒绝非应用页面的 IPC 请求', { channel })
+    },
+    onSuccess: (channel, policy, args, result, startedAt) => {
+      observe(channel, [...args], startedAt, false)
+      if (policy.log === 'quiet-success' || policy.log === 'silent') return
+      if (channel === 'acceleration:get-state') {
+        const key = accelerationStateLogKey(result)
+        if (key !== null && key === lastAccelerationStateLogKey) return
+        lastAccelerationStateLogKey = key
       }
-      const recordFailure = (error: unknown) => {
-        observe(true, error)
-        if (policy.log === 'polling') failedPollingChannels.add(channel)
-        if (policy.log === 'silent') return
-        const reason = error instanceof Error ? error.message : String(error)
-        const label = policy.label ?? channel
-        // 受限网络下最贵的排查成本是「日志里只写了一句请求失败」。归得出原因就
-        // 单列一个字段，客服和诊断导出不用再从错误文本里猜 DNS 还是证书。
-        const networkFailure = classifyNetworkFailure(error)
-        // 同理：加速那条线把失败收成一句话，日志里看不出是临时目录、辅助进程
-        // 还是本机账本。归类由主进程自己给出，单列一个字段便于按原因检索。
-        const accelerationReason = accelerationFailureReason(error)
-        // 账号请求失败时这一次走的线路、服务器回的状态码和请求编号（三线路 7b）：客户说「登不上」，
-        // 客服拿请求编号就能请服务端查到这一次，不用再从前后几行日志里猜。
-        const request = requestDiagnosticsOf(error)
-        options.runtimeLog.log('error', 'ipc', channel, `${label}失败：${reason || '未知错误'}`, {
-          durationMs: Date.now() - startedAt,
-          error,
-          ...(networkFailure ? { networkFailure } : {}),
-          ...(accelerationReason ? { accelerationReason } : {}),
-          ...(request ? { request } : {}),
+      if (channel === 'acceleration:stop' && isRecord(result) && typeof result.phase === 'string'
+        && ['connecting', 'active', 'stopping', 'error'].includes(result.phase)) {
+        options.runtimeLog.log('warn', 'ipc', channel, '停止加速尚未完成，已保留恢复状态', {
+          durationMs: Date.now() - startedAt, phase: result.phase,
         })
+        return
       }
-      const senderUrl = event.senderFrame?.url ?? event.sender.getURL()
-      if (!isTrustedIpcSenderUrl(senderUrl, options.urlPolicy)) {
-        options.runtimeLog.log('warn', 'security', 'ipc.denied', '已拒绝非应用页面的 IPC 请求', { channel })
-        throw new Error('已拒绝来自非应用页面的操作请求')
-      }
-      try {
-        const scoped = policy.account !== 'none' && !readsCachedExternalClientsOnly(channel, args)
-        // scoped-queued 的处理函数一进来就自己拿 accountWork.queue()（#1085、N5），这里不再包一层。
-        const invoke = () => scoped && options.accountWork && policy.account !== 'scoped-queued'
-          ? options.accountWork.run(() => handler(event, ...args), { checkRevision: policy.account !== 'scoped-may-end-session' }) : handler(event, ...args)
-        // Bootstrap requests config and session concurrently. The first
-        // config read must not turn an in-progress restore into a failed boot.
-        // Only the bootstrap config read may stop waiting at the startup
-        // budget; it then runs outside the account work gate (which refuses
-        // work mid-restore) and reports ownership as pending.
-        const result = scoped && options.realmAccounts
-          ? channel === 'config:get' && startupGate
-            ? startupGate.released.then(() => startupGate.pending() ? handler(event, ...args) : accountSessionReady.then(invoke))
-            : accountSessionReady.then(invoke)
-          : invoke()
-        if (isPromiseLike(result)) {
-          return Promise.resolve(result).then((value) => {
-            recordSuccess(value)
-            return value
-          }, (error: unknown) => {
-            recordFailure(error)
-            throw error
-          })
-        }
-        recordSuccess(result)
-        return result
-      } catch (error) {
-        recordFailure(error)
-        throw error
-      }
-    })
+      const durationMs = Date.now() - startedAt
+      const polling = policy.log === 'polling'
+      const recovered = polling && failedPollingChannels.delete(channel)
+      const routinePoll = polling && !recovered && durationMs < SLOW_POLLING_SUCCESS_MS
+      const loggedArgs = policy.log === 'secret-input' ? [] : [...args]
+      options.runtimeLog.log(
+        routinePoll ? 'debug' : ipcSuccessLevel(channel),
+        'ipc',
+        channel,
+        ipcSuccessMessage(channel, loggedArgs, result),
+        { ...ipcLogDetail(channel, loggedArgs, result, durationMs), ...(recovered ? { recovered: true } : {}) },
+      )
+    },
+    onFailure: (channel, policy, args, error, startedAt) => {
+      observe(channel, [...args], startedAt, true, error)
+      if (policy.log === 'polling') failedPollingChannels.add(channel)
+      if (policy.log === 'silent') return
+      const reason = error instanceof Error ? error.message : String(error)
+      const label = policy.label ?? channel
+      // 受限网络下最贵的排查成本是「日志里只写了一句请求失败」。归得出原因就
+      // 单列一个字段，客服和诊断导出不用再从错误文本里猜 DNS 还是证书。
+      const networkFailure = classifyNetworkFailure(error)
+      // 同理：加速那条线把失败收成一句话，日志里看不出是临时目录、辅助进程
+      // 还是本机账本。归类由主进程自己给出，单列一个字段便于按原因检索。
+      const accelerationReason = accelerationFailureReason(error)
+      // 账号请求失败时这一次走的线路、服务器回的状态码和请求编号（三线路 7b）：客户说「登不上」，
+      // 客服拿请求编号就能请服务端查到这一次，不用再从前后几行日志里猜。
+      const request = requestDiagnosticsOf(error)
+      options.runtimeLog.log('error', 'ipc', channel, `${label}失败：${reason || '未知错误'}`, {
+        durationMs: Date.now() - startedAt,
+        error,
+        ...(networkFailure ? { networkFailure } : {}),
+        ...(accelerationReason ? { accelerationReason } : {}),
+        ...(request ? { request } : {}),
+      })
+    },
+  })
+  let configGetHandler: TrustedIpcHandler = () => undefined
+  const registerTrustedHandler = (channel: IpcInvokeChannel, handler: TrustedIpcHandler): void => {
+    if (channel === 'config:get') configGetHandler = handler
+    registrar.registerTrustedHandler(channel, handler)
   }
   const ctx = createIpcHandlerContext({ options, registerTrustedHandler, startupGate, accountSessionReady })
   const unsubscribeUpdates = options.updaterService.subscribe(options.broadcastUpdate)
@@ -542,6 +532,6 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
     options.chatService?.dispose()
     options.imageService?.cancelAll()
     options.videoService?.cancelAll()
-    for (const channel of registeredChannels) ipcMain.removeHandler(channel)
+    registrar.dispose()
   }
 }
