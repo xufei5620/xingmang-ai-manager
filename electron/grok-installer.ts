@@ -29,6 +29,7 @@ import {
   type ApplyWindowsAcl,
 } from './trusted-temp'
 import { NativeCliPublisherMismatchError, verifyOfficialNativeCliFile } from './trusted-native-cli'
+import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
 
 const primaryArtifactRoot = 'https://x.ai/cli'
 const fallbackArtifactRoot = 'https://storage.googleapis.com/grok-build-public-artifacts/cli'
@@ -40,6 +41,7 @@ const idleTimeoutMs = 45_000
 const grokTransactionPrefix = '.grok-transaction-'
 const grokTransactionManifestName = 'transaction.json'
 const grokManagedFileNames = ['grok.exe', 'agent.exe', 'version.json'] as const
+const grokInstallChanged = 'Grok CLI 安装状态已变化，请重新检测。'
 
 export interface GrokDownloadProgress {
   transferred: number
@@ -66,14 +68,32 @@ export interface InstalledGrokBinary {
   installDirectory: string
 }
 
-export interface DownloadLatestGrokOptions {
+interface GrokWorkbenchOptions {
+  signal?: AbortSignal
+  /** 工作台只补装缺失的工具，放入第一个文件以后不能再按「未安装」检查。 */
+  assertWorkbenchAllowed?: () => void | Promise<void>
+  assertWorkbenchCurrent?: () => void
+}
+
+type GrokWorkbenchGuard = ReturnType<typeof createWorkbenchDownloadGuard>
+
+interface GrokInstallTransaction {
+  directory: string
+  privateFiles: Map<string, string>
+  guard?: GrokWorkbenchGuard
+}
+
+function createGrokWorkbenchGuard(options: GrokWorkbenchOptions): GrokWorkbenchGuard | undefined {
+  if (!options.assertWorkbenchAllowed && !options.assertWorkbenchCurrent) return undefined
+  return createWorkbenchDownloadGuard(options.signal, () => options.assertWorkbenchAllowed?.(), options.assertWorkbenchCurrent)
+}
+
+export interface DownloadLatestGrokOptions extends GrokWorkbenchOptions {
   fetchImpl?: GrokVersionFetch
   architecture?: NodeJS.Architecture
   createTemporaryDirectory?: () => Promise<string>
   verifyBinary?: typeof verifyOfficialNativeCliFile
   onProgress?: (progress: GrokDownloadProgress) => void
-  /** 用户点「取消」后中止下载,并且不再换下一条镜像重试。 */
-  signal?: AbortSignal
   /**
    * 名单或「退回」点名的版本;缺省 = xAI 当前 stable。查得到 stable 时不会超过它,见 resolveGrokInstallVersion;
    * 查不到时照点名的版本直接下(resolveGrokNamedVersion)。
@@ -96,7 +116,9 @@ export interface DownloadLatestGrokOptions {
   onStableUnavailable?: (detail: string) => void
 }
 
-export interface InstallDownloadedGrokOptions {
+type RegisterGrokRollback = (rollback: () => Promise<void>) => void
+
+export interface InstallDownloadedGrokOptions extends GrokWorkbenchOptions {
   platform?: NodeJS.Platform
   env?: NodeJS.ProcessEnv
   managedRoot?: string
@@ -109,7 +131,9 @@ export interface InstallDownloadedGrokOptions {
    * Runs once all three files are in place, inside the same transaction: if it
    * throws, the previous grok.exe, agent.exe and version.json are put back.
    */
-  verifyInstalled?: (installed: InstalledGrokBinary) => Promise<void>
+  verifyInstalled?: (installed: InstalledGrokBinary, registerRollback?: RegisterGrokRollback) => Promise<void>
+  /** 工作台最终核对并撤下回滚清单后同步通知，之后只有临时目录清理。 */
+  onCommitted?: () => void
 }
 
 export interface GrokFileOperations {
@@ -119,7 +143,7 @@ export interface GrokFileOperations {
 
 interface GrokTransactionManifest {
   schemaVersion: 1
-  targets: Array<{ fileName: typeof grokManagedFileNames[number]; hadExisting: boolean }>
+  targets: Array<{ fileName: typeof grokManagedFileNames[number]; hadExisting: boolean; freshIdentity?: string }>
 }
 
 export class GrokRollbackError extends Error {
@@ -239,6 +263,7 @@ async function downloadArtifact(
   onProgress: (progress: GrokDownloadProgress) => void,
   cancelSignal?: AbortSignal,
   resumeOptions?: GrokResumeOptions,
+  assertCurrent?: () => void,
 ): Promise<{ size: number; sha256Hex: string }> {
   let total = 0
   let lastPercent = -1
@@ -289,11 +314,13 @@ async function downloadArtifact(
       return declared
     },
     onProgress: (transferred) => {
+      assertCurrent?.()
       deadline.progressed(transferred)
       const percent = Math.min(100, Math.floor((transferred / total) * 100))
       if (percent === lastPercent) return
       lastPercent = percent
       onProgress({ transferred, total, percent })
+      assertCurrent?.()
     },
   }).finally(() => deadline.stop())
   if (download.size !== total) {
@@ -322,7 +349,7 @@ async function downloadFromBucket(
   const bucket = options.bucket
   if (!bucket) return null
   try {
-    const release = await readGrokBucketRelease(architecture, options.version, fetchImpl, options.signal)
+    const release = await readGrokBucketRelease(architecture, options.version, fetchImpl, options.signal, options.assertWorkbenchCurrent)
     const installed = options.installedVersion
     const wantsLatest = !options.version?.trim() || options.version.trim() === 'latest'
     if (wantsLatest && installed && (installed === release.version || isNewerVersion(release.version, installed))) {
@@ -331,7 +358,11 @@ async function downloadFromBucket(
     await downloadDesktopBucketPackage(release, binaryPath, {
       fetch: fetchImpl,
       ...(options.signal ? { signal: options.signal } : {}),
-      onProgress: ({ transferred, total, percent }) => options.onProgress?.({ transferred, total, percent }),
+      onProgress: ({ transferred, total, percent }) => {
+        options.assertWorkbenchCurrent?.()
+        options.onProgress?.({ transferred, total, percent })
+        options.assertWorkbenchCurrent?.()
+      },
     })
     await verifyDownloadedFile(binaryPath, async () => {
       options.signal?.throwIfAborted()
@@ -367,7 +398,7 @@ async function resolveXaiDownloadVersion(
 ): Promise<{ version: string; preferredStableUrl?: string }> {
   let stable: GrokStableVersionResult
   try {
-    stable = await fetchGrokStableVersion({ fetchImpl, signal: options.signal })
+    stable = await fetchGrokStableVersion({ fetchImpl, signal: options.signal, assertCurrent: options.assertWorkbenchCurrent })
   } catch (error) {
     options.signal?.throwIfAborted()
     const named = resolveGrokNamedVersion(options.version)
@@ -400,6 +431,7 @@ async function downloadFromXai(
         options.onProgress ?? (() => undefined),
         options.signal,
         options.resumeOptions,
+        options.assertWorkbenchCurrent,
       )
       await verifyDownloadedFile(binaryPath, async () => {
         options.signal?.throwIfAborted()
@@ -429,25 +461,47 @@ async function downloadFromXai(
 }
 
 export async function downloadLatestGrokBinary(
-  options: DownloadLatestGrokOptions = {},
+  input: DownloadLatestGrokOptions = {},
 ): Promise<DownloadedGrokBinary> {
-  if (process.platform !== 'win32' && options.architecture === undefined) {
+  if (process.platform !== 'win32' && input.architecture === undefined) {
     throw new Error('Grok CLI 一键安装目前仅支持 Windows')
   }
-  options.signal?.throwIfAborted()
-  const fetchImpl = options.fetchImpl ?? fetch
+  const guard = createGrokWorkbenchGuard(input)
+  // A refusal must abort the whole attempt, including the readers, redirects, Range retries
+  // and the bucket signer. A transport error alone would let them try the next source.
+  const options = guard ? { ...input, signal: guard.signal, assertWorkbenchCurrent: guard.assertCurrent } : input
+  const fetchImpl = guard
+    ? guardedWorkbenchFetch(input.fetchImpl ?? fetch, guard.signal, guard.beforeDownload, guard.assertCurrent)
+    : input.fetchImpl ?? fetch
   const architecture = options.architecture ?? process.arch
-  const verifyBinary = options.verifyBinary ?? verifyOfficialNativeCliFile
+  const verifyBinary: typeof verifyOfficialNativeCliFile = async (provider, filePath) => {
+    if (guard) await guard.beforeDownload()
+    guard?.assertCurrent()
+    const verified = await (options.verifyBinary ?? verifyOfficialNativeCliFile)(provider, filePath)
+    guard?.assertCurrent()
+    return verified
+  }
+  if (guard) await guard.beforeDownload()
+  options.signal?.throwIfAborted()
+  guard?.assertCurrent()
   const directory = await (options.createTemporaryDirectory
     ? options.createTemporaryDirectory()
     : createTrustedTemporaryDirectory('grok-binary'))
   const binaryPath = path.join(directory, 'grok-download.exe')
   try {
     // 先从星芒存储桶下;没走通再去 xAI,只有去 xAI 那一路接加速线路。
-    return await downloadFromBucket(options, fetchImpl, architecture, directory, binaryPath, verifyBinary)
-      ?? await (options.withVendorDownloadRoute ?? runDirectly)(
-        () => downloadFromXai(options, fetchImpl, architecture, directory, binaryPath, verifyBinary),
-      )
+    const bucket = await downloadFromBucket(options, fetchImpl, architecture, directory, binaryPath, verifyBinary)
+    guard?.assertCurrent()
+    if (bucket) return bucket
+    // 启动临时加速线路本身可能出网，不能等到问 stable 才复核。
+    if (guard) await guard.beforeDownload()
+    options.signal?.throwIfAborted()
+    guard?.assertCurrent()
+    const binary = await (options.withVendorDownloadRoute ?? runDirectly)(
+      () => downloadFromXai(options, fetchImpl, architecture, directory, binaryPath, verifyBinary),
+    )
+    guard?.assertCurrent()
+    return binary
   } catch (error) {
     await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined)
     throw error
@@ -461,7 +515,71 @@ interface StagedManagedReplacement {
   hadExisting: boolean
   backedUp: boolean
   installed: boolean
+  freshIdentity?: string
   validateInstalled: () => Promise<void>
+}
+
+// A fresh install can lose the race for a name after the manifest has been synced.
+// Neither rollback nor crash recovery may delete the winning writer's file.
+function grokFileIdentity(stats: fs.BigIntStats): string {
+  return [stats.dev, stats.ino, stats.birthtimeNs, stats.size, stats.mtimeNs].join(':')
+}
+
+function assertFreshGrokFile(filePath: string, identity: string | undefined): void {
+  const current = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false })
+  if (!current || grokFileIdentity(current) !== identity) throw new Error(grokInstallChanged)
+  assertPlainSingleLinkFile(filePath)
+}
+
+function recordGrokTransactionFile(transaction: GrokInstallTransaction, filePath: string): void {
+  assertPlainSingleLinkFile(filePath)
+  transaction.privateFiles.set(filePath, grokFileIdentity(fs.lstatSync(filePath, { bigint: true })))
+}
+
+async function removeEmptyGrokTransaction(directory: string): Promise<void> {
+  // A journal-less directory can be left by a workbench rollback or a crash before
+  // staging finished. Even a familiar pending name does not establish ownership.
+  try {
+    await fs.promises.rmdir(directory)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOTEMPTY' && code !== 'EEXIST' && code !== 'ENOENT') throw error
+  }
+}
+
+async function cleanupGrokTransaction(
+  { directory, privateFiles }: GrokInstallTransaction,
+  platform: NodeJS.Platform,
+): Promise<void> {
+  assertPlainDirectory(directory, platform)
+  for (const [filePath, identity] of privateFiles) {
+    const stats = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false })
+    if (!stats || grokFileIdentity(stats) !== identity) continue
+    assertPlainSingleLinkFile(filePath)
+    if (grokFileIdentity(fs.lstatSync(filePath, { bigint: true })) === identity) fs.unlinkSync(filePath)
+  }
+  await removeEmptyGrokTransaction(directory)
+}
+
+function assertNoPendingGrokInstall(directory: string, platform: NodeJS.Platform): void {
+  if (!fs.lstatSync(directory, { throwIfNoEntry: false })) return
+  assertPlainDirectory(directory, platform)
+  // A previous transaction could still be in use. Only a regular installation can recover it.
+  if (fs.readdirSync(directory).some(name => name.startsWith(grokTransactionPrefix))) {
+    throw new Error('检测到未完成的 Grok CLI 安装，请等待安装结束后重新检测。若仍提示，请从首页单独安装 Grok CLI。')
+  }
+}
+
+function removeFreshGrokFile(destination: string, pending: string, identity: string): void {
+  const stats = fs.lstatSync(destination, { bigint: true, throwIfNoEntry: false })
+  if (!stats || grokFileIdentity(stats) !== identity) return
+  if (stats.nlink === 2n) {
+    // A crash between link and unlink can leave precisely our two names.
+    const staged = fs.lstatSync(pending, { bigint: true, throwIfNoEntry: false })
+    if (staged?.isFile() && grokFileIdentity(staged) === identity) fs.unlinkSync(pending)
+  }
+  assertPlainSingleLinkFile(destination)
+  if (grokFileIdentity(fs.lstatSync(destination, { bigint: true })) === identity) fs.unlinkSync(destination)
 }
 
 function transactionFile(
@@ -496,15 +614,22 @@ function parseGrokTransactionManifest(input: string): GrokTransactionManifest {
       typeof target.fileName !== 'string'
       || !grokManagedFileNames.includes(target.fileName as typeof grokManagedFileNames[number])
       || typeof target.hadExisting !== 'boolean'
+      || (target.freshIdentity !== undefined && (
+        target.hadExisting || typeof target.freshIdentity !== 'string' || !/^\d+(?::\d+){4}$/.test(target.freshIdentity)
+      ))
     ) return []
     return [{
       fileName: target.fileName as typeof grokManagedFileNames[number],
       hadExisting: target.hadExisting,
+      ...(typeof target.freshIdentity === 'string' ? { freshIdentity: target.freshIdentity } : {}),
     }]
   })
   if (
-    targets.length !== grokManagedFileNames.length
+    record.targets.length !== grokManagedFileNames.length
+    || targets.length !== grokManagedFileNames.length
     || new Set(targets.map((target) => target.fileName)).size !== grokManagedFileNames.length
+    // Never fall back to removing an unidentified workbench target by name.
+    || (targets.some(target => target.freshIdentity) && !targets.every(target => target.freshIdentity))
   ) {
     throw new Error('Grok CLI 安装事务清单目标无效')
   }
@@ -519,6 +644,7 @@ async function writeGrokTransactionManifest(
   const targets = replacements.map((replacement) => ({
     fileName: path.basename(replacement.destination) as typeof grokManagedFileNames[number],
     hadExisting: replacement.hadExisting,
+    freshIdentity: replacement.freshIdentity,
   }))
   const manifest = parseGrokTransactionManifest(JSON.stringify({ schemaVersion: 1, targets }))
   const handle = await fs.promises.open(manifestPath, 'wx', 0o600)
@@ -538,19 +664,20 @@ export async function recoverInterruptedGrokInstallation(
   if (!fs.existsSync(installDirectory)) return false
   assertPlainDirectory(installDirectory, platform)
   const entries = await fs.promises.readdir(installDirectory, { withFileTypes: true })
-  const recoverable: Array<{ directory: string; manifest: GrokTransactionManifest }> = []
+  const recoverable: Array<GrokInstallTransaction & { manifest: GrokTransactionManifest }> = []
   for (const entry of entries) {
     if (!entry.name.startsWith(grokTransactionPrefix)) continue
     const transactionDirectory = path.join(installDirectory, entry.name)
     assertPlainDirectory(transactionDirectory, platform)
     const manifestPath = path.join(transactionDirectory, grokTransactionManifestName)
-    if (!fs.existsSync(manifestPath)) {
-      await fs.promises.rm(transactionDirectory, { recursive: true, force: true })
+    if (!fs.lstatSync(manifestPath, { throwIfNoEntry: false })) {
+      await removeEmptyGrokTransaction(transactionDirectory)
       continue
     }
-    assertPlainSingleLinkFile(manifestPath)
+    const transaction = { directory: transactionDirectory, privateFiles: new Map<string, string>() }
+    recordGrokTransactionFile(transaction, manifestPath)
     recoverable.push({
-      directory: transactionDirectory,
+      ...transaction,
       manifest: parseGrokTransactionManifest(await readBoundedUtf8File(
         manifestPath,
         16 * 1024,
@@ -564,6 +691,8 @@ export async function recoverInterruptedGrokInstallation(
   const interrupted = recoverable[0]
   if (!interrupted) return false
 
+  const manifestPath = path.join(interrupted.directory, grokTransactionManifestName)
+  assertFreshGrokFile(manifestPath, interrupted.privateFiles.get(manifestPath))
   for (const target of [...interrupted.manifest.targets].reverse()) {
     const destination = path.join(installDirectory, target.fileName)
     const previous = transactionFile(interrupted.directory, 'previous', destination)
@@ -581,12 +710,16 @@ export async function recoverInterruptedGrokInstallation(
         }
         assertPlainSingleLinkFile(destination)
       }
+    } else if (target.freshIdentity) {
+      const pending = transactionFile(interrupted.directory, 'pending', destination)
+      interrupted.privateFiles.set(pending, target.freshIdentity)
+      removeFreshGrokFile(destination, pending, target.freshIdentity)
     } else if (fs.existsSync(destination)) {
       assertPlainSingleLinkFile(destination)
       await fs.promises.rm(destination, { force: false })
     }
   }
-  await fs.promises.rm(interrupted.directory, { recursive: true, force: true })
+  await cleanupGrokTransaction(interrupted, platform)
   return true
 }
 
@@ -616,99 +749,144 @@ async function stageManagedExecutable(
   destination: string,
   expectedHash: string,
   verifyBinary: typeof verifyOfficialNativeCliFile,
-  transactionDirectory: string,
+  transaction: GrokInstallTransaction,
 ): Promise<StagedManagedReplacement> {
-  const pending = transactionFile(transactionDirectory, 'pending', destination)
-  const backup = transactionFile(transactionDirectory, 'previous', destination)
-  try {
-    await fs.promises.copyFile(source, pending, fs.constants.COPYFILE_EXCL)
-    await syncFile(pending)
-    await validateManagedExecutable(pending, expectedHash, verifyBinary)
-    return {
-      destination,
-      pending,
-      backup,
-      hadExisting: false,
-      backedUp: false,
-      installed: false,
-      validateInstalled: () => validateManagedExecutable(destination, expectedHash, verifyBinary),
-    }
-  } catch (error) {
-    await fs.promises.rm(pending, { force: true }).catch(() => undefined)
-    throw error
+  const pending = transactionFile(transaction.directory, 'pending', destination)
+  const backup = transactionFile(transaction.directory, 'previous', destination)
+  await fs.promises.copyFile(source, pending, fs.constants.COPYFILE_EXCL)
+  recordGrokTransactionFile(transaction, pending)
+  transaction.guard?.assertCurrent()
+  await syncFile(pending)
+  transaction.guard?.assertCurrent()
+  await validateManagedExecutable(pending, expectedHash, verifyBinary)
+  return {
+    destination,
+    pending,
+    backup,
+    hadExisting: false,
+    backedUp: false,
+    installed: false,
+    validateInstalled: () => validateManagedExecutable(destination, expectedHash, verifyBinary),
   }
 }
 
 async function stageManagedMetadata(
   destination: string,
   content: string,
-  transactionDirectory: string,
+  transaction: GrokInstallTransaction,
 ): Promise<StagedManagedReplacement> {
-  const pending = transactionFile(transactionDirectory, 'pending', destination)
-  const backup = transactionFile(transactionDirectory, 'previous', destination)
+  const pending = transactionFile(transaction.directory, 'pending', destination)
+  const backup = transactionFile(transaction.directory, 'previous', destination)
+  const handle = await fs.promises.open(pending, 'wx', 0o600)
   try {
-    const handle = await fs.promises.open(pending, 'wx', 0o600)
-    try {
-      await handle.writeFile(content, 'utf8')
-      await handle.sync()
-    } finally {
-      await handle.close()
-    }
-    assertPlainSingleLinkFile(pending)
-    return {
-      destination,
-      pending,
-      backup,
-      hadExisting: false,
-      backedUp: false,
-      installed: false,
-      validateInstalled: async () => {
-        assertPlainSingleLinkFile(destination)
-        if (await fs.promises.readFile(destination, 'utf8') !== content) {
-          throw new Error('Grok CLI 版本元数据安装后校验失败')
-        }
-      },
-    }
-  } catch (error) {
-    await fs.promises.rm(pending, { force: true }).catch(() => undefined)
-    throw error
+    await handle.writeFile(content, 'utf8')
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  recordGrokTransactionFile(transaction, pending)
+  return {
+    destination,
+    pending,
+    backup,
+    hadExisting: false,
+    backedUp: false,
+    installed: false,
+    validateInstalled: async () => {
+      assertPlainSingleLinkFile(destination)
+      if (await fs.promises.readFile(destination, 'utf8') !== content) {
+        throw new Error('Grok CLI 版本元数据安装后校验失败')
+      }
+    },
   }
 }
 
 async function commitManagedReplacements(
   replacements: StagedManagedReplacement[],
-  transactionDirectory: string,
+  transaction: GrokInstallTransaction,
   operations: GrokFileOperations,
-  verifyInstalled: () => Promise<void>,
+  verifyInstalled: (registerRollback?: RegisterGrokRollback) => Promise<void>,
+  onCommitted?: () => void,
 ): Promise<void> {
-  let preserveTransaction = false
+  const { directory: transactionDirectory, guard, privateFiles } = transaction
+  const rollbacks: Array<() => Promise<void>> = []
   try {
     // Validate every existing target before moving any file. The directory ACL
     // is already protected, so all three targets form one application-level
     // transaction from this point onward.
     for (const replacement of replacements) {
       replacement.hadExisting = fs.existsSync(replacement.destination)
+      if (guard) {
+        if (replacement.hadExisting) throw new Error(grokInstallChanged)
+        replacement.freshIdentity = privateFiles.get(replacement.pending)
+      }
+      assertFreshGrokFile(replacement.pending, privateFiles.get(replacement.pending))
       if (replacement.hadExisting) assertPlainSingleLinkFile(replacement.destination)
     }
     await writeGrokTransactionManifest(transactionDirectory, replacements)
+    const manifest = path.join(transactionDirectory, grokTransactionManifestName)
+    recordGrokTransactionFile(transaction, manifest)
+    if (guard) await guard.beforeDownload()
     for (const replacement of replacements) {
       if (!replacement.hadExisting) continue
+      if (fs.lstatSync(replacement.backup, { throwIfNoEntry: false })) throw new Error(grokInstallChanged)
+      const identity = grokFileIdentity(fs.lstatSync(replacement.destination, { bigint: true }))
       await operations.rename(replacement.destination, replacement.backup)
       replacement.backedUp = true
+      privateFiles.set(replacement.backup, identity)
     }
     for (const replacement of replacements) {
-      await operations.rename(replacement.pending, replacement.destination)
-      replacement.installed = true
+      assertFreshGrokFile(replacement.pending, privateFiles.get(replacement.pending))
+      if (guard) {
+        // rename replaces an existing file even if it appeared after the last check.
+        // Publish staged bytes exclusively, removing the temporary name before use.
+        guard.assertCurrent()
+        try {
+          fs.linkSync(replacement.pending, replacement.destination)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(grokInstallChanged)
+          throw new Error('无法安全放入 Grok CLI，请检查安装位置。', { cause: error })
+        }
+        replacement.installed = true
+        fs.unlinkSync(replacement.pending)
+      } else {
+        await operations.rename(replacement.pending, replacement.destination)
+        replacement.installed = true
+      }
+      // After publication even a new link to the same inode at this name is someone else's.
+      privateFiles.delete(replacement.pending)
     }
-    for (const replacement of replacements) await replacement.validateInstalled()
+    for (const replacement of replacements) {
+      guard?.assertCurrent()
+      await replacement.validateInstalled()
+    }
     // 装好的这份认不出来、版本对不上，跟写坏了一样退回原来那三个文件，不留一个跑不起来的新版。
-    await verifyInstalled()
+    guard?.assertCurrent()
+    await verifyInstalled(guard ? rollback => { rollbacks.push(rollback) } : undefined)
+    // A failed cleanup must not make a completed install look interrupted. Nothing may
+    // yield between the last workbench ownership check, retiring the journal and notification.
+    for (const file of replacements) {
+      if (guard) assertFreshGrokFile(file.destination, file.freshIdentity)
+      else assertPlainSingleLinkFile(file.destination)
+    }
+    assertFreshGrokFile(manifest, privateFiles.get(manifest))
+    guard?.assertCurrent()
+    fs.unlinkSync(manifest)
+    privateFiles.delete(manifest)
   } catch (error) {
     const rollbackErrors: string[] = []
+    let terminalRollbackFailed = false
+    for (const rollback of rollbacks.reverse()) {
+      try { await rollback() } catch { terminalRollbackFailed = true }
+    }
     for (const replacement of [...replacements].reverse()) {
       if (replacement.installed && fs.existsSync(replacement.destination)) {
         try {
-          await operations.rm(replacement.destination, { force: true })
+          if (replacement.freshIdentity) {
+            removeFreshGrokFile(replacement.destination, replacement.pending, replacement.freshIdentity)
+          } else {
+            await operations.rm(replacement.destination, { force: true })
+          }
         } catch (rollbackError) {
           rollbackErrors.push(`删除 ${path.basename(replacement.destination)} 失败：${String(rollbackError)}`)
         }
@@ -722,18 +900,16 @@ async function commitManagedReplacements(
       }
     }
     if (rollbackErrors.length > 0) {
-      preserveTransaction = true
+      if (terminalRollbackFailed) rollbackErrors.push('恢复终端入口失败')
       throw new GrokRollbackError(
         `Grok CLI 安装失败且旧版本回滚不完整：${rollbackErrors.join('；')}`,
         { cause: error },
       )
     }
+    if (terminalRollbackFailed) throw new Error('Grok CLI 安装失败，本次添加的终端入口未能恢复。', { cause: error })
     throw error
-  } finally {
-    if (!preserveTransaction) {
-      await fs.promises.rm(transactionDirectory, { recursive: true, force: true }).catch(() => undefined)
-    }
   }
+  if (guard) onCommitted?.()
 }
 
 export async function installDownloadedGrokBinary(
@@ -743,8 +919,13 @@ export async function installDownloadedGrokBinary(
   const platform = options.platform ?? process.platform
   if (platform !== 'win32') throw new Error('Grok CLI 一键安装目前仅支持 Windows')
   if (!parseGrokStableVersion(download.version)) throw new Error('Grok 安装版本号格式无效')
+  const guard = createGrokWorkbenchGuard(options)
+  if (guard) await guard.beforeDownload()
+  options.signal?.throwIfAborted()
+  guard?.assertCurrent()
   assertPlainSingleLinkFile(download.binaryPath)
   const sourceHash = await sha256File(download.binaryPath)
+  guard?.assertCurrent()
   if (sourceHash !== download.sha256Hex) throw new Error('Grok 下载文件在安装前发生变化')
   const verifyBinary = options.verifyBinary ?? verifyOfficialNativeCliFile
   const sourceVerification = await verifyBinary('grok', download.binaryPath)
@@ -755,6 +936,10 @@ export async function installDownloadedGrokBinary(
   const env = options.env ?? process.env
   const installDirectory = options.managedRoot ?? managedNativeProviderRoot('grok', env, platform)
   const protectInstallDirectory = options.protectInstallDirectory ?? true
+  if (guard) {
+    guard.assertCurrent()
+    assertNoPendingGrokInstall(installDirectory, platform)
+  }
   if (protectInstallDirectory) {
     const roots = options.managedRoot
       ? [installDirectory]
@@ -765,6 +950,8 @@ export async function installDownloadedGrokBinary(
           installDirectory,
         ]
     for (const root of roots) {
+      if (guard) await guard.beforeDownload()
+      guard?.assertCurrent()
       await ensureTrustedDirectory(root, {
         platform,
         env,
@@ -773,10 +960,17 @@ export async function installDownloadedGrokBinary(
     }
   } else {
     if (!options.managedRoot) throw new Error('普通用户 Grok 安装必须指定用户级目录')
+    if (guard) await guard.beforeDownload()
+    guard?.assertCurrent()
     await fs.promises.mkdir(installDirectory, { recursive: true, mode: 0o700 })
     assertPlainDirectory(installDirectory, platform)
   }
-  await recoverInterruptedGrokInstallation(installDirectory, platform)
+  if (guard) {
+    guard.assertCurrent()
+    assertNoPendingGrokInstall(installDirectory, platform)
+  } else {
+    await recoverInterruptedGrokInstallation(installDirectory, platform)
+  }
 
   const transactionDirectory = path.join(installDirectory, `${grokTransactionPrefix}${randomUUID()}`)
   await fs.promises.mkdir(transactionDirectory, { recursive: false, mode: 0o700 })
@@ -791,38 +985,46 @@ export async function installDownloadedGrokBinary(
     checked_at: new Date().toISOString(),
   }, null, 2)}\n`
 
+  const transaction: GrokInstallTransaction = { directory: transactionDirectory, privateFiles: new Map(), guard }
   const replacements: StagedManagedReplacement[] = []
   let preserveTransaction = false
   try {
+    guard?.assertCurrent()
     replacements.push(await stageManagedExecutable(
       download.binaryPath,
       agentPath,
       download.sha256Hex,
       verifyBinary,
-      transactionDirectory,
+      transaction,
     ))
+    guard?.assertCurrent()
     replacements.push(await stageManagedExecutable(
       download.binaryPath,
       executablePath,
       download.sha256Hex,
       verifyBinary,
-      transactionDirectory,
+      transaction,
     ))
-    replacements.push(await stageManagedMetadata(metadataPath, content, transactionDirectory))
+    guard?.assertCurrent()
+    replacements.push(await stageManagedMetadata(metadataPath, content, transaction))
+    guard?.assertCurrent()
     await commitManagedReplacements(
       replacements,
-      transactionDirectory,
+      transaction,
       options.fileOperations ?? fs.promises,
-      async () => {
-        await options.verifyInstalled?.({ version: download.version, executablePath, agentPath, installDirectory })
+      async (registerRollback) => {
+        const installed = { version: download.version, executablePath, agentPath, installDirectory }
+        if (registerRollback) await options.verifyInstalled?.(installed, registerRollback)
+        else await options.verifyInstalled?.(installed)
       },
+      options.onCommitted,
     )
   } catch (error) {
     preserveTransaction = error instanceof GrokRollbackError && error.preserveTransaction
     throw error
   } finally {
     if (!preserveTransaction) {
-      await fs.promises.rm(transactionDirectory, { recursive: true, force: true }).catch(() => undefined)
+      await cleanupGrokTransaction(transaction, platform).catch(() => undefined)
     }
   }
 

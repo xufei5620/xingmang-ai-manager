@@ -12,6 +12,8 @@ export interface AgentProgress {
   step: InstallStep
   /** 已经装好，正在换成新版本。 */
   updating?: boolean
+  /** 正在卸载，没有安装那几步。 */
+  uninstalling?: boolean
   /** 已经交给系统安装程序，停不下来了，这时不给取消。 */
   uncancellable?: boolean
 }

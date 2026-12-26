@@ -1,5 +1,6 @@
-import type { ProviderId } from '../../../../electron/ipc-contract'
-import { relayEndpointForUrl, relayEndpointOrigin, relaySiteKnownOrigins } from '../../../../electron/relay-sites'
+import { activeProviderIds } from '../../../../electron/catalog'
+import type { LegacyManualSourceMarker, ProviderId, XingmangApi } from '../../../../electron/ipc-contract'
+import { relayEndpointForUrl, relayEndpointOrigin, relaySiteKnownOrigins, relaySites } from '../../../../electron/relay-sites'
 
 export type SourceMarkerStorage = Pick<
   Storage,
@@ -66,11 +67,38 @@ export function readManualSourceMarker(
 ): boolean {
   const key = manualSourceMarkerKey(relayBaseUrl, provider)
   if (!storage || !key) return false
-  try {
-    return [key, ...formerMarkerKeys(relayBaseUrl, provider)].some((candidate) => storage.getItem(candidate) === manualMarker)
-  } catch {
-    return false
+  return [key, ...formerMarkerKeys(relayBaseUrl, provider)].some((candidate) => {
+    // 某一项读不出来，也不能漏掉客户在旧直连地址下留下的明确选择。
+    try { return storage.getItem(candidate) === manualMarker } catch { return false }
+  })
+}
+
+// 0.2.28 及以前只留在界面里的手填选择。只按固定键名取值，不遍历本机存储，也不把地址、原值交给主进程。
+// 保留旧标记供旧版回滚、迁移失败重试；没读到绝不代表客户选了自动配置。
+export function collectLegacyManualSourceMarkers(
+  storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
+  siteId?: string,
+): LegacyManualSourceMarker[] {
+  const markers: LegacyManualSourceMarker[] = []
+  if (!storage) return markers
+  for (const site of relaySites) {
+    if (siteId !== undefined && site.id !== siteId) continue
+    for (const provider of activeProviderIds) {
+      if (readManualSourceMarker(storage, site.providerBaseUrls[provider], provider)) {
+        markers.push({ siteId: site.id, provider })
+      }
+    }
   }
+  return markers
+}
+
+export function readConfigWithLegacyManualMarkers(
+  api: Pick<XingmangApi, 'getConfig'>,
+  storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
+  siteId?: string,
+) {
+  const markers = collectLegacyManualSourceMarkers(storage, siteId)
+  return markers.length ? api.getConfig(markers) : api.getConfig()
 }
 
 export function writeManualSourceMarker(

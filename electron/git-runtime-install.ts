@@ -8,7 +8,7 @@ import {
   type CommandResult,
   type RunCommandOptions,
 } from './command-runner'
-import type { NodeRuntimeNetworkRegion, NodeRuntimeProcessPlan } from './node-runtime'
+import { verifyWorkbenchRuntimeInstaller, type NodeRuntimeNetworkRegion, type NodeRuntimeProcessPlan } from './node-runtime'
 import { createTrustedTemporaryDirectory } from './trusted-temp'
 import { createDownloadDeadline, downloadWithResume } from './download-retry'
 import { fetchWithRedirectAllowlist } from './redirect-allowlist-fetch'
@@ -93,6 +93,11 @@ export interface InstallGitRuntimeOptions {
   /** 决定当前用户程序目录的环境变量；缺省 process.env，测试用它模拟 Windows。 */
   environment?: NodeJS.ProcessEnv
   dependencies?: Partial<GitRuntimeInstallerDependencies>
+  /** 工作台只获准补装缺失的 Git。换源、重定向和断点续传也要重新确认权限。 */
+  beforeDownload?: () => Promise<void>
+  /** 核完安装包后复查权限和安装状态，执行前还要同步确认窗口和账号仍有效。 */
+  beforeNewInstall?: () => Promise<void>
+  assertCurrent?: () => void
   /**
    * 安装程序退出 0 之后回查一遍 Git 是否真能找到。返回 null 表示没找到；缺省时不回查，
    * 按安装程序的退出码算数（只给测试和旧调用方用）。
@@ -111,6 +116,10 @@ const installerTimeoutMs = 15 * 60_000
 const minimumInstallerBytes = 20 * 1024 * 1024
 const maximumInstallerBytes = 200 * 1024 * 1024
 const maximumRedirects = 5
+
+// The caller's refusal is final. It must not become a network retry, a mirror
+// fallback, or part of a download error sent to the renderer.
+class GitInstallStopped extends Error {}
 
 function report(options: InstallGitRuntimeOptions, progress: GitRuntimeInstallProgress): void {
   options.onProgress?.(progress)
@@ -223,6 +232,19 @@ async function downloadInstaller(
   // 深查 D-1：以前从开始就掐着 10 分钟，慢网续多少次都白搭。改成和 Node.js 一样 3 分钟没进展才停、
   // 30 分钟兜底；到点的那句还是「下载超时」，会拼进「Git 没装上。…」给客户看。
   const deadline = createDownloadDeadline('下载超时', (reason) => controller.abort(reason))
+  const beforeDownload = options.beforeDownload
+  const fetch: typeof globalThis.fetch = beforeDownload ? async (input, init) => {
+    try {
+      await beforeDownload()
+      options.assertCurrent?.()
+    } catch (cause) {
+      const stopped = new GitInstallStopped('无法继续下载 Git', { cause })
+      controller.abort(stopped)
+      throw stopped
+    }
+    init?.signal?.throwIfAborted()
+    return dependencies.fetch(input, init)
+  } : dependencies.fetch
   const percentOf = (size: number, total: number | null) => total ? Math.min(99, (size / total) * 100) : null
   try {
     throwIfAborted(options.signal)
@@ -236,7 +258,7 @@ async function downloadInstaller(
         method: 'GET',
         signal,
         headers: { Accept: 'application/octet-stream', ...headers },
-      }, dependencies.fetch),
+      }, fetch),
       acceptResponse: (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         if (!response.body) throw new Error('服务器没有返回安装包内容')
@@ -369,11 +391,24 @@ async function installFromSource(
   if (download.sha256 !== expectedSha256) throw new Error('安装包与官方发布版本不一致')
   const trustedOnly = options.temporaryDirectoryMode !== 'same-user'
   const plan = buildGitRuntimeInstallPlan(installerPath, trustedOnly, options.environment ?? process.env)
-  const stat = await fs.promises.stat(installerPath)
-  if (!stat.isFile() || stat.size !== download.size || await hashFileSha256(installerPath) !== expectedSha256) {
-    throw new Error('安装包在校验后被修改')
+  let assertUnchanged: (() => void) | undefined
+  if (options.beforeNewInstall) {
+    assertUnchanged = await verifyWorkbenchRuntimeInstaller(installerPath, download, 'Git 安装包')
+  } else {
+    const stat = await fs.promises.stat(installerPath)
+    if (!stat.isFile() || stat.size !== download.size || await hashFileSha256(installerPath) !== expectedSha256) {
+      throw new Error('安装包在校验后被修改')
+    }
   }
   report(options, { phase: 'installing', source: source.id, message: '正在安装 Git', percent: null })
+  try {
+    if (options.beforeNewInstall) await options.beforeNewInstall()
+    assertUnchanged?.()
+    options.assertCurrent?.()
+  } catch (cause) {
+    throw new GitInstallStopped('无法继续安装 Git', { cause })
+  }
+  throwIfAborted(options.signal)
   await dependencies.runProcess(plan, options.signal)
 }
 
@@ -447,6 +482,7 @@ export async function installGitRuntimeWith(
       try {
         await installFromSource(source, architecture, temporaryDirectory, options, dependencies)
       } catch (error) {
+        if (error instanceof GitInstallStopped) throw error.cause
         if (options.signal?.aborted) throw error
         failures.push(`${source.label}：${errorText(error)}`)
         report(options, {

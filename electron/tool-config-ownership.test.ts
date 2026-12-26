@@ -15,6 +15,7 @@ import {
 } from './config-files'
 import { createSystemService, permitsShadowedCodexRepair, planRestoredConfigOwnership, restoredAccountSide, sameNativeConfigSnapshot } from './system-service'
 import { managedKeyDigest } from './managed-cli-key-store'
+import { relayProviderBaseUrls } from './relay-sites'
 import type { RunningToolsReport } from './running-tools'
 import { ToolConfigOwnershipStore } from './tool-config-ownership'
 import { XINGMANG_AI_CODEX_SKILL_STATE_FILE, resolveXingmangAiCodexSkillPath } from './xingmang-ai-skill'
@@ -718,6 +719,38 @@ describe('filling template defaults into older account configs at startup', () =
     await f.makeService().saveConfig(f.payload, false, undefined, { source: 'account', automatic: false })
     expect(JSON.parse(fs.readFileSync(f.ownerFile(), 'utf8')).templateRevision).toBe(relayTemplateRevision)
     expect(f.ownership.templateRevision('codex', f.current())).toBe(relayTemplateRevision)
+  })
+
+  it('preserves the protected manual version when startup only advances the account template revision', async () => {
+    const f = fixture()
+    const owner = JSON.stringify(['solov', 36])
+    saveProviderConfig('codex', f.payload.apiKey, f.payload.model, 'reset', f.roots, {}, relayProviderBaseUrls('solov', 'primary'))
+    const original = f.current()
+    await f.ownership.write('codex', original, 'account', owner, relayTemplateRevision - 1)
+    const edited = { ...original, actualBaseUrl: relayProviderBaseUrls('solov', 'direct').codex }
+    await f.ownership.rememberLegacyManualIfMissing('codex', edited, owner, () => edited)
+    const record = JSON.parse(fs.readFileSync(f.ownerFile(), 'utf8'))
+    expect(f.ownership.read('codex', edited, owner)).toBe('manual')
+
+    await f.makeService().fillToolTemplateDefaults!(() => undefined)
+
+    expect(JSON.parse(fs.readFileSync(f.ownerFile(), 'utf8'))).toEqual({ ...record, templateRevision: relayTemplateRevision })
+    expect(f.ownership.read('codex', edited, owner)).toBe('manual')
+    expect(f.ownership.read('codex', f.current(), owner)).toBe('account')
+  })
+
+  it('never grants ownership when the config or the owner changed during a template upgrade', async () => {
+    const f = fixture()
+    const owner = JSON.stringify(['solov', 36])
+    saveProviderConfig('codex', f.payload.apiKey, f.payload.model, 'reset', f.roots, {}, providerBaseUrls)
+    const original = f.current()
+    await f.ownership.write('codex', original, 'account', owner, 9)
+    const before = fs.readFileSync(f.ownerFile(), 'utf8')
+    const changed = { ...original, apiKey: 'fixture-replaced' }
+    await expect(f.ownership.updateTemplateRevision('codex', changed, owner, 10)).rejects.toThrow('来源')
+    await expect(f.ownership.updateTemplateRevision('codex', original, 'another-owner', 10)).rejects.toThrow('来源')
+    expect(fs.readFileSync(f.ownerFile(), 'utf8')).toBe(before)
+    expect(f.ownership.read('codex', changed, owner)).toBe('changed')
   })
 
   it('fills an older current-account config once, after a backup, and keeps it owned by the account', async () => {

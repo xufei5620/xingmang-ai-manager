@@ -17,6 +17,7 @@ import type { ToolModelCheck, ToolTemplateFillResult } from '../../ipc-contract'
 import { isMaskedApiKey, maskedApiKeyMessage, normalizePastedApiKey, pastedApiKeyFormatMessage } from '../../pasted-api-key'
 import { parseConfigSaveRequest, parseRunningToolsProviders } from '../parsers/tools'
 import { deepSeekKeyMessages } from '../../deepseek-platform'
+import { parseLegacyManualSourceMarkers } from '../../tool-route-source-marker'
 import type { IpcHandlerContext } from './context'
 
 export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
@@ -25,7 +26,8 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     logManagedCliFailures, automaticProvisioning, currentBackupAccountId, readBackupAccountContext,
     backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
   } = ctx
-  registerTrustedHandler('config:get', () => {
+  registerTrustedHandler('config:get', (_event, input: unknown) => {
+    const manualMarkers = parseLegacyManualSourceMarkers(input)
     // 账号还在恢复：此时读到的会话是未登录，来源判定没有账号可比，一律只会是
     // unknown。标出来让界面知道这是「待定」而不是「来源不明」，恢复完再补读。
     // 恢复联不上、登录留着等重试的那段时间同理。
@@ -34,23 +36,34 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     }
     const session = accountService.getSessionState()
     const userId = session.account?.userId
-    if (options.previewOnboarding || !session.authenticated || !userId || !options.managedCliKeys) {
+    const { managedCliKeys } = options
+    if (options.previewOnboarding || !session.authenticated || !userId || (!managedCliKeys && !manualMarkers.length)) {
       return service.getConfig(options.previewOnboarding)
     }
     const activeSite = () => accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
     const siteId = activeSite()
     const revision = accountService.getSessionRevision?.()
-    return (async () => {
-      // Read only the current realm's existing cache. A display scan must not
-      // create keys, call a model, or establish automatic overwrite consent.
-      let keys: Awaited<ReturnType<ManagedCliKeyStoreLike['read']>> = []
-      try { keys = await options.managedCliKeys!.read(userId) } catch { /* Unknown ownership stays protected. */ }
-      // 开机后第一次读到本账号的配置时，先把指向旧位置的提醒设置改好再报（修不好首页照旧给「立即修复」）。
-      // 放在下面的会话复核之前：改的时候换了账号，这次读取照样作废。
-      await service.autoRepairStaleCliHooks?.().catch(() => [])
+    const assertCurrent = () => {
       const current = accountService.getSessionState()
       if (!current.authenticated || current.account?.userId !== userId || activeSite() !== siteId
         || accountService.getSessionRevision?.() !== revision) throw new Error('账号会话已变更，请重新检测工具配置')
+    }
+    return (async () => {
+      // 旧版手填选择与账号密钥缓存无关。先补齐来源，写不成仍按原记录读，未知的一律保留。
+      if (manualMarkers.length) {
+        await service.migrateLegacyManualSourceMarkers?.(manualMarkers).catch(() => undefined)
+        assertCurrent()
+      }
+      if (!managedCliKeys) return service.getConfig(options.previewOnboarding)
+      // Read only the current realm's existing cache. A display scan must not
+      // create keys, call a model, or establish automatic overwrite consent.
+      let keys: Awaited<ReturnType<ManagedCliKeyStoreLike['read']>> = []
+      try { keys = await managedCliKeys.read(userId) } catch { /* Unknown ownership stays protected. */ }
+      assertCurrent()
+      // 开机后第一次读到本账号的配置时，先把指向旧位置的提醒设置改好再报（修不好首页照旧给「立即修复」）。
+      // 修复前后都复核，避免旧账号的缓存读取触发新账号的操作。
+      await service.autoRepairStaleCliHooks?.().catch(() => [])
+      assertCurrent()
       return service.getConfig(options.previewOnboarding, keys)
     })()
   })
@@ -292,9 +305,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
   registerTrustedHandler('config:fill-template-defaults', async (_event, retry: unknown): Promise<ToolTemplateFillResult> => {
     if (retry !== undefined && typeof retry !== 'boolean') throw new Error('补设置参数格式错误')
     if (!service.fillToolTemplateDefaults) return { filled: [] }
-    // 开机对账（xm 三线路 C9）：账号恢复以后，星芒账号工具配置还停在别的线路上的（上次没迁成、
-    // 0.2.17 留下的），先定点改到当前线路，再补模板缺省项。补做那几回不用再对：失败有自己的重试。
-    if (retry !== true) await service.followToolRoutes?.({ reason: 'startup' }).catch(() => undefined)
+    // 恢复后由主进程安排跟线。补模板和重试都不再触发另一轮换线。
     const context = await readBackupAccountContext()
     return service.fillToolTemplateDefaults((provider) => { options.backupStore.create(provider, 'pre-save', undefined, context) }, retry === true)
   })
@@ -303,13 +314,21 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     backup: async (provider) => {
       options.backupStore.create(provider, 'pre-save', undefined, await readBackupAccountContext())
     },
-    ownedKeyIds: async () => {
-      const account = accountService.getSessionState().account
-      if (!account || !options.managedCliKeys) return new Set<number>()
-      try {
-        return new Set((await options.managedCliKeys.read(account.userId)).map((entry) => entry.id))
-      } catch {
-        return new Set<number>()
+    skillAccount: () => {
+      const state = accountService.getSessionState()
+      const keyStore = options.managedCliKeys
+      if (options.previewOnboarding || !state.authenticated || !state.account || !keyStore) return null
+      const userId = state.account.userId
+      const activeSite = () => accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+      const siteId = activeSite()
+      const revision = accountService.getSessionRevision?.()
+      return {
+        siteId, userId, keyStore, assertKeyNotRevoked: ctx.assertKeyNotRevoked,
+        current: () => {
+          const session = accountService.getSessionState()
+          return session.authenticated && session.account?.userId === userId && siteId === activeSite()
+            && accountService.getSessionRevision?.() === revision && !options.realmAccounts?.stalledAccount()
+        },
       }
     },
     // 同 config:get 的 configurationAccountMatched：只读当前账号已有的缓存，不签新 Key。
