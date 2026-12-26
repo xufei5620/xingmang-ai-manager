@@ -50,6 +50,11 @@ function describesMicrophone(platform: NodeJS.Platform): boolean {
   }
 }
 
+/** Windows 上收到任务栏的窗口也算 visible，要连着最小化一起看。 */
+export function isMainWindowVisible(window: BrowserWindow | null): boolean {
+  return window !== null && !window.isDestroyed() && window.isVisible() && !window.isMinimized()
+}
+
 export function watchMainWindow(window: BrowserWindow | null, listener: (change: SpeechOwnerChange) => void): () => void {
   if (!window || window.isDestroyed()) {
     listener('gone')
@@ -118,6 +123,7 @@ export function createSpeechService(options: SpeechServiceOptions): SpeechServic
       askSystem: () => systemPreferences.askForMediaAccess('microphone'),
       openAddress: (address) => shell.openExternal(address),
     }),
+    isOwnerVisible: () => isMainWindowVisible(options.mainWindow()),
     createAudioChannel() {
       const { port1, port2 } = new MessageChannelMain()
       return { recorder: port1, recognizer: port2 }
