@@ -1,0 +1,262 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { ChatConversationDetail, ChatErrorCode, ChatPlanDecision } from '../../../core/chat-contract'
+import { Button, IconButton, MenuRow } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { Popover, PopoverCard } from '../../ui/Popover'
+import { ApprovalCard, PlanCard } from './ApprovalCard'
+import { AssistantRow, UserBubble, type BubbleAttachment } from './Bubbles'
+import { ConversationComposer, type ConversationComposerMenu, type ConversationComposerProps } from './ConversationComposer'
+import { ConversationFrame, type ConversationHeader } from './ConversationFrame'
+import { ClockContext } from './elapsed'
+import type { FileDiff } from './FileChanges'
+import { findLast } from './find-last'
+import { writeLateAnswer, type QuestionResponse } from './question-draft'
+import type { QuestionLogEntry } from './question-log'
+import { QuestionCard } from './QuestionCard'
+import type { NoticeActionId } from './stop-notice'
+import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './Transcript'
+import { groupTurns } from './transcript'
+import { useTranscriptScroll } from './use-transcript-scroll'
+
+export type ConversationState =
+  | { status: 'loading' }
+  | { status: 'failed' }
+  | { status: 'ready'; detail: ChatConversationDetail }
+
+/** 点了发送、工具还没有接下来的那一句。接下来以后就在对话里了，这一份要清掉。 */
+export interface OutgoingMessage {
+  text: string
+  attachments: ReadonlyArray<BubbleAttachment>
+  status:
+    | { kind: 'sending' }
+    | { kind: 'unsent' }
+    /** 星芒没让它发出去，例如还没安装、余额不足。 */
+    | { kind: 'blocked'; code: ChatErrorCode; customerMessage?: string }
+}
+
+export interface ConversationPageActions extends Omit<TranscriptActions, 'onNoticeAction' | 'onOpenFolder' | 'onReopenQuestion'> {
+  /** “更换模型”由页面自己打开模型菜单，不会传出来。 */
+  onNoticeAction(action: Exclude<NoticeActionId, 'change-model'>, turnId: string | undefined): void
+  onResend(): void
+  onReload(): void
+  onLoadEarlier(): void
+  onApproval(requestId: string, decision: 'allow-once' | 'deny'): void
+  onPlanDecision(requestId: string, decision: ChatPlanDecision): void
+  onQuestion(requestId: string, response: QuestionResponse): void
+  /** 跳过、过期以后补答的，当一句新的话发出去。工具收下以后把那条提问记成已经补过。 */
+  onLateAnswer(text: string, requestId: string): void
+  /** 没给的不显示，不留着点了没反应。 */
+  onOpenFolder?(): void
+  onNewConversation?(): void
+  onOpenNativeApp?(): void
+  onContinueInTerminal?(): void
+}
+
+export interface ConversationPageProps extends StopProgress {
+  /** 不给就只有内容和输入框，放进别的页面的一格里用。 */
+  header?: ConversationHeader
+  state: ConversationState
+  composer: Omit<ConversationComposerProps, 'running' | 'stopping' | 'textareaRef' | 'menu' | 'onMenuChange' | 'usageExcludesSubagents'>
+  outgoing?: OutgoingMessage
+  earlier: 'idle' | 'loading' | 'failed'
+  compacting?: boolean
+  /** 正在交上去的那一条批准。这时再点不算。 */
+  answeringRequestId?: string
+  /** 问过客户什么、怎么答的，见 question-log.ts。 */
+  questionLog?: ReadonlyArray<QuestionLogEntry>
+  diffs: Readonly<Record<string, FileDiff>>
+  isSystemOpenable(relativePath: string): boolean
+  actions: ConversationPageActions
+  /** 只有截图比对时才给，平时用电脑的时间。 */
+  now?(): number
+}
+
+function MoreMenu({ providerName, actions }: { providerName: string; actions: ConversationPageActions }) {
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  const { onOpenNativeApp, onContinueInTerminal, onOpenFolder } = actions
+  if (!onOpenNativeApp && !onContinueInTerminal && !onOpenFolder) return null
+  function choose(action: () => void) {
+    setOpen(false)
+    action()
+  }
+  return (
+    <>
+      <IconButton ref={anchor} icon="ellipsis" iconSize={19} label="更多" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} />
+      {open && (
+        <Popover compact anchor={anchor} boundary={anchor} width={250} label="更多" onClose={() => setOpen(false)}>
+          <PopoverCard>
+            {onOpenNativeApp && <MenuRow icon="external-link" label={`在 ${providerName} 中打开`} onSelect={() => choose(onOpenNativeApp)} />}
+            {onContinueInTerminal && <MenuRow icon="terminal" label="在命令行中继续" onSelect={() => choose(onContinueInTerminal)} />}
+            {onOpenFolder && <MenuRow icon="folder-open" label="打开文件夹" onSelect={() => choose(onOpenFolder)} />}
+          </PopoverCard>
+        </Popover>
+      )}
+    </>
+  )
+}
+
+function Skeleton() {
+  return <div className="conversation-skeleton" role="status" aria-label="正在读取对话"><i className="bubble" /><i /><i /><i /><i className="bubble second" /><i /><i /></div>
+}
+
+function ReadFailed({ onReload }: { onReload(): void }) {
+  return (
+    <div className="conversation-unreadable" role="alert">
+      <Icon name="message-circle-x" size={30} /><b>对话内容读取失败</b>
+      <Button variant="primary" onClick={onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>
+    </div>
+  )
+}
+
+function Outgoing({ message, providerName, providerLogo, modelName, onResend, onNoticeAction, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction'] } & StopProgress) {
+  const { status, text, attachments } = message
+  return (
+    <div className="conversation-turn">
+      <UserBubble text={text} attachments={attachments} note={status.kind === 'unsent' && <div className="conversation-unsent" role="status"><Icon name="circle-alert" size={15} />未发送<Button variant="quiet" onClick={onResend}>重新发送</Button></div>} />
+      {status.kind !== 'unsent' && (
+        <AssistantRow logo={providerLogo}>
+          {status.kind === 'sending'
+            ? <Shimmer>正在启动 {providerName}</Shimmer>
+            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+        </AssistantRow>
+      )}
+    </div>
+  )
+}
+
+/** 动作每次都是新的函数时，几十轮对话会跟着全部重画。这里给一份从头到尾不变的，点的时候再去取最新的。 */
+function useStableActions(actions: ConversationPageActions, openModelMenu: () => void, onReopenQuestion: (requestId: string) => void): TranscriptActions {
+  const latest = useRef({ actions, openModelMenu })
+  useEffect(() => {
+    latest.current = { actions, openModelMenu }
+  })
+  const canOpenFolder = actions.onOpenFolder !== undefined
+  return useMemo(() => ({
+    onOpenLink: (url) => latest.current.actions.onOpenLink(url),
+    onCopy: (text, kind) => latest.current.actions.onCopy(text, kind),
+    onRequestDiff: (changeId) => latest.current.actions.onRequestDiff(changeId),
+    onOpenFile: (changeId) => latest.current.actions.onOpenFile(changeId),
+    onRevealFile: (changeId) => latest.current.actions.onRevealFile(changeId),
+    onReopenQuestion,
+    onOpenFolder: canOpenFolder ? () => latest.current.actions.onOpenFolder?.() : undefined,
+    onNoticeAction: (action, turnId) => action === 'change-model' ? latest.current.openModelMenu() : latest.current.actions.onNoticeAction(action, turnId),
+  }), [canOpenFolder, onReopenQuestion])
+}
+
+const waitingKinds = { permission: 'approval', plan: 'plan', question: 'question' } as const
+
+function groupQuestions(log: ReadonlyArray<QuestionLogEntry> = []): ReadonlyMap<string, ReadonlyArray<QuestionLogEntry>> {
+  const groups = new Map<string, QuestionLogEntry[]>()
+  for (const entry of log) groups.set(entry.turnId, [...groups.get(entry.turnId) ?? [], entry])
+  return groups
+}
+
+export function ConversationPage(props: ConversationPageProps) {
+  const { state, composer, outgoing, actions, earlier, rechargedBalanceLabel, installPercent } = props
+  const [menu, setMenu] = useState<ConversationComposerMenu | null>(null)
+  const [reopenedId, setReopenedId] = useState<string>()
+  const view = useRef<HTMLDivElement>(null)
+  const textarea = useRef<HTMLTextAreaElement>(null)
+  const detail = state.status === 'ready' ? state.detail : undefined
+  const turns = useMemo(() => groupTurns(detail?.messages ?? []), [detail?.messages])
+  const { provider } = composer
+  const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
+  const identity = { providerName: provider.name, providerLogo: provider.logo, modelName }
+  const request = detail?.pendingRequest ?? undefined
+  const stopping = detail?.runState === 'stopping'
+  const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
+  // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。
+  const reopened = running || request ? undefined : props.questionLog?.find(({ requestId, settled }) => requestId === reopenedId && !settled)
+  const questionsByTurn = useMemo(() => groupQuestions(props.questionLog), [props.questionLog])
+  const usage = detail?.contextUsage
+  const { lastStopReason, lastStopHasProgress } = detail ?? {}
+  const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress }), [lastStopReason, lastStopHasProgress])
+  const stable = useStableActions(actions, () => setMenu('model'), setReopenedId)
+  const hasEarlier = Boolean(detail?.historyPagination?.hasEarlier)
+  const sentCount = (findLast(detail?.messages ?? [], ({ role }) => role === 'user')?.messageId ?? '') + (outgoing ? `:${outgoing.text}` : '')
+  const { away, jumpToLatest } = useTranscriptScroll({
+    view,
+    firstTurnId: turns[0]?.turnId,
+    sentKey: `${detail?.conversationId ?? ''}:${sentCount}`,
+    onNearTop: hasEarlier && earlier === 'idle' ? actions.onLoadEarlier : undefined,
+  })
+
+  // 批准完、计划要接着改时，光标回到输入框；客户已经点到别处去了就不抢。
+  const promptId = request?.requestId ?? reopened?.requestId
+  const previousPromptId = useRef(promptId)
+  useEffect(() => {
+    if (previousPromptId.current !== undefined && promptId === undefined && (document.activeElement === null || document.activeElement === document.body)) textarea.current?.focus({ preventScroll: true })
+    previousPromptId.current = promptId
+  }, [promptId])
+
+  const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
+  const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
+
+  function drawFooter(): ReactNode {
+    if (!detail) return undefined
+    if (request?.kind === 'permission') return <ApprovalCard key={request.requestId} approval={request.approval} {...identity} busy={busy} onOpenFolder={actions.onOpenFolder} onStop={composer.onStop} onDeny={() => actions.onApproval(request.requestId, 'deny')} onAllow={() => actions.onApproval(request.requestId, 'allow-once')} />
+    if (request?.kind === 'plan') return <PlanCard key={request.requestId} folder={folder} busy={busy} onStop={composer.onStop} onRefine={() => actions.onPlanDecision(request.requestId, 'continue-refining')} onExecute={() => actions.onPlanDecision(request.requestId, 'start-execution')} />
+    if (request?.kind === 'question') return <QuestionCard key={request.requestId} questions={request.questions} providerName={provider.name} resumes={request.replyAsMessage} busy={busy} onStop={composer.onStop} onSubmit={(response) => actions.onQuestion(request.requestId, response)} />
+    if (reopened) {
+      const { requestId, questions } = reopened
+      return (
+        <QuestionCard
+          key={`late:${requestId}`}
+          mode="late"
+          questions={questions}
+          providerName={provider.name}
+          onStop={composer.onStop}
+          onCancel={() => setReopenedId(undefined)}
+          onSubmit={(response) => {
+            setReopenedId(undefined)
+            actions.onLateAnswer(writeLateAnswer(questions, response), requestId)
+          }}
+        />
+      )
+    }
+    return <ConversationComposer {...composer} running={running} stopping={stopping} textareaRef={textarea} menu={menu} onMenuChange={setMenu} usageExcludesSubagents={usage?.status === 'known' && Boolean(usage.excludesSubagents)} />
+  }
+
+  return (
+    <ClockContext value={props.now ?? Date.now}>
+      <ConversationFrame
+        header={props.header}
+        viewRef={view}
+        actions={<>{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
+        footer={drawFooter()}
+        floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}
+      >
+        {state.status === 'loading' && <Skeleton />}
+        {state.status === 'failed' && <ReadFailed onReload={actions.onReload} />}
+        {detail && earlier === 'loading' && <div className="conversation-earlier" role="status"><Icon name="loader-circle" size={16} className="conversation-spin" />正在读取较早的内容</div>}
+        {detail && earlier === 'failed' && <div className="conversation-earlier" role="status">较早的内容读取失败<Button variant="quiet" onClick={actions.onLoadEarlier}>重新读取</Button></div>}
+        {detail && turns.map(({ turnId, messages }, index) => {
+          const latest = index === turns.length - 1 && !outgoing
+          return (
+            <TurnView
+              key={turnId}
+              turnId={turnId}
+              messages={messages}
+              {...identity}
+              active={detail.activeTurnId === turnId && (running || request !== undefined)}
+              latest={latest}
+              lastStop={latest ? lastStop : undefined}
+              waiting={request?.turnId !== turnId ? undefined : waitingKinds[request.kind]}
+              planMarkdown={request?.kind === 'plan' && request.turnId === turnId ? request.planMarkdown : undefined}
+              questions={questionsByTurn.get(turnId)}
+              reopenedQuestionId={reopened?.turnId === turnId ? reopened.requestId : undefined}
+              rechargedBalanceLabel={latest ? rechargedBalanceLabel : undefined}
+              installPercent={latest ? installPercent : undefined}
+              diffs={props.diffs}
+              isSystemOpenable={props.isSystemOpenable}
+              actions={stable}
+            />
+          )
+        })}
+        {detail && props.compacting && <div className="conversation-earlier"><Shimmer>正在压缩上下文</Shimmer></div>}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+      </ConversationFrame>
+    </ClockContext>
+  )
+}

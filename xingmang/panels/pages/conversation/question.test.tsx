@@ -1,0 +1,153 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import fc from 'fast-check'
+import { describe, expect, it, vi } from 'vitest'
+import type { ChatConversationDetail, ChatMessageRecord, ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
+import { askQuestions, questionScenarios } from '../../fixtures/questions'
+import { buildConversationFixture } from '../../fixtures/conversation'
+import { buildRecordEntries, buildQuestionResponse, canAnswerLater, chooseOption, findNextQuestion, skipQuestion, writeLateAnswer, writeText, type QuestionAnswers } from './question-draft'
+import { logQuestionEvent, logQuestionResponse, settleQuestion } from './question-log'
+import { QuestionCard } from './QuestionCard'
+import { QuestionRecord } from './QuestionRecord'
+import { buildTurn, splitAtRecords } from './transcript'
+
+const single: ChatQuestionItem = { id: 'format', header: '格式', question: '使用哪种格式？', multiSelect: false, allowFreeText: true, options: [{ label: 'Word', recommended: true }, { label: 'PDF' }] }
+const multiple: ChatQuestionItem = { id: 'content', header: '内容', question: '包含哪些内容？', multiSelect: true, allowFreeText: true, options: [{ label: '日期' }, { label: '值班' }] }
+const secret: ChatQuestionItem = { id: 'key', question: '请输入密钥', multiSelect: false, secretInput: true, options: [] }
+const questions = [single, multiple, secret]
+
+describe('question draft', () => {
+  it('never sends both a choice and written text for a single-choice question', () => {
+    const chosen = chooseOption({}, single, 1)
+    expect(buildQuestionResponse([single], writeText(chosen, single, '网页'))).toEqual({ answers: {}, freeTextAnswers: { format: '网页' } })
+    expect(buildQuestionResponse([single], chooseOption(writeText({}, single, '网页'), single, 0))).toEqual({ answers: { format: ['Word'] } })
+  })
+
+  it('keeps a choice when the text next to it is cleared, and undoes a choice on the second click', () => {
+    const chosen = chooseOption({}, single, 1)
+    expect(writeText(chosen, single, ' ').format?.selected).toEqual([1])
+    expect(buildQuestionResponse([single], chooseOption(chosen, single, 1))).toEqual({ answers: {}, unanswered: true })
+  })
+
+  it('leaves skipped questions out instead of answering for the customer', () => {
+    const answers = skipQuestion(chooseOption(chooseOption({}, multiple, 1), multiple, 0), single)
+    const response = buildQuestionResponse([single, multiple], answers)
+    expect(response).toEqual({ answers: { content: ['日期', '值班'] } })
+    expect(buildRecordEntries([single, multiple], response).map(({ answer }) => answer)).toEqual([undefined, '日期、值班'])
+  })
+
+  it('walks through the open questions once and stops when each is answered or skipped', () => {
+    expect(findNextQuestion(questions, {}, 2)).toBe(0)
+    const first = chooseOption({}, single, 0)
+    expect(findNextQuestion(questions, first, 0)).toBe(1)
+    const second = skipQuestion(first, multiple)
+    expect(findNextQuestion(questions, second, 1)).toBe(2)
+    expect(findNextQuestion(questions, second, 2)).toBeUndefined()
+  })
+
+  it('does not offer to answer later when the answer would be kept in the conversation', () => {
+    expect(canAnswerLater([single])).toBe(true)
+    expect(canAnswerLater(questions)).toBe(false)
+  })
+})
+
+describe('question draft with random inputs', () => {
+  const action = fc.record({ question: fc.integer({ min: 0, max: 2 }), kind: fc.constantFrom('choose', 'write', 'skip'), option: fc.integer({ min: 0, max: 1 }), text: fc.string() })
+
+  it('never puts a secret into the record or a late message, and never reports an answer nobody gave', () => {
+    fc.assert(fc.property(fc.array(action), fc.string({ minLength: 1 }).filter((text) => text.trim() !== ''), (actions, typed) => {
+      const key = `sk-${typed.trim()}-end`
+      let answers: QuestionAnswers = {}
+      for (const { question: index, kind, option, text } of actions) {
+        const question = questions[index]
+        if (!question) continue
+        if (kind === 'skip') answers = skipQuestion(answers, question)
+        else if (kind === 'write') answers = writeText(answers, question, text)
+        else if (question.options.length > 0) answers = chooseOption(answers, question, option)
+      }
+      answers = writeText(answers, secret, key)
+      const response = buildQuestionResponse(questions, answers)
+      expect(response.freeTextAnswers?.key).toBe(key)
+      expect(JSON.stringify(buildRecordEntries(questions, response))).not.toContain(key)
+      expect(writeLateAnswer(questions, response)).not.toContain(key)
+      for (const question of questions) {
+        const labels = response.answers[question.id]
+        expect(labels === undefined || labels.length > 0).toBe(true)
+        if (!question.multiSelect) expect(labels !== undefined && response.freeTextAnswers?.[question.id] !== undefined).toBe(false)
+      }
+    }))
+  })
+})
+
+const user: ChatMessageRecord = { messageId: 'user', turnId: 'turn-1', role: 'user', content: '写通知', createdAt: '2025-12-26T06:00:00.000Z', status: 'completed' }
+const reply: ChatMessageRecord = { ...user, messageId: 'reply', role: 'assistant', content: '先确认格式。' }
+const request: ChatQuestionPromptRequest = { kind: 'question', requestId: 'request-1', conversationId: 'conversation-orders', turnId: 'turn-1', sessionRevision: 1, questions: [single], createdAt: user.createdAt }
+
+function conversation(change: Partial<ChatConversationDetail> = {}): ChatConversationDetail {
+  const { state } = buildConversationFixture({ detail: { messages: [user, reply], ...askQuestions([single]), pendingRequest: request, ...change } })
+  if (state.status !== 'ready') throw new Error('fixture')
+  return state.detail
+}
+
+describe('question log', () => {
+  it('remembers an answer after the reply it came from, and splits the transcript there', () => {
+    const log = logQuestionResponse([], conversation(), request, { answers: { format: ['PDF'] } })
+    expect(log[0]).toMatchObject({ afterMessageId: 'reply', result: { kind: 'answered', entries: [{ answer: 'PDF' }] } })
+    const later: ChatMessageRecord = { ...reply, messageId: 'later', content: '已完成。' }
+    const { items, process } = buildTurn({ turnId: 'turn-1', messages: [user, reply, later] }, { active: false, questions: log })
+    expect(process).toEqual([])
+    expect(splitAtRecords(items).map((part) => [part.items.map(({ key }) => key), part.record?.requestId])).toEqual([[['reply'], 'request-1'], [['later'], undefined]])
+  })
+
+  it('records a question left open when the turn ends, but not one from another turn or conversation', () => {
+    const stopped = { type: 'turn-stopped', sessionRevision: 1, conversationId: 'conversation-orders', turnId: 'turn-1', reason: 'user-stopped', hasProgress: true } as const
+    expect(logQuestionEvent([], conversation(), stopped)[0]?.result).toEqual({ kind: 'unanswered', byCustomer: true })
+    expect(logQuestionEvent([], conversation(), { ...stopped, turnId: 'turn-0' })).toEqual([])
+    expect(logQuestionEvent([], conversation(), { ...stopped, conversationId: 'other' })).toEqual([])
+    expect(logQuestionEvent([], conversation({ pendingRequest: null }), stopped)).toEqual([])
+  })
+
+  it('stops offering to answer once that has been done', () => {
+    const [entry] = settleQuestion(logQuestionResponse([], conversation(), request, { answers: {}, unanswered: true }), 'request-1')
+    expect(entry?.settled).toBe(true)
+  })
+
+  it('keeps a question whose place in the transcript is not loaded', () => {
+    const [entry] = logQuestionResponse([], conversation(), request, { answers: { format: ['PDF'] } })
+    if (!entry) throw new Error('missing')
+    const { items } = buildTurn({ turnId: 'turn-1', messages: [reply] }, { active: false, questions: [{ ...entry, afterMessageId: 'gone' }] })
+    expect(items.map(({ type }) => type)).toEqual(['question', 'text'])
+  })
+})
+
+describe('question card', () => {
+  const card = (items: ReadonlyArray<ChatQuestionItem>) => renderToStaticMarkup(<QuestionCard questions={items} providerName="Codex" onSubmit={vi.fn()} onStop={vi.fn()} />)
+
+  it('selects nothing in advance, not even the recommended option', () => {
+    const html = card([single])
+    expect(html).toContain('推荐')
+    expect(html).not.toContain('aria-checked="true"')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>提交/)
+  })
+
+  it('offers no way to skip a required question', () => {
+    expect(card([single])).toContain('跳过')
+    const html = card([{ ...single, required: true }])
+    expect(html).not.toContain('跳过')
+    expect(html).toContain('停止')
+  })
+
+  it('masks a secret and says who receives it', () => {
+    const html = card([secret])
+    expect(html).toContain('type="password"')
+    expect(html).toContain('将发送给 Codex，对话中不显示')
+  })
+
+  it('shows only the first question when everything was skipped', () => {
+    const html = renderToStaticMarkup(<QuestionRecord entries={[{ question: '甲' }, { question: '乙' }]} />)
+    expect(html.match(/已跳过/g)).toHaveLength(1)
+  })
+
+  it('has a fixture for every question screen drawn on this page', () => {
+    expect(Object.keys(questionScenarios)).toHaveLength(11)
+  })
+})
