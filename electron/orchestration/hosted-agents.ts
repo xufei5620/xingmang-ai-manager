@@ -1,0 +1,124 @@
+import type { ChatErrorCode, ChatPermissionPromptRequest } from '../native-chat/service-contract'
+import type { HostedChatEvent, HostedChatPort, HostedChatProviderId, HostedChatWriteTarget } from '../native-chat/internal/types'
+import type { UiAccountLease } from '../task-rollback/contract'
+import type { AgentEvent, AgentFailureKind, AgentPort, AgentRequestedAction } from './agent-port'
+
+const hostedProviderIds: ReadonlySet<string> = new Set<HostedChatProviderId>(['dsh', 'codex', 'claude'])
+
+function isHostedProvider(providerId: string): providerId is HostedChatProviderId {
+  return hostedProviderIds.has(providerId)
+}
+
+export function classifyChatFailure(code: ChatErrorCode, online: boolean): AgentFailureKind {
+  if (!online) return 'local-network-offline'
+  if (code === 'INSUFFICIENT_BALANCE') return 'insufficient-balance'
+  if (code === 'NETWORK_ERROR' || code === 'PROVIDER_RESPONSE_FAILED') return 'service-unreachable'
+  if (code === 'PROVIDER_UNAVAILABLE' || code === 'MODEL_UNAVAILABLE') return 'no-available-account'
+  if (code === 'TOOL_EXITED' || code === 'TOOL_NOT_INSTALLED' || code === 'TOOL_NOT_CONFIGURED') return 'tool-exited'
+  return 'unknown-error'
+}
+
+function readAction(request: ChatPermissionPromptRequest, targets: ReadonlyArray<HostedChatWriteTarget> | null): AgentRequestedAction {
+  if (targets) return { kind: 'files', files: targets.map(({ absolutePath }) => ({ path: absolutePath, operation: 'write' })) }
+  const { approval } = request
+  if (approval.command) return { kind: 'command', command: approval.command }
+  const names = approval.files.map(({ displayName }) => displayName).join('、')
+  return { kind: 'other', summary: [approval.kind === 'delete-file' ? '删除文件' : approval.networkHost ?? approval.connectorName ?? '', names].filter(Boolean).join('：') || request.toolName }
+}
+
+/** 把主进程内部的对话入口接成分工要的样子。真的发、停、批准都在入口那一边。 */
+export function createHostedAgents(chats: HostedChatPort, isOnline: () => boolean, getLease: () => UiAccountLease | null): AgentPort {
+  const listeners = new Set<(event: AgentEvent) => void>()
+  const sessions = new Map<string, UiAccountLease>()
+
+  function emit(event: AgentEvent): void {
+    for (const listener of listeners) listener(event)
+  }
+
+  function receive(event: HostedChatEvent): void {
+    if (event.type === 'account-reset') return
+    const lease = sessions.get(event.conversationId)
+    if (!lease) return
+    const scope = { sessionId: event.conversationId, roundId: event.clientRequestId }
+    if (event.type === 'text') emit({ ...scope, type: 'text', delta: event.delta })
+    else if (event.type === 'approval-opened') {
+      const { request, writeTargets } = event
+      if (request.approval.kind === 'edit-file' && writeTargets === null && request.approval.complete) {
+        // 说不清要写哪几个文件，就没法先留副本，不能放行；让它拆开再来，不用打扰客户。
+        void chats.respondApproval({ lease, conversationId: event.conversationId, requestId: request.requestId, decision: 'deny', reason: '请一次只写一个文件，并写明完整的文件名。' }).catch(() => undefined)
+        return
+      }
+      emit({ ...scope, type: 'approval-requested', approvalId: request.requestId, action: readAction(request, writeTargets), incomplete: !request.approval.complete })
+    } else if (event.type === 'question-opened') emit({ ...scope, type: 'question-requested', questionId: event.request.requestId, questions: event.request.questions })
+    else if (event.type === 'completed') emit({ ...scope, type: 'round-completed', text: event.answer })
+    else if (event.type === 'failed') emit({ ...scope, type: 'round-failed', failure: classifyChatFailure(event.error.code, isOnline()), hasProgress: event.hasProgress })
+    else if (event.type === 'stopped') emit({ ...scope, type: 'round-failed', failure: event.reason === 'insufficient-balance' ? 'insufficient-balance' : 'tool-exited', hasProgress: event.hasProgress })
+  }
+
+  const unsubscribe = chats.subscribe(receive)
+
+  return {
+    async listProviders() {
+      const lease = getLease()
+      const result = lease ? await chats.listProviders({ lease }) : null
+      if (!result?.ok) return []
+      return result.data.providers.filter(({ id }) => isHostedProvider(id)).map((provider) => ({
+        providerId: provider.id,
+        displayName: provider.displayName,
+        available: provider.availability === 'ready',
+        unavailableLabel: provider.availability === 'ready' ? null : '暂不可用',
+        billingSource: provider.billingSource.activeSource ?? 'xingmang-account',
+        // 一律用「每次写文件都先问」打开，三家都做得到。
+        asksBeforeWriting: true,
+      }))
+    },
+
+    async openSession({ lease, providerId, folder, sessionId }) {
+      if (!isHostedProvider(providerId)) return { ok: false, failure: 'no-available-account' }
+      if (sessionId !== null) {
+        const resumed = await chats.resume({ lease, conversationId: sessionId, projectPath: folder })
+        if (resumed.ok) {
+          sessions.set(sessionId, lease)
+          return { ok: true, sessionId, resumed: true }
+        }
+        if (resumed.error.code !== 'CONVERSATION_NOT_FOUND' && resumed.error.code !== 'CONVERSATION_READ_FAILED') return { ok: false, failure: classifyChatFailure(resumed.error.code, isOnline()) }
+      }
+      const opened = await chats.open({ lease, providerId, projectPath: folder, permission: 'ask-every-write' })
+      if (!opened.ok) return { ok: false, failure: classifyChatFailure(opened.error.code, isOnline()) }
+      sessions.set(opened.data.conversationId, lease)
+      return { ok: true, sessionId: opened.data.conversationId, resumed: false }
+    },
+
+    async send({ lease, sessionId, roundId, text }) {
+      const sent = await chats.send({ lease, conversationId: sessionId, clientRequestId: roundId, text, permission: 'ask-every-write' })
+      if (sent.outcome === 'accepted') return { outcome: 'accepted' }
+      return sent.outcome === 'unknown' ? { outcome: 'unknown' } : { outcome: 'not-sent', failure: classifyChatFailure(sent.error.code, isOnline()) }
+    },
+
+    async stop({ lease, sessionId }) {
+      const result = await chats.stop({ lease, conversationId: sessionId })
+      return { toolClosed: result.ok && result.data.toolClosed }
+    },
+
+    async respondApproval({ lease, sessionId, approvalId, allow, reason }) {
+      return (await chats.respondApproval({ lease, conversationId: sessionId, requestId: approvalId, decision: allow ? 'allow-once' : 'deny', ...(reason ? { reason } : {}) })).ok
+    },
+
+    async respondQuestion({ lease, sessionId, questionId, answers, freeTextAnswers, skipped }) {
+      return (await chats.respondQuestion({ lease, conversationId: sessionId, requestId: questionId, answers, freeTextAnswers, ...(skipped ? { unanswered: true } : {}) })).ok
+    },
+
+    async closeSession({ lease, sessionId }) {
+      sessions.delete(sessionId)
+      await chats.close({ lease, conversationId: sessionId })
+    },
+
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0) unsubscribe()
+      }
+    },
+  }
+}

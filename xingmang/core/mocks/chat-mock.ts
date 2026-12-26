@@ -3380,7 +3380,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           hasProgress: false,
           failure: netErr,
         }
-        seededTurnFileChanges.delete(entry.detail.conversationId)
         entry.detail = {
           ...entry.detail,
           runState: 'failed',
@@ -3448,7 +3447,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             hasProgress: false,
             failure: turnErr,
           }
-          seededTurnFileChanges.delete(entry.detail.conversationId)
           entry.detail = {
             ...entry.detail,
             runState: 'failed',
@@ -3564,7 +3562,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         const withoutStreaming = entry.detail.messages.filter((m) => m.messageId !== assistantId)
         const modelUnchanged = entry.detail.modelId === modelCheck.modelId
         const finalContext = modelUnchanged ? nextContext : entry.detail.contextUsage
-        seededTurnFileChanges.delete(entry.detail.conversationId)
         entry.detail = {
           ...entry.detail,
           runState: 'idle',
@@ -3850,7 +3847,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               createdAt: timestamp,
               status: 'completed',
             }
-        seededTurnFileChanges.delete(entry.detail.conversationId)
         entry.detail = {
           ...entry.detail,
           runState: 'idle',
@@ -3858,7 +3854,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           hasPendingRequest: false,
           pendingRequest: null,
           updatedAt: timestamp,
-          messages: existingAssistant ? updatedMessages : [...updatedMessages, completedPlanMessage],
+          messages: updatedMessages,
         }
         emitSequence(rev, [
           {
@@ -3930,7 +3926,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         ? buildPostReplyContextUsage(reader.getScenario(), targetModel, 16_200, '对话正文')
         : prevCtx
 
-      seededTurnFileChanges.delete(entry.detail.conversationId)
       entry.detail = {
         ...entry.detail,
         runState: 'idle',
@@ -4633,7 +4628,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
                   return {
                     ...fileItem,
                     previewDiff: truncated.text,
-                    previewDiffTruncated: fileItem.previewDiffTruncated === true || truncated.truncated,
+                    previewDiffTruncated: truncated.truncated,
                   }
                 }),
               },
@@ -4734,7 +4729,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               },
             ]
           : updatedMessages
-      seededTurnFileChanges.delete(conversationId)
       entry.detail = {
         ...entry.detail,
         runState: isFailure ? 'failed' : 'idle',

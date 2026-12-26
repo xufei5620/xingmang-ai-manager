@@ -1,5 +1,7 @@
 # M0-15 · Orca 应用里的项目、主会话派活、分屏和传话（1.0 设计契约）
 
+> 派活改由星芒主进程做，以 [18-teamwork.md](./18-teamwork.md) 为准。
+
 - **任务编号**：`M0-15`
 - **责任人**：`G · Gemini (Antigravity)`
 - **复核人**：`W · Codex · Windows`

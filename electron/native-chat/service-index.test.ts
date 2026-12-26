@@ -1,0 +1,353 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { setRelocatedFolderPolicy } from '../relocated-folders'
+import * as safeData from '../safe-local-data'
+import type { UiAccountLease } from './service-contract'
+import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
+import type { IndexedConversation, NativeChatIndex, ServicePreferences } from './service-model'
+
+const xm: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+const api: UiAccountLease = { ...xm, siteId: 'api' }
+const other: UiAccountLease = { ...xm, userId: 8 }
+const preferences: ServicePreferences = {
+  modelId: 'deepseek-v4-pro', reasoningEffort: 'high', permissionMode: 'ask',
+  interactionMode: 'plan', fastMode: null, updatedAt: '2026-12-25T11:00:00.000Z',
+}
+const empty: NativeChatIndex = { defaultProviderId: null, defaults: {}, conversations: [] }
+const roots: string[] = []
+
+function conversation(): IndexedConversation {
+  return {
+    ...preferences, providerId: 'dsh', billingSourceKind: 'xingmang-account', conversationId: 'conversation-1',
+    nativeSessionId: 'xm-dsh-12345678-1234-4234-8234-123456789abc', title: '新对话', projectLabel: null,
+    projectFolder: { folderId: 'workspace-default', displayName: '项目', isDefaultWorkspace: true },
+    projectPath: '/example/workspace', createdAt: preferences.updatedAt,
+    activeTurnId: 'turn_1', lastStopReason: null, lastStopHasProgress: false,
+    receipts: [{
+      requestId: 'request-1', digest: 'a'.repeat(64), turnId: 'turn_1', userMessageId: 'message-1', status: 'pending',
+    }],
+  }
+}
+
+function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-native-index-'))
+  roots.push(root)
+  const data = path.join(root, 'data')
+  const open = () => createNativeChatIndexStore(data)
+  const file = (owner: UiAccountLease) => path.join(data, 'native-chat', 'v1', owner.siteId, 'user-' + owner.userId, 'index.json')
+  const current = file(xm)
+  const backup = current + '.bak'
+  const store = open()
+  const save = (owner: UiAccountLease = xm) => store.update(owner, draft => { draft.defaultProviderId = 'codex' })
+  return { root, data, open, file, current, backup, store, save }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  setRelocatedFolderPolicy(null)
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+})
+
+describe('native chat index', () => {
+  it('does not create files for a read, a no-op, an invalid owner or a failed change', async () => {
+    const { store, data, save } = fixture()
+    expect(await store.read(xm)).toStrictEqual(empty)
+    expect(await store.update(xm, draft => draft.conversations.length)).toBe(0)
+    const invalidOwners: UiAccountLease[] = [
+      { ...xm, userId: 0 }, { ...xm, userId: Number.MAX_SAFE_INTEGER + 1 }, { ...xm, sessionRevision: -1 },
+      // @ts-expect-error Never coerce an untrusted site into an account path.
+      { ...xm, siteId: '../api' },
+    ]
+    for (const lease of invalidOwners) {
+      await expect(save(lease)).rejects.toMatchObject({ code: 'invalid' })
+    }
+    const failure = new Error('caller')
+    await expect(store.update(xm, draft => {
+      draft.defaultProviderId = 'dsh'
+      throw failure
+    })).rejects.toBe(failure)
+    await expect(store.update(xm, async draft => {
+      draft.defaultProviderId = 'dsh'
+      await Promise.resolve()
+      throw failure
+    })).rejects.toBe(failure)
+    expect(fs.existsSync(data)).toBe(false)
+  })
+
+  it('persists only the account index and retains pending turns across sign-in revisions and restarts', async () => {
+    const { store, current, open } = fixture()
+    const item = conversation()
+    const owner = { ...xm }
+    const saved = store.update(owner, draft => {
+      draft.defaultProviderId = 'dsh'
+      draft.defaults.dsh = preferences
+      draft.conversations.push(item)
+      return item.conversationId
+    })
+    owner.siteId = 'api'
+    owner.userId = 8
+    expect(await saved).toBe(item.conversationId)
+    const expected = { defaultProviderId: 'dsh', defaults: { dsh: preferences }, conversations: [item] }
+    const copy = await open().read({ ...xm, sessionRevision: 99 })
+    expect(copy).toStrictEqual(expected)
+    copy.conversations[0].receipts[0].status = 'interrupted'
+    expect(await store.read(xm)).toStrictEqual(expected)
+    expect(await store.read(api)).toStrictEqual(empty)
+    expect(await store.read(other)).toStrictEqual(empty)
+    expect(fs.readFileSync(current, 'utf8')).not.toContain('sessionRevision')
+  })
+
+  it('serializes read-modify-write across instances in call order even after a rejection', async () => {
+    const { store, open, save } = fixture()
+    const writer = open()
+    const first = save()
+    const aborted = writer.update(xm, draft => {
+      draft.defaultProviderId = 'claude'
+      throw new Error('aborted')
+    })
+    const second = writer.update(xm, draft => {
+      draft.defaults.dsh = preferences
+      return draft.defaultProviderId
+    })
+    const last = store.read(xm)
+    await Promise.all([first, expect(aborted).rejects.toThrow('aborted')])
+    expect(await second).toBe('codex')
+    expect(await last).toStrictEqual({ ...empty, defaultProviderId: 'codex', defaults: { dsh: preferences } })
+  })
+
+  it('supports the three native session formats and scopes identical request IDs to each conversation', async () => {
+    const { store, open } = fixture()
+    const codex: IndexedConversation = {
+      ...conversation(), providerId: 'codex', nativeSessionId: 'thr_existing_99', conversationId: 'c2',
+      projectPath: 'D:\\example project\\测试', modelId: 'vendor/model-v1', activeTurnId: null, fastMode: false,
+    }
+    const claude: IndexedConversation = {
+      ...conversation(), providerId: 'claude', nativeSessionId: '12345678-1234-4234-8234-123456789abc', conversationId: 'c3',
+      activeTurnId: null, modelId: 'claude-example[1m]', lastStopReason: 'app-restarted', lastStopHasProgress: true,
+    }
+    codex.receipts[0].status = 'accepted'
+    claude.receipts[0].status = 'interrupted'
+    const items = [conversation(), codex, claude]
+    await store.update(xm, draft => { draft.conversations = items })
+    expect((await open().read(xm)).conversations).toStrictEqual(items)
+    await expect(store.update(xm, draft => { draft.conversations.push({ ...codex, conversationId: 'c4' }) }))
+      .rejects.toMatchObject({ code: 'invalid' })
+    expect((await open().read(xm)).conversations).toStrictEqual(items)
+  })
+
+  it('keeps bounded request IDs and lowercase digests in each account without sharing the receipt table', async () => {
+    const { store, open } = fixture()
+    for (const [index, lease] of [xm, api, other].entries()) {
+      const item = conversation()
+      const first = item.receipts[0]
+      first.requestId = '7'
+      first.digest = String(index).repeat(64)
+      item.receipts.push({
+        requestId: 'A-b9'.repeat(16), digest: '0123456789abcdef'.repeat(4),
+        turnId: 'turn_2', userMessageId: 'message-2', status: 'accepted',
+      })
+      await store.update(lease, draft => { draft.conversations.push(item) })
+    }
+    for (const [index, lease] of [xm, api, other].entries()) {
+      const receipts = (await open().read(lease)).conversations[0].receipts
+      expect(receipts.map(row => [row.requestId, row.digest])).toEqual([
+        ['7', String(index).repeat(64)], ['A-b9'.repeat(16), '0123456789abcdef'.repeat(4)],
+      ])
+    }
+  })
+
+  it('rejects malformed receipts, ambiguous message or turn identities, and orphaned active turns', async () => {
+    const { store, data } = fixture()
+    const reject = (mutate: (item: IndexedConversation) => void) => expect(store.update(xm, draft => {
+      const item = conversation()
+      mutate(item)
+      draft.conversations.push(item)
+    })).rejects.toThrow()
+    for (const requestId of ['', 'x'.repeat(65), 'a_b', 'a.b', 'a:1', '请求', 'a b', 'a' + '\n']) {
+      await reject(item => { item.receipts[0].requestId = requestId })
+    }
+    for (const digest of ['', 'a'.repeat(63), 'b'.repeat(65), 'A'.repeat(64), 'g'.repeat(64)]) {
+      await reject(item => { item.receipts[0].digest = digest })
+    }
+    await reject(item => { Reflect.deleteProperty(item.receipts[0], 'digest') })
+    await reject(item => { item.activeTurnId = 'not-in-receipts' })
+    await reject(item => { item.receipts = [] })
+    for (const field of ['requestId', 'turnId', 'userMessageId'] as const) {
+      await reject(item => {
+        const first = item.receipts[0]
+        item.receipts.push({
+          requestId: 'another', digest: '2'.repeat(64), turnId: 'another', userMessageId: 'another',
+          status: 'accepted', [field]: first[field],
+        })
+      })
+    }
+    expect(fs.existsSync(data)).toBe(false)
+  })
+
+  it('rejects unknown keys, unsafe references and out-of-range values before any write', async () => {
+    const { store, data } = fixture()
+    const invalid: Array<(item: IndexedConversation) => void> = [
+      item => Object.assign(item, { messages: ['mock body'] }),
+      item => Object.assign(item.projectFolder, { absolutePath: '/other' }),
+      item => Object.assign(item.receipts[0], { prompt: 'mock body' }),
+      item => Object.defineProperty(item, 'toJSON', { value: () => ({ body: 'mock body' }) }),
+      item => Object.defineProperty(item, 'title', { get: () => 'getter' }),
+      item => { item.nativeSessionId = '../transcript' },
+      item => { item.nativeSessionId = 'NUL' },
+      item => { item.receipts[0].requestId = 'C:\\system' },
+      item => { item.title = 'sk-example123456' },
+      item => { item.projectPath = '/safe/../other' },
+      item => { item.projectPath = 'C:\\work\\.. \\elsewhere' },
+      item => { item.projectPath = '\\\\server\\share' },
+      item => { item.projectFolder = { ...item.projectFolder, displayName: '/private/dir' } },
+      item => { item.createdAt = '2026-02-31T00:00:00.000Z' },
+      item => { item.receipts.push({ ...item.receipts[0] }) },
+      item => { item.receipts.length = nativeChatIndexLimits.receipts + 1 },
+      item => { item.modelId = 'x'.repeat(nativeChatIndexLimits.model + 1) },
+      item => Object.assign(item, { permissionMode: 'bypass' }),
+      item => Object.assign(item, { lastStopReason: 'secret' }),
+    ]
+    for (const mutate of invalid) {
+      await expect(store.update(xm, draft => {
+        const item = conversation()
+        mutate(item)
+        draft.conversations.push(item)
+      })).rejects.toThrow()
+    }
+    await expect(store.update(xm, draft => { draft.conversations.length = nativeChatIndexLimits.conversations + 1 }))
+      .rejects.toMatchObject({ code: 'limit' })
+    await expect(store.update(xm, draft => { draft.conversations.push(conversation(), conversation()) }))
+      .rejects.toMatchObject({ code: 'invalid' })
+    await expect(store.update(xm, draft => { Object.assign(draft.defaults, { unknown: preferences }) }))
+      .rejects.toMatchObject({ code: 'invalid' })
+    expect(fs.existsSync(data)).toBe(false)
+  })
+
+  it('applies the UTF-8 byte budget before creating files even below the row and character limits', async () => {
+    const { store, data } = fixture()
+    const projectPath = '/' + '文'.repeat(nativeChatIndexLimits.projectPath - 1)
+    await expect(store.update(xm, draft => {
+      draft.conversations = Array.from({ length: 350 }, (_, index) => ({
+        ...conversation(), conversationId: 'c' + index, projectPath, nativeSessionId: null,
+      }))
+    })).rejects.toMatchObject({ code: 'limit' })
+    expect(fs.existsSync(data)).toBe(false)
+  })
+
+  it('rejects arbitrary extra default fields without copying their values to an error or to disk', async () => {
+    const { store, data } = fixture()
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 18 }), async field => {
+      const secret = 'sk-testExampleOnly3456789'
+      await expect(store.update(xm, draft => {
+        draft.defaults.dsh = { ...preferences, ['extra-' + field]: secret }
+      })).rejects.toMatchObject({ code: 'invalid', message: expect.not.stringContaining(secret) })
+    }), { numRuns: 12 })
+    expect(fs.existsSync(data)).toBe(false)
+  })
+
+  it('refuses misplaced, corrupt, missing and oversized records without rolling back to stale receipts', async () => {
+    const { store, file, current, backup, save } = fixture()
+    await save()
+    const original = fs.readFileSync(current, 'utf8')
+    await store.update(xm, draft => { draft.defaultProviderId = 'claude' })
+    expect(fs.readFileSync(backup, 'utf8')).toBe(original)
+    for (const otherOwner of [api, other]) {
+      await save(otherOwner)
+      fs.copyFileSync(current, file(otherOwner))
+      await expect(store.read(otherOwner)).rejects.toMatchObject({ code: 'invalid' })
+      await expect(save(otherOwner)).rejects.toMatchObject({ code: 'invalid' })
+      expect(fs.readFileSync(file(otherOwner))).toEqual(fs.readFileSync(current))
+    }
+    for (const value of ['{"secret":"sk-broken', original.replace('codex', 'claude'), ' '.repeat(nativeChatIndexLimits.bytes + 1)]) {
+      fs.writeFileSync(current, value)
+      const code = value.length > nativeChatIndexLimits.bytes ? 'limit' : 'invalid'
+      await expect(store.read(xm)).rejects.toMatchObject({ code, message: expect.not.stringContaining('sk-broken') })
+      await expect(save()).rejects.toMatchObject({ code })
+      expect(fs.readFileSync(current, 'utf8') === value).toBe(true)
+      expect(fs.readFileSync(backup, 'utf8')).toBe(original)
+    }
+    fs.unlinkSync(current)
+    await expect(store.read(xm)).rejects.toMatchObject({ code: 'invalid' })
+    await expect(save()).rejects.toMatchObject({ code: 'invalid' })
+    expect(fs.existsSync(current)).toBe(false)
+  })
+
+  it('does not follow hard links to either copy or a junction beneath a relocated home', async () => {
+    const { store, root, file, current, backup, save } = fixture()
+    await save()
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(outside)
+    const linked = path.join(outside, 'linked')
+    fs.linkSync(current, linked)
+    await expect(store.read(xm)).rejects.toMatchObject({ code: 'storage' })
+    await expect(save()).rejects.toMatchObject({ code: 'storage' })
+    fs.unlinkSync(linked)
+    fs.writeFileSync(linked, 'untouched')
+    fs.linkSync(linked, backup)
+    await expect(store.update(xm, draft => { draft.defaultProviderId = 'claude' })).rejects.toMatchObject({ code: 'storage' })
+    expect(fs.readFileSync(linked, 'utf8')).toBe('untouched')
+    fs.symlinkSync(outside, path.dirname(path.dirname(file(api))), 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
+    await expect(store.read(api)).rejects.toThrow()
+    await expect(save(api)).rejects.toThrow()
+    expect(fs.readdirSync(outside)).toEqual(['linked'])
+  })
+
+  it('never overwrites an external change made between reading and replacing the index', async () => {
+    const { current, save, store } = fixture()
+    await save()
+    await expect(store.update(xm, draft => {
+      draft.defaultProviderId = 'dsh'
+      fs.writeFileSync(current, 'external')
+    })).rejects.toMatchObject({ code: 'changed' })
+    expect(fs.readFileSync(current, 'utf8')).toBe('external')
+  })
+
+  it('keeps the last good primary and a damaged backup intact until the conflict is resolved', async () => {
+    const { current, backup, save, store } = fixture()
+    await save()
+    const original = fs.readFileSync(current)
+    fs.writeFileSync(backup, '{broken')
+    await expect(store.update(xm, draft => { draft.defaultProviderId = 'dsh' })).rejects.toMatchObject({ code: 'invalid' })
+    expect(fs.readFileSync(current)).toEqual(original)
+    expect(fs.readFileSync(backup, 'utf8')).toBe('{broken')
+    expect((await store.read(xm)).defaultProviderId).toBe('codex')
+  })
+
+  it.each(['backup', 'index', 'verification'])('rolls back a failed %s step and keeps the queue usable', async step => {
+    const { store, current, backup, save } = fixture()
+    await save()
+    await store.update(xm, draft => { draft.defaultProviderId = 'claude' })
+    const old = fs.readFileSync(current, 'utf8')
+    const older = fs.readFileSync(backup, 'utf8')
+    let verify = false
+    let failed = false
+    const rename = fs.promises.rename
+    const read = safeData.readSafeUtf8FileSync
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, target) => {
+      if (!failed && ((step === 'index' && target === current) || (step === 'backup' && target === backup))) {
+        failed = true
+        throw new Error('fixture failure')
+      }
+      await rename(source, target)
+      if (step === 'verification' && target === current) verify = true
+    })
+    vi.spyOn(safeData, 'readSafeUtf8FileSync').mockImplementation((file, ...args) => {
+      if (verify && !failed && file === current) {
+        failed = true
+        throw new Error('fixture failure')
+      }
+      return read(file, ...args)
+    })
+    await expect(store.update(xm, draft => { draft.defaultProviderId = 'dsh' })).rejects.toMatchObject({ code: 'storage' })
+    expect(failed).toBe(true)
+    expect(fs.readFileSync(current, 'utf8')).toBe(old)
+    expect(fs.readFileSync(backup, 'utf8')).toBe(older)
+    expect(fs.readdirSync(path.dirname(current)).filter(name => name.endsWith('.tmp'))).toEqual([])
+    await save()
+    expect((await store.read(xm)).defaultProviderId).toBe('codex')
+  })
+})

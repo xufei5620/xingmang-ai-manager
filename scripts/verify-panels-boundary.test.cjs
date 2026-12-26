@@ -8,8 +8,6 @@ const panelsRoot = path.join(repoRoot, 'xingmang', 'panels')
 /** 会进安装包的目录。preview、testing、scripts、fixtures 只在开发时用。 */
 const shippedDirectories = ['app', 'ui', 'pages', 'styles']
 const allowedPackages = new Set(['react', 'react-dom'])
-/** 排版 AI 写的 Markdown 用的两个包，只许这一个文件用：链接、图片、HTML 怎么处理都收在那里。 */
-const filePackages = new Map([['pages/conversation/Markdown.tsx', new Set(['react-markdown', 'remark-gfm'])]])
 
 function walk(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -51,11 +49,10 @@ test('panels only import React, each other, and types from xingmang/core', () =>
   const files = shippedFiles(/\.tsx?$/)
   assert.ok(files.length > 0, 'xingmang/panels 里应当有界面源码')
   for (const file of files) {
-    const extraPackages = filePackages.get(path.relative(panelsRoot, file).replaceAll('\\', '/'))
     for (const { specifier, typeOnly } of readImports(fs.readFileSync(file, 'utf8'))) {
       if (!specifier.startsWith('.')) {
         const core = specifier.startsWith('@xingmang/core/') || specifier === '@xingmang/core'
-        assert.ok(allowedPackages.has(specifier) || extraPackages?.has(specifier) || (core && typeOnly), `${relative(file)} 不许引入 ${specifier}`)
+        assert.ok(allowedPackages.has(specifier) || (core && typeOnly), `${relative(file)} 不许引入 ${specifier}`)
         continue
       }
       const target = path.relative(panelsRoot, path.resolve(path.dirname(file), specifier)).replaceAll('\\', '/')
