@@ -27,11 +27,13 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 
 | 目录 | 放什么 |
 |---|---|
-| `app/` | 窗口外框、左侧栏、账号菜单、消息、搜索、公告、重新登录；开放了哪些（`features.ts`）、左侧栏有哪些入口（`navigation.ts`） |
+| `app/` | 窗口外框、左侧栏、账号菜单、消息、搜索、公告、重新登录；页面标题栏（`PageHeader`）、应用的外框和左栏（`AppLayout`）、设置弹窗的外框（`SettingsDialog`）；开放了哪些（`features.ts`）、左侧栏有哪些入口（`navigation.ts`）、返回到哪里（`page-trail.ts`） |
 | `ui/` | 公用部件。不许引用 `app/`、`pages/` |
 | `pages/<页面>/` | 一页一个文件夹：画面、参数类型、纯逻辑、自己的样式 |
-| `styles/` | `tokens.css` 是颜色、阴影、字体的唯一出处；`ui.css`、`shell.css`、`dialog.css` 是公用样式 |
-| `fixtures/` | 示例数据，只给预览、比对和测试用 |
+| `styles/` | `tokens.css` 是颜色、阴影、字体的唯一出处；其余几份是公用部件的样式。某一页自己的样式放在那一页的文件夹里，由页面自己引入 |
+| `assets/<页面>/` | 只有这一页用的图；几页都用的由界面线程放 |
+| `fixtures/<页面>.ts` | 示例数据，只给预览、比对和测试用 |
+| `preview/pages/<页面>.tsx` | 这一页在预览里怎么打开、有哪些画面，自动收集 |
 | `preview/`、`testing/` | 预览入口、比对脚本，不进安装包 |
 
 ## 写一页的规矩
@@ -46,6 +48,7 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 - **选项还在读、或者没读到时，不许替客户定。** 那时列表是空的，不代表客户选的没有了。先原样留着，读到了再定，不然客户选好的会变成默认的。`settleSelection` 遇到空列表会原样留着，照着写的别处也要这样。
 - 权限列表是空的，一律不能发送。报不出权限档位的工具由主程序标成“暂不可用”，菜单里灰掉。
 - Claude Code 的“计划”在菜单里跟权限放在一起，这是照官方的样子。接数据时它是单独的交互方式（`interactionMode`），不写进 `permissionMode`。
+- 返回按钮写着回到哪里，由外面传进来（`BackTarget`），页面不自己猜。左侧栏里直接能到的页面不放返回按钮。
 - 菜单用 `Popover`，弹窗用 `Dialog`，提示条用 `useToast`。它们已经管好焦点、Esc、点空白处关闭和盖住窗口按钮的问题，别自己再写一套。
 - 要客户做决定的弹窗不写 `closeOnScrim`；不能关的不给 `onClose`。
 - 每个只有图标的按钮都要有 `label`。
@@ -59,10 +62,46 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 1. 在 [`testing/mockup-pages.md`](testing/mockup-pages.md) 找到这一页的画面和界面稿里的源码文件。
 2. `testing/mockup-states.json` 已经写好 504 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
 3. 建 `pages/<页面>/`，照首页分成画面、参数类型、纯逻辑、样式四份，示例数据放 `fixtures/`。
-4. 在 `preview/scenarios.ts` 用同一个画面名登记，写清点哪个按钮打开。软件一打开就要在的弹窗用 `dialog`、`panel`，不要只试点出来的那种。
+4. 新建 `preview/pages/<页面>.tsx` 登记这一页的画面，写法见下一节。软件一打开就要在的弹窗，画面里要一开始就开着，不要只试点出来的那种。
 5. 跑比对。没通过就看 `--out` 文件夹里的“差别”图，红的地方就是不一样的。
 
 公用部件和公用样式（`app/`、`ui/`、`styles/`）只由界面线程改。不够用先说，不要在自己的页面里另做一套。
+
+## 登记一页的画面
+
+一页一个文件，默认导出 `definePreviewPage({ … })`。`preview/pages/` 里的文件自动收进来，没有总名单要改。
+
+```tsx
+import { sampleBots } from '../../fixtures/bots'
+import { BotsPage } from '../../pages/bots/BotsPage'
+import { definePreviewPage } from '../preview-page'
+
+export default definePreviewPage({
+  id: 'bots',
+  place: 'main',
+  data: { bots: sampleBots },
+  scenarios: {
+    应用7_Bot_全部Bot: {},
+    应用7_Bot_深色: { theme: 'dark' },
+    应用7_Bot_某个空状态: { data: { bots: [] } },
+  },
+  draw: ({ bots }, { back, goTo }) => <BotsPage bots={bots} back={back} onOpenHistory={() => goTo('history')} />,
+})
+```
+
+- `id`：左侧栏、搜索里有这一页的，用同一个编号（`app/navigation.ts`），点过去就是它；设置里的页用 `app/settings.ts` 的编号；一段对话叫 `conversation`。左边要亮别的一项时写 `highlightId`，例如对话写 `history`。
+- `place`：`main` 换掉主面板；`settings` 是设置弹窗里的一页，只画右边，最外层用 `SettingsPage`；`over` 盖在首页上；`window` 占住整个窗口，例如登录。`settings` 和 `over` 底下垫着首页，每张画面都要写 `scene`（`preview/sample-scenes.ts`），不然首页大图跟着今天的日期变，比不过。
+- `data` 是从别处点进来时用的示例数据，某张画面不一样就在那张里写自己的 `data`。两张画面只差点一下的，写 `open: '按钮的名字'`，打开以后自动去点。
+- 要记住状态（选了哪项、开着哪个弹窗），在这个文件里写一个组件，`draw` 返回它。
+- 还没做的动作一律接 `context.notYet`。
+
+## 几个人同时写，怎么加不撞
+
+- **画面登记、浏览器用例、示例数据、样式、图片都是一页一个文件**，新建自己的就行：`preview/pages/<页面>.tsx`、`e2e/panels/<页面>.mjs`、`fixtures/<页面>.ts`、`pages/<页面>/<页面>.css`、`assets/<页面>/`。前两样自动收集。
+- 页面的样式由页面组件自己 `import './<页面>.css'`，不加进 `styles/index.css`。类名用自己这一页的前缀，不用 `xm-`，那是公用部件的。
+- 变更说明一个 PR 一个文件，放 `changes/unreleased/`。
+- 门禁按文件夹扫，没有名单要加。
+- 下面几样只有一份，由界面线程改，要什么发消息给它：图标（`ui/icon-data.ts`，整份重新生成）、画面清单（`testing/mockup-states.json`，跟着界面稿整份换）、入口名单（`app/features.ts`、`app/navigation.ts`、`app/settings.ts`）、颜色（`styles/tokens.css`）。
 
 ## 界面稿里的写法换成什么
 
@@ -73,7 +112,13 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 | `class="sw"`、`class="seg"` | `Switch`、`Segmented` |
 | `class="mr"` | `MenuRow` |
 | `class="pop"`、`layer('pop-…')` | `Popover` |
-| `class="dim"` 加一块居中的卡片 | `Dialog` |
+| `class="dim"` 加一块居中的卡片 | `Dialog`，弹窗里再开弹窗直接套着写 |
+| `setdlg(…)`、`SP.<页>` | `place: 'settings'` 加 `SettingsPage`，标题自动跟左边的名字一样 |
+| `hdr(…)`、`chead(…)` | `PageHeader`，带返回按钮的给 `back` |
+| `acol(…)`、`sch(…)`、`class="pjh"`、`class="gl"` | `AppLayout`、`ColumnSection`、`ColumnFolder`、`ColumnHeading`，一行用 `ColumnEntry` |
+| `bdy(…)` 收起展开 | `ColumnSection`、`ColumnFolder` 自带 |
+| `sgn(…)`、`class="wt"`、`class="wqn"` | `StatusMark`、`PendingTag`、`CountBadge` |
+| `bkb()` | `BackButton` |
 | `class="scr"`、`class="fo"` 的输入行 | `ScrollArea`、`Field` |
 | `I('名字', 大小)` | `<Icon name size />` |
 | `r`、`c`、`g`、`sb`、`a` 这些排版缩写 | 写进这一页自己的样式，不照搬缩写 |
@@ -97,10 +142,10 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 
 ## 做完一页怎么算完
 
-1. 在 `preview/scenarios.ts` 加上这一页的画面，键用 `testing/mockup-states.json` 里的名字。
+1. `preview/pages/<页面>.tsx` 里有这一页的全部画面，键用 `testing/mockup-states.json` 里的名字，写错了用例会红。
 2. `npm run panels:compare` 通过：字的位置差不超过 1 像素，字号、粗细、颜色一样，明显不同的点不超过 0.5%（首页实测最多 0.21%）。
 3. 960×560、1100×700、1920×1080 各看一张，没有切掉、没有重叠；深色看一张。
-4. 有逻辑的写成纯函数加用例，页面用 `renderToStaticMarkup`。要真的点、要看焦点的，加到 `e2e/panels-overlays.test.mjs`。
+4. 有逻辑的写成纯函数加用例，页面用 `renderToStaticMarkup`。要真的点、要看焦点的，写进 `e2e/panels/<页面>.mjs`（照 `login.mjs`），`e2e/panels-overlays.test.mjs` 会自动收进来，跟大家共用一个浏览器。
 5. `npm run typecheck`、`npx vitest run xingmang/panels`、`node --test scripts/verify-panels-boundary.test.cjs scripts/verify-renderer-style.test.cjs`。
 
 比对脚本不比动画，也不比雨、雪、烟花、花瓣（每次飘的位置都是随机的），这几样要用眼看。
