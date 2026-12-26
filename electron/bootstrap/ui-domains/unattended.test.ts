@@ -67,6 +67,17 @@ describe('resolveUnattendedParts', () => {
     expect(await reply).toBe('好')
   })
 
+  it('sends nothing while an account change is still going on', async () => {
+    const fixture = setUp()
+    const { model } = resolveUnattendedParts(fixture.environment)
+    const family = (await model.listOptions()).find(({ available }) => available)!.family
+    const reply = model.complete({
+      family, messages: [{ role: 'user', content: '你好' }], signal: new AbortController().signal,
+      onHandedOver: async () => { fixture.switching(true) },
+    })
+    await expect(reply).rejects.toMatchObject({ kind: 'not-sent' })
+  })
+
   it('drops an answer after someone else signed in, even when the first person is back', async () => {
     const fixture = setUp()
     const reply = ask(fixture)

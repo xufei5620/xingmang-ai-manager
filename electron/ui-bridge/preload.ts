@@ -119,6 +119,14 @@ const uiDomainMethods = {
   // AI 群聊（groupChat）
 
   // 机器人（bots）
+  bots: [
+    'getOverview', 'getCompanion', 'addPreset', 'describeDraft', 'updateDraft', 'chooseDraftFolder',
+    'tryDraft', 'enableDraft', 'openDraftOutput', 'printDraft', 'stopDraft', 'discardDraft',
+    'updateSettings', 'updateNewsSettings', 'chooseTidyFolder', 'runNow', 'continueRun', 'stopRun',
+    'pause', 'resume', 'remove', 'undoRemove', 'answerQuestion', 'decideNewFiles',
+    'saveMemory', 'removeMemory', 'setNewsItemReduced', 'openNewsSource', 'updateTidyPlan', 'confirmTidyPlan',
+    'continueTidyPlan', 'restoreTidyPlan', 'openOutput', 'openTidyFolder', 'printResult',
+  ],
 
   // AI 智能体（agents）
   agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'listModels', 'setModel', 'openLocation'],
