@@ -48,6 +48,13 @@ export interface WorkViewOptions {
 
 type CreateView = (options: WebContentsViewConstructorOptions) => WebContentsView
 
+/**
+ * 图片和视频共用的内存分区，每次启动随机一个。Electron 没有收回分区的办法，开一个换一个的话，软件开着不关会越攒越多。
+ * 共用不会把上一个带到下一个：地址每次换，锁一直上着，只认正开着的那一个地址，关掉的那一刻就不给了；放图片、视频的
+ * 那一页写死在这里，没有脚本，什么都不存，回的内容也不许缓存。网页作品不用它，各自留在自己那一份里。
+ */
+const mediaPartition = `work-media-${randomUUID()}`
+
 const cornerRadius = 18
 const closeWaitMs = 1_000
 /** 连不上任何地方的代理。请求本来就在下面几道被拦掉了，漏过去的也走不出这台电脑。 */
@@ -138,7 +145,7 @@ interface OpenedWork {
 const lockedSessions = new WeakMap<Session, { opened: OpenedWork | null }>()
 
 /**
- * 同一个作品再开一次，拿到的还是同一个 Session。锁只上一次、关掉作品也不拆，每次只换里面放着的是哪个作品：
+ * 同一个作品再开一次、再开一张图片，拿到的还是同一个 Session。锁只上一次、关掉作品也不拆，每次只换里面放着的是哪个作品：
  * 拆了再装，中间那一下它就能上网。回一个收起来的办法，收起来以后一个字节都拿不到。
  */
 function putInSession(session: Session, work: OpenedWork): () => void {
@@ -187,15 +194,14 @@ function lockContents(contents: WebContents, host: string): void {
 
 export function openWorkView(options: WorkViewOptions, createView: CreateView = (view) => new WebContentsView(view)): WorkView {
   const { window, content } = options
-  // 图片和视频没有能填的东西，照旧每次一个新的内存分区，关掉以后什么都不剩。
-  const once = `work-${randomUUID()}`
-  const host = content.kind === 'web' ? workHost(content.storageKey) : `${once}.invalid`
+  // 图片和视频每次换一个地址：上一个的内容、记着的缩放，按地址都对不上这一个。
+  const host = content.kind === 'web' ? workHost(content.storageKey) : `work-${randomUUID()}.invalid`
   let place = options.place
   let ready = false
   let closed = false
   const view = createView({
     webPreferences: {
-      partition: content.kind === 'web' ? workPartition(content.storageKey) : once,
+      partition: content.kind === 'web' ? workPartition(content.storageKey) : mediaPartition,
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,

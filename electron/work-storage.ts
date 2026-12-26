@@ -14,12 +14,18 @@ import type { UiAccountLease } from './ui-bridge/core/common'
  */
 const storageLimits = {
   maximumBytes: 200 * 1024 * 1024,
+  /** 很多很小的文件也算满：再多下去，数一遍的时间比隔的时间还长。 */
+  maximumFiles: 20_000,
   /** 已经超过的还打得开，客户才拿得回里面的东西，只是这一次最多再多写这么些。 */
   extraBytes: 20 * 1024 * 1024,
+  extraFiles: 2_000,
   intervalMs: 1_000,
 }
-/** 文件多到这个数也算满：再数下去，数一遍的时间比隔的时间还长。 */
-const maximumFiles = 20_000
+
+export interface WorkStorageSize {
+  readonly bytes: number
+  readonly files: number
+}
 
 const keyPattern = /^[0-9a-f]{32}$/
 
@@ -46,41 +52,43 @@ export function workStorageDirectory(sessionDataDirectory: string, storageKey: s
   return path.join(sessionDataDirectory, 'Partitions', folderName(storageKey))
 }
 
-/** 文件夹里一共多大。超过 enough 就不往下数了。链接不跟进去。 */
-export async function measureWorkStorage(directory: string, enough: number): Promise<number> {
+/** 文件夹里一共多大、多少个。有一样超过 enough 就不往下数了。链接不跟进去。 */
+export async function measureWorkStorage(directory: string, enough: WorkStorageSize): Promise<WorkStorageSize> {
   let bytes = 0
   let files = 0
   const waiting = [directory]
-  for (let next = waiting.pop(); next !== undefined && bytes <= enough; next = waiting.pop()) {
+  for (let next = waiting.pop(); next !== undefined && bytes <= enough.bytes; next = waiting.pop()) {
     // 边写边数：刚列出来就没了的很常见，不算。
     const entries = await fs.promises.readdir(next, { withFileTypes: true }).catch(() => [])
     files += entries.length
-    if (files > maximumFiles) return Number.POSITIVE_INFINITY
+    if (files > enough.files) break
     for (const entry of entries) {
       const target = path.join(next, entry.name)
       if (entry.isDirectory()) waiting.push(target)
       else if (entry.isFile()) bytes += await fs.promises.lstat(target).then(({ size }) => size, () => 0)
     }
   }
-  return bytes
+  return { bytes, files }
 }
 
 /** 作品开着的时候一直看着它写了多少，写过头叫一声就不再看。 */
-export function watchWorkStorage(directory: string, onFull: () => void, limits = storageLimits): () => void {
+export function watchWorkStorage(directory: string, onFull: () => void, limits: Partial<typeof storageLimits> = {}): () => void {
+  const { maximumBytes, maximumFiles, extraBytes, extraFiles, intervalMs } = { ...storageLimits, ...limits }
   let timer: NodeJS.Timeout | null = null
   let stopped = false
-  async function check(allowed: number): Promise<void> {
-    const bytes = await measureWorkStorage(directory, allowed)
+  async function check(allowed: WorkStorageSize): Promise<void> {
+    const { bytes, files } = await measureWorkStorage(directory, allowed)
     if (stopped) return
-    if (bytes > allowed) {
+    if (bytes > allowed.bytes || files > allowed.files) {
       stopped = true
       onFull()
       return
     }
-    timer = setTimeout(() => { void check(allowed) }, limits.intervalMs)
+    timer = setTimeout(() => { void check(allowed) }, intervalMs)
   }
-  void measureWorkStorage(directory, Number.POSITIVE_INFINITY).then((bytes) => {
-    if (!stopped) void check(Math.max(limits.maximumBytes, Number.isFinite(bytes) ? bytes + limits.extraBytes : 0))
+  // 打开时的这一遍要数完：没数完就不知道再多写了多少，已经超的会一打开就被关掉。
+  void measureWorkStorage(directory, { bytes: Number.POSITIVE_INFINITY, files: Number.POSITIVE_INFINITY }).then(({ bytes, files }) => {
+    if (!stopped) void check({ bytes: Math.max(maximumBytes, bytes + extraBytes), files: Math.max(maximumFiles, files + extraFiles) })
   })
   return () => {
     stopped = true

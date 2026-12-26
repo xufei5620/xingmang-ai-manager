@@ -19,6 +19,8 @@ export interface ToolExtensions {
   readonly snapshot: ProviderExtensionsSnapshot
   /** 只有 Codex 有：能不能开关、能不能移除，要看它自己这份列表。 */
   readonly nativeSkills?: readonly SkillDto[]
+  /** 列这一遍时的工作文件夹。项目里的那几份只属于它，换了文件夹就不能再照着这份表去动。 */
+  readonly projectRoot?: string | null
 }
 
 export type ToolReadings = Partial<Record<ActiveProviderId, ToolExtensions | 'failed'>>
@@ -28,6 +30,8 @@ export interface InstalledCopy {
   readonly item: ProviderExtensionItem
   /** Codex 技能开关和移除认的是这个位置。只留在主进程里。 */
   readonly nativeSkillPath?: string
+  /** 只有项目里的那几份有：是在哪个工作文件夹里列出来的。 */
+  readonly projectRoot?: string | null
 }
 
 export interface SkillsTable {
@@ -64,6 +68,10 @@ function pathKey(value: string): string {
   return /^[A-Za-z]:/.test(normalized) ? normalized.toLocaleLowerCase() : normalized
 }
 
+function isProjectCopy({ scope }: ProviderExtensionItem): boolean {
+  return scope === 'project' || scope === 'local' || scope === 'workspace'
+}
+
 interface Draft {
   readonly key: string
   readonly kind: ProviderExtensionKind
@@ -76,7 +84,8 @@ interface Draft {
 function toInstall(copy: InstalledCopy, nativeSkill: SkillDto | undefined): SkillItemInstall {
   const { provider, item } = copy
   const toolName = skillToolNames[provider]
-  const base = { id: digest('copy', provider, item.kind, item.scope ?? '', item.id), toolName }
+  // 两个项目里同名的两份编号也不同：界面手里还是上一个项目的编号时，点不到这个项目的。
+  const base = { id: digest('copy', provider, item.kind, item.scope ?? '', item.id, copy.projectRoot ?? ''), toolName }
   if (provider === 'codex' && item.kind === 'skill') {
     // 读完以后被删掉、挪走的，列着给客户看，但哪个按钮都不给：说不准会动到哪一份。
     if (!nativeSkill) return { ...base, enabled: item.enabled, canToggle: false, canRemove: false }
@@ -87,11 +96,10 @@ function toInstall(copy: InstalledCopy, nativeSkill: SkillDto | undefined): Skil
     }
   }
   const builtin = item.scope === 'builtin'
-  const project = item.scope === 'project' || item.scope === 'local' || item.scope === 'workspace'
   const canRemove = !builtin && item.operations.uninstall
   const canToggle = !builtin && (provider === 'codex' && item.kind === 'plugin' ? true : item.operations[item.enabled ? 'disable' : 'enable'])
   const note = builtin ? `随 ${toolName} 更新`
-    : project ? '仅在当前项目中使用'
+    : isProjectCopy(item) ? '仅在当前项目中使用'
       : item.kind === 'mcp' && !canRemove ? '由其他插件带来'
         : item.kind === 'skill' && !canRemove ? '请在它所在的工具中移除' : undefined
   return { ...base, enabled: item.enabled, canToggle, canRemove, ...(note ? { note } : {}) }
@@ -144,7 +152,12 @@ export function buildSkillsTable(
       }
       drafts.set(key, draft)
       if (!draft.summary && item.kind !== 'mcp') draft.summary = item.description.trim().slice(0, maximumSummary)
-      draft.copies.push({ provider, item, ...(nativeSkill ? { nativeSkillPath: nativeSkill.path } : {}) })
+      draft.copies.push({
+        provider,
+        item,
+        ...(nativeSkill ? { nativeSkillPath: nativeSkill.path } : {}),
+        ...(isProjectCopy(item) ? { projectRoot: reading.projectRoot ?? null } : {}),
+      })
     }
   }
   const copies = new Map<string, InstalledCopy>()
