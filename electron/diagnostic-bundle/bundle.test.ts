@@ -1,0 +1,220 @@
+import { inflateRawSync } from 'node:zlib'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { describe, expect, it } from 'vitest'
+import type { DiagnosticsReport } from '../diagnostics'
+import type { RuntimeLogEntry } from '../runtime-log'
+import { buildDiagnosticBundle, diagnosticBundleFileName, type BundleHealthItem, type DiagnosticBundleSources } from './bundle'
+import { createBundleRedactor, type BundleRedactionContext } from './redactor'
+import { buildZip } from './zip'
+
+const relayKey = 'sk-test-0123456789abcdefABCDEF'
+const deepSeekKey = 'ds-customer-key-7f3a9c'
+const prompt = '帮我写一封给客户的催款信'
+const imageBase64 = Buffer.from('fake png pixels '.repeat(20)).toString('base64')
+const now = new Date('2026-12-26T11:30:05.123Z')
+
+const windowsContext: BundleRedactionContext = {
+  userHome: 'C:\\Users\\Alice Zhang',
+  codexHome: 'C:\\Users\\Alice Zhang\\.codex',
+  identityNames: ['Alice Zhang', 'ALICE-DESKTOP'],
+  secrets: [relayKey, deepSeekKey],
+}
+
+function readZip(content: Buffer): Map<string, string> {
+  const files = new Map<string, string>()
+  let offset = 0
+  while (content.readUInt32LE(offset) === 0x04034b50) {
+    const size = content.readUInt32LE(offset + 18)
+    const nameLength = content.readUInt16LE(offset + 26)
+    const start = offset + 30 + nameLength
+    files.set(content.toString('ascii', offset + 30, start), inflateRawSync(content.subarray(start, start + size)).toString('utf8'))
+    offset = start + size
+  }
+  return files
+}
+
+function entry(overrides: Partial<RuntimeLogEntry>): RuntimeLogEntry {
+  return { id: '1', timestamp: '2026-12-26T11:00:00.000Z', level: 'error', source: 'install', event: 'install.failed', message: '安装失败', detail: null, ...overrides }
+}
+
+const poison = [
+  `Authorization: Bearer ${relayKey}`,
+  `key ${deepSeekKey}`,
+  'C:\\Users\\Alice Zhang\\Documents\\报价\\a.txt',
+  '"C:\\\\Users\\\\Alice Zhang\\\\Documents\\\\b.txt"',
+  'file:///C:/Users/Alice%20Zhang/c.png',
+  'C:\\Users\\ALICEZ~1\\AppData\\Local\\Temp\\d.log',
+  'ALICE-DESKTOP\\Alice Zhang',
+  'https://cos.example.com/a.zip?q-sign-algorithm=sha1&q-signature=deadbeefdeadbeef',
+  'q-sign-time=1700000000;1700003600&q-signature=deadbeefdeadbeef X-Amz-Signature=cafebabecafebabe',
+  'app_secret=feishuSecretValue12345 "tenant_access_token":"t-g1044abcdefghijklmnopqrstuvwxyz"',
+  'bot_token=wechatBotToken998877',
+  `data:image/png;base64,${imageBase64}`,
+  'alice.zhang@example.com',
+].join(' | ')
+
+const forbidden = [
+  relayKey, deepSeekKey, 'Alice', 'ALICE', 'deadbeef', 'cafebabe', 'feishuSecretValue', 'g1044abcdef', 'wechatBotToken',
+  imageBase64.slice(0, 40), prompt, 'alice.zhang',
+]
+
+function poisonedReport(): DiagnosticsReport {
+  return {
+    version: 1,
+    generatedAt: now.toISOString(),
+    durationMs: 10,
+    counts: { pass: 0, warn: 1, fail: 0, error: 0 },
+    items: [{ code: 'DISK_SPACE', title: '磁盘空间', state: 'warn', summary: poison, details: { path: poison, apiKey: 'plain-value', free: 3 }, durationMs: 3 }],
+  }
+}
+
+function poisonedHealth(): Promise<readonly BundleHealthItem[]> {
+  return Promise.resolve([{ id: `req-${prompt}`, state: poison, code: poison, version: poison, at: poison, count: 2 }, { id: 'request-12345678-abcdefgh', state: 'timeout', code: 'ETIMEDOUT' }])
+}
+
+function sources(overrides: Partial<DiagnosticBundleSources> = {}): DiagnosticBundleSources {
+  return {
+    environment: async () => ({ appVersion: '1.0.0', site: 'xm', platform: 'win32', arch: 'x64', osRelease: '10.0.26100' }),
+    diagnostics: async () => poisonedReport(),
+    logs: async () => [
+      entry({ message: poison, detail: { path: poison, code: 'EACCES', prompt, reason: prompt } }),
+      entry({ source: 'chat', event: 'chat.failed', message: prompt, detail: { prompt, status: 500 } }),
+      entry({ source: 'canvas', event: 'canvas.image.failed', message: `${prompt} ${poison}`, detail: { statusCode: 502 } }),
+      entry({ source: 'brand-new-source', event: 'x.failed', message: prompt }),
+      entry({ level: 'debug', message: 'debug only' }),
+    ],
+    billing: poisonedHealth, daemon: poisonedHealth, mcpRelay: poisonedHealth,
+    eventLoop: poisonedHealth, canvasConfig: poisonedHealth, speechAndUpscale: poisonedHealth,
+    ...overrides,
+  }
+}
+
+describe('diagnostic bundle', () => {
+  it('leaks no key, prompt, media, signed URL or user name into any file (M06-T08)', async () => {
+    const bundle = await buildDiagnosticBundle(sources(), createBundleRedactor(windowsContext), now)
+    const files = readZip(bundle.content)
+    expect([...files.keys()]).toEqual([
+      'manifest.json',
+      '01-xingmang-core/system-diagnostics.json', '01-xingmang-core/main-runtime.log', '01-xingmang-core/billing-reconcile-meta.json',
+      '02-orca-daemon-mcp/daemon-lifecycle.json', '02-orca-daemon-mcp/mcp-relay-health.json', '02-orca-daemon-mcp/event-loop-stalls.json',
+      '03-canvas-runtime/canvas-config-verdicts.json', '03-canvas-runtime/canvas-protocol-errors.log', '03-canvas-runtime/speech-and-upscale-health.json',
+    ])
+    for (const [name, content] of files) {
+      for (const value of forbidden) expect(content.includes(value), `${name} contains ${value}`).toBe(false)
+      expect(name.includes('Alice')).toBe(false)
+    }
+    expect(bundle.missing).toEqual([])
+    for (const [name, content] of files) if (name.endsWith('.json')) expect(() => JSON.parse(content), name).not.toThrow()
+  })
+
+  it('keeps what support needs to read', async () => {
+    const files = readZip((await buildDiagnosticBundle(sources(), createBundleRedactor(windowsContext), now)).content)
+    const log = files.get('01-xingmang-core/main-runtime.log')!
+    expect(log).toContain('ERROR install/install.failed')
+    expect(log).toContain('"code":"EACCES"')
+    expect(log).toContain('chat/chat.failed [略去 12 字] {"status":500}')
+    expect(log).not.toContain('debug only')
+    expect(files.get('03-canvas-runtime/canvas-protocol-errors.log')).toContain('"statusCode":502')
+    expect(files.get('01-xingmang-core/billing-reconcile-meta.json')).toContain('"id": "abcdefgh"')
+    const manifest = JSON.parse(files.get('manifest.json')!)
+    expect(manifest).toMatchObject({ formatVersion: 1, environment: { appVersion: '1.0.0', site: 'xm', platform: 'win32' }, missing: [] })
+    expect(manifest.hardExclusions).toContain('chat-content')
+  })
+
+  it('keeps the Linux distribution, session and tray summary', async () => {
+    const files = readZip((await buildDiagnosticBundle(sources({
+      environment: async () => ({ appVersion: '1.0.0', site: null, platform: 'linux', arch: 'x64', osRelease: '6.8.0', linux: { distribution: 'Ubuntu 24.04.1 LTS', session: 'wayland', trayAvailable: false } }),
+    }), createBundleRedactor({ userHome: '/home/zhang', codexHome: '/home/zhang/.codex', identityNames: ['zhang'], secrets: [] }), now)).content)
+    expect(JSON.parse(files.get('manifest.json')!).environment.linux).toEqual({ distribution: 'Ubuntu 24.04.1 LTS', session: 'wayland', trayAvailable: false })
+  })
+
+  it('says which parts are not connected or could not be read instead of failing the whole bundle', async () => {
+    const bundle = await buildDiagnosticBundle({
+      ...sources(),
+      billing: undefined,
+      diagnostics: async () => { throw new Error('C:\\Users\\Alice Zhang\\broken') },
+    }, createBundleRedactor(windowsContext), now)
+    const files = readZip(bundle.content)
+    expect(JSON.parse(files.get('01-xingmang-core/billing-reconcile-meta.json')!)).toEqual({ status: 'not-connected' })
+    expect(JSON.parse(files.get('01-xingmang-core/system-diagnostics.json')!)).toEqual({ status: 'failed' })
+    expect(bundle.missing).toEqual(['01-xingmang-core/system-diagnostics.json'])
+  })
+
+  it('withholds a file rather than shipping one that still contains a known secret', async () => {
+    const redactor = createBundleRedactor(windowsContext)
+    const bundle = await buildDiagnosticBundle(sources(), { ...redactor, value: (value) => value, text: (value) => value }, now)
+    const files = readZip(bundle.content)
+    expect(files.get('01-xingmang-core/system-diagnostics.json')).toBe('{"status":"withheld"}\n')
+    expect(files.get('01-xingmang-core/main-runtime.log')).toBe('withheld\n')
+    expect(bundle.missing).toContain('01-xingmang-core/main-runtime.log')
+  })
+
+  it('names the file by UTC time only', () => {
+    expect(diagnosticBundleFileName(now)).toBe('xingmang-diagnostics-20261226-113005Z.zip')
+  })
+})
+
+describe('bundle redactor', () => {
+  it('hides non-ASCII and spaced user names in every spelling', () => {
+    const redactor = createBundleRedactor({ userHome: 'C:\\Users\\张三', codexHome: 'D:\\codex', identityNames: ['张三', 'zhangsan-pc'], secrets: [] })
+    const text = redactor.text(`C:\\Users\\张三\\a.txt D:\\张三的资料\\b.txt ${encodeURIComponent('张三')} ZHANGSAN-PC /home/张三/x`)
+    expect(text).not.toMatch(/张三|zhangsan|%E5%BC%A0/i)
+  })
+
+  it('hides other people\'s folders and keeps API paths and relative paths readable', () => {
+    const redactor = createBundleRedactor({ userHome: '/Users/li', codexHome: '/Users/li/.codex', identityNames: ['li'], secrets: [] })
+    expect(redactor.text('open /Users/li/Desktop/a.txt')).toBe('open ~/Desktop/a.txt')
+    expect(redactor.text('open /Users/wang/My Files/a.txt')).toBe('open [ABSOLUTE_PATH]/a.txt')
+    expect(redactor.text('E:\\work\\secret plan\\a.txt')).toBe('[ABSOLUTE_PATH]/a.txt')
+    expect(redactor.text('\\\\nas\\share\\a.txt')).toBe('[ABSOLUTE_PATH]/a.txt')
+    expect(redactor.text('POST /v1/messages 502')).toBe('POST /v1/messages 502')
+    expect(redactor.text('dist/main.js, 12:30')).toBe('dist/main.js, 12:30')
+  })
+
+  it('never keeps a secret or the home folder, with random inputs', () => {
+    const redactor = createBundleRedactor(windowsContext)
+    const piece = fc.oneof(
+      fc.string({ maxLength: 12 }),
+      fc.constantFrom(relayKey, deepSeekKey, windowsContext.userHome, 'Alice Zhang', '\\', '"', "'", ' ', '=', 'token', ':', '\n', '/', 'C:\\', 'sk-', '&'),
+    )
+    fc.assert(fc.property(fc.array(piece, { maxLength: 10 }), (pieces) => {
+      const input = pieces.join('')
+      const output = redactor.text(input)
+      expect(output.includes(relayKey)).toBe(false)
+      expect(output.includes(deepSeekKey)).toBe(false)
+      expect(redactor.isClean(JSON.stringify(redactor.value({ input })))).toBe(true)
+    }), { numRuns: 500 })
+  })
+
+  it('reads a long line once', () => {
+    const redactor = createBundleRedactor(windowsContext)
+    const started = Date.now()
+    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-']) redactor.text(filler.repeat(20_000))
+    expect(Date.now() - started).toBeLessThan(5_000)
+  })
+})
+
+describe('zip', () => {
+  it('refuses names that could leave the folder or carry a user name', () => {
+    for (const name of ['../a.txt', '/a.txt', 'C:/a.txt', 'a\\b.txt', '张三.txt', '']) {
+      expect(() => buildZip([{ name, content: Buffer.from('x') }], now)).toThrow('文件名不对')
+    }
+    expect(() => buildZip([{ name: 'a.txt', content: Buffer.alloc(0) }, { name: 'a.txt', content: Buffer.alloc(0) }], now)).toThrow('重名')
+  })
+
+  it.runIf(process.platform === 'linux')('is accepted by a real unzip implementation', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-bundle-'))
+    try {
+      const file = path.join(directory, 'a.zip')
+      fs.writeFileSync(file, buildZip([{ name: 'manifest.json', content: Buffer.from('{}') }, { name: '01-a/b.log', content: Buffer.from('中文\n'.repeat(1000)) }], now))
+      const listed = execFileSync('python3', ['-I', '-c', 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(z.testzip(), z.namelist(), len(z.read("01-a/b.log")))', file], { encoding: 'utf8' })
+      expect(listed.trim()).toBe("None ['manifest.json', '01-a/b.log'] 7000")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
