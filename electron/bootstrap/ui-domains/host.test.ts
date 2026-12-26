@@ -67,6 +67,7 @@ function createFixture(overrides: {
     notify: vi.fn(),
     sessionFetch: vi.fn(),
     routedRelayFetch: vi.fn(),
+    support: {} as never,
     urlPolicy: { rendererRoot: '/repo/dist-panels', devServerUrl: 'http://127.0.0.1:5173/' },
     ipcMain: { handle: (channel, handler) => { handlers.set(channel, handler) }, removeHandler: (channel) => { handlers.delete(channel) } },
     definitions: { example: exampleDomain },

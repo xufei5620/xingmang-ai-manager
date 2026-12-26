@@ -141,6 +141,11 @@ const uiDomainMethods = {
   // 软件更新（updates）
 
   // 帮助和诊断（diagnostics）
+  diagnostics: [
+    'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
+    'listLogs', 'openLogFolder', 'exportLogs', 'exportBundle', 'revealExport',
+    'getServiceStatus', 'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+  ],
 
 } as const satisfies { readonly [TId in keyof UiDomainServices]: ReadonlyArray<UiDomainMethodName<UiDomainServices[TId]>> }
 

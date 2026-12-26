@@ -3,6 +3,7 @@ import type { AccountWorkGate } from '../../account-work-gate'
 import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
 import type { UiBillingClient } from '../ui-services'
+import type { UiSupportHost } from '../ui-support-host'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
 import type { RuntimeLogStore } from '../../runtime-log'
 import type { SystemService } from '../../system-service'
@@ -43,6 +44,8 @@ export interface UiDomainHostParts {
   readonly sessionFetch: typeof fetch
   /** 发给中转站的请求，走哪条线路由它换。 */
   readonly routedRelayFetch: typeof fetch
+  /** 检测、日志、联系客服、诊断包用的本机那几样，跟账号无关。 */
+  readonly support: UiSupportHost
 }
 
 export interface UiDomainEnvironment extends UiDomainHostParts {

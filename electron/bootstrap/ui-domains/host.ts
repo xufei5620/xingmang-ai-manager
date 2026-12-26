@@ -74,6 +74,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     notify: options.notify,
     sessionFetch: options.sessionFetch,
     routedRelayFetch: options.routedRelayFetch,
+    support: options.support,
     captureAccount() {
       const lease = transitioning || disposed ? null : readAccountLease()
       if (!lease) return null

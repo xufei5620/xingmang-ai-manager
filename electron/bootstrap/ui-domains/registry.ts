@@ -49,5 +49,6 @@
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）
+export { createDiagnosticsRuntime as diagnostics } from './diagnostics'
 
 export {}

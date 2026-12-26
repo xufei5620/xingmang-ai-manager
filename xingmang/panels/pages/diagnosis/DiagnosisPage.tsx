@@ -97,6 +97,11 @@ export function DiagnosisPage(props: DiagnosisPageProps) {
     if (result) onNotify({ text: result.ok ? `${item.name} 已安装` : result.message })
   }
 
+  async function exportBundle(save: NonNullable<DiagnosisPageProps['onExportBundle']>) {
+    const result = await actions.run('bundle', () => save(), '诊断包生成失败，请重试')
+    if (result) onNotify({ text: result.ok ? `诊断包已保存到${result.folderLabel}` : result.message })
+  }
+
   return (
     <div className="page-surface diagnosis-page">
       <PageHeader title="检测修复" back={props.back} />
@@ -181,10 +186,12 @@ export function DiagnosisPage(props: DiagnosisPageProps) {
               </>
             )}
 
-            {!running && (props.onOpenLogs || props.onContactSupport) && (
+            {!running && (props.onOpenLogs || props.onExportBundle || props.onContactSupport) && (
               <div className="page-links">
                 {props.onOpenLogs && <Button variant="quiet" onClick={props.onOpenLogs}>运行日志</Button>}
-                {props.onOpenLogs && props.onContactSupport && <i className="page-rule" />}
+                {props.onOpenLogs && props.onExportBundle && <i className="page-rule" />}
+                {props.onExportBundle && <Button variant="quiet" disabled={actions.isBusy('bundle')} onClick={() => props.onExportBundle && void exportBundle(props.onExportBundle)}>{actions.isBusy('bundle') ? '正在导出' : '导出诊断包'}</Button>}
+                {(props.onOpenLogs || props.onExportBundle) && props.onContactSupport && <i className="page-rule" />}
                 {props.onContactSupport && <Button variant="quiet" onClick={props.onContactSupport}>联系客服</Button>}
               </div>
             )}

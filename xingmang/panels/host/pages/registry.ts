@@ -53,5 +53,6 @@
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）
+export { helpPage } from './HelpHostPage'
 
 export {}

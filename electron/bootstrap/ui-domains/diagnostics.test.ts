@@ -1,0 +1,305 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { DiagnosticItem, DiagnosticsProgress, DiagnosticsReport } from '../../diagnostics'
+import type { RuntimeLogEntry } from '../../runtime-log'
+import type { DiagnosticsDomainEvent } from '../../ui-bridge/core/diagnostics-contract'
+import { diagnosticsDomain } from '../../ui-bridge/domains/diagnostics'
+import type { UiSupportHost } from '../ui-support-host'
+import { createDiagnosticsRuntime, readInstallPercent, resolveExportPath } from './diagnostics'
+import type { UiDomainEnvironment } from './types'
+
+const relayKey = 'sk-test-0123456789abcdefABCDEF'
+const directories: string[] = []
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+})
+
+function item(code: string, overrides: Partial<DiagnosticItem> = {}): DiagnosticItem {
+  return { code, title: code, state: 'pass', summary: '正常', durationMs: 1, ...overrides }
+}
+
+function report(items: DiagnosticItem[]): DiagnosticsReport {
+  return { version: 1, generatedAt: '2026-12-26T11:00:00.000Z', durationMs: 1, counts: { pass: 0, warn: 0, fail: 0, error: 0 }, items }
+}
+
+const dotenv = item('CODEX_DOTENV', { state: 'warn', summary: '有额外设置', details: { fix: 'set-aside-codex-dotenv' } })
+const overrides = item('PROVIDER_ENVIRONMENT_OVERRIDE', { state: 'fail', details: { fix: 'clear-user-overrides' } })
+
+function logEntry(id: string, overridden: Partial<RuntimeLogEntry> = {}): RuntimeLogEntry {
+  return { id, timestamp: `2026-12-26T11:00:0${id}.000Z`, level: 'info', source: 'install', event: 'x', message: `第 ${id} 条`, detail: null, ...overridden }
+}
+
+function createFixture(overridden: Partial<UiSupportHost> = {}) {
+  const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-support-'))
+  directories.push(downloads)
+  const support: UiSupportHost = {
+    appVersion: '1.0.0',
+    systemName: async () => 'Windows 11',
+    osRelease: '10.0.26100',
+    arch: 'x64',
+    userHome: 'C:\\Users\\Alice',
+    codexHome: 'C:\\Users\\Alice\\.codex',
+    identityNames: ['Alice'],
+    redactionSecrets: () => [relayKey],
+    runCheck: vi.fn(async () => report([dotenv, overrides, item('DISK_SPACE')])),
+    latestReport: () => null,
+    fix: vi.fn(async (_kind, onMoved) => {
+      onMoved?.({ source: 'a', target: 'b' })
+      return { fixed: 1, machineRemaining: false }
+    }),
+    restoreSetAside: vi.fn(async () => undefined),
+    clearStaleProxy: vi.fn(async () => ({ cleared: [], machineRemaining: false })),
+    readLogs: async () => [logEntry('1'), logEntry('2', { message: `失败 C:\\Users\\Alice\\a.txt ${relayKey}`, level: 'error', detail: { path: 'C:\\Users\\Alice\\b.txt', stack: 'x' } }), logEntry('3', { level: 'debug' })],
+    buildFeedbackReport: async () => `报告 ${relayKey} C:\\Users\\Alice`,
+    openLogFolder: vi.fn(async () => undefined),
+    readServiceStatus: async () => ({ maintenance: null }),
+    openExternal: vi.fn(async () => undefined),
+    downloadsDirectory: () => downloads,
+    revealFile: vi.fn(async () => undefined),
+    confirm: vi.fn(async () => true),
+    captureWindow: async () => Buffer.from('png'),
+    linuxDesktop: async () => null,
+    copy: vi.fn(async (_text: string, image?: Buffer) => image !== undefined),
+    ...overridden,
+  }
+  const systemService = {
+    installPythonRuntime: vi.fn(async (target: { send(channel: string, payload: unknown): void }) => {
+      target.send('runtime:python-install-progress', { percent: 40, message: 'C:\\Users\\Alice' })
+      return { installed: true }
+    }),
+    installCli: vi.fn(async () => undefined),
+    installNodeRuntime: vi.fn(async () => ({ installed: true })),
+  }
+  const runtime = createDiagnosticsRuntime({
+    support,
+    systemService,
+    platform: 'win32',
+    runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    readAccountLease: () => ({ siteId: 'xm', userId: 7, sessionRevision: 1 }),
+  } as unknown as UiDomainEnvironment)
+  const events: DiagnosticsDomainEvent[] = []
+  runtime.service.subscribe((event) => events.push(event))
+  const settled = (count = 1) => vi.waitFor(() => {
+    const found = events.filter((event) => event.type === 'action-settled')
+    expect(found).toHaveLength(count)
+    return found[count - 1]
+  })
+  const state = async () => {
+    const result = await runtime.service.getCheckState()
+    if (!result.ok) throw new Error('no state')
+    return result.data
+  }
+  const check = async () => {
+    await runtime.service.startCheck()
+    await vi.waitFor(async () => expect((await state()).run.status).toBe('done'))
+  }
+  return { runtime, service: runtime.service, support, systemService, downloads, events, settled, state, check }
+}
+
+describe('diagnostics domain', () => {
+  it('sorts a finished check into problems, optional tools and healthy items', async () => {
+    const fixture = createFixture({ runCheck: async () => report([
+      item('RUNTIME_NPM', { state: 'fail', details: { installed: false } }),
+      item('RUNTIME_NODE', { state: 'fail', details: { installed: false } }),
+      item('RUNTIME_PYTHON', { title: 'Python', state: 'warn', details: { installed: false } }),
+      item('XINGMANG_NETWORK', { title: '星芒 AI 网络', state: 'fail', summary: '请检查网络' }),
+      dotenv,
+      item('DISK_SPACE', { title: '磁盘空间', summary: '剩余 10 GB' }),
+    ]) })
+    await fixture.check()
+    const state = await fixture.state()
+    expect(state.issues.map(({ id, fixable }) => [id, fixable])).toEqual([['node', true], ['codex-dotenv', true], ['xingmang-network', false]])
+    expect(state.issues[2]).toMatchObject({ title: '星芒 AI 网络', remedy: '请检查网络' })
+    expect(state.optional).toEqual([{ id: 'python', name: 'Python', status: { kind: 'missing' } }])
+    expect(state.healthy).toEqual([{ id: 'disk', name: '磁盘空间', detail: '剩余 10 GB' }])
+  })
+
+  it('drops the result of a check the customer stopped', async () => {
+    let finish!: (value: DiagnosticsReport) => void
+    let progress!: (value: DiagnosticsProgress) => void
+    const fixture = createFixture({ runCheck: (_options, onProgress) => {
+      progress = onProgress!
+      return new Promise((resolve) => { finish = resolve })
+    } })
+    await fixture.service.startCheck()
+    progress({ completed: 3, total: 9, title: '磁盘空间' })
+    await fixture.service.stopCheck()
+    finish(report([dotenv]))
+    await Promise.resolve()
+    expect(await fixture.state()).toMatchObject({ run: { status: 'stopped', completed: 3, total: 9 }, issues: [] })
+  })
+
+  it('counts a fix only after the item was checked again, and can undo it', async () => {
+    const runCheck = vi.fn(async (options: { onlyCodes?: readonly string[] }) => report(options.onlyCodes ? [item('CODEX_DOTENV')] : [dotenv]))
+    const fixture = createFixture({ runCheck })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
+    expect(await fixture.settled()).toMatchObject({ ok: true })
+    expect(runCheck).toHaveBeenLastCalledWith({ onlyCodes: ['CODEX_DOTENV'] })
+    expect(await fixture.state()).toMatchObject({ issues: [], fixed: [{ id: 'codex-dotenv', undoable: true }], healthy: [] })
+
+    runCheck.mockImplementation(async () => report([dotenv]))
+    await fixture.service.undoFix({ issueId: 'codex-dotenv' })
+    expect(await fixture.settled(2)).toMatchObject({ ok: true })
+    expect(fixture.support.restoreSetAside).toHaveBeenCalledWith({ source: 'a', target: 'b' })
+    expect(await fixture.state()).toMatchObject({ issues: [{ id: 'codex-dotenv' }], fixed: [] })
+  })
+
+  it('keeps the problem when it is still there after the fix', async () => {
+    const fixture = createFixture({ runCheck: async () => report([dotenv]) })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
+    expect(await fixture.settled()).toMatchObject({ ok: false, customerMessage: expect.stringContaining('仍然存在') })
+    expect(await fixture.state()).toMatchObject({ issues: [{ id: 'codex-dotenv' }], fixed: [] })
+  })
+
+  it('deletes settings only after the customer agrees in a system dialog', async () => {
+    const fixture = createFixture({ confirm: async () => false })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'provider-environment-override' })
+    expect(await fixture.settled()).toEqual({ type: 'action-settled', actionId: expect.any(String), ok: false, canceled: true })
+    expect(fixture.support.fix).not.toHaveBeenCalled()
+  })
+
+  it('refuses a fix or an install the main process did not find itself', async () => {
+    const fixture = createFixture()
+    await fixture.check()
+    for (const issueId of ['disk', 'constructor', 'unknown']) expect(await fixture.service.fixIssue({ issueId })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(await fixture.service.installOptional({ itemId: 'python' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(fixture.systemService.installPythonRuntime).not.toHaveBeenCalled()
+  })
+
+  it('does one change at a time', async () => {
+    let finish!: () => void
+    const fixture = createFixture({ fix: () => new Promise((resolve) => { finish = () => resolve({ fixed: 1, machineRemaining: false }) }) })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
+    expect(await fixture.service.fixIssue({ issueId: 'provider-environment-override' })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+    expect(await fixture.service.startCheck()).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+    expect(fixture.runtime.activeWork?.()).toContainEqual({ label: '修复', count: 1 })
+    finish()
+    await fixture.settled()
+  })
+
+  it('reports install progress as a number only and shows the tool as installed', async () => {
+    const fixture = createFixture({ runCheck: async () => report([item('RUNTIME_PYTHON', { title: 'Python', state: 'warn', details: { installed: false } })]) })
+    await fixture.check()
+    await fixture.service.installOptional({ itemId: 'python' })
+    await fixture.settled()
+    expect(fixture.events).toContainEqual({ type: 'check-changed', state: expect.objectContaining({ optional: [{ id: 'python', name: 'Python', status: { kind: 'installing', percent: 40 } }] }) })
+    expect((await fixture.state()).optional).toEqual([{ id: 'python', name: 'Python', status: { kind: 'installed' } }])
+    expect(JSON.stringify(fixture.events)).not.toContain('Alice')
+  })
+
+  it('clears what belongs to the previous customer when the account changes', async () => {
+    const fixture = createFixture()
+    await fixture.check()
+    const info = await fixture.service.createSupportReport()
+    if (!info.ok) throw new Error('no report')
+    fixture.runtime.accountChanged?.({ lease: null, previous: null, userChanged: false })
+    expect((await fixture.state()).run.status).toBe('done')
+    fixture.runtime.accountChanged?.({ lease: null, previous: null, userChanged: true })
+    expect(await fixture.state()).toMatchObject({ run: { status: 'idle' }, issues: [], healthy: [] })
+    expect(await fixture.service.copySupportMessage({ topic: 'problem', text: 'x', reportId: info.data.reportId, screenshotId: null }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it('shows and exports logs without the key, the home folder or stack traces', async () => {
+    const fixture = createFixture()
+    const logs = await fixture.service.listLogs()
+    if (!logs.ok) throw new Error('no logs')
+    expect(logs.data.map(({ id }) => id)).toEqual(['2', '1'])
+    expect(JSON.stringify(logs.data)).not.toMatch(/Alice|sk-test|stack/)
+    const exported = await fixture.service.exportLogs({ entryIds: ['2', 'missing'] })
+    expect(exported).toMatchObject({ ok: true, data: { count: 1, folderLabel: '下载' } })
+    expect(JSON.stringify(exported)).not.toContain(fixture.downloads)
+    const [name] = fs.readdirSync(fixture.downloads)
+    const content = fs.readFileSync(path.join(fixture.downloads, name), 'utf8')
+    expect(content).toContain('[错误] 失败 ~')
+    expect(content).not.toMatch(/Alice|sk-test|第 1 条/)
+  })
+
+  it('exports the bundle and opens only files it exported itself', async () => {
+    const fixture = createFixture()
+    const result = await fixture.service.exportBundle()
+    if (!result.ok) throw new Error('no bundle')
+    const [name] = fs.readdirSync(fixture.downloads)
+    expect(name).toMatch(/^xingmang-diagnostics-\d{8}-\d{6}Z\.zip$/)
+    await fixture.service.revealExport({ exportId: result.data.exportId })
+    expect(fixture.support.revealFile).toHaveBeenCalledWith(path.join(fixture.downloads, name))
+    expect(await fixture.service.revealExport({ exportId: 'C:\\Windows\\system32' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+  })
+
+  it('copies exactly the report that was previewed, with secrets removed from the typed text', async () => {
+    const fixture = createFixture()
+    const info = await fixture.service.createSupportReport()
+    const shot = await fixture.service.captureWindow()
+    if (!info.ok || !shot.ok) throw new Error('no report')
+    expect(info.data.report).not.toMatch(/Alice|sk-test/)
+    expect(await fixture.service.copySupportMessage({ topic: 'billing', text: `没到账 ${relayKey}`, reportId: info.data.reportId, screenshotId: shot.data.screenshotId }))
+      .toEqual({ ok: true, data: { screenshotIncluded: true } })
+    const [text] = vi.mocked(fixture.support.copy).mock.calls[0]
+    expect(text).toContain(info.data.report)
+    expect(text).toContain('没到账')
+    expect(text).not.toContain(relayKey)
+  })
+
+  it('does not call the service healthy when its status could not be read', async () => {
+    expect(await createFixture({ readServiceStatus: async () => null }).service.getServiceStatus()).toMatchObject({ ok: false })
+    expect(await createFixture({ readServiceStatus: async () => ({ maintenance: { message: null } }) }).service.getServiceStatus())
+      .toMatchObject({ ok: true, data: { services: expect.arrayContaining([{ id: 'chat', state: 'maintenance' }]) } })
+  })
+
+  it('leaves no listener and sends nothing after dispose', async () => {
+    const fixture = createFixture()
+    fixture.runtime.dispose?.()
+    await fixture.service.startCheck()
+    expect(fixture.events).toEqual([])
+  })
+})
+
+describe('diagnostics input', () => {
+  it('refuses a missing field, an extra field and a wrong type on every method', () => {
+    const valid: Record<string, Record<string, unknown>> = {
+      fixIssue: { issueId: 'node' },
+      undoFix: { issueId: 'node' },
+      installOptional: { itemId: 'git' },
+      exportLogs: { entryIds: ['1'] },
+      revealExport: { exportId: 'a' },
+      copySupportMessage: { topic: 'problem', text: 'x', reportId: null, screenshotId: null },
+      copyText: { text: 'x' },
+      openLink: { link: 'support' },
+    }
+    const withInput = Object.entries(diagnosticsDomain.methods).filter(([, { input }]) => input !== 'none')
+    expect(withInput.map(([name]) => name).sort()).toEqual(Object.keys(valid).sort())
+    for (const [name, { input }] of withInput) {
+      const parse = input as (value: unknown) => unknown
+      expect(parse(valid[name])).toEqual(valid[name])
+      expect(() => parse({ ...valid[name], extra: 1 }), name).toThrow()
+      for (const key of Object.keys(valid[name])) {
+        const { [key]: _removed, ...rest } = valid[name]
+        expect(() => parse(rest), `${name} without ${key}`).toThrow()
+        expect(() => parse({ ...valid[name], [key]: 7 }), `${name} with a number as ${key}`).toThrow()
+      }
+      expect(() => parse(undefined), name).toThrow()
+    }
+    expect(() => (diagnosticsDomain.methods.openLink.input as (value: unknown) => unknown)({ link: 'https://evil.example' })).toThrow()
+  })
+})
+
+describe('diagnostics helpers', () => {
+  it('never overwrites a file already in the downloads folder', () => {
+    const taken = new Set([path.join('/d', 'a.zip'), path.join('/d', 'a-2.zip')])
+    expect(resolveExportPath('/d', 'a.zip', (file) => taken.has(file))).toBe(path.join('/d', 'a-3.zip'))
+  })
+
+  it('treats an unknown percentage as unknown, not as zero', () => {
+    expect(readInstallPercent({ message: 'x' })).toBeNull()
+    expect(readInstallPercent({ percent: null })).toBeNull()
+    expect(readInstallPercent({ percent: 140 })).toBe(100)
+  })
+})

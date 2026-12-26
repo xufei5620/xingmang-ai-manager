@@ -238,6 +238,7 @@ import {
   v1WindowChrome,
   windowIconFileName,
 } from './window-presentation'
+import { createUiSupportHost } from './bootstrap/ui-support-host'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
@@ -3352,6 +3353,13 @@ if (!hasSingleInstanceLock) {
         notify: (request) => hostNotifier()(request),
         sessionFetch,
         routedRelayFetch,
+        support: createUiSupportHost({
+          diagnostics,
+          codexContext,
+          runtimeLog,
+          readServiceStatus: async () => await serviceStatusMonitor?.refresh() ?? null,
+          mainWindow: () => managedMainWindow,
+        }),
       },
     })
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())
