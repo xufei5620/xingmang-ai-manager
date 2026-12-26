@@ -14,7 +14,7 @@ let base: string
 let folder: ProjectFolder
 
 beforeEach(() => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-plan-')))
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-plan-')))
   fs.mkdirSync(path.join(base, '项目', '资料'), { recursive: true })
   folder = openProjectFolder(path.join(base, '项目'))
 })

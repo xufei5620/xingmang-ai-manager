@@ -146,7 +146,7 @@ function rounds(world: World, purpose: FakeTurn['purpose']): ReadonlyArray<FakeT
 }
 
 beforeEach(() => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-teamwork-')))
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-teamwork-')))
   folder = path.join(base, '经营数据')
   fs.mkdirSync(folder)
   lease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
