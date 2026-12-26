@@ -181,7 +181,9 @@ async function main() {
 // 上传很慢、这段时间服务器一个字没回：HTTP/2 上 Chromium 会先问一声对方还在不在（PING），没等到回应就换一条
 // 连接把整个 POST 再发一次，新建的连接也一样（A41-1）。中间这一层让第一条连接只进不出，上传照样送到服务器。
 const slowBodyBytes = 20 * 1024 * 1024
-const slowBytesPerTick = 120 * 1024
+// 整份要在 PING 失败（约第 20 秒）之前送到，又要让第 10 秒以后还有没写完的，所以按时间算着放行，不按定时器的次数：
+// Windows 的定时器粗，一次放一块会慢一倍。
+const slowBytesPerMs = 1.2 * 1024 * 1024 / 1000
 const oneWayAfterBytes = 256 * 1024
 const cutAfterMs = 26_000
 function createOneWayRelay(port) {
@@ -194,13 +196,17 @@ function createOneWayRelay(port) {
     if (!oneWay) { client.pipe(upstream); upstream.pipe(client); return }
     let sent = 0
     upstream.on('data', (chunk) => { if (sent < oneWayAfterBytes) client.write(chunk) })
+    const startedAt = Date.now()
+    client.on('data', (chunk) => {
+      sent += chunk.length
+      upstream.write(chunk)
+      client.pause()
+      setTimeout(() => client.resume(), Math.max(0, sent / slowBytesPerMs - (Date.now() - startedAt)))
+    })
+    // 真断网时 HTTP/1.1 也是等到连接断才算失败，这里替它断：等过了 HTTP/2 会重发的时候，并且这一份已经收完。
     const timer = setInterval(() => {
-      const chunk = client.read(Math.min(slowBytesPerTick, client.readableLength))
-      if (chunk) { sent += chunk.length; upstream.write(chunk) }
-    }, 100)
-    client.on('readable', () => undefined)
-    // 真断网时 HTTP/1.1 也是等到连接断才算失败，这里替它断。
-    setTimeout(drop, cutAfterMs)
+      if (Date.now() - startedAt >= cutAfterMs && received.length > 0) drop()
+    }, 250)
     client.on('close', () => clearInterval(timer))
   })
 }
