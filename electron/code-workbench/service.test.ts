@@ -1,0 +1,417 @@
+import os from 'node:os'
+import path from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import type { CodeWorkbenchDomainEvent } from '../ui-bridge/core/code-workbench-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
+import { createFakeChat } from './fake-chat.test-support'
+import type { ProjectChanges } from './git-changes'
+import { emptyWorkbench, parseWorkbench, serializeWorkbench, type WorkbenchData, type WorkbenchOwner } from './model'
+import { createCodeWorkbench, type CodeWorkbenchServiceOptions } from './service'
+import type { CodeWorkbenchStore } from './store'
+
+const home = path.join(os.tmpdir(), 'home', 'someone')
+const shop = path.join(home, 'Documents', '小店')
+const site = path.resolve(os.tmpdir(), 'work', '官网')
+
+function createMemoryStore() {
+  const files = new Map<string, string>()
+  const state = { files, failing: false, writes: 0 }
+  const store: CodeWorkbenchStore = {
+    async read({ siteId, userId }) {
+      const content = files.get(`${siteId}:${userId}`)
+      return content === undefined ? emptyWorkbench() : parseWorkbench(JSON.parse(content)) ?? emptyWorkbench()
+    },
+    async write({ siteId, userId }: WorkbenchOwner, data: WorkbenchData) {
+      if (state.failing) throw new Error('disk full')
+      state.writes += 1
+      files.set(`${siteId}:${userId}`, JSON.stringify(serializeWorkbench(data)))
+    },
+  }
+  return { store, ...state, state }
+}
+
+function take<T>(result: UiResult<T>): T {
+  if (!result.ok) throw new Error(result.error.code)
+  return result.data
+}
+
+function createFixture(shared: { disk?: ReturnType<typeof createMemoryStore>; fake?: ReturnType<typeof createFakeChat> } = {}) {
+  const disk = shared.disk ?? createMemoryStore()
+  const fake = shared.fake ?? createFakeChat()
+  let lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  let switching = false
+  let epoch = 0
+  let nextId = 0
+  let clock = Date.parse('2026-12-26T00:00:00.000Z')
+  const timers = new Set<() => void>()
+  const events: CodeWorkbenchDomainEvent[] = []
+  const folders: Array<string | null> = []
+  const options: CodeWorkbenchServiceOptions = {
+    chat: fake.chat,
+    store: disk.store,
+    readChanges: vi.fn(async (): Promise<ProjectChanges> => ({ status: 'ready', files: [], truncated: false })),
+    homeDirectory: home,
+    captureAccount() {
+      if (switching || !lease) return null
+      const captured = lease
+      const started = epoch
+      return { get lease() { return lease ?? captured }, isCurrent: () => !switching && started === epoch }
+    },
+    chooseFolder: vi.fn(async () => folders.shift() ?? null),
+    isFolder: () => true,
+    openFolder: vi.fn(async () => undefined),
+    now: () => new Date(clock += 1_000),
+    createId: () => `id-${nextId += 1}`,
+    setTimer(callback) {
+      timers.add(callback)
+      return () => { timers.delete(callback) }
+    },
+    onError: vi.fn(),
+  }
+  const runtime = createCodeWorkbench(options)
+  runtime.service.subscribe((event) => events.push(event))
+  return {
+    ...runtime, options, disk, fake, events, timers, folders,
+    runTimers() {
+      for (const callback of [...timers]) {
+        timers.delete(callback)
+        callback()
+      }
+    },
+    async addProject(folder = shop) {
+      folders.push(folder)
+      return take(await runtime.service.addProject()).project!
+    },
+    async open(projectId: string, providerId: 'dsh' | 'codex' | 'claude' = 'codex') {
+      return take(await runtime.service.createConversation({ projectId, providerId })).conversationId
+    },
+    async workspace() {
+      return take(await runtime.service.getWorkspace())
+    },
+    beginSwitch() { switching = true },
+    /** 换没换人照公用部分的算法：换了人才加一。 */
+    async finishSwitch(next: UiAccountLease | null) {
+      const changed = next?.userId !== lease?.userId || next?.siteId !== lease?.siteId
+      lease = next
+      if (changed) {
+        epoch += 1
+        runtime.forgetAccount()
+      }
+      switching = false
+      await runtime.followAccount()
+    },
+  }
+}
+
+describe('code workbench projects', () => {
+  it('adds the chosen folder once, without ever handing out its full path', async () => {
+    const fixture = createFixture()
+    const project = await fixture.addProject()
+    expect(project).toMatchObject({ name: '小店', folderLabel: `文档${path.sep}小店`, conversations: [], layout: null })
+    expect((await fixture.addProject()).projectId).toBe(project.projectId)
+    const other = await fixture.addProject(site)
+    expect(other.folderLabel).toBe(`work${path.sep}官网`)
+    expect(take(await fixture.service.addProject())).toEqual({ canceled: true, project: null })
+
+    const workspace = await fixture.workspace()
+    expect(workspace.projects.map(({ name }) => name)).toEqual(['官网', '小店'])
+    expect(JSON.stringify([workspace, fixture.events])).not.toContain(JSON.stringify(path.dirname(shop)).slice(1, -1))
+  })
+
+  it('does not add a folder the conversation service would refuse', async () => {
+    const fixture = createFixture()
+    fixture.fake.refusedFolders.add(shop)
+    fixture.folders.push(shop)
+    expect(await fixture.service.addProject()).toMatchObject({ ok: false, error: { code: 'FOLDER_NOT_ALLOWED' } })
+    expect((await fixture.workspace()).projects).toEqual([])
+  })
+
+  it('takes a project back out when it could not be saved, and opens one folder dialog at a time', async () => {
+    const fixture = createFixture()
+    fixture.disk.state.failing = true
+    fixture.folders.push(shop)
+    expect(await fixture.service.addProject()).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    expect((await fixture.workspace()).projects).toEqual([])
+    fixture.disk.state.failing = false
+
+    let choose!: (folder: string | null) => void
+    vi.mocked(fixture.options.chooseFolder).mockImplementationOnce(() => new Promise((resolve) => { choose = resolve }))
+    const first = fixture.service.addProject()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(take(await fixture.service.addProject())).toEqual({ canceled: true, project: null })
+    choose(shop)
+    expect(take(await first).project?.name).toBe('小店')
+    expect(fixture.options.chooseFolder).toHaveBeenCalledTimes(2)
+  })
+
+  it('removes a project from the list only when nothing in it is still running', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const conversationId = await fixture.open(projectId)
+    take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    fixture.fake.start(conversationId, '开始')
+    expect(await fixture.service.removeProject({ projectId })).toMatchObject({ ok: false, error: { code: 'PROJECT_BUSY' } })
+    fixture.fake.finish('turn-completed', conversationId)
+    take(await fixture.service.removeProject({ projectId }))
+    expect(await fixture.workspace()).toEqual({ projects: [], tasks: [] })
+    expect(await fixture.service.removeProject({ projectId })).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_FOUND' } })
+  })
+
+  it('opens the folder itself and never something that took its place', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    take(await fixture.service.openFolder({ projectId }))
+    expect(fixture.options.openFolder).toHaveBeenCalledWith(shop)
+    Object.assign(fixture.options, { isFolder: () => false })
+    expect(await fixture.service.openFolder({ projectId })).toMatchObject({ ok: false, error: { code: 'FOLDER_MISSING' } })
+    expect(await fixture.service.listChanges({ projectId })).toMatchObject({ ok: false, error: { code: 'FOLDER_MISSING' } })
+    expect(fixture.options.openFolder).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('code workbench conversations', () => {
+  it('opens several conversations in the folder of the project, asking for the folder again each time', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const ids = await Promise.all([fixture.open(projectId, 'codex'), fixture.open(projectId, 'claude'), fixture.open(projectId, 'dsh')])
+    expect(new Set(ids).size).toBe(3)
+    expect(fixture.fake.created.map(({ folder }) => folder)).toEqual([shop, shop, shop])
+    expect((await fixture.workspace()).projects[0].conversations).toMatchObject([
+      { providerId: 'codex', title: '新对话', state: 'idle' }, { providerId: 'claude' }, { providerId: 'dsh' },
+    ])
+  })
+
+  it('names a conversation after the first message and follows what it is doing', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    const state = async () => (await fixture.workspace()).projects[0].conversations[0]
+
+    fixture.fake.start(id, '\n把首页改成蓝色\n再加一个按钮')
+    expect(await state()).toMatchObject({ title: '把首页改成蓝色', state: 'running' })
+    fixture.fake.emit({ type: 'interactive-request-opened', sessionRevision: 1, conversationId: id, request: { kind: 'permission', requestId: 'r1', approval: { command: 'npm  install\nx' } } } as never)
+    expect(await state()).toMatchObject({ state: 'awaiting-approval', approval: { requestId: 'r1', command: 'npm install x' } })
+    fixture.fake.emit({ type: 'interactive-request-resolved', sessionRevision: 1, conversationId: id, requestId: 'r1' })
+    expect(await state()).not.toHaveProperty('approval')
+    fixture.fake.emit({ type: 'interactive-request-opened', sessionRevision: 1, conversationId: id, request: { kind: 'question', requestId: 'r2' } } as never)
+    expect(await state()).toMatchObject({ state: 'awaiting-answer' })
+    fixture.fake.finish('turn-completed', id)
+    expect(await state()).toMatchObject({ state: 'done' })
+
+    fixture.fake.start(id, '第二句')
+    expect(await state()).toMatchObject({ title: '把首页改成蓝色', state: 'running' })
+    fixture.fake.finish('turn-stopped', id, { reason: 'user-stopped' })
+    expect(await state()).toMatchObject({ state: 'stopped' })
+    fixture.fake.finish('turn-stopped', id, { reason: 'insufficient-balance' })
+    expect(await state()).toMatchObject({ state: 'failed', detail: '余额不足' })
+    fixture.fake.finish('turn-failed', id, { error: { code: 'NETWORK_ERROR', customerMessage: '网络连接中断', retryable: true } })
+    expect(await state()).toMatchObject({ state: 'failed', detail: '网络连接中断' })
+  })
+
+  it('gathers the steps of a turn into one event and ignores conversations of other pages', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    fixture.fake.start(id, '开始')
+    fixture.events.length = 0
+    const step = (label: string, conversationId = id) => fixture.fake.emit({ type: 'tool-activity', sessionRevision: 1, conversationId, turnId: 't1', message: { activity: { label } } } as never)
+    step('读取文件')
+    step('修改文件')
+    step('别处的一步', 'elsewhere')
+    expect(fixture.events).toEqual([])
+    expect(fixture.timers.size).toBe(1)
+    fixture.runTimers()
+    expect(fixture.events).toHaveLength(1)
+    expect(fixture.events[0].snapshot.projects[0].conversations[0].detail).toBe('修改文件')
+  })
+
+  it('passes on why an AI cannot be used, and never keeps a conversation that was not opened', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    fixture.fake.controls.refuseCreate = { ok: false, error: { code: 'TOOL_NOT_INSTALLED', customerMessage: '尚未安装 Codex', retryable: false, actionHint: 'install-tool' } }
+    expect(await fixture.service.createConversation({ projectId, providerId: 'codex' })).toEqual({
+      ok: false, error: { code: 'TOOL_UNAVAILABLE', customerMessage: '尚未安装 Codex', retryable: false, actionHint: 'install-tool' },
+    })
+    fixture.fake.controls.refuseCreate = null
+    fixture.fake.refusedFolders.add(shop)
+    expect(await fixture.service.createConversation({ projectId, providerId: 'codex' })).toMatchObject({ ok: false, error: { code: 'FOLDER_MISSING' } })
+    expect((await fixture.workspace()).projects[0].conversations).toEqual([])
+  })
+})
+
+describe('code workbench after a restart', () => {
+  it('still has the projects, conversations and window layout, and hands each conversation back before it is read', async () => {
+    const first = createFixture()
+    const { projectId } = await first.addProject()
+    const [left, right] = [await first.open(projectId, 'codex'), await first.open(projectId, 'claude')]
+    take(await first.service.saveLayout({ projectId, layout: { windowIds: [right, left, 'someone-else', left], focusedId: 'someone-else', maximizedId: left, panel: 'changes', panelWidth: 420 } }))
+    first.fake.start(left, '做到一半')
+    first.fake.start(right, '做完的')
+    first.fake.finish('turn-completed', right)
+    await first.prepareToQuit()
+    first.dispose()
+    first.fake.restart()
+
+    const second = createFixture({ disk: first.disk, fake: first.fake })
+    await second.followAccount()
+    const [project] = (await second.workspace()).projects
+    expect(project.layout).toEqual({ windowIds: [right, left], maximizedId: left, panel: 'changes', panelWidth: 420 })
+    expect(project.conversations).toMatchObject([{ title: '做到一半', state: 'failed', detail: '已中断' }, { title: '做完的', state: 'done' }])
+    expect(second.fake.rooms.size).toBe(0)
+
+    expect(take(await second.service.openConversation({ projectId, conversationId: left }))).toEqual({ resumed: true })
+    expect([...second.fake.rooms]).toEqual([left])
+    const fresh = await second.open(projectId)
+    expect(take(await second.service.openConversation({ projectId, conversationId: fresh }))).toEqual({ resumed: false })
+  })
+
+  it('explains a conversation or folder that is gone', async () => {
+    const first = createFixture()
+    const { projectId } = await first.addProject()
+    const id = await first.open(projectId)
+    await first.prepareToQuit()
+    first.dispose()
+    first.fake.restart()
+    const second = createFixture({ disk: first.disk, fake: first.fake })
+    second.fake.refusedFolders.add(shop)
+    expect(await second.service.openConversation({ projectId, conversationId: id })).toMatchObject({ ok: false, error: { code: 'FOLDER_MISSING' } })
+    expect(await second.service.openConversation({ projectId, conversationId: 'nobody' })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+    const other = createFixture({ disk: first.disk })
+    expect(await other.service.openConversation({ projectId, conversationId: id })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+  })
+
+  it('writes the newest state once however many changes come in a row', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    await fixture.prepareToQuit()
+    const before = fixture.disk.state.writes
+    await Promise.all([400, 410, 420, 430].map((panelWidth) => fixture.service.saveLayout({ projectId, layout: { windowIds: [id], panelWidth } })))
+    expect(fixture.disk.state.writes - before).toBeLessThanOrEqual(2)
+    expect(JSON.parse(fixture.disk.files.get('xm:7')!).projects[0].layout.panelWidth).toBe(430)
+  })
+})
+
+describe('code workbench changes', () => {
+  it('remembers which changes were looked at until their content changes', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const file = (changeId: string) => ({ changeId, name: 'a.txt', kind: 'modified' as const, added: 1, removed: 0, lines: [] })
+    vi.mocked(fixture.options.readChanges).mockResolvedValue({ status: 'ready', truncated: false, files: [file('one'), file('two')] })
+    take(await fixture.service.setChangeViewed({ projectId, changeId: 'one', viewed: true }))
+    expect(take(await fixture.service.listChanges({ projectId }))).toMatchObject({ files: [{ viewed: true }, { viewed: false }] })
+    take(await fixture.service.setChangeViewed({ projectId, changeId: 'one', viewed: false }))
+    expect(take(await fixture.service.listChanges({ projectId }))).toMatchObject({ files: [{ viewed: false }, { viewed: false }] })
+  })
+
+  it('reads a project once for everyone who asks at the same time, and says so when it fails', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    vi.mocked(fixture.options.readChanges).mockImplementationOnce(async () => { throw new Error('C:\\secret') })
+    const results = await Promise.all([fixture.service.listChanges({ projectId }), fixture.service.listChanges({ projectId })])
+    expect(fixture.options.readChanges).toHaveBeenCalledTimes(1)
+    expect(results[0]).toEqual({ ok: false, error: { code: 'READ_FAILED', customerMessage: '读取失败，请重试。', retryable: true } })
+    expect(take(await fixture.service.listChanges({ projectId }))).toMatchObject({ status: 'ready' })
+  })
+})
+
+describe('code workbench tasks', () => {
+  it('opens a conversation for a task without sending anything, and keeps it until it is ticked off', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页颜色' }))
+    const { conversationId } = take(await fixture.service.assignTask({ taskId, providerId: 'claude' }))
+    expect(fixture.fake.created).toMatchObject([{ providerId: 'claude', title: '改首页颜色' }])
+    expect((await fixture.workspace()).tasks).toMatchObject([{ state: 'running', providerId: 'claude', conversationId }])
+    expect(take(await fixture.service.setTaskDone({ taskId, done: true })).state).toBe('done')
+    expect(take(await fixture.service.setTaskDone({ taskId, done: false })).state).toBe('running')
+    expect(await fixture.service.setTaskDone({ taskId: 'nobody', done: true })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+  })
+
+  it('still opens the conversation when the task text cannot be used as its name', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '名字不合适' }))
+    take(await fixture.service.assignTask({ taskId, providerId: 'codex' }))
+    expect(fixture.fake.created).toMatchObject([{ title: undefined }])
+  })
+})
+
+describe('code workbench account changes', () => {
+  it('keeps each account to its own projects', async () => {
+    const fixture = createFixture()
+    await fixture.addProject()
+    fixture.beginSwitch()
+    expect(await fixture.service.getWorkspace()).toMatchObject({ ok: false })
+    await fixture.quiesce()
+    fixture.events.length = 0
+    await fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 2 })
+    expect(fixture.events).toEqual([{ type: 'workspace-changed', sessionRevision: 2, snapshot: { projects: [], tasks: [] } }])
+    await fixture.addProject(site)
+    fixture.beginSwitch()
+    await fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 3 })
+    expect((await fixture.workspace()).projects.map(({ name }) => name)).toEqual(['小店'])
+  })
+
+  it('writes and reports nothing for the next account when a folder is chosen too late', async () => {
+    const fixture = createFixture()
+    let choose!: (folder: string | null) => void
+    vi.mocked(fixture.options.chooseFolder).mockImplementationOnce(() => new Promise((resolve) => { choose = resolve }))
+    const adding = fixture.service.addProject()
+    await vi.waitFor(() => expect(choose).toBeTypeOf('function'))
+    fixture.beginSwitch()
+    await fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    fixture.events.length = 0
+    choose(shop)
+    expect(take(await adding)).toEqual({ canceled: true, project: null })
+    expect(fixture.events).toEqual([])
+    expect((await fixture.workspace()).projects).toEqual([])
+    expect([...fixture.disk.files.keys()]).toEqual([])
+  })
+
+  it('stops reading changes, and marks what the conversation service stopped when the same person signs in again', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    fixture.fake.start(id, '开始')
+    let signal!: AbortSignal
+    vi.mocked(fixture.options.readChanges).mockImplementationOnce((_, given) => {
+      signal = given
+      return new Promise((_resolve, reject) => given.addEventListener('abort', () => reject(new Error('stopped'))))
+    })
+    const reading = fixture.service.listChanges({ projectId })
+    await vi.waitFor(() => expect(signal).toBeDefined())
+    fixture.beginSwitch()
+    await fixture.quiesce()
+    expect(signal.aborted).toBe(true)
+    expect(await reading).toMatchObject({ ok: false })
+    expect(fixture.options.onError).not.toHaveBeenCalled()
+
+    fixture.fake.active.clear()
+    await fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 2 })
+    expect(fixture.events.at(-1)).toMatchObject({ sessionRevision: 2, snapshot: { projects: [{ conversations: [{ state: 'failed', detail: '已中断' }] }] } })
+  })
+
+  it('does nothing while signed out and leaves nothing behind once disposed', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    fixture.fake.start(id, '开始')
+    fixture.fake.emit({ type: 'tool-activity', sessionRevision: 1, conversationId: id, turnId: 't1', message: { activity: { label: '一步' } } } as never)
+    expect(fixture.timers.size).toBe(1)
+    fixture.dispose()
+    expect(fixture.timers.size).toBe(0)
+    expect(fixture.fake.listeners.size).toBe(0)
+    fixture.events.length = 0
+    fixture.fake.finish('turn-completed', id)
+    expect(fixture.events).toEqual([])
+
+    const signedOut = createFixture()
+    signedOut.beginSwitch()
+    await signedOut.finishSwitch(null)
+    expect(await signedOut.service.getWorkspace()).toMatchObject({ ok: false })
+    expect(await signedOut.service.createConversation({ projectId, providerId: 'codex' })).toMatchObject({ ok: false })
+    expect(signedOut.fake.created).toEqual([])
+  })
+})

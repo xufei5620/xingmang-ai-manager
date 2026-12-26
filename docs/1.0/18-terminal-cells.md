@@ -33,7 +33,7 @@
 | `@xterm/xterm` | 用正式版。Orca 用的是 `6.1.0-beta.340`，还带自己的补丁，我们不跟测试版 | MIT | 纯 JS |
 | `@xterm/addon-fit`、`addon-unicode11` | 跟主包配套 | MIT | 纯 JS。中文要靠 unicode11 算对宽度 |
 
-「Mac、Windows 带现成二进制，Linux 不带」和 xterm 当前正式版的版本号，是按 `vendor/orca` 的加载代码和锁文件推的，**动手那一刻在能联网的机器上核对一次**。三样都是运行时依赖，按 `docs/1.0/02` 的规矩单独一个小 PR。
+「Mac、Windows 带现成二进制，Linux 不带」和 xterm 当前正式版的版本号，是按 `vendor/orca` 的加载代码和锁文件推的，**动手那一刻在能联网的机器上核对一次**。三样都是运行时依赖，单独一个小 PR。
 
 **最要紧的一处**：`node-pty` 在 Windows 上关掉一个终端时，默认会用 `child_process.fork` 另起一个 Node 小程序去数还有哪些进程。我们的包关掉了 `RunAsNode`，这一下起来的会是**又一个星芒**。所以必须走它的另一条路 `useConptyDll: true`（用随包的 `conpty.dll` 和 `OpenConsole.exe`，微软出的，MIT），这条路不另起进程；这两个文件起不来就报「命令行暂时不可用」，不退回默认那条。补一个用例：打包后的成品里开一格、关一格，星芒的进程数不变。
 

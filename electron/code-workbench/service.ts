@@ -1,0 +1,554 @@
+import path from 'node:path'
+import { redactCommandText } from '../command-runner'
+import type { ChatDomainEvent, ChatErrorCode, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
+import {
+  CODE_WORKBENCH_LIMITS as limits, type CodeWorkbenchChanges, type CodeWorkbenchConversationState, type CodeWorkbenchDomainEvent,
+  type CodeWorkbenchDomainService, type CodeWorkbenchErrorCode, type CodeWorkbenchProviderId,
+} from '../ui-bridge/core/code-workbench-contract'
+import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
+import type { CodeWorkbenchChat } from './chat-host'
+import type { ProjectChangesReader } from './git-changes'
+import {
+  defaultTitle, deriveTitle, isActive, maxViewedChanges, projectPathKey, settleLayout, toProject, toSnapshot, toTask,
+  type StoredConversation, type StoredProject, type StoredTask, type WorkbenchData, type WorkbenchOwner,
+} from './model'
+import type { CodeWorkbenchStore } from './store'
+
+/** 跟 bootstrap/ui-domains/types.ts 的 UiAccountTicket 一样。 */
+export interface WorkbenchAccount {
+  readonly lease: UiAccountLease
+  isCurrent(): boolean
+}
+
+export interface CodeWorkbenchServiceOptions {
+  readonly chat: CodeWorkbenchChat
+  readonly store: CodeWorkbenchStore
+  readonly readChanges: ProjectChangesReader
+  readonly homeDirectory: string
+  /** 没登录、正在换账号时给 null。 */
+  captureAccount(): WorkbenchAccount | null
+  /** 系统的选择框，取消是 null。 */
+  chooseFolder(): Promise<string | null>
+  isFolder(folder: string): boolean
+  openFolder(folder: string): Promise<void>
+  now(): Date
+  createId(): string
+  /** 等一会再做，返回取消用的函数。 */
+  setTimer(callback: () => void, delayMs: number): () => void
+  onError(step: 'load' | 'save' | 'changes' | 'folder', error: unknown): void
+}
+
+export interface CodeWorkbenchRuntime {
+  readonly service: CodeWorkbenchDomainService
+  /** 登录好了、换完了、没换成：按现在是谁来，把项目读出来，跟对话服务对一遍还有哪些在做。 */
+  followAccount(): Promise<void>
+  quiesce(): Promise<void>
+  /** 换了人：上一个人的一样都不留在内存里。 */
+  forgetAccount(): void
+  prepareToQuit(): Promise<void>
+  dispose(): void
+}
+
+interface Session {
+  readonly owner: WorkbenchOwner
+  account: WorkbenchAccount
+  data: WorkbenchData | null
+  loading: Promise<WorkbenchData> | null
+  /** 这次打开软件以后新开的，对话服务已经认得。 */
+  readonly opened: Set<string>
+  readonly reads: Map<string, { readonly stop: AbortController; readonly result: Promise<CodeWorkbenchChanges> }>
+  version: number
+  savedVersion: number
+  saving: Promise<void>
+  choosing: boolean
+}
+
+type Reply<T> = Promise<UiResult<T, CodeWorkbenchErrorCode>>
+
+const progressDelayMs = 400
+const maxDetailLength = 120
+const maxCommandLength = 400
+
+const messages: Readonly<Record<CodeWorkbenchErrorCode, string>> = {
+  PROJECT_NOT_FOUND: '未找到这个项目，请重新打开该页面。',
+  PROJECT_BUSY: '项目中有正在进行的对话，请先停止。',
+  CONVERSATION_NOT_FOUND: '未找到这段对话。',
+  TASK_NOT_FOUND: '未找到这个任务。',
+  FOLDER_MISSING: '无法使用该文件夹，可能已被移动或删除。',
+  FOLDER_NOT_ALLOWED: '不能使用该文件夹，请选择其他文件夹。',
+  LIMIT_REACHED: '数量已达上限，请先清理不再使用的内容。',
+  TOOL_UNAVAILABLE: '该 AI 暂时无法使用。',
+  OPEN_FAILED: '对话打开失败，请重试。',
+  READ_FAILED: '读取失败，请重试。',
+  SAVE_FAILED: '保存失败，请检查磁盘空间后重试。',
+}
+
+const stopTexts: Readonly<Record<Exclude<ChatTurnStopReason, 'user-stopped'>, string>> = {
+  'network-disconnected': '网络中断',
+  'tool-exited': 'AI 意外退出',
+  'app-restarted': '软件已重新启动',
+  'insufficient-balance': '余额不足',
+  'context-full': '对话内容已满',
+}
+
+const toolCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
+  'TOOL_NOT_INSTALLED', 'TOOL_NOT_CONFIGURED', 'PROVIDER_UNAVAILABLE', 'MODEL_UNAVAILABLE', 'PERMISSION_MODE_REQUIRED', 'UNSUPPORTED',
+  'INSUFFICIENT_BALANCE',
+])
+
+function fail(code: CodeWorkbenchErrorCode, retryable = false): { readonly ok: false; readonly error: UiDomainError<CodeWorkbenchErrorCode> } {
+  return { ok: false, error: { code, customerMessage: messages[code], retryable } }
+}
+
+/** 这一步不成时抛的，只在这个文件里接。 */
+class Refusal extends Error {
+  constructor(readonly error: UiDomainError<CodeWorkbenchErrorCode>) {
+    super(error.code)
+  }
+}
+
+function refuse(code: CodeWorkbenchErrorCode, retryable = false): never {
+  throw new Refusal(fail(code, retryable).error)
+}
+
+function refuseChat(error: UiDomainError<ChatErrorCode>): never {
+  const { customerMessage, retryable, actionHint } = error
+  if (error.code === 'CONVERSATION_NOT_FOUND') refuse('CONVERSATION_NOT_FOUND')
+  if (error.code === 'INVALID_INPUT') refuse('FOLDER_MISSING')
+  throw new Refusal({
+    code: toolCodes.has(error.code) ? 'TOOL_UNAVAILABLE' : 'OPEN_FAILED', customerMessage, retryable, ...(actionHint ? { actionHint } : {}),
+  })
+}
+
+function clean(text: string | undefined, maximum: number): string | undefined {
+  const line = text === undefined ? '' : redactCommandText(text).replace(/\s+/g, ' ').trim()
+  return line === '' ? undefined : line.length > maximum ? `${line.slice(0, maximum)}…` : line
+}
+
+export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeWorkbenchRuntime {
+  const { chat, store, homeDirectory } = options
+  const listeners = new Set<(event: CodeWorkbenchDomainEvent) => void>()
+  let session: Session | null = null
+  let disposed = false
+  let cancelProgress: (() => void) | null = null
+
+  function now(): string {
+    return options.now().toISOString()
+  }
+
+  function current(): Session | null {
+    const account = disposed ? null : options.captureAccount()
+    if (!account) return null
+    const { siteId, userId } = account.lease
+    if (session && session.owner.siteId === siteId && session.owner.userId === userId) {
+      session.account = account
+      return session
+    }
+    session = {
+      owner: { siteId, userId }, account, data: null, loading: null, opened: new Set(), reads: new Map(),
+      version: 0, savedVersion: 0, saving: Promise.resolve(), choosing: false,
+    }
+    return session
+  }
+
+  function isLive(target: Session): boolean {
+    return !disposed && session === target && target.account.isCurrent()
+  }
+
+  function load(target: Session): Promise<WorkbenchData> {
+    if (target.data) return Promise.resolve(target.data)
+    target.loading ??= store.read(target.owner).then((data) => {
+      target.data = data
+      if (reconcile(data)) touch(target)
+      return data
+    }).finally(() => { target.loading = null })
+    return target.loading
+  }
+
+  /** 文件里写着在做、对话服务却没有在做的，是断在半路的。反过来的补成在做。 */
+  function reconcile(data: WorkbenchData): boolean {
+    const running = new Set(chat.getActiveTurns().map(({ conversationId }) => conversationId))
+    let changed = false
+    for (const conversation of data.projects.flatMap(({ conversations }) => conversations)) {
+      if (isActive(conversation) === running.has(conversation.conversationId)) continue
+      if (running.has(conversation.conversationId)) settle(conversation, 'running')
+      else settle(conversation, 'failed', '已中断')
+      changed = true
+    }
+    return changed
+  }
+
+  function settle(conversation: StoredConversation, state: CodeWorkbenchConversationState, detail?: string): void {
+    conversation.state = state
+    conversation.detail = detail
+    conversation.approval = undefined
+  }
+
+  /** 记一笔「改过了」，排队写进文件。几次连着改的，只写最后那一份。 */
+  function save(target: Session): Promise<void> {
+    const version = target.version += 1
+    const run = target.saving.then(async () => {
+      if (target.savedVersion >= version || !target.data) return
+      const writing = target.version
+      await store.write(target.owner, target.data)
+      target.savedVersion = writing
+    })
+    target.saving = run.catch(() => undefined)
+    return run
+  }
+
+  /** 没人等着结果的保存：没写成记一笔，下一次改动会连它一起写。 */
+  function touch(target: Session): void {
+    save(target).catch((error: unknown) => options.onError('save', error))
+  }
+
+  function emit(target: Session): void {
+    if (!target.data || !isLive(target)) return
+    cancelProgress?.()
+    cancelProgress = null
+    const event: CodeWorkbenchDomainEvent = {
+      type: 'workspace-changed', sessionRevision: target.account.lease.sessionRevision, snapshot: toSnapshot(target.data, homeDirectory),
+    }
+    for (const listener of [...listeners]) listener(event)
+  }
+
+  /** 一轮里每做一步都会来一条，攒一攒再发。 */
+  function emitSoon(target: Session): void {
+    cancelProgress ??= options.setTimer(() => {
+      cancelProgress = null
+      emit(target)
+    }, progressDelayMs)
+  }
+
+  function findProject(data: WorkbenchData, projectId: string): StoredProject {
+    return data.projects.find((project) => project.projectId === projectId) ?? refuse('PROJECT_NOT_FOUND')
+  }
+
+  function findTask(data: WorkbenchData, taskId: string): StoredTask {
+    return data.tasks.find((task) => task.taskId === taskId) ?? refuse('TASK_NOT_FOUND')
+  }
+
+  /** 先把项目读出来再做事；做到一半换了人，结果由公用部分丢掉。 */
+  async function using<T>(work: (data: WorkbenchData, target: Session) => T | Promise<T>): Reply<T> {
+    const target = current()
+    if (!target) return fail('READ_FAILED', true)
+    let data: WorkbenchData
+    try {
+      data = await load(target)
+    } catch (error) {
+      options.onError('load', error)
+      return fail('READ_FAILED', true)
+    }
+    try {
+      return { ok: true, data: await work(data, target) }
+    } catch (error) {
+      if (error instanceof Refusal) return { ok: false, error: error.error }
+      throw error
+    }
+  }
+
+  /** 改了就存，存不下就改回去：不能让客户以为记住了。 */
+  async function commit(target: Session, undo: () => void): Promise<void> {
+    try {
+      await save(target)
+    } catch (error) {
+      undo()
+      options.onError('save', error)
+      refuse('SAVE_FAILED', true)
+    }
+    emit(target)
+  }
+
+  async function startConversation(target: Session, project: StoredProject, providerId: CodeWorkbenchProviderId, title?: string): Promise<StoredConversation> {
+    const input = async () => {
+      const folder = await chat.hosted.grantFolder(project.path)
+      return folder.ok ? { providerId, projectFolderId: folder.data.folderId } : refuseChat(folder.error)
+    }
+    let created = await chat.createConversation(title === undefined ? await input() : { ...await input(), title })
+    // 对话服务对名字查得更细，名字不合适不该让对话开不了。新开一段不花钱，许可要重新拿。
+    if (!created.ok && created.error.code === 'INVALID_INPUT' && title !== undefined && isLive(target)) created = await chat.createConversation(await input())
+    if (!created.ok) refuseChat(created.error)
+    const { conversationId } = created.data
+    const time = now()
+    const conversation: StoredConversation = {
+      conversationId, providerId, title: title ?? defaultTitle, untitled: title === undefined, state: 'idle', createdAt: time, updatedAt: time,
+    }
+    if (project.conversations.length >= limits.maxConversationsPerProject) dropOldest(project)
+    project.conversations.push(conversation)
+    project.lastUsedAt = time
+    target.opened.add(conversationId)
+    // 对话已经开好了，写不进文件也照样能用，下一次改动会再写。
+    touch(target)
+    emit(target)
+    return conversation
+  }
+
+  /** 太多时让最久没动过、又没摆在外面的那段离开列表。对话本身不删，历史里还在。 */
+  function dropOldest(project: StoredProject): void {
+    const shown = new Set(project.layout?.windowIds)
+    const [oldest] = project.conversations.filter((conversation) => !isActive(conversation) && !shown.has(conversation.conversationId))
+      .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt))
+    if (!oldest) refuse('LIMIT_REACHED')
+    project.conversations.splice(project.conversations.indexOf(oldest), 1)
+  }
+
+  function onChatEvent(event: ChatDomainEvent): void {
+    if (event.type !== 'turn-started' && event.type !== 'tool-activity' && event.type !== 'interactive-request-opened'
+      && event.type !== 'interactive-request-resolved' && event.type !== 'turn-completed' && event.type !== 'turn-stopped' && event.type !== 'turn-failed') return
+    const target = session
+    if (!target?.data || !isLive(target)) return
+    for (const project of target.data.projects) {
+      const conversation = project.conversations.find(({ conversationId }) => conversationId === event.conversationId)
+      if (conversation) return applyChatEvent(target, project, conversation, event)
+    }
+  }
+
+  function applyChatEvent(target: Session, project: StoredProject, conversation: StoredConversation, event: ChatDomainEvent): void {
+    switch (event.type) {
+      case 'turn-started': {
+        settle(conversation, 'running')
+        const title = conversation.untitled && event.message.role === 'user' ? deriveTitle(event.message.content) : null
+        if (title) {
+          conversation.title = title
+          conversation.untitled = false
+        }
+        conversation.updatedAt = project.lastUsedAt = now()
+        break
+      }
+      case 'tool-activity':
+        if (conversation.state !== 'running') return
+        conversation.detail = clean(event.message.activity?.label, maxDetailLength) ?? conversation.detail
+        return emitSoon(target)
+      case 'interactive-request-opened': {
+        const { request } = event
+        settle(conversation, request.kind === 'permission' ? 'awaiting-approval' : 'awaiting-answer')
+        if (request.kind === 'permission') {
+          const command = clean(request.approval.command, maxCommandLength)
+          conversation.approval = { requestId: request.requestId, ...(command === undefined ? {} : { command }) }
+        }
+        return emit(target)
+      }
+      case 'interactive-request-resolved':
+        if (!isActive(conversation)) return
+        settle(conversation, 'running')
+        return emit(target)
+      case 'turn-completed':
+        settle(conversation, 'done')
+        break
+      case 'turn-stopped':
+        if (event.reason === undefined || event.reason === 'user-stopped') settle(conversation, 'stopped')
+        else settle(conversation, 'failed', stopTexts[event.reason])
+        break
+      case 'turn-failed':
+        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength))
+        break
+      default:
+        return
+    }
+    conversation.updatedAt = now()
+    touch(target)
+    emit(target)
+  }
+
+  async function readChanges(target: Session, project: StoredProject): Promise<CodeWorkbenchChanges> {
+    const known = target.reads.get(project.projectId)
+    if (known) return known.result
+    const stop = new AbortController()
+    const result = options.readChanges(project.path, stop.signal).then((changes): CodeWorkbenchChanges => {
+      if (changes.status === 'unsupported') return changes
+      const viewed = new Set(project.viewedChangeIds)
+      return { ...changes, files: changes.files.map((file) => ({ ...file, viewed: viewed.has(file.changeId) })) }
+    }).finally(() => target.reads.delete(project.projectId))
+    target.reads.set(project.projectId, { stop, result })
+    return result
+  }
+
+  function stopReads(target: Session): void {
+    for (const { stop } of target.reads.values()) stop.abort()
+  }
+
+  const service: CodeWorkbenchDomainService = {
+    getWorkspace: () => using((data) => toSnapshot(data, homeDirectory)),
+
+    addProject: () => using(async (data, target) => {
+      // 选择框还开着时又点了一次。
+      if (target.choosing) return { canceled: true, project: null }
+      target.choosing = true
+      try {
+        const chosen = await options.chooseFolder()
+        if (chosen === null || !isLive(target)) return { canceled: true, project: null }
+        const folder = path.resolve(chosen)
+        const key = projectPathKey(folder)
+        const known = data.projects.find((project) => projectPathKey(project.path) === key)
+        if (known) {
+          known.lastUsedAt = now()
+          touch(target)
+          emit(target)
+          return { canceled: false, project: toProject(known, homeDirectory) }
+        }
+        if (data.projects.length >= limits.maxProjects) refuse('LIMIT_REACHED')
+        // 哪些文件夹能交给 AI 由对话服务定（整个磁盘、联接都不行）。先问一次，免得加进来才发现用不了。
+        const granted = await chat.hosted.grantFolder(folder)
+        if (!isLive(target)) return { canceled: true, project: null }
+        if (!granted.ok) refuse('FOLDER_NOT_ALLOWED')
+        const project: StoredProject = {
+          projectId: options.createId(), path: folder, lastUsedAt: now(), conversations: [], layout: null, viewedChangeIds: [],
+        }
+        data.projects.push(project)
+        await commit(target, () => { data.projects.splice(data.projects.indexOf(project), 1) })
+        return { canceled: false, project: toProject(project, homeDirectory) }
+      } finally {
+        target.choosing = false
+      }
+    }),
+
+    removeProject: ({ projectId }) => using(async (data, target) => {
+      const project = findProject(data, projectId)
+      if (project.conversations.some(isActive)) refuse('PROJECT_BUSY')
+      const before = { projects: data.projects, tasks: data.tasks }
+      data.projects = data.projects.filter((other) => other !== project)
+      data.tasks = data.tasks.filter((task) => task.projectId !== projectId)
+      target.reads.get(projectId)?.stop.abort()
+      await commit(target, () => Object.assign(data, before))
+      return { removed: true }
+    }),
+
+    createConversation: ({ projectId, providerId }) => using(async (data, target) => {
+      const { conversationId } = await startConversation(target, findProject(data, projectId), providerId)
+      return { conversationId }
+    }),
+
+    openConversation: ({ projectId, conversationId }) => using(async (data, target) => {
+      const project = findProject(data, projectId)
+      if (!project.conversations.some((conversation) => conversation.conversationId === conversationId)) refuse('CONVERSATION_NOT_FOUND')
+      if (target.opened.has(conversationId)) return { resumed: false }
+      const restored = await chat.hosted.restore(conversationId, project.path)
+      if (!restored.ok) refuseChat(restored.error)
+      return { resumed: true }
+    }),
+
+    saveLayout: ({ projectId, layout }) => using(async (data, target) => {
+      const project = findProject(data, projectId)
+      project.layout = settleLayout(layout, new Set(project.conversations.map(({ conversationId }) => conversationId)))
+      // 屏幕上已经是新的摆法了，存不下也不挪回去。
+      await save(target).catch((error: unknown) => {
+        options.onError('save', error)
+        refuse('SAVE_FAILED', true)
+      })
+      return { saved: true }
+    }),
+
+    openFolder: ({ projectId }) => using(async (data) => {
+      const project = findProject(data, projectId)
+      // 交给系统打开的一定要是文件夹：同一个位置换成了程序，打开就等于运行它。
+      if (!options.isFolder(project.path)) refuse('FOLDER_MISSING')
+      try {
+        await options.openFolder(project.path)
+      } catch (error) {
+        options.onError('folder', error)
+        refuse('FOLDER_MISSING', true)
+      }
+      return { opened: true }
+    }),
+
+    listChanges: ({ projectId }) => using(async (data, target) => {
+      const project = findProject(data, projectId)
+      if (!options.isFolder(project.path)) refuse('FOLDER_MISSING')
+      try {
+        return await readChanges(target, project)
+      } catch (error) {
+        if (isLive(target)) options.onError('changes', error)
+        return refuse('READ_FAILED', true)
+      }
+    }),
+
+    setChangeViewed: ({ projectId, changeId, viewed }) => using((data, target) => {
+      const project = findProject(data, projectId)
+      const others = project.viewedChangeIds.filter((id) => id !== changeId)
+      project.viewedChangeIds = viewed ? [...others, changeId].slice(-maxViewedChanges) : others
+      touch(target)
+      return { viewed }
+    }),
+
+    addTask: ({ projectId, title }) => using(async (data, target) => {
+      findProject(data, projectId)
+      if (data.tasks.length >= limits.maxTasks) refuse('LIMIT_REACHED')
+      const task: StoredTask = { taskId: options.createId(), projectId, title, done: false, updatedAt: now() }
+      data.tasks.unshift(task)
+      await commit(target, () => { data.tasks.splice(data.tasks.indexOf(task), 1) })
+      return toTask(task)
+    }),
+
+    setTaskDone: ({ taskId, done }) => using(async (data, target) => {
+      const task = findTask(data, taskId)
+      const before = { done: task.done, updatedAt: task.updatedAt }
+      Object.assign(task, { done, updatedAt: now() })
+      await commit(target, () => Object.assign(task, before))
+      return toTask(task)
+    }),
+
+    assignTask: ({ taskId, providerId }) => using(async (data, target) => {
+      const task = findTask(data, taskId)
+      const { projectId } = task
+      const { conversationId } = await startConversation(target, findProject(data, projectId), providerId, deriveTitle(task.title) ?? undefined)
+      Object.assign(task, { providerId, conversationId, done: false, updatedAt: now() })
+      touch(target)
+      emit(target)
+      return { projectId, conversationId }
+    }),
+
+    subscribe(listener) {
+      if (!disposed) listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+
+  const unsubscribeChat = chat.subscribe(onChatEvent)
+
+  async function finishSaving(): Promise<void> {
+    const target = session
+    if (!target) return
+    // 上一次没写成的，趁停下来再写一次。
+    if (target.data && target.savedVersion < target.version) await save(target).catch((error: unknown) => options.onError('save', error))
+    await target.saving
+  }
+
+  return {
+    service,
+    async followAccount() {
+      const target = current()
+      if (!target) return
+      try {
+        // 已经读出来的也再对一遍：换登录时对话服务会把在做的都停掉，那时它不发事件。
+        const known = target.data !== null
+        const data = await load(target)
+        if (!isLive(target)) return
+        if (known && reconcile(data)) touch(target)
+        emit(target)
+      } catch (error) {
+        options.onError('load', error)
+      }
+    },
+    async quiesce() {
+      cancelProgress?.()
+      cancelProgress = null
+      if (session) stopReads(session)
+      await finishSaving()
+    },
+    forgetAccount() {
+      if (session) stopReads(session)
+      session = null
+    },
+    prepareToQuit: finishSaving,
+    dispose() {
+      if (disposed) return
+      disposed = true
+      unsubscribeChat()
+      cancelProgress?.()
+      cancelProgress = null
+      if (session) stopReads(session)
+      session = null
+      listeners.clear()
+    },
+  }
+}
