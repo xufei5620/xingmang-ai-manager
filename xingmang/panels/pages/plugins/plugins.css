@@ -65,7 +65,7 @@
 .xm-app[data-theme='dark'] .plugins-close { background: #22314ef0; color: #dfe8f7; }
 .plugins-detail > header { display: flex; align-items: center; gap: 20px; padding-right: 30px; }
 .plugins-detail > header > div { flex: 1; }
-.plugins-detail > header span { color: var(--ink-2); }
+.plugins-detail > header > div span { color: var(--ink-2); }
 .plugins-detail > header small { display: block; margin-top: 2px; font-size: 13px; color: var(--ink-3); }
 /* 跟界面稿一样：详情里的小标题是 20，不是 16 */
 .plugins-detail > h2 { margin: 28px 0 10px; font-size: 16px; }
