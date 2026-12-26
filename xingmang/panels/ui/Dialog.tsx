@@ -46,7 +46,8 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
   }, [overlayRoot])
 
   function closeOnEscape(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'Escape') return
+    // 正在用输入法打字时，Esc 是取消拼音，不是关弹窗。
+    if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
     // 不能关的弹窗也要拦下来，不然会把垫在底下的那个关掉。
     event.stopPropagation()
     onClose?.()

@@ -98,3 +98,14 @@ check('a menu opened from a button takes the keyboard: arrows move inside it and
   assert.equal(await menu.count(), 0)
   assert.equal(await trigger.evaluate((button) => button === document.activeElement), true)
 })
+
+test('Escape that cancels Chinese input does not close the dialog around it', async () => {
+  await open('首页6_搜索')
+  const dialog = page.getByRole('dialog')
+  await dialog.waitFor()
+  await dialog.locator('input').evaluate((input) => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true })))
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert.equal(await dialog.count(), 1)
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'detached' })
+})

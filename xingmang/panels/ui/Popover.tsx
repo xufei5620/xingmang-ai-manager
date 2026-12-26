@@ -74,6 +74,8 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
   }, [anchor, overlayRoot])
 
   function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
+    // 正在用输入法选字时，方向键和 Esc 归输入法。
+    if (event.nativeEvent.isComposing) return
     if (event.key === 'Escape') {
       event.stopPropagation()
       onClose()

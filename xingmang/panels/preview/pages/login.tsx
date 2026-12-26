@@ -1,11 +1,18 @@
 import { SignedOutShell } from '../../app/SignedOutShell'
 import { createPreviewLoginHandlers, loginFixtures, previewLegalDocuments, type LoginFixtureConfig } from '../../fixtures/login'
 import { LoginPage } from '../../pages/login/LoginPage'
+import type { LoginActionResult } from '../../pages/login/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
 function LoginPreview({ login, context }: { login: LoginFixtureConfig; context: PreviewContext }) {
   const { platform, theme, windowActions, toast, onToastDismiss, notify } = context
   const handlers = createPreviewLoginHandlers({ site: login.site, codeLoginEnabled: login.codeLoginEnabled })
+  /** 登录成功先让小鸟高兴一下，再进首页，提示条跟着过去。 */
+  async function enter(answer: LoginActionResult | Promise<LoginActionResult> = {}): Promise<LoginActionResult> {
+    const result = await answer
+    if (result.ok) window.setTimeout(() => context.restart('', { text: result.toast ?? '欢迎回来' }), 900)
+    return result
+  }
   return (
     <SignedOutShell platform={platform} theme={theme} windowActions={windowActions} toast={toast} onToastDismiss={onToastDismiss}>
       <LoginPage
@@ -14,6 +21,10 @@ function LoginPreview({ login, context }: { login: LoginFixtureConfig; context: 
         dark={theme === 'dark'}
         legalDocuments={previewLegalDocuments}
         {...handlers}
+        onSubmit={(payload) => enter(handlers.onSubmit?.(payload))}
+        onVerifyCode={(code, purpose) => enter(handlers.onVerifyCode?.(code, purpose))}
+        onSelectSavedAccount={(accountId) => enter(handlers.onSelectSavedAccount?.(accountId))}
+        onSkipSetPassword={() => enter(handlers.onSkipSetPassword?.())}
         onContactSupport={() => notify({ text: '已打开帮助与客服' })}
         onOpenWebsite={() => notify({ text: '已在浏览器中打开' })}
         onNotify={(message) => notify({ text: message })}

@@ -11,6 +11,7 @@ describe('page trail', () => {
   it('falls back to the page above when there is no way back', () => {
     expect(pageBehind(switchPage('bots'))).toBe('apps')
     expect(pageBehind(switchPage('conversation'))).toBe('history')
+    expect(['diagnosis', 'logs', 'help-article'].map((id) => pageBehind(switchPage(id)))).toEqual(['help', 'help', 'help'])
     expect(leavePage(switchPage('agents'))).toEqual({ current: 'home', behind: [] })
   })
 
@@ -27,6 +28,7 @@ describe('page trail', () => {
   it('names pages the way the sidebar does', () => {
     expect(describePage('home')).toBe('首页')
     expect(describePage('group-chat')).toBe('AI 群聊')
+    expect(describePage('diagnosis')).toBe('检测修复')
     expect(describePage('conversation')).toBe('上一页')
   })
 })
