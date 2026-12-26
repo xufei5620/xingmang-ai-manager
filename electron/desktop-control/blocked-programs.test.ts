@@ -57,6 +57,9 @@ describe('programs that are never operated on Windows', () => {
     expect(windows({ description: '鼠标自动点击工具' })?.group).toBe('terminal')
     expect(windows({ productName: '某某远程协助' })?.group).toBe('remote-screen')
     expect(windows({ windowClass: 'MozillaWindowClass' })?.group).toBe('browser')
+    // Many chat and office programs are one web page in a window. A password manager built that way is still a password manager.
+    expect(windows({ windowClass: 'Chrome_WidgetWin_1' })?.group).toBe('browser')
+    expect(windows({ windowClass: 'Chrome_WidgetWin_1', executablePath: 'D:\\1Password\\1Password.exe', originalName: '1Password.exe' })?.group).toBe('password')
   })
 
   it('blocks a console window whatever program opened it', () => {

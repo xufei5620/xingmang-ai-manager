@@ -9,6 +9,7 @@ export interface FakeWorld {
   hello: Omit<AgentPayloadOf<'hello'>, 'kind'>
   windows: readonly AgentWindow[]
   controls: readonly AgentControl[]
+  webPage: boolean | null
   seen: Partial<AgentObservation>
   readonly requests: AgentRequest[]
   readonly actions: AgentRequest[]

@@ -210,6 +210,8 @@ function payload(kind: AgentPayloadKind, value: unknown): AgentPayload {
       }
     case 'windows':
       return { kind, windows: list(found.windows, agentPayloadLimits.windows, '窗口', windowFacts) }
+    case 'window-check':
+      return { kind, webPage: found.webPage === null ? null : flag(found.webPage, '网页') }
     case 'observation':
       return observation(found)
     case 'tree':

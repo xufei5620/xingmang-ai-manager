@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { control } from './fixtures.test-support'
-import { at, createSession, until } from './session.test-support'
+import { control, inventoryWindow } from './fixtures.test-support'
+import { at, createSession, findAppId, until } from './session.test-support'
 
 describe('what is asked before a step', () => {
   it('writes line breaks only into a box for several lines, and never as Enter', async () => {
@@ -85,5 +85,65 @@ describe('what is asked before a step', () => {
     expect(session.world.actions).toMatchObject([{ op: 'hotkey', params: { keys: 'ctrl+z', confirmed: 'unrecognized' } }])
     tools.end('finished')
     await until(() => session.escape.held === 0)
+  })
+})
+
+describe('software that is a web page inside', () => {
+  const chat = inventoryWindow({ windowId: '2002', processId: 77, executablePath: 'D:\\Chat\\chat.exe', originalName: 'chat.exe', productName: '聊天', windowClass: 'Chrome_WidgetWin_1' })
+
+  it('says so before the customer is asked anything, and touches nothing', async () => {
+    for (const webPage of [true, null]) {
+      const session = createSession({ webPage })
+      const tools = session.turn()
+      const app = await findAppId(tools)
+      expect(await tools.call('open', { app, task: '录入 40 笔出库单' })).toMatchObject({ failed: true, text: expect.stringContaining('里面是网页') })
+      expect(session.activities).toEqual([{ conversationId: 'c1', turnId: 't1', app: { id: app, name: '进销存' }, kind: 'unsupported', message: '这个软件暂不支持操作。' }])
+      // Before the nod nothing is read out of the window: not its controls, not its picture, not its address.
+      expect(new Set(session.world.requests.map(({ op }) => op))).toEqual(new Set(['hello', 'list_windows', 'check_window', 'abort']))
+      expect(session.bars).toEqual([])
+      expect(session.escape.held).toBe(0)
+      expect(session.operator.isBusy()).toBe(false)
+
+      const started = session.children.length
+      expect(await tools.call('open', { app, task: '再试一次' })).toMatchObject({ failed: true })
+      expect(session.children).toHaveLength(started)
+      expect(session.activities).toHaveLength(1)
+    }
+  })
+
+  it('knows a window that is a page as a whole by its kind, and tells the AI in the list', async () => {
+    const session = createSession({ windows: [inventoryWindow(), chat] })
+    const tools = session.turn()
+    const { text } = await tools.call('list', {})
+    const [inventory, web] = text.split('\n').slice(-2)
+    expect(inventory).not.toContain('网页')
+    expect(web).toContain('里面是网页，不支持操作')
+    await tools.call('open', { app: /app-[a-f0-9]{32}/.exec(web)?.[0], task: '发一条消息' })
+    expect(session.activities).toMatchObject([{ kind: 'unsupported' }])
+    expect(session.world.requests.some(({ op }) => op === 'check_window')).toBe(false)
+    // The other one is still there to be used.
+    const { reply } = await session.begin(tools)
+    expect(reply.text).toContain('新增')
+    tools.end('finished')
+  })
+
+  it('stops as well when the page came up while the customer was deciding', async () => {
+    const session = createSession()
+    const tools = session.turn()
+    const opening = tools.call('open', { app: await findAppId(tools), task: '录入 40 笔出库单' })
+    const { requestId } = await session.activity('request')
+    session.world.webPage = true
+    session.operator.answerRequest(requestId, 'allow-once')
+    expect(await opening).toMatchObject({ failed: true })
+    expect(session.activities.map(({ kind }) => kind)).toEqual(['request', 'unsupported'])
+    expect(session.bars).toEqual([])
+    expect(session.world.requests.some(({ op }) => op === 'begin')).toBe(false)
+  })
+
+  it('treats a window that closed during the check as not open', async () => {
+    const session = createSession({ before: ({ op }) => (op === 'check_window' ? 'target_gone' : undefined) })
+    const tools = session.turn()
+    expect(await tools.call('open', { app: await findAppId(tools), task: '录入 40 笔出库单' })).toMatchObject({ failed: true, text: expect.stringContaining('没有这个软件') })
+    expect(session.activities).toEqual([])
   })
 })

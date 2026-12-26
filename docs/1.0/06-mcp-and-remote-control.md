@@ -132,7 +132,7 @@ payloadSha256=<LOWER_HEX_SHA256_OF_CANONICAL_JSON_PAYLOAD>
 {
   "seq": 42,
   "id": "cu-req-01J...",
-  "op": "hello | list_windows | begin | observe | inspect_tree | capture_region | click | type_text | hotkey | scroll | abort",
+  "op": "hello | list_windows | check_window | begin | observe | inspect_tree | capture_region | click | type_text | hotkey | scroll | abort",
   "target": { "windowId": "1001", "processId": 4200, "processStartedAt": "133700000000000000", "program": "d:\\inventory\\inventory.exe", "signer": "CN=Sample", "digest": null },
   "params": { "at": { "snapshotId": "s7", "ref": "e12" }, "count": 1, "expect": { "role": "button", "name": "保存" }, "confirmed": null },
   "timeoutMs": 5000

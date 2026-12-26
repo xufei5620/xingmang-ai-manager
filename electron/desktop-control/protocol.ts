@@ -27,6 +27,7 @@ export const agentPayloadLimits = {
 export type AgentOperation =
   | 'hello'
   | 'list_windows'
+  | 'check_window'
   | 'begin'
   | 'observe'
   | 'inspect_tree'
@@ -41,6 +42,7 @@ export type AgentOperation =
 export const agentTimeoutMs: Readonly<Record<AgentOperation, number>> = {
   hello: 5_000,
   list_windows: 5_000,
+  check_window: 5_000,
   begin: 5_000,
   observe: 3_000,
   inspect_tree: 8_000,
@@ -94,6 +96,8 @@ export type AgentScrollDirection = 'up' | 'down' | 'left' | 'right'
 export type AgentCommand =
   | { readonly op: 'hello', readonly params: { readonly protocol: typeof agentProtocolVersion, readonly hostProcessId: number } }
   | { readonly op: 'list_windows', readonly params: Record<string, never> }
+  /** 问客户之前先看这个软件做不做得了。这时客户还没答应，只许回有没有网页，别的一个字都不读出来。 */
+  | { readonly op: 'check_window', readonly target: AgentTarget, readonly params: Record<string, never> }
   | { readonly op: 'begin', readonly target: AgentTarget, readonly params: { readonly pauseOnInput: boolean } }
   | { readonly op: 'observe', readonly target: AgentTarget, readonly params: { readonly at: AgentPlace | null } }
   | { readonly op: 'inspect_tree', readonly target: AgentTarget, readonly params: { readonly maxNodes: number, readonly maxDepth: number } }
@@ -245,7 +249,7 @@ export interface AgentObservation {
   readonly passwordVisible: boolean | null
   readonly fileDialog: boolean
   readonly minimized: boolean
-  /** 窗口里、弹出来的小窗口里有网页时的地址，嵌在普通软件里的也算。第一版只要有就不操作。 */
+  /** 窗口里、弹出来的小窗口里有网页时的地址，嵌在普通软件里的也算；有网页、读不出地址的给空字符串。第一版只要有就不操作。 */
   readonly webAddress: string | null
   readonly control: AgentControl | null
   readonly focused: AgentControl | null
@@ -263,6 +267,8 @@ export type AgentPayload =
     readonly permissions: { readonly accessibility: boolean, readonly screenRecording: boolean } | null
   }
   | { readonly kind: 'windows', readonly windows: readonly AgentWindow[] }
+  /** 里面有没有网页，跟 `webAddress` 认的是同一样东西。看不清给 null，当成有。 */
+  | { readonly kind: 'window-check', readonly webPage: boolean | null }
   | AgentObservation
   | { readonly kind: 'tree', readonly snapshotId: string, readonly nodes: readonly AgentControl[], readonly truncated: boolean }
   | {
@@ -281,6 +287,7 @@ export type AgentPayloadKind = AgentPayload['kind']
 export const agentPayloadKinds = {
   hello: 'hello',
   list_windows: 'windows',
+  check_window: 'window-check',
   begin: 'ack',
   observe: 'observation',
   inspect_tree: 'tree',

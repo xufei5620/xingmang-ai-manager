@@ -35,6 +35,8 @@ function createFakeWorld(change = {}) {
       sampleControl({ ref: 'e4', name: '付款', bounds: { x: 400, y: 600, width: 80, height: 30 } }),
       sampleControl({ ref: 'e5', name: '删除', bounds: { x: 500, y: 600, width: 80, height: 30 } }),
     ],
+    /** 问客户之前那一眼：里面有没有网页。 */
+    webPage: false,
     /** 盖在 observe 的回答上面的。 */
     seen: {},
     /** 收到过的每一条。 */
@@ -66,6 +68,7 @@ function runFakeAgent({ input, output, world, exit, beatMs = 1_000 }) {
     const { op, target, params } = request
     if (op === 'hello') return { kind: 'hello', ...world.hello }
     if (op === 'list_windows') return { kind: 'windows', windows: world.windows }
+    if (op === 'check_window') return { kind: 'window-check', webPage: world.webPage }
     if (op === 'inspect_tree') {
       latest = world.controls
       return { kind: 'tree', snapshotId: `s${snapshot += 1}`, nodes: latest, truncated: false }

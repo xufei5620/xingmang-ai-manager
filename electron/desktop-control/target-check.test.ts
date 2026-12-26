@@ -81,7 +81,11 @@ describe('checkTarget', () => {
     for (const webAddress of ['https://erp.example.com/orders', 'http://127.0.0.1:8080/', 'app://main/index.html', 'about:blank', '']) {
       expect(check({ webAddress }, { type: 'look' }), webAddress).toMatchObject({ ok: false, blocked: 'system' })
     }
-    expect(check({ webAddress: 'https://erp.example.com/orders' })).toEqual({ ok: false, code: 'blocked_app', blocked: 'system', group: 'browser' })
+    // Whatever is wrong with the address, what the customer hears is that there is a page inside.
+    for (const webAddress of ['https://erp.example.com/orders', 'app://main/index.html', '']) {
+      expect(check({ webAddress }), webAddress).toEqual({ ok: false, code: 'blocked_app', blocked: 'system', group: 'browser' })
+    }
+    expect(withWindow({ windowClass: 'Chrome_WidgetWin_1' })).toMatchObject({ code: 'blocked_app', group: 'browser' })
   })
 
   it('keeps browsers out, and once they are let in still needs a readable, harmless address', () => {

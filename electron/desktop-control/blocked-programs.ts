@@ -203,6 +203,9 @@ const windowClassGroups: Readonly<Record<string, BlockedProgramGroup>> = {
   ieframe: 'browser',
 }
 
+/** 整个窗口就是一张网页的那一类软件。最后才比：密码软件、AI 软件也有这么做的，要按它们自己那一类说。 */
+const webPageWindowClass = /^(?:chrome_widgetwin_\d+|cefbrowserwindow|internet explorer_server)$/
+
 /** Windows 文件夹里的程序一律不许，只放行这几个。多数系统工具都在那里，列放行的比列禁止的稳。 */
 const allowedWindowsFolderNames: ReadonlySet<string> = new Set(['notepad', 'mspaint', 'write', 'wordpad', 'charmap'])
 /** Mac 上苹果自带的同样，只放行这几个写字、看图、做表的。 */
@@ -275,5 +278,6 @@ export function classifyBlockedProgram(facts: BlockedProgramFacts, own: OwnProgr
   const words = [facts.originalName, facts.productName, facts.description, facts.companyName, facts.signer]
     .map((value) => value ? compactScreenText(value) : '').join('\n')
   const named = publisherWords.find((entry) => entry.words.some((word) => words.includes(compactScreenText(word))))
-  return named ? blocked(named.group) : null
+  if (named) return blocked(named.group)
+  return webPageWindowClass.test(facts.windowClass.toLowerCase()) ? blocked('browser') : null
 }

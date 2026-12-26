@@ -104,6 +104,8 @@ export type DesktopControlActivity =
    */
   | DesktopActivityBase & { readonly kind: 'request', readonly requestId: string, readonly task: string, readonly expiresAt: string }
   | DesktopActivityBase & { readonly kind: 'refused', readonly requestId: string }
+  /** 这个软件做不了，例如里面是网页。没有问过客户，也没有动过它。`message` 就一句话，直接显示。 */
+  | DesktopActivityBase & { readonly kind: 'unsupported', readonly message: string }
   | DesktopActivityBase & {
     readonly kind: 'operating'
     readonly operationId: string

@@ -47,13 +47,10 @@ export interface OperableWindow {
   readonly target: AgentTarget
 }
 
-/** 能不能拿来问客户、放进“还能加的软件”。只看软件本身，不看它现在开着哪一页。 */
-export function inspectOperableWindow(window: AgentWindow, rules: TargetRules): OperableWindow | { readonly blocked: DesktopBlockedAppKind, readonly group: BlockedProgramGroup } | null {
-  const found = findBlockedProgram(window, rules)
-  if (found) return { blocked: found.kind, group: found.group }
+/** 认出这个窗口是哪个软件的。有管理员权限的、认不出来的给 null。 */
+export function identifyWindow(window: AgentWindow, platform: TargetRules['platform']): OperableWindow | null {
   // 有管理员权限的窗口，普通权限的程序本来就动不了它；读不出来的也不碰。
-  if (window.elevated !== false) return null
-  const identity = identityOf(window, rules.platform)
+  const identity = window.elevated === false ? identityOf(window, platform) : null
   if (!identity) return null
   return {
     identity,
@@ -62,6 +59,12 @@ export function inspectOperableWindow(window: AgentWindow, rules: TargetRules): 
       program: identity.program, signer: identity.signer, digest: identity.digest,
     },
   }
+}
+
+/** 能不能拿来问客户。只看软件本身，不看它现在开着哪一页。 */
+export function inspectOperableWindow(window: AgentWindow, rules: TargetRules): OperableWindow | { readonly blocked: DesktopBlockedAppKind, readonly group: BlockedProgramGroup } | null {
+  const found = findBlockedProgram(window, rules)
+  return found ? { blocked: found.kind, group: found.group } : identifyWindow(window, rules.platform)
 }
 
 function sameOwner(owner: AgentWindowOwner | null, target: AgentTarget): boolean {
@@ -91,7 +94,8 @@ export function checkTarget(target: AgentTarget, seen: AgentObservation, action:
   if (!identity || identity.program !== target.program || identity.signer !== target.signer || identity.digest !== target.digest) return refuse('target_changed')
   if (seen.webAddress !== null || isBrowser(window, rules)) {
     const page = classifyWebAddress(seen.webAddress ?? '')
-    if (page) return refuse('blocked_title', page)
+    // 地址读不出来的归在“系统”里，但反正网页都不让动时，跟客户说的是“里面是网页”。
+    if (page && (rules.browsers || page !== 'system')) return refuse('blocked_title', page)
     if (!rules.browsers) return refuse('blocked_app', 'system', 'browser')
   }
   if (seen.passwordVisible !== false) return refuse('blocked_password', 'sign-in')

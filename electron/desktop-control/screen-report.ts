@@ -41,6 +41,8 @@ export function describeScreen(window: AgentWindow, popup: AgentWindow | null, s
   ].join('\n')
 }
 
-export function describeAppList(apps: readonly { readonly id: string, readonly name: string }[]): string {
-  return apps.length === 0 ? '现在没有开着能操作的软件，请客户先打开。' : apps.map(({ id, name }) => `${id} ${quote(name, 40)}`).join('\n')
+/** 做不了的也列出来、写明做不了：不写的话 AI 会当成没开着，请客户去打开一个本来就开着的软件。 */
+export function describeAppList(apps: readonly { readonly id: string, readonly name: string, readonly webPage: boolean }[]): string {
+  const lines = apps.map(({ id, name, webPage }) => `${id} ${quote(name, 40)}${webPage ? ' 里面是网页，不支持操作' : ''}`)
+  return [...lines, ...(apps.some(({ webPage }) => !webPage) ? [] : ['现在没有开着能操作的软件，请客户先打开。'])].join('\n')
 }

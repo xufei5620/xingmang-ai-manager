@@ -16,7 +16,7 @@ import {
 import { buildRepeatKey, classifyActionRisk, describeConfirmation, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
 import { describeAppList, describeScreen } from './screen-report'
 import { displayScreenText } from './screen-text'
-import { checkTarget, inspectOperableWindow, type TargetAction, type TargetRules, type TargetVerdict } from './target-check'
+import { checkTarget, identifyWindow, inspectOperableWindow, type TargetAction, type TargetRules, type TargetVerdict } from './target-check'
 
 /**
  * 操控会话：AI 要做的每一步都从这里过。全机同一时刻只有一条对话在用，一步做完才做下一步。
@@ -107,7 +107,7 @@ const noUsage: OperationUsage = { runningMs: 0, actions: 0, failuresInRow: 0 }
 
 class OperationStopped extends Error {}
 
-type OperationCommand = Exclude<AgentCommand, { readonly op: 'hello' | 'abort' | 'list_windows' }>
+type OperationCommand = Exclude<AgentCommand, { readonly op: 'hello' | 'abort' | 'list_windows' | 'check_window' }>
 type OperatedAction = Extract<DesktopToolAction, { readonly type: 'click' | 'type' | 'key' | 'scroll' }>
 
 type Phase =
@@ -117,6 +117,14 @@ type Phase =
   | { readonly status: 'paused', readonly reason: DesktopPauseReason | 'blocked', readonly message: string }
   | { readonly status: 'confirming', readonly confirmationId: string, readonly shownAt: number, readonly view: Extract<OperationBarView['state'], { readonly status: 'confirming' }> }
   | { readonly status: 'over' }
+
+interface ListedWindow {
+  readonly identity: ProgramIdentity
+  readonly target: AgentTarget
+  readonly window: AgentWindow
+  /** 里面是网页，不能操作。 */
+  readonly webPage: boolean
+}
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, ms) })
@@ -144,6 +152,8 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     /** 客户叫停过：这一轮不许再开，免得刚停下又冒出来问。 */
     stopped: boolean
     readonly refusedApps: Set<string>
+    /** 里面是网页、做不了的。说过一次就够，AI 再试也不重新去看。 */
+    readonly unsupportedApps: Set<string>
     /** 按这一轮算，不按这一次操控算：不然关了再开就又是新的 200 步。 */
     usage: OperationUsage
     /** 最近一次为什么停的，回给 AI 好让它跟客户说清楚。 */
@@ -651,24 +661,56 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     return self
   }
 
-  async function readWindows(): Promise<readonly { readonly identity: ProgramIdentity, readonly target: AgentTarget, readonly window: AgentWindow }[]> {
+  /** 只看不动的事临时起一个助手，看完就结束。 */
+  async function withAgent<T>(use: (agent: AgentProcess) => Promise<T>): Promise<T> {
     const agent = await parts.startAgent({ onCustomerInput: () => undefined, onGone: () => undefined })
     try {
-      if (agent.hello.elevated) return []
-      const { windows } = await agent.request({ op: 'list_windows', params: {} })
-      return windows.flatMap((window) => {
-        const found = inspectOperableWindow(window, parts.rules)
-        return found && 'target' in found ? [{ ...found, window }] : []
-      })
+      return await use(agent)
     } finally {
       void agent.close()
     }
   }
 
-  async function readApps(): Promise<readonly DesktopApp[]> {
-    const windows = await readWindows()
+  async function listWindows(agent: AgentProcess): Promise<readonly ListedWindow[]> {
+    if (agent.hello.elevated) return []
+    const { windows } = await agent.request({ op: 'list_windows', params: {} })
+    return windows.flatMap((window): readonly ListedWindow[] => {
+      const found = inspectOperableWindow(window, parts.rules)
+      if (found && 'target' in found) return [{ ...found, window, webPage: false }]
+      // 浏览器和套着网页的软件也认出来，好跟客户说清楚；别的禁止的软件连名字都不给 AI。
+      const known = found?.group === 'browser' ? identifyWindow(window, parts.rules.platform) : null
+      return known ? [{ ...known, window, webPage: true }] : []
+    })
+  }
+
+  async function readApps(): Promise<readonly (DesktopApp & { readonly webPage: boolean })[]> {
+    const windows = await withAgent(listWindows)
     const first = windows.filter(({ identity }, index) => windows.findIndex((other) => other.identity.id === identity.id) === index)
-    return Promise.all(first.map(({ identity, window }) => parts.describeApp(window, identity)))
+    return Promise.all(first.map(async ({ identity, window, webPage }) => ({ ...await parts.describeApp(window, identity), webPage })))
+  }
+
+  /**
+   * 找到要操作的那个窗口，看清里面是不是网页。窗口种类看不出来的（普通软件里嵌着网页）要问助手，
+   * 所以要赶在问客户之前做：不能让客户点了允许才知道做不了。
+   */
+  function findWindow(appId: string, preferred: string | null): Promise<ListedWindow | null> {
+    return withAgent(async (agent) => {
+      const windows = (await listWindows(agent)).filter(({ identity }) => identity.id === appId)
+      const chosen = windows.find(({ target }) => target.windowId === preferred) ?? windows[0]
+      if (!chosen || chosen.webPage || parts.rules.browsers) return chosen ?? null
+      const { webPage } = await agent.request({ op: 'check_window', target: chosen.target, params: {} })
+      return { ...chosen, webPage: webPage !== false }
+    }).catch((error: unknown) => {
+      if (error instanceof AgentError && (error.code === 'target_gone' || error.code === 'target_changed')) return null
+      throw error
+    })
+  }
+
+  function refuseWebPage(owner: TurnState, app: DesktopApp): DesktopToolReply {
+    owner.unsupportedApps.add(app.id)
+    parts.log('info', 'desktop-control.unsupported', '里面是网页的软件，没有问客户')
+    parts.publish({ conversationId: owner.turn.conversationId, turnId: owner.turn.turnId, app, kind: 'unsupported', message: customerCopy.unsupported })
+    return failure(providerCopy.unsupported)
   }
 
   /** 每次都问，没有“以后都允许”。 */
@@ -696,26 +738,28 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
 
   async function open(owner: TurnState, { appId, task }: Extract<DesktopToolAction, { readonly type: 'open' }>, signal: AbortSignal | undefined): Promise<DesktopToolReply> {
     if (owner.refusedApps.has(appId)) return failure(providerCopy.refused)
+    if (owner.unsupportedApps.has(appId)) return failure(providerCopy.unsupported)
     if (operation?.owner === owner) operation.finish()
     if (holder) return failure(providerCopy.busy)
     holder = owner
     let begun = false
     try {
-      const found = (await readWindows()).find(({ identity }) => identity.id === appId)
+      const found = await findWindow(appId, null)
       if (!found) return failure(providerCopy.unknownApp)
       const app = await parts.describeApp(found.window, found.identity)
       const refused = checkTurn(owner)
       if (refused) return refused
+      if (found.webPage) return refuseWebPage(owner, app)
       const answer = await askPermission(owner, app, task, signal)
       if (answer === 'refuse') owner.refusedApps.add(appId)
       if (answer === 'refuse' || answer === 'unanswered') return failure(answer === 'refuse' ? providerCopy.refused : providerCopy.unanswered)
       if (answer === 'interrupted') return failure(providerCopy.stopped)
       // 问的这段时间里窗口可能关了、换了，重新找一遍；软件必须还是客户点头的那一个。
-      const windows = (await readWindows()).filter(({ identity }) => identity.id === appId)
-      const chosen = windows.find(({ target }) => target.windowId === found.target.windowId) ?? windows[0]
+      const chosen = await findWindow(appId, found.target.windowId)
       if (!chosen) return failure(providerCopy.unknownApp)
       const refusedNow = checkTurn(owner) ?? (signal?.aborted ? failure(providerCopy.stopped) : null)
       if (refusedNow) return refusedNow
+      if (chosen.webPage) return refuseWebPage(owner, app)
       begun = true
       operation = startOperation(owner, randomUUID(), app, chosen.target)
       return await operation.begin(chosen.window)
@@ -766,7 +810,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
 
   return {
     openTurn(turn) {
-      const owner: TurnState = { turn, over: false, stopped: false, refusedApps: new Set(), usage: noUsage, stopMessage: null }
+      const owner: TurnState = { turn, over: false, stopped: false, refusedApps: new Set(), unsupportedApps: new Set(), usage: noUsage, stopMessage: null }
       let last: Promise<unknown> = Promise.resolve()
       let queued = 0
       return {

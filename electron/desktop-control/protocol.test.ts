@@ -39,6 +39,8 @@ describe('desktop agent answers', () => {
     expect(answer('click', { kind: 'ack' })).toEqual({ type: 'done', seq: 7, id: 'cu-7', payload: { kind: 'ack' } })
     expect(answer('observe', observation())).toMatchObject({ type: 'done', payload: observation() })
     expect(answer('list_windows', { kind: 'windows', windows: [inventoryWindow()] })).toMatchObject({ payload: { windows: [inventoryWindow()] } })
+    for (const webPage of [true, false, null]) expect(answer('check_window', { kind: 'window-check', webPage })).toMatchObject({ payload: { webPage } })
+    expect(answer('check_window', { kind: 'window-check' })).toBeNull()
     expect(answer('inspect_tree', { kind: 'tree', snapshotId: 's1', nodes: [control()], truncated: false })).toMatchObject({ payload: { nodes: [control()] } })
     expect(answer('capture_region', { kind: 'image', snapshotId: 's2', mimeType: 'image/png', width: 1, height: 1, data: png })).toMatchObject({ payload: { width: 1 } })
     expect(answer('hello', { kind: 'hello', protocol: 1, version: '1.0.0', elevated: false, permissions: null })).toMatchObject({ payload: { version: '1.0.0' } })
