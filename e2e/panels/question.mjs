@@ -28,6 +28,8 @@ export default function register({ check, open }) {
 
   check('several questions move on by themselves, keep earlier answers, and send skipped ones as skipped', async (page) => {
     await openQuestion('AI提问05_仅填写')
+    // 示例页是一步步点到第三题的，机器忙时这里会比它快。
+    await page.getByText('落款使用哪个名称？').waitFor()
     assert.equal(await page.locator('.question-steps .done').count(), 2)
     await page.locator('.question-steps button').first().click()
     await page.locator('.question-option', { hasText: 'PDF' }).click()

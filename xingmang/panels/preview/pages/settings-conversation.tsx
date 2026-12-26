@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { composerProviders, composerSelections } from '../../fixtures/home'
-import { useKept } from '../../fixtures/settings-sample'
+import { useKept, wait } from '../../fixtures/settings-sample'
 import { useSteps, type Step } from '../../fixtures/settings-steps'
 import { ConversationPage, type ConversationStyle } from '../../pages/settings/ConversationPage'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
@@ -42,6 +42,7 @@ function ConversationPreview({ data, context }: { data: ConversationScene; conte
       instructionsDraft={draft}
       onInstructionsDraftChange={setDraft}
       onSaveInstructions={async (instructions) => {
+        await wait(600)
         setWork({ ...work, instructions })
         return { ok: true }
       }}
