@@ -15,6 +15,11 @@ function summary(ownership: NativeConfigSummary['configurationOwnership']): Nati
   } as unknown as NativeConfigSummary
 }
 
+/** 配置里还是星芒自动签的旧那把，账号里已经换成新的。 */
+function replaced(): NativeConfigSummary {
+  return { ...summary('account'), configurationKeyReplaced: true }
+}
+
 function fixture() {
   const configs = Object.fromEntries(activeProviderIds.map((id) => [id, summary('missing')])) as Record<ActiveProviderId, NativeConfigSummary>
   const installed = new Set<ProviderId>(['claude', 'codex'])
@@ -293,11 +298,11 @@ describe('account tool setup service', () => {
     f.setup.start()
     await settle()
     f.configure.mockClear()
-    f.state.synced = { failed: [], regrouped: ['codex'] }
+    f.configs.codex = replaced()
     f.setup.subscriptionChanged()
     await settle()
     expect(f.configure.mock.calls.map(([request]) => request.provider)).toEqual(['codex'])
-    f.state.synced = { failed: [] }
+    f.configs.claude = replaced()
     f.setup.keyRevoked('claude')
     await settle()
     expect(f.configure.mock.calls.map(([request]) => request.provider)).toEqual(['codex', 'claude'])
@@ -314,10 +319,27 @@ describe('account tool setup service', () => {
     f.setup.start()
     await settle()
     expect(f.written).toEqual([])
-    f.state.synced = { failed: [], regrouped: ['claude', 'codex', 'grok'] }
+    f.configs.claude = replaced()
+    f.configs.codex = { ...replaced(), configurationOwnership: 'manual' }
+    f.configs.grok = replaced()
     f.setup.subscriptionChanged()
     await settle()
     expect(f.written).toEqual(['a:claude'])
+  })
+
+  it('keeps the account key the customer picked when the subscription changes or the automatic key is revoked', async () => {
+    const f = fixture()
+    f.configs.claude = summary('account')
+    f.configs.codex = summary('account')
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    // 自动那把换了分组，配置里却是客户在密钥页挑的另一把：不在被换掉的名单里。
+    f.setup.subscriptionChanged()
+    f.setup.keyRevoked('codex')
+    await settle()
+    expect(f.written).toEqual([])
+    expect(f.setup.states()).toMatchObject({ claude: { kind: 'ready' }, codex: { kind: 'ready' } })
   })
 
   it('writes on the next try what failed the first time or was installed later, and nothing that is connected', async () => {

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-service'
 import { createHostOperations } from '../../agents/host-operations'
 import { createExternalShellLauncher } from '../../system-shell'
+import { buildElevatedInstallPrompt } from '../elevated-install-prompt'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -17,6 +18,13 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   const operations = createHostOperations(hostOptions, environment.accountSessionReady)
   const setup = systemService.accountToolSetup
   const shell = hostOptions.externalShell ?? createExternalShellLauncher()
+  async function ask(options: MessageBoxOptions): Promise<number> {
+    const window = environment.mainWindow()
+    return (await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))).response
+  }
+  const confirmElevatedInstall = buildElevatedInstallPrompt({
+    platform: environment.platform, windowsExecutionMode: systemService.windowsExecutionMode, ask,
+  })
   const agents = createAgentsService({
     platform: environment.platform,
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
@@ -31,6 +39,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     captureAccount: environment.captureAccount,
     beginAccountWork: () => environment.accountWork.queue(),
     windowTarget: () => environment.mainWindow()?.webContents ?? null,
+    ...(confirmElevatedInstall ? { confirmElevatedInstall } : {}),
     async confirmExpiredKey(toolName) {
       const options: MessageBoxOptions = {
         type: 'question',
@@ -42,8 +51,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
         cancelId: 2,
         noLink: true,
       }
-      const window = environment.mainWindow()
-      const { response } = await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))
+      const response = await ask(options)
       return expiredKeyChoices[response] ?? 'cancel'
     },
     async openDirectory(directory) {

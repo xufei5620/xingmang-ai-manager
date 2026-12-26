@@ -1,17 +1,18 @@
 import os from 'node:os'
 import path from 'node:path'
-import { shell } from 'electron'
+import { dialog, shell } from 'electron'
 import { readDiskSpace, tightestDiskSpace } from '../../disk-space'
 import { createFirstRunArtifacts } from '../../first-run/artifacts'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunToolReadiness } from '../../first-run/dispatch'
 import { createFirstRunService } from '../../first-run/first-run-service'
-import { createCliInstaller, createHarnessInstaller, type FirstRunInstaller } from '../../first-run/installers'
+import { createCliInstaller, createHarnessInstaller, askUntilAccepted, type FirstRunInstaller } from '../../first-run/installers'
 import { createFirstRunMetrics } from '../../first-run/metrics'
 import { createUpgradeNotice } from '../../first-run/upgrade-notice'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { NativeChatService } from '../../native-chat/service'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
+import { buildElevatedInstallPrompt } from '../elevated-install-prompt'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
@@ -35,6 +36,17 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
   const { systemService, runtimeLog, platform, launch } = environment
   const harness = systemService.harnessRuntime
 
+  const elevatedInstallPrompt = buildElevatedInstallPrompt({
+    platform,
+    windowsExecutionMode: systemService.windowsExecutionMode,
+    async ask(options) {
+      const window = environment.mainWindow()
+      return (await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))).response
+    },
+  })
+  // 两个命令行工具合用一份：同意过就都不再问。DeepSeek 由星芒自己起，不在终端里用，不问。
+  const confirmInstall = elevatedInstallPrompt && askUntilAccepted(elevatedInstallPrompt)
+
   const installers: Readonly<Record<string, FirstRunInstaller>> = {
     dsh: createHarnessInstaller({ harness, platform }),
     codex: createToolInstaller('codex'),
@@ -46,6 +58,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       provider,
       installCli: (id, target) => systemService.installCli(id, target),
       cancel: (id) => { systemService.cancelCliInstall(id) },
+      ...(confirmInstall ? { confirmInstall } : {}),
       // 只有 Windows 上还没有 Node.js 时才会弹系统授权窗口。
       needsElevation: async () => platform === 'win32' && (await harness.inspect()).nodeVersion === null,
     })
