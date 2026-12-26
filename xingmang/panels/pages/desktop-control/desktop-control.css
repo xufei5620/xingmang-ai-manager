@@ -1,0 +1,54 @@
+/* 电脑操控：对话里的几张卡片，和盖在客户桌面上的操作条、光边、指针 */
+.desktop-app-icon { display: grid; place-items: center; flex: none; color: #fff; background: #fff; box-shadow: 0 0 0 1px #14284a1f; }
+
+.desktop-notice { border-radius: 16px; padding: 14px 16px 15px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line), var(--shadow-card); }
+.desktop-notice.blocked { background: #fdf1ef; box-shadow: inset 0 0 0 1px #cf5a4e40, var(--shadow-card); }
+.xm-app[data-theme='dark'] .desktop-notice.blocked { background: #3a2226; }
+.desktop-notice-head { display: flex; align-items: flex-start; gap: 12px; }
+.desktop-notice-head > div { flex: 1; }
+.desktop-notice-head b { display: block; font-size: 16px; line-height: 1.5; overflow-wrap: anywhere; }
+.desktop-notice-head p { margin-top: 2px; font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; }
+.desktop-notice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+
+.desktop-status { display: flex; align-items: center; gap: 13px; padding: 12px 14px; border-radius: 16px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
+.desktop-status > span:nth-child(2) { flex: 1; }
+.desktop-status b { display: block; font-size: 15px; }
+.desktop-status small { font-size: 13px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+
+.desktop-reply { line-height: 1.7; }
+
+.desktop-generated-file { align-self: flex-start; height: 30px; max-width: calc(100% + 9px); display: flex; align-items: center; gap: 10px; padding: 0 9px; margin-left: -9px; border-radius: 9px; font-size: 14px; color: var(--ink-2); }
+.desktop-generated-file > .xm-nowrap { overflow: hidden; text-overflow: ellipsis; }
+.desktop-generated-file svg { color: var(--ink-3); }
+.desktop-generated-file:hover { background: var(--fill); color: var(--ink); }
+
+.desktop-missing { border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
+.desktop-missing > div { min-height: 52px; padding: 9px 20px; gap: 18px; display: flex; align-items: center; border-top: 1px solid var(--line); }
+.desktop-missing > div:first-child { border-top: 0; }
+.desktop-missing .position { width: 84px; flex: none; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.desktop-missing .description { flex: 1; font-variant-numeric: tabular-nums; }
+.desktop-missing input { width: 150px; height: 36px; flex: none; border-radius: 10px; padding: 0 12px; background: var(--fill); }
+.desktop-missing input:focus-visible { box-shadow: 0 0 0 2px #4a86d8; }
+.desktop-missing .filled { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--success); }
+
+/* 下面几样盖在别人的软件上，底下可能是任何颜色，所以不跟着深色浅色变 */
+.operation-bar { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); z-index: 5; height: 60px; max-width: calc(100% - 28px); padding: 0 10px 0 16px; border-radius: 20px; display: flex; align-items: center; gap: 12px; white-space: nowrap; background: #101c32f2; color: #fff; box-shadow: 0 18px 44px #0b1c3a66; }
+.operation-bar circle { fill: none; stroke-width: 3; }
+.operation-bar .track { stroke: #ffffff2e; }
+.operation-bar .done { stroke: #7fb4ff; stroke-linecap: round; transition: stroke-dasharray .24s; }
+.operation-bar:is(.paused, .confirming) .done { stroke: #e8b75a; }
+.operation-bar-text b { display: block; font-size: 15px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; }
+.operation-bar-text small { display: block; font-size: 13px; line-height: 22.5px; color: #b4c1d8; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.operation-bar > i { width: 1px; height: 26px; flex: none; background: #ffffff24; margin: 0 2px 0 8px; }
+.operation-bar button { height: 40px; flex: none; border-radius: 12px; padding: 0 15px; font-size: 14px; font-weight: 500; color: #fff; background: #ffffff1c; display: flex; align-items: center; gap: 8px; }
+.operation-bar button:hover { background: #ffffff2e; }
+.operation-bar button.primary { background: #3f7fd8; }
+.operation-bar button.primary:hover { background: #5490e4; }
+.operation-bar kbd { font: 500 12px var(--font); padding: 2px 7px; border-radius: 6px; background: #ffffff26; }
+
+.operation-glow { position: absolute; inset: 0; pointer-events: none; box-shadow: inset 0 0 0 3px #4a8ff0, inset 0 0 60px #4a8ff066; animation: operation-glow 2.4s ease-in-out infinite; }
+@keyframes operation-glow { 50% { box-shadow: inset 0 0 0 3px #7fb4ff, inset 0 0 96px #4a8ff08c; } }
+
+.operation-pointer { position: absolute; width: 30px; height: 32px; pointer-events: none; filter: drop-shadow(0 3px 6px #0b1c3a55); transition: left .24s cubic-bezier(.4, 0, .2, 1), top .24s, opacity .2s; }
+.operation-pointer.faded { opacity: .45; }
+.operation-pointer b { position: absolute; left: 20px; top: 21px; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: #fff; box-shadow: 0 0 0 2px #2f6fce; }
