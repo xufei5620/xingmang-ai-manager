@@ -10,7 +10,7 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { sceneImages } from '../home/scene-images'
 import { backgroundPicture, defaultInviteText, drawInviteImage, inviteBackgrounds, inviteTextLimit, qrPath, type InviteBackground } from './invite-image'
 import { InviteFlock } from './InviteFlock'
-import { formatReward, transferButtonLabel } from './reward'
+import { canTransfer, formatReward, transferButtonLabel } from './reward'
 import { TransferDialog } from './TransferDialog'
 import type { InviteState, InviteSummary, TransferOutcome, TransferRequest } from './types'
 import './invite.css'
@@ -57,10 +57,10 @@ function RewardCard({ state, summary, onTransfer, onReload }: { state: InviteSta
   return (
     <section className="invite-reward" aria-label="返利" aria-busy={state.status === 'loading'}>
       <div className="invite-available">
-        <span><small>可用返利</small><b className={ready && summary.availableReward > 0 ? undefined : 'empty'}>{value(formatReward(summary.availableReward))}</b></span>
+        <span><small>可用返利</small><b className={ready && canTransfer(summary) ? undefined : 'empty'}>{value(formatReward(summary.availableReward))}</b></span>
         {state.status === 'failed'
           ? <Button onClick={onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>
-          : ready && <Button variant={summary.availableReward > 0 ? 'primary' : 'plain'} disabled={summary.availableReward <= 0} onClick={onTransfer}>{transferButtonLabel(summary)}</Button>}
+          : ready && <Button variant={canTransfer(summary) ? 'primary' : 'plain'} disabled={!canTransfer(summary)} onClick={onTransfer}>{transferButtonLabel(summary)}</Button>}
       </div>
       <div className="invite-totals">
         <span><small>已邀请</small><b>{value(`${summary.invitedCount} 人`)}</b></span>

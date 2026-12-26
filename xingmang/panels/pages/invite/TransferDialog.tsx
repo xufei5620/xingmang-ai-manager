@@ -19,6 +19,8 @@ export function TransferDialog({ summary, balance, initialText, initialError = '
   const [typed, setTyped] = useState(initialText ?? whole)
   const [error, setError] = useState(initialError)
   const [submitting, setSubmitting] = useState(false)
+  /** 会动钱：连着按两下，第二下在界面变灰之前就到了，也只发一次。 */
+  const inFlight = useRef(false)
   const input = useRef<HTMLInputElement>(null)
   const errorId = useId()
   // 只能全部转入时显示的就是当前可用返利，跟着重新读取走。
@@ -26,16 +28,18 @@ export function TransferDialog({ summary, balance, initialText, initialError = '
 
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (submitting) return
+    if (inFlight.current) return
     const request = readTransfer(text, summary)
     if (typeof request === 'string') {
       setError(request)
       input.current?.focus()
       return
     }
+    inFlight.current = true
     setSubmitting(true)
     setError('')
     const outcome = await onTransfer(request)
+    inFlight.current = false
     setSubmitting(false)
     if (outcome.status === 'done') onClose()
     else setError(outcome.message)

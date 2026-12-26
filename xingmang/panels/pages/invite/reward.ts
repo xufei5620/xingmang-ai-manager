@@ -13,8 +13,13 @@ export function wholeAmountText(availableReward: number): string {
   return floorToCents(availableReward).toFixed(2)
 }
 
+/** 不到一分的零头显示出来是 ¥0.00，没有可转的，按钮不能亮着。 */
+export function canTransfer({ availableReward }: Pick<InviteSummary, 'availableReward'>): boolean {
+  return floorToCents(availableReward) > 0
+}
+
 export function transferButtonLabel({ availableReward, totalReward }: Pick<InviteSummary, 'availableReward' | 'totalReward'>): string {
-  if (availableReward > 0) return '转入余额'
+  if (canTransfer({ availableReward })) return '转入余额'
   return totalReward > 0 ? '已全部转入' : '暂无返利'
 }
 
