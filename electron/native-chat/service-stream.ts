@@ -40,6 +40,8 @@ export interface NativeChatStream {
   dispose(): void
   messages(): readonly ChatMessageRecord[]
   usage(): ChatContextUsage
+  /** The last thing the AI said, without what it said between the steps before. */
+  answer(): string
   hasProgress(): boolean
 }
 
@@ -330,6 +332,6 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
 
   return {
     start, accept, awaitApproval, finish, dispose, messages: () => [...messages.values()],
-    usage: () => contextUsage, hasProgress: () => progress,
+    usage: () => contextUsage, answer: () => messages.get(segmentId('assistant'))?.content ?? '', hasProgress: () => progress,
   }
 }
