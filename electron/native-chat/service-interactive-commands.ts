@@ -71,7 +71,7 @@ const count = String.raw`-\d+|-n|--lines`
 const unixReaders: Record<string, RegExp> = {
   ls: /^-[1aAhlrRtSFd]+$/, pwd: /^-P$/, cat: /^-[nbs]+$/, echo: /^-n$/, wc: /^-[lwcm]+$/,
   head: new RegExp(`^(?:${count}|-c)$`), tail: new RegExp(`^(?:${count}|-c)$`),
-  grep: /^-(?:[rniIHhlLcvwxEFo]+|[ABC]\d*)$/, rg: /^-(?:[nilwFScvx]+|[ABC]\d*)$/,
+  grep: /^-(?:[rniIHhlLcvwxEFo]+|[ABC]\d*)$/, rg: /^(?:-(?:[nilwFScvx]+|[ABC]\d*)|--files)$/,
   dir: /^(?!)/, type: /^(?!)/,
 }
 const gitReaders: Record<string, RegExp> = {
@@ -104,15 +104,18 @@ function plainWords(command: string): string[] | null {
     const to = next < 0 ? text.length : next
     const word = text.slice(from, to)
     at = quoted ? to + 1 : to
-    if (!(quoted ? /^[\w ./=:+,-]*$/ : /^[\w./=-]+$/).test(word) || (at < text.length && text[at] !== ' ')) return null
+    if (!(quoted ? /^[\p{L}\p{N}_ ./=:+,\\-]*$/u : /^[\p{L}\p{N}_./=~\\-]+$/u).test(word) || (at < text.length && text[at] !== ' ')) return null
     words.push(word)
   }
   return words.length ? words : null
 }
 
+// Reading these inside the project is still something the customer should see.
+const privateFile = /(?:^|\/)(?:\.env[^/]*|\.(?:npmrc|netrc|pypirc|pgpass|git-credentials|htpasswd|ssh|aws|kube|gnupg)|id_(?:rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(?:pem|key|pfx|p12|jks|keystore|kdbx|ppk)|[^/]*(?:secret|credential|password|passwd|token)[^/]*|auth\.json)(?:\/|$)/i
+
 // Relative, without a drive, a provider such as `env:`, a wildcard or a way up.
 function insideProject(word: string): boolean {
-  return /^[\w.][\w./-]*$/.test(word) && !word.split('/').some(part => /^\.{2,}$/.test(part))
+  return /^[\p{L}\p{N}_.][\p{L}\p{N}_./-]*$/u.test(word) && !word.split('/').some(part => /^\.{2,}$/.test(part))
 }
 
 /** Only what stays inside the project and cannot start or write anything. When in doubt, it does not. */
@@ -128,10 +131,19 @@ function onlyReads(command: string): boolean {
     options = name && Object.hasOwn(gitReaders, name) ? gitReaders[name] : undefined
   }
   if (!options) return false
+  const revisions = words[0] === 'git'
+  const backslashes = Object.hasOwn(powershellReaders, lower)
   // What is searched for may contain spaces. It still has to pass as a place
   // inside the project: `grep 5 /etc/x` tells us not which word is which.
   const searches = name === 'grep' || name === 'rg'
-  return rest.every(word => word.startsWith('-') ? options.test(word) : insideProject(searches ? word.replace(/[ ,=+]/g, '_') : word))
+  return rest.every(word => {
+    if (word.startsWith('-')) return options.test(word)
+    let place = searches ? word.replace(/[ ,=+]/g, '_') : word
+    if (revisions) place = place.replace(/^([\w/.-]+?)(?:~\d*)+$/, '$1')
+    // Only a separator to PowerShell. To the other shells it changes the next letter.
+    if (backslashes) place = place.replaceAll('\\', '/')
+    return insideProject(place) && !privateFile.test(place)
+  })
 }
 
 export function commandReasons(command: string, purpose?: string): ChatApprovalShowCommandReason[] {

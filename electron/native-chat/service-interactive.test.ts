@@ -210,7 +210,8 @@ describe('native chat interactive prompts', () => {
       return request?.kind === 'permission' ? request.approval.showCommandReasons.map(reason => reason.code) : null
     }
     for (const command of ['git status', 'ls -la src', 'cat package.json', "/usr/bin/bash -lc 'git diff src/app.ts'", 'rg -n useState src',
-      'grep -rn "foo bar" src', 'git log --oneline -5', 'head -n 20 a.txt', 'Get-Content -Raw a.txt', '/bin/zsh -lc "git status"', 'echo hello']) {
+      'grep -rn "foo bar" src', 'git log --oneline -5', 'head -n 20 a.txt', 'Get-Content -Raw a.txt', '/bin/zsh -lc "git status"', 'echo hello',
+      'git show HEAD~1', 'git diff HEAD~2~ src', 'rg --files src', 'cat 文档/说明.md', 'Get-Content src\\app.ts', 'Get-ChildItem "docs\\my-plan"', 'cat src/environment.ts']) {
       expect(reasons(command)).toEqual([])
     }
     for (const command of [
@@ -225,6 +226,9 @@ describe('native chat interactive prompts', () => {
       'Get-Content env:PATH', 'Get-ChildItem HKCU:', 'gc a.txt', 'Get-Content -Path:C:/x', 'Get-Content -LiteralPath C:/x', 'Get-Content a.txt,/etc/passwd',
       'Get-Content "..", a', 'Get-ChildItem -Path $home', 'Get-Content @args', 'dir /s', 'type src\\a.txt', 'cat .*/x', 'cat */x', 'cat "a/../../x"', 'cat ~',
       'cat "/etc/passwd"', "cat ''/etc/passwd", 'cat a\u201d b', 'grep 5 /etc/passwd', 'rg -A 5 /etc', 'grep 5 "C:/x"', 'LS', 'constructor', 'git constructor', 'git',
+      'git show ~1', 'cat a~1', 'cat src\\a.txt', 'Get-Content ..\\a.txt', 'Get-Content \\\\host\\a', 'Get-Content \\a',
+      // Inside the project, but nothing to read behind a folded line.
+      'cat .env', 'cat .env.local', 'cat config/.npmrc', 'head -n 5 id_rsa', 'Get-Content keys\\site.PEM', 'cat client_secret.json', 'cat .ssh/config', 'git show auth.json',
     ]) expect([command, reasons(command)]).toEqual([command, ['unrecognized-command']])
   })
 
@@ -235,7 +239,9 @@ describe('native chat interactive prompts', () => {
       fc.pre(command.trim().length > 0)
       if (commandReasons(command, '看一眼').length) return
       expect(command).toMatch(/^\s*(?:ls|pwd|cat|echo|wc|head|tail|grep|rg|dir|type|git|Get-Content|Get-ChildItem|Get-Location)(?:\s|$)/i)
-      expect(command).not.toMatch(/[;$~\\`&|<>(){}\n]|--pre|(?:^|\s)\//)
+      expect(command).not.toMatch(/[;$`&|<>(){}\n]|--pre|(?:^|\s)[\\/~]/)
+      expect(/~/.test(command) && !/^\s*git\s/.test(command)).toBe(false)
+      expect(/\\/.test(command) && !/^\s*Get-/i.test(command)).toBe(false)
     }), { numRuns: 2000, examples: [[['wc']], [['pwd']]] })
   })
 
