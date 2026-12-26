@@ -1,0 +1,208 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { InstallCancelledError } from '../install-cancellation'
+import type { RendererMessageTarget } from '../system-service'
+import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
+import { createAgentsService } from './agents-service'
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
+
+function cli(installed: boolean, extra: object = {}) {
+  return { installed, version: installed ? '1.0.0' : null, installDirectory: installed ? '/opt/tools' : null, installSource: 'npm', updateAvailable: false, latestVersion: null, uninstall: { available: installed, reason: null, manualCommand: null }, ...extra }
+}
+
+type Handler = (args: readonly unknown[], target: RendererMessageTarget) => unknown
+
+function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }) {
+  const installed = new Set<string>(['claude'])
+  const config = { workspace: '', providers: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, { hasApiKey: true, matchesRelay: true, configurationOwnership: 'account', model: 'model-a' }])) }
+  const handlers: Record<string, Handler> = {
+    'config:get': () => config,
+    'external-clients:scan': () => [],
+    'antigravity:inspect': () => ({ supported: true, cliInstalled: false, desktopInstalled: false, configured: false }),
+    'cli:install': ([provider]) => { installed.add(String(provider)) },
+    'cli:uninstall': ([provider]) => { installed.delete(String(provider)); return { outcome: 'uninstalled', previousVersion: '1.0.0' } },
+    'cli:cancel-install': () => ({ cancelled: true, reason: null }),
+    'workspace:choose': () => '/work/project',
+    'cli:launch': () => ({}),
+    'tools:inspect-running': () => ({ running: [], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false }),
+    ...overrides,
+  }
+  const run = vi.fn(async (channel: string, args: readonly unknown[], target: RendererMessageTarget) => {
+    const handler = handlers[channel]
+    if (!handler) throw new Error(`unexpected ${channel}`)
+    return handler(args, target)
+  })
+  let revision = 1
+  let userId = 7
+  const events: AgentsDomainEvent[] = []
+  const whenReady = vi.fn(async () => ({ status: 'ready' as const }))
+  const service = createAgentsService({
+    platform: 'win32',
+    homeDirectory: '/home/x',
+    operations: { run: run as never, assertInstallAccount: vi.fn(async () => undefined) },
+    system: {
+      scan: async () => ({ clis: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, cli(installed.has(id))])), desktopApps: { codex: cli(false) } }) as never,
+      officialProviders: () => [],
+      harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: vi.fn() },
+      toolSetup: { whenReady },
+    },
+    captureAccount() {
+      const captured = revision
+      return { lease: { siteId: 'xm', userId, sessionRevision: captured }, isCurrent: () => captured === revision }
+    },
+    beginAccountWork: vi.fn(),
+    windowTarget: () => window,
+    openDirectory: vi.fn(async () => undefined),
+    runtimeLog: { log: vi.fn(), exception: vi.fn() },
+  })
+  service.subscribe((event) => events.push(event))
+  const statusOf = async (id: AgentToolId) => {
+    const result = await service.getSnapshot()
+    return result.ok ? result.data.tools.find((tool) => tool.id === id)?.status : undefined
+  }
+  const notices = () => events.flatMap((event) => (event.type === 'notice' ? [event.message] : []))
+  async function ready() {
+    await service.getSnapshot()
+    await vi.waitFor(async () => expect(await statusOf('claude')).toMatchObject({ kind: 'installed' }))
+    await vi.waitFor(() => expect(run.mock.calls.map(([channel]) => channel)).toContain('config:get'))
+  }
+  return { service, run, events, notices, statusOf, ready, whenReady, installed, config, switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
+}
+
+afterEach(() => vi.restoreAllMocks())
+
+describe('agents service', () => {
+  it('installs, waits for the key to be written, then says it is done', async () => {
+    const key = deferred<{ status: 'ready' }>()
+    const fixture = createFixture({
+      'cli:install': (_args, target) => {
+        target.send('cli:install-progress', { provider: 'codex', stage: 'download', percent: 30 })
+        fixture.installed.add('codex')
+      },
+    })
+    await fixture.ready()
+    fixture.whenReady.mockReturnValue(key.promise)
+    expect(await fixture.service.install({ toolIds: ['codex'] })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'running', step: 'configure', cancellable: false }))
+    expect(fixture.events).toContainEqual(expect.objectContaining({ type: 'snapshot-changed', snapshot: expect.objectContaining({ tools: expect.arrayContaining([expect.objectContaining({ id: 'codex', status: expect.objectContaining({ step: 'download', percent: 30 }) })]) }) }))
+    expect(fixture.service.activeCount()).toBe(1)
+    expect(fixture.notices()).toEqual([])
+    key.resolve({ status: 'ready' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'installed' }))
+    expect(fixture.notices()).toEqual(['Codex 已安装'])
+    expect(fixture.service.activeCount()).toBe(0)
+  })
+
+  it('installs only what is missing, and never starts the same tool twice', async () => {
+    const gate = deferred<void>()
+    const fixture = createFixture({ 'cli:install': () => gate.promise })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex', 'claude'] })
+    await fixture.service.install({ toolIds: ['codex'] })
+    const installs = fixture.run.mock.calls.filter(([channel]) => channel === 'cli:install')
+    expect(installs.map(([, args]) => args)).toEqual([['codex']])
+    expect(await fixture.service.uninstall({ toolId: 'codex' })).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+    gate.resolve()
+  })
+
+  it('keeps the reason on the card when an install fails, and drops it after a cancel', async () => {
+    let failure: Error = new Error('C 盘空间不足，只剩 640 MB，请先清理 C 盘再试')
+    const fixture = createFixture({ 'cli:install': () => { throw failure } })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'failed', task: 'install', shortLabel: 'C 盘空间不足' }))
+    failure = new InstallCancelledError()
+    await fixture.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toEqual({ kind: 'not-installed' }))
+  })
+
+  it('opens a tool in the remembered project, and stays silent when the customer backs out', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已打开 Claude Code']))
+    expect(fixture.run).toHaveBeenCalledWith('cli:launch', ['claude', '/work/project', 'new'], expect.anything())
+    const declined = createFixture({ 'cli:launch': () => ({ declined: true }) })
+    await declined.ready()
+    await declined.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(declined.run).toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything()))
+    await Promise.resolve()
+    expect(declined.notices()).toEqual([])
+    const noWindow = createFixture({}, null)
+    await noWindow.ready()
+    expect(await noWindow.service.launch({ toolId: 'claude' })).toMatchObject({ ok: false })
+  })
+
+  it('switches the account source through the one path that backs up and rolls back', async () => {
+    const fixture = createFixture({
+      'config:switch-account-source': () => ({ message: '已切换到官方账号', runningTools: { running: ['claude'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false } }),
+    })
+    await fixture.ready()
+    await vi.waitFor(async () => expect(await fixture.service.setSource({ toolId: 'claude', source: 'account' })).toMatchObject({ ok: true }))
+    expect(fixture.run.mock.calls.some(([channel]) => channel === 'config:switch-account-source')).toBe(false)
+    expect(await fixture.service.setSource({ toolId: 'claude', source: 'official' })).toMatchObject({ ok: true })
+    expect(await fixture.service.setSource({ toolId: 'claude', source: 'official' })).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已切换到官方账号']))
+    const result = await fixture.service.getSnapshot()
+    expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.needsRestart).toBe(true)
+  })
+
+  it('leaves a customer-owned key alone when asked to change the model', async () => {
+    const fixture = createFixture()
+    fixture.config.providers.claude.configurationOwnership = 'manual'
+    await fixture.ready()
+    expect(await fixture.service.setModel({ toolId: 'claude', modelId: 'x' })).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } })
+    expect(await fixture.service.listModels({ toolId: 'claude' })).toEqual({ ok: true, data: [] })
+    expect(fixture.run.mock.calls.some(([channel]) => String(channel).startsWith('account:') || String(channel).startsWith('models:'))).toBe(false)
+  })
+
+  it('changes only the model, keeping the key already in the config', async () => {
+    const fixture = createFixture({ 'account:configure-managed-clis': () => ({ configured: ['claude'], failed: [] }) })
+    await fixture.ready()
+    await vi.waitFor(async () => expect(await fixture.service.setModel({ toolId: 'claude', modelId: 'claude-b' })).toMatchObject({ ok: true }))
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['默认模型已更改']))
+    expect(fixture.run).toHaveBeenCalledWith('account:configure-managed-clis', [{ providers: ['claude'], preferredModels: { claude: 'claude-b' }, keepKeys: ['claude'] }], expect.anything())
+  })
+
+  it('drops a config read for the previous account', async () => {
+    const slow = deferred<unknown>()
+    let reads = 0
+    const fixture = createFixture({ 'config:get': () => { reads += 1; return reads === 1 ? slow.promise : { workspace: '', providers: {} } } })
+    await fixture.service.getSnapshot()
+    await vi.waitFor(() => expect(reads).toBe(1))
+    fixture.switchUser()
+    slow.resolve(fixture.config)
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' }))
+    const result = await fixture.service.getSnapshot()
+    expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.source).toBeNull()
+  })
+
+  it('uninstalls the program, and says so when the customer has to finish it', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'not-installed' }))
+    expect(fixture.notices()).toEqual(['Claude Code 已卸载'])
+    const manual = createFixture({ 'cli:uninstall': () => ({ outcome: 'manual-required', previousVersion: null, error: 'EPERM', manualHelp: { reason: 'EPERM C:\\Users\\zhang', manualCommand: null } }) })
+    await manual.ready()
+    await manual.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(manual.notices()).toEqual(['Claude Code 未能自动卸载：请联系客服协助处理。']))
+  })
+
+  it('goes quiet after dispose', async () => {
+    const gate = deferred<void>()
+    const fixture = createFixture({ 'cli:install': () => gate.promise })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex'] })
+    fixture.service.dispose()
+    const before = fixture.events.length
+    gate.resolve()
+    await new Promise((resolve) => { setTimeout(resolve, 5) })
+    expect(fixture.events).toHaveLength(before)
+  })
+})
