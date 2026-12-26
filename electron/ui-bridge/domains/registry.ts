@@ -14,6 +14,7 @@
 // AI 群聊（groupChat）
 
 // 机器人（bots）
+export { botsDomain as bots } from './bots'
 
 // AI 智能体（agents）
 
