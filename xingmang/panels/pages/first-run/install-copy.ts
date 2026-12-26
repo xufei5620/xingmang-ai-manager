@@ -1,0 +1,156 @@
+import type { FirstRunInstallState } from '../../../core/first-run-contract'
+import type { DesktopPlatform } from '../../app/types'
+import type { IconName } from '../../ui/Icon'
+import type { InstallDiskSpace, InstallFailure, InstallStage, InstallView, SendFailure } from './types'
+
+export type InstallAction = 'install' | 'restart' | 'check-network' | 'show-steps'
+
+export interface InstallCopy {
+  tone: 'plain' | 'waiting' | 'failed' | 'ready'
+  icon: IconName | 'provider'
+  title: string
+  detail?: string
+  actions: ReadonlyArray<{ id: InstallAction; label: string }>
+}
+
+const stageNames: Readonly<Record<InstallStage, string>> = { runtime: '准备运行环境', download: '下载', install: '安装', configure: '配置 API Key' }
+
+export function describeStage(stage: InstallStage): string {
+  return stageNames[stage]
+}
+
+/** 拉丁字母开头的名字前面空一格，中文名字不空。 */
+export function joinName(prefix: string, name: string): string {
+  return `${prefix}${/^[A-Za-z]/.test(name) ? ' ' : ''}${name}`
+}
+
+export function appendToName(name: string, suffix: string): string {
+  return `${name}${/[A-Za-z0-9]$/.test(name) ? ' ' : ''}${suffix}`
+}
+
+function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undefined, authorization: string): Omit<InstallCopy, 'tone' | 'icon'> {
+  const retry = { id: 'install', label: '重试' } as const
+  switch (failure) {
+    case 'network':
+      return { title: '网络连接中断', detail: '恢复连接后可继续安装。', actions: [retry, { id: 'check-network', label: '检测网络' }] }
+    case 'blocked':
+      return { title: '安装文件被安全软件拦截', detail: '请在安全软件中允许星芒 AI，然后重试。', actions: [retry, { id: 'show-steps', label: '查看步骤' }] }
+    case 'disk':
+      return {
+        title: disk?.volume ? appendToName(disk.volume, '空间不足') : '磁盘空间不足',
+        detail: disk ? `需要 ${disk.required}，剩余 ${disk.available}。` : '清理空间后重试。',
+        actions: [retry],
+      }
+    case 'authorization':
+      return { title: `未获得${authorization}`, detail: '安装运行环境需要授权一次。', actions: [{ id: 'install', label: '重新授权' }] }
+    case 'damaged':
+      return { title: '安装文件不完整', detail: '已清理，请重试。', actions: [retry] }
+    case 'unknown':
+      return { title: '安装未完成', detail: '请重试。', actions: [retry] }
+  }
+}
+
+/** 首页底边那一条和对话里那张卡说的是同一件事，字从这一处出。 */
+export function describeInstall(view: InstallView, name: string, platform: DesktopPlatform): InstallCopy {
+  const authorization = platform === 'windows' ? ' Windows 授权' : '系统授权'
+  switch (view.status) {
+    case 'missing':
+      return { tone: 'plain', icon: 'provider', title: joinName('本机尚未安装', name), actions: [{ id: 'install', label: '安装' }] }
+    case 'queued':
+      return { tone: 'plain', icon: 'provider', title: joinName('等待安装', name), detail: '前一项安装完成后自动开始。', actions: [] }
+    case 'installing':
+      return { tone: 'plain', icon: 'provider', title: joinName('正在安装', name), actions: [] }
+    case 'needs-authorization':
+      return { tone: 'waiting', icon: 'shield-check', title: `需要${authorization}`, detail: '安装运行环境需要授权一次。', actions: [{ id: 'install', label: '继续安装' }] }
+    case 'authorizing':
+      return { tone: 'waiting', icon: 'shield-check', title: `等待${authorization}`, detail: platform === 'windows' ? '请在弹出的窗口中选择“是”' : '请在弹出的窗口中确认', actions: [] }
+    case 'restart':
+      return { tone: 'waiting', icon: 'refresh-cw', title: '需要重启电脑', detail: '重启后即可使用。', actions: [{ id: 'restart', label: '立即重启' }] }
+    case 'failed':
+      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, authorization) }
+    case 'ready':
+      return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), actions: [] }
+  }
+}
+
+export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): { title: string; detail: string } {
+  if (failure === 'unconfirmed') return { title: '未能确认是否已发送', detail: '请先在历史对话中查看，避免重复发送。' }
+  return failure === 'network'
+    ? { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
+    : { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
+}
+
+/** 装得越多，出来的小鸟越多。报不出百分比时按走到哪一步算。 */
+export function countBirds(view: InstallView): number {
+  if (view.status === 'ready') return 4
+  if (view.status === 'installing') return view.percent === null ? { runtime: 1, download: 2, install: 3, configure: 4 }[view.stage] : countByPercent(view.percent)
+  if (view.status === 'failed') return countByPercent(view.percent ?? 0)
+  if (view.status === 'missing' || view.status === 'restart') return 0
+  return view.status === 'authorizing' ? 3 : 1
+}
+
+function countByPercent(percent: number): number {
+  return 1 + [25, 50, 75].filter((step) => percent >= step).length
+}
+
+const failures: Readonly<Record<NonNullable<FirstRunInstallState['failureKind']>, InstallFailure>> = {
+  network: 'network',
+  'antivirus-or-permission': 'blocked',
+  'disk-space': 'disk',
+  'elevation-declined': 'authorization',
+  'integrity-or-trust': 'damaged',
+  unknown: 'unknown',
+}
+
+/** 往多了说会让客户腾少了空间，所以“需要”往上进，“剩余”往下舍。 */
+export function formatGigabytes(bytes: number, round: 'up' | 'down'): string {
+  const tenths = bytes / 1024 ** 3 * 10
+  return `${((round === 'up' ? Math.ceil(tenths) : Math.floor(tenths)) / 10).toFixed(1)} GB`
+}
+
+function readPercent(state: FirstRunInstallState): number | null {
+  const percent = state.progressPercent
+  return typeof percent === 'number' && Number.isFinite(percent) ? Math.round(Math.min(100, Math.max(0, percent))) : null
+}
+
+/**
+ * 主程序给的安装状态换成画面要的样子。`showInstallAction` 是客户自己选过、又卸载了的那一家：
+ * 不自动装回来，只给一个按钮。没有要说的就返回 undefined。
+ */
+export function readInstallView(state: FirstRunInstallState, showInstallAction: boolean): InstallView | undefined {
+  const percent = readPercent(state)
+  switch (state.phase) {
+    case 'idle':
+      return showInstallAction ? { status: 'missing' } : undefined
+    case 'checking':
+      return { status: 'installing', stage: 'runtime', percent }
+    case 'queued':
+      return { status: 'queued' }
+    case 'waiting-elevation':
+      return { status: state.requiresElevationConfirmation ? 'needs-authorization' : 'authorizing' }
+    case 'installing-runtime':
+      return { status: 'installing', stage: 'runtime', percent }
+    case 'installing-tool':
+      // 工具自己的包先下载再安装，主程序不分这两步；有百分比时照界面稿在 70 分开。
+      return { status: 'installing', stage: percent !== null && percent >= 70 ? 'install' : 'download', percent }
+    case 'verifying':
+      return { status: 'installing', stage: 'configure', percent }
+    case 'needs-restart':
+      return { status: 'restart' }
+    case 'failed':
+      return {
+        status: 'failed',
+        failure: failures[state.failureKind ?? 'unknown'],
+        percent,
+        ...(state.diskSpace ? {
+          disk: {
+            volume: state.diskSpace.volumeLabel,
+            required: formatGigabytes(state.diskSpace.requiredBytes, 'up'),
+            available: formatGigabytes(state.diskSpace.availableBytes, 'down'),
+          },
+        } : {}),
+      }
+    case 'ready':
+      return { status: 'ready' }
+  }
+}

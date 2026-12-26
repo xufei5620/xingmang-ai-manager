@@ -1,7 +1,7 @@
 import type { Plugin } from 'vite'
 
 export interface ThirdPartyCollectorOptions {
-  bundle: 'renderer' | 'canvas'
+  bundle: 'renderer' | 'panels' | 'panels-crash' | 'canvas'
   projectRoot: string
   expectedOutDir: string
   renderer?: string

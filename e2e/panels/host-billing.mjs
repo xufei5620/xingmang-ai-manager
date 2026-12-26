@@ -33,10 +33,13 @@ function installFakeBridge() {
     calls.push([name, ...args])
     return act(...args)
   }
+  // 首页和登录不归这里管，没写的方法一律说不支持。
+  const partly = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => fail('UNSUPPORTED', '当前版本尚未接入')) })
+  const session = { authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, account: { userId: 7, username: '示例', displayName: '示例', group: 'default' }, restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' } }
   const api = {
-    account: { getSession: async () => ok({ authenticated: true, sessionRevision: 1, account: { siteId: 'xm', userId: 7, username: '示例', displayName: '示例' } }), subscribe: listen('account') },
-    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), subscribe: quiet },
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
+    account: partly({ getSession: async () => ok(session), subscribe: listen('account') }),
+    chat: partly({ subscribe: quiet }),
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
     billing: {
       getCapabilities: async () => ok({ siteId: 'xm', supportsTopup: true, supportsRedemption: true, supportsAffiliateTransfer: true, affiliateTransferFullBalanceOnly: false, supportsInvoicePortal: true, supportsSubscriptions: true, supportsSubscriptionPreference: true, supportsSubscriptionOnlinePayment: true, supportsSubscriptionBalancePurchase: true, supportedSubscriptionProviders: ['epay'] }),
       getBalance: async () => ok(snapshot()),
@@ -109,7 +112,7 @@ function installFakeBridge() {
   }
   if (setup.invoicePages === 'issued') overview.orders[0].state = 'issued'
   window.xingmangUi = api
-  window.fakeHost = { calls, orders, overview, emitAccount: (event) => emit('account', event), emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost = { calls, session, orders, overview, emitAccount: (event) => emit('account', event), emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
 export default function register({ check, open }) {
@@ -273,7 +276,7 @@ export default function register({ check, open }) {
     await openRecharge(page)
     await page.evaluate(() => window.fakeHost.emitAccount({ type: 'account-scope-reset', sessionRevision: 2, lease: null }))
     await settings(page).waitFor({ state: 'detached' })
-    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'session-changed', sessionRevision: 3, session: { authenticated: true, sessionRevision: 3, account: { siteId: 'xm', userId: 8, username: '乙', displayName: '乙' } } }))
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'session-changed', session: { ...window.fakeHost.session, sessionRevision: 3, lease: { siteId: 'xm', userId: 8, sessionRevision: 3 }, account: { userId: 8, username: '乙', displayName: '乙', group: 'default' } } }))
     await page.getByText('乙', { exact: true }).first().waitFor()
     assert.equal(await settings(page).count(), 0)
   })
