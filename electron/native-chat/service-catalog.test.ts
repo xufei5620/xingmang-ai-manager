@@ -1,0 +1,393 @@
+import fc from 'fast-check'
+import { describe, expect, it, vi } from 'vitest'
+import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
+import type { ChatUpdateDefaultsInput } from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import type { NativeChatIndex, ServicePreferences, ServiceProviderId } from './service-model'
+import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatProviderOptions } from './types'
+
+const firstLease: UiAccountLease = { siteId: 'xm', userId: 9, sessionRevision: 2 }
+const now = '2026-12-26T10:00:00.000Z'
+const folder = { folderId: 'default', displayName: '默认项目', isDefaultWorkspace: true }
+const codex = { providerId: 'codex' }
+const preferences: ServicePreferences = {
+  modelId: 'shared', reasoningEffort: 'low', permissionMode: 'ask', interactionMode: 'default', fastMode: null, updatedAt: now,
+}
+
+function capabilities(provider: ServiceProviderId): NativeChatProviderOptions {
+  const common = { supportsImages: true, supportsReasoningEffort: false }
+  return {
+    providerId: provider === 'dsh' ? 'deepseek' : provider,
+    permissionModes: ['ask', 'full-access'],
+    defaultPermissionMode: 'full-access',
+    interactionModeSupport: provider === 'dsh'
+      ? { supported: false }
+      : { supported: true, modes: ['default', 'plan'], defaultMode: 'default' },
+    supportsPlanMode: provider !== 'dsh',
+    defaultModelId: 'local-only',
+    contextWindowTokens: 99999,
+    models: [
+      { ...common, id: 'local-only', displayName: '本地', isDefault: true },
+      {
+        ...common, id: 'shared', displayName: '可用', isDefault: false, contextWindowTokens: 12345,
+        supportsReasoningEffort: true, defaultReasoningEffort: 'high',
+        reasoningEfforts: [{ id: 'low', displayName: '低' }, { id: 'high', displayName: '高' }],
+      },
+      { ...common, id: 'plain', displayName: '普通', isDefault: false },
+    ],
+  }
+}
+
+function fixture() {
+  const state: { lease: UiAccountLease | null } = { lease: firstLease }
+  const index: NativeChatIndex = { defaultProviderId: null, defaults: {}, conversations: [] }
+  const emit = vi.fn<NativeChatCatalogDeps['emit']>()
+  const readOptions = vi.fn<NativeChatCatalogDeps['readOptions']>(async (_lease, provider) => ({
+    ok: true, data: capabilities(provider),
+  }))
+  const listAccountModels = vi.fn<NativeChatCatalogDeps['listAccountModels']>(async () => ['plain', 'shared', 'remote-only'])
+  const deps: NativeChatCatalogDeps = {
+    store: { async read() { return index }, async update(_lease, change) { return change(index) } },
+    verifyProject: async () => true,
+    getLease: () => state.lease,
+    isCurrent: (lease) => state.lease?.siteId === lease.siteId && state.lease.userId === lease.userId
+      && state.lease.sessionRevision === lease.sessionRevision,
+    now: () => now,
+    defaultProjectFolder: () => folder,
+    emit, readOptions, listAccountModels,
+  }
+  return { service: createNativeChatCatalog(deps), deps, state, index, emit, readOptions, listAccountModels }
+}
+
+describe('native chat catalog', () => {
+  it('exposes the intersection only, without transferring native defaults, secrets or unfinished features', async () => {
+    const { service, readOptions } = fixture()
+    readOptions.mockImplementation(async (_lease, provider) => {
+      const raw = capabilities(provider)
+      const models = raw.models.map((model) => ({ ...model, apiKey: 'private-extra' }))
+      return { ok: true, data: { ...raw, models: [...models, models[1]] } }
+    })
+    const result = await service.listProviders({ includeUnverified: true })
+    if (!result.ok) throw result.error
+    expect(result.data.defaultProviderId).toBe('dsh')
+    expect(result.data.attachmentLimits.allowedKinds).toEqual([])
+    expect(result.data.providers.filter((item) => item.availability === 'ready').map((item) => item.id))
+      .toEqual(['dsh', 'codex', 'claude'])
+    for (const entry of result.data.providers.filter((item) => item.availability === 'ready')) {
+      expect(entry.models.map((model) => model.id)).toEqual(['shared', 'plain'])
+      expect(entry.models[0]).toMatchObject({ isDefault: true, contextWindowTokens: 12345, supportsImages: false })
+      expect(entry.models[1]).not.toHaveProperty('contextWindowTokens')
+      expect(entry.billingSource.availableSources.map((item) => item.kind)).toEqual(['xingmang-account'])
+      expect(entry.compactionSupport.supported || entry.fastModeSupport.supported || entry.skillSupport.supported).toBe(false)
+      expect(entry.nativeAppAccess.canForkToCli || entry.nativeAppAccess.canOpenNativeDesktopApp).toBe(false)
+    }
+    expect(JSON.stringify(result)).not.toContain('private-extra')
+    expect(JSON.stringify(result)).not.toContain('local-only')
+  })
+
+  it('never grants an implicit permission, even when a native tool advertises full access', async () => {
+    const { service, index } = fixture()
+    expect(await service.getDefaults(codex)).toMatchObject({ ok: true, data: { permissionMode: null } })
+    expect(await service.getProviderOptions(codex)).toMatchObject({ ok: true, data: { selectedPermissionMode: null } })
+    expect(await service.resolve(firstLease, 'codex', null, codex)).toMatchObject({ error: { code: 'PERMISSION_MODE_REQUIRED' } })
+    expect(await service.updateDefaults({ ...codex, permissionMode: 'full-access' })).toMatchObject({
+      ok: true, data: { permissionMode: 'full-access' },
+    })
+    expect(await service.resolve(firstLease, 'codex', index.defaults.codex!, { ...codex, interactionMode: 'plan' }))
+      .toMatchObject({ ok: true, data: { selectedPermissionMode: 'full-access', selectedInteractionMode: 'plan' } })
+    expect(await service.updateDefaults({ ...codex, permissionMode: null })).toMatchObject({ data: { permissionMode: null } })
+    expect(index.defaults.codex?.permissionMode).toBeNull()
+  })
+
+  it('keeps stale saved choices until reset and never turns a stale permission into a grant', async () => {
+    const { service, index } = fixture()
+    index.defaults.codex = { ...preferences, permissionMode: 'auto', modelId: 'retired', reasoningEffort: 'obsolete' }
+    const updated = await service.updateDefaults({ ...codex, interactionMode: 'plan', modelId: undefined })
+    if (!updated.ok) throw updated.error
+    expect(updated.data).toMatchObject({ modelId: 'shared', reasoningEffort: 'high', permissionMode: null })
+    expect(updated.data.missingNotices.map((notice) => notice.field)).toEqual(['model', 'reasoningEffort', 'permissionMode'])
+    expect(index.defaults.codex).toMatchObject({ modelId: 'retired', permissionMode: 'auto', reasoningEffort: 'obsolete' })
+    const reset = await service.updateDefaults({ ...codex, modelId: null, permissionMode: null, reasoningEffort: null })
+    expect(reset).toMatchObject({ data: { missingNotices: [], interactionMode: 'plan', permissionMode: null } })
+  })
+
+  it.each([
+    [{ modelId: 'local-only' }, 'MODEL_UNAVAILABLE'],
+    [{ modelId: 'remote-only' }, 'MODEL_UNAVAILABLE'],
+    [{ modelId: 'plain', reasoningEffort: 'low' }, 'EFFORT_UNSUPPORTED'],
+    [{ permissionMode: 'auto' }, 'PERMISSION_MODE_UNSUPPORTED'],
+    [{ providerId: 'dsh', interactionMode: 'plan' }, 'INTERACTION_MODE_UNSUPPORTED'],
+    [{ fastMode: true }, 'FAST_MODE_UNSUPPORTED'],
+    [{ pendingAttachmentIds: ['image'] }, 'UNSUPPORTED'],
+    [{ modelId: 42 }, 'INVALID_INPUT'],
+    [{ projectFolder: '/sensitive' }, 'INVALID_INPUT'],
+  ] as const)('rejects the whole options patch for %j', async (patch, code) => {
+    const { service, index, emit } = fixture()
+    const input = { ...codex, ...patch } as ChatUpdateDefaultsInput
+    expect(await service.updateDefaults(input)).toMatchObject({ ok: false, error: { code } })
+    expect(index.defaults).toEqual({})
+    expect(emit).not.toHaveBeenCalled()
+  })
+
+  it('never admits a model outside the exact intersection with random inputs', async () => {
+    const { service } = fixture()
+    const ids = fc.oneof(fc.string(), fc.constantFrom('plain', 'shared', 'local-only', 'remote-only', 'Shared'))
+    await fc.assert(fc.asyncProperty(ids, async (modelId) => {
+      const result = await service.resolve(firstLease, 'codex', preferences, { ...codex, modelId })
+      return result.ok === ['shared', 'plain'].includes(modelId)
+    }), { numRuns: 30 })
+  })
+
+  it('does not read capabilities, account state or stored selections without a current lease', async () => {
+    const { service, state, readOptions, listAccountModels, deps } = fixture()
+    state.lease = null
+    const read = vi.spyOn(deps.store, 'read')
+    expect(await service.listProviders()).toMatchObject({ error: { code: 'UNAUTHENTICATED' } })
+    expect(await service.resolve(firstLease, 'codex', preferences, codex)).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(read).not.toHaveBeenCalled()
+    expect(readOptions).not.toHaveBeenCalled()
+    expect(listAccountModels).not.toHaveBeenCalled()
+  })
+
+  it('uses the account lease and a stored workspace only for the matching conversation', async () => {
+    const { service, state, index, readOptions, listAccountModels, deps } = fixture()
+    state.lease = { ...firstLease, siteId: 'api' }
+    index.conversations.push({
+      ...preferences, conversationId: 'conversation', nativeSessionId: null, providerId: 'codex',
+      billingSourceKind: 'xingmang-account', title: '测试', projectLabel: null, projectFolder: folder,
+      projectPath: '/private/example', createdAt: now, activeTurnId: null, lastStopReason: null,
+      lastStopHasProgress: false, receipts: [],
+    })
+    const input = { ...codex, conversationId: 'conversation' }
+    const verifyProject = vi.spyOn(deps, 'verifyProject')
+    verifyProject.mockResolvedValueOnce(false)
+    expect(await service.getProviderOptions(input)).toMatchObject({ error: { code: 'CONVERSATION_NOT_FOUND' } })
+    expect(verifyProject).toHaveBeenCalledWith(state.lease, index.conversations[0])
+    expect(readOptions).not.toHaveBeenCalled()
+    verifyProject.mockImplementationOnce(async () => {
+      state.lease = firstLease
+      return true
+    })
+    expect(await service.getProviderOptions(input)).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(readOptions).not.toHaveBeenCalled()
+    state.lease = { ...firstLease, siteId: 'api' }
+    const result = await service.getProviderOptions(input)
+    expect(result).toMatchObject({ data: { selectedPermissionMode: 'ask', selectedReasoningEffort: 'low' } })
+    expect(JSON.stringify(result)).not.toContain('/private/example')
+    expect(readOptions).toHaveBeenCalledWith(state.lease, 'codex', '/private/example')
+    expect(listAccountModels).toHaveBeenCalledWith(state.lease, 'codex')
+    expect(await service.getProviderOptions({ ...input, providerId: 'claude' }))
+      .toMatchObject({ error: { code: 'CONVERSATION_NOT_FOUND' } })
+    index.conversations[0].billingSourceKind = 'customer-own-credential'
+    expect(await service.getProviderOptions(input)).toMatchObject({ error: { code: 'UNSUPPORTED' } })
+    expect(readOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps an uninstalled DeepSeek selected and distinguishes its failure from unreadable account models', async () => {
+    const { service, readOptions, listAccountModels } = fixture()
+    readOptions.mockImplementation(async (_lease, provider) => provider === 'dsh'
+      ? { ok: false, error: { ...mapErrorToNativeChatError({ code: 'TOOL_NOT_INSTALLED' }), customerMessage: '/private/raw' } }
+      : { ok: true, data: capabilities(provider) })
+    listAccountModels.mockImplementation(async (_lease, provider) => {
+      if (provider === 'codex') throw new Error('/private/raw')
+      return ['unrelated']
+    })
+    const list = await service.listProviders()
+    if (!list.ok) throw list.error
+    expect(list.data.defaultProviderId).toBe('dsh')
+    expect(list.data.providers.map((entry) => entry.availability)).toEqual(['not-installed', 'unavailable', 'not-configured'])
+    expect(list.data.providers.every((entry) => !entry.models.length)).toBe(true)
+    expect(JSON.stringify(list)).not.toContain('/private/raw')
+    expect(await service.getProviderOptions({ providerId: 'dsh' })).toMatchObject({ error: { code: 'TOOL_NOT_INSTALLED' } })
+    expect(await service.resolve(firstLease, 'codex', preferences, codex)).toMatchObject({ error: { code: 'NETWORK_ERROR' } })
+    expect(await service.getDefaults({ providerId: 'claude' })).toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
+  })
+
+  it('reports account failures by code only and never falls back to an earlier answer after a change', async () => {
+    const { service, listAccountModels } = fixture()
+    expect(await service.getProviderOptions(codex)).toMatchObject({ ok: true })
+    for (const code of ['UNAUTHENTICATED', 'ACCOUNT_SWITCHED', 'TOOL_NOT_CONFIGURED']) {
+      service.forget('codex')
+      listAccountModels.mockRejectedValueOnce(new NativeChatAdapterError(code, '/private/raw', { customerMessage: 'sk-secret-token' }))
+      const result = await service.getProviderOptions(codex)
+      expect(result).toMatchObject({ ok: false, error: { code } })
+      expect(JSON.stringify(result)).not.toMatch(/private|secret-token/)
+    }
+  })
+
+  it('falls back only to a ready tool, preserves explicit selections and publishes both events', async () => {
+    const { service, index, emit, listAccountModels } = fixture()
+    listAccountModels.mockImplementation(async (_lease, provider) => provider === 'dsh' ? [] : ['shared'])
+    const choice = { defaultProviderId: 'codex', missingNotice: null }
+    expect(await service.getDefaultProvider()).toMatchObject({ data: choice })
+    expect(await service.listProviders()).toMatchObject({ data: {
+      defaultProviderId: choice.defaultProviderId, missingDefaultProviderNotice: choice.missingNotice,
+    } })
+    expect(index.defaultProviderId).toBeNull()
+    listAccountModels.mockResolvedValue([])
+    service.forget()
+    expect(await service.getDefaultProvider()).toMatchObject({ data: { defaultProviderId: null, missingNotice: null } })
+    listAccountModels.mockResolvedValue(['shared'])
+    expect(await service.setDefaultProvider({ providerId: 'claude' })).toMatchObject({ data: { defaultProviderId: 'claude' } })
+    expect(index.defaultProviderId).toBe('claude')
+    expect(emit.mock.calls.map(([event]) => event.type)).toEqual(['default-provider-changed', 'providers-changed'])
+    expect(await service.getDefaultProvider()).toMatchObject({ data: { defaultProviderId: 'claude', missingNotice: null } })
+  })
+
+  it('tells only a customer who chose a tool that it cannot be used any more', async () => {
+    const { service, index, readOptions, listAccountModels } = fixture()
+    readOptions.mockImplementation(async (_lease, provider) => provider === 'claude'
+      ? { ok: false, error: mapErrorToNativeChatError({ code: 'PROVIDER_UNAVAILABLE' }) }
+      : { ok: true, data: capabilities(provider) })
+    listAccountModels.mockImplementation(async (_lease, provider) => provider === 'dsh' ? [] : ['shared'])
+    expect(await service.getDefaultProvider()).toMatchObject({ data: { defaultProviderId: 'codex', missingNotice: null } })
+    index.defaultProviderId = 'claude'
+    expect(await service.getDefaultProvider()).toMatchObject({ data: {
+      defaultProviderId: 'codex', missingNotice: { previousValue: 'claude', fallbackValue: 'codex' },
+    } })
+  })
+
+  it('never asks to install a tool the account has no models for', async () => {
+    const { service, readOptions, listAccountModels } = fixture()
+    readOptions.mockResolvedValue({ ok: false, error: mapErrorToNativeChatError({ code: 'TOOL_NOT_INSTALLED' }) })
+    listAccountModels.mockImplementation(async (_lease, provider) => provider === 'dsh' ? [] : ['shared'])
+    const list = await service.listProviders()
+    expect(list).toMatchObject({ data: { defaultProviderId: 'codex', missingDefaultProviderNotice: null } })
+    expect(list.ok && list.data.providers.map((entry) => entry.availability)).toEqual(['not-configured', 'not-installed', 'not-installed'])
+  })
+
+  it('shares one answer per tool and folder for a few minutes, but never a failure', async () => {
+    const { service, readOptions } = fixture()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    try {
+      await Promise.all([service.getProviderOptions(codex), service.getDefaults(codex)])
+      await service.resolve(firstLease, 'codex', preferences, codex)
+      expect(readOptions).toHaveBeenCalledTimes(1)
+      await service.resolve(firstLease, 'codex', preferences, codex, '/another/project')
+      expect(readOptions).toHaveBeenCalledTimes(2)
+      clock.mockReturnValue(1_000_000 + 5 * 60_000)
+      readOptions.mockResolvedValueOnce({ ok: false, error: mapErrorToNativeChatError({ code: 'TOOL_NOT_INSTALLED' }) })
+      expect(await service.getDefaults(codex)).toMatchObject({ error: { code: 'TOOL_NOT_INSTALLED' } })
+      expect(await service.getDefaults(codex)).toMatchObject({ ok: true })
+      expect(readOptions).toHaveBeenCalledTimes(4)
+      // An answer still on its way when things change is not kept either.
+      service.forget()
+      const pending = service.getDefaults(codex)
+      service.forget('codex')
+      await pending
+      await service.getDefaults(codex)
+      expect(readOptions).toHaveBeenCalledTimes(6)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('discards a late model response if the same user signed in again while it was pending', async () => {
+    const { service, state, emit, index, listAccountModels } = fixture()
+    listAccountModels.mockImplementation(async () => {
+      state.lease = { ...firstLease, sessionRevision: 3 }
+      return ['shared']
+    })
+    const result = await service.updateDefaults({ ...codex, permissionMode: 'full-access' })
+    expect(result).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(index.defaults).toEqual({})
+    expect(emit).not.toHaveBeenCalled()
+  })
+
+  it('checks the lease inside queued writes and between notifications', async () => {
+    const { service, state, index, deps, emit } = fixture()
+    const update = deps.store.update
+    deps.store.update = async (_lease, change) => {
+      state.lease = { ...firstLease, siteId: 'api' }
+      return change(index)
+    }
+    expect(await service.updateDefaults({ ...codex, permissionMode: 'full-access' }))
+      .toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(index.defaults).toEqual({})
+    state.lease = firstLease
+    deps.store.update = update
+    emit.mockImplementationOnce(() => { state.lease = null })
+    expect(await service.setDefaultProvider(codex)).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(emit).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects accessors, inherited grants and unsupported providers before probing any tool', async () => {
+    const { service, readOptions } = fixture()
+    const accessor = vi.fn(() => 'full-access')
+    const inherited = Object.assign(Object.create({ permissionMode: 'full-access' }), codex)
+    const dynamic = Object.defineProperty({ ...codex }, 'permissionMode', { get: accessor, enumerable: true })
+    for (const input of [inherited, dynamic, null, [], { ...codex, apiKey: 'sk-secret-token' }]) {
+      expect(await service.updateDefaults(input)).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    }
+    expect(await service.getProviderOptions({ providerId: 'grok' })).toMatchObject({ error: { code: 'UNSUPPORTED' } })
+    expect(await service.resolve(firstLease, 'claude', preferences, codex)).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    expect(accessor).not.toHaveBeenCalled()
+    expect(readOptions).not.toHaveBeenCalled()
+  })
+
+  it('never switches an existing turn to another model or uses a removed permission when capabilities change', async () => {
+    const { service, readOptions } = fixture()
+    const invalidModel = { ...preferences, modelId: 'retired' }
+    expect(await service.resolve(firstLease, 'codex', invalidModel, codex)).toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
+    service.forget()
+    readOptions.mockResolvedValue({ ok: true, data: { ...capabilities('codex'), permissionModes: ['full-access'] } })
+    expect(await service.resolve(firstLease, 'codex', preferences, codex)).toMatchObject({ error: { code: 'PERMISSION_MODE_REQUIRED' } })
+    expect(await service.resolve(firstLease, 'codex', preferences, { ...codex, permissionMode: 'ask' }))
+      .toMatchObject({ error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+    service.forget()
+    readOptions.mockResolvedValue({ ok: true, data: { ...capabilities('codex'), permissionModes: [] } })
+    expect(await service.getProviderOptions(codex)).toMatchObject({ error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+  })
+
+  it('keeps a pending patch inert and merges it into the newest stored preferences', async () => {
+    const { service, index, emit } = fixture()
+    const patch: { providerId: string; modelId: string; permissionMode?: 'full-access' } = { ...codex, modelId: 'plain' }
+    const pending = service.updateDefaults(patch)
+    patch.permissionMode = 'full-access'
+    patch.modelId = 'shared'
+    index.defaults.codex = { ...preferences, reasoningEffort: null, interactionMode: 'plan' }
+    expect(await pending).toMatchObject({ ok: true, data: { modelId: 'plain', permissionMode: 'ask', interactionMode: 'plan' } })
+    expect(index.defaults.codex).toMatchObject({ modelId: 'plain', permissionMode: 'ask', interactionMode: 'plan' })
+    expect(emit).toHaveBeenCalledExactlyOnceWith({
+      type: 'defaults-changed', sessionRevision: firstLease.sessionRevision,
+      defaults: expect.objectContaining({ modelId: 'plain', permissionMode: 'ask', interactionMode: 'plan' }),
+    })
+  })
+
+  it('uses dynamic capabilities for the native default only and scrubs labels from the adapter', async () => {
+    const { service, readOptions } = fixture()
+    const native = capabilities('codex')
+    readOptions.mockResolvedValue({ ok: true, data: {
+      ...native, defaultModelId: 'shared',
+      effortOptions: [{ id: 'medium', displayName: '/private/label' }], defaultEffort: 'medium',
+      models: [
+        { id: 'shared', displayName: 'sk-secret-token', isDefault: false, supportsImages: true, supportsReasoningEffort: true },
+        { id: 'plain', displayName: '普通', isDefault: true, supportsImages: true, supportsReasoningEffort: true },
+      ],
+    } })
+    const result = await service.getProviderOptions(codex)
+    expect(result).toMatchObject({ ok: true, data: {
+      selectedModelId: 'shared', selectedReasoningEffort: 'medium',
+      models: [
+        { displayName: 'shared', contextWindowTokens: 99999, isDefault: true, reasoningEfforts: [{ displayName: 'medium' }] },
+        { displayName: '普通', isDefault: false, supportsReasoningEffort: false },
+      ],
+    } })
+    expect(JSON.stringify(result)).not.toMatch(/private|secret-token/)
+    service.forget()
+    readOptions.mockResolvedValue({ ok: true, data: capabilities('claude') })
+    expect(await service.getProviderOptions(codex)).toMatchObject({ error: { code: 'PROVIDER_UNAVAILABLE' } })
+  })
+
+  it('fails closed for malformed leases and never discloses storage exceptions', async () => {
+    const { service, state, readOptions, deps } = fixture()
+    state.lease = { ...firstLease, userId: -1 }
+    expect(await service.getProviderOptions(codex)).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    expect(readOptions).not.toHaveBeenCalled()
+    state.lease = firstLease
+    deps.store.read = async () => { throw new Error('/secret/account-data') }
+    const result = await service.getDefaults(codex)
+    expect(result).toMatchObject({ ok: false, error: { code: 'CONVERSATION_READ_FAILED' } })
+    expect(JSON.stringify(result)).not.toContain('/secret')
+  })
+})

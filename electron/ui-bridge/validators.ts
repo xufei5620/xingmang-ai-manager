@@ -40,7 +40,12 @@ import type {
   TopupPaymentInput,
   TopupQuoteInput,
   UiBridgeInvokeChannel,
+  UiRecoveryPage,
+  UiRecoveryService,
+  UiThemeChoice,
   UiWindowActivity,
+  UiWindowLinkTarget,
+  UiWindowService,
 } from './contract'
 
 export class UiBridgeValidationError extends Error {
@@ -86,6 +91,9 @@ const CHAT_PERMISSION_DECISIONS = new Set(['allow-once', 'allow-always', 'deny']
 const CHAT_PLAN_DECISIONS = new Set<ChatPlanDecision>(['continue-refining', 'start-execution'])
 const CLIENT_REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 const WINDOW_RESTART_WORK = new Set(['chat', 'video-compose', 'video-image'] as const)
+const WINDOW_THEME_CHOICES = new Set<UiThemeChoice>(['light', 'dark', 'auto'])
+const RECOVERY_PAGES = new Set<UiRecoveryPage>(['interface', 'crash'])
+const WINDOW_LINK_TARGETS = new Set<UiWindowLinkTarget>(['account-website', 'terms', 'privacy', 'support'])
 
 export function fail(message: string): never {
   throw new UiBridgeValidationError(message)
@@ -848,8 +856,25 @@ function validateWindowReportReady(args: readonly unknown[]): UiWindowActivity {
   return { busy, work: [...new Set(work)] }
 }
 
+function validateWindowThemeChoice(args: readonly unknown[]): Parameters<UiWindowService['setThemeChoice']>[0] {
+  const obj = requirePlainObject(requireSingleArg(args), ['choice'], '外观参数')
+  return { choice: requireEnumValue(obj.choice, WINDOW_THEME_CHOICES, '外观') }
+}
+
+function validateWindowLinkTarget(args: readonly unknown[]): Parameters<UiWindowService['openLink']>[0] {
+  const obj = requirePlainObject(requireSingleArg(args), ['target'], '打开网页参数')
+  return { target: requireEnumValue(obj.target, WINDOW_LINK_TARGETS, '网页') }
+}
+
+function validateRecoveryFailure(args: readonly unknown[]): Parameters<UiRecoveryService['reportFailure']>[0] {
+  const obj = requirePlainObject(requireSingleArg(args), ['page', 'message'], '出错参数')
+  // 错误原文多长都有，截短了照样记，不能因为太长就换不了页。
+  if (typeof obj.message !== 'string') fail('出错内容格式错误')
+  return { page: requireEnumValue(obj.page, RECOVERY_PAGES, '页面'), message: obj.message.slice(0, 500) }
+}
+
 /**
- * 70 条 1.0 隔离通道入参白名单校验表（I5）：逐条严格校验参数数量、对象白名单键值、类型、长度和枚举范围。
+ * 78 条 1.0 隔离通道入参白名单校验表（I5）：逐条严格校验参数数量、对象白名单键值、类型、长度和枚举范围。
  */
 export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridgeValidator>> = {
   'xingmang-ui:account.getCapabilities': assertNoArgs,
@@ -924,5 +949,13 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:window.minimize': assertNoArgs,
   'xingmang-ui:window.toggleMaximize': assertNoArgs,
   'xingmang-ui:window.close': assertNoArgs,
+  'xingmang-ui:window.setThemeChoice': validateWindowThemeChoice,
+  'xingmang-ui:window.openLink': validateWindowLinkTarget,
   'xingmang-ui:window.reportReady': validateWindowReportReady,
+  'xingmang-ui:recovery.reportFailure': validateRecoveryFailure,
+  'xingmang-ui:recovery.getInfo': assertNoArgs,
+  'xingmang-ui:recovery.reload': assertNoArgs,
+  'xingmang-ui:recovery.exportReport': assertNoArgs,
+  'xingmang-ui:recovery.openReportFolder': assertNoArgs,
+  'xingmang-ui:recovery.returnToClassic': assertNoArgs,
 }

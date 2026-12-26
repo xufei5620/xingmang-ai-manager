@@ -1,0 +1,50 @@
+import {
+  matchRelayQuotaFailureMessage, relayQuotaFailureInMessage, relayQuotaFailureMessages,
+} from '../relay-quota-failure'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode } from './types'
+
+export function runtimeError(code: NativeChatErrorCode): NativeChatAdapterError {
+  const safe = mapErrorToNativeChatError({ code })
+  return new NativeChatAdapterError(code, safe.customerMessage, {
+    retryable: safe.retryable, actionHint: safe.actionHint,
+  })
+}
+
+// No raw backend message, cause, status payload, group name or storage warning
+// may survive this boundary, even on an explicitly customerSafe error.
+export function safeAccountError(error: unknown): NativeChatAdapterError {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+  if (code === 'STALE' || code === 'BUSY' || /账号(?:刚刚|已)切换/.test(message)) return runtimeError('ACCOUNT_SWITCHED')
+  if (code === 'SIGNED_OUT' || code === 'UNAUTHORIZED' || /请先登录|登录已失效|请重新登录/.test(message)) {
+    return runtimeError('UNAUTHENTICATED')
+  }
+  const quota = matchRelayQuotaFailureMessage(message) ?? relayQuotaFailureInMessage(message)
+  const normalized = mapErrorToNativeChatError(error, { fallbackCode: 'PROVIDER_UNAVAILABLE' })
+  if (quota === 'keyLimit' || (normalized.code === 'INSUFFICIENT_BALANCE' && normalized.actionHint === 'configure-tool')) {
+    return new NativeChatAdapterError('INSUFFICIENT_BALANCE', relayQuotaFailureMessages.keyLimit, {
+      customerMessage: relayQuotaFailureMessages.keyLimit, actionHint: 'configure-tool',
+    })
+  }
+  if (quota === 'balance') return runtimeError('INSUFFICIENT_BALANCE')
+  if (quota === 'keyInvalid' || /当前账号不可使用分组/.test(message)) return runtimeError('TOOL_NOT_CONFIGURED')
+  return runtimeError(normalized.code)
+}
+
+export function assertRuntimeLease(currentLease: () => UiAccountLease | null, lease: UiAccountLease): void {
+  let current: UiAccountLease | null
+  try {
+    current = currentLease()
+  } catch {
+    throw runtimeError('ACCOUNT_SWITCHED')
+  }
+  if (!current) throw runtimeError('UNAUTHENTICATED')
+  if ((lease.siteId !== 'xm' && lease.siteId !== 'api')
+    || !Number.isSafeInteger(lease.userId) || lease.userId <= 0
+    || !Number.isSafeInteger(lease.sessionRevision) || lease.sessionRevision < 0
+    || current.siteId !== lease.siteId || current.userId !== lease.userId
+    || current.sessionRevision !== lease.sessionRevision) {
+    throw runtimeError('ACCOUNT_SWITCHED')
+  }
+}

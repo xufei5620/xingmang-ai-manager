@@ -1,0 +1,88 @@
+import type { ChatBlockedDecision, ChatErrorCode, ChatTurnStopReason } from '../../../core/chat-contract'
+import type { IconName } from '../../ui/Icon'
+
+export type NoticeActionId = 'retry' | 'continue' | 'recharge' | 'install' | 'configure' | 'sign-in' | 'compact' | 'new-conversation' | 'change-model'
+export type NoticeTone = 'danger' | 'warning' | 'success' | 'busy'
+
+export interface StopNotice {
+  tone: NoticeTone
+  icon: IconName
+  title: string
+  detail?: string
+  actions: ReadonlyArray<{ id: NoticeActionId; label: string; primary: boolean }>
+}
+
+export interface StopCause {
+  code?: ChatErrorCode | ChatBlockedDecision['code']
+  reason?: ChatTurnStopReason
+  customerMessage?: string
+  hasProgress: boolean
+  providerName: string
+  modelName?: string
+}
+
+type StopCode = NonNullable<StopCause['code']>
+
+const codesByReason: Readonly<Partial<Record<ChatTurnStopReason, StopCode>>> = {
+  'network-disconnected': 'NETWORK_ERROR',
+  'tool-exited': 'TOOL_EXITED',
+  'app-restarted': 'APP_RESTARTED',
+  'insufficient-balance': 'INSUFFICIENT_BALANCE',
+  'context-full': 'CONTEXT_FULL',
+}
+
+const actionLabels: Readonly<Record<NoticeActionId, string>> = {
+  retry: '重试', continue: '继续', recharge: '充值', install: '安装', configure: '配置', 'sign-in': '重新登录', compact: '压缩并继续', 'new-conversation': '新建对话', 'change-model': '更换模型',
+}
+
+function actions(...ids: ReadonlyArray<NoticeActionId>): StopNotice['actions'] {
+  return ids.map((id, index) => ({ id, label: actionLabels[id], primary: index === 0 }))
+}
+
+/** 重试会把同一句话从头再来，命令再跑一遍、钱再扣一次，所以只在什么都没做时给。 */
+export function resumeAction(hasProgress: boolean): 'continue' | 'retry' {
+  return hasProgress ? 'continue' : 'retry'
+}
+
+export function describeStop(cause: StopCause): StopNotice {
+  const { hasProgress, providerName } = cause
+  const resume = resumeAction(hasProgress)
+  switch (cause.code ?? (cause.reason && codesByReason[cause.reason])) {
+    case 'PROVIDER_RESPONSE_FAILED':
+    case 'PROVIDER_UNAVAILABLE':
+      return hasProgress
+        ? { tone: 'danger', icon: 'circle-alert', title: '回答已中断', detail: `${providerName} 服务暂时无响应，已完成的步骤已保留`, actions: actions(resume) }
+        : { tone: 'danger', icon: 'circle-alert', title: '回答失败', detail: `${providerName} 服务暂时无响应`, actions: actions(resume) }
+    case 'NETWORK_ERROR':
+      return { tone: 'danger', icon: 'wifi-off', title: '网络连接已断开', detail: hasProgress ? '已生成的内容已保留' : undefined, actions: actions(resume) }
+    case 'APP_RESTARTED':
+      return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '星芒 AI 已退出，未完成的部分需要手动继续', actions: actions(resume) }
+    case 'TOOL_EXITED':
+      return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: `${providerName} 已退出${hasProgress ? '，未完成的部分需要手动继续' : ''}`, actions: actions(resume) }
+    case 'INSUFFICIENT_BALANCE':
+      return { tone: 'danger', icon: 'wallet', title: '余额不足', detail: '充值后可从当前进度继续', actions: actions('recharge') }
+    case 'TOOL_NOT_INSTALLED':
+      return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
+    case 'TOOL_NOT_CONFIGURED':
+      return { tone: 'warning', icon: 'settings', title: `${providerName} 未完成配置`, detail: '配置后可继续此对话', actions: actions('configure') }
+    case 'UNAUTHENTICATED':
+      return { tone: 'warning', icon: 'log-in', title: '登录已失效', detail: '重新登录后可继续此对话', actions: actions('sign-in') }
+    case 'CONTEXT_FULL':
+      return { tone: 'warning', icon: 'fold-vertical', title: '上下文已满', detail: '压缩后可继续，较早的内容将保留摘要', actions: actions('compact', 'new-conversation') }
+    case 'MODEL_UNAVAILABLE':
+      return { tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用', detail: '更换模型后可重试', actions: actions('change-model') }
+    case 'BACKEND_GUARD_BLOCKED':
+      // 不知道上一次到底收没收到，给“重试”就可能发两遍，所以没有按钮。
+      return { tone: 'warning', icon: 'circle-alert', title: '发送结果未确认', detail: cause.customerMessage ?? '请先核对对话内容', actions: [] }
+    default:
+      return { tone: 'danger', icon: 'circle-alert', title: hasProgress ? '回答已中断' : '回答失败', detail: '未返回具体原因', actions: actions(resume) }
+  }
+}
+
+export function describeRecharged(balanceLabel: string, hasProgress: boolean): StopNotice {
+  return { tone: 'success', icon: 'circle-check', title: `充值成功，当前余额 ${balanceLabel}`, actions: actions(resumeAction(hasProgress)) }
+}
+
+export function describeInstalling(providerName: string): StopNotice {
+  return { tone: 'busy', icon: 'loader-circle', title: `正在安装 ${providerName}`, actions: [] }
+}
