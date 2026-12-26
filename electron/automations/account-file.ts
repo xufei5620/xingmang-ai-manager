@@ -54,6 +54,11 @@ export function createAccountFile(options: AccountFileOptions) {
     if (findReparseComponent(file)) throw new Error()
   }
 
+  function writePrevious(file: string, content: string): Promise<void> {
+    const target = `${file}.previous`
+    return writeAtomicSafeUtf8File(target, content, label, { beforeReplace: () => assertNoLink(target) })
+  }
+
   /** 读不懂的是 null。更新版本写的不算坏，报错，不能拿旧的盖掉它。 */
   function decode<T>(content: string, owner: RealmAccountOwner, parse: (value: Record<string, unknown>) => T | null): T | null {
     let parsed: unknown
@@ -97,6 +102,17 @@ export function createAccountFile(options: AccountFileOptions) {
         return fail(error, options.readFailedMessage)
       }
     },
+    /** 把上一份也换成现在这份。客户刚停用、删掉的，以后从上一份恢复时不能又冒出来。 */
+    async refreshPrevious(input: RealmAccountOwner): Promise<void> {
+      try {
+        const { file } = locate(input)
+        const content = readable.get(file)
+        if (content === undefined || damaged.has(file)) throw new Error()
+        await writePrevious(file, content)
+      } catch (error) {
+        fail(error, options.writeFailedMessage)
+      }
+    },
     async write(input: RealmAccountOwner, value: object): Promise<void> {
       try {
         const { owner, file } = locate(input)
@@ -110,11 +126,8 @@ export function createAccountFile(options: AccountFileOptions) {
           damaged.delete(file)
         }
         const previous = readable.get(file)
-        if (previous !== undefined) {
-          const target = `${file}.previous`
-          // 上一份没留成不耽误这一次保存，更早的那份还在。
-          await writeAtomicSafeUtf8File(target, previous, label, { beforeReplace: () => assertNoLink(target) }).catch(() => undefined)
-        }
+        // 上一份没留成不耽误这一次保存，更早的那份还在。
+        if (previous !== undefined) await writePrevious(file, previous).catch(() => undefined)
         await writeAtomicSafeUtf8File(file, content, label, { beforeReplace: () => assertNoLink(file) })
         readable.set(file, content)
       } catch (error) {

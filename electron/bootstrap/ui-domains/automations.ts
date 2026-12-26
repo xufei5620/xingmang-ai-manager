@@ -13,20 +13,14 @@ import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 export interface AutomationHostExtras {
   /** 对话服务的内部入口。每次用时现取，还没建好时给 null。没有它就没有自动任务。 */
   readonly hostedChats?: () => HostedChats | null
-  /** 开机自动启动。没有它，页面上就没有那一行。 */
-  readonly launchAtLogin?: {
-    /** 这台电脑上设不了时给 null。 */
-    read(): Promise<boolean | null>
-    write(enabled: boolean): Promise<void>
-  }
+  /** 开机自动启动，这台电脑上设不了时给 null。没有它，页面上就没有那一行。 */
+  readonly readLaunchAtLogin?: () => Promise<boolean | null>
+  readonly writeLaunchAtLogin?: (enabled: boolean) => Promise<void>
 }
 
 type AutomationEnvironmentParts = Pick<
   UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'mainWindow' | 'notifyCustomer'
 > & AutomationHostExtras
-
-/** 刚醒来时网多半还没连上，马上补跑会白白算一次没做成。先联上网的，由 online 那边叫。 */
-const RESUME_GRACE_MS = 30_000
 
 function startTimer(callback: () => void, delayMs: number): () => void {
   const timer = setTimeout(callback, delayMs)
@@ -34,12 +28,11 @@ function startTimer(callback: () => void, delayMs: number): () => void {
 }
 
 export function createAutomationsRuntime(environment: AutomationEnvironmentParts): UiDomainRuntime<AutomationDomainService> | null {
-  const { runtimeLog, hostedChats, launchAtLogin } = environment
+  const { runtimeLog, hostedChats } = environment
   if (!hostedChats) return null
   const files = { userDataPath: environment.userDataDirectory, storage: safeStorage }
   const folders = createFolderBook(files)
   let disposed = false
-  let cancelResume = () => {}
 
   async function chooseFolder(): Promise<string | null> {
     const window = environment.mainWindow()
@@ -59,10 +52,10 @@ export function createAutomationsRuntime(environment: AutomationEnvironmentParts
         return folder === null ? null : folders.add(ownerOfLease(lease), folder)
       },
       resolveFolder: (lease, folderId) => folders.resolve(ownerOfLease(lease), folderId),
-      readLaunchAtLogin: async () => await launchAtLogin?.read() ?? null,
+      readLaunchAtLogin: async () => await environment.readLaunchAtLogin?.() ?? null,
       async writeLaunchAtLogin(enabled) {
-        if (!launchAtLogin) throw new Error('这里不能设置开机启动')
-        await launchAtLogin.write(enabled)
+        if (!environment.writeLaunchAtLogin) throw new Error('这里不能设置开机启动')
+        await environment.writeLaunchAtLogin(enabled)
       },
     },
     limiter: sharedUnattendedRateLimiter,
@@ -93,18 +86,11 @@ export function createAutomationsRuntime(environment: AutomationEnvironmentParts
     },
     transitionSettled: followAccount,
     online: () => service.wake(),
-    resumed() {
-      cancelResume()
-      if (!disposed) cancelResume = startTimer(() => service.wake(), RESUME_GRACE_MS)
-    },
+    resumed: () => service.resumed(),
     activeWork: () => [{ label: '自动任务', count: service.countRunning(), mayCost: true }],
-    prepareToQuit() {
-      cancelResume()
-      return service.dispose()
-    },
+    prepareToQuit: () => service.dispose(),
     dispose() {
       disposed = true
-      cancelResume()
       void service.dispose()
     },
   }

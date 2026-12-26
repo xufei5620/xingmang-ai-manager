@@ -10,8 +10,10 @@ export interface AutomationMainService extends AutomationDomainService {
   switchAccount(lease: UiAccountLease | null): Promise<void>
   /** 退出软件前问客户用：还有几件在跑。等客户回答的不算。 */
   countRunning(): number
-  /** 唤醒、断网恢复以后叫一下，不叫也会在一分钟内发现错过的。 */
+  /** 断网恢复以后叫一下，不叫也会在一分钟内发现错过的。 */
   wake(): void
+  /** 电脑刚醒来时叫。错过的等半分钟再补，那时网多半连上了。 */
+  resumed(): void
   dispose(): Promise<void>
 }
 
@@ -151,6 +153,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     },
     countRunning: () => (session ? countBusy(session.getState()) : 0),
     wake: () => session?.wake(),
+    resumed: () => session?.resumed(),
     dispose() {
       disposed = true
       listeners.clear()
