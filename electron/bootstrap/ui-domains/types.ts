@@ -53,7 +53,10 @@ export interface UiDomainHostParts {
    * 只在主进程里用，不能整个交给界面。
    */
   readonly hostOptions: IpcRegistrationOptions
-  /** 把当前登录借给一次请求（realm-account-service.ts），登录凭据不离开主进程，也不要存下来。 */
+  /**
+   * 把当前登录借给一次请求（realm-account-service.ts）。这份凭据只能发给星芒自己的服务，请求不跟跳转；
+   * 不离开主进程，也不要存下来。
+   */
   readonly authorizeAccountRequest: <T>(
     call: (headers: Readonly<Record<string, string>>) => Promise<T>,
     rejected: (result: T) => boolean,
@@ -86,8 +89,8 @@ export interface UiDomainAccountChange {
 export interface UiDomainActiveWork {
   readonly label: string
   readonly count: number
-  /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。 */
-  readonly mayCost?: boolean
+  /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。必须写，免得忘了写就少提醒。 */
+  readonly mayCost: boolean
 }
 
 export interface UiDomainRuntime<TService> {
