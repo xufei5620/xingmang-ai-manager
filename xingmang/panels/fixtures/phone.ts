@@ -52,7 +52,7 @@ export function createSamplePhoneService(initial: RemoteControlSnapshot = phoneS
 
   function change(channel: RemoteControlChannelId, next: Partial<RemoteControlChannelSnapshot>): RemoteControlSnapshot {
     snapshot = { ...snapshot, revision: snapshot.revision + 1, channels: snapshot.channels.map((entry) => entry.channel === channel ? { ...entry, ...next } : entry) }
-    emit({ type: 'snapshot-changed', snapshot })
+    emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot })
     return snapshot
   }
 
@@ -64,7 +64,7 @@ export function createSamplePhoneService(initial: RemoteControlSnapshot = phoneS
     if (!scan) return null
     if (step.kind === 'done') change(scan.channel, { state: 'pairing', customerMessage: null, ...newPairing() })
     scan = { ...scan, step }
-    emit({ type: 'scan-changed', scan })
+    emit({ type: 'scan-changed', sessionRevision: 1, scan })
     return scan
   }
 

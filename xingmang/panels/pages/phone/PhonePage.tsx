@@ -27,7 +27,7 @@ interface PhonePageProps {
   back: BackTarget
   onReload(): void
   onAction(channel: RemoteControlChannelId, action: PhoneChannelAction): void
-  /** 「断开」先打开一个弹窗：绑定的是谁、换手机、暂时关闭都在那里。 */
+  /** 「管理」打开一个弹窗：绑定的是谁、换手机、暂时关闭、断开都在那里。 */
   onManage(channel: RemoteControlChannelId): void
   onPreferenceChange(change: Partial<RemoteControlPreferences>): void
 }
@@ -49,7 +49,7 @@ function ChannelRow({ channel, disabled, busy, onAction, onManage }: {
 } & Pick<PhonePageProps, 'onAction' | 'onManage'>) {
   const id = channel.channel
   const name = channelNames[id]
-  const { detail, attention, action, canDisconnect } = describeChannel(channel)
+  const { detail, attention, action, canManage } = describeChannel(channel)
   return (
     <div className="phone-channel">
       <span className="phone-logo"><img src={channelLogos[id]} width={34} height={34} alt="" /></span>
@@ -57,8 +57,8 @@ function ChannelRow({ channel, disabled, busy, onAction, onManage }: {
         <b>{name}</b>
         {detail && <small className={classNames(attention && 'attention')} role="status">{detail}</small>}
       </div>
-      {/* 不能用的时候也要能断开，客户才删得掉绑定。 */}
-      {canDisconnect && <Button variant="quiet" disabled={busy} aria-label={`断开${name}`} onClick={() => onManage(id)}>断开</Button>}
+      {/* 不能用的时候也要能打开，客户才删得掉绑定。 */}
+      {canManage && <Button variant="quiet" disabled={busy} aria-label={`管理${name}`} onClick={() => onManage(id)}>管理</Button>}
       {action && <Button variant="primary" disabled={disabled || busy} aria-label={`${action.label}${name}`} onClick={() => onAction(id, action.id)}>{action.label}</Button>}
     </div>
   )

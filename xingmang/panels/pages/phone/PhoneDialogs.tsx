@@ -13,7 +13,7 @@ import { boundPersonText, channelNames, remainingText, resolvePairingView } from
 
 const privacyNote: Record<RemoteControlChannelId, string> = {
   feishu: 'AI 的回答、文件名和需要确认的操作会经过飞书的服务器。',
-  weixin: 'AI 的回答、文件名和需要确认的操作会经过微信的服务器。此连接由腾讯提供，可能随时中断；长时间未对话时，通知可能无法送达。',
+  weixin: 'AI 的回答和文件名会经过微信服务器，长时间未对话时通知可能无法送达。',
 }
 
 function useNow(active: boolean): number {
@@ -42,6 +42,7 @@ export function FeishuFormDialog({ service, onScanInstead, onConnected, onError,
   const [appSecret, setAppSecret] = useState('')
   const [error, setError] = useState<string>()
   const [saving, setSaving] = useState(false)
+  const form = useRef<HTMLFormElement>(null)
   const alive = useAlive()
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -57,7 +58,11 @@ export function FeishuFormDialog({ service, onScanInstead, onConnected, onError,
     if (!alive()) return
     setSaving(false)
     if (result?.ok) onConnected(result.data)
-    else setError(result?.error.customerMessage ?? '暂时无法连接，请稍后重试')
+    else {
+      setError(result?.error.customerMessage ?? '暂时无法连接，请稍后重试')
+      // 「连接」刚才变灰，焦点已经掉到弹窗外面，Esc 关不掉；多半也是要改密钥。
+      form.current?.querySelector<HTMLInputElement>('[name="app-secret"]')?.focus()
+    }
   }
 
   async function openConsole() {
@@ -66,21 +71,24 @@ export function FeishuFormDialog({ service, onScanInstead, onConnected, onError,
   }
 
   return (
-    <Dialog label="连接飞书" width={560} className="phone-dialog" onClose={onClose}>
-      <form onSubmit={submit}>
+    // 正在连接时关不掉：弹窗没了、后台却照样连上，客户会以为取消了。最多等十几秒就有结果。
+    <Dialog label="连接飞书" width={560} className="phone-dialog phone-form" onClose={saving ? undefined : onClose}>
+      <form ref={form} onSubmit={submit}>
         <h2>连接飞书</h2>
-        <ol className="phone-steps">
-          <li>打开<button type="button" className="xm-link" onClick={openConsole}>飞书开放平台</button>，创建一个「企业自建应用」，并在「添加应用能力」中添加「机器人」。</li>
-          <li>在「权限管理」中开通「读取用户发给机器人的单聊消息」「获取单聊、群组消息」和「以应用的身份发消息」。</li>
-          <li>在「凭证与基础信息」中复制 App ID 和 App Secret，填写到下方。</li>
-        </ol>
-        <Field data-autofocus icon="app-window" label="App ID" autoComplete="off" spellCheck={false} value={appId} disabled={saving} reserveFeedbackSpace={false} onValueChange={setAppId} />
-        <div className="phone-field-gap" />
-        <Field password icon="key-round" label="App Secret" autoComplete="off" value={appSecret} disabled={saving} error={error} onValueChange={setAppSecret} />
-        <p className="phone-privacy">{privacyNote.feishu}</p>
+        <div className="phone-form-body">
+          <ol className="phone-steps">
+            <li>打开<button type="button" className="xm-link" onClick={openConsole}>飞书开放平台</button>，创建一个「企业自建应用」，并在「添加应用能力」中添加「机器人」。</li>
+            <li>在「权限管理」中开通「读取用户发给机器人的单聊消息」「获取单聊、群组消息」和「以应用的身份发消息」。</li>
+            <li>在「凭证与基础信息」中复制 App ID 和 App Secret，填写到下方。</li>
+          </ol>
+          <Field data-autofocus icon="app-window" label="App ID" autoComplete="off" spellCheck={false} value={appId} readOnly={saving} reserveFeedbackSpace={false} onValueChange={setAppId} />
+          <div className="phone-field-gap" />
+          <Field password name="app-secret" icon="key-round" label="App Secret" autoComplete="off" value={appSecret} readOnly={saving} error={error} onValueChange={setAppSecret} />
+          <p className="phone-privacy">{privacyNote.feishu}</p>
+        </div>
         <div className="xm-dialog-actions">
           {onScanInstead && <Button disabled={saving} onClick={onScanInstead}>扫码连接</Button>}
-          <Button onClick={onClose}>取消</Button>
+          <Button disabled={saving} onClick={onClose}>取消</Button>
           <Button variant="primary" type="submit" disabled={saving}>{saving ? '正在连接' : '连接'}</Button>
         </div>
       </form>
@@ -116,6 +124,13 @@ export function ScanDialog({ channel, service, onManualInstead, onDone, onClose 
   const now = useNow(scan?.step.kind === 'waiting')
   const finish = useRef(onDone)
   finish.current = onDone
+  const title = useRef<HTMLHeadingElement>(null)
+
+  function restart() {
+    // 「重新获取」点完就没了，焦点会跟着掉到弹窗外面，Esc 关不掉。先挪到标题上。
+    title.current?.focus({ preventScroll: true })
+    setAttempt(attempt + 1)
+  }
 
   useEffect(() => {
     let current = true
@@ -168,7 +183,7 @@ export function ScanDialog({ channel, service, onManualInstead, onDone, onClose 
   const stopped = failure ?? (expired ? '二维码已过期' : step?.kind === 'denied' ? '手机上已取消' : null)
   let body: ReactNode
   if (stopped) {
-    body = <div className="phone-qr empty" role="alert"><b>{stopped}</b><Button variant="primary" onClick={() => setAttempt(attempt + 1)}>重新获取</Button></div>
+    body = <div className="phone-qr empty" role="alert"><b>{stopped}</b><Button variant="primary" onClick={restart}>重新获取</Button></div>
   } else if (step?.kind === 'needs-code') {
     body = (
       <form className="phone-scan-code" onSubmit={submitCode}>
@@ -196,7 +211,7 @@ export function ScanDialog({ channel, service, onManualInstead, onDone, onClose 
 
   return (
     <Dialog label={`连接${name}`} width={440} className="phone-dialog centered" onClose={onClose}>
-      <h2>连接{name}</h2>
+      <h2 ref={title} tabIndex={-1}>连接{name}</h2>
       {body}
       <p className="phone-privacy">{privacyNote[channel]}</p>
       <div className="xm-dialog-actions">
@@ -223,9 +238,17 @@ export function PairingDialog({ channel, busy, autoStart, onAutoStartChange, onN
   const name = channelNames[channel.channel]
   const replacing = boundAtWhenOpened !== null
   const title = view === 'bound' ? `${name}已连接` : replacing ? '更换手机' : `配对${name}`
+  const heading = useRef<HTMLHeadingElement>(null)
+
+  function requestNewCode() {
+    // 跟扫码弹窗一样：按钮马上就没了，焦点留在弹窗里，Esc 才关得掉。
+    heading.current?.focus({ preventScroll: true })
+    onNewCode()
+  }
+
   return (
     <Dialog label={title} width={480} className="phone-dialog centered" onClose={onClose}>
-      <h2>{title}</h2>
+      <h2 ref={heading} tabIndex={-1}>{title}</h2>
       {view === 'code' && channel.pairing && (
         <>
           <p>{channel.channel === 'feishu' ? '请在飞书中私聊您的机器人，发送以下数字' : '请在微信的机器人对话中发送以下数字'}</p>
@@ -247,13 +270,13 @@ export function PairingDialog({ channel, busy, autoStart, onAutoStartChange, onN
       {view === 'expired' && <p role="alert">配对码已过期，请重新获取</p>}
       {view === 'locked' && <p role="alert">错误次数过多，配对码已作废，请重新获取</p>}
       {view === 'stopped' && <p role="alert">{channel.customerMessage ?? `${name}未连接，请返回后重新连接`}</p>}
-      {view === 'bound' && channel.boundPerson && <p role="status">{boundPersonText(channel.boundPerson)}。现在可以在手机上发送消息，发送「帮助」可查看用法。</p>}
+      {view === 'bound' && channel.boundPerson && <p role="status">{boundPersonText(channel.boundPerson)}。现在可以在手机上发送消息，让 AI 查看和修改这台电脑上的文件，发送「帮助」可查看用法。</p>}
       {view === 'bound' && autoStart !== null && <AutoStartRow checked={autoStart} onChange={onAutoStartChange} />}
       <div className="xm-dialog-actions">
         {view === 'bound'
           ? <Button variant="primary" onClick={onClose}>完成</Button>
           : <Button onClick={onClose}>{view === 'stopped' ? '返回' : '取消'}</Button>}
-        {(view === 'expired' || view === 'locked') && <Button variant="primary" disabled={busy} onClick={onNewCode}>重新获取</Button>}
+        {(view === 'expired' || view === 'locked') && <Button variant="primary" disabled={busy} onClick={requestNewCode}>重新获取</Button>}
       </div>
     </Dialog>
   )
@@ -263,7 +286,7 @@ export function PairingDialog({ channel, busy, autoStart, onAutoStartChange, onN
 function AutoStartRow({ checked, onChange }: { checked: boolean; onChange(checked: boolean): void }) {
   return (
     <div className="phone-auto-start">
-      <span><b>打开星芒时自动开启</b><small>开启后，只要电脑和星芒开着，绑定的手机就能让 AI 在这台电脑上做事</small></span>
+      <span><b>打开星芒时自动开启</b><small>对飞书和微信都有效。开启后，只要电脑和星芒开着，绑定的手机就能让 AI 在这台电脑上做事</small></span>
       <Switch label="打开星芒时自动开启" checked={checked} onChange={onChange} />
     </div>
   )
@@ -282,25 +305,35 @@ interface ManageDialogProps {
 }
 
 export function ManageDialog({ channel, busy, autoStart, onAutoStartChange, onChangePhone, onTurnOff, onDisconnect, onClose }: ManageDialogProps) {
+  const [asking, setAsking] = useState(false)
   const name = channelNames[channel.channel]
   const bound = channel.boundPerson
   const running = channel.state === 'connected' || channel.state === 'connecting' || channel.state === 'reconnecting'
   return (
-    <Dialog label={`断开${name}`} width={480} className="phone-dialog" onClose={onClose}>
-      <h2>断开{name}？</h2>
-      {bound && (
+    <Dialog label={name} width={480} className="phone-dialog" onClose={onClose}>
+      <h2>{name}</h2>
+      {bound ? (
         <div className="phone-bound">
           <span>{boundPersonText(bound)}</span>
           {channel.state === 'connected' && <Button small disabled={busy} onClick={onChangePhone}>更换手机</Button>}
         </div>
-      )}
-      <p>断开后将删除绑定和登录信息，手机无法再下达任务，再次使用需要重新配对。{bound && running && '如只是暂时不用，可以选择暂时关闭，绑定会保留。'}</p>
+      ) : <p>尚未绑定手机。</p>}
       {bound && autoStart !== null && <AutoStartRow checked={autoStart} onChange={onAutoStartChange} />}
-      <div className="xm-dialog-actions">
-        <Button data-autofocus onClick={onClose}>取消</Button>
+      <div className="phone-manage-actions">
+        <Button variant="quiet" className="phone-disconnect" disabled={busy} onClick={() => setAsking(true)}>断开</Button>
         {bound && running && <Button disabled={busy} onClick={onTurnOff}>暂时关闭</Button>}
-        <Button variant="danger" disabled={busy} onClick={onDisconnect}>断开</Button>
+        <Button data-autofocus variant="primary" onClick={onClose}>完成</Button>
       </div>
+      {asking && (
+        <Dialog label={`断开${name}`} width={400} className="phone-dialog" onClose={() => setAsking(false)}>
+          <h2>断开{name}？</h2>
+          <p>断开后需重新配对。</p>
+          <div className="xm-dialog-actions">
+            <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+            <Button variant="danger" disabled={busy} onClick={onDisconnect}>断开</Button>
+          </div>
+        </Dialog>
+      )}
     </Dialog>
   )
 }

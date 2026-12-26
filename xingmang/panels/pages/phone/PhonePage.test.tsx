@@ -17,12 +17,12 @@ function button(html: string, label: string): string | undefined {
 }
 
 describe('PhonePage', () => {
-  it('offers to disconnect that channel and to connect the other one', () => {
+  it('offers to manage that channel and to connect the other one', () => {
     const html = render()
-    expect(button(html, '断开飞书')).toBeDefined()
+    expect(button(html, '管理飞书')).toBeDefined()
     expect(button(html, '连接微信')).toBeDefined()
     expect(button(html, '连接飞书')).toBeUndefined()
-    expect(button(html, '断开微信')).toBeUndefined()
+    expect(button(html, '管理微信')).toBeUndefined()
   })
 
   it('says what view-only really blocks once it is on', () => {
@@ -48,7 +48,12 @@ describe('PhonePage', () => {
     const html = render({ unavailableReason: '星芒正以管理员身份运行，无法使用手机遥控' })
     expect(html).toContain('星芒正以管理员身份运行')
     expect(button(html, '连接微信')).toContain('disabled')
-    expect(button(html, '断开飞书')).not.toContain('disabled')
+    expect(button(html, '管理飞书')).not.toContain('disabled')
+  })
+
+  it('says why a channel looks free when another account is using it on this computer', () => {
+    const channels = phoneSample.channels.map((channel) => ({ ...channel, state: 'not-connected' as const, boundPerson: null, customerMessage: '由另一个账号连接' }))
+    expect(render({ channels })).toContain('由另一个账号连接')
   })
 
   it('does not promise that notifications reach WeChat', () => {

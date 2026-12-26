@@ -1,3 +1,4 @@
+import type { UiAccountLease } from '../../../core/common'
 import type {
   RemoteControlBoundPerson,
   RemoteControlChannelId,
@@ -15,7 +16,8 @@ export interface PhoneChannelView {
   /** 要客户处理的用醒目的颜色。 */
   attention: boolean
   action: { id: PhoneChannelAction; label: string } | null
-  canDisconnect: boolean
+  /** 连过的才有「管理」：绑定的是谁、换手机、断开都在里面。 */
+  canManage: boolean
 }
 
 export function boundPersonText({ displayName, idTail }: RemoteControlBoundPerson): string {
@@ -25,10 +27,10 @@ export function boundPersonText({ displayName, idTail }: RemoteControlBoundPerso
 /** 无 default：多一种状态而这里没跟上，是编译错。 */
 export function describeChannel(channel: RemoteControlChannelSnapshot): PhoneChannelView {
   const bound = channel.boundPerson ? boundPersonText(channel.boundPerson) : null
-  const quiet = { attention: false, canDisconnect: true }
+  const quiet = { attention: false, canManage: true }
   switch (channel.state) {
     case 'not-connected':
-      return { ...quiet, detail: null, action: { id: 'connect', label: '连接' }, canDisconnect: false }
+      return { ...quiet, detail: channel.customerMessage, action: { id: 'connect', label: '连接' }, canManage: false }
     case 'off':
       return { ...quiet, detail: bound ? `未开启，${bound}` : '未开启', action: { id: 'enable', label: '开启' } }
     case 'connecting':
@@ -46,9 +48,22 @@ export function describeChannel(channel: RemoteControlChannelSnapshot): PhoneCha
   }
 }
 
-/** 操作的返回值和推送都是整份快照，到达先后不定，只收更新的那份。 */
+/**
+ * 操作的返回值和推送都是整份快照，到达先后不定，只收更新的那份。
+ * 换了账号，版本号可能从头数：先看是哪一次登录，再比版本号，不然屏幕上一直是上一个账号绑的人。
+ */
 export function newerSnapshot(current: RemoteControlSnapshot | null, next: RemoteControlSnapshot): RemoteControlSnapshot {
-  return current && current.revision > next.revision ? current : next
+  if (!current) return next
+  if (!isSameAccount(current.lease, next.lease)) {
+    // 登录代次只增不减：代次更小的是上一个账号晚到的，不能盖回来。
+    return current.lease && next.lease && next.lease.sessionRevision < current.lease.sessionRevision ? current : next
+  }
+  return current.revision > next.revision ? current : next
+}
+
+function isSameAccount(left: UiAccountLease | null, right: UiAccountLease | null): boolean {
+  if (!left || !right) return left === right
+  return left.siteId === right.siteId && left.userId === right.userId
 }
 
 export function remainingText(expiresAt: string, now: number): string | null {

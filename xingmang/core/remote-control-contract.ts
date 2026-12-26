@@ -51,6 +51,7 @@ export interface RemoteControlBoundPerson {
 export interface RemoteControlChannelSnapshot {
   readonly channel: RemoteControlChannelId
   readonly state: RemoteControlChannelState
+  /** 停下、要重新登录的原因；没连过时是另一个账号正用着这台电脑上的连接。 */
   readonly customerMessage: string | null
   readonly boundPerson: RemoteControlBoundPerson | null
   readonly pairing: RemoteControlPairing | null
@@ -100,9 +101,10 @@ export interface RemoteControlScanSession {
   readonly step: RemoteControlScanStep
 }
 
+/** `sessionRevision` 是哪一次登录的：换账号以后晚到的，公用部分直接丢掉。 */
 export type RemoteControlEvent =
-  | { readonly type: 'snapshot-changed'; readonly snapshot: RemoteControlSnapshot }
-  | { readonly type: 'scan-changed'; readonly scan: RemoteControlScanSession }
+  | { readonly type: 'snapshot-changed'; readonly sessionRevision: number; readonly snapshot: RemoteControlSnapshot }
+  | { readonly type: 'scan-changed'; readonly sessionRevision: number; readonly scan: RemoteControlScanSession }
 
 type Result<T> = Promise<UiResult<T, RemoteControlErrorCode>>
 

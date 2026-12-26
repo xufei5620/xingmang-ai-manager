@@ -28,6 +28,19 @@ describe('newerSnapshot', () => {
     expect(newerSnapshot(newer, { ...phoneSample, revision: 4 })).toBe(newer)
     expect(newerSnapshot(null, phoneSample)).toBe(phoneSample)
   })
+
+  it('takes the snapshot of the account that signed in, whatever its number, and never goes back to the old one', () => {
+    const before = { ...phoneSample, revision: 40, lease: { siteId: 'xm', userId: 7, sessionRevision: 3 } as const }
+    const after = { ...phoneSample, revision: 1, lease: { siteId: 'xm', userId: 8, sessionRevision: 4 } as const }
+    expect(newerSnapshot(before, after)).toBe(after)
+    expect(newerSnapshot(after, { ...before, revision: 41 })).toBe(after)
+    expect(newerSnapshot(before, { ...phoneSample, revision: 1 })).toMatchObject({ lease: null })
+  })
+
+  it('still compares the numbers when the same account only renewed its sign-in', () => {
+    const current = { ...phoneSample, revision: 6, lease: { siteId: 'xm', userId: 7, sessionRevision: 4 } as const }
+    expect(newerSnapshot(current, { ...current, revision: 5, lease: { ...current.lease, sessionRevision: 5 } })).toBe(current)
+  })
 })
 
 describe('remainingText', () => {

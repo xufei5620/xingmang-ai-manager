@@ -19,7 +19,8 @@
 .phone-bubble.mine { align-self: flex-end; background: #2f6fce; color: #fff; }
 .phone-bubble > b { font-size: 14px; }
 .phone-bubble > p { color: #64728a; margin: 2px 0 8px; }
-.phone-bubble > code { display: block; font-size: 12px; line-height: 1.6; padding: 7px 10px; border-radius: 9px; background: #eef2f7; margin-bottom: 10px; overflow-wrap: anywhere; }
+/* 命令用随画面打包的等宽字体，不指定时中文 Windows 会拿宋体顶上。 */
+.phone-bubble > code { display: block; font-family: var(--font-mono); font-variant-ligatures: none; font-size: 12px; line-height: 1.6; padding: 7px 10px; border-radius: 9px; background: #eef2f7; margin-bottom: 10px; overflow-wrap: anywhere; }
 .phone-photo { align-self: flex-start; flex: none; width: 210px; height: 118px; border-radius: 13px; background-size: cover; }
 .phone-photo > b { display: block; padding: 20px 14px; font-size: 16px; line-height: 1.35; }
 .phone-answers { display: flex; gap: 7px; }
@@ -55,6 +56,13 @@
 .phone-dialog p { margin-top: 10px; line-height: 1.6; color: var(--ink-2); }
 .phone-dialog .phone-privacy { font-size: 13px; }
 .phone-dialog.centered { text-align: center; }
+.phone-dialog h2[tabindex] { outline: 0; }
+/* 窗口矮的时候只有中间滚，标题和按钮一直看得见；外层不滚，圆角才不会被滚动条切掉。 */
+.xm-dialog.phone-form { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.phone-form > form { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 28px 0 26px; }
+.phone-form > form > h2 { flex: none; padding: 0 28px; }
+.phone-form-body { flex: 0 1 auto; min-height: 0; padding: 0 28px 2px; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+.phone-form .xm-dialog-actions { flex: none; margin-top: 16px; padding: 0 28px; }
 .phone-steps { margin: 14px 0 20px; padding-left: 22px; list-style: decimal; line-height: 1.65; color: var(--ink-2); text-align: left; }
 .phone-steps > li + li { margin-top: 6px; }
 .phone-bound { margin-top: 14px; padding: 10px 10px 10px 14px; min-height: 52px; border-radius: 14px; background: var(--fill); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -63,6 +71,10 @@
 .phone-auto-start b { display: block; }
 .phone-auto-start small { display: block; margin-top: 2px; font-size: 13px; line-height: 1.5; color: var(--ink-2); }
 .phone-auto-start > .xm-switch { flex: none; }
+.phone-manage-actions { margin-top: 24px; display: flex; align-items: center; gap: 8px; }
+.phone-manage-actions > .xm-button { height: 40px; min-width: 96px; }
+.phone-manage-actions > .xm-button.phone-disconnect { min-width: 0; margin: 0 auto 0 -10px; color: var(--danger); }
+.phone-manage-actions > .xm-button.phone-disconnect[disabled] { background: none; color: var(--ink-3); }
 .phone-field-gap { height: 14px; }
 .phone-qr { width: 208px; height: 208px; margin: 20px auto 0; border-radius: 16px; display: block; background: #fff; box-shadow: 0 0 0 1px var(--line-2); }
 .phone-qr.empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: var(--fill); color: var(--ink-2); }
