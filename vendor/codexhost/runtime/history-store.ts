@@ -5,8 +5,10 @@ import { join, resolve } from "node:path";
 
 import {
   SAFE_SESSION_ID_REGEX,
+  type DeepSeekWorkerPermissionMode,
   type WorkerEngine,
   type WorkerMcpServerConfig,
+  type WorkerModelSpec,
   type WorkerProfile,
   type WorkerSessionScope,
 } from "./protocol.js";
@@ -41,7 +43,10 @@ export interface StoredSessionRecord {
   readonly cwd: string;
   readonly profile: WorkerProfile;
   readonly sessionScope?: WorkerSessionScope;
+  readonly permissionMode?: DeepSeekWorkerPermissionMode;
+  readonly thinkingOptionId?: string;
   readonly model?: string;
+  readonly models?: readonly WorkerModelSpec[];
   readonly contextWindow?: number;
   readonly maxTokens?: number;
   readonly provider?: string;
@@ -49,6 +54,7 @@ export interface StoredSessionRecord {
   readonly apiProtocol?: "openai-completions" | "anthropic-messages";
   readonly mcpServers?: Readonly<Record<string, WorkerMcpServerConfig>>;
   readonly allowedTools: readonly string[];
+  readonly allowedAttachmentDir?: string;
   readonly systemPrompt?: string;
   readonly command?: string;
   readonly commandArgs?: readonly string[];
