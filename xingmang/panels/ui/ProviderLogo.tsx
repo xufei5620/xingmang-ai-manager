@@ -3,11 +3,12 @@ import antigravity from '../assets/providers/antigravity-color.svg'
 import claudeCode from '../assets/providers/claudecode-color.svg'
 import claude from '../assets/providers/claude-color.svg'
 import deepseek from '../assets/providers/deepseek-color.svg'
+import gemini from '../assets/providers/gemini-color.svg'
 import grok from '../assets/providers/grok.svg'
 import openai from '../assets/providers/openai.svg'
 import workbuddy from '../assets/providers/workbuddy-color.svg'
 
-const providerLogos = { antigravity, 'claude-code': claudeCode, claude, deepseek, grok, openai, workbuddy } as const
+const providerLogos = { antigravity, 'claude-code': claudeCode, claude, deepseek, gemini, grok, openai, workbuddy } as const
 
 export type ProviderLogoName = keyof typeof providerLogos
 

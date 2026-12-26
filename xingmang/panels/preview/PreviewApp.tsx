@@ -23,7 +23,7 @@ import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
-import type { PreviewContext } from './preview-page'
+import type { HomeExtras, PreviewContext } from './preview-page'
 import { findPreviewPage, scenarios } from './scenarios'
 
 interface PreviewHost extends WindowActions {
@@ -38,6 +38,10 @@ declare global {
 }
 
 function doNothing() {}
+
+function usePlainHome(): HomeExtras {
+  return {}
+}
 
 const browserHost: PreviewHost = { platform: 'windows', minimize: doNothing, toggleMaximize: doNothing, close: doNothing }
 const darkQuery = '(prefers-color-scheme: dark)'
@@ -79,10 +83,10 @@ export function PreviewApp() {
   const [overId, setOverId] = useState(scenario.place === 'over' || scenario.place === 'settings' ? scenario.pageId : undefined)
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
-  const [providerId, setProviderId] = useState('deepseek')
+  const [providerId, setProviderId] = useState(scenario.providerId ?? 'deepseek')
   const [selections, setSelections] = useState(composerSelections)
   const [hero, setHero] = useState(heroPreferences)
-  const [messages, setMessages] = useState(sampleMessages)
+  const [messages, setMessages] = useState(scenario.messages ?? sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
   const [pageFailed, setPageFailed] = useState(scenario.pageFailed ?? false)
@@ -102,14 +106,18 @@ export function PreviewApp() {
       setTrail((current) => from === 'sidebar' ? switchPage(id) : enterPage(current, id))
     } else notYet()
   }
+  const agentsRef = useRef<HTMLButtonElement>(null)
+  // 画面在打开时就定了，之后不会换，所以每次调用的都是同一个 hook。
+  const useHome = scenario.useHome ?? usePlainHome
+  const home = useHome({ platform, agentsRef, goTo })
   const accountRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
   const systemDark = useMediaQuery(darkQuery)
   const narrow = useMediaQuery(narrowWindowQuery)
   const theme = themeChoice === 'auto' ? (systemDark ? 'dark' : 'light') : themeChoice
   const [balanceReload, setBalanceReload] = useState<'none' | 'loading' | 'done'>('none')
-  const balanceAccount = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : scenario.account ?? sidebarAccount
-  const account = { ...balanceAccount, unreadCount: messages.filter(({ unread }) => unread).length }
+  const balanceAccount = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : home.account ?? scenario.account ?? sidebarAccount
+  const account = { ...balanceAccount, unreadCount: home.newCustomer ? 0 : messages.filter(({ unread }) => unread).length }
   const selection = selections[providerId]
 
   useEffect(() => {
@@ -179,6 +187,8 @@ export function PreviewApp() {
     onVoiceFinish: () => setVoice({ status: 'ready' }),
     onMicrophoneSettings: () => setVoice({ status: 'ready' }),
     onCompact: notYet,
+    footer: home.composerFooter,
+    sample: home.sample,
   }
   const closeDialog = () => setDialog(undefined)
   const pageLabel = searchEntries.find(({ id }) => id === activeId)?.label ?? ''
@@ -223,6 +233,8 @@ export function PreviewApp() {
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
+      agentsRef={agentsRef}
+      overlays={activeId === 'home' && !pageFailed && !dialog && !panel && overId === undefined && home.agentsNotice}
       toast={toast}
       onToastDismiss={dismissToast}
       sidebar={{
@@ -232,6 +244,8 @@ export function PreviewApp() {
         account,
         activeId: pageFailed ? '' : highlightId,
         counts: scenario.counts,
+        agentsMark: activeId === 'home' ? undefined : home.agentsMark,
+        agentsHighlighted: activeId === 'home' && Boolean(home.agentsNotice),
         notice: scenario.notice,
         openPanel: panel,
         onNavigate: (id) => goTo(id, 'sidebar'),
@@ -252,7 +266,8 @@ export function PreviewApp() {
         sceneOverride={theme === 'dark' && scenario.theme !== 'dark' ? { ...scenario.scene, time: 'night' } : scenario.scene}
         cities={heroCities}
         quickStart={quickStartItems.slice(0, 6)}
-        recentWorks={recentWorks}
+        recentWorks={home.newCustomer ? [] : recentWorks}
+        composerPerch={home.composerPerch}
         composer={composer}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}
         onHeroUpload={(file) => setHero((current) => ({ ...current, choice: 'custom', customUrl: URL.createObjectURL(file) }))}

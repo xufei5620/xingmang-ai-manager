@@ -32,8 +32,8 @@
   --scrollbar: #14284a26;
   --font: 'Xingmang Chinese Quotes', 'Inter Variable', Inter, 'Noto Sans SC Variable', 'Noto Sans SC', sans-serif;
   --font-cjk: 'Noto Sans SC Variable', 'Noto Sans SC', sans-serif;
-  /* JetBrains Mono 还没随包，先用系统自带的等宽字体顶着 */
-  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', Consolas, Menlo, 'DejaVu Sans Mono', 'Noto Sans SC Variable', 'Noto Sans SC', monospace;
+  /* 用的地方要一起写 font-variant-ligatures: none，不然 => 会连成一个箭头 */
+  --font-mono: 'JetBrains Mono Variable', 'Noto Sans SC Variable', 'Noto Sans SC', monospace;
   --ease-slide: cubic-bezier(.3, .7, .2, 1);
 }
 

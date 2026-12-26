@@ -1,5 +1,6 @@
-import type { ReactNode } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import type { OpenFeatures } from '../app/features'
+import type { MessageItem } from '../app/MessagesPanel'
 import type { DesktopPlatform, SidebarAccount, SidebarNotice, SidebarProps } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { ComposerProps } from '../pages/home/Composer'
@@ -13,6 +14,8 @@ export interface ShellLook {
   account?: SidebarAccount
   /** 左侧栏各入口的待处理件数，界面稿里有数字的那几张才写，数字在 `fixtures/shell.ts` 的 `sampleCounts`。 */
   counts?: SidebarProps['counts']
+  /** 左下角的消息，不写就是平时那几条。 */
+  messages?: ReadonlyArray<MessageItem>
   notice?: SidebarNotice
   /** 不写就是全部开放。 */
   openFeatures?: OpenFeatures
@@ -34,6 +37,22 @@ export interface HomeLook {
   folderId?: string
   voice?: VoiceInputState
   desktopControl?: ComposerProps['desktopControl']
+  providerId?: string
+  /** 首页在某种状态下多出来的东西，例如安装进度、升级提示。当 hook 调用，状态放在自己的文件里。 */
+  useHome?(context: { platform: DesktopPlatform; agentsRef: RefObject<HTMLButtonElement | null>; goTo(pageId: string): void }): HomeExtras
+}
+
+export interface HomeExtras {
+  account?: SidebarAccount
+  /** 刚注册的客户，还没有作品和消息。 */
+  newCustomer?: boolean
+  composerPerch?: ReactNode
+  composerFooter?: ReactNode
+  sample?: { label: string; onRemove(): void }
+  /** 离开首页以后左侧栏“AI 智能体”上的记号。 */
+  agentsMark?: ReactNode
+  /** 指着“AI 智能体”的提示，有它时那一行高亮。 */
+  agentsNotice?: ReactNode
 }
 
 /** 画一页时能用到的东西。页面自己的示例数据和状态放在自己的文件里，不往这里加。 */
