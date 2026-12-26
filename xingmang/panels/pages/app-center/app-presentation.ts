@@ -1,4 +1,5 @@
 import type { AppCenterAppId } from '../../../core/app-center-contract'
+import type { FeatureId } from '../../app/features'
 import canvasPicture from '../../assets/apps/canvas.webp'
 import companionPicture from '../../assets/apps/companion.webp'
 import comparePicture from '../../assets/apps/compare.webp'
@@ -46,6 +47,20 @@ export function buildAppCards(items: ReadonlyArray<AppCenterItem>): ReadonlyArra
     if (item.availability.status !== 'unsupported-platform') return [{ ...presentation, item }]
     return [{ ...presentation, item, unavailableReason: item.availability.reason || '当前系统暂不支持' }]
   })
+}
+
+/** 左侧栏和路由用的编号，跟接口里的应用编号对一下。不在应用中心里的几个没有。 */
+const sidebarIds: Readonly<Partial<Record<AppCenterAppId, FeatureId>>> = {
+  workbench: 'coding',
+  canvas: 'canvas',
+  companion: 'bots',
+  compare: 'group-chat',
+  mail: 'mail',
+  remote: 'phone',
+}
+
+export function sidebarIdOf(appId: AppCenterAppId): FeatureId | undefined {
+  return sidebarIds[appId]
 }
 
 export function describeAttention(presentation: AppPresentation, attention: AppAttention | undefined): string | null {

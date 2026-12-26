@@ -1,23 +1,7 @@
-/* 应用中心、帮助、检测修复、运行日志几页共用的小件：返回、页眉、卡片、读取中和读不到 */
+/* 应用中心、帮助、检测修复、运行日志几页共用的小件：卡片、读取中和读不到 */
 .page-surface { position: absolute; inset: 0; background: var(--panel); animation: xm-fade .17s ease-out; }
 
-.page-header { position: absolute; left: 24px; right: 150px; top: 12px; height: 44px; display: flex; align-items: center; gap: 10px; }
-.page-header.with-back { left: 12px; }
-.page-header > * { flex: none; }
-.page-header > h1 { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
-.page-header > .xm-spacer { flex: 1; }
-[data-platform='macos'] .page-header { right: 24px; }
-
-.page-back { height: 32px; max-width: 190px; display: flex; align-items: center; gap: 3px; padding: 0 11px 0 6px; border-radius: 9px; color: var(--ink-2); font-size: 14px; font-weight: 500; flex: none; transition: .14s; }
-.page-back:hover { background: var(--hover); color: var(--ink); }
-.page-back > span { overflow: hidden; text-overflow: ellipsis; }
-.page-back.on-picture { height: 36px; padding: 0 13px 0 8px; border-radius: 11px; background: #ffffffeb; color: #22375a; box-shadow: 0 4px 14px #0c1a3324; }
-.page-back.on-picture:hover { background: #fff; }
-.xm-app[data-theme='dark'] .page-back.on-picture { background: #16243de6; color: #e4ecf8; }
-.xm-app[data-theme='dark'] .page-back.on-picture:hover { background: #1d3050; }
-
 .page-rule { width: 1px; height: 18px; background: var(--line-2); flex: none; margin-right: 3px; }
-.page-header > .page-rule { margin: 0 4px 0 -4px; }
 
 .page-card { background: var(--card); border-radius: 18px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
 

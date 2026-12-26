@@ -2,6 +2,11 @@
 .help-hero { position: absolute; left: 0; right: 0; top: 0; height: 300px; background-size: auto, max(1300px, 108.7cqi) auto; background-position: 0 0, 50% 32%; mask: linear-gradient(#000 46%, #0000 90%); }
 .xm-app[data-theme='dark'] .help-hero { filter: brightness(.48) saturate(.72) contrast(1.05); }
 .help-back { position: absolute; left: 16px; top: 15px; z-index: 1; }
+/* 返回按钮压在大图上，垫一层底 */
+.help-back > .xm-back { height: 36px; padding: 0 13px 0 8px; border-radius: 11px; background: #ffffffeb; color: #22375a; box-shadow: 0 4px 14px #0c1a3324; }
+.help-back > .xm-back:hover { background: #fff; }
+.xm-app[data-theme='dark'] .help-back > .xm-back { background: #16243de6; color: #e4ecf8; }
+.xm-app[data-theme='dark'] .help-back > .xm-back:hover { background: #1d3050; }
 .help-title { position: absolute; left: 0; right: 0; top: 40px; text-align: center; font-size: 36px; letter-spacing: 1px; color: #fff; text-shadow: 0 2px 26px #0a2a6659; pointer-events: none; }
 .xm-app[data-theme='dark'] .help-title { text-shadow: 0 2px 24px #0a1430; }
 .help-search { position: absolute; left: 50%; top: 108px; width: min(640px, 100% - 48px); height: 60px; transform: translateX(-50%); z-index: 1; border-radius: 18px; padding: 0 10px 0 20px; display: flex; align-items: center; gap: 13px; background: var(--card); color: var(--ink-3); box-shadow: 0 0 0 1px var(--line), 0 14px 40px #0b2a5e38; }

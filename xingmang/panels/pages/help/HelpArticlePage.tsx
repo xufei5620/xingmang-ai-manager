@@ -1,8 +1,8 @@
+import { BackButton } from '../../ui/BackButton'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { PageHeader } from '../shared/PageHeader'
 import { PageEmpty } from '../shared/PageStatus'
 import { useHostActions } from '../shared/use-host-actions'
 import { supportRequestFor } from './help-search'
@@ -16,10 +16,11 @@ export function HelpArticlePage(props: HelpArticlePageProps) {
   const actions = useHostActions(`${props.sessionRevision}:${props.articleId}`)
   const { fix, isFixing } = useIssueFix(props)
   const article = articles.find(({ id }) => id === props.articleId)
+  const header = <header className="xm-page-header with-back">{props.back && <BackButton {...props.back} />}</header>
   if (!article) {
     return (
       <div className="page-surface help-article-page">
-        <PageHeader back={props.back} />
+        {header}
         <div className="help-article-missing"><PageEmpty title="没有找到这个问题" imageHeight={130} /></div>
       </div>
     )
@@ -35,7 +36,7 @@ export function HelpArticlePage(props: HelpArticlePageProps) {
 
   return (
     <div className="page-surface help-article-page">
-      <PageHeader back={props.back} />
+      {header}
       <nav className="help-siblings" aria-label={category?.label ?? '同类问题'}>
         <ScrollArea>
           <div className="help-siblings-title">{category?.label}</div>

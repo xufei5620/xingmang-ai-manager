@@ -1,7 +1,7 @@
+import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { HostActionFailure, HostActionResult, HostActionSuccess, MaybePromise } from '../shared/host-action'
 import type { LoadState } from '../shared/load-state'
-import type { PageBack } from '../shared/PageHeader'
 
 export type LogLevel = 'error' | 'warning' | 'info'
 
@@ -29,7 +29,7 @@ export interface LogExported extends HostActionSuccess {
 }
 
 export interface LogsPageProps {
-  readonly back?: PageBack
+  readonly back?: BackTarget
   readonly sessionRevision: number
   readonly sources: ReadonlyArray<LogSource>
   /** 新的在前。页面有几条画几条，条数由主程序限住。 */

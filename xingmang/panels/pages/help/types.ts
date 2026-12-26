@@ -1,9 +1,9 @@
+import type { BackTarget } from '../../ui/BackButton'
 import type { IconName } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
 import type { DiagnosisFixedItem, DiagnosisIssue } from '../diagnosis/types'
 import type { HostActionFailure, HostActionResult, HostActionSuccess, MaybePromise } from '../shared/host-action'
 import type { LoadState } from '../shared/load-state'
-import type { PageBack } from '../shared/PageHeader'
 
 /** 解决步骤里的按钮能去的地方，由主程序那一层换成具体页面。 */
 export type HelpTarget =
@@ -82,7 +82,7 @@ export interface SupportRequest {
 }
 
 export interface HelpPageProps extends HelpContent {
-  readonly back?: PageBack
+  readonly back?: BackTarget
   readonly sessionRevision: number
   readonly view: HelpView
   readonly diagnosis: DiagnosisSummary
@@ -107,7 +107,7 @@ export interface HelpPageProps extends HelpContent {
 }
 
 export interface HelpArticlePageProps extends HelpContent {
-  readonly back?: PageBack
+  readonly back?: BackTarget
   readonly sessionRevision: number
   readonly articleId: string
   readonly diagnosis: DiagnosisSummary

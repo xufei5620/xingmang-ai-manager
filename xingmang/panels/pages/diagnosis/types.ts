@@ -1,6 +1,6 @@
+import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { HostActionResult, MaybePromise } from '../shared/host-action'
-import type { PageBack } from '../shared/PageHeader'
 
 export interface DiagnosisIssue {
   readonly id: string
@@ -51,7 +51,7 @@ export type DiagnosisRun =
   | { readonly status: 'done'; readonly total: number; readonly finishedLabel: string }
 
 export interface DiagnosisPageProps {
-  readonly back?: PageBack
+  readonly back?: BackTarget
   /** 跟接口里的同名字段一个意思。变了（换账号）就不再管之前没做完的动作。 */
   readonly sessionRevision: number
   readonly run: DiagnosisRun

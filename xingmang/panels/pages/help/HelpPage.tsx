@@ -1,11 +1,11 @@
 import { useRef } from 'react'
 import emptyBird from '../../assets/illustrations/empty-bird.png'
 import paperPlanes from '../../assets/scenes/paper-planes.webp'
+import { BackButton } from '../../ui/BackButton'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented, type SegmentedOption } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { BackButton } from '../shared/PageHeader'
 import { WorkingLabel } from '../shared/PageStatus'
 import { useHostActions } from '../shared/use-host-actions'
 import { findArticles, findLocalIssue } from './help-search'
@@ -89,7 +89,7 @@ export function HelpPage(props: HelpPageProps) {
     <div className="page-surface help-page">
       <ScrollArea>
         <div className="help-hero" style={{ backgroundImage: `linear-gradient(#0a2c6533, #0a2c6500 60%), url("${paperPlanes}")` }} />
-        {props.back && <div className="help-back"><BackButton back={props.back} onPicture /></div>}
+        {props.back && <div className="help-back"><BackButton {...props.back} /></div>}
         <h1 className="help-title">帮助与客服</h1>
         <label className="help-search">
           <Icon name="search" size={20} />
