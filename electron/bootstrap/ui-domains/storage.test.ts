@@ -69,7 +69,7 @@ describe('storage domain', () => {
     await vi.waitFor(() => expect(f.runtimeLog.exception).toHaveBeenCalledWith('main', 'storage.fetch-waiting.failed', expect.any(Error)))
     f.runtime.online?.()
     expect(f.business.chatVideoService.resumeUser).toHaveBeenCalledTimes(2)
-    expect(f.runtime.activeWork?.()).toEqual([{ label: '更换素材文件夹', count: 0 }])
+    expect(f.runtime.activeWork?.()).toEqual([{ label: '更换素材文件夹', count: 0, mayCost: false }])
     f.runtime.dispose?.()
   })
 

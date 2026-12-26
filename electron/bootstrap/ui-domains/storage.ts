@@ -60,7 +60,7 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
     quiesce: () => host.quiesce(),
     transitionSettled: follow,
     online: () => host.resumeWaiting(),
-    activeWork: () => [{ label: '更换素材文件夹', count: host.moving() ? 1 : 0 }],
+    activeWork: () => [{ label: '更换素材文件夹', count: host.moving() ? 1 : 0, mayCost: false }],
     dispose() {
       disposed = true
       host.dispose()
