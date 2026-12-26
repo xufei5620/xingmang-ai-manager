@@ -1,0 +1,40 @@
+/* 检测修复：一列 760 宽，窄窗口里跟着面板收 */
+.diagnosis-body { position: absolute; left: 0; right: 0; top: 64px; bottom: 0; }
+.diagnosis-content { width: min(760px, 100% - 48px); margin: 0 auto; padding: 10px 0 40px; }
+
+/* 从左到右由蓝变浅的底，用卡片颜色调出来，深色跟着变 */
+.diagnosis-summary { position: relative; display: flex; align-items: center; gap: 20px; min-height: 128px; padding: 24px 26px; overflow: hidden; background: linear-gradient(100deg, color-mix(in srgb, #4a93e0 19%, var(--card)), color-mix(in srgb, #4a93e0 6%, var(--card)) 62%); }
+.diagnosis-summary.running { min-height: 148px; padding-bottom: 62px; }
+.diagnosis-crane { width: 104px; height: 84px; flex: none; display: grid; place-items: center; }
+.diagnosis-crane > img { height: 109px; }
+.diagnosis-track { position: absolute; inset: auto 0 0; height: 52px; }
+.diagnosis-track > img { position: absolute; bottom: 6px; height: 76px; margin-left: -14px; transition: left .15s linear; }
+.diagnosis-headline { flex: 1; }
+.diagnosis-headline p { color: var(--ink-2); }
+.diagnosis-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: var(--track); }
+.diagnosis-bar > i { display: block; height: 100%; background: #4a86d8; transition: width .15s linear; }
+
+.xm-app .diagnosis-heading { font-size: 15px; line-height: 1.5; margin: 24px 0 10px; }
+.diagnosis-list { list-style: none; padding: 0; font-variant-numeric: tabular-nums; }
+.diagnosis-list > li { display: flex; align-items: center; gap: 18px; min-height: 58px; padding: 9px 20px; }
+.diagnosis-list > li.issue { min-height: 74px; }
+.diagnosis-list.compact { margin-top: 10px; }
+.diagnosis-list.compact > li { min-height: 48px; }
+.diagnosis-list > li + li { border-top: 1px solid var(--line); }
+.diagnosis-list > li > div { flex: 1; }
+.diagnosis-list b { display: block; }
+.diagnosis-list small { display: block; font-size: 14px; color: var(--ink-3); }
+.diagnosis-list small.page-failure { color: var(--danger); }
+.diagnosis-name { flex: 1; font-weight: 500; }
+.diagnosis-note { font-size: 14px; color: var(--ink-3); }
+.diagnosis-percent { font-size: 14px; font-weight: 500; color: var(--blue); }
+.diagnosis-warning { color: var(--gold); }
+.diagnosis-good { color: var(--success); }
+.diagnosis-idle { color: var(--ink-3); }
+.diagnosis-progress { width: 120px; height: 5px; border-radius: 5px; background: var(--track); overflow: hidden; flex: none; }
+.diagnosis-progress > i { display: block; height: 100%; border-radius: 5px; background: #4a86d8; transition: width .16s linear; }
+
+.diagnosis-healthy { width: 100%; height: 56px; padding: 0 18px; margin-top: 24px; display: flex; align-items: center; gap: 14px; }
+.diagnosis-healthy > b { flex: 1; }
+.diagnosis-healthy > .diagnosis-chevron { color: var(--ink-3); transition: transform .18s; }
+.diagnosis-healthy[aria-expanded='true'] > .diagnosis-chevron { transform: rotate(180deg); }
