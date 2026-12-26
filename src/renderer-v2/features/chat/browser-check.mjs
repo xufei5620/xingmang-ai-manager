@@ -2411,6 +2411,7 @@ test('a video is priced before it is sent, shows how far it is and ends as a cli
     assert.equal(await waiting.count(), 0)
     assert.equal(await clip.locator('.chat-asset-actions small').textContent(), '1280 × 720 · 5 秒')
     assert.equal(await page.getByTestId('chat-video-play').locator('b').textContent(), '0:05')
+    await waitSaved(page, (workspace) => workspace.conversations[0].messages.at(-1)?.status === 'complete')
     const saved = await lastSavedMessage(page)
     assert.equal(saved.status, 'complete')
     assert.equal(saved.video.requestId, undefined)
@@ -2480,6 +2481,7 @@ test('stopping a video before it reaches the server costs nothing, and after tha
     assert.equal((await calls(page, 'video-cancel'))[0].input, unsent.requestId)
     assert.equal(await page.getByText(videoCheckingText, { exact: true }).count(), 0)
     // 没花钱的那一单什么都不留：重开不会去接它。
+    await waitSaved(page, (workspace) => workspace.conversations[0].messages.at(-1)?.status === 'canceled')
     assert.deepEqual((await lastSavedMessage(page)).video, {})
     assert.equal((await calls(page, 'video-resume')).length, 0)
 
@@ -2588,7 +2590,10 @@ test('a video still being made when the app closed is picked back up by its requ
     assert.equal((await calls(page, 'video')).length, 0, 'reopening only asks, it never submits again')
     await page.evaluate((id) => window.chatHarness.finishVideoResume(id, 'clip'), request.requestId)
     await page.locator('[data-testid=chat-video][data-state=done]').waitFor()
-    assert.equal((await lastSavedMessage(page)).video.requestId, undefined)
+    await waitSaved(page, (workspace) => workspace.conversations[0].messages.at(-1)?.status === 'complete')
+    const resumedSaved = await lastSavedMessage(page)
+    assert.equal(resumedSaved.video.requestId, undefined)
+    assert.ok(resumedSaved.video.clip)
 
     // 主进程说没有这一单：照没生成出来说，重新生成是新的一单（还是先问价）。
     const second = await startVideo(page, '再来一段')
@@ -2624,6 +2629,7 @@ test('regenerating a video whose submission got no answer reuses its request id 
     const failed = page.locator('.chat-message[data-role=assistant][data-status=error]')
     await failed.waitFor()
     assert.equal(await failed.locator('.chat-message-error').textContent(), videoUnconfirmedText)
+    await waitSaved(page, (workspace) => workspace.conversations[0].messages.at(-1)?.status === 'error')
     assert.deepEqual((await lastSavedMessage(page)).video, { requestId: request.requestId, unconfirmed: true })
     // 结果不明的那一单重开以后不当它还在出：不去接、也不自己重交，等客户点重新生成。
     await page.reload()
