@@ -25,9 +25,24 @@ describe('agents domain input', () => {
     }
   })
 
+  it('takes a customer key only on its own channel, which logs no success and no value', () => {
+    const { input, log } = methods.saveOwnKey
+    expect(log).toBe('secret')
+    expect(input({ toolId: 'claude', ownApiKey: 'sk-abc' })).toEqual({ toolId: 'claude', ownApiKey: 'sk-abc' })
+    for (const value of [null, { toolId: 'claude' }, { toolId: 'claude', ownApiKey: '' }, { toolId: 'claude', ownApiKey: ['sk-abc'] }, { toolId: 'gemini', ownApiKey: 'sk-abc' },
+      { toolId: 'claude', ownApiKey: 'x'.repeat(4_097) }, { toolId: 'claude', ownApiKey: 'sk-abc', baseUrl: 'https://example.com' }]) {
+      expect(() => input(value)).toThrow()
+    }
+    try {
+      input({ toolId: 'claude', ownApiKey: 'sk-secret'.repeat(600) })
+    } catch (error) {
+      expect(String(error)).not.toContain('sk-secret')
+    }
+  })
+
   it('checks the account source and the model', () => {
     expect(methods.setSource.input({ toolId: 'claude', source: 'official' })).toEqual({ toolId: 'claude', source: 'official' })
-    for (const value of [{ toolId: 'claude' }, { toolId: 'claude', source: 'own-key' }, { toolId: 'claude', source: 'account', apiKey: 'x' }]) {
+    for (const value of [{ toolId: 'claude' }, { toolId: 'claude', source: 'customer-own-credential' }, { toolId: 'claude', source: 'account', apiKey: 'x' }]) {
       expect(() => methods.setSource.input(value)).toThrow()
     }
     expect(methods.setModel.input({ toolId: 'codex', modelId: ' gpt-x ' })).toEqual({ toolId: 'codex', modelId: 'gpt-x' })

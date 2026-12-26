@@ -33,6 +33,7 @@ function endTurn(messages: ReadonlyArray<ChatMessageRecord>, event: EndedTurn, a
   const mark = {
     status,
     hasProgress: event.hasProgress,
+    ...(event.requestSent === undefined ? {} : { requestSent: event.requestSent }),
     ...(reason ? { stopReason: reason } : {}),
     ...(failed ? { failure: event.error } : {}),
     ...(event.fileChanges ? { fileChanges: event.fileChanges } : {}),
@@ -59,6 +60,7 @@ export function applyChatEvent(detail: ChatConversationDetail, event: ChatDomain
       const messages = appendDelta(detail.messages, { turnId: event.turnId, messageId: event.messageId, role, text: event.delta, at: now().toISOString() })
       return messages === detail.messages ? detail : { ...detail, messages }
     }
+    case 'question-recorded':
     case 'tool-activity':
       return { ...detail, messages: upsertMessage(detail.messages, event.message) }
     case 'context-usage-updated':
@@ -84,6 +86,7 @@ export function applyChatEvent(detail: ChatConversationDetail, event: ChatDomain
         hasPendingRequest: false,
         lastStopReason: (event.type === 'turn-failed' ? event.stopReason : event.reason) ?? null,
         lastStopHasProgress: event.hasProgress,
+        lastStopRequestSent: event.requestSent,
         messages: endTurn(detail.messages, event, now().toISOString()),
       }
     default:

@@ -27,10 +27,10 @@ import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactor
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory, deepSeekAccount, type NativeChatRuntimeDependencies } from './service-runtime'
 import { checkFields, createChatScope, failure, reject, sameOwner, take, validId, type ChatResult } from './service-scope'
 import {
-  createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
+  createTurns, type NativeChatActiveTurn, type NativeChatHoldUntil, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
 } from './service-turns'
 
-export type { NativeChatActiveTurn, NativeChatSubmitOutcome, NativeChatTurnOrigin }
+export type { NativeChatActiveTurn, NativeChatHoldUntil, NativeChatSubmitOutcome, NativeChatTurnOrigin }
 
 /** For `internal/` only. It takes and returns full paths, so nothing here may be offered to a renderer. */
 export interface NativeChatHostedAccess {
@@ -71,9 +71,9 @@ export interface NativeChatService extends ChatDomainService {
   /**
    * Take no new message while something else is still being stopped, or it would
    * be stopped, and paid for, right after. Running answers go on. Call the result
-   * to let go; `accountSwitched` lets go as well.
+   * to let go; `accountSwitched` lets go as well, unless it is held until released.
    */
-  holdNewTurns(): () => void
+  holdNewTurns(until?: NativeChatHoldUntil): () => void
   /** Stop everything and wait. Before quitting or updating the app, call this and then `dispose`. */
   quiesce(): Promise<void>
   /**
@@ -235,6 +235,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       found.messages = []
       found.earlier = found.record.nativeSessionId ? 'unread' : 'none'
       found.anchor = null
+      found.since = undefined
       found.released = true
     },
     latestAnswer: id => scope.scoped(async () => {
@@ -249,7 +250,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     ++transition
     scope.pause()
     if (!draining) {
-      draining = Promise.all([turns.drain(), ...[...checks].map(guard => guard.shutdown())])
+      draining = Promise.all([turns.drain(), rooms.stopReading(), ...[...checks].map(guard => guard.shutdown())])
         .then(() => undefined).finally(() => { draining = undefined })
     }
     return draining
@@ -304,7 +305,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       await waiting
       if (transition !== id) return
       scope.settle((next, same) => {
-        turns.letGo()
+        turns.accountSwitched()
         catalog.forget()
         folders.clear(next)
         if (!same) {

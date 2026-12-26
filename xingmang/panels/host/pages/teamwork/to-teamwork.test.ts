@@ -95,7 +95,7 @@ describe('teamwork on screen', () => {
 
   it('finds its place in the history', () => {
     const item = { teamworkId: 't', conversationId: 'c', title: '周报', status: 'awaiting-customer', coordinatorProviderId: 'claude', folderName: '经营数据', updatedAt: '' } as const
-    expect(toTeamworkHistoryEntry(item)).toMatchObject({ id: 'teamwork:c', status: { kind: 'waiting', label: '待处理' }, provider: { name: 'Claude Code' } })
+    expect(toTeamworkHistoryEntry(item)).toMatchObject({ id: 'teamwork:c', status: { kind: 'waiting', label: '待处理' }, provider: { name: 'Claude Code' }, menu: false })
     expect(toTeamworkHistoryEntry({ ...item, status: 'completed' }).status).toBeUndefined()
   })
 })

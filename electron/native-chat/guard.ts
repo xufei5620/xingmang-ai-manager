@@ -503,7 +503,7 @@ export function createNativeChatGuard(
       }
     }
 
-    if (rawEvent.type === 'action-started' && matchesActiveTurn) {
+    if ((rawEvent.type === 'action-started' || rawEvent.type === 'message-ended') && matchesActiveTurn) {
       releaseStreamTails(session.streamBuffers, session.nativeSessionId, rawEvent.turnId, currentTurn.requestId, emitToListeners)
       // A listener may have stopped the turn while taking the tail.
       if (session.turn !== currentTurn) return

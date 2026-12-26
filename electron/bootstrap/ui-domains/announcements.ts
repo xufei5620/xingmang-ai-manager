@@ -13,7 +13,7 @@ import type {
 } from '../../ui-bridge/core/announcements-contract'
 import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
 
-/** 跟旧版界面后台那一档一样：公告不急，不多发请求。 */
+/** 公告不急，十分钟读一次。 */
 const pollIntervalMs = 10 * 60 * 1000
 
 /** 通知编号只收短的英文数字，公告编号由站点定，所以换成摘要；公告内容不进编号。 */
@@ -88,7 +88,8 @@ export function createAnnouncementsRuntime(
     const center = currentCenter()
     if (!center) return
     // 读不到就等下一轮，不打扰客户；一直读不到，日志里已经有账号服务自己记的那句。
-    await center.refresh(center.snapshot().loaded ? 'cached' : undefined).catch(() => undefined)
+    // 每轮都真的读：用留着的那份，公告改了、撤了都看不到。
+    await center.refresh().catch(() => undefined)
   }
 
   function schedule(): void {

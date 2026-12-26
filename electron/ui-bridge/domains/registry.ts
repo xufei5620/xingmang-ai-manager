@@ -4,6 +4,7 @@
 // 完整步骤见 docs/1.0/17-add-a-domain.md。
 
 // 自动任务（automations）
+export { automationsDomain as automations } from './automations'
 
 // 邮件（mail）
 
@@ -21,6 +22,7 @@ export { botsDomain as bots } from './bots'
 export { agentsDomain as agents } from './agents'
 
 // 应用中心（appCenter）
+export { appCenterDomain as appCenter } from './app-center'
 
 // 第一次打开（firstRun）
 export { firstRunDomain as firstRun } from './first-run'
@@ -32,16 +34,22 @@ export { taskRollbackDomain as taskRollback } from './task-rollback'
 export { announcementsDomain as announcements } from './announcements'
 
 // 用量（usage）
+export { usageDomain as usage } from './usage'
 
 // 充值付款（payments）
+export { paymentsDomain as payments } from './payments'
 
 // 发票（invoice）
+export { invoiceDomain as invoice } from './invoice'
 
 // 邀请（invites）
+export { invitesDomain as invites } from './invites'
 
 // 灵感和作品（inspiration）
+export { worksDomain as works } from './works'
 
 // 插件和技能（skills）
+export { skillsDomain as skills } from './skills'
 
 // 画布（canvas）
 
@@ -69,7 +77,7 @@ export { deviceDataDomain as deviceData } from './device-data'
 export { updatesDomain as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
+export { diagnosticsDomain as diagnostics } from './diagnostics'
 
 // 这台电脑上的提示（deviceNotices）
 export { deviceNoticesDomain as deviceNotices } from './device-notices'
-

@@ -25,7 +25,7 @@ let base: string
 let folder: string
 
 beforeEach(() => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-teamwork-domain-')))
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-teamwork-domain-')))
   folder = path.join(base, '项目')
   fs.mkdirSync(folder)
 })

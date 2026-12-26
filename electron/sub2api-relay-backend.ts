@@ -150,11 +150,14 @@ function creditMultiplier(value: unknown): number {
 function orderCheckout(payload: Record<string, unknown>, requestedAmount: number): Extract<NewApiSubscriptionCheckout, { kind: 'url' | 'qrcode' }> {
   const tradeNo = str(payload.out_trade_no) || null
   const expiresAt = iso(payload.expires_at) || null
+  const currency = str(payload.currency)
+  const payable = typeof payload.pay_amount === 'number' && Number.isFinite(payload.pay_amount) && payload.pay_amount >= 0 && currency
+    ? { amount: payload.pay_amount, currency } : null
   const payUrl = str(payload.pay_url)
-  if (payUrl) return { kind: 'url', url: payUrl, tradeNo, expiresAt }
+  if (payUrl) return { kind: 'url', url: payUrl, tradeNo, expiresAt, ...(payable ? { payable } : {}) }
   const qrCode = str(payload.qr_code)
   if (qrCode) return { kind: 'qrcode', code: qrCode, tradeNo, expiresAt,
-    amount: num(payload.pay_amount ?? payload.amount, requestedAmount), currency: str(payload.currency, 'CNY') }
+    amount: num(payload.pay_amount ?? payload.amount, requestedAmount), currency: str(payload.currency, 'CNY'), ...(payable ? { payable } : {}) }
   throw new Error('账号服务未返回支付地址，请稍后重试或联系客服')
 }
 function orderStatus(value: unknown): NewApiTopupOrder['status'] {
@@ -166,8 +169,14 @@ function orderStatus(value: unknown): NewApiTopupOrder['status'] {
   if (raw === 'EXPIRED') return 'expired'
   return 'unknown'
 }
+// 收款和到账是两步：到账那一步出错，这边的订单一样写成 FAILED，光看它分不出钱收没收到。
+function orderSettlement(value: unknown): NewApiTopupOrder['settlement'] {
+  const raw = str(value).toUpperCase()
+  if (raw === 'PAID' || raw === 'RECHARGING') return 'processing'
+  return raw === 'FAILED' ? 'review' : undefined
+}
 function parseOrders(payload: unknown): NewApiTopupOrdersPage {
-  const p = record(payload); const items = Array.isArray(p.items) ? p.items : []; const orders: NewApiTopupOrder[] = items.slice(0, 100).map((v) => { const x = record(v); const status = orderStatus(x.status); return { id: num(x.id), amount: num(x.amount), money: num(x.pay_amount ?? x.amount), tradeNo: str(x.out_trade_no), paymentMethod: str(x.payment_type), paymentProvider: str(x.payment_type), createdAt: iso(x.created_at), completedAt: iso(x.completed_at) || null, status } })
+  const p = record(payload); const items = Array.isArray(p.items) ? p.items : []; const orders: NewApiTopupOrder[] = items.slice(0, 100).map((v) => { const x = record(v); const status = orderStatus(x.status); const settlement = orderSettlement(x.status); return { id: num(x.id), amount: num(x.amount), money: num(x.pay_amount ?? x.amount), tradeNo: str(x.out_trade_no), paymentMethod: str(x.payment_type), paymentProvider: str(x.payment_type), createdAt: iso(x.created_at), completedAt: iso(x.completed_at) || null, status, ...(settlement ? { settlement } : {}) } })
   return { page: num(p.page, 1), pageSize: num(p.page_size, 10), total: num(p.total, orders.length), orders }
 }
 function parsePlans(payload: unknown): NewApiSubscriptionPlan[] {
@@ -582,6 +591,11 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       // Idempotent reconciliation can be retried after an authenticated 401 refresh.
       const order = await call(scope, (saved, abort) => native.verifyPaymentOrder(saved, tradeNo, abort))
       return orderStatus(order.status)
+    },
+    getTopupOrderProgress: async (tradeNo) => {
+      const scope = capture()
+      const order = await call(scope, (saved, abort) => native.verifyPaymentOrder(saved, tradeNo, abort))
+      return orderSettlement(order.status) ?? orderStatus(order.status)
     },
     redeemTopupCode: async (code) => {
       const value = record(await call(capture(), (saved, abort) => native.redeemCode(saved, code, abort), true))

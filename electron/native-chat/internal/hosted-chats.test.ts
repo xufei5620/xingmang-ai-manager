@@ -115,6 +115,19 @@ describe('hosted chats', () => {
     expect((await f.stores.hidden.read(account)).conversations).toHaveLength(2)
   })
 
+  it('takes no new message from anybody while held, and lets everybody go together', async () => {
+    const f = fixture()
+    const ports = await Promise.all((['automation', 'remote', 'teamwork', 'group'] as const).map(origin => f.start(origin)))
+    const letGo = f.chats.holdNewTurns('released')
+    for (const { port, input } of ports) expect(await port.send(input())).toMatchObject({ outcome: 'not-sent' })
+    const own = take(await f.home.createConversation({ providerId: 'codex', permissionMode: 'ask' })).conversationId
+    const sending = { conversationId: own, clientRequestId: 'home', text: '你好' }
+    expect(await f.home.sendMessage(sending)).toMatchObject({ ok: false })
+    letGo()
+    for (const { port, input } of ports) expect(await port.send(input())).toMatchObject({ outcome: 'accepted' })
+    take(await f.home.sendMessage(sending))
+  })
+
   it('does nothing for an account that is no longer signed in, before and after anybody is told', async () => {
     const f = fixture()
     const next = { ...account, userId: 315, sessionRevision: 7 }

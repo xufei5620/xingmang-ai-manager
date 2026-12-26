@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, indexEntry, optionFields } from './service-conversations'
+import { isRetired } from './service-index-tidy'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
 import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
@@ -66,7 +67,12 @@ export class UnconfirmedSend extends ServiceFault {
 export function settleStaleTurn(item: IndexedConversation, at: string): boolean {
   if (!item.activeTurnId) return false
   const receipt = item.receipts.find(r => r.turnId === item.activeTurnId)
-  if (receipt?.status === 'pending') receipt.status = 'interrupted'
+  if (receipt?.status === 'pending') {
+    receipt.status = 'interrupted'
+    // The tool never confirmed the very first message, and keeps nothing of a
+    // session before that. Its number would lead nowhere for good.
+    if (!item.retiredRequests && !item.receipts.some(({ status }) => status === 'accepted')) item.nativeSessionId = null
+  }
   Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true, updatedAt: at })
   return true
 }
@@ -94,6 +100,7 @@ export function journal(
       const item = indexEntry(draft, conversationId)
       const found = item.receipts.find(r => r.requestId === clientRequestId)
       if (found) return replay(found, request)
+      if (isRetired(item, clientRequestId)) throw new UnconfirmedSend()
       checkRoom(item, room)
       if (item.activeTurnId) reject('TURN_ALREADY_RUNNING')
       item.activeTurnId = receipt.turnId

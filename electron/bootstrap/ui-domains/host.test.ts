@@ -11,7 +11,7 @@ import { createUiDomainsHost, type UiDomainsHost } from './host'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 vi.mock('../../platform/system-service-bridge', () => ({ platformSystemService: vi.fn(() => null) }))
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() } }))
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {} }))
 
 const listChannel = 'xingmang-ui:example.listItems'
 const addChannel = 'xingmang-ui:example.addItem'
@@ -65,8 +65,9 @@ function createFixture(overrides: {
     mainWindow: () => mainWindow as never,
     showMainWindow: vi.fn(),
     systemService: {} as never,
-    nativeChat: null,
-    hostedChats: () => null,
+      nativeChat: null,
+      whenChatReady: async () => undefined,
+      hostedChats: () => null,
     launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
     accountClient: {} as never,
     hostOptions: {} as never,
@@ -80,6 +81,7 @@ function createFixture(overrides: {
     unattendedModel: () => null,
     windowsExecution: { mode: 'same-user' },
     remoteFeatures: { isOff: () => false, assertOn: () => undefined, subscribe: () => () => undefined },
+    support: {} as never,
     urlPolicy: { rendererRoot: '/repo/dist-panels', devServerUrl: 'http://127.0.0.1:5173/' },
     ipcMain: { handle: (channel, handler) => { handlers.set(channel, handler) }, removeHandler: (channel) => { handlers.delete(channel) } },
     definitions: overrides.definitions ?? { example: exampleDomain },

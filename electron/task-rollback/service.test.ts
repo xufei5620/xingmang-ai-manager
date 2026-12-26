@@ -81,7 +81,7 @@ async function rollBack(service: Service, options: Partial<TaskRollbackExecuteIn
 }
 
 beforeEach(() => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-')))
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-')))
   folder = path.join(base, '经营数据')
   bin = path.join(base, 'bin')
   fs.mkdirSync(folder)
@@ -269,6 +269,25 @@ describe('keeping the original before a write', () => {
       write('a.txt', 'AI 又写')
       if (again.ok) await service.recorder.settleWrite(taskId, again.changeId)
     }
+  })
+
+  it('notices an edit that kept both the size and the time of the file', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    const input = { taskId, path: at('a.txt'), kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    // 整秒的时间两次写出来一定相同，不会因为小数位对不上而显得改过。
+    const savedAt = new Date('2026-12-27T00:00:00Z')
+    const first = await service.recorder.prepareWrite(input)
+    if (!first.ok) throw new Error('not allowed')
+    write('a.txt', 'AI 第一次')
+    fs.utimesSync(at('a.txt'), savedAt, savedAt)
+    await service.recorder.settleWrite(taskId, first.changeId)
+    const { size, mtimeMs } = fs.statSync(at('a.txt'))
+    write('a.txt', '客户改过')
+    fs.utimesSync(at('a.txt'), savedAt, savedAt)
+    expect(fs.statSync(at('a.txt'))).toMatchObject({ size, mtimeMs })
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'edited-since' })
   })
 
   it('asks again when a file that was already edited changes once more after the list was shown', async () => {

@@ -78,13 +78,18 @@ interface ApprovalCardProps {
   onAllow(): void
 }
 
+function fileName({ displayName, movedToName }: ChatApprovalFileItem): string {
+  return movedToName === undefined ? displayName : `${displayName} → ${movedToName}`
+}
+
 function ApprovalFile({ file, deleting }: { file: ChatApprovalFileItem; deleting: boolean }) {
   const { previewDiff } = file
-  const counts = useMemo(() => previewDiff && !deleting ? countDiffLines(previewDiff) : undefined, [deleting, previewDiff])
-  if (deleting) return <FileRow name={file.displayName} sizeLabel={formatFileSize(file.sizeBytes)} />
+  const counts = useMemo(() => previewDiff && (!deleting || file.change) ? countDiffLines(previewDiff) : undefined, [deleting, previewDiff])
+  if (file.change === 'delete') return <FileRow name={file.displayName} sizeLabel="删除" />
+  if (deleting && !file.change) return <FileRow name={file.displayName} sizeLabel={formatFileSize(file.sizeBytes)} />
   return (
     <FileRow
-      name={file.displayName}
+      name={fileName(file)}
       kind={counts ? counts.isNewFile ? 'added' : 'modified' : undefined}
       linesAdded={file.previewDiffTruncated ? undefined : counts?.added}
       linesRemoved={file.previewDiffTruncated ? undefined : counts?.removed}

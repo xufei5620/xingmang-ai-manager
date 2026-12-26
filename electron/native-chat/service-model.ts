@@ -52,6 +52,8 @@ export interface IndexedConversation extends ServicePreferences {
   /** Something of the last turn was handed to the site, so it may have been charged. */
   lastStopRequestSent: boolean
   receipts: ChatSendReceipt[]
+  /** Short fingerprints of accepted numbers whose receipts are gone, oldest first and run together. */
+  retiredRequests: string
 }
 
 export interface NativeChatIndex {

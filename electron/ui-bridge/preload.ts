@@ -109,6 +109,10 @@ const uiBridgeEventChannels = {
 // 在自己那条注释下面加一行：mail: ['getSettings', 'updateSettings'],
 const uiDomainMethods = {
   // 自动任务（automations）
+  automations: [
+    'getOverview', 'startOver', 'createTask', 'updateTask', 'setEnabled', 'removeTask', 'restoreTask', 'tryTask', 'continueRun', 'stopRun',
+    'declineRequest', 'rememberAnswer', 'forgetAnswer', 'chooseFolder', 'setLaunchAtLogin',
+  ],
 
   // 邮件（mail）
 
@@ -133,9 +137,13 @@ const uiDomainMethods = {
   ],
 
   // AI 智能体（agents）
-  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'listModels', 'setModel', 'openLocation'],
+  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation'],
 
   // 应用中心（appCenter）
+  appCenter: [
+    'listApps', 'setMyApps', 'getAppResumeSnapshot', 'getOverviewSnapshot',
+    'notifyViewVisibility', 'setOverlayState', 'acknowledgeAlert',
+  ],
 
   // 第一次打开（firstRun）
   firstRun: [
@@ -153,16 +161,22 @@ const uiDomainMethods = {
   announcements: ['getSnapshot', 'refresh', 'open', 'markAllRead', 'setPromoReminder'],
 
   // 用量（usage）
+  usage: ['getOverview', 'listRequests', 'listConversations', 'exportRecords'],
 
   // 充值付款（payments）
+  payments: ['getCurrent', 'check', 'reopen', 'acknowledge'],
 
   // 发票（invoice）
+  invoice: ['getOverview', 'listRequests', 'saveProfile', 'removeProfile', 'updateDefaults', 'submitRequest', 'withdrawRequest', 'saveDocument', 'sendDocument'],
 
   // 邀请（invites）
+  invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
+  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork'],
 
   // 插件和技能（skills）
+  skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
 
@@ -197,6 +211,11 @@ const uiDomainMethods = {
   updates: ['getState', 'check', 'download', 'install'],
 
   // 帮助和诊断（diagnostics）
+  diagnostics: [
+    'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
+    'listLogs', 'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport',
+    'getServiceStatus', 'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+  ],
 
   // 这台电脑上的提示（deviceNotices）
   deviceNotices: ['getNotices', 'restartComputer'],

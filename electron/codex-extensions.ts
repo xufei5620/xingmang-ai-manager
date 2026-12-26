@@ -1126,7 +1126,7 @@ export interface StagedSkillImport {
  * 导入的前半段：照核过的那份复制进技能目录里的临时文件夹，全部核完，再按复制好的 SKILL.md 定落到哪、
  * 有没有重名。出错只删这个临时文件夹。
  */
-export function stageSkillImport(source: SkillImportSource, root: string): StagedSkillImport {
+export async function stageSkillImport(source: SkillImportSource, root: string): Promise<StagedSkillImport> {
   assertNoSymlinkComponents(root, 'Skill 受管目录')
   const staging = createSkillImportStaging(root)
   try {
@@ -1134,18 +1134,18 @@ export function stageSkillImport(source: SkillImportSource, root: string): Stage
     const { target, label } = skillImportTarget(path.basename(source.sourceDirectory), staging.directory, root)
     return { staging, target, label }
   } catch (error) {
-    discardSkillImportStaging(staging)
+    await discardSkillImportStaging(staging)
     throw error
   }
 }
 
 /** 导入的后半段：改名前一刻再看一次重名，临时文件夹整个改名成技能文件夹。没改成就删临时文件夹。 */
-export function commitSkillImport(staged: StagedSkillImport): void {
+export async function commitSkillImport(staged: StagedSkillImport): Promise<void> {
   try {
     if (pathEntryExists(staged.target)) throw new Error(`Skill 已存在：${staged.label}`)
     renameWithTransientRetrySync(staged.staging.directory, staged.target, () => assertSkillImportStaging(staged.staging))
   } catch (error) {
-    discardSkillImportStaging(staged.staging)
+    await discardSkillImportStaging(staged.staging)
     throw error
   }
   releaseSkillImportStaging(staged.staging)
@@ -1194,12 +1194,12 @@ export function sumSkillImportLeftoverSweeps(sweeps: readonly SkillImportLeftove
 }
 
 /** Claude Code、Grok CLI 的导入：两段连着做。Codex 要在中间清启停记录，自己分开调。 */
-export function copySkillImport(source: SkillImportSource, root: string): void {
-  commitSkillImport(stageSkillImport(source, root))
+export async function copySkillImport(source: SkillImportSource, root: string): Promise<void> {
+  await commitSkillImport(await stageSkillImport(source, root))
 }
 
 /** 移除技能是把它所在的文件夹挪进星芒自己的回收站，不直接删。source 是那份 SKILL.md。 */
-export function moveSkillToTrash(source: string, trashDirectory: string): string {
+export async function moveSkillToTrash(source: string, trashDirectory: string): Promise<string> {
   assertNoSymlinkComponents(source, 'Skill 路径')
   assertNoSymlinkComponents(trashDirectory, '应用回收站路径')
   fs.mkdirSync(trashDirectory, { recursive: true })
@@ -1220,10 +1220,11 @@ export function moveSkillToTrash(source: string, trashDirectory: string): string
     validateSkillTree(sourceDirectory)
     fs.cpSync(sourceDirectory, target, { recursive: true, errorOnExist: true, force: false })
     if (!fs.existsSync(path.join(target, 'SKILL.md'))) {
-      fs.rmSync(target, { recursive: true, force: true })
+      await fs.promises.rm(target, { recursive: true, force: true })
       throw new Error('Skill 移动到回收站时校验失败')
     }
-    fs.rmSync(sourceDirectory, { recursive: true })
+    // 不用 rmSync：Electron 45 带的 Node 会顺着里面的目录联接进去，把联接指向的文件夹删空。
+    await fs.promises.rm(sourceDirectory, { recursive: true })
   }
   return target
 }
@@ -1694,16 +1695,16 @@ export class CodexExtensionService {
       ? path.join(this.userHome, '.agents', 'skills')
       : this.repositoryRoot && path.join(this.repositoryRoot, '.agents', 'skills')
     if (!root) throw new Error('尚未选择项目文件夹，无法导入仓库范围的技能')
-    const staged = stageSkillImport(source, root)
+    const staged = await stageSkillImport(source, root)
     try {
       // 这里还没有这个技能，config.toml 里它的启停记录只会是以前卸载（旧版本卸载不删）或手删目录
       // 留下的，不清掉的话新导入的一进来就是「已停用」（#1093 第 9 条）。
       await this.forgetSkillEnablement(path.join(staged.target, 'SKILL.md'))
     } catch (error) {
-      discardSkillImportStaging(staged.staging)
+      await discardSkillImportStaging(staged.staging)
       throw error
     }
-    commitSkillImport(staged)
+    await commitSkillImport(staged)
     return this.listSkills()
   }
 
@@ -1716,7 +1717,7 @@ export class CodexExtensionService {
 
   async uninstallSkill(skillPath: string): Promise<{ skills: SkillDto[]; trashPath: string }> {
     const target = await this.requireManagedSkill(skillPath)
-    const trashPath = moveSkillToTrash(target.path, this.trashDirectory)
+    const trashPath = await moveSkillToTrash(target.path, this.trashDirectory)
     // 挪走以后再删启停记录：先删的话挪不动时技能还在，客户关掉的却被打开了（#1093 第 9 条）。
     await this.forgetSkillEnablement(target.path)
     return { skills: await this.listSkills(), trashPath }

@@ -21,7 +21,7 @@ import {
   type LoopbackTurnGate,
 } from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
-import type { NativeChatTokenUsage } from '../types'
+import { conversationTooLargeMessage, type NativeChatTokenUsage } from '../types'
 
 const DEFAULT_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -426,17 +426,16 @@ export async function startDeepSeekLoopbackGateway(
       const bodyRead = await readBoundedRequestBody(req, maxRequestBytes)
       if (!bodyRead.ok) {
         if (bodyRead.status === 413) {
-          const limitMessage = '单次发送内容或附件体积超过 16 MB 限制，请减小或减少附件后重试'
           const errSeq = ++requestCounter
           activeRequestSeq = errSeq
           lastUpstreamError = {
             statusCode: 413,
             code: 'ATTACHMENT_LIMIT_EXCEEDED',
-            message: limitMessage,
+            message: conversationTooLargeMessage,
           }
           writeJsonResponse(res, 413, {
             error: {
-              message: limitMessage,
+              message: conversationTooLargeMessage,
               type: 'invalid_request_error',
               code: 'ATTACHMENT_LIMIT_EXCEEDED',
             },

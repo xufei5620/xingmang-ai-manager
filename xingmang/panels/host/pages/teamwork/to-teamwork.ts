@@ -223,5 +223,5 @@ export const teamworkEntryPrefix = 'teamwork:'
 
 export function toTeamworkHistoryEntry({ conversationId, title, status, coordinatorProviderId, updatedAt }: TeamworkListItem): HistoryEntry {
   const { name, logo } = describeMissingProvider(coordinatorProviderId)
-  return { id: `${teamworkEntryPrefix}${conversationId}`, title, provider: { id: coordinatorProviderId, name, logo }, icon: 'workflow', status: historyStatuses[status], updatedAt }
+  return { id: `${teamworkEntryPrefix}${conversationId}`, title, provider: { id: coordinatorProviderId, name, logo }, icon: 'workflow', status: historyStatuses[status], updatedAt, menu: false }
 }

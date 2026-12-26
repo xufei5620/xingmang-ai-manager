@@ -27,6 +27,7 @@ import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
+import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { useFirstRunHome } from './first-run/use-first-run'
@@ -37,6 +38,7 @@ import { useTeamworkList } from './pages/teamwork/teamwork-list'
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
+import { useAutomationCount } from './pages/use-automation-count'
 import { findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
@@ -44,6 +46,7 @@ import { useAvatar } from './settings/local/use-avatar'
 import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
+import { useSidebarApps } from './use-sidebar-apps'
 
 export interface HostAppProps {
   readonly bridge?: XingmangUiBridgeApi | null
@@ -129,7 +132,11 @@ export function HostApp(props: HostAppProps) {
     setSigningInTo(null)
   }
 
-  const pages = readyHostPages(props.pages ?? Object.values<HostPage>(shippedPages), readyDomains)
+  const readyPages = readyHostPages(props.pages ?? Object.values<HostPage>(shippedPages), readyDomains)
+  // 一个应用都没开放时，应用中心点进去是空的，先不给入口。
+  const pages = readyPages.some(({ id }) => sidebarApps.some((app) => app.id === id))
+    ? readyPages
+    : readyPages.filter(({ id }) => id !== 'apps')
   const settingsPages = readySettingsPages(props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings), readyDomains)
   const canSwitchAccount = hostState.capabilities?.supportsSavedAccountSwitch ?? false
   const openFeatures = resolveOpenFeatures(pages, settingsPages, canSwitchAccount)
@@ -137,10 +144,17 @@ export function HostApp(props: HostAppProps) {
     () => activeBridge?.domains.forSession(hostState.sessionRevision),
     [activeBridge, hostState.sessionRevision],
   )
+  const appCenterReady = readyDomains.includes('appCenter')
+  const pinnedApps = useSidebarApps({
+    appCenter: appCenterReady && hostState.authenticated ? domains?.appCenter : undefined,
+    owner,
+    activeId: place.trail.current,
+  })
   const teamwork = openFeatures.has('teamwork') ? domains?.teamwork : undefined
   const teamworks = useTeamworkList(teamwork)
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
+  const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
 
   useEffect(() => {
@@ -225,7 +239,7 @@ export function HostApp(props: HostAppProps) {
 
   function openSection(section: SettingsSectionId, intent: SettingsIntent | null = null): void {
     if (!findSettingsPage(settingsPages, section)) return notify(pendingFeatureText)
-    if (!hostState.authenticated) return notify('请先登录')
+    if (!hostState.authenticated) return notify(hostState.phase === 'restoring' ? '正在恢复登录，请稍后再试' : '请先登录')
     settingsKey.current += 1
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
@@ -356,6 +370,11 @@ export function HostApp(props: HostAppProps) {
         back,
         showToast,
         navigate: (id) => openPage(id, 'page'),
+        fillComposer: (offered) => {
+          chat?.setHomeText(addToDraft(chat.getState().homeText, offered))
+          openPage('home', 'sidebar')
+        },
+        openConversation,
       })
     }
     if (!chat) return null
@@ -411,7 +430,7 @@ export function HostApp(props: HostAppProps) {
   }
 
   /** 先后照统一的那一份；页面自己写了名字和图标的用它的。 */
-  function describeEntry<TEntry extends SidebarEntry>(entry: TEntry): TEntry {
+  function describeEntry<TEntry extends Pick<SidebarEntry, 'label' | 'icon'> & { readonly id: string }>(entry: TEntry): TEntry {
     return { ...entry, ...pages.find(({ id }) => id === entry.id)?.entry }
   }
 
@@ -424,15 +443,16 @@ export function HostApp(props: HostAppProps) {
   return (
     <AppShell
       {...shell}
-      overHero={atHome}
+      overHero={atHome || activePage?.overHero}
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
       onBack={trail.current === 'conversation' || trail.current === 'teamwork' ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
-        apps: sidebarApps.map(describeEntry),
+        apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),
         openFeatures,
+        counts: { automations: automationCount },
         account,
         activeId: trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
@@ -481,6 +501,7 @@ export function HostApp(props: HostAppProps) {
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
+                runningTaskCount={countRunningConversations(chatState)}
                 onBack={() => setPanel('account')}
                 onSwitched={(name) => {
                   setPanel(null)
@@ -545,7 +566,7 @@ export function HostApp(props: HostAppProps) {
             <AnnouncementPopup
               key={`announcement:${owner ?? 'signed-out'}`}
               announcements={domains.announcements}
-              canRecharge={pages.some(({ id }) => id === 'recharge')}
+              canRecharge={isReady('recharge') || findSettingsPage(settingsPages, 'recharge') !== undefined}
               onRecharge={() => openPage('recharge', 'page')}
             />
           )}

@@ -144,6 +144,8 @@ export interface GroupChatView {
   readonly attachments: readonly GroupChatAttachmentView[]
   readonly folder: GroupChatFolderView
   readonly omitted: readonly GroupChatOmission[]
+  /** 客户点过「仍要提供」：可能含密钥的文件也给了 AI，不能再说没带。 */
+  readonly secretFilesIncluded: boolean
   /** answers：几家都只回了话，按普通群聊排；versions：有成品，并排摆出来挑。 */
   readonly presentation: 'versions' | 'answers'
   readonly members: readonly GroupChatMemberView[]

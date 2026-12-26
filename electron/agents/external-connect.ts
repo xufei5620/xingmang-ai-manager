@@ -36,6 +36,11 @@ export function connectsAutomatically(status: ExternalClientStatus): boolean {
     && (status.configurationSource === 'missing' || (workBuddy && status.configurationSource === 'other'))
 }
 
+function belongsToAccount(config: Providers[ActiveProviderId]): boolean {
+  return config.hasApiKey && config.matchesRelay
+    && (config.configurationOwnership === 'account' || config.configurationAccountMatched === true)
+}
+
 export function pickExternalCredential(
   tool: ActiveExternalToolId,
   providers: Providers,
@@ -43,8 +48,9 @@ export function pickExternalCredential(
   claudeKey: { readonly name: string; readonly group: string } | null,
 ): { credential: ExternalConnectCredential; model: string } | null {
   const preferred: ActiveProviderId = tool === 'claudeDesktop' ? 'claude' : 'codex'
+  // 站点对得上还不够：换过账号以后工具里可能还是上一个账号的密钥，借过来就花了别人的余额。
   const usable = ([preferred, 'codex', 'claude', 'grok'] as const)
-    .filter((id, index, all) => all.indexOf(id) === index && providers[id].hasApiKey && providers[id].matchesRelay)
+    .filter((id, index, all) => all.indexOf(id) === index && belongsToAccount(providers[id]))
   function configured(provider: ActiveProviderId): { credential: ExternalConnectCredential; model: string } {
     const model = providers[provider].model
     return { credential: { kind: 'configured', provider }, model: tool === 'claudeDesktop' && !/claude/i.test(model) ? '' : model }

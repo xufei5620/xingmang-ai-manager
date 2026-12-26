@@ -73,9 +73,10 @@ describe('settings pages', () => {
   const pages = Object.values<HostSettingsPage>(shippedSettings)
 
   it('offers a page only when every domain it needs is connected', () => {
-    expect(readySettingsPages(pages, []).map(({ section }) => section)).toEqual([])
-    expect(readySettingsPages(pages, ['settings']).map(({ section }) => section).sort()).toEqual(['appearance', 'conversation', 'general', 'network', 'shortcuts'])
+    // 订单只用最早那份账单接口，不等别的领域，一直都在。
+    expect(readySettingsPages(pages, []).map(({ section }) => section)).toEqual(['orders'])
+    expect(readySettingsPages(pages, ['settings']).map(({ section }) => section).sort()).toEqual(['appearance', 'conversation', 'general', 'network', 'orders', 'shortcuts'])
     expect(readySettingsPages(pages, ['updates', 'settings']).map(({ section }) => section)).toContain('updates')
-    expect(readySettingsPages(pages, ['avatars']).map(({ section }) => section)).toEqual(['profile'])
+    expect(readySettingsPages(pages, ['avatars']).map(({ section }) => section)).toEqual(['profile', 'orders'])
   })
 })

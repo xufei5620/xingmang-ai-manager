@@ -197,6 +197,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   function overviewOf(session: BotSession, lease: UiAccountLease): CompanionOverview {
     const live = session.list()
     const companions = live.map((entry) => buildSummary(entry.bot, entry.activity, contextOf(entry)))
+    const draft = session.drafts().at(-1)
     const kinds = new Set(live.map(({ bot }) => bot.kind))
     return {
       sessionRevision: lease.sessionRevision, companions,
@@ -204,6 +205,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       recentRuns: listRecentRuns(live.map(({ bot }) => bot)),
       suggestedKinds: ['mail', ...(['news', 'tidy'] as const).filter((kind) => !kinds.has(kind))],
       runsWithoutOpening: options.startsWithComputer(),
+      draft: draft ? draftOf(draft) : null,
     }
   }
 

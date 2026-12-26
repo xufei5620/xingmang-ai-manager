@@ -35,8 +35,10 @@ export interface NativeChatPromptOptions {
   readonly onChange?: () => void
   /** Called once for every question that was on screen, with the answer that the tool has been given, if any. */
   readonly onQuestion?: (request: ChatQuestionPromptRequest, answer: QuestionAnswer | null, state?: 'expired') => void
-  /** The turn was not sent from the home page: there is no card for a plan, and deleting files can only be refused. */
+  /** Nobody sits at this computer to look at what goes, so deleting files can only be refused. */
   readonly unattended?: boolean
+  /** Only the home page has a card for a plan. */
+  readonly plans?: boolean
   /** Called before the request opens. For callers inside the main process only. */
   readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null) => void
 }
@@ -216,7 +218,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     seen.add(nativeId)
     const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
     const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
-    const plan = event.type === 'approval-requested' && !options.unattended ? readPlan(event) : null
+    const plan = event.type === 'approval-requested' && options.plans !== false ? readPlan(event) : null
     if (event.type === 'approval-requested' && plan) {
       queue.push({
         ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], canDeny: true,

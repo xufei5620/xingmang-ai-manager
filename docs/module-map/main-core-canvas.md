@@ -28,6 +28,9 @@
 - `ui-bridge/core/` — `xingmang/core` 契约的原样副本，由 `scripts/sync-ui-contracts.cjs` 抄，不要手改（`core.test.ts` 逐份核对）
 - `ui-bridge/domains/` — 1.0 其余领域：`define.ts`（`defineUiDomain`，漏方法、漏日志策略、漏入参核对都是编译错）、`registry.ts`（总表，每个领域一行，列入 CODEOWNERS）、`register.ts`（登记方法和事件，每次请求核对界面显示的是不是当前这次登录）、`types.ts`（从总表推出界面拿到的类型）。加领域照 `docs/1.0/17-add-a-domain.md`
 - `bootstrap/ui-domains/` — 各领域在主进程这一半：`types.ts`（公用环境 `UiDomainEnvironment` 和运行时要实现的几个口子）、`registry.ts`（接通了的才登记）、`host.ts`（建服务、换账号前最多等 10 秒、断网恢复、窗口释放、退出前还有几件在跑、收尾；一个领域出错不影响别的）
+- `bootstrap/ui-support-host.ts` — 帮助、检测、日志、诊断包要用的本机能力（跑检测、读日志、截图、剪贴板、确认框）合成一份，交给 `ui-domains` 的 `support`
+- `app-center/` — 1.0 应用中心：`choice-store.ts`（左侧栏放哪几个，每个账号一个文件）、`service.ts`（各应用在做的和等客户点头的一次取全、哪一页开着、弹窗时画布让位）
+- `diagnostic-bundle/` — 1.0 诊断包和给客户看的检测、日志文字：`bundle.ts`（只收列好的几项）、`redactor.ts`（去密钥、用户名、路径，写出前再整份查）、`zip.ts`、`check-presentation.ts`、`log-view.ts`
 - `bots/` — 1.0 的 Bot：`bots-service.ts`（对界面的接口）、`bot-session.ts`（一个账号的一套：排队、定时、停止、断电恢复）、`bot-store.ts`（加密存盘）、`tidy-*.ts`（文件整理和还原）、`custom-*.ts`（自己建）、`news-engine.ts` 和 `web-reader.ts`（只读客户加的网站）。这个文件夹里不许启动别的程序，用例盯着
 - `bootstrap/ui-domains/unattended.ts` — 没人看着的几个领域共用的模型入口和 60 秒计数器；`print-page-window.ts` 是打印用的隔离窗口，`start-at-login.ts` 只读“开机自动启动”开没开
 
@@ -150,6 +153,12 @@
 
 ### 漫剧（画布里的剧本分镜）
 - `drama-model.ts` / `drama-parse-prompt.ts` / `drama-parse.ts` — 漫剧节点的数据模型与上限、给模型的"把剧本解析成角色/场景/道具/镜头表"系统提示、对模型输出的容错解析与校验（剥控制字符、截断、去重）。三者与 `canvas-v2/src/library/` 下同名文件逐字相同，主进程不 import 画布源码所以各留一份；`scripts/verify-drama-parse-parity.test.cjs` 钉住两边逐字一致（画布那份 `drama-parse-prompt.ts` 没有 import，只为两边一致而留）
+
+### 我的作品（1.0，AI 做的网页和生成的图片、视频）
+- `work-view.ts` — 打开一个作品的那一层（`WebContentsView`）：当成不可信的代码，没有 preload，断网、不能跳走、不能开新窗口，下载、权限、后台脚本全部拒绝；同一个作品再开时锁不拆，只换里面放着的是哪个
+- `work-storage.ts` — 在网页作品里填的内容留在这台电脑上：一个账号的一个作品一个本地分区，名字由主进程按站点、用户、作品算摘要；每份最多 200 MB（自己量文件夹）；删作品时清空并删文件夹
+- `work-package.ts` — 把客户选的网页文件或文件夹抄一份：文件数、大小、类型核对，拒绝链接，整份存成一个文件
+- `bootstrap/ui-domains/works.ts` / `works-store.ts` — 上面几样接到新界面（`works` 领域）：名单按账号分开，删掉没清干净的记在 `clearing` 里，下次启动接着清
 
 ### AI 服务（聊天、生图、生视频，与 CLI 共用同一账号额度）
 - `ai-chat-protocol.ts` — AI 请求的协议层：端点（`/v1/chat/completions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos`）、各种上限、型号能力表 `resolveAiModelCapability` 与请求体构造；聊天、生图、生视频、画布指纹和执行器都依赖它

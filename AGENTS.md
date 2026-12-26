@@ -121,7 +121,7 @@ Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ig
 `toNativeConfigSummary` 解构剥离 `apiKey`；明文仅走 `config:reveal-api-key`。**账号凭据同理**：`accessToken` / refresh cookie 在 IPC 契约里 0 处返回给渲染层（渲染层只拿登录态快照），加密落盘走 `account-session-store.ts`。
 *违反后果*：用户一次"导出反馈"就把付费 Key 发到客服群。
 
-*已登记的例外*：明文跨 IPC 只走这几条专用通道，全都在 `ipc-channel-policy.ts` 里标了成功不记日志（同 I13）：`config:reveal-api-key`；`account:reveal-key`（复制账号密钥时取一次明文）；`account:reset-password` 的返回值（服务端生成的新密码）与 `account:copy-reset-password` 的入参；`config:check-deepseek-key` 的入参（Codex「DeepSeek 开放平台」来源验证客户自带的 DeepSeek 密钥，主进程只拿它去问 DeepSeek 的 `/models`，见 `docs/CODEX-ACCOUNT-CONFIG.md`）；「记住密码」的 `account:get-remembered-login` / `account:set-remembered-login`——这一对是**有意的产品取舍**（勾了就要看见填好的登录框，渲染层没别的途径拿到它），落盘由 `account-credential-store.ts` 以 `safeStorage` 加密。**只能是专用通道**，明文永不许搭普通查询（登录态快照、账号资料、诊断导出）的便车；新增一条要在这里登记。
+*已登记的例外*：明文跨 IPC 只走这几条专用通道，全都在 `ipc-channel-policy.ts` 里标了成功不记日志（同 I13）：`config:reveal-api-key`；`account:reveal-key`（复制账号密钥时取一次明文）；`account:reset-password` 的返回值（服务端生成的新密码）与 `account:copy-reset-password` 的入参；`config:check-deepseek-key` 的入参（Codex「DeepSeek 开放平台」来源验证客户自带的 DeepSeek 密钥，主进程只拿它去问 DeepSeek 的 `/models`，见 `docs/CODEX-ACCOUNT-CONFIG.md`）；1.0 界面智能体页的 `saveOwnKey`（标在 `ui-bridge/domains/agents.ts` 的 `log: 'secret'`，不在上面那张表里；客户自己的 API Key，Alex 2026-12-27 同意；只进不出，填完只能换、不能再看，返回内容、事件和日志里都没有）；「记住密码」的 `account:get-remembered-login` / `account:set-remembered-login`——这一对是**有意的产品取舍**（勾了就要看见填好的登录框，渲染层没别的途径拿到它），落盘由 `account-credential-store.ts` 以 `safeStorage` 加密。**只能是专用通道**，明文永不许搭普通查询（登录态快照、账号资料、诊断导出）的便车；新增一条要在这里登记。
 
 **I4. 所有 `ipcMain.handle` 必须经 `registerTrustedHandler`。**
 主窗口业务通道（`ipc.ts`）与 1.0 新界面隔离桥（`ui-bridge/register.ts`）共用 `ipc/trusted-handler.ts`（`createTrustedIpcRegistrar` / `registerTrustedHandler`），统一做 sender URL 校验、账号隔离、结构化日志与 dispose 注册。**两处例外，都只服务一个窗口、且校验比它更窄**：`canvas-host:*` 由 `canvas-window.ts` 的 `registerCanvasHandler` 注册（`assertTrustedCanvasSender` 只放行画布窗口自身的 sender，主窗口调会被拒）；`xingmang-platform:*` 由 `platform/ipc.ts` 的 `registerPlatformHandlers` 注册（`assertPlatformOwner` 只放行主窗口主框架）。两者都要自己补齐日志这一半：platform 侧走 `registerPlatformHandlers` 的 `log` 回调，由 `platform/runtime-log-bridge.ts` 接到 `runtimeLog`（handler 比 `RuntimeLogStore` 先注册，中间这段缓冲后补发）。新通道不许效仿，除非同样只服务一个隔离窗口。
@@ -175,6 +175,8 @@ renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守
 支付窗口（`payment-window.ts`）是另一个加载外部网页的窗口，付款页来自支付商、不归我们控制。它守的是更严的一条：**不挂 preload**（页面拿不到任何宿主桥）、`sandbox` 加每次随机的 `partition`、权限请求与下载一律拒绝、导航和新窗口只放行白名单 origin（唯一的例外：付款从支付宝官方网关起步时，另放行 `alipay.com` 的 HTTPS 子域，规则在 `resolvePaymentHostSuffixes`）。给它加 preload 或放宽导航前，先回答同一个问题：付款页被换掉以后，这个能力能干什么？
 
 开票窗口（`invoice-portal-window.ts`，「我的订单」的「开发票」）显示开票中心，那是 xingmang-console 仓库的客户门户，不归本仓。它同样不挂 preload、`sandbox`、权限请求一律拒绝、导航只放行开票中心那一个 origin、新窗口一律拒绝。跟支付窗口不同的两处是有意的：分区按账号持久（开票中心的登录要记着），换人、退出时关窗并清掉上一个人的分区；下载只收开票中心页面自己的 `blob:` 发票文件，先落临时文件、按开头字节认过类型，再经保存框原子写（I8），Chromium 不直接写客户选的位置。开哪个账号的开票中心只由主进程按当前登录定，渲染层那条通道不带参数。
+
+「我的作品」（`work-view.ts`，yoyo 2026-12-27 同意）是另一处运行不可信网页的地方：作品由 AI 写成，或由客户导入。它不挂 preload、开 `sandbox`、不联网，只读得到这个作品自己的文件；跳到作品以外、开新窗口、下载、权限请求、后台脚本一律拒绝。跟支付窗口不同的一处是有意的：客户在作品里填的内容要留住，所以按「站点＋用户＋作品」各用一个持久分区（`work-storage.ts`），分区名只由主进程算，不收界面给的，删作品时一起删。放宽任何一条前先回答：这个网页存心使坏时，这个能力能干什么？
 
 ---
 

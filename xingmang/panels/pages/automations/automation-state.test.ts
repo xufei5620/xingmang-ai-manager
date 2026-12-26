@@ -1,0 +1,183 @@
+import { describe, expect, it } from 'vitest'
+import type { AutomationRunStatus, AutomationRunView } from '../../../core/automation-contract'
+import { sampleNow, sampleOverview, skippedOverview } from '../../fixtures/automations'
+import {
+  changeFrequency,
+  createBlankDraft,
+  describeMoment,
+  describeRun,
+  describeRunNote,
+  describeSchedule,
+  describeStop,
+  describeWaiting,
+  draftFromTask,
+  draftFromTemplate,
+  findDraftProblem,
+  keepUnfinished,
+  resolveAiLogo,
+  resolveTaskLook,
+  runActions,
+  shiftDay,
+  shiftTime,
+  visibleTemplates,
+} from './automation-state'
+import { automationTemplates } from './templates'
+
+const base = sampleOverview.runs.find(({ status }) => status === 'completed') as AutomationRunView
+
+function run(status: AutomationRunStatus, change: Partial<AutomationRunView> = {}): AutomationRunView {
+  return { ...base, status, ...change }
+}
+
+describe('automation schedule wording', () => {
+  it('writes every frequency the way customers read it', () => {
+    expect(describeSchedule({ frequency: 'daily', time: '08:30' })).toBe('每天 8:30')
+    expect(describeSchedule({ frequency: 'workdays', time: '00:00' })).toBe('工作日 0:00')
+    expect(describeSchedule({ frequency: 'weekly', weekday: 7, time: '21:00' })).toBe('每周日 21:00')
+    expect(describeSchedule({ frequency: 'monthly', day: 31, time: '20:00' })).toBe('每月 31 日 20:00')
+  })
+
+  it('keeps the time when the frequency changes and the weekday when it does not', () => {
+    expect(changeFrequency({ frequency: 'daily', time: '08:30' }, 'weekly')).toEqual({ frequency: 'weekly', weekday: 1, time: '08:30' })
+    expect(changeFrequency({ frequency: 'weekly', weekday: 5, time: '08:30' }, 'weekly')).toEqual({ frequency: 'weekly', weekday: 5, time: '08:30' })
+    expect(changeFrequency({ frequency: 'weekly', weekday: 5, time: '08:30' }, 'daily')).toEqual({ frequency: 'daily', time: '08:30' })
+  })
+
+  it('steps time across midnight and days across the month', () => {
+    expect(shiftTime('23:45', 30)).toBe('00:15')
+    expect(shiftTime('00:00', -30)).toBe('23:30')
+    expect(shiftDay(31, 1)).toBe(1)
+    expect(shiftDay(1, -1)).toBe(31)
+  })
+
+  it('names today and yesterday, then only the date', () => {
+    expect(describeMoment(new Date(2026, 11, 23, 9, 5).toISOString(), sampleNow)).toBe('今天 9:05')
+    expect(describeMoment(new Date(2026, 11, 22, 23, 59).toISOString(), sampleNow)).toBe('昨天 23:59')
+    expect(describeMoment(new Date(2026, 11, 18, 9, 0).toISOString(), sampleNow)).toBe('12 月 18 日')
+    expect(describeMoment(new Date(2025, 11, 31, 9, 0).toISOString(), new Date(2026, 0, 2))).toBe('2025 年 12 月 31 日')
+    expect(describeMoment('not a date', sampleNow)).toBe('')
+  })
+})
+
+describe('automation run actions', () => {
+  it('never offers to allow a request from the list, only to decline it or look at it', () => {
+    expect(runActions(run('awaiting-confirmation', { pendingRequestId: 'r' }))).toEqual(['decline', 'review'])
+    expect(runActions(run('awaiting-confirmation', { pendingRequestId: null }))).toEqual(['review'])
+  })
+
+  it('names the file that waits, and puts first that it can only be declined', () => {
+    const waiting = (change: Partial<AutomationRunView>) => describeRun(run('awaiting-confirmation', { pendingRequestId: 'r', ...change }))
+    expect(waiting({}).detail).toBeUndefined()
+    expect(waiting({ pendingChange: { action: 'modify', fileName: '日报.txt', fileCount: 1 } })).toMatchObject({ label: '待确认', detail: '待确认：修改 日报.txt' })
+    expect(waiting({ pendingChange: { action: 'several', fileName: '日报.txt', fileCount: 3 } }).detail).toBe('待确认：改动 日报.txt 等 3 个文件')
+    expect(waiting({ pendingChange: { action: 'delete', fileName: '旧的.txt', fileCount: 1 }, declineOnly: true }).detail).toBe('只能拒绝：删除 旧的.txt')
+    expect(waiting({ pendingChange: { action: 'move', fileName: '旧的.txt', fileCount: 2 }, declineOnly: true }).detail).toBe('只能拒绝：移动 旧的.txt 等 2 个文件')
+    expect(waiting({ declineOnly: true }).detail).toBe('只能拒绝')
+  })
+
+  it('says on Windows when the chosen AI stops to ask, and nothing on other systems', () => {
+    expect(describeWaiting('windows', 'codex')).toContain('读取文件、运行命令')
+    expect(describeWaiting('windows', 'claude')).toContain('修改文件、运行命令')
+    expect(describeWaiting('windows', '')).toBeNull()
+    expect(describeWaiting('macos', 'codex')).toBeNull()
+    expect(describeWaiting(undefined, 'codex')).toBeNull()
+  })
+
+  it('never offers to run again when the result is unknown', () => {
+    expect(runActions(run('unconfirmed'))).toEqual(['view'])
+  })
+
+  it('offers what the main process says about continuing or retrying, and nothing else', () => {
+    expect(runActions(run('failed', { resume: 'continue' }))).toEqual(['continue'])
+    expect(runActions(run('failed', { resume: 'retry' }))).toEqual(['retry'])
+    expect(runActions(run('failed', { resume: null }))).toEqual(['view'])
+    expect(runActions(run('stopped', { resume: null, conversationId: null }))).toEqual([])
+  })
+
+  it('does not show queued and skipped runs as if they had run', () => {
+    expect(describeRun(run('queued')).label).toBe('等待执行')
+    expect(runActions(run('queued', { conversationId: null }))).toEqual(['stop'])
+    expect(describeRun(run('skipped', { skipReason: 'still-running' })).label).toBe('未运行，上次仍在进行')
+    expect(runActions(run('skipped'))).toEqual([])
+  })
+
+  it('says what the previous run was waiting for only while it is still known', () => {
+    const skipped = skippedOverview.runs.find(({ status }) => status === 'skipped') as AutomationRunView
+    expect(describeRun(skipped, run('awaiting-answer')).label).toBe('未运行，上次待回答')
+    expect(describeRun(skipped).label).toBe('未运行，上次待处理')
+  })
+
+  it('tells the customer which folder was used and that every extra send is counted', () => {
+    expect(describeRunNote(run('completed'))).toBe('')
+    expect(describeRunNote(run('completed', { folderName: '店铺资料', requestCount: 2 }))).toBe('店铺资料，已发送 2 次')
+  })
+})
+
+describe('stopping a run', () => {
+  it('says stopped only when the main process has confirmed it', () => {
+    expect(describeStop(run('stopped'))).toBe('已停止')
+    expect(describeStop(run('unconfirmed'))).toBe('结果未确认，请查看对话')
+    expect(describeStop(run('completed', { summary: '共 41 单' }))).toBe('已完成')
+  })
+})
+
+describe('the new task that was left unfinished', () => {
+  const blank = createBlankDraft(sampleOverview)
+  const template = draftFromTemplate(automationTemplates[0]!, sampleOverview)
+  const kept = { ...blank, content: '每天整理订单' }
+
+  it('is not touched by a recommended task that was only looked at', () => {
+    expect(keepUnfinished(kept, { draft: template, opened: template, restored: false })).toBe(kept)
+    expect(keepUnfinished(kept, { draft: { ...template, folderId: 'folder' }, opened: template, restored: false })).toBe(kept)
+    expect(keepUnfinished(kept, { draft: { ...template, title: '', content: ' ' }, opened: template, restored: false })).toBe(kept)
+  })
+
+  it('is replaced by a recommended task that was changed, also when only the time was', () => {
+    const changed = { ...template, schedule: { frequency: 'daily', time: '06:30' } } as const
+    expect(keepUnfinished(kept, { draft: { ...changed, folderId: 'folder' }, opened: template, restored: false })).toEqual(changed)
+  })
+
+  it('goes on with what was typed, keeps it when nothing was added, and is gone once it is emptied', () => {
+    expect(keepUnfinished(null, { draft: kept, opened: blank, restored: false })).toEqual(kept)
+    expect(keepUnfinished(null, { draft: blank, opened: blank, restored: false })).toBeNull()
+    expect(keepUnfinished(kept, { draft: kept, opened: kept, restored: true })).toEqual(kept)
+    expect(keepUnfinished(kept, { draft: blank, opened: kept, restored: true })).toBeNull()
+  })
+})
+
+describe('automation drafts', () => {
+  it('starts on the first AI that can be used and leaves it empty when none can', () => {
+    const [first, ...rest] = sampleOverview.aiOptions
+    expect(createBlankDraft(sampleOverview).providerId).toBe('deepseek')
+    expect(createBlankDraft({ aiOptions: first ? [{ ...first, available: false }, ...rest] : [] }).providerId).toBe('codex')
+    expect(createBlankDraft({ aiOptions: [] }).providerId).toBe('')
+  })
+
+  it('names what is missing instead of swapping in another AI', () => {
+    const draft = { ...createBlankDraft(sampleOverview), content: '整理订单' }
+    expect(findDraftProblem(draft, sampleOverview.aiOptions)).toBeNull()
+    expect(findDraftProblem({ ...draft, content: '  ' }, sampleOverview.aiOptions)).toMatchObject({ field: 'content' })
+    expect(findDraftProblem({ ...draft, providerId: 'gone' }, sampleOverview.aiOptions)).toEqual({ field: 'ai', text: '请选择 AI' })
+    expect(findDraftProblem({ ...draft, providerId: 'grok' }, sampleOverview.aiOptions)).toEqual({ field: 'ai', text: '未安装' })
+  })
+
+  it('carries a task into its draft unchanged', () => {
+    const [task] = sampleOverview.tasks
+    expect(task && draftFromTask(task)).toMatchObject({ title: '昨日订单检查', folderId: null, schedule: { frequency: 'workdays', time: '08:30' } })
+  })
+
+  it('has a look for tasks without a picture and no logo for an unknown AI', () => {
+    expect(resolveTaskLook({ title: '每日销售报表', content: '订单' }).icon).toBe('chart-column')
+    expect(resolveTaskLook({ title: '早安', content: '说一句早安' }).icon).toBe('calendar-clock')
+    expect(resolveAiLogo('constructor')).toBeNull()
+    expect(resolveAiLogo('dsh')).toBe('deepseek')
+  })
+})
+
+describe('recommended tasks', () => {
+  it('hides the ones that need something that is not available yet', () => {
+    const shown = visibleTemplates(automationTemplates, new Set()).map(({ id }) => id)
+    expect(shown).toEqual(['week', 'stock', 'word', 'tidy', 'clean', 'night'])
+    expect(visibleTemplates(automationTemplates, new Set(['web', 'image', 'calendar', 'shop', 'payment']))).toHaveLength(18)
+  })
+})

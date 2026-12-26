@@ -11,7 +11,7 @@ import { countBirds } from '../../pages/first-run/install-copy'
 import type { DesktopPlatform } from '../../app/types'
 import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
-import type { ChatSession, ChatSessionState } from './chat-session'
+import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
 
@@ -58,7 +58,7 @@ function readImage(file: File): Promise<string | undefined> {
 
 export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
-  const { catalog, providers, providerId, choices, notices, homeText, creating, folders, folderId } = state
+  const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
   const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
@@ -77,6 +77,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
     setStartingTeamwork(false)
     if (id !== undefined) onOpenTeamwork(id)
   }
+
+  const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
 
   async function send() {
     if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
@@ -105,12 +107,16 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         teamworkEnabled,
         onTeamworkChange: setTeamworkEnabled,
         text: homeText,
+        attachments: homeAttachments.map(toComposerAttachment),
+        // 装好之前先收着的那一条、开分工的那一条都带不了附件。
+        ...(attachmentBlock === undefined && state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste') } : {}),
+        onRemoveAttachment: (attachmentId) => chat.removeAttachment(null, attachmentId),
         providers,
         providerId,
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog],
+        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined),
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (

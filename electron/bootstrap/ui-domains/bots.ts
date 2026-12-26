@@ -9,6 +9,7 @@ import { realmForExplicitSite } from '../../realm-account'
 import { inspectStartAtLogin } from '../../start-at-login'
 import { createExternalShellLauncher } from '../../system-shell'
 import { inspectCurrentWindowsProcessAdministrator } from '../../windows-elevation'
+import { createHiddenFilesReader } from '../../windows-hidden-files'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveAccountSiteId, resolveUnattendedParts } from './unattended'
 
@@ -41,6 +42,17 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
     return elevated ? brokeredShell : directShell
   }
 
+  const readHiddenFiles = createHiddenFilesReader()
+  async function listHiddenFiles(folder: string): Promise<ReadonlySet<string>> {
+    try {
+      return await readHiddenFiles(folder)
+    } catch (error) {
+      // 系统给的原因里带着客户的文件夹，不写进日志。
+      runtimeLog.log('warn', 'main', 'bots.hidden-files.failed', '没有读到隐藏文件清单，这次照列')
+      throw error
+    }
+  }
+
   const service = createBotsService({
     ...resolveUnattendedParts(environment),
     store: createBotStore({ userDataPath: environment.userDataDirectory, storage: safeStorage }),
@@ -53,7 +65,7 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
       accountListeners.add(listener)
       return () => { accountListeners.delete(listener) }
     },
-    folders: { platform, home: os.homedir(), get ownFolders() { return readOwnFolders(environment) } },
+    folders: { platform, home: os.homedir(), get ownFolders() { return readOwnFolders(environment) }, ...(platform === 'win32' && { listHiddenFiles }) },
     places: { downloads: app.getPath('downloads'), desktop: app.getPath('desktop') },
     documents: app.getPath('documents'),
     isElevated: () => elevated,

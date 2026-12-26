@@ -247,6 +247,9 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       case 'text-delta':
         append(event.channel === 'reasoning' ? 'reasoning' : 'assistant', event.delta)
         return
+      case 'message-ended':
+        closeSegments()
+        return
       case 'action-started':
       case 'action-completed': {
         progress = true

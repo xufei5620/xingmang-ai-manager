@@ -9,7 +9,7 @@ import { createStorageRuntime } from './storage'
 import type { UiDomainEnvironment } from './types'
 
 const electron = vi.hoisted(() => ({ showOpenDialog: vi.fn(), openPath: vi.fn() }))
-vi.mock('electron', () => ({ dialog: { showOpenDialog: electron.showOpenDialog }, shell: { openPath: electron.openPath } }))
+vi.mock('electron', () => ({ dialog: { showOpenDialog: electron.showOpenDialog } }))
 
 const report = { mediaRoot: 'ready', waiting: 1, needsReview: 0 }
 
@@ -28,7 +28,7 @@ function fixture(options: { takeOver?: () => Promise<unknown>; ready?: Promise<v
   }
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const runtime = createStorageRuntime({
-    platform: 'linux', runtimeLog,
+    platform: 'linux', runtimeLog, externalShell: { openPath: electron.openPath },
     accountSessionReady: options.ready ?? Promise.resolve(),
     mainWindow: () => null,
     currentBusiness: () => business,
@@ -108,7 +108,7 @@ describe('storage domain', () => {
     electron.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [directory] })
     const picked = await f.runtime.service.browseForPlace()
     expect(JSON.stringify(picked)).not.toContain(directory)
-    electron.openPath.mockResolvedValueOnce('Failed to open path')
+    electron.openPath.mockRejectedValueOnce(new Error('Failed to open path'))
     expect(await f.runtime.service.openFolder()).toMatchObject({ ok: false, error: { customerMessage: '素材文件夹没有打开，请稍后重试。' } })
     f.runtime.dispose?.()
     fs.rmSync(directory, { recursive: true, force: true })

@@ -3,6 +3,7 @@
 // 还没接通的先不要加：没加就不建服务，界面上也没有入口。完整步骤见 docs/1.0/17-add-a-domain.md。
 
 // 自动任务（automations）
+export { createAutomationsRuntime as automations } from './automations'
 
 // 邮件（mail）
 
@@ -20,8 +21,10 @@ export { createBotsRuntime as bots } from './bots'
 export { createAgentsRuntime as agents } from './agents'
 
 // 应用中心（appCenter）
+export { createAppCenterRuntime as appCenter } from './app-center'
 
 // 第一次打开（firstRun）
+export { createRegisteredFirstRunRuntime as firstRun } from './first-run'
 
 // 任务撤回（taskRollback）
 export { createTaskRollbackRuntime as taskRollback } from './teamwork'
@@ -30,16 +33,22 @@ export { createTaskRollbackRuntime as taskRollback } from './teamwork'
 export { createAnnouncementsRuntime as announcements } from './announcements'
 
 // 用量（usage）
+export { createUsageRuntime as usage } from './usage'
 
 // 充值付款（payments）
+export { createPaymentsRuntime as payments } from './payments'
 
 // 发票（invoice）
+export { createInvoiceRuntime as invoice } from './invoice'
 
 // 邀请（invites）
+export { createInvitesRuntime as invites } from './invites'
 
 // 灵感和作品（inspiration）
+export { createWorksRuntime as works } from './works'
 
 // 插件和技能（skills）
+export { createSkillsRuntime as skills } from './skills'
 
 // 画布（canvas）
 
@@ -67,7 +76,7 @@ export { createDeviceDataRuntime as deviceData } from './device-data'
 export { createUpdatesRuntime as updates } from './updates'
 
 // 帮助和诊断（diagnostics）
+export { createDiagnosticsRuntime as diagnostics } from './diagnostics'
 
 // 这台电脑上的提示（deviceNotices）
 export { createDeviceNoticesRuntime as deviceNotices } from './device-notices'
-

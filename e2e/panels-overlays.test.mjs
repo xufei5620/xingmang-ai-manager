@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { after, before, test } from 'node:test'
+import { after, before } from 'node:test'
 import { openFixturePage } from './fixture-readiness.mjs'
 import { createBrowserFixture } from './harness.mjs'
+// Windows CI deals this file's tests across runners; see e2e/shard-tests.mjs.
+import { test } from './shard-tests.mjs'
 
 // 这里放外壳和弹出层的用例。某一页自己的用例放在 e2e/panels/<页面>.mjs，默认导出一个登记函数，
 // 会自动收进来，跟这里共用一个浏览器：
@@ -34,7 +36,8 @@ function check(name, run) {
       await run(page)
     } finally {
       await page.setViewportSize(viewport)
-      await page.emulateMedia({ reducedMotion: null })
+      // null 是“跟着电脑的设置走”，不是恢复：Windows 的检查机器关着动画，纸飞机那类动画就不出来了。
+      await page.emulateMedia({ reducedMotion: 'no-preference' })
     }
   })
 }
