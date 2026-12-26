@@ -13,8 +13,8 @@ param(
 #     shortcuts customInstall falls back to when the all-users folders refuse
 #     writes, have to open the new copy (build/installer-relocation.nsh);
 #   - a shortcut the customer changed stays exactly as it was;
-#   - the old folder is gone when nothing is left in it, and a file the
-#     customer put there keeps itself and the folders above it.
+#   - the old folder is gone when nothing is left in it; what the customer put
+#     there stays, with the folders above it.
 #
 #   1. released version, shortcuts only in the user's own profile, moved while
 #      the all-users folders still refuse writes: that pair is all there is.
@@ -217,7 +217,11 @@ try {
   [XingmangMoveSmoke.Link]::Create($menuLink, $secondExe, '', $appId)
   [XingmangMoveSmoke.Link]::Create($desktopLink, $secondExe, '--customer', $appId)
   $customized = (Get-FileHash -LiteralPath $desktopLink).Hash
-  $kept = @('customer-notes.txt', 'resources\bundled-skills\xingmang-ai\scripts\mine.txt', 'customer-folder\keep.txt')
+  # Files inside resources or locales are not in this list: those two folders
+  # are the package's own, and every upgrade, moved or in place, replaces their
+  # files wholesale. A folder in there that is not ours still has to survive.
+  $kept = @('customer-notes.txt', 'customer-folder\keep.txt')
+  $null = New-Item -ItemType Directory -Path (Join-Path $secondDir 'resources\customer-empty')
   foreach ($relative in $kept) {
     $path = Join-Path $secondDir $relative
     $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path)
@@ -236,8 +240,8 @@ try {
     Check ([IO.File]::ReadAllText((Join-Path $secondDir $relative)) -eq "the customer's own: $relative") "moving back kept $relative"
   }
   $folders = @(Get-ChildItem -LiteralPath $secondDir -Recurse -Force -Directory | ForEach-Object { $_.FullName.Substring($secondDir.Length + 1) } | Sort-Object)
-  $expected = @('customer-folder', 'resources', 'resources\bundled-skills', 'resources\bundled-skills\xingmang-ai', 'resources\bundled-skills\xingmang-ai\scripts') | Sort-Object
-  Check (($folders -join '|') -eq ($expected -join '|')) "only the folders above them are left (left: $($folders -join ', '))"
+  $expected = @('customer-folder', 'resources', 'resources\customer-empty') | Sort-Object
+  Check (($folders -join '|') -eq ($expected -join '|')) "only the folders that are not ours, and what holds them, are left (left: $($folders -join ', '))"
 
   Write-Output '--- 3. reinstalling in place'
   $menuBefore = (Get-FileHash -LiteralPath $menuLink).Hash
