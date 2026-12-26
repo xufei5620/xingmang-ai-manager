@@ -50,7 +50,9 @@ function ConversationPreview({ data, context }: { data: ConversationScene; conte
 }
 
 export default definePreviewPage<ConversationScene>({
-  id: 'conversation',
+  // 一段对话那一页已经用了 `conversation`，这里换个编号，左边亮的还是“对话偏好”。
+  id: 'settings-conversation',
+  highlightId: 'conversation',
   place: 'settings',
   data: {},
   scenarios: {

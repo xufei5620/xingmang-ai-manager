@@ -24,7 +24,7 @@ import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
 import type { HomeExtras, PreviewContext } from './preview-page'
-import { findPreviewPage, scenarios } from './scenarios'
+import { findPreviewPage, findSettingsPageId, scenarios } from './scenarios'
 
 interface PreviewHost extends WindowActions {
   platform: DesktopPlatform
@@ -280,7 +280,7 @@ export function PreviewApp() {
         onAllWorks={notYet}
       />}
       {overId !== undefined && (settingsSection
-        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={goTo} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
+        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={(section) => goTo(findSettingsPageId(section))} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}
