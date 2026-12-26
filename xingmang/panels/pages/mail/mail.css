@@ -239,6 +239,7 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-rows small.failed { color: var(--danger); }
 .mail-row-icon { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; background: var(--fill); color: var(--ink-2); flex: none; }
 .mail-filter-title { display: block; margin: 26px 0 10px; font-size: 15px; }
+.mail-filter-note { margin: 10px 0 0; font-size: 13px; color: var(--ink-3); }
 .mail-filter-title + .mail-chips .mail-chip[aria-pressed='true'] { background: #d9e0ea; color: var(--ink-2); }
 .xm-app[data-theme='dark'] .mail-filter-title + .mail-chips .mail-chip[aria-pressed='true'] { background: #33425a; }
 .mail-keyword { padding-right: 5px; gap: 3px; }

@@ -186,3 +186,16 @@ describe('reply drafts in progress', () => {
     expect(store.get('lin')).toBe(store.get('mia'))
   })
 })
+
+describe('the list of frequent senders', () => {
+  const note = '名单来自最近来信的发件人，仅在本机读取'
+
+  it('says where the names come from, in settings and before the customer agreed', () => {
+    expect(draw({ screen: 'settings' })).toContain(note)
+    expect(draw({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' })).toContain(note)
+  })
+
+  it('says nothing when there are no names', () => {
+    expect(draw({ screen: 'settings' }, { state: { ...mailState, frequentSenders: [] } })).not.toContain(note)
+  })
+})

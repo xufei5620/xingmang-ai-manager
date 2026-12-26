@@ -69,6 +69,7 @@ export function PrivacyFilters({ settings, senders, showKeywords, onFilteredChan
               <button key={senderId} type="button" className="mail-chip" aria-pressed={blocked} title={`${mailCount} 封`} onClick={() => onSenderBlocked(senderId, !blocked)}>{blocked && <Icon name="eye-off" size={15} />}{name}</button>
             ))}
           </div>
+          <p className="mail-filter-note">名单来自最近来信的发件人，仅在本机读取</p>
         </>
       )}
       {showKeywords && <KeywordFilter saved={settings.blockedKeywords} onChange={onKeywordsChange} />}
