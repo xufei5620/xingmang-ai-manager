@@ -93,7 +93,7 @@ function Answer({ member, onCopy, onResume }: { member: GroupChatMemberView; onC
       {logo && <ProviderBadge name={logo} />}
       <div className="xm-spacer">
         <b>{member.displayName}</b>
-        {isBusy(member)
+        {isBusy(member) && !member.stopUnconfirmed
           ? <span className="group-chat-thinking" role="status">{member.state === 'stopping' ? '正在停止' : member.activity ?? '思考中'}</span>
           : unfinished
             ? <div className="group-chat-answer-row"><span className="group-chat-unfinished">{unfinished.title}{unfinished.detail && `，${unfinished.detail}`}</span><Button small onClick={onResume}>{unfinished.actionLabel}</Button></div>
@@ -168,6 +168,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
         onAdopt={(button) => adopt(member, button)}
         onUseColors={() => { props.onFollowUpDraftChange(groupId, { text: appendColorRequest(props.followUpDraftOf(groupId).text, member.displayName) }); input.current?.focus() }}
         onReselect={() => setReselecting(true)}
+        onKeepAdopted={() => setReselecting(false)}
         onSelectVersion={(number) => props.onSelectVersion(groupId, { providerId: member.providerId, version: number })}
         onOpenFolder={() => props.onOpenFolder(groupId)}
         onOpenFile={(path) => version && props.onOpenVersionFile(groupId, version, path)}

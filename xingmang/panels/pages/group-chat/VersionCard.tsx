@@ -30,6 +30,8 @@ interface VersionCardProps {
   onAdopt(button: HTMLButtonElement): void
   onUseColors(): void
   onReselect(): void
+  /** 点过“重新选择”又想保留项目里那一版：回到原来的排法，什么都不写。 */
+  onKeepAdopted(): void
   onSelectVersion(version: number): void
   onOpenFolder(): void
   onOpenFile(relativePath: string): void
@@ -123,7 +125,7 @@ export function VersionCard(props: VersionCardProps) {
       {body}
       {layout === 'plain' && hasVersion && (adoptable || adopted) && !unfinished && (
         <footer>{adopted
-          ? <Button disabled><Icon name="check" size={16} />已采用</Button>
+          ? <Button title="保留此版本" onClick={props.onKeepAdopted}><Icon name="check" size={16} />已采用</Button>
           : <Button onClick={(event) => props.onAdopt(event.currentTarget)}>{newer ? '采用新版本' : '采用此版本'}</Button>}</footer>
       )}
       {layout === 'aside' && adoptable && !unfinished && <footer><Button variant="quiet" onClick={props.onUseColors}>使用此配色</Button><Button variant="quiet" onClick={(event) => props.onAdopt(event.currentTarget)}>改用此版本</Button></footer>}

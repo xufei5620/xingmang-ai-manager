@@ -26,6 +26,15 @@ function card(html: string, name: string): string {
 }
 
 describe('GroupChatPage', () => {
+  it('says a stop was not confirmed in a plain chat too, and offers to stop again', () => {
+    const { groups: [group], ...rest } = groupChatFixtures.done
+    const members = group.members.map((member, index) => index === 0 ? { ...member, state: 'stopping' as const, stopUnconfirmed: true } : member)
+    const html = draw({ ...rest, groups: [{ ...group, presentation: 'answers', members }] })
+    expect(html).toContain('未确认停止')
+    expect(html).toContain('再次停止')
+    expect(html).not.toContain('正在停止')
+  })
+
   it('says a secret file was left out only when it really was', () => {
     const { groups: [group], inspection, ...rest } = groupChatFixtures.preparing
     const preparing = (secretFilesIncluded: boolean) => draw({ ...rest, groups: [{ ...group, secretFilesIncluded }], inspection: inspection && { ...inspection, secretFiles: ['.env'] } })

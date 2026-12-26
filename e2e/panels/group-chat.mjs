@@ -114,6 +114,15 @@ export default function register({ check, open }) {
     await page.locator('.group-chat-card.featured').waitFor()
   })
 
+  check('choosing again can be called off, back to the adopted version', async (page) => {
+    await openGroupChat('6已采用')
+    await page.getByRole('button', { name: '重新选择', exact: true }).click()
+    await page.locator('.group-chat-card.featured').waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '已采用', exact: true }).click()
+    await page.locator('.group-chat-card.featured').waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+  })
+
   check('deleting a group says how much goes away and which versions were never adopted', async (page) => {
     await openGroupChat('6已采用')
     await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()
