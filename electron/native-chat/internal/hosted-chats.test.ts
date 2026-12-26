@@ -1,0 +1,253 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createFakeNativeChatAdapter, type FakeNativeChatAdapter, type FakeNativeChatAdapterConfig } from '../fake-adapter.test-support'
+import { createChatDomain, type NativeChatService } from '../service'
+import type { ChatDomainEvent } from '../../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
+import { createNativeChatIndexStore } from '../service-index'
+import type { NativeChatRuntimeFactory } from '../service-model'
+import { take } from '../service-scope'
+import { connectHostedChats } from './hosted-chats'
+import type { HostedChatEvent, HostedChatOrigin, HostedChatSendInput } from './types'
+
+const cleanups: (() => Promise<void>)[] = []
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
+
+const account: UiAccountLease = { siteId: 'xm', userId: 314, sessionRevision: 6 }
+
+function fixture(config: FakeNativeChatAdapterConfig = {}, keepRecords?: number) {
+  const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'xm-hosted-unit-')))
+  const project = path.join(root, 'project')
+  mkdirSync(project)
+  writeFileSync(path.join(project, 'old.txt'), 'old')
+  const adapters: FakeNativeChatAdapter[] = []
+  const opened: Parameters<NativeChatRuntimeFactory>[0][] = []
+  const hasForwarded = vi.fn(() => true)
+  let lease: UiAccountLease | null = account
+  const createRuntime: NativeChatRuntimeFactory = input => {
+    const { providerId, conversationId } = input
+    const adapter = createFakeNativeChatAdapter({ ...config, providerId: providerId === 'dsh' ? 'deepseek' : providerId })
+    const open = adapter.openOrResumeSession
+    adapter.openOrResumeSession = async request => {
+      const session = await open({ ...request, nativeSessionId: request.nativeSessionId ?? 'native-' + conversationId })
+      return { ...session, resumed: !!request.nativeSessionId }
+    }
+    if (conversationId) {
+      adapters.push(adapter)
+      opened.push(input)
+    }
+    return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded, getSensitiveValues: () => [] }
+  }
+  const stores = { home: createNativeChatIndexStore(root), hidden: createNativeChatIndexStore(path.join(root, 'hidden')) }
+  function build() {
+    const domain = (store: keyof typeof stores): NativeChatService => createChatDomain({
+      currentLease: () => lease, createRuntime, store: stores[store], chooseFolder: async () => null,
+      listAccountModels: async () => ['fake-model-standard'], keepRecords: store === 'hidden' ? keepRecords : undefined,
+      defaultProjectPath: () => path.join(root, 'workspace'),
+    })
+    const home = domain('home')
+    const chats = connectHostedChats({ currentLease: () => lease, home, hidden: domain('hidden') })
+    cleanups.push(async () => { await chats.dispose(); await home.dispose() })
+    return { home, chats }
+  }
+  cleanups.push(async () => { rmSync(root, { recursive: true, force: true }) })
+  const { home, chats } = build()
+  async function start(origin: HostedChatOrigin = 'teamwork', projectPath: string | null = project) {
+    const port = chats.port(origin)
+    const events: HostedChatEvent[] = []
+    port.subscribe(event => events.push(event))
+    const { conversationId } = take(await port.open({ lease: account, providerId: 'codex', projectPath, permission: 'ask' }))
+    function input(clientRequestId = 'one'): HostedChatSendInput {
+      return { lease: account, conversationId, clientRequestId, text: '整理一下', permission: 'ask-every-write' }
+    }
+    async function until(type: HostedChatEvent['type']) {
+      return vi.waitFor(() => events.find(event => event.type === type) ?? Promise.reject(new Error(type)), { timeout: 5000, interval: 5 })
+    }
+    return { port, events, conversationId, input, until, ref: { lease: account, conversationId } }
+  }
+  return {
+    root, project, stores, adapters, opened, home, chats, build, start, hasForwarded,
+    signIn(next: UiAccountLease | null) { lease = next },
+    async switchTo(next: UiAccountLease | null) {
+      lease = next
+      await Promise.all([home.accountSwitched(), chats.accountSwitched()])
+    },
+  }
+}
+
+function writeRequest(file: string) {
+  return { approvalId: 'a1', toolName: 'write', summary: '写文件', arguments: { file_path: file, content: 'x' }, allowedDecisions: ['allow-once', 'deny'] as const }
+}
+
+describe('hosted chats', () => {
+  it('sends once, keeps this permission out of the settings, and ends each turn with one event after the tool is gone', async () => {
+    const f = fixture({ defaultScript: { deltas: ['好', '了'], completionText: '好了' } })
+    const { port, events, input, until, ref } = await f.start('automation')
+    const sent = await port.send(input())
+    expect(sent.outcome).toBe('accepted')
+    expect(await until('completed')).toMatchObject({ clientRequestId: 'one', origin: 'automation', answer: '好了', toolClosed: true })
+    expect(port.getActiveTurnCount()).toBe(0)
+    expect(await port.send(input())).toEqual(sent)
+    expect(await port.send({ ...input(), permission: 'ask' })).toMatchObject({ outcome: 'not-sent', error: { code: 'INVALID_INPUT' } })
+    expect(f.opened).toMatchObject([{ askBeforeEveryWrite: true }])
+    expect(events.map(event => event.type)).toEqual(['turn-started', 'text', 'completed'])
+    expect(take(await port.readLatestAnswer(ref))).toMatchObject({ status: 'found', text: '好了' })
+    // A new number works as soon as the last event is out.
+    expect(await port.send({ ...input('two'), permission: 'full-access' })).toMatchObject({ outcome: 'accepted' })
+    await vi.waitFor(() => expect(port.getActiveTurnCount()).toBe(0))
+    expect(take(await f.home.listConversations()).items).toMatchObject([{ conversationId: ref.conversationId, permissionMode: 'ask' }])
+  })
+
+  it('keeps teamwork and group chats out of the list and the events of the home page', async () => {
+    const f = fixture()
+    const seen: ChatDomainEvent[] = []
+    f.home.subscribe(event => seen.push(event))
+    for (const origin of ['teamwork', 'group'] as const) {
+      const { port, input, until } = await f.start(origin)
+      await port.send(input())
+      await until('completed')
+    }
+    expect(seen).toEqual([])
+    expect(take(await f.home.listConversations()).items).toEqual([])
+    expect((await f.stores.home.read(account)).conversations).toEqual([])
+    expect((await f.stores.hidden.read(account)).conversations).toHaveLength(2)
+  })
+
+  it('does nothing for an account that is no longer signed in, before and after anybody is told', async () => {
+    const f = fixture()
+    const next = { ...account, userId: 315, sessionRevision: 7 }
+    const { port, input, ref } = await f.start('automation')
+    const calls = () => Promise.all([
+      port.open({ lease: account, providerId: 'codex', projectPath: f.project, permission: 'ask' }),
+      port.stop(ref), port.close(ref), port.readLatestAnswer(ref),
+      port.respondApproval({ ...ref, requestId: 'x', decision: 'deny' }), port.resume({ ...ref, projectPath: f.project }),
+    ])
+    for (const change of [() => f.signIn(next), () => f.switchTo(next)]) {
+      await change()
+      expect(await port.send(input())).toMatchObject({ outcome: 'not-sent', error: { code: 'ACCOUNT_SWITCHED' } })
+      for (const result of await calls()) expect(result).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    }
+    expect(f.adapters).toHaveLength(0)
+    expect(take(await f.home.listConversations()).items).toEqual([])
+    expect((await f.stores.home.read(next)).conversations).toEqual([])
+    await f.switchTo(null)
+    expect(await port.send(input())).toMatchObject({ outcome: 'not-sent', error: { code: 'UNAUTHENTICATED' } })
+  })
+
+  it('gives full paths for a plain write, passes on the reason of a denial, and never shows the paths to the interface', async () => {
+    const f = fixture()
+    const target = path.join(f.project, 'old.txt')
+    const g = fixture({ defaultScript: { requireApproval: writeRequest('old.txt') } })
+    const { port, until, input, ref } = await g.start('remote')
+    const seen: ChatDomainEvent[] = []
+    g.home.subscribe(event => seen.push(event))
+    await port.send(input())
+    const opened = await until('approval-opened')
+    expect(opened).toMatchObject({ writeTargets: [{ absolutePath: target.replace(f.root, g.root), change: 'modify' }] })
+    if (opened.type !== 'approval-opened') return
+    expect(seen.length).toBeGreaterThan(0)
+    expect(JSON.stringify(seen)).not.toContain(g.root)
+    const { requestId } = opened.request
+    expect(await port.respondApproval({ ...ref, requestId, decision: 'deny', reason: 'x'.repeat(2001) })).toMatchObject({ ok: false })
+    take(await port.respondApproval({ ...ref, requestId, decision: 'deny', reason: '写到副本里' }))
+    await until('completed')
+    expect(g.adapters[0].getCalls().respondApproval).toMatchObject([{ decision: 'deny', reason: '写到副本里' }])
+  })
+
+  it.each([
+    ['a command', { ...writeRequest(''), toolName: 'bash', arguments: { command: 'git status' } }, true],
+    ['a write outside the project', writeRequest('../outside.txt'), false],
+    ['a deletion', { ...writeRequest('old.txt'), toolName: 'delete' }, null],
+  ])('gives no paths for %s', async (_name, requireApproval, complete) => {
+    const f = fixture({ defaultScript: { requireApproval } })
+    const { port, until, input, ref } = await f.start()
+    await port.send(input())
+    const event = await until('approval-opened')
+    if (event.type !== 'approval-opened') return
+    expect(event.writeTargets).toBeNull()
+    if (complete !== null) expect(event.request.approval.complete).toBe(complete)
+    if (complete === false) {
+      expect(await port.respondApproval({ ...ref, requestId: event.request.requestId, decision: 'allow-once' })).toMatchObject({ ok: false })
+    }
+  })
+
+  it('reports a stop with its progress when the account changes in the middle of a turn', async () => {
+    const f = fixture({ defaultScript: { requireApproval: writeRequest('new.txt') } })
+    const { port, events, until, input } = await f.start()
+    await port.send(input())
+    await until('approval-opened')
+    expect(f.chats.getActiveTurnCount()).toBe(1)
+    await f.switchTo({ ...account, sessionRevision: 7 })
+    const last = events.slice(-2)
+    expect(last).toMatchObject([{ type: 'stopped', clientRequestId: 'one', toolClosed: true }, { type: 'account-reset', lease: { sessionRevision: 7 } }])
+    expect(f.chats.getActiveTurnCount()).toBe(0)
+  })
+
+  it('tells what certainly was not sent from what may have been, and says so if the tool cannot be closed', async () => {
+    const f = fixture({ defaultScript: { rejectWith: new Error('gone') }, closeReturnsFalse: true, forceTerminateError: new Error('stuck') })
+    const { port, input, ref } = await f.start()
+    expect(await port.send(input())).toMatchObject({ outcome: 'unknown' })
+    expect(await port.send(input())).toMatchObject({ outcome: 'unknown' })
+    expect(f.adapters).toHaveLength(1)
+    const stopped = take(await port.stop(ref))
+    expect(stopped).toEqual({ stoppedTurnId: null, toolClosed: false })
+
+    const g = fixture({ openError: new Error('not started') })
+    g.hasForwarded.mockReturnValue(false)
+    const other = await g.start()
+    expect(await other.port.send(other.input())).toMatchObject({ outcome: 'not-sent' })
+    expect(await other.port.send(other.input())).toMatchObject({ outcome: 'not-sent' })
+    expect(g.adapters).toHaveLength(2)
+  })
+
+  it('continues after a restart only with the folder it was opened with', async () => {
+    const f = fixture()
+    const { port, input, until, ref } = await f.start()
+    await port.send(input())
+    await until('completed')
+    await f.chats.dispose()
+    const again = f.build().chats.port('teamwork')
+    expect(await again.send(input('two'))).toMatchObject({ outcome: 'not-sent', error: { code: 'CONVERSATION_NOT_FOUND' } })
+    const other = path.join(f.root, 'other')
+    mkdirSync(other)
+    for (const projectPath of [other, null, 'project']) {
+      expect(await again.resume({ ...ref, projectPath })).toMatchObject({ ok: false })
+    }
+    expect(take(await again.resume({ ...ref, projectPath: f.project }))).toMatchObject({ lastStopReason: null })
+    expect(await again.send(input())).toMatchObject({ outcome: 'accepted' })
+    expect(await again.send(input('two'))).toMatchObject({ outcome: 'accepted' })
+    expect(f.adapters).toHaveLength(2)
+    expect(f.adapters[1].getCalls().openOrResumeSession).toMatchObject([{ nativeSessionId: 'native-' + ref.conversationId }])
+  })
+
+  it('hands over images by content and refuses anything else', async () => {
+    const f = fixture()
+    const { port, input } = await f.start('remote')
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+    expect(await port.send({ ...input(), images: [{ bytes: Buffer.from('no image') }] })).toMatchObject({ outcome: 'not-sent' })
+    expect(await port.send({ ...input(), images: Array.from({ length: 9 }, () => ({ bytes: png })) })).toMatchObject({ outcome: 'not-sent' })
+    expect(await port.send({ ...input(), images: [{ bytes: png }] })).toMatchObject({ outcome: 'accepted' })
+    const [{ attachments }] = f.adapters[0].getCalls().sendMessage
+    expect(attachments).toMatchObject([{ kind: 'image', mimeType: 'image/png' }])
+    expect(await f.opened[0].resolveAttachment?.(attachments![0])).toMatchObject({ kind: 'image', bytes: png })
+    // The picture belongs to the message, so the same number cannot carry another one.
+    expect(await port.send(input())).toMatchObject({ outcome: 'not-sent', error: { code: 'INVALID_INPUT' } })
+  })
+
+  it('lets go of the oldest hidden conversations instead of refusing new ones', async () => {
+    const f = fixture({}, 2)
+    const store = f.stores.hidden
+    await f.start()
+    await f.chats.dispose()
+    const { chats } = f.build()
+    const port = chats.port('group')
+    const ids: string[] = []
+    for (let count = 0; count < 3; count++) {
+      ids.push(take(await port.open({ lease: account, providerId: 'codex', projectPath: null, permission: 'ask' })).conversationId)
+    }
+    // What is still in use stays, even beyond the limit.
+    expect((await store.read(account)).conversations.map(item => item.conversationId)).toEqual(ids)
+  })
+})

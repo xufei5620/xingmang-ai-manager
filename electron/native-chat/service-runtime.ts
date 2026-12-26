@@ -27,6 +27,11 @@ export interface NativeChatRuntimeDependencies extends NativeChatAccountModels {
   bundledDeepSeekCodexModelCatalogPath?: string
   isPackaged?: boolean
   windowsExecutionMode?: WindowsCliExecutionMode
+  /**
+   * Keeps the records of Codex away from those of the customer. What the
+   * customer has told Codex never to ask about again does not count there.
+   */
+  codexHome?: (lease: UiAccountLease) => string
   resolveAttachment?: (
     lease: UiAccountLease, conversationId: string, attachment: Parameters<NativeChatAttachmentResolver>[0],
   ) => ReturnType<NativeChatAttachmentResolver>
@@ -67,7 +72,7 @@ function deepSeekCapabilities(catalogPath?: string): DeepSeekModelDefinition[] {
 
 export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependencies): NativeChatRuntimeFactory {
   let deepSeekModels: DeepSeekModelDefinition[] | undefined
-  return ({ providerId, lease: owner, conversationId, isCurrent }) => {
+  return ({ providerId, lease: owner, conversationId, isCurrent, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
     const lease = Object.freeze({ siteId: owner.siteId, userId: owner.userId, sessionRevision: owner.sessionRevision })
     const siteId = lease.siteId === 'xm' ? 'solov' : 'solov-api'
     let active: Turn | null = null
@@ -180,19 +185,20 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
     }
 
     const resolveAttachment: NativeChatAttachmentResolver = async (attachment) => {
-      if (!conversationId || !deps.resolveAttachment) return null
+      if (!conversationId || !(resolveOwn || deps.resolveAttachment)) return null
       const { turn } = authorized()
-      const result = await deps.resolveAttachment(lease, conversationId, attachment)
+      const result = await (resolveOwn ? resolveOwn(attachment) : deps.resolveAttachment?.(lease, conversationId, attachment))
       assertTurn(turn)
-      return result
+      return result ?? null
     }
 
     function createAdapter(): NativeChatProviderAdapter {
       switch (providerId) {
         case 'codex':
           return createCodexNativeChatAdapter({
-            resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged,
+            resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged, askBeforeEveryWrite,
             windowsExecutionMode: deps.windowsExecutionMode,
+            ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             resolveCommand: () => resolveCliCommand('codex', process.env, deps.windowsExecutionMode),
           })
         case 'claude':

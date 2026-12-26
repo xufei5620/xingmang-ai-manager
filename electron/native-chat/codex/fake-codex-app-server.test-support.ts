@@ -48,6 +48,7 @@ export interface FakeCodexScenario {
   readonly postTurnLoopbackPing?: boolean
   readonly spawnSubagentTurn?: { readonly subThreadId?: string; readonly subTurnId?: string }
   readonly searchBeforeTurnComplete?: boolean
+  readonly refuseSteer?: boolean
 }
 
 export function writeFakeCodexCliScript(dir: string, logFilePath: string, scenario: FakeCodexScenario): string {
@@ -271,6 +272,13 @@ rl.on('line', async (line) => {
         ...(scenario.openOverridePermission ?? {}),
       },
     })
+    return
+  }
+
+  if (method === 'turn/steer') {
+    appendLog({ type: 'turn/steer', params })
+    if (scenario.refuseSteer) send({ id, error: { code: -32600, message: 'no active turn to steer' } })
+    else send({ id, result: { turnId: params?.expectedTurnId } })
     return
   }
 

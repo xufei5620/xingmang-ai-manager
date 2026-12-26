@@ -28,6 +28,13 @@ export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjec
   defaultProjectFolder(lease: UiAccountLease): ChatProjectFolderRef
   resolve(lease: UiAccountLease, folderId?: string | null, conversationId?: string): Promise<UiResult<Project, ChatErrorCode>>
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
+  /**
+   * For a folder that another feature of the main process has already been
+   * given by the customer. Never pass a path on from a renderer.
+   */
+  grant(lease: UiAccountLease, projectPath: string): UiResult<ChatProjectFolderRef, ChatErrorCode>
+  /** The same after a restart, for a conversation that was opened with this very folder. */
+  regrant(lease: UiAccountLease, conversation: IndexedConversation, projectPath: string | null): Promise<boolean>
   clear(next?: UiAccountLease | null): void
 }
 
@@ -251,6 +258,36 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
         if (!grant || !sameProject(grant, saved) || (grant.conversationId && grant.conversationId !== conversationId)
           || directoryIdentity(grant.projectPath) !== grant.fingerprint) return false
         grant.conversationId = conversationId
+        return true
+      } catch {
+        return false
+      }
+    },
+    grant(lease, chosen) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return switched()
+      try {
+        const projectPath = path.resolve(chosen) === chosen ? resolveRelocatedPath(chosen) : chosen
+        const fingerprint = directoryIdentity(projectPath)
+        const folder = Object.freeze({ folderId: randomUUID(), displayName: path.basename(projectPath), isDefaultWorkspace: false })
+        remember(scope.staged, { projectFolder: folder, projectPath, fingerprint, createdAt: Date.now() }, maxPending)
+        return { ok: true, data: folder }
+      } catch {
+        return invalid()
+      }
+    },
+    async regrant(lease, conversation, chosen) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return false
+      try {
+        const { conversationId, projectFolder, projectPath } = conversation
+        if (chosen === null) return projectFolder.isDefaultWorkspace && workspace(scope, true) === projectPath
+        if (projectFolder.isDefaultWorkspace || typeof chosen !== 'string'
+          || (path.resolve(chosen) === chosen ? resolveRelocatedPath(chosen) : chosen) !== projectPath) return false
+        const fingerprint = directoryIdentity(projectPath)
+        remember(scope.bound, {
+          projectFolder: { ...projectFolder }, projectPath, fingerprint, conversationId, createdAt: Date.now(),
+        }, nativeChatIndexLimits.conversations)
         return true
       } catch {
         return false
