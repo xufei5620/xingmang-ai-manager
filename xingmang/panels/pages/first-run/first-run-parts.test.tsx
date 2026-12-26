@@ -22,6 +22,7 @@ function renderConversation(patch: Partial<PendingConversationProps>): string {
       editing={false}
       sending={false}
       onSend={nothing}
+      onRecheck={nothing}
       onEdit={nothing}
       onSaveEdit={nothing}
       onCancelEdit={nothing}
@@ -52,6 +53,12 @@ describe('install bar', () => {
 })
 
 describe('waiting conversation', () => {
+  it('says the waiting message will not survive a restart', () => {
+    const html = renderConversation({ install: { status: 'restart' } })
+    expect(html).toContain('待发送的内容不会保留，请先复制')
+    expect(html).toContain('立即重启')
+  })
+
   it('shows the message, its files, and both ways to change it', () => {
     const html = renderConversation({})
     for (const text of ['生成周报', '订单.xlsx', '待发送', '修改', '撤回', '完成后自动发送']) expect(html).toContain(text)
@@ -59,7 +66,7 @@ describe('waiting conversation', () => {
 
   it('does not mention the balance when it could not be read', () => {
     expect(renderConversation({})).not.toContain('余额')
-    expect(renderConversation({ message: { text: '生成周报', attachments: [], failure: 'balance' } })).not.toContain('¥')
+    expect(renderConversation({ message: { text: '生成周报', attachments: [], failure: 'balance' } })).not.toContain('$')
   })
 
   it('offers the send button only after the recharge arrived', () => {
@@ -69,13 +76,6 @@ describe('waiting conversation', () => {
     expect(before).toContain('>充值<')
     expect(before).not.toContain('>发送<')
     expect(renderConversation({ message, balance: { amount: '100.00', state: 'recharged' }, onRecharge: nothing })).toContain('>发送<')
-  })
-
-  it('never invites a second send when it is unknown whether the first one went out', () => {
-    const html = renderConversation({ message: { text: '生成周报', attachments: [], failure: 'unconfirmed' }, install: { status: 'ready' } })
-    expect(html).toContain('未能确认是否已发送')
-    for (const text of ['重新发送<', '未发送', '>修改<']) expect(html).not.toContain(text)
-    expect(html).toContain('>撤回<')
   })
 
   it('takes away the edit buttons once the message is on its way', () => {
@@ -88,6 +88,22 @@ describe('waiting conversation', () => {
     const html = renderConversation({ editing: true, install: { status: 'ready' } })
     expect(html).toContain('保存后自动发送')
     expect(html).not.toContain('正在发送')
+  })
+})
+
+describe('unconfirmed message', () => {
+  const message = { text: '生成周报', attachments: [], failure: 'unconfirmed' } as const
+
+  it('can be checked or read but not edited, and never claims it was not sent', () => {
+    const html = renderConversation({ message, install: { status: 'ready' }, onViewConversation: nothing })
+    for (const text of ['未能确认是否已发送', '>核对对话<', '>查看对话<', '>放回输入框<', '>未能确认<']) expect(html).toContain(text)
+    for (const text of ['修改', '重新发送', '未发送', '撤回']) expect(html).not.toContain(text)
+    expect(renderConversation({ message, install: { status: 'ready' } })).not.toContain('查看对话')
+  })
+
+  it('says on the button that saving also sends once the tool is ready', () => {
+    expect(renderConversation({ editing: true, install: { status: 'ready' } })).toContain('>保存并发送<')
+    expect(renderConversation({ editing: true })).toContain('>保存<')
   })
 })
 

@@ -2,7 +2,8 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as localData from './safe-local-data'
 import {
   buildMacosFishProfile,
   buildMacosShellProfileBlock,
@@ -150,6 +151,43 @@ describe('planMacosShellProfileTarget', () => {
       filePath: '/Users/ann/.config/fish/conf.d/xingmang-ai-manager.fish',
       displayPath: 'fish/conf.d/xingmang-ai-manager.fish',
     })
+  })
+})
+
+describe('workbench macOS shell profile authorization', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it.each(['zsh', 'fish'])('stops before creating or appending to the %s profile when access expires during the read', async (shell) => {
+    let current = true
+    vi.spyOn(localData, 'readSafeUtf8File').mockImplementation(async () => { current = false; return null })
+    const append = vi.spyOn(localData, 'appendSafeUtf8File').mockResolvedValue(undefined)
+    const appendSync = vi.spyOn(localData, 'appendSafeUtf8FileSync').mockImplementation(() => {})
+    const mkdir = vi.spyOn(localData, 'ensureSafeDataDirectory').mockImplementation(() => {})
+    const write = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockResolvedValue(undefined)
+    await expect(ensureMacosShellProfile({
+      reason: 'install', homeDirectory: '/Users/fixture', loginShell: shell, env: {},
+      assertCurrent: () => { if (!current) throw new Error('已停用') },
+    })).rejects.toThrow('已停用')
+    expect(append).not.toHaveBeenCalled()
+    expect(appendSync).not.toHaveBeenCalled()
+    expect(mkdir).not.toHaveBeenCalled()
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it.each(['zsh', 'fish'])('revalidates the %s atomic write immediately before replacing its target', async (shell) => {
+    let current = true
+    vi.spyOn(localData, 'readSafeUtf8File').mockResolvedValue(shell === 'fish' ? null : macosShellProfileMarker)
+    vi.spyOn(localData, 'ensureSafeDataDirectory').mockImplementation(() => {})
+    const write = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockImplementation(async (_file, _content, _label, options) => {
+      current = false
+      await options?.beforeReplace?.()
+    })
+    await expect(ensureMacosShellProfile({
+      reason: 'install', homeDirectory: '/Users/fixture', loginShell: shell, env: {},
+      assertCurrent: () => { if (!current) throw new Error('已停用') },
+    })).rejects.toThrow('已停用')
+    expect(write).toHaveBeenCalledOnce()
+    expect(write.mock.calls[0][3]?.beforeReplace).toBeTypeOf('function')
   })
 })
 

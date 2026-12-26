@@ -162,6 +162,8 @@ renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守
 **I12. 渲染进程导航与外链必须过白名单，外链要 `href` 全等匹配。**
 刻意做全等而非前缀匹配，因为前缀匹配会被 `https://xm.solov.cc.evil.com` 绕过。画布窗口同样受此约束（`canvas-window.ts` 的 `will-navigate` / `setWindowOpenHandler` 都过白名单）。充值不开外部浏览器：在个人中心下单，付款页由 `payment-window.ts` 的独立窗口打开（见 I15），`/wallet` 不在外链白名单里。
 
+*已登记的例外*：Bot「每日资讯」点来源打开新闻原文（Alex 2026-12-27 同意）。界面只传 Bot 和这条资讯的编号，不传网址；主进程（`electron/bots/bots-service.ts` 的 `openNewsSource`）只开自己读网页时记下的那条 https 地址，打开前再核对一遍它在客户自己加的来源网站上。AI 写的、网页正文里写的地址都不能走这条路，也不要给界面加能传网址的打开通道。
+
 **I13. 日志、诊断、导出必须脱敏。**
 三层：`redactCommandText`（Bearer/sk-/api_key=）、`redactHomeDirectory`（路径→`%USERPROFILE%`）、`sanitizeValue`（按 key 名）。账号侧的 refresh cookie **值**也已并入 secrets 名单。
 

@@ -19,6 +19,7 @@ import {
 } from '../../../../electron/ipc-contract'
 import { providerFor, type ToolboxSnapshot, type ToolId } from './model'
 import { readAllAccountKeys } from './key-selection'
+import { readConfigWithLegacyManualMarkers } from './source-marker'
 import { autoConnectExternalClient, describeExternalAutoConnect, type ExternalAutoConnectTrigger } from './external-client-auto-connect'
 import { errorMessage } from '../../business-common'
 import { createTtlCache } from './ttl-cache'
@@ -136,6 +137,10 @@ async function loadBalanceUsage(bridge: XingmangApi): Promise<OwnedBalanceUsage>
 }
 
 export function createToolsApi(bridge: XingmangApi) {
+  function readConfig() {
+    return readConfigWithLegacyManualMarkers(bridge)
+  }
+
   const recentSessions = createTtlCache({
     ttlMs: recentSessionsTtlMs,
     load: () => bridge.listProviderSessions({ page: 1, pageSize: 60 }).then(withoutRetiredSessions),
@@ -152,7 +157,7 @@ export function createToolsApi(bridge: XingmangApi) {
     async read(force = false, acceptCached = false, recheckRoutes = false): Promise<ToolboxReadResult> {
       const [system, config, platform] = await Promise.allSettled([
         acceptCached ? bridge.scanSystem(force, { acceptCached: true }) : recheckRoutes ? bridge.scanSystem(force, { recheckRoutes: true }) : bridge.scanSystem(force),
-        bridge.getConfig(), bridge.getPlatformCapabilities(),
+        readConfig(), bridge.getPlatformCapabilities(),
       ])
       const failures: ToolboxPartitionFailure[] = []
       if (system.status === 'rejected') failures.push({ partition: 'system', message: errorMessage(system.reason, '工具检测未完成，请重试。') })
@@ -176,7 +181,7 @@ export function createToolsApi(bridge: XingmangApi) {
      */
     async readConfigPartition(): Promise<ToolboxConfigReadResult> {
       try {
-        return { config: await bridge.getConfig(), failure: null }
+        return { config: await readConfig(), failure: null }
       } catch (cause) {
         return { config: null, failure: { partition: 'config', message: errorMessage(cause, '工具配置获取失败，请重试。') } }
       }
@@ -266,7 +271,7 @@ export function createToolsApi(bridge: XingmangApi) {
     // 卡片「…」里「接着之前的对话」那个窗口：只读这一个工具的，每次打开现读、不走缓存。用得少的工具
     // 挤不进首页那 60 条，也照样列得出来；100 是主进程一页的上限。
     toolSessions: (provider: ProviderId) => bridge.listProviderSessions({ provider, page: 1, pageSize: 100 }).then(withoutRetiredSessions),
-    readConfig: () => bridge.getConfig(),
+    readConfig,
     readKeys: () => readAllAccountKeys((query) => bridge.getAccountKeys(query)),
     readUsableGroups: () => bridge.getAccountUsableGroups(),
     readKeyOptions: (tool: ToolId) => bridge.getAccountKeyOptions(providerFor(tool)),
