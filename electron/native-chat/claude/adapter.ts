@@ -15,6 +15,8 @@ import {
   buildWhitelistedAdapterEvent,
   clearStreamBuffers,
   createStreamBuffers,
+  flushStreamBuffers,
+  releaseStreamTails,
   redactChatContentText,
   type ContentRedactionContext,
   type NativeChatStreamBuffers,
@@ -44,12 +46,12 @@ import {
   type NativeChatCloseResult,
   type NativeChatEffortOption,
   type NativeChatErrorCode,
+  type NativeChatGuardEvent,
   type NativeChatModelOption,
   type NativeChatNormalizedError,
   type NativeChatPermissionBoundaryEntry,
   type NativeChatProviderAdapter,
   type NativeChatProviderOptions,
-  type NativeChatQuestionRequestedEvent,
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
@@ -1058,7 +1060,7 @@ export function createClaudeNativeChatAdapter(
   let cachedCapabilities: ProbedCapabilitiesSnapshot | null = null
   let accountEpoch = 0
 
-  const dispatchQuestionRequestedRaw = (event: NativeChatQuestionRequestedEvent) => {
+  const dispatchSafeEvent = (event: NativeChatGuardEvent) => {
     for (const listener of listeners) {
       try {
         listener(event)
@@ -1073,6 +1075,9 @@ export function createClaudeNativeChatAdapter(
     raw: NativeChatAdapterEvent,
   ) => {
     const buffers = session?.streamBuffers ?? createStreamBuffers()
+    if (raw.type === 'action-started') {
+      releaseStreamTails(buffers, raw.nativeSessionId, raw.turnId, raw.requestId, dispatchSafeEvent)
+    }
     const secrets = new Set<string>(globalKnownSecrets)
     if (session) {
       secrets.add(session.gateway.token)
@@ -1094,7 +1099,7 @@ export function createClaudeNativeChatAdapter(
         })
       },
     }
-    const safeEvent = buildWhitelistedAdapterEvent(raw, buffers, redactionCtx) as NativeChatAdapterEvent | null
+    const safeEvent = buildWhitelistedAdapterEvent(raw, buffers, redactionCtx)
     if (!safeEvent) {
       return
     }
@@ -1111,51 +1116,19 @@ export function createClaudeNativeChatAdapter(
         configurable: true,
       })
     }
-    for (const listener of listeners) {
-      try {
-        listener(safeEvent)
-      } catch {
-        // isolate subscriber errors
-      }
-    }
+    dispatchSafeEvent(safeEvent)
   }
 
   const flushBufferedStreamText = (session: ClaudeSessionRuntime, turn: ActiveTurnState) => {
-    const secrets = [
-      ...globalKnownSecrets,
-      session.gateway.token,
-      ...session.observedCredentialsSecrets,
-    ]
-    if (session.streamBuffers.reasoning.length > 0) {
-      const trailingReasoning = redactChatContentText(session.streamBuffers.reasoning, secrets)
-      session.streamBuffers.reasoning = ''
-      if (trailingReasoning.length > 0) {
-        emitRawEvent(session, {
-          type: 'text-delta',
-          nativeSessionId: session.nativeSessionId,
-          turnId: turn.turnId,
-          requestId: turn.requestId,
-          channel: 'reasoning',
-          delta: trailingReasoning,
-        })
-      }
-    }
-    if (session.streamBuffers.text.length > 0) {
-      const trailingText = redactChatContentText(session.streamBuffers.text, secrets)
-      session.streamBuffers.text = ''
-      if (trailingText.length > 0) {
-        turn.accumulatedText += trailingText
-        emitRawEvent(session, {
-          type: 'text-delta',
-          nativeSessionId: session.nativeSessionId,
-          turnId: turn.turnId,
-          requestId: turn.requestId,
-          channel: 'text',
-          delta: trailingText,
-        })
-      }
-    }
-    clearStreamBuffers(session.streamBuffers)
+    // 正文入流时已计入全文。脱敏后直接交给订阅方，再过 emitRawEvent 会把同一段尾字重新暂存。
+    flushStreamBuffers(
+      session.streamBuffers,
+      session.nativeSessionId,
+      turn.turnId,
+      turn.requestId,
+      [...globalKnownSecrets, session.gateway.token, ...session.observedCredentialsSecrets],
+      dispatchSafeEvent,
+    )
   }
 
   const closeTurnGateAndStopBackgroundTasks = (
@@ -2032,6 +2005,8 @@ export function createClaudeNativeChatAdapter(
           return
         }
         if (block && block.type === 'tool_use') {
+          // 流式开头的参数还是空的，命令和文件名要等同一次调用的完整内容；那一份在工具动手之前就到。
+          if (isPlainRecord(block.input) && Object.keys(block.input).length === 0) return
           const actionId =
             typeof block.id === 'string' && block.id.trim()
               ? block.id.trim()
@@ -2636,7 +2611,7 @@ export function createClaudeNativeChatAdapter(
         },
         { once: true },
       )
-      dispatchQuestionRequestedRaw({
+      dispatchSafeEvent({
         type: 'question-requested',
         nativeSessionId: session.nativeSessionId,
         turnId: turn.turnId,
@@ -3184,14 +3159,31 @@ export function createClaudeNativeChatAdapter(
           await session.client.setModel(wireModelToSet, controlTimeout)
           session.currentModelId = targetModel
         } catch (modelErr) {
+          // 全名确认失败时工具可能只回一句通用拒绝，重置前先保留本轮转发的错误码。
+          const gatewayCode = openedGateForTurn ? session.gateway.getLastObservedFailure()?.code : undefined
           if (openedGateForTurn) {
             closeTurnGateAndStopBackgroundTasks(session, 'set-model-failed', input.requestId)
             session.gateway.resetObservedTurnState()
           }
-          const detail = modelErr instanceof Error ? modelErr.message : String(modelErr)
-          throw new NativeChatAdapterError('MODEL_UNAVAILABLE', detail, {
-            customerMessage: '这个型号现在用不了，请换一个',
-            retryable: false,
+          const controlCode = isPlainRecord(modelErr) ? modelErr.errorCode : undefined
+          if (controlCode === 'TIMEOUT' || gatewayCode === 'NETWORK_ERROR') {
+            throw new NativeChatAdapterError('NETWORK_ERROR', NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR, {
+              retryable: true,
+            })
+          }
+          if (controlCode === 'PROCESS_EXITED' || controlCode === 'STDIN_CLOSED') {
+            throw new NativeChatAdapterError('TOOL_EXITED', NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_EXITED)
+          }
+          if (gatewayCode === 'INSUFFICIENT_BALANCE' || controlCode === 'INSUFFICIENT_BALANCE') {
+            const message = NATIVE_CHAT_CUSTOMER_MESSAGES.INSUFFICIENT_BALANCE
+            throw new NativeChatAdapterError('INSUFFICIENT_BALANCE', message, {
+              customerMessage: message,
+              actionHint: 'topup',
+            })
+          }
+          const message = '这个型号现在用不了，请换一个'
+          throw new NativeChatAdapterError('MODEL_UNAVAILABLE', message, {
+            customerMessage: message,
           })
         }
       }
