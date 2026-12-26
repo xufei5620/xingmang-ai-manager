@@ -11,7 +11,7 @@ import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
 import { createPreviewLoginHandlers, previewLegalDocuments } from '../fixtures/login'
-import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
+import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarEntries } from '../fixtures/shell'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
@@ -22,6 +22,8 @@ import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
 import { scenarios } from './scenarios'
+import { useAppCenterPreview } from './use-app-center-preview'
+import { useSupportPreview } from './use-support-preview'
 
 interface PreviewHost extends WindowActions {
   platform: DesktopPlatform
@@ -70,7 +72,7 @@ export function PreviewApp() {
 
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(scenario.theme ?? 'light')
   const [panel, setPanel] = useState(scenario.panel)
-  const [activeId, setActiveId] = useState('home')
+  const [activeId, setActiveId] = useState(scenario.startId ?? 'home')
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
   const [providerId, setProviderId] = useState('deepseek')
@@ -87,6 +89,9 @@ export function PreviewApp() {
   const [voice, setVoice] = useState<VoiceInputState>(scenario.voice ?? { status: 'needs-download', sizeLabel: '241 MB' })
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
   const notYet = () => showToast({ text: '这一步还没做' })
+  const appCenter = useAppCenterPreview({ scenario: scenario.appCenter, onOpen: setActiveId, onNotify: showToast })
+  const support = useSupportPreview({ scenario: scenario.support, activeId, onNavigate: setActiveId, onNotify: showToast })
+  const finishedPage = activeId === 'apps' ? appCenter.page : support.page
   const accountRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
   const systemDark = useMediaQuery(darkQuery)
@@ -200,7 +205,7 @@ export function PreviewApp() {
     <AppShell
       platform={platform}
       theme={theme}
-      overHero={!pageFailed && pageTitle === undefined}
+      overHero={!pageFailed && (pageTitle === undefined || activeId === 'help')}
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
@@ -208,7 +213,7 @@ export function PreviewApp() {
       onToastDismiss={dismissToast}
       sidebar={{
         entries: sidebarEntries,
-        apps: sidebarApps,
+        apps: appCenter.apps,
         account,
         activeId: pageFailed ? '' : activeId,
         notice: scenario.notice,
@@ -223,7 +228,7 @@ export function PreviewApp() {
         onNoticeAction: notYet,
       }}
     >
-      {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : pageTitle !== undefined ? <UnfinishedPage title={pageTitle} onHome={() => setActiveId('home')} /> : <HomePage
+      {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : finishedPage ? finishedPage : pageTitle !== undefined ? <UnfinishedPage title={pageTitle} onHome={() => setActiveId('home')} /> : <HomePage
         dark={theme === 'dark'}
         now={now}
         hero={hero}
@@ -239,6 +244,7 @@ export function PreviewApp() {
         onMoreIdeas={notYet}
         onAllWorks={notYet}
       />}
+      {support.dialog}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} onOpen={openFromSearch} onClose={closeDialog} />}
       {dialog === 'new-conversation' && <NewConversationDialog composer={<Composer {...composer} />} suggestions={quickStartItems.slice(0, 4)} onSuggestion={(item) => setText(item.prompt)} onClose={closeDialog} />}

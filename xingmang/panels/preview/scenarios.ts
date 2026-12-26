@@ -3,6 +3,10 @@ import { loadingBalanceAccount, lowBalanceAccount, maintenanceNotice, offlineNot
 import type { SidebarAccount, SidebarNotice } from '../app/types'
 import type { ComposerAttachment, HeroScene, VoiceInputState } from '../pages/home/types'
 import type { ToastMessage } from '../ui/Toast'
+import { appCenterScenarios, type AppCenterScenario } from './scenarios-app-center'
+import { diagnosisScenarios } from './scenarios-diagnosis'
+import { helpScenarios, type SupportScenario } from './scenarios-help'
+import { logScenarios } from './scenarios-logs'
 
 export interface PreviewScenario {
   page?: 'home' | 'login'
@@ -23,6 +27,10 @@ export interface PreviewScenario {
   folderId?: string
   voice?: VoiceInputState
   toast?: ToastMessage
+  /** 一打开就在哪一页，写左侧栏或搜索里的编号。 */
+  startId?: string
+  appCenter?: AppCenterScenario
+  support?: SupportScenario
 }
 
 const weekday = { time: 'day', weather: 'clear', festival: undefined } as const
@@ -110,4 +118,21 @@ export const scenarios: Readonly<Record<string, PreviewScenario>> = {
   登录_验证码方式3_验证码错误: { page: 'login', login: loginFixtures.登录_验证码方式3_验证码错误 },
   登录_验证码方式4_首次注册: { page: 'login', login: loginFixtures.登录_验证码方式4_首次注册 },
   登录_验证码方式5_设置新密码: { page: 'login', login: loginFixtures.登录_验证码方式5_设置新密码 },
+  应用中心: { ...appCenterScenarios.应用中心 },
+  应用中心_未连接邮箱: { ...appCenterScenarios.应用中心_未连接邮箱 },
+  应用中心_添加作品: { ...appCenterScenarios.应用中心_添加作品 },
+  应用中心_深色: { ...appCenterScenarios.应用中心_深色 },
+  帮助与客服1_首页: { ...helpScenarios.帮助与客服1_首页 },
+  帮助与客服2_搜索问题: { ...helpScenarios.帮助与客服2_搜索问题 },
+  帮助与客服3_解决步骤: { ...helpScenarios.帮助与客服3_解决步骤 },
+  帮助与客服4_服务异常: { ...helpScenarios.帮助与客服4_服务异常 },
+  帮助与客服5_联系客服: { ...helpScenarios.帮助与客服5_联系客服 },
+  帮助与客服5_联系客服_诊断报告: { ...helpScenarios.帮助与客服5_联系客服_诊断报告 },
+  帮助与客服5_联系客服_已复制: { ...helpScenarios.帮助与客服5_联系客服_已复制 },
+  帮助与客服_深色: { ...helpScenarios.帮助与客服_深色 },
+  检测修复1_检测中: { ...diagnosisScenarios.检测修复1_检测中 },
+  检测修复2_需要处理: { ...diagnosisScenarios.检测修复2_需要处理 },
+  检测修复3_已修复: { ...diagnosisScenarios.检测修复3_已修复 },
+  检测修复_深色: { ...diagnosisScenarios.检测修复_深色 },
+  运行日志: { ...logScenarios.运行日志 },
 }

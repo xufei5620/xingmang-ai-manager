@@ -1,0 +1,80 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { appCenterAttention, appCenterItems, appCenterRecentWorks, appCenterWorks } from '../../fixtures/app-center'
+import { AppCenterPage } from './AppCenterPage'
+import type { AppCenterPageProps } from './types'
+
+function doNothing() {}
+function succeed() {
+  return { ok: true } as const
+}
+
+function render(change: Partial<AppCenterPageProps> = {}): string {
+  return renderToStaticMarkup(
+    <AppCenterPage
+      sessionRevision={1}
+      apps={{ status: 'ready', data: appCenterItems }}
+      attention={appCenterAttention}
+      works={{ status: 'ready', data: { added: appCenterWorks, recent: appCenterRecentWorks } }}
+      onReloadApps={doNothing}
+      onReloadWorks={doNothing}
+      onOpenApp={doNothing}
+      onOpenWork={doNothing}
+      onSetInMyApps={succeed}
+      onSetWorkInSidebar={succeed}
+      onAddWork={succeed}
+      onRemoveWork={succeed}
+      onNotify={doNothing}
+      {...change}
+    />,
+  )
+}
+
+describe('AppCenterPage', () => {
+  it('reads out what waits for the customer together with the app name', () => {
+    const html = render()
+    expect(html).toContain('aria-label="打开智能编程，1 项待确认"')
+    expect(html).toContain('aria-label="打开无限画布"')
+    expect(html).toContain('aria-label="打开邮件汇报，3 封待回复"')
+  })
+
+  it('offers to pin or unpin depending on what the sidebar shows', () => {
+    const html = render()
+    expect(html).toContain('aria-label="从侧边栏移除：智能编程"')
+    expect(html).toContain('aria-label="添加到侧边栏：手机遥控"')
+  })
+
+  it('never nests one button inside another', () => {
+    const depth = [...render().matchAll(/<(\/?)button\b/g)].reduce((state, [, close]) => {
+      const now = state.now + (close ? -1 : 1)
+      return { now, most: Math.max(state.most, now) }
+    }, { now: 0, most: 0 })
+    expect(depth).toEqual({ now: 0, most: 1 })
+  })
+
+  it('shows why an app cannot run here and gives nothing to press on it', () => {
+    const html = render({
+      apps: { status: 'ready', data: appCenterItems.map((item) => item.appId === 'remote' ? { ...item, availability: { status: 'unsupported-platform', reason: '当前系统暂不支持手机遥控' } } : item) },
+    })
+    expect(html).toContain('当前系统暂不支持手机遥控')
+    expect(html).not.toContain('打开手机遥控')
+    expect(html).not.toContain('侧边栏：手机遥控')
+  })
+
+  it('keeps loading, failed and empty apart', () => {
+    const loading = render({ apps: { status: 'loading' }, works: { status: 'loading' } })
+    expect(loading).toContain('正在读取应用')
+    expect(loading).toContain('正在读取作品')
+    expect(loading).not.toContain('重新读取')
+    const failed = render({ apps: { status: 'failed' }, works: { status: 'failed', message: '作品文件夹打不开' } })
+    expect(failed).toContain('应用读取失败')
+    expect(failed).toContain('作品文件夹打不开')
+    expect(failed).toContain('重新读取')
+  })
+
+  it('hides the works section when there is nothing to show or add', () => {
+    expect(render({ works: { status: 'ready', data: { added: [], recent: [] } } })).not.toContain('我的作品')
+    expect(render({ works: { status: 'ready', data: { added: appCenterWorks, recent: [] } } })).not.toContain('添加作品')
+    expect(render({ works: { status: 'ready', data: { added: [], recent: appCenterRecentWorks } } })).toContain('添加作品')
+  })
+})
