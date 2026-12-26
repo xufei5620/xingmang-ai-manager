@@ -26,12 +26,12 @@ export interface Calculation {
 export class TableError extends Error {}
 
 /** 表格软件存的和分隔的文字表用同一套上限。 */
-export const tableLimits = { rows: 50_000, columns: 200, cells: 1_000_000, cellLength: 40_000, titleLength: 400 } as const
+export const tableLimits = { rows: 50_000, columns: 200, sheets: 100, cells: 1_000_000, cellLength: 40_000, titleLength: 400 } as const
 
 /** 超过上限。话接在文件名后面给客户看，例如“‘a.csv’超过 5 万行，请拆开”。 */
 export class TableLimitError extends Error {
-  constructor(limit: 'rows' | 'columns' | 'cells' | 'cellLength') {
-    super({ rows: '超过 5 万行，请拆开', columns: '超过 200 列，请删减', cells: '内容太多，请拆开', cellLength: '有一格超过 4 万字，请删减' }[limit])
+  constructor(limit: 'rows' | 'columns' | 'sheets' | 'cells' | 'cellLength') {
+    super({ rows: '超过 5 万行，请拆开', columns: '超过 200 列，请删减', sheets: '超过 100 个工作表，请拆开', cells: '内容太多，请拆开', cellLength: '有一格超过 4 万字，请删减' }[limit])
   }
 }
 

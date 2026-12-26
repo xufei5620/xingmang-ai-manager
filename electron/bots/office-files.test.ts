@@ -51,6 +51,13 @@ describe('office files', () => {
     expect(cell('A1', '长'.repeat(41_000))).toThrow('有一格超过 4 万字')
   })
 
+  it('reads every visible sheet, or none when there are too many', () => {
+    const sheets = (count: number) => Array.from({ length: count }, (_, index) => `<sheet name="${index + 1} 日" r:id="a"/>`).join('')
+    const hidden = '<sheet name="草稿" state="hidden" r:id="b"/>'
+    expect(readWorkbook(workbook('<row><c><v>10</v></c></row>', {}, sheets(100) + hidden))).toHaveLength(100)
+    expect(() => readWorkbook(workbook('<row><c><v>10</v></c></row>', {}, sheets(101)))).toThrow('超过 100 个工作表')
+  })
+
   it('leaves out sheets the customer hid', () => {
     const sheets = readWorkbook(workbook('<row><c t="str"><v>看得见</v></c></row>', { 'xl/worksheets/sheet2.xml': '<worksheet><sheetData><row><c t="str"><v>藏起来</v></c></row></sheetData></worksheet>' }, '<sheet name="一" r:id="a"/><sheet name="二" state="hidden" r:id="b"/>'))
     expect(JSON.stringify(sheets)).not.toContain('藏起来')

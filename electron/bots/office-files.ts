@@ -9,7 +9,6 @@ export interface Sheet {
   readonly rows: readonly (readonly string[])[]
 }
 
-const maximumSheets = 20
 /** 表格软件自己只许写到 255 个字。 */
 const maximumFormatLength = 255
 
@@ -204,9 +203,11 @@ export function readWorkbook(data: Buffer): readonly Sheet[] {
   for (const token of readMarkup(workbook)) {
     if (token.type !== 'open') continue
     if (token.name === 'workbookpr') from1904 = ['1', 'true'].includes(readAttribute(token.attributes, 'date1904') ?? '')
-    if (token.name !== 'sheet' || sheets.length >= maximumSheets) continue
+    if (token.name !== 'sheet') continue
     // 客户自己藏起来的表不读。
     if ((readAttribute(token.attributes, 'state') ?? 'visible') !== 'visible') continue
+    // 只读前面几张的话，合计会悄悄少算。
+    if (sheets.length >= tableLimits.sheets) throw new TableLimitError('sheets')
     const xml = read(relations.get(readAttribute(token.attributes, 'r:id') ?? '') ?? '')
     if (xml !== null) sheets.push(readSheet(readAttribute(token.attributes, 'name') ?? '', xml, strings, styles, from1904))
   }

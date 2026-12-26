@@ -75,6 +75,7 @@ export async function readSourceFiles(folder: string, context: FolderGuardContex
   if (names.length > COMPANION_LIMITS.maxSourceFiles) throw new BotStepError('other', step, `一次最多读取 ${COMPANION_LIMITS.maxSourceFiles} 个文件`)
   const contents: SourceContent[] = []
   let total = 0
+  let tables = 0
   let cells = 0
   let letters = 0
   for (const name of names) {
@@ -90,6 +91,7 @@ export async function readSourceFiles(folder: string, context: FolderGuardContex
     try {
       const content = parseSource(name, data)
       if (content.kind === 'tables') {
+        tables += content.tables.length
         for (const { columns, rows } of content.tables) {
           cells += columns.length * rows.length
           for (const row of rows) for (const cell of row.cells) letters += cell.length
@@ -101,6 +103,7 @@ export async function readSourceFiles(folder: string, context: FolderGuardContex
       if (error instanceof FormulaResultMissingError) throw new BotStepError('other', step, `“${name}”中有公式没有保存结果，请用表格软件打开并保存后重试`)
       throw new BotStepError('other', step, `无法读取“${name}”，文件可能已损坏或设有密码`)
     }
+    if (tables > tableLimits.sheets) throw new BotStepError('other', step, '工作表合计超过 100 个，请减少文件')
     if (cells > tableLimits.cells || letters > sourceLimits.tableLetters) throw new BotStepError('other', step, '表格太大，请减少文件')
     onProgress(contents.length)
   }
