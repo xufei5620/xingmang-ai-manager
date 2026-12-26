@@ -30,7 +30,9 @@ function checked(value: string): string {
   return value.trim()
 }
 
-function requireNoOlderOrder(scan: RecoverySnapshot, requestId: string): void {
+function requireNoOlderOrder(scan: RecoverySnapshot, source: 'chat-video' | 'canvas-video', requestId: string): void {
+  // An unreadable table may list this very request as already paid.
+  requireEvidence(!scan.sources[source].damaged)
   requireEvidence(!scan.index.hasUncommittedRecords && !scan.index.byRequest.has(requestId))
   for (const { tasks, finished, unconfirmed } of Object.values(scan.sources)) {
     requireEvidence(![...tasks, ...finished, ...unconfirmed].some((entry) => entry.requestId === requestId))
@@ -130,7 +132,7 @@ export function routeRecoveryVideos(
           // An ambiguous retry must not turn into a purchase even if both
           // previous files have vanished or the old request list was capped.
           requireEvidence(!input.recoveryRetry)
-          requireNoOlderOrder(scan, requestId)
+          requireNoOlderOrder(scan, source, requestId)
           const userId = Number(session.owner.userId)
           const key = JSON.stringify([session.inbox, session.revision, requestId, input.projectId ?? null])
           const existing = submitting.get(key)
@@ -177,7 +179,7 @@ export function routeRecoveryVideos(
           // Absence alone can mean a crash, a truncated history or an older
           // purchase. Only an explicit refusal in this account's new queue
           // permits the UI to offer a fresh request, never an automatic POST.
-          requireNoOlderOrder(scan, requestId)
+          requireNoOlderOrder(scan, source, requestId)
           requireEvidence(await freshTasks.isNotSubmitted(userId, requestId))
           requireEvidence(!submitting.has(JSON.stringify([session.inbox, session.revision, requestId, null])))
           return null

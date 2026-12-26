@@ -42,6 +42,15 @@ export function mediaRootTablePath(session: RecoverySession): string {
   return path.join(registryDirectory(session), 'roots.json')
 }
 
+/**
+ * A folder may be fine by itself and still leave no room for what goes inside:
+ * the lock and every work must stay openable, also by programs that only
+ * accept 259 characters on Windows. A work takes up to 90 below the folder.
+ */
+export function mediaRootTooDeep(directory: string, platform: NodeJS.Platform): boolean {
+  return platform === 'win32' ? directory.length > 160 : Buffer.byteLength(directory) > 700
+}
+
 function deepestExisting(directory: string): string {
   let current = directory
   while (!recoveryDirectoryExists(current)) current = path.dirname(current)
@@ -59,6 +68,7 @@ export async function locateMediaRoot(
   if (typeof directory !== 'string' || !path.isAbsolute(directory) || path.resolve(directory) !== directory) {
     refuse('请选择本机上的文件夹。')
   }
+  if (mediaRootTooDeep(directory, process.platform)) refuse('这个位置太深，请选短一点的。')
   const volumes = await localVolumes(options)
   options.assertCurrent?.()
   const byId = mapVolumes(volumes, userData)

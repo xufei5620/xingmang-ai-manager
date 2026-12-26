@@ -72,6 +72,20 @@ function sourceTask(snapshot: RecoverySnapshot, record: RecoveryRecord) {
   return task
 }
 
+/**
+ * What the customer has to be told about. A finished row means the old app had
+ * delivered the clip: when its file is gone now, the customer deleted it or its
+ * project, and the outcome of that order is not unknown.
+ */
+export function countUnknownResults({ index, sources }: RecoverySnapshot): number {
+  const delivered = new Set(Object.entries(sources).flatMap(([source, { finished }]) =>
+    finished.map(({ taskId }) => source + ':' + taskId)))
+  const records = [...index.byId.values()].filter(({ reason, source, taskId }) =>
+    reason && !(reason === 'unavailable' && delivered.has(source + ':' + taskId)))
+  // Nothing can be counted in a table that cannot be read, but it is not nothing either.
+  return records.length + Object.values(sources).filter((source) => source.damaged).length
+}
+
 export function videoByRequest(
   snapshot: RecoverySnapshot, source: VideoSource, requestId: string, projectId: string | null,
 ): RecoveryRecord | undefined {
@@ -294,7 +308,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     return {
       created, mediaRoot,
       waiting: records.filter((record) => record.phase !== 'delivered' && !record.reason).length,
-      needsReview: records.filter((record) => record.reason).length,
+      needsReview: countUnknownResults(scan),
     }
   }
 

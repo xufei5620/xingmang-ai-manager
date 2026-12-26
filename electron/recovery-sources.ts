@@ -12,7 +12,10 @@ const MAXIMUM_IMAGE_NAMES = 4_096
 const MAXIMUM_STASH_BYTES = 512 * 1024 * 1024
 const IMAGE_NAME = /^[a-f0-9]{64}\.(png|jpg|webp)$/
 
-type VideoSource = ReturnType<typeof parseRecoveryVideoTasks>
+type VideoSource = ReturnType<typeof parseRecoveryVideoTasks> & {
+  /** The file is there but its contents cannot be read. The lists are empty because nothing is known, not because nothing was ordered. */
+  damaged?: true
+}
 export interface RecoverySources {
   'chat-video': VideoSource
   'canvas-video': VideoSource
@@ -25,8 +28,15 @@ function accountDirectory(oldRoot: string, area: string, userId: number): string
   return path.join(oldRoot, area, 'user-' + userId)
 }
 
-function parseVideoSource(raw: Buffer | null, userId: number): VideoSource {
+// One table that a power cut left empty or half written must not take the other
+// table and the images with it. The file itself is never repaired or removed.
+function readableVideoSource(raw: Buffer | null, userId: number): VideoSource {
   if (raw === null) return { tasks: [], finished: [], unconfirmed: [] }
+  try { return parseVideoSource(raw, userId) }
+  catch { return { tasks: [], finished: [], unconfirmed: [], damaged: true } }
+}
+
+function parseVideoSource(raw: Buffer, userId: number): VideoSource {
   const source = parseRecoveryVideoTasks(parseStrictJson(raw, MAXIMUM_VIDEO_TASK_FILE_BYTES), userId)
   const { tasks, finished, unconfirmed } = source
   // Use the same unique keys as the old writer. An unconfirmed retry can
@@ -45,11 +55,11 @@ export async function readRecoverySources(oldRoot: string, userId: number, asser
   const chat = path.join(accountDirectory(oldRoot, 'chat-video-tasks', userId), 'video-tasks.json')
   const chatBytes = await readRecoveryFile(chat, MAXIMUM_VIDEO_TASK_FILE_BYTES)
   assertCurrent()
-  const chatSource = parseVideoSource(chatBytes, userId)
+  const chatSource = readableVideoSource(chatBytes, userId)
   const canvas = path.join(accountDirectory(oldRoot, 'canvas-video-tasks', userId), 'video-tasks.json')
   const canvasBytes = await readRecoveryFile(canvas, MAXIMUM_VIDEO_TASK_FILE_BYTES)
   assertCurrent()
-  return { 'chat-video': chatSource, 'canvas-video': parseVideoSource(canvasBytes, userId) }
+  return { 'chat-video': chatSource, 'canvas-video': readableVideoSource(canvasBytes, userId) }
 }
 
 function assertImageName(name: string): void {
@@ -63,30 +73,33 @@ export async function listRecoveryImages(oldRoot: string, userId: number, assert
   const names: string[] = []
   const digests = new Set<string>()
   let bytes = 0
-  let checked = 0
+  let batch: string[] = []
   // Check metadata only. Opening image bodies belongs to the individual
   // delivery attempt, after the inbox has persisted the intent.
   function checkBatch(): void {
     assertRecoveryPath(directory)
-    for (const size of assertSafeDataFiles(directory, names.slice(checked), '暂存图片')) {
-      if (!size || size > DEFAULT_MAXIMUM_IMAGE_BYTES) throw new Error('暂存图片大小无效')
+    const sizes = assertSafeDataFiles(directory, batch, '暂存图片')
+    for (const [index, size] of sizes.entries()) {
+      // An empty or impossibly large file holds no image to bring back.
+      if (!size || size > DEFAULT_MAXIMUM_IMAGE_BYTES) continue
       bytes += size
       if (bytes > MAXIMUM_STASH_BYTES) throw new Error('暂存图片总量超过安全上限')
+      names.push(batch[index])
     }
-    checked = names.length
+    batch = []
   }
   await scanRecoveryDirectory(directory, assertCurrent, async (entry) => {
-    assertImageName(entry.name)
+    // Unfinished writes of the old app and files of the system itself, such as
+    // desktop.ini. They are left alone and must not block the real images.
+    if (!entry.isFile() || !IMAGE_NAME.test(entry.name)) return
     const digest = entry.name.slice(0, 64)
-    if (!entry.isFile() || digests.has(digest) || names.length >= MAXIMUM_IMAGE_NAMES) {
-      throw new Error('无法核对暂存图片目录')
-    }
+    if (digests.has(digest) || digests.size >= MAXIMUM_IMAGE_NAMES) throw new Error('无法核对暂存图片目录')
     digests.add(digest)
-    names.push(entry.name)
-    if (names.length - checked === IMAGE_BATCH_SIZE) checkBatch()
+    batch.push(entry.name)
+    if (batch.length === IMAGE_BATCH_SIZE) checkBatch()
   })
   assertCurrent()
-  if (checked !== names.length) checkBatch()
+  if (batch.length) checkBatch()
   return names.sort()
 }
 

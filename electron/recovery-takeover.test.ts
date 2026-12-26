@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createActiveIdentityReader } from './active-identity'
+import { mediaRootTooDeep } from './media-root-setup'
 import { createAiVideoService } from './ai-video-service'
 import { AiVideoTaskStore } from './ai-video-task-store'
 import { resolveRealmDataRoots } from './realm-data-roots'
@@ -293,12 +294,31 @@ describe('1.0 takeover of an existing account', () => {
       expect(await f.manager.takeOver(7)).toMatchObject({ created: true })
     })
 
-    it('refuses a damaged old table instead of treating it as empty', async () => {
+    it('takes over what it can when one old table or a stray file cannot be read', async () => {
       const f = fixture()
+      const projectId = seedEverything(f)
+      const readable = fs.readFileSync(f.chatFile)
       save(f.chatFile, Buffer.from('{"version":2,'))
-      await expect(f.manager.takeOver(7)).rejects.toThrow()
-      expect(f.manager.capture(7).isClassic()).toBe(true)
+      const stray = path.join(path.dirname(f.image), 'desktop.ini')
+      save(stray, Buffer.from('x'))
+      expect(await f.manager.takeOver(7)).toMatchObject({ created: true, waiting: 2, needsReview: 1 })
+      expect((await f.records()).find((r) => r.taskId === 'canvas')).toMatchObject({ projectId, reason: null })
       expect(fs.readFileSync(f.chatFile, 'utf8')).toBe('{"version":2,')
+      expect(fs.existsSync(stray)).toBe(true)
+      // The request may be one that the unreadable table lists as paid.
+      await expect(f.service().generate(1, { ...task('x'), expectedUserId: 7, prompt: '海浪', seconds: '5', requestId: 'anything' })).rejects.toThrow(/待核对/)
+      expect(f.fetchImpl).not.toHaveBeenCalled()
+      save(f.chatFile, readable)
+      expect(await f.manager.takeOver(7)).toMatchObject({ created: false, waiting: 3, needsReview: 1 })
+    })
+
+    it('does not report clips that were delivered once and deleted since as unknown', async () => {
+      const f = fixture()
+      const finished = (id: string) => ({ requestId: 'request-' + id, taskId: id, assetId: oldClip, finishedAt: now })
+      save(f.chatFile, { version: 2, userId: 7, tasks: [], finished: [finished('deleted')] })
+      save(f.canvasFile, { version: 2, userId: 7, tasks: [], finished: [finished('shot')] })
+      expect(await f.manager.takeOver(7)).toMatchObject({ waiting: 0, needsReview: 0 })
+      expect((await f.records()).map((r) => r.reason)).toEqual(['unavailable', 'unavailable'])
     })
 
     it('never treats a folder table without an inbox as a new account', async () => {
@@ -406,6 +426,17 @@ describe('first media folder', () => {
     const f = fixture()
     await expect(f.manager.chooseFirstRoot(7, f.custom)).rejects.toThrow()
     expect(fs.existsSync(f.custom)).toBe(false)
+  })
+
+  it('refuses a folder too deep to hold a work, before creating anything', async () => {
+    const f = await ready()
+    const deep = path.join(f.base, ...Array.from({ length: 12 }, () => 'x'.repeat(60)))
+    await expect(f.manager.chooseFirstRoot(7, deep)).rejects.toThrow('这个位置太深，请选短一点的。')
+    expect(fs.existsSync(path.join(f.base, 'x'.repeat(60)))).toBe(false)
+    const longestWork = '\\xm-account\\user-' + '9'.repeat(16) + '\\recovered\\v1\\' + randomUUID() + '\\asset.webp'
+    expect(160 + longestWork.length).toBeLessThan(260)
+    expect(mediaRootTooDeep('D:\\' + 'x'.repeat(157), 'win32')).toBe(false)
+    expect(mediaRootTooDeep('D:\\' + 'x'.repeat(158), 'win32')).toBe(true)
   })
 
   it('accepts an empty folder that a file manager has looked at', async () => {
