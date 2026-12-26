@@ -435,7 +435,10 @@ impl<D: Desktop> Operator<D> {
                 parts.push(element.name.clone());
                 parts.extend(element.value.clone());
             }
-            waiting.extend(self.desktop.children(&element.node).unwrap_or_default().into_iter().rev());
+            // 按钮上的字是它自己的名字，不是弹窗在问什么。
+            if check_inside(element.role).is_ok() {
+                waiting.extend(self.desktop.children(&element.node).unwrap_or_default().into_iter().rev());
+            }
         }
         parts.retain(|part| !part.trim().is_empty());
         Some(clip(&parts.join(" "), protocol::DIALOG_LENGTH))

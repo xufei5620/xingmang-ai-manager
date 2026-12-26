@@ -441,6 +441,47 @@ fn reads_what_is_there_again_after_the_long_look() {
 }
 
 #[test]
+fn reads_the_button_again_as_well_when_the_click_lands_on_the_words_on_it() {
+    let mut desk = asking("第一步");
+    desk.controls.push(extra(json!({ "id": 94, "parent": 93, "window": "1009", "role": "text", "name": "取消", "bounds": { "x": 720, "y": 455, "width": 40, "height": 20 } })));
+    type Change = fn(&mut World);
+    let changes: [(Change, Result<Payload, Failure>); 3] =
+        [(|_| {}, Ok(Payload::Ack)), (|world| world.control(93).name = "付款".into(), Err(Failure::ControlChanged)), (|world| world.control(93).enabled = false, Err(Failure::ControlDisabled))];
+    for (change, expected) in changes {
+        let mut bench = Bench::begun(desk.clone());
+        let (id, nodes) = bench.tree();
+        let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.name == "取消" && node.role == Role::Button).unwrap().reference });
+        bench.shared.before(move |what, world| {
+            if what == "root" {
+                change(world);
+            }
+        });
+        assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": "取消" }, "confirmed": null })), expected);
+    }
+}
+
+#[test]
+fn does_not_click_what_it_could_not_read_before_and_can_now() {
+    let empty = |world: &mut World| world.controls.retain(|control| control.id == 2);
+    for appears in [false, true] {
+        let mut bench = Bench::begun(world());
+        bench.change(empty);
+        // Far away from the one button that is left.
+        let at = json!({ "snapshotId": take_picture(&mut bench), "x": 300, "y": 300 });
+        let mut read = 0;
+        bench.shared.before(move |what, world| {
+            read += u32::from(what == "element_at");
+            if appears && what == "element_at" && read == 2 {
+                world.controls.push(extra(json!({ "id": 60, "role": "button", "name": "提交", "bounds": { "x": 650, "y": 650, "width": 100, "height": 60 } })));
+            }
+        });
+        let answer = bench.run("click", true, json!({ "at": at, "count": 1, "expect": null, "confirmed": "unrecognized" }));
+        assert_eq!(answer, if appears { Err(Failure::ControlChanged) } else { Ok(Payload::Ack) });
+        assert_eq!(bench.journal().len(), usize::from(!appears));
+    }
+}
+
+#[test]
 fn presses_a_key_only_on_the_control_it_was_checked_for() {
     type Change = fn(&mut World);
     let changes: [Change; 4] = [|world| world.focused = Some(92), |world| world.focused = None, |world| world.control(93).name = "付款".into(), |world| world.control(93).role = Role::Link];
@@ -460,6 +501,17 @@ fn presses_a_key_only_on_the_control_it_was_checked_for() {
             assert!(bench.journal().is_empty(), "{moment} {index}");
         }
     }
+    // Another one that looks just the same is another one.
+    let mut desk = asking("确定要删除这 3 条记录吗？");
+    desk.controls.push(extra(json!({ "id": 95, "parent": 90, "window": "1009", "role": "button", "name": "取消", "bounds": { "x": 420, "y": 450, "width": 80, "height": 30 } })));
+    let mut bench = Bench::begun(desk);
+    bench.tree();
+    bench.shared.before(|what, world| {
+        if what == "root" {
+            world.focused = Some(95);
+        }
+    });
+    assert_eq!(bench.run("hotkey", true, json!({ "keys": "space", "expect": { "role": "button", "name": "取消" }, "confirmed": null })), Err(Failure::ControlChanged));
     // It could not tell where the cursor was, and at the last moment it can.
     let mut bench = Bench::begun(world());
     bench.tree();
@@ -784,7 +836,10 @@ fn writes_nothing_when_it_is_stopped_right_before_it_writes() {
             let at = bench.find("备注");
             let gate = bench.gate.clone();
             let mut landed = false;
+            let reached = Arc::new(AtomicU64::new(0));
+            let writing = reached.clone();
             bench.shared.before(move |what, _| {
+                writing.fetch_add(u64::from(what == "insert_lines"), Ordering::SeqCst);
                 if landed && what == moment {
                     if stop == "escape" { gate.shut_at_once() } else { _ = gate.touch() }
                 }
@@ -792,6 +847,8 @@ fn writes_nothing_when_it_is_stopped_right_before_it_writes() {
             });
             let answer = bench.run("type_text", true, json!({ "at": at, "text": "停了以后写的", "replace": true, "expect": { "role": "document", "name": "备注" }, "confirmed": null }));
             assert_eq!(answer, Err(expected), "{moment} {stop}");
+            // Stopped in the last look, it does not even select what is there.
+            assert_eq!(reached.load(Ordering::SeqCst), u64::from(moment == "insert_lines"), "{moment} {stop}");
             assert_eq!(bench.value(6).as_deref(), Some(""), "{moment} {stop}");
             assert!(bench.journal().is_empty(), "{moment} {stop}");
         }
