@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import type { WebContentsViewConstructorOptions } from 'electron'
+import { isolatedWindowArguments } from './isolated-window'
 import { buildWorkStorageKey } from './work-storage'
 import { createWorkResponder, isWorkAddress, openWorkView, type MediaWorkContent, type WorkContent, type WorkViewOptions } from './work-view'
 
@@ -91,6 +92,7 @@ describe('isolated work view', () => {
     const [first, second] = created.map(({ webPreferences }) => webPreferences!)
     expect(first).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, devTools: false, webSecurity: true })
     expect(first).not.toHaveProperty('preload')
+    expect(first.additionalArguments).toEqual(isolatedWindowArguments)
     expect(first.partition).toMatch(/^persist:work-[0-9a-f]{32}$/)
     expect(second.partition).toBe(first.partition)
     await vi.waitFor(() => expect(contents.loadURL).toHaveBeenCalled())

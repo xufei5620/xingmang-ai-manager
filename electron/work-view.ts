@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { WebContentsView, type BrowserWindow, type Session, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
+import { isolatedWindowArguments } from './isolated-window'
 import { workContentType, type WorkPackage } from './work-package'
 import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
@@ -206,6 +207,7 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
       navigateOnDragDrop: false,
       spellcheck: false,
       autoplayPolicy: 'user-gesture-required',
+      additionalArguments: [...isolatedWindowArguments],
     },
   })
   const contents = view.webContents
