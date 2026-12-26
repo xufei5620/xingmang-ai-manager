@@ -46,24 +46,69 @@ function discardsInGit(part: string): boolean {
   return gitDiscards.some(pattern => pattern.test(args) || pattern.test(args.split(/\s/)[0]))
 }
 
-/** Codex runs everything through the login shell. The customer's question is what is inside. */
+/**
+ * Codex runs everything through the login shell. The customer's question is
+ * what is inside, but only a shell of the system itself is known to run just
+ * that: one of the same name may lie anywhere.
+ */
 function unwrapShell(command: string): string {
-  const wrapped = /^(?:\S*\/)?(?:ba|z|da)?sh\s+-l?c\s+(?:'([^']*)'|"([^"$`\\]*)"|([\w./-]+))$/.exec(command.trim())
+  const wrapped = /^(?:\/usr)?\/bin\/(?:ba|z|da)?sh -l?c (?:'([^']*)'|"([^"$`\\!]*)"|([\w./-]+))$/.exec(command.trim())
   return wrapped ? wrapped[1] ?? wrapped[2] ?? wrapped[3] : command
 }
 
-const readers = /^(?:ls|dir|pwd|cat|type|head|tail|wc|echo|grep|rg|get-content|get-childitem|get-location|git\s+(?:status|diff|log|show|blame|rev-parse|ls-files))(?=\s|$)/i
+// Every option that may appear, per program. Many others would write a file,
+// start a program, follow links out of the project or read a list of paths.
+const count = String.raw`-\d+|-n|--lines`
+const unixReaders: Record<string, RegExp> = {
+  ls: /^-[1aAhlrRtSFd]+$/, pwd: /^-P$/, cat: /^-[nbs]+$/, echo: /^-n$/, wc: /^-[lwcm]+$/,
+  head: new RegExp(`^(?:${count}|-c)$`), tail: new RegExp(`^(?:${count}|-c)$`),
+  grep: /^-(?:[rniIHhlLcvwxEFo]+|[ABC]\d*)$/, rg: /^-(?:[nilwFScvx]+|[ABC]\d*)$/,
+  dir: /^(?!)/, type: /^(?!)/,
+}
+const gitReaders: Record<string, RegExp> = {
+  status: /^(?:-s|-b|-sb|--short|--branch|--porcelain)$/,
+  diff: /^(?:--stat|--cached|--staged|--name-only|--name-status|--no-color)$/,
+  log: /^(?:-\d+|-n|-p|--oneline|--stat|--graph|--all|--decorate|--name-only|--name-status|--no-color)$/,
+  show: /^(?:--stat|--oneline|--name-only|--name-status|--no-color)$/,
+  blame: /^(?:-w|-s)$/, 'rev-parse': /^(?:--show-toplevel|--abbrev-ref|--short)$/, 'ls-files': /^(?:-m|-o|--modified|--others|--exclude-standard)$/,
+}
+const powershellReaders: Record<string, RegExp> = {
+  'get-content': /^-(?:raw|totalcount|tail)$/i, 'get-childitem': /^-(?:recurse|force|name|file|directory)$/i, 'get-location': /^(?!)/,
+}
 
-// Only what stays inside the project and cannot start or write anything. An
-// option may do both (`git log --output`, `rg --pre`), so few are let through.
+/** Plain words only. Quotes may surround a word, never be part of it. Null for anything a shell might read differently. */
+function plainWords(command: string): string[] | null {
+  const words: string[] = []
+  for (const word of command.trim().split(/ +(?=(?:[^'"]|'[^'"]*'|"[^'"]*")*$)/)) {
+    const quoted = /^(['"])([\w ./=:+,-]*)\1$/.exec(word)
+    if (!quoted && !/^[\w./=-]+$/.test(word)) return null
+    words.push(quoted ? quoted[2] : word)
+  }
+  return words
+}
+
+// Relative, without a drive, a provider such as `env:`, a wildcard or a way up.
+function insideProject(word: string): boolean {
+  return /^[\w.][\w./-]*$/.test(word) && !word.split('/').some(part => /^\.{2,}$/.test(part))
+}
+
+/** Only what stays inside the project and cannot start or write anything. When in doubt, it does not. */
 function onlyReads(command: string): boolean {
-  const text = command.trim()
-  if (!readers.test(text) || !/^[\w./\\ =:@,'"*+-]+$/.test(text)) return false
-  return text.split(/\s+/).slice(1).every(arg => {
-    const value = arg.replace(/['"]/g, '')
-    return !/^(?:[\\/]|[a-z]:)|(?:^|[\\/=])\.\.(?:[\\/]|$)/i.test(value) && !/^--?(?:o|output|pre|ext-diff|textconv|open-files-in-pager|hostname-bin)/i.test(value)
-      && !/=[\\/]|=[a-z]:/i.test(value)
-  })
+  const words = plainWords(command)
+  if (!words) return false
+  let [name, ...rest] = words
+  let options = Object.hasOwn(unixReaders, name) ? unixReaders[name] : undefined
+  const lower = name.toLowerCase()
+  if (Object.hasOwn(powershellReaders, lower)) options = powershellReaders[lower]
+  if (name === 'git') {
+    [name, ...rest] = rest
+    options = name && Object.hasOwn(gitReaders, name) ? gitReaders[name] : undefined
+  }
+  if (!options) return false
+  // What is searched for may contain spaces. It still has to pass as a place
+  // inside the project: `grep 5 /etc/x` tells us not which word is which.
+  const searches = name === 'grep' || name === 'rg'
+  return rest.every(word => word.startsWith('-') ? options.test(word) : insideProject(searches ? word.replace(/[ ,=+]/g, '_') : word))
 }
 
 export function commandReasons(command: string, purpose?: string): ChatApprovalShowCommandReason[] {

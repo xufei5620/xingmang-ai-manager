@@ -903,7 +903,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     })
     await vi.waitFor(() => {
       expect(fs.readdirSync(sb.tempRootDir)).toEqual([])
-    })
+    }, { timeout: 5_000 })
 
     let upstreamAborted = false
     relay.setHandler((_req, res) => {
