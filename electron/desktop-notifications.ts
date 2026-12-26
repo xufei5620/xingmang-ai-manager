@@ -37,6 +37,8 @@ export interface DesktopNotificationControllerOptions {
   focusMainWindow(): unknown | Promise<unknown>
   onOpenUpdates?(): unknown | Promise<unknown>
   onError(error: unknown): void
+  /** 功能自己发的通知到了上限、开始被挡住时叫一次。 */
+  onCustomerLimited?(): void
   iconPath?: string
   /** 「自动更新」这时是否真的在起作用。不传＝关着，通知照旧说「可在「设置 › 版本更新」重启并安装」。 */
   readAutoUpdate?(): boolean
@@ -164,6 +166,7 @@ export function createDesktopNotificationController(
   // 功能自己发的单独记：发得再多，也不能把更新那几条挤掉、或者让它们再弹一次。
   const customerSeen = new Set<string>()
   const customerTimes: number[] = []
+  let customerLimited = false
   const customerActive = new Map<string, DesktopNotificationHandle>()
   const closeCustomer = (key: string) => {
     const notification = customerActive.get(key)
@@ -254,9 +257,15 @@ export function createDesktopNotificationController(
         if (!getDesktopNotificationCapability(runtime).supported) return 'unsupported'
         const key = notice.key
         if (customerSeen.has(key)) return 'duplicate'
-        const now = Date.now()
+        // 用只增不减的计时：客户把电脑时间往回调，也不会一直说到上限了。
+        const now = performance.now()
         while (customerTimes.length > 0 && now - customerTimes[0] >= customerNoticeWindowMs) customerTimes.shift()
-        if (customerTimes.length >= customerNoticeLimit) return 'limited'
+        if (customerTimes.length >= customerNoticeLimit) {
+          if (!customerLimited) options.onCustomerLimited?.()
+          customerLimited = true
+          return 'limited'
+        }
+        customerLimited = false
         while (customerActive.size >= 4) closeCustomer(customerActive.keys().next().value!)
         const notification = runtime.create({ title: notice.title.slice(0, 80), body: notice.body.slice(0, 240), silent: true, urgency: 'normal', ...(options.iconPath ? { icon: options.iconPath } : {}) })
         customerActive.set(key, notification)
@@ -272,6 +281,9 @@ export function createDesktopNotificationController(
         const failed = (error: unknown) => {
           if (!release()) return
           customerSeen.delete(key)
+          // 没弹出来的不占次数，不然连着失败几条，正常的那条也弹不出来。
+          const spent = customerTimes.indexOf(now)
+          if (spent >= 0) customerTimes.splice(spent, 1)
           report(error)
         }
         notification.on('click', () => {

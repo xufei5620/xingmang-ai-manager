@@ -93,6 +93,7 @@ export const UI_BACKEND_METHOD_IDS = [
   'account.getSession',
   'account.login',
   'account.submitTwoFactorCode',
+  'account.cancelTwoFactorLogin',
   'account.reauthenticate',
   'account.getRememberedLogin',
   'account.clearRememberedLogin',
@@ -100,6 +101,7 @@ export const UI_BACKEND_METHOD_IDS = [
   'account.register',
   'account.sendPasswordResetCode',
   'account.resetPassword',
+  'account.copyResetTemporaryPassword',
   'account.listSavedAccounts',
   'account.switchSavedAccount',
   'account.removeSavedAccount',
@@ -570,6 +572,16 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'unsupported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
     note: '仅星芒账号域支持提交两步验证码完成登录，历史账号域不支持。',
+  },
+  'account.cancelTwoFactorLogin': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'supported' },
+    note: '只放下还没输完的两步验证，不联网，不影响登录着的账号。',
+  },
+  'account.copyResetTemporaryPassword': {
+    sites: { xm: 'supported', api: 'unsupported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'supported' },
+    note: '由主进程写进剪贴板，界面拿不到明文；历史账号域没有找回密码，没有可复制的。',
   },
   'account.reauthenticate': {
     sites: { xm: 'supported', api: 'supported' },

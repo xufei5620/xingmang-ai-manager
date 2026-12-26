@@ -1,0 +1,51 @@
+import type { UiResult, UiUnsubscribe } from './common'
+
+export type UiUpdateState =
+  | { readonly status: 'current' }
+  | { readonly status: 'checking' }
+  | { readonly status: 'check-failed'; readonly message: string }
+  | { readonly status: 'available'; readonly version: string }
+  | {
+      readonly status: 'downloading'
+      readonly version: string
+      readonly percent: number
+      readonly transferredBytes: number
+      readonly totalBytes: number
+      /** 刚开始下、还算不出来时是 null。 */
+      readonly bytesPerSecond: number | null
+    }
+  | { readonly status: 'ready'; readonly version: string }
+  | { readonly status: 'failed'; readonly version: string; readonly message: string }
+
+export interface UiReleaseNote {
+  readonly version: string
+  readonly changes: ReadonlyArray<string>
+}
+
+export interface UiUpdateSnapshot {
+  readonly state: UiUpdateState
+  readonly currentVersion: string
+  /** 新版本在前，当前版本在后。没有说明的不列。 */
+  readonly releases: ReadonlyArray<UiReleaseNote>
+  /** 这一版已经停用，不更新不能继续用。 */
+  readonly required: boolean
+  /** 装更新要客户自己在系统的安装窗口里点一下，不会自动重开。 */
+  readonly needsSystemInstaller: boolean
+}
+
+export type UiUpdateErrorCode = 'NOT_READY' | 'FAILED'
+
+export interface UiUpdateChangedEvent {
+  readonly type: 'update-changed'
+  readonly snapshot: UiUpdateSnapshot
+}
+
+export interface UpdatesDomainService {
+  getState(): Promise<UiResult<UiUpdateSnapshot, UiUpdateErrorCode>>
+  /** 三个都是先回“开始了”，结果走事件。 */
+  check(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
+  download(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
+  /** 有没做完的活，主进程会先问客户一句。 */
+  install(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
+  subscribe(listener: (event: UiUpdateChangedEvent) => void): UiUnsubscribe
+}

@@ -111,6 +111,7 @@ import {
   remapCanvasProjectWorkflow,
   type ParsedCanvasProjectPackage,
 } from './canvas-project-package'
+import { isolatedWindowArguments } from './isolated-window'
 
 // Narrow, hand-maintained channel names for the canvas window's own host
 // bridge -- deliberately NOT part of ipc-contract.ts's XingmangInvokeContract
@@ -460,7 +461,8 @@ export const canvasRendererIsolation = {
   sandbox: true,
   webviewTag: false,
   navigateOnDragDrop: false,
-} as const
+  additionalArguments: [...isolatedWindowArguments],
+}
 
 /**
  * A hidden first-party renderer with the canvas's isolation settings and no preload,

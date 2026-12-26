@@ -234,6 +234,8 @@ export function createUnsupportedAccountService(): AccountDomainService {
     reauthenticate: () => unsupportedResult(),
     getRememberedLogin: () => unsupportedResult(),
     clearRememberedLogin: () => unsupportedResult(),
+    copyResetTemporaryPassword: () => unsupportedResult(),
+    cancelTwoFactorLogin: () => unsupportedResult(),
     sendRegistrationCode: () => unsupportedResult(),
     register: () => unsupportedResult(),
     sendPasswordResetCode: () => unsupportedResult(),
@@ -539,6 +541,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   // 换账号时先 quiesce，换完、没换成都要叫一次 accountSwitched 放开。登录过期不走那一段，
   // 只报账号变化，所以也看一眼当前是谁：站、人、登录代次有一样变了就叫。静默续期代次不变，不会打断回复。
   let chatPaused = false
+  let chatPausing: object | null = null
   let chatOwner = readChatOwner()
   let chatStopped: Promise<void> = Promise.resolve()
 
@@ -556,6 +559,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     const owner = readChatOwner()
     if (!always && !chatPaused && owner === chatOwner) return
     chatPaused = false
+    chatPausing = null
     chatOwner = owner
     // 登录过期、退出以后没有人：只停着，不说换了人。同一个人回来能接着聊，换成别人时对话服务自己会清。
     if (options.accountClient.getSessionState().account == null || !options.accountClient.getSessionState().authenticated) {
@@ -573,6 +577,24 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     if (!chat) return
     chatPaused = true
     chatStopped = chat.quiesce().catch((error) => {
+      options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
+    })
+  }
+
+  /**
+   * 换账号时对话排在各领域后面停：手机遥控、自动任务收尾要叫自己开的对话停下，对话服务先停的话，它们就停不成了。
+   * 等的时候换账号可能已经收场、对话也放开了，那就不能再停，不然一直停着。
+   */
+  function pauseChatAfterDomains(): void {
+    if (!domains) return pauseChat()
+    if (!chat) return
+    chatPaused = true
+    const pausing = {}
+    chatPausing = pausing
+    chatStopped = domains.quiesced().then(() => {
+      if (!chatPaused || chatPausing !== pausing) return undefined
+      return chat.quiesce()
+    }).catch((error) => {
       options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
     })
   }
@@ -645,8 +667,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     onQuiesceBeforePaymentSuspend() {
       if (disposed) return
       billingAdapter.suspendPayment()
-      pauseChat()
       domains?.beginQuiesce()
+      pauseChatAfterDomains()
     },
     async domainsQuiesced() {
       await Promise.all([chatStopped, domains?.quiesced()])

@@ -1,4 +1,5 @@
 import { discardResponseBody, raceAbort, readBoundedResponseText, requestWithAbort } from './bounded-response'
+import { workbenchBucketPreflight } from './workbench-download'
 import { compareWindowsPackageVersions } from './codex-desktop'
 import { downloadWithResume, DownloadStalledError, verifyDownloadedFile, type ResumableDownloadOptions } from './download-retry'
 import { isRecord } from './input-guards'
@@ -505,11 +506,14 @@ export async function fetchDesktopBucketResource(
   const target = validateDesktopBucketUrl(url)
   const { signal } = init
   if (isDesktopBucketIndexPath(target.pathname)) return fetchDesktopBucketTarget(target, init, fetchImplementation)
+  const preflight = workbenchBucketPreflight(fetchImplementation)
+  if (preflight) await preflight(signal)
   if (!await bucketDecision(signal, desktopBucketObjectsAllowed)) throw new DesktopBucketAccessDeniedError()
   const signer = objectSigner
   if (!signer) return fetchDesktopBucketTarget(target, init, fetchImplementation)
   const key = target.pathname.slice(1)
   for (let renewals = 0; ; renewals += 1) {
+    if (preflight) await preflight(signal)
     const signed = await bucketDecision(signal, () => signer.signedUrlFor(key, { renew: renewals > 0, signal }))
     if (signed === null) return fetchDesktopBucketTarget(target, init, fetchImplementation)
     const response = await fetchDesktopBucketTarget(validateSignedDesktopBucketUrl(signed, target), init, fetchImplementation)

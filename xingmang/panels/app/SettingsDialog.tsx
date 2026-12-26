@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useState, type KeyboardEvent, type ReactNode } from 'react'
 import emptyBird from '../assets/illustrations/empty-bird.png'
 import { Avatar } from '../ui/Avatar'
 import { IconButton } from '../ui/controls'
@@ -31,6 +31,13 @@ export function SettingsDialog({ section, openFeatures, account, onOpen, onInvit
   // 只开放了一页时，左边一列就剩一个点了没变化的按钮，不如不画。
   const navigable = profileOpen || everything.groups.flatMap(({ ids }) => ids).length > 1
 
+  /** 搜索框里有字时，第一次 Esc 清掉字，第二次才关设置。 */
+  function clearSearch(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key !== 'Escape' || event.nativeEvent.isComposing || query === '') return
+    event.stopPropagation()
+    setQuery('')
+  }
+
   return (
     <Dialog label="设置" width={navigable ? fullWidth : fullWidth - navigationWidth} className="xm-settings" closeOnScrim onClose={onClose}>
       {navigable && (
@@ -45,7 +52,7 @@ export function SettingsDialog({ section, openFeatures, account, onOpen, onInvit
             )}
             <label className="xm-settings-search">
               <Icon name="search" size={17} />
-              <input placeholder="搜索设置" value={query} onChange={(event) => setQuery(event.target.value)} />
+              <input placeholder="搜索设置" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={clearSearch} />
             </label>
             {matches.invite && (
               <button type="button" className="xm-nav-item" onClick={onInvite}>

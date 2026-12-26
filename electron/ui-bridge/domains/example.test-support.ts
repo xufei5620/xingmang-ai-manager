@@ -9,7 +9,8 @@ export interface ExampleItem {
 }
 
 export interface ExampleDomainEvent {
-  readonly type: 'items-changed'
+  /** items-changed 带整张列表，页面照着换；import-finished 只带这次导入的几条。 */
+  readonly type: 'items-changed' | 'import-finished'
   readonly sessionRevision: number
   readonly items: readonly ExampleItem[]
 }

@@ -1,0 +1,117 @@
+import type { ChatBillingSourceKind, ChatMessageAttachmentInput } from '../ui-bridge/core/chat-contract'
+import type { UiActionHint, UiResult } from '../ui-bridge/core/common'
+import type { FirstRunPendingSendDraft } from '../ui-bridge/core/first-run-contract'
+
+export interface FirstRunDispatchRequest {
+  readonly draft: FirstRunPendingSendDraft
+  /** 同一份内容重点几次都是同一个编号，对话服务据此认出是同一条，不重复扣费。 */
+  readonly clientRequestId: string
+  /** 上次已经建好、但消息没发出去的对话，重发时接着用。 */
+  readonly conversationId: string | null
+  /** 发出去之前最后问一次：账号还在、这条还没被撤回。 */
+  readonly isCurrent: () => boolean
+}
+
+export type FirstRunDispatchOutcome =
+  | { readonly ok: true; readonly conversationId: string; readonly turnId: string }
+  | {
+      readonly ok: false
+      readonly code: string
+      readonly customerMessage: string
+      readonly actionHint: UiActionHint
+      readonly conversationId: string | null
+    }
+
+/** 对话服务里用得到的两个方法，跟 native-chat/service.ts 的一致。 */
+export interface FirstRunChatPort {
+  createConversation(input: {
+    readonly providerId: string
+    readonly billingSourceKind: ChatBillingSourceKind
+    readonly projectFolderId?: string
+    readonly modelId?: string
+    readonly reasoningEffort?: string | null
+    readonly permissionMode?: FirstRunPendingSendDraft['permissionMode'] & string
+    readonly interactionMode?: FirstRunPendingSendDraft['interactionMode'] & string
+    readonly fastMode?: boolean
+  }): Promise<UiResult<{ readonly conversationId: string }>>
+  /** 客户点的发送。「没发出去」和「说不准」分开给：说不准的绝不能当成没发。 */
+  submitTurn(input: {
+    readonly conversationId: string
+    readonly clientRequestId: string
+    readonly text: string
+    readonly attachments: readonly ChatMessageAttachmentInput[]
+    readonly skillIds: readonly string[]
+  }, origin: 'home'): Promise<
+    | { readonly outcome: 'accepted'; readonly turnId: string }
+    | { readonly outcome: 'not-sent' | 'unknown'; readonly error: FirstRunChatError }
+  >
+}
+
+interface FirstRunChatError {
+  readonly code: string
+  readonly customerMessage: string
+  readonly actionHint?: UiActionHint
+}
+
+/** 工具的密钥写好没有。没写好就发，只会得到一句看不懂的错误。 */
+export type FirstRunToolReadiness = { readonly status: 'ready' } | { readonly status: 'needs-attention'; readonly reason: string }
+
+export const unconfirmedCode = 'DISPATCH_UNCONFIRMED'
+export const dispatchFailedMessage = '消息未发送，内容已保留。'
+/** 交出去以后没等到回音：说不准发没发，不说「未发送」，也不自动再发。 */
+export const dispatchUnconfirmedMessage = '未能确认消息是否已发送，请先核对对话。'
+
+export function createFirstRunDispatcher(options: {
+  readonly chat: FirstRunChatPort
+  /** 按编号取回暂存的附件；少一个都返回 null。 */
+  readonly resolveAttachments: (ids: readonly string[]) => readonly ChatMessageAttachmentInput[] | null
+  readonly whenToolReady: (providerId: string) => Promise<FirstRunToolReadiness>
+}) {
+  return async function dispatch(request: FirstRunDispatchRequest): Promise<FirstRunDispatchOutcome> {
+    const { draft } = request
+    let conversationId = request.conversationId
+
+    function failed(code: string, customerMessage: string, actionHint: UiActionHint): FirstRunDispatchOutcome {
+      return { ok: false, code, customerMessage, actionHint, conversationId }
+    }
+
+    const attachments = options.resolveAttachments(draft.attachmentIds)
+    // 附件找不齐就不发：少带一个附件发出去，客户要为一句答非所问的话付钱。
+    if (!attachments) return failed('ATTACHMENT_REJECTED', '附件已失效，请重新添加后再发送。', 'none')
+    if (draft.modelId === null) return failed('MODEL_UNAVAILABLE', '请先选择模型。', 'none')
+    if (draft.permissionMode === null) return failed('PERMISSION_MODE_REQUIRED', '请先选择权限。', 'none')
+    const readiness = await options.whenToolReady(draft.providerId)
+    if (readiness.status !== 'ready') return failed('TOOL_NOT_CONFIGURED', readiness.reason, 'configure-tool')
+    if (!request.isCurrent()) return failed('ACCOUNT_SWITCHED', dispatchFailedMessage, 'none')
+    if (conversationId === null) {
+      const created = await options.chat.createConversation({
+        providerId: draft.providerId,
+        billingSourceKind: draft.billingSourceKind,
+        ...(draft.folderId !== null ? { projectFolderId: draft.folderId } : {}),
+        modelId: draft.modelId,
+        ...(draft.reasoningEffort !== null ? { reasoningEffort: draft.reasoningEffort } : {}),
+        permissionMode: draft.permissionMode,
+        ...(draft.interactionMode !== null ? { interactionMode: draft.interactionMode } : {}),
+        ...(draft.fastMode !== null ? { fastMode: draft.fastMode } : {}),
+      })
+      if (!created.ok) return failed(created.error.code, created.error.customerMessage, created.error.actionHint ?? 'retry')
+      conversationId = created.data.conversationId
+    }
+    if (!request.isCurrent()) return failed('ACCOUNT_SWITCHED', dispatchFailedMessage, 'none')
+    let sent: Awaited<ReturnType<FirstRunChatPort['submitTurn']>>
+    try {
+      sent = await options.chat.submitTurn({
+        conversationId,
+        clientRequestId: request.clientRequestId,
+        text: draft.text,
+        attachments,
+        skillIds: draft.skillIds,
+      }, 'home')
+    } catch {
+      return failed(unconfirmedCode, dispatchUnconfirmedMessage, 'none')
+    }
+    if (sent.outcome === 'accepted') return { ok: true, conversationId, turnId: sent.turnId }
+    if (sent.outcome === 'unknown') return failed(unconfirmedCode, dispatchUnconfirmedMessage, 'none')
+    return failed(sent.error.code, sent.error.customerMessage, sent.error.actionHint ?? 'retry')
+  }
+}

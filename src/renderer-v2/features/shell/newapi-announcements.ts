@@ -1,5 +1,10 @@
 import { formatClockTime } from '../../calendar-time'
+import { timelineEntries, splitTimelineContent, timelineFreshWindowMs, type TimelineEntry, type TimelineMeta, type TimelineSource, type TimelineType } from '../../../../electron/announcement-timeline'
 import { readLocalPreference, writeLocalPreference } from '../app/preferences'
+
+// 时间线的拆分规则跟主进程共用一份（1.0 的公告提醒在主进程里判断），这里照旧转出。
+export { splitTimelineContent, timelineEntries, timelineFreshWindowMs }
+export type { TimelineEntry, TimelineMeta, TimelineSource, TimelineType }
 
 export interface LocalAnnouncementEntry { id: string; title: string; text: string }
 const maximumContentLength = 4 * 1024 * 1024
@@ -183,11 +188,6 @@ export function sameAnnouncementSnapshot(previous: { id: string; entries?: Array
     && previous.entries.every((entry, index) => entry.id === next.entries?.[index]?.id && entry.read === next.entries[index].read)
 }
 
-export type TimelineType = 'default' | 'ongoing' | 'success' | 'warning' | 'error'
-export interface TimelineSource { id: string; content: string; extra: string; publishedAt: string; type: TimelineType }
-export interface TimelineMeta { type: TimelineType; publishedAt: string; extra: string }
-export interface TimelineEntry extends LocalAnnouncementEntry { timeline: TimelineMeta }
-
 /** 和网页端圆点同一套含义：灰、蓝（进行中）、绿、橙、红。 */
 export const timelineTypeLabels: Record<TimelineType, string> = {
   default: '通知',
@@ -196,25 +196,6 @@ export const timelineTypeLabels: Record<TimelineType, string> = {
   warning: '注意',
   error: '重要',
 }
-const maximumTimelineTitleLength = 60
-/** 每个账号第一次接入时间线时，比这更早发布的只进列表、算已读，不出横条也不弹通知。 */
-export const timelineFreshWindowMs = 7 * 24 * 60 * 60 * 1000
-
-function plainTimelineLine(line: string): string {
-  return line.replace(/\*\*|__/g, '').replace(/^\s*#{1,6}\s*/, '').replace(/\s+/g, ' ').trim()
-}
-
-/** 运营约定正文第一行写成 `**标题**`：拆成标题和正文；只有一行时正文仍显示完整内容。 */
-export function splitTimelineContent(content: string): { title: string; body: string } {
-  const lines = content.split(/\r?\n/)
-  const index = lines.findIndex((line) => plainTimelineLine(line))
-  if (index < 0) return { title: '公告', body: content }
-  const characters = [...plainTimelineLine(lines[index])]
-  const title = characters.length > maximumTimelineTitleLength ? `${characters.slice(0, maximumTimelineTitleLength).join('')}…` : characters.join('')
-  const body = lines.slice(index + 1).join('\n').trim()
-  return { title, body: body || content }
-}
-
 /**
  * new-api 网页端渲染时开着 breaks，单个换行就是换行。这里把段落里的单个换行
  * 改成 Markdown 的硬换行，免得三步说明挤成一行；空行分段和代码块不动。
@@ -227,13 +208,6 @@ export function withMarkdownLineBreaks(text: string): string {
     if (fenced || next === undefined || !line.trim() || !next.trim() || /\s{2}$/.test(line)) return line
     return `${line}  `
   }).join('\n')
-}
-
-export function timelineEntries(bulletins: TimelineSource[]): TimelineEntry[] {
-  return bulletins.map(({ id, content, extra, publishedAt, type }) => {
-    const { title, body } = splitTimelineContent(content)
-    return { id, title, text: body, timeline: { type, publishedAt, extra } }
-  })
 }
 
 function pad(value: number): string { return String(value).padStart(2, '0') }

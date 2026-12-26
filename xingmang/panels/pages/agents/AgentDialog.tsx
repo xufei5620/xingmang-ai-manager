@@ -25,18 +25,18 @@ function Plain({ children }: { children: ReactNode }) {
 function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccount: boolean }) {
   const steps = installStepsFor(ownAccount)
   const current = steps.findIndex(({ id }) => id === status.step)
-  const title = status.updating ? '正在更新' : '正在安装'
+  const title = status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
   return (
     <div className="agents-card agents-installing">
       <div className="agents-installing-title"><b>{title}</b>{status.percent !== null && <span className="xm-number">{status.percent}%</span>}</div>
       <ProgressBar label={title} percent={status.percent} />
-      <ol>
+      {!status.uninstalling && <ol>
         {steps.map(({ id, label }, index) => {
           const done = index < current
           const going = index === current && status.kind === 'running'
           return <li key={id} className={classNames(done && 'done', going && 'going')} aria-current={going ? 'step' : undefined}><Icon name={done ? 'circle-check' : going ? 'loader-circle' : 'circle'} size={17} />{label}</li>
         })}
-      </ol>
+      </ol>}
     </div>
   )
 }
@@ -120,7 +120,7 @@ export function AgentDialog(props: AgentDialogProps) {
   })()
 
   const footer = (() => {
-    if (isBusy(status)) return <><span className="agents-background">可关闭此窗口，安装将在后台继续</span>{!status.uncancellable && <Button onClick={() => props.onCancel(tool.id)}>取消安装</Button>}</>
+    if (isBusy(status)) return <><span className="agents-background">可关闭此窗口，{status.uninstalling ? '卸载' : status.updating ? '更新' : '安装'}将在后台继续</span>{!status.uncancellable && <Button onClick={() => props.onCancel(tool.id)}>{status.updating ? '取消更新' : '取消安装'}</Button>}</>
     switch (status.kind) {
       case 'checking': return null
       case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
