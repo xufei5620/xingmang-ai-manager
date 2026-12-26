@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk } from '../../core/index'
+import { uiErr, uiOk, type ChatProviderCatalogSnapshot } from '../../core/index'
 import type { XingmangUiBridgeApi } from './bridge'
 import { HostApp } from './HostApp'
 import { createInitialHostState, mountHostSession, type HostUiState } from './host-state'
@@ -23,6 +23,70 @@ async function flushMicrotasks(): Promise<void> {
 
 function unsupportedResult<T>() {
   return Promise.resolve(uiErr('UNSUPPORTED', '当前版本尚未接入')) as Promise<never>
+}
+
+function createCatalogSnapshotFixture(providerId: string, modelId: string): ChatProviderCatalogSnapshot {
+  return {
+    lease: null,
+    defaultProviderId: providerId,
+    missingDefaultProviderNotice: null,
+    attachmentLimits: {
+      maxCount: 5,
+      maxSingleFileBytes: 1024 * 1024,
+      maxTotalBytes: 4 * 1024 * 1024,
+      allowedKinds: ['image', 'text', 'file'],
+    },
+    defaultProjectFolder: {
+      folderId: 'default',
+      displayName: '默认工作区',
+      isDefaultWorkspace: true,
+    },
+    refreshedAt: '2026-12-26T00:00:00.000Z',
+    providers: [
+      {
+        id: providerId,
+        displayName: providerId.toUpperCase(),
+        homepageFeatured: true,
+        availability: 'ready',
+        models: [
+          {
+            id: modelId,
+            displayName: modelId,
+            isDefault: true,
+            supportsImages: true,
+            supportsReasoningEffort: true,
+            reasoningEfforts: [{ id: 'medium', displayName: '中', isDefault: true }],
+            defaultReasoningEffort: 'medium',
+          },
+        ],
+        permissionSupport: { supported: true, modes: ['ask'], defaultMode: 'ask' },
+        interactionModeSupport: { supported: true, modes: ['default'], defaultMode: 'default' },
+        fastModeSupport: { supported: false },
+        compactionSupport: { supported: false },
+        skillSupport: { supported: false, unsupportedReason: '暂不支持' },
+        billingSource: {
+          activeSource: 'xingmang-account',
+          ownCredentialConfigured: false,
+          availableSources: [
+            {
+              kind: 'xingmang-account',
+              displayName: '星芒账号',
+              configured: true,
+              available: true,
+              supportStatus: 'supported',
+            },
+          ],
+        },
+        nativeAppAccess: {
+          storageDirectoryKind: 'tool-native-home',
+          nativeDesktopVisibility: 'visible',
+          nativeCliResumeVisibility: 'visible',
+          canForkToCli: false,
+          canOpenNativeDesktopApp: false,
+        },
+      },
+    ],
+  }
 }
 
 describe('panels 1.0 host entry', () => {
@@ -227,5 +291,274 @@ describe('panels 1.0 host entry', () => {
     expect(html).not.toContain('陶艺课预约')
 
     dispose()
+  })
+
+  it('keeps newer maximized window state when a delayed balance bootstrap settles', async () => {
+    const stateDeferred = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['window']['getState']>>>()
+    const balanceDeferred = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['billing']['getBalance']>>>()
+    const listeners: { window: ((event: unknown) => void) | null } = { window: null }
+
+    const bridge = {
+      window: {
+        getState: () => stateDeferred.promise,
+        minimize: async () => uiOk({ minimized: true as const }),
+        toggleMaximize: async () => uiOk({ maximized: true }),
+        close: async () => uiOk({ closed: true as const }),
+        reportReady: async () => uiOk({ recorded: true as const }),
+        subscribe: (fn: (event: unknown) => void) => {
+          listeners.window = fn
+          return () => {
+            listeners.window = null
+          }
+        },
+      },
+      account: { getSession: () => unsupportedResult(), subscribe: () => () => undefined },
+      billing: { getBalance: () => balanceDeferred.promise, subscribe: () => () => undefined },
+      chat: { listProviders: () => unsupportedResult(), subscribe: () => () => undefined },
+    } as unknown as XingmangUiBridgeApi
+
+    let state = createInitialHostState()
+    const dispose = mountHostSession(bridge, {
+      updateState(updater) {
+        state = updater(state)
+      },
+      scheduleReadyFrame(cb) {
+        cb()
+        return () => undefined
+      },
+    })
+
+    stateDeferred.resolve(uiOk({ platform: 'windows', maximized: false, theme: 'light' }))
+    await flushMicrotasks()
+    expect(state.maximized).toBe(false)
+
+    // 余额仍挂起时用户最大化窗口，随后余额落定不得把窗口状态盖回非最大化。
+    listeners.window?.({
+      type: 'state-changed',
+      state: { platform: 'windows', maximized: true, theme: 'dark' },
+    })
+    expect(state.maximized).toBe(true)
+    expect(state.theme).toBe('dark')
+
+    balanceDeferred.resolve(uiOk({
+      siteId: 'xm',
+      quota: 5_000_000,
+      usedQuota: 0,
+      quotaPerUnit: 500_000,
+      quotaDisplayType: 'USD',
+      usdExchangeRate: 1,
+      displayAmount: 10,
+    }))
+    await flushMicrotasks()
+
+    expect(state.maximized).toBe(true)
+    expect(state.theme).toBe('dark')
+    expect(state.balance).toBe('10.00')
+    dispose()
+  })
+
+  it('discards stale account, balance, and provider bootstrap results after logout while balance is pending', async () => {
+    const sessionDeferred = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['account']['getSession']>>>()
+    const balanceDeferred = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['billing']['getBalance']>>>()
+    const providersDeferred = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['chat']['listProviders']>>>()
+    const listeners: { account: ((event: unknown) => void) | null } = { account: null }
+
+    const bridge = {
+      window: {
+        getState: async () => uiOk({ platform: 'windows' as const, maximized: false, theme: 'light' as const }),
+        reportReady: async () => uiOk({ recorded: true as const }),
+        subscribe: () => () => undefined,
+      },
+      account: {
+        getSession: () => sessionDeferred.promise,
+        subscribe: (fn: (event: unknown) => void) => {
+          listeners.account = fn
+          return () => {
+            listeners.account = null
+          }
+        },
+      },
+      billing: {
+        getBalance: () => balanceDeferred.promise,
+        subscribe: () => () => undefined,
+      },
+      chat: {
+        listProviders: () => providersDeferred.promise,
+        subscribe: () => () => undefined,
+      },
+    } as unknown as XingmangUiBridgeApi
+
+    let state = createInitialHostState()
+    const dispose = mountHostSession(bridge, {
+      updateState(updater) {
+        state = updater(state)
+      },
+      scheduleReadyFrame: () => () => undefined,
+    })
+
+    // 账号/余额/模型首屏请求尚未回来时先触发退出或切号重置，随后旧结果全部晚到均须作废。
+    listeners.account?.({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+
+    sessionDeferred.resolve(uiOk({
+      authenticated: true,
+      sessionRevision: 1,
+      lease: null,
+      account: { userId: 9, username: 'old', displayName: '旧账号', group: 'default' },
+      restoring: null,
+      expiredNotice: null,
+      pendingTwoFactor: null,
+      sessionOnly: false,
+      capabilities: {
+        accountKind: 'xingmang' as const,
+        supportsPasswordLogin: true,
+        supportsVerificationCodeLogin: false,
+        supportsRegistration: true,
+        requiresRegistrationEmailCode: false,
+        supportsPasswordReset: true,
+        supportsTwoFactorLogin: true,
+        supportsSavedAccountSwitch: true,
+        supportsDisplayNameUpdate: true,
+        supportsChangePassword: true,
+        supportsPersistentSession: true,
+        supportsRememberLogin: true,
+        supportsLoginDevices: true,
+        passwordMinLength: 8,
+        passwordMaxLength: 64,
+      },
+    }))
+    balanceDeferred.resolve(uiOk({
+      siteId: 'xm',
+      quota: 5_000_000,
+      usedQuota: 0,
+      quotaPerUnit: 500_000,
+      quotaDisplayType: 'USD',
+      usdExchangeRate: 1,
+      displayAmount: 10,
+    }))
+    providersDeferred.resolve(uiOk(createCatalogSnapshotFixture('claude', 'sonnet')))
+    await flushMicrotasks()
+
+    expect(state.authenticated).toBe(false)
+    expect(state.accountName).toBe('未登录')
+    expect(state.balance).toBeNull()
+    expect(state.providers).toEqual([])
+    expect(state.providerId).toBe('')
+    dispose()
+  })
+
+  it('never lets delayed window.getState or chat.listProviders overwrite newer domain subscription events', async () => {
+    const slowWindow = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['window']['getState']>>>()
+    const slowListeners: { window: ((event: unknown) => void) | null } = { window: null }
+    const slowBridge = {
+      window: {
+        getState: () => slowWindow.promise,
+        reportReady: async () => uiOk({ recorded: true as const }),
+        subscribe: (fn: (event: unknown) => void) => {
+          slowListeners.window = fn
+          return () => {
+            slowListeners.window = null
+          }
+        },
+      },
+      account: { getSession: () => unsupportedResult(), subscribe: () => () => undefined },
+      billing: { getBalance: () => unsupportedResult(), subscribe: () => () => undefined },
+      chat: { listProviders: () => unsupportedResult(), subscribe: () => () => undefined },
+    } as unknown as XingmangUiBridgeApi
+
+    let slowState = createInitialHostState()
+    const disposeSlow = mountHostSession(slowBridge, {
+      updateState(updater) {
+        slowState = updater(slowState)
+      },
+      scheduleReadyFrame: () => () => undefined,
+    })
+
+    slowListeners.window?.({
+      type: 'state-changed',
+      state: { platform: 'windows', maximized: true, theme: 'dark' },
+    })
+    slowWindow.resolve(uiOk({ platform: 'windows', maximized: false, theme: 'light' }))
+    await flushMicrotasks()
+
+    expect(slowState.maximized).toBe(true)
+    expect(slowState.theme).toBe('dark')
+    disposeSlow()
+
+    // chat.listProviders 晚于 providers-changed 返回时，不得覆盖最新模型目录。
+    const chatDeferred = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['chat']['listProviders']>>>()
+    const chatListeners: { chat: ((event: unknown) => void) | null } = { chat: null }
+    const chatBridge = {
+      ...slowBridge,
+      window: {
+        getState: () => unsupportedResult(),
+        reportReady: async () => uiOk({ recorded: true as const }),
+        subscribe: () => () => undefined,
+      },
+      chat: {
+        listProviders: () => chatDeferred.promise,
+        subscribe: (fn: (event: unknown) => void) => {
+          chatListeners.chat = fn
+          return () => {
+            chatListeners.chat = null
+          }
+        },
+      },
+    } as unknown as XingmangUiBridgeApi
+
+    let chatState = createInitialHostState()
+    const disposeChat = mountHostSession(chatBridge, {
+      updateState(updater) {
+        chatState = updater(chatState)
+      },
+      scheduleReadyFrame: () => () => undefined,
+    })
+
+    chatListeners.chat?.({
+      type: 'providers-changed',
+      sessionRevision: 1,
+      snapshot: createCatalogSnapshotFixture('codex', 'gpt-5'),
+    })
+    chatDeferred.resolve(uiOk(createCatalogSnapshotFixture('claude', 'sonnet')))
+    await flushMicrotasks()
+
+    expect(chatState.providerId).toBe('codex')
+    expect(chatState.providers.map((provider) => provider.id)).toEqual(['codex'])
+    disposeChat()
+
+    // billing/account 触发 account-scope-reset 后，晚到的 chat.listProviders 不得回填旧模型列表。
+    const resetChatDeferred = createDeferred<Awaited<ReturnType<XingmangUiBridgeApi['chat']['listProviders']>>>()
+    const resetBillingListeners: { billing: ((event: unknown) => void) | null } = { billing: null }
+    const resetChatBridge = {
+      ...chatBridge,
+      billing: {
+        getBalance: () => unsupportedResult(),
+        subscribe: (fn: (event: unknown) => void) => {
+          resetBillingListeners.billing = fn
+          return () => {
+            resetBillingListeners.billing = null
+          }
+        },
+      },
+      chat: {
+        listProviders: () => resetChatDeferred.promise,
+        subscribe: () => () => undefined,
+      },
+    } as unknown as XingmangUiBridgeApi
+
+    let resetChatState = createInitialHostState()
+    const disposeResetChat = mountHostSession(resetChatBridge, {
+      updateState(updater) {
+        resetChatState = updater(resetChatState)
+      },
+      scheduleReadyFrame: () => () => undefined,
+    })
+
+    resetBillingListeners.billing?.({ type: 'account-scope-reset', sessionRevision: 3, lease: null })
+    resetChatDeferred.resolve(uiOk(createCatalogSnapshotFixture('claude', 'sonnet')))
+    await flushMicrotasks()
+
+    expect(resetChatState.providerId).toBe('')
+    expect(resetChatState.providers).toEqual([])
+    disposeResetChat()
   })
 })

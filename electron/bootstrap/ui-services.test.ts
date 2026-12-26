@@ -3,10 +3,14 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { App, BrowserWindow, IpcMain, NativeTheme } from 'electron'
 import { createAccountWorkGate } from '../account-work-gate'
 import type { BillingAdapterOptions } from '../adapters/billing'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
-import { uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
+import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
+import { installPlatformAppearanceObserver } from '../platform/install-system-api'
+import { uiBridgeEventChannels, uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
+import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
 import {
   createUnsupportedAccountService,
@@ -440,5 +444,114 @@ describe('ui-services bootstrap host', () => {
     expect(harness.unregisterSpy).toHaveBeenCalledOnce()
     expect(harness.fakeBillingAdapter.dispose).toHaveBeenCalledOnce()
     expect(harness.win.listenerCount('focus')).toBe(0)
+  })
+
+  it('produces a 1.0 window state-changed event when nativeTheme updates under installPlatformAppearanceObserver', async () => {
+    const dir = await makeTempUserDataDir()
+    await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({
+      version: 2,
+      workspace: dir,
+      theme: 'system',
+    }))
+    await fs.writeFile(path.join(dir, 'platform-settings.json'), JSON.stringify({
+      version: 1,
+      themePreference: 'system',
+      highContrast: false,
+    }))
+
+    const app = Object.assign(new EventEmitter(), {
+      getPath: vi.fn(() => dir),
+    })
+    const nativeTheme = Object.assign(new EventEmitter(), {
+      themeSource: 'system' as const,
+      shouldUseDarkColors: false,
+      shouldUseHighContrastColors: false,
+    })
+    const win = new FakeWindow()
+    const fakeMainWindow = Object.assign(win, {
+      webContents: {
+        ...win.webContents,
+        getType: () => 'window',
+      },
+      getTitle: () => '星芒AI管理工具',
+      getParentWindow: () => null,
+    })
+    const fakeIpcMain = {
+      handle: vi.fn(),
+      removeHandler: vi.fn(),
+    } as unknown as IpcMain
+
+    const uiShell = resolveUiShellSelection({
+      isPackaged: false,
+      metadata: { xingmangUi: '1.0' },
+      env: { XINGMANG_UI: '1.0' },
+      userDataDirectory: dir,
+      appRootDirectory: 'C:\\app',
+      mainDirectory: 'C:\\app\\dist-electron',
+    })
+
+    let latestTheme: 'light' | 'dark' = 'light'
+    const host = createUiServicesHost({
+      uiShell,
+      userDataDirectory: dir,
+      urlPolicy: { rendererRoot: 'C:\\app\\dist-panels', packagedBaseUrl: 'xingmang://app/' },
+      runtimeLog: { log: vi.fn(), exception: vi.fn() },
+      mainWindow: () => fakeMainWindow as unknown as UiWindowTarget,
+      readTheme: () => latestTheme,
+      platform: 'win32',
+      accountClient: createFakeAccountClient(),
+      assertReady: vi.fn(),
+      accountWork: createAccountWorkGate({ assertReady: () => {}, revision: () => 1 }),
+      accountSessionReady: Promise.resolve(),
+      paymentWindow: { open: vi.fn(), openUrl: vi.fn(), close: vi.fn(), isOpen: () => false },
+      onAccountBalance: vi.fn(),
+      onRendererActivity: vi.fn(),
+      relaunchApp: async () => true,
+      billingAdapterFactory: () => ({
+        service: {
+          subscribe: vi.fn(() => () => {}),
+        } as never,
+        onPaymentTerminal: vi.fn(),
+        onSessionChanged: vi.fn(),
+        suspendPayment: vi.fn(),
+        resumePayment: vi.fn(),
+        startBalanceRefresh: vi.fn(),
+        setForeground: vi.fn(),
+        onOnline: vi.fn(),
+        onAccountUsageChanged: vi.fn(),
+        dispose: vi.fn(),
+      }) as never,
+      registerBridge: (bridgeOptions) => registerUiBridgeHandlers({ ...bridgeOptions, ipcMain: fakeIpcMain }),
+    })
+
+    const detachAppearance = attachAppearanceChangeListener((appearance) => {
+      latestTheme = appearance.theme
+      host.onThemeChanged(appearance.theme)
+    })
+    const disposeObserver = installPlatformAppearanceObserver({
+      app: app as unknown as App,
+      nativeTheme: nativeTheme as unknown as NativeTheme,
+    })
+
+    try {
+      host.attachWindow(fakeMainWindow as unknown as UiWindowTarget)
+      app.emit('browser-window-created', {}, fakeMainWindow as unknown as BrowserWindow)
+      await Promise.resolve()
+
+      nativeTheme.shouldUseDarkColors = true
+      nativeTheme.emit('updated')
+
+      expect(vi.mocked(win.webContents.mainFrame.send)).toHaveBeenCalledWith(
+        uiBridgeEventChannels.windowEvent,
+        {
+          type: 'state-changed',
+          state: { platform: 'windows', maximized: false, theme: 'dark' },
+        },
+      )
+    } finally {
+      disposeObserver()
+      detachAppearance()
+      host.dispose()
+    }
   })
 })

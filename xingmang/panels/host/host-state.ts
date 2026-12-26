@@ -187,13 +187,27 @@ export function mountHostSession(
   let cancelFrame: (() => void) | null = null
   const scheduleFrame = options.scheduleReadyFrame ?? scheduleNextPaint
 
+  // 按域记录是否在初始读取落定前已收到更晚的推送/重置事件，避免慢速 bootstrap 覆盖较新的订阅状态。
+  let windowUpdatedByEvent = false
+  let accountUpdatedByEvent = false
+  let billingUpdatedByEvent = false
+  let chatUpdatedByEvent = false
+
   const applyIfAlive = (updater: (current: HostUiState) => HostUiState) => {
     if (!disposed) options.updateState(updater)
+  }
+
+  const applyAccountScopeReset = () => {
+    accountUpdatedByEvent = true
+    billingUpdatedByEvent = true
+    chatUpdatedByEvent = true
+    applyIfAlive((current) => resetAccountScope(current))
   }
 
   const unsubscribes = [
     bridge.window.subscribe((event) => {
       if (event.type === 'state-changed') {
+        windowUpdatedByEvent = true
         applyIfAlive((current) => ({
           ...current,
           platform: event.state.platform,
@@ -204,20 +218,27 @@ export function mountHostSession(
     }),
     bridge.account.subscribe((event: AccountDomainEvent) => {
       if (event.type === 'session-changed') {
+        accountUpdatedByEvent = true
+        if (!event.session.authenticated || !event.session.account) {
+          billingUpdatedByEvent = true
+          chatUpdatedByEvent = true
+        }
         applyIfAlive((current) => applySessionSnapshot(current, event.session))
       } else if (event.type === 'account-scope-reset' || event.type === 'session-expired') {
-        applyIfAlive((current) => resetAccountScope(current))
+        applyAccountScopeReset()
       }
     }),
     bridge.billing.subscribe((event: BillingDomainEvent) => {
       if (event.type === 'balance-changed') {
+        billingUpdatedByEvent = true
         applyIfAlive((current) => applyBalanceSnapshot(current, event.balance))
       } else if (event.type === 'account-scope-reset') {
-        applyIfAlive((current) => resetAccountScope(current))
+        applyAccountScopeReset()
       }
     }),
     bridge.chat.subscribe((event: ChatDomainEvent) => {
       if (event.type === 'providers-changed') {
+        chatUpdatedByEvent = true
         const mapped = event.snapshot.providers.map(toComposerProvider)
         applyIfAlive((current) => ({
           ...current,
@@ -227,48 +248,63 @@ export function mountHostSession(
             : event.snapshot.defaultProviderId ?? '',
         }))
       } else if (event.type === 'account-scope-reset') {
-        applyIfAlive((current) => resetAccountScope(current))
+        applyAccountScopeReset()
       }
     }),
   ]
 
   async function bootstrap(): Promise<void> {
-    const [windowResult, sessionResult, balanceResult, providersResult] = await Promise.allSettled([
-      bridge.window.getState(),
-      bridge.account.getSession(),
-      bridge.billing.getBalance(),
-      bridge.chat.listProviders(),
-    ])
-    if (disposed) return
+    const windowRead = bridge.window.getState()
+      .then((result) => {
+        if (disposed || windowUpdatedByEvent || !result.ok) return
+        const state = result.data
+        applyIfAlive((current) => ({
+          ...current,
+          platform: state.platform,
+          maximized: state.maximized,
+          theme: state.theme,
+        }))
+      })
+      .catch(() => undefined)
 
-    applyIfAlive((current) => {
-      let next = current
-      if (windowResult.status === 'fulfilled' && windowResult.value.ok) {
-        next = {
-          ...next,
-          platform: windowResult.value.data.platform,
-          maximized: windowResult.value.data.maximized,
-          theme: windowResult.value.data.theme,
+    const sessionRead = bridge.account.getSession()
+      .then((result) => {
+        if (disposed || accountUpdatedByEvent || !result.ok) return
+        const session = result.data
+        applyIfAlive((current) => applySessionSnapshot(current, session))
+      })
+      .catch(() => undefined)
+
+    const balanceRead = bridge.billing.getBalance()
+      .then((result) => {
+        if (disposed || billingUpdatedByEvent) return
+        if (result.ok) {
+          const balance = result.data
+          applyIfAlive((current) => applyBalanceSnapshot(current, balance))
+        } else {
+          applyIfAlive((current) => ({ ...current, balanceLoading: false }))
         }
-      }
-      if (sessionResult.status === 'fulfilled' && sessionResult.value.ok) {
-        next = applySessionSnapshot(next, sessionResult.value.data)
-      }
-      if (balanceResult.status === 'fulfilled' && balanceResult.value.ok) {
-        next = applyBalanceSnapshot(next, balanceResult.value.data)
-      } else if (balanceResult.status === 'fulfilled' && !balanceResult.value.ok) {
-        next = { ...next, balanceLoading: false }
-      }
-      if (providersResult.status === 'fulfilled' && providersResult.value.ok) {
-        const mapped = providersResult.value.data.providers.map(toComposerProvider)
-        next = {
-          ...next,
+      })
+      .catch(() => {
+        if (disposed || billingUpdatedByEvent) return
+        applyIfAlive((current) => ({ ...current, balanceLoading: false }))
+      })
+
+    const providersRead = bridge.chat.listProviders()
+      .then((result) => {
+        if (disposed || chatUpdatedByEvent || !result.ok) return
+        const snapshot = result.data
+        const mapped = snapshot.providers.map(toComposerProvider)
+        applyIfAlive((current) => ({
+          ...current,
           providers: mapped,
-          providerId: providersResult.value.data.defaultProviderId ?? '',
-        }
-      }
-      return next
-    })
+          providerId: snapshot.defaultProviderId ?? '',
+        }))
+      })
+      .catch(() => undefined)
+
+    await Promise.allSettled([windowRead, sessionRead, balanceRead, providersRead])
+    if (disposed) return
 
     cancelFrame = scheduleFrame(() => {
       if (disposed || readyReported) return

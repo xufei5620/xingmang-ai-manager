@@ -4,7 +4,7 @@ import { app, ipcMain, nativeTheme } from 'electron'
 import { resolveActiveUiMode, type PackageUiMetadata } from '../package-ui'
 import { readUiTrialPreferenceSync } from '../ui-trial-preference'
 import { installRendererV2Platform } from './renderer-v2'
-import { installPlatformSystemApi } from './install-system-api'
+import { installPlatformAppearanceObserver, installPlatformSystemApi } from './install-system-api'
 import { platformAuditLogger } from './runtime-log-bridge'
 
 const applicationPackage = require('../../package.json') as PackageUiMetadata
@@ -33,6 +33,12 @@ if (rendererV2Enabled) {
     }),
     log: platformAuditLogger(),
     onError: (error) => console.error('[renderer-v2 platform]', error instanceof Error ? error.message : 'Platform service failed'),
+  })
+} else if (uiMode.activeUi === '1.0') {
+  installPlatformAppearanceObserver({
+    app,
+    nativeTheme,
+    onError: (error) => console.error('[1.0 platform appearance]', error instanceof Error ? error.message : 'Appearance observer failed'),
   })
 }
 require('../main')
