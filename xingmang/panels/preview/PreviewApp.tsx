@@ -5,7 +5,9 @@ import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
 import { defaultPinnedAppIds, pinnedSidebarApps, sidebarApps } from '../app/navigation'
-import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
+import { describePage, enterPage, leavePage, pageBehind, switchPage, type PageTrail } from '../app/page-trail'
+import { firstVisit, goToPage, markPageFailed } from '../app/page-visit'
+import { PageBoundary } from '../app/PageBoundary'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
 import { settingsSectionIds } from '../app/settings'
@@ -22,7 +24,8 @@ import { HomePage } from '../pages/home/HomePage'
 import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
-import { useToast } from '../ui/Toast'
+import { useToast, type ToastMessage } from '../ui/Toast'
+import { BrokenPage } from './BrokenPage'
 import type { HomeExtras, PreviewContext } from './preview-page'
 import { findPreviewPage, scenarios } from './scenarios'
 
@@ -67,19 +70,37 @@ function UnfinishedPage({ title, onHome }: { title: string; onHome(): void }) {
   )
 }
 
+interface PreviewStart {
+  scenario: string
+  /** 换画面时把客户选的外观带过去。 */
+  theme?: ThemeChoice
+  toast?: ToastMessage
+  visit: number
+}
+
 /** 用示例数据把画面跑起来：给截图比对用，也给人点着看。不联网，不读任何真实数据。 */
 export function PreviewApp() {
+  const [start, setStart] = useState<PreviewStart>(() => ({ scenario: new URLSearchParams(window.location.search).get('scenario') ?? '', visit: 0 }))
+  return <PreviewWindow key={start.visit} start={start} onRestart={(next) => setStart(({ visit }) => ({ ...next, visit: visit + 1 }))} />
+}
+
+function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(next: Omit<PreviewStart, 'visit'>): void }) {
   const parameters = useMemo(() => new URLSearchParams(window.location.search), [])
-  const scenario = scenarios[parameters.get('scenario') ?? ''] ?? {}
+  const scenario = scenarios[start.scenario] ?? {}
   const host = window.xingmangPreview ?? browserHost
   const openFeatures = scenario.openFeatures ?? allFeatures
   const requested = parameters.get('platform')
   const platform = requested === 'macos' || requested === 'linux' ? requested : host.platform
 
-  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(scenario.theme ?? 'light')
+  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(start.theme ?? scenario.theme ?? 'light')
   const [panel, setPanel] = useState(scenario.panel)
   const [trail, setTrail] = useState(() => switchPage(scenario.place === 'main' && scenario.pageId ? scenario.pageId : 'home'))
   const activeId = trail.current
+  const [page, setPage] = useState(() => firstVisit(activeId))
+  function move(next: PageTrail) {
+    setTrail(next)
+    setPage((current) => goToPage(current, next.current))
+  }
   const [overId, setOverId] = useState(scenario.place === 'over' || scenario.place === 'settings' ? scenario.pageId : undefined)
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
@@ -90,7 +111,6 @@ export function PreviewApp() {
   const [messages, setMessages] = useState(scenario.messages ?? sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
-  const [pageFailed, setPageFailed] = useState(scenario.pageFailed ?? false)
   const [loginError, setLoginError] = useState<string>()
   const [teamworkEnabled, setTeamworkEnabled] = useState(true)
   const [folderId, setFolderId] = useState(scenario.folderId ?? null)
@@ -104,7 +124,7 @@ export function PreviewApp() {
     if (place === 'over' || place === 'settings') setOverId(id)
     else if (place === 'main' || (place === undefined && searchEntries.some((entry) => entry.id === id))) {
       setOverId(undefined)
-      setTrail((current) => from === 'sidebar' ? switchPage(id) : enterPage(current, id))
+      move(from === 'sidebar' ? switchPage(id) : enterPage(trail, id))
     } else notYet()
   }
   const agentsRef = useRef<HTMLButtonElement>(null)
@@ -128,7 +148,8 @@ export function PreviewApp() {
   }, [balanceReload])
 
   useEffect(() => {
-    if (scenario.toast) showToast(scenario.toast)
+    const firstToast = start.toast ?? scenario.toast
+    if (firstToast) showToast(firstToast)
     const steps = scenario.open === undefined ? [] : [scenario.open].flat()
     let next = 0
     let frame = 0
@@ -145,7 +166,7 @@ export function PreviewApp() {
     }
     frame = requestAnimationFrame(clickNext)
     return () => cancelAnimationFrame(frame)
-  }, [scenario, showToast])
+  }, [scenario, start, showToast])
 
   const closePanel = () => setPanel(undefined)
   const popoverSide = narrow ? 'collapsed' as const : 'expanded' as const
@@ -197,7 +218,7 @@ export function PreviewApp() {
     closeDialog()
     goTo(id, 'sidebar')
   }
-  const goBack = () => setTrail(leavePage)
+  const goBack = () => move(leavePage(trail))
   const highlightId = findPreviewPage(activeId)?.highlightId ?? activeId
 
   const context: PreviewContext = {
@@ -214,6 +235,7 @@ export function PreviewApp() {
     onPinnedAppsChange: setPinnedAppIds,
     back: { label: describePage(pageBehind(trail)), shortcut: platform === 'macos' ? '⌘[' : 'Alt ←', onBack: goBack },
     close: () => setOverId(undefined),
+    restart: (name, toast) => onRestart({ scenario: name, theme: themeChoice, toast }),
   }
 
   if (scenario.place === 'window') return scenario.draw?.(context)
@@ -232,12 +254,12 @@ export function PreviewApp() {
       theme={theme}
       insideApp={sidebarApps.some(({ id }) => id === highlightId)}
       onBack={activeId === 'home' ? undefined : goBack}
-      overHero={!pageFailed && (activeId === 'home' || Boolean(findPreviewPage(activeId)?.overHero))}
+      overHero={!page.failed && (activeId === 'home' || Boolean(findPreviewPage(activeId)?.overHero))}
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
       agentsRef={agentsRef}
-      overlays={activeId === 'home' && !pageFailed && !dialog && !panel && overId === undefined && home.agentsNotice}
+      overlays={activeId === 'home' && !page.failed && !dialog && !panel && overId === undefined && home.agentsNotice}
       toast={toast}
       onToastDismiss={dismissToast}
       sidebar={{
@@ -245,7 +267,7 @@ export function PreviewApp() {
         entries: sidebarEntries,
         apps: pinnedSidebarApps(pinnedAppIds, highlightId),
         account,
-        activeId: pageFailed ? '' : highlightId,
+        activeId: page.failed ? '' : highlightId,
         counts: scenario.counts,
         agentsMark: activeId === 'home' ? undefined : home.agentsMark,
         agentsHighlighted: activeId === 'home' && Boolean(home.agentsNotice),
@@ -261,7 +283,12 @@ export function PreviewApp() {
         onNoticeAction: notYet,
       }}
     >
-      {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : activeId !== 'home' ? <Fragment key={activeId}>{drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} />}</Fragment> : <HomePage
+      <PageBoundary
+        key={page.visit}
+        onFail={() => setPage((current) => markPageFailed(current, page.visit))}
+        failure={<PageError onReload={() => move(trail)} onHome={() => move(switchPage('home'))} onSupport={notYet} />}
+      >
+        {scenario.pageFailed && page.visit === 0 ? <BrokenPage /> : activeId !== 'home' ? drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} /> : <HomePage
         openFeatures={openFeatures}
         dark={theme === 'dark'}
         now={now}
@@ -279,6 +306,7 @@ export function PreviewApp() {
         onMoreIdeas={notYet}
         onAllWorks={notYet}
       />}
+      </PageBoundary>
       {overId !== undefined && (settingsSection
         ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={goTo} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
@@ -301,13 +329,13 @@ export function PreviewApp() {
             openFeatures={openFeatures}
             account={account}
             showBalance={narrow}
-            rewardLabel="可用返利 ¥12.00"
+            rewardLabel="可用返利 $12.00"
             updateLabel="1.0.1 可更新"
             themeChoice={themeChoice}
             onThemeChange={setThemeChoice}
             onOpen={closePanel}
             onSwitchAccount={closePanel}
-            onSignOut={closePanel}
+            onSignOut={() => onRestart({ scenario: '登录6_退出后', theme: themeChoice })}
           />
         </Popover>
       )}

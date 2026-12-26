@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { IconName } from '../ui/Icon'
-import type { OpenFeatures, SidebarPageId } from './features'
+import type { OpenFeatures, SidebarAppId, SidebarPageId } from './features'
 
 export type ThemeChoice = 'light' | 'dark' | 'auto'
 export type DesktopPlatform = 'windows' | 'macos' | 'linux'
@@ -11,9 +11,12 @@ export interface SidebarEntry {
   icon: IconName
 }
 
-export interface SidebarApp extends SidebarEntry {
+export interface SidebarApp extends Omit<SidebarEntry, 'id'> {
+  id: SidebarAppId
   /** 应用图标的底色，一段 CSS 渐变。 */
   background: string
+  /** 图标的颜色，底色浅的（比如客户的作品）才给，不给是白色。 */
+  color?: string
 }
 
 export interface SidebarAccount {
@@ -44,7 +47,7 @@ export interface SidebarProps {
   apps: ReadonlyArray<SidebarApp>
   account: SidebarAccount
   /** 各入口右边的待处理件数，没有的不写。 */
-  counts?: Readonly<Partial<Record<SidebarPageId, number>>>
+  counts?: Readonly<Partial<Record<SidebarAppId, number>>>
   activeId: string
   collapsed: boolean
   theme: 'light' | 'dark'
@@ -56,7 +59,7 @@ export interface SidebarProps {
   openPanel?: 'account' | 'messages'
   /** 搜索的快捷键怎么写，Mac 和别的系统不一样。 */
   searchShortcut?: string
-  onNavigate(id: SidebarPageId): void
+  onNavigate(id: SidebarAppId): void
   onBrand(): void
   onSearch(): void
   onRecharge(): void

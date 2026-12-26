@@ -19,10 +19,19 @@ export function enterPage(trail: PageTrail, id: string): PageTrail {
   return { current: id, behind: [...trail.behind, trail.current] }
 }
 
+/** 左侧栏和搜索里没有、只能从别的页面进去的几页，各自的上一级。 */
+const parentPages: Readonly<Record<string, string>> = {
+  conversation: 'history',
+  teamwork: 'history',
+  diagnosis: 'help',
+  logs: 'help',
+  'help-article': 'help',
+}
+
 /** 从通知、快捷键直接打开时没有来路，就回它的上一级。 */
 function parentPageOf(id: string): string {
   if (sidebarApps.some((app) => app.id === id)) return 'apps'
-  return id === 'conversation' ? 'history' : 'home'
+  return parentPages[id] ?? 'home'
 }
 
 export function pageBehind(trail: PageTrail): string {
@@ -33,6 +42,8 @@ export function leavePage(trail: PageTrail): PageTrail {
   return { current: pageBehind(trail), behind: trail.behind.slice(0, -1) }
 }
 
+const innerPageLabels: Readonly<Record<string, string>> = { home: '首页', diagnosis: '检测修复', logs: '运行日志', 'help-article': '解决步骤' }
+
 export function describePage(id: string): string {
-  return id === 'home' ? '首页' : pageSearchEntries.find((entry) => entry.id === id)?.label ?? '上一页'
+  return innerPageLabels[id] ?? pageSearchEntries.find((entry) => entry.id === id)?.label ?? '上一页'
 }

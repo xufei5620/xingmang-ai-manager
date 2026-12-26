@@ -13,7 +13,7 @@ export const sidebarEntries: ReadonlyArray<SidebarEntry> = [
 ]
 
 /** 应用中心里的全部应用。左侧栏显示哪几个由客户定，见 `pinnedSidebarApps`。 */
-export const sidebarApps: ReadonlyArray<SidebarApp> = [
+export const sidebarApps: ReadonlyArray<SidebarApp & SidebarEntry> = [
   { id: 'coding', label: '智能编程', icon: 'terminal', background: 'linear-gradient(150deg, #3f6fb0, #142c52)' },
   { id: 'canvas', label: '无限画布', icon: 'brush', background: 'linear-gradient(150deg, #ffbd85, #e4653f)' },
   { id: 'bots', label: 'Bot', icon: 'bird', background: 'linear-gradient(150deg, #f7c04a, #c9770c)' },
@@ -25,10 +25,11 @@ export const sidebarApps: ReadonlyArray<SidebarApp> = [
 /** 客户没改过时，左侧栏显示的应用。 */
 export const defaultPinnedAppIds: ReadonlyArray<string> = ['coding', 'canvas', 'bots', 'group-chat', 'mail']
 
-/** 打开没加到左侧栏的应用时，它临时排在最后，不然左边没有一项是亮的；离开就收走。 */
-export function pinnedSidebarApps(pinnedIds: ReadonlyArray<string>, activeId: string): ReadonlyArray<SidebarApp> {
+/** 打开没加到左侧栏的应用时，它临时排在最后，不然左边没有一项是亮的；离开就收走。客户的作品由 `works` 给，跟应用一样排。 */
+export function pinnedSidebarApps(pinnedIds: ReadonlyArray<string>, activeId: string, works: ReadonlyArray<SidebarApp> = []): ReadonlyArray<SidebarApp> {
   const ids = pinnedIds.includes(activeId) ? pinnedIds : [...pinnedIds, activeId]
-  return ids.flatMap((id) => sidebarApps.find((app) => app.id === id) ?? [])
+  const all = [...sidebarApps, ...works]
+  return ids.flatMap((id) => all.find((app) => app.id === id) ?? [])
 }
 
 function toSearchEntry({ id, label, icon }: SidebarEntry): SearchEntry {
