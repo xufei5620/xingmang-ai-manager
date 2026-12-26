@@ -380,6 +380,11 @@ jobs:
       - name: Verify the Electron main process reads system root certificates
         timeout-minutes: 3
         run: node e2e/system-ca-smoke.mjs
+      # 会扣费的请求只发一次（#2562 的 A4-1）：Chromium 在网络进程里自己重发，只有真的
+      # Electron 对着本机假服务器数次数才看得出来。
+      - name: Verify a paid request reaches the server once
+        timeout-minutes: 3
+        run: node e2e/fresh-connection-smoke.mjs
       # No `npx playwright install chromium` here on purpose: every smoke below
       # drives the application through _electron.launch, which uses the
       # Electron binary installed above, not a downloaded Chromium.
@@ -650,6 +655,11 @@ jobs:
       - name: Verify the Electron main process reads system root certificates
         timeout-minutes: 3
         run: node e2e/system-ca-smoke.mjs
+      # 会扣费的请求只发一次（#2562 的 A4-1）：Chromium 在网络进程里自己重发，只有真的
+      # Electron 对着本机假服务器数次数才看得出来。
+      - name: Verify a paid request reaches the server once
+        timeout-minutes: 3
+        run: node e2e/fresh-connection-smoke.mjs
       - name: Download built Orca workbench runtime
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
