@@ -16,7 +16,7 @@ export function LoginLegalDialog({ documents, activeId, onSelect, onClose }: Log
   if (!active) return null
 
   return (
-    <Dialog label={active.title} width={680} className="login-legal-dialog" closeOnScrim onClose={onClose}>
+    <Dialog label={active.title} width={680} topPercent={110 / 9} className="login-legal-dialog" closeOnScrim onClose={onClose}>
       <button type="button" className="login-legal-close" title="关闭 Esc" aria-label="关闭" onClick={onClose}>
         <Icon name="x" size={19} />
       </button>

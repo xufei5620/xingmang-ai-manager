@@ -45,7 +45,7 @@ export interface AnyUiDomainDefinition {
 
 export type UiDomainServiceOf<TDefinition> = TDefinition extends { readonly service?: infer TService } ? NonNullable<TService> : never
 
-export const reservedUiDomainIds: readonly string[] = ['account', 'billing', 'chat', 'window', 'domains']
+export const reservedUiDomainIds: readonly string[] = ['account', 'billing', 'chat', 'window', 'recovery', 'domains']
 
 /** 界面问「现在接好的有哪几个领域」。 */
 export const uiDomainListChannel = 'xingmang-ui:domains.list'

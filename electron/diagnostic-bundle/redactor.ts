@@ -114,6 +114,11 @@ function absoluteLabel(_match: RegExpExecArray, fileName: string): string {
   return `[ABSOLUTE_PATH]${fileLabel(fileName)}`
 }
 
+/** 停在那个目录这一层时，点后面的是人名或电脑名，不是后缀。 */
+function neighbourLabel(match: RegExpExecArray, fileName: string): string {
+  return /[\\/]/.test(match[1]) ? absoluteLabel(match, fileName) : '[ABSOLUTE_PATH]'
+}
+
 function labelledPathLabel(match: RegExpExecArray, fileName: string): string {
   const directories = match[2].split(/[\\/]+/).slice(1, -1).map((name) => knownDirectories.has(name.toLowerCase()) ? name : '…')
   const shown = directories.filter((name, index) => name !== '…' || directories[index - 1] !== '…')
@@ -147,20 +152,37 @@ function identityPatterns(names: readonly string[]): RegExp[] {
 
 // 公用那一步只认前后有分隔的个人目录，前后粘着别的字（报错里把两段拼在一起）时不认。这里不看前后，
 // 斜杠写成哪种、写几个都算。
-function homePattern(userHome: string): RegExp | null {
+function homeSource(userHome: string): string | null {
   const segments = userHome.split(/[\\/]+/).filter(Boolean)
   if (userHome.length <= 3 || segments.length === 0) return null
   const lead = /^[\\/]/.test(userHome) ? '[\\\\/]{1,4}' : ''
-  return new RegExp(lead + segments.map(escapeRegExp).join('[\\\\/]{1,4}'), 'giu')
+  return lead + segments.map(escapeRegExp).join('[\\\\/]{1,4}')
 }
+
+// 个人目录后面紧跟着名字里会有的字，就是另一个目录：`li` 后面的 `lina`、Windows 自己起的“名字.电脑名”、`.codex2`。
+// 只换掉前半截会把别人名字的后半截留下来，所以整条路径一起换掉。句子结尾的句号不算。
+// 名字里也会有空格，后面还跟着分隔符的才算目录。
+const neighbourName = '(?=[\\p{L}\\p{N}_~-]|\\.[^\\s"\'<>|)\\]},;]|[ ][^\\\\/:*?"<>|\\r\\n]{0,120}[^\\\\/:*?"<>|\\s][\\\\/])'
+const neighbourRest = '(?:[^\\\\/:*?"<>|\\r\\n]{1,255}[\\\\/]{1,4}){0,64}[^\\\\/:*?"\'<>|\\r\\n\\s,;)\\]}，。；）]{0,255}'
+
+function neighbourPattern(source: string): RegExp {
+  return new RegExp(`${source}${neighbourName}(${neighbourRest})`, 'giu')
+}
+
+// `~lina/…`、`[CODEX_HOME]2\…`：记号后面粘着字，说的是另一个目录。原文里自己写成 `~名字/` 的也算。
+const gluedLabel = /(?<![A-Za-z0-9])(?:~|%USERPROFILE%|\[CODEX_HOME\])[\p{L}\p{N}._-][^\\/\s"]{0,254}(?=[\\/])/giu
+// 写进包里的是 JSON，换行也是反斜杠开头，不能当成分隔符。
+const gluedLabelLeft = /(?<![A-Za-z0-9])(?:~|%USERPROFILE%|\[CODEX_HOME\])[\p{L}\p{N}._-][^\\/\s"]{0,254}(?:\/|\\\\|\\(?![nrtbfu"]))/iu
 
 export function createBundleRedactor(context: BundleRedactionContext): BundleRedactor {
   const secrets = [...new Set(context.secrets.map((entry) => entry.trim()).filter((entry) => entry.length >= 6))]
   const homeName = context.userHome.split(/[\\/]+/).filter(Boolean).at(-1) ?? ''
   const names = [...new Set([homeName, ...context.identityNames])]
   const patterns = identityPatterns(names)
-  const home = homePattern(context.userHome)
-  const codexHome = homePattern(context.codexHome)
+  const homes = [[context.codexHome, '[CODEX_HOME]'], [context.userHome, '~']].flatMap(([directory, label]) => {
+    const source = homeSource(directory)
+    return source ? [{ label, pattern: new RegExp(source, 'giu'), neighbour: neighbourPattern(source) }] : []
+  })
   const secretForms = secrets.flatMap((entry) => [entry, encodeURIComponent(entry)])
 
   function text(value: string): string {
@@ -168,8 +190,10 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     // 先去密钥：密钥里带斜杠时，后面换路径会把它拆开，就认不出来了。
     for (const secret of secretForms) result = result.replaceAll(secret, redacted)
     result = restoreSeparators(result)
-    if (codexHome) result = result.replace(codexHome, '[CODEX_HOME]')
-    if (home) result = result.replace(home, '~')
+    for (const { label, pattern, neighbour } of homes) {
+      result = replacePaths(result, neighbour, neighbourLabel)
+      result = result.replace(pattern, label)
+    }
     result = result.replace(personalFolder, `$1${userLabel}`)
     for (const pattern of [windowsPath, posixPath, otherPosixPath]) result = replacePaths(result, pattern, absoluteLabel)
     result = replacePaths(result, labelledPath, labelledPathLabel)
@@ -177,6 +201,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     result = result.replace(signedUrlParameter, `$1${redacted}`)
     for (const shape of botCredentialShapes) result = result.replace(shape, redacted)
     for (const pattern of patterns) result = result.replace(pattern, userLabel)
+    result = result.replace(gluedLabel, userLabel)
     return maskEmailAddresses(result)
   }
 
@@ -198,8 +223,8 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
   function isClean(value: string): boolean {
     const unescaped = value.replaceAll('\\\\', '\\')
     const forms = [value, unescaped, restoreSeparators(unescaped)]
-    return forms.every((form) => (
-      !secrets.some((secret) => form.includes(secret)) && !(home && form.search(home) !== -1)
+    return !gluedLabelLeft.test(value) && forms.every((form) => (
+      !secrets.some((secret) => form.includes(secret)) && !homes.some(({ pattern }) => form.search(pattern) !== -1)
     ))
   }
 

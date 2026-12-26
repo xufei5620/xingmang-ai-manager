@@ -29,7 +29,7 @@ function AppCenterHostPage({ domains, openFeatures, showToast, navigate }: HostP
   const [apps, setApps] = useState<LoadState<readonly AppCenterAppDescriptor[]>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [snapshots, setSnapshots] = useState<Readonly<Partial<Record<AppCenterAppId, AppCenterAppResumeSnapshot>>>>({})
-  const saver = useMemo(() => createMyAppsSaver((input) => appCenter.setMyApps(input)), [appCenter])
+  const saver = useMemo(() => createMyAppsSaver((input) => appCenter.setMyApps(input), () => appCenter.listApps()), [appCenter])
 
   useEffect(() => {
     let current = true

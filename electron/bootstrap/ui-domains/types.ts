@@ -8,6 +8,8 @@ import type { UiSupportHost } from '../ui-support-host'
 import type { CustomerNotification, DesktopNotificationResult } from '../../desktop-notifications'
 import type { IpcRegistrationOptions } from '../../ipc'
 import type { HostNotifier } from '../../platform/host-notification-bridge'
+import type { InstalledRelease } from '../../installed-release'
+import type { NativeChatService } from '../../native-chat/service'
 import type { RuntimeLogStore } from '../../runtime-log'
 import type { SystemService } from '../../system-service'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -36,6 +38,14 @@ export interface UiDomainHostParts {
   readonly mainWindow: () => BrowserWindow | null
   readonly showMainWindow: () => void
   readonly systemService: SystemService
+  /** 首页和对话页用的那一份对话服务，不要另建。经典界面里是 null。换账号时先停它、先换它，再轮到各领域。 */
+  readonly nativeChat: NativeChatService | null
+  /** 这次打开时是哪一版、以前有没有用过。 */
+  readonly launch: {
+    readonly currentVersion: string
+    readonly hadPriorRun: boolean
+    readonly installedRelease: InstalledRelease
+  }
   /** 当前账号的客户端，换账号以后还是这一个，里面自己指到新账号。 */
   readonly accountClient: UiBillingClient
   /** 充值那一块已经建好的那一份。付款相关的领域从它拿服务，不要再建第二份。 */
@@ -45,7 +55,10 @@ export interface UiDomainHostParts {
    * 只在主进程里用，不能整个交给界面。
    */
   readonly hostOptions: IpcRegistrationOptions
-  /** 把当前登录借给一次请求（realm-account-service.ts），登录凭据不离开主进程，也不要存下来。 */
+  /**
+   * 把当前登录借给一次请求（realm-account-service.ts）。这份凭据只能发给星芒自己的服务，请求不跟跳转；
+   * 不离开主进程，也不要存下来。
+   */
   readonly authorizeAccountRequest: <T>(
     call: (headers: Readonly<Record<string, string>>) => Promise<T>,
     rejected: (result: T) => boolean,
@@ -84,8 +97,8 @@ export interface UiDomainAccountChange {
 export interface UiDomainActiveWork {
   readonly label: string
   readonly count: number
-  /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。 */
-  readonly mayCost?: boolean
+  /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。必须写，免得忘了写就少提醒。 */
+  readonly mayCost: boolean
 }
 
 export interface UiDomainRuntime<TService> {

@@ -48,9 +48,10 @@ export { appCenterDomain as appCenter } from './app-center'
 
 // 设置（settings）
 
+// 素材文件夹（storage）
+export { storageDomain as storage } from './storage'
+
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）
 export { diagnosticsDomain as diagnostics } from './diagnostics'
-
-export {}

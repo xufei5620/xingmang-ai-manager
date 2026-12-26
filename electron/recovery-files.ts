@@ -117,6 +117,10 @@ function syncDirectory(dir: string, expected: fs.BigIntStats): void {
   }
 }
 
+export function syncRecoveryDirectory(dir: string): void {
+  syncDirectory(dir, directoryAt(dir))
+}
+
 export function ensureRecoveryDirectory(dir: string): void {
   if (recoveryDirectoryExists(dir)) return
   const parent = path.dirname(dir)
@@ -177,6 +181,24 @@ function publishExclusive(source: string, target: string, parent: fs.BigIntStats
     || result.mtimeNs !== sourceStats.mtimeNs) changed()
 }
 
+// Everything in the staged directory is already synced. One rename makes the
+// complete set visible, so an interrupted preparation leaves no partial state.
+export function publishRecoveryDirectory(stage: string, target: string, assertCurrent: () => void): void {
+  const dir = path.dirname(target)
+  if (path.dirname(stage) !== dir) throw new Error('找回目录只能在同一位置启用。')
+  const parent = directoryAt(dir)
+  const staged = directoryAt(stage)
+  renameWithTransientRetrySync(stage, target, () => {
+    assertCurrent()
+    directoryAt(dir, parent)
+    directoryAt(stage, staged)
+    // POSIX rename silently replaces an empty directory.
+    if (inspectPath(target)) throw new Error('找回目录已存在，请核对。')
+  })
+  syncDirectory(dir, parent)
+  directoryAt(target, staged)
+}
+
 interface JsonSnapshot {
   stats: fs.BigIntStats
   bytes: Buffer
@@ -215,6 +237,9 @@ function assertPreviousBackup(current: Buffer, backup: Buffer): void {
     || older.projectId !== newer.projectId || (older.taskId !== null && older.taskId !== newer.taskId)
     || (older.requestId !== null && older.requestId !== newer.requestId))) changed()
 }
+
+/** Proves that an existing backup belongs to the version before the current one. */
+export type BackupCheck = (current: Buffer, backup: Buffer) => void
 
 function installJson(
   file: string,
@@ -273,7 +298,16 @@ function installJson(
 // checks and rename synchronous so an account change cannot interleave.
 export async function writeRecoveryJson(
   file: string, expected: Buffer | null, value: unknown, assertCurrent: () => void,
+  assertBackup: BackupCheck = assertPreviousBackup,
 ): Promise<void> {
+  writeRecoveryJsonSync(file, expected, value, assertCurrent, assertBackup)
+}
+
+/** Same commit without yielding, for a caller whose last check must still hold when the record appears. */
+export function writeRecoveryJsonSync(
+  file: string, expected: Buffer | null, value: unknown, assertCurrent: () => void,
+  assertBackup: BackupCheck = assertPreviousBackup,
+): void {
   const bytes = Buffer.from(JSON.stringify(value))
   if (bytes.length > jsonLimit) throw new Error('找回记录超过大小上限。')
   assertCurrent()
@@ -285,7 +319,7 @@ export async function writeRecoveryJson(
   let backup = readJsonSnapshot(backupFile)
   if (!current && backup) changed()
   if (current && !backup?.bytes.equals(current.bytes)) {
-    if (backup) assertPreviousBackup(current.bytes, backup.bytes)
+    if (backup) assertBackup(current.bytes, backup.bytes)
     backup = installJson(backupFile, parent, current.bytes, backup, () => {
       assertCurrent()
       assertUnchanged(file, current)

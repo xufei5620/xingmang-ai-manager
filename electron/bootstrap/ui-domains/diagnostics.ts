@@ -157,11 +157,14 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     return ok({ actionId })
   }
 
-  async function recheck(code: string, startedBy: number): Promise<DiagnosticItem | null> {
-    const result = await support.runCheck({ onlyCodes: [code] })
-    const next = result.items.find((item) => item.code === code) ?? null
-    if (next && startedBy === person) replaceItem(next)
-    return next
+  /** 同一次处理会一起变的那几项（装 Node.js 时的 npm）放在 `together` 里一起重查，不留旧结果。 */
+  async function recheck(code: string, startedBy: number, together: readonly string[] = []): Promise<DiagnosticItem | null> {
+    const codes = [code, ...together]
+    const result = await support.runCheck({ onlyCodes: codes })
+    if (startedBy === person) {
+      for (const item of result.items) if (codes.includes(item.code)) replaceItem(item)
+    }
+    return result.items.find((item) => item.code === code) ?? null
   }
 
   async function applyFix(kind: CheckFixKind, onMoved: (move: SetAsideMove) => void): Promise<{ canceled?: true; machineRemaining?: boolean }> {
@@ -274,7 +277,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
           let move: SetAsideMove | null = null
           const applied = await applyFix(kind, (done) => { move = done })
           if (applied.canceled) return { ok: false, canceled: true }
-          const after = await recheck(item.code, startedBy)
+          const after = await recheck(item.code, startedBy, kind === 'install-node' ? ['RUNTIME_NPM'] : [])
           if (startedBy !== person) return { ok: true }
           if (after && after.state !== 'pass' && resolveCheckFix(after) !== null) return { ok: false, customerMessage: '处理后问题仍然存在，请联系客服' }
           if (applied.machineRemaining) return { ok: false, customerMessage: '还有一份作用于整台电脑的设置，需管理员权限才能修改，请联系客服' }

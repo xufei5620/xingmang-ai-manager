@@ -154,6 +154,20 @@ describe('diagnostics domain', () => {
     expect(await fixture.state()).toMatchObject({ issues: [{ id: 'codex-dotenv' }], fixed: [] })
   })
 
+  it('checks npm again together with Node.js, so its old failure does not come back as a new problem', async () => {
+    const node = item('RUNTIME_NODE', { state: 'fail', details: { installed: false } })
+    const npm = item('RUNTIME_NPM', { state: 'fail', details: { installed: false } })
+    const runCheck = vi.fn(async (options: { onlyCodes?: readonly string[] }) => (
+      report(options.onlyCodes ? [item('RUNTIME_NODE'), item('RUNTIME_NPM')].filter(({ code }) => options.onlyCodes?.includes(code)) : [node, npm])
+    ))
+    const fixture = createFixture({ runCheck })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'node' })
+    expect(await fixture.settled()).toMatchObject({ ok: true })
+    expect(fixture.systemService.installNodeRuntime).toHaveBeenCalledOnce()
+    expect(await fixture.state()).toMatchObject({ issues: [], fixed: [{ id: 'node' }] })
+  })
+
   it('keeps the problem when it is still there after the fix', async () => {
     const fixture = createFixture({ runCheck: async () => report([dotenv]) })
     await fixture.check()

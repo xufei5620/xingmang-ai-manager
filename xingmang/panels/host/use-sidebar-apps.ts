@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import type { SidebarPageId } from '../app/features'
 import { defaultPinnedAppIds, pinnedSidebarApps } from '../app/navigation'
 import type { SidebarApp } from '../app/types'
 import type { UiDomainApis } from './bridge'
@@ -8,13 +7,13 @@ import { appIdOfPage, sidebarIdsOf } from './pages/app-center-model'
 export interface SidebarAppsOptions {
   /** 应用中心没接通、或者还没登录时不传。 */
   readonly appCenter: UiDomainApis['appCenter'] | undefined
-  readonly userId: number | null
-  readonly activeId: SidebarPageId
+  readonly owner: string | null
+  readonly activeId: string
 }
 
 /** 左侧栏显示客户放进来的那几个应用，并告诉主进程客户正看着哪一个。 */
-export function useSidebarApps({ appCenter, userId, activeId }: SidebarAppsOptions): ReadonlyArray<SidebarApp> {
-  const [chosen, setChosen] = useState<{ readonly userId: number | null; readonly ids: readonly string[] } | null>(null)
+export function useSidebarApps({ appCenter, owner, activeId }: SidebarAppsOptions): ReadonlyArray<SidebarApp> {
+  const [chosen, setChosen] = useState<{ readonly owner: string | null; readonly ids: readonly string[] } | null>(null)
   const activeAppId = appIdOfPage(activeId)
 
   useEffect(() => {
@@ -25,16 +24,16 @@ export function useSidebarApps({ appCenter, userId, activeId }: SidebarAppsOptio
     const unsubscribe = appCenter.subscribe((event) => {
       if (!current || event.type !== 'my-apps-changed') return
       changed = true
-      setChosen({ userId, ids: sidebarIdsOf(event.apps) })
+      setChosen({ owner, ids: sidebarIdsOf(event.apps) })
     })
     void appCenter.listApps().then((result) => {
-      if (current && !changed && result.ok) setChosen({ userId, ids: sidebarIdsOf(result.data) })
+      if (current && !changed && result.ok) setChosen({ owner, ids: sidebarIdsOf(result.data) })
     }).catch(() => undefined)
     return () => {
       current = false
       unsubscribe()
     }
-  }, [appCenter, userId])
+  }, [appCenter, owner])
 
   useEffect(() => {
     if (!appCenter || !activeAppId) return undefined
@@ -43,5 +42,5 @@ export function useSidebarApps({ appCenter, userId, activeId }: SidebarAppsOptio
   }, [appCenter, activeAppId])
 
   // 上一个人选的不给下一个人看；没读到以前先用默认的。
-  return pinnedSidebarApps(chosen && chosen.userId === userId ? chosen.ids : defaultPinnedAppIds, activeId)
+  return pinnedSidebarApps(chosen && chosen.owner === owner ? chosen.ids : defaultPinnedAppIds, activeId)
 }

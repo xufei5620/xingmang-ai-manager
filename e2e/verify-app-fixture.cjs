@@ -50,7 +50,7 @@ function apiUser(state) {
 
 // One model of each kind, so every mode of the composer (text, image, video) has something to pick in a
 // screenshot run. Listing a model does not make the fixture generate with it: see generationRoute below.
-const models = Object.freeze(['claude-sonnet-5', 'claude-haiku-5', 'gpt-6-astra', 'grok-5', 'gpt-image-2', 'grok-imagine-video-1.5'])
+const models = Object.freeze(['claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5', 'gpt-6-astra', 'grok-5', 'gpt-image-2', 'grok-imagine-video-1.5'])
 
 function answerXm(state, { method, route, body }) {
   const ok = (data, cookie) => ({ status: 200, payload: { success: true, message: '', data }, cookie })
@@ -142,6 +142,35 @@ function answerAccountRequest(state, { origin, method = 'GET', route, body = {} 
   return site === 'xm' ? answerXm(state, { method, route, body }) : answerApi(state, { method, route, body })
 }
 
+// Only verify-app-1.0.mjs --tools asks for this: the released command line tools
+// run for real there, and what they get back has to be a model's stream. The run
+// says so itself (config.chatAnswer); without it a generation request stays withheld.
+function buildChatAnswer(route, text) {
+  const sse = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+  const pieces = text.match(/.{1,6}/gsu) ?? ['']
+  if (route === '/v1/messages') {
+    return [
+      sse('message_start', { message: { id: 'msg_verify', type: 'message', role: 'assistant', model: 'claude-sonnet-5', content: [], stop_reason: null,
+        stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
+      sse('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+      ...pieces.map((piece) => sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text: piece } })),
+      sse('content_block_stop', { index: 0 }),
+      sse('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } }),
+      sse('message_stop', {}),
+    ]
+  }
+  if (route !== '/v1/responses') return null
+  const message = { id: 'msg_verify', type: 'message', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }
+  return [
+    sse('response.created', { response: { id: 'resp_verify' } }),
+    sse('response.output_item.added', { output_index: 0, item: { ...message, content: [] } }),
+    ...pieces.map((delta) => sse('response.output_text.delta', { item_id: message.id, output_index: 0, content_index: 0, delta })),
+    sse('response.output_item.done', { output_index: 0, item: message }),
+    sse('response.completed', { response: { id: 'resp_verify', usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15,
+      input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } }),
+  ]
+}
+
 function boot(config) {
   const electron = require('electron')
   const { app, net, safeStorage, session, shell } = electron
@@ -195,6 +224,27 @@ function boot(config) {
     const record = { origin: url.origin, route: url.pathname, method, outcome: 'refused' }
     calls.push(record)
     if (!siteOf(url.origin)) throw new Error(refused)
+    const chat = config.chatAnswer && method === 'POST' ? buildChatAnswer(url.pathname, config.chatAnswer) : null
+    if (chat) {
+      record.outcome = 'served'
+      const encoder = new TextEncoder()
+      const body = new ReadableStream({
+        // Slow enough that a screenshot can catch the answer half written.
+        async start(controller) {
+          try {
+            for (const frame of chat) {
+              await new Promise((resolve) => setTimeout(resolve, config.chatFrameDelayMs ?? 20))
+              if (init.signal?.aborted) throw init.signal.reason
+              controller.enqueue(encoder.encode(frame))
+            }
+            controller.close()
+          } catch (error) { controller.error(error) }
+        },
+      })
+      const response = new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      Object.defineProperty(response, 'url', { value: raw })
+      return response
+    }
     const answer = answerAccountRequest(state, { origin: url.origin, method, route: url.pathname, body: parseBody(init.body) })
     // A generation request (a connection test after a restore, a chat) is
     // withheld on purpose; only an account route the fixture lacks is a gap.
@@ -251,7 +301,16 @@ function boot(config) {
 
   // Linux refuses to start as root (linux-launch-guard.ts), and a cloud
   // container runs everything as root. Only this fixture may pretend otherwise.
-  if (process.platform === 'linux' && typeof process.geteuid === 'function' && process.geteuid() === 0) process.geteuid = () => 1000
+  // Put back once the app is up: files this run writes really are root's, and
+  // the checks on who owns them compare against the same call.
+  if (process.platform === 'linux' && typeof process.geteuid === 'function' && process.geteuid() === 0) {
+    const geteuid = process.geteuid
+    process.geteuid = () => 1000
+    app.once('browser-window-created', () => { process.geteuid = geteuid })
+  }
+
+  // A native folder dialog cannot be answered from outside the app.
+  if (config.chooseFolder) electron.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [config.chooseFolder] })
 
   function guardSession(target) {
     // Some writes (managed key sync) use Session.fetch, which does not go through
@@ -293,4 +352,4 @@ if (process.versions.electron && process.type === 'browser') {
   boot(JSON.parse(raw))
 }
 
-module.exports = { accountOrigins, answerAccountRequest, createFixtureState, loginAccount, loginPassword, quotaPerUnit, siteOf }
+module.exports = { accountOrigins, answerAccountRequest, buildChatAnswer, createFixtureState, loginAccount, loginPassword, quotaPerUnit, siteOf }

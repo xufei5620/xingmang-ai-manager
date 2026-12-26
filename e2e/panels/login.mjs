@@ -108,6 +108,9 @@ export default function register({ check, open }) {
     await page.keyboard.press('Enter')
     await page.locator('[data-login-field="c6"]').waitFor()
     await page.locator('[data-login-field="c6"]').fill('3fa92c')
+    // A complete code moves the focus to the name one frame later. Going on before that
+    // lets it take the focus back from the agreement link, and Enter then opens nothing.
+    await page.locator('[data-login-field="nm"]:focus').waitFor()
     await page.locator('[data-login-field="nm"]').fill('新芽')
     await page.locator('[data-login-field="npw"]').fill('pass12345')
     await page.getByRole('button', { name: '《用户协议》' }).focus()
@@ -176,5 +179,26 @@ export default function register({ check, open }) {
     assert.equal(await backBtn.isDisabled(), false)
     await backBtn.click()
     await page.locator('h1', { hasText: '登录星芒 AI' }).waitFor()
+  })
+
+  check('text selected before the automatic focus arrives stays selected', async (page) => {
+    await openLogin('登录1_登录')
+    await page.locator('[data-login-field="u"]').fill('old@example.com')
+    await page.locator('[data-login-field="u"]').blur()
+    // Everything happens before the frame in which the page moves the focus by itself.
+    await page.evaluate(() => new Promise((resolve) => {
+      const register = [...document.querySelectorAll('button')].find((button) => button.textContent === '注册')
+      register.click()
+      queueMicrotask(() => {
+        const input = document.querySelector('[data-login-field="u"]')
+        input.focus()
+        input.select()
+        requestAnimationFrame(() => requestAnimationFrame(resolve))
+      })
+    }))
+    await page.keyboard.type('newbie@example.com')
+    assert.equal(await page.locator('[data-login-field="u"]').inputValue(), 'newbie@example.com')
+    await page.keyboard.press('Enter')
+    await page.locator('[data-login-field="c6"]').waitFor()
   })
 }

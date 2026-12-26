@@ -224,10 +224,44 @@ describe('bundle redactor', () => {
     }), { numRuns: 500 })
   })
 
+  it('removes the whole name when another folder only starts like the home or Codex folder', () => {
+    const cases = [
+      'C:\\Users\\lina\\a.txt', 'C:/Users/lina', 'C:\\\\Users\\\\lina\\\\Desktop', '打开C:\\Users\\lina\\a.txt', 'xC:\\Users\\lina\\a.txt',
+      'C:\\Users\\li.QZXPC\\Desktop', 'C:\\Users\\li.QZXPC', 'C:\\Users\\li-qzxpc\\a', 'C:\\Users\\li_qzxpc', 'C:\\Users\\li~qzxpc', 'C:\\Users\\li qzxpc\\Desktop\\b.txt',
+      'C:\\Users\\li\\.codex2qzxpc\\config.toml', '~lina/a.txt', '~li.QZXPC\\b',
+    ]
+    for (const text of cases) {
+      const output = others.text(text)
+      expect(output, text).not.toMatch(/na(?![a-z])|qzxpc/i)
+      expect(others.isClean(JSON.stringify(output)), text).toBe(true)
+    }
+    const elsewhere = createBundleRedactor({ userHome: 'D:\\li', codexHome: 'E:\\tools\\codex', identityNames: ['li'], secrets: [] })
+    expect(elsewhere.text('xD:\\lina\\a.txt E:\\tools\\codex2qzxpc')).not.toMatch(/na\\|qzxpc/)
+    expect(others.isClean(JSON.stringify('~na\\Desktop'))).toBe(false)
+    expect(others.isClean('[CODEX_HOME]2/config.toml')).toBe(false)
+  })
+
+  it('still names the customer\'s own folder at the end of a sentence', () => {
+    expect(others.text('打不开 C:\\Users\\li.')).toBe('打不开 ~.')
+    expect(others.text('C:\\Users\\li\\.codex\\config.toml')).toBe('[CODEX_HOME]/config.toml')
+    expect(others.isClean(JSON.stringify('大约~5秒\n下一行'))).toBe(true)
+  })
+
+  it('never keeps what follows the home folder name in someone else\'s folder name, with random inputs', () => {
+    const joiner = fc.constantFrom('', '.', '-', '_', '~', '..', '9')
+    const lead = fc.constantFrom('C:\\Users\\li', 'c:/Users/li', 'C:\\\\Users\\\\li', 'file:///C:/Users/li', 'C%3A%5CUsers%5Cli', 'C:\\Users\\li\\.codex')
+    const after = fc.oneof(fc.constantFrom('', ' ', '\\a.txt', '/b', '"', '，失败', '\n'), fc.string({ maxLength: 8 }))
+    fc.assert(fc.property(fc.string({ maxLength: 6 }), lead, joiner, after, (head, start, join, tail) => {
+      const output = others.text(`${head}${start}${join}Qzxwv${tail}`)
+      expect(output).not.toMatch(/qzxwv/i)
+      expect(others.isClean(JSON.stringify({ output }))).toBe(true)
+    }), { numRuns: 2_000 })
+  })
+
   it('reads a long line once', () => {
     const redactor = createBundleRedactor(windowsContext)
     const started = Date.now()
-    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-', '~/a ', '%25', ' /a/b', '~\\', 'C:\\a b']) redactor.text(filler.repeat(20_000))
+    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-', '~/a ', '%25', ' /a/b', '~\\', 'C:\\a b', '~a', `${windowsContext.userHome}x `, `${windowsContext.userHome} `]) redactor.text(filler.repeat(20_000))
     expect(Date.now() - started).toBeLessThan(5_000)
   })
 })

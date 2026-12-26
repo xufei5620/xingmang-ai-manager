@@ -2,7 +2,7 @@ import type {
   AppCenterAppDescriptor, AppCenterAppId, AppCenterAppResumeSnapshot, AppCenterSetMyAppsInput,
 } from '../../../core/app-center-contract'
 import type { UiResult } from '../../../core/common'
-import type { OpenFeatures, SidebarPageId } from '../../app/features'
+import type { OpenFeatures } from '../../app/features'
 import { sidebarApps } from '../../app/navigation'
 import { appPresentations, sidebarIdOf } from '../../pages/app-center/app-presentation'
 import type { AppAttention } from '../../pages/app-center/types'
@@ -29,7 +29,7 @@ export function sidebarIdsOf(apps: readonly Pick<AppCenterAppDescriptor, 'appId'
   return sidebarApps.filter(({ id }) => chosen.has(id)).map(({ id }) => id)
 }
 
-export function appIdOfPage(pageId: SidebarPageId): AppCenterAppId | undefined {
+export function appIdOfPage(pageId: string): AppCenterAppId | undefined {
   if (pageId === 'home') return undefined
   return appPresentations.find(({ appId }) => sidebarIdOf(appId) === pageId)?.appId
 }
@@ -43,11 +43,18 @@ export interface MyAppsSaver {
 }
 
 /** 接口一次收一整份，所以连着点两个要排队：后一个照前一个存好的那份改，不会把前一个盖掉。 */
-export function createMyAppsSaver(save: (input: AppCenterSetMyAppsInput) => Promise<AppsResult>): MyAppsSaver {
-  let latest: readonly AppCenterAppDescriptor[] = []
+export function createMyAppsSaver(save: (input: AppCenterSetMyAppsInput) => Promise<AppsResult>, list: () => Promise<AppsResult>): MyAppsSaver {
+  // null 是名单还没读到：这时存，会把客户原来放进来的全清掉。
+  let latest: readonly AppCenterAppDescriptor[] | null = null
   let queue: Promise<unknown> = Promise.resolve()
 
   async function saveOne(appId: AppCenterAppId, inMyApps: boolean): Promise<HostActionResult> {
+    if (!latest) {
+      const read = await list()
+      // 读的这一会儿页面可能已经收到更新的一份，不拿这份盖它。
+      if (read.ok) latest ??= read.data
+    }
+    if (!latest) return { ok: false }
     const appIds = latest.flatMap((app) => (app.appId === appId ? inMyApps : app.inMyApps) ? [app.appId] : [])
     const result = await save({ appIds })
     // 页面自己写着是哪个应用、加还是移，比公用的那句清楚。
