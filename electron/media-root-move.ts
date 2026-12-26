@@ -261,6 +261,53 @@ async function nextRow(
   }
 }
 
+/**
+ * Folders whose files never reached this generation, because their disk was gone
+ * when the customer went on without it. Everything else arrived by copying, and
+ * what is missing from a copy was removed on purpose.
+ */
+async function readLostRoots(session: RecoverySession, accountDirectory: string, generation: number): Promise<string[]> {
+  const moves = path.join(accountDirectory, 'moves', 'v1')
+  if (!recoveryDirectoryExists(moves)) return []
+  for (const entry of await readDirectoryEntries(moves, 1000, '搬家记录')) {
+    if (!entry.isDirectory() || !isRecoveryUuid(entry.name)) continue
+    const move = await readMediaRootDocument(path.join(moves, entry.name, 'move.json'), session.assertCurrent)
+    if (isRealmRecord(move) && move.transactionId === entry.name && move.generation === generation && Array.isArray(move.withoutFilesOf)) {
+      return (move.withoutFilesOf as unknown[]).filter(isRecoveryUuid)
+    }
+  }
+  return []
+}
+
+/** What the folder being returned to still has, and the one in use never got. */
+async function listReturning(
+  session: RecoverySession, context: Pick<MoveContext, 'transaction' | 'custom'>, to: MediaRootManifest,
+  current: SourceListing, rows: readonly NextRow[], lost: readonly string[], assertCurrent: () => void,
+): Promise<{ directory: string; files: SourceListing['files']; rows: NextRow[] }> {
+  const { live: directory } = targetPaths(session, context.custom, context.transaction.transactionId)
+  const nothing = { directory, files: [], rows: [] }
+  if (!recoveryDirectoryExists(directory) || !recoveryDirectoryExists(objectIndex(directory))) return nothing
+  const manifest = parseMediaRootManifest(await readMediaRootDocument(path.join(directory, 'manifest.json'), assertCurrent), session.owner)
+  if (manifest?.rootId !== to.rootId) return nothing
+  const older = await listSource(directory, assertCurrent)
+  const present = new Set(current.files.map((file) => file.path))
+  const known = new Map(rows.map((row) => [row.relativePath, row]))
+  const whole = lost.includes(to.rootId)
+  const ids = new Set(rows.map((row) => row.objectId))
+  const extraRows: NextRow[] = []
+  if (whole) {
+    for (const objectId of older.rows) {
+      if (!ids.has(objectId)) extraRows.push({ objectId, ...await nextRow(session, manifest, to, directory, objectId) })
+    }
+  }
+  const files = older.files.filter((file) => {
+    if (present.has(file.path)) return false
+    const row = known.get(file.path)
+    return row ? !row.deleted && (whole || row.bytes === file.bytes) : whole
+  })
+  return { directory, files, rows: extraRows }
+}
+
 async function removeStaged(directory: string, transactionId: string): Promise<void> {
   // The name carries the id from our own journal, so everything in it was written by this move.
   if (!path.basename(directory).endsWith('.' + transactionId + '.move')) unverifiable()
@@ -442,7 +489,9 @@ async function assertTarget(context: Pick<MoveContext, 'session' | 'transaction'
 }
 
 /** Builds the complete new account folder without touching either account folder in use. */
-async function buildStage(context: MoveContext): Promise<{ transaction: MoveTransaction; listing: SourceListing; missing: number }> {
+async function buildStage(context: MoveContext): Promise<{
+  transaction: MoveTransaction; listing: SourceListing; missing: number; files: number; bytes: number
+}> {
   const { session, transaction, table, source, custom, options } = context
   const { owner } = session
   const { stage } = targetPaths(session, custom, transaction.transactionId)
@@ -473,7 +522,12 @@ async function buildStage(context: MoveContext): Promise<{ transaction: MoveTran
     assertRecoveryPath(path.join(stage, name))
     await fs.promises.rm(path.join(stage, name), { recursive: true, force: true, maxRetries: 3 })
   }
-  const progress = { files: 0, totalFiles: listing.files.length, bytes: 0, totalBytes: listing.bytes }
+  const lost = source === null
+    ? [...to.predecessorRootIds]
+    : (await reading(session, () => readLostRoots(session, source, from.generation))).filter((id) => to.predecessorRootIds.includes(id) || id === to.rootId)
+  const returning = await listReturning(session, context, to, listing, rows, lost, assertCurrent)
+  const totalBytes = listing.bytes + returning.files.reduce((total, file) => total + file.bytes, 0)
+  const progress = { files: 0, totalFiles: listing.files.length + returning.files.length, bytes: 0, totalBytes }
   options.onProgress?.({ ...progress })
   const files: ListedFile[] = []
   const folders = new Set<string>()
@@ -489,6 +543,17 @@ async function buildStage(context: MoveContext): Promise<{ transaction: MoveTran
     progress.bytes += file.bytes
     options.onProgress?.({ ...progress })
   }
+  // Their own disk is the one being written to, so an error there is not the old folder's.
+  for (const file of returning.files) {
+    const target = path.join(stage, file.path)
+    const sha256 = await copyVerified(path.join(returning.directory, file.path), file.path, target, file.bytes, assertCurrent)
+    folders.add(path.dirname(target))
+    files.push({ ...file, sha256 })
+    progress.files++
+    progress.bytes += file.bytes
+    options.onProgress?.({ ...progress })
+  }
+  rows.push(...returning.rows)
   for (const folder of folders) syncRecoveryDirectory(folder)
   const copied = new Set(files.map((file) => file.path))
   const missing = source === null ? 0 : rows.filter((row) => !row.deleted && !copied.has(row.relativePath)).length
@@ -506,13 +571,14 @@ async function buildStage(context: MoveContext): Promise<{ transaction: MoveTran
   await writeRecoveryJson(path.join(directory, 'move.json'), null, {
     version: 1, siteId: owner.siteId, userId: owner.userId, transactionId: transaction.transactionId,
     fromRootId: transaction.fromRootId, toRootId: transaction.toRootId, generation: to.generation,
-    predecessorRootIds: to.predecessorRootIds, files: files.length, bytes: listing.bytes, digest,
+    predecessorRootIds: to.predecessorRootIds, files: files.length, bytes: totalBytes, digest,
+    withoutFilesOf: lost.filter((id) => id !== to.rootId),
     // Relative to each volume. Lets a new installation find the older folders again.
     locations: mediaRootTableDocument(owner, nextTable(context)).locations,
   }, assertCurrent)
   const verified: MoveTransaction = { ...transaction, phase: 'verified', digest }
   await updateTransaction(session, transaction, verified)
-  return { transaction: verified, listing, missing }
+  return { transaction: verified, listing, missing, files: files.length, bytes: totalBytes }
 }
 
 /** Puts the finished folder in place and then replaces the table, which is the only switch. */
@@ -555,6 +621,62 @@ function isPlaced(live: string, transactionId: string): boolean {
   return recoveryDirectoryExists(moveDirectory(live, transactionId))
 }
 
+/**
+ * A folder that was missing is connected again. Its works are entered in the
+ * catalogue in use, pointing at the folder they are in. No file is copied.
+ */
+export async function reconnectLostRoots(session: RecoverySession): Promise<void> {
+  const saved = await readMediaRootTable(session, mediaRootTablePath(session))
+  if (!saved || localPathPresentSync(transactionPath(session))) return
+  const { table } = saved
+  const active = table.locations.get(table.activeRootId)
+  const [custom, ...copies] = active ? await findMediaRootDirectories(session, active) : []
+  if (!custom || copies.length) return
+  const account = path.join(custom, accountScope(session))
+  for (const rootId of await readLostRoots(session, account, table.generation)) {
+    const location = table.locations.get(rootId)
+    const found = location ? await findMediaRootDirectories(session, location) : []
+    if (found.length === 1) await session.locked(() => enterRows(session, path.join(found[0], accountScope(session)), account, manifestOf(table)), account)
+  }
+}
+
+/** Caller holds the lock of the folder that is written to. */
+async function enterRows(session: RecoverySession, older: string, account: string, to: MediaRootManifest): Promise<void> {
+  const from = parseMediaRootManifest(await readMediaRootDocument(path.join(older, 'manifest.json'), session.assertCurrent), session.owner)
+  if (!from || !to.predecessorRootIds.includes(from.rootId)) unverifiable()
+  for (const objectId of (await listSource(older, session.assertCurrent)).rows) {
+    const target = rowPath(account, objectId)
+    if (localPathPresentSync(target)) continue
+    const row = await nextRow(session, from, to, older, objectId)
+    const origin = row.document.source?.rootId
+    if (typeof origin === 'string' && !to.predecessorRootIds.includes(origin)) continue
+    ensureRecoveryDirectory(path.dirname(target))
+    await writeRecoveryJson(target, null, row.document, session.assertCurrent)
+  }
+}
+
+/**
+ * After a new installation the customer first went on with an older folder and
+ * then points at the one it had been moved to. What was made in the older one
+ * since then goes along: its rows, and its files that the newer one never had.
+ * Only adds. Caller holds the locks of both.
+ */
+export async function carryIntoNewerRoot(session: RecoverySession, older: string, newer: string, to: MediaRootManifest): Promise<void> {
+  const [from, target] = [older, newer].map((custom) => path.join(custom, accountScope(session)))
+  const since = fs.statSync(path.join(target, 'manifest.json')).mtimeMs
+  const present = new Set((await listSource(target, session.assertCurrent)).files.map((file) => file.path))
+  for (const file of (await listSource(from, session.assertCurrent)).files) {
+    const source = path.join(from, file.path)
+    if (present.has(file.path) || fs.lstatSync(source).mtimeMs <= since) continue
+    const destination = path.join(target, file.path)
+    const part = path.join(path.dirname(destination), randomUUID() + '.part')
+    await copyVerified(source, file.path, part, file.bytes, session.assertCurrent)
+    if (localPathPresentSync(destination)) unverifiable()
+    fs.renameSync(part, destination)
+  }
+  await enterRows(session, from, target, to)
+}
+
 /** The table already points at the new folder. Only the credential and the journal are left. */
 async function completeSwitched(session: RecoverySession, transaction: MoveTransaction, table: MediaRootTable, custom: string) {
   const { live } = targetPaths(session, custom, transaction.transactionId)
@@ -572,6 +694,10 @@ async function completeSwitched(session: RecoverySession, transaction: MoveTrans
     const saved = await readMediaRootDocument(file, assertCurrent)
     if (saved === null) await writeRecoveryJson(file, null, credential, assertCurrent)
     else if (!isDeepStrictEqual(saved, credential)) unverifiable()
+    // Only now is it certain that a download into the lost folder can never be finished.
+    // An ordinary move has settled all of them before it began.
+    const { byId } = await readRecoveryIndex(session.inbox, owner, assertCurrent)
+    await releaseLostAttempts(session, [...byId.values()].filter((record) => record.attempt?.rootId === transaction.fromRootId))
     await finishTransaction(session, transaction)
   }, live)
 }
@@ -617,8 +743,8 @@ async function run(context: MoveContext): Promise<MediaRootMoveResult> {
     const saved = await readMediaRootTable(session, mediaRootTablePath(session))
     if (saved?.table.activeRootId !== transaction.toRootId) unverifiable()
     await completeSwitched(session, transaction, saved.table, custom)
-    const { files, bytes, leftBehind } = staged.listing
-    return { files: files.length, bytes, missing: staged.missing, leftBehind }
+    const { files, bytes, missing } = staged
+    return { files, bytes, missing, leftBehind: staged.listing.leftBehind }
   } catch (error) {
     // Give the old folder back at once. If the account has changed or the disk
     // is gone this fails too, and the journal waits for the next login.
@@ -741,8 +867,7 @@ export async function replaceLostMediaRoot(
       const toRootId = await claimMediaRootFolder(directory, assertCurrent)
       if (table.locations.has(toRootId)) refuse('这个文件夹是另一个素材文件夹的复制件，请换一个。')
       await inspectTarget(session, table, directory, toRootId)
-      await releaseLostAttempts(session, index.byId.values())
-      const receipts = [...(await readRecoveryIndex(session.inbox, session.owner, assertCurrent)).byId.values()]
+      const receipts = [...index.byId.values()]
       const transaction: MoveTransaction = {
         version: 1, transactionId: randomUUID(), siteId: session.owner.siteId, userId: session.owner.userId,
         fromRootId: table.activeRootId, toRootId, expectedGeneration: table.generation, phase: 'prepared', ...location, digest: null,

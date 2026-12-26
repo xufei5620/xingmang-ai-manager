@@ -69,7 +69,8 @@ export interface StorageSnapshot {
   readonly displayLocation: string | null
   /** 这次登录时自动建好的。提示一次「作品存放在这里，可以更换」，不用客户选了才能用。 */
   readonly createdByDefault: boolean
-  /** 重装以后在硬盘上看到的、这个账号以前的文件夹。客户点了确认，拿 foundId 调 useExistingFolder。 */
+  /** 重装以后在硬盘上看到的、这个账号以前的文件夹。客户点了确认，拿 foundId 调 useExistingFolder。
+   * 只找得到默认位置的，旁边要写「如果后来换过文件夹，请选后来那个」。选错了以后也还能再找回后来那个。 */
   readonly earlierFolder: StorageFoundFolder | null
   readonly progress: StorageMoveProgress | null
   readonly lastMove: StorageMoveOutcome | null

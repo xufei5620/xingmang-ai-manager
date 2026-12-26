@@ -16,7 +16,7 @@ import {
   adoptMediaRoot, findEarlierMediaRoots, inspectMediaRoot, refreshMediaRootLocations, type EarlierMediaRoots, type FoundMediaRoot,
 } from './media-root-find'
 import {
-  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, replaceLostMediaRoot, settleInterruptedMove,
+  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, reconnectLostRoots, replaceLostMediaRoot, settleInterruptedMove,
   type MediaRootMoveOptions, type MediaRootMoveResult,
 } from './media-root-move'
 import { readMediaRootTable } from './media-root-registry'
@@ -288,6 +288,8 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
         if (!await refreshMediaRootLocations(session)) throw error
         return rootFor(session)
       })
+      // A disk that was given up may be back. What it holds is a bonus, never a reason to stop.
+      await reconnectLostRoots(session).catch(() => session.assertCurrent())
       return 'ready'
     } catch {
       session.assertCurrent()

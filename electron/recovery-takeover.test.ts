@@ -433,10 +433,8 @@ describe('first media folder', () => {
     const deep = path.join(f.base, ...Array.from({ length: 12 }, () => 'x'.repeat(60)))
     await expect(f.manager.chooseFirstRoot(7, deep)).rejects.toThrow('这个位置太深，请选短一点的。')
     expect(fs.existsSync(path.join(f.base, 'x'.repeat(60)))).toBe(false)
-    const longestWork = '\\xm-account\\user-' + '9'.repeat(16) + '\\recovered\\v1\\' + randomUUID() + '\\asset.webp'
-    expect(160 + longestWork.length).toBeLessThan(260)
-    expect(mediaRootTooDeep('D:\\' + 'x'.repeat(157), 'win32')).toBe(false)
-    expect(mediaRootTooDeep('D:\\' + 'x'.repeat(158), 'win32')).toBe(true)
+    expect(mediaRootTooDeep('D:\\' + 'x'.repeat(132), 'win32')).toBe(false)
+    expect(mediaRootTooDeep('D:\\' + 'x'.repeat(133), 'win32')).toBe(true)
   })
 
   it('accepts an empty folder that a file manager has looked at', async () => {

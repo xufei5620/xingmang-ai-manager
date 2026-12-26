@@ -45,10 +45,10 @@ export function mediaRootTablePath(session: RecoverySession): string {
 /**
  * A folder may be fine by itself and still leave no room for what goes inside:
  * the lock and every work must stay openable, also by programs that only
- * accept 259 characters on Windows. A work takes up to 90 below the folder.
+ * accept 259 characters on Windows. A work takes up to 121 below the folder.
  */
 export function mediaRootTooDeep(directory: string, platform: NodeJS.Platform): boolean {
-  return platform === 'win32' ? directory.length > 160 : Buffer.byteLength(directory) > 700
+  return platform === 'win32' ? directory.length > 135 : Buffer.byteLength(directory) > 700
 }
 
 function deepestExisting(directory: string): string {
