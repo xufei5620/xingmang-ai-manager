@@ -36,8 +36,11 @@ export interface FakeCodexScenario {
       | 'mcpServer/elicitation/request'
       | 'item/tool/requestUserInput'
     readonly params: Record<string, unknown>
+    readonly notificationsBefore?: ReadonlyArray<{ readonly method: string; readonly params: Record<string, unknown> }>
   }>
   readonly streamDeltas?: ReadonlyArray<{ readonly channel: 'text' | 'reasoning'; readonly delta: string }>
+  readonly exitAfterStream?: boolean
+  readonly waitForInterrupt?: { readonly lateText?: string }
   readonly streamGatewayTokenSplit?: boolean
   readonly emitActionItem?: boolean
   readonly protocolUsage?: Record<string, unknown>
@@ -350,6 +353,9 @@ rl.on('line', async (line) => {
 
       if (scenario.approvalSequence) {
         for (const reqItem of scenario.approvalSequence) {
+          for (const notification of reqItem.notificationsBefore ?? []) {
+            send({ method: notification.method, params: { threadId: activeThreadId, turnId, ...notification.params } })
+          }
           const reply = await sendServerRequest(reqItem.method, {
             threadId: activeThreadId,
             turnId,
@@ -419,6 +425,11 @@ rl.on('line', async (line) => {
         })
       }
 
+      if (scenario.exitAfterStream) {
+        process.stdout.end(() => process.exit(1))
+        return
+      }
+      if (scenario.waitForInterrupt) return
       if (scenario.failTurnError) {
         send({
           method: 'turn/completed',
@@ -521,6 +532,12 @@ rl.on('line', async (line) => {
       return
     }
     const interruptThreadId = params?.threadId || activeThreadId
+    if (scenario.waitForInterrupt?.lateText) {
+      send({
+        method: 'item/agentMessage/delta',
+        params: { threadId: interruptThreadId, turnId: params?.turnId, delta: scenario.waitForInterrupt.lateText },
+      })
+    }
     send({ id, result: {} })
     send({
       method: 'turn/completed',

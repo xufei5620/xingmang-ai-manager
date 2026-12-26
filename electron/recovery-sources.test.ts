@@ -128,27 +128,32 @@ describe('readRecoverySources', () => {
     ['duplicate completion', { ...state, finished: [finished, finished] }],
     ['duplicate submission', { ...state, unconfirmed: [unconfirmed, unconfirmed] }],
     ['malformed completion', { ...state, finished: [finished, null] }],
-  ] as const)('refuses the entire old library on %s and leaves it untouched', async (_reason, bad) => {
+  ] as const)('trusts nothing in a table with an %s and leaves it untouched', async (_reason, bad) => {
     const root = fixture()
     const contents = JSON.stringify(bad)
     const file = seed(root, 'canvas-video-tasks', 'video-tasks.json', contents)
-    await expect(readRecoverySources(root, 7, vi.fn())).rejects.toThrow()
+    expect((await readRecoverySources(root, 7, vi.fn()))['canvas-video']).toEqual({ tasks: [], finished: [], unconfirmed: [], damaged: true })
     expect(fs.readFileSync(file, 'utf8')).toBe(contents)
     expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
   })
 
-  it('rejects duplicate keys, bad UTF-8, malformed JSON and files above the old byte limit', async () => {
+  it('marks an unreadable table without losing the other one or changing the file', async () => {
     const root = fixture()
+    seed(root, 'canvas-video-tasks', 'video-tasks.json', JSON.stringify(state))
     for (const raw of [
-      '{"version":2,"userId":8,"user\\u0049d":7,"tasks":[]}',
-      Buffer.concat([Buffer.from('{"version":2,"userId":7,"tasks":[]}'), Buffer.from([0xff])]),
-      '{broken', JSON.stringify(state).padEnd(2 * 1024 * 1024 + 1),
+      '', '{"version":2,"userId":8,"user\\u0049d":7,"tasks":[]}',
+      Buffer.concat([Buffer.from('{"version":2,"userId":7,"tasks":[]}'), Buffer.from([0xff])]), '{broken',
     ]) {
       const file = seed(root, 'chat-video-tasks', 'video-tasks.json', raw)
-      await expect(readRecoverySources(root, 7, vi.fn())).rejects.toThrow()
+      const sources = await readRecoverySources(root, 7, vi.fn())
+      expect(sources['chat-video']).toEqual({ tasks: [], finished: [], unconfirmed: [], damaged: true })
+      expect(sources['canvas-video'].tasks).toHaveLength(state.tasks.length)
+      expect(sources['canvas-video'].damaged).toBeUndefined()
       expect(fs.readFileSync(file).equals(Buffer.from(raw))).toBe(true)
       expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
     }
+    seed(root, 'chat-video-tasks', 'video-tasks.json', JSON.stringify(state).padEnd(2 * 1024 * 1024 + 1))
+    await expect(readRecoverySources(root, 7, vi.fn())).rejects.toThrow()
   })
 
   it('propagates denied reads and stops before another read when authorization changes', async () => {
@@ -241,23 +246,27 @@ describe('legacy stashed images', () => {
     expect(sizes.mock.calls.every(([, names]) => names.length <= 32)).toBe(true)
   })
 
-  it('refuses unsafe names, directories, empty files, oversized files and incomplete scans', async () => {
+  it('refuses unsafe names and oversized files', async () => {
     const root = fixture()
     const name = imageName(png)
     const source = seed(root, 'ai-unsaved-images', name, png)
     for (const unsafe of ['../user-7/' + name, '..\\user-7\\' + name, name.toUpperCase(), name + '.tmp', source]) {
       await expect(readRecoveryImage(root, 7, unsafe)).rejects.toThrow()
     }
-    const extra = seed(root, 'ai-unsaved-images', 'unexpected', png)
-    await expect(listRecoveryImages(root, 7, vi.fn())).rejects.toThrow()
-    fs.unlinkSync(extra)
-    fs.truncateSync(source, 0)
-    await expect(listRecoveryImages(root, 7, vi.fn())).rejects.toThrow()
     fs.truncateSync(source, 64 * 1024 * 1024 + 1)
-    await expect(listRecoveryImages(root, 7, vi.fn())).rejects.toThrow()
     await expect(readRecoveryImage(root, 7, name)).rejects.toThrow()
-    fs.unlinkSync(source)
-    fs.mkdirSync(source)
+  })
+
+  it('skips files that are not complete images, without touching them', async () => {
+    const root = fixture()
+    const good = imageName(png)
+    const directory = path.dirname(seed(root, 'ai-unsaved-images', good, png))
+    const strays = ['.' + good + '.4f0c1d4e-0000-4000-8000-000000000000.tmp', 'desktop.ini', 'Thumbs.db', imageName(Buffer.from('empty'))]
+    for (const stray of strays) seed(root, 'ai-unsaved-images', stray, stray.endsWith('.png') ? '' : 'x')
+    fs.mkdirSync(path.join(directory, imageName(Buffer.from('folder'))))
+    await expect(listRecoveryImages(root, 7, vi.fn())).resolves.toEqual([good])
+    expect(fs.readdirSync(directory)).toHaveLength(strays.length + 2)
+    fs.linkSync(path.join(directory, good), path.join(root, 'second-name'))
     await expect(listRecoveryImages(root, 7, vi.fn())).rejects.toThrow()
   })
 

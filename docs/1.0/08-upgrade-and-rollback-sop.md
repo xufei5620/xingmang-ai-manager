@@ -28,7 +28,7 @@
 
 两版的状态、回执、根表、根标记、清单头和对象条目均为 UTF-8 JSON 对象，每份最多 64 KiB。只写所列字段，拒绝重复键、未知版本、额外字段、类型强转和舍入成整数的小数。`version` 固定为数字 `1`，`generation` 为正安全整数。状态和回执的 `revision` 从 1 逐次加 1，限安全整数。`updatedAt` 用 UTC 毫秒格式 `YYYY-MM-DDTHH:mm:ss.sssZ`，时间戳不决定胜负。`deliveryId`、`rootId`、`attemptId` 为规范小写 UUID v4，`sha256` 为 64 位小写十六进制。
 
-- `state.json` 字段为 `version, siteId, userId, revision, updatedAt, phase`，`phase` 只取 `scanning` 或 `active`。1.0 首次接管先建空 `records/`，在任何旧任务调度前持久化 `scanning`，完整盘点、登记并复查后才转 `active`。两版中断后继续盘点，不重建已登记的交付。`active` 仍要复核来源和记录，禁止据此推断某笔未收费。
+- `state.json` 字段为 `version, siteId, userId, revision, updatedAt, phase`，`phase` 只取 `scanning` 或 `active`。1.0 首次接管在任何旧任务调度前完成，按 04 §4.2 在暂存目录里盘点、登记并复查，再一次改名启用，启用时已是 `active`。两版中断后继续盘点，不重建已登记的交付。`active` 仍要复核来源和记录，禁止据此推断某笔未收费。
 - 每份交付记录必含下表全部顶层字段。可空字段必须显式写 `null`。修改格式须先让回退包读懂并重演升级回退，不能单方改写 v1。
 
 | 字段 | 类型与约束 |
