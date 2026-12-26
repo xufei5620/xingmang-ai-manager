@@ -162,7 +162,8 @@ export function PermissionMenu({ provider, selection, onChange }: SelectionMenuP
 interface ContextMenuProps {
   contextThousands?: number
   usedPercent: number | null
-  onCompact(): void
+  /** 工具不支持时不给，就不显示按钮。 */
+  onCompact?(): void
 }
 
 export function ContextMenu({ contextThousands, usedPercent, onCompact }: ContextMenuProps) {
@@ -180,15 +181,16 @@ export function ContextMenu({ contextThousands, usedPercent, onCompact }: Contex
       <div className="composer-context-title"><b>上下文窗口</b><span className="xm-number">{usedPercent}%</span></div>
       <div className="composer-context-usage">已使用 {Math.round(contextThousands * usedPercent / 100)}K，共 {formatContextSize(contextThousands)}</div>
       <div className="composer-context-track"><i className={classNames(usedPercent >= 80 && 'nearly-full')} style={{ width: `${usedPercent}%` }} /></div>
-      <Button className="composer-context-action" onClick={onCompact}><Icon name="fold-vertical" size={16} />压缩上下文</Button>
+      {onCompact && <Button className="composer-context-action" onClick={onCompact}><Icon name="fold-vertical" size={16} />压缩上下文</Button>}
     </div>
   )
 }
 
 export interface AddMenuActions {
-  onUpload(): void
-  /** null 是每次新建一个文件夹。 */
-  onFolderChange(id: string | null): void
+  /** 还不能上传时不给，那一行就不显示。 */
+  onUpload?(): void
+  /** null 是每次新建一个文件夹。文件夹已经定了、换不了时不给。 */
+  onFolderChange?(id: string | null): void
   onBrowseFolder(): void
   onSkillToggle(id: string): void
   onDesktopControl(): void
@@ -223,16 +225,23 @@ function SubmenuHeading({ title, onBack }: { title: string; onBack(): void }) {
   )
 }
 
+type AddMenuEntries = Pick<AddMenuProps, 'openFeatures' | 'onUpload' | 'onFolderChange'> & { planModeLabel?: string }
+
+/** “+”里面一行都没有时，连“+”也不显示。 */
+export function hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel }: AddMenuEntries): boolean {
+  return Boolean(onUpload || onFolderChange || planModeLabel !== undefined) || openFeatures.has('skills') || openFeatures.has('desktop-control') || openFeatures.has('inspiration')
+}
+
 export function AddMenu(props: AddMenuProps) {
-  const { openFeatures } = props
+  const { onFolderChange, onUpload, openFeatures } = props
   const [submenu, setSubmenu] = useState<'folder' | 'skills' | null>(null)
   const checked = <Icon name="check" size={16} className="xm-menu-check" />
-  if (submenu === 'folder') {
+  if (submenu === 'folder' && onFolderChange) {
     return (
       <>
         <SubmenuHeading title="工作文件夹" onBack={() => setSubmenu(null)} />
-        <MenuRow icon="folder-plus" label={newFolderLabel} trailing={props.folderId === null && checked} onSelect={() => props.onFolderChange(null)} />
-        {props.folders.map(({ id, name }) => <MenuRow key={id} icon="folder" label={name} trailing={props.folderId === id && checked} onSelect={() => props.onFolderChange(id)} />)}
+        <MenuRow icon="folder-plus" label={newFolderLabel} trailing={props.folderId === null && checked} onSelect={() => onFolderChange(null)} />
+        {props.folders.map(({ id, name }) => <MenuRow key={id} icon="folder" label={name} trailing={props.folderId === id && checked} onSelect={() => onFolderChange(id)} />)}
         <MenuRow icon="folder-search" label="选择其他文件夹" onSelect={props.onBrowseFolder} />
       </>
     )
@@ -257,9 +266,9 @@ export function AddMenu(props: AddMenuProps) {
   const skillCount = props.chosenSkillIds.length
   return (
     <>
-      <MenuRow icon="paperclip" label={props.acceptsImages ? '上传图片和文件' : '上传文件'} onSelect={props.onUpload} />
-      {!props.acceptsImages && <MenuRow icon="image-off" label="图片" hint={`${props.modelName} 不支持图片`} disabled />}
-      <MenuRow icon="folder" label="工作文件夹" hint={folder?.name ?? newFolderLabel} opensMore onSelect={() => setSubmenu('folder')} />
+      {onUpload && <MenuRow icon="paperclip" label={props.acceptsImages ? '上传图片和文件' : '上传文件'} onSelect={onUpload} />}
+      {onUpload && !props.acceptsImages && <MenuRow icon="image-off" label="图片" hint={`${props.modelName} 不支持图片`} disabled />}
+      {onFolderChange && <MenuRow icon="folder" label="工作文件夹" hint={folder?.name ?? newFolderLabel} opensMore onSelect={() => setSubmenu('folder')} />}
       {openFeatures.has('skills') && <MenuRow icon="wand-sparkles" label="使用技能" hint={skillCount ? `${skillCount} 个` : ''} opensMore onSelect={() => setSubmenu('skills')} />}
       {openFeatures.has('desktop-control') && <MenuRow icon="mouse-pointer-click" label="电脑操控" hint={desktopControlHints[props.desktopControl]} opensMore={props.desktopControl === 'off'} onSelect={props.onDesktopControl} />}
       {openFeatures.has('inspiration') && <MenuRow icon="lightbulb" label="从灵感开始" opensMore onSelect={props.onInspiration} />}
