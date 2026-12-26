@@ -163,17 +163,29 @@ async function drawActual(page, origin, name) {
 
 const options = readArguments(process.argv.slice(2))
 const states = JSON.parse(fs.readFileSync(path.join(here, 'mockup-states.json'), 'utf8'))
-// 界面稿的 390 多张都登记在 mockup-states.json 里，只比真实界面已经做出来的那些。
-const finished = new Set([...fs.readFileSync(path.join(here, '../preview/scenarios.ts'), 'utf8').matchAll(/^ {2}'?([^\s':]+)'?: \{/gm)].map((match) => match[1]))
-const wanted = Object.keys(states).filter((name) => options.names.length === 0 || options.names.some((part) => name.includes(part)))
-const names = wanted.filter((name) => finished.has(name))
-for (const name of finished) if (!states[name]) throw new Error(`mockup-states.json 里没有「${name}」`)
-if (options.names.length > 0 && names.length < wanted.length) console.log(`还没做：${wanted.filter((name) => !finished.has(name)).join('、')}`)
 const server = await serveDist()
 const origin = `http://127.0.0.1:${server.address().port}`
 const browser = await chromium.launch({ executablePath: process.env.XINGMANG_E2E_CHROMIUM || undefined })
+// 界面稿的画面全登记在 mockup-states.json 里，只比真实界面已经做出来的那些；做出了哪些问预览自己。
+const finished = await readFinishedNames()
+const wanted = Object.keys(states).filter((name) => options.names.length === 0 || options.names.some((part) => name.includes(part)))
+const names = wanted.filter((name) => finished.has(name))
+if (options.names.length > 0 && names.length < wanted.length) console.log(`还没做：${wanted.filter((name) => !finished.has(name)).join('、')}`)
 if (options.out) fs.mkdirSync(options.out, { recursive: true })
 let failures = 0
+
+async function readFinishedNames() {
+  const page = await browser.newPage()
+  try {
+    await page.goto(origin)
+    const found = await page.evaluate(() => window.xingmangScenarioNames)
+    if (!found?.length) throw new Error('预览里一张画面都没有，先重新构建')
+    for (const name of found) if (!states[name]) throw new Error(`mockup-states.json 里没有「${name}」`)
+    return new Set(found)
+  } finally {
+    await page.close()
+  }
+}
 
 async function compareOne(context, name) {
   const [mockupPage, actualPage] = await Promise.all([context.newPage(), context.newPage()])
