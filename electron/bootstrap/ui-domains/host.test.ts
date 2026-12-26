@@ -64,6 +64,7 @@ function createFixture(overrides: {
     showMainWindow: vi.fn(),
     systemService: {} as never,
     nativeChat: null,
+    hostedChats: () => null,
     launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
     accountClient: {} as never,
     hostOptions: {} as never,

@@ -211,6 +211,6 @@ export interface HostedChats {
    * hear of the new account before its half is ready as well.
    */
   accountSwitched(homeSwitched: Promise<void>): Promise<void>
-  toolsChanged(): Promise<void>
+  toolsChanged(): void
   dispose(): Promise<void>
 }

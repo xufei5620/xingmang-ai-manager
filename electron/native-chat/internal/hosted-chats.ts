@@ -247,7 +247,7 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
       const lease = currentLease()
       for (const origin of listeners.keys()) emit({ type: 'account-reset', origin, lease })
     },
-    toolsChanged: () => hidden.toolsChanged(),
+    toolsChanged: () => hidden.hosted.forgetTools(),
     async dispose() {
       await hidden.dispose()
       listeners.clear()

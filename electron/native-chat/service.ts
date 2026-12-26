@@ -26,6 +26,8 @@ export interface NativeChatHostedAccess {
   respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
   /** Both act only on a turn that the same origin has asked for. */
   halt(conversationId: string, origin: NativeChatTurnOrigin): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
+  /** Look at the tools afresh the next time somebody asks. Nobody is told, so nothing is opened now. */
+  forgetTools(): void
   /** Forgets the messages of a hidden conversation that has been stopped. Its record may go as the list fills up. */
   letGo(conversationId: string): void
   /** Of the last turn only. `unreadable`: there may be one from before this app was started, which only the tool still has. */
@@ -151,6 +153,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       room(id)
       return turns.halt(id, origin)
     }),
+    forgetTools: () => catalog.forget(),
     letGo(id) {
       const found = rooms.get(id)
       if (!found || !deps.keepRecords || turns.busy(id)) return
