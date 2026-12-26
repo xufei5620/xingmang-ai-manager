@@ -15,6 +15,7 @@ const holdingInstallKeys = new Set([
   'runtime:node',
   'runtime:python',
   'runtime:git',
+  'runtime:harness',
   'desktop:codex:install',
   'antigravity:install:cli',
   'antigravity:install:desktop',

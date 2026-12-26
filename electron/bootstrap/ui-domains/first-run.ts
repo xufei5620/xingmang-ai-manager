@@ -21,7 +21,7 @@ export interface FirstRunPorts {
     listProviders(lease: UiAccountLease): Promise<readonly FirstRunProvider[]>
     /** 客户自己选过的默认工具，和最新一条对话用的那一家。没有就是 null。 */
     getProviderHistory(lease: UiAccountLease): Promise<{ readonly chosen: string | null; readonly newest: string | null }>
-    /** 上一次换账号以后恢复好了没有：等 `accountSwitched()` 做完。没在恢复就立刻回。 */
+    /** 换账号以后恢复好了没有：从 `quiesce()` 一开始就算没好，到 `accountSwitched()` 做完才算好，没换成的那次也一样。平时立刻回。 */
     whenReady(): Promise<void>
     saveDefaultProvider(lease: UiAccountLease, providerId: string): Promise<void>
   }
@@ -99,16 +99,20 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     log: (level, event, message, detail) => runtimeLog.log(level, 'main', event, message, detail),
   })
 
-  const unsubscribe = ports.subscribeToolsChanged(() => {
+  function refreshTools(): void {
     void host.onToolsChanged().catch((error: unknown) => runtimeLog.exception('main', 'first_run.refresh_failed', error))
-  })
+  }
+
+  const unsubscribe = ports.subscribeToolsChanged(refreshTools)
 
   return {
     service: host.service,
     quiesce: () => host.quiesce(),
     accountChanged: ({ userChanged }) => host.onAccountChanged({ userChanged }),
     transitionSettled: () => host.transitionSettled(),
-    activeWork: () => [{ label: '安装工具', count: host.activeInstalls() }],
+    online: refreshTools,
+    // 正在装的由安装队列那一问管，这里再报就要连问两次。
+    activeWork: () => [{ label: '待发送消息', count: host.unsentMessages(), mayCost: false, unsentMessage: true }],
     prepareToQuit: () => upgradeNotice.whenSaved(),
     dispose() {
       unsubscribe()

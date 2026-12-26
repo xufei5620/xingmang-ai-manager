@@ -39,7 +39,7 @@
 .first-run-sample { align-self: flex-end; display: inline-flex; align-items: center; gap: 7px; height: 32px; margin-bottom: -14px; padding: 0 11px 0 10px; border-radius: 9px; background: var(--fill); font-size: 13px; font-weight: 500; white-space: nowrap; }
 .first-run-sample svg { color: var(--ink-2); }
 .first-run-message { align-self: flex-end; display: flex; flex-direction: column; align-items: flex-end; gap: 7px; max-width: min(440px, 100%); }
-.first-run-bubble { max-width: min(380px, 100%); padding: 10px 14px; border: 1.5px dashed #9db6d6; border-radius: 16px 16px 5px; background: var(--card); white-space: pre-wrap; overflow-wrap: anywhere; }
+.first-run-bubble { max-width: min(380px, 100%); padding: 10px 14px; border: 1.5px dashed #9db6d6; border-radius: 16px 16px 5px; background: var(--card); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .xm-app[data-theme='dark'] .first-run-bubble { border-color: #4c6690; }
 .first-run-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; white-space: normal; }
 .first-run-files > span { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 28px; padding: 0 9px; border-radius: 8px; background: var(--fill); font-size: 13px; }

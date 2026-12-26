@@ -91,6 +91,8 @@ export interface UiDomainActiveWork {
   readonly count: number
   /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。必须写，免得忘了写就少提醒。 */
   readonly mayCost: boolean
+  /** 客户写好、还没发出去的消息：它没在做，退出就没了，说法跟别的不一样。 */
+  readonly unsentMessage?: true
 }
 
 export interface UiDomainRuntime<TService> {

@@ -57,6 +57,10 @@ describe('interruptible install tasks', () => {
     })
   })
 
+  it('names DeepSeek, which the first open installs by itself', () => {
+    expect(resolveInterruptibleInstallTask(snapshot('runtime:harness'))?.description).toBe('正在安装 DeepSeek')
+  })
+
   it('names the external client being installed', () => {
     const descriptions = ['external-client:install:workbuddy', 'external-client:install:claudeDesktop', 'external-client:install:opencode']
       .map((key) => resolveInterruptibleInstallTask(snapshot(key))?.description)
@@ -123,7 +127,7 @@ describe('interruptible install tasks', () => {
     // 程序里会进安装队列的每一种 key。防睡和退出拦截各认一份，新加一种安装时两边要一起认，
     // 不然就是「电脑不睡了，退出却不拦」。
     const keys = [
-      'runtime:node', 'runtime:python', 'runtime:git', 'maintenance:install-leftovers',
+      'runtime:node', 'runtime:python', 'runtime:git', 'runtime:harness', 'maintenance:install-leftovers',
       'desktop:codex:install', 'desktop:codex:uninstall', 'desktop:codex:reset', 'desktop:codex:launch:new:zh-CN',
       antigravityInstallQueueKey('cli'), antigravityInstallQueueKey('desktop'),
       antigravityDesktopLaunchQueueKey, antigravityCliLaunchQueueKey('/work', 'darwin'),
@@ -163,6 +167,15 @@ describe('unfinished work before restarting to install an update', () => {
       detail: '对话仍在回复或生成图片，视频剪辑仍在合成，或画布仍在生成。现在重启将停止这些任务，生成中的图片可能已产生扣费。',
       buttons: ['等待完成', '仍然重启'],
     })
+  })
+
+  it('says an unsent message will be lost, never that it may have cost anything', () => {
+    const unsent = { label: '待发送消息', count: 1, mayCost: false, unsentMessage: true } as const
+    expect(buildChatReplyQuitPrompt([], [unsent])).toEqual({ message: '还有 1 条消息没有发送，退出后不会保留，请先复制。', buttons: ['取消', '仍然退出'] })
+    expect(buildUnfinishedRestartWorkPrompt([], [unsent])).toMatchObject({ detail: '还有 1 条消息没有发送，重启后不会保留，请先复制。', buttons: ['取消', '仍然重启'] })
+    const task = { label: '自动任务', count: 2, mayCost: false }
+    expect(buildChatReplyQuitPrompt([], [task, unsent])?.message).toBe('自动任务还有 2 项未完成，现在退出将停止。\n还有 1 条消息没有发送，退出后不会保留，请先复制。')
+    expect(buildUnfinishedRestartWorkPrompt([], [task, unsent])?.detail).toBe('自动任务还有 2 项未完成。现在重启将停止这些任务。还有 1 条消息没有发送，重启后不会保留，请先复制。')
   })
 
   it('adds up unfinished work reported by the 1.0 domains and names it in both questions', () => {

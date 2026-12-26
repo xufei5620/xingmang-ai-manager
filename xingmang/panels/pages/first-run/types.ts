@@ -8,7 +8,7 @@ export interface InstallTarget {
 
 /** 一步一步往前走，界面写成“准备运行环境、下载、安装、配置 API Key”。 */
 export type InstallStage = 'runtime' | 'download' | 'install' | 'configure'
-export type InstallFailure = 'network' | 'blocked' | 'disk' | 'authorization' | 'damaged' | 'unknown'
+export type InstallFailure = 'network' | 'blocked' | 'disk' | 'authorization' | 'administrator' | 'damaged' | 'unknown'
 
 /** 首页默认那一家现在装到哪了。percent 只在工具真的报了进度时有，没有就画来回走的进度条。 */
 export type InstallView =
@@ -21,7 +21,7 @@ export type InstallView =
   | { status: 'authorizing' }
   | { status: 'restart' }
   /** percent 是停下来的那一刻；小鸟按它决定出来几只。 */
-  | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace }
+  | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace; /** 说不出类别、但知道下一步的，用主程序给的那一句。 */ detail?: string }
   | { status: 'ready' }
 
 export interface InstallDiskSpace {

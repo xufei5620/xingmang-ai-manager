@@ -53,6 +53,12 @@ describe('install bar', () => {
 })
 
 describe('waiting conversation', () => {
+  it('says the waiting message will not survive a restart', () => {
+    const html = renderConversation({ install: { status: 'restart' } })
+    expect(html).toContain('待发送的内容不会保留，请先复制')
+    expect(html).toContain('立即重启')
+  })
+
   it('shows the message, its files, and both ways to change it', () => {
     const html = renderConversation({})
     for (const text of ['生成周报', '订单.xlsx', '待发送', '修改', '撤回', '完成后自动发送']) expect(html).toContain(text)

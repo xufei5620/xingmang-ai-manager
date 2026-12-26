@@ -8,7 +8,7 @@ import { resolveBirdMood } from './bird-motion'
 import { FirstRunBirds } from './FirstRunBirds'
 import { InstallButtons } from './InstallButtons'
 import { InstallProgress } from './InstallProgress'
-import { countBirds, describeInstall, describeSendFailure, describeStage } from './install-copy'
+import { countBirds, describeInstall, describeSendFailure, describeStage, restartWithMessageDetail } from './install-copy'
 import { PendingMessage, type PendingMessageActions } from './PendingMessage'
 import type { InstallActions, InstallTarget, InstallView, PendingBalance, PendingMessageView, SendFailure } from './types'
 import { usePendingAction } from './use-pending-action'
@@ -100,7 +100,7 @@ function InstallCard(props: PendingConversationProps) {
     return (
       <div className="first-run-card waiting" role="status">
         <Icon name={copy.icon === 'provider' ? 'shield-check' : copy.icon} size={22} className="first-run-tone" />
-        <span className="first-run-card-text"><b>{copy.title}</b><span>{copy.detail}</span></span>
+        <span className="first-run-card-text"><b>{copy.title}</b><span>{install.status === 'restart' ? restartWithMessageDetail : copy.detail}</span></span>
         <InstallButtons copy={copy} actions={installActions} />
       </div>
     )

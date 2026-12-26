@@ -49,7 +49,7 @@ describe('reading the install state', () => {
 })
 
 describe('install wording', () => {
-  const failures: InstallFailure[] = ['network', 'blocked', 'disk', 'authorization', 'damaged', 'unknown']
+  const failures: InstallFailure[] = ['network', 'blocked', 'disk', 'authorization', 'administrator', 'damaged', 'unknown']
   const views: InstallView[] = [
     { status: 'missing' }, { status: 'queued' }, { status: 'installing', stage: 'runtime', percent: null }, { status: 'needs-authorization' },
     { status: 'authorizing' }, { status: 'restart' }, { status: 'ready' }, ...failures.map((failure) => ({ status: 'failed', failure, percent: null }) as const),
@@ -61,6 +61,19 @@ describe('install wording', () => {
       expect(JSON.stringify(describeInstall(view, 'DeepSeek', 'linux'))).not.toContain('Windows')
     }
     expect(describeInstall({ status: 'authorizing' }, 'DeepSeek', 'windows').title).toBe('等待 Windows 授权')
+  })
+
+  it('sends an account without administrator rights to one that has them', () => {
+    const view = readInstallView(installState({ phase: 'failed', failureKind: 'elevation-declined', retryable: false }), false)
+    expect(view).toMatchObject({ failure: 'administrator' })
+    const copy = describeInstall(view!, 'DeepSeek', 'windows')
+    expect(copy.detail).toContain('管理员账号登录 Windows 安装一次')
+    expect(copy.actions).toEqual([{ id: 'install', label: '重试' }])
+  })
+
+  it('shows the next step the main process knows when the reason has no kind of its own', () => {
+    const view = readInstallView(installState({ phase: 'failed', failureKind: 'unknown', retryable: true, customerMessage: '请重启电脑后重试。' }), false)
+    expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title: '安装未完成', detail: '请重启电脑后重试。' })
   })
 
   it('gives every failure a way to go on', () => {

@@ -3,7 +3,14 @@ import { classifyNetworkFailure } from '../network-failure'
 import { npmFailureReasonFor } from '../npm-failure-reasons'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from '../ui-bridge/core/first-run-contract'
 
-export type FirstRunInstallFailure = { readonly restart: true } | { readonly restart: false; readonly kind: FirstRunInstallFailureKind }
+export type FirstRunInstallFailure = { readonly restart: true } | {
+  readonly restart: false
+  readonly kind: FirstRunInstallFailureKind
+  /** 归在同一类里、但下一步不一样的，换成这一句。 */
+  readonly message?: string
+  /** 只有「这个 Windows 账号自己授不了权」给 false：重新授权一百次也没用，界面据此换一套说法。 */
+  readonly retryable?: false
+}
 
 /** 客户看到的原因只从这里出：安装服务的原话可能带路径和错误码，只进本机日志。 */
 export const installFailureMessages: Readonly<Record<FirstRunInstallFailureKind, string>> = {
@@ -14,6 +21,8 @@ export const installFailureMessages: Readonly<Record<FirstRunInstallFailureKind,
   'integrity-or-trust': '安装文件不完整，已清理，请重试。',
   unknown: '安装未完成，请重试。',
 }
+
+export const administratorRequiredMessage = '此 Windows 账号没有管理员权限，请使用管理员账号登录 Windows 安装一次。公司电脑请联系 IT。'
 
 const maxCauseDepth = 5
 
@@ -42,8 +51,11 @@ function failureText(error: unknown): string {
  */
 export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
   const text = failureText(error)
-  if (/请重启电脑后再安装/.test(text)) return { restart: true }
-  if (/已取消管理员授权|未获得管理员权限|管理员授权使用了另一个/.test(text)) return { restart: false, kind: 'elevation-declined' }
+  if (/请重启电脑后再(?:安装|次检查)/.test(text)) return { restart: true }
+  if (/此 Windows 账号没有管理员权限/.test(text)) {
+    return { restart: false, kind: 'elevation-declined', message: administratorRequiredMessage, retryable: false }
+  }
+  if (/已取消管理员授权|未获得管理员权限|管理员授权使用了另一个|错误 1925/.test(text)) return { restart: false, kind: 'elevation-declined' }
   if (/\bENOSPC\b|空间不足/.test(text)) return { restart: false, kind: 'disk-space' }
   if (/\b(?:EPERM|EACCES|EBUSY|ETXTBSY)\b|拒绝访问|文件被占用|(?:主程序|聊天组件)校验失败|安装(?:位置安全|目录权限)|未找到可用的 Node\.js/.test(text)) {
     return { restart: false, kind: 'antivirus-or-permission' }
@@ -56,6 +68,9 @@ export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
   if (classifyNetworkFailure(error) || /网络不通|下载源出错|fetch failed|请求超时|下载长时间未完成/.test(text)) {
     return { restart: false, kind: 'network' }
   }
+  if (/错误 1618/.test(text)) return { restart: false, kind: 'unknown', message: 'Windows 正在安装其他程序，请在其完成后重试。' }
+  if (/错误 1603/.test(text)) return { restart: false, kind: 'unknown', message: '请重启电脑后重试。' }
+  if (/请重启本程序/.test(text)) return { restart: false, kind: 'unknown', message: '请重启星芒 AI 后重试。' }
   return { restart: false, kind: 'unknown' }
 }
 

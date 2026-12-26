@@ -28,7 +28,12 @@ export function appendToName(name: string, suffix: string): string {
   return `${name}${/[A-Za-z0-9]$/.test(name) ? ' ' : ''}${suffix}`
 }
 
-function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undefined, authorization: string): Omit<InstallCopy, 'tone' | 'icon'> {
+function authorizationName(platform: DesktopPlatform): string {
+  return platform === 'windows' ? ' Windows 授权' : '系统授权'
+}
+
+function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undefined, platform: DesktopPlatform, unknownDetail = '请重试。'): Omit<InstallCopy, 'tone' | 'icon'> {
+  const authorization = authorizationName(platform)
   const retry = { id: 'install', label: '重试' } as const
   switch (failure) {
     case 'network':
@@ -43,16 +48,25 @@ function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undef
       }
     case 'authorization':
       return { title: `未获得${authorization}`, detail: '安装运行环境需要授权一次。', actions: [{ id: 'install', label: '重新授权' }] }
+    case 'administrator':
+      return {
+        title: '需要管理员账号',
+        detail: `请使用管理员账号登录${platform === 'windows' ? ' Windows ' : '电脑'}安装一次，再切换回此账号重试。公司电脑请联系 IT。`,
+        actions: [retry],
+      }
     case 'damaged':
       return { title: '安装文件不完整', detail: '已清理，请重试。', actions: [retry] }
     case 'unknown':
-      return { title: '安装未完成', detail: '请重试。', actions: [retry] }
+      return { title: '安装未完成', detail: unknownDetail, actions: [retry] }
   }
 }
 
+/** 对话里有一条还没发的话：重启以后它就没了，要先告诉客户。 */
+export const restartWithMessageDetail = '重启后即可使用，待发送的内容不会保留，请先复制。'
+
 /** 首页底边那一条和对话里那张卡说的是同一件事，字从这一处出。 */
 export function describeInstall(view: InstallView, name: string, platform: DesktopPlatform): InstallCopy {
-  const authorization = platform === 'windows' ? ' Windows 授权' : '系统授权'
+  const authorization = authorizationName(platform)
   switch (view.status) {
     case 'missing':
       return { tone: 'plain', icon: 'provider', title: joinName('本机尚未安装', name), actions: [{ id: 'install', label: '安装' }] }
@@ -67,7 +81,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'restart':
       return { tone: 'waiting', icon: 'refresh-cw', title: '需要重启电脑', detail: '重启后即可使用。', actions: [{ id: 'restart', label: '立即重启' }] }
     case 'failed':
-      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, authorization) }
+      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, platform, view.detail) }
     case 'ready':
       return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), actions: [] }
   }
@@ -144,8 +158,10 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
     case 'failed':
       return {
         status: 'failed',
-        failure: failures[state.failureKind ?? 'unknown'],
+        // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
+        failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : failures[state.failureKind ?? 'unknown'],
         percent,
+        ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
         ...(state.diskSpace ? {
           disk: {
             volume: state.diskSpace.volumeLabel,
