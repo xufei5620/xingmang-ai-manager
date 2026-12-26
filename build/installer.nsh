@@ -14,6 +14,8 @@
 #   8. 升级前先核对旧清单（customInit），旧卸载程序挪不走文件时给「重试」（customUnInstallCheck）。
 #   9. customInstall：把画布项目文件（.xingcanvas）的「打开」命令重写成程序路径带引号的（见
 #      XINGMANG_CANVAS_PROGID 那段）。
+#  10. 换目录重装：在旧注册表记录被替换前记下已核验的安装位置，收尾时修正当前用户的
+#      开始菜单入口、收掉旧安装包留下的空目录（installer-relocation.nsh）。
 #
 # 2 和 3 是一对。老版本允许用户把安装目录选成任意已有目录（比如 D:\下载），
 # 而卸载时执行的是 electron-builder 默认的 `RMDir /r $INSTDIR`——整个目录连
@@ -79,6 +81,12 @@
 !endif
 
 !ifndef BUILD_UNINSTALLER
+  !ifdef INSTALL_MODE_PER_ALL_USERS
+    Var xingmangPreviousDirectory
+    Var xingmangPreviousExe
+    Var xingmangPreviousLocales
+    Var xingmangPreviousAcceleration
+  !endif
   !ifdef allowToChangeInstallationDirectory
     # MUI 只认在 !insertmacro MUI_PAGE_DIRECTORY 之前定义的这个回调，而本文件
     # 正好被插在整个脚本最前面，所以这是唯一能定义它的位置。
@@ -285,6 +293,14 @@ Var xingmangManifestUninstaller
     ${Loop}
     !ifndef BUILD_UNINSTALLER
       !insertmacro xingmangCheckLegacyFile ${ROOT}
+      !ifdef INSTALL_MODE_PER_ALL_USERS
+        # resources 是必选项，locales 只有经上面的清单核对才算旧包的。
+        ${If} "${ROOT}" == "SHELL_CONTEXT"
+        ${AndIf} $installMode == "all"
+        ${AndIf} $R2 == "locales"
+          StrCpy $xingmangPreviousLocales "1"
+        ${EndIf}
+      !endif
     !endif
     ${If} $R6 == $xingmangManifestExecutable
       IntOp $R8 $R8 | 1
@@ -328,13 +344,39 @@ Var xingmangManifestUninstaller
     ${OrIf} $R1 == ""
       !insertmacro xingmangRejectUnsafeManifest
     ${EndIf}
+    Push $R1
     !insertmacro xingmangRequireInstalledEntries ${ROOT}
+    Pop $R1
+    !ifdef INSTALL_MODE_PER_ALL_USERS
+      # 卸载器和新安装器都会改注册表。只留这一次通过检查的 HKLM 记录；
+      # 后面另外检查 HKCU 时，不能让用户可写的路径盖过它。
+      ${If} "${ROOT}" == "SHELL_CONTEXT"
+      ${AndIf} $installMode == "all"
+        Push $R1
+        StrCpy $R0 "$R1\$xingmangManifestExecutable"
+        Call xingmangCheckPreviousExecutable
+        Pop $R1
+        ${If} $R0 == "1"
+          StrCpy $xingmangPreviousDirectory $R1
+          StrCpy $xingmangPreviousExe "$R1\$xingmangManifestExecutable"
+          # 正式包带加速资源，普通测试包没有。看旧程序自己的文件，不按版本号猜。
+          ${If} ${FileExists} "$R1\resources\acceleration\manifest.json"
+          ${AndIf} ${FileExists} "$R1\resources\acceleration\mihomo.exe"
+          ${AndIf} ${FileExists} "$R1\resources\acceleration\profile.yaml"
+            StrCpy $xingmangPreviousAcceleration "1"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    !endif
   ${EndIf}
   ClearErrors
 !macroend
 
 !macro customHeader
   !ifndef BUILD_UNINSTALLER
+    !ifdef INSTALL_MODE_PER_ALL_USERS
+      !include "installer-relocation.nsh"
+    !endif
     !ifdef allowToChangeInstallationDirectory
       # 目录页点"下一步"时校验。返回即放行，Abort 则停在当前页让用户重选。
       Function xingmangVerifyInstallDirectory
@@ -546,6 +588,9 @@ Var xingmangManifestUninstaller
     Function xingmangHandleOldUninstallResult
       xingmangOldUninstallCheck:
         ${If} ${Errors}
+          !ifdef INSTALL_MODE_PER_ALL_USERS
+            StrCpy $xingmangPreviousDirectory ""
+          !endif
           DetailPrint "旧版本的卸载程序没能启动。"
           Return
         ${EndIf}
@@ -938,8 +983,8 @@ Var xingmangManifestUninstaller
 #      的安全软件拦截安装程序建图标），安装程序不检查返回值，界面照样显示
 #      安装成功，用户桌面上什么都没有。
 #
-# 所以这里只做加法：缺了才补，补不上公共桌面就退回执行安装的这个用户自己的
-# 桌面。已经存在的快捷方式一律不碰，升级安装因此既不会多出第二个图标，也不会
+# 所以补建只做加法：缺了才补，补不上公共桌面就退回执行安装的这个用户自己的
+# 桌面。换目录时单独核对旧开始菜单入口，见 xingmangFinishRelocation。补建本身不会
 # 把用户自己挪过位置或改过名字的那一个删掉。更新器拉起的静默安装不走这里，
 # 用户主动删掉的图标不会被复活。补到当前用户那里的图标，模板卸载时不管，由
 # un.xingmangRemoveFallbackShortcuts 按同样的路径删掉，两边要一起改。
@@ -975,6 +1020,10 @@ Var xingmangManifestUninstaller
     # 更新器拉起的有界面安装跳过目录页，模板的 instFilesPre 却可能给旧位置再补一层产品名。
     Push $INSTDIR
     Call xingmangLockInstallDirectory
+    System::Store "S"
+    Call xingmangFinishRelocation
+    System::Store "L"
+    ClearErrors
   !endif
 
   # 更新器拉起的安装（--updated）不补快捷方式：那条路径上"没有图标"最可能是
