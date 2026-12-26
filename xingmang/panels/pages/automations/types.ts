@@ -1,10 +1,18 @@
 import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
+import type { UiResult } from '../../../core/index'
 
 /** 推荐任务要靠它才做得成。传进来的名单里没有的，这条推荐就不显示。 */
 export type AutomationNeed = 'web' | 'image' | 'calendar' | 'shop' | 'payment'
 
+/** 公用部分会多回几种错误码，页面只用里面那句话，不挑是哪一种。 */
+type AnyError<TService> = {
+  readonly [TName in keyof TService]: TService[TName] extends (...args: infer TArgs) => Promise<UiResult<infer TData>>
+    ? (...args: TArgs) => Promise<UiResult<TData>>
+    : never
+}
+
 /** 页面用到的动作，形状就是主进程那份接口，接线时原样传进来。 */
-export type AutomationActions = Pick<
+export type AutomationActions = AnyError<Pick<
   AutomationDomainService,
   | 'createTask'
   | 'updateTask'
@@ -17,7 +25,7 @@ export type AutomationActions = Pick<
   | 'declineRequest'
   | 'chooseFolder'
   | 'setLaunchAtLogin'
->
+>>
 
 export interface AutomationsPageProps {
   /** 还在读为 null。 */

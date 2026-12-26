@@ -173,7 +173,7 @@ export function findAi(options: ReadonlyArray<AutomationAiOption>, providerId: s
 }
 
 const providerLogos: Readonly<Record<string, ProviderLogoName>> = {
-  antigravity: 'antigravity', claude: 'claude-code', codex: 'openai', deepseek: 'deepseek', grok: 'grok',
+  antigravity: 'antigravity', claude: 'claude-code', codex: 'openai', deepseek: 'deepseek', dsh: 'deepseek', grok: 'grok',
 }
 
 export function resolveAiLogo(providerId: string): ProviderLogoName | null {

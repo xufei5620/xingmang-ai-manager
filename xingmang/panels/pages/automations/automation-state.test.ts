@@ -116,6 +116,7 @@ describe('automation drafts', () => {
     expect(resolveTaskLook({ title: '每日销售报表', content: '订单' }).icon).toBe('chart-column')
     expect(resolveTaskLook({ title: '早安', content: '说一句早安' }).icon).toBe('calendar-clock')
     expect(resolveAiLogo('constructor')).toBeNull()
+    expect(resolveAiLogo('dsh')).toBe('deepseek')
   })
 })
 

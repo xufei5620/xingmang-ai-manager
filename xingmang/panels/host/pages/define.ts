@@ -18,6 +18,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly openFeatures: OpenFeatures
   showToast(message: ToastMessage): void
   navigate(id: SidebarPageId): void
+  /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
+  openConversation?(conversationId: string): void
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {

@@ -1,0 +1,101 @@
+import { useEffect, useState } from 'react'
+import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
+import { AutomationsPage as AutomationsView } from '../../pages/automations/AutomationsPage'
+import type { AutomationNeed } from '../../pages/automations/types'
+import type { UiDomainApi } from '../bridge'
+import { defineHostPage, type HostPageProps } from './define'
+
+declare module '../bridge' {
+  interface UiDomainApis { readonly automations: UiDomainApi<AutomationDomainService> }
+}
+
+type AutomationsApi = UiDomainApi<AutomationDomainService>
+
+/** 联网、出图、日历、店铺、收款还没有一样确认在自动任务里做得成，靠它们的推荐任务先不显示。 */
+const confirmedNeeds: ReadonlySet<AutomationNeed> = new Set()
+const clockMs = 30_000
+
+// 跟着这一次登录的接口走：换一页再回来还在，换了人就是另一份，不会看到上一个人写的。
+const drafts = new WeakMap<object, AutomationTaskDraft>()
+const toldRestored = new WeakSet<object>()
+
+/** 先听着再去读，读的时候变过的以听到的为准，旧的不会盖住新的。 */
+export function watchAutomations(
+  api: Pick<AutomationsApi, 'getOverview' | 'subscribe'>,
+  onOverview: (overview: AutomationOverview) => void,
+  onError: (reason: string) => void,
+): () => void {
+  let current = true
+  let heard = false
+  const unsubscribe = api.subscribe((event) => {
+    if (!current) return
+    heard = true
+    onOverview(event.overview)
+  })
+  void api.getOverview()
+    .then((result) => {
+      if (!current || heard) return
+      if (result.ok) onOverview(result.data)
+      else onError(result.error.customerMessage)
+    })
+    .catch(() => { if (current && !heard) onError('自动任务读取失败') })
+  return () => {
+    current = false
+    unsubscribe()
+  }
+}
+
+function AutomationsHostPage({ domains, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
+  const api = domains.automations
+  const [overview, setOverview] = useState<AutomationOverview | null>(null)
+  const [loadError, setLoadError] = useState<string>()
+  const [attempt, setAttempt] = useState(0)
+  const [now, setNow] = useState(() => new Date())
+  const [unfinished, setUnfinished] = useState(() => drafts.get(domains) ?? null)
+
+  useEffect(() => watchAutomations(api, (next) => {
+    setOverview(next)
+    setLoadError(undefined)
+    setNow(new Date())
+    if (next.restored && !toldRestored.has(domains)) {
+      toldRestored.add(domains)
+      showToast({ text: '任务文件损坏，已恢复上一次保存的内容，请核对' })
+    }
+  }, setLoadError), [api, domains, attempt, showToast])
+
+  useEffect(() => {
+    if (unfinished) drafts.set(domains, unfinished)
+    else drafts.delete(domains)
+  }, [domains, unfinished])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), clockMs)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  return (
+    <AutomationsView
+      overview={overview}
+      loadError={loadError}
+      now={now}
+      available={confirmedNeeds}
+      actions={api}
+      unfinished={unfinished}
+      folders
+      onUnfinishedChange={setUnfinished}
+      onReload={() => {
+        setLoadError(undefined)
+        setAttempt((count) => count + 1)
+      }}
+      onOpenConversation={(id) => (openConversation ? openConversation(id) : navigate('history'))}
+      onNotify={showToast}
+    />
+  )
+}
+
+export const automationsPage = defineHostPage({
+  id: 'automations',
+  requires: ['automations'],
+  entry: { label: '自动任务', icon: 'calendar-clock' },
+  Page: AutomationsHostPage,
+})
