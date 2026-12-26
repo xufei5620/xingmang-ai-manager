@@ -84,6 +84,8 @@ export interface RealmAccountService {
    * 渲染层只交验证码；没有待验证的登录或已过期都抛 NewApiTwoFactorExpiredError。
    */
   completeTwoFactorLogin(code: string): Promise<RealmAccountLoginResult>
+  /** 客户在输验证码那一步点了返回：丢掉待验证的那次登录，当前登录着的账号不受影响。 */
+  cancelTwoFactorLogin(): void
   logout(): Promise<void>
   listSavedAccounts(): Promise<SavedAccountSummary[]>
   switchSavedAccount(id: string): Promise<RealmAccountSessionState>
@@ -663,7 +665,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       }
     },
   })
-  return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, getPublicClient, login, completeTwoFactorLogin, logout, listSavedAccounts,
+  return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, getPublicClient, login, completeTwoFactorLogin, cancelTwoFactorLogin: () => { twoFactor = null }, logout, listSavedAccounts,
     switchSavedAccount, removeSavedAccount, restoreActive, migrateLegacy,
     restoringAccount: () => restoring ? { ...restoring } : null,
     stalledAccount: () => stalled ? { ...stalled } : null,

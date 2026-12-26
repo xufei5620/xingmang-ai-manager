@@ -74,6 +74,7 @@ export type AccountRealmPort = Pick<RealmAccountService, 'getSiteId' | 'assertRe
   readonly client: AccountBackendClient
   login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId; expectedUserId?: number }): Promise<Pick<RealmAccountLoginResult, 'account'>>
   completeTwoFactorLogin(code: string): Promise<Pick<RealmAccountLoginResult, 'account'>>
+  cancelTwoFactorLogin(): void
   getPublicClient?(siteId: RealmAccountSiteId): Pick<RelayBackendClient, 'getStatus'> & Partial<AccountPublicMethods> & {
     readonly capabilities: AccountBackendClient['capabilities']
   }
@@ -970,6 +971,25 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   }
 
   /**
+   * 客户在输验证码那一页点了返回。登录着别的账号时那个账号照旧在线。找回密码途中的临时密码留着：
+   * 原密码已经作废，它是客户这时唯一能用的密码。
+   */
+  async function cancelTwoFactorLogin(): Promise<AccountResult<{ readonly cancelled: true }>> {
+    try {
+      assertNotDisposed()
+      if (authOperationDepth > 0) return accountErr('BUSY')
+      realmAccounts.cancelTwoFactorLogin()
+      if (pendingTwoFactor) {
+        clearPendingTwoFactor()
+        syncAndEmit()
+      }
+      return accountOk({ cancelled: true })
+    } catch (cause) {
+      return toAccountFailure(cause)
+    }
+  }
+
+  /**
    * 找回密码后新密码没设上、账号眼下只认那串临时密码时，让客户能把它拿走。由主进程直接写进剪贴板，
    * 界面自始至终拿不到它；账号契约里没有这一项，宿主另接一条专用入口。
    */
@@ -1314,7 +1334,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         const state = realmAccounts.client.getSessionState()
         const stalled = realmAccounts.stalledAccount?.()
         if (!state.authenticated && !stalled) {
-          return accountErr('UNAUTHENTICATED', '当前未登录任何账号。')
+          if (!pendingTwoFactor) return accountErr('UNAUTHENTICATED', '当前未登录任何账号。')
+          const cancelled = await cancelTwoFactorLogin()
+          return cancelled.ok ? accountOk({ loggedOut: true, sessionRevision: scope.revision() }) : cancelled
         }
         realmAccounts.assertReady()
         return await withAuthTransitionGuard(async () => {
@@ -1822,6 +1844,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
 
   return {
     service,
+    cancelTwoFactorLogin,
     copyResetTemporaryPassword,
     onSessionChanged,
     dispose,

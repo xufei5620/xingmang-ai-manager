@@ -122,6 +122,7 @@ function createAccountFixture(initialSite: RealmAccountSiteId = 'solov') {
       onAdapterChanged?.()
       return { account: state.account, accessExpiresAt: null }
     }),
+    cancelTwoFactorLogin: vi.fn(),
     completeTwoFactorLogin: vi.fn(async (_code: string) => {
       state.authenticated = true
       state.account = {
@@ -1316,6 +1317,7 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
         login: async () => {
           throw new NewApiTwoFactorRequiredError('flow-timer', Date.now() + 30_000)
         },
+        cancelTwoFactorLogin: () => undefined,
         completeTwoFactorLogin: async () => {
           throw new NewApiTwoFactorExpiredError()
         },
