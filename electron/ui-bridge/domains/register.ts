@@ -25,6 +25,8 @@ export interface RegisterUiDomainsOptions extends UiBridgeConnection {
   /** 建好了的服务。总表里有、这里没有的，方法照样登记，一律回「暂时用不了」。 */
   readonly services: Readonly<Record<string, UiDomainServiceInstance | undefined>>
   readonly readAccountLease: () => UiAccountLease | null
+  /** 这个领域没能接上界面：它在主进程那一半也要停掉，不然活照干，客户却没有入口去停。 */
+  readonly onDomainUnavailable: (id: string) => void
 }
 
 class UiDomainFailure extends Error {
@@ -91,6 +93,8 @@ export function registerUiDomainHandlers(options: RegisterUiDomainsOptions): () 
     const channel = uiDomainChannel(id, 'event')
     try {
       unsubscribes.push(Reflect.apply(subscribe, service, [(payload: unknown) => {
+        // 登记到一半抛错的，之前加上的监听还可能来叫，不能再往界面送。
+        if (services[id] === undefined) return
         if (definition.events === 'account') {
           // 旧账号晚到的事件丢掉；没带代次的说不清是谁的，也不发。
           const lease = options.readAccountLease()
@@ -102,6 +106,7 @@ export function registerUiDomainHandlers(options: RegisterUiDomainsOptions): () 
       // 收不到事件的领域不算接通：只关掉它自己，别的照常，软件照样打得开。
       services[id] = undefined
       options.runtimeLog.exception('ipc', 'ui-domains.subscribe-failed', error, { domain: id })
+      options.onDomainUnavailable(id)
     }
   }
 
