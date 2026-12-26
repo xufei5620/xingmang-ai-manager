@@ -4,7 +4,7 @@ import {
   describeMediaRootFolder, detectSyncedFolder, listDefaultMediaRootFolders, mediaRootFolderName, suggestMediaRootFolders,
   type MediaRootChoiceContext, type MediaRootPlace,
 } from '../media-root-choice'
-import { MediaRootMoveUnsettled, MediaRootWorkChanged } from '../media-root-move'
+import { MediaRootMoveUnsettled, MediaRootWorkChanged, type MediaRootMoveResult } from '../media-root-move'
 import { RecoveryBusy } from '../recovery-account'
 import type { RecoveryInbox, RecoveryTakeoverReport } from '../recovery-inbox'
 import type {
@@ -59,6 +59,8 @@ interface Session {
   /** Choosing, adopting and cancelling change the same table, one at a time. */
   busy: boolean
   retry: ReturnType<typeof setTimeout> | null
+  /** How often a folder that cannot be found was looked for again on its own. */
+  searches: number
 }
 
 type Failure = UiResult<never, StorageErrorCode>
@@ -87,6 +89,13 @@ export function describeStorageLocation(directory: string, platform: NodeJS.Plat
   if (relative !== '' && relative.split(impl.sep)[0] !== '..' && !impl.isAbsolute(relative)) parts.push('个人文件夹')
   parts.push(impl.basename(directory))
   return parts.join(' · ')
+}
+
+/** Says what did not come along, so that nobody looks for it in the new folder or empties the old one too early. */
+function finishedMessage(moved: MediaRootMoveResult | null): string {
+  return '已换到新的素材文件夹。原来的文件夹没有改动。'
+    + (moved?.missing ? '有 ' + moved.missing + ' 件作品的文件在原来的文件夹里就找不到，没有搬过来。' : '')
+    + (moved?.leftBehind ? '另有 ' + moved.leftBehind + ' 项不是本软件创建的内容，仍留在原来的文件夹里。' : '')
 }
 
 function sameLease(left: UiAccountLease | null, right: UiAccountLease): boolean {
@@ -185,6 +194,23 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     session.displayLocation = place?.directory ? display(place.directory) : place?.name ?? null
     changed(session)
     if (session.state === 'ready') options.onFolderReady(userId)
+    if (session.state === 'unavailable') searchAgain(session)
+    else session.searches = 0
+  }
+
+  /** The disk may only have been slow, or be plugged in again. Less and less often, because every look starts a system tool. */
+  function searchAgain(session: Session): void {
+    const base = options.retryDelayMs ?? 30_000
+    session.retry = setTimeout(() => {
+      if (!alive(session)) return
+      if (session.busy || session.move) return searchAgain(session)
+      void exclusive(async () => {
+        await refresh(session)
+        return { ok: true, data: null }
+      })
+    }, base * Math.min(2 ** session.searches, 20))
+    session.searches++
+    session.retry.unref()
   }
 
   /**
@@ -229,7 +255,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     if (!lease) return
     const session: Session = {
       lease, state: 'checking', displayLocation: null, progress: null, lastMove: null, waiting: 0, needsReview: 0,
-      createdByDefault: false, defaultTried: false, earlier: null, places: new Map(), found: new Map(), move: null, stale: false, busy: false, retry: null,
+      createdByDefault: false, defaultTried: false, earlier: null, places: new Map(), found: new Map(), move: null, stale: false, busy: false, retry: null, searches: 0,
     }
     current = session
     await refresh(session)
@@ -269,7 +295,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   function startMove(session: Session, work: (options: {
     signal: AbortSignal
     onProgress(progress: StorageMoveProgress): void
-  }) => Promise<unknown>): void {
+  }) => Promise<MediaRootMoveResult | null>): void {
     const controller = new AbortController()
     session.createdByDefault = false
     session.state = 'moving'
@@ -279,7 +305,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     const done = (async () => {
       let outcome: StorageMoveOutcome
       try {
-        await work({
+        const moved = await work({
           signal: controller.signal,
           onProgress(progress) {
             session.progress = { ...progress }
@@ -289,7 +315,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
             changed(session)
           },
         })
-        outcome = { result: 'finished', customerMessage: '已换到新的素材文件夹。原来的文件夹没有改动。', finishedAt: now().toISOString(), changedWorkPlaceId: null }
+        outcome = { result: 'finished', customerMessage: finishedMessage(moved), finishedAt: now().toISOString(), changedWorkPlaceId: null }
       } catch (error) {
         const cancelled = controller.signal.aborted && !(error instanceof MediaRootMoveUnsettled)
         if (!cancelled) options.log?.('warn', 'storage.move.failed', error)

@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), chat: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), updates: new Set(), window: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), chat: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), storage: new Set(), updates: new Set(), window: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -46,6 +46,8 @@ function installFakeBridge() {
   let reclaimable = 1181116006
   const conversation = (change) => ({ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...change })
   const keychainRefused = { ok: false, error: { code: 'SERVER_ERROR', retryable: false, actionHint: 'restart-app', customerMessage: 'Mac 钥匙串未授权，星芒无法读取本机登录信息，已保存的账号不受影响。请点击「重新打开星芒」，在钥匙串弹窗中输入本机开机密码并点击「始终允许」。如持续提示密码错误，请尝试以前使用的开机密码。' } }
+  let folder = { sessionRevision: 1, state: 'ready', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 1 }
+  const setFolder = (change) => { folder = { ...folder, ...change }; emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folder }) }
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
@@ -136,6 +138,12 @@ function installFakeBridge() {
           chooseWorkFolder: record('chooseFolder', async () => { setSnapshot({ ...snapshot, workFolderName: '示例项目' }); return ok({ status: 'chosen', snapshot }) }),
           subscribe: listen('settings'),
         },
+        storage: {
+          getState: async () => ok(folder),
+          listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
+          chooseFolder: record('chooseStorage', async () => { setFolder({ state: 'moving', progress: { files: 3, totalFiles: 12, bytes: 25, totalBytes: 100 } }); return ok(folder) }),
+          subscribe: listen('storage'),
+        },
         updates: {
           getState: async () => ok(update),
           check: record('check', async () => { setUpdate({ status: 'available', version: '1.0.1' }); return ok({ started: true }) }),
@@ -146,7 +154,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { emit, calls, conversation, setUpdate, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open }) {
@@ -429,6 +437,28 @@ export default function register({ check, open }) {
     await dialog.getByRole('button', { name: '还原', exact: true }).click()
     await page.getByText('Codex 的配置已还原').waitFor()
     assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1', acceptOtherOwner: true }]])
+  })
+
+  check('the works folder is moved from the settings and says when it is only checking', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'] }, '数据隐私')
+    await settings(page).getByText('C 盘 · 个人文件夹 · 星芒AI素材').waitFor()
+    // 用量明细还没接进来，不能给一个点了没反应的按钮。
+    await settings(page).getByText('1 件作品结果待核对').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '查看用量' }).count(), 0)
+    await settings(page).getByRole('button', { name: '更换素材文件夹' }).click()
+    const dialog = page.getByRole('dialog', { name: '选择素材文件夹' })
+    await dialog.getByRole('radio', { name: /D 盘/ }).click()
+    await dialog.getByRole('button', { name: '更换', exact: true }).click()
+    await settings(page).getByText('已复制 3/12 个文件').waitFor()
+    assert.equal((await called(page, 'chooseStorage'))[0][0].placeId, 'place-d')
+    await page.evaluate(() => window.fakeHost.setFolder({ progress: { files: 12, totalFiles: 12, bytes: 100, totalBytes: 100 } }))
+    await settings(page).getByText('文件已复制，正在核对').waitFor()
+  })
+
+  check('a settings page without the works folder ready leaves it out', async (page) => {
+    await openSettings(page, {}, '数据隐私')
+    await settings(page).getByRole('button', { name: '清理 1.1 GB' }).waitFor()
+    assert.equal(await settings(page).getByText('素材文件夹').count(), 0)
   })
 
   check('backups that cannot be read are not called missing', async (page) => {

@@ -1,0 +1,216 @@
+import { useEffect, useState } from 'react'
+import type { StorageFoundFolder, StorageSnapshot } from '../../../core/storage-contract'
+import type { UiResult } from '../../../core/common'
+import { Button } from '../../ui/controls'
+import { SettingsCard, SettingsHeading, SettingsRow } from '../settings/SettingsLayout'
+import { FailureLine, ProgressBar } from '../settings/SettingsParts'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
+import { useSettingsAction } from '../settings/use-settings-action'
+import { ChooseFolderDialog } from './ChooseFolderDialog'
+import { describeProgress, movePercent, summarizeFolder, type StorageFolderService } from './storage-copy'
+import './storage.css'
+
+interface StorageFolderSectionProps {
+  service: StorageFolderService
+  isWindows: boolean
+  /** 结果待核对的作品，去用量明细看有没有扣费。那一页没接通就不给按钮。 */
+  onViewUsage?(): void
+}
+
+interface StorageFolderCardProps {
+  snapshot: StorageSnapshot
+  pending: boolean
+  failure?: string
+  onChoose(): void
+  onFind(): void
+  onRecheck(): void
+  onOpen(): void
+  onContinue(): void
+  onCancel(): void
+  /** 接着用重装前的那个文件夹。 */
+  onUseEarlier(): void
+  /** 原来的硬盘不在了。 */
+  onLost(): void
+  /** 改过的作品按现在的样子搬。 */
+  onAcceptChanged(): void
+  onViewUsage?(): void
+}
+
+function FolderActions({ snapshot, pending, onChoose, onFind, onRecheck, onOpen, onContinue, onCancel, onUseEarlier, onLost }: StorageFolderCardProps) {
+  switch (snapshot.state) {
+    case 'checking': return null
+    case 'ready': return <><Button disabled={pending} aria-label="打开素材文件夹" onClick={onOpen}>打开</Button><Button disabled={pending} aria-label="更换素材文件夹" onClick={onChoose}>更换</Button></>
+    case 'missing': return snapshot.earlierFolder
+      ? <><Button disabled={pending} onClick={onChoose}>选择其他位置</Button><Button variant="primary" disabled={pending} onClick={onUseEarlier}>继续使用</Button></>
+      : <><Button disabled={pending} onClick={onFind}>找回原文件夹</Button><Button variant="primary" disabled={pending} onClick={onChoose}>选择位置</Button></>
+    case 'unavailable': return <><Button disabled={pending} onClick={onLost}>换新位置</Button><Button disabled={pending} onClick={onRecheck}>重新检查</Button><Button variant="primary" disabled={pending} onClick={onFind}>找回原文件夹</Button></>
+    case 'moving': return <Button disabled={pending} onClick={onCancel}>取消</Button>
+    case 'move-paused': return <><Button disabled={pending} onClick={onCancel}>取消更换</Button><Button variant="primary" disabled={pending} onClick={onContinue}>继续</Button></>
+  }
+}
+
+export function StorageFolderCard(props: StorageFolderCardProps) {
+  const { snapshot, pending, failure, onAcceptChanged, onViewUsage } = props
+  const { state, progress, lastMove, needsReviewWorks } = snapshot
+  const { title, description } = summarizeFolder(snapshot)
+  return (
+    <>
+      <SettingsCard>
+        <SettingsRow title={title} description={description} className="wraps"><FolderActions {...props} /></SettingsRow>
+        {state === 'moving' && (
+          <div className="storage-progress">
+            <ProgressBar percent={movePercent(progress)} label="更换进度" />
+            <small>{describeProgress(progress)}</small>
+          </div>
+        )}
+        {needsReviewWorks > 0 && (
+          <SettingsRow title={`${needsReviewWorks} 件作品结果待核对`} description="重新生成前请先核对用量，以免重复扣费">
+            {onViewUsage && <Button onClick={onViewUsage}>查看用量</Button>}
+          </SettingsRow>
+        )}
+      </SettingsCard>
+      {state !== 'moving' && lastMove && lastMove.result !== 'failed' && <p className="storage-outcome" role="status">{lastMove.customerMessage}</p>}
+      <FailureLine message={failure ?? (state !== 'moving' && lastMove?.result === 'failed' ? lastMove.customerMessage : undefined)} />
+      {state === 'ready' && lastMove?.changedWorkPlaceId && <div className="storage-accept"><Button disabled={pending} onClick={onAcceptChanged}>按现在的样子搬</Button></div>}
+    </>
+  )
+}
+
+/** 设置里“数据与隐私”的一段：作品放在哪、换地方、找回、搬到一半怎么办。 */
+export function StorageFolderSection({ service, isWindows, onViewUsage }: StorageFolderSectionProps) {
+  const [snapshot, setSnapshot] = useState<StorageSnapshot>()
+  const [failure, setFailure] = useState<string>()
+  const [choosing, setChoosing] = useState<'choose' | 'lost'>()
+  const [askingLost, setAskingLost] = useState(false)
+  const [found, setFound] = useState<StorageFoundFolder>()
+  const { pending, run } = useSettingsAction()
+
+  useEffect(() => {
+    let current = true
+    let newer = false
+    const unsubscribe = service.subscribe((event) => {
+      if (event.type !== 'storage-changed') return
+      newer = true
+      setSnapshot(event.snapshot)
+    })
+    service.getState().then((result) => {
+      // 事件比第一次读到的新，别让晚到的旧状态盖回去。
+      if (!current || newer) return
+      if (result.ok) setSnapshot(result.data)
+      else setFailure(result.error.customerMessage)
+    }, () => {
+      if (current && !newer) setFailure('暂时无法读取素材文件夹，请稍后重试')
+    })
+    return () => {
+      current = false
+      unsubscribe()
+    }
+  }, [service])
+
+  async function act<TData>(work: () => Promise<UiResult<TData>>, onDone?: (data: TData) => void) {
+    setFailure(undefined)
+    const outcome = await run(async () => {
+      const result = await work()
+      if (!result.ok) return { ok: false, message: result.error.customerMessage }
+      onDone?.(result.data)
+      return { ok: true }
+    })
+    if (outcome && !outcome.ok) setFailure(outcome.message)
+  }
+
+  function find() {
+    void act(() => service.browseForExistingFolder(), (folder) => setFound(folder ?? undefined))
+  }
+
+  return (
+    <>
+      <SettingsHeading>素材文件夹</SettingsHeading>
+      {snapshot
+        ? (
+          <StorageFolderCard
+            snapshot={snapshot}
+            pending={pending}
+            failure={found ? undefined : failure}
+            onChoose={() => setChoosing('choose')}
+            onFind={find}
+            onLost={() => setAskingLost(true)}
+            onUseEarlier={() => {
+              const earlier = snapshot.earlierFolder
+              if (earlier) void act(() => service.useExistingFolder({ foundId: earlier.foundId }), setSnapshot)
+            }}
+            onAcceptChanged={() => {
+              const placeId = snapshot.lastMove?.changedWorkPlaceId
+              // 位置是客户刚选过的，同步那一问当时已经同意。
+              if (placeId) void act(() => service.chooseFolder({ placeId, changedConfirmed: true, syncedConfirmed: true }), setSnapshot)
+            }}
+            onRecheck={() => void act(() => service.recheck(), setSnapshot)}
+            onOpen={() => void act(() => service.openFolder())}
+            onContinue={() => void act(() => service.continueMove(), setSnapshot)}
+            onCancel={() => void act(() => service.cancelMove(), setSnapshot)}
+            onViewUsage={onViewUsage}
+          />
+        )
+        : <><SettingsCard><SettingsRow title="正在读取" /></SettingsCard><FailureLine message={failure} /></>}
+      {choosing && (
+        <ChooseFolderDialog
+          service={service}
+          isWindows={isWindows}
+          replacing={snapshot?.state === 'ready'}
+          lost={choosing === 'lost'}
+          onFind={snapshot?.state === 'ready' ? () => {
+            setChoosing(undefined)
+            find()
+          } : undefined}
+          onClose={() => setChoosing(undefined)}
+        />
+      )}
+      {askingLost && (
+        <SettingsSubdialog
+          label="换新位置"
+          width={420}
+          top={250}
+          className="small centered"
+          onClose={() => setAskingLost(false)}
+          footer={(
+            <>
+              <Button onClick={() => setAskingLost(false)}>取消</Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setAskingLost(false)
+                  setChoosing('lost')
+                }}
+              >选择新位置</Button>
+            </>
+          )}
+        >
+          <h2>原来的硬盘不在了？</h2>
+          <p>硬盘还能接上时，请先接好再点「重新检查」。更换后，原文件夹里的作品要接回硬盘才能查看。</p>
+        </SettingsSubdialog>
+      )}
+      {found && (
+        <SettingsSubdialog
+          label="找回素材文件夹"
+          width={420}
+          top={250}
+          className="small centered"
+          onClose={() => setFound(undefined)}
+          footer={(
+            <>
+              <Button disabled={pending} onClick={() => setFound(undefined)}>取消</Button>
+              <Button variant="primary" disabled={pending} onClick={() => void act(() => service.useExistingFolder({ foundId: found.foundId }), (next) => {
+                setSnapshot(next)
+                setFound(undefined)
+              })}
+              >使用此文件夹</Button>
+            </>
+          )}
+        >
+          <h2>找到 {found.works} 件作品</h2>
+          <p>{found.displayLocation}</p>
+          <FailureLine message={failure} />
+        </SettingsSubdialog>
+      )}
+    </>
+  )
+}

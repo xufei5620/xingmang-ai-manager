@@ -16,7 +16,7 @@ import {
   adoptMediaRoot, findEarlierMediaRoots, inspectMediaRoot, refreshMediaRootLocations, type EarlierMediaRoots, type FoundMediaRoot,
 } from './media-root-find'
 import {
-  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, reconnectLostRoots, replaceLostMediaRoot, settleInterruptedMove,
+  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, reconnectLostRoots, replaceLostMediaRoot, restoreAbandonedRoots, settleInterruptedMove,
   type MediaRootMoveOptions, type MediaRootMoveResult,
 } from './media-root-move'
 import { readMediaRootTable } from './media-root-registry'
@@ -284,6 +284,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
   async function openMediaRoot(session: RecoverySession): Promise<'ready' | 'unavailable' | 'moving'> {
     try {
       if (await settleInterruptedMove(session) === 'waiting') return 'moving'
+      await restoreAbandonedRoots(session).catch(() => session.assertCurrent())
       // Older folders count as well: the one in use may open while the disk of an
       // earlier one came back under another number and would stay out of reach.
       const moved = await refreshMediaRootLocations(session).catch(() => {
