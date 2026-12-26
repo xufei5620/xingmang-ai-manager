@@ -24,6 +24,8 @@ export interface StoredMember {
   restoreVersion: number | null
   /** 有没有往工具那边发过东西。 */
   sent: boolean
+  /** 正要发、还不知道工具收没收到。这时退出，重启后按「说不准」办，原话不能丢。 */
+  sendUnsettled?: true
   failure: UiDomainError | null
   hasProgress: boolean
   /** 工具做完了，可这一版没存下来（例如磁盘满）。「继续」时只重新存，不再发一轮。 */
@@ -107,6 +109,7 @@ function isStoredMember(value: unknown): value is StoredMember {
     && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number))
     && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
     && [value.workReady, value.sent, value.hasProgress, value.resultUnsaved].every((flag) => typeof flag === 'boolean')
+    && (value.sendUnsettled === undefined || value.sendUnsettled === true)
     && (value.failure === null || (isRecord(value.failure) && typeof value.failure.customerMessage === 'string'))
     && Array.isArray(value.lastReferences) && value.lastReferences.every((reference) => isRecord(reference)
       && isProviderId(reference.providerId) && reference.version !== null && isNullableVersion(reference.version))

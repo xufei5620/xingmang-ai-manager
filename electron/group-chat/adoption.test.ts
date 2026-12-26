@@ -149,6 +149,29 @@ describe('adopting a version', () => {
     expect([read('a'), read('b')]).toEqual(['later', 'old'])
   })
 
+  it('remembers a file named like a built-in property', async () => {
+    const version = put(versionFiles, JSON.parse('{"__proto__":"odd","a":"new"}') as Record<string, string>)
+    const { adoptionRoot } = await adopt(new Map(), version)
+    const saved = await readJournal(adoptionRoot)
+    expect(Object.keys(saved?.ledgerAfter.written ?? {}).sort()).toEqual(['__proto__', 'a'])
+    const next = await planAdoption({ targetRoot: target, displayName: 'Codex', base: new Map(), version: new Map(), ledger: saved?.ledgerAfter ?? emptyLedger })
+    expect(next.deletions.map((deletion) => deletion.relativePath)).toEqual(['__proto__', 'a'])
+  })
+
+  it.runIf(process.platform !== 'win32')('flushes the folders it changed before recording the adoption as done', async () => {
+    const base = put(target, { gone: 'old' })
+    const version = put(versionFiles, { 'pages/deep/a.html': 'new' })
+    const order: string[] = []
+    const open = fs.promises.open
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (file, flags, mode) => {
+      if (flags === 'r' && String(file).startsWith(target)) order.push(path.relative(target, String(file)) || '.')
+      if (String(file).includes('journal.json')) order.push('journal')
+      return open(file, flags, mode)
+    })
+    await adopt(base, version, emptyLedger, { conflicts: {}, deletePaths: new Set(['gone']) })
+    expect(order.slice(order.indexOf('journal') + 1)).toEqual(['.', 'pages/deep', 'pages', 'journal'])
+  })
+
   it('puts everything back when a file in the middle cannot be written', async () => {
     const base = put(target, { a: 'old', b: 'old', c: 'old' })
     const version = put(versionFiles, { a: 'new', b: 'new', c: 'new' })
@@ -236,6 +259,47 @@ describe('adopting a version', () => {
     lock.release()
     expect((await recoverAdoption(adoptionRoot)).blocked).toEqual([])
     expect(read('a')).toBe('old')
+  })
+
+  it('finishes an undo that lost power halfway', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
+    const rename = fs.promises.rename
+    const cut = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === path.join(target, 'a')) return new Promise(() => undefined)
+      return rename(from, to)
+    })
+    void undoAdoption(adoptionRoot)
+    await vi.waitFor(() => expect(fs.readdirSync(target).some((name) => name.endsWith('.tmp'))).toBe(true))
+    await vi.waitFor(() => expect(read('b')).toBe('old'))
+    cut.mockRestore()
+    expect(read('a')).toBe('new')
+    expect((await readJournal(adoptionRoot))?.phase).toBe('undoing')
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ journal: { phase: 'undone' }, blocked: [] })
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+    expect(listTarget()).toEqual(['a', 'b'])
+  })
+
+  it('brings a deleted read-only file back as read-only', async () => {
+    const base = put(target, { gone: 'old' })
+    const file = path.join(target, 'gone')
+    fs.chmodSync(file, 0o444)
+    const { adoptionRoot } = await adopt(base, put(versionFiles, {}), emptyLedger, { conflicts: {}, deletePaths: new Set(['gone']) })
+    expect(read('gone')).toBeNull()
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 1, blocked: [] })
+    expect(read('gone')).toBe('old')
+    expect(fs.statSync(file).mode & 0o222).toBe(0)
+    fs.chmodSync(file, 0o644)
+  })
+
+  it('leaves a link alone that the customer put where a new folder was', async () => {
+    const { adoptionRoot } = await adopt(put(target, {}), put(versionFiles, { 'pages/a.html': 'new' }))
+    const moved = path.join(root, 'moved')
+    fs.renameSync(path.join(target, 'pages'), moved)
+    fs.symlinkSync(moved, path.join(target, 'pages'), 'junction')
+    await undoAdoption(adoptionRoot)
+    expect(fs.lstatSync(path.join(target, 'pages')).isSymbolicLink()).toBe(true)
+    expect(fs.readFileSync(path.join(moved, 'a.html'), 'utf8')).toBe('new')
   })
 
   it('can undo again after a file was in use', async () => {

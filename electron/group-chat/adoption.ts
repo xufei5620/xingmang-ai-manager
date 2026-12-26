@@ -204,7 +204,8 @@ function readIdentity(filePath: string): string | null {
   return stats ? `${stats.dev}/${stats.ino}` : null
 }
 
-type JournalPhase = 'applying' | 'applied' | 'reverted' | 'undone'
+/** undoing 是客户点了撤销、还没退完：断在这里，下次打开接着退。 */
+type JournalPhase = 'applying' | 'applied' | 'reverted' | 'undoing' | 'undone'
 
 interface JournalOperation {
   readonly path: string
@@ -212,6 +213,8 @@ interface JournalOperation {
   readonly after: Fingerprint
   /** 备份在 backup/ 里叫什么；原来没有文件就是 null。 */
   readonly backup: string | null
+  /** 原来那份的权限。备份放开过只读，退回去时照这个恢复。以前记的没有这一项。 */
+  readonly mode?: number
 }
 
 export interface AdoptionJournal {
@@ -245,6 +248,7 @@ function isOperation(value: unknown): value is JournalOperation {
   const operation = value as Record<string, unknown>
   return isSafeRelativePath(operation.path) && isFingerprint(operation.before) && isFingerprint(operation.after)
     && (operation.backup === null ? operation.before === null : typeof operation.backup === 'string' && /^\d+$/.test(operation.backup))
+    && (operation.mode === undefined || (Number.isInteger(operation.mode) && Number(operation.mode) >= 0 && Number(operation.mode) <= 0o777))
 }
 
 export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal | null> {
@@ -253,7 +257,7 @@ export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal
   const value = JSON.parse(text) as Partial<AdoptionJournal> | null
   if (
     !value || typeof value.adoptionId !== 'string' || typeof value.targetRoot !== 'string' || !path.isAbsolute(value.targetRoot)
-    || !['applying', 'applied', 'reverted', 'undone'].includes(String(value.phase))
+    || !['applying', 'applied', 'reverted', 'undoing', 'undone'].includes(String(value.phase))
     || !Array.isArray(value.operations) || !value.operations.every(isOperation)
     || !Array.isArray(value.createdDirectories) || !value.createdDirectories.every((name) => isSafeRelativePath(name))
     || !isLedger(value.ledgerBefore) || !isLedger(value.ledgerAfter)
@@ -324,12 +328,25 @@ async function flushDirectory(directory: string): Promise<void> {
   }
 }
 
+/** 改名、删除记在文件夹里。先让它们落盘，再把这一笔记成做完，断电以后账和文件才对得上。 */
+async function flushTouchedDirectories(root: string, operations: readonly JournalOperation[]): Promise<void> {
+  const touched = new Set(['.'])
+  for (const operation of operations) {
+    for (let directory = path.posix.dirname(operation.path); directory !== '.'; directory = path.posix.dirname(directory)) touched.add(directory)
+  }
+  for (const directory of touched) {
+    // 有的网盘不支持给文件夹落盘，退回时空文件夹也已经收掉了。做不到的不算没写成。
+    await flushDirectory(directory === '.' ? root : resolveInside(root, directory)).catch(() => undefined)
+  }
+}
+
 /** 把 source 放到项目里的 relativePath 上，那里必须还是 expected 的样子。 */
-async function placeFile(root: string, relativePath: string, source: string, digest: string, expected: Fingerprint): Promise<void> {
+async function placeFile(root: string, relativePath: string, source: string, digest: string, expected: Fingerprint, restoredMode?: number): Promise<void> {
   const target = resolveInside(root, relativePath)
   const before = await assertUnchanged(root, relativePath, expected)
   const temporary = path.join(path.dirname(target), `.${randomUUID()}${temporarySuffix}`)
-  const readOnly = before !== null && (before.mode & 0o200n) === 0n
+  const mode = before ? Number(before.mode & 0o777n) : restoredMode
+  const readOnly = mode !== undefined && (mode & 0o200) === 0
   let current = before
   let unlocked = false
   try {
@@ -338,10 +355,10 @@ async function placeFile(root: string, relativePath: string, source: string, dig
     if ((await hashPlainFile(temporary)).sha256 !== digest) throw new GroupChatError('FILE_CHANGED')
     await flushFile(temporary)
     // 换上去的文件保持客户原来那份的权限，包括只读；新文件照复制过来的。改成只读以后就打不开来落盘了，所以排在后面。
-    if (before) await fs.promises.chmod(temporary, Number(before.mode & 0o777n))
+    if (mode !== undefined) await fs.promises.chmod(temporary, mode)
     await renameWithTransientRetry(temporary, target, () => {
       assertSameFileSync(target, current)
-      if (!readOnly || unlocked || process.platform !== 'win32') return
+      if (!before || !readOnly || unlocked || process.platform !== 'win32') return
       // Windows 不让换掉只读的文件，先放开。放开会改它的时间，下一次核对要跟新的比。
       fs.chmodSync(target, 0o666)
       unlocked = true
@@ -403,7 +420,7 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
       if (operation.before === null) await deleteFile(targetRoot, operation.path, now)
       else if (operation.backup !== null) {
         ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
-        await placeFile(targetRoot, operation.path, backupPath(adoptionRoot, operation.backup), operation.before, now)
+        await placeFile(targetRoot, operation.path, backupPath(adoptionRoot, operation.backup), operation.before, now, operation.mode)
       }
       restored += 1
     } catch {
@@ -412,9 +429,17 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
     }
   }
   for (const directory of [...journal.createdDirectories].reverse()) {
-    // 里面有客户的东西就删不掉，正好留着。
-    await fs.promises.rmdir(resolveInside(targetRoot, directory)).catch(() => undefined)
+    const created = resolveInside(targetRoot, directory)
+    try {
+      // 客户后来可能把它搬走，在原位放了一个指到别处的联接。那是客户的，不收。
+      assertNoReparseComponents(created, '项目文件夹')
+      // 里面有客户的东西就删不掉，正好留着。
+      await fs.promises.rmdir(created)
+    } catch {
+      continue
+    }
   }
+  await flushTouchedDirectories(targetRoot, operations)
   return { restored, changed: changed.reverse(), blocked: blocked.reverse() }
 }
 
@@ -445,11 +470,12 @@ export function resolveDecisions(plan: AdoptionPlan, decisions: AdoptionDecision
   ledger: AdoptionLedger
 } {
   const operations: PlannedOperation[] = plan.writes.map((write) => ({ path: write.path, before: write.before, file: write.file }))
-  const written: Record<string, Fingerprint> = { ...ledger.written }
-  const settled: Record<string, Fingerprint> = { ...ledger.settled }
+  // 文件可以叫 __proto__。普通对象照这个名字记，记不进去。
+  const written: Record<string, Fingerprint> = Object.assign(Object.create(null), ledger.written)
+  const settled: Record<string, Fingerprint> = Object.assign(Object.create(null), ledger.settled)
   for (const conflict of plan.conflicts) {
     // 没选就按最不伤东西的来：两份都留。
-    const choice = decisions.conflicts[conflict.relativePath] ?? 'both'
+    const choice = (Object.hasOwn(decisions.conflicts, conflict.relativePath) ? decisions.conflicts[conflict.relativePath] : null) ?? 'both'
     if (choice === 'new') {
       operations.push({ path: conflict.relativePath, before: conflict.before, file: conflict.file })
       continue
@@ -488,14 +514,14 @@ export async function applyAdoption(input: {
   const createdDirectories = new Set<string>()
   for (const [index, operation] of resolved.operations.entries()) {
     const backup = operation.before === null ? null : String(index)
-    await assertUnchanged(targetRoot, operation.path, operation.before)
+    const before = await assertUnchanged(targetRoot, operation.path, operation.before)
     if (backup !== null) {
       const copy = backupPath(adoptionRoot, backup)
       await copyPlainFile(resolveInside(targetRoot, operation.path), copy)
       if ((await hashPlainFile(copy)).sha256 !== operation.before) throw new GroupChatError('FILE_CHANGED')
       await flushFile(copy)
     }
-    operations.push({ path: operation.path, before: operation.before, after: operation.file?.sha256 ?? null, backup })
+    operations.push({ path: operation.path, before: operation.before, after: operation.file?.sha256 ?? null, backup, ...(before ? { mode: Number(before.mode & 0o777n) } : {}) })
     if (operation.file) for (const directory of missingDirectories(targetRoot, operation.path)) createdDirectories.add(directory)
   }
   // 备份真的落了盘才记账、才动客户的文件，不然断电以后两边都没有。
@@ -519,6 +545,7 @@ export async function applyAdoption(input: {
         await placeFile(targetRoot, operation.path, input.resolveSource(operation.file), operation.file.sha256, operation.before)
       } else await deleteFile(targetRoot, operation.path, operation.before)
     }
+    await flushTouchedDirectories(targetRoot, operations)
     const applied: AdoptionJournal = { ...journal, phase: 'applied' }
     await writeJournal(adoptionRoot, applied)
     return applied
@@ -539,10 +566,15 @@ export async function applyAdoption(input: {
 /** 有没弄成的就还算采用着，客户关掉占用的软件以后可以再点一次。 */
 export async function undoAdoption(adoptionRoot: string): Promise<RevertResult & { readonly journal: AdoptionJournal }> {
   const journal = await readJournal(adoptionRoot)
-  if (journal?.phase !== 'applied') throw new GroupChatError('ADOPTION_NOT_FOUND')
+  if (journal?.phase !== 'applied' && journal?.phase !== 'undoing') throw new GroupChatError('ADOPTION_NOT_FOUND')
   if (!isDirectory(journal.targetRoot)) throw new GroupChatError('FOLDER_UNAVAILABLE')
+  // 动手前先记下来。不记的话，断在一半时项目里一半新一半旧，界面却还写着已采用。
+  await writeJournal(adoptionRoot, { ...journal, phase: 'undoing' })
   const result = await revertOperations(adoptionRoot, journal)
-  if (result.blocked.length > 0) return { ...result, journal }
+  if (result.blocked.length > 0) {
+    await writeJournal(adoptionRoot, { ...journal, phase: 'applied' }).catch(() => undefined)
+    return { ...result, journal }
+  }
   const undone: AdoptionJournal = { ...journal, phase: 'undone' }
   await writeJournal(adoptionRoot, undone)
   return { ...result, journal: undone }
@@ -563,14 +595,14 @@ async function removeLeftoverTemporaries(journal: AdoptionJournal): Promise<void
   }
 }
 
-/** 写到一半断电的，照账退回去。没退干净的还留在 applying，下次接着退。 */
+/** 写到一半、撤销到一半断电的，照账退回去。没退干净的阶段不变，下次接着退。 */
 export async function recoverAdoption(adoptionRoot: string): Promise<{ readonly journal: AdoptionJournal | null; readonly blocked: readonly string[] }> {
   const journal = await readJournal(adoptionRoot)
-  if (journal?.phase !== 'applying') return { journal, blocked: [] }
+  if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') return { journal, blocked: [] }
   await removeLeftoverTemporaries(journal)
   const { blocked } = await revertOperations(adoptionRoot, journal)
   if (blocked.length > 0) return { journal, blocked }
-  const reverted: AdoptionJournal = { ...journal, phase: 'reverted' }
+  const reverted: AdoptionJournal = { ...journal, phase: journal.phase === 'undoing' ? 'undone' : 'reverted' }
   await writeJournal(adoptionRoot, reverted)
   return { journal: reverted, blocked: [] }
 }

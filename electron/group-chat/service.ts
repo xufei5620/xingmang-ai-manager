@@ -274,8 +274,9 @@ export function listPreviewPages(files: Iterable<string>, changed: Iterable<stri
     .slice(0, maximumPages)
 }
 
-function ignoreMissing(error: NodeJS.ErrnoException): null {
-  if (error.code === 'ENOENT') return null
+/** Windows 上正在被删的文件还列得出来，去看它却报没有权限。这里只算大小，看不了的不算进去。 */
+function ignoreUnmeasurable(error: NodeJS.ErrnoException): null {
+  if (['ENOENT', 'ENOTDIR', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code ?? '')) return null
   throw error
 }
 
@@ -284,10 +285,10 @@ async function measureTree(root: string): Promise<number> {
   let total = 0
   const pending = [root]
   for (let directory = pending.pop(); directory !== undefined; directory = pending.pop()) {
-    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true }).catch(ignoreMissing) ?? []) {
+    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true }).catch(ignoreUnmeasurable) ?? []) {
       const target = path.join(directory, entry.name)
       if (entry.isDirectory()) pending.push(target)
-      else total += (await fs.promises.lstat(target).catch(ignoreMissing))?.size ?? 0
+      else total += (await fs.promises.lstat(target).catch(ignoreUnmeasurable))?.size ?? 0
     }
   }
   return total
@@ -361,8 +362,11 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     for (const record of groups) {
       const group = createLiveGroup(record)
       let changed = false
+      let unfinished = record.pendingAdoption !== null
       try {
-        changed = await settleRecords(scope, record)
+        const outcome = await settleRecords(scope, record)
+        changed = outcome === 'recorded'
+        unfinished = outcome === 'unfinished'
       } catch (error) {
         log('recover-adoption', error)
       }
@@ -374,50 +378,54 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         // 上次没做完就退出了。只标出来，等客户决定要不要接着做。
         member.hasProgress = member.state !== 'preparing'
         member.state = 'interrupted'
+        if (member.sendUnsettled) member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
+        delete member.sendUnsettled
         changed = true
       }
       for (const request of record.requests) scope.requests.set(request.id, { digest: request.digest, group: Promise.resolve(group) })
       scope.groups.set(record.groupId, group)
       if (changed) await save(scope, group).catch((error: unknown) => log('save', error))
       // 退回去要等别的 AI 让出这个文件夹，不能让客户等着它才看见群聊。写入、撤销、删除都排在它后面。
-      if (record.pendingAdoption) {
+      if (unfinished) {
         track(group, exclusively(group, () => settlePending(scope, group)).then(() => undefined, (error: unknown) => log('recover-adoption', error)))
       }
       void refreshFolder(scope, group)
     }
   }
 
-  /** 文件已经弄好、只差记一笔的，照账本补记。不碰客户的文件。 */
-  async function settleRecords(scope: Scope, record: StoredGroup): Promise<boolean> {
+  /** 文件已经弄好、只差记一笔的，照账本补记。不碰客户的文件。unfinished 是文件也只弄到一半，要接着退。 */
+  async function settleRecords(scope: Scope, record: StoredGroup): Promise<'settled' | 'recorded' | 'unfinished'> {
     const latest = record.pendingAdoption ?? record.adoptions.at(-1)
-    if (!latest) return false
+    if (!latest) return 'settled'
     const journal = await readJournal(scope.store.adoptionRoot(record.groupId, latest.adoptionId))
     if (record.pendingAdoption) {
-      if (journal?.phase === 'applying') return false
+      if (journal?.phase === 'applying') return 'unfinished'
       if (journal?.phase === 'applied') {
         record.adoptions.push(record.pendingAdoption)
         record.ledger = journal.ledgerAfter
       }
       record.pendingAdoption = null
-      return true
+      return 'recorded'
     }
-    if (journal?.phase !== 'undone') return false
+    if (journal?.phase === 'undoing') return 'unfinished'
+    if (journal?.phase !== 'undone') return 'settled'
     record.adoptions.pop()
     record.ledger = journal.ledgerBefore
-    return true
+    return 'recorded'
   }
 
   /**
-   * 上次写入没成、还没退干净的，先退干净。退不干净就到此为止：接着写会把这一笔盖掉，
+   * 上次写入没成、撤销到一半断了，还没退干净的，先退干净。退不干净就到此为止：接着写会把这一笔盖掉，
    * 删群聊会把客户原来那份文件唯一的备份删掉。返回这次恢复了没有。
    */
   async function settlePending(scope: Scope, group: LiveGroup): Promise<boolean> {
     const { record } = group
-    const pending = record.pendingAdoption
+    const pending = record.pendingAdoption ?? record.adoptions.at(-1)
     if (!pending) return false
     const adoptionRoot = scope.store.adoptionRoot(record.groupId, pending.adoptionId)
     const journal = await readJournal(adoptionRoot)
-    if (journal?.phase === 'applying') {
+    if (!record.pendingAdoption && journal?.phase !== 'undoing') return false
+    if (journal?.phase === 'applying' || journal?.phase === 'undoing') {
       const { blocked } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot))
       group.unrestored = blocked
       if (blocked.length > 0) {
@@ -727,6 +735,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
     member.failure = outcome.failure ?? null
+    delete member.sendUnsettled
     live.activity = null
     live.requests = []
     live.stopUnconfirmed = false
@@ -779,6 +788,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       assertSameLogin(turn.lease)
       member.state = 'running'
       member.sent = true
+      member.sendUnsettled = true
       member.workVersion = null
       // 记不下来就不发：重启以后没人知道这一轮发过。
       await save(scope, group)
@@ -812,6 +822,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return { status: 'unknown' as const }
     })
     if (!live.listening || live.controller?.signal !== signal) {
+      if (outcome.status === 'accepted') live.finishedTurns.add(outcome.turnId)
       // 已经按停下收尾了，工具却说收到了，再叫停一次。已经有新的一轮就不能叫，会停错。
       if (outcome.status === 'accepted' && live.latest === signal) await requestStop(target)
       return
@@ -821,6 +832,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.earlyEvents = null
     if (outcome.status === 'accepted') {
       live.turnId = outcome.turnId
+      confirmDelivery(scope, group, member)
       for (const event of early) applyTurnEvent(scope, group, member, live, event)
       if (signal.aborted && live.listening) await requestStop(target)
       return
@@ -848,6 +860,13 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (!live.listening || live.controller?.signal !== signal) return
     live.stopUnconfirmed = true
     emit(scope, group)
+  }
+
+  /** 工具收到了，记下来：重启以后只接着做，不把原话再发一遍。 */
+  function confirmDelivery(scope: Scope, group: LiveGroup, member: StoredMember): void {
+    if (!member.sendUnsettled) return
+    delete member.sendUnsettled
+    void save(scope, group).catch((error: unknown) => log('save', error))
   }
 
   function settleUnconfirmedSend(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): void {
@@ -952,6 +971,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (!live.listening || live.finishedTurns.has(event.turnId)) return
     live.turnId ??= event.turnId
     if (event.turnId !== live.turnId) return
+    confirmDelivery(scope, group, member)
     switch (event.type) {
       case 'text':
         live.answer = `${live.answer ?? ''}${event.delta}`.slice(0, maximumAnswerLength)
@@ -1008,6 +1028,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       void requestStop(conversationInput(scope, group, member, member.conversationId, live.lease)).then((closed) => {
         // 已经停下、却没等到它自己说一声的（例如换账号时整个关掉）。做完的那种正在存这一版，不归这里管。
         if (!closed || !live.listening || live.controller !== controller) return
+        // 这一轮就此作废。它迟到的消息不能算到下一轮头上。
+        if (live.turnId !== null) live.finishedTurns.add(live.turnId)
+        for (const event of live.earlyEvents ?? []) if ('turnId' in event) live.finishedTurns.add(event.turnId)
+        live.turnId = null
         live.listening = false
         settle(scope, group, member, live, { state: 'stopped', hasProgress: true })
       })

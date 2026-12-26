@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
+import type { StoredGroup } from './store'
 import type { GroupChatLease, GroupChatResult, GroupChatView } from './types'
 
 let root: string
@@ -80,11 +81,13 @@ async function startRunning(extra: Record<string, unknown> = {}): Promise<GroupC
 }
 
 /** 突然退出再打开。前一个还在写盘，等显示的状态都落了盘再换，两个服务才不会同时写。 */
-async function reopen(groupId: string): Promise<void> {
+async function reopen(groupId: string, delivered = true): Promise<void> {
   const shown = states(await view(groupId))
   const groupRoot = path.join(root, 'data', 'xm-7', groupId)
   await vi.waitFor(() => {
-    const { members } = JSON.parse(fs.readFileSync(path.join(groupRoot, 'group.json'), 'utf8')) as GroupChatView
+    const { members } = JSON.parse(fs.readFileSync(path.join(groupRoot, 'group.json'), 'utf8')) as Pick<StoredGroup, 'members'>
+    // 工具收到以后还会再记一次。
+    if (delivered) expect(members.some((member) => member.sendUnsettled)).toBe(false)
     expect(Object.fromEntries(members.map((member) => [member.providerId, member.state]))).toEqual(shown)
     expect(fs.readdirSync(groupRoot).filter((name) => name.includes('.tmp'))).toEqual([])
   }, { timeout: 3000, interval: 5 })
@@ -222,12 +225,29 @@ describe('sending to several AIs at once', () => {
     data(await service.stop({ groupId }))
     port.outcome = null
     data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
-    await untilStates(groupId, { codex: 'running' })
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
     release()
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(service.runningCount()).toBe(1)
     port.finish('codex', { a: '1' })
     await untilStates(groupId, { codex: 'ready' })
+  })
+
+  it('does not take a late result of a stopped turn for the one after it', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    const stopped = port.last('codex')
+    // 工具说停了，却没另外报一声这一轮结束。
+    port.stop = async () => ({ closed: true })
+    expect(data(await service.stop({ groupId })).stopped).toEqual(['codex'])
+    port.outcome = async (send) => {
+      port.emit(stopped, { type: 'completed', answer: '旧的' })
+      port.emit(send, { type: 'text', delta: '新的' })
+      return { status: 'unknown' }
+    }
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', {}, '新的')
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].answer).toBe('新的')
   })
 
   it('stops again when the tool accepts a message after it was stopped', async () => {
@@ -313,8 +333,8 @@ describe('sending to several AIs at once', () => {
     })
     try {
       await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] }))
-      await new Promise((resolve) => setTimeout(resolve, 150))
-      expect(lease?.sessionRevision).toBe(2)
+      await vi.waitFor(() => expect(lease?.sessionRevision).toBe(2), { timeout: 3000 })
+      await vi.waitFor(() => expect(service.runningCount()).toBe(0), { timeout: 3000 })
       expect(port.sends).toEqual([])
     } finally {
       renaming.mockRestore()
@@ -721,6 +741,17 @@ describe('writing a version into the project', () => {
     data(await service.deleteGroup({ groupId }))
   })
 
+  it('finishes an undo that lost power halfway', async () => {
+    const { groupId, page } = await twoVersions()
+    data(await adoptVersion(groupId, 'codex'))
+    const adoptions = path.join(root, 'data', 'xm-7', groupId, 'adoptions')
+    const file = path.join(adoptions, fs.readdirSync(adoptions)[0], 'journal.json')
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), phase: 'undoing' }))
+    service = createService()
+    await vi.waitFor(async () => expect((await view(groupId)).adoption).toBeNull())
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+  })
+
   it('can undo again after a file was in use', async () => {
     const { groupId, page } = await twoVersions()
     data(await adoptVersion(groupId, 'codex'))
@@ -774,6 +805,21 @@ describe('after a restart', () => {
     const snapshot = data(await service.getSnapshot())
     expect(snapshot.unreadable).toBe(1)
     expect(snapshot.groups.map((group) => group.groupId)).toEqual([first.groupId])
+  })
+
+  it('keeps the request when the app quit just before it was sent', async () => {
+    let quit = false
+    port.outcome = () => quit ? { status: 'accepted', turnId: 'late' } : new Promise(() => undefined)
+    const photo = { attachmentId: 'photo-1', name: '花.jpg', kind: 'image', sizeBytes: 9 }
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], attachments: [photo] })))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(1))
+    await reopen(groupId, false)
+    quit = true
+    expect((await untilStates(groupId, { codex: 'interrupted' })).members[0].failure?.code).toBe('SEND_UNCONFIRMED')
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('codex').text).toMatch(/^为花店制作官网\n\n这段话可能已经发过一次。/)
+    expect(port.last('codex').attachments).toEqual([photo])
   })
 
   it('still recognises a repeated click', async () => {
