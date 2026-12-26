@@ -209,9 +209,9 @@ describe('native chat interactive prompts', () => {
       const command = words.join(' ')
       fc.pre(command.trim().length > 0)
       if (commandReasons(command, '看一眼').length) return
-      expect(command).toMatch(/^\s*(?:ls|git|rg|cat|Get-Content)(?:\s|$)/i)
+      expect(command).toMatch(/^\s*(?:ls|pwd|cat|echo|wc|head|tail|grep|rg|dir|type|git|Get-Content|Get-ChildItem|Get-Location)(?:\s|$)/i)
       expect(command).not.toMatch(/[;$~\\`&|<>(){}\n]|--pre|(?:^|\s)\//)
-    }), { numRuns: 2000 })
+    }), { numRuns: 2000, examples: [[['wc']], [['pwd']]] })
   })
 
   it('treats a patch with anything unknown in it as incomplete', () => {

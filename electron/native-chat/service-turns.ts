@@ -43,6 +43,35 @@ interface TurnDeps {
   createRuntime: NativeChatRuntimeFactory
 }
 
+const unclosedMessage = 'AI 工具还没有完全关闭，请稍后再试。仍然不行时，请重启电脑。'
+
+/**
+ * Tools that would not go away. They can no longer reach the site, but may
+ * still change files, so no second one may start for the same conversation.
+ */
+function createUnclosedTools() {
+  const guards = new Map<string, NativeChatGuard>()
+
+  async function tryClose(conversationId: string, guard: NativeChatGuard): Promise<boolean> {
+    const result = await guard.shutdown().catch(() => undefined)
+    if (!result?.ok || !result.data.closed) return false
+    if (guards.get(conversationId) === guard) guards.delete(conversationId)
+    return true
+  }
+
+  return {
+    add: (conversationId: string, guard: NativeChatGuard) => { guards.set(conversationId, guard) },
+    has: (conversationId: string) => guards.has(conversationId),
+    async close(conversationId: string): Promise<boolean> {
+      const guard = guards.get(conversationId)
+      return !guard || await tryClose(conversationId, guard)
+    },
+    async closeAll(): Promise<void> {
+      await Promise.all([...guards].map(([conversationId, guard]) => tryClose(conversationId, guard)))
+    },
+  }
+}
+
 function interruption(code: ChatErrorCode): ChatTurnStopReason {
   switch (code) {
     case 'NETWORK_ERROR': return 'network-disconnected'
@@ -56,7 +85,8 @@ function interruption(code: ChatErrorCode): ChatTurnStopReason {
 type PromptQueue = ReturnType<typeof createNativeChatPrompts>
 
 function begin(
-  deps: TurnDeps, lease: UiAccountLease, request: Submission, origin: NativeChatTurnOrigin, release: () => void,
+  deps: TurnDeps, unclosed: ReturnType<typeof createUnclosedTools>,
+  lease: UiAccountLease, request: Submission, origin: NativeChatTurnOrigin, release: () => void,
 ) {
   const { scope, rooms, catalog, store, folders } = deps
   const { input } = request
@@ -162,6 +192,7 @@ function begin(
         const closed = await guard?.shutdown()
         toolClosed = !!closed?.ok && closed.data.closed
       } finally {
+        if (guard && !toolClosed) unclosed.add(conversationId, guard)
         if (reserved && log) {
           // Every request goes through our own relay. If none was let through
           // and the tool can no longer make one, the site knows nothing of it.
@@ -253,6 +284,8 @@ function begin(
     if (!room) reject('CONVERSATION_NOT_FOUND')
     checkRoom(record, room)
     if (room.editing || room.live) reject('TURN_ALREADY_RUNNING')
+    if (!await unlessStopped(unclosed.close(conversationId))) reject('BACKEND_GUARD_BLOCKED', unclosedMessage)
+    check()
     if (!await unlessStopped(folders.verify(lease, record))) reject('BACKEND_GUARD_BLOCKED')
     check()
     const { providerId, projectPath } = record
@@ -364,6 +397,7 @@ type TurnMethods = Pick<ChatDomainService, 'sendMessage' | 'stopTurn' | 'respond
 export function createTurns(deps: TurnDeps) {
   const { scope, store } = deps
   const active = new Map<string, ReturnType<typeof begin>>()
+  const unclosed = createUnclosedTools()
   // Messages that wait for the last tool to be put away. Nothing of them has
   // left yet, so stopping the conversation has to stop them as well.
   const waiting = new Map<string, Set<() => void>>()
@@ -408,7 +442,7 @@ export function createTurns(deps: TurnDeps) {
       if (previous) return replay(previous, request)
       reject('TURN_ALREADY_RUNNING')
     }
-    const turn = begin(deps, lease, request, origin, () => {
+    const turn = begin(deps, unclosed, lease, request, origin, () => {
       if (active.get(conversationId) === turn) active.delete(conversationId)
     })
     active.set(conversationId, turn)
@@ -430,6 +464,7 @@ export function createTurns(deps: TurnDeps) {
         if (turnId && stoppedTurnId !== turnId) reject('TURN_MISMATCH')
         cancelWaiting(conversationId)
         await turn.stop()
+        if (unclosed.has(conversationId)) reject('BACKEND_GUARD_BLOCKED', unclosedMessage)
         return { conversationId, stoppedTurnId, runState: 'idle' as const }
       })
     },
@@ -463,6 +498,10 @@ export function createTurns(deps: TurnDeps) {
     },
     list: (): NativeChatActiveTurn[] => [...active].map(([conversationId, { origin }]) => ({ conversationId, origin })),
     busy: (id: string) => active.has(id), count: () => active.size,
-    async drain() { await Promise.all([...active.values()].map(turn => turn.stop())) },
+    /** Quitting and changing the account must go on, even past a tool that will not close. */
+    async drain() {
+      await Promise.all([...active.values()].map(turn => turn.stop()))
+      await unclosed.closeAll()
+    },
   }
 }
