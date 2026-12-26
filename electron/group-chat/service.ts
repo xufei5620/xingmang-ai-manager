@@ -29,8 +29,8 @@ import {
   parseVersionInput,
 } from './inputs'
 import type { GroupChatConversationInput, GroupChatFolderPort, GroupChatPort, GroupChatTurnEvent } from './port'
-import { buildFollowUpPrompt, continuePrompt } from './prompts'
-import { GroupChatStore, type StoredGroup, type StoredMember } from './store'
+import { buildFollowUpPrompt, buildUnconfirmedPrompt, continuePrompt } from './prompts'
+import { GroupChatStore, maximumGroups, type StoredGroup, type StoredMember } from './store'
 import {
   GroupChatError,
   groupChatFailure,
@@ -57,6 +57,7 @@ import {
   countDelta,
   createBase,
   fillWorkFolder,
+  findBaseIndex,
   placeReference,
   readBaseIndex,
   readVersionDelta,
@@ -122,8 +123,6 @@ export interface GroupChatService {
   quiesce(): Promise<void>
 }
 
-type TurnMessage = Exclude<GroupChatTurnEvent, { type: 'request-resolved' }>
-
 /** 攒到这么多还没回来编号，后面的字不攒了，只留下要客户处理的和做完了的。 */
 const maximumEarlyEvents = 2000
 
@@ -135,7 +134,7 @@ interface LiveMember {
   stopUnconfirmed: boolean
   turnId: string | null
   /** 编号还没回来时先到的消息。编号回来再对，上一轮迟到的不会当成这一轮的。 */
-  earlyEvents: TurnMessage[] | null
+  earlyEvents: GroupChatTurnEvent[] | null
   /** 这一轮是谁在哪次登录时点的。 */
   lease: GroupChatLease | null
   /** 做完的轮次。它们迟到的消息不认。 */
@@ -143,6 +142,8 @@ interface LiveMember {
   /** 这一轮已经交给工具，正等它的消息。 */
   listening: boolean
   controller: AbortController | null
+  /** 最近开始的那一轮。做完也留着，用来认出等到的回答是不是已经过时。 */
+  latest: AbortSignal | null
   stamps: StampIndex | undefined
   readonly waiters: Set<() => void>
 }
@@ -154,6 +155,8 @@ interface LiveGroup {
   folderMissing: boolean
   /** 写入没成、还欠着没退回去的文件。 */
   unrestored: readonly string[]
+  /** 正在删，新的一轮一律不接。 */
+  removing: boolean
   removed: boolean
   saving: Promise<void>
   /** 写入、撤销、删除一个一个来。 */
@@ -227,6 +230,7 @@ function createLiveMember(): LiveMember {
     finishedTurns: new Set(),
     listening: false,
     controller: null,
+    latest: null,
     stamps: undefined,
     waiters: new Set(),
   }
@@ -436,6 +440,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       base: null,
       folderMissing: false,
       unrestored: [],
+      removing: false,
       removed: false,
       saving: Promise.resolve(),
       exclusive: Promise.resolve(),
@@ -594,11 +599,11 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function buildBase(scope: Scope, group: LiveGroup, signal: AbortSignal, onFraction: (fraction: number) => void): Promise<FileIndex> {
     const { record } = group
     const groupRoot = scope.store.groupRoot(record.groupId)
-    try {
-      return await readBaseIndex(groupRoot)
-    } catch {
-      // 没有清单，说明没复制完。从头来。
-    }
+    // 读不出来就报错，让客户重试。当成没有会按项目现在的样子重做，客户后来改的就被当成了原来的样子。
+    const existing = await findBaseIndex(groupRoot)
+    if (existing) return existing
+    // 清单没了，可已经有人照着它做过，同样不能重做。
+    if (record.members.some((member) => member.sent || member.workReady || member.versions.length > 0)) throw new Error('群聊清单不存在')
     const baseRoot = scope.store.baseRoot(record.groupId)
     await removeTree(baseRoot)
     let index: FileIndex = new Map()
@@ -621,6 +626,13 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   /** 几家共用一份。一家取消只是它不等了，都不等了才真的停下来。 */
   async function waitForBase(scope: Scope, group: LiveGroup, signal: AbortSignal): Promise<FileIndex> {
+    const cancelled = group.base
+    if (cancelled?.controller.signal.aborted) {
+      // 大家都不等了、正在收尾的那一份，等它收完再重新开始，不能接着用。
+      await cancelled.index.catch(() => undefined)
+      if (group.base === cancelled) group.base = null
+      throwIfCancelled(signal)
+    }
     if (!group.base) {
       const controller = new AbortController()
       const base: NonNullable<LiveGroup['base']> = {
@@ -736,6 +748,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     member.lastAttachments = turn.attachments
     member.lastReferences = turn.references
     live.controller = controller
+    live.latest = controller.signal
     live.lease = turn.lease
     live.preparePercent = member.workReady ? 100 : 0
     live.activity = null
@@ -798,13 +811,17 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       log('send', error)
       return { status: 'unknown' as const }
     })
-    if (!live.listening || live.controller?.signal !== signal) return
+    if (!live.listening || live.controller?.signal !== signal) {
+      // 已经按停下收尾了，工具却说收到了，再叫停一次。已经有新的一轮就不能叫，会停错。
+      if (outcome.status === 'accepted' && live.latest === signal) await requestStop(target)
+      return
+    }
     // 它的消息可能比这个回答先到，连做完都已经收到了。
     const early = live.earlyEvents ?? []
     live.earlyEvents = null
     if (outcome.status === 'accepted') {
       live.turnId = outcome.turnId
-      for (const event of early) handleTurnMessage(scope, group, member, live, event)
+      for (const event of early) applyTurnEvent(scope, group, member, live, event)
       if (signal.aborted && live.listening) await requestStop(target)
       return
     }
@@ -815,13 +832,16 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: outcome.failure })
       return
     }
-    for (const event of early) handleTurnMessage(scope, group, member, live, event)
+    for (const event of early) applyTurnEvent(scope, group, member, live, event)
     // 已经有它的消息，就是收到了。
     if (live.turnId !== null || !live.listening) return
     // 工具可能收到了、正在做。先让它停稳：没停稳就还算在忙，不派新活，换账号和退出时也不会漏掉它。
     member.state = 'stopping'
     emit(scope, group)
-    if (await requestStop(target)) {
+    const stopped = await requestStop(target)
+    // 等的这会儿客户可能自己停下、又开了新的一轮，那就不归这里管了。
+    if (live.latest !== signal) return
+    if (stopped) {
       settleUnconfirmedSend(scope, group, member, live)
       return
     }
@@ -849,13 +869,17 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     await removeTree(versionRoot)
     const delta = await captureVersion(scope.store.workRoot(groupId, member.providerId), base, versionRoot, live.stamps)
     const previous = member.versions.at(-1)
-    const unchanged = previous
-      ? sameDelta(delta, await readVersionDelta(scope.store.versionRoot(groupId, member.providerId, previous.number)))
-      : delta.files.length === 0 && delta.deleted.length === 0
-    if (unchanged) {
-      // 只回了话，没动文件，不算新的一版。
+    // 只回了话没动文件，或者改回了以前某一版的样子，都不算新的一版。指到那一版上，客户采用的才是现在看到的。
+    for (const version of [...member.versions].reverse()) {
+      if (!sameDelta(delta, await readVersionDelta(scope.store.versionRoot(groupId, member.providerId, version.number)))) continue
       await removeTree(versionRoot)
-      member.workVersion = previous?.number ?? null
+      member.currentVersion = version.number
+      member.workVersion = version.number
+      return
+    }
+    if (!previous && delta.files.length === 0 && delta.deleted.length === 0) {
+      await removeTree(versionRoot)
+      member.workVersion = null
       return
     }
     member.versions.push({
@@ -869,13 +893,15 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   async function finishTurn(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
+    // 先记下已经做完了。存到一半退出的话，「继续」只重新存，不再发一轮。
+    member.resultUnsaved = true
     try {
+      await save(scope, group)
       await saveVersion(scope, group, member, live)
       member.resultUnsaved = false
       settle(scope, group, member, live, { state: 'ready', hasProgress: true })
     } catch (error) {
       log('save-version', error)
-      member.resultUnsaved = true
       settle(scope, group, member, live, { state: 'failed', hasProgress: true, failure: groupChatFailure(toGroupChatError(error)) })
     }
   }
@@ -911,18 +937,18 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const found = conversations.get(event.conversationId)
     if (!found) return
     const { scope, group, member, live } = found
+    // 编号回来以前的都按先后攒着。单独先处理「已处理」的话，后补的「请求」会再冒出来。
+    if (!live.listening || live.earlyEvents === null) applyTurnEvent(scope, group, member, live, event)
+    else if (live.earlyEvents.length < maximumEarlyEvents || !['text', 'activity'].includes(event.type)) live.earlyEvents.push(event)
+  }
+
+  function applyTurnEvent(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: GroupChatTurnEvent): void {
     if (event.type === 'request-resolved') {
       live.requests = live.requests.filter((request) => request.requestId !== event.requestId)
       if (member.state === 'awaiting' && live.requests.length === 0) member.state = 'running'
       emit(scope, group)
       return
     }
-    if (!live.listening) return
-    if (live.earlyEvents === null) handleTurnMessage(scope, group, member, live, event)
-    else if (live.earlyEvents.length < maximumEarlyEvents || !['text', 'activity'].includes(event.type)) live.earlyEvents.push(event)
-  }
-
-  function handleTurnMessage(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: TurnMessage): void {
     if (!live.listening || live.finishedTurns.has(event.turnId)) return
     live.turnId ??= event.turnId
     if (event.turnId !== live.turnId) return
@@ -1036,6 +1062,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   async function createGroup(scope: Scope, input: ReturnType<typeof parseStartInput>, digest: string): Promise<LiveGroup> {
+    if (scope.groups.size >= maximumGroups) throw new GroupChatError('INVALID_INPUT', '群聊数量已达上限，请先删除不再使用的群聊')
     const lease = assertCurrent(scope)
     const members = await pickMembers(lease, input.providerIds)
     const title = deriveGroupTitle(input.text)
@@ -1096,6 +1123,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   function assertIdle(group: LiveGroup, providerIds: readonly string[]): void {
+    if (group.removing) throw new GroupChatError('MEMBER_BUSY', '正在删除该群聊')
     for (const member of group.record.members) {
       if (providerIds.includes(member.providerId) && busyStates.has(member.state)) throw new GroupChatError('MEMBER_BUSY')
     }
@@ -1196,6 +1224,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const { record } = group
     const { ref } = preview
     await settlePending(scope, group)
+    // 看过以后，另一次写入已经定下了文件夹。照旧的预览写会建出第二个，或者写到别处去。
+    const decided = record.folderId
+    if (decided !== null && (preview.destination.kind === 'create' || preview.destination.folderId !== decided)) throw new GroupChatError('PREVIEW_EXPIRED')
     let target: { readonly folderId: string; readonly name: string; readonly path: string }
     if (preview.destination.kind === 'folder') {
       const { folderId } = preview.destination
@@ -1241,8 +1272,33 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     })
   }
 
+  /** 从决定删到删完要等好几次磁盘，这期间不接新的一轮。没删成再放开。 */
+  async function reserveRemoval(group: LiveGroup, work: () => Promise<void>): Promise<void> {
+    group.removing = true
+    try {
+      await work()
+    } finally {
+      group.removing = false
+    }
+  }
+
+  /** 工具做完一轮不会退出，还占着自己的副本，Windows 上不放开就删不掉。 */
+  async function closeConversations(scope: Scope, group: LiveGroup): Promise<void> {
+    const lease = assertCurrent(scope)
+    const closing = group.record.members.map(async (member) => {
+      if (member.conversationId === null) return true
+      return (await port.close(conversationInput(scope, group, member, member.conversationId, lease))).closed
+    })
+    const results = await Promise.all(closing.map((result) => result.catch((error: unknown) => {
+      log('close', error)
+      return false
+    })))
+    if (results.includes(false)) throw new GroupChatError('MEMBER_BUSY', '部分 AI 尚未退出，请稍后重试')
+  }
+
   async function removeGroup(scope: Scope, group: LiveGroup): Promise<void> {
     const { groupId } = group.record
+    await closeConversations(scope, group)
     await Promise.allSettled([...group.tasks])
     await group.saving
     await scope.store.remove(groupId)
@@ -1311,7 +1367,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       await Promise.all(members.map((member) => stopMember(scope, group, member)))
       // 有一家已经发出去了，就不是没发生过，留着给客户看。
       if (members.some((member) => member.sent || busyStates.has(member.state))) return { removed: false }
-      await exclusively(group, () => removeGroup(scope, group))
+      await reserveRemoval(group, () => exclusively(group, () => removeGroup(scope, group)))
       return { removed: true }
     }),
 
@@ -1337,6 +1393,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         assertSameLogin(lease)
         assertOpen()
         findGroup(scope, input.groupId)
+        assertIdle(group, [input.providerId])
         if (!['failed', 'stopped', 'interrupted'].includes(member.state)) throw new GroupChatError('MEMBER_BUSY')
         group.record.requests.push({ id: input.clientRequestId, digest })
         if (member.resultUnsaved) {
@@ -1348,9 +1405,15 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           return group
         }
         // 做过事的只接着做，不从头再来一遍、再扣一次钱。
-        beginTurn(scope, group, member, member.hasProgress
-          ? { lease, clientRequestId: input.clientRequestId, prompt: continuePrompt, attachments: [], references: member.lastReferences }
-          : { lease, clientRequestId: input.clientRequestId, prompt: member.lastPrompt, attachments: member.lastAttachments, references: member.lastReferences })
+        const unconfirmed = member.failure?.code === 'SEND_UNCONFIRMED'
+        const repeats = unconfirmed || !member.hasProgress
+        beginTurn(scope, group, member, {
+          lease,
+          clientRequestId: input.clientRequestId,
+          prompt: unconfirmed ? buildUnconfirmedPrompt(member.lastPrompt) : repeats ? member.lastPrompt : continuePrompt,
+          attachments: repeats ? member.lastAttachments : [],
+          references: member.lastReferences,
+        })
         void save(scope, group).catch((error: unknown) => log('save', error))
         emit(scope, group)
         return group
@@ -1507,8 +1570,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       await exclusively(group, async () => {
         findGroup(scope, groupId)
         if (group.record.members.some((member) => busyStates.has(member.state))) throw new GroupChatError('MEMBER_BUSY', '请先停止正在处理的 AI')
-        await settlePending(scope, group)
-        await removeGroup(scope, group)
+        await reserveRemoval(group, async () => {
+          await settlePending(scope, group)
+          await removeGroup(scope, group)
+        })
       })
       return { groupId }
     }),

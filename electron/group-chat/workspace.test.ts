@@ -47,6 +47,15 @@ describe('scanFolder', () => {
     expect(scan.omitted).toEqual(['links'])
   })
 
+  it('leaves version control out, also when it is a file pointing at the real repository', async () => {
+    fs.writeFileSync(path.join(source, '.git'), 'gitdir: /somewhere/else')
+    fs.mkdirSync(path.join(source, 'img', '.Git'))
+    fs.writeFileSync(path.join(source, 'img', '.Git', 'config'), 'x')
+    const scan = await scanFolder(source)
+    expect(scan.files.map((file) => file.path)).toEqual(['img/a.png', 'index.html'])
+    expect(scan.omitted).toEqual(['version-control'])
+  })
+
   it('stops when cancelled', async () => {
     const controller = new AbortController()
     controller.abort()

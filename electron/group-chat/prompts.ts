@@ -14,6 +14,13 @@ export interface FollowUpPrompt {
 
 export const continuePrompt = '继续'
 
+const unconfirmedNote = '这段话可能已经发过一次。如果已经开始做了，请接着做完，不要从头重来。'
+
+/** 上次说不准送没送到。只说「继续」的话，真没送到时 AI 不知道要做什么。 */
+export function buildUnconfirmedPrompt(text: string): string {
+  return text.endsWith(unconfirmedNote) ? text : `${text}\n\n${unconfirmedNote}`
+}
+
 export function buildFollowUpPrompt(input: FollowUpPrompt): string {
   const notes: string[] = []
   if (input.restoredVersion !== null) {

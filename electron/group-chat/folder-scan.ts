@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DirectoryEntryLimitError, readDirectoryEntries } from '../bounded-directory'
-import { classifyDirectory, isSafeRelativePath, looksLikeSecretFile } from './file-rules'
+import { classifyDirectory, isVersionControlPath, isSafeRelativePath, looksLikeSecretFile } from './file-rules'
 import { GroupChatError, groupChatLimits, type GroupChatOmission } from './types'
 
 export interface ScannedFile {
@@ -83,6 +83,10 @@ export async function scanFolder(root: string, options: FolderScanOptions = {}):
       }
       if (stats.isSymbolicLink()) {
         omitted.add('links')
+        continue
+      }
+      if (!stats.isDirectory() && isVersionControlPath(entry.name)) {
+        omitted.add('version-control')
         continue
       }
       // Electron 把 .asar 当文件夹打开，读出来的不是磁盘上的那个文件。

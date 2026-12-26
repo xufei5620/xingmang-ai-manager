@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { assertNoReparseComponents } from '../safe-local-data'
+import { readActualRelativePath } from './actual-path'
 import { isSafeRelativePath } from './file-rules'
 
 /**
@@ -16,16 +17,6 @@ export type WriteVerdict = 'allow' | 'ask' | 'deny'
 
 const maximumTargets = 200
 
-/** 同一个位置在磁盘上真正的写法。还没有的往上找到最近一级已有的。 */
-function readActualPath(target: string): string {
-  const rest: string[] = []
-  for (let current = target; ; current = path.dirname(current)) {
-    if (fs.lstatSync(current, { throwIfNoEntry: false }) !== undefined) return path.join(fs.realpathSync.native(current), ...rest)
-    rest.unshift(path.basename(current))
-    if (path.dirname(current) === current) return target
-  }
-}
-
 function needsCustomer(relativeName: string, platform: NodeJS.Platform): boolean {
   // 点开头的多半是工具自己的设置，写进去能让它以后不问就运行命令。
   return relativeName.split('/').some((segment) => segment.startsWith('.') || (platform === 'win32' && /~\d/.test(segment)))
@@ -33,6 +24,8 @@ function needsCustomer(relativeName: string, platform: NodeJS.Platform): boolean
 
 function judgeTarget(workRoot: string, target: string, platform: NodeJS.Platform): WriteVerdict {
   if (target.includes('\0') || !path.isAbsolute(target)) return 'ask'
+  // 这种写法跟平常的比不出里外，明明在副本里也会被当成外面。
+  if (platform === 'win32' && /^[\\/]{2}[?.][\\/]/.test(target)) return 'ask'
   const relative = path.relative(workRoot, path.resolve(target))
   if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return 'deny'
   const name = relative.split(path.sep).join('/')
@@ -42,8 +35,8 @@ function judgeTarget(workRoot: string, target: string, platform: NodeJS.Platform
   try {
     assertNoReparseComponents(path.join(workRoot, ...name.split('/')), '群聊文件')
     // 同一个文件可能有不止一种写法，再按磁盘上真正的名字看一遍。
-    const actual = path.relative(fs.realpathSync.native(workRoot), readActualPath(path.resolve(target)))
-    if (actual === '' || path.isAbsolute(actual) || needsCustomer(actual.split(path.sep).join('/'), platform)) return 'ask'
+    const actual = readActualRelativePath(workRoot, path.resolve(target))
+    if (actual === '' || path.isAbsolute(actual) || needsCustomer(actual, platform)) return 'ask'
     const stats = fs.lstatSync(target, { throwIfNoEntry: false })
     // 硬链接的另一头可能在副本外面。
     return stats === undefined || (stats.isFile() && stats.nlink === 1) ? 'allow' : 'ask'

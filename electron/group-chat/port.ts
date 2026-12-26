@@ -59,6 +59,8 @@ export interface GroupChatPort {
   }): Promise<GroupChatSendOutcome>
   /** closed 为 true 才能认定工具已经停下、不会再碰文件。 */
   stop(input: GroupChatConversationInput): Promise<{ readonly closed: boolean }>
+  /** 停下并放开这个对话占着的文件夹，closed 为 true 才算放开了。记录还在，以后照样能接着发。 */
+  close(input: GroupChatConversationInput): Promise<{ readonly closed: boolean }>
   respond(input: GroupChatConversationInput & { readonly response: GroupChatPendingResponse }): Promise<void>
   /** 从工具自己的记录里读最近一次回复；读不到返回 null。 */
   readAnswer(input: GroupChatConversationInput): Promise<string | null>

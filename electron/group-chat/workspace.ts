@@ -1,8 +1,8 @@
-import { resolveRelocatedPath } from '../relocated-folders'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { sameLocalPathIdentity } from '../path-identity'
+import { resolveRelocatedPath } from '../relocated-folders'
 import { removeTree } from '../remove-tree'
 import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
 import { isSafeRelativePath, referenceDirectoryName, resolveInside } from './file-rules'
@@ -288,9 +288,10 @@ function isFileEntry(value: unknown): value is FileEntry {
     && typeof entry.sha256 === 'string' && /^[0-9a-f]{64}$/.test(entry.sha256)
 }
 
-async function readManifest(filePath: string): Promise<Record<string, unknown>> {
+async function readManifest(filePath: string): Promise<Record<string, unknown> | null> {
   const text = await readSafeUtf8File(filePath, '群聊清单', manifestBytes)
-  const parsed: unknown = text === null ? null : JSON.parse(text)
+  if (text === null) return null
+  const parsed: unknown = JSON.parse(text)
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('群聊清单无效')
   return parsed as Record<string, unknown>
 }
@@ -299,10 +300,19 @@ export async function writeBaseIndex(groupRoot: string, base: FileIndex): Promis
   await writeAtomicSafeUtf8File(path.join(groupRoot, 'base.json'), JSON.stringify({ files: [...base.values()] }), '群聊清单')
 }
 
-export async function readBaseIndex(groupRoot: string): Promise<FileIndex> {
-  const { files } = await readManifest(path.join(groupRoot, 'base.json'))
+/** 清单还没有就是 null，说明没复制完。读不出来是另一回事，照实报错。 */
+export async function findBaseIndex(groupRoot: string): Promise<FileIndex | null> {
+  const manifest = await readManifest(path.join(groupRoot, 'base.json'))
+  if (manifest === null) return null
+  const { files } = manifest
   if (!Array.isArray(files) || !files.every(isFileEntry)) throw new Error('群聊清单无效')
   return indexFiles(files)
+}
+
+export async function readBaseIndex(groupRoot: string): Promise<FileIndex> {
+  const base = await findBaseIndex(groupRoot)
+  if (base === null) throw new Error('群聊清单不存在')
+  return base
 }
 
 async function writeVersionDelta(versionRoot: string, delta: VersionDelta): Promise<void> {
@@ -310,7 +320,7 @@ async function writeVersionDelta(versionRoot: string, delta: VersionDelta): Prom
 }
 
 export async function readVersionDelta(versionRoot: string): Promise<VersionDelta> {
-  const { files, deleted } = await readManifest(path.join(versionRoot, 'version.json'))
+  const { files, deleted } = await readManifest(path.join(versionRoot, 'version.json')) ?? {}
   if (!Array.isArray(files) || !files.every(isFileEntry)) throw new Error('群聊清单无效')
   if (!Array.isArray(deleted) || !deleted.every((name) => isSafeRelativePath(name))) throw new Error('群聊清单无效')
   return { files, deleted }

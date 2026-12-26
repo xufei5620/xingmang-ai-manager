@@ -4,18 +4,23 @@ import path from 'node:path'
 export const referenceDirectoryName = '_xingmang_reference'
 
 // 带上 .git，AI 就能从副本里往外推代码，还会把客户的提交历史改乱。
-const versionControlDirectories = new Set(['.git', '.hg', '.svn'])
+// 在 git 的工作树和子模块里，.git 是一个文件，指着客户真正的仓库，所以不分文件还是文件夹。
+const versionControlNames = new Set(['.git', '.hg', '.svn'])
 // 只放「照着清单能重新装出来」的。dist、build、vendor 不在里面：那可能就是客户要的成品。
 const reinstallableDirectories = new Set([
   'node_modules', 'bower_components', '__pycache__', '.venv', 'venv',
   '.gradle', '.next', '.nuxt', '.turbo', '.parcel-cache', '.pytest_cache', '.mypy_cache',
 ])
 
+export function isVersionControlPath(relativePath: string): boolean {
+  return relativePath.split('/').some((segment) => versionControlNames.has(segment.toLowerCase()))
+}
+
 export type DirectoryRule = 'version-control' | 'dependencies' | 'reference' | null
 
 export function classifyDirectory(name: string, atRoot: boolean): DirectoryRule {
   const key = name.toLowerCase()
-  if (versionControlDirectories.has(key)) return 'version-control'
+  if (versionControlNames.has(key)) return 'version-control'
   if (reinstallableDirectories.has(key)) return 'dependencies'
   return atRoot && key === referenceDirectoryName ? 'reference' : null
 }

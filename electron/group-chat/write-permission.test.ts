@@ -61,6 +61,10 @@ describe('judgeWriteTargets', () => {
     expect(judge(path.join(work, second, 'settings.json'))).toBe('ask')
   })
 
+  it('asks instead of refusing when Windows spells the place in its raw form', () => {
+    for (const prefix of ['\\\\?\\', '\\\\.\\']) expect(judgeWriteTargets(work, { paths: [`${prefix}C:\\work\\index.html`] }, 'win32')).toBe('ask')
+  })
+
   it('asks for a directory or a hard link', () => {
     expect(judge(path.join(work, 'img'))).toBe('ask')
     fs.linkSync(path.join(work, 'index.html'), path.join(root, 'twin.html'))

@@ -25,7 +25,10 @@ export class FakeGroupChatPort implements GroupChatPort {
   readonly folders = new Map<string, string>()
   readonly unavailable = new Set<string>()
   readonly storedAnswers = new Map<string, string>()
+  readonly closes: string[] = []
   confirmStops = true
+  confirmCloses = true
+  beforeStopReturns: (() => Promise<void>) | null = null
   outcome: ((send: FakeSend) => GroupChatSendOutcome | Promise<GroupChatSendOutcome>) | null = null
   beforeOpen: ((providerId: string) => Promise<void>) | null = null
   private readonly listeners = new Set<(event: GroupChatTurnEvent) => void>()
@@ -64,7 +67,14 @@ export class FakeGroupChatPort implements GroupChatPort {
   async stop({ conversationId }: { conversationId: string }): Promise<{ closed: boolean }> {
     this.stops.push(conversationId)
     if (this.confirmStops) this.emit(this.last(conversationId.replace(/-\d+$/, '')), { type: 'stopped', hasProgress: true })
-    return { closed: this.confirmStops }
+    const closed = this.confirmStops
+    await this.beforeStopReturns?.()
+    return { closed }
+  }
+
+  async close({ conversationId }: { conversationId: string }): Promise<{ closed: boolean }> {
+    this.closes.push(conversationId)
+    return { closed: this.confirmCloses }
   }
 
   async respond({ response }: { response: GroupChatPendingResponse }): Promise<void> {

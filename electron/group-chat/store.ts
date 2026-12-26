@@ -1,10 +1,12 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { readDirectoryEntries } from '../bounded-directory'
 import { removeTree } from '../remove-tree'
-import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
+import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, renameWithTransientRetry, writeAtomicSafeUtf8File } from '../safe-local-data'
 import type { ChatMessageAttachmentInput, UiDomainError } from '../native-chat/types'
 import { isLedger, type AdoptionLedger } from './adoption'
+import { GroupChatError } from './types'
 import type { GroupChatFolderInput, GroupChatLease, GroupChatMemberState, GroupChatOmission, GroupChatVersionRef, GroupChatVersionView } from './types'
 
 export interface StoredMember {
@@ -68,7 +70,10 @@ export interface StoredGroup {
 const label = '群聊记录'
 /** 账本里每个写过的文件一行，两万个文件的一版就有好几 MB。 */
 const maximumRecordBytes = 32 * 1024 ** 2
-const maximumGroups = 2_000
+export const maximumGroups = 2_000
+/** 正在删的、别的软件放进来的也占名额，读的时候放宽，免得一个都看不到。 */
+const maximumEntries = 20_000
+const removedPrefix = '.removed-'
 const groupIdPattern = /^[0-9a-f]{12}$/
 const providerIdPattern = /^[a-z0-9][a-z0-9-]{0,31}$/
 
@@ -131,6 +136,19 @@ function parseGroup(text: string, groupId: string): StoredGroup {
   return value as unknown as StoredGroup
 }
 
+/** 杀毒、备份软件常会占住文件一小会儿，等一下再读，不然这个群聊整次都看不到。 */
+async function readWithRetry(filePath: string): Promise<string | null> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await readSafeUtf8File(filePath, label, maximumRecordBytes)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? ''
+      if (attempt >= 4 || !['EBUSY', 'EPERM', 'EACCES'].includes(code)) throw error
+      await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)))
+    }
+  }
+}
+
 /** 按站点和账号分开放，一个群聊一个文件夹：坏了一个不连累别的。 */
 export class GroupChatStore {
   readonly accountRoot: string
@@ -176,10 +194,28 @@ export class GroupChatStore {
     await writeAtomicSafeUtf8File(path.join(this.groupRoot(group.groupId), 'group.json'), text, label)
   }
 
+  /** 先整个改名再删：有文件还被占着就改不成，群聊原样留着，不会删成一半。 */
   async remove(groupId: string): Promise<void> {
     const root = this.groupRoot(groupId)
     assertNoReparseComponents(root, label)
-    await removeTree(root)
+    const removed = path.join(this.accountRoot, `${removedPrefix}${groupId}-${randomUUID().slice(0, 8)}`)
+    try {
+      await renameWithTransientRetry(root, removed)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw new GroupChatError('FILE_IN_USE', '群聊里的文件正被其他软件占用，请关闭后重试')
+    }
+    await this.discard(removed)
+  }
+
+  /** 没删干净的下次打开再删，客户那边已经看不到了。 */
+  private async discard(removed: string): Promise<void> {
+    try {
+      assertNoReparseComponents(removed, label)
+      await removeTree(removed)
+    } catch {
+      // 下次打开再来。
+    }
   }
 
   /** 读不出来的不删也不当没有，数出来交给调用方照实说。 */
@@ -189,15 +225,16 @@ export class GroupChatStore {
     let entries: fs.Dirent[]
     try {
       assertNoReparseComponents(this.accountRoot, label)
-      entries = await readDirectoryEntries(this.accountRoot, maximumGroups, label)
+      entries = await readDirectoryEntries(this.accountRoot, maximumEntries, label)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { groups, unreadable }
       throw error
     }
     for (const entry of entries) {
+      if (entry.name.startsWith(removedPrefix)) void this.discard(path.join(this.accountRoot, entry.name))
       if (!isGroupId(entry.name)) continue
       try {
-        const text = await readSafeUtf8File(path.join(this.groupRoot(entry.name), 'group.json'), label, maximumRecordBytes)
+        const text = await readWithRetry(path.join(this.groupRoot(entry.name), 'group.json'))
         if (text === null) throw new Error('群聊记录不存在')
         groups.push(parseGroup(text, entry.name))
       } catch {

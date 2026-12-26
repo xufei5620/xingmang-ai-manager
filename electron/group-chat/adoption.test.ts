@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -15,6 +16,7 @@ import {
   type AdoptionDecisions,
   type AdoptionLedger,
 } from './adoption'
+import { setRelocatedFolderPolicy } from '../relocated-folders'
 import type { FileEntry, FileIndex } from './workspace'
 
 let root: string
@@ -32,6 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  setRelocatedFolderPolicy(null)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -275,6 +278,85 @@ describe('adopting a version', () => {
     const { plan } = await adopt(base, version, emptyLedger, { conflicts: {}, deletePaths: new Set(['Readme.md']) })
     expect(plan.deletions).toEqual([])
     expect(read('readme.md')).toBe('text')
+  })
+
+  it('goes back in a project folder that was moved to another disk', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const version = put(versionFiles, { a: 'new', b: 'new' })
+    const moved = path.join(root, 'other-disk')
+    fs.renameSync(target, moved)
+    fs.symlinkSync(moved, target, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
+    const { adoptionRoot, journal } = await adopt(base, version)
+    expect(read('a')).toBe('new')
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 2, blocked: [] })
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+    fs.writeFileSync(path.join(target, 'a'), 'new')
+    fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, phase: 'applying' }))
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ journal: { phase: 'reverted' }, blocked: [] })
+    expect(read('a')).toBe('old')
+  })
+
+  it('changes a read-only file and keeps it read-only', async () => {
+    const base = put(target, { a: 'old' })
+    fs.chmodSync(path.join(target, 'a'), 0o444)
+    const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new' }))
+    expect(read('a')).toBe('new')
+    expect(fs.statSync(path.join(target, 'a')).mode & 0o222).toBe(0)
+    await undoAdoption(adoptionRoot)
+    expect(read('a')).toBe('old')
+    expect(fs.statSync(path.join(target, 'a')).mode & 0o222).toBe(0)
+    expect(listTarget()).toEqual(['a'])
+  })
+
+  it('has every backup on disk before it touches the first file', async () => {
+    const steps: string[] = []
+    const open = fs.promises.open
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (file, flags, mode) => {
+      const handle = await open(file, flags, mode)
+      const sync = handle.sync.bind(handle)
+      handle.sync = async () => {
+        steps.push(String(file).includes(`${path.sep}backup${path.sep}`) ? 'backup' : 'other')
+        await sync()
+      }
+      return handle
+    })
+    const rename = fs.promises.rename
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.dirname(String(to)) === target) steps.push('replace')
+      return rename(from, to)
+    })
+    await adopt(put(target, { a: 'old', b: 'old' }), put(versionFiles, { a: 'new', b: 'new' }))
+    expect(steps.filter((step) => step === 'backup')).toHaveLength(2)
+    expect(steps.lastIndexOf('backup')).toBeLessThan(steps.indexOf('replace'))
+  })
+
+  it('never writes or deletes version control files', async () => {
+    const base = put(target, { '.git': 'gitdir: real', 'sub/.git': 'gitdir: real' })
+    const { plan } = await adopt(base, put(versionFiles, { '.git': 'gitdir: other' }))
+    expect(plan).toEqual({ writes: [], conflicts: [], deletions: [] })
+    expect(read('.git')).toBe('gitdir: real')
+  })
+
+  // 不分大小写的磁盘上，另一种写法指的是同一个位置。
+  it.runIf(process.platform === 'win32')('does not write when the disk knows the folder by another name', async (context) => {
+    const folder = path.join(target, '.settings-folder')
+    fs.mkdirSync(folder)
+    const listing = execFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe'), ['/d', '/c', 'dir', '/x', '/a', target], { encoding: 'utf8' })
+    const second = /(\S+~\d\S*)\s+\.settings-folder/.exec(listing)?.[1]
+    if (second === undefined) return context.skip()
+    await expect(adopt(new Map(), put(versionFiles, { [`${second}/a.txt`]: 'x' }))).rejects.toThrow()
+    expect(fs.readdirSync(folder)).toEqual([])
+  })
+
+  it('plans a large move without comparing every file with every other', async () => {
+    const entry = (name: string): FileEntry => ({ path: name, size: 1, sha256: 'a'.repeat(64) })
+    const version = new Map(Array.from({ length: 20_000 }, (_, index) => [`new/${index}`, entry(`new/${index}`)] as const))
+    const base = new Map([...version, ...Array.from({ length: 2000 }, (_, index) => [`gone-${index}`, entry(`gone-${index}`)] as const)])
+    for (let index = 0; index < 2000; index += 1) fs.writeFileSync(path.join(target, `gone-${index}`), 'x')
+    const started = performance.now()
+    expect((await planAdoption({ targetRoot: target, displayName: 'Codex', base, version, ledger: emptyLedger })).deletions).toHaveLength(2000)
+    expect(performance.now() - started).toBeLessThan(5000)
   })
 
   it('refuses a journal pointing outside the project', async () => {

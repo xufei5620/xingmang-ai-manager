@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { resolveRelocatedPath } from '../relocated-folders'
 import {
   assertNoReparseComponents,
   assertSafeDataFile,
@@ -9,7 +10,8 @@ import {
   renameWithTransientRetry,
   writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import { buildCopyPath, isSafeRelativePath, resolveInside } from './file-rules'
+import { readActualRelativePath } from './actual-path'
+import { buildCopyPath, isVersionControlPath, isSafeRelativePath, resolveInside } from './file-rules'
 import {
   GroupChatError,
   isOutOfSpaceError,
@@ -83,9 +85,21 @@ export function judgePath(input: {
   return 'conflict'
 }
 
+/**
+ * 写之前按磁盘上真正的名字再看一遍：跟要写的不是同一个名字、或者落在版本管理的位置里，就不写。
+ * 只差大小写的是改名，不算。
+ */
+function assertWritableName(root: string, relativePath: string): void {
+  const actual = readActualRelativePath(root, resolveInside(root, relativePath))
+  if (foldName(actual) !== foldName(relativePath) || isVersionControlPath(actual)) {
+    throw new GroupChatError('STORAGE_FAILED', `“${relativePath}”与项目中已有的位置冲突，无法采用此版本`)
+  }
+}
+
 async function fingerprint(root: string, relativePath: string): Promise<{ digest: Fingerprint; modifiedAt: string | null }> {
   const target = resolveInside(root, relativePath)
   assertNoReparseComponents(path.dirname(target), '项目文件')
+  assertWritableName(root, relativePath)
   try {
     const { sha256, stats } = await hashPlainFile(target)
     return { digest: sha256, modifiedAt: new Date(Number(stats.mtimeMs)).toISOString() }
@@ -129,6 +143,7 @@ export async function planAdoption(input: {
   const takenNames = new Set([...version.keys()].map(foldName))
   const names = [...new Set([...base.keys(), ...version.keys(), ...Object.keys(ledger.written)])].sort()
   for (const name of names) {
+    if (isVersionControlPath(name)) continue
     const file = version.get(name)
     const baseDigest = base.get(name)?.sha256 ?? null
     const written = lookup(ledger.written, name)
@@ -153,7 +168,8 @@ export async function planAdoption(input: {
       deletions.push({ relativePath: name, editedByCustomer: verdict === 'delete-edited', before: target })
     }
   }
-  return { writes, conflicts, deletions: deletions.filter(({ relativePath }) => !isKeptUnderAnotherName(targetRoot, relativePath, version)) }
+  const keptNames = groupByFoldedName(version.keys())
+  return { writes, conflicts, deletions: deletions.filter(({ relativePath }) => !isKeptUnderAnotherName(targetRoot, relativePath, keptNames)) }
 }
 
 /**
@@ -161,10 +177,22 @@ export async function planAdoption(input: {
  * Readme.md to readme.md then shows up as one new and one deleted file although only one exists on
  * disk, so deleting the "old" one would delete the only copy.
  */
-function isKeptUnderAnotherName(root: string, name: string, version: FileIndex): boolean {
-  const folded = foldName(name)
+function isKeptUnderAnotherName(root: string, name: string, keptNames: ReadonlyMap<string, readonly string[]>): boolean {
+  const others = (keptNames.get(foldName(name)) ?? []).filter((kept) => kept !== name)
+  if (others.length === 0) return false
   const identity = readIdentity(resolveInside(root, name))
-  return identity !== null && [...version.keys()].some((kept) => kept !== name && foldName(kept) === folded && readIdentity(resolveInside(root, kept)) === identity)
+  return identity !== null && others.some((kept) => readIdentity(resolveInside(root, kept)) === identity)
+}
+
+function groupByFoldedName(names: Iterable<string>): Map<string, string[]> {
+  const grouped = new Map<string, string[]>()
+  for (const name of names) {
+    const folded = foldName(name)
+    const same = grouped.get(folded)
+    if (same) same.push(name)
+    else grouped.set(folded, [name])
+  }
+  return grouped
 }
 
 function foldName(name: string): string {
@@ -235,6 +263,7 @@ export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal
 
 async function writeJournal(adoptionRoot: string, journal: AdoptionJournal): Promise<void> {
   await writeAtomicSafeUtf8File(path.join(adoptionRoot, 'journal.json'), JSON.stringify(journal), '写入记录')
+  await flushDirectory(adoptionRoot)
 }
 
 /** 从 relativePath 往上，哪几级文件夹现在还没有。由浅到深。 */
@@ -250,6 +279,7 @@ function missingDirectories(root: string, relativePath: string): string[] {
 async function assertUnchanged(root: string, relativePath: string, expected: Fingerprint): Promise<fs.BigIntStats | null> {
   const target = resolveInside(root, relativePath)
   assertNoReparseComponents(path.dirname(target), '项目文件')
+  assertWritableName(root, relativePath)
   let found: { sha256: string; stats: fs.BigIntStats } | null = null
   try {
     found = await hashPlainFile(target)
@@ -274,25 +304,53 @@ function assertSameFileSync(filePath: string, expected: fs.BigIntStats | null): 
   ) throw new GroupChatError('FILE_CHANGED')
 }
 
+async function flushFile(filePath: string): Promise<void> {
+  const handle = await fs.promises.open(filePath, 'r+')
+  try {
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
+/** Windows 上 Node 打不开文件夹去落盘；别的系统要连文件夹一起，断电后才找得到里面的文件。 */
+async function flushDirectory(directory: string): Promise<void> {
+  if (process.platform === 'win32') return
+  const handle = await fs.promises.open(directory, 'r')
+  try {
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
 /** 把 source 放到项目里的 relativePath 上，那里必须还是 expected 的样子。 */
 async function placeFile(root: string, relativePath: string, source: string, digest: string, expected: Fingerprint): Promise<void> {
   const target = resolveInside(root, relativePath)
   const before = await assertUnchanged(root, relativePath, expected)
   const temporary = path.join(path.dirname(target), `.${randomUUID()}${temporarySuffix}`)
+  const readOnly = before !== null && (before.mode & 0o200n) === 0n
+  let current = before
+  let unlocked = false
   try {
     await copyPlainFile(source, temporary)
-    // 换上去的文件保持客户原来那份的权限；新文件照复制过来的。
-    if (before) await fs.promises.chmod(temporary, Number(before.mode & 0o777n))
     // 存着的这一版也在客户能改的位置，核过摘要才写。
     if ((await hashPlainFile(temporary)).sha256 !== digest) throw new GroupChatError('FILE_CHANGED')
-    const handle = await fs.promises.open(temporary, 'r+')
-    try {
-      await handle.sync()
-    } finally {
-      await handle.close()
-    }
-    await renameWithTransientRetry(temporary, target, () => assertSameFileSync(target, before))
+    await flushFile(temporary)
+    // 换上去的文件保持客户原来那份的权限，包括只读；新文件照复制过来的。改成只读以后就打不开来落盘了，所以排在后面。
+    if (before) await fs.promises.chmod(temporary, Number(before.mode & 0o777n))
+    await renameWithTransientRetry(temporary, target, () => {
+      assertSameFileSync(target, current)
+      if (!readOnly || unlocked || process.platform !== 'win32') return
+      // Windows 不让换掉只读的文件，先放开。放开会改它的时间，下一次核对要跟新的比。
+      fs.chmodSync(target, 0o666)
+      unlocked = true
+      current = fs.lstatSync(target, { bigint: true })
+    })
+    unlocked = false
   } finally {
+    if (unlocked) await fs.promises.chmod(target, 0o444).catch(() => undefined)
+    if (readOnly) await fs.promises.chmod(temporary, 0o666).catch(() => undefined)
     await fs.promises.rm(temporary, { force: true }).catch(() => undefined)
   }
 }
@@ -319,7 +377,8 @@ interface RevertResult {
 
 function isDirectory(directory: string): boolean {
   try {
-    return fs.lstatSync(directory).isDirectory()
+    // 项目文件夹本身可能搬过家，准备副本和写入都跟过去了，退回也要跟过去。
+    return fs.lstatSync(resolveRelocatedPath(directory)).isDirectory()
   } catch {
     return false
   }
@@ -434,10 +493,13 @@ export async function applyAdoption(input: {
       const copy = backupPath(adoptionRoot, backup)
       await copyPlainFile(resolveInside(targetRoot, operation.path), copy)
       if ((await hashPlainFile(copy)).sha256 !== operation.before) throw new GroupChatError('FILE_CHANGED')
+      await flushFile(copy)
     }
     operations.push({ path: operation.path, before: operation.before, after: operation.file?.sha256 ?? null, backup })
     if (operation.file) for (const directory of missingDirectories(targetRoot, operation.path)) createdDirectories.add(directory)
   }
+  // 备份真的落了盘才记账、才动客户的文件，不然断电以后两边都没有。
+  await flushDirectory(path.join(adoptionRoot, 'backup'))
   const journal: AdoptionJournal = {
     adoptionId: input.adoptionId,
     targetRoot,
@@ -469,7 +531,8 @@ export async function applyAdoption(input: {
     if (error instanceof GroupChatError) throw error
     if (isOutOfSpaceError(error)) throw new GroupChatError('INSUFFICIENT_SPACE')
     const code = (error as NodeJS.ErrnoException).code
-    throw new GroupChatError(code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' ? 'FILE_IN_USE' : 'STORAGE_FAILED')
+    if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw new GroupChatError('STORAGE_FAILED')
+    throw new GroupChatError('FILE_IN_USE', `${describeFiles([operations[started - 1].path])}正被其他软件占用，或没有写入权限，已全部恢复`)
   }
 }
 
