@@ -22,11 +22,13 @@ interface KnownRoot {
   latest: string[]
 }
 
+type KnownWorksSession = Pick<RecoverySession, 'owner' | 'userData' | 'assertCurrent'>
+
 const FILE_LIMIT = 64 * 1024
 const LATEST_WORKS = 12
 const MAXIMUM_ROOTS = 32
 
-function knownWorksPath(session: RecoverySession): string {
+function knownWorksPath(session: KnownWorksSession): string {
   return path.join(path.dirname(mediaRootTablePath(session)), 'known-works.json')
 }
 
@@ -43,7 +45,7 @@ function parseRoots(value: unknown, { siteId, userId }: RecoverySession['owner']
   return roots
 }
 
-async function read(session: RecoverySession): Promise<{ raw: Buffer | null; roots: KnownRoot[] }> {
+async function read(session: KnownWorksSession): Promise<{ raw: Buffer | null; roots: KnownRoot[] }> {
   const file = knownWorksPath(session)
   if (!recoveryDirectoryExists(path.dirname(file))) return { raw: null, roots: [] }
   const raw = await readRecoveryFile(file, FILE_LIMIT)
@@ -51,7 +53,7 @@ async function read(session: RecoverySession): Promise<{ raw: Buffer | null; roo
   return { raw, roots: raw ? parseRoots(parseStrictJson(raw, FILE_LIMIT), session.owner) ?? [] : [] }
 }
 
-async function update(session: RecoverySession, rootId: string, generation: number, change: (known: KnownRoot) => KnownRoot): Promise<void> {
+async function update(session: KnownWorksSession, rootId: string, generation: number, change: (known: KnownRoot) => KnownRoot): Promise<void> {
   const { raw, roots } = await read(session)
   const saved = roots.find((root) => root.rootId === rootId && root.generation === generation)
   const next = change(saved ?? { rootId, generation, works: 0, latest: [] })
@@ -81,7 +83,7 @@ export async function recordKnownWorks(session: RecoverySession, directory: stri
 }
 
 /** A new row was written. Must never make a saved result fail. */
-export async function noteKnownWork(session: RecoverySession, root: { rootId: string; generation: number }, objectId: string): Promise<void> {
+export async function noteKnownWork(session: KnownWorksSession, root: { rootId: string; generation: number }, objectId: string): Promise<void> {
   try {
     await update(session, root.rootId, root.generation, (known) => known.latest.includes(objectId) ? known
       : { ...known, works: known.works + 1, latest: [...known.latest, objectId].slice(-LATEST_WORKS) })

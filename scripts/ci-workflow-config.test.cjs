@@ -526,6 +526,12 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   assert.ok(nodeBrowserDealt.includes('e2e/panels-overlays.test.mjs'), 'panels-overlays.test.mjs must deal its tests across the browser runners')
   assertShares({ prefix: 'test:browser:', names: nodeBrowserShards, dispatched: shardCommands,
     platform: 'Windows', kind: 'node browser', whole: 'test:browser', dealt: nodeBrowserDealt })
+  // The page files hand their cases to the check() they are given. One that
+  // imported a test() of its own would register it in every share.
+  for (const file of fs.readdirSync(path.join(root, 'e2e', 'panels')).filter((name) => name.endsWith('.mjs'))) {
+    assert.doesNotMatch(fs.readFileSync(path.join(root, 'e2e', 'panels', file), 'utf8'), /['"]node:test['"]|shard-tests\.mjs/,
+      `e2e/panels/${file} must register its cases through check(), not a test() of its own`)
+  }
   const linuxShares = numberedShares(/^test:v2:browser:fixture:linux:\d+$/)
   assert.ok(linuxShares.length >= 2, 'the Linux fixture browser job must be cut into at least two runners')
   assertShares({ prefix: 'test:v2:browser:fixture:linux:', names: linuxShares, dispatched: linuxFixtureShardCommands(),

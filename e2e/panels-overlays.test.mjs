@@ -29,14 +29,17 @@ async function open(scenario, ready = '.composer') {
     (timeout) => page.locator(ready).first().waitFor({ timeout }), { label: 'panels preview' })
 }
 
-/** 大家共用一个页面，改过的窗口大小和“减少动画”用完都恢复，不留给下一条。 */
+/**
+ * 大家共用一个页面，改过的窗口大小和“减少动画”用完都恢复，不留给下一条。
+ * “减少动画”不能写 null：那是改听系统的，Windows 的检查机器关着动画，后面看动画的用例就等不到。
+ */
 function check(name, run) {
   test(name, async () => {
     try {
       await run(page)
     } finally {
       await page.setViewportSize(viewport)
-      await page.emulateMedia({ reducedMotion: null })
+      await page.emulateMedia({ reducedMotion: 'no-preference' })
     }
   })
 }

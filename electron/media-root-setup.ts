@@ -30,7 +30,7 @@ function refuse(message: string): never {
   throw new Error(message)
 }
 
-function registryDirectory(session: RecoverySession): string {
+function registryDirectory(session: Pick<RecoverySession, 'owner' | 'userData'>): string {
   return path.join(session.userData, 'media-roots', 'v1', accountScope(session))
 }
 
@@ -38,7 +38,7 @@ export function accountScope(session: Pick<RecoverySession, 'owner'>): string {
   return path.join(realmForExplicitSite(session.owner.siteId), 'user-' + session.owner.userId)
 }
 
-export function mediaRootTablePath(session: RecoverySession): string {
+export function mediaRootTablePath(session: Pick<RecoverySession, 'owner' | 'userData'>): string {
   return path.join(registryDirectory(session), 'roots.json')
 }
 

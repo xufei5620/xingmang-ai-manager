@@ -6,6 +6,8 @@ import { assertRecoveryRoot, type RecoveryRoot } from '../recovery-media-root'
 /** 这一次登录的素材文件夹。画布的工程、图片清单和生成记录都放在里面，换文件夹时一起搬走。 */
 export interface CanvasFolder {
   readonly owner: RecoverySession['owner']
+  /** 作品存好以后要在这里记一笔，以后才认得出哪份素材文件夹是旧备份。 */
+  readonly userData: string
   /** 换了账号、退出以后就抛错。每次写之前、发出结果之前都问一次。 */
   assertCurrent(): void
   /** 改东西用：这一小段时间里文件夹不会被搬走，也没有别的改动插进来。里面不能再叫一次 `change`。 */
@@ -62,6 +64,7 @@ export function createCanvasFolders(capture: (userId: number) => RecoverySession
 
     return {
       owner: session.owner,
+      userData: session.userData,
       assertCurrent: () => session.assertCurrent(),
       change: (work) => run(work, true),
       read: (work) => run(work, false),

@@ -164,7 +164,7 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     const key: GenerationKey = { projectId, requestId: randomUUID() }
     const assetId = await folder.change(async (root) => {
       const stashed = await stashGenerationResult(root, key, bytes, folder.assertCurrent)
-      const session = { owner: folder.owner, assertCurrent: folder.assertCurrent }
+      const session = { owner: folder.owner, userData: folder.userData, assertCurrent: folder.assertCurrent }
       const published = await publishGenerationResult(session, root, key, stashed)
       try { discardGenerationStash(session, root, key, stashed) } catch { folder.assertCurrent() }
       return published.objectId

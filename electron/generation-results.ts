@@ -113,7 +113,7 @@ export async function findStashedResults(
 
 /** Caller holds the root lock. Safe to repeat after an interruption at any point. */
 export async function publishGenerationResult(
-  session: Pick<RecoverySession, 'owner' | 'assertCurrent'>, root: RecoveryRoot, key: GenerationKey, asset: GenerationAsset,
+  session: Pick<RecoverySession, 'owner' | 'userData' | 'assertCurrent'>, root: RecoveryRoot, key: GenerationKey, asset: GenerationAsset,
 ): Promise<GenerationAsset> {
   const { assertCurrent, owner } = session
   const extension = path.posix.extname(asset.relativePath).slice(1)
