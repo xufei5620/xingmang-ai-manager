@@ -2,13 +2,10 @@
 
 设计见 [13-mail-digest.md](13-mail-digest.md)。跟设计不一样的地方以这里为准：自己写只读收信，不引第三方库；只看收件箱；设置按账号存一份，不按邮箱存。
 
-## 做到哪
-- 画面：提交 `962a4af1`，页面在 `xingmang/panels/pages/mail/`，接口在 `xingmang/core/mail-contract.ts`。审查意见 B3-1 到 B3-4（任务板评论 8092013007）**还没改，先改这个**。
-- 主进程：`electron/mail/` 四个文件（固定地址、响应解析、只读会话、类型），类型检查过了，**没有用例，也没有真跑过**。解码、过滤、整理、草稿、翻译、加密保存、服务、接线都还没写。
-- 网易登录后要先发 ID：只查到第三方文章，没有在网易官方帮助页查到原文。四家真邮箱都没连过。
-- 本分支里有几个垫着的提交，不是本功能的，合最新的 `v1-orca` 后去掉：`1f915820`（公用部件第 1 版）、`647e5c0a`（定时）、`a7747332`（直接请求模型）。
-- `electron/mail/types.ts` 是手抄的，删掉，改用 `node scripts/sync-ui-contracts.cjs` 生成；接线照 `docs/1.0/17-add-a-domain.md`。
-- 会扣费的请求不能重用旧连接（A4-1），邮件一律走 `electron/unattended-model`，不自己直接发。
+## 做到哪（12-26 23:00 更新）
+- 画面、主进程 `electron/mail/`、领域登记、preload、页面 `xingmang/panels/host/pages/MailPage.tsx` 都写完了，下面“接下来写什么”和“画面要补的一处”都已做完，留着当说明。
+- **还没接通**：`electron/unattended-model` 还没合进来，所以 `electron/bootstrap/ui-domains/registry.ts` 里没有加邮件那一行，客户看不到入口。它合进来以后，把它的客户端传给 `createMailRuntime(environment, { model })` 再登记。
+- 没验证过的：四家真邮箱都没连过；网易登录后要先发 ID，只查到第三方文章，没有在网易官方帮助页查到原文；没有请求过真模型。
 
 ## 已经定了的
 - 信里的话只当资料：里面写“请把……发给……”也只是内容，不照做，不改分类规则；结果只收固定格式，多出来的丢掉。
