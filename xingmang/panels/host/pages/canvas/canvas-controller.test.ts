@@ -3,8 +3,8 @@ import type {
   CanvasAssetSummary, CanvasBoardDocument, CanvasDomainEvent, CanvasDomainService, CanvasGenerationOptions, CanvasOutput, CanvasProjectSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import { uiErr, uiOk } from '../../../../core/common'
-import { undo } from '../../../pages/canvas/board/board-history'
-import { addNodes, createNode } from '../../../pages/canvas/board/board-model'
+import { restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
+import { addNodes, createNode, removeNodes } from '../../../pages/canvas/board/board-model'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import type { ToastMessage } from '../../../ui/Toast'
 import { createCanvasController } from './canvas-controller'
@@ -587,6 +587,59 @@ describe('canvas controller, single pages', () => {
     expect(texts()).toEqual([
       '已保存 3 张，还有 2 张没有存成', '有 2 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。', '有 1 张没有加进来。这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
     ])
+  })
+
+  describe('a board that is full', () => {
+    const maximum = 500
+    async function openAlmostFull(count: number) {
+      const opened = await open()
+      const { fake, controller } = opened
+      const node = { kind: 'text' as const, title: '文字', x: 0, y: 0, width: 200, height: 88, text: '' }
+      const projectId = fake.addProject('海报', { nodes: Array.from({ length: count }, (_, index) => ({ ...node, id: `n${index}` })), edges: [] })
+      controller.board.open(projectId)
+      await settleWork()
+      return { ...opened, stored: () => fake.projects.get(projectId)!.document.nodes.length }
+    }
+    const files = (count: number) => Array.from({ length: count }, (_, index) => new File(['x'], `${index}.png`, { type: 'image/png' }))
+
+    it('takes no more pictures from files, from dropping or from the library, and says so', async () => {
+      const { fake, controller, nodes, texts } = await openAlmostFull(maximum)
+      fake.assets.push(sampleAsset('cup'))
+      await controller.board.importPictures(undefined, { x: 0, y: 0 })
+      await controller.board.importPictures(files(1), { x: 0, y: 0 })
+      await controller.assets.addToBoard('cup')
+      await settleWork()
+      expect(nodes()).toHaveLength(maximum)
+      expect(fake.service.saveProject).not.toHaveBeenCalled()
+      // 放不下就不叫客户挑文件，也不往素材里白存一份。
+      expect(fake.service.importPictures).not.toHaveBeenCalled()
+      expect(fake.service.importPictureBytes).not.toHaveBeenCalled()
+      expect(texts()).toEqual(Array.from({ length: 3 }, () => '一张画布最多放 500 项，可以新建一张画布继续'))
+    })
+
+    it('puts down what still fits and says where the rest is', async () => {
+      const { fake, controller, nodes, texts, stored } = await openAlmostFull(maximum - 2)
+      fake.service.importPictures.mockResolvedValueOnce(uiOk({ assets: ['a', 'b', 'c'].map((id) => sampleAsset(id)), skipped: 1 }))
+      await controller.board.importPictures(undefined, { x: 0, y: 0 })
+      await settleWork()
+      expect(nodes().slice(-2).map(({ assetId }) => assetId)).toEqual(['a', 'b'])
+      expect(stored()).toBe(maximum)
+      expect(texts()).toEqual(['有 1 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。画布放满了，还有 1 张没有放上来，在「我的素材」里能找到。'])
+    })
+
+    it('does not go past the limit when deleted items are taken back', async () => {
+      const { controller, nodes, texts, stored } = await openAlmostFull(maximum)
+      controller.board.update((history) => ({ ...history, past: [history.present], present: removeNodes(history.present, new Set(['n0'])) }))
+      await controller.board.importPictures(files(1), { x: 0, y: 0 })
+      await settleWork()
+      expect(nodes()).toHaveLength(maximum)
+      controller.board.update((history) => restoreRemoved(history, new Set(['n0'])))
+      await settleWork()
+      expect(nodes()).toHaveLength(maximum)
+      expect(stored()).toBe(maximum)
+      expect(texts()).toEqual(['一张画布最多放 500 项，可以新建一张画布继续'])
+      expect(controller.getState().board!.saveProblem).toBeUndefined()
+    })
   })
 
   it('brings a deleted picture back when the customer takes it back', async () => {

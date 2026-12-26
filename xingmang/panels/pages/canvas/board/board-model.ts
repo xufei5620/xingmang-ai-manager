@@ -67,6 +67,7 @@ export const maximumScale = 2.5
 /** 画板的坐标按放到 80% 时屏幕上的像素记，所以显示的百分比要乘它。 */
 export const unitZoom = .8
 export const maximumNodes = 500
+export const boardFullText = `一张画布最多放 ${maximumNodes} 项，可以新建一张画布继续`
 /** 主程序存盘时也按这几个数核对，超了整份不收，所以在这里先拦住。 */
 export const maximumEdges = 2_000
 export const maximumNodeText = 20_000
@@ -341,12 +342,28 @@ function pictureHeight(ratio: string | undefined): number {
   return width && height ? Math.round(pictureWidth * height / width) : 180
 }
 
-/** 点了“生成”、添加规划、从素材拿过来，都用它摆，不压在已有的内容上。 */
-export function placePictures(document: BoardDocument, { pictures, targetId, fromIds = [], center }: PicturePlacement, createId: () => string): BoardDocument {
+function isEmptyPicture(node: BoardNode | undefined): boolean {
+  return node?.kind === 'image' && node.assetId === undefined && node.previewUrl === undefined
+}
+
+/** 没查清的那一格可能已经扣过费，还等着客户点「查询结果」。盖掉就再也查不到了，新的放旁边。 */
+function canFill(node: BoardNode | undefined): boolean {
+  return isEmptyPicture(node) && node?.state !== 'running' && node?.state !== 'unconfirmed'
+}
+
+/** 前面几张放得下。放进选中的空格子的那一张不多占地方。 */
+export function countFitting({ nodes }: BoardDocument, { pictures, targetId }: Pick<PicturePlacement, 'pictures' | 'targetId'>): number {
+  const room = maximumNodes - nodes.length + (canFill(nodes.find(({ id }) => id === targetId)) ? 1 : 0)
+  return Math.max(0, Math.min(pictures.length, room))
+}
+
+/** 点了“生成”、添加规划、从素材拿过来，都用它摆，不压在已有的内容上。放不下的不放，多出一格整张画布就存不进去了。 */
+export function placePictures(document: BoardDocument, placement: PicturePlacement, createId: () => string): BoardDocument {
+  const { targetId, fromIds = [], center } = placement
+  const pictures = placement.pictures.slice(0, countFitting(document, placement))
   const target = document.nodes.find(({ id }) => id === targetId)
-  const empty = target?.kind === 'image' && target.assetId === undefined && target.previewUrl === undefined
-  // 没查清的那一格可能已经扣过费，还等着客户点「查询结果」。盖掉就再也查不到了，新的放旁边。
-  const blank = empty && target.state !== 'running' && target.state !== 'unconfirmed'
+  const empty = isEmptyPicture(target)
+  const blank = canFill(target)
   const [first, ...others] = pictures
   if (!first) return document
   let { nodes } = document
@@ -356,7 +373,7 @@ export function placePictures(document: BoardDocument, { pictures, targetId, fro
   }
   const added = blank ? others : pictures
   // 空格子里没有图可以参考，新的几格跟它连着同样的来源。
-  const sources = empty ? document.edges.filter(({ to }) => to === target.id).map(({ from }) => from) : target ? [target.id, ...fromIds] : fromIds
+  const sources = empty ? document.edges.filter(({ to }) => to === targetId).map(({ from }) => from) : target ? [target.id, ...fromIds] : fromIds
   const columns = Math.ceil(Math.sqrt(added.length))
   const height = Math.max(0, ...added.map(({ ratio }) => pictureHeight(ratio))) + titleHeight
   const width = columns * (pictureWidth + pictureGap) - pictureGap

@@ -11,7 +11,7 @@ import { PromptBar } from '../GenerationControls'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask } from '../types'
 import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  addNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
+  addNodes, boardFullText, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
   pasteNodes, pickNodes, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
@@ -216,7 +216,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   }
   function hasRoom(count: number): boolean {
     if (nodes.length + count <= maximumNodes) return true
-    onNotify({ text: `一张画布最多放 ${maximumNodes} 项，可以新建一张画布继续` })
+    onNotify({ text: boardFullText })
     return false
   }
 

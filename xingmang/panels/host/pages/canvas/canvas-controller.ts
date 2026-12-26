@@ -3,7 +3,7 @@ import type {
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
-import type { Point } from '../../../pages/canvas/board/board-model'
+import { boardFullText, maximumNodes, type Point } from '../../../pages/canvas/board/board-model'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
@@ -94,9 +94,20 @@ function describeSkipped(count: number, reason: string): string {
   return `有 ${count} 张没有加进来。${reason}`
 }
 
+function describeLeft(count: number): string | undefined {
+  return count > 0 ? `画布放满了，还有 ${count} 张没有放上来，在「我的素材」里能找到。` : undefined
+}
+
+function isFull(board: BoardSession): boolean {
+  return board.read().history.present.nodes.length >= maximumNodes
+}
+
 function only(assetId: string | undefined): string[] {
   return assetId === undefined ? [] : [assetId]
 }
+
+/** 收下挑好的图片。有几张没用上时，交回一句话告诉客户。 */
+type AcceptPictures = (assets: readonly CanvasAssetSummary[]) => string | undefined | void
 
 export type CanvasController = ReturnType<typeof createCanvasController>
 
@@ -292,6 +303,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         if (projectId && !sessions.has(projectId)) remember(projectId, created)
         set({ ...(session === created ? { board: created.read() } : {}), projects: withCover(state.projects, created.read()) })
       },
+      full: () => notify({ text: boardFullText }),
       pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),
     }, opened)
     if (opened) remember(opened.projectId, created)
@@ -351,10 +363,13 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const recent = state.projects.find(({ problem }) => problem === undefined)
       if (!recent || !await openBoard(recent.projectId)) newBoard()
     }
-    session?.place({
+    if (!session) return
+    if (isFull(session)) return notify({ text: boardFullText })
+    const left = session.place({
       pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId })), center: besideContent(session.read().history.present, assetIds.length),
     })
-    if (session) openSession(session)
+    openSession(session)
+    tell(describeLeft(left))
   }
 
   function titleOf(assetId: string): string | undefined {
@@ -366,14 +381,20 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     openSession(createSession())
   }
 
-  async function importTo(accept: (assets: readonly CanvasAssetSummary[]) => void, multiple: boolean): Promise<void> {
+  /** 提示一次只看得见一条，几件事要说就合成一条。 */
+  function tell(...texts: readonly (string | undefined | void)[]): void {
+    const text = texts.filter(Boolean).join('')
+    if (text) notify({ text })
+  }
+
+  async function importTo(accept: AcceptPictures, multiple: boolean): Promise<void> {
     await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped }) => {
-      accept(added)
-      if (skipped > 0) notify({ text: describeSkipped(skipped, '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。') })
+      const left = accept(added)
+      tell(skipped > 0 ? describeSkipped(skipped, '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。') : undefined, left)
     })
   }
 
-  async function importFiles(files: readonly File[], accept: (assets: readonly CanvasAssetSummary[]) => void): Promise<void> {
+  async function importFiles(files: readonly File[], accept: AcceptPictures): Promise<void> {
     const usable = files.filter(({ size }) => size > 0 && size <= maximumPictureBytes)
     const added: CanvasAssetSummary[] = []
     let refused = usable.length < files.length ? '图片太大了，请换一张 64 MB 以内的。' : undefined
@@ -383,8 +404,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (result.ok) added.push(result.data)
       else refused = result.error.customerMessage
     }
-    if (added.length > 0) accept(added)
-    if (refused) notify({ text: added.length > 0 ? describeSkipped(files.length - added.length, refused) : refused })
+    if (added.length === 0) return tell(refused)
+    const left = accept(added)
+    tell(refused && describeSkipped(files.length - added.length, refused), left)
   }
 
   async function download(assetIds: readonly string[]): Promise<void> {
@@ -466,7 +488,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
           if (!projectId) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '画布没有存上，先不生成。请看看硬盘空间，再试一次。', retryable: true } }
           return latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
         },
-        (turn) => current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio),
+        (turn) => tell(describeLeft(current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio))),
       )
     },
     async retryNode(nodeId: string) {
@@ -488,7 +510,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     async importPictures(files: readonly File[] | undefined, center: Point) {
       const current = session
       if (!current) return
-      const accept = (assets: readonly CanvasAssetSummary[]) => current.place({ pictures: assets.map(({ assetId, title, width, height }) => ({ id: crypto.randomUUID(), title, assetId, ratio: `${width}:${height}` })), center })
+      // 先看还有没有地方，不叫客户白挑一遍文件。
+      if (isFull(current)) return notify({ text: boardFullText })
+      const accept: AcceptPictures = (assets) => describeLeft(current.place({ pictures: assets.map(({ assetId, title, width, height }) => ({ id: crypto.randomUUID(), title, assetId, ratio: `${width}:${height}` })), center }))
       if (!files) return importTo(accept, true)
       const images = files.filter(({ type }) => type.startsWith('image/'))
       if (images.length < files.length) notify({ text: '画布里现在只能放图片。' })
@@ -529,8 +553,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     setPrompt: (prompt: string) => set({ prompt }),
     addReference: () => importTo((added) => {
       const references = [...state.references, ...added]
-      if (references.length > maximumReferences) notify({ text: `参考图最多放 ${maximumReferences} 张。` })
       set({ references: references.slice(0, maximumReferences) })
+      return references.length > maximumReferences ? `参考图最多放 ${maximumReferences} 张。` : undefined
     }, true),
     removeReference: (assetId: string) => set({ references: state.references.filter((asset) => asset.assetId !== assetId) }),
     async submit() {

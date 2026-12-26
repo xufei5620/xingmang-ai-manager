@@ -1,7 +1,7 @@
 import type { CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
 import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
-import { emptyBoard, placePictures, savedDocument, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
+import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
 import { ask, findOperationNode, findOutput, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
@@ -20,6 +20,8 @@ export interface BoardSessionOptions {
   /** 同一个人续期以后接口会换一份，每次都拿最新的。 */
   api(): CanvasApi
   changed(): void
+  /** 再放就超过一张画布能存的数了，这一下没有算数。 */
+  full(): void
   pictureSize(assetId: string): Promise<{ readonly width: number; readonly height: number } | null>
 }
 
@@ -34,9 +36,10 @@ export interface BoardSession {
   save(): Promise<string | null>
   /** 有没存的才存。空的新画布不会因为它建出文件来。 */
   flush(): Promise<void>
-  place(placement: Omit<PicturePlacement, 'pictures'> & { readonly pictures: readonly NewPicture[] }): void
-  /** 登记好的一轮放上画布：每张图一格。 */
-  placeTurn(turn: CanvasTurn, placement: Omit<PicturePlacement, 'pictures'>, ratio: string | undefined): void
+  /** 交回有几张放不下。 */
+  place(placement: Omit<PicturePlacement, 'pictures'> & { readonly pictures: readonly NewPicture[] }): number
+  /** 登记好的一轮放上画布：每张图一格。交回有几张放不下。 */
+  placeTurn(turn: CanvasTurn, placement: Omit<PicturePlacement, 'pictures'>, ratio: string | undefined): number
   retryNode(nodeId: string, turn: CanvasTurn): void
   applyTurn(turn: CanvasTurn): void
   /** 手上的几轮。 */
@@ -116,6 +119,8 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   function update(change: (history: BoardHistory) => BoardHistory, stored = true): void {
     const history = change(snapshot.history)
     if (history === snapshot.history) return
+    // 撤销、把删掉的拿回来也会变多。超过一格，主进程就整份不收，后面改的全都存不上。
+    if (history.present.nodes.length > Math.max(maximumNodes, snapshot.history.present.nodes.length)) return options.full()
     const edited = history.present !== snapshot.history.present
     set({ history })
     if (edited && stored) schedule()
@@ -169,14 +174,18 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       else await queue
     },
     place(placement) {
+      const left = placement.pictures.length - countFitting(snapshot.history.present, placement)
       update((history) => record(history, placePictures(history.present, placement, () => crypto.randomUUID())))
+      return left
     },
     placeTurn(turn, placement, ratio) {
       const pictures = turn.outputs.map(({ outputId }): NewPicture => ({ id: crypto.randomUUID(), state: 'running', operationId: outputId, ratio }))
+      const left = pictures.length - countFitting(snapshot.history.present, { ...placement, pictures })
       update((history) => addGenerated(history, { ...placement, pictures }, () => crypto.randomUUID()))
       // 图可能比登记的回话先到：格子放好以后，把已经收到的那一份再对一遍。
       applyTurn(turns.find(({ turnId }) => turnId === turn.turnId) ?? turn)
       void save()
+      return left
     },
     retryNode(nodeId, turn) {
       const [output] = turn.outputs

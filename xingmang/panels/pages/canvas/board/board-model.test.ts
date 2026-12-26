@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   addNodes, boundsOf, canConnect, connect, createNode, fitView, groupNodes, layoutEdges, linkedTexts, moveNodes, nearestNode, nodeRect, nodesInRect, overlaps, pasteNodes, pickNodes, placePictures, rectBetween,
-  limitText, maximumEdges, maximumNodeText, referencesOf, regroup, removeNodes, resizeNode, restoreNodes, savedDocument, textHeight, titleHeight, toBoard, zoomAt, zoomLabel, type BoardDocument, type BoardNode,
+  limitText, maximumEdges, maximumNodes, maximumNodeText, referencesOf, regroup, removeNodes, resizeNode, restoreNodes, savedDocument, textHeight, titleHeight, toBoard, zoomAt, zoomLabel, type BoardDocument, type BoardNode,
 } from './board-model'
 
 function node(id: string, x: number, y: number, change: Partial<BoardNode> = {}): BoardNode {
@@ -205,6 +205,16 @@ describe('placing generated pictures', () => {
     expect(referencesOf(restoreNodes(extra, board, new Set(['product'])), 'made').map(({ id }) => id)).toEqual(['product', 'style', 'later'])
   })
 
+  it('puts down only as many pictures as the board can still store', () => {
+    const nodes = Array.from({ length: maximumNodes - 1 }, (_, index) => node(`n${index}`, 0, index * 100))
+    const pictures = [{ id: '1' }, { id: '2' }, { id: '3' }]
+    expect(placePictures({ nodes, edges: [] }, { pictures, center: { x: 900, y: 0 } }, counter()).nodes.slice(maximumNodes - 1).map(({ id }) => id)).toEqual(['1'])
+    const full = [...nodes, node('blank', 900, 0)]
+    // 满了以后，选中的空格子照样能用，它不多占地方。
+    const filled = placePictures({ nodes: full, edges: [] }, { pictures: [{ id: '1', assetId: 'made' }, { id: '2' }], targetId: 'blank', center: { x: 0, y: 0 } }, counter())
+    expect(filled.nodes).toHaveLength(maximumNodes)
+    expect(filled.nodes.at(-1)).toMatchObject({ id: 'blank', assetId: 'made' })
+  })
 })
 
 describe('saving a board', () => {
