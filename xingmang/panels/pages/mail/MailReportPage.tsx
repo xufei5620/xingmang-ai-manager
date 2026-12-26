@@ -9,7 +9,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
 import {
-  avatarColor, avatarLetter, countUnanalyzed, describeDay, describeDeadline, formatReceivedAt, groupMails, localDate, mailProviderNames, reportHeadline, reportTitle,
+  avatarColor, avatarLetter, countUnanalyzed, describeDay, describeDeadline, formatReceivedAt, groupMails, hasAnalyzedMail, localDate, mailProviderNames, reportHeadline, reportTitle,
 } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { MailReader } from './MailReader'
@@ -130,11 +130,12 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
   const day = describeDay(report.date)
   const running = report.status === 'running'
   const stopped = report.status !== 'ready' && !running
+  const hidden = running || (stopped && !hasAnalyzedMail(report))
   const { reply, due, other } = groupMails(report.items)
   const nothingLeft = reply.length + due.length === 0 && !other.some(({ done, needsLook, suspicious }) => !done && (needsLook || suspicious))
   const page = useRef<HTMLDivElement>(null)
   const failed = state.mailboxes.filter(({ mailboxId }) => report.failedMailboxIds.includes(mailboxId))
-  const mail = running || stopped ? undefined : report.items.find((item) => item.mailId === mailId)
+  const mail = hidden ? undefined : report.items.find((item) => item.mailId === mailId)
   const open = (id: string | null) => onView({ screen: 'report', reportId: report.reportId, mailId: id })
   function markImportant(chosen: MailItem) {
     const mailRef = { reportId: report.reportId, mailId: chosen.mailId }
@@ -177,18 +178,18 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
               ))}
               <StoppedNotice key={report.status} data={data} report={report} actions={actions} />
               {running && <div className="mail-skeleton" aria-hidden="true"><i /><i /><i /><i /><i /></div>}
-              {!running && !stopped && (
+              {!hidden && (
                 <>
                   {reply.length > 0 && <><h2>待回复</h2>{list(reply)}</>}
                   {due.length > 0 && <><h2>即将到期</h2>{list(due)}</>}
-                  {nothingLeft && failed.length === 0 && <div className="mail-quiet"><img src={emptyBird} height={170} alt="" /></div>}
+                  {nothingLeft && !stopped && failed.length === 0 && <div className="mail-quiet"><img src={emptyBird} height={170} alt="" /></div>}
                 </>
               )}
             </div>
           </ScrollArea>
         </div>
         <div className="mail-side">
-          {running || stopped ? <div className="mail-card mail-panel mail-waiting"><Icon name="mail-open" size={30} /><span>{running ? '正在分析邮件' : report.status === 'mailbox-failed' ? '重新连接后可查看邮件' : '分析完成后可查看原文'}</span></div>
+          {hidden ? <div className="mail-card mail-panel mail-waiting"><Icon name="mail-open" size={30} /><span>{running ? '正在分析邮件' : report.status === 'mailbox-failed' ? '重新连接后可查看邮件' : '分析完成后可查看原文'}</span></div>
             : mail ? <MailReader key={mail.mailId} mail={mail} reportId={report.reportId} body={body?.mailId === mail.mailId ? body : null} bodyFailure={bodyFailure} now={now} actions={actions} replyWork={replyWork} notify={notify} onClose={closeMail} />
               : <OtherMails report={report} others={other} onOpen={open} onImportant={markImportant} onFilters={() => onView({ screen: 'settings' })} />}
         </div>

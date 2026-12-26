@@ -132,12 +132,20 @@ export function countUnanalyzed({ verification, bank, medical, payroll, custom }
   return verification + bank + medical + payroll + custom
 }
 
+/** 有没有已经分析好的：白天更新了几次，后面那次没做成，前面做好的照样看得到。 */
+export function hasAnalyzedMail({ items }: MailReport): boolean {
+  return items.some(({ summary }) => summary !== null)
+}
+
 export function reportHeadline(report: MailReport): string {
   if (report.status === 'running') {
     return report.phase === 'filtering' ? '正在过滤隐私邮件' : report.phase === 'analyzing' ? '正在分析邮件' : '正在收取邮件'
   }
   if (report.status === 'mailbox-failed') return '未能收取邮件'
-  if (report.status !== 'ready') return `已收取 ${report.receivedCount} 封，尚未分析`
+  if (report.status !== 'ready') {
+    if (!hasAnalyzedMail(report)) return `已收取 ${report.receivedCount} 封，尚未分析`
+    return `${report.receivedCount} 封新邮件，${report.items.filter(({ summary }) => summary === null).length} 封尚无分析结果`
+  }
   if (report.receivedCount === 0) return '没有新邮件'
   const { reply, due } = groupMails(report.items)
   const open = report.items.filter(({ done }) => !done)

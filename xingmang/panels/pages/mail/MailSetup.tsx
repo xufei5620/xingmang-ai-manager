@@ -82,6 +82,7 @@ function CredentialStep({ view, actions, onView, notify }: Omit<MailSetupProps, 
   const [credential, setCredential] = useState('')
   const [error, setError] = useState<string>()
   const [connecting, setConnecting] = useState(false)
+  const credentialInput = useRef<HTMLInputElement>(null)
   const addressInput = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
   useEffect(() => {
@@ -111,6 +112,16 @@ function CredentialStep({ view, actions, onView, notify }: Omit<MailSetupProps, 
     else onView({ ...view, step: 'privacy' })
   }
 
+  async function paste() {
+    const text = await actions.readClipboard()
+    if (!alive.current) return
+    // 没读到也把光标放进去，客户按一下快捷键就能粘。
+    credentialInput.current?.focus()
+    if (!text) return
+    setCredential(text.trim().slice(0, 64))
+    setError(undefined)
+  }
+
   return (
     <div className="mail-credential">
       <section>
@@ -137,8 +148,8 @@ function CredentialStep({ view, actions, onView, notify }: Omit<MailSetupProps, 
           <label>邮箱地址<input ref={addressInput} type="email" autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} onChange={(event) => setAddress(event.target.value)} /></label>
           <label>{guide.credentialName}
             <span className={error ? 'invalid' : undefined}>
-              <input type="password" autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={Boolean(error)} aria-describedby="mail-connect-note" onChange={(event) => setCredential(event.target.value)} />
-              <button type="button" onClick={() => void actions.readClipboard().then((text) => { if (alive.current && text) { setCredential(text.trim().slice(0, 64)); setError(undefined) } })}>粘贴</button>
+              <input ref={credentialInput} type="password" autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={Boolean(error)} aria-describedby="mail-connect-note" onChange={(event) => setCredential(event.target.value)} />
+              <button type="button" onClick={() => void paste()}>粘贴</button>
             </span>
           </label>
           <div id="mail-connect-note" role={error ? 'alert' : undefined} className={error ? 'mail-connect-error' : 'mail-connect-note'}>{error ?? <><Icon name="lock" size={14} />加密保存在本机，断开连接时删除</>}</div>

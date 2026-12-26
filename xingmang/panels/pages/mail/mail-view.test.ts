@@ -83,6 +83,7 @@ describe('reportHeadline', () => {
 
   it('never claims a stopped report was analysed', () => {
     expect(reportHeadline(stoppedReport)).toBe('已收取 23 封，尚未分析')
+    expect(reportHeadline({ ...stoppedReport, items: todayReport.items.map((mail, index) => ({ ...mail, summary: index < 2 ? null : mail.subject })) })).toBe('23 封新邮件，2 封尚无分析结果')
     expect(reportHeadline({ ...stoppedReport, status: 'mailbox-failed' })).toBe('未能收取邮件')
   })
 })

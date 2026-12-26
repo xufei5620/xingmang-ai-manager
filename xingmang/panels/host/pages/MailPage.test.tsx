@@ -1,0 +1,202 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import type { MailAppState, MailEvent, MailReport } from '../../../core/mail-contract'
+import { mailBodies, mailState, miaTranslation, todayReport } from '../../fixtures/mail'
+import type { ToastMessage } from '../../ui/Toast'
+import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
+import { HostApp } from '../HostApp'
+import { createInitialHostState } from '../host-state'
+import { createMailController, createMailPageMemory, type MailApi } from './mail-controller'
+import { describeDisclosure, mailPage } from './MailPage'
+
+function ok<T>(data: T) {
+  return { ok: true as const, data }
+}
+
+function fail(code: string, customerMessage: string) {
+  return { ok: false as const, error: { code, customerMessage, retryable: false } }
+}
+
+const reportId = mailState.reports[0]!.reportId
+const report: MailReport = { ...todayReport, reportId }
+const ref = { reportId, mailId: 'chen' }
+
+type Handler = (input: { reportId: string; mailId: string; expectedRevision: number; dailyTime?: string; filtered?: object }) => Promise<unknown>
+
+function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } = {}, state: MailAppState = mailState) {
+  let listener: ((event: MailEvent) => void) | null = null
+  const handlers = {
+    getState: async () => ok(state), getReport: async ({ reportId: id }) => ok({ ...report, reportId: id }), readMail: async ({ mailId }) => ok(mailBodies[mailId]!),
+    updateSettings: async ({ expectedRevision, dailyTime, filtered }) => ok({ ...mailState.settings, revision: expectedRevision + 1, ...(dailyTime ? { dailyTime } : {}), filtered: { ...mailState.settings.filtered, ...filtered } }),
+    setSenderBlocked: async () => ok(mailState.frequentSenders), runNow: async () => ok({ ...report, reportId: 'fresh', status: 'running', items: [] }), acceptAndStart: async () => ok(report), rerun: async () => ok(report),
+    changeMail: async () => ok(report), connectMailbox: async () => ok(mailState.mailboxes[0]), disconnectMailbox: async () => ok({ ...mailState, reports: [] }),
+    draftReply: async () => fail('RESULT_UNKNOWN', '未收到结果'), translateMail: async () => ok(miaTranslation), openWebmail: async () => ok(null),
+    ...change,
+  } satisfies Partial<Record<keyof MailApi, Handler>>
+  const calls: { readonly name: string; readonly input: unknown }[] = []
+  const api = Object.fromEntries(Object.entries(handlers).map(([name, handler]) => [name, (input: Parameters<Handler>[0]) => {
+    calls.push({ name, input })
+    return (handler as Handler)(input)
+  }]))
+  function subscribe(next: (event: MailEvent) => void) {
+    listener = next
+    return () => { listener = null }
+  }
+  const toasts: ToastMessage[] = []
+  const memory = createMailPageMemory()
+  const shownReminders = new Set<string>()
+  const readClipboard = vi.fn(async () => 'abcdefghijklmnop')
+  const openRecharge = vi.fn()
+  const controller = createMailController({ api: { ...api, subscribe } as unknown as MailApi, memory, shownReminders, pasteKeys: 'Ctrl+V', readClipboard, writeClipboard: async () => undefined, notify: (message) => { toasts.push(message) }, openRecharge })
+  const stop = controller.start()
+  return {
+    controller, memory, toasts, readClipboard, stop,
+    inputsOf: (name: keyof MailApi) => calls.filter((call) => call.name === name).map(({ input }) => input),
+    get listening() { return listener !== null },
+    hear(event: MailEvent) { listener?.(event) },
+    async settle() { for (let round = 0; round < 40; round += 1) await Promise.resolve() },
+  }
+}
+
+describe('mail controller', () => {
+  it('reads the state, then the newest report, then the opened mail', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot()).toMatchObject({ state: { enabled: true }, report: { reportId }, body: null })
+    fixture.controller.show({ screen: 'report', ...ref })
+    await fixture.settle()
+    expect(fixture.inputsOf('readMail')).toEqual([ref])
+    expect(fixture.controller.getSnapshot().body?.mailId).toBe('chen')
+    fixture.stop()
+    expect(fixture.listening).toBe(false)
+  })
+
+  it('lets nothing slow cover what it heard meanwhile', async () => {
+    let answer = (_value: unknown) => { /* 等下面换掉。 */ }
+    const fixture = createFixture({ getState: vi.fn(() => new Promise((resolve) => { answer = resolve })) })
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...mailState, runningReportId: reportId } })
+    answer(ok({ ...mailState, runningReportId: null }))
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().state?.runningReportId).toBe(reportId)
+    fixture.hear({ type: 'report', sessionRevision: 1, report: { ...report, receivedCount: 99 } })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().report?.receivedCount).toBe(99)
+  })
+
+  it('says so when reading failed and reads again when asked', async () => {
+    const fixture = createFixture({ getReport: vi.fn().mockResolvedValueOnce(fail('SERVER_ERROR', '未能读取')).mockResolvedValue(ok(report)), readMail: vi.fn().mockRejectedValueOnce(new Error('C:\\Users')).mockResolvedValue(ok(mailBodies.chen)) })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot()).toMatchObject({ report: null, reportFailure: '未能读取' })
+    fixture.controller.actions.reloadReport()
+    fixture.controller.show({ screen: 'report', ...ref })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot()).toMatchObject({ report: { reportId }, body: null, bodyFailure: '未能读取这封邮件，请重试' })
+    fixture.controller.actions.reloadMail()
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().body?.mailId).toBe('chen')
+  })
+
+  it('follows the newest report when the one on screen was replaced', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', ...ref })
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...mailState, reports: [{ ...mailState.reports[0]!, reportId: 'fresh' }, ...mailState.reports.slice(1)] } })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot()).toMatchObject({ view: { reportId: null, mailId: 'chen' }, report: { reportId: 'fresh' } })
+    fixture.controller.actions.setDone(ref, false)
+    await fixture.settle()
+    expect(fixture.inputsOf('changeMail')).toEqual([{ reportId: 'fresh', mailId: 'chen', change: { kind: 'done', done: false } }])
+  })
+
+  it('saves settings one after another, each with the newest revision', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    const { revision } = mailState.settings
+    void fixture.controller.actions.setDailyTime('08:30')
+    void fixture.controller.actions.setDailyTime('09:00')
+    fixture.controller.actions.setFiltered('bank', false)
+    fixture.controller.actions.setFiltered('bank', true)
+    await fixture.settle()
+    expect(fixture.inputsOf('updateSettings')).toEqual([
+      { expectedRevision: revision, dailyTime: '08:30' }, { expectedRevision: revision + 1, dailyTime: '09:00' },
+      { expectedRevision: revision + 2, filtered: { bank: false }, allowConfirmed: ['bank'] }, { expectedRevision: revision + 3, filtered: { bank: true } },
+    ])
+  })
+
+  it('reads again and retries once when the settings changed elsewhere', async () => {
+    const fixture = createFixture({ updateSettings: vi.fn().mockResolvedValueOnce(fail('SETTINGS_CHANGED', '设置刚刚有变化')).mockResolvedValue(ok(mailState.settings)) })
+    await fixture.settle()
+    await fixture.controller.actions.setDailyTime('08:30')
+    expect(fixture.inputsOf('updateSettings')).toHaveLength(2)
+    expect(fixture.toasts).toEqual([])
+  })
+
+  it('sends no mail when a filter switched on just before could not be saved', async () => {
+    const fixture = createFixture({ updateSettings: vi.fn(async () => fail('SERVER_ERROR', '保存失败')) })
+    await fixture.settle()
+    fixture.controller.actions.setFiltered('bank', true)
+    fixture.controller.actions.runNow()
+    const accepted = fixture.controller.actions.acceptAndStart()
+    await fixture.settle()
+    expect(fixture.inputsOf('runNow')).toEqual([])
+    expect((await accepted).error).toContain('未发送')
+    fixture.controller.actions.runNow()
+    await fixture.settle()
+    expect(fixture.inputsOf('runNow')).toHaveLength(1)
+  })
+
+  it('asks for another model only with the confirmation the page collected', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    fixture.controller.actions.rerun(reportId, report.aiFamily!)
+    fixture.controller.actions.rerun(reportId, 'grok')
+    await fixture.settle()
+    expect(fixture.inputsOf('rerun')).toEqual([expect.not.objectContaining({ switchConfirmed: true }), expect.objectContaining({ aiFamily: 'grok', switchConfirmed: true })])
+  })
+
+  it('hands results of drafts and translations back to the page', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', reportId: null, mailId: 'mia' })
+    await fixture.settle()
+    expect(await fixture.controller.actions.draftReply({ reportId, mailId: 'mia' }, { instruction: '好的' })).toEqual({ error: '未收到结果' })
+    await fixture.controller.actions.translate({ reportId, mailId: 'mia' })
+    expect(fixture.controller.getSnapshot().body?.translation).toEqual(miaTranslation)
+  })
+
+  it('points to the keyboard when the clipboard cannot be read', async () => {
+    const fixture = createFixture()
+    expect(await fixture.controller.actions.readClipboard()).toBe('abcdefghijklmnop')
+    fixture.readClipboard.mockRejectedValueOnce(new Error('denied'))
+    expect(await fixture.controller.actions.readClipboard()).toBe('')
+    expect(fixture.toasts).toEqual([{ text: '请按 Ctrl+V 粘贴' }])
+  })
+
+  it('tells about a reminder once, also one that came while the page was closed', async () => {
+    const reminder = { reminderId: 'chen', summary: '报价', dueDate: '2027-01-02', mail: ref }
+    const fixture = createFixture({}, { ...mailState, reminders: [reminder] })
+    await fixture.settle()
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: { ...reminder, reminderId: 'old', mail: null } })
+    expect(fixture.toasts.map(({ text }) => text)).toEqual(['报价，1 月 2 日到期', '报价，1 月 2 日到期。原汇报已清理，请到邮箱中查看'])
+    fixture.toasts[0]!.onAction?.()
+    expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'report', ...ref })
+  })
+})
+
+describe('mail page', () => {
+  const bridge = { domains: { list: async () => ok(['mail']), forSession: () => ({ mail: { getState: async () => ok(mailState), subscribe: () => () => undefined } }) as unknown as UiDomainApis } } as unknown as XingmangUiBridgeApi
+  const signedIn = { ...createInitialHostState(), authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
+  const draw = (readyDomains: readonly string[]) => renderToStaticMarkup(<HostApp bridge={bridge} pages={[mailPage]} initialState={signedIn} initialReadyDomains={readyDomains} initialPageId="mail" />)
+
+  it('has an entry only while the main process serves mail', () => {
+    expect(draw(['mail'])).toContain('正在读取')
+    expect(draw(['mail'])).toContain('每日邮件')
+    expect(draw([])).not.toContain('每日邮件')
+  })
+
+  it('says before agreeing where the mail goes and what is not promised', () => {
+    const text = describeDisclosure('Claude')
+    expect(text).toBe('未过滤的邮件，标题和正文将经星芒服务器发送给 Claude 分析。发件人和收件时间不会发送。生成回信草稿或翻译时，会再发送一次该邮件。自动过滤无法保证识别全部隐私邮件。可以随时关闭并删除本机的汇报。')
+  })
+})

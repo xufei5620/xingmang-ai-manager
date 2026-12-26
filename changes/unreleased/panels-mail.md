@@ -1,4 +1,5 @@
 ## 开发
 
-- 1.0 新界面：每日邮件汇报的 9 张画面（连接邮箱、隐私过滤、汇报、看原文和回复草稿、设置），
-  页面在 `xingmang/panels/pages/mail/`，接口形状在 `xingmang/core/mail-contract.ts`。还没接主程序。
+- 1.0 每日邮件汇报（M1-13）：画面在 `xingmang/panels/pages/mail/`，接主程序的页面在 `xingmang/panels/host/pages/MailPage.tsx`，
+  主进程在 `electron/mail/`（只读收信、解码、本机过滤、整理、回信草稿、翻译、提醒、加密保存），远程开关 `mail-digest`。
+  通道、preload 和页面都登记好了；直接请求模型的公用那块还没合进来，所以主进程还没登记这个服务，客户现在看不到入口。

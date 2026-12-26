@@ -131,7 +131,19 @@ describe('MailApp', () => {
   })
 
   it('shows no mail of a report that was not analysed', () => {
-    expect(drawStopped({ items: todayReport.items })).not.toContain('订购 40 只茶杯')
+    const html = drawStopped({ items: todayReport.items.map((mail) => ({ ...mail, summary: null, bucket: 'other' })) })
+    expect(html).toContain('已收取 23 封，尚未分析')
+    expect(html).toContain('分析完成后可查看原文')
+    expect(html).not.toContain('订购 40 只茶杯')
+  })
+
+  it('keeps showing what was analysed earlier the same day when a later run stops', () => {
+    const items = todayReport.items.map((mail) => mail.mailId === 'lin' ? { ...mail, summary: null, bucket: 'other' as const } : { ...mail, summary: mail.summary ?? mail.subject })
+    const html = drawStopped({ status: 'insufficient-balance', rerun: { kind: 'same-model', mayHaveCharged: false }, items })
+    expect(html).toContain('23 封新邮件，1 封尚无分析结果')
+    expect(html).toContain('去充值')
+    expect(html).toContain('订购 40 只茶杯')
+    expect(html).toContain('待回复')
   })
 
   it('says so when nothing can be stored safely', () => {
