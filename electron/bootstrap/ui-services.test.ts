@@ -425,6 +425,21 @@ describe('ui-services bootstrap host', () => {
     expect(calls.slice(-2)).toEqual(['quiesce', 'dispose'])
   })
 
+  it('restarts the app on request and says so when the customer keeps the current run', async () => {
+    const dir = await makeTempUserDataDir()
+    const relaunchApp = vi.fn(async () => true)
+    const { host } = createHostHarness(dir, '1.0', true, { relaunchApp })
+    expect(await host.windowService!.restartApp()).toEqual({ ok: true, data: { restarting: true } })
+    relaunchApp.mockResolvedValueOnce(false)
+    expect(await host.windowService!.restartApp()).toEqual({ ok: true, data: { restarting: false } })
+    relaunchApp.mockRejectedValueOnce(new Error('/Users/someone secret detail'))
+    const failed = await host.windowService!.restartApp()
+    expect(failed).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(JSON.stringify(failed)).not.toContain('secret')
+    host.dispose()
+    expect(await host.windowService!.restartApp()).toMatchObject({ ok: false })
+  })
+
   it('saves the theme choice, reports it back, and never hands a link failure to the page', async () => {
     const dir = await makeTempUserDataDir()
     let choice: 'light' | 'dark' | 'auto' = 'light'

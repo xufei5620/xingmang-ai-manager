@@ -19,6 +19,7 @@ export type UiActionHint =
   | 'choose-other-payment'
   | 'retry'
   | 'continue'
+  | 'restart-app'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {

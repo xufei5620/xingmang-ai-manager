@@ -23,6 +23,8 @@ export type UiActionHint =
   | 'choose-other-payment'
   | 'retry'
   | 'continue'
+  /** 要重新打开星芒才能接着用，界面给「重新打开星芒」。 */
+  | 'restart-app'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {

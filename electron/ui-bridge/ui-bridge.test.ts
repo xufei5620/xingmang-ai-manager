@@ -130,6 +130,7 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
 
   'xingmang-ui:window.getState': [],
   'xingmang-ui:window.minimize': [],
+  'xingmang-ui:window.restartApp': [],
   'xingmang-ui:window.toggleMaximize': [],
   'xingmang-ui:window.close': [],
   'xingmang-ui:window.setThemeChoice': [{ choice: 'auto' }],
@@ -292,6 +293,7 @@ function createBridgeFixture(overrides?: {
   const windowService: UiWindowService = {
     getState: okAsync() as never,
     minimize: okAsync() as never,
+    restartApp: okAsync() as never,
     toggleMaximize: okAsync() as never,
     close: okAsync() as never,
     setThemeChoice: okAsync() as never,
@@ -361,14 +363,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 7 window and 6 recovery methods (84 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 8 window and 6 recovery methods (85 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(84)
+    expect(registeredChannels).toHaveLength(85)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:recovery.exportReport',
@@ -382,6 +384,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       'xingmang-ui:window.minimize',
       'xingmang-ui:window.openLink',
       'xingmang-ui:window.reportReady',
+      'xingmang-ui:window.restartApp',
       'xingmang-ui:window.setThemeChoice',
       'xingmang-ui:window.toggleMaximize',
     ].sort())
@@ -398,7 +401,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(84)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(85)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)

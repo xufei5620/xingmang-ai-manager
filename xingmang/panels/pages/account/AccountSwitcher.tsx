@@ -10,6 +10,8 @@ interface AccountSwitcherProps {
   /** 正在换到哪一个，换完之前不能再点。 */
   switchingId?: string
   failure?: string
+  /** 跟在那句失败后面的按钮。 */
+  failureAction?: { readonly label: string; onSelect(): void }
   /** 有对话正在回答，换账号会把它们停掉，先问一句。 */
   asking?: { runningTaskCount: number; onConfirm(): void; onCancel(): void }
   onBack(): void
@@ -20,7 +22,7 @@ interface AccountSwitcherProps {
 }
 
 /** 放在左下角的菜单里，跟账号菜单同一个位置。 */
-export function AccountSwitcher({ accounts, switchingId, failure, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
+export function AccountSwitcher({ accounts, switchingId, failure, failureAction, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
   if (asking) {
     return (
       <PopoverCard>
@@ -45,7 +47,7 @@ export function AccountSwitcher({ accounts, switchingId, failure, asking, onBack
             {!account.current && <IconButton icon="x" iconSize={16} label={`移除账号 ${account.name}`} title="移除账号" disabled={switchingId !== undefined} onClick={() => onRemove(account.id)} />}
           </div>
         ))}
-        {failure && <p className="account-switcher-failure" role="alert">{failure}</p>}
+        {failure && <p className="account-switcher-failure" role="alert">{failure}{failureAction && <button type="button" className="xm-link" onClick={failureAction.onSelect}>{failureAction.label}</button>}</p>}
       </PopoverCard>
       <PopoverCard><MenuRow icon="user-plus" label="添加账号" onSelect={onAdd} /></PopoverCard>
     </>
