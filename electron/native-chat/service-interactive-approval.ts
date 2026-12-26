@@ -185,6 +185,40 @@ function withoutContents(args: Record<string, unknown>): Record<string, unknown>
   }) }
 }
 
+interface PatchChange {
+  readonly path: string
+  readonly kind: { readonly type: string }
+  diff: string
+}
+
+/**
+ * DeepSeek hands over the patch as text, with paths from the project folder.
+ * Its reader forgives blanks around a header and a few more spellings. A patch
+ * that needs any of that is not taken apart here, so that we never name fewer
+ * files than it changes.
+ */
+function patchChanges(input: unknown): PatchChange[] | null {
+  if (typeof input !== 'string' || input.length > 262_144) return null
+  const lines = input.trim().split(/\r?\n/)
+  if (lines.length < 3 || lines[0] !== '*** Begin Patch' || lines.pop() !== '*** End Patch') return null
+  const changes: PatchChange[] = []
+  for (const line of lines.slice(1)) {
+    if (/[\0-\x08\x0b-\x1f\x7f-\x9f]/.test(line)) return null
+    if (!line.trim().startsWith('***')) {
+      const change = changes.at(-1)
+      if (!change) return null
+      // The contents of a new file, and the marked lines of any other.
+      change.diff += (change.kind.type === 'add' ? line.slice(1) : line) + '\n'
+      continue
+    }
+    if (line === '*** End of File') continue
+    const header = /^\*\*\* (Add|Update|Delete) File: (\S(?:.*\S)?)$/.exec(line)
+    if (!header) return null
+    changes.push({ path: header[2], kind: { type: header[1].toLowerCase() }, diff: '' })
+  }
+  return changes
+}
+
 function commandText(value: unknown): string | undefined {
   if (visible(value, 8192)) return value
   // Preserve argument boundaries. An argv is not a shell string.
@@ -194,11 +228,13 @@ function commandText(value: unknown): string | undefined {
   if (visible(json, 8192)) return json
 }
 
-const commonFields = ['threadId', 'turnId', 'itemId', 'callId', 'approvalId', 'description', 'reason', 'message']
+const commonFields = ['threadId', 'turnId', 'itemId', 'callId', 'approvalId', 'description', 'reason', 'message', 'sandbox_permissions', 'justification']
 const commandFields = [...commonFields, 'command', 'cwd', 'timeout', 'commandActions', 'parsedCmd', 'availableDecisions',
   'run_in_background', 'dangerouslyDisableSandbox', 'networkApprovalContext',
   // Codex: a wider permission on offer, which we never take, and where it runs.
-  'proposedExecpolicyAmendment', 'kind', 'environmentId', 'startedAtMs']
+  'proposedExecpolicyAmendment', 'kind', 'environmentId', 'startedAtMs',
+  // DeepSeek.
+  'workdir', 'timeoutMs']
 const fileFields = [...commonFields, 'file_path', 'filePath', 'path', 'old_string', 'new_string', 'replace_all', 'content']
 const networkFields = [...commonFields, 'url', 'host', 'networkHost', 'prompt']
 
@@ -219,20 +255,26 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   let showCommandReasons: ChatApprovalShowCommandReason[] = []
   let trashDisposition: ChatTrashDisposition = 'unknown'
   let workFolder: { name: string; unchanged: () => boolean } | null = null
+  // DeepSeek asks for a wider sandbox for this one step. The project folder is
+  // what the customer opened. Anything beyond that can only be refused.
+  const wider = args.sandbox_permissions != null && args.sandbox_permissions !== 'workspace-write'
 
   // Tool summaries are prose, never evidence of a target. Refuse broad grants,
   // mixed scopes and connector calls that only look like a built-in tool.
   if (event.server !== undefined || name.startsWith('mcp__')) {
     kind = 'connector'
-  } else if (['commandexecution', 'exec_command', 'run_command', 'bash', 'shell', 'powershell', 'command'].includes(name)) {
+  } else if (['commandexecution', 'exec_command', 'run_command', 'bash', 'shell', 'powershell', 'pwsh', 'command'].includes(name)) {
     kind = 'command'
     command = commandText(args.command)
-    const purpose = args.description ?? args.reason ?? event.summary
+    const purpose = args.justification ?? args.description ?? args.reason ?? event.summary
     if (command && visible(purpose) && purpose !== command) aiPurpose = purpose
     showCommandReasons = commandReasons(command ?? '', aiPurpose)
-    if (args.dangerouslyDisableSandbox === true) showCommandReasons.push({ code: 'requires-elevation' })
-    if (args.cwd != null && args.cwd !== projectPath) workFolder = subfolder(projectPath, args.cwd)
-    if (args.cwd != null && args.cwd !== projectPath && !workFolder) showCommandReasons.push({ code: 'outside-project-folder' })
+    if (args.dangerouslyDisableSandbox === true || wider) showCommandReasons.push({ code: 'requires-elevation' })
+    // Codex names the folder in full, DeepSeek also from the project folder.
+    const workdir = projectPath && typeof args.workdir === 'string' ? path.resolve(projectPath, args.workdir) : args.workdir
+    const elsewhere = [args.cwd, workdir].filter(folder => folder != null && folder !== projectPath)
+    if (elsewhere.length === 1) workFolder = subfolder(projectPath, elsewhere[0])
+    if (elsewhere.length && !workFolder) showCommandReasons.push({ code: 'outside-project-folder' })
     if (showCommandReasons.some(r => r.code === 'ambiguous-delete')) kind = 'ambiguous-delete'
     if (args.networkApprovalContext != null) {
       kind = 'network'
@@ -245,12 +287,15 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
       && (args.availableDecisions == null || (Array.isArray(args.availableDecisions) && args.availableDecisions.includes('accept')))
       && (kind === 'command' || (kind === 'network' && !!networkHost))
       && !showCommandReasons.some(r => r.code === 'outside-project-folder' || r.code === 'ambiguous-delete')
-  } else if (['edit', 'edit_file', 'write', 'write_file', 'filechange', 'delete', 'delete_file'].includes(name)) {
+  } else if (['edit', 'edit_file', 'write', 'write_file', 'filechange', 'apply_patch', 'delete', 'delete_file'].includes(name)) {
     kind = name.startsWith('delete') ? 'delete-file' : 'edit-file'
-    if (name === 'filechange' && args.changes != null) {
-      const deleting = Array.isArray(args.changes) && args.changes.some(change => isRecord(change) && isRecord(change.kind) && change.kind.type === 'delete')
+    if (visible(args.justification)) aiPurpose = args.justification
+    if (wider) showCommandReasons.push({ code: 'requires-elevation' })
+    const changes = name === 'apply_patch' ? patchChanges(args.input) : name === 'filechange' ? args.changes : null
+    if (name === 'apply_patch' || changes != null) {
+      const deleting = Array.isArray(changes) && changes.some(change => isRecord(change) && isRecord(change.kind) && change.kind.type === 'delete')
       if (deleting) kind = 'delete-file'
-      if (onlyFields(args, [...commonFields, 'changes', 'startedAtMs'])) scopes = patchScopes(projectPath, args.changes, deleting)
+      if (onlyFields(args, [...commonFields, name === 'apply_patch' ? 'input' : 'changes', 'startedAtMs'])) scopes = patchScopes(projectPath, changes, deleting)
       if (deleting && scopes) trashDisposition = 'permanent'
     } else if (onlyFields(args, fileFields)) {
       const writes = name === 'write' || name === 'write_file'
@@ -270,7 +315,7 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     complete = !!networkHost
   }
 
-  complete = complete && !event.detailsTruncated && completeDetails(withoutContents(args)) && event.allowedDecisions.includes('allow-once')
+  complete = complete && !wider && !event.detailsTruncated && completeDetails(withoutContents(args)) && event.allowedDecisions.includes('allow-once')
   return {
     toolName, writeTargets: complete && kind === 'edit-file' && scopes ? scopes.map(scope => scope.target) : null,
     unchanged: () => (scopes ?? []).every(scope => scope.unchanged()) && (workFolder?.unchanged() ?? true),
