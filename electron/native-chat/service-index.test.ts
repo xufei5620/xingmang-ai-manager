@@ -27,6 +27,7 @@ function conversation(): IndexedConversation {
     projectPath: '/example/workspace', createdAt: preferences.updatedAt,
     activeTurnId: 'turn_1', lastStopReason: null, lastStopHasProgress: false,
     titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopRequestSent: false,
+    retiredRequests: '',
     receipts: [{
       requestId: 'request-1', digest: 'a'.repeat(64), turnId: 'turn_1', userMessageId: 'message-1', status: 'pending',
     }],

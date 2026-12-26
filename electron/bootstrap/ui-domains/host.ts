@@ -74,6 +74,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     systemService: options.systemService,
     nativeChat: options.nativeChat,
     whenChatReady: options.whenChatReady,
+    hostedChats: options.hostedChats,
     launch: options.launch,
     accountClient: options.accountClient,
     billing: options.billing,
@@ -93,7 +94,6 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       if (!service) throw new Error('当前运行环境不能设置开机自动启动。')
       await service.setStartup(enabled)
     },
-    hostedChats: options.hostedChats,
     unattendedModel: options.unattendedModel,
     windowsExecution: options.windowsExecution,
     remoteFeatures: options.remoteFeatures,

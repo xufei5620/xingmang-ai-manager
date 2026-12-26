@@ -287,13 +287,14 @@ describe('safe local data files', () => {
   })
 
   // A same-size rewrite through the same inode leaves only the timestamps to
-  // betray it, so this assertion needs a clock that separates two writes issued
-  // microseconds apart. Darwin and Windows do; Linux stamps inodes from a coarse
-  // cached clock and reports an unchanged mtime for 194 of 200 immediate rewrites,
-  // which makes the tamper undetectable there for reasons unrelated to this code.
-  it.runIf(process.platform !== 'linux')('rejects an in-place same-size rewrite during a synchronous read', () => {
+  // betray it, and two writes issued microseconds apart can share one clock tick
+  // (almost always on Linux, now and then on a Windows runner). Dating the first
+  // write a minute back separates the two on every platform.
+  it('rejects an in-place same-size rewrite during a synchronous read', () => {
     const filePath = path.join(temporaryDirectory(), 'data.txt')
     fs.writeFileSync(filePath, 'original', 'utf8')
+    const earlier = new Date(Date.now() - 60_000)
+    fs.utimesSync(filePath, earlier, earlier)
     const originalRead = fs.readSync.bind(fs)
     vi.spyOn(fs, 'readSync').mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
       const bytesRead = originalRead(...args)

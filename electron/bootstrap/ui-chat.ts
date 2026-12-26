@@ -1,9 +1,12 @@
 import type { InstallationQueueSnapshot } from '../installation-queue'
+import type { HostedChats } from '../native-chat/internal/types'
 import type { NativeChatService } from '../native-chat/service'
 import type { UiChatHost } from './ui-services'
 
 export interface UiChatHostOptions {
   readonly service: NativeChatService
+  /** 分工、群聊、自动任务、遥控用的内部入口，跟首页的一起停、一起换账号。 */
+  readonly hostedChats: HostedChats
   readonly onInstallationQueueChange: (listener: (snapshot: InstallationQueueSnapshot) => void) => () => void
   readonly onRouteChange: (listener: () => void) => () => void
   readonly onError: (error: unknown) => void
@@ -21,7 +24,9 @@ export interface UiChatHostWithReadiness extends UiChatHost {
 }
 
 /** 1.0 首页用的对话服务。装、卸、更新做完，或者换了线路以后，让它重新看一遍有哪些 AI 能用。 */
-export function createUiChatHost({ service, onInstallationQueueChange, onRouteChange, onError }: UiChatHostOptions): UiChatHostWithReadiness {
+export function createUiChatHost({
+  service, hostedChats, onInstallationQueueChange, onRouteChange, onError,
+}: UiChatHostOptions): UiChatHostWithReadiness {
   let active: readonly string[] = []
   // 登录恢复好之前对话服务什么都不收，所以一开始就算没好。
   let ready = false
@@ -51,6 +56,7 @@ export function createUiChatHost({ service, onInstallationQueueChange, onRouteCh
       return
     }
     reading = true
+    hostedChats.toolsChanged()
     void service.toolsChanged().catch(onError).finally(() => {
       reading = false
       if (!readAgain) return
@@ -70,26 +76,29 @@ export function createUiChatHost({ service, onInstallationQueueChange, onRouteCh
 
   return {
     service,
-    getActiveTurnCount: () => service.getActiveTurnCount(),
-    holdNewTurns() {
+    // 只数客户自己在首页发的。自动任务、分工这些由各自的领域报（activeWork），在这里再数一次，退出时会说成两件事。
+    getActiveTurnCount: () => service.getActiveTurns().filter(({ origin }) => origin === 'home').length,
+    holdNewTurns(until) {
       const wasReady = ready
       markPaused()
       const own = change
-      const letGo = service.holdNewTurns()
+      // 首页和内部入口的五种来源一起挡。
+      const letGo = hostedChats.holdNewTurns(until)
       return () => {
         letGo()
         if (wasReady && own === change) markReady()
       }
     },
-    quiesce() {
+    async quiesce() {
       markPaused()
-      return service.quiesce()
+      await Promise.all([service.quiesce(), hostedChats.quiesce()])
     },
     async accountSwitched() {
       markPaused()
       const own = change
       try {
-        await service.accountSwitched()
+        const home = service.accountSwitched()
+        await Promise.all([home, hostedChats.accountSwitched(home)])
       } finally {
         // 又开始换了一次，就等那一次。
         if (own === change) markReady()
@@ -100,7 +109,7 @@ export function createUiChatHost({ service, onInstallationQueueChange, onRouteCh
       disposed = true
       for (const unsubscribe of unsubscribes) unsubscribe()
       waiting.clear()
-      await service.dispose()
+      await Promise.all([service.dispose(), hostedChats.dispose()])
     },
   }
 }

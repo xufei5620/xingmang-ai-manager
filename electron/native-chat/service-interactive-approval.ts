@@ -20,6 +20,11 @@ export interface NativeWriteTarget {
   readonly change: 'create' | 'modify'
 }
 
+/** Also what can only be refused. For telling which files a refused request was about. */
+export type NativeFileChange = NativeWriteTarget
+  | { readonly absolutePath: string; readonly change: 'delete' }
+  | { readonly absolutePath: string; readonly change: 'move'; readonly movedTo: string; /** There is a file already, which would be gone. */ readonly replaces?: true }
+
 interface FileScope {
   readonly item: ChatApprovalFileItem
   readonly target: NativeWriteTarget
@@ -31,6 +36,8 @@ export interface NativeApproval {
   readonly approval: ChatApprovalDetails
   /** Set only if the request writes exactly these files and nothing else. */
   readonly writeTargets: readonly NativeWriteTarget[] | null
+  /** Everything the request does to files, `null` unless all of it is certain. */
+  readonly fileChanges: readonly NativeFileChange[] | null
   readonly unchanged: () => boolean
 }
 
@@ -123,7 +130,7 @@ function fileScope(
     || (process.platform !== 'win32' && file.includes('\\'))) return null
   const parts = file.slice(path.parse(file).root.length).split(/[\\/]/)
   if (parts.length > 64 || parts.some(p => !p || p.length > 255 || /[<>:"|?*\t\n]|[. ]$/.test(p)
-    || /^(?:~|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(p))) return null
+    || /^(?:~|con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(p))) return null
   const target = path.resolve(project, file)
   const relative = path.relative(project, target)
   if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)
@@ -156,29 +163,58 @@ function knownFields(value: Record<string, unknown>, allowed: readonly string[])
 }
 
 // Codex asks about a whole patch, naming its files in the step it belongs to.
-// One file that cannot be confirmed makes the entire request unconfirmed. A
-// patch that deletes some files and edits others does not fit on one card.
-function patchScopes(project: string | undefined, changes: unknown, deleting: boolean): FileScope[] | null {
+// One file that cannot be confirmed makes the entire request unconfirmed. Only
+// edits alone or deletions alone fit on one card: `scopes` is null for the rest.
+function patchScopes(
+  project: string | undefined, changes: unknown, deleting: boolean,
+): { scopes: FileScope[] | null; all: NativeFileChange[]; items: ChatApprovalFileItem[] } | null {
   if (!Array.isArray(changes) || !changes.length || changes.length > 64) return null
   const previews = createApprovalPreviews()
   const scopes: FileScope[] = []
+  const all: NativeFileChange[] = []
+  const items: ChatApprovalFileItem[] = []
   for (const change of changes) {
     // A field we do not know may widen the change. Never ask about half of it.
     if (!isRecord(change) || !isRecord(change.kind) || !knownFields(change, ['path', 'kind', 'diff'])
-      || !knownFields(change.kind, ['type', 'move_path']) || change.kind.move_path != null) return null
-    const { type } = change.kind
-    if (deleting ? type !== 'delete' : type !== 'add' && type !== 'update') return null
+      || !knownFields(change.kind, ['type', 'move_path'])) return null
+    const { type, move_path: movedTo } = change.kind
+    if ((type !== 'add' && type !== 'update' && type !== 'delete') || (movedTo != null && type !== 'update')) return null
     const scope = fileScope(project, { path: change.path }, type === 'add', target => previews.patch(type, change.diff, target))
     if (!scope) return null
-    scopes.push(scope)
+    const { absolutePath } = scope.target
+    if (type === 'delete') {
+      all.push({ absolutePath, change: 'delete' })
+      items.push({ ...scope.item, change: 'delete' })
+      if (deleting) scopes.push(scope)
+    } else if (movedTo != null) {
+      const place = fileScope(project, { path: movedTo }, true, () => null)
+      if (!place) return null
+      const replaces = place.target.change === 'modify' ? { overwritesExisting: true as const } : {}
+      all.push({ absolutePath, change: 'move', movedTo: place.target.absolutePath, ...(replaces.overwritesExisting ? { replaces: true } : {}) })
+      items.push({ ...scope.item, change: 'move', movedToName: place.item.displayName, ...replaces })
+    } else {
+      all.push(scope.target)
+      items.push({ ...scope.item, change: 'edit' })
+      if (!deleting) scopes.push(scope)
+    }
   }
-  return new Set(scopes.map(scope => scope.target.absolutePath)).size === scopes.length ? scopes : null
+  const fits = scopes.length === all.length && new Set(scopes.map(scope => scope.target.absolutePath)).size === scopes.length
+  return { scopes: fits ? scopes : null, all, items }
 }
 
-/** The contents are shown to the customer, not taken as proof of what will be written. */
+/**
+ * The contents are shown to the customer, not taken as proof of what will be
+ * written. Something that looks like a key is masked there, and that must not
+ * keep them from agreeing to a file whose place is certain.
+ */
 function withoutContents(args: Record<string, unknown>): Record<string, unknown> {
-  if (!Array.isArray(args.changes)) return args
-  return { ...args, changes: args.changes.map(change => {
+  const rest = { ...args }
+  for (const key of ['content', 'old_string', 'new_string', 'input']) {
+    const value = args[key]
+    if (typeof value === 'string') rest[key] = value.replace(/\[REDACTED\]|%USERPROFILE%/gi, '')
+  }
+  if (!Array.isArray(args.changes)) return rest
+  return { ...rest, changes: args.changes.map(change => {
     if (!isRecord(change)) return change
     const { diff: _contents, ...target } = change
     return target
@@ -251,6 +287,8 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   let command: string | undefined
   let networkHost: string | undefined
   let scopes: FileScope[] | null = null
+  let fileChanges: NativeFileChange[] | null = null
+  let named: ChatApprovalFileItem[] = []
   let aiPurpose: string | undefined
   let showCommandReasons: ChatApprovalShowCommandReason[] = []
   let trashDisposition: ChatTrashDisposition = 'unknown'
@@ -295,12 +333,18 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     if (name === 'apply_patch' || changes != null) {
       const deleting = Array.isArray(changes) && changes.some(change => isRecord(change) && isRecord(change.kind) && change.kind.type === 'delete')
       if (deleting) kind = 'delete-file'
-      if (onlyFields(args, [...commonFields, name === 'apply_patch' ? 'input' : 'changes', 'startedAtMs'])) scopes = patchScopes(projectPath, changes, deleting)
+      if (onlyFields(args, [...commonFields, name === 'apply_patch' ? 'input' : 'changes', 'startedAtMs'])) {
+        const patch = patchScopes(projectPath, changes, deleting)
+        scopes = patch?.scopes ?? null
+        fileChanges = patch?.all ?? null
+        if (patch && !patch.scopes) named = patch.items
+      }
       if (deleting && scopes) trashDisposition = 'permanent'
     } else if (onlyFields(args, fileFields)) {
       const writes = name === 'write' || name === 'write_file'
       const scope = fileScope(projectPath, args, writes, target => createApprovalPreviews().edit(args, writes, target))
       scopes = scope && [scope]
+      fileChanges = scope && kind === 'edit-file' ? [scope.target] : null
     }
     complete = !!scopes
   } else if (name === 'websearch') {
@@ -315,12 +359,15 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     complete = !!networkHost
   }
 
-  complete = complete && !wider && !event.detailsTruncated && completeDetails(withoutContents(args)) && event.allowedDecisions.includes('allow-once')
+  const shown = kind === 'edit-file' || kind === 'delete-file' ? withoutContents(args) : args
+  const readable = !event.detailsTruncated && completeDetails(shown)
+  complete = complete && readable && !wider && event.allowedDecisions.includes('allow-once')
   return {
     toolName, writeTargets: complete && kind === 'edit-file' && scopes ? scopes.map(scope => scope.target) : null,
+    fileChanges: readable ? fileChanges : null,
     unchanged: () => (scopes ?? []).every(scope => scope.unchanged()) && (workFolder?.unchanged() ?? true),
     approval: {
-      kind, files: (scopes ?? []).map(scope => scope.item), trashDisposition,
+      kind, files: scopes ? scopes.map(scope => scope.item) : readable ? named : [], trashDisposition,
       ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(workFolder ? { folderName: workFolder.name } : {}), ...(aiPurpose ? { aiPurpose } : {}),
       showCommandReasons, queuePosition: 1, queueTotal: 1, complete,
     },

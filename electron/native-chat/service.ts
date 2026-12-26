@@ -27,20 +27,25 @@ import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactor
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory, deepSeekAccount, type NativeChatRuntimeDependencies } from './service-runtime'
 import { checkFields, createChatScope, failure, reject, sameOwner, take, validId, type ChatResult } from './service-scope'
 import {
-  createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
+  createTurns, type NativeChatActiveTurn, type NativeChatHoldUntil, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
 } from './service-turns'
 
-export type { NativeChatActiveTurn, NativeChatSubmitOutcome, NativeChatTurnOrigin }
+export type { NativeChatActiveTurn, NativeChatHoldUntil, NativeChatSubmitOutcome, NativeChatTurnOrigin }
 
 /** For `internal/` only. It takes and returns full paths, so nothing here may be offered to a renderer. */
 export interface NativeChatHostedAccess {
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
-  respond(input: ChatInteractiveResponseInput, reason?: string): Promise<ChatResult<ChatInteractiveResponseResult>>
-  halt(conversationId: string): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
-  /** `null` if none has been given in full while this app was running. */
-  latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | null>>
+  respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
+  /** Both act only on a turn that the same origin has asked for. */
+  halt(conversationId: string, origin: NativeChatTurnOrigin): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
+  /** Look at the tools afresh the next time somebody asks. Nobody is told, so nothing is opened now. */
+  forgetTools(): void
+  /** Forgets the messages of a hidden conversation that has been stopped. Its record may go as the list fills up. */
+  letGo(conversationId: string): void
+  /** Of the last turn only. `unreadable`: there may be one from before this app was started, which only the tool still has. */
+  latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | 'none' | 'unreadable'>>
 }
 
 export interface NativeChatService extends ChatDomainService {
@@ -64,9 +69,9 @@ export interface NativeChatService extends ChatDomainService {
   /**
    * Take no new message while something else is still being stopped, or it would
    * be stopped, and paid for, right after. Running answers go on. Call the result
-   * to let go; `accountSwitched` lets go as well.
+   * to let go; `accountSwitched` lets go as well, unless it is held until released.
    */
-  holdNewTurns(): () => void
+  holdNewTurns(until?: NativeChatHoldUntil): () => void
   /** Stop everything and wait. Before quitting or updating the app, call this and then `dispose`. */
   quiesce(): Promise<void>
   /**
@@ -216,11 +221,24 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)
     }),
-    halt: id => scope.scoped(async () => {
+    halt: (id, origin) => scope.scoped(async () => {
       room(id)
-      return turns.halt(id)
+      return turns.halt(id, origin)
     }),
-    latestAnswer: id => scope.scoped(async () => room(id).answer ?? null),
+    forgetTools: () => catalog.forget(),
+    letGo(id) {
+      const found = rooms.rooms.get(id)
+      if (!found || !deps.keepRecords || turns.busy(id)) return
+      found.messages = []
+      found.earlier = found.record.nativeSessionId ? 'unread' : 'none'
+      found.anchor = null
+      found.since = undefined
+      found.released = true
+    },
+    latestAnswer: id => scope.scoped(async () => {
+      const { answer, earlierTurns } = room(id)
+      return answer ?? (earlierTurns ? 'unreadable' : 'none')
+    }),
   }
 
   let transition = 0
@@ -229,7 +247,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     ++transition
     scope.pause()
     if (!draining) {
-      draining = Promise.all([turns.drain(), ...[...checks].map(guard => guard.shutdown())])
+      draining = Promise.all([turns.drain(), rooms.stopReading(), ...[...checks].map(guard => guard.shutdown())])
         .then(() => undefined).finally(() => { draining = undefined })
     }
     return draining
@@ -284,7 +302,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       await waiting
       if (transition !== id) return
       scope.settle((next, same) => {
-        turns.letGo()
+        turns.accountSwitched()
         catalog.forget()
         folders.clear(next)
         if (!same) {

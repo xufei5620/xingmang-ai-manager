@@ -309,6 +309,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(events.some((e) => e.type === 'action-completed' && e.status === 'completed')).toBe(true)
 
     const completed = events.find((e) => e.type === 'turn-completed')
+    expect(completed).not.toHaveProperty('lastMessageOnly')
     expect(completed && completed.type === 'turn-completed' ? completed.usage : null).toEqual({
       inputTokens: 210,
       outputTokens: 42,
@@ -858,6 +859,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
           { channel: 'text', delta: ' final ' },
           { channel: 'text', delta: 's' },
         ],
+        finalMessage: 'cats box ask xm final s, done',
       },
     })
     const gPreserve = createNativeChatGuard(preserveObj.adapter, { getSensitiveValues: () => [splitSecret] })
@@ -884,6 +886,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       .join('')
     expect(fullText).toBe('cats box ask xm final s')
     expect(fullReasoning).toBe('reason step xm')
+    expect(preserveEvents.find((e) => e.type === 'turn-completed')).toMatchObject({ text: 'cats box ask xm final s, done', lastMessageOnly: true })
 
     // Second turn ending with trailing single-char 'x'
     const xObj = makeAdapterForScenario({

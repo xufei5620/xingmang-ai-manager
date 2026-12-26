@@ -228,7 +228,11 @@ describe('M1-27 native chat service', () => {
     again()
     take(await f.send(other, 'second'))
     f.chat.holdNewTurns()
+    // Quitting does not stop halfway because the account changed as well.
+    const quit = f.chat.holdNewTurns('released')
     await f.switchTo({ ...account, sessionRevision: 7 })
+    expect(await f.send(other, 'fourth')).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    quit()
     take(await f.send(other, 'fourth'))
   })
 

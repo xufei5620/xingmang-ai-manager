@@ -67,6 +67,11 @@ export interface UiDomainHostParts {
   readonly nativeChat: NativeChatService | null
   /** 上面那一份从换账号里恢复好了没有。没好就去读、去发，只会得到「账号已切换」。平时立刻回，没登录时一直等到登录好。 */
   readonly whenChatReady: () => Promise<void>
+  /**
+   * 替客户在后台发消息用的入口（分工、群聊、自动任务、遥控），各拿自己那一个 `port`。经典界面里是 null。
+   * 停、换账号、退出都由首页那一份带着做，领域里不要叫；在跑几个要自己用 `activeWork` 报，首页不替你数。
+   */
+  readonly hostedChats: () => HostedChats | null
   /** 这次打开时是哪一版、以前有没有用过。 */
   readonly launch: {
     readonly currentVersion: string
@@ -100,8 +105,6 @@ export interface UiDomainHostParts {
   readonly sessionFetch: typeof fetch
   /** 发给中转站的请求，走哪条线路由它换。 */
   readonly routedRelayFetch: typeof fetch
-  /** 对话服务的内部入口。每次用的时候现取，没有对话服务时是 null。 */
-  readonly hostedChats: () => HostedChats | null
   /** 没人看着时用的模型。每次用的时候现取，还没有时是 null。 */
   readonly unattendedModel: () => UnattendedModelPort | null
   /** 这次打开是不是管理员权限，启动时探测好的。 */

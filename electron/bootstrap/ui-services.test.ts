@@ -777,7 +777,7 @@ describe('ui-services bootstrap host', () => {
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'online', 'resumed', 'released', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'online', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
   })
 
   it('does not stop the chat again when a slow domain finishes after the account change has settled', async () => {
@@ -806,6 +806,30 @@ describe('ui-services bootstrap host', () => {
     finish()
     await host.domainsQuiesced()
     expect(calls).toEqual(settled)
+    host.dispose()
+  })
+
+  it('keeps new messages out while quitting even if the sign-in is renewed meanwhile, and lets them in when quitting is called off', async () => {
+    const calls: string[] = []
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
+      accountSessionReady: new Promise<void>(() => undefined),
+      chat: {
+        service: createUnsupportedChatService(),
+        getActiveTurnCount: () => 0,
+        holdNewTurns: (until) => { calls.push(`hold:${until}`); return () => { calls.push('let-go') } },
+        quiesce: async () => { calls.push('quiesce') },
+        accountSwitched: async () => { calls.push('switched') },
+        dispose: async () => undefined,
+      },
+    })
+    await host.prepareToQuit()
+    await host.prepareToQuit()
+    expect(calls).toEqual(['hold:released', 'quiesce', 'quiesce'])
+    host.onTransitionSettledBeforePaymentResume()
+    expect(calls).not.toContain('let-go')
+    host.resumeAfterAbortedQuit()
+    host.resumeAfterAbortedQuit()
+    expect(calls.filter((call) => call === 'let-go')).toHaveLength(1)
     host.dispose()
   })
 })

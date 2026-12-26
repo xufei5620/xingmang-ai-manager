@@ -20,13 +20,17 @@ describe('why an answer stopped', () => {
     expect(buttons('SEND_UNCONFIRMED', true)).toEqual([])
   })
 
+  it('only offers a new conversation once this one no longer fits', () => {
+    for (const hasProgress of [true, false]) expect(buttons('ATTACHMENT_LIMIT_EXCEEDED', hasProgress)).toEqual(['new-conversation'])
+  })
+
   it('goes by the stop reason when there is no error code', () => {
     expect(describeStop({ reason: 'insufficient-balance', hasProgress: true, providerName: 'Codex' }).title).toBe('余额不足')
     expect(describeStop({ reason: 'tool-exited', hasProgress: true, providerName: 'Codex' }).detail).toBe('Codex 已退出，未完成的部分需要手动继续')
   })
 
   it('never shows an error code to the customer', () => {
-    const codes: ReadonlyArray<ChatErrorCode> = ['INVALID_INPUT', 'TURN_MISMATCH', 'MODEL_UNAVAILABLE', 'CONTEXT_FULL', 'UNAUTHENTICATED']
+    const codes: ReadonlyArray<ChatErrorCode> = ['INVALID_INPUT', 'TURN_MISMATCH', 'MODEL_UNAVAILABLE', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'UNAUTHENTICATED']
     for (const code of codes) {
       const { title, detail = '' } = describeStop({ code, hasProgress: false, providerName: 'Codex' })
       expect(`${title}${detail}`).not.toMatch(/[A-Z]{3,}|_/)

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InstallationQueue, resolveInstallationQueueClaims, type InstallationQueueSnapshot } from '../installation-queue'
+import type { HostedChats } from '../native-chat/internal/types'
 import type { NativeChatService } from '../native-chat/service'
 import { createUiChatHost } from './ui-chat'
 
@@ -7,17 +8,22 @@ function createHarness() {
   let queue: ((snapshot: InstallationQueueSnapshot) => void) | undefined
   let route: (() => void) | undefined
   const service = {
-    toolsChanged: vi.fn(async () => undefined), getActiveTurnCount: () => 3,
-    holdNewTurns: vi.fn(() => vi.fn()), quiesce: vi.fn(async () => undefined), accountSwitched: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
+    toolsChanged: vi.fn(async () => undefined), getActiveTurns: () => ['home', 'automation', 'home', 'remote'].map((origin) => ({ conversationId: 'c', origin })),
+    quiesce: vi.fn(async () => undefined), accountSwitched: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
+  }
+  const hosted = {
+    toolsChanged: vi.fn(), holdNewTurns: vi.fn((_until?: string) => vi.fn()), quiesce: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
+    accountSwitched: vi.fn(async (_home: Promise<void>) => undefined),
   }
   const onError = vi.fn()
   const host = createUiChatHost({
     service: service as unknown as NativeChatService,
+    hostedChats: hosted as unknown as HostedChats,
     onInstallationQueueChange: (listener) => { queue = listener; return () => { queue = undefined } },
     onRouteChange: (listener) => { route = listener; return () => { route = undefined } },
     onError,
   })
-  return { host, service, onError, queue: (...activeKeys: string[]) => queue?.({ activeKeys, pendingKeys: [] }), route: () => route?.() }
+  return { host, service, hosted, onError, queue: (...activeKeys: string[]) => queue?.({ activeKeys, pendingKeys: [] }), route: () => route?.() }
 }
 
 describe('ui chat host', () => {
@@ -43,7 +49,8 @@ describe('ui chat host', () => {
       await installs.enqueue(`extension:claude:${sequence}`, async () => undefined)
     })
     const service = { toolsChanged, dispose: async () => undefined } as unknown as NativeChatService
-    const host = createUiChatHost({ service, onInstallationQueueChange: (listener) => installs.onChange(listener), onRouteChange: () => () => undefined, onError: vi.fn() })
+    const hostedChats = { toolsChanged: () => undefined, dispose: async () => undefined } as unknown as HostedChats
+    const host = createUiChatHost({ service, hostedChats, onInstallationQueueChange: (listener) => installs.onChange(listener), onRouteChange: () => () => undefined, onError: vi.fn() })
     await installs.enqueue('cli:install:codex', async () => undefined)
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(toolsChanged).toHaveBeenCalledTimes(1)
@@ -73,14 +80,37 @@ describe('ui chat host', () => {
   })
 
   it('stops listening before the service is thrown away', async () => {
-    const { host, queue, route, service } = createHarness()
-    expect(host.getActiveTurnCount()).toBe(3)
+    const { host, hosted, queue, route, service } = createHarness()
+    // What the others have asked for is told by them.
+    expect(host.getActiveTurnCount()).toBe(2)
     await host.dispose()
     queue('install:claude')
     queue()
     route()
     expect(service.toolsChanged).not.toHaveBeenCalled()
     expect(service.dispose).toHaveBeenCalledOnce()
+    expect(hosted.toolsChanged).not.toHaveBeenCalled()
+    expect(hosted.dispose).toHaveBeenCalledOnce()
+  })
+
+  it('takes the entrance of the other features along when it stops and changes the account', async () => {
+    const { host, hosted, route, service } = createHarness()
+    route()
+    expect(hosted.toolsChanged).toHaveBeenCalledOnce()
+    await host.quiesce()
+    expect(hosted.quiesce).toHaveBeenCalledOnce()
+    await host.accountSwitched()
+    expect(hosted.accountSwitched).toHaveBeenCalledWith(service.accountSwitched.mock.results[0]?.value)
+  })
+
+  it('holds new messages at the entrance that covers the home page and every other feature', () => {
+    const { host, hosted } = createHarness()
+    const letGo = host.holdNewTurns('released')
+    expect(hosted.holdNewTurns).toHaveBeenCalledExactlyOnceWith('released')
+    const inner = hosted.holdNewTurns.mock.results[0]?.value
+    expect(inner).not.toHaveBeenCalled()
+    letGo()
+    expect(inner).toHaveBeenCalledOnce()
   })
 
   describe('whenReady', () => {

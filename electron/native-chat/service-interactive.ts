@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isRecord, isStringArray } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
 import { helperRef } from './service-stream-records'
-import { buildNativeApproval, type NativeWriteTarget } from './service-interactive-approval'
+import { buildNativeApproval, type NativeFileChange, type NativeWriteTarget } from './service-interactive-approval'
 import type { NativeChatGuard } from './guard'
 import type {
   ChatDomainEvent,
@@ -35,8 +35,12 @@ export interface NativeChatPromptOptions {
   readonly onChange?: () => void
   /** Called once for every question that was on screen, with the answer that the tool has been given, if any. */
   readonly onQuestion?: (request: ChatQuestionPromptRequest, answer: QuestionAnswer | null, state?: 'expired') => void
+  /** Nobody sits at this computer to look at what goes, so deleting files can only be refused. */
+  readonly unattended?: boolean
+  /** Only the home page has a card for a plan. */
+  readonly plans?: boolean
   /** Called before the request opens. For callers inside the main process only. */
-  readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null) => void
+  readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null) => void
 }
 
 export interface NativeChatPrompts {
@@ -214,16 +218,19 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     seen.add(nativeId)
     const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
     const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
-    const plan = event.type === 'approval-requested' ? readPlan(event) : null
+    const plan = event.type === 'approval-requested' && options.plans !== false ? readPlan(event) : null
     if (event.type === 'approval-requested' && plan) {
       queue.push({
         ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], canDeny: true,
         request: { ...base, kind: 'plan', planMarkdown: plan },
       })
     } else if (event.type === 'approval-requested') {
-      const { approval: details, toolName, unchanged, writeTargets } = buildNativeApproval(event, options.projectPath)
-      const approval = event.subagentNumber ? { ...details, subagent: helperRef(turnId, event.subagentNumber) } : details
-      options.onWriteTargets?.(base.requestId, writeTargets)
+      const { approval: details, toolName, unchanged, writeTargets, fileChanges } = buildNativeApproval(event, options.projectPath)
+      const approval = {
+        ...details, complete: details.complete && !(options.unattended && details.kind === 'delete-file'),
+        ...(event.subagentNumber ? { subagent: helperRef(turnId, event.subagentNumber) } : {}),
+      }
+      options.onWriteTargets?.(base.requestId, writeTargets, fileChanges)
       queue.push({
         ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),
         request: { ...base, kind: 'permission', toolName, approval, allowAlwaysSupported: false },

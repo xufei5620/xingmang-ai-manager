@@ -4,6 +4,7 @@ import type { AccountWorkGate } from '../account-work-gate'
 import { createBillingAdapter, type BillingAdapterOptions } from '../adapters/billing'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
+import type { NativeChatHoldUntil } from '../native-chat/service'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { ApplicationUrlPolicy } from '../security'
@@ -90,8 +91,8 @@ export type UiAccountBalanceSnapshot = Parameters<NonNullable<BillingAdapterOpti
 export interface UiChatHost {
   readonly service: ChatDomainService
   getActiveTurnCount(): number
-  /** 新消息先不收，确定没发出去；在回复的照常。accountSwitched 会放开。 */
-  holdNewTurns(): () => void
+  /** 新消息先不收，确定没发出去；在回复的照常。accountSwitched 会放开；给 `released` 的只有叫返回的那个才放开。 */
+  holdNewTurns(until?: NativeChatHoldUntil): () => void
   /** 停掉在回复的，等它们停稳。停着的时候所有请求都拒绝，直到 accountSwitched。 */
   quiesce(): Promise<void>
   accountSwitched(): Promise<void>
@@ -548,6 +549,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   // 只报账号变化，所以也看一眼当前是谁：站、人、登录代次有一样变了就叫。静默续期代次不变，不会打断回复。
   let chatPaused = false
   let chatPausing: object | null = null
+  /** 准备退出时挡着新消息的那一下。这段时间里登录续上了也不放开，不然发出去的马上又被停掉。 */
+  let releaseQuitHold: (() => void) | null = null
   let chatOwner = readChatOwner()
   let chatStopped: Promise<void> = Promise.resolve()
 
@@ -686,10 +689,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
     },
     async prepareToQuit() {
-      if (!disposed) pauseChat()
+      if (!disposed) {
+        releaseQuitHold ??= chat?.holdNewTurns('released') ?? null
+        pauseChat()
+      }
       await Promise.all([chatStopped, domains?.prepareToQuit()])
     },
     resumeAfterAbortedQuit() {
+      releaseQuitHold?.()
+      releaseQuitHold = null
       if (!disposed && chatPaused) settleChat()
     },
     onAccountChanged() {
