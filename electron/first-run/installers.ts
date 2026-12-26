@@ -16,7 +16,21 @@ export interface FirstRunInstallProgress {
 export interface FirstRunInstaller {
   /** 接下来会不会弹系统授权窗口。会的话先在首页说清楚，等客户点「继续安装」。 */
   needsElevation(): Promise<boolean>
+  /** 装之前要客户先点头的才给。点了「取消」就不装，停在「安装」按钮。 */
+  confirmInstall?(): Promise<boolean>
   install(options: { signal: AbortSignal; onProgress(progress: FirstRunInstallProgress): void }): Promise<void>
+}
+
+/** 同意过一次就不再问；弹框还开着又来一次的，等同一个答案，不弹第二个。拒绝了不记，客户自己再点「安装」时再问。 */
+export function askUntilAccepted(ask: () => Promise<boolean>): () => Promise<boolean> {
+  let accepted = false
+  let asking: Promise<boolean> | null = null
+  return async () => {
+    if (accepted) return true
+    asking ??= ask().finally(() => { asking = null })
+    accepted = await asking
+    return accepted
+  }
 }
 
 function percentOf(value: unknown): number | null {
@@ -67,10 +81,12 @@ export function createCliInstaller(options: {
   readonly provider: ProviderId
   readonly installCli: (provider: ProviderId, target: RendererMessageTarget) => Promise<void>
   readonly needsElevation: () => Promise<boolean>
+  readonly confirmInstall?: () => Promise<boolean>
   readonly cancel: (provider: ProviderId) => void
 }): FirstRunInstaller {
   return {
     needsElevation: options.needsElevation,
+    ...(options.confirmInstall ? { confirmInstall: options.confirmInstall } : {}),
     async install({ signal, onProgress }) {
       signal.throwIfAborted()
       onProgress({ phase: 'checking' })
