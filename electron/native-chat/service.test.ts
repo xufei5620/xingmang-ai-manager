@@ -30,6 +30,9 @@ function fixture(config: FakeNativeChatAdapterConfig = {}) {
   const operations: FakeNativeChatAdapter[] = []
   const beginTurn = vi.fn(async (_: { requestId: string; modelId: string | null }) => {})
   const endTurn = vi.fn()
+  // As a rule a fake turn has reached the site, unless a test says otherwise.
+  const hasForwarded = vi.fn(() => true)
+  const readOptions = vi.fn()
   let lease: UiAccountLease | null = account
   const createRuntime: NativeChatRuntimeFactory = ({ providerId, conversationId }) => {
     const adapter = createFakeNativeChatAdapter({ ...config, providerId: providerId === 'dsh' ? 'deepseek' : providerId })
@@ -40,7 +43,8 @@ function fixture(config: FakeNativeChatAdapterConfig = {}) {
       return { ...opened, resumed: !!input.nativeSessionId }
     }
     if (conversationId) operations.push(adapter)
-    return { adapter, beginTurn, endTurn, getSensitiveValues: () => [] }
+    else readOptions(providerId)
+    return { adapter, beginTurn, endTurn, hasForwarded, getSensitiveValues: () => [] }
   }
   const listAccountModels = vi.fn(async () => ['fake-model-standard'])
   const services: NativeChatService[] = []
@@ -72,7 +76,8 @@ function fixture(config: FakeNativeChatAdapterConfig = {}) {
   }
   function send(id: string, request?: string) { return chat.sendMessage(input(id, request)) }
   return {
-    chat, store, operations, events, create, input, read, send, idle, build, beginTurn, endTurn, unsubscribe, listAccountModels,
+    chat, store, operations, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, readOptions, unsubscribe, listAccountModels,
+    renew() { lease = lease && { ...lease } },
     switchTo(next: UiAccountLease | null) { lease = next; return chat.accountSwitched() },
   }
 }
@@ -144,7 +149,7 @@ describe('M1-27 native chat service', () => {
     await f.chat.dispose()
     const again = f.build()
     expect(await again.sendMessage(f.input(id))).toMatchObject({
-      ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: '上一次发送没有确认结果，请先核对对话内容' },
+      ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: '未能确认上一次发送的结果，请先核对对话内容。' },
     })
     expect(f.operations).toHaveLength(1)
   })
@@ -301,5 +306,171 @@ describe('M1-27 native chat service', () => {
     expect(await f.chat.getVoiceInputState()).toMatchObject({ error: { code: 'UNSUPPORTED' } })
     expect(await f.chat.openInNativeApp({ conversationId: id })).toMatchObject({ error: { code: 'UNSUPPORTED' } })
     expect(f.beginTurn).not.toHaveBeenCalled()
+  })
+
+  describe('the outcome of a send', () => {
+    const exited = new NativeChatAdapterError('TOOL_EXITED', 'private-raw')
+
+    it('frees the number when the tool is gone and nothing had left for the site', async () => {
+      const f = fixture({ defaultScript: { rejectWith: exited } })
+      f.hasForwarded.mockReturnValue(false)
+      const id = await f.create()
+      expect(await f.chat.submitTurn(f.input(id), 'home')).toMatchObject({ outcome: 'not-sent', error: { code: 'TOOL_EXITED' } })
+      expect((await f.store.read(account)).conversations[0]).toMatchObject({ activeTurnId: null, receipts: [] })
+      expect((await f.read(id)).messages).toEqual([])
+      expect(f.events.some(e => e.type === 'turn-started' || e.type === 'turn-failed')).toBe(false)
+      // The same draft can be sent again as it is, and starts one new attempt.
+      f.chat.submitTurn(f.input(id), 'home')
+      await vi.waitFor(() => expect(f.operations).toHaveLength(2))
+      await f.idle()
+    })
+
+    it('frees the number when the tool plainly refuses the message', async () => {
+      const f = fixture({ async onSendMessage(input) {
+        return { accepted: false, code: 'CONTEXT_FULL', nativeSessionId: input.nativeSessionId, requestId: input.requestId } as never
+      } })
+      f.hasForwarded.mockReturnValue(false)
+      const id = await f.create()
+      expect(await f.chat.submitTurn(f.input(id), 'remote')).toMatchObject({ outcome: 'not-sent' })
+      expect((await f.store.read(account)).conversations[0].receipts).toEqual([])
+    })
+
+    it('keeps the number and says so when a request had left but no answer came', async () => {
+      const f = fixture({ defaultScript: { rejectWith: exited } })
+      const id = await f.create()
+      const unconfirmed = { outcome: 'unknown', error: { customerMessage: '未能确认上一次发送的结果，请先核对对话内容。' } }
+      expect(await f.chat.submitTurn(f.input(id), 'automation')).toMatchObject(unconfirmed)
+      expect(await f.chat.submitTurn(f.input(id), 'automation')).toMatchObject(unconfirmed)
+      expect(f.operations).toHaveLength(1)
+      // The conversation shows it as interrupted, never as something to simply retry.
+      expect(f.events.find(e => e.type === 'turn-failed')).toMatchObject({ hasProgress: true })
+      expect(await f.read(id)).toMatchObject({ runState: 'failed', lastStopHasProgress: true, activeTurnId: null })
+      expect((await f.read(id)).messages[0]).toMatchObject({ role: 'user', content: f.input(id).text })
+      expect(JSON.stringify(f.events)).not.toContain('private-raw')
+      // A different message is not blocked by it.
+      f.chat.submitTurn(f.input(id, 'second'), 'automation')
+      await vi.waitFor(() => expect(f.operations).toHaveLength(2))
+      await f.idle()
+    })
+
+    it('does not call it unsent while the tool may still be running', async () => {
+      const f = fixture({ defaultScript: { rejectWith: exited }, closeReturnsFalse: true, forceTerminateError: new Error('stuck') })
+      f.hasForwarded.mockReturnValue(false)
+      const id = await f.create()
+      expect(await f.chat.submitTurn(f.input(id), 'home')).toMatchObject({ outcome: 'unknown' })
+      expect((await f.store.read(account)).conversations[0].receipts).toMatchObject([{ status: 'interrupted' }])
+    })
+
+    it('tells the main process who is running, with the permission of this turn only', async () => {
+      const f = fixture({ defaultScript: ask })
+      const id = await f.create()
+      take(await f.chat.updateConversationOptions({ conversationId: id, permissionMode: 'accept-edits' }))
+      expect(await f.chat.submitTurn({ ...f.input(id), permissionMode: 'ask' }, 'remote')).toMatchObject({ outcome: 'accepted' })
+      expect(f.chat.getActiveTurns()).toEqual([{ conversationId: id, origin: 'remote' }])
+      expect(f.operations[0].getCalls().sendMessage).toMatchObject([{ permissionMode: 'ask' }])
+      take(await f.chat.stopTurn({ conversationId: id }))
+      expect(f.chat.getActiveTurns()).toEqual([])
+    })
+  })
+
+  it('answers the next message even if the result of the last one could not be saved', async () => {
+    const f = fixture()
+    const id = await f.create()
+    const update = f.store.update.bind(f.store)
+    const failing = vi.spyOn(f.store, 'update').mockImplementation(async (lease, change) => update(lease, draft => {
+      const running = draft.conversations[0].activeTurnId
+      const result = change(draft)
+      if (running && !draft.conversations[0].activeTurnId) throw new Error('disk full')
+      return result
+    }))
+    take(await f.send(id))
+    await f.idle()
+    expect((await f.store.read(account)).conversations[0].activeTurnId).toBeTruthy()
+    failing.mockRestore()
+    take(await f.chat.updateConversationOptions({ conversationId: id, reasoningEffort: 'high' }))
+    expect((await f.store.read(account)).conversations[0]).toMatchObject({
+      activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true,
+    })
+    take(await f.send(id, 'second'))
+    await f.idle()
+    expect((await f.store.read(account)).conversations[0]).toMatchObject({ activeTurnId: null, lastStopReason: null })
+  })
+
+  it('marks a turn left behind by a crash as interrupted before anything else', async () => {
+    const f = fixture()
+    const id = await f.create()
+    take(await f.send(id))
+    await f.idle()
+    await f.store.update(account, draft => {
+      const record = draft.conversations[0]
+      record.activeTurnId = record.receipts[0].turnId
+      record.receipts[0].status = 'pending'
+    })
+    await f.chat.dispose()
+    const again = f.build()
+    expect(await again.submitTurn(f.input(id), 'home')).toMatchObject({ outcome: 'unknown' })
+    expect((await f.store.read(account)).conversations[0]).toMatchObject({
+      activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, receipts: [{ status: 'interrupted' }],
+    })
+  })
+
+  it('takes nothing a tool sends after the stop, however fast it comes', async () => {
+    const f = fixture({ defaultScript: { ...ask, deltas: ['先说'] } })
+    const id = await f.create()
+    take(await f.send(id))
+    await vi.waitFor(async () => expect((await f.read(id)).pendingRequest).toBeTruthy())
+    const operation = f.operations[0]
+    const { sendMessage: [sent], } = operation.getCalls()
+    const stop = operation.stopTurn
+    operation.stopTurn = input => {
+      operation.emitEvent({ type: 'text-delta', nativeSessionId: input.nativeSessionId, turnId: input.turnId ?? 'x', requestId: sent.requestId, delta: '后来的' })
+      return stop(input)
+    }
+    take(await f.chat.stopTurn({ conversationId: id }))
+    expect((await f.read(id)).messages.map(m => m.content)).toEqual([f.input(id).text, '先说'])
+    expect(f.events.at(-1)).not.toMatchObject({ type: 'message-delta' })
+  })
+
+  it('starts each tool once for the list, the default, the options and the first message, and again after a change', async () => {
+    const f = fixture()
+    await Promise.all([f.chat.listProviders(), f.chat.getDefaultProvider(), f.chat.getProviderOptions({ providerId: 'codex' })])
+    expect(f.readOptions.mock.calls.flat().sort()).toEqual(['claude', 'codex', 'dsh'])
+    await f.chat.getDefaults({ providerId: 'codex' })
+    expect(f.readOptions).toHaveBeenCalledTimes(3)
+    const id = await f.create()
+    f.readOptions.mockClear()
+    take(await f.send(id))
+    await f.idle()
+    take(await f.send(id, 'second'))
+    await f.idle()
+    expect(f.readOptions).not.toHaveBeenCalled()
+    await f.chat.toolsChanged()
+    expect(f.readOptions).toHaveBeenCalledTimes(3)
+    expect(f.events.at(-1)).toMatchObject({ type: 'providers-changed' })
+    f.readOptions.mockClear()
+    await f.switchTo({ ...account, sessionRevision: 7 })
+    await f.chat.getProviderOptions({ providerId: 'codex' })
+    expect(f.readOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks the tool again after it turned a message down', async () => {
+    const f = fixture({ openPermissionModeOverride: 'full-access' })
+    const id = await f.create()
+    f.readOptions.mockClear()
+    await f.send(id)
+    expect(f.readOptions).not.toHaveBeenCalled()
+    await f.send(id)
+    expect(f.readOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps answering while the same sign-in is renewed in the background', async () => {
+    const f = fixture({ defaultScript: { delayMs: 60, deltas: ['还在', '回答'], completionText: '还在回答' } })
+    const id = await f.create()
+    take(await f.send(id))
+    // Renewing hands out a new object with the same content, and no account switch.
+    f.renew()
+    await f.idle()
+    expect(f.events.at(-1)).toMatchObject({ type: 'conversation-updated', conversation: { runState: 'idle', lastStopReason: null } })
+    expect((await f.read(id)).messages.at(-1)).toMatchObject({ content: '还在回答', status: 'completed' })
   })
 })

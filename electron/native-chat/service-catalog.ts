@@ -54,9 +54,14 @@ export interface NativeChatCatalog extends Pick<ChatDomainService,
     lease: UiAccountLease, providerId: ServiceProviderId, base: ServicePreferences | null,
     changes: ChatUpdateDefaultsInput, projectFolder?: string,
   ): CatalogResult<ChatProviderOptionsSnapshot>
+  /** Drop what is known about one tool, or about all of them. */
+  forget(providerId?: ServiceProviderId): void
 }
 
 const providers: readonly ServiceProviderId[] = ['dsh', 'codex', 'claude']
+// Asking a tool means starting it, which takes a second or two on Windows. The
+// home page alone asks several times, and every message once more.
+const knownFor = 5 * 60_000
 const preferenceFields = [
   'providerId', 'modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'pendingAttachmentIds',
 ]
@@ -104,18 +109,23 @@ function selectDefault(
   saved: ServiceProviderId | null,
   updatedAt: string,
 ): ChatDefaultProviderSnapshot {
-  const target = entries.find((entry) => entry.id === (saved ?? 'dsh'))
-  if (target && (target.availability === 'ready' || target.availability === 'not-installed'
-    || (saved && target.availability === 'not-configured'))) {
+  const ready = entries.find((entry) => entry.availability === 'ready') ?? null
+  if (!saved) {
+    // Nobody chose anything yet, so nothing went missing either. With no
+    // usable tool, point at the first one that only needs to be installed.
+    const target = ready ?? entries.find((entry) => entry.availability === 'not-installed') ?? null
+    return { defaultProviderId: target?.id ?? null, missingNotice: null, updatedAt }
+  }
+  const target = entries.find((entry) => entry.id === saved)
+  if (target && ['ready', 'not-installed', 'not-configured'].includes(target.availability)) {
     return { defaultProviderId: target.id, missingNotice: null, updatedAt }
   }
-  const fallback = entries.find((entry) => entry.availability === 'ready') ?? null
   return {
-    defaultProviderId: fallback?.id ?? null, updatedAt,
+    defaultProviderId: ready?.id ?? null, updatedAt,
     missingNotice: {
-      field: 'provider', previousValue: saved ?? 'dsh', fallbackValue: fallback?.id ?? null,
-      customerMessage: fallback
-        ? '原默认工具暂不可用，已为你选择' + fallback.displayName + '。'
+      field: 'provider', previousValue: saved, fallbackValue: ready?.id ?? null,
+      customerMessage: ready
+        ? '原默认工具暂不可用，已为你选择' + ready.displayName + '。'
         : '当前暂无可用的默认对话工具，请检查账号和工具状态。',
     },
   }
@@ -155,7 +165,30 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     }
   }
 
-  async function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
+  const known = new Map<string, { readonly id: ServiceProviderId; readonly at: number; readonly answer: Promise<ChatProviderOption> }>()
+
+  function forget(id?: ServiceProviderId): void {
+    for (const [key, entry] of known) {
+      if (!id || entry.id === id) known.delete(key)
+    }
+  }
+
+  function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
+    const key = JSON.stringify([lease.siteId, lease.userId, lease.sessionRevision, id, folder ?? null])
+    const now = Date.now()
+    const previous = known.get(key)
+    if (previous && now >= previous.at && now - previous.at < knownFor) return previous.answer
+    const entry = { id, at: now, answer: ask(lease, id, folder) }
+    known.set(key, entry)
+    // A tool that could not answer is asked again next time.
+    entry.answer.catch(() => { if (known.get(key) === entry) known.delete(key) })
+    for (const [other, { at }] of known) {
+      if (now - at >= knownFor) known.delete(other)
+    }
+    return entry.answer
+  }
+
+  async function ask(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
     check(lease)
     let native: NativeChatResult<NativeChatProviderOptions>
     try {
@@ -167,12 +200,13 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     check(lease)
     if (!native.ok) {
       const code = isChatErrorCode(native.error.code) ? native.error.code : 'PROVIDER_UNAVAILABLE'
-      throw new CatalogFault(code)
+      if (code !== 'TOOL_NOT_INSTALLED') throw new CatalogFault(code)
     }
     let models: readonly string[]
     try {
       models = await deps.listAccountModels(lease, id)
     } catch (error) {
+      if (!native.ok) throw new CatalogFault('TOOL_NOT_INSTALLED')
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw new CatalogFault(error.code)
       throw new CatalogFault('NETWORK_ERROR', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
@@ -181,6 +215,8 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       throw new CatalogFault('PROVIDER_RESPONSE_FAILED', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
     if (models.length === 0) throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
+    // Checked last: do not send the customer to install a tool this account cannot use.
+    if (!native.ok) throw new CatalogFault('TOOL_NOT_INSTALLED')
     return availableProvider(id, native.data, models)
   }
 
@@ -221,6 +257,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
   }
 
   return {
+    forget,
     listProviders(input) {
       return scoped(async (lease) => {
         const { items, selection } = await catalog(lease, input)

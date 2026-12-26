@@ -2,18 +2,37 @@ import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
-import type { ChatDomainService, UiAccountLease } from './service-contract'
+import type { ChatDomainService, ChatSendMessageInput, UiAccountLease } from './service-contract'
 import { checkRoom, createConversations, type ChatRoom } from './service-conversations'
 import { createNativeChatFolders } from './service-folders'
 import { createNativeChatIndexStore } from './service-index'
 import type { NativeChatIndexStore, NativeChatRuntimeFactory } from './service-model'
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory, type NativeChatRuntimeDependencies } from './service-runtime'
 import { createChatScope, failure, type ChatResult } from './service-scope'
-import { createTurns } from './service-turns'
+import {
+  createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnOrigin,
+} from './service-turns'
+
+export type { NativeChatActiveTurn, NativeChatSubmitOutcome, NativeChatTurnOrigin }
 
 export interface NativeChatService extends ChatDomainService {
   getActiveTurnCount(): number
+  /** What is still running and who asked for it, for the reminder before quitting. */
+  getActiveTurns(): readonly NativeChatActiveTurn[]
+  /**
+   * The same send as on the home page, for remote control, scheduled tasks,
+   * teamwork and group chats. `permissionMode` in the input decides this turn.
+   */
+  submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin): Promise<NativeChatSubmitOutcome>
+  /** Call after installing, updating or removing a tool, changing its settings, or changing the line. */
+  toolsChanged(): Promise<void>
+  /** Stop everything and wait. Before quitting or updating the app, call this and then `dispose`. */
   quiesce(): Promise<void>
+  /**
+   * Call after every sign-in, sign-out and account change. Until then all calls
+   * are refused. Renewing the same sign-in must neither call this nor change
+   * the lease, or a running answer stops.
+   */
   accountSwitched(): Promise<void>
   dispose(): Promise<void>
 }
@@ -102,7 +121,15 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
     selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods,
-    subscribe: scope.subscribe, getActiveTurnCount: turns.count,
+    subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list, submitTurn: turns.submitTurn,
+    async toolsChanged() {
+      catalog.forget()
+      const lease = scope.getLease()
+      const result = await catalog.listProviders()
+      if (lease && result.ok && scope.isCurrent(lease)) {
+        scope.emit({ type: 'providers-changed', sessionRevision: lease.sessionRevision, snapshot: result.data })
+      }
+    },
     quiesce,
     async accountSwitched() {
       const waiting = quiesce()
@@ -110,6 +137,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       await waiting
       if (transition !== id) return
       scope.settle((next, same) => {
+        catalog.forget()
         folders.clear(next)
         if (!same) rooms.clear()
       })

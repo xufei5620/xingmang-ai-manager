@@ -200,13 +200,13 @@ describe('native chat catalog', () => {
     expect(await service.getProviderOptions({ providerId: 'dsh' })).toMatchObject({ error: { code: 'TOOL_NOT_INSTALLED' } })
     expect(await service.resolve(firstLease, 'codex', preferences, codex)).toMatchObject({ error: { code: 'NETWORK_ERROR' } })
     expect(await service.getDefaults({ providerId: 'claude' })).toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
-    expect(listAccountModels.mock.calls.some(([, provider]) => provider === 'dsh')).toBe(false)
   })
 
-  it('reports account failures by code only and never reuses an earlier successful probe', async () => {
+  it('reports account failures by code only and never falls back to an earlier answer after a change', async () => {
     const { service, listAccountModels } = fixture()
     expect(await service.getProviderOptions(codex)).toMatchObject({ ok: true })
     for (const code of ['UNAUTHENTICATED', 'ACCOUNT_SWITCHED', 'TOOL_NOT_CONFIGURED']) {
+      service.forget('codex')
       listAccountModels.mockRejectedValueOnce(new NativeChatAdapterError(code, '/private/raw', { customerMessage: 'sk-secret-token' }))
       const result = await service.getProviderOptions(codex)
       expect(result).toMatchObject({ ok: false, error: { code } })
@@ -217,19 +217,68 @@ describe('native chat catalog', () => {
   it('falls back only to a ready tool, preserves explicit selections and publishes both events', async () => {
     const { service, index, emit, listAccountModels } = fixture()
     listAccountModels.mockImplementation(async (_lease, provider) => provider === 'dsh' ? [] : ['shared'])
-    const choice = { defaultProviderId: 'codex', missingNotice: { previousValue: 'dsh', fallbackValue: 'codex' } }
+    const choice = { defaultProviderId: 'codex', missingNotice: null }
     expect(await service.getDefaultProvider()).toMatchObject({ data: choice })
     expect(await service.listProviders()).toMatchObject({ data: {
       defaultProviderId: choice.defaultProviderId, missingDefaultProviderNotice: choice.missingNotice,
     } })
     expect(index.defaultProviderId).toBeNull()
     listAccountModels.mockResolvedValue([])
-    expect(await service.getDefaultProvider()).toMatchObject({ data: { defaultProviderId: null, missingNotice: { fallbackValue: null } } })
+    service.forget()
+    expect(await service.getDefaultProvider()).toMatchObject({ data: { defaultProviderId: null, missingNotice: null } })
     listAccountModels.mockResolvedValue(['shared'])
     expect(await service.setDefaultProvider({ providerId: 'claude' })).toMatchObject({ data: { defaultProviderId: 'claude' } })
     expect(index.defaultProviderId).toBe('claude')
     expect(emit.mock.calls.map(([event]) => event.type)).toEqual(['default-provider-changed', 'providers-changed'])
     expect(await service.getDefaultProvider()).toMatchObject({ data: { defaultProviderId: 'claude', missingNotice: null } })
+  })
+
+  it('tells only a customer who chose a tool that it cannot be used any more', async () => {
+    const { service, index, readOptions, listAccountModels } = fixture()
+    readOptions.mockImplementation(async (_lease, provider) => provider === 'claude'
+      ? { ok: false, error: mapErrorToNativeChatError({ code: 'PROVIDER_UNAVAILABLE' }) }
+      : { ok: true, data: capabilities(provider) })
+    listAccountModels.mockImplementation(async (_lease, provider) => provider === 'dsh' ? [] : ['shared'])
+    expect(await service.getDefaultProvider()).toMatchObject({ data: { defaultProviderId: 'codex', missingNotice: null } })
+    index.defaultProviderId = 'claude'
+    expect(await service.getDefaultProvider()).toMatchObject({ data: {
+      defaultProviderId: 'codex', missingNotice: { previousValue: 'claude', fallbackValue: 'codex' },
+    } })
+  })
+
+  it('never asks to install a tool the account has no models for', async () => {
+    const { service, readOptions, listAccountModels } = fixture()
+    readOptions.mockResolvedValue({ ok: false, error: mapErrorToNativeChatError({ code: 'TOOL_NOT_INSTALLED' }) })
+    listAccountModels.mockImplementation(async (_lease, provider) => provider === 'dsh' ? [] : ['shared'])
+    const list = await service.listProviders()
+    expect(list).toMatchObject({ data: { defaultProviderId: 'codex', missingDefaultProviderNotice: null } })
+    expect(list.ok && list.data.providers.map((entry) => entry.availability)).toEqual(['not-configured', 'not-installed', 'not-installed'])
+  })
+
+  it('shares one answer per tool and folder for a few minutes, but never a failure', async () => {
+    const { service, readOptions } = fixture()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    try {
+      await Promise.all([service.getProviderOptions(codex), service.getDefaults(codex)])
+      await service.resolve(firstLease, 'codex', preferences, codex)
+      expect(readOptions).toHaveBeenCalledTimes(1)
+      await service.resolve(firstLease, 'codex', preferences, codex, '/another/project')
+      expect(readOptions).toHaveBeenCalledTimes(2)
+      clock.mockReturnValue(1_000_000 + 5 * 60_000)
+      readOptions.mockResolvedValueOnce({ ok: false, error: mapErrorToNativeChatError({ code: 'TOOL_NOT_INSTALLED' }) })
+      expect(await service.getDefaults(codex)).toMatchObject({ error: { code: 'TOOL_NOT_INSTALLED' } })
+      expect(await service.getDefaults(codex)).toMatchObject({ ok: true })
+      expect(readOptions).toHaveBeenCalledTimes(4)
+      // An answer still on its way when things change is not kept either.
+      service.forget()
+      const pending = service.getDefaults(codex)
+      service.forget('codex')
+      await pending
+      await service.getDefaults(codex)
+      expect(readOptions).toHaveBeenCalledTimes(6)
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('discards a late model response if the same user signed in again while it was pending', async () => {
@@ -279,10 +328,12 @@ describe('native chat catalog', () => {
     const { service, readOptions } = fixture()
     const invalidModel = { ...preferences, modelId: 'retired' }
     expect(await service.resolve(firstLease, 'codex', invalidModel, codex)).toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
+    service.forget()
     readOptions.mockResolvedValue({ ok: true, data: { ...capabilities('codex'), permissionModes: ['full-access'] } })
     expect(await service.resolve(firstLease, 'codex', preferences, codex)).toMatchObject({ error: { code: 'PERMISSION_MODE_REQUIRED' } })
     expect(await service.resolve(firstLease, 'codex', preferences, { ...codex, permissionMode: 'ask' }))
       .toMatchObject({ error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+    service.forget()
     readOptions.mockResolvedValue({ ok: true, data: { ...capabilities('codex'), permissionModes: [] } })
     expect(await service.getProviderOptions(codex)).toMatchObject({ error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
   })
@@ -322,6 +373,7 @@ describe('native chat catalog', () => {
       ],
     } })
     expect(JSON.stringify(result)).not.toMatch(/private|secret-token/)
+    service.forget()
     readOptions.mockResolvedValue({ ok: true, data: capabilities('claude') })
     expect(await service.getProviderOptions(codex)).toMatchObject({ error: { code: 'PROVIDER_UNAVAILABLE' } })
   })

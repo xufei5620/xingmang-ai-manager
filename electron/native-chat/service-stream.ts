@@ -33,7 +33,8 @@ export type NativeChatStreamResult =
 export interface NativeChatStream {
   start(): void
   accept(event: NativeChatGuardEvent): void
-  finish(result: NativeChatStreamResult): void
+  /** `unconfirmed`: nobody can tell whether the site has started on this turn. */
+  finish(result: NativeChatStreamResult, unconfirmed?: boolean): void
   dispose(): void
   messages(): readonly ChatMessageRecord[]
   usage(): ChatContextUsage
@@ -249,10 +250,10 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     }
   }
 
-  function finish(result: NativeChatStreamResult): void {
+  function finish(result: NativeChatStreamResult, unconfirmed = false): void {
     if (!started || closed || !current()) return
     closed = true
-    if (result.status !== 'completed' && result.reason === 'app-restarted') progress = true
+    if (unconfirmed || (result.status !== 'completed' && result.reason === 'app-restarted')) progress = true
     flush()
     if (!current()) return
     for (const [id, previous] of messages) {

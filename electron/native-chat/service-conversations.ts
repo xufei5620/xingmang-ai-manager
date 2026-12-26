@@ -7,6 +7,7 @@ import type {
 } from './service-contract'
 import type { NativeChatFolders } from './service-folders'
 import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
+import { settleStaleTurn } from './service-receipts'
 import { checkFields, reject, take, validId, type ChatScope } from './service-scope'
 import type { NativeChatStream } from './service-stream'
 
@@ -122,14 +123,14 @@ export function createConversations({ scope, catalog, store, rooms, folders, bus
     const r = room.record
     const options = take(await catalog.resolve(lease, r.providerId, r, changes(r.providerId, input), r.projectPath))
     const patch = preferences(options, scope.now())
-    await store.update(lease, draft => {
+    room.record = await store.update(lease, draft => {
       scope.check(lease)
       const entry = indexEntry(draft, r.conversationId)
       checkRoom(entry, room)
-      if (entry.activeTurnId) reject('TURN_ALREADY_RUNNING')
+      settleStaleTurn(entry, scope.now())
       Object.assign(entry, patch)
+      return structuredClone(entry)
     })
-    Object.assign(r, patch)
     scope.check(lease)
     updated(scope, lease, room)
     return options

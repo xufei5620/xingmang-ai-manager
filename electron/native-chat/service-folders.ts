@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
+import { resolveRelocatedPath } from '../relocated-folders'
 import { ensureSafeDataDirectory, findReparseComponent } from '../safe-local-data'
 import type {
   ChatDomainService, ChatErrorCode, ChatProjectFolderRef, UiAccountLease, UiResult,
@@ -183,9 +184,13 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       const before = conversationId ? await lookup(scope, conversationId) : undefined
       if (current() !== scope) return switched()
       if (conversationId && !before) return missing
-      const projectPath = await deps.chooseFolder()
+      const chosen = await deps.chooseFolder()
       if (current() !== scope) return switched()
-      if (projectPath === null) return { ok: true, data: { canceled: true, folder: null } }
+      if (chosen === null) return { ok: true, data: { canceled: true, folder: null } }
+      // Desktop or Documents may have been moved to another local drive. Settle
+      // on where it really is, then apply every check to that path unchanged.
+      // Resolving also tidies a path, which must not make an odd one acceptable.
+      const projectPath = path.resolve(chosen) === chosen ? resolveRelocatedPath(chosen) : chosen
       const fingerprint = directoryIdentity(projectPath)
       const saved = conversationId ? await lookup(scope, conversationId) : undefined
       if (current() !== scope) return switched()

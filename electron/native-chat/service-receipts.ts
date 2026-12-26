@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason, UiAccountLease } from './service-contract'
 import { checkRoom, indexEntry, optionFields, type ChatRoom } from './service-conversations'
-import type { ChatSendReceipt, NativeChatIndexStore, ServicePreferences } from './service-model'
-import { checkFields, reject, validId, type ChatScope } from './service-scope'
+import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
+import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 
@@ -39,9 +39,32 @@ export function submission(value: ChatSendMessageInput): Submission {
   return { input, digest: createHash('sha256').update(JSON.stringify(input)).digest('hex') }
 }
 
+// The interface shows this one apart from an ordinary refusal: the message may
+// or may not have reached the site, so it must not be offered as "not sent".
+const unconfirmedMessage = '未能确认上一次发送的结果，请先核对对话内容。'
+
+export class UnconfirmedSend extends ServiceFault {
+  constructor() {
+    super(failure('BACKEND_GUARD_BLOCKED', unconfirmedMessage))
+  }
+}
+
+/**
+ * A turn that is still marked as running although nothing runs it: the last
+ * write of its result failed, or the app was closed in between. It may well
+ * have done something, so its number stays taken and it counts as progress.
+ */
+export function settleStaleTurn(item: IndexedConversation, at: string): boolean {
+  if (!item.activeTurnId) return false
+  const receipt = item.receipts.find(r => r.turnId === item.activeTurnId)
+  if (receipt?.status === 'pending') receipt.status = 'interrupted'
+  Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, updatedAt: at })
+  return true
+}
+
 export function replay(previous: ChatSendReceipt, request: Submission): Accepted {
   if (request.digest !== previous.digest) reject('INVALID_INPUT', '发送编号已用于其他内容，请核对后重试。')
-  if (previous.status !== 'accepted') reject('BACKEND_GUARD_BLOCKED', '上一次发送没有确认结果，请先核对对话内容')
+  if (previous.status !== 'accepted') throw new UnconfirmedSend()
   return { accepted: true, conversationId: request.input.conversationId, turnId: previous.turnId, userMessageId: previous.userMessageId }
 }
 

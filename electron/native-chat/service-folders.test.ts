@@ -253,14 +253,41 @@ describe('native chat project folders', () => {
     expect(await service.verify(xm, item)).toBe(false)
   })
 
-  it('rejects a junction even when relocation policy would follow it, without writing through it', async () => {
-    const { root, project, service, chooseFolder, defaultProjectPath } = fixture()
-    const alias = path.join(root, 'alias')
-    fs.symlinkSync(project, alias, 'junction')
-    setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
-    chooseFolder.mockResolvedValueOnce(alias)
+  it('follows a moved Desktop to where it really is, and applies every check there', async () => {
+    const { root, service, chooseFolder, deps } = fixture()
+    const home = path.join(root, 'home')
+    const moved = path.join(root, 'D', 'Desktop')
+    fs.mkdirSync(path.join(moved, '报价'), { recursive: true })
+    fs.mkdirSync(home)
+    fs.symlinkSync(moved, path.join(home, 'Desktop'), 'junction')
+    const chosen = path.join(home, 'Desktop', '报价')
+    chooseFolder.mockResolvedValue(chosen)
+    // Without the same-user policy (an elevated run never has it) nothing is followed.
     expect(await service.selectProjectFolder()).toMatchObject(invalid)
-    defaultProjectPath.mockReturnValueOnce(path.join(alias, 'workspace'))
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: target => target.startsWith(path.join(root, 'D')) })
+    const selected = await service.selectProjectFolder()
+    expect(selected).toMatchObject({ ok: true, data: { folder: { displayName: '报价' } } })
+    if (!selected.ok) return
+    const resolved = await service.resolve(xm, selected.data.folder!.folderId)
+    expect(resolved).toMatchObject({ ok: true, data: { projectPath: path.join(moved, '报价') } })
+    expect(deps.chooseFolder).toHaveBeenCalledTimes(2)
+  })
+
+  it('still rejects a link outside home, to a refused drive, without writing through it', async () => {
+    const { root, project, service, chooseFolder, defaultProjectPath } = fixture()
+    const home = path.join(root, 'home')
+    const outside = path.join(root, 'alias')
+    fs.mkdirSync(home)
+    fs.symlinkSync(project, outside, 'junction')
+    fs.symlinkSync(project, path.join(home, 'share'), 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: () => true })
+    chooseFolder.mockResolvedValueOnce(outside)
+    expect(await service.selectProjectFolder()).toMatchObject(invalid)
+    // The policy decides about network and removable drives.
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: () => false })
+    chooseFolder.mockResolvedValueOnce(path.join(home, 'share'))
+    expect(await service.selectProjectFolder()).toMatchObject(invalid)
+    defaultProjectPath.mockReturnValueOnce(path.join(outside, 'workspace'))
     expect(await service.resolve(xm)).toMatchObject(invalid)
     expect(fs.readdirSync(project)).toEqual([])
   })

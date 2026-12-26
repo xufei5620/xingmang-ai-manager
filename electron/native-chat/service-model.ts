@@ -59,6 +59,8 @@ export interface NativeChatRuntime {
   adapter: NativeChatProviderAdapter
   beginTurn(input: { requestId: string; modelId: string | null }): Promise<void>
   endTurn(requestId: string): void
+  /** Whether anything of this turn has been handed to the site. Never reset. */
+  hasForwarded(): boolean
   getSensitiveValues(): readonly string[]
 }
 

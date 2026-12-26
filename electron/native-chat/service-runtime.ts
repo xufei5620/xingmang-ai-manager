@@ -71,6 +71,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
     const lease = Object.freeze({ siteId: owner.siteId, userId: owner.userId, sessionRevision: owner.sessionRevision })
     const siteId = lease.siteId === 'xm' ? 'solov' : 'solov-api'
     let active: Turn | null = null
+    let forwarded = false
 
     function revoke(turn: Turn): void {
       if (active !== turn) return
@@ -168,6 +169,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         }
         const signal = init.signal ? AbortSignal.any([init.signal, turn.controller.signal]) : turn.controller.signal
         signal.throwIfAborted()
+        forwarded = true
         return (deps.fetchImpl ?? globalThis.fetch)(url, { ...init, signal })
       }
     }
@@ -255,6 +257,6 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         return native.forceTerminate(input)
       },
     }
-    return { adapter, beginTurn, endTurn, getSensitiveValues }
+    return { adapter, beginTurn, endTurn, hasForwarded: () => forwarded, getSensitiveValues }
   }
 }
