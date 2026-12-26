@@ -53,6 +53,8 @@ interface AdoptDialogProps {
   /** 原来的文件夹不在了，这次另建一个。 */
   replacesMissingFolder?: boolean
   preview: GroupChatAdoptionPreview
+  /** 正在写，0 到 100。 */
+  writePercent?: number | null
   members: ReadonlyArray<GroupChatMemberOption>
   busy?: boolean
   onAdopt(input: GroupChatAdoptInput): void
@@ -60,7 +62,7 @@ interface AdoptDialogProps {
 }
 
 /** 写进项目之前一律先经过这里：新增、修改、要删的都列出来，删除另外勾。换一份预览要换 key，不沿用上一份的选择。 */
-export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onAdopt, onClose }: AdoptDialogProps) {
+export function AdoptDialog({ preview, writePercent = null, replacesMissingFolder, members, busy, onAdopt, onClose }: AdoptDialogProps) {
   const { providerId, folderName, conflicts, deletions, added, modified } = preview
   const asking = conflicts.length + deletions.length > 0
   // 用 Map：文件可以叫 constructor，空对象上查得到同名的东西。
@@ -117,7 +119,7 @@ export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onA
       )}
       <div className="group-chat-dialog-actions">
         <Button data-autofocus onClick={onClose}>取消</Button>
-        <Button variant="primary" disabled={busy} onClick={adopt}>{nothing ? '采用' : '写入'}</Button>
+        <Button variant="primary" disabled={busy} onClick={adopt}>{writePercent !== null ? `写入中 ${writePercent}%` : nothing ? '采用' : '写入'}</Button>
       </div>
     </Dialog>
   )
