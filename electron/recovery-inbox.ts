@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { createRecoveryAccount, readCurrentRecord, readRecoveryState, recoverySnapshot, requireEvidence,
   reviewMessage, RecoveryBusy, type RecoveryAccountOptions, type RecoverySession,
   type RecoverySnapshot, type VideoSource } from './recovery-account'
@@ -10,9 +11,33 @@ import type { RecoveryLegacyAsset, RecoveryRecord } from './recovery-inbox-v1'
 import type { GeneratedAiVideoAsset, RecoveryVideoFetch } from './ai-video-service'
 import type { RecoveryRoot } from './recovery-media-root'
 import { hasRecoveryVideoPrefix, recoveryVideoId } from './recovery-video-id'
+import { createFirstMediaRoot, mediaRootTablePath } from './media-root-setup'
+import {
+  adoptMediaRoot, findEarlierMediaRoots, inspectMediaRoot, refreshMediaRootLocations, type EarlierMediaRoots, type FoundMediaRoot,
+} from './media-root-find'
+import {
+  cancelMediaRootMove, continueMediaRootMove, moveMediaRoot, reconnectLostRoots, replaceLostMediaRoot, settleInterruptedMove,
+  type MediaRootMoveOptions, type MediaRootMoveResult,
+} from './media-root-move'
+import { readMediaRootTable } from './media-root-registry'
+import { takeOverRecovery, type RecoveryTakeoverOptions } from './recovery-takeover'
+import { localPathPresentSync } from './safe-local-data'
 
 interface RecoveryInboxOptions extends RecoveryAccountOptions {
   resolveLegacyVideo(userId: number, source: VideoSource, projectId: string | null, assetId: string): Promise<string>
+  /** Present only in the version that takes over. 0.2.28 reads and completes, but never starts a takeover. */
+  takeover?: RecoveryTakeoverOptions
+}
+
+export interface RecoveryTakeoverReport {
+  /** Switched over just now, rather than at an earlier login. */
+  created: boolean
+  /** Paid work that can still be fetched, once a media folder is available. */
+  waiting: number
+  /** Kept with its evidence. Never fetched or submitted again on its own. */
+  needsReview: number
+  /** 'moving': a change of folder was interrupted and waits for the customer to continue or cancel. */
+  mediaRoot: 'ready' | 'missing' | 'unavailable' | 'moving'
 }
 
 type RecoveryMode = 'classic' | 'review' | 'complete'
@@ -47,6 +72,20 @@ function sourceTask(snapshot: RecoverySnapshot, record: RecoveryRecord) {
     requireEvidence(record.asset?.origin === 'legacy' && record.asset.assetId === done.assetId && (!alias || done.requestId === alias))
   }
   return task
+}
+
+/**
+ * What the customer has to be told about. A finished row means the old app had
+ * delivered the clip: when its file is gone now, the customer deleted it or its
+ * project, and the outcome of that order is not unknown.
+ */
+export function countUnknownResults({ index, sources }: RecoverySnapshot): number {
+  const delivered = new Set((['chat-video', 'canvas-video'] as const).flatMap((source) =>
+    sources[source].finished.map(({ taskId }) => source + ':' + taskId)))
+  const records = [...index.byId.values()].filter(({ reason, source, taskId }) =>
+    reason && !(reason === 'unavailable' && delivered.has(source + ':' + taskId)))
+  // Nothing can be counted in a table that cannot be read, but it is not nothing either.
+  return records.length + Object.values(sources).filter((source) => source.damaged).length
 }
 
 export function videoByRequest(
@@ -94,7 +133,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
   function snapshot(session: RecoverySession) {
     session.assertCurrent()
     if (reading?.inbox === session.inbox && reading.revision === session.revision) return reading.result
-    const result = recoverySnapshot(session, inspectLegacy).finally(() => { if (reading?.result === result) reading = undefined })
+    const result = recoverySnapshot(session, inspectLegacy, options.takeover).finally(() => { if (reading?.result === result) reading = undefined })
     reading = { inbox: session.inbox, revision: session.revision, result }
     return result
   }
@@ -242,9 +281,110 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     }
   }
 
+  async function openMediaRoot(session: RecoverySession): Promise<'ready' | 'unavailable' | 'moving'> {
+    try {
+      if (await settleInterruptedMove(session) === 'waiting') return 'moving'
+      // Older folders count as well: the one in use may open while the disk of an
+      // earlier one came back under another number and would stay out of reach.
+      const moved = await refreshMediaRootLocations(session).catch(() => {
+        session.assertCurrent()
+        return false
+      })
+      if (moved) media = undefined
+      await rootFor(session)
+      // A disk that was given up may be back. What it holds is a bonus, never a reason to stop.
+      await reconnectLostRoots(session).catch(() => session.assertCurrent())
+      return 'ready'
+    } catch {
+      session.assertCurrent()
+      return 'unavailable'
+    }
+  }
+
+  async function takeOver(userId: number): Promise<RecoveryTakeoverReport> {
+    requireEvidence(options.takeover)
+    const session = capture(userId)
+    media = undefined // The folder may have gone since it was last opened.
+    const created = await takeOverRecovery(session, inspectLegacy, options.takeover)
+    const scan = await snapshot(session)
+    requireEvidence(scan)
+    const records = [...scan.index.byId.values()]
+    let mediaRoot: RecoveryTakeoverReport['mediaRoot'] = 'missing'
+    if (localPathPresentSync(mediaRootTablePath(session))) {
+      mediaRoot = await openMediaRoot(session)
+    }
+    session.assertCurrent()
+    return {
+      created, mediaRoot,
+      waiting: records.filter((record) => record.phase !== 'delivered' && !record.reason).length,
+      needsReview: countUnknownResults(scan),
+    }
+  }
+
+  async function chooseFirstRoot(userId: number, directory: string): Promise<void> {
+    requireEvidence(options.takeover)
+    const session = capture(userId)
+    media = undefined
+    await createFirstMediaRoot(session, directory)
+    session.assertCurrent()
+  }
+
+  async function withMediaRoot<T>(userId: number, work: (session: RecoverySession) => Promise<T>): Promise<T> {
+    requireEvidence(options.takeover)
+    const session = capture(userId)
+    try {
+      return await work(session)
+    } finally {
+      // Whatever happened, the next reader must open the table again.
+      media = undefined
+    }
+  }
+
+  // Whatever is being generated right now still has to be written to the old folder.
+  // Asked again at the moment the journal is written, because the checks before it take seconds.
+  function assertQuiet(): void {
+    if (options.takeover?.hasClassicWork() || options.takeover?.hasActiveGeneration()) {
+      throw new Error('有作品正在生成，请等它完成后再换文件夹。')
+    }
+  }
+
+  const mediaRoots = {
+    /** The folder in use, or only its name while it cannot be found. For showing, never as permission to write. */
+    describe: (userId: number): Promise<{ directory: string | null; name: string | null }> =>
+      withMediaRoot(userId, async (session) => {
+        const saved = await readMediaRootTable(session, mediaRootTablePath(session)).catch(() => null)
+        const hint = saved?.table.locations.get(saved.table.activeRootId)?.pathHint
+        const root = await recoveryRoot(session).catch(() => null)
+        session.assertCurrent()
+        // The root itself ends in the account's own subfolder. The customer chose the folder around it.
+        return { directory: root ? path.dirname(path.dirname(root.directory)) : null, name: hint?.split('/').at(-1) ?? null }
+      }),
+    move: (userId: number, directory: string, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult> =>
+      withMediaRoot(userId, async (session) => {
+        assertQuiet()
+        return moveMediaRoot(session, directory, assertQuiet, moveOptions)
+      }),
+    /** Only after the customer confirmed that the old disk is gone for good. */
+    replaceLost: (userId: number, directory: string): Promise<void> =>
+      withMediaRoot(userId, async (session) => {
+        assertQuiet()
+        await replaceLostMediaRoot(session, directory, assertQuiet)
+      }),
+    /** Folders of this account that a previous installation left on the disks. Reads only. */
+    findEarlier: (userId: number, directories: readonly string[]): Promise<EarlierMediaRoots> =>
+      withMediaRoot(userId, (session) => findEarlierMediaRoots(session, directories)),
+    continueMove: (userId: number, moveOptions?: MediaRootMoveOptions): Promise<MediaRootMoveResult | null> =>
+      withMediaRoot(userId, (session) => continueMediaRootMove(session, moveOptions)),
+    cancelMove: (userId: number): Promise<void> => withMediaRoot(userId, cancelMediaRootMove),
+    inspect: (userId: number, directory: string): Promise<FoundMediaRoot> =>
+      withMediaRoot(userId, (session) => inspectMediaRoot(session, directory)),
+    adopt: (userId: number, directory: string): Promise<void> =>
+      withMediaRoot(userId, (session) => adoptMediaRoot(session, directory)),
+  }
+
   function captureAuthorization(userId: number) { return capture(userId).assertCurrent }
   return {
-    capture, snapshot, video, resolveVideo, captureAuthorization,
+    capture, snapshot, video, resolveVideo, captureAuthorization, takeOver, chooseFirstRoot, mediaRoots,
     images: { currentUserId, capture: captureAuthorization, inspect, flush },
   }
 }

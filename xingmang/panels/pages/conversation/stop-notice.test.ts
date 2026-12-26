@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest'
+import type { ChatErrorCode } from '../../../core/chat-contract'
+import { describeRecharged, describeStop } from './stop-notice'
+
+function buttons(code: ChatErrorCode, hasProgress: boolean): ReadonlyArray<string> {
+  return describeStop({ code, hasProgress, providerName: 'Codex' }).actions.map(({ id }) => id)
+}
+
+describe('why an answer stopped', () => {
+  it('offers to start over only when nothing was done yet', () => {
+    for (const code of ['PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'APP_RESTARTED', 'TOOL_EXITED', 'UNSUPPORTED'] as const) {
+      expect(buttons(code, false), code).toEqual(['retry'])
+      expect(buttons(code, true), code).toEqual(['continue'])
+    }
+    expect(describeRecharged('¥1.00', true).actions[0]?.id).toBe('continue')
+  })
+
+  it('never offers to resend when it is unknown whether the message arrived', () => {
+    expect(buttons('BACKEND_GUARD_BLOCKED', false)).toEqual([])
+    expect(buttons('BACKEND_GUARD_BLOCKED', true)).toEqual([])
+  })
+
+  it('goes by the stop reason when there is no error code', () => {
+    expect(describeStop({ reason: 'insufficient-balance', hasProgress: true, providerName: 'Codex' }).title).toBe('余额不足')
+    expect(describeStop({ reason: 'tool-exited', hasProgress: true, providerName: 'Codex' }).detail).toBe('Codex 已退出，未完成的部分需要手动继续')
+  })
+
+  it('never shows an error code to the customer', () => {
+    const codes: ReadonlyArray<ChatErrorCode> = ['INVALID_INPUT', 'TURN_MISMATCH', 'MODEL_UNAVAILABLE', 'CONTEXT_FULL', 'UNAUTHENTICATED']
+    for (const code of codes) {
+      const { title, detail = '' } = describeStop({ code, hasProgress: false, providerName: 'Codex' })
+      expect(`${title}${detail}`).not.toMatch(/[A-Z]{3,}|_/)
+    }
+  })
+})

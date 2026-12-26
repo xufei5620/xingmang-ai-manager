@@ -1,0 +1,112 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { Button } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import type { PendingMessageView } from './types'
+import { usePendingAction } from './use-pending-action'
+
+export interface PendingMessageActions {
+  /** 开始改：主程序从这一刻起不发，装好了也等着。 */
+  onEdit(): void | Promise<void>
+  onSaveEdit(text: string): void | Promise<void>
+  onCancelEdit(): void | Promise<void>
+  /** 撤回以后，原话和文件都回到首页的输入框里。 */
+  onWithdraw(): void | Promise<void>
+}
+
+interface PendingMessageProps extends PendingMessageActions {
+  message: PendingMessageView
+  editing: boolean
+  /** 发不出去或装不上：写“未发送”。 */
+  stopped: boolean
+  /** 已经在往外发了，这时候改和撤回都来不及。 */
+  sending: boolean
+}
+
+function MessageEditor({ text, onSave, onCancel }: { text: string; onSave(text: string): void | Promise<void>; onCancel(): void | Promise<void> }) {
+  const [draft, setDraft] = useState(text)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const { pending, run } = usePendingAction()
+
+  useEffect(() => {
+    const element = input.current
+    if (!element) return
+    element.focus()
+    element.setSelectionRange(element.value.length, element.value.length)
+  }, [])
+
+  function save() {
+    if (!draft.trim()) {
+      input.current?.focus()
+      return
+    }
+    run(() => onSave(draft.trim()))
+  }
+
+  function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    // 输入法选字时的回车和 Esc 是给输入法的。
+    if (event.nativeEvent.isComposing) return
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      run(onCancel)
+    } else if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      save()
+    }
+  }
+
+  return (
+    <div className="first-run-editor">
+      <textarea ref={input} rows={3} readOnly={pending} value={draft} aria-label="修改内容" onChange={(event) => setDraft(event.target.value)} onKeyDown={handleKey} />
+      <span>
+        <Button aria-disabled={pending || undefined} onClick={() => run(onCancel)}>取消</Button>
+        <Button variant="primary" aria-disabled={pending || !draft.trim() || undefined} onClick={save}>保存</Button>
+      </span>
+    </div>
+  )
+}
+
+/** 还没发出去的那一条，虚线框。始终只有这一条，能改，能撤回。 */
+export function PendingMessage(props: PendingMessageProps) {
+  const { message, editing, stopped, sending } = props
+  // 可能已经发出去了：改了再发会多花一次钱，只留撤回。
+  const unconfirmed = message.failure === 'unconfirmed'
+  const { pending, run } = usePendingAction()
+  const editButton = useRef<HTMLButtonElement>(null)
+  const wasEditing = useRef(editing)
+
+  // 改完以后光标回到“修改”，不然键盘用户会掉回页面最上面。
+  useEffect(() => {
+    if (wasEditing.current && !editing) editButton.current?.focus()
+    wasEditing.current = editing
+  }, [editing])
+
+  return (
+    <>
+      {message.sampleLabel && <span className="first-run-sample"><Icon name="flask-conical" size={15} /><span>{message.sampleLabel}</span></span>}
+      <div className="first-run-message">
+        {editing ? <MessageEditor text={message.text} onSave={props.onSaveEdit} onCancel={props.onCancelEdit} /> : (
+          <>
+            <div className="first-run-bubble">
+              {message.text}
+              {message.attachments.length > 0 && (
+                <span className="first-run-files">
+                  {message.attachments.map(({ id, name, image }) => <span key={id} title={name}><Icon name={image ? 'image' : 'file-text'} size={15} /><span>{name}</span></span>)}
+                </span>
+              )}
+            </div>
+            <div className="first-run-message-actions">
+              <span className={stopped ? 'stopped' : undefined} role="status">{sending ? '正在发送' : unconfirmed ? '未能确认' : stopped ? '未发送' : '待发送'}</span>
+              {!sending && (
+                <>
+                  <i />
+                  {!unconfirmed && <button ref={editButton} type="button" aria-disabled={pending || undefined} onClick={() => run(props.onEdit)}>修改</button>}
+                  <button type="button" aria-disabled={pending || undefined} onClick={() => run(props.onWithdraw)}>撤回</button>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </>
+  )
+}

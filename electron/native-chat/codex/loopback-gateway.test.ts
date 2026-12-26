@@ -352,6 +352,20 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
       code: 'NETWORK_ERROR',
     })
 
+    // A dropped line keeps its own cause, and is not mistaken for an answer of the site.
+    const cutGateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-secret-cut-999' }),
+      fetchImpl: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }) },
+    })
+    openGateways.push(cutGateway)
+    await fetch(`${cutGateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cutGateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(cutGateway.getLastUpstreamError()).toMatchObject({ statusCode: 502, code: 'NETWORK_ERROR', kind: 'ECONNRESET' })
+
     // 2. Timeout -> 408 / NETWORK_ERROR
     const slowUpstream = await startFakeUpstream(() => {
       // Never respond within timeoutMs

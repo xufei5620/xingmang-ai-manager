@@ -114,6 +114,18 @@
 - `canvas-run-service.ts` — 运行的启动、取消与发布：同账号同窗口同项目的运行串行、节点加锁，限制并行运行数与单次运行的远程生成上限（防一次点击扣出大额费用），把事件推给画布窗口；推送失败不影响已落盘的运行，也不会重放付费节点
 - `canvas-run-store.ts` — 按账号存运行记录、节点结果缓存与产物来源清单，有保留上限；解析好的状态留在内存里，进度只改内存、最迟 2 秒合并写盘（R-1），文件被别人改过就以文件为准；账号初始化时对账素材（`reconcileAssets`）；`resolveAssetOrigin` 在运行记录里找交出过某张图的那次尝试，给引擎核对「画布上那张图」能不能复用，只在核对通过后才读图
 - `canvas-run-download-recovery.ts` — 画布生图下载中断后，按原请求号用内存里保留的链接重新下载，将结果补回运行记录
+- `recovery-takeover.ts` — 1.0 首次接管老账号：旧视频任务、没存盘的图在暂存目录里登记完，再一次改名启用；中途断电、盘满、切号都仍由旧流程管，旧文件只读不改
+- `recovery-stored-clips.ts` — 接管时查旧作品库里有没有「存好了却没登记」的同一段视频，有就留待核对，不再取第二份
+- `media-root-setup.ts` — 登记账号的第一个素材文件夹（标记、清单、根表，根表最后写）；格式与 0.2.28 的 `recovery-media-root.ts` 互读
+- `media-root-registry.ts` — 素材文件夹根表、账号清单、文件夹标记的读写格式，和按标记在本机内置盘里找文件夹
+- `media-root-move.ts` — 换素材文件夹：整份复制核对后一次改名、换根表；失败当场退回，断电后继续或取消；旧文件夹只读不改
+- `media-root-find.ts` — 找回原来的素材文件夹：系统给硬盘换了编号时自动跟上，客户挪过位置、根表丢了时核对后重新登记
+- `media-root-choice.ts` — 推荐放素材的文件夹（最空的内置非系统盘），认出同步盘和系统盘好提醒
+- `media-storage/` — 素材文件夹给新界面用的主进程服务：登录后接管、选位置、搬家进度、继续或取消、找回；只把盘符和文件夹名给界面，契约在 `xingmang/core/storage-contract.ts`，接线在 `bootstrap/ui-domains/storage.ts`
+- `vault-copy-target.ts` — 历史保险箱「另存一份」接到真的素材文件夹，用同一把锁、同一份清单
+- `generation-desk.ts` — 1.0 扣费生图、生视频的唯一出口：先登记再发，一单只发一次；自动任务每分钟 12 次用共用的计数器排队、连败 3 次或满 1 小时停下；没存下的作品重新保存或取回，不重发
+- `generation-records.ts` / `generation-store.ts` — 请求记录（跟素材文件夹走）、防重账本（留在应用数据里）、自动运行状态的格式和读写
+- `generation-results.ts` — 生成结果先暂存、再存进素材文件夹并登记；发请求前真写一次试目录能不能写
 - `canvas-node-executors.ts` — 把运行引擎的 text / image / video 节点接到主进程的文本补全、图片服务、视频服务上；漫剧解析节点用 `drama-parse-prompt.ts` 发提示、`drama-parse.ts` 校验结果
 - `canvas-run-preparations.ts` — 视频抽帧节点的「页面抽、主进程核对」（画布完善第 7 条第二步）：主进程不解视频，执行器先核对视频是这个账号的、不超过 32 MB（只读文件头），再发 `run-waiting`（带 `framePreparations`）请画布抽那一帧；`CanvasRunPreparationBroker` 只收自己发出去、还在等的那次运行那个编号，同一个账号、一次，PNG 按文件头认、20 MB、边长 4096、1677 万像素以内（跟网页版同一套数）才存进当前项目素材库、来源记「导入」；两分钟没交回来、点停止、页面说抽不出来都让节点失败。画布经 `canvas-host:complete-run-preparation` 交回（只交编号和 PNG 字节，失败不带字），`canvas-run-service.ts` 的 `completePreparation` 另核对是这个窗口这个账号起的运行。抽帧那一步由内核 kernel-v0.1.9 起的 `runtime/host-run-preparations.ts` 做（读视频、解帧、交 PNG），开关 `features.frameExtract` 随它打开；关掉时解析器照旧拒抽帧节点，引擎也不会把它交给生视频执行器。第三步的图片工具走同一条路：`expectImages` 收 `kind: 'image'` 的 1 到 16 张 PNG，张数、长宽要跟节点参数对上（自动尺寸的拼图除外），单张 20 MB、边长 4096、合计 64 MB / 3355 万像素；`createCanvasImageToolProcessing` 先核对来源图是这个账号这个项目的、单张 20 MB 合计 64 MB，再等页面交图、按顺序存成「导入」的素材。做图那一步由内核 kernel-v0.1.11 起的同一个 `runtime/host-run-preparations.ts` 做（读来源图、按参数处理、交 PNG），开关 `features.imageTools` 随它打开；关掉时解析器照旧按名字拒这几种节点。宫格裁剪一个节点交回「行 × 列」张切片：张数照参数核、不核尺寸，每张记第几格（`outputIndex`），缓存里一份全留着（`CanvasRunCacheEntry.candidates`，老版本只读第一张）；单根连线往下传节点上选中的那一格（`imageOutputIndex`，不进指纹，跟网页版一样），`out:images` 批量口按顺序传全部切片
 - `canvas-image-tools.ts` — 图片工具节点（画布完善第 7 条第三步：裁剪、拼图、宫格裁剪、平铺、图层合成，对比和全景只原样传图）：节点上的图片处理参数原样收、不解读，只量大小（256 KB、内核同样的 40 层深、跟整张图共用的预算、不许出现像密钥的键），从里面读出核对结果要用的张数（宫格裁剪是行 × 列，各 1 到 4）和输出宽高、有没有图层编组；拼图顺序、平铺选图照内核的写法解析，`orderCanvasCollageSources` / `selectCanvasTileSource` 按「连线 + 第几张」排序和挑图。参数里的配方可能很大，运行文件里不存（`canvas-run-store.ts` 存盘前去掉，等待事件也去掉），`canvas-run-service.ts` 在内存里记着、列运行记录时补上
@@ -140,6 +152,8 @@
 ### AI 服务（聊天、生图、生视频，与 CLI 共用同一账号额度）
 - `ai-chat-protocol.ts` — AI 请求的协议层：端点（`/v1/chat/completions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos`）、各种上限、型号能力表 `resolveAiModelCapability` 与请求体构造；聊天、生图、生视频、画布指纹和执行器都依赖它
 - `ai-chat-service.ts` — 主进程的流式聊天：连接、空闲、总时长三道超时（长思考模型几分钟不出字也不截断，Q43），事件/输出/响应体都有字节上限，按窗口限并发；附图在主进程按账号读回转成 data URI；`completeOnce` 供画布文本节点和视频剪辑页的分镜用，没有窗口、不进并发表，但 `cancelAll`（换账号、退出登录）照样停它。Key 经 `chat-credential-coordinator.ts` 拿，渲染层只发"请求"
+- `unattended-model/` — 没人看着时直接请求一次模型（Bot、每日邮件用）：不带工具、不自动重发，失败分「确定没发出去」「对方拒绝」「结果不明」三种；`families.ts` 按型号系列挑分组和型号，该用的分组没读到就停下，不换别的。
+- `bootstrap/ui-domains/unattended.ts` — 没人看着的几个领域（Bot、每日邮件、自动任务）共用的模型入口和 60 秒计数器，用 `resolveUnattendedParts(environment)` 拿
 - `ai-answer-cut-off.ts` — 回答没写完就停了（到了长度上限 / 被内容审核拦下）的判定：`resolveAnswerCutOff` 认 `finish_reason`，流式聊天把它放进 `complete` 事件的 `cutOff`、聊天页在回答下方提示；`completeOnce` 碰到就抛 `AiAnswerCutOffError`，不把半截当整段交给画布节点和分镜（D10）
 - `ai-image-service.ts` — 生图与改图（multipart `/v1/images/edits`）：用有界队列限并发、可取消，响应体有上限；发请求前先试写保存位置，写不进就在扣费之前停下
 - `ai-image-model-catalog.ts` / `ai-image-download-messages.ts` — 图片模型能力位与系列/别名目录、生图扣费后下载失败的统一中文提示（均零依赖，渲染层值导入，I6）
