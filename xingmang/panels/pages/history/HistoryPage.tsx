@@ -3,6 +3,7 @@ import { PageHeader } from '../../app/PageHeader'
 import emptyPicture from '../../assets/illustrations/empty-bird.png'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, MenuRow, Segmented, type SegmentedOption } from '../../ui/controls'
+import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
@@ -25,8 +26,8 @@ export interface HistoryPageActions {
   onRename?(id: string, title: string): void
   onPin?(id: string, pinned: boolean): void
   onExport?(id: string): void
-  /** 删了要能撤销，提示条由外面给。 */
-  onDelete?(id: string): void
+  /** 只从星芒的列表里拿掉，工具自己的记录还在。确认框由这一页给，点了确认才叫。 */
+  onRemove?(id: string): void
 }
 
 export interface HistoryPageProps {
@@ -84,14 +85,16 @@ interface RowProps {
   updatedLabel: string
   renaming: boolean
   onRenamingChange(renaming: boolean): void
+  /** 点了“从列表移除”，还没确认。 */
+  onRemoving(): void
   actions: HistoryPageActions
 }
 
-function RowMenu({ entry: { id, title, pinned }, onRenamingChange, actions }: Omit<RowProps, 'updatedLabel' | 'renaming'>) {
+function RowMenu({ entry: { id, title, pinned, status }, onRenamingChange, onRemoving, actions }: Omit<RowProps, 'updatedLabel' | 'renaming'>) {
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
-  const { onRename, onPin, onExport, onDelete } = actions
-  if (!onRename && !onPin && !onExport && !onDelete) return null
+  const { onRename, onPin, onExport, onRemove } = actions
+  if (!onRename && !onPin && !onExport && !onRemove) return null
   function choose(action: () => void) {
     setOpen(false)
     action()
@@ -105,9 +108,9 @@ function RowMenu({ entry: { id, title, pinned }, onRenamingChange, actions }: Om
             {onRename && <MenuRow icon="pencil" label="重命名" onSelect={() => choose(() => onRenamingChange(true))} />}
             {onPin && <MenuRow icon={pinned ? 'pin-off' : 'pin'} label={pinned ? '取消置顶' : '置顶'} onSelect={() => choose(() => onPin(id, !pinned))} />}
             {onExport && <MenuRow icon="download" label="导出对话" onSelect={() => choose(() => onExport(id))} />}
-            {onDelete && (
-              <div className="history-delete">
-                <MenuRow icon="trash-2" label="删除" onSelect={() => choose(() => onDelete(id))} />
+            {onRemove && (
+              <div className="history-remove">
+                <MenuRow icon="trash-2" label="从列表移除" disabled={status?.kind === 'running'} hint={status?.kind === 'running' ? '进行中' : undefined} onSelect={() => choose(onRemoving)} />
               </div>
             )}
           </PopoverCard>
@@ -118,7 +121,7 @@ function RowMenu({ entry: { id, title, pinned }, onRenamingChange, actions }: Om
 }
 
 function Row(props: RowProps) {
-  const { entry, updatedLabel, renaming, onRenamingChange, actions } = props
+  const { entry, updatedLabel, renaming, onRenamingChange, onRemoving, actions } = props
   const { id, title, summary, provider, icon = 'message-circle', background, status, pinned } = entry
   const action = actionLabel(status)
   const opener = useRef<HTMLButtonElement>(null)
@@ -146,7 +149,7 @@ function Row(props: RowProps) {
       {status && <StatusLabel status={status} />}
       {action && <Button aria-label={`${action} ${title}`} onClick={() => actions.onOpen(id)}>{action}</Button>}
       <time className="history-time" dateTime={entry.updatedAt}>{updatedLabel}</time>
-      <RowMenu entry={entry} onRenamingChange={onRenamingChange} actions={actions} />
+      <RowMenu entry={entry} onRenamingChange={onRenamingChange} onRemoving={onRemoving} actions={actions} />
     </li>
   )
 }
@@ -186,6 +189,19 @@ function ProviderMenu({ providers, providerId, onChange }: ProviderMenuProps) {
   )
 }
 
+function RemoveDialog({ entry: { title, provider }, onClose, onConfirm }: { entry: HistoryEntry; onClose(): void; onConfirm(): void }) {
+  return (
+    <Dialog label="从列表移除" width={420} className="history-remove-dialog" onClose={onClose}>
+      <h2>从列表移除“{title}”？</h2>
+      <p>仅从星芒 AI 的列表中移除，不会删除 {provider.name} 中的记录。</p>
+      <div className="xm-dialog-actions">
+        <Button data-autofocus onClick={onClose}>取消</Button>
+        <Button variant="danger" onClick={onConfirm}>移除</Button>
+      </div>
+    </Dialog>
+  )
+}
+
 function Empty({ label }: { label: string }) {
   return <div className="history-empty"><img src={emptyPicture} height={150} alt="" /><b>{label}</b></div>
 }
@@ -213,6 +229,7 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
   const [providerId, setProviderId] = useState<string>()
   const [text, setText] = useState('')
   const [renamingId, setRenamingId] = useState<string>()
+  const [removing, setRemoving] = useState<HistoryEntry>()
   const end = useRef<HTMLDivElement>(null)
   const searchId = useId()
   const entries = state.status === 'ready' ? state.entries : undefined
@@ -243,7 +260,7 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
             {shown && (
               <div className="history-card">
                 {shown.length > 0
-                  ? <ul>{shown.map((entry) => <Row key={entry.id} entry={entry} updatedLabel={formatUpdatedAt(entry.updatedAt, current)} renaming={renamingId === entry.id} onRenamingChange={(renaming) => setRenamingId(renaming ? entry.id : undefined)} actions={actions} />)}</ul>
+                  ? <ul>{shown.map((entry) => <Row key={entry.id} entry={entry} updatedLabel={formatUpdatedAt(entry.updatedAt, current)} renaming={renamingId === entry.id} onRenamingChange={(renaming) => setRenamingId(renaming ? entry.id : undefined)} onRemoving={() => setRemoving(entry)} actions={actions} />)}</ul>
                   : !hasMore && <Empty label={text.trim() ? '未找到相关对话' : emptyLabels[filter]} />}
               </div>
             )}
@@ -251,6 +268,10 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
           </div>
         </ScrollArea>
       </div>
+      {removing && <RemoveDialog entry={removing} onClose={() => setRemoving(undefined)} onConfirm={() => {
+        setRemoving(undefined)
+        actions.onRemove?.(removing.id)
+      }} />}
     </div>
   )
 }

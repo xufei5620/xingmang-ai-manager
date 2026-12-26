@@ -17,6 +17,8 @@ import type { NoticeActionId } from './stop-notice'
 import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './TranscriptView'
 import { groupTurns } from './transcript'
 import { useTranscriptScroll } from './use-transcript-scroll'
+import { WorkPanel } from './WorkPanel'
+import { collectChanges } from './work-panel'
 
 export type ConversationState =
   | { status: 'loading' }
@@ -67,6 +69,8 @@ export interface ConversationPageProps extends StopProgress {
   diffs: Readonly<Record<string, FileDiff>>
   isSystemOpenable(relativePath: string): boolean
   actions: ConversationPageActions
+  /** 一打开就把右边的“文件、过程”摊开。平时收着，改过文件以后标题栏上才有按钮。 */
+  workPanelOpen?: boolean
   /** 只有截图比对时才给，平时用电脑的时间。 */
   now?(): number
 }
@@ -156,10 +160,12 @@ export function ConversationPage(props: ConversationPageProps) {
   const { state, composer, outgoing, actions, earlier, rechargedBalanceLabel, installPercent } = props
   const [menu, setMenu] = useState<ConversationComposerMenu | null>(null)
   const [reopenedId, setReopenedId] = useState<string>()
+  const [panelOpen, setPanelOpen] = useState(props.workPanelOpen ?? false)
   const view = useRef<HTMLDivElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const detail = state.status === 'ready' ? state.detail : undefined
   const turns = useMemo(() => groupTurns(detail?.messages ?? []), [detail?.messages])
+  const changes = useMemo(() => collectChanges(detail?.messages ?? []), [detail?.messages])
   const { provider } = composer
   const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
   const identity = { providerName: provider.name, providerLogo: provider.logo, modelName }
@@ -199,6 +205,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
   const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
 
+  const hasPanel = props.header !== undefined && changes.items.length > 0
+
   function drawFooter(): ReactNode {
     if (!detail) return undefined
     if (request?.kind === 'permission') return <ApprovalCard key={request.requestId} approval={request.approval} {...identity} busy={busy} onOpenFolder={actions.onOpenFolder} onStop={composer.onStop} onDeny={() => actions.onApproval(request.requestId, 'deny')} onAllow={() => actions.onApproval(request.requestId, 'allow-once')} />
@@ -229,7 +237,8 @@ export function ConversationPage(props: ConversationPageProps) {
       <ConversationFrame
         header={props.header}
         viewRef={view}
-        actions={<>{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
+        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
+        actions={<>{hasPanel && <IconButton className="conversation-panel-toggle" icon={panelOpen ? 'panel-left-close' : 'panel-left-open'} iconSize={18} label="文件和过程" aria-expanded={panelOpen} onClick={() => setPanelOpen(!panelOpen)} />}{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
         footer={drawFooter()}
         floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}
       >
