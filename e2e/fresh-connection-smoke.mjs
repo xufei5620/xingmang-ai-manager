@@ -163,6 +163,9 @@ async function main() {
     const target = freshSession()
     const call = chromiumSessionFetch(target)
     await target.setProxy({ proxyRules: '127.0.0.1:' + proxyPort + ',direct://', proxyBypassRules: '<-loopback>' })
+    // setProxy 答应得比真正生效早：机器忙的时候，紧跟着发的请求百里挑一还照旧设置直接出去。问一次代理，等它生效。
+    // 扣费的请求不会这样，每次发之前都问过代理、关过旧连接。
+    assert.equal(await target.resolveProxy(plain), 'PROXY 127.0.0.1:' + proxyPort + ';DIRECT')
     await warmUp(call, plain)
     assert.equal(proxied, 1)
     await (await call(plain + '/chat', post('paid'))).text()
