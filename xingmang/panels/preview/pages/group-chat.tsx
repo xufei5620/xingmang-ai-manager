@@ -1,0 +1,103 @@
+import { useState } from 'react'
+import type { GroupChatView } from '../../../core/group-chat-contract'
+import { mockGroupChatAdoptionPreview } from '../../../core/mocks/group-chat-mock'
+import { emptyFollowUpDraft, emptyGroupChatDraft, groupChatFixtures, groupChatInspections, groupChatMembers, groupChatProjects, samplePicture, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
+import { composerProviders, composerSelections } from '../../fixtures/home'
+import { GroupChatPage } from '../../pages/group-chat/GroupChatPage'
+import type { GroupChatDraft, GroupChatFollowUpDraft } from '../../pages/group-chat/types'
+import { settleSelection } from '../../pages/home/composer-state'
+import type { ComposerSelection } from '../../pages/home/types'
+import { definePreviewPage, type PreviewContext } from '../preview-page'
+
+const codex = composerProviders.find(({ id }) => id === 'codex')
+const codexSelection = composerSelections.codex
+
+function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; context: PreviewContext }) {
+  const [state, setState] = useState(fixture)
+  const [selection, setSelection] = useState<ComposerSelection>({ ...codexSelection, usedPercent: 9 })
+  const [followUps, setFollowUps] = useState<Readonly<Record<string, GroupChatFollowUpDraft>>>({})
+  const followUpDraftOf = (groupId: string) => followUps[groupId] ?? emptyFollowUpDraft
+  const { groups, currentGroupId, draft, dialog } = state
+  const change = (next: Partial<GroupChatFixture>) => setState((current) => ({ ...current, ...next }))
+  const updateGroup = (groupId: string, update: (group: GroupChatView) => GroupChatView) => setState((current) => ({ ...current, groups: current.groups.map((group) => group.groupId === groupId ? update(group) : group) }))
+  function changeDraft(next: Partial<GroupChatDraft>) {
+    const folder = next.folder ?? draft.folder
+    change({ draft: { ...draft, ...next }, inspection: folder.kind === 'project' ? groupChatInspections[folder.folderId] ?? null : null })
+  }
+  return (
+    <GroupChatPage
+      openFeatures={context.openFeatures}
+      back={context.back}
+      members={groupChatMembers}
+      groups={groups}
+      projects={groupChatProjects}
+      currentGroupId={currentGroupId}
+      draft={draft}
+      inspection={state.inspection}
+      voice={{ status: 'ready' }}
+      dialog={dialog}
+      tuning={codex && { provider: codex, selection, onChange: (next) => setSelection((current) => ({ ...current, ...settleSelection(codex, { ...current, ...next }) })) }}
+      pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)}
+      filesOf={() => sampleVersionFiles}
+      onNew={() => change({ currentGroupId: null, draft: emptyGroupChatDraft, inspection: null })}
+      onOpenGroup={(groupId) => change({ currentGroupId: groupId })}
+      onDraftChange={changeDraft}
+      onBrowseFolder={() => changeDraft({ folder: { kind: 'project', folderId: 'workshop-photos' } })}
+      onUpload={context.notYet}
+      onStart={() => setState(groupChatFixtures.running)}
+      onCancelStart={() => setState({ ...groupChatFixtures.drafting, draft })}
+      followUpDraftOf={followUpDraftOf}
+      onFollowUpDraftChange={(groupId, next) => setFollowUps((current) => ({ ...current, [groupId]: { ...current[groupId] ?? emptyFollowUpDraft, ...next } }))}
+      onFollowUp={context.notYet}
+      onResume={context.notYet}
+      onStop={(groupId, providerId) => updateGroup(groupId, (group) => ({ ...group, members: group.members.map((member) => member.state === 'running' && (providerId === undefined || member.providerId === providerId) ? { ...member, state: 'stopped', activity: null } : member) }))}
+      onRespond={context.notYet}
+      onSelectVersion={context.notYet}
+      onPreviewAdoption={(groupId, { providerId, version }) => change({ dialog: { kind: 'adopt', preview: { ...mockGroupChatAdoptionPreview, groupId, providerId, version } } })}
+      onBrowseDestination={context.notYet}
+      onAdopt={() => {
+        if (dialog?.kind !== 'adopt') return
+        const { groupId, providerId, version } = dialog.preview
+        updateGroup(groupId, (group) => ({ ...group, adoption: { providerId, version } }))
+        change({ dialog: null })
+        context.notify({ text: `已将 ${groupChatMembers.find((member) => member.providerId === providerId)?.displayName} 的版本保存到“${dialog.preview.folderName}”` })
+      }}
+      onUndo={(groupId) => { updateGroup(groupId, (group) => ({ ...group, unrestoredFiles: [] })); change({ dialog: null }) }}
+      onRequestDelete={(groupId) => {
+        const group = groups.find((item) => item.groupId === groupId)
+        if (group) change({ dialog: { kind: 'delete', title: group.title, preview: { groupId, totalBytes: 640 * 1024 ** 2, unusedVersions: group.members.filter(({ versions, providerId }) => versions.length > 0 && providerId !== group.adoption?.providerId).map(({ providerId }) => ({ providerId, version: 1 })) } } })
+      }}
+      onDelete={(groupId) => change({ groups: groups.filter((group) => group.groupId !== groupId), currentGroupId: currentGroupId === groupId ? null : currentGroupId, dialog: null })}
+      onDialogClose={() => change({ dialog: null })}
+      onOpenFolder={context.notYet}
+      onOpenProjectFile={context.notYet}
+      onOpenVersionFile={context.notYet}
+      onCopy={() => context.notify({ text: '已复制' })}
+      onVoice={context.notYet}
+    />
+  )
+}
+
+export default definePreviewPage<GroupChatFixture>({
+  id: 'group-chat',
+  place: 'main',
+  data: groupChatFixtures.drafting,
+  scenarios: {
+    应用3_AI群聊_1新建: { data: groupChatFixtures.drafting },
+    应用3_AI群聊_2文件夹过大: { data: groupChatFixtures.tooLarge },
+    应用3_AI群聊_2含密钥文件: { data: groupChatFixtures.secrets },
+    应用3_AI群聊_3准备文件: { data: groupChatFixtures.preparing },
+    应用3_AI群聊_4进行中: { data: groupChatFixtures.running },
+    应用3_AI群聊_5已完成: { data: groupChatFixtures.done },
+    应用3_AI群聊_6已采用: { data: groupChatFixtures.adopted },
+    应用3_AI群聊_7文件冲突: { data: groupChatFixtures.conflicts },
+    应用3_AI群聊_8撤销结果: { data: groupChatFixtures.undone },
+    应用3_AI群聊_9生成失败: { data: groupChatFixtures.failed },
+    应用3_AI群聊_仅提问: { data: groupChatFixtures.answers },
+    应用3_AI群聊_选择文件夹: { data: groupChatFixtures.drafting, open: '新建文件夹' },
+    应用3_AI群聊_展开对话: { data: groupChatFixtures.done, open: ['展开 花店官网', '展开 每日销售报表'] },
+    应用3_AI群聊_全屏查看: { data: groupChatFixtures.done, open: '全屏预览 Claude Code' },
+    应用3_AI群聊_深色: { theme: 'dark', data: groupChatFixtures.runningLater, open: '展开 花店官网' },
+  },
+  draw: (fixture, context) => <GroupChatPreview fixture={fixture} context={context} />,
+})

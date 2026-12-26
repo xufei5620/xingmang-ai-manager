@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict'
+
+export default function register({ check, open }) {
+  const openGroupChat = (scenario) => open(`应用3_AI群聊_${scenario}`, '.group-chat-main')
+
+  check('every group chat state fits a 960x560 window with its buttons in reach', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    for (const scenario of ['1新建', '2文件夹过大', '2含密钥文件', '3准备文件', '4进行中', '5已完成', '6已采用', '7文件冲突', '8撤销结果', '仅提问', '全屏查看']) {
+      await openGroupChat(scenario)
+      const result = await page.evaluate(() => {
+        // 并排的卡片本来就要横着滑，滑得到就行；别的按钮都要看得见。
+        const outside = [...document.querySelectorAll('.group-chat-main button, [role="dialog"] button')].filter((button) => {
+          const box = button.getBoundingClientRect()
+          return box.width > 0 && !button.closest('.group-chat-cards, .group-chat-aside, .xm-scroll-view, .group-chat-preparing') && (box.left < 0 || box.right > innerWidth || box.bottom > innerHeight)
+        })
+        return { sideways: document.documentElement.scrollWidth > innerWidth, outside: outside.map((button) => button.textContent || button.title) }
+      })
+      assert.deepEqual(result, { sideways: false, outside: [] }, scenario)
+    }
+  })
+
+  check('the last of several versions can be scrolled to from the list on the left', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openGroupChat('4进行中')
+    await page.getByRole('button', { name: '展开 花店官网', exact: true }).click()
+    await page.getByTitle('查看 Claude Code', { exact: true }).first().click()
+    await page.waitForFunction(() => {
+      const box = document.querySelector('.group-chat-main [data-provider="claude"]').getBoundingClientRect()
+      return box.right <= innerWidth
+    }, undefined, { timeout: 2000 })
+  })
+
+  check('Escape leaves the enlarged version, and Tab cannot reach what it covers', async (page) => {
+    await openGroupChat('5已完成')
+    await page.getByRole('button', { name: '全屏预览 Claude Code', exact: true }).click()
+    const zoomed = page.locator('.group-chat-card.zoomed')
+    await zoomed.waitFor()
+    const covered = () => page.getByPlaceholder('补充修改要求').evaluate((element) => element.closest('[inert]') !== null)
+    assert.equal(await covered(), true)
+    await page.keyboard.press('Escape')
+    await zoomed.waitFor({ state: 'detached' })
+    assert.equal(await covered(), false)
+  })
+
+  check('adopting keeps both copies and deletes nothing unless the customer changes it, and starts on Cancel', async (page) => {
+    await openGroupChat('5已完成')
+    await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()
+    const dialog = page.getByRole('dialog')
+    assert.equal(await dialog.getByRole('radio', { name: '保留两份', checked: true }).count(), 2)
+    assert.equal(await dialog.getByRole('checkbox', { name: '同时删除' }).getAttribute('aria-checked'), 'false')
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '取消')
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.group-chat-card.featured').count(), 0)
+  })
+
+  check('deleting a group says how much goes away and which versions were never adopted', async (page) => {
+    await openGroupChat('6已采用')
+    await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()
+    await page.getByRole('button', { name: '更多，花店官网', exact: true }).click()
+    await page.getByRole('menuitem', { name: '删除' }).click()
+    const dialog = page.getByRole('dialog', { name: '删除“花店官网”' })
+    assert.match(await dialog.textContent(), /释放 640 MB。已采用到项目的文件不受影响。.*DeepSeek 版本 1Claude Code 版本 1/)
+    await dialog.getByRole('button', { name: '删除', exact: true }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.group-chat-row', { hasText: '花店官网' }).count(), 0)
+  })
+
+  check('half-written words stay when a color is borrowed, when nothing took them, and across groups', async (page) => {
+    await openGroupChat('6已采用')
+    const input = page.getByPlaceholder('继续让 Codex 修改')
+    await input.fill('标题放大')
+    await page.getByRole('button', { name: '使用此配色', exact: true }).first().click()
+    assert.equal(await input.inputValue(), '标题放大，使用 DeepSeek 的配色')
+    // 示例里没有主程序，发出去没人收。
+    await input.press('Enter')
+    assert.equal(await input.inputValue(), '标题放大，使用 DeepSeek 的配色')
+    await page.getByRole('button', { name: '市集海报', exact: true }).click()
+    await page.getByRole('heading', { name: '市集海报' }).waitFor()
+    await page.getByRole('button', { name: '花店官网', exact: true }).click()
+    assert.equal(await input.inputValue(), '标题放大，使用 DeepSeek 的配色')
+  })
+
+  check('a new group sends with Enter only once it has words, and not while composing Chinese', async (page) => {
+    await openGroupChat('1新建')
+    const input = page.getByPlaceholder('输入你的需求')
+    await input.press('Enter')
+    assert.equal(await page.locator('.group-chat-new').count(), 1)
+    await input.fill('为花店制作官网')
+    await input.evaluate((element) => element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true })))
+    assert.equal(await page.locator('.group-chat-new').count(), 1)
+    await input.press('Enter')
+    await page.locator('.group-chat-new').waitFor({ state: 'detached' })
+  })
+}
