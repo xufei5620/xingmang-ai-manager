@@ -8,7 +8,7 @@ const ok = <TData>(data: TData) => ({ ok: true as const, data })
 const refused = (code: string, customerMessage: string) => ({ ok: false as const, error: { code, customerMessage, retryable: false } })
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 0) })
 
-function setUp(methods: Partial<Record<keyof CompanionDomainService, (input: never) => unknown>>, draft: CompanionDraft | null = null) {
+function setUp(methods: Partial<Record<keyof CompanionDomainService, (input: never) => unknown>>, draft: CompanionDraft | null = null, companions = overview.companions) {
   const calls: [string, Record<string, unknown>][] = []
   const toasts: ToastMessage[] = []
   let emit: (event: CompanionDomainEvent) => void = () => undefined
@@ -19,7 +19,7 @@ function setUp(methods: Partial<Record<keyof CompanionDomainService, (input: nev
         emit = input as typeof emit
         return () => undefined
       }
-      if (name === 'getOverview') return Promise.resolve(ok({ ...overview, draft }))
+      if (name === 'getOverview') return Promise.resolve(ok({ ...overview, companions, draft }))
       calls.push([name, input])
       return Promise.resolve(methods[name]?.(input))
     },
@@ -176,7 +176,6 @@ describe('createBotsController', () => {
     const trying: CompanionDraft = { ...allowedDraft, phase: 'trying' }
     const { controller, actions, emit, calls } = setUp({ stopDraft: () => ok({ ...allowedDraft, revision: trying.revision + 1 }), discardDraft: () => ok(null) }, trying)
     await settle()
-    actions.onCreate()
     expect(controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: trying.draftId, phase: 'trying' } })
     expect(await actions.onStopDraft()).toBe(true)
     expect(calls).toMatchObject([['stopDraft', { draftId: trying.draftId }]])
@@ -184,6 +183,19 @@ describe('createBotsController', () => {
     emit({ type: 'overview-changed', sessionRevision: 1, overview: { ...overview, draft: trying } })
     actions.onCreate()
     expect(controller.getState().view).toMatchObject({ page: 'create', draft: null })
+  })
+
+  it('shows an unfinished draft right away only when there is no other way to reach it', async () => {
+    const first = setUp({}, allowedDraft, [])
+    await settle()
+    expect(first.controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: allowedDraft.draftId } })
+    first.actions.onOpenOverview()
+    expect(first.controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: allowedDraft.draftId } })
+    const later = setUp({}, allowedDraft)
+    await settle()
+    expect(later.controller.getState().view).toEqual({ page: 'overview' })
+    later.actions.onCreate()
+    expect(later.controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: allowedDraft.draftId } })
   })
 
   it('comes back to the same draft, and starts over with the same words after stopping', async () => {

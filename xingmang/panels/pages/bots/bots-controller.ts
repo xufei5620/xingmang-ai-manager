@@ -169,10 +169,19 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     if (server.view.page === 'detail') void openBot(server.view.bot.companionId)
   }
 
+  /** 一个 Bot 都没有时，首页没有「新建」可点，新建到一半的那份就直接放在眼前。 */
+  function homeView(overview: CompanionOverview | null): BotsState['view'] {
+    return kept && overview?.companions.length === 0 ? { page: 'create', draft: kept } : { page: 'overview' }
+  }
+
   function showOverview(overview: CompanionOverview): void {
-    if (!draftKnown) kept = overview.draft ?? null
+    const reopened = !draftKnown
+    if (reopened) kept = overview.draft ?? null
     draftKnown = true
-    commit({ overview, loadFailed: null })
+    // AI 还在写、还在试运行的，回来就直接看到，能停。
+    const running = kept?.phase === 'writing' || kept?.phase === 'trying'
+    const view = !reopened || server.view.page !== 'overview' ? server.view : running ? { page: 'create' as const, draft: kept } : homeView(overview)
+    commit({ overview, loadFailed: null, view })
   }
 
   function loadOverview(): Promise<unknown> {
@@ -255,7 +264,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const actions: BotsActions = {
     onOpenOverview() {
       visit += 1
-      commit({ view: { page: 'overview' } })
+      commit({ view: homeView(server.overview) })
       void loadOverview()
     },
     onOpenBot: openBot,

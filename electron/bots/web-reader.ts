@@ -338,12 +338,13 @@ export function createWebReader(options: WebReaderOptions = {}): WebReader {
   const send = options.send ?? sendRequest
 
   async function fetchText(start: URL, signal: AbortSignal, assertReadable?: (url: URL) => Promise<void>): Promise<{ url: URL; text: string; contentType: string; status: number }> {
-    const limited = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     let url = start
     for (let redirects = 0; ; redirects += 1) {
       if (!isAllowedUrl(url)) throw new Error('网址不能读取')
       // 跳转到的每一处都要看，不然能从允许读的页面绕到不允许读的。
       await assertReadable?.(url)
+      // 看 robots.txt 另有自己的时限，等它的时间不算在读这一页里。
+      const limited = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       const addresses = await untilAborted(resolve(url.hostname), limited)
       // 有一个是局域网地址就整个不连，不挑剩下的。
       if (addresses.length === 0 || !addresses.every(({ address }) => isPublicAddress(address))) throw new Error('网址指向本机或局域网')
