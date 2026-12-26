@@ -34,7 +34,7 @@ export function RestartDialog({ runningTaskCount, onLater, onRestart, onClose }:
   return (
     <SettingsSubdialog label="重启更新" width={440} top={270} className="small centered" onClose={onClose} footer={<><Button onClick={onLater}>任务完成后更新</Button><Button variant="primary" onClick={onRestart}>立即重启</Button></>}>
       <h2>重启并更新？</h2>
-      <p>{runningTaskCount} 个任务正在进行，将暂停并在重启后继续。</p>
+      <p>{runningTaskCount} 个任务正在进行，将会中断，重启后需手动继续。</p>
     </SettingsSubdialog>
   )
 }
