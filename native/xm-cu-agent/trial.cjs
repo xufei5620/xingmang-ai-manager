@@ -98,6 +98,16 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       return { control, at: { snapshotId, ref: control.ref }, expect: { role: control.role, name: control.name } }
     }
 
+    await step('最小化着也放得回来，不会藏没了', async () => {
+      if (!await ask('把那个记事本最小化')) return false
+      await until(async () => (await list(agent)).some(({ windowId, bounds }) => windowId === target.windowId && bounds.x < -10_000), 30_000, '没有看到它最小化')
+      await request('begin', { pauseOnInput: false })
+      const { window } = await until(async () => {
+        const seen = await observe()
+        return !seen.minimized && seen.foreground?.windowId === target.windowId ? seen : null
+      }, 3_000, '它没有回到最前面。看看任务栏上还有没有它')
+      check(window.bounds.x > -10_000 && window.bounds.width > 100, `放回来的位置不对：${JSON.stringify(window.bounds)}`)
+    })
     await step('开始，窗口到了最前面', async () => {
       await request('begin', { pauseOnInput: true })
       await until(async () => (await observe()).foreground?.windowId === target.windowId, 20_000, '没到最前面。请点一下那个记事本')
@@ -151,7 +161,47 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       check(took < 100, `停下来花了 ${took} 毫秒`)
       return `停下来花了 ${took} 毫秒，最后写到 ${right.slice(-8)}`
     })
+    await step('按组合键时叫停，Ctrl 不会一直按着', async () => {
+      // 这里只看键，不让旁边的人碰一下鼠标就停。
+      await request('begin', { pauseOnInput: false })
+      const press = async (keys) => {
+        await tree()
+        const { focused } = await observe()
+        return request('hotkey', { keys, expect: focused && { role: focused.role, name: focused.name }, confirmed: null }).then(() => 'done', (error) => error.code)
+      }
+      let cut = 0
+      for (let round = 0; round < 30; round += 1) {
+        await tree()
+        const { focused } = await observe()
+        const pressing = request('hotkey', { keys: 'ctrl+a', expect: focused && { role: focused.role, name: focused.name }, confirmed: null }).then(() => 'done', (error) => error.code)
+        await pause(round * 2)
+        await agent.abort()
+        if (await pressing === 'aborted') cut += 1
+        // 有 Ctrl、Shift 按着的时候，助手自己就不肯再按。
+        const after = await press('end')
+        check(after === 'done', `第 ${round + 1} 次以后再按别的键：${after}`)
+      }
+      return `30 次里有 ${cut} 次赶在按完之前`
+    })
+    await step('一边晃鼠标一边点 200 下，不会点到别处', async () => {
+      if (!await ask('一直轻轻晃鼠标，晃到说“停”为止')) return false
+      await request('begin', { pauseOnInput: false })
+      const answers = {}
+      for (let count = 0; count < 200; count += 1) {
+        const { at, expect } = await find(['document'])
+        const code = await request('click', { at, count: 1, expect, confirmed: null }).then(() => '点成', (error) => error.code)
+        answers[code] = (answers[code] ?? 0) + 1
+        check(['点成', 'input_rejected', 'customer_input'].includes(code), `第 ${count + 1} 下：${code}`)
+      }
+      say('>>> 停')
+      check(answers['点成'], '一下都没点成')
+      const { window, popup } = await observe()
+      check(popup === null && window.windowId === target.windowId, '点着点着冒出来别的窗口')
+      // `input_rejected` 就是“挪”和“按下”之间真的插进来过别人的，被自己吞掉了。
+      return `点成 ${answers['点成']}，中间被人挪走、自己吞掉 ${answers.input_rejected ?? 0}，手上按着键 ${answers.customer_input ?? 0}`
+    })
     await step('客户动了鼠标就停', async () => {
+      await request('begin', { pauseOnInput: true })
       seen.inputs.length = 0
       if (!await ask('现在动一下鼠标')) return false
       await until(() => seen.inputs.includes(false), 30_000, '没有发现有人动了鼠标')

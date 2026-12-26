@@ -179,6 +179,16 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     expect(desk.journal()).toEqual([])
   })
 
+  it('stops altogether when the helper no longer sees the mouse and the keyboard', async () => {
+    const desk = createDesk()
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    desk.change({ deaf: true })
+    expect(await tools.call('click', on(reply, '新增'))).toMatchObject({ failed: true })
+    expect(await session.activity('stopped')).toMatchObject({ reason: 'failed' })
+    await allGone()
+  })
+
   it('hands over to the customer at a password and at paying, and stops at a web page before asking', async () => {
     const desk = createDesk()
     const session = createDeskSession(desk)
@@ -243,8 +253,8 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     })
     expect(said.filter((line) => line.startsWith('[不对]'))).toEqual([])
     expect(passed).toBe(true)
-    expect(said.filter((line) => line.startsWith('[好]'))).toHaveLength(7)
-    expect(said.filter((line) => line.startsWith('[没试]'))).toHaveLength(2)
+    expect(said.filter((line) => line.startsWith('[好]'))).toHaveLength(8)
+    expect(said.filter((line) => line.startsWith('[没试]'))).toHaveLength(4)
     expect(closed).toEqual([4200])
     await allGone()
   })
