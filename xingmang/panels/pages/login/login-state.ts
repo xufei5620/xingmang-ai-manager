@@ -31,6 +31,8 @@ const mailboxNames: Readonly<Record<string, string>> = {
 
 export const defaultPasswordMinLength = 8
 export const defaultPasswordMaxLength = 20
+export const offlineFailureMessage = '网络未连接，请检查后重试'
+export const requestFailureMessage = '请求未完成，请重试'
 
 export function normalizeEmailInput(raw: string): string {
   return raw.trim().replace(/[＠﹫]/g, '@').replace(/[。．｡]/g, '.')
@@ -283,4 +285,20 @@ export function evaluateLocalLoginSubmit(
   }
 
   return { valid: true, normalizedIdentifier: identifier }
+}
+
+export function isEmptyActionResult(result: LoginActionResult | null | undefined): boolean {
+  if (!result) return true
+  const hasError = Boolean(
+    result.error && (result.error.message.trim() || result.error.action || result.error.highlightBox !== false),
+  )
+  const hasTransitionOrFeedback = Boolean(
+    result.nextStep
+    || result.nextMode
+    || result.hint
+    || result.toast?.trim()
+    || result.startResendCooldown,
+  )
+  if (hasError || hasTransitionOrFeedback) return false
+  return result.ok !== true
 }

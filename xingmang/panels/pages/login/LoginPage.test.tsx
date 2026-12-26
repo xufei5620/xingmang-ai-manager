@@ -567,7 +567,7 @@ describe('LoginPage', () => {
     await Promise.resolve()
     regTree = renderWithHooks(regProps, false)
     const regHtml = renderToStaticMarkup(regTree)
-    expect(regHtml).toContain('网络连接中断，请重试')
+    expect(regHtml).toContain('请求未完成，请重试')
     expect(regHtml).not.toContain('验证码已发送至')
     expect(emptyNotify).not.toHaveBeenCalled()
   })
@@ -708,7 +708,7 @@ describe('LoginPage', () => {
       tree = renderWithHooks(propsWithNotify, false)
       const html = renderToStaticMarkup(tree)
       expect(html).toContain('role="alert"')
-      expect(html).toContain('网络连接中断，请重试')
+      expect(html).toContain('请求未完成，请重试')
       expect(html).not.toContain('xm-field-box invalid')
       expect(notify).not.toHaveBeenCalled()
     }
@@ -787,5 +787,228 @@ describe('LoginPage', () => {
     })
     findElement(boundsTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
     expect(boundsSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  it('scopes busy label and disabled state strictly to the triggered action across resend and skip', async () => {
+    // 1. Register details page: clicking "重新发送" updates only the resend link, keeps submit label "注册", and disables other actions.
+    let resolveRegResend: ((result: LoginActionResult) => void) | undefined
+    const onSubmitReg = vi.fn(async (): Promise<LoginActionResult> => ({ ok: true }))
+    const onSendCodeReg = vi.fn(
+      () => new Promise<LoginActionResult>((resolve) => {
+        resolveRegResend = resolve
+      }),
+    )
+    const regProps: LoginPageProps = {
+      codeLoginEnabled: false,
+      initialState: {
+        step: 'new',
+        email: 'newbie@example.com',
+        code: '123456',
+        username: '新芽',
+        previewDraftDots: 9,
+        resendCooldownSeconds: 0,
+      },
+      onSendCode: onSendCodeReg,
+      onSubmit: onSubmitReg,
+    }
+    let regTree = renderWithHooks(regProps)
+    const regResendBtn = findElement(regTree, (element) => element.type === 'button' && element.props.children === '重新发送')
+    regResendBtn?.props.onClick?.()
+    regTree = renderWithHooks(regProps, false)
+    const regResendHtml = renderToStaticMarkup(regTree)
+    expect(regResendHtml).toContain('正在发送')
+    expect(regResendHtml).not.toContain('正在注册')
+    const regSubmitBtn = findElement(regTree, (element) => element.type === 'button' && element.props.type === 'submit')
+    expect(regSubmitBtn?.props.children).toBe('注册')
+    expect(regSubmitBtn?.props.disabled).toBe(true)
+    const busyRegResendBtn = findElement(regTree, (element) => element.type === 'button' && element.props.children === '正在发送')
+    expect(busyRegResendBtn?.props.disabled).toBe(true)
+    const usePwdLink = findElement(regTree, (element) => element.type === 'button' && element.props.children === '使用密码登录')
+    expect(usePwdLink?.props.disabled).toBe(true)
+    findElement(regTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    expect(onSubmitReg).not.toHaveBeenCalled()
+    resolveRegResend?.({ startResendCooldown: true, toast: '已重新发送，请使用最新邮件' })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // 2. Code step: clicking "重新发送" does NOT show "正在验证", keeps back button clickable.
+    let resolveCodeResend: ((result: LoginActionResult) => void) | undefined
+    const codeProps: LoginPageProps = {
+      codeLoginEnabled: true,
+      initialState: { step: 'code', email: 'alex@example.com', resendCooldownSeconds: 0 },
+      onSendCode: () => new Promise<LoginActionResult>((resolve) => {
+        resolveCodeResend = resolve
+      }),
+    }
+    let codeTree = renderWithHooks(codeProps)
+    findElement(codeTree, (element) => element.type === 'button' && element.props.children === '重新发送')?.props.onClick?.()
+    codeTree = renderWithHooks(codeProps, false)
+    const codeHtml = renderToStaticMarkup(codeTree)
+    expect(codeHtml).toContain('正在发送')
+    expect(codeHtml).not.toContain('正在验证')
+    const codeBackBtn = findElement(codeTree, (element) => element.type === 'button' && typeof element.props.className === 'string' && element.props.className.includes('login-back'))
+    expect(codeBackBtn?.props.disabled).toBeUndefined()
+    resolveCodeResend?.({ startResendCooldown: true })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // 3. Set-new-password step: clicking "跳过" keeps main submit button label "保存并登录" (not "正在保存").
+    let resolveSkip: ((result: LoginActionResult) => void) | undefined
+    const npwProps: LoginPageProps = {
+      initialState: { step: 'npw', email: 'alex@example.com', previewDraftDots: 9 },
+      onSkipSetPassword: () => new Promise<LoginActionResult>((resolve) => {
+        resolveSkip = resolve
+      }),
+    }
+    let npwTree = renderWithHooks(npwProps)
+    findElement(npwTree, (element) => element.type === 'button' && element.props.children === '跳过')?.props.onClick?.()
+    npwTree = renderWithHooks(npwProps, false)
+    const npwHtml = renderToStaticMarkup(npwTree)
+    expect(npwHtml).toContain('正在跳过')
+    expect(npwHtml).not.toContain('正在保存')
+    const npwSubmitBtn = findElement(npwTree, (element) => element.type === 'button' && element.props.type === 'submit')
+    expect(npwSubmitBtn?.props.children).toBe('保存并登录')
+    expect(npwSubmitBtn?.props.disabled).toBe(true)
+    const busySkipBtn = findElement(npwTree, (element) => element.type === 'button' && element.props.children === '正在跳过')
+    expect(busySkipBtn?.props.disabled).toBe(true)
+    resolveSkip?.({ ok: true })
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+
+  it('preserves savedPassword across offline and non-highlighted errors and clears only on explicit or pwd box errors', async () => {
+    const offlineResponses: LoginActionResult[] = [
+      { ok: false, error: { message: '网络未连接，请检查后重试', highlightBox: false } },
+      { ok: false, error: { message: '网络未连接，请检查后重试', field: 'pwd', highlightBox: false } },
+    ]
+    for (const response of offlineResponses) {
+      const onSubmit = vi.fn(async (): Promise<LoginActionResult> => response)
+      const props: LoginPageProps = { ...loginFixtures.登录6_退出后, onSubmit }
+      let tree = renderWithHooks(props)
+      findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+      await Promise.resolve()
+      await Promise.resolve()
+      tree = renderWithHooks(props, false)
+      expect(renderToStaticMarkup(tree)).toContain(`value="${savedPasswordMask}"`)
+      findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+      expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ useSavedPassword: true }))
+    }
+
+    // Throwing callback also preserves savedPassword.
+    const throwProps: LoginPageProps = {
+      ...loginFixtures.登录6_退出后,
+      onSubmit: async () => {
+        throw new Error('offline')
+      },
+    }
+    let throwTree = renderWithHooks(throwProps)
+    findElement(throwTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    await Promise.resolve()
+    await Promise.resolve()
+    throwTree = renderWithHooks(throwProps, false)
+    expect(renderToStaticMarkup(throwTree)).toContain(`value="${savedPasswordMask}"`)
+
+    // Highlighted field:'pwd' error clears savedPassword even without clearSavedPassword flag.
+    const badPwdProps: LoginPageProps = {
+      ...loginFixtures.登录6_退出后,
+      onSubmit: async () => ({ error: { message: '已保存的密码不正确，请重新输入', field: 'pwd' } }),
+    }
+    let badPwdTree = renderWithHooks(badPwdProps)
+    findElement(badPwdTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    await Promise.resolve()
+    await Promise.resolve()
+    badPwdTree = renderWithHooks(badPwdProps, false)
+    expect(renderToStaticMarkup(badPwdTree)).not.toContain(savedPasswordMask)
+  })
+
+  it('rejects empty {} and detail-less { ok: false } host results and differentiates offline vs generic failure copy', async () => {
+    for (const emptyResult of [{}, { ok: false }] satisfies LoginActionResult[]) {
+      const cases: Array<{
+        readonly props: LoginPageProps
+        trigger(tree: ReactNode): void
+      }> = [
+        {
+          props: {
+            initialState: { step: 'in', mode: 'pwd', email: 'alex@example.com', previewDraftDots: 8 },
+            onSubmit: async () => emptyResult,
+          },
+          trigger(tree) {
+            findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+          },
+        },
+        {
+          props: {
+            initialState: { step: 'code', email: 'alex@example.com' },
+            onVerifyCode: async () => emptyResult,
+          },
+          trigger(tree) {
+            findElement(tree, (element) => element.props['data-login-field'] === 'c6')
+              ?.props.onChange?.({ target: { value: '123456' }, nativeEvent: { inputType: 'insertText' } })
+          },
+        },
+        {
+          props: {
+            initialState: { step: 'code', email: 'alex@example.com', resendCooldownSeconds: 0 },
+            onSendCode: async () => emptyResult,
+          },
+          trigger(tree) {
+            findElement(tree, (element) => element.type === 'button' && element.props.children === '重新发送')?.props.onClick?.()
+          },
+        },
+        {
+          props: {
+            ...loginFixtures.登录6_退出后,
+            onSelectSavedAccount: async () => emptyResult,
+          },
+          trigger(tree) {
+            findElement(tree, (element) => element.type === 'button' && typeof element.props.className === 'string' && element.props.className.includes('login-saved-account'))?.props.onClick?.()
+          },
+        },
+        {
+          props: {
+            initialState: { step: 'npw', email: 'alex@example.com' },
+            onSkipSetPassword: async () => emptyResult,
+          },
+          trigger(tree) {
+            findElement(tree, (element) => element.type === 'button' && element.props.children === '跳过')?.props.onClick?.()
+          },
+        },
+      ]
+
+      for (const item of cases) {
+        const onNotify = vi.fn()
+        const props = { ...item.props, onNotify }
+        let tree = renderWithHooks(props)
+        item.trigger(tree)
+        await Promise.resolve()
+        await Promise.resolve()
+        tree = renderWithHooks(props, false)
+        const html = renderToStaticMarkup(tree)
+        expect(html).toContain('role="alert"')
+        expect(html).toContain('请求未完成，请重试')
+        expect(html).not.toContain('xm-field-box invalid')
+        expect(onNotify).not.toHaveBeenCalled()
+      }
+    }
+
+    vi.stubGlobal('navigator', { onLine: false })
+    try {
+      const offlineProps: LoginPageProps = {
+        initialState: { step: 'in', mode: 'pwd', email: 'alex@example.com', previewDraftDots: 8 },
+        onSubmit: async () => {
+          throw new Error('net::ERR_INTERNET_DISCONNECTED')
+        },
+      }
+      let offlineTree = renderWithHooks(offlineProps)
+      findElement(offlineTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+      await Promise.resolve()
+      await Promise.resolve()
+      offlineTree = renderWithHooks(offlineProps, false)
+      const offlineHtml = renderToStaticMarkup(offlineTree)
+      expect(offlineHtml).toContain('网络未连接，请检查后重试')
+      expect(offlineHtml).not.toContain('xm-field-box invalid')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

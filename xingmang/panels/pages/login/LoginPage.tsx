@@ -15,10 +15,13 @@ import {
   deriveUsernameFromEmail,
   evaluateLocalLoginSubmit,
   extractResetToken,
+  isEmptyActionResult,
   isImeComposing,
   isPasswordLengthValid,
   measurePasswordLength,
   normalizeEmailInput,
+  offlineFailureMessage,
+  requestFailureMessage,
   resolveEffectiveMode,
   resolveEffectiveStep,
   resolveMailboxLabel,
@@ -76,6 +79,8 @@ function PasswordRule({
   )
 }
 
+type LoginBusyAction = 'submit' | 'verify' | 'resend' | 'skip' | 'saved-account'
+
 export function LoginPage(props: LoginPageProps) {
   const site = props.site ?? 'xingmang'
   const codeLoginEnabled = site === 'xingmang' && Boolean(props.codeLoginEnabled)
@@ -101,7 +106,7 @@ export function LoginPage(props: LoginPageProps) {
   const [error, setError] = useState<LoginErrorState | null>(initial?.error ?? null)
   const [code, setCode] = useState(initial?.code ?? '')
   const [codePurpose, setCodePurpose] = useState<'' | 'fp' | '2fa'>(initial?.codePurpose ?? '')
-  const [verifyingCode, setVerifyingCode] = useState(Boolean(initial?.verifyingCode))
+  const [busyAction, setBusyAction] = useState<LoginBusyAction | null>(() => (initial?.verifyingCode ? 'verify' : null))
   const [resendDeadlineMs, setResendDeadlineMs] = useState<number | null>(() => {
     const initialSeconds = initial?.resendCooldownSeconds ?? 0
     return initialSeconds > 0 ? Date.now() + initialSeconds * 1000 : null
@@ -114,7 +119,6 @@ export function LoginPage(props: LoginPageProps) {
   const [backupCode, setBackupCode] = useState('')
   const [capsLock, setCapsLock] = useState(false)
   const [activeField, setActiveField] = useState<LoginFieldId | ''>(initial?.initialFocus ?? '')
-  const [localSubmitting, setLocalSubmitting] = useState(false)
   const [mood, setMood] = useState<LoginPalMood>('free')
   const [moodTrigger, setMoodTrigger] = useState(0)
   const [legalDialogId, setLegalDialogId] = useState<LoginLegalDocument['id'] | null>(null)
@@ -123,7 +127,11 @@ export function LoginPage(props: LoginPageProps) {
   const inFlightGenerationRef = useRef<number | null>(null)
   const requestGenerationRef = useRef(0)
   const savedPasswordClearedRef = useRef(!initial?.savedPassword)
-  const busy = Boolean(props.submitting || localSubmitting || (step === 'code' && (props.verifyingCode || verifyingCode)))
+  const submittingForm = Boolean(props.submitting || busyAction === 'submit')
+  const verifyingOtp = step === 'code' && Boolean(props.verifyingCode || busyAction === 'verify')
+  const resendingCode = busyAction === 'resend'
+  const skippingSetPassword = busyAction === 'skip'
+  const busy = Boolean(submittingForm || verifyingOtp || busyAction !== null)
 
   useEffect(() => () => {
     requestGenerationRef.current += 1
@@ -261,9 +269,13 @@ export function LoginPage(props: LoginPageProps) {
     if (result.error !== undefined) {
       setError(result.error)
       if (result.error) {
-        clearSavedPasswordState(false)
+        if (result.error.field === 'pwd' && result.error.highlightBox !== false) {
+          clearSavedPasswordState(false)
+        }
         triggerMood('bad')
       }
+    } else if (result.ok) {
+      setError(null)
     }
     if (result.startResendCooldown) startResendCooldown(60)
     if (result.ok) triggerMood('good')
@@ -275,6 +287,7 @@ export function LoginPage(props: LoginPageProps) {
     if (busy) return
     requestGenerationRef.current += 1
     inFlightGenerationRef.current = null
+    setBusyAction(null)
     const resolved = resolveEffectiveMode(site, codeLoginEnabled, next)
     setStep('in')
     setMode(resolved)
@@ -303,14 +316,13 @@ export function LoginPage(props: LoginPageProps) {
     if (busy && !options?.allowWhileBusy) return
     requestGenerationRef.current += 1
     inFlightGenerationRef.current = null
-    setLocalSubmitting(false)
+    setBusyAction(null)
     setStep(resolveEffectiveStep(site, nextStep))
     if (options?.mode) setMode(resolveEffectiveMode(site, codeLoginEnabled, options.mode))
     if (options?.purpose !== undefined) setCodePurpose(options.purpose)
     setError(null)
     setHint(null)
     setCode('')
-    setVerifyingCode(false)
     if (nextStep === 'fp' || nextStep === 'in') {
       clearResetDraft()
     }
@@ -349,7 +361,7 @@ export function LoginPage(props: LoginPageProps) {
   function renderErrorAction(action?: LoginErrorAction): ReactNode {
     if (!action) return null
     return (
-      <button type="button" className="xm-link" onClick={() => handleErrorAction(action)}>
+      <button type="button" className="xm-link" disabled={busy} onClick={() => handleErrorAction(action)}>
         {action.label}
         {action.external && <Icon name="arrow-up-right" size={15} />}
       </button>
@@ -435,10 +447,64 @@ export function LoginPage(props: LoginPageProps) {
     return undefined
   }
 
-  function surfaceCallbackFailure(message = '网络连接中断，请重试', field?: Exclude<LoginFieldId, 'iv'>) {
+  function resolveCallbackFailureMessage(): string {
+    return typeof navigator !== 'undefined' && navigator.onLine === false
+      ? offlineFailureMessage
+      : requestFailureMessage
+  }
+
+  function surfaceCallbackFailure(message = requestFailureMessage, field?: Exclude<LoginFieldId, 'iv'>) {
     const targetField = field ?? resolveFallbackErrorTarget()
     setError({ message, field: targetField, highlightBox: false })
     triggerMood('bad')
+  }
+
+  async function runHostAction(options: {
+    readonly action: LoginBusyAction
+    readonly field?: Exclude<LoginFieldId, 'iv'>
+    readonly clearErrorBefore?: boolean
+    readonly clearCodeOnFailure?: boolean
+    readonly clearCodeWhenNoError?: boolean
+    readonly focusOnFailure?: LoginFieldId
+    readonly run?: () => LoginActionResult | Promise<LoginActionResult>
+  }) {
+    if (inFlightGenerationRef.current !== null || busy) return
+    if (!options.run) {
+      if (options.clearCodeOnFailure) setCode('')
+      surfaceCallbackFailure(resolveCallbackFailureMessage(), options.field)
+      if (options.focusOnFailure) focusField(options.focusOnFailure)
+      return
+    }
+    const generation = requestGenerationRef.current
+    inFlightGenerationRef.current = generation
+    setBusyAction(options.action)
+    if (options.clearErrorBefore) setError(null)
+    try {
+      const hostResult = await options.run()
+      if (generation !== requestGenerationRef.current) return
+      if (isEmptyActionResult(hostResult)) {
+        if (hostResult?.clearSavedPassword) clearSavedPasswordState(true)
+        if (options.clearCodeOnFailure) setCode('')
+        surfaceCallbackFailure(requestFailureMessage, options.field)
+        if (options.focusOnFailure) focusField(options.focusOnFailure)
+        return
+      }
+      if (options.clearCodeWhenNoError && !hostResult.error) setCode('')
+      if (options.clearCodeOnFailure && hostResult.error) setCode('')
+      applyResult(hostResult)
+    } catch {
+      if (generation !== requestGenerationRef.current) return
+      if (options.clearCodeOnFailure) setCode('')
+      surfaceCallbackFailure(resolveCallbackFailureMessage(), options.field)
+      if (options.focusOnFailure) focusField(options.focusOnFailure)
+    } finally {
+      if (inFlightGenerationRef.current === generation) {
+        inFlightGenerationRef.current = null
+      }
+      if (generation === requestGenerationRef.current) {
+        setBusyAction(null)
+      }
+    }
   }
 
   async function handleSubmitAction() {
@@ -473,105 +539,36 @@ export function LoginPage(props: LoginPageProps) {
       return
     }
 
-    if (!props.onSubmit) {
-      surfaceCallbackFailure('网络连接中断，请重试')
-      return
-    }
-
-    const generation = requestGenerationRef.current
-    inFlightGenerationRef.current = generation
-    setLocalSubmitting(true)
-    try {
-      const hostResult = await props.onSubmit({ ...payload, identifier: evaluation.normalizedIdentifier })
-      if (generation !== requestGenerationRef.current) return
-      if (!hostResult) {
-        surfaceCallbackFailure('网络连接中断，请重试')
-        return
-      }
-      applyResult(hostResult)
-    } catch {
-      if (generation !== requestGenerationRef.current) return
-      surfaceCallbackFailure('网络连接中断，请重试')
-    } finally {
-      if (inFlightGenerationRef.current === generation) {
-        inFlightGenerationRef.current = null
-      }
-      if (generation === requestGenerationRef.current) {
-        setLocalSubmitting(false)
-      }
-    }
+    const onSubmit = props.onSubmit
+    await runHostAction({
+      action: 'submit',
+      run: onSubmit ? () => onSubmit({ ...payload, identifier: evaluation.normalizedIdentifier }) : undefined,
+    })
   }
 
   async function handleVerifyOtp(nextCode: string) {
-    if (inFlightGenerationRef.current !== null || busy) return
-    if (!props.onVerifyCode) {
-      setCode('')
-      surfaceCallbackFailure('网络连接中断，请重试', 'c6')
-      focusField('c6')
-      return
-    }
-    const generation = requestGenerationRef.current
-    inFlightGenerationRef.current = generation
-    setVerifyingCode(true)
-    setError(null)
-    try {
-      const purpose = codePurpose === '2fa' ? 'two-factor' : codePurpose === 'fp' ? 'reset' : 'login'
-      const hostResult = await props.onVerifyCode(nextCode, purpose)
-      if (generation !== requestGenerationRef.current) return
-      if (!hostResult) {
-        setCode('')
-        surfaceCallbackFailure('网络连接中断，请重试', 'c6')
-        focusField('c6')
-        return
-      }
-      if (hostResult.error) setCode('')
-      applyResult(hostResult)
-    } catch {
-      if (generation !== requestGenerationRef.current) return
-      setCode('')
-      surfaceCallbackFailure('网络连接中断，请重试', 'c6')
-      focusField('c6')
-    } finally {
-      if (inFlightGenerationRef.current === generation) {
-        inFlightGenerationRef.current = null
-      }
-      if (generation === requestGenerationRef.current) {
-        setVerifyingCode(false)
-      }
-    }
+    const purpose = codePurpose === '2fa' ? 'two-factor' : codePurpose === 'fp' ? 'reset' : 'login'
+    const onVerifyCode = props.onVerifyCode
+    await runHostAction({
+      action: 'verify',
+      field: 'c6',
+      clearErrorBefore: true,
+      clearCodeOnFailure: true,
+      focusOnFailure: 'c6',
+      run: onVerifyCode ? () => onVerifyCode(nextCode, purpose) : undefined,
+    })
   }
 
   async function handleResendCode() {
-    if (inFlightGenerationRef.current !== null || busy) return
     const targetField: Exclude<LoginFieldId, 'iv'> = step === 'lnk' ? 'lnk' : 'c6'
-    if (!props.onSendCode) {
-      surfaceCallbackFailure('网络连接中断，请重试', targetField)
-      return
-    }
-    const generation = requestGenerationRef.current
-    inFlightGenerationRef.current = generation
-    setLocalSubmitting(true)
-    try {
-      const purpose = step === 'lnk' || codePurpose === 'fp' ? 'reset' : step === 'new' ? 'register' : 'login'
-      const hostResult = await props.onSendCode(normalizeEmailInput(email), purpose)
-      if (generation !== requestGenerationRef.current) return
-      if (!hostResult) {
-        surfaceCallbackFailure('网络连接中断，请重试', targetField)
-        return
-      }
-      if (!hostResult.error) setCode('')
-      applyResult(hostResult)
-    } catch {
-      if (generation !== requestGenerationRef.current) return
-      surfaceCallbackFailure('网络连接中断，请重试', targetField)
-    } finally {
-      if (inFlightGenerationRef.current === generation) {
-        inFlightGenerationRef.current = null
-      }
-      if (generation === requestGenerationRef.current) {
-        setLocalSubmitting(false)
-      }
-    }
+    const purpose = step === 'lnk' || codePurpose === 'fp' ? 'reset' : step === 'new' ? 'register' : 'login'
+    const onSendCode = props.onSendCode
+    await runHostAction({
+      action: 'resend',
+      field: targetField,
+      clearCodeWhenNoError: true,
+      run: onSendCode ? () => onSendCode(normalizeEmailInput(email), purpose) : undefined,
+    })
   }
 
   async function handlePasteResetClick() {
@@ -620,63 +617,20 @@ export function LoginPage(props: LoginPageProps) {
   }
 
   async function handleSavedAccountSelect(accountId: string) {
-    if (inFlightGenerationRef.current !== null || busy) return
-    if (!props.onSelectSavedAccount) {
-      surfaceCallbackFailure('网络连接中断，请重试', 'pwd')
-      return
-    }
-    const generation = requestGenerationRef.current
-    inFlightGenerationRef.current = generation
-    setLocalSubmitting(true)
-    try {
-      const result = await props.onSelectSavedAccount(accountId)
-      if (generation !== requestGenerationRef.current) return
-      if (!result) {
-        surfaceCallbackFailure('网络连接中断，请重试', 'pwd')
-        return
-      }
-      applyResult(result)
-    } catch {
-      if (generation !== requestGenerationRef.current) return
-      surfaceCallbackFailure('网络连接中断，请重试', 'pwd')
-    } finally {
-      if (inFlightGenerationRef.current === generation) {
-        inFlightGenerationRef.current = null
-      }
-      if (generation === requestGenerationRef.current) {
-        setLocalSubmitting(false)
-      }
-    }
+    const onSelectSavedAccount = props.onSelectSavedAccount
+    await runHostAction({
+      action: 'saved-account',
+      field: 'pwd',
+      run: onSelectSavedAccount ? () => onSelectSavedAccount(accountId) : undefined,
+    })
   }
 
   async function handleSkip() {
-    if (inFlightGenerationRef.current !== null || busy) return
-    if (!props.onSkipSetPassword) {
-      surfaceCallbackFailure('网络连接中断，请重试', 'npw')
-      return
-    }
-    const generation = requestGenerationRef.current
-    inFlightGenerationRef.current = generation
-    setLocalSubmitting(true)
-    try {
-      const result = await props.onSkipSetPassword()
-      if (generation !== requestGenerationRef.current) return
-      if (!result) {
-        surfaceCallbackFailure('网络连接中断，请重试', 'npw')
-        return
-      }
-      applyResult(result)
-    } catch {
-      if (generation !== requestGenerationRef.current) return
-      surfaceCallbackFailure('网络连接中断，请重试', 'npw')
-    } finally {
-      if (inFlightGenerationRef.current === generation) {
-        inFlightGenerationRef.current = null
-      }
-      if (generation === requestGenerationRef.current) {
-        setLocalSubmitting(false)
-      }
-    }
+    await runHostAction({
+      action: 'skip',
+      field: 'npw',
+      run: props.onSkipSetPassword,
+    })
   }
 
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
@@ -707,7 +661,7 @@ export function LoginPage(props: LoginPageProps) {
       <div className="login-code-actions">
         {resendSeconds > 0
           ? <span className="muted">{resendSeconds} 秒后可重新发送</span>
-          : <button type="button" className="xm-link" disabled={busy} onClick={() => void handleResendCode()}>重新发送</button>}
+          : <button type="button" className="xm-link" disabled={busy} aria-busy={resendingCode || undefined} onClick={() => void handleResendCode()}>{resendingCode ? '正在发送' : '重新发送'}</button>}
         <span className="xm-spacer" />
         <button
           type="button"
@@ -731,7 +685,7 @@ export function LoginPage(props: LoginPageProps) {
         <b>{title}</b>
         <div className="login-late-links">
           {fallbackAction}
-          <button type="button" className="xm-link" disabled={busy} onClick={() => void handleResendCode()}>重新发送</button>
+          <button type="button" className="xm-link" disabled={busy} aria-busy={resendingCode || undefined} onClick={() => void handleResendCode()}>{resendingCode ? '正在发送' : '重新发送'}</button>
         </div>
       </div>
     )
@@ -743,6 +697,7 @@ export function LoginPage(props: LoginPageProps) {
         type="button"
         className="login-checkbox"
         role="checkbox"
+        disabled={busy}
         aria-checked={rememberPassword}
         onClick={() => setRememberPassword((checked) => !checked)}
       >
@@ -797,16 +752,18 @@ export function LoginPage(props: LoginPageProps) {
   }
 
   function renderSubmitButton(idleLabel: string, busyLabel: string) {
+    const otherBusy = busy && !submittingForm
     return (
       <Button
         variant="primary"
         type="submit"
-        className={classNames('login-submit', busy && 'busy')}
-        aria-disabled={busy || undefined}
-        aria-busy={busy || undefined}
+        disabled={otherBusy || undefined}
+        className={classNames('login-submit', submittingForm && 'busy')}
+        aria-disabled={submittingForm || undefined}
+        aria-busy={submittingForm || undefined}
         onClick={busy ? (event) => event.preventDefault() : undefined}
       >
-        {busy ? busyLabel : idleLabel}
+        {submittingForm ? busyLabel : idleLabel}
       </Button>
     )
   }
@@ -881,6 +838,7 @@ export function LoginPage(props: LoginPageProps) {
               <button
                 type="button"
                 role="tab"
+                disabled={busy}
                 aria-selected={mode === 'code'}
                 onClick={() => switchAuthMode('code')}
               >
@@ -889,6 +847,7 @@ export function LoginPage(props: LoginPageProps) {
               <button
                 type="button"
                 role="tab"
+                disabled={busy}
                 aria-selected={mode === 'pwd'}
                 onClick={() => switchAuthMode('pwd')}
               >
@@ -901,7 +860,7 @@ export function LoginPage(props: LoginPageProps) {
             <h1>创建账号</h1>
             <p className="login-subtitle">
               已有账号？
-              <button type="button" className="xm-link" onClick={() => switchAuthMode('pwd')}>登录</button>
+              <button type="button" className="xm-link" disabled={busy} onClick={() => switchAuthMode('pwd')}>登录</button>
             </p>
           </>
         ) : (
@@ -909,7 +868,7 @@ export function LoginPage(props: LoginPageProps) {
             <h1>登录星芒 AI</h1>
             <p className="login-subtitle">
               还没有账号？
-              <button type="button" className="xm-link" onClick={() => switchAuthMode('reg')}>注册</button>
+              <button type="button" className="xm-link" disabled={busy} onClick={() => switchAuthMode('reg')}>注册</button>
             </p>
           </>
         )}
@@ -1009,14 +968,14 @@ export function LoginPage(props: LoginPageProps) {
           onFocus={() => setActiveField('c6')}
           onBlur={() => setActiveField((current) => (current === 'c6' ? '' : current))}
         />
-        {busy ? (
+        {verifyingOtp ? (
           <div className="xm-field-error loading" role="status">正在验证</div>
         ) : (
           <div className="xm-field-error" role="alert">{codeFieldError && (codeFieldError.message || codeFieldError.action) ? buildErrorContent(codeFieldError) : null}</div>
         )}
         {twoFactor ? (
           <div className="login-code-actions">
-            <button type="button" className="xm-link" onClick={() => goToStep('bak', 'bk')}>使用备用码</button>
+            <button type="button" className="xm-link" disabled={busy} onClick={() => goToStep('bak', 'bk')}>使用备用码</button>
           </div>
         ) : (
           renderResendRow(email)
@@ -1149,7 +1108,7 @@ export function LoginPage(props: LoginPageProps) {
                   }
                 }}
               />
-              <Button onClick={() => void handlePasteResetClick()}>
+              <Button disabled={busy} onClick={() => void handlePasteResetClick()}>
                 <Icon name="clipboard-paste" size={16} />
                 粘贴
               </Button>
@@ -1158,7 +1117,7 @@ export function LoginPage(props: LoginPageProps) {
             {renderDelayedNotice(
               email,
               '未收到邮件？请确认是否为注册邮箱',
-              <button type="button" className="xm-link" onClick={() => goToStep('fp', 'u')}>更换邮箱</button>,
+              <button type="button" className="xm-link" disabled={busy} onClick={() => goToStep('fp', 'u')}>更换邮箱</button>,
             )}
           </>
         )}
@@ -1192,7 +1151,7 @@ export function LoginPage(props: LoginPageProps) {
         <PasswordRule value={newPassword} minLength={passwordMinLength} maxLength={passwordMaxLength} alert={isSilentInvalid('npw')} />
         <div className="login-submit-gap" />
         {renderSubmitButton('保存并登录', '正在保存')}
-        <Button variant="quiet" className="login-skip" disabled={busy} onClick={() => void handleSkip()}>跳过</Button>
+        <Button variant="quiet" className="login-skip" disabled={busy} aria-busy={skippingSetPassword || undefined} onClick={() => void handleSkip()}>{skippingSetPassword ? '正在跳过' : '跳过'}</Button>
       </>
     )
   }
@@ -1232,7 +1191,7 @@ export function LoginPage(props: LoginPageProps) {
             {renderDelayedNotice(
               email,
               '未收到验证码？该邮箱可能已注册',
-              <button type="button" className="xm-link" onClick={() => goToStep('in', 'pwd', { mode: 'pwd' })}>使用密码登录</button>,
+              <button type="button" className="xm-link" disabled={busy} onClick={() => goToStep('in', 'pwd', { mode: 'pwd' })}>使用密码登录</button>,
             )}
             <div className="login-section-gap" />
           </>
@@ -1262,6 +1221,7 @@ export function LoginPage(props: LoginPageProps) {
               <button
                 type="button"
                 className="xm-link"
+                disabled={busy}
                 onClick={() => {
                   setInviteCode('')
                   focusField('iv')
@@ -1288,6 +1248,7 @@ export function LoginPage(props: LoginPageProps) {
                 <button
                   type="button"
                   className="xm-link"
+                  disabled={busy}
                   onClick={() => {
                     setInviteCode('')
                     focusField('iv')
@@ -1331,7 +1292,7 @@ export function LoginPage(props: LoginPageProps) {
         {!codeLoginEnabled && resendSeconds > 0 && (
           <div className="login-already-have">
             已有账号？
-            <button type="button" className="xm-link" onClick={() => goToStep('in', 'pwd', { mode: 'pwd' })}>登录</button>
+            <button type="button" className="xm-link" disabled={busy} onClick={() => goToStep('in', 'pwd', { mode: 'pwd' })}>登录</button>
           </div>
         )}
       </>
