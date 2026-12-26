@@ -168,6 +168,18 @@ export interface CanvasAssetPage {
   readonly nextCursor?: string
 }
 
+export interface CanvasImportResult {
+  readonly assets: readonly CanvasAssetSummary[]
+  /** 选了、但没加进来的张数：格式不行、太大、读不出来。一张都没加进来时整个算失败，不走这里。 */
+  readonly skipped: number
+}
+
+export interface CanvasExportResult {
+  readonly saved: number
+  /** 没存成的张数。界面要跟存好的一起说，不然客户再存一遍会多出重复的。一张都没存成时整个算失败。 */
+  readonly failed: number
+}
+
 // ---- 模型 ----
 
 export type CanvasGenerationTask = 'image' | 'edit' | 'mask' | 'video'
@@ -387,17 +399,17 @@ export interface CanvasDomainService {
   restoreProject(input: { readonly projectId: string }): Promise<UiResult<CanvasProjectSummary, CanvasErrorCode>>
 
   listClassicProjects(): Promise<UiResult<readonly CanvasClassicProjectSummary[], CanvasErrorCode>>
-  /** 抄一份成新画布，旧的一个字都不改。 */
+  /** 抄一份成新画布，旧的一个字都不改。同一份正在导入时再叫一次，等到的是同一份结果。 */
   importClassicProject(input: { readonly classicId: string }): Promise<UiResult<CanvasClassicImportResult, CanvasErrorCode>>
 
   listAssets(input: { readonly cursor?: string; readonly limit: number }): Promise<UiResult<CanvasAssetPage, CanvasErrorCode>>
   getAssetImage(input: { readonly assetId: string; readonly size: CanvasAssetImageSize }): Promise<UiResult<CanvasAssetImage, CanvasErrorCode>>
   /** 弹系统的选文件窗口，或者读剪贴板里的图。 */
-  importPictures(input: { readonly source: 'files' | 'clipboard'; readonly multiple: boolean }): Promise<UiResult<readonly CanvasAssetSummary[], CanvasErrorCode>>
+  importPictures(input: { readonly source: 'files' | 'clipboard'; readonly multiple: boolean }): Promise<UiResult<CanvasImportResult, CanvasErrorCode>>
   /** 拖进来的文件：界面只交内容和名字，不交路径。 */
   importPictureBytes(input: { readonly name: string; readonly bytes: Uint8Array }): Promise<UiResult<CanvasAssetSummary, CanvasErrorCode>>
-  /** 弹系统的另存为窗口。多张时选一个文件夹。交回存了几张。 */
-  exportPictures(input: { readonly assetIds: readonly string[] }): Promise<UiResult<{ readonly saved: number }, CanvasErrorCode>>
+  /** 弹系统的另存为窗口。多张时选一个文件夹，中途有存不成的接着存下一张。 */
+  exportPictures(input: { readonly assetIds: readonly string[] }): Promise<UiResult<CanvasExportResult, CanvasErrorCode>>
   /** 从素材里拿掉，画布里用着的还在。 */
   removeAsset(input: { readonly assetId: string }): Promise<UiResult<null, CanvasErrorCode>>
   restoreAsset(input: { readonly assetId: string }): Promise<UiResult<null, CanvasErrorCode>>

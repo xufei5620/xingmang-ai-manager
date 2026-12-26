@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { ImageResolution } from '../ai-chat-protocol'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type {
-  CanvasAssetImage, CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasFeatures,
+  CanvasAssetImage, CanvasAssetSummary, CanvasClassicImportResult, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasFeatures,
   CanvasGenerationTask, CanvasProjectSnapshot, CanvasProjectSummary, CanvasSaveResult, CanvasTurn, CanvasTurnPlace,
 } from '../ui-bridge/core/canvas-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
@@ -87,8 +87,8 @@ export function readPictureTitle(fileName: string): string {
 
 export function buildPictureFileName(title: string, extension: string): string {
   const safe = title.replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, ' ').replace(/[. ]+$/g, '').trim()
-  // Windows 上这几个名字不能当文件名。
-  return `${!safe || /^(?:con|prn|aux|nul|com\d|lpt\d)$/i.test(safe) ? '图片' : safe}.${extension}`
+  // Windows 上这几个名字不能当文件名。有的版本只看第一个点前面那段，`con.txt.png` 一样存不上。
+  return `${!safe || /^(?:con|prn|aux|nul|com[\d¹²³]|lpt[\d¹²³]) *(?:\.|$)/i.test(safe) ? '图片' : safe}.${extension}`
 }
 
 export function createCanvasService(options: CanvasServiceOptions) {
@@ -100,6 +100,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const listeners = new Set<(event: CanvasDomainEvent) => void>()
   const thumbnails = new Map<string, CanvasAssetImage>()
   const localWork = new Map<string, AbortController>()
+  /** 正在抄的旧画布。同一份连着叫两次，后一次等前一次的结果，不再抄一遍图。 */
+  const importing = new Map<string, Promise<CanvasClassicImportResult>>()
   /** 正在换账号时停下来的本机处理。没换成的话，界面还等着一句话。 */
   const interruptedWork: { readonly account: Account; readonly workId: string }[] = []
   const generation = createCanvasGeneration({ library, now, log: options.log, renew })
@@ -257,6 +259,37 @@ export function createCanvasService(options: CanvasServiceOptions) {
     return (await generation.list(account, place, projectId)).find((turn) => turn.turnId === turnId) ?? null
   }
 
+  async function importClassic(account: Account, classicId: string): Promise<CanvasClassicImportResult> {
+    const project = (await account.business.classic.list(account.userId)).find(({ id }) => id === classicId)
+    if (!project) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
+    const converted = convertClassicCanvas(project)
+    if (!converted) throw new CanvasFailure('LIMIT_REACHED', `这个画布的内容超过了 ${maximumCanvasNodes} 个，新画布放不下。`)
+    const assets = new Map<string, string>()
+    const copied = new Map<string, string>()
+    for (const [nodeId, classicAssetId] of converted.pictures) {
+      if (!account.isCurrent()) throw new Error('账号正在切换')
+      const known = copied.get(classicAssetId)
+      if (known) {
+        assets.set(nodeId, known)
+        continue
+      }
+      try {
+        const bytes = await account.business.classic.readPicture(account.userId, project.id, classicAssetId)
+        const title = converted.document.nodes.find(({ id }) => id === nodeId)?.title ?? '图片'
+        const { assetId } = await addPicture(account, bytes, title, 'imported')
+        copied.set(classicAssetId, assetId)
+        assets.set(nodeId, assetId)
+      } catch (error) {
+        // 原图不在了、读不出来：留一个空格子，别的照样带过来。
+        account.folder.assertCurrent()
+        options.log?.('canvas.classic-picture.missing', error)
+      }
+    }
+    const created = await boards.create(account.folder, converted.name, attachClassicPictures(converted.document, assets), project.id)
+    account.emit({ type: 'projects-changed' })
+    return { project: summarize({ state: 'ready', project: created }), skippedNodes: converted.skippedNodes, missingAssets: converted.pictures.size - assets.size }
+  }
+
   function remember(key: string, image: CanvasAssetImage): void {
     thumbnails.set(key, image)
     if (thumbnails.size > keptThumbnails) thumbnails.delete(thumbnails.keys().next().value!)
@@ -365,35 +398,13 @@ export function createCanvasService(options: CanvasServiceOptions) {
         ...(imported.has(id) ? { importedProjectId: imported.get(id) } : {}),
       })).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     }),
-    importClassicProject: ({ classicId }) => write('classic-import', async (account) => {
-      const project = (await account.business.classic.list(account.userId)).find(({ id }) => id === classicId)
-      if (!project) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
-      const converted = convertClassicCanvas(project)
-      if (!converted) throw new CanvasFailure('LIMIT_REACHED', `这个画布的内容超过了 ${maximumCanvasNodes} 个，新画布放不下。`)
-      const assets = new Map<string, string>()
-      const copied = new Map<string, string>()
-      for (const [nodeId, classicAssetId] of converted.pictures) {
-        if (!account.isCurrent()) throw new Error('账号正在切换')
-        const known = copied.get(classicAssetId)
-        if (known) {
-          assets.set(nodeId, known)
-          continue
-        }
-        try {
-          const bytes = await account.business.classic.readPicture(account.userId, project.id, classicAssetId)
-          const title = converted.document.nodes.find(({ id }) => id === nodeId)?.title ?? '图片'
-          const { assetId } = await addPicture(account, bytes, title, 'imported')
-          copied.set(classicAssetId, assetId)
-          assets.set(nodeId, assetId)
-        } catch (error) {
-          // 原图不在了、读不出来：留一个空格子，别的照样带过来。
-          account.folder.assertCurrent()
-          options.log?.('canvas.classic-picture.missing', error)
-        }
-      }
-      const created = await boards.create(account.folder, converted.name, attachClassicPictures(converted.document, assets), project.id)
-      account.emit({ type: 'projects-changed' })
-      return { project: summarize({ state: 'ready', project: created }), skippedNodes: converted.skippedNodes, missingAssets: converted.pictures.size - assets.size }
+    importClassicProject: ({ classicId }) => write('classic-import', (account) => {
+      const key = `${modelOwner(account)}/${classicId}`
+      const pending = importing.get(key)
+      if (pending) return pending
+      const work = importClassic(account, classicId).finally(() => importing.delete(key))
+      importing.set(key, work)
+      return work
     }),
 
     listAssets: ({ cursor, limit }) => read('assets', (account) => library.list(account.folder, cursor, limit)),
@@ -409,25 +420,25 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (source === 'clipboard') {
         const bytes = await options.dialogs.readClipboardPicture()
         if (!bytes) throw new CanvasFailure('NOT_FOUND', '剪贴板里没有图片。')
-        return [await addPicture(account, bytes, '粘贴的图片', 'imported')]
+        return { assets: [await addPicture(account, bytes, '粘贴的图片', 'imported')], skipped: 0 }
       }
       const paths = await options.dialogs.pickPictures(multiple)
       if (!paths.length) throw new CanvasFailure('CANCELLED', '没有选图片。')
       if (paths.length > 50) throw new CanvasFailure('LIMIT_REACHED', '一次最多选 50 张。')
       if (!account.isCurrent()) throw new Error('账号正在切换')
-      const added: CanvasAssetSummary[] = []
+      const assets: CanvasAssetSummary[] = []
       let refused: CanvasFailure | null = null
       for (const filePath of paths) {
         try {
           const { name, bytes } = await options.dialogs.readPicture(filePath)
-          added.push(await addPicture(account, bytes, readPictureTitle(name), 'imported'))
+          assets.push(await addPicture(account, bytes, readPictureTitle(name), 'imported'))
         } catch (error) {
           if (!(error instanceof CanvasFailure)) throw error
           refused = error
         }
       }
-      if (!added.length && refused) throw refused
-      return added
+      if (!assets.length && refused) throw refused
+      return { assets, skipped: paths.length - assets.length }
     }),
     importPictureBytes: ({ name, bytes }) => write('import-bytes', (account) => (
       addPicture(account, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), readPictureTitle(name), 'imported')
@@ -439,18 +450,27 @@ export function createCanvasService(options: CanvasServiceOptions) {
         if (!target) throw new CanvasFailure('CANCELLED', '没有保存。')
         account.folder.assertCurrent()
         await options.dialogs.writePicture(target, picture.bytes)
-        return { saved: 1 }
+        return { saved: 1, failed: 0 }
       }
       const folder = await options.dialogs.pickSaveFolder()
       if (!folder) throw new CanvasFailure('CANCELLED', '没有保存。')
-      let count = 0
+      let saved = 0
+      let problem: unknown = null
       for (const assetId of assetIds) {
-        const picture = await library.read(account.folder, assetId)
-        account.folder.assertCurrent()
-        await options.dialogs.addPicture(folder, buildPictureFileName(await titleOf(account, assetId), picture.extension), picture.bytes)
-        count += 1
+        try {
+          const picture = await library.read(account.folder, assetId)
+          account.folder.assertCurrent()
+          await options.dialogs.addPicture(folder, buildPictureFileName(await titleOf(account, assetId), picture.extension), picture.bytes)
+          saved += 1
+        } catch (error) {
+          // 一张没成接着存下一张；换了账号就停。
+          if (!account.isCurrent()) throw error
+          options.log?.('canvas.export-picture.failed', error)
+          problem = error
+        }
       }
-      return { saved: count }
+      if (!saved) throw problem
+      return { saved, failed: assetIds.length - saved }
     }),
     removeAsset: ({ assetId }) => write('asset-remove', async (account) => {
       await library.setRemoved(account.folder, assetId, true)

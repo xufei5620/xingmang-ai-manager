@@ -481,9 +481,33 @@ describe('canvas service: pictures in and out', () => {
     const { service } = fixture.open()
     expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'CANCELLED' } })
     fixture.dialogs.pickPictures.mockResolvedValue(['a.png', 'b.png'])
-    expect(dataOf(await service.importPictures({ source: 'files', multiple: true })).map(({ title }) => title)).toEqual(['a', 'b'])
+    const { assets, skipped } = dataOf(await service.importPictures({ source: 'files', multiple: true }))
+    expect({ titles: assets.map(({ title }) => title), skipped }).toEqual({ titles: ['a', 'b'], skipped: 0 })
     expect(await service.importPictures({ source: 'clipboard', multiple: false })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
     expect(await service.importPictureBytes({ name: 'x', bytes: Buffer.from('not a picture') })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
+  })
+
+  it('counts the picked pictures that could not be taken in, and fails when none could', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    fixture.dialogs.readPicture.mockImplementation(async (filePath) => ({ name: filePath, bytes: filePath === 'b.png' ? await solidPng(6, 4) : Buffer.from('not a picture') }))
+    fixture.dialogs.pickPictures.mockResolvedValue(['a.gif', 'b.png', 'c.txt'])
+    expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({ assets: [{ title: 'b' }], skipped: 2 })
+    fixture.dialogs.pickPictures.mockResolvedValue(['a.gif'])
+    expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
+  })
+
+  it('goes on after a picture that could not be stored and says how many are there', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const assetIds: string[] = []
+    for (const name of ['一', '二', '三']) assetIds.push(dataOf(await service.importPictureBytes({ name, bytes: await solidPng(20, 10) })).assetId)
+    fixture.dialogs.pickSaveFolder.mockResolvedValue('C:/unit')
+    fixture.dialogs.addPicture.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('in use'))
+    expect(dataOf(await service.exportPictures({ assetIds: [...assetIds, missing] }))).toEqual({ saved: 2, failed: 2 })
+    expect(fixture.dialogs.addPicture.mock.calls.map(([, name]) => name)).toEqual(['一.png', '二.png', '三.png'])
+    fixture.dialogs.addPicture.mockRejectedValue(new Error('full'))
+    expect(await service.exportPictures({ assetIds })).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
   })
 
   it('exports one with a save dialog and several into a folder', async () => {
@@ -492,10 +516,10 @@ describe('canvas service: pictures in and out', () => {
     const first = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(20, 10) }))
     const second = dataOf(await service.importPictureBytes({ name: '盘子', bytes: await solidPng(10, 20) }))
     fixture.dialogs.pickSavePath.mockResolvedValue('C:/unit/out.png')
-    expect(dataOf(await service.exportPictures({ assetIds: [first.assetId] }))).toEqual({ saved: 1 })
+    expect(dataOf(await service.exportPictures({ assetIds: [first.assetId] }))).toEqual({ saved: 1, failed: 0 })
     expect(fixture.dialogs.pickSavePath).toHaveBeenCalledWith('杯子.png')
     fixture.dialogs.pickSaveFolder.mockResolvedValue('C:/unit')
-    expect(dataOf(await service.exportPictures({ assetIds: [first.assetId, second.assetId] }))).toEqual({ saved: 2 })
+    expect(dataOf(await service.exportPictures({ assetIds: [first.assetId, second.assetId] }))).toEqual({ saved: 2, failed: 0 })
     expect(fixture.dialogs.addPicture.mock.calls.map(([, name]) => name)).toEqual(['杯子.png', '盘子.png'])
   })
 
@@ -513,6 +537,8 @@ describe('canvas service: pictures in and out', () => {
     expect(buildPictureFileName('a/b:c?', 'png')).toBe('a b c.png')
     expect(buildPictureFileName('CON', 'jpg')).toBe('图片.jpg')
     expect(buildPictureFileName('..', 'webp')).toBe('图片.webp')
+    for (const title of ['con.txt', 'Nul .backup', 'lpt1.a.b', 'COM¹']) expect(buildPictureFileName(title, 'png')).toBe('图片.png')
+    for (const title of ['console.log', '杯子.con', 'com10']) expect(buildPictureFileName(title, 'png')).toBe(`${title}.png`)
   })
 })
 
@@ -589,6 +615,30 @@ describe('canvas service: boards, templates and the classic canvas', () => {
     expect(opened.document.edges).toHaveLength(1)
     expect(dataOf(await service.listClassicProjects())[0].importedProjectId).toBe(project.projectId)
     expect(JSON.stringify(await fixture.classic.list(7))).toBe(before)
+  })
+})
+
+describe('canvas service: copying a classic canvas once', () => {
+  it('hands a second call that comes meanwhile the same new canvas', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, events } = fixture.open()
+    const classicId = randomUUID()
+    fixture.classic.list.mockResolvedValue([{
+      id: classicId, updatedAt: '2026-10-01T00:00:00.000Z',
+      workflow: { schemaVersion: 2, name: '老画布', nodes: [{ id: 'p', kind: 'image', position: { x: 0, y: 0 }, data: { prompt: '', result: { kind: 'image', assetId: 'kept', width: 7, height: 5 } } }], edges: [] },
+    }])
+    const gate = hold<Buffer>()
+    fixture.classic.readPicture.mockImplementationOnce(() => gate.promise)
+    const calls = [service.importClassicProject({ classicId }), service.importClassicProject({ classicId })]
+    await vi.waitFor(() => expect(fixture.classic.readPicture).toHaveBeenCalled())
+    gate.release(await solidPng(7, 5))
+    const [first, second] = (await Promise.all(calls)).map(dataOf)
+    expect(second).toEqual(first)
+    expect(fixture.classic.readPicture).toHaveBeenCalledTimes(1)
+    expect(dataOf(await service.listProjects())).toHaveLength(1)
+    expect(events.filter(({ type }) => type === 'projects-changed')).toHaveLength(1)
+    // 导入完再点是客户又要一份，照样给。
+    expect(dataOf(await service.importClassicProject({ classicId })).project.projectId).not.toBe(first.project.projectId)
   })
 })
 
