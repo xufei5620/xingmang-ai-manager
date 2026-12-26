@@ -178,7 +178,53 @@ type ComponentState =
   | { kind: 'link'; target: string | null }
   | { kind: 'unreadable' }
 
+function sameWindowsStatIdentity(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode
+}
+
+function inspectWindowsComponent(component: string): ComponentState {
+  let before: fs.BigIntStats
+  try {
+    before = fs.lstatSync(component, { bigint: true })
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unreadable' }
+  }
+  if (!before.isSymbolicLink()) {
+    try {
+      const dereferenced = fs.statSync(component, { bigint: true })
+      const after = fs.lstatSync(component, { bigint: true })
+      if (
+        after.isSymbolicLink()
+        || !sameWindowsStatIdentity(before, dereferenced)
+        || !sameWindowsStatIdentity(before, after)
+      ) {
+        return { kind: 'unreadable' }
+      }
+      return { kind: 'plain' }
+    } catch {
+      return { kind: 'unreadable' }
+    }
+  }
+  try {
+    return { kind: 'link', target: fs.realpathSync.native(component) }
+  } catch {
+    return { kind: 'link', target: null }
+  }
+}
+
+function resolveCanonicalParentLexical(component: string): string | null {
+  try {
+    const parent = path.dirname(component)
+    if (!sameLocalPathIdentity(fs.realpathSync(parent), parent)) return null
+    const canonicalParent = windowsDrivePath(fs.realpathSync.native(parent))
+    return canonicalParent ? path.join(canonicalParent, path.basename(component)) : null
+  } catch {
+    return null
+  }
+}
+
 function inspectComponent(component: string): ComponentState {
+  if (process.platform === 'win32') return inspectWindowsComponent(component)
   let stats: fs.Stats
   try {
     stats = fs.lstatSync(component)
@@ -223,22 +269,22 @@ export function resolveRelocatedPath(
   let current = parsed.root
   for (const [index, segment] of segments.entries()) {
     lexical = path.join(lexical, segment)
-    canonicalLexical = path.join(canonicalLexical, segment)
+    if (process.platform !== 'win32' || followedLink) {
+      canonicalLexical = path.join(canonicalLexical, segment)
+    }
     current = path.join(current, segment)
     const state = inspectComponent(current)
     if (state.kind === 'missing') return path.join(current, ...segments.slice(index + 1))
-    if (state.kind === 'plain') {
-      if (process.platform === 'win32' && !followedLink) {
-        try {
-          canonicalLexical = windowsDrivePath(fs.realpathSync.native(current)) ?? canonicalLexical
-        } catch {
-          return resolved
-        }
-      }
-      continue
-    }
+    if (state.kind === 'plain') continue
     if (state.kind === 'unreadable' || !state.target) return resolved
     const target = state.target
+    if (process.platform === 'win32' && !followedLink) {
+      // Only compute the OS-canonical ancestor chain lazily when a link is hit,
+      // keeping plain ancestor walks O(D) without sacrificing 8.3 short-name matches.
+      const resolvedCanonical = resolveCanonicalParentLexical(current)
+      if (!resolvedCanonical) return resolved
+      canonicalLexical = resolvedCanonical
+    }
     // A relocation moves a folder. A link to a file is never one, whatever the
     // policy says, so the single-link-regular-file checks still see it as a link.
     const followed = isDirectoryWithoutLink(target)
