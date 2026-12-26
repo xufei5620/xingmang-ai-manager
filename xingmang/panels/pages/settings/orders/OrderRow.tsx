@@ -23,7 +23,7 @@ interface OrderRowProps {
 }
 
 export function OrderRow({ order, today, recent, expanded, onToggle, onContinuePayment, onOpenInvoice, onContactSupport, onCopy }: OrderRowProps) {
-  const { kind, planTitle, method, amount, status, day, time, paidTime, number, creditedAmount, monthlyQuota, invoice } = order
+  const { kind, planTitle, method, amount, status, currency = 'CNY', creditCurrency = 'CNY', day, time, paidTime, number, creditedAmount, monthlyQuota, invoice } = order
   const { tone, label } = orderStatuses[status]
   const isCode = kind === 'code'
   return (
@@ -37,7 +37,7 @@ export function OrderRow({ order, today, recent, expanded, onToggle, onContinueP
           <span className="faint">{recent ? describeRecentDay(day, today) : `${describeRecentDay(day, today)} ${time}`}</span>
           <span className="title">{orderKindLabels[kind]}{planTitle && ` · ${planTitle}`}</span>
           {method ? <span className="marked"><PaymentMark method={method} size={method === 'balance' ? 19 : 20} /><span>{paymentMethodLabels[method]}</span></span> : <span className="faint">—</span>}
-          <b className={classNames(status !== 'paid' && status !== 'pending' && 'faint')}>{formatMoney(amount, 'CNY')}</b>
+          <b className={classNames(status !== 'paid' && status !== 'pending' && 'faint')}>{amount === null ? '—' : formatMoney(amount, currency)}</b>
           <StateLabel tone={tone} label={label} />
         </>
       )}
@@ -48,13 +48,13 @@ export function OrderRow({ order, today, recent, expanded, onToggle, onContinueP
               [isCode ? '兑换编号' : '订单号', onCopy ? <CopyableText text={number} onCopy={onCopy} /> : number],
               [isCode ? '兑换时间' : '创建时间', `${describeFullDay(day)} ${time}`],
               ['支付时间', isCode ? null : paidTime],
-              ['每月额度', monthlyQuota === null ? null : formatMoney(monthlyQuota, 'CNY')],
-              ['到账金额', creditedAmount === null ? null : formatMoney(creditedAmount, 'CNY')],
+              ['每月额度', monthlyQuota === null ? null : formatMoney(monthlyQuota, creditCurrency)],
+              ['到账金额', creditedAmount === null ? null : formatMoney(creditedAmount, creditCurrency)],
             ]}
           />
           <div className="rec-actions">
             {invoice !== 'none' && <Button onClick={() => onOpenInvoice?.(order)}><Icon name="receipt" size={16} />{invoice === 'issued' ? '查看发票' : '开发票'}</Button>}
-            <Button onClick={() => onContactSupport?.(order)}><Icon name="headset" size={16} />联系客服</Button>
+            {onContactSupport && <Button onClick={() => onContactSupport(order)}><Icon name="headset" size={16} />联系客服</Button>}
           </div>
         </>
       )}

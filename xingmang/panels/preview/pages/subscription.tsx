@@ -6,7 +6,7 @@ import { paymentMethodLabels } from '../../pages/settings/orders/PaymentMethod'
 import type { OrderRecord } from '../../pages/settings/orders/orders-view'
 import { PaymentDialog } from '../../pages/settings/purchase/PaymentDialog'
 import { describeKeptOrder, type PaymentStage } from '../../pages/settings/purchase/payment-view'
-import { SubscriptionPage, type PlanOption, type PlanPaymentMethod } from '../../pages/settings/subscription/SubscriptionPage'
+import { SubscriptionPage, type PlanOption } from '../../pages/settings/subscription/SubscriptionPage'
 import type { CurrentSubscription } from '../../pages/settings/subscription/subscription-view'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 import { monday } from '../sample-scenes'
@@ -15,7 +15,7 @@ interface SubscriptionLook {
   plans?: ReadonlyArray<PlanOption>
   subscription?: CurrentSubscription
   balance?: number
-  method?: PlanPaymentMethod
+  method?: 'alipay' | 'balance'
   stage?: PaymentStage
 }
 
@@ -23,7 +23,8 @@ const newPlanOrder: OrderRecord = { id: 'today-plan', kind: 'subscription', plan
 
 function SubscriptionPreview({ look, context }: { look: SubscriptionLook; context: PreviewContext }) {
   const [planId, setPlanId] = useState('套餐二')
-  const [method, setMethod] = useState(look.method ?? 'alipay')
+  const [methodId, setMethodId] = useState<string>(look.method ?? 'alipay')
+  const method = methodId === 'wechat' || methodId === 'balance' ? methodId : 'alipay'
   const [preference, setPreference] = useState<SubscriptionBillingPreference>('subscription_first')
   const [stage, setStage] = useState(look.stage ?? null)
   const orders = sampleOrders.filter(({ kind }) => kind === 'subscription')
@@ -35,10 +36,10 @@ function SubscriptionPreview({ look, context }: { look: SubscriptionLook; contex
         quotaCurrency="CNY"
         balance={look.balance ?? 128.5}
         selectedPlanId={planId}
-        paymentMethod={method}
+        paymentMethodId={methodId}
         paying={false}
         onSelectPlan={setPlanId}
-        onSelectPaymentMethod={setMethod}
+        onSelectPaymentMethod={setMethodId}
         onPreferenceChange={setPreference}
         onPay={() => setStage('waiting')}
         onRecharge={() => context.goTo('recharge')}

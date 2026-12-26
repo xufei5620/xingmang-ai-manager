@@ -343,7 +343,7 @@ function toInvoiceOrder(order: OrderRecord): InvoiceOrder {
     kind: order.kind === 'subscription' ? 'subscription' : 'topup',
     state: 'available',
     planTitle: order.planTitle,
-    amountMinor: Math.round(order.amount * 100),
+    amountMinor: Math.round((order.amount ?? 0) * 100),
     occurredAt: instantOf(countDays({ from: order.day, to: billingToday }) - 1, (hours * 60 + minutes) * 60),
     tradeNo: order.number,
     topupOrderId: null,
@@ -353,7 +353,7 @@ function toInvoiceOrder(order: OrderRecord): InvoiceOrder {
 const invoiceableOrders = rawOrders.filter(({ status, method }) => status === 'paid' && method !== null && method !== 'balance')
 
 function totalYuan(orders: ReadonlyArray<OrderRecord>): number {
-  return orders.reduce((sum, { amount }) => sum + amount, 0)
+  return orders.reduce((sum, { amount }) => sum + (amount ?? 0), 0)
 }
 
 function buildIssuedInvoices(): ReadonlyArray<InvoiceRequest> {
@@ -440,7 +440,11 @@ export const sampleOrders: ReadonlyArray<OrderRecord> = rawOrders.map((order) =>
   invoice: !invoiceableOrders.includes(order) ? 'none' : usedRefs.has(order.id) ? 'issued' : 'available',
 }))
 
-const planMethods = ['alipay', 'wechat', 'balance'] as const
+const planMethods: PlanOption['paymentMethods'] = [
+  { id: 'alipay', label: '支付宝', mark: 'alipay' },
+  { id: 'wechat', label: '微信支付', mark: 'wechat' },
+  { id: 'balance', label: '余额', mark: 'balance' },
+]
 
 export function buildPlans(renewing: { validUntil: string; purchase: 'renew' | 'buy'; others: 'switch' | 'buy' } = { validUntil: '2027-01-23', purchase: 'buy', others: 'buy' }): ReadonlyArray<PlanOption> {
   return ([['套餐一', 39, 50], ['套餐二', 99, 140], ['套餐三', 199, 300]] as const).map(([title, price, quota]) => ({

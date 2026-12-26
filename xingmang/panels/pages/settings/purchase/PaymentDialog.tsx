@@ -26,7 +26,8 @@ interface PaymentDialogProps {
   onCheckAgain(): void
   onPayAgain(): void
   onShowOrders(): void
-  onContactSupport(): void
+  /** 没有可用的客服入口就不给，按钮不出。 */
+  onContactSupport?(): void
   onCopy(text: string): void
   /** 等付款时是“取消”，其他时候是“关闭”“完成”。 */
   onClose(): void
@@ -56,13 +57,13 @@ function useCountedAmount(from: number | null, to: number): number {
 function PaidAmount({ payment, previousBalance }: { payment: PaymentRecord; previousBalance: number | null }) {
   const { purpose } = payment
   const target = purpose.kind === 'topup' ? purpose.newBalance ?? purpose.credited : 0
-  const amount = useCountedAmount(purpose.kind === 'topup' && purpose.newBalance !== null ? previousBalance : null, target)
+  const amount = useCountedAmount(purpose.kind === 'topup' && purpose.newBalance !== null ? previousBalance : null, target ?? 0)
   if (purpose.kind === 'subscription') return <b className="pay-amount">{purpose.quota}<small>{purpose.quotaLabel}</small></b>
-  return <b className="pay-amount">{formatMoney(amount, purpose.currency)}</b>
+  return <b className="pay-amount">{target === null ? '—' : formatMoney(amount, purpose.currency)}</b>
 }
 
 export function PaymentDialog({ payment, previousBalance = null, canReopen, busy, onReturnToConversation, onOpenInvoice, onReopen, onCheckAgain, onPayAgain, onShowOrders, onContactSupport, onCopy, onClose }: PaymentDialogProps) {
-  const { stage, method, payable, tradeNo } = payment
+  const { stage, method, payable, payableCurrency = 'CNY', tradeNo } = payment
   const { title, description } = describePayment(payment)
   const done = stage === 'success'
   const inProgress = stage === 'waiting' || stage === 'confirming'
@@ -73,14 +74,14 @@ export function PaymentDialog({ payment, previousBalance = null, canReopen, busy
           ? <span className="pay-done"><Icon name="check" size={30} /></span>
           : <span className="pay-logo"><PaymentMark method={method} size={34} /></span>}
         <h2>{title}</h2>
-        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{formatMoney(payable, 'CNY')}</b>}
+        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{payable === null ? '—' : formatMoney(payable, payableCurrency)}</b>}
         {description && <p>{description}</p>}
         {inProgress && <i className="pay-progress" />}
         {!done && tradeNo && <div className="pay-number"><span>订单号</span><CopyableText text={tradeNo} onCopy={onCopy} /></div>}
       </div>
       <div className="pay-actions">
         {inProgress && <Button variant="quiet" onClick={onClose}>{stage === 'waiting' ? '取消' : '关闭'}</Button>}
-        {(stage === 'unconfirmed' || canPayAgain(stage)) && <Button variant="quiet" onClick={onContactSupport}>联系客服</Button>}
+        {onContactSupport && (stage === 'unconfirmed' || canPayAgain(stage)) && <Button variant="quiet" onClick={onContactSupport}>联系客服</Button>}
         {done && onOpenInvoice && <Button variant="quiet" onClick={onOpenInvoice}>开发票</Button>}
         <span className="xm-spacer" />
         {inProgress && canReopen && <Button disabled={busy} onClick={onReopen}><Icon name="external-link" size={16} />重新打开支付窗口</Button>}

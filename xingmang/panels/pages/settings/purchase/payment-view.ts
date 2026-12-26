@@ -14,13 +14,16 @@ export interface PaymentRecord {
   method: OrderPaymentMethod
   /** 付款方式的名字，照站点返回的写。 */
   methodLabel: string
-  /** 实付多少，单位是元。 */
-  payable: number
+  /** 实付多少。没读到是 null，写“—”，不猜。 */
+  payable: number | null
+  /** 不给就是人民币。 */
+  payableCurrency?: Currency
   tradeNo: string | null
   purpose:
     | {
         kind: 'topup'
-        credited: number
+        /** 到账多少。没读到是 null。 */
+        credited: number | null
         currency: Currency
         /** 到账后重新读到的余额。还没读到是 null，不自己加。 */
         newBalance: number | null
@@ -47,7 +50,7 @@ export function describePayment({ stage, methodLabel, purpose }: PaymentRecord):
     case 'failed': return { title: '支付失败', description: '本次未扣款，请重新支付' }
     case 'expired': return { title: '支付已超时', description: '订单未支付，请重新支付；如已扣款，请联系客服' }
     case 'success': return purpose.kind === 'topup'
-      ? { title: '充值成功', description: purpose.newBalance === null ? '已到账，余额正在更新' : `已到账 ${formatMoney(purpose.credited, purpose.currency)}` }
+      ? { title: '充值成功', description: purpose.newBalance === null ? '已到账，余额正在更新' : purpose.credited === null ? '余额已更新' : `已到账 ${formatMoney(purpose.credited, purpose.currency)}` }
       : { title: `${purpose.planTitle} 已开通`, description: purpose.endsLabel ?? '' }
   }
 }

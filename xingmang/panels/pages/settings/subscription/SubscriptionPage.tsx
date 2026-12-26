@@ -5,8 +5,7 @@ import { Button, Segmented } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
 import { RecentOrders } from '../orders/OrderRow'
 import type { OrderRecord } from '../orders/orders-view'
-import { paymentMethodLabels } from '../orders/PaymentMethod'
-import { MethodPicker, PayPanel } from '../purchase/PurchaseParts'
+import { MethodPicker, PayPanel, type MethodOption } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
 import { RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
@@ -16,13 +15,17 @@ import { billingPreferences, describeEndDay, describePlanQuota, describeSubscrip
 import '../records/records.css'
 import './subscription.css'
 
-export type PlanPaymentMethod = 'alipay' | 'wechat' | 'balance'
+/** 编号是 `balance` 的就是用余额付，其余照站点返回的来。 */
+export type PlanPaymentMethod = Pick<MethodOption, 'id' | 'label' | 'mark'>
+export const balancePaymentId = 'balance'
 
 export interface PlanOption {
   id: string
   /** 名字照站点返回的写，不自己编等级。 */
   title: string
   price: number
+  /** 价格是哪种货币。不给就是人民币。 */
+  priceCurrency?: Currency
   /** 例如“/ 月”，见 describePlanPeriod。 */
   periodLabel: string
   quota: PlanQuota
@@ -48,18 +51,18 @@ export type SubscriptionData =
 export interface SubscriptionPageProps {
   data: SubscriptionData
   today: Day
-  /** 额度用的货币；套餐价格是人民币。 */
+  /** 额度和余额用的货币。 */
   quotaCurrency: Currency
   /** 没读到余额传 null，写“—”，也不能用余额付。 */
   balance: number | null
   selectedPlanId: string | null
-  paymentMethod: PlanPaymentMethod | null
+  paymentMethodId: string | null
   /** 正在下单，按钮先不让再点。 */
   paying: boolean
   onSelectPlan(id: string): void
-  onSelectPaymentMethod(method: PlanPaymentMethod): void
+  onSelectPaymentMethod(id: string): void
   onPreferenceChange(preference: SubscriptionBillingPreference): void
-  onPay(plan: PlanOption, method: PlanPaymentMethod): void
+  onPay(plan: PlanOption, methodId: string): void
   onRecharge(): void
   onShowOrders(): void
   onOpenOrder(order: OrderRecord): void
@@ -69,8 +72,8 @@ export interface SubscriptionPageProps {
 
 const purchaseLabels = { buy: '立即支付', renew: '续订', switch: '更换套餐' } as const
 
-function formatPrice(price: number): string {
-  return formatMoney(price, 'CNY', Number.isInteger(price) ? 0 : 2)
+function formatPrice({ price, priceCurrency = 'CNY' }: Pick<PlanOption, 'price' | 'priceCurrency'>): string {
+  return formatMoney(price, priceCurrency, Number.isInteger(price) ? 0 : 2)
 }
 
 function SubscriptionCard({ subscription, today, currency }: { subscription: CurrentSubscription; today: Day; currency: Currency }) {
@@ -97,7 +100,7 @@ function SubscriptionCard({ subscription, today, currency }: { subscription: Cur
   )
 }
 
-export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethod, paying, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
+export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
   if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed onRetry={onRetry} /></SettingsPage>
   const { plans, subscriptions, preference, recentOrders } = data
@@ -112,8 +115,9 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
   }
 
   const plan = plans.find(({ id }) => id === selectedPlanId) ?? null
-  const canAfford = plan !== null && balance !== null && balance >= plan.price
-  const method = plan && paymentMethod && plan.paymentMethods.includes(paymentMethod) && (paymentMethod !== 'balance' || canAfford) ? paymentMethod : null
+  // 价格和余额不是同一种货币时够不够由站点算，这里不换算、不拦。
+  const canAfford = plan !== null && balance !== null && ((plan.priceCurrency ?? 'CNY') !== quotaCurrency || balance >= plan.price)
+  const method = plan?.paymentMethods.find(({ id }) => id === paymentMethodId && (id !== balancePaymentId || canAfford)) ?? null
   const chosenPreference = billingPreferences.find(({ value }) => value === preference)
   return (
     <SettingsPage section="subscription">
@@ -122,37 +126,35 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
         <div className="rec-card purchase-choices">
           <b id="plan-title">选择套餐</b>
           <div className="plan-list" role="radiogroup" aria-labelledby="plan-title">
-            {plans.map(({ id, title, price, periodLabel, quota }) => (
+            {plans.map(({ id, title, price, priceCurrency, periodLabel, quota }) => (
               <button key={id} type="button" role="radio" aria-checked={id === selectedPlanId} className="plan-option" onClick={() => onSelectPlan(id)}>
                 <span>{title}</span>
-                <b>{formatPrice(price)}{periodLabel && <small>{periodLabel}</small>}</b>
+                <b>{formatPrice({ price, priceCurrency })}{periodLabel && <small>{periodLabel}</small>}</b>
                 <em>{describePlanQuota(quota, quotaCurrency)}</em>
               </button>
             ))}
           </div>
           <MethodPicker
-            options={((plan ?? plans[0])?.paymentMethods ?? []).map((id) => ({
-              id,
-              label: paymentMethodLabels[id],
-              mark: id,
-              ...(id === 'balance' && {
-                note: balance === null ? '—' : formatMoney(balance, 'CNY'),
+            options={((plan ?? plans[0])?.paymentMethods ?? []).map((option) => ({
+              ...option,
+              ...(option.id === balancePaymentId && {
+                note: balance === null ? '—' : formatMoney(balance, quotaCurrency),
                 ...(!canAfford && { blockedReason: balance === null ? '余额还没读到' : '余额不足' }),
               }),
             }))}
-            value={method}
+            value={method?.id ?? null}
             onChange={onSelectPaymentMethod}
           />
         </div>
         <PayPanel
           title={plan?.title ?? '请选择套餐'}
-          value={plan ? formatPrice(plan.price) : '—'}
+          value={plan ? formatPrice(plan) : '—'}
           resultLabel="有效期至"
           result={plan?.validUntil ? describeEndDay(plan.validUntil, today) : '—'}
           disabled={!plan || !method || paying}
-          onPay={() => plan && method && onPay(plan, method)}
+          onPay={() => plan && method && onPay(plan, method.id)}
         >
-          {paying ? <Working label="正在下单" /> : !plan ? '请选择套餐' : !method ? '请选择支付方式' : `${purchaseLabels[plan.purchase]} ${formatPrice(plan.price)}`}
+          {paying ? <Working label="正在下单" /> : !plan ? '请选择套餐' : !method ? '请选择支付方式' : `${purchaseLabels[plan.purchase]} ${formatPrice(plan)}`}
         </PayPanel>
       </div>
       {preference !== null && subscriptions.length > 0 && (

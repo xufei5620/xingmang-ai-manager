@@ -15,7 +15,7 @@ export function describePlanPeriod({ durationUnit, durationValue, customSeconds 
   return `/ ${durationValue} ${durationUnit === 'month' ? '个' : ''}${unitNames[durationUnit]}`
 }
 
-const quotaPeriodNames: Readonly<Record<SubscriptionPlan['quotaResetPeriod'], string>> = { never: '总额度', daily: '每日额度', weekly: '每周额度', monthly: '每月额度', custom: '每期额度' }
+export const quotaPeriodNames: Readonly<Record<SubscriptionPlan['quotaResetPeriod'], string>> = { never: '总额度', daily: '每日额度', weekly: '每周额度', monthly: '每月额度', custom: '每期额度' }
 
 export interface PlanQuota {
   resetPeriod: SubscriptionPlan['quotaResetPeriod']

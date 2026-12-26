@@ -1,0 +1,56 @@
+import { createElement, type ComponentType, type ReactElement } from 'react'
+import type { BillingDomainService } from '../../../core/index'
+import type { FeatureId } from '../../app/features'
+import { settingsSections, type SettingsSectionId } from '../../app/settings'
+import type { UiDomainApis } from '../bridge'
+import type { HostPageProps, UiDomainId } from '../pages/define'
+
+/** 从一页带到另一页的东西。只在那一页打开时用一次。 */
+export type SettingsIntent =
+  /** 上一单不能接着付了，把金额和方式先选好，让客户看过再付。 */
+  | { readonly kind: 'prefill-topup'; readonly amount: number; readonly methodId: string }
+  | { readonly kind: 'show-order'; readonly tradeNo: string }
+  | { readonly kind: 'invoice-order'; readonly tradeNo: string }
+  | { readonly kind: 'show-invoices' }
+
+export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> extends Pick<HostPageProps, 'dark' | 'platform' | 'openFeatures' | 'showToast' | 'navigate'> {
+  /** 绑在这一次登录上的领域接口，规矩同 `HostPageProps.domains`。 */
+  readonly domains: Pick<UiDomainApis, TDomain>
+  /** 充值、订阅、订单还在最早的那份账单接口里。 */
+  readonly billing: BillingDomainService
+  /** 这次打开接好了的领域。`requires` 以外、有就用没有就算的，用之前先看这里。 */
+  readonly readyDomains: readonly string[]
+  readonly intent: SettingsIntent | null
+  openSection(section: SettingsSectionId, intent?: SettingsIntent): void
+}
+
+export interface HostSettingsDefinition<TDomain extends UiDomainId = UiDomainId> {
+  readonly section: SettingsSectionId
+  /** 要用到的领域。有一个没接通，左边就没有这一项。 */
+  readonly requires: readonly TDomain[]
+  readonly Page: ComponentType<HostSettingsProps<TDomain>>
+}
+
+export interface HostSettingsPage {
+  readonly section: SettingsSectionId
+  readonly requires: readonly string[]
+  render(props: HostSettingsProps): ReactElement
+}
+
+export function defineSettingsPage<TDomain extends UiDomainId>(definition: HostSettingsDefinition<TDomain>): HostSettingsPage {
+  const { section, requires, Page } = definition
+  return { section, requires, render: (props) => createElement(Page, props) }
+}
+
+export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[]): HostSettingsPage[] {
+  return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
+}
+
+export function settingsFeatures(pages: readonly HostSettingsPage[]): FeatureId[] {
+  return pages.map(({ section }) => settingsSections[section].feature)
+}
+
+/** 点的是设置里的哪一页。别处的入口（左侧栏的充值）和设置里的名字对得上才算。 */
+export function findSettingsPage(pages: readonly HostSettingsPage[], id: string): HostSettingsPage | undefined {
+  return pages.find(({ section }) => section === id)
+}

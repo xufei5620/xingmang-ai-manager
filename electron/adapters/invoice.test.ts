@@ -79,7 +79,7 @@ async function setup(site = 'solov') {
     saved.push(document)
     return 'invoice.pdf'
   })
-  const authorize = vi.fn(async <T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, _rejected: (result: T) => boolean) => call({ Authorization: `Bearer ${loginToken}` }))
+  const authorize = vi.fn()
   const adapter = createInvoiceAdapter({
     client: {
       getActiveSiteId: () => state.site as 'solov',
@@ -90,7 +90,10 @@ async function setup(site = 'solov') {
     defaults: createInvoiceDefaultsStore(directory),
     save,
     fetch: fetchMock as unknown as typeof fetch,
-    authorize,
+    authorize: async (call) => {
+      authorize()
+      return call({ Authorization: `Bearer ${loginToken}` })
+    },
     now: () => state.now,
   })
   // 主进程不能引界面接口，放在用例里核对两边长得一样。

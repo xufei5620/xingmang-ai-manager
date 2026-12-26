@@ -1,0 +1,86 @@
+import { useEffect, useMemo, useRef, useSyncExternalStore, type ReactElement } from 'react'
+import { PaymentDialog } from '../../../pages/settings/purchase/PaymentDialog'
+import { describeKeptOrder } from '../../../pages/settings/purchase/payment-view'
+import type { PlanOption } from '../../../pages/settings/subscription/SubscriptionPage'
+import type { Day } from '../../../pages/settings/records/calendar'
+import type { PaymentSnapshot } from '../../../../core/payment-contract'
+import type { HostSettingsProps } from '../define'
+import { copyText } from './copy'
+import { toPaymentRecord } from './mapping'
+import { createPaymentController, isPaymentSettled, type PaymentController, type PaymentState, type PlaceOrder } from './payment-controller'
+
+const dismissedPayments = new Set<string>()
+
+interface PaymentFlowOptions {
+  readonly balance: number | null
+  readonly today: Day
+  readBalance(): Promise<number | null>
+  findPlan?(payment: PaymentSnapshot): PlanOption | null
+  /** 重启以后不知道上次怎么下的单，把金额和方式先选好，客户看过再付。 */
+  onPayAgainFrom(payment: PaymentSnapshot): void
+  onSettled(payment: PaymentSnapshot): void
+}
+
+export interface PaymentFlow {
+  readonly state: PaymentState
+  readonly controller: PaymentController
+  readonly dialog: ReactElement | null
+  pay(order: PlaceOrder): void
+}
+
+export function minutesUntil(expiresAt: string | null, now: number): number | null {
+  if (!expiresAt) return null
+  const minutes = (Date.parse(expiresAt) - now) / 60_000
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : null
+}
+
+/** 充值页和订阅页共用：一条付款流程加上它的弹窗。 */
+export function usePaymentFlow({ domains, billing, readyDomains, showToast, openSection }: HostSettingsProps<'payments'>, options: PaymentFlowOptions): PaymentFlow {
+  const latest = useRef(options)
+  latest.current = options
+  const lastOrder = useRef<PlaceOrder | null>(null)
+  const controller = useMemo(() => {
+    const created: PaymentController = createPaymentController({
+      payments: domains.payments,
+      dismissed: dismissedPayments,
+      readBalance: () => latest.current.readBalance(),
+      closePaymentWindow: () => billing.topup.closePaymentWindow(),
+      notify: (text) => showToast({ text }),
+      onKept: (payment) => showToast({ text: describeKeptOrder(minutesUntil(payment.expiresAt, Date.now())), actionLabel: '继续支付', onAction: () => created.resume() }),
+      onSettled: (payment) => latest.current.onSettled(payment),
+    })
+    return created
+  }, [domains.payments, billing, showToast])
+  useEffect(() => controller.connect(), [controller])
+  useEffect(() => controller.setBalance(options.balance), [controller, options.balance])
+  const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
+
+  function pay(order: PlaceOrder) {
+    lastOrder.current = order
+    void controller.place(order)
+  }
+
+  const { payment } = state
+  const dialog = payment && state.open
+    ? (
+        <PaymentDialog
+          payment={toPaymentRecord(payment, { newBalance: state.newBalance, plan: options.findPlan?.(payment) ?? null, today: options.today })}
+          previousBalance={state.previousBalance}
+          canReopen={payment.canReopen}
+          busy={state.busy || state.placing}
+          onOpenInvoice={payment.stage === 'success' && readyDomains.includes('invoice') ? () => { controller.close(); openSection('orders', { kind: 'invoice-order', tradeNo: payment.tradeNo }) } : undefined}
+          onReopen={() => void controller.reopen()}
+          onCheckAgain={() => void controller.checkAgain()}
+          onPayAgain={() => {
+            controller.close()
+            if (lastOrder.current && isPaymentSettled(payment.stage)) pay(lastOrder.current)
+            else options.onPayAgainFrom(payment)
+          }}
+          onShowOrders={() => { controller.close(); openSection('orders', { kind: 'show-order', tradeNo: payment.tradeNo }) }}
+          onCopy={(text) => copyText(text, showToast)}
+          onClose={controller.close}
+        />
+      )
+    : null
+  return { state, controller, dialog, pay }
+}

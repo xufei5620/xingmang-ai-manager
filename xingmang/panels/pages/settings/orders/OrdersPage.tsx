@@ -22,6 +22,8 @@ export function BillingTabs({ current, onChange }: { current: 'orders' | 'invoic
 export interface OrdersPageProps {
   data: OrdersData
   filter: OrdersFilter
+  /** 筛选里列哪几种，不给就全列。站点查不到的那种不要列出来。 */
+  kinds?: ReadonlyArray<OrderKind>
   today: Day
   earliest: Day
   expandedId: string | null
@@ -31,16 +33,18 @@ export interface OrdersPageProps {
   onRecharge(): void
   onContinuePayment(order: OrderRecord): void
   onOpenInvoice(order: OrderRecord): void
-  onContactSupport(order: OrderRecord): void
+  /** 没有可用的客服入口就不给。 */
+  onContactSupport?(order: OrderRecord): void
   onCopy(text: string): void
-  onExport(): void
+  /** 还不能导出就不给，按钮不出。 */
+  onExport?(): void
   onRetry(): void
 }
 
-const kinds = Object.keys(orderKindLabels) as ReadonlyArray<OrderKind>
+const allKinds = Object.keys(orderKindLabels) as ReadonlyArray<OrderKind>
 const filterableStatuses: ReadonlyArray<OrderStatus> = ['paid', 'pending', 'expired', 'failed']
 
-export function OrdersPage({ data, filter, today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
+export function OrdersPage({ data, filter, kinds = allKinds, today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
   const ready = data.status === 'ready' ? data : null
   const filtered = isOrdersFiltered(filter)
   const refine = (change: Partial<OrdersFilter>) => onFilterChange({ ...filter, ...change, page: 1 })
@@ -68,7 +72,7 @@ export function OrdersPage({ data, filter, today, earliest, expandedId, onExpand
           menu={(close) => <ChoiceMenu options={[{ value: null, label: '全部状态' }, ...filterableStatuses.map((value) => ({ value, label: orderStatuses[value].label }))]} value={filter.status} onChoose={(status) => { close(); refine({ status }) }} />}
         />
         <SearchBox placeholder="搜索订单号" value={filter.search} onChange={(search) => refine({ search })} />
-        <ExportButton disabled={!ready?.total} onExport={onExport} />
+        {onExport && <ExportButton disabled={!ready?.total} onExport={onExport} />}
       </div>
       <div className="rec-summary">
         <b>{ready ? formatMoney(ready.summary.paidAmount, 'CNY') : '—'}</b>
