@@ -326,11 +326,11 @@ describe('chat session in a conversation', () => {
     stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))
     session.open('talk-2')
     await settle()
-    session.noteBalance(0, '¥0.00')
-    session.noteBalance(0, '¥0.00')
+    session.noteBalance(0, '$0.00')
+    session.noteBalance(0, '$0.00')
     expect(view('talk-2')?.rechargedBalanceLabel).toBeUndefined()
-    session.noteBalance(20, '¥20.00')
-    expect(view('talk-2')?.rechargedBalanceLabel).toBe('¥20.00')
+    session.noteBalance(20, '$20.00')
+    expect(view('talk-2')?.rechargedBalanceLabel).toBe('$20.00')
     expect(view('talk-1')?.rechargedBalanceLabel).toBeUndefined()
   })
 })
@@ -377,6 +377,19 @@ describe('chat session across sign-ins', () => {
   })
 })
 
+describe('the conversation list', () => {
+  it('keeps what changed while the list was being read', async () => {
+    let finish: ((value: never) => void) | undefined
+    const { session, emit } = await open({ listConversations: () => new Promise((resolve) => { finish = resolve as never }) })
+    const old = createFakeConversation('talk-2', { title: '旧名字' })
+    emit({ type: 'conversation-created', sessionRevision: 1, conversation: createFakeConversation('talk-1', { title: '新对话' }) })
+    emit({ type: 'conversation-updated', sessionRevision: 1, conversation: { ...old, title: '新名字' } })
+    finish?.(uiOk({ items: [old], nextCursor: null, hasMore: false }) as never)
+    await settle()
+    expect(session.getState().list.items.map(({ title }) => title).sort()).toEqual(['新名字', '新对话'].sort())
+  })
+})
+
 describe('questions left open when a turn ends', () => {
   const question = { kind: 'question', requestId: 'ask-1', conversationId: 'talk-1', turnId: 'turn-1', sessionRevision: 1, questions: [{ id: 'q1', question: '用哪种格式？', options: [{ id: 'a', label: '表格' }] }], createdAt: '2026-12-26T00:00:00.000Z' } as never
   const base = { sessionRevision: 1, conversationId: 'talk-1' }
@@ -409,5 +422,30 @@ describe('questions left open when a turn ends', () => {
     emit({ ...base, type: 'turn-stopped', turnId: 'turn-1', reason: 'user-stopped', hasProgress: false })
     await vi.waitFor(() => expect(view('talk-1')?.detail?.runState).not.toBe('running'))
     expect(view('talk-1')?.questionLog).toMatchObject([{ result: { kind: 'answered' } }])
+  })
+})
+
+describe('the home page while the default tool is being prepared', () => {
+  it('follows the default tool until the customer picks one', async () => {
+    const { session } = await open({ setDefaultProvider: async () => uiOk({}) as never })
+    const others = session.getState().providers.map(({ id }) => id).filter((id) => id !== session.getState().providerId)
+    expect(others.length).toBeGreaterThan(0)
+    session.followDefaultProvider('missing')
+    expect(session.getState().providerId).not.toBe('missing')
+    session.followDefaultProvider(others[0])
+    expect(session.getState().providerId).toBe(others[0])
+    session.selectProvider('codex')
+    session.followDefaultProvider(others[0])
+    expect(session.getState().providerId).toBe('codex')
+  })
+
+  it('keeps both the returned words and what was typed meanwhile', async () => {
+    const { session } = await open()
+    session.setHomeText('做周报')
+    session.clearHome('做周报')
+    expect(session.getState().homeText).toBe('')
+    session.setHomeText('再画张图')
+    session.returnToHome('做周报', null)
+    expect(session.getState().homeText).toBe('做周报\n再画张图')
   })
 })

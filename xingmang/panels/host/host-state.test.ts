@@ -185,7 +185,7 @@ describe('host session', () => {
     await settle()
     fake.emit.billing({ type: 'balance-changed', sessionRevision: 1, balance: createFakeBalance(12.5) })
     expect(view.state.balance).toBe('12.50')
-    expect(chat.noteBalance).toHaveBeenLastCalledWith(12.5, '¥12.50')
+    expect(chat.noteBalance).toHaveBeenLastCalledWith(12.5, '$12.50')
   })
 
   describe('with a balance that never answers', () => {

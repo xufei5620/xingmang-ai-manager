@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ChatDomainEvent, ChatErrorCode } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
+import { NativeChatIndexError } from './service-index-codec'
 import { mapErrorToNativeChatError, toChatUiError } from './types'
 
 export type ChatResult<T> = UiResult<T, ChatErrorCode>
@@ -89,7 +90,11 @@ export function createChatScope(currentLease: () => UiAccountLease | null, clock
       return { ok: true, data: structuredClone(data) }
     } catch (error) {
       if (!isCurrent(lease)) return { ok: false, error: failure('ACCOUNT_SWITCHED') }
-      return { ok: false, error: error instanceof ServiceFault ? error.detail : failure('BACKEND_GUARD_BLOCKED') }
+      if (error instanceof ServiceFault) return { ok: false, error: error.detail }
+      if (error instanceof NativeChatIndexError) {
+        return { ok: false, error: error.code === 'invalid' ? failure('CONVERSATION_RECORDS_UNREADABLE') : failure('BACKEND_GUARD_BLOCKED', error.message) }
+      }
+      return { ok: false, error: failure('BACKEND_GUARD_BLOCKED') }
     }
   }
   return {

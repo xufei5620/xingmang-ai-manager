@@ -1,0 +1,104 @@
+import { useEffect, useMemo, useRef } from 'react'
+import type { FirstRunDomainService, FirstRunSnapshot } from '../../../core/first-run-contract'
+import { readInstallView } from '../../pages/first-run/install-copy'
+import type { InstallActions, InstallTarget, InstallView, PendingBalance } from '../../pages/first-run/types'
+import { useInstallNotice } from '../../pages/first-run/use-install-notice'
+import { readSendFailure } from '../../pages/first-run/pending-send'
+import type { ComposerProvider } from '../../pages/home/types'
+import type { UiDomainApi } from '../bridge'
+import type { ChatSession, ChatSessionState } from '../chat/chat-session'
+import { describeMissingProvider } from '../chat/provider-options'
+import { useFirstRunSnapshot } from './first-run-session'
+import { createPendingControl, type PendingControl, type PendingControlOptions } from './pending-control'
+
+export interface FirstRunHome {
+  readonly snapshot: FirstRunSnapshot
+  readonly control: PendingControl
+  /** 默认那一家，和它装到哪了。“已就绪”只出现一小会儿。 */
+  readonly target: InstallTarget
+  readonly notice: InstallView | undefined
+  readonly install: InstallView
+  readonly actions: InstallActions
+  readonly balance: PendingBalance | undefined
+}
+
+export function toTarget({ id, name, logo }: ComposerProvider): InstallTarget {
+  return { id, name, logo }
+}
+
+/** 首页选着的那一家要不要在输入框底边说一句。选的是没装的别家，给一个“安装”。 */
+export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' | 'notice'>, provider: ComposerProvider): { target: InstallTarget; view: InstallView; providerId?: string } | undefined {
+  if (provider.id === home.snapshot.defaultTool.effectiveProviderId) return home.notice && { target: home.target, view: home.notice }
+  return provider.stateLabel === '未安装' ? { target: toTarget(provider), view: { status: 'missing' }, providerId: provider.id } : undefined
+}
+
+interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'onOpenConversation' | 'onOpenPending' | 'onLeavePending'> {
+  readonly firstRun: UiDomainApi<FirstRunDomainService> | undefined
+  readonly chat: ChatSession | null
+  readonly chatState: ChatSessionState
+  /** 读不到就是 null，不能当成 0。 */
+  readonly balance: string | null
+}
+
+/** 第一次打开这一段在首页的样子。`firstRun` 没接通、还没读到时是 null，首页照平常那样用。 */
+export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | null {
+  const { firstRun, chat, chatState, balance } = options
+  const snapshot = useFirstRunSnapshot(firstRun)
+  const latest = useRef({ options, snapshot })
+  latest.current = { options, snapshot }
+
+  const control = useMemo(() => firstRun && chat && createPendingControl({
+    firstRun,
+    chat,
+    getSnapshot: () => latest.current.snapshot,
+    notify: (text) => latest.current.options.notify(text),
+    onOpenConversation: (id) => latest.current.options.onOpenConversation(id),
+    onOpenPending: () => latest.current.options.onOpenPending(),
+    onLeavePending: () => latest.current.options.onLeavePending(),
+  }), [firstRun, chat])
+
+  const effectiveProviderId = snapshot?.defaultTool.effectiveProviderId ?? null
+  const phase = snapshot?.installState.phase
+  const pending = snapshot?.pendingSend
+
+  useEffect(() => {
+    if (chat && effectiveProviderId !== null && chatState.catalog === 'ready') chat.followDefaultProvider(effectiveProviderId)
+  }, [chat, chatState.catalog, effectiveProviderId])
+
+  const previousPhase = useRef(phase)
+  useEffect(() => {
+    const before = previousPhase.current
+    previousPhase.current = phase
+    // 装好以后才有型号和权限可选。
+    if (phase === 'ready' && before !== undefined && before !== 'ready') void chat?.reloadCatalog()
+  }, [chat, phase])
+
+  useEffect(() => {
+    if (!pending) return
+    if (pending.restoreToComposer) void control?.takeReturned(pending)
+    // 选一次文件夹只够开一段对话。
+    if (pending.phase === 'dispatched') chat?.dropFolder(pending.draft?.folderId ?? null)
+  }, [chat, control, pending])
+
+  /** 停在“余额不足”那一刻的余额，后来变多了才算充值成功。 */
+  const blockedBalance = useRef<number | null>(null)
+  const amount = balance === null ? null : Number(balance)
+  const lacksBalance = pending !== undefined && readSendFailure(pending) === 'balance'
+  if (!lacksBalance) blockedBalance.current = null
+  else if (blockedBalance.current === null) blockedBalance.current = amount
+
+  const view = snapshot ? readInstallView(snapshot.installState, snapshot.defaultTool.showInstallAction) : undefined
+  const notice = useInstallNotice(view)
+  if (!snapshot || !control) return null
+  const provider = chatState.providers.find(({ id }) => id === effectiveProviderId) ?? describeMissingProvider(effectiveProviderId ?? '')
+  return {
+    snapshot,
+    control,
+    target: toTarget(provider),
+    notice,
+    install: view ?? { status: 'missing' },
+    // 软件不能替客户重启电脑，也还没有检测网络、查看步骤的页面，这几个按钮不摆。
+    actions: { onInstall: () => control.install() },
+    balance: balance === null || amount === null ? undefined : { amount: balance, state: blockedBalance.current !== null && amount > blockedBalance.current ? 'recharged' : 'empty' },
+  }
+}
