@@ -295,3 +295,21 @@ test('vendor-orca-build builds declouded dist-orca/main once and hands it to all
     assert.equal(download.with.path, 'dist-orca/main')
   }
 })
+
+test('the 1.0 test packages never leave the machine that builds and installs them', () => {
+  // 仓库是公开的，运行记录里的 artifact 登录过 GitHub 的人都能下。这两份包没给客户看的打算，
+  // Alex 点头之前只许留截图和日志。
+  const testBuild = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'test-build.yml'), 'utf8'))
+  const uploads = Object.entries(testBuild.jobs).flatMap(([name, job]) => job.steps
+    .filter((step) => String(step.uses || '').startsWith('actions/upload-artifact@'))
+    .map((step) => [name, step.with.path]))
+  assert.deepEqual(uploads, [
+    ['vendor-orca-build', 'dist-orca/main'],
+    ['windows', 'output/installed-app'],
+    ['macos', 'output/installed-app'],
+  ])
+  for (const job of Object.values(testBuild.jobs)) {
+    assert.equal(job.steps.some((step) => /actions\/cache\/save@|action-gh-release/.test(String(step.uses || ''))), false)
+    assert.equal(job.steps.some((step) => /gh release (create|upload)|--publish (?!never\b)/.test(String(step.run || ''))), false)
+  }
+})

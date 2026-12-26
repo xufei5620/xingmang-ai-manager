@@ -91,7 +91,7 @@ export interface UnfinishedRestartWorkPrompt {
 export interface UnfinishedDomainWork {
   readonly label: string
   readonly count: number
-  readonly mayCost?: boolean
+  readonly mayCost: boolean
 }
 
 function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
