@@ -1,0 +1,953 @@
+From 3b0740bba33629624481fbeffaee31ef2d3217a7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:05:21 +0000
+Subject: [PATCH 1/2] wip: installed app walk
+
+---
+ e2e/installed-app-walk.mjs        | 215 ++++++++++++++++++++++++++++++
+ scripts/installed-app-support.cjs | 138 +++++++++++++++++++
+ 2 files changed, 353 insertions(+)
+ create mode 100644 e2e/installed-app-walk.mjs
+ create mode 100644 scripts/installed-app-support.cjs
+
+diff --git a/e2e/installed-app-walk.mjs b/e2e/installed-app-walk.mjs
+new file mode 100644
+index 000000000..8d98a7454
+--- /dev/null
++++ b/e2e/installed-app-walk.mjs
+@@ -0,0 +1,215 @@
++// 拿装好的那份程序代码走一遍客户的路：打开 → 登录 → 在首页发一句、收到回答 → 关掉再开还登录着 → 退回经典界面。
++//
++//   node e2e/installed-app-walk.mjs --resources <装好的 resources 目录> --expected-ui 1.0 \
++//     [--require login,chat,reopen,classic] [--out output/installed-app-walk]
++//
++// The shipped executable refuses a debugger (its fuses and launch-argument check
++// see to that), so nothing can click inside it. This runs the installed app.asar
++// itself, byte for byte, under the development Electron with the account sites
++// faked by verify-app-fixture.cjs; e2e/installed-app-smoke.mjs is the half that
++// starts the shipped executable. No request leaves the machine.
++//
++// 还没接上的步骤记成「还没接上」，不算通过；--require 点了名的必须过。
++import assert from 'node:assert/strict'
++import fs from 'node:fs/promises'
++import { createRequire } from 'node:module'
++import os from 'node:os'
++import path from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { _electron as electron } from '@playwright/test'
++import { fixtureReadyTimeoutMs } from './fixture-readiness.mjs'
++import { createSmokeRuntime } from './smoke-runtime.mjs'
++
++const require = createRequire(import.meta.url)
++const { extractFile } = require('@electron/asar')
++const { buildWalkReport, findUnmetSteps, parseExpectedUi, parseOptions, parseRequiredSteps } = require('../scripts/installed-app-support.cjs')
++const { loginAccount, loginPassword } = require('./verify-app-fixture.cjs')
++
++const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
++const options = parseOptions(process.argv.slice(2), ['--resources', '--expected-ui', '--require', '--out'])
++if (!options['--resources']) throw new Error('用法：--resources <装好的 resources 目录> --expected-ui <classic|1.0> [--require 步骤,步骤] [--out 目录]')
++const appRoot = path.join(path.resolve(options['--resources']), 'app.asar')
++const expectedUi = parseExpectedUi(options['--expected-ui'] ?? '1.0')
++const required = parseRequiredSteps(options['--require'])
++const out = path.resolve(options['--out'] ?? 'output/installed-app-walk')
++const packageJson = JSON.parse(extractFile(appRoot, 'package.json').toString('utf8'))
++const greeting = '想做什么，交给星芒'
++
++const { stepBudgetMs, progress, withDeadline, trackProcessIds, releaseProcessIds, run } = createSmokeRuntime({
++  name: 'installed-app-walk',
++  totalBudgetMs: 420_000,
++})
++const results = []
++
++class NotWiredError extends Error {}
++
++async function step(name, body) {
++  progress(name)
++  try {
++    results.push({ name, status: 'passed', note: await body() })
++  } catch (error) {
++    results.push({ name, status: error instanceof NotWiredError ? 'missing' : 'failed', note: error.message })
++    if (!(error instanceof NotWiredError)) process.stderr.write(`${error.stack}\n`)
++  }
++}
++
++async function prepareSandbox() {
++  // The vault compares real paths, and macOS hands out /var/… for /private/var/….
++  const sandbox = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-installed-walk-')))
++  const userHome = path.join(sandbox, 'home')
++  const userData = path.join(sandbox, 'user-data')
++  await fs.mkdir(userHome)
++  await fs.mkdir(userData)
++  await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({
++    version: 2, workspace: userHome, theme: 'light', closeBehavior: 'tray', checkUpdatesOnStartup: false,
++    runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true,
++  }))
++  return { sandbox, userHome, userData }
++}
++
++function launchEnvironment({ sandbox, userHome, userData }) {
++  const env = {
++    ...process.env,
++    HOME: userHome,
++    USERPROFILE: userHome,
++    APPDATA: path.join(sandbox, 'appdata'),
++    LOCALAPPDATA: path.join(sandbox, 'local-appdata'),
++    XINGMANG_CODEX_HOME_OVERRIDE: path.join(userHome, '.codex'),
++    XINGMANG_DISABLE_SINGLE_INSTANCE: '1',
++    XINGMANG_VERIFY_APP_CONFIG: JSON.stringify({
++      userHome, userData, projectRoot: appRoot, balance: 25,
++      entry: path.join(appRoot, 'dist-electron', 'platform', 'entry.js'),
++      catalog: path.join(appRoot, 'dist-electron', 'catalog.js'),
++    }),
++  }
++  // Which shell opens has to come from the installed package, not from a
++  // variable left over from the build.
++  for (const key of ['XINGMANG_UI', 'XINGMANG_RENDERER', 'VITE_DEV_SERVER_URL', 'XINGMANG_PANELS_DEV_SERVER_URL', 'NODE_OPTIONS', 'ELECTRON_RUN_AS_NODE']) delete env[key]
++  for (const key of Object.keys(env)) if (/^(ANTHROPIC|CLAUDE|OPENAI)/.test(key)) delete env[key]
++  return env
++}
++
++async function openApplication(profile) {
++  const args = [path.join(projectRoot, 'e2e', 'verify-app-fixture.cjs'), `--user-data-dir=${profile.userData}`]
++  if (process.platform === 'linux' && process.getuid?.() === 0) args.push('--no-sandbox')
++  const application = await withDeadline('launch', stepBudgetMs, () => electron.launch({
++    cwd: projectRoot, args, env: launchEnvironment(profile), timeout: stepBudgetMs,
++  }))
++  const pid = application.process().pid
++  trackProcessIds([pid])
++  const page = await withDeadline('first window', stepBudgetMs, () => application.firstWindow({ timeout: stepBudgetMs }))
++  const errors = []
++  page.on('pageerror', (error) => errors.push(error.message))
++  return {
++    page,
++    errors,
++    // app.quit runs the application's own shutdown, which is what writes the
++    // session a reopen depends on; app.exit would skip it.
++    async close() {
++      const exited = new Promise((resolve) => application.process().once('exit', resolve))
++      await application.evaluate(({ app }) => { setImmediate(() => app.quit()) }).catch(() => undefined)
++      await withDeadline('quit', 45_000, () => exited).catch(() => undefined)
++      releaseProcessIds([pid])
++    },
++  }
++}
++
++async function capture(page, name) {
++  await withDeadline(`screenshot ${name}`, stepBudgetMs, () => page.screenshot({ path: path.join(out, `${name}.png`), animations: 'disabled' }))
++}
++
++async function waitVisible(locator, timeout = 15_000) {
++  return locator.first().waitFor({ state: 'visible', timeout }).then(() => true, () => false)
++}
++
++async function main() {
++  await fs.mkdir(out, { recursive: true })
++  const profile = await prepareSandbox()
++  let session
++  try {
++    await step('home', async () => {
++      session = await openApplication(profile)
++      const { page, errors } = session
++      const bridge = expectedUi === '1.0' ? 'xingmangUi' : 'xingmang'
++      await page.waitForFunction((name) => typeof window[name] === 'object', bridge, { timeout: fixtureReadyTimeoutMs })
++      const other = expectedUi === '1.0' ? 'xingmang' : 'xingmangUi'
++      assert.equal(await page.evaluate((name) => typeof window[name], other), 'undefined', '两套界面的接口不该同时在')
++      if (expectedUi === '1.0') {
++        const signIn = page.getByRole('region', { name: '账号登录' })
++        assert.ok(await waitVisible(signIn.or(page.getByText(greeting)), fixtureReadyTimeoutMs), '没等到登录页或首页')
++      } else {
++        await page.getByTestId('welcome-page').waitFor({ timeout: fixtureReadyTimeoutMs })
++      }
++      await capture(page, '1-打开')
++      assert.deepEqual(errors, [], '页面报错')
++      return `打开就是${expectedUi === '1.0' ? '新界面' : '经典界面'}`
++    })
++    if (results[0].status !== 'passed' || expectedUi !== '1.0') return finish()
++
++    await step('login', async () => {
++      const { page } = session
++      const signIn = page.getByRole('region', { name: '账号登录' })
++      if (!await waitVisible(signIn, 5_000)) throw new NotWiredError('没登录时没有登录页')
++      const passwordTab = signIn.getByRole('tab', { name: '密码登录' })
++      if (await passwordTab.isVisible()) await passwordTab.click()
++      await signIn.getByLabel('邮箱或用户名').fill(loginAccount)
++      await signIn.getByLabel('密码', { exact: true }).fill(loginPassword)
++      const agreement = signIn.getByRole('checkbox', { name: /协议/ })
++      if (await agreement.isVisible() && await agreement.getAttribute('aria-checked') !== 'true') await agreement.click()
++      await signIn.getByRole('button', { name: '登录', exact: true }).click()
++      assert.ok(await waitVisible(page.getByText(greeting), 30_000), '登录以后没到首页')
++      await capture(page, '2-登录后')
++      return '假账号登录成功，到了首页'
++    })
++    const signedIn = results.at(-1).status === 'passed'
++
++    await step('chat', async () => {
++      if (!signedIn) throw new NotWiredError('登录还没接上')
++      // 对话服务接进来以后在这里发一句、等假回答；在那之前照实记成没接上。
++      throw new NotWiredError('首页对话还没接上')
++    })
++
++    await step('reopen', async () => {
++      if (!signedIn) throw new NotWiredError('登录还没接上')
++      await session.close()
++      session = await openApplication(profile)
++      assert.ok(await waitVisible(session.page.getByText(greeting), fixtureReadyTimeoutMs), '重开以后没直接到首页')
++      assert.equal(await session.page.getByRole('region', { name: '账号登录' }).isVisible(), false, '重开以后又要登录')
++      await capture(session.page, '4-重开')
++      return '关掉再开还登录着'
++    })
++
++    await step('classic', async () => {
++      await session.close()
++      // The tray entry writes exactly this file before it relaunches
++      // (ui-trial-preference.ts); ui-tray-switch-smoke.mjs covers the click.
++      await fs.writeFile(path.join(profile.userData, 'ui-trial-preference.json'), '{"version":1,"ui":"classic"}\n')
++      session = await openApplication(profile)
++      await session.page.waitForFunction(() => typeof window.xingmang === 'object', null, { timeout: fixtureReadyTimeoutMs })
++      if (signedIn) {
++        assert.ok(!await waitVisible(session.page.getByTestId('welcome-page'), 10_000), '退回经典界面以后要重新登录')
++      } else {
++        await session.page.getByTestId('welcome-page').waitFor({ timeout: fixtureReadyTimeoutMs })
++      }
++      await capture(session.page, '5-经典界面')
++      return `退回经典界面能用${signedIn ? '，还登录着' : ''}`
++    })
++    return finish()
++  } finally {
++    await session?.close()
++    await fs.copyFile(path.join(profile.userData, 'logs', 'runtime.jsonl'), path.join(out, 'runtime.jsonl')).catch(() => undefined)
++    await fs.rm(profile.sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }).catch(() => undefined)
++  }
++}
++
++async function finish() {
++  const report = buildWalkReport({ version: packageJson.version, platform: process.platform, results, required })
++  await fs.writeFile(path.join(out, 'report.md'), report)
++  process.stdout.write(`${report}\n`)
++  const unmet = findUnmetSteps(required, results)
++  const failed = results.filter((result) => result.status === 'failed').map((result) => result.name)
++  assert.deepEqual([...new Set([...unmet, ...failed])], [], '必须过的步骤没过')
++  return { passed: true, out }
++}
++
++await run(main)
+diff --git a/scripts/installed-app-support.cjs b/scripts/installed-app-support.cjs
+new file mode 100644
+index 000000000..092c208c8
+--- /dev/null
++++ b/scripts/installed-app-support.cjs
+@@ -0,0 +1,138 @@
++// 「装上测」（e2e/installed-app-smoke.mjs、e2e/installed-app-walk.mjs）里不碰系统的那一半：
++// 参数、哪些步骤必须过、旧版本留下的数据怎么预置和核对。规矩见那两份脚本开头。
++const crypto = require('node:crypto')
++const fs = require('node:fs')
++const path = require('node:path')
++const { parseRuntimeLog } = require('./upgrade-smoke-support.cjs')
++
++// The walk's steps in order. `home` is always required; the workflow names the
++// others it requires, so a step nobody has wired up yet is reported as missing
++// instead of being mistaken for a pass.
++const WALK_STEPS = Object.freeze(['home', 'login', 'chat', 'reopen', 'classic'])
++const PACKAGE_UIS = Object.freeze(['classic', '1.0'])
++const SEED_USER_ID = 7
++const SEED_TIME = '2026-12-21T00:00:00.000Z'
++// A 1x1 PNG: the store recognises an unsaved image by its own SHA-256 file name.
++const SEED_IMAGE = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
++
++function sha256(content) {
++  return crypto.createHash('sha256').update(content).digest('hex')
++}
++
++function parseOptions(argv, known) {
++  const values = {}
++  for (let index = 0; index < argv.length; index += 2) {
++    const name = argv[index]
++    const value = argv[index + 1]
++    if (!known.includes(name)) throw new Error(`无法识别的参数：${name}`)
++    if (value === undefined || value.startsWith('--')) throw new Error(`${name} 后面缺了值`)
++    if (values[name] !== undefined) throw new Error(`${name} 只能出现一次`)
++    values[name] = value
++  }
++  return values
++}
++
++function parseExpectedUi(value) {
++  if (!PACKAGE_UIS.includes(value)) throw new Error('--expected-ui 只接受 classic 或 1.0')
++  return value
++}
++
++function parseRequiredSteps(value) {
++  const names = String(value ?? '').split(',').map((name) => name.trim()).filter(Boolean)
++  const unknown = names.filter((name) => !WALK_STEPS.includes(name))
++  if (unknown.length > 0) throw new Error(`不认识的步骤：${unknown.join('、')}`)
++  return WALK_STEPS.filter((name) => name === 'home' || names.includes(name))
++}
++
++/** Which required steps did not pass. A step left out of the results counts as not passed. */
++function findUnmetSteps(required, results) {
++  return required.filter((name) => results.find((result) => result.name === name)?.status !== 'passed')
++}
++
++/** Unfinished work a customer of the released version can have on disk, in that version's own formats. */
++function buildOldVersionWork() {
++  function task(taskId, extra) {
++    return { version: 2, userId: SEED_USER_ID, taskId, group: '视频', model: 'smoke-video', requestId: `request-${taskId}`, createdAt: SEED_TIME, prompt: '海浪', ...extra }
++  }
++  const user = `user-${SEED_USER_ID}`
++  return [
++    {
++      file: path.join('chat-video-tasks', user, 'video-tasks.json'),
++      content: Buffer.from(JSON.stringify({
++        version: 2,
++        userId: SEED_USER_ID,
++        tasks: [task('smoke-waiting')],
++        finished: [],
++        unconfirmed: [{ requestId: 'request-smoke-unknown', submittedAt: SEED_TIME }],
++      })),
++    },
++    {
++      file: path.join('canvas-video-tasks', user, 'video-tasks.json'),
++      content: Buffer.from(JSON.stringify({
++        version: 2,
++        userId: SEED_USER_ID,
++        tasks: [task('smoke-canvas', { projectId: '0d6f2f53-3f0c-4f0e-9a55-1c7f4b7f3a11' })],
++      })),
++    },
++    { file: path.join('ai-unsaved-images', user, `${sha256(SEED_IMAGE)}.png`), content: SEED_IMAGE },
++  ]
++}
++
++function writeOldVersionWork(userData, work = buildOldVersionWork()) {
++  for (const { file, content } of work) {
++    const target = path.join(userData, file)
++    fs.mkdirSync(path.dirname(target), { recursive: true })
++    fs.writeFileSync(target, content)
++  }
++}
++
++/** What happened to the seeded files: gone, changed, or a copy beside them. Empty when they are untouched. */
++function findChangedWork(userData, work = buildOldVersionWork()) {
++  const problems = []
++  for (const { file, content } of work) {
++    const target = path.join(userData, file)
++    if (!fs.existsSync(target)) {
++      problems.push(`${file} 不见了`)
++      continue
++    }
++    if (!fs.readFileSync(target).equals(content)) problems.push(`${file} 的内容变了`)
++    const extra = fs.readdirSync(path.dirname(target)).filter((name) => name !== path.basename(target))
++    if (extra.length > 0) problems.push(`${path.dirname(file)} 里多出了 ${extra.join('、')}`)
++  }
++  return problems
++}
++
++/** The shell the main process says it opened, from the log lines of this start only. */
++function readSelectedUi(text) {
++  return parseRuntimeLog(text).filter((entry) => entry.source === 'main' && entry.event === 'ui.shell.selected').at(-1)?.detail?.activeUi ?? null
++}
++
++function hasLoadedPage(text) {
++  return parseRuntimeLog(text).some((entry) => entry.source === 'renderer' && entry.event === 'page.loaded')
++}
++
++function buildWalkReport({ version, platform, results, required }) {
++  const labels = { passed: '通过', failed: '没过', missing: '还没接上' }
++  return [
++    `# 装好的 ${version}（${platform}）走了一遍`,
++    '',
++    '| 步骤 | 结果 | 必须过 | 说明 |',
++    '|---|---|---|---|',
++    ...results.map((result) => `| ${result.name} | ${labels[result.status]} | ${required.includes(result.name) ? '是' : '否'} | ${String(result.note ?? '').replaceAll('|', '/').replace(/\s+/g, ' ')} |`),
++    '',
++  ].join('\n')
++}
++
++module.exports = {
++  WALK_STEPS,
++  buildOldVersionWork,
++  buildWalkReport,
++  findChangedWork,
++  findUnmetSteps,
++  hasLoadedPage,
++  parseExpectedUi,
++  parseOptions,
++  parseRequiredSteps,
++  readSelectedUi,
++  writeOldVersionWork,
++}
+-- 
+2.43.0
+
+
+From 80b5bf37473b9db04140b39e1bed9b78714b5568 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:12:58 +0000
+Subject: [PATCH 2/2] wip: installed app checks, test-build
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+做到哪：脚本和 test-build 写好，接在 #2696 后面
+下一步：#2695、#2696 合并后重建分支开 PR，在 Windows、Mac 上跑通
+没跑的：typecheck、npm test 全套、Windows 和 Mac 真装
+---
+ .github/workflows/test-build.yml           | 202 +++++++++++++++++-
+ e2e/installed-app-smoke.mjs                | 225 +++++++++++++++++++++
+ scripts/ci-ensure-electron-binary.test.cjs |   2 +
+ scripts/upgrade-smoke-support.test.cjs     |  53 +++++
+ 4 files changed, 473 insertions(+), 9 deletions(-)
+ create mode 100644 e2e/installed-app-smoke.mjs
+
+diff --git a/.github/workflows/test-build.yml b/.github/workflows/test-build.yml
+index 7946624fa..447d6d941 100644
+--- a/.github/workflows/test-build.yml
++++ b/.github/workflows/test-build.yml
+@@ -1,18 +1,28 @@
+-# 手动触发的 Windows 测试安装包构建(2026-08-10 应老板真机验证需求添加)。
++# 1.0 测试包：打出来，像客户那样装上、打开、走一遍。
+ #
+-# 与正式发布链路(scripts/run-release-build.cjs + RELEASING.md)完全无关:
+-# XINGMANG_LOCAL_BUILD=1 + --publish never 意味着不签名、不写 publisherName、
+-# 不上传更新目录——产物只挂在 Actions artifact 供人工下载安装测试。
+-# 画布由根项目的 precompile 统一构建主仓 canvas-v2 并打入，测试包、
+-# 正式构建和本地开发使用同一条链路。
++# v1-orca 每合进一批就跑；也可以手动点（选分支），手动点的再多跑「从 0.2.27、0.2.19 升上来 → 退回去
++# → 再升上来」。包只挂在本次运行的 artifact 里，七天后删：不发布、不进更新目录、不用正式证书。
++#   - Windows 不签名，跟客户拿到的一样是无签名模式。
++#   - Mac 用 runner 现场生成的一次性身份签名，绝不能发给客户。
++# 版本号是 0.9.<第几次运行>：比客户手上的 0.2.x 高、比正式的 1.0 低，装过测试包也升得上 1.0。
++#
++# 不碰线上：真开星芒之前先把正式环境的域名指回本机并逐个核过（scripts/ci-block-production-hosts.cjs），
++# 登录和对话那一遍全用假账号站。不读任何 secret，不挂 environment。
++# 检查做了什么、还没接上的步骤怎么算，见 e2e/installed-app-smoke.mjs 和 installed-app-walk.mjs 开头。
+ name: test-build
+ 
+ on:
+   workflow_dispatch:
++  push:
++    branches: [v1-orca]
+ 
+ permissions:
+   contents: read
+ 
++concurrency:
++  group: test-build-${{ github.ref }}
++  cancel-in-progress: true
++
+ jobs:
+   vendor-orca-build:
+     runs-on: ubuntu-24.04
+@@ -47,6 +57,8 @@ jobs:
+     needs: vendor-orca-build
+     runs-on: windows-latest
+     timeout-minutes: 45
++    outputs:
++      version: ${{ steps.version.outputs.version }}
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+@@ -61,21 +73,193 @@ jobs:
+         with:
+           path: ~/AppData/Local/electron/Cache
+           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/electron/package.json') }}
++      - name: Stamp the test version
++        id: version
++        shell: bash
++        run: |
++          npm pkg set "version=0.9.$GITHUB_RUN_NUMBER"
++          echo "version=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+         with:
+           name: dist-orca-main
+           path: dist-orca/main
+       - run: npm run compile
+-      - name: Build unsigned NSIS test installer (never publishes)
++        env:
++          XINGMANG_UI: '1.0'
++      - name: Build the unsigned NSIS test installer (never publishes)
+         run: npx --no-install electron-builder --config electron-builder.config.cjs --win --x64 --publish never
+         env:
+-          XINGMANG_LOCAL_BUILD: '1'
++          XINGMANG_LOCAL_BUILD: '0'
++          XINGMANG_UNSIGNED_RELEASE: '1'
++          XINGMANG_TESTING_BUILD: '1'
++          XINGMANG_UI: '1.0'
+           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+       - run: node scripts/verify-packaged-hardening.cjs release/win-unpacked
+-      - name: Upload installer artifact
++      - name: Upload the test package
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+         with:
+           name: windows-test-installer
+           path: release/*Setup.exe
+           retention-days: 7
+           if-no-files-found: error
++
++  macos-package:
++    needs: vendor-orca-build
++    runs-on: macos-15
++    timeout-minutes: 60
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        with:
++          node-version: 22
++          cache: npm
++      - run: npm ci --registry=https://registry.npmjs.org/
++      - name: Restore the Electron download for this version
++        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
++        with:
++          path: ~/Library/Caches/electron
++          key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
++      - name: Stamp the test version
++        id: version
++        shell: bash
++        run: |
++          npm pkg set "version=0.9.$GITHUB_RUN_NUMBER"
++          echo "version=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
++      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
++        with:
++          name: dist-orca-main
++          path: dist-orca/main
++      # --ci-temporary-signing 不替调用方编译（见 package-for-testing.yml 同一步的说明）。
++      - run: npm run compile
++        env:
++          XINGMANG_UI: '1.0'
++      - name: Build the macOS package with a throwaway CI identity
++        timeout-minutes: 40
++        env:
++          XINGMANG_UI: '1.0'
++        run: node scripts/run-macos-free-build.cjs --ci-temporary-signing --ci-keep-package
++      - name: Upload the test package
++        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
++        with:
++          name: macos-CI-SIGNED-DO-NOT-PUBLISH
++          path: release-free-ci-${{ steps.version.outputs.version }}/*
++          retention-days: 7
++          if-no-files-found: error
++
++  # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
++  install:
++    needs: [windows-installer, macos-package]
++    strategy:
++      fail-fast: false
++      matrix:
++        include:
++          - platform: windows
++            runner: windows-latest
++            artifact: windows-test-installer
++            suffix: Setup.exe
++          - platform: macos
++            runner: macos-15
++            artifact: macos-CI-SIGNED-DO-NOT-PUBLISH
++            suffix: Apple-Silicon-arm64.dmg
++    name: install (${{ matrix.platform }})
++    runs-on: ${{ matrix.runner }}
++    timeout-minutes: 50
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        with:
++          node-version: 22
++          cache: npm
++      - run: npm ci --registry=https://registry.npmjs.org/
++      - name: Install the Electron binary the walk drives
++        timeout-minutes: 20
++        run: node scripts/ci-ensure-electron-binary.cjs
++      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
++        with:
++          name: ${{ matrix.artifact }}
++          path: new-release
++      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。
++      - name: Keep the launched client off the production servers
++        run: node scripts/ci-block-production-hosts.cjs
++      - name: Install, open and walk the package the way a customer does
++        timeout-minutes: 25
++        shell: bash
++        env:
++          VERSION: ${{ needs.windows-installer.outputs.version }}
++          SUFFIX: ${{ matrix.suffix }}
++        # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
++        run: node e2e/installed-app-smoke.mjs --installer "new-release/XingMang-AI-Manager-$VERSION-$SUFFIX" --version "$VERSION" --expected-ui 1.0 --require classic
++      - name: Keep the screenshots and logs
++        if: always()
++        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
++        with:
++          name: installed-app-${{ matrix.platform }}
++          path: output/installed-app
++          retention-days: 7
++          if-no-files-found: ignore
++
++  # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
++  # （那条路由 upgrade-smoke.yml 测）。
++  round-trip:
++    if: github.event_name == 'workflow_dispatch'
++    needs: [windows-installer, macos-package]
++    strategy:
++      fail-fast: false
++      matrix:
++        from: ['0.2.27', '0.2.19']
++        platform: [windows, macos]
++        include:
++          - platform: windows
++            runner: windows-latest
++            artifact: windows-test-installer
++            suffix: Setup.exe
++          - platform: macos
++            runner: macos-15
++            artifact: macos-CI-SIGNED-DO-NOT-PUBLISH
++            suffix: Apple-Silicon-arm64.dmg
++    name: round-trip (${{ matrix.platform }}, ${{ matrix.from }})
++    runs-on: ${{ matrix.runner }}
++    timeout-minutes: 45
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        with:
++          node-version: 22
++          cache: npm
++      - run: npm ci --registry=https://registry.npmjs.org/
++      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
++        with:
++          name: ${{ matrix.artifact }}
++          path: new-release
++      - name: Download the version customers have
++        shell: bash
++        env:
++          GH_TOKEN: ${{ github.token }}
++          FROM_VERSION: ${{ matrix.from }}
++          SUFFIX: ${{ matrix.suffix }}
++        run: gh release download "v$FROM_VERSION" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$FROM_VERSION-$SUFFIX" --dir old-release
++      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。
++      - name: Keep the launched client off the production servers
++        run: node scripts/ci-block-production-hosts.cjs
++      - name: Upgrade, go back and upgrade again
++        timeout-minutes: 30
++        shell: bash
++        env:
++          VERSION: ${{ needs.windows-installer.outputs.version }}
++          FROM_VERSION: ${{ matrix.from }}
++          SUFFIX: ${{ matrix.suffix }}
++        run: node e2e/installed-app-smoke.mjs --installer "new-release/XingMang-AI-Manager-$VERSION-$SUFFIX" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-$FROM_VERSION-$SUFFIX" --old-version "$FROM_VERSION"
++      - name: Keep the screenshots and logs
++        if: always()
++        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
++        with:
++          name: round-trip-${{ matrix.platform }}-${{ matrix.from }}
++          path: output/installed-app
++          retention-days: 7
++          if-no-files-found: ignore
+diff --git a/e2e/installed-app-smoke.mjs b/e2e/installed-app-smoke.mjs
+new file mode 100644
+index 000000000..be3f9211b
+--- /dev/null
++++ b/e2e/installed-app-smoke.mjs
+@@ -0,0 +1,225 @@
++// 像客户那样装、打开、关掉、再打开，可选再走一遍「升上来 → 退回旧版 → 再升上来」。只在一次性的 CI 机器上跑。
++//
++//   node e2e/installed-app-smoke.mjs --installer <Setup.exe|dmg> --version <版本号> --expected-ui 1.0 \
++//     [--old-installer <Setup.exe|dmg> --old-version 0.2.27] [--require login,chat] [--out output/installed-app]
++//
++// This starts the shipped executable exactly as it is installed: no switches, no
++// environment, the real data directory. It therefore cannot click anything
++// (installed-app-walk.mjs does that against the same app.asar) and judges by
++// what the application writes: runtime.jsonl, its data directory, and whether
++// the process stays up. ci-block-production-hosts.cjs has to run first.
++import assert from 'node:assert/strict'
++import { spawn, spawnSync } from 'node:child_process'
++import fs from 'node:fs'
++import { createRequire } from 'node:module'
++import os from 'node:os'
++import path from 'node:path'
++
++const require = createRequire(import.meta.url)
++const { extractFile } = require('@electron/asar')
++const { applyCustomerSettings, findLostSettings } = require('../scripts/upgrade-smoke-support.cjs')
++const { findChangedWork, hasLoadedPage, parseExpectedUi, parseOptions, parseRequiredSteps, readSelectedUi, writeOldVersionWork } = require('../scripts/installed-app-support.cjs')
++
++const productName = '星芒AI管理工具'
++const packageName = 'xingmang-ai-manager'
++const readyBudgetMs = 120_000
++const stayAliveMs = 5_000
++
++const options = parseOptions(process.argv.slice(2), ['--installer', '--version', '--expected-ui', '--old-installer', '--old-version', '--require', '--out'])
++for (const name of ['--installer', '--version']) if (!options[name]) throw new Error(`缺 ${name}`)
++if (Boolean(options['--old-installer']) !== Boolean(options['--old-version'])) throw new Error('--old-installer 和 --old-version 要一起给')
++const expectedUi = parseExpectedUi(options['--expected-ui'] ?? '1.0')
++const requiredSteps = parseRequiredSteps(options['--require'])
++const out = path.resolve(options['--out'] ?? 'output/installed-app')
++
++function report(message) {
++  process.stdout.write(`${new Date().toISOString().slice(11, 19)} ${message}\n`)
++}
++
++function delay(milliseconds) {
++  return new Promise((resolve) => setTimeout(resolve, milliseconds))
++}
++
++function run(executable, args, { allowFailure = false, timeoutMs = 60_000, ...rest } = {}) {
++  const result = spawnSync(executable, args, { encoding: 'utf8', shell: false, windowsHide: true, timeout: timeoutMs, ...rest })
++  if (!allowFailure && (result.error || result.status !== 0)) {
++    throw new Error(`${path.basename(executable)} 没成功（退出码 ${result.status}）：${result.error?.message || String(result.stderr || '').trim()}`)
++  }
++  return result
++}
++
++async function waitFor(label, budgetMs, probe) {
++  const deadline = Date.now() + budgetMs
++  while (!await probe()) {
++    if (Date.now() > deadline) throw new Error(`${label}（等了 ${budgetMs / 1000} 秒）`)
++    await delay(500)
++  }
++}
++
++function systemTool(...segments) {
++  return path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', ...segments)
++}
++
++function windowsPlatform() {
++  const directory = path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files', packageName)
++  const executable = path.join(directory, `${productName}.exe`)
++  return {
++    resources: path.join(directory, 'resources'),
++    userData: path.join(process.env.APPDATA, packageName),
++    installed: () => fs.existsSync(executable),
++    install(installer) { run(installer, ['/S'], { timeoutMs: 15 * 60_000 }) },
++    launch() { spawn(executable, [], { detached: true, stdio: 'ignore' }).unref() },
++    alive() {
++      // tasklist prints in the console code page; only the ASCII PID column is read.
++      return /^"[^"\r\n]*","\d+"/m.test(run(systemTool('tasklist.exe'), ['/FI', `IMAGENAME eq ${productName}.exe`, '/FO', 'CSV', '/NH']).stdout)
++    },
++    kill() { run(systemTool('taskkill.exe'), ['/F', '/T', '/IM', `${productName}.exe`], { allowFailure: true }) },
++    screenshot(file) {
++      const script = 'Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $i=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $i.Save($env:XINGMANG_SMOKE_SCREENSHOT)'
++      run(systemTool('WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, XINGMANG_SMOKE_SCREENSHOT: file } })
++    },
++    async uninstall() {
++      const name = fs.readdirSync(directory).find((entry) => /^Uninstall .*\.exe$/.test(entry))
++      assert.ok(name, '装好的目录里没有卸载程序')
++      // The uninstaller copies itself to a temporary folder and returns at once.
++      run(path.join(directory, name), ['/S'], { timeoutMs: 5 * 60_000 })
++      await waitFor('卸载以后程序文件还在', 120_000, () => !fs.existsSync(executable))
++    },
++  }
++}
++
++function macPlatform() {
++  const application = path.join('/Applications', `${productName}.app`)
++  return {
++    resources: path.join(application, 'Contents', 'Resources'),
++    userData: path.join(os.homedir(), 'Library', 'Application Support', packageName),
++    installed: () => fs.existsSync(application),
++    install(installer) {
++      const mount = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-installed-dmg-'))
++      run('/usr/bin/hdiutil', ['attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mount, installer], { timeoutMs: 5 * 60_000 })
++      try {
++        const bundles = fs.readdirSync(mount).filter((name) => name.endsWith('.app'))
++        assert.equal(bundles.length, 1, '磁盘映像里应当正好有一个 .app')
++        // Dragging onto an existing copy replaces it; ditto alone would merge the two.
++        fs.rmSync(application, { recursive: true, force: true })
++        run('/usr/bin/ditto', [path.join(mount, bundles[0]), application], { timeoutMs: 10 * 60_000 })
++      } finally {
++        run('/usr/bin/hdiutil', ['detach', mount, '-force'], { allowFailure: true })
++      }
++      // The Safe Storage key admits only the build that created it. Another
++      // build waits on a password prompt nobody on a runner answers, so the
++      // key goes and the new build makes its own. The saved sign-in is thus
++      // not covered across versions on macOS.
++      run('/usr/bin/security', ['delete-generic-password', '-s', `${packageName} Safe Storage`], { allowFailure: true })
++    },
++    launch() { run('/usr/bin/open', [application]) },
++    alive: () => run('/usr/bin/pgrep', ['-f', `${application}/Contents/MacOS/`], { allowFailure: true }).status === 0,
++    kill() { run('/usr/bin/pkill', ['-9', '-f', `${application}/Contents/`], { allowFailure: true }) },
++    screenshot(file) { run('/usr/sbin/screencapture', ['-x', file]) },
++    async uninstall() { fs.rmSync(application, { recursive: true, force: true }) },
++  }
++}
++
++const platforms = { win32: windowsPlatform, darwin: macPlatform }
++
++async function start(platform, label, { version, ui }) {
++  const packaged = JSON.parse(extractFile(path.join(platform.resources, 'app.asar'), 'package.json').toString('utf8'))
++  assert.equal(packaged.version, version, `${label}：装着的版本不对`)
++  const logPath = path.join(platform.userData, 'logs', 'runtime.jsonl')
++  const offset = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0
++  // Only this start's lines count. A log that shrank was rotated, so all of it is new.
++  function readLog() {
++    if (!fs.existsSync(logPath)) return ''
++    const content = fs.readFileSync(logPath)
++    return content.subarray(content.length >= offset ? offset : 0).toString('utf8')
++  }
++  report(`${label}：打开 ${version}`)
++  platform.launch()
++  try {
++    await waitFor(`${label}：界面没打开`, readyBudgetMs, () => hasLoadedPage(readLog()))
++    for (const until = Date.now() + stayAliveMs; Date.now() < until; await delay(500)) assert.ok(platform.alive(), `${label}：打开以后又自己退了`)
++    if (ui) assert.equal(readSelectedUi(readLog()), ui, `${label}：打开的不是该开的那套界面`)
++  } finally {
++    // A picture is evidence for a person, never the verdict.
++    try {
++      platform.screenshot(path.join(out, `${label}.png`))
++    } catch (error) {
++      report(`没截到图：${error.message}`)
++    }
++    platform.kill()
++    await waitFor(`${label}：关不掉`, 60_000, () => !platform.alive())
++  }
++  report(`${label}：通过`)
++}
++
++async function roundTrip(platform, next) {
++  const old = { version: options['--old-version'], ui: null }
++  const settingsPath = path.join(platform.userData, 'settings.json')
++  platform.install(path.resolve(options['--old-installer']))
++  await start(platform, '1-旧版本', old)
++  const settings = applyCustomerSettings(fs.readFileSync(settingsPath, 'utf8'))
++  fs.writeFileSync(settingsPath, settings)
++  writeOldVersionWork(platform.userData)
++  function assertKept(label) {
++    assert.deepEqual(findLostSettings(settings, fs.readFileSync(settingsPath, 'utf8')), [], `${label}：设置没留住`)
++    assert.deepEqual(findChangedWork(platform.userData), [], `${label}：没做完的作品被动过`)
++  }
++  for (const [label, installer, expected] of [
++    ['2-升上来', options['--installer'], next],
++    ['3-退回旧版本', options['--old-installer'], old],
++    ['4-再升上来', options['--installer'], next],
++  ]) {
++    platform.install(path.resolve(installer))
++    await start(platform, label, expected)
++    assertKept(label)
++  }
++}
++
++// Clicks through the copy that is installed right now, on data of its own.
++function walk(platform) {
++  const script = path.join(import.meta.dirname, 'installed-app-walk.mjs')
++  const args = [script, '--resources', platform.resources, '--expected-ui', expectedUi, '--require', requiredSteps.join(','), '--out', path.join(out, 'walk')]
++  const result = spawnSync(process.execPath, args, { stdio: 'inherit', shell: false, timeout: 480_000 })
++  assert.equal(result.status, 0, '登录、对话那一遍没走通')
++}
++
++async function freshInstall(platform, next) {
++  platform.install(path.resolve(options['--installer']))
++  await start(platform, '1-第一次打开', next)
++  await start(platform, '2-再打开', next)
++  if (expectedUi === '1.0') {
++    const preference = path.join(platform.userData, 'ui-trial-preference.json')
++    fs.writeFileSync(preference, '{"version":1,"ui":"classic"}\n')
++    await start(platform, '3-退回经典界面', { ...next, ui: 'classic' })
++    fs.writeFileSync(preference, '{"version":1,"ui":"1.0"}\n')
++    await start(platform, '4-换回新界面', next)
++  }
++  walk(platform)
++}
++
++async function main() {
++  const createPlatform = platforms[process.platform]
++  if (!createPlatform) throw new Error('只在 Windows 和 macOS 上跑')
++  // It installs over, and removes, whatever copy the machine has.
++  if (process.env.GITHUB_ACTIONS !== 'true') throw new Error('这个脚本会装、会卸本机的星芒，只许在一次性的 CI 机器上跑')
++  const platform = createPlatform()
++  if (platform.installed() || fs.existsSync(platform.userData)) throw new Error('这台机器上已经有星芒或它的数据，不是干净的')
++  fs.mkdirSync(out, { recursive: true })
++  const next = { version: options['--version'], ui: expectedUi }
++  try {
++    await (options['--old-installer'] ? roundTrip : freshInstall)(platform, next)
++    const settingsPath = path.join(platform.userData, 'settings.json')
++    const settings = fs.readFileSync(settingsPath)
++    report('卸载')
++    await platform.uninstall()
++    assert.ok(!platform.installed(), '卸载以后程序还在')
++    assert.ok(fs.readFileSync(settingsPath).equals(settings), '卸载动了客户的设置')
++    if (options['--old-installer']) assert.deepEqual(findChangedWork(platform.userData), [], '卸载动了没做完的作品')
++    report('全部通过')
++  } finally {
++    platform.kill()
++    fs.cpSync(path.join(platform.userData, 'logs'), path.join(out, 'logs'), { recursive: true, force: true, errorOnExist: false })
++  }
++}
++
++await main()
+diff --git a/scripts/ci-ensure-electron-binary.test.cjs b/scripts/ci-ensure-electron-binary.test.cjs
+index c1ac5f97d..a3da8e40d 100644
+--- a/scripts/ci-ensure-electron-binary.test.cjs
++++ b/scripts/ci-ensure-electron-binary.test.cjs
+@@ -31,6 +31,8 @@ function needsElectronBinary(command) {
+   if (/\bnpm run (?:test:vitest|test:mac:dev-origin|release:build|dist:mac:free)\b/.test(command)) return true
+   // The local all-in-one builds run `npm test` first; their :ci and :dir siblings do not.
+   if (/\bnpm run build(?::mac|:linux)?(?![\w:-])/.test(command)) return true
++  // Without an old version to come from, it runs e2e/installed-app-walk.mjs under the development Electron.
++  if (/\bnode e2e\/installed-app-smoke\.mjs\b(?!.*--old-installer)/.test(command)) return true
+   return [...command.matchAll(/\bnode (?:--test )?(?:\.\/)?(e2e\/[\w.-]+)/g)].some((match) => electronE2eScripts.has(match[1]))
+ }
+ 
+diff --git a/scripts/upgrade-smoke-support.test.cjs b/scripts/upgrade-smoke-support.test.cjs
+index 75dc12f92..d25e55705 100644
+--- a/scripts/upgrade-smoke-support.test.cjs
++++ b/scripts/upgrade-smoke-support.test.cjs
+@@ -496,3 +496,56 @@ test('the upgrade run refuses to start anywhere but a disposable Windows or macO
+   assert.equal(result.status, 1)
+   assert.match(result.stderr, /只在 Windows 和 macOS 上跑|一次性托管 runner/)
+ })
++
++// The installed-app checks (e2e/installed-app-smoke.mjs and installed-app-walk.mjs) keep
++// everything that does not touch the system in installed-app-support.cjs.
++const installedApp = require('./installed-app-support.cjs')
++
++test('the installed-app walk never counts a step nobody wired up as passed', () => {
++  assert.deepEqual(installedApp.parseRequiredSteps(undefined), ['home'])
++  assert.deepEqual(installedApp.parseRequiredSteps('chat, login'), ['home', 'login', 'chat'])
++  assert.throws(() => installedApp.parseRequiredSteps('login,chatt'), /不认识的步骤：chatt/)
++  const results = [{ name: 'home', status: 'passed' }, { name: 'login', status: 'missing' }]
++  assert.deepEqual(installedApp.findUnmetSteps(['home'], results), [])
++  assert.deepEqual(installedApp.findUnmetSteps(['home', 'login', 'chat'], results), ['login', 'chat'])
++  const report = installedApp.buildWalkReport({ version: '0.9.1', platform: 'win32', results, required: ['home'] })
++  assert.match(report, /\| login \| 还没接上 \| 否 \|/)
++})
++
++test('the installed-app checks refuse options they do not know', () => {
++  assert.deepEqual(installedApp.parseOptions(['--out', 'a'], ['--out']), { '--out': 'a' })
++  assert.throws(() => installedApp.parseOptions(['--other', 'a'], ['--out']), /无法识别的参数/)
++  assert.throws(() => installedApp.parseOptions(['--out'], ['--out']), /缺了值/)
++  assert.throws(() => installedApp.parseOptions(['--out', 'a', '--out', 'b'], ['--out']), /只能出现一次/)
++  assert.throws(() => installedApp.parseExpectedUi('v1'), /只接受 classic 或 1\.0/)
++})
++
++test('the installed-app checks read the shell and the first page from the log', () => {
++  const line = (entry) => JSON.stringify(entry)
++  const log = [
++    line({ source: 'main', event: 'ui.shell.selected', detail: { activeUi: 'classic' } }),
++    line({ source: 'main', event: 'ui.shell.selected', detail: { activeUi: '1.0' } }),
++    '{"cut off',
++  ].join('\n')
++  assert.equal(installedApp.readSelectedUi(log), '1.0')
++  assert.equal(installedApp.readSelectedUi(''), null)
++  assert.equal(installedApp.hasLoadedPage(log), false)
++  assert.equal(installedApp.hasLoadedPage(`${log}\n${line({ source: 'renderer', event: 'page.loaded' })}`), true)
++})
++
++test('unfinished work seeded before an upgrade is reported when it is lost, rewritten or copied', () => {
++  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-installed-app-'))
++  try {
++    installedApp.writeOldVersionWork(userData)
++    assert.deepEqual(installedApp.findChangedWork(userData), [])
++    const [chat, canvas, image] = installedApp.buildOldVersionWork().map(({ file }) => file)
++    fs.rmSync(path.join(userData, chat))
++    fs.appendFileSync(path.join(userData, canvas), ' ')
++    fs.writeFileSync(path.join(userData, path.dirname(image), 'copy.png'), '')
++    assert.deepEqual(installedApp.findChangedWork(userData), [
++      `${chat} 不见了`, `${canvas} 的内容变了`, `${path.dirname(image)} 里多出了 copy.png`,
++    ])
++  } finally {
++    fs.rmSync(userData, { recursive: true, force: true })
++  }
++})
+-- 
+2.43.0
+

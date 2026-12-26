@@ -1,0 +1,3386 @@
+From 75a021a7216a4dbe82ca1cc942df4845c679ea16 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:08:50 +0000
+Subject: [PATCH 1/2] =?UTF-8?q?[Nova]=20M1-03b=20=E7=AC=AC=E4=BA=8C?=
+ =?UTF-8?q?=E3=80=81=E4=B8=89=E4=BB=BD=EF=BC=9A=E6=B3=A8=E5=86=8C=E3=80=81?=
+ =?UTF-8?q?=E6=89=BE=E5=9B=9E=E5=AF=86=E7=A0=81=E3=80=81=E6=94=B9=E5=AF=86?=
+ =?UTF-8?q?=E7=A0=81=E3=80=81=E6=94=B9=E5=90=8D=E3=80=81=E7=99=BB=E5=BD=95?=
+ =?UTF-8?q?=E8=AE=BE=E5=A4=87=E3=80=81=E5=88=87=E6=8D=A2=E8=B4=A6=E5=8F=B7?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+重新登录改为在采用新登录之前核对是不是原来的账号。
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J2cWGuWS86qLKmqYqA872i
+---
+ changes/unreleased/m1-03b-account-flows.md    |   3 +
+ docs/1.0/13-account-adapter.md                |  38 +-
+ electron/adapters/account-credentials.test.ts | 145 +++
+ electron/adapters/account-credentials.ts      | 212 ++++
+ electron/adapters/account-flows.test.ts       | 656 ++++++++++++
+ electron/adapters/account-scope.ts            |  79 +-
+ electron/adapters/account.test.ts             |  86 +-
+ electron/adapters/account.ts                  | 945 ++++++++++++++++--
+ electron/realm-account-service.ts             |  19 +-
+ electron/realm-account.ts                     |   4 +-
+ 10 files changed, 2041 insertions(+), 146 deletions(-)
+ create mode 100644 changes/unreleased/m1-03b-account-flows.md
+ create mode 100644 electron/adapters/account-credentials.test.ts
+ create mode 100644 electron/adapters/account-credentials.ts
+ create mode 100644 electron/adapters/account-flows.test.ts
+
+diff --git a/changes/unreleased/m1-03b-account-flows.md b/changes/unreleased/m1-03b-account-flows.md
+new file mode 100644
+index 000000000..3f3d7781b
+--- /dev/null
++++ b/changes/unreleased/m1-03b-account-flows.md
+@@ -0,0 +1,3 @@
++## 开发
++
++- 1.0 账号的主进程部分写齐：登录、两步验证、重新登录、记住密码、退出，以及注册、找回密码、改密码、改名、登录设备、切换账号。说明见 `docs/1.0/13-account-adapter.md`。还没接进新界面，现有客户用到的登录和找回密码不变。
+diff --git a/docs/1.0/13-account-adapter.md b/docs/1.0/13-account-adapter.md
+index 135459b52..16b6692c7 100644
+--- a/docs/1.0/13-account-adapter.md
++++ b/docs/1.0/13-account-adapter.md
+@@ -1,22 +1,44 @@
+-# 账号登录与验证的主进程接入（M1-03b 第一份）
++# 账号的主进程接入（M1-03b）
+ 
+-适用范围为 M1-03b 第一份，接口以 [AccountDomainService](../../xingmang/core/account-contract.ts) 为准。现有单测用模拟后端验证主进程适配层、安全守卫与脱敏边界；宿主桥接线与界面接入在后续步骤完成。
++适用范围为 M1-03b 第一份（登录）和第二、三份（注册、找回密码、改密码、改名、登录设备、切换账号），接口以 [AccountDomainService](../../xingmang/core/account-contract.ts) 为准。现有单测用模拟后端验证主进程适配层、安全守卫与脱敏边界；宿主桥接线与界面接入在后续步骤完成。
+ 
+-## 第一份范围
++## 范围
+ 
+-| 方法分组 | 本期状态 | 说明 |
+-| --- | --- | --- |
+-| `getCapabilities`、`getSession`、`login`、`submitTwoFactorCode`、`reauthenticate`、`getRememberedLogin`、`clearRememberedLogin`、`logout`、`subscribe` | 已实现 | 完整对接 `RealmAccountService` 与 `AccountCredentialStore`，按两套账号区分密码与两步验证等能力；M1-03b 第二/三份未接入的能力开关在本期统一收敛为 `false`。 |
+-| 注册、找回密码、已保存账号切换、账号资料与改密、登录设备管理（共 13 项） | 规范返回 `UNSUPPORTED` | 待 M1-03b 第二/三份逐项接入，绝不抛异常或返回示例数据；对应能力开关均返回 `false`。 |
++| 方法分组 | 说明 |
++| --- | --- |
++| `getCapabilities`、`getSession`、`login`、`submitTwoFactorCode`、`reauthenticate`、`getRememberedLogin`、`clearRememberedLogin`、`logout`、`subscribe` | 第一份。对接 `RealmAccountService` 与 `AccountCredentialStore`，按两套账号区分能力。 |
++| `sendRegistrationCode`、`register`、`sendPasswordResetCode`、`resetPassword` | 第二份。只有星芒账号有；历史账号返回 `REGISTRATION_DISABLED`、`PASSWORD_RESET_UNSUPPORTED`，由界面引导去官网。 |
++| `changePassword`、`getProfile`、`updateDisplayName`、`listLoginDevices`、`revokeLoginDevice`、`revokeOtherLoginDevices`、`listSavedAccounts`、`switchSavedAccount`、`removeSavedAccount` | 第三份。历史账号没有登录设备列表。 |
++
++验证码登录（`supportsVerificationCodeLogin`）始终关着，打开前要先问 Alex。头像不在账号契约里，另外做。
++
++## 几条界面会用到的规矩
++
++- **发注册验证码**：账号服务明确说邮箱已注册时返回 `ACCOUNT_ALREADY_EXISTS`，界面转到输密码，这不是报错。只回“受理”时说不准信有没有发出（新版服务对注册过的邮箱也这样回），界面留在填验证码这一步，并一直留着“已有账号，用密码登录”。
++- **注册的用户名**：界面不显示用户名，`username` 可以传空串，由主进程从邮箱取；被占用时自动换，换四次还说有，就是这个邮箱已有账号。显示名称注册完再改，改名失败不算注册失败。
++- **注册没等到回话**：主进程用刚填的邮箱和密码试登一次，登上就算注册成功，登不上照原来的失败说，不说“账号已创建”。
++- **找回密码**：账号服务把原密码换成一串临时密码，主进程用它登录，再改成客户填的新密码。`resetInput` 可以是链接、整封邮件或单独的重置码，只认当前账号服务自己的链接；认出几个不同的，请客户重新复制。
++- **新密码没设上**（`newPasswordApplyFailed`）：
++  - `authenticated: true`：已经用临时密码登录，`pendingNewPasswordSetup` 为 `true`，界面让客户再填一次新密码，调 `changePassword({ useResetTemporaryCredential: true, newPassword })`。
++  - `authenticated: false`：还没登上。让客户用同一个链接再提交一次 `resetPassword` 即可，主进程接着用手里那串临时密码，不会把链接用第二遍。
++  - `activeCredentialKind: 'unknown'`：不知道新密码生效没有，照 `customerMessage` 说，不要替客户下结论。
++- **复制临时密码**：`adapter.copyResetTemporaryPassword()` 由主进程直接写进敏感剪贴板，界面拿不到明文。它不在账号契约里，宿主另接一条专用入口。开了两步验证的账号，账号服务可能不让只凭密码改密码，这时它是客户唯一能拿到可用密码的办法。
++- **改密码没等到回话**（`PASSWORD_CHANGE_UNCONFIRMED`）：不自动重试，也不再记着原密码。
++- **历史账号改密码**：改完本机也会退出，按 `requiresRelogin` 处理；它的服务端拒绝时不说原因，只能请客户核对当前密码。
++- **已保存账号的 `updatedAt`** 是空串：本机账号库没有存这个时间，界面不要显示。`sessionExpired` 只在这次运行里切换失败过才知道。
+ 
+ ## 宿主负责的调用
+ 
+ 1. 从 [createAccountAdapter](../../electron/adapters/account.ts) 创建一个实例，注入 `realmAccounts`、`credentialsStore`、`supportsRememberLogin`、`startupRestoring` 与可选 `onCredentialCommitted`。
+ 2. 账号状态变化以及**每次切换收尾（`RealmAccountServiceOptions.onTransitionSettled`）**时，主进程在通知下游前都必须调用 `adapter.onSessionChanged(reason?)`。尤其当开机恢复登录被站点拒绝时，`RealmAccountService` 仅触发 `onTransitionSettled` 而不触发 `onChanged`，若遗漏该调用，界面会一直停留在「正在恢复」。纯令牌续期保持静默，重复调用 `onSessionChanged()` 幂等且无副作用；非主动退出引发的登出按序广播 `session-expired` → `account-scope-reset` → `session-changed`。
+-3. 宿主退出或销毁前调用 `adapter.dispose()`，立即取消两步验证自动过期定时器、清除内存中暂存的两步验证上下文并注销监听。
++3. 注入 `writeSensitiveClipboard`（现有 `sensitiveClipboard.write`），「复制临时密码」才可用。
++4. 换账号、退出本机、下线本机设备时，宿主按 `account-scope-reset` 事件收拾付款窗口、正在生成的图片视频和 AI 工具技能里的密钥，做法照 `electron/ipc/handlers/account.ts` 里现有的那几处。适配层不碰这些。
++5. 宿主退出或销毁前调用 `adapter.dispose()`，立即取消两步验证自动过期定时器、清除内存中暂存的两步验证上下文和临时密码并注销监听。
+ 
+ ## 安全边界（I3 / I5 / I13）
+ 
+ - `getRememberedLogin()` 仅返回 `{ identifier, hasStoredCredential }`，严禁返回明文密码；勾选自动填充时在主进程内部通过 `login({ useStoredCredential: true })` 直读安全存储并转发给后端。
+ - 勾选记住登录并触发两步验证时，待写凭据仅保存在适配器私有闭包内存字段内，完成两步验证后落盘；一旦超时、取消、重登、切号、退出或销毁立即清零，绝不进入事件、日志、快照或错误返回。
+ - 所有入参校验均采用字段白名单、拒绝控制字符及原样转发密码；任何异常均收敛为规范中文错误，不透传原始异常文本、账号站点域名或敏感字段。
++- 找回途中的临时密码和客户的新密码只在主进程内存里：设好新密码、换账号、退出、销毁时清掉，不落盘。唯一的例外是客户勾了记住密码、而账号眼下只认临时密码，这时按记住密码的加密存储记下它，否则下次打开就登不上了。
++- 账号服务的英文或中文原话只在主进程里用来分类，返回给界面的一律是自己写的句子。
+diff --git a/electron/adapters/account-credentials.test.ts b/electron/adapters/account-credentials.test.ts
+new file mode 100644
+index 000000000..5ef6140a8
+--- /dev/null
++++ b/electron/adapters/account-credentials.test.ts
+@@ -0,0 +1,145 @@
++import fc from 'fast-check'
++import { describe, expect, it } from 'vitest'
++import { NewApiNetworkError } from '../new-api-client'
++import { RealmAccountError } from '../realm-account'
++import {
++  buildUsernameCandidates,
++  parseAccountChangePasswordInput,
++  parseAccountDisplayNameInput,
++  parseAccountRegisterInput,
++  requestMayHaveLanded,
++  resolveAccountRefusal,
++  resolveResetToken,
++} from './account-credentials'
++import { AccountAdapterError } from './account-scope'
++
++const origin = 'https://xm.solov.cc'
++const email = 'lin+work@example.com'
++const token = '0123456789abcdef0123456789abcdef'
++const link = (value = token, owner = email, base = origin) => `${base}/user/reset?email=${owner}&token=${value}`
++
++function rejection(work: () => unknown): AccountAdapterError {
++  try {
++    work()
++  } catch (cause) {
++    if (cause instanceof AccountAdapterError) return cause
++    throw cause
++  }
++  throw new Error('expected a rejection')
++}
++
++describe('reset token extraction', () => {
++  it('reads the token from a link, a whole mail, an escaped link and a bare code', () => {
++    const mail = `您好，你正在进行密码重置。\n点击 此处 进行密码重置。\n${link()}\n如果不是本人操作：https://example.com/help?token=other`
++    for (const text of [link(), `  ${link()}。`, mail, `<a href="${link()}">${link()}</a>`, link().replace('&', '&amp;'), token, `重置码：${token}`]) {
++      expect(resolveResetToken(text, origin, email)).toBe(token)
++    }
++  })
++
++  it('refuses foreign links, another mailbox, several different links and text without any link', () => {
++    const cases: Array<[string, RegExp]> = [
++      [link(token, email, 'https://xm.solov.cc.evil.test'), /不属于当前账号/],
++      [link(token, email, 'http://xm.solov.cc'), /不属于当前账号/],
++      [`${link(token, email, 'https://evil.test')}\n重置码：${token}`, /不属于当前账号/],
++      [link(token, 'someone@example.com'), /另一个邮箱/],
++      [`${link()}\n${link('f'.repeat(32))}`, /多个不同/],
++      [`${link()}&token=${'f'.repeat(32)}`, /多个不同/],
++      [link(''), /不完整/],
++      ['请点击邮件中的链接', /没有找到/],
++      [`${origin}/user/reset`, /没有找到/],
++    ]
++    for (const [text, message] of cases) {
++      const error = rejection(() => resolveResetToken(text, origin, email))
++      expect(error.code).toBe('INVALID_INPUT')
++      expect(error.message).toMatch(message)
++      expect(error.message).not.toContain(token)
++    }
++  })
++
++  it('never returns a token that only a foreign origin carried, with random inputs', () => {
++    fc.assert(fc.property(fc.webUrl({ withQueryParameters: false }), fc.stringMatching(/^[a-f0-9]{32}$/), fc.string(), (url, value, noise) => {
++      fc.pre(new URL(url).origin !== origin && !noise.includes(value))
++      const text = `${url}?token=${value}`
++      expect(() => resolveResetToken(`${text} ${noise.replace(/[A-Za-z0-9_-]/g, '')}`, origin, email)).toThrow(AccountAdapterError)
++    }))
++  })
++})
++
++describe('username candidates', () => {
++  it('starts from the mailbox name and appends digits on collision', () => {
++    let next = 0
++    expect(buildUsernameCandidates('', 'lin@example.com', 3, () => ++next)).toEqual(['lin', 'lin000001', 'lin000002'])
++    expect(buildUsernameCandidates('昵称', 'lin@example.com', 1)).toEqual(['昵称'])
++  })
++
++  it('keeps every candidate distinct and within 20 characters, with random inputs', () => {
++    fc.assert(fc.property(fc.emailAddress(), fc.string({ unit: 'grapheme', maxLength: 60 }), (address, name) => {
++      const candidates = buildUsernameCandidates(name.trim(), address, 4)
++      expect(new Set(candidates).size).toBe(4)
++      for (const candidate of candidates) {
++        expect(Array.from(candidate).length).toBeLessThanOrEqual(20)
++        expect(candidate.length).toBeGreaterThan(0)
++      }
++    }))
++  })
++})
++
++describe('account input parsing', () => {
++  it('normalizes the emailed code and rejects unknown fields and control characters', () => {
++    const base = { username: '', email: ' Lin@Example.com ', registerPassword: ' keep spaces ' }
++    expect(parseAccountRegisterInput({ ...base, verificationCode: ' ３FA9c1 ' })).toMatchObject({
++      email: 'lin@example.com',
++      password: ' keep spaces ',
++      verificationCode: '3fa9c1',
++    })
++    for (const hostile of [null, [], { ...base, role: 100 }, { ...base, email: 'a\n@b.c' }, { ...base, username: 'a\u0000' }, { ...base, registerPassword: '' }]) {
++      expect(() => parseAccountRegisterInput(hostile)).toThrow(AccountAdapterError)
++    }
++  })
++
++  it('never lets a typed password and the held temporary one be mixed', () => {
++    expect(parseAccountChangePasswordInput({ useResetTemporaryCredential: true, newPassword: 'n' })).toEqual({ useResetTemporaryCredential: true, newPassword: 'n' })
++    for (const hostile of [
++      { useResetTemporaryCredential: true, currentPassword: 'c', newPassword: 'n' },
++      { useResetTemporaryCredential: false, currentPassword: 'c', newPassword: 'n' },
++      { newPassword: 'n' },
++    ]) expect(() => parseAccountChangePasswordInput(hostile)).toThrow(AccountAdapterError)
++  })
++
++  it('limits the display name to 20 characters', () => {
++    expect(parseAccountDisplayNameInput({ displayName: ' 林 ' })).toBe('林')
++    expect(parseAccountDisplayNameInput({ displayName: 'x'.repeat(20) })).toHaveLength(20)
++    for (const displayName of ['', '  ', 'x'.repeat(21), 'a\u0007b', 7]) {
++      expect(() => parseAccountDisplayNameInput({ displayName })).toThrow(AccountAdapterError)
++    }
++  })
++})
++
++describe('server refusals', () => {
++  it('classifies both the English and the Chinese wording', () => {
++    const cases: Array<[string, ReturnType<typeof resolveAccountRefusal>]> = [
++      ['Username already exists or has been deleted', 'username-taken'],
++      ['用户名已存在，或已注销', 'username-taken'],
++      ['邮箱地址已被占用', 'email-taken'],
++      ['验证码错误或已过期', 'code'],
++      ['重置链接非法或已过期', 'reset-link'],
++      ['发送过于频繁，请等待 30 秒后再试', 'too-frequent'],
++      ['发送邮箱验证码失败，服务返回 HTTP 429', 'too-frequent'],
++      ['管理员关闭了新用户注册', 'registration-closed'],
++      ['原密码错误', 'original-password'],
++      ['需要进一步验证', 'needs-other-proof'],
++      ['数据库出错', null],
++    ]
++    for (const [message, expected] of cases) expect(resolveAccountRefusal(new Error(message))).toBe(expected)
++    expect(resolveAccountRefusal(new NewApiNetworkError('timeout', '用户名已存在'))).toBeNull()
++  })
++
++  it('only calls a request safe to repeat when it provably never left', () => {
++    for (const reason of ['offline', 'dns', 'tls', 'certDate', 'proxy'] as const) expect(requestMayHaveLanded(new NewApiNetworkError(reason))).toBe(false)
++    for (const reason of ['timeout', 'refused', 'intercepted', 'serviceUnavailable'] as const) expect(requestMayHaveLanded(new NewApiNetworkError(reason))).toBe(true)
++    expect(requestMayHaveLanded(new Error('重置密码失败，服务返回 HTTP 500'))).toBe(true)
++    expect(requestMayHaveLanded(new Error('重置链接非法或已过期'))).toBe(false)
++    expect(requestMayHaveLanded(new RealmAccountError('TIMEOUT'))).toBe(true)
++    expect(requestMayHaveLanded(new RealmAccountError('NETWORK'))).toBe(false)
++  })
++})
+diff --git a/electron/adapters/account-credentials.ts b/electron/adapters/account-credentials.ts
+new file mode 100644
+index 000000000..6295ee047
+--- /dev/null
++++ b/electron/adapters/account-credentials.ts
+@@ -0,0 +1,212 @@
++// 注册、找回密码、改密码、换账号这几步要用的纯函数：入参校验、从粘贴内容里取重置凭据、替客户取用户名、
++// 把账号服务的原话归成几类。这里不发请求、不记状态，也不把服务端原文带出去。
++import { randomInt } from 'node:crypto'
++import { normalizeEmailVerificationCode } from '../email-verification-code'
++import { NewApiNetworkError } from '../new-api-client'
++import type { NetworkFailureReason } from '../network-failure'
++import { RealmAccountError } from '../realm-account'
++import { assertAllowedKeys, controlCharPattern, parseCleanString, parseRawPassword, rejectAccount } from './account-scope'
++
++const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
++// 账号服务对用户名、显示名称都只收 20 个字符（new-api 的 model.User 标签）。
++const maxNameLength = 20
++const maxResetInputLength = 64 * 1024
++// 现在发的是 32 位十六进制；留宽一些，服务端换长度时仍交给它判断对不对。
++const resetTokenPattern = /^[A-Za-z0-9_-]{4,256}$/
++const linkPattern = /https?:\/\/[^\s<>"'，。；、）)\]]+/gi
++
++export interface ParsedAccountRegisterInput {
++  readonly username: string
++  readonly email: string
++  readonly password: string
++  readonly verificationCode: string
++  readonly inviteCode: string | undefined
++}
++
++export interface ParsedAccountResetPasswordInput {
++  readonly email: string
++  readonly resetInput: string
++  readonly newPassword: string
++  readonly rememberLogin: boolean | undefined
++}
++
++export type ParsedAccountChangePasswordInput =
++  | { readonly useResetTemporaryCredential: true; readonly newPassword: string }
++  | { readonly useResetTemporaryCredential: false; readonly currentPassword: string; readonly newPassword: string }
++
++interface PasswordBounds {
++  readonly passwordMinLength: number
++  readonly passwordMaxLength: number
++}
++
++function parseEmail(value: unknown): string {
++  if (typeof value !== 'string' || value.length > 254 || controlCharPattern.test(value)) {
++    return rejectAccount('INVALID_INPUT', '请输入正确的邮箱地址。')
++  }
++  const email = value.trim().toLowerCase()
++  return emailPattern.test(email) ? email : rejectAccount('INVALID_INPUT', '请输入正确的邮箱地址。')
++}
++
++export function parseAccountEmailCodeInput(raw: unknown): string {
++  return parseEmail(assertAllowedKeys(raw, ['email']).email)
++}
++
++export function parseAccountRegisterInput(raw: unknown): ParsedAccountRegisterInput {
++  const fields = assertAllowedKeys(raw, ['username', 'email', 'registerPassword', 'verificationCode', 'inviteCode'])
++  if (typeof fields.username !== 'string' || fields.username.length > 256 || controlCharPattern.test(fields.username)) {
++    return rejectAccount('INVALID_INPUT')
++  }
++  if (fields.verificationCode !== undefined && (typeof fields.verificationCode !== 'string' || fields.verificationCode.length > 32)) {
++    return rejectAccount('EMAIL_CODE_INVALID')
++  }
++  return {
++    username: fields.username.trim(),
++    email: parseEmail(fields.email),
++    password: parseRawPassword(fields.registerPassword),
++    verificationCode: normalizeEmailVerificationCode(fields.verificationCode ?? ''),
++    inviteCode: fields.inviteCode === undefined || fields.inviteCode === '' ? undefined : parseCleanString(fields.inviteCode, 64),
++  }
++}
++
++export function parseAccountResetPasswordInput(raw: unknown): ParsedAccountResetPasswordInput {
++  const fields = assertAllowedKeys(raw, ['email', 'resetInput', 'newLoginPassword', 'rememberLogin'])
++  if (typeof fields.resetInput !== 'string' || fields.resetInput.length > maxResetInputLength) {
++    return rejectAccount('INVALID_INPUT', '粘贴的内容过长，请只复制重置邮件的正文。')
++  }
++  if (fields.rememberLogin !== undefined && typeof fields.rememberLogin !== 'boolean') return rejectAccount('INVALID_INPUT')
++  return {
++    email: parseEmail(fields.email),
++    resetInput: fields.resetInput,
++    newPassword: parseRawPassword(fields.newLoginPassword),
++    rememberLogin: fields.rememberLogin,
++  }
++}
++
++export function parseAccountChangePasswordInput(raw: unknown): ParsedAccountChangePasswordInput {
++  const fields = assertAllowedKeys(raw, ['currentPassword', 'newPassword', 'useResetTemporaryCredential'])
++  const newPassword = parseRawPassword(fields.newPassword)
++  if (fields.useResetTemporaryCredential === true) {
++    if (fields.currentPassword !== undefined) return rejectAccount('INVALID_INPUT')
++    return { useResetTemporaryCredential: true, newPassword }
++  }
++  if (fields.useResetTemporaryCredential !== undefined) return rejectAccount('INVALID_INPUT')
++  return { useResetTemporaryCredential: false, currentPassword: parseRawPassword(fields.currentPassword), newPassword }
++}
++
++export function parseAccountDisplayNameInput(raw: unknown): string {
++  const { displayName } = assertAllowedKeys(raw, ['displayName'])
++  if (typeof displayName !== 'string' || controlCharPattern.test(displayName)) return rejectAccount('INVALID_INPUT', '请输入有效的名称。')
++  const name = displayName.trim()
++  if (!name) return rejectAccount('INVALID_INPUT', '请输入名称。')
++  if (name.length > maxNameLength) return rejectAccount('INVALID_INPUT', `名称最多 ${maxNameLength} 个字符。`)
++  return name
++}
++
++/** 本机账号记录的编号是固定形状的摘要，形状不对的一律当作没有这条记录。 */
++export function parseSavedAccountIdInput(raw: unknown): string {
++  const { savedAccountId } = assertAllowedKeys(raw, ['savedAccountId'])
++  if (typeof savedAccountId !== 'string') return rejectAccount('INVALID_INPUT')
++  return /^[a-f0-9]{64}$/.test(savedAccountId) ? savedAccountId : rejectAccount('SAVED_ACCOUNT_NOT_FOUND')
++}
++
++export function parseLoginDeviceIdInput(raw: unknown): string {
++  return parseCleanString(assertAllowedKeys(raw, ['deviceSessionId']).deviceSessionId, 64)
++}
++
++export function assertPasswordLength(password: string, bounds: PasswordBounds): void {
++  const length = Array.from(password).length
++  if (length < bounds.passwordMinLength || length > bounds.passwordMaxLength) {
++    rejectAccount('INVALID_INPUT', `密码长度需为 ${bounds.passwordMinLength} 到 ${bounds.passwordMaxLength} 位。`)
++  }
++}
++
++/**
++ * 从客户粘贴的链接、整封邮件或单独一串重置码里取出重置凭据。只认当前账号服务自己的链接，
++ * 邮件里别的链接一概不看；认出几个不一样的就请客户重新复制，不替他挑一个。
++ */
++export function resolveResetToken(text: string, origin: string, email: string): string {
++  const content = text.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').trim()
++  if (!content) return rejectAccount('INVALID_INPUT', '请粘贴重置邮件中的链接。')
++  const tokens = new Set<string>()
++  let foreignLink = false
++  for (const raw of content.match(linkPattern) ?? []) {
++    let url: URL
++    try { url = new URL(raw.replace(/&amp;/gi, '&')) } catch { continue }
++    const found = url.searchParams.getAll('token')
++    if (!found.length) continue
++    if (url.origin !== origin) { foreignLink = true; continue }
++    // 邮件里的邮箱没有转义，地址中的加号会被读成空格。
++    const owner = url.searchParams.get('email')?.trim().replace(/ /g, '+').toLowerCase()
++    if (owner && owner !== email) return rejectAccount('INVALID_INPUT', '这个重置链接属于另一个邮箱，请使用发送到当前邮箱的邮件。')
++    for (const token of found) {
++      if (!resetTokenPattern.test(token)) return rejectAccount('INVALID_INPUT', '重置链接不完整，请重新复制。')
++      tokens.add(token)
++    }
++  }
++  if (!tokens.size && !foreignLink) {
++    if (resetTokenPattern.test(content)) return content
++    for (const match of content.matchAll(/重置码\s*[:：]?\s*([A-Za-z0-9_-]{4,256})/g)) tokens.add(match[1])
++  }
++  if (tokens.size > 1) return rejectAccount('INVALID_INPUT', '粘贴的内容里有多个不同的重置链接，请只复制最新一封邮件中的链接。')
++  const [token] = tokens
++  if (token) return token
++  return rejectAccount('INVALID_INPUT', foreignLink
++    ? '这个重置链接不属于当前账号，请使用当前账号的重置邮件。'
++    : '没有找到重置链接，请粘贴完整的重置邮件或其中的链接。')
++}
++
++/**
++ * 注册时替客户想好的用户名，依次试：先用邮箱 @ 前面那段，被占用了再接一段随机数字。
++ * 界面不显示用户名，所以撞名由这里自己换，不去问客户。
++ */
++export function buildUsernameCandidates(username: string, email: string, count: number, random: (limit: number) => number = randomInt): string[] {
++  const base = Array.from(username || email.split('@')[0]).slice(0, maxNameLength).join('')
++  const candidates = [base]
++  while (candidates.length < count) {
++    const suffix = String(random(1_000_000)).padStart(6, '0')
++    const next = `${Array.from(base).slice(0, maxNameLength - suffix.length).join('')}${suffix}`
++    if (!candidates.includes(next)) candidates.push(next)
++  }
++  return candidates
++}
++
++export type AccountRefusal =
++  | 'username-taken'
++  | 'email-taken'
++  | 'email-rule'
++  | 'code'
++  | 'reset-link'
++  | 'too-frequent'
++  | 'registration-closed'
++  | 'original-password'
++  | 'no-password'
++  | 'needs-other-proof'
++
++// 与 src/renderer-v2/features/auth/account-errors.ts 对照同一份 docs/RECON-new-api.md；主进程不 import src，所以各有一份。
++const refusalPatterns: ReadonlyArray<readonly [AccountRefusal, RegExp]> = [
++  ['username-taken', /username\s+already\s+exists|用户名已存在/i],
++  ['email-taken', /email(\s+address)?\s+is\s+already\s+in\s+use|邮箱地址已被占用|该邮箱已注册/i],
++  ['email-rule', /(email|邮箱).*(whitelist|白名单|alias|别名)|not allowed by the administrator.s email policy|不符合管理员设置的邮箱规则/i],
++  ['reset-link', /password reset link is invalid or has expired|重置链接(非法|无效)(或已过期)?/i],
++  ['code', /verification\s+code.*(incorrect|invalid|expired)|验证码(错误|不正确|已过期|已失效)/i],
++  ['too-frequent', /频繁|please wait .*before requesting|too many requests|HTTP 429/i],
++  ['registration-closed', /registration has been disabled|注册(功能)?已(关闭|禁用)|管理员关闭了(新用户|通过密码进行)注册/i],
++  ['original-password', /original password is incorrect|原密码错误/i],
++  ['no-password', /this account has no password set|当前账号未设置密码/i],
++  ['needs-other-proof', /additional verification required|需要进一步验证|does not support security verification|当前认证方式不支持安全验证/i],
++]
++
++export function resolveAccountRefusal(cause: unknown): AccountRefusal | null {
++  if (!(cause instanceof Error) || cause instanceof NewApiNetworkError || cause instanceof RealmAccountError) return null
++  return refusalPatterns.find(([, pattern]) => pattern.test(cause.message))?.[0] ?? null
++}
++
++// 这几种失败时请求根本没送到；其余的服务端可能已经照办，只是回话没到。
++const neverSentReasons: ReadonlySet<NetworkFailureReason> = new Set(['offline', 'dns', 'tls', 'certDate', 'proxy'])
++
++/** 失败以后，服务端有没有可能其实已经照办了。说不准的一律算有可能。 */
++export function requestMayHaveLanded(cause: unknown): boolean {
++  if (cause instanceof NewApiNetworkError) return !neverSentReasons.has(cause.reason)
++  if (cause instanceof RealmAccountError) return ['TIMEOUT', 'ABORTED', 'STALE', 'UNAVAILABLE', 'PROTOCOL'].includes(cause.code) || (cause.code === 'NETWORK' && cause.cause !== undefined)
++  return cause instanceof Error && /HTTP 5\d\d|响应格式异常/.test(cause.message)
++}
+diff --git a/electron/adapters/account-flows.test.ts b/electron/adapters/account-flows.test.ts
+new file mode 100644
+index 000000000..179958cd1
+--- /dev/null
++++ b/electron/adapters/account-flows.test.ts
+@@ -0,0 +1,656 @@
++// 注册、找回、改密码、改名、换账号、登录设备：用真的账号客户端、真的多账号服务和真的本机账号库，
++// 只把网络换成内存里的假账号服务，不发任何真实请求。
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import type { AccountDomainEvent, AccountDomainService } from '../../xingmang/core/account-contract'
++import { createNewApiClient, type NewApiFetch } from '../new-api-client'
++import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from '../realm-account'
++import { createRealmAccountService, type RealmAccountSiteId } from '../realm-account-service'
++import { createRealmAccountVault } from '../realm-account-vault'
++import type { RelayBackendClient } from '../relay-backend'
++import { savedAccountId } from '../saved-accounts'
++import { createAccountAdapter } from './account'
++
++const origin = 'https://xm.solov.cc'
++const resetToken = '0123456789abcdef0123456789abcdef'
++const secrets = ['old-password-1', 'new-password-1', 'Temp-Password-9', 'legacy-old-1', 'legacy-new-1', resetToken, '3fa9c1']
++
++interface FakeUser {
++  id: number
++  username: string
++  email: string
++  password: string
++  displayName: string
++  twoFactor: boolean
++}
++
++interface FakeSession {
++  userId: number
++  sid: string
++  access: string
++}
++
++type Rule = (path: string, body: Record<string, unknown>) => 'lose-reply' | 'never-sent' | Response | undefined
++
++function json(body: unknown, status = 200, cookie?: string): Response {
++  const response = new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
++  if (cookie) response.headers.append('set-cookie', cookie)
++  return response
++}
++
++const fail = (message: string, extra: Record<string, unknown> = {}, status = 200) => json({ success: false, message, ...extra }, status)
++const done = (data: unknown = null) => json({ success: true, message: '', data })
++
++function createFakeAccountServer() {
++  const users: FakeUser[] = [
++    { id: 7, username: 'lin', email: 'lin@example.com', password: 'old-password-1', displayName: '林', twoFactor: false },
++    { id: 8, username: 'chen', email: 'chen@example.com', password: 'old-password-1', displayName: '', twoFactor: false },
++  ]
++  const sessions = new Map<string, FakeSession>()
++  const calls: string[] = []
++  const state = { registerOpen: true, turnstile: false, emailCode: true, resetToken: resetToken as string | null, sequence: 0 }
++  let rule: Rule = () => undefined
++
++  function openSession(user: FakeUser): Response {
++    state.sequence += 1
++    const refresh = `refresh-${state.sequence}`
++    const session = { userId: user.id, sid: `00000000-0000-4000-8000-${String(state.sequence).padStart(12, '0')}`, access: `access-${state.sequence}` }
++    sessions.set(refresh, session)
++    return json({ success: true, message: '', data: {
++      access_token: session.access, access_expires_at: 4_000_000_000,
++      user: { id: user.id, username: user.username, group: 'default', role: 1, quota: 1, used_quota: 0 },
++    } }, 200, `session=${refresh}; Path=/; HttpOnly`)
++  }
++
++  function answer(method: string, url: URL, body: Record<string, unknown>, headers: Headers): Response {
++    const path = url.pathname
++    if (path === '/api/status') {
++      return done({ system_name: 'x', version: 'v', setup: true, quota_per_unit: 500_000, quota_display_type: 'USD', usd_exchange_rate: 7,
++        register_enabled: state.registerOpen, password_register_enabled: true, email_verification: state.emailCode, turnstile_check: state.turnstile })
++    }
++    if (path === '/api/verification') {
++      return users.some(user => user.email === url.searchParams.get('email')) ? fail('邮箱地址已被占用') : done()
++    }
++    if (path === '/api/reset_password') return done()
++    if (path === '/api/user/register') {
++      if (state.emailCode && body.verification_code !== '3fa9c1') return fail('验证码错误或已过期')
++      if (users.some(user => user.username === body.username || user.email === body.email)) return fail('用户名已存在，或已注销')
++      users.push({ id: 100 + users.length, username: String(body.username), email: String(body.email), password: String(body.password), displayName: '', twoFactor: false })
++      return done()
++    }
++    if (path === '/api/user/login') {
++      const user = users.find(entry => (entry.username === body.username || entry.email === body.username) && entry.password === body.password)
++      if (!user) return fail('用户名或密码错误，或用户已被封禁')
++      return user.twoFactor ? done({ require_2fa: true, flow_token: `flow-${user.id}` }) : openSession(user)
++    }
++    if (path === '/api/user/login/2fa') {
++      const user = users.find(entry => `flow-${entry.id}` === body.flow_token)
++      return user && body.code === '123456' ? openSession(user) : fail('验证码错误')
++    }
++    if (path === '/api/user/reset') {
++      const user = users.find(entry => entry.email === body.email)
++      if (!user || !state.resetToken || body.token !== state.resetToken) return fail('重置链接非法或已过期')
++      state.resetToken = null
++      user.password = 'Temp-Password-9'
++      return done(user.password)
++    }
++    if (path === '/api/user/auth/refresh') {
++      const refresh = headers.get('cookie')?.replace('session=', '') ?? ''
++      const session = sessions.get(refresh)
++      return session ? done({ access_token: session.access, access_expires_at: 4_000_000_000 }) : fail('AUTH_SESSION_REVOKED', { code: 'AUTH_SESSION_REVOKED' }, 401)
++    }
++    if (path === '/api/user/auth/logout') return done()
++    const access = headers.get('authorization')?.replace('Bearer ', '')
++    const current = [...sessions.values()].find(entry => entry.access === access)
++    const user = users.find(entry => entry.id === current?.userId)
++    if (!current || !user) return fail('unauthorized', { code: 'AUTH_SESSION_REVOKED' }, 401)
++    if (path === '/api/verify') {
++      return body.password === user.password ? done({ proof_token: 'proof' }) : fail('Security verification failed', { code: 'SECURITY_VERIFICATION_FAILED' })
++    }
++    if (path === '/api/user/self' && method === 'GET') {
++      return done({ id: user.id, username: user.username, display_name: user.displayName, email: user.email, group: 'default', role: 1, quota: 1, used_quota: 0 })
++    }
++    if (path === '/api/user/self') {
++      if (body.password === undefined) { user.displayName = String(body.display_name); return done() }
++      if (body.original_password !== user.password) return fail('原密码错误')
++      user.password = String(body.password)
++      return done({ access_token: current.access, access_expires_at: 4_000_000_000 })
++    }
++    if (path === '/api/user/sessions') {
++      return done([...sessions.values()].filter(entry => entry.userId === user.id).map(entry => ({
++        sid: entry.sid, current: entry === current, login_method: 'password', ip: '203.0.113.7', user_agent: 'Mozilla/5.0', created_at: 1_790_000_000, last_active_at: 1_790_000_000, expires_at: 1_800_000_000,
++      })))
++    }
++    if (path === '/api/user/sessions/revoke-others') {
++      const others = [...sessions].filter(([, entry]) => entry.userId === user.id && entry !== current)
++      for (const [refresh] of others) sessions.delete(refresh)
++      return done({ revoked_count: others.length })
++    }
++    const sid = path.split('/').pop()
++    const found = [...sessions].find(([, entry]) => entry.sid === sid && entry.userId === user.id)
++    if (!found) return fail('session not found')
++    sessions.delete(found[0])
++    return done({ revoked_sid: sid, current: found[1] === current })
++  }
++
++  const fetchImpl: NewApiFetch = async (input, init) => {
++    const url = new URL(String(input))
++    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
++    const path = url.pathname
++    calls.push(`${init?.method ?? 'GET'} ${path}`)
++    const verdict = rule(path, body)
++    if (verdict instanceof Response) return verdict
++    if (verdict === 'never-sent') throw new Error('net::ERR_NAME_NOT_RESOLVED')
++    const reply = answer(init?.method ?? 'GET', url, body, new Headers(init?.headers))
++    if (verdict === 'lose-reply') throw new Error('net::ERR_CONNECTION_RESET')
++    return reply
++  }
++
++  return {
++    fetchImpl, calls, state, sessions, users,
++    user: (id: number) => users.find(entry => entry.id === id)!,
++    setRule: (next: Rule) => { rule = next },
++    openSession,
++    count: (call: string) => calls.filter(entry => entry === call).length,
++  }
++}
++
++function createFlowFixture() {
++  const server = createFakeAccountServer()
++  let vaultContent: string | null = null
++  let vaultWritesFail = false
++  const vault = createRealmAccountVault({
++    isEncryptionAvailable: () => true,
++    encryptString: text => Buffer.from(text),
++    decryptString: value => Buffer.from(value).toString('utf8'),
++    read: async () => vaultContent,
++    writeAtomic: async value => {
++      if (vaultWritesFail) throw new Error('disk failure')
++      vaultContent = value
++    },
++    recoverAtomic: async (_expected, value) => { vaultContent = value },
++  })
++  const legacyChange = vi.fn<RelayBackendClient['changePassword']>()
++  const remembered: Partial<Record<RealmAccountSiteId, { identifier: string; password: string }>> = {}
++  const clipboard = vi.fn(async (_text: string) => undefined)
++  let adapter: ReturnType<typeof createAccountAdapter>
++
++  const realm = createRealmAccountService({
++    vault,
++    quiesce: async () => undefined,
++    onChanged: () => adapter?.onSessionChanged(),
++    onTransitionSettled: () => adapter?.onSessionChanged(),
++    createClient: (siteId, onSessionChange) => {
++      if (siteId === 'solov-api') return createLegacyHandle(onSessionChange, legacyChange)
++      const client = createNewApiClient({ baseUrl: origin, fetchImpl: server.fetchImpl, lostRefreshRetryDelayMs: 0, onSessionChange: () => onSessionChange(saved()) })
++      function saved(): RealmSavedAccount | null {
++        const persisted = client.getPersistableSession()
++        const profile = client.getSessionState().account
++        return persisted && profile
++          ? parseRealmSavedAccount({ version: 2, realmId: 'xm-account', origin, userId: String(persisted.userId), username: profile.username, credential: { kind: 'new-api', cookies: persisted.cookies } })
++          : null
++      }
++      return {
++        client,
++        getSavedAccount: saved,
++        restore: async record => record.credential.kind === 'new-api' && client.restoreSession({ userId: Number(record.userId), cookies: [...record.credential.cookies] }),
++      }
++    },
++  })
++  adapter = createAccountAdapter({
++    realmAccounts: realm,
++    supportsRememberLogin: () => true,
++    writeSensitiveClipboard: clipboard,
++    credentialsStore: siteId => ({
++      read: async () => {
++        const entry = remembered[siteId]
++        return entry ? { version: 1 as const, ...entry } : null
++      },
++      save: async (identifier, password) => { remembered[siteId] = { identifier, password } },
++      clear: async () => { delete remembered[siteId] },
++    }),
++  })
++  const service: AccountDomainService = adapter.service
++  const events: AccountDomainEvent[] = []
++  service.subscribe(event => events.push(event))
++  return { server, realm, adapter, service, events, remembered, clipboard, legacyChange, failVaultWrites: (value: boolean) => { vaultWritesFail = value } }
++}
++
++function createLegacyHandle(onSessionChange: (account: RealmSavedAccount | null) => void, changePassword: RelayBackendClient['changePassword']) {
++  let current: RealmSavedAccount | null = null
++  const emit = (value: RealmSavedAccount | null) => { current = value; onSessionChange(value) }
++  const getSessionState = () => ({
++    authenticated: current !== null,
++    account: current ? { userId: 21, username: '老客户', group: null, role: null, quota: 0, usedQuota: 0 } : null,
++  })
++  const client = {
++    capabilities: { supportsRegistration: false, supportsPasswordReset: false, supportsProfileUpdate: true, supportsSessionManagement: false, supportsAccountSession: true },
++    getSessionState,
++    login: async () => {
++      emit(parseRealmSavedAccount({ version: 2, realmId: 'api-account', origin: 'https://api.solov.cc', userId: '21', username: '老客户', credential: { kind: 'sub2api', accessToken: 'a', refreshToken: 'r', expiresAt: null } }))
++      return { account: getSessionState().account!, accessExpiresAt: null }
++    },
++    logout: () => emit(null),
++    changePassword: async (input: { originalPassword: string; newPassword: string }) => {
++      const result = await changePassword(input)
++      emit(null)
++      return result
++    },
++  } as unknown as RelayBackendClient
++  return { client, getSavedAccount: () => current, restore: async () => false }
++}
++
++const resetInput = { email: 'lin@example.com', resetInput: `${origin}/user/reset?email=lin@example.com&token=${resetToken}`, newLoginPassword: 'new-password-1' }
++const registerInput = { username: '', email: 'new@example.com', registerPassword: 'new-password-1', verificationCode: ' 3FA9C1' }
++
++function expectNoSecrets(...values: unknown[]): void {
++  const text = JSON.stringify(values)
++  for (const secret of secrets) expect(text).not.toContain(secret)
++}
++
++describe('account flows on the real client and account service', () => {
++  const cleanups: Array<() => void> = []
++  afterEach(() => { while (cleanups.length) cleanups.pop()?.() })
++
++  function fixture() {
++    const f = createFlowFixture()
++    cleanups.push(() => { expectNoSecrets(f.events); f.adapter.dispose() })
++    return f
++  }
++
++  async function signedIn(identifier = 'lin@example.com') {
++    const f = fixture()
++    await expect(f.service.login({ identifier, loginPassword: 'old-password-1', rememberLogin: true })).resolves.toMatchObject({ ok: true })
++    f.events.length = 0
++    return f
++  }
++
++  describe('registration', () => {
++    it('tells an address that already has an account apart from an accepted request', async () => {
++      const f = fixture()
++      await expect(f.service.sendRegistrationCode({ email: 'lin@example.com' })).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_ALREADY_EXISTS' } })
++      const accepted = await f.service.sendRegistrationCode({ email: 'new@example.com' })
++      expect(accepted).toMatchObject({ ok: true, data: { sent: true, cooldownSeconds: 60 } })
++      // 新版服务对注册过的邮箱也这样回，所以不能说「已发送」。
++      expect(JSON.stringify(accepted)).not.toContain('已发送')
++      f.server.setRule(path => path === '/api/verification' ? fail('发送过于频繁，请等待 30 秒后再试', {}, 429) : undefined)
++      await expect(f.service.sendRegistrationCode({ email: 'new@example.com' })).resolves.toMatchObject({ ok: false, error: { code: 'BUSY' } })
++    })
++
++    it('registers, signs in, and picks another username on its own when the first is taken', async () => {
++      const f = fixture()
++      f.server.users.push({ id: 9, username: 'new', email: 'other@example.com', password: 'x', displayName: '', twoFactor: false })
++      const result = await f.service.register(registerInput)
++      expect(result).toMatchObject({ ok: true, data: { status: 'signed-in', session: { authenticated: true } } })
++      expect(f.server.count('POST /api/user/register')).toBe(2)
++      expect(f.server.users.at(-1)!.username).toMatch(/^new\d{6}$/)
++      expect(f.events.map(event => event.type)).toEqual(['account-scope-reset', 'session-changed', 'saved-accounts-changed'])
++      expectNoSecrets(result)
++    })
++
++    it('refuses a wrong or missing code, a short password, a taken address and closed registration', async () => {
++      const f = fixture()
++      const refused = async (input: object, code: string) => {
++        await expect(f.service.register({ ...registerInput, ...input })).resolves.toMatchObject({ ok: false, error: { code } })
++      }
++      await refused({ verificationCode: '000000' }, 'EMAIL_CODE_INVALID')
++      await refused({ verificationCode: '' }, 'EMAIL_CODE_REQUIRED')
++      await refused({ registerPassword: 'short' }, 'INVALID_INPUT')
++      await refused({ registerPassword: 'x'.repeat(21) }, 'INVALID_INPUT')
++      await refused({ email: 'lin@example.com' }, 'ACCOUNT_ALREADY_EXISTS')
++      f.server.state.turnstile = true
++      await refused({}, 'REGISTRATION_DISABLED')
++      f.server.state.registerOpen = false
++      await refused({}, 'REGISTRATION_DISABLED')
++      expect(f.server.users).toHaveLength(2)
++      expect((await f.service.getSession())).toMatchObject({ ok: true, data: { authenticated: false } })
++    })
++
++    it('signs in when only the reply to the registration was lost, and reports a failure when nothing was created', async () => {
++      const f = fixture()
++      f.server.setRule(path => path === '/api/user/register' ? 'lose-reply' : undefined)
++      await expect(f.service.register(registerInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
++
++      const offline = fixture()
++      offline.server.setRule(path => path === '/api/user/register' ? 'never-sent' : undefined)
++      await expect(offline.service.register(registerInput)).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
++      expect(offline.server.count('POST /api/user/login')).toBe(0)
++      offline.server.setRule(() => undefined)
++      await expect(offline.service.register(registerInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
++    })
++
++    it('says the account exists when only the automatic sign-in failed', async () => {
++      const f = fixture()
++      f.server.setRule(path => path === '/api/user/login' ? 'never-sent' : undefined)
++      await expect(f.service.register(registerInput)).resolves.toMatchObject({
++        ok: true, data: { status: 'registered-login-failed', identifier: 'new@example.com', failureCode: 'NETWORK_ERROR' },
++      })
++    })
++  })
++
++  describe('password reset', () => {
++    it('ends with the customer\'s own password and never hands out the temporary one', async () => {
++      const f = fixture()
++      f.remembered.solov = { identifier: 'lin@example.com', password: 'old-password-1' }
++      const result = await f.service.resetPassword({ ...resetInput, rememberLogin: true })
++      expect(result).toMatchObject({ ok: true, data: { status: 'signed-in', session: { authenticated: true, pendingNewPasswordSetup: false } } })
++      expect(f.server.user(7).password).toBe('new-password-1')
++      expect(f.remembered.solov).toEqual({ identifier: 'lin@example.com', password: 'new-password-1' })
++      expect(f.events.map(event => event.type)).toEqual(['account-scope-reset', 'session-changed', 'saved-accounts-changed'])
++      expectNoSecrets(result)
++      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
++    })
++
++    it('forgets the remembered password of that address only', async () => {
++      const f = fixture()
++      f.remembered.solov = { identifier: 'chen@example.com', password: 'old-password-1' }
++      await f.service.resetPassword(resetInput)
++      expect(f.remembered.solov).toEqual({ identifier: 'chen@example.com', password: 'old-password-1' })
++      const own = fixture()
++      own.remembered.solov = { identifier: 'lin@example.com', password: 'old-password-1' }
++      own.server.setRule(path => path === '/api/user/login' ? 'never-sent' : undefined)
++      await own.service.resetPassword(resetInput)
++      expect(own.remembered.solov).toBeUndefined()
++    })
++
++    it('refuses an expired link without touching the account', async () => {
++      const f = fixture()
++      f.server.state.resetToken = null
++      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: { code: 'EMAIL_CODE_INVALID' } })
++      await expect(f.service.resetPassword({ ...resetInput, resetInput: 'https://evil.test/?token=abcd1234' })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++      await expect(f.service.resetPassword({ ...resetInput, newLoginPassword: 'short' })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++      expect(f.server.count('POST /api/user/reset')).toBe(1)
++      expect(f.server.user(7).password).toBe('old-password-1')
++    })
++
++    it('stays signed in on the temporary password when the new one is refused, and finishes later', async () => {
++      const f = fixture()
++      f.server.setRule((path, body) => path === '/api/user/self' && body.password !== undefined ? fail('password policy', { code: 'PASSWORD_POLICY' }) : undefined)
++      const result = await f.service.resetPassword({ ...resetInput, rememberLogin: true })
++      expect(result).toMatchObject({ ok: true, data: {
++        status: 'newPasswordApplyFailed', activeCredentialKind: 'temporary', authenticated: true, canRetryApplyNewPassword: true,
++        session: { authenticated: true, pendingNewPasswordSetup: true },
++      } })
++      expectNoSecrets(result)
++      // 勾了记住密码，记的是眼下能登录的那一个。
++      expect(f.remembered.solov?.password).toBe('Temp-Password-9')
++      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toEqual({ ok: true, data: { copied: true } })
++      expect(f.clipboard).toHaveBeenCalledWith('Temp-Password-9')
++
++      f.server.setRule(() => undefined)
++      const changed = await f.service.changePassword({ useResetTemporaryCredential: true, newPassword: 'new-password-1' })
++      expect(changed).toMatchObject({ ok: true, data: { changed: true, requiresRelogin: false } })
++      expect(f.server.user(7).password).toBe('new-password-1')
++      expect(f.remembered.solov?.password).toBe('new-password-1')
++      expect((await f.service.getSession())).toMatchObject({ ok: true, data: { pendingNewPasswordSetup: false } })
++      await expect(f.service.changePassword({ useResetTemporaryCredential: true, newPassword: 'other-password' })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++    })
++
++    it('finds out which password works when the reply to the change was lost', async () => {
++      const f = fixture()
++      f.server.setRule((path, body) => path === '/api/user/self' && body.password !== undefined ? 'lose-reply' : undefined)
++      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
++      expect(f.server.user(7).password).toBe('new-password-1')
++    })
++
++    it('says it does not know when the check itself cannot be made', async () => {
++      const f = fixture()
++      f.server.setRule((path, body) => {
++        if (path === '/api/user/self' && body.password !== undefined) return 'lose-reply'
++        return path === '/api/user/login' && body.password === 'new-password-1' ? 'never-sent' : undefined
++      })
++      await expect(f.service.resetPassword({ ...resetInput, rememberLogin: true })).resolves.toMatchObject({ ok: true, data: {
++        status: 'newPasswordApplyFailed', activeCredentialKind: 'unknown', authenticated: true,
++      } })
++      expect(f.remembered.solov).toBeUndefined()
++      f.server.setRule(() => undefined)
++      await expect(f.service.changePassword({ useResetTemporaryCredential: true, newPassword: 'another-pass-1' })).resolves.toMatchObject({
++        ok: false, error: { code: 'INVALID_CREDENTIALS', customerMessage: expect.stringContaining('新密码可能已经生效') },
++      })
++    })
++
++    it('reuses the temporary password instead of burning the link twice when signing in failed', async () => {
++      const f = fixture()
++      f.server.setRule(path => path === '/api/user/login' ? 'never-sent' : undefined)
++      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: {
++        status: 'newPasswordApplyFailed', activeCredentialKind: 'temporary', authenticated: false, canRetryApplyNewPassword: false,
++        session: { authenticated: false, pendingNewPasswordSetup: false },
++      } })
++      f.server.setRule(() => undefined)
++      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
++      expect(f.server.count('POST /api/user/reset')).toBe(1)
++      expect(f.server.user(7).password).toBe('new-password-1')
++    })
++
++    it('asks for a new mail when the reply to the reset itself was lost', async () => {
++      const f = fixture()
++      f.server.setRule(path => path === '/api/user/reset' ? 'lose-reply' : undefined)
++      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: {
++        code: 'NETWORK_ERROR', retryable: false, customerMessage: expect.stringContaining('原密码可能已失效'),
++      } })
++      const offline = fixture()
++      offline.server.setRule(path => path === '/api/user/reset' ? 'never-sent' : undefined)
++      await expect(offline.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
++      offline.server.setRule(() => undefined)
++      await expect(offline.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
++    })
++
++    it('goes through two-factor and then still sets the new password', async () => {
++      const f = fixture()
++      f.server.user(7).twoFactor = true
++      const first = await f.service.resetPassword({ ...resetInput, rememberLogin: true })
++      expect(first).toMatchObject({ ok: true, data: { status: 'needs-two-factor' } })
++      await expect(f.service.submitTwoFactorCode({ twoFactorCode: '000000' })).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_INVALID_CODE' } })
++      const second = await f.service.submitTwoFactorCode({ twoFactorCode: '123456' })
++      expect(second).toMatchObject({ ok: true, data: { authenticated: true, pendingNewPasswordSetup: false } })
++      expect(f.server.user(7).password).toBe('new-password-1')
++      expect(f.remembered.solov?.password).toBe('new-password-1')
++      expectNoSecrets(first, second)
++    })
++
++    it('reports a refused new password after two-factor while keeping the login', async () => {
++      const f = fixture()
++      f.server.user(7).twoFactor = true
++      f.server.setRule(path => path === '/api/verify' ? fail('Additional verification required', { code: 'SECURITY_PROOF_REQUIRED' }) : undefined)
++      await f.service.resetPassword(resetInput)
++      await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('已登录') } })
++      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: true, pendingNewPasswordSetup: true } })
++      await expect(f.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: true })
++    })
++
++    it('drops the temporary password on sign-out and when another account signs in', async () => {
++      const refuse: Rule = (path, body) => path === '/api/user/self' && body.password !== undefined ? fail('no') : undefined
++      const left = fixture()
++      left.server.setRule(refuse)
++      await left.service.resetPassword(resetInput)
++      await left.service.logout()
++      await expect(left.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
++
++      const other = fixture()
++      other.server.setRule(refuse)
++      await other.service.resetPassword(resetInput)
++      await other.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
++      await expect(other.service.getSession()).resolves.toMatchObject({ ok: true, data: { pendingNewPasswordSetup: false } })
++      await expect(other.adapter.copyResetTemporaryPassword()).resolves.toMatchObject({ ok: false })
++    })
++
++    it('works while signed in, but not for an address that is not this account\'s', async () => {
++      const f = await signedIn()
++      await f.service.getProfile()
++      await expect(f.service.resetPassword({ ...resetInput, email: 'chen@example.com', resetInput: resetToken })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++      expect(f.server.count('POST /api/user/reset')).toBe(0)
++      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
++      expect(f.server.user(7).password).toBe('new-password-1')
++    })
++
++    it('runs one credential operation at a time', async () => {
++      const f = fixture()
++      const [first, second] = await Promise.all([f.service.resetPassword(resetInput), f.service.resetPassword(resetInput)])
++      expect(first).toMatchObject({ ok: true, data: { status: 'signed-in' } })
++      expect(second).toMatchObject({ ok: false, error: { code: 'BUSY' } })
++    })
++  })
++
++  describe('signing in again', () => {
++    it('never adopts another account, with or without two-factor, even when the vault cannot be written', async () => {
++      const f = await signedIn()
++      for (const twoFactor of [false, true]) {
++        f.server.user(8).twoFactor = twoFactor
++        f.failVaultWrites(true)
++        const first = await f.service.reauthenticate({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
++        const result = twoFactor ? await f.service.submitTwoFactorCode({ twoFactorCode: '123456' }) : first
++        expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++        f.failVaultWrites(false)
++        await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: true, lease: { userId: 7 }, pendingTwoFactor: null } })
++        // 不采用的那次登录在服务端也退掉，不占登录名额。
++        expect(f.server.count('POST /api/user/auth/logout')).toBe(twoFactor ? 2 : 1)
++      }
++      await expect(f.service.listSavedAccounts()).resolves.toMatchObject({ ok: true, data: [{ userId: 7 }] })
++      await expect(f.service.reauthenticate({ loginPassword: 'old-password-1' })).resolves.toMatchObject({ ok: true, data: { status: 'authenticated' } })
++    })
++  })
++
++  describe('changing the password', () => {
++    it('keeps this device signed in and moves the remembered password along', async () => {
++      const f = await signedIn()
++      const result = await f.service.changePassword({ currentPassword: 'old-password-1', newPassword: 'new-password-1' })
++      expect(result).toMatchObject({ ok: true, data: { changed: true, requiresRelogin: false } })
++      expect(f.remembered.solov?.password).toBe('new-password-1')
++      expectNoSecrets(result)
++    })
++
++    it('leaves everything alone when the current password is wrong or the new one is unusable', async () => {
++      const f = await signedIn()
++      await expect(f.service.changePassword({ currentPassword: 'nope-nope', newPassword: 'new-password-1' })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_CREDENTIALS' } })
++      for (const newPassword of ['old-password-1', 'short', 'x'.repeat(21)]) {
++        await expect(f.service.changePassword({ currentPassword: 'old-password-1', newPassword })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++      }
++      expect(f.server.user(7).password).toBe('old-password-1')
++      expect(f.remembered.solov?.password).toBe('old-password-1')
++      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: true } })
++    })
++
++    it('does not claim either way when no answer came, and stops remembering a password that may be wrong', async () => {
++      const f = await signedIn()
++      f.server.setRule((path, body) => path === '/api/user/self' && body.password !== undefined ? 'lose-reply' : undefined)
++      await expect(f.service.changePassword({ currentPassword: 'old-password-1', newPassword: 'new-password-1' })).resolves.toMatchObject({ ok: false, error: { code: 'PASSWORD_CHANGE_UNCONFIRMED' } })
++      expect(f.remembered.solov).toBeUndefined()
++    })
++
++    it('signs a legacy account out after a change, and tells a refusal from silence', async () => {
++      const f = fixture()
++      await f.realm.login({ username: 'old@example.com', password: 'legacy-old-1', siteId: 'solov-api' })
++      f.remembered['solov-api'] = { identifier: 'old@example.com', password: 'legacy-old-1' }
++      const input = { currentPassword: 'legacy-old-1', newPassword: 'legacy-new-1' }
++      f.legacyChange.mockRejectedValueOnce(new RealmAccountError('NETWORK'))
++      await expect(f.service.changePassword(input)).resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', customerMessage: expect.stringContaining('核对当前密码') } })
++      expect(f.remembered['solov-api']?.password).toBe('legacy-old-1')
++      f.legacyChange.mockResolvedValueOnce({ changed: true })
++      f.events.length = 0
++      await expect(f.service.changePassword(input)).resolves.toMatchObject({ ok: true, data: { requiresRelogin: true } })
++      expect(f.remembered['solov-api']?.password).toBe('legacy-new-1')
++      expect(f.events[0]).toMatchObject({ type: 'session-expired', notice: { reason: 'passwordChanged' } })
++
++      await f.realm.login({ username: 'old@example.com', password: 'legacy-new-1', siteId: 'solov-api' })
++      f.legacyChange.mockRejectedValueOnce(new RealmAccountError('TIMEOUT'))
++      await expect(f.service.changePassword(input)).resolves.toMatchObject({ ok: false, error: { code: 'PASSWORD_CHANGE_UNCONFIRMED' } })
++      expect(f.remembered['solov-api']).toBeUndefined()
++      await expect(f.service.listLoginDevices()).resolves.toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
++      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: false, error: { code: 'PASSWORD_RESET_UNSUPPORTED' } })
++      await expect(f.service.register(registerInput)).resolves.toMatchObject({ ok: false, error: { code: 'REGISTRATION_DISABLED' } })
++    })
++
++    it('needs a signed-in account', async () => {
++      const f = fixture()
++      for (const call of [
++        f.service.changePassword({ currentPassword: 'old-password-1', newPassword: 'new-password-1' }),
++        f.service.getProfile(),
++        f.service.updateDisplayName({ displayName: 'x' }),
++        f.service.listLoginDevices(),
++        f.service.revokeOtherLoginDevices(),
++      ]) await expect(call).resolves.toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
++    })
++  })
++
++  describe('profile, devices and saved accounts', () => {
++    it('shows and changes the display name', async () => {
++      const f = await signedIn()
++      await expect(f.service.getProfile()).resolves.toMatchObject({ ok: true, data: { userId: 7, displayName: '林', email: 'lin@example.com' } })
++      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { account: { displayName: '林' } } })
++      f.events.length = 0
++      await expect(f.service.updateDisplayName({ displayName: ' 小林 ' })).resolves.toMatchObject({ ok: true, data: { displayName: '小林', email: 'lin@example.com' } })
++      expect(f.events.map(event => event.type)).toEqual(['session-changed', 'profile-changed', 'saved-accounts-changed'])
++      await expect(f.service.updateDisplayName({ displayName: 'x'.repeat(21) })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++      expect(f.server.user(7)).toMatchObject({ displayName: '小林', username: 'lin' })
++    })
++
++    it('still reports a saved name when only the reload failed, and a failure when the save did', async () => {
++      const f = await signedIn()
++      f.server.setRule((path, body) => path === '/api/user/self' && body.display_name === undefined ? 'never-sent' : undefined)
++      await expect(f.service.updateDisplayName({ displayName: '小林' })).resolves.toMatchObject({ ok: true, data: { displayName: '小林' } })
++      f.server.setRule(path => path === '/api/user/self' ? 'never-sent' : undefined)
++      await expect(f.service.updateDisplayName({ displayName: '大林' })).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR' } })
++      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { account: { displayName: '小林' } } })
++    })
++
++    it('lists devices, signs others out, and treats signing out this one as leaving', async () => {
++      const f = await signedIn()
++      f.server.openSession(f.server.user(7))
++      const listed = await f.service.listLoginDevices()
++      if (!listed.ok) throw new Error('expected devices')
++      expect(listed.data.map(device => device.current)).toEqual([true, false])
++      await expect(f.service.revokeLoginDevice({ deviceSessionId: listed.data[1].deviceSessionId })).resolves.toMatchObject({ ok: true, data: { current: false } })
++      await expect(f.service.revokeLoginDevice({ deviceSessionId: listed.data[1].deviceSessionId })).resolves.toMatchObject({ ok: false, error: { code: 'LOGIN_DEVICE_NOT_FOUND' } })
++      await expect(f.service.revokeLoginDevice({ deviceSessionId: '../../../self' })).resolves.toMatchObject({ ok: false, error: { code: 'LOGIN_DEVICE_NOT_FOUND' } })
++      f.server.openSession(f.server.user(7))
++      await expect(f.service.revokeOtherLoginDevices()).resolves.toEqual({ ok: true, data: { revokedCount: 1 } })
++      f.events.length = 0
++      await expect(f.service.revokeLoginDevice({ deviceSessionId: listed.data[0].deviceSessionId })).resolves.toMatchObject({ ok: true, data: { current: true } })
++      expect(f.events.map(event => event.type)).toEqual(['account-scope-reset', 'session-changed'])
++      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: false, expiredNotice: null } })
++    })
++
++    it('switches between saved accounts and keeps the current one when the target expired', async () => {
++      const f = await signedIn()
++      await f.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
++      const lin = savedAccountId(origin, 7)
++      const chen = savedAccountId(origin, 8)
++      await expect(f.service.listSavedAccounts()).resolves.toMatchObject({ ok: true, data: expect.arrayContaining([
++        expect.objectContaining({ savedAccountId: lin, isCurrent: false, sessionExpired: false }),
++        expect.objectContaining({ savedAccountId: chen, isCurrent: true }),
++      ]) })
++      await expect(f.service.removeSavedAccount({ savedAccountId: chen })).resolves.toMatchObject({ ok: false, error: { code: 'ACTIVE_ACCOUNT_CANNOT_REMOVE' } })
++      f.events.length = 0
++      await expect(f.service.switchSavedAccount({ savedAccountId: lin })).resolves.toMatchObject({ ok: true, data: { lease: { userId: 7 } } })
++      expect(f.events.map(event => event.type)).toEqual(['account-scope-reset', 'session-changed', 'saved-accounts-changed'])
++
++      f.server.sessions.clear()
++      await expect(f.service.switchSavedAccount({ savedAccountId: chen })).resolves.toMatchObject({ ok: false, error: { code: 'SAVED_ACCOUNT_EXPIRED' } })
++      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: true, lease: { userId: 7 } } })
++      await expect(f.service.listSavedAccounts()).resolves.toMatchObject({ ok: true, data: expect.arrayContaining([
++        expect.objectContaining({ savedAccountId: chen, sessionExpired: true }),
++      ]) })
++      await expect(f.service.removeSavedAccount({ savedAccountId: chen })).resolves.toEqual({ ok: true, data: { removed: true } })
++      for (const savedId of [chen, 'saved-1', 'f'.repeat(64)]) {
++        await expect(f.service.switchSavedAccount({ savedAccountId: savedId })).resolves.toMatchObject({ ok: false, error: { code: 'SAVED_ACCOUNT_NOT_FOUND' } })
++      }
++    })
++
++    it('can switch again after coming back online', async () => {
++      const f = await signedIn()
++      await f.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })
++      const lin = savedAccountId(origin, 7)
++      f.server.setRule(() => 'never-sent')
++      await expect(f.service.switchSavedAccount({ savedAccountId: lin })).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
++      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { lease: { userId: 8 } } })
++      f.server.setRule(() => undefined)
++      await expect(f.service.switchSavedAccount({ savedAccountId: lin })).resolves.toMatchObject({ ok: true, data: { lease: { userId: 7 } } })
++    })
++
++    it('discards a profile that arrives after the account changed', async () => {
++      const f = await signedIn()
++      const pending = f.service.getProfile()
++      await f.service.logout()
++      await expect(pending).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
++    })
++  })
++})
+diff --git a/electron/adapters/account-scope.ts b/electron/adapters/account-scope.ts
+index f4064ae92..9fb49de55 100644
+--- a/electron/adapters/account-scope.ts
++++ b/electron/adapters/account-scope.ts
+@@ -177,6 +177,73 @@ export interface AccountLogoutResult {
+   readonly sessionRevision: number
+ }
+ 
++export interface AccountCodeSentResult {
++  readonly sent: true
++  readonly cooldownSeconds: number
++  readonly customerMessage: string
++}
++
++export type AccountRegisterResult =
++  | {
++      readonly status: 'signed-in'
++      readonly session: AccountSessionSnapshot
++      readonly customerMessage: string
++    }
++  | {
++      readonly status: 'registered-login-failed'
++      readonly identifier: string
++      readonly failureCode: AccountErrorCode
++      readonly customerMessage: string
++    }
++
++export type AccountResetPasswordResult =
++  | {
++      readonly status: 'signed-in'
++      readonly session: AccountSessionSnapshot
++      readonly customerMessage: string
++    }
++  | {
++      readonly status: 'needs-two-factor'
++      readonly expiresAt: string
++      readonly customerMessage: string
++    }
++  | {
++      readonly status: 'newPasswordApplyFailed'
++      readonly activeCredentialKind: 'temporary' | 'new' | 'unknown'
++      readonly authenticated: boolean
++      readonly session: AccountSessionSnapshot | null
++      readonly canRetryApplyNewPassword: boolean
++      readonly customerMessage: string
++    }
++
++export interface AccountChangePasswordResult {
++  readonly changed: true
++  readonly requiresRelogin: boolean
++  readonly sessionRevision: number
++  readonly customerMessage: string
++}
++
++export interface AccountLoginDevice {
++  readonly deviceSessionId: string
++  readonly current: boolean
++  readonly loginMethod: string
++  readonly ip: string
++  readonly userAgent: string
++  readonly createdAt: string
++  readonly lastActiveAt: string
++  readonly expiresAt: string
++}
++
++export interface AccountRevokeLoginDeviceResult {
++  readonly revokedDeviceSessionId: string
++  readonly current: boolean
++  readonly sessionRevision: number
++}
++
++export interface AccountRevokeOtherLoginDevicesResult {
++  readonly revokedCount: number
++}
++
+ export type AccountDomainEvent =
+   | { readonly type: 'session-changed'; readonly sessionRevision: number; readonly session: AccountSessionSnapshot }
+   | { readonly type: 'profile-changed'; readonly sessionRevision: number; readonly profile: AccountProfileSnapshot }
+@@ -204,7 +271,7 @@ export interface ParsedAccountReauthenticateInput {
+   readonly turnstileToken?: string
+ }
+ 
+-const controlCharPattern = /[\u0000-\u001f\u007f]/
++export const controlCharPattern = /[\u0000-\u001f\u007f]/
+ 
+ const defaultMessages: Record<AccountErrorCode, string> = {
+   UNAUTHENTICATED: '当前未登录任何账号，请先登录。',
+@@ -231,6 +298,8 @@ const defaultMessages: Record<AccountErrorCode, string> = {
+   SERVER_ERROR: '账号服务暂时无法响应，请稍后重试。',
+ }
+ 
++export const otherAccountMessage = '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。'
++
+ export class AccountAdapterError extends Error {
+   constructor(
+     readonly code: AccountErrorCode,
+@@ -334,6 +403,8 @@ export function toAccountFailure(
+         return accountErr('UNSUPPORTED')
+       case 'INVALID':
+         return accountErr('INVALID_INPUT')
++      case 'OTHER_ACCOUNT':
++        return accountErr('INVALID_INPUT', otherAccountMessage)
+       case 'ACCOUNT_LIMIT':
+         return accountErr('SERVER_ERROR', '本机保存的账号数量已达上限，请先移除旧记录后再登录。')
+       case 'STORAGE':
+@@ -371,14 +442,14 @@ export function toAccountFailure(
+   })
+ }
+ 
+-function assertAllowedKeys(raw: unknown, keys: readonly string[]): Record<string, unknown> {
++export function assertAllowedKeys(raw: unknown, keys: readonly string[]): Record<string, unknown> {
+   if (!isRecord(raw) || Object.keys(raw).some(key => !keys.includes(key))) {
+     return rejectAccount('INVALID_INPUT')
+   }
+   return raw
+ }
+ 
+-function parseCleanString(value: unknown, maxLength: number): string {
++export function parseCleanString(value: unknown, maxLength: number): string {
+   if (typeof value !== 'string') return rejectAccount('INVALID_INPUT')
+   const trimmed = value.trim()
+   if (!trimmed || trimmed.length > maxLength || controlCharPattern.test(trimmed)) {
+@@ -387,7 +458,7 @@ function parseCleanString(value: unknown, maxLength: number): string {
+   return trimmed
+ }
+ 
+-function parseRawPassword(value: unknown): string {
++export function parseRawPassword(value: unknown): string {
+   if (typeof value !== 'string' || !value || value.length > 256 || value.includes('\0')) {
+     return rejectAccount('INVALID_INPUT')
+   }
+diff --git a/electron/adapters/account.test.ts b/electron/adapters/account.test.ts
+index 434dd27be..76674fbb8 100644
+--- a/electron/adapters/account.test.ts
++++ b/electron/adapters/account.test.ts
+@@ -218,7 +218,7 @@ describe('M1-03b part1 main-process account adapter', () => {
+     while (adaptersToDispose.length) adaptersToDispose.pop()?.()
+   })
+ 
+-  it('reports site-specific capabilities dynamically for xm while gating unimplemented part-2/3 features to false without ever leaking domains', async () => {
++  it('reports site-specific capabilities dynamically for xm and legacy accounts without ever leaking domains', async () => {
+     const f = createAccountFixture('solov')
+     adaptersToDispose.push(() => f.adapter.dispose())
+ 
+@@ -233,14 +233,14 @@ describe('M1-03b part1 main-process account adapter', () => {
+           supportsVerificationCodeLogin: false,
+           supportsRegistration: false,
+           requiresRegistrationEmailCode: false,
+-          supportsPasswordReset: false,
++          supportsPasswordReset: true,
+           supportsTwoFactorLogin: true,
+-          supportsSavedAccountSwitch: false,
+-          supportsDisplayNameUpdate: false,
+-          supportsChangePassword: false,
++          supportsSavedAccountSwitch: true,
++          supportsDisplayNameUpdate: true,
++          supportsChangePassword: true,
+           supportsPersistentSession: true,
+           supportsRememberLogin: true,
+-          supportsLoginDevices: false,
++          supportsLoginDevices: true,
+           passwordMinLength: 8,
+           passwordMaxLength: 20,
+         },
+@@ -262,9 +262,9 @@ describe('M1-03b part1 main-process account adapter', () => {
+           requiresRegistrationEmailCode: false,
+           supportsPasswordReset: false,
+           supportsTwoFactorLogin: false,
+-          supportsSavedAccountSwitch: false,
+-          supportsDisplayNameUpdate: false,
+-          supportsChangePassword: false,
++          supportsSavedAccountSwitch: true,
++          supportsDisplayNameUpdate: true,
++          supportsChangePassword: true,
+           supportsPersistentSession: false,
+           supportsRememberLogin: false,
+           supportsLoginDevices: false,
+@@ -541,17 +541,13 @@ describe('M1-03b part1 main-process account adapter', () => {
+       error: { code: 'INVALID_INPUT' },
+     })
+ 
+-    // 若后端异常登录进了错误 userId，应立即安全退登并拒收。
+-    f.realmAccounts.login.mockImplementationOnce(async () => {
+-      f.state.authenticated = true
+-      f.state.account = { userId: 202, username: 'bob', group: null, role: 1, quota: 0, usedQuota: 0 }
+-      f.state.revision += 1
+-      return { account: f.state.account, accessExpiresAt: null }
+-    })
++    // 要登回哪个账号交给账号服务，由它在采用之前核对（真的服务怎么拒绝，见 account-flows.test.ts）。
++    f.realmAccounts.login.mockRejectedValueOnce(new RealmAccountError('OTHER_ACCOUNT'))
+     await expect(f.service.reauthenticate({ savedAccountId: 'saved-101', loginPassword: 'pw' })).resolves.toMatchObject({
+       ok: false,
+       error: { code: 'INVALID_INPUT' },
+     })
++    expect(f.realmAccounts.login).toHaveBeenLastCalledWith(expect.objectContaining({ expectedUserId: 101 }))
+     expect(f.state.authenticated).toBe(false)
+ 
+     // 无登录、无失效通知、无搁置账号且未传 savedAccountId/identifier 时，即使存在 latestHint 也不应回退登录，并拒绝 INVALID_INPUT。
+@@ -585,7 +581,7 @@ describe('M1-03b part1 main-process account adapter', () => {
+       expect.objectContaining({ username: 'alice@example.test', password: 'pw2', siteId: 'solov' }),
+     )
+ 
+-    // 传入未入本地 hints 的他号邮箱走 reauthenticate 并触发 2FA 时，submitTwoFactorCode 完成后若发现误登他号必须回滚登出并拒绝。
++    // 传入未入本地 hints 的他号邮箱走 reauthenticate 并触发 2FA 时，若验证后发现是他号，账号服务不采用它：原来的登录留着，待验的这一次作废。
+     f.realmAccounts.login.mockRejectedValueOnce(new NewApiTwoFactorRequiredError('flow-hijack', f.state.nowMs + 60_000))
+     const reauth2fa = await f.service.reauthenticate({ identifier: 'untracked-bob@example.test', loginPassword: 'pw' })
+     expect(reauth2fa).toMatchObject({ ok: true, data: { status: 'two-factor-required' } })
+@@ -602,22 +598,17 @@ describe('M1-03b part1 main-process account adapter', () => {
+       data: { pendingTwoFactor: { required: true } },
+     })
+ 
+-    f.realmAccounts.completeTwoFactorLogin.mockImplementationOnce(async () => {
+-      f.state.authenticated = true
+-      f.state.account = { userId: 202, username: 'bob', group: null, role: 1, quota: 0, usedQuota: 0 }
+-      f.state.revision += 1
+-      return { account: f.state.account, accessExpiresAt: null }
+-    })
++    f.realmAccounts.completeTwoFactorLogin.mockRejectedValueOnce(new RealmAccountError('OTHER_ACCOUNT'))
+     f.events.length = 0
+     await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({
+       ok: false,
+       error: { code: 'INVALID_INPUT' },
+     })
+-    expect(f.state.authenticated).toBe(false)
++    expect(f.realmAccounts.logout).not.toHaveBeenCalled()
+     expect(f.events.some(event => event.type === 'session-expired')).toBe(false)
+     await expect(f.service.getSession()).resolves.toMatchObject({
+       ok: true,
+-      data: { authenticated: false, pendingTwoFactor: null },
++      data: { authenticated: true, lease: { userId: 101 }, pendingTwoFactor: null },
+     })
+ 
+     // 在线态等待 reauthenticate 2FA 时若外部强行切到了他人账号，应立即清零待验挑战。
+@@ -659,7 +650,7 @@ describe('M1-03b part1 main-process account adapter', () => {
+     await expect(f.service.logout()).resolves.toMatchObject({ ok: true, data: { loggedOut: true } })
+   })
+ 
+-  it('validates hostile inputs, maps upstream errors accurately without leaking raw text, and keeps part-2 methods UNSUPPORTED', async () => {
++  it('validates hostile inputs, maps upstream errors accurately without leaking raw text, and answers part-2/3 calls in structured form when the host lacks the method', async () => {
+     const f = createAccountFixture('solov')
+     adaptersToDispose.push(() => f.adapter.dispose())
+ 
+@@ -713,7 +704,7 @@ describe('M1-03b part1 main-process account adapter', () => {
+     expect(throwingListener).toHaveBeenCalled()
+     unsub()
+ 
+-    // M1-03b 第二/三份其余 13 个方法规范返回 UNSUPPORTED。
++    // 宿主没接这些方法时也按规范回失败，不抛异常，不带出入参。各方法的真实行为在 account-flows.test.ts。
+     const deferredCalls = [
+       f.service.sendRegistrationCode({ email: 'a@b.c' }),
+       f.service.register({ username: 'u', email: 'a@b.c', registerPassword: 'sensitive' }),
+@@ -730,8 +721,9 @@ describe('M1-03b part1 main-process account adapter', () => {
+       f.service.revokeOtherLoginDevices(),
+     ]
+     const results = await Promise.all(deferredCalls)
+-    for (const item of results) {
+-      expect(item).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', retryable: false } })
++    for (const [index, item] of results.entries()) {
++      // 夹具里只有读列表这一项接了，其余都该是规范的失败。
++      expect(item.ok, String(index)).toBe(index === 4)
+       expect(JSON.stringify(item)).not.toContain('sensitive')
+     }
+   })
+@@ -1199,7 +1191,7 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
+     expect(fNoEmail.realmAccounts.login).not.toHaveBeenCalled()
+   })
+ 
+-  it('2692-5: keeps all six unimplemented part-2/3 capabilities false even when backend status and flags enable them', async () => {
++  it('2692-5: opens the part-2/3 capabilities the backend reports, and keeps code login and human-check registration closed', async () => {
+     const f = createAccountFixture('solov')
+     cleanups.push(() => f.adapter.dispose())
+ 
+@@ -1219,13 +1211,13 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
+           supportsPersistentSession: true,
+           supportsRememberLogin: true,
+           supportsVerificationCodeLogin: false,
+-          supportsRegistration: false,
+-          requiresRegistrationEmailCode: false,
+-          supportsPasswordReset: false,
+-          supportsSavedAccountSwitch: false,
+-          supportsDisplayNameUpdate: false,
+-          supportsChangePassword: false,
+-          supportsLoginDevices: false,
++          supportsRegistration: true,
++          requiresRegistrationEmailCode: true,
++          supportsPasswordReset: true,
++          supportsSavedAccountSwitch: true,
++          supportsDisplayNameUpdate: true,
++          supportsChangePassword: true,
++          supportsLoginDevices: true,
+         },
+       },
+     })
+@@ -1233,17 +1225,23 @@ describe('M1-03b part1 review fixes (2692-4..2692-7 + guard edges)', () => {
+       ok: true,
+       data: {
+         capabilities: {
+-          supportsRegistration: false,
+-          requiresRegistrationEmailCode: false,
+-          supportsPasswordReset: false,
+-          supportsSavedAccountSwitch: false,
+-          supportsDisplayNameUpdate: false,
+-          supportsChangePassword: false,
+-          supportsLoginDevices: false,
++          supportsRegistration: true,
++          requiresRegistrationEmailCode: true,
++          supportsPasswordReset: true,
++          supportsSavedAccountSwitch: true,
++          supportsDisplayNameUpdate: true,
++          supportsChangePassword: true,
++          supportsLoginDevices: true,
+         },
+       },
+     })
+     expect(f.getStatus).toHaveBeenCalledTimes(1)
++
++    f.state.xmStatus = createStatus({ turnstileCheckEnabled: true })
++    await expect(f.service.getCapabilities()).resolves.toMatchObject({
++      ok: true,
++      data: { capabilities: { supportsRegistration: false, requiresRegistrationEmailCode: false, supportsVerificationCodeLogin: false } },
++    })
+   })
+ 
+   it('2692-6: preserves exact networkFailureMessages per reason without detail parentheses and maps serviceUnavailable/UNAVAILABLE to retryable SERVER_ERROR', async () => {
+diff --git a/electron/adapters/account.ts b/electron/adapters/account.ts
+index bc1e59b9e..b160bb5be 100644
+--- a/electron/adapters/account.ts
++++ b/electron/adapters/account.ts
+@@ -1,14 +1,29 @@
+ import type { AccountCredentialStore } from '../account-credential-store'
+-import { NewApiTwoFactorExpiredError, NewApiTwoFactorRequiredError, type NewApiLoginInput } from '../new-api-client'
++import { NewApiLoginRejectedError, NewApiTwoFactorExpiredError, NewApiTwoFactorRequiredError, validateLoginSessionId, type NewApiLoginInput, type NewApiPasswordChangeOutcome } from '../new-api-client'
+ import { accountRealms, RealmAccountError, realmForExplicitSite, type RealmAccountOwner } from '../realm-account'
+ import type { RealmAccountLoginResult, RealmAccountService, RealmAccountSiteId } from '../realm-account-service'
+ import { normalizeRealmLoginIdentifier, type RealmLoginHintSummary } from '../realm-account-vault'
+ import type { RelayBackendCapabilities, RelayBackendClient } from '../relay-backend'
+-import type { SavedAccountSummary } from '../saved-accounts'
++import { savedAccountId, type SavedAccountSummary } from '../saved-accounts'
++import {
++  assertPasswordLength,
++  buildUsernameCandidates,
++  parseAccountChangePasswordInput,
++  parseAccountDisplayNameInput,
++  parseAccountEmailCodeInput,
++  parseAccountRegisterInput,
++  parseAccountResetPasswordInput,
++  parseLoginDeviceIdInput,
++  parseSavedAccountIdInput,
++  requestMayHaveLanded,
++  resolveAccountRefusal,
++  resolveResetToken,
++} from './account-credentials'
+ import {
+   accountErr,
+   accountOk,
+   createAccountScope,
++  otherAccountMessage,
+   parseAccountLoginInput,
+   parseAccountReauthenticateInput,
+   parseAccountTwoFactorInput,
+@@ -18,21 +33,37 @@ import {
+   type AccountBasicProfile,
+   type AccountCapabilities,
+   type AccountCapabilitiesSnapshot,
++  type AccountChangePasswordResult,
++  type AccountCodeSentResult,
+   type AccountDomainEvent,
++  type AccountErrorCode,
+   type AccountLease,
++  type AccountLoginDevice,
+   type AccountLoginOutcome,
+   type AccountLogoutResult,
+   type AccountPendingTwoFactorState,
++  type AccountProfileSnapshot,
++  type AccountRegisterResult,
+   type AccountRememberedLoginSnapshot,
++  type AccountResetPasswordResult,
+   type AccountRestoringSnapshot,
+   type AccountResult,
++  type AccountRevokeLoginDeviceResult,
++  type AccountRevokeOtherLoginDevicesResult,
++  type AccountSavedEntry,
+   type AccountSessionExpiredNotice,
+   type AccountSessionExpiredReason,
+   type AccountSessionSnapshot,
+   type AccountSiteId,
+ } from './account-scope'
+ 
+-type AccountBackendClient = Pick<RelayBackendClient, 'getActiveSiteId' | 'getSessionState' | 'getSessionRevision' | 'getStatus'> & {
++type AccountOwnedMethods = Pick<
++  RelayBackendClient,
++  'getProfile' | 'updateDisplayName' | 'changePassword' | 'listLoginSessions' | 'revokeLoginSession' | 'revokeOtherLoginSessions'
++>
++type AccountPublicMethods = Pick<RelayBackendClient, 'sendEmailVerification' | 'register' | 'sendPasswordResetEmail' | 'resetPassword'>
++
++type AccountBackendClient = Pick<RelayBackendClient, 'getActiveSiteId' | 'getSessionState' | 'getSessionRevision' | 'getStatus'> & Partial<AccountOwnedMethods> & {
+   readonly capabilities: Pick<
+     RelayBackendCapabilities,
+     'supportsRegistration' | 'supportsPasswordReset' | 'supportsProfileUpdate' | 'supportsSessionManagement' | 'supportsAccountSession'
+@@ -41,12 +72,14 @@ type AccountBackendClient = Pick<RelayBackendClient, 'getActiveSiteId' | 'getSes
+ 
+ export type AccountRealmPort = Pick<RealmAccountService, 'getSiteId' | 'assertReady' | 'logout'> & {
+   readonly client: AccountBackendClient
+-  login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId }): Promise<Pick<RealmAccountLoginResult, 'account'>>
++  login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId; expectedUserId?: number }): Promise<Pick<RealmAccountLoginResult, 'account'>>
+   completeTwoFactorLogin(code: string): Promise<Pick<RealmAccountLoginResult, 'account'>>
+-  getPublicClient?(siteId: RealmAccountSiteId): Pick<RelayBackendClient, 'getStatus'> & {
++  getPublicClient?(siteId: RealmAccountSiteId): Pick<RelayBackendClient, 'getStatus'> & Partial<AccountPublicMethods> & {
+     readonly capabilities: AccountBackendClient['capabilities']
+   }
+   listSavedAccounts?(): Promise<readonly SavedAccountSummary[]>
++  switchSavedAccount?(id: string): Promise<unknown>
++  removeSavedAccount?(id: string): Promise<void>
+   restoringAccount?(): { siteId: RealmAccountSiteId; userId: number } | null
+   stalledAccount?(): { siteId: RealmAccountSiteId; userId: number } | null
+   latestLoginHint?(): Promise<RealmLoginHintSummary | null>
+@@ -62,13 +95,56 @@ export interface AccountAdapterOptions {
+   startupRestoring?(): { siteId: RealmAccountSiteId; userId: number } | null
+   now?(): number
+   onCredentialCommitted?(owner: { siteId: RealmAccountSiteId; userId: number }): void
++  /** 主进程的敏感剪贴板（到时自动清掉），只给「复制临时密码」用；密码不经过界面。 */
++  writeSensitiveClipboard?(text: string): Promise<void>
++}
++
++/**
++ * 找回密码那一步服务端已经把原密码换成一串临时密码、客户自己的新密码还没设上时，那串临时密码只在这里
++ * 放着：丢了客户就只能再收一封邮件。不落盘、不进事件和返回值；设好新密码、换账号、退出时清掉。
++ */
++interface HeldResetCredential {
++  readonly siteId: RealmAccountSiteId
++  readonly email: string
++  readonly token: string
++  readonly password: string
++  // 用它登上以后才知道是哪个账号。
++  userId: number | null
++}
++
++interface PendingResetPassword {
++  readonly held: HeldResetCredential
++  readonly newPassword: string
++}
++
++type PasswordLoginAttempt =
++  | { readonly kind: 'signed-in'; readonly userId: number }
++  | { readonly kind: 'two-factor'; readonly cause: NewApiTwoFactorRequiredError }
++  | { readonly kind: 'rejected' }
++  | { readonly kind: 'failed'; readonly cause: unknown }
++
++type AppliedResetPassword =
++  | { readonly kind: 'applied'; readonly snapshot: AccountSessionSnapshot }
++  | { readonly kind: 'temporary' | 'unknown'; readonly snapshot: AccountSessionSnapshot; readonly authenticated: boolean }
++  | { readonly kind: 'two-factor'; readonly expiresAt: string; readonly customerMessage: string }
++
++interface CachedProfile {
++  readonly displayName: string | null
++  readonly email: string | null
+ }
+ 
++const codeCooldownSeconds = 60
++const usernameAttempts = 4
++const temporaryPasswordSignedInMessage = '已登录，但新密码没有设置成功。请在账号设置中重新设置密码。'
++const temporaryPasswordSignedOutMessage = '原密码已失效，新密码还没有设置成功。请再次提交，或重新获取重置邮件。'
++const newPasswordUnknownSignedInMessage = '已登录，但未能确认新密码是否生效。请在账号设置中重新设置密码。'
++const newPasswordUnknownMessage = '未能确认新密码是否生效。请先用新密码登录，登录不上再重新获取重置邮件。'
++const passwordChangeUnknownMessage = '未收到账号服务的答复，新密码可能已生效。请勿重复修改：下次登录先用新密码，登录不上再用原密码。'
++
+ interface PendingTwoFactorChallenge {
+   readonly siteId: RealmAccountSiteId
+   readonly uiSiteId: AccountSiteId
+   readonly baselineOwner: { readonly siteId: RealmAccountSiteId; readonly userId: number } | null
+-  readonly expectedUserId: number | null
+   readonly identifier: string
+   readonly expiresAtMs: number
+   readonly expiresAt: string
+@@ -77,6 +153,8 @@ interface PendingTwoFactorChallenge {
+   // 仅在「勾选记住登录且本机支持记住登录并触发两步验证」时暂存本机校验通过的密码；
+   // 严禁进日志、事件或返回，并于完成/超时/取消/切号/销毁时立即置空。
+   pendingCredential: string | null
++  // 找回密码途中遇到两步验证：验证通过后接着把临时密码换成客户自己的新密码。清除时机同上。
++  pendingReset: PendingResetPassword | null
+ }
+ 
+ interface ClientSessionRestoring {
+@@ -124,17 +202,6 @@ interface TrackedOwner {
+   readonly sessionRevision: number
+ }
+ 
+-// M1-03b 第一份仅开放登录、两步验证、重登、记住登录与退出；
+-// 注册、找回密码、切号、改名、改密与登录设备管理待后续份数接入后再逐项打开。
+-const part1CapabilityGates = {
+-  registration: false,
+-  passwordReset: false,
+-  savedAccountSwitch: false,
+-  displayNameUpdate: false,
+-  changePassword: false,
+-  loginDevices: false,
+-} as const
+-
+ function isValidIdentifierForSite(siteId: RealmAccountSiteId, candidate: string): boolean {
+   return toUiSiteId(siteId) === 'xm' || candidate.includes('@')
+ }
+@@ -155,11 +222,14 @@ function defaultExpiredMessage(reason: AccountSessionExpiredReason): string {
+   }
+ }
+ 
+-function toBasicProfile(account: { readonly userId: number; readonly username: string; readonly group: string | null }): AccountBasicProfile {
++function toBasicProfile(
++  account: { readonly userId: number; readonly username: string; readonly group: string | null },
++  displayName: string | null,
++): AccountBasicProfile {
+   return {
+     userId: account.userId,
+     username: account.username,
+-    displayName: null,
++    displayName,
+     group: account.group && account.group.trim() ? account.group : null,
+   }
+ }
+@@ -185,11 +255,7 @@ function sameNotice(left: AccountSessionExpiredNotice | null, right: AccountSess
+   )
+ }
+ 
+-function unsupported(): Promise<AccountResult<never>> {
+-  return Promise.resolve(accountErr('UNSUPPORTED', '当前版本暂不支持这项账号操作。'))
+-}
+-
+-// 仅在主进程实例运行。M1-03b 第一份负责能力、会话、登录、两步验证、重登、记住登录与退出。
++// 仅在主进程实例运行。
+ export function createAccountAdapter(options: AccountAdapterOptions) {
+   const { realmAccounts } = options
+   const now = options.now ?? (() => Date.now())
+@@ -203,6 +269,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+   const registrationCache = new Map<RealmAccountSiteId, RegistrationStatusCache>()
+   let explicitLogoutDepth = 0
+   let authOperationDepth = 0
++  let heldReset: HeldResetCredential | null = null
++  let credentialOperationRunning = false
++  const profileByOwner = new Map<string, CachedProfile>()
++  const expiredSavedIds = new Set<string>()
+ 
+   function activeSiteId(): RealmAccountSiteId {
+     return realmAccounts.client.getActiveSiteId?.() ?? realmAccounts.getSiteId()
+@@ -227,8 +297,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+     const flags = publicClient.capabilities
+     const cachedStatus = registrationCache.get(siteId)
+     const baseSupportsRegistration = xm && flags.supportsRegistration
+-    const siteSupportsRegistration = xm ? (cachedStatus ? cachedStatus.supportsRegistration : baseSupportsRegistration) : false
+-    const supportsRegistration = part1CapabilityGates.registration && siteSupportsRegistration
++    const supportsRegistration = xm ? (cachedStatus ? cachedStatus.supportsRegistration : baseSupportsRegistration) : false
+     return {
+       accountKind: xm ? 'xingmang' : 'legacy',
+       supportsPasswordLogin: true,
+@@ -236,14 +305,14 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+       supportsVerificationCodeLogin: false,
+       supportsRegistration,
+       requiresRegistrationEmailCode: supportsRegistration ? (cachedStatus?.requiresRegistrationEmailCode ?? false) : false,
+-      supportsPasswordReset: part1CapabilityGates.passwordReset && xm && flags.supportsPasswordReset,
++      supportsPasswordReset: xm && flags.supportsPasswordReset,
+       supportsTwoFactorLogin: xm,
+-      supportsSavedAccountSwitch: part1CapabilityGates.savedAccountSwitch && flags.supportsAccountSession,
+-      supportsDisplayNameUpdate: part1CapabilityGates.displayNameUpdate && flags.supportsProfileUpdate,
+-      supportsChangePassword: part1CapabilityGates.changePassword && flags.supportsProfileUpdate,
++      supportsSavedAccountSwitch: flags.supportsAccountSession,
++      supportsDisplayNameUpdate: flags.supportsProfileUpdate,
++      supportsChangePassword: flags.supportsProfileUpdate,
+       supportsPersistentSession: !sessionOnly,
+       supportsRememberLogin: rememberLoginSupported(sessionOnly),
+-      supportsLoginDevices: part1CapabilityGates.loginDevices && xm && flags.supportsSessionManagement,
++      supportsLoginDevices: xm && flags.supportsSessionManagement,
+       passwordMinLength: xm ? 8 : 6,
+       passwordMaxLength: xm ? 20 : 256,
+     }
+@@ -259,6 +328,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+     clearPendingTwoFactorTimer()
+     if (!pendingTwoFactor) return
+     pendingTwoFactor.pendingCredential = null
++    pendingTwoFactor.pendingReset = null
+     pendingTwoFactor = null
+   }
+ 
+@@ -337,12 +407,12 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+       authenticated: Boolean(lease),
+       sessionRevision: rev,
+       lease,
+-      account: lease && state.account ? toBasicProfile(state.account) : null,
++      account: lease && state.account ? toBasicProfile(state.account, profileByOwner.get(ownerHintKey(siteId, state.account.userId))?.displayName ?? null) : null,
+       restoring,
+       expiredNotice: notice ? { ...notice } : null,
+       pendingTwoFactor: pendingView,
+       sessionOnly,
+-      pendingNewPasswordSetup: false,
++      pendingNewPasswordSetup: Boolean(lease && heldReset && heldReset.siteId === siteId && heldReset.userId === lease.userId),
+       capabilities,
+     }
+   }
+@@ -396,6 +466,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+ 
+     if (authenticated && state.account) {
+       expiredNotice = null
++      if (heldReset && heldReset.userId !== null && (heldReset.siteId !== siteId || heldReset.userId !== state.account.userId)) {
++        heldReset = null
++      }
+       if (!preservingNewChallenge && pendingTwoFactor) {
+         const ownerUnchanged =
+           pendingTwoFactor.baselineOwner !== null &&
+@@ -542,7 +615,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+         return rejectAccount('SAVED_ACCOUNT_NOT_FOUND')
+       }
+       if (resolvedUserId !== null && saved.userId !== resolvedUserId) {
+-        return rejectAccount('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。')
++        return rejectAccount('INVALID_INPUT', otherAccountMessage)
+       }
+       resolvedUserId = saved.userId
+       resolvedUsername = saved.username
+@@ -556,7 +629,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+         const normalized = normalizeRealmLoginIdentifier(parsed.identifier)
+         const owner = await realmAccounts.loginHintOwner?.(normalized)
+         if (owner && (owner.realmId !== targetRealm || Number(owner.userId) !== resolvedUserId)) {
+-          return rejectAccount('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。')
++          return rejectAccount('INVALID_INPUT', otherAccountMessage)
+         }
+         const savedList = await getSavedAccounts()
+         if (resolvedUsername === null) {
+@@ -567,10 +640,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+           entry => entry.origin === targetOrigin && entry.username.trim().toLowerCase() === normalizedLower && entry.userId !== resolvedUserId,
+         )
+         if (savedConflict) {
+-          return rejectAccount('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。')
++          return rejectAccount('INVALID_INPUT', otherAccountMessage)
+         }
+         if (resolvedUsername !== null && !parsed.identifier.includes('@') && normalizedLower !== resolvedUsername.trim().toLowerCase()) {
+-          return rejectAccount('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。')
++          return rejectAccount('INVALID_INPUT', otherAccountMessage)
+         }
+       }
+       return { expectedUserId: resolvedUserId, identifier: parsed.identifier }
+@@ -609,8 +682,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+     rememberLogin: boolean | undefined,
+     credential: string,
+     cause: NewApiTwoFactorRequiredError,
+-    expectedUserId: number | null,
+-  ): AccountResult<AccountLoginOutcome> {
++    pendingReset: PendingResetPassword | null = null,
++  ): AccountResult<Extract<AccountLoginOutcome, { status: 'two-factor-required' }>> {
+     const uiSite = toUiSiteId(siteId)
+     const expiresAt = new Date(cause.expiresAt).toISOString()
+     const currentState = readSessionFlags(realmAccounts.client.getSessionState())
+@@ -620,13 +693,13 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+       siteId,
+       uiSiteId: uiSite,
+       baselineOwner,
+-      expectedUserId,
+       identifier,
+       expiresAtMs: cause.expiresAt,
+       expiresAt,
+       customerMessage: '此账号已开启双重验证，请输入验证器中的最新验证码。',
+       pendingRememberLogin: rememberLogin,
+       pendingCredential: canStageCredential ? credential : null,
++      pendingReset,
+     }
+     const pendingView = toPendingView(pendingTwoFactor, now())
+     if (!pendingView) {
+@@ -636,29 +709,18 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+     }
+     schedulePendingTwoFactorExpiry(pendingTwoFactor)
+     syncAndEmit({ detectExpiry: true, twoFactorPending: pendingView })
+-    return accountOk<AccountLoginOutcome>({
++    return accountOk({
+       status: 'two-factor-required',
+       expiresAt: pendingView.expiresAt,
+       customerMessage: pendingView.customerMessage,
+     })
+   }
+ 
+-  async function rollbackMismatchedLogin(): Promise<void> {
+-    clearPendingTwoFactor()
+-    lastAuthenticatedOwner = null
+-    explicitLogoutDepth += 1
+-    try {
+-      await realmAccounts.logout().catch(() => undefined)
+-    } finally {
+-      explicitLogoutDepth -= 1
+-    }
+-    if (!scope.isDisposed()) {
+-      syncAndEmit()
+-    }
+-  }
+-
+-  function finalizeLoginSuccess(siteId: RealmAccountSiteId, userId: number, identifier: string): AccountSessionSnapshot {
++  // keepHeldReset：这次登录用的就是那串临时密码，还要留着它补设新密码。别的登录成功都说明客户手上有能用的密码。
++  function finalizeLoginSuccess(siteId: RealmAccountSiteId, userId: number, identifier: string, keepHeldReset = false): AccountSessionSnapshot {
+     lastIdentifierByOwner.set(ownerHintKey(siteId, userId), identifier)
++    expiredSavedIds.delete(savedAccountId(accountRealms[realmForExplicitSite(siteId)].origin, userId))
++    if (!keepHeldReset) heldReset = null
+     expiredNotice = null
+     clearPendingTwoFactor()
+     const snapshot = syncAndEmit()
+@@ -670,6 +732,261 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+     return snapshot
+   }
+ 
++  /** 改密码、注册、找回这几步一次只做一件：连点两下会把同一个请求发两遍。 */
++  async function runCredentialOperation<T>(work: () => Promise<AccountResult<T>>): Promise<AccountResult<T>> {
++    try {
++      assertNotDisposed()
++      realmAccounts.assertReady()
++      if (credentialOperationRunning) return accountErr('BUSY')
++      credentialOperationRunning = true
++      try {
++        return await work()
++      } finally {
++        credentialOperationRunning = false
++      }
++    } catch (cause) {
++      return toAccountFailure(cause)
++    }
++  }
++
++  interface ActiveOwner {
++    readonly siteId: RealmAccountSiteId
++    readonly userId: number
++    readonly username: string
++    readonly group: string | null
++    readonly revision: number
++  }
++
++  function requireActiveOwner(): ActiveOwner {
++    const state = readSessionFlags(realmAccounts.client.getSessionState())
++    if (!state.authenticated || !state.account) return rejectAccount('UNAUTHENTICATED', undefined, { actionHint: 'sign-in' })
++    const { userId, username, group } = state.account
++    return { siteId: activeSiteId(), userId, username, group, revision: scope.revision() }
++  }
++
++  /** 只对当前账号做的事：等回来时已经换了人、重新登录过，结果就不能算到现在这个账号头上。 */
++  async function runForActiveOwner<T>(work: (owner: ActiveOwner) => Promise<T>): Promise<T> {
++    assertNotDisposed()
++    const owner = requireActiveOwner()
++    const value = await work(owner)
++    assertNotDisposed()
++    if (scope.revision() !== owner.revision || !isActiveOwner(owner.siteId, owner.userId)) return rejectAccount('ACCOUNT_SWITCHED')
++    return value
++  }
++
++  function capabilitiesNow(siteId: RealmAccountSiteId): AccountCapabilities {
++    return buildCapabilitiesFor(siteId, readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly)
++  }
++
++  // 记住的登录可能是用户名也可能是邮箱，光看名字分不清；说不准的一律当作不是这个账号的，不去动别人的那份。
++  async function rememberedLoginMatches(siteId: RealmAccountSiteId, identifier: string, userId: number, username: string | null): Promise<boolean> {
++    const normalized = normalizeRealmLoginIdentifier(identifier)
++    if (username !== null && normalizeRealmLoginIdentifier(username) === normalized) return true
++    const owner = await realmAccounts.loginHintOwner?.(normalized)
++    return Boolean(owner && owner.realmId === realmForExplicitSite(siteId) && Number(owner.userId) === userId)
++  }
++
++  // 密码已经改了（或可能改了）才走到这里，所以不抛错：记住密码没跟上，不能把改成了说成没改成。
++  async function replaceRememberedPassword(owner: ActiveOwner, password: string | null): Promise<void> {
++    const store = options.credentialsStore?.(owner.siteId)
++    const remembered = await store?.read().catch(() => null)
++    if (!store || !remembered) return
++    if (!await rememberedLoginMatches(owner.siteId, remembered.identifier, owner.userId, owner.username).catch(() => false)) return
++    if (password === null) await store.clear().catch(() => undefined)
++    else await store.save(remembered.identifier, password).catch(() => store.clear().catch(() => undefined))
++  }
++
++  // 重置以后原密码肯定不能用了：本机记着的若是这个邮箱的那份，就清掉。
++  async function forgetRememberedForEmail(siteId: RealmAccountSiteId, email: string): Promise<void> {
++    const store = options.credentialsStore?.(siteId)
++    const remembered = await store?.read().catch(() => null)
++    if (!store || !remembered) return
++    const matches = await (async () => {
++      if (normalizeRealmLoginIdentifier(remembered.identifier) === normalizeRealmLoginIdentifier(email)) return true
++      const owner = await realmAccounts.loginHintOwner?.(normalizeRealmLoginIdentifier(email))
++      return Boolean(owner && owner.realmId === realmForExplicitSite(siteId)
++        && await rememberedLoginMatches(siteId, remembered.identifier, Number(owner.userId), null))
++    })().catch(() => false)
++    if (matches) await store.clear().catch(() => undefined)
++  }
++
++  /** 只试着登录，不发事件、不收尾：注册和找回要等后面的步骤也做完，界面才该看见登录变化。 */
++  async function attemptPasswordLogin(siteId: RealmAccountSiteId, identifier: string, password: string): Promise<PasswordLoginAttempt> {
++    try {
++      const result = await realmAccounts.login({ username: identifier, password, siteId })
++      assertNotDisposed()
++      if (!isActiveOwner(siteId, result.account.userId)) return { kind: 'failed', cause: new RealmAccountError('STALE') }
++      return { kind: 'signed-in', userId: result.account.userId }
++    } catch (cause) {
++      assertNotDisposed()
++      if (cause instanceof NewApiTwoFactorRequiredError) return { kind: 'two-factor', cause }
++      if (cause instanceof NewApiLoginRejectedError || (cause instanceof RealmAccountError && cause.code === 'LOGIN_REJECTED')) {
++        return { kind: 'rejected' }
++      }
++      return { kind: 'failed', cause }
++    }
++  }
++
++  function failureCodeOf(cause: unknown): AccountErrorCode {
++    const failure = toAccountFailure(cause)
++    return failure.ok ? 'SERVER_ERROR' : failure.error.code
++  }
++
++  function settleReset(kind: 'temporary' | 'unknown', held: HeldResetCredential): AppliedResetPassword {
++    const authenticated = held.userId !== null && isActiveOwner(held.siteId, held.userId)
++    if (authenticated && held.userId !== null) {
++      heldReset = held
++      return { kind, authenticated, snapshot: finalizeLoginSuccess(held.siteId, held.userId, held.email, true) }
++    }
++    return { kind, authenticated, snapshot: syncAndEmit({ detectExpiry: true, reason: 'passwordChanged' }) }
++  }
++
++  /**
++   * 已经用临时密码登上，把它换成客户自己的新密码。改密码报了失败不等于没改成：服务端可能已经存好了，
++   * 只是回话没到。先弄清楚账号现在认哪个密码再下结论，拿不准就说拿不准。
++   */
++  async function applyResetPassword(
++    held: HeldResetCredential,
++    newPassword: string,
++    userId: number,
++    rememberLogin: boolean | undefined,
++  ): Promise<AppliedResetPassword> {
++    held.userId = userId
++    let outcome: NewApiPasswordChangeOutcome | undefined
++    try {
++      if (!realmAccounts.client.changePassword) rejectAccount('UNSUPPORTED')
++      await realmAccounts.client.changePassword({ originalPassword: held.password, newPassword }, next => { outcome = next })
++      outcome = 'changed'
++    } catch {
++      // 原话不留：里面可能带着账号服务的原文。下面只看改没改成。
++    }
++    assertNotDisposed()
++    const signedIn = isActiveOwner(held.siteId, userId)
++    if (outcome === 'changed' && signedIn) {
++      return { kind: 'applied', snapshot: finalizeLoginSuccess(held.siteId, userId, held.email) }
++    }
++    if (outcome !== 'changed' && outcome !== 'unconfirmed') {
++      if (!signedIn) await attemptPasswordLogin(held.siteId, held.email, held.password)
++      return settleReset('temporary', held)
++    }
++    const probe = await attemptPasswordLogin(held.siteId, held.email, newPassword)
++    if (probe.kind === 'signed-in') {
++      return { kind: 'applied', snapshot: finalizeLoginSuccess(held.siteId, probe.userId, held.email) }
++    }
++    if (probe.kind === 'two-factor') {
++      // 走到要验证码这一步，说明新密码已经对上了：接下来就是一次普通的两步验证登录。
++      const challenge = handleTwoFactorChallengeError(held.siteId, held.email, rememberLogin, newPassword, probe.cause)
++      if (challenge.ok) {
++        heldReset = null
++        return { kind: 'two-factor', expiresAt: challenge.data.expiresAt, customerMessage: challenge.data.customerMessage }
++      }
++    }
++    return settleReset(probe.kind === 'rejected' && outcome !== 'changed' ? 'temporary' : 'unknown', held)
++  }
++
++  async function persistResetPassword(
++    applied: AppliedResetPassword,
++    held: HeldResetCredential,
++    newPassword: string,
++    rememberLogin: boolean | undefined,
++  ): Promise<void> {
++    if (applied.kind === 'applied') {
++      await persistRememberedLogin(held.siteId, held.email, newPassword, rememberLogin, applied.snapshot.sessionOnly)
++    } else if (applied.kind === 'temporary' && rememberLogin === true) {
++      // 勾了记住密码：账号眼下认的是这串临时密码，记下它，下次打开还登得上。
++      await persistRememberedLogin(held.siteId, held.email, held.password, true, applied.snapshot.sessionOnly)
++    }
++  }
++
++  function toResetResult(applied: AppliedResetPassword): AccountResult<AccountResetPasswordResult> {
++    if (applied.kind === 'applied') {
++      return accountOk({ status: 'signed-in', session: applied.snapshot, customerMessage: '密码已重置，并已登录。' })
++    }
++    if (applied.kind === 'two-factor') {
++      return accountOk({ status: 'needs-two-factor', expiresAt: applied.expiresAt, customerMessage: applied.customerMessage })
++    }
++    const { snapshot, authenticated } = applied
++    const customerMessage = applied.kind === 'unknown'
++      ? authenticated ? newPasswordUnknownSignedInMessage : newPasswordUnknownMessage
++      : authenticated ? temporaryPasswordSignedInMessage : temporaryPasswordSignedOutMessage
++    return accountOk({
++      status: 'newPasswordApplyFailed',
++      activeCredentialKind: applied.kind,
++      authenticated,
++      // 没登上时，如果还登着的是另一个账号，那份会话跟这次找回无关，不能交出去当作结果。
++      session: authenticated || !snapshot.authenticated ? snapshot : null,
++      canRetryApplyNewPassword: authenticated,
++      customerMessage,
++    })
++  }
++
++  function toProfileSnapshot(owner: ActiveOwner, username: string, group: string | null, profile: CachedProfile): AccountProfileSnapshot {
++    return {
++      userId: owner.userId,
++      username,
++      displayName: profile.displayName,
++      email: profile.email,
++      group: group && group.trim() ? group : null,
++      updatedAt: new Date(now()).toISOString(),
++    }
++  }
++
++  async function readProfile(owner: ActiveOwner): Promise<AccountProfileSnapshot> {
++    if (!realmAccounts.client.getProfile) return rejectAccount('UNSUPPORTED')
++    const detail = await realmAccounts.client.getProfile()
++    if (detail.userId !== owner.userId) return rejectAccount('ACCOUNT_SWITCHED')
++    const profile: CachedProfile = {
++      displayName: detail.displayName?.trim() || null,
++      email: detail.email?.trim() || null,
++    }
++    profileByOwner.set(ownerHintKey(owner.siteId, owner.userId), profile)
++    return toProfileSnapshot(owner, detail.username, detail.group, profile)
++  }
++
++  async function readSavedEntries(): Promise<readonly AccountSavedEntry[]> {
++    if (!realmAccounts.listSavedAccounts) return rejectAccount('UNSUPPORTED')
++    const accounts = await realmAccounts.listSavedAccounts()
++    const siteId = activeSiteId()
++    const origin = accountRealms[realmForExplicitSite(siteId)].origin
++    return accounts.filter(entry => entry.origin === origin).map(entry => {
++      const isCurrent = isActiveOwner(siteId, entry.userId)
++      return {
++        savedAccountId: entry.id,
++        userId: entry.userId,
++        username: entry.username,
++        displayName: profileByOwner.get(ownerHintKey(siteId, entry.userId))?.displayName ?? null,
++        isCurrent,
++        sessionExpired: !isCurrent && expiredSavedIds.has(entry.id),
++        updatedAt: entry.updatedAt,
++      }
++    })
++  }
++
++  // 列表变了只是顺带告诉界面一声：读不出来时，已经做成的事照样算做成。
++  async function emitSavedAccounts(): Promise<void> {
++    const sessionRevision = scope.revision()
++    const items = await readSavedEntries().catch(() => null)
++    if (items && !scope.isDisposed()) scope.emit({ type: 'saved-accounts-changed', sessionRevision, items })
++  }
++
++  /**
++   * 找回密码后新密码没设上、账号眼下只认那串临时密码时，让客户能把它拿走。由主进程直接写进剪贴板，
++   * 界面自始至终拿不到它；账号契约里没有这一项，宿主另接一条专用入口。
++   */
++  async function copyResetTemporaryPassword(): Promise<AccountResult<{ readonly copied: true }>> {
++    try {
++      assertNotDisposed()
++      if (!options.writeSensitiveClipboard) return accountErr('UNSUPPORTED')
++      if (!heldReset || heldReset.siteId !== activeSiteId()) {
++        return accountErr('INVALID_INPUT', '当前没有可复制的临时密码，请重新获取重置邮件。')
++      }
++      await options.writeSensitiveClipboard(heldReset.password)
++      return accountOk({ copied: true })
++    } catch (cause) {
++      return toAccountFailure(cause)
++    }
++  }
++
+   const service = {
+     async getCapabilities(): Promise<AccountResult<AccountCapabilitiesSnapshot>> {
+       try {
+@@ -685,7 +1002,12 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+             return accountErr('ACCOUNT_SWITCHED')
+           }
+           registrationCache.set(siteId, {
+-            supportsRegistration: Boolean(publicClient.capabilities.supportsRegistration && status.registerEnabled && status.passwordRegisterEnabled),
++            supportsRegistration: Boolean(
++              publicClient.capabilities.supportsRegistration
++              && status.registerEnabled
++              && status.passwordRegisterEnabled
++              && !status.turnstileCheckEnabled,
++            ),
+             requiresRegistrationEmailCode: Boolean(status.emailVerificationEnabled),
+           })
+         } else {
+@@ -763,7 +1085,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+             } catch (cause) {
+               assertNotDisposed()
+               if (cause instanceof NewApiTwoFactorRequiredError) {
+-                return { kind: 'done', result: handleTwoFactorChallengeError(siteId, identifier, parsed.rememberLogin, password, cause, null) }
++                return { kind: 'done', result: handleTwoFactorChallengeError(siteId, identifier, parsed.rememberLogin, password, cause) }
+               }
+               syncAndEmit({ detectExpiry: true })
+               return { kind: 'done', result: toAccountFailure(cause) }
+@@ -817,6 +1139,13 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+                 readonly rememberPassword: string | null
+                 readonly identifier: string
+               }
++            | {
++                readonly kind: 'reset'
++                readonly applied: AppliedResetPassword
++                readonly held: HeldResetCredential
++                readonly newPassword: string
++                readonly remember: boolean | undefined
++              }
+           > => {
+             let result
+             try {
+@@ -831,7 +1160,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+               }
+               if (
+                 cause instanceof RealmAccountError &&
+-                (cause.code === 'STORAGE' || cause.code === 'PROTOCOL' || cause.code === 'ACCOUNT_LIMIT')
++                ['STORAGE', 'PROTOCOL', 'ACCOUNT_LIMIT', 'OTHER_ACCOUNT'].includes(cause.code)
+               ) {
+                 clearPendingTwoFactor()
+               }
+@@ -839,17 +1168,18 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+               return { kind: 'done', result: toAccountFailure(cause) }
+             }
+ 
+-            if (challenge.expectedUserId !== null && result.account.userId !== challenge.expectedUserId) {
+-              await rollbackMismatchedLogin()
+-              assertNotDisposed()
+-              return { kind: 'done', result: accountErr('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。') }
+-            }
+-
+             if (!isActiveOwner(siteId, result.account.userId)) {
+               syncAndEmit({ detectExpiry: true })
+               return { kind: 'done', result: accountErr('ACCOUNT_SWITCHED') }
+             }
+ 
++            const pendingReset = challenge.pendingReset
++            if (pendingReset) {
++              const { held, newPassword } = pendingReset
++              const applied = await applyResetPassword(held, newPassword, result.account.userId, challenge.pendingRememberLogin)
++              return { kind: 'reset', applied, held, newPassword, remember: challenge.pendingRememberLogin }
++            }
++
+             const rememberPassword = challenge.pendingCredential
+             const rememberChoice = challenge.pendingRememberLogin
+             const snapshot = finalizeLoginSuccess(siteId, result.account.userId, challenge.identifier)
+@@ -865,6 +1195,14 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+         if (committed.kind === 'done') {
+           return committed.result
+         }
++        if (committed.kind === 'reset') {
++          const { applied, held, newPassword, remember } = committed
++          await persistResetPassword(applied, held, newPassword, remember)
++          if (applied.kind === 'applied') return accountOk(applied.snapshot)
++          if (applied.kind === 'two-factor') return accountErr('TWO_FACTOR_REQUIRED', applied.customerMessage)
++          if (applied.kind === 'unknown') return accountErr('PASSWORD_CHANGE_UNCONFIRMED', applied.authenticated ? newPasswordUnknownSignedInMessage : newPasswordUnknownMessage)
++          return accountErr('SERVER_ERROR', applied.authenticated ? temporaryPasswordSignedInMessage : temporaryPasswordSignedOutMessage)
++        }
+         if (committed.rememberChoice === true && committed.rememberPassword !== null) {
+           await persistRememberedLogin(siteId, committed.identifier, committed.rememberPassword, true, committed.snapshot.sessionOnly)
+         } else if (committed.rememberChoice === false) {
+@@ -898,23 +1236,18 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+               password: parsed.loginPassword,
+               ...(parsed.turnstileToken !== undefined ? { turnstileToken: parsed.turnstileToken } : {}),
+               siteId,
++              ...(resolved.expectedUserId !== null ? { expectedUserId: resolved.expectedUserId } : {}),
+             })
+             assertNotDisposed()
+           } catch (cause) {
+             assertNotDisposed()
+             if (cause instanceof NewApiTwoFactorRequiredError) {
+-              return handleTwoFactorChallengeError(siteId, resolved.identifier, undefined, parsed.loginPassword, cause, resolved.expectedUserId)
++              return handleTwoFactorChallengeError(siteId, resolved.identifier, undefined, parsed.loginPassword, cause)
+             }
+             syncAndEmit({ detectExpiry: true })
+             return toAccountFailure(cause)
+           }
+ 
+-          if (resolved.expectedUserId !== null && result.account.userId !== resolved.expectedUserId) {
+-            await rollbackMismatchedLogin()
+-            assertNotDisposed()
+-            return accountErr('INVALID_INPUT', '重新登录仅限当前失效或在线账号，切换其他账号请使用切换账号入口。')
+-          }
+-
+           if (!isActiveOwner(siteId, result.account.userId)) {
+             syncAndEmit({ detectExpiry: true })
+             return accountErr('ACCOUNT_SWITCHED')
+@@ -991,6 +1324,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+           try {
+             await realmAccounts.logout()
+             clearPendingTwoFactor()
++            heldReset = null
+             expiredNotice = null
+             lastAuthenticatedOwner = null
+           } catch (cause) {
+@@ -1019,19 +1353,457 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+       return scope.subscribe(listener)
+     },
+ 
+-    sendRegistrationCode: () => unsupported(),
+-    register: () => unsupported(),
+-    sendPasswordResetCode: () => unsupported(),
+-    resetPassword: () => unsupported(),
+-    listSavedAccounts: () => unsupported(),
+-    switchSavedAccount: () => unsupported(),
+-    removeSavedAccount: () => unsupported(),
+-    getProfile: () => unsupported(),
+-    updateDisplayName: () => unsupported(),
+-    changePassword: () => unsupported(),
+-    listLoginDevices: () => unsupported(),
+-    revokeLoginDevice: () => unsupported(),
+-    revokeOtherLoginDevices: () => unsupported(),
++    sendRegistrationCode(input: unknown): Promise<AccountResult<AccountCodeSentResult>> {
++      return runCredentialOperation(async () => {
++        const email = parseAccountEmailCodeInput(input)
++        const siteId = activeSiteId()
++        const publicClient = realmAccounts.getPublicClient?.(siteId)
++        if (!capabilitiesNow(siteId).supportsRegistration || !publicClient?.sendEmailVerification) {
++          return accountErr('REGISTRATION_DISABLED')
++        }
++        try {
++          await publicClient.sendEmailVerification(email)
++        } catch (cause) {
++          assertNotDisposed()
++          switch (resolveAccountRefusal(cause)) {
++            case 'email-taken': return accountErr('ACCOUNT_ALREADY_EXISTS')
++            case 'email-rule': return accountErr('INVALID_INPUT', '该邮箱暂不支持注册，请更换常用邮箱后重试。')
++            case 'too-frequent': return accountErr('BUSY', '获取验证码过于频繁，请稍后重试。', { retryable: true, actionHint: 'retry' })
++            case 'registration-closed': return accountErr('REGISTRATION_DISABLED')
++            default: return toAccountFailure(cause)
++          }
++        }
++        assertNotDisposed()
++        // 新版账号服务对注册过的邮箱也回「受理」却不发信，所以这里只说请求已受理，不替它断言信已经发出。
++        return accountOk({
++          sent: true,
++          cooldownSeconds: codeCooldownSeconds,
++          customerMessage: '验证码请求已受理。如未收到邮件，该邮箱可能已注册过账号，请直接用密码登录。',
++        })
++      })
++    },
++
++    register(input: unknown): Promise<AccountResult<AccountRegisterResult>> {
++      return runCredentialOperation(async () => {
++        const parsed = parseAccountRegisterInput(input)
++        const siteId = activeSiteId()
++        const startRevision = scope.revision()
++        const publicClient = realmAccounts.getPublicClient?.(siteId)
++        const capabilities = capabilitiesNow(siteId)
++        if (toUiSiteId(siteId) !== 'xm' || !publicClient?.capabilities.supportsRegistration || !publicClient.register) {
++          return accountErr('REGISTRATION_DISABLED')
++        }
++        assertPasswordLength(parsed.password, capabilities)
++        // 开没开放注册、要不要验证码以账号服务此刻说的为准，不用界面打开时读到的那份。
++        const status = await publicClient.getStatus()
++        assertNotDisposed()
++        if (!status.registerEnabled || !status.passwordRegisterEnabled) return accountErr('REGISTRATION_DISABLED')
++        if (status.turnstileCheckEnabled) return accountErr('REGISTRATION_DISABLED', '当前需要完成安全验证，请前往官网注册。')
++        if (status.emailVerificationEnabled && !parsed.verificationCode) return accountErr('EMAIL_CODE_REQUIRED')
++
++        let created = false
++        let unanswered: unknown = null
++        for (const username of buildUsernameCandidates(parsed.username, parsed.email, usernameAttempts)) {
++          try {
++            await publicClient.register({
++              username,
++              email: parsed.email,
++              password: parsed.password,
++              verificationCode: parsed.verificationCode,
++              ...(parsed.inviteCode !== undefined ? { affCode: parsed.inviteCode } : {}),
++            })
++            created = true
++            break
++          } catch (cause) {
++            assertNotDisposed()
++            const refusal = resolveAccountRefusal(cause)
++            if (refusal === 'username-taken') continue
++            if (refusal === 'email-taken') return accountErr('ACCOUNT_ALREADY_EXISTS')
++            if (refusal === 'email-rule') return accountErr('INVALID_INPUT', '该邮箱暂不支持注册，请更换常用邮箱后重试。')
++            if (refusal === 'code') return accountErr('EMAIL_CODE_INVALID')
++            if (refusal === 'registration-closed') return accountErr('REGISTRATION_DISABLED')
++            if (refusal === 'too-frequent') return accountErr('BUSY', '注册过于频繁，请稍后重试。', { retryable: true, actionHint: 'retry' })
++            if (!requestMayHaveLanded(cause)) return toAccountFailure(cause)
++            unanswered = cause
++            break
++          }
++        }
++        assertNotDisposed()
++        // 账号服务不区分是用户名还是邮箱撞了：换了几个随机用户名还说有，那就是这个邮箱已经有账号。
++        if (!created && unanswered === null) return accountErr('ACCOUNT_ALREADY_EXISTS')
++        const loginFailed = (failureCode: AccountErrorCode): AccountResult<AccountRegisterResult> => accountOk({
++          status: 'registered-login-failed',
++          identifier: parsed.email,
++          failureCode,
++          customerMessage: '账号已创建，请输入密码登录。',
++        })
++        if (scope.revision() !== startRevision || activeSiteId() !== siteId) {
++          return created ? loginFailed('ACCOUNT_SWITCHED') : accountErr('ACCOUNT_SWITCHED')
++        }
++
++        clearPendingTwoFactor()
++        const result = await withAuthTransitionGuard(async (): Promise<AccountResult<AccountRegisterResult>> => {
++          const attempt = await attemptPasswordLogin(siteId, parsed.email, parsed.password)
++          if (attempt.kind === 'signed-in') {
++            return accountOk({
++              status: 'signed-in',
++              session: finalizeLoginSuccess(siteId, attempt.userId, parsed.email),
++              customerMessage: '注册成功，已登录。',
++            })
++          }
++          syncAndEmit({ detectExpiry: true })
++          // 注册那一下没等到回话：登不上就不能说账号已经建好，照原来的失败说。
++          if (!created) return toAccountFailure(unanswered)
++          if (attempt.kind === 'rejected') return loginFailed('INVALID_CREDENTIALS')
++          return loginFailed(attempt.kind === 'two-factor' ? 'TWO_FACTOR_REQUIRED' : failureCodeOf(attempt.cause))
++        })
++        await emitSavedAccounts()
++        return result
++      })
++    },
++
++    sendPasswordResetCode(input: unknown): Promise<AccountResult<AccountCodeSentResult>> {
++      return runCredentialOperation(async () => {
++        const email = parseAccountEmailCodeInput(input)
++        const siteId = activeSiteId()
++        const publicClient = realmAccounts.getPublicClient?.(siteId)
++        if (!capabilitiesNow(siteId).supportsPasswordReset || !publicClient?.sendPasswordResetEmail) {
++          return accountErr('PASSWORD_RESET_UNSUPPORTED')
++        }
++        try {
++          await publicClient.sendPasswordResetEmail(email)
++        } catch (cause) {
++          if (resolveAccountRefusal(cause) === 'too-frequent') {
++            return accountErr('BUSY', '发送过于频繁，请稍后重试。', { retryable: true, actionHint: 'retry' })
++          }
++          return toAccountFailure(cause)
++        }
++        assertNotDisposed()
++        return accountOk({
++          sent: true,
++          cooldownSeconds: codeCooldownSeconds,
++          customerMessage: '如果该邮箱已注册，将收到一封重置邮件。请复制邮件中的链接。',
++        })
++      })
++    },
++
++    resetPassword(input: unknown): Promise<AccountResult<AccountResetPasswordResult>> {
++      return runCredentialOperation(async () => {
++        const parsed = parseAccountResetPasswordInput(input)
++        const siteId = activeSiteId()
++        const startRevision = scope.revision()
++        const publicClient = realmAccounts.getPublicClient?.(siteId)
++        const capabilities = capabilitiesNow(siteId)
++        if (!capabilities.supportsPasswordReset || !publicClient?.resetPassword) return accountErr('PASSWORD_RESET_UNSUPPORTED')
++        assertPasswordLength(parsed.newPassword, capabilities)
++        const token = resolveResetToken(parsed.resetInput, accountRealms[realmForExplicitSite(siteId)].origin, parsed.email)
++        const current = readSessionFlags(realmAccounts.client.getSessionState())
++        const knownEmail = current.authenticated && current.account
++          ? profileByOwner.get(ownerHintKey(siteId, current.account.userId))?.email?.toLowerCase()
++          : undefined
++        // 登录以后忘了原密码走的也是这里：填了别人的邮箱会把当前账号换掉，先拦下来。
++        if (knownEmail?.includes('@') && !knownEmail.includes('*') && knownEmail !== parsed.email) {
++          return accountErr('INVALID_INPUT', '请使用当前账号的邮箱找回密码。')
++        }
++
++        // 重置链接只能用一次。上一回已经换出临时密码、后面几步没走完的，再次提交时接着用那一串，不再去换。
++        let held = heldReset && heldReset.siteId === siteId && heldReset.email === parsed.email && heldReset.token === token
++          ? heldReset
++          : null
++        if (!held) {
++          try {
++            const { newPassword } = await publicClient.resetPassword({ email: parsed.email, token })
++            assertNotDisposed()
++            held = { siteId, email: parsed.email, token, password: newPassword, userId: null }
++            heldReset = held
++          } catch (cause) {
++            assertNotDisposed()
++            if (resolveAccountRefusal(cause) === 'reset-link') {
++              return accountErr('EMAIL_CODE_INVALID', '重置链接无效或已过期，请重新获取重置邮件。')
++            }
++            if (!requestMayHaveLanded(cause)) return toAccountFailure(cause)
++            // 没等到回话：原密码可能已经被换掉，那串临时密码也没拿到，再点一次这个链接没有用。
++            await forgetRememberedForEmail(siteId, parsed.email)
++            return accountErr('NETWORK_ERROR', '未收到账号服务的答复，原密码可能已失效。请重新获取重置邮件。')
++          }
++          await forgetRememberedForEmail(siteId, parsed.email)
++          assertNotDisposed()
++        }
++        const credential = held
++        if (scope.revision() !== startRevision || activeSiteId() !== siteId) return accountErr('ACCOUNT_SWITCHED')
++
++        clearPendingTwoFactor()
++        const applied = await withAuthTransitionGuard(async (): Promise<AppliedResetPassword> => {
++          let attempt = await attemptPasswordLogin(siteId, parsed.email, credential.password)
++          // 断了一下就再登一次：临时密码只有这一份，别因为一次网络抖动就叫客户重新收邮件。
++          if (attempt.kind === 'failed' && failureCodeOf(attempt.cause) === 'NETWORK_ERROR') {
++            attempt = await attemptPasswordLogin(siteId, parsed.email, credential.password)
++          }
++          if (attempt.kind === 'signed-in') return applyResetPassword(credential, parsed.newPassword, attempt.userId, parsed.rememberLogin)
++          if (attempt.kind === 'two-factor') {
++            const challenge = handleTwoFactorChallengeError(siteId, parsed.email, parsed.rememberLogin, credential.password, attempt.cause, {
++              held: credential,
++              newPassword: parsed.newPassword,
++            })
++            if (challenge.ok) return { kind: 'two-factor', expiresAt: challenge.data.expiresAt, customerMessage: challenge.data.customerMessage }
++          }
++          return settleReset('temporary', credential)
++        })
++        await persistResetPassword(applied, credential, parsed.newPassword, parsed.rememberLogin)
++        if (applied.kind !== 'two-factor') await emitSavedAccounts()
++        return toResetResult(applied)
++      })
++    },
++
++    async listSavedAccounts(): Promise<AccountResult<readonly AccountSavedEntry[]>> {
++      try {
++        assertNotDisposed()
++        const startRevision = scope.revision()
++        const entries = await readSavedEntries()
++        assertNotDisposed()
++        return scope.revision() === startRevision ? accountOk(entries) : accountErr('ACCOUNT_SWITCHED')
++      } catch (cause) {
++        return toAccountFailure(cause, { readOnly: true })
++      }
++    },
++
++    async switchSavedAccount(input: unknown): Promise<AccountResult<AccountSessionSnapshot>> {
++      try {
++        assertNotDisposed()
++        const id = parseSavedAccountIdInput(input)
++        realmAccounts.assertReady()
++        if (!realmAccounts.switchSavedAccount) return accountErr('UNSUPPORTED')
++        const startRevision = scope.revision()
++        const target = (await readSavedEntries()).find(entry => entry.savedAccountId === id)
++        assertNotDisposed()
++        if (scope.revision() !== startRevision) return accountErr('ACCOUNT_SWITCHED')
++        if (!target) return accountErr('SAVED_ACCOUNT_NOT_FOUND')
++        if (target.isCurrent) return accountOk(readSessionSnapshot())
++        const switchAccount = realmAccounts.switchSavedAccount.bind(realmAccounts)
++        const siteId = activeSiteId()
++
++        const result = await withAuthTransitionGuard(async (): Promise<AccountResult<AccountSessionSnapshot>> => {
++          try {
++            await switchAccount(id)
++            assertNotDisposed()
++          } catch (cause) {
++            assertNotDisposed()
++            const expired = cause instanceof RealmAccountError && cause.code === 'SAVED_EXPIRED'
++            if (expired) expiredSavedIds.add(id)
++            syncAndEmit({ detectExpiry: true })
++            if (cause instanceof RealmAccountError && cause.code === 'SIGNED_OUT') return accountErr('SAVED_ACCOUNT_NOT_FOUND')
++            return toAccountFailure(cause)
++          }
++          if (!isActiveOwner(siteId, target.userId)) {
++            syncAndEmit({ detectExpiry: true })
++            return accountErr('ACCOUNT_SWITCHED')
++          }
++          clearPendingTwoFactor()
++          heldReset = null
++          expiredNotice = null
++          expiredSavedIds.delete(id)
++          return accountOk(syncAndEmit())
++        })
++        await emitSavedAccounts()
++        return result
++      } catch (cause) {
++        return toAccountFailure(cause)
++      }
++    },
++
++    async removeSavedAccount(input: unknown): Promise<AccountResult<{ readonly removed: true }>> {
++      try {
++        assertNotDisposed()
++        const id = parseSavedAccountIdInput(input)
++        realmAccounts.assertReady()
++        if (!realmAccounts.removeSavedAccount) return accountErr('UNSUPPORTED')
++        const target = (await readSavedEntries()).find(entry => entry.savedAccountId === id)
++        assertNotDisposed()
++        if (!target) return accountErr('SAVED_ACCOUNT_NOT_FOUND')
++        if (target.isCurrent) return accountErr('ACTIVE_ACCOUNT_CANNOT_REMOVE')
++        try {
++          await realmAccounts.removeSavedAccount(id)
++        } catch (cause) {
++          if (cause instanceof RealmAccountError && cause.code === 'SIGNED_OUT') return accountErr('SAVED_ACCOUNT_NOT_FOUND')
++          throw cause
++        }
++        assertNotDisposed()
++        expiredSavedIds.delete(id)
++        await emitSavedAccounts()
++        return accountOk({ removed: true })
++      } catch (cause) {
++        return toAccountFailure(cause)
++      }
++    },
++
++    async getProfile(): Promise<AccountResult<AccountProfileSnapshot>> {
++      try {
++        const profile = await runForActiveOwner(readProfile)
++        if (authOperationDepth === 0) syncAndEmit()
++        return accountOk(profile)
++      } catch (cause) {
++        return toAccountFailure(cause, { readOnly: true })
++      }
++    },
++
++    async updateDisplayName(input: unknown): Promise<AccountResult<AccountProfileSnapshot>> {
++      try {
++        assertNotDisposed()
++        const displayName = parseAccountDisplayNameInput(input)
++        const profile = await runForActiveOwner(async owner => {
++          if (!capabilitiesNow(owner.siteId).supportsDisplayNameUpdate || !realmAccounts.client.updateDisplayName) {
++            return rejectAccount('UNSUPPORTED')
++          }
++          await realmAccounts.client.updateDisplayName({ displayName })
++          const ownerKey = ownerHintKey(owner.siteId, owner.userId)
++          const known: CachedProfile = { displayName, email: profileByOwner.get(ownerKey)?.email ?? null }
++          profileByOwner.set(ownerKey, known)
++          // 改成了才走到这里：重读一遍资料读不到，也照改好的名字交回去，不说成没改成。
++          return readProfile(owner).catch(() => toProfileSnapshot(owner, owner.username, owner.group, known))
++        })
++        if (authOperationDepth === 0) syncAndEmit()
++        scope.emit({ type: 'profile-changed', sessionRevision: scope.revision(), profile })
++        await emitSavedAccounts()
++        return accountOk(profile)
++      } catch (cause) {
++        return toAccountFailure(cause)
++      }
++    },
++
++    changePassword(input: unknown): Promise<AccountResult<AccountChangePasswordResult>> {
++      return runCredentialOperation(async () => {
++        const parsed = parseAccountChangePasswordInput(input)
++        const owner = requireActiveOwner()
++        const capabilities = capabilitiesNow(owner.siteId)
++        const change = realmAccounts.client.changePassword
++        if (!capabilities.supportsChangePassword || !change) return accountErr('UNSUPPORTED')
++        const held = heldReset && heldReset.siteId === owner.siteId && heldReset.userId === owner.userId ? heldReset : null
++        const originalPassword = parsed.useResetTemporaryCredential ? held?.password : parsed.currentPassword
++        if (originalPassword === undefined) return accountErr('INVALID_INPUT', '请输入当前密码，或重新获取重置邮件。')
++        assertPasswordLength(parsed.newPassword, capabilities)
++        if (originalPassword === parsed.newPassword) return accountErr('INVALID_INPUT', '新密码不能与当前密码相同。')
++
++        return withAuthTransitionGuard(async (): Promise<AccountResult<AccountChangePasswordResult>> => {
++          let outcome: NewApiPasswordChangeOutcome | undefined
++          let failure: unknown = null
++          try {
++            await change.call(realmAccounts.client, { originalPassword, newPassword: parsed.newPassword }, next => { outcome = next })
++            outcome = 'changed'
++          } catch (cause) {
++            failure = cause
++          }
++          // 只有星芒账号那边会报改到了哪一步；历史账号没报时，按请求可能送到了没有来判断。
++          const unconfirmed = outcome === 'unconfirmed'
++            || (outcome === undefined && toUiSiteId(owner.siteId) === 'api' && requestMayHaveLanded(failure))
++          if (outcome === 'changed') {
++            if (heldReset === held) heldReset = null
++            await replaceRememberedPassword(owner, parsed.newPassword)
++          } else if (unconfirmed) {
++            await replaceRememberedPassword(owner, null)
++          }
++          assertNotDisposed()
++          if (outcome === 'changed') {
++            const snapshot = syncAndEmit({ detectExpiry: true, reason: 'passwordChanged' })
++            const requiresRelogin = !snapshot.authenticated
++            return accountOk({
++              changed: true,
++              requiresRelogin,
++              sessionRevision: snapshot.sessionRevision,
++              customerMessage: requiresRelogin ? '密码已修改，请使用新密码重新登录。' : '密码已修改。',
++            })
++          }
++          const refusal = resolveAccountRefusal(failure)
++          if (!unconfirmed && refusal === 'original-password' && parsed.useResetTemporaryCredential) heldReset = null
++          syncAndEmit({ detectExpiry: true })
++          if (unconfirmed) return accountErr('PASSWORD_CHANGE_UNCONFIRMED', passwordChangeUnknownMessage)
++          switch (refusal) {
++            case 'original-password':
++              return accountErr('INVALID_CREDENTIALS', parsed.useResetTemporaryCredential
++                ? '临时密码已不能使用，新密码可能已经生效。请用新密码重新登录，或重新获取重置邮件。'
++                : '当前密码不正确。')
++            case 'no-password': return accountErr('INVALID_INPUT', '该账号尚未设置密码，请通过「忘记当前密码」设置。')
++            case 'needs-other-proof': return accountErr('UNSUPPORTED', '该账号需要完成安全验证，请前往官网修改密码。')
++            case 'too-frequent': return accountErr('BUSY', '操作过于频繁，请稍后重试。', { retryable: true, actionHint: 'retry' })
++          }
++          // 历史账号的服务端明确拒绝时只给一个状态码，分不出是哪一项；最常见的是当前密码填错。
++          if (failure instanceof RealmAccountError && failure.code === 'NETWORK' && failure.cause === undefined) {
++            return accountErr('SERVER_ERROR', '未能修改密码，请核对当前密码后重试。')
++          }
++          return toAccountFailure(failure)
++        })
++      })
++    },
++
++    async listLoginDevices(): Promise<AccountResult<readonly AccountLoginDevice[]>> {
++      try {
++        const devices = await runForActiveOwner(async owner => {
++          if (!capabilitiesNow(owner.siteId).supportsLoginDevices || !realmAccounts.client.listLoginSessions) return rejectAccount('UNSUPPORTED')
++          return realmAccounts.client.listLoginSessions()
++        })
++        return accountOk(devices.map(device => ({
++          deviceSessionId: device.sid,
++          current: device.current,
++          loginMethod: device.loginMethod,
++          ip: device.ip,
++          userAgent: device.userAgent,
++          createdAt: device.createdAt,
++          lastActiveAt: device.lastActiveAt,
++          expiresAt: device.expiresAt,
++        })))
++      } catch (cause) {
++        return toAccountFailure(cause, { readOnly: true })
++      }
++    },
++
++    async revokeLoginDevice(input: unknown): Promise<AccountResult<AccountRevokeLoginDeviceResult>> {
++      try {
++        assertNotDisposed()
++        const requested = parseLoginDeviceIdInput(input)
++        const owner = requireActiveOwner()
++        const revoke = realmAccounts.client.revokeLoginSession
++        if (!capabilitiesNow(owner.siteId).supportsLoginDevices || !revoke) return accountErr('UNSUPPORTED')
++        let sid: string
++        try {
++          sid = validateLoginSessionId(requested)
++        } catch {
++          return accountErr('LOGIN_DEVICE_NOT_FOUND')
++        }
++        return await withAuthTransitionGuard(async () => {
++          let result
++          try {
++            result = await revoke.call(realmAccounts.client, sid)
++          } catch (cause) {
++            assertNotDisposed()
++            syncAndEmit({ detectExpiry: true })
++            if (cause instanceof Error && /not found|不存在/i.test(cause.message)) return accountErr('LOGIN_DEVICE_NOT_FOUND')
++            return toAccountFailure(cause)
++          }
++          assertNotDisposed()
++          if (result.current && !isActiveOwner(owner.siteId, owner.userId)) {
++            // 退出的就是本机，等于客户自己点了退出登录，不该再弹一句「登录已失效」。
++            heldReset = null
++            expiredNotice = null
++            lastAuthenticatedOwner = null
++          }
++          const snapshot = syncAndEmit({ detectExpiry: true })
++          return accountOk({ revokedDeviceSessionId: result.revokedSid, current: result.current, sessionRevision: snapshot.sessionRevision })
++        })
++      } catch (cause) {
++        return toAccountFailure(cause)
++      }
++    },
++
++    async revokeOtherLoginDevices(): Promise<AccountResult<AccountRevokeOtherLoginDevicesResult>> {
++      try {
++        const { revokedCount } = await runForActiveOwner(async owner => {
++          if (!capabilitiesNow(owner.siteId).supportsLoginDevices || !realmAccounts.client.revokeOtherLoginSessions) return rejectAccount('UNSUPPORTED')
++          return realmAccounts.client.revokeOtherLoginSessions()
++        })
++        return accountOk({ revokedCount })
++      } catch (cause) {
++        return toAccountFailure(cause)
++      }
++    },
+   }
+ 
+   function onSessionChanged(reason?: AccountSessionExpiredReason): void {
+@@ -1041,6 +1813,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+ 
+   function dispose(): void {
+     clearPendingTwoFactor()
++    heldReset = null
++    profileByOwner.clear()
+     expiredNotice = null
+     lastAuthenticatedOwner = null
+     scope.dispose()
+@@ -1048,6 +1822,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
+ 
+   return {
+     service,
++    copyResetTemporaryPassword,
+     onSessionChanged,
+     dispose,
+   }
+diff --git a/electron/realm-account-service.ts b/electron/realm-account-service.ts
+index 869e9aa99..02832bd33 100644
+--- a/electron/realm-account-service.ts
++++ b/electron/realm-account-service.ts
+@@ -74,7 +74,11 @@ export interface RealmAccountService {
+   getSiteId(): RealmAccountSiteId
+   assertReady(): void
+   getPublicClient(siteId: RealmAccountSiteId): RelayBackendClient
+-  login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId }): Promise<RealmAccountLoginResult>
++  /**
++   * expectedUserId：「重新登录」要登回的是哪个账号。登上的不是它就在采用之前拒绝（OTHER_ACCOUNT），
++   * 原来的登录和本机账号库都不动；两步验证那一步同样按它核对。缺省 = 登上谁算谁（旧行为）。
++   */
++  login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId; expectedUserId?: number }): Promise<RealmAccountLoginResult>
+   /**
+    * 登录抛出 NewApiTwoFactorRequiredError 后的第二步。flow token 只存在这里的内存里，
+    * 渲染层只交验证码；没有待验证的登录或已过期都抛 NewApiTwoFactorExpiredError。
+@@ -135,7 +139,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions):
+   let stalled: { siteId: RealmAccountSiteId; userId: number } | null = null
+   // At most one password-verified login waits for its second factor. A new
+   // login attempt, a sign-out or the flow's own expiry drops it.
+-  let twoFactor: { siteId: RealmAccountSiteId; identifier: string; flowToken: string; expiresAt: number } | null = null
++  let twoFactor: { siteId: RealmAccountSiteId; identifier: string; flowToken: string; expiresAt: number; expectedUserId: number | undefined } | null = null
+   const prepareTimeoutMs = options.prepareTimeoutMs ?? 30000
+   if (!Number.isSafeInteger(prepareTimeoutMs) || prepareTimeoutMs < 1 || prepareTimeoutMs > 120000) throw new RealmAccountError('INVALID')
+   const startupRetryDelayMs = options.startupRetryDelayMs ?? 3000
+@@ -349,9 +353,14 @@ export function createRealmAccountService(options: RealmAccountServiceOptions):
+     dispose(previous)
+     requestChanged()
+   }
+-  async function login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId }): Promise<RealmAccountLoginResult> {
++  // 在 promote 之前核对，而不是登上以后再退出：退出要写本机账号库，写不成时不该登上的账号会留在那里。
++  function assertExpectedOwner(result: NewApiLoginResult, expectedUserId: number | undefined): void {
++    if (expectedUserId !== undefined && result.account.userId !== expectedUserId) throw new RealmAccountError('OTHER_ACCOUNT')
++  }
++  async function login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId; expectedUserId?: number }): Promise<RealmAccountLoginResult> {
+     const selected = input?.siteId === undefined ? undefined : site(input.siteId)
+     if (selected !== undefined) assertAccepted(selected)
++    const expectedUserId = input?.expectedUserId
+     const captured = captureRealmLogin({ identifier: input?.username, password: input?.password, turnstileToken: input?.turnstileToken })
+     return transition(async () => {
+       // Exactly one account backend ever receives the plaintext password. The
+@@ -371,10 +380,11 @@ export function createRealmAccountService(options: RealmAccountServiceOptions):
+             ...(captured.turnstileToken === undefined ? {} : { turnstileToken: captured.turnstileToken }) }))
+         } catch (error) {
+           if (error instanceof NewApiTwoFactorRequiredError) {
+-            twoFactor = { siteId, identifier: captured.identifier, flowToken: error.flowToken, expiresAt: error.expiresAt }
++            twoFactor = { siteId, identifier: captured.identifier, flowToken: error.flowToken, expiresAt: error.expiresAt, expectedUserId }
+           }
+           throw error
+         }
++        assertExpectedOwner(result, expectedUserId)
+         await promote(candidate, undefined, captured.identifier, true)
+         // 登录日志要记这一次走的哪条线路（request-diagnostics.ts），换成新对象时跟着带过去。
+         return carryRequestDiagnostics(result, { ...result, ...metadata() })
+@@ -406,6 +416,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions):
+         }
+         // 服务端这时已经作废了 flow token；后面存本机失败也只能从输密码重来。
+         twoFactor = null
++        assertExpectedOwner(result, pending.expectedUserId)
+         await promote(candidate, undefined, pending.identifier, true)
+         return carryRequestDiagnostics(result, { ...result, ...metadata() })
+       } finally {
+diff --git a/electron/realm-account.ts b/electron/realm-account.ts
+index afe602633..2d50c61cf 100644
+--- a/electron/realm-account.ts
++++ b/electron/realm-account.ts
+@@ -46,7 +46,7 @@ export interface RealmSessionBackend {
+ 
+ export type RealmErrorCode = 'INVALID' | 'UNSUPPORTED' | 'DISABLED' | 'BUSY' | 'STALE' | 'SIGNED_OUT'
+   | 'STORAGE' | 'SAVED_EXPIRED' | 'ACCOUNT_LIMIT' | 'NETWORK' | 'UNAVAILABLE' | 'TIMEOUT' | 'ABORTED' | 'UNAUTHORIZED' | 'LOGIN_REJECTED' | 'TWO_FACTOR_REQUIRED' | 'PROTOCOL'
+-  | 'OTHER_PACKAGE'
++  | 'OTHER_PACKAGE' | 'OTHER_ACCOUNT'
+ 
+ const messages: Record<RealmErrorCode, string> = {
+   INVALID: '账号参数无效', UNSUPPORTED: '当前账号暂不支持此功能', DISABLED: '当前账号服务尚未启用',
+@@ -67,6 +67,8 @@ const messages: Record<RealmErrorCode, string> = {
+   // 两套包各认一种账号（package-site.ts）。界面上本来就不给登另一种账号的入口，走到这里说明入参被改过或界面没跟上，
+   // 照样说清楚该怎么办，不说成「账号或密码错误」。
+   OTHER_PACKAGE: '本软件不支持该账号。',
++  // 「重新登录」只该把原来那个账号登回来，登上的却是另一个：不采用，原来的登录不动。
++  OTHER_ACCOUNT: '登录的不是原来的账号，当前登录未变化。',
+ }
+ 
+ /**
+-- 
+2.43.0
+
+
+From e60f75085b38c03098e425f7983a4a36e7413028 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:12:36 +0000
+Subject: [PATCH 2/2] =?UTF-8?q?[Nova]=20M1-03b=20=E5=A4=B4=E5=83=8F?=
+ =?UTF-8?q?=E5=AD=98=E5=9C=A8=E6=9C=AC=E6=9C=BA=EF=BC=8C=E5=B8=A6=E4=B8=8A?=
+ =?UTF-8?q?=E6=97=A7=E7=95=8C=E9=9D=A2=E7=9A=84=E5=A4=B4=E5=83=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+做到哪：头像的主进程部分和接口写好，注册、找回密码、改密码、改名、登录设备、切换账号在上一个提交里；都没接进界面。
+下一步：#2693 合并后把这两个提交放到最新 v1-orca 上开 PR；再照“怎么接一个新领域”把账号、头像接进设置和账号画面。
+检查：electron/adapters 用例、主进程两段类型检查、写法门禁全过；完整 npm test 没跑。
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01J2cWGuWS86qLKmqYqA872i
+---
+ changes/unreleased/m1-03b-account-flows.md |   1 +
+ docs/1.0/13-account-adapter.md             |  12 +-
+ electron/adapters/account-avatar.test.ts   | 215 +++++++++++++++++
+ electron/adapters/account-avatar.ts        | 258 +++++++++++++++++++++
+ xingmang/core/avatar-contract.ts           |  40 ++++
+ 5 files changed, 525 insertions(+), 1 deletion(-)
+ create mode 100644 electron/adapters/account-avatar.test.ts
+ create mode 100644 electron/adapters/account-avatar.ts
+ create mode 100644 xingmang/core/avatar-contract.ts
+
+diff --git a/changes/unreleased/m1-03b-account-flows.md b/changes/unreleased/m1-03b-account-flows.md
+index 3f3d7781b..5418ecc25 100644
+--- a/changes/unreleased/m1-03b-account-flows.md
++++ b/changes/unreleased/m1-03b-account-flows.md
+@@ -1,3 +1,4 @@
+ ## 开发
+ 
+ - 1.0 账号的主进程部分写齐：登录、两步验证、重新登录、记住密码、退出，以及注册、找回密码、改密码、改名、登录设备、切换账号。说明见 `docs/1.0/13-account-adapter.md`。还没接进新界面，现有客户用到的登录和找回密码不变。
++- 1.0 的头像由主进程存在本机，按站点和账号分开，照片重新压过再存；带上旧界面设过的头像（`electron/adapters/account-avatar.ts`）。还没接进新界面。
+diff --git a/docs/1.0/13-account-adapter.md b/docs/1.0/13-account-adapter.md
+index 16b6692c7..772a7743e 100644
+--- a/docs/1.0/13-account-adapter.md
++++ b/docs/1.0/13-account-adapter.md
+@@ -10,7 +10,7 @@
+ | `sendRegistrationCode`、`register`、`sendPasswordResetCode`、`resetPassword` | 第二份。只有星芒账号有；历史账号返回 `REGISTRATION_DISABLED`、`PASSWORD_RESET_UNSUPPORTED`，由界面引导去官网。 |
+ | `changePassword`、`getProfile`、`updateDisplayName`、`listLoginDevices`、`revokeLoginDevice`、`revokeOtherLoginDevices`、`listSavedAccounts`、`switchSavedAccount`、`removeSavedAccount` | 第三份。历史账号没有登录设备列表。 |
+ 
+-验证码登录（`supportsVerificationCodeLogin`）始终关着，打开前要先问 Alex。头像不在账号契约里，另外做。
++验证码登录（`supportsVerificationCodeLogin`）始终关着，打开前要先问 Alex。头像不在账号契约里，见下面“头像”一节。
+ 
+ ## 几条界面会用到的规矩
+ 
+@@ -27,6 +27,16 @@
+ - **历史账号改密码**：改完本机也会退出，按 `requiresRelogin` 处理；它的服务端拒绝时不说原因，只能请客户核对当前密码。
+ - **已保存账号的 `updatedAt`** 是空串：本机账号库没有存这个时间，界面不要显示。`sessionExpired` 只在这次运行里切换失败过才知道。
+ 
++## 头像
++
++接口是 [UiAvatarAdapter](../../xingmang/core/avatar-contract.ts)，实现在 [account-avatar.ts](../../electron/adapters/account-avatar.ts)。
++
++- 只存在本机的 `avatars/` 文件夹，每个账号一个文件，文件名是站点和账号的散列；不上传，退出和移除账号时不删。
++- 界面用画布把照片裁成 256 × 256 的 PNG 再交过来（这样 WebP 和手机照片的方向都不用主进程管），主进程先看文件头里的尺寸，再解开重新压一遍，存的是重新压过的那份，拍照地点之类的信息不会留下。
++- 预设的六只鸟只记编号。改回名字首字也记一条，旧头像不会再盖回来。
++- 旧界面的头像在它自己的 `localStorage` 里，键以 `xingmang-v2-avatar:` 开头。第一次打开 1.0 时把这些键和值原样交给 `importLegacyAvatars`，一次最多 64 条；坏的、别的站点的、1.0 里已经设过的都跳过，重复交没有副作用。
++- 宿主创建时注入：`directory`（管理目录下的 `avatars`）、`allowedOrigins`（这个安装包认的站点）、`currentOwner`、`listSavedOwners`、`recompress: createAvatarRecompressor(nativeImage)`。
++
+ ## 宿主负责的调用
+ 
+ 1. 从 [createAccountAdapter](../../electron/adapters/account.ts) 创建一个实例，注入 `realmAccounts`、`credentialsStore`、`supportsRememberLogin`、`startupRestoring` 与可选 `onCredentialCommitted`。
+diff --git a/electron/adapters/account-avatar.test.ts b/electron/adapters/account-avatar.test.ts
+new file mode 100644
+index 000000000..3a9b60127
+--- /dev/null
++++ b/electron/adapters/account-avatar.test.ts
+@@ -0,0 +1,215 @@
++import fs from 'node:fs/promises'
++import os from 'node:os'
++import path from 'node:path'
++import { deflateSync } from 'node:zlib'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { avatarStorageKey } from '../../src/renderer-v2/local-avatar'
++import type { UiAvatarAdapter } from '../../xingmang/core/avatar-contract'
++import { savedAccountId } from '../saved-accounts'
++import { avatarImageSize, createAvatarAdapter, createAvatarRecompressor, parseLegacyAvatar, readAvatarPng, type AvatarAdapter, type AvatarOwner, type AvatarView } from './account-avatar'
++
++const origin = 'https://xm.solov.cc'
++const lin: AvatarOwner = { origin, userId: 7 }
++const chen: AvatarOwner = { origin, userId: 8 }
++
++function chunk(type: string, data: Buffer): Buffer {
++  const length = Buffer.alloc(4)
++  length.writeUInt32BE(data.length)
++  return Buffer.concat([length, Buffer.from(type), data, Buffer.alloc(4)])
++}
++
++function png(fill: number, width = avatarImageSize, height = avatarImageSize, extra = ''): Buffer {
++  const header = Buffer.alloc(13)
++  header.writeUInt32BE(width, 0)
++  header.writeUInt32BE(height, 4)
++  header.set([8, 0, 0, 0, 0], 8)
++  return Buffer.concat([
++    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
++    chunk('IHDR', header),
++    ...(extra ? [chunk('tEXt', Buffer.from(extra))] : []),
++    chunk('IDAT', deflateSync(Buffer.alloc(64, fill))),
++    chunk('IEND', Buffer.alloc(0)),
++  ])
++}
++
++const url = (bytes: Buffer) => `data:image/png;base64,${bytes.toString('base64')}`
++const picture = (bytes: Buffer): AvatarView => ({ kind: 'image', imageUrl: url(bytes) })
++const rebuilt = picture(png(99))
++const legacyEntry = (owner: AvatarOwner, bytes: Buffer) => ({
++  key: avatarStorageKey(owner),
++  value: JSON.stringify({ version: 1, dataUrl: url(bytes), updatedAt: '2026-10-01T00:00:00.000Z' }),
++})
++
++describe('account avatar', () => {
++  let root: string
++  let directory: string
++  let owner: AvatarOwner | null
++  const recompress = vi.fn((_png: Buffer): Buffer | null => png(99))
++
++  beforeEach(async () => {
++    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-avatar-')))
++    directory = path.join(root, 'avatars')
++    owner = lin
++    recompress.mockReset().mockImplementation(() => png(99))
++  })
++  afterEach(() => fs.rm(root, { recursive: true, force: true }))
++
++  function create(): AvatarAdapter {
++    return createAvatarAdapter({ directory, allowedOrigins: [origin], currentOwner: () => owner, listSavedOwners: async () => [lin, chen], recompress })
++  }
++
++  function fileOf(who: AvatarOwner): string {
++    return path.join(directory, `${savedAccountId(who.origin, who.userId)}.json`)
++  }
++
++  it('matches the renderer contract', () => {
++    const contract: UiAvatarAdapter = create()
++    const local: AvatarAdapter = contract
++    expect(Object.keys(local).sort()).toEqual(['getAvatar', 'importLegacyAvatars', 'listSavedAvatars', 'setAvatar'])
++  })
++
++  it('starts with the initial and keeps every kind of choice across restarts', async () => {
++    await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: { kind: 'initial' } })
++    for (const choice of [{ kind: 'preset', id: 'owl' }, { kind: 'initial' }] satisfies AvatarView[]) {
++      await expect(create().setAvatar(choice)).resolves.toEqual({ ok: true, data: choice })
++      await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: choice })
++    }
++  })
++
++  it('stores the re-encoded picture, never the bytes it was given', async () => {
++    await expect(create().setAvatar(picture(png(1, 256, 256, 'GPS 31.2,121.4')))).resolves.toEqual({ ok: true, data: rebuilt })
++    await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: rebuilt })
++    expect(recompress).toHaveBeenCalledOnce()
++  })
++
++  it('keeps accounts apart and lists the saved ones', async () => {
++    await create().setAvatar({ kind: 'preset', id: 'owl' })
++    owner = chen
++    await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: { kind: 'initial' } })
++    await expect(create().listSavedAvatars()).resolves.toEqual({
++      ok: true,
++      data: [
++        { savedAccountId: savedAccountId(origin, 7), avatar: { kind: 'preset', id: 'owl' } },
++        { savedAccountId: savedAccountId(origin, 8), avatar: { kind: 'initial' } },
++      ],
++    })
++  })
++
++  it('saves under the account that asked even if another one signs in meanwhile', async () => {
++    const adapter = create()
++    const saving = adapter.setAvatar({ kind: 'preset', id: 'crane' })
++    owner = chen
++    await saving
++    await expect(adapter.getAvatar()).resolves.toEqual({ ok: true, data: { kind: 'initial' } })
++    owner = lin
++    await expect(adapter.getAvatar()).resolves.toEqual({ ok: true, data: { kind: 'preset', id: 'crane' } })
++  })
++
++  it('needs a signed-in account', async () => {
++    owner = null
++    await expect(create().getAvatar()).resolves.toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
++    await expect(create().setAvatar({ kind: 'initial' })).resolves.toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
++  })
++
++  it.each([
++    null,
++    'owl',
++    { kind: 'preset', id: '../../x' },
++    { kind: 'preset', id: 'toString' },
++    { kind: 'initial', path: '/etc/passwd' },
++    { kind: 'image', imageUrl: 'https://example.com/a.png' },
++    { kind: 'image', imageUrl: 'data:image/svg+xml;base64,PHN2Zy8+' },
++    { kind: 'image', imageUrl: url(png(1, 60000, 60000)) },
++    { kind: 'image', imageUrl: `${url(png(1))}"onerror=` },
++    { kind: 'image', imageUrl: `data:image/png;base64,${'A'.repeat(600 * 1024)}` },
++  ])('refuses invalid input %# before decoding anything', async (input) => {
++    await expect(create().setAvatar(input as AvatarView)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++    expect(recompress).not.toHaveBeenCalled()
++    await expect(fs.readdir(root)).resolves.toEqual([])
++  })
++
++  it('keeps the previous avatar when the picture cannot be decoded', async () => {
++    await create().setAvatar({ kind: 'preset', id: 'pink' })
++    recompress.mockReturnValueOnce(null)
++    await expect(create().setAvatar(picture(png(1)))).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', customerMessage: '图片已损坏，请更换图片' } })
++    recompress.mockImplementationOnce(() => { throw new Error('native decoder failed') })
++    await expect(create().setAvatar(picture(png(1)))).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++    await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: { kind: 'preset', id: 'pink' } })
++  })
++
++  it('says so when the saved avatar cannot be read, and lets the customer set it again', async () => {
++    await fs.mkdir(directory)
++    for (const damaged of ['{', '{"version":2,"avatar":{"kind":"initial"}}', '{"version":1,"avatar":{"kind":"image","imageUrl":"file:///x"}}']) {
++      await fs.writeFile(fileOf(lin), damaged)
++      await expect(create().getAvatar()).resolves.toMatchObject({ ok: false, error: { code: 'UNREADABLE' } })
++      await expect(create().listSavedAvatars()).resolves.toMatchObject({ ok: true, data: [{ avatar: { kind: 'initial' } }, { avatar: { kind: 'initial' } }] })
++    }
++    await expect(create().setAvatar({ kind: 'preset', id: 'mail' })).resolves.toMatchObject({ ok: true })
++    await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: { kind: 'preset', id: 'mail' } })
++  })
++
++  it.runIf(process.platform !== 'win32')('does not write through a linked directory or file', async () => {
++    const outside = path.join(root, 'outside')
++    await fs.mkdir(outside)
++    await fs.symlink(outside, directory)
++    await expect(create().setAvatar({ kind: 'preset', id: 'owl' })).resolves.toMatchObject({ ok: false, error: { code: 'SAVE_FAILED', customerMessage: '头像保存失败，请重试' } })
++    await expect(fs.readdir(outside)).resolves.toEqual([])
++    await fs.rm(directory)
++    await fs.mkdir(directory)
++    const target = path.join(outside, 'target.json')
++    await fs.writeFile(target, 'keep')
++    await fs.symlink(target, fileOf(lin))
++    await create().setAvatar({ kind: 'preset', id: 'owl' })
++    await expect(fs.readFile(target, 'utf8')).resolves.toBe('keep')
++  })
++
++  describe('avatars from the previous interface', () => {
++    it('brings each one to its own account and is harmless to repeat', async () => {
++      const entries = [legacyEntry(lin, png(1)), legacyEntry(chen, png(2))]
++      await expect(create().importLegacyAvatars({ entries })).resolves.toEqual({ ok: true, data: { imported: 2, skipped: 0 } })
++      await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: rebuilt })
++      await expect(create().importLegacyAvatars({ entries })).resolves.toEqual({ ok: true, data: { imported: 0, skipped: 2 } })
++    })
++
++    it('never overrides a choice made in this version, including going back to the initial', async () => {
++      await create().setAvatar({ kind: 'initial' })
++      await expect(create().importLegacyAvatars({ entries: [legacyEntry(lin, png(1))] })).resolves.toEqual({ ok: true, data: { imported: 0, skipped: 1 } })
++      await expect(create().getAvatar()).resolves.toEqual({ ok: true, data: { kind: 'initial' } })
++    })
++
++    it('skips damaged entries and other sites without losing the good ones', async () => {
++      const good = legacyEntry(lin, png(1))
++      const entries = [
++        { key: good.key, value: '{' },
++        { key: 'xingmang-v2-theme', value: good.value },
++        { key: `xingmang-v2-avatar:${encodeURIComponent('https://example.com')}:7`, value: good.value },
++        { key: 'xingmang-v2-avatar:%E0%A4%A:7', value: good.value },
++        null as unknown as typeof good,
++        good,
++      ]
++      await expect(create().importLegacyAvatars({ entries })).resolves.toEqual({ ok: true, data: { imported: 1, skipped: 5 } })
++      await expect(fs.readdir(directory)).resolves.toEqual([path.basename(fileOf(lin))])
++      expect(parseLegacyAvatar(good.key, good.value, [])).toBeNull()
++    })
++
++    it('refuses an oversized batch', async () => {
++      const entries = Array.from({ length: 65 }, () => legacyEntry(lin, png(1)))
++      await expect(create().importLegacyAvatars({ entries })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
++    })
++  })
++
++  it('accepts only canonical pictures of the fixed size', () => {
++    expect(readAvatarPng(url(png(1)))).toEqual(png(1))
++    expect(readAvatarPng(url(png(1, 255, 256)))).toBeNull()
++    expect(readAvatarPng(`${url(png(1))}\n`)).toBeNull()
++  })
++
++  it('drops what the native decoder cannot open or sizes differently', () => {
++    const decoded = (isEmpty: boolean, width: number) => createAvatarRecompressor({
++      createFromBuffer: () => ({ isEmpty: () => isEmpty, getSize: () => ({ width, height: 256 }), toPNG: () => png(5) }),
++    })(png(1))
++    expect(decoded(true, 0)).toBeNull()
++    expect(decoded(false, 128)).toBeNull()
++    expect(decoded(false, 256)).toEqual(png(5))
++  })
++})
+diff --git a/electron/adapters/account-avatar.ts b/electron/adapters/account-avatar.ts
+new file mode 100644
+index 000000000..c7805fc32
+--- /dev/null
++++ b/electron/adapters/account-avatar.ts
+@@ -0,0 +1,258 @@
++import path from 'node:path'
++import { isRecord } from '../input-guards'
++import { ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
++import { savedAccountId, savedAccountOrigin } from '../saved-accounts'
++
++// 与 xingmang/core/avatar-contract.ts 同构，由 account-avatar.test.ts 做编译期对齐校验。
++export type AvatarPresetId = 'owl' | 'crane' | 'pink' | 'mail' | 'news' | 'tidy'
++
++export type AvatarView =
++  | { readonly kind: 'initial' }
++  | { readonly kind: 'preset'; readonly id: AvatarPresetId }
++  | { readonly kind: 'image'; readonly imageUrl: string }
++
++export type AvatarErrorCode = 'UNAUTHENTICATED' | 'INVALID_INPUT' | 'UNREADABLE' | 'SAVE_FAILED'
++
++export type AvatarResult<T> =
++  | { readonly ok: true; readonly data: T }
++  | {
++      readonly ok: false
++      readonly error: {
++        readonly code: AvatarErrorCode
++        readonly customerMessage: string
++        readonly retryable: boolean
++      }
++    }
++
++export interface SavedAccountAvatar {
++  readonly savedAccountId: string
++  readonly avatar: AvatarView
++}
++
++export interface LegacyAvatarImport {
++  readonly imported: number
++  readonly skipped: number
++}
++
++export interface AvatarAdapter {
++  getAvatar(): Promise<AvatarResult<AvatarView>>
++  setAvatar(input: AvatarView): Promise<AvatarResult<AvatarView>>
++  listSavedAvatars(): Promise<AvatarResult<ReadonlyArray<SavedAccountAvatar>>>
++  importLegacyAvatars(input: {
++    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: string }>
++  }): Promise<AvatarResult<LegacyAvatarImport>>
++}
++
++export interface AvatarOwner {
++  readonly origin: string
++  readonly userId: number
++}
++
++export interface AvatarAdapterOptions {
++  /** 每个账号一个文件，文件名是站点和账号的散列。 */
++  readonly directory: string
++  /** 这个安装包认的账号站；旧头像里别的站点一律不收。 */
++  readonly allowedOrigins: ReadonlyArray<string>
++  currentOwner(): AvatarOwner | null
++  listSavedOwners(): Promise<ReadonlyArray<AvatarOwner>>
++  /** 把 PNG 解开再重新压一遍；解不开交 null。主进程里是 createAvatarRecompressor(nativeImage)。 */
++  recompress(png: Buffer): Buffer | null
++}
++
++interface NativeImageLike {
++  createFromBuffer(buffer: Buffer): {
++    isEmpty(): boolean
++    getSize(): { width: number; height: number }
++    toPNG(): Buffer
++  }
++}
++
++export const avatarImageSize = 256
++const fileLabel = '本机头像'
++const pngDataUrlPrefix = 'data:image/png;base64,'
++const maximumDataUrlLength = 512 * 1024
++const maximumFileBytes = maximumDataUrlLength + 256
++const maximumLegacyEntries = 64
++const presetIds: Readonly<Record<AvatarPresetId, true>> = { owl: true, crane: true, pink: true, mail: true, news: true, tidy: true }
++const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82])
++
++class AvatarError extends Error {
++  constructor(readonly code: AvatarErrorCode, message: string, readonly retryable = false) {
++    super(message)
++  }
++}
++
++function isPresetId(value: unknown): value is AvatarPresetId {
++  return typeof value === 'string' && Object.hasOwn(presetIds, value)
++}
++
++function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
++  const actual = Object.keys(value)
++  return actual.length === keys.length && actual.every((key) => keys.includes(key))
++}
++
++/**
++ * The declared size is read from the header before anything decodes the picture: a few kilobytes of
++ * PNG can claim a canvas of several gigabytes, and nativeImage would allocate it.
++ */
++export function readAvatarPng(dataUrl: unknown): Buffer | null {
++  if (typeof dataUrl !== 'string' || dataUrl.length > maximumDataUrlLength || !dataUrl.startsWith(pngDataUrlPrefix)) return null
++  const encoded = dataUrl.slice(pngDataUrlPrefix.length)
++  const bytes = Buffer.from(encoded, 'base64')
++  if (bytes.toString('base64') !== encoded) return null
++  if (bytes.length < 33 || !bytes.subarray(0, pngHeader.length).equals(pngHeader)) return null
++  return bytes.readUInt32BE(16) === avatarImageSize && bytes.readUInt32BE(20) === avatarImageSize ? bytes : null
++}
++
++export function createAvatarRecompressor(images: NativeImageLike): (png: Buffer) => Buffer | null {
++  return (png) => {
++    const image = images.createFromBuffer(png)
++    if (image.isEmpty()) return null
++    const { width, height } = image.getSize()
++    return width === avatarImageSize && height === avatarImageSize ? image.toPNG() : null
++  }
++}
++
++function parseView(value: unknown): AvatarView | null {
++  if (!isRecord(value)) return null
++  if (value.kind === 'initial' && hasExactKeys(value, ['kind'])) return { kind: 'initial' }
++  if (value.kind === 'preset' && hasExactKeys(value, ['kind', 'id']) && isPresetId(value.id)) return { kind: 'preset', id: value.id }
++  if (value.kind === 'image' && hasExactKeys(value, ['kind', 'imageUrl']) && typeof value.imageUrl === 'string' && readAvatarPng(value.imageUrl)) {
++    return { kind: 'image', imageUrl: value.imageUrl }
++  }
++  return null
++}
++
++/** 旧界面 `src/renderer-v2/local-avatar.ts` 存的那一条：键里是站点和账号，值里是 256 的 PNG。 */
++export function parseLegacyAvatar(key: string, value: string, allowedOrigins: ReadonlyArray<string>): { owner: AvatarOwner; imageUrl: string } | null {
++  const match = /^xingmang-v2-avatar:([^:]{1,256}):([1-9]\d{0,15})$/.exec(key)
++  if (!match || value.length > maximumFileBytes) return null
++  try {
++    const origin = decodeURIComponent(match[1])
++    const userId = Number(match[2])
++    if (!allowedOrigins.includes(origin) || !Number.isSafeInteger(userId)) return null
++    const saved: unknown = JSON.parse(value)
++    if (!isRecord(saved) || saved.version !== 1 || typeof saved.dataUrl !== 'string' || !readAvatarPng(saved.dataUrl)) return null
++    return { owner: { origin, userId }, imageUrl: saved.dataUrl }
++  } catch {
++    return null
++  }
++}
++
++export function createAvatarAdapter(options: AvatarAdapterOptions): AvatarAdapter {
++  const allowedOrigins = options.allowedOrigins.map(savedAccountOrigin)
++  let queue: Promise<unknown> = Promise.resolve()
++
++  function fileFor(owner: AvatarOwner): string {
++    return path.join(options.directory, `${savedAccountId(owner.origin, owner.userId)}.json`)
++  }
++
++  async function read(owner: AvatarOwner): Promise<AvatarView> {
++    let parsed: unknown
++    try {
++      const content = await readSafeUtf8File(fileFor(owner), fileLabel, maximumFileBytes)
++      if (content === null) return { kind: 'initial' }
++      parsed = JSON.parse(content)
++    } catch {
++      throw new AvatarError('UNREADABLE', '头像读取失败，可重新设置')
++    }
++    const view = isRecord(parsed) && parsed.version === 1 ? parseView(parsed.avatar) : null
++    if (!view) throw new AvatarError('UNREADABLE', '头像读取失败，可重新设置')
++    return view
++  }
++
++  async function write(owner: AvatarOwner, view: AvatarView): Promise<void> {
++    try {
++      ensureSafeDataDirectory(options.directory, fileLabel)
++      await writeAtomicSafeUtf8File(fileFor(owner), JSON.stringify({ version: 1, avatar: view }), fileLabel)
++    } catch {
++      throw new AvatarError('SAVE_FAILED', '头像保存失败，请重试', true)
++    }
++  }
++
++  // The renderer already crops to the final size, but its bytes are never stored as they came: the
++  // picture is decoded and encoded again here, which drops metadata and anything appended to the file.
++  function rebuildImage(imageUrl: string): AvatarView {
++    const source = readAvatarPng(imageUrl)
++    let rebuilt: Buffer | null = null
++    try {
++      rebuilt = source && options.recompress(source)
++    } catch {
++      rebuilt = null
++    }
++    const rebuiltUrl = rebuilt && `${pngDataUrlPrefix}${rebuilt.toString('base64')}`
++    if (!rebuiltUrl || !readAvatarPng(rebuiltUrl)) throw new AvatarError('INVALID_INPUT', '图片已损坏，请更换图片')
++    return { kind: 'image', imageUrl: rebuiltUrl }
++  }
++
++  function run<T>(operation: () => Promise<T>): Promise<AvatarResult<T>> {
++    const next = queue.then(async (): Promise<AvatarResult<T>> => {
++      try {
++        return { ok: true, data: await operation() }
++      } catch (error) {
++        const known = error instanceof AvatarError ? error : new AvatarError('SAVE_FAILED', '头像保存失败，请重试', true)
++        return { ok: false, error: { code: known.code, customerMessage: known.message, retryable: known.retryable } }
++      }
++    })
++    queue = next
++    return next
++  }
++
++  /** 在排队之前就认定是谁的，排队时换了账号也不会存到后来那个人名下。 */
++  function runForOwner<T>(operation: (owner: AvatarOwner) => Promise<T>): Promise<AvatarResult<T>> {
++    const owner = options.currentOwner()
++    return run(async () => {
++      if (!owner) throw new AvatarError('UNAUTHENTICATED', '请先登录')
++      return operation(owner)
++    })
++  }
++
++  return {
++    getAvatar() {
++      return runForOwner(read)
++    },
++    setAvatar(input) {
++      return runForOwner(async (owner) => {
++        const view = parseView(input)
++        if (!view) throw new AvatarError('INVALID_INPUT', '头像无效，请重新选择')
++        const next = view.kind === 'image' ? rebuildImage(view.imageUrl) : view
++        await write(owner, next)
++        return next
++      })
++    },
++    listSavedAvatars() {
++      return run(async () => {
++        const avatars: SavedAccountAvatar[] = []
++        for (const owner of await options.listSavedOwners()) {
++          // 一张读不出来就画首字，不耽误账号列表。
++          const avatar = await read(owner).catch((): AvatarView => ({ kind: 'initial' }))
++          avatars.push({ savedAccountId: savedAccountId(owner.origin, owner.userId), avatar })
++        }
++        return avatars
++      })
++    },
++    importLegacyAvatars(input) {
++      return run(async () => {
++        if (!isRecord(input) || !hasExactKeys(input, ['entries']) || !Array.isArray(input.entries) || input.entries.length > maximumLegacyEntries) {
++          throw new AvatarError('INVALID_INPUT', '旧头像数据无效')
++        }
++        let imported = 0
++        for (const entry of input.entries as unknown[]) {
++          if (!isRecord(entry) || typeof entry.key !== 'string' || typeof entry.value !== 'string') continue
++          const legacy = parseLegacyAvatar(entry.key, entry.value, allowedOrigins)
++          // 在 1.0 里设过的（包括改回首字）不能被旧的盖回去，所以重复带多少次都一样。
++          if (!legacy || localPathPresentSync(fileFor(legacy.owner))) continue
++          let view: AvatarView
++          try {
++            view = rebuildImage(legacy.imageUrl)
++          } catch {
++            continue
++          }
++          await write(legacy.owner, view)
++          imported += 1
++        }
++        return { imported, skipped: input.entries.length - imported }
++      })
++    },
++  }
++}
+diff --git a/xingmang/core/avatar-contract.ts b/xingmang/core/avatar-contract.ts
+new file mode 100644
+index 000000000..5ae071948
+--- /dev/null
++++ b/xingmang/core/avatar-contract.ts
+@@ -0,0 +1,40 @@
++/** 预设的六只鸟，图片在界面里，主进程只记编号。 */
++export type UiAvatarPresetId = 'owl' | 'crane' | 'pink' | 'mail' | 'news' | 'tidy'
++
++/** `initial` 是没设过，或者客户改回了名字首字。 */
++export type UiAvatar =
++  | { readonly kind: 'initial' }
++  | { readonly kind: 'preset'; readonly id: UiAvatarPresetId }
++  /** 256 × 256 的 PNG，data 地址，最长 512 KB。 */
++  | { readonly kind: 'image'; readonly imageUrl: string }
++
++export type UiAvatarErrorCode = 'UNAUTHENTICATED' | 'INVALID_INPUT' | 'UNREADABLE' | 'SAVE_FAILED'
++
++export type UiAvatarResult<T> =
++  | { readonly ok: true; readonly data: T }
++  | {
++      readonly ok: false
++      readonly error: {
++        readonly code: UiAvatarErrorCode
++        readonly customerMessage: string
++        readonly retryable: boolean
++      }
++    }
++
++export interface UiSavedAccountAvatar {
++  readonly savedAccountId: string
++  readonly avatar: UiAvatar
++}
++
++/** 头像只存在本机，按站点和账号分开，不上传。 */
++export interface UiAvatarAdapter {
++  getAvatar(): Promise<UiAvatarResult<UiAvatar>>
++  /** 照片由界面裁成 256 × 256 的 PNG 再交过来，主进程重新压一遍才存；回来的是存下的那一份。 */
++  setAvatar(input: UiAvatar): Promise<UiAvatarResult<UiAvatar>>
++  /** 切换账号的列表用。 */
++  listSavedAvatars(): Promise<UiAvatarResult<ReadonlyArray<UiSavedAccountAvatar>>>
++  /** 第一次打开 1.0 时把旧界面存的头像交过来。在 1.0 里设过的不会被盖掉，重复交没有副作用。 */
++  importLegacyAvatars(input: {
++    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: string }>
++  }): Promise<UiAvatarResult<{ readonly imported: number; readonly skipped: number }>>
++}
+-- 
+2.43.0
+
