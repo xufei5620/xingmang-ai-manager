@@ -1,4 +1,5 @@
 import type { UsageBillingKind, UsageBillingSource, UsageConversation, UsageOrigin, UsageRequest, UsageSourceId } from '../../../../core/usage-contract'
+import { describeRecentDay, toLocalDay, toLocalTime, type Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
 
 export type UsageBillingFilter = UsageBillingKind | 'refunded'
@@ -69,7 +70,7 @@ interface TitledUsage {
 export function describeUsageTitle({ origin, title, keyName }: TitledUsage): { text: string; faint: boolean } {
   switch (origin) {
     case 'conversation': return title ? { text: title, faint: false } : { text: '未命名对话', faint: true }
-    case 'api-key': return keyName ? { text: keyName, faint: false } : { text: '未命名密钥', faint: true }
+    case 'external-app': return keyName ? { text: keyName, faint: false } : { text: '未命名密钥', faint: true }
     case 'other-device': return { text: '其他设备', faint: true }
     case 'unmatched': return { text: '未关联对话', faint: true }
   }
@@ -132,4 +133,9 @@ export function describeRequestVolume(request: UsageRequest): string {
 export function describeConversationVolume(conversation: UsageConversation): string {
   if (conversation.imageCount === null) return `${conversation.requestCount.toLocaleString('en-US')} 次`
   return conversation.outcome === 'completed' ? `${conversation.imageCount} 张` : '—'
+}
+
+/** 记录太多、没有全部读到时写明从哪一刻算起，不让客户把这些数当成全部。 */
+export function describePartialUsage(coveredFrom: string, today: Day): string {
+  return `记录较多，这里只统计${describeRecentDay(toLocalDay(coveredFrom), today)} ${toLocalTime(coveredFrom)} 以后的。缩短日期范围可查看更早的记录。`
 }

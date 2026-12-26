@@ -34,7 +34,7 @@ const models: Readonly<Partial<Record<UsageSourceId, ReadonlyArray<string>>>> = 
   'claude-code': ['Sonnet 5.6', 'Opus 5.6', 'Haiku 5.5'],
   canvas: ['GPT Image 2.6 Flare', 'Nano Banana 3'],
   deepseek: ['DeepSeek Flash', 'DeepSeek V4 Pro'],
-  'api-key': ['GPT-6.1-Terra', 'Sonnet 5.6'],
+  'external-app': ['GPT-6.1-Terra', 'Sonnet 5.6'],
 }
 
 const titles: Readonly<Partial<Record<UsageSourceId, ReadonlyArray<string>>>> = {
@@ -44,7 +44,7 @@ const titles: Readonly<Partial<Record<UsageSourceId, ReadonlyArray<string>>>> = 
   deepseek: ['订单表格', '英文邮件翻译', '旅行攻略', '读书笔记', '简历修改'],
 }
 
-export const usageSources: ReadonlyArray<UsageSourceId> = ['codex', 'claude-code', 'canvas', 'deepseek', 'api-key']
+export const usageSources: ReadonlyArray<UsageSourceId> = ['codex', 'claude-code', 'canvas', 'deepseek', 'external-app']
 
 interface UsageSeed {
   index: number
@@ -120,8 +120,8 @@ function buildUsageSeeds(): ReadonlyArray<UsageSeed> {
     }
     if (daysAgo === 9 || daysAgo === 33) add(daysAgo, pickMinutes(), 'canvas', '旅行短片分镜', -.6, { refunded: true })
   }
-  for (const [daysAgo, amount] of [[8, 1.1], [14, .9], [29, .7], [44, .5]] as const) add(daysAgo, 611, 'api-key', '编辑器', amount)
-  for (const [daysAgo, amount] of [[11, 2.4], [19, 1.8], [40, 1.3], [62, .9]] as const) add(daysAgo, 844, 'api-key', '团队成员', amount)
+  for (const [daysAgo, amount] of [[8, 1.1], [14, .9], [29, .7], [44, .5]] as const) add(daysAgo, 611, 'external-app', '编辑器', amount)
+  for (const [daysAgo, amount] of [[11, 2.4], [19, 1.8], [40, 1.3], [62, .9]] as const) add(daysAgo, 844, 'external-app', '团队成员', amount)
   return seeds.sort((left, right) => left.daysAgo - right.daysAgo || right.minutes - left.minutes)
 }
 
@@ -141,7 +141,7 @@ function buildRequests(seed: UsageSeed): ReadonlyArray<UsageRequest> {
   const modelDice = random()
   const mainModel = modelDice < .66 ? 0 : Math.trunc(1 + (modelDice * 97 % 1) * (sourceModels.length - 1) * .99)
   const day = addDays(billingToday, -daysAgo)
-  const origin = otherDevice ? 'other-device' : sourceId === 'api-key' ? 'api-key' : 'conversation'
+  const origin = otherDevice ? 'other-device' : sourceId === 'external-app' ? 'external-app' : 'conversation'
   return weights.map((weight, index) => {
     const isLast = index === count - 1
     const share = isLast ? left : Math.round(amount * 1e4 * weight / totalWeight)
@@ -164,7 +164,7 @@ function buildRequests(seed: UsageSeed): ReadonlyArray<UsageRequest> {
       origin,
       conversationId: String(seed.index),
       conversationTitle: origin === 'conversation' ? seed.title : null,
-      keyName: origin === 'api-key' ? seed.title : otherDevice ? 'Codex' : null,
+      keyName: origin === 'external-app' ? seed.title : otherDevice ? 'Codex' : null,
       model,
       billing: seed.billing,
       outcome: seed.refunded ? 'refunded' : seed.failed ? 'failed' : 'completed',
@@ -251,6 +251,7 @@ export function buildUsageOverview(span: UsageDaySpan, supportsConversations = t
       : null,
     bySource: groupAmounts(chosen.map(({ conversation }) => [conversation.sourceId, conversation.amount])).map(([sourceId, amount]) => ({ sourceId, amount })),
     byModel: groupAmounts(requests.map(({ model, amount }) => [model, amount])).map(([model, amount]) => ({ model, amount, sourceId: modelSources.get(model) ?? 'unknown' })),
+    coveredFrom: null,
   }
 }
 
@@ -275,6 +276,7 @@ export function queryUsage(filter: UsageRecordsFilter, span: UsageDaySpan, suppo
     requestCount: requests.length,
     imageCount: sumOf(requests, ({ imageCount }) => imageCount),
     dayTotals: groupAmounts(amounts).map(([day, amount]) => ({ day, amount })),
+    coveredFrom: null,
   }
   return filter.view === 'requests' || byRequest || !supportsConversations
     ? { ...base, total: requests.length, requests: requests.slice(start, start + filter.pageSize) }

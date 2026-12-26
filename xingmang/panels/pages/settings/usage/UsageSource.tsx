@@ -14,7 +14,7 @@ const sources: Readonly<Record<UsageSourceId, { label: string; mark: SourceMark 
   grok: { label: 'Grok', mark: { logo: 'grok' } },
   antigravity: { label: 'Antigravity', mark: { logo: 'antigravity' } },
   chat: { label: 'AI 对话', mark: { icon: 'message-circle' } },
-  'api-key': { label: 'API Key', mark: { icon: 'key-round' } },
+  'external-app': { label: 'API Key', mark: { icon: 'key-round' } },
   unknown: { label: '其他', mark: { icon: 'ellipsis' } },
 }
 

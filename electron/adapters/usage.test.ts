@@ -1,0 +1,275 @@
+import { describe, expect, it, vi } from 'vitest'
+import { usageCalendarDate } from '../usage-date-range'
+import type { NewApiAccountUsageQuery, NewApiAccountUsageRecord } from '../new-api-client'
+import { NewApiNetworkError } from '../new-api-client'
+import type { UsageDomainService } from '../../xingmang/core/usage-contract'
+import type { DocumentToSave } from './save-document'
+import { createUsageAdapter } from './usage'
+import { resolveUsageSource } from './usage-records'
+
+const now = new Date(2026, 11, 23, 20, 0, 0)
+
+function record(id: number, at: Date, change: Partial<Omit<NewApiAccountUsageRecord, 'details'>> & { details?: Partial<NewApiAccountUsageRecord['details']> } = {}): NewApiAccountUsageRecord {
+  return {
+    id, createdAt: at.toISOString(), type: 2, modelName: 'gpt-6.2-sol', promptTokens: 1200, completionTokens: 300, quota: 500_000,
+    isStream: true, tokenName: 'demo-GPT', group: 'GPT', useTimeSeconds: 4, content: '', requestId: `req-${id}`, upstreamRequestId: 'upstream-secret', ...change,
+    details: {
+      cacheTokens: 800, cacheCreationTokens: 0, cacheCreationTokens5m: 0, cacheCreationTokens1h: 0, firstResponseTimeMs: 600, reasoningEffort: 'high',
+      modelRatio: null, completionRatio: null, modelPrice: null, groupRatio: null, userGroupRatio: null, cacheRatio: null, cacheCreationRatio: null,
+      cacheCreationRatio5m: null, cacheCreationRatio1h: null, billingMode: '', matchedTier: '', upstreamModelName: '', streamStatus: null,
+      billingType: 'balance', ...change.details,
+    },
+  }
+}
+
+function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', unit = 500_000 } = {}) {
+  const state = { userId: 7, revision: 1, site, now: now.getTime() }
+  const getUsage = vi.fn(async (query: NewApiAccountUsageQuery = {}) => {
+    const { page = 1, pageSize = 20 } = query
+    const matching = records.filter((item) => {
+      const seconds = Date.parse(item.createdAt) / 1000
+      const day = query.startDate && usageCalendarDate(new Date(item.createdAt), query.timezone ?? '')
+      return (query.type === undefined || item.type === query.type)
+        && (query.tokenName === undefined || item.tokenName === query.tokenName)
+        && seconds >= (query.startTimestamp ?? 0) && seconds <= (query.endTimestamp ?? Infinity)
+        && (!day || (day >= query.startDate! && day <= query.endDate!))
+    }).sort((left, right) => right.id - left.id)
+    const quota = matching.reduce((total, item) => total + item.quota, 0)
+    return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : matching.slice((page - 1) * pageSize, page * pageSize), stats: { quota, rpm: null, tpm: null } }
+  })
+  const getBalance = vi.fn(async () => ({ quota: 1, usedQuota: 0, quotaPerUnit: unit, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 1 }))
+  const getDashboard = vi.fn(async ({ startTimestamp, endTimestamp }: { startTimestamp: number; endTimestamp: number }) => {
+    const rows = records.filter((item) => item.type === 2 && Date.parse(item.createdAt) / 1000 >= startTimestamp && Date.parse(item.createdAt) / 1000 <= endTimestamp)
+    const quota = rows.reduce((total, item) => total + item.quota, 0)
+    return {
+      startTimestamp, endTimestamp, quota, count: rows.length, tokens: 0, discardedCount: 0,
+      buckets: rows.map((item) => ({ timestamp: Math.floor(Date.parse(item.createdAt) / 3_600_000) * 3_600, quota: item.quota, count: 1, tokens: 0, models: {} })),
+      models: rows.length ? [{ model: 'gpt-6.2-sol', quota, count: rows.length, tokens: 0 }] : [],
+    }
+  })
+  const listKeys = vi.fn(async () => ({
+    page: 1, pageSize: 100, total: 1,
+    keys: [{ id: 1, name: 'demo-GPT', maskedKey: 'sk-masked', group: 'GPT', status: 1, remainQuota: 0, unlimitedQuota: true, usedQuota: 9, createdAt: '', expiredAt: null, accessedAt: null }],
+  }))
+  const saved: DocumentToSave[] = []
+  const save = vi.fn(async (document: DocumentToSave, canProceed: () => void): Promise<string | null> => {
+    canProceed()
+    saved.push(document)
+    return 'usage.csv'
+  })
+  const adapter = createUsageAdapter({
+    client: {
+      getActiveSiteId: () => state.site as 'solov',
+      getSessionState: () => state.userId ? { authenticated: true, account: { userId: state.userId, username: 'demo' } as never } : { authenticated: false, account: null },
+      getSessionRevision: () => state.revision,
+      getUsage, getBalance, getDashboard, listKeys,
+    },
+    assertReady: () => {},
+    save,
+    now: () => state.now,
+  })
+  // 主进程不能引界面接口，放在用例里核对两边长得一样。
+  const service: UsageDomainService = adapter.service as unknown as UsageDomainService
+  return { state, adapter, service, getUsage, getBalance, getDashboard, listKeys, save, saved }
+}
+
+const week = { from: '2026-12-17', to: '2026-12-23' }
+const firstPage = { span: week, page: 1, pageSize: 20 }
+
+function valueOf<T>(result: { ok: true; data: T } | { ok: false; error: unknown }): T {
+  if (!result.ok) throw new Error(JSON.stringify(result.error))
+  return result.data
+}
+
+describe('usage source', () => {
+  const owner = { username: 'demo' }
+  it.each([
+    ['xingmang-desktop-codex', 'GPT', 'codex'],
+    ['xingmang-desktop-claude', '', 'claude-code'],
+    ['demo-Claude-MAX', 'Claude-MAX', 'claude-code'],
+    ['demo-GPT', 'GPT', 'codex'],
+    ['demo-GPT-对话', 'GPT', 'chat'],
+    ['xingmang-chat-1a2b', 'GPT', 'chat'],
+    ['demo-图片模型-对话', '图片模型', 'canvas'],
+    ['demo-视频模型-对话', '视频模型', 'canvas'],
+    ['网站后台', 'GPT', 'external-app'],
+    ['other-GPT', 'GPT', 'external-app'],
+    ['', 'GPT', 'unknown'],
+  ])('reads %s in %s as %s', (name, group, source) => {
+    expect(resolveUsageSource(name, group, owner)).toBe(source)
+  })
+})
+
+describe('usage adapter', () => {
+  it('lists calls, failures and refunds newest first with the charge source the site reported', async () => {
+    const { service } = setup({ records: [
+      record(1, new Date(2026, 11, 20, 9)),
+      record(2, new Date(2026, 11, 21, 9), { details: { billingType: 'subscription', subscriptionPlanTitle: '示例套餐' } }),
+      record(3, new Date(2026, 11, 21, 10), { type: 5, quota: 0, promptTokens: 0, completionTokens: 0 }),
+      record(4, new Date(2026, 11, 22, 10), { type: 6, quota: 250_000, details: { billingType: null } }),
+      record(5, new Date(2026, 11, 23, 10), { tokenName: '网站后台', details: { billingType: null } }),
+      record(6, new Date(2026, 11, 23, 11), { type: 1 }),
+      record(7, new Date(2026, 11, 23, 12), { type: 7 }),
+    ] })
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page.requests.map(({ recordId, billing, outcome, amount }) => [recordId, billing, outcome, amount])).toEqual([
+      ['5', { kind: 'unknown' }, 'completed', 1],
+      ['4', { kind: 'free' }, 'refunded', -.5],
+      ['3', { kind: 'free' }, 'failed', 0],
+      ['2', { kind: 'subscription', planTitle: '示例套餐' }, 'completed', 1],
+      ['1', { kind: 'balance' }, 'completed', 1],
+    ])
+    expect(page.requests[0]).toMatchObject({ origin: 'external-app', keyName: '网站后台', sourceId: 'external-app' })
+    expect(page.requests[4]).toMatchObject({ origin: 'unmatched', keyName: null, sourceId: 'codex', durationMs: 4000, firstResponseMs: 600 })
+    expect(page.requests[2]).toMatchObject({ inputTokens: null, outputTokens: null, cachedTokens: null })
+    expect(page).toMatchObject({ total: 5, totalAmount: 2.5, requestCount: 5, conversationCount: null, coveredFrom: null })
+    expect(JSON.stringify(page)).not.toContain('upstream-secret')
+  })
+
+  it('sums the whole filtered set, not just the visible page', async () => {
+    const { service, getUsage } = setup({ records: Array.from({ length: 250 }, (_, index) => record(index + 1, new Date(2026, 11, 22, 1, 0, index))) })
+    const page = valueOf(await service.listRequests({ ...firstPage, page: 3 }))
+    expect(page).toMatchObject({ total: 250, totalAmount: 250, dayTotals: [{ day: '2026-12-22', amount: 250 }] })
+    expect(page.requests).toHaveLength(20)
+    const calls = getUsage.mock.calls.length
+    expect(valueOf(await service.listRequests({ ...firstPage, sourceId: 'grok' })).total).toBe(0)
+    expect(valueOf(await service.listRequests({ ...firstPage, search: 'REQ-250' })).requests[0]?.requestId).toBe('req-250')
+    expect(getUsage).toHaveBeenCalledTimes(calls)
+  })
+
+  it('reads again once the kept copy is half a minute old', async () => {
+    const { service, state, getUsage } = setup({ records: [record(1, new Date(2026, 11, 22))] })
+    await service.listRequests(firstPage)
+    const calls = getUsage.mock.calls.length
+    state.now += 31_000
+    await service.listRequests(firstPage)
+    expect(getUsage.mock.calls.length).toBeGreaterThan(calls)
+  })
+
+  it('builds the overview by local day, hour, source and model', async () => {
+    const { service } = setup({ records: [
+      record(1, new Date(2026, 10, 2, 9)),
+      record(2, new Date(2026, 11, 23, 0, 30)),
+      record(3, new Date(2026, 11, 23, 9, 30), { tokenName: 'demo-Claude-MAX', group: 'Claude-MAX', modelName: 'claude-sonnet-5.6', quota: 1_000_000 }),
+    ] })
+    const overview = valueOf(await service.getOverview({ span: { from: '2026-12-23', to: '2026-12-23' } }))
+    expect(overview).toMatchObject({
+      capabilities: { siteId: 'xm', currency: 'USD', supportsConversations: false }, earliestDay: '2026-11-02', totalAmount: 3,
+      daily: [{ day: '2026-12-23', amount: 3 }], coveredFrom: null,
+    })
+    expect(overview.hourly?.[0]).toBe(1)
+    expect(overview.hourly?.[9]).toBe(2)
+    expect(overview.bySource).toEqual([{ sourceId: 'claude-code', amount: 2 }, { sourceId: 'codex', amount: 1 }])
+    expect(overview.byModel).toContainEqual({ model: 'claude-sonnet-5.6', sourceId: 'claude-code', amount: 2 })
+  })
+
+  it('reports an account that never used anything', async () => {
+    const { service } = setup()
+    expect(valueOf(await service.getOverview({ span: week })).earliestDay).toBeNull()
+  })
+
+  it('stops at the row limit, says since when, and takes the totals from the site instead', async () => {
+    const start = new Date(2026, 11, 20).getTime()
+    const records = Array.from({ length: 5_300 }, (_, index) => record(index + 1, new Date(start + index * 1_000)))
+    const { service, getUsage, getDashboard } = setup({ records })
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page.total).toBe(5_000)
+    expect(page.coveredFrom).toBe(new Date(start + 300_000).toISOString())
+    expect(getUsage.mock.calls.length).toBeLessThan(60)
+    const overview = valueOf(await service.getOverview({ span: week }))
+    expect(overview).toMatchObject({ totalAmount: 5_300, coveredFrom: null, bySource: [{ sourceId: 'codex', amount: 5_300 }] })
+    expect(getDashboard).toHaveBeenCalledWith(expect.objectContaining({ hourly: true }))
+  })
+
+  it('asks the other site by calendar day and keeps its dollar amounts as they are', async () => {
+    const { service, getUsage } = setup({ site: 'solov-api', unit: 1, records: [record(1, new Date(2026, 11, 22, 9), {
+      quota: .25, tokenName: 'xingmang-desktop-claude', details: { imageCount: 2, costs: { input: null, output: null, cacheRead: null, cacheCreation: null, total: .5, actual: .25 } },
+    })] })
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page.requests[0]).toMatchObject({ amount: .25, sourceId: 'claude-code', imageCount: 2, billing: { kind: 'balance' } })
+    expect(getUsage).toHaveBeenCalledTimes(1)
+    expect(getUsage.mock.calls[0]?.[0]).toEqual({ startDate: week.from, endDate: week.to, timezone: expect.any(String), page: 1, pageSize: 100 })
+  })
+
+  it('throws the result away when the account changes while reading, and asks for no more pages', async () => {
+    const { service, state, getUsage } = setup({ records: Array.from({ length: 900 }, (_, index) => record(index + 1, new Date(2026, 11, 22, 1, 0, index))) })
+    const original = getUsage.getMockImplementation()!
+    getUsage.mockImplementation(async (query) => {
+      const page = await original(query)
+      state.userId = 8
+      state.revision = 2
+      return page
+    })
+    expect(await service.listRequests(firstPage)).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(getUsage.mock.calls.length).toBeLessThanOrEqual(3)
+  })
+
+  it('never reuses one account\'s records for the next', async () => {
+    const { service, state, adapter, getUsage } = setup({ records: [record(1, new Date(2026, 11, 22))] })
+    await service.listRequests(firstPage)
+    const events: unknown[] = []
+    service.subscribe((event) => events.push(event))
+    state.userId = 8
+    state.revision = 2
+    adapter.resetForAccountSwitch()
+    const calls = getUsage.mock.calls.length
+    await service.listRequests(firstPage)
+    expect(getUsage.mock.calls.length).toBeGreaterThan(calls)
+    expect(events).toEqual([{ type: 'account-scope-reset', sessionRevision: 2, lease: { siteId: 'xm', userId: 8, sessionRevision: 2 } }])
+  })
+
+  it('reports a failed read instead of an empty list and tries again next time', async () => {
+    const { service, getUsage } = setup({ records: [record(1, new Date(2026, 11, 22))] })
+    getUsage.mockRejectedValueOnce(new NewApiNetworkError('offline' as never))
+    expect(await service.listRequests(firstPage)).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
+    expect(valueOf(await service.listRequests(firstPage)).total).toBe(1)
+  })
+
+  it.each([
+    [{ ...firstPage, span: { from: '2026-02-30', to: '2026-03-01' } }],
+    [{ ...firstPage, span: { from: '2026-12-23', to: '2026-12-01' } }],
+    [{ ...firstPage, page: 0 }],
+    [{ ...firstPage, pageSize: 5_000 }],
+    [{ ...firstPage, sourceId: 'constructor' }],
+    [{ ...firstPage, search: 'x'.repeat(300) }],
+    [{ ...firstPage, userId: 9 }],
+    [null],
+  ])('refuses input %#', async (input) => {
+    const { service, getUsage } = setup()
+    expect(await service.listRequests(input as never)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(getUsage).not.toHaveBeenCalled()
+  })
+
+  it('refuses the conversation view and signed-out reads', async () => {
+    const { service, state } = setup()
+    expect(await service.listConversations(firstPage)).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
+    state.userId = 0
+    expect(await service.getOverview({ span: week })).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+  })
+
+  it('exports every filtered row and keeps names from turning into formulas', async () => {
+    const { service, saved } = setup({ records: [
+      record(1, new Date(2026, 11, 22, 9, 5, 7), { tokenName: '=HYPERLINK("http://x","y")' }),
+      record(2, new Date(2026, 11, 22, 10), { type: 6, quota: 250_000 }),
+    ] })
+    expect(valueOf(await service.exportRecords({ span: week }))).toEqual({ saved: true, fileName: 'usage.csv', rowCount: 2 })
+    const text = saved[0]!.content.toString('utf8')
+    expect(saved[0]!.defaultName).toBe('用量明细 2026-12-17 至 2026-12-23')
+    expect(text.startsWith('\uFEFF时间,')).toBe(true)
+    expect(text).toContain('2026-12-22 09:05:07,API Key,"\'=HYPERLINK(""http://x"",""y"")"')
+    expect(text).toContain(',退款,-0.5,')
+  })
+
+  it('writes nothing when the customer cancels or the account changed behind the save dialog', async () => {
+    const { service, save, state, saved } = setup({ records: [record(1, new Date(2026, 11, 22))] })
+    save.mockResolvedValueOnce(null)
+    expect(valueOf(await service.exportRecords({ span: week }))).toEqual({ saved: false, reason: 'canceled' })
+    save.mockImplementationOnce(async (_document, canProceed) => {
+      state.revision = 2
+      canProceed()
+      return 'never.csv'
+    })
+    expect(await service.exportRecords({ span: week })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(saved).toEqual([])
+  })
+})

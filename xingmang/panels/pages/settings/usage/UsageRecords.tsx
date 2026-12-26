@@ -9,7 +9,7 @@ import { ChoiceMenu, FilterChip } from '../records/FilterMenu'
 import { formatCount, formatMoney, type Currency } from '../records/money'
 import { Pager } from '../records/Pager'
 import { EmptyRecords, ExportButton, RecordTableHead, RecordsFailed, RecordsSkeleton, SearchBox } from '../records/RecordParts'
-import { billingFilterLabels, clearUsageFilter, describeUsageAmount, describeUsageTitle, isUsageFiltered, refineUsageFilter, type UsageBillingFilter, type UsageRecordsFilter } from './usage-view'
+import { billingFilterLabels, clearUsageFilter, describePartialUsage, describeUsageAmount, describeUsageTitle, isUsageFiltered, refineUsageFilter, type UsageBillingFilter, type UsageRecordsFilter } from './usage-view'
 import { UsageConversationRow, UsageRequestRow } from './UsageRows'
 import { UsageCircle, UsageMark, describeUsageSource } from './UsageSource'
 
@@ -129,6 +129,7 @@ export function UsageRecords({ data, filter, sources, supportsConversations, cur
           <Segmented label="怎么列" options={[{ value: 'conversations', label: '按对话' }, { value: 'requests', label: '按请求' }]} value={filter.view} onChange={(view) => refine({ view })} />
         )}
       </div>
+      {page?.coveredFrom && <p className="usage-partial">{describePartialUsage(page.coveredFrom, today)}</p>}
       {data.status === 'loading' && <RecordsSkeleton rows={8} />}
       {data.status === 'failed' && <RecordsFailed onRetry={onRetry} />}
       {page?.total === 0 && <EmptyRecords title="没有符合条件的记录">{filtered && <Button onClick={clear}>清除筛选</Button>}</EmptyRecords>}

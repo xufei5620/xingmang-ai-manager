@@ -52,7 +52,7 @@ const sampleRequests: ReadonlyArray<UsageRequest> = [
   { ...plain, recordId: '5', occurredAt: '2026-12-22T10:00:00', amount: 1, sourceId: 'canvas', origin: 'unmatched', conversationId: null, conversationTitle: null, model: 'gpt-image-2', billing: { kind: 'unknown' }, inputTokens: null, outputTokens: null, cachedTokens: null, imageCount: 2, firstResponseMs: null, reasoningEffort: null },
   { ...plain, recordId: '4', occurredAt: '2026-12-22T09:00:00', amount: -.5, sourceId: 'canvas', origin: 'unmatched', conversationId: null, conversationTitle: null, model: 'gpt-image-2', outcome: 'refunded', inputTokens: null, outputTokens: null, cachedTokens: null, imageCount: 1, firstResponseMs: null, reasoningEffort: null },
   { ...plain, recordId: '3', occurredAt: '2026-12-21T09:00:00', amount: 0, billing: { kind: 'free' }, outcome: 'failed', inputTokens: null, outputTokens: null, cachedTokens: null },
-  { ...plain, recordId: '2', requestId: 'mock-request-2', occurredAt: '2026-12-20T08:00:00', amount: .25, sourceId: 'api-key', origin: 'api-key', conversationId: null, conversationTitle: null, keyName: '网站后台' },
+  { ...plain, recordId: '2', requestId: 'mock-request-2', occurredAt: '2026-12-20T08:00:00', amount: .25, sourceId: 'external-app', origin: 'external-app', conversationId: null, conversationTitle: null, keyName: '网站后台' },
   { ...plain, recordId: '1', occurredAt: '2026-12-01T08:00:00', amount: .75, sourceId: 'claude-code', origin: 'other-device', conversationId: null, conversationTitle: null, model: 'claude-sonnet-5.6', billing: { kind: 'subscription', planTitle: null } },
 ]
 
@@ -139,6 +139,7 @@ export function createMockUsageController(state: MockBillingStateReader, { suppo
         requestCount: requests.length,
         imageCount: requests.reduce((total, { imageCount }) => total + (imageCount ?? 0), 0),
         dayTotals: sumByDay(requests),
+        coveredFrom: null,
       },
     }
   }
@@ -154,6 +155,7 @@ export function createMockUsageController(state: MockBillingStateReader, { suppo
         hourly: span.from === span.to ? Array.from({ length: 24 }, (_, hour) => sum(requests.filter(({ occurredAt }) => Number(occurredAt.slice(11, 13)) === hour))) : null,
         bySource: groupBy(requests, ({ sourceId }) => sourceId).map(([, group]) => ({ sourceId: group[0]!.sourceId, amount: sum(group) })),
         byModel: groupBy(requests, ({ model }) => model).map(([model, group]) => ({ model, sourceId: group[0]!.sourceId, amount: sum(group) })),
+        coveredFrom: null,
       })
     }),
     listRequests: (query) => run(() => {

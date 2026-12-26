@@ -684,6 +684,8 @@ export interface NewApiAccountUsagePage {
 export interface NewApiAccountDashboardQuery {
   startTimestamp: number
   endTimestamp: number
+  /** 跨度再长也按小时分桶，调用方自己按本地日合。缺省按跨度定：一天以内按小时，更长按 UTC 日。 */
+  hourly?: boolean
 }
 
 // Parsed row is kept as an internal intermediate so malformed upstream rows
@@ -2331,7 +2333,8 @@ export function parseAccountDashboardData(
   const discardedCount = Math.max(0, entries.length - maxRows)
   // 用量账单的「24 小时」从 24 小时前所在的整点问起（new-api 的看板行只记到整点，起点落在半点上
   // 最早那一小时整行不回，#1093 第 4 条），跨度最多 24 小时 59 分 59 秒，仍要按小时分桶画图。
-  const bucketSeconds = Math.max(0, query.endTimestamp - query.startTimestamp) <= 25 * 60 * 60
+  const { hourly, ...range } = query
+  const bucketSeconds = hourly || Math.max(0, query.endTimestamp - query.startTimestamp) <= 25 * 60 * 60
     ? 60 * 60
     : 24 * 60 * 60
   const buckets = new Map<number, NewApiAccountDashboardBucket>()
@@ -2383,7 +2386,7 @@ export function parseAccountDashboardData(
   }
 
   return {
-    ...query,
+    ...range,
     buckets: [...buckets.values()].sort((left, right) => left.timestamp - right.timestamp),
     models: [...modelTotals.values()].sort((left, right) => (
       right.quota - left.quota

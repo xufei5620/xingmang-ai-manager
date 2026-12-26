@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildUsageChart } from './usage-chart'
-import { clearUsageFilter, defaultUsageFilter, describeBillingSources, describeUsageAmount, describeUsageBilling, describeUsageTitle, isUsageFiltered, refineUsageFilter, summarizeShares } from './usage-view'
+import { clearUsageFilter, defaultUsageFilter, describeBillingSources, describePartialUsage, describeUsageAmount, describeUsageBilling, describeUsageTitle, isUsageFiltered, refineUsageFilter, summarizeShares } from './usage-view'
 
 describe('usage billing source', () => {
   it('writes what the site returned and never guesses', () => {
@@ -62,5 +62,11 @@ describe('usage chart', () => {
     const span = { from: today, to: today }
     expect(buildUsageChart({ span, today, daily: [], hourly: Array(24).fill(0) }).bars).toHaveLength(24)
     expect(buildUsageChart({ span, today, daily: [], hourly: null }).bars).toEqual([])
+  })
+})
+
+describe('partly read usage', () => {
+  it('says since when the numbers count', () => {
+    expect(describePartialUsage('2026-12-20T14:05:00', '2026-12-23')).toBe('记录较多，这里只统计12 月 20 日 14:05 以后的。缩短日期范围可查看更早的记录。')
   })
 })

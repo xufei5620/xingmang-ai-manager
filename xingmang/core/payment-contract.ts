@@ -4,8 +4,8 @@ import type { UiResult, UiUnsubscribe } from './common'
 /**
  * waiting：付款窗口开着。
  * confirming：窗口关了，或者软件重启过，主进程正在查这一单。
- * unconfirmed：查了一段时间站点还没说结果，客户可以自己再查。
- * 只有站点明确说了，才会是 success、failed、expired。
+ * unconfirmed：查了一段时间服务器还没说结果，客户可以自己再查。
+ * 只有服务器明确说了，才会是 success、failed、expired。
  */
 export type PaymentStage = 'waiting' | 'confirming' | 'unconfirmed' | 'success' | 'failed' | 'expired'
 
@@ -25,12 +25,12 @@ export interface PaymentSnapshot {
   readonly payable: PaymentPrice | null
   /** 充值时选的数。 */
   readonly topupAmount: number | null
-  /** 按站点规则算出的到账数，单位是余额的原始美元数。 */
+  /** 按服务器规则算出的到账数，单位是余额的原始美元数。 */
   readonly creditedUsd: number | null
   readonly planId: number | null
   readonly planTitle: string | null
   readonly createdAt: string
-  /** 站点说的付款期限，没说就是 null。 */
+  /** 服务器说的付款期限，没说就是 null。 */
   readonly expiresAt: string | null
   /** 能不能回到这一单原来的付款页。软件重启过就不能了。 */
   readonly canReopen: boolean
@@ -44,7 +44,7 @@ export type PaymentDomainEvent =
 export interface PaymentDomainService {
   /** 当前账号最近一笔还没看完结果的付款。软件重启后第一次读，会接着查上次没有结果的那一单。 */
   getCurrent(): Promise<UiResult<PaymentSnapshot | null, BillingErrorCode>>
-  /** 立刻去站点查一次。 */
+  /** 立刻去服务器查一次。 */
   check(input: { readonly tradeNo: string }): Promise<UiResult<PaymentSnapshot, BillingErrorCode>>
   /** 先查一次，确实没付才回到同一单的付款页。 */
   reopen(input: { readonly tradeNo: string }): Promise<UiResult<PaymentSnapshot, BillingErrorCode>>

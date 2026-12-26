@@ -8,7 +8,7 @@ import { DayRangeChip } from '../records/DayRangeMenu'
 import { formatMoney, type Currency } from '../records/money'
 import { EmptyRecords, SectionTitle } from '../records/RecordParts'
 import { buildUsageChart, type UsageChart } from './usage-chart'
-import { summarizeShares, type UsageShare } from './usage-view'
+import { describePartialUsage, summarizeShares, type UsageShare } from './usage-view'
 import { UsageConversationRow, UsageRequestRow } from './UsageRows'
 import { UsageCircle, UsageMark, describeUsageSource } from './UsageSource'
 
@@ -86,6 +86,7 @@ export function UsageOverview({ overview, recent, range, span, today, earliest, 
   const recentCount = 'conversations' in recent ? recent.conversations.length : recent.requests.length
   return (
     <>
+      {overview.coveredFrom && <p className="usage-partial">{describePartialUsage(overview.coveredFrom, today)}</p>}
       <div className="usage-overview">
         <div className="rec-card usage-total">
           <div>

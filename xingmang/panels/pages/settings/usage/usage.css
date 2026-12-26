@@ -46,3 +46,5 @@
 .usage-bars:has(button:hover) button.labeled:not(:hover) > span { opacity: 0; }
 .usage-bars small { position: absolute; left: 50%; translate: -50% 0; bottom: -26px; font-size: 13px; color: var(--ink-3); white-space: nowrap; }
 .usage-bars small.today { color: var(--ink); font-weight: 600; }
+
+.usage-partial { margin-bottom: 14px; font-size: 14px; color: var(--ink-3); }
