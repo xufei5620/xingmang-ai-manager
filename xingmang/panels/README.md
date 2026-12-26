@@ -57,7 +57,7 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 ## 做一页的步骤
 
 1. 在 [`testing/mockup-pages.md`](testing/mockup-pages.md) 找到这一页的画面和界面稿里的源码文件。
-2. `testing/mockup-states.json` 已经写好 496 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
+2. `testing/mockup-states.json` 已经写好 504 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
 3. 建 `pages/<页面>/`，照首页分成画面、参数类型、纯逻辑、样式四份，示例数据放 `fixtures/`。
 4. 在 `preview/scenarios.ts` 用同一个画面名登记，写清点哪个按钮打开。软件一打开就要在的弹窗用 `dialog`、`panel`，不要只试点出来的那种。
 5. 跑比对。没通过就看 `--out` 文件夹里的“差别”图，红的地方就是不一样的。
