@@ -11,7 +11,7 @@ export type TakeUp =
   | { readonly kind: 'resend' }
   /** 该重来一次，可是客户原来的话已经给不出来了。 */
   | { readonly kind: 'retype' }
-  /** 要先充值、装工具，或者说不准发没发出去：打开给客户看，由对话里的那张卡片说。 */
+  /** 要先充值、装工具，说不准发没发出去，或者再发可能再扣一次钱：打开给客户看，由对话里的那张卡片说。 */
   | { readonly kind: 'look' }
 
 function offers(cause: Omit<StopCause, 'providerName'>, action: NoticeActionId): boolean {
@@ -40,5 +40,7 @@ export function decideTakeUp({ detail, outgoing, rechargedBalanceLabel }: Pick<O
   const action = resumeAction(stop.hasProgress)
   if (!stop.byCustomer && !recharged && !offers(stop, action)) return { kind: 'look' }
   if (action === 'continue') return { kind: 'continue' }
+  // 请求已经发出去的，再发一次可能再扣一次钱。那句话写在对话里的卡片上，由客户看过再点。
+  if (stop.requestSent) return { kind: 'look' }
   return last?.messages.some(({ role }) => role === 'user') ? { kind: 'retry', turnId: last.turnId } : { kind: 'retype' }
 }

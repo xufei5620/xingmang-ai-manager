@@ -27,12 +27,19 @@ describe('taking up a conversation that was cut off', () => {
   })
 
   it('leaves it to the card in the conversation when something else has to happen first', () => {
-    for (const code of ['TOOL_NOT_INSTALLED', 'UNAUTHENTICATED', 'MODEL_UNAVAILABLE', 'CONTEXT_FULL', 'BACKEND_GUARD_BLOCKED'] as const) {
+    for (const code of ['TOOL_NOT_INSTALLED', 'UNAUTHENTICATED', 'MODEL_UNAVAILABLE', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'SEND_UNCONFIRMED'] as const) {
       expect(decideTakeUp({ detail: failed(code, false) }), code).toEqual({ kind: 'look' })
     }
     expect(decideTakeUp({ detail: failed('INSUFFICIENT_BALANCE', false) })).toEqual({ kind: 'look' })
     expect(decideTakeUp({ detail: failed('INSUFFICIENT_BALANCE', false), rechargedBalanceLabel: '￥10.00' })).toEqual({ kind: 'retry', turnId: 't1' })
     expect(decideTakeUp({ detail: failed('INSUFFICIENT_BALANCE', true), rechargedBalanceLabel: '￥10.00' })).toEqual({ kind: 'continue' })
+  })
+
+  it('does not send a request again by itself once it had left, because that may charge twice', () => {
+    const failure = { code: 'NETWORK_ERROR' as const, customerMessage: '出错了', retryable: true }
+    expect(decideTakeUp({ detail: stopped({ failure, hasProgress: false, requestSent: true }) })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: stopped({ failure, hasProgress: false, requestSent: false }) })).toEqual({ kind: 'retry', turnId: 't1' })
+    expect(decideTakeUp({ detail: stopped({ failure, hasProgress: true, requestSent: true }) })).toEqual({ kind: 'continue' })
   })
 
   it('never says anything into a conversation that is busy, finished or not read yet', () => {
