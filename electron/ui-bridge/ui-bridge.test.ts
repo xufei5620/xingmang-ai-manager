@@ -38,7 +38,8 @@ type _BillingBackward = AssertTrue<AssertAssignable<BillingDomainService, CoreBi
 type _ChatForward = AssertTrue<AssertAssignable<CoreChatDomainService, ChatDomainService>>
 type _ChatBackward = AssertTrue<AssertAssignable<ChatDomainService, CoreChatDomainService>>
 type _BridgeForward = AssertTrue<AssertAssignable<XingmangUiBridgeApi, XingmangUiApi>>
-type _BridgeBackward = AssertTrue<AssertAssignable<XingmangUiApi, XingmangUiBridgeApi>>
+// 各领域由用到它的页面文件自己并进 UiDomainApis，这个程序里看不到那些 .tsx；领域契约由 sync-ui-contracts 的用例逐字对。
+type _BridgeBackward = AssertTrue<AssertAssignable<Omit<XingmangUiApi, 'domains'>, Omit<XingmangUiBridgeApi, 'domains'>>>
 
 const TEST_URL_POLICY: ApplicationUrlPolicy = {
   rendererRoot: 'C:\\app\\dist-panels',

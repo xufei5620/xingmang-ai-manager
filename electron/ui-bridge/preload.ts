@@ -138,6 +138,9 @@ const uiDomainMethods = {
 
   // 设置（settings）
 
+  // 账号头像（avatars）
+  avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
+
   // 软件更新（updates）
 
   // 帮助和诊断（diagnostics）

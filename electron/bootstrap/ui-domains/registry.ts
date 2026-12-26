@@ -46,6 +46,9 @@
 
 // 设置（settings）
 
+// 账号头像（avatars）
+export { createAvatarsRuntime as avatars } from './avatars'
+
 // 软件更新（updates）
 
 // 帮助和诊断（diagnostics）

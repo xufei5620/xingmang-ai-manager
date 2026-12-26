@@ -2,61 +2,27 @@ import path from 'node:path'
 import { isRecord } from '../input-guards'
 import { ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
 import { savedAccountId, savedAccountOrigin } from '../saved-accounts'
-
-// 与 xingmang/core/avatar-contract.ts 同构，由 account-avatar.test.ts 做编译期对齐校验。
-export type AvatarPresetId = 'owl' | 'crane' | 'pink' | 'mail' | 'news' | 'tidy'
-
-export type AvatarView =
-  | { readonly kind: 'initial' }
-  | { readonly kind: 'preset'; readonly id: AvatarPresetId }
-  | { readonly kind: 'image'; readonly imageUrl: string }
-
-export type AvatarErrorCode = 'UNAUTHENTICATED' | 'INVALID_INPUT' | 'UNREADABLE' | 'SAVE_FAILED'
-
-export type AvatarResult<T> =
-  | { readonly ok: true; readonly data: T }
-  | {
-      readonly ok: false
-      readonly error: {
-        readonly code: AvatarErrorCode
-        readonly customerMessage: string
-        readonly retryable: boolean
-      }
-    }
-
-export interface SavedAccountAvatar {
-  readonly savedAccountId: string
-  readonly avatar: AvatarView
-}
-
-export interface LegacyAvatarImport {
-  readonly imported: number
-  readonly skipped: number
-}
-
-export interface AvatarAdapter {
-  getAvatar(): Promise<AvatarResult<AvatarView>>
-  setAvatar(input: AvatarView): Promise<AvatarResult<AvatarView>>
-  listSavedAvatars(): Promise<AvatarResult<ReadonlyArray<SavedAccountAvatar>>>
-  importLegacyAvatars(input: {
-    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: string }>
-  }): Promise<AvatarResult<LegacyAvatarImport>>
-}
+import type { UiAvatar, UiAvatarErrorCode, UiAvatarPresetId, UiLegacyAvatarEntry, UiLegacyAvatarImport } from '../ui-bridge/core/avatar-contract'
 
 export interface AvatarOwner {
   readonly origin: string
   readonly userId: number
 }
 
-export interface AvatarAdapterOptions {
-  /** 每个账号一个文件，文件名是站点和账号的散列。 */
+export interface AvatarStoreOptions {
+  /** 每个账号一个文件，文件名是站点和账号的散列（savedAccountId）。 */
   readonly directory: string
-  /** 这个安装包认的账号站；旧头像里别的站点一律不收。 */
+  /** 认得的账号站；旧头像里别的站点一律不收。 */
   readonly allowedOrigins: ReadonlyArray<string>
-  currentOwner(): AvatarOwner | null
-  listSavedOwners(): Promise<ReadonlyArray<AvatarOwner>>
   /** 把 PNG 解开再重新压一遍；解不开交 null。主进程里是 createAvatarRecompressor(nativeImage)。 */
   recompress(png: Buffer): Buffer | null
+}
+
+export interface AvatarStore {
+  /** 读不出来抛 UNREADABLE，没设过是名字首字。 */
+  read(savedAccountId: string): Promise<UiAvatar>
+  write(owner: AvatarOwner, avatar: UiAvatar): Promise<UiAvatar>
+  importLegacy(entries: ReadonlyArray<UiLegacyAvatarEntry>): Promise<UiLegacyAvatarImport>
 }
 
 interface NativeImageLike {
@@ -69,20 +35,21 @@ interface NativeImageLike {
 
 export const avatarImageSize = 256
 const fileLabel = '本机头像'
+const unreadableMessage = '头像读取失败，可重新设置'
+export const savedAccountIdPattern = /^[0-9a-f]{64}$/
 const pngDataUrlPrefix = 'data:image/png;base64,'
 const maximumDataUrlLength = 512 * 1024
 const maximumFileBytes = maximumDataUrlLength + 256
-const maximumLegacyEntries = 64
-const presetIds: Readonly<Record<AvatarPresetId, true>> = { owl: true, crane: true, pink: true, mail: true, news: true, tidy: true }
+const presetIds: Readonly<Record<UiAvatarPresetId, true>> = { owl: true, crane: true, pink: true, mail: true, news: true, tidy: true }
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82])
 
-class AvatarError extends Error {
-  constructor(readonly code: AvatarErrorCode, message: string, readonly retryable = false) {
+export class AvatarError extends Error {
+  constructor(readonly code: UiAvatarErrorCode, message: string) {
     super(message)
   }
 }
 
-function isPresetId(value: unknown): value is AvatarPresetId {
+function isPresetId(value: unknown): value is UiAvatarPresetId {
   return typeof value === 'string' && Object.hasOwn(presetIds, value)
 }
 
@@ -113,7 +80,8 @@ export function createAvatarRecompressor(images: NativeImageLike): (png: Buffer)
   }
 }
 
-function parseView(value: unknown): AvatarView | null {
+/** 界面交过来的和磁盘上读到的都过这一道，不认识的一律 null。 */
+export function parseAvatar(value: unknown): UiAvatar | null {
   if (!isRecord(value)) return null
   if (value.kind === 'initial' && hasExactKeys(value, ['kind'])) return { kind: 'initial' }
   if (value.kind === 'preset' && hasExactKeys(value, ['kind', 'id']) && isPresetId(value.id)) return { kind: 'preset', id: value.id }
@@ -139,40 +107,47 @@ export function parseLegacyAvatar(key: string, value: string, allowedOrigins: Re
   }
 }
 
-export function createAvatarAdapter(options: AvatarAdapterOptions): AvatarAdapter {
+export function createAvatarStore(options: AvatarStoreOptions): AvatarStore {
   const allowedOrigins = options.allowedOrigins.map(savedAccountOrigin)
   let queue: Promise<unknown> = Promise.resolve()
 
-  function fileFor(owner: AvatarOwner): string {
-    return path.join(options.directory, `${savedAccountId(owner.origin, owner.userId)}.json`)
+  function fileFor(id: string): string {
+    if (!savedAccountIdPattern.test(id)) throw new AvatarError('UNREADABLE', unreadableMessage)
+    return path.join(options.directory, `${id}.json`)
   }
 
-  async function read(owner: AvatarOwner): Promise<AvatarView> {
+  function run<T>(operation: () => Promise<T>): Promise<T> {
+    const next = queue.then(operation, operation)
+    queue = next.catch(() => undefined)
+    return next
+  }
+
+  async function read(id: string): Promise<UiAvatar> {
     let parsed: unknown
     try {
-      const content = await readSafeUtf8File(fileFor(owner), fileLabel, maximumFileBytes)
+      const content = await readSafeUtf8File(fileFor(id), fileLabel, maximumFileBytes)
       if (content === null) return { kind: 'initial' }
       parsed = JSON.parse(content)
     } catch {
-      throw new AvatarError('UNREADABLE', '头像读取失败，可重新设置')
+      throw new AvatarError('UNREADABLE', unreadableMessage)
     }
-    const view = isRecord(parsed) && parsed.version === 1 ? parseView(parsed.avatar) : null
-    if (!view) throw new AvatarError('UNREADABLE', '头像读取失败，可重新设置')
-    return view
+    const avatar = isRecord(parsed) && parsed.version === 1 ? parseAvatar(parsed.avatar) : null
+    if (!avatar) throw new AvatarError('UNREADABLE', unreadableMessage)
+    return avatar
   }
 
-  async function write(owner: AvatarOwner, view: AvatarView): Promise<void> {
+  async function save(id: string, avatar: UiAvatar): Promise<void> {
     try {
       ensureSafeDataDirectory(options.directory, fileLabel)
-      await writeAtomicSafeUtf8File(fileFor(owner), JSON.stringify({ version: 1, avatar: view }), fileLabel)
+      await writeAtomicSafeUtf8File(fileFor(id), JSON.stringify({ version: 1, avatar }), fileLabel)
     } catch {
-      throw new AvatarError('SAVE_FAILED', '头像保存失败，请重试', true)
+      throw new AvatarError('SAVE_FAILED', '头像保存失败，请重试')
     }
   }
 
   // The renderer already crops to the final size, but its bytes are never stored as they came: the
   // picture is decoded and encoded again here, which drops metadata and anything appended to the file.
-  function rebuildImage(imageUrl: string): AvatarView {
+  function rebuildImage(imageUrl: string): UiAvatar {
     const source = readAvatarPng(imageUrl)
     let rebuilt: Buffer | null = null
     try {
@@ -181,78 +156,35 @@ export function createAvatarAdapter(options: AvatarAdapterOptions): AvatarAdapte
       rebuilt = null
     }
     const rebuiltUrl = rebuilt && `${pngDataUrlPrefix}${rebuilt.toString('base64')}`
-    if (!rebuiltUrl || !readAvatarPng(rebuiltUrl)) throw new AvatarError('INVALID_INPUT', '图片已损坏，请更换图片')
+    if (!rebuiltUrl || !readAvatarPng(rebuiltUrl)) throw new AvatarError('IMAGE_DAMAGED', '图片已损坏，请更换图片')
     return { kind: 'image', imageUrl: rebuiltUrl }
   }
 
-  function run<T>(operation: () => Promise<T>): Promise<AvatarResult<T>> {
-    const next = queue.then(async (): Promise<AvatarResult<T>> => {
-      try {
-        return { ok: true, data: await operation() }
-      } catch (error) {
-        const known = error instanceof AvatarError ? error : new AvatarError('SAVE_FAILED', '头像保存失败，请重试', true)
-        return { ok: false, error: { code: known.code, customerMessage: known.message, retryable: known.retryable } }
-      }
-    })
-    queue = next
-    return next
-  }
-
-  /** 在排队之前就认定是谁的，排队时换了账号也不会存到后来那个人名下。 */
-  function runForOwner<T>(operation: (owner: AvatarOwner) => Promise<T>): Promise<AvatarResult<T>> {
-    const owner = options.currentOwner()
-    return run(async () => {
-      if (!owner) throw new AvatarError('UNAUTHENTICATED', '请先登录')
-      return operation(owner)
-    })
-  }
-
   return {
-    getAvatar() {
-      return runForOwner(read)
-    },
-    setAvatar(input) {
-      return runForOwner(async (owner) => {
-        const view = parseView(input)
-        if (!view) throw new AvatarError('INVALID_INPUT', '头像无效，请重新选择')
-        const next = view.kind === 'image' ? rebuildImage(view.imageUrl) : view
-        await write(owner, next)
-        return next
-      })
-    },
-    listSavedAvatars() {
-      return run(async () => {
-        const avatars: SavedAccountAvatar[] = []
-        for (const owner of await options.listSavedOwners()) {
-          // 一张读不出来就画首字，不耽误账号列表。
-          const avatar = await read(owner).catch((): AvatarView => ({ kind: 'initial' }))
-          avatars.push({ savedAccountId: savedAccountId(owner.origin, owner.userId), avatar })
+    read: (id) => run(() => read(id)),
+    write: (owner, avatar) => run(async () => {
+      const next = avatar.kind === 'image' ? rebuildImage(avatar.imageUrl) : avatar
+      await save(savedAccountId(owner.origin, owner.userId), next)
+      return next
+    }),
+    importLegacy: (entries) => run(async () => {
+      let imported = 0
+      for (const entry of entries) {
+        const legacy = parseLegacyAvatar(entry.key, entry.value, allowedOrigins)
+        if (!legacy) continue
+        const id = savedAccountId(legacy.owner.origin, legacy.owner.userId)
+        // 在 1.0 里设过的（包括改回首字）不能被旧的盖回去，所以重复带多少次都一样。
+        if (localPathPresentSync(fileFor(id))) continue
+        let avatar: UiAvatar
+        try {
+          avatar = rebuildImage(legacy.imageUrl)
+        } catch {
+          continue
         }
-        return avatars
-      })
-    },
-    importLegacyAvatars(input) {
-      return run(async () => {
-        if (!isRecord(input) || !hasExactKeys(input, ['entries']) || !Array.isArray(input.entries) || input.entries.length > maximumLegacyEntries) {
-          throw new AvatarError('INVALID_INPUT', '旧头像数据无效')
-        }
-        let imported = 0
-        for (const entry of input.entries as unknown[]) {
-          if (!isRecord(entry) || typeof entry.key !== 'string' || typeof entry.value !== 'string') continue
-          const legacy = parseLegacyAvatar(entry.key, entry.value, allowedOrigins)
-          // 在 1.0 里设过的（包括改回首字）不能被旧的盖回去，所以重复带多少次都一样。
-          if (!legacy || localPathPresentSync(fileFor(legacy.owner))) continue
-          let view: AvatarView
-          try {
-            view = rebuildImage(legacy.imageUrl)
-          } catch {
-            continue
-          }
-          await write(legacy.owner, view)
-          imported += 1
-        }
-        return { imported, skipped: input.entries.length - imported }
-      })
-    },
+        await save(id, avatar)
+        imported += 1
+      }
+      return { imported, skipped: entries.length - imported }
+    }),
   }
 }
