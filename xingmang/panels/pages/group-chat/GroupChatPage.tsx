@@ -77,7 +77,7 @@ function PreparingGroup({ group, inspection, onCancel }: { group: GroupChatView;
             )
           })}
         </div>
-        <footer><span>{describeOmitted(group.omitted, known?.secretFiles ?? [])}</span><Button onClick={onCancel}>取消</Button></footer>
+        <footer><span>{describeOmitted(group.omitted, group.secretFilesIncluded ? [] : known?.secretFiles ?? [])}</span><Button onClick={onCancel}>取消</Button></footer>
       </div>
     </>
   )
