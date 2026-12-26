@@ -65,6 +65,51 @@ describe('conversations after a restart', () => {
     expect(f.resumedIds.at(-1)).toBe('native-' + id)
   })
 
+  it('shows a long new turn once, however many pages of the record it fills', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    await f.chat.dispose()
+    const now = new Date(Date.now() + 60_000).toISOString()
+    const later = Array.from({ length: 7 }, (_, step) => said(9, 'assistant', { messageId: 'native-step-' + step, createdAt: now }))
+    const history = record([said(1, 'user'), said(1, 'assistant'), said(9, 'user', { createdAt: now }), ...later])
+    const again = f.build({ history })
+    take(await again.sendMessage(f.input(id, 'second')))
+    await vi.waitFor(() => expect(again.getActiveTurnCount()).toBe(0))
+    const shown: string[] = []
+    let before: string | undefined
+    do {
+      const { messages, historyPagination } = take(await again.getConversation({ conversationId: id, limit: 3, ...(before ? { beforeMessageId: before } : {}) }))
+      expect(messages.length).toBeGreaterThan(0)
+      shown.unshift(...messages.map(({ content }) => content))
+      before = historyPagination?.nextBeforeMessageId ?? undefined
+    } while (before)
+    expect(shown).toEqual(['user 1', 'assistant 1', '只作为模拟消息，不能进索引', '好的'])
+  })
+
+  it('stops a slow reader, and waits until it is gone, before the account changes', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    await f.send(id)
+    await f.idle()
+    await f.chat.dispose()
+    let closed = false
+    const history = vi.fn<NativeChatHistory>((_lease, { signal }) => new Promise(resolve => {
+      signal!.addEventListener('abort', () => setTimeout(() => {
+        closed = true
+        resolve({ ok: false, error: { code: 'CONVERSATION_READ_FAILED', chatErrorCode: 'CONVERSATION_READ_FAILED', customerMessage: '读取失败', retryable: true } })
+      }, 20))
+    }))
+    const again = f.build({ history })
+    const opened = again.getConversation({ conversationId: id })
+    await vi.waitFor(() => expect(history).toHaveBeenCalledOnce())
+    await again.quiesce()
+    expect(closed).toBe(true)
+    expect(await opened).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(history).toHaveBeenCalledOnce()
+  })
+
   it('is all still there when the same customer signs in again after the sign-in ran out', async () => {
     const approval = { approvalId: 'a', toolName: 'bash', summary: '查看状态', arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'] as const }
     const history = record([said(1, 'user'), said(1, 'assistant')])
@@ -338,7 +383,43 @@ describe('keeping the index small', () => {
     expect(performance.now() - start).toBeLessThan(1500)
   })
 
-  it('reads the first version, and refuses one from the future', async () => {
+  it('never starts an old number again, and keeps no more of it than that', async () => {
+    const f = fixture(answer)
+    const id = await f.create()
+    for (let number = 0; number < 25; number += 1) {
+      take(await f.chat.sendMessage(f.input(id, 'number-' + number)))
+      await f.idle()
+    }
+    const [saved] = (await f.store.read(account)).conversations
+    expect(saved.receipts.some(({ requestId }) => requestId === 'number-0')).toBe(false)
+    expect(saved.retiredRequests).toHaveLength(12 * (25 - saved.receipts.length))
+    const sent = f.beginTurn.mock.calls.length
+    const again = f.build()
+    for (const chat of [f.chat, again]) {
+      await chat.getConversation({ conversationId: id })
+      expect(await chat.submitTurn(f.input(id, 'number-0'), 'remote')).toMatchObject({ outcome: 'unknown' })
+    }
+    expect(f.beginTurn).toHaveBeenCalledTimes(sent)
+    expect((await f.store.read(account)).conversations[0]).toMatchObject({ activeTurnId: null, lastStopReason: null })
+  })
+
+  it('gives up the oldest fingerprints before the file gets too big', async () => {
+    const f = fixture()
+    await f.create()
+    const index = await f.store.read(account)
+    const [item] = index.conversations
+    const full = '0123456789ab'.repeat(50_000)
+    index.conversations = [
+      { ...structuredClone(item), conversationId: 'old', updatedAt: '2025-01-01T00:00:00.000Z', retiredRequests: 'aaaaaaaaaaaa' + full },
+      { ...structuredClone(item), conversationId: 'new', updatedAt: '2025-01-02T00:00:00.000Z', retiredRequests: full },
+    ]
+    tidyNativeChatIndex(index)
+    expect(index.conversations.map(({ retiredRequests }) => retiredRequests.length / 12)).toEqual([30_000, 50_000])
+    expect(index.conversations[0].retiredRequests.startsWith('0123')).toBe(true)
+    expect(() => encodeNativeChatIndex(account, index)).not.toThrow()
+  })
+
+  it('reads the earlier versions, and refuses one from the future', async () => {
     const f = fixture()
     await f.create()
     const index = await f.store.read(account)
@@ -347,12 +428,15 @@ describe('keeping the index small', () => {
       const payload = { version, siteId: 'xm', userId: 314, index: content }
       return JSON.stringify({ ...payload, checksum: createHash('sha256').update(JSON.stringify(payload)).digest('hex') }) + '\n'
     }
-    const old = { ...index, conversations: index.conversations.map(({
+    const second = { ...index, conversations: index.conversations.map(({ retiredRequests: _, ...item }) => item) }
+    expect(decodeNativeChatIndex(account, file(2, second))).toEqual(index)
+    expect(() => decodeNativeChatIndex(account, file(2, index))).toThrow()
+    const old = { ...second, conversations: second.conversations.map(({
       titleSource: _a, pinned: _b, preview: _c, folderIdentity: _d, lastStopRequestSent: _e, ...item
     }) => item) }
     expect(decodeNativeChatIndex(account, file(1, old))).toEqual(index)
     expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
-    expect(() => decodeNativeChatIndex(account, file(3, index))).toThrow()
+    expect(() => decodeNativeChatIndex(account, file(4, index))).toThrow()
   })
 })
 

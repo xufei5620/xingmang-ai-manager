@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, indexEntry, optionFields } from './service-conversations'
+import { isRetired } from './service-index-tidy'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
 import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
@@ -94,6 +95,7 @@ export function journal(
       const item = indexEntry(draft, conversationId)
       const found = item.receipts.find(r => r.requestId === clientRequestId)
       if (found) return replay(found, request)
+      if (isRetired(item, clientRequestId)) throw new UnconfirmedSend()
       checkRoom(item, room)
       if (item.activeTurnId) reject('TURN_ALREADY_RUNNING')
       item.activeTurnId = receipt.turnId

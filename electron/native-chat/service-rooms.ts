@@ -23,6 +23,8 @@ export interface ChatRoom {
   earlier: 'unread' | 'more' | 'none'
   /** Where to go on reading. Our own notes in between are unknown to the tool. */
   anchor: string | null
+  /** When the first thing here was said that did not come from the tool's record. The record may tell it too. */
+  since?: string
   usage: ChatContextUsage
   /** The last answer that was given in full while this app was running. */
   answer?: { text: string; turnId: string }
@@ -73,6 +75,7 @@ function turnsBefore(messages: readonly ChatMessageRecord[], time: string): Chat
 export function createRooms({ scope, store, history, questions, busy }: RoomDependencies) {
   const rooms = new Map<string, ChatRoom>()
   const reading = new Map<string, Promise<void>>()
+  let stop = new AbortController()
 
   /**
    * Turns that nothing runs any more: the app was closed in between. This is
@@ -116,16 +119,17 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     })
   }
 
-  async function read(lease: UiAccountLease, room: ChatRoom, limit: number): Promise<void> {
+  async function read(lease: UiAccountLease, room: ChatRoom, limit: number, signal: AbortSignal): Promise<void> {
     const { record } = room
     const newest = room.earlier === 'unread'
     if (!history || !record.nativeSessionId) {
       room.earlier = 'none'
       return
     }
+    scope.check(lease)
     const result = await history(lease, {
       providerId: record.providerId === 'dsh' ? 'deepseek' : record.providerId, nativeSessionId: record.nativeSessionId,
-      projectFolder: record.projectPath, limit, ...(room.anchor ? { beforeMessageId: room.anchor } : {}),
+      projectFolder: record.projectPath, limit, signal, ...(room.anchor ? { beforeMessageId: room.anchor } : {}),
     })
     scope.check(lease)
     // It may have been removed, or lost its session, while we were reading.
@@ -136,9 +140,10 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     if (!result.ok) throw new ServiceFault(toChatUiError(result.error))
     const page = result.data
     // What was said since the app started is already here, more completely
-    // than the tool tells it, and must not show up a second time.
-    const since = newest ? (room.messages[0] ?? room.live?.stream.messages()[0])?.createdAt : undefined
-    const older = since ? turnsBefore(page.messages, since) : newest ? explain(page.messages, current) : page.messages
+    // than the tool tells it, and must not show up a second time. It may take
+    // more than one page to get past it.
+    if (newest) room.since = (room.messages[0] ?? room.live?.stream.messages()[0])?.createdAt
+    const older = room.since ? turnsBefore(page.messages, room.since) : newest ? explain(page.messages, current) : page.messages
     const from = page.hasEarlier ? page.messages[0]?.createdAt : undefined
     const until = room.messages[0]?.createdAt
     const notes = (await questions?.read(lease, record.conversationId) ?? []).filter(note => (!from || note.createdAt >= from)
@@ -153,7 +158,13 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const id = room.record.conversationId
     const running = reading.get(id)
     if (running) return running
-    const work = read(lease, room, limit).finally(() => { if (reading.get(id) === work) reading.delete(id) })
+    const { signal } = stop
+    async function readOn(): Promise<void> {
+      const { length } = room.messages
+      do await read(lease, room, limit, signal)
+      while (room.earlier === 'more' && room.messages.length === length)
+    }
+    const work = readOn().finally(() => { if (reading.get(id) === work) reading.delete(id) })
     reading.set(id, work)
     return work
   }
@@ -186,7 +197,14 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     }
   }
 
-  return { rooms, open, settle, page }
+  /** A slow reader keeps a tool open. Nobody waits for it any more. */
+  async function stopReading(): Promise<void> {
+    stop.abort()
+    stop = new AbortController()
+    await Promise.allSettled(reading.values())
+  }
+
+  return { rooms, open, settle, page, stopReading }
 }
 
 export type ChatRooms = ReturnType<typeof createRooms>

@@ -30,8 +30,9 @@ const firstVersionKeys = [
   ...preferenceKeys, 'conversationId', 'nativeSessionId', 'providerId', 'billingSourceKind', 'title', 'projectLabel',
   'projectFolder', 'projectPath', 'createdAt', 'activeTurnId', 'lastStopReason', 'lastStopHasProgress', 'receipts',
 ]
-const conversationKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
-const currentVersion = 2
+const secondVersionKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
+const conversationKeys = [...secondVersionKeys, 'retiredRequests']
+const currentVersion = 3
 
 function invalid(): never {
   throw new NativeChatIndexError('invalid')
@@ -187,6 +188,7 @@ function validateIndex(value: unknown): asserts value is NativeChatIndex {
     array(item.receipts, available)
     available -= item.receipts.length
     validateReceipts(item.receipts, item.activeTurnId)
+    if (typeof item.retiredRequests !== 'string' || !/^(?:[0-9a-f]{12})*$/.test(item.retiredRequests)) invalid()
   }
 }
 
@@ -206,13 +208,14 @@ export function encodeNativeChatIndex(owner: Owner, index: NativeChatIndex): str
 }
 
 // Checks nothing beyond what it needs: the result is validated like any other.
-function upgrade(index: unknown): unknown {
+function upgrade(index: unknown, version: 1 | 2): unknown {
   if (!isRecord(index) || !Array.isArray(index.conversations)) invalid()
   return {
     ...index, conversations: index.conversations.map(item => {
-      fields(item, firstVersionKeys)
+      fields(item, version === 1 ? firstVersionKeys : secondVersionKeys)
+      if (version === 2) return { ...item, retiredRequests: '' }
       return {
-        ...item, titleSource: item.title === '新对话' ? 'default' : 'customer', pinned: false, preview: null, folderIdentity: null,
+        ...item, retiredRequests: '', titleSource: item.title === '新对话' ? 'default' : 'customer', pinned: false, preview: null, folderIdentity: null,
         // It was not recorded then. Rather warn once too often about a charge.
         lastStopRequestSent: item.lastStopReason !== null,
       }
@@ -229,11 +232,11 @@ export function decodeNativeChatIndex(owner: Owner, content: string): NativeChat
     invalid()
   }
   if (!isRecord(value)) invalid()
-  const version = value.version === 1 ? 1 : currentVersion
+  const version = value.version === 1 || value.version === 2 ? value.version : currentVersion
   // Round-trip the complete private format, including the expected owner,
   // to reject duplicate keys, unexpected fields and future schema versions.
   if (!isRecord(value.index) || serialize(owner, value.index, version) !== content) invalid()
-  const index = version === 1 ? upgrade(value.index) : value.index
+  const index = version === 1 || version === 2 ? upgrade(value.index, version) : value.index
   validateIndex(index)
   return index
 }

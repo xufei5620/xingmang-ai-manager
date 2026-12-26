@@ -27,7 +27,7 @@ const question: NativeChatQuestionRequestedEvent = {
   ],
 }
 
-function fixture(unattended = false) {
+function fixture(options: { unattended?: boolean; plans?: boolean } = {}) {
   const events: ChatDomainEvent[] = []
   const guard = {
     respondApproval: vi.fn<NativeChatGuard['respondApproval']>(async ({ approvalId, decision }) =>
@@ -38,7 +38,7 @@ function fixture(unattended = false) {
   const onChange = vi.fn()
   let current = true
   const prompts = createNativeChatPrompts({
-    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(), unattended,
+    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(), ...options,
     isCurrent: () => current, isAccountCurrent: () => current,
     now: () => '2026-12-20T01:00:00Z', emit: event => events.push(event), onChange,
   })
@@ -627,20 +627,30 @@ describe('native chat interactive prompts', () => {
     })
   })
 
-  it('refuses deletions and plans of turns that were not sent from the home page', async () => {
+  it('refuses deletions and plans of turns that nobody watches at this computer', async () => {
     const deletion = { ...permission, toolName: 'fileChange', arguments: { changes: [{ path: path.join(process.cwd(), 'package.json'), kind: { type: 'delete' } }] } }
     const plan = { ...permission, toolName: 'ExitPlanMode', arguments: { plan: '计划' } }
     const home = fixture()
     home.add(deletion)
     expect(home.pending()).toMatchObject({ approval: { kind: 'delete-file', complete: true } })
     for (const event of [deletion, plan]) {
-      const p = fixture(true)
+      const p = fixture({ unattended: true, plans: false })
       p.add(event)
       expect(p.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
       expect(await p.respond(p.allow())).toMatchObject({ ok: false })
       expect(p.guard.respondApproval).not.toHaveBeenCalled()
       expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
     }
+  })
+
+  it('lets teamwork and group chats delete a named file after a yes, but has no card for their plans', async () => {
+    const p = fixture({ plans: false })
+    p.add({ ...permission, toolName: 'fileChange', arguments: { changes: [{ path: path.join(process.cwd(), 'package.json'), kind: { type: 'delete' } }] } })
+    expect(p.pending()).toMatchObject({ approval: { kind: 'delete-file', complete: true } })
+    expect(await p.respond(p.allow())).toMatchObject({ ok: true })
+    const other = fixture({ plans: false })
+    other.add({ ...permission, toolName: 'ExitPlanMode', arguments: { plan: '计划' } })
+    expect(other.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
   })
 
   it('puts a plan before the customer, and turns it into nothing but leaving plan mode', async () => {

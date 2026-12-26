@@ -20,6 +20,7 @@ import type { NativeChatAttachments } from './service-attachments'
 import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
+import { isRetired } from './service-index-tidy'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { checkFields, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
 import { createNativeChatStream, type NativeChatStream, type NativeChatStreamResult } from './service-stream'
@@ -331,6 +332,7 @@ function begin(
     if (!record) reject('CONVERSATION_NOT_FOUND')
     const receipt = record.receipts.find(item => item.requestId === requestId)
     if (receipt) return replay(receipt, request)
+    if (isRetired(record, requestId)) throw new UnconfirmedSend()
     if (!room) reject('CONVERSATION_NOT_FOUND')
     checkRoom(record, room)
     if (room.editing || room.live) reject('TURN_ALREADY_RUNNING')
@@ -392,7 +394,8 @@ function begin(
       },
     })
     prompts = createNativeChatPrompts({
-      ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease), unattended: origin !== 'home',
+      ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
+      unattended: origin === 'remote' || origin === 'automation', plans: origin === 'home',
       emit: event => { observe(event); scope.emit(event) },
       onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
       onQuestion: (request, given, state) => {
@@ -463,6 +466,9 @@ function begin(
   }
 }
 
+/** Quitting has to go on holding, also when the account changes on the way out. */
+export type NativeChatHoldUntil = 'switched' | 'released'
+
 const heldMessage = '正在切换账号或准备退出，这一条没有发出去，请稍后再发。'
 
 type TurnMethods = Pick<ChatDomainService, 'sendMessage' | 'stopTurn' | 'respondInteractiveRequest'>
@@ -495,11 +501,16 @@ export function createTurns(deps: TurnDeps) {
     for (const [cancel, by] of [...waiting.get(conversationId) ?? []]) if (!origin || by === origin) cancel()
   }
 
-  const holds = new Set<symbol>()
+  const holds = new Map<symbol, NativeChatHoldUntil>()
 
-  async function receipt(lease: UiAccountLease, conversationId: string, requestId: string) {
-    return (await store.read(lease)).conversations.find(item => item.conversationId === conversationId)
-      ?.receipts.find(item => item.requestId === requestId)
+  /** What became of a message that went out before, if it did. */
+  async function earlier(lease: UiAccountLease, request: Submission): Promise<Accepted | null> {
+    const { conversationId, clientRequestId } = request.input
+    const item = (await store.read(lease)).conversations.find(entry => entry.conversationId === conversationId)
+    const receipt = item?.receipts.find(entry => entry.requestId === clientRequestId)
+    if (receipt) return replay(receipt, request)
+    if (item && isRetired(item, clientRequestId)) throw new UnconfirmedSend()
+    return null
   }
 
   async function submit(
@@ -525,14 +536,14 @@ export function createTurns(deps: TurnDeps) {
         if (running.digest !== request.digest) reject('INVALID_INPUT')
         return running.result
       }
-      const previous = await receipt(lease, conversationId, clientRequestId)
-      if (previous) return replay(previous, request)
+      const previous = await earlier(lease, request)
+      if (previous) return previous
       reject('TURN_ALREADY_RUNNING')
     }
     if (holds.size) {
       // Asked about a message that did go out, the answer is still what became of it.
-      const previous = await receipt(lease, conversationId, clientRequestId)
-      if (previous) return replay(previous, request)
+      const previous = await earlier(lease, request)
+      if (previous) return previous
       reject('BACKEND_GUARD_BLOCKED', heldMessage)
     }
     const turn = begin(deps, unclosed, lease, request, origin, extras, () => {
@@ -581,12 +592,14 @@ export function createTurns(deps: TurnDeps) {
   }
   return {
     methods, respond,
-    hold() {
+    hold(until: NativeChatHoldUntil = 'switched') {
       const id = Symbol('hold')
-      holds.add(id)
+      holds.set(id, until)
       return () => { holds.delete(id) }
     },
-    letGo: () => holds.clear(),
+    accountSwitched() {
+      for (const [id, until] of [...holds]) if (until === 'switched') holds.delete(id)
+    },
     /** Ends whatever runs in this conversation and says whether its tool is gone. */
     async halt(conversationId: string, origin: NativeChatTurnOrigin) {
       const turn = active.get(conversationId)
