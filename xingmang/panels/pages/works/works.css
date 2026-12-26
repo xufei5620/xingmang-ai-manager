@@ -1,0 +1,20 @@
+/* 我的作品：打开以后整块都是它 */
+.work-page { position: absolute; inset: 0; }
+/* 作品的图标底色浅，线条用深色，深色界面里底色不变，线条也不变 */
+.work-page .xm-app-tile { color: #22375a; }
+.work-frame { position: absolute; left: 20px; right: 20px; top: 66px; bottom: 18px; border-radius: 18px; overflow: hidden; background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 10px 30px #12294d14; }
+.work-message { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; background: var(--card); }
+.work-message > b { margin-top: 8px; font-size: 16px; }
+.work-message > span { color: var(--ink-3); }
+.work-message > .xm-button { margin-top: 10px; }
+.work-busy { display: grid; }
+.work-busy svg { animation: xm-spin 1.1s linear infinite; }
+
+/* 对话右边的成果 */
+.work-result { height: 100%; display: flex; flex-direction: column; overflow: hidden; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
+.work-result-bar { height: 54px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 12px; }
+.xm-app .work-result-bar .folder { height: 36px; margin-left: 4px; }
+.work-result-preview { position: relative; flex: 1; min-height: 0; margin: 0 12px 12px; border-radius: 13px; overflow: hidden; box-shadow: 0 0 0 1px var(--line-2); }
+.work-result-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 12px; }
+.work-result-list small { font-size: 12px; color: var(--ink-3); }
+.work-result-list > p { padding: 12px; color: var(--ink-3); }

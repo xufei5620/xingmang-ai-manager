@@ -102,6 +102,8 @@ export interface PreviewPage {
   /** 停在这一页时左边亮哪一项，不写就是 `id`。例如一段对话亮的是历史对话，开发票亮的是设置里的订单发票。 */
   highlightId?: string
   overHero?: boolean
+  /** 左侧栏收成图标的页面，例如打开的作品。左侧栏里本来就有的应用不用写。 */
+  insideApp?: boolean
   /** 从别处点进来时画什么。 */
   enter?(context: PreviewContext): ReactNode
   scenarios: Readonly<Record<string, PreviewScenario>>
@@ -114,6 +116,7 @@ interface PreviewPageParts<Data> {
   highlightId?: string
   /** 页面顶上是一张大图时写上，窗口按钮换成垫在图上的样子。 */
   overHero?: boolean
+  insideApp?: boolean
   /** 从别处点进来时用的示例数据；画面没写自己的 `data` 时也用它。 */
   data: Data
   /** 键是界面稿里的画面名。 */
@@ -122,11 +125,12 @@ interface PreviewPageParts<Data> {
   draw(data: Data, context: PreviewContext): ReactNode
 }
 
-export function definePreviewPage<Data>({ id, place, highlightId, overHero, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
+export function definePreviewPage<Data>({ id, place, highlightId, overHero, insideApp, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
   return {
     id,
     place,
     overHero,
+    insideApp,
     highlightId,
     enter: (context) => draw(usual, context),
     scenarios: Object.fromEntries(Object.entries(scenarios).map(([name, { data = usual, ...look }]) => (
