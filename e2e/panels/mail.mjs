@@ -22,6 +22,40 @@ export default function register({ check, open }) {
     }
   })
 
+  check('the daily report scrolls right down to the edge of the window and leaves the blank below the last mail', async (page) => {
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1440, height: 600 }]) {
+      await page.setViewportSize(viewport)
+      await openMail('应用4_邮件汇报_4今日汇报')
+      const gaps = await page.evaluate(() => {
+        const main = document.querySelector('main.xm-main').getBoundingClientRect()
+        const report = document.querySelector('.mail-report')
+        const view = getComputedStyle(report).overflowY === 'auto' ? report : report.querySelector('.mail-main .xm-scroll-view')
+        const scrolls = view.scrollHeight > view.clientHeight + 1
+        view.scrollTop = view.scrollHeight
+        const last = [...view.querySelectorAll('.mail-entry, .mail-side')].map((element) => element.getBoundingClientRect().bottom)
+        return { scrolls, belowView: main.bottom - view.getBoundingClientRect().bottom, belowLast: main.bottom - Math.max(...last) }
+      })
+      const label = `${viewport.width}x${viewport.height} ${JSON.stringify(gaps)}`
+      assert.equal(gaps.scrolls, true, label)
+      assert.ok(gaps.belowView <= 1, label)
+      assert.ok(gaps.belowLast >= 16, label)
+    }
+  })
+
+  check('the whole explanation can be read before agreeing, even in the smallest window', async (page) => {
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }]) {
+      await page.setViewportSize(viewport)
+      await openMail('应用4_邮件汇报_3隐私过滤')
+      const text = page.locator('.mail-start p').first()
+      assert.match(await text.textContent(), /发件人和收件时间不会发送。.*可以随时关闭并删除本机的汇报。$/)
+      assert.equal(await text.evaluate((element) => element.scrollHeight <= element.clientHeight + 1 && element.scrollWidth <= element.clientWidth + 1), true)
+      const agree = page.getByRole('button', { name: '同意并开始' })
+      await agree.scrollIntoViewIfNeeded()
+      const box = await agree.boundingBox()
+      assert.ok(box.y >= 0 && box.y + box.height <= viewport.height, JSON.stringify(box))
+    }
+  })
+
   check('the customer connects a mailbox, agrees and gets the first report', async (page) => {
     await openMail('应用4_邮件汇报_1未连接')
     await page.getByRole('button', { name: 'QQ 邮箱' }).click()

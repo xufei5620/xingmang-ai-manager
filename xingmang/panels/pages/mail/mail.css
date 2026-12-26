@@ -24,10 +24,11 @@
 
 /* 今日汇报：左边是要处理的，右边是其余的或点开的那封信 */
 .mail-report, .mail-panel { outline: 0; }
-.mail-report { position: absolute; left: 20px; right: 20px; top: 60px; bottom: 18px; display: grid; grid-template-columns: minmax(0, 600fr) minmax(0, 512fr); gap: 12px; }
+/* 列表一直滚到窗口底边，底下的空放在滚动内容里，不然最后一行会在离底边 18px 的地方被切齐。 */
+.mail-report { position: absolute; left: 20px; right: 20px; top: 60px; bottom: 0; display: grid; grid-template-columns: minmax(0, 600fr) minmax(0, 512fr); gap: 12px; }
 .mail-main, .mail-side { position: relative; }
-.mail-side { top: 2px; height: calc(100% - 2px); }
-.mail-main-body { padding: 2px 8px 8px 4px; }
+.mail-side { top: 2px; height: calc(100% - 20px); }
+.mail-main-body { padding: 2px 8px 26px 4px; }
 .mail-banner { border-radius: 20px; padding: 18px 20px 16px; background: linear-gradient(115deg, #e3eefb, #f3f3f1 58%, #fdecd2); box-shadow: inset 0 0 0 1px #14284a10; }
 .xm-app[data-theme='dark'] .mail-banner { background: linear-gradient(115deg, #1b2b44, #222b3a 58%, #3a3024); box-shadow: inset 0 0 0 1px #ffffff12; }
 .mail-banner > div { display: flex; align-items: center; gap: 9px; font-size: 14px; height: 22px; }
@@ -279,10 +280,11 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
   .mail-report { display: block; overflow: hidden auto; scrollbar-width: none; }
   .mail-report .mail-main, .mail-report .mail-main > .xm-scroll, .mail-report .mail-main > .xm-scroll > .xm-scroll-view { position: static; }
   .mail-report .mail-main .xm-scroll-view { overflow: visible; }
-  .mail-report .mail-side { top: 0; height: 420px; margin: 8px 8px 8px 4px; }
+  .mail-report .mail-main-body { padding-bottom: 8px; }
+  .mail-report .mail-side { top: 0; height: 420px; margin: 8px 8px 26px 4px; }
   .mail-report.reading { overflow: hidden; }
   .mail-report.reading .mail-main { display: none; }
-  .mail-report.reading .mail-side { height: calc(100% - 4px); margin: 2px 1px; }
+  .mail-report.reading .mail-side { height: calc(100% - 22px); margin: 2px 1px; }
   .mail-credential, .mail-privacy { flex-direction: column; align-items: center; padding-inline: 0; gap: 24px; }
   .mail-credential > section, .mail-privacy > section { flex: none; width: 100%; }
   .mail-credential-side { width: 100%; max-width: 556px; }
