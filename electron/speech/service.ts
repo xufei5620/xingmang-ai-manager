@@ -41,6 +41,8 @@ export interface SpeechServiceParts<TPort> {
   readonly models: SpeechModelStore
   readonly recognizer: RecognizerProcess<TPort>
   readonly microphone: MicrophoneAccess
+  /** 主窗口现在看得见。 */
+  isOwnerVisible(): boolean
   createAudioChannel(): { readonly recorder: TPort, readonly recognizer: TPort }
   openRecorder(audio: TPort, events: RecorderEvents): RecorderHandle
   watchOwner(listener: (change: SpeechOwnerChange) => void): () => void
@@ -61,6 +63,8 @@ interface Dictation {
   listening: boolean
   /** 作废了：后到的结果一律不要。 */
   dropped: boolean
+  /** 还没开成，主窗口就收起来了。 */
+  hidden: boolean
   text: string
   heard: boolean
   startedAt: number
@@ -183,17 +187,28 @@ export function createSpeechServiceFromParts<TPort>(parts: SpeechServiceParts<TP
 
   function onOwnerChange(dictation: Dictation, change: SpeechOwnerChange): void {
     if (dictation.dropped) return
-    if (change === 'away' && dictation.listening) {
-      void finish(dictation, speechNotices.hidden)
-      return
+    if (change === 'away') {
+      if (dictation.listening) {
+        void finish(dictation, speechNotices.hidden)
+        return
+      }
+      dictation.hidden = true
+      notice = speechNotices.hidden
     }
     drop(dictation)
     emitState()
   }
 
-  /** 还没开成就停了：换了账号，或者客户自己不要了。 */
+  /** 当面看一眼主窗口还看得见，不只等它的通知：点听写那一刻它可能就已经收着。 */
+  function inView(dictation: Dictation): boolean {
+    if (!dictation.dropped && !parts.isOwnerVisible()) onOwnerChange(dictation, 'away')
+    return !dictation.dropped
+  }
+
+  /** 还没开成就停了：换了账号，窗口收起来了，或者客户自己不要了。 */
   function interrupted(dictation: Dictation): VoiceResult<never> {
-    return sameSession(dictation.lease, parts.currentLease()) ? speechErrors.notListening : speechErrors.accountSwitched
+    if (!sameSession(dictation.lease, parts.currentLease())) return speechErrors.accountSwitched
+    return dictation.hidden ? unavailable(speechNotices.hidden) : speechErrors.notListening
   }
 
   /** 开录音窗口，等到真的在录。返回空就是开成了。 */
@@ -205,8 +220,6 @@ export function createSpeechServiceFromParts<TPort>(parts: SpeechServiceParts<TP
         drop(dictation)
       }
       dictation.abandon = () => resolve(interrupted(dictation))
-      dictation.unwatch = parts.watchOwner((change) => onOwnerChange(dictation, change))
-      if (dictation.dropped) return
       const channel = parts.createAudioChannel()
       try {
         dictation.stream = recognizer.open(channel.recognizer, {
@@ -345,14 +358,18 @@ export function createSpeechServiceFromParts<TPort>(parts: SpeechServiceParts<TP
       const { lease } = admitted
       const dictation: Dictation = {
         lease, recorder: null, stream: null, unwatch: () => undefined, abandon: () => undefined,
-        listening: false, dropped: false, text: '', heard: false, startedAt: now(), quietSince: null, finishing: null,
+        listening: false, dropped: false, hidden: false, text: '', heard: false, startedAt: now(), quietSince: null, finishing: null,
       }
       // 先占住位置：等系统问客户的那一会儿里再点一次，不会开出第二个。
       current = dictation
       notice = null
+      // 问授权之前就看着窗口：客户可能放着系统那个框不点，先把星芒收起来。
+      dictation.unwatch = parts.watchOwner((change) => onOwnerChange(dictation, change))
+      if (dictation.dropped) dictation.unwatch()
       const permission = microphone.permission()
-      const allowed = permission === 'allowed' || (permission === 'ask' && await microphone.ask().catch(() => false))
-      if (dictation.dropped || !sameSession(lease, parts.currentLease())) {
+      let allowed = permission === 'allowed'
+      if (permission === 'ask' && inView(dictation)) allowed = await microphone.ask().catch(() => false)
+      if (!inView(dictation) || !sameSession(lease, parts.currentLease())) {
         drop(dictation)
         return interrupted(dictation)
       }

@@ -2,7 +2,7 @@ import { desktopPackageBucketOrigin } from '../desktop-package-bucket'
 
 /**
  * 语音包里的两个文件。大小和 SHA-256 写死在这里，下载完、每次加载前都按这两个数核。
- * 换模型就改这张表；许可和来源在 changes 分片和“开源许可”里另有一份，要一起改。
+ * scripts/sync-speech-models-cos.cjs 照同一份数字把它们搬进存储桶，换模型两边一起改，目录也换下一个号。
  *
  * - SenseVoiceSmall：听写用的模型，FunASR 出品，FunASR Model License v1.1。许可要求写明来源和作者、
  *   保留模型名字，文件名不要改成别的。
@@ -29,15 +29,9 @@ export const speechDetectorModel: SpeechModelFile = {
 /** 小的在前：大的下完时整个语音包就齐了。 */
 export const speechModelFiles: readonly SpeechModelFile[] = [speechDetectorModel, speechVoiceModel]
 
-/**
- * 待定：语音包还没放进星芒的存储桶，放在桶里哪个目录也没定。为空时整个听写回报“没开放”，入口不显示。
- *
- * 放好以后把目录填在这里（例如 `xingmang/offline/speech/1`，两个文件放在它下面，名字照上面的表），
- * 并在 desktop-package-bucket.ts 的 validateDesktopBucketUrl 允许的目录里加上 `speech`，
- * model-files.test.ts 会核对这两处对得上。
- */
-export const speechModelBucketDirectory: string | null = null
+/** 存储桶里放这两个文件的目录。desktop-package-bucket.ts 的 validateDesktopBucketUrl 只放行写在它名单里的目录。 */
+const bucketDirectory = 'xingmang/offline/speech/1'
 
-export function speechModelUrl(file: SpeechModelFile, bucketDirectory: string): string {
+export function speechModelUrl(file: SpeechModelFile): string {
   return `${desktopPackageBucketOrigin}/${bucketDirectory}/${file.name}`
 }
