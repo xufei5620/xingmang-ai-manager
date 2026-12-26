@@ -2,20 +2,35 @@ import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
-import type { ChatDomainService, ChatSendMessageInput, UiAccountLease } from './service-contract'
+import type {
+  ChatDomainService, ChatInteractiveResponseInput, ChatInteractiveResponseResult, ChatProjectFolderRef, ChatSendMessageInput,
+  UiAccountLease,
+} from './service-contract'
 import { checkRoom, createConversations, type ChatRoom } from './service-conversations'
 import { createNativeChatFolders } from './service-folders'
 import { createNativeChatIndexStore } from './service-index'
-import type { NativeChatIndexStore, NativeChatRuntimeFactory } from './service-model'
+import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory } from './service-model'
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory, type NativeChatRuntimeDependencies } from './service-runtime'
-import { createChatScope, failure, type ChatResult } from './service-scope'
+import { createChatScope, failure, reject, take, validId, type ChatResult } from './service-scope'
 import {
-  createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnOrigin,
+  createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
 } from './service-turns'
 
 export type { NativeChatActiveTurn, NativeChatSubmitOutcome, NativeChatTurnOrigin }
 
+/** For `internal/` only. It takes and returns full paths, so nothing here may be offered to a renderer. */
+export interface NativeChatHostedAccess {
+  submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
+  grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
+  restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
+  respond(input: ChatInteractiveResponseInput, reason?: string): Promise<ChatResult<ChatInteractiveResponseResult>>
+  halt(conversationId: string): Promise<ChatResult<{ stoppedTurnId: string | null; toolClosed: boolean }>>
+  /** `null` if none has been given in full while this app was running. */
+  latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | null>>
+}
+
 export interface NativeChatService extends ChatDomainService {
+  readonly hosted: NativeChatHostedAccess
   getActiveTurnCount(): number
   /** What is still running and who asked for it, for the reminder before quitting. */
   getActiveTurns(): readonly NativeChatActiveTurn[]
@@ -43,7 +58,13 @@ interface Host {
 }
 
 export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChatAccountModels>[0] &
-  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment'>
+  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment'> & {
+    /** Conversations that must never show up in the list on the home page keep their own index. */
+    hidden?: boolean
+  }
+
+// The index holds 2,000 at most. Nobody can tidy up conversations they cannot see.
+const hiddenRecords = 1_000
 
 export function createNativeChatService(options: NativeChatServiceOptions): NativeChatService {
   const models = createNativeChatAccountModels(options)
@@ -51,7 +72,8 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
   return createChatDomain({
     currentLease: options.currentLease,
     chooseFolder: options.chooseFolder,
-    store: createNativeChatIndexStore(root),
+    store: createNativeChatIndexStore(options.hidden ? path.join(root, 'native-chat-hidden') : root),
+    keepRecords: options.hidden ? hiddenRecords : undefined,
     listAccountModels: models.listAccountModels,
     createRuntime: createNativeChatRuntimeFactory({ ...options, ...models }),
     defaultProjectPath: lease => path.join(root, 'native-chat', 'v1', lease.siteId, 'user-' + lease.userId, 'workspace'),
@@ -63,6 +85,7 @@ interface ChatDependencies extends Host {
   listAccountModels: NativeChatCatalogDeps['listAccountModels']
   defaultProjectPath(lease: UiAccountLease): string
   createRuntime: NativeChatRuntimeFactory
+  keepRecords?: number
   now?: () => string
 }
 
@@ -102,7 +125,26 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     },
   })
   const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime })
-  const conversations = createConversations({ scope, rooms, store, catalog, folders, busy: turns.busy })
+  const { restore, ...conversations } = createConversations({
+    scope, rooms, store, catalog, folders, busy: turns.busy, keepRecords: deps.keepRecords,
+  })
+  function room(id: string): ChatRoom {
+    const found = validId(id) ? rooms.get(id) : undefined
+    return found ?? reject('CONVERSATION_NOT_FOUND')
+  }
+  const hosted: NativeChatHostedAccess = {
+    submitTurn: turns.submitTurn, respond: turns.respond,
+    grantFolder: projectPath => scope.scoped(async lease => take(folders.grant(lease, projectPath))),
+    restore: (id, projectPath) => scope.scoped(async lease => {
+      if (!validId(id)) reject('INVALID_INPUT')
+      return restore(lease, id, projectPath)
+    }),
+    halt: id => scope.scoped(async () => {
+      room(id)
+      return turns.halt(id)
+    }),
+    latestAnswer: id => scope.scoped(async () => room(id).answer ?? null),
+  }
 
   let transition = 0
   let draining: Promise<void> | undefined
@@ -121,7 +163,8 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
     selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods,
-    subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list, submitTurn: turns.submitTurn,
+    subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
+    submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,
     async toolsChanged() {
       catalog.forget()
       const lease = scope.getLease()

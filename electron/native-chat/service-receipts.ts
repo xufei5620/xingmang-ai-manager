@@ -11,7 +11,8 @@ export interface Submission {
   digest: string
 }
 
-export function submission(value: ChatSendMessageInput): Submission {
+/** `extra` stands for everything that belongs to this message but is not part of the input. */
+export function submission(value: ChatSendMessageInput, extra?: string): Submission {
   checkFields(value, ['clientRequestId', 'conversationId', 'text', 'attachments', 'skillIds', ...optionFields])
   if (!validId(value.conversationId) || typeof value.clientRequestId !== 'string' ||
       !/^[a-zA-Z0-9-]{1,64}$/.test(value.clientRequestId) || typeof value.text !== 'string' ||
@@ -36,7 +37,9 @@ export function submission(value: ChatSendMessageInput): Submission {
     conversationId: value.conversationId, clientRequestId: value.clientRequestId,
     text: value.text, modelId, reasoningEffort, permissionMode, interactionMode, fastMode,
   }
-  return { input, digest: createHash('sha256').update(JSON.stringify(input)).digest('hex') }
+  const hash = createHash('sha256').update(JSON.stringify(input))
+  if (extra) hash.update('\0' + extra)
+  return { input, digest: hash.digest('hex') }
 }
 
 // The interface shows this one apart from an ordinary refusal: the message may
@@ -70,7 +73,7 @@ export function replay(previous: ChatSendReceipt, request: Submission): Accepted
 
 export function journal(
   store: NativeChatIndexStore, scope: ChatScope, lease: UiAccountLease, room: ChatRoom,
-  request: Submission, selection: ServicePreferences,
+  request: Submission, selection: ServicePreferences, keepPermission = false,
 ) {
   const { conversationId, clientRequestId } = request.input
   const receipt: ChatSendReceipt = {
@@ -115,7 +118,8 @@ export function journal(
         if (!details.nativeSessionId || (item.nativeSessionId && item.nativeSessionId !== details.nativeSessionId)) reject('BACKEND_GUARD_BLOCKED')
         item.nativeSessionId = details.nativeSessionId
       } else if (status === 'accepted') {
-        Object.assign(item, selection, { lastStopReason: null, lastStopHasProgress: false })
+        const { permissionMode } = keepPermission ? item : selection
+        Object.assign(item, selection, { permissionMode, lastStopReason: null, lastStopHasProgress: false })
         pending.status = 'accepted'
       } else {
         if (status === 'unused') {

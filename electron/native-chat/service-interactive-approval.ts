@@ -8,14 +8,23 @@ import type {
 } from './service-contract'
 import type { NativeChatApprovalRequestedEvent } from './types'
 
+/** Full path, for the main process only. It must never reach the interface or a log. */
+export interface NativeWriteTarget {
+  readonly absolutePath: string
+  readonly change: 'create' | 'modify'
+}
+
 interface FileScope {
   readonly item: ChatApprovalFileItem
+  readonly target: NativeWriteTarget
   readonly unchanged: () => boolean
 }
 
 export interface NativeApproval {
   readonly toolName: string
   readonly approval: ChatApprovalDetails
+  /** Set only if the request writes exactly these files and nothing else. */
+  readonly writeTargets: readonly NativeWriteTarget[] | null
   readonly unchanged: () => boolean
 }
 
@@ -99,6 +108,8 @@ function fileScope(project: string | undefined, args: Record<string, unknown>, m
   if (!proof) return null
   return {
     item: { displayName: relative.split(path.sep).join('/'), outsideProjectFolder: false },
+    // Whatever the tool calls it, adding a file that exists replaces it.
+    target: { absolutePath: target, change: fs.existsSync(target) ? 'modify' : 'create' },
     unchanged: () => fileIdentity(project, target, mayCreate) === proof,
   }
 }
@@ -202,13 +213,14 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     complete = !!networkHost
   }
 
+  complete = complete && !event.detailsTruncated && completeDetails(args) && event.allowedDecisions.includes('allow-once')
   return {
-    toolName, unchanged: () => (scopes ?? []).every(scope => scope.unchanged()),
+    toolName, writeTargets: complete && kind === 'edit-file' && scopes ? scopes.map(scope => scope.target) : null,
+    unchanged: () => (scopes ?? []).every(scope => scope.unchanged()),
     approval: {
       kind, files: (scopes ?? []).map(scope => scope.item), trashDisposition: 'unknown',
       ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(aiPurpose ? { aiPurpose } : {}),
-      showCommandReasons, queuePosition: 1, queueTotal: 1,
-      complete: complete && !event.detailsTruncated && completeDetails(args) && event.allowedDecisions.includes('allow-once'),
+      showCommandReasons, queuePosition: 1, queueTotal: 1, complete,
     },
   }
 }

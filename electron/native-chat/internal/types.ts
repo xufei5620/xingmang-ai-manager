@@ -55,9 +55,8 @@ export interface HostedChatResumeInput extends OwnedConversation {
   readonly projectPath: string | null
 }
 
+/** PNG, JPEG or WebP, told by its content. At most 8 per message and 2 MB each. */
 export interface HostedChatImage {
-  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
-  /** Already checked by the caller. The type is checked again against the first bytes. */
   readonly bytes: Uint8Array
 }
 
@@ -130,7 +129,12 @@ interface TurnScope extends EventScope {
   readonly clientRequestId: string
 }
 
-/** A port hears only of the turns that it has sent itself. */
+/**
+ * A port hears only of the turns that it has sent itself. Every turn that has
+ * started ends with exactly one of `completed`, `stopped` and `failed`, once
+ * its tool has been closed. `toolClosed: false` means that it could not be
+ * proven gone and may still be writing.
+ */
 export type HostedChatEvent =
   | (TurnScope & { readonly type: 'turn-started' })
   | (TurnScope & { readonly type: 'text' | 'reasoning'; readonly messageId: string; readonly delta: string })
@@ -143,9 +147,9 @@ export type HostedChatEvent =
     })
   | (TurnScope & { readonly type: 'question-opened'; readonly request: ChatQuestionPromptRequest })
   | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string })
-  | (TurnScope & { readonly type: 'completed'; readonly answer: string; readonly contextUsage: ChatContextUsage })
-  | (TurnScope & { readonly type: 'stopped'; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
-  | (TurnScope & { readonly type: 'failed'; readonly error: HostedChatError; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
+  | (TurnScope & { readonly type: 'completed'; readonly toolClosed: boolean; readonly answer: string; readonly contextUsage: ChatContextUsage })
+  | (TurnScope & { readonly type: 'stopped'; readonly toolClosed: boolean; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
+  | (TurnScope & { readonly type: 'failed'; readonly toolClosed: boolean; readonly error: HostedChatError; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
   /** All turns are stopped and earlier leases are refused from here on. */
   | { readonly type: 'account-reset'; readonly origin: HostedChatOrigin; readonly lease: UiAccountLease | null }
 

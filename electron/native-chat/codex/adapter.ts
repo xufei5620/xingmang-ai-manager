@@ -158,6 +158,11 @@ export interface CodexNativeChatAdapterOptions {
   readonly gatewayIdleTimeoutMs?: number
   readonly gatewayRequestTimeoutMs?: number
   readonly resolveAttachment?: NativeChatAttachmentResolver
+  /**
+   * `ask` normally lets Codex write inside the project without a question.
+   * This keeps the sandbox read-only, so that every single write is asked for.
+   */
+  readonly askBeforeEveryWrite?: boolean
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>) => void
 }
 
@@ -332,11 +337,17 @@ function toCodexApprovalPolicy(mode: 'ask' | 'full-access'): 'on-request' | 'nev
   return mode === 'full-access' ? 'never' : 'on-request'
 }
 
-function toCodexThreadSandbox(mode: 'ask' | 'full-access'): 'workspace-write' | 'danger-full-access' {
+function toCodexThreadSandbox(
+  mode: 'ask' | 'full-access', readOnly: boolean,
+): 'read-only' | 'workspace-write' | 'danger-full-access' {
+  if (readOnly) return 'read-only'
   return mode === 'full-access' ? 'danger-full-access' : 'workspace-write'
 }
 
-function toCodexTurnSandboxPolicy(mode: 'ask' | 'full-access', projectFolder: string): Record<string, unknown> {
+function toCodexTurnSandboxPolicy(
+  mode: 'ask' | 'full-access', projectFolder: string, readOnly: boolean,
+): Record<string, unknown> {
+  if (readOnly) return { type: 'readOnly', networkAccess: false }
   if (mode === 'full-access') {
     return { type: 'dangerFullAccess' }
   }
@@ -370,6 +381,7 @@ export function assessAppliedCodexPermission(
   projectFolder: string,
   reported: unknown,
   platform: NodeJS.Platform = process.platform,
+  requireReadOnly = false,
 ): { readonly ok: true; readonly appliedMode: 'ask' | 'full-access' } | { readonly ok: false; readonly appliedMode: 'ask' | 'full-access' } {
   const failResult: { readonly ok: false; readonly appliedMode: 'ask' | 'full-access' } = {
     ok: false,
@@ -434,7 +446,7 @@ export function assessAppliedCodexPermission(
       }
       return { ok: true, appliedMode: 'ask' }
     }
-    if (sandboxType !== 'workspaceWrite') return failResult
+    if (requireReadOnly || sandboxType !== 'workspaceWrite') return failResult
     if (!Array.isArray(rawRoots)) return failResult
     const hasOutOfWorkspaceRoot = rawRoots.some(
       (entry) => typeof entry !== 'string' || !isWithinOrSameWorkspaceFolder(entry, projectFolder, platform),
@@ -444,6 +456,7 @@ export function assessAppliedCodexPermission(
   }
 
   // expectedMode === 'full-access'
+  if (requireReadOnly) return failResult
   if (approvalPolicy !== 'never') return failResult
   if (sandboxType !== 'dangerFullAccess') return failResult
   return { ok: true, appliedMode: 'full-access' }
@@ -793,6 +806,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
   const knownThreadProviders = new Map<string, string>()
 
   const platform = options.platform ?? process.platform
+  const askBeforeEveryWrite = options.askBeforeEveryWrite === true
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   const initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS
   const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
@@ -1358,6 +1372,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         session.projectFolder,
         params,
         platform,
+        askBeforeEveryWrite,
       )
       if (assessment.ok) {
         session.verifiedPermissionMode = assessment.appliedMode
@@ -2083,7 +2098,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       const requestedThreadId = readNonEmptyString(params.input.nativeSessionId)
       const isResume = requestedThreadId !== null
       const approvalPolicy = toCodexApprovalPolicy(requestedPermission)
-      const sandbox = toCodexThreadSandbox(requestedPermission)
+      const sandbox = toCodexThreadSandbox(requestedPermission, askBeforeEveryWrite)
 
       let openReplyRaw: unknown
       if (isResume) {
@@ -2185,6 +2200,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         params.input.projectFolder,
         openReply,
         platform,
+        askBeforeEveryWrite,
       )
       if (!permissionCheck.ok) {
         await stopClientWithGrace(client, 200).catch(() => undefined)
@@ -2407,7 +2423,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           input: turnInputItems,
           approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode),
           approvalsReviewer: 'user',
-          sandboxPolicy: toCodexTurnSandboxPolicy(effectivePermissionMode, session.projectFolder),
+          sandboxPolicy: toCodexTurnSandboxPolicy(effectivePermissionMode, session.projectFolder, askBeforeEveryWrite),
           model: effectiveModelId,
           ...(effectiveEffort ? { effort: effectiveEffort } : {}),
           collaborationMode,
@@ -2583,6 +2599,22 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     }
   }
 
+  // A refusal has no room for a reason in this protocol. A message added to the
+  // running turn is read together with the refusal, in the very next request.
+  async function explainDenial(session: ActiveCodexSession, turn: ActiveCodexTurn, reason: string): Promise<void> {
+    if (!turn.turnId) return
+    try {
+      await session.client.request('turn/steer', {
+        threadId: session.threadId,
+        expectedTurnId: turn.turnId,
+        input: [{ type: 'text', text: `（刚才那一步没有同意。原因：${reason}）`, text_elements: [] }],
+      }, { timeoutMs: 5_000 })
+    } catch {
+      // The refusal itself must reach the tool whether or not it hears why.
+      logEvent('warn', 'native-chat.codex.denial-reason-lost')
+    }
+  }
+
   async function respondApproval(input: NativeChatRespondApprovalInput): Promise<NativeChatRespondApprovalResult> {
     if (input.decision !== 'allow-once' && input.decision !== 'deny') {
       throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', NATIVE_CHAT_GUARD_MESSAGES.allowAlwaysUnsupported)
@@ -2600,6 +2632,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
     let wireReply: unknown
     if (input.decision === 'deny') {
+      if (input.reason?.trim()) await explainDenial(session, turn, input.reason.trim())
       wireReply = declineMethodDefault(pending.method)
     } else {
       switch (pending.method) {

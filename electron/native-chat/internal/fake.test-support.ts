@@ -157,14 +157,14 @@ export function createFakeHostedChatPort(options: FakeHostedChatOptions) {
       complete(answer = streamed) {
         settle('completed', () => {
           conversation.answer = { text: answer, turnId }
-          emit({ ...scope, type: 'completed', answer, contextUsage: { status: 'unknown', reason: 'before-first-reply' } })
+          emit({ ...scope, type: 'completed', toolClosed, answer, contextUsage: { status: 'unknown', reason: 'before-first-reply' } })
         })
       },
       fail(error = failure('PROVIDER_RESPONSE_FAILED')) {
-        settle('failed', () => emit({ ...scope, type: 'failed', error, reason: 'tool-exited', hasProgress: progress }))
+        settle('failed', () => emit({ ...scope, type: 'failed', toolClosed, error, reason: 'tool-exited', hasProgress: progress }))
       },
       stop() {
-        settle('stopped', () => emit({ ...scope, type: 'stopped', reason: 'user-stopped', hasProgress: progress }))
+        settle('stopped', () => emit({ ...scope, type: 'stopped', toolClosed, reason: 'user-stopped', hasProgress: progress }))
       },
     }
     return turn
@@ -177,7 +177,7 @@ export function createFakeHostedChatPort(options: FakeHostedChatOptions) {
       return { outcome: 'not-sent', error: failure('INVALID_INPUT') }
     }
     const { text, permission, images } = input
-    const content = JSON.stringify([text, permission, (images ?? []).map(image => [image.mimeType, ...image.bytes])])
+    const content = JSON.stringify([text, permission, (images ?? []).map(image => [...image.bytes])])
     const previous = conversation.receipts.get(input.clientRequestId)
     if (previous) return previous.content === content ? previous.result : { outcome: 'not-sent', error: failure('INVALID_INPUT') }
     if (conversation.turn) return { outcome: 'not-sent', error: failure('TURN_ALREADY_RUNNING') }

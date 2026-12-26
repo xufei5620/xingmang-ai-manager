@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isRecord, isStringArray } from '../input-guards'
-import { buildNativeApproval } from './service-interactive-approval'
+import { buildNativeApproval, type NativeWriteTarget } from './service-interactive-approval'
 import type { NativeChatGuard } from './guard'
 import type {
   ChatDomainEvent, ChatErrorCode, ChatInteractiveRequest, ChatInteractiveResponseInput,
@@ -26,12 +26,15 @@ export interface NativeChatPromptOptions {
   readonly now: () => string
   readonly emit: (event: ChatDomainEvent) => void
   readonly onChange?: () => void
+  /** Called before the request opens. For callers inside the main process only. */
+  readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null) => void
 }
 
 export interface NativeChatPrompts {
   add(event: PromptEvent): void
   pending(): ChatInteractiveRequest | null
-  respond(input: ChatInteractiveResponseInput): Promise<Response>
+  /** `reason` is told to the AI together with a denial. */
+  respond(input: ChatInteractiveResponseInput, reason?: string): Promise<Response>
   close(reason?: 'completed'): void
 }
 
@@ -174,7 +177,8 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
     const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
     if (event.type === 'approval-requested') {
-      const { approval, toolName, unchanged } = buildNativeApproval(event, options.projectPath)
+      const { approval, toolName, unchanged, writeTargets } = buildNativeApproval(event, options.projectPath)
+      options.onWriteTargets?.(base.requestId, writeTargets)
       queue.push({
         ...ref, questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),
         request: { ...base, kind: 'permission', toolName, approval, allowAlwaysSupported: false },
@@ -190,7 +194,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     onChange?.()
   }
 
-  async function respond(input: ChatInteractiveResponseInput): Promise<Response> {
+  async function respond(input: ChatInteractiveResponseInput, reason?: string): Promise<Response> {
     const current = queue[0]
     if (isAccountCurrent && !isAccountCurrent()) return failed('ACCOUNT_SWITCHED')
     if (!current || current.responding || closed || !options.isCurrent()) return failed('INTERACTIVE_REQUEST_EXPIRED')
@@ -221,7 +225,9 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
           return failed('PERMISSION_MODE_UNSUPPORTED')
         }
         current.responding = true
-        const result = await guard.respondApproval({ ...ref, approvalId: nativeId, decision })
+        const result = await guard.respondApproval({
+          ...ref, approvalId: nativeId, decision, ...(decision === 'deny' && reason ? { reason } : {}),
+        })
         if (!result.ok) error = guardFailure(result.error.code)
         else if (result.data.accepted !== true || result.data.approvalId !== nativeId || result.data.decision !== decision) {
           error = failed('PROVIDER_RESPONSE_FAILED')

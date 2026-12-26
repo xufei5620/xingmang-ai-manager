@@ -1,3 +1,4 @@
+import type { NativeChatAttachmentResolver } from './attachments'
 import type { NativeChatProviderAdapter } from './types'
 import type {
   ChatBillingSourceKind,
@@ -69,4 +70,8 @@ export type NativeChatRuntimeFactory = (input: {
   lease: UiAccountLease
   conversationId: string | null
   isCurrent: () => boolean
+  /** Ask before every single write, also where `ask` would let the tool write inside the project. */
+  askBeforeEveryWrite?: boolean
+  /** For images that the main process hands over together with this turn. */
+  resolveAttachment?: NativeChatAttachmentResolver
 }) => NativeChatRuntime
