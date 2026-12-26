@@ -1,0 +1,516 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createActiveIdentityReader } from './active-identity'
+import * as recoveryFiles from './recovery-files'
+import { createRecoveryInbox } from './recovery-inbox'
+import {
+  createGenerationDesk, GenerationNotSubmitted, GenerationPaused, type GenerationInput, type GenerationReply,
+  type GenerationSendContext,
+} from './generation-desk'
+import { parseGenerationLedgerEntry, parseGenerationRequest } from './generation-records'
+import * as results from './generation-results'
+
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
+const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(12)])
+const hash = (data: Buffer) => createHash('sha256').update(data).digest('hex')
+const folders: string[] = []
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  for (const folder of folders.splice(0)) fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
+})
+
+interface Shared { time: number; revision: number; userId: number; siteId: 'solov' | 'solov-api' }
+
+async function fixture(options: { base?: string; siteId?: Shared['siteId']; userId?: number } = {}) {
+  const base = options.base ?? fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-desk-'))
+  if (!options.base) folders.push(base)
+  const userData = path.join(base, 'app')
+  fs.mkdirSync(userData, { recursive: true })
+  const state: Shared = { time: Date.parse('2026-12-26T00:00:00.000Z'), revision: 1, userId: options.userId ?? 7, siteId: options.siteId ?? 'solov' }
+  const realmId = state.siteId === 'solov' ? 'xm-account' : 'api-account'
+  const identities = createActiveIdentityReader({ siteId: state.siteId, realmId, accountOrigin: 'https://unit.test' }, {
+    getSessionRevision: () => state.revision,
+    getSessionState: () => ({ authenticated: true, account: { userId: state.userId } }),
+  })
+  const inbox = createRecoveryInbox({
+    userData, identities, assertReady() {}, resolveLegacyVideo: async (): Promise<string> => { throw new Error('none') },
+    media: { localVolumes: async () => [path.parse(base).root] },
+    takeover: { hasClassicWork: () => false, mayAlreadyBeStored: async () => false },
+  })
+  const custom = path.join(base, '星芒AI素材')
+  await inbox.takeOver(state.userId)
+  if (!fs.existsSync(path.join(userData, 'media-roots', 'v1', realmId, 'user-' + state.userId, 'roots.json'))) {
+    await inbox.chooseFirstRoot(state.userId, custom)
+  }
+  const waits: number[] = []
+  const wait = vi.fn(async (milliseconds: number, signal: AbortSignal) => {
+    signal.throwIfAborted()
+    waits.push(milliseconds)
+    state.time += milliseconds
+  })
+  const open = () => createGenerationDesk({ capture: inbox.capture, now: () => state.time, wait })
+  const account = (root = custom) => path.join(root, realmId, 'user-' + state.userId)
+  const owner = { siteId: state.siteId, userId: String(state.userId) }
+  const projectId = randomUUID()
+  const requestFile = (key: { projectId: string; requestId: string }, root = custom) =>
+    path.join(account(root), 'requests', 'v1', key.projectId, key.requestId.slice(0, 2), key.requestId + '.json')
+  const entryFile = (key: { projectId: string; requestId: string }) =>
+    path.join(userData, 'budget', 'v1', realmId, 'user-' + state.userId, 'entries', key.projectId, key.requestId.slice(0, 2), key.requestId + '.json')
+  const input = (extra: Partial<GenerationInput> = {}): GenerationInput => ({
+    projectId, operationId: randomUUID(), requestId: randomUUID(), trigger: 'manual', unitCount: 1, ...extra,
+  })
+  const key = (value: GenerationInput) => ({ projectId: value.projectId, requestId: value.requestId! })
+  const request = (value: GenerationInput, root = custom) => parseGenerationRequest(fs.readFileSync(requestFile(key(value), root)), owner, key(value))
+  const entry = (value: GenerationInput) => parseGenerationLedgerEntry(fs.readFileSync(entryFile(key(value))), owner, key(value))
+  return {
+    base, custom, state, inbox, desk: open(), open, wait, waits, account, projectId, input, key, request, entry, requestFile, entryFile,
+    relogin: () => { state.revision += 2 },
+  }
+}
+
+const picture = async (): Promise<GenerationReply> => ({ kind: 'content', files: [png] })
+
+/** Every file with its bytes. */
+function files(directory: string): string[] {
+  if (!fs.existsSync(directory)) return []
+  return fs.readdirSync(directory, { recursive: true, withFileTypes: true }).filter((item) => item.isFile()).map((item) => item.name)
+}
+
+describe('one paid request', () => {
+  it('is recorded on both sides before it is sent, and saved with its row', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+      expect(f.request(value)).toMatchObject({ phase: 'unconfirmed', gatewayRequestId: null })
+      expect(f.entry(value)).toMatchObject({ phase: 'armed', trigger: 'manual', runId: null, settledMicros: null })
+      await context.note({ gatewayRequestId: 'gateway-1' })
+      expect(f.request(value)).toMatchObject({ gatewayRequestId: 'gateway-1' })
+      return { kind: 'content', files: [png, { stream: async (write) => { await write(mp4); return mp4 } }] }
+    })
+    const result = await f.desk.generate(7, value, send)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(result).toMatchObject({ sent: true, request: { phase: 'saved', recovery: null, gatewayRequestId: 'gateway-1' } })
+    expect(result.request.assets.map((asset) => asset.sha256)).toEqual([hash(png), hash(mp4)])
+    for (const asset of result.request.assets) {
+      expect(hash(fs.readFileSync(path.join(f.account(), asset.relativePath)))).toBe(asset.sha256)
+      const row = path.join(f.account(), 'objects', 'v1', asset.objectId.slice(0, 2), asset.objectId + '.json')
+      expect(JSON.parse(fs.readFileSync(row, 'utf8'))).toMatchObject({ relativePath: asset.relativePath, sha256: asset.sha256 })
+    }
+    expect(files(path.join(f.account(), 'stash'))).toEqual([])
+    expect(f.desk.hasActiveRequests()).toBe(false)
+  })
+
+  it('never sends the same request twice, in the same moment or after a restart', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(picture)
+    const clicks = await Promise.allSettled([f.desk.generate(7, value, send), f.desk.generate(7, value, send)])
+    expect(clicks.map((click) => click.status).sort()).toEqual(['fulfilled', 'rejected'])
+    f.relogin()
+    expect(await f.open().generate(7, value, send)).toMatchObject({ sent: false, request: { phase: 'saved' } })
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([1, 2, 3])('sends nothing when write %i of the records fails, and lets the customer try again', async (failing) => {
+    const f = await fixture()
+    const value = f.input()
+    const write = recoveryFiles.writeRecoveryJson
+    let calls = 0
+    vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockImplementation(async (...args) => {
+      if (++calls === failing) throw Object.assign(new Error('denied'), { code: 'EACCES' })
+      return write(...args)
+    })
+    const send = vi.fn(picture)
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow('请求未提交，本次未扣费')
+    expect(send).not.toHaveBeenCalled()
+    if (failing > 1) expect(f.entry(value).phase).toBe('released')
+    if (failing > 2) expect(f.request(value).phase).toBe('not_submitted')
+    await f.desk.generate(7, { ...value, requestId: randomUUID() }, send)
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses before any record when the disk is full or no folder is set', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(picture)
+    const full = createGenerationDesk({
+      capture: f.inbox.capture,
+      readSpace: async () => ({ availableBytes: 1, totalBytes: 2, measuredPath: '/', deviceId: null }),
+    })
+    await expect(full.generate(7, value, send)).rejects.toThrow(/空间不足/)
+    expect(fs.existsSync(f.entryFile(f.key(value)))).toBe(false)
+    fs.renameSync(f.custom, f.custom + '-gone')
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('keeps an unclear result open across restarts and blocks a second order until the customer confirms', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(async (): Promise<GenerationReply> => { throw new Error('socket closed with secret') })
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    expect(f.request(value)).toMatchObject({ phase: 'pending_reconcile', recovery: null })
+    expect(f.entry(value).phase).toBe('armed')
+    expect(fs.readFileSync(f.requestFile(f.key(value)), 'utf8')).not.toContain('secret')
+    f.relogin()
+    const desk = f.open()
+    const again = { ...value, requestId: randomUUID() }
+    await expect(desk.generate(7, again, send)).rejects.toThrow(/还没有核对清楚/)
+    await expect(desk.generate(7, { ...again, trigger: 'mcp', runId: randomUUID(), startNew: true }, send)).rejects.toThrow(/还没有核对清楚/)
+    expect(send).toHaveBeenCalledTimes(1)
+    await desk.generate(7, { ...again, startNew: true }, picture)
+    expect(f.request(value).phase).toBe('pending_reconcile')
+  })
+
+  it.each([{ kind: 'content', files: [] }, { kind: 'task' }] as const)('keeps an answer without a result open ($kind)', async (reply) => {
+    const f = await fixture()
+    const value = f.input()
+    await expect(f.desk.generate(7, value, async () => ({ ...reply, files: [] }))).rejects.toThrow(/没有返回可用的结果/)
+    expect(f.request(value)).toMatchObject({ phase: 'pending_reconcile' })
+  })
+
+  it.each([
+    ['registered', 'not_submitted', 'released'],
+    ['armed', 'pending_reconcile', 'armed'],
+  ] as const)('reads the truth from disk after a power cut at %s', async (entryPhase, requestPhase, finalPhase) => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(async (): Promise<GenerationReply> => {
+      // From here on nothing can be written any more.
+      f.relogin()
+      throw new Error('power cut')
+    })
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    if (entryPhase === 'registered') {
+      const armed = f.entry(value)
+      fs.writeFileSync(f.entryFile(f.key(value)), JSON.stringify({ ...armed, phase: 'registered', armedAt: null, revision: 1 }))
+      fs.unlinkSync(path.join(path.dirname(f.entryFile(f.key(value))), '.' + value.requestId + '.json.bak'))
+    }
+    const { requests } = await f.open().list(7, f.projectId)
+    expect(requests).toMatchObject([{ phase: requestPhase }])
+    expect(f.entry(value).phase).toBe(finalPhase)
+  })
+
+  it('never drops the oldest open request, and treats a damaged record as open', async () => {
+    const f = await fixture()
+    const first = f.input()
+    const lost = async (): Promise<GenerationReply> => { throw new Error('lost') }
+    await expect(f.desk.generate(7, first, lost)).rejects.toThrow()
+    const sample = f.request(first)
+    for (let index = 0; index < 105; index++) {
+      const requestId = randomUUID()
+      const file = f.requestFile({ projectId: f.projectId, requestId })
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, JSON.stringify({ ...sample, requestId, operationId: randomUUID() }))
+    }
+    f.relogin()
+    const desk = f.open()
+    expect((await desk.list(7, f.projectId)).requests).toHaveLength(106)
+    await expect(desk.generate(7, { ...first, requestId: randomUUID() }, picture)).rejects.toThrow(/还没有核对清楚/)
+    const damaged = f.input({ projectId: randomUUID() })
+    fs.mkdirSync(path.dirname(f.requestFile(f.key(damaged))), { recursive: true })
+    fs.writeFileSync(f.requestFile(f.key(damaged)), '{"version":1')
+    expect(await desk.list(7, damaged.projectId)).toEqual({ requests: [], damaged: 1 })
+    await expect(desk.generate(7, { ...damaged, requestId: randomUUID() }, picture)).rejects.toThrow(/还没有核对清楚/)
+    expect(fs.readFileSync(f.requestFile(f.key(damaged)), 'utf8')).toBe('{"version":1')
+  })
+
+  it('keeps two sites, two accounts and two projects apart although every id is the same', async () => {
+    const f = await fixture()
+    const other = await fixture({ base: f.base, siteId: 'solov-api' })
+    const second = await fixture({ base: f.base, userId: 8 })
+    const value = f.input()
+    const send = vi.fn(picture)
+    for (const [desk, userId] of [[f.desk, 7], [other.desk, 7], [second.desk, 8]] as const) {
+      expect(await desk.generate(userId, value, send)).toMatchObject({ sent: true })
+    }
+    expect(await f.desk.generate(7, { ...value, projectId: randomUUID() }, send)).toMatchObject({ sent: true })
+    expect(send).toHaveBeenCalledTimes(4)
+  })
+
+  it('travels with the media folder while the ledger stays, and is not sent again afterwards', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, picture)
+    const scope = await f.desk.standaloneProject(7)
+    const target = path.join(f.base, 'other', '星芒AI素材')
+    await f.inbox.mediaRoots.move(7, target)
+    const send = vi.fn(picture)
+    expect(await f.desk.generate(7, value, send)).toMatchObject({ sent: false })
+    expect(send).not.toHaveBeenCalled()
+    const next = f.input()
+    await f.desk.generate(7, next, send)
+    expect(f.request(next, target).phase).toBe('saved')
+    expect(fs.existsSync(f.requestFile(f.key(next)))).toBe(false)
+    expect(await f.desk.standaloneProject(7)).toBe(scope)
+  })
+})
+
+describe('results that could not be saved', () => {
+  function failStash() {
+    return vi.spyOn(results, 'stashGenerationResult').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+  }
+
+  it('publishes a stashed work later without another order', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(picture)
+    const publish = vi.spyOn(results, 'publishGenerationResult').mockRejectedValueOnce(new Error('denied'))
+    const { request } = await f.desk.generate(7, value, send)
+    expect(request).toMatchObject({ phase: 'save_failed_after_charge', recovery: 'disk' })
+    expect(files(path.join(f.account(), 'stash'))).toHaveLength(1)
+    publish.mockRestore()
+    f.relogin()
+    const saved = await f.open().recover(7, f.key(value))
+    expect(saved).toMatchObject({ phase: 'saved', recovery: null })
+    expect(hash(fs.readFileSync(path.join(f.account(), saved.assets[0].relativePath)))).toBe(hash(png))
+    expect(files(path.join(f.account(), 'stash'))).toEqual([])
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('finishes a publication that stopped between the file and its row', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const write = recoveryFiles.writeRecoveryJson
+    const spy = vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockImplementation(async (file, ...rest) => {
+      if (file.includes(path.join('objects', 'v1'))) throw new Error('power cut')
+      return write(file, ...rest)
+    })
+    await f.desk.generate(7, value, picture)
+    spy.mockRestore()
+    expect(files(path.join(f.account(), 'assets'))).toHaveLength(1)
+    expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
+    expect(files(path.join(f.account(), 'assets'))).toHaveLength(1)
+  })
+
+  it('warns while the only copy is in memory, saves it from there, and does not pretend after a restart', async () => {
+    const f = await fixture()
+    const [first, second] = [f.input(), f.input()]
+    const spy = failStash()
+    expect((await f.desk.generate(7, first, picture)).request.recovery).toBe('memory')
+    await f.desk.generate(7, second, picture)
+    expect(f.desk.hasUnsavedResults()).toBe(true)
+    spy.mockRestore()
+    expect(await f.desk.recover(7, f.key(first))).toMatchObject({ phase: 'saved' })
+    f.relogin()
+    const desk = f.open()
+    await expect(desk.recover(7, f.key(second))).rejects.toThrow(/暂无可恢复/)
+    expect(f.request(second)).toMatchObject({ phase: 'save_failed_after_charge', recovery: null })
+  })
+
+  it('downloads a short-lived address once for two clicks, and forgets it when it has expired', async () => {
+    const f = await fixture()
+    const url = 'https://files.example.test/result?token=secret'
+    const link = async (): Promise<GenerationReply> => ({ kind: 'link', url })
+    const [first, second] = [f.input(), f.input()]
+    await f.desk.generate(7, first, link)
+    await f.desk.generate(7, second, link)
+    expect(fs.readFileSync(f.requestFile(f.key(first)), 'utf8')).not.toContain('secret')
+    const download = vi.fn(async () => ({ status: 200, files: [png] }))
+    const clicks = await Promise.all([f.desk.recover(7, f.key(first), { download }), f.desk.recover(7, f.key(first), { download })])
+    expect(clicks.map((request) => request.phase)).toEqual(['saved', 'saved'])
+    expect(download).toHaveBeenCalledTimes(1)
+    const expired = vi.fn(async () => ({ status: 410, files: [] }))
+    await expect(f.desk.recover(7, f.key(second), { download: expired })).rejects.toThrow(/暂无可恢复/)
+    await expect(f.desk.recover(7, f.key(second), { download: expired })).rejects.toThrow(/暂无可恢复/)
+    expect(expired).toHaveBeenCalledTimes(1)
+  })
+
+  it('fetches by the original task id after a restart, and a refused check never means "not submitted"', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    expect((await f.desk.generate(7, value, send)).request).toMatchObject({ phase: 'pending_reconcile', recovery: 'task', taskId: 'task-1' })
+    f.relogin()
+    const desk = f.open()
+    await expect(desk.recover(7, f.key(value), { task: async () => { throw new Error('403') } })).rejects.toThrow('403')
+    expect(f.request(value)).toMatchObject({ phase: 'pending_reconcile', taskId: 'task-1' })
+    const task = vi.fn(async (): Promise<Buffer[]> => [mp4])
+    expect(await desk.recover(7, f.key(value), { task })).toMatchObject({ phase: 'saved' })
+    expect(task).toHaveBeenCalledWith('task-1', expect.any(AbortSignal))
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows and stores nothing for a login that has ended', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = async (): Promise<GenerationReply> => {
+      f.relogin()
+      return { kind: 'content', files: [png] }
+    }
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    expect(files(path.join(f.account(), 'assets'))).toEqual([])
+    expect(files(path.join(f.account(), 'stash'))).toEqual([])
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'pending_reconcile' }])
+  })
+})
+
+describe('checking the real charge afterwards', () => {
+  const checkedAt = '2026-12-26T01:00:00.000Z'
+
+  it('tells "never charged" from "refunded", and keeps the net amount in the ledger', async () => {
+    const f = await fixture()
+    const failed = async (): Promise<GenerationReply> => ({ kind: 'failed', reason: '内容不符合要求' })
+    const [free, refunded, kept] = [f.input(), f.input(), f.input()]
+    await f.desk.generate(7, free, failed)
+    await f.desk.generate(7, refunded, failed)
+    await f.desk.generate(7, kept, picture)
+    expect(f.request(free).phase).toBe('failed_unverified')
+    await f.desk.settle(7, f.key(free), { debitQuota: 0, refundQuota: 0, checkedAt }, { source: null, micros: 0 })
+    await f.desk.settle(7, f.key(refunded), { debitQuota: 9, refundQuota: 9, checkedAt }, { source: 'API', micros: 0 })
+    await f.desk.settle(7, f.key(kept), { debitQuota: 9, refundQuota: 0, checkedAt }, { source: 'API', micros: 120_000 })
+    expect([free, refunded, kept].map((value) => f.request(value).phase)).toEqual(['failed_confirmed_zero', 'failed_refunded_zero', 'saved'])
+    expect(f.entry(kept)).toMatchObject({ phase: 'settled', settledMicros: 120_000, billingSource: 'API' })
+    await expect(f.desk.settle(7, f.key(kept), { debitQuota: 5, refundQuota: 0, checkedAt }, { source: 'API', micros: 1 })).rejects.toThrow()
+    expect(f.entry(kept).settledMicros).toBe(120_000)
+  })
+
+  it('stays unverified while nothing is proven', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, async () => ({ kind: 'failed', reason: '失败' }))
+    expect(await f.desk.noteRecheck(7, f.key(value), checkedAt)).toMatchObject({ phase: 'failed_unverified', recheckCount: 1, nextCheckAt: checkedAt })
+  })
+})
+
+describe('automatic work', () => {
+  const automatic = (f: Awaited<ReturnType<typeof fixture>>, runId: string, extra: Partial<GenerationInput> = {}) =>
+    f.input({ trigger: 'automation', runId, ...extra })
+
+  it('queues the thirteenth generation of a minute, counts a batch by its size, and keeps the order', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    const queued = vi.fn()
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture, { onQueued: queued })
+    f.state.time += 1000
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 4, trigger: 'mcp' }), picture, { onQueued: queued })
+    expect(queued).not.toHaveBeenCalled()
+    const order: number[] = []
+    const next = (index: number) => f.desk.generate(7, automatic(f, runId), async () => { order.push(index); return picture() }, { onQueued: queued })
+    await Promise.all([next(1), next(2), next(3)])
+    expect(order).toEqual([1, 2, 3])
+    expect(f.waits[0]).toBe(59_000)
+    expect(queued.mock.calls[0]).toEqual([true])
+    expect(queued).toHaveBeenLastCalledWith(false)
+  })
+
+  it('does not reset the minute after a restart or another login, and never queues the customer', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 4 }), picture)
+    f.relogin()
+    const desk = f.open()
+    for (let index = 0; index < 14; index++) await desk.generate(7, f.input(), picture)
+    expect(f.wait).not.toHaveBeenCalled()
+    await desk.generate(7, automatic(f, runId), picture)
+    expect(f.waits).toEqual([60_000])
+  })
+
+  it('does not count a request that was never sent', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    await expect(f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), async () => { throw new GenerationNotSubmitted() })).rejects.toThrow(/未提交/)
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
+    expect(f.wait).not.toHaveBeenCalled()
+  })
+
+  it('stops after three failures in a row and stays stopped after a restart until the customer continues', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    const fail = vi.fn(async (): Promise<GenerationReply> => ({ kind: 'failed', reason: '内容不符合要求' }))
+    const finished = automatic(f, runId)
+    await f.desk.generate(7, automatic(f, runId), fail)
+    await f.desk.generate(7, finished, picture)
+    for (let index = 0; index < 3; index++) await f.desk.generate(7, automatic(f, runId), fail)
+    f.relogin()
+    const desk = f.open()
+    const blocked = desk.generate(7, automatic(f, runId), fail)
+    await expect(blocked).rejects.toMatchObject({ kind: 'failures', reason: '内容不符合要求', message: '连着 3 次没做成，先停下了' })
+    await expect(blocked).rejects.toBeInstanceOf(GenerationPaused)
+    expect(fail).toHaveBeenCalledTimes(4)
+    await desk.continueRun(7, runId)
+    // What this run already finished is handed back, not made again.
+    const send = vi.fn(picture)
+    expect(await desk.generate(7, { ...finished, requestId: randomUUID() }, send)).toMatchObject({ sent: false, request: { phase: 'saved' } })
+    expect(send).not.toHaveBeenCalled()
+    expect(await desk.generate(7, automatic(f, runId), send)).toMatchObject({ sent: true })
+  })
+
+  it('stops after an hour, keeps what is done, and other runs go on', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    const { request } = await f.desk.generate(7, automatic(f, runId), picture)
+    f.state.time += 60 * 60_000
+    await expect(f.desk.generate(7, automatic(f, runId), picture)).rejects.toMatchObject({ kind: 'duration', message: '已经跑了 1 小时，先停下了' })
+    f.relogin()
+    const desk = f.open()
+    await expect(desk.generate(7, automatic(f, runId), picture)).rejects.toMatchObject({ kind: 'duration' })
+    expect(fs.existsSync(path.join(f.account(), request.assets[0].relativePath))).toBe(true)
+    await desk.generate(7, automatic(f, randomUUID()), picture)
+    await desk.continueRun(7, runId)
+    await desk.generate(7, automatic(f, runId), picture)
+  })
+
+  it('cancels everything in line the moment the customer stops it', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    f.wait.mockImplementation((_milliseconds, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
+    const send = vi.fn(picture)
+    const waiting = [8, 8].map((unitCount) => f.desk.generate(7, automatic(f, runId, { unitCount }), send))
+    const settled = Promise.allSettled(waiting)
+    await vi.waitFor(() => expect(f.wait).toHaveBeenCalled())
+    await f.desk.stopRun(7, runId)
+    expect((await settled).map((item) => item.status)).toEqual(['rejected', 'rejected'])
+    await expect(f.desk.generate(7, automatic(f, runId), send)).rejects.toMatchObject({ kind: 'stopped' })
+    expect(send).not.toHaveBeenCalled()
+    await f.desk.generate(7, automatic(f, randomUUID()), send)
+  })
+
+  it('remembers a stop that came before the first request', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    await f.desk.stopRun(7, runId)
+    f.relogin()
+    await expect(f.open().generate(7, automatic(f, runId), picture)).rejects.toMatchObject({ kind: 'stopped' })
+  })
+
+  it('rejects an automatic order without its run or above the batch limit, whatever it claims', async () => {
+    const f = await fixture()
+    const send = vi.fn(picture)
+    await expect(f.desk.generate(7, f.input({ trigger: 'mcp' }), send)).rejects.toThrow()
+    await expect(f.desk.generate(7, automatic(f, randomUUID(), { unitCount: 9 }), send)).rejects.toThrow(/最多/)
+    await expect(f.desk.generate(7, f.input({ unitCount: 0 }), send)).rejects.toThrow()
+    expect(send).not.toHaveBeenCalled()
+  })
+})
+
+describe('generation records with random inputs', () => {
+  it('never accept an extra field, another owner or a foreign path', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, picture)
+    const good = f.request(value)
+    const owner = { siteId: 'solov' as const, userId: '7' }
+    const parse = (record: unknown) => parseGenerationRequest(Buffer.from(JSON.stringify(record)), owner, f.key(value))
+    expect(parse(good)).toEqual(good)
+    fc.assert(fc.property(fc.string({ minLength: 1 }).filter((name) => !(name in good)), fc.jsonValue(), (name, extra) => {
+      expect(() => parse(Object.fromEntries([...Object.entries(good), [name, extra]]))).toThrow()
+    }))
+    fc.assert(fc.property(fc.string().filter((text) => text !== good.assets[0].relativePath), (relativePath) => {
+      expect(() => parse({ ...good, assets: [{ ...good.assets[0], relativePath }] })).toThrow()
+    }))
+    fc.assert(fc.property(fc.webUrl(), (taskId) => { expect(() => parse({ ...good, taskId })).toThrow() }))
+  })
+})
