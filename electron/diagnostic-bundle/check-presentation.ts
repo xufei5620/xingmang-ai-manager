@@ -1,5 +1,6 @@
 import type { DiagnosticItem, DiagnosticsReport } from '../diagnostics'
 import type { DiagnosticFixKind } from '../diagnostic-fixes'
+import { platformCapabilitiesFor } from '../platform-capabilities'
 import type { DiagnosticsCheckIssue, DiagnosticsHealthyItem, DiagnosticsOptionalItem } from '../ui-bridge/core/diagnostics-contract'
 
 // 把一份检测结果分成界面上的三堆：需要处理、可选、正常。只重新排，不重新判断。
@@ -67,9 +68,34 @@ export function resolveCheckFix(item: DiagnosticItem): CheckFixKind | null {
   return null
 }
 
-export function resolveOptionalInstall(item: DiagnosticItem): OptionalInstallId | null {
+/** 检测的是哪台电脑：有些工具在 Mac、Linux 上本软件装不了。 */
+export interface CheckMachine {
+  readonly platform: NodeJS.Platform
+  readonly arch: string
+}
+
+function canInstall(id: OptionalInstallId, { platform, arch }: CheckMachine): boolean {
+  const capabilities = platformCapabilitiesFor(platform, arch)
+  switch (id) {
+    case 'python': return capabilities.pythonRuntimeInstall === 'managed'
+    // Git 在 Mac 上由系统自己的安装程序装，Linux 上要客户用系统的软件包装。
+    case 'git': return capabilities.platform !== 'linux'
+    case 'codex-desktop': return capabilities.codexDesktop.install === 'managed'
+    case 'claude':
+    case 'codex':
+    case 'grok': return capabilities.cliInstall[id] === 'managed'
+  }
+}
+
+function resolveMissingOptional(item: DiagnosticItem): OptionalInstallId | null {
   const id = optionalIds[item.code]
   return id && notInstalled(item) ? id : null
+}
+
+/** 没装、而且本软件替客户装得了的才给“安装”。 */
+export function resolveOptionalInstall(item: DiagnosticItem, machine: CheckMachine): OptionalInstallId | null {
+  const id = resolveMissingOptional(item)
+  return id && canInstall(id, machine) ? id : null
 }
 
 function buildIssue(item: DiagnosticItem): DiagnosticsCheckIssue {
@@ -91,15 +117,17 @@ export interface CheckPresentation {
   readonly healthy: readonly DiagnosticsHealthyItem[]
 }
 
-export function presentCheckItems(items: DiagnosticsReport['items']): CheckPresentation {
+export function presentCheckItems(items: DiagnosticsReport['items'], machine: CheckMachine): CheckPresentation {
   const nodeMissing = items.some((item) => resolveCheckFix(item) === 'install-node')
   const issues: DiagnosticsCheckIssue[] = []
   const optional: DiagnosticsOptionalItem[] = []
   const healthy: DiagnosticsHealthyItem[] = []
   for (const item of items) {
-    const optionalId = resolveOptionalInstall(item)
+    const optionalId = resolveMissingOptional(item)
     if (item.state === 'pass') healthy.push({ id: checkItemId(item.code), name: item.title, detail: item.summary })
-    else if (optionalId) optional.push({ id: optionalId, name: item.title, status: { kind: 'missing' } })
+    else if (optionalId && canInstall(optionalId, machine)) optional.push({ id: optionalId, name: item.title, status: { kind: 'missing' } })
+    // 可选的、又装不了的，不给一个点了一定失败的按钮，也不算毛病，照实写没装。
+    else if (optionalId) healthy.push({ id: checkItemId(item.code), name: item.title, detail: '未安装，不影响使用' })
     // npm 跟着 Node.js 一起装，不让客户看见两件事。
     else if (!(item.code === 'RUNTIME_NPM' && nodeMissing)) issues.push(buildIssue(item))
   }

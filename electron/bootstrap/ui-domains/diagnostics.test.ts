@@ -36,7 +36,7 @@ function logEntry(id: string, overridden: Partial<RuntimeLogEntry> = {}): Runtim
 
 const chatEntry = logEntry('9', { source: 'chat', event: 'chat.failed', level: 'error', message: '客户写的原话', detail: { prompt: '客户写的原话', status: 500 } })
 
-function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }) {
+function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }, platform: NodeJS.Platform = 'win32') {
   const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-support-'))
   directories.push(downloads)
   const support: UiSupportHost = {
@@ -82,7 +82,7 @@ function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccount
   const runtime = createDiagnosticsRuntime({
     support,
     systemService,
-    platform: 'win32',
+    platform,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
     readAccountLease: () => lease,
   } as unknown as UiDomainEnvironment)
@@ -212,6 +212,21 @@ describe('diagnostics domain', () => {
     expect(fixture.events).toContainEqual({ type: 'check-changed', state: expect.objectContaining({ optional: [{ id: 'python', name: 'Python', status: { kind: 'installing', percent: 40 } }] }) })
     expect((await fixture.state()).optional).toEqual([{ id: 'python', name: 'Python', status: { kind: 'installed' } }])
     expect(JSON.stringify(fixture.events)).not.toContain('Alice')
+  })
+
+  it('offers no install button for a tool this computer cannot install', async () => {
+    const missing = [item('RUNTIME_PYTHON', { state: 'warn', details: { installed: false } }), item('RUNTIME_GIT', { state: 'warn', details: { installed: false } })]
+    for (const [platform, offered] of [['win32', ['python', 'git']], ['darwin', ['git']], ['linux', []]] as const) {
+      const fixture = createFixture({ runCheck: async () => report(missing) }, undefined, platform)
+      await fixture.check()
+      const state = await fixture.state()
+      expect(state.optional.map(({ id }) => id), platform).toEqual(offered)
+      expect(state.issues, platform).toEqual([])
+      expect(state.healthy, platform).toHaveLength(2 - offered.length)
+      if (platform === 'win32') continue
+      expect(await fixture.service.installOptional({ itemId: 'python' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+      expect(fixture.systemService.installPythonRuntime).not.toHaveBeenCalled()
+    }
   })
 
   it('clears what belongs to the previous customer when the account changes', async () => {

@@ -58,6 +58,7 @@ export function resolveExportPath(directory: string, fileName: string, exists: (
 export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDomainRuntime<DiagnosticsDomainService> {
   const { support, runtimeLog, systemService } = environment
   const listeners = new Set<(event: DiagnosticsDomainEvent) => void>()
+  const machine = { platform: environment.platform, arch: support.arch }
   let disposed = false
   /** 换了人就加一：上一个人开始的事照做完，结果不写进下一个人的页面。 */
   let person = 0
@@ -82,7 +83,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   }
 
   function checkState(): DiagnosticsCheckState {
-    const presented = presentCheckItems([...items])
+    const presented = presentCheckItems([...items], machine)
     const optional = presented.optional.map((item) => ({ ...item, status: installs.get(item.id as OptionalInstallId) ?? item.status }))
     const known = new Set(optional.map(({ id }) => id))
     return {
@@ -311,8 +312,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       })
     },
     async installOptional({ itemId }) {
-      const item = items.find((candidate) => resolveOptionalInstall(candidate) === itemId)
-      const id = item ? resolveOptionalInstall(item) : null
+      const item = items.find((candidate) => resolveOptionalInstall(candidate, machine) === itemId)
+      const id = item ? resolveOptionalInstall(item, machine) : null
       if (!item || !id) return failed('NOT_FOUND', '该项已安装或不存在，请重新检测', false)
       if (installs.has(id)) return failed('BUSY', '正在安装，请稍候')
       installs.set(id, { kind: 'installing', percent: null })

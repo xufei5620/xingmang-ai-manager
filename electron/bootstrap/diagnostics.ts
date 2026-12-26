@@ -85,6 +85,9 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   let latestDiagnosticsKeys: string[] = []
   /** 换了人就加一：上一个人开始的那次检测，查完也不留下。 */
   let reportOwner = 0
+  // 停掉重新检测时，前一次还在后面跑。它比后一次晚查完，也不能盖掉新的那份。
+  let startedRuns = 0
+  let latestRun = 0
   // 「星芒 AI 网络」一项要说清用的是哪条线路；「自动」走先走的那条没查通时它改查备用那条，并把失败报过来。
   // 各工具「连接设置」、电脑里另外设过的工具地址比的是工具线路（xm 三线路）；历史账号两套是同一套，不另给。
   function diagnosticsToolRoute(siteId: string | undefined): DiagnosticsDependencies['toolRoute'] {
@@ -155,6 +158,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   const diagnosticsService = {
     run: async (options: DiagnosticsRunOptions = {}, onProgress?: (progress: DiagnosticsProgress) => void) => {
       const owner = reportOwner
+      const runNumber = startedRuns += 1
       const [{ diagnosticsScanReuseMs, runDiagnostics }, { lookupWithPublicDns, lookupWithSystemDns }] = await Promise.all([
         import('../diagnostics'),
         import('../diagnostics-dns-check'),
@@ -217,7 +221,8 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
         workspace: systemService.readStoredConfig().workspace,
       })
       // 只重查了几项的不顶掉上一份完整的：反馈报告、导出要的是全的。
-      if (options.onlyCodes || owner !== reportOwner) return report
+      if (options.onlyCodes || owner !== reportOwner || runNumber < latestRun) return report
+      latestRun = runNumber
       latestDiagnostics = report
       latestDiagnosticsKeys = runKeys
       return report
