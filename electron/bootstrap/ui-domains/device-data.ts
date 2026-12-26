@@ -1,6 +1,8 @@
+import path from 'node:path'
 import { restoreAccountBackup } from '../../account-backup-restore'
 import { readCurrentBackupAccountContext } from '../../backup-account-context'
 import { MAX_RETAINED_BACKUPS, type ConfigBackupReason } from '../../backups'
+import { readBoundedUtf8File } from '../../bounded-file'
 import { activeProviderIds, isActiveProviderId } from '../../catalog'
 import { ensureSafeDataDirectory } from '../../safe-local-data'
 import type { StorageUsagePart } from '../../storage-usage'
@@ -14,6 +16,9 @@ import type {
   UiToolBackup,
 } from '../../ui-bridge/core/device-data-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+
+/** 清单如今几百 KB，留足以后加组件的余地。 */
+const maximumLicensesBytes = 8 * 1024 * 1024
 
 /** 界面上一项对着本机的几个文件夹。可清理的只有删了能重新生成、重新下载的两样。 */
 const storageParts: Readonly<Record<UiStoragePartId, readonly StorageUsagePart[]>> = {
@@ -34,7 +39,11 @@ class DeviceDataError extends Error {
   }
 }
 
-export function createDeviceDataRuntime(environment: UiDomainEnvironment): UiDomainRuntime<DeviceDataDomainService> | null {
+export function createDeviceDataRuntime(
+  environment: UiDomainEnvironment,
+  // 位置写死在这里，界面只能说“读”，说不了读哪一份。
+  licensesPath: string = path.join(process.resourcesPath ?? '', 'THIRD-PARTY-NOTICES.txt'),
+): UiDomainRuntime<DeviceDataDomainService> | null {
   const { hostOptions, runtimeLog, systemService } = environment
   const { storageUsage, backupStore, accountService } = hostOptions
   if (!storageUsage || !accountService) return null
@@ -119,6 +128,9 @@ export function createDeviceDataRuntime(environment: UiDomainEnvironment): UiDom
         await externalShell.openPath(hostOptions.runtimeLog.directory)
         return { opened: true as const }
       }),
+      readLicenses: () => settle('licenses', new DeviceDataError('UNAVAILABLE', '许可清单读取失败'), async () => ({
+        text: await readBoundedUtf8File(licensesPath, maximumLicensesBytes, '许可清单'),
+      })),
       subscribe(listener) {
         listeners.add(listener)
         return () => listeners.delete(listener)

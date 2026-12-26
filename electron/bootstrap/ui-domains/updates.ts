@@ -1,3 +1,4 @@
+import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
 import type { UpdaterService, UpdateSnapshot } from '../../updater'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { UiReleaseNote, UiUpdateChangedEvent, UiUpdateErrorCode, UiUpdateSnapshot, UiUpdateState, UpdatesDomainService } from '../../ui-bridge/core/updates-contract'
@@ -44,7 +45,7 @@ function readNotes(text: string | null): string[] {
   return (text ?? '').split('\n').map((line) => line.replace(/^\s*[-*•]\s*/, '').trim()).filter((line) => line && !line.startsWith('#')).slice(0, maximumNotes)
 }
 
-export function buildUiUpdateSnapshot(snapshot: UpdateSnapshot): UiUpdateSnapshot {
+export function buildUiUpdateSnapshot(snapshot: UpdateSnapshot, platform: NodeJS.Platform = process.platform): UiUpdateSnapshot {
   const releases: UiReleaseNote[] = []
   const coming = readNotes(snapshot.releaseNotesText)
   if (snapshot.availableVersion && snapshot.availableVersion !== snapshot.currentVersion && coming.length > 0) {
@@ -58,6 +59,7 @@ export function buildUiUpdateSnapshot(snapshot: UpdateSnapshot): UiUpdateSnapsho
     releases,
     required: Boolean(snapshot.requiredVersion),
     needsSystemInstaller: snapshot.installMethod === 'system-installer',
+    installNote: platform === 'darwin' ? macKeychainUpdateHint : null,
   }
 }
 

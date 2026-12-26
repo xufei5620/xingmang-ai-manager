@@ -32,6 +32,8 @@ export interface UiUpdateSnapshot {
   readonly required: boolean
   /** 装更新要客户自己在系统的安装窗口里点一下，不会自动重开。 */
   readonly needsSystemInstaller: boolean
+  /** 装之前要先告诉客户的一句，例如 Mac 重开时会弹系统密码框。没有就是 null。 */
+  readonly installNote: string | null
 }
 
 export type UiUpdateErrorCode = 'NOT_READY' | 'FAILED'

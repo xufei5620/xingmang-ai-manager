@@ -37,7 +37,7 @@ function installFakeBridge() {
     unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
   }
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
-  let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false }
+  let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
   const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, status, expiresAt: null })
   let entries = [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
@@ -441,6 +441,7 @@ export default function register({ check, open }) {
     await settings(page).getByText('25.0 MB / 100 MB · 2.0 MB/秒').waitFor()
     assert.equal(await settings(page).getByRole('button', { name: '取消' }).count(), 0)
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await settings(page).getByText('重启后可能弹出系统密码框').waitFor()
     await settings(page).getByRole('button', { name: '重启更新' }).click()
     assert.equal((await called(page, 'install')).length, 1)
   })

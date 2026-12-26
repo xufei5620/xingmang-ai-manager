@@ -126,6 +126,9 @@ export interface UiDomainAccountChange {
   readonly userChanged: boolean
 }
 
+/** 关窗口时要认出这一样：安装队列里的同一个安装不能再算一次。 */
+export const toolInstallWorkLabel = '工具安装'
+
 /** 退出、重启装更新之前告诉客户还有什么在跑，例如 { label: '自动任务', count: 2 }。 */
 export interface UiDomainActiveWork {
   readonly label: string

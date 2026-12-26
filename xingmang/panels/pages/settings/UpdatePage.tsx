@@ -34,6 +34,8 @@ interface UpdatePageProps extends UpdateHandlers {
   checkOnStart: boolean
   downloadAutomatically: boolean
   runningTaskCount: number
+  /** 装之前要说的一句，下载好了、能点“重启更新”时才显示。 */
+  installNote?: string | null
   /** 各系统卸载时能选什么不一样，不给就不显示卸载。 */
   uninstall?: { dataSizeLabel?: string; toolsSizeLabel?: string; onUninstall(choice: UninstallChoice): Promise<SettingsActionResult> }
   onPreferencesChange(change: { checkOnStart?: boolean; downloadAutomatically?: boolean }): void
@@ -84,6 +86,7 @@ export function UpdatePage(props: UpdatePageProps) {
           <Button variant="quiet" onClick={() => setDialog('notes')}>更新内容</Button>
           <UpdateAction state={state} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
         </div>
+        {state.status === 'ready' && props.installNote && <p className="settings-update-note">{props.installNote}</p>}
         {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}
       </SettingsCard>
       <SettingsHeading>更新</SettingsHeading>

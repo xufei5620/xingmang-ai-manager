@@ -68,6 +68,7 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
       checkOnStart={settings.value.settings.checkUpdatesOnStart}
       downloadAutomatically={settings.value.settings.downloadUpdatesAutomatically}
       runningTaskCount={runningTaskCount}
+      installNote={update.value.installNote}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
       onRestart={() => void start(() => updates.install())}
