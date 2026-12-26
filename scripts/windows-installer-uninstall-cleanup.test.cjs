@@ -5,6 +5,7 @@ const test = require('node:test')
 
 const root = path.resolve(__dirname, '..')
 const include = fs.readFileSync(path.join(root, 'build', 'installer.nsh'), 'utf8')
+  .replace('!include "installer-relocation.nsh"', () => fs.readFileSync(path.join(root, 'build', 'installer-relocation.nsh'), 'utf8'))
 const entrySource = fs.readFileSync(path.join(root, 'electron', 'uninstall-cleanup-entry.ts'), 'utf8')
 const loginLaunchSource = fs.readFileSync(path.join(root, 'electron', 'login-launch.ts'), 'utf8')
 const builderConfigSource = fs.readFileSync(path.join(root, 'electron-builder.config.cjs'), 'utf8')
@@ -386,12 +387,16 @@ function createNsisRuntime({
   registry = {},
   disk = new Map(),
   uninstallOldVersionImpl = () => ({ exitCode: 0, errors: false }),
+  nativeFunctions = {},
   messageBoxReply = null,
 } = {}) {
   const initialDefines = {
     APP_EXECUTABLE_FILENAME: appExecutableFilename,
     UNINSTALL_FILENAME: uninstallFilename,
     APP_FILENAME: appFilename,
+    SHORTCUT_NAME: '星芒AI管理工具',
+    APP_ID: 'com.xingmang.ai.manager',
+    APP_DESCRIPTION: '星芒AI管理工具',
     XINGMANG_PACKAGE_ENTRIES: `|${packageEntries.join('|')}|`,
     INSTALL_REGISTRY_KEY: 'Software\\com.xingmang.ai.manager',
     UNINSTALL_REGISTRY_KEY: 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.xingmang.ai.manager',
@@ -406,6 +411,10 @@ function createNsisRuntime({
   const compiled = compileNsisScript(include, initialDefines)
   const vars = new Map([
     ['INSTDIR', installDir],
+    ['appExe', path.win32.join(installDir, appExecutableFilename)],
+    ['PROGRAMFILES64', 'C:\\Program Files'],
+    ['PROGRAMFILES32', 'C:\\Program Files (x86)'],
+    ['WINDIR', 'C:\\Windows'],
     ['installMode', installMode],
     ['SYSDIR', 'C:\\Windows\\System32'],
     ['xingmangClearLogin', '0'],
@@ -706,6 +715,21 @@ function createNsisRuntime({
         continue
       }
 
+      if (line.startsWith('SetShellVarContext ')) {
+        const current = line === 'SetShellVarContext current'
+        vars.set('SMPROGRAMS', current ? 'C:\\UserPrograms' : 'C:\\CommonPrograms')
+        vars.set('DESKTOP', current ? 'C:\\UserDesktop' : 'C:\\CommonDesktop')
+        ip += 1
+        continue
+      }
+
+      const strLenMatch = line.match(/^StrLen\s+\$([A-Za-z0-9_]+)\s+(.+)$/)
+      if (strLenMatch) {
+        vars.set(strLenMatch[1], String(evalAtom(strLenMatch[2]).length))
+        ip += 1
+        continue
+      }
+
       const gotoMatch = line.match(/^Goto\s+([A-Za-z0-9_.]+)$/)
       if (gotoMatch) {
         assert.ok(labels.has(gotoMatch[1]), `unknown label ${gotoMatch[1]}`)
@@ -915,8 +939,19 @@ function createNsisRuntime({
       const callMatch = line.match(/^Call\s+([A-Za-z0-9_.]+)$/)
       if (callMatch) {
         const fnName = callMatch[1]
+        if (Object.hasOwn(nativeFunctions, fnName)) {
+          assert.ok(compiled.functions.has(fnName), 'missing native function ' + fnName)
+          nativeFunctions[fnName](vars)
+          ip += 1
+          continue
+        }
         if (fnName === 'xingmangLockInstallDirectory') {
           stack.pop()
+          ip += 1
+          continue
+        }
+        if (fnName === 'xingmangCheckPreviousExecutable') {
+          vars.set('R0', fileExists(vars.get('R0')) ? '1' : '0')
           ip += 1
           continue
         }
@@ -949,6 +984,7 @@ function createNsisRuntime({
     messageBoxes,
     detailPrints,
     compiled,
+    setErrors: () => { errorFlag = true },
     runMacro: (name, args = []) => executeStatements(compiled.expandMacroLines(name, args)),
     runFunction: (name) => {
       const fnBody = compiled.functions.get(name)
@@ -1013,6 +1049,230 @@ function buildDiskForVersion(version, installDir = 'C:\\Program Files\\xingmang-
   const files = filesOverride ?? [...baseList, HISTORICAL_EXECUTABLE, HISTORICAL_UNINSTALLER]
   return new Map([[installDir, files]])
 }
+
+// Execute the real preflight and post-install branches. Only the native handle/COM
+// operations are doubles. The old uninstaller has already moved the files, leaving
+// the source directories behind, before the installer writes the new HKLM record.
+const oldFolder = 'C:\\Program Files\\xingmang-ai-manager'
+const newFolder = 'D:\\Apps\\xingmang-ai-manager'
+const packageFolders = [
+  'locales',
+  'resources\\bundled-catalog\\cli-hooks',
+  'resources\\bundled-catalog\\cli-status-line',
+  'resources\\bundled-catalog\\project-instructions',
+  'resources\\bundled-catalog',
+  'resources\\bundled-skills\\xingmang-ai\\scripts',
+  'resources\\bundled-skills\\xingmang-ai',
+  'resources\\bundled-skills',
+  'resources\\update-handoff',
+  'resources',
+  '',
+]
+
+function simulateRelocation({
+  previous = oldFolder, destination = newFolder, version = '0.9.2', installMode = 'all',
+  omitEntries = [], fresh = false, oldExeRemains = false, newExeMissing = false,
+  extra = [], failedUninstall = false, missingBefore = false, desktopUser = '1',
+  withAcceleration = version === '0.2.27', nextVersion = version === '0.9.2' ? '0.2.27' : '0.9.2',
+} = {}) {
+  const registry = buildRegistryForVersion({ version, installDir: previous, formatValue: 2, omitEntries })
+  const perUser = buildRegistryForVersion({ version: '0.2.27', installDir: 'E:\\Other\\xingmang-ai-manager' })
+  registry.HKCU = perUser.HKLM
+  if (fresh) registry.HKLM = {}
+  const disk = buildDiskForVersion(version, previous)
+  if (missingBefore) disk.delete(previous)
+  const acceleration = 'resources\\acceleration'
+  if (withAcceleration) disk.set(path.win32.join(previous, acceleration), ['manifest.json', 'mihomo.exe', 'profile.yaml'])
+  const links = []
+  const attempts = []
+  const layout = withAcceleration ? [acceleration, ...packageFolders] : packageFolders
+  const directories = new Set([...layout, ...extra].map(relative => path.win32.join(previous, relative)))
+  const runtime = createNsisRuntime({
+    installDir: destination, installMode, registry, disk,
+    nativeFunctions: {
+      xingmangInstallerIsDesktopUser(vars) {
+        vars.set('R0', desktopUser)
+      },
+      xingmangRetargetUserShortcut(vars) {
+        links.push([vars.get('R0'), vars.get('xingmangPreviousExe'), vars.get('appExe')])
+      },
+      xingmangRemoveEmptyDirectory(vars) {
+        const directory = vars.get('R0')
+        attempts.push(directory)
+        // FileDispositionInfo on a directory refuses even a single hidden child.
+        if (![...directories].some(entry => entry.startsWith(directory + '\\'))) directories.delete(directory)
+      },
+    },
+  })
+  assert.equal(runtime.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'done')
+  assert.equal(runtime.runMacro('xingmangCheckPreviousInstall', ['HKCU']).outcome, 'done')
+  runtime.vars.set('R0', '0')
+  if (failedUninstall) runtime.setErrors()
+  runtime.runFunction('xingmangHandleOldUninstallResult')
+  registry.HKLM = buildRegistryForVersion({ version: nextVersion, formatValue: 2, installDir: destination }).HKLM
+  disk.delete(path.win32.join(previous, acceleration))
+  if (!oldExeRemains) disk.delete(previous)
+  if (!newExeMissing) disk.set(destination, [HISTORICAL_EXECUTABLE])
+  runtime.runFunction('xingmangFinishRelocation')
+  return { links, attempts, directories, vars: runtime.vars }
+}
+
+test('a move repairs the current-user menu and desktop links before launch even when the public ones exist', () => {
+  const install = macroBody('customInstall')
+  assert.match(install, /Call xingmangFinishRelocation/)
+  assert.ok(install.indexOf('Call xingmangFinishRelocation') < install.indexOf('${IfNot} ${isUpdated}'))
+  for (const version of ['0.2.27', '0.9.2']) {
+    const { links, vars } = simulateRelocation({ version })
+    // The desktop link is the fallback customInstall leaves when the public
+    // desktop refuses writes. The old uninstaller runs with --updated and keeps
+    // it, and the create-if-missing step then skips it (A1-1).
+    assert.deepEqual(links, ['C:\\UserPrograms', 'C:\\UserDesktop'].map(folder => [
+      path.win32.join(folder, '星芒AI管理工具.lnk'),
+      path.win32.join(oldFolder, HISTORICAL_EXECUTABLE),
+      path.win32.join(newFolder, HISTORICAL_EXECUTABLE),
+    ]))
+    assert.equal(vars.get('SMPROGRAMS'), 'C:\\CommonPrograms')
+    assert.equal(vars.get('DESKTOP'), 'C:\\CommonDesktop')
+  }
+})
+
+test('a move tries only known package directories, children first, and respects the old manifest', () => {
+  const expected = packageFolders.map(relative => path.win32.join(oldFolder, relative))
+  const clean = simulateRelocation()
+  assert.deepEqual(clean.attempts, expected)
+  assert.equal(clean.directories.size, 0)
+  const kept = simulateRelocation({
+    omitEntries: ['locales'],
+    extra: ['resources\\bundled-skills\\xingmang-ai\\scripts\\.notes', 'resources\\other-empty', 'personal', 'resources-old'],
+  })
+  assert.deepEqual(kept.attempts, expected.slice(1))
+  assert.deepEqual(kept.directories, new Set([
+    '', 'locales', 'resources', 'resources\\other-empty', 'resources\\bundled-skills',
+    'resources\\bundled-skills\\xingmang-ai', 'resources\\bundled-skills\\xingmang-ai\\scripts',
+    'resources\\bundled-skills\\xingmang-ai\\scripts\\.notes', 'personal', 'resources-old',
+  ].map(relative => path.win32.join(oldFolder, relative))))
+})
+
+test('every folder the packaging config ships under resources is on the cleanup list', () => {
+  // A folder added to the package later would be left behind, empty, after a
+  // move, with nothing else turning red (A1-2).
+  const config = require('../electron-builder.config.cjs')
+  const shipped = new Set(['resources'])
+  for (const { from, to } of [...(config.extraResources ?? []), ...(config.win.extraResources ?? [])]) {
+    const source = path.join(root, from)
+    const nested = fs.existsSync(source) && fs.statSync(source).isDirectory()
+      ? fs.readdirSync(source, { recursive: true, withFileTypes: true })
+        .filter(entry => entry.isDirectory())
+        .map(entry => path.relative(source, path.join(entry.parentPath, entry.name)))
+      : []
+    // A single file lands in its parent folder; a folder lands under its own name.
+    const target = nested.length > 0 || !path.extname(to) ? to : path.dirname(to)
+    for (const relative of ['', ...nested]) {
+      let folder = path.win32.join('resources', target, relative.replaceAll(path.sep, '\\'))
+      while (folder !== 'resources' && folder !== '.') {
+        shipped.add(folder)
+        folder = path.win32.dirname(folder)
+      }
+    }
+  }
+  const listed = new Set([...packageFolders, 'resources\\acceleration'])
+  assert.ok(shipped.size > 5, 'the config lists the folders this test is about')
+  assert.deepEqual([...shipped].filter(folder => !listed.has(folder)), [])
+})
+
+test('release-only acceleration is pruned only when the old bundle was present and the directory is empty', () => {
+  const acceleration = 'resources\\acceleration'
+  const release = simulateRelocation({ version: '0.2.27' })
+  assert.equal(release.directories.size, 0)
+  const kept = simulateRelocation({ version: '0.2.27', extra: [acceleration + '\\keep.txt'] })
+  assert.deepEqual(kept.directories, new Set(
+    ['', 'resources', acceleration, acceleration + '\\keep.txt'].map(relative => path.win32.join(oldFolder, relative)),
+  ))
+  const customerFolder = simulateRelocation({ version: '0.9.2', extra: [acceleration] })
+  assert.ok(!customerFolder.attempts.includes(path.win32.join(oldFolder, acceleration)))
+  assert.ok(customerFolder.directories.has(path.win32.join(oldFolder, acceleration)))
+})
+
+test('a custom old /D= directory can own the shortcut without authorizing directory cleanup', () => {
+  const previous = 'D:\\用户自选文件夹'
+  const result = simulateRelocation({ previous, destination: oldFolder })
+  assert.deepEqual(result.links, ['C:\\UserPrograms', 'C:\\UserDesktop'].map(folder => [
+    path.win32.join(folder, '星芒AI管理工具.lnk'), path.win32.join(previous, HISTORICAL_EXECUTABLE),
+    path.win32.join(oldFolder, HISTORICAL_EXECUTABLE),
+  ]))
+  assert.deepEqual(result.attempts, [])
+})
+
+test('only the interactive user can have a shortcut repaired, even under alternate-account UAC', () => {
+  for (const desktopUser of ['0', '', 'unknown']) {
+    const result = simulateRelocation({ desktopUser })
+    assert.deepEqual(result.links, [])
+    assert.equal(result.vars.has('SMPROGRAMS'), false)
+    assert.equal(result.directories.size, 0)
+  }
+  const check = functionBody('xingmangInstallerIsDesktopUser')
+  assert.match(check, /GetShellWindow\(\)[\s\S]*GetWindowThreadProcessId[\s\S]*OpenProcess\(i 0x1000,[\s\S]*EqualSid\(/)
+  assert.match(check, /StrCpy \$R1 -1\s+Call xingmangReadProcessUser/)
+  assert.match(functionBody('xingmangReadProcessUser'), /OpenProcessToken\(p R1, i 8,[\s\S]*GetTokenInformation\(p R3, i 1,/)
+})
+
+test('fresh, same-place, incomplete and non-machine installs never repair links or prune directories', () => {
+  for (const options of [
+    { fresh: true }, { installMode: 'CurrentUser' }, { destination: oldFolder.toUpperCase() },
+    { previous: 'C:\\' }, { previous: 'C:\\Program Files' }, { previous: '\\\\host\\share\\xingmang-ai-manager' },
+    { destination: '\\\\host\\share\\xingmang-ai-manager' }, { oldExeRemains: true }, { newExeMissing: true },
+    { failedUninstall: true }, { missingBefore: true },
+  ]) {
+    const { links, attempts } = simulateRelocation(options)
+    assert.deepEqual({ links, attempts }, { links: [], attempts: [] }, JSON.stringify(options))
+  }
+})
+
+test('a matching name alone, an unrelated target, or a customized shortcut never authorizes a rewrite', () => {
+  const rt = createNsisRuntime()
+  const oldExe = path.win32.join(oldFolder, HISTORICAL_EXECUTABLE)
+  rt.vars.set('xingmangPreviousDirectory', oldFolder)
+  rt.vars.set('xingmangPreviousExe', oldExe)
+  function owned({ target = oldExe, args = '', appId = 'com.xingmang.ai.manager', description = '',
+    cwd = '', icon = '', iconIndex = '0' } = {}) {
+    for (const [index, value] of [target, args, appId, description, cwd, icon, iconIndex].entries()) {
+      rt.vars.set('R' + index, value)
+    }
+    rt.runFunction('xingmangIsManagedUserShortcut')
+    return rt.vars.get('R7') === '1'
+  }
+  const fallback = { appId: '', description: '星芒AI管理工具', cwd: oldFolder, icon: oldExe }
+  assert.ok(owned())
+  assert.ok(owned(fallback))
+  for (const candidate of [
+    { target: oldExe + '.bak' }, { target: path.win32.join('D:\\Other', HISTORICAL_EXECUTABLE) },
+    { args: '--customer' }, { icon: 'D:\\My.ico' }, { iconIndex: '2' }, { cwd: 'D:\\MyProjects' },
+    { appId: '' }, { ...fallback, description: '' }, { ...fallback, icon: '' },
+    { ...fallback, cwd: '' }, { ...fallback, appId: 'com.example.other' },
+  ]) assert.equal(owned(candidate), false, JSON.stringify(candidate))
+})
+
+test('elevated relocation uses only checked local handles and never follows or resolves a shell link', () => {
+  const open = functionBody('xingmangOpenRelocationPath')
+  assert.match(open, /GetDriveTypeW/)
+  assert.match(open, /CreateFileW\(w R0, i 0x10080, i 3, p 0, i 3, i 0x2200000, p 0\) p \.R1/)
+  assert.match(open, /CreateFileW\(w R0, i 0xC0000000, i 0, p 0, i 3, i 0x200000, p 0\) p \.R1/)
+  assert.match(open, /GetFinalPathNameByHandleW\(p R1,/)
+  assert.ok(open.includes('== "\\\\?\\$R0"'))
+  assert.match(open, /GetFileInformationByHandle\(p R1,/)
+  assert.match(open, /& 0x410/)
+  assert.match(open, /\$R\d = 1\b/)
+  const remove = functionBody('xingmangRemoveEmptyDirectory')
+  assert.match(remove, /Call xingmangOpenRelocationPath[\s\S]*SetFileInformationByHandle\(p R1, i 4, \*i 1, i 4\)[\s\S]*CloseHandle\(p R1\)/)
+  const nativeSource = fs.readFileSync(path.join(root, 'build', 'installer-relocation.nsh'), 'utf8')
+    .split('\n').filter(line => !line.trim().startsWith('#')).join('\n')
+  assert.doesNotMatch(nativeSource, /^\s*(?:Delete|RMDir|Rename|CopyFiles|CreateShortCut|FindFirst|FileOpen|Exec\w*|nsExec::|WinShell::)|IPersistFile|::Resolve\b/m)
+  assert.match(nativeSource, /ReadFile\(p R1,/)
+  assert.match(nativeSource, /WriteFile\(p R1,/)
+  assert.match(nativeSource, /PKEY_AppUserModel_ID/)
+  assert.match(nativeSource, /Call xingmangIsManagedUserShortcut[\s\S]*IShellLink::SetPath/)
+  assert.doesNotMatch(nativeSource, /\$newDesktopLink|\$newStartMenuLink/)
+})
 
 test('xingmangPreviousPackage freezes historical executable and uninstaller names without current build variables', () => {
   const previous = include.match(/^!macro xingmangPreviousPackage$([\s\S]*?)^!macroend$/m)?.[1]
