@@ -18,7 +18,7 @@ function summary(ownership: NativeConfigSummary['configurationOwnership']): Nati
 function fixture() {
   const configs = Object.fromEntries(activeProviderIds.map((id) => [id, summary('missing')])) as Record<ActiveProviderId, NativeConfigSummary>
   const installed = new Set<ProviderId>(['claude', 'codex'])
-  const state = { scope: 'a' as string | null, synced: { failed: [] } as Awaited<ReturnType<AccountToolSetupPorts['syncKeys']>> }
+  const state = { scope: 'a' as string | null, person: undefined as string | null | undefined, synced: { failed: [] } as Awaited<ReturnType<AccountToolSetupPorts['syncKeys']>> }
   const written: string[] = []
   const configure = vi.fn<AccountToolSetupPorts['configure']>(async ({ provider }, assertCurrent) => {
     assertCurrent()
@@ -28,6 +28,8 @@ function fixture() {
   })
   const ports: AccountToolSetupPorts = {
     account: () => state.scope ? { scope: state.scope } : null,
+    // 没单独设的，按标识的头一个字当是谁。
+    person: () => state.person !== undefined ? state.person : state.scope?.[0] ?? null,
     readConfig: vi.fn(async () => ({ workspace: '', providers: { ...configs } }) as unknown as AppConfigSummary),
     syncKeys: vi.fn(async () => state.synced),
     configure,
@@ -58,6 +60,107 @@ describe('account tool setup service', () => {
     await settle()
     expect(f.written).toEqual(['a:codex', 'a:claude'].sort((l, r) => activeProviderIds.indexOf(l.slice(2) as ActiveProviderId) - activeProviderIds.indexOf(r.slice(2) as ActiveProviderId)))
     expect(f.setup.states()).toMatchObject({ claude: { kind: 'ready' }, codex: { kind: 'ready' }, grok: { kind: 'not-installed' } })
+  })
+
+  it('rewrites nothing that is already connected when the app starts, and still fills in the settings', async () => {
+    const f = fixture()
+    f.installed.add('grok')
+    for (const id of activeProviderIds) f.configs[id] = summary('account')
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    expect(f.ports.syncKeys).toHaveBeenCalledTimes(1)
+    expect(f.configure).not.toHaveBeenCalled()
+    expect(f.ports.fillTemplates).toHaveBeenCalledTimes(1)
+  })
+
+  it('connects only what is missing when the app starts, also when signing back in had to wait for the network', async () => {
+    const f = fixture()
+    f.configs.claude = summary('account')
+    f.state.scope = null
+    f.state.person = 'a'
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    expect(f.ports.syncKeys).not.toHaveBeenCalled()
+    f.state.scope = 'a1'
+    f.setup.accountChanged()
+    await settle()
+    expect(f.written).toEqual(['a1:codex'])
+  })
+
+  it('leaves connected tools alone when the same person merely got a new session, such as after a wrong password', async () => {
+    const f = fixture()
+    for (const id of activeProviderIds) f.configs[id] = summary('account')
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    const person = vi.spyOn(f.ports, 'person').mockReturnValue(undefined)
+    f.state.scope = null
+    f.setup.accountChanged()
+    person.mockRestore()
+    f.state.scope = 'a2'
+    f.setup.accountChanged()
+    await settle()
+    expect(f.configure).not.toHaveBeenCalled()
+  })
+
+  it('writes the connected tools again after a real sign-in, for someone else or after signing out', async () => {
+    const f = fixture()
+    f.configs.claude = summary('account')
+    f.configs.codex = summary('account')
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    f.state.scope = 'b1'
+    f.setup.accountChanged()
+    await settle()
+    expect([...f.written].sort()).toEqual(['b1:claude', 'b1:codex'])
+    f.written.length = 0
+    f.state.scope = null
+    f.setup.accountChanged()
+    f.state.scope = 'b2'
+    f.setup.accountChanged()
+    await settle()
+    expect([...f.written].sort()).toEqual(['b2:claude', 'b2:codex'])
+  })
+
+  it('notices a sign-out that was first reported while the switch was still running', async () => {
+    const f = fixture()
+    f.configs.claude = summary('account')
+    f.configs.codex = summary('account')
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    const person = vi.spyOn(f.ports, 'person').mockReturnValue(undefined)
+    f.state.scope = null
+    f.setup.accountChanged()
+    person.mockRestore()
+    f.setup.accountChanged()
+    f.state.scope = 'a2'
+    f.setup.accountChanged()
+    await settle()
+    expect([...f.written].sort()).toEqual(['a2:claude', 'a2:codex'])
+  })
+
+  it('finishes a sign-in round that a new session cut short', async () => {
+    const f = fixture()
+    f.configs.claude = summary('account')
+    f.configs.codex = summary('account')
+    f.state.scope = null
+    f.setup.bind(f.ports)
+    f.setup.start()
+    f.state.scope = 'a1'
+    f.setup.accountChanged()
+    f.state.scope = 'a2'
+    f.setup.accountChanged()
+    await settle()
+    expect([...f.written].sort()).toEqual(['a2:claude', 'a2:codex'])
+    f.written.length = 0
+    f.state.scope = 'a3'
+    f.setup.accountChanged()
+    await settle()
+    expect(f.written).toEqual([])
   })
 
   it('keeps a customer configuration and still reports it usable', async () => {
@@ -199,13 +302,32 @@ describe('account tool setup service', () => {
     expect(f.configure.mock.calls.map(([request]) => request.provider)).toEqual(['codex', 'claude'])
   })
 
+  it('moves a connected tool to the subscription key, and touches neither a customer key nor an official account', async () => {
+    const f = fixture()
+    f.installed.add('grok')
+    f.configs.claude = summary('account')
+    f.configs.codex = summary('manual')
+    f.configs.grok = summary('official')
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    expect(f.written).toEqual([])
+    f.state.synced = { failed: [], regrouped: ['claude', 'codex', 'grok'] }
+    f.setup.subscriptionChanged()
+    await settle()
+    expect(f.written).toEqual(['a:claude'])
+  })
+
   it('replaces an expired key only after the customer confirms', async () => {
     const f = fixture()
     f.configs.claude = summary('account')
     f.configure.mockImplementation(async ({ provider, confirmExpiredReplacement }) => confirmExpiredReplacement
       ? { configured: [provider], failed: [] } : { configured: [], failed: [{ provider, message: inheritedKeyExpiredMessage }] })
+    f.state.scope = null
     f.setup.bind(f.ports)
     f.setup.start()
+    f.state.scope = 'a'
+    f.setup.accountChanged()
     await settle()
     await expect(f.setup.confirmReplacement('grok')).rejects.toThrow('没有待确认')
     expect(f.setup.states().claude).toMatchObject({ action: 'confirm-key' })
@@ -229,8 +351,6 @@ describe('account tool setup service', () => {
     vi.mocked(f.ports.fillTemplates).mockResolvedValue({ filled: [], pending: ['codex'] })
     f.setup.bind(f.ports)
     f.setup.start()
-    await settle()
-    f.setup.subscriptionChanged()
     await settle()
     expect(f.ports.fillTemplates).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(templateRetryIntervalMs * (templateRetryLimit + 3))

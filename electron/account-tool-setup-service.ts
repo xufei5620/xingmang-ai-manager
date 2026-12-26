@@ -37,6 +37,11 @@ export interface ToolSetupConfigureRequest {
 export interface AccountToolSetupPorts {
   /** 登录且已经恢复完才给；scope 含站点、账号和这次登录的代次，任何一样变了都算换了账号。 */
   account(): { scope: string } | null
+  /**
+   * 现在是谁（站点加账号，不带代次）。开机时登录还没连上也算这个人；没登录是 null；正在登录、退出、切换，说不准时是 undefined。
+   * 同一个人只换了代次，接好的工具一个不动；换了人、重新登录才整轮重写。
+   */
+  person(): string | null | undefined
   readConfig(): Promise<AppConfigSummary>
   syncKeys(): Promise<{
     failed: readonly { provider: ProviderId; message: string }[]
@@ -124,6 +129,10 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
   // 换账号、退出、取消都加一；跑到一半的那一轮每一步前后都拿它比。
   let epoch = 0
   let scope: string | null = null
+  /** 上一次说得准的是谁。 */
+  let person: string | null = null
+  /** 登录后那一轮还没跑到底。中途换了代次，下一轮接着按登录做完。 */
+  let loginUnfinished = false
   let states = idleStates()
   const queue: Round[] = []
   let running: Round | null = null
@@ -366,20 +375,33 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
     void runTemplateFill(true, ports, epoch)
   }
 
+  function startAccountRound(input: Pick<Round, 'mode' | 'only' | 'revoked'>): void {
+    if (input.mode === 'login') loginUnfinished = true
+    const mine = epoch
+    void enqueue(input).then(() => {
+      if (input.mode === 'login' && mine === epoch && !interrupted) loginUnfinished = false
+    })
+  }
+
   function accountChanged(): void {
     if (!started || disposed) return
     const next = ports?.account()?.scope ?? null
+    const who = ports?.person()
+    const samePerson = who !== undefined && who === person
+    // 正在换账号时说不准，留着上一次的：密码输错、没换成，还是同一个人。
+    if (who === null || (next && who !== undefined)) person = who
     if (next === scope) {
       const resume = interrupted
       interrupted = null
-      if (resume && scope) void enqueue(resume)
+      if (resume && scope) startAccountRound(resume)
       return
     }
     stopRounds()
     scope = next
     states = idleStates()
     notify()
-    if (scope) void enqueue({ mode: 'login' })
+    // 接好的里头有客户在密钥页自己挑的那把，来源记的也是当前账号，开机、续期时重写会把它换掉。
+    if (scope) startAccountRound({ mode: samePerson && !loginUnfinished ? 'restore' : 'login' })
   }
 
   async function whenReady(provider: ActiveProviderId): Promise<ToolKeyReadiness> {
@@ -409,6 +431,7 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
       if (!next) {
         stopRounds()
         scope = null
+        person = null
         states = idleStates()
         return
       }
@@ -417,6 +440,8 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
     start() {
       if (started || disposed) return
       started = true
+      // 打开软件时已经登录的（含还没连上、等着重试的）是恢复，不是登录。
+      person = ports?.person() ?? null
       accountChanged()
     },
     get active() { return started && !disposed },

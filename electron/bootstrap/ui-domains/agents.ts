@@ -38,6 +38,17 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   let disposed = false
   const foreground = (): void => setup?.foreground()
   app.on('browser-window-focus', foreground)
+  // 历史账号的套餐是按密钥的分组扣的：买了、到期了，工具里的密钥要跟着换分组，不然接着扣余额。
+  let subscriptions: string | null = null
+  const unsubscribeBilling = environment.billing.subscribe((event) => {
+    if (event.type === 'account-scope-reset') subscriptions = null
+    if (event.type !== 'subscription-changed') return
+    const next = JSON.stringify(event.subscription.activeSubscriptions.map((row) => [row.id, row.groupName ?? '']).sort())
+    const changed = next !== subscriptions && !(subscriptions === null && next === '[]')
+    subscriptions = next
+    // 用掉多少也会发这个事件，套餐没变就不用再核对一遍密钥。
+    if (changed) setup?.subscriptionChanged()
+  })
   void environment.accountSessionReady.then(() => {
     if (!disposed) setup?.start()
   })
@@ -53,10 +64,11 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       agents.accountSettled()
     },
     online: () => setup?.networkRecovered(),
-    activeWork: () => [{ label: '工具安装', count: agents.activeCount() }],
+    activeWork: () => [{ label: '工具安装', count: agents.activeCount(), mayCost: false }],
     dispose() {
       disposed = true
       app.removeListener('browser-window-focus', foreground)
+      unsubscribeBilling()
       agents.dispose()
       operations.dispose()
     },

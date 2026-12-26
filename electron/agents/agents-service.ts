@@ -438,14 +438,22 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const { target } = agentTools[id]
     const done = `已打开 ${agentTools[id].name}`
     const provider = configProvider(id)
+    // 等密钥写好、选文件夹都可能等很久，中间换了账号就不能再用新账号的配置打开。
+    const account = deps.captureAccount()
+    function assertSameAccount(): void {
+      const switched = account ? !account.isCurrent() : deps.captureAccount() !== null
+      if (switched) throw new Error('账号已更换，请重新打开。')
+    }
     if (provider) {
       const problem = await readyToLaunch(provider)
       if (problem) throw new Error(problem)
+      assertSameAccount()
     }
     switch (target.kind) {
       case 'cli': {
         const workspace = await chooseWorkspace(window)
         if (!workspace) return null
+        assertSameAccount()
         const result = await deps.operations.run('cli:launch', [target.provider, workspace, 'new'], window) as CliLaunchResult | undefined
         if (result?.declined) return null
         return result?.workspaceReadOnly ? `${done}，所选文件夹为只读，AI 无法修改其中的文件` : done
@@ -460,6 +468,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         if (target.target === 'cli') {
           const workspace = await chooseWorkspace(window)
           if (!workspace) return null
+          assertSameAccount()
           await deps.operations.run('antigravity:open-cli', [workspace], window)
           return done
         }

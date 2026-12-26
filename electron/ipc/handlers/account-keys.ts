@@ -356,8 +356,18 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): () => void {
     const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
     return { scope: JSON.stringify([siteId, session.account.userId, accountService.getSessionRevision?.() ?? null]) }
   }
+  function currentSetupPerson(): string | null | undefined {
+    const stalled = options.realmAccounts?.stalledAccount()
+    if (stalled) return JSON.stringify([stalled.siteId, stalled.userId])
+    if (options.previewOnboarding || ctx.startupGate?.pending()) return undefined
+    try { options.realmAccounts?.assertReady() } catch { return undefined }
+    const session = accountService.getSessionState()
+    if (!session.authenticated || !session.account) return null
+    return JSON.stringify([accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov', session.account.userId])
+  }
   setup?.bind({
     account: currentSetupAccount,
+    person: currentSetupPerson,
     async readConfig() {
       const scope = currentSetupAccount()?.scope
       const userId = accountService.getSessionState().account?.userId

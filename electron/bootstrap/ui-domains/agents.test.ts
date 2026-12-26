@@ -28,19 +28,27 @@ async function flush(): Promise<void> {
 function createFixture() {
   let restored!: () => void
   const setup = {
-    start: vi.fn(() => { state.order.push('started') }), accountChanged: vi.fn(), networkRecovered: vi.fn(), foreground: vi.fn(), whenReady: vi.fn(),
+    start: vi.fn(() => { state.order.push('started') }), accountChanged: vi.fn(), networkRecovered: vi.fn(), foreground: vi.fn(), whenReady: vi.fn(), subscriptionChanged: vi.fn(),
   }
+  const billing = new Set<(event: unknown) => void>()
   const runtime = createAgentsRuntime({
     platform: 'win32',
     accountSessionReady: new Promise<void>((resolve) => { restored = resolve }),
     systemService: { accountToolSetup: setup, scanSystem: vi.fn(), readStoredConfig: () => ({}), harnessRuntime: {} },
     hostOptions: { externalShell: { openPath: vi.fn() } },
+    billing: { subscribe: (listener: (event: unknown) => void) => { billing.add(listener); return () => { billing.delete(listener) } } },
     captureAccount: () => null,
     accountWork: { queue: vi.fn() },
     mainWindow: () => null,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
   } as unknown as UiDomainEnvironment)
-  return { runtime, setup, restored: () => restored() }
+  return {
+    runtime, setup, billing, restored: () => restored(),
+    subscribed: (...rows: { id: number; groupName?: string; amountUsed?: number }[]) => {
+      for (const listener of billing) listener({ type: 'subscription-changed', sessionRevision: 1, subscription: { activeSubscriptions: rows } })
+    },
+    accountReset: () => { for (const listener of billing) listener({ type: 'account-scope-reset', sessionRevision: 2, lease: null }) },
+  }
 }
 
 beforeEach(() => {
@@ -67,16 +75,33 @@ describe('agents runtime', () => {
     expect(setup.networkRecovered).toHaveBeenCalledTimes(1)
     for (const listener of state.focus) listener()
     expect(setup.foreground).toHaveBeenCalledTimes(1)
-    expect(runtime.activeWork?.()).toEqual([{ label: '工具安装', count: 0 }])
+    expect(runtime.activeWork?.()).toEqual([{ label: '工具安装', count: 0, mayCost: false }])
+  })
+
+  it('checks the tool keys again when a subscription starts or ends, not when it is merely used', () => {
+    const { setup, subscribed, accountReset } = createFixture()
+    subscribed()
+    expect(setup.subscriptionChanged).not.toHaveBeenCalled()
+    subscribed({ id: 7, groupName: 'plan', amountUsed: 0 })
+    expect(setup.subscriptionChanged).toHaveBeenCalledTimes(1)
+    subscribed({ id: 7, groupName: 'plan', amountUsed: 3 })
+    expect(setup.subscriptionChanged).toHaveBeenCalledTimes(1)
+    subscribed()
+    expect(setup.subscriptionChanged).toHaveBeenCalledTimes(2)
+    subscribed({ id: 7, groupName: 'plan' })
+    accountReset()
+    subscribed({ id: 7, groupName: 'plan' })
+    expect(setup.subscriptionChanged).toHaveBeenCalledTimes(4)
   })
 
   it('leaves no listener behind, and does not start writing after it was taken down', async () => {
-    const { runtime, setup, restored } = createFixture()
+    const { runtime, setup, restored, billing } = createFixture()
     runtime.dispose?.()
     restored()
     await flush()
     expect(setup.start).not.toHaveBeenCalled()
     expect(state.focus.size).toBe(0)
+    expect(billing.size).toBe(0)
     expect(state.order).toEqual(['bound', 'unbound'])
   })
 })

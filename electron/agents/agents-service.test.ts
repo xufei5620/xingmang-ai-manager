@@ -138,6 +138,28 @@ describe('agents service', () => {
     expect(await noWindow.service.launch({ toolId: 'claude' })).toMatchObject({ ok: false })
   })
 
+  it('opens nothing once the account changed while the key or the folder was still being settled', async () => {
+    const waiting = createFixture()
+    await waiting.ready()
+    const key = deferred<{ status: 'ready' }>()
+    waiting.whenReady.mockReturnValueOnce(key.promise)
+    await waiting.service.launch({ toolId: 'claude' })
+    waiting.switchUser()
+    key.resolve({ status: 'ready' })
+    await vi.waitFor(() => expect(waiting.notices()).toEqual([expect.stringContaining('账号已更换，请重新打开')]))
+    expect(waiting.run).not.toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything())
+
+    const folder = deferred<string>()
+    const choosing = createFixture({ 'workspace:choose': () => folder.promise })
+    await choosing.ready()
+    await choosing.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(choosing.run).toHaveBeenCalledWith('workspace:choose', expect.anything(), expect.anything()))
+    choosing.switchUser()
+    folder.resolve('/work/other')
+    await vi.waitFor(() => expect(choosing.notices()).toEqual([expect.stringContaining('账号已更换，请重新打开')]))
+    expect(choosing.run).not.toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything())
+  })
+
   it('says so when an opened tool may still spend another account, and changes nothing by itself', async () => {
     const fixture = createFixture()
     fixture.config.providers.claude = { ...fixture.config.providers.claude, configurationOwnership: 'unknown' }
