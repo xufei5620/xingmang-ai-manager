@@ -1,0 +1,200 @@
+import { useState } from 'react'
+import templateCover from '../../assets/canvas/template-ecommerce.webp'
+import { PageHeader } from '../../app/PageHeader'
+import { Button, IconButton, Segmented } from '../../ui/controls'
+import { Dialog } from '../../ui/Dialog'
+import { Icon } from '../../ui/Icon'
+import { ScrollArea } from '../../ui/ScrollArea'
+import { Picture } from './Picture'
+import type { CanvasAsset, CanvasEntry, CanvasTemplate, PromptSample } from './types'
+
+function SearchField({ label, value, onChange }: { label: string; value: string; onChange(value: string): void }) {
+  return <label className="canvas-search"><Icon name="search" size={17} /><input aria-label={label} placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} /></label>
+}
+
+function NothingFound({ text }: { text: string }) {
+  return <div className="canvas-nothing-found" role="status">{text}</div>
+}
+
+function matches(search: string, ...texts: ReadonlyArray<string>): boolean {
+  const wanted = search.trim().toLocaleLowerCase()
+  return texts.some((text) => text.toLocaleLowerCase().includes(wanted))
+}
+
+export function AllBoardsPage({ boards, onNew, onOpen }: { boards: ReadonlyArray<CanvasEntry>; onNew(): void; onOpen(id: string): void }) {
+  const [search, setSearch] = useState('')
+  const shown = boards.filter(({ name }) => matches(search, name))
+  return (
+    <div className="canvas-section">
+      <PageHeader title="全部画布"><SearchField label="搜索画布" value={search} onChange={setSearch} /></PageHeader>
+      <div className="canvas-scroll">
+        <ScrollArea>
+          <div className="canvas-boards">
+            {!search.trim() && <button type="button" className="canvas-new-board" onClick={onNew}><Icon name="plus" size={26} /><b>新建画布</b></button>}
+            {shown.map((board) => (
+              <button key={board.id} type="button" className="canvas-board-card" onClick={() => onOpen(board.id)}>
+                <Picture src={board.coverUrl}>{!board.coverUrl && <Icon name="frame" size={26} />}</Picture><span><b>{board.name}</b><small>{board.editedLabel}</small></span>
+              </button>
+            ))}
+          </div>
+          {search.trim() && shown.length === 0 && <NothingFound text="没有找到这个画布" />}
+        </ScrollArea>
+      </div>
+    </div>
+  )
+}
+
+type AssetFilter = 'all' | CanvasAsset['kind']
+
+const assetFilters: ReadonlyArray<{ value: AssetFilter; label: string }> = [
+  { value: 'all', label: '全部' }, { value: 'image', label: '图片' }, { value: 'video', label: '视频' }, { value: 'audio', label: '声音' }, { value: 'text', label: '文字' },
+]
+
+interface AssetsPageProps {
+  assets: ReadonlyArray<CanvasAsset>
+  /** 正在看大图的那一个。 */
+  openId?: string
+  onOpen(id: string | undefined): void
+  onUpload(): void
+  onAddToBoard(id: string): void
+  onEdit(id: string): void
+  onDownload(id: string): void
+  onDelete(id: string): void
+}
+
+export function AssetsPage({ assets, openId, onOpen, onUpload, ...actions }: AssetsPageProps) {
+  const [filter, setFilter] = useState<AssetFilter>('all')
+  const [search, setSearch] = useState('')
+  const shown = assets.filter((asset) => (filter === 'all' || asset.kind === filter) && matches(search, asset.title))
+  const open = shown.find(({ id }) => id === openId)
+  function move(step: number) {
+    const index = shown.findIndex(({ id }) => id === openId)
+    onOpen(shown[(index + step + shown.length) % shown.length]?.id)
+  }
+  return (
+    <div className="canvas-section">
+      <PageHeader title="我的素材" />
+      <div className="canvas-filters">
+        <Segmented<AssetFilter> label="素材类型" options={assetFilters} value={filter} onChange={setFilter} />
+        <span className="xm-spacer" /><SearchField label="搜索素材" value={search} onChange={setSearch} /><Button variant="primary" onClick={onUpload}><Icon name="upload" size={16} />上传</Button>
+      </div>
+      <div className="canvas-scroll below-filters">
+        <ScrollArea>
+          {shown.length > 0
+            ? (
+              <div className="canvas-assets">
+                {shown.map((asset) => (
+                  <button key={asset.id} type="button" className={asset.kind} aria-label={`查看素材，${asset.title}`} style={{ height: asset.tileHeight }} onClick={() => onOpen(asset.id)}>
+                    {asset.kind === 'image' || asset.kind === 'video' ? <img src={asset.url} alt="" loading="lazy" /> : <span className="canvas-asset-text"><Icon name={asset.kind === 'audio' ? 'music' : 'type'} size={20} />{asset.title}</span>}
+                    {asset.durationLabel && <span className="canvas-duration">{asset.durationLabel}</span>}
+                  </button>
+                ))}
+              </div>
+            )
+            : <NothingFound text={assets.length === 0 ? '还没有素材，生成或上传的内容会放在这里' : '没有找到素材'} />}
+        </ScrollArea>
+      </div>
+      {open && <AssetViewer asset={open} alone={shown.length < 2} onMove={move} onClose={() => onOpen(undefined)} {...actions} />}
+    </div>
+  )
+}
+
+interface AssetViewerProps extends Pick<AssetsPageProps, 'onAddToBoard' | 'onEdit' | 'onDownload' | 'onDelete'> {
+  asset: CanvasAsset
+  alone: boolean
+  onMove(step: number): void
+  onClose(): void
+}
+
+function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDownload, onDelete }: AssetViewerProps) {
+  const [playingId, setPlayingId] = useState<string>()
+  const playable = asset.kind === 'video' || asset.kind === 'audio'
+  return (
+    <Dialog label="查看素材" width={1440} bare closeOnScrim className="canvas-viewer" onClose={onClose}>
+      <div className="canvas-viewer-keys" onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') onMove(event.key === 'ArrowLeft' ? -1 : 1) }}>
+        {!alone && <button type="button" className="canvas-viewer-step previous" title="上一个 ←" aria-label="上一个" onClick={() => onMove(-1)}><Icon name="chevron-left" size={26} /></button>}
+        <div className="canvas-viewer-picture">
+          {playable && playingId === asset.id && asset.mediaUrl
+            ? <video src={asset.mediaUrl} controls autoPlay />
+            : <>{asset.kind !== 'audio' && asset.kind !== 'text' && <img src={asset.url} alt={asset.title} />}{playable && <button type="button" className="canvas-play large" aria-label="播放" onClick={() => setPlayingId(asset.id)}><Icon name="play" size={29} /></button>}</>}
+          {asset.kind === 'text' && <p>{asset.title}</p>}
+        </div>
+        {!alone && <button type="button" className="canvas-viewer-step next" title="下一个 →" aria-label="下一个" onClick={() => onMove(1)}><Icon name="chevron-right" size={26} /></button>}
+        <button type="button" className="canvas-viewer-close" title="关闭 Esc" aria-label="关闭" onClick={onClose}><Icon name="x" size={19} /></button>
+        <div className="canvas-viewer-bar">
+          <div><b>{asset.title}</b><small>{asset.detail}</small></div>
+          <Button data-autofocus onClick={() => onAddToBoard(asset.id)}><Icon name="workflow" size={16} />添加到画布</Button>
+          {asset.kind === 'image' && <Button onClick={() => onEdit(asset.id)}><Icon name="brush" size={16} />修改</Button>}
+          <Button onClick={() => onDownload(asset.id)}><Icon name="download" size={16} />下载</Button>
+          <Button className="canvas-viewer-delete" title="删除" aria-label="删除" onClick={() => onDelete(asset.id)}><Icon name="trash-2" size={16} /></Button>
+        </div>
+      </div>
+    </Dialog>
+  )
+}
+
+const promptCategories = ['全部', '商品图', '海报', '场景', '食物', '我的收藏'] as const
+
+export function PromptLibraryPage({ prompts, onUse, onCopy }: { prompts: ReadonlyArray<PromptSample>; onUse(prompt: PromptSample): void; onCopy(prompt: PromptSample): void }) {
+  const [category, setCategory] = useState<typeof promptCategories[number]>('全部')
+  const [search, setSearch] = useState('')
+  const shown = prompts.filter((prompt) => (category === '全部' || (category === '我的收藏' ? prompt.favorite : prompt.category === category)) && matches(search, prompt.title, prompt.text))
+  return (
+    <div className="canvas-section">
+      <PageHeader title="提示词库" />
+      <div className="canvas-filters">
+        <Segmented<typeof promptCategories[number]> label="分类" options={promptCategories.map((value) => ({ value, label: value }))} value={category} onChange={setCategory} />
+        <span className="xm-spacer" /><SearchField label="搜索提示词" value={search} onChange={setSearch} />
+      </div>
+      <div className="canvas-scroll below-filters">
+        <ScrollArea>
+          {shown.length > 0
+            ? (
+              <div className="canvas-prompts">
+                {shown.map((prompt) => (
+                  <div key={prompt.id} className="canvas-card">
+                    <button type="button" aria-label={`使用提示词，${prompt.title}`} onClick={() => onUse(prompt)}><img src={prompt.url} alt="" loading="lazy" /><span><b>{prompt.title}</b><small>{prompt.text}</small></span></button>
+                    <IconButton icon="copy" iconSize={16} label="复制提示词" onClick={() => onCopy(prompt)} />
+                  </div>
+                ))}
+              </div>
+            )
+            : <NothingFound text={category === '我的收藏' && !search.trim() ? '还没有收藏的提示词' : '没有找到提示词'} />}
+        </ScrollArea>
+      </div>
+    </div>
+  )
+}
+
+interface TemplatesPageProps {
+  /** 官方模板；现在只有电商这一个。 */
+  featured?: { id: string; title: string; description: ReadonlyArray<string> }
+  templates: ReadonlyArray<CanvasTemplate>
+  onUse(id: string): void
+  onSaveCurrent(): void
+}
+
+export function TemplatesPage({ featured, templates, onUse, onSaveCurrent }: TemplatesPageProps) {
+  return (
+    <div className="canvas-section">
+      <PageHeader title="画布模板" />
+      <div className="canvas-scroll">
+        <ScrollArea>
+          <div className="canvas-templates">
+            {featured && (
+              <div className="canvas-featured">
+                <img src={templateCover} alt="" />
+                <div><b>{featured.title}</b><p>{featured.description.map((line) => <span key={line}>{line}</span>)}</p><Button onClick={() => onUse(featured.id)}>使用模板</Button></div>
+              </div>
+            )}
+            <h2>我的模板</h2>
+            <div className="canvas-own-templates">
+              {templates.map((template) => <button key={template.id} type="button" onClick={() => onUse(template.id)}><Picture src={template.thumbnailUrl}>{!template.thumbnailUrl && <Icon name="layout-template" size={24} />}</Picture><span><b>{template.name}</b><small>{template.savedLabel}</small></span></button>)}
+              <button type="button" className="canvas-save-template" onClick={onSaveCurrent}><Icon name="plus" size={18} />保存为模板</button>
+            </div>
+          </div>
+        </ScrollArea>
+      </div>
+    </div>
+  )
+}

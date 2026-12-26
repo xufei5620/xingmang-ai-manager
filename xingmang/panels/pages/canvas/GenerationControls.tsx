@@ -1,0 +1,188 @@
+import { useRef, useState, type ReactNode } from 'react'
+import google from '../../assets/canvas/logos/google.svg'
+import jimeng from '../../assets/canvas/logos/jimeng.svg'
+import minimax from '../../assets/canvas/logos/minimax.svg'
+import { classNames } from '../../ui/class-names'
+import { Button, IconButton } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { Popover, PopoverCard } from '../../ui/Popover'
+import { ProviderLogo } from '../../ui/ProviderLogo'
+import { Picture } from './Picture'
+import { amountLabel, amountsFor, findModel, findProvider, providerTasks, ratiosFor, settleGeneration, sizeLabel, unavailableReason } from './generation-options'
+import type { GenerationLogoName, GenerationOptions, GenerationTask } from './types'
+
+const ownLogos = { google, jimeng, minimax } as const
+
+export function GenerationLogo({ name, size = 20 }: { name: GenerationLogoName; size?: number }) {
+  if (name === 'openai' || name === 'grok') return <ProviderLogo name={name} size={size} />
+  return <img src={ownLogos[name]} width={size} height={size} alt="" />
+}
+
+interface ChoiceRowProps {
+  selected: boolean
+  title: string
+  detail?: string
+  leading?: ReactNode
+  /** 选不了的原因。 */
+  unavailable?: string
+  onSelect(): void
+}
+
+function ChoiceRow({ selected, title, detail, leading, unavailable, onSelect }: ChoiceRowProps) {
+  return (
+    <button type="button" role="menuitemradio" aria-checked={selected} disabled={unavailable !== undefined} className={classNames('xm-choice', selected && !leading && 'selected')} onClick={onSelect}>
+      {leading}
+      <span className="xm-spacer"><b>{title}</b>{detail && <small>{detail}</small>}</span>
+      {unavailable ? <span className="xm-choice-state">{unavailable}</span> : selected && <span className="xm-choice-check"><Icon name="check" size={17} /></span>}
+    </button>
+  )
+}
+
+interface GenerationControlProps {
+  task: GenerationTask
+  options: GenerationOptions
+}
+
+function useGeneration({ task, options }: GenerationControlProps) {
+  const providers = task === 'video' ? options.video : options.image
+  const selection = settleGeneration(providers, task, options.selections[task])
+  const provider = findProvider(providers, selection)
+  return { providers, selection, provider, model: findModel(provider, selection, task) }
+}
+
+/** 选厂商、型号和清晰度的那一条，跟首页是同一个样子。 */
+export function ModelBar({ task, options }: GenerationControlProps) {
+  const [menu, setMenu] = useState<'provider' | 'model' | 'resolution' | null>(null)
+  const providerRef = useRef<HTMLButtonElement>(null)
+  const modelRef = useRef<HTMLButtonElement>(null)
+  const resolutionRef = useRef<HTMLButtonElement>(null)
+  const { providers, selection, provider, model } = useGeneration({ task, options })
+  if (!provider || !model) return <span className="canvas-model-empty">暂无可用模型</span>
+  function choose(change: Partial<typeof selection>) {
+    options.onSelectionChange(task, settleGeneration(providers, task, { ...selection, ...change }))
+    setMenu(null)
+  }
+  return (
+    <span className="canvas-model-bar">
+      <button ref={providerRef} type="button" className="provider" aria-haspopup="menu" aria-expanded={menu === 'provider'} title={`切换厂商，当前为 ${provider.name}`} onClick={() => setMenu('provider')}>
+        <GenerationLogo name={provider.logo} /><Icon name="chevron-down" size={14} />
+      </button>
+      <button ref={modelRef} type="button" aria-haspopup="menu" aria-expanded={menu === 'model'} title="模型" onClick={() => setMenu('model')}>{model.name}<Icon name="chevron-down" size={14} /></button>
+      {selection.resolution && <button ref={resolutionRef} type="button" aria-haspopup="menu" aria-expanded={menu === 'resolution'} title="清晰度" onClick={() => setMenu('resolution')}>{selection.resolution}<Icon name="chevron-down" size={14} /></button>}
+      {menu === 'provider' && (
+        <Popover anchor={providerRef} width={264} label="厂商" compact onClose={() => setMenu(null)}>
+          <PopoverCard>{providers.map((item) => (
+            <ChoiceRow key={item.id} selected={item.id === provider.id} title={item.name} leading={<span className="xm-provider-badge"><GenerationLogo name={item.logo} /></span>} unavailable={unavailableReason(task, providerTasks(item))} onSelect={() => choose({ providerId: item.id })} />
+          ))}</PopoverCard>
+        </Popover>
+      )}
+      {menu === 'model' && (
+        <Popover anchor={modelRef} width={300} label="模型" compact onClose={() => setMenu(null)}>
+          <PopoverCard>{provider.models.map((item) => (
+            <ChoiceRow key={item.id} selected={item.id === model.id} title={item.name} detail={item.detail} unavailable={unavailableReason(task, item.tasks)} onSelect={() => choose({ modelIds: { ...selection.modelIds, [provider.id]: item.id } })} />
+          ))}</PopoverCard>
+        </Popover>
+      )}
+      {menu === 'resolution' && (
+        <Popover anchor={resolutionRef} width={180} label="清晰度" compact onClose={() => setMenu(null)}>
+          <PopoverCard>
+            <div className="canvas-menu-heading">清晰度</div>
+            {model.resolutions.map((item) => <ChoiceRow key={item} selected={item === selection.resolution} title={item} onSelect={() => choose({ resolution: item })} />)}
+          </PopoverCard>
+        </Popover>
+      )}
+    </span>
+  )
+}
+
+/** 画面比例和张数；视频是比例和时长。 */
+export function SizePicker({ task, options }: GenerationControlProps) {
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  const { selection, provider } = useGeneration({ task, options })
+  const ratios = ratiosFor(task, provider)
+  const amountTitle = task === 'video' ? '时长' : '数量'
+  return (
+    <>
+      <button ref={anchor} type="button" className="canvas-chip" aria-haspopup="menu" aria-expanded={open} title={ratios ? `比例与${amountTitle}` : amountTitle} onClick={() => setOpen(true)}>
+        {sizeLabel(task, provider, selection)}<Icon name="chevron-down" size={14} />
+      </button>
+      {open && (
+        <Popover anchor={anchor} width={300} label={ratios ? `比例与${amountTitle}` : amountTitle} compact onClose={() => setOpen(false)}>
+          <PopoverCard className="canvas-size-menu">
+            {ratios ? (
+              <>
+                <div className="canvas-faint">画面比例</div>
+                <div className="canvas-ratios" role="radiogroup" aria-label="画面比例">
+                  {ratios.map((ratio) => (
+                    <button key={ratio.value} type="button" role="radio" aria-checked={ratio.value === selection.ratio} onClick={() => options.onSelectionChange(task, { ...selection, ratio: ratio.value })}>
+                      <span><i style={{ width: ratio.width, height: ratio.height }} /></span>{ratio.value}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : task === 'image' && <p>画面比例由模型自动决定</p>}
+            <div className="canvas-faint canvas-amount-title">{amountTitle}</div>
+            <span className="xm-segmented canvas-amounts" role="radiogroup" aria-label={amountTitle}>
+              {amountsFor(task).map((amount) => <button key={amount} type="button" role="radio" aria-checked={amount === selection.amount} onClick={() => options.onSelectionChange(task, { ...selection, amount })}>{amountLabel(task, amount)}</button>)}
+            </span>
+          </PopoverCard>
+        </Popover>
+      )}
+    </>
+  )
+}
+
+export interface PromptReference {
+  id: string
+  name: string
+  url: string
+}
+
+interface PromptBarProps extends GenerationControlProps {
+  text: string
+  references?: ReadonlyArray<PromptReference>
+  multiline?: boolean
+  /** 正在交给主程序，这时再点不算数。 */
+  submitting?: boolean
+  onTextChange(text: string): void
+  onAddReference(): void
+  onRemoveReference?(id: string): void
+  /** 没装语音就不给，按钮不显示。 */
+  onVoice?(): void
+  onSubmit(): void
+}
+
+/** 画布里几处写描述的框：参考图、比例、型号、生成。 */
+export function PromptBar({ task, options, text, references = [], multiline, submitting, onTextChange, onAddReference, onRemoveReference, onVoice, onSubmit }: PromptBarProps) {
+  const video = task === 'video'
+  const placeholder = video ? '描述你想生成的视频' : '描述你想生成的图片'
+  const { provider } = useGeneration({ task, options })
+  const ready = text.trim() !== '' && !submitting
+  function submit() {
+    if (ready) onSubmit()
+  }
+  return (
+    <div className={classNames('canvas-prompt', multiline && 'multiline')}>
+      {references.length > 0 && (
+        <div className="canvas-references">
+          {references.map((reference) => (
+            <span key={reference.id}><Picture src={reference.url} />{reference.name}{onRemoveReference && <button type="button" aria-label={`移除${reference.name}`} onClick={() => onRemoveReference(reference.id)}><Icon name="x" size={13} /></button>}</span>
+          ))}
+        </div>
+      )}
+      {multiline
+        ? <textarea aria-label={placeholder} placeholder={placeholder} value={text} onChange={(event) => onTextChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) submit() }} />
+        : <div className="canvas-prompt-line"><input aria-label={placeholder} placeholder={placeholder} value={text} onChange={(event) => onTextChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) submit() }} /></div>}
+      <div className="canvas-prompt-tools">
+        <IconButton icon="plus" iconSize={20} label="添加参考图" className="canvas-add" onClick={onAddReference} />
+        <SizePicker task={task} options={options} />
+        {video && <button type="button" className="canvas-chip quiet" onClick={onAddReference}><Icon name="images" size={16} />{provider?.lastFrame ? '首尾帧' : '首帧'}</button>}
+        <span className="xm-spacer" />
+        <ModelBar task={task} options={options} />
+        {onVoice && <IconButton icon="mic" iconSize={multiline ? 18 : 19} label="语音输入" onClick={onVoice} />}
+        <Button variant="primary" disabled={!ready} onClick={submit}>生成</Button>
+      </div>
+    </div>
+  )
+}
