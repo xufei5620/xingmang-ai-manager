@@ -310,9 +310,9 @@ test('the 1.0 test packages load their speech recognizer for real on Windows and
   }
 })
 
-test('the 1.0 test packages leave the machine that builds them only locked and only on request', () => {
+test('the 1.0 test packages never leave the machine that builds and installs them', () => {
   // 仓库是公开的，运行记录里的 artifact 登录过 GitHub 的人都能下。这两份包没给客户看的打算，
-  // 平时只许留截图和日志；手动点又填了收件人公钥的那一次，Mac 包锁进加密映像才许放上来。
+  // Alex 点头之前只许留截图和日志。
   const testBuild = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'test-build.yml'), 'utf8'))
   const uploads = Object.entries(testBuild.jobs).flatMap(([name, job]) => job.steps
     .filter((step) => String(step.uses || '').startsWith('actions/upload-artifact@'))
@@ -321,25 +321,7 @@ test('the 1.0 test packages leave the machine that builds them only locked and o
     ['vendor-orca-build', 'dist-orca/main'],
     ['windows', 'output/installed-app'],
     ['macos', 'output/installed-app'],
-    ['macos', 'output/locked/*-locked.dmg'],
   ])
-  const { steps } = testBuild.jobs.macos
-  const onRequest = "${{ github.event_name == 'workflow_dispatch' && inputs.handover_key != '' }}"
-  const lock = steps.findIndex((step) => String(step.run || '').includes('scripts/lock-test-package.cjs'))
-  assert.deepEqual(steps[lock].run.trim().split('\n'), [
-    'node --test scripts/lock-test-package.test.cjs',
-    'node scripts/lock-test-package.cjs "release-free-ci-$VERSION" output/locked',
-    'shasum -a 256 output/locked/*-locked.dmg',
-  ])
-  // 公钥走环境变量，不拼进命令。
-  assert.deepEqual(steps[lock].env, { HANDOVER_KEY: '${{ inputs.handover_key }}' })
-  assert.equal(testBuild.on.workflow_dispatch.inputs.handover_key.default, '')
-  for (const step of [steps[lock], steps[lock + 1]]) {
-    assert.equal(step.if, onRequest)
-    assert.equal(step['continue-on-error'], undefined)
-  }
-  assert.equal(steps[lock + 1].with.path, 'output/locked/*-locked.dmg')
-  assert.ok(steps[lock + 1].with['retention-days'] <= 3)
   for (const job of Object.values(testBuild.jobs)) {
     assert.equal(job.steps.some((step) => /actions\/cache\/save@|action-gh-release/.test(String(step.uses || ''))), false)
     assert.equal(job.steps.some((step) => /gh release (create|upload)|--publish (?!never\b)/.test(String(step.run || ''))), false)
