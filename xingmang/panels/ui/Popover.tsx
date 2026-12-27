@@ -1,6 +1,7 @@
 import { useContext, useLayoutEffect, useRef, useState, createContext, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
+import { isRepeatedClick } from './deliberate-click'
 import { placePopover, type PopoverPlacement } from './popover-placement'
 import { listFocusable, useTopLayerKeys } from './use-top-layer-keys'
 
@@ -108,7 +109,8 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
   const position = fromSidebar ? sidebarPositions[fromSidebar] : placement ?? { left: 0, top: 0, opacity: 0 }
   return createPortal(
     <>
-      <div className="xm-popover-scrim" onClick={onClose} />
+      {/* 双击打开菜单时，第二下已经落在这层上了，不能又把它关掉。 */}
+      <div className="xm-popover-scrim" onClick={(event) => { if (!isRepeatedClick(event)) onClose() }} />
       <div
         ref={panel}
         role="menu"

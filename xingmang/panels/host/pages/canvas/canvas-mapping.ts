@@ -2,7 +2,7 @@ import type {
   CanvasAssetSummary, CanvasBoardDocument, CanvasClassicProjectSummary, CanvasDomainService, CanvasGenerationChoice, CanvasKitItemId, CanvasOutput, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
-import type { BoardDocument, BoardNode, Point } from '../../../pages/canvas/board/board-model'
+import type { BoardDocument, BoardNode, PictureProblem, Point } from '../../../pages/canvas/board/board-model'
 import type { BoardHistory, NodeResult } from '../../../pages/canvas/board/board-history'
 import { findModel, findProvider, ratiosFor, settleGeneration } from '../../../pages/canvas/generation-options'
 import type {
@@ -95,15 +95,16 @@ export function toBoardDocument({ nodes, edges }: CanvasBoardDocument): BoardDoc
  * 给画布上的每一格配上图。没变的格子、没变的整张画布都交回原来那一份，
  * 五百张图一张张取回来时，画板不会跟着把五百格重画五百遍。
  */
-export function createBoardPainter(picture: PictureUrl): (history: BoardHistory) => BoardHistory {
+export function createBoardPainter(picture: PictureUrl, problemOf: (assetId: string) => PictureProblem | undefined): (history: BoardHistory) => BoardHistory {
   const painted = new WeakMap<BoardNode, BoardNode>()
   let last: { readonly source: BoardHistory; readonly result: BoardHistory } | undefined
   function paint(node: BoardNode): BoardNode {
     if (node.assetId === undefined || node.kind !== 'image') return node
     const previewUrl = picture(node.assetId)
+    const pictureProblem = previewUrl === undefined ? problemOf(node.assetId) : undefined
     const known = painted.get(node)
-    if (known && known.previewUrl === previewUrl) return known
-    const next = { ...node, previewUrl }
+    if (known && known.previewUrl === previewUrl && known.pictureProblem === pictureProblem) return known
+    const next = { ...node, previewUrl, pictureProblem }
     painted.set(node, next)
     return next
   }
@@ -127,10 +128,12 @@ export function besideContent({ nodes }: BoardDocument, count: number): Point {
 /** 生成结果写到画布那一格上是什么样。 */
 export function toNodeResult({ status, assetId, charge }: CanvasOutput): NodeResult {
   switch (status) {
-    case 'done': return { state: undefined, charge: undefined, operationId: undefined, assetId }
-    case 'queued': case 'running': return { state: 'running', charge: undefined }
-    case 'unconfirmed': case 'unsaved': return { state: 'unconfirmed', charge: undefined }
-    default: return { state: 'failed', charge: charge ?? 'unknown' }
+    case 'done': return { state: undefined, charge: undefined, unsaved: undefined, operationId: undefined, assetId }
+    case 'queued': case 'running': return { state: 'running', charge: undefined, unsaved: undefined }
+    case 'unconfirmed': return { state: 'unconfirmed', charge: undefined, unsaved: undefined }
+    // 画布文件里照旧写没查清：老版本认得，重新打开时再从生成记录里补回来。
+    case 'unsaved': return { state: 'unconfirmed', charge: undefined, unsaved: true }
+    default: return { state: 'failed', charge: charge ?? 'unknown', unsaved: undefined }
   }
 }
 

@@ -152,6 +152,8 @@ export interface UiServicesHost {
   /** 托盘、系统通知点了要打开某一页。界面没在时由调用的一方等它回来再发。 */
   requestPage(page: UiRequestedPage): void
   onOnline(): void
+  /** 换了线路要重开工具、Codex 的对话太大：可能有新的话要告诉客户。 */
+  onToolNotice(): void
   onResumed(): void
   onAccountUsageChanged(event: { readonly scope: string }): void
   onQuiesceBeforePaymentSuspend(): void
@@ -371,6 +373,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       onThemeChanged: noOpUnsubscribe,
       requestPage: noOpUnsubscribe,
       onOnline: noOpUnsubscribe,
+      onToolNotice: noOpUnsubscribe,
       onResumed: noOpUnsubscribe,
       onAccountUsageChanged: noOpUnsubscribe,
       onQuiesceBeforePaymentSuspend: noOpUnsubscribe,
@@ -722,6 +725,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       billingAdapter.onOnline()
       chat?.onOnline()
       domains?.onOnline()
+    },
+    onToolNotice() {
+      domains?.onToolNotice()
     },
     onAccountUsageChanged(event) {
       if (!disposed) billingAdapter.onAccountUsageChanged(event)

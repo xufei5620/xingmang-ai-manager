@@ -5,7 +5,7 @@ import { readDirectoryEntriesSync } from './bounded-directory'
 import { sameLocalPathIdentity } from './path-identity'
 import { activeRelocatedFolderPolicy, resolveRelocatedPath } from './relocated-folders'
 import { readBoundedFile, readBoundedFileDigest, readBoundedFileSync } from './bounded-file'
-import { assertNoReparseComponents, renameWithTransientRetrySync } from './safe-local-data'
+import { assertNoReparseComponents, renameWithTransientRetrySync, unlinkWithTransientRetrySync } from './safe-local-data'
 import { isRecoveryUuid, parseRecoveryRecord, parseRecoveryState, parseStrictJson } from './recovery-inbox-v1'
 
 const label = '找回文件'
@@ -158,27 +158,66 @@ export function hashRecoveryFile(file: string, maxBytes: number): Promise<{ byte
 
 // Node has no portable rename-without-replacement. link is the exclusive
 // commit, never fall back to overwriting rename or copying into a visible name.
-// Do not yield, open or read either name between link and unlink. If the
-// process dies in that window both names stay quarantined by the single-link
-// check. The caller retains the prepared receipt for manual reconciliation.
+// Never read or yield while the two names coexist. An interruption leaves the
+// object unreadable until its owner can prove and finish this exact operation.
 function publishExclusive(source: string, target: string, parent: fs.BigIntStats, sourceStats: fs.BigIntStats): void {
   const dir = path.dirname(target)
   directoryAt(dir, parent)
   if (inspectPath(target)) throw new Error('找回目标已存在，请核对。')
   assertSnapshot(inspectPath(source), sourceStats)
   fs.linkSync(source, target)
+  finishPublication(source, target, parent, sourceStats)
+}
+
+function finishPublication(source: string, target: string, parent: fs.BigIntStats, sourceStats: fs.BigIntStats): void {
+  const dir = path.dirname(target)
+  if (path.dirname(source) !== dir || source === target || sourceStats.dev !== parent.dev || sourceStats.ino === 0n) changed()
   // Persist the new directory entry before dropping the old one.
   syncDirectory(dir, parent)
-  for (const name of [target, source]) {
-    const linked = fs.lstatSync(name, { bigint: true })
-    if (!linked.isFile() || linked.nlink !== 2n || !sameIdentity(linked, sourceStats)
-      || linked.size !== sourceStats.size || linked.mtimeNs !== sourceStats.mtimeNs) changed()
-  }
-  fs.unlinkSync(source)
+  unlinkWithTransientRetrySync(source, () => {
+    directoryAt(dir, parent)
+    for (const name of [target, source]) {
+      const linked = fs.lstatSync(name, { bigint: true })
+      if (!linked.isFile() || linked.nlink !== 2n || !sameIdentity(linked, sourceStats)
+        || linked.size !== sourceStats.size || linked.mtimeNs !== sourceStats.mtimeNs) changed()
+      const native = fs.realpathSync.native(name)
+      if (windows ? native.toLowerCase() !== name.toLowerCase() : native !== name) changed()
+    }
+  })
   syncDirectory(dir, parent)
   const result = inspectPath(target)
   if (!result?.isFile() || !sameIdentity(result, sourceStats) || result.size !== sourceStats.size
     || result.mtimeNs !== sourceStats.mtimeNs) changed()
+}
+
+// Only the owner retrying a generation may finish an interrupted publication.
+// A generic read is deliberately never a cleanup operation.
+export function resumeGenerationPublication(target: string, assertCurrent: () => void): void {
+  const parts = localPathParts(target).segments
+  const dir = path.dirname(target)
+  const parent = directoryAt(dir)
+  const pending = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false })
+  if (!pending?.isFile() || pending.nlink !== 2n) return
+  const [folder, version, group, name] = parts.slice(-4)
+  const id = path.parse(name).name
+  if (!isRecoveryUuid(id)) changed()
+  const media = /\.(?:png|jpg|webp|mp4)$/.test(name)
+  const stash = media && parts.at(-5) === 'stash' && folder === 'v1' && isRecoveryUuid(version) && isRecoveryUuid(group)
+  const asset = media && folder === 'assets' && version === 'v1' && isRecoveryUuid(group)
+  const row = folder === 'objects' && version === 'v1' && group === id.slice(0, 2) && name === id + '.json'
+  if (!stash && !asset && !row) changed()
+  const prefix = '.' + name + '.'
+  const part = stash ? id + '.part' : readDirectoryEntriesSync(dir, 65_536, label).find(entry => {
+    if (!entry.isFile()) return false
+    const temp = entry.name
+    if (row ? !(temp.startsWith(prefix) && temp.endsWith('.tmp') && isRecoveryUuid(temp.slice(prefix.length, -4)))
+      : !(temp.endsWith('.part') && isRecoveryUuid(temp.slice(0, -5)))) return false
+    const stats = fs.lstatSync(path.join(dir, temp), { bigint: true, throwIfNoEntry: false })
+    return stats?.isFile() && sameIdentity(stats, pending)
+  })?.name
+  if (!part) changed()
+  assertCurrent()
+  finishPublication(path.join(dir, part), target, parent, pending)
 }
 
 // Everything in the staged directory is already synced. One rename makes the
@@ -454,6 +493,22 @@ export async function publishRecoveryFile(part: string, final: string, assertCur
   }
   assertCurrent()
   publishExclusive(part, final, parent, before)
+}
+
+// Called under the attempt, root and inbox locks with a confirmed prepared
+// receipt. Only the part named in that receipt can be the other directory entry.
+export function resumePreparedPublication(
+  target: string, attemptId: string, bytes: number, assertCurrent: () => void,
+): void {
+  const [folder, version, deliveryId, name] = localPathParts(target).segments.slice(-4)
+  if (folder !== 'recovered' || version !== 'v1' || !isRecoveryUuid(deliveryId) || !isRecoveryUuid(attemptId)
+    || !/^asset\.(?:png|jpg|webp|mp4)$/.test(name)) changed()
+  const dir = path.dirname(target)
+  const parent = directoryAt(dir)
+  const pending = fs.lstatSync(target, { bigint: true })
+  if (!pending.isFile() || pending.nlink !== 2n || pending.size !== BigInt(bytes)) changed()
+  assertCurrent()
+  finishPublication(path.join(dir, attemptId + '.part'), target, parent, pending)
 }
 
 // Caller holds the pending attempt, root and inbox locks and has revalidated

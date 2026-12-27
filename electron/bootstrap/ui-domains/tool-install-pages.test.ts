@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { CustomerNotification } from '../../desktop-notifications'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import type { InstallationQueueWaitNotice } from '../../installation-queue'
 import { installationQueueWaitingMessage } from '../../installation-queue-copy'
@@ -119,8 +120,9 @@ function openApp(computer: ReturnType<typeof createComputer>) {
   const provider = (id: string, displayName: string, tool: string): FirstRunProvider => ({
     id, displayName, homepageFeatured: true, availability: computer.installed.has(tool) ? 'ready' : 'not-installed', billingSource: { activeSource: 'xingmang-account' },
   })
+  const notifyWhenAway = vi.fn((_notice: CustomerNotification) => 'requested' as const)
   const environment = {
-    platform: 'win32', userDataDirectory: computer.userDataDirectory, systemService, mainWindow: () => null,
+    platform: 'win32', userDataDirectory: computer.userDataDirectory, systemService, mainWindow: () => null, notifyWhenAway,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
     readAccountLease: () => lease,
     captureAccount: () => ({ lease, isCurrent: () => true }),
@@ -175,7 +177,8 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     })
     return seen
   }
-  return { home, agents, installs, systemService, onHome, onAgents, detected, watchAgents, quit }
+  const told = () => notifyWhenAway.mock.calls.map(([{ title }]) => title)
+  return { home, agents, installs, systemService, onHome, onAgents, detected, watchAgents, told, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
@@ -435,6 +438,7 @@ describe('installing a tool while two pages show it', () => {
     app.installs[1].finish()
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready', failureKind: null }))
+    expect(app.told()).toEqual(['Codex 未能安装', 'Codex 已安装'])
     await app.quit()
   })
 
@@ -458,6 +462,8 @@ describe('installing a tool while two pages show it', () => {
     expect(computer.scans - looked).toBe(1)
     // 首页要先核对磁盘和授权，那一会儿这一页也写「正在检测」。
     expect(seen.filter((kind) => kind !== 'waiting')).toEqual([...(page === 'home' ? ['checking'] : []), 'running', 'installed'])
+    // 两页都看着同一次安装，桌面通知只说一遍。
+    expect(app.told()).toEqual(['Codex 已安装'])
     await app.quit()
   })
 
@@ -535,6 +541,46 @@ describe('installing a tool while two pages show it', () => {
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'idle', failureKind: null }))
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
     await app.quit()
+  })
+
+  it.each(['home', 'agents'])('waits for a manual install after DeepSeek was cancelled and reopened (%s)', async page => {
+    const computer = createComputer()
+    const first = openApp(computer)
+    if (page === 'home') await first.onHome()
+    await first.detected()
+    if (page === 'agents') await first.agents.service.install({ toolIds: ['deepseek'] })
+    await vi.waitFor(() => expect(first.installs.map(({ name }) => name)).toEqual(['deepseek']))
+    first.installs[0].target.send('harness:install-progress', { phase: 'downloading' })
+    expect(await first.agents.service.cancelInstall({ toolId: 'deepseek' })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await first.onAgents('deepseek')).toEqual({ kind: 'not-installed' }))
+    if (page === 'home') expect(await first.onHome()).toMatchObject({ phase: 'idle' })
+    await first.quit()
+
+    const again = openApp(computer)
+    try {
+      const result = await again.home.service.getState()
+      expect(result.ok && result.data.defaultTool).toMatchObject({
+        effectiveProviderId: 'dsh', autoInstallAllowed: false, showInstallAction: true,
+      })
+      await again.detected()
+      expect(again.installs).toEqual([])
+      expect((await again.onHome()).interrupted).toBeUndefined()
+      expect(await again.onAgents('deepseek')).toEqual({ kind: 'not-installed' })
+      expect(computer.chosen).toBeNull()
+      await again.home.service.retryDefaultToolInstall()
+      await vi.waitFor(() => expect(again.installs.map(({ name }) => name)).toEqual(['deepseek']))
+    } finally {
+      await again.quit()
+    }
+
+    // Quitting during an explicitly started install is still an interruption.
+    const next = openApp(computer)
+    try {
+      await next.onHome()
+      await vi.waitFor(() => expect(next.installs.map(({ name }) => name)).toEqual(['deepseek']))
+    } finally {
+      await next.quit()
+    }
   })
 
   it('lets the tools page cancel an install the home page started', async () => {

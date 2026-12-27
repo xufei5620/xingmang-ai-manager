@@ -100,6 +100,23 @@ describe('group chat messages', () => {
     expect(build({ state: 'awaiting', pendingRequest, finishedAt: undefined })).toMatchObject([{ category: 'waiting', key: 'g1:codex:q1', detail: 'Codex 待回答', target }])
   })
 
+  it('marks what did not finish, and holds back the notice while another AI is still at it', () => {
+    const group = (...states: GroupChatMemberView['state'][]) => buildGroupChatMessages([{
+      groupId: 'g1', title: '做首页', updatedAt: at, members: states.map((state, index) => ({ ...member, providerId: `p${index}`, state })),
+    }])
+    expect(group('ready', 'failed').map(({ quiet, interrupted }) => [quiet, interrupted])).toEqual([[undefined, undefined], [undefined, true]])
+    for (const state of ['preparing', 'running', 'awaiting'] as const) expect(group('ready', state)[0]).toMatchObject({ quiet: true })
+    // Whether only some of them finished is read off how they all stand now, so a round the customer stopped leaves nothing behind.
+    expect(group('ready', 'failed').map(({ partial }) => partial)).toEqual([true, true])
+    expect(group('ready', 'interrupted', 'stopped').map(({ partial }) => partial)).toEqual([true, true])
+    for (const states of [['ready', 'ready'], ['failed', 'failed'], ['failed', 'stopped'], ['ready', 'stopped'], ['ready', 'failed', 'running']] as const) {
+      for (const message of group(...states)) expect(message).not.toHaveProperty('partial')
+    }
+    // The one that waits is told at once, whatever the others do.
+    const pendingRequest = { kind: 'question', requestId: 'q1', conversationId: 'c1' } as unknown as GroupChatMemberView['pendingRequest']
+    expect(build({ state: 'awaiting', pendingRequest })[0]).not.toHaveProperty('quiet')
+  })
+
   it('makes a new message for each round, not for changes of the others in the group', () => {
     expect(build({}, 'later')[0]!.key).toBe(build({})[0]!.key)
     expect(build({ finishedAt: '2026-12-27T02:00:00.000Z' })[0]!.key).not.toBe(build({})[0]!.key)

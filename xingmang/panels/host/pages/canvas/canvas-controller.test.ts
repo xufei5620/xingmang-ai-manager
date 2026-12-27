@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
-  CanvasAssetSummary, CanvasBoardDocument, CanvasDomainEvent, CanvasDomainService, CanvasGenerationOptions, CanvasOutput, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTurn, CanvasTurnPlace,
+  CanvasAssetSummary, CanvasBoardDocument, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasGenerationOptions, CanvasOutput, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
-import { uiErr, uiOk } from '../../../../core/common'
+import { uiErr, uiOk, type UiResult } from '../../../../core/common'
 import { restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
 import { addNodes, createNode, removeNodes } from '../../../pages/canvas/board/board-model'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
@@ -1264,6 +1264,20 @@ describe('canvas controller, paid work on a board', () => {
     expect(texts()).toEqual(['描述太长了，连着的文字和这里写的合起来最多 8000 字。'])
   })
 
+  it('says on the board and in the message that a picture is paid for and only needs storing', async () => {
+    const { fake, texts, controller, nodes, projectId } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'unsaved' })
+    expect(nodes()[0]).toMatchObject({ state: 'unconfirmed', unsaved: true })
+    await controller.board.checkNode(nodes()[0].id)
+    expect(texts().at(-1)).toBe('图片没有存下来。已经生成并扣费，重新保存不会再扣。')
+    // 画布文件里不多出老版本不认得的一项。
+    await controller.board.retrySave()
+    expect(fake.service.saveProject.mock.lastCall![0]).toMatchObject({ projectId, document: { nodes: [expect.not.objectContaining({ unsaved: true })] } })
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'made' })
+    expect(nodes()[0]).toMatchObject({ state: undefined, unsaved: undefined, assetId: 'made' })
+  })
+
   it('checks without paying, and pays again only after the customer insists', async () => {
     const { fake, toasts, controller, nodes, projectId } = await openWithBoard()
     await controller.board.generate(draw)
@@ -1325,6 +1339,95 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.service.generateImages.mock.calls[0][0]).toMatchObject({ startNew: true, projectId, prompt: '一杯咖啡' })
     expect(fake.service.generateImages.mock.calls[0][0]).not.toHaveProperty('retryOutputId')
     expect(nodes()).toEqual([expect.objectContaining({ id: 'unclear', state: 'unconfirmed' }), expect.objectContaining({ state: 'running' })])
+  })
+
+  describe('a picture that says it is being made', () => {
+    /** 关软件时还在做的一张：文件里写着正在做，它的记录也在。`answer` 换掉读记录的结果。 */
+    async function openRunning(answer?: (listed: () => Promise<UiResult<readonly CanvasTurn[], CanvasErrorCode>>) => Promise<UiResult<readonly CanvasTurn[], CanvasErrorCode>>) {
+      const opened = await open()
+      const { fake, controller } = opened
+      const projectId = fake.addProject('海报', { nodes: [{ id: 'busy', kind: 'image', title: '咖啡', x: 0, y: 0, width: 240, height: 240, state: 'running', operationId: 'o1' }], edges: [] })
+      fake.turns.push({
+        turnId: 't', place: 'board', projectId, createdAt: '2026-12-26T00:00:00.000Z', prompt: '一杯咖啡', modelId: 'gpt-image-2', modelName: '', referenceAssetIds: [],
+        outputs: [{ outputId: 'o1', status: 'running' }],
+      })
+      const list = fake.service.listTurns.getMockImplementation()!
+      if (answer) fake.service.listTurns.mockImplementation((input) => answer(() => list(input)))
+      controller.board.open(projectId)
+      await settleWork()
+      return { ...opened, projectId, list, again: { ...draw, targetId: 'busy' } }
+    }
+
+    it('is paid for again only after asking when its record could not be read, and then once', async () => {
+      const { fake, controller, again } = await openRunning(async () => uiErr('READ_FAILED', '没有读出来，请稍后再试。'))
+      await controller.board.generate(again)
+      expect(fake.service.generateImages).not.toHaveBeenCalled()
+      expect(controller.getState()).toMatchObject({ unresolved: true, submitting: false })
+      controller.answerUnresolved(false)
+      await controller.board.generate(again)
+      expect(fake.service.generateImages).not.toHaveBeenCalled()
+      controller.answerUnresolved(true)
+      controller.answerUnresolved(true)
+      await settleWork()
+      expect(fake.service.generateImages).toHaveBeenCalledOnce()
+      expect(fake.service.generateImages.mock.calls[0][0]).toMatchObject({ startNew: true })
+    })
+
+    it('is asked about while its record is still being read, and no more once it is there', async () => {
+      let finish = () => undefined as void
+      const { fake, controller, nodes, again } = await openRunning(async (listed) => {
+        await new Promise<void>((resolve) => { finish = resolve })
+        return listed()
+      })
+      expect(nodes()[0].state).toBe('running')
+      await controller.board.generate(again)
+      expect(fake.service.generateImages).not.toHaveBeenCalled()
+      expect(controller.getState().unresolved).toBe(true)
+      controller.answerUnresolved(false)
+      finish()
+      await settleWork()
+      await controller.board.generate(again)
+      expect(controller.getState().unresolved).toBe(false)
+      expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    })
+
+    it('is not asked about when it really is being made: another one may be wanted beside it', async () => {
+      const { fake, controller, nodes, again } = await openRunning()
+      await controller.board.generate(again)
+      await settleWork()
+      expect(controller.getState().unresolved).toBe(false)
+      expect(fake.service.generateImages).toHaveBeenCalledOnce()
+      expect(fake.service.generateImages.mock.calls[0][0]).not.toHaveProperty('startNew')
+      // 刚点出来、还在做的那一张也一样。
+      await controller.board.generate({ ...draw, targetId: nodes()[1].id })
+      expect(controller.getState().unresolved).toBe(false)
+      expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+      expect(nodes().map(({ state }) => state)).toEqual(['running', 'running', 'running'])
+    })
+
+    it('does not spin for ever when its record could not be read: looking it up reads the record again', async () => {
+      const { fake, controller, nodes, texts, list } = await openRunning(async () => uiErr('READ_FAILED', '没有读出来，请稍后再试。'))
+      expect(nodes()[0].state).toBe('unconfirmed')
+      expect(texts()).toEqual([])
+      await controller.board.checkNode('busy')
+      expect(texts()).toEqual(['没有读出来，请稍后再试。'])
+      expect(fake.service.checkOutput).not.toHaveBeenCalled()
+
+      fake.service.listTurns.mockImplementation(list)
+      await controller.board.checkNode('busy')
+      expect(nodes()[0].state).toBe('running')
+      fake.settle('t', { status: 'done', assetId: 'made' })
+      expect(nodes()[0]).toMatchObject({ state: undefined, assetId: 'made' })
+      expect(texts()).toEqual(['没有读出来，请稍后再试。'])
+      expect(fake.service.generateImages).not.toHaveBeenCalled()
+    })
+
+    it('goes on spinning when its record is at hand and only reading it once more failed', async () => {
+      const { fake, controller, nodes } = await openRunning()
+      fake.service.listTurns.mockImplementation(async () => uiErr('READ_FAILED', '没有读出来，请稍后再试。'))
+      await controller.checkFolder()
+      expect(nodes()[0].state).toBe('running')
+    })
   })
 
   it('asks before paying again when the record is kept under another board', async () => {

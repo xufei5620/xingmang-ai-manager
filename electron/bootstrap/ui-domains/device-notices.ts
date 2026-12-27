@@ -96,7 +96,7 @@ export function createDeviceNoticesRuntime(
           return { ok: true, data: { restarting: true } }
         } catch (error) {
           runtimeLog.exception('main', 'restart-computer.failed', error)
-          return { ok: false, error: { code: 'RESTART_FAILED', customerMessage: '没能重启电脑，请从系统菜单里重启。', retryable: true } }
+          return { ok: false, error: { code: 'RESTART_FAILED', customerMessage: '没能重启电脑，请从系统菜单里重启', retryable: true } }
         }
       },
       subscribe(listener) {

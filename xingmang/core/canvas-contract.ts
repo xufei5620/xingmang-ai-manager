@@ -30,6 +30,8 @@ export type CanvasErrorCode =
   /** 同一张还在做，这一次没有发。等它做完再点，带 `startNew` 也一样。 */
   | 'STILL_RUNNING'
   | 'PICTURE_UNSUPPORTED'
+  /** 图留在换掉的那个素材文件夹里，那块硬盘现在没接上。接回来就读得到。 */
+  | 'PICTURE_ELSEWHERE'
   /** 客户自己关掉了选文件的窗口，不用提示。 */
   | 'CANCELLED'
 

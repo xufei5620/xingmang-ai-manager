@@ -94,6 +94,17 @@ describe('AgentsPage', () => {
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*全部安装/)
   })
 
+  it('offers to restart the computer instead of a retry that cannot work, and only where the app can do it', () => {
+    const status = { kind: 'failed', shortLabel: '需要重启电脑', title: '需要重启电脑', detail: '重启后即可使用。', restartLabel: '立即重启' } as const
+    for (const [id, name] of [['grok', 'Grok'], ['codex-desktop', 'Codex 桌面端']] as const) {
+      const tools = withStatus(agentTools, id, { status })
+      const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} onRestartComputer={() => undefined} />)
+      expect(card(html, name)).toContain('立即重启</button>')
+      expect(card(html, name)).not.toContain('重试')
+      expect(card(renderToStaticMarkup(<AgentsPage {...base} tools={tools} />), name)).not.toContain('立即重启')
+    }
+  })
+
   it('drops the whole more tools section when nothing is connected yet', () => {
     expect(renderToStaticMarkup(<AgentsPage {...base} moreTools={[]} />)).not.toContain('更多工具')
   })

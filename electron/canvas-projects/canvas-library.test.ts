@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { brokenPng, canvasFixture, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { buildAssetTitle, createCanvasLibrary } from './canvas-library'
 
@@ -49,6 +49,28 @@ describe('canvas library', () => {
       await expect(library.add(folder, projectId, bytes, { title: 'x', origin: 'imported' })).rejects.toMatchObject({ code: 'PICTURE_UNSUPPORTED' })
     }
     expect((await library.list(folder, undefined, 9)).assets).toEqual([])
+  })
+
+  it('says that a picture stayed in the folder on the lost drive, and shows it again once the drive is back', async () => {
+    const { fixture, folder, library, projectId } = await opened()
+    const later = vi.spyOn(performance, 'now')
+    const bytes = await solidPng(30, 20)
+    const { assetId } = await library.add(folder, projectId, bytes, { title: '杯子', origin: 'imported' })
+    const before = path.join(fixture.base, '素材')
+    fs.renameSync(before, before + '-unplugged')
+    await fixture.inbox.mediaRoots.replaceLost(7, path.join(fixture.base, '新素材'))
+    const current = fixture.folder()
+    await expect(library.read(current, assetId)).rejects.toMatchObject({ code: 'PICTURE_ELSEWHERE', message: '图片在原来的素材文件夹里，接上那块硬盘后再试。' })
+
+    fs.renameSync(before + '-unplugged', before)
+    later.mockReturnValue(performance.now() + 60_000)
+    expect(await library.read(current, assetId)).toMatchObject({ bytes, width: 30, height: 20 })
+    // 两边都接着，还是没有它：不能再说在原来那边。
+    await expect(library.read(current, randomUUID())).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    // 原来那边的一个字都没动，新加的只进现在这个文件夹。
+    fs.writeFileSync(path.join(before, 'xm-account', 'user-7', 'assets', 'v1', projectId, assetId + '.png'), await solidPng(30, 20, [0, 0, 0, 255]))
+    await expect(library.read(current, assetId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    later.mockRestore()
   })
 
   it('does not show a picture that was changed on disk or belongs to someone else', async () => {

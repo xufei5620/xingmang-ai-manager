@@ -33,7 +33,9 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
     store: createAutomationStore(files),
     conversations: createHostedConversations(() => environment.hostedChats()?.port('automation') ?? null, folders),
     host: {
-      notify: ({ key, title, body }) => void environment.notifyCustomer({ key: `automations:${key}`, title, body }),
+      notify: ({ key, kind, title, body }) => void environment.notifyCustomer({
+        key: `automations:${key}`, kind: kind === 'failed' ? 'cliTrouble' : 'task', title, body,
+      }),
       async chooseFolder(lease) {
         const folder = await chooseFolder()
         // 选的时候换了账号，服务那边会丢掉结果；文件夹仍记在当时那个账号名下。

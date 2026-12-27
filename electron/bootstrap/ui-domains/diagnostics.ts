@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { buildDiagnosticBundle, describeBundleLogEntry, type BundleEnvironment } from '../../diagnostic-bundle/bundle'
 import {
@@ -8,8 +8,9 @@ import {
 import { buildLogExport, logViewLimit, presentLogEntries } from '../../diagnostic-bundle/log-view'
 import { createBundleRedactor, type BundleRedactor } from '../../diagnostic-bundle/redactor'
 import type { SetAsideMove } from '../../diagnostic-fixes'
-import type { DiagnosticItem } from '../../diagnostics'
+import type { DiagnosticItem, DiagnosticsRunOptions } from '../../diagnostics'
 import { isRecord } from '../../input-guards'
+import type { SourceMessage } from '../../message-center/types'
 import { redactSecretPatterns } from '../../redaction-patterns'
 import { privacyPolicyUrl, resolveSupportServiceUrl, userAgreementUrl } from '../../relay-sites'
 import { localPathPresentSync, writeAtomicSafeBinaryFile } from '../../safe-local-data'
@@ -30,6 +31,8 @@ interface CheckRun {
 const topicLabels: Readonly<Record<DiagnosticsSupportTopic, string>> = { problem: '遇到问题', billing: '充值与账单', suggestion: '功能建议' }
 const exportHistoryLimit = 20
 const progressIntervalMs = 100
+/** 先让首页检测完工具，接着用它的结果，不再起一轮。 */
+const startupCheckDelayMs = 10_000
 
 function ok<T>(data: T): Result<T> {
   return { ok: true, data }
@@ -78,6 +81,14 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   /** 关掉弹窗再打开会重新要报告、重新截图，先要的那份晚做完也不能盖掉后要的。 */
   let reportRequests = 0
   let captureRequests = 0
+  /** 设置里的「启动时检查运行环境」一次打开只看一回。 */
+  let startupPending = true
+  let startupReady = false
+  let startupTimer: NodeJS.Timeout | null = null
+  /** 那一次查出来的。`key` 认的是哪几项，下次打开还是这几项的，读过就不再算未读。 */
+  let startupFound: { readonly key: string; readonly at: string } | null = null
+  let startupMessages: readonly SourceMessage[] = []
+  const messageListeners = new Set<(messages: readonly SourceMessage[]) => void>()
   let screenshot: { readonly id: string; readonly png: Buffer } | null = null
 
   function emit(event: DiagnosticsDomainEvent): void {
@@ -106,6 +117,41 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   function changed(): void {
     revision += 1
     emit({ type: 'check-changed', state: checkState() })
+    // 正在重新检测、检测到一半停了的，照旧留着上次的，查完再说。
+    if (startupFound && run.status !== 'done') return
+    const messages = buildStartupMessages()
+    if (JSON.stringify(messages) === JSON.stringify(startupMessages)) return
+    startupMessages = messages
+    for (const listener of messageListeners) listener(messages)
+  }
+
+  /** 都修好了就没有了。 */
+  function buildStartupMessages(): readonly SourceMessage[] {
+    if (!startupFound) return []
+    const { issues } = checkState()
+    const count = issues.length
+    if (count === 0) return []
+    const names = issues.slice(0, 3).map(({ title }) => title).join('、')
+    return [{
+      key: startupFound.key, category: 'waiting', title: `运行环境有 ${count} 项需要处理`, detail: count > 3 ? `${names}等` : names,
+      at: startupFound.at, target: { kind: 'diagnosis' },
+    }]
+  }
+
+  /** 登录好了才查：没登录看不到消息，查了也没人知道。 */
+  async function checkOnStartup(): Promise<void> {
+    if (!startupReady || !startupPending || disposed || !environment.readAccountLease()) return
+    startupPending = false
+    // 客户已经自己在查、在修了，不用再替他查。
+    if (systemService.readStoredConfig().runDiagnosticsOnStartup !== true || currentRun || changing) return
+    const startedBy = person
+    await beginCheck({ reuseRecentScan: true })
+    if (startedBy !== person || run.status !== 'done') return
+    const { issues } = checkState()
+    if (issues.length === 0) return
+    const key = createHash('sha256').update(issues.map(({ id }) => id).sort().join('\n')).digest('hex').slice(0, 16)
+    startupFound = { key, at: run.finishedAt }
+    changed()
   }
 
   function createRedactor(): BundleRedactor {
@@ -123,9 +169,19 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       : [...items, next]
   }
 
-  async function runCheck(current: CheckRun): Promise<void> {
+  function beginCheck(options: DiagnosticsRunOptions): Promise<void> {
+    const current: CheckRun = { cancelled: false }
+    currentRun = current
+    items = []
+    run = { status: 'running', completed: 0, total: 0, currentName: '' }
+    lastProgressAt = 0
+    changed()
+    return runCheck(current, options)
+  }
+
+  async function runCheck(current: CheckRun, options: DiagnosticsRunOptions): Promise<void> {
     try {
-      const result = await support.runCheck({}, ({ completed, total, title }) => {
+      const result = await support.runCheck(options, ({ completed, total, title }) => {
         if (current.cancelled || currentRun !== current) return
         run = { status: 'running', completed, total, currentName: title }
         // 几十项同时查，一项一发会把界面刷爆；最后那次由查完时发。
@@ -252,13 +308,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     async startCheck() {
       if (currentRun) return ok({ started: true })
       if (changing) return failed('BUSY', '正在修复，完成后再检测')
-      const current: CheckRun = { cancelled: false }
-      currentRun = current
-      items = []
-      run = { status: 'running', completed: 0, total: 0, currentName: '' }
-      lastProgressAt = 0
-      changed()
-      void runCheck(current)
+      void beginCheck({})
       return ok({ started: true })
     },
     async stopCheck() {
@@ -440,8 +490,28 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     },
   }
 
+  void Promise.all([environment.accountSessionReady, environment.hostOptions.startupQuiet?.whenOver()])
+    .catch(() => undefined)
+    .then(() => {
+      if (disposed) return
+      startupTimer = setTimeout(() => {
+        startupReady = true
+        void checkOnStartup()
+      }, startupCheckDelayMs)
+      startupTimer.unref?.()
+    })
+
   return {
     service,
+    messages: {
+      read: async () => startupMessages,
+      subscribe(listener) {
+        messageListeners.add(listener)
+        return () => { messageListeners.delete(listener) }
+      },
+    },
+    // 打开时还没登录的，登录好了再查。
+    transitionSettled: () => { void checkOnStartup() },
     accountChanged({ userChanged }) {
       if (!userChanged) return
       person += 1
@@ -451,6 +521,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       currentRun = null
       report = null
       screenshot = null
+      startupFound = null
       items = []
       fixed.clear()
       installedNames.clear()
@@ -463,6 +534,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       if (currentRun) currentRun.cancelled = true
       currentRun = null
       listeners.clear()
+      messageListeners.clear()
+      if (startupTimer) clearTimeout(startupTimer)
     },
   }
 }

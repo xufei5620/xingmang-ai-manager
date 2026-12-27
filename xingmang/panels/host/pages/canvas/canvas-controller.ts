@@ -161,7 +161,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
 
   const pictures = createCanvasPictures(async (assetId, size) => {
     const result = await ask(() => requireApi().getAssetImage({ assetId, size }))
-    return result.ok ? result.data : null
+    if (result.ok) return result.data
+    const { code } = result.error
+    return code === 'PICTURE_ELSEWHERE' || code === 'FOLDER_NOT_READY' ? 'elsewhere' : code === 'NOT_FOUND' ? 'missing' : null
   }, () => set({}))
   const picture: PictureUrl = (assetId, size = 'thumbnail') => pictures.get(assetId, size)?.dataUrl
 
@@ -266,9 +268,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     return unsaved.length === state.unsaved.length && unsaved.every((board, index) => board === state.unsaved[index]) ? state.unsaved : unsaved
   }
 
-  function refreshBoardTurns(projectId: string, board: BoardSession): Promise<boolean> {
+  /**
+   * 记录没读出来（文件正被别的程序占着）：手上没有记录的那几格等不到结果，不能一直转圈，按没查清算，
+   * 客户点「查询结果」再读一次。接口换了一份的不算，换好以后会重新读。
+   */
+  async function refreshBoardTurns(projectId: string, board: BoardSession, quiet = true): Promise<boolean> {
     const before = board.turns()
-    return load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), true)
+    const asked = api
+    const read = await load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), quiet)
+    if (!read && asked === api) board.applyTurns([], [])
+    return read
   }
 
   /** 接口断过一次，中间的事件收不到，打开着的都重新对一遍。 */
@@ -432,7 +441,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const board = createSession(project)
       openSession(board)
       if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
-      void load((current) => current.listTurns({ place: 'board', projectId: id }), (turns) => board.applyTurns(turns, []), true)
+      void refreshBoardTurns(id, board)
     })
     if (read && !left) return 'opened'
     return stillWanted() ? 'failed' : 'left'
@@ -595,9 +604,11 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const choice = choose(task === 'image' ? 'image' : 'edit')
       if (!choice) return
       // 选中的那一格还没查清：带上它，主进程会先问客户要不要再花一次钱。新图放在旁边，那一格留着接着查。
+      // 写着正在做、记录却不在手上的（还在读、没读出来）也不知道扣没扣过，一样先问。真在做的不拦，客户可能就是想多要一张。
       const target = current.read().history.present.nodes.find(({ id }) => id === targetId)
-      const unclear = target?.state === 'unconfirmed'
-      let retryOutputId = unclear ? current.findTurn(target.id)?.outputId : undefined
+      const earlier = target ? current.findTurn(target.id) : null
+      const unclear = target?.state === 'unconfirmed' || (target?.state === 'running' && !earlier)
+      let retryOutputId = unclear ? earlier?.outputId : undefined
       const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
       await pay(
@@ -627,8 +638,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     },
     async checkNode(nodeId: string) {
       const current = session
-      const found = current?.findTurn(nodeId)
       const projectId = current?.read().projectId
+      // 上次记录没读出来的，先再读一次；还是读不出来会说原因。
+      if (current && projectId && !current.findTurn(nodeId) && !await refreshBoardTurns(projectId, current, false)) return
+      const found = current?.findTurn(nodeId)
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
       await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId }), (turn) => {
         current.applyTurn(turn)
@@ -672,7 +685,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
 
   function tellIfUnresolved(turn: CanvasTurn, outputId: string): void {
     const output = turn.outputs.find((item) => item.outputId === outputId)
-    if (output?.status === 'unconfirmed' || output?.status === 'unsaved') notify({ text: output.customerMessage ?? '还没有查到结果，稍后再查一次，不会再扣费。' })
+    if (output?.status === 'unconfirmed') notify({ text: output.customerMessage ?? '还没有查到结果，稍后再查一次，不会再扣费。' })
+    if (output?.status === 'unsaved') notify({ text: output.customerMessage ?? '图片没有存下来。已经生成并扣费，重新保存不会再扣。' })
   }
 
   // ---- 生成图片 ----
@@ -1008,7 +1022,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       return () => { listeners.delete(listener) }
     },
     picture,
-    paintBoard: createBoardPainter(picture),
+    paintBoard: createBoardPainter(picture, pictures.problem),
     /** 原图有多大。大图、小图哪一份先到都写着。 */
     describePicture: (assetId: string): PictureSize | undefined => pictures.get(assetId, 'preview') ?? pictures.get(assetId, 'thumbnail') ?? state.edit.local.find((version) => version.assetId === assetId),
     /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
@@ -1035,6 +1049,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     answerUnresolved,
     setOnline: (online: boolean) => set({ online }),
     flush,
+    lookForPictures: pictures.lookAgain,
     open,
     select: (task: GenerationTask, selection: GenerationSelection) => set({
       selections: { ...state.selections, [task]: settleSelections(state.options, { ...state.selections, [task]: selection })[task] },

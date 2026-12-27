@@ -119,6 +119,31 @@ function seedEverything(f: ReturnType<typeof fixture>) {
 }
 
 describe('1.0 takeover of an existing account', () => {
+  it.each(['recovered', 'objects'])('retains a prepared image after a commit interrupted in %s', async stage => {
+    const f = fixture()
+    save(f.image, png)
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.custom)
+    const unlink = fs.unlinkSync
+    let leftover = ''
+    const fault = vi.spyOn(fs, 'unlinkSync').mockImplementation(file => {
+      if (!leftover && String(file).includes(path.sep + stage + path.sep)) {
+        leftover = String(file)
+        throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+      }
+      unlink(file)
+    })
+    expect(await f.manager.images.flush(7)).toBe('review')
+    fault.mockRestore()
+    expect(fs.lstatSync(leftover).nlink).toBe(2)
+    expect(await f.manager.images.flush(7)).toBe('complete')
+    expect(fs.existsSync(leftover)).toBe(false)
+    const [record] = await f.records()
+    expect(record).toMatchObject({ phase: 'delivered', asset: { sha256: hash(png) } })
+    expect(await f.manager.images.flush(7)).toBe('complete')
+    expect(f.fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('registers every unfinished item once and leaves the old files as they were', async () => {
     const f = fixture()
     const projectId = seedEverything(f)

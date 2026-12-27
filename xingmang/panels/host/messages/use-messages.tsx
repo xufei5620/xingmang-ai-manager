@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactElement } from 'react'
 import type { AnnouncementDetail } from '../../../core/announcements-contract'
-import type { MessageCenterSnapshot, MessagesDomainService } from '../../../core/messages-contract'
+import type { MessageCenterSnapshot, MessagesDomainService, MessageTarget } from '../../../core/messages-contract'
 import { AnnouncementDialog } from '../../app/AnnouncementDialog'
 import type { SidebarPageId } from '../../app/features'
 import defaultPicture from '../../assets/announcements/release-1.0.webp'
@@ -8,7 +8,7 @@ import type { ToastMessage } from '../../ui/Toast'
 import { buildAnnouncementView, type AnnouncementView } from '../announcements/announcement-view'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { useLatestRequest, type LatestRequest } from '../latest-request'
-import { requestGroup } from '../group-chat/requested-group'
+import { diagnosisRequest, groupRequest, settingsRequest } from '../page-request'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 
 declare module '../bridge' {
@@ -22,7 +22,7 @@ export function watchMessages(api: Pick<MessagesApi, 'getSnapshot' | 'subscribe'
   let current = true
   let heard = false
   const unsubscribe = api.subscribe((event) => {
-    if (!current) return
+    if (!current || event.type !== 'changed') return
     heard = true
     onSnapshot(event.snapshot)
   })
@@ -68,6 +68,25 @@ export function useMessages(api: MessagesApi | null, owner: string | null): Mess
   }
 }
 
+/**
+ * 客户点了桌面通知，去看是哪一条。界面收起来以后点的，加载好了一接上就去取，不等通知再来说一遍。
+ * 没取到就停在原来那一页，窗口已经出来了。
+ */
+export function watchRequestedMessage(api: Pick<MessagesApi, 'takeRequested' | 'subscribe'>, onRequested: (target: MessageTarget) => void): () => void {
+  let current = true
+  function take(): void {
+    void api.takeRequested()
+      .then((result) => { if (current && result.ok && result.data.target) onRequested(result.data.target) })
+      .catch(() => undefined)
+  }
+  const unsubscribe = api.subscribe((event) => { if (event.type === 'open-requested') take() })
+  take()
+  return () => {
+    current = false
+    unsubscribe()
+  }
+}
+
 /** 带图的公告读得慢，后点的先到时不能再被它盖掉。 */
 export function readAnnouncement(
   api: Pick<UiDomainApis['announcements'], 'open'>,
@@ -86,13 +105,34 @@ export function readAnnouncement(
     .catch(() => { if (current()) onError('公告未能打开，请重试') })
 }
 
-export interface MessageActionsOptions {
+export interface MessageRoutes {
+  navigate(id: SidebarPageId): void
+  openConversation?(id: string): void
+}
+
+export function openMessageTarget(target: Exclude<MessageTarget, { kind: 'announcement' }>, { navigate, openConversation }: MessageRoutes): void {
+  if (target.kind === 'page') return navigate(target.page)
+  if (target.kind === 'group-chat') {
+    groupRequest.ask(target.groupId)
+    return navigate('group-chat')
+  }
+  if (target.kind === 'diagnosis') {
+    diagnosisRequest.ask(true)
+    return navigate('help')
+  }
+  if (target.kind === 'settings') {
+    settingsRequest.ask(target.section)
+    return navigate('settings')
+  }
+  if (!openConversation) return navigate('history')
+  openConversation(target.kind === 'teamwork' ? `${teamworkEntryPrefix}${target.conversationId}` : target.conversationId)
+}
+
+export interface MessageActionsOptions extends MessageRoutes {
   readonly domains: Pick<UiDomainApis, 'messages' | 'announcements'>
   readonly snapshot: MessageCenterSnapshot | null
   readonly canRecharge: boolean
   showToast(message: ToastMessage): void
-  navigate(id: SidebarPageId): void
-  openConversation?(id: string): void
 }
 
 export interface MessageActions {
@@ -133,13 +173,7 @@ export function useMessageActions({ domains, snapshot, canRecharge, showToast, n
       }
       // 没记上不挡客户去看，下次还显示未读而已。
       void domains.messages.markRead({ id }).catch(() => undefined)
-      if (target.kind === 'page') return navigate(target.page)
-      if (target.kind === 'group-chat') {
-        requestGroup(target.groupId)
-        return navigate('group-chat')
-      }
-      if (!openConversation) return navigate('history')
-      openConversation(target.kind === 'teamwork' ? `${teamworkEntryPrefix}${target.conversationId}` : target.conversationId)
+      openMessageTarget(target, { navigate, openConversation })
     },
     readAll() {
       void domains.messages.markAllRead()

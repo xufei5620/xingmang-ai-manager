@@ -33,6 +33,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   navigate(id: SidebarAppId): void
   /** 把一段话放进首页输入框并回到首页，由客户自己看过再发。写了一半的话还在，接在后面。 */
   fillComposer(text: string): void
+  /** 装完要重启电脑才能用的那颗按钮。有事没做完时由主进程先问。没接通时没有，按钮就不显示。 */
+  restartComputer?(): void
   /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
   openConversation?(conversationId: string): void
   /** 首页和对话页用的那一份对话。要在自己页面里摆对话的（智能编程）用它，不另建一份。 */

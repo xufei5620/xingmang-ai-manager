@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { RecoveryBusy, type RecoverySession } from '../recovery-account'
 import { recoveryRoot } from '../recovery-delivery'
-import { assertRecoveryRoot, type RecoveryRoot } from '../recovery-media-root'
+import { assertRecoveryRoot, openEarlierRecoveryRoots, type EarlierRecoveryRoots, type RecoveryRoot } from '../recovery-media-root'
 
 /** 这一次登录的素材文件夹。画布的工程、图片清单和生成记录都放在里面，换文件夹时一起搬走。 */
 export interface CanvasFolder {
@@ -14,7 +14,12 @@ export interface CanvasFolder {
   change<T>(work: (root: RecoveryRoot) => Promise<T>): Promise<T>
   /** 只读用，不占锁。 */
   read<T>(work: (root: RecoveryRoot) => Promise<T>): Promise<T>
+  /** 换到现在这个文件夹以前用过的那几个。只许读。硬盘没接上的不在里面。 */
+  earlier(): Promise<EarlierRecoveryRoots>
 }
+
+/** 看一遍接了哪些硬盘要叫系统工具，慢。一张画布上几百张图一起问的时候只看一遍。 */
+const earlierKept = 5_000
 
 const busyPauses = [25, 50, 100, 200, 400, 800, 800, 800] as const
 
@@ -38,6 +43,7 @@ export function createCanvasFolders(capture: (userId: number) => RecoverySession
   function open(session: RecoverySession): CanvasFolder {
     // 找文件夹要逐个问硬盘，慢，所以记住；换了文件夹或者硬盘拔了，下面会重新找。
     let pending: Promise<RecoveryRoot> | null = null
+    let earlier: { readonly at: number; readonly roots: Promise<EarlierRecoveryRoots> } | null = null
 
     async function run<T>(work: (root: RecoveryRoot) => Promise<T>, locked: boolean): Promise<T> {
       for (let attempt = 0; ; attempt += 1) {
@@ -68,6 +74,21 @@ export function createCanvasFolders(capture: (userId: number) => RecoverySession
       assertCurrent: () => session.assertCurrent(),
       change: (work) => run(work, true),
       read: (work) => run(work, false),
+      async earlier() {
+        session.assertCurrent()
+        const at = performance.now()
+        // 上面记住的那份是打开时的样子，硬盘后来才接上的不在里面，所以重新找一遍。
+        if (!earlier || at - earlier.at > earlierKept) earlier = { at, roots: recoveryRoot(session).then(openEarlierRecoveryRoots) }
+        const asked = earlier
+        try {
+          const found = await asked.roots
+          session.assertCurrent()
+          return found
+        } catch (error) {
+          if (earlier === asked) earlier = null
+          throw error
+        }
+      },
     }
   }
 

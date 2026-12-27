@@ -177,16 +177,20 @@ export function createHostedConversations(
       connected.set(conversationId, lease.sessionRevision)
       return { ok: true, conversationId, folderName: projectPath === null ? defaultFolderName : path.basename(projectPath) }
     },
-    async send({ lease, conversationId, folderId, clientRequestId, text }) {
+    async reconnect({ lease, conversationId, folderId }) {
+      const chats = connect()
+      if (!chats) return { ok: false, reason: 'ai-unavailable' }
+      if (connected.get(conversationId) === lease.sessionRevision) return { ok: true }
+      const located = await locate(lease, folderId)
+      if (!located) return { ok: false, reason: 'folder-unavailable' }
+      const resumed = await chats.resume({ lease, conversationId, projectPath: located.projectPath })
+      if (!resumed.ok) return { ok: false, reason: toOpenFailure(resumed.error, folderId) }
+      connected.set(conversationId, lease.sessionRevision)
+      return { ok: true }
+    },
+    async send({ lease, conversationId, clientRequestId, text }) {
       const chats = connect()
       if (!chats) return { outcome: 'not-sent', reason: 'ai-unavailable' }
-      if (connected.get(conversationId) !== lease.sessionRevision) {
-        const located = await locate(lease, folderId)
-        if (!located) return { outcome: 'not-sent', reason: 'folder-unavailable' }
-        const resumed = await chats.resume({ lease, conversationId, projectPath: located.projectPath })
-        if (!resumed.ok) return { outcome: 'not-sent', reason: toOpenFailure(resumed.error, folderId) }
-        connected.set(conversationId, lease.sessionRevision)
-      }
       const sent = await chats.send({ lease, conversationId, clientRequestId, text, permission })
       if (sent.outcome === 'not-sent') return { outcome: 'not-sent', reason: toFailureReason(sent.error) }
       return { outcome: sent.outcome }

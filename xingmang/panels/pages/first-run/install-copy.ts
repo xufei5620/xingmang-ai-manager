@@ -72,7 +72,7 @@ export function describeFailure(failure: InstallFailure, { platform, disk, detai
 }
 
 /** 对话里有一条还没发的话：重启以后它就没了，要先告诉客户。 */
-export const restartWithMessageDetail = '重启后即可使用，待发送的内容不会保留，请先复制。'
+export const restartWithMessageDetail = '重启后即可使用。待发送的内容会放回首页输入框，需要再次点击发送。'
 
 /** 首页底边那一条和对话里那张卡说的是同一件事，字从这一处出。 */
 export function describeInstall(view: InstallView, name: string, platform: DesktopPlatform): InstallCopy {

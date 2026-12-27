@@ -9,7 +9,7 @@ import { createFakeBridge, createFakeProvider } from '../fake-bridge'
 import { defaultHostHeroPreferences } from '../host-state'
 import { HostPendingMessage } from './HostPendingMessage'
 import { createPendingControl } from './pending-control'
-import type { FirstRunHome } from './use-first-run'
+import { restartComputer, type FirstRunHome } from './use-first-run'
 
 const { bridge } = createFakeBridge()
 const chat = createChatSession({ chat: bridge.chat, createId: () => 'id', now: () => new Date(0), notify: () => undefined })
@@ -65,10 +65,22 @@ describe('the home page during the first run', () => {
     expect(drawHome(homeOf({ status: 'queued' }, waiting))).toContain('有一条消息等待发送')
   })
 
-  it('offers no button for restarting the computer, which the app cannot do', () => {
+  it('offers a button for restarting the computer only when the app can do it', () => {
     const html = drawHome(homeOf({ status: 'restart' }))
     expect(html).toContain('需要重启电脑')
     expect(html).not.toContain('立即重启')
+    const home = homeOf({ status: 'restart' })
+    expect(drawHome({ ...home, actions: { ...home.actions, onRestart: () => undefined } })).toContain('立即重启')
+  })
+
+  it('says why the computer did not restart, and nothing when the customer said no', async () => {
+    const said: string[] = []
+    const notify = (text: string) => { said.push(text) }
+    await restartComputer({ restartComputer: async () => ({ ok: true, data: { restarting: false } }) }, notify)
+    expect(said).toEqual([])
+    await restartComputer({ restartComputer: async () => ({ ok: false, error: { code: 'RESTART_FAILED', customerMessage: '没能重启电脑，请从系统菜单里重启', retryable: true } }) }, notify)
+    await restartComputer({ restartComputer: async () => { throw new Error('closed') } }, notify)
+    expect(said).toEqual(['没能重启电脑，请从系统菜单里重启', '没能重启电脑，请从系统菜单里重启'])
   })
 
   it('draws the waiting message as a conversation and nothing once it is gone', () => {

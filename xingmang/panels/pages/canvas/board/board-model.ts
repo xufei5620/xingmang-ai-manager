@@ -2,6 +2,9 @@ import type { ChargeState } from '../types'
 
 export type BoardNodeKind = 'image' | 'text' | 'video' | 'audio' | 'group'
 
+/** `elsewhere`：在原来的素材文件夹里，硬盘接回来就有。`missing`：哪边都没找到。 */
+export type PictureProblem = 'elsewhere' | 'missing'
+
 export interface BoardNode {
   id: string
   kind: BoardNodeKind
@@ -22,6 +25,10 @@ export interface BoardNode {
   state?: 'planned' | 'running' | 'failed' | 'unconfirmed'
   /** 没做成时扣没扣费。只拿来显示，不存进工程。 */
   charge?: ChargeState
+  /** 图已经做好、扣过费，只是没存进素材文件夹。跟着生成记录走，不存进工程。 */
+  unsaved?: boolean
+  /** 图现在为什么显示不出来。只拿来显示，不存进工程。 */
+  pictureProblem?: PictureProblem
   /** 这一格还没查清的那次生成。 */
   operationId?: string
 }

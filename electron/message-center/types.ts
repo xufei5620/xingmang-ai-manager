@@ -11,6 +11,12 @@ export interface SourceMessage {
   readonly target: MessageTarget
   /** 自己记已读的来源才给。 */
   readonly read?: boolean
+  /** 没做成的、中断的。桌面通知按这个归到「任务中断」那个开关。 */
+  readonly interrupted?: true
+  /** 一起做的几家都停下了，有的做成、有的没做成。桌面通知写「部分未完成」。 */
+  readonly partial?: true
+  /** 同一件事里还有别的 AI 在做，先不弹桌面通知，最后一个做完再弹。 */
+  readonly quiet?: true
 }
 
 /** 一块功能把自己的消息交给消息中心。只报当前账号的，不联网，读不到就抛错。 */

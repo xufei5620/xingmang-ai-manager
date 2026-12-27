@@ -13,6 +13,11 @@ function installFakeBridge() {
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
+  let savedAccounts = [
+    { savedAccountId: 's7', username: 'demo', displayName: '示例', isCurrent: true, sessionExpired: false },
+    { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
+    { savedAccountId: 's9', username: 'old', displayName: null, isCurrent: false, sessionExpired: true },
+  ]
   /** `setup.held` 里写的那个调用先不回话，等用例说放行。 */
   let release = () => undefined
   const record = (name, act) => async (...args) => {
@@ -74,11 +79,11 @@ function installFakeBridge() {
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
       getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: true }),
-      listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok([
-        { savedAccountId: 's7', username: 'demo', displayName: '示例', isCurrent: true, sessionExpired: false },
-        { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
-        { savedAccountId: 's9', username: 'old', displayName: null, isCurrent: false, sessionExpired: true },
-      ]),
+      listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts),
+      removeSavedAccount: record('removeAccount', async ({ savedAccountId }) => {
+        savedAccounts = savedAccounts.filter((entry) => entry.savedAccountId !== savedAccountId)
+        return ok({ removed: true })
+      }),
       switchSavedAccount: record('switchAccount', async () => setup.keychainRefused ? keychainRefused : ok({ switched: true })),
       login: record('login', async () => {
         if (setup.keychainRefused) return keychainRefused
@@ -223,6 +228,8 @@ export default function register({ check, open }) {
   }
   const openAccountMenu = (page) => page.getByRole('button', { name: '示例', exact: false }).first().click()
   const settings = (page) => page.getByRole('dialog', { name: '设置' })
+  /** 确认按钮画出来半秒以后才收。在页面里数，机器慢、画得晚也一样准。 */
+  const readTheQuestion = (page) => page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600))) }))
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
 
   check('the profile shows the account and renames it', async (page) => {
@@ -577,11 +584,65 @@ export default function register({ check, open }) {
     const dialog = page.getByRole('dialog', { name: '工具配置备份' })
     await dialog.getByRole('button', { name: '立即备份' }).click()
     await dialog.getByText('手动备份').waitFor()
-    await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).click()
+    // 问的那个「还原」就出现在鼠标底下：双击的第二下不算，客户还没看见要还原到什么时候。
+    await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).dblclick()
     await dialog.getByText('此备份使用账号 lin 的 API Key').waitFor()
+    await readTheQuestion(page)
+    assert.equal((await called(page, 'restoreBackup')).length, 0)
     await dialog.getByRole('button', { name: '还原', exact: true }).click()
     await page.getByText('Codex 的配置已还原').waitFor()
     assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1', acceptOtherOwner: true }]])
+  })
+
+  check('a slow second click on restore still stops at the question', async (page) => {
+    await openSettings(page, {}, '数据隐私')
+    await settings(page).getByRole('button', { name: '查看备份' }).click()
+    const dialog = page.getByRole('dialog', { name: '工具配置备份' })
+    const box = await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).boundingBox()
+    const point = [box.x + box.width / 2, box.y + box.height / 2]
+    // 隔得久一点，系统不当成双击，两下都报「第一下」。
+    await page.mouse.click(...point)
+    await page.waitForTimeout(200)
+    await page.mouse.click(...point)
+    await dialog.getByText('此备份使用账号 lin 的 API Key').waitFor()
+    assert.equal((await called(page, 'restoreBackup')).length, 0)
+  })
+
+  check('removing a saved account asks which one first, and a double click removes nothing', async (page) => {
+    await openSettings(page)
+    await page.keyboard.press('Escape')
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    const remove = page.getByRole('button', { name: '移除账号 小林' })
+    await remove.dblclick()
+    const ask = page.getByRole('alertdialog', { name: '移除账号' })
+    await ask.getByText('移除账号“小林”？').waitFor()
+    await readTheQuestion(page)
+    assert.equal((await called(page, 'removeAccount')).length, 0)
+    await ask.getByRole('button', { name: '取消' }).click()
+    await remove.click()
+    await readTheQuestion(page)
+    await ask.getByRole('button', { name: '移除', exact: true }).dblclick()
+    await remove.waitFor({ state: 'detached' })
+    await page.getByRole('menuitemradio', { name: /old/ }).waitFor()
+    await ask.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'removeAccount'), [[{ savedAccountId: 's8' }]])
+  })
+
+  check('a double click opens a dialog or a menu and leaves it open, and one click outside still closes it', async (page) => {
+    await openSettings(page)
+    await page.keyboard.press('Escape')
+    const search = page.getByRole('dialog', { name: '搜索' })
+    await page.getByRole('button', { name: '搜索' }).first().dblclick()
+    await page.waitForTimeout(300)
+    assert.equal(await search.count(), 1)
+    await page.mouse.click(5, 300)
+    await search.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '示例', exact: false }).first().dblclick()
+    await page.waitForTimeout(300)
+    await page.getByTitle('切换账号').waitFor()
+    await page.mouse.click(700, 60)
+    await page.getByTitle('切换账号').waitFor({ state: 'detached' })
   })
 
   check('the works folder is moved from the settings and says when it is only checking', async (page) => {

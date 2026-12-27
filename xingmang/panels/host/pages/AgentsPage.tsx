@@ -13,7 +13,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigate }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigate, restartComputer }: HostPageProps<'agents'>) {
   const { agents } = domains
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
@@ -119,6 +119,7 @@ function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigat
         onLaunch={start}
         onOpenInTerminal={openOwnWindow}
         onRestart={openOwnWindow}
+        onRestartComputer={restartComputer}
         onRecheck={() => send(agents.recheck())}
         onSourceChange={(id, source) => { if (isAgentToolId(id)) send(agents.setSource({ toolId: id, source })) }}
         onEnterOwnKey={forTool(setOwnKeyToolId)}

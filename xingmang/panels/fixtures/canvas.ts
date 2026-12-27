@@ -248,6 +248,8 @@ export interface CanvasScreen {
   classic?: ReadonlyArray<ClassicBoard>
   /** 上一次没查清又点了生成。 */
   unresolved?: boolean
+  /** 点「停止」时最后一张正好做完，按钮就地换成「重新生成」。 */
+  finishesOnStop?: boolean
   /** 素材一页一页拿。 */
   pagedAssets?: boolean
   /** 已经放大好了。 */
@@ -310,6 +312,7 @@ export const canvasExtraScreens: Readonly<Record<string, CanvasScreen>> = {
   kitEarlier: { section: 'kit', kitEarlier: true },
   classic: { section: 'all', classic: [{ id: 'old-1', name: '春季海报', editedLabel: '11 月 3 日', nodeCount: 18 }, { id: 'old-2', name: '门店菜单，第二版', editedLabel: '10 月 21 日', nodeCount: 7 }] },
   unresolved: { section: 'image', unresolved: true },
+  finishesOnStop: { section: 'image', finishesOnStop: true },
   pagedAssets: { section: 'assets', pagedAssets: true },
   crowded: { section: 'board', boardId: 'crowded' },
 }

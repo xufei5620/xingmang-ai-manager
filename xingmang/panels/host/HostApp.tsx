@@ -12,6 +12,7 @@ import type { SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
+import type { MessageTarget } from '../../core/messages-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
@@ -33,11 +34,12 @@ import { HostHome } from './chat/HostHome'
 import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
-import { useFirstRunHome } from './first-run/use-first-run'
+import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { countWaiting } from './messages/count-waiting'
 import { MessagesPopover } from './messages/MessagesPopover'
-import { useMessages } from './messages/use-messages'
+import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
+import { settingsRequest } from './page-request'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -142,6 +144,7 @@ export function HostApp(props: HostAppProps) {
   const messagesRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
   const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
+  const requestMessage = useRef<(target: MessageTarget) => void>(() => undefined)
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const chat = useMemo(() => activeBridge && createChatSession({
@@ -195,6 +198,8 @@ export function HostApp(props: HostAppProps) {
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && openFeatures.has('messages') ? domains.messages : null, owner)
+  const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
+  useEffect(() => messagesApi ? watchRequestedMessage(messagesApi, (target) => requestMessage.current(target)) : undefined, [messagesApi, owner])
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
   const unsaved = useUnsavedWork({
     accountScope: place.scope,
@@ -316,10 +321,15 @@ export function HostApp(props: HostAppProps) {
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
 
+  function findRequestedSettings() {
+    const available = availableSettingsPages(settingsPages, hostState.authenticated)
+    return findSettingsPage(available, settingsRequest.take() ?? '') ?? firstSettingsPage(available) ?? firstSettingsPage(settingsPages)
+  }
+
   function openPage(id: SidebarAppId, from: 'sidebar' | 'page'): void {
     // 直接打开分工是要开一组新的，不能带着刚才看的那一条。
     if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id), id === 'teamwork' ? null : undefined)
-    const settingsPage = id === 'settings' ? firstSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated)) ?? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
+    const settingsPage = id === 'settings' ? findRequestedSettings() : findSettingsPage(settingsPages, id)
     if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
     if (id === 'recharge') openLink('account-website')
@@ -329,6 +339,12 @@ export function HostApp(props: HostAppProps) {
   useEffect(() => {
     requestPage.current = (page) => {
       if (hostState.phase !== 'starting') openPage(page, 'page')
+    }
+    requestMessage.current = (target) => {
+      if (target.kind === 'announcement') return
+      setPanel(null)
+      setOpenSettings(null)
+      openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation })
     }
   })
 
@@ -353,8 +369,10 @@ export function HostApp(props: HostAppProps) {
   }
 
   const showingPending = place.trail.current === 'conversation' && place.conversationId === pendingMessageId
+  const deviceNotices = readyDomains.includes('deviceNotices') ? domains?.deviceNotices : undefined
   const firstRun = useFirstRunHome({
     firstRun: hostState.phase === 'signed-in' && readyDomains.includes('firstRun') ? domains?.firstRun : undefined,
+    deviceNotices,
     chat,
     chatState,
     balance: hostState.balance,
@@ -496,6 +514,7 @@ export function HostApp(props: HostAppProps) {
           chat?.setHomeText(addToDraft(chat.getState().homeText, offered))
           openPage('home', 'sidebar')
         },
+        restartComputer: deviceNotices && (() => void restartComputer(deviceNotices, notify)),
         openConversation,
         chat,
         chatState,

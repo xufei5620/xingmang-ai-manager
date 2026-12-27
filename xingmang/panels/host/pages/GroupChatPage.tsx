@@ -6,7 +6,7 @@ import { isPageOpen } from '../../app/features'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
 import { createEmptyDraft, createGroupChatKeeper, createGroupChatStore, emptyFollowUp, type GroupChatStore } from '../group-chat/group-chat-store'
-import { takeRequestedGroup, watchRequestedGroup } from '../group-chat/requested-group'
+import { groupRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -25,11 +25,11 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
   useEffect(() => {
     if (state.phase !== 'ready') return undefined
     function openRequested(): void {
-      const groupId = takeRequestedGroup()
+      const groupId = groupRequest.take()
       if (groupId !== null && store.getState().groups.some((group) => group.groupId === groupId)) store.openGroup(groupId)
     }
     openRequested()
-    return watchRequestedGroup(openRequested)
+    return groupRequest.watch(openRequested)
   }, [store, state.phase])
 
   async function copy(text: string, done = '已复制') {

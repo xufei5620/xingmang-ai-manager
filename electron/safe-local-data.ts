@@ -548,10 +548,18 @@ export function renameWithTransientRetrySync(
   targetPath: string,
   beforeAttempt?: () => void,
 ): void {
+  withTransientRetrySync(() => fs.renameSync(sourcePath, targetPath), beforeAttempt)
+}
+
+export function unlinkWithTransientRetrySync(file: string, beforeAttempt: () => void): void {
+  withTransientRetrySync(() => fs.unlinkSync(file), beforeAttempt)
+}
+
+function withTransientRetrySync(action: () => void, beforeAttempt?: () => void): void {
   for (let attempt = 0; ; attempt += 1) {
     beforeAttempt?.()
     try {
-      fs.renameSync(sourcePath, targetPath)
+      action()
       return
     } catch (error) {
       if (!isTransientReplaceError(error) || attempt === replaceAttempts - 1) throw error

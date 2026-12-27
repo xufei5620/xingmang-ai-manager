@@ -6,6 +6,7 @@ import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-
 import { createHostOperations } from '../../agents/host-operations'
 import { createExternalShellLauncher } from '../../system-shell'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
+import { buildInstallNotice } from '../install-notice'
 import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
 import { toolInstallWorkLabel, type UiDomainEnvironment, type UiDomainRuntime } from './types'
@@ -63,6 +64,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       if (!path.isAbsolute(directory) || !(await fs.promises.stat(directory)).isDirectory()) throw new Error('安装位置不是文件夹')
       await shell.openPath(directory)
     },
+    onInstallFinished: (finished) => { environment.notifyWhenAway(buildInstallNotice(finished)) },
     runtimeLog: environment.runtimeLog,
   })
   let disposed = false

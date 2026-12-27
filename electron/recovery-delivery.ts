@@ -10,13 +10,13 @@ import {
 } from './recovery-account'
 import {
   createRecoveryPart, discardRecoveryPart, ensureRecoveryDirectory, hashRecoveryFile, publishRecoveryFile, readRecoveryFile,
-  recoveryDirectoryExists, streamRecoveryVideoPart,
+  recoveryDirectoryExists, resumeGenerationPublication, resumePreparedPublication, streamRecoveryVideoPart,
 } from './recovery-files'
 import type { RecoveryAsset, RecoveryMediaAsset, RecoveryRecord } from './recovery-inbox-v1'
 import { tryRecoveryLock } from './recovery-lock'
 import {
   assertNoRecoveryObject, assertRecoveryPublishable, assertRecoveryRoot, guardRecoveryFile, registerRecoveryAsset,
-  resolveRecoveryAsset, resolveRecoveryRoot, type RecoveryRoot,
+  objectIndex, resolveRecoveryAsset, resolveRecoveryRoot, type RecoveryRoot,
 } from './recovery-media-root'
 
 type Prepared = Extract<RecoveryRecord, { phase: 'prepared' }>
@@ -73,16 +73,29 @@ async function publish(session: RecoverySession, root: RecoveryRoot, prepared: P
   const { asset, attempt, deliveryId } = prepared
   const { assertCurrent } = session
   requireEvidence(root.rootId === attempt.rootId && root.generation === attempt.generation)
+  const row = path.join(objectIndex(root.directory), deliveryId.slice(0, 2), deliveryId + '.json')
+  if (recoveryDirectoryExists(path.dirname(row))) {
+    await confirmRecord(session, prepared)
+    await assertRecoveryRoot(root)
+    resumeGenerationPublication(row, assertCurrent)
+  }
   await assertRecoveryPublishable(root, deliveryId, asset)
   assertCurrent()
   const file = path.join(root.directory, asset.relativePath)
   const part = path.join(path.dirname(file), attempt.attemptId + '.part')
   // A matching final file is the durable commit point. Never reinterpret a
   // missing index entry as permission to fetch a second copy.
-  const entries = await readDirectoryEntries(path.dirname(file), 1, '找回作品')
-  requireEvidence(entries.length === 1 && entries[0].isFile())
+  const entries = await readDirectoryEntries(path.dirname(file), 2, '找回作品')
+  requireEvidence(entries.length > 0 && entries.every(entry => entry.isFile()))
   assertCurrent()
-  if (entries[0].name !== path.basename(file)) {
+  if (entries.length === 2) {
+    requireEvidence(entries.some(entry => entry.name === path.basename(file))
+      && entries.some(entry => entry.name === path.basename(part)))
+    await confirmRecord(session, prepared)
+    await assertRecoveryRoot(root)
+    assertNoRecoveryObject(root, deliveryId)
+    resumePreparedPublication(file, attempt.attemptId, asset.bytes, assertCurrent)
+  } else if (entries[0].name !== path.basename(file)) {
     requireEvidence(entries[0].name === path.basename(part))
     assertNoRecoveryObject(root, deliveryId)
     await assertRecoveryPublishable(root, deliveryId, asset)

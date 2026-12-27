@@ -8,6 +8,7 @@ import type { FirstRunProvider } from '../../first-run/default-tool'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { FirstRunDomainEvent, FirstRunSnapshot } from '../../ui-bridge/core/first-run-contract'
 import { firstRunDomain } from '../../ui-bridge/domains/first-run'
+import { until } from '../../until.test-support'
 import { createFirstRunChatPorts, createFirstRunRuntime, createRegisteredFirstRunRuntime, type FirstRunPorts } from './first-run'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { createUiDomainsHost } from './host'
@@ -22,9 +23,13 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
-function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode: 'trusted-only' | 'same-user' = 'same-user') {
-  const userDataDirectory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-first-run-'))
-  directories.push(userDataDirectory)
+function createDataDirectory(): string {
+  const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-first-run-'))
+  directories.push(directory)
+  return directory
+}
+
+function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode: 'trusted-only' | 'same-user' = 'same-user', userDataDirectory = createDataDirectory()) {
   const world = {
     lease: { siteId: 'xm', userId: 7, sessionRevision: 1 } as UiAccountLease | null,
     ready: false,
@@ -109,8 +114,8 @@ describe('first run runtime', () => {
     await state()
     await vi.waitFor(() => expect(world.installs).toHaveLength(1))
     expect(await call('enqueuePendingSend', { text: '你好', modelId: 'm', permissionMode: 'ask' })).toMatchObject({ ok: true })
-    // 只有那条没发的；正在装的由安装队列那一问管。
-    expect(host.activeWork()).toEqual([{ label: '待发送消息', count: 1, mayCost: false, message: 'unsent' }])
+    // 留好了就不用拦着退出；正在装的由安装队列那一问管。
+    await until(() => expect(host.activeWork()).toEqual([]))
 
     host.beginQuiesce()
     await host.quiesced()
@@ -123,6 +128,49 @@ describe('first run runtime', () => {
     await vi.waitFor(async () => expect((await state()).pendingSend.phase).toBe('dispatched'))
     expect(world.sent).toHaveLength(1)
     await close()
+  })
+
+  it('puts the waiting message back into the composer after a restart and never sends it by itself', async () => {
+    const directory = createDataDirectory()
+    const before = createFixture('linux', 'same-user', directory)
+    await before.state()
+    await until(() => expect(before.world.installs).toHaveLength(1))
+    await before.call('enqueuePendingSend', { text: '等装好再发', skillIds: ['周报整理'], modelId: 'm', permissionMode: 'ask' })
+    await before.close()
+
+    const other = createFixture('linux', 'same-user', directory)
+    other.world.lease = { siteId: 'xm', userId: 8, sessionRevision: 1 }
+    expect((await other.state()).pendingSend.phase).toBe('none')
+    await other.close()
+
+    const after = createFixture('linux', 'same-user', directory)
+    const { pendingSend } = await after.state()
+    expect(pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: '等装好再发', skillIds: ['周报整理'] } })
+    await until(() => expect(after.world.installs).toHaveLength(1))
+    after.world.installs[0].finish()
+    await until(async () => expect((await after.state()).installState.phase).toBe('ready'))
+    expect(after.world.sent).toEqual([])
+    expect(await after.call('withdrawPendingSend', { pendingSendId: pendingSend.pendingSendId })).toMatchObject({ ok: true })
+    await after.close()
+
+    const last = createFixture('linux', 'same-user', directory)
+    expect((await last.state()).pendingSend.phase).toBe('none')
+    await last.close()
+  })
+
+  it('brings nothing back that was sent', async () => {
+    const directory = createDataDirectory()
+    const before = createFixture('linux', 'same-user', directory)
+    await before.state()
+    await until(() => expect(before.world.installs).toHaveLength(1))
+    await before.call('enqueuePendingSend', { text: '发出去了', modelId: 'm', permissionMode: 'ask' })
+    before.world.installs[0].finish()
+    await until(async () => expect((await before.state()).pendingSend.phase).toBe('dispatched'))
+    // 不收尾，等于这时候被强行关掉。
+    const after = createFixture('linux', 'same-user', directory)
+    expect((await after.state()).pendingSend.phase).toBe('none')
+    await after.close()
+    await before.close()
   })
 
   it('writes nothing and tells nothing about the previous customer after a switch', async () => {
@@ -215,5 +263,23 @@ describe('registered first run', () => {
     expect(await ports.getProviderHistory(lease)).toEqual({ chosen: 'claude', newest: null })
     await expect(ports.saveDefaultProvider(lease, 'codex')).rejects.toThrow('账号已切换')
     expect(chat.setDefaultProvider).toHaveBeenCalledWith({ providerId: 'codex' })
+  })
+
+  it('notes a message on its way beside what the customer typed there, and takes only its own note back', async () => {
+    const owner = { siteId: 'xm', userId: 7 }
+    let drafts: object[] = [{ conversationId: 'chat-1', text: '另外写的' }]
+    const chat = {
+      listDrafts: vi.fn(async () => ({ ok: true, data: { owner, drafts } })),
+      saveDraft: vi.fn(async ({ owner: _owner, ...draft }: { owner: object }) => { drafts = [draft]; return { ok: true, data: { kept: true } } }),
+    }
+    const ports = createFirstRunChatPorts(chat as never, async () => undefined)
+    await ports.noteSending?.('chat-1', '发出去的')
+    expect(drafts).toEqual([{ conversationId: 'chat-1', text: '另外写的', unconfirmedText: '发出去的' }])
+    await ports.forgetSending?.('chat-1', '别的一句')
+    expect(chat.saveDraft).toHaveBeenCalledTimes(1)
+    await ports.forgetSending?.('chat-1', '发出去的')
+    expect(drafts).toEqual([{ conversationId: 'chat-1', text: '另外写的' }])
+    chat.listDrafts.mockRejectedValueOnce(new Error('disk'))
+    await expect(ports.noteSending?.('chat-1', 'x')).resolves.toBeUndefined()
   })
 })

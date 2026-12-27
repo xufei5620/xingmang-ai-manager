@@ -247,11 +247,13 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
     window.addEventListener('offline', update)
     window.addEventListener('blur', controller.flush)
     window.addEventListener('pagehide', controller.flush)
+    window.addEventListener('focus', controller.lookForPictures)
     return () => {
       window.removeEventListener('online', update)
       window.removeEventListener('offline', update)
       window.removeEventListener('blur', controller.flush)
       window.removeEventListener('pagehide', controller.flush)
+      window.removeEventListener('focus', controller.lookForPictures)
     }
   }, [controller])
 
